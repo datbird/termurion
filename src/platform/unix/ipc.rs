@@ -5,7 +5,8 @@
 //! no group or other bits). A socket path is never followed through a link, every fd is
 //! close-on-exec from birth, and the peer's uid is read before a byte is.
 
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::collections::VecDeque;
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
@@ -587,6 +588,97 @@ impl Pipe {
         Ok(())
     }
 
+    /// Sends `bytes`, the first byte carrying `fd` as SCM_RIGHTS, then the rest as a plain write.
+    pub fn write_all_with_fd(&self, bytes: &[u8], fd: BorrowedFd<'_>) -> Result<(), String> {
+        if bytes.is_empty() {
+            return Err("nothing to carry the fd".into());
+        }
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_NOSIGNAL;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+        let space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
+        // u64 words keep the control buffer aligned for cmsghdr.
+        let mut ctl = vec![0u64; space.div_ceil(8)];
+        loop {
+            let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: 1 };
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = ctl.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            unsafe {
+                let c = libc::CMSG_FIRSTHDR(&msg);
+                (*c).cmsg_level = libc::SOL_SOCKET;
+                (*c).cmsg_type = libc::SCM_RIGHTS;
+                (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+                std::ptr::write_unaligned(libc::CMSG_DATA(c).cast::<RawFd>(), fd.as_raw_fd());
+            }
+            let n = unsafe { libc::sendmsg(self.fd.as_raw_fd(), &msg, flags) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.raw_os_error() == Some(libc::EINTR) {
+                    continue;
+                }
+                return Err(format!("write with fd failed: {e}"));
+            }
+            if n == 0 {
+                continue;
+            }
+            break;
+        }
+        self.write_all(&bytes[1..])
+    }
+
+    /// Like `read`, and any fds that arrived with the bytes go on `fds`, in order.
+    pub fn read_with_fds(&self, buf: &mut [u8], fds: &mut VecDeque<OwnedFd>) -> Result<usize, String> {
+        let space = unsafe { libc::CMSG_SPACE((4 * std::mem::size_of::<RawFd>()) as u32) } as usize;
+        let mut ctl = vec![0u64; space.div_ceil(8)];
+        #[cfg(target_os = "linux")]
+        let flags = libc::MSG_CMSG_CLOEXEC;
+        #[cfg(not(target_os = "linux"))]
+        let flags = 0;
+        loop {
+            let mut iov = libc::iovec { iov_base: buf.as_mut_ptr().cast(), iov_len: buf.len() };
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = ctl.as_mut_ptr().cast();
+            msg.msg_controllen = space as _;
+            let n = unsafe { libc::recvmsg(self.fd.as_raw_fd(), &mut msg, flags) };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                match e.raw_os_error() {
+                    Some(libc::EINTR) => continue,
+                    Some(libc::ECONNRESET | libc::EPIPE | libc::ENOTCONN) => return Ok(0),
+                    _ => return Err(format!("read failed: {e}")),
+                }
+            }
+            // Take ownership of every fd first, so an error below leaks none.
+            unsafe {
+                let mut c = libc::CMSG_FIRSTHDR(&msg);
+                while !c.is_null() {
+                    if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
+                        let bytes = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                        let data = libc::CMSG_DATA(c).cast::<RawFd>();
+                        for i in 0..bytes / std::mem::size_of::<RawFd>() {
+                            let raw = std::ptr::read_unaligned(data.add(i));
+                            // macOS has no MSG_CMSG_CLOEXEC.
+                            #[cfg(not(target_os = "linux"))]
+                            libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
+                            fds.push_back(OwnedFd::from_raw_fd(raw));
+                        }
+                    }
+                    c = libc::CMSG_NXTHDR(&msg, c);
+                }
+            }
+            if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+                return Err("read failed: MSG_CTRUNC, more fds arrived than fit".into());
+            }
+            return Ok(n as usize);
+        }
+    }
+
     /// Ends every read and write in progress, so a blocked reader returns 0 and the other end
     /// sees the socket close.
     pub fn shutdown(&self) {
@@ -763,6 +855,86 @@ mod tests {
         std::fs::DirBuilder::new().mode(mode).create(&d).unwrap();
         std::fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
         Scratch(d)
+    }
+
+    /// Two connected ends, no listener needed.
+    fn pair() -> (Pipe, Pipe) {
+        let mut sv = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, sv.as_mut_ptr()) }, 0);
+        unsafe { (Pipe { fd: OwnedFd::from_raw_fd(sv[0]) }, Pipe { fd: OwnedFd::from_raw_fd(sv[1]) }) }
+    }
+
+    fn os_pipe() -> (OwnedFd, OwnedFd) {
+        let mut p = [0 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(p.as_mut_ptr()) }, 0);
+        unsafe { (OwnedFd::from_raw_fd(p[0]), OwnedFd::from_raw_fd(p[1])) }
+    }
+
+    fn read_n(fd: &OwnedFd, n: usize) -> Vec<u8> {
+        let mut b = vec![0u8; n];
+        let got = unsafe { libc::read(fd.as_raw_fd(), b.as_mut_ptr().cast(), n) };
+        assert_eq!(got, n as isize);
+        b
+    }
+
+    fn read_all_frame(p: &Pipe, fds: &mut VecDeque<OwnedFd>, n: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        while out.len() < n {
+            let mut b = [0u8; 64];
+            let k = p.read_with_fds(&mut b, fds).unwrap();
+            assert!(k > 0);
+            out.extend_from_slice(&b[..k]);
+        }
+        out
+    }
+
+    #[test]
+    fn an_fd_crosses_the_socket() {
+        let (a, b) = pair();
+        let (r, w) = os_pipe();
+        a.write_all_with_fd(b"frame-bytes", unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) }).unwrap();
+        let mut fds = VecDeque::new();
+        assert_eq!(read_all_frame(&b, &mut fds, 11), b"frame-bytes");
+        assert_eq!(fds.len(), 1);
+        let got = fds.pop_front().unwrap();
+        let n = unsafe { libc::write(got.as_raw_fd(), b"hi".as_ptr().cast(), 2) };
+        assert_eq!(n, 2);
+        assert_eq!(read_n(&r, 2), b"hi");
+        // The received copy is close-on-exec.
+        assert_ne!(unsafe { libc::fcntl(got.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+    }
+
+    #[test]
+    fn two_fds_arrive_in_order() {
+        let (a, b) = pair();
+        let (r1, w1) = os_pipe();
+        let (r2, w2) = os_pipe();
+        a.write_all_with_fd(b"one", unsafe { BorrowedFd::borrow_raw(w1.as_raw_fd()) }).unwrap();
+        a.write_all_with_fd(b"two", unsafe { BorrowedFd::borrow_raw(w2.as_raw_fd()) }).unwrap();
+        let mut fds = VecDeque::new();
+        assert_eq!(read_all_frame(&b, &mut fds, 6), b"onetwo");
+        assert_eq!(fds.len(), 2);
+        for (fd, word) in fds.iter().zip([b"1", b"2"]) {
+            unsafe { libc::write(fd.as_raw_fd(), word.as_ptr().cast(), 1) };
+        }
+        assert_eq!(read_n(&r1, 1), b"1");
+        assert_eq!(read_n(&r2, 1), b"2");
+    }
+
+    #[test]
+    fn a_plain_read_still_works_beside_fds() {
+        let (a, b) = pair();
+        let (_r, w) = os_pipe();
+        a.write_all(b"plain").unwrap();
+        let mut buf = [0u8; 16];
+        assert_eq!(b.read(&mut buf).unwrap(), 5);
+        a.write_all_with_fd(b"xyz", unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) }).unwrap();
+        let mut fds = VecDeque::new();
+        assert_eq!(read_all_frame(&b, &mut fds, 3), b"xyz");
+        assert_eq!(fds.len(), 1);
+        a.write_all(b"after").unwrap();
+        assert_eq!(b.read_with_fds(&mut buf, &mut fds).unwrap(), 5);
+        assert_eq!(fds.len(), 1);
     }
 
     #[test]

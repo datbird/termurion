@@ -11,11 +11,14 @@ use std::collections::VecDeque;
 /// SSH transport, `ssh_transport::HOST_VERSION`). Version 5 adds `Goodbye`: a client that leaves
 /// on purpose says so, so the host can tell it from a client that vanished. Version 6 adds
 /// `Consumed` and `Detach`: flow control, so a flood waits on the app instead of piling up in
-/// memory.
-pub const VERSION: u32 = 6;
+/// memory. Version 7 adds `Direct`, `Handover`, `HandoverFailed` and `Released`: the app reads a
+/// session's pty itself.
+pub const VERSION: u32 = 7;
 pub const MIN_VERSION: u32 = 1;
 /// The first version whose client acks output and whose host holds a session at `WINDOW`.
 pub const FLOW_VERSION: u32 = 6;
+/// The first version that can hand a session's pty to the app.
+pub const DIRECT_VERSION: u32 = 7;
 /// Bytes the host sends a session's client past its last ack before it stops reading.
 pub const WINDOW: u64 = 2 << 20;
 /// The client acks once it has taken this many bytes past its last ack.
@@ -84,6 +87,15 @@ pub enum Msg {
     /// Version 6, Termurion to the host: nothing here shows the session any more (an attach
     /// that timed out). It runs on into its ring, never held.
     Detach { id: u64 },
+    /// Version 7, Termurion to the host: hand me this attached session's pty.
+    Direct { id: u64 },
+    /// Version 7, the host to Termurion: the session's pty master rides on this frame's first
+    /// byte as SCM_RIGHTS. Every `Output` of the session before it ends at `offset`.
+    Handover { id: u64, offset: u64 },
+    /// Version 7, the host to Termurion: the pty stays with the host, for `reason`.
+    HandoverFailed { id: u64, reason: String },
+    /// Version 7, Termurion to the host: it stopped reading the pty and closed its copy.
+    Released { id: u64 },
 }
 
 /// Field writers: integers little-endian, byte strings with a u32 length.
@@ -186,6 +198,10 @@ pub fn encode(m: &Msg) -> Vec<u8> {
         }
         Msg::Launched { tag, id, pid } => w.u8(4).u64(*tag).u64(*id).u32(*pid),
         Msg::LaunchFailed { tag, error } => w.u8(5).u64(*tag).str(error),
+        Msg::Direct { id } => w.u8(25).u64(*id),
+        Msg::Handover { id, offset } => w.u8(26).u64(*id).u64(*offset),
+        Msg::HandoverFailed { id, reason } => w.u8(27).u64(*id).str(reason),
+        Msg::Released { id } => w.u8(28).u64(*id),
         Msg::Attach { id, since } => w.u8(6).u64(*id).u64(*since),
         Msg::Attached { id, from, dropped } => w.u8(7).u64(*id).u64(*from).u8(*dropped as u8),
         Msg::Write { id, bytes } => w.u8(8).u64(*id).bytes(bytes),
@@ -268,6 +284,10 @@ fn decode(payload: &[u8]) -> Result<Msg, String> {
         22 => Msg::Goodbye,
         23 => Msg::Consumed { id: r.u64()?, offset: r.u64()? },
         24 => Msg::Detach { id: r.u64()? },
+        25 => Msg::Direct { id: r.u64()? },
+        26 => Msg::Handover { id: r.u64()?, offset: r.u64()? },
+        27 => Msg::HandoverFailed { id: r.u64()?, reason: r.str()? },
+        28 => Msg::Released { id: r.u64()? },
         t => return Err(format!("unknown message {t}")),
     };
     if !r.0.is_empty() {
@@ -388,13 +408,17 @@ mod tests {
             Msg::Goodbye,
             Msg::Consumed { id: 9, offset: 1 << 40 },
             Msg::Detach { id: 9 },
+            Msg::Direct { id: 9 },
+            Msg::Handover { id: 9, offset: 1 << 40 },
+            Msg::HandoverFailed { id: 9, reason: "no pty".into() },
+            Msg::Released { id: 9 },
         ]
     }
 
     #[test]
     fn messages_round_trip() {
         // Version 4 hosts take LaunchWith, version 5 Goodbye, version 6 Consumed; version 1 is still spoken.
-        assert_eq!((VERSION, MIN_VERSION), (6, 1));
+        assert_eq!((VERSION, MIN_VERSION), (7, 1));
         let mut d = Decoder::default();
         for m in all() {
             d.push(&encode(&m));
@@ -412,7 +436,17 @@ mod tests {
         d.push(&encode(&m));
         assert_eq!(d.next(), Some(Ok(m)));
         assert_eq!(d.next(), None);
-        assert_eq!((VERSION, MIN_VERSION), (6, 1));
+        assert_eq!((VERSION, MIN_VERSION), (7, 1));
+    }
+
+    #[test]
+    fn version_seven_tags_are_25_to_28() {
+        assert_eq!(DIRECT_VERSION, 7);
+        let tag = |m: Msg| encode(&m)[4];
+        assert_eq!(tag(Msg::Direct { id: 1 }), 25);
+        assert_eq!(tag(Msg::Handover { id: 1, offset: 2 }), 26);
+        assert_eq!(tag(Msg::HandoverFailed { id: 1, reason: String::new() }), 27);
+        assert_eq!(tag(Msg::Released { id: 1 }), 28);
     }
 
     #[test]
