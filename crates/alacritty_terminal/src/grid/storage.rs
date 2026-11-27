@@ -160,25 +160,6 @@ impl<T> Storage<T> {
         self.zero = (self.zero as isize + count + len as isize) as usize % len;
     }
 
-    /// Termurion patch 44: the row the next one-line scroll recycles (the oldest one), once the
-    /// ring is full. None while the history is still growing, as then a new row is added instead.
-    #[inline]
-    pub fn next_recycled(&self) -> Option<usize> {
-        let len = self.inner.len();
-        if self.len != len || len < 2 {
-            return None;
-        }
-        Some(if self.zero == 0 { len - 1 } else { self.zero - 1 })
-    }
-
-    /// Termurion patch 44: start fetching the cells of the row that will be recycled next.
-    #[inline]
-    pub fn prefetch_next_recycled(&self) {
-        if let Some(i) = self.next_recycled() {
-            self.inner[i].prefetch();
-        }
-    }
-
     /// Rotate all existing lines down in history.
     ///
     /// This is a faster, specialized version of [`rotate_left`].
@@ -326,28 +307,6 @@ mod tests {
         assert_eq!(storage.len, 1);
         assert_eq!(storage.inner.len(), 3);
         assert_eq!(storage.zero, 2);
-    }
-
-    // Termurion patch 44: the prefetch aims at the row the next scroll recycles.
-    #[test]
-    fn next_recycled_is_what_rotate_recycles_next() {
-        for len in [3usize, 4, 7, 10] {
-            let mut storage = Storage::<char>::with_capacity(len, 1);
-            for step in 0..(2 * len) {
-                let guess = storage.next_recycled();
-                storage.rotate(-1);
-                // The bottom line after a scroll is the row that scrolled in.
-                let recycled = storage.compute_index(Line(len as i32 - 1));
-                assert_eq!(guess, Some(recycled), "len {len} step {step}");
-            }
-        }
-    }
-
-    #[test]
-    fn next_recycled_waits_for_a_full_ring() {
-        let mut storage = Storage::<char>::with_capacity(4, 1);
-        storage.shrink_lines(2);
-        assert_eq!(storage.next_recycled(), None);
     }
 
     /// Grow the buffer one line at the end of the buffer.

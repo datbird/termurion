@@ -63,22 +63,6 @@ impl<T: PartialEq> PartialEq for Row<T> {
     }
 }
 
-impl<T> Row<T> {
-    /// Termurion patch 44: ask the CPU to fetch the cells a reset will write, up to
-    /// `PREFETCH_LINES` cache lines of the dirty span, so they arrive while the current line parses.
-    #[inline]
-    pub fn prefetch(&self) {
-        let bytes = (self.occ * std::mem::size_of::<T>()).min(PREFETCH_LINES * 64);
-        let base = self.inner.as_ptr() as *const u8;
-        let mut at = 0;
-        while at < bytes {
-            // SAFETY: `at` stays inside the occupied span of `inner`.
-            prefetch_write(unsafe { base.add(at) });
-            at += 64;
-        }
-    }
-}
-
 impl<T: Default> Row<T> {
     /// Create a new terminal row.
     ///
@@ -491,24 +475,6 @@ impl<T> IndexMut<RangeToInclusive<Column>> for Row<T> {
         self.occ = max(self.occ, *index.end + 1);
         &mut self.inner[..=(index.end.0)]
     }
-}
-
-/// Cache lines of a row to prefetch (the dirty span, capped).
-const PREFETCH_LINES: usize = 64;
-
-/// Termurion patch 44: a prefetch hint, nothing on other targets.
-#[inline(always)]
-fn prefetch_write(p: *const u8) {
-    #[cfg(target_arch = "x86_64")]
-    unsafe {
-        core::arch::x86_64::_mm_prefetch(p as *const i8, core::arch::x86_64::_MM_HINT_T0)
-    }
-    #[cfg(target_arch = "aarch64")]
-    unsafe {
-        core::arch::asm!("prfm pstl1keep, [{0}]", in(reg) p, options(nostack, readonly, preserves_flags))
-    }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
-    let _ = p;
 }
 
 #[cfg(test)]
