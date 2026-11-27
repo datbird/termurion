@@ -315,6 +315,8 @@ printf 'config\tworkload\tpass\twall_s\tcpu_pct\tws_pct\tfps\tmb_s\tother_pct\tf
 cat > "$B/shell.sh" <<'EOF'
 #!/bin/sh
 tty > "$(dirname "$0")/tty.$1"
+# The workload text is UTF-8 bytes: the shell and what it starts run in a UTF-8 locale on any target.
+export LANG=C.UTF-8 LC_ALL=C.UTF-8
 export PS1="bench % "
 exec bash --norc --noprofile
 EOF

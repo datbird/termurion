@@ -116,6 +116,8 @@ trap 'rm -rf "$stage"' EXIT
 cat > "$stage/shell.sh" <<'EOF'
 #!/bin/sh
 tty > "$HOME/termbench/tty.$1"
+# The workload text is UTF-8 bytes: the shell and what it starts run in a UTF-8 locale on any target.
+export LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8
 export PS1="bench %% "
 exec /bin/zsh -f
 EOF
