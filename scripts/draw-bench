@@ -428,11 +428,19 @@ EOF
 EOT
 chmod +x "$D/restore.sh"
 sync
-printf 'bench started %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" > "$D/IN-PROGRESS"
+printf 'bench started %s pid %s start %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$BENCH_PID" "$BENCH_START" > "$D/IN-PROGRESS"
 EOF
 } > "$stage/backup-full.sh"
 
 vm 'true' || { echo "draw-bench: cannot reach $host" >&2; exit 2; }
+# One bench at a time: a marker (in the VM) whose pid still runs here with the recorded start time is a live
+# bench, and this start (a dry run too) refuses before it restores or stops anything.
+mk=$(vm "cat $BK/IN-PROGRESS 2>/dev/null")
+lp=$(printf '%s\n' "$mk" | sed -n 's/.* pid \([0-9][0-9]*\).*/\1/p' | head -1)
+ls=$(printf '%s\n' "$mk" | sed -n 's/.* start \([^ ]*\)$/\1/p' | head -1)
+if [ -n "$lp" ] && [ -n "$ls" ] && [ "$(ps -o lstart= -p "$lp" 2> /dev/null | tr -s ' ' _ | sed 's/^_//;s/_$//')" = "$ls" ]; then
+    echo "draw-bench: a bench is already running (pid $lp)" >&2; exit 3
+fi
 vm 'mkdir -p ~/termbench'
 vm 'cat > ~/termbench/own.sh' < "$stage/own.sh"
 # What an earlier, killed bench left running (by pid and start time only).
@@ -468,7 +476,7 @@ if [ -n "${foreign// /}" ]; then
     if [ "$killex" = 1 ]; then echo "draw-bench: --kill-existing: stopping pids $foreign" >&2; vm 'sh ~/termbench/own.sh killall'
     else echo "draw-bench: a terminal it would measure is already running in the VM (pids $foreign); close it or pass --kill-existing" >&2; exit 2; fi
 fi
-vm 'sh -s' < "$stage/backup-full.sh" || { echo "draw-bench: cannot back up the settings on $host" >&2; exit 2; }
+vm "BENCH_PID=$$ BENCH_START=$(ps -o lstart= -p $$ | tr -s ' ' _ | sed 's/^_//;s/_$//') sh -s" < "$stage/backup-full.sh" || { echo "draw-bench: cannot back up the settings on $host" >&2; exit 2; }
 # The controller's copies (for building the bench settings) come from that backup.
 vm "cat $BK/files/profiles.toml" > "$saved/profiles.toml"
 vm "cat $BK/files/settings.toml" > "$saved/settings.toml"

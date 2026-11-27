@@ -301,6 +301,15 @@ function Stop-Tracked {
     if (Test-Path -LiteralPath $pidFile) { Clear-Content -LiteralPath $pidFile }
 }
 
+# One bench at a time: a marker whose pid still runs with the recorded start time is a live bench, and this
+# start (a dry run too) refuses before it restores or stops anything of that run.
+if (Test-Path -LiteralPath $marker) {
+    $mk = "$((Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue) -join ' ')"
+    if ($mk -match ' pid (\d+) start (\d+)') {
+        $lp = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue
+        if ($lp -and "$(Start-Of $lp)" -eq $Matches[2]) { [Console]::Error.WriteLine("draw-bench-win: a bench is already running (pid $($Matches[1]))"); exit 3 }
+    }
+}
 # An earlier run that was killed left its marker: put its saved settings back before anything else.
 # Its terminals are left alone here; only the settings go back.
 if (Test-Path -LiteralPath $marker) {
@@ -440,7 +449,7 @@ foreach ($f in $files) {
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p (Join-Path $saved $f) -ErrorAction Stop }
     else { New-Item -ItemType File -Force -Path (Join-Path $saved $f) | Out-Null; New-Item -ItemType File -Force -Path (Join-Path $saved "$f.absent") | Out-Null }
 }
-"bench started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') pid $PID" | Set-Content -Encoding ASCII $marker
+"bench started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') pid $PID start $(Start-Of (Get-Process -Id $PID))" | Set-Content -Encoding ASCII $marker
 function Quit-Ours {
     # Only what this bench (or the killed one before it) started, by pid and start time.
     Stop-Tracked

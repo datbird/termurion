@@ -272,6 +272,15 @@ EOF
 
 # The terminals and files of the earlier run are left alone here (the guard below refuses to go on
 # while any bench terminal still runs); only the settings are put back.
+# One bench at a time: a marker whose pid still runs with the recorded start time is a live bench, and this
+# start (a dry run too) refuses; it must not restore or stop anything of that run.
+if [ -e "$BK/IN-PROGRESS" ]; then
+    lp=$(sed -n 's/.* pid \([0-9][0-9]*\).*/\1/p' "$BK/IN-PROGRESS" | head -1)
+    ls=$(sed -n 's/.* start \([^ ]*\)$/\1/p' "$BK/IN-PROGRESS" | head -1)
+    if [ -n "$lp" ] && [ -n "$ls" ] && [ "$(ps -o lstart= -p "$lp" 2> /dev/null | tr -s ' ' _ | sed 's/^_//;s/_$//')" = "$ls" ]; then
+        echo "draw-bench-linux: a bench is already running (pid $lp)" >&2; exit 3
+    fi
+fi
 if [ -e "$BK/IN-PROGRESS" ]; then
     echo "draw-bench-linux: an earlier bench died ($(tr '\n' ' ' < "$BK/IN-PROGRESS")); restoring its saved settings first" >&2
     if sh "$BK/restore.sh"; then echo "draw-bench-linux: earlier settings restored" >&2
@@ -416,7 +425,7 @@ take_backup() {
     write_restore_script
     sync
     # The marker goes in last and before the first change: if it exists, the backup is complete.
-    printf 'bench started %s pid %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$$" > "$BK/IN-PROGRESS"
+    printf 'bench started %s pid %s start %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$$" "$(ps -o lstart= -p $$ | tr -s ' ' _ | sed 's/^_//;s/_$//')" > "$BK/IN-PROGRESS"
 }
 take_backup
 
