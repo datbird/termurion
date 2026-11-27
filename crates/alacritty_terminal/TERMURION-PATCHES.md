@@ -250,4 +250,9 @@ test data) is left out. Changes:
     a flood). Same result: `GridCell::reset` never depended on the old cell. `reset_per_cell`
     stays under `#[cfg(test)]` as the oracle (`bulk_reset_tests`).
 
+44. `term/mod.rs`: `input_ascii` builds one cell from the template per row segment (one clone of its
+    `extra`) and writes each character into copies of it; with no `extra` a cell only drops one it
+    already held. Same cells as before. `one_extra_clone_per_run` counts the clones (test-only
+    `ASCII_EXTRA_CLONES`).
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

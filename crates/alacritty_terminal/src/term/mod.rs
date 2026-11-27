@@ -1797,8 +1797,14 @@ impl<T: EventListener> Handler for Term<T> {
                 row.block = self.block;
             }
 
+            // Termurion patch 44: one cell built from the template per segment; each written cell
+            // takes a copy of it, so the template's `extra` is cloned once here, not looked up per cell.
             let template = &self.grid.cursor.template;
-            let (fg, bg, flags, extra) = (template.fg, template.bg, template.flags, template.extra.clone());
+            let proto = Cell { c: ' ', fg: template.fg, bg: template.bg, flags: template.flags, extra: template.extra.clone() };
+            #[cfg(test)]
+            if proto.extra.is_some() {
+                ASCII_EXTRA_CLONES.with(|n| n.set(n.get() + 1));
+            }
             let wide = Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER;
             let any_wide = self.grid[line][Column(col)..Column(col + n)].iter().any(|cell| cell.flags.intersects(wide));
             if any_wide {
@@ -1811,19 +1817,32 @@ impl<T: EventListener> Handler for Term<T> {
                     }
                     let cell = &mut self.grid[line][column];
                     cell.c = charset.map(*b as char);
-                    cell.fg = fg;
-                    cell.bg = bg;
-                    cell.flags = flags;
-                    cell.extra = extra.clone();
+                    cell.fg = proto.fg;
+                    cell.bg = proto.bg;
+                    cell.flags = proto.flags;
+                    cell.extra = proto.extra.clone();
                 }
             } else {
                 let cells = &mut self.grid[line][Column(col)..Column(col + n)];
-                for (cell, b) in cells.iter_mut().zip(segment) {
-                    cell.c = charset.map(*b as char);
-                    cell.fg = fg;
-                    cell.bg = bg;
-                    cell.flags = flags;
-                    cell.extra = extra.clone();
+                if proto.extra.is_none() {
+                    // The usual case: no extra to clone, and only a cell that held one pays to drop it.
+                    for (cell, b) in cells.iter_mut().zip(segment) {
+                        cell.c = charset.map(*b as char);
+                        cell.fg = proto.fg;
+                        cell.bg = proto.bg;
+                        cell.flags = proto.flags;
+                        if cell.extra.is_some() {
+                            cell.extra = None;
+                        }
+                    }
+                } else {
+                    for (cell, b) in cells.iter_mut().zip(segment) {
+                        cell.c = charset.map(*b as char);
+                        cell.fg = proto.fg;
+                        cell.bg = proto.bg;
+                        cell.flags = proto.flags;
+                        cell.extra = proto.extra.clone();
+                    }
                 }
             }
 
@@ -3245,6 +3264,10 @@ impl From<bool> for ModeState {
 /// This returns the current terminal version as a unique number based on alacritty_terminal's
 /// semver version. The different versions are padded to ensure that a higher semver version will
 /// always report a higher version number.
+// Termurion patch 44: template `extra` clones made by `input_ascii` (tests only).
+#[cfg(test)]
+thread_local!(static ASCII_EXTRA_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
 #[cfg(test)]
 fn version_number(mut version: &str) -> usize {
     if let Some(separator) = version.rfind('-') {
@@ -3473,6 +3496,28 @@ mod tests {
     use crate::term::cell::{Cell, Flags};
     use crate::term::test::TermSize;
     use crate::vte::ansi::{self, CharsetIndex, Handler, StandardCharset};
+
+
+    // Termurion patch 44: a run's cells share one template, cloned once per row segment.
+    #[test]
+    fn one_extra_clone_per_run() {
+        let size = TermSize::new(100, 5);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut tpl = Cell::default();
+        tpl.set_hyperlink(Some(crate::term::cell::Hyperlink::new(Some("id"), "http://x".to_string())));
+        let extra = tpl.extra.clone().unwrap();
+        term.grid.cursor.template.extra = Some(extra.clone());
+        let before = Arc::strong_count(&extra);
+        ASCII_EXTRA_CLONES.with(|n| n.set(0));
+        let run = "a".repeat(200);
+        term.input_ascii(&run);
+        // 200 cells over two full rows and a 0-cell remainder is 2 segments.
+        assert_eq!(ASCII_EXTRA_CLONES.with(|n| n.get()), 2);
+        let held = (0..2).map(|l| (0..100).filter(|c| term.grid[Line(l)][Column(*c)].extra.is_some()).count()).sum::<usize>();
+        assert_eq!(held, 200);
+        assert_eq!(Arc::strong_count(&extra) - before, 200);
+        assert_eq!(term.grid[Line(1)][Column(99)].c, 'a');
+    }
 
     #[test]
     fn scroll_display_page_up() {
