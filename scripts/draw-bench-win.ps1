@@ -72,6 +72,8 @@ $ErrorActionPreference = 'Stop'
 
 $fxIds = 'aurora', 'cyber', 'embers', 'fireworks', 'glitch', 'hologram', 'katana', 'lightning', 'mecha', 'neon', 'phosphor', 'shockwave', 'teleport'
 $COLS = 220; $ROWS = 63; $X = 60; $Y = 40
+# powershell -File hands a,b over as one string: split on commas so -Workloads a,b works there too.
+$Workloads = @($Workloads | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($Workloads.Count -eq 0) { if ($env:DRAW_BENCH_WL) { $Workloads = $env:DRAW_BENCH_WL -split '\s+' } else { $Workloads = 'idle', 'stream20', 'claude', 'flood' } }
 if ($Config.Count -eq 0) {
     $Config = @('termurion') + @($fxIds | ForEach-Object { "termurion-fx-$_" }) + @('windows-terminal', 'wezterm')
