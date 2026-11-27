@@ -26,7 +26,10 @@
 # $env:DRAW_BENCH_TERMURION, else %LOCALAPPDATA%\Programs\Termurion, so two builds can be compared.
 # Safety: it refuses to start while any process it would measure is already running (it only ever
 # stops what it started), unless -KillExisting is given. Every Termurion setting it touches is
-# saved first and put back on exit. Work files live in %LOCALAPPDATA%\draw-bench.
+# saved first, in %LOCALAPPDATA%\draw-bench-backup with an IN-PROGRESS marker (when the bench
+# started), and put back on every way out the language allows (exit, error, Ctrl-C). If the process
+# is killed outright (a scheduled task stopped, Stop-Process, a crash) the marker stays and the next
+# start restores that backup first. Work files live in %LOCALAPPDATA%\draw-bench.
 #
 # Usage: scripts/draw-bench-win.ps1 [-Secs N] [-Passes N] [-Out DIR] [-Termurion PATH]
 #            [-PresentMon PATH] [-WezTerm PATH] [-Workloads a,b] [-NoisePct N] [-DryRun] [-KillExisting] [CONFIG...]
@@ -118,6 +121,37 @@ foreach ($cfg in $Config) {
 Write-Output ("runs: {0} measured runs ({1} configs x {2} passes x {3} workloads), {4} config(s) skipped" -f ($planRuns * $Passes * $Workloads.Count), $planRuns, $Passes, $Workloads.Count, $planSkip)
 Write-Output "each run waits for a quiet machine (no build), measures ${Secs}s, repeats up to 8 times if noisy"
 if ($DryRun) { Write-Output 'dry run: nothing was started or changed'; exit 0 }
+
+# --- settings, saved and put back ----------------------------------------------------------
+# What the bench changes is copied to $backup first and $backup\IN-PROGRESS says a bench is
+# running. Restore-Backup puts it all back and removes the marker only when every file went back.
+
+$tcfg = Join-Path $env:APPDATA 'Termurion'
+$backup = Join-Path $env:LOCALAPPDATA 'draw-bench-backup'
+$saved = Join-Path $backup 'files'
+$marker = Join-Path $backup 'IN-PROGRESS'
+$files = 'profiles.toml', 'settings.toml', 'state'
+
+function Restore-Backup {
+    $ok = $true
+    foreach ($f in $files) {
+        $s = Join-Path $saved $f; $t = Join-Path $tcfg $f
+        try {
+            if (Test-Path -LiteralPath "$s.absent") { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
+            else { New-Item -ItemType Directory -Force -Path $tcfg | Out-Null; Copy-Item -LiteralPath $s $t -Force -ErrorAction Stop }
+        } catch { $ok = $false; [Console]::Error.WriteLine("draw-bench-win: could not put back ${f}: $($_.Exception.Message)") }
+    }
+    if ($ok) { Remove-Item -LiteralPath $marker -Force -ErrorAction SilentlyContinue }
+    return $ok
+}
+
+# An earlier run that was killed left its marker: put its saved settings back before anything else.
+# Its terminals are left alone here; only the settings go back.
+if (Test-Path -LiteralPath $marker) {
+    [Console]::Error.WriteLine("draw-bench-win: an earlier bench died ($((Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue) -join ' ')); restoring its saved settings first")
+    if (Restore-Backup) { [Console]::Error.WriteLine('draw-bench-win: earlier settings restored') }
+    else { [Console]::Error.WriteLine("draw-bench-win: could not restore the earlier backup in $backup; fix that first"); exit 2 }
+}
 
 # --- from here on it touches the machine ---------------------------------------------------
 
@@ -217,16 +251,17 @@ while ($true) {
 [IO.File]::WriteAllText((Join-Path $work 'shell.ps1'), $shell, $utf8)
 $shellPath = Join-Path $work 'shell.ps1'
 
-# --- settings, saved and put back ----------------------------------------------------------
+# --- the backup, taken before anything is changed ----------------------------------------------
 
-$tcfg = Join-Path $env:APPDATA 'Termurion'
-$saved = Join-Path $Out 'saved-settings'
+# The backup, before the first change; the marker goes in last (if it exists the backup is complete).
+if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $saved | Out-Null
-$files = 'profiles.toml', 'settings.toml', 'state'
 foreach ($f in $files) {
     $p = Join-Path $tcfg $f
-    if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p (Join-Path $saved $f) }
+    if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p (Join-Path $saved $f) -ErrorAction Stop }
+    else { New-Item -ItemType File -Force -Path (Join-Path $saved $f) | Out-Null; New-Item -ItemType File -Force -Path (Join-Path $saved "$f.absent") | Out-Null }
 }
+"bench started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') pid $PID" | Set-Content -Encoding ASCII $marker
 $script:owned = @()
 function Quit-Ours {
     foreach ($p in $script:owned) { if ($p -and -not $p.HasExited) { try { $p.Kill() } catch {} } }
@@ -238,11 +273,8 @@ function Quit-Ours {
 }
 function Restore-Settings {
     Quit-Ours
-    foreach ($f in $files) {
-        $s = Join-Path $saved $f; $t = Join-Path $tcfg $f
-        if (Test-Path -LiteralPath $s) { Copy-Item -LiteralPath $s $t -Force } else { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
-    }
-    [Console]::Error.WriteLine('draw-bench-win: settings restored')
+    if (Restore-Backup) { [Console]::Error.WriteLine('draw-bench-win: settings restored') }
+    else { [Console]::Error.WriteLine("draw-bench-win: RESTORE FAILED; the backup stays in $backup and the next start retries") }
 }
 
 # --- measuring -----------------------------------------------------------------------------

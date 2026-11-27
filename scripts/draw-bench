@@ -30,7 +30,10 @@
 # for 30 s.
 #
 # Needs: ssh funtimes, the apps in /Applications there, `vw read "funtimes VM"` for sudo (dtrace).
-# Every terminal setting it touches is saved first and put back on exit.
+# Every terminal setting it touches is saved first, in ~/termbench-backup in the VM itself, with an
+# IN-PROGRESS marker (when the bench started), and put back on every way out (exit, error, Ctrl-C,
+# TERM, HUP). If this script is killed hard (kill -9), the marker stays in the VM and the next start
+# restores that backup first.
 # Usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--out DIR] [CONFIG...]
 #   --sample  also records a `sample` profile of the terminal during stream20, claude and flood (CPU
 #             numbers of those runs carry the profiler's cost; they are marked "sampled").
@@ -199,11 +202,75 @@ EOF
 TSUP='Library/Application Support/Termurion'
 saved="$out/saved-settings"
 mkdir -p "$saved"
-vm "cat \"\$HOME/$TSUP/profiles.toml\"" > "$saved/profiles.toml" || { echo "draw-bench: cannot read Termurion's profiles on $host" >&2; exit 2; }
-vm "cat \"\$HOME/$TSUP/settings.toml\"" > "$saved/settings.toml"
-vm "cat \"\$HOME/$TSUP/state\" 2>/dev/null" > "$saved/state"
-vm 'cat ~/.config/ghostty/config 2>/dev/null' > "$saved/ghostty-config"
-vm 'defaults read com.googlecode.iterm2 "Default Bookmark Guid" 2>/dev/null' > "$saved/iterm2-default-guid"
+BK='$HOME/termbench-backup'
+
+# The step that puts everything back, in the VM next to the backup, so it works on its own after
+# any crash. It removes the IN-PROGRESS marker only when every piece went back.
+cat > "$stage/restore.sh" <<'EOF'
+#!/bin/sh
+D=$(cd "$(dirname "$0")" && pwd)
+ok=1
+while IFS="$(printf '\t')" read -r n target; do
+    [ -n "$n" ] || continue
+    if [ -e "$D/files/$n.absent" ]; then rm -f "$target" || ok=0
+    else mkdir -p "$(dirname "$target")" && cp -p "$D/files/$n" "$target" || ok=0; fi
+done < "$D/manifest.tsv"
+while IFS="$(printf '\t')" read -r k t v; do
+    [ -n "$k" ] || continue
+    case "$t" in
+        ABSENT) defaults delete com.googlecode.iterm2 "$k" 2>/dev/null; true ;;
+        boolean) if [ "$v" = 1 ]; then v=true; else v=false; fi; defaults write com.googlecode.iterm2 "$k" -bool "$v" || ok=0 ;;
+        *) defaults write com.googlecode.iterm2 "$k" -string "$v" || ok=0 ;;
+    esac
+done < "$D/defaults.tsv"
+[ "$ok" = 1 ] && rm -f "$D/IN-PROGRESS"
+[ "$ok" = 1 ]
+EOF
+
+# The backup, taken in the VM before anything is changed; the marker goes in last.
+cat > "$stage/backup.sh" <<'EOF'
+#!/bin/sh
+D="$HOME/termbench-backup"
+rm -rf "$D"; mkdir -p "$D/files"
+: > "$D/manifest.tsv"; : > "$D/defaults.tsv"
+save_file() { # NAME TARGET: copy the file, or note that there was none
+    if [ -e "$2" ]; then cp -p "$2" "$D/files/$1" || exit 1; else : > "$D/files/$1"; : > "$D/files/$1.absent"; fi
+    printf '%s\t%s\n' "$1" "$2" >> "$D/manifest.tsv"
+}
+T="$HOME/Library/Application Support/Termurion"
+save_file profiles.toml "$T/profiles.toml"
+save_file settings.toml "$T/settings.toml"
+save_file state "$T/state"
+save_file ghostty-config "$HOME/.config/ghostty/config"
+save_file iterm2-dynamic-profile "$HOME/Library/Application Support/iTerm2/DynamicProfiles/termbench.json"
+for k in "Default Bookmark Guid" PromptOnQuit SUEnableAutomaticChecks; do
+    if v=$(defaults read com.googlecode.iterm2 "$k" 2>/dev/null); then
+        t=$(defaults read-type com.googlecode.iterm2 "$k" | awk '{ print $NF }')
+        printf '%s\t%s\t%s\n' "$k" "$t" "$v" >> "$D/defaults.tsv"
+    else printf '%s\tABSENT\n' "$k" >> "$D/defaults.tsv"; fi
+done
+cat > "$D/restore.sh" <<'EOT'
+EOF
+# backup.sh carries restore.sh inside it, so the VM keeps its own copy next to the backup.
+{ cat "$stage/backup.sh"; cat "$stage/restore.sh"; cat <<'EOF'
+EOT
+chmod +x "$D/restore.sh"
+sync
+printf 'bench started %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" > "$D/IN-PROGRESS"
+EOF
+} > "$stage/backup-full.sh"
+
+vm 'true' || { echo "draw-bench: cannot reach $host" >&2; exit 2; }
+# An earlier run that died left its marker: put its saved settings back before anything else.
+if vm "test -e $BK/IN-PROGRESS"; then
+    echo "draw-bench: an earlier bench died ($(vm "cat $BK/IN-PROGRESS")); restoring its saved settings first" >&2
+    if vm "sh $BK/restore.sh"; then echo "draw-bench: earlier settings restored" >&2
+    else echo "draw-bench: could not restore the earlier backup in $BK on $host; fix that first" >&2; exit 2; fi
+fi
+vm 'sh -s' < "$stage/backup-full.sh" || { echo "draw-bench: cannot back up the settings on $host" >&2; exit 2; }
+# The controller's copies (for building the bench settings) come from that backup.
+vm "cat $BK/files/profiles.toml" > "$saved/profiles.toml"
+vm "cat $BK/files/settings.toml" > "$saved/settings.toml"
 
 quit_all() {
     vm 'for p in $(pgrep -x termurion) $(pgrep -x ghostty) $(pgrep -x iTerm2); do kill $p; done; sleep 2
@@ -212,18 +279,16 @@ quit_all() {
 }
 
 restore() {
+    trap '' INT TERM HUP
     quit_all
-    vm "cat > \"\$HOME/$TSUP/profiles.toml\"" < "$saved/profiles.toml"
-    vm "cat > \"\$HOME/$TSUP/settings.toml\"" < "$saved/settings.toml"
-    if [ -s "$saved/state" ]; then vm "cat > \"\$HOME/$TSUP/state\"" < "$saved/state"; else vm "rm -f \"\$HOME/$TSUP/state\""; fi
-    if [ -s "$saved/ghostty-config" ]; then vm 'cat > ~/.config/ghostty/config' < "$saved/ghostty-config"; else vm 'rm -f ~/.config/ghostty/config'; fi
-    vm 'rm -f ~/Library/Application\ Support/iTerm2/DynamicProfiles/termbench.json'
-    if [ -s "$saved/iterm2-default-guid" ]; then vm "defaults write com.googlecode.iterm2 'Default Bookmark Guid' '$(cat "$saved/iterm2-default-guid")'"; else vm 'defaults delete com.googlecode.iterm2 "Default Bookmark Guid" 2>/dev/null; true'; fi
+    if vm "sh $BK/restore.sh"; then echo "draw-bench: settings restored" >&2
+    else echo "draw-bench: RESTORE FAILED; the backup stays in $BK on $host and the next start retries" >&2; fi
     rm -rf "$stage"
-    echo "draw-bench: settings restored" >&2
 }
 trap restore EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 vm 'mkdir -p ~/termbench ~/.config/ghostty ~/Library/Application\ Support/iTerm2/DynamicProfiles'
 for f in shell.sh writer.pl run.sh; do vm "cat > ~/termbench/$f" < "$stage/$f"; done

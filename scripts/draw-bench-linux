@@ -30,7 +30,10 @@
 # lightning-cursor.glsl of the checkout holding this script ($DRAW_BENCH_REPO overrides it).
 # Safety: it refuses to start while any terminal it would measure is already running (it only
 # ever stops what it started), unless --kill-existing is given. Every setting it touches is saved
-# first and put back on exit. Work files live in $DRAW_BENCH_DIR (default ~/.cache/draw-bench).
+# first, in a backup folder on this machine ($DRAW_BENCH_BACKUP, default ~/.local/state/draw-bench-backup)
+# with an IN-PROGRESS marker, and put back on every way out (exit, error, Ctrl-C, TERM, HUP). If the
+# run is killed hard (kill -9, power loss) the marker stays, and the next start restores that backup
+# first. Work files live in $DRAW_BENCH_DIR (default ~/.cache/draw-bench).
 #
 # Usage: scripts/draw-bench-linux [--secs N] [--passes N] [--out DIR] [--termurion PATH]
 #                                 [--dry-run] [--kill-existing] [CONFIG...]
@@ -154,6 +157,59 @@ plan
 
 session_env > /dev/null || { echo "draw-bench-linux: no graphical session to open windows in" >&2; exit 2; }
 while IFS= read -r l; do export "$l"; done < <(session_env)
+
+# --- settings, saved and put back ----------------------------------------------------------
+# Everything the bench changes is copied to $BK first (on this machine, outside the run folder),
+# and $BK/IN-PROGRESS says a bench is running. $BK/restore.sh puts it all back and only then
+# removes the marker, so a run that died leaves the marker and the next start finishes the job.
+
+TCFG="${XDG_CONFIG_HOME:-$HOME/.config}/termurion"
+GCFG="${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config"
+APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
+BK="${DRAW_BENCH_BACKUP:-$HOME/.local/state/draw-bench-backup}"
+saved="$BK/files"
+
+# The restore step, kept next to the backup so it works on its own after any crash.
+write_restore_script() {
+    cat > "$BK/restore.sh" <<'EOF'
+#!/bin/sh
+# Puts back every setting the bench saved here, then removes the IN-PROGRESS marker.
+D=$(cd "$(dirname "$0")" && pwd)
+ok=1
+if [ -f "$D/manifest.tsv" ]; then
+    while IFS="$(printf '\t')" read -r n target; do
+        [ -n "$n" ] || continue
+        if [ -e "$D/files/$n.absent" ]; then rm -f "$target" || ok=0
+        else mkdir -p "$(dirname "$target")" && cp -p "$D/files/$n" "$target" || ok=0; fi
+    done < "$D/manifest.tsv"
+fi
+# A launcher entry the bench's own AppImage wrote (it points into the bench's folders): remove it.
+apps=$(cat "$D/apps-dir" 2>/dev/null)
+if [ -n "$apps" ] && [ -d "$apps" ]; then
+    for f in "$apps"/*ermurion*.desktop; do
+        [ -e "$f" ] || continue
+        grep -qxF "$f" "$D/desktop-before" 2>/dev/null && continue
+        grep -q 'draw-bench' "$f" && rm -f "$f"
+    done
+fi
+if [ -f "$D/pty-cols" ]; then
+    gsettings set org.gnome.Ptyxis default-columns "$(cat "$D/pty-cols")" || ok=0
+    gsettings set org.gnome.Ptyxis default-rows "$(cat "$D/pty-rows")" || ok=0
+fi
+[ "$ok" = 1 ] && rm -f "$D/IN-PROGRESS"
+[ "$ok" = 1 ]
+EOF
+    chmod +x "$BK/restore.sh"
+}
+
+# The terminals and files of the earlier run are left alone here (the guard below refuses to go on
+# while any bench terminal still runs); only the settings are put back.
+if [ -e "$BK/IN-PROGRESS" ]; then
+    echo "draw-bench-linux: an earlier bench died ($(tr '\n' ' ' < "$BK/IN-PROGRESS")); restoring its saved settings first" >&2
+    if sh "$BK/restore.sh"; then echo "draw-bench-linux: earlier settings restored" >&2
+    else echo "draw-bench-linux: could not restore the earlier backup in $BK; fix that first" >&2; exit 2; fi
+fi
+
 for n in $all_names; do
     if pgrep -u "$(id -u)" -x "$n" > /dev/null; then
         if [ "$killex" = 1 ]; then pkill -u "$(id -u)" -x "$n"; sleep 1
@@ -243,22 +299,37 @@ my @t = times;
 print "$bytes ", $t[0] + $t[1], "\n";
 EOF
 
-# --- settings, saved and put back ----------------------------------------------------------
+# --- the backup, taken before anything is changed -----------------------------------------
 
-TCFG="${XDG_CONFIG_HOME:-$HOME/.config}/termurion"
-GCFG="${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config"
-saved="$out/saved-settings"
-mkdir -p "$saved"
-cp "$TCFG/profiles.toml" "$saved/profiles.toml" 2>/dev/null || : > "$saved/profiles.toml"
-cp "$TCFG/settings.toml" "$saved/settings.toml" 2>/dev/null || : > "$saved/settings.toml"
-cp "$TCFG/state" "$saved/state" 2>/dev/null || : > "$saved/state"
-cp "$GCFG" "$saved/ghostty-config" 2>/dev/null || : > "$saved/ghostty-config"
-had_pty=0
-if command -v ptyxis > /dev/null && gsettings get org.gnome.Ptyxis default-columns > /dev/null 2>&1; then
-    had_pty=1
-    gsettings get org.gnome.Ptyxis default-columns > "$saved/pty-cols"
-    gsettings get org.gnome.Ptyxis default-rows > "$saved/pty-rows"
-fi
+take_backup() {
+    rm -rf "$BK"; mkdir -p "$saved"
+    : > "$BK/manifest.tsv"
+    save_file() { # NAME TARGET: copy the file, or note that there was none
+        if [ -e "$2" ]; then cp -p "$2" "$saved/$1"; else : > "$saved/$1"; : > "$saved/$1.absent"; fi
+        printf '%s\t%s\n' "$1" "$2" >> "$BK/manifest.tsv"
+    }
+    save_file profiles.toml "$TCFG/profiles.toml"
+    save_file settings.toml "$TCFG/settings.toml"
+    save_file state "$TCFG/state"
+    save_file ghostty-config "$GCFG"
+    # The launcher entries: the bench's AppImage may rewrite them on its first run.
+    printf '%s\n' "$APPS" > "$BK/apps-dir"
+    : > "$BK/desktop-before"
+    local f i=0
+    for f in "$APPS"/*ermurion*.desktop; do
+        [ -e "$f" ] || continue
+        i=$((i + 1)); save_file "desktop.$i" "$f"; echo "$f" >> "$BK/desktop-before"
+    done
+    if command -v ptyxis > /dev/null && gsettings get org.gnome.Ptyxis default-columns > /dev/null 2>&1; then
+        gsettings get org.gnome.Ptyxis default-columns > "$BK/pty-cols"
+        gsettings get org.gnome.Ptyxis default-rows > "$BK/pty-rows"
+    fi
+    write_restore_script
+    sync
+    # The marker goes in last and before the first change: if it exists, the backup is complete.
+    printf 'bench started %s pid %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$$" > "$BK/IN-PROGRESS"
+}
+take_backup
 
 mypids=()
 quit_ours() {
@@ -279,22 +350,15 @@ quit_ours() {
     mypids=()
 }
 restore() {
+    trap '' INT TERM HUP
     quit_ours
-    put_back() { # SAVED TARGET: put the file back, or remove it when there was none
-        if [ -s "$1" ]; then mkdir -p "$(dirname "$2")"; cp "$1" "$2"; else rm -f "$2"; fi
-    }
-    if [ -s "$saved/profiles.toml" ]; then put_back "$saved/profiles.toml" "$TCFG/profiles.toml"; fi
-    put_back "$saved/settings.toml" "$TCFG/settings.toml"
-    put_back "$saved/state" "$TCFG/state"
-    put_back "$saved/ghostty-config" "$GCFG"
-    if [ "$had_pty" = 1 ]; then
-        gsettings set org.gnome.Ptyxis default-columns "$(cat "$saved/pty-cols")"
-        gsettings set org.gnome.Ptyxis default-rows "$(cat "$saved/pty-rows")"
-    fi
-    echo "draw-bench-linux: settings restored" >&2
+    if sh "$BK/restore.sh"; then echo "draw-bench-linux: settings restored" >&2
+    else echo "draw-bench-linux: RESTORE FAILED; the backup stays in $BK and the next start retries" >&2; fi
 }
 trap restore EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 setup() {
     local cfg="$1" prog; prog=$(program_for "$cfg")
