@@ -5,12 +5,16 @@
 # under Windows PowerShell 5.1 and PowerShell 7. Same workloads, columns and output layout as
 # scripts/draw-bench (the macOS bench), so the tables compare directly.
 #
-#   cpu%   CPU time of the terminal's processes (app, session host, OpenConsole) per wall second
+#   cpu%   CPU time of the config's own processes per wall second: the app, its session host and the
+#          OpenConsole (or conhost) its ConPTY started, found by parentage from the config's own launch,
+#          never by name (a terminal the owner runs is never counted); the writer shell is left out
 #   ws%    the same for dwm.exe (the compositor; the column keeps draw-bench's name)
 #   fps    frames presented, counted by PresentMon when it is found (-PresentMon, or on PATH);
 #          Termurion keeps no frame log on disk, so without PresentMon the column is "-"
 #   MB/s   bytes the workload got into the console (only the flood is limited by the terminal)
-#   other% CPU of every other process during the run (noise; protected processes cannot be read)
+#   other% CPU of every other process during the run (noise; protected processes cannot be read). A run is
+#          repeated when it was higher than the same measure over the -BaseSecs (4) seconds before it by
+#          more than -NoisePct (100): a steady load does not count, a burst does
 #   RSS MB working set of the terminal's processes at the run's end
 # Workloads (identical to draw-bench): idle, stream20, claude, flood. -Workloads picks some.
 # The workload program runs inside the terminal, as a shell script (writer in the shell it starts);
@@ -20,6 +24,11 @@
 # teleport), windows-terminal, wezterm. Every Termurion config sets Effects animation to Smooth
 # (60 frames/s). A terminal that is not installed is skipped with a line saying so.
 #
+# windows-terminal: the real WindowsTerminal.exe, not the wt alias. A Windows Terminal started normally hands
+# its window to the owner's running one (one process for every window), so its CPU could not be told from the
+# owner's; an elevated one is a process of its own. So this config needs an elevated bench (a scheduled task
+# with highest privileges, or an administrator shell on the desktop) and is skipped with a line saying so
+# otherwise. Everything an elevated bench starts is elevated, in every config alike.
 # Window: 220 columns by 63 rows for every terminal. Windows Terminal and WezTerm get it from their
 # command line; Termurion from its Default profile (it picks its own place).
 # Termurion is -Termurion PATH (an exe, or the folder holding termurion.exe), else
@@ -63,7 +72,11 @@ param(
     [string[]]$Workloads = @(),
     [switch]$DryRun,
     [switch]$KillExisting,
-    [double]$NoisePct = 25,
+    # A run is noisy when the other processes used more than this much CPU (% of one core) than they did in
+    # the seconds before it started: a steady load does not count, only a burst does. The background on a
+    # busy machine swings by 50 to 100 points between two 20 s windows, so a gate below that never passes.
+    [double]$NoisePct = 100,
+    [double]$BaseSecs = 4,
     [string]$Effects = '3',
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$Config = @()
 )
@@ -121,22 +134,24 @@ function Program-For($cfg) {
     if ($cfg -eq 'termurion-base') { return Find-Termurion $Baseline 'Programs\Termurion-1.1.12' }
     if ($cfg -like 'termurion*') { return Find-Termurion $Termurion 'Programs\Termurion' }
     if ($cfg -eq 'pty-ceiling') { return Find-Ceiling }
-    if ($cfg -eq 'windows-terminal') { return Find-Exe 'wt.exe' '' @() }
+    if ($cfg -eq 'windows-terminal') { return Wt-Exe }
     if ($cfg -eq 'wezterm') { return Find-Exe 'wezterm-gui.exe' $WezTerm @((Join-Path $env:ProgramFiles 'WezTerm\wezterm-gui.exe')) }
 }
+# The real WindowsTerminal.exe of the installed package. The wt.exe alias hands the command to a running
+# Windows Terminal, whose windows all live in one process; the bench needs its own process.
+function Wt-Exe {
+    $pkg = Get-AppxPackage -Name Microsoft.WindowsTerminal -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($pkg) { $e = Join-Path $pkg.InstallLocation 'WindowsTerminal.exe'; if (Test-Path -LiteralPath $e) { return $e } }
+    return $null
+}
+function Is-Elevated { return ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator) }
 function Skip-Reason($cfg) {
+    if ($cfg -eq 'windows-terminal' -and (Program-For $cfg) -and -not (Is-Elevated)) { return 'needs an elevated bench: an unelevated Windows Terminal joins the running one, so its CPU could not be told from the owner windows (run the task with highest privileges)' }
     if (Program-For $cfg) { return '' }
     if ($cfg -eq 'termurion-base') { return 'no 1.1.12 build found (use -Baseline PATH)' }
     if ($cfg -eq 'pty-ceiling') { return 'pty-ceiling is not built (cargo build --release --bin pty-ceiling, then -Ceiling PATH)' }
     if ($cfg -like 'termurion*') { return 'no Termurion found (use -Termurion PATH)' }
     return "$cfg is not installed"
-}
-# The process names a config's CPU and memory are summed over (OpenConsole is the ConPTY host).
-function Proc-Names($cfg) {
-    if ($cfg -like 'termurion*') { return 'termurion', 'termurion-host', 'OpenConsole' }
-    if ($cfg -eq 'pty-ceiling') { return 'pty-ceiling', 'OpenConsole' }
-    if ($cfg -eq 'windows-terminal') { return 'WindowsTerminal', 'wt', 'OpenConsole' }
-    if ($cfg -eq 'wezterm') { return 'wezterm-gui', 'wezterm', 'wezterm-mux-server', 'OpenConsole' }
 }
 $allNames = 'termurion', 'termurion-host', 'WindowsTerminal', 'wt', 'wezterm-gui', 'wezterm', 'wezterm-mux-server', 'OpenConsole'
 $presentMonExe = Find-Exe 'PresentMon*.exe' $PresentMon @()
@@ -264,18 +279,19 @@ function Track-Ancestors($shellPid) {
     $id = [int]$shellPid
     for ($hop = 0; $hop -lt 8; $hop++) {
         $row = $all | Where-Object { $_.ProcessId -eq $id } | Select-Object -First 1
-        if (-not $row) { return }
+        if (-not $row) { return $id }
         $par = [int]$row.ParentProcessId
-        if ($par -eq $PID -or $script:keep.ContainsKey($par)) { return }
+        if ($par -eq $PID -or $script:keep.ContainsKey($par)) { return $id }
         $prow = $all | Where-Object { $_.ProcessId -eq $par } | Select-Object -First 1
-        if (-not $prow -or ($allNames -notcontains ($prow.Name -replace '\.exe$', ''))) { return }
+        if (-not $prow -or ($allNames -notcontains ($prow.Name -replace '\.exe$', ''))) { return $id }
         $p = Get-Process -Id $par -ErrorAction SilentlyContinue
         $c = Get-Process -Id $id -ErrorAction SilentlyContinue
         # A parent that started after its child is a reused pid, not the parent.
-        if (-not $p -or -not $c -or (Start-Of $p) -gt (Start-Of $c)) { return }
+        if (-not $p -or -not $c -or (Start-Of $p) -gt (Start-Of $c)) { return $id }
         Track-Process $p
         $id = $par
     }
+    return $id
 }
 # Stops exactly the tracked processes that still run, then empties the file.
 function Stop-Tracked {
@@ -336,6 +352,17 @@ function Prose([int]$want) {
     return $sb.ToString().Substring(0, $want)
 }
 function Pause([double]$until, $sw) { $ms = ($until - $sw.Elapsed.TotalSeconds) * 1000; if ($ms -gt 1) { [Threading.Thread]::Sleep([int]$ms) } }
+# The flood's 1 MB block of colored text, built once before the shell says it is ready, so a run's
+# whole wall time is the write loop (no seconds of block building diluting CPU or MB/s).
+function Build-Block {
+    $sb = New-Object Text.StringBuilder
+    $i = 0
+    while ($sb.Length -lt 1000000) {
+        $i++
+        [void]$sb.AppendFormat("{0:D7} $esc[3{1}m{2}$esc[0m {3}`r`n", $i, (1 + $i % 6), 'flood', (Prose (40 + (Rnd) % 80)))
+    }
+    $script:block = $enc.GetBytes($sb.ToString())
+}
 function Run-Workload([string]$mode, [double]$secs) {
     $script:bytes = 0; $script:loop = 0.0
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -369,14 +396,10 @@ function Run-Workload([string]$mode, [double]$secs) {
             }
         }
         'flood' {
-            $sb = New-Object Text.StringBuilder
-            $i = 0
-            while ($sb.Length -lt 1000000) {
-                $i++
-                [void]$sb.AppendFormat("{0:D7} $esc[3{1}m{2}$esc[0m {3}`r`n", $i, (1 + $i % 6), 'flood', (Prose (40 + (Rnd) % 80)))
-            }
-            $block = $enc.GetBytes($sb.ToString())
+            if (-not $script:block) { Build-Block }
+            if ($Once) { Set-Content -Encoding ASCII (Join-Path $B "start.$Name") $PID }
             $sw.Restart()
+            $block = $script:block
             while ($sw.Elapsed.TotalSeconds -lt $secs) { $out.Write($block, 0, $block.Length); $out.Flush(); $script:bytes += $block.Length }
         }
     }
@@ -385,10 +408,12 @@ function Run-Workload([string]$mode, [double]$secs) {
 }
 # -Once: run one workload straight away (under pty-ceiling), report like a go file does, and leave.
 if ($Once) {
+    if ($Once -eq 'flood') { Build-Block }
     Run-Workload $Once $OnceSecs
     Set-Content -Encoding ASCII (Join-Path $B "done.$Name") ("{0} {1:R}" -f $script:bytes, $script:loop)
     exit 0
 }
+Build-Block
 Set-Content -Encoding ASCII (Join-Path $B "ready.$Name") $PID
 $host.UI.RawUI.WindowTitle = "bench $Name"
 while ($true) {
@@ -420,7 +445,7 @@ function Quit-Ours {
     # Only what this bench (or the killed one before it) started, by pid and start time.
     Stop-Tracked
     Start-Sleep 1
-    Get-ChildItem (Join-Path $work '*') -Include 'ready.*', 'go.*', 'done.*', 'quit.*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    Get-ChildItem (Join-Path $work '*') -Include 'ready.*', 'start.*', 'go.*', 'done.*', 'quit.*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 function Restore-Settings {
     Quit-Ours
@@ -434,11 +459,14 @@ Add-Type -Namespace Bench -Name Win -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid);
 '@
-function Front-Name {
+# "own:<name>" when the foreground window belongs to one of the config's own processes (by pid, so the
+# owner's own window of the same program never counts), else the foreground process name.
+function Front-Name($own) {
     $pid2 = [uint32]0
     [void][Bench.Win]::GetWindowThreadProcessId([Bench.Win]::GetForegroundWindow(), [ref]$pid2)
     $p = Get-Process -Id $pid2 -ErrorAction SilentlyContinue
-    if ($p) { return $p.ProcessName } else { return '?' }
+    $n = if ($p) { $p.ProcessName } else { '?' }
+    if ($own -and ($own -contains [int]$pid2)) { return "own:$n" } else { return $n }
 }
 # pid -> CPU seconds, for the named processes or (no names) every readable one.
 function Snap($names) {
@@ -446,6 +474,38 @@ function Snap($names) {
     $list = if ($names) { Get-Process -Name $names -ErrorAction SilentlyContinue } else { Get-Process }
     foreach ($p in $list) { if ($script:keep -and $script:keep.ContainsKey($p.Id)) { continue }; try { $h[$p.Id] = $p.TotalProcessorTime.TotalSeconds } catch {} }
     return $h
+}
+# Every process of the running config, found by parentage from its own launch (the app, its session host,
+# the OpenConsole its ConPTY started), refreshed on every call; the writer shell is left out, its CPU is the
+# workload's, not the terminal's. Never by process name: a terminal the owner runs is never in here.
+$script:roots = @(); $script:shellPid = 0
+function Track-Roots {
+    foreach ($r in $script:roots) { $p = Get-Process -Id $r -ErrorAction SilentlyContinue; if ($p) { Track-Tree $p } }
+}
+function Own-Ids { Track-Roots; return @(Tracked-Live | ForEach-Object { $_.Id } | Where-Object { $_ -ne $script:shellPid }) }
+function Snap-Ids($ids) {
+    $h = @{}
+    foreach ($i in $ids) { $p = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($p) { try { $h[$p.Id] = $p.TotalProcessorTime.TotalSeconds } catch {} } }
+    return $h
+}
+# CPU of everything that is not this config, the compositor or the writer shell, in % of a core over $secs.
+function Background($own, $secs) {
+    $skip = @{}; foreach ($i in $own) { $skip[[int]$i] = $true }; $skip[[int]$script:shellPid] = $true
+    foreach ($d in @(Get-Process -Name dwm -ErrorAction SilentlyContinue)) { $skip[$d.Id] = $true }
+    $a = Snap $null; $t = [DateTime]::UtcNow
+    Start-Sleep -Seconds $secs
+    $b = Snap $null
+    return 100 * (Delta $a $b $skip) / (([DateTime]::UtcNow - $t).TotalSeconds)
+}
+# The three processes (name pid %) that used the most CPU between two snapshots, outside $skip.
+function Top-Other($a, $b, $skip, $secs) {
+    $rows = foreach ($k in $b.Keys) {
+        if ($skip.ContainsKey($k)) { continue }
+        $old = if ($a.ContainsKey($k)) { $a[$k] } else { 0.0 }
+        $pn = (Get-Process -Id $k -ErrorAction SilentlyContinue).ProcessName
+        [pscustomobject]@{ n = "$pn/$k"; v = 100 * ($b[$k] - $old) / $secs }
+    }
+    return (@($rows | Sort-Object v -Descending | Select-Object -First 3 | ForEach-Object { '{0} {1:N0}%' -f $_.n, $_.v }) -join ', ')
 }
 function Delta($a, $b, $skip) {
     $d = 0.0
@@ -503,6 +563,9 @@ function Setup-Config($cfg) {
         Remove-Item -LiteralPath (Join-Path $tcfg 'state') -Force -ErrorAction SilentlyContinue
         $started = Start-Process -FilePath $prog -PassThru; Track-Tree $started
     } elseif ($cfg -eq 'windows-terminal') {
+        # A Windows Terminal started normally hands its window to the owner's running one (one process,
+        # every tab's OpenConsole under it). An elevated one does not (it cannot join an unelevated one), so
+        # it is a process of its own, and this bench (which Skip-Reason requires to be elevated) starts it.
         $a = "--size $COLS,$ROWS --pos $X,$Y powershell.exe -NoProfile -ExecutionPolicy Bypass -File $q windows-terminal"
         $started = Start-Process -FilePath $prog -ArgumentList $a -PassThru; Track-Tree $started
     } elseif ($cfg -eq 'wezterm') {
@@ -512,62 +575,82 @@ function Setup-Config($cfg) {
     if (-not (Wait-File (Join-Path $work "ready.$key") 40)) { [Console]::Error.WriteLine("draw-bench-win: $cfg did not start its shell"); return $false }
     Start-Sleep 3
     # The session host and OpenConsole exist by now: record them too.
-    Track-Tree $started
+    if ($started) { Track-Tree $started }
     # A launcher (wt) may have handed off to a process that is not below it: find its terminal by the
     # shell it started (ready.<key> holds the shell's pid) and walk up from there, never by name alone.
     $sp = [int](Get-Content (Join-Path $work "ready.$key") -ErrorAction SilentlyContinue)
     $shellProc = if ($sp) { Get-Process -Id $sp -ErrorAction SilentlyContinue } else { $null }
-    if ($shellProc) { Track-Process $shellProc; Track-Ancestors $sp }
+    $script:roots = @(); if ($started) { $script:roots += $started.Id }
+    if ($shellProc) { Track-Process $shellProc; $script:roots += (Track-Ancestors $sp) }
+    $script:shellPid = $sp
+    Track-Roots
     [Console]::Error.WriteLine("draw-bench-win: $cfg is up")
     return $true
 }
 
 # The ceiling run: the flood writer under pty-ceiling, which reads ConPTY and drops every byte (on the
-# ConPTY beside the plain termurion build). CPU and memory are pty-ceiling's and its OpenConsole's, read
-# while they run; the shell's bytes and write-loop seconds give the MB/s.
+# ConPTY beside the plain termurion build). CPU and memory are pty-ceiling's and its OpenConsole's (found by
+# parentage from the launch), measured from the moment the writer's loop starts (it writes start.ceiling with
+# its pid then) to the last reading before the run ends; the shell's bytes and write-loop seconds give the MB/s.
 function Run-Ceiling {
     $exe = Program-For 'pty-ceiling'
     $conptyDir = Split-Path -Parent (Find-Termurion $Termurion 'Programs\Termurion')
-    $oc = Join-Path $work 'ceil.out'; $dn = Join-Path $work 'done.ceiling'
-    Remove-Item $oc, $dn -Force -ErrorAction SilentlyContinue
-    $a0 = Snap $null; $tAll0 = [DateTime]::UtcNow
+    $oc = Join-Path $work 'ceil.out'; $dn = Join-Path $work 'done.ceiling'; $sf = Join-Path $work 'start.ceiling'
+    Remove-Item $oc, $dn, $sf -Force -ErrorAction SilentlyContinue
+    $script:roots = @(); $script:shellPid = 0
+    $base = Background @() $BaseSecs
     $cargs = "--secs $($Secs + 30) --exe-dir `"$conptyDir`" -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$shellPath`" ceiling -Once flood -OnceSecs $Secs"
     $t0 = [DateTime]::UtcNow
     $p = Start-Process -FilePath $exe -ArgumentList $cargs -PassThru -WindowStyle Hidden -RedirectStandardOutput $oc
     Track-Process $p
-    Track-Tree $p
-    $cpuLast = @{}; $rssLast = @{}; $lastTree = [DateTime]::UtcNow
+    $script:roots = @($p.Id)
+    $own = $null; $c0 = $null; $cLast = @{}; $rssLast = 0.0; $tBegin = $null; $tLast = $null; $a0 = $null
     while (-not $p.HasExited) {
-        foreach ($q in @(Get-Process -Name 'pty-ceiling', 'OpenConsole' -ErrorAction SilentlyContinue)) {
-            if ($script:keep.ContainsKey($q.Id)) { continue }
-            try { $cpuLast[$q.Id] = $q.TotalProcessorTime.TotalSeconds; $rssLast[$q.Id] = $q.WorkingSet64 } catch {}
+        if (-not $own) {
+            if (Test-Path -LiteralPath $sf) {
+                $script:shellPid = [int]((Get-Content -LiteralPath $sf -ErrorAction SilentlyContinue) -join '').Trim()
+                $own = @(Own-Ids)
+                $a0 = Snap $null
+                $c0 = Snap-Ids $own; $tBegin = [DateTime]::UtcNow
+            }
+        } else {
+            $cLast = Snap-Ids $own; $tLast = [DateTime]::UtcNow
+            $r = 0.0; foreach ($i in $own) { $q = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($q) { $r += $q.WorkingSet64 } }
+            if ($r -gt 0) { $rssLast = $r }
         }
-        # The child tree is recorded from launch and again every second while it grows.
-        if (([DateTime]::UtcNow - $lastTree).TotalSeconds -ge 1) { Track-Tree $p; $lastTree = [DateTime]::UtcNow }
         Start-Sleep -Milliseconds 250
     }
     $t1 = [DateTime]::UtcNow
-    $a1 = Snap $null; $tAll1 = [DateTime]::UtcNow
     $f = @((Get-Content $dn -ErrorAction SilentlyContinue) -split '\s+' | Where-Object { $_ })
     $bytes = if ($f.Count) { [double]$f[0] } else { 0.0 }
     $loopSecs = if ($f.Count -ge 2 -and [double]$f[1] -gt 0) { [double]$f[1] } else { 0.0 }
     $wall = ($t1 - $t0).TotalSeconds
-    $cpu = 0.0; foreach ($v in $cpuLast.Values) { $cpu += $v }
-    $rss = 0.0; foreach ($v in $rssLast.Values) { $rss += $v }
-    $other = 100 * (Delta $a0 $a1 $cpuLast) / (($tAll1 - $tAll0).TotalSeconds)
+    $cpu = 0.0; $other = 0.0; $top = ''
+    if ($own -and $tLast) {
+        $span = ($tLast - $tBegin).TotalSeconds
+        foreach ($k in $cLast.Keys) { $cpu += $cLast[$k] - $(if ($c0.ContainsKey($k)) { $c0[$k] } else { 0.0 }) }
+        $cpu = 100 * $cpu / $span
+        $a1 = Snap $null
+        $skip = @{}; foreach ($i in $own) { $skip[[int]$i] = $true }; $skip[[int]$script:shellPid] = $true
+        foreach ($d in @(Get-Process -Name dwm -ErrorAction SilentlyContinue)) { $skip[$d.Id] = $true }
+        $other = 100 * (Delta $a0 $a1 $skip) / (([DateTime]::UtcNow - $tBegin).TotalSeconds)
+        $top = Top-Other $a0 $a1 $skip (([DateTime]::UtcNow - $tBegin).TotalSeconds)
+    }
     if (Test-Path $oc) { Get-Content $oc | Add-Content -Encoding ASCII (Join-Path $Out 'ceiling.txt') }
-    return @(('{0:N2}' -f $wall), ('{0:N1}' -f (100 * $cpu / $wall)), '0.0', '-', ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), 'yes', ('{0:N0}' -f ($rss / 1MB)))
+    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), '0.0', '-', ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), 'yes', ('{0:N0}' -f ($rssLast / 1MB)), ('{0:N1}' -f $base), $top)
 }
 
 # One measured run: returns the fields wall, cpu, ws, fps, mb, other, front, rss.
 function Run-One($cfg, $wl) {
     if ($cfg -eq 'pty-ceiling') { return Run-Ceiling }
     $key = if ($cfg -like 'termurion*') { 'termurion' } else { $cfg }
-    $names = Proc-Names $cfg
     $exeName = if ($cfg -like 'termurion*') { 'termurion' } elseif ($cfg -eq 'windows-terminal') { 'WindowsTerminal' } else { 'wezterm-gui' }
     $shellPid = [int](Get-Content (Join-Path $work "ready.$key"))
-    $f0 = Front-Name
-    $want = @($exeName)
+    $own = Own-Ids
+    # What the machine was doing around the run before it starts, so a steady load does not count as noise.
+    $base = Background $own $BaseSecs
+    $own = Own-Ids
+    $f0 = Front-Name $own
     $a0 = Snap $null; $tAll0 = [DateTime]::UtcNow
     Remove-Item (Join-Path $work "done.$key") -Force -ErrorAction SilentlyContinue
     $pm = $null; $pmFile = Join-Path $work 'present.csv'
@@ -576,18 +659,19 @@ function Run-One($cfg, $wl) {
         $pm = Start-Process -FilePath $presentMonExe -ArgumentList "--process_name $exeName.exe --timed $Secs --terminate_after_timed --output_file `"$pmFile`" --stop_existing_session" -PassThru -WindowStyle Hidden
         Start-Sleep -Milliseconds 800
     }
-    $c0 = Snap $names; $w0 = Snap @('dwm'); $t0 = [DateTime]::UtcNow
+    $c0 = Snap-Ids $own; $w0 = Snap @('dwm'); $t0 = [DateTime]::UtcNow
     Set-Content -Encoding ASCII (Join-Path $work "go.$key") "$wl $Secs"
     [void](Wait-File (Join-Path $work "done.$key") ($Secs + 30))
-    $c1 = Snap $names; $w1 = Snap @('dwm'); $t1 = [DateTime]::UtcNow
+    $own = Own-Ids
+    $c1 = Snap-Ids $own; $w1 = Snap @('dwm'); $t1 = [DateTime]::UtcNow
     $rss = 0.0
-    foreach ($p in (Get-Process -Name $names -ErrorAction SilentlyContinue)) { if ($script:keep.ContainsKey($p.Id)) { continue }; $rss += $p.WorkingSet64 }
+    foreach ($i in $own) { $p = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($p) { $rss += $p.WorkingSet64 } }
     # done.<key> is "<bytes> <seconds of the write loop>"; with no seconds, the wall time stands in.
     $dn = @((Get-Content (Join-Path $work "done.$key") -ErrorAction SilentlyContinue) -split '\s+' | Where-Object { $_ })
     $bytes = if ($dn.Count) { [double]$dn[0] } else { 0.0 }
     $loopSecs = if ($dn.Count -ge 2 -and [double]$dn[1] -gt 0) { [double]$dn[1] } else { 0.0 }
     $a1 = Snap $null; $tAll1 = [DateTime]::UtcNow
-    $f1 = Front-Name
+    $f1 = Front-Name $own
     $fps = '-'
     if ($pm) {
         [void]$pm.WaitForExit(15000)
@@ -602,8 +686,9 @@ function Run-One($cfg, $wl) {
     foreach ($k in $w1.Keys) { $skip[$k] = $true }
     $skip[$shellPid] = $true
     $other = 100 * (Delta $a0 $a1 $skip) / (($tAll1 - $tAll0).TotalSeconds)
-    $front = if ($want -contains $f0 -and $want -contains $f1) { 'yes' } else { "no($f0/$f1)" }
-    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), ('{0:N1}' -f $ws), $fps, ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), $front, ('{0:N0}' -f ($rss / 1MB)))
+    $top = Top-Other $a0 $a1 $skip (($tAll1 - $tAll0).TotalSeconds)
+    $front = if ($f0 -like 'own:*' -and $f1 -like 'own:*') { 'yes' } else { "no($f0/$f1)" }
+    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), ('{0:N1}' -f $ws), $fps, ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), $front, ('{0:N0}' -f ($rss / 1MB)), ('{0:N1}' -f $base), $top)
 }
 
 function Med($v) {
@@ -625,12 +710,12 @@ try {
                 for ($try = 1; $try -le 8; $try++) {
                     Wait-Quiet
                     $f = Run-One $cfg $wl
-                    if ($f[6] -eq 'yes' -and [double]$f[5] -lt $NoisePct) { break }
-                    [Console]::Error.WriteLine("draw-bench-win: $cfg $wl try ${try}: front $($f[6]), other processes $($f[5])% of a core; again")
+                    if ($f[6] -eq 'yes' -and ([double]$f[5] - [double]$f[8]) -lt $NoisePct) { break }
+                    [Console]::Error.WriteLine("draw-bench-win: $cfg $wl try ${try}: front $($f[6]), other processes $($f[5])% of a core against $($f[8])% before; again (top: $($f[9]))")
                     if ($try -eq 8) { $note = 'noisy' }
                 }
-                (@($cfg, $wl, $pass) + $f[0..6] + @($note, $f[7])) -join "`t" | Add-Content -Encoding ASCII $results
-                [Console]::Error.WriteLine(('{0,-13} {1,-9} pass {2}: cpu {3}%  ws {4}%  fps {5}  {6} MB/s  other {7}%  front {8}' -f $cfg, $wl, $pass, $f[1], $f[2], $f[3], $f[4], $f[5], $f[6]))
+                (@($cfg, $wl, $pass) + $f[0..6] + @($(if ($note) { $note } else { "bg $($f[8])%; top $($f[9])" }), $f[7])) -join "`t" | Add-Content -Encoding ASCII $results
+                [Console]::Error.WriteLine(('{0,-13} {1,-9} pass {2}: cpu {3}%  ws {4}%  fps {5}  {6} MB/s  other {7}% (before {9}%)  front {8}' -f $cfg, $wl, $pass, $f[1], $f[2], $f[3], $f[4], $f[5], $f[6], $f[8]))
             }
         }
     }
