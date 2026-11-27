@@ -352,9 +352,9 @@ impl Scanner {
     }
 
     /// Whether `bytes` cannot make an event: the parser is between sequences with nothing open,
-    /// and the bytes hold no ENQ and no ESC except the start of a whole SGR after a text byte.
+    /// (a held cursor move being armed also refuses), and the bytes hold no ENQ and no ESC except the start of a whole SGR after a text byte.
     /// (C1 bytes only reach the tap as `execute`, which looks for ENQ alone.)
-    pub(crate) fn nothing_to_report(&self, bytes: &[u8]) -> bool {
+    fn nothing_to_report(&self, bytes: &[u8]) -> bool {
         if !self.fast_sgr
             || self.cup_armed
             || self.deferred.is_some()
@@ -1083,6 +1083,7 @@ mod tests {
             b"plain text here", b"a much longer run of plain text that is over thirty two bytes long, with 12345", b"\n", b"\r\n", b"\t", b"caf\xc3\xa9 \xe3\x81\x82", b"\xc3", b"\x80", b"\x9b", b"\xff", b"\x05", b"\x07", b"\x18", b"\x1a",
             b"\x1b[38;2;10;20;30m", b"\x1b[0m", b"\x1b[3J", b"\x1b[5n", b"\x1b[20t", b"\x1b[?1049h", b"\x1b[3;4H", b"\x1b[2b", b"\x1b[c", b"\x1b[", b"\x1b", b"\x7f", b"\x1b[1;2;3:4m", b"\x1b[?25l", b"\x1b[38:2::1:2:3m", b"\x1b[99999999999;1m", b"\x1b[;;;;m", b"\x1b[1\x18", b"\x1b[1\x1b[2m", b"\x1b[1?2m", b"\x1b[12", b";34",
             b"\x1b]0;a title\x07", b"\x1b]7;file://h/dir\x1b\\", b"\x1b]1337;SetMark\x07", b"\x1b]52;c;aGk=\x07", b"\x1b]", b"\x1bP$qm\x1b\\", b"\x1bP1000p", b"\x1b_Gi=1;AAAA\x1b\\", b"\x1bX junk \x1b\\", b"\x1b\\",
+            b"\x1b]133;A\x07", b"\x1b]133;B\x07", b"\x1b]133;C\x1b\\", b"\x1b]133;D;0\x1b\\", b"\x1b]7;file://h/d\x07", b"\x1b]1337;CurrentDir=/x\x1b\\", b"\x1b]52;c;aGk=\x1b\\", b"\x1b]9;hi\x07", b"\x1bPq#0~-\x1b\\", b"\x1b_Ga=q;AAAA\x1b\\", b"\x9d", b"\x90", b"\x9b31m",
             b"\x1b[m", b"\x1b[1;31m", b"\x1b[>4;2m", b"\x1b[?1m", b"\x1b[31", b"\xc3\x1b[0m", b"x\x1b[0mx",
         ];
         let mut out = Vec::new();
@@ -1156,12 +1157,12 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agents");
         for f in std::fs::read_dir(dir).unwrap() {
             let path = f.unwrap().path();
-            if path.extension().is_some_and(|e| e == "ansi") {
+            if path.extension().is_some_and(|e| e == "ansi" || e == "raw") {
                 streams.push(std::fs::read(path).unwrap());
             }
         }
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-        for _ in 0..40 {
+        for _ in 0..300 {
             streams.push(random_output(&mut seed));
         }
         for stream in &streams {
@@ -1223,5 +1224,27 @@ mod tests {
         s.cup_armed = false;
         s.scan_spans(b"x\x1b]0;half");
         assert!(!s.nothing_to_report(b"plain"));
+    }
+
+    /// Reads cut at random offsets, as a pty gives them: the skip still fires on most chunks, and
+    /// the events still match the walk.
+    #[test]
+    fn the_skip_fires_on_unaligned_reads() {
+        let block = crate::fast_parse_tests::flood_block(120);
+        let (mut s, mut w) = (Scanner::default(), Scanner::default());
+        let (mut at, mut n, mut seed) = (0, 0, 0x2545_f491_4f6c_dd1du64);
+        while at < block.len() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let take = (1000 + seed as usize % 60_000).min(block.len() - at);
+            let chunk = &block[at..at + take];
+            assert_eq!(s.scan_spans(chunk), w.scan_spans_walk(chunk), "at {at}");
+            assert_eq!(s.pending, w.pending);
+            at += take;
+            n += 1;
+        }
+        println!("skip fired on {} of {n} chunks", s.skips);
+        assert!(s.skips * 10 >= n * 7, "{} of {n}", s.skips);
     }
 }
