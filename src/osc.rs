@@ -258,6 +258,9 @@ pub struct Scanner {
     pub cup_armed: bool,
     /// Step over whole SGR sequences without the parser (off is the tests' oracle).
     pub fast_sgr: bool,
+    /// Chunks `scan_spans` skipped whole (tests only).
+    #[cfg(test)]
+    skips: usize,
 }
 
 impl Default for Scanner {
@@ -271,6 +274,8 @@ impl Default for Scanner {
             pending: None,
             cup_armed: false,
             fast_sgr: true,
+            #[cfg(test)]
+            skips: 0,
         }
     }
 }
@@ -346,9 +351,48 @@ impl Scanner {
         self.scan_spans(bytes).into_iter().map(|(_, end, osc)| (end, osc)).collect()
     }
 
+    /// Whether `bytes` cannot make an event: the parser is between sequences with nothing open,
+    /// and the bytes hold no ENQ and no ESC except the start of a whole SGR after a text byte.
+    /// (C1 bytes only reach the tap as `execute`, which looks for ENQ alone.)
+    pub(crate) fn nothing_to_report(&self, bytes: &[u8]) -> bool {
+        if !self.fast_sgr
+            || self.cup_armed
+            || self.deferred.is_some()
+            || !matches!(self.string, Str::None)
+            || self.parser.state() != VState::Ground
+        {
+            return false;
+        }
+        let mut at = 0;
+        while let Some(p) = memchr::memchr2(0x1b, 0x05, &bytes[at..]) {
+            let i = at + p;
+            if bytes[i] != 0x1b || i == 0 || bytes[i - 1] >= 0x80 {
+                return false;
+            }
+            match sgr_run(&bytes[i..]) {
+                Some(n) => at = i + n,
+                None => return false,
+            }
+        }
+        true
+    }
+
     /// The events in `bytes`, each with where its sequence began and the offset just past
     /// its terminator.
     pub fn scan_spans(&mut self, bytes: &[u8]) -> Vec<(usize, usize, Osc)> {
+        if self.nothing_to_report(bytes) {
+            // The parser still sees the last text byte (and any half character after it), so a
+            // character cut across two reads is read as the walk would read it.
+            let from = bytes.iter().rposition(|b| *b < 0x80).unwrap_or(0);
+            self.parser.advance(&mut self.tap, &bytes[from..]);
+            self.pending = None;
+            self.sbegan = 0;
+            #[cfg(test)]
+            {
+                self.skips += 1;
+            }
+            return Vec::new();
+        }
         let mut out = Vec::new();
         // Where the escape sequence being read began (0 when it began in an earlier read).
         let mut began = 0;
@@ -1088,5 +1132,96 @@ mod tests {
                 at += take;
             }
         }
+    }
+
+    /// What the scanner reports for `stream` cut into chunks of `size`: events (with the stream
+    /// offset of each chunk added) and the `pending` after every chunk.
+    fn scan_cut(stream: &[u8], size: usize, armed: bool, walk: bool) -> (Vec<(usize, usize, Osc)>, Vec<Option<usize>>) {
+        let mut s = Scanner::default();
+        s.cup_armed = armed;
+        let (mut events, mut pending) = (Vec::new(), Vec::new());
+        for (n, chunk) in stream.chunks(size).enumerate() {
+            let found = if walk { s.scan_spans_walk(chunk) } else { s.scan_spans(chunk) };
+            events.extend(found.into_iter().map(|(a, b, o)| (a + n * size, b + n * size, o)));
+            pending.push(s.pending);
+        }
+        (events, pending)
+    }
+
+    /// The skip never loses an event: the flood block, the agent captures and random mixes, cut
+    /// at every size from 1 to 64, give what the byte walk gives.
+    #[test]
+    fn the_skip_matches_the_walk() {
+        let mut streams: Vec<Vec<u8>> = vec![crate::fast_parse_tests::flood_block(120)[..40_000].to_vec()];
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/agents");
+        for f in std::fs::read_dir(dir).unwrap() {
+            let path = f.unwrap().path();
+            if path.extension().is_some_and(|e| e == "ansi") {
+                streams.push(std::fs::read(path).unwrap());
+            }
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..40 {
+            streams.push(random_output(&mut seed));
+        }
+        for stream in &streams {
+            for size in 1..=64 {
+                for armed in [false, true] {
+                    assert_eq!(scan_cut(stream, size, armed, false), scan_cut(stream, size, armed, true), "size {size} armed {armed} of {:?}", String::from_utf8_lossy(&stream[..stream.len().min(200)]));
+                }
+            }
+        }
+    }
+
+    /// An OSC cut at any byte between two chunks is still found, once, with its span.
+    #[test]
+    fn an_osc_split_at_every_byte_is_found() {
+        for osc in [&b"\x1b]133;A\x07"[..], b"\x1b]1337;CurrentDir=/x\x1b\\"] {
+            let mut stream = b"plain \x1b[31mred\x1b[0m text ".to_vec();
+            let at = stream.len();
+            stream.extend_from_slice(osc);
+            stream.extend_from_slice(b" more \x1b[1mx\x1b[0m");
+            for cut in 1..stream.len() {
+                let mut s = Scanner::default();
+                let mut events = s.scan_spans(&stream[..cut]);
+                events.extend(s.scan_spans(&stream[cut..]).into_iter().map(|(a, b, o)| (a + cut, b + cut, o)));
+                assert_eq!(events.len(), 1, "cut {cut} of {:?}", String::from_utf8_lossy(osc));
+                let (a, b, _) = events[0];
+                // A span that began in an earlier read starts at the top of the read that ends it.
+                let start = if cut > at && cut < at + osc.len() { cut } else { at };
+                assert_eq!((a, b), (start, at + osc.len()), "cut {cut}");
+            }
+        }
+    }
+
+    /// A chunk of colored text and nothing else is skipped whole.
+    #[test]
+    fn a_colored_flood_takes_the_skip() {
+        let block = crate::fast_parse_tests::flood_block(120);
+        let mut s = Scanner::default();
+        let mut chunks = 0;
+        for chunk in block.chunks(64 << 10) {
+            // A chunk that begins mid-sequence or ends in one falls back to the walk.
+            let whole = chunk.iter().rposition(|b| *b == b'\n').unwrap() + 1;
+            let first = chunk.iter().position(|b| *b == b'\n').unwrap() + 1;
+            s.scan_spans(&chunk[first..whole]);
+            chunks += 1;
+        }
+        assert_eq!(s.skips, chunks);
+    }
+
+    /// What the skip must leave to the walk.
+    #[test]
+    fn the_skip_is_refused_when_something_may_be_reported() {
+        let mut s = Scanner::default();
+        for no in [&b"a\x05b"[..], b"a\x1b]0;t\x07", b"a\x1b[0K", b"\x1b[0mx", b"\xc3\xa9\x1b[0m", b"a\x1b[31", b"a\x1b"] {
+            assert!(!s.nothing_to_report(no), "{:?}", String::from_utf8_lossy(no));
+        }
+        assert!(s.nothing_to_report(b"plain \x1b[0m text \x1b[1;32mgreen\x1b[m \xc3\xa9\r\n"));
+        s.cup_armed = true;
+        assert!(!s.nothing_to_report(b"plain"));
+        s.cup_armed = false;
+        s.scan_spans(b"x\x1b]0;half");
+        assert!(!s.nothing_to_report(b"plain"));
     }
 }
