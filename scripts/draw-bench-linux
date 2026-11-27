@@ -94,7 +94,11 @@ COLS=220; ROWS=63; X=60; Y=40
 find_termurion() {
     if [ -n "$term_bin" ]; then [ -x "$term_bin" ] && { echo "$term_bin"; return; }; return 1; fi
     command -v termurion && return
-    ls -t "$HOME"/Applications/Termurion-*-linux-x86_64.AppImage "$HOME"/Downloads/Termurion-*-linux-x86_64.AppImage 2>/dev/null | head -1
+    # Both release names (1.1.11 and older had -linux-), newest version first, and say which.
+    local f
+    f=$(ls "$HOME"/Applications/Termurion-*x86_64.AppImage "$HOME"/Downloads/Termurion-*x86_64.AppImage 2>/dev/null |
+        awk -F/ '{v=$NF; sub(/^Termurion-/, "", v); sub(/-.*/, "", v); print v "\t" $0}' | sort -V -k1,1 | tail -1 | cut -f2)
+    [ -n "$f" ] && { echo "draw-bench: termurion is $f" >&2; echo "$f"; }
 }
 # The 1.1.12 build kept aside: --baseline, else the AppImage of that version.
 find_baseline() {
