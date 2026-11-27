@@ -477,6 +477,35 @@ sets the switch default per OS.
 - `docs/ROADMAP.md`, help pages and installers: the usual 1.1.13 version
   updates.
 
+## Builder check answers (2026-11-27)
+
+A builder read this spec before planning. Its questions and the answers:
+
+1. **Bench machines.** The builder runs every bench itself: macOS on the funtimes VM
+   (`ssh funtimes`, scripts/draw-bench, Ghostty installed there), Windows on EXTREME
+   (`ssh extreme`, scripts/draw-bench-win.ps1, Windows Terminal as the reference and the ConPTY
+   null consumer from `.superpowers/research/2026-11-27-flood/win-flood-profile.md`), Linux on
+   W541 (`ssh w541`, scripts/draw-bench-linux, Ghostty installed). Installing scratch builds there
+   is allowed; the released 1.1.12 is installed on all three for the baseline. (Controller's answer.)
+2. **"Not worse" for frame rate and latency (anti-goal 2).** Controller's call: stream20 and claude
+   frames/s within 5% of 1.1.12 in the same session (Linux through DRAW_BENCH_FPS, macOS through
+   the bench's frame count), and no output out of order (the golden tests). No new latency metric.
+3. **A and B together.** Controller's call: the direct read (A) applies to every hosted pane,
+   whoever parses it; it changes who reads the fd, not who parses. The switch is global and takes
+   effect per session at attach. Before B lands the app parses on the main thread as today; after
+   B, panes that `parses_alone()` parse on the parse thread and the rest on main. A and B are
+   built and tested on their own; A's byte-order test runs with B off and again with B on.
+4. **The pane after an app-crash reattach, switch on.** Controller's call, by the iTerm2-default
+   rule: show what iTerm2 shows, the restored screen followed by live output, with no gap marker
+   or banner. The help page says plainly that output during the crash may be missing.
+5. **Live toggle.** No. Changing the switch applies at the next attach of each session; the help
+   text says so. No mid-session park and unpark path.
+6. **ParseWhileDrawing and the tests.** The setting keeps its current default. With it on, panes
+   use the parse thread; with it off, the main thread parses in slices as in 1.1.10, and no parse
+   thread starts. Golden and pixel tests (including metal_ hash tests) run with it on and drain the
+   parse thread before each frame they check (a test-only sync point), so they exercise B; one test
+   repeats with it off.
+
 ## Left to the builder
 
 - The exact message layout of version 7, and how `ScreenCell` is split out
