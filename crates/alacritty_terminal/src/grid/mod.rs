@@ -339,6 +339,11 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         for i in (region.end.0 - positions as i32..region.end.0).map(Line::from) {
             self.raw[i].reset(&self.cursor.template);
         }
+
+        // Termurion patch 44: warm the row the next scroll will recycle.
+        if region.start == 0 {
+            self.raw.prefetch_next_recycled();
+        }
     }
 
     /// Termurion patch: moves lines of a region toward the top without saving any to history,

@@ -250,4 +250,9 @@ test data) is left out. Changes:
     a flood). Same result: `GridCell::reset` never depended on the old cell. `reset_per_cell`
     stays under `#[cfg(test)]` as the oracle (`bulk_reset_tests`).
 
+44. `grid/storage.rs`, `grid/row.rs`, `grid/mod.rs`: once the history ring is full, `scroll_up` (region at
+    the top) prefetches the cells of the row the next scroll will recycle (`Storage::next_recycled`,
+    `Row::prefetch`, up to 64 cache lines of its dirty span), so the memory is on its way while the
+    line parses. x86_64 `_mm_prefetch`, aarch64 `prfm`, nothing elsewhere.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

@@ -227,10 +227,12 @@ pub(crate) fn flood_block(cols: usize) -> Vec<u8> {
 #[ignore]
 fn parse_flood_bench() {
     let block = flood_block(220);
-    let look = Look { scrollback: 10_000, ..Look::default() };
+    // TERMURION_BENCH_SCROLLBACK picks the history depth for a sweep.
+    let depth = std::env::var("TERMURION_BENCH_SCROLLBACK").ok().and_then(|v| v.parse().ok()).unwrap_or(10_000);
+    let look = Look { scrollback: depth, ..Look::default() };
     let mut s = Screen::with_look(220, 50, Default::default(), look);
     // Fill the history first so the timed part only recycles rows.
-    for _ in 0..4 {
+    for _ in 0..(depth / 2000).max(4) {
         s.feed(&block);
     }
     let started = std::time::Instant::now();
