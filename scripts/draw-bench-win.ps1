@@ -43,7 +43,9 @@
 #                     %LOCALAPPDATA%\draw-bench\pty-ceiling.exe, else target\release\pty-ceiling.exe of the
 #                     checkout), on the ConPTY beside the plain termurion build: what any terminal could
 #                     read. Flood only; needs no window.
-# -Set "Key=value;Key=value" (or $env:DRAW_BENCH_SET) adds global settings to every Termurion config of the run.
+# -Set "Key=value;Key=value" (or $env:DRAW_BENCH_SET) adds global settings to every Termurion config of the run
+# except termurion-base: the 1.1.12 build may not know the keys, so it gets only -SetBase (DRAW_BENCH_SET_BASE).
+# A key given twice keeps its last value (the config's own setting last of all).
 # Each config starts with its own session host: the previous config's processes are stopped by pid.
 # Usage: scripts/draw-bench-win.ps1 [-Secs N] [-Passes N] [-Out DIR] [-Termurion PATH] [-Baseline PATH] [-Ceiling PATH] [-Set S]
 #            [-PresentMon PATH] [-WezTerm PATH] [-Workloads a,b] [-NoisePct N] [-DryRun] [-KillExisting] [CONFIG...]
@@ -55,6 +57,7 @@ param(
     [string]$Baseline = $env:DRAW_BENCH_BASELINE,
     [string]$Ceiling = $env:DRAW_BENCH_CEILING,
     [string]$Set = $env:DRAW_BENCH_SET,
+    [string]$SetBase = $env:DRAW_BENCH_SET_BASE,
     [string]$PresentMon = '',
     [string]$WezTerm = '',
     [string[]]$Workloads = @(),
@@ -136,6 +139,43 @@ function Proc-Names($cfg) {
 $allNames = 'termurion', 'termurion-host', 'WindowsTerminal', 'wt', 'wezterm-gui', 'wezterm', 'wezterm-mux-server', 'OpenConsole'
 $presentMonExe = Find-Exe 'PresentMon*.exe' $PresentMon @()
 
+# The settings.toml a Termurion config runs with: Effects animation = -Effects (default 3, Smooth;
+# 'default' leaves the build's own default), no saved window frame to override the grid, then -Set and
+# the config's own setting. A key given twice keeps its last value (TOML refuses a repeat).
+function Settings-Lines($cfg, $savedPath) {
+    $raw = New-Object Collections.Generic.List[string]
+    $user = if ($cfg -eq 'termurion-base') { $SetBase } else { $Set }
+    foreach ($kv in ($user -split ';')) { if ($kv.Trim()) { $raw.Add(($kv.Trim() -replace '\s*=\s*', ' = ')) } }
+    switch ($cfg) {
+        'termurion-nohost' { $raw.Add('RunJobsInServers = false') }
+        'termurion-relay' { $raw.Add('ReadSessionOutputInApp = false') }
+        'termurion-direct' { $raw.Add('ReadSessionOutputInApp = true') }
+    }
+    # Last one per key wins; the order of the survivors is kept.
+    $seen = @{}; $extra = New-Object Collections.Generic.List[string]
+    for ($i = $raw.Count - 1; $i -ge 0; $i--) {
+        $k = ($raw[$i] -split ' = ')[0]
+        if (-not $seen.ContainsKey($k)) { $seen[$k] = $true; $extra.Insert(0, $raw[$i]) }
+    }
+    $drop = @{ EffectsAnimation = $true }
+    foreach ($k in $seen.Keys) { $drop[$k] = $true }
+    $s = New-Object Collections.Generic.List[string]
+    $s.Add('[settings]'); if ($Effects -ne 'default' -and -not $seen.ContainsKey('EffectsAnimation')) { $s.Add("EffectsAnimation = $Effects") }
+    foreach ($e in $extra) { $s.Add($e) }
+    # The saved [settings] table minus the keys set here; keys of other tables are never dropped.
+    $tbl = ''
+    if (Test-Path -LiteralPath $savedPath) {
+        foreach ($l in (Get-Content -LiteralPath $savedPath)) {
+            if ($l -match '^\[settings\.SavedWindowFrames\]') { break }
+            if ($l -match '^\[') { $tbl = $l }
+            if ($l -eq '[settings]') { continue }
+            if (($tbl -eq '' -or $tbl -eq '[settings]') -and $drop.ContainsKey((($l -split ' = ')[0]))) { continue }
+            $s.Add($l)
+        }
+    }
+    return $s
+}
+
 # --- the plan --------------------------------------------------------------------------------
 
 Write-Output "draw-bench-win plan: ${Secs}s runs, $Passes pass(es), window ${COLS}x${ROWS}, workloads: $($Workloads -join ' ')"
@@ -146,6 +186,8 @@ foreach ($cfg in $Config) {
     $r = Skip-Reason $cfg
     if ($r) { Write-Output "  skip  ${cfg}: $r"; $planSkip++; continue }
     Write-Output "  run   $cfg ($(Program-For $cfg)): $((Workloads-For $cfg) -join ' ')"
+    # What a dry run shows of the settings a run would write (over the live file; nothing is written).
+    if ($DryRun -and $cfg -like 'termurion*') { Write-Output "        settings.toml: $(((Settings-Lines $cfg (Join-Path $env:APPDATA 'Termurion\settings.toml')) -join ' | '))" }
     $planRuns++; $planWl += (Workloads-For $cfg).Count
 }
 Write-Output ("runs: {0} measured runs ({1} configs x {2} passes), {3} config(s) skipped" -f ($planWl * $Passes), $planRuns, $Passes, $planSkip)
@@ -182,7 +224,9 @@ $pidFile = "$backup-started.pids"
 function Start-Of($p) { try { return $p.StartTime.ToFileTimeUtc() } catch { return $null } }
 function Track-Process($p) {
     $t = Start-Of $p
-    if ($t) { Add-Content -Encoding ASCII -LiteralPath $pidFile -Value "$($p.Id) $t" }
+    if (-not $t) { return }
+    $line = "$($p.Id) $t"
+    if (-not (@(Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue) -contains $line)) { Add-Content -Encoding ASCII -LiteralPath $pidFile -Value $line }
 }
 function Tracked-Live {
     $live = @()
@@ -209,6 +253,27 @@ function Track-Tree($root) {
             if ($p) { Track-Process $p }
         }
     } while ($grew)
+}
+# The processes above the bench shell that belong to its terminal (OpenConsole, the app, wt): walks up by
+# ParentProcessId, only through bench-named processes, never past the bench itself or a process that was
+# already running before the bench (a terminal opened by hand is never recorded).
+function Track-Ancestors($shellPid) {
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    $id = [int]$shellPid
+    for ($hop = 0; $hop -lt 8; $hop++) {
+        $row = $all | Where-Object { $_.ProcessId -eq $id } | Select-Object -First 1
+        if (-not $row) { return }
+        $par = [int]$row.ParentProcessId
+        if ($par -eq $PID -or $script:keep.ContainsKey($par)) { return }
+        $prow = $all | Where-Object { $_.ProcessId -eq $par } | Select-Object -First 1
+        if (-not $prow -or ($allNames -notcontains ($prow.Name -replace '\.exe$', ''))) { return }
+        $p = Get-Process -Id $par -ErrorAction SilentlyContinue
+        $c = Get-Process -Id $id -ErrorAction SilentlyContinue
+        # A parent that started after its child is a reused pid, not the parent.
+        if (-not $p -or -not $c -or (Start-Of $p) -gt (Start-Of $c)) { return }
+        Track-Process $p
+        $id = $par
+    }
 }
 # Stops exactly the tracked processes that still run, then empties the file.
 function Stop-Tracked {
@@ -432,31 +497,7 @@ function Setup-Config($cfg) {
             }
         }
         [IO.File]::WriteAllText((Join-Path $tcfg 'profiles.toml'), (($o -join "`n") + "`n"), $utf8)
-        # Effects animation = -Effects (default 3, Smooth; 'default' leaves the build's own default), and no saved window frame to override the grid.
-        # -Set and the config's own setting go last and win over the saved file and the default.
-        $extra = New-Object Collections.Generic.List[string]
-        foreach ($kv in ($Set -split ';')) { if ($kv.Trim()) { $extra.Add(($kv.Trim() -replace '\s*=\s*', ' = ')) } }
-        switch ($cfg) {
-            'termurion-nohost' { $extra.Add('RunJobsInServers = false') }
-            'termurion-relay' { $extra.Add('ReadSessionOutputInApp = false') }
-            'termurion-direct' { $extra.Add('ReadSessionOutputInApp = true') }
-        }
-        $drop = @{ EffectsAnimation = $true }
-        $given = @{}
-        foreach ($e in $extra) { $drop[($e -split ' = ')[0]] = $true; $given[($e -split ' = ')[0]] = $true }
-        $s = New-Object Collections.Generic.List[string]
-        $s.Add('[settings]'); if ($Effects -ne 'default' -and -not $given.ContainsKey('EffectsAnimation')) { $s.Add("EffectsAnimation = $Effects") }
-        $sp = Join-Path $saved 'settings.toml'
-        if (Test-Path -LiteralPath $sp) {
-            foreach ($l in (Get-Content -LiteralPath $sp)) {
-                if ($l -match '^\[settings\.SavedWindowFrames\]') { break }
-                if ($l -eq '[settings]' -or $l -match '^EffectsAnimation = ') { continue }
-                if ($drop.ContainsKey((($l -split ' = ')[0]))) { continue }
-                $s.Add($l)
-            }
-        }
-        foreach ($e in $extra) { $s.Add($e) }
-        [IO.File]::WriteAllText((Join-Path $tcfg 'settings.toml'), (($s -join "`n") + "`n"), $utf8)
+        [IO.File]::WriteAllText((Join-Path $tcfg 'settings.toml'), ((Settings-Lines $cfg (Join-Path $saved 'settings.toml')) -join "`n") + "`n", $utf8)
         Remove-Item -LiteralPath (Join-Path $tcfg 'state') -Force -ErrorAction SilentlyContinue
         $started = Start-Process -FilePath $prog -PassThru; Track-Tree $started
     } elseif ($cfg -eq 'windows-terminal') {
@@ -470,12 +511,11 @@ function Setup-Config($cfg) {
     Start-Sleep 3
     # The session host and OpenConsole exist by now: record them too.
     Track-Tree $started
-    # A launcher exe (wt) may have handed off to a process that is not below it: take the new ones of its names.
-    $have = @{}
-    foreach ($l in (Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue)) { $have[[int]("$l".Split(' ')[0])] = $true }
-    foreach ($p in @(Get-Process -Name (Proc-Names $cfg) -ErrorAction SilentlyContinue)) {
-        if (-not $script:keep.ContainsKey($p.Id) -and -not $have.ContainsKey($p.Id)) { Track-Process $p }
-    }
+    # A launcher (wt) may have handed off to a process that is not below it: find its terminal by the
+    # shell it started (ready.<key> holds the shell's pid) and walk up from there, never by name alone.
+    $sp = [int](Get-Content (Join-Path $work "ready.$key") -ErrorAction SilentlyContinue)
+    $shellProc = if ($sp) { Get-Process -Id $sp -ErrorAction SilentlyContinue } else { $null }
+    if ($shellProc) { Track-Process $shellProc; Track-Ancestors $sp }
     [Console]::Error.WriteLine("draw-bench-win: $cfg is up")
     return $true
 }
@@ -493,13 +533,15 @@ function Run-Ceiling {
     $t0 = [DateTime]::UtcNow
     $p = Start-Process -FilePath $exe -ArgumentList $cargs -PassThru -WindowStyle Hidden -RedirectStandardOutput $oc
     Track-Process $p
-    $cpuLast = @{}; $rssLast = @{}; $tracked = $false
+    Track-Tree $p
+    $cpuLast = @{}; $rssLast = @{}; $lastTree = [DateTime]::UtcNow
     while (-not $p.HasExited) {
         foreach ($q in @(Get-Process -Name 'pty-ceiling', 'OpenConsole' -ErrorAction SilentlyContinue)) {
             if ($script:keep.ContainsKey($q.Id)) { continue }
             try { $cpuLast[$q.Id] = $q.TotalProcessorTime.TotalSeconds; $rssLast[$q.Id] = $q.WorkingSet64 } catch {}
         }
-        if (-not $tracked -and ([DateTime]::UtcNow - $t0).TotalSeconds -gt 2) { Track-Tree $p; $tracked = $true }
+        # The child tree is recorded from launch and again every second while it grows.
+        if (([DateTime]::UtcNow - $lastTree).TotalSeconds -ge 1) { Track-Tree $p; $lastTree = [DateTime]::UtcNow }
         Start-Sleep -Milliseconds 250
     }
     $t1 = [DateTime]::UtcNow

@@ -25,7 +25,8 @@
 #   pty-ceiling       the flood writer under `pty-ceiling` (--ceiling PATH / $DRAW_BENCH_CEILING, else
 #                     ~/.cache/draw-bench/pty-ceiling, else target/release/pty-ceiling of the checkout):
 #                     what any terminal could read. Flood only; needs no window.
-# DRAW_BENCH_SET="Key=value;Key=value" adds global settings to every Termurion config of the run.
+# DRAW_BENCH_SET="Key=value;Key=value" adds global settings to every Termurion config of the run except
+# termurion-base (the 1.1.12 build may not know the keys): that gets only DRAW_BENCH_SET_BASE.
 # Each config starts with its own session host: the previous config's processes are stopped by pid.
 # Every Termurion config sets Effects animation to Smooth (60 frames/s) unless
 # DRAW_BENCH_EFFECTS says otherwise (0 Full, 1 Balanced, 2 Light, 3 Smooth).
@@ -200,7 +201,7 @@ GCFG="${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 BK="${DRAW_BENCH_BACKUP:-$HOME/.local/state/draw-bench-backup}"
 saved="$BK/files"
-PIDS="$BK-started.pids"
+PIDS="${BK%/}-started.pids"
 
 # --- the processes the bench started ---------------------------------------------------------
 # $PIDS has one line per process: pid and its start time (clock ticks since boot, /proc field 22).
@@ -417,9 +418,22 @@ take_backup
 
 quit_ours() { stop_tracked; sleep 1; }
 # Records every bench-named process that is not tracked yet (the session host, helpers).
+# Only descendants of what the bench launched (by /proc parentage): a terminal opened by hand while a
+# config is being set up is never recorded.
 claim_new() {
     local p
-    for p in $(pids_of $all_names); do grep -q "^$p " "$PIDS" 2>/dev/null || track_pid "$p"; done
+    for p in $(descendants_of_tracked); do grep -q "^$p " "$PIDS" 2>/dev/null || track_pid "$p"; done
+}
+descendants_of_tracked() {
+    local roots f p
+    roots=$(tracked_live | tr '\n' ' ')
+    [ -n "$roots" ] || return 0
+    for f in /proc/[0-9]*/stat; do
+        p=${f#/proc/}; p=${p%/stat}
+        sed 's/^.*) //' "$f" 2>/dev/null | awk -v p="$p" '{ print p, $2 }'
+    done | awk -v roots="$roots" 'BEGIN { n = split(roots, r, " "); for (i = 1; i <= n; i++) mine[r[i]] = 1 }
+        { par[$1] = $2; ids[NR] = $1 }
+        END { do { ch = 0; for (i in ids) { q = ids[i]; if (!(q in mine) && (par[q] in mine)) { mine[q] = 1; ch = 1; print q } } } while (ch) }'
 }
 restore() {
     trap '' INT TERM HUP
@@ -433,10 +447,15 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 # A key given twice in the settings keeps its last value (TOML refuses a repeat).
-LAST_WINS='{ l[NR] = $0; if (match($0, /^[^=\[]+ = /)) { k = substr($0, 1, RLENGTH - 3); last[k] = NR; key[NR] = k } } END { for (i = 1; i <= NR; i++) if (!(i in key) || last[key[i]] == i) print l[i] }'
+LAST_WINS='/^\[/ { tbl = $0 } { l[NR] = $0; if (match($0, /^[^=\[]+ = /)) { k = tbl SUBSEP substr($0, 1, RLENGTH - 3); last[k] = NR; key[NR] = k } } END { for (i = 1; i <= NR; i++) if (!(i in key) || last[key[i]] == i) print l[i] }'
+# The saved [settings] table minus the keys the bench sets itself (`ex` lines "Key = value", `always` names),
+# up to the saved window frames; keys of other tables are never dropped.
+SAVED_FILTER='BEGIN { n = split(ex, L, "\n"); for (i = 1; i <= n; i++) { split(L[i], kv, " = "); if (kv[1] != "") drop[kv[1]] = 1 } n = split(always, A, " "); for (i = 1; i <= n; i++) drop[A[i]] = 1 } /^\[settings\.SavedWindowFrames\]/ { exit } /^\[/ { tbl = $0 } /^\[settings\]$/ { next } { split($0, kv, " = "); if ((tbl == "" || tbl == "[settings]") && (kv[1] in drop)) next } { print }'
 # DRAW_BENCH_SET ("Key=value;Key=value") plus what the config itself changes.
 set_lines() {
-    printf '%s\n' "${DRAW_BENCH_SET:-}" | tr ';' '\n' | sed -e '/^ *$/d' -e 's/^ *//' -e 's/ *= */ = /'
+    # termurion-base (1.1.12) may not know the keys: it gets only DRAW_BENCH_SET_BASE.
+    local user="${DRAW_BENCH_SET:-}"; [ "$1" = termurion-base ] && user="${DRAW_BENCH_SET_BASE:-}"
+    printf '%s\n' "$user" | tr ';' '\n' | sed -e '/^ *$/d' -e 's/^ *//' -e 's/ *= */ = /'
     case "$1" in
         termurion-nohost) echo 'RunJobsInServers = false' ;;
         termurion-relay) echo 'ReadSessionOutputInApp = false' ;;
@@ -469,9 +488,10 @@ setup() {
             # "See Tips of the Day?" question put off for good (the state file is removed below, and
             # that modal dialog froze the main window at 2 frames/s while it was up).
             # DRAW_BENCH_SET and the config's own setting go last and win over the saved file and the defaults.
+            extras=$(set_lines "$cfg")
             { echo '[settings]'; echo "EffectsAnimation = ${DRAW_BENCH_EFFECTS:-3}"; echo 'NoSyncNextAnnoyanceTime = 9999999999.0'
-              awk '/^\[settings\.SavedWindowFrames\]/{exit} /^\[settings\]$/{next} {print}' "$saved/settings.toml"
-              set_lines "$cfg"; } | awk "$LAST_WINS" > "$TCFG/settings.toml"
+              [ -n "$extras" ] && printf '%s\n' "$extras"
+              awk -v ex="$extras" -v always="EffectsAnimation NoSyncNextAnnoyanceTime" "$SAVED_FILTER" "$saved/settings.toml"; } | awk "$LAST_WINS" > "$TCFG/settings.toml"
             rm -f "$TCFG/state"
             ;;
         ghostty*)

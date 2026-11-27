@@ -45,7 +45,8 @@
 #                     ReadSessionOutputInApp = false / true
 #   pty-ceiling       the flood writer under `pty-ceiling` (--ceiling PATH in the VM, default
 #                     ~/termbench/pty-ceiling): what any terminal could read. Flood only; no window.
-# DRAW_BENCH_SET="Key=value;Key=value" adds global settings to every Termurion config of the run.
+# DRAW_BENCH_SET="Key=value;Key=value" adds global settings to every Termurion config of the run except
+# termurion-base (the 1.1.12 build may not know the keys): that gets only DRAW_BENCH_SET_BASE.
 # Each config starts with its own session host: the previous config's processes are stopped by pid.
 # Usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--prof N] [--out DIR]
 #                           [--baseline PATH] [--ceiling PATH] [--dry-run] [--kill-existing] [CONFIG...]
@@ -282,7 +283,7 @@ EOF
 # these are stopped, and only while the pid still has that start time.
 cat > "$stage/own.sh" <<'EOF'
 #!/bin/sh
-# own.sh stop | mark | claim | add PID | all | live NAME... | named NAME
+# own.sh stop | claim RUNID | add PID | all | killall | live NAME... | named NAME
 P="$HOME/termbench-backup-started.pids"
 B="$HOME/termbench"
 touch "$P"
@@ -308,14 +309,27 @@ case "$1" in
             [ -n "$left" ] && { kill -9 $left 2>/dev/null; sleep 1; }
         fi
         : > "$P" ;;
-    mark) all | sort > "$B/before.pids" ;;
+    # A terminal is ours only if the bench launched it with DRAW_BENCH_RUN=RUNID in its environment (open
+    # --env), or if it is a descendant of one that is (the session host). One opened by hand has neither.
     claim)
         for pid in $(all); do
-            grep -qx "$pid" "$B/before.pids" 2>/dev/null && continue
+            ps -Eww -o command= -p "$pid" 2>/dev/null | grep -qF "DRAW_BENCH_RUN=$2" || continue
+            grep -q "^$pid " "$P" || echo "$pid $(start "$pid")" >> "$P"
+        done
+        ps -axo pid=,ppid= > "$B/pp.tmp"
+        for pid in $(all); do
             grep -q "^$pid " "$P" && continue
-            echo "$pid $(start "$pid")" >> "$P"
+            pp=$(awk -v p="$pid" '$1 == p { print $2 }' "$B/pp.tmp")
+            grep -q "^$pp " "$P" && echo "$pid $(start "$pid")" >> "$P"
         done ;;
     all) all ;;
+    # --kill-existing: stop exactly the listed pids; the second kill rechecks the start time.
+    killall)
+        for pid in $(all); do echo "$pid $(start "$pid")"; done > "$B/foreign.tmp"
+        cat "$B/foreign.tmp" | while read -r pid rest; do echo "draw-bench: --kill-existing: stopping pid $pid" >&2; kill "$pid" 2>/dev/null; done
+        sleep 2
+        while read -r pid rest; do [ "$(start "$pid")" = "$rest" ] && kill -9 "$pid" 2>/dev/null; done < "$B/foreign.tmp"
+        true ;;
     add) echo "$2 $(start "$2")" >> "$P" ;;
     live)
         shift
@@ -451,7 +465,7 @@ if [ "$dry" = 1 ]; then echo "dry run: nothing was started or changed (apart fro
 # Another terminal of these kinds is not ours: refuse, or with --kill-existing stop exactly the pids listed.
 foreign=$(vm 'sh ~/termbench/own.sh all' | tr '\n' ' ')
 if [ -n "${foreign// /}" ]; then
-    if [ "$killex" = 1 ]; then echo "draw-bench: --kill-existing: stopping pids $foreign" >&2; vm "kill $foreign; sleep 2; kill -9 $foreign 2>/dev/null; true"
+    if [ "$killex" = 1 ]; then echo "draw-bench: --kill-existing: stopping pids $foreign" >&2; vm 'sh ~/termbench/own.sh killall'
     else echo "draw-bench: a terminal it would measure is already running in the VM (pids $foreign); close it or pass --kill-existing" >&2; exit 2; fi
 fi
 vm 'sh -s' < "$stage/backup-full.sh" || { echo "draw-bench: cannot back up the settings on $host" >&2; exit 2; }
@@ -479,10 +493,14 @@ vm 'cat > ~/termbench/lightning.glsl' < "$repo/resources/render_plugins/lightnin
 vm 'chmod +x ~/termbench/*.sh ~/termbench/writer.pl; rm -f ~/termbench/ceiling.txt'
 
 # A key given twice in the settings keeps its last value (TOML refuses a repeat).
-LAST_WINS='{ l[NR] = $0; if (match($0, /^[^=\[]+ = /)) { k = substr($0, 1, RLENGTH - 3); last[k] = NR; key[NR] = k } } END { for (i = 1; i <= NR; i++) if (!(i in key) || last[key[i]] == i) print l[i] }'
+LAST_WINS='/^\[/ { tbl = $0 } { l[NR] = $0; if (match($0, /^[^=\[]+ = /)) { k = tbl SUBSEP substr($0, 1, RLENGTH - 3); last[k] = NR; key[NR] = k } } END { for (i = 1; i <= NR; i++) if (!(i in key) || last[key[i]] == i) print l[i] }'
+# The saved [settings] table minus the keys the bench sets itself (`ex` lines "Key = value", `always` names),
+# up to the saved window frames; keys of other tables are never dropped.
+SAVED_FILTER='BEGIN { n = split(ex, L, "\n"); for (i = 1; i <= n; i++) { split(L[i], kv, " = "); if (kv[1] != "") drop[kv[1]] = 1 } n = split(always, A, " "); for (i = 1; i <= n; i++) drop[A[i]] = 1 } /^\[settings\.SavedWindowFrames\]/ { exit } /^\[/ { tbl = $0 } /^\[settings\]$/ { next } { split($0, kv, " = "); if ((tbl == "" || tbl == "[settings]") && (kv[1] in drop)) next } { print }'
 # DRAW_BENCH_SET ("Key=value;Key=value") plus what the config itself changes.
 set_lines() {
-    printf '%s\n' "${DRAW_BENCH_SET:-}" | tr ';' '\n' | sed -e '/^ *$/d' -e 's/^ *//' -e 's/ *= */ = /'
+    local user="${DRAW_BENCH_SET:-}"; [ "$1" = termurion-base ] && user="${DRAW_BENCH_SET_BASE:-}"
+    printf '%s\n' "$user" | tr ';' '\n' | sed -e '/^ *$/d' -e 's/^ *//' -e 's/ *= */ = /'
     case "$1" in
         termurion-nohost) echo 'RunJobsInServers = false' ;;
         termurion-relay) echo 'ReadSessionOutputInApp = false' ;;
@@ -509,11 +527,13 @@ setup() {
                 { print }
                 /^Name = "Default"$/ && !done { inside = 1; done = 1; print "Columns = " cols; print "Rows = " rows; print "\"Custom Command\" = \"Yes\""; print "Command = \"/Users/admin/termbench/shell.sh termurion\""; if (fx != "") print fx }
                 /^\[\[profile\]\]/ && done { inside = 0 }' "$saved/profiles.toml" | vm "cat > \"\$HOME/$TSUP/profiles.toml\""
-            { awk -v pacing="${DRAW_BENCH_FX_PACING:-}" '/^\[settings.SavedWindowFrames\]/{exit} pacing != "" && /^EffectsAnimation = /{next} {print}' "$saved/settings.toml"
+            extras=$(set_lines "$cfg")
+            { echo '[settings]'
               # "Effects animation" for every Termurion run: 0 Full, 1 Balanced, 2 Light, 3 Smooth.
               [ -n "${DRAW_BENCH_FX_PACING:-}" ] && printf 'EffectsAnimation = %d\n' "$DRAW_BENCH_FX_PACING"
-              # DRAW_BENCH_SET and the config's own setting go last and win over the saved file.
-              set_lines "$cfg"
+              # DRAW_BENCH_SET and the config's own setting win over the saved file.
+              [ -n "$extras" ] && printf '%s\n' "$extras"
+              awk -v ex="$extras" -v always="${DRAW_BENCH_FX_PACING:+EffectsAnimation}" "$SAVED_FILTER" "$saved/settings.toml"
               printf '[settings.SavedWindowFrames]\n"%s 0" = [%d.0, %d.0, 1595.0, 992.0]\n' "$(sed -n 's/^Default = "\(.*\)"/\1/p' "$saved/profiles.toml")" "$X" "$Y"; } | awk "$LAST_WINS" | vm "cat > \"\$HOME/$TSUP/settings.toml\""
             vm "rm -f \"\$HOME/$TSUP/state\""
             ;;
@@ -531,11 +551,12 @@ setup() {
     local key=${cfg%-fx}
     # Every Termurion config runs the termurion app.
     case "$cfg" in termurion*) key=termurion ;; esac
-    vm "rm -f ~/termbench/tty.*; sh ~/termbench/own.sh mark; open -a '$(app_path "$cfg")'"
+    runid="bench$$-$(date +%s)"
+    vm "rm -f ~/termbench/tty.*; open --env DRAW_BENCH_RUN=$runid -a '$(app_path "$cfg")'"
     for _ in $(seq 1 30); do vm "test -s ~/termbench/tty.$key" && break; sleep 1; done
     vm "test -s ~/termbench/tty.$key" || { echo "draw-bench: $cfg did not start its shell" >&2; return 1; }
     sleep 3
-    vm 'sh ~/termbench/own.sh claim'
+    vm "sh ~/termbench/own.sh claim $runid"
     echo "draw-bench: $cfg is up, $(vm "stty -f \$(cat ~/termbench/tty.$key) size" | awk '{print $2"x"$1}') cells" >&2
 }
 
