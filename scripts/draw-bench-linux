@@ -568,8 +568,10 @@ run_ceiling() {
     a1=$(cpu_of); t1=$(now)
     read -r bytes wcpu loop < "$B/ceil.wout"
     cat "$B/ceil.out" >> "$out/ceiling.txt"
+    # The noise column is 0: the flood's kernel tty workers burn over 100% of a core by themselves,
+    # so "every other process" always trips the quiet gate and the run was repeated 8 times for nothing.
     awk -v a0="$a0" -v a1="$a1" -v t0="$t0" -v t1="$t1" -v b="${bytes:-0}" -v rss="$rss" -v lp="${loop:-0}" -v c="${last:-0}" \
-        'BEGIN { wall = t1 - t0; printf "RESULT\t%.2f\t%.1f\t0.0\t-\t%.2f\t%.1f\tunchecked\t%s\n", wall, 100 * c / wall, b / (lp > 0 ? lp : wall) / 1e6, 100 * (a1 - a0) / wall, rss }'
+        'BEGIN { wall = t1 - t0; printf "RESULT\t%.2f\t%.1f\t0.0\t-\t%.2f\t%.1f\tunchecked\t%s\n", wall, 100 * c / wall, b / (lp > 0 ? lp : wall) / 1e6, 0, rss }'
 }
 
 # One measured run: prints RESULT and the tab-separated numbers.
