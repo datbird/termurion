@@ -29,7 +29,10 @@
 # Ghostty-fx needs the shader file: $DRAW_BENCH_SHADER, else resources/render_plugins/lightning/
 # lightning-cursor.glsl of the checkout holding this script ($DRAW_BENCH_REPO overrides it).
 # Safety: it refuses to start while any terminal it would measure is already running (it only
-# ever stops what it started), unless --kill-existing is given. Every setting it touches is saved
+# ever stops what it started, by pid), unless --kill-existing is given (it lists the pids it stops
+# and stops exactly those). Every process it starts is written (pid and start time) to
+# $DRAW_BENCH_BACKUP-started.pids; the next start stops only those still running with the same
+# start time, so a bench killed outright leaves no terminal behind and no other terminal is touched. Every setting it touches is saved
 # first, in a backup folder on this machine ($DRAW_BENCH_BACKUP, default ~/.local/state/draw-bench-backup)
 # with an IN-PROGRESS marker, and put back on every way out (exit, error, Ctrl-C, TERM, HUP). If the
 # run is killed hard (kill -9, power loss) the marker stays, and the next start restores that backup
@@ -151,12 +154,7 @@ session_summary() {
 }
 
 plan
-[ "$dry" = 1 ] && { echo "dry run: nothing was started or changed"; exit 0; }
 
-# --- from here on it touches the machine ---------------------------------------------------
-
-session_env > /dev/null || { echo "draw-bench-linux: no graphical session to open windows in" >&2; exit 2; }
-while IFS= read -r l; do export "$l"; done < <(session_env)
 
 # --- settings, saved and put back ----------------------------------------------------------
 # Everything the bench changes is copied to $BK first (on this machine, outside the run folder),
@@ -168,6 +166,37 @@ GCFG="${XDG_CONFIG_HOME:-$HOME/.config}/ghostty/config"
 APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 BK="${DRAW_BENCH_BACKUP:-$HOME/.local/state/draw-bench-backup}"
 saved="$BK/files"
+PIDS="$BK-started.pids"
+
+# --- the processes the bench started ---------------------------------------------------------
+# $PIDS has one line per process: pid and its start time (clock ticks since boot, /proc field 22).
+# Only these are ever stopped, and only while the pid still has that start time.
+pid_start() { sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{ print $20 }'; }
+track_pid() { local s; s=$(pid_start "$1"); [ -n "$s" ] && echo "$1 $s" >> "$PIDS"; return 0; }
+tracked_live() {
+    local p s
+    [ -f "$PIDS" ] || return 0
+    while read -r p s; do
+        [ -n "$p" ] && [ "$(pid_start "$p")" = "$s" ] && echo "$p"
+    done < "$PIDS"
+    return 0
+}
+stop_tracked() {
+    local live i p left
+    live=$(tracked_live | tr '\n' ' ')
+    if [ -n "$live" ]; then
+        echo "draw-bench-linux: stopping the processes the bench started (pids $live)" >&2
+        kill $live 2>/dev/null
+        # A termurion-host left behind makes the next launch exit silently: wait until none is left.
+        for i in 1 2 3 4 5 6 7 8 9 10; do
+            left=$(tracked_live | tr '\n' ' ')
+            [ -z "$left" ] && break
+            [ "$i" -ge 3 ] && kill -9 $left 2>/dev/null
+            sleep 1
+        done
+    fi
+    mkdir -p "$(dirname "$PIDS")"; : > "$PIDS"
+}
 
 # The restore step, kept next to the backup so it works on its own after any crash.
 write_restore_script() {
@@ -210,9 +239,19 @@ if [ -e "$BK/IN-PROGRESS" ]; then
     else echo "draw-bench-linux: could not restore the earlier backup in $BK; fix that first" >&2; exit 2; fi
 fi
 
+# What an earlier, killed bench left running (by pid and start time only).
+stop_tracked
+[ "$dry" = 1 ] && { echo "dry run: nothing was started or changed (apart from putting back what a killed bench left)"; exit 0; }
+
+# --- from here on it touches the machine ---------------------------------------------------
+
+session_env > /dev/null || { echo "draw-bench-linux: no graphical session to open windows in" >&2; exit 2; }
+while IFS= read -r l; do export "$l"; done < <(session_env)
+
 for n in $all_names; do
-    if pgrep -u "$(id -u)" -x "$n" > /dev/null; then
-        if [ "$killex" = 1 ]; then pkill -u "$(id -u)" -x "$n"; sleep 1
+    ids=$(pgrep -u "$(id -u)" -x "$n" | tr '\n' ' ')
+    if [ -n "$ids" ]; then
+        if [ "$killex" = 1 ]; then echo "draw-bench-linux: --kill-existing: stopping $n pids $ids" >&2; kill $ids; sleep 1
         else echo "draw-bench-linux: $n is already running; close it or pass --kill-existing" >&2; exit 2; fi
     fi
 done
@@ -250,7 +289,7 @@ sub prose {
     while (length($s) < $want) { $s .= $words[rnd() % @words] . ' '; }
     return substr($s, 0, $want);
 }
-my $t0 = time; my $end = $t0 + $secs; my $n = 0;
+my $t0 = time; my $end = $t0 + $secs; my $n = 0; my $loop;
 if ($mode eq 'idle') {
     sleep($secs);
 } elsif ($mode eq 'stream20') {
@@ -289,14 +328,19 @@ if ($mode eq 'idle') {
         $i++;
         $block .= sprintf("%07d \e[3%dm%s\e[0m %s\r\n", $i, 1 + $i % 6, 'flood', prose(40 + rnd() % 80));
     }
+    my $ls = time;
     while (time < $end) { put($block); }
+    $loop = time - $ls;
 } else {
     die "unknown workload $mode";
 }
 close($fh);
-# The writer's own CPU seconds go with the bytes, so the bench can leave it out of "other".
+# The writer's own CPU seconds go with the bytes, so the bench can leave it out of "other", and
+# so does the seconds of the write loop alone (the flood builds its block first, so that is shorter
+# than the wall time).
 my @t = times;
-print "$bytes ", $t[0] + $t[1], "\n";
+$loop = time - $t0 unless defined $loop;
+print "$bytes ", $t[0] + $t[1], " $loop\n";
 EOF
 
 # --- the backup, taken before anything is changed -----------------------------------------
@@ -331,23 +375,11 @@ take_backup() {
 }
 take_backup
 
-mypids=()
-quit_ours() {
+quit_ours() { stop_tracked; sleep 1; }
+# Records every bench-named process that is not tracked yet (the session host, helpers).
+claim_new() {
     local p
-    for p in "${mypids[@]:-}"; do [ -n "$p" ] && kill -- "-$p" 2>/dev/null; done
-    sleep 2
-    # Nothing of these names ran when we started, so what is left is ours.
-    for n in $all_names; do pkill -u "$(id -u)" -x "$n" 2>/dev/null; done
-    sleep 1
-    # A termurion-host left behind makes the next launch exit silently: wait until none is left.
-    local i
-    for i in 1 2 3 4 5 6 7 8 9 10; do
-        for n in $all_names; do pkill -9 -u "$(id -u)" -x "$n" 2>/dev/null; done
-        left=0; for n in $all_names; do pgrep -u "$(id -u)" -x "$n" > /dev/null && left=1; done
-        [ "$left" = 0 ] && break
-        sleep 1
-    done
-    mypids=()
+    for p in $(pids_of $all_names); do grep -q "^$p " "$PIDS" 2>/dev/null || track_pid "$p"; done
 }
 restore() {
     trap '' INT TERM HUP
@@ -407,11 +439,12 @@ setup() {
         *) if [ "${DRAW_BENCH_FPS:-0}" = 1 ]; then : > "$B/wl.log"; WAYLAND_DEBUG=1 setsid "$prog" > /dev/null 2> "$B/wl.log" &
            else setsid "$prog" > /dev/null 2>&1 & fi ;;
     esac
-    mypids+=("$!")
+    track_pid "$!"
     local i
     for i in $(seq 1 40); do [ -s "$B/tty.$key" ] && break; sleep 1; done
     [ -s "$B/tty.$key" ] || { echo "draw-bench-linux: $cfg did not start its shell" >&2; return 1; }
     sleep 3
+    claim_new
     echo "draw-bench-linux: $cfg is up, $(stty -F "$(cat "$B/tty.$key")" size | awk '{print $2"x"$1}') cells" >&2
 }
 
@@ -450,7 +483,7 @@ run_one() {
     a0=$(cpu_of); c0=$(cpu_of $names); w0=$(cpu_of $comp_names); t0=$(now)
     local wout wcpu
     wout=$(perl "$B/writer.pl" "$wl" "$(cat "$B/tty.$key")" "$secs")
-    bytes=${wout% *}; wcpu=${wout#* }
+    read -r bytes wcpu loop <<< "$wout"
     a1=$(cpu_of); c1=$(cpu_of $names); w1=$(cpu_of $comp_names); t1=$(now)
     if [ "${DRAW_BENCH_FPS:-0}" = 1 ]; then
         o1=$(stat -c %s "$B/wl.log" 2>/dev/null || echo 0)
@@ -460,8 +493,8 @@ run_one() {
     fi
     rss=$(ps -o rss= -p "$(pids_of $names | paste -sd,)" 2>/dev/null | awk '{ s += $1 } END { if (NR) printf "%.0f", s / 1024 }')
     # Front-window checks need X11 tools; without them the column says so.
-    awk -v a0="$a0" -v a1="$a1" -v c0="$c0" -v c1="$c1" -v w0="$w0" -v w1="$w1" -v t0="$t0" -v t1="$t1" -v b="$bytes" -v rss="$rss" -v wc="$wcpu" -v fps="$fps" \
-        'BEGIN { wall = t1 - t0; printf "RESULT\t%.2f\t%.1f\t%.1f\t%s\t%.2f\t%.1f\tunchecked\t%s\n", wall, 100 * (c1 - c0) / wall, 100 * (w1 - w0) / wall, fps, b / wall / 1e6, 100 * ((a1 - a0) - (c1 - c0) - (w1 - w0) - wc) / wall, rss }'
+    awk -v a0="$a0" -v a1="$a1" -v c0="$c0" -v c1="$c1" -v w0="$w0" -v w1="$w1" -v t0="$t0" -v t1="$t1" -v b="$bytes" -v rss="$rss" -v wc="$wcpu" -v fps="$fps" -v lp="${loop:-0}" \
+        'BEGIN { wall = t1 - t0; printf "RESULT\t%.2f\t%.1f\t%.1f\t%s\t%.2f\t%.1f\tunchecked\t%s\n", wall, 100 * (c1 - c0) / wall, 100 * (w1 - w0) / wall, fps, b / (lp > 0 ? lp : wall) / 1e6, 100 * ((a1 - a0) - (c1 - c0) - (w1 - w0) - wc) / wall, rss }'
 }
 
 for pass in $(seq 1 "$passes"); do

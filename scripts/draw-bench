@@ -34,7 +34,12 @@
 # IN-PROGRESS marker (when the bench started), and put back on every way out (exit, error, Ctrl-C,
 # TERM, HUP). If this script is killed hard (kill -9), the marker stays in the VM and the next start
 # restores that backup first.
-# Usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--out DIR] [CONFIG...]
+# Only terminals this bench started are ever stopped, by pid: each one (pid and start time) is
+# written to ~/termbench-backup-started.pids in the VM, and the next start stops only those still
+# running with the same start time. It refuses to start while another terminal it would measure is
+# running, unless --kill-existing (which lists the pids it stops and stops exactly those).
+# Usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--out DIR] [--dry-run]
+#                           [--kill-existing] [CONFIG...]
 #   --sample  also records a `sample` profile of the terminal during stream20, claude and flood (CPU
 #             numbers of those runs carry the profiler's cost; they are marked "sampled").
 #   --sample-idle  implies --sample and samples the idle prompt too (sample-<config>-idle.txt).
@@ -42,7 +47,7 @@ set -uo pipefail
 # DRAW_BENCH_REPO: the checkout to read the shader from when running a copy of this script.
 repo="${DRAW_BENCH_REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 host="${DRAW_BENCH_HOST:-funtimes}"
-secs=20; passes=1; sample=0; sample_idle=0; out=""
+secs=20; passes=1; sample=0; sample_idle=0; out=""; dry=0; killex=0
 configs=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -51,8 +56,10 @@ while [ $# -gt 0 ]; do
         --sample) sample=1 ;;
         --sample-idle) sample=1; sample_idle=1 ;;
         --out) out="$2"; shift ;;
+        --dry-run) dry=1 ;;
+        --kill-existing) killex=1 ;;
         termurion|termurion-fx|termurion-fx-*|ghostty|ghostty-fx|iterm2) configs+=("$1") ;;
-        *) echo "usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--out DIR] [termurion|termurion-fx|termurion-fx-<id>|ghostty|ghostty-fx|iterm2 ...]" >&2; exit 2 ;;
+        *) echo "usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--out DIR] [--dry-run] [--kill-existing] [termurion|termurion-fx|termurion-fx-<id>|ghostty|ghostty-fx|iterm2 ...]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -101,7 +108,7 @@ sub prose {
     while (length($s) < $want) { $s .= $words[rnd() % @words] . ' '; }
     return substr($s, 0, $want);
 }
-my $t0 = time; my $end = $t0 + $secs; my $n = 0;
+my $t0 = time; my $end = $t0 + $secs; my $n = 0; my $loop;
 if ($mode eq 'idle') {
     sleep($secs);
 } elsif ($mode eq 'stream20') {
@@ -140,12 +147,15 @@ if ($mode eq 'idle') {
         $i++;
         $block .= sprintf("%07d \e[3%dm%s\e[0m %s\r\n", $i, 1 + $i % 6, 'flood', prose(40 + rnd() % 80));
     }
+    my $ls = time;
     while (time < $end) { put($block); }
+    $loop = time - $ls;
 } else {
     die "unknown workload $mode";
 }
 close($fh);
-print "$bytes\n";
+$loop = time - $t0 unless defined $loop;
+print "$bytes $loop\n";
 EOF
 
 # One measured run: run.sh CONFIG WORKLOAD SECS SAMPLE. Reads the sudo password on stdin.
@@ -159,11 +169,13 @@ case "$cfg" in
     ghostty*) app=/Applications/Ghostty.app; main=ghostty; name=Ghostty; tty="$B/tty.ghostty" ;;
     iterm2) app=/Applications/iTerm.app; main=iTerm2; name=iTerm2; tty="$B/tty.iterm2" ;;
 esac
+# The terminal's processes are the ones this bench started (see own.sh), never a lookup by name.
+O="sh $B/own.sh"
 pids() {
     case "$cfg" in
-        termurion*) pgrep -x termurion; pgrep -x termurion-host ;;
-        ghostty*) pgrep -x ghostty ;;
-        iterm2) pgrep -x iTerm2; pgrep -f 'iTermServer-[0-9]' ;;
+        termurion*) $O live termurion termurion-host ;;
+        ghostty*) $O live ghostty ;;
+        iterm2) $O live iTerm2 'iTermServer-*' ;;
     esac
 }
 # Summed CPU seconds of the listed pids (ps prints M:SS.ss or H:MM:SS).
@@ -174,8 +186,8 @@ all() { ps -A -o time= | secs_of; }
 front() { lsappinfo info -only name "$(lsappinfo front)" | sed 's/.*="\(.*\)"/\1/'; }
 open -a "$app"; sleep 2
 f0=$(front)
-mp=$(pgrep -x "$main" | head -1)
-ws=$(pgrep -x WindowServer)
+mp=$($O live "$main" | head -1)
+ws=$($O named WindowServer)
 P=$(pids | tr '\n' ' ')
 rm -f "$B/go" "$B/frames"
 sudo -n dtrace -w -q -Z -n "BEGIN { system(\"touch $B/go\"); } objc\$target:CAMetalLayer:-nextDrawable:entry { @n = count(); } objc\$target:CALayer:-setContents?:entry { @c = count(); } tick-${secs}s { printa(\"next %@d\n\", @n); printa(\"contents %@d\n\", @c); exit(0); }" -p "$mp" > "$B/frames" 2>&1 &
@@ -184,7 +196,8 @@ for _ in $(seq 1 100); do [ -e "$B/go" ] && break; sleep 0.1; done
 if [ "$want_sample" = 1 ]; then sample "$mp" "$secs" -file "$B/sample-$cfg-$wl.txt" >/dev/null 2>&1 & fi
 a0=$(all); c0=$(cpu $P); w0=$(cpu $ws); t0=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
 # The writer has exited before the second count, so its CPU is in neither: not noise.
-bytes=$(perl "$B/writer.pl" "$wl" "$(cat "$tty")" "$secs")
+# The writer prints its bytes and the seconds of its write loop alone (the flood builds its block first).
+read -r bytes loop <<< "$(perl "$B/writer.pl" "$wl" "$(cat "$tty")" "$secs")"
 a1=$(all); c1=$(cpu $P); w1=$(cpu $ws); t1=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
 rss=$(ps -o rss= -p "$(echo $P | tr ' ' ,)" 2>/dev/null | awk '{ s += $1 } END { if (NR) printf "%.0f", s / 1024 }')
 wait "$dt"
@@ -193,8 +206,58 @@ f1=$(front)
 n=$(awk '$1 == "next" { print $2 }' "$B/frames"); c=$(awk '$1 == "contents" { print $2 }' "$B/frames")
 frames=${n:-0}; [ "$frames" -gt 0 ] || frames=${c:-0}
 ok=yes; { [ "$f0" = "$name" ] && [ "$f1" = "$name" ]; } || ok="no($f0/$f1)"
-awk -v a0="$a0" -v a1="$a1" -v c0="$c0" -v c1="$c1" -v w0="$w0" -v w1="$w1" -v t0="$t0" -v t1="$t1" -v fr="$frames" -v secs="$secs" -v b="$bytes" -v ok="$ok" -v rss="$rss" \
-    'BEGIN { wall = t1 - t0; printf "RESULT\t%.2f\t%.1f\t%.1f\t%.1f\t%.2f\t%.1f\t%s\t%s\n", wall, 100 * (c1 - c0) / wall, 100 * (w1 - w0) / wall, fr / secs, b / wall / 1e6, 100 * ((a1 - a0) - (c1 - c0) - (w1 - w0)) / wall, ok, rss }'
+awk -v a0="$a0" -v a1="$a1" -v c0="$c0" -v c1="$c1" -v w0="$w0" -v w1="$w1" -v t0="$t0" -v t1="$t1" -v fr="$frames" -v secs="$secs" -v b="$bytes" -v ok="$ok" -v rss="$rss" -v lp="$loop" \
+    'BEGIN { wall = t1 - t0; printf "RESULT\t%.2f\t%.1f\t%.1f\t%.1f\t%.2f\t%.1f\t%s\t%s\n", wall, 100 * (c1 - c0) / wall, 100 * (w1 - w0) / wall, fr / secs, b / (lp > 0 ? lp : wall) / 1e6, 100 * ((a1 - a0) - (c1 - c0) - (w1 - w0)) / wall, ok, rss }'
+EOF
+
+
+# The terminals this bench started: pid and start time in $HOME/termbench-backup-started.pids (next to
+# the settings backup; the backup step wipes the backup folder, so the list lives beside it). Only
+# these are stopped, and only while the pid still has that start time.
+cat > "$stage/own.sh" <<'EOF'
+#!/bin/sh
+# own.sh stop | mark | claim | all | live NAME... | named NAME
+P="$HOME/termbench-backup-started.pids"
+B="$HOME/termbench"
+touch "$P"
+start() { ps -o lstart= -p "$1" 2>/dev/null; }
+base() { ps -o comm= -p "$1" 2>/dev/null | awk -F/ '{ print $NF }'; }
+# Every terminal process of the kinds the bench measures, whoever started it.
+all() {
+    ps -axo pid=,comm= | awk '{ c = $0; sub(/^ *[0-9]+ +/, "", c); n = split(c, a, "/"); b = a[n]; if (b == "termurion" || b == "termurion-host" || b == "ghostty" || b == "iTerm2" || b ~ /^iTermServer-/) print $1 }'
+}
+tracked_live() {
+    while read -r pid rest; do
+        [ -n "$pid" ] && [ "$(start "$pid")" = "$rest" ] && echo "$pid"
+    done < "$P"
+}
+case "$1" in
+    stop)
+        live=$(tracked_live | tr '\n' ' ')
+        if [ -n "$live" ]; then
+            echo "draw-bench: stopping the processes the bench started (pids $live)" >&2
+            kill $live 2>/dev/null; sleep 2
+            left=$(tracked_live | tr '\n' ' ')
+            [ -n "$left" ] && { kill -9 $left 2>/dev/null; sleep 1; }
+        fi
+        : > "$P" ;;
+    mark) all | sort > "$B/before.pids" ;;
+    claim)
+        for pid in $(all); do
+            grep -qx "$pid" "$B/before.pids" 2>/dev/null && continue
+            grep -q "^$pid " "$P" && continue
+            echo "$pid $(start "$pid")" >> "$P"
+        done ;;
+    all) all ;;
+    live)
+        shift
+        for pid in $(tracked_live); do
+            b=$(base "$pid")
+            for n in "$@"; do case "$b" in $n) echo "$pid" ;; esac; done
+        done ;;
+    named)
+        ps -axo pid=,comm= | awk -v n="$2" '{ c = $0; sub(/^ *[0-9]+ +/, "", c); k = split(c, a, "/"); if (a[k] == n) print $1 }' ;;
+esac
 EOF
 
 # --- terminal settings, saved and put back -------------------------------------------------
@@ -260,23 +323,33 @@ printf 'bench started %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" > "$D/IN-PROGRESS"
 EOF
 } > "$stage/backup-full.sh"
 
+echo "draw-bench plan: ${secs}s runs, $passes pass(es), workloads: ${workloads[*]}"
+for c in "${configs[@]}"; do echo "  run   $c: ${workloads[*]}"; done
+echo "runs: $(( ${#configs[@]} * passes * ${#workloads[@]} )) measured runs (${#configs[@]} configs x $passes passes x ${#workloads[@]} workloads)"
 vm 'true' || { echo "draw-bench: cannot reach $host" >&2; exit 2; }
+vm 'mkdir -p ~/termbench'
+vm 'cat > ~/termbench/own.sh' < "$stage/own.sh"
+# What an earlier, killed bench left running (by pid and start time only).
+vm 'sh ~/termbench/own.sh stop'
 # An earlier run that died left its marker: put its saved settings back before anything else.
 if vm "test -e $BK/IN-PROGRESS"; then
     echo "draw-bench: an earlier bench died ($(vm "cat $BK/IN-PROGRESS")); restoring its saved settings first" >&2
     if vm "sh $BK/restore.sh"; then echo "draw-bench: earlier settings restored" >&2
     else echo "draw-bench: could not restore the earlier backup in $BK on $host; fix that first" >&2; exit 2; fi
 fi
+if [ "$dry" = 1 ]; then echo "dry run: nothing was started or changed (apart from putting back what a killed bench left)"; exit 0; fi
+# Another terminal of these kinds is not ours: refuse, or with --kill-existing stop exactly the pids listed.
+foreign=$(vm 'sh ~/termbench/own.sh all' | tr '\n' ' ')
+if [ -n "${foreign// /}" ]; then
+    if [ "$killex" = 1 ]; then echo "draw-bench: --kill-existing: stopping pids $foreign" >&2; vm "kill $foreign; sleep 2; kill -9 $foreign 2>/dev/null; true"
+    else echo "draw-bench: a terminal it would measure is already running in the VM (pids $foreign); close it or pass --kill-existing" >&2; exit 2; fi
+fi
 vm 'sh -s' < "$stage/backup-full.sh" || { echo "draw-bench: cannot back up the settings on $host" >&2; exit 2; }
 # The controller's copies (for building the bench settings) come from that backup.
 vm "cat $BK/files/profiles.toml" > "$saved/profiles.toml"
 vm "cat $BK/files/settings.toml" > "$saved/settings.toml"
 
-quit_all() {
-    vm 'for p in $(pgrep -x termurion) $(pgrep -x ghostty) $(pgrep -x iTerm2); do kill $p; done; sleep 2
-        for p in $(pgrep -x termurion-host) $(pgrep -f "iTermServer-[0-9]"); do kill $p; done; sleep 1
-        for p in $(pgrep -x termurion) $(pgrep -x ghostty) $(pgrep -x iTerm2) $(pgrep -x termurion-host); do kill -9 $p; done; true' 2>/dev/null
-}
+quit_all() { vm 'sh ~/termbench/own.sh stop' 2>/dev/null; }
 
 restore() {
     trap '' INT TERM HUP
@@ -334,10 +407,11 @@ setup() {
     local key=${cfg%-fx}
     # Every one-effect config runs the termurion app.
     case "$cfg" in termurion-fx-*) key=termurion ;; esac
-    vm "rm -f ~/termbench/tty.*; open -a /Applications/$app.app"
+    vm "rm -f ~/termbench/tty.*; sh ~/termbench/own.sh mark; open -a /Applications/$app.app"
     for _ in $(seq 1 30); do vm "test -s ~/termbench/tty.$key" && break; sleep 1; done
     vm "test -s ~/termbench/tty.$key" || { echo "draw-bench: $cfg did not start its shell" >&2; return 1; }
     sleep 3
+    vm 'sh ~/termbench/own.sh claim'
     echo "draw-bench: $cfg is up, $(vm "stty -f \$(cat ~/termbench/tty.$key) size" | awk '{print $2"x"$1}') cells" >&2
 }
 
@@ -347,7 +421,7 @@ setup() {
 wait_quiet() {
     local said=0 quiet=0
     while [ "$quiet" -lt 2 ]; do
-        if vm 'pgrep -x xcodebuild || pgrep -x launchd_sim || pgrep -f CoreSimulator/Devices || pgrep -x rustc || pgrep -x cargo' >/dev/null; then
+        if vm "ps -axo comm= | grep -qE '(^|/)(xcodebuild|launchd_sim|rustc|cargo)$' || ps -axo args= | grep -q '[C]oreSimulator/Devices'" >/dev/null; then
             [ "$said" = 1 ] || echo "draw-bench: the VM is busy (a build or a simulator); waiting" >&2
             said=1; quiet=0
         else

@@ -25,7 +25,10 @@
 # Termurion is -Termurion PATH (an exe, or the folder holding termurion.exe), else
 # $env:DRAW_BENCH_TERMURION, else %LOCALAPPDATA%\Programs\Termurion, so two builds can be compared.
 # Safety: it refuses to start while any process it would measure is already running (it only ever
-# stops what it started), unless -KillExisting is given. Every Termurion setting it touches is
+# stops what it started, by pid), unless -KillExisting is given (it lists the pids it stops and stops
+# exactly those). Every process it starts is written (pid and start time) to
+# %LOCALAPPDATA%\draw-bench-backup-started.pids; the next start stops only those still running with
+# the same start time, so a bench killed outright leaves no terminal behind and no other terminal is touched. Every Termurion setting it touches is
 # saved first, in %LOCALAPPDATA%\draw-bench-backup with an IN-PROGRESS marker (when the bench
 # started), and put back on every way out the language allows (exit, error, Ctrl-C). If the process
 # is killed outright (a scheduled task stopped, Stop-Process, a crash) the marker stays and the next
@@ -120,7 +123,6 @@ foreach ($cfg in $Config) {
 }
 Write-Output ("runs: {0} measured runs ({1} configs x {2} passes x {3} workloads), {4} config(s) skipped" -f ($planRuns * $Passes * $Workloads.Count), $planRuns, $Passes, $Workloads.Count, $planSkip)
 Write-Output "each run waits for a quiet machine (no build), measures ${Secs}s, repeats up to 8 times if noisy"
-if ($DryRun) { Write-Output 'dry run: nothing was started or changed'; exit 0 }
 
 # --- settings, saved and put back ----------------------------------------------------------
 # What the bench changes is copied to $backup first and $backup\IN-PROGRESS says a bench is
@@ -145,6 +147,50 @@ function Restore-Backup {
     return $ok
 }
 
+
+# --- the processes the bench started ----------------------------------------------------------
+# One line per process: pid and its start time (FileTime). Only these are ever stopped, and only
+# while the pid still has that start time (a reused pid does not match).
+$pidFile = "$backup-started.pids"
+function Start-Of($p) { try { return $p.StartTime.ToFileTimeUtc() } catch { return $null } }
+function Track-Process($p) {
+    $t = Start-Of $p
+    if ($t) { Add-Content -Encoding ASCII -LiteralPath $pidFile -Value "$($p.Id) $t" }
+}
+function Tracked-Live {
+    $live = @()
+    if (-not (Test-Path -LiteralPath $pidFile)) { return $live }
+    foreach ($l in (Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue)) {
+        $f = "$l".Trim().Split(' ')
+        if ($f.Count -lt 2) { continue }
+        $p = Get-Process -Id ([int]$f[0]) -ErrorAction SilentlyContinue
+        if ($p -and "$(Start-Of $p)" -eq $f[1]) { $live += $p }
+    }
+    return $live
+}
+# Records a started process and everything below it (the session host, OpenConsole, the shell).
+function Track-Tree($root) {
+    Track-Process $root
+    $known = @{ [int]$root.Id = $true }
+    $all = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue)
+    do {
+        $grew = $false
+        foreach ($c in $all) {
+            if ($known.ContainsKey([int]$c.ProcessId) -or -not $known.ContainsKey([int]$c.ParentProcessId)) { continue }
+            $known[[int]$c.ProcessId] = $true; $grew = $true
+            $p = Get-Process -Id ([int]$c.ProcessId) -ErrorAction SilentlyContinue
+            if ($p) { Track-Process $p }
+        }
+    } while ($grew)
+}
+# Stops exactly the tracked processes that still run, then empties the file.
+function Stop-Tracked {
+    $live = @(Tracked-Live)
+    foreach ($p in $live) { try { $p.Kill() } catch {} }
+    if ($live.Count) { [Console]::Error.WriteLine("draw-bench-win: stopped $($live.Count) process(es) the bench started (pids $(($live | ForEach-Object { $_.Id }) -join ' '))") }
+    if (Test-Path -LiteralPath $pidFile) { Clear-Content -LiteralPath $pidFile }
+}
+
 # An earlier run that was killed left its marker: put its saved settings back before anything else.
 # Its terminals are left alone here; only the settings go back.
 if (Test-Path -LiteralPath $marker) {
@@ -153,15 +199,21 @@ if (Test-Path -LiteralPath $marker) {
     else { [Console]::Error.WriteLine("draw-bench-win: could not restore the earlier backup in $backup; fix that first"); exit 2 }
 }
 
+# What an earlier, killed bench left running (by pid and start time only).
+Stop-Tracked
+if ($DryRun) { Write-Output 'dry run: nothing was started or changed (apart from putting back what a killed bench left)'; exit 0 }
+
 # --- from here on it touches the machine ---------------------------------------------------
 
 # Processes of these names that were already running are not ours: leave them alone and do not count them.
 $script:keep = @{}
 foreach ($n in $allNames) {
-    foreach ($p in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) {
-        if ($KillExisting) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }
-        else { $script:keep[$p.Id] = $true }
-    }
+    foreach ($p in @(Get-Process -Name $n -ErrorAction SilentlyContinue)) { $script:keep[$p.Id] = $true }
+}
+if ($KillExisting -and $script:keep.Count) {
+    [Console]::Error.WriteLine("draw-bench-win: -KillExisting: stopping pids $(($script:keep.Keys | Sort-Object) -join ' ')")
+    foreach ($id in @($script:keep.Keys)) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
+    $script:keep = @{}
 }
 if ($KillExisting) { Start-Sleep 1 }
 if ($script:keep.Count) { [Console]::Error.WriteLine("draw-bench-win: leaving $($script:keep.Count) already running process(es) alone (pids $(($script:keep.Keys | Sort-Object) -join ' '))") }
@@ -191,7 +243,7 @@ function Prose([int]$want) {
 }
 function Pause([double]$until, $sw) { $ms = ($until - $sw.Elapsed.TotalSeconds) * 1000; if ($ms -gt 1) { [Threading.Thread]::Sleep([int]$ms) } }
 function Run-Workload([string]$mode, [double]$secs) {
-    $script:bytes = 0
+    $script:bytes = 0; $script:loop = 0.0
     $sw = [Diagnostics.Stopwatch]::StartNew()
     switch ($mode) {
         'idle' { Start-Sleep -Milliseconds ([int]($secs * 1000)) }
@@ -234,6 +286,8 @@ function Run-Workload([string]$mode, [double]$secs) {
             while ($sw.Elapsed.TotalSeconds -lt $secs) { $out.Write($block, 0, $block.Length); $out.Flush(); $script:bytes += $block.Length }
         }
     }
+    # The flood's clock restarted after the block was built, so this is the write loop alone.
+    $script:loop = $sw.Elapsed.TotalSeconds
 }
 Set-Content -Encoding ASCII (Join-Path $B "ready.$Name") $PID
 $host.UI.RawUI.WindowTitle = "bench $Name"
@@ -243,7 +297,7 @@ while ($true) {
         $cmd = (Get-Content $go -Raw).Trim().Split(' ')
         Remove-Item $go
         Run-Workload $cmd[0] ([double]$cmd[1])
-        Set-Content -Encoding ASCII (Join-Path $B "done.$Name") $script:bytes
+        Set-Content -Encoding ASCII (Join-Path $B "done.$Name") ("{0} {1:R}" -f $script:bytes, $script:loop)
     } elseif (Test-Path (Join-Path $B "quit.$Name")) { break }
     else { [Threading.Thread]::Sleep(5) }
 }
@@ -262,13 +316,10 @@ foreach ($f in $files) {
     else { New-Item -ItemType File -Force -Path (Join-Path $saved $f) | Out-Null; New-Item -ItemType File -Force -Path (Join-Path $saved "$f.absent") | Out-Null }
 }
 "bench started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') pid $PID" | Set-Content -Encoding ASCII $marker
-$script:owned = @()
 function Quit-Ours {
-    foreach ($p in $script:owned) { if ($p -and -not $p.HasExited) { try { $p.Kill() } catch {} } }
+    # Only what this bench (or the killed one before it) started, by pid and start time.
+    Stop-Tracked
     Start-Sleep 1
-    # Nothing of these names ran when we started, so what is left is ours.
-    foreach ($n in $allNames) { Get-Process -Name $n -ErrorAction SilentlyContinue | Where-Object { -not $script:keep.ContainsKey($_.Id) } | Stop-Process -Force -ErrorAction SilentlyContinue }
-    $script:owned = @()
     Get-ChildItem (Join-Path $work '*') -Include 'ready.*', 'go.*', 'done.*', 'quit.*' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 }
 function Restore-Settings {
@@ -359,16 +410,24 @@ function Setup-Config($cfg) {
         }
         [IO.File]::WriteAllText((Join-Path $tcfg 'settings.toml'), (($s -join "`n") + "`n"), $utf8)
         Remove-Item -LiteralPath (Join-Path $tcfg 'state') -Force -ErrorAction SilentlyContinue
-        $script:owned += Start-Process -FilePath $prog -PassThru
+        $started = Start-Process -FilePath $prog -PassThru; Track-Tree $started
     } elseif ($cfg -eq 'windows-terminal') {
         $a = "--size $COLS,$ROWS --pos $X,$Y powershell.exe -NoProfile -ExecutionPolicy Bypass -File $q windows-terminal"
-        $script:owned += Start-Process -FilePath $prog -ArgumentList $a -PassThru
+        $started = Start-Process -FilePath $prog -ArgumentList $a -PassThru; Track-Tree $started
     } elseif ($cfg -eq 'wezterm') {
         $a = "--config initial_cols=$COLS --config initial_rows=$ROWS --config window_close_confirmation=\`"NeverPrompt\`" start -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File $q wezterm"
-        $script:owned += Start-Process -FilePath $prog -ArgumentList $a -PassThru
+        $started = Start-Process -FilePath $prog -ArgumentList $a -PassThru; Track-Tree $started
     }
     if (-not (Wait-File (Join-Path $work "ready.$key") 40)) { [Console]::Error.WriteLine("draw-bench-win: $cfg did not start its shell"); return $false }
     Start-Sleep 3
+    # The session host and OpenConsole exist by now: record them too.
+    Track-Tree $started
+    # A launcher exe (wt) may have handed off to a process that is not below it: take the new ones of its names.
+    $have = @{}
+    foreach ($l in (Get-Content -LiteralPath $pidFile -ErrorAction SilentlyContinue)) { $have[[int]("$l".Split(' ')[0])] = $true }
+    foreach ($p in @(Get-Process -Name (Proc-Names $cfg) -ErrorAction SilentlyContinue)) {
+        if (-not $script:keep.ContainsKey($p.Id) -and -not $have.ContainsKey($p.Id)) { Track-Process $p }
+    }
     [Console]::Error.WriteLine("draw-bench-win: $cfg is up")
     return $true
 }
@@ -395,7 +454,10 @@ function Run-One($cfg, $wl) {
     $c1 = Snap $names; $w1 = Snap @('dwm'); $t1 = [DateTime]::UtcNow
     $rss = 0.0
     foreach ($p in (Get-Process -Name $names -ErrorAction SilentlyContinue)) { if ($script:keep.ContainsKey($p.Id)) { continue }; $rss += $p.WorkingSet64 }
-    $bytes = [double](Get-Content (Join-Path $work "done.$key") -ErrorAction SilentlyContinue)
+    # done.<key> is "<bytes> <seconds of the write loop>"; with no seconds, the wall time stands in.
+    $dn = @((Get-Content (Join-Path $work "done.$key") -ErrorAction SilentlyContinue) -split '\s+' | Where-Object { $_ })
+    $bytes = if ($dn.Count) { [double]$dn[0] } else { 0.0 }
+    $loopSecs = if ($dn.Count -ge 2 -and [double]$dn[1] -gt 0) { [double]$dn[1] } else { 0.0 }
     $a1 = Snap $null; $tAll1 = [DateTime]::UtcNow
     $f1 = Front-Name
     $fps = '-'
@@ -413,7 +475,7 @@ function Run-One($cfg, $wl) {
     $skip[$shellPid] = $true
     $other = 100 * (Delta $a0 $a1 $skip) / (($tAll1 - $tAll0).TotalSeconds)
     $front = if ($want -contains $f0 -and $want -contains $f1) { 'yes' } else { "no($f0/$f1)" }
-    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), ('{0:N1}' -f $ws), $fps, ('{0:N2}' -f ($bytes / $wall / 1e6)), ('{0:N1}' -f $other), $front, ('{0:N0}' -f ($rss / 1MB)))
+    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), ('{0:N1}' -f $ws), $fps, ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), $front, ('{0:N0}' -f ($rss / 1MB)))
 }
 
 function Med($v) {
