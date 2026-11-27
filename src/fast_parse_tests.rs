@@ -208,19 +208,47 @@ fn fast_print_matches_char_by_char() {
     }
 }
 
-/// Parse rate on the bench's flood block, fast paths on and off. A measurement, not a check:
-/// `cargo test --release --lib -- --ignored flood_parse_rate --nocapture`.
-#[test]
-#[ignore]
-fn flood_parse_rate() {
+/// 1 MB of the bench's flood lines, none longer than `cols`.
+pub(crate) fn flood_block(cols: usize) -> Vec<u8> {
     let mut rng = Rng(7);
     let mut block = Vec::new();
     let mut i = 0;
     while block.len() < 1_000_000 {
         i += 1;
-        let want = 40 + rng.below(80);
+        let want = (40 + rng.below(80)).min(cols.saturating_sub(16));
         block.extend(format!("{i:07} \x1b[3{}mflood\x1b[0m {}\r\n", 1 + i % 6, prose(&mut rng, want)).into_bytes());
     }
+    block
+}
+
+/// Parse rate with the scrollback full, at 220 columns: every line recycles a row. A measurement:
+/// `cargo test --release --lib fast_parse_tests::parse_flood_bench -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn parse_flood_bench() {
+    let block = flood_block(220);
+    let look = Look { scrollback: 10_000, ..Look::default() };
+    let mut s = Screen::with_look(220, 50, Default::default(), look);
+    // Fill the history first so the timed part only recycles rows.
+    for _ in 0..4 {
+        s.feed(&block);
+    }
+    let started = std::time::Instant::now();
+    for _ in 0..256 {
+        for chunk in block.chunks(64 << 10) {
+            s.feed(chunk);
+        }
+    }
+    let secs = started.elapsed().as_secs_f64();
+    println!("parse flood: {:.1} MB/s", 256.0 * block.len() as f64 / secs / 1e6);
+}
+
+/// Parse rate on the bench's flood block, fast paths on and off. A measurement, not a check:
+/// `cargo test --release --lib -- --ignored flood_parse_rate --nocapture`.
+#[test]
+#[ignore]
+fn flood_parse_rate() {
+    let block = flood_block(120);
     // Watched as after a typed Enter (`user_write` arms the whole screen).
     for (fast, watched) in [(false, false), (true, false), (false, false), (true, false), (false, true), (true, true)] {
         let mut s = screen(120, 40, false, false, fast);

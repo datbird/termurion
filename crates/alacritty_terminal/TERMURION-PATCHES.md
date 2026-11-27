@@ -245,4 +245,9 @@ test data) is left out. Changes:
     DECAWM off and left and right margins in force go through `input` per character.
     `ascii_bulk` counts the cells written in bulk, for tests.
 
+43. `grid/row.rs`, `grid/mod.rs`, `term/cell.rs`: `Row::reset` calls `GridCell::reset_span`, which for
+    `Cell` fills the occupied span with one blank built from the template, instead of resetting cell by cell (a recycled scrollback row was the biggest cost of
+    a flood). Same result: `GridCell::reset` never depended on the old cell. `reset_per_cell`
+    stays under `#[cfg(test)]` as the oracle (`bulk_reset_tests`).
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

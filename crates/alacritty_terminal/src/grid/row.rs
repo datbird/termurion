@@ -134,11 +134,40 @@ impl<T: Default> Row<T> {
             self.occ = len;
         }
 
-        // Reset every dirty cell in the row.
+        // Termurion patch 43: a reset cell does not depend on what it held, so build one blank
+        // and fill the dirty span with it where the cell type can (`GridCell::reset_span`).
+        if self.occ > 0 {
+            T::reset_span(&mut self.inner[0..self.occ], template);
+        }
+
+        self.occ = 0;
+        self.mark = 0;
+        self.manual = 0;
+        self.time = 0;
+        self.fold = 0;
+        self.note = 0;
+        self.block = 0;
+        self.button = 0;
+        self.porthole = 0;
+        self.alt = false;
+    }
+}
+
+#[cfg(test)]
+impl<T: Default> Row<T> {
+    /// The reset as it was before patch 43, the tests' oracle.
+    fn reset_per_cell<D>(&mut self, template: &T)
+    where
+        T: ResetDiscriminant<D> + GridCell,
+        D: PartialEq,
+    {
+        let len = self.inner.len();
+        if self.inner[len - 1].discriminant() != template.discriminant() {
+            self.occ = len;
+        }
         for item in &mut self.inner[0..self.occ] {
             item.reset(template);
         }
-
         self.occ = 0;
         self.mark = 0;
         self.manual = 0;
@@ -445,5 +474,122 @@ impl<T> IndexMut<RangeToInclusive<Column>> for Row<T> {
     fn index_mut(&mut self, index: RangeToInclusive<Column>) -> &mut [T] {
         self.occ = max(self.occ, *index.end + 1);
         &mut self.inner[..=(index.end.0)]
+    }
+}
+
+#[cfg(test)]
+mod bulk_reset_tests {
+    use super::*;
+    use crate::term::cell::{Cell, Flags, Hyperlink};
+    use vte::ansi::{Color, NamedColor, Rgb};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+    }
+
+    const FLAGS: &[Flags] = &[
+        Flags::INVERSE, Flags::BOLD, Flags::ITALIC, Flags::UNDERLINE, Flags::WRAPLINE, Flags::WIDE_CHAR,
+        Flags::WIDE_CHAR_SPACER, Flags::DIM, Flags::HIDDEN, Flags::STRIKEOUT, Flags::LEADING_WIDE_CHAR_SPACER,
+        Flags::DOUBLE_UNDERLINE, Flags::DOTTED_UNDERLINE, Flags::DASHED_UNDERLINE, Flags::UNDERCURL,
+    ];
+
+    fn busy_cell(rng: &mut Rng, i: usize) -> Cell {
+        let mut c = Cell { c: (b'a' + (i % 26) as u8) as char, ..Cell::default() };
+        for f in FLAGS {
+            if rng.next() % 4 == 0 {
+                c.flags |= *f;
+            }
+        }
+        if rng.next() % 3 == 0 {
+            c.fg = Color::Spec(Rgb { r: i as u8, g: 2, b: 3 });
+        }
+        if rng.next() % 3 == 0 {
+            c.bg = Color::Indexed(i as u8);
+        }
+        match rng.next() % 5 {
+            0 => c.set_hyperlink(Some(Hyperlink::new(Some("id"), "https://e.x".into()))),
+            1 => c.set_underline_color(Some(Color::Indexed(4))),
+            2 => c.push_zerowidth('\u{301}'),
+            _ => (),
+        }
+        c
+    }
+
+    fn row(rng: &mut Rng, cols: usize, occ: usize) -> Row<Cell> {
+        let mut r = Row::<Cell>::new(cols);
+        for i in 0..occ {
+            r[Column(i)] = busy_cell(rng, i);
+        }
+        r.occ = occ;
+        r.mark = 3;
+        r.manual = 4;
+        r.time = 5;
+        r.fold = 6;
+        r.note = 7;
+        r.block = 8;
+        r.button = 9;
+        r.porthole = 10;
+        r.alt = true;
+        r
+    }
+
+    fn templates() -> Vec<Cell> {
+        let mut with_extra = Cell { bg: Color::Named(NamedColor::Blue), ..Cell::default() };
+        with_extra.set_hyperlink(Some(Hyperlink::new(Some("t"), "https://t.x".into())));
+        with_extra.set_underline_color(Some(Color::Indexed(9)));
+        vec![
+            Cell::default(),
+            Cell { bg: Color::Spec(Rgb { r: 9, g: 8, b: 7 }), flags: Flags::BOLD, ..Cell::default() },
+            Cell { fg: Color::Indexed(2), ..Cell::default() },
+            with_extra,
+        ]
+    }
+
+    fn same(a: &Row<Cell>, b: &Row<Cell>) {
+        assert!(a[Column(0)..] == b[Column(0)..]);
+        assert_eq!(
+            (a.occ, a.mark, a.manual, a.time, a.fold, a.note, a.block, a.button, a.porthole, a.alt),
+            (b.occ, b.mark, b.manual, b.time, b.fold, b.note, b.block, b.button, b.porthole, b.alt)
+        );
+    }
+
+    #[test]
+    fn bulk_reset_matches_cell_reset() {
+        let mut rng = Rng(99);
+        for template in templates() {
+            for occ in [0, 1, 2, 57, 90, 219, 220] {
+                for _ in 0..6 {
+                    let mut a = row(&mut rng, 220, occ);
+                    let mut b = a.clone();
+                    a.reset(&template);
+                    b.reset_per_cell(&template);
+                    same(&a, &b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bulk_reset_never_reads_past_occ() {
+        // Past occ the cells are blank by contract; a marker there must survive when the
+        // template's background is the same as the row's last cell.
+        let template = Cell::default();
+        let mut a = Row::<Cell>::new(20);
+        a[Column(15)].c = 'x';
+        a.occ = 4;
+        a[Column(2)].c = 'y';
+        let mut b = a.clone();
+        a.reset(&template);
+        b.reset_per_cell(&template);
+        same(&a, &b);
+        assert_eq!(a[Column(15)].c, 'x');
+        assert_eq!(a[Column(2)].c, ' ');
     }
 }

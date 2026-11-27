@@ -295,6 +295,22 @@ impl GridCell for Cell {
     fn reset(&mut self, template: &Self) {
         *self = Cell { bg: template.bg, ..Cell::default() };
     }
+
+    // Termurion patch 43: a reset cell never depends on the old one, so one blank fills the run.
+    #[inline]
+    fn reset_span(cells: &mut [Self], template: &Self) {
+        let blank = Cell { bg: template.bg, ..Cell::default() };
+        for cell in cells {
+            // Only a cell with extra storage has anything to drop.
+            if cell.extra.is_some() {
+                cell.extra = None;
+            }
+            cell.c = blank.c;
+            cell.fg = blank.fg;
+            cell.bg = blank.bg;
+            cell.flags = blank.flags;
+        }
+    }
 }
 
 impl From<Color> for Cell {
