@@ -34,13 +34,27 @@
 # is killed outright (a scheduled task stopped, Stop-Process, a crash) the marker stays and the next
 # start restores that backup first. Work files live in %LOCALAPPDATA%\draw-bench.
 #
-# Usage: scripts/draw-bench-win.ps1 [-Secs N] [-Passes N] [-Out DIR] [-Termurion PATH]
+# One session can also compare builds, settings and the ceiling (interleave them in one command):
+#   termurion-base    the build from -Baseline PATH (an exe or its folder) / $env:DRAW_BENCH_BASELINE,
+#                     default %LOCALAPPDATA%\Programs\Termurion-1.1.12; the plain `termurion` is -Termurion's build
+#   termurion-nohost  RunJobsInServers = false      termurion-relay / termurion-direct
+#                     ReadSessionOutputInApp = false / true
+#   pty-ceiling       the flood writer under `pty-ceiling` (-Ceiling PATH / $env:DRAW_BENCH_CEILING, else
+#                     %LOCALAPPDATA%\draw-bench\pty-ceiling.exe, else target\release\pty-ceiling.exe of the
+#                     checkout), on the ConPTY beside the plain termurion build: what any terminal could
+#                     read. Flood only; needs no window.
+# -Set "Key=value;Key=value" (or $env:DRAW_BENCH_SET) adds global settings to every Termurion config of the run.
+# Each config starts with its own session host: the previous config's processes are stopped by pid.
+# Usage: scripts/draw-bench-win.ps1 [-Secs N] [-Passes N] [-Out DIR] [-Termurion PATH] [-Baseline PATH] [-Ceiling PATH] [-Set S]
 #            [-PresentMon PATH] [-WezTerm PATH] [-Workloads a,b] [-NoisePct N] [-DryRun] [-KillExisting] [CONFIG...]
 param(
     [int]$Secs = 20,
     [int]$Passes = 1,
     [string]$Out = '',
     [string]$Termurion = $env:DRAW_BENCH_TERMURION,
+    [string]$Baseline = $env:DRAW_BENCH_BASELINE,
+    [string]$Ceiling = $env:DRAW_BENCH_CEILING,
+    [string]$Set = $env:DRAW_BENCH_SET,
     [string]$PresentMon = '',
     [string]$WezTerm = '',
     [string[]]$Workloads = @(),
@@ -60,8 +74,8 @@ if ($Config.Count -eq 0) {
     $Config = @('termurion') + @($fxIds | ForEach-Object { "termurion-fx-$_" }) + @('windows-terminal', 'wezterm')
 }
 foreach ($c in $Config) {
-    if ($c -notmatch '^(termurion|termurion-fx|termurion-fx-[a-z0-9_-]+|windows-terminal|wezterm)$') {
-        Write-Error "usage: draw-bench-win.ps1 [-Secs N] [-Passes N] [-Out DIR] [-Termurion PATH] [-DryRun] [termurion|termurion-fx|termurion-fx-<id>|windows-terminal|wezterm ...]"
+    if ($c -notmatch '^(termurion|termurion-base|termurion-nohost|termurion-relay|termurion-direct|termurion-fx|termurion-fx-[a-z0-9_-]+|pty-ceiling|windows-terminal|wezterm)$') {
+        Write-Error "usage: draw-bench-win.ps1 [-Secs N] [-Passes N] [-Out DIR] [-Termurion PATH] [-Baseline PATH] [-Ceiling PATH] [-Set S] [-DryRun] [termurion|termurion-base|termurion-nohost|termurion-relay|termurion-direct|termurion-fx|termurion-fx-<id>|pty-ceiling|windows-terminal|wezterm ...]"
         exit 2
     }
 }
@@ -77,12 +91,20 @@ if (-not $Out) {
 
 # --- what is installed -----------------------------------------------------------------------
 
-function Find-Termurion {
-    $c = if ($Termurion) { $Termurion } else { Join-Path $env:LOCALAPPDATA 'Programs\Termurion' }
+function Find-Termurion($given, $default) {
+    $c = if ($given) { $given } else { Join-Path $env:LOCALAPPDATA $default }
     if (Test-Path -LiteralPath $c -PathType Container) { $c = Join-Path $c 'termurion.exe' }
     if (Test-Path -LiteralPath $c -PathType Leaf) { return (Resolve-Path -LiteralPath $c).Path }
     return $null
 }
+function Find-Ceiling {
+    $cands = @($Ceiling, (Join-Path $env:LOCALAPPDATA 'draw-bench\pty-ceiling.exe'))
+    if ($repo) { $cands += (Join-Path $repo 'target\release\pty-ceiling.exe') }
+    foreach ($c in $cands) { if ($c -and (Test-Path -LiteralPath $c -PathType Leaf)) { return (Resolve-Path -LiteralPath $c).Path } }
+    return $null
+}
+# The ceiling is only meaningful for the flood.
+function Workloads-For($cfg) { if ($cfg -eq 'pty-ceiling') { return @('flood') } else { return $Workloads } }
 function Find-Exe($name, $given, $extra) {
     if ($given -and (Test-Path -LiteralPath $given -PathType Leaf)) { return $given }
     $cmd = Get-Command $name -ErrorAction SilentlyContinue | Select-Object -First 1
@@ -91,18 +113,23 @@ function Find-Exe($name, $given, $extra) {
     return $null
 }
 function Program-For($cfg) {
-    if ($cfg -like 'termurion*') { return Find-Termurion }
+    if ($cfg -eq 'termurion-base') { return Find-Termurion $Baseline 'Programs\Termurion-1.1.12' }
+    if ($cfg -like 'termurion*') { return Find-Termurion $Termurion 'Programs\Termurion' }
+    if ($cfg -eq 'pty-ceiling') { return Find-Ceiling }
     if ($cfg -eq 'windows-terminal') { return Find-Exe 'wt.exe' '' @() }
     if ($cfg -eq 'wezterm') { return Find-Exe 'wezterm-gui.exe' $WezTerm @((Join-Path $env:ProgramFiles 'WezTerm\wezterm-gui.exe')) }
 }
 function Skip-Reason($cfg) {
     if (Program-For $cfg) { return '' }
+    if ($cfg -eq 'termurion-base') { return 'no 1.1.12 build found (use -Baseline PATH)' }
+    if ($cfg -eq 'pty-ceiling') { return 'pty-ceiling is not built (cargo build --release --bin pty-ceiling, then -Ceiling PATH)' }
     if ($cfg -like 'termurion*') { return 'no Termurion found (use -Termurion PATH)' }
     return "$cfg is not installed"
 }
 # The process names a config's CPU and memory are summed over (OpenConsole is the ConPTY host).
 function Proc-Names($cfg) {
     if ($cfg -like 'termurion*') { return 'termurion', 'termurion-host', 'OpenConsole' }
+    if ($cfg -eq 'pty-ceiling') { return 'pty-ceiling', 'OpenConsole' }
     if ($cfg -eq 'windows-terminal') { return 'WindowsTerminal', 'wt', 'OpenConsole' }
     if ($cfg -eq 'wezterm') { return 'wezterm-gui', 'wezterm', 'wezterm-mux-server', 'OpenConsole' }
 }
@@ -114,14 +141,14 @@ $presentMonExe = Find-Exe 'PresentMon*.exe' $PresentMon @()
 Write-Output "draw-bench-win plan: ${Secs}s runs, $Passes pass(es), window ${COLS}x${ROWS}, workloads: $($Workloads -join ' ')"
 Write-Output "work dir $work, results in $Out"
 Write-Output ("frames/s: " + $(if ($presentMonExe) { "PresentMon ($presentMonExe)" } else { 'not measured (no PresentMon; printed as "-")' }))
-$planRuns = 0; $planSkip = 0
+$planRuns = 0; $planSkip = 0; $planWl = 0
 foreach ($cfg in $Config) {
     $r = Skip-Reason $cfg
     if ($r) { Write-Output "  skip  ${cfg}: $r"; $planSkip++; continue }
-    Write-Output "  run   $cfg ($(Program-For $cfg)): $($Workloads -join ' ')"
-    $planRuns++
+    Write-Output "  run   $cfg ($(Program-For $cfg)): $((Workloads-For $cfg) -join ' ')"
+    $planRuns++; $planWl += (Workloads-For $cfg).Count
 }
-Write-Output ("runs: {0} measured runs ({1} configs x {2} passes x {3} workloads), {4} config(s) skipped" -f ($planRuns * $Passes * $Workloads.Count), $planRuns, $Passes, $Workloads.Count, $planSkip)
+Write-Output ("runs: {0} measured runs ({1} configs x {2} passes), {3} config(s) skipped" -f ($planWl * $Passes), $planRuns, $Passes, $planSkip)
 Write-Output "each run waits for a quiet machine (no build), measures ${Secs}s, repeats up to 8 times if noisy"
 
 # --- settings, saved and put back ----------------------------------------------------------
@@ -225,7 +252,7 @@ $utf8 = New-Object Text.UTF8Encoding($false)
 # The shell the terminal runs: it waits for a go file, runs the workload from the driver's
 # command, and reports the bytes written. The workloads are the same as draw-bench's writer.pl.
 $shell = @'
-param([string]$Name)
+param([string]$Name, [string]$Once = '', [double]$OnceSecs = 0)
 $ErrorActionPreference = 'Stop'
 $B = $PSScriptRoot
 $esc = [string][char]27
@@ -288,6 +315,12 @@ function Run-Workload([string]$mode, [double]$secs) {
     }
     # The flood's clock restarted after the block was built, so this is the write loop alone.
     $script:loop = $sw.Elapsed.TotalSeconds
+}
+# -Once: run one workload straight away (under pty-ceiling), report like a go file does, and leave.
+if ($Once) {
+    Run-Workload $Once $OnceSecs
+    Set-Content -Encoding ASCII (Join-Path $B "done.$Name") ("{0} {1:R}" -f $script:bytes, $script:loop)
+    exit 0
 }
 Set-Content -Encoding ASCII (Join-Path $B "ready.$Name") $PID
 $host.UI.RawUI.WindowTitle = "bench $Name"
@@ -374,6 +407,8 @@ function Wait-File($path, $sec) {
 
 function Setup-Config($cfg) {
     Quit-Ours
+    # The ceiling has no window: each run starts its own program.
+    if ($cfg -eq 'pty-ceiling') { return $true }
     $prog = Program-For $cfg
     $key = $cfg
     $q = '"' + $shellPath + '"'
@@ -398,16 +433,29 @@ function Setup-Config($cfg) {
         }
         [IO.File]::WriteAllText((Join-Path $tcfg 'profiles.toml'), (($o -join "`n") + "`n"), $utf8)
         # Effects animation = -Effects (default 3, Smooth; 'default' leaves the build's own default), and no saved window frame to override the grid.
+        # -Set and the config's own setting go last and win over the saved file and the default.
+        $extra = New-Object Collections.Generic.List[string]
+        foreach ($kv in ($Set -split ';')) { if ($kv.Trim()) { $extra.Add(($kv.Trim() -replace '\s*=\s*', ' = ')) } }
+        switch ($cfg) {
+            'termurion-nohost' { $extra.Add('RunJobsInServers = false') }
+            'termurion-relay' { $extra.Add('ReadSessionOutputInApp = false') }
+            'termurion-direct' { $extra.Add('ReadSessionOutputInApp = true') }
+        }
+        $drop = @{ EffectsAnimation = $true }
+        $given = @{}
+        foreach ($e in $extra) { $drop[($e -split ' = ')[0]] = $true; $given[($e -split ' = ')[0]] = $true }
         $s = New-Object Collections.Generic.List[string]
-        $s.Add('[settings]'); if ($Effects -ne 'default') { $s.Add("EffectsAnimation = $Effects") }
+        $s.Add('[settings]'); if ($Effects -ne 'default' -and -not $given.ContainsKey('EffectsAnimation')) { $s.Add("EffectsAnimation = $Effects") }
         $sp = Join-Path $saved 'settings.toml'
         if (Test-Path -LiteralPath $sp) {
             foreach ($l in (Get-Content -LiteralPath $sp)) {
                 if ($l -match '^\[settings\.SavedWindowFrames\]') { break }
                 if ($l -eq '[settings]' -or $l -match '^EffectsAnimation = ') { continue }
+                if ($drop.ContainsKey((($l -split ' = ')[0]))) { continue }
                 $s.Add($l)
             }
         }
+        foreach ($e in $extra) { $s.Add($e) }
         [IO.File]::WriteAllText((Join-Path $tcfg 'settings.toml'), (($s -join "`n") + "`n"), $utf8)
         Remove-Item -LiteralPath (Join-Path $tcfg 'state') -Force -ErrorAction SilentlyContinue
         $started = Start-Process -FilePath $prog -PassThru; Track-Tree $started
@@ -432,8 +480,44 @@ function Setup-Config($cfg) {
     return $true
 }
 
+# The ceiling run: the flood writer under pty-ceiling, which reads ConPTY and drops every byte (on the
+# ConPTY beside the plain termurion build). CPU and memory are pty-ceiling's and its OpenConsole's, read
+# while they run; the shell's bytes and write-loop seconds give the MB/s.
+function Run-Ceiling {
+    $exe = Program-For 'pty-ceiling'
+    $conptyDir = Split-Path -Parent (Find-Termurion $Termurion 'Programs\Termurion')
+    $oc = Join-Path $work 'ceil.out'; $dn = Join-Path $work 'done.ceiling'
+    Remove-Item $oc, $dn -Force -ErrorAction SilentlyContinue
+    $a0 = Snap $null; $tAll0 = [DateTime]::UtcNow
+    $cargs = "--secs $($Secs + 30) --exe-dir `"$conptyDir`" -- powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$shellPath`" ceiling -Once flood -OnceSecs $Secs"
+    $t0 = [DateTime]::UtcNow
+    $p = Start-Process -FilePath $exe -ArgumentList $cargs -PassThru -WindowStyle Hidden -RedirectStandardOutput $oc
+    Track-Process $p
+    $cpuLast = @{}; $rssLast = @{}; $tracked = $false
+    while (-not $p.HasExited) {
+        foreach ($q in @(Get-Process -Name 'pty-ceiling', 'OpenConsole' -ErrorAction SilentlyContinue)) {
+            if ($script:keep.ContainsKey($q.Id)) { continue }
+            try { $cpuLast[$q.Id] = $q.TotalProcessorTime.TotalSeconds; $rssLast[$q.Id] = $q.WorkingSet64 } catch {}
+        }
+        if (-not $tracked -and ([DateTime]::UtcNow - $t0).TotalSeconds -gt 2) { Track-Tree $p; $tracked = $true }
+        Start-Sleep -Milliseconds 250
+    }
+    $t1 = [DateTime]::UtcNow
+    $a1 = Snap $null; $tAll1 = [DateTime]::UtcNow
+    $f = @((Get-Content $dn -ErrorAction SilentlyContinue) -split '\s+' | Where-Object { $_ })
+    $bytes = if ($f.Count) { [double]$f[0] } else { 0.0 }
+    $loopSecs = if ($f.Count -ge 2 -and [double]$f[1] -gt 0) { [double]$f[1] } else { 0.0 }
+    $wall = ($t1 - $t0).TotalSeconds
+    $cpu = 0.0; foreach ($v in $cpuLast.Values) { $cpu += $v }
+    $rss = 0.0; foreach ($v in $rssLast.Values) { $rss += $v }
+    $other = 100 * (Delta $a0 $a1 $cpuLast) / (($tAll1 - $tAll0).TotalSeconds)
+    if (Test-Path $oc) { Get-Content $oc | Add-Content -Encoding ASCII (Join-Path $Out 'ceiling.txt') }
+    return @(('{0:N2}' -f $wall), ('{0:N1}' -f (100 * $cpu / $wall)), '0.0', '-', ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), 'yes', ('{0:N0}' -f ($rss / 1MB)))
+}
+
 # One measured run: returns the fields wall, cpu, ws, fps, mb, other, front, rss.
 function Run-One($cfg, $wl) {
+    if ($cfg -eq 'pty-ceiling') { return Run-Ceiling }
     $key = if ($cfg -like 'termurion*') { 'termurion' } else { $cfg }
     $names = Proc-Names $cfg
     $exeName = if ($cfg -like 'termurion*') { 'termurion' } elseif ($cfg -eq 'windows-terminal') { 'WindowsTerminal' } else { 'wezterm-gui' }
@@ -492,7 +576,7 @@ try {
             if ($r) { [Console]::Error.WriteLine("draw-bench-win: skipping ${cfg}: $r"); continue }
             Wait-Quiet
             if (-not (Setup-Config $cfg)) { continue }
-            foreach ($wl in $Workloads) {
+            foreach ($wl in (Workloads-For $cfg)) {
                 $note = ''
                 for ($try = 1; $try -le 8; $try++) {
                     Wait-Quiet

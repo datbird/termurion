@@ -17,6 +17,16 @@
 # Configs: termurion, termurion-fx (Lightning), termurion-fx-<id> for each shipped render plugin
 # (aurora cyber embers fireworks glitch hologram katana lightning mecha neon phosphor shockwave
 # teleport), ghostty, ghostty-fx (the Lightning shader as a custom shader), alacritty, ptyxis.
+# One session can also compare builds, settings and the ceiling (interleave them in one command):
+#   termurion-base    the build from --baseline PATH / $DRAW_BENCH_BASELINE, default the 1.1.12 AppImage
+#                     in ~/Downloads or ~/Applications; the plain `termurion` is --termurion's build
+#   termurion-nohost  RunJobsInServers = false      termurion-relay / termurion-direct
+#                     ReadSessionOutputInApp = false / true
+#   pty-ceiling       the flood writer under `pty-ceiling` (--ceiling PATH / $DRAW_BENCH_CEILING, else
+#                     ~/.cache/draw-bench/pty-ceiling, else target/release/pty-ceiling of the checkout):
+#                     what any terminal could read. Flood only; needs no window.
+# DRAW_BENCH_SET="Key=value;Key=value" adds global settings to every Termurion config of the run.
+# Each config starts with its own session host: the previous config's processes are stopped by pid.
 # Every Termurion config sets Effects animation to Smooth (60 frames/s) unless
 # DRAW_BENCH_EFFECTS says otherwise (0 Full, 1 Balanced, 2 Light, 3 Smooth).
 # A terminal that is not installed is skipped with a line saying so.
@@ -38,8 +48,8 @@
 # run is killed hard (kill -9, power loss) the marker stays, and the next start restores that backup
 # first. Work files live in $DRAW_BENCH_DIR (default ~/.cache/draw-bench).
 #
-# Usage: scripts/draw-bench-linux [--secs N] [--passes N] [--out DIR] [--termurion PATH]
-#                                 [--dry-run] [--kill-existing] [CONFIG...]
+# Usage: scripts/draw-bench-linux [--secs N] [--passes N] [--out DIR] [--termurion PATH] [--baseline PATH]
+#                                 [--ceiling PATH] [--dry-run] [--kill-existing] [CONFIG...]
 # Over ssh: ssh HOST 'bash -s -- --dry-run' < scripts/draw-bench-linux
 set -uo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || true)"
@@ -48,17 +58,21 @@ B="${DRAW_BENCH_DIR:-$HOME/.cache/draw-bench}"
 fx_ids=(aurora cyber embers fireworks glitch hologram katana lightning mecha neon phosphor shockwave teleport)
 secs=20; passes=1; out=""; dry=0; killex=0
 term_bin="${DRAW_BENCH_TERMURION:-}"
+base_bin="${DRAW_BENCH_BASELINE:-}"
+ceil_bin="${DRAW_BENCH_CEILING:-}"
 configs=()
-usage() { echo "usage: draw-bench-linux [--secs N] [--passes N] [--out DIR] [--termurion PATH] [--dry-run] [--kill-existing] [termurion|termurion-fx|termurion-fx-<id>|ghostty|ghostty-fx|alacritty|ptyxis ...]" >&2; exit 2; }
+usage() { echo "usage: draw-bench-linux [--secs N] [--passes N] [--out DIR] [--termurion PATH] [--baseline PATH] [--ceiling PATH] [--dry-run] [--kill-existing] [termurion|termurion-base|termurion-nohost|termurion-relay|termurion-direct|termurion-fx|termurion-fx-<id>|pty-ceiling|ghostty|ghostty-fx|alacritty|ptyxis ...]" >&2; exit 2; }
 while [ $# -gt 0 ]; do
     case "$1" in
         --secs) secs="${2:?}"; shift ;;
         --passes) passes="${2:?}"; shift ;;
         --out) out="${2:?}"; shift ;;
         --termurion) term_bin="${2:?}"; shift ;;
+        --baseline) base_bin="${2:?}"; shift ;;
+        --ceiling) ceil_bin="${2:?}"; shift ;;
         --dry-run) dry=1 ;;
         --kill-existing) killex=1 ;;
-        termurion|termurion-fx|termurion-fx-*|ghostty|ghostty-fx|alacritty|ptyxis) configs+=("$1") ;;
+        termurion|termurion-base|termurion-nohost|termurion-relay|termurion-direct|termurion-fx|termurion-fx-*|pty-ceiling|ghostty|ghostty-fx|alacritty|ptyxis) configs+=("$1") ;;
         *) usage ;;
     esac
     shift
@@ -81,6 +95,18 @@ find_termurion() {
     command -v termurion && return
     ls -t "$HOME"/Applications/Termurion-*-linux-x86_64.AppImage "$HOME"/Downloads/Termurion-*-linux-x86_64.AppImage 2>/dev/null | head -1
 }
+# The 1.1.12 build kept aside: --baseline, else the AppImage of that version.
+find_baseline() {
+    if [ -n "$base_bin" ]; then [ -x "$base_bin" ] && { echo "$base_bin"; return; }; return 1; fi
+    ls -t "$HOME"/Downloads/Termurion-1.1.12-*x86_64.AppImage "$HOME"/Applications/Termurion-1.1.12-*x86_64.AppImage 2>/dev/null | head -1
+}
+find_ceiling() {
+    local f
+    for f in "$ceil_bin" "$B/pty-ceiling" "$repo/target/release/pty-ceiling"; do
+        [ -n "$f" ] && [ -x "$f" ] && { echo "$f"; return; }
+    done
+    return 1
+}
 shader_file() {
     if [ -n "${DRAW_BENCH_SHADER:-}" ]; then echo "$DRAW_BENCH_SHADER"; return; fi
     local f="$repo/resources/render_plugins/lightning/lightning-cursor.glsl"
@@ -89,7 +115,9 @@ shader_file() {
 # Prints the program for a config, or nothing when the config cannot run here.
 program_for() {
     case "$1" in
+        termurion-base) find_baseline ;;
         termurion*) find_termurion ;;
+        pty-ceiling) find_ceiling ;;
         ghostty*) command -v ghostty ;;
         alacritty) command -v alacritty ;;
         ptyxis) command -v ptyxis ;;
@@ -99,7 +127,9 @@ program_for() {
 skip_reason() {
     local p; p=$(program_for "$1")
     case "$1" in
+        termurion-base) [ -n "$p" ] || { echo "no 1.1.12 build found (use --baseline PATH)"; return; } ;;
         termurion*) [ -n "$p" ] || { echo "no Termurion found (use --termurion PATH)"; return; } ;;
+        pty-ceiling) [ -n "$p" ] || { echo "pty-ceiling is not built (cargo build --release --bin pty-ceiling, then --ceiling PATH)"; return; } ;;
         *) [ -n "$p" ] || { echo "${1%-fx} is not installed"; return; } ;;
     esac
     if [ "$1" = ghostty-fx ] && [ -z "$(shader_file)" ]; then echo "no Lightning shader file (set DRAW_BENCH_SHADER)"; fi
@@ -107,6 +137,7 @@ skip_reason() {
 proc_names() {
     case "$1" in
         termurion*) echo "termurion termurion-host" ;;
+        pty-ceiling) echo "pty-ceiling" ;;
         ghostty*) echo "ghostty" ;;
         alacritty) echo "alacritty" ;;
         ptyxis) echo "ptyxis ptyxis-agent" ;;
@@ -117,7 +148,10 @@ comp_names="gnome-shell Xorg Xwayland kwin_wayland kwin_x11 mutter"
 
 # --- the plan --------------------------------------------------------------------------------
 
+# The ceiling is only meaningful for the flood.
+workloads_for() { if [ "$1" = pty-ceiling ]; then echo flood; else echo "${workloads[*]}"; fi; }
 plan() {
+    local wl_runs=0
     echo "draw-bench-linux plan: ${secs}s runs, $passes pass(es), window ${COLS}x${ROWS}, workloads: ${workloads[*]}"
     echo "work dir $B, results in $out"
     echo "session: $(session_summary)"
@@ -125,10 +159,10 @@ plan() {
     for cfg in "${configs[@]}"; do
         r=$(skip_reason "$cfg")
         if [ -n "$r" ]; then echo "  skip  $cfg: $r"; skipped=$((skipped + 1)); continue; fi
-        echo "  run   $cfg ($(program_for "$cfg")): ${workloads[*]}"
-        n=$((n + 1))
+        echo "  run   $cfg ($(program_for "$cfg")): $(workloads_for "$cfg")"
+        n=$((n + 1)); wl_runs=$((wl_runs + $(workloads_for "$cfg" | wc -w)))
     done
-    echo "runs: $((n * passes * ${#workloads[@]})) measured runs ($n configs x $passes passes x ${#workloads[@]} workloads), $skipped config(s) skipped"
+    echo "runs: $((wl_runs * passes)) measured runs ($n configs x $passes passes), $skipped config(s) skipped"
     echo "each run waits for a quiet machine (no build), measures ${secs}s, repeats up to 8 times if noisy"
 }
 
@@ -245,8 +279,12 @@ stop_tracked
 
 # --- from here on it touches the machine ---------------------------------------------------
 
-session_env > /dev/null || { echo "draw-bench-linux: no graphical session to open windows in" >&2; exit 2; }
-while IFS= read -r l; do export "$l"; done < <(session_env)
+# The ceiling needs no window; every other config does.
+need_session=0; for c in "${configs[@]}"; do [ "$c" = pty-ceiling ] || need_session=1; done
+if [ "$need_session" = 1 ]; then
+    session_env > /dev/null || { echo "draw-bench-linux: no graphical session to open windows in" >&2; exit 2; }
+    while IFS= read -r l; do export "$l"; done < <(session_env)
+fi
 
 for n in $all_names; do
     ids=$(pgrep -u "$(id -u)" -x "$n" | tr '\n' ' ')
@@ -340,7 +378,9 @@ close($fh);
 # than the wall time).
 my @t = times;
 $loop = time - $t0 unless defined $loop;
-print "$bytes ", $t[0] + $t[1], " $loop\n";
+my $line = "$bytes " . ($t[0] + $t[1]) . " $loop\n";
+if ($ENV{WRITER_OUT}) { open(my $o, '>', $ENV{WRITER_OUT}) or die "open $ENV{WRITER_OUT}: $!"; print $o $line; close($o); }
+else { print $line; }
 EOF
 
 # --- the backup, taken before anything is changed -----------------------------------------
@@ -392,9 +432,23 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 trap 'exit 129' HUP
 
+# A key given twice in the settings keeps its last value (TOML refuses a repeat).
+LAST_WINS='{ l[NR] = $0; if (match($0, /^[^=\[]+ = /)) { k = substr($0, 1, RLENGTH - 3); last[k] = NR; key[NR] = k } } END { for (i = 1; i <= NR; i++) if (!(i in key) || last[key[i]] == i) print l[i] }'
+# DRAW_BENCH_SET ("Key=value;Key=value") plus what the config itself changes.
+set_lines() {
+    printf '%s\n' "${DRAW_BENCH_SET:-}" | tr ';' '\n' | sed -e '/^ *$/d' -e 's/^ *//' -e 's/ *= */ = /'
+    case "$1" in
+        termurion-nohost) echo 'RunJobsInServers = false' ;;
+        termurion-relay) echo 'ReadSessionOutputInApp = false' ;;
+        termurion-direct) echo 'ReadSessionOutputInApp = true' ;;
+    esac
+}
+
 setup() {
     local cfg="$1" prog; prog=$(program_for "$cfg")
     quit_ours
+    # The ceiling has no window: each run starts its own program.
+    [ "$cfg" = pty-ceiling ] && return 0
     rm -f "$B"/tty.*
     local key=${cfg%-fx}
     case "$cfg" in
@@ -414,8 +468,10 @@ setup() {
             # Effects animation = Smooth (3), no saved window frame to override the grid, and the
             # "See Tips of the Day?" question put off for good (the state file is removed below, and
             # that modal dialog froze the main window at 2 frames/s while it was up).
+            # DRAW_BENCH_SET and the config's own setting go last and win over the saved file and the defaults.
             { echo '[settings]'; echo "EffectsAnimation = ${DRAW_BENCH_EFFECTS:-3}"; echo 'NoSyncNextAnnoyanceTime = 9999999999.0'
-              awk '/^\[settings\.SavedWindowFrames\]/{exit} /^\[settings\]$/{next} /^(EffectsAnimation|NoSyncNextAnnoyanceTime) = /{next} {print}' "$saved/settings.toml"; } > "$TCFG/settings.toml"
+              awk '/^\[settings\.SavedWindowFrames\]/{exit} /^\[settings\]$/{next} {print}' "$saved/settings.toml"
+              set_lines "$cfg"; } | awk "$LAST_WINS" > "$TCFG/settings.toml"
             rm -f "$TCFG/state"
             ;;
         ghostty*)
@@ -473,9 +529,33 @@ wait_quiet() {
     done
 }
 
+# The ceiling run: the flood writer under pty-ceiling, which reads the pty and drops every byte.
+# CPU and memory are the pty-ceiling process's own (read while it runs; the writer is not counted).
+run_ceiling() {
+    local ceil; ceil=$(program_for pty-ceiling)
+    local a0 a1 t0 t1 cp last=0 rss=0 r bytes wcpu loop
+    rm -f "$B/ceil.out" "$B/ceil.wout"
+    a0=$(cpu_of); t0=$(now)
+    WRITER_OUT="$B/ceil.wout" "$ceil" --secs $((secs + 30)) -- perl "$B/writer.pl" flood /dev/tty "$secs" > "$B/ceil.out" &
+    cp=$!; track_pid "$cp"
+    while kill -0 "$cp" 2>/dev/null; do
+        last=$(sed 's/^.*) //' "/proc/$cp/stat" 2>/dev/null | awk -v hz="$hz" '{ printf "%.2f", ($12 + $13) / hz }')
+        r=$(awk '/^VmRSS:/ { printf "%.0f", $2 / 1024 }' "/proc/$cp/status" 2>/dev/null)
+        [ -n "$r" ] && rss=$r
+        sleep 0.2
+    done
+    wait "$cp" 2>/dev/null
+    a1=$(cpu_of); t1=$(now)
+    read -r bytes wcpu loop < "$B/ceil.wout"
+    cat "$B/ceil.out" >> "$out/ceiling.txt"
+    awk -v a0="$a0" -v a1="$a1" -v t0="$t0" -v t1="$t1" -v b="${bytes:-0}" -v rss="$rss" -v lp="${loop:-0}" -v c="${last:-0}" \
+        'BEGIN { wall = t1 - t0; printf "RESULT\t%.2f\t%.1f\t0.0\t-\t%.2f\t%.1f\tunchecked\t%s\n", wall, 100 * c / wall, b / (lp > 0 ? lp : wall) / 1e6, 100 * (a1 - a0) / wall, rss }'
+}
+
 # One measured run: prints RESULT and the tab-separated numbers.
 run_one() {
     local cfg="$1" wl="$2" key=${1%-fx}
+    [ "$cfg" = pty-ceiling ] && { run_ceiling; return; }
     case "$cfg" in termurion*) key=termurion ;; esac
     local names; names=$(proc_names "$cfg")
     local a0 c0 w0 t0 a1 c1 w1 t1 bytes rss o0=0 o1=0 fps="-"
@@ -503,7 +583,7 @@ for pass in $(seq 1 "$passes"); do
         if [ -n "$r" ]; then echo "draw-bench-linux: skipping $cfg: $r" >&2; continue; fi
         wait_quiet
         setup "$cfg" || continue
-        for wl in "${workloads[@]}"; do
+        for wl in $(workloads_for "$cfg"); do
             note=""
             for try in 1 2 3 4 5 6 7 8; do
                 wait_quiet

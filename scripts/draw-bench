@@ -38,16 +38,32 @@
 # written to ~/termbench-backup-started.pids in the VM, and the next start stops only those still
 # running with the same start time. It refuses to start while another terminal it would measure is
 # running, unless --kill-existing (which lists the pids it stops and stops exactly those).
-# Usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--out DIR] [--dry-run]
-#                           [--kill-existing] [CONFIG...]
+# One session can also compare builds, settings and the ceiling (interleave them in one command):
+#   termurion-base    the 1.1.12 build kept aside in the VM (--baseline PATH or $DRAW_BENCH_BASELINE,
+#                     default ~/Termurion-1.1.12.app); the plain `termurion` is /Applications/Termurion.app
+#   termurion-nohost  RunJobsInServers = false      termurion-relay / termurion-direct
+#                     ReadSessionOutputInApp = false / true
+#   pty-ceiling       the flood writer under `pty-ceiling` (--ceiling PATH in the VM, default
+#                     ~/termbench/pty-ceiling): what any terminal could read. Flood only; no window.
+# DRAW_BENCH_SET="Key=value;Key=value" adds global settings to every Termurion config of the run.
+# Each config starts with its own session host: the previous config's processes are stopped by pid.
+# Usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--prof N] [--out DIR]
+#                           [--baseline PATH] [--ceiling PATH] [--dry-run] [--kill-existing] [CONFIG...]
 #   --sample  also records a `sample` profile of the terminal during stream20, claude and flood (CPU
 #             numbers of those runs carry the profiler's cost; they are marked "sampled").
 #   --sample-idle  implies --sample and samples the idle prompt too (sample-<config>-idle.txt).
+#   --prof N  one profiling mode per run, files prof<N>-<config>-<workload>.txt (CPU numbers of those
+#             runs carry the profiler's cost; they are marked "prof<N>"; stream20, claude, flood):
+#             2 per-thread CPU (dtrace profile-997) and syscall counts and sizes (read, recvfrom,
+#               sendto, poll), EAGAIN counts
+#             3 `sample` of every process of the config, in one file
+#             4 read latency (CPU and wall per read, data and empty) and the kernel/user split
 set -uo pipefail
 # DRAW_BENCH_REPO: the checkout to read the shader from when running a copy of this script.
 repo="${DRAW_BENCH_REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
 host="${DRAW_BENCH_HOST:-funtimes}"
-secs=20; passes=1; sample=0; sample_idle=0; out=""; dry=0; killex=0
+secs=20; passes=1; sample=0; sample_idle=0; prof=0; out=""; dry=0; killex=0
+baseline="${DRAW_BENCH_BASELINE:-}"; ceiling="${DRAW_BENCH_CEILING:-}"
 configs=()
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -56,10 +72,13 @@ while [ $# -gt 0 ]; do
         --sample) sample=1 ;;
         --sample-idle) sample=1; sample_idle=1 ;;
         --out) out="$2"; shift ;;
+        --prof) prof="$2"; shift; case "$prof" in 2|3|4) ;; *) echo "draw-bench: --prof takes 2, 3 or 4" >&2; exit 2 ;; esac ;;
+        --baseline) baseline="$2"; shift ;;
+        --ceiling) ceiling="$2"; shift ;;
         --dry-run) dry=1 ;;
         --kill-existing) killex=1 ;;
-        termurion|termurion-fx|termurion-fx-*|ghostty|ghostty-fx|iterm2) configs+=("$1") ;;
-        *) echo "usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--out DIR] [--dry-run] [--kill-existing] [termurion|termurion-fx|termurion-fx-<id>|ghostty|ghostty-fx|iterm2 ...]" >&2; exit 2 ;;
+        termurion|termurion-base|termurion-nohost|termurion-relay|termurion-direct|termurion-fx|termurion-fx-*|pty-ceiling|ghostty|ghostty-fx|iterm2) configs+=("$1") ;;
+        *) echo "usage: scripts/draw-bench [--secs N] [--passes N] [--sample] [--sample-idle] [--prof 2|3|4] [--out DIR] [--baseline PATH] [--ceiling PATH] [--dry-run] [--kill-existing] [termurion|termurion-base|termurion-nohost|termurion-relay|termurion-direct|termurion-fx|termurion-fx-<id>|pty-ceiling|ghostty|ghostty-fx|iterm2 ...]" >&2; exit 2 ;;
     esac
     shift
 done
@@ -74,6 +93,18 @@ printf 'config\tworkload\tpass\twall_s\tcpu_pct\tws_pct\tfps\tmb_s\tother_pct\tf
 vm() { ssh -o BatchMode=yes "$host" "$@"; }
 # The sudo password goes over stdin only, never on a command line.
 vm_sudo() { vw read "funtimes VM" | ssh -o BatchMode=yes "$host" "$@"; }
+# The app a config opens, as a path in the VM.
+app_path() {
+    case "$1" in
+        termurion-base) if [ -n "$baseline" ]; then echo "$baseline"; else vm 'echo ~/Termurion-1.1.12.app'; fi ;;
+        termurion*) echo /Applications/Termurion.app ;;
+        ghostty*) echo /Applications/Ghostty.app ;;
+        iterm2) echo /Applications/iTerm.app ;;
+    esac
+}
+# The ceiling is only meaningful for the flood.
+workloads_for() { if [ "$1" = pty-ceiling ]; then echo flood; else echo "${workloads[@]}"; fi; }
+
 
 # --- the pieces that run in the VM -----------------------------------------------------------
 
@@ -155,13 +186,16 @@ if ($mode eq 'idle') {
 }
 close($fh);
 $loop = time - $t0 unless defined $loop;
-print "$bytes $loop\n";
+my @t = times;
+my $line = "$bytes " . ($t[0] + $t[1]) . " $loop\n";
+if ($ENV{WRITER_OUT}) { open(my $o, '>', $ENV{WRITER_OUT}) or die "open $ENV{WRITER_OUT}: $!"; print $o $line; close($o); }
+else { print $line; }
 EOF
 
 # One measured run: run.sh CONFIG WORKLOAD SECS SAMPLE. Reads the sudo password on stdin.
 cat > "$stage/run.sh" <<'EOF'
 #!/bin/bash
-cfg="$1"; wl="$2"; secs="$3"; want_sample="$4"
+cfg="$1"; wl="$2"; secs="$3"; want_sample="$4"; apppath="$5"; want_prof="$6"; ceil="$7"
 B="$HOME/termbench"
 sudo -S -p "" -v 2>/dev/null || { echo "ERR sudo"; exit 1; }
 case "$cfg" in
@@ -184,7 +218,28 @@ cpu() { ps -o time= -p "$(echo $* | tr ' ' ,)" 2>/dev/null | secs_of; }
 # Every process in the VM: what is left after the terminal and WindowServer is noise.
 all() { ps -A -o time= | secs_of; }
 front() { lsappinfo info -only name "$(lsappinfo front)" | sed 's/.*="\(.*\)"/\1/'; }
-open -a "$app"; sleep 2
+if [ "$cfg" = pty-ceiling ]; then
+    # The flood writer under pty-ceiling. CPU and memory are the pty-ceiling process's own, read
+    # while it runs; the writer's bytes and write-loop seconds give the MB/s.
+    rm -f "$B/ceil.out" "$B/ceil.wout"
+    a0=$(all); t0=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+    WRITER_OUT="$B/ceil.wout" "$ceil" --secs $((secs + 30)) -- perl "$B/writer.pl" flood /dev/tty "$secs" > "$B/ceil.out" &
+    cp=$!; sh "$B/own.sh" add "$cp"
+    last=0; rss=0
+    while kill -0 "$cp" 2>/dev/null; do
+        c=$(ps -o time= -p "$cp" 2>/dev/null | secs_of); [ -n "$c" ] && [ "$c" != 0.00 ] && last=$c
+        r=$(ps -o rss= -p "$cp" 2>/dev/null | awk '{ printf "%.0f", $1 / 1024 }'); [ -n "$r" ] && rss=$r
+        sleep 0.2
+    done
+    wait "$cp" 2>/dev/null
+    a1=$(all); t1=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
+    read -r bytes wcpu loop < "$B/ceil.wout"
+    cat "$B/ceil.out" >> "$B/ceiling.txt"
+    awk -v a0="$a0" -v a1="$a1" -v t0="$t0" -v t1="$t1" -v b="${bytes:-0}" -v rss="$rss" -v lp="${loop:-0}" -v c="${last:-0}" \
+        'BEGIN { wall = t1 - t0; printf "RESULT\t%.2f\t%.1f\t0.0\t0.0\t%.2f\t%.1f\tyes\t%s\n", wall, 100 * c / wall, b / (lp > 0 ? lp : wall) / 1e6, 100 * (a1 - a0) / wall, rss }'
+    exit 0
+fi
+open -a "${apppath:-$app}"; sleep 2
 f0=$(front)
 mp=$($O live "$main" | head -1)
 ws=$($O named WindowServer)
@@ -194,14 +249,25 @@ sudo -n dtrace -w -q -Z -n "BEGIN { system(\"touch $B/go\"); } objc\$target:CAMe
 dt=$!
 for _ in $(seq 1 100); do [ -e "$B/go" ] && break; sleep 0.1; done
 if [ "$want_sample" = 1 ]; then sample "$mp" "$secs" -file "$B/sample-$cfg-$wl.txt" >/dev/null 2>&1 & fi
+rm -f "$B"/prof?-"$cfg"-"$wl"*
+case "$want_prof" in
+    2) sudo -n dtrace -s "$B/prof2.d" -n "tick-${secs}s { printf(\"CPU (samples at 997 Hz)\\n\"); printa(\"%s tid %d %@d\\n\", @cpu); printa(\"WindowServer %@d\\n\", @ws); printf(\"SYSCALLS\\n\"); printa(\"%s tid %d %s %@d\\n\", @sc); printf(\"BYTES\\n\"); printa(\"%s tid %d %s %@d\\n\", @bytes); printf(\"EAGAIN\\n\"); printa(\"%s tid %d %@d\\n\", @eagain); printf(\"SIZES\\n\"); printa(\"%s tid %d %s %@d\\n\", @q); exit(0); }" > "$B/prof2-$cfg-$wl.txt" 2>&1 & ;;
+    3) for q in $P; do sample "$q" "$secs" -file "$B/prof3-$cfg-$wl-$q.part" >/dev/null 2>&1 & done ;;
+    4) sudo -n dtrace -s "$B/prof4.d" -n "tick-${secs}s { trunc(@kf, 60); trunc(@uf, 150); printf(\"READ vtime avg ns\\n\"); printa(\"%s tid %d %s %@d\\n\", @vt); printf(\"READ wall avg ns\\n\"); printa(\"%s tid %d %s %@d\\n\", @wt); printf(\"READ count\\n\"); printa(\"%s tid %d %s %@d\\n\", @n); printf(\"SIDE\\n\"); printa(\"%s tid %d %s %@d\\n\", @side); printf(\"KFUNC\\n\"); printa(\"%s tid %d %a %@d\\n\", @kf); printf(\"UFUNC\\n\"); printa(\"%s tid %d %A %@d\\n\", @uf); printf(\"ASK\\n\"); printa(@ask); exit(0); }" > "$B/prof4-$cfg-$wl.txt" 2>&1 & ;;
+esac
 a0=$(all); c0=$(cpu $P); w0=$(cpu $ws); t0=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
 # The writer has exited before the second count, so its CPU is in neither: not noise.
-# The writer prints its bytes and the seconds of its write loop alone (the flood builds its block first).
-read -r bytes loop <<< "$(perl "$B/writer.pl" "$wl" "$(cat "$tty")" "$secs")"
+# The writer prints its bytes, its own CPU and the seconds of its write loop alone (the flood builds its block first).
+read -r bytes wcpu loop <<< "$(perl "$B/writer.pl" "$wl" "$(cat "$tty")" "$secs")"
 a1=$(all); c1=$(cpu $P); w1=$(cpu $ws); t1=$(perl -MTime::HiRes=time -e 'printf "%.3f", time')
 rss=$(ps -o rss= -p "$(echo $P | tr ' ' ,)" 2>/dev/null | awk '{ s += $1 } END { if (NR) printf "%.0f", s / 1024 }')
 wait "$dt"
 wait
+# Mode 3: one file with every process's samples.
+if [ "$want_prof" = 3 ]; then
+    for f in "$B"/prof3-"$cfg"-"$wl"-*.part; do { echo "=== $(basename "$f" .part) ==="; cat "$f"; } >> "$B/prof3-$cfg-$wl.txt"; done
+    rm -f "$B"/prof3-"$cfg"-"$wl"-*.part
+fi
 f1=$(front)
 n=$(awk '$1 == "next" { print $2 }' "$B/frames"); c=$(awk '$1 == "contents" { print $2 }' "$B/frames")
 frames=${n:-0}; [ "$frames" -gt 0 ] || frames=${c:-0}
@@ -216,11 +282,12 @@ EOF
 # these are stopped, and only while the pid still has that start time.
 cat > "$stage/own.sh" <<'EOF'
 #!/bin/sh
-# own.sh stop | mark | claim | all | live NAME... | named NAME
+# own.sh stop | mark | claim | add PID | all | live NAME... | named NAME
 P="$HOME/termbench-backup-started.pids"
 B="$HOME/termbench"
 touch "$P"
-start() { ps -o lstart= -p "$1" 2>/dev/null; }
+# ps pads lstart with spaces, and `read` trims them: compare it squeezed.
+start() { ps -o lstart= -p "$1" 2>/dev/null | sed -e 's/^ *//' -e 's/ *$//' -e 's/  */ /g'; }
 base() { ps -o comm= -p "$1" 2>/dev/null | awk -F/ '{ print $NF }'; }
 # Every terminal process of the kinds the bench measures, whoever started it.
 all() {
@@ -249,6 +316,7 @@ case "$1" in
             echo "$pid $(start "$pid")" >> "$P"
         done ;;
     all) all ;;
+    add) echo "$2 $(start "$2")" >> "$P" ;;
     live)
         shift
         for pid in $(tracked_live); do
@@ -258,6 +326,33 @@ case "$1" in
     named)
         ps -axo pid=,comm= | awk -v n="$2" '{ c = $0; sub(/^ *[0-9]+ +/, "", c); k = split(c, a, "/"); if (a[k] == n) print $1 }' ;;
 esac
+EOF
+
+# The dtrace programs of --prof 2 and 4 (the terminal's own processes are matched by name here; the
+# kernel cannot know which pids the bench started, and nothing else of these names runs).
+cat > "$stage/prof2.d" <<'EOF'
+#pragma D option quiet
+#pragma D option aggsize=8m
+#pragma D option bufsize=8m
+#pragma D option dynvarsize=16m
+profile-997 /execname == "termurion" || execname == "termurion-host" || execname == "ghostty" || execname == "perl"/ { @cpu[execname, tid] = count(); }
+profile-997 /execname == "WindowServer"/ { @ws = count(); }
+syscall:::entry /execname == "termurion" || execname == "termurion-host" || execname == "ghostty" || execname == "perl"/ { @sc[execname, tid, probefunc] = count(); }
+syscall::read:return,syscall::read_nocancel:return,syscall::recvfrom:return,syscall::recvfrom_nocancel:return,syscall::recvmsg:return,syscall::write:return,syscall::write_nocancel:return,syscall::sendto:return,syscall::sendto_nocancel:return,syscall::sendmsg:return
+/(execname == "termurion" || execname == "termurion-host" || execname == "ghostty" || execname == "perl") && (int)arg1 > 0/
+{ @bytes[execname, tid, probefunc] = sum(arg1); @q[execname, tid, probefunc] = quantize(arg1); }
+syscall::read:return,syscall::read_nocancel:return /(execname == "termurion-host" || execname == "ghostty") && (int)arg1 < 0/ { @eagain[execname, tid] = count(); }
+EOF
+cat > "$stage/prof4.d" <<'EOF'
+#pragma D option quiet
+#pragma D option aggsize=16m
+#pragma D option bufsize=16m
+#pragma D option dynvarsize=32m
+syscall::read:entry /execname == "termurion-host" || execname == "ghostty"/ { self->t = vtimestamp; self->w = timestamp; self->a = arg2; }
+syscall::read:return /self->t/ { @vt[execname, tid, (int)arg1 > 0 ? "data" : "empty"] = avg(vtimestamp - self->t); @wt[execname, tid, (int)arg1 > 0 ? "data" : "empty"] = avg(timestamp - self->w); @n[execname, tid, (int)arg1 > 0 ? "data" : "empty"] = count(); @ask[execname, tid] = quantize(self->a); self->t = 0; }
+profile-997 /execname == "termurion-host" || execname == "ghostty" || execname == "termurion"/ { @side[execname, tid, arg0 != 0 ? "kernel" : "user"] = count(); }
+profile-997 /(execname == "termurion-host" || execname == "ghostty" || execname == "termurion") && arg0 != 0/ { @kf[execname, tid, func(arg0)] = count(); }
+profile-997 /(execname == "termurion-host" || execname == "ghostty" || execname == "termurion") && arg0 == 0/ { @uf[execname, tid, ufunc(arg1)] = count(); }
 EOF
 
 # --- terminal settings, saved and put back -------------------------------------------------
@@ -323,14 +418,29 @@ printf 'bench started %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" > "$D/IN-PROGRESS"
 EOF
 } > "$stage/backup-full.sh"
 
-echo "draw-bench plan: ${secs}s runs, $passes pass(es), workloads: ${workloads[*]}"
-for c in "${configs[@]}"; do echo "  run   $c: ${workloads[*]}"; done
-echo "runs: $(( ${#configs[@]} * passes * ${#workloads[@]} )) measured runs (${#configs[@]} configs x $passes passes x ${#workloads[@]} workloads)"
 vm 'true' || { echo "draw-bench: cannot reach $host" >&2; exit 2; }
 vm 'mkdir -p ~/termbench'
 vm 'cat > ~/termbench/own.sh' < "$stage/own.sh"
 # What an earlier, killed bench left running (by pid and start time only).
 vm 'sh ~/termbench/own.sh stop'
+
+# Why a config cannot run, empty when it can.
+skip_reason() {
+    case "$1" in
+        termurion-base) vm "test -d '$(app_path termurion-base)'" || echo "no 1.1.12 build at $(app_path termurion-base) (use --baseline PATH)" ;;
+        pty-ceiling) vm "test -x '$(ceiling_path)'" || echo "no pty-ceiling at $(ceiling_path) (build it in the VM, or use --ceiling PATH)" ;;
+    esac
+}
+ceiling_path() { if [ -n "$ceiling" ]; then echo "$ceiling"; else vm 'echo ~/termbench/pty-ceiling'; fi; }
+runs=0
+echo "draw-bench plan: ${secs}s runs, $passes pass(es), workloads: ${workloads[*]}"
+for c in "${configs[@]}"; do
+    r=$(skip_reason "$c")
+    if [ -n "$r" ]; then echo "  skip  $c: $r"; continue; fi
+    echo "  run   $c: $(workloads_for "$c")"
+    runs=$((runs + passes * $(workloads_for "$c" | wc -w)))
+done
+echo "runs: $runs measured runs"
 # An earlier run that died left its marker: put its saved settings back before anything else.
 if vm "test -e $BK/IN-PROGRESS"; then
     echo "draw-bench: an earlier bench died ($(vm "cat $BK/IN-PROGRESS")); restoring its saved settings first" >&2
@@ -364,15 +474,28 @@ trap 'exit 143' TERM
 trap 'exit 129' HUP
 
 vm 'mkdir -p ~/termbench ~/.config/ghostty ~/Library/Application\ Support/iTerm2/DynamicProfiles'
-for f in shell.sh writer.pl run.sh; do vm "cat > ~/termbench/$f" < "$stage/$f"; done
+for f in shell.sh writer.pl run.sh prof2.d prof4.d; do vm "cat > ~/termbench/$f" < "$stage/$f"; done
 vm 'cat > ~/termbench/lightning.glsl' < "$repo/resources/render_plugins/lightning/lightning-cursor.glsl"
-vm 'chmod +x ~/termbench/*.sh ~/termbench/writer.pl'
+vm 'chmod +x ~/termbench/*.sh ~/termbench/writer.pl; rm -f ~/termbench/ceiling.txt'
 
+# A key given twice in the settings keeps its last value (TOML refuses a repeat).
+LAST_WINS='{ l[NR] = $0; if (match($0, /^[^=\[]+ = /)) { k = substr($0, 1, RLENGTH - 3); last[k] = NR; key[NR] = k } } END { for (i = 1; i <= NR; i++) if (!(i in key) || last[key[i]] == i) print l[i] }'
+# DRAW_BENCH_SET ("Key=value;Key=value") plus what the config itself changes.
+set_lines() {
+    printf '%s\n' "${DRAW_BENCH_SET:-}" | tr ';' '\n' | sed -e '/^ *$/d' -e 's/^ *//' -e 's/ *= */ = /'
+    case "$1" in
+        termurion-nohost) echo 'RunJobsInServers = false' ;;
+        termurion-relay) echo 'ReadSessionOutputInApp = false' ;;
+        termurion-direct) echo 'ReadSessionOutputInApp = true' ;;
+    esac
+}
 # The window: 220 columns, as tall as the screen allows, at the same place for every terminal.
 COLS=220; ROWS=63; X=60; Y=40
 setup() {
     local cfg="$1"
     quit_all
+    # The ceiling has no window: each run starts its own program.
+    [ "$cfg" = pty-ceiling ] && return 0
     case "$cfg" in
         termurion*)
             # The Default profile runs the bench shell at the bench size; -fx turns Lightning on.
@@ -389,7 +512,9 @@ setup() {
             { awk -v pacing="${DRAW_BENCH_FX_PACING:-}" '/^\[settings.SavedWindowFrames\]/{exit} pacing != "" && /^EffectsAnimation = /{next} {print}' "$saved/settings.toml"
               # "Effects animation" for every Termurion run: 0 Full, 1 Balanced, 2 Light, 3 Smooth.
               [ -n "${DRAW_BENCH_FX_PACING:-}" ] && printf 'EffectsAnimation = %d\n' "$DRAW_BENCH_FX_PACING"
-              printf '[settings.SavedWindowFrames]\n"%s 0" = [%d.0, %d.0, 1595.0, 992.0]\n' "$(sed -n 's/^Default = "\(.*\)"/\1/p' "$saved/profiles.toml")" "$X" "$Y"; } | vm "cat > \"\$HOME/$TSUP/settings.toml\""
+              # DRAW_BENCH_SET and the config's own setting go last and win over the saved file.
+              set_lines "$cfg"
+              printf '[settings.SavedWindowFrames]\n"%s 0" = [%d.0, %d.0, 1595.0, 992.0]\n' "$(sed -n 's/^Default = "\(.*\)"/\1/p' "$saved/profiles.toml")" "$X" "$Y"; } | awk "$LAST_WINS" | vm "cat > \"\$HOME/$TSUP/settings.toml\""
             vm "rm -f \"\$HOME/$TSUP/state\""
             ;;
         ghostty*)
@@ -403,11 +528,10 @@ setup() {
             vm 'defaults write com.googlecode.iterm2 "Default Bookmark Guid" TERMBENCH-0001; defaults write com.googlecode.iterm2 PromptOnQuit -bool false; defaults write com.googlecode.iterm2 SUEnableAutomaticChecks -bool false'
             ;;
     esac
-    local app; case "$cfg" in termurion*) app=Termurion ;; ghostty*) app=Ghostty ;; iterm2) app=iTerm ;; esac
     local key=${cfg%-fx}
-    # Every one-effect config runs the termurion app.
-    case "$cfg" in termurion-fx-*) key=termurion ;; esac
-    vm "rm -f ~/termbench/tty.*; sh ~/termbench/own.sh mark; open -a /Applications/$app.app"
+    # Every Termurion config runs the termurion app.
+    case "$cfg" in termurion*) key=termurion ;; esac
+    vm "rm -f ~/termbench/tty.*; sh ~/termbench/own.sh mark; open -a '$(app_path "$cfg")'"
     for _ in $(seq 1 30); do vm "test -s ~/termbench/tty.$key" && break; sleep 1; done
     vm "test -s ~/termbench/tty.$key" || { echo "draw-bench: $cfg did not start its shell" >&2; return 1; }
     sleep 3
@@ -442,15 +566,19 @@ wait_slot() {
 
 for pass in $(seq 1 "$passes"); do
     for cfg in "${configs[@]}"; do
+        r=$(skip_reason "$cfg")
+        if [ -n "$r" ]; then echo "draw-bench: skipping $cfg: $r" >&2; continue; fi
         wait_quiet
         setup "$cfg" || continue
-        for wl in "${workloads[@]}"; do
-            want=0; note=""
+        apppath=$(app_path "$cfg"); ceilpath=""; [ "$cfg" = pty-ceiling ] && ceilpath=$(ceiling_path)
+        for wl in $(workloads_for "$cfg"); do
+            want=0; wprof=0; note=""
             if [ "$sample" = 1 ] && { [ "$wl" != idle ] || [ "$sample_idle" = 1 ]; }; then want=1; note=sampled; fi
+            if [ "$prof" != 0 ] && [ "$wl" != idle ] && [ "$cfg" != pty-ceiling ]; then wprof=$prof; note="${note:+$note,}prof$prof"; fi
             for try in 1 2 3 4 5 6 7 8; do
                 wait_quiet
                 wait_slot
-                line=$(vm_sudo "bash ~/termbench/run.sh $cfg $wl $secs $want" | grep '^RESULT')
+                line=$(vm_sudo "bash ~/termbench/run.sh $cfg $wl $secs $want '$apppath' $wprof '$ceilpath'" | grep '^RESULT')
                 front=$(printf '%s' "$line" | cut -f8)
                 other=$(printf '%s' "$line" | cut -f7)
                 if [ "$front" = yes ] && awk -v o="${other:-999}" 'BEGIN { exit !(o < 25) }'; then break; fi
@@ -460,6 +588,7 @@ for pass in $(seq 1 "$passes"); do
             printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$cfg" "$wl" "$pass" "$(printf '%s' "$line" | cut -f2-8)" "$note" "$(printf '%s' "$line" | cut -f9)" >> "$results"
             printf '%-13s %-9s pass %s: %s\n' "$cfg" "$wl" "$pass" "$(printf '%s' "$line" | cut -f2-8 | awk -F'\t' '{printf "cpu %s%%  ws %s%%  fps %s  %s MB/s  other %s%%  front %s", $2, $3, $4, $5, $6, $7}')" >&2
             if [ "$want" = 1 ]; then vm "cat ~/termbench/sample-$cfg-$wl.txt" > "$out/sample-$cfg-$wl.txt"; fi
+            if [ "$wprof" != 0 ]; then vm "cd ~/termbench && tar -cf - prof$wprof-$cfg-$wl.txt" | tar -C "$out" -xf -; fi
         done
     done
 done
@@ -470,4 +599,5 @@ awk -F'\t' 'NR > 1 { k = $1 "\t" $2; n[k]++; cpu[k, n[k]] = $5; ws[k, n[k]] = $6
     function med(a, k, c,   i, j, t, v) { for (i = 1; i <= c; i++) v[i] = a[k, i]; for (i = 1; i <= c; i++) for (j = i + 1; j <= c; j++) if (v[j] < v[i]) { t = v[i]; v[i] = v[j]; v[j] = t } return c % 2 ? v[(c + 1) / 2] : (v[c / 2] + v[c / 2 + 1]) / 2 }
     END { printf "| config | workload | CPU %% | WindowServer %% | frames/s | MB/s | RSS MB |\n|---|---|---|---|---|---|---|\n"
           for (i = 1; i <= m; i++) { k = order[i]; split(k, p, "\t"); printf "| %s | %s | %.1f | %.1f | %.1f | %.2f | %s |\n", p[1], p[2], med(cpu, k, n[k]), med(ws, k, n[k]), med(fps, k, n[k]), med(mb, k, n[k]), nr[k] ? sprintf("%.0f", med(rs, k, nr[k])) : "" } }' "$results" | tee "$out/table.md"
+[ "$(vm 'test -s ~/termbench/ceiling.txt && echo y')" = y ] && vm 'cat ~/termbench/ceiling.txt' > "$out/ceiling.txt"
 echo "draw-bench: results in $out" >&2
