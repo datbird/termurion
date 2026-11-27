@@ -25,20 +25,28 @@ seconds:
 
 **Passes.** Every run is done twice (2 passes) and the tables show the mean of the two. On
 macOS a run is repeated when the terminal lost the front or other processes used more than a
-quarter of a core; on Windows and Linux the noise limit is set per machine and stated in each
-section.
+quarter of a core; on Linux the noise limit is set per machine and stated in the section. On
+Windows each run first measures the other processes' CPU for 4 seconds, and a run is repeated
+when they use more than one core above that baseline during it (the noise gate); the Windows
+flood below took 3 interleaved passes of 20 seconds and no run needed a repeat.
+
+On Windows each config's CPU is summed over its own processes only, never by process name: the
+process the bench launched, everything below it by parentage, and the app, session host and
+console process above the writer shell. That includes a terminal's console process
+(OpenConsole), which a name match misses.
 
 **The columns.**
 
-- **CPU %**: CPU time of the terminal's processes (the app plus its session host) per second
-  of wall time, as a percent of one core. A busy terminal uses several threads, so the flood
+- **CPU %**: CPU time of the terminal's processes (the app plus its session host, and on
+  Windows its console process) per second of wall time, as a percent of one core. A busy terminal uses several threads, so the flood
   goes above 100%.
 - **frames/s**: frames the terminal presented to the screen. Termurion draws only when
   something changed, so plain Termurion shows 0 at idle and about 20 for stream20. A terminal
   running an animated effect draws every frame. On Windows this column needs PresentMon, which
   was not used, so it reads "-".
 - **MB/s**: bytes the workload got into the tty per second. Only the flood is limited by the
-  terminal; the other workloads write a fixed, small amount.
+  terminal; the other workloads write a fixed, small amount. On Windows the rate is taken over
+  the write loop alone: the 1 MB block is built before the run starts and is not part of the time.
 - **memory MB**: resident memory of the terminal's processes at the end of the run.
 
 **Configs.** "Termurion" is plain Termurion. "Termurion + Lightning" turns on the Lightning
@@ -155,9 +163,9 @@ absolute numbers by several points from one session to the next, so the Windows 
 same-session comparisons of two Termurion builds, with the builds run in turn and the order
 reversed on the second pass. Do not compare them with the macOS or Linux tables.
 
-**Windows Terminal is not measured.** A second Windows Terminal window joins the Windows
-Terminal process that is already running, so the bench cannot tell its CPU apart from the
-window that was open before (it read 0%). No other Windows terminal was measured in this round.
+**Windows Terminal is measured on the flood only.** The bench runs its own elevated Windows
+Terminal process, so it does not join the one already open. Its other rows are not yet checked
+and are left out. The idle, stream20 and claude tables below are Termurion against Termurion.
 
 ### idle and claude, like for like
 
@@ -208,9 +216,26 @@ Plain Termurion, CPU %, same session. Source: `.superpowers/sdd/2026-11-23-cheap
 
 ### flood
 
-Plain Termurion from the full Windows run (`.superpowers/sdd/2026-11-23-cheap-effects-metal/task15-win-bench.md`, build 440c6559): 160 MB/s, the same
-throughput as 1.1.11 in that run (159 MB/s). The 1.1.11 flood CPU in that run came from a
-quieter machine state and was not repeated, so no flood CPU comparison is claimed here.
+Termurion 1.1.12 against Windows Terminal and the ConPTY ceiling, median of 3 interleaved
+passes, 20 seconds each. CPU % is the config's own processes including its console process.
+The ceiling is a program that reads the same pseudo-console through Termurion's reader and
+drops the bytes. Source: `.superpowers/sdd/2026-11-27-flood-par/task-3-win-bench-2.md`.
+
+| Terminal | MB/s | CPU % |
+|---|---|---|
+| Termurion 1.1.12 | 187.7 | 250.7 |
+| Windows Terminal | 197.8 | 258.2 |
+| ConPTY ceiling | 197.0 | 99.6 |
+
+On Windows the flood is limited by the console, not by the terminal: the console process's
+driver thread sits at 95 to 100% of one core in every terminal, and a reader that does nothing
+with the bytes reaches 197 MB/s. Windows Terminal reaches the same ceiling, and Termurion is
+within 5% of it. Pass to pass the rates differ by under 2%.
+
+Earlier Windows flood numbers in this file's sources divided by a wall time that included
+building the block, so they read about 25% low (135 against 182 MB/s on the same run). Earlier
+CPU for other terminals missed their console process, so it read far too low (73 to 83% for
+Windows Terminal, against about 258% here).
 
 ## Linux
 
