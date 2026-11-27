@@ -352,8 +352,8 @@ impl Scanner {
     }
 
     /// Whether `bytes` cannot make an event: the parser is between sequences with nothing open,
-    /// (a held cursor move being armed also refuses), and the bytes hold no ENQ and no ESC except the start of a whole SGR after a text byte.
-    /// (C1 bytes only reach the tap as `execute`, which looks for ENQ alone.)
+    /// no cursor move is armed, and the bytes hold no ENQ and no ESC except the start of a whole
+    /// SGR after a text byte. (C1 bytes only reach the tap as `execute`, which looks for ENQ alone.)
     fn nothing_to_report(&self, bytes: &[u8]) -> bool {
         if !self.fast_sgr
             || self.cup_armed
