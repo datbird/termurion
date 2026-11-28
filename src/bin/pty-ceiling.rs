@@ -70,6 +70,7 @@ fn run(exe_dir: &std::path::Path, words: &[String], max: Duration) -> Result<Sta
 }
 
 fn main() {
+    #[cfg(windows)]
     termurion::dll::harden_process();
     let mut args = std::env::args().skip(1);
     let mut secs = 60.0f64;
