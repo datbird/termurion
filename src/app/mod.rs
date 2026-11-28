@@ -9367,8 +9367,7 @@ enum AddTab {
 fn tick_flash(flash: &mut tab_flash::Flash, now: Instant) -> bool {
     let was = flash.state();
     flash.tick(now);
-    let now_state = flash.state();
-    now_state != was || now_state == tab_flash::State::FadingOut
+    flash.state() != was || flash.state() == tab_flash::State::FadingOut
 }
 
 /// When a window's flash next needs a look: its next change, and the next frame while it fades.

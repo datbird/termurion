@@ -1379,8 +1379,7 @@ mod tests {
     fn depth_routing_follows_iterm2() {
         // A line of depth 0 reaches the parent's in-flight command, depth 1 the child's.
         let mut c = nest();
-        assert!(matches!(parent_of(&c).state(), State::WillExecute(_)));
-        assert!(matches!(c.state(), State::WillExecute(_)));
+        assert!(matches!(parent_of(&c).state(), State::WillExecute(_)) && matches!(c.state(), State::WillExecute(_)));
         c.handle_line("L", 0);
         assert!(matches!(parent_of(&c).state(), State::Executing(..)), "the parent heard it");
         assert!(matches!(c.state(), State::WillExecute(_)), "the child did not");

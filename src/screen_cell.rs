@@ -1,5 +1,10 @@
 //! A pane's parse state behind one lock: the screen, its views and everything that reads the
 //! output on its way there. The main thread takes the lock today; a parse thread can share it.
+//!
+//! Lock order: a thread holds one cell at a time. The one place that holds two, `Pane::relaunch`,
+//! takes the fresh pane's cell, then the old one's; nothing else can reach either cell then (both
+//! panes are owned by the call). Code that ever holds two shared cells takes them in that order:
+//! the cell being filled first, then the cell it takes from.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -88,7 +93,8 @@ impl ScreenCell {
     pub fn lock(&self) -> ParseGuard<'_> {
         #[cfg(any(debug_assertions, test))]
         held::take(self.key());
-        // A panic under the lock leaves the state as it was; nothing is half written.
+        // A panic under the lock (say, inside `feed`) can leave the screen partly updated. The lock
+        // is taken anyway: the pane goes on from that state, as it would have without the lock.
         let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
         ParseGuard { guard, #[cfg(any(debug_assertions, test))] key: self.key() }
     }
@@ -185,6 +191,9 @@ impl DerefMut for ScreenRef<'_> {
 }
 
 #[cfg(test)]
+mod guard_scan;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use alacritty_terminal::grid::Dimensions;
@@ -231,44 +240,32 @@ mod tests {
         assert_eq!(ScreenRef::shown(c.lock()).term().columns(), 10);
     }
 
-    /// Every Rust file under `src`, with its text, but this one.
-    fn sources() -> Vec<(std::path::PathBuf, String)> {
-        fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
-            for e in std::fs::read_dir(dir).unwrap().flatten() {
-                let p = e.path();
-                if p.is_dir() {
-                    walk(&p, out);
-                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("screen_cell.rs") {
-                    out.push((p.clone(), std::fs::read_to_string(&p).unwrap()));
-                }
-            }
-        }
-        let mut out = Vec::new();
-        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut out);
-        out
-    }
-
-    /// The pane locks a line takes: `screen()`, `state()`, and `own()` / `own_mut()` (the own
-    /// screen's lock).
-    fn locks(line: &str) -> usize {
-        let code = line.split("//").next().unwrap_or("");
-        [".screen()", ".state()", ".own()", ".own_mut()"].iter().map(|m| code.matches(m).count()).sum()
-    }
-
     #[test]
     fn no_statement_locks_the_screen_twice() {
         let mut bad = Vec::new();
-        for (path, text) in sources() {
-            for (n, line) in text.lines().enumerate() {
-                if locks(line) > 1 {
-                    bad.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+        for f in guard_scan::files() {
+            let mut at = 0;
+            for (n, line) in f.code.split('\n').enumerate() {
+                if guard_scan::line_locks(&f, at, at + line.len()) > 1 {
+                    bad.push(format!("{}:{}: {}", f.path.display(), n + 1, line.trim()));
                 }
+                at += line.len() + 1;
             }
         }
         assert!(bad.is_empty(), "these lines lock a pane's screen twice:\n{}", bad.join("\n"));
-        // The scan sees a real double lock.
-        assert_eq!(locks("let a = (p.screen().x, p.own().y);"), 2);
-        assert_eq!(locks("let a = p.screen().x; // p.screen()"), 1);
+    }
+
+    /// A guard held over a second lock of its pane: through a lock call, a Pane method that
+    /// locks, or an App method or free function that locks, followed transitively.
+    #[test]
+    fn no_guard_is_held_over_a_second_lock() {
+        let bad = guard_scan::relocks();
+        assert!(bad.is_empty(), "a pane's screen is locked again while its guard lives:\n{}", bad.join("\n"));
+    }
+
+    /// The lock calls in a piece of source (the frame build's own pieces: every one is a pane).
+    fn locks(code: &str) -> usize {
+        [".screen()", ".state()", ".own()", ".own_mut()"].iter().map(|m| code.matches(m).count()).sum()
     }
 
     /// The text of `fn name` in `src`: from its signature to the closing brace at `indent`.
