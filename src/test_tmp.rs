@@ -99,6 +99,23 @@ fn started(pid: u32) -> String {
     ps(&["-o", "lstart=", "-p", &pid.to_string()])
 }
 
+/// True when `pid` is the runner `me` or one of its ancestors: its subtree holds the runner, so
+/// killing it would kill the test run.
+#[cfg(unix)]
+fn holds_runner(table: &[(u32, u32)], me: u32, pid: u32) -> bool {
+    let mut at = me;
+    for _ in 0..=table.len() {
+        if at == pid {
+            return true;
+        }
+        match table.iter().find(|(c, _)| *c == at) {
+            Some((_, p)) if *p > 0 => at = *p,
+            _ => return false,
+        }
+    }
+    false
+}
+
 #[cfg(unix)]
 fn reap_all(list: &[(u32, String)]) {
     // Parent of every process, read once: the children below a tracked pid die with it.
@@ -111,7 +128,7 @@ fn reap_all(list: &[(u32, String)]) {
         .collect();
     for (pid, born) in list {
         // A fake host reports pid 1 or 0 for a session: never signal those, or a whole group.
-        if *pid <= 1 || born.is_empty() || started(*pid) != *born {
+        if *pid <= 1 || born.is_empty() || started(*pid) != *born || holds_runner(&table, std::process::id(), *pid) {
             continue;
         }
         let mut below = vec![*pid];
@@ -186,4 +203,27 @@ fn no_raw_temp_dir_in_tests() {
         }
     }
     assert!(bad.is_empty(), "use test_tmp::TempDir, not temp_dir(), in tests:\n{}", bad.join("\n"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_reaper_refuses_the_runner_and_its_ancestors() {
+    // runner 30 <- 20 <- 10 <- 1, and an unrelated 40.
+    let table = [(30, 20), (20, 10), (10, 1), (40, 1)];
+    assert!(holds_runner(&table, 30, 30));
+    assert!(holds_runner(&table, 30, 20));
+    assert!(holds_runner(&table, 30, 10));
+    assert!(!holds_runner(&table, 30, 40));
+    assert!(!holds_runner(&table, 30, 31));
+    // The real parent of this test process is refused too.
+    let me = std::process::id();
+    let parent = unsafe { libc::getppid() } as u32;
+    let live: Vec<(u32, u32)> = ps(&["-A", "-o", "pid=,ppid="])
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+        })
+        .collect();
+    assert!(holds_runner(&live, me, parent), "the parent {parent} was not refused");
 }
