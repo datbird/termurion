@@ -276,7 +276,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("browser_settings_page.rs", 1),
     ("file_serve.rs", 1),
     ("globals.rs", 1),
-    ("host_client.rs", 3),
+    // The handover and the host link: session ids, protocol numbers, byte counts, errno and `name(..)` of an error.
+    ("host_client.rs", 12),
     ("jobwatch.rs", 2),
     ("perm_queue.rs", 1),
     ("platform/linux/app_entry.rs", 4),
@@ -290,7 +291,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/unix/dialog.rs", 3),
     ("platform/unix/ipc.rs", 4),
     ("platform/unix/metrics.rs", 1),
-    ("platform/unix/pty.rs", 1),
+    ("platform/unix/pty.rs", 3),
     ("platform/unix/shell_open.rs", 2),
     ("platform/unix/watch.rs", 1),
     ("trigger_eval.rs", 1),
