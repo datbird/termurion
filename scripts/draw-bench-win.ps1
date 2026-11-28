@@ -474,7 +474,55 @@ function Restore-Settings {
 Add-Type -Namespace Bench -Name Win -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern System.IntPtr GetForegroundWindow();
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(System.IntPtr h, out uint pid);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(int pid);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool SetForegroundWindow(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool BringWindowToTop(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool ShowWindow(System.IntPtr h, int cmd);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool IsIconic(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool attach);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+public delegate bool EnumProc(System.IntPtr h, System.IntPtr l);
+[System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, System.IntPtr l);
+// The first visible top-level window of any of the pids.
+public static System.IntPtr FindWindow(int[] pids) {
+    System.IntPtr best = System.IntPtr.Zero;
+    EnumWindows(delegate(System.IntPtr h, System.IntPtr l) {
+        uint p; GetWindowThreadProcessId(h, out p);
+        if (System.Array.IndexOf(pids, (int)p) >= 0 && IsWindowVisible(h)) { best = h; return false; }
+        return true;
+    }, System.IntPtr.Zero);
+    return best;
+}
+// Put the window in front. Any process may take the front from this one (ASFW_ANY); when Windows still
+// refuses (this process is not the foreground one), borrow the foreground thread's input for the call.
+public static bool Raise(System.IntPtr h) {
+    AllowSetForegroundWindow(-1);
+    if (IsIconic(h)) ShowWindow(h, 9);
+    BringWindowToTop(h);
+    if (SetForegroundWindow(h) && GetForegroundWindow() == h) return true;
+    uint fp; uint ft = GetWindowThreadProcessId(GetForegroundWindow(), out fp);
+    uint me = GetCurrentThreadId();
+    bool att = ft != me && AttachThreadInput(me, ft, true);
+    BringWindowToTop(h); SetForegroundWindow(h);
+    if (att) AttachThreadInput(me, ft, false);
+    return GetForegroundWindow() == h;
+}
 '@
+# The runner never shows a large window: its own console goes out of sight, and each config's own
+# window takes the front below.
+$cw = [Bench.Win]::GetConsoleWindow(); if ($cw -ne [IntPtr]::Zero) { [void][Bench.Win]::ShowWindow($cw, 0) }
+# Give the config's window the front (the runner launched it, so Windows lets it), retrying while the
+# window opens. Front-Name stays the judge of whether it worked.
+function Bring-Front($own) {
+    for ($i = 0; $i -lt 10; $i++) {
+        $h = [Bench.Win]::FindWindow([int[]]@($own))
+        if ($h -ne [IntPtr]::Zero -and [Bench.Win]::Raise($h)) { return $true }
+        Start-Sleep -Milliseconds 300
+    }
+    return $false
+}
 # "own:<name>" when the foreground window belongs to one of the config's own processes (by pid, so the
 # owner's own window of the same program never counts), else the foreground process name.
 function Front-Name($own) {
@@ -667,6 +715,7 @@ function Run-One($cfg, $wl) {
     # What the machine was doing around the run before it starts, so a steady load does not count as noise.
     $base = Background $own $BaseSecs
     $own = Own-Ids
+    [void](Bring-Front $own)
     $f0 = Front-Name $own
     $a0 = Snap $null; $tAll0 = [DateTime]::UtcNow
     Remove-Item (Join-Path $work "done.$key") -Force -ErrorAction SilentlyContinue
