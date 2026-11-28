@@ -655,6 +655,7 @@ impl Pipe {
                 }
             }
             // Take ownership of every fd first, so an error below leaks none.
+            let mut got = Vec::new();
             unsafe {
                 let mut c = libc::CMSG_FIRSTHDR(&msg);
                 while !c.is_null() {
@@ -662,16 +663,21 @@ impl Pipe {
                         let bytes = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
                         let data = libc::CMSG_DATA(c).cast::<RawFd>();
                         for i in 0..bytes / std::mem::size_of::<RawFd>() {
-                            let raw = std::ptr::read_unaligned(data.add(i));
-                            // macOS has no MSG_CMSG_CLOEXEC.
-                            #[cfg(not(target_os = "linux"))]
-                            libc::fcntl(raw, libc::F_SETFD, libc::FD_CLOEXEC);
-                            fds.push_back(OwnedFd::from_raw_fd(raw));
+                            got.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
                         }
                     }
                     c = libc::CMSG_NXTHDR(&msg, c);
                 }
             }
+            // macOS has no MSG_CMSG_CLOEXEC. An fd that could not be flagged would reach every
+            // child we start: all of them close here instead.
+            #[cfg(not(target_os = "linux"))]
+            for fd in &got {
+                if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+                    return Err(format!("read failed: fcntl(FD_CLOEXEC) on a received fd: {}", std::io::Error::last_os_error()));
+                }
+            }
+            fds.extend(got);
             if msg.msg_flags & libc::MSG_CTRUNC != 0 {
                 return Err("read failed: MSG_CTRUNC, more fds arrived than fit".into());
             }
@@ -902,6 +908,69 @@ mod tests {
         assert_eq!(read_n(&r, 2), b"hi");
         // The received copy is close-on-exec.
         assert_ne!(unsafe { libc::fcntl(got.as_raw_fd(), libc::F_GETFD) } & libc::FD_CLOEXEC, 0);
+    }
+
+    /// Sends `bytes` with every fd in `fds` on one SCM_RIGHTS header.
+    fn send_fds(p: &Pipe, bytes: &[u8], fds: &[RawFd]) {
+        let size = std::mem::size_of_val(fds) as u32;
+        let space = unsafe { libc::CMSG_SPACE(size) } as usize;
+        let mut ctl = vec![0u64; space.div_ceil(8)];
+        let mut iov = libc::iovec { iov_base: bytes.as_ptr() as *mut _, iov_len: bytes.len() };
+        let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_iov = &mut iov;
+        msg.msg_iovlen = 1;
+        msg.msg_control = ctl.as_mut_ptr().cast();
+        msg.msg_controllen = space as _;
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&msg);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(size) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(c).cast::<RawFd>(), fds.len());
+            assert_eq!(libc::sendmsg(p.fd.as_raw_fd(), &msg, 0), bytes.len() as isize);
+        }
+    }
+
+    #[test]
+    fn more_fds_than_fit_name_the_truncation() {
+        let (a, b) = pair();
+        let pipes: Vec<(OwnedFd, OwnedFd)> = (0..5).map(|_| os_pipe()).collect();
+        let raw: Vec<RawFd> = pipes.iter().map(|(_, w)| w.as_raw_fd()).collect();
+        send_fds(&a, b"x", &raw);
+        let mut fds = VecDeque::new();
+        let e = b.read_with_fds(&mut [0u8; 8], &mut fds).unwrap_err();
+        assert!(e.contains("MSG_CTRUNC"), "{e}");
+        // The ones that did fit are owned (they close with the queue), none leaks.
+        assert!(fds.len() <= 4, "{} fds", fds.len());
+    }
+
+    #[test]
+    fn an_fd_stays_with_its_frame_across_split_reads() {
+        let (a, b) = pair();
+        let (r, w) = os_pipe();
+        a.write_all(b"before").unwrap();
+        a.write_all_with_fd(b"with-fd-frame", unsafe { BorrowedFd::borrow_raw(w.as_raw_fd()) }).unwrap();
+        a.write_all(b"after").unwrap();
+        let want = b"beforewith-fd-frameafter";
+        let (mut got, mut fds) = (Vec::new(), VecDeque::new());
+        while got.len() < want.len() {
+            let mut buf = [0u8; 3];
+            let start = got.len();
+            let n = b.read_with_fds(&mut buf, &mut fds).unwrap();
+            assert!(n > 0);
+            got.extend_from_slice(&buf[..n]);
+            // The fd rides the frame's first byte (offset 6): never before it, always with it.
+            let has_fd_byte = start <= 6 && 6 < got.len();
+            if got.len() <= 6 {
+                assert!(fds.is_empty(), "the fd came before its frame");
+            } else if has_fd_byte {
+                assert_eq!(fds.len(), 1, "the fd did not come with its frame's first byte");
+            }
+        }
+        assert_eq!(got, want);
+        assert_eq!(fds.len(), 1);
+        unsafe { libc::write(fds[0].as_raw_fd(), b"k".as_ptr().cast(), 1) };
+        assert_eq!(read_n(&r, 1), b"k");
     }
 
     #[test]

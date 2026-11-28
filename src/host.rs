@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use crate::platform::pty::PtyApi;
-use crate::host_proto::{Decoder, FLOW_VERSION, Live, MIN_VERSION, Msg, Ring, VERSION, WINDOW, encode};
+use crate::host_proto::{DIRECT_VERSION, Decoder, FLOW_VERSION, Live, MIN_VERSION, Msg, Ring, VERSION, WINDOW, encode};
 use crate::platform::pty::{Pty, Read};
 use crate::ssh_transport::Transport;
 use crate::platform::ipc::{Listener, Pipe};
@@ -53,7 +53,14 @@ struct Session {
     /// When the host first saw the shell's exit while output was still held, and the ring's
     /// end then.
     exit_seen: Option<(Instant, u64)>,
+    /// Its pty is handed to the app (`Direct`): the reader is parked until `Released` or the
+    /// client goes. The host still owns the exit, the size, the prompt watch and signals.
+    parked: bool,
 }
+
+/// How long a handover waits for queued typing to reach the pty, and then for the reader to park.
+#[cfg(unix)]
+const HANDOVER_WAIT: Duration = Duration::from_secs(1);
 
 /// How long `Exited` waits for held output after the shell ends: a background writer that
 /// outlives the shell must not hold the end for good.
@@ -168,9 +175,25 @@ fn exit_due(drained: bool, seen: Instant, now: Instant, since_exit: u64) -> bool
     drained || (now.saturating_duration_since(seen) >= EXIT_DRAIN_CAP && since_exit > EXIT_DRAIN_BYTES)
 }
 
+/// What the connection's one writer thread sends. A frame with an fd goes out whole from there,
+/// so its first byte (`sendmsg`) and the rest never interleave with another frame.
+enum Frame {
+    Bytes(Vec<u8>),
+    #[cfg(unix)]
+    WithFd(Vec<u8>, std::os::fd::OwnedFd),
+}
+
+/// The lowest agreed version that may receive `m`: encode has no gate of its own.
+fn first_version(m: &Msg) -> u32 {
+    match m {
+        Msg::Direct { .. } | Msg::Handover { .. } | Msg::HandoverFailed { .. } | Msg::Released { .. } => DIRECT_VERSION,
+        _ => MIN_VERSION,
+    }
+}
+
 struct Client {
     conn: u64,
-    out: mpsc::Sender<Vec<u8>>,
+    out: mpsc::Sender<Frame>,
     /// The protocol version agreed at the handshake.
     version: u32,
 }
@@ -189,9 +212,27 @@ struct Host {
 
 impl Host {
     fn send(&self, m: &Msg) {
-        if let Some(c) = &self.client {
-            let _ = c.out.send(encode(m));
+        if let Some(c) = self.client_for(m) {
+            let _ = c.out.send(Frame::Bytes(encode(m)));
         }
+    }
+
+    /// Sends `m` with `fd` (SCM_RIGHTS on its first byte). Without a client the fd just closes.
+    #[cfg(unix)]
+    fn send_fd(&self, m: &Msg, fd: std::os::fd::OwnedFd) {
+        if let Some(c) = self.client_for(m) {
+            let _ = c.out.send(Frame::WithFd(encode(m), fd));
+        }
+    }
+
+    /// The client, when it agreed a version that knows `m`.
+    fn client_for(&self, m: &Msg) -> Option<&Client> {
+        let c = self.client.as_ref()?;
+        if c.version < first_version(m) {
+            log(&format!("host: not sending a version {} message to a version {} client: {m:?}", first_version(m), c.version));
+            return None;
+        }
+        Some(c)
     }
 
     /// Sessions still running (an ended one waits only to be forgotten).
@@ -451,11 +492,18 @@ fn pump(host: &Shared, id: u64) {
 
 /// One connection: a writer thread for its frames and a reader thread for its requests.
 fn serve(host: Shared, pipe: Arc<Pipe>, conn: u64, api: PtyApi, wake: mpsc::Sender<u64>) {
-    let (out, frames) = mpsc::channel::<Vec<u8>>();
+    let (out, frames) = mpsc::channel::<Frame>();
     let writer = pipe.clone();
     std::thread::spawn(move || {
         for f in frames {
-            if writer.write_all(&f).is_err() {
+            let sent = match &f {
+                Frame::Bytes(b) => writer.write_all(b),
+                #[cfg(unix)]
+                Frame::WithFd(b, fd) => writer.write_all_with_fd(b, std::os::fd::AsFd::as_fd(fd)),
+            };
+            // Our copy of a handed over fd closes here: the app holds its own.
+            drop(f);
+            if sent.is_err() {
                 writer.shutdown();
                 break;
             }
@@ -491,7 +539,7 @@ fn serve(host: Shared, pipe: Arc<Pipe>, conn: u64, api: PtyApi, wake: mpsc::Send
                     None
                 };
                 if let Some((busy, reason)) = refuse {
-                    let _ = out.send(encode(&Msg::Refused { busy, reason }));
+                    let _ = out.send(Frame::Bytes(encode(&Msg::Refused { busy, reason })));
                     break 'read;
                 }
                 h.client = Some(Client { conn, out: out.clone(), version });
@@ -511,6 +559,10 @@ fn serve(host: Shared, pipe: Arc<Pipe>, conn: u64, api: PtyApi, wake: mpsc::Send
             h.events.push((Instant::now(), crate::host_watch::Event::ClientGone { clean, live }));
             // No Termurion to tell.
             h.watch_prompts(None);
+            // The kernel closed the app's copy of every handed over pty: read them again.
+            for s in h.sessions.values_mut() {
+                unpark(s);
+            }
             for s in h.sessions.values_mut() {
                 s.attached = false;
                 // A pane paused for Undo Close must not stay parked with no Termurion to resume
@@ -548,7 +600,7 @@ fn launch(host: &Shared, api: &PtyApi, wake: &mpsc::Sender<u64>, t: Transport, t
             pty.set_edge_notify(true);
             let pid = pty.pid();
             let mut h = host.lock().unwrap();
-            h.sessions.insert(id, Session { pty: Some(pty), ring: Ring::new(RING), pid, cmdline, cwd, cols, rows, exited: None, attached: true, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None });
+            h.sessions.insert(id, Session { pty: Some(pty), ring: Ring::new(RING), pid, cmdline, cwd, cols, rows, exited: None, attached: true, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false });
             h.send(&Msg::Launched { tag, id, pid });
             drop(h);
             // The start size, so a resize line after it shows whether the shell started at its real grid.
@@ -673,7 +725,96 @@ fn handle(host: &Shared, m: Msg, api: &PtyApi, wake: &mpsc::Sender<u64>) {
                 drop_later(p);
             }
         }
+        Msg::Direct { id } => direct(host, id),
+        // The app stopped reading the pty: the host reads it again, from where the app left off.
+        Msg::Released { id } => {
+            let mut h = host.lock().unwrap();
+            if let Some(s) = h.sessions.get_mut(&id).filter(|s| s.parked) {
+                unpark(s);
+                s.acked = s.ring.end();
+                drop(h);
+                let _ = wake.send(id);
+            }
+        }
         _ => {}
+    }
+}
+
+/// `Direct`: hands session `id`'s pty to the app, or says why not and keeps it on the relay.
+fn direct(host: &Shared, id: u64) {
+    let version = host.lock().unwrap().client.as_ref().map_or(0, |c| c.version);
+    // It could not read an answer.
+    if version < DIRECT_VERSION {
+        log(&format!("session {id}: Direct from a version {version} client, ignored"));
+        return;
+    }
+    if let Err(reason) = hand_over(host, id) {
+        let h = host.lock().unwrap();
+        let pid = h.sessions.get(&id).map_or(0, |s| s.pid);
+        log(&format!("session {id} (pid {pid}): handover failed: {reason}"));
+        h.send(&Msg::HandoverFailed { id, reason });
+    }
+}
+
+#[cfg(windows)]
+fn hand_over(_host: &Shared, _id: u64) -> Result<(), String> {
+    Err("the pty is not handed over on Windows".to_string())
+}
+
+/// Parks the reader, sends what it read as `Output` (past the window: the app takes it before
+/// it reads the fd), then `Handover` with the fd.
+#[cfg(unix)]
+fn hand_over(host: &Shared, id: u64) -> Result<(), String> {
+    // Typing queued before the request reaches the pty first, or the app's would pass it.
+    let stop = Instant::now() + HANDOVER_WAIT;
+    let mut h = loop {
+        let h = host.lock().unwrap();
+        let Some(s) = h.sessions.get(&id) else { return Err("no such session".to_string()) };
+        let pty = match &s.pty {
+            Some(p) if s.exited.is_none() => p,
+            _ => return Err("the session has ended".to_string()),
+        };
+        if !s.attached {
+            return Err("the session is not attached".to_string());
+        }
+        if s.parked {
+            return Err("the session is already handed over".to_string());
+        }
+        let pending = pty.pending();
+        if pending == 0 {
+            break h;
+        }
+        if Instant::now() >= stop {
+            return Err(format!("{pending} bytes of typing still queued after {} ms", HANDOVER_WAIT.as_millis()));
+        }
+        drop(h);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let s = h.sessions.get_mut(&id).expect("looked up under this lock");
+    let p = s.pty.as_ref().expect("looked up under this lock");
+    let fd = p.park(HANDOVER_WAIT)?;
+    let mut msgs = Vec::new();
+    drain(p, &mut s.ring, s.acked, true, false, id, &mut msgs);
+    let offset = s.ring.end();
+    s.parked = true;
+    // Nothing is read while parked, so the window has nothing to hold.
+    s.acked = offset;
+    for m in &msgs {
+        h.send(m);
+    }
+    h.send_fd(&Msg::Handover { id, offset }, fd);
+    Ok(())
+}
+
+/// The host's reader reads session `s` again.
+fn unpark(s: &mut Session) {
+    if !s.parked {
+        return;
+    }
+    s.parked = false;
+    #[cfg(unix)]
+    if let Some(p) = &s.pty {
+        p.unpark();
     }
 }
 
@@ -746,6 +887,9 @@ pub(crate) mod tests {
     pub(crate) struct Conn {
         pipe: Arc<Pipe>,
         rx: Receiver<Msg>,
+        /// The fd each `Handover` carried, in order.
+        #[cfg(unix)]
+        fds: Receiver<std::os::fd::OwnedFd>,
     }
 
     impl Conn {
@@ -759,23 +903,59 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             };
             let (tx, rx) = mpsc::channel();
+            #[cfg(unix)]
+            let (fd_tx, fds) = mpsc::channel();
             let p2 = pipe.clone();
             std::thread::spawn(move || {
                 let mut d = Decoder::default();
                 let mut buf = vec![0u8; 65536];
-                while let Ok(n) = p2.read(&mut buf) {
+                // An fd can come with the tail of the frame before its own: one per Handover.
+                #[cfg(unix)]
+                let mut queued = std::collections::VecDeque::new();
+                loop {
+                    #[cfg(unix)]
+                    let n = p2.read_with_fds(&mut buf, &mut queued);
+                    #[cfg(not(unix))]
+                    let n = p2.read(&mut buf);
+                    let Ok(n) = n else { break };
                     if n == 0 {
                         break;
                     }
                     d.push(&buf[..n]);
                     while let Some(Ok(m)) = d.next() {
+                        #[cfg(unix)]
+                        if matches!(m, Msg::Handover { .. }) {
+                            let fd = queued.pop_front().expect("a Handover without its fd");
+                            let _ = fd_tx.send(fd);
+                        }
                         if tx.send(m).is_err() {
                             return;
                         }
                     }
                 }
             });
+            #[cfg(unix)]
+            return Conn { pipe, rx, fds };
+            #[cfg(not(unix))]
             Conn { pipe, rx }
+        }
+
+        /// The fd the last `Handover` carried, within 10 s.
+        #[cfg(unix)]
+        pub(crate) fn recv_fd(&self) -> std::os::fd::OwnedFd {
+            self.fds.recv_timeout(Duration::from_secs(10)).expect("no fd came with the Handover")
+        }
+
+        /// Every message for `quiet` (or until `most` passes).
+        fn messages_for(&self, quiet: Duration, most: Duration) -> Vec<Msg> {
+            let (mut out, stop) = (Vec::new(), Instant::now() + most);
+            while let Ok(m) = self.rx.recv_timeout(quiet.min(stop.saturating_duration_since(Instant::now()))) {
+                out.push(m);
+                if Instant::now() >= stop {
+                    break;
+                }
+            }
+            out
         }
 
         pub(crate) fn send(&self, m: &Msg) {
@@ -861,7 +1041,7 @@ pub(crate) mod tests {
     }
 
     fn bare_session(attached: bool) -> Session {
-        Session { pty: None, ring: Ring::new(RING), pid: 1, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None }
+        Session { pty: None, ring: Ring::new(RING), pid: 1, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false }
     }
 
     #[test]
@@ -1295,7 +1475,7 @@ pub(crate) mod tests {
             if on {
                 prompt.sample(true, Instant::now(), 0.0);
             }
-            Session { pty: None, ring: Ring::new(16), pid: 1, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached: true, pending: 0, prompt, acked: 0, exit_seen: None }
+            Session { pty: None, ring: Ring::new(16), pid: 1, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached: true, pending: 0, prompt, acked: 0, exit_seen: None, parked: false }
         };
         let mut h = Host { sessions: HashMap::new(), next_id: 3, client: None, instance: "t".into(), prompt_debounce: Some(0.2), events: Vec::new() };
         h.sessions.insert(1, session(true));
@@ -1313,7 +1493,7 @@ pub(crate) mod tests {
         let session = |attached: bool| {
             let pty = crate::platform::pty::spawn(&api, crate::platform::by_os("cmd.exe /d /k", "env PS1=> ENV= /bin/sh -i"), 80, 24).unwrap();
             let pid = pty.pid();
-            Session { pty: Some(pty), ring: Ring::new(16), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None }
+            Session { pty: Some(pty), ring: Ring::new(16), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false }
         };
         let mut h = Host { sessions: HashMap::new(), next_id: 4, client: None, instance: "t".into(), prompt_debounce: Some(0.2), events: Vec::new() };
         h.sessions.insert(1, session(true));
@@ -1341,7 +1521,7 @@ pub(crate) mod tests {
         let session = |cmd: &str| {
             let pty = crate::platform::pty::spawn(&api, cmd, 80, 24).unwrap();
             let pid = pty.pid();
-            Session { pty: Some(pty), ring: Ring::new(RING), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached: true, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None }
+            Session { pty: Some(pty), ring: Ring::new(RING), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached: true, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false }
         };
         let idle = crate::platform::by_os("cmd.exe /d /k", "env PS1=> ENV= /bin/sh -i");
         let client = |version| Some(Client { conn: 1, out: mpsc::channel().0, version });
@@ -1554,6 +1734,196 @@ pub(crate) mod tests {
         }
         let (took, used) = (t0.elapsed(), cpu() - cpu0);
         println!("relay: {:.0} MB/s, {frames} frames ({} KiB each), CPU {:.2} s = {:.0}% over {:.2} s", N as f64 / 1e6 / took.as_secs_f64(), N / frames / 1024, used.as_secs_f64(), 100.0 * used.as_secs_f64() / took.as_secs_f64(), took.as_secs_f64());
+        c.send(&Msg::KillAll);
+    }
+
+    fn session_pid(name: &str, id: u64) -> u32 {
+        let host = HOSTS.lock().unwrap().iter().find(|(n, _)| n == name).and_then(|(_, h)| h.upgrade()).expect("the host runs");
+        let pid = host.lock().unwrap().sessions.get(&id).expect("the session is still there").pid;
+        pid
+    }
+
+    /// Whether session `id` in the host on `name` is handed over.
+    fn is_parked(name: &str, id: u64) -> bool {
+        let host = HOSTS.lock().unwrap().iter().find(|(n, _)| n == name).and_then(|(_, h)| h.upgrade()).expect("the host runs");
+        let parked = host.lock().unwrap().sessions.get(&id).expect("the session is still there").parked;
+        parked
+    }
+
+    /// Sends `Direct` and takes every `Output` of `id` up to the `Handover`: the bytes, and the
+    /// offset the `Handover` named.
+    #[cfg(unix)]
+    fn hand_over(c: &Conn, id: u64, mut bytes: Vec<u8>) -> (Vec<u8>, u64) {
+        c.send(&Msg::Direct { id });
+        let offset = c.wait(|m| match m {
+            Msg::Output { id: i, offset, bytes: b } if *i == id => {
+                assert_eq!(*offset, bytes.len() as u64, "offsets are contiguous");
+                bytes.extend_from_slice(b);
+                None
+            }
+            Msg::Handover { id: i, offset } if *i == id => Some(*offset),
+            Msg::HandoverFailed { reason, .. } => panic!("the handover failed: {reason}"),
+            _ => None,
+        });
+        (bytes, offset)
+    }
+
+    /// Reads `fd` (non-blocking) until it holds `needle`, within 10 s.
+    #[cfg(unix)]
+    fn fd_until(fd: &std::os::fd::OwnedFd, needle: &str) -> String {
+        use std::os::fd::AsRawFd;
+        let (mut got, end) = (Vec::new(), Instant::now() + Duration::from_secs(10));
+        let mut buf = [0u8; 4096];
+        while !String::from_utf8_lossy(&got).contains(needle) {
+            assert!(Instant::now() < end, "the fd never gave {needle:?}: {:?}", String::from_utf8_lossy(&got));
+            let mut w = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            unsafe { libc::poll(w.as_mut_ptr(), 1, 100) };
+            let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                got.extend_from_slice(&buf[..n as usize]);
+            }
+        }
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    #[cfg(unix)]
+    fn fd_write(fd: &std::os::fd::OwnedFd, bytes: &[u8]) {
+        use std::os::fd::AsRawFd;
+        assert_eq!(unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) }, bytes.len() as isize);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_handover_sends_the_ring_first() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = Conn::open(&name);
+        c.hello();
+        let id = c.launch("/bin/sh -c 'seq 1 20000; exec cat'");
+        let mut backlog = Vec::new();
+        c.wait(|m| {
+            if let Msg::Output { id: i, bytes, .. } = m
+                && *i == id
+            {
+                backlog.extend_from_slice(bytes);
+            }
+            String::from_utf8_lossy(&backlog).contains("20000\r\n").then_some(())
+        });
+        let (all, offset) = hand_over(&c, id, backlog);
+        assert_eq!(offset, all.len() as u64, "the Handover offset is every Output byte");
+        assert!(String::from_utf8_lossy(&all).ends_with("20000\r\n"));
+        assert_eq!(ring_end(&name, id), offset);
+        let fd = c.recv_fd();
+        fd_write(&fd, b"live\n");
+        fd_until(&fd, "live");
+        c.send(&Msg::KillAll);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_host_never_reads_while_handed_over() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = Conn::open(&name);
+        c.hello();
+        let id = c.launch(flood());
+        let before = c.output_until(id, "y\r\n");
+        let (_, offset) = hand_over(&c, id, before.into_bytes());
+        let _fd = c.recv_fd();
+        assert!(is_parked(&name, id));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(ring_end(&name, id), offset, "the host read the handed over pty");
+        c.send(&Msg::Released { id });
+        let end = ring_passes(&name, id, offset);
+        assert!(end > offset, "a released session never read again");
+        c.send(&Msg::KillAll);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn released_resumes_the_ring() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = Conn::open(&name);
+        c.hello();
+        let id = c.launch("cat");
+        let (_, offset) = hand_over(&c, id, Vec::new());
+        let fd = c.recv_fd();
+        fd_write(&fd, b"direct\n");
+        // The tty's echo and cat's copy: nothing is left for the host.
+        fd_until(&fd, "direct\r\ndirect\r\n");
+        drop(fd);
+        c.send(&Msg::Released { id });
+        c.send(&Msg::Write { id, bytes: b"relayed\n".to_vec() });
+        let at = c.wait(|m| match m {
+            Msg::Output { id: i, offset, bytes } if *i == id && String::from_utf8_lossy(bytes).contains("relayed") => Some(*offset),
+            _ => None,
+        });
+        assert_eq!(at, offset, "the ring goes on from the Handover offset");
+        assert!(!is_parked(&name, id));
+        c.send(&Msg::KillAll);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_client_that_vanishes_unparks() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = Conn::open(&name);
+        c.hello();
+        let id = c.launch_with("/bin/sh", vec!["PS1=READY> ".into(), "ENV=".into()]);
+        let pid = session_pid(&name, id);
+        let before = c.output_until(id, "READY> ");
+        let (_, offset) = hand_over(&c, id, before.clone().into_bytes());
+        let fd = c.recv_fd();
+        // Typed straight to the fd; its output comes once the app is gone.
+        fd_write(&fd, b"sleep 1; echo AF''TER\n");
+        drop(fd);
+        c.close();
+        let end = ring_passes(&name, id, offset);
+        assert!(end > offset, "a vanished client left the session parked");
+        let c = Conn::open(&name);
+        let live = c.hello();
+        assert_eq!(live.iter().find(|l| l.id == id).expect("the session is still there").pid, pid, "the same shell");
+        c.send(&Msg::Attach { id, since: 0 });
+        let all = c.output_until(id, "AFTER");
+        assert!(all.starts_with(&before), "the pre-handover output comes first");
+        c.send(&Msg::Write { id, bytes: b"echo hi\n".to_vec() });
+        let rest = c.output_until(id, "hi\r\nREADY> ");
+        assert!(rest.contains("hi\r\nREADY> "), "{rest:?}");
+        c.send(&Msg::KillAll);
+    }
+
+    #[test]
+    fn a_version_six_client_never_gets_a_handover() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = Conn::open(&name);
+        c.hello_as(6);
+        let id = c.launch(crate::platform::by_os("cmd.exe /d /q", "cat"));
+        c.send(&Msg::Direct { id });
+        let said = c.messages_for(Duration::from_millis(500), Duration::from_secs(1));
+        assert!(!said.iter().any(|m| matches!(m, Msg::Handover { .. } | Msg::HandoverFailed { .. })), "{said:?}");
+        assert!(!is_parked(&name, id));
+        c.send(&Msg::Write { id, bytes: b"echo relay\r\n".to_vec() });
+        c.output_until(id, "relay");
+        c.send(&Msg::KillAll);
+    }
+
+    #[test]
+    fn a_failed_handover_stays_on_the_relay_and_logs_why() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = Conn::open(&name);
+        c.hello();
+        let id = c.launch(crate::platform::by_os("cmd.exe /d /c exit 0", "/bin/sh -c 'exit 0'"));
+        let pid = session_pid(&name, id);
+        c.wait(|m| matches!(m, Msg::Exited { id: i, .. } if *i == id).then_some(()));
+        c.send(&Msg::Direct { id });
+        let reason = c.wait(|m| match m {
+            Msg::HandoverFailed { id: i, reason } if *i == id => Some(reason.clone()),
+            Msg::Handover { .. } => panic!("an ended session was handed over"),
+            _ => None,
+        });
+        assert!(!reason.is_empty());
+        assert!(!is_parked(&name, id));
+        let log = std::fs::read_to_string(log_path()).unwrap_or_default();
+        let line = format!("session {id} (pid {pid}): handover failed: {reason}");
+        assert!(log.contains(&line), "no {line:?} in the host log");
         c.send(&Msg::KillAll);
     }
 }

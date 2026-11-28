@@ -68,6 +68,19 @@ fn registry<T>(f: impl FnOnce(&mut HashMap<u32, Arc<OwnedFd>>) -> T) -> T {
     f(g.get_or_insert_with(HashMap::new))
 }
 
+/// A park request and the reader's answer. The answer is under the lock, so a park that gives
+/// up and a reader about to park always agree on which happened.
+#[derive(Default)]
+struct Park {
+    /// Park before the next read.
+    want: AtomicBool,
+    /// The reader is parked: it holds no bytes and reads nothing until `want` clears.
+    parked: Mutex<bool>,
+    said: Condvar,
+    /// Drop closes the pty: a byte on the wake pipe then means stop, not a park or an unpark.
+    closing: AtomicBool,
+}
+
 /// The child's exit, set once by its waiter thread.
 struct Exit {
     code: Mutex<Option<u32>>,
@@ -99,6 +112,8 @@ pub struct Pty {
     settled: Arc<AtomicU8>,
     /// What the reader reads (the master, or the output pipe).
     out: Arc<OwnedFd>,
+    /// Asks the reader to stop reading so the master can be handed to the app (`park`).
+    park: Arc<Park>,
     exit: Arc<Exit>,
     /// Something kept alive as long as the pty.
     held: Option<Box<dyn std::any::Any + Send>>,
@@ -203,13 +218,14 @@ fn spawn_with_env(inherited: Vec<(OsString, OsString)>, t: Transport, cmdline: &
     let budget = Budget::new();
     let edge = Arc::new(EdgeWake::default());
     let settled = Arc::new(AtomicU8::new(BUSY));
-    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: exit.clone(), settled: settled.clone() };
+    let park = Arc::new(Park::default());
+    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: exit.clone(), settled: settled.clone(), park: park.clone() };
     let out = read_fd.clone();
     let (output, _reader) = start_reader(read_fd, wake_r, notify.clone(), shared);
     let pending = Arc::new(AtomicUsize::new(0));
     let (writer, write_error) = start_writer(input, pending.clone(), notify.clone());
     start_waiter(child, exit.clone(), notify);
-    Ok(Pty { pid, tty, writer: Some(writer), write_error, pending, paused, output, budget, edge, wake, settled, out, exit, held: None })
+    Ok(Pty { pid, tty, writer: Some(writer), write_error, pending, paused, output, budget, edge, wake, settled, out, park, exit, held: None })
 }
 
 enum Source {
@@ -524,11 +540,13 @@ fn set_nonblocking(fd: RawFd) -> Result<(), String> {
     Err(format!("fcntl(O_NONBLOCK) failed: {e}"))
 }
 
-/// The reader's states: it may hold read bytes, it holds none and sleeps in its poll, or it has
-/// ended and sent everything.
+/// The reader's states: it may hold read bytes, it holds none and sleeps in its poll, it has
+/// ended and sent everything, or it is parked (holds nothing, reads nothing: what the tty holds
+/// is the app's).
 const BUSY: u8 = 0;
 const ASLEEP: u8 = 1;
 const DONE: u8 = 2;
+const PARKED: u8 = 3;
 
 /// What the reader shares with its `Pty`.
 struct Shared {
@@ -537,24 +555,35 @@ struct Shared {
     edge: Arc<EdgeWake>,
     exit: Arc<Exit>,
     settled: Arc<AtomicU8>,
+    park: Arc<Park>,
 }
 
 /// Drains the child's output on its own thread. While paused, or while `budget` is full, it
 /// reads nothing, so the child blocks once the pty's buffer is full (as on Windows). EOF, EIO
-/// or a write to `wake` ends it. `fd` is non-blocking: it is read without a poll per read
-/// (`Gather`).
+/// or a write to `wake` after `Park::closing` ends it; any other wake byte is a park or an unpark.
+/// A park request is looked at before every read, so once it parks nothing more is read until
+/// the request clears. `fd` is non-blocking: it is read without a poll per read (`Gather`).
 fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> (Receiver<Vec<u8>>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         let raw = fd.as_raw_fd();
-        let Shared { paused, budget, edge, exit, settled } = sh;
+        let Shared { paused, budget, edge, exit, settled, park } = sh;
         let mut buf = vec![0u8; CHUNK];
         let mut g = Gather::default();
         let pfd = |fd: RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+        // The wake pipe is readable: true when it says stop. One byte is taken per wake (each
+        // writer sends one), so the read never blocks. Drop sets `closing` before its write, so
+        // a read that took that byte sees it after.
+        let stop = || {
+            let mut b = [0u8; 1];
+            unsafe { libc::read(wake.as_raw_fd(), b.as_mut_ptr().cast(), 1) };
+            park.closing.load(Ordering::SeqCst)
+        };
         let woken = |ms: i32| {
             let mut w = [pfd(wake.as_raw_fd())];
-            poll(&mut w, ms) && w[0].revents != 0
+            poll(&mut w, ms) && w[0].revents != 0 && stop()
         };
+        let want_park = || park.want.load(Ordering::SeqCst);
         // False: nobody takes chunks any more.
         let send = |chunk: &[u8]| {
             if chunk.is_empty() {
@@ -578,11 +607,55 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
                 notify();
             }
             let mut fds = [pfd(raw), pfd(wake.as_raw_fd())];
-            let go = poll(&mut fds, -1) && fds[1].revents == 0;
+            let go = poll(&mut fds, -1) && (fds[1].revents == 0 || !stop());
             settled.store(BUSY, Ordering::SeqCst);
             go
         };
+        // Parks until the request clears. False: stop.
+        let parked = || {
+            {
+                let mut p = park.parked.lock().unwrap_or_else(|e| e.into_inner());
+                // The park gave up first.
+                if !want_park() {
+                    return true;
+                }
+                *p = true;
+                settled.store(PARKED, Ordering::SeqCst);
+                park.said.notify_all();
+            }
+            let mut go = true;
+            loop {
+                while want_park() {
+                    let mut w = [pfd(wake.as_raw_fd())];
+                    // A failed poll would spin here: stop instead.
+                    if !poll(&mut w, -1) || (w[0].revents != 0 && stop()) {
+                        go = false;
+                        break;
+                    }
+                }
+                // Under the lock: a park that came after the unpark finds the reader still
+                // parked and returns at once, so the reader must not leave then.
+                let mut p = park.parked.lock().unwrap_or_else(|e| e.into_inner());
+                if go && want_park() {
+                    continue;
+                }
+                *p = false;
+                settled.store(BUSY, Ordering::SeqCst);
+                break go;
+            }
+        };
         loop {
+            // What was joined goes out before the reader parks.
+            if want_park() {
+                if !send(&buf[..g.fill]) {
+                    break;
+                }
+                g.sent();
+                if !parked() {
+                    break;
+                }
+                continue;
+            }
             // While paused, what was read waits here and nothing more is read.
             if paused.load(Ordering::Acquire) {
                 if woken(20) {
@@ -591,7 +664,11 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
                 continue;
             }
             // Drop closes the budget, so this never outlives the pty.
-            budget.wait_for_room(Duration::from_millis(100), || false);
+            budget.wait_for_room(Duration::from_millis(100), &want_park);
+            // A park that came during the wait is taken at the top, before any read.
+            if want_park() {
+                continue;
+            }
             if g.fill == CHUNK {
                 // Full when a pause came.
                 if !send(&buf[..g.fill]) {
@@ -638,7 +715,12 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
             }
         }
         drop(tx);
-        settled.store(DONE, Ordering::SeqCst);
+        {
+            // Under the park lock, so a park waiting for an answer hears this one.
+            let _p = park.parked.lock().unwrap_or_else(|e| e.into_inner());
+            settled.store(DONE, Ordering::SeqCst);
+            park.said.notify_all();
+        }
         notify();
     });
     (rx, reader)
@@ -835,10 +917,59 @@ impl Pty {
         // The tty first: what it still holds was read by nobody yet.
         let unread = !poll(&mut w, 0) || w[0].revents != 0;
         match self.settled.load(Ordering::SeqCst) {
-            DONE => true,
+            DONE | PARKED => true,
             ASLEEP => !unread,
             _ => false,
         }
+    }
+
+    /// Stops the reader so the app can read the master itself, and returns a close-on-exec dup
+    /// of the master for it. Everything the reader read before goes to the output queue first;
+    /// nothing more is read until `unpark`. Err (the reader keeps running) when the reader does
+    /// not park within `wait`, has ended, or there is no master (a pipes child).
+    pub fn park(&self, wait: Duration) -> Result<OwnedFd, String> {
+        let Some(master) = &self.tty else { return Err("a pipes child has no pty to hand over".to_string()) };
+        let k = &self.park;
+        let mut p = k.parked.lock().unwrap_or_else(|e| e.into_inner());
+        // Set under the lock even when still parked (an unpark the reader has not acted on).
+        k.want.store(true, Ordering::SeqCst);
+        if !*p {
+            self.poke();
+            p = k.said.wait_timeout_while(p, wait, |p| !*p && self.settled.load(Ordering::SeqCst) != DONE).unwrap_or_else(|e| e.into_inner()).0;
+            if !*p {
+                k.want.store(false, Ordering::SeqCst);
+                return Err(if self.settled.load(Ordering::SeqCst) == DONE {
+                    "the pty reader has ended".to_string()
+                } else {
+                    format!("the pty reader did not park within {} ms", wait.as_millis())
+                });
+            }
+        }
+        drop(p);
+        let fd = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+        if fd < 0 {
+            let e = os_err("fcntl(F_DUPFD_CLOEXEC)");
+            self.unpark();
+            return Err(e);
+        }
+        Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// The reader reads the master again (the app has let it go).
+    pub fn unpark(&self) {
+        self.park.want.store(false, Ordering::SeqCst);
+        self.poke();
+    }
+
+    /// Parked (`park`) and not asked back (`unpark`).
+    pub fn is_parked(&self) -> bool {
+        let p = self.park.parked.lock().unwrap_or_else(|e| e.into_inner());
+        *p && self.park.want.load(Ordering::SeqCst)
+    }
+
+    /// Wakes the reader to look at the park request.
+    fn poke(&self) {
+        unsafe { libc::write(self.wake.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
     }
 
     /// The shell's process id.
@@ -935,8 +1066,9 @@ impl Drop for Pty {
             });
             self.exit.signal(self.pid, true, libc::SIGHUP);
         }
-        // Wakes the reader, which drops its master.
-        unsafe { libc::write(self.wake.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        // Wakes the reader (parked or not), which drops its master.
+        self.park.closing.store(true, Ordering::SeqCst);
+        self.poke();
         let (exit, pid) = (self.exit.clone(), self.pid);
         std::thread::spawn(move || {
             let g = exit.code.lock().unwrap();
@@ -1570,7 +1702,9 @@ mod tests {
     fn reader_on(fd: OwnedFd) -> (Receiver<Vec<u8>>, JoinHandle<()>, OwnedFd, Arc<Budget>) {
         let (wake_r, wake_w) = make_pipe().unwrap();
         let budget = Budget::new();
-        let sh = Shared { paused: Arc::new(AtomicBool::new(false)), budget: budget.clone(), edge: Arc::new(EdgeWake::default()), exit: Exit::new(), settled: Arc::new(AtomicU8::new(BUSY)) };
+        // Any wake ends it, as Drop's does.
+        let closing = Park { closing: AtomicBool::new(true), ..Default::default() };
+        let sh = Shared { paused: Arc::new(AtomicBool::new(false)), budget: budget.clone(), edge: Arc::new(EdgeWake::default()), exit: Exit::new(), settled: Arc::new(AtomicU8::new(BUSY)), park: Arc::new(closing) };
         let (rx, reader) = start_reader(Arc::new(fd), wake_r, Arc::new(|| {}), sh);
         (rx, reader, wake_w, budget)
     }
@@ -1657,5 +1791,127 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(got == b"y\n".repeat(100), "{} bytes before the end", got.len());
+    }
+
+    /// Reads the handed over master until `done` says so or 10 s pass (the fd is non-blocking).
+    fn read_fd_until(fd: &OwnedFd, mut done: impl FnMut(&[u8]) -> bool) -> Vec<u8> {
+        let (mut got, end) = (Vec::new(), std::time::Instant::now() + secs(10));
+        let mut buf = [0u8; 4096];
+        while !done(&got) {
+            assert!(std::time::Instant::now() < end, "the fd gave {} bytes in 10 s", got.len());
+            let mut w = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+            poll(&mut w, 100);
+            let n = unsafe { libc::read(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                got.extend_from_slice(&buf[..n as usize]);
+            }
+        }
+        got
+    }
+
+    /// Everything queued now.
+    fn take_all(p: &Pty) -> Vec<u8> {
+        let mut got = Vec::new();
+        while let Read::Data(c) = p.try_read() {
+            got.extend(c);
+        }
+        got
+    }
+
+    /// True when `bytes` is `1\r\n2\r\n...` from 1 on, the last line maybe cut short.
+    fn counts_from_one(bytes: &[u8]) -> bool {
+        let text = String::from_utf8_lossy(bytes);
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        let whole = &lines[..lines.len() - 1];
+        let in_order = whole.iter().enumerate().all(|(i, l)| *l == (i + 1).to_string());
+        let tail = lines[lines.len() - 1];
+        in_order && (whole.len() + 1).to_string().starts_with(tail)
+    }
+
+    #[test]
+    fn a_park_sends_what_was_joined_first() {
+        let p = spawn(&PtyApi, "seq 1 2000000", 80, 24).unwrap();
+        // Let the budget fill: the reader then waits there with a chunk joined.
+        std::thread::sleep(Duration::from_millis(300));
+        let fd = p.park(secs(1)).expect("the reader parks");
+        assert!(p.is_parked());
+        let mut got = take_all(&p);
+        assert!(!got.is_empty(), "the reader's chunks before the park");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(matches!(p.try_read(), Read::Empty), "the reader read while parked");
+        let before = got.len();
+        got.extend(read_fd_until(&fd, |b| b.len() > 64 * 1024));
+        assert!(counts_from_one(&got), "a byte was lost or doubled at the park ({before} before it)");
+    }
+
+    #[test]
+    fn nothing_is_read_while_parked() {
+        let p = spawn(&PtyApi, "cat", 80, 24).unwrap();
+        let fd = p.park(secs(1)).expect("the reader parks");
+        p.write(b"hello\n").unwrap();
+        let got = read_fd_until(&fd, |b| b.windows(5).any(|w| w == b"hello"));
+        assert!(String::from_utf8_lossy(&got).contains("hello"));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(matches!(p.try_read(), Read::Empty), "the reader took the echo too");
+        assert!(p.output_settled(), "a parked reader holds nothing");
+    }
+
+    #[test]
+    fn unpark_reads_again() {
+        let p = spawn(&PtyApi, "cat", 80, 24).unwrap();
+        let fd = p.park(secs(1)).expect("the reader parks");
+        drop(fd);
+        p.unpark();
+        assert!(!p.is_parked());
+        p.write(b"again\n").unwrap();
+        p.read_until(b"again", secs(5)).unwrap_or_else(|got| panic!("{:?}", text(&got)));
+        // And it parks a second time.
+        let fd = p.park(secs(1)).expect("the reader parks again");
+        p.write(b"twice\n").unwrap();
+        read_fd_until(&fd, |b| b.windows(5).any(|w| w == b"twice"));
+    }
+
+    #[test]
+    fn a_park_wakes_a_sleeping_reader() {
+        let p = spawn(&PtyApi, "cat", 80, 24).unwrap();
+        // Long enough that the reader sleeps in its poll.
+        std::thread::sleep(Duration::from_millis(200));
+        let at = std::time::Instant::now();
+        p.park(secs(5)).expect("the reader parks");
+        assert!(at.elapsed() < Duration::from_millis(500), "the park waited {:?}", at.elapsed());
+    }
+
+    #[test]
+    fn a_park_that_times_out_leaves_the_reader_running() {
+        let p = spawn(&PtyApi, "cat", 80, 24).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        // No wait at all: the reader cannot have parked yet.
+        assert!(p.park(Duration::ZERO).is_err());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!p.is_parked(), "the reader parked after the park gave up");
+        p.write(b"still\n").unwrap();
+        p.read_until(b"still", secs(5)).unwrap_or_else(|got| panic!("{:?}", text(&got)));
+    }
+
+    #[test]
+    fn a_pipes_child_has_no_master_to_hand_over() {
+        let p = spawn_transport(&PtyApi, Transport::Pipes, "cat", None, &[], 80, 24, Arc::new(|| {})).unwrap();
+        assert!(p.park(secs(1)).is_err());
+        p.write(b"cat\n").unwrap();
+        p.read_until(b"cat", secs(5)).unwrap_or_else(|got| panic!("{:?}", text(&got)));
+    }
+
+    #[test]
+    fn a_parked_pty_still_drops() {
+        let p = spawn(&PtyApi, "cat", 80, 24).unwrap();
+        let fd = p.park(secs(1)).expect("the reader parks");
+        let pid = p.pid();
+        drop(p);
+        drop(fd);
+        let end = std::time::Instant::now() + secs(5);
+        while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+            assert!(std::time::Instant::now() < end, "the child outlived its pty");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 }
