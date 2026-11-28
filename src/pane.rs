@@ -629,6 +629,8 @@ pub fn parse_plain(st: &mut ParseState, mut chunk: Vec<u8>, fresh: usize) -> Pla
             reply = feed_own(st, &bytes);
             // The chunk's buffer goes back for the reader's next chunk.
             crate::pty_budget::recycle(bytes);
+        } else {
+            crate::pty_budget::recycle(chunk);
         }
     }
     PlainRead { reply, rest }
@@ -684,7 +686,11 @@ fn decode_with(st: &mut ParseState, bytes: Vec<u8>) -> Vec<u8> {
         // ASCII reads the same in every code page the decoder handles, so a read of it with
         // nothing held back goes on as it is.
         Some(d) if d.passes_unchanged(&bytes) => bytes,
-        Some(d) => d.feed(&bytes, crate::encoding::system()),
+        Some(d) => {
+            let out = d.feed(&bytes, crate::encoding::system());
+            crate::pty_budget::recycle(bytes);
+            out
+        }
         None => bytes,
     }
 }
@@ -1290,7 +1296,7 @@ impl Pane {
         let dropping = suppress || self.coprocess.as_ref().is_some_and(|c| c.mute);
         for out in outs {
             match out {
-                crate::tmux_hook::Out::Screen(_) if dropping => {}
+                crate::tmux_hook::Out::Screen(bytes) if dropping => crate::pty_budget::recycle(bytes),
                 crate::tmux_hook::Out::Screen(bytes) if self.tmux_q.is_empty() => {
                     let bytes = self.decode_output(bytes);
                     self.log_cooked(&bytes);
@@ -1308,6 +1314,7 @@ impl Pane {
                         None => bytes,
                     };
                     let reply = feed_own(&mut self.state(), &bytes);
+                    crate::pty_budget::recycle(bytes);
                     // A report is a write to the session: it cancels the composer's clear
                     // probe (`PS:16212-16221` to `writeTaskImpl`, `PS:4154-4158`), whether
                     // or not a tmux pane then drops it (iTerm2 cancels before routing).
@@ -5189,8 +5196,25 @@ mod tests {
         assert_eq!(p.waiting(), 1);
     }
 
+    /// The real plain path gives the chunk's buffer back to the readers' pool (the pool is
+    /// shared by every test, so this thread's gives are what is looked at).
+    #[test]
+    fn a_pane_gives_its_chunks_back() {
+        let mut p = Pane::with(1, None, 10, 4);
+        let mut chunk = crate::pty_budget::chunks().take();
+        chunk.extend_from_slice(b"hello\r\n");
+        let at = chunk.as_ptr() as usize;
+        let n = chunk.len();
+        let read = parse_plain(&mut p.state(), chunk, n);
+        assert!(read.rest.is_empty());
+        assert!(crate::pty_budget::GIVEN_HERE.with(|g| g.borrow().contains(&at)), "the chunk's buffer was not given back");
+    }
+
     #[test]
     fn coprocess_types_into_the_shell() {
+        if !cfg!(windows) {
+            return;
+        }
         let mut p = start("cmd.exe");
         assert!(pump_until(&mut p, |p| p.screen().text().contains('>')), "no prompt");
         let _td = TempDir::new("t");
@@ -5208,6 +5232,9 @@ mod tests {
 
     #[test]
     fn mute_hides_output_from_the_screen() {
+        if !cfg!(windows) {
+            return;
+        }
         let mut p = start("cmd.exe");
         assert!(pump_until(&mut p, |p| p.screen().text().contains('>')), "no prompt");
         let _td = TempDir::new("t");

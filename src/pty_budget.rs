@@ -6,6 +6,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+/// What this thread gave back (test only: the pool is shared by every test, so only the
+/// giving thread can tell its own gives).
+#[cfg(test)]
+thread_local!(pub static GIVEN_HERE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) });
+
 /// A reader's chunk holds up to this many bytes.
 pub const CHUNK: usize = 16 * 1024;
 /// A pool keeps at most this many spare chunks.
@@ -29,13 +34,16 @@ impl ChunkPool {
         Vec::with_capacity(CHUNK)
     }
 
-    /// A buffer nobody needs any more. One too small to be a chunk is dropped, and so is any
-    /// past the cap.
+    /// A buffer nobody needs any more. Only one of exactly `CHUNK` capacity is kept (a grown
+    /// or decoded buffer is not a chunk), and no more than the cap. Where no local reader
+    /// takes chunks (Windows) nothing is kept.
     pub fn give(&self, mut v: Vec<u8>) {
-        if v.capacity() < CHUNK {
+        if !cfg!(unix) || v.capacity() != CHUNK {
             return;
         }
         v.clear();
+        #[cfg(test)]
+        GIVEN_HERE.with(|g| g.borrow_mut().push(v.as_ptr() as usize));
         let mut spare = self.spare.lock().unwrap_or_else(|e| e.into_inner());
         if spare.len() < POOL_KEPT {
             spare.push(v);

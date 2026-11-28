@@ -486,9 +486,11 @@ fn poll(fds: &mut [libc::pollfd], ms: i32) -> bool {
 
 /// Joined reads go out as one chunk of at most this many bytes.
 const CHUNK: usize = crate::pty_budget::CHUNK;
+/// A chunk shorter than this goes out as an exact-size copy.
+const SHORT: usize = 4096;
 /// How long the reader keeps reading an empty tty before it sleeps in `poll`: the writer is
-/// about to refill it, and a sleep and wake costs more than the wait. Measured on macOS:
-/// see task-15-report.
+/// about to refill it, and a sleep and wake costs more than the wait. 75 us is the starting
+/// value: the controller's bench measures 50, 75 and 100.
 const SPIN: Duration = Duration::from_micros(75);
 /// A part filled chunk goes out this long after its first byte at the latest.
 const TRICKLE: Duration = Duration::from_millis(2);
@@ -618,7 +620,16 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
                 return true;
             }
             budget.add(buf.len());
-            if tx.send(std::mem::replace(buf, pool.take())).is_err() {
+            // A short chunk goes as an exact copy and the pooled buffer stays for the next read:
+            // the budget counts bytes, so a queue of short chunks must not each hold a `CHUNK`.
+            let out = if buf.len() < SHORT {
+                let copy = buf.to_vec();
+                buf.clear();
+                copy
+            } else {
+                std::mem::replace(buf, pool.take())
+            };
+            if tx.send(out).is_err() {
                 return false;
             }
             if edge.queued() {
@@ -751,7 +762,14 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
         }
         drop(tx);
         #[cfg(test)]
-        POLLS_BY.lock().unwrap().push((std::thread::current().id(), POLLS_HERE.with(|c| c.get())));
+        {
+            let mut by = POLLS_BY.lock().unwrap();
+            // Bounded: a test takes its own entry, and any left over age out.
+            if by.len() >= 64 {
+                by.remove(0);
+            }
+            by.push((std::thread::current().id(), POLLS_HERE.with(|c| c.get())));
+        }
         {
             // Under the park lock, so a park waiting for an answer hears this one.
             let _p = park.parked.lock().unwrap_or_else(|e| e.into_inner());
@@ -2022,7 +2040,9 @@ mod tests {
     }
 
     fn polls_of(reader: &JoinHandle<()>) -> usize {
-        POLLS_BY.lock().unwrap().iter().find(|(id, _)| *id == reader.thread().id()).map(|e| e.1).expect("the reader counted its polls")
+        let mut by = POLLS_BY.lock().unwrap();
+        let at = by.iter().position(|(id, _)| *id == reader.thread().id()).expect("the reader counted its polls");
+        by.remove(at).1
     }
 
     /// A flood and a close: the flag ends the reader at its next read, and the flood made no
@@ -2044,6 +2064,36 @@ mod tests {
         ends_within(&reader, Duration::from_millis(100));
         assert_eq!(polls_of(&reader), 0, "a poll during the flood");
         taker.join().unwrap();
+    }
+
+    /// A trickle of one-byte writes and a consumer that never takes: each byte is a chunk of its
+    /// own, and the queue holds what the budget counts (bytes), not a `CHUNK` for each.
+    #[test]
+    fn short_chunks_do_not_hold_chunk_buffers() {
+        let (r, w) = make_pipe().unwrap();
+        set_nonblocking(r.as_raw_fd()).unwrap();
+        let (rx, reader, hangup, budget) = reader_on(r);
+        const WRITES: usize = 100_000;
+        for i in 0..WRITES {
+            assert_eq!(unsafe { libc::write(w.as_raw_fd(), [b'x'].as_ptr().cast(), 1) }, 1);
+            // Each byte goes out before the next is written, so none joins another.
+            let end = std::time::Instant::now() + secs(5);
+            while budget.queued() <= i {
+                assert!(std::time::Instant::now() < end, "byte {i} never went out");
+                std::thread::yield_now();
+            }
+        }
+        hangup.now();
+        ends_within(&reader, secs(1));
+        let (mut bytes, mut held, mut n) = (0, 0, 0);
+        while let Ok(c) = rx.try_recv() {
+            bytes += c.len();
+            held += c.capacity();
+            n += 1;
+        }
+        assert_eq!(bytes, WRITES);
+        assert!(n > 1000, "only {n} chunks: the bytes joined, so nothing was tested");
+        assert!(held <= crate::pty_budget::PTY_BUDGET, "{n} chunks hold {held} bytes of buffer");
     }
 
     /// A flood reuses its chunks: with the consumer giving each back, 64 MB takes about as many

@@ -148,12 +148,14 @@ fn drain(src: &impl OutputSource, ring: &mut Ring, acked: u64, attached: bool, f
         let offset = ring.end();
         ring.push(&chunk);
         if !attached {
+            crate::pty_budget::recycle(chunk);
             continue;
         }
         match &mut frame {
             Some((_, f)) if f.len() + chunk.len() <= MERGE_CAP => {
                 f.reserve_exact(MERGE_CAP - f.len());
                 f.extend_from_slice(&chunk);
+                crate::pty_budget::recycle(chunk);
             }
             _ => {
                 if let Some((offset, bytes)) = frame.replace((offset, chunk)) {
