@@ -57,6 +57,12 @@ impl Budget {
         }
     }
 
+    /// Wakes a waiting reader to ask `give_up` again now (a park request).
+    pub fn poke(&self) {
+        let _g = self.lock();
+        self.room.notify_all();
+    }
+
     pub fn queued(&self) -> usize {
         self.lock().0
     }

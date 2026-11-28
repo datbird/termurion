@@ -967,9 +967,11 @@ impl Pty {
         *p && self.park.want.load(Ordering::SeqCst)
     }
 
-    /// Wakes the reader to look at the park request.
+    /// Wakes the reader to look at the park request, wherever it waits: its poll, or a full
+    /// budget (a flood held at the window, the usual state when a handover comes).
     fn poke(&self) {
         unsafe { libc::write(self.wake.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        self.budget.poke();
     }
 
     /// The shell's process id.
@@ -1879,6 +1881,23 @@ mod tests {
         let at = std::time::Instant::now();
         p.park(secs(5)).expect("the reader parks");
         assert!(at.elapsed() < Duration::from_millis(500), "the park waited {:?}", at.elapsed());
+    }
+
+    /// A flood held at a full budget waits on the budget, not the wake pipe: the park still
+    /// reaches it at once, not at the wait's next timeout (100 ms).
+    #[test]
+    fn a_park_wakes_a_reader_at_a_full_budget() {
+        let p = spawn(&PtyApi, "yes", 80, 24).unwrap();
+        let end = std::time::Instant::now() + secs(10);
+        while p.queued() < crate::pty_budget::PTY_BUDGET {
+            assert!(std::time::Instant::now() < end, "the budget never filled: {}", p.queued());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // Deep in the wait.
+        std::thread::sleep(Duration::from_millis(30));
+        let at = std::time::Instant::now();
+        p.park(secs(1)).expect("the reader parks");
+        assert!(at.elapsed() < Duration::from_millis(20), "the park waited {:?}", at.elapsed());
     }
 
     #[test]

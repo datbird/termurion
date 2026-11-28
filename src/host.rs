@@ -494,12 +494,21 @@ fn pump(host: &Shared, id: u64) {
 fn serve(host: Shared, pipe: Arc<Pipe>, conn: u64, api: PtyApi, wake: mpsc::Sender<u64>) {
     let (out, frames) = mpsc::channel::<Frame>();
     let writer = pipe.clone();
+    // True once the client is gone and its sessions were unparked: a handed over fd still
+    // queued must then never go out. Held across each fd send, so the tail waits it out.
+    #[cfg(unix)]
+    let gone = Arc::new(Mutex::new(false));
+    #[cfg(unix)]
+    let gone_w = gone.clone();
     std::thread::spawn(move || {
         for f in frames {
             let sent = match &f {
                 Frame::Bytes(b) => writer.write_all(b),
                 #[cfg(unix)]
-                Frame::WithFd(b, fd) => writer.write_all_with_fd(b, std::os::fd::AsFd::as_fd(fd)),
+                Frame::WithFd(b, fd) => {
+                    let g = gone_w.lock().unwrap();
+                    if *g { Err("the client is gone".to_string()) } else { writer.write_all_with_fd(b, std::os::fd::AsFd::as_fd(fd)) }
+                }
             };
             // Our copy of a handed over fd closes here: the app holds its own.
             drop(f);
@@ -559,6 +568,15 @@ fn serve(host: Shared, pipe: Arc<Pipe>, conn: u64, api: PtyApi, wake: mpsc::Send
             h.events.push((Instant::now(), crate::host_watch::Event::ClientGone { clean, live }));
             // No Termurion to tell.
             h.watch_prompts(None);
+            // No handed over fd may go out after the unpark below. The shutdown ends a send
+            // blocked on a client that no longer reads, so the lock comes at once. An fd sent
+            // before this may still sit unread in the socket: the app drops every fd once its
+            // host connection ends (Task 9).
+            #[cfg(unix)]
+            if h.sessions.values().any(|s| s.parked) {
+                pipe.shutdown();
+                *gone.lock().unwrap() = true;
+            }
             // The kernel closed the app's copy of every handed over pty: read them again.
             for s in h.sessions.values_mut() {
                 unpark(s);
@@ -1815,6 +1833,31 @@ pub(crate) mod tests {
         let fd = c.recv_fd();
         fd_write(&fd, b"live\n");
         fd_until(&fd, "live");
+        c.send(&Msg::KillAll);
+    }
+
+    /// Typing the host still holds for the pty when `Direct` comes reaches the pty before
+    /// anything the app writes to the fd.
+    #[cfg(unix)]
+    #[test]
+    fn typing_queued_before_direct_goes_first() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = Conn::open(&name);
+        c.hello();
+        // Raw, so cat gives back the bytes as they are; the sleep lets the tty's input queue fill
+        // and the host's writer wait with the rest.
+        let id = c.launch("/bin/sh -c 'stty raw -echo; echo READY; sleep 0.5; exec cat'");
+        let before = c.output_until(id, "READY\n");
+        let typed = vec![b'a'; 64 << 10];
+        c.send(&Msg::Write { id, bytes: typed.clone() });
+        let (mut all, _) = hand_over(&c, id, before.clone().into_bytes());
+        let fd = c.recv_fd();
+        fd_write(&fd, b"MARK");
+        all.extend(fd_until(&fd, "MARK").into_bytes());
+        let after = &all[before.len()..];
+        let mut want = typed;
+        want.extend_from_slice(b"MARK");
+        assert!(after == want.as_slice(), "the typing and the app's write crossed: {} bytes, MARK at {:?}", after.len(), after.windows(4).position(|w| w == b"MARK"));
         c.send(&Msg::KillAll);
     }
 

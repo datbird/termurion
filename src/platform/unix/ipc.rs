@@ -941,7 +941,7 @@ mod tests {
         let e = b.read_with_fds(&mut [0u8; 8], &mut fds).unwrap_err();
         assert!(e.contains("MSG_CTRUNC"), "{e}");
         // The ones that did fit are owned (they close with the queue), none leaks.
-        assert!(fds.len() <= 4, "{} fds", fds.len());
+        assert!((1..=4).contains(&fds.len()), "{} fds", fds.len());
     }
 
     #[test]
