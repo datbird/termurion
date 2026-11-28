@@ -659,12 +659,25 @@ fn a_steady_frame_reuses_the_list_storage() {
     let ptrs = |list: &crate::draw_list::DrawList, up: &crate::draw_list::Uploads| {
         (list.rows.batches.as_ptr(), list.rows.writes.as_ptr(), list.rows.bytes.as_ptr(), list.glyphs.instances.as_ptr(), list.picture.as_ptr(), up.buffers.as_ptr(), up.atlas.as_ptr())
     };
+    c.frame.quads.push(quad(2.0, [0.5, 0.5, 0.5, 1.0]));
     let (list, up) = r.prepare(&c.frame, size.0, size.1).unwrap();
     assert!(!list.rows.batches.is_empty() && !list.rows.writes.is_empty() && !list.glyphs.instances.is_empty() && !up.buffers.is_empty() && !up.atlas.is_empty());
+    r.recycle(list, up);
+    // Two more frames before the comparison: a list that grew past one and a half times its
+    // need shrinks back on the next frame (a move the allocator may or may not do in place), so
+    // only a frame after both is steady. Each changes the quad's color (same size) so the
+    // writes list is used again too.
+    for k in 0..2 {
+        c.frame.quads.last_mut().unwrap().color = [k as f32 * 0.25, 1.0, 1.0, 1.0];
+        let (list, up) = r.prepare(&c.frame, size.0, size.1).unwrap();
+        r.recycle(list, up);
+    }
+    c.frame.quads.last_mut().unwrap().color = [0.75, 1.0, 1.0, 1.0];
+    let (list, up) = r.prepare(&c.frame, size.0, size.1).unwrap();
+    assert!(!up.buffers.is_empty());
     let first = ptrs(&list, &up);
     r.recycle(list, up);
-    // A changed quad list so the writes list is used again too.
-    c.frame.quads.push(quad(2.0, [1.0, 1.0, 1.0, 1.0]));
+    c.frame.quads.last_mut().unwrap().color = [1.0, 1.0, 1.0, 1.0];
     let (list, up) = r.prepare(&c.frame, size.0, size.1).unwrap();
     assert!(!up.buffers.is_empty());
     assert_eq!(ptrs(&list, &up), first, "a steady frame made new lists");
