@@ -874,6 +874,14 @@ pub(crate) mod tests {
     /// would change it (a new connection, an attach).
     pub(crate) static HOSTS: Mutex<Vec<(String, std::sync::Weak<Mutex<Host>>)>> = Mutex::new(Vec::new());
 
+    /// Runs `f` with the host on `name` locked, so nothing it is sent is handled meanwhile.
+    #[cfg(unix)]
+    pub(crate) fn with_host_held<T>(name: &str, f: impl FnOnce() -> T) -> T {
+        let host = HOSTS.lock().unwrap().iter().find(|(n, _)| n == name).and_then(|(_, h)| h.upgrade()).expect("the host runs");
+        let _held = host.lock().unwrap();
+        f()
+    }
+
     /// The end of session `id`'s ring in the host on `name`.
     fn ring_end(name: &str, id: u64) -> u64 {
         let host = HOSTS.lock().unwrap().iter().find(|(n, _)| n == name).and_then(|(_, h)| h.upgrade()).expect("the host runs");

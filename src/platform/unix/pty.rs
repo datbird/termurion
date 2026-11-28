@@ -403,11 +403,21 @@ fn open_pair(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd), String> {
 /// Writes input on its own thread. The thread owns the descriptor and closes it when the sender
 /// is dropped or a write fails.
 fn start_writer(fd: OwnedFd, pending: Arc<AtomicUsize>, notify: Notify) -> (mpsc::Sender<Vec<u8>>, Arc<Mutex<Option<String>>>) {
+    let (tx, error, _) = start_writer_until(fd, pending, notify, Arc::new(AtomicBool::new(false)));
+    (tx, error)
+}
+
+/// `start_writer` that gives up once `stop` is set (between chunks, or while it waits for room),
+/// so its copy of the descriptor closes even when the child never reads.
+fn start_writer_until(fd: OwnedFd, pending: Arc<AtomicUsize>, notify: Notify, stop: Arc<AtomicBool>) -> (mpsc::Sender<Vec<u8>>, Arc<Mutex<Option<String>>>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
     let error = Arc::new(Mutex::new(None));
     let seen = error.clone();
-    std::thread::spawn(move || {
+    let writer = std::thread::spawn(move || {
         'chunks: for chunk in rx {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let mut done = 0;
             while done < chunk.len() {
                 let rest = &chunk[done..];
@@ -418,6 +428,9 @@ fn start_writer(fd: OwnedFd, pending: Arc<AtomicUsize>, notify: Notify) -> (mpsc
                         // The reader made the shared file non-blocking: wait for room. The
                         // timeout only bounds a missed wake.
                         std::io::ErrorKind::WouldBlock => {
+                            if stop.load(Ordering::Acquire) {
+                                break 'chunks;
+                            }
                             let mut w = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 }];
                             // A failed poll or a hung up tty would turn this into a spin.
                             if !poll(&mut w, 100) {
@@ -445,7 +458,7 @@ fn start_writer(fd: OwnedFd, pending: Arc<AtomicUsize>, notify: Notify) -> (mpsc
             }
         }
     });
-    (tx, error)
+    (tx, error, writer)
 }
 
 /// Polls `fds` for at most `ms` (-1 forever), retrying an interrupted call.
@@ -1055,6 +1068,10 @@ impl Pty {
 /// exit here: EOF or EIO only ends the reader (`output_settled`), and the host says the code.
 pub struct Direct {
     writer: Option<mpsc::Sender<Vec<u8>>>,
+    /// Ends the writer thread even with typing stuck in a full tty, so no copy of the pty
+    /// outlives the `Direct` and no old key lands after a hand back.
+    writer_stop: Arc<AtomicBool>,
+    writer_thread: Option<JoinHandle<()>>,
     write_error: Arc<Mutex<Option<String>>>,
     pending: Arc<AtomicUsize>,
     paused: Arc<AtomicBool>,
@@ -1071,9 +1088,10 @@ pub struct Direct {
 /// already queued to reach the pty.
 const STOP_WAIT: Duration = Duration::from_secs(1);
 
-/// Starts reading `fd`, a handed over master. It must be non-blocking (the host's is, and the
-/// flag is on the shared open file); it is set again here in case.
-pub fn read_direct(fd: OwnedFd, notify: Notify) -> Result<Direct, String> {
+/// Starts reading `fd`, a handed over master, paused from the start when `paused` (Undo Close
+/// came first). It must be non-blocking (the host's is, and the flag is on the shared open
+/// file); it is set again here in case.
+pub fn read_direct(fd: OwnedFd, notify: Notify, paused: bool) -> Result<Direct, String> {
     set_nonblocking(fd.as_raw_fd())?;
     let (wake_r, wake) = {
         let _gate = spawn_gate();
@@ -1081,15 +1099,16 @@ pub fn read_direct(fd: OwnedFd, notify: Notify) -> Result<Direct, String> {
     };
     let input = clone_fd(&fd)?;
     let fd = Arc::new(fd);
-    let paused = Arc::new(AtomicBool::new(false));
+    let paused = Arc::new(AtomicBool::new(paused));
     let budget = Budget::new();
     let settled = Arc::new(AtomicU8::new(BUSY));
     let park = Arc::new(Park::default());
     let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: Arc::new(EdgeWake::default()), exit: Exit::new(), settled: settled.clone(), park: park.clone() };
     let (output, reader) = start_reader(fd.clone(), wake_r, notify.clone(), shared);
     let pending = Arc::new(AtomicUsize::new(0));
-    let (writer, write_error) = start_writer(input, pending.clone(), notify);
-    Ok(Direct { writer: Some(writer), write_error, pending, paused, output, budget, wake, settled, out: fd, park, reader: Some(reader) })
+    let writer_stop = Arc::new(AtomicBool::new(false));
+    let (writer, write_error, writer_thread) = start_writer_until(input, pending.clone(), notify, writer_stop.clone());
+    Ok(Direct { writer: Some(writer), writer_stop, writer_thread: Some(writer_thread), write_error, pending, paused, output, budget, wake, settled, out: fd, park, reader: Some(reader) })
 }
 
 impl Direct {
@@ -1174,7 +1193,21 @@ impl Direct {
         while self.pending() > 0 && self.write_error.lock().unwrap().is_none() && Instant::now() < end {
             std::thread::sleep(Duration::from_millis(1));
         }
+        if self.pending() > 0 {
+            crate::rlog!("pty: {} bytes of typing never reached a handed over pty; dropped", self.pending());
+        }
+        self.end_writer();
         self.output.try_iter().inspect(|c| self.budget.take(c.len())).collect()
+    }
+
+    /// Ends the writer and waits for it (its poll wakes at least every 100 ms), so its copy of
+    /// the fd is closed.
+    fn end_writer(&mut self) {
+        self.writer_stop.store(true, Ordering::Release);
+        self.writer.take();
+        if let Some(w) = self.writer_thread.take() {
+            let _ = w.join();
+        }
     }
 
     /// Stops the reader (parked or not) and waits for it, so its copy of the fd is closed.
@@ -1192,7 +1225,7 @@ impl Drop for Direct {
     /// Closes the app's copies of the fd: the reader's (joined), the writer's (its thread ends
     /// once its queue is done) and this one.
     fn drop(&mut self) {
-        self.writer.take();
+        self.end_writer();
         self.end_reader();
     }
 }

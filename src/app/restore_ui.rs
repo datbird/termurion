@@ -61,6 +61,10 @@ impl App {
     /// Quit: every pane that reads its pty itself parses what it read and gives the pty back to
     /// the host first, so the saved screen and offset hold all of it and the host reads on.
     pub(super) fn hand_back_direct_reads(&mut self) {
+        // First: a handover still in flight is refused, its typing goes through the host.
+        if let Some(h) = &self.host {
+            h.end_handovers();
+        }
         for p in self.panes.values_mut() {
             p.hand_back_direct_read();
         }

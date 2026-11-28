@@ -791,8 +791,9 @@ impl Pane {
             Some(Io::Hosted(p)) if p.is_direct() => p.stop_direct(),
             _ => return false,
         }
-        // A bound only for a pane that cannot keep up; the leftovers are at most one budget.
-        self.pump_until(Instant::now() + Duration::from_secs(2));
+        // Nothing more arrives once stopped (the relayed queue and the leftovers are all there
+        // is, at most a budget past the handover), so this parses all of it, however slow.
+        while self.pump_until(Instant::now() + Duration::from_secs(1)).more {}
         if let Some(Io::Hosted(p)) = &self.pty {
             p.released();
         }

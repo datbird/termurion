@@ -940,8 +940,12 @@ mod tests {
         let mut fds = VecDeque::new();
         let e = b.read_with_fds(&mut [0u8; 8], &mut fds).unwrap_err();
         assert!(e.contains("MSG_CTRUNC"), "{e}");
-        // The ones that did fit are owned (they close with the queue), none leaks.
-        assert!((1..=4).contains(&fds.len()), "{} fds", fds.len());
+        // The ones that did fit are owned (they close with the queue), none leaks. How many fit
+        // depends on the control buffer's rounding: macOS fits a fifth.
+        assert!((1..=5).contains(&fds.len()), "{} fds", fds.len());
+        for fd in &fds {
+            assert!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } >= 0, "a received fd is not open");
+        }
     }
 
     #[test]

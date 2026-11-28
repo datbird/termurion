@@ -10,4 +10,4 @@ Settings > Advanced > Session > "Read session output in Termurion, not through t
 
 While a window shows a session, Termurion reads the program's output itself. A flood of output is faster and uses less CPU. Sessions still survive crashes, force quits, and upgrades, but after a crash the session shows only the output from before Termurion took over, then the live session. Turn this off to keep a full replay after a crash. The change applies to sessions as they attach.
 
-With it on, output written while Termurion was crashed may be missing after it comes back. A normal Quit loses nothing: Termurion hands each session back to termurion-host before it leaves.
+With it on, output written while Termurion was crashed may be missing after it comes back. A Quit is not a crash: before Termurion saves its windows, it shows all the output it read itself, however long that takes, and then hands each session back to termurion-host. Keys typed while a session was being handed over go through termurion-host. So the next launch shows the same output as with this setting off.

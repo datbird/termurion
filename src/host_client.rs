@@ -279,6 +279,13 @@ fn handover(inner: &Inner, id: u64, offset: u64, fd: Option<std::os::fd::OwnedFd
     let mut s = slot.lock().unwrap();
     let held = match std::mem::take(&mut s.source) {
         Source::Asked(held) => held,
+        // A quit gave up waiting (`end_handovers`): the session stays on the relay.
+        Source::Relay if inner.closing.load(Ordering::Acquire) => {
+            drop(fd);
+            crate::rlog!("session {}: a pty came after Termurion began to leave; let go", id);
+            released();
+            return;
+        }
         other => {
             s.source = other;
             drop(fd);
@@ -292,13 +299,10 @@ fn handover(inner: &Inner, id: u64, offset: u64, fd: Option<std::os::fd::OwnedFd
         None => Err("no fd came with it".to_string()),
         // Every relayed byte before it must be here, or bytes would be lost or doubled.
         Some(_) if s.end != offset => Err(format!("the output here ends at {}, the host's at {offset}", s.end)),
-        Some(fd) => crate::platform::pty::read_direct(fd, s.notify.clone().unwrap_or_else(|| Arc::new(|| {}))),
+        Some(fd) => crate::platform::pty::read_direct(fd, s.notify.clone().unwrap_or_else(|| Arc::new(|| {})), s.paused),
     };
     match why {
         Ok(d) => {
-            if s.paused {
-                d.pause_after_reads();
-            }
             for bytes in held {
                 if let Err(e) = d.write(&bytes) {
                     crate::rlog!("session {}: typing lost at the handover: {}", id, crate::dlog::name(&e));
@@ -617,6 +621,22 @@ impl Client {
         self.inner.direct_allowed()
     }
 
+    /// A quit begins: no pty is handed over from now on. Typing held for a handover in flight
+    /// goes to the host now, in order after its `Direct`, and that session stays on the relay
+    /// (a late Handover is let go), so nothing it reads is lost with Termurion.
+    pub fn end_handovers(&self) {
+        self.inner.closing.store(true, Ordering::Release);
+        let slots: Vec<(u64, Slot)> = self.inner.sessions.lock().unwrap().iter().map(|(id, s)| (*id, s.clone())).collect();
+        for (id, slot) in slots {
+            let mut s = slot.lock().unwrap();
+            if matches!(s.source, Source::Asked(_))
+                && let Source::Asked(held) = std::mem::take(&mut s.source)
+            {
+                self.inner.send_held(id, held);
+            }
+        }
+    }
+
     /// Leaves the host: the sessions keep running there. Waits (briefly) for queued frames.
     pub fn close(&self) {
         self.inner.closing.store(true, Ordering::Release);
@@ -703,9 +723,10 @@ impl HostedPty {
     pub fn stop_direct(&self) {
         #[cfg(unix)]
         {
+            // Stopped at once: from here on nothing reads the pty, and Released is owed.
             let d = {
                 let mut s = self.slot.lock().unwrap();
-                match std::mem::take(&mut s.source) {
+                match std::mem::replace(&mut s.source, Source::Stopped) {
                     Source::Reading(d) => d,
                     other => {
                         s.source = other;
@@ -714,9 +735,7 @@ impl HostedPty {
                 }
             };
             let left = d.stop();
-            let mut s = self.slot.lock().unwrap();
-            s.queue.extend(left.into_iter().map(|c| (c, 0)));
-            s.source = Source::Stopped;
+            self.slot.lock().unwrap().queue.extend(left.into_iter().map(|c| (c, 0)));
         }
     }
 
@@ -1617,6 +1636,7 @@ mod tests {
         wait_direct(&p);
         let fd = p.direct_fd_for_test().expect("a handed over fd");
         let held = file_id(fd).expect("the fd is open");
+        let with_app = copies(held);
         c.inner.pipe.shutdown();
         let end = Instant::now() + Duration::from_secs(5);
         while p.exit_code().is_none() {
@@ -1626,7 +1646,203 @@ mod tests {
         assert_eq!(p.exit_code(), Some(u32::MAX));
         assert!(!p.is_direct());
         assert_ne!(file_id(fd), Some(held), "the app still holds the pty");
+        app_copies_close(held, with_app);
         // The host goes too: nothing of Termurion's keeps the shell's pty open.
+        std::thread::sleep(Duration::from_millis(300));
+        let raw = Conn::open(&name);
+        raw.hello();
+        raw.send(&Msg::KillAll);
+        shell_gone(p.pid());
+    }
+
+    /// A pipe's write end, an fd to queue.
+    #[cfg(unix)]
+    fn some_fd() -> std::os::fd::OwnedFd {
+        use std::os::fd::FromRawFd;
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        unsafe {
+            drop(std::os::fd::OwnedFd::from_raw_fd(fds[0]));
+            std::os::fd::OwnedFd::from_raw_fd(fds[1])
+        }
+    }
+
+    /// A Handover's first byte came in a read that ends inside its frame: the rest of the frame
+    /// comes in the next read, and the fd is still its.
+    #[cfg(unix)]
+    #[test]
+    fn a_handover_split_across_reads_keeps_its_fd() {
+        let mut f = Fds::default();
+        // The tail of an earlier frame (bytes 0..10), then the Handover's first 3 bytes.
+        f.got.push_back(some_fd());
+        f.arrived(13);
+        f.arrived(20);
+        f.passed(10);
+        assert!(f.take(10).is_some(), "the fd of the read holding byte 10");
+        f.passed(33);
+        assert!(f.queue.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn two_handovers_in_one_read_take_one_fd_each() {
+        let mut f = Fds::default();
+        f.got.push_back(some_fd());
+        f.got.push_back(some_fd());
+        f.arrived(40);
+        let first = f.take(0).expect("the first Handover's");
+        f.passed(20);
+        let second = f.take(20).expect("the second Handover's");
+        assert_ne!(std::os::fd::AsRawFd::as_raw_fd(&first), std::os::fd::AsRawFd::as_raw_fd(&second));
+        f.passed(40);
+        assert!(f.queue.is_empty());
+    }
+
+    /// An fd that came with a frame that is no Handover closes once that frame is handled; a
+    /// later Handover without one of its own gets none.
+    #[cfg(unix)]
+    #[test]
+    fn a_stray_fd_is_closed() {
+        let mut f = Fds::default();
+        let fd = some_fd();
+        let raw = std::os::fd::AsRawFd::as_raw_fd(&fd);
+        let held = file_id(raw).unwrap();
+        f.got.push_back(fd);
+        f.arrived(10);
+        f.passed(10);
+        assert!(f.queue.is_empty());
+        assert_ne!(file_id(raw), Some(held), "the stray fd closed");
+        f.arrived(20);
+        assert!(f.take(10).is_none());
+    }
+
+    /// How many fds of this process name the file `id` (the test host's own copies too: it
+    /// runs in this process).
+    #[cfg(unix)]
+    fn copies(id: (u64, u64)) -> usize {
+        (0..4096).filter(|&fd| file_id(fd) == Some(id)).count()
+    }
+
+    /// Waits up to 5 s for Termurion's two copies of a handed over pty (the reader's and the
+    /// writer's) to close, leaving the host's.
+    #[cfg(unix)]
+    fn app_copies_close(id: (u64, u64), with_app: usize) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while copies(id) > with_app - 2 {
+            assert!(Instant::now() < end, "{} copies of the pty open, {} of them the host's", copies(id), with_app - 2);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Takes everything until `done` says the text is complete (60 s failure exit).
+    #[cfg(unix)]
+    fn take_until(p: &HostedPty, all: &mut Vec<u8>, done: impl Fn(&str) -> bool) {
+        let end = Instant::now() + Duration::from_secs(60);
+        while !done(&String::from_utf8_lossy(all)) {
+            assert!(Instant::now() < end, "never complete: {} bytes", all.len());
+            match p.try_read() {
+                Read::Data(d) => all.extend_from_slice(&d),
+                _ => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    }
+
+    /// A quit between Direct and Handover: the held keys go through the host once, in order,
+    /// the late Handover is refused, and what Termurion took plus the host's ring is every
+    /// byte, so the next launch misses nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_quit_mid_handover_keeps_every_key_and_byte() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        let p = c.launch("/bin/sh -c 'stty -echo; echo ready; (i=0; while :; do i=$((i+1)); echo n$i; done) & exec cat'", None, &[], 80, 24, quiet()).unwrap();
+        let (id, pid) = (p.id(), p.pid());
+        let mut all = Vec::new();
+        take_until(&p, &mut all, |t| t.contains("ready"));
+        let typed: Vec<String> = (0..10).map(|i| format!("k{i}")).collect();
+        c.set_direct(true);
+        crate::host::tests::with_host_held(&name, || {
+            p.ask_direct();
+            for k in &typed {
+                p.write(format!("{k}\n").as_bytes()).unwrap();
+            }
+            assert!(matches!(&p.slot.lock().unwrap().source, Source::Asked(h) if h.len() == typed.len()), "the keys wait for the handover");
+            // The quit's first step.
+            c.end_handovers();
+        });
+        // The host reads again once the late Handover is let go: relayed output flows.
+        let flowing = all.len();
+        take_into(&p, &mut all, 64 * 1024);
+        assert!(!p.is_direct());
+        assert!(all.len() > flowing);
+        // The rest of the quit: the state keeps the offset, the session stays in the host.
+        p.stop_direct();
+        p.released();
+        let at = p.offset();
+        let mut p = p;
+        p.detach();
+        drop(p);
+        c.close();
+        let c = reconnect(&name);
+        let (p, from, dropped) = c.attach(id, pid, at, quiet()).unwrap();
+        assert_eq!((from, dropped), (at, false));
+        take_until(&p, &mut all, |t| t.contains("k9\r\n"));
+        take_into(&p, &mut all, 16 * 1024);
+        c.kill_all();
+        let text = String::from_utf8(all).unwrap();
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        let lines = &lines[..lines.len() - 1];
+        let keys: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with('k')).collect();
+        assert_eq!(keys, typed, "every key once, in order");
+        let numbers: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with('n')).collect();
+        for (i, l) in numbers.iter().enumerate() {
+            assert_eq!(*l, format!("n{}", i + 1), "line {}", i + 1);
+        }
+    }
+
+    /// A pane paused (Undo Close) before its handover reads nothing after it.
+    #[cfg(unix)]
+    #[test]
+    fn a_pane_paused_before_the_handover_reads_nothing() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        let p = c.launch(flood(), None, &[], 80, 24, quiet()).unwrap();
+        let mut all = Vec::new();
+        take_into(&p, &mut all, 64 * 1024);
+        p.set_paused(true);
+        c.set_direct(true);
+        p.ask_direct();
+        wait_direct(&p);
+        drain_into(&p, &mut all);
+        let before = all.len();
+        std::thread::sleep(Duration::from_millis(500));
+        drain_into(&p, &mut all);
+        assert_eq!(all.len(), before, "a paused pane read after its handover");
+        p.set_paused(false);
+        take_into(&p, &mut all, 64 * 1024);
+        c.kill_all();
+    }
+
+    /// Typing stuck in a full tty (a big paste into a program that never reads) cannot keep
+    /// the pty open: once the host connection is lost Termurion holds no copy of it, so the
+    /// shell ends with its host.
+    #[cfg(unix)]
+    #[test]
+    fn a_stuck_paste_never_keeps_a_lost_session_alive() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        c.set_direct(true);
+        // Raw, so the tty's input queue fills and holds (a canonical one drops the excess).
+        let p = c.launch("/bin/sh -c 'stty raw -echo; echo ready; sleep 60'", None, &[], 80, 24, quiet()).unwrap();
+        wait_direct(&p);
+        read_until(&p, "ready");
+        let held = file_id(p.direct_fd_for_test().unwrap()).unwrap();
+        p.write(&vec![b'x'; 1 << 20]).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(p.pending() > 0, "the paste is stuck in the tty");
+        let with_app = copies(held);
+        c.inner.pipe.shutdown();
+        app_copies_close(held, with_app);
         std::thread::sleep(Duration::from_millis(300));
         let raw = Conn::open(&name);
         raw.hello();
