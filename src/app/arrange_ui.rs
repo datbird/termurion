@@ -824,6 +824,7 @@ impl App {
                 self.focus_order.remove(&id);
                 self.bars.remove(&id);
                 self.forget_scrollbar(id);
+                self.give_back_pane(id);
                 if let Some(p) = self.panes.remove(&id) {
                     if let Some(pid) = p.shell_pid().or(p.exit_pid()) {
                         self.jobs.forget(pid);

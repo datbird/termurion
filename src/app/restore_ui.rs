@@ -61,6 +61,8 @@ impl App {
     /// Quit: every pane that reads its pty itself parses what it read and gives the pty back to
     /// the host first, so the saved screen and offset hold all of it and the host reads on.
     pub(super) fn hand_back_direct_reads(&mut self) {
+        // The parse thread lets go first: the last reads are the main thread's.
+        self.give_back_all();
         // First: a handover still in flight is refused, its typing goes through the host.
         if let Some(h) = &self.host {
             h.end_handovers();
@@ -88,6 +90,7 @@ impl App {
         } else {
             host.kill_all();
         }
+        self.give_back_all();
         self.panes.clear();
         self.focus_order.clear();
         host.close();
@@ -271,7 +274,7 @@ impl App {
         let id = self.next_id;
         let (cols, rows) = self.grid_size_in(rect, cell, self.pane_room_for(id, &p));
         host.set_direct(self.globals.bool("ReadSessionOutputInApp"));
-        let (pty, _from, dropped) = host.attach(host_id, pid, since, self.pty_notify.clone())?;
+        let (pty, _from, dropped) = host.attach(host_id, pid, since, self.pane_notify(id))?;
         self.next_id += 1;
         let mut pane = Pane::attached(id, pty, cols, rows);
         if let Some(c) = &cookie {

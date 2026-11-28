@@ -138,6 +138,9 @@ impl App {
         // screen, never a Filter or Zoom view or a replay frame (B9).
         p.own_mut().program_ended();
         let ssh = p.conductor.is_some() || p.was_ssh_session();
+        if ssh {
+            self.give_back_pane(id);
+        }
         if ssh
             && let Some(mut p) = self.panes.remove(&id) {
                 self.ssh_pane_dropped(&p);

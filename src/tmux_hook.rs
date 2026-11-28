@@ -42,6 +42,24 @@ impl Hook {
         self.control
     }
 
+    /// Not in control mode, not sealed, holding nothing: output only passes through.
+    pub fn idle(&self) -> bool {
+        !self.control && !self.sealed && self.held.is_empty()
+    }
+
+    /// How much of `data`, from its start, this hook would pass to the screen as it is: up to
+    /// the start sequence or the tail that may begin it. 0 in control mode, sealed, or holding.
+    pub fn plain_until(&self, data: &[u8]) -> usize {
+        if !self.idle() {
+            return 0;
+        }
+        if let Some(k) = memchr::memmem::find(data, START) {
+            return k;
+        }
+        let keep = (1..START.len()).rev().find(|n| *n <= data.len() && data.ends_with(&START[..*n])).unwrap_or(0);
+        data.len() - keep
+    }
+
     /// Leaves control mode without an `%exit` (iTerm2's forceUnhookDCS): what follows is
     /// output again.
     pub fn unhook(&mut self) {

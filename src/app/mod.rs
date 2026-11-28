@@ -68,7 +68,8 @@ mod fx_ui;
 mod fx_wake;
 mod scene_cache;
 mod frame_settings;
-mod parse_meanwhile;
+pub(crate) mod parse_thread;
+use parse_thread::ParseThread;
 mod gpu_capture;
 mod paste_ui;
 mod edit_session_ui;
@@ -275,6 +276,8 @@ mod session_params_app;
 pub enum UserEvent {
     /// A pane has output, or its shell exited.
     Wake,
+    /// The parse thread parsed a batch (`parse_thread`).
+    Parsed,
     /// A dialog's own close button (Linux, `dialog_frame`): handled as the window manager's close.
     CloseWindow(winit::window::WindowId),
     /// A hidden dialog's measuring frame (`dialog_frame::request_first_frame`): run as its redraw.
@@ -516,36 +519,98 @@ impl App {
         let deadline = at + crate::pane::PARSE_SLICE;
         self.sync_output_policy();
         self.sync_host_policy();
+        self.sync_parse_thread();
         let prep = self.pump_prep();
         let (order, start) = self.pump_order();
-        let mut parsed = parse_meanwhile::Parsed::new(start, at);
+        let mut parsed = parse_thread::Parsed::new(start, at);
+        // What the parse thread parsed meanwhile comes first: it was read first.
+        if let Some(t) = &self.parse_thread {
+            parse_thread::thread_turn(t, &mut self.panes, &mut parsed);
+        }
         for (k, id) in order.iter().enumerate() {
+            if self.parse_thread.as_ref().is_some_and(|t| t.has(*id)) {
+                continue;
+            }
             let Some(p) = self.panes.get_mut(id) else { continue };
-            parse_meanwhile::prep_for_pump(p, &prep);
+            parse_thread::prep_for_pump(p, &prep);
             // Parsing goes on while the window is hidden; only the redraws are held back there.
             parsed.note(k, *id, p.pump_until(deadline));
         }
         self.pump_tail(parsed, event_loop);
     }
 
-    /// What follows a turn of parsing, on the main thread: the rotation, the tmux and SSH
-    /// pumps, then everything new output sets off.
-    fn pump_tail(&mut self, parsed: parse_meanwhile::Parsed, event_loop: &ActiveEventLoop) {
-        let now = parsed.at;
-        let was_owed = std::mem::replace(&mut self.parse_owed, parsed.owed);
-        // Which panes still owe output. A worker's turn reports only its own panes; the others
-        // keep what the last slice said.
-        for (id, r) in &parsed.results {
-            self.owed_panes.retain(|o| o != id);
-            if r.more {
-                self.owed_panes.push(*id);
+    /// The parse thread's batch alone, followed up as a turn's (`pump_tail`): before a frame,
+    /// so the requests act before the frame shows their output. The main thread's own slices,
+    /// their rotation and what they owe are left as they are.
+    fn thread_tail(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(t) = &self.parse_thread else { return };
+        let mut parsed = parse_thread::Parsed::new(self.pump_from, Instant::now());
+        parse_thread::thread_turn(t, &mut self.panes, &mut parsed);
+        if parsed.results.is_empty() {
+            return;
+        }
+        parsed.owed = self.parse_owed;
+        let from = self.pump_from;
+        self.pump_tail(parsed, event_loop);
+        self.pump_from = from;
+    }
+
+    /// The parse thread runs while Parse While Drawing is on (the switch is read each turn);
+    /// off, every pane comes back and the main thread parses in slices, as 1.1.10 did.
+    fn sync_parse_thread(&mut self) {
+        let on = self.fs().parse_while_drawing;
+        if on && self.parse_thread.is_none() {
+            let proxy = self.proxy.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let t = ParseThread::start(proxy);
+            self.parse_waker.set(Some(&t));
+            self.parse_thread = Some(t);
+        } else if !on && self.parse_thread.is_some() {
+            self.give_back_all();
+            self.parse_waker.set(None);
+            self.parse_thread = None;
+        }
+    }
+
+    /// The parse thread lets go of every pane, and each reads its own pty again (a quit, a
+    /// switch turned off, a teardown of all the panes). It parses what is left at once.
+    pub(super) fn give_back_all(&mut self) {
+        let Some(t) = &self.parse_thread else { return };
+        for (id, _) in t.adopted() {
+            t.give_back(id);
+            if let Some(p) = self.panes.get_mut(&id) {
+                p.take_source_back();
+                self.parse_owed = true;
             }
         }
-        if !self.parse_owed {
-            self.owed_panes.clear();
+    }
+
+    /// The parse thread lets go of one pane before it closes or is replaced: no parse lands in
+    /// a pane that is gone, and the close waits at most for the chunk being parsed.
+    pub(super) fn give_back_pane(&mut self, id: PaneId) {
+        if let Some(t) = &self.parse_thread
+            && t.give_back(id)
+            && let Some(p) = self.panes.get_mut(&id)
+        {
+            p.take_source_back();
+            self.parse_owed = true;
         }
-        let panes = &self.panes;
-        self.owed_panes.retain(|id| panes.contains_key(id));
+    }
+
+    /// A pane's pty notify: the parse thread's while it has the pane, else the main loop's.
+    pub(super) fn pane_notify(&self, id: PaneId) -> Notify {
+        let (waker, main) = (self.parse_waker.clone(), self.pty_notify.clone());
+        Arc::new(move || {
+            if !waker.wake(id) {
+                main();
+            }
+        })
+    }
+
+    /// What follows a turn of parsing, on the main thread: the rotation, the tmux and SSH
+    /// pumps, then everything new output sets off.
+    fn pump_tail(&mut self, parsed: parse_thread::Parsed, event_loop: &ActiveEventLoop) {
+        let now = parsed.at;
+        let was_owed = std::mem::replace(&mut self.parse_owed, parsed.owed);
         let mut outputs: Vec<PaneId> = parsed.results.iter().filter(|(_, r)| r.changed).map(|(id, _)| *id).collect();
         let mut changed = !outputs.is_empty();
         // The pane that used the slice up goes last next turn, so each one gets to go first.
@@ -585,6 +650,16 @@ impl App {
             }
             self.after_output(&outputs, now);
         }
+        // The requests have acted: the parse thread takes the panes it may parse, gives back
+        // the ones it may not, and goes on with the ones it stopped for this tail.
+        if let Some(t) = &self.parse_thread {
+            let prep = self.pump_prep();
+            if self.thread_prep != Some(prep) {
+                t.set_prep(prep);
+                self.thread_prep = Some(prep);
+            }
+            self.parse_owed |= parse_thread::reconcile(t, &mut self.panes, &prep);
+        }
         if self.pty_wake.turn_ended(was_owed, self.parse_owed) {
             // Caught up: pty notifies count again, and one more read finds what came while
             // they did not. It is not a turn of its own for the rotation.
@@ -595,9 +670,9 @@ impl App {
     }
 
     /// The settings `prep_for_pump` gives each pane.
-    fn pump_prep(&self) -> parse_meanwhile::PumpPrep {
+    fn pump_prep(&self) -> parse_thread::PumpPrep {
         let fs = self.fs();
-        parse_meanwhile::PumpPrep { auto_composer: fs.auto_composer, smart_logging: fs.smart_logging, always_line_marks: fs.always_line_marks }
+        parse_thread::PumpPrep { auto_composer: fs.auto_composer, smart_logging: fs.smart_logging, always_line_marks: fs.always_line_marks }
     }
 
     /// Every pane, in the rotation that starts at `pump_from`, and where it starts.
@@ -610,10 +685,10 @@ impl App {
     }
 }
 
-/// A parse worker's result. Its panic ends Termurion as a main-thread one does: the panic hook
+/// A parse thread's result. Its panic ends Termurion as a main-thread one does: the panic hook
 /// tears down only on the main thread, and `resume_unwind` skips the hook, so the teardown runs
 /// here first (twice is safe; on this path it runs once).
-fn rejoin<T>(r: std::thread::Result<T>) -> T {
+pub(super) fn rejoin<T>(r: std::thread::Result<T>) -> T {
     r.unwrap_or_else(|e| {
         teardown_process();
         std::panic::resume_unwind(e)
@@ -711,11 +786,12 @@ pub struct App {
     pump_from: usize,
     /// A slice ran out of time with output unread: the loop parses again after drawing.
     parse_owed: bool,
-    /// The panes whose last parse left output unread (`pump_tail`).
-    owed_panes: Vec<PaneId>,
-    /// The frame being drawn may lend the panes to a parse worker (`render_frame`): only the
-    /// RedrawRequested arm, which runs `pump_tail` after it, sets it.
-    parse_in_frame: bool,
+    /// Parse While Drawing's thread, while the switch is on (`sync_parse_thread`).
+    parse_thread: Option<ParseThread>,
+    /// What the pane notifies call: the parse thread for the panes it has.
+    parse_waker: parse_thread::Waker,
+    /// The settings the parse thread's panes last took (`pump_tail`).
+    thread_prep: Option<parse_thread::PumpPrep>,
     /// How many times `about_to_wait` ran. A window that painted at the count it shows now is in
     /// Windows' title-bar drag, whose modal loop has no `about_to_wait`.
     waits: u64,
@@ -2619,8 +2695,9 @@ pub fn run() {
         pty_notify,
         pump_from: 0,
         parse_owed: false,
-        parse_in_frame: false,
-        owed_panes: Vec::new(),
+        parse_thread: None,
+        parse_waker: Default::default(),
+        thread_prep: None,
         // Above a new window's `painted_at`: its first paint only draws.
         waits: 1,
         jobs,
@@ -4503,6 +4580,7 @@ impl App {
             if let Some(pid) = self.panes.get(&id).and_then(|p| p.shell_pid()) {
                 self.jobs.forget(pid);
             }
+            self.give_back_pane(id);
             if let Some(mut old) = self.panes.remove(&id) {
                 self.ssh_pane_dropped(&old);
                 self.forget_cookie(&old);
@@ -4533,6 +4611,7 @@ impl App {
                 return;
             }
         };
+        self.give_back_pane(id);
         let Some(mut old) = self.panes.remove(&id) else { return };
         // The old log stops and is written out before the new shell's opens the same file (a
         // restart appends to it): two writers on one file would interleave.
@@ -4885,16 +4964,16 @@ impl App {
             h.set_direct(self.globals.bool("ReadSessionOutputInApp"));
         }
         let started = match &self.host {
-            Some(h) => match Pane::start_hosted_transport(id, h, transport, launch, Some(&cwd), &env, cols, rows, self.pty_notify.clone()) {
+            Some(h) => match Pane::start_hosted_transport(id, h, transport, launch, Some(&cwd), &env, cols, rows, self.pane_notify(id)) {
                 // A host below protocol 4 cannot run this transport: the session runs inside
                 // Termurion instead.
                 Err(e) if e == crate::host_client::HOST_TOO_OLD => {
                     self.banners.set("host", "The session host is too old for this SSH session, so it runs inside Termurion.");
-                    Pane::start_transport(id, &self.api, transport, launch, Some(&cwd), &env, cols, rows, self.pty_notify.clone())
+                    Pane::start_transport(id, &self.api, transport, launch, Some(&cwd), &env, cols, rows, self.pane_notify(id))
                 }
                 other => other,
             },
-            None => Pane::start_transport(id, &self.api, transport, launch, Some(&cwd), &env, cols, rows, self.pty_notify.clone()),
+            None => Pane::start_transport(id, &self.api, transport, launch, Some(&cwd), &env, cols, rows, self.pane_notify(id)),
         };
         match started {
             Ok(mut pane) => {
@@ -5751,6 +5830,7 @@ impl App {
         self.aps.remove(&id);
         self.focus_order.remove(&id);
         self.forget_scrollbar(id);
+        self.give_back_pane(id);
         if let Some(mut p) = self.panes.remove(&id) {
             // Nothing is logged after the person closed the pane (`PS:4728`); a pane kept for Undo
             // Close below logs nothing either while it is paused, and keeps its log (P15).
@@ -7581,16 +7661,15 @@ impl App {
         frame
     }
 
-    /// Draws the current window. Output parsed meanwhile comes back for `pump_tail`; only
-    /// `render_parsing` lets a frame parse.
-    fn render(&mut self) -> Option<parse_meanwhile::Parsed> {
+    /// Draws the current window.
+    fn render(&mut self) {
         // Before the timed phases (13w S12): each browser view is placed for this frame, so the
         // COM calls a changed placement makes are not counted as drawing.
         self.place_browser_views();
         // Nothing is measured while LogDrawingPerformance is off.
         let timing = self.globals.bool("LogDrawingPerformance");
         let started = timing.then(Instant::now);
-        let parsed = self.render_frame(timing);
+        self.render_frame(timing);
         if let Some(started) = started {
             self.draw_timers.stats[0].add(started.elapsed().as_secs_f64(), 1);
             if self.draw_timers.due(Instant::now(), crate::perf::DRAW_EVERY) {
@@ -7600,28 +7679,21 @@ impl App {
                 crate::dlog!("{}", table);
             }
         }
-        parsed
     }
 
-    /// A RedrawRequested frame: owed output may be parsed while it draws. The caller runs
-    /// `pump_tail` on what comes back before anything else, so the next frame is built after it.
-    fn render_parsing(&mut self) -> Option<parse_meanwhile::Parsed> {
-        self.parse_in_frame = true;
-        let parsed = self.render();
-        self.parse_in_frame = false;
-        parsed
-    }
-
-    fn render_frame(&mut self, timing: bool) -> Option<parse_meanwhile::Parsed> {
+    fn render_frame(&mut self, timing: bool) {
         // A lost device draws nothing; the recovery remakes it and asks every window to draw.
         if self.gpu_recovery_blocks() {
-            return None;
+            return;
         }
         // Where windows cannot hide (Wayland) the resident window is one never drawn: a first
         // frame would map it on screen.
         if self.resident && !crate::platform::window_style::can_hide() {
-            return None;
+            return;
         }
+        // The parse thread stays off every cell while the frame is built, so the frame reads one
+        // state of each pane; it parses again while the frame draws.
+        let hold = self.parse_thread.as_ref().map(ParseThread::hold_off);
         // Focus moves between windows and panes, as the debug log reports them.
         if crate::dlog::is_on() {
             let focus = self.focused_id();
@@ -7713,7 +7785,7 @@ impl App {
         // The menu bar's theme and view are read only when the bar draws.
         let bar_draws = bar_on || self.gpu.as_ref().is_some_and(|g| g.bar.busy());
         let bar_dark = bar_draws && self.dark();
-        let Some(gpu) = self.gpu.as_mut() else { return None };
+        let Some(gpu) = self.gpu.as_mut() else { return };
         // Only a changed title goes out: the compositor hears every set_title (H2).
         if let Some(title) = &title {
             gpu.title_sent.send(&gpu.window, &crate::platform::window::os_title(title));
@@ -7723,7 +7795,7 @@ impl App {
             gpu.scene.keep(frame, built, size);
             // Counted as a frame that needed no drawable.
             self.perf_frames.entry(window_n).or_default().frame(before.map(|b| now.saturating_duration_since(b).as_secs_f64() * 1000.0), None, false, &mut self.perf, window_n);
-            return None;
+            return;
         }
         // The effects' uniforms are packed before the surface is asked for: a frame of the same
         // scene whose passes would write the bytes they wrote last time shows what the window
@@ -7748,14 +7820,11 @@ impl App {
             gpu.scene.keep(frame, built, size);
             self.perf_frames.entry(window_n).or_default().frame(before.map(|b| now.saturating_duration_since(b).as_secs_f64() * 1000.0), None, false, &mut self.perf, window_n);
             gpu.pace_fx(fx_now, focused_window, fx_pacing, true);
-            return None;
+            return;
         }
-        // Owed output in panes the worker may parse is parsed while this frame draws (Parse
-        // While Drawing). Output owed elsewhere stays owed for the loop's slices.
-        let (plain_owed, other_owed) = parse_meanwhile::owed_split(&self.panes, &self.owed_panes);
-        let job = (self.parse_in_frame && self.parse_owed && plain_owed && self.fs().parse_while_drawing).then(|| self.parse_job());
-        // The drawing and the present: nothing in it reads a pane, so a worker may parse them
-        // meanwhile (`the_scope_reads_no_pane`).
+        // The drawing and the present read no pane (`the_draw_reads_no_pane`): the parse thread
+        // parses them meanwhile.
+        drop(hold);
         let draw = || {
             let Some(gpu) = self.gpu.as_mut() else { return None };
             let start_gap = before.map(|b| now.saturating_duration_since(b).as_secs_f64() * 1000.0);
@@ -7842,38 +7911,12 @@ impl App {
             self.terminal_presented = true;
             drawn.bar
         };
-        let (chosen, parsed) = match job {
-            None => (draw(), None),
-            Some((order, start, prep)) => {
-                let stop = std::sync::atomic::AtomicBool::new(false);
-                let panes = &mut self.panes;
-                std::thread::scope(|s| {
-                    // No thread to be had: the frame only draws, and the loop's slices parse.
-                    let worker = std::thread::Builder::new().name("parse-while-drawing".into()).spawn_scoped(s, || parse_meanwhile::parse_meanwhile(panes, &order, &prep, &stop)).ok();
-                    // The worker ends after its chunk once the frame is presented, however the draw returns.
-                    let chosen = {
-                        let _stop = parse_meanwhile::StopOnDrop(&stop);
-                        draw()
-                    };
-                    let parsed = worker.map(|w| rejoin(w.join()));
-                    (chosen, parsed.map(|p| parse_meanwhile::Parsed { start, at: Instant::now(), owed: p.owed || other_owed, ..p }))
-                })
-            }
-        };
+        let chosen = draw();
         if let Some(id) = chosen {
             self.bar_choice(id);
         }
-        parsed
     }
 
-    /// What a worker needs to parse during this frame: the rotation, where it starts, and the
-    /// settings each pane takes first (as `pump_panes` gives them).
-    fn parse_job(&mut self) -> (Vec<PaneId>, usize, parse_meanwhile::PumpPrep) {
-        self.sync_output_policy();
-        self.sync_host_policy();
-        let (order, start) = self.pump_order();
-        (order, start, self.pump_prep())
-    }
 }
 
 /// iTerm2's button numbers: 0 left, 1 right, 2 middle, then the others.
@@ -8641,6 +8684,8 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::ShutdownAsk => return self.shutdown_query(event_loop),
             UserEvent::ShutdownAnswer(ok) => return self.shutdown_answered(ok, event_loop),
+            // The parse thread has a batch: the turn below takes it.
+            UserEvent::Parsed => {}
             UserEvent::Wake => {
                 self.pay_wake_owed(event_loop);
                 self.take_selection_paste();
@@ -8738,9 +8783,10 @@ impl ApplicationHandler<UserEvent> for App {
                     {
                         win.fonts = g.win.renderer().installed_families();
                     }
-                    let fx_screen = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| p.screen());
-                    let edit = win.redraw(&mut self.store, &mut self.globals, &mut self.snippets, &mut self.fx_profiles, fx_screen.as_deref());
-                    drop(fx_screen);
+                    // The focused pane is locked only while the preview reads it.
+                    let (panes, focused) = (&self.panes, self.tabs.get(self.active).map(|t| t.focused));
+                    let preview = |rules: &crate::fx_profile::FxRules| focused.and_then(|id| panes.get(&id)).map(|p| crate::settings_fx_profiles::preview(&p.screen(), rules));
+                    let edit = win.redraw(&mut self.store, &mut self.globals, &mut self.snippets, &mut self.fx_profiles, &preview);
                     let fx_actions = std::mem::take(&mut win.fx_actions);
                     // "(recommended for this font)" is answered from the font's own table.
                     let asked = std::mem::take(&mut win.font_questions);
@@ -8997,6 +9043,9 @@ impl ApplicationHandler<UserEvent> for App {
                         self.redraw_here();
                     }
                 }
+                // What the parse thread parsed is followed up before the frame shows it: its
+                // requests act first, in parse order. The tail can close this window.
+                self.thread_tail(event_loop);
                 // A tab or pane change in this window ends or shows Instant Replay.
                 self.replay_follow_focus(event_loop);
                 // Closing a loaded recording's pane there can close this window and make
@@ -9028,14 +9077,9 @@ impl ApplicationHandler<UserEvent> for App {
                     let size = self.gpu.as_ref().map_or((0, 0), |g| g.win.size());
                     self.fx_full = Some((id, self.globals.generation(), size));
                 }
-                let parsed = self.render_parsing();
+                self.render();
                 self.frame_at = None;
-                // What follows the output parsed during the frame, before anything else.
-                if let Some(parsed) = parsed {
-                    self.pump_tail(parsed, event_loop);
-                }
-                // The IME's candidate window follows the caret, after that output; the tail can
-                // close this window and make another current.
+                // The IME's candidate window follows the caret.
                 if self.gpu.as_ref().is_some_and(|g| g.window.id() == id) {
                     self.ime_area();
                 }
@@ -9763,7 +9807,7 @@ mod tests {
         let arm = &arm[..arm.find("self.replay_follow_focus").unwrap()];
         assert!(arm.contains("paint_parses(owed, &mut g.painted_at, waits)") && arm.contains("self.pump_panes(event_loop)") && arm.contains("self.redraw_here()"));
         let pump = &src[src.find("fn pump_panes(").unwrap()..];
-        assert!(pump[..pump.find("fn next_pump_start").unwrap_or(pump.len()).min(6000)].contains("self.pty_wake.turn_ended(was_owed, self.parse_owed)"));
+        assert!(pump[..pump.find("fn next_pump_start").unwrap_or(pump.len()).min(12000)].contains("self.pty_wake.turn_ended(was_owed, self.parse_owed)"));
     }
 
     #[test]

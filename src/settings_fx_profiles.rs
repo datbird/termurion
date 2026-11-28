@@ -233,8 +233,12 @@ fn save_form(store: &mut Store, form: &mut Form) -> Result<Option<(String, Strin
     Ok((old != rules.name).then_some((old, rules.name)))
 }
 
+/// What the preview reads the focused pane with: the lines for these rules, or None with no pane.
+/// It locks the pane only while it reads (no guard is held across the window's redraw).
+pub type Preview<'a> = &'a dyn Fn(&FxRules) -> Option<Vec<String>>;
+
 /// The lines under the form: what each rule finds on this screen.
-fn preview(screen: &Screen, rules: &FxRules) -> Vec<String> {
+pub fn preview(screen: &Screen, rules: &FxRules) -> Vec<String> {
     use crate::{fx_detect, scene};
     use alacritty_terminal::grid::Dimensions;
     let (rows, cols) = (screen.term().screen_lines(), screen.term().columns());
@@ -280,7 +284,7 @@ fn mark_of(l: &Loaded) -> &'static str {
     }
 }
 
-pub fn page(ui: &mut egui::Ui, store: &mut Store, state: &mut PageState, screen: Option<&Screen>, owner: Option<isize>) -> Vec<PageAction> {
+pub fn page(ui: &mut egui::Ui, store: &mut Store, state: &mut PageState, screen: Preview<'_>, owner: Option<isize>) -> Vec<PageAction> {
     let mut actions = Vec::new();
     // The folder is polled by the app each frame; keep frames coming while the page is open.
     ui.ctx().request_repaint_after(std::time::Duration::from_secs(1));
@@ -420,7 +424,7 @@ fn box_kind_name(k: BoxKindRule) -> &'static str {
     }
 }
 
-fn editor(ui: &mut egui::Ui, store: &mut Store, state: &mut PageState, screen: Option<&Screen>, actions: &mut Vec<PageAction>) {
+fn editor(ui: &mut egui::Ui, store: &mut Store, state: &mut PageState, screen: Preview<'_>, actions: &mut Vec<PageAction>) {
     let Some(mut owned) = state.form.take() else {
         ui.label("Pick a profile to edit it, or press New.");
         return;
@@ -533,9 +537,9 @@ fn editor(ui: &mut egui::Ui, store: &mut Store, state: &mut PageState, screen: O
         Ok(rules) => {
             ui.add_space(6.0);
             ui.strong("Preview");
-            match screen {
-                Some(s) => {
-                    for l in preview(s, rules) {
+            match screen(rules) {
+                Some(lines) => {
+                    for l in lines {
                         ui.label(l);
                     }
                 }

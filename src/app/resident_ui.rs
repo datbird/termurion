@@ -142,6 +142,7 @@ impl App {
         if let Some(host) = &self.host {
             host.kill_all_and_wait(std::time::Duration::from_secs(2));
         }
+        self.give_back_all();
         self.panes.clear();
         self.focus_order.clear();
     }

@@ -92,6 +92,8 @@ struct Incoming {
     source: Source,
     /// Undo Close paused the pane: a direct read starts paused.
     paused: bool,
+    /// A `HostedReader` reads for the parse thread: the pane's own `try_read` reads nothing.
+    lent: bool,
 }
 
 type Slot = Arc<Mutex<Incoming>>;
@@ -783,29 +785,25 @@ impl HostedPty {
     /// Every `ACK_EVERY` bytes taken, tells a version 6 host, so it sends more (from whichever
     /// thread parses).
     pub fn try_read(&self) -> Read {
-        let mut s = self.slot.lock().unwrap();
-        match s.queue.pop_front() {
-            Some((d, counted)) => {
-                s.taken += counted;
-                let ack = (counted > 0 && s.taken - s.acked >= ACK_EVERY && self.inner.version.load(Ordering::Acquire) >= FLOW_VERSION).then(|| {
-                    s.acked = s.taken;
-                    s.taken
-                });
-                drop(s);
-                if let Some(offset) = ack {
-                    let _ = self.inner.send(&Msg::Consumed { id: self.id, offset });
-                }
-                Read::Data(d)
-            }
-            None if s.lost => Read::Closed,
-            // The relayed bytes from before the handover come first (above). The end of the
-            // pty is no end here: the host says when the program ended.
-            #[cfg(unix)]
-            None if let Source::Reading(d) = &s.source => match d.try_read() {
-                Read::Data(d) => Read::Data(d),
-                _ => Read::Empty,
-            },
-            None => Read::Empty,
+        let s = self.slot.lock().unwrap();
+        if s.lent {
+            return Read::Empty;
+        }
+        read_slot(&self.inner, self.id, s)
+    }
+
+    /// The reads, for the parse thread: from now until `return_reader`, this pane's own
+    /// `try_read` reads nothing, so the output has one reader. The direct read and its stop
+    /// stay here, so no read half is ever split off a session that `stop_direct` may end.
+    pub fn lend_reader(&self) -> HostedReader {
+        self.slot.lock().unwrap().lent = true;
+        HostedReader { inner: self.inner.clone(), id: self.id, slot: self.slot.clone() }
+    }
+
+    /// The parse thread let go: the pane reads its output again.
+    pub fn return_reader(&self, r: HostedReader) {
+        if Arc::ptr_eq(&r.slot, &self.slot) {
+            self.slot.lock().unwrap().lent = false;
         }
     }
 
@@ -916,6 +914,47 @@ impl HostedPty {
     }
 }
 
+/// One read of a session's output: the relayed queue first, then the direct read. Every
+/// `ACK_EVERY` bytes taken tells a version 6 host, so it sends more.
+fn read_slot(inner: &Inner, id: u64, mut s: std::sync::MutexGuard<'_, Incoming>) -> Read {
+    match s.queue.pop_front() {
+        Some((d, counted)) => {
+            s.taken += counted;
+            let ack = (counted > 0 && s.taken - s.acked >= ACK_EVERY && inner.version.load(Ordering::Acquire) >= FLOW_VERSION).then(|| {
+                s.acked = s.taken;
+                s.taken
+            });
+            drop(s);
+            if let Some(offset) = ack {
+                let _ = inner.send(&Msg::Consumed { id, offset });
+            }
+            Read::Data(d)
+        }
+        None if s.lost => Read::Closed,
+        // The relayed bytes from before the handover come first (above). The end of the
+        // pty is no end here: the host says when the program ended.
+        #[cfg(unix)]
+        None if let Source::Reading(d) = &s.source => match d.try_read() {
+            Read::Data(d) => Read::Data(d),
+            _ => Read::Empty,
+        },
+        None => Read::Empty,
+    }
+}
+
+/// A hosted session's output, read on the parse thread (`HostedPty::lend_reader`).
+pub struct HostedReader {
+    inner: Arc<Inner>,
+    id: u64,
+    slot: Slot,
+}
+
+impl HostedReader {
+    pub fn try_read(&self) -> Read {
+        read_slot(&self.inner, self.id, self.slot.lock().unwrap())
+    }
+}
+
 impl Drop for HostedPty {
     fn drop(&mut self) {
         let source = std::mem::take(&mut self.slot.lock().unwrap().source);
@@ -961,7 +1000,7 @@ pub fn connect_or_start(exe_dir: &Path, wait: Duration) -> Result<(Client, Welco
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::host::tests::{Conn, start_host};
     use std::time::Instant;
@@ -1505,7 +1544,7 @@ mod tests {
 
     /// Connects again once the host has let the last client go.
     #[cfg(unix)]
-    fn reconnect(name: &str) -> Client {
+    pub(crate) fn reconnect(name: &str) -> Client {
         let end = Instant::now() + Duration::from_secs(5);
         loop {
             match Client::connect(name, Duration::from_secs(5)) {
@@ -1519,7 +1558,7 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn wait_direct(p: &HostedPty) {
+    pub(crate) fn wait_direct(p: &HostedPty) {
         let end = Instant::now() + Duration::from_secs(10);
         while !p.is_direct() {
             assert!(Instant::now() < end, "the pty was never handed over");
@@ -1720,7 +1759,13 @@ mod tests {
         }
         assert_eq!(p.exit_code(), Some(u32::MAX));
         assert!(!p.is_direct());
-        assert_ne!(file_id(fd), Some(held), "the app still holds the pty");
+        // The session reads as ended under the slot's lock; its read is dropped just after
+        // (the reader thread drops every session's read once all are marked), so wait for it.
+        let end = Instant::now() + Duration::from_secs(5);
+        while file_id(fd) == Some(held) {
+            assert!(Instant::now() < end, "the app still holds the pty");
+            std::thread::sleep(Duration::from_millis(5));
+        }
         app_copies_close(held, with_app);
         // The host goes too: nothing of Termurion's keeps the shell's pty open.
         std::thread::sleep(Duration::from_millis(300));

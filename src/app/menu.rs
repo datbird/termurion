@@ -1524,6 +1524,7 @@ impl App {
         self.finish_archives(!keep, std::time::Duration::from_secs(5));
         self.close_all_logs();
         self.leave_host(keep);
+        self.give_back_all();
         self.panes.clear();
         self.focus_order.clear();
         let exits = self.prefs_before_exit();

@@ -5,6 +5,11 @@
 //! takes the fresh pane's cell, then the old one's; nothing else can reach either cell then (both
 //! panes are owned by the call). Code that ever holds two shared cells takes them in that order:
 //! the cell being filled first, then the cell it takes from.
+//!
+//! The parse thread (`app::parse_thread`) holds at most one cell at a time and never waits on
+//! anything while it holds one: it reads atomics between chunks and takes its own queue lock
+//! only after the cell is released. So the main thread must not call a `ParseThread` method that
+//! waits (`give_back`, `hold_off`, `drain_for_test`) while it holds a cell's guard.
 
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -58,11 +63,27 @@ pub struct ParseState {
     pub fx_dirty: bool,
     /// The pty's read half while it is split off the pane's `Io` (`Io::split_source`).
     pub source: Option<Box<dyn OutputSource>>,
+    /// The rest of a read the parse thread stopped in (a tmux or SSH entry): the main thread
+    /// parses it before it reads the pty again.
+    pub carry: Vec<u8>,
+    /// The parse thread stopped for the main thread: a cut read, or a request that must act
+    /// before more output parses.
+    pub handed_back: bool,
+    /// Reports the parse thread made, for the main thread to write (it writes them before any
+    /// other bytes it sends the pane, so the order holds).
+    pub replies: Vec<u8>,
+    /// The stuck mouse reporting detector, armed by each mouse report written to the program.
+    pub stuck: Option<crate::stuck_mouse::Detector>,
+    /// What the detector found, for the app to offer.
+    pub stuck_seen: Option<crate::stuck_mouse::Turd>,
+    /// Test only: every byte the screen was fed, in order.
+    #[cfg(test)]
+    pub tap: Option<Vec<u8>>,
 }
 
 impl ParseState {
     pub fn new(screen: Screen) -> ParseState {
-        ParseState { screen, live: None, encoding: 0, decoder: None, log: None, log_started: None, log_compact: (false, false), throughput: Default::default(), tmux_hook: Default::default(), ssh_hook: Default::default(), echo_probe: None, suppress_output: false, got_output: false, fx_dirty: false, source: None }
+        ParseState { screen, live: None, encoding: 0, decoder: None, log: None, log_started: None, log_compact: (false, false), throughput: Default::default(), tmux_hook: Default::default(), ssh_hook: Default::default(), echo_probe: None, suppress_output: false, got_output: false, fx_dirty: false, source: None, carry: Vec::new(), handed_back: false, replies: Vec::new(), stuck: None, stuck_seen: None, #[cfg(test)] tap: None }
     }
 
     /// The pane's own screen, never a view.
@@ -80,12 +101,19 @@ impl ParseState {
     }
 }
 
-/// One pane's parse state, shared by whoever parses it and whoever draws it.
+/// One pane's parse state, shared by whoever parses it and whoever draws it. A clone shares
+/// the same state (the parse thread keeps one per pane it parses).
+#[derive(Clone)]
 pub struct ScreenCell(Arc<Mutex<ParseState>>);
 
 impl ScreenCell {
     pub fn new(state: ParseState) -> ScreenCell {
         ScreenCell(Arc::new(Mutex::new(state)))
+    }
+
+    /// Both share one state.
+    pub fn same(&self, other: &ScreenCell) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     /// Takes the lock. A second lock of the same cell on one thread would deadlock: debug and

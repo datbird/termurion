@@ -1,0 +1,556 @@
+//! One persistent parse thread (Parse While Drawing): it parses the panes that parse alone
+//! (`Pane::thread_may_parse`) while the main thread draws. Each adopted pane's parse state sits
+//! in its `ScreenCell`; the thread takes that lock for one `PARSE_SLICE` at a time and releases
+//! it between slices. It never runs what output asks for: the requests, API output, replay frames,
+//! titles and bells wait in the cell, and `App::pump_tail` takes them in parse order.
+//!
+//! A read that starts tmux or SSH integration is cut where the hooks would act: the rest waits
+//! in `ParseState::carry`, and the pane goes back to the main thread. A read that only ends in
+//! what may begin one keeps that end in `carry` for its next read, as the hooks would. A request that must
+//! act before more output parses (`must_act`) stops the pane until the tail has acted.
+//!
+//! Locks: the thread holds at most one cell, and never takes its queue lock while it holds one.
+//! See `screen_cell` for the rule this sets for the main thread.
+
+use std::any::Any;
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use winit::event_loop::EventLoopProxy;
+
+use super::UserEvent;
+use crate::layout::PaneId;
+use crate::pane::{PARSE_SLICE, Pane, Pump};
+use crate::platform::pty::Read;
+use crate::screen::Request;
+use crate::screen_cell::{ParseState, ScreenCell};
+use crate::trigger_eval::TriggerRequest;
+
+/// The settings each pane takes before its output is read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct PumpPrep {
+    pub auto_composer: bool,
+    pub smart_logging: bool,
+    pub always_line_marks: bool,
+}
+
+/// The prompt state machine follows View > Auto Composer before it reads output (the Task 3
+/// contract: every pane, new ones included).
+pub(super) fn prep_for_pump(p: &mut Pane, prep: &PumpPrep) {
+    prep_state(&mut p.state(), prep);
+}
+
+fn prep_state(st: &mut ParseState, prep: &PumpPrep) {
+    st.own_mut().prompt_state.enabled = prep.auto_composer;
+    st.log_compact = (prep.smart_logging, prep.auto_composer);
+    // New prompt marks are line-style with Auto Composer or AlwaysUseLineStyleMarks
+    // (`S:18934`); marks already made keep their style.
+    st.screen.line_style_marks = prep.auto_composer || prep.always_line_marks;
+}
+
+/// What one turn of parsing did, for `App::pump_tail`.
+#[derive(Debug)]
+pub(super) struct Parsed {
+    /// Each pane parsed, once, in the order it was parsed.
+    pub results: Vec<(PaneId, Pump)>,
+    /// Output is still unread.
+    pub owed: bool,
+    /// The first pane in the rotation that ran out of time (counted from `start`).
+    pub first_more: Option<usize>,
+    /// Where the rotation started (`App::pump_from`).
+    pub start: usize,
+    /// The time the tail counts the output at: when the turn started.
+    pub at: Instant,
+}
+
+impl Parsed {
+    pub fn new(start: usize, at: Instant) -> Parsed {
+        Parsed { results: Vec::new(), owed: false, first_more: None, start, at }
+    }
+
+    /// Records pane number `k` of the rotation.
+    pub fn note(&mut self, k: usize, id: PaneId, r: Pump) {
+        self.owed |= r.more;
+        if r.more && self.first_more.is_none() {
+            self.first_more = Some(k);
+        }
+        self.results.push((id, r));
+    }
+}
+
+/// Whether a request must act before more of the pane's output parses (in 1.1.12 it acted after
+/// the slice that read it). Typing into the session, a coprocess that takes the output from here
+/// on, Buffer Input, a profile change (the encoding, the triggers) and a script call that may
+/// type: the thread stops the pane until the tail has acted.
+pub(super) fn must_act(r: &Request) -> bool {
+    match r {
+        Request::Trigger(t) => matches!(t, TriggerRequest::SendText(_) | TriggerRequest::Coprocess { .. } | TriggerRequest::BufferInput(_) | TriggerRequest::ProfileSetting { .. } | TriggerRequest::Invoke { .. }),
+        Request::SetProfile(_) | Request::SetProfileProperty(_) => true,
+        _ => false,
+    }
+}
+
+/// The longest the thread waits between two posts while it still has output to parse (a 120 Hz
+/// frame). Once it has caught up it posts at once.
+pub(super) const POST_GAP: Duration = Duration::from_micros(8_333);
+
+struct Adopted {
+    id: PaneId,
+    cell: ScreenCell,
+    prep: PumpPrep,
+    /// Output may be waiting: a notify came, or the last slice ran out of time.
+    owed: bool,
+    /// Stopped for the main thread (`ParseState::handed_back`) until `resume` or `give_back`.
+    stopped: bool,
+}
+
+#[derive(Default)]
+struct Queue {
+    panes: VecDeque<Adopted>,
+    /// The pane whose cell the thread holds now.
+    busy: Option<PaneId>,
+    results: Vec<(PaneId, Pump)>,
+    /// A `Parsed` event is on its way and `take_parsed` has not run since.
+    posted: bool,
+    last_post: Option<Instant>,
+    stop: bool,
+    panic: Option<Box<dyn Any + Send>>,
+    dead: bool,
+}
+
+impl Queue {
+    /// The next pane with output to parse, in turn: never the one being given back (`leave`).
+    fn pick(&mut self, leave: u64) -> Option<usize> {
+        self.panes.iter().position(|a| a.owed && !a.stopped && a.id + 1 != leave)
+    }
+
+    fn find(&mut self, id: PaneId) -> Option<&mut Adopted> {
+        self.panes.iter_mut().find(|a| a.id == id)
+    }
+}
+
+struct Shared {
+    q: Mutex<Queue>,
+    /// The thread waits here for work.
+    work: Condvar,
+    /// The main thread waits here for a slice to end.
+    done: Condvar,
+    /// The frame build holds the thread off (`hold_off`).
+    pause: AtomicBool,
+    /// The pane being given back, plus one (0: none): its slice ends after the chunk it is in.
+    leave: AtomicU64,
+    post: Box<dyn Fn() + Send + Sync>,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, Queue> {
+        self.q.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wake(&self, id: PaneId) -> bool {
+        let mut q = self.lock();
+        let Some(a) = q.find(id) else { return false };
+        a.owed = true;
+        drop(q);
+        self.work.notify_one();
+        true
+    }
+}
+
+/// The parse thread. Dropping it stops and joins the thread (at most one chunk).
+pub(super) struct ParseThread {
+    shared: Arc<Shared>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// A pane's notify while the thread may adopt it: `wake` it there, else the main loop's.
+#[derive(Clone, Default)]
+pub(super) struct Waker(Arc<Mutex<Option<Arc<Shared>>>>);
+
+impl Waker {
+    /// True when the thread has the pane (and was woken for it).
+    pub fn wake(&self, id: PaneId) -> bool {
+        let shared = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        shared.is_some_and(|s| s.wake(id))
+    }
+
+    pub fn set(&self, t: Option<&ParseThread>) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = t.map(|t| t.shared.clone());
+    }
+}
+
+/// Holds the thread off the cells while the main thread builds a frame (`ParseThread::hold_off`).
+pub(super) struct HoldOff(Arc<Shared>);
+
+impl Drop for HoldOff {
+    fn drop(&mut self) {
+        self.0.pause.store(false, Ordering::Release);
+        self.0.work.notify_one();
+    }
+}
+
+impl ParseThread {
+    pub fn start(wake: EventLoopProxy<UserEvent>) -> ParseThread {
+        let wake = Mutex::new(wake);
+        ParseThread::start_with(move || {
+            let _ = wake.lock().map(|w| w.send_event(UserEvent::Parsed));
+        })
+    }
+
+    /// `start` with any post: the tests count them.
+    pub fn start_with(post: impl Fn() + Send + Sync + 'static) -> ParseThread {
+        let shared = Arc::new(Shared { q: Mutex::new(Queue::default()), work: Condvar::new(), done: Condvar::new(), pause: AtomicBool::new(false), leave: AtomicU64::new(0), post: Box::new(post) });
+        let s = shared.clone();
+        let thread = std::thread::Builder::new()
+            .name("parse".into())
+            .spawn(move || {
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(&s)));
+                if let Err(e) = r {
+                    // The main thread re-raises it (`take_parsed`), after the teardown.
+                    let mut q = s.lock();
+                    q.panic = Some(e);
+                    q.dead = true;
+                    q.busy = None;
+                    drop(q);
+                    s.done.notify_all();
+                    (s.post)();
+                }
+            })
+            .ok();
+        if thread.is_none() {
+            crate::rlog!("parse thread: could not start; the main thread parses");
+            shared.lock().dead = true;
+        }
+        ParseThread { shared, thread }
+    }
+
+    /// The thread could not start or has panicked: it adopts nothing.
+    pub fn is_dead(&self) -> bool {
+        self.shared.lock().dead
+    }
+
+    /// The thread parses this pane from now on (its read half is already in the cell). A pane
+    /// adopted again under the same id replaces the old one.
+    pub fn adopt(&self, id: PaneId, cell: ScreenCell, prep: PumpPrep) -> bool {
+        if self.has(id) {
+            self.give_back(id);
+        }
+        let mut q = self.shared.lock();
+        if q.dead {
+            return false;
+        }
+        q.panes.push_back(Adopted { id, cell, prep, owed: true, stopped: false });
+        drop(q);
+        self.shared.work.notify_one();
+        true
+    }
+
+    /// The thread lets go of this pane. Returns once it is not inside the pane's slice: at most
+    /// the one chunk it was parsing. Never call it while holding a cell's guard.
+    pub fn give_back(&self, id: PaneId) -> bool {
+        self.shared.leave.store(id + 1, Ordering::Release);
+        let mut q = self.shared.lock();
+        while q.busy == Some(id) && !q.dead {
+            q = self.shared.done.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        let had = q.panes.iter().any(|a| a.id == id);
+        q.panes.retain(|a| a.id != id);
+        q.results.retain(|(r, _)| *r != id);
+        self.shared.leave.store(0, Ordering::Release);
+        had
+    }
+
+    /// The panes the thread has now, with their cells.
+    pub fn adopted(&self) -> Vec<(PaneId, ScreenCell)> {
+        self.shared.lock().panes.iter().map(|a| (a.id, a.cell.clone())).collect()
+    }
+
+    pub fn has(&self, id: PaneId) -> bool {
+        self.shared.lock().panes.iter().any(|a| a.id == id)
+    }
+
+    /// Nothing of this pane is owed or being parsed: the thread found its source empty last.
+    pub fn caught_up(&self, id: PaneId) -> bool {
+        let mut q = self.shared.lock();
+        let busy = q.busy == Some(id);
+        q.find(id).is_some_and(|a| !a.owed && !a.stopped && !busy)
+    }
+
+    /// A stopped pane goes on (its requests have acted).
+    pub fn resume(&self, id: PaneId) {
+        let mut q = self.shared.lock();
+        if let Some(a) = q.find(id) {
+            a.stopped = false;
+            a.owed = true;
+        }
+        drop(q);
+        self.shared.work.notify_one();
+    }
+
+    /// New settings for every pane, from its next slice.
+    pub fn set_prep(&self, prep: PumpPrep) {
+        for a in self.shared.lock().panes.iter_mut() {
+            a.prep = prep;
+        }
+    }
+
+    /// The pane's notify while it is adopted (the panes' own notifies reach it through `Waker`).
+    #[cfg(test)]
+    pub fn wake(&self, id: PaneId) {
+        self.shared.wake(id);
+    }
+
+    /// What the thread parsed since the last call, in parse order (`owed` is the main thread's
+    /// own business: the thread drives itself). A panic on the thread is raised here, on the
+    /// main thread, after the teardown (`rejoin`).
+    pub fn take_parsed(&self) -> Parsed {
+        let mut q = self.shared.lock();
+        q.posted = false;
+        if let Some(e) = q.panic.take() {
+            drop(q);
+            super::rejoin::<()>(Err(e));
+            unreachable!("rejoin re-raises");
+        }
+        let mut parsed = Parsed::new(0, Instant::now());
+        parsed.results = std::mem::take(&mut q.results);
+        parsed
+    }
+
+    /// Holds the thread off every cell until the guard drops: it ends its slice after the chunk
+    /// it is in. The frame build reads one consistent state of every pane meanwhile. Never call
+    /// it while holding a cell's guard.
+    pub fn hold_off(&self) -> HoldOff {
+        self.shared.pause.store(true, Ordering::Release);
+        let mut q = self.shared.lock();
+        while q.busy.is_some() && !q.dead {
+            q = self.shared.done.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+        drop(q);
+        HoldOff(self.shared.clone())
+    }
+
+    /// Test only: returns once every adopted pane's source is empty (or the pane is stopped) and
+    /// its results are posted.
+    #[cfg(test)]
+    pub fn drain_for_test(&self) {
+        let end = Instant::now() + Duration::from_secs(120);
+        loop {
+            {
+                let q = self.shared.lock();
+                if q.dead || (q.busy.is_none() && q.panes.iter().all(|a| !a.owed || a.stopped) && (q.results.is_empty() || q.posted)) {
+                    return;
+                }
+            }
+            assert!(Instant::now() < end, "the parse thread never caught up");
+            std::thread::sleep(Duration::from_micros(200));
+        }
+    }
+
+    /// Test only: the thread's panic, taken without the teardown.
+    #[cfg(test)]
+    pub fn take_panic_for_test(&self) -> Option<Box<dyn Any + Send>> {
+        self.shared.lock().panic.take()
+    }
+}
+
+impl Drop for ParseThread {
+    fn drop(&mut self) {
+        self.shared.lock().stop = true;
+        self.shared.pause.store(true, Ordering::Release);
+        self.shared.work.notify_all();
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// The thread's loop: the owed panes in turn, one slice each, until stopped.
+fn run(s: &Shared) {
+    loop {
+        let (id, cell, prep) = {
+            let mut q = s.lock();
+            let k = loop {
+                if q.stop {
+                    return;
+                }
+                if !s.pause.load(Ordering::Acquire)
+                    && let Some(k) = q.pick(s.leave.load(Ordering::Acquire))
+                {
+                    break k;
+                }
+                q = s.work.wait(q).unwrap_or_else(|e| e.into_inner());
+            };
+            // Last in the rotation from now on, so a flood in one pane cannot starve the others.
+            let mut a = q.panes.remove(k).expect("picked");
+            a.owed = false;
+            let job = (a.id, a.cell.clone(), a.prep);
+            q.panes.push_back(a);
+            q.busy = Some(job.0);
+            job
+        };
+        let leaving = || s.pause.load(Ordering::Acquire) || s.leave.load(Ordering::Acquire) == id + 1;
+        let (r, stopped) = slice(&mut cell.lock(), &prep, Instant::now() + PARSE_SLICE, leaving);
+        drop(cell);
+        let mut q = s.lock();
+        q.busy = None;
+        if let Some(a) = q.find(id) {
+            a.owed |= r.more;
+            a.stopped |= stopped;
+            if r.changed || stopped {
+                match q.results.iter_mut().find(|(p, _)| *p == id) {
+                    Some((_, was)) => was.changed |= r.changed,
+                    None => q.results.push((id, Pump { changed: r.changed, more: false })),
+                }
+            }
+        }
+        s.done.notify_all();
+        // One post per batch: none while one waits, and at most one a frame while output is owed.
+        let idle = q.pick(0).is_none();
+        let due = idle || q.last_post.is_none_or(|t| t.elapsed() >= POST_GAP);
+        if !q.results.is_empty() && !q.posted && due {
+            q.posted = true;
+            q.last_post = Some(Instant::now());
+            drop(q);
+            (s.post)();
+        }
+    }
+}
+
+/// One pane's slice, under its cell's guard: reads until `end`, the source is empty, `leaving`
+/// says so (checked after each chunk), or the pane must stop for the main thread (true).
+fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() -> bool) -> (Pump, bool) {
+    prep_state(st, prep);
+    let mut r = Pump::default();
+    loop {
+        let mut chunk = match st.source.as_ref().map(|s| s.try_read()) {
+            Some(Read::Data(chunk)) => chunk,
+            _ => return (r, false),
+        };
+        r.changed = true;
+        let fresh = chunk.len();
+        // The end of the last read that may begin an entry goes first, as the hooks hold it.
+        if !st.carry.is_empty() {
+            let mut held = std::mem::take(&mut st.carry);
+            held.extend_from_slice(&chunk);
+            chunk = held;
+        }
+        let asked = st.own().requests.len();
+        let read = crate::pane::parse_plain(st, chunk, fresh);
+        st.replies.extend_from_slice(&read.reply);
+        if crate::pane::begins_entry(&read.rest) {
+            st.carry = read.rest;
+            st.handed_back = true;
+            return (r, true);
+        }
+        st.carry = read.rest;
+        if st.own().requests[asked..].iter().any(must_act) {
+            st.handed_back = true;
+            return (r, true);
+        }
+        if Instant::now() >= end || leaving() {
+            r.more = true;
+            return (r, false);
+        }
+    }
+}
+
+/// Which panes the thread has, at the end of a tail (the requests have acted by then): it adopts
+/// every pane that may parse there, gives back the ones that may not any more (a coprocess,
+/// tmux, SSH, an exit, a read it cut), and lets the other stopped ones go on. A pane closed or
+/// replaced is let go too. True when a pane came back: it has output to parse at once.
+pub(super) fn reconcile(t: &ParseThread, panes: &mut HashMap<PaneId, Pane>, prep: &PumpPrep) -> bool {
+    for (id, cell) in t.adopted() {
+        if !panes.get(&id).is_some_and(|p| p.cell().same(&cell)) {
+            t.give_back(id);
+        }
+    }
+    let mut back = false;
+    for (id, p) in panes.iter_mut() {
+        let may = p.thread_may_parse();
+        if t.has(*id) {
+            if !may {
+                t.give_back(*id);
+                p.take_source_back();
+                back = true;
+            } else if std::mem::take(&mut p.state().handed_back) {
+                t.resume(*id);
+            }
+        } else if may && !t.is_dead() && p.lend_source() {
+            prep_for_pump(p, prep);
+            if !t.adopt(*id, p.cell().clone(), *prep) {
+                p.take_source_back();
+            }
+        }
+    }
+    back
+}
+
+/// The main thread's part of a turn for the thread's panes: what it parsed (and the reports it
+/// made, written now), and the exit check of each pane it has read to the end. The exit waits
+/// for that, as a slice's does (`Pane::after_reads`).
+pub(super) fn thread_turn(t: &ParseThread, panes: &mut HashMap<PaneId, Pane>, parsed: &mut Parsed) {
+    for (id, r) in t.take_parsed().results {
+        if let Some(p) = panes.get_mut(&id) {
+            p.flush_thread_replies();
+            parsed.results.push((id, r));
+        }
+    }
+    for (id, p) in panes.iter_mut() {
+        if t.caught_up(*id) && p.exited.is_none() {
+            let r = p.after_reads(false, false);
+            if r.changed {
+                match parsed.results.iter_mut().find(|(q, _)| q == id) {
+                    Some((_, was)) => was.changed = true,
+                    None => parsed.results.push((*id, r)),
+                }
+            }
+        }
+    }
+}
+
+/// Test only: `s` takes `bytes` as one read on a parse thread, as an adopted pane's screen would
+/// (the golden, pixel and `metal_` cases feed through here; `feeds_on_thread(false)` feeds
+/// directly, the path with Parse While Drawing off).
+#[cfg(test)]
+pub(crate) fn test_feed(s: &mut crate::screen::Screen, bytes: &[u8]) {
+    if !ON_THREAD.with(|o| o.get()) {
+        s.feed(bytes);
+        return;
+    }
+    // The settings the screen has already, so the thread's prep changes nothing.
+    let prep = PumpPrep { auto_composer: s.prompt_state.enabled, smart_logging: false, always_line_marks: s.line_style_marks };
+    assert!(prep.always_line_marks || !prep.auto_composer, "a prompt state machine on with point-style marks has no prep");
+    let screen = std::mem::replace(s, crate::screen::Screen::new(1, 1));
+    let mut state = ParseState::new(screen);
+    state.source = Some(Box::new(crate::pane::ChunkSource::new(vec![bytes.to_vec()])));
+    let cell = ScreenCell::new(state);
+    let t = ParseThread::start_with(|| {});
+    t.adopt(1, cell.clone(), prep);
+    t.drain_for_test();
+    t.give_back(1);
+    drop(t);
+    let mut st = cell.lock();
+    let carry = std::mem::take(&mut st.carry);
+    *s = std::mem::replace(&mut st.screen, crate::screen::Screen::new(1, 1));
+    drop(st);
+    // A read the thread cut (a tmux or SSH start) goes on as the main thread would take it.
+    if !carry.is_empty() {
+        s.feed(&carry);
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ON_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+/// Test only: whether `test_feed` goes through a parse thread on this test's thread.
+#[cfg(test)]
+pub(crate) fn feeds_on_thread(on: bool) {
+    ON_THREAD.with(|o| o.set(on));
+}
+
+#[cfg(test)]
+mod tests;

@@ -357,7 +357,7 @@ impl App {
             && !self.bars.get(&pane).is_some_and(|b| b.has(super::host_offers_ui::bar_id(super::host_offers_ui::Offer::Mouse)));
         if let Some(p) = self.panes.get_mut(&pane)
             && watch {
-                p.stuck.get_or_insert_with(Default::default).armed(bytes, Instant::now());
+                p.state().stuck.get_or_insert_with(Default::default).armed(bytes, Instant::now());
             }
         if let Some(p) = self.panes.get_mut(&pane) {
             p.input(bytes);
@@ -373,7 +373,7 @@ impl App {
         let watch = !self.globals.bool("NoSyncNeverAskAboutDEC2048Frustration") && !self.bars.get(&pane).is_some_and(|b| b.has(bar_id(Offer::Dec2048)));
         if let Some(p) = self.panes.get_mut(&pane) {
             if watch {
-                p.stuck.get_or_insert_with(Default::default).armed_as(bytes, Instant::now(), crate::stuck_mouse::Turd::Dec2048);
+                p.state().stuck.get_or_insert_with(Default::default).armed_as(bytes, Instant::now(), crate::stuck_mouse::Turd::Dec2048);
             }
             p.reply(bytes);
         }
@@ -385,7 +385,7 @@ impl App {
     pub(super) fn stuck_tick(&mut self) {
         use super::host_offers_ui::{Offer, bar_id, offer_buttons, offer_key, offer_text};
         use crate::stuck_mouse::Turd;
-        let seen: Vec<(PaneId, Turd)> = self.panes.iter_mut().filter_map(|(id, p)| p.stuck_seen.take().map(|k| (*id, k))).collect();
+        let seen: Vec<(PaneId, Turd)> = self.panes.iter_mut().filter_map(|(id, p)| p.state().stuck_seen.take().map(|k| (*id, k))).collect();
         for (id, kind) in seen {
             let (offer, never_ask, on) = match kind {
                 Turd::Mouse => (Offer::Mouse, "NoSyncNeverAskAboutMouseReportingFrustration", self.mouse_allowed(id) && self.modes(id).tracking != mouse::Tracking::Off),

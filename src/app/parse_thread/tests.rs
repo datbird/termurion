@@ -1,0 +1,638 @@
+use super::*;
+use crate::trigger_eval::TriggerPrefs;
+use crate::triggers::Trigger;
+use std::collections::HashMap;
+use std::sync::atomic::AtomicUsize;
+
+const PREP: PumpPrep = PumpPrep { auto_composer: false, smart_logging: false, always_line_marks: false };
+
+fn trig(regex: &str, action: &str, parameter: &str) -> Trigger {
+    Trigger { regex: regex.into(), action: action.into(), parameter: parameter.into(), instant: false, enabled: true, name: String::new(), job: String::new(), match_type: 0, extra: toml::Table::new() }
+}
+
+/// 200 chunks of colored text, titles and marks, with a highlight, a mark and an alert trigger.
+fn flood_pane(id: PaneId) -> Pane {
+    let chunks = (0..200)
+        .map(|i| {
+            let mark = if i % 37 == 0 { "\x1b]1337;SetMark\x07" } else { "" };
+            format!("\x1b[3{}mline {i} of pane {id} ERROR\x1b[0m done\r\n\x1b]0;pane {id} at {i}\x07{mark}", i % 8).into_bytes()
+        })
+        .collect();
+    let p = Pane::chunked_for_test(id, chunks);
+    p.screen().set_triggers(vec![trig("ERROR", "HighlightTrigger", "{#ff0000,#000000}"), trig("line 1[0-9]5 ", "MarkTrigger", ""), trig("line 7[0-9] ", "AlertTrigger", "seen")], TriggerPrefs::default());
+    p
+}
+
+fn picture(p: &mut Pane) -> String {
+    let mut screen = p.screen();
+    let requests = screen.take_requests();
+    let text = format!("{:?}\n{:?}\n{:?}\n{:?}", screen.term().grid(), screen.marks.records, screen.title(), requests);
+    drop(screen);
+    untimed(&text)
+}
+
+/// Each row keeps the second it was written: two copies may straddle one.
+fn untimed(text: &str) -> String {
+    let mut parts = text.split("time: ");
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        out.push_str("time: _");
+        out.push_str(part.trim_start_matches(|c: char| c.is_ascii_digit()));
+    }
+    out
+}
+
+/// The main thread's side of one turn, as `App::pump_panes` and `App::pump_tail` run it: the
+/// thread's results and exits, a slice for every pane the thread does not have, then the hand
+/// over. `act` sees the requests of each pane that got output, as the tail's `take_requests`.
+fn main_turn(t: &ParseThread, panes: &mut HashMap<PaneId, Pane>, mut act: impl FnMut(PaneId, &mut Pane)) -> bool {
+    let mut parsed = Parsed::new(0, Instant::now());
+    thread_turn(t, panes, &mut parsed);
+    let mut more = false;
+    let mut ids: Vec<PaneId> = panes.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        if t.has(id) {
+            continue;
+        }
+        let p = panes.get_mut(&id).unwrap();
+        prep_for_pump(p, &PREP);
+        let r = p.pump_until(Instant::now() + PARSE_SLICE);
+        more |= r.more;
+        parsed.note(0, id, r);
+    }
+    for (id, _) in &parsed.results {
+        act(*id, panes.get_mut(id).unwrap());
+    }
+    more | reconcile(t, panes, &PREP)
+}
+
+/// Turns until nothing is owed anywhere and the thread has caught up.
+fn run_out(t: &ParseThread, panes: &mut HashMap<PaneId, Pane>, mut act: impl FnMut(PaneId, &mut Pane)) {
+    reconcile(t, panes, &PREP);
+    let end = Instant::now() + Duration::from_secs(120);
+    loop {
+        assert!(Instant::now() < end, "the panes never caught up");
+        t.drain_for_test();
+        let more = main_turn(t, panes, &mut act);
+        let left = panes.iter().any(|(id, p)| t.has(*id) && !t.caught_up(*id) || p.waiting_chunks_for_test() > 0 || !p.state().carry.is_empty());
+        if !more && !left {
+            t.drain_for_test();
+            if !main_turn(t, panes, &mut act) {
+                return;
+            }
+        }
+    }
+}
+
+#[test]
+fn the_thread_parses_like_the_slices() {
+    let ids = [1, 2];
+    let t = ParseThread::start_with(|| {});
+    let mut threaded: HashMap<PaneId, Pane> = ids.iter().map(|id| (*id, flood_pane(*id))).collect();
+    let mut sliced: HashMap<PaneId, Pane> = ids.iter().map(|id| (*id, flood_pane(*id))).collect();
+    reconcile(&t, &mut threaded, &PREP);
+    assert!(ids.iter().all(|id| t.has(*id)), "both panes parse on the thread");
+    run_out(&t, &mut threaded, |_, _| {});
+    loop {
+        let mut more = false;
+        for id in ids {
+            let p = sliced.get_mut(&id).unwrap();
+            prep_for_pump(p, &PREP);
+            more |= p.pump_until(Instant::now() + PARSE_SLICE).more;
+        }
+        if !more {
+            break;
+        }
+    }
+    for id in ids {
+        let (a, b) = (picture(threaded.get_mut(&id).unwrap()), picture(sliced.get_mut(&id).unwrap()));
+        assert!(a.contains("Alert"), "the alert trigger fired");
+        assert_eq!(a, b, "pane {id}");
+    }
+    // The golden inputs: every recorded pane frame, fed on the thread and directly.
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/tmux-agents/");
+    let mut names: Vec<String> = std::fs::read_dir(dir).unwrap().filter_map(|e| e.ok()?.file_name().to_str()?.strip_suffix(".raw").map(String::from)).collect();
+    names.sort();
+    assert!(!names.is_empty());
+    for name in names {
+        let raw = std::fs::read(format!("{dir}{name}.raw")).unwrap();
+        let (mut on, mut off) = (crate::screen::Screen::new(120, 40), crate::screen::Screen::new(120, 40));
+        test_feed(&mut on, &raw);
+        off.feed(&raw);
+        assert_eq!(untimed(&format!("{:?}", on.term().grid())), untimed(&format!("{:?}", off.term().grid())), "{name}");
+    }
+}
+
+#[test]
+fn only_plain_panes_are_eligible() {
+    let plain = || Pane::chunked_for_test(1, vec![b"x".to_vec()]);
+    let alive = |p: Pane| {
+        // The test pane's shell has exited; the thread takes only a live one.
+        let mut p = p;
+        p.exited = None;
+        p
+    };
+    let p = alive(plain());
+    assert!(p.parses_alone());
+    let mut gateway = plain();
+    gateway.gateway = true;
+    assert!(!gateway.thread_may_parse(), "a tmux gateway");
+    let mut tmux = plain();
+    tmux.hook_output_for_test(b"\x1bP1000p");
+    assert!(!tmux.thread_may_parse(), "tmux integration");
+    let mut ssh = plain();
+    ssh.hook_output_for_test(b"\x1bP2000pnone 1 YQ== - Yg==\n");
+    assert!(!ssh.thread_may_parse(), "SSH integration");
+    let mut conductor = plain();
+    conductor.conductor = Some(Box::new(crate::conductor::Conductor::new(crate::conductor::Setup::default(), None, "U")));
+    assert!(!conductor.thread_may_parse(), "a conductor");
+    let mut exited = plain();
+    exited.exited = Some(0);
+    assert!(!exited.thread_may_parse(), "an exited shell");
+    let dir = crate::test_tmp::TempDir::new("parse-thread");
+    let mut co = plain();
+    // Only Windows runs coprocesses.
+    match co.run_coprocess("echo x", false, dir.path(), std::sync::Arc::new(|| {})) {
+        Ok(()) => {
+            assert!(!co.thread_may_parse(), "a coprocess");
+            co.stop_coprocess();
+        }
+        Err(e) => assert!(cfg!(unix), "{e}"),
+    }
+    assert!(!Pane::browser(1, 80, 24, crate::browser::BrowserIo::default()).thread_may_parse(), "a browser pane");
+}
+
+#[test]
+fn an_exit_seen_by_the_thread_waits_for_the_tail() {
+    let mut pane = flood_pane(1);
+    // The drain cap would record the exit however much is unread once it passed.
+    pane.hold_exit_cap_for_test();
+    let mut panes: HashMap<PaneId, Pane> = HashMap::from([(1, pane)]);
+    let t = ParseThread::start_with(|| {});
+    reconcile(&t, &mut panes, &PREP);
+    assert!(t.has(1));
+    let mut cut_short = 0;
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        assert!(Instant::now() < end, "the thread never caught up");
+        let mut parsed = Parsed::new(0, Instant::now());
+        thread_turn(&t, &mut panes, &mut parsed);
+        let p = &panes[&1];
+        let unread = p.state().source.as_ref().is_some_and(|s| (&**s as &dyn Any).downcast_ref::<crate::pane::ChunkSource>().is_some_and(|c| c.len() > 0));
+        if unread {
+            cut_short += 1;
+            assert_eq!(p.exited, None, "no exit while output is unread");
+        }
+        if p.exited.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    assert!(cut_short >= 1, "the main thread looked while the thread still parsed");
+    let p = &panes[&1];
+    assert_eq!(p.exited, Some(0), "seen once everything was read");
+    assert!(!p.ended, "the thread never handles the end");
+    reconcile(&t, &mut panes, &PREP);
+    assert!(!t.has(1), "an exited pane goes back to the main thread for its end");
+    // The end action runs only on the main thread, after a turn's output: in pump_tail and
+    // the end timer, never on the thread.
+    let live = include_str!("../mod.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+    let tail = live.split("fn pump_tail(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+    assert!(tail.contains("self.handle_ended(event_loop)"));
+    let thread = include_str!("../parse_thread.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+    assert!(!thread.contains("handle_ended") && !thread.contains("session_exited"));
+}
+
+fn live_mod() -> &'static str {
+    include_str!("../mod.rs").split("#[cfg(test)]\nmod tests").next().unwrap()
+}
+
+fn fn_text<'a>(src: &'a str, head: &str) -> &'a str {
+    let rest = src.split(head).nth(1).unwrap_or_else(|| panic!("{head}"));
+    rest.split("\n    }\n").next().unwrap()
+}
+
+#[test]
+fn the_draw_reads_no_pane() {
+    let live = live_mod();
+    let render = fn_text(live, "fn render_frame(&mut self, timing: bool)");
+    // The frame is built with the thread held off every cell, and let go before the draw.
+    let hold = render.find("let hold = self.parse_thread.as_ref().map(ParseThread::hold_off);").expect("the hold");
+    let build = render.find("self.build_frame()").expect("the build");
+    let free = render.find("drop(hold);").expect("the hold ends");
+    let draw = render.find("let draw = ").expect("the draw closure");
+    assert!(hold < build && build < free && free < draw, "held over the build, free over the draw");
+    // The drawing and the present read no pane at all.
+    let closure = &render[draw..];
+    let closure = &closure[..closure.find("\n        };\n").expect("the closure ends")];
+    for banned in ["self.panes", "focused_pane(", "pane_cell(", "self.tabs", ".screen()", ".state()", ".own()"] {
+        assert!(!closure.contains(banned), "the drawing reads {banned}");
+    }
+    // The thread writes only what is behind a cell's lock: it names no pane field, and reaches
+    // a pane's state through `ScreenCell::lock` alone.
+    let thread = include_str!("../parse_thread.rs");
+    let run = thread.split("fn run(s: &Shared)").nth(1).unwrap().split("pub(super) fn reconcile(").next().unwrap();
+    for banned in ["Pane", ".pty", "self.", ".state()", ".screen()"] {
+        assert!(!run.contains(banned), "the thread's loop reaches {banned}");
+    }
+    assert!(run.contains("cell.lock()"));
+    // `ParseState` holds everything the thread's read path writes: `parse_plain` takes only it.
+    let pane = include_str!("../../pane.rs");
+    let plain = pane.split("pub fn parse_plain(st: &mut ParseState, mut chunk: Vec<u8>, fresh: usize) -> PlainRead {").nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(!plain.contains("self"), "parse_plain reads no pane");
+}
+
+#[test]
+fn the_switch_restores_the_old_path() {
+    let live = live_mod();
+    // The thread starts in one place, under the switch.
+    assert_eq!(live.matches("ParseThread::start(").count(), 1, "one way in");
+    let sync = fn_text(live, "fn sync_parse_thread(&mut self)");
+    let (on, start) = (sync.find("parse_while_drawing").expect("the switch"), sync.find("ParseThread::start(").unwrap());
+    assert!(on < start, "the thread only under the switch");
+    assert!(sync.contains("give_back_all"), "turned off, every pane comes back first");
+    // Off: no thread, and the slices read every pane before the tail.
+    let pump = fn_text(live, "fn pump_panes(&mut self, event_loop: &ActiveEventLoop) {");
+    assert!(pump.trim_end().ends_with("self.pump_tail(parsed, event_loop);"), "pump_panes ends in the tail");
+    assert!(pump.contains("if let Some(t) = &self.parse_thread"), "the thread's turn only when it runs");
+    // No worker is lent the panes during a frame any more.
+    assert!(!live.contains("spawn_scoped") && !live.contains("parse_meanwhile"));
+}
+
+#[test]
+fn a_parse_thread_panic_still_tears_down() {
+    struct Boom;
+    impl crate::screen_cell::OutputSource for Boom {
+        fn try_read(&self) -> Read {
+            panic!("a parse went wrong");
+        }
+        fn output_settled(&self) -> bool {
+            true
+        }
+        fn rearm_notify(&self) {}
+    }
+    let posts = Arc::new(AtomicUsize::new(0));
+    let n = posts.clone();
+    let t = ParseThread::start_with(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+    });
+    let mut st = ParseState::new(crate::screen::Screen::new(10, 4));
+    st.source = Some(Box::new(Boom));
+    t.adopt(1, ScreenCell::new(st), PREP);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !t.is_dead() {
+        assert!(Instant::now() < end, "the panic never reached the queue");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(posts.load(Ordering::SeqCst) >= 1, "the main thread is woken for it");
+    assert!(t.take_panic_for_test().is_some(), "the panic is kept for the main thread");
+    // Nothing waits on a dead thread.
+    assert!(!t.give_back(1) || true);
+    drop(t.hold_off());
+    // The main thread re-raises it through rejoin, which tears down first.
+    let thread = include_str!("../parse_thread.rs");
+    let take = thread.split("pub fn take_parsed(&self) -> Parsed {").nth(1).unwrap().split("\n    }\n").next().unwrap();
+    assert!(take.contains("super::rejoin::<()>(Err(e));"));
+    let live = live_mod();
+    let rejoin = live.split("fn rejoin<T>(").nth(1).unwrap().split("\n}\n").next().unwrap();
+    let (down, up) = (rejoin.find("teardown_process();").expect("teardown"), rejoin.find("resume_unwind(e)").expect("re-raise"));
+    assert!(down < up, "teardown before the re-raise, which skips the hook");
+    assert_eq!(live.matches("resume_unwind(").count(), 1, "no other re-raise skips it");
+}
+
+/// The text of a request whose trigger parameter is `\0`, or its kind.
+fn req_text(r: &Request) -> String {
+    match r {
+        Request::Trigger(t) => format!("{t:?}"),
+        other => format!("{other:?}"),
+    }
+}
+
+/// The line a request's text names (`L12`), if any.
+fn line_of(text: &str) -> Option<usize> {
+    let at = text.find(" L")?;
+    text[at + 2..].split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+fn trigger_pane() -> Pane {
+    // One line a read; the triggers fire on their words, and each names its line. Inject Data
+    // comes last: its text starts the next line, so it matches again on every line after it.
+    let words = ["HL", "SEND", "RUN", "CAP", "ALERT", "COPROC", "BUF", "PROF", "RPC", "plain"];
+    let chunks = (0..400).map(|i| format!("row L{i} {} end\r\n", if i == 395 { "INJ" } else { words[i % words.len()] }).into_bytes()).collect();
+    let p = Pane::chunked_for_test(1, chunks);
+    p.screen().set_triggers(
+        vec![
+            trig(r"L\d+ HL", "HighlightTrigger", "{#ff0000,#000000}"),
+            trig(r"L\d+ INJ", "iTermInjectTrigger", "[\\0]"),
+            trig(r"L\d+ SEND", "SendTextTrigger", "\\0"),
+            trig(r"L\d+ RUN", "ScriptTrigger", "echo \\0"),
+            trig(r"L\d+ CAP", "CaptureTrigger", ""),
+            trig(r"L\d+ ALERT", "AlertTrigger", "\\0"),
+            trig(r"L\d+ COPROC", "CoprocessTrigger", "cat \\0"),
+            trig(r"(L\d+) BUF", "iTermBufferInputTrigger", "0"),
+            trig(r"(L\d+) PROF", "iTermSetProfileBooleanTrigger", "Silence Bell\u{1}1"),
+            trig(r"(L\d+) RPC", "iTermRPCTrigger", "f()"),
+        ],
+        TriggerPrefs::default(),
+    );
+    p
+}
+
+/// Every `TriggerRequest` variant, and whether the thread stops for it (`must_act`).
+#[test]
+fn a_flood_with_triggers_gives_the_1_1_12_action_order() {
+    use TriggerRequest as T;
+    let s = String::new;
+    let all = [
+        (T::Alert { trigger: 0, text: s() }, false),
+        (T::Notify { trigger: 0, text: s() }, false),
+        (T::Bell, false),
+        (T::Bounce { until_active: false }, false),
+        (T::SendText(s()), true),
+        (T::RunCommand(s()), false),
+        (T::SetTitle(s()), false),
+        (T::TabStatus { status: s(), dot: s(), text: s() }, false),
+        (T::BufferInput(true), true),
+        (T::ProfileSetting { key: s(), on: true }, true),
+        (T::Coprocess { cmd: s(), silent: false }, true),
+        (T::Captured { needs_shell_integration: false }, false),
+        (T::CapturedCleared, false),
+        (T::OpenPasswordManager(s()), false),
+        (T::Unavailable { trigger: 0, title: s(), milestone: 0 }, false),
+        (T::EnterWorkgroup { param: s() }, false),
+        (T::ExitWorkgroup { leader_only: false }, false),
+        (T::Invoke { invocation: s(), captures: vec![], ranges: vec![], input: s(), line: 0 }, true),
+        (T::ParameterError { trigger: 0, text: s() }, false),
+        (T::TooSlow, false),
+        (T::SlowOffer { stats: s() }, false),
+        (T::PatternTooSlow { trigger: 0 }, false),
+    ];
+    for (r, stops) in &all {
+        assert_eq!(must_act(&Request::Trigger(r.clone())), *stops, "{r:?}");
+    }
+    // The slice path (1.1.12): the requests of each slice, taken after it.
+    let mut sliced = trigger_pane();
+    let mut want = Vec::new();
+    loop {
+        prep_for_pump(&mut sliced, &PREP);
+        let more = sliced.pump_until(Instant::now() + PARSE_SLICE).more;
+        want.extend(sliced.own_mut().take_requests().iter().map(req_text));
+        if !more {
+            break;
+        }
+    }
+    let kinds = ["Alert", "SendText", "RunCommand", "Captured", "Coprocess", "BufferInput", "ProfileSetting", "Invoke"];
+    for k in kinds {
+        assert!(want.iter().any(|w| w.contains(k)), "{k} fired: {:?}", &want[..want.len().min(12)]);
+    }
+    // The thread: the same requests in the same order, and one that must act is taken before
+    // the next line parses.
+    let t = ParseThread::start_with(|| {});
+    let mut panes = HashMap::from([(1, trigger_pane())]);
+    let mut got = Vec::new();
+    let mut late = Vec::new();
+    run_out(&t, &mut panes, |_, p| {
+        let asked = p.own_mut().take_requests();
+        let shown = p.own().text();
+        let last = shown.lines().filter(|l| l.contains("row L")).last().and_then(line_of);
+        for r in &asked {
+            let text = req_text(r);
+            if must_act(r) {
+                let at = line_of(&text).or_else(|| if let Request::Trigger(T::Invoke { input, .. }) = r { line_of(&format!(" {input}")) } else { None });
+                if at.is_some() && at != last {
+                    late.push((text.clone(), last));
+                }
+            }
+            got.push(text);
+        }
+    });
+    assert_eq!(got, want, "the same actions in the same order");
+    assert!(late.is_empty(), "acted after more output parsed: {late:?}");
+    let (a, b) = (picture(panes.get_mut(&1).unwrap()), picture(&mut sliced));
+    assert_eq!(a, b, "the highlights and the injected text land alike");
+    assert!(panes[&1].own().text().contains("[L395 INJ]"), "the injected text is on the screen");
+}
+
+/// The stream of a flood with `ESC P 1000 p` at `at`, then two control-mode lines, cut in 16
+/// KiB reads.
+fn tmux_flood(at: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+    let mut before = Vec::new();
+    let mut n = 0;
+    while before.len() < at {
+        before.extend_from_slice(format!("flood line {n}\r\n").as_bytes());
+        n += 1;
+    }
+    before.truncate(at);
+    let mut all = before.clone();
+    all.extend_from_slice(crate::tmux_hook::START);
+    all.extend_from_slice(b"%begin 1 1 0\n%end 1 1 0\n%output %1 after\n");
+    (all.chunks(16 * 1024).map(<[u8]>::to_vec).collect(), before)
+}
+
+#[test]
+fn a_tmux_entry_mid_flood_hands_the_pane_back() {
+    for at in [1, 4096, 1024 * 1024] {
+        let (chunks, before) = tmux_flood(at);
+        let mut p = Pane::chunked_for_test(1, chunks);
+        p.exited = None;
+        p.state().tap = Some(Vec::new());
+        let mut panes = HashMap::from([(1, p)]);
+        let t = ParseThread::start_with(|| {});
+        reconcile(&t, &mut panes, &PREP);
+        assert!(t.has(1));
+        run_out(&t, &mut panes, |_, _| {});
+        assert!(!t.has(1), "tmux integration took the pane back to the main thread");
+        let p = panes.get_mut(&1).unwrap();
+        let fed = p.state().tap.take().unwrap();
+        assert!(fed == before, "the screen got exactly the bytes before the entry (at {at}: {} of {})", fed.len(), before.len());
+        let tmux: Vec<String> = p.take_tmux().iter().map(|o| format!("{o:?}")).collect();
+        assert_eq!(tmux.first().map(String::as_str), Some("Enter"), "at {at}");
+        let lines: Vec<String> = tmux.iter().skip(1).cloned().collect();
+        assert!(lines.iter().any(|l| l.contains("37, 98, 101, 103, 105, 110")), "the %begin line came: {lines:?}");
+        assert!(lines.last().is_some_and(|l| l.contains("97, 102, 116, 101, 114")), "and the %output after it, last: {lines:?}");
+    }
+}
+
+/// A read that ends in what may begin an entry (a lone ESC, `ESC P 10`) keeps that end for the
+/// next read and stays on the thread, as the hooks would hold it.
+#[test]
+fn a_read_ending_in_a_possible_entry_stays_on_the_thread() {
+    let chunks: Vec<Vec<u8>> = vec![b"one \x1b".to_vec(), b"[31mred\x1b[0m two \x1bP10".to_vec(), b"x three\r\n".to_vec()];
+    let mut direct = crate::screen::Screen::new(80, 24);
+    direct.feed(&chunks.concat());
+    let mut p = Pane::chunked_for_test(1, chunks);
+    p.exited = None;
+    let mut panes = HashMap::from([(1, p)]);
+    let t = ParseThread::start_with(|| {});
+    reconcile(&t, &mut panes, &PREP);
+    t.drain_for_test();
+    reconcile(&t, &mut panes, &PREP);
+    assert!(t.has(1), "no entry began: the pane stays on the thread");
+    assert_eq!(untimed(&format!("{:?}", panes[&1].own().term().grid())), untimed(&format!("{:?}", direct.term().grid())));
+}
+
+/// A flood source that counts the reads made after the pane was told to leave.
+struct Counted {
+    left: Arc<Mutex<usize>>,
+    leave: Arc<Shared>,
+    after: Arc<AtomicUsize>,
+}
+
+impl crate::screen_cell::OutputSource for Counted {
+    fn try_read(&self) -> Read {
+        let mut n = self.left.lock().unwrap();
+        if *n == 0 {
+            return Read::Empty;
+        }
+        *n -= 1;
+        if self.leave.leave.load(Ordering::Acquire) != 0 {
+            self.after.fetch_add(1, Ordering::SeqCst);
+        }
+        Read::Data(("x".repeat(16 * 1024 - 2) + "\r\n").into_bytes())
+    }
+    fn output_settled(&self) -> bool {
+        true
+    }
+    fn rearm_notify(&self) {}
+}
+
+#[test]
+fn closing_a_pane_mid_parse_waits_one_slice_at_most() {
+    let t = ParseThread::start_with(|| {});
+    let (left, after) = (Arc::new(Mutex::new(4000)), Arc::new(AtomicUsize::new(0)));
+    let mut st = ParseState::new(crate::screen::Screen::new(80, 24));
+    st.source = Some(Box::new(Counted { left: left.clone(), leave: t.shared.clone(), after: after.clone() }));
+    let cell = ScreenCell::new(st);
+    t.adopt(7, cell.clone(), PREP);
+    t.wake(7);
+    let end = Instant::now() + Duration::from_secs(10);
+    while t.shared.lock().busy != Some(7) {
+        assert!(Instant::now() < end, "the thread never started on the pane");
+        std::thread::yield_now();
+    }
+    let started = Instant::now();
+    assert!(t.give_back(7));
+    let took = started.elapsed();
+    // The slice ends after the chunk it is in: at most that read overlaps the ask. The
+    // time is only a loose check (a loaded machine can hold any thread off for a while).
+    assert!(after.load(Ordering::SeqCst) <= 1, "reads began after the close asked: {}", after.load(Ordering::SeqCst));
+    assert!(took < Duration::from_secs(2), "the close waited {took:?}");
+    let now = *left.lock().unwrap();
+    assert!(now > 0, "it was mid-flood");
+    std::thread::sleep(Duration::from_millis(30));
+    assert_eq!(*left.lock().unwrap(), now, "nothing parses into a pane given back");
+    assert!(!t.has(7));
+    drop(cell);
+}
+
+#[test]
+fn one_wake_per_batch() {
+    // 64 MB in 16 KiB reads.
+    let line = "y".repeat(126) + "\r\n";
+    let chunk = line.repeat(128).into_bytes();
+    let mut st = ParseState::new(crate::screen::Screen::new(128, 24));
+    st.source = Some(Box::new(crate::pane::ChunkSource::new(vec![chunk; 4096])));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let n = posts.clone();
+    let t = ParseThread::start_with(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    t.adopt(1, ScreenCell::new(st), PREP);
+    let mut takes = 0;
+    let end = Instant::now() + Duration::from_secs(300);
+    loop {
+        assert!(Instant::now() < end, "the flood never parsed");
+        // A main thread that takes every result at once, so only the thread's own pacing holds.
+        std::thread::sleep(Duration::from_millis(1));
+        let parsed = t.take_parsed();
+        takes += 1;
+        if t.caught_up(1) && parsed.results.is_empty() {
+            break;
+        }
+    }
+    let frames = started.elapsed().as_secs_f64() / POST_GAP.as_secs_f64();
+    let posted = posts.load(Ordering::SeqCst);
+    assert!(posted as f64 <= frames + 2.0, "{posted} posts in {frames:.0} frame intervals ({takes} takes)");
+    assert!(posted >= 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_bytes_reach_the_screen_once_with_the_thread() {
+    use crate::host_client::tests::{reconnect, wait_direct};
+    for thread in [true, false] {
+        let (name, _host) = crate::host::tests::start_host(Duration::from_secs(1));
+        let t = thread.then(|| ParseThread::start_with(|| {}));
+        let waker = Waker::default();
+        waker.set(t.as_ref());
+        let notify = || -> crate::platform::pty::Notify {
+            let w = waker.clone();
+            Arc::new(move || {
+                w.wake(1);
+            })
+        };
+        let mut c = reconnect(&name);
+        c.set_direct(true);
+        let hp = c.launch("/bin/sh -c 'stty -opost; i=0; while :; do i=$((i+1)); echo $i; done'", None, &[], 80, 24, notify()).unwrap();
+        let (id, pid) = (hp.id(), hp.pid());
+        // The shell dies with the test, however it ends.
+        crate::test_tmp::track(pid);
+        let mut all = Vec::new();
+        let mut hp = Some(hp);
+        for round in 0..=20 {
+            let h = hp.take().unwrap();
+            wait_direct(&h);
+            let p = Pane::io_for_test(1, crate::pane::Io::Hosted(h), 80, 24);
+            p.state().tap = Some(Vec::new());
+            let mut panes = HashMap::from([(1, p)]);
+            if let Some(t) = &t {
+                reconcile(t, &mut panes, &PREP);
+                assert!(t.has(1), "the hosted pane parses on the thread");
+            }
+            // At least 64 KiB reach the screen, from the thread or from the slices.
+            let end = Instant::now() + Duration::from_secs(60);
+            while panes[&1].state().tap.as_ref().unwrap().len() < 64 * 1024 {
+                assert!(Instant::now() < end, "the output never came");
+                match &t {
+                    Some(_) => std::thread::sleep(Duration::from_millis(2)),
+                    None => {
+                        panes.get_mut(&1).unwrap().pump_until(Instant::now() + PARSE_SLICE);
+                    }
+                }
+            }
+            let mut p = panes.remove(&1).unwrap();
+            if let Some(t) = &t {
+                // A closing or quitting pane: the thread lets go before the read is handed back.
+                t.give_back(1);
+                p.take_source_back();
+            }
+            if round == 20 {
+                c.kill_all();
+                all.extend(p.state().tap.take().unwrap());
+                break;
+            }
+            assert!(p.hand_back_direct_read(), "round {round}");
+            all.extend(p.state().tap.take().unwrap());
+            let Some(crate::pane::Io::Hosted(h)) = p.take_pty_for_test() else { unreachable!() };
+            let at = h.offset();
+            let mut h = h;
+            h.detach();
+            drop(h);
+            c.close();
+            c = reconnect(&name);
+            c.set_direct(true);
+            let (q, from, dropped) = c.attach(id, pid, at, notify()).unwrap();
+            assert_eq!((from, dropped), (at, false));
+            hp = Some(q);
+        }
+        let text = String::from_utf8(all).unwrap();
+        let lines: Vec<&str> = text.split('\n').collect();
+        // The last line may still be coming.
+        for (i, l) in lines[..lines.len() - 1].iter().enumerate() {
+            assert_eq!(*l, (i + 1).to_string(), "line {} (thread {thread})", i + 1);
+        }
+        assert!(lines.len() > 20_000, "{} lines (thread {thread})", lines.len());
+    }
+}

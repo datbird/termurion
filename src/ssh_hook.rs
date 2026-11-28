@@ -14,7 +14,7 @@ pub const START: &[u8] = b"\x1bP2000p";
 
 /// What begins an OSC 134 (framer.py's `send_esc`), which outside a hooked parser means a
 /// framer found mid-stream (`T:2742-2759`).
-const OSC134: &[u8] = b"\x1b]134;";
+pub const OSC134: &[u8] = b"\x1b]134;";
 
 /// The longest OSC 134 the hook waits for outside a parser (Termurion's, F27): the longest
 /// recovery line is a saved value of `ssh_recovery::VALUE_MAX`. A longer one is output.
@@ -323,6 +323,29 @@ impl Hook {
 
     pub fn active(&self) -> bool {
         self.parser.is_some()
+    }
+
+    /// Not hooked, not recovering and holding nothing: output only passes through.
+    pub fn idle(&self) -> bool {
+        self.parser.is_none() && self.recovery == Recovery::None && self.held.is_empty()
+    }
+
+    /// How much of `data`, from its start, this hook would pass to the screen as it is, holding
+    /// nothing back and changing nothing: up to a start or a recovery OSC, or the tail that may
+    /// begin one. 0 while it holds bytes or reads a conductor.
+    pub fn plain_until(&self, data: &[u8]) -> usize {
+        if !self.idle() {
+            return 0;
+        }
+        let hooks = self.depth <= MAX_DEPTH;
+        let recovers = hooks && self.recovery_allowed();
+        let (start, osc) = find_triggers(data, hooks, recovers);
+        if let Some(k) = [start, osc].into_iter().flatten().min() {
+            return k;
+        }
+        let tail = |prefix: &[u8]| (1..prefix.len()).rev().find(|n| data.ends_with(&prefix[..*n])).unwrap_or(0);
+        let keep = if !hooks { 0 } else if recovers { tail(START).max(tail(OSC134)) } else { tail(START) };
+        data.len() - keep
     }
 
     /// Leaves the conductor without an `unhook` (iTerm2's forced unhook): what follows is

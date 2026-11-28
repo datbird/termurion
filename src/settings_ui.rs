@@ -811,7 +811,7 @@ impl SettingsWindow {
         self.host.event(event)
     }
 
-    pub fn redraw(&mut self, store: &mut Store, globals: &mut Globals, snippets: &mut crate::snippets::Store, fx_store: &mut crate::fx_store::Store, fx_screen: Option<&crate::screen::Screen>) -> Edit {
+    pub fn redraw(&mut self, store: &mut Store, globals: &mut Globals, snippets: &mut crate::snippets::Store, fx_store: &mut crate::fx_store::Store, fx_screen: crate::settings_fx_profiles::Preview<'_>) -> Edit {
         let mut edit = Edit::None;
         let owner = self.host.hwnd();
         let selected = self.selected.get_or_insert_with(|| store.default_guid.clone()).clone();

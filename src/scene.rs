@@ -10600,7 +10600,9 @@ pub(crate) mod agent_box_tests {
         baseline_cases_via(None)
     }
 
-    /// `baseline_cases`, drawn through a row cache (with row reuse on) when one is given.
+    /// `baseline_cases`, drawn through a row cache (with row reuse on) when one is given. The
+    /// output reaches each screen through a parse thread, as Parse While Drawing parses a pane
+    /// (`parse_thread::test_feed`), unless the test turned that off.
     pub(crate) fn baseline_cases_via(cache: Option<&mut crate::scene_rows::RowCache>) -> Vec<(String, Frame, bool)> {
         use alacritty_terminal::index::{Column, Line, Point, Side};
         use alacritty_terminal::selection::{Selection, SelectionType};
@@ -10622,7 +10624,7 @@ pub(crate) mod agent_box_tests {
 
         let mut s = crate::screen::Screen::new(80, 24);
         for n in 0..200 {
-            s.feed(format!("line {n} of the scroll\r\n").as_bytes());
+            crate::app::parse_thread::test_feed(&mut s, format!("line {n} of the scroll\r\n").as_bytes());
             if n == 100 {
                 cases.push(("scroll-chunk-100".into(), plain(&s), true));
             }
@@ -10632,7 +10634,7 @@ pub(crate) mod agent_box_tests {
         cases.push(("scroll-back-7".into(), plain(&s), true));
 
         let mut s = crate::screen::Screen::new(30, 6);
-        s.feed(b"first line here\r\nsecond \x1b[1;31mred bold\x1b[0m line\r\nthird\x1b[4m under\x1b[0m\r\nlink \x1b]8;;http://x\x07here\x1b]8;;\x07 ok");
+        crate::app::parse_thread::test_feed(&mut s, b"first line here\r\nsecond \x1b[1;31mred bold\x1b[0m line\r\nthird\x1b[4m under\x1b[0m\r\nlink \x1b]8;;http://x\x07here\x1b]8;;\x07 ok");
         s.term_mut().selection = Some(Selection::new(SelectionType::Simple, p(0, 3), Side::Left));
         s.term_mut().selection.as_mut().unwrap().update(p(2, 4), Side::Right);
         cases.push(("selection".into(), plain(&s), false));
@@ -10653,37 +10655,37 @@ pub(crate) mod agent_box_tests {
         cases.push(("extra-selection".into(), draw_of(&s, true, &CursorLook::shown(true), &DrawPrefs::default(), Some(&h)), false));
 
         let mut s = crate::screen::Screen::new(30, 6);
-        s.feed(b"\x1b[41m  red \x1b[44m blue\x1b[0m\r\n\x1b[42mgreen\x1b[0m cursor\x1b[2;8H");
+        crate::app::parse_thread::test_feed(&mut s, b"\x1b[41m  red \x1b[44m blue\x1b[0m\r\n\x1b[42mgreen\x1b[0m cursor\x1b[2;8H");
         let mut look = CursorLook::shown(true);
         look.smart = Some((0.5, 0.5));
         cases.push(("block-cursor-smart".into(), draw_of(&s, true, &look, &DrawPrefs::default(), None), false));
         cases.push(("block-cursor-plain".into(), plain(&s), false));
 
         let mut s = crate::screen::Screen::new(30, 6);
-        s.feed(b"text above\r\n");
+        crate::app::parse_thread::test_feed(&mut s, b"text above\r\n");
         let img = crate::images::Image { width_px: 20, height_px: 20, cols: 3, rows: 2, frames: vec![crate::images::Frame { rgba: std::sync::Arc::new(vec![9; 20 * 20 * 4]), delay_ms: 0 }], broken: false, keep_aspect: false, uid: 0, filename: None, paused: None };
         s.place_image(img, true);
-        s.feed(b"text below the picture\r\nmore");
+        crate::app::parse_thread::test_feed(&mut s, b"text below the picture\r\nmore");
         cases.push(("image-with-text-below".into(), plain(&s), true));
 
         let mut s = crate::screen::Screen::new(30, 4);
-        s.feed(b"\x1b[31mdefault red\x1b[0m\r\n\x1b]4;1;rgb:00/ff/00\x07\x1b[31mnow green\x1b[0m\r\n\x1b[48;5;1mbg one\x1b[0m");
+        crate::app::parse_thread::test_feed(&mut s, b"\x1b[31mdefault red\x1b[0m\r\n\x1b]4;1;rgb:00/ff/00\x07\x1b[31mnow green\x1b[0m\r\n\x1b[48;5;1mbg one\x1b[0m");
         cases.push(("osc4-palette".into(), plain(&s), false));
 
         let mut s = crate::screen::Screen::new(30, 5);
-        s.feed("ascii \u{4e2d}\u{6587}\u{5b57} wide\r\n\u{ff21}\u{ff22}x\u{1f600}y\r\nab \u{5d0}\u{5d1}\u{5d2} cd\r\n\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629} end".as_bytes());
+        crate::app::parse_thread::test_feed(&mut s, "ascii \u{4e2d}\u{6587}\u{5b57} wide\r\n\u{ff21}\u{ff22}x\u{1f600}y\r\nab \u{5d0}\u{5d1}\u{5d2} cd\r\n\u{627}\u{644}\u{639}\u{631}\u{628}\u{64a}\u{629} end".as_bytes());
         cases.push(("cjk-rtl".into(), plain(&s), false));
 
         // A pane whose top is half a pixel down (a margin at 125% scale): underlines and strikes
         // still snap to whole device pixels.
         let mut s = crate::screen::Screen::new(30, 6);
-        s.feed(b"\x1b[4munder\x1b[0m line\r\n\x1b[9mstruck\x1b[0m line\r\n\x1b[4;9mboth\x1b[0m\r\n\x1b[4:3mcurly\x1b[0m");
+        crate::app::parse_thread::test_feed(&mut s, b"\x1b[4munder\x1b[0m line\r\n\x1b[9mstruck\x1b[0m line\r\n\x1b[4;9mboth\x1b[0m\r\n\x1b[4:3mcurly\x1b[0m");
         let mut f = Frame::default();
         pane_with(&mut f, &s, crate::layout::Rect { y: 6.5, ..rect }, cell, true, &CursorLook::shown(true), &DrawPrefs::default(), None, face, None);
         cases.push(("fractional-top".into(), f, false));
 
         let mut s = crate::screen::Screen::new(30, 6);
-        s.feed("\u{250c}\u{2500}\u{2500}\u{252c}\u{2500}\u{2510}\r\n\u{2502}ab\u{2502}cd\u{2502}\r\n\u{2514}\u{2500}\u{2500}\u{2534}\u{2500}\u{2518}\r\n\u{e0b0}\u{e0b2}\u{e0b4} \u{2588}\u{2591}\u{2592}".as_bytes());
+        crate::app::parse_thread::test_feed(&mut s, "\u{250c}\u{2500}\u{2500}\u{252c}\u{2500}\u{2510}\r\n\u{2502}ab\u{2502}cd\u{2502}\r\n\u{2514}\u{2500}\u{2500}\u{2534}\u{2500}\u{2518}\r\n\u{e0b0}\u{e0b2}\u{e0b4} \u{2588}\u{2591}\u{2592}".as_bytes());
         cases.push(("box-and-powerline".into(), plain(&s), false));
         let pl = DrawPrefs { powerline: true, ..DrawPrefs::default() };
         cases.push(("box-and-powerline-on".into(), draw_of(&s, true, &CursorLook::shown(true), &pl, None), false));
@@ -10700,7 +10702,7 @@ pub(crate) mod agent_box_tests {
                 rows = rows.max(n[2] + n[4]);
             }
             let mut s = crate::screen::Screen::new(cols, rows + 1);
-            s.feed(&std::fs::read(format!("{dir}{name}.raw")).unwrap());
+            crate::app::parse_thread::test_feed(&mut s, &std::fs::read(format!("{dir}{name}.raw")).unwrap());
             cases.push((format!("tmux-{name}"), plain(&s), true));
         }
         cases
@@ -10710,6 +10712,17 @@ pub(crate) mod agent_box_tests {
     /// the big ones. `TERMURION_BLESS=1` rewrites the fixtures.
     #[test]
     fn pane_frames_match_the_recorded_baseline() {
+        check_the_baseline();
+    }
+
+    /// The same frames with Parse While Drawing off: the output is fed on this thread.
+    #[test]
+    fn pane_frames_match_the_recorded_baseline_without_the_parse_thread() {
+        crate::app::parse_thread::feeds_on_thread(false);
+        check_the_baseline();
+    }
+
+    fn check_the_baseline() {
         // Text of each frame; the picture's id comes from a counter every test shares: zero it.
         let cases: Vec<(String, String, bool)> = baseline_cases()
             .into_iter()
