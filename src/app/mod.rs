@@ -795,6 +795,10 @@ pub struct App {
     /// The hold the RedrawRequested arm took before following up the thread's batch, handed to
     /// `render_frame`, which lets it go before the draw.
     frame_hold: Option<parse_thread::HoldOff>,
+    /// The window whose RedrawRequested arm follows up the parse thread's batch now. The frame it
+    /// is about to build shows that output, so the pacer's yes for it builds this frame anew
+    /// instead of asking for one more (`paced_draw`).
+    drawing: Option<WindowId>,
     /// How many times `about_to_wait` ran. A window that painted at the count it shows now is in
     /// Windows' title-bar drag, whose modal loop has no `about_to_wait`.
     waits: u64,
@@ -2702,6 +2706,7 @@ pub fn run() {
         parse_waker: Default::default(),
         thread_prep: None,
         frame_hold: None,
+        drawing: None,
         // Above a new window's `painted_at`: its first paint only draws.
         waits: 1,
         jobs,
@@ -9052,7 +9057,9 @@ impl ApplicationHandler<UserEvent> for App {
                 // the frame's build, so nothing parses between the two. The tail can close
                 // this window.
                 let hold = self.parse_thread.as_ref().map(ParseThread::hold_off);
+                self.drawing = Some(id);
                 self.thread_tail(event_loop);
+                self.drawing = None;
                 // A tab or pane change in this window ends or shows Instant Replay.
                 self.replay_follow_focus(event_loop);
                 // Closing a loaded recording's pane there can close this window and make

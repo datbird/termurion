@@ -125,7 +125,7 @@ impl App {
         let here_hz = self.gpu.as_ref().and_then(|g| g.display_hz);
         if let Some((gap, typing)) = self.output_decision(&front, &back, outputs, active, now, with_output, here_hz)
             && self.pacer.output(now, gap, typing) {
-                self.redraw_here();
+                self.draw_output_here();
                 drew = true;
             }
         let parked: Vec<(u64, Vec<PaneId>, Vec<PaneId>, Option<f64>)> = self
@@ -151,6 +151,16 @@ impl App {
         // The screenshot panel's buttons follow the pane's selection.
         if let Some(s) = self.shot.as_ref().filter(|_| drew) {
             s.window.request_redraw();
+        }
+    }
+
+    /// The pacer said the current window draws its output now. Inside that window's own frame
+    /// (`drawing`) the frame being built shows it: it only builds anew. A request there would
+    /// draw a second frame right after it, past the pacer, on every batch of a flood.
+    fn draw_output_here(&self) {
+        match &self.gpu {
+            Some(g) if in_own_frame(self.drawing, g.window.id()) => g.scene.changed(),
+            _ => self.redraw_here(),
         }
     }
 
@@ -251,6 +261,11 @@ impl App {
     }
 }
 
+/// Output reaches `window` while that window's own frame follows up the parse thread's batch.
+fn in_own_frame<W: PartialEq>(drawing: Option<W>, window: W) -> bool {
+    drawing == Some(window)
+}
+
 /// The current window's `window_on_screen`: the resident one never is, whatever the window
 /// system says (winit on Wayland answers None for a window it never mapped; review N1, N2).
 pub(super) fn current_on_screen(resident: bool, visible: Option<bool>, minimized: Option<bool>, shown: Option<bool>) -> bool {
@@ -349,6 +364,45 @@ mod tests {
         assert_eq!(asked, 1);
         assert_eq!(forced_frame(Some(t), Duration::ZERO, now, || asked += 1), None);
         assert_eq!(asked, 1);
+    }
+
+    /// A flood: output reaches the loop every millisecond and every frame's follow-up of the
+    /// parse thread's batch finds more. That frame shows it, so frames stay at the pacer's rate.
+    /// Asking for a frame from there drew one more right after each paced frame (Task 14b: 82
+    /// frames a second on a 60 Hz display).
+    #[test]
+    fn a_frame_that_shows_its_follow_up_asks_for_no_other() {
+        let frames = |own: bool| {
+            let mut pacer = cadence::Pacer::default();
+            let gap = Duration::from_micros(15_667);
+            let t0 = Instant::now();
+            let (mut t, mut asked, mut frames) = (t0, false, 0);
+            while t < t0 + Duration::from_secs(1) {
+                asked |= pacer.output(t, gap, false) || pacer.take_due(t);
+                if !asked {
+                    t += Duration::from_millis(1);
+                    continue;
+                }
+                // The frame: its follow-up has output, then it draws for 8 ms.
+                asked = pacer.output(t, gap, false) && !in_own_frame(own.then_some(1), 1);
+                pacer.drew(t);
+                frames += 1;
+                t += Duration::from_millis(8);
+            }
+            frames
+        };
+        assert!(frames(true) <= 64, "{} frames in a second at a 15.7 ms gap", frames(true));
+        assert!(frames(false) > 64, "the model draws the extra frames when the follow-up asks: {}", frames(false));
+        // The app does what the model does: the arm marks its window around the follow-up, and
+        // the pacer's yes goes through the check.
+        let src = include_str!("mod.rs");
+        let arm = &src[src.find("WindowEvent::RedrawRequested => {\n                // Windows' title-bar").unwrap()..];
+        let arm = &arm[..arm.find("self.replay_follow_focus").unwrap()];
+        assert!(arm.contains("self.drawing = Some(id);\n                self.thread_tail(event_loop);\n                self.drawing = None;"), "{arm}");
+        let me = include_str!("frames_ui.rs");
+        let body = &me[me.find("fn paced_draw(").unwrap()..];
+        let body = &body[..body.find("let parked").unwrap()];
+        assert!(body.contains("self.draw_output_here()") && !body.contains("self.redraw_here()"));
     }
 
     /// A burst of output wakes inside one frame draws once; the rest wait for the due time.
