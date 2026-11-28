@@ -102,6 +102,11 @@ pub(super) const POST_GAP: Duration = Duration::from_micros(8_333);
 /// (a flood's own post may land before the echo, so a one-shot flag was not enough).
 pub(super) const TYPED_WINDOW: Duration = Duration::from_millis(50);
 
+/// Inside the typed window, the shortest time between two posts: a held key refreshes the window
+/// for as long as it is down, and a post per wake would come back. At most 250 a second, and an
+/// echo waits less than a frame.
+pub(super) const TYPED_SPACING: Duration = Duration::from_millis(4);
+
 struct Adopted {
     id: PaneId,
     cell: ScreenCell,
@@ -150,8 +155,14 @@ impl Queue {
             return None;
         }
         let now = Instant::now();
-        let urgent = self.typed_at.is_some_and(|t| now < t + TYPED_WINDOW) || self.results.iter().any(|(id, _)| self.panes.iter().any(|a| a.id == *id && a.stopped));
-        Some(if urgent { now } else { self.last_post.map_or(now, |t| t + self.gap) })
+        let stopped = self.results.iter().any(|(id, _)| self.panes.iter().any(|a| a.id == *id && a.stopped));
+        if stopped {
+            return Some(now);
+        }
+        if self.typed_at.is_some_and(|t| now < t + TYPED_WINDOW) {
+            return Some(self.last_post.map_or(now, |t| (t + TYPED_SPACING).max(now)));
+        }
+        Some(self.last_post.map_or(now, |t| t + self.gap))
     }
 }
 
@@ -568,7 +579,7 @@ fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() 
         if !st.carry.is_empty() {
             let mut held = std::mem::take(&mut st.carry);
             held.extend_from_slice(&chunk);
-            chunk = held;
+            crate::pty_budget::recycle(std::mem::replace(&mut chunk, held));
         }
         let asked = st.own().requests.len();
         #[cfg(test)]

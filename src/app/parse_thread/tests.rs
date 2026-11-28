@@ -824,16 +824,39 @@ fn a_typed_echo_posts_at_once_inside_the_gap() {
 fn a_typed_echo_after_an_unrelated_flood_post_still_posts_at_once() {
     let (t, queue, times) = timed_thread(false);
     first_post_taken(&t, &queue, &times);
-    // A flood post lands first (at the gap's end) and is taken; the key and its echo follow.
+    // The key, then flood output whose post lands first and is taken; the echo follows inside
+    // the window and must not wait for the gap (a flag the flood's post cleared made it wait).
+    t.note_typed();
     push(&t, &queue, b"flood\r\n");
     wait_posts(&times, 2);
     let _ = t.take_parsed();
-    std::thread::sleep(Duration::from_millis(20));
-    t.note_typed();
     let pushed = push(&t, &queue, b"echo\r\n");
     wait_posts(&times, 3);
     let late = times.lock().unwrap()[2] - pushed;
-    assert!(late < SOON, "the echo waited {late:?} after a flood post cleared nothing it needed");
+    assert!(late < SOON, "the echo waited {late:?} after a flood post");
+}
+
+#[test]
+fn a_held_key_does_not_make_every_wake_a_post() {
+    let (t, queue, times) = timed_thread(false);
+    first_post_taken(&t, &queue, &times);
+    times.lock().unwrap().clear();
+    let started = Instant::now();
+    let mut last_key = started - Duration::from_secs(1);
+    while started.elapsed() < Duration::from_millis(600) {
+        // Auto-repeat: the key refreshes the window every 30 ms.
+        if last_key.elapsed() >= Duration::from_millis(30) {
+            t.note_typed();
+            last_key = Instant::now();
+        }
+        push(&t, &queue, b"flood\r\n");
+        let _ = t.take_parsed();
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let posted = times.lock().unwrap().len();
+    let limit = (250.0 * started.elapsed().as_secs_f64()) as usize + 2;
+    assert!(posted <= limit, "{posted} posts in {:?} under a held key (limit {limit})", started.elapsed());
+    assert!(posted >= 20, "a held key still posts: {posted}");
 }
 
 #[test]
@@ -866,10 +889,12 @@ fn post_at_rules() {
     q.last_post = Some(Instant::now());
     assert!(q.post_at().unwrap() > Instant::now() + SOON, "a batch inside the gap is held");
     q.typed_at = Some(Instant::now());
+    q.last_post = Some(Instant::now() - TYPED_SPACING);
     assert!(q.post_at().unwrap() <= Instant::now());
-    // A key's window is not one-shot: a post in between does not end it.
+    // A key's window is not one-shot, and posts inside it keep their spacing.
     q.last_post = Some(Instant::now());
-    assert!(q.post_at().unwrap() <= Instant::now());
+    let at = q.post_at().unwrap();
+    assert!(at > Instant::now() && at <= Instant::now() + TYPED_SPACING, "spaced, not held to the gap");
     q.typed_at = Some(Instant::now() - TYPED_WINDOW - Duration::from_millis(10));
     assert!(q.post_at().unwrap() > Instant::now() + SOON);
     // A stopped pane with no adopted entry is not stopped; with one, it is.
