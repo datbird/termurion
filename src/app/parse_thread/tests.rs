@@ -684,6 +684,62 @@ fn hold_race(t: &Arc<ParseThread>) {
     }
 }
 
+/// A source another thread fills, as a pty reader does: empty whenever the parse has caught up.
+struct Trickle(Arc<Mutex<VecDeque<Vec<u8>>>>);
+
+impl crate::screen_cell::OutputSource for Trickle {
+    fn try_read(&self) -> Read {
+        self.0.lock().unwrap().pop_front().map_or(Read::Empty, Read::Data)
+    }
+    fn output_settled(&self) -> bool {
+        true
+    }
+    fn rearm_notify(&self) {}
+}
+
+#[test]
+fn a_flood_in_small_pieces_posts_once_a_gap() {
+    // macOS reads a flood about 1 KiB at a time, and the thread catches up after nearly every
+    // read. Each catch-up posted at once: 2,400 main-thread wakes a second (Task 14b).
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let mut st = ParseState::new(crate::screen::Screen::new(128, 24));
+    st.source = Some(Box::new(Trickle(queue.clone())));
+    let posts = Arc::new(AtomicUsize::new(0));
+    let n = posts.clone();
+    let t = ParseThread::start_with(move || {
+        n.fetch_add(1, Ordering::SeqCst);
+    });
+    t.adopt(1, ScreenCell::new(st), PREP);
+    t.drain_for_test();
+    let _ = t.take_parsed();
+    let before = posts.load(Ordering::SeqCst);
+    let line = ("z".repeat(62) + "\r\n").into_bytes();
+    let started = Instant::now();
+    let mut pieces = 0;
+    while started.elapsed() < Duration::from_millis(600) {
+        queue.lock().unwrap().push_back(line.clone());
+        t.wake(1);
+        pieces += 1;
+        // A main thread that takes every result at once, so only the thread's own pacing holds.
+        let _ = t.take_parsed();
+        std::thread::sleep(Duration::from_micros(100));
+    }
+    let gaps = started.elapsed().as_secs_f64() / POST_GAP.as_secs_f64();
+    let posted = posts.load(Ordering::SeqCst) - before;
+    assert!(posted as f64 <= gaps + 2.0, "{posted} posts for {pieces} pieces in {gaps:.0} gaps");
+    assert!(posted >= 1);
+    // The last batch is posted at the gap's end, with nothing more coming and nobody asking.
+    let _ = t.take_parsed();
+    let held = posts.load(Ordering::SeqCst);
+    queue.lock().unwrap().push_back(line.clone());
+    t.wake(1);
+    let end = Instant::now() + Duration::from_secs(5);
+    while posts.load(Ordering::SeqCst) == held {
+        assert!(Instant::now() < end, "a batch the gap held back was never posted");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 #[test]
 fn one_wake_per_batch() {
     // 64 MB in 16 KiB reads.

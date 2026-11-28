@@ -92,8 +92,10 @@ pub(super) fn must_act(r: &Request) -> bool {
     }
 }
 
-/// The longest the thread waits between two posts while it still has output to parse (a 120 Hz
-/// frame). Once it has caught up it posts at once.
+/// The shortest time between two posts (a 120 Hz frame). The first batch after a quiet spell
+/// posts at once; a batch inside the gap waits for its end, caught up or not. A flood read in
+/// small pieces catches up after nearly every one, and a post for each woke the main thread
+/// thousands of times a second (Task 14b).
 pub(super) const POST_GAP: Duration = Duration::from_micros(8_333);
 
 struct Adopted {
@@ -130,6 +132,27 @@ impl Queue {
     fn find(&mut self, id: PaneId) -> Option<&mut Adopted> {
         self.panes.iter_mut().find(|a| a.id == id)
     }
+
+    /// When the results waiting go to the main thread: one `POST_GAP` after the last post. None
+    /// while there are none, or a post is on its way.
+    fn post_at(&self) -> Option<Instant> {
+        (!self.results.is_empty() && !self.posted && !self.dead).then(|| self.last_post.map_or_else(Instant::now, |t| t + POST_GAP))
+    }
+}
+
+/// Posts the waiting results once their time has come. The queue is unlocked for the post.
+fn post_if_due<'a>(s: &'a Shared, mut q: MutexGuard<'a, Queue>) -> MutexGuard<'a, Queue> {
+    // `now` after `at`: with no post yet, `at` is the time it was asked.
+    let at = q.post_at();
+    let now = Instant::now();
+    if at.is_some_and(|at| at <= now) {
+        q.posted = true;
+        q.last_post = Some(now);
+        drop(q);
+        (s.post)();
+        q = s.lock();
+    }
+    q
 }
 
 struct Shared {
@@ -450,6 +473,7 @@ fn run(s: &Shared) {
                 if q.stop {
                     return;
                 }
+                q = post_if_due(s, q);
                 let held = s.pause.load(Ordering::Acquire) > 0;
                 if !held && let Some(k) = q.pick(s.leave.load(Ordering::Acquire)) {
                     break k;
@@ -461,10 +485,12 @@ fn run(s: &Shared) {
                 // An owed pane skipped (held off, given back, or another thread waits for its cell)
                 // has output still: look again soon, since its reader may be parked at a full
                 // budget and send no notify. That wait may already be over, so this does not ask.
-                q = if q.panes.iter().any(|a| a.owed && !a.stopped) {
-                    s.work.wait_timeout(q, Duration::from_micros(200)).unwrap_or_else(|e| e.into_inner()).0
-                } else {
-                    s.work.wait(q).unwrap_or_else(|e| e.into_inner())
+                // Results the gap holds back wake the thread at its end.
+                let look = q.panes.iter().any(|a| a.owed && !a.stopped).then_some(Duration::from_micros(200));
+                let post = q.post_at().map(|at| at.saturating_duration_since(Instant::now()));
+                q = match [look, post].into_iter().flatten().min() {
+                    Some(d) => s.work.wait_timeout(q, d).unwrap_or_else(|e| e.into_inner()).0,
+                    None => s.work.wait(q).unwrap_or_else(|e| e.into_inner()),
                 };
             };
             // Last in the rotation from now on, so a flood in one pane cannot starve the others.
@@ -494,16 +520,8 @@ fn run(s: &Shared) {
             }
         }
         s.done.notify_all();
-        // One post per batch: none while one waits, and at most one a frame while output is owed
-        // (a pane another thread waits for is owed still, not idle).
-        let idle = !q.panes.iter().any(|a| a.owed && !a.stopped);
-        let due = idle || q.last_post.is_none_or(|t| t.elapsed() >= POST_GAP);
-        if !q.results.is_empty() && !q.posted && due {
-            q.posted = true;
-            q.last_post = Some(Instant::now());
-            drop(q);
-            (s.post)();
-        }
+        // One post per batch: none while one waits, and at most one per `POST_GAP`.
+        drop(post_if_due(s, q));
     }
 }
 
