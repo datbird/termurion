@@ -632,6 +632,9 @@ fn the_main_thread_waits_one_chunk_at_most() {
     // runs the whole suite at once.
     assert!(worst < PARSE_SLICE.max(chunk) + Duration::from_millis(10), "a lock waited {worst:?} (median {median:?}, longest read {chunk:?}, {} locks, top {:?})", waits.len(), &waits[waits.len().saturating_sub(8)..]);
     assert!(median < Duration::from_millis(1), "median wait {median:?}");
+    // The tail on a quiet machine: waits of two or three slices would show here.
+    let p99 = waits[waits.len() * 99 / 100];
+    assert!(p99 < PARSE_SLICE.max(chunk) + Duration::from_millis(2), "the 99th percentile wait is {p99:?} (longest read {chunk:?})");
 }
 
 /// A hold that ends just as the thread decides to wait: the thread is stopped at its wait
@@ -640,7 +643,27 @@ fn the_main_thread_waits_one_chunk_at_most() {
 /// hold's own release (or the timed look) can wake the thread. The pane must parse soon.
 #[test]
 fn a_hold_released_at_the_wait_still_wakes_the_thread() {
+    // A hard limit: a regression fails here instead of hanging the run.
     let t = Arc::new(ParseThread::start_with(|| {}));
+    let (done, finished) = std::sync::mpsc::channel();
+    let body = {
+        let t = t.clone();
+        std::thread::spawn(move || {
+            hold_race(&t);
+            let _ = done.send(());
+        })
+    };
+    match finished.recv_timeout(Duration::from_secs(30)) {
+        Ok(()) => body.join().unwrap(),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::panic::resume_unwind(body.join().unwrap_err()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            t.gate_for_test(false);
+            panic!("the hold race test did not finish within 30 s");
+        }
+    }
+}
+
+fn hold_race(t: &Arc<ParseThread>) {
     let mut st = ParseState::new(crate::screen::Screen::new(80, 24));
     st.source = Some(Box::new(crate::pane::ChunkSource::new(vec![b"after the hold\r\n".to_vec(); 50])));
     let cell = ScreenCell::new(st);

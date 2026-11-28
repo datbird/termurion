@@ -164,12 +164,14 @@ impl Shared {
         self.q.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Test only: with the gate armed, waits there (the queue still locked) until it opens.
+    /// Test only: with the gate armed, a hold out and an owed pane, waits there (the queue still
+    /// locked) until it opens. Any other pass goes through, so an early arrival parks nothing.
     #[cfg(test)]
     fn at_gate<'a>(&self, q: MutexGuard<'a, Queue>) -> MutexGuard<'a, Queue> {
+        let racing = self.pause.load(Ordering::Acquire) > 0 && q.panes.iter().any(|a| a.owed && !a.stopped);
         let (m, cv) = &self.gate;
         let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
-        if g.armed {
+        if g.armed && racing {
             g.arrived = true;
             cv.notify_all();
             while g.armed {
