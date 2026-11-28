@@ -14,7 +14,7 @@
 
 use std::any::Any;
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -121,9 +121,10 @@ struct Queue {
 }
 
 impl Queue {
-    /// The next pane with output to parse, in turn: never the one being given back (`leave`).
+    /// The next pane with output to parse, in turn: never the one being given back (`leave`)
+    /// nor one another thread waits for.
     fn pick(&mut self, leave: u64) -> Option<usize> {
-        self.panes.iter().position(|a| a.owed && !a.stopped && a.id + 1 != leave)
+        self.panes.iter().position(|a| a.owed && !a.stopped && a.id + 1 != leave && !a.cell.wanted())
     }
 
     fn find(&mut self, id: PaneId) -> Option<&mut Adopted> {
@@ -138,7 +139,8 @@ struct Shared {
     /// The main thread waits here for a slice to end.
     done: Condvar,
     /// The frame build holds the thread off (`hold_off`).
-    pause: AtomicBool,
+    /// How many `hold_off` guards are out (they nest).
+    pause: AtomicUsize,
     /// The pane being given back, plus one (0: none): its slice ends after the chunk it is in.
     leave: AtomicU64,
     post: Box<dyn Fn() + Send + Sync>,
@@ -186,7 +188,7 @@ pub(super) struct HoldOff(Arc<Shared>);
 
 impl Drop for HoldOff {
     fn drop(&mut self) {
-        self.0.pause.store(false, Ordering::Release);
+        self.0.pause.fetch_sub(1, Ordering::AcqRel);
         self.0.work.notify_one();
     }
 }
@@ -201,7 +203,7 @@ impl ParseThread {
 
     /// `start` with any post: the tests count them.
     pub fn start_with(post: impl Fn() + Send + Sync + 'static) -> ParseThread {
-        let shared = Arc::new(Shared { q: Mutex::new(Queue::default()), work: Condvar::new(), done: Condvar::new(), pause: AtomicBool::new(false), leave: AtomicU64::new(0), post: Box::new(post) });
+        let shared = Arc::new(Shared { q: Mutex::new(Queue::default()), work: Condvar::new(), done: Condvar::new(), pause: AtomicUsize::new(0), leave: AtomicU64::new(0), post: Box::new(post) });
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("parse".into())
@@ -250,6 +252,7 @@ impl ParseThread {
     /// The thread lets go of this pane. Returns once it is not inside the pane's slice: at most
     /// the one chunk it was parsing. Never call it while holding a cell's guard.
     pub fn give_back(&self, id: PaneId) -> bool {
+        debug_assert!(crate::screen_cell::none_held(), "a pane is given back under a cell's guard");
         self.shared.leave.store(id + 1, Ordering::Release);
         let mut q = self.shared.lock();
         while q.busy == Some(id) && !q.dead {
@@ -259,6 +262,17 @@ impl ParseThread {
         q.panes.retain(|a| a.id != id);
         q.results.retain(|(r, _)| *r != id);
         self.shared.leave.store(0, Ordering::Release);
+        // Other panes' results may wait for a post the gap held back: they go now.
+        let post = !q.results.is_empty() && !q.posted && !q.dead;
+        if post {
+            q.posted = true;
+            q.last_post = Some(Instant::now());
+        }
+        drop(q);
+        self.shared.work.notify_one();
+        if post {
+            (self.shared.post)();
+        }
         had
     }
 
@@ -322,7 +336,8 @@ impl ParseThread {
     /// it is in. The frame build reads one consistent state of every pane meanwhile. Never call
     /// it while holding a cell's guard.
     pub fn hold_off(&self) -> HoldOff {
-        self.shared.pause.store(true, Ordering::Release);
+        debug_assert!(crate::screen_cell::none_held(), "the parse thread is held off under a cell's guard");
+        self.shared.pause.fetch_add(1, Ordering::AcqRel);
         let mut q = self.shared.lock();
         while q.busy.is_some() && !q.dead {
             q = self.shared.done.wait(q).unwrap_or_else(|e| e.into_inner());
@@ -358,7 +373,7 @@ impl ParseThread {
 impl Drop for ParseThread {
     fn drop(&mut self) {
         self.shared.lock().stop = true;
-        self.shared.pause.store(true, Ordering::Release);
+        self.shared.pause.fetch_add(1, Ordering::AcqRel);
         self.shared.work.notify_all();
         if let Some(t) = self.thread.take() {
             let _ = t.join();
@@ -375,12 +390,18 @@ fn run(s: &Shared) {
                 if q.stop {
                     return;
                 }
-                if !s.pause.load(Ordering::Acquire)
-                    && let Some(k) = q.pick(s.leave.load(Ordering::Acquire))
-                {
+                let held = s.pause.load(Ordering::Acquire) > 0;
+                if !held && let Some(k) = q.pick(s.leave.load(Ordering::Acquire)) {
                     break k;
                 }
-                q = s.work.wait(q).unwrap_or_else(|e| e.into_inner());
+                // A pane skipped while another thread waited for its cell (or while it was given
+                // back) is owed still: look again soon, since no notify may come for it. The
+                // wait may already be over, so this does not ask whether it still waits.
+                q = if !held && q.panes.iter().any(|a| a.owed && !a.stopped) {
+                    s.work.wait_timeout(q, Duration::from_micros(200)).unwrap_or_else(|e| e.into_inner()).0
+                } else {
+                    s.work.wait(q).unwrap_or_else(|e| e.into_inner())
+                };
             };
             // Last in the rotation from now on, so a flood in one pane cannot starve the others.
             let mut a = q.panes.remove(k).expect("picked");
@@ -390,8 +411,9 @@ fn run(s: &Shared) {
             q.busy = Some(job.0);
             job
         };
-        let leaving = || s.pause.load(Ordering::Acquire) || s.leave.load(Ordering::Acquire) == id + 1;
-        let (r, stopped) = slice(&mut cell.lock(), &prep, Instant::now() + PARSE_SLICE, leaving);
+        // Held off, given back, or wanted by another thread: the slice ends after its chunk.
+        let leaving = || s.pause.load(Ordering::Acquire) > 0 || s.leave.load(Ordering::Acquire) == id + 1 || cell.wanted();
+        let (r, stopped) = slice(&mut cell.lock_for_parse(), &prep, Instant::now() + PARSE_SLICE, leaving);
         drop(cell);
         let mut q = s.lock();
         q.busy = None;
@@ -437,7 +459,11 @@ fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() 
             chunk = held;
         }
         let asked = st.own().requests.len();
+        #[cfg(test)]
+        let started = Instant::now();
         let read = crate::pane::parse_plain(st, chunk, fresh);
+        #[cfg(test)]
+        LONGEST_CHUNK.fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         st.replies.extend_from_slice(&read.reply);
         if crate::pane::begins_entry(&read.rest) {
             st.carry = read.rest;
@@ -540,6 +566,10 @@ pub(crate) fn test_feed(s: &mut crate::screen::Screen, bytes: &[u8]) {
         s.feed(&carry);
     }
 }
+
+/// Test only: the longest one read took to parse on any parse thread, in nanoseconds.
+#[cfg(test)]
+pub(crate) static LONGEST_CHUNK: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]
 thread_local! {

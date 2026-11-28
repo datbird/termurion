@@ -43,6 +43,8 @@ impl App {
         }
         let cwd = self.pane_dir(pane).filter(|d| crate::localfs::is_local_dir(d)).or_else(|| crate::platform::paths::home_dir()).unwrap_or_else(std::env::temp_dir);
         let notify = self.notify.clone();
+        // The coprocess takes the output from its first byte: the parse thread lets go now.
+        self.give_back_pane(pane);
         let Some(p) = self.panes.get_mut(&pane) else { return };
         match p.run_coprocess(command, mute, &cwd, notify) {
             Ok(()) => {

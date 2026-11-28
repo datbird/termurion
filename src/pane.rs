@@ -264,12 +264,6 @@ impl Io {
         };
         match self {
             Io::Local(p) => p.join_output(*o),
-            #[cfg(unix)]
-            Io::Hosted(p) => {
-                if !p.join_output(*o) {
-                    crate::rlog!("pane: a read half came back after its direct read ended; what it held is dropped");
-                }
-            }
             _ => crate::rlog!("pane: a read half came back to a pane with no pty of its kind; dropped"),
         }
     }

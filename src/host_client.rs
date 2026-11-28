@@ -807,32 +807,6 @@ impl HostedPty {
         }
     }
 
-    /// A direct read's read half, once nothing relayed waits ahead of it (the relayed bytes
-    /// come first); None on the relay.
-    #[cfg(unix)]
-    pub fn split_output(&self) -> Option<crate::platform::pty::Output> {
-        let mut s = self.slot.lock().unwrap();
-        if !s.queue.is_empty() || s.lost {
-            return None;
-        }
-        match &mut s.source {
-            Source::Reading(d) => d.split_output(),
-            _ => None,
-        }
-    }
-
-    /// Gives a split read half back; false (it is dropped) when the direct read has ended.
-    #[cfg(unix)]
-    pub fn join_output(&self, o: crate::platform::pty::Output) -> bool {
-        match &mut self.slot.lock().unwrap().source {
-            Source::Reading(d) => {
-                d.join_output(o);
-                true
-            }
-            _ => false,
-        }
-    }
-
     pub fn write(&self, bytes: &[u8]) -> Result<(), String> {
         let mut s = self.slot.lock().unwrap();
         match &mut s.source {

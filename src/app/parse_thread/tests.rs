@@ -170,6 +170,8 @@ fn an_exit_seen_by_the_thread_waits_for_the_tail() {
     pane.hold_exit_cap_for_test();
     let mut panes: HashMap<PaneId, Pane> = HashMap::from([(1, pane)]);
     let t = ParseThread::start_with(|| {});
+    // Held off for the first look, so it finds output unread however fast the thread is.
+    let mut hold = Some(t.hold_off());
     reconcile(&t, &mut panes, &PREP);
     assert!(t.has(1));
     let mut cut_short = 0;
@@ -187,8 +189,10 @@ fn an_exit_seen_by_the_thread_waits_for_the_tail() {
         if p.exited.is_some() {
             break;
         }
+        hold = None;
         std::thread::sleep(Duration::from_micros(100));
     }
+    drop(hold);
     assert!(cut_short >= 1, "the main thread looked while the thread still parsed");
     let p = &panes[&1];
     assert_eq!(p.exited, Some(0), "seen once everything was read");
@@ -218,7 +222,7 @@ fn the_draw_reads_no_pane() {
     let live = live_mod();
     let render = fn_text(live, "fn render_frame(&mut self, timing: bool)");
     // The frame is built with the thread held off every cell, and let go before the draw.
-    let hold = render.find("let hold = self.parse_thread.as_ref().map(ParseThread::hold_off);").expect("the hold");
+    let hold = render.find("let hold = self.frame_hold.take().or_else(|| self.parse_thread.as_ref().map(ParseThread::hold_off));").expect("the hold");
     let build = render.find("self.build_frame()").expect("the build");
     let free = render.find("drop(hold);").expect("the hold ends");
     let draw = render.find("let draw = ").expect("the draw closure");
@@ -236,7 +240,7 @@ fn the_draw_reads_no_pane() {
     for banned in ["Pane", ".pty", "self.", ".state()", ".screen()"] {
         assert!(!run.contains(banned), "the thread's loop reaches {banned}");
     }
-    assert!(run.contains("cell.lock()"));
+    assert!(run.contains("cell.lock_for_parse()"));
     // `ParseState` holds everything the thread's read path writes: `parse_plain` takes only it.
     let pane = include_str!("../../pane.rs");
     let plain = pane.split("pub fn parse_plain(st: &mut ParseState, mut chunk: Vec<u8>, fresh: usize) -> PlainRead {").nth(1).unwrap().split("\n}\n").next().unwrap();
@@ -288,7 +292,8 @@ fn a_parse_thread_panic_still_tears_down() {
     assert!(posts.load(Ordering::SeqCst) >= 1, "the main thread is woken for it");
     assert!(t.take_panic_for_test().is_some(), "the panic is kept for the main thread");
     // Nothing waits on a dead thread.
-    assert!(!t.give_back(1) || true);
+    // Must return on a dead thread.
+    let _ = t.give_back(1);
     drop(t.hold_off());
     // The main thread re-raises it through rejoin, which tears down first.
     let thread = include_str!("../parse_thread.rs");
@@ -414,9 +419,9 @@ fn a_flood_with_triggers_gives_the_1_1_12_action_order() {
     assert!(panes[&1].own().text().contains("[L395 INJ]"), "the injected text is on the screen");
 }
 
-/// The stream of a flood with `ESC P 1000 p` at `at`, then two control-mode lines, cut in 16
-/// KiB reads.
-fn tmux_flood(at: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+/// The stream of a flood with `entry` at `at`, then `after`, cut in 16 KiB reads, and the bytes
+/// before the entry.
+fn entry_flood(at: usize, entry: &[u8], after: &[u8]) -> (Vec<Vec<u8>>, Vec<u8>) {
     let mut before = Vec::new();
     let mut n = 0;
     while before.len() < at {
@@ -425,9 +430,14 @@ fn tmux_flood(at: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
     }
     before.truncate(at);
     let mut all = before.clone();
-    all.extend_from_slice(crate::tmux_hook::START);
-    all.extend_from_slice(b"%begin 1 1 0\n%end 1 1 0\n%output %1 after\n");
+    all.extend_from_slice(entry);
+    all.extend_from_slice(after);
     (all.chunks(16 * 1024).map(<[u8]>::to_vec).collect(), before)
+}
+
+/// `entry_flood` for tmux: `ESC P 1000 p`, then two control-mode lines.
+fn tmux_flood(at: usize) -> (Vec<Vec<u8>>, Vec<u8>) {
+    entry_flood(at, crate::tmux_hook::START, b"%begin 1 1 0\n%end 1 1 0\n%output %1 after\n")
 }
 
 #[test]
@@ -456,6 +466,58 @@ fn a_tmux_entry_mid_flood_hands_the_pane_back() {
 
 /// A read that ends in what may begin an entry (a lone ESC, `ESC P 10`) keeps that end for the
 /// next read and stays on the thread, as the hooks would hold it.
+/// `ESC P 2000 p` (SSH integration) at 1, 4096 and 1 MiB into a flood: the pane goes back to
+/// the main thread there, the screen got exactly the bytes before it, and the hook the rest.
+#[test]
+fn an_ssh_entry_mid_flood_hands_the_pane_back() {
+    for at in [1, 4096, 1024 * 1024] {
+        let (chunks, before) = entry_flood(at, crate::ssh_hook::START, b"none 1 YQ== - Yg==\n");
+        let mut p = Pane::chunked_for_test(1, chunks);
+        p.exited = None;
+        p.state().tap = Some(Vec::new());
+        let mut panes = HashMap::from([(1, p)]);
+        let t = ParseThread::start_with(|| {});
+        run_out(&t, &mut panes, |_, _| {});
+        assert!(!t.has(1), "SSH integration took the pane back (at {at})");
+        let p = panes.get_mut(&1).unwrap();
+        assert!(p.state().tap.take().unwrap() == before, "the screen got exactly the bytes before the entry (at {at})");
+        assert!(p.state().ssh_hook.active() || p.has_ssh(), "the hook took the rest (at {at})");
+    }
+}
+
+/// A framer's OSC 134 in a pane where SSH recovery is allowed: back to the main thread at the
+/// OSC, the screen got the bytes before it. Where recovery is not allowed it is plain output and
+/// the pane stays on the thread.
+#[test]
+fn an_osc_134_mid_flood_hands_the_pane_back_where_recovery_is_allowed() {
+    for at in [1, 4096, 1024 * 1024] {
+        for allowed in [true, false] {
+            let (chunks, before) = entry_flood(at, b"\x1b]134;", b":begin-recovery\x07");
+            let all: Vec<u8> = chunks.concat();
+            let mut p = Pane::chunked_for_test(1, chunks);
+            p.exited = None;
+            if allowed {
+                p.state().ssh_hook.allow_recovery();
+            }
+            p.state().tap = Some(Vec::new());
+            let mut panes = HashMap::from([(1, p)]);
+            let t = ParseThread::start_with(|| {});
+            reconcile(&t, &mut panes, &PREP);
+            t.drain_for_test();
+            if allowed {
+                run_out(&t, &mut panes, |_, _| {});
+                assert!(!t.has(1), "at {at}");
+                let got = panes[&1].state().tap.clone().unwrap();
+                assert!(got.starts_with(&before) && !got[before.len()..].starts_with(b"\x1b]134;"), "the screen got the bytes before the OSC, not the OSC (at {at})");
+            } else {
+                reconcile(&t, &mut panes, &PREP);
+                assert!(t.has(1), "plain output stays on the thread (at {at})");
+                assert!(panes[&1].state().tap.clone().unwrap() == all, "every byte reached the screen (at {at})");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_read_ending_in_a_possible_entry_stays_on_the_thread() {
     let chunks: Vec<Vec<u8>> = vec![b"one \x1b".to_vec(), b"[31mred\x1b[0m two \x1bP10".to_vec(), b"x three\r\n".to_vec()];
@@ -524,6 +586,51 @@ fn closing_a_pane_mid_parse_waits_one_slice_at_most() {
     assert_eq!(*left.lock().unwrap(), now, "nothing parses into a pane given back");
     assert!(!t.has(7));
     drop(cell);
+}
+
+/// The main thread's locks of a pane the thread floods: typing, the tail's reads (requests,
+/// output flags, replies, the hand-over check) and a screen read. Each waits at most for the
+/// chunk the thread is in, since the thread ends its slice and does not take the cell again while
+/// one waits. The bound asserted is one `PARSE_SLICE`, which a 16 KiB chunk stays well under even
+/// in a debug build; the median must be near zero.
+#[test]
+fn the_main_thread_waits_one_chunk_at_most() {
+    let line = "\x1b[32mz\x1b[0m".repeat(9) + "\r\n";
+    let chunk = line.repeat(16 * 1024 / line.len()).into_bytes();
+    let mut p = Pane::chunked_for_test(1, vec![chunk; 3000]);
+    p.exited = None;
+    let mut panes = HashMap::from([(1, p)]);
+    let t = ParseThread::start_with(|| {});
+    reconcile(&t, &mut panes, &PREP);
+    assert!(t.has(1));
+    crate::screen_cell::waits::record();
+    let mut turns = 0;
+    let end = Instant::now() + Duration::from_secs(60);
+    while turns < 300 && !t.caught_up(1) {
+        assert!(Instant::now() < end, "the flood never ended");
+        let p = panes.get_mut(&1).unwrap();
+        // Typing, then what a tail does with the pane.
+        p.input(b"k");
+        let _ = p.own_mut().take_requests();
+        let _ = p.state().got_output;
+        let _ = p.screen().watched_output();
+        // A frame takes the damage, as the window does between turns.
+        let _ = p.screen().take_render_damage();
+        let mut parsed = Parsed::new(0, Instant::now());
+        thread_turn(&t, &mut panes, &mut parsed);
+        reconcile(&t, &mut panes, &PREP);
+        turns += 1;
+        std::thread::sleep(Duration::from_micros(300));
+    }
+    let mut waits = crate::screen_cell::waits::take();
+    assert!(turns >= 50 && waits.len() >= 300, "{turns} turns, {} locks: the flood ended too soon to measure", waits.len());
+    waits.sort();
+    let (median, worst) = (waits[waits.len() / 2], *waits.last().unwrap());
+    // Other tests' threads may parse a longer read meanwhile; this pane's are all alike.
+    let chunk = Duration::from_nanos(LONGEST_CHUNK.load(Ordering::Relaxed));
+    eprintln!("lock waits: median {median:?}, worst {worst:?}, longest read {chunk:?}, {} locks", waits.len());
+    assert!(worst < PARSE_SLICE.max(chunk) + Duration::from_millis(2), "a lock waited {worst:?} (median {median:?}, longest read {chunk:?}, {} locks, top {:?})", waits.len(), &waits[waits.len().saturating_sub(8)..]);
+    assert!(median < Duration::from_millis(1), "median wait {median:?}");
 }
 
 #[test]

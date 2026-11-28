@@ -792,6 +792,9 @@ pub struct App {
     parse_waker: parse_thread::Waker,
     /// The settings the parse thread's panes last took (`pump_tail`).
     thread_prep: Option<parse_thread::PumpPrep>,
+    /// The hold the RedrawRequested arm took before following up the thread's batch, handed to
+    /// `render_frame`, which lets it go before the draw.
+    frame_hold: Option<parse_thread::HoldOff>,
     /// How many times `about_to_wait` ran. A window that painted at the count it shows now is in
     /// Windows' title-bar drag, whose modal loop has no `about_to_wait`.
     waits: u64,
@@ -2698,6 +2701,7 @@ pub fn run() {
         parse_thread: None,
         parse_waker: Default::default(),
         thread_prep: None,
+        frame_hold: None,
         // Above a new window's `painted_at`: its first paint only draws.
         waits: 1,
         jobs,
@@ -7693,7 +7697,7 @@ impl App {
         }
         // The parse thread stays off every cell while the frame is built, so the frame reads one
         // state of each pane; it parses again while the frame draws.
-        let hold = self.parse_thread.as_ref().map(ParseThread::hold_off);
+        let hold = self.frame_hold.take().or_else(|| self.parse_thread.as_ref().map(ParseThread::hold_off));
         // Focus moves between windows and panes, as the debug log reports them.
         if crate::dlog::is_on() {
             let focus = self.focused_id();
@@ -9044,7 +9048,10 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 // What the parse thread parsed is followed up before the frame shows it: its
-                // requests act first, in parse order. The tail can close this window.
+                // requests act first, in parse order. The thread stays held off from here to
+                // the frame's build, so nothing parses between the two. The tail can close
+                // this window.
+                let hold = self.parse_thread.as_ref().map(ParseThread::hold_off);
                 self.thread_tail(event_loop);
                 // A tab or pane change in this window ends or shows Instant Replay.
                 self.replay_follow_focus(event_loop);
@@ -9077,7 +9084,9 @@ impl ApplicationHandler<UserEvent> for App {
                     let size = self.gpu.as_ref().map_or((0, 0), |g| g.win.size());
                     self.fx_full = Some((id, self.globals.generation(), size));
                 }
+                self.frame_hold = hold;
                 self.render();
+                self.frame_hold = None;
                 self.frame_at = None;
                 // The IME's candidate window follows the caret.
                 if self.gpu.as_ref().is_some_and(|g| g.window.id() == id) {

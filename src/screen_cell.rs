@@ -12,6 +12,7 @@
 //! waits (`give_back`, `hold_off`, `drain_for_test`) while it holds a cell's guard.
 
 use std::ops::{Deref, DerefMut};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -104,11 +105,19 @@ impl ParseState {
 /// One pane's parse state, shared by whoever parses it and whoever draws it. A clone shares
 /// the same state (the parse thread keeps one per pane it parses).
 #[derive(Clone)]
-pub struct ScreenCell(Arc<Mutex<ParseState>>);
+pub struct ScreenCell(Arc<Shared>);
+
+struct Shared {
+    state: Mutex<ParseState>,
+    /// Lockers waiting for the cell, the parse thread aside: it ends its slice after the chunk it
+    /// is in and does not take the cell again while any wait, so a wait lasts one chunk at most
+    /// (`std`'s mutex is not fair, so without this the thread could win every time).
+    wanted: AtomicUsize,
+}
 
 impl ScreenCell {
     pub fn new(state: ParseState) -> ScreenCell {
-        ScreenCell(Arc::new(Mutex::new(state)))
+        ScreenCell(Arc::new(Shared { state: Mutex::new(state), wanted: AtomicUsize::new(0) }))
     }
 
     /// Both share one state.
@@ -117,19 +126,78 @@ impl ScreenCell {
     }
 
     /// Takes the lock. A second lock of the same cell on one thread would deadlock: debug and
-    /// test builds panic instead.
+    /// test builds panic instead. The parse thread is told someone waits (`wanted`).
     pub fn lock(&self) -> ParseGuard<'_> {
         #[cfg(any(debug_assertions, test))]
         held::take(self.key());
+        self.0.wanted.fetch_add(1, Ordering::AcqRel);
+        #[cfg(test)]
+        let asked = std::time::Instant::now();
+        let guard = self.raw();
+        #[cfg(test)]
+        waits::note(asked.elapsed());
+        self.0.wanted.fetch_sub(1, Ordering::AcqRel);
+        ParseGuard { guard, #[cfg(any(debug_assertions, test))] key: self.key() }
+    }
+
+    /// The parse thread's lock: it tells nobody, and gives way to `wanted`.
+    pub fn lock_for_parse(&self) -> ParseGuard<'_> {
+        #[cfg(any(debug_assertions, test))]
+        held::take(self.key());
+        let guard = self.raw();
+        ParseGuard { guard, #[cfg(any(debug_assertions, test))] key: self.key() }
+    }
+
+    /// Someone other than the parse thread waits for the cell.
+    pub fn wanted(&self) -> bool {
+        self.0.wanted.load(Ordering::Acquire) > 0
+    }
+
+    fn raw(&self) -> MutexGuard<'_, ParseState> {
         // A panic under the lock (say, inside `feed`) can leave the screen partly updated. The lock
         // is taken anyway: the pane goes on from that state, as it would have without the lock.
-        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        ParseGuard { guard, #[cfg(any(debug_assertions, test))] key: self.key() }
+        self.0.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     #[cfg(any(debug_assertions, test))]
     fn key(&self) -> usize {
         Arc::as_ptr(&self.0) as usize
+    }
+}
+
+/// This thread holds no cell's guard (debug and test builds; release builds say yes): a wait on
+/// the parse thread is safe only then.
+pub fn none_held() -> bool {
+    #[cfg(any(debug_assertions, test))]
+    return held::none();
+    #[cfg(not(any(debug_assertions, test)))]
+    true
+}
+
+/// Test only: how long each `lock` on this thread waited, kept while `record` is on.
+#[cfg(test)]
+pub mod waits {
+    use std::cell::RefCell;
+    use std::time::Duration;
+
+    thread_local! {
+        static WAITS: RefCell<Option<Vec<Duration>>> = const { RefCell::new(None) };
+    }
+
+    pub fn record() {
+        WAITS.with(|w| *w.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub fn take() -> Vec<Duration> {
+        WAITS.with(|w| w.borrow_mut().take().unwrap_or_default())
+    }
+
+    pub(super) fn note(d: Duration) {
+        WAITS.with(|w| {
+            if let Some(v) = w.borrow_mut().as_mut() {
+                v.push(d);
+            }
+        });
     }
 }
 
@@ -147,6 +215,10 @@ mod held {
             assert!(!h.contains(&key), "the pane's screen is locked twice on one thread");
             h.push(key);
         });
+    }
+
+    pub fn none() -> bool {
+        HELD.try_with(|h| h.borrow().is_empty()).unwrap_or(true)
     }
 
     pub fn give(key: usize) {

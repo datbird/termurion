@@ -1124,7 +1124,7 @@ pub struct Direct {
     write_error: Arc<Mutex<Option<String>>>,
     pending: Arc<AtomicUsize>,
     paused: Arc<AtomicBool>,
-    /// The read half; None while it is split off (`split_output`).
+    /// The read half (a session's reads are lent whole, never split: `HostedPty::lend_reader`).
     output: Option<Output>,
     budget: Arc<Budget>,
     wake: OwnedFd,
@@ -1166,16 +1166,6 @@ pub fn read_direct(fd: OwnedFd, notify: Notify, paused: bool) -> Result<Direct, 
 impl Direct {
     pub fn try_read(&self) -> Read {
         self.output.as_ref().map_or(Read::Empty, Output::try_read)
-    }
-
-    /// The read half, as `Pty::split_output`. Give it back before `stop`, which returns only
-    /// what is still queued here.
-    pub fn split_output(&mut self) -> Option<Output> {
-        self.output.take()
-    }
-
-    pub fn join_output(&mut self, o: Output) {
-        self.output = Some(o);
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<(), String> {
