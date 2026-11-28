@@ -54,6 +54,92 @@ impl Drop for TempDir {
     }
 }
 
+/// Every shell a test starts is killed when the test thread ends, whether the test passed,
+/// failed or panicked (thread locals drop during the unwind). Each start is recorded with
+/// `track`; the whole process tree below it dies, so a flood loop and its subshells go too.
+#[derive(Default)]
+pub(crate) struct Reaper(Vec<(u32, String)>);
+
+impl Reaper {
+    /// Remembers `pid` with its start time, so a reused pid is never killed by mistake.
+    pub(crate) fn track(&mut self, pid: u32) {
+        self.0.push((pid, started(pid)));
+    }
+
+    /// Kills what is still running of what was tracked, and forgets it.
+    pub(crate) fn reap(&mut self) {
+        let list = std::mem::take(&mut self.0);
+        reap_all(&list);
+    }
+}
+
+impl Drop for Reaper {
+    fn drop(&mut self) {
+        self.reap();
+    }
+}
+
+thread_local! {
+    static REAPER: std::cell::RefCell<Reaper> = std::cell::RefCell::new(Reaper::default());
+}
+
+/// Hands a shell the test just started (its pid) to this test thread's `Reaper`.
+pub(crate) fn track(pid: u32) {
+    let _ = REAPER.try_with(|r| r.borrow_mut().track(pid));
+}
+
+#[cfg(unix)]
+fn ps(args: &[&str]) -> String {
+    let out = std::process::Command::new("ps").args(args).output();
+    out.map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+}
+
+#[cfg(unix)]
+fn started(pid: u32) -> String {
+    ps(&["-o", "lstart=", "-p", &pid.to_string()])
+}
+
+#[cfg(unix)]
+fn reap_all(list: &[(u32, String)]) {
+    // Parent of every process, read once: the children below a tracked pid die with it.
+    let table: Vec<(u32, u32)> = ps(&["-A", "-o", "pid=,ppid="])
+        .lines()
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?.parse().ok()?, w.next()?.parse().ok()?))
+        })
+        .collect();
+    for (pid, born) in list {
+        // A fake host reports pid 1 or 0 for a session: never signal those, or a whole group.
+        if *pid <= 1 || born.is_empty() || started(*pid) != *born {
+            continue;
+        }
+        let mut below = vec![*pid];
+        let mut i = 0;
+        while i < below.len() {
+            let at = below[i];
+            let kids: Vec<u32> = table.iter().filter(|(c, p)| *p == at && !below.contains(c)).map(|(c, _)| *c).collect();
+            below.extend(kids);
+            i += 1;
+        }
+        let (me, mine) = (std::process::id(), unsafe { libc::getpgrp() } as u32);
+        for c in below.iter().rev().filter(|c| **c > 1 && **c != me && **c != mine) {
+            unsafe {
+                libc::kill(-(*c as i32), libc::SIGKILL);
+                libc::kill(*c as i32, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn started(_pid: u32) -> String {
+    String::new()
+}
+
+#[cfg(not(unix))]
+fn reap_all(_list: &[(u32, String)]) {}
+
 /// Files in these (file:reason) may keep a raw temp_dir() in their test code.
 const ALLOW: &[&str] = &[
     "localfs.rs:checks the temp folder itself, creates nothing",

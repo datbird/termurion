@@ -970,11 +970,58 @@ mod tests {
         Arc::new(|| {})
     }
 
+    /// `launch` and `launch_transport` for tests: the session's shell is handed to the test
+    /// thread's reaper, so it dies with the test (passed, failed or panicked).
+    impl Client {
+        fn launch_reaped(&self, cmdline: &str, cwd: Option<&Path>, env: &[String], cols: u16, rows: u16, notify: Notify) -> Result<HostedPty, String> {
+            let p = self.launch(cmdline, cwd, env, cols, rows, notify)?;
+            crate::test_tmp::track(p.pid());
+            Ok(p)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn launch_transport_reaped(&self, t: Transport, cmdline: &str, cwd: Option<&Path>, env: &[String], cols: u16, rows: u16, notify: Notify) -> Result<HostedPty, String> {
+            let p = self.launch_transport(t, cmdline, cwd, env, cols, rows, notify)?;
+            crate::test_tmp::track(p.pid());
+            Ok(p)
+        }
+    }
+
+    /// A test body that floods and then panics leaves no shell behind: the guard kills the
+    /// session's process tree when the test thread ends.
+    #[cfg(unix)]
+    #[test]
+    fn a_panicking_flood_test_leaves_no_shell() {
+        let marker = format!("reapmark{}", std::process::id());
+        let m = marker.clone();
+        let body = std::thread::spawn(move || {
+            let (name, _host) = start_host(Duration::from_secs(1));
+            let (c, _) = connect(&name);
+            let p = c.launch_reaped(&format!("/bin/sh -c 'stty -opost; : {m}; (while :; do echo x; done) & while :; do echo y; done'"), None, &[], 80, 24, quiet()).unwrap();
+            take(&p, 100 * 1024);
+            assert!(!running(&m).is_empty(), "the flood never started");
+            panic!("a test that fails while its shell floods");
+        });
+        assert!(body.join().is_err(), "the body was to panic");
+        let end = Instant::now() + Duration::from_secs(10);
+        while !running(&marker).is_empty() {
+            assert!(Instant::now() < end, "left running: {:?}", running(&marker));
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Pids of the live processes with `marker` on their command line.
+    #[cfg(unix)]
+    fn running(marker: &str) -> Vec<String> {
+        let out = std::process::Command::new("pgrep").args(["-f", marker]).output().unwrap();
+        String::from_utf8_lossy(&out.stdout).split_whitespace().map(str::to_string).collect()
+    }
+
     #[test]
     fn a_changed_watch_clears_hosted_prompts() {
         let (name, _host) = start_host(Duration::from_secs(1));
         let (client, _) = connect(&name);
-        let pty = client.launch(crate::platform::by_os("cmd.exe /d /k", "env PS1=> ENV= /bin/sh -i"), None, &[], 80, 24, quiet()).unwrap();
+        let pty = client.launch_reaped(crate::platform::by_os("cmd.exe /d /k", "env PS1=> ENV= /bin/sh -i"), None, &[], 80, 24, quiet()).unwrap();
         client.watch_prompts(Some(0.2));
         pty.slot.lock().unwrap().password_input = true;
         assert!(pty.password_input());
@@ -1091,7 +1138,7 @@ mod tests {
         let old_host = older_host(name.clone(), 3);
         let (client, welcome) = Client::connect(&name, Duration::from_secs(5)).unwrap().expect("the version 3 host answers");
         assert_eq!(welcome.version, 3);
-        let err = client.launch_transport(Transport::Passthrough, "ssh.exe host", None, &[], 80, 24, quiet()).err();
+        let err = client.launch_transport_reaped(Transport::Passthrough, "ssh.exe host", None, &[], 80, 24, quiet()).err();
         assert_eq!(err.as_deref(), Some(HOST_TOO_OLD));
         client.kill_all();
         assert_eq!(old_host.join().unwrap(), Msg::KillAll, "nothing reached the old host before KillAll");
@@ -1103,7 +1150,7 @@ mod tests {
         let (name, _host) = start_host(Duration::from_secs(1));
         let (client, welcome) = connect(&name);
         assert_eq!(welcome.version, VERSION);
-        let pty = client.launch_transport(Transport::Pipes, crate::platform::by_os("cmd.exe /d /c echo client-pipes", "/bin/sh -c 'echo client-pipes'"), None, &[], 80, 24, quiet()).unwrap();
+        let pty = client.launch_transport_reaped(Transport::Pipes, crate::platform::by_os("cmd.exe /d /c echo client-pipes", "/bin/sh -c 'echo client-pipes'"), None, &[], 80, 24, quiet()).unwrap();
         read_until(&pty, "client-pipes");
         client.kill_all();
     }
@@ -1207,7 +1254,7 @@ mod tests {
         use crate::host_proto::{ACK_EVERY, WINDOW};
         let (name, _host) = start_host(Duration::from_secs(1));
         let (c, _) = connect(&name);
-        let p = c.launch(flood(), None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped(flood(), None, &[], 80, 24, quiet()).unwrap();
         take(&p, 300 * 1024);
         assert!(p.slot.lock().unwrap().acked >= ACK_EVERY, "no ack after 300 KiB");
         // The acks keep the host sending past its window.
@@ -1228,7 +1275,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         };
         assert_eq!(w.version, 5);
-        let p = c.launch(flood(), None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped(flood(), None, &[], 80, 24, quiet()).unwrap();
         take(&p, 1 << 20);
         // A held session stops at WINDOW plus one read; the 60 s is only the failure exit (`take`).
         let end = Instant::now() + Duration::from_secs(60);
@@ -1247,7 +1294,7 @@ mod tests {
         assert!(w.sessions.is_empty() && !w.instance.is_empty());
         let woke = Arc::new(AtomicUsize::new(0));
         let w2 = woke.clone();
-        let p = c.launch(crate::platform::by_os("cmd.exe /d /c echo hosted-hi & ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'echo hosted-hi; sleep 30'"), None, &[], 80, 24, Arc::new(move || {
+        let p = c.launch_reaped(crate::platform::by_os("cmd.exe /d /c echo hosted-hi & ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'echo hosted-hi; sleep 30'"), None, &[], 80, 24, Arc::new(move || {
             w2.fetch_add(1, Ordering::Relaxed);
         })).unwrap();
         assert!(p.pid() > 0);
@@ -1274,7 +1321,7 @@ mod tests {
     fn an_attached_pane_sets_its_size() {
         let (name, _host) = start_host(Duration::from_secs(1));
         let (c, _) = connect(&name);
-        let mut p = c.launch(crate::platform::by_os("cmd.exe /d /c ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'sleep 30'"), None, &[], 80, 24, quiet()).unwrap();
+        let mut p = c.launch_reaped(crate::platform::by_os("cmd.exe /d /c ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'sleep 30'"), None, &[], 80, 24, quiet()).unwrap();
         let (id, pid) = (p.id(), p.pid());
         p.detach();
         drop(p);
@@ -1298,7 +1345,7 @@ mod tests {
     fn hosted_exit_code_arrives() {
         let (name, _host) = start_host(Duration::from_secs(1));
         let (c, _) = connect(&name);
-        let p = c.launch(crate::platform::by_os("cmd.exe /d /c exit 7", "/bin/sh -c 'exit 7'"), None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped(crate::platform::by_os("cmd.exe /d /c exit 7", "/bin/sh -c 'exit 7'"), None, &[], 80, 24, quiet()).unwrap();
         let end = Instant::now() + Duration::from_secs(10);
         while p.exit_code().is_none() {
             assert!(Instant::now() < end, "no exit");
@@ -1312,8 +1359,8 @@ mod tests {
     fn drop_kills_the_session() {
         let (name, _host) = start_host(Duration::from_secs(1));
         let (c, _) = connect(&name);
-        let kept = c.launch(crate::platform::by_os("cmd.exe /d /c ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'sleep 30'"), None, &[], 80, 24, quiet()).unwrap();
-        let gone = c.launch(crate::platform::by_os("cmd.exe /d /c ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'sleep 30'"), None, &[], 80, 24, quiet()).unwrap();
+        let kept = c.launch_reaped(crate::platform::by_os("cmd.exe /d /c ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'sleep 30'"), None, &[], 80, 24, quiet()).unwrap();
+        let gone = c.launch_reaped(crate::platform::by_os("cmd.exe /d /c ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'sleep 30'"), None, &[], 80, 24, quiet()).unwrap();
         let (kept_id, gone_id) = (kept.id(), gone.id());
         drop(gone);
         let mut detached = kept;
@@ -1384,7 +1431,7 @@ mod tests {
     /// The same session work every relay test does: a launch and an attach, typing, a resize,
     /// a pause and a resume, then both panes close and the client leaves.
     fn the_script(c: &Client) {
-        let p = c.launch("/bin/sh", None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped("/bin/sh", None, &[], 80, 24, quiet()).unwrap();
         let (q, _, _) = c.attach(77, 5, 9, quiet()).unwrap();
         p.write(b"typed").unwrap();
         q.write(b"more").unwrap();
@@ -1446,7 +1493,7 @@ mod tests {
         });
         let (c, _) = fake_connect(&name);
         c.set_direct(true);
-        let p = c.launch("/bin/sh", None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped("/bin/sh", None, &[], 80, 24, quiet()).unwrap();
         p.write(b"typed").unwrap();
         read_until(&p, "relay-ok");
         assert!(!p.is_direct());
@@ -1509,7 +1556,7 @@ mod tests {
         let (name, _host) = start_host(Duration::from_secs(1));
         let mut c = reconnect(&name);
         c.set_direct(true);
-        let mut p = c.launch("/bin/sh -c 'stty -opost; i=0; while :; do i=$((i+1)); echo $i; done'", None, &[], 80, 24, quiet()).unwrap();
+        let mut p = c.launch_reaped("/bin/sh -c 'stty -opost; i=0; while :; do i=$((i+1)); echo $i; done'", None, &[], 80, 24, quiet()).unwrap();
         let (id, pid) = (p.id(), p.pid());
         let mut all = Vec::new();
         for _ in 0..20 {
@@ -1549,7 +1596,7 @@ mod tests {
     fn typing_across_the_handover_keeps_its_order() {
         let (name, _host) = start_host(Duration::from_secs(1));
         let c = reconnect(&name);
-        let p = c.launch("/bin/sh -c 'stty -echo; echo ready; exec cat'", None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped("/bin/sh -c 'stty -echo; echo ready; exec cat'", None, &[], 80, 24, quiet()).unwrap();
         read_until(&p, "ready");
         let mut typed = Vec::new();
         let mut key = |p: &HostedPty, k: String| {
@@ -1588,7 +1635,7 @@ mod tests {
         let (name, _host) = start_host(Duration::from_secs(1));
         let c = reconnect(&name);
         c.set_direct(true);
-        let p = c.launch(&format!("/bin/sh -c 'yes xxxxxxx | head -c {TOTAL}; exit 3'"), None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped(&format!("/bin/sh -c 'yes xxxxxxx | head -c {TOTAL}; exit 3'"), None, &[], 80, 24, quiet()).unwrap();
         wait_direct(&p);
         let mut got = 0usize;
         let mut take = |p: &HostedPty, upto: usize| {
@@ -1628,7 +1675,7 @@ mod tests {
         let (name, _host) = start_host(Duration::from_secs(1));
         let c = reconnect(&name);
         c.set_direct(true);
-        let p = c.launch(flood(), None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped(flood(), None, &[], 80, 24, quiet()).unwrap();
         wait_direct(&p);
         let mut all = Vec::new();
         take_into(&p, &mut all, 100 * 1024);
@@ -1660,7 +1707,7 @@ mod tests {
         let (name, _host) = start_host(Duration::from_secs(1));
         let c = reconnect(&name);
         c.set_direct(true);
-        let p = c.launch("/bin/sh -c 'echo up; sleep 60'", None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped("/bin/sh -c 'echo up; sleep 60'", None, &[], 80, 24, quiet()).unwrap();
         wait_direct(&p);
         let fd = p.direct_fd_for_test().expect("a handed over fd");
         let held = file_id(fd).expect("the fd is open");
@@ -1783,7 +1830,7 @@ mod tests {
     fn a_quit_mid_handover_keeps_every_key_and_byte() {
         let (name, _host) = start_host(Duration::from_secs(1));
         let c = reconnect(&name);
-        let p = c.launch("/bin/sh -c 'stty -echo; echo ready; (i=0; while :; do i=$((i+1)); echo n$i; done) & exec cat'", None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped("/bin/sh -c 'stty -echo; echo ready; (i=0; while :; do i=$((i+1)); echo n$i; done) & exec cat'", None, &[], 80, 24, quiet()).unwrap();
         let (id, pid) = (p.id(), p.pid());
         let mut all = Vec::new();
         take_until(&p, &mut all, |t| t.contains("ready"));
@@ -1834,7 +1881,7 @@ mod tests {
     fn a_pane_paused_before_the_handover_reads_nothing() {
         let (name, _host) = start_host(Duration::from_secs(1));
         let c = reconnect(&name);
-        let p = c.launch(flood(), None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped(flood(), None, &[], 80, 24, quiet()).unwrap();
         let mut all = Vec::new();
         take_into(&p, &mut all, 64 * 1024);
         p.set_paused(true);
@@ -1861,7 +1908,7 @@ mod tests {
         let c = reconnect(&name);
         c.set_direct(true);
         // Raw, so the tty's input queue fills and holds (a canonical one drops the excess).
-        let p = c.launch("/bin/sh -c 'stty raw -echo; echo ready; sleep 60'", None, &[], 80, 24, quiet()).unwrap();
+        let p = c.launch_reaped("/bin/sh -c 'stty raw -echo; echo ready; sleep 60'", None, &[], 80, 24, quiet()).unwrap();
         wait_direct(&p);
         read_until(&p, "ready");
         let held = file_id(p.direct_fd_for_test().unwrap()).unwrap();
@@ -1891,7 +1938,7 @@ mod tests {
     fn reattach_continues_the_output() {
         let (name, _host) = start_host(Duration::from_secs(1));
         let (c, _) = connect(&name);
-        let mut p = c.launch(crate::platform::by_os("cmd.exe /d /c echo first-part & ping -n 3 127.0.0.1 >nul & echo second-part & ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'echo first-part; sleep 3; echo second-part; sleep 30'"), None, &[], 80, 24, quiet()).unwrap();
+        let mut p = c.launch_reaped(crate::platform::by_os("cmd.exe /d /c echo first-part & ping -n 3 127.0.0.1 >nul & echo second-part & ping -n 30 127.0.0.1 >nul", "/bin/sh -c 'echo first-part; sleep 3; echo second-part; sleep 30'"), None, &[], 80, 24, quiet()).unwrap();
         let first = read_until(&p, "first-part");
         let (id, at) = (p.id(), p.offset());
         p.detach();

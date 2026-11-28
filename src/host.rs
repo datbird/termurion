@@ -1019,7 +1019,10 @@ pub(crate) mod tests {
         pub(crate) fn launch_with(&self, cmdline: &str, env: Vec<String>) -> u64 {
             self.send(&Msg::Launch { tag: 1, cmdline: cmdline.into(), cwd: String::new(), env, cols: 80, rows: 24 });
             self.wait(|m| match m {
-                Msg::Launched { id, .. } => Some(*id),
+                Msg::Launched { id, pid, .. } => {
+                    crate::test_tmp::track(*pid);
+                    Some(*id)
+                }
                 Msg::LaunchFailed { error, .. } => panic!("{error}"),
                 _ => None,
             })
@@ -1218,7 +1221,10 @@ pub(crate) mod tests {
         let transport = if cfg!(windows) { 2 } else { 0 };
         c.send(&Msg::LaunchWith { tag: 1, cmdline, cwd: String::new(), env: vec![], cols: 80, rows: 24, transport });
         let id = c.wait(|m| match m {
-            Msg::Launched { id, .. } => Some(*id),
+            Msg::Launched { id, pid, .. } => {
+                crate::test_tmp::track(*pid);
+                Some(*id)
+            }
             Msg::LaunchFailed { error, .. } => panic!("{error}"),
             _ => None,
         });
@@ -1395,7 +1401,10 @@ pub(crate) mod tests {
         let launch = |tag: u64, transport: u8| {
             c.send(&Msg::LaunchWith { tag, cmdline: crate::platform::by_os("cmd.exe /d /c echo hosted-pipes", "/bin/sh -c 'echo hosted-pipes'").into(), cwd: String::new(), env: vec![], cols: 80, rows: 24, transport });
             c.wait(|m| match m {
-                Msg::Launched { tag: t, id, .. } if *t == tag => Some(Ok(*id)),
+                Msg::Launched { tag: t, id, pid } if *t == tag => {
+                    crate::test_tmp::track(*pid);
+                    Some(Ok(*id))
+                }
                 Msg::LaunchFailed { tag: t, error } if *t == tag => Some(Err(error.clone())),
                 _ => None,
             })
@@ -1519,6 +1528,7 @@ pub(crate) mod tests {
         let session = |attached: bool| {
             let pty = crate::platform::pty::spawn(&api, crate::platform::by_os("cmd.exe /d /k", "env PS1=> ENV= /bin/sh -i"), 80, 24).unwrap();
             let pid = pty.pid();
+            crate::test_tmp::track(pid);
             Session { pty: Some(pty), ring: Ring::new(16), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false }
         };
         let mut h = Host { sessions: HashMap::new(), next_id: 4, client: None, instance: "t".into(), prompt_debounce: Some(0.2), events: Vec::new() };
@@ -1547,6 +1557,7 @@ pub(crate) mod tests {
         let session = |cmd: &str| {
             let pty = crate::platform::pty::spawn(&api, cmd, 80, 24).unwrap();
             let pid = pty.pid();
+            crate::test_tmp::track(pid);
             Session { pty: Some(pty), ring: Ring::new(RING), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached: true, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false }
         };
         let idle = crate::platform::by_os("cmd.exe /d /k", "env PS1=> ENV= /bin/sh -i");

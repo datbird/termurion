@@ -1323,6 +1323,34 @@ mod tests {
         Duration::from_secs(n)
     }
 
+    // The spawns the tests below call: each hands its shell to the test thread's reaper, so no
+    // shell outlives its test, even one that ignores the hangup or floods when the test panics.
+    fn spawn(api: &PtyApi, cmdline: &str, cols: u16, rows: u16) -> Result<Pty, String> {
+        let p = super::spawn(api, cmdline, cols, rows)?;
+        crate::test_tmp::track(p.pid());
+        Ok(p)
+    }
+
+    fn spawn_notify(api: &PtyApi, cmdline: &str, cwd: Option<&std::path::Path>, env: &[String], cols: u16, rows: u16, notify: Notify) -> Result<Pty, String> {
+        let p = super::spawn_notify(api, cmdline, cwd, env, cols, rows, notify)?;
+        crate::test_tmp::track(p.pid());
+        Ok(p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_transport(api: &PtyApi, t: Transport, cmdline: &str, cwd: Option<&std::path::Path>, env: &[String], cols: u16, rows: u16, notify: Notify) -> Result<Pty, String> {
+        let p = super::spawn_transport(api, t, cmdline, cwd, env, cols, rows, notify)?;
+        crate::test_tmp::track(p.pid());
+        Ok(p)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_with_env(inherited: Vec<(OsString, OsString)>, t: Transport, cmdline: &str, cwd: Option<&std::path::Path>, env: &[String], cols: u16, rows: u16, notify: Notify) -> Result<Pty, String> {
+        let p = super::spawn_with_env(inherited, t, cmdline, cwd, env, cols, rows, notify)?;
+        crate::test_tmp::track(p.pid());
+        Ok(p)
+    }
+
     fn os(n: &str, v: &str) -> (OsString, OsString) {
         (OsString::from(n), OsString::from(v))
     }
