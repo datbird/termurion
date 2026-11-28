@@ -98,6 +98,10 @@ pub(super) fn must_act(r: &Request) -> bool {
 /// thousands of times a second (Task 14b).
 pub(super) const POST_GAP: Duration = Duration::from_micros(8_333);
 
+/// How long a key keeps posts immediate: its echo, and the frame after it, never wait for the gap
+/// (a flood's own post may land before the echo, so a one-shot flag was not enough).
+pub(super) const TYPED_WINDOW: Duration = Duration::from_millis(50);
+
 struct Adopted {
     id: PaneId,
     cell: ScreenCell,
@@ -117,8 +121,10 @@ struct Queue {
     /// A `Parsed` event is on its way and `take_parsed` has not run since.
     posted: bool,
     last_post: Option<Instant>,
-    /// A key went to a session since the last post: its echo posts at once.
-    typed: bool,
+    /// When a key last went to a session: posts are immediate for `TYPED_WINDOW` after it.
+    typed_at: Option<Instant>,
+    /// The shortest time between two posts (`POST_GAP`; a test sets a long one).
+    gap: Duration,
     stop: bool,
     panic: Option<Box<dyn Any + Send>>,
     dead: bool,
@@ -143,8 +149,9 @@ impl Queue {
         if self.results.is_empty() || self.posted || self.dead {
             return None;
         }
-        let urgent = self.typed || self.results.iter().any(|(id, _)| self.panes.iter().any(|a| a.id == *id && a.stopped));
-        Some(if urgent { Instant::now() } else { self.last_post.map_or_else(Instant::now, |t| t + POST_GAP) })
+        let now = Instant::now();
+        let urgent = self.typed_at.is_some_and(|t| now < t + TYPED_WINDOW) || self.results.iter().any(|(id, _)| self.panes.iter().any(|a| a.id == *id && a.stopped));
+        Some(if urgent { now } else { self.last_post.map_or(now, |t| t + self.gap) })
     }
 }
 
@@ -155,7 +162,6 @@ fn post_if_due<'a>(s: &'a Shared, mut q: MutexGuard<'a, Queue>) -> MutexGuard<'a
     let now = Instant::now();
     if at.is_some_and(|at| at <= now) {
         q.posted = true;
-        q.typed = false;
         q.last_post = Some(now);
         drop(q);
         (s.post)();
@@ -268,7 +274,13 @@ impl ParseThread {
 
     /// `start` with any post: the tests count them.
     pub fn start_with(post: impl Fn() + Send + Sync + 'static) -> ParseThread {
-        let shared = Arc::new(Shared { q: Mutex::new(Queue::default()), work: Condvar::new(), done: Condvar::new(), pause: AtomicUsize::new(0), leave: AtomicU64::new(0), post: Box::new(post), #[cfg(test)] longest: AtomicU64::new(0), #[cfg(test)] gate: Default::default() });
+        ParseThread::start_gap(post, POST_GAP)
+    }
+
+    /// `start_with` and the shortest time between two posts: a test makes it long, so a post at
+    /// once and a post at the gap's end differ by far more than a scheduling stall.
+    pub fn start_gap(post: impl Fn() + Send + Sync + 'static, gap: Duration) -> ParseThread {
+        let shared = Arc::new(Shared { q: Mutex::new(Queue { gap, ..Queue::default() }), work: Condvar::new(), done: Condvar::new(), pause: AtomicUsize::new(0), leave: AtomicU64::new(0), post: Box::new(post), #[cfg(test)] longest: AtomicU64::new(0), #[cfg(test)] gate: Default::default() });
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("parse".into())
@@ -331,7 +343,6 @@ impl ParseThread {
         let post = !q.results.is_empty() && !q.posted && !q.dead;
         if post {
             q.posted = true;
-            q.typed = false;
             q.last_post = Some(Instant::now());
         }
         drop(q);
@@ -342,9 +353,9 @@ impl ParseThread {
         had
     }
 
-    /// A key went to a session: the echo's batch posts at once, not at the gap's end.
+    /// A key went to a session: for `TYPED_WINDOW` every post is immediate, not at the gap's end.
     pub fn note_typed(&self) {
-        self.shared.lock().typed = true;
+        self.shared.lock().typed_at = Some(Instant::now());
         self.shared.work.notify_one();
     }
 

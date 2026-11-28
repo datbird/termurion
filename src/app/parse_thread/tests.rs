@@ -740,6 +740,12 @@ fn a_flood_in_small_pieces_posts_once_a_gap() {
     }
 }
 
+/// The gap the timed tests use: far longer than any scheduling stall, so "at once" (under
+/// `SOON`) and "at the gap's end" (over `HELD`) cannot be mistaken for each other.
+const TEST_GAP: Duration = Duration::from_millis(200);
+const SOON: Duration = Duration::from_millis(100);
+const HELD: Duration = Duration::from_millis(150);
+
 /// A thread whose posts are timed, over a source the test fills.
 fn timed_thread(line_trigger: bool) -> (ParseThread, Arc<Mutex<VecDeque<Vec<u8>>>>, Arc<Mutex<Vec<Instant>>>) {
     let queue = Arc::new(Mutex::new(VecDeque::new()));
@@ -751,7 +757,7 @@ fn timed_thread(line_trigger: bool) -> (ParseThread, Arc<Mutex<VecDeque<Vec<u8>>
     st.source = Some(Box::new(Trickle(queue.clone())));
     let times = Arc::new(Mutex::new(Vec::new()));
     let sink = times.clone();
-    let t = ParseThread::start_with(move || sink.lock().unwrap().push(Instant::now()));
+    let t = ParseThread::start_gap(move || sink.lock().unwrap().push(Instant::now()), TEST_GAP);
     t.adopt(1, ScreenCell::new(st), PREP);
     t.drain_for_test();
     let _ = t.take_parsed();
@@ -767,79 +773,106 @@ fn wait_posts(times: &Mutex<Vec<Instant>>, n: usize) {
     }
 }
 
+fn push(t: &ParseThread, queue: &Mutex<VecDeque<Vec<u8>>>, bytes: &[u8]) -> Instant {
+    queue.lock().unwrap().push_back(bytes.to_vec());
+    let at = Instant::now();
+    t.wake(1);
+    at
+}
+
+/// The first post, after a quiet spell and taken, so the next batch is inside the gap.
+fn first_post_taken(t: &ParseThread, queue: &Mutex<VecDeque<Vec<u8>>>, times: &Mutex<Vec<Instant>>) {
+    std::thread::sleep(TEST_GAP + Duration::from_millis(50));
+    push(t, queue, b"aaa\r\n");
+    wait_posts(times, 1);
+    let _ = t.take_parsed();
+}
+
 #[test]
 fn the_first_batch_after_a_quiet_spell_posts_at_once() {
     let (t, queue, times) = timed_thread(false);
-    // Past the gap since the thread's last post.
-    std::thread::sleep(POST_GAP * 3);
-    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
-    let pushed = Instant::now();
-    t.wake(1);
+    std::thread::sleep(TEST_GAP + Duration::from_millis(50));
+    let pushed = push(&t, &queue, b"zzz\r\n");
     wait_posts(&times, 1);
     let late = times.lock().unwrap()[0] - pushed;
-    assert!(late < POST_GAP * 3 / 4, "the first batch waited {late:?}");
+    assert!(late < SOON, "the first batch waited {late:?}");
 }
 
 #[test]
 fn a_batch_inside_the_gap_waits_for_its_end() {
     let (t, queue, times) = timed_thread(false);
-    std::thread::sleep(POST_GAP * 3);
-    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
-    t.wake(1);
-    wait_posts(&times, 1);
-    let _ = t.take_parsed();
-    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
-    t.wake(1);
+    first_post_taken(&t, &queue, &times);
+    let pushed = push(&t, &queue, b"zzz\r\n");
     wait_posts(&times, 2);
-    let (a, b) = { let v = times.lock().unwrap(); (v[0], v[1]) };
-    // Without the hold the second post follows the first within microseconds.
-    assert!(b - a >= POST_GAP - Duration::from_micros(500), "the second batch posted {:?} after the first", b - a);
+    let late = times.lock().unwrap()[1] - pushed;
+    let apart = { let v = times.lock().unwrap(); v[1] - v[0] };
+    assert!(late >= HELD || apart >= HELD, "the second batch posted {late:?} after it was pushed, {apart:?} after the first");
 }
 
 #[test]
 fn a_typed_echo_posts_at_once_inside_the_gap() {
     let (t, queue, times) = timed_thread(false);
-    std::thread::sleep(POST_GAP * 3);
-    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
-    t.wake(1);
-    wait_posts(&times, 1);
-    let _ = t.take_parsed();
+    first_post_taken(&t, &queue, &times);
     t.note_typed();
-    queue.lock().unwrap().push_back(b"echo\r\n".to_vec());
-    t.wake(1);
+    let pushed = push(&t, &queue, b"echo\r\n");
     wait_posts(&times, 2);
-    let (a, b) = { let v = times.lock().unwrap(); (v[0], v[1]) };
-    assert!(b - a < POST_GAP * 3 / 4, "the echo waited {:?} after the last post", b - a);
+    let late = times.lock().unwrap()[1] - pushed;
+    assert!(late < SOON, "the echo waited {late:?}");
+}
+
+#[test]
+fn a_typed_echo_after_an_unrelated_flood_post_still_posts_at_once() {
+    let (t, queue, times) = timed_thread(false);
+    first_post_taken(&t, &queue, &times);
+    // A flood post lands first (at the gap's end) and is taken; the key and its echo follow.
+    push(&t, &queue, b"flood\r\n");
+    wait_posts(&times, 2);
+    let _ = t.take_parsed();
+    std::thread::sleep(Duration::from_millis(20));
+    t.note_typed();
+    let pushed = push(&t, &queue, b"echo\r\n");
+    wait_posts(&times, 3);
+    let late = times.lock().unwrap()[2] - pushed;
+    assert!(late < SOON, "the echo waited {late:?} after a flood post cleared nothing it needed");
+}
+
+#[test]
+fn the_typed_window_ends() {
+    let (t, queue, times) = timed_thread(false);
+    first_post_taken(&t, &queue, &times);
+    t.note_typed();
+    std::thread::sleep(TYPED_WINDOW + Duration::from_millis(30));
+    let pushed = push(&t, &queue, b"flood\r\n");
+    wait_posts(&times, 2);
+    let (late, apart) = { let v = times.lock().unwrap(); (v[1] - pushed, v[1] - v[0]) };
+    assert!(late >= Duration::from_millis(50) || apart >= HELD, "a flood after the window posted {late:?} after it was pushed");
 }
 
 #[test]
 fn a_pane_stopped_for_a_trigger_posts_at_once_inside_the_gap() {
     let (t, queue, times) = timed_thread(true);
-    std::thread::sleep(POST_GAP * 3);
-    queue.lock().unwrap().push_back(b"aaa\r\n".to_vec());
-    t.wake(1);
-    wait_posts(&times, 1);
-    let _ = t.take_parsed();
-    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
-    t.wake(1);
+    first_post_taken(&t, &queue, &times);
+    let pushed = push(&t, &queue, b"zzz\r\n");
     wait_posts(&times, 2);
-    let (a, b) = { let v = times.lock().unwrap(); (v[0], v[1]) };
-    assert!(b - a < POST_GAP * 3 / 4, "the stopped pane waited {:?} after the last post", b - a);
+    let late = times.lock().unwrap()[1] - pushed;
+    assert!(late < SOON, "the stopped pane waited {late:?}");
 }
 
 #[test]
 fn post_at_rules() {
-    let mut q = Queue::default();
+    let mut q = Queue { gap: TEST_GAP, ..Queue::default() };
     assert!(q.post_at().is_none());
     q.results.push((1, Pump { changed: true, more: false }));
     q.last_post = Some(Instant::now());
-    let at = q.post_at().unwrap();
-    assert!(at > Instant::now() + POST_GAP / 2, "a batch inside the gap is held");
-    q.typed = true;
+    assert!(q.post_at().unwrap() > Instant::now() + SOON, "a batch inside the gap is held");
+    q.typed_at = Some(Instant::now());
     assert!(q.post_at().unwrap() <= Instant::now());
-    q.typed = false;
+    // A key's window is not one-shot: a post in between does not end it.
+    q.last_post = Some(Instant::now());
+    assert!(q.post_at().unwrap() <= Instant::now());
+    q.typed_at = Some(Instant::now() - TYPED_WINDOW - Duration::from_millis(10));
+    assert!(q.post_at().unwrap() > Instant::now() + SOON);
     // A stopped pane with no adopted entry is not stopped; with one, it is.
-    assert!(q.post_at().unwrap() > Instant::now() + POST_GAP / 2);
     q.panes.push_back(Adopted { id: 1, cell: ScreenCell::new(ParseState::new(crate::screen::Screen::new(8, 2))), prep: PREP, owed: false, stopped: true });
     assert!(q.post_at().unwrap() <= Instant::now());
     q.posted = true;

@@ -6326,9 +6326,6 @@ impl App {
         // iTerm2's `didHandleKeystroke`: an echo within 0.1 s of it draws at once.
         if ev.state == ElementState::Pressed {
             self.last_keystroke = Some(Instant::now());
-            if let Some(t) = &self.parse_thread {
-                t.note_typed();
-            }
         }
         // A key press is new input: a cancel stops waiting for the stray commit of the cancelled
         // composition (before the hold below, so the Esc that cancels sets the wait again).
@@ -6421,6 +6418,10 @@ impl App {
             return;
         }
         self.meta_frustration_key(ev);
+        // The key goes to a session (or a mapping on it): its echo posts at once.
+        if let Some(t) = &self.parse_thread {
+            t.note_typed();
+        }
         self.typing = Some(ev.physical_key);
         self.dispatch(keyroute::Press { stroke, digit }, fallback, Some((key, base)), None, event_loop);
         self.typing = None;
