@@ -70,6 +70,7 @@ fn run(exe_dir: &std::path::Path, words: &[String], max: Duration) -> Result<Sta
 }
 
 fn main() {
+    termurion::dll::harden_process();
     let mut args = std::env::args().skip(1);
     let mut secs = 60.0f64;
     let mut exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.to_path_buf())).unwrap_or_default();
