@@ -740,6 +740,112 @@ fn a_flood_in_small_pieces_posts_once_a_gap() {
     }
 }
 
+/// A thread whose posts are timed, over a source the test fills.
+fn timed_thread(line_trigger: bool) -> (ParseThread, Arc<Mutex<VecDeque<Vec<u8>>>>, Arc<Mutex<Vec<Instant>>>) {
+    let queue = Arc::new(Mutex::new(VecDeque::new()));
+    let mut screen = crate::screen::Screen::new(128, 24);
+    if line_trigger {
+        screen.set_triggers(vec![trig("^z", "SendTextTrigger", "x")], TriggerPrefs::default());
+    }
+    let mut st = ParseState::new(screen);
+    st.source = Some(Box::new(Trickle(queue.clone())));
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let sink = times.clone();
+    let t = ParseThread::start_with(move || sink.lock().unwrap().push(Instant::now()));
+    t.adopt(1, ScreenCell::new(st), PREP);
+    t.drain_for_test();
+    let _ = t.take_parsed();
+    times.lock().unwrap().clear();
+    (t, queue, times)
+}
+
+fn wait_posts(times: &Mutex<Vec<Instant>>, n: usize) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while times.lock().unwrap().len() < n {
+        assert!(Instant::now() < end, "post {n} never came");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+#[test]
+fn the_first_batch_after_a_quiet_spell_posts_at_once() {
+    let (t, queue, times) = timed_thread(false);
+    // Past the gap since the thread's last post.
+    std::thread::sleep(POST_GAP * 3);
+    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
+    let pushed = Instant::now();
+    t.wake(1);
+    wait_posts(&times, 1);
+    let late = times.lock().unwrap()[0] - pushed;
+    assert!(late < POST_GAP * 3 / 4, "the first batch waited {late:?}");
+}
+
+#[test]
+fn a_batch_inside_the_gap_waits_for_its_end() {
+    let (t, queue, times) = timed_thread(false);
+    std::thread::sleep(POST_GAP * 3);
+    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
+    t.wake(1);
+    wait_posts(&times, 1);
+    let _ = t.take_parsed();
+    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
+    t.wake(1);
+    wait_posts(&times, 2);
+    let (a, b) = { let v = times.lock().unwrap(); (v[0], v[1]) };
+    // Without the hold the second post follows the first within microseconds.
+    assert!(b - a >= POST_GAP - Duration::from_micros(500), "the second batch posted {:?} after the first", b - a);
+}
+
+#[test]
+fn a_typed_echo_posts_at_once_inside_the_gap() {
+    let (t, queue, times) = timed_thread(false);
+    std::thread::sleep(POST_GAP * 3);
+    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
+    t.wake(1);
+    wait_posts(&times, 1);
+    let _ = t.take_parsed();
+    t.note_typed();
+    queue.lock().unwrap().push_back(b"echo\r\n".to_vec());
+    t.wake(1);
+    wait_posts(&times, 2);
+    let (a, b) = { let v = times.lock().unwrap(); (v[0], v[1]) };
+    assert!(b - a < POST_GAP * 3 / 4, "the echo waited {:?} after the last post", b - a);
+}
+
+#[test]
+fn a_pane_stopped_for_a_trigger_posts_at_once_inside_the_gap() {
+    let (t, queue, times) = timed_thread(true);
+    std::thread::sleep(POST_GAP * 3);
+    queue.lock().unwrap().push_back(b"aaa\r\n".to_vec());
+    t.wake(1);
+    wait_posts(&times, 1);
+    let _ = t.take_parsed();
+    queue.lock().unwrap().push_back(b"zzz\r\n".to_vec());
+    t.wake(1);
+    wait_posts(&times, 2);
+    let (a, b) = { let v = times.lock().unwrap(); (v[0], v[1]) };
+    assert!(b - a < POST_GAP * 3 / 4, "the stopped pane waited {:?} after the last post", b - a);
+}
+
+#[test]
+fn post_at_rules() {
+    let mut q = Queue::default();
+    assert!(q.post_at().is_none());
+    q.results.push((1, Pump { changed: true, more: false }));
+    q.last_post = Some(Instant::now());
+    let at = q.post_at().unwrap();
+    assert!(at > Instant::now() + POST_GAP / 2, "a batch inside the gap is held");
+    q.typed = true;
+    assert!(q.post_at().unwrap() <= Instant::now());
+    q.typed = false;
+    // A stopped pane with no adopted entry is not stopped; with one, it is.
+    assert!(q.post_at().unwrap() > Instant::now() + POST_GAP / 2);
+    q.panes.push_back(Adopted { id: 1, cell: ScreenCell::new(ParseState::new(crate::screen::Screen::new(8, 2))), prep: PREP, owed: false, stopped: true });
+    assert!(q.post_at().unwrap() <= Instant::now());
+    q.posted = true;
+    assert!(q.post_at().is_none());
+}
+
 #[test]
 fn one_wake_per_batch() {
     // 64 MB in 16 KiB reads.

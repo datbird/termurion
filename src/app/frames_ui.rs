@@ -398,10 +398,12 @@ mod tests {
         let src = include_str!("mod.rs");
         let arm = &src[src.find("WindowEvent::RedrawRequested => {\n                // Windows' title-bar").unwrap()..];
         let arm = &arm[..arm.find("self.replay_follow_focus").unwrap()];
-        assert!(arm.contains("self.drawing = Some(id);\n                self.thread_tail(event_loop);\n                self.drawing = None;"), "{arm}");
+        let squeezed: String = arm.split_whitespace().collect();
+        assert!(squeezed.contains("self.drawing=Some(id);self.thread_tail(event_loop);self.drawing=None;"), "{arm}");
         let me = include_str!("frames_ui.rs");
         let body = &me[me.find("fn paced_draw(").unwrap()..];
         let body = &body[..body.find("let parked").unwrap()];
+        let body: String = body.split_whitespace().collect();
         assert!(body.contains("self.draw_output_here()") && !body.contains("self.redraw_here()"));
     }
 

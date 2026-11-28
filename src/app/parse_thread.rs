@@ -117,6 +117,8 @@ struct Queue {
     /// A `Parsed` event is on its way and `take_parsed` has not run since.
     posted: bool,
     last_post: Option<Instant>,
+    /// A key went to a session since the last post: its echo posts at once.
+    typed: bool,
     stop: bool,
     panic: Option<Box<dyn Any + Send>>,
     dead: bool,
@@ -133,10 +135,16 @@ impl Queue {
         self.panes.iter_mut().find(|a| a.id == id)
     }
 
-    /// When the results waiting go to the main thread: one `POST_GAP` after the last post. None
-    /// while there are none, or a post is on its way.
+    /// When the results waiting go to the main thread: one `POST_GAP` after the last post, but
+    /// at once for a typed echo or a pane stopped for the main thread (the thread has no work
+    /// on it, and a trigger on every line would be capped at the gap). None while there are
+    /// none, or a post is on its way.
     fn post_at(&self) -> Option<Instant> {
-        (!self.results.is_empty() && !self.posted && !self.dead).then(|| self.last_post.map_or_else(Instant::now, |t| t + POST_GAP))
+        if self.results.is_empty() || self.posted || self.dead {
+            return None;
+        }
+        let urgent = self.typed || self.results.iter().any(|(id, _)| self.panes.iter().any(|a| a.id == *id && a.stopped));
+        Some(if urgent { Instant::now() } else { self.last_post.map_or_else(Instant::now, |t| t + POST_GAP) })
     }
 }
 
@@ -147,6 +155,7 @@ fn post_if_due<'a>(s: &'a Shared, mut q: MutexGuard<'a, Queue>) -> MutexGuard<'a
     let now = Instant::now();
     if at.is_some_and(|at| at <= now) {
         q.posted = true;
+        q.typed = false;
         q.last_post = Some(now);
         drop(q);
         (s.post)();
@@ -322,6 +331,7 @@ impl ParseThread {
         let post = !q.results.is_empty() && !q.posted && !q.dead;
         if post {
             q.posted = true;
+            q.typed = false;
             q.last_post = Some(Instant::now());
         }
         drop(q);
@@ -330,6 +340,12 @@ impl ParseThread {
             (self.shared.post)();
         }
         had
+    }
+
+    /// A key went to a session: the echo's batch posts at once, not at the gap's end.
+    pub fn note_typed(&self) {
+        self.shared.lock().typed = true;
+        self.shared.work.notify_one();
     }
 
     /// The panes the thread has now, with their cells.

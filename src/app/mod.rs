@@ -6326,6 +6326,9 @@ impl App {
         // iTerm2's `didHandleKeystroke`: an echo within 0.1 s of it draws at once.
         if ev.state == ElementState::Pressed {
             self.last_keystroke = Some(Instant::now());
+            if let Some(t) = &self.parse_thread {
+                t.note_typed();
+            }
         }
         // A key press is new input: a cancel stops waiting for the stray commit of the cancelled
         // composition (before the hold below, so the Esc that cancels sets the wait again).
