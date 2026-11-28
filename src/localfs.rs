@@ -615,6 +615,7 @@ pub(crate) mod tests {
         ("metal_backend/reference.rs", "finish", 2, "test-only recording of this crate's own tests/fixtures/metal folder"),
         ("metal_backend/reference.rs", "save_png", 1, "test-only folder for differing frames under this crate's own target folder"),
         ("render_pixel_tests.rs", "pixel_cases", 1, "test-only listing of this crate's own tests/fixtures/agents folder"),
+        ("screen_cell/guard_scan.rs", "walk", 3, "test-only walk and read of this crate's own source folder for the lock scan"),
         ("test_tmp.rs", "walk", 2, "test-only walk of this crate's own source folder for the temp-folder guard"),
         ("platform/unix/update_fetch.rs", "system_curl", 1, "the fixed system paths /usr/bin/curl and /bin/curl, never a user's path"),
         ("platform/unix/update_fetch.rs", "fetch", 1, "curl's working folder is the fixed root folder /, never a user's path"),
