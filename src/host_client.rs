@@ -1483,7 +1483,7 @@ mod tests {
         let (name, _host) = start_host(Duration::from_secs(1));
         let mut c = reconnect(&name);
         c.set_direct(true);
-        let mut p = c.launch("/bin/sh -c 'i=0; while :; do i=$((i+1)); echo $i; done'", None, &[], 80, 24, quiet()).unwrap();
+        let mut p = c.launch("/bin/sh -c 'stty -opost; i=0; while :; do i=$((i+1)); echo $i; done'", None, &[], 80, 24, quiet()).unwrap();
         let (id, pid) = (p.id(), p.pid());
         let mut all = Vec::new();
         for _ in 0..20 {
@@ -1506,7 +1506,9 @@ mod tests {
         take_into(&p, &mut all, 64 * 1024);
         c.kill_all();
         let text = String::from_utf8(all).unwrap();
-        let lines: Vec<&str> = text.split("\r\n").collect();
+        // `stty -opost` keeps the tty from adding a \r (macOS adds an extra one when the writer
+        // blocks on a full buffer), so the lines are the program's own: whole lines only.
+        let lines: Vec<&str> = text.split('\n').collect();
         // The last line may still be coming.
         for (i, l) in lines[..lines.len() - 1].iter().enumerate() {
             assert_eq!(*l, (i + 1).to_string(), "line {}", i + 1);
