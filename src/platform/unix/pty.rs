@@ -2000,21 +2000,53 @@ mod tests {
         got
     }
 
-    /// True when `bytes` is `1\r\n2\r\n...` from 1 on, the last line maybe cut short.
-    fn counts_from_one(bytes: &[u8]) -> bool {
+    /// Ok when the whole lines of `bytes` are `1\n2\n...` from 1 on; else where the count
+    /// breaks. A read ends anywhere, so the cut last line is not judged: a lost or doubled byte
+    /// shows in the whole lines after it.
+    fn counts_from_one(bytes: &[u8]) -> Result<(), String> {
         let text = String::from_utf8_lossy(bytes);
-        let lines: Vec<&str> = text.split("\r\n").collect();
+        let lines: Vec<&str> = text.split('\n').collect();
         let whole = &lines[..lines.len() - 1];
-        let in_order = whole.iter().enumerate().all(|(i, l)| *l == (i + 1).to_string());
-        let tail = lines[lines.len() - 1];
-        in_order && (whole.len() + 1).to_string().starts_with(tail)
+        if whole.len() < 1000 {
+            return Err(format!("only {} whole lines", whole.len()));
+        }
+        let mut at = 0usize;
+        for (i, l) in whole.iter().enumerate() {
+            if *l != (i + 1).to_string() {
+                let around = &text[at.saturating_sub(40)..(at + 40).min(text.len())];
+                return Err(format!("line {} is {l:?} at byte {at} of {}: {around:?}", i + 1, text.len()));
+            }
+            at += l.len() + 1;
+        }
+        Ok(())
+    }
+
+    /// A read that stops mid line is no loss; a byte gone from the middle is.
+    #[test]
+    fn the_count_check_judges_whole_lines_only() {
+        let lines: String = (1..=2000).map(|i| format!("{i}\n")).collect();
+        let cut = format!("{lines}20");
+        assert_eq!(counts_from_one(cut.as_bytes()), Ok(()));
+        let lost = lines.replacen("1500\n", "150\n", 1);
+        assert!(counts_from_one(lost.as_bytes()).unwrap_err().contains("line 1500"));
+        let doubled = lines.replacen("1500\n", "1500\n1500\n", 1);
+        assert!(counts_from_one(doubled.as_bytes()).is_err());
     }
 
     #[test]
     fn a_park_sends_what_was_joined_first() {
-        let p = spawn(&PtyApi, "seq 1 2000000", 80, 24).unwrap();
-        // Let the budget fill: the reader then waits there with a chunk joined.
-        std::thread::sleep(Duration::from_millis(300));
+        // No output processing: under a writer blocked on a full pty the macOS tty's ONLCR
+        // now and then sends `\r\r\n` (a plain pty reader sees it too), so the bytes would not
+        // be seq's own.
+        let p = spawn(&PtyApi, "/bin/sh -c 'stty -opost; exec seq 1 2000000'", 80, 24).unwrap();
+        // Best a full budget (the reader then waits there with a chunk joined), waited for and
+        // not slept on. A loaded VM's 1 KiB reads may not fill it in time: the park is the
+        // same mid flood, so only an empty queue fails (60 s is only the failure exit).
+        let end = std::time::Instant::now() + secs(60);
+        while p.queued() < crate::pty_budget::PTY_BUDGET && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(p.queued() > 0, "seq wrote nothing in 60 s");
         let fd = p.park(secs(1)).expect("the reader parks");
         assert!(p.is_parked());
         let mut got = take_all(&p);
@@ -2023,7 +2055,9 @@ mod tests {
         assert!(matches!(p.try_read(), Read::Empty), "the reader read while parked");
         let before = got.len();
         got.extend(read_fd_until(&fd, |b| b.len() > 64 * 1024));
-        assert!(counts_from_one(&got), "a byte was lost or doubled at the park ({before} before it)");
+        if let Err(e) = counts_from_one(&got) {
+            panic!("a byte was lost or doubled at the park ({before} bytes before it): {e}");
+        }
     }
 
     #[test]
