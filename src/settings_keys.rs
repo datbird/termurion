@@ -1666,6 +1666,8 @@ pub fn row_enabled_with(g: &Globals, key: &str, both_gpu_kinds: bool) -> bool {
         // The layout and the once-per-session switch apply only while a layout is forced (`KP:252-352`).
         "KeyboardLocale" | "ForceKeyboardOncePerSession" => g.bool("ForceKeyboard"),
         "PreserveWindowSizeToKeepOnScreenWhenTabBarVisibilityChanges" => g.bool("PreserveWindowSizeWhenTabBarVisibilityChanges"),
+        // No host to hand a pty over without session restoration.
+        "ReadSessionOutputInApp" => g.bool("RunJobsInServers"),
         _ => true,
     }
 }
@@ -1808,6 +1810,7 @@ pub fn row_hidden(key: &str) -> bool {
         || (key == "ShortcutKey" && crate::platform::keys::CMD_IS_A_KEY)
         || (key == "AllowSymbolicHotKeys" && !crate::platform::IS_WINDOWS)
         || (key == "RemapModifiersGlobally" && cfg!(target_os = "linux"))
+        || (key == "ReadSessionOutputInApp" && !crate::host_client::DIRECT_READ)
 }
 
 /// The global rows a schema page draws, in schema order: the tab's rows without the General
@@ -4253,6 +4256,22 @@ mod tests {
             admin.help,
             "Allow the use of large language model APIs?\nThe purpose of this setting is to make it easy for managed environments to disable the use of LLMs. The user defaults key is `GenerativeAIAllowed`."
         );
+    }
+
+    /// Without session restoration there is no host to hand a pty over.
+    #[test]
+    fn the_switch_waits_for_session_restoration() {
+        let mut g = Globals::empty(std::path::Path::new("direct-switch-test.toml"));
+        g.set("RunJobsInServers", Value::Boolean(false));
+        assert!(!row_enabled_with(&g, "ReadSessionOutputInApp", true));
+        g.set("RunJobsInServers", Value::Boolean(true));
+        assert!(row_enabled_with(&g, "ReadSessionOutputInApp", true));
+    }
+
+    #[test]
+    fn the_switch_is_hidden_where_direct_reads_are_off() {
+        assert_eq!(row_hidden("ReadSessionOutputInApp"), !crate::host_client::DIRECT_READ);
+        assert_eq!(crate::advanced_pane::rows().iter().any(|r| r.key == "ReadSessionOutputInApp"), crate::host_client::DIRECT_READ);
     }
 
     #[test]

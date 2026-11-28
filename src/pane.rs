@@ -784,6 +784,21 @@ impl Pane {
         }
     }
 
+    /// Quit: stops reading a handed over pty, parses what was read, then gives the pty back to
+    /// the host. False when this pane reads no pty itself.
+    pub fn hand_back_direct_read(&mut self) -> bool {
+        match &self.pty {
+            Some(Io::Hosted(p)) if p.is_direct() => p.stop_direct(),
+            _ => return false,
+        }
+        // A bound only for a pane that cannot keep up; the leftovers are at most one budget.
+        self.pump_until(Instant::now() + Duration::from_secs(2));
+        if let Some(Io::Hosted(p)) = &self.pty {
+            p.released();
+        }
+        true
+    }
+
     /// Quit with jobs kept: the shell stays in the host when the pane goes.
     pub fn detach(&mut self) {
         if let Some(Io::Hosted(p)) = &mut self.pty {

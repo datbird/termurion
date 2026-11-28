@@ -4881,6 +4881,9 @@ impl App {
         // its banner and its title (B6).
         let injected = self.injected_command(&p, &cmd, transport);
         let launch = injected.as_deref().unwrap_or(&cmd);
+        if let Some(h) = &self.host {
+            h.set_direct(self.globals.bool("ReadSessionOutputInApp"));
+        }
         let started = match &self.host {
             Some(h) => match Pane::start_hosted_transport(id, h, transport, launch, Some(&cwd), &env, cols, rows, self.pty_notify.clone()) {
                 // A host below protocol 4 cannot run this transport: the session runs inside

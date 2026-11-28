@@ -51,10 +51,19 @@ impl App {
 
     /// Quit: the state as it is now, before any window closes; later saves are off.
     pub(super) fn save_state_for_quit(&mut self) {
+        self.hand_back_direct_reads();
         self.save_state(true);
         self.state_frozen = true;
         // Then tmux lets go, as iTerm2's quit does.
         self.tmux_detach_for_quit();
+    }
+
+    /// Quit: every pane that reads its pty itself parses what it read and gives the pty back to
+    /// the host first, so the saved screen and offset hold all of it and the host reads on.
+    pub(super) fn hand_back_direct_reads(&mut self) {
+        for p in self.panes.values_mut() {
+            p.hand_back_direct_read();
+        }
     }
 
     /// Whether this Quit leaves the shells running in the host for the next launch.
@@ -257,6 +266,7 @@ impl App {
         // The grid is less the pane's room (scrollbar strip, timestamps), as every new pane's is.
         let id = self.next_id;
         let (cols, rows) = self.grid_size_in(rect, cell, self.pane_room_for(id, &p));
+        host.set_direct(self.globals.bool("ReadSessionOutputInApp"));
         let (pty, _from, dropped) = host.attach(host_id, pid, since, self.pty_notify.clone())?;
         self.next_id += 1;
         let mut pane = Pane::attached(id, pty, cols, rows);

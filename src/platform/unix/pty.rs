@@ -1050,6 +1050,153 @@ impl Pty {
     }
 }
 
+/// A pty the session host handed over: the app reads and writes its master with the same
+/// reader, `Gather` and `Budget` as a `Pty` of its own. The child is the host's, so there is no
+/// exit here: EOF or EIO only ends the reader (`output_settled`), and the host says the code.
+pub struct Direct {
+    writer: Option<mpsc::Sender<Vec<u8>>>,
+    write_error: Arc<Mutex<Option<String>>>,
+    pending: Arc<AtomicUsize>,
+    paused: Arc<AtomicBool>,
+    output: Receiver<Vec<u8>>,
+    budget: Arc<Budget>,
+    wake: OwnedFd,
+    settled: Arc<AtomicU8>,
+    out: Arc<OwnedFd>,
+    park: Arc<Park>,
+    reader: Option<JoinHandle<()>>,
+}
+
+/// How long `Direct::stop` waits for the reader to give up what it joined, and for typing
+/// already queued to reach the pty.
+const STOP_WAIT: Duration = Duration::from_secs(1);
+
+/// Starts reading `fd`, a handed over master. It must be non-blocking (the host's is, and the
+/// flag is on the shared open file); it is set again here in case.
+pub fn read_direct(fd: OwnedFd, notify: Notify) -> Result<Direct, String> {
+    set_nonblocking(fd.as_raw_fd())?;
+    let (wake_r, wake) = {
+        let _gate = spawn_gate();
+        make_pipe()?
+    };
+    let input = clone_fd(&fd)?;
+    let fd = Arc::new(fd);
+    let paused = Arc::new(AtomicBool::new(false));
+    let budget = Budget::new();
+    let settled = Arc::new(AtomicU8::new(BUSY));
+    let park = Arc::new(Park::default());
+    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: Arc::new(EdgeWake::default()), exit: Exit::new(), settled: settled.clone(), park: park.clone() };
+    let (output, reader) = start_reader(fd.clone(), wake_r, notify.clone(), shared);
+    let pending = Arc::new(AtomicUsize::new(0));
+    let (writer, write_error) = start_writer(input, pending.clone(), notify);
+    Ok(Direct { writer: Some(writer), write_error, pending, paused, output, budget, wake, settled, out: fd, park, reader: Some(reader) })
+}
+
+impl Direct {
+    pub fn try_read(&self) -> Read {
+        match self.output.try_recv() {
+            Ok(chunk) => {
+                self.budget.take(chunk.len());
+                Read::Data(chunk)
+            }
+            Err(TryRecvError::Empty) => Read::Empty,
+            Err(TryRecvError::Disconnected) => Read::Closed,
+        }
+    }
+
+    pub fn write(&self, bytes: &[u8]) -> Result<(), String> {
+        if let Some(e) = self.write_error.lock().unwrap().clone() {
+            return Err(e);
+        }
+        match &self.writer {
+            Some(w) => {
+                self.pending.fetch_add(bytes.len(), Ordering::Relaxed);
+                w.send(bytes.to_vec()).map_err(|_| "the pty writer has stopped".to_string())
+            }
+            None => Err("the pty is closed".to_string()),
+        }
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        self.paused.store(paused, Ordering::Release);
+    }
+
+    pub fn pause_after_reads(&self) {
+        self.set_paused(true);
+    }
+
+    pub fn pending(&self) -> usize {
+        self.pending.load(Ordering::Relaxed)
+    }
+
+    pub fn budget(&self) -> Arc<Budget> {
+        self.budget.clone()
+    }
+
+    /// Nothing waits in the tty or the reader (as `Pty::output_settled`): after EOF or EIO, or
+    /// asleep with the tty empty.
+    pub fn output_settled(&self) -> bool {
+        let mut w = [libc::pollfd { fd: self.out.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+        let unread = !poll(&mut w, 0) || w[0].revents & libc::POLLIN != 0;
+        match self.settled.load(Ordering::SeqCst) {
+            DONE => true,
+            ASLEEP => !unread,
+            _ => false,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn raw_fd(&self) -> RawFd {
+        self.out.as_raw_fd()
+    }
+
+    fn poke(&self) {
+        unsafe { libc::write(self.wake.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        self.budget.poke();
+    }
+
+    /// Ends the reader and joins it, and returns the chunks it read that were not taken. The
+    /// reader is parked first, so what it had joined goes out and nothing is lost; typing
+    /// already queued gets `STOP_WAIT` to reach the pty.
+    pub fn stop(mut self) -> Vec<Vec<u8>> {
+        let k = self.park.clone();
+        {
+            let p = k.parked.lock().unwrap_or_else(|e| e.into_inner());
+            k.want.store(true, Ordering::SeqCst);
+            self.poke();
+            let (p, _) = k.said.wait_timeout_while(p, STOP_WAIT, |p| !*p && self.settled.load(Ordering::SeqCst) != DONE).unwrap_or_else(|e| e.into_inner());
+            if !*p && self.settled.load(Ordering::SeqCst) != DONE {
+                crate::rlog!("pty: a handed over reader did not stop within {} ms; what it joined is lost", STOP_WAIT.as_millis());
+            }
+        }
+        self.end_reader();
+        let end = Instant::now() + STOP_WAIT;
+        while self.pending() > 0 && self.write_error.lock().unwrap().is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        self.output.try_iter().inspect(|c| self.budget.take(c.len())).collect()
+    }
+
+    /// Stops the reader (parked or not) and waits for it, so its copy of the fd is closed.
+    fn end_reader(&mut self) {
+        self.park.closing.store(true, Ordering::SeqCst);
+        self.budget.close();
+        self.poke();
+        if let Some(r) = self.reader.take() {
+            let _ = r.join();
+        }
+    }
+}
+
+impl Drop for Direct {
+    /// Closes the app's copies of the fd: the reader's (joined), the writer's (its thread ends
+    /// once its queue is done) and this one.
+    fn drop(&mut self) {
+        self.writer.take();
+        self.end_reader();
+    }
+}
+
 impl Drop for Pty {
     /// Returns at once. A pty child's group is hung up and the master closes (the reader does
     /// that), which hangs up the slave for every holder; a pipes child sees its stdin close. A

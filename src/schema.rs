@@ -36,6 +36,8 @@ pub struct Setting {
     #[serde(rename = "type")]
     pub kind: Kind,
     pub default: Option<toml::Value>,
+    /// `default` for each OS (`macos`, `linux`, `windows`); this OS's entry replaces it.
+    pub default_by_os: Option<toml::Table>,
     /// iTerm2's values for a missing "(Light)" or "(Dark)" variant key.
     pub default_light: Option<toml::Value>,
     pub default_dark: Option<toml::Value>,
@@ -115,6 +117,17 @@ fn worded(mut settings: Vec<Setting>) -> Vec<Setting> {
     settings
 }
 
+/// Each setting's `default_by_os` entry for this OS becomes its default.
+fn this_os_defaults(mut settings: Vec<Setting>) -> Vec<Setting> {
+    let os = if cfg!(target_os = "macos") { "macos" } else if crate::platform::IS_WINDOWS { "windows" } else { "linux" };
+    for s in &mut settings {
+        if let Some(d) = s.default_by_os.as_ref().and_then(|t| t.get(os)) {
+            s.default = Some(d.clone());
+        }
+    }
+    settings
+}
+
 pub fn profile() -> &'static [Setting] {
     static SETTINGS: OnceLock<Vec<Setting>> = OnceLock::new();
     SETTINGS.get_or_init(|| {
@@ -134,11 +147,11 @@ pub fn find(key: &str) -> Option<&'static Setting> {
 pub fn global() -> &'static [Setting] {
     static SETTINGS: OnceLock<Vec<Setting>> = OnceLock::new();
     SETTINGS.get_or_init(|| {
-        worded(
+        this_os_defaults(worded(
             toml::from_str::<File>(include_str!("../schema/global.toml"))
                 .expect("schema/global.toml must parse; the globals tests check it")
                 .setting,
-        )
+        ))
     })
 }
 
@@ -269,6 +282,30 @@ mod tests {
     fn coprocess_and_aps_settings_can_be_set() {
         for k in ["FileDropCoprocess", "DisableTopRightIndicators", "ShowAutomaticProfileSwitchingBanner", "PreserveFontSizeOnAutomaticProfileSwitch"] {
             assert!(find_global(k).is_some(), "{k} is used but not in schema/global.toml");
+        }
+    }
+
+    /// The spec's "The Settings switch": its label and help, word for word.
+    #[test]
+    fn the_switch_follows_the_spec() {
+        let s = find_global("ReadSessionOutputInApp").expect("the switch is in the schema");
+        assert_eq!((s.tab.as_str(), s.section.as_str(), s.kind), ("Advanced", "Session", Kind::Bool));
+        assert_eq!(s.label, "Read session output in Termurion, not through termurion-host.");
+        assert_eq!(
+            s.help,
+            "Read session output in Termurion, not through termurion-host.\nWhile a window shows a session, Termurion reads the program's output itself. A flood of output is faster and uses less CPU. Sessions still survive crashes, force quits, and upgrades, but after a crash the session shows only the output from before Termurion took over, then the live session. Turn this off to keep a full replay after a crash.\nThe change applies to sessions as they attach."
+        );
+    }
+
+    /// The default is this OS's entry of `default_by_os`.
+    #[test]
+    fn the_switch_default_follows_this_os() {
+        let s = find_global("ReadSessionOutputInApp").expect("the switch is in the schema");
+        let os = if cfg!(target_os = "macos") { "macos" } else if crate::platform::IS_WINDOWS { "windows" } else { "linux" };
+        let by_os = s.default_by_os.as_ref().expect("a default per OS");
+        assert_eq!(s.default.as_ref(), by_os.get(os), "{os}");
+        for name in ["macos", "linux", "windows"] {
+            assert!(by_os.get(name).is_some_and(|v| v.is_bool()), "{name}");
         }
     }
 

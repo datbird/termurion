@@ -32,6 +32,7 @@ Ctrl+V pastes in every Shortcut Key mode, as in Windows Terminal, beside the Sho
 - [Python API Security](python-api-security.md): what the API can do and how to keep it safe.
 - [Scripting Fundamentals](scripting-fundamentals.md): scripts, functions, and interpolated strings.
 - [Search Syntax](search-syntax.md): how to write a search in the find bar.
+- [Session Restoration](session-restoration.md): shells that survive crashes, force quits, and upgrades.
 - [Shell Integration](shell-integration.md): marks, the current directory, and other shell features.
 - [Smart Selection](smart-selection.md): rules that select and act on text you double-click.
 - [SSH Integration](ssh-integration.md): ssh sessions with file download, upload, and reconnection.

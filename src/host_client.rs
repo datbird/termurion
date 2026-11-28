@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
-use crate::host_proto::{ACK_EVERY, Decoder, FLOW_VERSION, Live, MIN_VERSION, Msg, VERSION, encode};
+use crate::host_proto::{ACK_EVERY, DIRECT_VERSION, Decoder, FLOW_VERSION, Live, MIN_VERSION, Msg, VERSION, encode};
 use crate::platform::pty::{Notify, Read};
 use crate::ssh_transport::Transport;
 use crate::platform::ipc::Pipe;
@@ -48,13 +48,34 @@ impl From<String> for HostError {
 /// `ssh_transport::HOST_VERSION`.
 pub const HOST_TOO_OLD: &str = "the session host is too old for this transport";
 
+/// Whether Termurion can read a session's pty itself on this OS.
+pub const DIRECT_READ: bool = cfg!(unix);
+
 /// How long a launch or an attach waits for the host's answer.
 const REPLY_WAIT: Duration = Duration::from_secs(10);
+
+/// Who reads a session's pty.
+#[derive(Default)]
+enum Source {
+    /// The host, which relays the output.
+    #[default]
+    Relay,
+    /// `Direct` went out: typing waits here until the host answers, so none can pass it.
+    Asked(Vec<Vec<u8>>),
+    /// Termurion, on the fd the host handed over.
+    #[cfg(unix)]
+    Reading(crate::platform::pty::Direct),
+    /// `stop_direct` ended Termurion's reads; `Released` is still to go.
+    #[cfg(unix)]
+    Stopped,
+}
 
 /// One session's incoming side, filled by the reader thread.
 #[derive(Default)]
 struct Incoming {
-    queue: VecDeque<Vec<u8>>,
+    /// Chunks to give out, each with how many of its bytes count toward the host's offsets
+    /// (none for what Termurion read itself).
+    queue: VecDeque<(Vec<u8>, u64)>,
     /// The output offset after the last byte queued.
     end: u64,
     /// The output offset after the last byte `try_read` gave out.
@@ -68,6 +89,9 @@ struct Incoming {
     notify: Option<Notify>,
     /// The host's last word on its console: at a password prompt (debounced).
     password_input: bool,
+    source: Source,
+    /// Undo Close paused the pane: a direct read starts paused.
+    paused: bool,
 }
 
 type Slot = Arc<Mutex<Incoming>>;
@@ -86,6 +110,10 @@ struct Inner {
     version: std::sync::atomic::AtomicU32,
     /// The last `WatchPrompts` sent: None before any.
     watching: Mutex<Option<Option<u32>>>,
+    /// `ReadSessionOutputInApp`, read at each launch and attach.
+    direct: AtomicBool,
+    /// `close` began: a pty handed over now goes straight back.
+    closing: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -126,6 +154,17 @@ impl Inner {
     fn slot(&self, id: u64) -> Option<Slot> {
         self.sessions.lock().unwrap().get(&id).cloned()
     }
+
+    fn direct_allowed(&self) -> bool {
+        DIRECT_READ && self.direct.load(Ordering::Acquire) && self.version.load(Ordering::Acquire) >= DIRECT_VERSION
+    }
+
+    /// Typing held while `Direct` was in flight goes to the host after all.
+    fn send_held(&self, id: u64, held: Vec<Vec<u8>>) {
+        for bytes in held {
+            let _ = self.send(&Msg::Write { id, bytes });
+        }
+    }
 }
 
 fn wake(slot: &Incoming) {
@@ -139,26 +178,141 @@ fn read_loop(inner: Arc<Inner>, welcome: mpsc::Sender<Result<Welcome, HostError>
     let mut welcome = Some(welcome);
     let mut d = Decoder::default();
     let mut buf = vec![0u8; 64 * 1024];
-    'read: while let Ok(n) = inner.pipe.read(&mut buf) {
+    let mut fds = Fds::default();
+    'read: loop {
+        #[cfg(unix)]
+        let n = inner.pipe.read_with_fds(&mut buf, &mut fds.got);
+        #[cfg(not(unix))]
+        let n = inner.pipe.read(&mut buf);
+        let Ok(n) = n else { break };
         if n == 0 {
             break;
         }
+        fds.arrived(n);
         d.push(&buf[..n]);
-        while let Some(m) = d.next() {
+        loop {
+            // Where this frame starts in the stream (a Handover's fd is matched by it).
+            #[cfg_attr(not(unix), allow(unused_variables))]
+            let start = fds.pos - d.buffered() as u64;
+            let Some(m) = d.next() else { break };
             let Ok(m) = m else { break 'read };
-            dispatch(&inner, m, &mut welcome);
+            match m {
+                #[cfg(unix)]
+                Msg::Handover { id, offset } => handover(&inner, id, offset, fds.take(start)),
+                m => dispatch(&inner, m, &mut welcome),
+            }
+            fds.passed(fds.pos - d.buffered() as u64);
         }
     }
     inner.lost.store(true, Ordering::Release);
     crate::rlog!("session host connection lost");
     inner.launches.lock().unwrap().clear();
     inner.attaches.lock().unwrap().clear();
+    // Every handed over pty is let go at once: the host reads it again (or takes it down with
+    // it), and must never share it with a reader here.
+    let mut dropped = Vec::new();
     for slot in inner.sessions.lock().unwrap().values() {
         let mut s = slot.lock().unwrap();
         s.lost = true;
+        dropped.push(std::mem::take(&mut s.source));
         wake(&s);
     }
+    drop(dropped);
+    drop(fds);
     inner.pipe.shutdown();
+}
+
+/// The fds that came with the host's bytes, each with the stream range of the read it came
+/// in. A Handover's fd rides on its frame's first byte, but one read can also hold the tail of
+/// the frame before it, so an fd belongs to the Handover whose first byte its read holds.
+#[derive(Default)]
+struct Fds {
+    /// Bytes read so far.
+    pos: u64,
+    #[cfg(unix)]
+    got: VecDeque<std::os::fd::OwnedFd>,
+    #[cfg(unix)]
+    queue: VecDeque<(std::os::fd::OwnedFd, u64, u64)>,
+}
+
+impl Fds {
+    /// A read of `n` bytes ended (its fds are in `got`).
+    fn arrived(&mut self, n: usize) {
+        #[cfg(unix)]
+        for fd in self.got.drain(..) {
+            self.queue.push_back((fd, self.pos, self.pos + n as u64));
+        }
+        self.pos += n as u64;
+    }
+
+    /// The fd of a Handover whose frame starts at stream offset `start`.
+    #[cfg(unix)]
+    fn take(&mut self, start: u64) -> Option<std::os::fd::OwnedFd> {
+        self.passed(start);
+        let &(_, from, _) = self.queue.front()?;
+        (from <= start).then(|| self.queue.pop_front().unwrap().0)
+    }
+
+    /// Every frame up to `end` was handled: an fd whose read lies wholly before it came with
+    /// no Handover, and closes.
+    fn passed(&mut self, _end: u64) {
+        #[cfg(unix)]
+        while self.queue.front().is_some_and(|&(_, _, to)| to <= _end) {
+            self.queue.pop_front();
+            crate::rlog!("session host: an fd came with a message that carries none; closed");
+        }
+    }
+}
+
+/// `Handover`: the host parked its reader and sent the pty. Termurion reads it from here on,
+/// or, when it cannot, lets it go (`Released`) and stays on the relay.
+#[cfg(unix)]
+fn handover(inner: &Inner, id: u64, offset: u64, fd: Option<std::os::fd::OwnedFd>) {
+    let released = || {
+        let _ = inner.send(&Msg::Released { id });
+    };
+    let Some(slot) = inner.slot(id) else {
+        drop(fd);
+        released();
+        return;
+    };
+    let mut s = slot.lock().unwrap();
+    let held = match std::mem::take(&mut s.source) {
+        Source::Asked(held) => held,
+        other => {
+            s.source = other;
+            drop(fd);
+            crate::rlog!("session {}: a pty came that nobody asked for; let go", id);
+            released();
+            return;
+        }
+    };
+    let why = match fd {
+        _ if inner.closing.load(Ordering::Acquire) => Err("Termurion is leaving the host".to_string()),
+        None => Err("no fd came with it".to_string()),
+        // Every relayed byte before it must be here, or bytes would be lost or doubled.
+        Some(_) if s.end != offset => Err(format!("the output here ends at {}, the host's at {offset}", s.end)),
+        Some(fd) => crate::platform::pty::read_direct(fd, s.notify.clone().unwrap_or_else(|| Arc::new(|| {}))),
+    };
+    match why {
+        Ok(d) => {
+            if s.paused {
+                d.pause_after_reads();
+            }
+            for bytes in held {
+                if let Err(e) = d.write(&bytes) {
+                    crate::rlog!("session {}: typing lost at the handover: {}", id, crate::dlog::name(&e));
+                }
+            }
+            s.source = Source::Reading(d);
+            wake(&s);
+        }
+        Err(e) => {
+            crate::rlog!("session {}: the handover failed, output stays relayed: {}", id, crate::dlog::name(&e));
+            released();
+            inner.send_held(id, held);
+        }
+    }
 }
 
 fn dispatch(inner: &Inner, m: Msg, welcome: &mut Option<mpsc::Sender<Result<Welcome, HostError>>>) {
@@ -222,7 +376,8 @@ fn dispatch(inner: &Inner, m: Msg, welcome: &mut Option<mpsc::Sender<Result<Welc
                     if skip > 0 {
                         bytes.drain(..skip);
                     }
-                    s.queue.push_back(bytes);
+                    let n = bytes.len() as u64;
+                    s.queue.push_back((bytes, n));
                     s.end = end;
                     wake(&s);
                 }
@@ -243,6 +398,21 @@ fn dispatch(inner: &Inner, m: Msg, welcome: &mut Option<mpsc::Sender<Result<Welc
             if let Some(tx) = inner.attaches.lock().unwrap().remove(&id) {
                 let _ = tx.send((0, false));
             }
+        }
+        Msg::HandoverFailed { id, reason } => {
+            crate::rlog!("session {}: the host kept the pty, output stays relayed: {}", id, crate::dlog::name(&reason));
+            if let Some(slot) = inner.slot(id) {
+                let mut s = slot.lock().unwrap();
+                if let Source::Asked(held) = std::mem::take(&mut s.source) {
+                    inner.send_held(id, held);
+                }
+            }
+        }
+        // No pty is handed over on this OS: give it straight back.
+        #[cfg(not(unix))]
+        Msg::Handover { id, .. } => {
+            crate::rlog!("session {}: a handover came where none is read; let go", id);
+            let _ = inner.send(&Msg::Released { id });
         }
         _ => {}
     }
@@ -293,6 +463,8 @@ impl Client {
             lost: AtomicBool::new(false),
             version: std::sync::atomic::AtomicU32::new(version),
             watching: Mutex::new(None),
+            direct: AtomicBool::new(false),
+            closing: AtomicBool::new(false),
         });
         let (tx, rx) = mpsc::channel();
         let reader = inner.clone();
@@ -348,7 +520,12 @@ impl Client {
         match rx.recv_timeout(REPLY_WAIT) {
             Ok(Ok((id, pid))) => {
                 let slot = self.inner.slot(id).ok_or("the session host lost the new session")?;
-                Ok(HostedPty { inner: self.inner.clone(), id, pid, slot, detached: false })
+                let pty = HostedPty { inner: self.inner.clone(), id, pid, slot, detached: false };
+                // A pipes session has no pty to hand over.
+                if t != Transport::Pipes {
+                    pty.ask_direct();
+                }
+                Ok(pty)
             }
             Ok(Err(e)) => Err(e),
             Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -373,7 +550,10 @@ impl Client {
         let pty = HostedPty { inner: self.inner.clone(), id, pid, slot, detached: false };
         self.inner.send(&Msg::Attach { id, since })?;
         match rx.recv_timeout(wait) {
-            Ok((from, dropped)) => Ok((pty, from, dropped)),
+            Ok((from, dropped)) => {
+                pty.ask_direct();
+                Ok((pty, from, dropped))
+            }
             Err(_) => {
                 // The shell keeps running in the host (a later launch adopts it). A late attach
                 // there would hold it at the window with nobody here to ack: say so.
@@ -426,8 +606,43 @@ impl Client {
         self.inner.lost.load(Ordering::Acquire)
     }
 
+    /// `ReadSessionOutputInApp`: whether the sessions launched or attached from now on are
+    /// read here (`direct_allowed`).
+    pub fn set_direct(&self, on: bool) {
+        self.inner.direct.store(on, Ordering::Release);
+    }
+
+    /// The switch is on, this OS reads ptys itself, and the host speaks `DIRECT_VERSION`.
+    pub fn direct_allowed(&self) -> bool {
+        self.inner.direct_allowed()
+    }
+
     /// Leaves the host: the sessions keep running there. Waits (briefly) for queued frames.
     pub fn close(&self) {
+        self.inner.closing.store(true, Ordering::Release);
+        // A pty still read here goes back before the goodbye (a quit hands them back first;
+        // what this one read and nobody took is lost).
+        if self.inner.version.load(Ordering::Acquire) >= DIRECT_VERSION {
+            let slots: Vec<(u64, Slot)> = self.inner.sessions.lock().unwrap().iter().map(|(id, s)| (*id, s.clone())).collect();
+            for (id, slot) in slots {
+                let source = {
+                    let mut s = slot.lock().unwrap();
+                    match std::mem::take(&mut s.source) {
+                        Source::Asked(held) => {
+                            s.source = Source::Asked(held);
+                            continue;
+                        }
+                        other => other,
+                    }
+                };
+                if matches!(source, Source::Relay) {
+                    continue;
+                }
+                crate::rlog!("session {}: still read here at the goodbye; let go", id);
+                drop(source);
+                let _ = self.inner.send(&Msg::Released { id });
+            }
+        }
         // A host that speaks version 5 tells a clean leave from a vanish by this (an older one
         // would break on the unknown message, so it is not sent there).
         if self.inner.version.load(Ordering::Acquire) >= 5 {
@@ -454,7 +669,8 @@ impl HostedPty {
         self.pid
     }
 
-    /// The output offset after the last byte read: a reattach asks for output from here.
+    /// The output offset after the last byte read: a reattach asks for output from here. While
+    /// Termurion reads the pty it stays at the handover (those bytes have no host offset).
     pub fn offset(&self) -> u64 {
         self.slot.lock().unwrap().taken
     }
@@ -463,13 +679,80 @@ impl HostedPty {
     /// reads as exited here at once, so the pane closes like any program that ended.
     pub fn terminate(&self) {
         let _ = self.inner.send(&Msg::Kill { id: self.id });
-        let notify = {
+        let (notify, _source) = {
             let mut s = self.slot.lock().unwrap();
             s.exited.get_or_insert(1);
-            s.notify.clone()
+            // The app's copy of the pty closes too, so nothing holds it open.
+            (s.notify.clone(), std::mem::take(&mut s.source))
         };
         if let Some(n) = notify {
             n();
+        }
+    }
+
+    /// Termurion reads this session's pty itself.
+    pub fn is_direct(&self) -> bool {
+        #[cfg(unix)]
+        return matches!(self.slot.lock().unwrap().source, Source::Reading(_));
+        #[cfg(not(unix))]
+        false
+    }
+
+    /// Ends Termurion's reads of the pty (a quit with jobs kept): what was read and not taken
+    /// waits for `try_read`, then `released` gives the pty back.
+    pub fn stop_direct(&self) {
+        #[cfg(unix)]
+        {
+            let d = {
+                let mut s = self.slot.lock().unwrap();
+                match std::mem::take(&mut s.source) {
+                    Source::Reading(d) => d,
+                    other => {
+                        s.source = other;
+                        return;
+                    }
+                }
+            };
+            let left = d.stop();
+            let mut s = self.slot.lock().unwrap();
+            s.queue.extend(left.into_iter().map(|c| (c, 0)));
+            s.source = Source::Stopped;
+        }
+    }
+
+    /// Gives a stopped pty back: the host reads it again.
+    pub fn released(&self) {
+        #[cfg(unix)]
+        {
+            let mut s = self.slot.lock().unwrap();
+            if matches!(s.source, Source::Stopped) {
+                s.source = Source::Relay;
+                let _ = self.inner.send(&Msg::Released { id: self.id });
+            }
+        }
+    }
+
+    /// Asks the host for the pty when the switch and the host allow it. Under the slot's lock,
+    /// so the answer finds it asked.
+    fn ask_direct(&self) {
+        if !self.inner.direct_allowed() {
+            return;
+        }
+        let mut s = self.slot.lock().unwrap();
+        if !matches!(s.source, Source::Relay) || s.exited.is_some() {
+            return;
+        }
+        s.source = Source::Asked(Vec::new());
+        if self.inner.send(&Msg::Direct { id: self.id }).is_err() {
+            s.source = Source::Relay;
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    fn direct_fd_for_test(&self) -> Option<std::os::fd::RawFd> {
+        match &self.slot.lock().unwrap().source {
+            Source::Reading(d) => Some(d.raw_fd()),
+            _ => None,
         }
     }
 
@@ -483,9 +766,9 @@ impl HostedPty {
     pub fn try_read(&self) -> Read {
         let mut s = self.slot.lock().unwrap();
         match s.queue.pop_front() {
-            Some(d) => {
-                s.taken += d.len() as u64;
-                let ack = (s.taken - s.acked >= ACK_EVERY && self.inner.version.load(Ordering::Acquire) >= FLOW_VERSION).then(|| {
+            Some((d, counted)) => {
+                s.taken += counted;
+                let ack = (counted > 0 && s.taken - s.acked >= ACK_EVERY && self.inner.version.load(Ordering::Acquire) >= FLOW_VERSION).then(|| {
                     s.acked = s.taken;
                     s.taken
                 });
@@ -496,12 +779,28 @@ impl HostedPty {
                 Read::Data(d)
             }
             None if s.lost => Read::Closed,
+            // The relayed bytes from before the handover come first (above). The end of the
+            // pty is no end here: the host says when the program ended.
+            #[cfg(unix)]
+            None if let Source::Reading(d) = &s.source => match d.try_read() {
+                Read::Data(d) => Read::Data(d),
+                _ => Read::Empty,
+            },
             None => Read::Empty,
         }
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<(), String> {
-        self.inner.send(&Msg::Write { id: self.id, bytes: bytes.to_vec() })
+        let mut s = self.slot.lock().unwrap();
+        match &mut s.source {
+            Source::Asked(held) => {
+                held.push(bytes.to_vec());
+                Ok(())
+            }
+            #[cfg(unix)]
+            Source::Reading(d) => d.write(bytes),
+            _ => self.inner.send(&Msg::Write { id: self.id, bytes: bytes.to_vec() }),
+        }
     }
 
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
@@ -512,7 +811,19 @@ impl HostedPty {
         self.inner.send(&Msg::Clear { id: self.id })
     }
 
+    /// The host's reader is parked while Termurion reads, so the pause goes to Termurion's
+    /// reader too; the host still hears it, for when it reads again.
     pub fn set_paused(&self, paused: bool) {
+        let mut s = self.slot.lock().unwrap();
+        s.paused = paused;
+        #[cfg(unix)]
+        if let Source::Reading(d) = &s.source {
+            if paused {
+                d.pause_after_reads();
+            } else {
+                d.set_paused(false);
+            }
+        }
         let _ = self.inner.send(&Msg::Pause { id: self.id, paused });
     }
 
@@ -527,7 +838,13 @@ impl HostedPty {
 
     /// Bytes on their way to the shell: queued here, plus what the host has not written.
     pub fn pending(&self) -> usize {
-        self.inner.queued.load(Ordering::Relaxed) + self.slot.lock().unwrap().host_pending as usize
+        let s = self.slot.lock().unwrap();
+        match &s.source {
+            #[cfg(unix)]
+            Source::Reading(d) => d.pending(),
+            Source::Asked(held) => held.iter().map(Vec::len).sum::<usize>() + self.inner.queued.load(Ordering::Relaxed) + s.host_pending as usize,
+            _ => self.inner.queued.load(Ordering::Relaxed) + s.host_pending as usize,
+        }
     }
 
     /// The host's session is at a password prompt (debounced); false when the host never
@@ -537,18 +854,35 @@ impl HostedPty {
         s.password_input && !s.lost
     }
 
-    /// The exit code; a host that went away took the shell with it (0xFFFFFFFF).
+    /// The exit code; a host that went away took the shell with it (0xFFFFFFFF). While
+    /// Termurion reads the pty, the host's exit waits until all of the output was taken.
     pub fn exit_code(&self) -> Option<u32> {
         let s = self.slot.lock().unwrap();
-        s.exited.or(s.lost.then_some(u32::MAX))
+        if s.lost {
+            return s.exited.or(Some(u32::MAX));
+        }
+        match &s.source {
+            // The answer may still bring the last of the output.
+            Source::Asked(_) => None,
+            #[cfg(unix)]
+            Source::Reading(d) => s.exited.filter(|_| s.queue.is_empty() && d.output_settled() && d.budget().queued() == 0),
+            _ => s.exited,
+        }
     }
 }
 
 impl Drop for HostedPty {
     fn drop(&mut self) {
+        let source = std::mem::take(&mut self.slot.lock().unwrap().source);
+        let handed = !matches!(source, Source::Relay | Source::Asked(_));
+        // Closes the app's copy of the pty first.
+        drop(source);
         self.inner.sessions.lock().unwrap().remove(&self.id);
         if !self.detached {
             let _ = self.inner.send(&Msg::Kill { id: self.id });
+        } else if handed {
+            crate::rlog!("session {}: kept in the host while read here; let go", self.id);
+            let _ = self.inner.send(&Msg::Released { id: self.id });
         }
     }
 }
@@ -947,6 +1281,366 @@ mod tests {
         let ids: Vec<u64> = raw.hello().iter().map(|l| l.id).collect();
         assert_eq!(ids, vec![kept_id], "the dropped session ended ({gone_id}); the detached one runs on");
         raw.send(&Msg::KillAll);
+    }
+
+    /// A host that speaks up to `speaks` (refusing each higher version, as `older_host` does),
+    /// answers Launch and Attach, sends what `extra` gives for each message, and returns every
+    /// message after the welcome until the client closes.
+    fn answering_host(name: String, speaks: u32, extra: impl Fn(&Msg) -> Vec<Msg> + Send + 'static) -> std::thread::JoinHandle<Vec<Msg>> {
+        use crate::host_proto::Decoder;
+        let mut listener = crate::platform::ipc::Listener::bind(&name).unwrap();
+        std::thread::spawn(move || {
+            let mut refused = VERSION;
+            loop {
+                let conn = listener.accept(Duration::from_secs(10)).unwrap().expect("a connection");
+                let (mut d, mut buf) = (Decoder::default(), vec![0u8; 4096]);
+                let hello = loop {
+                    if let Some(m) = d.next() {
+                        break m.unwrap();
+                    }
+                    let n = conn.read(&mut buf).unwrap();
+                    d.push(&buf[..n]);
+                };
+                assert_eq!(hello, Msg::Hello { version: refused });
+                if refused > speaks {
+                    conn.write_all(&encode(&Msg::Refused { busy: false, reason: format!("not {refused}") })).unwrap();
+                    conn.shutdown();
+                    refused -= 1;
+                    continue;
+                }
+                conn.write_all(&encode(&Msg::Welcome { version: speaks, host_pid: 1, instance: "fake".into(), sessions: vec![] })).unwrap();
+                let mut got = Vec::new();
+                loop {
+                    match d.next() {
+                        Some(m) => {
+                            let m = m.unwrap();
+                            let mut answers = match &m {
+                                Msg::Launch { tag, .. } => vec![Msg::Launched { tag: *tag, id: 40 + *tag, pid: 1 }],
+                                Msg::Attach { id, since } => vec![Msg::Attached { id: *id, from: *since, dropped: false }],
+                                _ => vec![],
+                            };
+                            answers.extend(extra(&m));
+                            for a in answers {
+                                conn.write_all(&encode(&a)).unwrap();
+                            }
+                            got.push(m);
+                        }
+                        // The client closed: no more messages come.
+                        None => match conn.read(&mut buf) {
+                            Ok(n) if n > 0 => d.push(&buf[..n]),
+                            _ => return got,
+                        },
+                    }
+                }
+            }
+        })
+    }
+
+    /// The same session work every relay test does: a launch and an attach, typing, a resize,
+    /// a pause and a resume, then both panes close and the client leaves.
+    fn the_script(c: &Client) {
+        let p = c.launch("/bin/sh", None, &[], 80, 24, quiet()).unwrap();
+        let (q, _, _) = c.attach(77, 5, 9, quiet()).unwrap();
+        p.write(b"typed").unwrap();
+        q.write(b"more").unwrap();
+        p.resize(100, 30).unwrap();
+        p.set_paused(true);
+        p.set_paused(false);
+        drop(p);
+        drop(q);
+        c.close();
+    }
+
+    fn fake_connect(name: &str) -> (Client, Welcome) {
+        Client::connect(name, Duration::from_secs(5)).unwrap().expect("the fake host answers")
+    }
+
+    /// A version 6 host never hears of a direct read, with the switch on.
+    #[test]
+    fn a_version_six_host_gets_the_relay() {
+        let name = crate::platform::ipc::test_name("v6direct");
+        let host = answering_host(name.clone(), 6, |_| vec![]);
+        let (c, w) = fake_connect(&name);
+        assert_eq!(w.version, 6);
+        c.set_direct(true);
+        assert!(!c.direct_allowed());
+        the_script(&c);
+        let got = host.join().unwrap();
+        assert!(got.iter().any(|m| matches!(m, Msg::Launch { .. })), "{got:?}");
+        assert!(!got.iter().any(|m| matches!(m, Msg::Direct { .. } | Msg::Released { .. })), "{got:?}");
+    }
+
+    /// With the switch off a version 7 host is sent exactly what a version 6 one is.
+    #[test]
+    fn the_switch_off_sends_what_1_1_12_sent() {
+        let run = |speaks: u32, on: bool| {
+            let name = crate::platform::ipc::test_name("switchoff");
+            let host = answering_host(name.clone(), speaks, |_| vec![]);
+            let (c, w) = fake_connect(&name);
+            assert_eq!(w.version, speaks);
+            c.set_direct(on);
+            the_script(&c);
+            host.join().unwrap()
+        };
+        let old = run(6, true);
+        assert_eq!(run(VERSION, false), old);
+        if DIRECT_READ {
+            assert!(run(VERSION, true).iter().any(|m| matches!(m, Msg::Direct { .. })), "the switch on asks for the pty");
+        }
+    }
+
+    /// A Handover whose fd never came: Termurion lets the pty go and reads through the host.
+    #[cfg(unix)]
+    #[test]
+    fn a_handover_without_an_fd_releases_and_stays_on_the_relay() {
+        let name = crate::platform::ipc::test_name("nofd");
+        let host = answering_host(name.clone(), VERSION, |m| match m {
+            Msg::Direct { id } => vec![Msg::Handover { id: *id, offset: 0 }],
+            Msg::Released { id } => vec![Msg::Output { id: *id, offset: 0, bytes: b"relay-ok".to_vec() }],
+            _ => vec![],
+        });
+        let (c, _) = fake_connect(&name);
+        c.set_direct(true);
+        let p = c.launch("/bin/sh", None, &[], 80, 24, quiet()).unwrap();
+        p.write(b"typed").unwrap();
+        read_until(&p, "relay-ok");
+        assert!(!p.is_direct());
+        drop(p);
+        c.close();
+        let got: Vec<Msg> = host.join().unwrap().into_iter().filter(|m| matches!(m, Msg::Direct { .. } | Msg::Released { .. } | Msg::Write { .. })).collect();
+        assert_eq!(got, vec![Msg::Direct { id: 41 }, Msg::Released { id: 41 }, Msg::Write { id: 41, bytes: b"typed".to_vec() }]);
+    }
+
+    /// Connects again once the host has let the last client go.
+    #[cfg(unix)]
+    fn reconnect(name: &str) -> Client {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match Client::connect(name, Duration::from_secs(5)) {
+                Ok(Some((c, _))) => return c,
+                Ok(None) | Err(HostError::Busy(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+            assert!(Instant::now() < end, "the host never let the last client go");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(unix)]
+    fn wait_direct(p: &HostedPty) {
+        let end = Instant::now() + Duration::from_secs(10);
+        while !p.is_direct() {
+            assert!(Instant::now() < end, "the pty was never handed over");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Takes at least `n` bytes into `all` (60 s failure exit, as `take`).
+    #[cfg(unix)]
+    fn take_into(p: &HostedPty, all: &mut Vec<u8>, n: usize) {
+        let (end, want) = (Instant::now() + Duration::from_secs(60), all.len() + n);
+        while all.len() < want {
+            assert!(Instant::now() < end, "only {} of {want} bytes came", all.len());
+            match p.try_read() {
+                Read::Data(d) => all.extend_from_slice(&d),
+                _ => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+    }
+
+    /// Takes what waits, until a read finds nothing.
+    #[cfg(unix)]
+    fn drain_into(p: &HostedPty, all: &mut Vec<u8>) {
+        while let Read::Data(d) = p.try_read() {
+            all.extend_from_slice(&d);
+        }
+    }
+
+    /// Launch or attach, hand over, hand back, 20 times during a flood of numbered lines: each
+    /// line comes once, in order.
+    #[cfg(unix)]
+    #[test]
+    fn a_direct_session_gets_every_byte_once() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let mut c = reconnect(&name);
+        c.set_direct(true);
+        let mut p = c.launch("/bin/sh -c 'i=0; while :; do i=$((i+1)); echo $i; done'", None, &[], 80, 24, quiet()).unwrap();
+        let (id, pid) = (p.id(), p.pid());
+        let mut all = Vec::new();
+        for _ in 0..20 {
+            wait_direct(&p);
+            take_into(&p, &mut all, 64 * 1024);
+            p.stop_direct();
+            drain_into(&p, &mut all);
+            p.released();
+            let at = p.offset();
+            p.detach();
+            drop(p);
+            c.close();
+            c = reconnect(&name);
+            c.set_direct(true);
+            let (q, from, dropped) = c.attach(id, pid, at, quiet()).unwrap();
+            assert_eq!((from, dropped), (at, false));
+            p = q;
+        }
+        wait_direct(&p);
+        take_into(&p, &mut all, 64 * 1024);
+        c.kill_all();
+        let text = String::from_utf8(all).unwrap();
+        let lines: Vec<&str> = text.split("\r\n").collect();
+        // The last line may still be coming.
+        for (i, l) in lines[..lines.len() - 1].iter().enumerate() {
+            assert_eq!(*l, (i + 1).to_string(), "line {}", i + 1);
+        }
+        assert!(lines.len() > 20_000, "{} lines", lines.len());
+    }
+
+    /// Keys typed before the handover (through the host), while it is in flight (held here) and
+    /// after it (straight to the pty) reach the program in typed order.
+    #[cfg(unix)]
+    #[test]
+    fn typing_across_the_handover_keeps_its_order() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        let p = c.launch("/bin/sh -c 'stty -echo; echo ready; exec cat'", None, &[], 80, 24, quiet()).unwrap();
+        read_until(&p, "ready");
+        let mut typed = Vec::new();
+        let mut key = |p: &HostedPty, k: String| {
+            p.write(format!("{k}\n").as_bytes()).unwrap();
+            typed.push(k);
+        };
+        for i in 0..5 {
+            key(&p, format!("a{i}"));
+        }
+        c.set_direct(true);
+        {
+            // The reader cannot look the session up meanwhile, so the Handover waits and these
+            // keys are typed while it is in flight.
+            let _hold = c.inner.sessions.lock().unwrap();
+            p.ask_direct();
+            for i in 0..10 {
+                key(&p, format!("b{i}"));
+            }
+        }
+        wait_direct(&p);
+        for i in 0..5 {
+            key(&p, format!("c{i}"));
+        }
+        let text = read_until(&p, "c4\r\n");
+        let got: Vec<&str> = text.split_whitespace().filter(|w| *w != "ready").collect();
+        assert_eq!(got, typed);
+        c.kill_all();
+    }
+
+    /// The host says Exited while the app still holds output it read itself: the exit waits for
+    /// the last byte.
+    #[cfg(unix)]
+    #[test]
+    fn exited_follows_all_direct_output() {
+        const TOTAL: usize = 2 << 20;
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        c.set_direct(true);
+        let p = c.launch(&format!("/bin/sh -c 'yes xxxxxxx | head -c {TOTAL}; exit 3'"), None, &[], 80, 24, quiet()).unwrap();
+        wait_direct(&p);
+        let mut got = 0usize;
+        let mut take = |p: &HostedPty, upto: usize| {
+            let end = Instant::now() + Duration::from_secs(60);
+            while got < upto {
+                assert!(Instant::now() < end, "only {got} of {upto} bytes came");
+                assert_eq!(p.exit_code(), None, "exited with {} bytes unread", TOTAL - got);
+                match p.try_read() {
+                    Read::Data(d) => got += d.iter().filter(|&&b| b != b'\r').count(),
+                    _ => std::thread::sleep(Duration::from_millis(2)),
+                }
+            }
+        };
+        take(&p, TOTAL - (600 << 10));
+        // The rest fits in the app's budget: the program ends meanwhile.
+        let end = Instant::now() + Duration::from_secs(10);
+        while p.slot.lock().unwrap().exited.is_none() {
+            assert!(Instant::now() < end, "the host never said the program ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(p.exit_code(), None, "the output is not all taken");
+        take(&p, TOTAL);
+        assert!(p.is_direct());
+        let end = Instant::now() + Duration::from_secs(5);
+        while p.exit_code().is_none() {
+            assert!(Instant::now() < end, "no exit after the last byte");
+            let _ = p.try_read();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(p.exit_code(), Some(3));
+    }
+
+    /// Undo Close pauses a direct pane: the app's own reader stops (the host's is parked).
+    #[cfg(unix)]
+    #[test]
+    fn a_paused_direct_pane_reads_nothing() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        c.set_direct(true);
+        let p = c.launch(flood(), None, &[], 80, 24, quiet()).unwrap();
+        wait_direct(&p);
+        let mut all = Vec::new();
+        take_into(&p, &mut all, 100 * 1024);
+        p.set_paused(true);
+        // What was read before the pause still comes.
+        std::thread::sleep(Duration::from_millis(200));
+        drain_into(&p, &mut all);
+        let before = all.len();
+        std::thread::sleep(Duration::from_millis(500));
+        drain_into(&p, &mut all);
+        assert_eq!(all.len(), before, "a paused pane read on");
+        p.set_paused(false);
+        take_into(&p, &mut all, 100 * 1024);
+        c.kill_all();
+    }
+
+    /// The device and inode `fd` names now, None once it is closed.
+    #[cfg(unix)]
+    fn file_id(fd: std::os::fd::RawFd) -> Option<(u64, u64)> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino as u64))
+    }
+
+    /// The host connection dies: the app lets the pty go at once, the session reads as ended,
+    /// and the shell ends with the host as in 1.1.12.
+    #[cfg(unix)]
+    #[test]
+    fn a_host_that_dies_ends_a_direct_session_as_before() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        c.set_direct(true);
+        let p = c.launch("/bin/sh -c 'echo up; sleep 60'", None, &[], 80, 24, quiet()).unwrap();
+        wait_direct(&p);
+        let fd = p.direct_fd_for_test().expect("a handed over fd");
+        let held = file_id(fd).expect("the fd is open");
+        c.inner.pipe.shutdown();
+        let end = Instant::now() + Duration::from_secs(5);
+        while p.exit_code().is_none() {
+            assert!(Instant::now() < end, "the session never read as ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(p.exit_code(), Some(u32::MAX));
+        assert!(!p.is_direct());
+        assert_ne!(file_id(fd), Some(held), "the app still holds the pty");
+        // The host goes too: nothing of Termurion's keeps the shell's pty open.
+        std::thread::sleep(Duration::from_millis(300));
+        let raw = Conn::open(&name);
+        raw.hello();
+        raw.send(&Msg::KillAll);
+        shell_gone(p.pid());
+    }
+
+    #[cfg(unix)]
+    fn shell_gone(pid: u32) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while unsafe { libc::kill(pid as libc::pid_t, 0) } == 0 {
+            assert!(Instant::now() < end, "the shell {pid} outlived its host");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]

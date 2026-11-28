@@ -1018,6 +1018,17 @@ type = "bool"
 default = true
 help = "Enable session restoration.\nSession restoration runs jobs in a separate process (termurion-host). They will survive crashes, force quits, and upgrades.\nYou must restart Termurion for this change to take effect."
 
+# Termurion's own (iTerm2 has no such key): the app reads a session's pty itself.
+[[setting]]
+key = "ReadSessionOutputInApp"
+tab = "Advanced"
+section = "Session"
+label = "Read session output in Termurion, not through termurion-host."
+type = "bool"
+default = false
+default_by_os = { macos = false, linux = false, windows = false }
+help = "Read session output in Termurion, not through termurion-host.\nWhile a window shows a session, Termurion reads the program's output itself. A flood of output is faster and uses less CPU. Sessions still survive crashes, force quits, and upgrades, but after a crash the session shows only the output from before Termurion took over, then the live session. Turn this off to keep a full replay after a crash.\nThe change applies to sessions as they attach."
+
 [[setting]]
 key = "KillJobsInServersOnQuit"
 tab = "Advanced"

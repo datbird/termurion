@@ -88,7 +88,7 @@ fn row_of(s: &'static Setting) -> Row {
 /// Every setting on the Advanced tab, ordered as iTerm2 lists them: by category, then by
 /// description, both Finder-style (`compareAdvancedSettingDict:toDict:`).
 pub fn rows() -> Vec<Row> {
-    let mut rows: Vec<Row> = schema::global().iter().filter(|s| s.tab == "Advanced").map(row_of).collect();
+    let mut rows: Vec<Row> = schema::global().iter().filter(|s| s.tab == "Advanced" && !crate::settings_keys::row_hidden(&s.key)).map(row_of).collect();
     rows.sort_by(|a, b| standard_compare(a.category, b.category).then_with(|| standard_compare(a.description, b.description)));
     rows
 }
@@ -412,7 +412,7 @@ mod tests {
 
         let rows = rows();
         let mut keys: Vec<&str> = rows.iter().map(|r| r.key).collect();
-        let mut want: Vec<&str> = schema::global().iter().filter(|s| s.tab == "Advanced").map(|s| s.key.as_str()).collect();
+        let mut want: Vec<&str> = schema::global().iter().filter(|s| s.tab == "Advanced" && !crate::settings_keys::row_hidden(&s.key)).map(|s| s.key.as_str()).collect();
         keys.sort_unstable();
         want.sort_unstable();
         assert_eq!(keys, want);

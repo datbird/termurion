@@ -310,6 +310,11 @@ impl Decoder {
         }
     }
 
+    /// Bytes pushed and not yet given out as a message.
+    pub fn buffered(&self) -> usize {
+        self.buf.len()
+    }
+
     /// The next whole message, None while one is incomplete. After an error the stream is
     /// broken and every later call gives the error again.
     #[allow(clippy::should_implement_trait)] // a cursor-style method with its own return type, not an Iterator
