@@ -1870,7 +1870,20 @@ pub(crate) mod tests {
     #[cfg(unix)]
     fn fd_write(fd: &std::os::fd::OwnedFd, bytes: &[u8]) {
         use std::os::fd::AsRawFd;
-        assert_eq!(unsafe { libc::write(fd.as_raw_fd(), bytes.as_ptr().cast(), bytes.len()) }, bytes.len() as isize);
+        // The fd is non-blocking (the host's reader made it so): a full tty input queue means wait
+        // for room, as the app's own writer does, not a failed write.
+        let (mut done, end) = (0, Instant::now() + Duration::from_secs(10));
+        while done < bytes.len() {
+            let n = unsafe { libc::write(fd.as_raw_fd(), bytes[done..].as_ptr().cast(), bytes.len() - done) };
+            if n >= 0 {
+                done += n as usize;
+                continue;
+            }
+            let e = std::io::Error::last_os_error();
+            assert!(matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) && Instant::now() < end, "write to the handed over fd: {e}");
+            let mut w = [libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 }];
+            unsafe { libc::poll(w.as_mut_ptr(), 1, 50) };
+        }
     }
 
     #[cfg(unix)]
