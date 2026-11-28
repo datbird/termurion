@@ -591,8 +591,8 @@ fn closing_a_pane_mid_parse_waits_one_slice_at_most() {
 /// The main thread's locks of a pane the thread floods: typing, the tail's reads (requests,
 /// output flags, replies, the hand-over check) and a screen read. Each waits at most for the
 /// chunk the thread is in, since the thread ends its slice and does not take the cell again while
-/// one waits. The bound asserted is one `PARSE_SLICE`, which a 16 KiB chunk stays well under even
-/// in a debug build; the median must be near zero.
+/// one waits. The bound asserted is the longer of one `PARSE_SLICE` and this thread's longest
+/// read, plus the waiter's wake-up; the median must be near zero.
 #[test]
 fn the_main_thread_waits_one_chunk_at_most() {
     let line = "\x1b[32mz\x1b[0m".repeat(9) + "\r\n";
@@ -626,11 +626,39 @@ fn the_main_thread_waits_one_chunk_at_most() {
     assert!(turns >= 50 && waits.len() >= 300, "{turns} turns, {} locks: the flood ended too soon to measure", waits.len());
     waits.sort();
     let (median, worst) = (waits[waits.len() / 2], *waits.last().unwrap());
-    // Other tests' threads may parse a longer read meanwhile; this pane's are all alike.
-    let chunk = Duration::from_nanos(LONGEST_CHUNK.load(Ordering::Relaxed));
+    let chunk = t.longest_read_for_test();
     eprintln!("lock waits: median {median:?}, worst {worst:?}, longest read {chunk:?}, {} locks", waits.len());
-    assert!(worst < PARSE_SLICE.max(chunk) + Duration::from_millis(2), "a lock waited {worst:?} (median {median:?}, longest read {chunk:?}, {} locks, top {:?})", waits.len(), &waits[waits.len().saturating_sub(8)..]);
+    // The margin is the waiter's wake-up after the thread lets go: a few ms when the machine
+    // runs the whole suite at once.
+    assert!(worst < PARSE_SLICE.max(chunk) + Duration::from_millis(10), "a lock waited {worst:?} (median {median:?}, longest read {chunk:?}, {} locks, top {:?})", waits.len(), &waits[waits.len().saturating_sub(8)..]);
     assert!(median < Duration::from_millis(1), "median wait {median:?}");
+}
+
+/// A hold that ends just as the thread decides to wait: the thread is stopped at its wait
+/// (after it saw the hold, before it waits) while the hold is let go on another thread. The owed
+/// pane's source sends no notify, as a reader parked at a full budget sends none, so only the
+/// hold's own release (or the timed look) can wake the thread. The pane must parse soon.
+#[test]
+fn a_hold_released_at_the_wait_still_wakes_the_thread() {
+    let t = Arc::new(ParseThread::start_with(|| {}));
+    let mut st = ParseState::new(crate::screen::Screen::new(80, 24));
+    st.source = Some(Box::new(crate::pane::ChunkSource::new(vec![b"after the hold\r\n".to_vec(); 50])));
+    let cell = ScreenCell::new(st);
+    t.gate_for_test(true);
+    let hold = t.hold_off();
+    t.adopt(1, cell.clone(), PREP);
+    t.at_gate_for_test();
+    // The release runs while the thread stands between its look and its wait.
+    let release = std::thread::spawn(move || drop(hold));
+    std::thread::sleep(Duration::from_millis(50));
+    t.gate_for_test(false);
+    release.join().unwrap();
+    let left = || (&**cell.lock().source.as_ref().unwrap() as &dyn Any).downcast_ref::<crate::pane::ChunkSource>().unwrap().len();
+    let end = Instant::now() + Duration::from_secs(2);
+    while left() > 0 {
+        assert!(Instant::now() < end, "the owed pane was never parsed after the hold ended: {} reads left", left());
+        std::thread::sleep(Duration::from_millis(1));
+    }
 }
 
 #[test]

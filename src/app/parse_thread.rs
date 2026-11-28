@@ -138,17 +138,45 @@ struct Shared {
     work: Condvar,
     /// The main thread waits here for a slice to end.
     done: Condvar,
-    /// The frame build holds the thread off (`hold_off`).
-    /// How many `hold_off` guards are out (they nest).
+    /// How many `hold_off` guards are out (they nest). Changed under the queue lock, so a release
+    /// can never fall between the thread's look at it and its wait.
     pause: AtomicUsize,
     /// The pane being given back, plus one (0: none): its slice ends after the chunk it is in.
     leave: AtomicU64,
     post: Box<dyn Fn() + Send + Sync>,
+    /// Test only: the longest one read of this thread took to parse, in nanoseconds.
+    #[cfg(test)]
+    longest: AtomicU64,
+    /// Test only: holds the thread at its wait, after it looked and before it waits.
+    #[cfg(test)]
+    gate: (Mutex<Gate>, Condvar),
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct Gate {
+    armed: bool,
+    arrived: bool,
 }
 
 impl Shared {
     fn lock(&self) -> MutexGuard<'_, Queue> {
         self.q.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Test only: with the gate armed, waits there (the queue still locked) until it opens.
+    #[cfg(test)]
+    fn at_gate<'a>(&self, q: MutexGuard<'a, Queue>) -> MutexGuard<'a, Queue> {
+        let (m, cv) = &self.gate;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        if g.armed {
+            g.arrived = true;
+            cv.notify_all();
+            while g.armed {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        q
     }
 
     fn wake(&self, id: PaneId) -> bool {
@@ -188,7 +216,10 @@ pub(super) struct HoldOff(Arc<Shared>);
 
 impl Drop for HoldOff {
     fn drop(&mut self) {
+        // Under the queue lock: the thread either has not looked yet or already waits.
+        let q = self.0.lock();
         self.0.pause.fetch_sub(1, Ordering::AcqRel);
+        drop(q);
         self.0.work.notify_one();
     }
 }
@@ -203,7 +234,7 @@ impl ParseThread {
 
     /// `start` with any post: the tests count them.
     pub fn start_with(post: impl Fn() + Send + Sync + 'static) -> ParseThread {
-        let shared = Arc::new(Shared { q: Mutex::new(Queue::default()), work: Condvar::new(), done: Condvar::new(), pause: AtomicUsize::new(0), leave: AtomicU64::new(0), post: Box::new(post) });
+        let shared = Arc::new(Shared { q: Mutex::new(Queue::default()), work: Condvar::new(), done: Condvar::new(), pause: AtomicUsize::new(0), leave: AtomicU64::new(0), post: Box::new(post), #[cfg(test)] longest: AtomicU64::new(0), #[cfg(test)] gate: Default::default() });
         let s = shared.clone();
         let thread = std::thread::Builder::new()
             .name("parse".into())
@@ -337,8 +368,8 @@ impl ParseThread {
     /// it while holding a cell's guard.
     pub fn hold_off(&self) -> HoldOff {
         debug_assert!(crate::screen_cell::none_held(), "the parse thread is held off under a cell's guard");
-        self.shared.pause.fetch_add(1, Ordering::AcqRel);
         let mut q = self.shared.lock();
+        self.shared.pause.fetch_add(1, Ordering::AcqRel);
         while q.busy.is_some() && !q.dead {
             q = self.shared.done.wait(q).unwrap_or_else(|e| e.into_inner());
         }
@@ -361,6 +392,33 @@ impl ParseThread {
             assert!(Instant::now() < end, "the parse thread never caught up");
             std::thread::sleep(Duration::from_micros(200));
         }
+    }
+
+    /// Test only: the longest one read of this thread took to parse.
+    #[cfg(test)]
+    pub fn longest_read_for_test(&self) -> Duration {
+        Duration::from_nanos(self.shared.longest.load(Ordering::Relaxed))
+    }
+
+    /// Test only: arms the gate before the thread's wait, or opens it.
+    #[cfg(test)]
+    pub fn gate_for_test(&self, armed: bool) {
+        let (m, cv) = &self.shared.gate;
+        let mut g = m.lock().unwrap_or_else(|e| e.into_inner());
+        g.armed = armed;
+        if armed {
+            g.arrived = false;
+        }
+        cv.notify_all();
+    }
+
+    /// Test only: waits until the thread stands at the armed gate.
+    #[cfg(test)]
+    pub fn at_gate_for_test(&self) {
+        let (m, cv) = &self.shared.gate;
+        let g = m.lock().unwrap_or_else(|e| e.into_inner());
+        let (g, _) = cv.wait_timeout_while(g, Duration::from_secs(10), |g| !g.arrived).unwrap_or_else(|e| e.into_inner());
+        assert!(g.arrived, "the thread never reached its wait");
     }
 
     /// Test only: the thread's panic, taken without the teardown.
@@ -394,10 +452,14 @@ fn run(s: &Shared) {
                 if !held && let Some(k) = q.pick(s.leave.load(Ordering::Acquire)) {
                     break k;
                 }
-                // A pane skipped while another thread waited for its cell (or while it was given
-                // back) is owed still: look again soon, since no notify may come for it. The
-                // wait may already be over, so this does not ask whether it still waits.
-                q = if !held && q.panes.iter().any(|a| a.owed && !a.stopped) {
+                #[cfg(test)]
+                {
+                    q = s.at_gate(q);
+                }
+                // An owed pane skipped (held off, given back, or another thread waits for its cell)
+                // has output still: look again soon, since its reader may be parked at a full
+                // budget and send no notify. That wait may already be over, so this does not ask.
+                q = if q.panes.iter().any(|a| a.owed && !a.stopped) {
                     s.work.wait_timeout(q, Duration::from_micros(200)).unwrap_or_else(|e| e.into_inner()).0
                 } else {
                     s.work.wait(q).unwrap_or_else(|e| e.into_inner())
@@ -415,6 +477,8 @@ fn run(s: &Shared) {
         let leaving = || s.pause.load(Ordering::Acquire) > 0 || s.leave.load(Ordering::Acquire) == id + 1 || cell.wanted();
         let (r, stopped) = slice(&mut cell.lock_for_parse(), &prep, Instant::now() + PARSE_SLICE, leaving);
         drop(cell);
+        #[cfg(test)]
+        s.longest.fetch_max(LONGEST_HERE.with(|l| l.replace(0)), Ordering::Relaxed);
         let mut q = s.lock();
         q.busy = None;
         if let Some(a) = q.find(id) {
@@ -428,8 +492,9 @@ fn run(s: &Shared) {
             }
         }
         s.done.notify_all();
-        // One post per batch: none while one waits, and at most one a frame while output is owed.
-        let idle = q.pick(0).is_none();
+        // One post per batch: none while one waits, and at most one a frame while output is owed
+        // (a pane another thread waits for is owed still, not idle).
+        let idle = !q.panes.iter().any(|a| a.owed && !a.stopped);
         let due = idle || q.last_post.is_none_or(|t| t.elapsed() >= POST_GAP);
         if !q.results.is_empty() && !q.posted && due {
             q.posted = true;
@@ -463,7 +528,7 @@ fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() 
         let started = Instant::now();
         let read = crate::pane::parse_plain(st, chunk, fresh);
         #[cfg(test)]
-        LONGEST_CHUNK.fetch_max(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        LONGEST_HERE.with(|l| l.set(l.get().max(started.elapsed().as_nanos() as u64)));
         st.replies.extend_from_slice(&read.reply);
         if crate::pane::begins_entry(&read.rest) {
             st.carry = read.rest;
@@ -567,9 +632,11 @@ pub(crate) fn test_feed(s: &mut crate::screen::Screen, bytes: &[u8]) {
     }
 }
 
-/// Test only: the longest one read took to parse on any parse thread, in nanoseconds.
+// Test only: the longest read of the slice in progress, on the parse thread itself.
 #[cfg(test)]
-pub(crate) static LONGEST_CHUNK: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    static LONGEST_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 thread_local! {
