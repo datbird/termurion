@@ -1730,25 +1730,39 @@ pub(crate) mod tests {
         t(u.ru_utime) + t(u.ru_stime)
     }
 
-    /// The relay's cost, for a before and after: 256 MiB of a pty flood through the host to a
-    /// client that acks as the app does. Run in release with
+    /// One line for a flood run: MB/s and the CPU this process spent.
+    #[cfg(unix)]
+    fn bench_line(what: &str, n: u64, took: Duration, used: Duration, detail: &str) {
+        let (t, u) = (took.as_secs_f64(), used.as_secs_f64());
+        println!("{what}: {:.0} MB/s, {detail}, CPU {u:.2} s = {:.0}% over {t:.2} s", n as f64 / 1e6 / t, 100.0 * u / t);
+    }
+
+    /// The relay against the direct read: the same 256 MiB pty flood once through the host's
+    /// relay to a client that acks as the app does, and once read straight from the handed over
+    /// fd by the app's own `Direct`. The shell waits for a newline so both start the flood after
+    /// the setup. Run in release with
     /// `cargo test --release --lib host::tests::relay_bench -- --ignored --nocapture`.
     #[cfg(unix)]
     #[test]
     #[ignore]
     fn relay_bench() {
-        use crate::host_proto::{ACK_EVERY, FLOW_VERSION};
+        use crate::host_proto::{ACK_EVERY, VERSION};
+        use crate::platform::pty::{Read, read_direct};
         const N: u64 = 256 << 20;
+        let cmd = format!("/bin/sh -c 'read x; head -c {N} /dev/zero; sleep 2'");
+
         let (name, _host) = start_host(Duration::from_secs(1));
         let c = Conn::open(&name);
-        c.hello_as(FLOW_VERSION);
+        c.hello_as(VERSION);
+        let id = c.launch(&cmd);
         let (cpu0, t0) = (cpu(), Instant::now());
-        let id = c.launch(&format!("/bin/sh -c 'head -c {N} /dev/zero; sleep 2'"));
-        let (mut end, mut acked, mut frames) = (0u64, 0u64, 0u64);
-        while end < N {
+        c.send(&Msg::Write { id, bytes: b"\n".to_vec() });
+        let (mut end, mut acked, mut frames, mut seen) = (0u64, 0u64, 0u64, 0u64);
+        while seen < N {
             match c.rx.recv_timeout(Duration::from_secs(10)).expect("the flood stalled") {
                 Msg::Output { id: i, offset, bytes } if i == id => {
                     frames += 1;
+                    seen += bytes.len() as u64;
                     end = offset + bytes.len() as u64;
                 }
                 _ => {}
@@ -1758,8 +1772,38 @@ pub(crate) mod tests {
                 acked = end;
             }
         }
-        let (took, used) = (t0.elapsed(), cpu() - cpu0);
-        println!("relay: {:.0} MB/s, {frames} frames ({} KiB each), CPU {:.2} s = {:.0}% over {:.2} s", N as f64 / 1e6 / took.as_secs_f64(), N / frames / 1024, used.as_secs_f64(), 100.0 * used.as_secs_f64() / took.as_secs_f64(), took.as_secs_f64());
+        bench_line("relay ", N, t0.elapsed(), cpu() - cpu0, &format!("{frames} frames"));
+        c.send(&Msg::KillAll);
+        drop(c);
+
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = Conn::open(&name);
+        c.hello_as(VERSION);
+        let id = c.launch(&cmd);
+        let (_, _) = hand_over(&c, id, Vec::new());
+        let (tx, wake) = mpsc::channel::<()>();
+        let tx = Mutex::new(tx);
+        let notify: crate::platform::pty::Notify = Arc::new(move || {
+            let _ = tx.lock().unwrap().send(());
+        });
+        let d = read_direct(c.recv_fd(), notify, false).expect("the handed over fd reads");
+        let (cpu0, t0) = (cpu(), Instant::now());
+        d.write(b"\n").unwrap();
+        let (mut seen, mut reads) = (0u64, 0u64);
+        while seen < N {
+            match d.try_read() {
+                Read::Data(b) => {
+                    reads += 1;
+                    seen += b.len() as u64;
+                }
+                Read::Empty => {
+                    wake.recv_timeout(Duration::from_secs(10)).expect("the flood stalled");
+                }
+                Read::Closed => panic!("the direct read closed early"),
+            }
+        }
+        bench_line("direct", N, t0.elapsed(), cpu() - cpu0, &format!("{reads} reads"));
+        drop(d);
         c.send(&Msg::KillAll);
     }
 
