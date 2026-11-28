@@ -21,7 +21,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::platform::pty::{EdgeWake, Notify, Read};
-use crate::pty_budget::Budget;
+use crate::pty_budget::{Budget, ChunkPool};
 use crate::ssh_transport::Transport;
 
 /// Nothing to load on Unix.
@@ -220,7 +220,7 @@ fn spawn_with_env(inherited: Vec<(OsString, OsString)>, t: Transport, cmdline: &
     let edge = Arc::new(EdgeWake::default());
     let settled = Arc::new(AtomicU8::new(BUSY));
     let park = Arc::new(Park::default());
-    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: exit.clone(), settled: settled.clone(), park: park.clone() };
+    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: exit.clone(), settled: settled.clone(), park: park.clone(), pool: crate::pty_budget::chunks().clone() };
     let out = read_fd.clone();
     let (rx, _reader) = start_reader(read_fd, wake_r, notify.clone(), shared);
     let output = Some(Output { rx, budget: budget.clone(), edge: edge.clone(), settled: settled.clone(), out: out.clone(), parks: true });
@@ -463,8 +463,16 @@ fn start_writer_until(fd: OwnedFd, pending: Arc<AtomicUsize>, notify: Notify, st
     (tx, error, writer)
 }
 
+/// Each thread's count of `poll` calls, and what each ended reader counted (by thread).
+#[cfg(test)]
+thread_local!(static POLLS_HERE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[cfg(test)]
+static POLLS_BY: Mutex<Vec<(std::thread::ThreadId, usize)>> = Mutex::new(Vec::new());
+
 /// Polls `fds` for at most `ms` (-1 forever), retrying an interrupted call.
 fn poll(fds: &mut [libc::pollfd], ms: i32) -> bool {
+    #[cfg(test)]
+    POLLS_HERE.with(|c| c.set(c.get() + 1));
     loop {
         let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
         if n >= 0 {
@@ -477,9 +485,11 @@ fn poll(fds: &mut [libc::pollfd], ms: i32) -> bool {
 }
 
 /// Joined reads go out as one chunk of at most this many bytes.
-const CHUNK: usize = 16 * 1024;
-/// Reads in a row that find nothing before the reader sleeps in `poll`.
-const SPINS: u32 = 16;
+const CHUNK: usize = crate::pty_budget::CHUNK;
+/// How long the reader keeps reading an empty tty before it sleeps in `poll`: the writer is
+/// about to refill it, and a sleep and wake costs more than the wait. Measured on macOS:
+/// see task-15-report.
+const SPIN: Duration = Duration::from_micros(75);
 /// A part filled chunk goes out this long after its first byte at the latest.
 const TRICKLE: Duration = Duration::from_millis(2);
 
@@ -501,8 +511,8 @@ struct Gather {
     fill: usize,
     /// When the first of them was read.
     since: Option<Instant>,
-    /// Reads in a row that found nothing.
-    misses: u32,
+    /// When the reads in a row that found nothing began.
+    idle: Option<Instant>,
     /// Woken from `poll` and nothing sent since: a typed key's echo, sent without the spins.
     fresh: bool,
 }
@@ -510,7 +520,7 @@ struct Gather {
 impl Gather {
     /// `n` more bytes were read at `now`. True: send the chunk now.
     fn got(&mut self, n: usize, now: Instant) -> bool {
-        self.misses = 0;
+        self.idle = None;
         self.fill += n;
         let since = *self.since.get_or_insert(now);
         self.fill >= CHUNK || now - since >= TRICKLE
@@ -518,10 +528,10 @@ impl Gather {
 
     /// A read found nothing. After the child `ended`, nothing more is joined: its last bytes
     /// go out at once, ahead of its exit.
-    fn missed(&mut self, ended: bool) -> Miss {
-        self.misses += 1;
-        if self.misses > SPINS {
-            self.misses = 0;
+    fn missed(&mut self, ended: bool, now: Instant) -> Miss {
+        let since = *self.idle.get_or_insert(now);
+        if now.saturating_duration_since(since) >= SPIN {
+            self.idle = None;
             return Miss::Poll;
         }
         if (self.fresh || ended) && self.fill > 0 {
@@ -571,19 +581,22 @@ struct Shared {
     exit: Arc<Exit>,
     settled: Arc<AtomicU8>,
     park: Arc<Park>,
+    /// Where chunks come from.
+    pool: Arc<ChunkPool>,
 }
 
 /// Drains the child's output on its own thread. While paused, or while `budget` is full, it
 /// reads nothing, so the child blocks once the pty's buffer is full (as on Windows). EOF, EIO
 /// or a write to `wake` after `Park::closing` ends it; any other wake byte is a park or an unpark.
+/// `Park::closing` is looked at before every read, so a flood ends without a poll per chunk.
 /// A park request is looked at before every read, so once it parks nothing more is read until
 /// the request clears. `fd` is non-blocking: it is read without a poll per read (`Gather`).
 fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> (Receiver<Vec<u8>>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         let raw = fd.as_raw_fd();
-        let Shared { paused, budget, edge, exit, settled, park } = sh;
-        let mut buf = vec![0u8; CHUNK];
+        let Shared { paused, budget, edge, exit, settled, park, pool } = sh;
+        let mut buf = pool.take();
         let mut g = Gather::default();
         let pfd = |fd: RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
         // The wake pipe is readable: true when it says stop. One byte is taken per wake (each
@@ -600,12 +613,12 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
         };
         let want_park = || park.want.load(Ordering::SeqCst);
         // False: nobody takes chunks any more.
-        let send = |chunk: &[u8]| {
-            if chunk.is_empty() {
+        let send = |buf: &mut Vec<u8>| {
+            if buf.is_empty() {
                 return true;
             }
-            budget.add(chunk.len());
-            if tx.send(chunk.to_vec()).is_err() {
+            budget.add(buf.len());
+            if tx.send(std::mem::replace(buf, pool.take())).is_err() {
                 return false;
             }
             if edge.queued() {
@@ -662,7 +675,7 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
         loop {
             // What was joined goes out before the reader parks.
             if want_park() {
-                if !send(&buf[..g.fill]) {
+                if !send(&mut buf) {
                     break;
                 }
                 g.sent();
@@ -670,6 +683,12 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
                     break;
                 }
                 continue;
+            }
+            // A flood never reaches a poll, so the close is looked for here. What was joined
+            // still goes out.
+            if park.closing.load(Ordering::Relaxed) {
+                send(&mut buf);
+                break;
             }
             // While paused, what was read waits here and nothing more is read.
             if paused.load(Ordering::Acquire) {
@@ -686,19 +705,20 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
             }
             if g.fill == CHUNK {
                 // Full when a pause came.
-                if !send(&buf[..g.fill]) {
+                if !send(&mut buf) {
                     break;
                 }
                 g.sent();
             }
-            let n = unsafe { libc::read(raw, buf[g.fill..].as_mut_ptr().cast(), CHUNK - g.fill) };
+            // Read into the chunk's spare room: `buf.len()` is `g.fill`.
+            let n = unsafe { libc::read(raw, buf.as_mut_ptr().add(g.fill).cast(), CHUNK - g.fill) };
             if n < 0 {
                 match std::io::Error::last_os_error().kind() {
                     std::io::ErrorKind::Interrupted => continue,
                     std::io::ErrorKind::WouldBlock => {
-                        let miss = g.missed(exit.ended.load(Ordering::Relaxed));
+                        let miss = g.missed(exit.ended.load(Ordering::Relaxed), Instant::now());
                         if !matches!(miss, Miss::Spin) {
-                            if !send(&buf[..g.fill]) {
+                            if !send(&mut buf) {
                                 break;
                             }
                             g.sent();
@@ -718,18 +738,20 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
             }
             if n <= 0 {
                 // The end: every byte read goes out first.
-                send(&buf[..g.fill]);
+                send(&mut buf);
                 break;
             }
+            unsafe { buf.set_len(g.fill + n as usize) };
             if g.got(n as usize, Instant::now()) && !paused.load(Ordering::Acquire) {
-                // A flood never reaches the poll, so the close is looked for here.
-                if !send(&buf[..g.fill]) || woken(0) {
+                if !send(&mut buf) {
                     break;
                 }
                 g.sent();
             }
         }
         drop(tx);
+        #[cfg(test)]
+        POLLS_BY.lock().unwrap().push((std::thread::current().id(), POLLS_HERE.with(|c| c.get())));
         {
             // Under the park lock, so a park waiting for an answer hears this one.
             let _p = park.parked.lock().unwrap_or_else(|e| e.into_inner());
@@ -1154,7 +1176,7 @@ pub fn read_direct(fd: OwnedFd, notify: Notify, paused: bool) -> Result<Direct, 
     let settled = Arc::new(AtomicU8::new(BUSY));
     let park = Arc::new(Park::default());
     let edge = Arc::new(EdgeWake::default());
-    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: Exit::new(), settled: settled.clone(), park: park.clone() };
+    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: Exit::new(), settled: settled.clone(), park: park.clone(), pool: crate::pty_budget::chunks().clone() };
     let (rx, reader) = start_reader(fd.clone(), wake_r, notify.clone(), shared);
     let output = Some(Output { rx, budget: budget.clone(), edge, settled: settled.clone(), out: fd.clone(), parks: false });
     let pending = Arc::new(AtomicUsize::new(0));
@@ -1774,15 +1796,15 @@ mod tests {
     }
 
     #[test]
-    fn misses_fall_back_to_poll_after_the_spins() {
-        let mut g = Gather::default();
-        g.got(1, std::time::Instant::now());
-        for _ in 0..SPINS {
-            assert!(matches!(g.missed(false), Miss::Spin), "polled before {SPINS} misses");
-        }
-        assert!(matches!(g.missed(false), Miss::Poll));
-        g.got(1, std::time::Instant::now());
-        assert!(matches!(g.missed(false), Miss::Spin), "a read starts the count again");
+    fn misses_fall_back_to_poll_after_the_spin_time() {
+        let (mut g, now) = (Gather::default(), std::time::Instant::now());
+        g.got(1, now);
+        assert!(matches!(g.missed(false, now), Miss::Spin), "the first miss starts the clock");
+        assert!(matches!(g.missed(false, now + SPIN / 2), Miss::Spin), "polled before {SPIN:?}");
+        assert!(matches!(g.missed(false, now + SPIN), Miss::Poll));
+        g.got(1, now + SPIN);
+        assert!(matches!(g.missed(false, now + SPIN * 2), Miss::Spin), "a read starts the time again");
+        assert!(matches!(g.missed(false, now + SPIN * 2 + SPIN / 2), Miss::Spin));
     }
 
     /// A key echo after a sleep in `poll` goes out at the first read that finds nothing more,
@@ -1791,20 +1813,21 @@ mod tests {
     fn a_burst_after_a_poll_goes_out_at_its_first_miss() {
         let (mut g, t) = (Gather::default(), std::time::Instant::now());
         g.woke();
-        assert!(matches!(g.missed(false), Miss::Spin), "nothing read yet");
+        assert!(matches!(g.missed(false, t), Miss::Spin), "nothing read yet");
         g.got(1, t);
-        assert!(matches!(g.missed(false), Miss::Send));
+        assert!(matches!(g.missed(false, t), Miss::Send));
         g.sent();
         g.got(1024, t);
-        assert!(matches!(g.missed(false), Miss::Spin), "a burst under way joins across misses");
+        assert!(matches!(g.missed(false, t), Miss::Spin), "a burst under way joins across misses");
     }
 
     #[test]
     fn an_ended_child_sends_at_the_first_miss() {
         let mut g = Gather::default();
-        assert!(matches!(g.missed(true), Miss::Spin), "nothing to send");
-        g.got(1024, std::time::Instant::now());
-        assert!(matches!(g.missed(true), Miss::Send), "its last bytes are not joined on");
+        let t = std::time::Instant::now();
+        assert!(matches!(g.missed(true, t), Miss::Spin), "nothing to send");
+        g.got(1024, t);
+        assert!(matches!(g.missed(true, t), Miss::Send), "its last bytes are not joined on");
     }
 
     /// A key the tty echoes comes back as its own chunk, without waiting for the trickle cap.
@@ -1865,7 +1888,7 @@ mod tests {
             got += c.len();
             sizes.push(c.len());
         }
-        unsafe { libc::write(wake.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        wake.now();
         ends_within(&reader, secs(1));
         assert!(sizes.iter().all(|&n| n <= CHUNK && n % READ == 0), "{sizes:?}");
         // Sent per read, there would be no full chunk. Only a reader stopped for the trickle cap
@@ -1948,14 +1971,27 @@ mod tests {
     }
 
     /// A reader on `fd` as `spawn` starts one, with the write end of its wake pipe.
-    fn reader_on(fd: OwnedFd) -> (Receiver<Vec<u8>>, JoinHandle<()>, OwnedFd, Arc<Budget>) {
+    fn reader_on(fd: OwnedFd) -> (Receiver<Vec<u8>>, JoinHandle<()>, Hangup, Arc<Budget>) {
+        reader_with(fd, Arc::default())
+    }
+
+    /// What ends a reader: the flag, then the wake byte, as Drop does.
+    struct Hangup(Arc<Park>, OwnedFd);
+
+    impl Hangup {
+        fn now(&self) {
+            self.0.closing.store(true, Ordering::SeqCst);
+            unsafe { libc::write(self.1.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        }
+    }
+
+    fn reader_with(fd: OwnedFd, pool: Arc<ChunkPool>) -> (Receiver<Vec<u8>>, JoinHandle<()>, Hangup, Arc<Budget>) {
         let (wake_r, wake_w) = make_pipe().unwrap();
         let budget = Budget::new();
-        // Any wake ends it, as Drop's does.
-        let closing = Park { closing: AtomicBool::new(true), ..Default::default() };
-        let sh = Shared { paused: Arc::new(AtomicBool::new(false)), budget: budget.clone(), edge: Arc::new(EdgeWake::default()), exit: Exit::new(), settled: Arc::new(AtomicU8::new(BUSY)), park: Arc::new(closing) };
+        let park = Arc::new(Park::default());
+        let sh = Shared { paused: Arc::new(AtomicBool::new(false)), budget: budget.clone(), edge: Arc::new(EdgeWake::default()), exit: Exit::new(), settled: Arc::new(AtomicU8::new(BUSY)), park: park.clone(), pool };
         let (rx, reader) = start_reader(Arc::new(fd), wake_r, Arc::new(|| {}), sh);
-        (rx, reader, wake_w, budget)
+        (rx, reader, Hangup(park, wake_w), budget)
     }
 
     fn ends_within(reader: &JoinHandle<()>, most: Duration) {
@@ -1980,9 +2016,54 @@ mod tests {
         });
         std::thread::sleep(Duration::from_millis(100));
         assert!(!reader.is_finished());
-        unsafe { libc::write(wake.as_raw_fd(), [0u8].as_ptr().cast(), 1) };
+        wake.now();
         ends_within(&reader, secs(1));
         taker.join().unwrap();
+    }
+
+    fn polls_of(reader: &JoinHandle<()>) -> usize {
+        POLLS_BY.lock().unwrap().iter().find(|(id, _)| *id == reader.thread().id()).map(|e| e.1).expect("the reader counted its polls")
+    }
+
+    /// A flood and a close: the flag ends the reader at its next read, and the flood made no
+    /// `poll` call at all (it used to poll the wake pipe per chunk).
+    #[test]
+    fn a_stop_ends_a_flooding_reader() {
+        let zero = OwnedFd::from(std::fs::File::open("/dev/zero").unwrap());
+        set_nonblocking(zero.as_raw_fd()).unwrap();
+        let (rx, reader, hangup, budget) = reader_on(zero);
+        let taker = std::thread::spawn(move || {
+            while let Ok(c) = rx.recv() {
+                budget.take(c.len());
+            }
+        });
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(!reader.is_finished());
+        // The flag alone, no wake byte: nothing else tells the reader.
+        hangup.0.closing.store(true, Ordering::SeqCst);
+        ends_within(&reader, Duration::from_millis(100));
+        assert_eq!(polls_of(&reader), 0, "a poll during the flood");
+        taker.join().unwrap();
+    }
+
+    /// A flood reuses its chunks: with the consumer giving each back, 64 MB takes about as many
+    /// buffers as can wait at once (the budget's 1 MiB is 64 chunks).
+    #[test]
+    fn chunks_are_reused() {
+        let zero = OwnedFd::from(std::fs::File::open("/dev/zero").unwrap());
+        set_nonblocking(zero.as_raw_fd()).unwrap();
+        let pool = Arc::new(ChunkPool::default());
+        let (rx, reader, hangup, budget) = reader_with(zero, pool.clone());
+        let mut got = 0;
+        while got < 64 << 20 {
+            let c = rx.recv_timeout(secs(5)).expect("the flood stalled");
+            got += c.len();
+            budget.take(c.len());
+            pool.give(c);
+        }
+        hangup.now();
+        ends_within(&reader, secs(1));
+        assert!(pool.made() <= 70, "{} chunk buffers for 64 MB", pool.made());
     }
 
     /// Without `O_NONBLOCK` the reader would hold joined bytes in a read that waits, so a

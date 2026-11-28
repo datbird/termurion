@@ -627,6 +627,8 @@ pub fn parse_plain(st: &mut ParseState, mut chunk: Vec<u8>, fresh: usize) -> Pla
             }
             watch_stuck(st, &bytes);
             reply = feed_own(st, &bytes);
+            // The chunk's buffer goes back for the reader's next chunk.
+            crate::pty_budget::recycle(bytes);
         }
     }
     PlainRead { reply, rest }

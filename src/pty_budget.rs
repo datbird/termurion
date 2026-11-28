@@ -2,8 +2,62 @@
 //! reading once `PTY_BUDGET` bytes wait unread, so the program blocks on the full pty (or pipe)
 //! instead of piling its output up in memory, and reads again at `PTY_RESUME` or less.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
+
+/// A reader's chunk holds up to this many bytes.
+pub const CHUNK: usize = 16 * 1024;
+/// A pool keeps at most this many spare chunks.
+const POOL_KEPT: usize = 64;
+
+/// Spare chunk buffers, so a flood reuses its memory instead of allocating a chunk per read.
+/// The reader takes one for each chunk and whoever consumes the chunk gives it back.
+#[derive(Default)]
+pub struct ChunkPool {
+    spare: Mutex<Vec<Vec<u8>>>,
+    made: AtomicUsize,
+}
+
+impl ChunkPool {
+    /// An empty buffer with room for `CHUNK` bytes.
+    pub fn take(&self) -> Vec<u8> {
+        if let Some(v) = self.spare.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            return v;
+        }
+        self.made.fetch_add(1, Ordering::Relaxed);
+        Vec::with_capacity(CHUNK)
+    }
+
+    /// A buffer nobody needs any more. One too small to be a chunk is dropped, and so is any
+    /// past the cap.
+    pub fn give(&self, mut v: Vec<u8>) {
+        if v.capacity() < CHUNK {
+            return;
+        }
+        v.clear();
+        let mut spare = self.spare.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < POOL_KEPT {
+            spare.push(v);
+        }
+    }
+
+    /// How many buffers this pool has allocated.
+    pub fn made(&self) -> usize {
+        self.made.load(Ordering::Relaxed)
+    }
+}
+
+/// The pool the app's readers share.
+pub fn chunks() -> &'static Arc<ChunkPool> {
+    static POOL: std::sync::OnceLock<Arc<ChunkPool>> = std::sync::OnceLock::new();
+    POOL.get_or_init(Arc::default)
+}
+
+/// Gives a consumed chunk back to the readers' pool.
+pub fn recycle(v: Vec<u8>) {
+    chunks().give(v);
+}
 
 /// The reader stops reading at this many bytes queued.
 pub const PTY_BUDGET: usize = 1 << 20;
