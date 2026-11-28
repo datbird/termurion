@@ -331,7 +331,10 @@ impl App {
             .panes
             .iter()
             .filter(|(_, p)| p.exited.is_none() && p.conductor.is_none() && p.remote_job().is_none() && p.tmux_io().is_none())
-            .filter(|(_, p)| crate::session_state::kind(&p.own().shell.job_ancestors, p.own().alt_screen()) == crate::session_state::Kind::ClaudeCode)
+            .filter(|(_, p)| {
+                let own = p.own();
+                crate::session_state::kind(&own.shell.job_ancestors, own.alt_screen()) == crate::session_state::Kind::ClaudeCode
+            })
             .map(|(id, _)| *id)
             .collect();
         if claude.is_empty() {

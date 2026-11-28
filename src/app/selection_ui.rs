@@ -76,11 +76,11 @@ fn segmenter() -> Box<dyn Segmenter> {
 
 /// Makes `a..=b` the live selection of `pane`, made in `mode`, remembering what a drag snaps to.
 fn make_live(pane: &mut crate::pane::Pane, a: Pos, b: Pos, mode: Mode, window: Option<(usize, usize)>) {
-    let mut sel = Selection::new(SelectionType::Simple, to_point(&pane.screen, a), Side::Left);
-    sel.update(to_point(&pane.screen, b), Side::Right);
+    let mut sel = Selection::new(SelectionType::Simple, to_point(&*pane.screen(), a), Side::Left);
+    sel.update(to_point(&*pane.screen(), b), Side::Right);
     pane.set_selection(Some(sel), mode);
-    pane.screen.sel.window = window;
-    pane.screen.sel.anchor = Some((a, b));
+    pane.screen().sel.window = window;
+    pane.screen().sel.anchor = Some((a, b));
 }
 
 /// How a selection the person just made is copied.
@@ -283,7 +283,7 @@ impl App {
     /// The alternate screen's rows map onto the primary screen's, as iTerm2's absolute lines do.
     fn command_row(&self, id: PaneId, point: Point) -> Option<usize> {
         let p = self.panes.get(&id)?;
-        let history = p.screen.term().primary_grid().history_size() as i32;
+        let history = p.screen().term().primary_grid().history_size() as i32;
         Some((history + point.line.0).max(0) as usize)
     }
 
@@ -302,8 +302,8 @@ impl App {
         self.command_click = None;
         let Some(buffer_row) = self.command_row(pane, point) else { return };
         let Some(p) = self.panes.get(&pane) else { return };
-        let history = p.screen.term().primary_grid().history_size() as i32;
-        let same = p.screen.prompt_at_or_before(buffer_row as i32 - history) == p.selected_command;
+        let history = p.screen().term().primary_grid().history_size() as i32;
+        let same = p.screen().prompt_at_or_before(buffer_row as i32 - history) == p.selected_command;
         match command_click_plan(self.globals.bool("UseDoubleClickDelayForCommandSelection"), same, removed_selection) {
             ClickPlan::Now => self.select_command_at(pane, buffer_row, (x, y)),
             ClickPlan::Nothing => {}
@@ -337,17 +337,17 @@ impl App {
         let allowed = self.globals.bool("ClickToSelectCommand");
         let Some(p) = self.panes.get_mut(&id) else { return };
         // A Filter or Zoom view has no marks; the pane's own screen is not the one shown.
-        if p.live.is_some() {
+        if p.state().live.is_some() {
             return;
         }
-        let history = p.screen.term().primary_grid().history_size() as i32;
-        let clicked = p.screen.prompt_at_or_before(row as i32 - history);
+        let history = p.screen().term().primary_grid().history_size() as i32;
+        let clicked = p.screen().prompt_at_or_before(row as i32 - history);
         let next = crate::cmdsel::toggle(clicked, p.selected_command, allowed);
         if let Some(mark) = next {
-            let region = p.screen.command_region(mark);
-            let lines = p.screen.term().primary_grid().screen_lines();
+            let region = p.screen().command_region(mark);
+            let lines = p.screen().term().primary_grid().screen_lines();
             let screen_rows = (history as usize, history as usize + lines.saturating_sub(1));
-            if region.is_none_or(|r| crate::cmdsel::refused(r, p.screen.alt_screen(), screen_rows)) {
+            if region.is_none_or(|r| crate::cmdsel::refused(r, p.screen().alt_screen(), screen_rows)) {
                 return;
             }
         }
@@ -413,9 +413,9 @@ impl App {
     /// Whether the cell at `point` is inside any selection of `id`'s pane (`containsAbsCoord:`).
     pub(super) fn cell_is_selected(&self, id: PaneId, point: Point) -> bool {
         let Some(p) = self.panes.get(&id) else { return false };
-        let at = to_pos(&p.screen, point);
-        let width = p.screen.term().columns();
-        p.screen.subs().iter().any(|sub| crate::seltext::row_span(sub, at.row, width).is_some_and(|(a, b)| at.col >= a && at.col <= b))
+        let at = to_pos(&*p.screen(), point);
+        let width = p.screen().term().columns();
+        p.screen().subs().iter().any(|sub| crate::seltext::row_span(sub, at.row, width).is_some_and(|(a, b)| at.col >= a && at.col <= b))
     }
 
     /// A drag moves the live end to the pointer: the cell under it, and on a bidi row the cells
@@ -429,7 +429,7 @@ impl App {
         self.extend_live_to(pane, point, side);
         if let Some(b) = end
             && let Some(p) = self.panes.get_mut(&pane) {
-                p.screen.drag_visual_to(b);
+                p.screen().drag_visual_to(b);
             }
         self.redraw();
     }
@@ -442,7 +442,10 @@ impl App {
         let inner = self.text_rect(pane, rect);
         let dir = scroll_direction(y, inner.y, inner.y + inner.h);
         let key = self.panes.get(&pane).and_then(|p| self.store.get(&p.profile)).is_some_and(|prof| prof.bool("Drag to Scroll in Alternate Screen Mode Disabled"));
-        let (alt, bottom) = self.panes.get(&pane).map_or((false, false), |p| (p.screen.term().mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN), p.screen.term().grid().display_offset() == 0));
+        let (alt, bottom) = self.panes.get(&pane).map_or((false, false), |p| {
+            let screen = p.screen();
+            (screen.term().mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN), screen.term().grid().display_offset() == 0)
+        });
         let allowed = scroll_allowed(key, alt, bottom);
         let Drag::Select { scroll, scroll_off, .. } = &mut self.drag else { return };
         if !allowed {
@@ -519,7 +522,7 @@ impl App {
     /// options; None with no selection. `Screen::selection_text` is the one entry (every other
     /// reader of the selected text goes through it too); this is its pane-level name.
     pub(super) fn selected_text(&mut self, id: PaneId) -> Option<String> {
-        self.panes.get(&id).and_then(|p| p.screen.selection_text())
+        self.panes.get(&id).and_then(|p| p.screen().selection_text())
     }
 
     /// A selection the person just made ended (`liveSelectionDidEnd`, `PTYTextView.m:6275-6284`):
@@ -528,7 +531,7 @@ impl App {
     pub(super) fn selection_ended_with(&mut self, id: PaneId, text: &str) {
         let on = self.globals.bool("AutoSearch");
         let Some(p) = self.panes.get(&id) else { return };
-        let width = p.screen.term().columns();
+        let width = p.screen().term().columns();
         if let Some(q) = auto_search_query(on, text, width) {
             self.set_find_pasteboard_always(&q, None);
         }
@@ -608,19 +611,19 @@ impl App {
     /// non-append selection starts over, which empties the extras. The selections join at the
     /// press, never at the release (B11).
     pub(super) fn commit_live_selection(&mut self, id: PaneId, append: bool, multi: bool) -> Vec<crate::seltext::Sub> {
-        self.panes.get(&id).map(|p| p.screen.carried_subs(append, multi)).unwrap_or_default()
+        self.panes.get(&id).map(|p| p.screen().carried_subs(append, multi)).unwrap_or_default()
     }
 
     pub(super) fn carry_subs(&mut self, id: PaneId, subs: Vec<crate::seltext::Sub>) {
         if let Some(p) = self.panes.get_mut(&id) {
-            p.screen.carry_subs(subs);
+            p.screen().carry_subs(subs);
         }
     }
 
     /// Makes `subs` the selection of `id` (the last the live one, the rest extras); true when
     /// the cap dropped some. Used by Select Matches and the API.
     pub(super) fn set_subs(&mut self, id: PaneId, subs: Vec<crate::seltext::Sub>) -> bool {
-        let capped = self.panes.get_mut(&id).is_some_and(|p| p.screen.set_subs(subs));
+        let capped = self.panes.get_mut(&id).is_some_and(|p| p.screen().set_subs(subs));
         if capped {
             self.banners.set("select-matches", format!("Selected the first {} selections", crate::seltext::MAX_SUBS));
         }
@@ -643,13 +646,13 @@ impl App {
         let rule = Rule::from_globals(&self.globals);
         let respects = self.respects_soft_boundaries();
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let mut at = to_pos(&p.screen, point);
+        let mut at = to_pos(&*p.screen(), point);
         // The right half of a wide character is its character.
-        if at.col > 0 && p.screen.term().grid()[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
+        if at.col > 0 && p.screen().term().grid()[point].flags.contains(Flags::WIDE_CHAR_SPACER) {
             at.col -= 1;
         }
-        let window = respects.then(|| click_window(&p.screen, at.row, at.col)).flatten();
-        let (a, b) = word_span(&p.screen, at, &rule, &*segmenter(), window);
+        let window = respects.then(|| click_window(&*p.screen(), at.row, at.col)).flatten();
+        let (a, b) = word_span(&*p.screen(), at, &rule, &*segmenter(), window);
         make_live(p, a, b, Mode::Word, window);
     }
 
@@ -658,9 +661,9 @@ impl App {
         let full = self.globals.bool("TripleClickSelectsFullWrappedLines");
         let respects = self.respects_soft_boundaries();
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let at = to_pos(&p.screen, point);
-        let window = respects.then(|| click_window(&p.screen, at.row, at.col)).flatten();
-        let (a, b) = line_span(&p.screen, at.row, full, window);
+        let at = to_pos(&*p.screen(), point);
+        let window = respects.then(|| click_window(&*p.screen(), at.row, at.col)).flatten();
+        let (a, b) = line_span(&*p.screen(), at.row, full, window);
         make_live(p, a, b, if full { Mode::WholeLine } else { Mode::Line }, window);
     }
 
@@ -671,36 +674,36 @@ impl App {
     pub(super) fn extend_live_to(&mut self, id: PaneId, point: Point, side: Side) {
         let rule = Rule::from_globals(&self.globals);
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let at = to_pos(&p.screen, point);
-        if p.screen.sel.window.is_some_and(|(lo, hi)| at.col < lo || at.col > hi) {
-            p.screen.sel.window = None;
+        let at = to_pos(&*p.screen(), point);
+        if p.screen().sel.window.is_some_and(|(lo, hi)| at.col < lo || at.col > hi) {
+            p.screen().sel.window = None;
         }
-        let mode = p.screen.sel.live_mode;
-        let Some((a0, b0)) = p.screen.sel.anchor.filter(|_| matches!(mode, Mode::Word | Mode::Line | Mode::WholeLine)) else {
-            if let Some(sel) = p.screen.term_mut().selection.as_mut() {
+        let mode = p.screen().sel.live_mode;
+        let Some((a0, b0)) = p.screen().sel.anchor.filter(|_| matches!(mode, Mode::Word | Mode::Line | Mode::WholeLine)) else {
+            if let Some(sel) = p.screen().term_mut().selection.as_mut() {
                 sel.update(point, side);
             }
             return;
         };
-        if p.screen.sel.last == Some(at) {
+        if p.screen().sel.last == Some(at) {
             return;
         }
-        let window = p.screen.sel.window;
+        let window = p.screen().sel.window;
         let (a1, b1) = match mode {
-            Mode::Word => word_span(&p.screen, at, &rule, &*segmenter(), window),
-            _ => line_span(&p.screen, at.row, mode == Mode::WholeLine, window),
+            Mode::Word => word_span(&*p.screen(), at, &rule, &*segmenter(), window),
+            _ => line_span(&*p.screen(), at.row, mode == Mode::WholeLine, window),
         };
         let sel = if a1 < a0 {
-            let mut sel = Selection::new(SelectionType::Simple, to_point(&p.screen, b0), Side::Right);
-            sel.update(to_point(&p.screen, a1), Side::Left);
+            let mut sel = Selection::new(SelectionType::Simple, to_point(&*p.screen(), b0), Side::Right);
+            sel.update(to_point(&*p.screen(), a1), Side::Left);
             sel
         } else {
-            let mut sel = Selection::new(SelectionType::Simple, to_point(&p.screen, a0), Side::Left);
-            sel.update(to_point(&p.screen, b1), Side::Right);
+            let mut sel = Selection::new(SelectionType::Simple, to_point(&*p.screen(), a0), Side::Left);
+            sel.update(to_point(&*p.screen(), b1), Side::Right);
             sel
         };
-        p.screen.reshape_selection(sel);
-        p.screen.sel.last = Some(at);
+        p.screen().reshape_selection(sel);
+        p.screen().sel.last = Some(at);
     }
 
     /// A Smart Selection with Selection Respects Soft Boundaries on stays between the dividers:
@@ -711,12 +714,13 @@ impl App {
         }
         let Some((a, b)) = self.selection_pos(id) else { return };
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let Some(window @ (lo, hi)) = click_window(&p.screen, a.row, to_pos(&p.screen, point).col) else { return };
+        let col = to_pos(&p.screen(), point).col;
+        let Some(window @ (lo, hi)) = click_window(&p.screen(), a.row, col) else { return };
         let (na, nb) = (a.col.max(lo), b.col.min(hi));
         if a.row == b.row && (na, nb) != (a.col, b.col) && na <= nb {
             make_live(p, Pos { row: a.row, col: na }, Pos { row: a.row, col: nb }, Mode::Smart, Some(window));
         } else {
-            p.screen.sel.window = Some(window);
+            p.screen().sel.window = Some(window);
         }
     }
 }

@@ -238,7 +238,10 @@ impl App {
             return None;
         }
         let p = self.panes.get(&id)?;
-        let (fg, bg) = (p.own().palette.fg, p.own().palette.bg);
+        let (fg, bg) = {
+            let own = p.own();
+            (own.palette.fg, own.palette.bg)
+        };
         Some((id, scene::session_picker_button(frame, rect, chat_buttons::PICK_REASON, fg, bg, cell, self.scale())))
     }
 
@@ -257,7 +260,10 @@ impl App {
             return None;
         }
         let p = self.panes.get(&id)?;
-        let (fg, bg) = (p.own().palette.fg, p.own().palette.bg);
+        let (fg, bg) = {
+            let own = p.own();
+            (own.palette.fg, own.palette.bg)
+        };
         Some((id, scene::browser_picker_button(frame, bar, chat_buttons::PICK_REASON, fg, bg, cell, self.scale())))
     }
 

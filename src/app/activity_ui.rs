@@ -59,7 +59,7 @@ impl App {
     /// Output since the last tick, the user's view, and the events. When to come back.
     pub(super) fn tick_activity(&mut self) -> Option<Instant> {
         let now = Instant::now();
-        let got: Vec<PaneId> = self.panes.iter_mut().filter_map(|(id, p)| std::mem::take(&mut p.got_output).then_some(*id)).collect();
+        let got: Vec<PaneId> = self.panes.iter_mut().filter_map(|(id, p)| std::mem::take(&mut p.state().got_output).then_some(*id)).collect();
         // Output alone draws through the pacer (`after_output`), never from here: only a change of
         // state (seen, an event) draws at once.
         let mut changed = false;

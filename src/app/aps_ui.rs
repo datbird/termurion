@@ -50,12 +50,11 @@ impl App {
             (Some(now), Some(original)) => fonts_ui::zoom_delta(now, original, self.globals.bool("PreserveFontSizeOnAutomaticProfileSwitch")),
             _ => 0.0,
         };
-        let s = &p.own().shell;
-        let host = s.host.clone().unwrap_or_else(|| self.local_host.clone());
-        let user = s.user.clone().unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default());
-        let path = s.cwd.clone();
-        let job = s.job.as_ref().map(|j| j.name.clone());
-        let cmdline = s.job.as_ref().map(|j| j.cmdline.clone());
+        let (host, user, path, job, cmdline) = {
+            let own = p.own();
+            let s = &own.shell;
+            (s.host.clone().unwrap_or_else(|| self.local_host.clone()), s.user.clone().unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default()), s.cwd.clone(), s.job.as_ref().map(|j| j.name.clone()), s.job.as_ref().map(|j| j.cmdline.clone()))
+        };
         let vars = self.variables(pane);
         // A rule expression that fails scores nothing; the failure is shown, not hidden.
         let failed = std::cell::RefCell::new(None);

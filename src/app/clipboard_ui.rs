@@ -32,7 +32,7 @@ impl App {
             self.globals.bool("NoSyncSuppressClipboardAccessDeniedWarning"),
         );
         for p in self.panes.values_mut() {
-            let s = p.own_mut();
+            let mut s = p.own_mut();
             s.trusted = trusted;
             s.porthole_wide_default = wide;
             s.clipboard_allowed = allowed;

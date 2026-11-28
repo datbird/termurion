@@ -43,18 +43,23 @@ impl App {
     /// running). None when the mark or the pane is gone.
     fn command_state(&self, pane: PaneId, mark: u32) -> Option<(Option<i32>, Option<std::time::SystemTime>, bool)> {
         let p = self.panes.get(&pane)?;
-        let m = p.screen.command_record(mark)?;
-        let running = p.exited.is_none() && !p.ended && m.code.is_none() && p.screen.command_is_running(mark);
+        let screen = p.screen();
+        let m = screen.command_record(mark)?;
+        let running = p.exited.is_none() && !p.ended && m.code.is_none() && screen.command_is_running(mark);
         Some((m.code, m.end, running))
     }
 
     /// The window's fields for a command mark and its "Started at" text (`TVA:616-645`).
     pub(super) fn command_info(&self, pane: PaneId, mark: u32) -> Option<(Info, Option<String>)> {
         let p = self.panes.get(&pane)?;
-        let m = p.screen.command_mark(mark)?;
         let (code, end, running) = self.command_state(pane, mark)?;
-        let (output_bytes, output_lines) = cmdinfo::output_stats(p.screen.output_text(mark).as_deref());
-        let local = !self.remote_text(pane) && super::statusbar_content::is_this_machine(m.host.as_deref(), p.own().shell.machine_id.as_deref().filter(|_| p.own().shell.host == m.host));
+        let remote = self.remote_text(pane);
+        // The pane's own shell, also under a view.
+        let (own_host, own_machine) = self.own_shell(pane, |s| (s.host.clone(), s.machine_id.clone()))?;
+        let screen = p.screen();
+        let m = screen.command_mark(mark)?;
+        let (output_bytes, output_lines) = cmdinfo::output_stats(screen.output_text(mark).as_deref());
+        let local = !remote && super::statusbar_content::is_this_machine(m.host.as_deref(), own_machine.as_deref().filter(|_| own_host == m.host));
         let info = Info {
             mark,
             command: m.command.clone(),
@@ -87,7 +92,7 @@ impl App {
         };
         // The output is read once more when the command has ended; never on every frame.
         let output = (changed && !running).then(|| {
-            let text = self.panes.get(&pane).and_then(|p| p.screen.output_text(mark));
+            let text = self.panes.get(&pane).and_then(|p| p.screen().output_text(mark));
             cmdinfo::output_stats(text.as_deref())
         });
         let w = self.cmdinfo.as_mut()?;
@@ -129,11 +134,11 @@ impl App {
             }
             Act::CopyUrl => self.cmdinfo_copy(cmdinfo::command_url(&info.command, info.directory.as_deref(), info.host.as_deref(), info.user.as_deref(), info.local)),
             Act::CopyOutput => {
-                let text = self.panes.get(&pane).and_then(|p| p.screen.output_text(info.mark)).unwrap_or_default();
+                let text = self.panes.get(&pane).and_then(|p| p.screen().output_text(info.mark)).unwrap_or_default();
                 self.cmdinfo_copy(text);
             }
             Act::SelectOutput => {
-                if let Some(r) = self.panes.get(&pane).and_then(|p| p.screen.output_range_of(info.mark)) {
+                if let Some(r) = self.panes.get(&pane).and_then(|p| p.screen().output_range_of(info.mark)) {
                     self.select(pane, r);
                 }
             }
@@ -167,7 +172,7 @@ impl App {
     /// syntax: the union refusal holds for every shell (`pathnav::quote_for`).
     pub(super) fn composer_shell(&self, pane: PaneId) -> Option<String> {
         let p = self.panes.get(&pane)?;
-        let remote = self.remote_text(pane) || !super::statusbar_content::is_this_machine(p.own().shell.host.as_deref(), p.own().shell.machine_id.as_deref());
+        let remote = self.remote_text(pane) || !self.own_shell(pane, |s| super::statusbar_content::is_this_machine(s.host.as_deref(), s.machine_id.as_deref())).unwrap_or(true);
         let launch = crate::pathnav::launch_program(&p.command);
         crate::ai_terminal::detected_shell(p.own().shell.shell.as_deref(), launch, !remote).or_else(|| remote.then(|| "sh".to_string()))
     }

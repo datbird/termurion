@@ -534,10 +534,12 @@ impl App {
         let mut changed = false;
         for (&id, &cadence) in &wanted {
             let Some(p) = self.panes.get(&id) else { continue };
-            let shell = &p.own().shell;
-            let last_command = shell.history.last().map(|c| c.command.clone());
-            let local = is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref());
-            let enabled = local || gs::remote_state(&shell.vars).is_some();
+            let (last_command, local, enabled) = {
+                let own = p.own();
+                let shell = &own.shell;
+                let local = is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref());
+                (shell.history.last().map(|c| c.command.clone()), local, local || gs::remote_state(&shell.vars).is_some())
+            };
             let dir = self.git_directory(id);
             let bar_shown = on_screen.contains(&id);
             let gate = PollGate { visible: bar_shown, last_newline: p.last_newline, last_activity: self.activity.get(&id).and_then(|a| a.last_output()) };
@@ -621,11 +623,13 @@ impl App {
     /// What a pane's git component shows now (`GSM:193-245`): this computer's state from
     /// the poller, a remote host's from its `user.git*` variables.
     pub(super) fn git_content(&self, pane: PaneId, _c: &Component) -> Content {
-        let shell = self.panes.get(&pane).map(|p| &p.own().shell);
+        let own = self.panes.get(&pane).map(|p| p.own());
+        let shell = own.as_ref().map(|o| &o.shell);
         let local = shell.is_none_or(|s| is_this_machine(s.host.as_deref(), s.machine_id.as_deref()));
         let gp = self.git.get(&pane);
         let enabled = gp.is_some_and(|g| g.poller.enabled);
         let state = if local { gp.and_then(|g| g.poller.state.clone()) } else { shell.and_then(|s| gs::remote_state(&s.vars)) };
+        drop(own);
         let show_timeout = gp.is_some_and(|g| gs::show_timeout(local, g.poller.enabled, g.poller.has_fetched, g.poller.timed_out));
         git_content_of(state.as_ref(), gp.and_then(|g| g.status), enabled, show_timeout)
     }
@@ -647,7 +651,7 @@ impl App {
 
     /// The pane's session is on this computer.
     fn git_local(&self, pane: PaneId) -> bool {
-        self.panes.get(&pane).is_none_or(|p| is_this_machine(p.own().shell.host.as_deref(), p.own().shell.machine_id.as_deref()))
+        self.own_shell(pane, |s| is_this_machine(s.host.as_deref(), s.machine_id.as_deref())).is_none_or(|local| local)
     }
 
     /// What the component shows the state of: the poller's here, the variables' remotely.
@@ -976,7 +980,7 @@ impl App {
         if !self.enter_pane_window(pane) {
             return;
         }
-        let dark = self.panes.get(&pane).is_some_and(|p| p.screen.is_dark());
+        let dark = self.panes.get(&pane).is_some_and(|p| p.screen().is_dark());
         let Some(g) = self.gpu.as_ref() else { return };
         let origin = g.window.inner_position().unwrap_or_default();
         let place = LogAt { x: origin.x as f64 + at.x as f64, y: origin.y as f64 + at.y as f64, above: at.above };

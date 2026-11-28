@@ -26,7 +26,7 @@ impl App {
             return;
         }
         // The user selects in the screen on show: a Filter or Zoom view while one is up.
-        let Some(text) = text.map(str::to_string).or_else(|| self.panes.get(&id).and_then(|p| p.screen.selection_text())) else { return };
+        let Some(text) = text.map(str::to_string).or_else(|| self.panes.get(&id).and_then(|p| p.screen().selection_text())) else { return };
         // An empty copy never clears the clipboard with DisallowCopyEmptyString (`PTYTextView.m:4189-4193`).
         if !crate::seltext::copy_decision(&text, self.globals.bool("DisallowCopyEmptyString")) {
             return;
@@ -34,10 +34,10 @@ impl App {
         // The styled copy reaches Paste History as the plain one does (`PTYTextView.m:4210`).
         self.remember_paste(&text);
         let Some(p) = self.panes.get(&id) else { return };
-        let screen = &p.screen;
+        let bg = p.screen().palette.bg;
         let font = self.profile_of(id).map(|pr| pr.font("Normal Font")).unwrap_or(crate::profile::FontSpec { family: "Cascadia Mono".into(), size_pt: 12.0, features: Default::default() });
         let rows = p.styled_rows();
-        let html = crate::styled_copy::cf_html(&crate::styled_copy::html(&rows, &font.family, font.size_pt, screen.palette.bg, crate::styled_copy::StyleOptions::from_globals(&self.globals)));
+        let html = crate::styled_copy::cf_html(&crate::styled_copy::html(&rows, &font.family, font.size_pt, bg, crate::styled_copy::StyleOptions::from_globals(&self.globals)));
         let rtf = crate::styled_copy::rtf(&rows, &font.family, font.size_pt, crate::styled_copy::StyleOptions::from_globals(&self.globals));
         if let Err(e) = crate::platform::clipboard::set(&text, &html, &rtf) {
             self.banners.set("clipboard", format!("Copy failed: {e}"));
@@ -49,14 +49,15 @@ impl App {
         let Some(hwnd) = self.hwnd() else { return };
         let Some(p) = self.panes.get(&id) else { return };
         // The user selects in the screen on show: a Filter or Zoom view while one is up.
-        let screen = &p.screen;
+        let screen = p.screen();
         if what == crate::print::What::Selection && screen.selection_text().is_none() {
             crate::platform::clock::beep();
             return;
         }
-        let mut rows = crate::print::rows(screen, what);
+        let mut rows = crate::print::rows(&screen, what);
         let cols = { use alacritty_terminal::grid::Dimensions; screen.term().columns() };
         let title = screen.title().unwrap_or("Termurion").to_string();
+        drop(screen);
         let font = self.profile_of(id).map(|pr| pr.font("Normal Font")).unwrap_or(crate::profile::FontSpec { family: "Cascadia Mono".into(), size_pt: 12.0, features: Default::default() });
         // "Black and white" is a box on the print dialog's own page (the print accessory).
         let stored = self.globals.bool("Print In Black And White");
@@ -104,15 +105,16 @@ impl App {
 
     pub(super) fn selection_pos(&self, id: PaneId) -> Option<(Pos, Pos)> {
         let p = self.panes.get(&id)?;
-        let term = p.screen.term();
+        let screen = p.screen();
+        let term = screen.term();
         let r = term.selection.as_ref()?.to_range(term)?;
-        Some((to_pos(&p.screen, r.start), to_pos(&p.screen, r.end)))
+        Some((to_pos(&screen, r.start), to_pos(&screen, r.end)))
     }
 
     fn set_simple_selection(&mut self, id: PaneId, a: Pos, b: Pos) {
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let mut sel = Selection::new(SelectionType::Simple, to_point(&p.screen, a), Side::Left);
-        sel.update(to_point(&p.screen, b), Side::Right);
+        let mut sel = Selection::new(SelectionType::Simple, to_point(&*p.screen(), a), Side::Left);
+        sel.update(to_point(&*p.screen(), b), Side::Right);
         p.set_selection(Some(sel), crate::seltext::Mode::Character);
     }
 
@@ -168,14 +170,15 @@ impl App {
         const WHOLE: &str = "Replace Selection needs whole lines, from the start of the first.";
         let (a, b) = self.selection_pos(id).ok_or("Select whole lines first.")?;
         let p = self.panes.get(&id).ok_or("Select whole lines first.")?;
-        if p.live.is_some() {
+        if p.state().live.is_some() {
             return Err("Replace Selection does not work in a Filter or Zoom view.");
         }
-        if p.screen.term().mode().contains(TermMode::ALT_SCREEN) {
+        if p.screen().term().mode().contains(TermMode::ALT_SCREEN) {
             return Err("Replace Selection does not work while a full-screen app runs.");
         }
-        let (pa, pb) = (to_point(&p.screen, a), to_point(&p.screen, b));
-        let grid = p.screen.term().grid();
+        let screen = p.screen();
+        let (pa, pb) = (to_point(&screen, a), to_point(&screen, b));
+        let grid = screen.term().grid();
         let cols = grid.columns();
         let row = &grid[pb.line];
         let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
@@ -183,9 +186,9 @@ impl App {
         if wraps || !seltools::whole_lines(a, b, last_end) {
             return Err(WHOLE);
         }
-        let text = p.screen.term().bounds_to_string(pa, Point::new(pb.line, Column(cols - 1)));
+        let text = screen.term().bounds_to_string(pa, Point::new(pb.line, Column(cols - 1)));
         // A visual (bidi) selection that skips cells inside its lines is not whole lines.
-        if !p.screen.visual_selection_is_whole_lines(pa, pb) {
+        if !screen.visual_selection_is_whole_lines(pa, pb) {
             return Err(WHOLE);
         }
         Ok((pa, pb, text))
@@ -224,8 +227,8 @@ impl App {
             Err(e) => self.banners.set("action", e),
             Ok(new) => {
                 let lines: Vec<String> = new.lines().map(str::to_string).collect();
-                let rows = p.screen.text_rows(&lines);
-                p.screen.splice_rows(pa.line.0, pb.line.0, rows);
+                let rows = p.screen().text_rows(&lines);
+                p.screen().splice_rows(pa.line.0, pb.line.0, rows);
             }
         }
     }
@@ -234,13 +237,14 @@ impl App {
     fn clear_to_start_of_selection(&mut self, id: PaneId) {
         let Some((a, _)) = self.selection_pos(id) else { return };
         let Some(p) = self.panes.get_mut(&id) else { return };
-        if p.live.is_some() || p.screen.term().mode().contains(TermMode::ALT_SCREEN) {
+        let in_view = p.state().live.is_some();
+        if in_view || p.screen().term().mode().contains(TermMode::ALT_SCREEN) {
             return self.banners.set("action", "Clear to Start of Selection works on the pane's own screen, not a view or a full-screen app.");
         }
-        let first = to_point(&p.screen, a).line.0;
-        let top = -(p.screen.term().grid().history_size() as i32);
+        let first = to_point(&*p.screen(), a).line.0;
+        let top = -(p.screen().term().grid().history_size() as i32);
         if first > top {
-            p.screen.splice_rows(top, first - 1, Vec::new());
+            p.screen().splice_rows(top, first - 1, Vec::new());
         }
     }
 
@@ -249,7 +253,8 @@ impl App {
         let n = count.trim().parse::<usize>().unwrap_or(1);
         let Some(sel) = self.selection_pos(id) else { return };
         let Some(p) = self.panes.get(&id) else { return };
-        let grid = p.screen.term().grid();
+        let screen = p.screen();
+        let grid = screen.term().grid();
         let last_row = grid.history_size() + grid.screen_lines() - 1;
         let (which, left) = match action {
             45 => (End::End, true),
@@ -258,6 +263,7 @@ impl App {
             _ => (End::Start, false),
         };
         let (a, b) = seltools::move_endpoint(sel, which, left, n, grid.columns(), last_row);
+        drop(screen);
         self.set_simple_selection(id, a, b);
         self.copy_on_selection(id);
     }

@@ -279,7 +279,7 @@ impl App {
                 .panes
                 .iter_mut()
                 .filter_map(|(id, p)| {
-                    let s = p.own_mut();
+                    let mut s = p.own_mut();
                     let (name, size) = s.inline_waiting()?;
                     Some((*id, s.inline_serial()?, name, size))
                 })

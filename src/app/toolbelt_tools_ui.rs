@@ -323,7 +323,7 @@ impl App {
             return Shown::BrowserMarks(browser_mark_rows(self.browser_marks_cache(dev_null)));
         }
         let Some(p) = self.focused_id().and_then(|id| self.panes.get_mut(&id)) else { return Shown::Marks(Vec::new()) };
-        let named: Vec<(i32, crate::marks::Mark)> = p.screen.marks_in_order().into_iter().filter(|(_, m)| m.name.is_some()).collect();
+        let named: Vec<(i32, crate::marks::Mark)> = p.screen().marks_in_order().into_iter().filter(|(_, m)| m.name.is_some()).collect();
         Shown::Marks(tt::mark_rows(&named))
     }
 
@@ -341,7 +341,7 @@ impl App {
                     let dev_null = self.panes.get(&id).and_then(|p| p.browser_io()).is_some_and(|io| io.dev_null);
                     (dev_null, self.browser_marks.get(&dev_null).map_or(0, |c| c.generation)).hash(&mut h);
                 } else if let Some(p) = pane.and_then(|id| self.panes.get(&id)) {
-                    p.screen.live_named_marks().hash(&mut h);
+                    p.screen().live_named_marks().hash(&mut h);
                 }
             }
             ToolId::Snippets => self.snippets_filter().hash(&mut h),
@@ -781,7 +781,7 @@ impl App {
             }
             let Shown::Marks(marks) = &*shown else { return };
             let (Some(&(mark, _)), Some(pane)) = (marks.get(row), self.focused_id()) else { return };
-            let line = self.panes.get_mut(&pane).and_then(|p| p.screen.marks_in_order().into_iter().find(|(_, m)| m.id == mark).map(|(l, _)| l));
+            let line = self.panes.get_mut(&pane).and_then(|p| p.screen().marks_in_order().into_iter().find(|(_, m)| m.id == mark).map(|(l, _)| l));
             if let Some(line) = line {
                 self.show_line(pane, line, false);
                 self.mark_pos.insert(pane, mark);
@@ -795,7 +795,7 @@ impl App {
         let shown = self.tool_shown(tool);
         let Shown::Commands(rows) = &*shown else { return };
         let (Some(r), Some(pane)) = (rows.get(row), self.focused_id()) else { return };
-        let line = self.panes.get_mut(&pane).and_then(|p| p.screen.marks_in_order().into_iter().find(|(_, m)| m.command.trim() == r.command && m.start.map(unix) == Some(r.time)).map(|(l, _)| l));
+        let line = self.panes.get_mut(&pane).and_then(|p| p.screen().marks_in_order().into_iter().find(|(_, m)| m.command.trim() == r.command && m.start.map(unix) == Some(r.time)).map(|(l, _)| l));
         if let Some(line) = line {
             self.show_line(pane, line, false);
         }
@@ -1364,7 +1364,7 @@ impl App {
                 let ids: Vec<u32> = rows.iter().filter_map(|&r| marks.get(r).map(|(id, _)| *id)).collect();
                 let Some(p) = self.focused_id().and_then(|id| self.panes.get_mut(&id)) else { return };
                 for id in ids {
-                    p.screen.remove_mark(id);
+                    p.screen().remove_mark(id);
                 }
             }
             _ => return,
@@ -1424,7 +1424,7 @@ impl App {
                 }
                 let Shown::Marks(marks) = &*shown else { return };
                 let Some((mark, _)) = marks.get(row).cloned() else { return };
-                let name = self.panes.get(&pane).and_then(|p| p.screen.marks.records.get(&mark)).and_then(|m| m.name.clone()).unwrap_or_default();
+                let name = self.panes.get(&pane).and_then(|p| p.screen().marks.records.get(&mark).and_then(|m| m.name.clone())).unwrap_or_default();
                 self.open_rename_mark_prompt(pane, mark, &name, event_loop);
             }
             _ => {}

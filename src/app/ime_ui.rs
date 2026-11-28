@@ -171,14 +171,14 @@ impl App {
     pub(super) fn ime_drawn(&self, pane: PaneId) -> Option<ime::Drawn> {
         let p = self.panes.get(&pane)?;
         let pre = self.ime.of(pane).filter(|p| !p.text.is_empty())?;
-        let start = scene::ime_cell(&p.screen);
-        let cols = p.screen.term().columns();
+        let start = scene::ime_cell(&*p.screen());
+        let cols = p.screen().term().columns();
         let (pieces, caret) = ime::layout(pre, start, cols);
         let dark = self.dark();
         let color = self.store.get(&p.profile).map_or(crate::palette::rgb(255, 255, 0), |pr| pr.color_for("IME Cursor Color", dark));
         // The caret color goes through Cursor Boost's mute like any processed background.
         let boost = self.store.get(&p.profile).map_or(0.0, |pr| pr.float_for("Cursor Boost", dark).clamp(0.0, 0.8) as f32);
-        Some(ime::Drawn { pieces, caret, caret_color: crate::cursor_look::mute(color, p.screen.palette.bg, boost) })
+        Some(ime::Drawn { pieces, caret, caret_color: crate::cursor_look::mute(color, p.screen().palette.bg, boost) })
     }
 
     /// Puts the IME's candidate window at the caret (at the cursor cell when nothing is
@@ -193,15 +193,18 @@ impl App {
         let (cell, scale) = (self.pane_cell(id), self.scale());
         let inner = self.text_rect(id, rect);
         let geometry = crate::cursor_look::Geometry::from_globals(&self.globals, scale, self.pane_base_cell(id));
-        let r = match self.ime_drawn(id) {
-            Some(d) => ime::caret_rect((d.caret.0, p.screen.visual_col(d.caret.0, d.caret.1)), (inner.x, inner.y), cell, geometry.base_cell.1, p.screen.term().columns(), scale),
+        let drawn = self.ime_drawn(id);
+        let screen = p.screen();
+        let r = match drawn {
+            Some(d) => ime::caret_rect((d.caret.0, screen.visual_col(d.caret.0, d.caret.1)), (inner.x, inner.y), cell, geometry.base_cell.1, screen.term().columns(), scale),
             None => {
-                let (row, col) = scene::ime_cell(&p.screen);
-                let col = p.screen.visual_col(row, col);
-                let wide = scene::cursor_cell(&p.screen).is_some_and(|(_, _, w)| w);
+                let (row, col) = scene::ime_cell(&screen);
+                let col = screen.visual_col(row, col);
+                let wide = scene::cursor_cell(&screen).is_some_and(|(_, _, w)| w);
                 crate::cursor_look::box_rect(&geometry, (inner.x, inner.y), cell, row, col, wide)
             }
         };
+        drop(screen);
         let area = [r.x as i32, r.y as i32, r.w.max(1.0) as i32, r.h.max(1.0) as i32];
         if self.ime.area == Some(area) {
             return;

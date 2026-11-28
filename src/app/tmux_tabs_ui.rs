@@ -161,7 +161,10 @@ impl App {
                 Action::Output(pane, data) => {
                     let Some(id) = self.tmux.get(&gw).and_then(|t| t.panes.get(&pane)).map(|(id, _)| *id) else { continue };
                     let Some(p) = self.panes.get_mut(&id) else { continue };
-                    let (title, vars) = (p.own().title().map(str::to_string), p.own().shell.vars.clone());
+                    let (title, vars) = {
+                        let own = p.own();
+                        (own.title().map(str::to_string), own.shell.vars.clone())
+                    };
                     let osc4 = self.tmux.get(&gw).is_some_and(|t| t.ctl.answers_osc4());
                     let Some(p) = self.panes.get_mut(&id) else { continue };
                     let ssh = p.tmux_output(&data, osc4);
@@ -172,8 +175,10 @@ impl App {
                         self.ssh_jobs_changed(&[id]);
                     }
                     let Some(p) = self.panes.get_mut(&id) else { continue };
-                    let title_changed = p.own().title().map(str::to_string) != title;
-                    let now_vars = (p.own().shell.vars != vars).then(|| p.own().shell.vars.iter().map(|(k, v)| (format!("user.{k}"), v.clone())).collect());
+                    let (title_changed, now_vars) = {
+                        let own = p.own();
+                        (own.title().map(str::to_string) != title, (own.shell.vars != vars).then(|| own.shell.vars.iter().map(|(k, v)| (format!("user.{k}"), v.clone())).collect()))
+                    };
                     let Some(t) = self.tmux.get_mut(&gw) else { continue };
                     // OSC 0, 1, or 2: the title and job are asked for again (before tmux 3.2).
                     if title_changed {
@@ -755,10 +760,10 @@ impl App {
         pane.set_bidi_rules(crate::bidi::Rules::from_globals(&self.globals));
         pane.set_copy_options(crate::seltext::Options::from_globals(&self.globals));
         let (list, prefs) = triggers_ui::triggers_of(&profile);
-        pane.screen.set_triggers(list, prefs);
-        pane.screen.set_scrollback_with_status_bar(profile.bool("Scrollback With Status Bar"));
-        pane.screen.set_alternate_scroll_allowed(profile.bool("Allow Alternate Mouse Scroll"));
-        pane.screen.allow_title = profile.bool("Allow Title Setting");
+        pane.screen().set_triggers(list, prefs);
+        pane.screen().set_scrollback_with_status_bar(profile.bool("Scrollback With Status Bar"));
+        pane.screen().set_alternate_scroll_allowed(profile.bool("Allow Alternate Mouse Scroll"));
+        pane.screen().allow_title = profile.bool("Allow Title Setting");
         pane.profile = profile.guid();
         pane.dvr = crate::dvr::Dvr::new(crate::pane::capacity_for(self.globals.int("IRMemory")));
         // TERM is tmux's default-terminal, else "screen" (iTerm2's termType for tmux panes).

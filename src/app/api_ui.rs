@@ -864,7 +864,7 @@ impl App {
         let mut watched = self.api_session_subs.watching(pb::NotificationType::NotifyOnPrompt);
         watched.extend(self.api_session_subs.watching(pb::NotificationType::NotifyOnCustomEscapeSequence));
         for (id, p) in self.panes.iter_mut() {
-            let s = p.own_mut();
+            let mut s = p.own_mut();
             s.api_watch = watched.contains(id);
             if !s.api_watch {
                 s.api_events.clear();
@@ -884,7 +884,15 @@ impl App {
         }
         // A restarted session's new screen is watched from here on.
         self.api_sync_watch();
-        let panes: Vec<crate::layout::PaneId> = self.panes.iter().filter(|(_, p)| p.own().api_watch && !p.own().api_events.is_empty()).map(|(id, _)| *id).collect();
+        let panes: Vec<crate::layout::PaneId> = self
+            .panes
+            .iter()
+            .filter(|(_, p)| {
+                let own = p.own();
+                own.api_watch && !own.api_events.is_empty()
+            })
+            .map(|(id, _)| *id)
+            .collect();
         for pane in panes {
             let Some(p) = self.panes.get_mut(&pane) else { continue };
             let events = std::mem::take(&mut p.own_mut().api_events);
@@ -1099,7 +1107,8 @@ impl App {
             id: p.to_string(),
             frame: rects.get(&p).map(|r| (r.x.round() as i32, r.y.round() as i32, r.w.round() as i32, r.h.round() as i32)),
             grid: self.panes.get(&p).map(|pane| {
-                let g = pane.own().term().grid();
+                let own = pane.own();
+                let g = own.term().grid();
                 (g.columns() as i32, g.screen_lines() as i32)
             }),
             title: if titles { self.session_title(p) } else { String::new() },

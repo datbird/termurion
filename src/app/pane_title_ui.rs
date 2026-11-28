@@ -182,7 +182,7 @@ impl App {
                 dim_only_text: dim.only_text,
                 dim_inactive,
                 window_focused: self.focused,
-                session_bg: p.screen.palette.bg,
+                session_bg: p.screen().palette.bg,
                 tab_color: self.pane_tab_color(id),
                 distinct_tab_colors: distinct,
                 custom_bg: &custom_bg,

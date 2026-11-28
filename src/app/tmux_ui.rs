@@ -181,8 +181,7 @@ impl App {
     fn tmux_start(&mut self, pane: PaneId, dcs_id: String) {
         let newline = if self.profile_of(pane).is_some_and(|p| p.bool("Tmux Newline")) { "\n" } else { "\r" };
         let title = self.session_title(pane);
-        let Some(shell) = self.panes.get(&pane).map(|p| &p.own().shell) else { return };
-        let name = crate::tmux_windows::client_name(shell.user.as_deref(), shell.host.as_deref(), &title);
+        let Some(name) = self.own_shell(pane, |shell| crate::tmux_windows::client_name(shell.user.as_deref(), shell.host.as_deref(), &title)) else { return };
         // The last gateway's release newlines would end this one's client.
         forget_release(&mut self.tmux_release, pane);
         let Some(p) = self.panes.get_mut(&pane) else { return };
@@ -190,7 +189,8 @@ impl App {
         for line in BANNER {
             p.own_mut().print_message(line);
         }
-        let own = (p.own().term().columns() as u32, p.own().term().screen_lines() as u32);
+        let own = p.own_size();
+        let own = (own.0 as u32, own.1 as u32);
         let client = self.tmux_attach_size(pane, own);
         let mut ctl = crate::tmux_controller::Controller::new(tmux_handshake::FIRST_FREE_TAG);
         ctl.client = client;
@@ -255,7 +255,7 @@ impl App {
         if !self.tmux.get_mut(&pane).is_some_and(|t| t.take_size_stale()) {
             return;
         }
-        let Some(own) = self.panes.get(&pane).map(|p| (p.own().term().columns() as u32, p.own().term().screen_lines() as u32)) else { return };
+        let Some(own) = self.panes.get(&pane).map(|p| p.own_size()).map(|(c, r)| (c as u32, r as u32)) else { return };
         let client = self.tmux_attach_size(pane, own);
         let prefs = self.tmux_prefs(pane, client.1);
         if let Some(t) = self.tmux.get_mut(&pane) {
@@ -453,7 +453,7 @@ impl App {
     pub(super) fn tmux_titles(&self, pane: PaneId) -> Option<String> {
         let prefix = self.globals.string("TmuxTitlePrefix");
         if let Some(t) = self.tmux.get(&pane) {
-            let base = self.panes.get(&pane).and_then(|p| p.own().title()).map(str::to_string).unwrap_or_else(|| self.session_title(pane));
+            let base = self.panes.get(&pane).and_then(|p| p.own().title().map(str::to_string)).unwrap_or_else(|| self.session_title(pane));
             return Some(crate::tmux_windows::gateway_title(&prefix, &base, &t.client));
         }
         self.panes.get(&pane).and_then(|p| p.tmux_io())?;

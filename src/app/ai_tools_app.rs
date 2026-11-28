@@ -53,8 +53,8 @@ impl App {
             ..Default::default()
         };
         let Some(p) = self.panes.get(&pane) else { return f };
-        let s = p.own();
         let vars = self.variables_with(pane, false);
+        let s = p.own();
         let var = |k: &str| vars.session.get(k).cloned();
         f.at_prompt = s.at_prompt() == Some(true);
         // Termurion's typed command already ends at the cursor (Decision).
@@ -119,8 +119,8 @@ impl App {
     /// answer (the `shell` variable, `ai_terminal::detected_shell`), classified.
     pub(super) fn ai_shell_of(&self, pane: PaneId) -> (ShellKind, bool, Option<String>) {
         let vars = self.variables_with(pane, false);
-        let shell = self.panes.get(&pane).map(|p| &p.own().shell);
-        let local = super::statusbar_content::is_this_machine(shell.and_then(|s| s.host.as_deref()), shell.and_then(|s| s.machine_id.as_deref()));
+        let (host, machine) = self.own_shell(pane, |s| (s.host.clone(), s.machine_id.clone())).unwrap_or_default();
+        let local = super::statusbar_content::is_this_machine(host.as_deref(), machine.as_deref());
         (ai_shell::shell_kind(vars.session.get("shell").map(String::as_str), local), local, vars.session.get("path").cloned())
     }
 

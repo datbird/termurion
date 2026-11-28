@@ -12,12 +12,12 @@ pub(super) const STATUS_BAR: &str = "status-change";
 
 /// Every pane has an entry in `last` and it equals the pane's status now, and `last` holds no
 /// pane that is gone.
-fn statuses_unchanged<'a>(last: &HashMap<PaneId, Option<String>>, mut now: impl ExactSizeIterator<Item = (&'a PaneId, &'a Option<String>)>) -> bool {
-    last.len() == now.len() && now.all(|(id, status)| last.get(id).is_some_and(|before| before == status))
+fn statuses_unchanged<'a, S: std::borrow::Borrow<Option<String>>>(last: &HashMap<PaneId, Option<String>>, mut now: impl ExactSizeIterator<Item = (&'a PaneId, S)>) -> bool {
+    last.len() == now.len() && now.all(|(id, status)| last.get(id).is_some_and(|before| before == status.borrow()))
 }
 
 /// `tick_status_change` has nothing to do: no watch waits and no status moved.
-fn status_idle<'a>(watches: usize, last: &HashMap<PaneId, Option<String>>, now: impl ExactSizeIterator<Item = (&'a PaneId, &'a Option<String>)>) -> bool {
+fn status_idle<'a, S: std::borrow::Borrow<Option<String>>>(watches: usize, last: &HashMap<PaneId, Option<String>>, now: impl ExactSizeIterator<Item = (&'a PaneId, S)>) -> bool {
     watches == 0 && statuses_unchanged(last, now)
 }
 
@@ -179,7 +179,7 @@ impl App {
     /// Nothing for `tick_status_change` to do: no watch waits and every pane's status is what
     /// it was last pass, so no change could be found and no list needs rebuilding.
     pub(super) fn status_change_idle(&self) -> bool {
-        status_idle(self.status_watches.len(), &self.last_status, self.panes.iter().map(|(id, p)| (id, &p.own().tab_status.status)))
+        status_idle(self.status_watches.len(), &self.last_status, self.panes.iter().map(|(id, p)| (id, p.own().tab_status.status.clone())))
     }
 
     /// The status bar's answer. False for other bars.

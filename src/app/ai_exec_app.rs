@@ -85,6 +85,7 @@ impl App {
         let uuid = uuid::Uuid::new_v4().to_string().to_uppercase();
         let plan = ai_exec::plan(command, kind, ever_used, s.at_prompt() == Some(true), &uuid);
         let running = Running { chat: chat.to_string(), request_id: request_id.to_string(), command: command.to_string(), path: plan.path, start_line: s.abs_cursor_line(), prompts_before: s.prompts_seen() };
+        drop(s);
         replace_running(&mut self.ai_execs, &mut self.ai_exec_canceled, pane, running);
         self.user_write(pane, &plan.bytes, Write::Agent);
         // The line was submitted: nothing the AI typed earlier is staged any more.
@@ -106,7 +107,9 @@ impl App {
         let mut out: Vec<Finished> = self.ai_exec_canceled.drain(..).map(|(c, r)| (c, r, ai_exec::canceled_outcome())).collect();
         for pane in self.ai_execs.keys().copied().collect::<Vec<_>>() {
             let Some(running) = self.ai_execs.get(&pane) else { continue };
-            let done = capture(self.panes.get(&pane).map(|p| p.own()), running);
+            let own = self.panes.get(&pane).map(|p| p.own());
+            let done = capture(own.as_deref(), running);
+            drop(own);
             if let Some(outcome) = done
                 && let Some(r) = self.ai_execs.remove(&pane) {
                     out.push((r.chat, r.request_id, outcome));

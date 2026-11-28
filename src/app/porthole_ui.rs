@@ -107,7 +107,7 @@ impl App {
         let (cell, face) = (self.pane_cell(pane), self.pane_face(pane));
         let gpu = self.gpu.as_mut()?;
         let p = self.panes.get_mut(&pane)?;
-        let screen = p.own_mut();
+        let mut screen = p.own_mut();
         let width = text_width(screen.term().columns(), cell.0);
         let palette = screen.palette.clone();
         let dark = screen.is_dark();
@@ -119,6 +119,7 @@ impl App {
         if let Some(ph) = id.and_then(|i| screen.portholes.get_mut(&i)) {
             ph.sized = true;
         }
+        drop(screen);
         self.redraw();
         id
     }
@@ -131,14 +132,17 @@ impl App {
         let Some(id) = self.focused_id() else { return beep() };
         let Some(p) = self.panes.get_mut(&id) else { return beep() };
         // A Filter or Zoom view is a copy: nothing there to replace.
-        if p.live.is_some() {
+        if p.state().live.is_some() {
             return beep();
         }
-        let term = p.screen.term();
-        let Some(r) = term.selection.as_ref().and_then(|s| s.to_range(term)) else { return beep() };
-        let (first, last) = crate::porthole::selection_rows((r.start.line.0, r.start.column.0), (r.end.line.0, r.end.column.0));
-        let g = term.grid();
-        let overlaps = (first..=last).any(|l| g[Line(l)].porthole() != 0);
+        let (first, last, overlaps) = {
+            let screen = p.screen();
+            let term = screen.term();
+            let Some(r) = term.selection.as_ref().and_then(|s| s.to_range(term)) else { return beep() };
+            let (first, last) = crate::porthole::selection_rows((r.start.line.0, r.start.column.0), (r.end.line.0, r.end.column.0));
+            let g = term.grid();
+            (first, last, (first..=last).any(|l| g[Line(l)].porthole() != 0))
+        };
         if !crate::porthole::selection_can_render(1, dragging, overlaps) {
             return beep();
         }
@@ -169,11 +173,11 @@ impl App {
         let mut themes: HashMap<(String, String), render::Theme> = HashMap::new();
         for &(pane, _) in &panes {
             let Some(p) = self.panes.get(&pane) else { continue };
-            let s = &p.screen;
+            let s = p.screen();
             let (cell, face) = (self.pane_cell(pane), self.pane_faces.face(pane).unwrap_or(crate::render::DEFAULT_FACE));
             for (pid, ph) in &s.portholes {
                 keep.insert((pane, *pid));
-                let key = self.porthole_key(pane, s, ph);
+                let key = self.porthole_key(pane, &s, ph);
                 let old = self.porthole_views.get(&(pane, *pid));
                 if old.is_some_and(|v| v.key == key) {
                     continue;
@@ -205,7 +209,8 @@ impl App {
         }
         self.porthole_marks(&panes);
         for (pane, pid, rows) in resize {
-            if let Some(s) = self.panes.get_mut(&pane).map(|p| &mut p.screen) {
+            if let Some(p) = self.panes.get_mut(&pane) {
+                let mut s = p.screen();
                 // Refused while the alternate screen is up: try again after.
                 if s.set_porthole_rows(pid, rows)
                     && let Some(ph) = s.portholes.get_mut(&pid) {
@@ -213,7 +218,7 @@ impl App {
                     }
             }
         }
-        self.porthole_views.retain(|k, _| keep.contains(k) || self.panes.get(&k.0).is_some_and(|p| p.screen.portholes.contains_key(&k.1)));
+        self.porthole_views.retain(|k, _| keep.contains(k) || self.panes.get(&k.0).is_some_and(|p| p.screen().portholes.contains_key(&k.1)));
     }
 
     /// This frame's marks, for the lines in view only: the selection in its porthole, and
@@ -253,7 +258,11 @@ impl App {
                     view.marks.extend(span_rects(&view.layout, a, b, &measure).into_iter().map(|m| (m, crate::palette::rgb(255, 255, 0), 0.8)));
                 }
             }
-            if let Some((_, a, b)) = p.screen.porthole_selection.filter(|s| s.0 == pid) {
+            let (selection, selected) = {
+                let screen = p.screen();
+                (screen.porthole_selection.filter(|s| s.0 == pid), screen.palette.selection)
+            };
+            if let Some((_, a, b)) = selection {
                 // Only the selected lines in view.
                 let (a, b) = if a <= b { (a, b) } else { (b, a) };
                 let (from, to) = (a.line.max(range.start), b.line.min(range.end - 1));
@@ -261,7 +270,7 @@ impl App {
                     let a = if from == a.line { a } else { Pos { line: from, col: 0 } };
                     let b = if to == b.line { b } else { Pos { line: to, col: view.layout.line_text(to).chars().count() } };
                     let rects = span_rects(&view.layout, a, b, &measure);
-                    view.marks.extend(rects.into_iter().map(|m| (m, p.screen.palette.selection, 1.0)));
+                    view.marks.extend(rects.into_iter().map(|m| (m, selected, 1.0)));
                 }
             }
         }
@@ -287,7 +296,7 @@ impl App {
         let Some(&(pane, pid, c, frame)) = self.porthole_hits.iter().find(|h| h.3.contains(x, y)) else { return false };
         if c.close.contains(x, y) {
             if let Some(p) = self.panes.get_mut(&pane) {
-                p.screen.close_porthole(pid);
+                p.screen().close_porthole(pid);
             }
             self.porthole_views.remove(&(pane, pid));
             self.redraw();
@@ -298,7 +307,7 @@ impl App {
             return true;
         }
         if c.wide.contains(x, y) {
-            if let Some(ph) = self.panes.get_mut(&pane).and_then(|p| p.screen.portholes.get_mut(&pid)) {
+            if let Some(p) = self.panes.get_mut(&pane) && let Some(ph) = p.screen().portholes.get_mut(&pid) {
                 ph.wide = !ph.wide;
                 ph.sized = false;
             }
@@ -312,7 +321,7 @@ impl App {
         let Some(pos) = self.porthole_pos(pane, pid, frame, x, y) else { return true };
         self.clear_porthole_selections();
         if let Some(p) = self.panes.get_mut(&pane) {
-            p.screen.select_in_porthole(pid, pos, pos);
+            p.screen().select_in_porthole(pid, pos, pos);
         }
         self.porthole_link = self.porthole_views.get(&(pane, pid)).and_then(|v| v.layout.link_at(pos)).map(|l| (pane, pid, l.to_string()));
         self.drag = Drag::Porthole { pane, id: pid, frame };
@@ -322,9 +331,10 @@ impl App {
 
     pub(super) fn porthole_drag(&mut self, pane: PaneId, pid: u32, frame: Rect, x: f32, y: f32) {
         let Some(pos) = self.porthole_pos(pane, pid, frame, x, y) else { return };
-        if let Some(sel) = self.panes.get_mut(&pane).and_then(|p| p.screen.porthole_selection.as_mut()).filter(|s| s.0 == pid) {
-            sel.2 = pos;
-        }
+        if let Some(p) = self.panes.get_mut(&pane)
+            && let Some(sel) = p.screen().porthole_selection.as_mut().filter(|s| s.0 == pid) {
+                sel.2 = pos;
+            }
         self.redraw();
     }
 
@@ -332,13 +342,13 @@ impl App {
     pub(super) fn porthole_release(&mut self, pane: PaneId, pid: u32) {
         let link = self.porthole_link.take();
         let Some(p) = self.panes.get_mut(&pane) else { return };
-        let empty = p.screen.porthole_selection.is_none_or(|(_, a, b)| a == b);
+        let empty = p.screen().porthole_selection.is_none_or(|(_, a, b)| a == b);
         if !empty {
             return self.redraw();
         }
-        p.screen.clear_porthole_selection();
+        p.screen().clear_porthole_selection();
         if let Some((_, _, l)) = link.filter(|(lp, lid, _)| *lp == pane && *lid == pid) {
-            let base = p.screen.portholes.get(&pid).and_then(|ph| ph.base_dir.clone());
+            let base = p.screen().portholes.get(&pid).and_then(|ph| ph.base_dir.clone());
             self.open_porthole_link(pane, &l, base.as_deref());
         }
         self.redraw();
@@ -346,14 +356,14 @@ impl App {
 
     /// A porthole laid out again: its selection's positions no longer mean the same text.
     fn drop_porthole_selection(&mut self, pane: PaneId, pid: u32) {
-        if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.screen.porthole_selection.is_some_and(|s| s.0 == pid)) {
-            p.screen.clear_porthole_selection();
+        if let Some(p) = self.panes.get_mut(&pane).filter(|p| p.screen().porthole_selection.is_some_and(|s| s.0 == pid)) {
+            p.screen().clear_porthole_selection();
         }
     }
 
     pub(super) fn clear_porthole_selections(&mut self) {
         for p in self.panes.values_mut() {
-            p.screen.clear_porthole_selection();
+            p.screen().clear_porthole_selection();
         }
     }
 
@@ -361,7 +371,7 @@ impl App {
     pub(super) fn porthole_wheel(&mut self, dx: f32, dy: f32) -> bool {
         let (x, y) = self.cursor;
         let Some(&(pane, pid, _, frame)) = self.porthole_hits.iter().find(|h| h.3.contains(x, y)) else { return false };
-        let wide = self.panes.get(&pane).and_then(|p| p.screen.portholes.get(&pid)).is_some_and(|ph| ph.wide);
+        let wide = self.panes.get(&pane).is_some_and(|p| p.screen().portholes.get(&pid).is_some_and(|ph| ph.wide));
         let amount = if dx != 0.0 { dx } else if self.mods.shift { dy } else { 0.0 };
         if !wide || amount == 0.0 {
             return false;
@@ -379,11 +389,11 @@ impl App {
     /// False when the pane has none.
     pub(super) fn copy_porthole_selection(&mut self, id: PaneId, how: CopyAs) -> bool {
         let Some(p) = self.panes.get(&id) else { return false };
-        let Some((pid, a, b)) = p.screen.porthole_copy_selection() else { return false };
+        let Some((pid, a, b)) = p.screen().porthole_copy_selection() else { return false };
         let Some(view) = self.porthole_views.get(&(id, pid)) else { return false };
         let text = view.layout.text(a, b);
         let rows = view.layout.rows_between(a, b);
-        let bg = p.screen.palette.bg;
+        let bg = p.screen().palette.bg;
         let result = match how {
             CopyAs::Plain => self.clipboard.as_mut().map(|cb| cb.set_text(text).map_err(|e| e.to_string())),
             CopyAs::ControlSequences => self.clipboard.as_mut().map(|cb| cb.set_text(crate::porthole::sgr(&rows)).map_err(|e| e.to_string())),
@@ -409,8 +419,7 @@ impl App {
 
     /// The language button: the candidates first, then every other language.
     fn show_language_list(&mut self, pane: PaneId, pid: u32) {
-        let Some(ph) = self.panes.get(&pane).and_then(|p| p.screen.portholes.get(&pid)) else { return };
-        let mut first = ph.detected.candidates.clone();
+        let Some(mut first) = self.panes.get(&pane).and_then(|p| p.screen().portholes.get(&pid).map(|ph| ph.detected.candidates.clone())) else { return };
         first.sort_by_key(|l| l.name().to_lowercase());
         let rest: Vec<Language> = crate::porthole::detect::languages().into_iter().filter(|l| !first.contains(l)).collect();
         let mut items: Vec<Option<String>> = first.iter().map(|l| Some(l.name())).collect();
@@ -428,10 +437,11 @@ impl App {
     pub(super) fn porthole_language_picked(&mut self, id: &str) -> bool {
         let Some(i) = id.strip_prefix("porthole-lang:").and_then(|i| i.parse::<usize>().ok()) else { return false };
         let Some((pane, pid, list)) = self.porthole_languages.take() else { return true };
-        if let (Some(lang), Some(ph)) = (list.get(i), self.panes.get_mut(&pane).and_then(|p| p.screen.portholes.get_mut(&pid))) {
-            ph.detected.language = Some(lang.clone());
-            ph.sized = false;
-        }
+        if let (Some(lang), Some(p)) = (list.get(i), self.panes.get_mut(&pane))
+            && let Some(ph) = p.screen().portholes.get_mut(&pid) {
+                ph.detected.language = Some(lang.clone());
+                ph.sized = false;
+            }
         self.drop_porthole_selection(pane, pid);
         self.redraw();
         true
@@ -521,7 +531,7 @@ impl App {
     /// The portholes on a pane's rows in view: id, frame, and the pane's text area.
     fn porthole_frames(&self, id: PaneId, rect: Rect, cell: (f32, f32)) -> Vec<(u32, Rect, Rect)> {
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
-        let s = &p.screen;
+        let s = p.screen();
         if s.term().mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) || s.portholes.is_empty() {
             return Vec::new();
         }
@@ -557,9 +567,10 @@ impl App {
     /// Draws the portholes on a pane's rows in view. The drawn ones, for clicks.
     pub(super) fn draw_portholes(&self, frame: &mut Frame, id: PaneId, rect: Rect, cell: (f32, f32)) -> Vec<PortholeHit> {
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
-        let s = &p.screen;
+        let frames = self.porthole_frames(id, rect, cell);
+        let s = p.screen();
         let mut hits = Vec::new();
-        for (pid, prect, inner) in self.porthole_frames(id, rect, cell) {
+        for (pid, prect, inner) in frames {
             let (Some(ph), Some(view)) = (s.portholes.get(&pid), self.porthole_views.get(&(id, pid))) else { continue };
             let content_y = prect.y + PORTHOLE_MARGIN + cell.1;
             let shown = view.layout.visible(inner.y - content_y, inner.y + inner.h - content_y);

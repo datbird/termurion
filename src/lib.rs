@@ -301,6 +301,7 @@ pub mod paste;
 pub mod paste_history;
 pub mod popup_filter;
 pub mod screen;
+pub mod screen_cell;
 #[cfg(test)]
 mod fast_parse_tests;
 pub mod screenterm;

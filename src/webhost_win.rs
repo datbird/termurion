@@ -3969,7 +3969,8 @@ mod probe {
             }
             p.step_setup();
             assert!(p.wait(15, |p| *p.setup.state() != ClientWorld::Setting), "the setup finished within 15 s: {:?}", p.log.iter().map(|l| l.chars().take(60).collect::<String>()).collect::<Vec<_>>());
-            assert_eq!(*p.setup.state(), ClientWorld::Ready, "the isolated world is unavailable: {:?}", p.setup.state());
+            let world = p.setup.state();
+            assert_eq!(*world, ClientWorld::Ready, "the isolated world is unavailable: {world:?}");
             if permissions {
                 p.view().read_permission_states();
                 assert!(p.wait(15, |p| !p.state_reads.is_empty()), "the start-up read within 15 s");

@@ -229,7 +229,8 @@ pub struct Pty {
     /// Undo Close: the reader holds off, so the program waits on ConPTY (iTerm2 pauses).
     paused: Arc<std::sync::atomic::AtomicBool>,
     process: HANDLE,
-    output: Receiver<Vec<u8>>,
+    /// The read half; None while it is split off (`split_output`).
+    output: Option<Output>,
     /// Output read and not yet taken: the reader stops at the budget.
     budget: Arc<Budget>,
     /// Whether a chunk notifies (`set_edge_notify`).
@@ -238,6 +239,36 @@ pub struct Pty {
     reader_done: Receiver<()>,
     /// Something kept alive as long as the pty (a handed-off console's slot in the live count).
     held: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// The read half of a `Pty`: the queue its reader fills, split off so another thread can parse
+/// the output.
+pub struct Output {
+    rx: Receiver<Vec<u8>>,
+    budget: Arc<Budget>,
+    edge: Arc<EdgeWake>,
+}
+
+impl Output {
+    pub fn try_read(&self) -> Read {
+        match self.rx.try_recv() {
+            Ok(chunk) => {
+                self.budget.take(chunk.len());
+                Read::Data(chunk)
+            }
+            Err(TryRecvError::Empty) => Read::Empty,
+            Err(TryRecvError::Disconnected) => Read::Closed,
+        }
+    }
+
+    pub fn rearm_notify(&self) {
+        self.edge.rearm();
+    }
+
+    /// ConPTY's reader joins nothing: an empty queue is all there is.
+    pub fn output_settled(&self) -> bool {
+        true
+    }
 }
 
 /// How long Drop waits for ConPTY to close the output pipe before it ends the child.
@@ -321,7 +352,7 @@ fn assemble(api: &Api, hpc: HPCON, input: HANDLE, output: HANDLE, process: HANDL
     let (rx, reader_done, reader) = start_reader(output, pid, notify.clone(), paused.clone(), budget.clone(), edge.clone());
     let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (writer, write_error) = start_writer(input, pending.clone(), notify.clone());
-    let pty = Pty { api: api.clone(), hpc, writer: Some(writer), write_error, pending, paused, process, output: rx, budget, edge, reader: Some(reader), reader_done, held: None };
+    let pty = Pty { api: api.clone(), hpc, writer: Some(writer), write_error, pending, paused, process, output: Some(Output { rx, budget: budget.clone(), edge: edge.clone() }), budget, edge, reader: Some(reader), reader_done, held: None };
     watch_exit(pty.process, notify)?;
     Ok(pty)
 }
@@ -692,14 +723,17 @@ impl Pty {
     }
 
     pub fn try_read(&self) -> Read {
-        match self.output.try_recv() {
-            Ok(chunk) => {
-                self.budget.take(chunk.len());
-                Read::Data(chunk)
-            }
-            Err(TryRecvError::Empty) => Read::Empty,
-            Err(TryRecvError::Disconnected) => Read::Closed,
-        }
+        self.output.as_ref().map_or(Read::Empty, Output::try_read)
+    }
+
+    /// The read half, for a thread that parses the output; `try_read` reads nothing until
+    /// `join_output` gives it back.
+    pub fn split_output(&mut self) -> Option<Output> {
+        self.output.take()
+    }
+
+    pub fn join_output(&mut self, o: Output) {
+        self.output = Some(o);
     }
 
     /// On (the session host): a chunk notifies only when the consumer was idle, that is the
@@ -765,7 +799,11 @@ impl Pty {
 
     /// Returns the next chunk of output, or None if nothing came within `wait`.
     pub fn read_timeout(&self, wait: Duration) -> Option<Vec<u8>> {
-        match self.output.recv_timeout(wait) {
+        let Some(o) = &self.output else {
+            std::thread::sleep(wait);
+            return None;
+        };
+        match o.rx.recv_timeout(wait) {
             Ok(chunk) => {
                 self.budget.take(chunk.len());
                 Some(chunk)

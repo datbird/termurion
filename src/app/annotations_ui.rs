@@ -47,8 +47,8 @@ impl App {
     /// before or after it, else the whole line.
     fn note_at_cursor(&mut self, id: PaneId, event_loop: &ActiveEventLoop) {
         let Some(p) = self.panes.get(&id) else { return };
-        let cursor = p.screen.term().grid().cursor.point;
-        let cols = p.screen.term().grid().columns();
+        let cursor = p.screen().term().grid().cursor.point;
+        let cols = p.screen().term().grid().columns();
         let mut range = None;
         for dc in [0i32, -1, 1] {
             let col = cursor.column.0 as i32 + dc;
@@ -58,7 +58,8 @@ impl App {
             let point = Point::new(cursor.line, Column(col as usize));
             if self.smart_select(id, point, false).is_some() {
                 range = self.panes.get(&id).and_then(|p| {
-                    let term = p.screen.term();
+                    let screen = p.screen();
+                    let term = screen.term();
                     term.selection.as_ref().and_then(|s| s.to_range(term)).map(|r| (r.start, r.end))
                 });
                 break;
@@ -73,8 +74,12 @@ impl App {
 
     fn annotate_selection(&mut self, id: PaneId, event_loop: &ActiveEventLoop) {
         let Some(p) = self.panes.get(&id) else { return };
-        let term = p.screen.term();
-        let Some(r) = term.selection.as_ref().and_then(|s| s.to_range(term)) else {
+        let range = {
+            let screen = p.screen();
+            let term = screen.term();
+            term.selection.as_ref().and_then(|s| s.to_range(term))
+        };
+        let Some(r) = range else {
             return self.banners.set("action", "Select the text to annotate first.");
         };
         self.add_and_open_note(id, r.start, r.end, event_loop);
@@ -82,7 +87,7 @@ impl App {
 
     fn add_and_open_note(&mut self, id: PaneId, a: Point, b: Point, event_loop: &ActiveEventLoop) {
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let note = p.screen.add_note(a.line.0, a.column.0, b.line.0, b.column.0, "", false);
+        let note = p.screen().add_note(a.line.0, a.column.0, b.line.0, b.column.0, "", false);
         if note != 0 {
             self.open_note(id, note, event_loop);
         }
@@ -91,12 +96,15 @@ impl App {
     /// Next or Previous Annotation: scrolls to it and opens it.
     fn step_note(&mut self, id: PaneId, forward: bool, event_loop: &ActiveEventLoop) {
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let rows: Vec<i32> = p.screen.notes_in_order().iter().map(|(l, _, _)| *l).collect();
-        let grid = p.screen.term().grid();
-        let from = self.note_pos.get(&id).copied().unwrap_or(if forward { -(grid.history_size() as i32) - 1 } else { grid.screen_lines() as i32 });
+        let (rows, history, lines) = {
+            let screen = p.screen();
+            let grid = screen.term().grid();
+            (screen.notes_in_order().iter().map(|(l, _, _)| *l).collect::<Vec<i32>>(), grid.history_size() as i32, grid.screen_lines() as i32)
+        };
+        let from = self.note_pos.get(&id).copied().unwrap_or(if forward { -history - 1 } else { lines });
         let Some(line) = crate::annotations::next_note(&rows, from, forward) else { return };
         show_line(p, line);
-        let note = p.screen.notes_in_order().into_iter().find(|(l, _, _)| *l == line).map(|(_, n, _)| n);
+        let note = p.screen().notes_in_order().into_iter().find(|(l, _, _)| *l == line).map(|(_, n, _)| n);
         self.note_pos.insert(id, line);
         if let Some(n) = note {
             self.open_note(id, n, event_loop);
@@ -104,7 +112,7 @@ impl App {
     }
 
     pub(super) fn open_note(&mut self, pane: PaneId, note: u32, event_loop: &ActiveEventLoop) {
-        let text = self.panes.get(&pane).and_then(|p| p.screen.notes.by_id.get(&note)).map(|n| n.text.clone()).unwrap_or_default();
+        let text = self.panes.get(&pane).and_then(|p| p.screen().notes.by_id.get(&note).map(|n| n.text.clone())).unwrap_or_default();
         self.note_win = None;
         let Some(g) = self.gpu.as_ref() else { return };
         match NoteWindow::open(event_loop, &g.shared(), "Annotation", &text, true) {
@@ -116,7 +124,7 @@ impl App {
     /// A plain click on annotated text opens its note. Returns true when it did.
     pub(super) fn click_note(&mut self, id: PaneId, point: Point, event_loop: &ActiveEventLoop) -> bool {
         let Some(note) = self.note_cells(id).into_iter().find(|(m, _, _)| {
-            let at = self.panes.get(&id).map(|p| to_pos(&p.screen, point));
+            let at = self.panes.get(&id).map(|p| to_pos(&*p.screen(), point));
             at.is_some_and(|at| m.start <= at && at <= m.end)
         }) else {
             return false;
@@ -129,12 +137,13 @@ impl App {
     pub(super) fn note_cells(&self, id: PaneId) -> Vec<(Match, u32, Option<String>)> {
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
         // Notes belong to the main screen; a full-screen app's screen covers them.
-        if p.screen.term().mode().contains(TermMode::ALT_SCREEN) {
+        if p.screen().term().mode().contains(TermMode::ALT_SCREEN) {
             return Vec::new();
         }
-        let grid = p.screen.term().primary_grid();
+        let screen = p.screen();
+        let grid = screen.term().primary_grid();
         let hist = grid.history_size() as i32;
-        p.screen
+        screen
             .notes_in_order()
             .into_iter()
             .map(|(line, nid, n)| {
@@ -164,7 +173,7 @@ impl App {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         match note {
                             Some(n) => {
-                                if let Some(entry) = p.screen.notes.by_id.get_mut(&n) {
+                                if let Some(entry) = p.screen().notes.by_id.get_mut(&n) {
                                     entry.text = text;
                                 }
                             }
@@ -202,7 +211,7 @@ impl App {
     /// Removes the annotation `note` of `pane` (confirmed or answered) and closes its window.
     fn remove_annotation(&mut self, pane: PaneId, note: Option<u32>) {
         if let (Some(p), Some(n)) = (self.panes.get_mut(&pane), note) {
-            p.screen.remove_note(n);
+            p.screen().remove_note(n);
         }
         self.note_win = None;
         self.redraw();

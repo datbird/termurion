@@ -289,7 +289,10 @@ pub(super) fn reveal(pane: &mut crate::pane::Pane, m: &Match) {
 
 /// `reveal`, the selection made in `mode`.
 pub(super) fn reveal_as(pane: &mut crate::pane::Pane, m: &Match, mode: crate::seltext::Mode) {
-    let (a, b) = (to_point(&pane.screen, m.start), to_point(&pane.screen, m.end));
+    let (a, b) = {
+        let screen = pane.screen();
+        (to_point(&screen, m.start), to_point(&screen, m.end))
+    };
     let mut sel = Selection::new(SelectionType::Simple, a, Side::Left);
     sel.update(b, Side::Right);
     pane.set_selection(Some(sel), mode);
@@ -316,23 +319,26 @@ pub(super) fn select_all_matches(screen: &mut crate::screen::Screen, matches: &[
 fn search_pane(p: &mut crate::pane::Pane, f: &mut FindState, mode: find::Mode, fresh: bool, quiet: bool) {
     // A selected command restricts the search to its rows, in the pane's own screen only (a Filter
     // or Zoom view has other rows).
-    let region = if p.live.is_none() { p.search_region() } else { None };
-    match find::find_all_in(&p.screen, &find::pattern(&f.query, mode), region) {
+    let region = if p.state().live.is_none() { p.search_region() } else { None };
+    let found = find::find_all_in(&p.screen(), &find::pattern(&f.query, mode), region);
+    match found {
         Err(e) => {
             f.error = Some(e);
             f.results = Results::default();
         }
         Ok(matches) if fresh => {
             f.error = None;
-            let from = f.results.current.and_then(|i| f.results.matches.get(i)).map_or_else(|| view_bottom(&p.screen), |m| m.start);
+            let from = f.results.current.and_then(|i| f.results.matches.get(i)).map_or_else(|| view_bottom(&p.screen()), |m| m.start);
             fresh_results(p, &mut f.results, matches, from, quiet);
         }
         Ok(matches) => {
             f.error = None;
             // The selection moves with the text, so it finds the current match again
             // after lines drop off the top of a full scrollback.
-            let term = p.screen.term();
-            let anchor = f.results.current.and(term.selection.as_ref().and_then(|s| s.to_range(term))).map(|r| to_pos(&p.screen, r.start));
+            let screen = p.screen();
+            let term = screen.term();
+            let anchor = f.results.current.and(term.selection.as_ref().and_then(|s| s.to_range(term))).map(|r| to_pos(&screen, r.start));
+            drop(screen);
             f.results.update(matches, anchor);
         }
     }
@@ -387,10 +393,11 @@ fn filter_start(p: &mut crate::pane::Pane, f: &mut FindState, mode: find::Mode, 
     let pattern = find::pattern(&f.query, mode);
     // Output after a finished run: read only the new end, and extend the view (a whole run only
     // for a new query, a command's rows, or a changed width).
-    let resumed = (!fresh && region.is_none() && p.live.is_some()).then(|| f.tail.as_ref().and_then(|t| crate::synthetic::Chunked::resume(p.own(), &pattern, t))).flatten();
+    let in_view = p.state().live.is_some();
+    let resumed = (!fresh && region.is_none() && in_view).then(|| f.tail.as_ref().and_then(|t| crate::synthetic::Chunked::resume(&p.own(), &pattern, t))).flatten();
     let started = match resumed {
         Some(run) => Ok(run),
-        None => crate::synthetic::Chunked::start_in(p.own(), &pattern, region),
+        None => crate::synthetic::Chunked::start_in(&p.own(), &pattern, region),
     };
     match started {
         Err(e) => {
@@ -412,7 +419,7 @@ fn filter_start(p: &mut crate::pane::Pane, f: &mut FindState, mode: find::Mode, 
 /// its new lines to it (which keeps its scroll position and selection), anything else replaces it.
 pub(super) fn filter_step(p: &mut crate::pane::Pane, f: &mut FindState, now: Instant) {
     let Some(run) = f.run.as_mut() else { return };
-    let Some(lines) = run.step(p.own()) else {
+    let Some(lines) = run.step(&p.own()) else {
         f.progress = Some(run.progress());
         f.next_chunk = Some(now + crate::cadence::FAST_GAP);
         return;
@@ -427,10 +434,11 @@ pub(super) fn filter_step(p: &mut crate::pane::Pane, f: &mut FindState, now: Ins
     // new lines (which keeps the scroll position and selection), anything else replaces the view.
     let base = base.min(f.shown.len());
     let old = f.shown.split_off(base);
-    let grown = (!f.run_fresh && p.live.is_some()).then(|| crate::synthetic::appended(&old, &lines)).flatten();
+    let grown = (!f.run_fresh && p.state().live.is_some()).then(|| crate::synthetic::appended(&old, &lines)).flatten();
     let cap = {
         use alacritty_terminal::grid::Dimensions;
-        let grid = p.own().term().grid();
+        let own = p.own();
+        let grid = own.term().grid();
         grid.history_size() + grid.screen_lines()
     };
     match grown {
@@ -442,14 +450,14 @@ pub(super) fn filter_step(p: &mut crate::pane::Pane, f: &mut FindState, now: Ins
                 }
                 bytes.push_str(&l.sgr);
             }
-            p.screen.feed(bytes.as_bytes());
+            p.screen().feed(bytes.as_bytes());
             f.shown.extend(lines);
             trim_shown(f, cap);
         }
         None => {
             f.shown.extend(lines);
             trim_shown(f, cap);
-            let view = crate::synthetic::view(&f.shown, p.own());
+            let view = crate::synthetic::view(&f.shown, &p.own());
             p.show_view(view);
         }
     }
@@ -466,8 +474,11 @@ fn trim_shown(f: &mut FindState, cap: usize) {
 }
 
 pub(super) fn show_line(pane: &mut crate::pane::Pane, line: i32) {
-    let grid = pane.screen.term().grid();
-    let (lines, offset, history) = (grid.screen_lines() as i32, grid.display_offset() as i32, grid.history_size() as i32);
+    let (lines, offset, history) = {
+        let screen = pane.screen();
+        let grid = screen.term().grid();
+        (grid.screen_lines() as i32, grid.display_offset() as i32, grid.history_size() as i32)
+    };
     if line >= -offset && line < -offset + lines {
         return;
     }
@@ -546,7 +557,7 @@ impl App {
             }
             Outcome::Grow => self.find_grow(id),
             Outcome::PasteMatch => {
-                let text = self.panes.get(&id).and_then(|p| p.screen.selection_text());
+                let text = self.panes.get(&id).and_then(|p| p.screen().selection_text());
                 if let (Some(t), Some(p)) = (text, self.panes.get_mut(&id)) {
                     p.scroll(Scroll::Bottom);
                     self.user_paste(id, &t, crate::broadcast::Write::Paste);
@@ -749,7 +760,8 @@ impl App {
     /// text becomes the query.
     fn find_grow(&mut self, id: PaneId) {
         let Some(p) = self.panes.get(&id) else { return };
-        let term = p.screen.term();
+        let screen = p.screen();
+        let term = screen.term();
         let Some(range) = term.selection.as_ref().and_then(|s| s.to_range(term)) else { return };
         let grid = term.grid();
         let last = Point::new(Line(grid.screen_lines() as i32 - 1), Column(grid.columns() - 1));
@@ -764,6 +776,7 @@ impl App {
         }
         let end = term.semantic_search_right(next);
         let text = term.bounds_to_string(range.start, end);
+        drop(screen);
         let query = if matches!(self.find_mode(), find::Mode::RegexSensitive | find::Mode::RegexInsensitive) { regex::escape(&text) } else { text };
         if let Some(f) = self.finds.get_mut(&id) {
             f.set_query(&query, Instant::now());
@@ -802,7 +815,7 @@ impl App {
                 }
             }
             ("performFindPanelAction:", "Use Selection for Find") => {
-                let Some(text) = self.panes.get(&id).and_then(|p| p.screen.selection_text()) else { return true };
+                let Some(text) = self.panes.get(&id).and_then(|p| p.screen().selection_text()) else { return true };
                 let query = if matches!(self.find_mode(), find::Mode::RegexSensitive | find::Mode::RegexInsensitive) { regex::escape(&text) } else { text };
                 let f = self.finds.entry(id).or_default();
                 f.set_query(&query, now);
@@ -828,17 +841,21 @@ impl App {
             }
             ("zoomOnSelection:", _) => {
                 let Some(p) = self.panes.get_mut(&id) else { return true };
-                let term = p.screen.term();
-                let Some(r) = term.selection.as_ref().and_then(|s| s.to_range(term)) else { return true };
-                let (a, b) = (to_pos(&p.screen, r.start), to_pos(&p.screen, r.end));
-                let lines = crate::synthetic::zoom_lines(&p.screen, a.row, b.row);
-                let view = crate::synthetic::view(&lines, &p.screen);
+                let view = {
+                    let screen = p.screen();
+                    let term = screen.term();
+                    let Some(r) = term.selection.as_ref().and_then(|s| s.to_range(term)) else { return true };
+                    let (a, b) = (to_pos(&screen, r.start), to_pos(&screen, r.end));
+                    let lines = crate::synthetic::zoom_lines(&screen, a.row, b.row);
+                    crate::synthetic::view(&lines, &screen)
+                };
                 p.show_view(view);
             }
             ("zoomOut:", _) => self.end_view(id),
             ("performFindPanelAction:", "Select Matches") => self.select_matches(id),
             ("openSelection:", _) => {
-                match self.panes.get(&id).and_then(|p| p.screen.selection_text()).filter(|t| !t.trim().is_empty()) {
+                let text = self.panes.get(&id).and_then(|p| p.screen().selection_text());
+                match text.filter(|t| !t.trim().is_empty()) {
                     Some(text) => self.open_text(id, text.trim()),
                     None => beep(),
                 }
@@ -848,8 +865,12 @@ impl App {
             ("revealContentNavigationShortcuts:", _) => self.reveal_shortcuts("pick"),
             ("jumpToSelection:", _) => {
                 if let Some(p) = self.panes.get_mut(&id) {
-                    let term = p.screen.term();
-                    if let Some(r) = term.selection.as_ref().and_then(|s| s.to_range(term)) {
+                    let range = {
+                        let screen = p.screen();
+                        let term = screen.term();
+                        term.selection.as_ref().and_then(|s| s.to_range(term))
+                    };
+                    if let Some(r) = range {
                         show_line(p, r.start.line.0);
                     }
                 }
@@ -873,13 +894,17 @@ impl App {
             return self.browser_find_regex(id, regex);
         }
         let Some(p) = self.panes.get_mut(&id) else { return };
-        match find::find_all(&p.screen, regex) {
+        let found = find::find_all(&p.screen(), regex);
+        match found {
             Err(e) => self.banners.set("action", format!("Find Regular Expression: {e}")),
             Ok(matches) => {
-                let term = p.screen.term();
-                let from = match term.selection.as_ref().and_then(|s| s.to_range(term)) {
-                    Some(r) => to_pos(&p.screen, r.start),
-                    None => view_bottom(&p.screen),
+                let from = {
+                    let screen = p.screen();
+                    let term = screen.term();
+                    match term.selection.as_ref().and_then(|s| s.to_range(term)) {
+                        Some(r) => to_pos(&screen, r.start),
+                        None => view_bottom(&screen),
+                    }
                 };
                 let mut r = Results { matches, current: None };
                 r.start_at(from);
@@ -1127,9 +1152,9 @@ impl App {
                 if p.browser_io().is_some() {
                     continue;
                 }
-                let name = p.own().title().unwrap_or("Shell");
-                let title = global_row_title(windows, win, n, name);
-                match find::find_hits(&p.screen, &pattern) {
+                let title = global_row_title(windows, win, n, p.own().title().unwrap_or("Shell"));
+                let found = find::find_hits(&p.screen(), &pattern);
+                match found {
                     Ok(found) => hits.extend(found.into_iter().map(|(m, line, r)| {
                         let (snippet, mark) = snippet(&line, r);
                         Hit { pane: id, title: title.clone(), m, snippet, mark, web: None }
@@ -1183,8 +1208,9 @@ impl App {
     fn select_matches(&mut self, id: PaneId) {
         let (Some(f), Some(p)) = (self.finds.get(&id), self.panes.get_mut(&id)) else { return };
         let Some(first) = f.results.matches.first().copied() else { return };
-        let Some(capped) = select_all_matches(&mut p.screen, &f.results.matches) else { return };
-        show_line(p, to_point(&p.screen, first.start).line.0);
+        let Some(capped) = select_all_matches(&mut *p.screen(), &f.results.matches) else { return };
+        let line = to_point(&p.screen(), first.start).line.0;
+        show_line(p, line);
         if capped {
             self.banners.set("select-matches", format!("Selected the first {} matches", crate::seltext::MAX_SUBS));
         }
@@ -1364,12 +1390,12 @@ mod tests {
     /// A pane whose text has "abc" three times, with the second one selected.
     fn selected_pane() -> (crate::pane::Pane, Vec<Match>) {
         let mut p = crate::pane::Pane::recording(1, 20, 5);
-        p.screen.feed(b"abc abc\r\nabc");
+        p.screen().feed(b"abc abc\r\nabc");
         let (a, b) = (Point::new(Line(0), Column(4)), Point::new(Line(0), Column(6)));
         let mut sel = Selection::new(SelectionType::Simple, a, Side::Left);
         sel.update(b, Side::Right);
         p.set_selection(Some(sel), crate::seltext::Mode::Character);
-        let matches = find::find_all(&p.screen, "abc").unwrap();
+        let matches = find::find_all(&*p.screen(), "abc").unwrap();
         assert_eq!(matches.len(), 3);
         (p, matches)
     }
@@ -1377,10 +1403,10 @@ mod tests {
     /// Review Focus 8: three commands, "abc" on rows 1, 4 and 8; the second command's region is
     /// rows 3 to 6.
     fn commands_pane() -> crate::pane::Pane {
-        let mut p = crate::pane::Pane::recording(1, 30, 12);
-        p.screen.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07abc\r\nxx\r\n\x1b]133;D;0\x07");
-        p.screen.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07two\r\n\x1b]133;C\x07abc\r\nyy\r\nzz\r\n\x1b]133;D;0\x07");
-        p.screen.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07three\r\n\x1b]133;C\x07abc");
+        let p = crate::pane::Pane::recording(1, 30, 12);
+        p.screen().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]133;C\x07abc\r\nxx\r\n\x1b]133;D;0\x07");
+        p.screen().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07two\r\n\x1b]133;C\x07abc\r\nyy\r\nzz\r\n\x1b]133;D;0\x07");
+        p.screen().feed(b"\x1b]133;A\x07$ \x1b]133;B\x07three\r\n\x1b]133;C\x07abc");
         p
     }
 
@@ -1389,9 +1415,9 @@ mod tests {
     #[test]
     fn restricted_find_follows_iterm2() {
         let mut p = commands_pane();
-        let rows = |p: &crate::pane::Pane, region| find::find_all_in(&p.screen, "abc", region).unwrap().iter().map(|m| m.start.row).collect::<Vec<_>>();
+        let rows = |p: &crate::pane::Pane, region| find::find_all_in(&*p.screen(), "abc", region).unwrap().iter().map(|m| m.start.row).collect::<Vec<_>>();
         assert_eq!(rows(&p, None), [1, 4, 8]);
-        let second = p.screen.prompt_at_or_before(4);
+        let second = p.screen().prompt_at_or_before(4);
         assert!(second.is_some());
         p.selected_command = second;
         assert_eq!(p.search_region(), Some((3, 6)));
@@ -1408,8 +1434,8 @@ mod tests {
         assert!(menu.contains("crate::cmdsel::select_all_lines(region, "));
         // Filter shows only the region's matching lines.
         let region = p.search_region();
-        assert_eq!(crate::synthetic::filter_lines_in(p.own(), "abc", region).unwrap().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["abc"]);
-        assert_eq!(crate::synthetic::filter_lines(p.own(), "abc").unwrap().len(), 3);
+        assert_eq!(crate::synthetic::filter_lines_in(&p.own(), "abc", region).unwrap().iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), ["abc"]);
+        assert_eq!(crate::synthetic::filter_lines(&p.own(), "abc").unwrap().len(), 3);
         // Deselecting restores all three.
         p.selected_command = None;
         assert_eq!(p.search_region(), None);
@@ -1421,9 +1447,10 @@ mod tests {
     #[test]
     fn a_view_is_never_restricted() {
         let mut p = commands_pane();
-        p.selected_command = p.screen.prompt_at_or_before(4);
+        let selected_command = p.screen().prompt_at_or_before(4);
+        p.selected_command = selected_command;
         let line = crate::synthetic::Styled { text: "abc".into(), sgr: "abc".into() };
-        let view = crate::synthetic::view(&[line.clone(), line], p.own());
+        let view = crate::synthetic::view(&[line.clone(), line], &p.own());
         p.show_view(view);
         assert_eq!(p.selected_region(), None);
         let mut f = typed("abc", Instant::now());
@@ -1438,12 +1465,13 @@ mod tests {
     #[test]
     fn the_region_ends_with_the_alternate_screen_and_the_mark() {
         let mut p = commands_pane();
-        p.selected_command = p.screen.prompt_at_or_before(4);
+        let selected_command = p.screen().prompt_at_or_before(4);
+        p.selected_command = selected_command;
         assert!(p.selected_region().is_some());
-        p.screen.feed(b"\x1b[?1049h");
+        p.screen().feed(b"\x1b[?1049h");
         assert_eq!(p.selected_region(), None);
         assert!(p.selected_command.is_some(), "the selection waits for the main screen");
-        p.screen.feed(b"\x1b[?1049l");
+        p.screen().feed(b"\x1b[?1049l");
         assert_eq!(p.selected_region(), Some((3, 6)));
         p.selected_command = Some(9999);
         assert_eq!(p.selected_region(), None);
@@ -1454,9 +1482,10 @@ mod tests {
     #[test]
     fn a_line_style_mark_searches_one_row_higher() {
         let mut p = crate::pane::Pane::recording(1, 30, 12);
-        p.screen.line_style_marks = true;
-        p.screen.feed(b"x\r\n\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07abc");
-        p.selected_command = p.screen.prompt_at_or_before(2);
+        p.screen().line_style_marks = true;
+        p.screen().feed(b"x\r\n\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07abc");
+        let selected_command = p.screen().prompt_at_or_before(2);
+        p.selected_command = selected_command;
         assert_eq!(p.selected_region(), Some((1, 11)));
         assert_eq!(p.search_region(), Some((0, 11)));
     }
@@ -1466,11 +1495,12 @@ mod tests {
     #[test]
     fn a_line_style_region_survives_a_view() {
         let mut p = crate::pane::Pane::recording(1, 30, 12);
-        p.screen.line_style_marks = true;
-        p.screen.feed(b"x\r\n\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07abc");
-        p.selected_command = p.screen.prompt_at_or_before(2);
+        p.screen().line_style_marks = true;
+        p.screen().feed(b"x\r\n\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07abc");
+        let selected_command = p.screen().prompt_at_or_before(2);
+        p.selected_command = selected_command;
         let line = crate::synthetic::Styled { text: "abc".into(), sgr: "abc".into() };
-        let view = crate::synthetic::view(&[line], p.own());
+        let view = crate::synthetic::view(&[line], &p.own());
         p.show_view(view);
         assert_eq!(p.search_region(), Some((0, 11)), "one row higher, as without the view");
     }
@@ -1488,7 +1518,7 @@ mod tests {
     }
 
     fn selection_start(p: &crate::pane::Pane) -> Pos {
-        p.screen.subs()[0].start
+        p.screen().subs()[0].start
     }
 
     /// B5: a search the shared query or auto search caused fills the results and highlights but
@@ -1499,7 +1529,7 @@ mod tests {
         let (mut p, matches) = selected_pane();
         let before = selection_start(&p);
         let mut results = Results::default();
-        let bottom = view_bottom(&p.screen);
+        let bottom = view_bottom(&*p.screen());
         fresh_results(&mut p, &mut results, matches.clone(), bottom, true);
         assert_eq!(selection_start(&p), before, "the selection stays");
         assert_eq!(results.matches.len(), 3);
@@ -1534,7 +1564,7 @@ mod tests {
         assert!(board_load("abc", true, &mut bar, t));
         let quiet = std::mem::take(&mut bar.quiet);
         assert!(quiet, "a loaded query searches quietly");
-        let bottom = view_bottom(&p.screen);
+        let bottom = view_bottom(&*p.screen());
         fresh_results(&mut p, &mut bar.results, matches, bottom, quiet);
         assert_eq!(selection_start(&p), before);
         assert_eq!(bar.results.current, None);
@@ -1558,19 +1588,19 @@ mod tests {
     #[test]
     fn filter_progress_shows() {
         let mut p = crate::pane::Pane::recording(1, 40, 24);
-        p.screen = crate::screen::Screen::with_scrollback(40, 24, 50_100);
+        *p.screen() = crate::screen::Screen::with_scrollback(40, 24, 50_100);
         let mut text = String::new();
         for i in 0..50_000 {
             text.push_str(&format!("line {i}{}\r\n", if i % 10_000 == 5 { " needle" } else { "" }));
         }
-        p.screen.feed(text.as_bytes());
+        p.screen().feed(text.as_bytes());
         let t = Instant::now();
         let mut f = typed("needle", t);
         filter_start(&mut p, &mut f, find::Mode::SmartCase, true, t);
         assert!(f.run.is_some(), "a 50 000 line buffer takes several chunks");
         let first = f.progress.expect("the bar shows the run");
         assert!((first - 0.4).abs() < 0.02, "{first}");
-        assert!(p.live.is_none(), "nothing replaces the view before the run ends");
+        assert!(p.state().live.is_none(), "nothing replaces the view before the run ends");
         // The wake is a chunk away; with no run there is none.
         assert_eq!(f.run.as_ref().and(f.next_chunk), Some(t + crate::cadence::FAST_GAP));
         // Output during the run does not restart it.
@@ -1580,7 +1610,7 @@ mod tests {
         assert!((f.progress.unwrap() - 0.8).abs() < 0.02);
         filter_step(&mut p, &mut f, t);
         // Done: the lines show, with their colors' codes fed; no second pass starts.
-        assert!(p.live.is_some());
+        assert!(p.state().live.is_some());
         assert_eq!(f.shown.len(), 5);
         assert_eq!((f.run.is_none(), f.progress, f.next_chunk), (true, None, None));
         // A closed bar holds no run.
@@ -1596,18 +1626,18 @@ mod tests {
     #[test]
     fn filter_output_reads_only_the_tail() {
         let mut p = crate::pane::Pane::recording(1, 40, 24);
-        p.screen = crate::screen::Screen::with_scrollback(40, 24, 50_100);
+        *p.screen() = crate::screen::Screen::with_scrollback(40, 24, 50_100);
         let mut text = String::new();
         for i in 0..50_000 {
             text.push_str(&format!("line {i}{}\r\n", if i % 10_000 == 5 { " needle" } else { "" }));
         }
-        p.screen.feed(text.as_bytes());
+        p.screen().feed(text.as_bytes());
         let t = Instant::now();
         let mut f = typed("needle", t);
         filter_start(&mut p, &mut f, find::Mode::SmartCase, true, t);
         // Steady output during the run: every tick asks again, none starts a second pass.
         for n in 0..20 {
-            p.screen.feed(format!("tick {n} needle\r\n").as_bytes());
+            p.screen().feed(format!("tick {n} needle\r\n").as_bytes());
             filter_start(&mut p, &mut f, find::Mode::SmartCase, false, t);
         }
         let mut steps = 0;
@@ -1645,12 +1675,15 @@ mod tests {
     fn filter_shown_stays_within_the_scrollback() {
         use alacritty_terminal::grid::Dimensions;
         let mut p = crate::pane::Pane::recording(1, 40, 24);
-        p.screen = crate::screen::Screen::with_scrollback(40, 24, 200);
+        *p.screen() = crate::screen::Screen::with_scrollback(40, 24, 200);
         let t = Instant::now();
         let mut f = typed("needle", t);
-        p.screen.feed(b"first needle\r\n");
+        p.screen().feed(b"first needle\r\n");
         filter_start(&mut p, &mut f, find::Mode::SmartCase, true, t);
-        let cap = |p: &crate::pane::Pane| p.own().term().grid().history_size() + p.own().term().grid().screen_lines();
+        let cap = |p: &crate::pane::Pane| {
+            let own = p.own();
+            own.term().grid().history_size() + own.term().grid().screen_lines()
+        };
         let mut worst = 0;
         for i in 0..600 {
             p.own_mut().feed(format!("m {i} needle\r\n").as_bytes());

@@ -43,8 +43,8 @@ impl App {
     pub(super) fn escape_preset(&mut self, pane: PaneId, name: &str) {
         let Some(preset) = crate::color_presets::find(&self.globals, name) else { return };
         let Some(p) = self.panes.get_mut(&pane) else { return };
-        let dark = p.screen.is_dark();
-        p.screen.apply_escape_preset(preset);
+        let dark = p.screen().is_dark();
+        p.screen().apply_escape_preset(preset);
         let current = self.tab_colors.get(&pane).copied();
         if let Some(c) = crate::color_presets::escape_tab_color(preset, dark, current) {
             self.tab_colors.insert(pane, c);
@@ -83,8 +83,9 @@ mod tests {
         let src = include_str!("mod.rs");
         let draw = &src[src.find("let hl = scene::Highlights {").unwrap()..];
         let draw = &draw[..draw.find('\n').unwrap()];
-        assert!(draw.contains("outline: crate::cmdsel::outline_colors(p.screen.palette.selection, p.screen.palette.bg)"), "{draw}");
-        assert!(draw.contains("crate::cmdsel::shade_color(p.screen.palette.bg,"), "{draw}");
+        assert!(draw.contains("outline: crate::cmdsel::outline_colors(pal.selection, pal.bg)"), "{draw}");
+        assert!(draw.contains("crate::cmdsel::shade_color(pal.bg,"), "{draw}");
+        assert!(src.contains("let pal = &s.palette;"), "the palette of the held screen");
     }
 
     #[test]

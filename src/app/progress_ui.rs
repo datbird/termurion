@@ -19,7 +19,7 @@ impl App {
     /// so the tab bar and the panes read the same clocks.
     pub(super) fn update_progress_anims(&mut self, now: Instant) {
         for p in self.panes.values_mut() {
-            let shown = p.screen.progress;
+            let shown = p.screen().progress;
             p.progress_anim.update(shown, 1.0, now);
         }
     }
@@ -36,7 +36,7 @@ impl App {
     /// active pane's progress when visible, else the first other visible one, drawn in the
     /// active pane's scheme and only with more than one tab and the active pane's Enable.
     pub(super) fn tab_progress_look(&self, t: &Tab) -> Option<scene::ProgressLook> {
-        let state = |id: &PaneId| self.panes.get(id).map_or(Progress::Stopped, |p| p.screen.progress);
+        let state = |id: &PaneId| self.panes.get(id).map_or(Progress::Stopped, |p| p.screen().progress);
         let ids = t.layout.panes();
         let others: Vec<PaneId> = ids.iter().copied().filter(|id| *id != t.focused).collect();
         let shown = progress::tab_progress(state(&t.focused), &others.iter().map(state).collect::<Vec<_>>());
@@ -60,22 +60,22 @@ impl App {
         // The tab's cell shows the bar unless the tab has no cell in the bar (collapsed away or
         // in the overflow menu), where the inline bar stands in (`isHiddenInBar`).
         let in_bar = self.tab_bar_rect().is_some() && self.tab_bar.cells.iter().any(|(i, _, _)| *i == self.active);
-        if !progress::inline_shown(enabled, p.screen.progress, self.tabs.len(), tab.layout.panes().len(), in_bar) {
+        if !progress::inline_shown(enabled, p.screen().progress, self.tabs.len(), tab.layout.panes().len(), in_bar) {
             return;
         }
         let points = self.profile_of(id).map_or(2.0, |pr| pr.float("Progress Bar Height"));
         let height = (progress::bar_height(points, self.globals.int("TerminalVMargin").max(0) as f64) as f32 * self.scale()).round().max(1.0);
         let bar = Rect { h: height, ..rect };
-        let bg = p.screen.palette.bg;
+        let bg = p.screen().palette.bg;
         let dark = crate::tab_theme::hsp(bg) < 0.5;
-        scene::progress_bar(frame, bar, &(p.screen.progress, p.progress_anim.clone(), scheme, dark), Some(bg), rect, Instant::now());
+        scene::progress_bar(frame, bar, &(p.screen().progress, p.progress_anim.clone(), scheme, dark), Some(bg), rect, Instant::now());
     }
 
     /// Asks for the frames bars need: a redraw of each animating pane's window each `FAST_GAP`,
     /// and nothing at all (the loop sleeps) when no bar moves. Run in `about_to_wait`.
     pub(super) fn tick_progress(&mut self) {
         let now = Instant::now();
-        let candidates: Vec<PaneId> = self.panes.iter().filter(|(id, p)| p.screen.progress.visible() && p.progress_anim.animating(now) && self.progress_profile(**id).0).map(|(id, _)| *id).collect();
+        let candidates: Vec<PaneId> = self.panes.iter().filter(|(id, p)| p.screen().progress.visible() && p.progress_anim.animating(now) && self.progress_profile(**id).0).map(|(id, _)| *id).collect();
         let running = if candidates.is_empty() { candidates } else { drawn(candidates, &self.panes_on_screen()) };
         if running.is_empty() {
             self.progress_frame = None;

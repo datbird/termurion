@@ -55,7 +55,7 @@ impl App {
     pub(super) fn replay_session(&mut self, pane: PaneId, event_loop: &ActiveEventLoop) -> bool {
         let Some(r) = self.panes.get(&pane).and_then(|p| replay::enter(&p.dvr)) else { return false };
         // A Filter or Zoom view gives way (both are synthetic sessions in iTerm2).
-        if self.panes.get(&pane).is_some_and(|p| p.live.is_some()) {
+        if self.panes.get(&pane).is_some_and(|p| p.state().live.is_some()) {
             self.end_view(pane);
         }
         if let Some(p) = self.panes.get_mut(&pane) {
@@ -88,6 +88,7 @@ impl App {
         let (cols, rows) = (own.term().columns(), own.term().screen_lines());
         let mut view = replay::frame_screen(dec, cols, rows, own.palette.clone(), Look::default());
         let (cw, ch) = own.cell_px();
+        drop(own);
         view.set_cell_px(cw, ch);
         p.show_view(view);
         true

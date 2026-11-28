@@ -661,7 +661,7 @@ impl App {
                         }
                         composer::RevealAt::Dropdown => {}
                     }
-                    let (fg, bg) = (p.screen.palette.fg, p.screen.palette.bg);
+                    let (bg, fg, _) = p.screen_colors();
                     let c = &mut p.composer;
                     // `reset` (`CM:559-565`), then `isAutoComposer`, the reveal and `setPrefix:`.
                     c.set_prefix(None);
@@ -1476,8 +1476,7 @@ impl App {
         let caret = c.edit.caret.min(text.len());
         let at_end = caret == text.len();
         let line = suggest::line_before_cursor(&text, caret).to_string();
-        let s = p.own();
-        let cwd = s.shell.cwd.as_deref().and_then(crate::profile::local_path);
+        let cwd = p.own().shell.cwd.as_deref().and_then(crate::profile::local_path);
         let host = self.history_host_pub(pane);
         let now = super::toolbelt_tools_ui::unix(std::time::SystemTime::now());
         let history = suggest::history(self.shell_history_pub(), &host, &line, suggest::HISTORY_MAX, now);
@@ -1716,9 +1715,11 @@ impl App {
     /// its line ends as Enter.
     pub(super) fn composer_send(&mut self, pane: PaneId, command: &str) {
         let Some(p) = self.panes.get(&pane) else { return };
-        let s = p.own();
-        if s.at_prompt() != Some(true) {
-            let dir = s.shell.cwd.clone();
+        let (at_prompt, dir) = {
+            let s = p.own();
+            (s.at_prompt(), s.shell.cwd.clone())
+        };
+        if at_prompt != Some(true) {
             let host = self.history_host_pub(pane);
             let now = super::toolbelt_tools_ui::unix(std::time::SystemTime::now());
             self.shell_history_pub().record_command(&host, command, dir.as_deref(), now);
@@ -2197,7 +2198,8 @@ impl App {
         let l = self.composer_layout(pane, rect);
         let (cw, line_h) = cell;
         let width = |s: &str| text_width(s, cw);
-        let pal = &p.screen.palette;
+        let palette = p.screen().palette.clone();
+        let pal = &palette;
         let text = c.edit.text.as_str();
         let caret = c.edit.caret.min(text.len());
         let open = c.shown == Shown::Dropdown;
@@ -2400,8 +2402,11 @@ impl App {
         let prefix = &text[..text.len() - c.contents().len()];
         let start = prefix.encode_utf16().count();
         let end = text.encode_utf16().count();
-        let pal = &p.screen.palette;
-        let colors = command_syntax::colors(pal.bg, pal.fg, &pal.ansi);
+        let colors = {
+            let screen = p.screen();
+            let pal = &screen.palette;
+            command_syntax::colors(pal.bg, pal.fg, &pal.ansi)
+        };
         let cwd = p.own().shell.cwd.as_deref().and_then(crate::profile::local_path);
         let Some(v) = self.composers.get_mut(&pane) else { return };
         let pending = Cell::new(false);

@@ -27,7 +27,7 @@ pub type PtyApi = super::windows::conpty::Api;
 pub use super::unix::pty::PtyApi;
 
 pub use crate::ssh_transport::Transport;
-pub use imp::{Pty, console_mode_unless, default_shell, inherits_term, spawn, spawn_notify, spawn_transport};
+pub use imp::{Output, Pty, console_mode_unless, default_shell, inherits_term, spawn, spawn_notify, spawn_transport};
 #[cfg(unix)]
 pub use imp::{Direct, read_direct};
 

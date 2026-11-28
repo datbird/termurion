@@ -191,7 +191,7 @@ impl App {
         let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect| TextRow { x, y, spans: spans.into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE };
         for (pane, panel) in panels {
             let Some(p) = self.panes.get(&pane) else { continue };
-            let (bg, fg, selected) = (p.screen.palette.bg, p.screen.palette.fg, p.screen.palette.selection);
+            let (bg, fg, selected) = p.screen_colors();
             let (back, field_bg, dim, line) = (mix(bg, fg, 0.04), mix(bg, fg, 0.08), mix(bg, fg, 0.6), mix(bg, fg, 0.3));
             let g = geom(panel, cell, s);
             let (instance, config) = match self.member_config(pane) {

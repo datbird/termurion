@@ -113,7 +113,8 @@ impl App {
         if self.globals.bool("HideScrollbar") {
             return None;
         }
-        let g = self.panes.get(&id)?.screen.term().grid();
+        let screen = self.panes.get(&id)?.screen();
+        let g = screen.term().grid();
         scrollbar::geometry(rect, self.scroll_style, self.scale(), g.history_size(), g.screen_lines(), g.display_offset())
     }
 
@@ -141,22 +142,25 @@ impl App {
         let yellow = self.globals.bool("ShowYellowMarkForJobStoppedBySignal");
         // Marks and notes belong to the main screen: a full-screen app's screen shows none (and
         // its line count is not theirs).
-        let alt = p.screen.term().mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+        let alt = p.screen().term().mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
         let found = self.finds.get(&id).filter(|f| f.open).map(|f| &f.results.matches[..]).unwrap_or_default();
         let key = {
             use std::hash::{Hash, Hasher};
             let mut h = std::collections::hash_map::DefaultHasher::new();
-            (locations, show_marks, yellow, alt, p.screen.tick_digest(), found.len()).hash(&mut h);
+            (locations, show_marks, yellow, alt, p.screen().tick_digest(), found.len()).hash(&mut h);
             for m in found {
                 m.start.row.hash(&mut h);
             }
             h.finish()
         };
         self.scroll_series.borrow_mut().entry(id).or_default().get(key, || {
-            let history = p.screen.term().primary_grid().history_size() as i32;
+            let history = p.screen().term().primary_grid().history_size() as i32;
             let search: Vec<usize> = found.iter().map(|m| m.start.row).collect();
             let (marks, notes) = if show_marks && !alt {
-                let marks = p.screen.row_marks().into_iter().filter_map(|(line, mid)| Some((scrollbar::series_of_mark(p.screen.mark_code(mid)?, yellow), (line + history).max(0) as usize))).collect();
+                let marks = {
+                    let screen = p.screen();
+                    screen.row_marks().into_iter().filter_map(|(line, mid)| Some((scrollbar::series_of_mark(screen.mark_code(mid)?, yellow), (line + history).max(0) as usize))).collect()
+                };
                 (marks, self.note_cells(id).into_iter().map(|(m, _, _)| m.start.row).collect())
             } else {
                 (Vec::new(), Vec::new())
@@ -184,7 +188,8 @@ impl App {
         // The ticks ride the bar, on its minimap rect (already narrow for the overlay style).
         let series = self.scrollbar_series(id);
         if !series.is_empty() {
-            let grid = self.panes[&id].screen.term().grid();
+            let screen = self.panes[&id].screen();
+            let grid = screen.term().grid();
             let total = grid.history_size() + grid.screen_lines();
             scene::scrollbar_ticks(frame, g.minimap(self.dark(), self.scale()), &series, total, self.scale());
         }
@@ -212,7 +217,7 @@ impl App {
     /// program's or a selection's.
     pub(super) fn scroll_press(&mut self, button: MouseButton, x: f32, y: f32) -> bool {
         let Some((id, _, g)) = self.scrollbar_at(x, y) else { return false };
-        let history = self.panes.get(&id).map_or(0, |p| p.screen.term().grid().history_size());
+        let history = self.panes.get(&id).map_or(0, |p| p.screen().term().grid().history_size());
         if button != MouseButton::Left {
             return true;
         }
@@ -235,7 +240,10 @@ impl App {
         let Some(rect) = self.pane_rect(pane) else { return };
         let Some(g) = self.scrollbar_geometry(pane, rect) else { return };
         let Some(p) = self.panes.get_mut(&pane) else { return };
-        let (history, offset) = (p.screen.term().grid().history_size(), p.screen.term().grid().display_offset());
+        let (history, offset) = {
+            let screen = p.screen();
+            (screen.term().grid().history_size(), screen.term().grid().display_offset())
+        };
         let target = scrollbar::offset_for_drag(&g, grab, y, history);
         if target != offset {
             p.scroll(Scroll::Delta(target as i32 - offset as i32));
@@ -266,7 +274,7 @@ impl App {
     pub(super) fn tick_scrollbars(&mut self) -> Option<Instant> {
         const SHOWN: Duration = Duration::from_secs(1);
         let now = Instant::now();
-        let seen: Vec<(PaneId, usize)> = self.tabs.get(self.active).map(|t| t.layout.panes()).unwrap_or_default().into_iter().filter_map(|id| Some((id, self.panes.get(&id)?.screen.term().grid().display_offset()))).collect();
+        let seen: Vec<(PaneId, usize)> = self.tabs.get(self.active).map(|t| t.layout.panes()).unwrap_or_default().into_iter().filter_map(|id| Some((id, self.panes.get(&id)?.screen().term().grid().display_offset()))).collect();
         self.scroll_seen.retain(|id, _| self.panes.contains_key(id));
         let mut moved = false;
         for (id, offset) in seen {
@@ -308,10 +316,13 @@ impl App {
     pub(super) fn draw_view_extras(&self, frame: &mut Frame, id: PaneId, rect: Rect, cell: (f32, f32)) {
         let Some(p) = self.panes.get(&id) else { return };
         let inner = self.text_rect(id, rect);
-        let grid = p.screen.term().grid();
-        let (offset, lines) = (grid.display_offset() as i32, grid.screen_lines() as i32);
+        let (offset, lines, cursor_line, fg, bg) = {
+            let screen = p.screen();
+            let grid = screen.term().grid();
+            (grid.display_offset() as i32, grid.screen_lines() as i32, grid.cursor.point.line.0, screen.palette.fg, screen.palette.bg)
+        };
         if self.guide_on(id) {
-            let row = grid.cursor.point.line.0 + offset;
+            let row = cursor_line + offset;
             if (0..lines).contains(&row) {
                 let dark = self.dark();
                 let profile = self.profile_of(id);
@@ -330,7 +341,7 @@ impl App {
             let near = x >= inner.x + inner.w - 12.0 * cell.0 && x <= inner.x + inner.w && y >= inner.y && y <= inner.y + inner.h;
             if mode != stamps::Mode::Hover || near {
                 let labels = self.stamp_labels(id);
-                scene::timestamps(frame, &labels, inner, cell, self.stamp_column(id, rect).filter(|_| mode == stamps::Mode::Adjacent), (p.screen.palette.fg, p.screen.palette.bg));
+                scene::timestamps(frame, &labels, inner, cell, self.stamp_column(id, rect).filter(|_| mode == stamps::Mode::Adjacent), (fg, bg));
             }
         }
     }
@@ -339,13 +350,14 @@ impl App {
     /// (from the timestamp margin's menu) the distance from it (`iTermTimestampDrawHelper.m:416-427`).
     pub(super) fn stamp_labels(&self, id: PaneId) -> Vec<(usize, String)> {
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
-        let grid = p.screen.term().grid();
+        let screen = p.screen();
+        let grid = screen.term().grid();
         let (offset, lines) = (grid.display_offset() as i32, grid.screen_lines() as i32);
         let baseline = self.ts_baseline.get(&id).copied().unwrap_or(0.0);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         (0..lines)
             .filter_map(|row| {
-                let t = p.screen.row_time(row - offset) as u64;
+                let t = screen.row_time(row - offset) as u64;
                 (t > 0).then(|| (row as usize, if baseline != 0.0 { stamps::relative(t as f64 - baseline) } else { stamps::label(now.saturating_sub(t), &stamps::local(t)) }))
             })
             .collect()
@@ -397,8 +409,8 @@ impl App {
             return None;
         }
         let p = self.panes.get(&id)?;
-        let offset = p.screen.term().grid().display_offset() as i32;
-        let clicked = p.screen.row_time(row as i32 - offset) as f64;
+        let offset = p.screen().term().grid().display_offset() as i32;
+        let clicked = p.screen().row_time(row as i32 - offset) as f64;
         if clicked == 0.0 {
             return None;
         }
@@ -461,9 +473,8 @@ impl App {
             .panes()
             .iter()
             .filter_map(|id| self.panes.get(id))
-            .flat_map(|p| p.screen.images.by_id.values())
             // Stop Animating holds an image on its frame: it has no next one.
-            .filter_map(|img| if img.paused.is_some() { None } else { scene::ms_to_next_frame(&img.frames, now) })
+            .filter_map(|p| p.screen().images.by_id.values().filter_map(|img| if img.paused.is_some() { None } else { scene::ms_to_next_frame(&img.frames, now) }).min())
             .min()?;
         if self.anim_due.is_some_and(|due| Instant::now() >= due) {
             self.redraw();
@@ -482,11 +493,13 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let Some((_, rect)) = self.visible(tab).into_iter().find(|(id, _)| *id == tab.focused) else { return };
         let Some(p) = self.panes.get(&tab.focused) else { return };
-        let grid = p.screen.term().grid();
-        let row = grid.cursor.point.line.0 + grid.display_offset() as i32;
         let inner = self.text_rect(tab.focused, rect);
+        let screen = p.screen();
+        let grid = screen.term().grid();
+        let row = grid.cursor.point.line.0 + grid.display_offset() as i32;
         // Where the row draws the cursor's cell (a right-to-left row reorders it).
-        let col = if row >= 0 { p.screen.visual_col(row as usize, grid.cursor.point.column.0) } else { grid.cursor.point.column.0 };
+        let col = if row >= 0 { screen.visual_col(row as usize, grid.cursor.point.column.0) } else { grid.cursor.point.column.0 };
+        drop(screen);
         let center = (inner.x + (col as f32 + 0.5) * cell.0, inner.y + (row as f32 + 0.5) * cell.1);
         scene::find_cursor(frame, area, center, FIND_CURSOR_RADIUS * self.scale());
     }

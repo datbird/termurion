@@ -282,8 +282,8 @@ impl App {
         if dropped
             && let Some(pane) = self.panes.get_mut(&id) {
                 // A visible mark where output is missing, then a repaint.
-                let grays = restore_state::banner_grays(pane.screen.palette.bg);
-                pane.screen.feed_restored("", None, Some(("Output was cut short while Termurion was closed.", grays)));
+                let grays = restore_state::banner_grays(pane.screen().palette.bg);
+                pane.screen().feed_restored("", None, Some(("Output was cut short while Termurion was closed.", grays)));
                 pane.jiggle();
             }
         Ok(id)

@@ -180,7 +180,7 @@ impl App {
             TriggerRequest::ParameterError { trigger, text } => {
                 // Said once for each trigger; a temporarily silenceable warning, as iTerm2's.
                 if self.trigger_told.insert((pane, format!("parameter-{trigger}"))) {
-                    let (title, expression) = self.panes.get(&pane).and_then(|p| p.screen.trigger_title_and_parameter(trigger)).unwrap_or(("", String::new()));
+                    let (title, expression) = self.panes.get(&pane).and_then(|p| p.screen().trigger_title_and_parameter(trigger)).unwrap_or(("", String::new()));
                     let text = parameter_text(title, &expression, &text);
                     self.ask_scripts(super::scripts_alerts::ask(PARAMETER_HEADING, &text, &[crate::api_auth::OK], Some(PARAMETER_ID), crate::warnings::Kind::Temporary, super::scripts_alerts::Then::Nothing));
                 }
@@ -329,7 +329,7 @@ impl App {
         for (id, title, profile) in names {
             let Some(p) = self.panes.get_mut(&id) else { continue };
             let browser = p.browser_io().is_some();
-            let s = p.own_mut();
+            let mut s = p.own_mut();
             s.app_vars.insert("session.name".into(), title);
             s.app_vars.insert("session.profileName".into(), profile);
             let bells = s.bell_count.to_string();
@@ -429,7 +429,7 @@ impl App {
         let Some(id) = self.focused_id() else { return false };
         match selector {
             "addTrigger:" => {
-                let text = self.panes.get(&id).and_then(|p| p.screen.selection_text()).unwrap_or_default();
+                let text = self.panes.get(&id).and_then(|p| p.screen().selection_text()).unwrap_or_default();
                 let Some(guid) = self.panes.get(&id).map(|p| self.store.shared_guid(&p.profile)) else { return true };
                 let browser = self.panes.get(&id).is_some_and(|p| p.browser_io().is_some());
                 if let Some(profile) = self.store.get_mut(&guid) {

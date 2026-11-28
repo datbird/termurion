@@ -176,7 +176,7 @@ impl App {
         gpu.redraw();
         // Detection skips panes while no effect runs; it starts again now.
         for p in self.panes.values_mut() {
-            p.fx_dirty = true;
+            p.state().fx_dirty = true;
             p.fx_checked = None;
         }
         self.fx_scan = true;
@@ -324,13 +324,13 @@ fn detect(store: &crate::fx_store::Store, panes: &mut HashMap<PaneId, crate::pan
     let ids: Vec<PaneId> = panes.keys().copied().collect();
     for id in ids {
         let Some(p) = panes.get(&id) else { continue };
-        if !(all || p.fx_dirty) {
+        if !(all || p.state().fx_dirty) {
             continue;
         }
         // No effect runs in this pane's window: nothing reads the rules. Turning effects on marks panes again.
         if !on(id) {
             if let Some(p) = panes.get_mut(&id) {
-                p.fx_dirty = false;
+                p.state().fx_dirty = false;
             }
             continue;
         }
@@ -342,13 +342,12 @@ fn detect(store: &crate::fx_store::Store, panes: &mut HashMap<PaneId, crate::pan
         // A job is read only when Auto will use it: the process table is not free.
         let job = if picked.is_none() { job(id, p) } else { None };
         let Some(p) = panes.get_mut(&id) else { continue };
-        p.fx_dirty = false;
+        p.state().fx_dirty = false;
         p.fx_checked = Some(now);
         let rules = match picked {
             Some(rules) => rules,
             None => {
-                p.fx_memory.forget_cleared(&p.screen);
-                p.fx_memory.choose(store, &p.screen, job.as_deref()).1
+                p.fx_choose(store, job.as_deref())
             }
         };
         if !Arc::ptr_eq(&rules, &p.fx_rules) {
@@ -364,7 +363,7 @@ fn rename_picks(panes: &mut HashMap<PaneId, crate::pane::Pane>, old: &str, new: 
     let mut moved = false;
     for p in panes.values_mut().filter(|p| p.fx_pick.as_deref() == Some(old)) {
         p.fx_pick = Some(new.to_string());
-        p.fx_dirty = true;
+        p.state().fx_dirty = true;
         p.fx_checked = None;
         moved = true;
     }
@@ -395,7 +394,7 @@ impl App {
         self.fx_seen = seen;
         self.fx_find = self.fx_profiles.find_rules();
         for p in self.panes.values_mut() {
-            p.fx_dirty = true;
+            p.state().fx_dirty = true;
             p.fx_checked = None;
         }
         self.fx_scan = true;
@@ -462,7 +461,7 @@ impl App {
     pub(super) fn set_fx_pick(&mut self, id: PaneId, name: &str) {
         let Some(p) = self.panes.get_mut(&id) else { return };
         p.fx_pick = (!name.is_empty()).then(|| name.to_string());
-        p.fx_dirty = true;
+        p.state().fx_dirty = true;
         p.fx_checked = None;
         self.fx_scan = true;
     }
@@ -489,10 +488,10 @@ impl App {
         if focused != self.fx_focus {
             self.fx_focus = focused;
             if let Some(p) = focused.and_then(|id| self.panes.get_mut(&id)) {
-                p.fx_dirty = true;
+                p.state().fx_dirty = true;
             }
         }
-        let active = std::mem::take(&mut self.fx_scan) || self.panes.values().any(|p| p.fx_dirty);
+        let active = std::mem::take(&mut self.fx_scan) || self.panes.values().any(|p| p.state().fx_dirty);
         if !active {
             return None;
         }
@@ -537,15 +536,15 @@ mod tests {
         let dir = _td.to_path_buf();
         let store = crate::fx_store::Store::open(&dir);
         let mut panes = HashMap::new();
-        let mut p = crate::pane::Pane::recording(1, 10, 3);
-        p.fx_dirty = false;
+        let p = crate::pane::Pane::recording(1, 10, 3);
+        p.state().fx_dirty = false;
         panes.insert(1, p);
         let now = Instant::now();
         let none = |_: PaneId, _: &crate::pane::Pane| None;
         assert_eq!(detect(&store, &mut panes, false, now, &|_| true, &none, &mut Vec::new()), None, "idle");
-        panes.get_mut(&1).unwrap().fx_dirty = true;
+        panes.get_mut(&1).unwrap().state().fx_dirty = true;
         assert_eq!(detect(&store, &mut panes, false, now, &|_| true, &none, &mut Vec::new()), None, "ran, nothing left");
-        panes.get_mut(&1).unwrap().fx_dirty = true;
+        panes.get_mut(&1).unwrap().state().fx_dirty = true;
         assert_eq!(detect(&store, &mut panes, false, now, &|_| true, &none, &mut Vec::new()), Some(now + DETECT_EVERY), "throttled, due again");
     }
 
@@ -554,9 +553,9 @@ mod tests {
         let _td = TempDir::new("fx_ui_chg_");
         let dir = _td.to_path_buf();
         let store = crate::fx_store::Store::open(&dir);
-        let mut p = crate::pane::Pane::recording(1, 80, 24);
-        p.screen = codex_screen();
-        p.fx_dirty = true;
+        let p = crate::pane::Pane::recording(1, 80, 24);
+        *p.screen() = codex_screen();
+        p.state().fx_dirty = true;
         let mut panes = HashMap::new();
         panes.insert(1, p);
         let none = |_: PaneId, _: &crate::pane::Pane| None;
@@ -564,7 +563,7 @@ mod tests {
         detect(&store, &mut panes, false, Instant::now(), &|_| true, &none, &mut changed);
         assert_eq!(changed, vec![1], "Shell to Codex");
         changed.clear();
-        panes.get_mut(&1).unwrap().fx_dirty = true;
+        panes.get_mut(&1).unwrap().state().fx_dirty = true;
         panes.get_mut(&1).unwrap().fx_checked = None;
         detect(&store, &mut panes, false, Instant::now(), &|_| true, &none, &mut changed);
         assert!(changed.is_empty(), "same rules, no redraw");
@@ -575,9 +574,9 @@ mod tests {
         let _td = TempDir::new("fx_ui_off_");
         let dir = _td.to_path_buf();
         let store = crate::fx_store::Store::open(&dir);
-        let mut p = crate::pane::Pane::recording(1, 80, 24);
-        p.screen = codex_screen();
-        p.fx_dirty = true;
+        let p = crate::pane::Pane::recording(1, 80, 24);
+        *p.screen() = codex_screen();
+        p.state().fx_dirty = true;
         let mut panes = HashMap::new();
         panes.insert(1, p);
         let jobs_read = std::cell::Cell::new(0);
@@ -587,9 +586,9 @@ mod tests {
         };
         detect(&store, &mut panes, true, Instant::now(), &|_| false, &job, &mut Vec::new());
         assert_eq!(panes[&1].fx_rules.name, "Shell", "not picked while effects are off");
-        assert!(!panes[&1].fx_dirty && panes[&1].fx_checked.is_none());
+        assert!(!panes[&1].state().fx_dirty && panes[&1].fx_checked.is_none());
         assert_eq!(jobs_read.get(), 0);
-        panes.get_mut(&1).unwrap().fx_dirty = true;
+        panes.get_mut(&1).unwrap().state().fx_dirty = true;
         detect(&store, &mut panes, false, Instant::now(), &|_| true, &job, &mut Vec::new());
         assert_eq!(panes[&1].fx_rules.name, "Codex", "picked once effects are on");
     }
@@ -607,9 +606,9 @@ mod tests {
         let dir = _td.to_path_buf();
         let store = crate::fx_store::Store::open(&dir);
         let mut p = crate::pane::Pane::recording(1, 80, 24);
-        p.screen = codex_screen();
+        *p.screen() = codex_screen();
         p.fx_pick = pick.map(str::to_string);
-        p.fx_dirty = true;
+        p.state().fx_dirty = true;
         let mut panes = HashMap::new();
         panes.insert(1, p);
         detect(&store, &mut panes, false, Instant::now(), &|_| true, &|_, _| None, &mut Vec::new());
@@ -639,7 +638,7 @@ mod tests {
         assert_eq!(panes[&1].fx_pick.as_deref(), Some("New"));
         assert_eq!(panes[&2].fx_pick.as_deref(), Some("Other"));
         assert_eq!(panes[&3].fx_pick, None);
-        assert!(panes[&1].fx_dirty && panes[&1].fx_checked.is_none(), "detection runs at once");
+        assert!(panes[&1].state().fx_dirty && panes[&1].fx_checked.is_none(), "detection runs at once");
         assert!(!rename_picks(&mut panes, "Old", "Newer"));
     }
 

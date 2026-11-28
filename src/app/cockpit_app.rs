@@ -53,8 +53,10 @@ impl App {
 
     fn session_fact(&self, pane: PaneId) -> Option<SessionFact> {
         let p = self.panes.get(&pane)?;
+        // The label reads the pane's title under its own lock.
+        let name = self.session_label(pane).0;
         let s = p.own();
-        Some(SessionFact { pane, stable_id: p.stable_id.clone(), name: self.session_label(pane).0, status: s.tab_status.clone(), exited: p.exited.is_some(), alt_screen: s.alt_screen(), ancestors: s.shell.job_ancestors.clone(), armed: self.status_watches.contains_key(&pane), role: self.member_role_prefix(pane) })
+        Some(SessionFact { pane, stable_id: p.stable_id.clone(), name, status: s.tab_status.clone(), exited: p.exited.is_some(), alt_screen: s.alt_screen(), ancestors: s.shell.job_ancestors.clone(), armed: self.status_watches.contains_key(&pane), role: self.member_role_prefix(pane) })
     }
 
     /// The Cockpit's snapshot: every window by number (current or parked, as `quickly_sources`

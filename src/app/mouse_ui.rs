@@ -18,7 +18,7 @@ impl App {
             advanced: self.globals.bool("AlternateMouseScroll"),
             profile_auto: profile.bool("Automatically Enable Alternate Mouse Scroll"),
             profile_vertical_only: profile.bool("Restrict Alternate Mouse Scroll to Vertical"),
-            term_1007: p.screen.alternate_scroll_mode(),
+            term_1007: p.screen().alternate_scroll_mode(),
         }
     }
 
@@ -249,10 +249,10 @@ impl App {
             o.terminal = true;
             let (col, row, _) = self.cell_at(id, rect, x, y);
             let point = self.grid_point(id, col, row);
-            o.image = self.panes.get(&id).is_some_and(|p| p.screen.term().grid()[point].image().is_some());
+            o.image = self.panes.get(&id).is_some_and(|p| p.screen().term().grid()[point].image().is_some());
             o.fold = self.fold_at_point(id, point).is_some();
             o.reporting = self.report_gate(id, mouse::Kind::Click);
-            o.program = self.panes.get(&id).and_then(|p| p.screen.pointer);
+            o.program = self.panes.get(&id).and_then(|p| p.screen().pointer);
         }
         Ok(o)
     }
@@ -307,8 +307,8 @@ impl App {
         let Some((id, rect)) = self.pane_at(x, y) else { return false };
         let (col, row, _) = self.cell_at(id, rect, x, y);
         let Some(p) = self.panes.get(&id) else { return false };
-        let line = row as i32 - p.screen.term().grid().display_offset() as i32;
-        crate::blocks::button_hit(&p.screen.buttons_on_line(line), col as usize).is_some()
+        let line = row as i32 - p.screen().term().grid().display_offset() as i32;
+        crate::blocks::button_hit(&p.screen().buttons_on_line(line), col as usize).is_some()
     }
 
     /// Takes the first-mouse flag of the window in front of the event: true once after a
@@ -428,7 +428,7 @@ impl App {
         let scale = self.scale() as f64;
         let cell_pt = (cw as f64 / scale, ch as f64 / scale);
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let mode = *p.screen.term().mode();
+        let mode = *p.screen().term().mode();
         let writable = p.exited.is_none() && !p.gateway;
         let decision = wheel::alternate(mode.contains(TermMode::ALT_SCREEN), writable, reporting, mods.alt, vertical, switches, strings_set);
         match decision {
@@ -928,7 +928,7 @@ mod tests {
         let b = body(MOD, "cell_at");
         assert!(b.contains("screen.logical_col("), "{b}");
         assert!(b.contains("right != rtl"), "the halves turn over in an RTL cell");
-        assert!(MOD.contains("screen.visual_col(row, col)"), "the copy-mode cursor draws at its visual cell");
+        assert!(MOD.contains("screen().visual_col(row, col)"), "the copy-mode cursor draws at its visual cell");
         assert!(include_str!("ime_ui.rs").contains("screen.visual_col("), "the IME area follows the order");
     }
 

@@ -264,10 +264,10 @@ impl App {
         // Named marks in every session, in screen order.
         for src in &s.sessions {
             let Some(p) = self.panes.get(&src.pane) else { continue };
-            let mut rows = p.screen.row_marks();
+            let mut rows = p.screen().row_marks();
             rows.sort_by_key(|(l, _)| *l);
             for (_, id) in rows {
-                if let Some(name) = p.screen.marks.records.get(&id).and_then(|m| m.name.clone()).filter(|n| !n.is_empty()) {
+                if let Some(name) = p.screen().marks.records.get(&id).and_then(|m| m.name.clone()).filter(|n| !n.is_empty()) {
                     s.named_marks.push((src.pane, id, name, Some(src.pane) == current));
                 }
             }
@@ -303,12 +303,21 @@ impl App {
     /// One session as Open Quickly scores it.
     fn session_source(&self, pane: PaneId, tab: &Tab, current: Option<PaneId>) -> Option<SessionSource> {
         let p = self.panes.get(&pane)?;
-        let sh = &p.own().shell;
-        let history = &sh.history[sh.history.len().saturating_sub(HISTORY_LIMIT)..];
-        let cwd = sh.cwd.clone().unwrap_or_default();
-        let host = sh.host.clone().unwrap_or_default();
-        let dirs = recent_distinct(history.iter().filter_map(|r| r.cwd.as_deref()).chain(std::iter::once(cwd.as_str())));
-        let hosts = recent_distinct(history.iter().filter_map(|r| r.host.as_deref()).chain(std::iter::once(host.as_str())));
+        let (cwd, host, dirs, hosts, commands, users, user_vars, pid, last_command) = {
+            let own = p.own();
+            let sh = &own.shell;
+            let history = &sh.history[sh.history.len().saturating_sub(HISTORY_LIMIT)..];
+            let cwd = sh.cwd.clone().unwrap_or_default();
+            let host = sh.host.clone().unwrap_or_default();
+            let dirs = recent_distinct(history.iter().filter_map(|r| r.cwd.as_deref()).chain(std::iter::once(cwd.as_str())));
+            let hosts = recent_distinct(history.iter().filter_map(|r| r.host.as_deref()).chain(std::iter::once(host.as_str())));
+            let commands = history.iter().map(|r| r.command.clone()).filter(|c| !c.is_empty()).collect();
+            let users = sh.user.iter().filter(|u| !u.is_empty()).cloned().collect();
+            let user_vars = sh.vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            let pid = sh.job.as_ref().map(|j| j.pid.to_string()).unwrap_or_default();
+            let last_command = history.last().map(|r| r.command.clone()).unwrap_or_default();
+            (cwd, host, dirs, hosts, commands, users, user_vars, pid, last_command)
+        };
         let profile = self.store.get(&self.store.shared_guid(&p.profile)).map(|pr| pr.name()).unwrap_or_default();
         Some(SessionSource {
             pane,
@@ -319,16 +328,16 @@ impl App {
             // title).
             tab_title: self.tab_title_text(tab),
             badge: self.badge_text(pane),
-            commands: history.iter().map(|r| r.command.clone()).filter(|c| !c.is_empty()).collect(),
+            commands,
             dirs,
             hosts,
-            users: sh.user.iter().filter(|u| !u.is_empty()).cloned().collect(),
+            users,
             profile,
             git_branch: self.git.get(&pane).and_then(|g| g.poller.state.as_ref()).map(|st| st.branch.clone()).unwrap_or_default(),
-            user_vars: sh.vars.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
-            pid: sh.job.as_ref().map(|j| j.pid.to_string()).unwrap_or_default(),
+            user_vars,
+            pid,
             cwd,
-            last_command: history.last().map(|r| r.command.clone()).unwrap_or_default(),
+            last_command,
             host,
         })
     }
@@ -415,14 +424,17 @@ impl App {
         }
         let out = (|| {
             let p = self.panes.get_mut(&pane).ok_or("the session is gone")?;
-            let g = p.screen.term().grid();
-            let first = g.history_size() - g.display_offset();
-            let last = first + g.screen_lines().max(1) - 1;
+            let (first, last) = {
+                let screen = p.screen();
+                let g = screen.term().grid();
+                let first = g.history_size() - g.display_offset();
+                (first, first + g.screen_lines().max(1) - 1)
+            };
             // Drawn from the pane's own screen, taken out for a moment (as Make Screenshot does).
-            let screen = std::mem::replace(&mut p.screen, crate::screen::Screen::new(1, 1));
+            let screen = std::mem::replace(&mut *p.screen(), crate::screen::Screen::new(1, 1));
             let drawn = self.render_lines(pane, &screen, first, last, false);
             if let Some(p) = self.panes.get_mut(&pane) {
-                p.screen = screen;
+                *p.screen() = screen;
             }
             drawn
         })();
@@ -507,7 +519,7 @@ impl App {
             }
             ItemKind::NamedMark { pane, mark } => {
                 self.reveal_pane(*pane);
-                let line = self.panes.get_mut(pane).and_then(|p| p.screen.marks_in_order().into_iter().find(|(_, m)| m.id == *mark).map(|(l, _)| l));
+                let line = self.panes.get_mut(pane).and_then(|p| p.screen().marks_in_order().into_iter().find(|(_, m)| m.id == *mark).map(|(l, _)| l));
                 if let Some(line) = line {
                     self.show_line(*pane, line, false);
                     self.mark_pos.insert(*pane, *mark);

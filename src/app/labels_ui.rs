@@ -134,16 +134,17 @@ impl App {
             return;
         }
         let Some(p) = self.panes.get(&id) else { return };
-        let lines = visible_url_lines(&p.screen);
-        let rows = find::visible_rows(&p.screen);
+        let lines = visible_url_lines(&*p.screen());
+        let rows = find::visible_rows(&*p.screen());
         let find_hits: Vec<(Match, String)> = if kind == "pick" {
             let matches = self.finds.get(&id).map(|f| f.results.matches.clone()).unwrap_or_default();
             matches
                 .into_iter()
                 .filter(|m| rows.contains(&m.start.row))
                 .map(|m| {
-                    let (a, b) = (super::find_ui::to_point(&p.screen, m.start), super::find_ui::to_point(&p.screen, m.end));
-                    (m, p.screen.term().bounds_to_string(a, b))
+                    let screen = p.screen();
+                    let (a, b) = (super::find_ui::to_point(&screen, m.start), super::find_ui::to_point(&screen, m.end));
+                    (m, screen.term().bounds_to_string(a, b))
                 })
                 .collect()
         } else {
@@ -159,11 +160,11 @@ impl App {
             if self.globals.bool("FindURLsRespectsSoftBoundaries") {
                 let Some(p) = self.panes.get(&id) else { return };
                 for (m, text) in items.iter_mut() {
-                    let Some((lo, hi)) = super::selection_ui::click_window(&p.screen, m.start.row, m.start.col) else { continue };
+                    let Some((lo, hi)) = super::selection_ui::click_window(&*p.screen(), m.start.row, m.start.col) else { continue };
                     if m.end.row != m.start.row || m.end.col < hi {
                         continue;
                     }
-                    let grid_rows = buffer_rows(&p.screen, m.start.row, EXTEND_ROWS);
+                    let grid_rows = buffer_rows(&*p.screen(), m.start.row, EXTEND_ROWS);
                     if let Some(((row, col), t)) = crate::seltools::extend_across_divider(&grid_rows, (0, m.start.col), (lo, hi), &re) {
                         m.end = Pos { row: m.start.row + row, col };
                         *text = t;

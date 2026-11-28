@@ -336,6 +336,7 @@ impl App {
     fn session_variables(&self, pane: PaneId, selection: bool, titles: bool) -> prompted::Vars {
         let mut v = prompted::Vars::default();
         let Some(p) = self.panes.get(&pane) else { return v };
+        let log_path = p.state().log.as_ref().and_then(|l| l.path()).map(|path| path.display().to_string());
         let s = p.own();
         let title = s.title().unwrap_or("Shell").to_string();
         let grid = s.term().grid();
@@ -347,13 +348,8 @@ impl App {
         let created = p.created.duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
         v.session.insert("creationTimeString", crate::session_log::creation_time_string(&crate::stamps::local(created)));
         v.session.insert("autoLogId", p.auto_log_id.to_string());
-        if let Some(path) = p.log.as_ref().and_then(|l| l.path()) {
-            v.session.insert("logFilename", path.display().to_string());
-        }
-        self.scope_variables(pane, &mut v, titles);
-        // iTerm2's gitBase on a workgroup's leader (13y1), from the live instance.
-        if let Some(base) = self.workgroups.git_base_of_leader(pane) {
-            v.session.insert("gitBase", base.to_string());
+        if let Some(path) = log_path {
+            v.session.insert("logFilename", path);
         }
         v.session.insert("columns", grid.columns().to_string());
         v.session.insert("rows", grid.screen_lines().to_string());
@@ -423,6 +419,13 @@ impl App {
         }
         for (k, val) in &s.shell.vars {
             v.user.insert(k.clone(), val.clone());
+        }
+        // The tab and window scopes read other panes' titles, this one's too: after its lock.
+        drop(s);
+        self.scope_variables(pane, &mut v, titles);
+        // iTerm2's gitBase on a workgroup's leader (13y1), from the live instance.
+        if let Some(base) = self.workgroups.git_base_of_leader(pane) {
+            v.session.insert("gitBase", base.to_string());
         }
         // Values the API set win over SetUserVar's until the script sets them null.
         v.user.extend(user_strings(self.api_vars.user(crate::api_vars::Scope::Session, &pane.to_string())));

@@ -32,8 +32,8 @@ impl App {
             let on = self.profile_of(id).is_some_and(|p| p.bool("Show Offscreen Command line"));
             let Some(p) = self.panes.get_mut(&id) else { continue };
             // No band over Instant Replay or a Filter or Zoom view: those marks are not the session's.
-            if on && p.replay.is_none() && p.live.is_none() {
-                let facts = p.screen.offscreen_facts();
+            if on && p.replay.is_none() && p.state().live.is_none() {
+                let facts = p.screen().offscreen_facts();
                 self.offscreen_prepared.insert(id, facts);
             }
         }
@@ -50,7 +50,8 @@ impl App {
         let prompts = self.offscreen_prepared.get(&id)?;
         let p = self.panes.get(&id)?;
         let profile = self.store.get(&p.profile)?;
-        let grid = p.screen.term().grid();
+        let screen = p.screen();
+        let grid = screen.term().grid();
         let offset = grid.display_offset();
         let facts = Facts {
             rows: grid.screen_lines(),
@@ -59,21 +60,23 @@ impl App {
             cursor_row: grid.cursor.point.line.0.max(0) as usize,
             enabled: profile.bool("Show Offscreen Command line"),
             for_current: profile.bool("Show Offscreen Command line for Current Command"),
-            alt_screen: p.screen.alt_screen(),
+            alt_screen: screen.alt_screen(),
             // The displayed grid's lines (S12: 13o's alternate screen has its own history).
             top_line: -(offset as i32),
             lines_above: grid.history_size().saturating_sub(offset),
             history_top: -(grid.history_size() as i32),
-            prompts: offscreen::displayed_prompts(p.screen.alt_screen(), prompts),
+            prompts: offscreen::displayed_prompts(screen.alt_screen(), prompts),
         };
+        drop(screen);
         let line = offscreen::command_line(&facts)?;
         let scale = self.scale();
         let outer = self.text_outer(id, rect);
         let band = offscreen::band_rect(outer, cell, scale);
         let text = self.text_rect(id, rect);
         let face = self.pane_faces.face(id).unwrap_or(crate::render::DEFAULT_FACE);
-        let colors = offscreen::band_colors(p.screen.palette.bg, p.screen.palette.fg);
-        scene::offscreen_band(frame, &p.screen, band, (text.x, band.y + offscreen::PADDING * scale), cell, line, colors, face, holes);
+        let screen = p.screen();
+        let colors = offscreen::band_colors(screen.palette.bg, screen.palette.fg);
+        scene::offscreen_band(frame, &screen, band, (text.x, band.y + offscreen::PADDING * scale), cell, line, colors, face, holes);
         Some(offscreen::band_pieces(band, holes).into_iter().map(|r| (r, line)).collect())
     }
 
@@ -193,7 +196,7 @@ mod tests {
         assert!(me.contains("self.pane_faces.face(id)") && me.contains("self.text_outer(id, rect)") && !me.contains("marks_in_order"));
         assert!(!me.contains("frame.overlay"), "never text in the overlay");
         // S12: the geometry is the displayed grid's and the prompts are dropped off the main screen.
-        assert!(me.contains("let grid = p.screen.term().grid();") && !me.contains("primary_grid"));
-        assert!(me.contains("prompts: offscreen::displayed_prompts(p.screen.alt_screen(), prompts),"));
+        assert!(me.contains("let grid = screen.term().grid();") && !me.contains("primary_grid"));
+        assert!(me.contains("prompts: offscreen::displayed_prompts(screen.alt_screen(), prompts),"));
     }
 }

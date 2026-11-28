@@ -417,15 +417,14 @@ impl App {
     pub(super) fn content(&mut self, pane: PaneId, kind: Kind, c: &Component) -> Content {
         // The session's `hostname`, `username` and `path` as `variables` reports them, read
         // directly: this runs every frame, and `variables` copies the selection.
-        let shell = self.panes.get(&pane).map(|p| &p.own().shell);
-        let reported_host = shell.and_then(|s| s.host.clone());
         let mut content = match kind {
             // `CLK`: one variant; a session with a remote's time shows it by the SSH knobs.
             Kind::Clock => Content::text(vec![session_clock(&c.knobs, self.panes.get(&pane).map(|p| &p.ssh_clock))]),
             // `VAR:169-202`: the replacement alone on this computer, else the host's
             // variants. The local host name stands in before shell integration reports one.
             Kind::HostName => {
-                let local = is_this_machine(reported_host.as_deref(), shell.and_then(|s| s.machine_id.as_deref()));
+                let (reported_host, machine) = self.own_shell(pane, |s| (s.host.clone(), s.machine_id.clone())).unwrap_or_default();
+                let local = is_this_machine(reported_host.as_deref(), machine.as_deref());
                 let host = reported_host.unwrap_or_else(super::aps_ui::local_host);
                 let replacement = knob_str(c, kind, ABBREVIATE_LOCALHOST_KEY).unwrap_or_default();
                 if !replacement.is_empty() && local { Content::text(vec![replacement]) } else { Content::text(sbt::host_variants(&host)) }
@@ -433,13 +432,13 @@ impl App {
             // `VAR:234-247`: the full name, always; this computer's user before shell
             // integration reports one.
             Kind::UserName => {
-                let user = shell.and_then(|s| s.user.clone()).unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default());
+                let user = self.own_shell(pane, |s| s.user.clone()).flatten().unwrap_or_else(|| std::env::var("USERNAME").unwrap_or_default());
                 let min_text = sbt::user_min_text(&user);
                 Content { min_text: (!min_text.is_empty()).then_some(min_text), ..Content::text(vec![user]) }
             }
             // `JOB:85-149`: [""] before the first job; U+2026 when every name is empty.
             Kind::JobName => {
-                let chain = shell.map_or_else(Vec::new, |s| job_chain(s.job.as_ref().map(|j| j.name.as_str()), &s.job_ancestors, s.job_root.as_deref()));
+                let chain = self.own_shell(pane, |s| job_chain(s.job.as_ref().map(|j| j.name.as_str()), &s.job_ancestors, s.job_root.as_deref())).unwrap_or_default();
                 Content::text(sbt::job_variants(&chain))
             }
             // `VAR:252-345`: home as `~`, compressed from the first component; empty when
@@ -447,7 +446,7 @@ impl App {
             Kind::CurrentDirectory => {
                 // A tmux pane's own directory stands in until shell integration reports one.
                 let tmux_cwd = || self.panes.get(&pane).and_then(|p| p.tmux_io()).map(|io| io.info.borrow().cwd.clone());
-                let raw = shell.and_then(|s| s.cwd.clone()).or_else(tmux_cwd).unwrap_or_default();
+                let raw = self.own_shell(pane, |s| s.cwd.clone()).flatten().or_else(tmux_cwd).unwrap_or_default();
                 let path = shown_path(&raw);
                 let home = crate::platform::paths::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
                 let display = sbt::display_dir(&path, &home);
@@ -551,6 +550,11 @@ impl App {
             content.icon = sbc::icon(kind);
         }
         content
+    }
+
+    /// `f` of the pane's own screen's shell state, read under its lock.
+    pub(super) fn own_shell<T>(&self, pane: PaneId, f: impl FnOnce(&crate::marks::Shell) -> T) -> Option<T> {
+        self.panes.get(&pane).map(|p| f(&p.own().shell))
     }
 
     /// A Composer field of the pane's bar: the layout's own (its own text, `Composer::field`)

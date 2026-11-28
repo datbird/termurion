@@ -97,9 +97,11 @@ impl App {
     /// Scrolls pane `id` so grid line `line` is at the top (or centered).
     pub(super) fn show_line(&mut self, id: PaneId, line: i32, center: bool) {
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let grid = p.screen.term().grid();
-        let want = offset_for(line, grid.screen_lines(), grid.history_size(), center) as i32;
-        let now = grid.display_offset() as i32;
+        let (want, now) = {
+            let screen = p.screen();
+            let grid = screen.term().grid();
+            (offset_for(line, grid.screen_lines(), grid.history_size(), center) as i32, grid.display_offset() as i32)
+        };
         p.scroll(Scroll::Delta(want - now));
     }
 
@@ -111,12 +113,12 @@ impl App {
     }
 
     fn top_visible_line(&self, id: PaneId) -> i32 {
-        self.panes.get(&id).map_or(0, |p| -(p.screen.term().grid().display_offset() as i32))
+        self.panes.get(&id).map_or(0, |p| -(p.screen().term().grid().display_offset() as i32))
     }
 
     pub(super) fn step_mark(&mut self, id: PaneId, forward: bool) {
         let Some(p) = self.panes.get_mut(&id) else { return };
-        let marks = p.screen.marks_in_order();
+        let marks = p.screen().marks_in_order();
         let lines: Vec<i32> = marks.iter().map(|(l, _)| *l).collect();
         let from = self.mark_pos.get(&id).and_then(|m| marks.iter().find(|(_, x)| x.id == *m)).map(|(l, _)| *l);
         let Some(line) = marks::next_mark(&lines, from, forward) else { return };
@@ -128,8 +130,8 @@ impl App {
             // A command mark goes to the top, with its command selected.
             self.show_line(id, line, false);
             let range = mark.command_range.and_then(|(a, b)| {
-                let p = self.panes.get(&id)?;
-                Some((p.screen.resolve(a)?, p.screen.resolve(b)?))
+                let screen = self.panes.get(&id)?.screen();
+                Some((screen.resolve(a)?, screen.resolve(b)?))
             });
             if let Some((a, b)) = range {
                 let b = if b.column.0 > 0 { Point::new(b.line, b.column - 1) } else { b };
@@ -154,13 +156,13 @@ impl App {
             "saveScrollPosition:" => {
                 let line = self.top_visible_line(id);
                 if let Some(p) = self.panes.get_mut(&id) {
-                    let m = p.screen.set_manual_mark(line, None);
+                    let m = p.screen().set_manual_mark(line, None);
                     self.mark_pos.insert(id, m);
                 }
             }
             "addNamedMark:" => self.open_named_mark_prompt(id, event_loop),
             "jumpToSavedScrollPosition:" => {
-                let last = self.panes.get_mut(&id).and_then(|p| p.screen.marks_in_order().last().map(|(l, m)| (*l, m.id)));
+                let last = self.panes.get_mut(&id).and_then(|p| p.screen().marks_in_order().last().map(|(l, m)| (*l, m.id)));
                 if let Some((line, m)) = last {
                     self.mark_pos.insert(id, m);
                     self.show_line(id, line, false);
@@ -175,13 +177,13 @@ impl App {
                 }
             }
             "selectOutputOfLastCommand:" => {
-                if let Some(r) = self.panes.get(&id).and_then(|p| p.screen.last_output_range()) {
+                if let Some(r) = self.panes.get(&id).and_then(|p| p.screen().last_output_range()) {
                     self.select(id, r);
                     self.copy_on_selection(id);
                 }
             }
             "selectCurrentCommand:" => {
-                if let Some(r) = self.panes.get(&id).and_then(|p| p.screen.last_command_range()) {
+                if let Some(r) = self.panes.get(&id).and_then(|p| p.screen().last_command_range()) {
                     self.select(id, r);
                     self.copy_on_selection(id);
                 }
@@ -259,13 +261,13 @@ impl App {
                             // The note "Named Mark <name>" follows the name (`PS:16775-16822`).
                             Some(mark) => {
                                 if let Some(p) = self.panes.get_mut(&pane) {
-                                    p.screen.rename_named_mark(mark, Some(name));
+                                    p.screen().rename_named_mark(mark, Some(name));
                                 }
                             }
                             None => {
                                 let line = self.top_visible_line(pane);
                                 if let Some(p) = self.panes.get_mut(&pane) {
-                                    let m = p.screen.set_named_mark(line, &name);
+                                    let m = p.screen().set_named_mark(line, &name);
                                     self.mark_pos.insert(pane, m);
                                 }
                             }
@@ -294,7 +296,7 @@ impl App {
         let offscreen = self.globals.bool("Alert On Marks in Offscreen Sessions");
         let mut alerts = Vec::new();
         for (id, p) in self.panes.iter_mut() {
-            let screen = p.own_mut();
+            let mut screen = p.own_mut();
             if !screen.take_new_mark() {
                 continue;
             }
@@ -359,7 +361,7 @@ impl App {
                 Some(rows) => rows.iter().enumerate().map(|(i, (g, t))| (i as u32, Some(format!("{g}\u{0}{t}")))).collect(),
                 None => focused
                     .and_then(|id| self.panes.get(&id))
-                    .map(|p| p.screen.marks.records.values().filter(|m| m.name.is_some()).map(|m| (m.id, m.name.clone())).collect())
+                    .map(|p| p.screen().marks.records.values().filter(|m| m.name.is_some()).map(|m| (m.id, m.name.clone())).collect())
                     .unwrap_or_default(),
             },
         );
@@ -368,7 +370,7 @@ impl App {
         }
         let browser_rows = browser.unwrap_or_default();
         let browser_pane = !browser_rows.is_empty() || focused.is_some_and(|id| self.is_browser_pane(id));
-        let items = if browser_pane { Vec::new() } else { focused.and_then(|id| self.panes.get_mut(&id)).map(|p| named_marks(&p.screen.marks_in_order())).unwrap_or_default() };
+        let items = if browser_pane { Vec::new() } else { focused.and_then(|id| self.panes.get_mut(&id)).map(|p| named_marks(&p.screen().marks_in_order())).unwrap_or_default() };
         let Some(bar) = &mut self.menu_bar else { return };
         bar.named_key = key;
         if bar.named_items == items && bar.named_browser == browser_rows {
@@ -403,7 +405,7 @@ impl App {
         }
         let Some(mark) = menu_id.strip_prefix(NAMED_MARK_ID).and_then(|n| n.parse::<u32>().ok()) else { return false };
         let Some(id) = self.focused_id() else { return true };
-        let line = self.panes.get_mut(&id).and_then(|p| p.screen.marks_in_order().into_iter().find(|(_, m)| m.id == mark).map(|(l, _)| l));
+        let line = self.panes.get_mut(&id).and_then(|p| p.screen().marks_in_order().into_iter().find(|(_, m)| m.id == mark).map(|(l, _)| l));
         if let Some(line) = line {
             self.show_line(id, line, false);
             self.mark_pos.insert(id, mark);

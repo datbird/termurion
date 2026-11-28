@@ -28,13 +28,16 @@ impl App {
     pub(super) fn output_menu_key(&self) -> OutputMenuKey {
         let focused = self.tabs.get(self.active).map(|t| t.focused);
         let pane = focused.and_then(|id| self.panes.get(&id));
-        let epochs = self.panes.values().fold(0u64, |sum, p| sum.wrapping_add(p.own().menu_epoch()).wrapping_add(p.screen.menu_epoch()));
+        let epochs = self.panes.values().fold(0u64, |sum, p| {
+            let st = p.state();
+            sum.wrapping_add(st.own().menu_epoch()).wrapping_add(st.screen.menu_epoch())
+        });
         OutputMenuKey {
             focused,
             epochs,
             exited: pane.map(|p| p.ended || p.exited.is_some()),
-            logging: pane.map(|p| p.log.is_some()),
-            selection: pane.is_some_and(|p| has_selection(p.own())),
+            logging: pane.map(|p| p.state().log.is_some()),
+            selection: pane.is_some_and(|p| has_selection(&p.own())),
             transfers: self.transfers.generation(),
             menus_dirty: self.menus_dirty,
             auto_composer: self.auto_composer_checked(),

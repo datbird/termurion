@@ -82,10 +82,13 @@ impl App {
     fn enter_copy_mode(&mut self, id: PaneId) {
         self.educate_about_copy_mode();
         let Some(p) = self.panes.get(&id) else { return };
-        let term = p.screen.term();
-        let at = match term.selection.as_ref().and_then(|s| s.to_range(term)) {
-            Some(r) => to_pos(&p.screen, r.end),
-            None => to_pos(&p.screen, term.grid().cursor.point),
+        let at = {
+            let screen = p.screen();
+            let term = screen.term();
+            match term.selection.as_ref().and_then(|s| s.to_range(term)) {
+                Some(r) => to_pos(&screen, r.end),
+                None => to_pos(&screen, term.grid().cursor.point),
+            }
         };
         self.copy_modes.insert(id, State::new(at));
         self.belt_yield_keys();
@@ -101,8 +104,9 @@ impl App {
             let m = self.mods;
             let backward = name.as_deref().and_then(|n| copymode::auto_enter(n, m.shift, m.alt, m.ctrl, m.cmd));
             let selection = self.panes.get(&id).and_then(|p| {
-                let term = p.screen.term();
-                term.selection.as_ref().and_then(|s| s.to_range(term)).map(|r| (to_pos(&p.screen, r.start), to_pos(&p.screen, r.end)))
+                let screen = p.screen();
+                let term = screen.term();
+                term.selection.as_ref().and_then(|s| s.to_range(term)).map(|r| (to_pos(&screen, r.start), to_pos(&screen, r.end)))
             });
             let (Some(backward), Some((a, b)), true) = (backward, selection, self.globals.bool("EnterCopyModeAutomatically")) else {
                 return false;
@@ -153,13 +157,14 @@ impl App {
         for key in keys {
             let (Some(mut state), Some(p)) = (self.copy_modes.remove(&id), self.panes.get_mut(&id)) else { return };
             let outcome = {
-                let grid = p.screen.term().grid();
+                let screen = p.screen();
+                let grid = screen.term().grid();
                 let (hist, cols, lines) = (grid.history_size(), grid.columns(), grid.screen_lines());
                 let line = |r: usize| {
                     let l = Line(r as i32 - hist as i32);
                     (0..cols).map(|c| grid[l][Column(c)].c).collect::<Vec<char>>()
                 };
-                let mut marks: Vec<usize> = p.screen.row_marks().iter().map(|(l, _)| (l + hist as i32) as usize).collect();
+                let mut marks: Vec<usize> = screen.row_marks().iter().map(|(l, _)| (l + hist as i32) as usize).collect();
                 marks.dedup();
                 let ctx = copymode::Ctx { rows: hist + lines, cols, view_top: hist - grid.display_offset(), view_rows: lines, marks: &marks, line: &line };
                 state.key(key, &ctx)
@@ -178,12 +183,13 @@ impl App {
                             Kind::Line => SelectionType::Lines,
                             Kind::Box => SelectionType::Block,
                         };
-                        let mut sel = Selection::new(ty, to_point(&p.screen, a), Side::Left);
-                        sel.update(to_point(&p.screen, b), Side::Right);
+                        let screen = p.screen();
+                        let mut sel = Selection::new(ty, to_point(&screen, a), Side::Left);
+                        sel.update(to_point(&screen, b), Side::Right);
                         sel
                     });
                     p.set_selection(sel, mode);
-                    let line = to_point(&p.screen, state.cursor).line.0;
+                    let line = to_point(&*p.screen(), state.cursor).line.0;
                     super::find_ui::show_line(p, line);
                 }
                 Outcome::Scroll(n) => p.scroll(Scroll::Delta(-n)),
@@ -216,8 +222,9 @@ impl App {
     pub(super) fn copy_cursor_on_screen(&self, id: PaneId) -> Option<(usize, usize, bool)> {
         let state = self.copy_modes.get(&id)?;
         let p = self.panes.get(&id)?;
-        let pt: Point = to_point(&p.screen, state.cursor);
-        let grid = p.screen.term().grid();
+        let pt: Point = to_point(&*p.screen(), state.cursor);
+        let screen = p.screen();
+        let grid = screen.term().grid();
         let row = pt.line.0 + grid.display_offset() as i32;
         (row >= 0 && (row as usize) < grid.screen_lines()).then_some((row as usize, state.cursor.col, state.anchor.is_some()))
     }

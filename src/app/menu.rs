@@ -522,7 +522,7 @@ impl App {
     /// checks show for the focused pane (`sync_checks`), for the pane the menu is for.
     pub(super) fn terminal_state_on(&self, pane: PaneId) -> Vec<String> {
         let Some(p) = self.panes.get(&pane) else { return Vec::new() };
-        let mode = *p.screen.term().mode();
+        let mode = *p.screen().term().mode();
         let screen = p.own();
         let kb = screen.keyboard();
         let mut on: Vec<String> = TOGGLES.iter().filter(|(_, _, _, flag)| mode.intersects(*flag)).map(|(label, ..)| (*label).to_string()).collect();
@@ -805,7 +805,7 @@ impl App {
                 item.set_enabled(!tip_showing);
             }
         }
-        let mode = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| *p.screen.term().mode());
+        let mode = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| *p.screen().term().mode());
         let Some(bar) = &self.menu_bar else { return };
         for (label, _, _, flag) in TOGGLES {
             if let Some(c) = bar.checks.get(label) {
@@ -813,7 +813,7 @@ impl App {
             }
         }
         let screen = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| p.own());
-        let kb = screen.map(|s| s.keyboard());
+        let kb = screen.as_ref().map(|s| s.keyboard());
         let check = |label: &str, on: bool| {
             if let Some(c) = bar.checks.get(label) {
                 c.set_checked(on);
@@ -826,12 +826,13 @@ impl App {
             check(label, kb.is_some_and(|k| k.kitty & bit != 0));
         }
         for (label, level) in LEVELS {
-            check(label, screen.is_some_and(|s| s.level() == level));
+            check(label, screen.as_ref().is_some_and(|s| s.level() == level));
         }
-        check("Literal Controls", screen.is_some_and(|s| s.keys.literal));
+        check("Literal Controls", screen.as_ref().is_some_and(|s| s.keys.literal));
+        drop(screen);
         check("Size Changes Update Profile", self.globals.bool(fonts_ui::SIZE_CHANGES_AFFECT_PROFILE));
         // Log to File: disabled with no session or an ended one, checked while logging.
-        let (log_enabled, log_on) = super::log_ui::log_menu_state(self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| (p.ended || p.exited.is_some(), p.log.is_some())));
+        let (log_enabled, log_on) = super::log_ui::log_menu_state(self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| (p.ended || p.exited.is_some(), p.state().log.is_some())));
         if let Some(c) = bar.checks.get("Log to File") {
             c.set_enabled(log_enabled);
         }
@@ -1264,7 +1265,7 @@ impl App {
                 self.menus_dirty = true;
             }
             "pasteSelection:" => {
-                let text = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).and_then(|p| p.screen.selection_text());
+                let text = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).and_then(|p| p.screen().selection_text());
                 if let (Some(text), Some(id)) = (text, self.focused_id()) {
                     self.user_paste(id, &text, crate::broadcast::Write::Paste);
                 }
@@ -1272,11 +1273,15 @@ impl App {
             "selectAll:" => {
                 if let Some(p) = self.focused_pane() {
                     // A selected command restricts Select All to its rows (`TV:3793-3814`).
-                    let region = if p.live.is_none() { p.search_region() } else { None };
-                    let term = p.screen.term();
-                    let (first, last) = crate::cmdsel::select_all_lines(region, term.grid().history_size(), term.screen_lines());
+                    let region = if p.state().live.is_none() { p.search_region() } else { None };
+                    let (history, lines, cols) = {
+                        let screen = p.screen();
+                        let term = screen.term();
+                        (term.grid().history_size(), term.screen_lines(), term.columns())
+                    };
+                    let (first, last) = crate::cmdsel::select_all_lines(region, history, lines);
                     let top = Point::new(Line(first), Column(0));
-                    let bottom = Point::new(Line(last), Column(term.columns() - 1));
+                    let bottom = Point::new(Line(last), Column(cols - 1));
                     let mut sel = Selection::new(SelectionType::Lines, top, Side::Left);
                     sel.update(bottom, Side::Right);
                     p.set_selection(Some(sel), crate::seltext::Mode::Line);
@@ -1301,41 +1306,43 @@ impl App {
                     self.ir_advance(-1, event_loop);
                 }
             }
-            "clearScrollbackBuffer:" => self.focused_pane().map_or((), |p| p.screen.clear(true)),
+            "clearScrollbackBuffer:" => self.focused_pane().map_or((), |p| p.screen().clear(true)),
             "reset:" => self.clear_or_reset(false),
-            "terminalStateReset:" => self.focused_pane().map_or((), |p| p.screen.soft_reset()),
+            "terminalStateReset:" => self.focused_pane().map_or((), |p| p.screen().soft_reset()),
             "resetCharset:" => {
                 if let Some(p) = self.focused_pane() {
-                    let term = p.screen.term_mut();
+                    let mut screen = p.screen();
+                    let term = screen.term_mut();
                     term.configure_charset(CharsetIndex::G0, StandardCharset::Ascii);
                     term.set_active_charset(CharsetIndex::G0);
                 }
             }
             "terminalStateToggleLiteralMode:" => {
                 if let Some(p) = self.focused_pane() {
-                    p.screen.keys.literal = !p.screen.keys.literal;
+                    let mut screen = p.screen();
+                    screen.keys.literal = !screen.keys.literal;
                 }
             }
             "terminalStateSetEmulationLevel:" => {
                 if let (Some((_, level)), Some(p)) = (LEVELS.iter().find(|l| l.0 == label), self.focused_pane()) {
-                    p.screen.set_level(*level);
+                    p.screen().set_level(*level);
                 }
             }
             s if s.starts_with("terminalStateToggle") && KEY_MODES.iter().any(|m| m.0 == label) => {
                 if let (Some((_, mode)), Some(p)) = (KEY_MODES.iter().find(|m| m.0 == label), self.focused_pane()) {
-                    p.screen.set_key_mode(*mode);
+                    p.screen().set_key_mode(*mode);
                 }
             }
             s if s.starts_with("terminalStateToggle") && KITTY_FLAGS.iter().any(|m| m.0 == label) => {
                 if let (Some((_, bit)), Some(p)) = (KITTY_FLAGS.iter().find(|m| m.0 == label), self.focused_pane()) {
-                    p.screen.toggle_kitty_flag(*bit);
+                    p.screen().toggle_kitty_flag(*bit);
                 }
             }
             s if s.starts_with("terminalStateToggle") => {
                 if let Some((_, on, off, flag)) = TOGGLES.iter().find(|t| t.0 == label)
                     && let Some(p) = self.focused_pane() {
-                        let now = p.screen.term().mode().intersects(*flag);
-                        p.screen.feed(if now { off.as_bytes() } else { on.as_bytes() });
+                        let now = p.screen().term().mode().intersects(*flag);
+                        p.screen().feed(if now { off.as_bytes() } else { on.as_bytes() });
                     }
             }
             "biggerFont:" => self.adjust_font_size(1),
@@ -1436,8 +1443,8 @@ impl App {
         use crate::save_panel::{self as sp, Format};
         let Some(id) = self.tabs.get(self.active).map(|t| t.focused) else { return };
         let Some(p) = self.panes.get(&id) else { return };
-        let selected = if selection_only { p.screen.selection_text().filter(|t| !t.is_empty()) } else { None };
-        if selected.is_none() && p.screen.all_text().trim().is_empty() {
+        let selected = if selection_only { p.screen().selection_text().filter(|t| !t.is_empty()) } else { None };
+        if selected.is_none() && p.screen().all_text().trim().is_empty() {
             return;
         }
         let now = crate::stamps::local(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
@@ -1448,20 +1455,25 @@ impl App {
         let Some(p) = self.panes.get(&id) else { return };
         let bytes = match (pick.format, selected) {
             (Format::Rtf, _) => {
-                let grid = p.screen.term().grid();
+                let screen = p.screen();
+                let grid = screen.term().grid();
                 let (top, last) = (-(grid.history_size() as i32), grid.screen_lines() as i32 - 1);
-                let mut rows = crate::styled_copy::runs_of_lines(&p.screen, top, last);
-                rows.truncate(p.screen.all_text().lines().count());
+                let mut rows = crate::styled_copy::runs_of_lines(&screen, top, last);
+                rows.truncate(screen.all_text().lines().count());
                 if pick.timestamps {
-                    sp::stamp_rows(&mut rows, &sp::all_text_times(&p.screen), p.screen.palette.fg, p.screen.palette.bg);
+                    sp::stamp_rows(&mut rows, &sp::all_text_times(&screen), screen.palette.fg, screen.palette.bg);
                 }
+                drop(screen);
                 let font = self.profile_of(id).map(|pr| pr.font("Normal Font")).unwrap_or(crate::profile::FontSpec { family: "Cascadia Mono".into(), size_pt: 12.0, features: Default::default() });
                 crate::styled_copy::rtf(&rows, &font.family, font.size_pt, crate::styled_copy::StyleOptions::from_globals(&self.globals)).into_bytes()
             }
-            (Format::Text, Some(text)) if pick.timestamps => sp::stamp_lines(&text, &crate::styled_copy::selection_line_times(&p.screen)).into_bytes(),
+            (Format::Text, Some(text)) if pick.timestamps => sp::stamp_lines(&text, &crate::styled_copy::selection_line_times(&*p.screen())).into_bytes(),
             (Format::Text, Some(text)) => text.into_bytes(),
-            (Format::Text, None) if pick.timestamps => sp::stamp_lines(&p.screen.all_text(), &sp::all_text_times(&p.screen)).into_bytes(),
-            (Format::Text, None) => p.screen.all_text().into_bytes(),
+            (Format::Text, None) if pick.timestamps => {
+                let screen = p.screen();
+                sp::stamp_lines(&screen.all_text(), &sp::all_text_times(&screen)).into_bytes()
+            }
+            (Format::Text, None) => p.screen().all_text().into_bytes(),
         };
         match crate::localfs::write(&pick.path, bytes) {
             Ok(()) => self.banners.clear("save-text"),

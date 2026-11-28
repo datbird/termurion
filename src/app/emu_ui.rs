@@ -154,13 +154,14 @@ impl App {
         self.enter_pane_window(pane);
         let Some(hwnd) = self.hwnd() else { return };
         let Some(p) = self.panes.get(&pane) else { return };
-        let screen = &p.screen;
+        let screen = p.screen();
         let mut rows = match job {
-            crate::screen::PrintJob::Screen => crate::print::rows(screen, crate::print::What::Screen),
+            crate::screen::PrintJob::Screen => crate::print::rows(&screen, crate::print::What::Screen),
             crate::screen::PrintJob::Text(t) => crate::print::text_rows(t, screen.palette.fg, screen.palette.bg),
         };
         let cols = { use alacritty_terminal::grid::Dimensions; screen.term().columns() };
         let title = screen.title().unwrap_or("Termurion").to_string();
+        drop(screen);
         let font = self.profile_of(pane).map(|pr| pr.font("Normal Font")).unwrap_or(crate::profile::FontSpec { family: "Cascadia Mono".into(), size_pt: 12.0, features: Default::default() });
         let stored = self.globals.bool("Print In Black And White");
         let mut bw = stored;
@@ -224,10 +225,15 @@ impl App {
     /// was dropped on pane B must not leave A hovering: 13o parked minor).
     pub(super) fn dnd_exit_hovering(&mut self, keep: Option<PaneId>) {
         for p in self.panes.values_mut().filter(|p| Some(p.id) != keep) {
-            if p.own().dnd.hovering() {
+            let hovering = p.own().dnd.hovering();
+            if hovering {
                 // A screen that lost trust since is not told anything.
-                let replies = if p.own().dnd_accepting() { p.own_mut().dnd.drag_exited() } else { Vec::new() };
-                p.own_mut().dnd.forget_hover();
+                let replies = {
+                    let mut own = p.own_mut();
+                    let replies = if own.dnd_accepting() { own.dnd.drag_exited() } else { Vec::new() };
+                    own.dnd.forget_hover();
+                    replies
+                };
                 Self::dnd_send(p, replies);
             }
         }

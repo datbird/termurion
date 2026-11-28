@@ -115,8 +115,9 @@ impl App {
     /// The inline image under `point` and what it offers (`imageInfoAtCoord:`).
     fn image_at(&self, id: PaneId, point: Point) -> Option<(u32, ImageFacts)> {
         let p = self.panes.get(&id)?;
-        let tile = p.screen.term().grid()[point].image()?;
-        let img = p.screen.images.by_id.get(&tile.image)?;
+        let tile = p.screen().term().grid()[point].image()?;
+        let screen = p.screen();
+        let img = screen.images.by_id.get(&tile.image)?;
         Some((tile.image, ImageFacts { broken: img.broken, animated: img.frames.len() > 1, paused: img.paused.is_some() }))
     }
 
@@ -126,13 +127,13 @@ impl App {
         if self.cell_is_selected(id, point) {
             return;
         }
-        let saved = self.panes.get(&id).map(|p| p.screen.subs()).unwrap_or_default();
+        let saved = self.panes.get(&id).map(|p| p.screen().subs()).unwrap_or_default();
         if self.smart_select(id, point, false).is_none() {
             self.select_word_at(id, point);
         }
         if self.selected_text(id).is_none_or(|t| t.trim().is_empty())
             && let Some(p) = self.panes.get_mut(&id)
-                && (saved.is_empty() || !p.screen.set_subs(saved)) {
+                && (saved.is_empty() || !p.screen().set_subs(saved)) {
                     p.clear_selection();
                 }
     }
@@ -219,23 +220,25 @@ impl App {
     fn context_marks(&self, id: PaneId, point: Point, c: &mut Ctx, pend: &mut CtxPending) {
         let Some(p) = self.panes.get(&id) else { return };
         let line = point.line.0;
-        if let Some(f) = p.screen.fold_at(line) {
+        if let Some(f) = p.screen().fold_at(line) {
             c.fold = Fold::Unfold;
             pend.fold = Some(f);
         }
-        let on_line = p.screen.term().grid()[Line(line)].mark();
+        let on_line = p.screen().term().grid()[Line(line)].mark();
         if on_line != 0
-            && let Some(m) = p.screen.command_mark(on_line) {
+            && let Some(m) = p.screen().command_mark(on_line) {
                 c.command_info = !m.command.trim().is_empty();
                 c.mark_name = m.name.clone();
                 pend.mark = Some(m.id);
             }
         if c.fold == Fold::None {
             // The command at or above the line folds when it has output the fold can take (`CMH:255-266`).
-            let cursor = p.screen.term().grid().cursor.point.line.0;
-            let foldable = p.screen.prompt_at_or_before(line).filter(|&m| p.screen.command_record(m).is_some_and(|r| !r.command.trim().is_empty())).filter(|&m| {
-                p.screen.output_range_of(m).is_some_and(|(a, b)| !(a.line.0..=b.line.0).contains(&cursor) && p.screen.fold_at(a.line.0).is_none())
+            let screen = p.screen();
+            let cursor = screen.term().grid().cursor.point.line.0;
+            let foldable = screen.prompt_at_or_before(line).filter(|&m| screen.command_record(m).is_some_and(|r| !r.command.trim().is_empty())).filter(|&m| {
+                screen.output_range_of(m).is_some_and(|(a, b)| !(a.line.0..=b.line.0).contains(&cursor) && screen.fold_at(a.line.0).is_none())
             });
+            drop(screen);
             if foldable.is_some() {
                 c.fold = Fold::Fold;
                 pend.foldable = foldable;
@@ -245,7 +248,7 @@ impl App {
 
     /// The selection's facts: its helpers, replacements, one-cell description, the Download title and the web items.
     fn context_selection(&mut self, id: PaneId, c: &mut Ctx, pend: &mut CtxPending) {
-        let columns = self.panes.get(&id).map_or(0, |p| p.screen.term().columns());
+        let columns = self.panes.get(&id).map_or(0, |p| p.screen().term().columns());
         let sel = self.selected_text(id).filter(|t| !t.is_empty());
         let len = sel.as_ref().map_or(0, |t| t.chars().count());
         c.has_selection = sel.is_some();
@@ -265,7 +268,8 @@ impl App {
         // One selected cell is described (`CMH:507-523`).
         if let (Some((a, b)), Some(p)) = (self.selection_pos(id), self.panes.get(&id))
             && a == b {
-                c.char_description = ctx_menu::char_description(&p.screen.term().grid()[to_point(&p.screen, a)]);
+                let screen = p.screen();
+                c.char_description = ctx_menu::char_description(&screen.term().grid()[to_point(&screen, a)]);
             }
         // Download (`CMH:528-548`): Termurion's file transfer is the SSH integration's, so the item
         // is enabled only when this pane's conductor can take the path.
@@ -318,8 +322,8 @@ impl App {
     /// The hidden annotations covering `point` (`hasOpenAnnotationInRange:`, `CMH:355-364`).
     fn hidden_notes_at(&self, id: PaneId, point: Point) -> Vec<u32> {
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
-        let at = to_pos(&p.screen, point);
-        self.note_cells(id).into_iter().filter(|(m, nid, _)| m.start <= at && at <= m.end && p.screen.notes.by_id.get(nid).is_some_and(|n| n.hidden)).map(|(_, nid, _)| nid).collect()
+        let at = to_pos(&*p.screen(), point);
+        self.note_cells(id).into_iter().filter(|(m, nid, _)| m.start <= at && at <= m.end && p.screen().notes.by_id.get(nid).is_some_and(|n| n.hidden)).map(|(_, nid, _)| nid).collect()
     }
 
     /// A pick from the right-click menu's own items. Returns false for other ids.
@@ -383,7 +387,7 @@ impl App {
             }
         } else if item == "removemark" {
             if let (Some(m), Some(p)) = (pend.mark, self.panes.get_mut(&pend.pane)) {
-                p.screen.rename_named_mark(m, None);
+                p.screen().rename_named_mark(m, None);
             }
         } else if let Some(i) = item.strip_prefix("selecttab:").and_then(|n| n.parse::<usize>().ok()) {
             if i < self.tabs.len() {
@@ -438,7 +442,7 @@ impl App {
         } else if item == "reveal" {
             if let Some(point) = pend.point {
                 for n in self.hidden_notes_at(pend.pane, point) {
-                    if let Some(entry) = self.panes.get_mut(&pend.pane).and_then(|p| p.screen.notes.by_id.get_mut(&n)) {
+                    if let Some(p) = self.panes.get_mut(&pend.pane) && let Some(entry) = p.screen().notes.by_id.get_mut(&n) {
                         entry.hidden = false;
                     }
                 }
@@ -491,7 +495,8 @@ impl App {
 
     /// The first frame of an image as RGBA, with its size.
     fn image_pixels(&self, pane: PaneId, img: u32) -> Option<(u32, u32, Vec<u8>, Option<String>)> {
-        let i = self.panes.get(&pane)?.screen.images.by_id.get(&img)?;
+        let screen = self.panes.get(&pane)?.screen();
+        let i = screen.images.by_id.get(&img)?;
         let frame = i.frames.get(i.paused.unwrap_or(0).min(i.frames.len().saturating_sub(1)))?;
         Some((i.width_px, i.height_px, frame.rgba.as_ref().clone(), i.filename.clone()))
     }
@@ -500,7 +505,7 @@ impl App {
     fn context_image_picked(&mut self, item: &str, pend: &CtxPending) {
         let Some(img) = pend.image else { return };
         if item == "img.animation" {
-            if let Some(i) = self.panes.get_mut(&pend.pane).and_then(|p| p.screen.images.by_id.get_mut(&img)) {
+            if let Some(p) = self.panes.get_mut(&pend.pane) && let Some(i) = p.screen().images.by_id.get_mut(&img) {
                 i.paused = if i.paused.is_some() { None } else { Some(0) };
             }
             return;

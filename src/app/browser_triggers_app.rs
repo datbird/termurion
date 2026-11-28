@@ -147,7 +147,7 @@ impl App {
                     let param = if bt::resolves_parameter(&t.action) {
                         let resolved = {
                             let screen = self.panes.get(&pane).map(|p| p.own());
-                            let var = |n: &str| screen.and_then(|s| s.trigger_var(n, -1));
+                            let var = |n: &str| screen.as_ref().and_then(|s| s.trigger_var(n, -1));
                             bt::resolve(&t.parameter, &bt::captures(&m), interpolated, &var)
                         };
                         match resolved {

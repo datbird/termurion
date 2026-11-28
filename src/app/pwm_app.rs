@@ -642,7 +642,7 @@ impl App {
             OpenDecision::AnswerNone => return false, // the challenge ends with None; the open manager stays
         }
         // `canOpenPasswordManager`: not while that session's probe runs (a terminal session's probe).
-        if session && pane.and_then(|p| self.panes.get(&p)).and_then(|p| p.echo_probe.as_ref()).is_some_and(Probe::active) {
+        if session && pane.and_then(|p| self.panes.get(&p)).is_some_and(|p| p.state().echo_probe.as_ref().is_some_and(Probe::active)) {
             return true;
         }
         // It would be a shame to send a focus report to a password prompt.
@@ -1068,7 +1068,7 @@ impl App {
         pane.no_focus_reports = true_holds(pane.id, self.pwm.entries.contains_key(&pane.id), &self.pwm.holds, windows);
         let waited = self.pwm.entries.contains_key(&pane.id) || self.pwm.rounds.iter().any(|r| r.panes.contains(&pane.id));
         if !waited {
-            pane.echo_probe = None;
+            pane.state().echo_probe = None;
         }
     }
 
@@ -1576,9 +1576,9 @@ impl App {
             self.pwm_reply(r);
         }
         let now = Instant::now();
-        let due: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.echo_probe.as_ref().and_then(Probe::due).is_some_and(|d| now >= d)).map(|(id, _)| *id).collect();
+        let due: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.state().echo_probe.as_ref().and_then(Probe::due).is_some_and(|d| now >= d)).map(|(id, _)| *id).collect();
         for id in due {
-            let outs = self.panes.get_mut(&id).and_then(|p| p.echo_probe.as_mut()).map(|p| p.tick(now)).unwrap_or_default();
+            let outs = self.panes.get_mut(&id).and_then(|p| p.state().echo_probe.as_mut().map(|p| p.tick(now))).unwrap_or_default();
             self.probe_outs(id, outs);
         }
         // A session that went away takes its waiting password with it.
@@ -1588,7 +1588,7 @@ impl App {
         }
         self.check_rounds();
         self.tick_password_input();
-        self.panes.values().filter_map(|p| p.echo_probe.as_ref().and_then(Probe::due)).min()
+        self.panes.values().filter_map(|p| p.state().echo_probe.as_ref().and_then(Probe::due)).min()
     }
 
     /// Password prompt detection (`PTYSession.m:7657-7682`): the job watcher (local panes)
@@ -1643,7 +1643,7 @@ impl App {
         let (col, row, _) = self.cell_at(pane, rect, x, y);
         let point = self.grid_point(pane, col, row);
         let Ok(line) = usize::try_from(point.line.0) else { return false };
-        let cursor = p.screen.term().grid().cursor.point;
+        let cursor = p.screen().term().grid().cursor.point;
         let cursor = (cursor.column.0, cursor.line.0.max(0) as usize);
         pwm_prompt::opens_on_click(p.at_password_prompt(), self.mods.alt, self.mods.cmd, (point.column.0, line), cursor)
     }
@@ -2055,7 +2055,7 @@ impl App {
         let (probe, outs) = Probe::begin(self.pwm_setting(pwm::PROBE_KEY), self.probe_duration(), &bs, Instant::now());
         if let Some(p) = self.panes.get_mut(&pane) {
             p.no_focus_reports += 1;
-            p.echo_probe = Some(probe);
+            p.state().echo_probe = Some(probe);
         }
         self.pwm.entry_ids += 1;
         self.pwm.entries.insert(pane, (self.pwm.entry_ids, password));
@@ -2082,7 +2082,7 @@ impl App {
         for (t, bs) in probing {
             let (probe, outs) = Probe::begin(on, duration, &bs, now);
             if let Some(p) = self.panes.get_mut(&t) {
-                p.echo_probe = Some(probe);
+                p.state().echo_probe = Some(probe);
             }
             self.probe_outs(t, outs);
         }
@@ -2114,7 +2114,7 @@ impl App {
                 p.no_focus_reports = p.no_focus_reports.saturating_sub(1);
             }
         self.pwm.rounds.retain(|r| !r.panes.contains(&pane));
-        if let Some(p) = self.panes.get_mut(&pane).and_then(|p| p.echo_probe.as_mut()) {
+        if let Some(p) = self.panes.get_mut(&pane) && let Some(p) = p.state().echo_probe.as_mut() {
             p.reset();
         }
     }
@@ -2197,7 +2197,7 @@ impl App {
             let r = self.pwm.rounds.remove(i);
             for p in &r.panes {
                 if let Some(pane) = self.panes.get_mut(p) {
-                    pane.echo_probe = None;
+                    pane.state().echo_probe = None;
                 }
             }
             let names: Vec<String> = r.round.failed.iter().map(|p| self.session_name(*p)).collect();
@@ -2325,9 +2325,12 @@ impl App {
             self.pwm.lp_watch = None;
             return;
         };
-        let s = p.own();
-        let rows = s.term().screen_lines() as i32;
-        if !(0..rows).any(|l| pwm_cli::lp_logged_in(&s.line_text(l))) {
+        let logged_in = {
+            let s = p.own();
+            let rows = s.term().screen_lines() as i32;
+            (0..rows).any(|l| pwm_cli::lp_logged_in(&s.line_text(l)))
+        };
+        if !logged_in {
             return;
         }
         self.pwm.lp_watch = None;

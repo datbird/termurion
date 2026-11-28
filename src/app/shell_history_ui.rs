@@ -126,7 +126,7 @@ impl App {
     /// The focused session's host record key.
     fn history_host(&self, pane: PaneId) -> String {
         let s = self.panes.get(&pane).map(|p| p.own());
-        shell_history::host_key(s.and_then(|s| s.shell.user.as_deref()), s.and_then(|s| s.shell.host.as_deref()))
+        shell_history::host_key(s.as_ref().and_then(|s| s.shell.user.as_deref()), s.as_ref().and_then(|s| s.shell.host.as_deref()))
     }
 
     /// iTerm2's "About Shell Integration" before shell integration was ever used. True
@@ -236,13 +236,16 @@ impl App {
             }
             // At a prompt, the path shell-escaped (newlines too).
             PopupFor::Dirs => {
-                let Some(s) = self.panes.get(&pane).map(|p| p.own()) else { return };
+                let Some((shell, at_prompt)) = self.panes.get(&pane).map(|p| {
+                    let s = p.own();
+                    (s.shell.shell.clone(), s.at_prompt())
+                }) else { return };
                 if self.composer_shown(pane) {
-                    let text = shell_history::insertable_dir(value, s.shell.shell.as_deref());
+                    let text = shell_history::insertable_dir(value, shell.as_deref());
                     return self.composer_insert(pane, &text);
                 }
-                if s.at_prompt() == Some(true) {
-                    let text = shell_history::insertable_dir(value, s.shell.shell.as_deref());
+                if at_prompt == Some(true) {
+                    let text = shell_history::insertable_dir(value, shell.as_deref());
                     self.user_write(pane, text.as_bytes(), Write::SendText);
                 }
             }

@@ -175,7 +175,7 @@ impl App {
             Request::ColorPreset(name) => self.escape_preset(pane, &name),
             Request::NamedColor(name, c) => {
                 if let Some(p) = self.panes.get_mut(&pane) {
-                    p.screen.set_named_color(&name, c);
+                    p.screen().set_named_color(&name, c);
                     self.redraw();
                 }
             }
@@ -222,7 +222,8 @@ impl App {
             Attention::Flash => self.start_flash(pane, crate::bell::Visual::FullFlash, Instant::now()),
             Attention::Fireworks => {
                 let at = self.panes.get(&pane).map(|p| {
-                    let g = p.own().term().grid();
+                    let own = p.own();
+                    let g = own.term().grid();
                     (g.cursor.point.column.0, (g.cursor.point.line.0 + g.display_offset() as i32).max(0) as usize)
                 });
                 if let Some(at) = at {
@@ -381,16 +382,16 @@ impl App {
         // patterns, the first on a tie (`PTYTab.m:7747-7801`).
         // A pane has a status when it has text or an indicator (`hasActiveStatus`,
         // `iTermSessionTabStatus.swift:178`), not a color or detail alone.
-        let status_of = |id: &PaneId| self.panes.get(id).map(|p| &p.own().tab_status).filter(|s| s.is_active());
-        let st: Option<&tabstatus::Status> = status_of(&t.focused).or_else(|| {
+        let status_of = |id: &PaneId| self.panes.get(id).map(|p| p.own().tab_status.clone()).filter(|s| s.is_active());
+        let st: Option<tabstatus::Status> = status_of(&t.focused).or_else(|| {
             let patterns = self.status_patterns();
             panes.iter().filter_map(status_of).enumerate().min_by_key(|(i, s)| (crate::status_tool::priority(s.status.as_deref(), &patterns), *i)).map(|(_, s)| s)
         });
         // The status text in its display form (`localizedStatusForDisplay`) joins the subtitle
         // line (`TAB:740-751`); it no longer prefixes the title.
-        let status = st.and_then(|s| s.status.as_deref().filter(|t| !t.is_empty())).map(crate::status_tool::display_status);
+        let status = st.as_ref().and_then(|s| s.status.as_deref().filter(|t| !t.is_empty())).map(crate::status_tool::display_status);
         let subtitle = crate::tab_layout::subtitle_text(&self.subtitle_text(t.focused), status.as_deref(), self.globals.bool(crate::status_tool::SUBTITLE_KEY));
-        let dot = st.and_then(|s| s.indicator.as_deref()).and_then(xterm_color);
+        let dot = st.as_ref().and_then(|s| s.indicator.as_deref()).and_then(xterm_color);
         // A program's (or tmux's saved) tab color, else the profile's.
         let color = self.pane_tab_color(t.focused);
         let dead = self.panes.get(&t.focused).is_some_and(|p| p.exited.is_some());
@@ -450,20 +451,21 @@ impl App {
         let showing = self.flashes.contains_key(&pane) || self.bell_indicators.contains_key(&pane);
         let inner = if showing && self.is_browser_pane(pane) { self.browser_flash_rect(pane).unwrap_or(inner) } else { inner };
         let mut next = None;
-        let screen = self.panes.get(&pane).map(|p| &p.screen);
-        if let (Some(t), Some(s)) = (self.flashes.get(&pane).copied(), screen) {
+        let colors = self.panes.get(&pane).map(|p| p.screen_colors());
+        let fg = colors.map(|c| c.1);
+        if let (Some(t), Some(fg)) = (self.flashes.get(&pane).copied(), fg) {
             let age = now - t;
             if age < FLASH_DURATION {
                 let initial = self.globals.number("IndicatorFlashInitialAlpha").unwrap_or(0.5) as f32;
-                scene::pane_flash(frame, inner, s.palette.fg, crate::bell::flash_alpha(age.as_secs_f32(), initial));
+                scene::pane_flash(frame, inner, fg, crate::bell::flash_alpha(age.as_secs_f32(), initial));
                 next = Some(now + Duration::from_millis(16));
             }
         }
-        if let (Some((t, fades)), Some(s)) = (self.bell_indicators.get(&pane).copied(), screen) {
+        if let (Some((t, fades)), Some((bg, _, _))) = (self.bell_indicators.get(&pane).copied(), colors) {
             let age = now - t;
             if age < FLASH_DURATION {
                 let alpha = if fades { crate::bell::indicator_alpha(age.as_secs_f32()) } else { 1.0 };
-                scene::bell_indicator(frame, inner, scene::filler_dark(s.palette.bg), alpha, self.scale(), cell);
+                scene::bell_indicator(frame, inner, scene::filler_dark(bg), alpha, self.scale(), cell);
                 // A fixed-alpha frame needs one more wake, at its end.
                 next = Some(now + if fades { Duration::from_millis(16) } else { FLASH_DURATION - age });
             }

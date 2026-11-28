@@ -550,13 +550,14 @@ impl App {
             if let (Some(row), Some(shown)) = (row, shown)
                 && let Shown::Commands(rows) = &*shown
                     && let Some(r) = rows.get(row) {
-                        let used = p.screen.marks.records.values().find(|m| m.command.trim() == r.command && m.start.map(unix) == Some(r.time));
+                        let screen = p.screen();
+                        let used = screen.marks.records.values().find(|m| m.command.trim() == r.command && m.start.map(unix) == Some(r.time));
                         if let Some(m) = used {
                             return Some((pane, m.id));
                         }
                     }
         }
-        p.screen.marks.last_command.map(|id| (pane, id))
+        p.screen().marks.last_command.map(|id| (pane, id))
     }
 
     /// Captured Output's view follows its mark: a new mark shows everything and clears the
@@ -565,7 +566,7 @@ impl App {
     /// then every entry shows again (`CO:137-164`, kept); Clear's cut-off line is untouched.
     pub(super) fn captured_catch_up(&mut self) {
         let Some((pane, mark)) = self.captured_mark() else { return };
-        let Some((count, print)) = self.panes.get(&pane).and_then(|p| p.screen.marks.records.get(&mark)).map(|m| (m.clear_count, captured_fingerprint(&m.captured))) else { return };
+        let Some((count, print)) = self.panes.get(&pane).and_then(|p| p.screen().marks.records.get(&mark).map(|m| (m.clear_count, captured_fingerprint(&m.captured)))) else { return };
         let query = self.tool_field_text(ToolId::CapturedOutput);
         view_follows(self.belt.tools.entry(ToolId::CapturedOutput).or_default(), pane, mark, count, print, query);
     }
@@ -573,7 +574,9 @@ impl App {
     /// What Captured Output shows for `query`.
     pub(super) fn captured_shown(&self, query: &str) -> Shown {
         let Some((pane, mark)) = self.captured_mark() else { return Shown::Captured(CapturedShown::default()) };
-        let Some(m) = self.panes.get(&pane).and_then(|p| p.screen.marks.records.get(&mark)) else { return Shown::Captured(CapturedShown::default()) };
+        let Some(p) = self.panes.get(&pane) else { return Shown::Captured(CapturedShown::default()) };
+        let screen = p.screen();
+        let Some(m) = screen.marks.records.get(&mark) else { return Shown::Captured(CapturedShown::default()) };
         let cleared = self.belt.tools.get(&ToolId::CapturedOutput).map(|t| t.cleared).unwrap_or_default();
         if self.belt.tools.get(&ToolId::CapturedOutput).is_some_and(|t| t.blanked.is_some()) {
             return Shown::Captured(CapturedShown { pane: Some(pane), mark, ..CapturedShown::default() });
@@ -589,12 +592,14 @@ impl App {
     pub(super) fn captured_extra(&self, h: &mut impl Hasher) {
         let at = self.captured_mark();
         at.hash(h);
-        if let Some(m) = at.and_then(|(pane, mark)| self.panes.get(&pane).and_then(|p| p.screen.marks.records.get(&mark))) {
-            m.clear_count.hash(h);
-            for c in &m.captured {
-                (&c.line, c.state, c.abs_line).hash(h);
+        if let Some((pane, mark)) = at
+            && let Some(p) = self.panes.get(&pane)
+            && let Some(m) = p.screen().marks.records.get(&mark) {
+                m.clear_count.hash(h);
+                for c in &m.captured {
+                    (&c.line, c.state, c.abs_line).hash(h);
+                }
             }
-        }
         if let Some(t) = self.belt.tools.get(&ToolId::CapturedOutput) {
             (t.cleared.mark, t.cleared.abs_line, t.cleared.clear_count, t.cleared_pane, &t.blanked).hash(h);
         }
@@ -611,7 +616,7 @@ impl App {
     /// says the tool is not visible. The tool refreshes either way.
     pub(super) fn capture_fired(&mut self, pane: PaneId, needs_shell_integration: bool) {
         self.tools_changed();
-        let no_shell_integration = needs_shell_integration && self.panes.get(&pane).is_some_and(|p| p.screen.prompts_seen() == 0);
+        let no_shell_integration = needs_shell_integration && self.panes.get(&pane).is_some_and(|p| p.screen().prompts_seen() == 0);
         if no_shell_integration {
             if !self.globals.bool(captured::SUPPRESS_SI_KEY) {
                 self.ask(pane, NO_SHELL_INTEGRATION_BAR, captured::NO_SHELL_INTEGRATION, &["Install", "Silence Warning"], false);
@@ -654,7 +659,7 @@ impl App {
     /// Clear: hides what the mark has captured so far (`CO:250-265`).
     pub(super) fn clear_captured(&mut self) {
         let Some((pane, mark)) = self.captured_mark() else { return };
-        let Some((list, count)) = self.panes.get(&pane).and_then(|p| p.screen.marks.records.get(&mark)).map(|m| (m.captured.clone(), m.clear_count)) else { return };
+        let Some((list, count)) = self.panes.get(&pane).and_then(|p| p.screen().marks.records.get(&mark).map(|m| (m.captured.clone(), m.clear_count))) else { return };
         let st = self.tool_state(ToolId::CapturedOutput);
         st.cleared_pane = Some(pane);
         st.cleared = captured::clear(&list, mark, count);
@@ -667,16 +672,21 @@ impl App {
     /// (`captured::key_of`).
     pub(super) fn captured_check_key(&self, c: &CapturedShown, row: usize) -> Option<String> {
         let (pane, &i) = (c.pane?, c.index.get(row)?);
-        let list = &self.panes.get(&pane)?.screen.marks.records.get(&c.mark)?.captured;
+        let screen = self.panes.get(&pane)?.screen();
+        let list = &screen.marks.records.get(&c.mark)?.captured;
         let (line, nth) = captured::key_of(list, i)?;
         Some(format!("{pane}:{}:{line}:{nth}", c.mark))
     }
 
     /// Toggle Checkmark on the entry its menu was opened on (`CO:377-384`).
     pub(super) fn toggle_captured_check(&mut self, pane: PaneId, mark: u32, key: (i64, usize)) {
-        let Some(list) = self.panes.get_mut(&pane).and_then(|p| p.screen.marks.records.get_mut(&mark)).map(|m| &mut m.captured) else { return };
-        if let Some(e) = captured::find(list, key).and_then(|i| list.get_mut(i)) {
-            e.state = !e.state;
+        let Some(p) = self.panes.get_mut(&pane) else { return };
+        {
+            let mut screen = p.screen();
+            let Some(list) = screen.marks.records.get_mut(&mark).map(|m| &mut m.captured) else { return };
+            if let Some(e) = captured::find(list, key).and_then(|i| list.get_mut(i)) {
+                e.state = !e.state;
+            }
         }
         self.tools_changed();
         self.redraw();
@@ -688,7 +698,7 @@ impl App {
         let shown = self.tool_shown(ToolId::CapturedOutput);
         let Shown::Captured(c) = &*shown else { return };
         let (Some(pane), Some(e)) = (c.pane, c.entries.get(row)) else { return };
-        let off = self.panes.get(&pane).map_or(0, |p| p.screen.term().grid().scrolled_off() as i64);
+        let off = self.panes.get(&pane).map_or(0, |p| p.screen().term().grid().scrolled_off() as i64);
         let line = (e.abs_line - off).clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         self.show_line(pane, line, false);
         self.belt.focus = None;
@@ -767,12 +777,19 @@ impl App {
             let facts: Vec<(u64, bool, bool, Option<String>, bool)> = panes
                 .iter()
                 .chain(&hidden)
-                .filter_map(|id| self.panes.get(id).map(|p| (*id, true, self.buried.contains(*id), p.own().tab_status.status.clone(), p.own().tab_status.indicator.is_some())))
+                .filter_map(|id| {
+                    self.panes.get(id).map(|p| {
+                        let own = p.own();
+                        (*id, true, self.buried.contains(*id), own.tab_status.status.clone(), own.tab_status.indicator.is_some())
+                    })
+                })
                 .collect();
             for id in rows_for(&facts) {
                 let Some(p) = self.panes.get(&id) else { continue };
-                let st = &p.own().tab_status;
-                let generation = p.own().tab_status_gen;
+                let (st, generation) = {
+                    let own = p.own();
+                    (own.tab_status.clone(), own.tab_status_gen)
+                };
                 // A hidden peer is reached through the member shown in its slot (its pane or tab shortcut).
                 let visible = if panes.contains(&id) { id } else { self.workgroup_of(id).and_then(|i| i.shown_pane()).unwrap_or(id) };
                 let ordinal = crate::pane_title::ordinal_of(&ordered, visible) as usize;

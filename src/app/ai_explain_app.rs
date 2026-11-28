@@ -121,7 +121,7 @@ fn grown(message: Message, response: &Response, update: &Update, markdown: &str)
 pub(super) fn marginal_in(panes: &mut HashMap<PaneId, Pane>, notes: &mut HashMap<String, (PaneId, u32)>, links_off: bool, response: &Response, update: Option<&Update>) -> Option<String> {
     let session = &response.request.context.session_id;
     let pane = pane_for_ref(panes, session).filter(|_| !links_off)?;
-    let (markdown, placed) = marginal_on(panes.get_mut(&pane)?.own_mut(), response, update);
+    let (markdown, placed) = marginal_on(&mut panes.get_mut(&pane)?.own_mut(), response, update);
     notes.extend(placed.into_iter().map(|(id, note)| (id, (pane, note))));
     Some(markdown)
 }
@@ -176,7 +176,7 @@ impl App {
     pub(super) fn can_explain(&self) -> bool {
         let Some(p) = self.focused_id().and_then(|id| self.panes.get(&id)) else { return false };
         let own = p.own();
-        ex::can_explain_with(has_selection(own), own.last_command_mark().is_some())
+        ex::can_explain_with(has_selection(&own), own.last_command_mark().is_some())
     }
 
     /// The Explain item follows the selection as it changes (`PTA:172-174`): checked every pass
@@ -194,7 +194,7 @@ impl App {
 
     /// The selection, else the last command's output (`PS:21211-21258`); None with neither.
     fn explain_found(&mut self, pane: PaneId) -> Option<Found> {
-        let screen = self.panes.get_mut(&pane)?.own_mut();
+        let mut screen = self.panes.get_mut(&pane)?.own_mut();
         if let Some(text) = screen.selection_text().filter(|t| !t.is_empty()) {
             let term = screen.term();
             let range = term.selection.as_ref().and_then(|s| s.to_range(term))?;
@@ -216,10 +216,10 @@ impl App {
     /// The request for what `found` holds, read now from the pane's grid (`PSS:287-316`).
     fn explain_request(&mut self, pane: PaneId, found: &Found) -> Option<Request> {
         let session = self.session_ref(pane)?;
-        let screen = self.panes.get_mut(&pane)?.own_mut();
+        let mut screen = self.panes.get_mut(&pane)?.own_mut();
         let marks = screen.marks_in_order();
         let full = |id: u32| marks.iter().find(|(_, m)| m.id == id).map(|(_, m)| m.command.clone()).filter(|c| !c.is_empty());
-        let f = facts(screen);
+        let f = facts(&screen);
         let term = screen.term();
         let grid = if matches!(found.source, Source::Selection { .. }) { term.grid() } else { term.primary_grid() };
         let end = (found.end.column.0 + 1, found.end.line.0);
@@ -331,7 +331,7 @@ impl App {
     pub(super) fn reveal_ai_location(&mut self, session: &str, start: (usize, i64), end: (usize, i64)) {
         let Some(pane) = self.ref_pane(session) else { return };
         let Some(p) = self.panes.get_mut(&pane) else { return };
-        let Some((a, b)) = location_points(facts(p.own()), start, end) else { return };
+        let Some((a, b)) = location_points(facts(&p.own()), start, end) else { return };
         let mut sel = Selection::new(SelectionType::Simple, a, Side::Left);
         sel.update(b, Side::Right);
         p.own_mut().set_selection(Some(sel), crate::seltext::Mode::Character);

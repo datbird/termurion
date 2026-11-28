@@ -235,7 +235,7 @@ impl App {
         let _ = pty.resize(cols.max(2), rows.max(1));
         let mut pane = Pane::from_pty(id, pty, cols, rows);
         if !title.is_empty() {
-            pane.screen.set_title(Some(title));
+            pane.screen().set_title(Some(title));
         }
         pane.profile = p.guid();
         Ok((pane, p))

@@ -47,7 +47,7 @@ impl App {
     /// The terminal's own style is read, not the profile: it carries a program's change where
     /// "Allow Change Cursor Blink" lets it.
     pub(super) fn blink_clock_needed(&self) -> bool {
-        let cursor = self.focused && self.cursor_alpha.is_none() && self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).is_some_and(|p| scene::cursor_blinks_shown(&p.screen));
+        let cursor = self.focused && self.cursor_alpha.is_none() && self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).is_some_and(|p| scene::cursor_blinks_shown(&*p.screen()));
         blink_needed(cursor, self.focused && self.text_blinking)
     }
 
@@ -56,7 +56,10 @@ impl App {
     /// text rests visible. A walk of every visible cell: `tick_cursor` runs it once per pass and
     /// the answer waits in `text_blinking` for the clock and the frame cadence.
     fn scan_text_blinks(&self) -> bool {
-        self.focused && self.tabs.get(self.active).is_some_and(|t| self.visible(t).into_iter().any(|(id, _)| self.panes.get(&id).is_some_and(|p| p.screen.blink_allowed && p.screen.has_blinking_text())))
+        self.focused && self.tabs.get(self.active).is_some_and(|t| self.visible(t).into_iter().any(|(id, _)| self.panes.get(&id).is_some_and(|p| {
+            let screen = p.screen();
+            screen.blink_allowed && screen.has_blinking_text()
+        })))
     }
 
     /// Whether the blink phase leaves `pane`'s cursor drawn. Only the key window's focused pane
@@ -64,7 +67,7 @@ impl App {
     pub(super) fn cursor_visible_now(&self, pane: PaneId, focused: bool) -> bool {
         let Some(p) = self.panes.get(&pane) else { return true };
         let still = p.motion.since_moved(Instant::now());
-        !cursor_anim::blink_condition(p.screen.cursor_blinks(), focused, still) || self.blink.visible
+        !cursor_anim::blink_condition(p.screen().cursor_blinks(), focused, still) || self.blink.visible
     }
 
     /// Advances the blink clock and asks for a redraw when the phase flips. Returns the next
@@ -173,7 +176,7 @@ impl App {
             self.blink.visible = true;
             self.blink.flipped = now;
         }
-        let blinks = scene::cursor_blinks_shown(&p.screen);
+        let blinks = scene::cursor_blinks_shown(&*p.screen());
         let since = p.motion.since_moved(now);
         let condition = cursor_anim::blink_condition(blinks, self.focused, since);
         let (alpha, next) = self.blink_fade.alpha(condition, now, &times);
@@ -233,12 +236,11 @@ impl App {
         let drawn = !(hide_unfocused && !focused);
         let Some(p) = self.panes.get_mut(&pane) else { return };
         let key_cursor = focused && p.at_password_prompt();
-        let alt = p.screen.alt_screen();
-        let content = p.screen.term().renderable_content();
-        let shape = content.cursor.shape;
-        let scrolled = content.display_offset;
-        let screen_cell = scene::cursor_cell(&p.screen);
-        let point = p.screen.term().grid().cursor.point;
+        let (alt, shape, scrolled, screen_cell, point) = {
+            let screen = p.screen();
+            let content = screen.term().renderable_content();
+            (screen.alt_screen(), content.cursor.shape, content.display_offset, scene::cursor_cell(&screen), screen.term().grid().cursor.point)
+        };
         let hidden_cell = screen_cell.map(|_| (i64::from(point.line.0), point.column.0));
         p.motion.note(hidden_cell, now);
         p.motion.metrics_changed(Metrics { cell, base, scale, pane: inner, scrolled, alt });

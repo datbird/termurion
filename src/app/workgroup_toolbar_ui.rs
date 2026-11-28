@@ -324,8 +324,8 @@ impl App {
         let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect, scale: f32| TextRow { x, y, spans: spans.into(), clip, scale, face: crate::render::DEFAULT_FACE };
         for (pane, strip) in strips {
             let Some(p) = self.panes.get(&pane) else { continue };
-            let (bg, fg) = (p.screen.palette.bg, p.screen.palette.fg);
-            let (bar_bg, track, dim, line, selected) = (rgb_mix(bg, fg, 0.06), rgb_mix(bg, fg, 0.2), rgb_mix(bg, fg, 0.5), rgb_mix(bg, fg, 0.3), p.screen.palette.selection);
+            let (bg, fg, _) = p.screen_colors();
+            let (bar_bg, track, dim, line, selected) = (rgb_mix(bg, fg, 0.06), rgb_mix(bg, fg, 0.2), rgb_mix(bg, fg, 0.5), rgb_mix(bg, fg, 0.3), p.screen().palette.selection);
             frame.quads.push(Quad { rect: strip, color: scene::rgba(bar_bg, 1.0) });
             frame.quads.push(Quad { rect: Rect { y: strip.y + strip.h - s, h: s, ..strip }, color: scene::rgba(line, 1.0) });
             let laid = self.toolbar_laid(pane, strip, cell);

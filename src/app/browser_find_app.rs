@@ -632,7 +632,7 @@ mod tests {
         assert!(pick.contains("self.browser_page_took_keyboard(pane)") && pick.contains(".focus()") && !pick.contains("browser_page_may_focus") && !pick.contains("close()"));
         // Key action 36 goes to the page, not to the terminal's empty screen.
         let f = prod(include_str!("find_ui.rs"));
-        let r = between(f, "pub(super) fn find_regex_in", "match find::find_all");
+        let r = between(f, "pub(super) fn find_regex_in", "let found = find::find_all");
         assert!(r.contains("self.is_browser_pane(id)") && r.contains("self.browser_find_regex(id, regex)"));
         let reg = between(me, "pub(super) fn browser_find_regex", "/// A Find Globally search reaches every");
         assert!(reg.contains("temporary_search(") && !reg.contains("urls_commands"));

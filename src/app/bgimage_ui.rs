@@ -113,7 +113,7 @@ impl App {
                 let Some((image, mode, blend)) = shared.clone() else { continue };
                 (image, mode, blend, content)
             };
-            let Some(bg) = self.panes.get(&id).map(|p| p.screen.palette.bg) else { continue };
+            let Some(bg) = self.panes.get(&id).map(|p| p.screen().palette.bg) else { continue };
             let pieces = bgimage::quads(mode, image.size, container, rect);
             out.push(PaneBackground { pane: id, rect, pieces, image, bg, blend });
         }

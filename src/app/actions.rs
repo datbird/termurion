@@ -210,7 +210,7 @@ impl App {
 
     /// Paste... (41) and Paste from Selection... (42) with their configuration, into `id`.
     pub(super) fn paste_special_in(&mut self, id: PaneId, b: &Binding) {
-        let text = if b.action == 41 { self.clipboard_text() } else { self.panes.get(&id).and_then(|p| p.screen.selection_text()) };
+        let text = if b.action == 41 { self.clipboard_text() } else { self.panes.get(&id).and_then(|p| p.screen().selection_text()) };
         if let Some(t) = text.filter(|t| !t.is_empty()) {
             self.paste_with_config(id, &t, &b.text);
         }
@@ -218,7 +218,7 @@ impl App {
 
     fn copy_or(&mut self, otherwise: impl FnOnce(&mut Self)) {
         let Some(id) = self.focused_pane_id() else { return };
-        let has = self.panes.get(&id).and_then(|p| p.screen.selection_text()).is_some_and(|s| !s.is_empty());
+        let has = self.panes.get(&id).and_then(|p| p.screen().selection_text()).is_some_and(|s| !s.is_empty());
         if has { self.copy_selection(id) } else { otherwise(self) }
     }
 
@@ -463,7 +463,7 @@ impl App {
                 self.invoke(&b.argument, scope, crate::script_eval::Timeout::Never, true, super::script_ui::Origin::Report(super::script_ui::POINTER_ACTION.into()));
             }
             "kPasteFromSelectionPointerAction" => {
-                let sel = self.panes.get(&pane).and_then(|p| p.screen.selection_text());
+                let sel = self.panes.get(&pane).and_then(|p| p.screen().selection_text());
                 use super::selection_ui::{middle_paste, MiddlePaste};
                 match (middle_paste(crate::platform::clipboard::HAS_PRIMARY_SELECTION, sel), self.focused_id()) {
                     (Some(MiddlePaste::Own(s)), Some(id)) => self.paste_selection(id, &s, &b.argument),
@@ -474,8 +474,8 @@ impl App {
             }
             "kExtendSelectionPointerAction" => {
                 let point = self.grid_point(pane, cell.0, cell.1);
-                if let Some(sel) = self.panes.get_mut(&pane).and_then(|p| p.screen.term_mut().selection.as_mut()) {
-                    sel.update(point, Side::Right);
+                let extended = self.panes.get_mut(&pane).is_some_and(|p| p.screen().term_mut().selection.as_mut().map(|sel| sel.update(point, Side::Right)).is_some());
+                if extended {
                     self.copy_on_selection(pane);
                 }
             }

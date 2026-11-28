@@ -115,9 +115,9 @@ impl App {
     pub(super) fn smart_select(&mut self, id: PaneId, point: Point, ignore_newlines: bool) -> Option<smartsel::Found> {
         let rules = self.panes.get(&id).and_then(|p| self.store.get(&p.profile)).map(smartsel::rules)?;
         let p = self.panes.get_mut(&id)?;
-        let at = to_pos(&p.screen, point);
+        let at = to_pos(&*p.screen(), point);
         let max = self.globals.int("MaxSemanticHistoryPrefixOrSuffix").max(0) as usize;
-        let (lines, _) = smart_lines(&p.screen, at, None, max, radius(&self.globals));
+        let (lines, _) = smart_lines(&*p.screen(), at, None, max, radius(&self.globals));
         let joined = find::Logical::join(&lines, if ignore_newlines { "" } else { "\n" });
         let click = joined.offset_of(at)?;
         let found = smartsel::select_at(&joined.text, click, &rules)?;
@@ -133,28 +133,29 @@ impl App {
         let profile = self.store.get(&p.profile)?;
         let rules = smartsel::rules(profile);
         let prefs = Prefs::from_value(profile.get("Semantic History").as_ref());
-        let at = to_pos(&p.screen, point);
+        let at = to_pos(&*p.screen(), point);
         let max = self.globals.int("MaxSemanticHistoryPrefixOrSuffix").max(0) as usize;
         // Detection stays between soft boundaries (`UAH:86`), Smart Selection included (P12),
         // over a bounded number of rows, never whole logical lines.
-        let window = click_window(&p.screen, at, true);
-        let (lines, i) = smart_lines(&p.screen, at, window, max, radius(&self.globals));
+        let window = click_window(&*p.screen(), at, true);
+        let (lines, i) = smart_lines(&*p.screen(), at, window, max, radius(&self.globals));
         let line = lines.get(i)?.clone_line();
         line.offset_of(at)?;
         let joined = Logical::join(&lines, "\n");
         let found = joined.offset_of(at).and_then(|click| smartsel::select_at(&joined.text, click, &rules));
         let smart = found.as_ref().filter(|f| !rules[f.rule].actions.is_empty()).map(|f| (f.rule, 0, joined.text[f.range.clone()].to_string()));
         let ignore = self.globals.bool("IgnoreHardNewlinesInURLs");
-        let respect = sh_context::respect_hard(ignore, p.screen.alt_screen(), window.is_some());
-        let text = around(&p.screen, at, window, respect, max);
+        let respect = sh_context::respect_hard(ignore, p.screen().alt_screen(), window.is_some());
+        let text = around(&*p.screen(), at, window, respect, max);
         // The file phase's second pass, when the first did not respect hard newlines and a
         // window did not rule that out (`UAF:291-297`).
-        let hard = (!respect && window.is_none()).then(|| around(&p.screen, at, None, true, max));
-        let link = p.screen.term().grid()[point].hyperlink();
+        let hard = (!respect && window.is_none()).then(|| around(&*p.screen(), at, None, true, max));
+        let link = p.screen().term().grid()[point].hyperlink();
         // A click on a prompt's command line shows Command Info, ahead of every link (`UAF:275-286`).
         let prompt = self.globals.bool("EnableCmdClickPromptForShowCommandInfo").then(|| {
-            let (mark, (a, b)) = p.screen.command_hit(point)?;
-            Some((mark, text.range_between(to_pos(&p.screen, a), to_pos(&p.screen, b))?))
+            let screen = p.screen();
+            let (mark, (a, b)) = screen.command_hit(point)?;
+            Some((mark, text.range_between(to_pos(&screen, a), to_pos(&screen, b))?))
         });
         let prompt = prompt.flatten();
         let urls = self.url_prefs(id);
@@ -182,11 +183,11 @@ impl App {
     /// `RestrictSemanticHistoryPrefixAndSuffixToLogicalWindow` (R3), blank cells as spaces.
     fn action_context(&self, id: PaneId, point: Point) -> Option<(String, String)> {
         let p = self.panes.get(&id)?;
-        let at = to_pos(&p.screen, point);
-        let window = click_window(&p.screen, at, self.globals.bool("RestrictSemanticHistoryPrefixAndSuffixToLogicalWindow"));
-        let respect = sh_context::respect_hard(self.globals.bool("IgnoreHardNewlinesInURLs"), p.screen.alt_screen(), window.is_some());
+        let at = to_pos(&*p.screen(), point);
+        let window = click_window(&*p.screen(), at, self.globals.bool("RestrictSemanticHistoryPrefixAndSuffixToLogicalWindow"));
+        let respect = sh_context::respect_hard(self.globals.bool("IgnoreHardNewlinesInURLs"), p.screen().alt_screen(), window.is_some());
         let max = self.globals.int("MaxSemanticHistoryPrefixOrSuffix").max(0) as usize;
-        let c = around(&p.screen, at, window, respect, max);
+        let c = around(&*p.screen(), at, window, respect, max);
         (!c.cells.is_empty()).then_some((c.before, c.after))
     }
 
@@ -194,13 +195,12 @@ impl App {
     /// directory is local (P3): false for a framed pane, a host that is not this machine, or a
     /// network path; true when the pane reports no directory.
     pub(super) fn url_prefs(&self, id: PaneId) -> crate::url_guess::UrlPrefs {
-        let shell = self.panes.get(&id).map(|p| &p.own().shell);
         let probe = self.path_probe();
         let cwd_is_local = !self.remote_text(id)
-            && shell.is_none_or(|s| {
+            && self.own_shell(id, |s| {
                 super::statusbar_content::is_this_machine(s.host.as_deref(), s.machine_id.as_deref())
                     && s.cwd.as_deref().is_none_or(|c| crate::profile::local_path(c).is_some_and(|p| crate::netpath::may_probe(&p.to_string_lossy(), &probe)))
-            });
+            }).is_none_or(|local| local);
         let chars = crate::url_guess::url(&self.globals.string("URLCharacterSet"), &self.globals.string("URLCharacterSetExclusions"));
         crate::url_guess::UrlPrefs {
             chars,
@@ -254,10 +254,10 @@ impl App {
             // A link covers the cells around the click that carry the same link.
             _ => {
                 let p = self.panes.get(&id)?;
-                let at = to_pos(&p.screen, point);
+                let at = to_pos(&*p.screen(), point);
                 let same = |pos: find::Pos| {
-                    let pt = super::find_ui::to_point(&p.screen, pos);
-                    p.screen.term().grid()[pt].hyperlink().map(|h| h.id().to_string()) == c.link_id
+                    let pt = super::find_ui::to_point(&*p.screen(), pos);
+                    p.screen().term().grid()[pt].hyperlink().map(|h| h.id().to_string()) == c.link_id
                 };
                 let i = c.line.cells.iter().position(|(_, q)| *q == at)?;
                 let mut a = i;

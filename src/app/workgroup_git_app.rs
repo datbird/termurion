@@ -125,8 +125,8 @@ impl App {
 
     /// The directory the poller watches: the leader's current folder (Windows form), local only.
     fn workgroup_dir(&self, leader: PaneId) -> Option<String> {
-        let shell = &self.panes.get(&leader)?.own().shell;
-        is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref()).then(|| self.git_directory(leader)).flatten()
+        let local = self.own_shell(leader, |shell| is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref()))?;
+        local.then(|| self.git_directory(leader)).flatten()
     }
 
     /// The base the poller is asked for: None is HEAD.
@@ -634,7 +634,7 @@ impl App {
         };
         for (pane, panel, queued) in panels {
             let Some(p) = self.panes.get(&pane) else { continue };
-            let (bg, fg, selected) = (p.screen.palette.bg, p.screen.palette.fg, p.screen.palette.selection);
+            let (bg, fg, selected) = p.screen_colors();
             let (back, dim, line) = (mix(bg, fg, 0.04), mix(bg, fg, 0.6), mix(bg, fg, 0.3));
             let refusal = self.run_anyway_refusal(pane).is_some();
             let g = overlay_geom(panel, cell, s, queued);

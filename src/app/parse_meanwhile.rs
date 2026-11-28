@@ -27,10 +27,10 @@ pub(super) struct PumpPrep {
 /// contract: every pane, new ones included).
 pub(super) fn prep_for_pump(p: &mut Pane, prep: &PumpPrep) {
     p.own_mut().prompt_state.enabled = prep.auto_composer;
-    p.log_compact = (prep.smart_logging, prep.auto_composer);
+    p.state().log_compact = (prep.smart_logging, prep.auto_composer);
     // New prompt marks are line-style with Auto Composer or AlwaysUseLineStyleMarks
     // (`S:18934`); marks already made keep their style.
-    p.screen.line_style_marks = prep.auto_composer || prep.always_line_marks;
+    p.screen().line_style_marks = prep.auto_composer || prep.always_line_marks;
 }
 
 /// Whether the worker may parse this pane: a plain local or hosted shell. tmux, SSH
@@ -161,14 +161,16 @@ mod tests {
                 format!("\x1b[3{}mline {i} of pane {id} ERROR\x1b[0m done\r\n\x1b]0;pane {id} at {i}\x07{mark}", i % 8).into_bytes()
             })
             .collect();
-        let mut p = Pane::chunked_for_test(id, chunks);
-        p.screen.set_triggers(vec![trig("ERROR", "HighlightTrigger", "{#ff0000,#000000}"), trig("line 1[0-9]5 ", "MarkTrigger", ""), trig("line 7[0-9] ", "AlertTrigger", "seen")], TriggerPrefs::default());
+        let p = Pane::chunked_for_test(id, chunks);
+        p.screen().set_triggers(vec![trig("ERROR", "HighlightTrigger", "{#ff0000,#000000}"), trig("line 1[0-9]5 ", "MarkTrigger", ""), trig("line 7[0-9] ", "AlertTrigger", "seen")], TriggerPrefs::default());
         p
     }
 
     fn picture(p: &mut Pane) -> String {
-        let requests = p.screen.take_requests();
-        let text = format!("{:?}\n{:?}\n{:?}\n{:?}", p.screen.term().grid(), p.screen.marks.records, p.screen.title(), requests);
+        let mut screen = p.screen();
+        let requests = screen.take_requests();
+        let text = format!("{:?}\n{:?}\n{:?}\n{:?}", screen.term().grid(), screen.marks.records, screen.title(), requests);
+        drop(screen);
         // Each row keeps the second it was written: the two copies may straddle one.
         let mut parts = text.split("time: ");
         let mut out = parts.next().unwrap_or_default().to_string();

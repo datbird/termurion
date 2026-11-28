@@ -13,6 +13,7 @@ use crate::platform::pty::{self, Notify, Pty, Read};
 use crate::ssh_transport::Transport;
 use crate::replay;
 use crate::screen::Screen;
+use crate::screen_cell::{ParseGuard, ScreenCell, ScreenRef};
 
 /// The most keystroke bytes a framed conductor may hold queued before the coprocess waits (F20).
 const COPROCESS_BACKLOG: usize = crate::conductor::PIPELINE_BYTES * 64;
@@ -162,7 +163,83 @@ fn touched() {
     PTY_TOUCHES.with(|c| c.set(c.get() + 1));
 }
 
+impl crate::screen_cell::OutputSource for pty::Output {
+    fn try_read(&self) -> Read {
+        pty::Output::try_read(self)
+    }
+
+    fn output_settled(&self) -> bool {
+        pty::Output::output_settled(self)
+    }
+
+    fn rearm_notify(&self) {
+        pty::Output::rearm_notify(self)
+    }
+}
+
+/// Test only: the read half of `Io::Chunks`.
+#[cfg(test)]
+pub(crate) struct ChunkSource(std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>);
+
+#[cfg(test)]
+impl crate::screen_cell::OutputSource for ChunkSource {
+    fn try_read(&self) -> Read {
+        self.0.borrow_mut().pop_front().map_or(Read::Empty, Read::Data)
+    }
+
+    fn output_settled(&self) -> bool {
+        true
+    }
+
+    fn rearm_notify(&self) {}
+}
+
 impl Io {
+    /// The read half of a local pty or a direct read, for a thread that parses the output;
+    /// None for every other kind. Until `join_source`, reads here find nothing.
+    pub fn split_source(&mut self) -> Option<Box<dyn crate::screen_cell::OutputSource>> {
+        match self {
+            Io::Local(p) => p.split_output().map(|o| Box::new(o) as Box<dyn crate::screen_cell::OutputSource>),
+            #[cfg(unix)]
+            Io::Hosted(p) => p.split_output().map(|o| Box::new(o) as Box<dyn crate::screen_cell::OutputSource>),
+            #[cfg(test)]
+            Io::Chunks(c) => Some(Box::new(ChunkSource(std::cell::RefCell::new(std::mem::take(&mut *c.borrow_mut()))))),
+            _ => None,
+        }
+    }
+
+    /// Gives back what `split_source` took.
+    pub fn join_source(&mut self, s: Box<dyn crate::screen_cell::OutputSource>) {
+        let s: Box<dyn std::any::Any> = s;
+        #[cfg(test)]
+        let s = match s.downcast::<ChunkSource>() {
+            Ok(c) => {
+                if let Io::Chunks(mine) = self {
+                    // Whatever arrived meanwhile goes after what the half still held.
+                    let mut back = c.0.into_inner();
+                    back.extend(std::mem::take(&mut *mine.borrow_mut()));
+                    *mine.borrow_mut() = back;
+                }
+                return;
+            }
+            Err(s) => s,
+        };
+        let Ok(o) = s.downcast::<pty::Output>() else {
+            crate::rlog!("pane: a read half of an unknown kind was given back; dropped");
+            return;
+        };
+        match self {
+            Io::Local(p) => p.join_output(*o),
+            #[cfg(unix)]
+            Io::Hosted(p) => {
+                if !p.join_output(*o) {
+                    crate::rlog!("pane: a read half came back after its direct read ended; what it held is dropped");
+                }
+            }
+            _ => crate::rlog!("pane: a read half came back to a pane with no pty of its kind; dropped"),
+        }
+    }
+
     pub fn try_read(&self) -> Read {
         match self {
             Io::Local(p) => p.try_read(),
@@ -307,11 +384,8 @@ pub struct Pane {
     /// The id a model names this session by (`stable_id`); minted in `Pane::with`, restored only
     /// by the launch's own session restoration.
     pub stable_id: String,
-    pub screen: Screen,
-    /// The session's Windows code page (0 for UTF-8, which needs no conversion).
-    pub encoding: u32,
-    /// Decodes the session's output to UTF-8 while `encoding` is set.
-    pub decoder: Option<crate::encoding::Decoder>,
+    /// The screen, its views and what reads the output on its way there, behind one lock.
+    cell: crate::screen_cell::ScreenCell,
     pty: Option<Io>,
     pub exited: Option<u32>,
     pub error: Option<String>,
@@ -320,9 +394,6 @@ pub struct Pane {
     /// The command line the pane started with (its profile's or an override), for the tab
     /// tooltip; empty for a pane Termurion did not start a command in.
     pub command: String,
-    /// The pane's own screen while `screen` shows a Filter or Zoom view. Output keeps
-    /// going here.
-    pub live: Option<Screen>,
     /// View > Show Session Note's text.
     pub session_note: String,
     /// Shell > Toggle Buffer Input.
@@ -330,9 +401,6 @@ pub struct Pane {
     /// Make Screenshot's frozen copy is showing: views and resizes leave it alone, so the
     /// panel's lines and redactions stay where they were chosen.
     pub frozen: bool,
-    /// The bell offer's Suppress All Output: output is dropped until a key is typed.
-    pub suppress_output: bool,
-    /// Output arrived since the window last looked (idle and new-output tracking).
     /// Render plugins: the Enter and done signals Termurion makes for this pane (`render_fx::Signals`).
     pub fx_signal: crate::render_fx::Signals,
     /// What Auto detection remembered for this pane's regions.
@@ -341,25 +409,18 @@ pub struct Pane {
     pub fx_rules: std::sync::Arc<crate::fx_profile::FxRules>,
     /// A profile the person picked for this pane; None is Auto.
     pub fx_pick: Option<String>,
-    /// Output or a key since detection last ran.
-    pub fx_dirty: bool,
     /// When detection last ran, for the 4 a second cap.
     pub fx_checked: Option<Instant>,
     /// The rows this pane built last frames, so a row that did not change is not built again.
     pub rows: crate::scene_rows::RowCache,
-    pub got_output: bool,
     /// Session > Run Coprocess: it reads the raw output and types into the shell.
     coprocess: Option<crate::platform::coproc::Coprocess>,
     co_out: crate::coprocess::OutQueue,
     /// A coprocess that ended: its command and stderr, for the window.
     co_end: Option<(String, String)>,
-    /// tmux control mode's entry and line reader.
-    tmux_hook: crate::tmux_hook::Hook,
     /// What the hook found, in order, for the window's tmux gateway. Output behind a tmux
     /// line waits here too, so "Detached" lands before what followed `%exit`.
     tmux_q: Vec<crate::tmux_hook::Out>,
-    /// SSH integration's entry (the DCS 2000p hook), ahead of the tmux hook.
-    ssh_hook: crate::ssh_hook::Hook,
     /// What the SSH hook found, in order, for the app. Output behind a conductor token waits
     /// here too, so it lands after what the token does.
     ssh_q: Vec<crate::ssh_hook::Out>,
@@ -400,8 +461,6 @@ pub struct Pane {
     pub dvr: dvr::Dvr,
     /// When the last frame was captured.
     pub replay_at: Option<Instant>,
-    /// Output bytes a second, for the recording cadence (iTerm2's token executor estimate).
-    pub throughput: crate::cadence::Throughput,
     /// Reduce Flicker: this pane's last live picture (kept each live frame while the profile's
     /// switch is on, dropped when it is off), and when the hold now showing it ends.
     pub held: Option<crate::flicker::Held>,
@@ -409,9 +468,6 @@ pub struct Pane {
     /// Instant Replay's session while this pane shows a frame from its DVR instead of
     /// its live screen.
     pub replay: Option<replay::Replay>,
-    /// The password manager's echo probe (`iTermEchoProbe`): fed the raw output before the
-    /// screen sees it, once tmux control mode is found (a gateway never probes).
-    pub echo_probe: Option<crate::echo_probe::Probe>,
     /// The stuck mouse reporting detector, armed by each mouse report written to the program.
     pub stuck: Option<crate::stuck_mouse::Detector>,
     /// The detector found a report echoed back; `App::stuck_tick` takes it.
@@ -494,14 +550,6 @@ pub struct Pane {
     /// filter): a restart starts there again (P13, `PS:4890-4896`). None for a pane with no
     /// local shell (tmux, a test).
     pub start_dir: Option<std::path::PathBuf>,
-    /// The session's log (13q Task 7): written from `pump` (raw reads and cooked screen text),
-    /// stopped when the session ends or the pane closes. A restart starts its own.
-    pub log: Option<crate::session_log::Logger>,
-    /// When logging started: asciicast's clock.
-    pub log_started: Option<Instant>,
-    /// `smartLoggingWithAutoComposer` and View > Auto Composer, set by the app before each pump
-    /// (`PS:15607-15616`).
-    pub log_compact: (bool, bool),
     /// A restored archive's pane (13q Task 8): no shell, the saved text; Restart makes it live.
     pub archived: bool,
     /// A pane a restore built idle (13y2 final review I1): saved with `arrangement::IDLE_KEY`, so
@@ -548,7 +596,7 @@ impl Pane {
             }
             self.ssh_unhook_conductor();
         }
-        self.ssh_hook.unhook();
+        self.state().ssh_hook.unhook();
         self.ssh_held.clear();
         self.ssh_registry_out.clear();
     }
@@ -569,11 +617,19 @@ impl Pane {
         old.end_view();
         old.replay = None;
         // The program is gone: its modes, its open strings and its state go; the text stays.
-        old.screen.program_ended();
-        old.screen.soft_reset();
-        let want = (fresh.screen.term().columns() as u16, fresh.screen.term().screen_lines() as u16);
-        std::mem::swap(&mut fresh.screen, &mut old.screen);
-        fresh.screen.pty_backed = true;
+        {
+            let mut s = old.screen();
+            s.program_ended();
+            s.soft_reset();
+        }
+        let want = fresh.screen_size();
+        let want = (want.0 as u16, want.1 as u16);
+        {
+            let mut a = fresh.state();
+            let mut b = old.state();
+            std::mem::swap(&mut a.screen, &mut b.screen);
+            a.screen.pty_backed = true;
+        }
         fresh.session_note = std::mem::take(&mut old.session_note);
         fresh.locked = old.locked;
         fresh.pinned_width = old.pinned_width;
@@ -665,15 +721,15 @@ impl Pane {
     /// A pane of a tmux window: no ConPTY, its size is tmux's.
     pub fn tmux(id: PaneId, gateway: PaneId, pane: u32, cols: u16, rows: u16) -> Pane {
         let mut p = Pane::with_io(id, Io::Tmux(TmuxIo::new(gateway, pane)), cols.max(1), rows.max(1));
-        p.screen.pty_backed = false;
+        p.screen().pty_backed = false;
         p.tmux_size = Some((cols, rows));
         p
     }
 
     /// A browser pane (13x Task 5): no ConPTY and no output, its screen is never drawn.
     pub fn browser(id: PaneId, cols: u16, rows: u16, io: crate::browser::BrowserIo) -> Pane {
-        let mut p = Pane::with_io(id, Io::Browser(io), cols.max(1), rows.max(1));
-        p.screen.pty_backed = false;
+        let p = Pane::with_io(id, Io::Browser(io), cols.max(1), rows.max(1));
+        p.screen().pty_backed = false;
         p
     }
 
@@ -687,7 +743,11 @@ impl Pane {
             Some(Io::Chunks(_)) => true,
             _ => false,
         };
-        plain && !self.gateway && !self.tmux_hook.active() && !self.ssh_hook.active() && self.ssh_q.is_empty() && self.tmux_q.is_empty() && self.conductor.is_none() && self.coprocess.is_none()
+        let hooked = {
+            let st = self.state();
+            st.tmux_hook.active() || st.ssh_hook.active()
+        };
+        plain && !self.gateway && !hooked && self.ssh_q.is_empty() && self.tmux_q.is_empty() && self.conductor.is_none() && self.coprocess.is_none()
     }
 
     /// Test seam: a pane whose shell has exited and left these reads behind, one chunk each.
@@ -772,7 +832,8 @@ impl Pane {
         if self.exited.is_some() {
             return;
         }
-        let (cols, rows) = (self.screen.term().columns() as u16, self.screen.term().screen_lines() as u16);
+        let (cols, rows) = self.screen_size();
+        let (cols, rows) = (cols as u16, rows as u16);
         if let Some(io) = &self.pty {
             for (c, r) in crate::reattach::jiggle(cols, rows) {
                 #[cfg(test)]
@@ -840,7 +901,7 @@ impl Pane {
     fn with(id: PaneId, pty: Option<Io>, cols: u16, rows: u16) -> Pane {
         let mut screen = Screen::new(cols as usize, rows as usize);
         screen.pty_backed = pty.is_some();
-        Pane { id, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: new_session_guid(), stable_id: crate::stable_id::generate(), screen, encoding: 0, decoder: None, pty, exited: None, error: None, profile: String::new(), command: String::new(), live: None, session_note: String::new(), buffer: InputBuffer::default(), frozen: false, suppress_output: false, got_output: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_hook: Default::default(), tmux_q: Vec::new(), ssh_hook: Default::default(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, throughput: Default::default(), held: None, held_until: None, replay: None, echo_probe: None, stuck: None, stuck_seen: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), ended: false, exec_failed: false, created: std::time::SystemTime::now(), created_at: Instant::now(), auto_log_id: new_auto_log_id(), hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, log: None, log_started: None, log_compact: (false, false), archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_dirty: false, fx_checked: None, rows: Default::default() }
+        Pane { id, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: new_session_guid(), stable_id: crate::stable_id::generate(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(screen)), pty, exited: None, error: None, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, stuck: None, stuck_seen: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), ended: false, exec_failed: false, created: std::time::SystemTime::now(), created_at: Instant::now(), auto_log_id: new_auto_log_id(), hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() }
     }
 
     /// Feeds all waiting output into the screen. Returns true if anything changed.
@@ -863,10 +924,13 @@ impl Pane {
         let mut more = false;
         // The hook may end the pty (a detach), so it is looked at again for every chunk.
         while let Some(Read::Data(chunk)) = self.pty.as_ref().map(|p| p.try_read()) {
-            self.got_output = true;
-            self.fx_dirty = true;
+            {
+                let mut st = self.state();
+                st.got_output = true;
+                st.fx_dirty = true;
+                st.throughput.add(Instant::now(), chunk.len());
+            }
             changed = true;
-            self.throughput.add(Instant::now(), chunk.len());
             // SSH integration, then tmux control mode, are found before anything can drop output.
             self.log_raw(&chunk);
             self.hook_output(chunk);
@@ -940,16 +1004,23 @@ impl Pane {
     /// tmux start; the rest is tmux's. While a conductor is hooked it takes everything, a
     /// tmux start included, as iTerm2's conductor parser does.
     fn hook_output(&mut self, mut chunk: Vec<u8>) {
-        let cut = match self.ssh_hook.active() || self.tmux_hook.active() {
-            true => chunk.len(),
-            false => tmux_start_end(&chunk),
+        let cut = {
+            let st = self.state();
+            match st.ssh_hook.active() || st.tmux_hook.active() {
+                true => chunk.len(),
+                false => tmux_start_end(&chunk),
+            }
         };
         // A read with no tmux start (nearly all of them) is one part, moved on whole.
         let rest = if cut < chunk.len() { chunk.split_off(cut) } else { Vec::new() };
         for part in [chunk, rest].into_iter().filter(|part| !part.is_empty()) {
-            if self.tmux_hook.active() && !self.ssh_hook.active() && self.ssh_q.is_empty() {
+            let (tmux_on, ssh_on) = {
+                let st = self.state();
+                (st.tmux_hook.active(), st.ssh_hook.active())
+            };
+            if tmux_on && !ssh_on && self.ssh_q.is_empty() {
                 self.tee_raw(&part);
-                let mut bytes = self.ssh_hook.take_held();
+                let mut bytes = self.state().ssh_hook.take_held();
                 if bytes.is_empty() {
                     bytes = part;
                 } else {
@@ -962,13 +1033,13 @@ impl Pane {
                 // output (`Out::Raw`) goes, and a level 1 session's coprocess gets nothing.
                 // Without a coprocess nothing needs the read after the hook has had it.
                 let outs = if self.coprocess.is_some() {
-                    let outs = self.ssh_hook.feed(&part);
+                    let outs = self.state().ssh_hook.feed(&part);
                     if outs.iter().all(|o| matches!(o, crate::ssh_hook::Out::Screen(_))) {
                         self.tee_raw(&part);
                     }
                     outs
                 } else {
-                    self.ssh_hook.feed_vec(part)
+                    self.state().ssh_hook.feed_vec(part)
                 };
                 for out in outs {
                     match out {
@@ -984,7 +1055,7 @@ impl Pane {
 
     /// Whether the raw read may go to the coprocess: no conductor, no hook, nothing waiting.
     fn coprocess_gets_raw(&self) -> bool {
-        self.conductor.is_none() && !self.ssh_hook.active() && self.ssh_q.is_empty()
+        self.conductor.is_none() && !self.state().ssh_hook.active() && self.ssh_q.is_empty()
     }
 
     fn tee_raw(&mut self, bytes: &[u8]) {
@@ -1011,24 +1082,31 @@ impl Pane {
     /// Output the SSH hook let through: tmux control mode is looked for, then the screen gets
     /// it unless output is dropped, and its reports go back to the session.
     fn route_output(&mut self, bytes: Vec<u8>) {
-        let dropping = self.suppress_output || self.coprocess.as_ref().is_some_and(|c| c.mute);
-        for out in self.tmux_hook.feed_vec(bytes) {
+        let (suppress, outs) = {
+            let mut st = self.state();
+            (st.suppress_output, st.tmux_hook.feed_vec(bytes))
+        };
+        let dropping = suppress || self.coprocess.as_ref().is_some_and(|c| c.mute);
+        for out in outs {
             match out {
                 crate::tmux_hook::Out::Screen(_) if dropping => {}
                 crate::tmux_hook::Out::Screen(bytes) if self.tmux_q.is_empty() => {
                     let bytes = self.decode_output(bytes);
                     self.log_cooked(&bytes);
-                    self.got_output = true;
-                    self.fx_dirty = true;
-                    if let Some(p) = self.echo_probe.as_mut() {
-                        p.output(&bytes);
+                    {
+                        let mut st = self.state();
+                        st.got_output = true;
+                        st.fx_dirty = true;
+                        if let Some(p) = st.echo_probe.as_mut() {
+                            p.output(&bytes);
+                        }
                     }
                     self.watch_stuck(&bytes);
                     let bytes = match self.screen_filter.as_mut() {
                         Some(f) => f.feed(&bytes),
                         None => bytes,
                     };
-                    let reply = self.live.as_mut().unwrap_or(&mut self.screen).feed(&bytes);
+                    let reply = self.own_mut().feed(&bytes);
                     // A report is a write to the session: it cancels the composer's clear
                     // probe (`PS:16212-16221` to `writeTaskImpl`, `PS:4154-4158`), whether
                     // or not a tmux pane then drops it (iTerm2 cancels before routing).
@@ -1059,11 +1137,13 @@ impl Pane {
     /// it (output right after a resize ignored), with output since its last tick counting
     /// as now.
     pub fn replay_gap(&mut self, now: Instant, visible: bool, last_output: Option<Instant>, prefs: &crate::cadence::Prefs, low_power: bool) -> Duration {
-        let idle = !self.got_output && last_output.is_none_or(|t| now.saturating_duration_since(t) > crate::cadence::idle_after(self.idle_time));
-        let alt = self.own().alt_screen();
+        let mut st = self.state();
+        let idle = !st.got_output && last_output.is_none_or(|t| now.saturating_duration_since(t) > crate::cadence::idle_after(self.idle_time));
+        let alt = st.own().alt_screen();
         // Capture keeps the slow flood rate under Parse While Drawing, and the 60 fps rate on any
         // display: the same history and work.
-        let state = crate::cadence::State { active: false, idle, visible, alt_screen: alt, throughput: self.throughput.estimate(now), low_power, worker_parses: false, display_hz: None };
+        let state = crate::cadence::State { active: false, idle, visible, alt_screen: alt, throughput: st.throughput.estimate(now), low_power, worker_parses: false, display_hz: None };
+        drop(st);
         crate::cadence::interval(state, prefs)
     }
 
@@ -1081,7 +1161,7 @@ impl Pane {
         if self.gateway || self.replay_at.is_some_and(|t| now.saturating_duration_since(t) < gap) {
             return false;
         }
-        let (cols, rows) = (self.own().term().columns(), self.own().term().screen_lines());
+        let (cols, rows) = self.own_size();
         if self.dvr.read_only || dvr::key_bytes(cols, rows) > self.dvr.ring.capacity / 2 {
             self.own_mut().replay_discard();
             return false;
@@ -1110,11 +1190,14 @@ impl Pane {
     pub fn feed_output(&mut self, bytes: &[u8]) {
         let bytes = &self.decode_output(bytes.to_vec())[..];
         self.log_cooked(bytes);
-        if let Some(p) = self.echo_probe.as_mut() {
-            p.output(bytes);
+        {
+            let mut st = self.state();
+            if let Some(p) = st.echo_probe.as_mut() {
+                p.output(bytes);
+            }
+            st.got_output = true;
+            st.fx_dirty = true;
         }
-        self.got_output = true;
-        self.fx_dirty = true;
         self.watch_stuck(bytes);
         let reply = self.own_mut().feed(bytes);
         if !reply.is_empty() && self.tmux_io().is_none() {
@@ -1131,7 +1214,7 @@ impl Pane {
         if self.gateway || self.tmux_io().is_some() {
             return bytes;
         }
-        match self.decoder.as_mut() {
+        match self.state().decoder.as_mut() {
             // ASCII reads the same in every code page the decoder handles, so a read of it with
             // nothing held back goes on as it is.
             Some(d) if d.passes_unchanged(&bytes) => bytes,
@@ -1143,7 +1226,7 @@ impl Pane {
     /// Bytes bound for the session with the text in them in the session's encoding.
     fn encode_text<'a>(&self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
         // tmux control mode is UTF-8 (`PTYSession.m:10958`): a tmux pane and its gateway never encode.
-        match self.encoding {
+        match self.state().encoding {
             0 => std::borrow::Cow::Borrowed(bytes),
             _ if self.gateway || self.tmux_io().is_some() => std::borrow::Cow::Borrowed(bytes),
             cp => std::borrow::Cow::Owned(crate::encoding::encode_stream(cp, bytes, crate::encoding::system())),
@@ -1195,17 +1278,17 @@ impl Pane {
 
     /// A restored gateway: its hook joins the control-mode stream mid-way (`PS:2457-2466`).
     pub fn recover_tmux(&mut self) {
-        self.tmux_hook = crate::tmux_hook::Hook::recovering();
+        self.state().tmux_hook = crate::tmux_hook::Hook::recovering();
     }
 
     /// Ends tmux control mode here without an `%exit`.
     pub fn unhook_tmux(&mut self) {
-        self.tmux_hook.unhook();
+        self.state().tmux_hook.unhook();
     }
 
     /// The client of this pane is being ended: its last control-mode text is dropped.
     pub fn seal_tmux(&mut self) {
-        self.tmux_hook.seal();
+        self.state().tmux_hook.seal();
     }
 
     /// Ends the program of this pane (a psmux client that outlives its session).
@@ -1369,7 +1452,7 @@ impl Pane {
     /// hold at the local prompt after ssh exits either.
     pub fn note_ssh_session(&mut self) {
         self.ssh.was_ssh = true;
-        self.ssh_hook.allow_recovery();
+        self.state().ssh_hook.allow_recovery();
     }
 
     /// it2ssh announced itself (OSC 1337 it2ssh, `T:4524-4527`): input typed now waits for
@@ -1394,7 +1477,7 @@ impl Pane {
 
     /// Leaves the conductor without an `unhook`: what follows is output again.
     pub fn unhook_ssh(&mut self) {
-        self.ssh_hook.unhook();
+        self.state().ssh_hook.unhook();
     }
 
     /// The session started: whether it is an SSH profile's, and so waits for a login.
@@ -1502,7 +1585,7 @@ impl Pane {
         // review I2, ruling). Only a new vouched hook gives it again.
         if self.ssh.chain.hops.is_empty() {
             self.ssh.was_ssh = false;
-            self.ssh_hook.forbid_recovery();
+            self.state().ssh_hook.forbid_recovery();
         }
         if banner.is_some() {
             // Keys typed for a remote shell that is gone. A remaining conductor that still sets
@@ -1548,7 +1631,7 @@ impl Pane {
     /// shim would sit where the hook has no owner for it) is not started: nothing is written.
     pub fn begin_framer_recovery(&mut self, parent_depth: i32) {
         if parent_depth >= 0 && crate::conductor::child_depth(self.conductor.as_deref()) != parent_depth + 1 {
-            self.ssh_hook.end_recovery();
+            self.state().ssh_hook.end_recovery();
             return;
         }
         self.own_mut().append_banner(crate::ssh_recovery::RECOVERING);
@@ -1588,13 +1671,13 @@ impl Pane {
     pub fn framer_recovery_line(&mut self, line: &str) -> bool {
         use crate::conductor::State;
         let Some(shim) = self.conductor.as_mut().filter(|c| matches!(c.state(), State::Recovery(_))) else {
-            self.ssh_hook.end_recovery();
+            self.state().ssh_hook.end_recovery();
             return false;
         };
         let Some(finished) = shim.handle_recovery_line(line) else {
             self.apply_ssh_effects();
             if !self.conductor.as_ref().is_some_and(|c| matches!(c.state(), State::Recovery(_))) {
-                self.ssh_hook.end_recovery();
+                self.state().ssh_hook.end_recovery();
             }
             return false;
         };
@@ -1620,7 +1703,7 @@ impl Pane {
         let hop = crate::ssh_session::Hop { unique_id: c.setup.client_unique_id.clone(), location: c.identity().compact(&crate::ssh_args::local_user()) };
         self.ssh.chain.push(hop);
         self.ssh_registry_out.push(crate::ssh_registry::Change::Add(c.guid.clone(), c.identity()));
-        self.ssh_hook.start_conductor_recovery(dcs_id, tree);
+        self.state().ssh_hook.start_conductor_recovery(dcs_id, tree);
         if let Some(c) = self.conductor.as_mut() {
             c.did_resynchronize();
         }
@@ -1658,7 +1741,7 @@ impl Pane {
         self.ssh.chain.hops = hops;
         self.ssh_registry_out.extend(adds);
         self.conductor = Some(Box::new(restored));
-        self.ssh_hook = crate::ssh_hook::Hook::recovering(dcs_id, tree, 0);
+        self.state().ssh_hook = crate::ssh_hook::Hook::recovering(dcs_id, tree, 0);
         if let Some(c) = self.conductor.as_mut() {
             c.did_resynchronize();
         }
@@ -1710,17 +1793,19 @@ impl Pane {
         let at = chain.iter().rposition(|c| c.failed()).unwrap_or(0);
         let depth = chain.get(at).map_or(0, |c| c.depth());
         let location = chain.get(at).and_then(|c| c.parent.as_ref()).map(|p| p.identity().compact(&crate::ssh_args::local_user()));
-        let screen = self.own_mut();
-        screen.print_message(crate::conductor::SETUP_ERROR);
-        screen.print_message(&crate::conductor::shown(reason));
-        screen.append_banner(&crate::ssh_handshake::end_banner(1, location.as_deref()));
+        {
+            let mut screen = self.own_mut();
+            screen.print_message(crate::conductor::SETUP_ERROR);
+            screen.print_message(&crate::conductor::shown(reason));
+            screen.append_banner(&crate::ssh_handshake::end_banner(1, location.as_deref()));
+        }
         for _ in 0..=at {
             self.ssh_unhook_conductor();
         }
         if depth == 0 {
-            self.ssh_hook.unhook();
+            self.state().ssh_hook.unhook();
         } else {
-            self.ssh_hook.let_go_owner(depth);
+            self.state().ssh_hook.let_go_owner(depth);
         }
         self.ssh_held.clear();
         // Connecting ends so later typing is not queued behind a dead conductor; its queue goes.
@@ -1736,7 +1821,7 @@ impl Pane {
         if crate::conductor::child_depth(self.conductor.as_deref()) == depth {
             return true;
         }
-        self.ssh_hook.let_go_owner(depth);
+        self.state().ssh_hook.let_go_owner(depth);
         false
     }
 
@@ -1933,7 +2018,8 @@ impl Pane {
     /// A conductor hooked: the directory the pane has now is not the remote's, so only a later
     /// change is told to the conductor.
     pub fn note_ssh_cwd(&mut self) {
-        self.ssh.cwd_seen = self.own().shell.cwd.clone();
+        let cwd = self.own().shell.cwd.clone();
+        self.ssh.cwd_seen = cwd;
     }
 
     /// didUpdateCurrentDirectory (`PS:19373-19376`): when the shell's directory changed since
@@ -1941,8 +2027,8 @@ impl Pane {
     /// reconnection. The remote chose the text, so a directory that is not one line is not
     /// kept. True when the directory changed.
     pub fn track_ssh_cwd(&mut self) -> bool {
+        let cwd = self.own().shell.cwd.clone();
         let Some(conductor) = self.conductor.as_mut() else { return false };
-        let cwd = self.live.as_ref().unwrap_or(&self.screen).shell.cwd.clone();
         if cwd == self.ssh.cwd_seen {
             return false;
         }
@@ -2033,7 +2119,7 @@ impl Pane {
         // Any write cancels the composer's clear probe (`PS:4154-4158`), held by Buffer
         // Input or not.
         self.composer.probe = None;
-        self.suppress_output = false;
+        self.state().suppress_output = false;
         // `PTYSession.m:4217-4227`: git state polls again after a newline goes out.
         if bytes.iter().any(|&b| b == b'\r' || b == b'\n') {
             self.last_newline = Some(std::time::Instant::now());
@@ -2062,12 +2148,12 @@ impl Pane {
     /// Copy with Control Sequences of the selection the user made (in a Filter or Zoom
     /// view, the view's).
     pub fn sgr_copy(&self) -> String {
-        crate::styled_copy::sgr_text(&self.screen)
+        crate::styled_copy::sgr_text(&*self.screen())
     }
 
     /// The selection's styled rows, for Copy with Styles.
     pub fn styled_rows(&self) -> Vec<crate::styled_copy::Row> {
-        crate::styled_copy::runs(&self.screen)
+        crate::styled_copy::runs(&*self.screen())
     }
 
     /// Focus reporting (DECSET 1004): a report, so Buffer Input never holds it. None while
@@ -2108,11 +2194,13 @@ impl Pane {
     /// client's reads are `%output` and only a Raw log takes them (`PS:10983-10985`).
     fn log_raw(&mut self, bytes: &[u8]) {
         // No log is the usual case: nothing else is looked at.
-        if self.log.is_none() {
+        if self.state().log.is_none() {
             return;
         }
         let tmux = self.tmux_io().is_some();
-        let (Some(log), Some(started)) = (self.log.as_mut(), self.log_started) else { return };
+        let mut st = self.state();
+        let started = st.log_started;
+        let (Some(log), Some(started)) = (st.log.as_mut(), started) else { return };
         if tmux && log.style() != crate::session_log::Style::Raw {
             return;
         }
@@ -2123,26 +2211,31 @@ impl Pane {
     /// never a tmux gateway's, and with compact logging none at the prompt while the Auto
     /// Composer is on.
     fn log_cooked(&mut self, bytes: &[u8]) {
-        if self.gateway || self.log.is_none() {
+        if self.gateway {
             return;
         }
-        let at_prompt = self.own().at_prompt() == Some(true);
-        let (smart, auto) = self.log_compact;
+        let mut st = self.state();
+        if st.log.is_none() {
+            return;
+        }
+        let at_prompt = st.own().at_prompt() == Some(true);
+        let (smart, auto) = st.log_compact;
         if crate::session_log::skip_compact(smart, auto, at_prompt) {
             return;
         }
         let (parts, millis) = crate::session_log::now_parts();
         // The pane's own palette, not a Filter or Zoom view's.
-        let own_palette = self.own().palette.clone();
-        if let Some(log) = self.log.as_mut() {
+        let own_palette = st.own().palette.clone();
+        if let Some(log) = st.log.as_mut() {
             log.cooked(bytes, &own_palette, (&parts, millis));
         }
     }
 
     /// Compact logging's own text (the revealed prompt, a sent command): plain text and HTML only.
     pub fn log_text(&mut self, text: &str) {
-        let own_palette = self.own().palette.clone();
-        let Some(log) = self.log.as_mut() else { return };
+        let mut st = self.state();
+        let own_palette = st.own().palette.clone();
+        let Some(log) = st.log.as_mut() else { return };
         let (parts, millis) = crate::session_log::now_parts();
         log.cooked_text(text, &own_palette, (&parts, millis));
     }
@@ -2150,18 +2243,18 @@ impl Pane {
     /// Ends the log: nothing is written after this (`PS:4728`, the close). What was queued still
     /// reaches the file on the writer's thread.
     pub fn stop_log(&mut self) {
-        if let Some(mut log) = self.log.take() {
+        if let Some(mut log) = self.state().log.take() {
             log.stop();
         }
-        self.log_started = None;
+        self.state().log_started = None;
     }
 
     /// `stop_log` at quit: waits up to `wait` for the queued bytes to reach the file.
     pub fn close_log(&mut self, wait: Duration) {
-        if let Some(mut log) = self.log.take() {
+        if let Some(mut log) = self.state().log.take() {
             log.close(wait);
         }
-        self.log_started = None;
+        self.state().log_started = None;
     }
 
     /// Session > Stop Coprocess (and pane close, through Drop).
@@ -2369,20 +2462,25 @@ impl Pane {
     /// size changed.
     pub fn resize(&mut self, cols: u16, rows: u16) -> bool {
         let (cols, rows) = self.clamped_size(cols, rows);
-        if (self.own().term().columns(), self.own().term().screen_lines()) == (cols as usize, rows as usize) {
+        if self.own_size() == (cols as usize, rows as usize) {
             return false;
         }
-        if !self.frozen {
-            self.screen.resize(cols as usize, rows as usize);
-        }
-        if let Some(live) = &mut self.live {
-            live.resize(cols as usize, rows as usize);
+        {
+            let mut st = self.state();
+            if !self.frozen {
+                st.screen.resize(cols as usize, rows as usize);
+            }
+            if let Some(live) = &mut st.live {
+                live.resize(cols as usize, rows as usize);
+            }
         }
         if let Some(pty) = self.pty.as_ref().filter(|_| self.exited.is_none())
             && let Err(e) = pty.resize(cols, rows) {
                 self.error = Some(e);
             }
-        if let (Some(log), Some(started)) = (self.log.as_mut(), self.log_started) {
+        let mut st = self.state();
+        let started = st.log_started;
+        if let (Some(log), Some(started)) = (st.log.as_mut(), started) {
             log.resize(cols, rows, started.elapsed().as_secs_f64());
         }
         true
@@ -2391,22 +2489,22 @@ impl Pane {
     /// Every write to the selection goes through here, so the live mode and the column window
     /// stay consistent with it.
     pub fn set_selection(&mut self, sel: Option<alacritty_terminal::selection::Selection>, mode: crate::seltext::Mode) {
-        self.screen.set_selection(sel, mode);
+        self.screen().set_selection(sel, mode);
     }
 
     pub fn clear_selection(&mut self) {
-        self.screen.clear_selection();
+        self.screen().clear_selection();
     }
 
     /// iTerm2's Clear to Last Mark: clears from after the last mark above the prompt, then
     /// clears ConPTY's buffer too (keeping the cursor row), so both agree.
     pub fn clear_to_last_mark(&mut self) {
         self.end_view();
-        let lines: Vec<i32> = self.screen.marks_in_order().iter().map(|(l, _)| *l).collect();
-        let cursor = self.screen.term().grid().cursor.point.line.0;
-        let start = crate::marks::clear_start(&lines, self.screen.current_prompt_line(), cursor);
-        self.screen.clear_from(start);
-        self.screen.clear_selection();
+        let lines: Vec<i32> = self.screen().marks_in_order().iter().map(|(l, _)| *l).collect();
+        let cursor = self.screen().term().grid().cursor.point.line.0;
+        let start = crate::marks::clear_start(&lines, self.screen().current_prompt_line(), cursor);
+        self.screen().clear_from(start);
+        self.screen().clear_selection();
         if let Some(pty) = self.pty.as_ref().filter(|_| self.exited.is_none())
             && let Err(e) = pty.clear() {
                 self.error = Some(e);
@@ -2422,18 +2520,24 @@ impl Pane {
     /// scroll-and-move - cost if wrong: the upper lines of a multi-line prompt go with the rows
     /// above it.
     pub fn clear_for_composer(&mut self) {
-        let s = self.own();
-        if !s.prompt_state.entering() || s.alt_screen() {
-            return;
-        }
-        let Some(end) = s.current_prompt_line().map(|l| l + 1) else { return };
+        let end = {
+            let s = self.own();
+            if !s.prompt_state.entering() || s.alt_screen() {
+                return;
+            }
+            let Some(end) = s.current_prompt_line().map(|l| l + 1) else { return };
+            end
+        };
         if end <= 0 {
             return;
         }
         let line = end - 1;
         self.end_view();
-        self.screen.clear_from(line);
-        self.screen.clear_selection();
+        {
+            let mut s = self.screen();
+            s.clear_from(line);
+            s.clear_selection();
+        }
         if let Some(pty) = &self.pty
             && let Err(e) = pty.clear() {
                 self.error = Some(e);
@@ -2443,7 +2547,7 @@ impl Pane {
     /// iTerm2's Clear Buffer: the screen and ConPTY both clear, keeping the cursor line.
     pub fn clear(&mut self) {
         self.end_view();
-        self.screen.clear(false);
+        self.screen().clear(false);
         // A dead console has nothing to clear (13q B8).
         if let Some(pty) = self.pty.as_ref().filter(|_| self.exited.is_none())
             && let Err(e) = pty.clear() {
@@ -2452,9 +2556,9 @@ impl Pane {
     }
 
     pub fn scroll(&mut self, scroll: Scroll) {
-        self.screen.term_mut().scroll_display(scroll);
+        self.screen().term_mut().scroll_display(scroll);
         // Back at the live view the user's scroll has ended: its remainder goes (`PTYScrollView.m:117-121`).
-        if self.screen.term().grid().display_offset() == 0 {
+        if self.screen().term().grid().display_offset() == 0 {
             self.wheel.scroll.reset();
         }
     }
@@ -2467,14 +2571,14 @@ impl Pane {
 
     /// New colors and cursor for the pane, on its own screen and any view.
     pub fn restyle(&mut self, palette: crate::palette::Palette, look: crate::screen::Look) {
-        if let Some(live) = &mut self.live {
+        if let Some(live) = &mut self.state().live {
             live.set_palette(palette.clone());
             live.set_look(look);
         }
-        self.screen.set_palette(palette);
-        self.screen.set_look(look);
+        self.screen().set_palette(palette);
+        self.screen().set_look(look);
         // A background that crossed between dark and light is reported (mode 2031).
-        let reply = self.screen.take_replies();
+        let reply = self.screen().take_replies();
         if !reply.is_empty() {
             self.reply(&reply);
         }
@@ -2482,16 +2586,18 @@ impl Pane {
 
     /// When the pane's synchronized update must be drawn anyway.
     pub fn sync_deadline(&self) -> Option<std::time::Instant> {
-        self.live.as_ref().unwrap_or(&self.screen).sync_deadline()
+        self.own().sync_deadline()
     }
 
     /// Draws a synchronized update whose time ran out. True when one was.
     pub fn flush_due_sync(&mut self, now: std::time::Instant) -> bool {
-        let screen = self.live.as_mut().unwrap_or(&mut self.screen);
-        if !screen.sync_deadline().is_some_and(|t| t <= now) {
-            return false;
-        }
-        let reply = screen.flush_sync();
+        let reply = {
+            let mut screen = self.own_mut();
+            if !screen.sync_deadline().is_some_and(|t| t <= now) {
+                return false;
+            }
+            screen.flush_sync()
+        };
         if !reply.is_empty() {
             self.reply(&reply);
         }
@@ -2499,10 +2605,10 @@ impl Pane {
     }
 
     pub fn set_cell_px(&mut self, w: u16, h: u16) {
-        if let Some(live) = &mut self.live {
+        if let Some(live) = &mut self.state().live {
             live.set_cell_px(w, h);
         }
-        self.screen.set_cell_px(w, h);
+        self.screen().set_cell_px(w, h);
     }
 
     /// Whether the pane's text must be hidden from the screen reader: true at a password prompt,
@@ -2515,7 +2621,7 @@ impl Pane {
     /// At a password prompt, showing its own screen: no view or Instant Replay stands in for
     /// it (a replaying pane drops input, and its frames have their own cursor).
     pub fn at_password_prompt(&self) -> bool {
-        self.password_input && self.live.is_none() && self.replay.is_none()
+        self.password_input && self.state().live.is_none() && self.replay.is_none()
     }
 
     /// The selected command's region in the pane's own screen, in buffer rows, inclusive (13s
@@ -2523,11 +2629,13 @@ impl Pane {
     /// gone ends the selection.
     pub fn own_region(&mut self) -> Option<(usize, usize)> {
         let mark = self.selected_command?;
-        let own = self.own_mut();
-        if own.alt_screen() {
-            return None;
-        }
-        let region = own.command_region(mark);
+        let region = {
+            let mut own = self.own_mut();
+            if own.alt_screen() {
+                return None;
+            }
+            own.command_region(mark)
+        };
         if region.is_none() {
             self.selected_command = None;
         }
@@ -2537,7 +2645,7 @@ impl Pane {
     /// `own_region` for what the pane shows: None in a Filter or Zoom view, whose rows are not
     /// the buffer's.
     pub fn selected_region(&mut self) -> Option<(usize, usize)> {
-        if self.live.is_some() {
+        if self.state().live.is_some() {
             return None;
         }
         self.own_region()
@@ -2547,23 +2655,64 @@ impl Pane {
     /// region, one row higher for a line-style mark. In a view the own screen's rows.
     pub fn search_region(&mut self) -> Option<(usize, usize)> {
         let (first, last) = self.own_region()?;
-        let line_style = self.selected_command.and_then(|m| self.own().command_record(m)).is_some_and(|m| m.line_style);
+        let line_style = self.selected_command.is_some_and(|m| self.own().command_record(m).is_some_and(|m| m.line_style));
         Some((if line_style { first.saturating_sub(1) } else { first }, last))
     }
 
     /// The pane's own screen, also while a view shows.
-    pub fn own(&self) -> &Screen {
-        self.live.as_ref().unwrap_or(&self.screen)
+    pub fn own(&self) -> ScreenRef<'_> {
+        ScreenRef::own(self.cell.lock())
     }
 
-    pub fn own_mut(&mut self) -> &mut Screen {
-        self.live.as_mut().unwrap_or(&mut self.screen)
+    pub fn own_mut(&self) -> ScreenRef<'_> {
+        ScreenRef::own(self.cell.lock())
+    }
+
+    /// Auto FX detection on what the pane shows: forgets regions that were cleared, then picks
+    /// the profile.
+    pub fn fx_choose(&mut self, store: &crate::fx_store::Store, job: Option<&str>) -> std::sync::Arc<crate::fx_profile::FxRules> {
+        let st = self.cell.lock();
+        self.fx_memory.forget_cleared(&st.screen);
+        self.fx_memory.choose(store, &st.screen, job).1
+    }
+
+    /// The own screen's columns and rows.
+    pub fn own_size(&self) -> (usize, usize) {
+        let own = self.own();
+        (own.term().columns(), own.term().screen_lines())
+    }
+
+    /// What the pane shows: its background, text and selection colors.
+    pub fn screen_colors(&self) -> (crate::palette::Rgb, crate::palette::Rgb, crate::palette::Rgb) {
+        let s = self.screen();
+        (s.palette.bg, s.palette.fg, s.palette.selection)
+    }
+
+    /// The columns and rows of what the pane shows.
+    pub fn screen_size(&self) -> (usize, usize) {
+        let s = self.screen();
+        (s.term().columns(), s.term().screen_lines())
+    }
+
+    /// The lock on the pane's parse state (the screen, its views, the hooks and the log).
+    pub fn cell(&self) -> &ScreenCell {
+        &self.cell
+    }
+
+    /// What the pane shows, locked while the result lives.
+    pub fn screen(&self) -> ScreenRef<'_> {
+        ScreenRef::shown(self.cell.lock())
+    }
+
+    /// The parse state, locked once for code that needs several of its fields.
+    pub fn state(&self) -> ParseGuard<'_> {
+        self.cell.lock()
     }
 
     /// The Advanced emulation rules and, when given, the profile's Terminal Type, on the pane's
     /// own screen and any view.
     pub fn set_emu(&mut self, rules: crate::emu::Rules, term: Option<&str>) {
-        for screen in self.live.iter_mut().chain(std::iter::once(&mut self.screen)) {
+        for screen in self.state().screens_mut() {
             screen.set_rules(rules);
             if let Some(t) = term {
                 screen.set_term_name(t);
@@ -2576,11 +2725,12 @@ impl Pane {
     /// keeps the decoder's held bytes.
     pub fn set_encoding(&mut self, ns_encoding: i64) {
         let cp = crate::encoding::code_page(ns_encoding).unwrap_or(0);
-        if cp != self.encoding {
-            self.encoding = cp;
-            self.decoder = (cp != 0).then(|| crate::encoding::Decoder::new(cp));
+        let mut st = self.state();
+        if cp != st.encoding {
+            st.encoding = cp;
+            st.decoder = (cp != 0).then(|| crate::encoding::Decoder::new(cp));
             // The answerback is the one reply in the session's encoding.
-            for screen in self.live.iter_mut().chain(std::iter::once(&mut self.screen)) {
+            for screen in st.screens_mut() {
                 screen.set_answerback_encoding(cp);
             }
         }
@@ -2588,25 +2738,23 @@ impl Pane {
 
     /// The profile's Answerback String, on the pane's own screen and any view.
     pub fn set_answerback(&mut self, text: &str) {
-        for screen in self.live.iter_mut().chain(std::iter::once(&mut self.screen)) {
+        for screen in self.state().screens_mut() {
             screen.set_answerback(text.to_string());
         }
     }
 
     /// The right-to-left display rules, on the pane's own screen and any view.
     pub fn set_bidi_rules(&mut self, rules: crate::bidi::Rules) {
-        if let Some(live) = &mut self.live {
-            live.bidi_rules = rules;
+        for screen in self.state().screens_mut() {
+            screen.bidi_rules = rules;
         }
-        self.screen.bidi_rules = rules;
     }
 
     /// What a copy does with whitespace, on the pane's own screen and any view.
     pub fn set_copy_options(&mut self, options: crate::seltext::Options) {
-        if let Some(live) = &mut self.live {
-            live.copy_options = options;
+        for screen in self.state().screens_mut() {
+            screen.copy_options = options;
         }
-        self.screen.copy_options = options;
     }
 
     /// Shows a read-only view in place of the pane's screen.
@@ -2614,11 +2762,12 @@ impl Pane {
         if self.frozen {
             return;
         }
-        view.bidi_rules = self.screen.bidi_rules;
-        view.copy_options = self.screen.copy_options;
-        let own = std::mem::replace(&mut self.screen, view);
-        if self.live.is_none() {
-            self.live = Some(own);
+        let mut st = self.state();
+        view.bidi_rules = st.screen.bidi_rules;
+        view.copy_options = st.screen.copy_options;
+        let own = std::mem::replace(&mut st.screen, view);
+        if st.live.is_none() {
+            st.live = Some(own);
         }
     }
 
@@ -2641,8 +2790,9 @@ impl Pane {
         if self.frozen {
             return;
         }
-        if let Some(own) = self.live.take() {
-            self.screen = own;
+        let mut st = self.state();
+        if let Some(own) = st.live.take() {
+            st.screen = own;
         }
     }
 }
@@ -2713,7 +2863,8 @@ mod tests {
         }
         assert!(turns >= 50, "every chunk was its own slice: {turns}");
         for line in 0..24 {
-            assert_eq!(whole.screen.line_text(line), sliced.screen.line_text(line), "line {line}");
+            let want = whole.screen().line_text(line);
+            assert_eq!(want, sliced.screen().line_text(line), "line {line}");
         }
     }
 
@@ -2815,7 +2966,7 @@ mod tests {
         assert_eq!((io.gateway, io.pane), (1, 3));
         io.push_output(b"hi");
         assert!(p.pump());
-        assert_eq!(p.screen.term().grid()[alacritty_terminal::index::Line(0)][alacritty_terminal::index::Column(1)].c, 'i');
+        assert_eq!(p.screen().term().grid()[alacritty_terminal::index::Line(0)][alacritty_terminal::index::Column(1)].c, 'i');
         p.input(b"ls\r");
         assert_eq!(p.tmux_io().unwrap().take_input(), b"ls\r", "typing waits for send-keys");
         assert!(p.tmux_io().unwrap().take_input().is_empty());
@@ -2823,7 +2974,9 @@ mod tests {
         assert!(!p.pump(), "nothing new");
         assert!(!p.resize(100, 50), "a tmux pane keeps tmux's size");
         p.set_tmux_size(30, 5);
-        assert_eq!((p.screen.term().columns(), p.screen.term().screen_lines()), (30, 5));
+        let screen = p.screen();
+        assert_eq!((screen.term().columns(), screen.term().screen_lines()), (30, 5));
+        drop(screen);
         p.tmux_io().unwrap().end();
         p.pump();
         assert_eq!(p.exited, Some(0));
@@ -2879,7 +3032,7 @@ mod tests {
         let rows = newest(&p);
         assert_eq!(&rows[..2], &["hi more".to_string(), "live".to_string()]);
         assert!(rows.iter().all(|r| !r.contains("VIEW")));
-        assert!(p.screen.replay_capture().is_some(), "the view's own damage was never read");
+        assert!(p.screen().replay_capture().is_some(), "the view's own damage was never read");
         // No memory, no frames.
         let mut q = Pane::tmux(6, 1, 4, 20, 4);
         q.dvr = Dvr::new(capacity_for(0));
@@ -2943,9 +3096,9 @@ mod tests {
         let matching = crate::cadence::Prefs { match_display: true, parse_while_drawing: true, ..base };
         let now = Instant::now();
         let mut p = Pane::tmux(5, 1, 3, 20, 4);
-        p.got_output = true;
+        p.state().got_output = true;
         assert_eq!(p.replay_gap(now, true, Some(now), &matching, false), crate::cadence::frame_gap(true, false, false, 0));
-        p.throughput.add(now, 100_000);
+        p.state().throughput.add(now, 100_000);
         assert_eq!(p.replay_gap(now, true, Some(now), &matching, false), p.replay_gap(now, true, Some(now), &base, false));
     }
 
@@ -2957,9 +3110,9 @@ mod tests {
         let now = Instant::now();
         let mut p = chunked(vec![b"x".to_vec()]);
         assert!(p.parses_alone());
-        p.got_output = true;
+        p.state().got_output = true;
         for i in 0..5 {
-            p.throughput.add(now - Duration::from_millis(30 * i), 100_000);
+            p.state().throughput.add(now - Duration::from_millis(30 * i), 100_000);
         }
         let us = |d: Duration| (d.as_secs_f64() * 1e6).round() as i64;
         assert_eq!(us(p.replay_gap(now, true, Some(now), &prefs, false)), 32_333);
@@ -2982,7 +3135,7 @@ mod tests {
         let now = Instant::now();
         assert_eq!(p.replay_gap(now, true, None, &prefs, false), fast, "output since the last tick, a few bytes");
         assert_eq!(p.replay_gap(now, false, None, &prefs, false), bg, "not in a visible tab");
-        p.got_output = false;
+        p.state().got_output = false;
         assert_eq!(p.replay_gap(now, true, Some(now), &prefs, false), fast);
         assert_eq!(p.replay_gap(now + Duration::from_secs(4), true, Some(now), &prefs, false), bg, "idle 3 s");
         assert!(p.record_frame(t0, 5_000, fast));
@@ -3039,29 +3192,43 @@ mod tests {
         let mut p = Pane::recording(1, 20, 3);
         p.set_encoding(5);
         p.feed_output(b"caf\xe9 \x1b[1mx");
-        assert!(p.screen.text().starts_with("caf\u{e9} x"), "{:?}", p.screen.text());
+        assert!(
+            p.screen().text().starts_with("caf\u{e9} x"),
+            "{:?}",
+            p.screen().text(),
+        );
         let mut j = Pane::recording(2, 20, 3);
         j.set_encoding(8);
         j.feed_output(b"a\x82");
         j.feed_output(b"\xa0b");
-        assert!(j.screen.text().starts_with("a\u{3042} b"), "{:?}", j.screen.text());
+        assert!(
+            j.screen().text().starts_with("a\u{3042} b"),
+            "{:?}",
+            j.screen().text(),
+        );
         let mut u = Pane::recording(3, 20, 3);
         u.feed_output("caf\u{e9}".as_bytes());
-        assert!(u.screen.text().starts_with("caf\u{e9}"));
-        assert!(u.decoder.is_none() && u.encoding == 0);
+        assert!(u.screen().text().starts_with("caf\u{e9}"));
+        let st = u.state();
+        assert!(st.decoder.is_none() && st.encoding == 0);
+        drop(st);
         // A value the table lacks, and UTF-8 (4), take no decoder.
         u.set_encoding(9999);
-        assert!(u.decoder.is_none());
+        assert!(u.state().decoder.is_none());
         u.set_encoding(4);
-        assert!(u.decoder.is_none());
+        assert!(u.state().decoder.is_none());
         // The same code page again keeps the held half character; a new one starts over.
         j.set_encoding(8);
         j.feed_output(b"\x82");
         j.set_encoding(8);
         j.feed_output(b"\xa0");
-        assert!(j.screen.text().starts_with("a\u{3042} b\u{3042}"), "{:?}", j.screen.text());
+        assert!(
+            j.screen().text().starts_with("a\u{3042} b\u{3042}"),
+            "{:?}",
+            j.screen().text(),
+        );
         j.set_encoding(5);
-        assert_eq!(j.encoding, 28591);
+        assert_eq!(j.state().encoding, 28591);
     }
 
     /// S4 (13o x 13p): Initial Text (its text, then Enter) goes through `input` and so leaves
@@ -3292,7 +3459,7 @@ mod tests {
         p.take_ssh();
         p.tmux_io().unwrap().push_output(b"hidden");
         p.pump();
-        assert!(!p.screen.all_text().contains("hidden"), "the hook takes the output");
+        assert!(!p.screen().all_text().contains("hidden"), "the hook takes the output");
         let parent = nested.then(|| {
             let mut outer = Conductor::new(at("o"), None, "O");
             outer.handle_unhook();
@@ -3439,7 +3606,7 @@ mod tests {
         assert!(p.ssh_held.is_empty());
         assert!(p.conductor.is_none());
         assert!(p.ssh.chain.hops.is_empty(), "the hop goes with its conductor");
-        let text = p.screen.all_text();
+        let text = p.screen().all_text();
         assert!(text.contains("An error occurred while setting up the SSH environment:\nboom\n"), "{text}");
         assert!(text.contains("ssh exited."), "{text}");
         p.write_session(b"x");
@@ -3452,14 +3619,14 @@ mod tests {
         assert_eq!(p.conductor.as_ref().map(|c| c.setup.client_unique_id.as_str()), Some("o"));
         assert_eq!(p.ssh.chain.hops.len(), 1);
         assert!(p.ssh_chain_in_step());
-        assert!(p.screen.all_text().contains("ssh exited \u{2014} now at o.example."));
+        assert!(p.screen().all_text().contains("ssh exited \u{2014} now at o.example."));
         p.write_session(b"x");
         assert_eq!(p.tmux_io().unwrap().take_input(), b"x");
 
         // A remote-sized reason (a command naming the remote's ssh args) is cut.
         let mut p = hooked_setup(std::time::Instant::now(), false);
         p.abort_ssh(&"r".repeat(1 << 20));
-        let shown = p.screen.all_text().matches('r').count();
+        let shown = p.screen().all_text().matches('r').count();
         assert!(shown <= crate::conductor::MAX_SHOWN + 16, "{shown}");
     }
 
@@ -3498,11 +3665,11 @@ mod tests {
         let mut p = nested_framing();
         p.abort_ssh("boom");
         assert_eq!(p.conductor.as_ref().map(|c| c.setup.client_unique_id.as_str()), Some("o"));
-        assert!(p.ssh_hook.active(), "the depth 0 parser is still hooked");
+        assert!(p.state().ssh_hook.active(), "the depth 0 parser is still hooked");
         assert!(still_parses(&mut p), "and still parses the parent's replies");
         // The outermost conductor failing lets the whole hook go, as before.
         p.abort_ssh("boom");
-        assert!(p.conductor.is_none() && !p.ssh_hook.active());
+        assert!(p.conductor.is_none() && !p.state().ssh_hook.active());
     }
 
     #[test]
@@ -3514,8 +3681,8 @@ mod tests {
         p.apply_ssh_effects();
         assert!(p.conductor.is_none(), "the failed parent is gone, and its child with it");
         assert!(p.ssh.chain.hops.is_empty());
-        assert!(!p.ssh_hook.active(), "depth 0 let go");
-        assert!(p.screen.all_text().contains("boom"));
+        assert!(!p.state().ssh_hook.active(), "depth 0 let go");
+        assert!(p.screen().all_text().contains("boom"));
         // The child fails: only the child goes, depth 0 still parses.
         let mut p = nested_framing();
         p.conductor.as_mut().unwrap().fail("boom");
@@ -3545,17 +3712,21 @@ mod tests {
         p.ssh_unhook_conductor();
         assert_eq!(ssh_depths(&mut p, &nested_init()), [1, 1, 1, 1]);
         assert!(!p.ssh_init_fits(2));
-        assert!(p.ssh_hook.owned(1), "a refusal at a depth nobody owns lets nothing go");
+        assert!(p.state().ssh_hook.owned(1), "a refusal at a depth nobody owns lets nothing go");
         assert!(p.ssh_init_fits(1));
         // Depth 0 again (the root hooked anew): it is the whole hook that lets go.
         assert!(!p.ssh_init_fits(0));
-        assert!(!p.ssh_hook.active() && !p.ssh_hook.owned(1));
+        let st = p.state();
+        assert!(!st.ssh_hook.active() && !st.ssh_hook.owned(1));
+        drop(st);
         // Under the framing depth 1 conductor, a second depth 1 hook does not fit: it lets go,
         // and its process's replies are plain output after it; depth 0 still parses.
         let mut p = nested_framing();
         assert_eq!(ssh_depths(&mut p, &nested_init()), [1, 1, 1, 1]);
         assert!(!p.ssh_init_fits(1));
-        assert!(!p.ssh_hook.owned(1) && p.ssh_hook.owned(0));
+        let st = p.state();
+        assert!(!st.ssh_hook.owned(1) && st.ssh_hook.owned(0));
+        drop(st);
         assert_eq!(ssh_depths(&mut p, &output("m", 200, -1, 0, &pre_reply("1.2", &["x"]))), Vec::<i32>::new());
         assert!(still_parses(&mut p));
     }
@@ -3596,14 +3767,18 @@ mod tests {
         p.conductor.as_mut().unwrap().fail("boom");
         p.apply_ssh_effects();
         assert_eq!(p.conductor.as_ref().map(|c| c.depth()), Some(0));
-        assert!(!p.ssh_hook.owned(1) && p.ssh_hook.owned(0));
+        let st = p.state();
+        assert!(!st.ssh_hook.owned(1) && st.ssh_hook.owned(0));
+        drop(st);
         assert!(still_parses(&mut p));
         // The depth 0 conductor fails through its child: every hook lets go.
         let mut p = nested_framing();
         assert_eq!(ssh_depths(&mut p, &nested_init()), [1, 1, 1, 1]);
         p.conductor.as_mut().unwrap().via_parent(|outer| outer.fail("boom"));
         p.apply_ssh_effects();
-        assert!(p.conductor.is_none() && !p.ssh_hook.owned(1) && !p.ssh_hook.active());
+        let st = p.state();
+        assert!(p.conductor.is_none() && !st.ssh_hook.owned(1) && !st.ssh_hook.active());
+        drop(st);
     }
 
     #[test]
@@ -3642,14 +3817,14 @@ mod tests {
         assert!(p.ssh_held.is_empty());
         assert!(p.conductor.is_none());
         assert_eq!(p.ssh_deadline(), None);
-        assert!(p.screen.all_text().contains("getshell: No response after 30 seconds"));
+        assert!(p.screen().all_text().contains("getshell: No response after 30 seconds"));
         p.write_session(b"ls\r");
         assert_eq!(p.tmux_io().unwrap().take_input(), b"ls\r");
         // iTerm2 bug B13 fixed: output shows again.
         p.tmux_io().unwrap().push_output(b"visible");
         p.pump();
         assert!(!p.has_ssh());
-        assert!(p.screen.all_text().contains("visible"));
+        assert!(p.screen().all_text().contains("visible"));
     }
 
     #[test]
@@ -3672,7 +3847,7 @@ mod tests {
         assert!(p.tick_ssh(t0 + secs(36)));
         assert!(p.tmux_io().unwrap().take_input().is_empty());
         assert!(p.ssh_held.is_empty());
-        assert!(p.screen.all_text().contains("getshell: No response after 30 seconds"));
+        assert!(p.screen().all_text().contains("getshell: No response after 30 seconds"));
         p.write_session(b"pwd\r");
         assert_eq!(p.tmux_io().unwrap().take_input(), b"pwd\r");
     }
@@ -3738,7 +3913,7 @@ mod tests {
         assert!(p.apply_ssh_effects());
         assert!(p.conductor.is_none());
         assert!(p.tmux_io().unwrap().take_input().is_empty(), "the failed setup's keys and writes never reach the pty");
-        assert!(p.screen.all_text().contains("boom"));
+        assert!(p.screen().all_text().contains("boom"));
     }
 
     #[test]
@@ -3801,7 +3976,7 @@ mod tests {
         assert!(!p.coprocess_gets_raw(), "a hook is active");
         p.take_ssh();
         assert!(!p.coprocess_gets_raw(), "still hooked");
-        p.ssh_hook.unhook();
+        p.state().ssh_hook.unhook();
         assert!(p.coprocess_gets_raw());
         p.conductor = setting_up();
         assert!(!p.coprocess_gets_raw(), "a conductor (level 1 included) has no raw tee");
@@ -3846,16 +4021,16 @@ mod tests {
         assert!(matches!(&outs[0], Out::Ssh(Token::Init(i), 0) if i.unique_id == "1"), "{outs:?}");
         assert_eq!(outs[1..], [Out::Ssh(Token::Unhook, 0), Out::Screen(b"after".to_vec())]);
         assert!(!p.has_ssh());
-        assert!(p.screen.all_text().contains("before"));
-        assert!(!p.screen.all_text().contains("after"), "output after a token waits for it");
+        assert!(p.screen().all_text().contains("before"));
+        assert!(!p.screen().all_text().contains("after"), "output after a token waits for it");
         p.feed_after_ssh(b"after");
-        assert!(p.screen.all_text().contains("beforeafter"));
+        assert!(p.screen().all_text().contains("beforeafter"));
         // Suppress All Output drops output, never the hook's view of it.
-        p.suppress_output = true;
+        p.state().suppress_output = true;
         p.tmux_io().unwrap().push_output(b"x\x1bP2000pnone 1 YQ== - Yg==\n");
         p.pump();
         assert!(matches!(&p.take_ssh()[..], [Out::Ssh(Token::Init(_), 0)]));
-        assert!(!p.screen.all_text().contains("afterx"));
+        assert!(!p.screen().all_text().contains("afterx"));
     }
 
     #[test]
@@ -3868,7 +4043,7 @@ mod tests {
         assert!(p.tmux_output(b"x\x1bP2000pnone 1 YQ== - Yg==\n", false), "the app must run the hook now");
         assert!(!p.tmux_io().unwrap().answers_osc4.get());
         assert!(matches!(&p.take_ssh()[..], [Out::Ssh(Token::Init(_), 0)]));
-        assert!(p.screen.all_text().contains("plainx"));
+        assert!(p.screen().all_text().contains("plainx"));
         assert!(p.tmux_output(b"\x1b]135;:unhook\x1b\\", false), "every later token too");
         assert_eq!(p.take_ssh(), [Out::Ssh(Token::Unhook, 0)]);
     }
@@ -3891,7 +4066,7 @@ mod tests {
                 p.feed_output(&b);
             }
         }
-        let text = p.screen.all_text();
+        let text = p.screen().all_text();
         assert!(!text.contains("%begin") && !text.contains("%end") && !text.contains("%exit") && !text.contains("half"), "{text}");
         let mut q = Pane::tmux(6, 1, 3, 20, 4);
         q.recover_tmux();
@@ -3904,7 +4079,11 @@ mod tests {
                 q.feed_output(&b);
             }
         }
-        assert!(q.screen.all_text().contains('$'), "{}", q.screen.all_text());
+        assert!(
+            q.screen().all_text().contains('$'),
+            "{}",
+            q.screen().all_text(),
+        );
     }
 
     #[test]
@@ -3924,7 +4103,7 @@ mod tests {
         reply(&mut p, &read);
         assert!(!p.has_ssh(), "no conductor over the tmux stream");
         assert_eq!(p.take_tmux(), [Out::Enter, line(b"%begin 1 1 0"), line(dcs), line(b"%end 1 1 0")]);
-        assert!(p.screen.all_text().contains("sh"));
+        assert!(p.screen().all_text().contains("sh"));
 
         // In a later read, split across reads: the same.
         reply(&mut p, b"%begin 2 2 0\n\x1bP20");
@@ -4036,7 +4215,7 @@ mod tests {
         assert_eq!(resize_report_bytes(true, true, 24, 80, (400, 640)), None);
         let mut p = Pane::with(1, None, 20, 4);
         assert_eq!(p.resize_report_if_on(4, 20, (64, 160)), None);
-        p.screen.feed(b"\x1b[?2048h");
+        p.screen().feed(b"\x1b[?2048h");
         assert_eq!(p.resize_report_if_on(4, 20, (64, 160)), Some(b"\x1b[48;4;20;64;160t".to_vec()));
     }
 
@@ -4055,7 +4234,7 @@ mod tests {
     #[test]
     fn resize_reports_follow_the_own_screen_during_a_view() {
         let mut p = Pane::with(1, None, 20, 4);
-        p.screen.feed(b"\x1b[?2048h");
+        p.screen().feed(b"\x1b[?2048h");
         p.show_view(Screen::new(20, 4));
         assert_eq!(p.resize_report_if_on(4, 20, (64, 160)), Some(b"\x1b[48;4;20;64;160t".to_vec()), "view");
         p.freeze(Screen::new(20, 4));
@@ -4063,7 +4242,7 @@ mod tests {
         p.thaw();
         let mut p = Pane::with(1, None, 20, 4);
         p.show_view(Screen::new(20, 4));
-        p.screen.feed(b"\x1b[?2048h");
+        p.screen().feed(b"\x1b[?2048h");
         assert_eq!(p.resize_report_if_on(4, 20, (64, 160)), None, "the view's own mode is not the program's");
     }
 
@@ -4090,17 +4269,17 @@ mod tests {
     #[test]
     fn pump_fed_output_counts_as_got_output() {
         let mut p = Pane::with(1, None, 80, 24);
-        assert!(!p.got_output);
+        assert!(!p.state().got_output);
         p.feed_output(b"hi");
-        assert!(p.got_output, "feed_output");
-        p.got_output = false;
+        assert!(p.state().got_output, "feed_output");
+        p.state().got_output = false;
         p.feed_after_ssh(b"hi");
-        assert!(p.got_output, "feed_after_ssh");
+        assert!(p.state().got_output, "feed_after_ssh");
     }
 
     #[test]
     fn gateway_panes_take_no_input() {
-        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), screen: Screen::new(10, 4), encoding: 0, decoder: None, pty: None, exited: None, error: None, profile: String::new(), command: String::new(), live: None, session_note: String::new(), buffer: InputBuffer::default(), frozen: false, suppress_output: false, got_output: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_hook: Default::default(), tmux_q: Vec::new(), ssh_hook: Default::default(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, throughput: Default::default(), held: None, held_until: None, replay: None, echo_probe: None, stuck: None, stuck_seen: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, log: None, log_started: None, log_compact: (false, false), archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_dirty: false, fx_checked: None, rows: Default::default() };
+        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(Screen::new(10, 4))), pty: None, exited: None, error: None, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, stuck: None, stuck_seen: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
         p.buffer.on = true;
         p.input(b"a");
         p.gateway = true;
@@ -4113,7 +4292,7 @@ mod tests {
         // During a replay iTerm2's tab shows the task-less synthetic session, so nothing
         // the user sends reaches the live shell; the live session's own writes (a
         // trigger's Send Text) still do.
-        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), screen: Screen::new(10, 4), encoding: 0, decoder: None, pty: None, exited: None, error: None, profile: String::new(), command: String::new(), live: None, session_note: String::new(), buffer: InputBuffer::default(), frozen: false, suppress_output: false, got_output: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_hook: Default::default(), tmux_q: Vec::new(), ssh_hook: Default::default(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, throughput: Default::default(), held: None, held_until: None, replay: None, echo_probe: None, stuck: None, stuck_seen: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, log: None, log_started: None, log_compact: (false, false), archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_dirty: false, fx_checked: None, rows: Default::default() };
+        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(Screen::new(10, 4))), pty: None, exited: None, error: None, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, stuck: None, stuck_seen: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
         p.buffer.on = true;
         p.input(b"a");
         p.replay = Some(replay::Replay { decoder: None, read_only: false });
@@ -4128,18 +4307,18 @@ mod tests {
     fn frozen_pane_keeps_its_copy() {
         let mut own = Screen::new(10, 4);
         own.feed(b"live");
-        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), screen: own, encoding: 0, decoder: None, pty: None, exited: None, error: None, profile: String::new(), command: String::new(), live: None, session_note: String::new(), buffer: InputBuffer::default(), frozen: false, suppress_output: false, got_output: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_hook: Default::default(), tmux_q: Vec::new(), ssh_hook: Default::default(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, throughput: Default::default(), held: None, held_until: None, replay: None, echo_probe: None, stuck: None, stuck_seen: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, log: None, log_started: None, log_compact: (false, false), archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_dirty: false, fx_checked: None, rows: Default::default() };
+        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(own)), pty: None, exited: None, error: None, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, stuck: None, stuck_seen: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
         let mut snap = Screen::new(10, 4);
         snap.feed(b"frozen");
         p.freeze(snap);
         p.resize(6, 3);
-        assert_eq!(p.screen.term().columns(), 10, "the frozen copy keeps its size (redactions stay on their lines)");
+        assert_eq!(p.screen().term().columns(), 10, "the frozen copy keeps its size (redactions stay on their lines)");
         assert_eq!(p.own().term().columns(), 6, "the live screen follows the pane");
         p.show_view(Screen::new(10, 4));
         p.end_view();
-        assert!(p.screen.line_text(0).starts_with("frozen"), "Filter and Zoom leave the frozen copy alone");
+        assert!(p.screen().line_text(0).starts_with("frozen"), "Filter and Zoom leave the frozen copy alone");
         p.thaw();
-        assert!(p.screen.line_text(0).starts_with("live"));
+        assert!(p.screen().line_text(0).starts_with("live"));
         assert!(!p.frozen);
     }
 
@@ -4168,6 +4347,48 @@ mod tests {
         false
     }
 
+    /// The read half of an `Io` moves out and back: nothing is lost and the order holds.
+    #[test]
+    fn a_split_source_reads_the_output_and_joins_back() {
+        let mut io = Io::Chunks(std::cell::RefCell::new(vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec()].into()));
+        let src = io.split_source().expect("chunks split");
+        assert!(matches!(io.try_read(), Read::Empty), "the pane's own reads find nothing");
+        assert!(matches!(src.try_read(), Read::Data(d) if d == b"a"));
+        if let Io::Chunks(c) = &io {
+            c.borrow_mut().push_back(b"d".to_vec());
+        }
+        io.join_source(src);
+        let mut rest = Vec::new();
+        while let Read::Data(d) = io.try_read() {
+            rest.extend(d);
+        }
+        assert_eq!(rest, b"bcd");
+    }
+
+    /// A local pty's read half reads the shell's output on another thread, and joins back.
+    #[test]
+    fn a_local_ptys_read_half_reads_on_another_thread() {
+        let mut p = start(by_os("cmd /c echo split-half", "/bin/sh -c 'echo split-half'"));
+        let src = p.pty.as_mut().unwrap().split_source().expect("a local pty splits");
+        let (src, out) = std::thread::spawn(move || {
+            let end = Instant::now() + Duration::from_secs(10);
+            let mut out = Vec::new();
+            while Instant::now() < end && !String::from_utf8_lossy(&out).contains("split-half") {
+                match src.try_read() {
+                    Read::Data(d) => out.extend(d),
+                    _ => std::thread::sleep(Duration::from_millis(10)),
+                }
+            }
+            (src, out)
+        })
+        .join()
+        .unwrap();
+        assert!(String::from_utf8_lossy(&out).contains("split-half"), "{:?}", String::from_utf8_lossy(&out));
+        let io = p.pty.as_mut().unwrap();
+        io.join_source(src);
+        assert!(io.split_source().is_some(), "joined back, it splits again");
+    }
+
     /// `PS:7077-7079`: with `JiggleTTYSizeOnClearBuffer` on, Clear Buffer briefly widens the
     /// pty and restores it so the program redraws; off, the pty is not resized.
     #[test]
@@ -4184,10 +4405,14 @@ mod tests {
         let mut p = start(by_os("cmd.exe /c echo termurion-end", "/bin/sh -c 'echo termurion-end'"));
         assert!(pump_until(&mut p, |p| p.exited.is_some()), "no exit");
         // The rest of the output may still be on its way.
-        assert!(pump_until(&mut p, |p| p.screen.all_text().contains("termurion-end")), "{:?}", p.screen.all_text());
+        assert!(
+            pump_until(&mut p, |p| p.screen().all_text().contains("termurion-end")),
+            "{:?}",
+            p.screen().all_text(),
+        );
         assert_eq!(p.exited, Some(0));
         p.own_mut().append_end_message("Session Ended", "");
-        let text = p.screen.all_text();
+        let text = p.screen().all_text();
         assert!(text.contains("termurion-end"), "{text:?}");
         assert!(text.contains(" Session Ended "), "{text:?}");
     }
@@ -4196,18 +4421,26 @@ mod tests {
     fn relaunch_keeps_the_screen() {
         let mut a = start(by_os("cmd.exe /c echo first-run", "/bin/sh -c 'echo first-run'"));
         assert!(pump_until(&mut a, |p| p.exited.is_some()), "no exit");
-        assert!(pump_until(&mut a, |p| p.screen.all_text().contains("first-run")), "{:?}", a.screen.all_text());
+        assert!(
+            pump_until(&mut a, |p| p.screen().all_text().contains("first-run")),
+            "{:?}",
+            a.screen().all_text(),
+        );
         a.ended = true;
         a.own_mut().feed(b"\x1b[?1000h");
-        assert_ne!(a.screen.mouse_modes().tracking, crate::mouse::Tracking::Off);
+        assert_ne!(a.screen().mouse_modes().tracking, crate::mouse::Tracking::Off);
         let b = start(by_os("cmd.exe /c echo second-run", "/bin/sh -c 'echo second-run'"));
         let mut a = Pane::relaunch(a, b);
         assert_eq!(a.exited, None);
         assert!(!a.ended);
-        assert!(a.screen.pty_backed);
-        assert_eq!(a.screen.mouse_modes().tracking, crate::mouse::Tracking::Off, "a restart resets the modes");
-        assert!(pump_until(&mut a, |p| p.exited.is_some() && p.screen.all_text().contains("second-run")), "{:?}", a.screen.all_text());
-        let text = a.screen.all_text();
+        assert!(a.screen().pty_backed);
+        assert_eq!(a.screen().mouse_modes().tracking, crate::mouse::Tracking::Off, "a restart resets the modes");
+        assert!(
+            pump_until(&mut a, |p| p.exited.is_some() && p.screen().all_text().contains("second-run")),
+            "{:?}",
+            a.screen().all_text(),
+        );
+        let text = a.screen().all_text();
         assert!(text.contains("first-run") && text.contains("second-run"), "{text:?}");
     }
 
@@ -4236,7 +4469,9 @@ mod tests {
         assert!(pump_until(&mut p, |p| p.exited.is_some()), "no exit");
         let before = touches();
         assert!(p.resize(40, 9), "the size changed");
-        assert_eq!((p.own().term().columns(), p.own().term().screen_lines()), (40, 9), "the screen followed");
+        let own = p.own();
+        assert_eq!((own.term().columns(), own.term().screen_lines()), (40, 9), "the screen followed");
+        drop(own);
         p.clear_to_last_mark();
         assert_eq!(touches(), before, "no resize or clear reaches a dead console");
         assert!(p.error.is_none(), "{:?}", p.error);
@@ -4258,15 +4493,13 @@ mod tests {
     #[test]
     fn relaunch_takes_every_shell_field_from_the_fresh_pane() {
         fn classify(p: &Pane) {
-            let Pane { id: _, needs_forced_layout: _, activity: _, locked: _, pinned_width: _, session_guid: _, stable_id: _, screen: _, encoding: _, decoder: _, pty: _, exited: _, error: _, profile: _, command: _, live: _, session_note: _, buffer: _, frozen: _, suppress_output: _, got_output: _, coprocess: _, co_out: _, co_end: _, tmux_hook: _, tmux_q: _, ssh_hook: _, ssh_q: _, conductor: _, ssh_registry_out: _, ssh_answers: _, ssh_files_out: _, ssh_search_out: _, ssh_clock: _, ssh_held: _, pending_jumps: _, screen_filter: _, gateway: _, tmux_size: _, last_newline: _, composer: _, dvr: _, replay_at: _, throughput: _, held: _, held_until: _, replay: _, echo_probe: _, stuck: _, stuck_seen: _, no_focus_reports: _, password_input: _, secure_input: _, cookie: _, inline_paused: _, frustration: _, wheel: _, arrangement: _, ssh: _, motion: _, ended: _, created: _, created_at: _, auto_log_id: _, hold_open: _, survivors: _, exit_seen: _, exit_unread: _, exit_pid: _,
+            let Pane { id: _, needs_forced_layout: _, activity: _, locked: _, pinned_width: _, session_guid: _, stable_id: _, cell: _, pty: _, exited: _, error: _, profile: _, command: _, session_note: _, buffer: _, frozen: _, coprocess: _, co_out: _, co_end: _, tmux_q: _, ssh_q: _, conductor: _, ssh_registry_out: _, ssh_answers: _, ssh_files_out: _, ssh_search_out: _, ssh_clock: _, ssh_held: _, pending_jumps: _, screen_filter: _, gateway: _, tmux_size: _, last_newline: _, composer: _, dvr: _, replay_at: _, held: _, held_until: _, replay: _, stuck: _, stuck_seen: _, no_focus_reports: _, password_input: _, secure_input: _, cookie: _, inline_paused: _, frustration: _, wheel: _, arrangement: _, ssh: _, motion: _, ended: _, created: _, created_at: _, auto_log_id: _, hold_open: _, survivors: _, exit_seen: _, exit_unread: _, exit_pid: _,
                 // 13p, all from the fresh pane (the merge's classification): Initial Text's state (a
                 // restarted SSH shell types once after its own login, S2), the idle time (read
                 // again by apply_session_start, S4), the progress bar's animation (a restart
                 // clears the bar, S8), the test-only resize log, and the start folder (the fresh
                 // shell was started in the old one's, P13).
                 initial_text_due: _, initial_text_sent: _, idle_time: _, progress_anim: _, resizes_for_test: _, start_dir: _,
-                // 13q Task 7: a restart starts its own log (the old one stopped at the exit).
-                log: _, log_started: _, log_compact: _,
                 // 13q Task 8: a restart makes the archived pane live, so the fresh pane's flag.
                 archived: _,
                 // 13y2 final review I1: a started pane is no longer held idle (the fresh pane's false).
@@ -4275,7 +4508,12 @@ mod tests {
                 selected_command: _,
                 // The row cache is content-keyed, so the fresh pane's empty one is right.
                 // 13q final fix 2: the new shell's generation is set from the old pane's.
-                shell_gen: _, workgroup: _, auto_send_clippings: _, auto_request_review: _, exec_failed: _, fx_signal: _, fx_memory: _, fx_rules: _, fx_pick: _, fx_dirty: _, fx_checked: _, rows: _ } = p; // workgroup is carried from the old pane by `relaunch`
+                shell_gen: _, workgroup: _, auto_send_clippings: _, auto_request_review: _, exec_failed: _, fx_signal: _, fx_memory: _, fx_rules: _, fx_pick: _, fx_checked: _, rows: _ } = p; // workgroup is carried from the old pane by `relaunch`
+            // The cell is the fresh pane's, with the old screen swapped in.
+            let st = p.state();
+            let crate::screen_cell::ParseState { screen: _, live: _, encoding: _, decoder: _, throughput: _, tmux_hook: _, ssh_hook: _, echo_probe: _, suppress_output: _, got_output: _, fx_dirty: _, source: _,
+                // 13q Task 7: a restart starts its own log (the old one stopped at the exit).
+                log: _, log_started: _, log_compact: _ } = &*st;
         }
         let mut old = Pane::recording(1, 10, 3);
         classify(&old);
@@ -4302,16 +4540,16 @@ mod tests {
         old.ssh_held = b"queued".to_vec();
         old.pending_jumps = Vec::new();
         old.co_end = Some(("c".into(), "e".into()));
-        old.encoding = 932;
+        old.state().encoding = 932;
         old.gateway = true;
-        old.echo_probe = None;
+        old.state().echo_probe = None;
         old.hold_open = true;
         // 13p's per-shell state of the dead shell.
         (old.initial_text_due, old.initial_text_sent) = (true, true);
         old.idle_time = std::time::Duration::from_secs(99);
         old.start_dir = Some("C:\\old".into());
         old.own_mut().feed(b"\x1b]9;4;1;40\x07");
-        assert!(old.screen.progress.visible(), "the dead program left a bar");
+        assert!(old.screen().progress.visible(), "the dead program left a bar");
         let mut fresh = Pane::recording(1, 10, 3);
         fresh.cookie = Some("new-cookie".into());
         fresh.session_guid = "NEW-GUID".into();
@@ -4320,10 +4558,10 @@ mod tests {
         assert!(!new.initial_text_due && !new.initial_text_sent, "a restarted shell gets its own Initial Text once (P14, S2)");
         assert_eq!(new.idle_time, crate::activity::DEFAULT_IDLE, "the idle time is read again for the new session (S4)");
         assert_eq!(new.start_dir.as_deref(), Some(std::path::Path::new("C:\\fresh")), "the fresh shell carries the folder it started in");
-        assert!(!new.screen.progress.visible(), "a restart clears the dead program's progress bar (S8)");
+        assert!(!new.screen().progress.visible(), "a restart clears the dead program's progress bar (S8)");
         // From the old pane.
         assert_eq!(new.workgroup.as_deref(), Some("wg-OLD"), "a restarted member stays in its workgroup (Exit and a close still reach it)");
-        assert!(new.screen.all_text().contains("kept text"));
+        assert!(new.screen().all_text().contains("kept text"));
         assert!(new.locked);
         assert_eq!(new.activity, 7);
         assert_eq!(new.pinned_width, Some(120.0));
@@ -4343,10 +4581,10 @@ mod tests {
         assert_eq!(new.cookie.as_deref(), Some("new-cookie"));
         assert!(new.ssh_held.is_empty());
         assert!(new.co_end.is_none());
-        assert_eq!(new.encoding, 0);
+        assert_eq!(new.state().encoding, 0);
         assert!(!new.gateway);
         assert!(!new.hold_open);
-        assert!(new.screen.pty_backed);
+        assert!(new.screen().pty_backed);
     }
 
     fn touches() -> u32 {
@@ -4359,13 +4597,13 @@ mod tests {
         assert_eq!(p.shell_pid(), None);
         assert_eq!(p.exited, Some(0));
         assert!(p.ended && p.archived);
-        assert!(p.pty.is_none() && !p.screen.pty_backed);
-        let before = p.screen.all_text();
+        assert!(p.pty.is_none() && !p.screen().pty_backed);
+        let before = p.screen().all_text();
         p.input(b"x");
         p.paste("y");
         assert!(!p.pump(), "nothing to read");
-        assert_eq!(p.screen.all_text(), before, "input is ignored");
-        assert!(p.log.is_none() && p.error.is_none());
+        assert_eq!(p.screen().all_text(), before, "input is ignored");
+        assert!(p.state().log.is_none() && p.error.is_none());
         let live = Pane::recording(2, 80, 24);
         assert!(!live.archived && live.exited.is_none() && !live.ended, "only an archive starts ended");
     }
@@ -4479,23 +4717,23 @@ mod tests {
     #[test]
     fn clear_buffer_keeps_conpty_in_step() {
         let mut p = start(by_os("cmd.exe", SH_I));
-        assert!(pump_until(&mut p, |p| p.screen.text().contains('>')), "no prompt");
+        assert!(pump_until(&mut p, |p| p.screen().text().contains('>')), "no prompt");
         p.input(by_os("for /l %i in (1,1,30) do @echo L%i\r", "i=1; while [ $i -le 30 ]; do echo L$i; i=$((i+1)); done\r").as_bytes());
         assert!(pump_until(&mut p, |p| {
-            let t = p.screen.all_text();
+            let t = p.screen().all_text();
             t.contains("L30\n") && t.trim_end().ends_with('>')
         }), "no output");
         p.clear();
-        assert!(!p.screen.all_text().contains("L29"));
+        assert!(!p.screen().all_text().contains("L29"));
         // ConPTY must clear too, or it keeps drawing where its own cursor was: near the
         // bottom of the screen.
         // The clear reaches ConPTY on its signal pipe, not in order with typed input, so
         // give it a moment as a person would.
         std::thread::sleep(Duration::from_millis(300));
         p.input(b"echo MARK\r");
-        assert!(pump_until(&mut p, |p| p.screen.all_text().matches("MARK").count() >= 2), "no echo");
-        let rows: Vec<usize> = p.screen.text().lines().enumerate().filter(|(_, l)| l.contains("MARK")).map(|(i, _)| i).collect();
-        assert!(rows.iter().all(|&r| r < 4), "MARK on rows {rows:?}:\n{}", p.screen.all_text());
+        assert!(pump_until(&mut p, |p| p.screen().all_text().matches("MARK").count() >= 2), "no echo");
+        let rows: Vec<usize> = p.screen().text().lines().enumerate().filter(|(_, l)| l.contains("MARK")).map(|(i, _)| i).collect();
+        assert!(rows.iter().all(|&r| r < 4), "MARK on rows {rows:?}:\n{}", p.screen().all_text());
         assert!(p.error.is_none(), "{:?}", p.error);
     }
 
@@ -4548,12 +4786,17 @@ mod tests {
         assert!(!cmd.contains("Set-ExecutionPolicy"), "{cmd}");
         let mut p = start(&cmd);
         // The script is read and run before the first prompt; typing then runs one more.
-        assert!(pump_until(&mut p, |p| p.screen.shell.shell.as_deref() == Some("powershell")), "{}", p.screen.all_text());
+        assert!(
+            pump_until(&mut p, |p| p.screen().shell.shell.as_deref() == Some("powershell")),
+            "{}",
+            p.screen().all_text()
+        );
         p.input(b"prompt; exit\r");
         assert!(pump_until(&mut p, |p| p.exited.is_some()), "powershell did not exit");
         p.pump();
-        assert!(!p.screen.marks_in_order().is_empty(), "{}", p.screen.all_text());
-        assert_eq!(p.screen.shell.shell.as_deref(), Some("powershell"));
+        let mut screen = p.screen();
+        assert!(!screen.marks_in_order().is_empty(), "{}", screen.all_text());
+        assert_eq!(screen.shell.shell.as_deref(), Some("powershell"));
     }
 
     #[test]
@@ -4566,31 +4809,37 @@ mod tests {
         let mut p = start(&cmd);
         assert!(pump_until(&mut p, |p| p.exited.is_some()), "pwsh did not finish");
         p.pump();
-        assert_eq!(p.screen.marks_in_order().len(), 1, "{}", p.screen.all_text());
-        assert!(p.screen.shell.cwd.as_deref().is_some_and(|c| if crate::platform::IS_WINDOWS { c.contains(':') } else { c.starts_with('/') }), "{:?}", p.screen.shell.cwd);
-        assert_eq!(p.screen.shell.shell.as_deref(), Some(by_os("powershell", "pwsh")));
+        let mut screen = p.screen();
+        assert_eq!(screen.marks_in_order().len(), 1, "{}", screen.all_text());
+        drop(screen);
+        assert!(
+            p.screen().shell.cwd.as_deref().is_some_and(|c| if crate::platform::IS_WINDOWS { c.contains(':') } else { c.starts_with('/') }),
+            "{:?}",
+            p.screen().shell.cwd,
+        );
+        assert_eq!(p.screen().shell.shell.as_deref(), Some(by_os("powershell", "pwsh")));
     }
 
     #[test]
     fn clear_to_last_mark_keeps_conpty_in_step() {
         let mut p = start(by_os("cmd.exe", SH_I));
-        assert!(pump_until(&mut p, |p| p.screen.text().contains('>')), "no prompt");
+        assert!(pump_until(&mut p, |p| p.screen().text().contains('>')), "no prompt");
         p.input(by_os("for /l %i in (1,1,30) do @echo L%i\r", "i=1; while [ $i -le 30 ]; do echo L$i; i=$((i+1)); done\r").as_bytes());
         assert!(pump_until(&mut p, |p| {
-            let t = p.screen.all_text();
+            let t = p.screen().all_text();
             t.contains("L30\n") && t.trim_end().ends_with('>')
         }), "no output");
-        let top = -(p.screen.term().grid().history_size() as i32);
-        let line = (top..24).find(|l| p.screen.line_text(*l) == "L20").expect("L20 row");
-        p.screen.set_manual_mark(line, None);
+        let top = -(p.screen().term().grid().history_size() as i32);
+        let line = (top..24).find(|l| p.screen().line_text(*l) == "L20").expect("L20 row");
+        p.screen().set_manual_mark(line, None);
         p.clear_to_last_mark();
-        let t = p.screen.all_text();
+        let t = p.screen().all_text();
         assert!(t.contains("L20\n") && !t.contains("L21"), "{t}");
         std::thread::sleep(Duration::from_millis(300));
         p.input(b"echo MARK\r");
-        assert!(pump_until(&mut p, |p| p.screen.all_text().matches("MARK").count() >= 2), "no echo");
-        let rows: Vec<usize> = p.screen.text().lines().enumerate().filter(|(_, l)| l.contains("MARK")).map(|(i, _)| i).collect();
-        assert!(rows.iter().all(|&r| r < 4), "MARK on rows {rows:?}:\n{}", p.screen.all_text());
+        assert!(pump_until(&mut p, |p| p.screen().all_text().matches("MARK").count() >= 2), "no echo");
+        let rows: Vec<usize> = p.screen().text().lines().enumerate().filter(|(_, l)| l.contains("MARK")).map(|(i, _)| i).collect();
+        assert!(rows.iter().all(|&r| r < 4), "MARK on rows {rows:?}:\n{}", p.screen().all_text());
     }
 
     #[test]
@@ -4606,10 +4855,10 @@ mod tests {
         let mut p = start(&format!("{} -NoProfile -NoLogo -Command \"{body}\"", by_os("powershell.exe", "pwsh")));
         assert!(pump_until(&mut p, |p| p.exited.is_some()), "powershell did not finish");
         p.pump();
-        let text = p.screen.all_text();
+        let text = p.screen().all_text();
         assert!(text.contains("fail>"), "the original prompt lost the failure: {text}");
         // The second drawing sent no command end, so the first prompt has no code.
-        let marks = p.screen.marks_in_order();
+        let marks = p.screen().marks_in_order();
         assert!(marks.iter().all(|(_, m)| m.code.is_none()), "{marks:?}");
     }
 
@@ -4637,7 +4886,11 @@ mod tests {
     #[test]
     fn pump_shows_output() {
         let mut p = start(by_os("cmd.exe /q /k echo pane-ok", "/bin/sh -c 'echo pane-ok'"));
-        assert!(pump_until(&mut p, |p| p.screen.text().contains("pane-ok")), "{}", p.screen.text());
+        assert!(
+            pump_until(&mut p, |p| p.screen().text().contains("pane-ok")),
+            "{}",
+            p.screen().text(),
+        );
     }
 
     #[test]
@@ -4652,7 +4905,9 @@ mod tests {
         let mut p = start(by_os("cmd.exe /q /k", SH_I));
         p.resize(0, 0);
         assert_eq!(p.error, None);
-        assert_eq!((p.screen.term().columns(), p.screen.term().screen_lines()), (2, 1));
+        let screen = p.screen();
+        assert_eq!((screen.term().columns(), screen.term().screen_lines()), (2, 1));
+        drop(screen);
     }
 
     #[test]
@@ -4667,39 +4922,41 @@ mod tests {
     fn a_view_keeps_the_panes_own_modes_and_style() {
         let mut p = start(by_os("cmd.exe", SH_I));
         p.own_mut().feed(b"\x1b[?2004h");
-        let view = crate::synthetic::view(&[crate::synthetic::Styled { text: "x".into(), sgr: "x".into() }], p.own());
+        let view = crate::synthetic::view(&[crate::synthetic::Styled { text: "x".into(), sgr: "x".into() }], &p.own());
         p.show_view(view);
         assert!(p.paste_payload("a\nb").starts_with(b"\x1b[200~"));
         let mut red = crate::palette::Palette::default();
         red.bg = crate::palette::rgb(0x80, 0, 0);
         p.restyle(red.clone(), crate::screen::Look::default());
         p.end_view();
-        assert_eq!(p.screen.palette.bg, red.bg);
+        assert_eq!(p.screen().palette.bg, red.bg);
     }
     #[test]
     fn selection_writes_keep_state() {
         use alacritty_terminal::index::{Column, Line, Point, Side};
         use alacritty_terminal::selection::{Selection, SelectionType};
         let mut p = start(by_os("cmd /c ping -n 3 127.0.0.1 >nul", "/bin/sh -c 'sleep 3'"));
-        p.screen.feed(b"one\r\ntwo");
+        p.screen().feed(b"one\r\ntwo");
         let sel = || Selection::new(SelectionType::Simple, Point::new(Line(0), Column(0)), Side::Left);
         p.set_selection(Some(sel()), crate::seltext::Mode::Word);
-        assert_eq!(p.screen.sel.live_mode, crate::seltext::Mode::Word);
-        p.screen.push_extra(crate::seltext::Sub { start: crate::find::Pos { row: 1, col: 0 }, end: crate::find::Pos { row: 1, col: 2 }, mode: crate::seltext::Mode::Character, window: None, connected: false });
-        p.screen.sel.window = Some((1, 2));
-        assert_eq!(p.screen.sel.extras.len(), 1);
+        assert_eq!(p.screen().sel.live_mode, crate::seltext::Mode::Word);
+        p.screen().push_extra(crate::seltext::Sub { start: crate::find::Pos { row: 1, col: 0 }, end: crate::find::Pos { row: 1, col: 2 }, mode: crate::seltext::Mode::Character, window: None, connected: false });
+        p.screen().sel.window = Some((1, 2));
+        assert_eq!(p.screen().sel.extras.len(), 1);
         // A new selection starts the extras and the window over.
         p.set_selection(Some(sel()), crate::seltext::Mode::Character);
-        assert!(p.screen.sel.extras.is_empty() && p.screen.sel.window.is_none());
-        p.screen.push_extra(crate::seltext::Sub { start: crate::find::Pos { row: 1, col: 0 }, end: crate::find::Pos { row: 1, col: 2 }, mode: crate::seltext::Mode::Character, window: None, connected: false });
+        let screen = p.screen();
+        assert!(screen.sel.extras.is_empty() && screen.sel.window.is_none());
+        drop(screen);
+        p.screen().push_extra(crate::seltext::Sub { start: crate::find::Pos { row: 1, col: 0 }, end: crate::find::Pos { row: 1, col: 2 }, mode: crate::seltext::Mode::Character, window: None, connected: false });
         p.clear_selection();
-        assert!(p.screen.sel.extras.is_empty());
+        assert!(p.screen().sel.extras.is_empty());
         // What alacritty does on output: the selection goes, and the extras with it.
         p.set_selection(Some(sel()), crate::seltext::Mode::Character);
-        p.screen.push_extra(crate::seltext::Sub { start: crate::find::Pos { row: 1, col: 0 }, end: crate::find::Pos { row: 1, col: 2 }, mode: crate::seltext::Mode::Character, window: None, connected: false });
-        p.screen.term_mut().selection = None;
-        p.screen.sync_selection();
-        assert!(p.screen.sel.extras.is_empty());
+        p.screen().push_extra(crate::seltext::Sub { start: crate::find::Pos { row: 1, col: 0 }, end: crate::find::Pos { row: 1, col: 2 }, mode: crate::seltext::Mode::Character, window: None, connected: false });
+        p.screen().term_mut().selection = None;
+        p.screen().sync_selection();
+        assert!(p.screen().sel.extras.is_empty());
     }
 
     /// B1: the extras travel with the screen a Zoom or Filter view swaps out.
@@ -4708,27 +4965,27 @@ mod tests {
         use alacritty_terminal::index::{Column, Line, Point, Side};
         use alacritty_terminal::selection::{Selection, SelectionType};
         let mut p = start(by_os("cmd /c ping -n 3 127.0.0.1 >nul", "/bin/sh -c 'sleep 3'"));
-        p.screen.feed(b"one\r\ntwo");
+        p.screen().feed(b"one\r\ntwo");
         p.set_selection(Some(Selection::new(SelectionType::Simple, Point::new(Line(0), Column(0)), Side::Left)), crate::seltext::Mode::Character);
-        p.screen.push_extra(crate::seltext::Sub { start: crate::find::Pos { row: 1, col: 0 }, end: crate::find::Pos { row: 1, col: 2 }, mode: crate::seltext::Mode::Character, window: None, connected: false });
+        p.screen().push_extra(crate::seltext::Sub { start: crate::find::Pos { row: 1, col: 0 }, end: crate::find::Pos { row: 1, col: 2 }, mode: crate::seltext::Mode::Character, window: None, connected: false });
         p.show_view(Screen::new(20, 4));
-        assert!(p.screen.sel.extras.is_empty(), "the view shows none");
+        assert!(p.screen().sel.extras.is_empty(), "the view shows none");
         p.end_view();
-        assert_eq!(p.screen.sel.extras.len(), 1, "the own screen gets them back");
+        assert_eq!(p.screen().sel.extras.len(), 1, "the own screen gets them back");
     }
 
     #[test]
     fn copies_read_the_screen_the_user_selects_in() {
         use alacritty_terminal::index::{Column, Line, Point, Side};
         use alacritty_terminal::selection::{Selection, SelectionType};
-        let mut p = start(by_os("cmd /c ping -n 3 127.0.0.1 >nul", "/bin/sh -c 'sleep 3'"));
+        let p = start(by_os("cmd /c ping -n 3 127.0.0.1 >nul", "/bin/sh -c 'sleep 3'"));
         let mut view = Screen::new(20, 4);
         view.feed(b"from the view");
         let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(0), Column(0)), Side::Left);
         sel.update(Point::new(Line(0), Column(12)), Side::Right);
         view.term_mut().selection = Some(sel);
-        let own = std::mem::replace(&mut p.screen, view);
-        p.live = Some(own);
+        let own = std::mem::replace(&mut *p.screen(), view);
+        p.state().live = Some(own);
         assert!(p.sgr_copy().contains("from the view"), "{:?}", p.sgr_copy());
         assert_eq!(p.styled_rows().len(), 1);
     }
@@ -4746,12 +5003,16 @@ mod tests {
     #[test]
     fn coprocess_types_into_the_shell() {
         let mut p = start("cmd.exe");
-        assert!(pump_until(&mut p, |p| p.screen.text().contains('>')), "no prompt");
+        assert!(pump_until(&mut p, |p| p.screen().text().contains('>')), "no prompt");
         let _td = TempDir::new("t");
         p.run_coprocess("echo echo FROM^^CO", false, _td.path(), Arc::new(|| {})).unwrap();
         let _td = TempDir::new("t");
         assert!(p.run_coprocess("echo x", false, _td.path(), Arc::new(|| {})).is_err(), "one at a time");
-        assert!(pump_until(&mut p, |p| p.screen.all_text().contains("FROMCO")), "{}", p.screen.all_text());
+        assert!(
+            pump_until(&mut p, |p| p.screen().all_text().contains("FROMCO")),
+            "{}",
+            p.screen().all_text(),
+        );
         assert!(pump_until(&mut p, |p| p.coprocess_command().is_none()), "it ends");
         assert_eq!(p.take_coprocess_end().map(|e| e.0), Some("echo echo FROM^^CO".to_string()));
     }
@@ -4759,11 +5020,11 @@ mod tests {
     #[test]
     fn mute_hides_output_from_the_screen() {
         let mut p = start("cmd.exe");
-        assert!(pump_until(&mut p, |p| p.screen.text().contains('>')), "no prompt");
+        assert!(pump_until(&mut p, |p| p.screen().text().contains('>')), "no prompt");
         let _td = TempDir::new("t");
         p.run_coprocess("ping -n 30 127.0.0.1 >NUL", true, _td.path(), Arc::new(|| {})).unwrap();
         p.input(b"echo HID^DEN\r");
-        let shown = pump_until(&mut p, |p| p.screen.all_text().contains("HIDDEN"));
+        let shown = pump_until(&mut p, |p| p.screen().all_text().contains("HIDDEN"));
         assert!(!shown, "a silent coprocess hides the session's output");
         p.stop_coprocess();
         assert!(p.coprocess_command().is_none());
@@ -5316,7 +5577,9 @@ mod tests {
         p.ssh_held.extend_from_slice(b"held");
         p.conductor.as_mut().unwrap().quit();
         assert_eq!(wire(&mut p), pre_cmd("\u{3}O", &["quit"]));
-        assert_eq!(p.screen.all_text().matches(&format!("Disconnected from {identity}")).count(), 1, "{}", p.screen.all_text());
+        let screen = p.screen();
+        assert_eq!(screen.all_text().matches(&format!("Disconnected from {identity}")).count(), 1, "{}", screen.all_text());
+        drop(screen);
         assert!(p.conductor.is_none() && p.ssh.chain.hops.is_empty() && p.ssh_chain_in_step());
         assert!(p.ssh_held.is_empty(), "the write queue is cleared");
         assert_eq!(p.take_ssh_registry(), [crate::ssh_registry::Change::Remove(guid.clone()), crate::ssh_registry::Change::Remove(guid)]);
@@ -5333,22 +5596,22 @@ mod tests {
         let mut p = framed_root();
         p.conductor.as_mut().unwrap().quit();
         wire(&mut p);
-        let text = p.screen.all_text();
+        let text = p.screen().all_text();
         run_hook(&mut p, &[reply("q", &[], 0, 'r'), osc135("unhook")].concat());
         assert!(p.conductor.is_none());
         assert_eq!(wire(&mut p), b"");
-        assert_eq!(p.screen.all_text(), text, "no second banner");
-        assert!(!p.ssh_hook.active());
+        assert_eq!(p.screen().all_text(), text, "no second banner");
+        assert!(!p.state().ssh_hook.active());
         // A parent survives its child's late unhook: a depth 1 unhook does not touch depth 0.
         let mut p = framed_nested();
         p.conductor.as_mut().unwrap().quit();
         assert_eq!(wire(&mut p), sent_to(100, &crate::ssh_fixtures::pre_cmd("\u{3}U", &["quit"])));
         assert_eq!(p.conductor.as_ref().map(|c| c.setup.client_unique_id.as_str()), Some("o"));
-        let text = p.screen.all_text();
+        let text = p.screen().all_text();
         p.unhook_conductor_at(1);
         assert_eq!(p.conductor.as_ref().map(|c| c.setup.client_unique_id.as_str()), Some("o"));
         assert_eq!(wire(&mut p), b"");
-        assert_eq!(p.screen.all_text(), text);
+        assert_eq!(p.screen().all_text(), text);
         assert!(still_parses(&mut p), "the parent's hook goes on");
     }
 
@@ -5432,12 +5695,12 @@ mod tests {
     fn the_recovery_right_ends_with_the_last_hop() {
         let mut p = framed_root();
         p.note_hook(true);
-        assert!(p.ssh_hook.recovery_allowed());
+        assert!(p.state().ssh_hook.recovery_allowed());
         p.unhook_ssh();
         p.end_ssh("o");
         p.tmux_io().unwrap().take_input();
         assert!(p.conductor.is_none() && p.ssh.chain.hops.is_empty());
-        assert!(!p.ssh_hook.recovery_allowed() && !p.was_ssh_session(), "the right is gone, and so is the saved fact");
+        assert!(!p.state().ssh_hook.recovery_allowed() && !p.was_ssh_session(), "the right is gone, and so is the saved fact");
         assert!(!recover_from(&mut p, &stale_then_recovery(4242)));
         assert_eq!(p.tmux_io().unwrap().take_input(), b"", "nothing typed into the local shell");
         assert!(p.conductor.is_none());
@@ -5446,7 +5709,7 @@ mod tests {
         p.note_hook(true);
         chain(&mut p, "i", 1, Some(200));
         p.end_ssh("i");
-        assert!(p.ssh_hook.recovery_allowed() && p.was_ssh_session());
+        assert!(p.state().ssh_hook.recovery_allowed() && p.was_ssh_session());
     }
 
     /// Final review I2 (ruling): a root-level recovery replaces the hops it pops, and the
@@ -5478,7 +5741,7 @@ mod tests {
         let bytes = stale_then_recovery(4242);
         assert!(!recover_from(&mut p, &bytes));
         assert_eq!(p.tmux_io().unwrap().take_input(), b"", "nothing was written");
-        assert!(p.conductor.is_none() && !p.ssh_hook.active() && p.ssh.chain.hops.is_empty());
+        assert!(p.conductor.is_none() && !p.state().ssh_hook.active() && p.ssh.chain.hops.is_empty());
     }
 
     /// F27 (ruling): only a hook Termurion's origin token vouched for gives a pane the right to
@@ -5499,7 +5762,8 @@ mod tests {
                 match out {
                     Out::Screen(bytes) => {
                         p.feed_after_ssh(&bytes);
-                        for r in p.own_mut().take_requests() {
+                        let requests = p.own_mut().take_requests();
+                        for r in requests {
                             if r == Request::SshWillBegin {
                                 p.ssh_will_begin();
                             }
@@ -5520,12 +5784,12 @@ mod tests {
         run(&mut p, &stale_then_recovery(4242));
         let typed = String::from_utf8_lossy(&p.tmux_io().unwrap().take_input()).into_owned();
         assert!(!typed.contains("cmVjb3Zlcg=="), "no recover line is typed: {typed:?}");
-        assert!(p.conductor.is_none() && !p.ssh_hook.recovery_allowed());
+        assert!(p.conductor.is_none() && !p.state().ssh_hook.recovery_allowed());
         assert!(!p.was_ssh_session(), "nothing to save for after a restart");
         // A vouched hook does turn it on.
         let mut v = Pane::tmux(5, 1, 3, 120, 10);
         v.note_hook(true);
-        assert!(v.ssh_hook.recovery_allowed() && v.was_ssh_session());
+        assert!(v.state().ssh_hook.recovery_allowed() && v.was_ssh_session());
         // After a restart: a conductor restored from the state file is unvouched (it may have
         // come from a hook a file printed), so it brings no right with it.
         let mut c = crate::conductor::Conductor::new(crate::conductor::Setup { client_unique_id: "a".into(), dcs_id: "D0".into(), ..Default::default() }, None, "U");
@@ -5533,7 +5797,7 @@ mod tests {
         c.framer_version = Some(2);
         let mut r = Pane::tmux(5, 1, 3, 120, 10);
         assert!(r.restore_conductor(&c.json(), "D0", &c.tree()));
-        assert!(!r.ssh_hook.recovery_allowed() && !r.was_ssh_session(), "the saved flag alone gives it (only a vouched pane saves it)");
+        assert!(!r.state().ssh_hook.recovery_allowed() && !r.was_ssh_session(), "the saved flag alone gives it (only a vouched pane saves it)");
     }
 
     #[test]
@@ -5547,7 +5811,11 @@ mod tests {
         assert_eq!(p.tmux_io().unwrap().take_input(), b"\ncmVjb3Zlcg==\n\n\n");
         assert!(matches!(p.conductor.as_ref().map(|c| c.state().clone()), Some(crate::conductor::State::Recovery(_))));
         assert!(p.ssh_chain_in_step() && p.ssh.chain.hops.len() == 1);
-        assert!(p.own().all_text().contains(crate::ssh_recovery::RECOVERING), "{}", p.own().all_text());
+        assert!(
+            p.own().all_text().contains(crate::ssh_recovery::RECOVERING),
+            "{}",
+            p.own().all_text(),
+        );
         // The lines finish it: the shim is replaced by the recovered conductor, the hook follows
         // the tree, the framer is reset, the registry hears of it and the banner says so.
         let first = crate::ssh_fixtures::osc134("%output 1 2 -1 0").len();
@@ -5556,7 +5824,9 @@ mod tests {
         let c = p.conductor.as_ref().expect("recovered");
         assert_eq!((c.framed_pid, c.depth(), c.setup.client_unique_id.as_str(), c.setup.dcs_id.as_str()), (Some(4242), 0, "99", "D0"));
         assert!(p.ssh_chain_in_step() && p.ssh.chain.hops.len() == 1 && p.ssh.chain.hops[0].unique_id == "99");
-        assert!(p.ssh_hook.active() && p.ssh_hook.owned(0));
+        let st = p.state();
+        assert!(st.ssh_hook.active() && st.ssh_hook.owned(0));
+        drop(st);
         assert!(p.own().all_text().contains(crate::ssh_recovery::RECOVERED));
         let changes = p.take_ssh_registry();
         assert!(matches!(&changes[..], [crate::ssh_registry::Change::Add(_, _)]), "{changes:?}");
@@ -5595,7 +5865,7 @@ mod tests {
         use crate::ssh_fixtures::{osc134, output, recovery};
         let mut p = framing_root();
         p.note_ssh_session();
-        assert!(p.ssh_hook.active());
+        assert!(p.state().ssh_hook.active());
         wire(&mut p);
         // The inner framer (a child of pid 100's shell) is found mid-stream: recovery begins for
         // the child of the depth 0 conductor, which stays as the shim's parent.
@@ -5609,7 +5879,9 @@ mod tests {
         let c = p.conductor.as_ref().unwrap();
         assert_eq!((c.framed_pid, c.depth(), c.parent.as_ref().map(|q| q.framed_pid)), (Some(300), 1, Some(Some(100))));
         assert!(p.ssh_chain_in_step() && p.ssh.chain.hops.len() == 2);
-        assert!(p.ssh_hook.owned(0) && p.ssh_hook.owned(1) && !p.ssh_hook.owned(2), "the hook follows the tree of both");
+        let st = p.state();
+        assert!(st.ssh_hook.owned(0) && st.ssh_hook.owned(1) && !st.ssh_hook.owned(2), "the hook follows the tree of both");
+        drop(st);
     }
 
     #[test]
@@ -5644,7 +5916,9 @@ mod tests {
         assert_eq!(ids, ["o", "a"]);
         assert!(p.ssh_chain_in_step());
         assert_eq!(p.ssh_level(), 2);
-        assert!(p.ssh_hook.owned(0) && p.ssh_hook.owned(1) && !p.ssh_hook.owned(2));
+        let st = p.state();
+        assert!(st.ssh_hook.owned(0) && st.ssh_hook.owned(1) && !st.ssh_hook.owned(2));
+        drop(st);
         assert_eq!(p.take_ssh_registry().len(), 2);
         assert!(!p.ssh.was_ssh, "restored conductors are unvouched: only the saved flag gives the right (F27)");
         let sent = p.tmux_io().unwrap().take_input();
@@ -5652,7 +5926,7 @@ mod tests {
         // Nothing usable: no conductor and no hook.
         let mut p = Pane::tmux(5, 1, 3, 120, 10);
         assert!(!p.restore_conductor("{}", "D1", &tree));
-        assert!(p.conductor.is_none() && !p.ssh_hook.active() && p.ssh.chain.hops.is_empty());
+        assert!(p.conductor.is_none() && !p.state().ssh_hook.active() && p.ssh.chain.hops.is_empty());
         assert!(!p.restore_conductor(&json, "D1", &crate::ssh_recovery::Tree::default()), "no tree: nothing to parse with");
         assert!(p.conductor.is_none());
     }
@@ -5726,8 +6000,8 @@ mod tests {
 
     fn logged(p: &mut Pane, style: crate::session_log::Style) -> Arc<std::sync::Mutex<Vec<u8>>> {
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
-        p.log = Some(crate::session_log::Logger::new(style, Box::new(MemSink(seen.clone())), None, None, None));
-        p.log_started = Some(Instant::now());
+        p.state().log = Some(crate::session_log::Logger::new(style, Box::new(MemSink(seen.clone())), None, None, None));
+        p.state().log_started = Some(Instant::now());
         seen
     }
 
@@ -5774,14 +6048,16 @@ mod tests {
         p.stop_log();
         p.feed_output(b"after\r\n");
         p.log_text("after too");
-        assert!(p.log.is_none() && p.log_started.is_none());
+        let st = p.state();
+        assert!(st.log.is_none() && st.log_started.is_none());
+        drop(st);
         assert_eq!(text(&seen), "before\n");
     }
 
     #[test]
     fn compact_logging_logs_its_own_text_and_skips_only_at_the_prompt() {
         let mut p = Pane::recording(1, 20, 4);
-        p.log_compact = (true, true);
+        p.state().log_compact = (true, true);
         let seen = logged(&mut p, crate::session_log::Style::PlainText);
         // No shell integration: not at a prompt, so output is logged.
         p.feed_output(b"output\r\n");

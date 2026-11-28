@@ -533,7 +533,8 @@ impl App {
         let Some(p) = self.panes.get(&pane) else { return Err(OrchError::TargetGone(a.guid.clone())) };
         let (cols, rows) = {
             use alacritty_terminal::grid::Dimensions;
-            let g = p.own().term().grid();
+            let own = p.own();
+            let g = own.term().grid();
             (g.columns() as u32, g.screen_lines() as u32)
         };
         let n = a.lines.clamp(1, MAX_NOTCHES) as i32;
@@ -783,12 +784,12 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn orch_type_gated(&mut self, chat_id: &str, call_id: &str, pane: PaneId, guid: &str, text: &str, append_newline: bool, after: After) -> Outcome {
         let Some(p) = self.panes.get(&pane) else { return done(ot::error_json(&OrchError::TargetGone(guid.to_string()))) };
-        let s = p.own();
-        let prompts = s.prompts_seen();
+        let (prompts, job, alt, typed) = {
+            let s = p.own();
+            (s.prompts_seen(), s.shell.job.as_ref().map(|j| j.name.clone()), s.alt_screen(), if s.at_prompt() == Some(true) { s.typed_command() } else { None })
+        };
         let prior = TypedState::of(&self.ai_staged.get(&pane).cloned().unwrap_or_default(), prompts);
-        let job = s.shell.job.as_ref().map(|j| j.name.clone());
-        let screen_aware = s.alt_screen() || !crate::session_state::is_shell(job.as_deref());
-        let typed = if s.at_prompt() == Some(true) { s.typed_command() } else { None };
+        let screen_aware = alt || !crate::session_state::is_shell(job.as_deref());
         let plan = orch_gate::plan(prior.buffer.as_deref().unwrap_or(""), text, append_newline, screen_aware, typed.as_deref(), typed.as_deref(), prior.contaminated);
         let t = TypedCheck { pane, guid: guid.to_string(), prior, plan: plan.clone(), text: text.to_string(), append_newline };
         let then = match after {

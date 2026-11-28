@@ -15,7 +15,6 @@ use alacritty_terminal::selection::{Selection, SelectionType};
 use super::*;
 use crate::access::{self, Event, Signal};
 use crate::pane::Pane;
-use crate::screen::Screen;
 use crate::platform::a11y::{Host, PaneSnapshot, Request, WindowSnapshot};
 
 /// What the screen reader side keeps of one pane while a client listens.
@@ -43,14 +42,14 @@ pub(super) fn build_wait(last: Option<Instant>, now: Instant, gap: Duration) -> 
 }
 
 /// The screen a client reads: the pane's own, never a view standing in for it.
-pub(super) fn access_screen(p: &Pane) -> &Screen {
+pub(super) fn access_screen(p: &Pane) -> crate::screen_cell::ScreenRef<'_> {
     p.own()
 }
 
 /// A view (Instant Replay, Filter, Zoom, a frozen screenshot) is shown in place of the pane's own
 /// screen: what a client holds is not what the view draws, so requests that act on it are refused.
 pub(super) fn view_shown(p: &Pane) -> bool {
-    p.live.is_some() || p.replay.is_some()
+    p.state().live.is_some() || p.replay.is_some()
 }
 
 /// The current window's title, rectangle and shown panes at the last publish.
@@ -472,6 +471,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::screen::Screen;
 
     fn text_of(spec: &[(&str, bool)]) -> access::Text {
         let rows = access::Rows { rows: spec.iter().map(|(s, w)| (s.chars().map(|c| c.to_string()).collect(), *w)).collect(), cursor: (0, 0), first_line: 0 };
@@ -523,19 +523,19 @@ mod tests {
     /// TextChanged for it; text after the bells still does. `access_build` asks before refreshing.
     #[test]
     fn a_bell_flood_raises_no_screen_reader_event() {
-        let mut p = Pane::recording(1, 20, 4);
-        p.screen.feed(b"prompt> ");
-        let rows = p.screen.access_rows(100);
+        let p = Pane::recording(1, 20, 4);
+        p.screen().feed(b"prompt> ");
+        let rows = p.screen().access_rows(100);
         let text = access::build(&rows);
         let snap = (text.clone(), access::offset_of(&text, rows.cursor.0, rows.cursor.1), rows.first_line);
-        let tick = p.screen.tick_digest();
-        p.screen.feed(&[0x07; 5000]);
-        assert_eq!(p.screen.bell_count, 5000);
-        assert_ne!(p.screen.tick_digest(), tick, "the bells move the tick");
-        let after = p.screen.access_rows(100);
+        let tick = p.screen().tick_digest();
+        p.screen().feed(&[0x07; 5000]);
+        assert_eq!(p.screen().bell_count, 5000);
+        assert_ne!(p.screen().tick_digest(), tick, "the bells move the tick");
+        let after = p.screen().access_rows(100);
         assert!(access::output_unchanged(Some((&snap.0, snap.1, snap.2)), &after, &access::build(&after)), "bells change nothing the reader reads");
-        p.screen.feed(b"x");
-        let typed = p.screen.access_rows(100);
+        p.screen().feed(b"x");
+        let typed = p.screen().access_rows(100);
         assert!(!access::output_unchanged(Some((&snap.0, snap.1, snap.2)), &typed, &access::build(&typed)), "text still raises");
         assert!(!access::output_unchanged(None, &typed, &access::build(&typed)), "a first build always raises");
         let src = std::fs::read_to_string(format!("{}/src/app/access_app.rs", env!("CARGO_MANIFEST_DIR"))).unwrap();
@@ -552,8 +552,11 @@ mod tests {
         let views: Vec<(&str, Box<dyn Fn(&mut Pane, Screen)>)> = vec![("view", Box::new(|p, v| p.show_view(v))), ("freeze", Box::new(|p, v| p.freeze(v)))];
         for (name, show) in &views {
             let mut p = Pane::recording(1, 20, 4);
-            p.screen.feed(b"live secret line\r\nlive 2");
-            let (digest, cursor, at) = (p.screen.tick_digest(), p.screen.cursor_abs(), p.screen.abs_line_text(p.screen.cursor_abs()));
+            p.screen().feed(b"live secret line\r\nlive 2");
+            let (digest, cursor, at) = {
+                let screen = p.screen();
+                (screen.tick_digest(), screen.cursor_abs(), screen.abs_line_text(screen.cursor_abs()))
+            };
             let mut v = Screen::new(30, 6);
             for chunk in [&b"VIEW frame\r\n"[..], b"\r\n", b"\r\n", b"more view text", b"!"] {
                 v.feed(chunk);

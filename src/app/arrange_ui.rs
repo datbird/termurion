@@ -161,7 +161,7 @@ impl App {
             Contents::Plain => Some((arrangement::CONTENTS_KEY, crate::restore_state::cap_lines(&s.restorable_text(), CONTENT_LINES).to_string())),
             Contents::Styled(_) | Contents::Archive => {
                 let n = if let Contents::Styled(n) = contents { n } else { ARCHIVE_LINES };
-                let (text, (row, col)) = crate::styled_copy::sgr_restorable(s);
+                let (text, (row, col)) = crate::styled_copy::sgr_restorable(&s);
                 if let Some(t) = v.as_table_mut() {
                     let mut c = toml::Table::new();
                     c.insert("Row".into(), Value::Integer(row as i64));
@@ -172,6 +172,7 @@ impl App {
             }
             Contents::KeysOnly => None,
         };
+        drop(s);
         if let (Some((key, text)), Some(t)) = (saved, v.as_table_mut()) {
             t.insert(key.into(), Value::String(text));
         }
@@ -365,8 +366,8 @@ impl App {
         let tab = Tab::new(0, Layout::new(id), id);
         let tree = crate::layout::Tree::Leaf(id);
         let tabs = vec![self.tab_value(&tab, &tree, Contents::Archive, true, false)];
-        let term = p.own().term();
-        let (cols, rows) = (term.columns() as u16, term.screen_lines() as u16);
+        let (cols, rows) = p.own_size();
+        let (cols, rows) = (cols as u16, rows as u16);
         let mut window = self.window_table(tabs, 0, Some(id));
         if let Some(t) = window.as_table_mut() {
             t.remove(arrangement::HOTKEY_GUID_KEY);
@@ -749,7 +750,7 @@ impl App {
                     self.adopt_stable_id(id, &session, launch);
                     if let (Some(name), Some(p)) = (arrangement::adoptable_fx_pick(&session, launch), self.panes.get_mut(&id)) {
                         p.fx_pick = Some(name);
-                        p.fx_dirty = true;
+                        p.state().fx_dirty = true;
                     }
                     // PS:7325: the saved lock overrides Default Pane Locked.
                     // A restored pane keeps the folder its shell first started in (P9), not the
@@ -774,17 +775,17 @@ impl App {
                     if let Some(p) = self.panes.get_mut(&id) {
                         if archive {
                             // The saved text, then the banner, whatever the text holds (`MS:6580-6581`).
-                            let grays = crate::restore_state::banner_grays(p.screen.palette.bg);
+                            let grays = crate::restore_state::banner_grays(p.screen().palette.bg);
                             let text = crate::restore_state::cap_lines(arrangement::styled_contents(&session).unwrap_or(""), crate::archive::MAX_TEXT_LINES);
-                            p.screen.feed_restored_sized(text, arrangement::saved_cursor(&session), Some((crate::archive::RESTORED_BANNER, grays)), arrangement::saved_grid(&session));
+                            p.screen().feed_restored_sized(text, arrangement::saved_cursor(&session), Some((crate::archive::RESTORED_BANNER, grays)), arrangement::saved_grid(&session));
                         } else if let Some(text) = arrangement::styled_contents(&session) {
                             // Session restoration: styled text, then the banner when no job came back.
                             let banner = session.get(arrangement::BANNER_KEY).and_then(|b| b.as_str());
-                            let grays = crate::restore_state::banner_grays(p.screen.palette.bg);
-                            p.screen.feed_restored_sized(text, arrangement::saved_cursor(&session), banner.map(|b| (b, grays)), arrangement::saved_grid(&session));
+                            let grays = crate::restore_state::banner_grays(p.screen().palette.bg);
+                            p.screen().feed_restored_sized(text, arrangement::saved_cursor(&session), banner.map(|b| (b, grays)), arrangement::saved_grid(&session));
                         } else if let Some(text) = arrangement::contents(&session) {
                             // The saved text comes back as the session's history, as plain text.
-                            p.screen.feed_inert(&format!("{text}\n"));
+                            p.screen().feed_inert(&format!("{text}\n"));
                         }
                     }
                     if let Some(g) = &gateway_back {
@@ -893,8 +894,8 @@ impl App {
         match notice {
             FolderNotice::Unavailable => {
                 if let Some(p) = self.panes.get_mut(&pane) {
-                    let grays = crate::restore_state::banner_grays(p.screen.palette.bg);
-                    p.screen.feed_restored("", None, Some((&unavailable_text(folder), grays)));
+                    let grays = crate::restore_state::banner_grays(p.screen().palette.bg);
+                    p.screen().feed_restored("", None, Some((&unavailable_text(folder), grays)));
                 }
             }
             FolderNotice::Repair => {

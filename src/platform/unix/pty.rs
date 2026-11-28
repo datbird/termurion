@@ -101,7 +101,8 @@ pub struct Pty {
     pending: Arc<AtomicUsize>,
     /// Undo Close: the reader holds off, so the program waits on the pty.
     paused: Arc<AtomicBool>,
-    output: Receiver<Vec<u8>>,
+    /// The read half; None while it is split off (`split_output`).
+    output: Option<Output>,
     /// Output read and not yet taken: the reader stops at the budget.
     budget: Arc<Budget>,
     /// Whether a chunk notifies (`set_edge_notify`).
@@ -221,7 +222,8 @@ fn spawn_with_env(inherited: Vec<(OsString, OsString)>, t: Transport, cmdline: &
     let park = Arc::new(Park::default());
     let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: exit.clone(), settled: settled.clone(), park: park.clone() };
     let out = read_fd.clone();
-    let (output, _reader) = start_reader(read_fd, wake_r, notify.clone(), shared);
+    let (rx, _reader) = start_reader(read_fd, wake_r, notify.clone(), shared);
+    let output = Some(Output { rx, budget: budget.clone(), edge: edge.clone(), settled: settled.clone(), out: out.clone(), parks: true });
     let pending = Arc::new(AtomicUsize::new(0));
     let (writer, write_error) = start_writer(input, pending.clone(), notify.clone());
     start_waiter(child, exit.clone(), notify);
@@ -899,14 +901,17 @@ impl Pty {
     }
 
     pub fn try_read(&self) -> Read {
-        match self.output.try_recv() {
-            Ok(chunk) => {
-                self.budget.take(chunk.len());
-                Read::Data(chunk)
-            }
-            Err(TryRecvError::Empty) => Read::Empty,
-            Err(TryRecvError::Disconnected) => Read::Closed,
-        }
+        self.output.as_ref().map_or(Read::Empty, Output::try_read)
+    }
+
+    /// The read half, for a thread that parses the output; `try_read` reads nothing until
+    /// `join_output` gives it back.
+    pub fn split_output(&mut self) -> Option<Output> {
+        self.output.take()
+    }
+
+    pub fn join_output(&mut self, o: Output) {
+        self.output = Some(o);
     }
 
     /// On (the session host): a chunk notifies only when the consumer was idle, that is the
@@ -926,14 +931,7 @@ impl Pty {
     /// reader joins reads, so an empty queue alone does not). If it says no after the child
     /// ended, a notify follows once the reader holds nothing.
     pub fn output_settled(&self) -> bool {
-        let mut w = [libc::pollfd { fd: self.out.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-        // The tty first: what it still holds was read by nobody yet.
-        let unread = !poll(&mut w, 0) || w[0].revents != 0;
-        match self.settled.load(Ordering::SeqCst) {
-            DONE | PARKED => true,
-            ASLEEP => !unread,
-            _ => false,
-        }
+        settled_now(&self.out, &self.settled, true)
     }
 
     /// Stops the reader so the app can read the master itself, and returns a close-on-exec dup
@@ -1035,7 +1033,11 @@ impl Pty {
 
     /// Returns the next chunk of output, or None if nothing came within `wait`.
     pub fn read_timeout(&self, wait: Duration) -> Option<Vec<u8>> {
-        match self.output.recv_timeout(wait) {
+        let Some(o) = &self.output else {
+            std::thread::sleep(wait);
+            return None;
+        };
+        match o.rx.recv_timeout(wait) {
             Ok(chunk) => {
                 self.budget.take(chunk.len());
                 Some(chunk)
@@ -1063,6 +1065,53 @@ impl Pty {
     }
 }
 
+/// The read half of a `Pty` or a `Direct`: the queue its reader fills, split off so another
+/// thread can parse the output.
+pub struct Output {
+    rx: Receiver<Vec<u8>>,
+    budget: Arc<Budget>,
+    edge: Arc<EdgeWake>,
+    settled: Arc<AtomicU8>,
+    out: Arc<OwnedFd>,
+    /// A `Pty`'s parked reader holds nothing back; a `Direct`'s settles only at its end.
+    parks: bool,
+}
+
+impl Output {
+    pub fn try_read(&self) -> Read {
+        match self.rx.try_recv() {
+            Ok(chunk) => {
+                self.budget.take(chunk.len());
+                Read::Data(chunk)
+            }
+            Err(TryRecvError::Empty) => Read::Empty,
+            Err(TryRecvError::Disconnected) => Read::Closed,
+        }
+    }
+
+    pub fn rearm_notify(&self) {
+        self.edge.rearm();
+    }
+
+    pub fn output_settled(&self) -> bool {
+        settled_now(&self.out, &self.settled, self.parks)
+    }
+}
+
+/// No output waits in the tty or in the reader. `pty`: a `Pty`'s reader (a parked one counts,
+/// and any poll event on the tty means unread); else a `Direct`'s.
+fn settled_now(out: &OwnedFd, settled: &AtomicU8, pty: bool) -> bool {
+    let mut w = [libc::pollfd { fd: out.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
+    // The tty first: what it still holds was read by nobody yet.
+    let unread = !poll(&mut w, 0) || if pty { w[0].revents != 0 } else { w[0].revents & libc::POLLIN != 0 };
+    match settled.load(Ordering::SeqCst) {
+        DONE => true,
+        PARKED if pty => true,
+        ASLEEP => !unread,
+        _ => false,
+    }
+}
+
 /// A pty the session host handed over: the app reads and writes its master with the same
 /// reader, `Gather` and `Budget` as a `Pty` of its own. The child is the host's, so there is no
 /// exit here: EOF or EIO only ends the reader (`output_settled`), and the host says the code.
@@ -1075,7 +1124,8 @@ pub struct Direct {
     write_error: Arc<Mutex<Option<String>>>,
     pending: Arc<AtomicUsize>,
     paused: Arc<AtomicBool>,
-    output: Receiver<Vec<u8>>,
+    /// The read half; None while it is split off (`split_output`).
+    output: Option<Output>,
     budget: Arc<Budget>,
     wake: OwnedFd,
     settled: Arc<AtomicU8>,
@@ -1103,8 +1153,10 @@ pub fn read_direct(fd: OwnedFd, notify: Notify, paused: bool) -> Result<Direct, 
     let budget = Budget::new();
     let settled = Arc::new(AtomicU8::new(BUSY));
     let park = Arc::new(Park::default());
-    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: Arc::new(EdgeWake::default()), exit: Exit::new(), settled: settled.clone(), park: park.clone() };
-    let (output, reader) = start_reader(fd.clone(), wake_r, notify.clone(), shared);
+    let edge = Arc::new(EdgeWake::default());
+    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: Exit::new(), settled: settled.clone(), park: park.clone() };
+    let (rx, reader) = start_reader(fd.clone(), wake_r, notify.clone(), shared);
+    let output = Some(Output { rx, budget: budget.clone(), edge, settled: settled.clone(), out: fd.clone(), parks: false });
     let pending = Arc::new(AtomicUsize::new(0));
     let writer_stop = Arc::new(AtomicBool::new(false));
     let (writer, write_error, writer_thread) = start_writer_until(input, pending.clone(), notify, writer_stop.clone());
@@ -1113,14 +1165,17 @@ pub fn read_direct(fd: OwnedFd, notify: Notify, paused: bool) -> Result<Direct, 
 
 impl Direct {
     pub fn try_read(&self) -> Read {
-        match self.output.try_recv() {
-            Ok(chunk) => {
-                self.budget.take(chunk.len());
-                Read::Data(chunk)
-            }
-            Err(TryRecvError::Empty) => Read::Empty,
-            Err(TryRecvError::Disconnected) => Read::Closed,
-        }
+        self.output.as_ref().map_or(Read::Empty, Output::try_read)
+    }
+
+    /// The read half, as `Pty::split_output`. Give it back before `stop`, which returns only
+    /// what is still queued here.
+    pub fn split_output(&mut self) -> Option<Output> {
+        self.output.take()
+    }
+
+    pub fn join_output(&mut self, o: Output) {
+        self.output = Some(o);
     }
 
     pub fn write(&self, bytes: &[u8]) -> Result<(), String> {
@@ -1155,13 +1210,7 @@ impl Direct {
     /// Nothing waits in the tty or the reader (as `Pty::output_settled`): after EOF or EIO, or
     /// asleep with the tty empty.
     pub fn output_settled(&self) -> bool {
-        let mut w = [libc::pollfd { fd: self.out.as_raw_fd(), events: libc::POLLIN, revents: 0 }];
-        let unread = !poll(&mut w, 0) || w[0].revents & libc::POLLIN != 0;
-        match self.settled.load(Ordering::SeqCst) {
-            DONE => true,
-            ASLEEP => !unread,
-            _ => false,
-        }
+        settled_now(&self.out, &self.settled, false)
     }
 
     #[cfg(test)]
@@ -1197,7 +1246,7 @@ impl Direct {
             crate::rlog!("pty: {} bytes of typing never reached a handed over pty; dropped", self.pending());
         }
         self.end_writer();
-        self.output.try_iter().inspect(|c| self.budget.take(c.len())).collect()
+        self.output.as_ref().map(|o| o.rx.try_iter().inspect(|c| self.budget.take(c.len())).collect()).unwrap_or_default()
     }
 
     /// Ends the writer and waits for it (its poll wakes at least every 100 ms), so its copy of

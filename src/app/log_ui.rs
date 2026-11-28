@@ -119,13 +119,14 @@ impl App {
             sl::html_stylesheet(&font.family, font.size_pt, palette.bg, palette.fg)
         });
         let header = (style == Style::Asciicast).then(|| {
-            let term = p.own().term();
+            let own = p.own();
+            let term = own.term();
             AsciicastHeader {
                 width: term.columns() as u16,
                 height: term.screen_lines() as u16,
                 timestamp: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs_f64().round() as u64),
                 command: p.command.clone(),
-                title: p.own().title().unwrap_or("").trim().to_string(),
+                title: own.title().unwrap_or("").trim().to_string(),
                 term: profile.terminal_type(),
                 shell: shell_program(&p.command),
                 fg: palette.fg,
@@ -141,8 +142,8 @@ impl App {
         let logger = Logger::new(style, Box::new(sink), timestamps, header, stylesheet);
         if let Some(p) = self.panes.get_mut(&id) {
             p.stop_log();
-            p.log = Some(logger);
-            p.log_started = Some(Instant::now());
+            p.state().log = Some(logger);
+            p.state().log_started = Some(Instant::now());
         }
         self.menus_dirty = true;
         Ok(())
@@ -164,7 +165,7 @@ impl App {
         if p.ended || p.exited.is_some() {
             return;
         }
-        if p.log.is_some() {
+        if p.state().log.is_some() {
             return self.stop_log(id);
         }
         let Some(path) = rfd::FileDialog::new().set_title("Log to File").set_directory(profile::home()).save_file() else { return };
@@ -218,7 +219,7 @@ impl App {
     pub(super) fn log_tick(&mut self) {
         let mut failed = Vec::new();
         for (id, p) in self.panes.iter() {
-            if let Some(log) = p.log.as_ref().filter(|l| l.failed().is_some()) {
+            if let Some(log) = p.state().log.as_ref().filter(|l| l.failed().is_some()) {
                 failed.push((*id, log.path().map(|x| x.display().to_string()).unwrap_or_default(), log.failed().unwrap_or_default()));
             }
         }

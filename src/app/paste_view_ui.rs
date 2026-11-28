@@ -14,7 +14,7 @@ impl App {
         let now = Instant::now();
         let mut hits = Vec::new();
         for (id, rect) in self.visible(tab) {
-            let under = self.panes.get(&id).map_or(crate::palette::rgb(0, 0, 0), |p| p.screen.palette.bg);
+            let under = self.panes.get(&id).map_or(crate::palette::rgb(0, 0, 0), |p| p.screen().palette.bg);
             let anim = self.paste_anim.get(&id).copied().unwrap_or_else(|| pv::Anim::new(now));
             if let Some((q, _, shows)) = self.pastes.get(&id)
                 && let Some((sent, total)) = q.progress().filter(|_| *shows && !self.bar_shown_for(id)) {

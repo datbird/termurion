@@ -46,13 +46,13 @@ impl App {
             && let Some(p) = self.panes.get_mut(&sender)
         {
             // A key may move the cursor to another tmux pane: detection looks again.
-            p.fx_dirty = true;
+            p.state().fx_dirty = true;
             // Render plugins: a typed Enter is cursor-fx's Enter signal (no hook needed on the host).
             if !bytes.is_empty() && bytes == p.fx_rules.done.enter.as_slice() {
                 p.fx_signal.enter(Instant::now(), &p.fx_rules.done);
                 // In tmux another pane's output must not hold back or fire this pane's done.
-                let watch = crate::scene::output_watch(&p.screen, &p.fx_rules);
-                p.screen.watch_output(watch);
+                let watch = crate::scene::output_watch(&*p.screen(), &p.fx_rules);
+                p.screen().watch_output(watch);
             }
         }
         self.write_to_domain(sender, bytes, what, false);
@@ -229,7 +229,7 @@ impl App {
                 if clear {
                     crate::pane::clear_then_jiggle(p, jiggle);
                 } else {
-                    p.screen.soft_reset();
+                    p.screen().soft_reset();
                 }
             }
         }

@@ -95,10 +95,10 @@ impl App {
             self.close_shot(old);
         }
         let p = self.panes.get_mut(&pane).expect("pane checked above");
-        let snap = screenshot::snapshot(p.own());
+        let snap = screenshot::snapshot(&p.own());
         let g = snap.term().grid();
         let (history, rows) = (g.history_size(), g.screen_lines());
-        let top = history - p.screen.term().grid().display_offset().min(history);
+        let top = history - p.screen().term().grid().display_offset().min(history);
         let panel = screenshot::Panel::new(history + rows, (top, top + rows - 1));
         p.freeze(snap);
         let Some(g) = self.gpu.as_ref() else { return };
@@ -138,10 +138,10 @@ impl App {
     fn with_snapshot<T>(&mut self, f: impl FnOnce(&mut Self, PaneId, &crate::screen::Screen) -> T) -> Option<T> {
         let pane = self.shot.as_ref()?.pane;
         let p = self.panes.get_mut(&pane)?;
-        let snap = std::mem::replace(&mut p.screen, crate::screen::Screen::new(1, 1));
+        let snap = std::mem::replace(&mut *p.screen(), crate::screen::Screen::new(1, 1));
         let out = f(self, pane, &snap);
         if let Some(p) = self.panes.get_mut(&pane) {
-            p.screen = snap;
+            *p.screen() = snap;
         }
         Some(out)
     }
@@ -195,7 +195,7 @@ impl App {
         let Some(shot) = self.shot.as_ref() else { return 1 };
         let (s, e) = shot.window.panel.range;
         let cell = self.pane_cell(shot.pane);
-        let cols = self.panes.get(&shot.pane).map_or(80, |p| { use alacritty_terminal::grid::Dimensions; p.screen.term().columns() });
+        let cols = self.panes.get(&shot.pane).map_or(80, |p| { use alacritty_terminal::grid::Dimensions; p.screen().term().columns() });
         let width = (cols as f32 * cell.0 + 2.0 * self.margins().0.round()).ceil() as usize;
         screenshot::parts(e + 1 - s, cell.1.round().max(1.0) as usize, width, screenshot::max_px(self.globals.int(screenshot::MAX_PX_KEY))).len().max(1)
     }
@@ -234,12 +234,13 @@ impl App {
         let Some(pane) = self.shot.as_ref().map(|s| s.pane) else { return };
         let Some(p) = self.panes.get_mut(&pane) else { return };
         use alacritty_terminal::grid::Dimensions;
-        let history = p.screen.term().grid().history_size() as i32;
-        let (spans, is_box) = crate::styled_copy::selection_spans(&p.screen);
+        let history = p.screen().term().grid().history_size() as i32;
+        let (spans, is_box) = crate::styled_copy::selection_spans(&*p.screen());
         let lines: Vec<String> = spans
             .iter()
             .map(|&(l, a, b)| {
-                let row = &p.screen.term().grid()[alacritty_terminal::index::Line(l)];
+                let screen = p.screen();
+                let row = &screen.term().grid()[alacritty_terminal::index::Line(l)];
                 (a..=b).map(|c| row[alacritty_terminal::index::Column(c)].c).collect::<String>().trim_end().to_string()
             })
             .collect();
@@ -257,7 +258,7 @@ impl App {
     fn save_shot(&mut self, chosen: &std::path::Path) -> Result<std::path::PathBuf, String> {
         let (start, end) = self.shot.as_ref().ok_or("no screenshot")?.window.panel.range;
         let cell = self.pane_cell(self.shot.as_ref().ok_or("no screenshot")?.pane);
-        let cols = self.shot.as_ref().and_then(|s| self.panes.get(&s.pane)).map_or(80, |p| { use alacritty_terminal::grid::Dimensions; p.screen.term().columns() });
+        let cols = self.shot.as_ref().and_then(|s| self.panes.get(&s.pane)).map_or(80, |p| { use alacritty_terminal::grid::Dimensions; p.screen().term().columns() });
         let width = (cols as f32 * cell.0 + 2.0 * self.margins().0.round()).ceil() as usize;
         let parts = screenshot::parts(end + 1 - start, cell.1.round().max(1.0) as usize, width, screenshot::max_px(self.globals.int(screenshot::MAX_PX_KEY)));
         let paths = screenshot::save_paths(chosen, parts.len());
@@ -307,7 +308,10 @@ impl App {
             }
             WindowEvent::RedrawRequested => {
                 let pane = shot.pane;
-                shot.window.can_annotate = self.panes.get(&pane).is_some_and(|p| !p.screen.live_is_empty() || !p.screen.sel.extras.is_empty());
+                shot.window.can_annotate = self.panes.get(&pane).is_some_and(|p| {
+                    let screen = p.screen();
+                    !screen.live_is_empty() || !screen.sel.extras.is_empty()
+                });
                 let Some(shot) = self.shot.as_mut() else { return true };
                 let ev = shot.window.redraw();
                 match ev {

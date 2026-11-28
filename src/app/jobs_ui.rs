@@ -20,7 +20,7 @@ impl App {
             let Some(p) = self.panes.get_mut(&id) else { continue };
             // A framing session's job is on its remote, never ssh.exe.
             let remote = p.remote_job();
-            let s = p.own_mut();
+            let mut s = p.own_mut();
             if now.root.is_some() && s.shell.job_root != now.root {
                 s.shell.job_root = now.root.clone();
             }
@@ -108,8 +108,8 @@ impl App {
         if let Some(t) = self.tmux_titles(pane) {
             return t;
         }
-        match self.panes.get(&pane).and_then(|p| p.own().title()) {
-            Some(t) => t.to_string(),
+        match self.panes.get(&pane).and_then(|p| p.own().title().map(str::to_string)) {
+            Some(t) => t,
             None => self.session_title(pane),
         }
     }

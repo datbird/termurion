@@ -123,7 +123,7 @@ impl App {
             }
             Answer::SuppressOutput => {
                 if let Some(p) = self.panes.get_mut(&pane) {
-                    p.suppress_output = true;
+                    p.state().suppress_output = true;
                 }
             }
             _ => {}

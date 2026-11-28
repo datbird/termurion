@@ -132,7 +132,8 @@ impl App {
         p.stop_log();
         // ExecFailed is read first: ending the program's state clears it from the screen, and the
         // end bar and the short-lived warning still need it (`_execDidFail`).
-        p.exec_failed = p.own().exec_failed;
+        let exec_failed = p.own().exec_failed;
+        p.exec_failed = exec_failed;
         // Everything bound to the program goes; the message below is written to the pane's own
         // screen, never a Filter or Zoom view or a replay frame (B9).
         p.own_mut().program_ended();
@@ -527,7 +528,7 @@ mod tests {
     /// restore, recording) goes through `install_pane`, which gives the screen the path probe.
     #[test]
     fn every_pane_gets_the_path_probe() {
-        assert!(body(include_str!("mod.rs"), "    fn install_pane(").contains("pane.screen.set_path_probe(self.path_probe());"));
+        assert!(body(include_str!("mod.rs"), "    fn install_pane(").contains("pane.screen().set_path_probe(self.path_probe());"));
         assert!(body(include_str!("arrange_ui.rs"), "    fn archived_pane(").contains("self.install_pane(id, Pane::archived(id, cols, rows), &p, false);"));
         assert!(include_str!("replay_ui.rs").contains("self.install_pane(id, Pane::recording(id, cols, rows), &profile, false);"));
         assert!(include_str!("restore_ui.rs").contains("self.install_pane(id, pane, &p, false);"));

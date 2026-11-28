@@ -288,10 +288,10 @@ impl App {
         let io = BrowserIo { url: url.clone(), dev_null, zoom, ..Default::default() };
         let cell = self.profile_cell(p);
         let (cols, rows) = self.grid_size_in(rect, cell, self.pane_room_for(id, p));
-        let mut pane = Pane::browser(id, cols, rows, io);
+        let pane = Pane::browser(id, cols, rows, io);
         // The session name starts as the profile's name (`PTYSession.swift:1620-1630`).
         let name = p.name();
-        pane.screen.set_title(Some(browser::shown_title(if name.trim().is_empty() { browser::DEFAULT_NAME } else { &name })));
+        pane.screen().set_title(Some(browser::shown_title(if name.trim().is_empty() { browser::DEFAULT_NAME } else { &name })));
         self.install_pane(id, pane, p, false);
         crate::rlog!("browser pane {} started: profile {} dev null {}", id, crate::dlog::name(&name), dev_null);
         let view = self.next_view_id();
@@ -827,7 +827,7 @@ impl App {
         let fallback = if profile.trim().is_empty() { browser::DEFAULT_NAME.to_string() } else { profile };
         let name = browser::resolved_name(Some(&io.title), host.as_deref(), &fallback, settled);
         if let (Some(name), Some(p)) = (name, self.panes.get_mut(&pane)) {
-            p.screen.set_title(Some(browser::shown_title(&name)));
+            p.screen().set_title(Some(browser::shown_title(&name)));
         }
         self.redraw();
     }
@@ -908,7 +908,7 @@ impl App {
         let Some(io) = p.browser_io() else { return };
         let scale = self.scale();
         let (cw, ch) = cell;
-        let (bg, fg) = (p.screen.palette.bg, p.screen.palette.fg);
+        let (bg, fg, _) = p.screen_colors();
         let (bar_bg, field_bg, dim, line) = (mix(bg, fg, 0.08), mix(bg, fg, 0.16), mix(bg, fg, 0.45), mix(bg, fg, 0.3));
         let span = |text: String, color: Rgb, icon: bool| Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
         let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect| TextRow { x, y, spans: spans.into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE };
@@ -975,7 +975,7 @@ impl App {
             if let Some(sel) = bv.bar.edit.selection() {
                 let (a, b) = (text_w(&shown[..sel.start], cw), text_w(&shown[..sel.end], cw));
                 let r = Rect { x: x0 + a, y: text_y, w: b - a, h: ch };
-                frame.quads.push(Quad { rect: r, color: scene::rgba(p.screen.palette.selection, 1.0) });
+                frame.quads.push(Quad { rect: r, color: scene::rgba(p.screen().palette.selection, 1.0) });
             }
             frame.quads.push(Quad { rect: Rect { x: x0 + caret_x, y: text_y, w: (1.0 * scale).max(1.0), h: ch }, color: scene::rgba(fg, 1.0) });
         }
@@ -989,7 +989,7 @@ impl App {
             for (i, r) in rects.iter().enumerate() {
                 let Some(s) = bv.bar.suggestions.get(i) else { break };
                 if bv.bar.selected == Some(i) {
-                    frame.popups.push(Quad { rect: *r, color: scene::rgba(p.screen.palette.selection, 1.0) });
+                    frame.popups.push(Quad { rect: *r, color: scene::rgba(p.screen().palette.selection, 1.0) });
                 }
                 let y = r.y + (r.h - ch) / 2.0;
                 let main = Rect { w: r.w * 0.62, ..*r };
@@ -1912,8 +1912,8 @@ mod tests {
     fn triggers_and_bells_skip_browser_panes() {
         let p = Pane::browser(7, 80, 24, BrowserIo::default());
         assert!(p.shell_pid().is_none(), "jobwatch's ancestry has nothing to read");
-        assert!(!p.screen.pty_backed);
-        assert_eq!(p.screen.bell_count, 0);
+        assert!(!p.screen().pty_backed);
+        assert_eq!(p.screen().bell_count, 0);
         let t = include_str!("triggers_ui.rs");
         let body = &t[t.find("let browser = p.browser_io().is_some();").expect("the loop knows browser panes")..];
         let skip = body.find("if browser {").unwrap();
@@ -1932,7 +1932,7 @@ mod tests {
         let p = Pane::browser(7, 80, 24, BrowserIo { url: url.clone(), zoom: 100.0, ..Default::default() });
         assert_eq!(p.browser_io().map(|io| io.url.as_str()), Some(browser::DEFAULT_URL));
         assert!(p.shell_pid().is_none() && p.exited.is_none());
-        assert!(!p.screen.pty_backed, "its screen is never drawn");
+        assert!(!p.screen().pty_backed, "its screen is never drawn");
         // The same profile with the setting off is a terminal.
         assert_eq!(browser::start_plan("Browser", false, "https://a.test/", None), Start::Terminal);
         assert_eq!(browser::window_cells(1000, 800), (1000, 800));

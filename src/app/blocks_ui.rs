@@ -16,7 +16,7 @@ impl App {
         let (x, y) = self.cursor;
         let hover = self.pane_at(x, y).and_then(|(id, rect)| {
             let (_, row, _) = self.cell_at(id, rect, x, y);
-            let s = &self.panes.get(&id)?.screen;
+            let s = &self.panes.get(&id)?.screen();
             let line = row as i32 - s.term().grid().display_offset() as i32;
             s.block_at_line(line).map(|(n, first, last)| (id, n, first, last))
         });
@@ -31,7 +31,8 @@ impl App {
     /// View rows of a pane that belong to a block (mark bars give way to block bars there).
     pub(super) fn block_view_rows(&self, id: PaneId) -> Vec<usize> {
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
-        let g = p.screen.term().grid();
+        let screen = p.screen();
+        let g = screen.term().grid();
         let off = g.display_offset() as i32;
         (0..g.screen_lines()).filter(|r| g[Line(*r as i32 - off)].block() != 0).collect()
     }
@@ -39,7 +40,7 @@ impl App {
     /// Draws a pane's block bars and, for the hovered block, its pill. The pill's buttons.
     pub(super) fn draw_blocks(&self, frame: &mut Frame, id: PaneId, rect: Rect, cell: (f32, f32)) -> Vec<BlockButton> {
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
-        let s = &p.screen;
+        let s = p.screen();
         let g = s.term().grid();
         let (off, lines, cols) = (g.display_offset() as i32, g.screen_lines(), g.columns());
         let hovered = self.block_hover.filter(|h| h.0 == id);
@@ -68,7 +69,7 @@ impl App {
     /// Draws the inline buttons (OSC 1337 Button) on a pane's rows in view.
     pub(super) fn draw_inline_buttons(&self, frame: &mut Frame, id: PaneId, rect: Rect, cell: (f32, f32)) {
         let Some(p) = self.panes.get(&id) else { return };
-        let s = &p.screen;
+        let s = p.screen();
         let g = s.term().grid();
         let off = g.display_offset() as i32;
         let inner = self.text_rect(id, rect);
@@ -92,10 +93,11 @@ impl App {
         let Some((id, rect)) = self.pane_at(x, y) else { return false };
         let (col, row, _) = self.cell_at(id, rect, x, y);
         let Some(p) = self.panes.get_mut(&id) else { return false };
-        let line = row as i32 - p.screen.term().grid().display_offset() as i32;
-        let buttons = p.screen.buttons_on_line(line);
+        let line = row as i32 - p.screen().term().grid().display_offset() as i32;
+        let buttons = p.screen().buttons_on_line(line);
         let Some(b) = blocks::button_hit(&buttons, col as usize).filter(|b| b.valid) else { return false };
-        match blocks::click(b, p.screen.trusted) {
+        let trusted = p.screen().trusted;
+        match blocks::click(b, trusted) {
             blocks::Click::CopyBlock(block) => self.copy_block(id, &block),
             blocks::Click::Report(bytes) => p.reply(&bytes),
             blocks::Click::Nothing => {}
@@ -127,9 +129,9 @@ impl App {
         }
         let (_, row, _) = self.cell_at(id, rect, x, y);
         let Some(p) = self.panes.get(&id) else { return false };
-        let line = row as i32 - p.screen.term().grid().display_offset() as i32;
-        let Some((n, first, last)) = p.screen.block_at_line(line) else { return false };
-        if last > first && !p.screen.blocks.folds.contains_key(&n) {
+        let line = row as i32 - p.screen().term().grid().display_offset() as i32;
+        let Some((n, first, last)) = p.screen().block_at_line(line) else { return false };
+        if last > first && !p.screen().blocks.folds.contains_key(&n) {
             self.toggle_block_fold(id, n);
             return true;
         }
@@ -137,14 +139,14 @@ impl App {
     }
 
     fn block_id(&self, pane: PaneId, n: u32) -> Option<String> {
-        self.panes.get(&pane)?.screen.blocks.by_id.iter().find(|(_, v)| **v == n).map(|(k, _)| k.clone())
+        self.panes.get(&pane)?.screen().blocks.by_id.iter().find(|(_, v)| **v == n).map(|(k, _)| k.clone())
     }
 
     fn toggle_block_fold(&mut self, pane: PaneId, n: u32) {
         let Some(id) = self.block_id(pane, n) else { return };
         if let Some(p) = self.panes.get_mut(&pane)
-            && !p.screen.unfold_block(&id) {
-                p.screen.fold_block(&id);
+            && !p.screen().unfold_block(&id) {
+                p.screen().fold_block(&id);
             }
         self.block_hover = None;
         self.redraw();
@@ -154,7 +156,7 @@ impl App {
     /// with a newline.
     fn copy_block(&mut self, pane: PaneId, block: &str) {
         let Some(p) = self.panes.get(&pane) else { return };
-        let Some(text) = p.screen.block_text(block) else { return };
+        let Some(text) = p.screen().block_text(block) else { return };
         if let Some(cb) = &mut self.clipboard {
             match cb.set_text(text) {
                 Ok(()) => self.show_toast("Copied"),

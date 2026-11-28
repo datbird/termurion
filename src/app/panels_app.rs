@@ -81,7 +81,7 @@ impl App {
         let hint_until = self.paste_view_tick(event_loop);
         // The trigger check times of the session Edit Session points at, for the editor's CPU Time row.
         let editing = self.settings.as_ref().and_then(|s| s.edit_session);
-        crate::settings_triggers::set_cpu(editing.and_then(|p| self.panes.get(&p)).map(|p| p.screen.trigger_cpu()).unwrap_or_default());
+        crate::settings_triggers::set_cpu(editing.and_then(|p| self.panes.get(&p)).map(|p| p.screen().trigger_cpu()).unwrap_or_default());
         if let Some(pane) = self.shell_wizard_due.take() {
             self.open_shell_wizard(event_loop, pane);
         }
@@ -104,7 +104,7 @@ impl App {
         }
         p.scroll(Scroll::Bottom);
         p.input(text.replace('\n', "\r").as_bytes());
-        let at = p.screen.cursor_abs();
+        let at = p.screen().cursor_abs();
         self.wizard_watch.insert(pane, (at, at));
     }
 
@@ -117,8 +117,8 @@ impl App {
             again = true;
             let Some((sent, fed)) = self.wizard_watch.get(&pane).copied() else { continue };
             let Some(p) = self.panes.get(&pane) else { continue };
-            let now = p.screen.cursor_abs();
-            let lines: Vec<String> = (fed + 1..=now).filter_map(|a| p.screen.abs_line_text(a)).collect();
+            let now = p.screen().cursor_abs();
+            let lines: Vec<String> = (fed + 1..=now).filter_map(|a| p.screen().abs_line_text(a)).collect();
             self.wizard_watch.insert(pane, (sent, (now - 1).max(fed)));
             if lines.is_empty() {
                 continue;

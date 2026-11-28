@@ -1,0 +1,299 @@
+//! A pane's parse state behind one lock: the screen, its views and everything that reads the
+//! output on its way there. The main thread takes the lock today; a parse thread can share it.
+
+use std::ops::{Deref, DerefMut};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+use crate::platform::pty::Read;
+use crate::screen::Screen;
+
+/// The read half of a pane's pty: what a parse thread reads the output from.
+pub trait OutputSource: Send + std::any::Any {
+    fn try_read(&self) -> Read;
+    /// Nothing waits unread in the pty or its reader (an empty queue then holds all there is).
+    fn output_settled(&self) -> bool;
+    /// The consumer found the queue empty: the next chunk notifies.
+    fn rearm_notify(&self);
+}
+
+/// What `Pane::pump_until` and the output hooks need, for one pane.
+pub struct ParseState {
+    /// What the pane shows: its own screen, or a Filter or Zoom view while `live` is set.
+    pub screen: Screen,
+    /// The pane's own screen while `screen` shows a Filter or Zoom view. Output keeps
+    /// going here.
+    pub live: Option<Screen>,
+    /// The session's Windows code page (0 for UTF-8, which needs no conversion).
+    pub encoding: u32,
+    /// Decodes the session's output to UTF-8 while `encoding` is set.
+    pub decoder: Option<crate::encoding::Decoder>,
+    /// The session's log (13q Task 7): written from `pump` (raw reads and cooked screen text),
+    /// stopped when the session ends or the pane closes. A restart starts its own.
+    pub log: Option<crate::session_log::Logger>,
+    /// When logging started: asciicast's clock.
+    pub log_started: Option<Instant>,
+    /// `smartLoggingWithAutoComposer` and View > Auto Composer, set by the app before each pump
+    /// (`PS:15607-15616`).
+    pub log_compact: (bool, bool),
+    /// Output bytes a second, for the recording cadence (iTerm2's token executor estimate).
+    pub throughput: crate::cadence::Throughput,
+    /// tmux control mode's entry and line reader.
+    pub tmux_hook: crate::tmux_hook::Hook,
+    /// SSH integration's entry (the DCS 2000p hook), ahead of the tmux hook.
+    pub ssh_hook: crate::ssh_hook::Hook,
+    /// The password manager's echo probe (`iTermEchoProbe`): fed the raw output before the
+    /// screen sees it, once tmux control mode is found (a gateway never probes).
+    pub echo_probe: Option<crate::echo_probe::Probe>,
+    /// The bell offer's Suppress All Output: output is dropped until a key is typed.
+    pub suppress_output: bool,
+    /// Output arrived since the window last looked (idle and new-output tracking).
+    pub got_output: bool,
+    /// Output or a key since FX detection last ran.
+    pub fx_dirty: bool,
+    /// The pty's read half while it is split off the pane's `Io` (`Io::split_source`).
+    pub source: Option<Box<dyn OutputSource>>,
+}
+
+impl ParseState {
+    pub fn new(screen: Screen) -> ParseState {
+        ParseState { screen, live: None, encoding: 0, decoder: None, log: None, log_started: None, log_compact: (false, false), throughput: Default::default(), tmux_hook: Default::default(), ssh_hook: Default::default(), echo_probe: None, suppress_output: false, got_output: false, fx_dirty: false, source: None }
+    }
+
+    /// The pane's own screen, never a view.
+    pub fn own(&self) -> &Screen {
+        self.live.as_ref().unwrap_or(&self.screen)
+    }
+
+    pub fn own_mut(&mut self) -> &mut Screen {
+        self.live.as_mut().unwrap_or(&mut self.screen)
+    }
+
+    /// The own screen under a view, then what shows: every screen the pane has.
+    pub fn screens_mut(&mut self) -> impl Iterator<Item = &mut Screen> {
+        self.live.iter_mut().chain(std::iter::once(&mut self.screen))
+    }
+}
+
+/// One pane's parse state, shared by whoever parses it and whoever draws it.
+pub struct ScreenCell(Arc<Mutex<ParseState>>);
+
+impl ScreenCell {
+    pub fn new(state: ParseState) -> ScreenCell {
+        ScreenCell(Arc::new(Mutex::new(state)))
+    }
+
+    /// Takes the lock. A second lock of the same cell on one thread would deadlock: debug and
+    /// test builds panic instead.
+    pub fn lock(&self) -> ParseGuard<'_> {
+        #[cfg(any(debug_assertions, test))]
+        held::take(self.key());
+        // A panic under the lock leaves the state as it was; nothing is half written.
+        let guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        ParseGuard { guard, #[cfg(any(debug_assertions, test))] key: self.key() }
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    fn key(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+mod held {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static HELD: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn take(key: usize) {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            assert!(!h.contains(&key), "the pane's screen is locked twice on one thread");
+            h.push(key);
+        });
+    }
+
+    pub fn give(key: usize) {
+        // The thread-local may be gone already when a guard drops at thread exit.
+        let _ = HELD.try_with(|h| {
+            let mut h = h.borrow_mut();
+            if let Some(i) = h.iter().position(|k| *k == key) {
+                h.swap_remove(i);
+            }
+        });
+    }
+}
+
+/// The lock on one pane's parse state.
+pub struct ParseGuard<'a> {
+    guard: MutexGuard<'a, ParseState>,
+    #[cfg(any(debug_assertions, test))]
+    key: usize,
+}
+
+impl Drop for ParseGuard<'_> {
+    fn drop(&mut self) {
+        #[cfg(any(debug_assertions, test))]
+        held::give(self.key);
+    }
+}
+
+impl Deref for ParseGuard<'_> {
+    type Target = ParseState;
+    fn deref(&self) -> &ParseState {
+        &self.guard
+    }
+}
+
+impl DerefMut for ParseGuard<'_> {
+    fn deref_mut(&mut self) -> &mut ParseState {
+        &mut self.guard
+    }
+}
+
+/// The lock held for one screen: what the pane shows, or its own screen (`own`).
+pub struct ScreenRef<'a> {
+    guard: ParseGuard<'a>,
+    own: bool,
+}
+
+impl<'a> ScreenRef<'a> {
+    /// What the pane shows.
+    pub fn shown(guard: ParseGuard<'a>) -> ScreenRef<'a> {
+        ScreenRef { guard, own: false }
+    }
+
+    /// The pane's own screen, never a view.
+    pub fn own(guard: ParseGuard<'a>) -> ScreenRef<'a> {
+        ScreenRef { guard, own: true }
+    }
+}
+
+impl Deref for ScreenRef<'_> {
+    type Target = Screen;
+    fn deref(&self) -> &Screen {
+        if self.own { self.guard.own() } else { &self.guard.screen }
+    }
+}
+
+impl DerefMut for ScreenRef<'_> {
+    fn deref_mut(&mut self) -> &mut Screen {
+        if self.own { self.guard.own_mut() } else { &mut self.guard.screen }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::grid::Dimensions;
+
+    fn cell() -> ScreenCell {
+        ScreenCell::new(ParseState::new(Screen::new(10, 3)))
+    }
+
+    #[test]
+    #[should_panic(expected = "the pane's screen is locked twice on one thread")]
+    fn a_second_lock_on_one_thread_panics() {
+        let c = cell();
+        let _a = c.lock();
+        let _b = c.lock();
+    }
+
+    #[test]
+    fn a_lock_after_the_guard_drops_is_fine() {
+        let (a, b) = (cell(), cell());
+        drop(a.lock());
+        let _a = a.lock();
+        // Two cells at once is no double lock.
+        let _b = b.lock();
+        // Another thread waits for the lock instead of panicking.
+        let shared = ScreenCell(a.0.clone());
+        drop(_a);
+        std::thread::spawn(move || drop(shared.lock())).join().unwrap();
+    }
+
+    #[test]
+    fn the_cell_is_send_and_the_pane_is_send() {
+        fn send<T: Send>() {}
+        fn sync<T: Sync>() {}
+        send::<ScreenCell>();
+        sync::<ScreenCell>();
+        send::<crate::pane::Pane>();
+    }
+
+    #[test]
+    fn own_reads_the_live_screen_under_a_view() {
+        let c = cell();
+        c.lock().live = Some(Screen::new(20, 4));
+        assert_eq!(ScreenRef::own(c.lock()).term().columns(), 20);
+        assert_eq!(ScreenRef::shown(c.lock()).term().columns(), 10);
+    }
+
+    /// Every Rust file under `src`, with its text, but this one.
+    fn sources() -> Vec<(std::path::PathBuf, String)> {
+        fn walk(dir: &std::path::Path, out: &mut Vec<(std::path::PathBuf, String)>) {
+            for e in std::fs::read_dir(dir).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "rs") && !p.ends_with("screen_cell.rs") {
+                    out.push((p.clone(), std::fs::read_to_string(&p).unwrap()));
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"), &mut out);
+        out
+    }
+
+    /// The pane locks a line takes: `screen()`, `state()`, and `own()` / `own_mut()` (the own
+    /// screen's lock).
+    fn locks(line: &str) -> usize {
+        let code = line.split("//").next().unwrap_or("");
+        [".screen()", ".state()", ".own()", ".own_mut()"].iter().map(|m| code.matches(m).count()).sum()
+    }
+
+    #[test]
+    fn no_statement_locks_the_screen_twice() {
+        let mut bad = Vec::new();
+        for (path, text) in sources() {
+            for (n, line) in text.lines().enumerate() {
+                if locks(line) > 1 {
+                    bad.push(format!("{}:{}: {}", path.display(), n + 1, line.trim()));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "these lines lock a pane's screen twice:\n{}", bad.join("\n"));
+        // The scan sees a real double lock.
+        assert_eq!(locks("let a = (p.screen().x, p.own().y);"), 2);
+        assert_eq!(locks("let a = p.screen().x; // p.screen()"), 1);
+    }
+
+    /// The text of `fn name` in `src`: from its signature to the closing brace at `indent`.
+    fn body<'a>(src: &'a str, sig: &str, indent: &str) -> &'a str {
+        let from = src.find(sig).unwrap_or_else(|| panic!("{sig}"));
+        let end = src[from..].find(&format!("\n{indent}}}\n")).unwrap();
+        &src[from..from + end]
+    }
+
+    #[test]
+    fn the_frame_build_locks_each_pane_once() {
+        // The rows are drawn from a `&Screen`: pane_with never takes a lock itself.
+        let scene = include_str!("scene.rs");
+        let pane_with = body(scene, "pub fn pane_with(", "");
+        assert_eq!(locks(pane_with), 0, "pane_with takes a lock");
+        assert!(!pane_with.contains(".lock()"), "pane_with takes a lock");
+        // The pane's row read, from the row cache to the rows, holds one guard.
+        let app = include_str!("app/mod.rs");
+        let build = body(app, "fn build_frame(&mut self) -> Frame {", "    ");
+        let from = build.find("let mut row_cache = ").expect("the row cache");
+        let to = from + build[from..].find("scene::pane_with(").expect("the rows");
+        let end = to + build[to..].find(";\n").unwrap();
+        let read = &build[from..end];
+        let n: usize = read.lines().map(locks).sum();
+        assert_eq!(n, 1, "the row read takes one lock per pane:\n{read}");
+        assert!(build[to..end].contains("scene::pane_with(&mut frame, &s,"), "the rows read the held screen");
+    }
+}

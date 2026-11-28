@@ -655,7 +655,7 @@ impl App {
             let status = Some(pb::get_buffer_response::Status::SessionNotFound as i32);
             return reply(req, Resp::GetBufferResponse(pb::GetBufferResponse { status, ..Default::default() }));
         };
-        match api_buffer::get_buffer(p.own(), r.line_range.as_ref(), r.include_styles.unwrap_or(false)) {
+        match api_buffer::get_buffer(&p.own(), r.line_range.as_ref(), r.include_styles.unwrap_or(false)) {
             Some(resp) => reply(req, Resp::GetBufferResponse(resp)),
             None => Answer::Now(api_proto::reply_to(req)),
         }
@@ -695,7 +695,7 @@ impl App {
         let Some(pane) = self.api_session_pane(r.session.as_deref()) else { return answer(Status::SessionNotFound, None) };
         self.enter_pane_window(pane);
         let Some(p) = self.panes.get(&pane) else { return answer(Status::SessionNotFound, None) };
-        let visible = crate::screenshot::visible(p.own());
+        let visible = crate::screenshot::visible(&p.own());
         let rows = visible.term().screen_lines();
         match self.render_lines(pane, &visible, 0, rows.max(1) - 1, true).and_then(|(w, h, px)| crate::screenshot::png(w, h, px)) {
             Ok(png) => answer(Status::Ok, Some(png)),
@@ -1184,7 +1184,7 @@ impl App {
             Some(Request::GetSelectionRequest(g)) => {
                 let Some(p) = self.api_session_pane(g.session_id.as_deref()).and_then(|id| self.panes.get(&id)) else { return answer(Status::RequestMalformed, None) };
                 let screen = p.own();
-                let f = api_buffer::facts(screen);
+                let f = api_buffer::facts(&screen);
                 let subs: Vec<pb::SubSelection> = screen.subs().iter().map(|s| api_misc::from_sub(s, f.lost(), f.cols)).collect();
                 let response = (!subs.is_empty()).then_some(Response::GetSelectionResponse(GetSelectionResponse { selection: Some(pb::Selection { sub_selections: subs }) }));
                 answer(Status::Ok, response)
@@ -1192,7 +1192,7 @@ impl App {
             Some(Request::SetSelectionRequest(set)) => {
                 let Some(pane) = self.api_session_pane(set.session_id.as_deref()) else { return answer(Status::RequestMalformed, None) };
                 let Some(p) = self.panes.get_mut(&pane) else { return answer(Status::RequestMalformed, None) };
-                let f = api_buffer::facts(p.own());
+                let f = api_buffer::facts(&p.own());
                 let subs = set.selection.as_ref().map_or(&[][..], |s| &s.sub_selections[..]);
                 let Some(sels) = subs.iter().map(|s| api_misc::to_sel(s, f.cols, f.lost())).collect::<Option<Vec<_>>>() else {
                     return answer(Status::RequestMalformed, None);
@@ -1520,7 +1520,8 @@ impl App {
         }
         let Some(p) = self.panes.get(&pane).filter(|p| p.exited.is_none()) else { return status };
         let (cur_cols, cur_rows) = {
-            let g = p.own().term().grid();
+            let own = p.own();
+            let g = own.term().grid();
             (g.columns() as i64, g.screen_lines() as i64)
         };
         let (cw, ch) = self.pane_cell(pane);

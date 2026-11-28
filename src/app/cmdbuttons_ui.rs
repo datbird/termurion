@@ -14,37 +14,41 @@ impl App {
     /// The fold in command `mark`'s region, if any: the Unfold button's target.
     fn command_fold(&self, pane: PaneId, mark: u32) -> Option<u32> {
         let p = self.panes.get(&pane)?;
-        if p.screen.fold_count() == 0 {
+        if p.screen().fold_count() == 0 {
             return None;
         }
-        p.screen.command_fold(mark)
+        p.screen().command_fold(mark)
     }
 
     /// Draws the buttons for the pane's selected command and answers their hit rectangles.
     pub(super) fn draw_command_buttons(&self, frame: &mut Frame, id: PaneId, inner: Rect, cell: (f32, f32)) -> Vec<(PaneId, Rect, Button)> {
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
         let Some(mark) = p.selected_command else { return Vec::new() };
-        if p.screen.alt_screen() {
-            return Vec::new();
-        }
-        let Some(m) = p.screen.command_record(mark) else { return Vec::new() };
-        if !cmdbuttons::shown(Some(mark), m.command.trim().is_empty(), m.line_style, self.globals.bool("ShowButtonsForSelectedCommand")) {
-            return Vec::new();
-        }
-        let Some((first, last)) = p.screen.command_grid_lines(mark) else { return Vec::new() };
-        let grid = p.screen.term().grid();
-        let (off, rows, cols) = (grid.display_offset() as i64, grid.screen_lines() as i64, grid.columns());
-        let Some(line) = cmdbuttons::row(i64::from(first), -off, rows - 1 - off, i64::from(last)) else { return Vec::new() };
         let folded = self.command_fold(id, mark).is_some();
+        let setting = self.globals.bool("ShowButtonsForSelectedCommand");
+        let fg = p.own().palette.fg;
+        let screen = p.screen();
+        if screen.alt_screen() {
+            return Vec::new();
+        }
+        let Some(m) = screen.command_record(mark) else { return Vec::new() };
+        if !cmdbuttons::shown(Some(mark), m.command.trim().is_empty(), m.line_style, setting) {
+            return Vec::new();
+        }
+        let Some((first, last)) = screen.command_grid_lines(mark) else { return Vec::new() };
+        let grid = screen.term().grid();
+        let (off, rows, cols) = (grid.display_offset() as i64, grid.screen_lines() as i64, grid.columns());
+        drop(screen);
+        let Some(line) = cmdbuttons::row(i64::from(first), -off, rows - 1 - off, i64::from(last)) else { return Vec::new() };
         let list: Vec<(Button, usize)> = cmdbuttons::buttons(folded).into_iter().zip(cmdbuttons::columns(cols)).collect();
-        scene::command_buttons(frame, inner, cell, (line + off) as usize, &list, p.own().palette.fg).into_iter().map(|(b, r)| (id, r, b)).collect()
+        scene::command_buttons(frame, inner, cell, (line + off) as usize, &list, fg).into_iter().map(|(b, r)| (id, r, b)).collect()
     }
 
     /// A left press on a button. True when it hit one.
     pub(super) fn cmd_button_press(&mut self, x: f32, y: f32, event_loop: &ActiveEventLoop) -> bool {
         let Some(&(pane, rect, button)) = self.cmd_button_hits.iter().find(|(_, r, _)| r.contains(x, y)) else { return false };
         let Some(mark) = self.panes.get(&pane).and_then(|p| p.selected_command) else { return true };
-        let Some(command) = self.panes.get(&pane).and_then(|p| p.screen.command_record(mark)).map(|m| m.command.clone()) else { return true };
+        let Some(command) = self.panes.get(&pane).and_then(|p| p.screen().command_record(mark).map(|m| m.command.clone())) else { return true };
         let items = cmdbuttons::menu(button, &command);
         match button {
             Button::Settings | Button::Copy | Button::Share => self.cmd_button_menu_show(pane, mark, button, &items),
@@ -82,8 +86,7 @@ impl App {
     pub(super) fn cmd_button_picked(&mut self, id: &str, _event_loop: &ActiveEventLoop) -> bool {
         let Some(n) = id.strip_prefix(MENU_ID).and_then(|n| n.parse::<usize>().ok()) else { return false };
         let Some((pane, mark, button)) = self.cmd_button_menu.take() else { return true };
-        let Some(m) = self.panes.get(&pane).and_then(|p| p.screen.command_record(mark)) else { return true };
-        let command = m.command.clone();
+        let Some(command) = self.panes.get(&pane).and_then(|p| p.screen().command_record(mark).map(|m| m.command.clone())) else { return true };
         let Some(&label) = cmdbuttons::menu(button, &command).get(n) else { return true };
         match label {
             cmdbuttons::DISABLE_SELECTION => self.disable_command_selection(),
@@ -93,7 +96,7 @@ impl App {
                 self.show_toast(cmdbuttons::COMMAND_COPIED);
             }
             cmdbuttons::COPY_OUTPUT => {
-                let text = self.panes.get(&pane).and_then(|p| p.screen.output_text(mark)).unwrap_or_default();
+                let text = self.panes.get(&pane).and_then(|p| p.screen().output_text(mark)).unwrap_or_default();
                 self.cmdinfo_copy(text);
                 self.show_toast(cmdbuttons::OUTPUT_COPIED);
             }
@@ -118,10 +121,10 @@ impl App {
     /// Bookmark: a named mark loses its name (iTerm2's remove bookmark), else the Set Named Mark
     /// prompt opens for it with an empty name (`TV:7018-7030`).
     fn cmd_bookmark(&mut self, pane: PaneId, mark: u32, event_loop: &ActiveEventLoop) {
-        let named = self.panes.get(&pane).and_then(|p| p.screen.command_record(mark)).is_some_and(|m| m.name.is_some());
+        let named = self.panes.get(&pane).is_some_and(|p| p.screen().command_record(mark).is_some_and(|m| m.name.is_some()));
         if named {
             if let Some(p) = self.panes.get_mut(&pane) {
-                p.screen.rename_named_mark(mark, None);
+                p.screen().rename_named_mark(mark, None);
             }
         } else {
             self.open_rename_mark_prompt(pane, mark, "", event_loop);
@@ -131,10 +134,10 @@ impl App {
     /// Fold: the command's output rows become one line.
     pub(super) fn cmd_fold(&mut self, pane: PaneId, mark: u32) {
         let Some(p) = self.panes.get_mut(&pane) else { return };
-        let Some((a, b)) = p.screen.output_range_of(mark) else {
+        let Some((a, b)) = p.screen().output_range_of(mark) else {
             return self.banners.set("action", "This command has no output to fold.");
         };
-        if p.screen.fold(a.line.0, b.line.0).is_none() {
+        if p.screen().fold(a.line.0, b.line.0).is_none() {
             self.banners.set("action", "Termurion cannot fold the cursor's line, or while a full-screen app runs.");
         }
     }
@@ -142,7 +145,7 @@ impl App {
     /// Save Command & Output: the command line then its output as text, in a file the person
     /// names in a Save dialog.
     fn cmd_save_output(&mut self, pane: PaneId, mark: u32, command: &str) {
-        let output = self.panes.get(&pane).and_then(|p| p.screen.output_text(mark)).unwrap_or_default();
+        let output = self.panes.get(&pane).and_then(|p| p.screen().output_text(mark)).unwrap_or_default();
         let Some(path) = crate::localfs::save_file(rfd::FileDialog::new().set_title("Save Command & Output").set_file_name(save_name(command)).add_filter("Text", &["txt"])) else { return };
         if let Err(e) = crate::localfs::write(&path, format!("{command}\n{output}\n")) {
             self.banners.set("action", format!("Could not save {}: {e}", path.path().display()));

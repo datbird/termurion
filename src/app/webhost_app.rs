@@ -385,7 +385,7 @@ impl App {
         if p.browser_io().is_some() {
             return;
         }
-        let facts = crate::webhost::FocusFacts { held: p.no_focus_reports > 0, gateway: p.gateway, wants: p.screen.term().mode().contains(TermMode::FOCUS_IN_OUT) };
+        let facts = crate::webhost::FocusFacts { held: p.no_focus_reports > 0, gateway: p.gateway, wants: p.screen().term().mode().contains(TermMode::FOCUS_IN_OUT) };
         if self.focus_reported.report(pane, gained, facts)
             && let Some(p) = self.panes.get_mut(&pane) {
                 p.focus_report(gained);

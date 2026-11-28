@@ -108,10 +108,12 @@ elif [ "$do_linux" = 1 ]; then
 fi
 if [ "$do_mac" = 1 ]; then
     host="${CHECK_UNIX_MAC_HOST:-funtimes}"
-    rsync -rt --delete --exclude /target/ --exclude /.git/ --exclude /.superpowers/ ./ "$host:src/termurion/" || { echo "macos: check did not run"; exit 2; }
+    # Each checkout (the main one or a worktree) has its own folder there, as scripts/xt does on Windows.
+    rdir="src/$(basename "$repo")"
+    rsync -rt --delete --exclude /target/ --exclude /.git/ --exclude /.superpowers/ ./ "$host:$rdir/" || { echo "macos: check did not run"; exit 2; }
     # macos_build_has_no_wgpu: macOS draws with Metal only, so no wgpu crate may be in its build.
     # The whole graph in one call, so a cargo failure fails the check instead of reading as "not found".
-    tree=$(ssh "$host" 'cd src/termurion && ~/.cargo/bin/cargo tree -e normal --target aarch64-apple-darwin --prefix none') || { echo "macos: macos_build_has_no_wgpu did not run"; exit 2; }
+    tree=$(ssh "$host" "cd $rdir && ~/.cargo/bin/cargo tree -e normal --target aarch64-apple-darwin --prefix none") || { echo "macos: macos_build_has_no_wgpu did not run"; exit 2; }
     [ -n "$tree" ] || { echo "macos: macos_build_has_no_wgpu did not run (empty tree)"; exit 2; }
     wgpu_paths=$(printf '%s\n' "$tree" | grep -E '^(wgpu|wgpu-core|wgpu-hal|egui-wgpu) v' | sort -u)
     if [ -n "$wgpu_paths" ]; then
@@ -122,19 +124,19 @@ if [ "$do_mac" = 1 ]; then
     if [ "$do_test" = 1 ]; then
         # TERMURION_RECORD_METAL=1 records the Metal tests' frame hashes there and brings them back.
         record=""; [ "${TERMURION_RECORD_METAL:-}" = 1 ] && record="TERMURION_RECORD_METAL=1 "
-        ssh "$host" 'rm -rf src/termurion/target/metal-mismatch'
-        test_report macos ssh "$host" "cd src/termurion && $record~/.cargo/bin/cargo test --lib -- $(for w in $filter; do printf "%q " "$w"; done)"
+        ssh "$host" "rm -rf $rdir/target/metal-mismatch"
+        test_report macos ssh "$host" "cd $rdir && $record~/.cargo/bin/cargo test --lib -- $(for w in $filter; do printf "%q " "$w"; done)"
         if [ -n "$record" ]; then
             mkdir -p tests/fixtures/metal
-            rsync -rt --include '*.txt' --exclude '*' "$host:src/termurion/tests/fixtures/metal/" tests/fixtures/metal/ || { echo "macos: the recorded hashes did not come back"; bad=1; }
+            rsync -rt --include '*.txt' --exclude '*' "$host:$rdir/tests/fixtures/metal/" tests/fixtures/metal/ || { echo "macos: the recorded hashes did not come back"; bad=1; }
         fi
         # A Metal frame that differs from its stored hash is written as a PNG; bring them here.
-        if ssh "$host" 'ls src/termurion/target/metal-mismatch/*.png >/dev/null 2>&1'; then
+        if ssh "$host" "ls $rdir/target/metal-mismatch/*.png >/dev/null 2>&1"; then
             mkdir -p target/metal-mismatch
-            rsync -rt "$host:src/termurion/target/metal-mismatch/" target/metal-mismatch/ && echo "macos: differing Metal frames are in target/metal-mismatch/"
+            rsync -rt "$host:$rdir/target/metal-mismatch/" target/metal-mismatch/ && echo "macos: differing Metal frames are in target/metal-mismatch/"
         fi
     else
-        report macos ssh "$host" 'cd src/termurion && ~/.cargo/bin/cargo check --all-targets --message-format short'
+        report macos ssh "$host" "cd $rdir && ~/.cargo/bin/cargo check --all-targets --message-format short"
     fi
 fi
 exit $bad

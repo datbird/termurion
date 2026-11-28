@@ -556,13 +556,13 @@ impl App {
         changed |= self.tmux_pump(event_loop);
         // Panes a tmux or ssh pump fed got output too (`feed_output`); they draw through the pacer.
         for (id, p) in self.panes.iter() {
-            if p.got_output && !outputs.contains(id) {
+            if p.state().got_output && !outputs.contains(id) {
                 outputs.push(*id);
             }
         }
         for id in &outputs {
             if let Some(p) = self.panes.get_mut(id)
-                && p.screen.watched_output()
+                && p.screen().watched_output()
             {
                 p.fx_signal.output(now);
             }
@@ -4290,7 +4290,7 @@ impl App {
             .tabs
             .get(self.active)
             .and_then(|t| self.panes.get(&t.focused))
-            .map_or_else(|| crate::palette::Palette::default().bg, |p| p.screen.palette.bg);
+            .map_or_else(|| crate::palette::Palette::default().bg, |p| p.screen().palette.bg);
         let focused = self.focused && self.app_active;
         let float = |key: &str, default: f32| g.number(key).map_or(default, |v| v as f32);
         let base = MinimalKnobs::default();
@@ -4332,7 +4332,7 @@ impl App {
     /// window's other panes share (`PT:1911-1950`). Inactive panes keep their own background
     /// under the dimming overlay, and Dim only text has no key, so both conditions hold.
     pub(super) fn divider_color(&self) -> crate::palette::Rgb {
-        let bg = |id: PaneId| self.panes.get(&id).map(|p| p.screen.palette.bg);
+        let bg = |id: PaneId| self.panes.get(&id).map(|p| p.screen().palette.bg);
         let current = self.tabs.get(self.active).map(|t| t.focused);
         let decoration_bg = current.and_then(bg).unwrap_or_else(|| crate::palette::Palette::default().bg);
         let prominence = self.globals.number("MinimalSplitPaneDividerProminence").map_or(0.15, |v| v as f32);
@@ -4966,8 +4966,8 @@ impl App {
         pane.restyle(Palette::from_profile(p, self.dark()), Look::from_profile(p));
         pane.set_bidi_rules(crate::bidi::Rules::from_globals(&self.globals));
         pane.set_copy_options(crate::seltext::Options::from_globals(&self.globals));
-        screen_follows_profile(&mut pane.screen, p);
-        pane.screen.set_path_probe(self.path_probe());
+        screen_follows_profile(&mut *pane.screen(), p);
+        pane.screen().set_path_probe(self.path_probe());
         pane.profile = p.guid();
         pane.set_buffering(p.bool("Buffer Input by Default"));
         if !relaunch {
@@ -5260,7 +5260,7 @@ impl App {
         for id in ids {
             self.apply_emu_rules(id);
             if let Some(p) = self.panes.get_mut(&id) {
-                p.screen.set_path_probe(probe.clone());
+                p.screen().set_path_probe(probe.clone());
             }
         }
         self.tmux_resend_colors();
@@ -5350,7 +5350,7 @@ impl App {
             pane.restyle(Palette::from_profile(p, dark), Look::from_profile(p));
             pane.set_bidi_rules(bidi);
             pane.set_copy_options(copy);
-            screen_follows_profile(pane.own_mut(), p);
+            screen_follows_profile(&mut pane.own_mut(), p);
         }
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         for id in ids {
@@ -5984,13 +5984,14 @@ impl App {
     /// The cell under (x, y) in pane `rect`, and which half of the cell it is in.
     fn cell_at(&self, id: PaneId, rect: Rect, x: f32, y: f32) -> (u32, u32, Side) {
         let inner = self.text_rect(id, rect);
-        let term = self.panes[&id].screen.term();
+        let screen = self.panes[&id].screen();
+        let term = screen.term();
         let (col, row, side) = fonts_ui::pointer_cell(self.pane_cell(id), (inner.x, inner.y), x, y, term.columns() as u32, term.screen_lines() as u32, self.neighbor_fraction());
         // A right-to-left row: the pointer's visual cell is a different logical cell, and its
         // halves turn over (the left half of the cell is the character's end). Mouse reports
         // do not use this column: iTerm2 reports the visual one (`report_cell`).
         let right = side == Side::Right;
-        let (logical, rtl) = self.panes[&id].screen.logical_col(row as usize, col as usize);
+        let (logical, rtl) = screen.logical_col(row as usize, col as usize);
         let side = if right != rtl { Side::Right } else { Side::Left };
         (logical as u32, row, side)
     }
@@ -6001,7 +6002,8 @@ impl App {
     fn report_cell(&self, id: PaneId, rect: Rect, x: f32, y: f32) -> (u32, u32) {
         let (cw, ch) = self.pane_cell(id);
         let inner = self.text_rect(id, rect);
-        let term = self.panes[&id].screen.term();
+        let screen = self.panes[&id].screen();
+        let term = screen.term();
         mouse::cell_at((x - inner.x) as f64, (y - inner.y) as f64, cw as f64, ch as f64, term.columns() as u32, term.screen_lines() as u32)
     }
 
@@ -6011,12 +6013,12 @@ impl App {
         let (col, row) = self.report_cell(id, rect, x, y);
         let (cw, _) = self.pane_cell(id);
         let right = crate::seltext::side_for(((x - self.text_rect(id, rect).x) - col as f32 * cw) / cw, self.neighbor_fraction()) == Side::Right;
-        let offset = self.panes[&id].screen.term().grid().display_offset() as i32;
+        let offset = self.panes[&id].screen().term().grid().display_offset() as i32;
         (row as i32 - offset, col as usize, right)
     }
 
     fn grid_point(&self, id: PaneId, col: u32, row: u32) -> Point {
-        let offset = self.panes[&id].screen.term().grid().display_offset();
+        let offset = self.panes[&id].screen().term().grid().display_offset();
         viewport_to_point(offset, Point::new(row as usize, Column(col as usize)))
     }
 
@@ -6182,8 +6184,8 @@ impl App {
     fn modes(&self, id: PaneId) -> mouse::Modes {
         let Some(p) = self.panes.get(&id) else { return mouse::Modes::default() };
         let restrict = self.store.get(&p.profile).is_some_and(|prof| prof.bool("Restrict Mouse Reporting to Alternate Screen Mode"));
-        if mouse::reporting_on(self.mouse_allowed(id), p.screen.term().mode().contains(TermMode::ALT_SCREEN), restrict) {
-            p.screen.mouse_modes()
+        if mouse::reporting_on(self.mouse_allowed(id), p.screen().term().mode().contains(TermMode::ALT_SCREEN), restrict) {
+            p.screen().mouse_modes()
         } else {
             mouse::Modes::default()
         }
@@ -6420,7 +6422,7 @@ impl App {
 
     /// Filter and Zoom views are read-only: typing ends the view. True when one ended.
     pub(super) fn end_read_only_view(&mut self) -> bool {
-        let Some(id) = self.focused_id().filter(|id| self.panes.get(id).is_some_and(|p| p.live.is_some())) else { return false };
+        let Some(id) = self.focused_id().filter(|id| self.panes.get(id).is_some_and(|p| p.state().live.is_some())) else { return false };
         self.end_view(id);
         true
     }
@@ -6442,7 +6444,7 @@ impl App {
         let focused = self.focused_id();
         let Some(pane) = self.focused_pane() else { return };
         if movement {
-            let alt_screen = pane.screen.term().mode().contains(TermMode::ALT_SCREEN);
+            let alt_screen = pane.screen().term().mode().contains(TermMode::ALT_SCREEN);
             if let Some(scroll) = keys::movement_scroll(key, mods, alt_screen, pane.exited.is_some()) {
                 pane.scroll(scroll);
                 return self.redraw();
@@ -6724,7 +6726,7 @@ impl App {
                     return self.redraw();
                 }
                 // Whether this press removes a selection: a single click off it (`MH:337-350`).
-                let removed_selection = count == 1 && !mods.shift && !append && self.panes.get(&id).is_some_and(|p| !p.screen.subs().is_empty());
+                let removed_selection = count == 1 && !mods.shift && !append && self.panes.get(&id).is_some_and(|p| !p.screen().subs().is_empty());
                 let carried = self.commit_live_selection(id, append, count > 1);
                 let pick = input::click_pick(count, mods, self.globals.bool("DoubleClickPerformsSmartSelection"));
                 let smart = pick == input::Pick::Smart && self.smart_select(id, point, false).is_some();
@@ -6775,18 +6777,21 @@ impl App {
     /// takes clicks or the view is scrolled back.
     fn alt_click_moves_cursor(&mut self, pane: PaneId, target: (u32, u32)) {
         // iTerm2 (`PTYMouseHandler.m:595-607`) asks the terminal's raw mouse mode, not the gates.
-        let raw_off = self.panes.get(&pane).is_some_and(|p| mouse::alt_click_may_move_cursor(p.screen.mouse_modes()));
+        let raw_off = self.panes.get(&pane).is_some_and(|p| mouse::alt_click_may_move_cursor(p.screen().mouse_modes()));
         if !self.globals.bool("OptionClickMovesCursor") || !raw_off {
             return;
         }
         let Some(p) = self.panes.get_mut(&pane) else { return };
-        let term = p.screen.term();
-        if term.grid().display_offset() != 0 {
-            return;
-        }
-        let c = term.grid().cursor.point;
-        let mode = *term.mode();
-        let bytes = actions::option_click_arrows((c.column.0 as u32, c.line.0.max(0) as u32), target, term.columns() as u32, mode.contains(TermMode::ALT_SCREEN), mode.contains(TermMode::APP_CURSOR));
+        let bytes = {
+            let screen = p.screen();
+            let term = screen.term();
+            if term.grid().display_offset() != 0 {
+                return;
+            }
+            let c = term.grid().cursor.point;
+            let mode = *term.mode();
+            actions::option_click_arrows((c.column.0 as u32, c.line.0.max(0) as u32), target, term.columns() as u32, mode.contains(TermMode::ALT_SCREEN), mode.contains(TermMode::APP_CURSOR))
+        };
         self.user_write(pane, &bytes, crate::broadcast::Write::AltClickArrows);
     }
 
@@ -6838,11 +6843,15 @@ impl App {
             Drag::Select { pane, command, .. } => {
                 // The text is extracted once (an autoscroll drag over a big buffer is a big extraction)
                 // and only when a selection exists; the live one and the extras decide that cheaply.
-                let any = self.panes.get(&pane).is_some_and(|p| !p.screen.subs().is_empty());
+                let any = self.panes.get(&pane).is_some_and(|p| !p.screen().subs().is_empty());
                 let text = if any { self.selected_text(pane).filter(|s| !s.is_empty()) } else { None };
                 let empty = text.is_none();
                 // A Win-click with no drag (B11): the selection it held comes back as the live one.
-                let kept = self.panes.get(&pane).filter(|p| p.screen.live_is_empty()).map(|p| p.screen.extra_subs()).filter(|k| !k.is_empty());
+                let kept = self.panes.get(&pane).and_then(|p| {
+                    let screen = p.screen();
+                    screen.live_is_empty().then(|| screen.extra_subs())
+                });
+                let kept = kept.filter(|k| !k.is_empty());
                 if let Some(kept) = kept {
                     self.set_subs(pane, kept);
                 } else if empty {
@@ -7087,7 +7096,7 @@ impl App {
         self.ensure_faces();
         let cell = self.cell();
         let draw = self.draw_prefs();
-        let palette_bg = self.panes.values().next().map_or_else(|| crate::palette::Palette::default().bg, |p| p.screen.palette.bg);
+        let palette_bg = self.panes.values().next().map_or_else(|| crate::palette::Palette::default().bg, |p| p.screen().palette.bg);
         let mut frame = Frame { clear: rgba(palette_bg, 1.0), gap_underlines: !draw.solid_underlines, ..Default::default() };
         // Only a window made for alpha draws see-through; its panes' alphas come from their profiles.
         let alphas = self.tabs.get(self.active).map(|t| self.pane_alphas(t)).unwrap_or_default();
@@ -7165,7 +7174,7 @@ impl App {
         if let Some(tab) = self.tabs.get(self.active) {
             let strips = self.tmux_filler(tab);
             if strips.iter().any(Option::is_some) {
-                let bg = self.panes.get(&tab.focused).map_or(palette_bg, |p| p.screen.palette.bg);
+                let bg = self.panes.get(&tab.focused).map_or(palette_bg, |p| p.screen().palette.bg);
                 let black = self.full_screen() && self.globals.bool("UseBlackFillerColorForTmuxInFullScreen");
                 let color = scene::filler_color(bg, scene::filler_dark(bg), black);
                 let alpha = if see_through { alphas.iter().find(|(a, _)| *a == tab.focused).map_or(1.0, |(_, a)| *a) } else { 1.0 };
@@ -7200,7 +7209,7 @@ impl App {
                 // A browser pane's view covers its rectangle: only its background is Termurion's.
                 if self.is_browser_pane(id) {
                     if let Some(p) = self.panes.get(&id) {
-                        frame.quads.push(scene::Quad { rect, color: scene::rgba(p.screen.palette.bg, 1.0) });
+                        frame.quads.push(scene::Quad { rect, color: scene::rgba(p.screen().palette.bg, 1.0) });
                     }
                     if let Some(bar) = self.browser_strip(tab, id) {
                         self.draw_browser_bar(&mut frame, id, bar, rect, self.cell());
@@ -7213,7 +7222,7 @@ impl App {
                     if let (Some(row), Some(f)) = (self.browser_split(id, rect).0, self.finds.get(&id)) {
                         let swap = self.globals.bool("SwapFindNextPrevious");
                         let count = self.browser_views.get(&id).map_or_else(String::new, |b| crate::browser_find::label(b.find.total(), b.find.current(), swap));
-                        let selection = self.panes.get(&id).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen.palette.selection);
+                        let selection = self.panes.get(&id).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen().palette.selection);
                         let bar = scene::FindBar { query: &f.query, count: &count, mode: self.find_mode().label(), error: false, notice: None, progress: None, selection };
                         scene::find_strip(&mut frame, row);
                         let first_quad = frame.quads.len();
@@ -7247,12 +7256,7 @@ impl App {
                 // face; the rows from here on are laid out in the pane's cell and take its face.
                 let rows_from = frame.rows.len();
                 // The pane's row cache is taken out for the draw (the pane is borrowed for reading) and put back after.
-                let mut row_cache = self.panes.get_mut(&id).map(|p| {
-                    let mut c = std::mem::take(&mut p.rows);
-                    c.follow(p.screen.render_id());
-                    c.set_damage(p.screen.take_render_damage());
-                    c
-                });
+                let mut row_cache = self.panes.get_mut(&id).map(|p| std::mem::take(&mut p.rows));
                 if let Some(p) = self.panes.get(&id) {
                     let shortcuts = self.shortcuts.as_ref().filter(|s| s.pane == id);
                     let labeled: Vec<crate::find::Match> = shortcuts.map(|s| s.items.iter().map(|(_, m, _)| *m).collect()).unwrap_or_default();
@@ -7264,50 +7268,61 @@ impl App {
                     let bg_alpha = if see_through { alphas.iter().find(|(a, _)| *a == id).map_or(1.0, |(_, a)| *a) } else { 1.0 };
                     let opaque_colors = see_through && self.store.get(&p.profile).is_some_and(|pr| pr.bool("Only The Default BG Color Uses Transparency"));
                     let dim = self.pane_dim(tab, id, &bview);
-                    let selections = p.screen.extra_subs();
-                    let hl = scene::Highlights { matches, color: p.screen.palette.match_bg, hover, link: p.screen.palette.link, labels: &labels, notes: &notes, dim, key_cursor: self.focused && id == tab.focused && p.at_password_prompt(), bg_alpha, opaque_colors, text_blink_on: self.blink.visible || !self.focused, selections: &selections, command_region, shade: command_region.map(|_| crate::cmdsel::shade_color(p.screen.palette.bg, self.globals.number("AlphaForDeselectedCommandShade").map_or(0.25, |a| (a as f32).clamp(0.0, 1.0)))), outline: crate::cmdsel::outline_colors(p.screen.palette.selection, p.screen.palette.bg) };
+                    let key_cursor = self.focused && id == tab.focused && p.at_password_prompt();
+                    let shade_alpha = self.globals.number("AlphaForDeselectedCommandShade").map_or(0.25, |a| (a as f32).clamp(0.0, 1.0));
+                    let (inner, outer, stamp) = (self.text_rect(id, rect), self.text_outer(id, rect), self.stamp_column(id, rect));
+                    let extend = self.globals.bool("ExtendBackgroundColorIntoMargins");
+                    // An Auto Composer hides the terminal cursor and the rows it covers.
+                    let cover = self.auto_composer_cover(id, rect);
+                    let look = self.cursor_look_for(id, self.focused && id == tab.focused, cover.is_none());
+                    let reduce = self.store.get(&p.profile).is_some_and(|pr| pr.bool("Reduce Flicker"));
+                    // One lock for the whole row read: the helpers above take their own.
+                    let mut s = p.screen();
+                    if let Some(c) = row_cache.as_mut() {
+                        c.follow(s.render_id());
+                        c.set_damage(s.take_render_damage());
+                    }
+                    let selections = s.extra_subs();
+                    let pal = &s.palette;
+                    let hl = scene::Highlights { matches, color: pal.match_bg, hover, link: pal.link, labels: &labels, notes: &notes, dim, key_cursor, bg_alpha, opaque_colors, text_blink_on: self.blink.visible || !self.focused, selections: &selections, command_region, shade: command_region.map(|_| crate::cmdsel::shade_color(pal.bg, shade_alpha)), outline: crate::cmdsel::outline_colors(pal.selection, pal.bg) };
                     // The margins, one layer per pixel and the only margin painter: the pane's
                     // color, or an alternate screen's edge colors (`ExtendBackgroundColorIntoMargins`).
                     {
-                        let inner = self.text_rect(id, rect);
-                        let (cols, lines) = (p.screen.term().columns(), p.screen.term().screen_lines());
+                        let (cols, lines) = (s.term().columns(), s.term().screen_lines());
                         let grid = Rect { x: inner.x, y: inner.y, w: cols as f32 * cell.0, h: lines as f32 * cell.1 };
-                        let bg = p.screen.palette.bg;
+                        let bg = s.palette.bg;
                         let has_image = backgrounds.iter().any(|b| b.pane == id);
-                        let (alt, extend) = (p.screen.alt_screen(), self.globals.bool("ExtendBackgroundColorIntoMargins"));
-                        let edges = if alt && extend { p.screen.edge_backgrounds() } else { Vec::new() };
+                        let alt = s.alt_screen();
+                        let edges = if alt && extend { s.edge_backgrounds() } else { Vec::new() };
                         let fill = margins::fill(&edges, bg, extend, alt);
                         // The strip and the stamp column are not margin: the painter takes the
                         // pane without them, and the column gets the pane color itself.
-                        let outer = self.text_outer(id, rect);
                         if see_through {
                             scene::margin_fill_alpha(&mut frame, outer, grid, cell.1, &fill, bg, bg_alpha, opaque_colors, has_image);
                         } else {
                             scene::margin_fill(&mut frame, outer, grid, cell.1, &fill, has_image.then_some(bg));
                         }
-                        if let Some(column) = self.stamp_column(id, rect).filter(|_| !has_image) {
+                        if let Some(column) = stamp.filter(|_| !has_image) {
                             let color = if see_through { crate::transparency::premultiplied([bg.r, bg.g, bg.b], bg_alpha) } else { scene::rgba(bg, 1.0) };
                             if see_through || color != frame.clear {
                                 frame.quads.push(scene::Quad { rect: column, color });
                             }
                         }
                     }
-                    // An Auto Composer hides the terminal cursor and the rows it covers.
-                    let cover = self.auto_composer_cover(id, rect);
                     let marks = crate::flicker::Marks::of(&frame);
                     let (overlay_from, underline_from, strike_from, glyph_from) = (frame.overlay.len(), frame.underlines.len(), frame.strikes.len(), frame.glyphs.len());
                     // Reduce Flicker: while the program has the cursor hidden, the pane's last
                     // live picture stands in for the one it is drawing.
-                    let reduce = self.store.get(&p.profile).is_some_and(|pr| pr.bool("Reduce Flicker"));
-                    let hold = crate::flicker::holding(reduce, p.screen.cursor_hidden_at, Instant::now());
-                    let alt = p.screen.alt_screen();
-                    match p.held.as_ref().filter(|h| hold && h.usable(rect, alt, face, cell, p.screen.cursor_hidden_at)) {
+                    let hidden_at = s.cursor_hidden_at;
+                    let hold = crate::flicker::holding(reduce, hidden_at, Instant::now());
+                    let alt = s.alt_screen();
+                    match p.held.as_ref().filter(|h| hold && h.usable(rect, alt, face, cell, hidden_at)) {
                         Some(h) => {
                             h.replay(&mut frame);
                             if let Some(c) = cover {
                                 composer_ui::skip_covered(&mut frame.overlay, overlay_from, &mut frame.underlines, underline_from, &mut frame.strikes, strike_from, &mut frame.glyphs, glyph_from, c);
                             }
-                            held_updates.push((id, None, p.screen.cursor_hidden_at.map(|t| t + crate::flicker::HOLD)));
+                            held_updates.push((id, None, hidden_at.map(|t| t + crate::flicker::HOLD)));
                         }
                         None => {
                             draw.fx_rules = Some(p.fx_rules.clone());
@@ -7315,7 +7330,7 @@ impl App {
                             if let Some(c) = row_cache.as_mut().filter(|c| c.due(Instant::now()) || !draw.reuse_rows) {
                                 c.clear();
                             }
-                            scene::pane_with(&mut frame, &p.screen, self.text_rect(id, rect), cell, self.focused && id == tab.focused, &self.cursor_look_for(id, self.focused && id == tab.focused, cover.is_none()), &draw, Some(&hl), face, row_cache.as_mut().filter(|_| draw.reuse_rows));
+                            scene::pane_with(&mut frame, &s, inner, cell, self.focused && id == tab.focused, &look, &draw, Some(&hl), face, row_cache.as_mut().filter(|_| draw.reuse_rows));
                             if let Some(c) = row_cache.as_mut() {
                                 c.end_frame();
                             }
@@ -7327,6 +7342,7 @@ impl App {
                             held_updates.push((id, held, None));
                         }
                     }
+                    drop(s);
                     // The gray quad over the whole pane (margins included); Dim Only Text dimmed the cells itself.
                     if dim.amount > 0.0 && !dim.only_text {
                         frame.overlay.push(scene::Quad { rect, color: scene::rgba(crate::palette::rgb(128, 128, 128), dim.amount) });
@@ -7348,7 +7364,7 @@ impl App {
                 self.draw_scrollbar(&mut frame, id, rect, cell);
                 if let Some((row, col, selecting)) = self.copy_cursor_on_screen(id) {
                     // Drawn where the row's display order puts the cell.
-                    let col = self.panes.get(&id).map_or(col, |p| p.screen.visual_col(row, col));
+                    let col = self.panes.get(&id).map_or(col, |p| p.screen().visual_col(row, col));
                     scene::copy_cursor(&mut frame, self.text_rect(id, rect), cell, row, col, selecting);
                 }
                 if self.shot.as_ref().is_some_and(|s| s.pane == id) {
@@ -7369,24 +7385,27 @@ impl App {
                     // Block bars take a row's gutter over mark bars.
                     let block_rows = self.block_view_rows(id);
                     let theme = self.store.get(&p.profile).is_some_and(|pr| pr.bool("Use Theme Mark Colors"));
-                    let g = p.screen.term().grid();
+                    let inner = self.text_rect(id, rect);
+                    let pad = self.margins().0;
+                    let stopped_yellow = self.globals.bool("ShowYellowMarkForJobStoppedBySignal");
+                    let s = p.screen();
+                    let g = s.term().grid();
                     let off = g.display_offset() as i32;
                     let folded = |row: usize| g[alacritty_terminal::index::Line(row as i32 - off)].fold() != 0;
-                    let (cols, inner) = (g.columns(), self.text_rect(id, rect));
+                    let cols = g.columns();
                     // The selected command's rows on screen: a line-style mark inside it is not drawn (13m hand-over).
                     let top = g.history_size().saturating_sub(g.display_offset());
                     let view_region = command_region.filter(|(_, last)| *last >= top).map(|(first, last)| (first.saturating_sub(top), last - top));
-                    let pad = self.margins().0;
                     let mut bars: Vec<(usize, crate::marks::MarkColor)> = Vec::new();
-                    for (row, m) in p.screen.visible_marks() {
+                    for (row, m) in s.visible_marks() {
                         if block_rows.contains(&row) || !(show || m.name.is_some()) {
                             continue;
                         }
-                        let color = crate::marks::color(&m, self.globals.bool("ShowYellowMarkForJobStoppedBySignal"));
+                        let color = crate::marks::color(&m, stopped_yellow);
                         // A line-style mark draws a line, and no bar unless its row is folded.
                         if m.line_style {
                             if !scene::line_mark_hidden(row, view_region) {
-                                let line = scene::line_mark_color(scene::mark_color(color, &p.screen.palette, theme), p.screen.palette.bg);
+                                let line = scene::line_mark_color(scene::mark_color(color, &s.palette, theme), s.palette.bg);
                                 scene::line_mark(&mut frame, inner, row, cell, line, !m.command.is_empty(), cols);
                             }
                             if !folded(row) {
@@ -7395,11 +7414,12 @@ impl App {
                         }
                         bars.push((row, color));
                     }
-                    scene::mark_bars(&mut frame, &bars, inner, cell.1, pad, &p.screen.palette, theme);
+                    scene::mark_bars(&mut frame, &bars, inner, cell.1, pad, &s.palette, theme);
                     if self.globals.bool("DebugShowPromptMarkRangesInLegacyRenderer") {
-                        let spans = p.screen.prompt_range_spans();
+                        let spans = s.prompt_range_spans();
                         scene::prompt_range_outlines(&mut frame, &scene::prompt_span_rects(&spans, inner, cell, cols, g.screen_lines()));
                     }
+                    drop(s);
                     block_buttons.extend(self.draw_blocks(&mut frame, id, rect, cell));
                     self.draw_inline_buttons(&mut frame, id, rect, cell);
                 }
@@ -7435,8 +7455,8 @@ impl App {
             if let (Some((_, rect)), Some(f)) = (bar_pane, self.finds.get(&tab.focused).filter(|f| f.open)) {
                 let count = if f.filter { "Filter".to_string() } else { f.results.label(self.globals.bool("SwapFindNextPrevious")) };
                 let mode = self.find_mode();
-                let restricted = self.panes.get_mut(&tab.focused).is_some_and(|p| find_ui::find_restricted(p.search_region().is_some(), f.filter, p.live.is_some()));
-                let palette_selection = self.panes.get(&tab.focused).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen.palette.selection);
+                let restricted = self.panes.get_mut(&tab.focused).is_some_and(|p| find_ui::find_restricted(p.search_region().is_some(), f.filter, p.state().live.is_some()));
+                let palette_selection = self.panes.get(&tab.focused).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen().palette.selection);
                 let bar = scene::FindBar { query: &f.query, count: &count, mode: mode.label(), error: f.error.is_some(), notice: restricted.then_some(crate::cmdsel::NOTICE), progress: f.progress, selection: palette_selection };
                 let first_quad = frame.quads.len();
                 let (mode_rect, old) = if self.dropdown_views.old_style() {
@@ -8718,8 +8738,9 @@ impl ApplicationHandler<UserEvent> for App {
                     {
                         win.fonts = g.win.renderer().installed_families();
                     }
-                    let fx_screen = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| &p.screen);
-                    let edit = win.redraw(&mut self.store, &mut self.globals, &mut self.snippets, &mut self.fx_profiles, fx_screen);
+                    let fx_screen = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| p.screen());
+                    let edit = win.redraw(&mut self.store, &mut self.globals, &mut self.snippets, &mut self.fx_profiles, fx_screen.as_deref());
+                    drop(fx_screen);
                     let fx_actions = std::mem::take(&mut win.fx_actions);
                     // "(recommended for this font)" is answered from the font's own table.
                     let asked = std::mem::take(&mut win.font_questions);
@@ -9346,7 +9367,8 @@ enum AddTab {
 fn tick_flash(flash: &mut tab_flash::Flash, now: Instant) -> bool {
     let was = flash.state();
     flash.tick(now);
-    flash.state() != was || flash.state() == tab_flash::State::FadingOut
+    let now_state = flash.state();
+    now_state != was || now_state == tab_flash::State::FadingOut
 }
 
 /// When a window's flash next needs a look: its next change, and the next frame while it fades.
@@ -10427,14 +10449,14 @@ mod tests {
     #[test]
     fn a_profile_edit_reaches_tmux_panes_alternate_scroll_gate() {
         // refresh_panes walks every pane (tmux ones too) through screen_follows_profile on its own screen.
-        let mut pane = Pane::tmux(1, 0, 0, 10, 3);
+        let pane = Pane::tmux(1, 0, 0, 10, 3);
         let mut p = Profile::new("x");
         p.values.insert("Allow Alternate Mouse Scroll".into(), toml::Value::Boolean(false));
-        screen_follows_profile(pane.own_mut(), &p);
+        screen_follows_profile(&mut pane.own_mut(), &p);
         pane.own_mut().feed(b"\x1b[?1007h");
         assert!(!pane.own_mut().alternate_scroll_mode());
         p.values.insert("Allow Alternate Mouse Scroll".into(), toml::Value::Boolean(true));
-        screen_follows_profile(pane.own_mut(), &p);
+        screen_follows_profile(&mut pane.own_mut(), &p);
         pane.own_mut().feed(b"\x1b[?1007h");
         assert!(pane.own_mut().alternate_scroll_mode());
     }
