@@ -255,6 +255,14 @@ mod tests {
         assert!(bad.is_empty(), "these lines lock a pane's screen twice:\n{}", bad.join("\n"));
     }
 
+    /// Every lock call is placed: it has a receiver the scan can name, and every known other
+    /// type in the scan's list still has a call (a stale entry could hide a pane).
+    #[test]
+    fn every_lock_call_is_classified() {
+        let bad = guard_scan::unclassified(&guard_scan::files());
+        assert!(bad.is_empty(), "the guard scan cannot place these:\n{}", bad.join("\n"));
+    }
+
     /// A guard held over a second lock of its pane: through a lock call, a Pane method that
     /// locks, or an App method or free function that locks, followed transitively.
     #[test]
