@@ -339,6 +339,13 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         for i in (region.end.0 - positions as i32..region.end.0).map(Line::from) {
             self.raw[i].reset(&self.cursor.template);
         }
+
+        // Termurion patch 44: the next scroll resets the oldest row; its memory starts coming now.
+        if region.start == 0 {
+            if let Some(row) = self.raw.next_recycled() {
+                row.prefetch();
+            }
+        }
     }
 
     /// Termurion patch: moves lines of a region toward the top without saving any to history,

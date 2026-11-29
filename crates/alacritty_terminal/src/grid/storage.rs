@@ -160,6 +160,17 @@ impl<T> Storage<T> {
         self.zero = (self.zero as isize + count + len as isize) as usize % len;
     }
 
+    /// Termurion patch 44: the row the next one-line scroll recycles (the oldest one), once the
+    /// ring is full. None while the history still grows: a new row comes in then.
+    #[inline]
+    pub fn next_recycled(&self) -> Option<&Row<T>> {
+        let len = self.inner.len();
+        if self.len != len || len < 2 {
+            return None;
+        }
+        Some(&self.inner[if self.zero == 0 { len - 1 } else { self.zero - 1 }])
+    }
+
     /// Rotate all existing lines down in history.
     ///
     /// This is a faster, specialized version of [`rotate_left`].
@@ -246,6 +257,28 @@ mod tests {
     use crate::grid::storage::{MAX_CACHE_SIZE, Storage};
     use crate::index::{Column, Line};
     use crate::term::cell::Flags;
+
+    // Termurion patch 44: the prefetch aims at the row the next scroll recycles, lap after lap.
+    #[test]
+    fn next_recycled_is_what_rotate_recycles_next() {
+        for len in [3usize, 4, 7, 10] {
+            let mut storage = Storage::<char>::with_capacity(len, 1);
+            for step in 0..(2 * len) {
+                let guess = storage.next_recycled().map(|r| r as *const Row<char>);
+                storage.rotate(-1);
+                // The bottom line after a scroll is the row that scrolled in.
+                let recycled = &storage[Line(len as i32 - 1)] as *const Row<char>;
+                assert_eq!(guess, Some(recycled), "len {len} step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn next_recycled_waits_for_a_full_ring() {
+        let mut storage = Storage::<char>::with_capacity(4, 1);
+        storage.shrink_lines(2);
+        assert!(storage.next_recycled().is_none());
+    }
 
     impl GridCell for char {
         fn is_empty(&self) -> bool {

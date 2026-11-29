@@ -63,6 +63,36 @@ impl<T: PartialEq> PartialEq for Row<T> {
     }
 }
 
+impl<T> Row<T> {
+    /// Termurion patch 44: asks an x86-64 CPU to start loading the cells a reset of this row
+    /// writes (the occupied span) and the last cell it reads, so the reset does not wait on
+    /// memory. Elsewhere it does nothing: on aarch64 the same hint made a flood 9% slower.
+    #[inline]
+    pub fn prefetch(&self) {
+        #[cfg(target_arch = "x86_64")]
+        {
+            use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+            let start = self.inner.as_ptr() as *const i8;
+            let bytes = self.occ.min(self.inner.len()) * std::mem::size_of::<T>();
+            let mut at = 0;
+            while at < bytes {
+                // A hint only: it never faults, and `wrapping_add` stays inside `inner`.
+                #[allow(unused_unsafe)]
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(at))
+                };
+                at += 64;
+            }
+            if let Some(last) = self.inner.last() {
+                #[allow(unused_unsafe)]
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(last as *const T as *const i8)
+                };
+            }
+        }
+    }
+}
+
 impl<T: Default> Row<T> {
     /// Create a new terminal row.
     ///
