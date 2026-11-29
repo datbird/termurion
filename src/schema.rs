@@ -307,6 +307,10 @@ mod tests {
         for name in ["macos", "linux", "windows"] {
             assert!(by_os.get(name).is_some_and(|v| v.is_bool()), "{name}");
         }
+        // Measured in Task 18: direct is faster on macOS and Linux; Windows keeps the relay.
+        assert_eq!(by_os.get("macos"), Some(&toml::Value::Boolean(true)));
+        assert_eq!(by_os.get("linux"), Some(&toml::Value::Boolean(true)));
+        assert_eq!(by_os.get("windows"), Some(&toml::Value::Boolean(false)));
     }
 
     /// R3 (`01:207`): iTerm2's stock profile reports the mouse; no note, no seed row left over.

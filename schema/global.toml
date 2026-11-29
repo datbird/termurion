@@ -1025,8 +1025,8 @@ tab = "Advanced"
 section = "Session"
 label = "Read session output in Termurion, not through termurion-host."
 type = "bool"
-default = false
-default_by_os = { macos = false, linux = false, windows = false }
+default = true
+default_by_os = { macos = true, linux = true, windows = false }
 help = "Read session output in Termurion, not through termurion-host.\nWhile a window shows a session, Termurion reads the program's output itself. A flood of output is faster and uses less CPU. Sessions still survive crashes, force quits, and upgrades, but after a crash the session shows only the output from before Termurion took over, then the live session. Turn this off to keep a full replay after a crash.\nThe change applies to sessions as they attach."
 
 [[setting]]

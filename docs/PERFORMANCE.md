@@ -7,6 +7,8 @@ hardware is named: read each table against the other rows of the same table, not
 another OS or another machine.
 
 The goal of 1.1.12 was simple: an effect should be cheap enough to leave on just for fun.
+The goal of 1.1.13 was the flood: reading and parsing a burst of output as fast as the best
+terminal on each OS, for less CPU.
 
 ## How we measure
 
@@ -99,16 +101,30 @@ plain one in this run (the two are within noise of each other).
 
 ### flood
 
-| Terminal | CPU % | frames/s | MB/s | memory MB |
-|---|---|---|---|---|
-| Ghostty + Lightning | 244.8 | 60.0 | 122.4 | 190 |
-| Termurion | 258.5 | 62.6 | 85.6 | 178 |
-| Termurion + Lightning | 258.9 | 63.2 | 85.6 | 182 |
+1.1.13 against 1.1.12 and Ghostty, median of 3 passes, 20 seconds each. "Relay" reads the
+session's output through termurion-host; "direct" reads it in the app (the setting "Read session
+output in Termurion, not through termurion-host"). Source: `target/draw-bench/t18-mac`. The
+Lightning set was not run on macOS in this round (the runs take about 3 minutes each with the
+virtual machine's retries), so there are no 1.1.13 Lightning rows here; the 1.1.12 Lightning
+row above stands for what an effect costs.
 
-The flood is where Termurion still trails: about 86 MB/s against Ghostty's 122 MB/s. The effect
-costs nothing here, and the frame rate holds at the display's pace, so the gap is in reading
-and parsing output, not in drawing. It is the next performance item in the
-[roadmap](ROADMAP.md).
+| Terminal | CPU % | CPU per MB/s | frames/s | MB/s | memory MB |
+|---|---|---|---|---|---|
+| Termurion 1.1.12 | 257.5 | 2.95 | 62.1 | 87.3 | 162 |
+| Termurion 1.1.13, relay | 218.6 | 2.03 | 58.9 | 107.5 | 154 |
+| Termurion 1.1.13, direct | 191.4 | 1.56 | 58.7 | 122.8 | 147 |
+| Termurion 1.1.13, direct, no host at all | 192.2 | 1.58 | 58.6 | 122.0 | 137 |
+| Ghostty | 246.4 | 2.03 | 59.3 | 121.6 | 166 |
+| Ghostty + Lightning | 247.1 | 2.03 | 59.9 | 121.9 | 184 |
+
+Direct floods at Ghostty's speed (every direct pass is above every Ghostty pass, by about 1%)
+with about a quarter less CPU for each MB/s (1.56 against 2.03). It is 41% faster than 1.1.12.
+Relay, the other setting, is 23% faster than 1.1.12 and still trails Ghostty. Reading through
+termurion-host costs almost nothing once the app reads the output itself: direct is within 1%
+of a build with no host at all. 1.1.12 drew about 62 frames a second during a flood, a little
+over the display's pace; 1.1.13 holds about 59, as Ghostty does. Idle, stream20 and claude are
+equal or better than 1.1.12 in every config (idle 1.4%, stream20 7.6 against 8.1, claude 5.8
+against 6.0 for direct).
 
 ### Every effect at idle
 
@@ -167,7 +183,7 @@ reversed on the second pass. Do not compare them with the macOS or Linux tables.
 Terminal process, so it does not join the one already open. Its other rows are not yet checked
 and are left out. The idle, stream20 and claude tables below are Termurion against Termurion.
 
-### idle and claude, like for like
+### idle, like for like
 
 1.1.12 (build cfff08cc) at Balanced (30 frames a second, the old default) against 1.1.11 at its own default
 (Balanced). The last column is 1.1.12 at its new default, Smooth (60 frames a second), for idle
@@ -179,30 +195,39 @@ only. CPU %, mean of 2 passes. Source: `.superpowers/sdd/2026-11-23-cheap-effect
 | Termurion + Lightning | idle | 4.2 | 4.8 | 4.7 |
 | Termurion + Cyber | idle | 4.4 | 5.2 | 6.7 |
 | Termurion + Aurora | idle | 4.8 | 4.8 | 8.2 |
-| Termurion | claude | 22.8 | 18.1 | not run |
-| Termurion + Lightning | claude | 25.3 | 21.2 | not run |
-| Termurion + Cyber | claude | 23.8 | 22.2 | not run |
-| Termurion + Aurora | claude | 27.0 | 21.8 | not run |
 
 At the same frame rate an effect at idle costs the same or less than in 1.1.11. Smooth draws
 twice the frames, so it costs more than Balanced on Windows (Lightning's Smooth pass 2 read 2.4,
 against 7.0 on pass 1, so treat that cell as noisy). Pick Balanced in Settings > General > GPU
 Renderer > Effects animation for 1.1.11's rate.
 
-The claude rows above read higher in every config, in this session and in an earlier one
-(plain claude 23.9 against 19.0). A bisect found the cause before release: a text buffer kept
-between frames was freed and grown again on every frame once a frame passed 8 MiB. 1.1.12 keeps
-every such buffer at the size recent frames needed and gives memory back only after the load
-stays lower for 300 frames. Plain claude, median of 3 interleaved rounds in one session:
+### claude
 
-| Build | CPU % |
+An earlier version of this file showed Windows claude rows of 18 to 27% of a core. They were
+wrong. The bench's shell on Windows did not use UTF-8, so the workload's box-drawing and
+spinner characters came out as garbage that wrapped and scrolled instead of redrawing in
+place, and every terminal drew far more than the real workload. The bench now sets UTF-8 first
+and screenshots show the thinking line and input box redrawn in place. Those rows, and the
+1.1.11 and Lightning comparisons built on them, are removed; no run with the fixed workload
+exists for them. What the fixed workload gives, median of 3 interleaved rounds (and 8 rounds
+for the 1.1.13 comparison):
+
+| Terminal | CPU % |
 |---|---|
-| The build before the slowdown | 20.4 |
-| 1.1.12 before the fix | 24.4 |
-| 1.1.12 | 21.2 |
+| Termurion 1.1.12 | 4.7 (this run), 2.8 (1.1.13 run), 2.7 (all 8 rounds) |
+| Termurion 1.1.13 | 3.25 (all 8 rounds) |
+| Windows Terminal | 1.8 (this run), 0.8 (1.1.13 run) |
 
-The fix wins back 3.2 of the 4.0 points; 0.8 remains and was not traced further. It costs about
-40 MB more memory while this workload runs.
+Windows Terminal costs the system compositor (dwm) more than Termurion does (on stream20 about 5
+points against 3), so part of the gap is work that moved elsewhere. 1.1.13 is about half a
+point of a core above 1.1.12 here (higher in 6 of 8 pairs, ranges overlapping, with other
+processes using 80 to 250% of a core); this is a known small miss and is being looked at.
+
+An earlier bisect of a 1.1.12 slowdown (a text buffer freed and grown again on every frame once
+a frame passed 8 MiB) used the broken workload for its absolute numbers, which are dropped.
+Its relative result stands: 1.1.12 keeps every such buffer at the size recent frames needed and
+gives memory back only after the load stays lower for 300 frames, and that recovered most of
+the extra cost, for about 40 MB more memory while a frame is large.
 
 ### stream20
 
@@ -216,33 +241,39 @@ Plain Termurion, CPU %, same session. Source: `.superpowers/sdd/2026-11-23-cheap
 
 ### flood
 
-Termurion 1.1.12 against Windows Terminal and the ConPTY ceiling, median of 3 interleaved
-passes, 20 seconds each. CPU % is the config's own processes including its console process.
-The ceiling is a program that reads the same pseudo-console through Termurion's reader and
-drops the bytes. Source: `.superpowers/sdd/2026-11-27-flood-par/task-3-win-bench-2.md`.
+Termurion 1.1.13 against 1.1.12, Windows Terminal and the ConPTY ceiling, median of 3
+interleaved passes, 20 seconds each. CPU % is the config's own processes including its console
+process. The ceiling is a program that reads the same pseudo-console through Termurion's reader
+and drops the bytes. Windows keeps the relay in 1.1.13, so "1.1.13" is the relay. Source:
+`.superpowers/sdd/2026-11-27-flood-par/task-18-win-bench.md`.
 
-| Terminal | MB/s | CPU % |
-|---|---|---|
-| Termurion 1.1.12 | 187.7 | 250.7 |
-| Windows Terminal | 197.8 | 258.2 |
-| ConPTY ceiling | 197.0 | 99.6 |
+| Terminal | MB/s | CPU % | CPU per MB/s |
+|---|---|---|---|
+| Termurion 1.1.12 | 217.2 | 230.3 | 1.060 |
+| Termurion 1.1.13 | 221.9 | 219.0 | 0.987 |
+| Termurion 1.1.13 + Lightning | 224.1 | 215.5 | 0.961 |
+| Windows Terminal | 213.7 | 265.6 | 1.243 |
+| ConPTY ceiling | 120.1 | 98.5 | 0.820 |
 
-On Windows the flood is limited by the console, not by the terminal: the console process's
-driver thread sits at 95 to 100% of one core in every terminal, and a reader that does nothing
-with the bytes reaches 197 MB/s. Windows Terminal reaches the same ceiling, and Termurion is
-within 5% of it. Pass to pass the rates differ by under 2%.
+1.1.13 floods 2% faster than 1.1.12 for 5% less CPU (7% less per MB/s), and about 4% faster
+than Windows Terminal for 21% less CPU per MB/s. Lightning is not slower on the flood here.
+There is no 1.1.12 Lightning run to compare it with. The ceiling read 120 MB/s in this session
+against 197 in the earlier one, so it says little about this table; the terminals themselves
+all reach about 215 to 225 MB/s. idle (0.6%) and stream20 (1.8 against 3.7) are equal or better
+than 1.1.12.
 
 Earlier Windows flood numbers in this file's sources divided by a wall time that included
 building the block, so they read about 25% low (135 against 182 MB/s on the same run). Earlier
 CPU for other terminals missed their console process, so it read far too low (73 to 83% for
-Windows Terminal, against about 258% here).
+Windows Terminal, against about 258% in the earlier session).
 
 ## Linux
 
 Linux draws with wgpu on Vulkan, with OpenGL as the fallback. Measured on a GNOME desktop on
 Wayland, idle and claude workloads, 2 passes (median). Source:
 `.superpowers/sdd/2026-11-23-cheap-effects-metal/task15-linux-bench-2.md`. stream20 and flood
-were not run in this round, and Ptyxis was not measured in it.
+were not run in this round, and Ptyxis was not measured in it. The flood below is from the
+1.1.13 round.
 
 An earlier Linux run was thrown away: a "Tips of the Day" question opened over every bench
 window and stopped its animation, so every effect read the same as plain Termurion.
@@ -314,10 +345,55 @@ At Balanced, the same 30 frames a second, every effect costs less in 1.1.12 than
 to 8.4% against 7.2 to 10.3%). At Smooth, 1.1.12 draws 37 to 42 frames a second for 7.2 to 9.9%,
 about what 1.1.11 spent on 30.
 
+### flood
+
+1.1.13 against 1.1.12 and Ghostty, median of 3 passes, 20 seconds each, with Lightning off and
+on. Termurion's Lightning rows are the Termurion build with the Lightning effect; the Ghostty
+Lightning row is Ghostty with the same shader. Source:
+`.superpowers/sdd/2026-11-27-flood-par/task-18-linux-bench.md`.
+
+| Terminal | Lightning | CPU % | CPU per MB/s | frames/s | MB/s |
+|---|---|---|---|---|---|
+| Termurion 1.1.12 | off | 210.0 | 3.44 | 45.3 | 61.1 |
+| Termurion 1.1.13, relay | off | 235.7 | 3.28 | 58.5 | 72.0 |
+| Termurion 1.1.13, direct | off | 217.2 | 2.86 | 58.5 | 75.9 |
+| Ghostty | off | 131.0 | 8.89 | 40.0 | 14.7 |
+| Termurion 1.1.12 | on | 211.2 | 4.45 | 38.9 | 47.4 |
+| Termurion 1.1.13, relay | on | 225.9 | 3.64 | 36.6 | 62.1 |
+| Termurion 1.1.13, direct | on | 205.4 | 3.15 | 38.3 | 65.2 |
+| Ghostty + Lightning | on | 103.2 | 13.05 | 34.5 | 7.9 |
+
+Direct is 24% faster than 1.1.12 without Lightning and 37% faster with it, and uses 17 to 29%
+less CPU for each MB/s. Ghostty reads this flood slowly on this machine (14.7 MB/s, 7.9 with the
+shader), so it is not a useful ceiling here; do not read the Ghostty rows as the speed of
+Ghostty on other machines. Direct at 217% of a core is a few points above 1.1.12's 210% without
+Lightning because it moves 24% more bytes. Idle, stream20 and claude differ from 1.1.12 by 0.1
+to 1.4 points of a core, inside the spread of 3 passes (idle 2.0 against 1.9, claude 8.2
+against 8.3 with Lightning off). Lightning idles at 8 to 11% of a core on every Termurion
+build, 1.1.12 included, against 1.8% for Ghostty.
+
+## Read session output in the app: the default per OS
+
+The setting "Read session output in Termurion, not through termurion-host" is on by default
+where it measured faster, and the faster setting is the default. Sessions still survive crashes,
+force quits and upgrades either way; after a crash with the setting on, the session shows only
+the output from before Termurion took over, then the live session.
+
+| OS | Default | Direct | Relay | The reference |
+|---|---|---|---|---|
+| macOS | on (direct) | 122.8 MB/s, 1.56 CPU per MB/s | 107.5 MB/s, 2.03 | Ghostty 121.6 MB/s, 2.03 |
+| Linux | on (direct) | 75.9 MB/s, 2.86 CPU per MB/s | 72.0 MB/s, 3.28 | 1.1.12 61.1 MB/s, 3.44 |
+| Windows | off (relay), setting not shown | not used | 221.9 MB/s, 0.987 CPU per MB/s | Windows Terminal 213.7 MB/s, 1.243 |
+
+On Windows the flood is limited by the console, not by the terminal, and the relay already
+reaches the same speed as Windows Terminal, so the switch is hidden there and the relay stays.
+On Linux idle and claude read 0.1 to 0.3 of a core higher for direct than for relay with
+Lightning off and lower with it on, all inside the spread.
+
 ## History
 
 Termurion's own numbers, release by release, from [`FIXES.md`](FIXES.md) entries 26 to 37 and
-the benches above. All on macOS, the same machine and bench, 220 columns, Monaco 12, but in
+the benches above. All on macOS except the 1.1.13 row, the same machine and bench, 220 columns, Monaco 12, but in
 different sessions, so small steps are within noise. "-" means the fix was not about speed or
 no number was taken.
 
@@ -333,6 +409,7 @@ no number was taken.
 | 1.1.10 | One staging belt for GPU uploads, cheaper Instant Replay (FIXES 35) | claude 10.8 to 8.6% plain (Ghostty 7.1%), 11.8% with Lightning |
 | 1.1.11 | Flow control, ASCII parsed in runs, 16 KiB host relay, cached shaped words (FIXES 36) | flood memory 970 to 175 MB, 26 to 55 frames/s, 64 to 69 to 97 MB/s; claude 8.6 to 7.5% |
 | 1.1.12 | Native Metal on macOS, cheaper effect frames on every OS, Smooth (60 frames a second) by default (FIXES 37) | effect idle 8.4 to 9.6% at 28 frames/s to 3.3 to 4.0% at 60 frames/s; claude 6.4% plain, 5.7% with Lightning; flood 86 MB/s at 178 MB |
+| 1.1.13 | Flood: output read in the app on macOS and Linux (setting on by default there), a parse thread that keeps running, rows built under the frame hold, fewer allocations per frame | macOS flood 87 to 123 MB/s (Ghostty 122) at 2.95 to 1.56 CPU per MB/s; Linux 61 to 76 MB/s; Windows 217 to 222 MB/s for 5% less CPU |
 
 The flood rate moves a lot from one session to the next: Ghostty itself took 90 MB/s in one
 session (`target/draw-bench/phase-a/table.md`) and 122 MB/s in the 1.1.12 run. The 1.1.11-era

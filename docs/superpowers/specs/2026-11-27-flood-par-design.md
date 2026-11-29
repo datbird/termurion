@@ -225,9 +225,11 @@ before B, since the main thread is the limit; CPU drops by the relay share
 - `relay_bench` becomes a direct-against-relay bench.
 - Flood bench, hosted with the switch on, reaches the
   `RunJobsInServers = false` rate in the same session (within 3%).
-- **Default per OS, recorded here once measured:** macOS: (to be filled
-  in), Linux: (to be filled in), Windows: (to be filled in, or "relay, the
-  switch not shown"). The same table goes in `docs/PERFORMANCE.md`.
+- **Default per OS (measured, Task 18):** macOS: direct (122.79 MB/s
+  against relay 107.52, Ghostty 121.58; 1.56 CPU per MB/s against 2.03),
+  Linux: direct (75.87 MB/s against relay 71.95; 2.86 CPU per MB/s against
+  3.28), Windows: relay, the switch not shown (Task 11 kept the relay; relay
+  221.91 MB/s). The same table goes in `docs/PERFORMANCE.md`.
 
 ### B. A parse thread that keeps running
 
