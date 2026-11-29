@@ -172,6 +172,15 @@ impl Inner {
             let _ = self.send(&Msg::Write { id, bytes });
         }
     }
+
+    /// The handover is off: the session stays on the relay, its held typing goes through the
+    /// host, and the pane is woken, since an exit that came meanwhile shows only now
+    /// (`exit_of` holds it while `Direct` is in flight).
+    fn stay_relayed(&self, id: u64, s: &mut Incoming, held: Vec<Vec<u8>>) {
+        s.source = Source::Relay;
+        self.send_held(id, held);
+        wake(s);
+    }
 }
 
 fn wake(slot: &Incoming) {
@@ -321,7 +330,7 @@ fn handover(inner: &Inner, id: u64, offset: u64, fd: Option<std::os::fd::OwnedFd
         Err(e) => {
             crate::rlog!("session {}: the handover failed, output stays relayed: {}", id, crate::dlog::name(&e));
             released();
-            inner.send_held(id, held);
+            inner.stay_relayed(id, &mut s, held);
         }
     }
 }
@@ -416,8 +425,9 @@ fn dispatch(inner: &Inner, m: Msg, welcome: &mut Option<mpsc::Sender<Result<Welc
             crate::rlog!("session {}: the host kept the pty, output stays relayed: {}", id, crate::dlog::name(&reason));
             if let Some(slot) = inner.slot(id) {
                 let mut s = slot.lock().unwrap();
-                if let Source::Asked(held) = std::mem::take(&mut s.source) {
-                    inner.send_held(id, held);
+                match std::mem::take(&mut s.source) {
+                    Source::Asked(held) => inner.stay_relayed(id, &mut s, held),
+                    other => s.source = other,
                 }
             }
         }
@@ -641,7 +651,7 @@ impl Client {
             if matches!(s.source, Source::Asked(_))
                 && let Source::Asked(held) = std::mem::take(&mut s.source)
             {
-                self.inner.send_held(id, held);
+                self.inner.stay_relayed(id, &mut s, held);
             }
         }
     }
@@ -776,6 +786,18 @@ impl HostedPty {
         }
     }
 
+    /// Test seam: `Direct` went out (its answer is the test's to send).
+    #[cfg(all(test, unix))]
+    pub(crate) fn ask_for_test(&self) {
+        self.slot.lock().unwrap().source = Source::Asked(Vec::new());
+    }
+
+    /// Test seam: the host's message `m` arrives, as the reader thread hands it on.
+    #[cfg(all(test, unix))]
+    pub(crate) fn arrive_for_test(&self, m: Msg) {
+        dispatch(&self.inner, m, &mut None);
+    }
+
     #[cfg(all(test, unix))]
     fn direct_fd_for_test(&self) -> Option<std::os::fd::RawFd> {
         match &self.slot.lock().unwrap().source {
@@ -896,10 +918,10 @@ fn exit_of(s: &Incoming) -> Option<u32> {
         // The host's rule (`host::exit_due`): all read, or the cap passed and more came after
         // the exit than the shell can have left behind.
         #[cfg(unix)]
-        Source::Reading(d) => {
+        Source::Reading(d) => s.exited.filter(|_| {
             let drained = s.queue.is_empty() && d.output_settled() && d.budget().queued() == 0;
-            s.exited.filter(|_| drained || s.exit_at.is_some_and(|(at, from)| crate::host::exit_due(false, at, std::time::Instant::now(), s.direct_read - from)))
-        }
+            drained || s.exit_at.is_some_and(|(at, from)| crate::host::exit_due(false, at, std::time::Instant::now(), s.direct_read - from))
+        }),
         _ => s.exited,
     }
 }
@@ -948,10 +970,11 @@ impl HostedReader {
     }
 
     /// What the pane acts on with no output to show it: the exit as `exit_code` gives it, the
-    /// host gone, and the host's word on a password prompt.
+    /// host's `Exited` itself (held back while `Direct` is in flight), the host gone, and the
+    /// host's word on a password prompt.
     pub fn signal(&self) -> u64 {
         let s = self.slot.lock().unwrap();
-        exit_of(&s).is_some() as u64 | (s.lost as u64) << 1 | ((s.password_input && !s.lost) as u64) << 2
+        exit_of(&s).is_some() as u64 | (s.lost as u64) << 1 | ((s.password_input && !s.lost) as u64) << 2 | (s.exited.is_some() as u64) << 3
     }
 }
 

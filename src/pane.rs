@@ -931,6 +931,12 @@ impl Pane {
         self.pty.take()
     }
 
+    /// Test seam: the pane's pty.
+    #[cfg(all(test, unix))]
+    pub(crate) fn pty_for_test(&self) -> Option<&Io> {
+        self.pty.as_ref()
+    }
+
     /// Test seam: a pane on this pty.
     #[cfg(all(test, unix))]
     pub(crate) fn io_for_test(id: PaneId, io: Io, cols: u16, rows: u16) -> Pane {

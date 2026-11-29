@@ -1201,3 +1201,43 @@ fn a_writer_that_outlives_the_shell_cannot_hold_the_end_on_the_thread() {
     let left = panes[&1].state().source.as_ref().map_or(0, |s| (&**s as &dyn Any).downcast_ref::<crate::pane::ChunkSource>().map_or(0, |c| c.len()));
     assert!(left > 0, "the output ran out first: the cap was not what ended it");
 }
+
+#[cfg(unix)]
+#[test]
+fn a_handover_that_fails_after_the_exit_still_ends_the_pane() {
+    // A command that exits at once: the host says Exited while Direct is in flight, then
+    // refuses the handover ("the session has ended"). Nothing else wakes the main loop.
+    use crate::host_proto::Msg;
+    let (name, _host) = crate::host::tests::start_host(Duration::from_secs(1));
+    let c = crate::host_client::tests::reconnect(&name);
+    let (t, waker, main, rx) = wake_path();
+    let h = c.launch("cat", None, &[], 80, 24, pane_notify(&waker, &main, 1)).unwrap();
+    crate::test_tmp::track(h.pid());
+    let id = h.id();
+    h.ask_for_test();
+    let mut panes = HashMap::from([(1, Pane::io_for_test(1, crate::pane::Io::Hosted(h), 80, 24))]);
+    reconcile(&t, &mut panes, &PREP);
+    assert!(t.has(1));
+    let run = |panes: &mut HashMap<PaneId, Pane>, until: Instant| {
+        while panes[&1].exited.is_none() {
+            match rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+                Ok(_) => event_turn(&t, panes),
+                Err(_) => return,
+            }
+        }
+    };
+    let host_pty = |panes: &HashMap<PaneId, Pane>, m: Msg| match panes[&1].pty_for_test() {
+        Some(crate::pane::Io::Hosted(h)) => h.arrive_for_test(m),
+        _ => unreachable!(),
+    };
+    host_pty(&panes, Msg::Exited { id, code: 3 });
+    run(&mut panes, Instant::now() + Duration::from_millis(300));
+    assert_eq!(panes[&1].exited, None, "no end while the answer may still bring output");
+    let failed = Instant::now();
+    host_pty(&panes, Msg::HandoverFailed { id, reason: "the session has ended".into() });
+    run(&mut panes, failed + Duration::from_secs(5));
+    let took = failed.elapsed();
+    assert_eq!(panes[&1].exited, Some(3), "the main loop was never woken for the end");
+    assert!(took < Duration::from_millis(100), "the pane ended {took:?} after the refusal");
+    c.kill_all();
+}
