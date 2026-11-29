@@ -486,8 +486,9 @@ fn poll(fds: &mut [libc::pollfd], ms: i32) -> bool {
 
 /// Joined reads go out as one chunk of at most this many bytes.
 const CHUNK: usize = crate::pty_budget::CHUNK;
-/// A chunk shorter than this goes out as an exact-size copy.
-const SHORT: usize = 4096;
+/// A chunk shorter than this (half a buffer) goes out as an exact-size copy, so a queued chunk
+/// holds at most twice its bytes.
+const SHORT: usize = CHUNK / 2;
 /// How long the reader keeps reading an empty tty before it sleeps in `poll`: the writer is
 /// about to refill it, and a sleep and wake costs more than the wait. 75 us is the starting
 /// value: the controller's bench measures 50, 75 and 100.
@@ -1554,12 +1555,17 @@ mod tests {
                 false => std::thread::sleep(Duration::from_millis(10)),
             }
         }
+        // What waited in the queue when the program ended was written before Ctrl+C, whatever
+        // the machine's load did to when the tty took it: it is not the flood running on.
+        let waiting = if drains { 0 } else { p.queued() };
         let end = std::time::Instant::now() + secs(5);
         while let Some(d) = p.read_timeout(Duration::from_millis(200)) {
             assert!(std::time::Instant::now() < end, "output still came 5 s after the end");
             after += d.len();
         }
-        let most = crate::pty_budget::PTY_BUDGET + 128 * 1024;
+        // macOS: the budget and what the tty held. Linux: past the queue, what the tty and the
+        // reader held (a flood that went on would be megabytes).
+        let most = if drains { crate::pty_budget::PTY_BUDGET + 128 * 1024 } else { waiting + 256 * 1024 + CHUNK };
         assert!(after <= most, "the flood ran on after Ctrl+C: {after} bytes, over {most}");
     }
 
@@ -2070,16 +2076,23 @@ mod tests {
     /// own, and the queue holds what the budget counts (bytes), not a `CHUNK` for each.
     #[test]
     fn short_chunks_do_not_hold_chunk_buffers() {
+        // One byte, a few KiB, just under and at half a buffer: the writes stay under the budget.
+        for (size, writes) in [(1, 100_000), (4096, 200), (SHORT - 1, 100), (SHORT, 100)] {
+            stalled_trickle(size, writes);
+        }
+    }
+
+    fn stalled_trickle(size: usize, writes: usize) {
         let (r, w) = make_pipe().unwrap();
         set_nonblocking(r.as_raw_fd()).unwrap();
         let (rx, reader, hangup, budget) = reader_on(r);
-        const WRITES: usize = 100_000;
-        for i in 0..WRITES {
-            assert_eq!(unsafe { libc::write(w.as_raw_fd(), [b'x'].as_ptr().cast(), 1) }, 1);
-            // Each byte goes out before the next is written, so none joins another.
+        let data = vec![b'x'; size];
+        for i in 0..writes {
+            assert_eq!(unsafe { libc::write(w.as_raw_fd(), data.as_ptr().cast(), size) }, size as isize);
+            // Each write goes out before the next is made, so none joins another.
             let end = std::time::Instant::now() + secs(5);
-            while budget.queued() <= i {
-                assert!(std::time::Instant::now() < end, "byte {i} never went out");
+            while budget.queued() < (i + 1) * size {
+                assert!(std::time::Instant::now() < end, "write {i} of {size} bytes never went out");
                 std::thread::yield_now();
             }
         }
@@ -2091,9 +2104,10 @@ mod tests {
             held += c.capacity();
             n += 1;
         }
-        assert_eq!(bytes, WRITES);
-        assert!(n > 1000, "only {n} chunks: the bytes joined, so nothing was tested");
-        assert!(held <= crate::pty_budget::PTY_BUDGET, "{n} chunks hold {held} bytes of buffer");
+        assert_eq!(bytes, writes * size);
+        assert!(n >= writes / 2, "only {n} chunks for {writes} writes: they joined, so nothing was tested");
+        assert!(held <= 2 * bytes, "{n} chunks of {size} byte writes hold {held} bytes of buffer for {bytes}");
+        assert!(held <= 2 * crate::pty_budget::PTY_BUDGET, "{held} bytes of buffer");
     }
 
     /// A flood reuses its chunks: with the consumer giving each back, 64 MB takes about as many

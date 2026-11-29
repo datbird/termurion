@@ -617,7 +617,10 @@ pub fn parse_plain(st: &mut ParseState, mut chunk: Vec<u8>, fresh: usize) -> Pla
     let cut = st.ssh_hook.plain_until(&chunk).min(st.tmux_hook.plain_until(&chunk));
     let rest = if cut < chunk.len() { chunk.split_off(cut) } else { Vec::new() };
     let mut reply = Vec::new();
-    if !chunk.is_empty() {
+    if chunk.is_empty() {
+        // Everything was `rest`: the emptied buffer is still a chunk.
+        crate::pty_budget::recycle(chunk);
+    } else {
         log_raw_to(st, &chunk, false);
         if !st.suppress_output {
             let bytes = decode_with(st, chunk);
@@ -5199,6 +5202,7 @@ mod tests {
     /// The real plain path gives the chunk's buffer back to the readers' pool (the pool is
     /// shared by every test, so this thread's gives are what is looked at).
     #[test]
+    #[cfg(unix)]
     fn a_pane_gives_its_chunks_back() {
         let mut p = Pane::with(1, None, 10, 4);
         let mut chunk = crate::pty_budget::chunks().take();
