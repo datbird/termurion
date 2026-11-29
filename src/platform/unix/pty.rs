@@ -490,9 +490,9 @@ const CHUNK: usize = crate::pty_budget::CHUNK;
 /// holds at most twice its bytes.
 const SHORT: usize = CHUNK / 2;
 /// How long the reader keeps reading an empty tty before it sleeps in `poll`: the writer is
-/// about to refill it, and a sleep and wake costs more than the wait. 75 us is the starting
-/// value: the controller's bench measures 50, 75 and 100.
-const SPIN: Duration = Duration::from_micros(75);
+/// about to refill it, and a sleep and wake costs more than the wait. 50 us measured best on
+/// macOS (118.9 MB/s against 109.9 at 75 and 107.7 at 100, three passes each).
+const SPIN: Duration = Duration::from_micros(50);
 /// A part filled chunk goes out this long after its first byte at the latest.
 const TRICKLE: Duration = Duration::from_millis(2);
 
