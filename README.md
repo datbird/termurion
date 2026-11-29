@@ -12,7 +12,7 @@ the same settings, the same menus, the same mouse, the same tmux integration, th
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20%7C%20Linux-0078D4?style=flat-square)
 ![Language](https://img.shields.io/badge/Rust-2024%20edition-B7410E?style=flat-square)
 ![Renderer](https://img.shields.io/badge/renderer-Metal%20%7C%20wgpu-5b8cff?style=flat-square)
-![Status](https://img.shields.io/badge/release-1.1.12-7a5cff?style=flat-square)
+![Status](https://img.shields.io/badge/release-1.1.13-7a5cff?style=flat-square)
 
 [Why Termurion](#why-termurion) ·
 [Features](#features) ·
@@ -32,7 +32,7 @@ the same settings, the same menus, the same mouse, the same tmux integration, th
 
 ## Why Termurion
 
-Termurion 1.1.12 is the current stable release. It runs on Windows 10 and 11, on macOS (Apple
+Termurion 1.1.13 is the current stable release. It runs on Windows 10 and 11, on macOS (Apple
 Silicon), and on Linux (x86_64), from one code base.
 
 If you live in iTerm2 on a Mac, every Windows terminal feels like a step down. Some have tabs and
@@ -143,7 +143,7 @@ rows until they read `have`. Where iTerm2 has a quirk, Termurion keeps it and wr
 
 ## Performance and accuracy
 
-Every release from 1.1.0 to 1.1.12 spent its days on speed, memory and drawing each pixel right.
+Every release from 1.1.0 to 1.1.13 spent its days on speed, memory and drawing each pixel right.
 The numbers are in [`docs/PERFORMANCE.md`](docs/PERFORMANCE.md), with tables against other
 terminals on the same machine.
 
@@ -158,6 +158,10 @@ terminals on the same machine.
 - **Floods without the memory.** A `cat` of a big file grew Termurion to 970 MB in 1.1.10. Since
   1.1.11, flow control keeps it under 200 MB, and it keeps drawing about 60 frames a second
   while it reads.
+- **Floods at Ghostty's speed.** 1.1.13 reads a `cat` of a big file at 123 MB/s on macOS, where
+  1.1.12 read 87 and Ghostty reads 122, and uses 1.56 points of CPU for each MB/s against Ghostty's
+  2.03. On Linux the same flood went from 61 to 76 MB/s. Windows already matched Windows Terminal
+  (222 against 214 MB/s, at 0.99 against 1.24 CPU per MB/s).
 - **Exact rendering.** Text is the same size as in iTerm2 on macOS and as in Windows Terminal and
   Ptyxis on Windows and Linux (1.1.3, 1.1.5). A frame rebuilt from kept rows equals a full one
   exactly, and the Metal renderer was held to the old renderer's output byte for byte on every
@@ -244,23 +248,23 @@ flowchart LR
 
 ## Download
 
-Termurion 1.1.12 is the current stable release. Get it from
-[Releases](https://github.com/datbird/termurion/releases) (the 1.1.12 release is marked Latest). There is one file for each system. [Installing](docs/help/installing.md) has the steps in full. Report bugs in [Issues](https://github.com/datbird/termurion/issues).
+Termurion 1.1.13 is the current stable release. Get it from
+[Releases](https://github.com/datbird/termurion/releases) (the 1.1.13 release is marked Latest). There is one file for each system. [Installing](docs/help/installing.md) has the steps in full. Report bugs in [Issues](https://github.com/datbird/termurion/issues).
 
 **Windows 10 or 11 (x64)**
 
-- `Termurion-1.1.12-win64-installer.exe` installs for your user (no admin prompt), adds Start Menu entries, and upgrades earlier betas in place.
-- `Termurion-1.1.12-win64-portable.zip` is the portable build. Unzip it anywhere and run `termurion.exe`. Keep all the files together.
+- `Termurion-1.1.13-win64-installer.exe` installs for your user (no admin prompt), adds Start Menu entries, and upgrades earlier betas in place.
+- `Termurion-1.1.13-win64-portable.zip` is the portable build. Unzip it anywhere and run `termurion.exe`. Keep all the files together.
 - The files are not code-signed yet. If SmartScreen says they are unrecognized, choose More info, then Run anyway.
 
 **macOS (Apple Silicon)**
 
-- `Termurion-1.1.12-macos-arm64.zip` holds `Termurion.app`. Unzip it and move the app to Applications.
+- `Termurion-1.1.13-macos-arm64.zip` holds `Termurion.app`. Unzip it and move the app to Applications.
 - The app is ad hoc signed and not notarized, so the first open is blocked. Open System Settings > Privacy & Security, choose Open Anyway, then open the app again.
 
 **Linux (x86_64)**
 
-- `Termurion-1.1.12-x86_64.AppImage`. Run `chmod +x` on it, then run it. The first run adds Termurion to the app launcher with its icon.
+- `Termurion-1.1.13-x86_64.AppImage`. Run `chmod +x` on it, then run it. The first run adds Termurion to the app launcher with its icon.
 - AppImageUpdate and AppImage managers can update it in place from the latest GitHub release.
 - It needs FUSE (`fusermount3`), which most desktops have. Where FUSE is missing, start it with `--appimage-extract-and-run`.
 - Tested on Ubuntu 26.04 with GNOME on Wayland. X11 also works. System-wide hotkeys work on X11 only.
