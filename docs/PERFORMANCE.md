@@ -209,19 +209,39 @@ spinner characters came out as garbage that wrapped and scrolled instead of redr
 place, and every terminal drew far more than the real workload. The bench now sets UTF-8 first
 and screenshots show the thinking line and input box redrawn in place. Those rows, and the
 1.1.11 and Lightning comparisons built on them, are removed; no run with the fixed workload
-exists for them. What the fixed workload gives, median of 3 interleaved rounds (and 8 rounds
-for the 1.1.13 comparison):
+exists for them. What the fixed workload gives, median of 3 interleaved rounds:
 
 | Terminal | CPU % |
 |---|---|
-| Termurion 1.1.12 | 4.7 (this run), 2.8 (1.1.13 run), 2.7 (all 8 rounds) |
-| Termurion 1.1.13 | 3.25 (all 8 rounds) |
-| Windows Terminal | 1.8 (this run), 0.8 (1.1.13 run) |
+| Termurion 1.1.12 | 4.7 |
+| Windows Terminal | 1.8 |
 
-Windows Terminal costs the system compositor (dwm) more than Termurion does (on stream20 about 5
-points against 3), so part of the gap is work that moved elsewhere. 1.1.13 is about half a
-point of a core above 1.1.12 here (higher in 6 of 8 pairs, ranges overlapping, with other
-processes using 80 to 250% of a core); this is a known small miss and is being looked at.
+The 1.1.13 comparison needs a different clock. The bench's CPU column comes from Windows'
+per-process CPU time, which is charged in whole clock ticks of 15.6 ms. A claude run is about 0.8
+seconds of CPU in 20, so each run has only about 50 ticks, and the column swings by 1.5 points
+either way from run to run (one 1.1.12 run read 2.6 where the cycle count said 4.1). The bench
+now also counts CPU cycles (the `CPU % by cycles` column, from `QueryProcessCycleTime`), which
+has no such rounding. Median of 8 interleaved rounds, 20 seconds each, on the same build of
+each:
+
+| Termurion | CPU % by cycles | CPU % by ticks (the old column) |
+|---|---|---|
+| 1.1.12 | 4.06 | 4.35 |
+| 1.1.13, Parse While Drawing on | 4.16 | 4.75 |
+| 1.1.13, Parse While Drawing off | 4.08 | 4.10 |
+| 1.1.13, without the 1 MiB ConPTY pipe | 4.19 | 4.25 |
+
+By cycles 1.1.13 costs the same as 1.1.12 on the claude workload, within the noise (4.16
+against 4.06), and neither the parse thread nor the larger pipe changes it. The tick column
+made 1.1.13 look about half a point worse in an earlier run; that was the clock, not the code.
+
+About 1.9% of a core of each figure is the job watcher, which looks at the process list twice
+a second while a Termurion window has focus and its shell has a job. It costs the same in
+1.1.12 and 1.1.13 and is the same whether Parse While Drawing is on or off. Without it, claude
+costs about 2.2% of a core in both. Windows Terminal's 1.8% comes from the tick column, so it
+is not a like-for-like comparison with the cycle figures; Windows Terminal also costs the
+system compositor (dwm) more than Termurion does (on stream20 about 5 points against 3), so
+part of the gap is work that moved elsewhere.
 
 An earlier bisect of a 1.1.12 slowdown (a text buffer freed and grown again on every frame once
 a frame passed 8 MiB) used the broken workload for its absolute numbers, which are dropped.
