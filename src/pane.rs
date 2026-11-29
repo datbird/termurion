@@ -1037,17 +1037,45 @@ impl Pane {
     pub fn hand_back_direct_read(&mut self) -> bool {
         // A lent read must come back first, or its last reads would race these.
         debug_assert!(self.state().source.is_none(), "the parse thread still reads this pane");
+        let Some(p) = self.direct_session() else { return false };
+        p.stop_direct();
+        self.finish_hand_back();
+        true
+    }
+
+    /// Its hosted session while Termurion reads the pty itself.
+    fn direct_session(&self) -> Option<&crate::host_client::HostedPty> {
         match &self.pty {
-            Some(Io::Hosted(p)) if p.is_direct() => p.stop_direct(),
-            _ => return false,
+            Some(Io::Hosted(p)) if p.is_direct() => Some(p),
+            _ => None,
         }
+    }
+
+    /// After `stop_direct`: parses what was read, then gives the pty back to the host.
+    fn finish_hand_back(&mut self) {
         // Nothing more arrives once stopped (the relayed queue and the leftovers are all there
         // is, at most a budget past the handover), so this parses all of it, however slow.
         while self.pump_until(Instant::now() + Duration::from_secs(1)).more {}
         if let Some(Io::Hosted(p)) = &self.pty {
             p.released();
         }
-        true
+    }
+
+    /// Quit: `hand_back_direct_read` for every pane, the stops together (each may wait up to a
+    /// second for its reader and its typing), then each parses what it read. How many were
+    /// read here.
+    pub fn hand_back_direct_reads<'a>(panes: impl IntoIterator<Item = &'a mut Pane>) -> usize {
+        let mut direct: Vec<&mut Pane> = panes.into_iter().filter(|p| p.direct_session().is_some()).collect();
+        debug_assert!(direct.iter().all(|p| p.state().source.is_none()), "the parse thread still reads a pane");
+        std::thread::scope(|s| {
+            for h in direct.iter().filter_map(|p| p.direct_session()) {
+                s.spawn(move || h.stop_direct());
+            }
+        });
+        for p in direct.iter_mut() {
+            p.finish_hand_back();
+        }
+        direct.len()
     }
 
     /// Quit with jobs kept: the shell stays in the host when the pane goes.
@@ -3135,6 +3163,36 @@ mod tests {
     }
 
     use super::*;
+
+    /// Quit with several panes that read their pty: they stop together, so the quit waits for
+    /// the slowest, not the sum (each stop may wait a second for its reader and its typing).
+    #[cfg(unix)]
+    #[test]
+    fn quit_hands_direct_panes_back_together() {
+        use crate::host_client::tests::{reconnect, wait_direct};
+        let (name, _host) = crate::host::tests::start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        c.set_direct(true);
+        let mut panes = Vec::new();
+        for id in 1..=3 {
+            // The shell reads nothing: typing stays queued, and each stop waits it out.
+            let h = c.launch("/bin/sh -c 'stty raw -echo; echo ready; exec sleep 30'", None, &[], 80, 24, Arc::new(|| {})).unwrap();
+            crate::test_tmp::track(h.pid());
+            wait_direct(&h);
+            let mut p = Pane::io_for_test(id, Io::Hosted(h), 80, 24);
+            p.input(&vec![b'k'; 256 << 10]);
+            panes.push(p);
+        }
+        let started = Instant::now();
+        let n = Pane::hand_back_direct_reads(panes.iter_mut());
+        let took = started.elapsed();
+        assert_eq!(n, 3);
+        for p in &panes {
+            assert!(p.direct_session().is_none(), "every pty went back to the host");
+        }
+        assert!(took < Duration::from_millis(2500), "three stops took {took:?}: one after another");
+        c.kill_all();
+    }
 
     use std::sync::Arc;
     use std::time::{Duration, Instant};

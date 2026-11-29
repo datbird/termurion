@@ -67,8 +67,10 @@ impl App {
         if let Some(h) = &self.host {
             h.end_handovers();
         }
-        for p in self.panes.values_mut() {
-            p.hand_back_direct_read();
+        let started = Instant::now();
+        let n = Pane::hand_back_direct_reads(self.panes.values_mut());
+        if n > 0 {
+            crate::rlog!("quit: {} direct reads handed back in {} ms", n, started.elapsed().as_millis());
         }
     }
 

@@ -260,7 +260,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("app/page_saver_app.rs", 1),
     ("app/parse_thread.rs", 1),
     ("app/requests_ui.rs", 1),
-    ("app/restore_ui.rs", 2),
+    ("app/restore_ui.rs", 3),
     ("app/selection_ui.rs", 1),
     ("app/session_end_ui.rs", 1),
     ("app/tmux_ui.rs", 3),
