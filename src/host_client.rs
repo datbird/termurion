@@ -959,6 +959,16 @@ impl Drop for HostedPty {
     fn drop(&mut self) {
         let source = std::mem::take(&mut self.slot.lock().unwrap().source);
         let handed = !matches!(source, Source::Relay | Source::Asked(_));
+        // Typing held for a handover still in flight: a kept shell gets it through the host (the
+        // late Handover finds no session here and is let go); a killed one needs none.
+        let source = match source {
+            Source::Asked(held) if self.detached && !held.is_empty() => {
+                crate::rlog!("session {}: kept in the host with a handover in flight; its typing goes through the host", self.id);
+                self.inner.send_held(self.id, held);
+                Source::Relay
+            }
+            other => other,
+        };
         // Closes the app's copy of the pty first.
         drop(source);
         self.inner.sessions.lock().unwrap().remove(&self.id);
@@ -1705,6 +1715,25 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(p.exit_code(), Some(3));
+    }
+
+    /// Keys typed while `Direct` was in flight, in a pane detached (its shell kept in the host)
+    /// before the answer came: they go through the host, not nowhere.
+    #[cfg(unix)]
+    #[test]
+    fn typing_held_for_a_handover_survives_a_detach() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        let mut p = c.launch_reaped("cat", None, &[], 80, 24, quiet()).unwrap();
+        let (id, pid) = (p.id(), p.pid());
+        p.slot.lock().unwrap().source = Source::Asked(vec![b"held one\n".to_vec(), b"held two\n".to_vec()]);
+        p.detach();
+        drop(p);
+        c.close();
+        let c = reconnect(&name);
+        let (q, _, _) = c.attach(id, pid, 0, quiet()).unwrap();
+        read_until(&q, "held two");
+        c.kill_all();
     }
 
     /// A background writer that outlives the shell keeps a direct read busy for good: the end
