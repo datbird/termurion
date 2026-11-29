@@ -6,16 +6,13 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
 
 ## Open
 
-38. **On Linux a leftover session host makes the next launch exit silently.** Seen 2026-11-27 on
-    the bench machine: a `termurion-host` from an earlier session kept running after its window
-    closed, and the next `termurion` launch exited with no window and no message. It should open
-    a new window through that host, or replace the stale host and start fresh.
-
 ## In progress
 
 (none)
 
 ## Done
+
+38. **On Linux a leftover session host makes the next launch exit silently.** Seen 2026-11-27 on the bench machine: a `termurion-host` from an earlier session kept running after its window closed, and the next `termurion` launch exited with no window and no message. It should open a new window through that host, or replace the stale host and start fresh. Done in 1.1.14: two ways a launch could end with nothing on screen are closed. A host that listens but never answers hello (stuck, or left over) made the launch retry every older protocol for 10 s each and then run without it; now the launch reads it as unresponsive, stops that host process (it runs as this user: SIGTERM, then SIGKILL after 3 s) and starts a new one, and a host that cannot be stopped is a banner as before (`host_client::connect_or_replace`, test `a_stale_host_that_never_answers_is_replaced`; Windows keeps the old banner). And a start that a running Termurion left unanswered used to end with a line in host.log only; it now says so in a message box (`AfterHand::Refuse` in `app::run`). The exact bench failure could not be reproduced on the build machine: a host left by a killed or closed Termurion, with or without a live shell, gave a window every time.
 
 39. **A flood of output read slower than in Ghostty.** Seen 2026-11-27 on macOS with 1.1.12: 84 MB/s at 3.1 points of CPU per MB/s against Ghostty's 115 to 127 at 2.0 to 2.2, and 61 MB/s on Linux. Done in 1.1.13: a new line of a row resets in bulk instead of cell by cell; plain ASCII is parsed in runs and an OSC string is skipped without building it; on macOS and Linux the app reads the pty itself instead of through termurion-host (Settings > Advanced > Session, on by default there; Windows keeps the relay, where the console sets the speed, and the switch is hidden); output parses on its own thread that keeps running while a frame is drawn, and a frame copies the visible rows under the hold and builds after releasing it, so the thread waits about 0.6 ms a frame instead of 2.4; the reader spins 50 us before it sleeps and hands out chunks from a pool; frame buffers and the shaped-word cache key are reused (allocations per flood frame 14,457 to 2,123, and the cache's byte bound holds again); the Windows ConPTY output pipe is 1 MiB; x86-64 prefetches the recycled row. The Windows bench also counts CPU cycles now, because its tick-based CPU swung 1.5 points per run. Measured in [`PERFORMANCE.md`](PERFORMANCE.md): macOS direct 122.8 MB/s at 1.56 CPU per MB/s (1.1.12: 87.3 at 2.95; Ghostty: 121.6 at 2.03); Linux direct 75.9 MB/s at 2.86 (1.1.12: 61.1 at 3.44); Windows relay 221.9 MB/s at 0.987 (1.1.12: 217.2 at 1.060; Windows Terminal: 213.7 at 1.243). Claude Code streaming on Windows costs the same as in 1.1.12 by CPU cycles (4.16% against 4.06%).
 

@@ -2382,7 +2382,10 @@ pub fn run() {
         crate::url_launch::UrlArg::Url(url) => match crate::url_launch::hand_to_running(&crate::launch::Request::Url { url: url.clone() }) {
             crate::url_launch::AfterHand::Exit => return,
             crate::url_launch::AfterHand::Start => pending_urls_at_start.push(url),
-            crate::url_launch::AfterHand::Refuse(why) => return crate::host_base::log(&format!("url: refused: {why}")),
+            crate::url_launch::AfterHand::Refuse(why) => {
+                crate::host_base::log(&format!("url: refused: {why}"));
+                return message_box(&format!("Termurion did not open the link: {why}"));
+            }
         },
     }
     // Started again after Import All Settings and Data: the old Termurion ends first (`IE:898-911`).
@@ -2423,7 +2426,10 @@ pub fn run() {
                 match crate::url_launch::hand_to_running(&request) {
                     crate::url_launch::AfterHand::Exit => return,
                     crate::url_launch::AfterHand::Start => {}
-                    crate::url_launch::AfterHand::Refuse(why) => return crate::host_base::log(&format!("launch: refused: {why}")),
+                    crate::url_launch::AfterHand::Refuse(why) => {
+                        crate::host_base::log(&format!("launch: refused: {why}"));
+                        return message_box(&format!("Termurion did not start: {why}"));
+                    }
                 }
             }
             // A bare start is the startup plan's own window: it has nothing more to do.

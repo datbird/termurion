@@ -935,9 +935,14 @@ pub(crate) mod tests {
     /// A host on its own pipe, in a thread.
     pub(crate) fn start_host(grace: Duration) -> (String, std::thread::JoinHandle<Result<(), String>>) {
         let name = crate::platform::ipc::test_name("host");
-        let n2 = name.clone();
-        let t = std::thread::spawn(move || run(&n2, api(), Options { grace, reopen: None }));
+        let t = start_host_on(&name, grace);
         (name, t)
+    }
+
+    /// A host on the given pipe, in a thread.
+    pub(crate) fn start_host_on(name: &str, grace: Duration) -> std::thread::JoinHandle<Result<(), String>> {
+        let n2 = name.to_string();
+        std::thread::spawn(move || run(&n2, api(), Options { grace, reopen: None }))
     }
 
     pub(crate) struct Conn {

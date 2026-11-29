@@ -28,12 +28,14 @@ pub enum HostError {
     /// Another Termurion is attached: this one is a second copy.
     Busy(String),
     Failed(String),
+    /// A host listens but never answers (stuck, or left over): with its process id when known.
+    Unresponsive(String, Option<u32>),
 }
 
 impl std::fmt::Display for HostError {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self {
-            HostError::Busy(s) | HostError::Failed(s) => f.write_str(s),
+            HostError::Busy(s) | HostError::Failed(s) | HostError::Unresponsive(s, _) => f.write_str(s),
         }
     }
 }
@@ -445,9 +447,14 @@ impl Client {
     /// Connects to the host at `pipe` and says hello. None when no host listens there. The
     /// host must run as this user.
     pub fn connect(pipe: &str, wait: Duration) -> Result<Option<(Client, Welcome)>, HostError> {
+        Client::connect_replying(pipe, wait, wait.max(REPLY_WAIT))
+    }
+
+    /// `connect`, waiting `reply` for the host's answer to hello.
+    fn connect_replying(pipe: &str, wait: Duration, reply: Duration) -> Result<Option<(Client, Welcome)>, HostError> {
         let mut version = VERSION;
         loop {
-            match Client::connect_as(pipe, wait, version) {
+            match Client::connect_as(pipe, wait, reply, version) {
                 // A host from an older Termurion refuses this version (and says so, not busy): try
                 // the next lower one on a new connection, so a version 2 host keeps password
                 // prompts and signals. Only a version 3 host gives new sessions their environment;
@@ -458,9 +465,11 @@ impl Client {
         }
     }
 
-    fn connect_as(pipe: &str, wait: Duration, version: u32) -> Result<Option<(Client, Welcome)>, HostError> {
-        let Some(p) = crate::platform::ipc::connect(pipe, wait)? else { return Ok(None) };
+    fn connect_as(pipe: &str, wait: Duration, reply: Duration, version: u32) -> Result<Option<(Client, Welcome)>, HostError> {
+        let found = crate::platform::ipc::connect(pipe, wait).map_err(|e| if e.ends_with(" is busy") { HostError::Unresponsive(e, None) } else { HostError::Failed(e) })?;
+        let Some(p) = found else { return Ok(None) };
         p.server_is_this_user()?;
+        let host_pid = p.server_pid().ok();
         let pipe = Arc::new(p);
         let (out, frames) = mpsc::channel::<Vec<u8>>();
         let queued = Arc::new(AtomicUsize::new(0));
@@ -494,7 +503,7 @@ impl Client {
         std::thread::spawn(move || read_loop(reader, tx));
         let client = Client { inner };
         client.inner.send(&Msg::Hello { version })?;
-        match rx.recv_timeout(wait.max(REPLY_WAIT)) {
+        match rx.recv_timeout(reply) {
             Ok(Ok(w)) => {
                 crate::rlog!("session host connected, protocol {}", version);
                 if version < FLOW_VERSION {
@@ -508,7 +517,7 @@ impl Client {
             }
             Err(_) => {
                 client.close();
-                Err(HostError::Failed("the session host did not answer".into()))
+                Err(HostError::Unresponsive("the session host did not answer".into(), host_pid))
             }
         }
     }
@@ -1013,16 +1022,29 @@ pub fn start_host_process(exe_dir: &Path) -> Result<(), String> {
     crate::platform::proc::start_detached(&exe_dir.join(host_exe()))
 }
 
-/// Connects to this user's host, starting it when none runs, waiting up to `wait`.
+/// Connects to this user's host, starting it when none runs, waiting up to `wait`. A host that
+/// listens but never answers (stuck, or left over from an earlier session) is stopped and
+/// replaced, so a launch always ends with a live host or an error, never a silent wait.
 pub fn connect_or_start(exe_dir: &Path, wait: Duration) -> Result<(Client, Welcome), HostError> {
     let pipe = crate::platform::ipc::host_pipe_name()?;
-    if let Some(c) = Client::connect(&pipe, Duration::from_secs(1))? {
-        return Ok(c);
+    connect_or_replace(&pipe, wait, REPLY_WAIT, &|| start_host_process(exe_dir), &stop_host)
+}
+
+/// `connect_or_start` with the start, the stop and the answer wait given (tests).
+fn connect_or_replace(pipe: &str, wait: Duration, reply: Duration, start: &dyn Fn() -> Result<(), String>, stop: &dyn Fn(u32) -> Result<(), String>) -> Result<(Client, Welcome), HostError> {
+    match Client::connect_replying(pipe, Duration::from_secs(1), reply) {
+        Ok(Some(c)) => return Ok(c),
+        Ok(None) => {}
+        Err(HostError::Unresponsive(why, Some(pid))) => {
+            crate::rlog!("session host does not answer; stopping process {} and starting a new one", pid);
+            stop(pid).map_err(|e| HostError::Failed(format!("{why}, and it could not be replaced: {e}")))?;
+        }
+        Err(e) => return Err(e),
     }
-    start_host_process(exe_dir)?;
+    start()?;
     let end = std::time::Instant::now() + wait;
     loop {
-        if let Some(c) = Client::connect(&pipe, Duration::from_secs(1))? {
+        if let Some(c) = Client::connect_replying(pipe, Duration::from_secs(1), reply)? {
             return Ok(c);
         }
         if std::time::Instant::now() >= end {
@@ -1030,6 +1052,42 @@ pub fn connect_or_start(exe_dir: &Path, wait: Duration) -> Result<(Client, Welco
         }
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Ends a host process that does not answer (it runs as this user: the connect checked), asking
+/// first and insisting after 3 s. Its shells end with it.
+#[cfg(unix)]
+fn stop_host(pid: u32) -> Result<(), String> {
+    let pid = libc::pid_t::try_from(pid).map_err(|_| "no such process".to_string())?;
+    if pid <= 1 || pid as u32 == std::process::id() {
+        return Err("not a host process".into());
+    }
+    let gone = |wait: Duration| {
+        let end = std::time::Instant::now() + wait;
+        // SAFETY: signal 0 only asks whether the process exists.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            if std::time::Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        true
+    };
+    for (sig, wait) in [(libc::SIGTERM, 3), (libc::SIGKILL, 2)] {
+        // SAFETY: a plain signal to a process of this user.
+        if unsafe { libc::kill(pid, sig) } != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        if gone(Duration::from_secs(wait)) {
+            return Ok(());
+        }
+    }
+    Err("it would not end".into())
+}
+
+#[cfg(not(unix))]
+fn stop_host(_pid: u32) -> Result<(), String> {
+    Err("not supported on this system".into())
 }
 
 #[cfg(test)]
@@ -1340,7 +1398,7 @@ pub(crate) mod tests {
         let (name, _host) = start_host(Duration::from_secs(1));
         let end = Instant::now() + Duration::from_secs(5);
         let (c, w) = loop {
-            if let Some(c) = Client::connect_as(&name, Duration::from_secs(5), 5).unwrap() {
+            if let Some(c) = Client::connect_as(&name, Duration::from_secs(5), Duration::from_secs(10), 5).unwrap() {
                 break c;
             }
             assert!(Instant::now() < end, "no host");
@@ -1376,6 +1434,32 @@ pub(crate) mod tests {
         p.write(b"x").unwrap();
         p.resize(100, 30).unwrap();
         assert_eq!(p.exit_code(), None);
+    }
+
+    /// A host left over from an earlier session that listens but never answers: the launch stops
+    /// it and starts a new one, instead of waiting on it or ending with no window.
+    #[cfg(unix)]
+    #[test]
+    fn a_stale_host_that_never_answers_is_replaced() {
+        let name = crate::platform::ipc::test_name("stale");
+        let stale = std::cell::RefCell::new(Some(crate::platform::ipc::Listener::bind(&name).unwrap()));
+        let stopped = std::cell::Cell::new(None);
+        let (stop_name, started) = (name.clone(), std::cell::Cell::new(false));
+        let stop = |pid: u32| {
+            stopped.set(Some(pid));
+            drop(stale.borrow_mut().take());
+            Ok(())
+        };
+        let start = || {
+            started.set(true);
+            let _ = crate::host::tests::start_host_on(&stop_name, Duration::from_secs(1));
+            Ok(())
+        };
+        let (client, welcome) = connect_or_replace(&name, Duration::from_secs(10), Duration::from_millis(500), &start, &stop).expect("a live host after the replacement");
+        assert_eq!(stopped.get(), Some(std::process::id()), "the silent host was the one stopped");
+        assert!(started.get());
+        assert_ne!(welcome.host_pid, 0);
+        client.close();
     }
 
     #[test]
