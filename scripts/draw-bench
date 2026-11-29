@@ -33,7 +33,9 @@
 # Every terminal setting it touches is saved first, in ~/termbench-backup in the VM itself, with an
 # IN-PROGRESS marker (when the bench started), and put back on every way out (exit, error, Ctrl-C,
 # TERM, HUP). If this script is killed hard (kill -9), the marker stays in the VM and the next start
-# restores that backup first.
+# restores that backup first (after stopping what it left). A copy of the last clean config stays in
+# ~/termbench-lastclean in the VM: a config found in bench state is never backed up, and is repaired from
+# that copy (none: it refuses to run).
 # Only terminals this bench started are ever stopped, by pid: each one (pid and start time) is
 # written to ~/termbench-backup-started.pids in the VM, and the next start stops only those still
 # running with the same start time. It refuses to start while another terminal it would measure is
@@ -371,6 +373,44 @@ profile-997 /(execname == "termurion-host" || execname == "ghostty" || execname 
 profile-997 /(execname == "termurion-host" || execname == "ghostty" || execname == "termurion") && arg0 == 0/ { @uf[execname, tid, ufunc(arg1)] = count(); }
 EOF
 
+# Bench state and the last clean copy, in the VM. A config whose Default profile runs the bench shell (or
+# whose settings carry the bench's annoyance key, or whose Ghostty config runs it) is never backed up; one
+# found at start is repaired from ~/termbench-lastclean, which only a clean config replaces.
+cat > "$stage/clean.sh" <<'EOF'
+#!/bin/sh
+# clean.sh isbench | keep | repair
+T="$HOME/Library/Application Support/Termurion"
+G="$HOME/.config/ghostty/config"
+L="$HOME/termbench-lastclean"
+isbench() {
+    grep -q 'termbench/shell\.sh' "${1:-$T}/profiles.toml" 2>/dev/null && return 0
+    grep -q '^NoSyncNextAnnoyanceTime = 9999999999' "${1:-$T}/settings.toml" 2>/dev/null && return 0
+    [ -z "$1" ] && grep -q 'termbench/shell\.sh' "$G" 2>/dev/null && return 0
+    return 1
+}
+case "$1" in
+    isbench) isbench ;;
+    # Copy the live config (clean, the caller checked) to the last clean folder.
+    keep)
+        isbench && exit 1
+        rm -rf "$L.new"; mkdir -p "$L.new" || exit 1
+        for n in profiles.toml settings.toml state; do
+            if [ -e "$T/$n" ]; then cp -p "$T/$n" "$L.new/$n" || exit 1; else : > "$L.new/$n"; : > "$L.new/$n.absent"; fi
+        done
+        if [ -e "$G" ]; then cp -p "$G" "$L.new/ghostty-config" || exit 1; else : > "$L.new/ghostty-config"; : > "$L.new/ghostty-config.absent"; fi
+        : > "$L.new/OK"; rm -rf "$L"; mv "$L.new" "$L" ;;
+    repair)
+        [ -e "$L/OK" ] || exit 1
+        isbench "$L" && exit 1
+        for n in profiles.toml settings.toml state; do
+            if [ -e "$L/$n.absent" ]; then rm -f "$T/$n"; else mkdir -p "$T" && cp -p "$L/$n" "$T/$n" || exit 1; fi
+        done
+        if [ -e "$L/ghostty-config.absent" ]; then rm -f "$G"; else mkdir -p "$(dirname "$G")" && cp -p "$L/ghostty-config" "$G" || exit 1; fi
+        isbench && exit 1
+        exit 0 ;;
+esac
+EOF
+
 # --- terminal settings, saved and put back -------------------------------------------------
 
 TSUP='Library/Application Support/Termurion'
@@ -405,6 +445,8 @@ EOF
 cat > "$stage/backup.sh" <<'EOF'
 #!/bin/sh
 D="$HOME/termbench-backup"
+# Never back up a config in bench state: the existing backup and the last clean copy stay as they are.
+if sh "$HOME/termbench/clean.sh" isbench; then echo "draw-bench: the Termurion config is in bench state; not backing it up" >&2; exit 1; fi
 rm -rf "$D"; mkdir -p "$D/files"
 : > "$D/manifest.tsv"; : > "$D/defaults.tsv"
 save_file() { # NAME TARGET: copy the file, or note that there was none
@@ -423,6 +465,7 @@ for k in "Default Bookmark Guid" PromptOnQuit SUEnableAutomaticChecks; do
         printf '%s\t%s\t%s\n' "$k" "$t" "$v" >> "$D/defaults.tsv"
     else printf '%s\tABSENT\n' "$k" >> "$D/defaults.tsv"; fi
 done
+sh "$HOME/termbench/clean.sh" keep || exit 1
 cat > "$D/restore.sh" <<'EOT'
 EOF
 # backup.sh carries restore.sh inside it, so the VM keeps its own copy next to the backup.
@@ -445,6 +488,7 @@ if [ -n "$lp" ] && [ -n "$ls" ] && [ "$(ps -o lstart= -p "$lp" 2> /dev/null | tr
 fi
 vm 'mkdir -p ~/termbench'
 vm 'cat > ~/termbench/own.sh' < "$stage/own.sh"
+vm 'cat > ~/termbench/clean.sh' < "$stage/clean.sh"
 # What an earlier, killed bench left running (by pid and start time only).
 vm 'sh ~/termbench/own.sh stop'
 
@@ -467,9 +511,16 @@ done
 echo "runs: $runs measured runs"
 # An earlier run that died left its marker: put its saved settings back before anything else.
 if vm "test -e $BK/IN-PROGRESS"; then
-    echo "draw-bench: an earlier bench died ($(vm "cat $BK/IN-PROGRESS")); restoring its saved settings first" >&2
+    echo "draw-bench: an earlier bench died ($(vm "cat $BK/IN-PROGRESS")); stopping what it left and restoring its saved settings first" >&2
+    vm 'sh ~/termbench/own.sh stop'
     if vm "sh $BK/restore.sh"; then echo "draw-bench: earlier settings restored" >&2
     else echo "draw-bench: could not restore the earlier backup in $BK on $host; fix that first" >&2; exit 2; fi
+fi
+# A config still in bench state, with no bench running (checked above), is repaired from the last clean copy.
+if vm 'sh ~/termbench/clean.sh isbench'; then
+    echo "draw-bench: the Termurion config on $host is in bench state and no bench runs; repairing it from the last clean copy" >&2
+    if vm 'sh ~/termbench/clean.sh repair'; then echo "draw-bench: config repaired" >&2
+    else echo "draw-bench: no clean copy to repair from (~/termbench-lastclean on $host); refusing to run. Fix the config by hand." >&2; exit 2; fi
 fi
 if [ "$dry" = 1 ]; then echo "dry run: nothing was started or changed (apart from putting back what a killed bench left)"; exit 0; fi
 # Another terminal of these kinds is not ours: refuse, or with --kill-existing stop exactly the pids listed.

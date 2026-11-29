@@ -46,7 +46,10 @@
 # saved first, in %LOCALAPPDATA%\draw-bench-backup with an IN-PROGRESS marker (when the bench
 # started), and put back on every way out the language allows (exit, error, Ctrl-C). If the process
 # is killed outright (a scheduled task stopped, Stop-Process, a crash) the marker stays and the next
-# start restores that backup first. Work files live in %LOCALAPPDATA%\draw-bench.
+# start restores that backup first. A copy of the last clean config stays in
+# %LOCALAPPDATA%\draw-bench-backup-lastclean (only a clean config replaces it): a config found in bench
+# state is never backed up, and is repaired from that copy (no copy: it refuses to run).
+# Work files live in %LOCALAPPDATA%\draw-bench.
 #
 # One session can also compare builds, settings and the ceiling (interleave them in one command):
 #   termurion-base    the build from -Baseline PATH (an exe or its folder) / $env:DRAW_BENCH_BASELINE,
@@ -219,8 +222,9 @@ Write-Output "each run waits for a quiet machine (no build), measures ${Secs}s, 
 # What the bench changes is copied to $backup first and $backup\IN-PROGRESS says a bench is
 # running. Restore-Backup puts it all back and removes the marker only when every file went back.
 
-$tcfg = Join-Path $env:APPDATA 'Termurion'
-$backup = Join-Path $env:LOCALAPPDATA 'draw-bench-backup'
+$tcfg = if ($env:DRAW_BENCH_CFG) { $env:DRAW_BENCH_CFG } else { Join-Path $env:APPDATA 'Termurion' }
+$backup = if ($env:DRAW_BENCH_BACKUP) { $env:DRAW_BENCH_BACKUP } else { Join-Path $env:LOCALAPPDATA 'draw-bench-backup' }
+$lastClean = "$backup-lastclean"
 $saved = Join-Path $backup 'files'
 $marker = Join-Path $backup 'IN-PROGRESS'
 $files = 'profiles.toml', 'settings.toml', 'state'
@@ -238,6 +242,36 @@ function Restore-Backup {
     return $ok
 }
 
+# Bench state: the Default profile runs the bench shell. Such a config is never backed up, and one
+# found at start is repaired from the last clean copy (kept beside the backup, only a clean config
+# replaces it).
+function Test-BenchState([string]$dir = $tcfg) {
+    $p = Join-Path $dir 'profiles.toml'
+    return [bool]((Test-Path -LiteralPath $p) -and (Select-String -LiteralPath $p -Pattern 'draw-bench\\+shell\.ps1' -Quiet))
+}
+function Repair-FromClean {
+    if (-not (Test-Path -LiteralPath (Join-Path $lastClean 'OK')) -or (Test-BenchState $lastClean)) { return $false }
+    foreach ($f in $files) {
+        $s = Join-Path $lastClean $f; $t = Join-Path $tcfg $f
+        try {
+            if (Test-Path -LiteralPath "$s.absent") { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }
+            else { New-Item -ItemType Directory -Force -Path $tcfg | Out-Null; Copy-Item -LiteralPath $s $t -Force -ErrorAction Stop }
+        } catch { return $false }
+    }
+    return (-not (Test-BenchState))
+}
+function Keep-Clean {
+    $new = "$lastClean.new"
+    if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Recurse -Force }
+    New-Item -ItemType Directory -Force -Path $new | Out-Null
+    foreach ($f in $files) {
+        Copy-Item -LiteralPath (Join-Path $saved $f) (Join-Path $new $f) -Force -ErrorAction Stop
+        if (Test-Path -LiteralPath (Join-Path $saved "$f.absent")) { New-Item -ItemType File -Force -Path (Join-Path $new "$f.absent") | Out-Null }
+    }
+    'ok' | Set-Content -Encoding ASCII (Join-Path $new 'OK')
+    if (Test-Path -LiteralPath $lastClean) { Remove-Item -LiteralPath $lastClean -Recurse -Force }
+    Rename-Item -LiteralPath $new -NewName (Split-Path $lastClean -Leaf)
+}
 
 # --- the processes the bench started ----------------------------------------------------------
 # One line per process: pid and its start time (FileTime). Only these are ever stopped, and only
@@ -308,19 +342,36 @@ function Stop-Tracked {
 
 # One bench at a time: a marker whose pid still runs with the recorded start time is a live bench, and this
 # start (a dry run too) refuses before it restores or stops anything of that run.
+# A process we cannot read the start time of (an elevated bench seen from a plain shell) counts as live.
 if (Test-Path -LiteralPath $marker) {
     $mk = "$((Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue) -join ' ')"
-    if ($mk -match ' pid (\d+) start (\d+)') {
-        $lp = Get-Process -Id ([int]$Matches[1]) -ErrorAction SilentlyContinue
-        if ($lp -and "$(Start-Of $lp)" -eq $Matches[2]) { [Console]::Error.WriteLine("draw-bench-win: a bench is already running (pid $($Matches[1]))"); exit 3 }
+    if ($mk -match ' pid (\d+)') {
+        $mpid = [int]$Matches[1]
+        $rec = if ($mk -match ' start (\d+)') { $Matches[1] } else { '' }
+        $lp = Get-Process -Id $mpid -ErrorAction SilentlyContinue
+        if ($lp -and $mpid -ne $PID) {
+            $st = Start-Of $lp
+            $live = -not ($st -and $rec -and "$st" -ne $rec)
+            if ($live -and -not $rec -and $lp.ProcessName -notmatch '^(powershell|pwsh)$') { $live = $false }
+            if ($live) { [Console]::Error.WriteLine("draw-bench-win: a bench is already running (pid $mpid)"); exit 3 }
+        }
     }
 }
-# An earlier run that was killed left its marker: put its saved settings back before anything else.
-# Its terminals are left alone here; only the settings go back.
+# An earlier run that was killed left its marker: stop what it left running (by pid and start time),
+# then put its saved settings back before anything else.
 if (Test-Path -LiteralPath $marker) {
+    Stop-Tracked
     [Console]::Error.WriteLine("draw-bench-win: an earlier bench died ($((Get-Content -LiteralPath $marker -ErrorAction SilentlyContinue) -join ' ')); restoring its saved settings first")
     if (Restore-Backup) { [Console]::Error.WriteLine('draw-bench-win: earlier settings restored') }
     else { [Console]::Error.WriteLine("draw-bench-win: could not restore the earlier backup in $backup; fix that first"); exit 2 }
+}
+
+# A config still in bench state (a bad restore, a poisoned backup) is repaired from the last clean copy.
+# No bench runs here (checked above), so it cannot be a live bench's.
+if (Test-BenchState) {
+    [Console]::Error.WriteLine('draw-bench-win: the Termurion config is in bench state and no bench runs; repairing it from the last clean copy')
+    if (Repair-FromClean) { [Console]::Error.WriteLine('draw-bench-win: config repaired') }
+    else { [Console]::Error.WriteLine("draw-bench-win: no clean copy to repair from in $lastClean; refusing to run. Fix the config by hand."); exit 2 }
 }
 
 # What an earlier, killed bench left running (by pid and start time only).
@@ -452,6 +503,8 @@ $shellPath = Join-Path $work 'shell.ps1'
 # --- the backup, taken before anything is changed ----------------------------------------------
 
 # The backup, before the first change; the marker goes in last (if it exists the backup is complete).
+# A config in bench state is never backed up; the existing backup and the last clean copy stay as they are.
+if (Test-BenchState) { [Console]::Error.WriteLine('draw-bench-win: the Termurion config is in bench state; not backing it up'); exit 2 }
 if (Test-Path -LiteralPath $backup) { Remove-Item -LiteralPath $backup -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $saved | Out-Null
 foreach ($f in $files) {
@@ -459,6 +512,7 @@ foreach ($f in $files) {
     if (Test-Path -LiteralPath $p) { Copy-Item -LiteralPath $p (Join-Path $saved $f) -ErrorAction Stop }
     else { New-Item -ItemType File -Force -Path (Join-Path $saved $f) | Out-Null; New-Item -ItemType File -Force -Path (Join-Path $saved "$f.absent") | Out-Null }
 }
+Keep-Clean
 "bench started $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss zzz') pid $PID start $(Start-Of (Get-Process -Id $PID))" | Set-Content -Encoding ASCII $marker
 function Quit-Ours {
     # Only what this bench (or the killed one before it) started, by pid and start time.

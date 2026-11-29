@@ -47,7 +47,9 @@
 # first, in a backup folder on this machine ($DRAW_BENCH_BACKUP, default ~/.local/state/draw-bench-backup)
 # with an IN-PROGRESS marker, and put back on every way out (exit, error, Ctrl-C, TERM, HUP). If the
 # run is killed hard (kill -9, power loss) the marker stays, and the next start restores that backup
-# first. Work files live in $DRAW_BENCH_DIR (default ~/.cache/draw-bench).
+# first (after stopping what it left running). A copy of the last clean config stays in $DRAW_BENCH_BACKUP-lastclean:
+# a config found in bench state is never backed up, and is repaired from that copy (none: it refuses to run).
+# Work files live in $DRAW_BENCH_DIR (default ~/.cache/draw-bench).
 #
 # Usage: scripts/draw-bench-linux [--secs N] [--passes N] [--out DIR] [--termurion PATH] [--baseline PATH]
 #                                 [--ceiling PATH] [--dry-run] [--kill-existing] [CONFIG...]
@@ -206,6 +208,33 @@ APPS="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 BK="${DRAW_BENCH_BACKUP:-$HOME/.local/state/draw-bench-backup}"
 saved="$BK/files"
 PIDS="${BK%/}-started.pids"
+LC="${BK%/}-lastclean"
+
+# Bench state: the Default profile runs the bench shell, or the settings carry the bench's annoyance key.
+# Such a config is never backed up, and one found at start is repaired from the last clean copy in $LC
+# (only a clean config replaces it).
+is_bench() { # DIR: 0 when DIR/profiles.toml or DIR/settings.toml is in bench state
+    grep -q '/shell\.sh termurion' "$1/profiles.toml" 2> /dev/null && return 0
+    grep -q '^NoSyncNextAnnoyanceTime = 9999999999' "$1/settings.toml" 2> /dev/null && return 0
+    return 1
+}
+keep_clean() { # copy the backup just taken (clean by the guard) to $LC
+    rm -rf "$LC.new"; mkdir -p "$LC.new" || return 1
+    local n
+    for n in profiles.toml settings.toml state; do
+        cp -p "$saved/$n" "$LC.new/$n" || return 1
+        [ -e "$saved/$n.absent" ] && : > "$LC.new/$n.absent"
+    done
+    : > "$LC.new/OK"; rm -rf "$LC"; mv "$LC.new" "$LC"
+}
+repair_from_clean() {
+    [ -e "$LC/OK" ] && ! is_bench "$LC" || return 1
+    local n
+    for n in profiles.toml settings.toml state; do
+        if [ -e "$LC/$n.absent" ]; then rm -f "$TCFG/$n"; else mkdir -p "$TCFG" && cp -p "$LC/$n" "$TCFG/$n" || return 1; fi
+    done
+    ! is_bench "$TCFG"
+}
 
 # --- the processes the bench started ---------------------------------------------------------
 # $PIDS has one line per process: pid and its start time (clock ticks since boot, /proc field 22).
@@ -282,9 +311,17 @@ if [ -e "$BK/IN-PROGRESS" ]; then
     fi
 fi
 if [ -e "$BK/IN-PROGRESS" ]; then
-    echo "draw-bench-linux: an earlier bench died ($(tr '\n' ' ' < "$BK/IN-PROGRESS")); restoring its saved settings first" >&2
+    echo "draw-bench-linux: an earlier bench died ($(tr '\n' ' ' < "$BK/IN-PROGRESS")); stopping what it left and restoring its saved settings first" >&2
+    stop_tracked
     if sh "$BK/restore.sh"; then echo "draw-bench-linux: earlier settings restored" >&2
     else echo "draw-bench-linux: could not restore the earlier backup in $BK; fix that first" >&2; exit 2; fi
+fi
+
+# A config still in bench state, with no bench running (checked above), is repaired from the last clean copy.
+if is_bench "$TCFG"; then
+    echo "draw-bench-linux: the Termurion config is in bench state and no bench runs; repairing it from the last clean copy" >&2
+    if repair_from_clean; then echo "draw-bench-linux: config repaired" >&2
+    else echo "draw-bench-linux: no clean copy to repair from in $LC; refusing to run. Fix the config by hand." >&2; exit 2; fi
 fi
 
 # What an earlier, killed bench left running (by pid and start time only).
@@ -402,6 +439,8 @@ EOF
 # --- the backup, taken before anything is changed -----------------------------------------
 
 take_backup() {
+    # Never back up a config in bench state: the existing backup and the last clean copy stay as they are.
+    if is_bench "$TCFG"; then echo "draw-bench-linux: the Termurion config is in bench state; not backing it up" >&2; exit 2; fi
     rm -rf "$BK"; mkdir -p "$saved"
     : > "$BK/manifest.tsv"
     save_file() { # NAME TARGET: copy the file, or note that there was none
@@ -425,6 +464,7 @@ take_backup() {
         gsettings get org.gnome.Ptyxis default-rows > "$BK/pty-rows"
     fi
     write_restore_script
+    keep_clean || { echo "draw-bench-linux: could not keep the last clean copy in $LC" >&2; exit 2; }
     sync
     # The marker goes in last and before the first change: if it exists, the backup is complete.
     printf 'bench started %s pid %s start %s\n' "$(date '+%Y-%m-%d %H:%M:%S %z')" "$$" "$(ps -o lstart= -p $$ | tr -s ' ' _ | sed 's/^_//;s/_$//')" > "$BK/IN-PROGRESS"
