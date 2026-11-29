@@ -598,12 +598,7 @@ impl App {
 
     /// A pane's pty notify: the parse thread's while it has the pane, else the main loop's.
     pub(super) fn pane_notify(&self, id: PaneId) -> Notify {
-        let (waker, main) = (self.parse_waker.clone(), self.pty_notify.clone());
-        Arc::new(move || {
-            if !waker.wake(id) {
-                main();
-            }
-        })
+        parse_thread::pane_notify(&self.parse_waker, &self.pty_notify, id)
     }
 
     /// What follows a turn of parsing, on the main thread: the rotation, the tmux and SSH

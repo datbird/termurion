@@ -874,17 +874,21 @@ impl HostedPty {
     /// The exit code; a host that went away took the shell with it (0xFFFFFFFF). While
     /// Termurion reads the pty, the host's exit waits until all of the output was taken.
     pub fn exit_code(&self) -> Option<u32> {
-        let s = self.slot.lock().unwrap();
-        if s.lost {
-            return s.exited.or(Some(u32::MAX));
-        }
-        match &s.source {
-            // The answer may still bring the last of the output.
-            Source::Asked(_) => None,
-            #[cfg(unix)]
-            Source::Reading(d) => s.exited.filter(|_| s.queue.is_empty() && d.output_settled() && d.budget().queued() == 0),
-            _ => s.exited,
-        }
+        exit_of(&self.slot.lock().unwrap())
+    }
+}
+
+/// `HostedPty::exit_code`, for a slot already locked.
+fn exit_of(s: &Incoming) -> Option<u32> {
+    if s.lost {
+        return s.exited.or(Some(u32::MAX));
+    }
+    match &s.source {
+        // The answer may still bring the last of the output.
+        Source::Asked(_) => None,
+        #[cfg(unix)]
+        Source::Reading(d) => s.exited.filter(|_| s.queue.is_empty() && d.output_settled() && d.budget().queued() == 0),
+        _ => s.exited,
     }
 }
 
@@ -926,6 +930,13 @@ pub struct HostedReader {
 impl HostedReader {
     pub fn try_read(&self) -> Read {
         read_slot(&self.inner, self.id, self.slot.lock().unwrap())
+    }
+
+    /// What the pane acts on with no output to show it: the exit as `exit_code` gives it, the
+    /// host gone, and the host's word on a password prompt.
+    pub fn signal(&self) -> u64 {
+        let s = self.slot.lock().unwrap();
+        exit_of(&s).is_some() as u64 | (s.lost as u64) << 1 | ((s.password_input && !s.lost) as u64) << 2
     }
 }
 

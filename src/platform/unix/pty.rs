@@ -223,7 +223,7 @@ fn spawn_with_env(inherited: Vec<(OsString, OsString)>, t: Transport, cmdline: &
     let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: exit.clone(), settled: settled.clone(), park: park.clone(), pool: crate::pty_budget::chunks().clone() };
     let out = read_fd.clone();
     let (rx, _reader) = start_reader(read_fd, wake_r, notify.clone(), shared);
-    let output = Some(Output { rx, budget: budget.clone(), edge: edge.clone(), settled: settled.clone(), out: out.clone(), parks: true });
+    let output = Some(Output { rx, budget: budget.clone(), edge: edge.clone(), settled: settled.clone(), out: out.clone(), parks: true, exit: Some(exit.clone()) });
     let pending = Arc::new(AtomicUsize::new(0));
     let (writer, write_error) = start_writer(input, pending.clone(), notify.clone());
     start_waiter(child, exit.clone(), notify);
@@ -1116,6 +1116,8 @@ pub struct Output {
     out: Arc<OwnedFd>,
     /// A `Pty`'s parked reader holds nothing back; a `Direct`'s settles only at its end.
     parks: bool,
+    /// A `Pty`'s child (a `Direct`'s is the host's, which says when it ends).
+    exit: Option<Arc<Exit>>,
 }
 
 impl Output {
@@ -1136,6 +1138,11 @@ impl Output {
 
     pub fn output_settled(&self) -> bool {
         settled_now(&self.out, &self.settled, self.parks)
+    }
+
+    /// The child's exit code is in: `Pty::exit_code` sees it now.
+    pub fn exited(&self) -> bool {
+        self.exit.as_ref().is_some_and(|e| e.code.lock().unwrap_or_else(|e| e.into_inner()).is_some())
     }
 }
 
@@ -1197,7 +1204,7 @@ pub fn read_direct(fd: OwnedFd, notify: Notify, paused: bool) -> Result<Direct, 
     let edge = Arc::new(EdgeWake::default());
     let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: Exit::new(), settled: settled.clone(), park: park.clone(), pool: crate::pty_budget::chunks().clone() };
     let (rx, reader) = start_reader(fd.clone(), wake_r, notify.clone(), shared);
-    let output = Some(Output { rx, budget: budget.clone(), edge, settled: settled.clone(), out: fd.clone(), parks: false });
+    let output = Some(Output { rx, budget: budget.clone(), edge, settled: settled.clone(), out: fd.clone(), parks: false, exit: None });
     let pending = Arc::new(AtomicUsize::new(0));
     let writer_stop = Arc::new(AtomicBool::new(false));
     let (writer, write_error, writer_thread) = start_writer_until(input, pending.clone(), notify, writer_stop.clone());

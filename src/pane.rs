@@ -175,6 +175,10 @@ impl crate::screen_cell::OutputSource for pty::Output {
     fn rearm_notify(&self) {
         pty::Output::rearm_notify(self)
     }
+
+    fn signal(&self) -> u64 {
+        pty::Output::exited(self) as u64
+    }
 }
 
 impl crate::screen_cell::OutputSource for crate::host_client::HostedReader {
@@ -188,6 +192,10 @@ impl crate::screen_cell::OutputSource for crate::host_client::HostedReader {
     }
 
     fn rearm_notify(&self) {}
+
+    fn signal(&self) -> u64 {
+        crate::host_client::HostedReader::signal(self)
+    }
 }
 
 /// Test only: the read half of `Io::Chunks`.
@@ -216,6 +224,10 @@ impl crate::screen_cell::OutputSource for ChunkSource {
     }
 
     fn rearm_notify(&self) {}
+
+    fn signal(&self) -> u64 {
+        0
+    }
 }
 
 impl Io {

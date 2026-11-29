@@ -26,6 +26,10 @@ pub trait OutputSource: Send + std::any::Any {
     fn output_settled(&self) -> bool;
     /// The consumer found the queue empty: the next chunk notifies.
     fn rearm_notify(&self);
+    /// What the main thread must act on with no output to show it (the program's exit, a host
+    /// gone, a password prompt), as a value that changes with it. The parse thread posts at once
+    /// when it differs from the last it saw, so no such change waits for an unrelated event.
+    fn signal(&self) -> u64;
 }
 
 /// What `Pane::pump_until` and the output hooks need, for one pane.

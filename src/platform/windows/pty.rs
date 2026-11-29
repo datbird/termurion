@@ -247,6 +247,8 @@ pub struct Output {
     rx: Receiver<Vec<u8>>,
     budget: Arc<Budget>,
     edge: Arc<EdgeWake>,
+    /// Set by the exit watch before it notifies: the pipe stays open after the child's exit.
+    exited: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Output {
@@ -268,6 +270,11 @@ impl Output {
     /// ConPTY's reader joins nothing: an empty queue is all there is.
     pub fn output_settled(&self) -> bool {
         true
+    }
+
+    /// The child has exited: `Pty::exit_code` sees it now.
+    pub fn exited(&self) -> bool {
+        self.exited.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -354,8 +361,9 @@ fn assemble(api: &Api, hpc: HPCON, input: HANDLE, output: HANDLE, process: HANDL
     let (rx, reader_done, reader) = start_reader(output, pid, notify.clone(), paused.clone(), budget.clone(), edge.clone());
     let pending = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (writer, write_error) = start_writer(input, pending.clone(), notify.clone());
-    let pty = Pty { api: api.clone(), hpc, writer: Some(writer), write_error, pending, paused, process, output: Some(Output { rx, budget: budget.clone(), edge: edge.clone() }), budget, edge, reader: Some(reader), reader_done, held: None };
-    watch_exit(pty.process, notify)?;
+    let exited = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pty = Pty { api: api.clone(), hpc, writer: Some(writer), write_error, pending, paused, process, output: Some(Output { rx, budget: budget.clone(), edge: edge.clone(), exited: exited.clone() }), budget, edge, reader: Some(reader), reader_done, held: None };
+    watch_exit(pty.process, exited, notify)?;
     Ok(pty)
 }
 
@@ -369,7 +377,7 @@ pub fn from_handoff(api: &Api, hpc: HPCON, input: HANDLE, output: HANDLE, client
 
 /// Calls `notify` once the child exits. It waits on its own copy of the process
 /// handle, so the Pty can close its copy at any time.
-fn watch_exit(process: HANDLE, notify: Notify) -> Result<(), String> {
+fn watch_exit(process: HANDLE, exited: Arc<std::sync::atomic::AtomicBool>, notify: Notify) -> Result<(), String> {
     let mut copy: HANDLE = null_mut();
     let ok = unsafe {
         DuplicateHandle(GetCurrentProcess(), process, GetCurrentProcess(), &mut copy, 0, 0, DUPLICATE_SAME_ACCESS)
@@ -384,6 +392,7 @@ fn watch_exit(process: HANDLE, notify: Notify) -> Result<(), String> {
             WaitForSingleObject(copy, INFINITE);
             CloseHandle(copy);
         }
+        exited.store(true, std::sync::atomic::Ordering::Release);
         notify();
     });
     Ok(())

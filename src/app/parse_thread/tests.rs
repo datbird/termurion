@@ -2,7 +2,7 @@ use super::*;
 use crate::trigger_eval::TriggerPrefs;
 use crate::triggers::Trigger;
 use std::collections::HashMap;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 
 const PREP: PumpPrep = PumpPrep { auto_composer: false, smart_logging: false, always_line_marks: false };
 
@@ -275,6 +275,9 @@ fn a_parse_thread_panic_still_tears_down() {
             true
         }
         fn rearm_notify(&self) {}
+        fn signal(&self) -> u64 {
+            0
+        }
     }
     let posts = Arc::new(AtomicUsize::new(0));
     let n = posts.clone();
@@ -557,6 +560,9 @@ impl crate::screen_cell::OutputSource for Counted {
         true
     }
     fn rearm_notify(&self) {}
+    fn signal(&self) -> u64 {
+        0
+    }
 }
 
 #[test]
@@ -695,6 +701,9 @@ impl crate::screen_cell::OutputSource for Trickle {
         true
     }
     fn rearm_notify(&self) {}
+    fn signal(&self) -> u64 {
+        0
+    }
 }
 
 #[test]
@@ -898,7 +907,12 @@ fn post_at_rules() {
     q.typed_at = Some(Instant::now() - TYPED_WINDOW - Duration::from_millis(10));
     assert!(q.post_at().unwrap() > Instant::now() + SOON);
     // A stopped pane with no adopted entry is not stopped; with one, it is.
-    q.panes.push_back(Adopted { id: 1, cell: ScreenCell::new(ParseState::new(crate::screen::Screen::new(8, 2))), prep: PREP, owed: false, stopped: true });
+    q.panes.push_back(Adopted { id: 1, cell: ScreenCell::new(ParseState::new(crate::screen::Screen::new(8, 2))), prep: PREP, owed: false, stopped: true, signal: 0 });
+    assert!(q.post_at().unwrap() <= Instant::now());
+    // A changed signal (an exit) goes at once, inside the gap.
+    q.panes[0].stopped = false;
+    assert!(q.post_at().unwrap() > Instant::now() + SOON);
+    q.urgent = true;
     assert!(q.post_at().unwrap() <= Instant::now());
     q.posted = true;
     assert!(q.post_at().is_none());
@@ -1013,4 +1027,155 @@ fn direct_bytes_reach_the_screen_once_with_the_thread() {
         }
         assert!(lines.len() > 20_000, "{} lines (thread {thread})", lines.len());
     }
+}
+
+/// The real wake path as `App` wires it: the parse thread's posts and the main loop's own notify
+/// both land in one queue, the main loop's events (`UserEvent::Parsed`, `UserEvent::Wake`).
+#[cfg(unix)]
+fn wake_path() -> (ParseThread, Waker, crate::platform::pty::Notify, std::sync::mpsc::Receiver<&'static str>) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let posted = Mutex::new(tx.clone());
+    let t = ParseThread::start_with(move || {
+        let _ = posted.lock().unwrap().send("parsed");
+    });
+    let waker = Waker::default();
+    waker.set(Some(&t));
+    let main = Mutex::new(tx);
+    let main: crate::platform::pty::Notify = Arc::new(move || {
+        let _ = main.lock().unwrap().send("wake");
+    });
+    (t, waker, main, rx)
+}
+
+/// What `App::pump_panes` does with one event: the thread's results and exits, a slice for a
+/// pane the thread does not have, then the hand over.
+#[cfg(unix)]
+fn event_turn(t: &ParseThread, panes: &mut HashMap<PaneId, Pane>) {
+    let mut parsed = Parsed::new(0, Instant::now());
+    thread_turn(t, panes, &mut parsed);
+    for (id, p) in panes.iter_mut() {
+        if !t.has(*id) {
+            prep_for_pump(p, &PREP);
+            p.pump_until(Instant::now() + PARSE_SLICE);
+        }
+    }
+    reconcile(t, panes, &PREP);
+}
+
+#[cfg(unix)]
+#[test]
+fn an_exit_with_no_output_wakes_the_main_loop_at_once() {
+    // The shell prints, waits, marks the moment it ends, and exits with nothing more to show:
+    // only the exit (the waiter's notify and the reader's end) can wake the main loop.
+    let dir = crate::test_tmp::TempDir::new("exit-wake");
+    let mark = dir.file("ending");
+    let (t, waker, main, rx) = wake_path();
+    let cmd = format!("/bin/sh -c 'printf ready; sleep 0.3; : > \"{}\"; exit 0'", mark.display());
+    // When the pty last notified: the exit's own notifies come last, from its reader and waiter.
+    let notified = Arc::new(Mutex::new(Instant::now()));
+    let notify = {
+        let (inner, at) = (pane_notify(&waker, &main, 1), notified.clone());
+        Arc::new(move || {
+            *at.lock().unwrap() = Instant::now();
+            inner();
+        })
+    };
+    let p = Pane::start(1, &crate::platform::pty::PtyApi, &cmd, None, &[], 80, 24, notify).unwrap();
+    crate::test_tmp::track(p.shell_pid().unwrap());
+    let mut panes = HashMap::from([(1, p)]);
+    reconcile(&t, &mut panes, &PREP);
+    assert!(t.has(1), "the thread parses the plain pane");
+    let end = Instant::now() + Duration::from_secs(10);
+    // Only the queue moves this loop: no key, no mouse, no timer.
+    while panes[&1].exited.is_none() {
+        let left = end.saturating_duration_since(Instant::now());
+        if rx.recv_timeout(left).is_err() {
+            let shown = panes[&1].screen().all_text().contains("ready");
+            panic!("the main loop was never woken for the exit (output shown: {shown}, shell ended: {})", mark.exists());
+        }
+        event_turn(&t, &mut panes);
+    }
+    let (seen, since_notify) = (std::time::SystemTime::now(), notified.lock().unwrap().elapsed());
+    let ending = std::fs::metadata(&mark).and_then(|m| m.modified()).expect("the shell marks its end before it exits");
+    // The wake path itself: from the exit's last notify to the main loop's end of the pane.
+    assert!(since_notify < Duration::from_millis(100), "the pane ended {since_notify:?} after the exit's notify");
+    // And the shell's end drove it (a loaded machine may be slow to run the shell's exit itself).
+    let late = seen.duration_since(ending).unwrap_or_default();
+    assert!(late < Duration::from_secs(1), "the pane ended {late:?} after the shell");
+    assert!(panes[&1].screen().all_text().contains("ready"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_flood_through_the_wake_path_posts_about_120_a_second() {
+    let (t, waker, main, rx) = wake_path();
+    let p = Pane::start(1, &crate::platform::pty::PtyApi, "/bin/sh -c 'exec yes 0123456789abcdef0123456789abcdef'", None, &[], 80, 24, pane_notify(&waker, &main, 1)).unwrap();
+    crate::test_tmp::track(p.shell_pid().unwrap());
+    let mut panes = HashMap::from([(1, p)]);
+    reconcile(&t, &mut panes, &PREP);
+    assert!(t.has(1));
+    while rx.try_recv().is_ok() {}
+    let (mut posts, mut wakes) = (0usize, 0usize);
+    let started = Instant::now();
+    while started.elapsed() < Duration::from_secs(1) {
+        match rx.recv_timeout(Duration::from_millis(10)) {
+            Ok("parsed") => posts += 1,
+            Ok(_) => wakes += 1,
+            Err(_) => {}
+        }
+        event_turn(&t, &mut panes);
+    }
+    let gaps = started.elapsed().as_secs_f64() / POST_GAP.as_secs_f64();
+    assert!(posts as f64 <= gaps + 3.0, "{posts} posts in {gaps:.0} gaps");
+    assert!(posts >= 10, "the flood posts: {posts}");
+    assert_eq!(wakes, 0, "the thread's pane never wakes the main loop itself");
+}
+
+#[test]
+fn a_wake_with_no_bytes_still_posts() {
+    // A wake that finds nothing still tells the main thread: it may carry an exit.
+    let (t, _queue, times) = timed_thread(false);
+    t.wake(1);
+    wait_posts(&times, 1);
+}
+
+/// A source whose signal the test sets, as an exit or a lost host sets a real one's.
+struct Flagged(Arc<AtomicU64>);
+
+impl crate::screen_cell::OutputSource for Flagged {
+    fn try_read(&self) -> Read {
+        Read::Empty
+    }
+    fn output_settled(&self) -> bool {
+        true
+    }
+    fn rearm_notify(&self) {}
+    fn signal(&self) -> u64 {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[test]
+fn a_changed_signal_posts_at_once_inside_the_gap() {
+    let flag = Arc::new(AtomicU64::new(0));
+    let mut st = ParseState::new(crate::screen::Screen::new(80, 24));
+    st.source = Some(Box::new(Flagged(flag.clone())));
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let sink = times.clone();
+    let t = ParseThread::start_gap(move || sink.lock().unwrap().push(Instant::now()), TEST_GAP);
+    t.adopt(1, ScreenCell::new(st), PREP);
+    wait_posts(&times, 1);
+    let _ = t.take_parsed();
+    // Inside the gap: a wake with no news waits for the gap's end, a changed signal does not.
+    t.wake(1);
+    wait_posts(&times, 2);
+    let _ = t.take_parsed();
+    let (first, second) = { let v = times.lock().unwrap(); (v[0], v[1]) };
+    assert!(second - first >= HELD, "a wake with no news posted {:?} after the last post", second - first);
+    flag.store(1, Ordering::SeqCst);
+    let changed = Instant::now();
+    t.wake(1);
+    wait_posts(&times, 3);
+    let late = times.lock().unwrap()[2] - changed;
+    assert!(late < SOON, "the exit waited {late:?} for the gap");
 }

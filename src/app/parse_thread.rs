@@ -115,6 +115,8 @@ struct Adopted {
     owed: bool,
     /// Stopped for the main thread (`ParseState::handed_back`) until `resume` or `give_back`.
     stopped: bool,
+    /// The source's `signal` (and its end) when a slice last caught up.
+    signal: u64,
 }
 
 #[derive(Default)]
@@ -128,6 +130,8 @@ struct Queue {
     last_post: Option<Instant>,
     /// When a key last went to a session: posts are immediate for `TYPED_WINDOW` after it.
     typed_at: Option<Instant>,
+    /// A pane's signal changed (an exit, a host gone, the end of its output): post at once.
+    urgent: bool,
     /// The shortest time between two posts (`POST_GAP`; a test sets a long one).
     gap: Duration,
     stop: bool,
@@ -147,8 +151,9 @@ impl Queue {
     }
 
     /// When the results waiting go to the main thread: one `POST_GAP` after the last post, but
-    /// at once for a typed echo or a pane stopped for the main thread (the thread has no work
-    /// on it, and a trigger on every line would be capped at the gap). None while there are
+    /// at once for a typed echo, a pane stopped for the main thread (the thread has no work
+    /// on it, and a trigger on every line would be capped at the gap) or a changed signal (it
+    /// changes once per exit or host loss, so it cannot lift the cap). None while there are
     /// none, or a post is on its way.
     fn post_at(&self) -> Option<Instant> {
         if self.results.is_empty() || self.posted || self.dead {
@@ -156,7 +161,7 @@ impl Queue {
         }
         let now = Instant::now();
         let stopped = self.results.iter().any(|(id, _)| self.panes.iter().any(|a| a.id == *id && a.stopped));
-        if stopped {
+        if stopped || self.urgent {
             return Some(now);
         }
         if self.typed_at.is_some_and(|t| now < t + TYPED_WINDOW) {
@@ -173,6 +178,7 @@ fn post_if_due<'a>(s: &'a Shared, mut q: MutexGuard<'a, Queue>) -> MutexGuard<'a
     let now = Instant::now();
     if at.is_some_and(|at| at <= now) {
         q.posted = true;
+        q.urgent = false;
         q.last_post = Some(now);
         drop(q);
         (s.post)();
@@ -262,6 +268,17 @@ impl Waker {
     }
 }
 
+/// A pane's pty notify (`App::pane_notify`): the parse thread's while it has the pane, else
+/// `main`, the main loop's.
+pub(super) fn pane_notify(waker: &Waker, main: &crate::platform::pty::Notify, id: PaneId) -> crate::platform::pty::Notify {
+    let (waker, main) = (waker.clone(), main.clone());
+    Arc::new(move || {
+        if !waker.wake(id) {
+            main();
+        }
+    })
+}
+
 /// Holds the thread off the cells while the main thread builds a frame (`ParseThread::hold_off`).
 pub(super) struct HoldOff(Arc<Shared>);
 
@@ -331,7 +348,7 @@ impl ParseThread {
         if q.dead {
             return false;
         }
-        q.panes.push_back(Adopted { id, cell, prep, owed: true, stopped: false });
+        q.panes.push_back(Adopted { id, cell, prep, owed: true, stopped: false, signal: 0 });
         drop(q);
         self.shared.work.notify_one();
         true
@@ -354,6 +371,7 @@ impl ParseThread {
         let post = !q.results.is_empty() && !q.posted && !q.dead;
         if post {
             q.posted = true;
+            q.urgent = false;
             q.last_post = Some(Instant::now());
         }
         drop(q);
@@ -416,6 +434,7 @@ impl ParseThread {
     pub fn take_parsed(&self) -> Parsed {
         let mut q = self.shared.lock();
         q.posted = false;
+        q.urgent = false;
         if let Some(e) = q.panic.take() {
             drop(q);
             super::rejoin::<()>(Err(e));
@@ -541,7 +560,7 @@ fn run(s: &Shared) {
         };
         // Held off, given back, or wanted by another thread: the slice ends after its chunk.
         let leaving = || s.pause.load(Ordering::Acquire) > 0 || s.leave.load(Ordering::Acquire) == id + 1 || cell.wanted();
-        let (r, stopped) = slice(&mut cell.lock_for_parse(), &prep, Instant::now() + PARSE_SLICE, leaving);
+        let (r, stopped, signal) = slice(&mut cell.lock_for_parse(), &prep, Instant::now() + PARSE_SLICE, leaving);
         drop(cell);
         #[cfg(test)]
         s.longest.fetch_max(LONGEST_HERE.with(|l| l.replace(0)), Ordering::Relaxed);
@@ -550,11 +569,13 @@ fn run(s: &Shared) {
         if let Some(a) = q.find(id) {
             a.owed |= r.more;
             a.stopped |= stopped;
-            if r.changed || stopped {
-                match q.results.iter_mut().find(|(p, _)| *p == id) {
-                    Some((_, was)) => was.changed |= r.changed,
-                    None => q.results.push((id, Pump { changed: r.changed, more: false })),
-                }
+            let urgent = signal.is_some_and(|v| std::mem::replace(&mut a.signal, v) != v);
+            q.urgent |= urgent;
+            // Every slice is told, bytes or none: a wake that found nothing may carry what the
+            // main thread reads off the pane (an exit). A flood's are held to the gap with its output.
+            match q.results.iter_mut().find(|(p, _)| *p == id) {
+                Some((_, was)) => was.changed |= r.changed,
+                None => q.results.push((id, Pump { changed: r.changed, more: false })),
             }
         }
         s.done.notify_all();
@@ -563,15 +584,20 @@ fn run(s: &Shared) {
     }
 }
 
+/// The bit a source's end (`Read::Closed`) sets in the signal the thread keeps.
+const CLOSED: u64 = 1 << 63;
+
 /// One pane's slice, under its cell's guard: reads until `end`, the source is empty, `leaving`
-/// says so (checked after each chunk), or the pane must stop for the main thread (true).
-fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() -> bool) -> (Pump, bool) {
+/// says so (checked after each chunk), or the pane must stop for the main thread (true). The
+/// source's signal, with its end, when it was found empty.
+fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() -> bool) -> (Pump, bool, Option<u64>) {
     prep_state(st, prep);
     let mut r = Pump::default();
     loop {
-        let mut chunk = match st.source.as_ref().map(|s| s.try_read()) {
-            Some(Read::Data(chunk)) => chunk,
-            _ => return (r, false),
+        let mut chunk = match st.source.as_ref().map(|s| (s.try_read(), s)) {
+            Some((Read::Data(chunk), _)) => chunk,
+            Some((read, s)) => return (r, false, Some(s.signal() | if matches!(read, Read::Closed) { CLOSED } else { 0 })),
+            None => return (r, false, None),
         };
         r.changed = true;
         let fresh = chunk.len();
@@ -591,16 +617,16 @@ fn slice(st: &mut ParseState, prep: &PumpPrep, end: Instant, leaving: impl Fn() 
         if crate::pane::begins_entry(&read.rest) {
             st.carry = read.rest;
             st.handed_back = true;
-            return (r, true);
+            return (r, true, None);
         }
         st.carry = read.rest;
         if st.own().requests[asked..].iter().any(must_act) {
             st.handed_back = true;
-            return (r, true);
+            return (r, true, None);
         }
         if Instant::now() >= end || leaving() {
             r.more = true;
-            return (r, false);
+            return (r, false, None);
         }
     }
 }
