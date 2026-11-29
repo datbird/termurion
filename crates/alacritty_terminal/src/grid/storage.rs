@@ -160,15 +160,13 @@ impl<T> Storage<T> {
         self.zero = (self.zero as isize + count + len as isize) as usize % len;
     }
 
-    /// Termurion patch 44: the row the next one-line scroll recycles (the oldest one), once the
-    /// ring is full. None while the history still grows: a new row comes in then.
+    /// Termurion patch 44: the row the next one-line scroll brings in at the bottom. `rotate`
+    /// turns the whole of `inner`, spare rows past `len` included, so that is the row before
+    /// `zero` (only a growth that reallocates `inner` first can make it another one).
     #[inline]
     pub fn next_recycled(&self) -> Option<&Row<T>> {
         let len = self.inner.len();
-        if self.len != len || len < 2 {
-            return None;
-        }
-        Some(&self.inner[if self.zero == 0 { len - 1 } else { self.zero - 1 }])
+        (len >= 2).then(|| &self.inner[if self.zero == 0 { len - 1 } else { self.zero - 1 }])
     }
 
     /// Rotate all existing lines down in history.
@@ -273,11 +271,21 @@ mod tests {
         }
     }
 
+    // Spare rows past `len` (kept after a shrink, or added in a batch as the history grows) turn
+    // with the ring: the prefetch must still name the row the scroll brings in. A gate on a full
+    // ring left the app's flood with no prefetch at all.
     #[test]
-    fn next_recycled_waits_for_a_full_ring() {
-        let mut storage = Storage::<char>::with_capacity(4, 1);
+    fn next_recycled_counts_the_spare_rows() {
+        let mut storage = Storage::<char>::with_capacity(6, 1);
         storage.shrink_lines(2);
-        assert!(storage.next_recycled().is_none());
+        storage.visible_lines = 4;
+        assert!(storage.inner.len() > storage.len, "the test needs spare rows");
+        for step in 0..12 {
+            let guess = storage.next_recycled().map(|r| r as *const Row<char>);
+            storage.rotate(-1);
+            let recycled = &storage[Line(3)] as *const Row<char>;
+            assert_eq!(guess, Some(recycled), "step {step}");
+        }
     }
 
     impl GridCell for char {
