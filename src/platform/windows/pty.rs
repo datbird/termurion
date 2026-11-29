@@ -273,6 +273,8 @@ impl Output {
 
 /// How long Drop waits for ConPTY to close the output pipe before it ends the child.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// Kernel buffer of the ConPTY output pipe (the default is a few KiB).
+const OUT_PIPE: u32 = 1 << 20;
 
 fn check_size(cols: u16, rows: u16) -> Result<(), String> {
     if cols == 0 || rows == 0 || cols > i16::MAX as u16 || rows > i16::MAX as u16 {
@@ -396,7 +398,7 @@ unsafe fn start(api: &Api, cmdline: &str, cwd: Option<&std::path::Path>, env: &[
         if CreatePipe(&mut in_read, &mut in_write, null(), 0) == 0 {
             return Err(os_err("CreatePipe (input)"));
         }
-        if CreatePipe(&mut out_read, &mut out_write, null(), 0) == 0 {
+        if CreatePipe(&mut out_read, &mut out_write, null(), OUT_PIPE) == 0 {
             CloseHandle(in_read);
             CloseHandle(in_write);
             return Err(os_err("CreatePipe (output)"));
@@ -508,7 +510,7 @@ unsafe fn start_pipes(cmdline: &str, cwd: Option<&std::path::Path>, env: &[Strin
         if CreatePipe(&mut in_read, &mut in_write, null(), 0) == 0 {
             return Err(os_err("CreatePipe (input)"));
         }
-        if CreatePipe(&mut out_read, &mut out_write, null(), 0) == 0 {
+        if CreatePipe(&mut out_read, &mut out_write, null(), OUT_PIPE) == 0 {
             CloseHandle(in_read);
             CloseHandle(in_write);
             return Err(os_err("CreatePipe (output)"));
