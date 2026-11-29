@@ -789,6 +789,24 @@ fn a_reused_buffer_shapes_like_a_fresh_one() {
         }
     }
     assert!(rows.len() > 300, "only {} distinct rows", rows.len());
+    // Two more faces reach the other branches: a proportional face (its own advances), and the
+    // harness face with an alt family and a Special Font Config whose two entries draw in the
+    // proportional font, one at the face's size and one at its own.
+    let prop = ["DejaVu Sans", "Helvetica", "Arial", "Segoe UI"].into_iter().find(|f| r.has_family(f)).expect("the test needs a proportional font");
+    let proportional = r.face(&crate::render::FaceKey::new(prop, None, PX, 1.0, 1.0));
+    assert!(!r.face_monospace(proportional), "{prop} is proportional");
+    let entry = |start: i64, size: Option<f64>| crate::font_table::Entry { start, count: 0x30, destination: None, font_name: prop.into(), point_size: size };
+    let table = crate::font_table::Config::with_entries(vec![entry(0x100, None), entry(0x400, Some(20.0))]).string();
+    let tabled = r.face(&crate::render::FaceKey { table: Some(std::sync::Arc::from(table.as_str())), ..crate::render::FaceKey::new(FACE, Some(prop), PX, 1.0, 1.0) });
+    let entries = r.face_table(tabled).map(|t| t.entries.len());
+    assert_eq!(entries, Some(2), "the table has its two entries");
+    let base_rows = rows.len();
+    for i in (0..base_rows).step_by(3) {
+        let row = rows[i].clone();
+        rows.push(crate::scene::TextRow { face: proportional, ..row.clone() });
+        let spans: Vec<crate::scene::Span> = row.spans.iter().enumerate().map(|(k, s)| crate::scene::Span { font: 1 + (k % 2) as u16, ..s.clone() }).collect();
+        rows.push(crate::scene::TextRow { face: tabled, spans: spans.into(), ..row });
+    }
     let mut held = r.new_row_buffer();
     // Forward, then back: each row follows a longer row and a shorter one, of other faces and scales.
     let order: Vec<usize> = (0..rows.len()).chain((0..rows.len()).rev()).collect();
@@ -803,4 +821,33 @@ fn a_reused_buffer_shapes_like_a_fresh_one() {
         assert_eq!(layout_of(&held), layout_of(&fresh), "{name}: the glyphs differ");
         before = Some(i);
     }
+}
+
+/// Task 16 round 1: spare buffers follow the frames. After a flood, a cleared screen keeps the
+/// flood's buffers as spares for one frame (the last frame shaped that many rows), holds none on
+/// the next quiet frame, and a font change drops them.
+#[test]
+fn spares_go_once_the_screen_is_quiet() {
+    let mut r = Renderer::cpu_only(FACE, PX);
+    let frames = flood_frames(&r, 2, 40);
+    let blank = PixelCase { name: "blank".into(), frame: Frame::default(), size: frames[0].size };
+    let prepare = |r: &mut Renderer, c: &PixelCase| {
+        let (list, up) = r.prepare(&c.frame, c.size.0, c.size.1).unwrap();
+        r.recycle(list, up);
+    };
+    for c in &frames {
+        prepare(&mut r, c);
+    }
+    let rows = frames[1].frame.rows.len();
+    assert!(rows >= 20, "{rows} rows");
+    assert!(r.spare_rows_held() <= rows, "{} spares for {rows} rows", r.spare_rows_held());
+    prepare(&mut r, &blank);
+    assert_eq!(r.spare_rows_held(), rows, "the cleared screen keeps the flood's buffers for one frame");
+    prepare(&mut r, &blank);
+    assert_eq!(r.spare_rows_held(), 0, "a second quiet frame still holds spares");
+    prepare(&mut r, &frames[1]);
+    prepare(&mut r, &blank);
+    assert!(r.spare_rows_held() > 0);
+    r.set_font_px(PX + 1.0);
+    assert_eq!(r.spare_rows_held(), 0, "a font change kept spares shaped for the old font");
 }

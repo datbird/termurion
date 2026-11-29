@@ -152,6 +152,11 @@ impl ShapeRunCache {
         self.key = Some(key);
     }
 
+    #[cfg(test)]
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &ShapeRunKey> {
+        self.cache.keys()
+    }
+
     // Termurion patch 3: the rest of this impl.
 
     /// Drops every run and resets the counters.

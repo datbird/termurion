@@ -482,20 +482,35 @@ impl AttrsOwned {
     }
 
     /// Termurion patch 8: makes these attributes equal to `other`, keeping the features' storage.
+    /// Every field is named, so a field added upstream does not compile until it is assigned.
     pub(crate) fn assign(&mut self, other: &Self) {
-        self.color_opt = other.color_opt;
-        self.family_owned.clone_from(&other.family_owned);
-        self.stretch = other.stretch;
-        self.style = other.style;
-        self.weight = other.weight;
-        self.metadata = other.metadata;
-        self.cache_key_flags = other.cache_key_flags;
-        self.metrics_opt = other.metrics_opt;
-        self.letter_spacing_opt = other.letter_spacing_opt;
+        let Self {
+            color_opt,
+            family_owned,
+            stretch,
+            style,
+            weight,
+            metadata,
+            cache_key_flags,
+            metrics_opt,
+            letter_spacing_opt,
+            font_features,
+            text_decoration,
+        } = other;
+        self.color_opt = *color_opt;
+        self.family_owned.clone_from(family_owned);
+        self.stretch = *stretch;
+        self.style = *style;
+        self.weight = *weight;
+        self.metadata = *metadata;
+        self.cache_key_flags = *cache_key_flags;
+        self.metrics_opt = *metrics_opt;
+        self.letter_spacing_opt = *letter_spacing_opt;
         self.font_features
             .features
-            .clone_from(&other.font_features.features);
-        self.text_decoration = other.text_decoration;
+            .clone_from(&font_features.features);
+        self.text_decoration = *text_decoration;
+        debug_assert_eq!(self, other);
     }
 
     pub fn as_attrs(&self) -> Attrs<'_> {

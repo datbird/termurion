@@ -450,7 +450,7 @@ fn shape_run_cached(
         .take_key()
         .unwrap_or_else(|| ShapeRunKey {
             text: String::new(),
-            default_attrs: attrs_list.defaults_owned().clone(),
+            default_attrs: crate::AttrsOwned::new(&Attrs::new()),
             attrs_spans: Vec::new(),
             rtl: false,
         });
@@ -507,7 +507,10 @@ fn shape_run_cached(
         glyph.start -= start_run;
         glyph.end -= start_run;
     }
-    font_system.shape_run_cache.insert(key, cache_glyphs);
+    // A copy goes into the cache: the scratch key's text and spans keep the capacity they grew
+    // over earlier lookups, which the cache's caps (counted by length) would not see.
+    font_system.shape_run_cache.insert(key.clone(), cache_glyphs);
+    font_system.shape_run_cache.put_key(key);
 }
 
 #[cfg(feature = "swash")]
@@ -3240,6 +3243,8 @@ mod run_cache_tests {
     fn a_reused_key_finds_the_runs_a_new_key_finds() {
         let mut liga_off = FontFeatures::new();
         liga_off.disable(FeatureTag::STANDARD_LIGATURES);
+        let mut liga_on = FontFeatures::new();
+        liga_on.enable(FeatureTag::STANDARD_LIGATURES);
         let base = Attrs::new().family(Family::Name(FAMILIES[1]));
         let line = "0001234 flood a->b != c";
         let mut rich = AttrsList::new(&base);
@@ -3247,6 +3252,8 @@ mod run_cache_tests {
         rich.add_span(8..13, &base.clone().color(Color::rgb(205, 0, 0)));
         rich.add_span(16..18, &base.clone().font_features(liga_off));
         let plain = AttrsList::new(&base);
+        // Other defaults, the same text: a key left with the last defaults would find the wrong run.
+        let bold = AttrsList::new(&base.clone().weight(Weight(700)).font_features(liga_on));
         let words = [0..7, 8..13, 14..18, 19..21, 22..23];
         let shape = |fs: &mut FontSystem, list: &AttrsList| -> Vec<String> {
             words
@@ -3259,19 +3266,54 @@ mod run_cache_tests {
         };
         let mut fs = font_system();
         fs.shape_run_cache.set_enabled(false);
-        let want = [shape(&mut fs, &rich), shape(&mut fs, &plain)];
+        let want = [shape(&mut fs, &rich), shape(&mut fs, &plain), shape(&mut fs, &bold)];
+        assert_ne!(want[1], want[2], "the defaults shape apart");
         fs.shape_run_cache.set_enabled(true);
         for _ in 0..2 {
             assert_eq!(shape(&mut fs, &rich), want[0]);
             assert_eq!(shape(&mut fs, &plain), want[1]);
+            assert_eq!(shape(&mut fs, &bold), want[2]);
         }
         let (hits, misses) = fs.shape_run_cache.stats();
         for _ in 0..2 {
+            assert_eq!(shape(&mut fs, &bold), want[2]);
             assert_eq!(shape(&mut fs, &plain), want[1]);
             assert_eq!(shape(&mut fs, &rich), want[0]);
         }
         let (hits2, misses2) = fs.shape_run_cache.stats();
         assert_eq!(misses2, misses, "a warm run missed");
         assert!(hits2 > hits);
+    }
+
+    /// Termurion patch 8: a stored key holds only its own bytes. The scratch key grows over a long
+    /// run with many spans (a hit), then a short run misses: the cached copy is sized to itself,
+    /// so the cache's caps, counted by length, bound its memory.
+    #[test]
+    fn cached_keys_keep_only_their_own_bytes() {
+        let base = Attrs::new().family(Family::Name(FAMILIES[0]));
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let mut many = AttrsList::new(&base);
+        for i in 0..long.len() {
+            let mut features = FontFeatures::new();
+            features.disable(FeatureTag::STANDARD_LIGATURES);
+            features.enable(FeatureTag::KERNING);
+            many.add_span(i..i + 1, &base.clone().color(Color::rgb(i as u8, 0, 0)).font_features(features));
+        }
+        let short = "ab";
+        let mut one = AttrsList::new(&base);
+        one.add_span(0..2, &base.clone().color(Color::rgb(1, 1, 1)));
+        let mut fs = font_system();
+        for _ in 0..2 {
+            ShapeWord::new(&mut fs, long, &many, 0..long.len(), Level::ltr(), false, Shaping::Advanced);
+        }
+        ShapeWord::new(&mut fs, short, &one, 0..short.len(), Level::ltr(), false, Shaping::Advanced);
+        assert_eq!(fs.shape_run_cache.len(), 2);
+        for key in fs.shape_run_cache.keys() {
+            assert_eq!(key.text.capacity(), key.text.len(), "{:?}", key.text);
+            assert_eq!(key.attrs_spans.capacity(), key.attrs_spans.len(), "{:?}", key.text);
+            for (_, attrs) in &key.attrs_spans {
+                assert_eq!(attrs.font_features.features.capacity(), attrs.font_features.features.len());
+            }
+        }
     }
 }

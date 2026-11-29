@@ -45,7 +45,12 @@ and `shape.rs` had an em dash, now a colon. Changes:
    attributes in place (`AttrsOwned::compatible`, `AttrsList::get_span_owned`, `defaults_owned`),
    and `get_span` copies the defaults only when no span covers the index. `shape_run_cached`
    builds its lookup key in the key of the last hit (`ShapeRunCache::take_key` / `put_key`),
-   overwriting the text, the default attributes and the spans in place (`AttrsOwned::assign`);
-   a miss moves the key into the cache as before. A Termurion flood frame made about half its
-   allocations building these keys and copies. Test:
-   `shape::run_cache_tests::a_reused_key_finds_the_runs_a_new_key_finds`.
+   overwriting the text, the default attributes and the spans in place (`AttrsOwned::assign`,
+   which names every field so a new upstream field does not compile until it is assigned). A miss
+   stores an exact-sized copy of the key and keeps the scratch key: the scratch key's text and
+   spans keep the capacity they grew over earlier lookups, which the caps of patches 3 and 6
+   (counted by length) would not see. A Termurion flood frame made about half its allocations
+   building these keys and copies. Tests:
+   `shape::run_cache_tests::a_reused_key_finds_the_runs_a_new_key_finds` (two lists with other
+   defaults, so a key left with stale defaults finds the wrong run) and
+   `shape::run_cache_tests::cached_keys_keep_only_their_own_bytes`.

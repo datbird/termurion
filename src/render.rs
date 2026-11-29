@@ -387,8 +387,11 @@ pub struct Renderer {
     buffers: Vec<Shaped>,
     /// Text buffers no row of the last frame took: a row whose text changed is shaped into one
     /// (its lines, attributes and shaped glyphs keep their storage) before a new one is made.
-    /// Never more than one frame's rows.
+    /// Never more than the misses of this frame or the last (`last_misses`), so a quiet screen
+    /// holds none after two frames, and none survive a font or settings change.
     spare_rows: Vec<Buffer>,
+    /// The rows the last frame shaped.
+    last_misses: usize,
     /// The row shaping's scratch, kept so a frame does not allocate it.
     row_scratch: RowScratch,
     /// A porthole's prose font: Segoe UI Variable, else Segoe UI.
@@ -553,6 +556,7 @@ impl Renderer {
             serial: 0,
             buffers: Vec::new(),
             spare_rows: Vec::new(),
+            last_misses: 0,
             row_scratch: RowScratch::default(),
             family: family.to_string(),
             view_formats: true,
@@ -657,6 +661,7 @@ impl Renderer {
         self.default_bold = self.bold_face(&family, 400);
         self.sync_default_face();
         self.buffers.clear();
+        self.spare_rows.clear();
         self.advances.clear();
         self.font_system.shape_run_cache.clear();
         self.widths.clear();
@@ -730,6 +735,7 @@ impl Renderer {
             self.faces[i] = self.build_face(&key);
         }
         self.buffers.clear();
+        self.spare_rows.clear();
         self.advances.clear();
         self.font_system.shape_run_cache.clear();
         self.widths.clear();
@@ -749,6 +755,7 @@ impl Renderer {
             self.faces[i].bold = self.bold_face(&family, weight);
         }
         self.buffers.clear();
+        self.spare_rows.clear();
         self.advances.clear();
         self.font_system.shape_run_cache.clear();
     }
@@ -841,6 +848,7 @@ impl Renderer {
             self.look += 1;
             self.calt = calt;
             self.buffers.clear();
+            self.spare_rows.clear();
             self.advances.clear();
             self.font_system.shape_run_cache.clear();
         }
@@ -852,6 +860,7 @@ impl Renderer {
         cache.set_enabled(on);
         cache.clear();
         self.buffers.clear();
+        self.spare_rows.clear();
     }
 
     /// The shape cache's runs, hits and misses (tests).
@@ -1088,6 +1097,7 @@ impl Renderer {
         if family != self.badge_family {
             self.look += 1;
             self.buffers.clear();
+            self.spare_rows.clear();
             self.badge_family = family;
         }
     }
@@ -1106,6 +1116,7 @@ impl Renderer {
         if family != self.toolbelt_family {
             self.look += 1;
             self.buffers.clear();
+            self.spare_rows.clear();
             self.toolbelt_family = family;
         }
         self.toolbelt_widths.clear();
@@ -1118,6 +1129,7 @@ impl Renderer {
         if pt != self.toolbelt_pt {
             self.look += 1;
             self.buffers.clear();
+            self.spare_rows.clear();
         }
         self.toolbelt_pt = pt;
     }
@@ -1282,6 +1294,7 @@ impl Renderer {
             self.face_ids.insert(f.key.clone(), i as u16);
         }
         self.buffers.clear();
+        self.spare_rows.clear();
         self.advances.clear();
         self.font_system.shape_run_cache.clear();
         self.widths.clear();
@@ -1757,6 +1770,11 @@ impl Renderer {
     }
 
     #[cfg(test)]
+    pub(crate) fn spare_rows_held(&self) -> usize {
+        self.spare_rows.len()
+    }
+
+    #[cfg(test)]
     /// `shape_row` as `prepare` calls it, returning the cluster fixes.
     pub(crate) fn shape_row_into(&mut self, buffer: &mut Buffer, row: &TextRow) -> Vec<(usize, f32)> {
         let drawn: Vec<String> = self.faces.iter().map(|f| self.drawn_family(&f.key.family)).collect();
@@ -1811,6 +1829,7 @@ impl Renderer {
         let mut drawn: Vec<String> = Vec::new();
         let badge_weight = self.badge_weight();
         let mut found_rows = std::mem::take(&mut scratch.found);
+        let mut misses = 0;
         for (row, found) in all_rows.iter().copied().zip(found_rows.drain(..)) {
             if let Some(found) = found {
                 used.push(found);
@@ -1819,6 +1838,7 @@ impl Renderer {
             if drawn.is_empty() {
                 drawn = self.faces.iter().map(|f| self.drawn_family(&f.key.family)).collect();
             }
+            misses += 1;
             let mut buffer = self.spare_rows.pop().unwrap_or_else(|| self.new_row_buffer());
             let family = drawn.get(row.face as usize).unwrap_or(&drawn[0]);
             self.shape_row(&mut buffer, row, family, badge_weight, &mut scratch);
@@ -1827,8 +1847,9 @@ impl Renderer {
         }
         scratch.found = found_rows;
         self.row_scratch = scratch;
-        // Spares past one frame's rows are dropped.
-        self.spare_rows.truncate(all_rows.len());
+        // Spares are kept for as many new rows as this frame or the last had, no more.
+        self.spare_rows.truncate(misses.max(self.last_misses));
+        self.last_misses = misses;
         self.buffers = used;
         if self.shapes != shapes {
             self.font_system.shape_run_cache.trim(SHAPE_KEEP_FRAMES);
