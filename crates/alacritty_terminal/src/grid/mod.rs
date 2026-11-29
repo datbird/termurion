@@ -341,6 +341,8 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         }
 
         // Termurion patch 44: the next scroll resets the oldest row; its memory starts coming now.
+        // Only x86-64 prefetches, so other CPUs skip the lookup too.
+        #[cfg(target_arch = "x86_64")]
         if region.start == 0 {
             if let Some(row) = self.raw.next_recycled() {
                 row.prefetch();

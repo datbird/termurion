@@ -83,6 +83,13 @@ impl<T> Row<T> {
                 };
                 at += 64;
             }
+            // The steps start unaligned, so they can stop one line short of the span's end.
+            if bytes > 0 {
+                #[allow(unused_unsafe)]
+                unsafe {
+                    _mm_prefetch::<_MM_HINT_T0>(start.wrapping_add(bytes - 1))
+                };
+            }
             if let Some(last) = self.inner.last() {
                 #[allow(unused_unsafe)]
                 unsafe {

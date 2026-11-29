@@ -164,6 +164,7 @@ impl<T> Storage<T> {
     /// turns the whole of `inner`, spare rows past `len` included, so that is the row before
     /// `zero` (only a growth that reallocates `inner` first can make it another one).
     #[inline]
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     pub fn next_recycled(&self) -> Option<&Row<T>> {
         let len = self.inner.len();
         (len >= 2).then(|| &self.inner[if self.zero == 0 { len - 1 } else { self.zero - 1 }])
