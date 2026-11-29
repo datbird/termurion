@@ -79,6 +79,34 @@ struct Park {
     said: Condvar,
     /// Drop closes the pty: a byte on the wake pipe then means stop, not a park or an unpark.
     closing: AtomicBool,
+    /// Test only: how long the reader takes to park, in ms (a reader slow to see the request).
+    #[cfg(test)]
+    delay_ms: std::sync::atomic::AtomicU64,
+}
+
+/// A park asked for (`Pty::ask_park`), to wait for apart from the pty.
+pub struct Parking {
+    park: Arc<Park>,
+    settled: Arc<AtomicU8>,
+}
+
+impl Parking {
+    /// Waits up to `wait` for the reader to park. Err withdraws the request (the reader keeps
+    /// running): it did not park in time, or it has ended.
+    pub fn wait(self, wait: Duration) -> Result<(), String> {
+        let k = &self.park;
+        let p = k.parked.lock().unwrap_or_else(|e| e.into_inner());
+        let p = k.said.wait_timeout_while(p, wait, |p| !*p && self.settled.load(Ordering::SeqCst) != DONE).unwrap_or_else(|e| e.into_inner()).0;
+        if *p {
+            return Ok(());
+        }
+        k.want.store(false, Ordering::SeqCst);
+        Err(if self.settled.load(Ordering::SeqCst) == DONE {
+            "the pty reader has ended".to_string()
+        } else {
+            format!("the pty reader did not park within {} ms", wait.as_millis())
+        })
+    }
 }
 
 /// The child's exit, set once by its waiter thread.
@@ -653,6 +681,8 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
         };
         // Parks until the request clears. False: stop.
         let parked = || {
+            #[cfg(test)]
+            std::thread::sleep(Duration::from_millis(park.delay_ms.load(Ordering::SeqCst)));
             {
                 let mut p = park.parked.lock().unwrap_or_else(|e| e.into_inner());
                 // The park gave up first.
@@ -980,24 +1010,29 @@ impl Pty {
     /// nothing more is read until `unpark`. Err (the reader keeps running) when the reader does
     /// not park within `wait`, has ended, or there is no master (a pipes child).
     pub fn park(&self, wait: Duration) -> Result<OwnedFd, String> {
-        let Some(master) = &self.tty else { return Err("a pipes child has no pty to hand over".to_string()) };
+        self.ask_park()?.wait(wait)?;
+        self.parked_fd()
+    }
+
+    /// `park` in parts: asks the reader to park and returns at once. `Parking::wait` then waits
+    /// with no lock of the caller's held, and `parked_fd` takes the master.
+    pub fn ask_park(&self) -> Result<Parking, String> {
+        if self.tty.is_none() {
+            return Err("a pipes child has no pty to hand over".to_string());
+        }
         let k = &self.park;
-        let mut p = k.parked.lock().unwrap_or_else(|e| e.into_inner());
+        let p = k.parked.lock().unwrap_or_else(|e| e.into_inner());
         // Set under the lock even when still parked (an unpark the reader has not acted on).
         k.want.store(true, Ordering::SeqCst);
         if !*p {
             self.poke();
-            p = k.said.wait_timeout_while(p, wait, |p| !*p && self.settled.load(Ordering::SeqCst) != DONE).unwrap_or_else(|e| e.into_inner()).0;
-            if !*p {
-                k.want.store(false, Ordering::SeqCst);
-                return Err(if self.settled.load(Ordering::SeqCst) == DONE {
-                    "the pty reader has ended".to_string()
-                } else {
-                    format!("the pty reader did not park within {} ms", wait.as_millis())
-                });
-            }
         }
-        drop(p);
+        Ok(Parking { park: self.park.clone(), settled: self.settled.clone() })
+    }
+
+    /// The master's close-on-exec dup, once the reader is parked (`Parking::wait`).
+    pub fn parked_fd(&self) -> Result<OwnedFd, String> {
+        let Some(master) = &self.tty else { return Err("a pipes child has no pty to hand over".to_string()) };
         let fd = unsafe { libc::fcntl(master.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if fd < 0 {
             let e = os_err("fcntl(F_DUPFD_CLOEXEC)");
@@ -1005,6 +1040,12 @@ impl Pty {
             return Err(e);
         }
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+    }
+
+    /// Test only: the reader takes this long to park.
+    #[cfg(test)]
+    pub fn delay_park_for_test(&self, d: Duration) {
+        self.park.delay_ms.store(d.as_millis() as u64, Ordering::SeqCst);
     }
 
     /// The reader reads the master again (the app has let it go).

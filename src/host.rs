@@ -56,6 +56,9 @@ struct Session {
     /// Its pty is handed to the app (`Direct`): the reader is parked until `Released` or the
     /// client goes. The host still owns the exit, the size, the prompt watch and signals.
     parked: bool,
+    /// A `Direct` waits for the reader to park, with the host unlocked.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    handing: bool,
 }
 
 /// How long a handover waits for queued typing to reach the pty, and then for the reader to park.
@@ -620,7 +623,7 @@ fn launch(host: &Shared, api: &PtyApi, wake: &mpsc::Sender<u64>, t: Transport, t
             pty.set_edge_notify(true);
             let pid = pty.pid();
             let mut h = host.lock().unwrap();
-            h.sessions.insert(id, Session { pty: Some(pty), ring: Ring::new(RING), pid, cmdline, cwd, cols, rows, exited: None, attached: true, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false });
+            h.sessions.insert(id, Session { pty: Some(pty), ring: Ring::new(RING), pid, cmdline, cwd, cols, rows, exited: None, attached: true, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false, handing: false });
             h.send(&Msg::Launched { tag, id, pid });
             drop(h);
             // The start size, so a resize line after it shows whether the shell started at its real grid.
@@ -768,12 +771,16 @@ fn direct(host: &Shared, id: u64) {
         log(&format!("session {id}: Direct from a version {version} client, ignored"));
         return;
     }
-    if let Err(reason) = hand_over(host, id) {
-        let h = host.lock().unwrap();
-        let pid = h.sessions.get(&id).map_or(0, |s| s.pid);
-        log(&format!("session {id} (pid {pid}): handover failed: {reason}"));
-        h.send(&Msg::HandoverFailed { id, reason });
-    }
+    // Its own thread: the waits (typing, the park) hold up no other session's requests.
+    let host = host.clone();
+    std::thread::spawn(move || {
+        if let Err(reason) = hand_over(&host, id) {
+            let h = host.lock().unwrap();
+            let pid = h.sessions.get(&id).map_or(0, |s| s.pid);
+            log(&format!("session {id} (pid {pid}): handover failed: {reason}"));
+            h.send(&Msg::HandoverFailed { id, reason });
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -782,14 +789,16 @@ fn hand_over(_host: &Shared, _id: u64) -> Result<(), String> {
 }
 
 /// Parks the reader, sends what it read as `Output` (past the window: the app takes it before
-/// it reads the fd), then `Handover` with the fd.
+/// it reads the fd), then `Handover` with the fd. The park is waited for with the host
+/// unlocked, so every other session goes on meanwhile.
 #[cfg(unix)]
 fn hand_over(host: &Shared, id: u64) -> Result<(), String> {
     // Typing queued before the request reaches the pty first, or the app's would pass it.
     let stop = Instant::now() + HANDOVER_WAIT;
-    let mut h = loop {
-        let h = host.lock().unwrap();
-        let Some(s) = h.sessions.get(&id) else { return Err("no such session".to_string()) };
+    let (parking, conn) = loop {
+        let mut h = host.lock().unwrap();
+        let conn = h.client.as_ref().map(|c| c.conn);
+        let Some(s) = h.sessions.get_mut(&id) else { return Err("no such session".to_string()) };
         let pty = match &s.pty {
             Some(p) if s.exited.is_none() => p,
             _ => return Err("the session has ended".to_string()),
@@ -797,12 +806,14 @@ fn hand_over(host: &Shared, id: u64) -> Result<(), String> {
         if !s.attached {
             return Err("the session is not attached".to_string());
         }
-        if s.parked {
+        if s.parked || s.handing {
             return Err("the session is already handed over".to_string());
         }
         let pending = pty.pending();
         if pending == 0 {
-            break h;
+            let parking = pty.ask_park()?;
+            s.handing = true;
+            break (parking, conn);
         }
         if Instant::now() >= stop {
             return Err(format!("{pending} bytes of typing still queued after {} ms", HANDOVER_WAIT.as_millis()));
@@ -810,9 +821,26 @@ fn hand_over(host: &Shared, id: u64) -> Result<(), String> {
         drop(h);
         std::thread::sleep(Duration::from_millis(1));
     };
-    let s = h.sessions.get_mut(&id).expect("looked up under this lock");
-    let p = s.pty.as_ref().expect("looked up under this lock");
-    let fd = p.park(HANDOVER_WAIT)?;
+    let parked = parking.wait(HANDOVER_WAIT);
+    let mut h = host.lock().unwrap();
+    let same = h.client.as_ref().map(|c| c.conn) == conn;
+    let Some(s) = h.sessions.get_mut(&id) else { return Err("the session ended during the handover".to_string()) };
+    s.handing = false;
+    parked?;
+    // What changed while the host was unlocked: the reader reads on, and no fd goes out.
+    let gone = match &s.pty {
+        Some(p) if s.exited.is_some() || !s.attached || !same => {
+            p.unpark();
+            Some(if same { "the session ended or was detached during the handover" } else { "the client left during the handover" })
+        }
+        Some(_) => None,
+        None => Some("the session ended during the handover"),
+    };
+    if let Some(why) = gone {
+        return Err(why.to_string());
+    }
+    let p = s.pty.as_ref().expect("checked above");
+    let fd = p.parked_fd()?;
     let mut msgs = Vec::new();
     drain(p, &mut s.ring, s.acked, true, false, id, &mut msgs);
     let offset = s.ring.end();
@@ -1072,7 +1100,7 @@ pub(crate) mod tests {
     }
 
     fn bare_session(attached: bool) -> Session {
-        Session { pty: None, ring: Ring::new(RING), pid: 1, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false }
+        Session { pty: None, ring: Ring::new(RING), pid: 1, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false, handing: false }
     }
 
     #[test]
@@ -1512,7 +1540,7 @@ pub(crate) mod tests {
             if on {
                 prompt.sample(true, Instant::now(), 0.0);
             }
-            Session { pty: None, ring: Ring::new(16), pid: 1, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached: true, pending: 0, prompt, acked: 0, exit_seen: None, parked: false }
+            Session { pty: None, ring: Ring::new(16), pid: 1, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached: true, pending: 0, prompt, acked: 0, exit_seen: None, parked: false, handing: false }
         };
         let mut h = Host { sessions: HashMap::new(), next_id: 3, client: None, instance: "t".into(), prompt_debounce: Some(0.2), events: Vec::new() };
         h.sessions.insert(1, session(true));
@@ -1531,7 +1559,7 @@ pub(crate) mod tests {
             let pty = crate::platform::pty::spawn(&api, crate::platform::by_os("cmd.exe /d /k", "env PS1=> ENV= /bin/sh -i"), 80, 24).unwrap();
             let pid = pty.pid();
             crate::test_tmp::track(pid);
-            Session { pty: Some(pty), ring: Ring::new(16), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false }
+            Session { pty: Some(pty), ring: Ring::new(16), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false, handing: false }
         };
         let mut h = Host { sessions: HashMap::new(), next_id: 4, client: None, instance: "t".into(), prompt_debounce: Some(0.2), events: Vec::new() };
         h.sessions.insert(1, session(true));
@@ -1560,7 +1588,7 @@ pub(crate) mod tests {
             let pty = crate::platform::pty::spawn(&api, cmd, 80, 24).unwrap();
             let pid = pty.pid();
             crate::test_tmp::track(pid);
-            Session { pty: Some(pty), ring: Ring::new(RING), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached: true, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false }
+            Session { pty: Some(pty), ring: Ring::new(RING), pid, cmdline: String::new(), cwd: String::new(), cols: 80, rows: 24, exited: None, attached: true, pending: 0, prompt: Default::default(), acked: 0, exit_seen: None, parked: false, handing: false }
         };
         let idle = crate::platform::by_os("cmd.exe /d /k", "env PS1=> ENV= /bin/sh -i");
         let client = |version| Some(Client { conn: 1, out: mpsc::channel().0, version });
@@ -1936,6 +1964,39 @@ pub(crate) mod tests {
         let mut want = typed;
         want.extend_from_slice(b"MARK");
         assert!(after == want.as_slice(), "the typing and the app's write crossed: {} bytes, MARK at {:?}", after.len(), after.windows(4).position(|w| w == b"MARK"));
+        c.send(&Msg::KillAll);
+    }
+
+    /// A reader slow to park holds up only its own session: every other session's typing and
+    /// output go on meanwhile.
+    #[cfg(unix)]
+    #[test]
+    fn a_slow_park_holds_up_no_other_session() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = Conn::open(&name);
+        c.hello();
+        let slow = c.launch("cat");
+        let other = c.launch("cat");
+        let host = HOSTS.lock().unwrap().iter().find(|(n, _)| *n == name).and_then(|(_, h)| h.upgrade()).expect("the host runs");
+        host.lock().unwrap().sessions[&slow].pty.as_ref().unwrap().delay_park_for_test(Duration::from_millis(800));
+        let asked = Instant::now();
+        c.send(&Msg::Direct { id: slow });
+        // Behind the Direct, in the same connection: typing for the other session.
+        c.send(&Msg::Write { id: other, bytes: b"ping\n".to_vec() });
+        let mut echo = None;
+        let handed = c.wait(|m| match m {
+            Msg::Output { id, bytes, .. } if *id == other && String::from_utf8_lossy(bytes).contains("ping") => {
+                echo.get_or_insert_with(|| asked.elapsed());
+                None
+            }
+            Msg::Handover { id, .. } if *id == slow => Some(asked.elapsed()),
+            Msg::HandoverFailed { reason, .. } => panic!("the handover failed: {reason}"),
+            _ => None,
+        });
+        let _fd = c.recv_fd();
+        let echo = echo.expect("the other session's echo came before the handover");
+        assert!(handed >= Duration::from_millis(800), "the park was not slow: {handed:?}");
+        assert!(echo < Duration::from_millis(400), "the other session waited {echo:?} for the park");
         c.send(&Msg::KillAll);
     }
 
