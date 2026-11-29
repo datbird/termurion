@@ -313,13 +313,14 @@ impl Frame {
     }
 
     /// Where `m` is now: moved by what was put in before it since it was marked. Rows deferred
-    /// before the mark belong before it; rows deferred after it, after it.
+    /// before the mark belong before it, and a backdrop goes under everything; rows deferred
+    /// after it belong after it, wherever their slot is (a list that shrank in between settled
+    /// first, so only defer order decides).
     pub fn at(&self, m: Mark) -> usize {
         let mut at = m.at;
         for i in &self.pending.log[m.log..] {
-            let (slot, added) = (i.at.get(m.list), i.added.get(m.list));
-            if slot < at || (slot == at && i.seq.is_none_or(|s| s < m.defers)) {
-                at += added;
+            if i.seq.is_none_or(|s| s < m.defers) {
+                at += i.added.get(m.list);
             }
         }
         at
@@ -731,17 +732,46 @@ mod tests {
     #[test]
     fn no_frame_place_is_a_bare_length() {
         let lists = ["backgrounds", "quads", "images", "rows", "glyphs", "overlay", "underlines", "strikes", "popups", "scrollbars"];
-        let bare = |body: &str| lists.iter().any(|l| body.contains(&format!("frame.{l}.len()")));
         let mut bad = Vec::new();
-        let app_dir = concat!(env!("CARGO_MANIFEST_DIR"), "/src/app");
-        let mut files: Vec<(String, String)> = std::fs::read_dir(app_dir).unwrap().filter_map(|e| e.ok()).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "rs")).map(|p| (p.display().to_string(), std::fs::read_to_string(&p).unwrap())).collect();
-        files.push(("src/flicker.rs".into(), include_str!("../flicker.rs").to_string()));
-        for (path, text) in &files {
-            let live = text.split("#[cfg(test)]").next().unwrap();
-            if bare(&squeezed(live)) {
-                bad.push(path.clone());
+        // Every drawer: each source file outside the scene and the renderers (which read a
+        // settled frame) that takes a `Frame` to draw into. Any name bound to a frame counts.
+        let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+        let mut files = Vec::new();
+        let mut dirs = vec![std::path::PathBuf::from(src)];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(&d).unwrap().filter_map(|e| e.ok()) {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    files.push(p);
+                }
             }
         }
+        let framed = regex::Regex::new(r"(\w+)\s*:\s*&\s*(?:mut\s+)?(?:crate::)?(?:scene::)?Frame\b|let\s+(?:mut\s+)?(\w+)\s*(?::[^=;]*)?=\s*(?:crate::)?(?:scene::)?Frame\s*(?:::default\(\)|\{)").unwrap();
+        let drawers = files.iter().filter(|p| {
+            let name = p.file_name().unwrap().to_string_lossy();
+            !(name == "scene.rs" || name.starts_with("render") || name.ends_with("tests.rs"))
+        });
+        let mut seen = 0;
+        for path in drawers {
+            let text = std::fs::read_to_string(path).unwrap();
+            let live = text.split("#[cfg(test)]\nmod ").next().unwrap();
+            let mut names: Vec<&str> = framed.captures_iter(live).filter_map(|c| c.get(1).or(c.get(2)).map(|m| m.as_str())).collect();
+            names.sort_unstable();
+            names.dedup();
+            if names.is_empty() {
+                continue;
+            }
+            seen += 1;
+            let live = squeezed(live);
+            for n in &names {
+                if lists.iter().any(|l| live.contains(&format!("{n}.{l}.len()"))) {
+                    bad.push(format!("{} ({n})", path.display()));
+                }
+            }
+        }
+        assert!(seen >= 30, "the scan found only {seen} drawers");
         // The scene functions that may settle, followed through the calls between them.
         let fns = scene_fns();
         let mut settles: Vec<String> = fns.iter().filter(|(_, b)| b.contains("frame.settle();")).map(|(n, _)| n.clone()).collect();
@@ -766,9 +796,11 @@ mod tests {
     /// Places kept across a settle still name the same item. The frame build's order with the
     /// parse thread on (panes deferred) and off (every pane at once): a deferred pane A in the
     /// default face, then pane B in its own face (badge, the retag mark, B drawn at once, an info
-    /// bar over it, the retag), then a deferred pane C, its find bar (the click rectangle is the
-    /// bar's first quad) and a popup over everything. Both ways give the same quads, the same
-    /// faces on every row and the same find bar rectangle.
+    /// bar over it, the retag), then deferred panes C and D waiting at the find bar (the click
+    /// rectangle is the bar's first quad), pane E waiting at a see-through backdrop, and a popup
+    /// over everything. A mark taken at the frame's start and marks taken before the backdrop
+    /// span all of it. Both ways give the same quads, the same faces on every row, the same find
+    /// bar rectangle and the same items at the marks.
     #[test]
     fn places_kept_across_a_settle_name_the_same_item() {
         let all = cases();
@@ -777,8 +809,11 @@ mod tests {
         let b = Case { focused: false, rect: Rect { x: 400.0, ..RECT }, ..pick("selection").clone_case() };
         let c = Case { rect: Rect { y: 300.0, ..RECT }, ..pick("highlights").clone_case() };
         let face_b = 7;
+        let d = Case { focused: false, rect: Rect { x: 400.0, y: 300.0, ..RECT }, ..pick("cjk-rtl").clone_case() };
+        let e = Case { focused: false, rect: Rect { y: 600.0, ..RECT }, ..pick("box-and-powerline").clone_case() };
         let build = |threaded: bool, b_deferred: bool| {
             let mut f = Frame::default();
+            let start = f.mark(List::Quads);
             around(&mut f, 0.0);
             if threaded { later(&mut f, &a, Box::default(), None) } else { now(&mut f, &a, None) }
             // Pane B: the badge keeps the default face, the rows after the mark take B's.
@@ -796,19 +831,32 @@ mod tests {
             for row in f.rows[from..].iter_mut().filter(|r| r.face == crate::render::DEFAULT_FACE) {
                 row.face = face_b;
             }
+            // Two panes wait at the find bar (C and D), and a mark at the frame's start and one
+            // before the backdrop span everything after.
             if threaded { later(&mut f, &c, Box::default(), None) } else { now(&mut f, &c, None) }
+            around(&mut f, 3.0);
+            if threaded { later(&mut f, &d, Box::default(), None) } else { now(&mut f, &d, None) }
             let bar = FindBar { query: "line", count: "1 of 9", mode: "Case", error: false, notice: None, progress: None, selection: rgb(1, 2, 3) };
             let first_quad = f.mark(List::Quads);
             find_bar(&mut f, &bar, c.rect, CELL);
             let find_rect = f.quads.get(f.at(first_quad)).map(|q| q.rect);
+            // E waits at the backdrop, which goes under every quad.
+            if threaded { later(&mut f, &e, Box::default(), None) } else { now(&mut f, &e, None) }
+            let before_backdrop = f.mark(List::Quads);
+            let backdrop_mark_rows = f.mark(List::Rows);
+            f.prepend_quads(vec![Quad { rect: RECT, color: [0.0, 0.0, 0.0, 0.5] }; 4]);
+            around(&mut f, 4.0);
             cut_out(&mut f, Rect { x: 100.0, y: 100.0, w: 200.0, h: 80.0 }, 20.0);
             f.settle();
-            (f, find_rect)
+            let spans = [f.at(start), f.at(before_backdrop), f.at(backdrop_mark_rows)];
+            let named = (f.quads.get(spans[0]).copied(), f.quads.get(spans[1]).copied(), f.rows.get(spans[2]).map(|r| r.x));
+            (f, (find_rect, named))
         };
         for b_deferred in [false, true] {
             let (want, want_rect) = build(false, b_deferred);
             let (got, got_rect) = build(true, b_deferred);
-            assert_eq!(got_rect, want_rect, "the find bar's rectangle (B deferred {b_deferred})");
+            assert_eq!(got_rect.0, want_rect.0, "the find bar's rectangle (B deferred {b_deferred})");
+            assert_eq!(got_rect.1, want_rect.1, "the start and backdrop marks (B deferred {b_deferred})");
             assert_eq!(got.quads, want.quads, "the quads (B deferred {b_deferred})");
             let faces = |f: &Frame| f.rows.iter().map(|r| r.face).collect::<Vec<_>>();
             assert_eq!(faces(&got), faces(&want), "each row's face (B deferred {b_deferred})");
