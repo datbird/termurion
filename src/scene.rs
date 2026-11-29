@@ -12,6 +12,9 @@ use crate::palette::{Rgb, rgb};
 use crate::scene_rows::{RowCache, RowKey, RowOut};
 use crate::screen::Screen;
 
+mod frame_copy;
+pub use frame_copy::{Deferred, KeptHighlights, PaneCopy, shows_images};
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quad {
     pub rect: Rect,
@@ -143,7 +146,7 @@ pub struct CellGlyph {
 }
 
 /// Draw order: `quads`, then `images`, then `rows`, then `underlines` and `strikes`, then `overlay`.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Frame {
     pub clear: [f32; 4],
     /// Background images, drawn before everything else.
@@ -176,6 +179,32 @@ pub struct Frame {
     pub fade: f32,
     /// What render plugins read: the focused pane's cursor and colors (else the first pane's).
     pub fx: Option<FxPane>,
+    /// Panes whose rows are built after the parse thread is let go (`Frame::defer`).
+    pub(crate) pending: frame_copy::Pending,
+}
+
+/// Every field but `pending`, as `derive(Debug)` prints them (the baselines are this text).
+impl std::fmt::Debug for Frame {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Frame { clear, backgrounds, quads, images, rows, glyphs, overlay, underlines, strikes, gap_underlines, popups, scrollbars, face_heights, fade, fx, pending: _ } = self;
+        f.debug_struct("Frame")
+            .field("clear", clear)
+            .field("backgrounds", backgrounds)
+            .field("quads", quads)
+            .field("images", images)
+            .field("rows", rows)
+            .field("glyphs", glyphs)
+            .field("overlay", overlay)
+            .field("underlines", underlines)
+            .field("strikes", strikes)
+            .field("gap_underlines", gap_underlines)
+            .field("popups", popups)
+            .field("scrollbars", scrollbars)
+            .field("face_heights", face_heights)
+            .field("fade", fade)
+            .field("fx", fx)
+            .finish()
+    }
 }
 
 /// The pane the render plugin uniforms describe (`render_fx`).
@@ -259,6 +288,7 @@ impl Default for Frame {
             face_heights: Vec::new(),
             fade: 1.0,
             fx: None,
+            pending: Default::default(),
         }
     }
 }
@@ -1461,6 +1491,8 @@ pub fn cursor_guide(frame: &mut Frame, rect: Rect, cell: (f32, f32), row: usize,
 /// `rowIsRepeat:`). A block wider than the column extends left over the text, which then stops
 /// where the block starts (`frameForStringGivenWidth:`, `x = MAX(0, maxX - w)`); it is never cut.
 pub fn timestamps(frame: &mut Frame, labels: &[(usize, String)], rect: Rect, cell: (f32, f32), column: Option<Rect>, colors: (Rgb, Rgb)) {
+    // It changes what the frame holds: deferred rows go in first.
+    frame.settle();
     let (cw, ch) = cell;
     let (fg, bg) = colors;
     let span = |text: &str| Span { text: text.to_string(), color: fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
@@ -1582,8 +1614,13 @@ fn match_text(bg: Rgb) -> Rgb {
 
 /// What one pane draws with: everything the rows share, so each row can be built on its own.
 struct RowCtx<'a> {
-    screen: &'a Screen,
-    term: &'a alacritty_terminal::Term<crate::screen::Listener>,
+    /// The pane's rows: its screen's, or a copy (`PaneCopy`).
+    rows: Rows<'a>,
+    images: Option<&'a crate::images::Store>,
+    /// alacritty's selection (a visual selection's runs).
+    term_selection: Option<&'a alacritty_terminal::selection::Selection>,
+    blink_allowed: bool,
+    normalization: crate::encoding::Form,
     rect: Rect,
     cell: (f32, f32),
     look: &'a CursorLook,
@@ -1623,7 +1660,8 @@ impl RowCtx<'_> {
 /// The looks of one viewport row's cells in display order, into `looks` (emptied first).
 /// Pictures go to `images` and the hovered cells' (visual) columns to `hovered`.
 fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, hovered: &mut Vec<usize>, looks: &mut Vec<CellLook>) {
-    let RowCtx { screen, term, rect, look, draw, highlights, palette, history, display_offset, cols, block_cursor, cursor_at, cursor_text, bg_brightness, .. } = *cx;
+    let RowCtx { rect, look, draw, highlights, palette, history, display_offset, cols, block_cursor, cursor_at, cursor_text, bg_brightness, .. } = *cx;
+    let cells = cx.rows.row(row);
     let (cw, ch) = cx.cell;
     // Thin Strokes on Dark Backgrounds is decided per cell: the cell's background is darker than
     // its text (`iTermTextDrawingHelper.m:3045`, `iTermMetalPerFrameState.m:2186`).
@@ -1633,7 +1671,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
     looks.reserve(cols);
     for col in 0..cols {
         let point = alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(row as i32 - display_offset), alacritty_terminal::index::Column(col));
-        let c = &term.grid()[point];
+        let c = &cells[col];
         let (raw_fg, raw_bg) = palette.cell(c.fg, c.bg, c.flags);
         // Minimum contrast adjusts the raw text color against the raw background, before Cursor
         // Boost mutes and Dim Only Text dims (`iTermColorMap.m:318-360`). Block characters
@@ -1690,7 +1728,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
         let mut selected = false;
         // A visual selection (bidi rows) is its runs inside the hull.
         let in_extra = || cx.extra_runs[row].iter().any(|&(a, b)| col >= a && col <= b);
-        if (cx.selection.is_some_and(|s| s.contains(point)) && term.selection.as_ref().is_none_or(|s| s.covers(point))) || in_extra() {
+        if (cx.selection.is_some_and(|s| s.contains(point)) && cx.term_selection.is_none_or(|s| s.covers(point))) || in_extra() {
             // The text is adjusted against the selection color; `fg` is already muted otherwise.
             fg = match palette.selected_text {
                 Some(t) => crate::cursor_look::mute(adjust(t, palette.selection), palette.bg, look.boost),
@@ -1710,7 +1748,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             fg = if look.alpha < 1.0 { blend(fg, cursor_text, look.alpha) } else { cursor_text };
         }
         if let Some(t) = c.image()
-            && let Some(img) = screen.images.by_id.get(&t.image) {
+            && let Some(img) = cx.images.and_then(|i| i.by_id.get(&t.image)) {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
                 // Row-relative, like every row: `RowOut::place` moves it down.
                 let r = Rect { x: rect.x + col as f32 * cw, y: frac, w: cw, h: ch };
@@ -1721,7 +1759,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
         // Blinking text hides in the off phase when the profile allows it
         // (`iTermMetalPerFrameState.m:1691`); the background keeps drawing, and so do the
         // neighbors' lines, but the cell's own underline and strikethrough go with its glyph.
-        let blink_off = screen.blink_allowed && c.flags.contains(Flags::BLINK) && !highlights.is_none_or(|h| h.text_blink_on);
+        let blink_off = cx.blink_allowed && c.flags.contains(Flags::BLINK) && !highlights.is_none_or(|h| h.text_blink_on);
         let mut text = crate::cell_text::CellText::new();
         if hidden || blink_off {
             text.push(' ');
@@ -1739,7 +1777,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
         // color is faint too (`iTermMetalPerFrameState.m:1613-1620`), nothing else touches it.
         // The cell's text in the profile's Unicode Normalization form, before anything below
         // classifies it (S1: `cell_level`, `cell_mask`, the box-glyph and ligature tests).
-        text.normalize(screen.normalization);
+        text.normalize(cx.normalization);
         let (style, strike) = crate::underline::style_for(c.flags, !hover && c.hyperlink().is_some(), draw.underline_hyperlinks);
         let sgr = c.underline_color().map(|u| {
             let u = palette.color(u);
@@ -1969,8 +2007,8 @@ fn row_context(cx: &RowCtx, focused: bool) -> u64 {
     hash_debug(&mut h, &DrawPrefs { fx_rules: None, fx_find: None, ..cx.draw.clone() });
     cx.look.boost.to_bits().hash(&mut h);
     hash_debug(&mut h, cx.palette);
-    cx.screen.blink_allowed.hash(&mut h);
-    hash_debug(&mut h, &cx.screen.normalization);
+    cx.blink_allowed.hash(&mut h);
+    hash_debug(&mut h, &cx.normalization);
     match cx.highlights {
         None => 0u8.hash(&mut h),
         Some(hl) => {
@@ -2023,7 +2061,7 @@ fn row_extra(cx: &RowCtx, row: usize, frac: f32) -> u64 {
         if sel.start.line.0 <= line && line <= sel.end.line.0 {
             for col in 0..cx.cols {
                 let point = Point::new(Line(line), Column(col));
-                if sel.contains(point) && cx.term.selection.as_ref().is_none_or(|s| s.covers(point)) {
+                if sel.contains(point) && cx.term_selection.is_none_or(|s| s.covers(point)) {
                     (4u8, col).hash(&mut h);
                     any = true;
                 }
@@ -2039,8 +2077,8 @@ fn row_extra(cx: &RowCtx, row: usize, frac: f32) -> u64 {
     }
     frac.to_bits().hash(&mut h);
     // The blink phase moves with the cursor's, so only a row that blinks may depend on it.
-    if cx.screen.blink_allowed {
-        let cells = &cx.term.grid()[Line(row as i32 - cx.display_offset)][..];
+    if cx.blink_allowed {
+        let cells = cx.rows.row(row);
         if cells.iter().any(|c| c.flags.contains(Flags::BLINK)) {
             cx.highlights.is_none_or(|hl| hl.text_blink_on).hash(&mut h);
         }
@@ -2048,67 +2086,85 @@ fn row_extra(cx: &RowCtx, row: usize, frac: f32) -> u64 {
     std::hash::Hasher::finish(&h)
 }
 
-#[allow(clippy::too_many_arguments)] // a parameter struct would only move the list; callers pass the pieces they already hold
-#[allow(clippy::single_range_in_vec_init)] // a one-element range list is what this API takes (or what the test expects)
-pub fn pane_with(
-    frame: &mut Frame,
-    screen: &Screen,
-    rect: Rect,
-    cell: (f32, f32),
-    focused: bool,
-    look: &CursorLook,
-    draw: &DrawPrefs,
-    highlights: Option<&Highlights>,
-    face: u16,
-    rows: Option<&mut RowCache>,
-) {
-    let history = screen.term().grid().history_size() as i32;
-    // Underlines and strikethrough come from the cells' flags (`CellLook.ul`); the Win-click
-    // target under the pointer gets a solid line in the link color.
-    let mut hovered: Vec<(usize, usize)> = Vec::new();
-    let (cw, ch) = cell;
-    if face != crate::render::DEFAULT_FACE && !frame.face_heights.iter().any(|(f, _)| *f == face) {
-        frame.face_heights.push((face, ch));
+/// What a pane's frame reads from its screen besides the cells of its rows: the sizes, the
+/// live selection, the cursor and what the render plugins read. `read_pane` takes it while the
+/// pane is locked, so the rows can be built later from a copy (`PaneCopy`).
+#[derive(Clone, Debug)]
+struct PaneRead {
+    history: i32,
+    display_offset: i32,
+    cols: usize,
+    lines: usize,
+    selection: Option<alacritty_terminal::selection::SelectionRange>,
+    shape: CursorShape,
+    /// The cursor's own cell (`cursor_cell`), and the painted one an effect finds for a hidden one.
+    own_cursor: Option<(usize, usize, bool)>,
+    painted: Option<(usize, usize, bool)>,
+    /// The cursor's logical cell, and where it draws once its row is in display order.
+    cursor_at: Option<(usize, usize)>,
+    cursor: Option<(usize, usize)>,
+    wide_cursor: bool,
+    block_cursor: bool,
+    cursor_box: Rgb,
+    cursor_text: Rgb,
+    /// The pane the render plugins read, when this pane is the one they describe.
+    fx: Option<FxPane>,
+}
+
+impl Default for PaneRead {
+    fn default() -> Self {
+        PaneRead { history: 0, display_offset: 0, cols: 0, lines: 0, selection: None, shape: CursorShape::Hidden, own_cursor: None, painted: None, cursor_at: None, cursor: None, wide_cursor: false, block_cursor: false, cursor_box: rgb(0, 0, 0), cursor_text: rgb(0, 0, 0), fx: None }
     }
-    let term = screen.term();
-    let fx_palette;
-    let palette = match draw.fx_cursor {
-        Some(preset) => {
-            let mut p = screen.palette.clone();
-            p.cursor = term.colors()[alacritty_terminal::vte::ansi::NamedColor::Cursor as usize].unwrap_or(preset);
-            fx_palette = p;
-            &fx_palette
+}
+
+/// The rows a pane's frame is built from: the screen's grid, or a copy of its visible rows.
+#[derive(Clone, Copy)]
+enum Rows<'a> {
+    Live(&'a alacritty_terminal::grid::Grid<alacritty_terminal::term::cell::Cell>, i32),
+    Copy(&'a [Vec<alacritty_terminal::term::cell::Cell>]),
+}
+
+impl<'a> Rows<'a> {
+    /// The cells of viewport row `row`.
+    fn row(self, row: usize) -> &'a [alacritty_terminal::term::cell::Cell] {
+        match self {
+            Rows::Live(grid, offset) => &grid[alacritty_terminal::index::Line(row as i32 - offset)][..],
+            Rows::Copy(rows) => &rows[row],
         }
-        None => &screen.palette,
-    };
+    }
+}
+
+/// What the rows read from the screen besides their cells.
+struct Src<'a> {
+    rows: Rows<'a>,
+    /// Inline images by id; a copy has none (a pane showing one is never copied).
+    images: Option<&'a crate::images::Store>,
+    /// alacritty's selection, for a visual selection's runs.
+    term_selection: Option<&'a alacritty_terminal::selection::Selection>,
+    blink_allowed: bool,
+    normalization: crate::encoding::Form,
+}
+
+/// Reads what the frame needs from `screen` besides the rows' cells, and fills `orders` with each
+/// row's display order. `fx_wanted`: this pane is the one the render plugins describe.
+#[allow(clippy::too_many_arguments)] // the pieces `pane_with` was given
+fn read_pane(screen: &Screen, palette: &crate::palette::Palette, rect: Rect, cell: (f32, f32), focused: bool, look: &CursorLook, draw: &DrawPrefs, key_cursor: bool, fx_wanted: bool, orders: &mut Vec<Option<std::sync::Arc<crate::bidi::Order>>>) -> PaneRead {
+    let term = screen.term();
+    let history = term.grid().history_size() as i32;
+    let (cw, ch) = cell;
     let (cols, lines) = (term.columns(), term.screen_lines());
     let content = term.renderable_content();
-    // The extra selections' columns on each visible row, computed once per frame.
-    let first_row = (history - content.display_offset as i32).max(0) as usize;
-    let mut extra_runs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); lines];
-    for sub in highlights.map_or(&[][..], |h| h.selections) {
-        let (from, to) = (sub.start.row.max(first_row), sub.end.row.min(first_row + lines.saturating_sub(1)));
-        for row in from..=to {
-            if let Some(span) = crate::seltext::row_span(sub, row, cols) {
-                extra_runs[row - first_row].push(span);
-            }
-        }
-    }
-    // Cursor Hidden When Unfocused (`iTermTextDrawingHelper.m:4254-4256`).
-    let key_cursor = highlights.is_some_and(|h| h.key_cursor);
     // A composition in progress replaces the terminal cursor (`iTermTextDrawingHelper.m:4267`),
     // except at a password prompt, where the key glyph is the cursor (P11).
     let ime = look.ime.as_ref().filter(|_| !key_cursor);
     // The cursor's logical cell; `cursor` below is where it draws once rows are in display order.
     // While an effect runs, Claude Code's painted cursor stands in for a hidden real one, so the
     // effects find a cursor in their color (`painted_cursor`).
-    let painted = (draw.fx_cursor.is_some() && focused && ime.is_none() && cursor_cell(screen).is_none()).then(|| effects_cursor(screen, draw.fx_find.as_deref().unwrap_or(shell_rules()))).flatten();
+    let own_cursor = cursor_cell(screen);
+    let painted = (draw.fx_cursor.is_some() && focused && ime.is_none() && own_cursor.is_none()).then(|| effects_cursor(screen, draw.fx_find.as_deref().unwrap_or(shell_rules()))).flatten();
     let shape = if painted.is_some() { CursorShape::Block } else { content.cursor.shape };
-    let cursor_at = cursor_cell(screen).or(painted).filter(|_| ime.is_none() && look.visible && look.alpha > CURSOR_MIN_ALPHA && !(look.hide_unfocused && !focused)).map(|(row, col, _)| (row, col));
-    let wide_cursor = cursor_cell(screen).or(painted).is_some_and(|(_, _, w)| w);
-    let bg_brightness = crate::tab_theme::perceived(palette.bg);
-    let bg_alpha = highlights.map_or(1.0, |h| h.bg_alpha);
-    let opaque_colors = highlights.is_some_and(|h| h.opaque_colors);
+    let cursor_at = own_cursor.or(painted).filter(|_| ime.is_none() && look.visible && look.alpha > CURSOR_MIN_ALPHA && !(look.hide_unfocused && !focused)).map(|(row, col, _)| (row, col));
+    let wide_cursor = own_cursor.or(painted).is_some_and(|(_, _, w)| w);
     let block_cursor = !key_cursor && focused && shape == CursorShape::Block;
     // Smart Cursor Color: a focused box only (`iTermMetalPerFrameState.m:455-490`). The cell's
     // own colors and its neighbors' backgrounds come before selection and match highlights.
@@ -2130,20 +2186,154 @@ pub fn pane_with(
     });
     let cursor_box = smart_box.map_or(palette.cursor, |(b, _)| b);
     let cursor_text = smart_box.map_or(palette.cursor_text, |(_, t)| t);
-
     // Each row's display order (right-to-left text); None draws it as it is. A row is its own
     // line of program output: nothing here moves a cell to another row.
-    let display_offset = content.display_offset as i32;
+    let display_offset_u = content.display_offset;
+    let display_offset = display_offset_u as i32;
+    orders.clear();
+    orders.extend((0..lines).map(|row| screen.row_order(row as i32 - display_offset).filter(|o| o.lut.len() <= cols)));
+    let visual_col = |row: usize, col: usize| orders.get(row).and_then(|o| o.as_ref()).and_then(|o| o.lut.get(col)).map_or(col, |&v| v as usize);
+    let cursor = cursor_at.map(|(row, col)| (row, visual_col(row, col)));
+    let fx = fx_wanted.then(|| {
+        use crate::render_fx::style;
+        let fx_cursor = cursor.filter(|_| !key_cursor).map(|(row, col)| {
+            let origin = (rect.x, rect.y);
+            let block = box_rect(&look.geometry, origin, cell, row, col, wide_cursor);
+            let solid = cursor_rect(&look.geometry, shape, origin, cell, row, col, wide_cursor);
+            let (r, kind) = match shape {
+                CursorShape::Beam => (solid, style::BAR),
+                CursorShape::Underline => (solid, style::UNDERLINE),
+                CursorShape::HollowBlock => (block, style::BLOCK_HOLLOW),
+                _ if !focused => (block, style::BLOCK_HOLLOW),
+                _ => (block, style::BLOCK),
+            };
+            let c = palette.cursor;
+            crate::render_fx::Cursor { rect: [r.x, r.y, r.w, r.h], color: [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0], style: kind, visible: true }
+        });
+        let program_cursor = term.colors()[alacritty_terminal::vte::ansi::NamedColor::Cursor as usize];
+        let rules = draw.fx_rules.as_deref().unwrap_or(shell_rules());
+        let input_box = cursor.and_then(|(row, col)| {
+            let pane = pane_cols(term, display_offset_u, row, col);
+            let whole = (0, term.columns().saturating_sub(1));
+            let mid = |r: usize| rect.y + r as f32 * ch + ch / 2.0;
+            let lines_in = |pane: (usize, usize)| {
+                let box_row = |r: usize| box_line(term, display_offset_u, r, pane, &rules.boxes);
+                let split = pane != whole;
+                let bottom = (row + 1..lines.min(row + 1 + rules.boxes.bottom_within)).find(|&r| box_row(r))?;
+                let top = (0..row).rev().find(|&r| box_row(r))?;
+                if split && !pane_walled(term, display_offset_u, pane, top, bottom) {
+                    return None;
+                }
+                // In a split pane the lines stop at the pane's edges.
+                let (left, right) = if split { (rect.x + pane.0 as f32 * cw, rect.x + (pane.1 + 1) as f32 * cw) } else { (0.0, 0.0) };
+                Some(InputBox { top: mid(top), bottom: mid(bottom), kind: BoxKind::Lines, left, right })
+            };
+            // A tall rounded box has `│` columns that look like a border: when the pane finds
+            // nothing, the whole width is judged as before.
+            let lines_box = if matches!(rules.boxes.kind, BoxKindRule::Lines | BoxKindRule::Either) { lines_in(pane).or_else(|| if pane != whole { lines_in(whole) } else { None }) } else { None };
+            // A line box wins over a band.
+            lines_box.or_else(|| {
+                if !matches!(rules.boxes.kind, BoxKindRule::Band | BoxKindRule::Either) {
+                    return None;
+                }
+                let (top, bottom, left, right, half) = band_box(term, palette, display_offset_u, row, col, pane, &rules.boxes)?;
+                let bottom_px = if half { mid(bottom) } else { rect.y + (bottom + 1) as f32 * ch };
+                Some(InputBox { top: rect.y + top as f32 * ch, bottom: bottom_px, kind: BoxKind::Band, left: rect.x + left as f32 * cw, right: rect.x + (right + 1) as f32 * cw })
+            })
+        });
+        let prompt_mark = cursor.and_then(|(row, col)| {
+            let pane = pane_cols(term, display_offset_u, row, col);
+            prompt_mark_cell(term, display_offset_u, rules, (row, col), pane, input_box.as_ref(), (rect.x, rect.y), (cw, ch))
+        });
+        FxPane {
+            cursor: fx_cursor,
+            focused,
+            bg: palette.bg,
+            fg: palette.fg,
+            cursor_color: palette.cursor,
+            program_cursor,
+            cursor_text: palette.cursor_text,
+            selection: palette.selection,
+            selected_text: palette.selected_text,
+            ansi: palette.ansi,
+            input_box,
+            prompt_mark,
+        }
+    });
+    PaneRead { history, display_offset, cols, lines, selection: content.selection, shape, own_cursor, painted, cursor_at, cursor, wide_cursor, block_cursor, cursor_box, cursor_text, fx }
+}
+
+#[allow(clippy::too_many_arguments)] // a parameter struct would only move the list; callers pass the pieces they already hold
+pub fn pane_with(
+    frame: &mut Frame,
+    screen: &Screen,
+    rect: Rect,
+    cell: (f32, f32),
+    focused: bool,
+    look: &CursorLook,
+    draw: &DrawPrefs,
+    highlights: Option<&Highlights>,
+    face: u16,
+    rows: Option<&mut RowCache>,
+) {
+    let term = screen.term();
+    let fx_palette;
+    let palette = match draw.fx_cursor {
+        Some(preset) => {
+            let mut p = screen.palette.clone();
+            p.cursor = term.colors()[alacritty_terminal::vte::ansi::NamedColor::Cursor as usize].unwrap_or(preset);
+            fx_palette = p;
+            &fx_palette
+        }
+        None => &screen.palette,
+    };
     // Rows are reused only with a cache and the setting on; the cache also lends its buffers
     // (the orders, and the looks `build_row` fills) so a frame allocates neither.
     let mut cache = rows.filter(|_| draw.reuse_rows);
     let mut orders = cache.as_deref_mut().map(|c| std::mem::take(&mut c.orders)).unwrap_or_default();
-    orders.clear();
-    orders.extend((0..lines).map(|row| screen.row_order(row as i32 - display_offset).filter(|o| o.lut.len() <= cols)));
+    let read = read_pane(screen, palette, rect, cell, focused, look, draw, highlights.is_some_and(|h| h.key_cursor), focused || frame.fx.is_none(), &mut orders);
+    let src = Src { rows: Rows::Live(term.grid(), read.display_offset), images: Some(&screen.images), term_selection: term.selection.as_ref(), blink_allowed: screen.blink_allowed, normalization: screen.normalization };
+    build_pane(frame, &src, &read, &orders, palette, rect, cell, focused, look, draw, highlights, face, cache.as_deref_mut());
+    // Hand the orders back, emptied, for the next frame.
+    if let Some(c) = cache {
+        orders.clear();
+        c.orders = orders;
+    }
+}
+
+/// Draws a pane's rows, cursor and highlights from what `read_pane` read and the rows in `src`
+/// (the screen's own, or a copy). It reads no screen.
+#[allow(clippy::too_many_arguments)]
+#[allow(clippy::single_range_in_vec_init)]
+fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<std::sync::Arc<crate::bidi::Order>>], palette: &crate::palette::Palette, rect: Rect, cell: (f32, f32), focused: bool, look: &CursorLook, draw: &DrawPrefs, highlights: Option<&Highlights>, face: u16, mut cache: Option<&mut RowCache>) {
+    let PaneRead { history, display_offset, cols, lines, shape, own_cursor, painted, cursor_at, cursor, wide_cursor, block_cursor, cursor_box, cursor_text, .. } = *read;
+    // Underlines and strikethrough come from the cells' flags (`CellLook.ul`); the Win-click
+    // target under the pointer gets a solid line in the link color.
+    let mut hovered: Vec<(usize, usize)> = Vec::new();
+    let (cw, ch) = cell;
+    if face != crate::render::DEFAULT_FACE && !frame.face_heights.iter().any(|(f, _)| *f == face) {
+        frame.face_heights.push((face, ch));
+    }
+    // The extra selections' columns on each visible row, computed once per frame.
+    let first_row = (history - display_offset).max(0) as usize;
+    let mut extra_runs: Vec<Vec<(usize, usize)>> = vec![Vec::new(); lines];
+    for sub in highlights.map_or(&[][..], |h| h.selections) {
+        let (from, to) = (sub.start.row.max(first_row), sub.end.row.min(first_row + lines.saturating_sub(1)));
+        for row in from..=to {
+            if let Some(span) = crate::seltext::row_span(sub, row, cols) {
+                extra_runs[row - first_row].push(span);
+            }
+        }
+    }
+    // Cursor Hidden When Unfocused (`iTermTextDrawingHelper.m:4254-4256`).
+    let key_cursor = highlights.is_some_and(|h| h.key_cursor);
+    let ime = look.ime.as_ref().filter(|_| !key_cursor);
+    let bg_brightness = crate::tab_theme::perceived(palette.bg);
+    let bg_alpha = highlights.map_or(1.0, |h| h.bg_alpha);
+    let opaque_colors = highlights.is_some_and(|h| h.opaque_colors);
     let scratch = cache.as_deref_mut().map(|c| std::cell::RefCell::new(std::mem::take(c.scratch())));
     let visual_col = |row: usize, col: usize| orders.get(row).and_then(|o| o.as_ref()).and_then(|o| o.lut.get(col)).map_or(col, |&v| v as usize);
-    let cursor = cursor_at.map(|(row, col)| (row, visual_col(row, col)));
-    let cx = RowCtx { screen, term, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: content.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders: &orders, scratch: scratch.as_ref() };
+    let cx = RowCtx { rows: src.rows, images: src.images, term_selection: src.term_selection, blink_allowed: src.blink_allowed, normalization: src.normalization, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: read.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders, scratch: scratch.as_ref() };
     // These rows are always built: the
     // cursor's, the ones beside it when Smart Cursor Color looks at its neighbors, the ones under
     // the IME popup and any in a display order.
@@ -2157,7 +2347,7 @@ pub fn pane_with(
                 *f = true;
             }
         };
-        for r in [cursor_cell(screen).or(painted).map(|(r, _, _)| r), cursor_at.map(|(r, _)| r)].into_iter().flatten() {
+        for r in [own_cursor.or(painted).map(|(r, _, _)| r), cursor_at.map(|(r, _)| r)].into_iter().flatten() {
             mark(r);
             if look.smart.is_some() {
                 mark(r + 1);
@@ -2180,7 +2370,7 @@ pub fn pane_with(
         if let (Some(cache), Some(context)) = (cache.as_deref_mut(), context)
             && !fresh[row]
         {
-            let cells = &term.grid()[alacritty_terminal::index::Line(row as i32 - display_offset)][..];
+            let cells = cx.rows.row(row);
             let extra = row_extra(&cx, row, frac);
             // A kept row was not an image row, and a clean row has not become one.
             if let Some(kept) = clean.as_ref().filter(|c| c[row]).and_then(|_| cache.kept(row, context, extra)) {
@@ -2206,7 +2396,7 @@ pub fn pane_with(
     }
 
     if let Some(h) = highlights {
-        let top = history - content.display_offset as i32;
+        let top = history - display_offset;
         for (p, label) in h.labels {
             let row = p.row as i32 - top;
             if row >= 0 && (row as usize) < lines {
@@ -2219,7 +2409,7 @@ pub fn pane_with(
     }
     let underline_y = |row: usize| rect.y + row as f32 * ch + ch - 1.0;
     if let Some(h) = highlights {
-        let top = history - content.display_offset as i32;
+        let top = history - display_offset;
         for (m, label) in h.notes {
             // iTerm2: a 1 px yellow line 2 px above the row's bottom under each annotated cell.
             // Only the rows on screen, and only columns inside the pane.
@@ -2322,71 +2512,8 @@ pub fn pane_with(
         }
     }
 
-    if focused || frame.fx.is_none() {
-        use crate::render_fx::style;
-        let fx_cursor = cursor.filter(|_| !key_cursor).map(|(row, col)| {
-            let origin = (rect.x, rect.y);
-            let block = box_rect(&look.geometry, origin, cell, row, col, wide_cursor);
-            let solid = cursor_rect(&look.geometry, shape, origin, cell, row, col, wide_cursor);
-            let (r, kind) = match shape {
-                CursorShape::Beam => (solid, style::BAR),
-                CursorShape::Underline => (solid, style::UNDERLINE),
-                CursorShape::HollowBlock => (block, style::BLOCK_HOLLOW),
-                _ if !focused => (block, style::BLOCK_HOLLOW),
-                _ => (block, style::BLOCK),
-            };
-            let c = palette.cursor;
-            crate::render_fx::Cursor { rect: [r.x, r.y, r.w, r.h], color: [c.r as f32 / 255.0, c.g as f32 / 255.0, c.b as f32 / 255.0, 1.0], style: kind, visible: true }
-        });
-        let program_cursor = term.colors()[alacritty_terminal::vte::ansi::NamedColor::Cursor as usize];
-        let rules = draw.fx_rules.as_deref().unwrap_or(shell_rules());
-        let input_box = cursor.and_then(|(row, col)| {
-            let pane = pane_cols(term, content.display_offset, row, col);
-            let whole = (0, term.columns().saturating_sub(1));
-            let mid = |r: usize| rect.y + r as f32 * ch + ch / 2.0;
-            let lines_in = |pane: (usize, usize)| {
-                let box_row = |r: usize| box_line(term, content.display_offset, r, pane, &rules.boxes);
-                let split = pane != whole;
-                let bottom = (row + 1..lines.min(row + 1 + rules.boxes.bottom_within)).find(|&r| box_row(r))?;
-                let top = (0..row).rev().find(|&r| box_row(r))?;
-                if split && !pane_walled(term, content.display_offset, pane, top, bottom) {
-                    return None;
-                }
-                // In a split pane the lines stop at the pane's edges.
-                let (left, right) = if split { (rect.x + pane.0 as f32 * cw, rect.x + (pane.1 + 1) as f32 * cw) } else { (0.0, 0.0) };
-                Some(InputBox { top: mid(top), bottom: mid(bottom), kind: BoxKind::Lines, left, right })
-            };
-            // A tall rounded box has `│` columns that look like a border: when the pane finds
-            // nothing, the whole width is judged as before.
-            let lines_box = if matches!(rules.boxes.kind, BoxKindRule::Lines | BoxKindRule::Either) { lines_in(pane).or_else(|| if pane != whole { lines_in(whole) } else { None }) } else { None };
-            // A line box wins over a band.
-            lines_box.or_else(|| {
-                if !matches!(rules.boxes.kind, BoxKindRule::Band | BoxKindRule::Either) {
-                    return None;
-                }
-                let (top, bottom, left, right, half) = band_box(term, palette, content.display_offset, row, col, pane, &rules.boxes)?;
-                let bottom_px = if half { mid(bottom) } else { rect.y + (bottom + 1) as f32 * ch };
-                Some(InputBox { top: rect.y + top as f32 * ch, bottom: bottom_px, kind: BoxKind::Band, left: rect.x + left as f32 * cw, right: rect.x + (right + 1) as f32 * cw })
-            })
-        });
-        let prompt_mark = cursor.and_then(|(row, col)| {
-            let pane = pane_cols(term, content.display_offset, row, col);
-            prompt_mark_cell(term, content.display_offset, rules, (row, col), pane, input_box.as_ref(), (rect.x, rect.y), (cw, ch))
-        });
-        frame.fx = Some(FxPane {
-            cursor: fx_cursor,
-            focused,
-            bg: palette.bg,
-            fg: palette.fg,
-            cursor_color: palette.cursor,
-            program_cursor,
-            cursor_text: palette.cursor_text,
-            selection: palette.selection,
-            selected_text: palette.selected_text,
-            ansi: palette.ansi,
-            input_box,
-            prompt_mark,
-        });
+    if let Some(fx) = &read.fx {
+        frame.fx = Some(fx.clone());
     }
 
     // A smear (`CursorSmearView`) is the cursor color, drawn over the cell, under the dim.
@@ -2433,13 +2560,9 @@ pub fn pane_with(
     if !focused && highlights.is_none() {
         frame.overlay.push(Quad { rect, color: rgba(palette.bg, DIM_ALPHA) });
     }
-    // Hand the buffers back, emptied, for the next frame.
-    if let Some(c) = cache {
-        orders.clear();
-        c.orders = orders;
-        if let Some(buf) = scratch {
-            c.scratch = buf.into_inner();
-        }
+    // Hand the looks buffer back, emptied, for the next frame.
+    if let (Some(c), Some(buf)) = (cache, scratch) {
+        c.scratch = buf.into_inner();
     }
 }
 
@@ -3252,6 +3375,8 @@ pub fn tab_bar_vertical(frame: &mut Frame, tabs: &[TabLook], active: usize, bar:
 
 #[allow(clippy::too_many_arguments)]
 fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab_layout::Bar, area: Rect, scale: f32, font_scale: f32, line: f32, key: bool, overflow_down: bool, pal: &crate::tab_theme::TabPalette) {
+    // It changes what the frame holds: deferred rows go in first.
+    frame.settle();
     use crate::tab_layout::{self, SUBTITLE_OFFSET, TITLE_OFFSET_WITH_SUBTITLE};
     use crate::tab_theme::over;
     frame.quads.push(Quad { rect: area, color: rgba(pal.bar, 1.0) });
@@ -3947,6 +4072,8 @@ pub fn background(frame: &mut Frame, pane: Rect, pieces: &[crate::bgimage::Piece
 /// The pane's text under the bar is hidden.
 /// Draws the bar and returns the box it drew (its hit rectangle).
 pub fn info_bar(frame: &mut Frame, bar: &crate::infobar::Bar, l: &crate::infobar::Layout, cell: (f32, f32)) -> Rect {
+    // It changes what the frame holds: deferred rows go in first.
+    frame.settle();
     let r = l.bar;
     let bottom = r.y + r.h;
     for row in frame.rows.iter_mut() {
@@ -4133,6 +4260,8 @@ pub fn status_bar(frame: &mut Frame, d: &StatusBarDraw, cell: (f32, f32)) {
 /// row's height (rows clip to their whole pane, so their own line decides). A popup's box
 /// goes in `popups`, which draw after images and before text.
 pub fn cut_out(frame: &mut Frame, r: Rect, line_h: f32) {
+    // It changes what the frame holds: deferred rows go in first.
+    frame.settle();
     let mut extra = Vec::new();
     let heights = &frame.face_heights;
     for row in frame.rows.iter_mut() {
@@ -4158,6 +4287,8 @@ pub fn cut_out(frame: &mut Frame, r: Rect, line_h: f32) {
 /// starts, and so do those rows' underline and strikethrough strokes (the rule for every surface
 /// that cuts text: its strokes go with it, or a program's SGR 4 line draws through the surface).
 pub fn cut_rows_from(frame: &mut Frame, r: Rect, line_h: f32) {
+    // It changes what the frame holds: deferred rows go in first.
+    frame.settle();
     // The box itself cuts every stroke under it, rows with text or not (a row of underlined
     // spaces pushes no text row).
     cut_quads(frame, r);
@@ -4183,6 +4314,8 @@ pub fn cut_rows_from(frame: &mut Frame, r: Rect, line_h: f32) {
 /// The underline and strikethrough strokes already in the frame stop at `r` (a popup drawn over them): each
 /// keeps the parts of it outside `r`. `cut_out` calls this, so every popup trims both.
 pub fn cut_quads(frame: &mut Frame, r: Rect) {
+    // It changes what the frame holds: deferred rows go in first.
+    frame.settle();
     for quads in [&mut frame.underlines, &mut frame.strikes, &mut frame.scrollbars] {
         *quads = quads.drain(..).flat_map(|q| outside(q.rect, r).into_iter().map(move |rect| Quad { rect, ..q })).collect();
     }
@@ -4193,6 +4326,8 @@ pub fn cut_quads(frame: &mut Frame, r: Rect) {
 /// goes; one straddling it keeps a clip narrowed to what is outside (two glyphs when `r` is
 /// inside it, as `cut_out` copies a row). Each piece keeps its cell, so its mask is unchanged.
 pub fn cut_glyphs(frame: &mut Frame, r: Rect) {
+    // It changes what the frame holds: deferred rows go in first.
+    frame.settle();
     trim_glyphs(&mut frame.glyphs, |_| Some(r));
 }
 
@@ -4228,6 +4363,8 @@ fn trim_glyphs(glyphs: &mut Vec<CellGlyph>, hole: impl Fn(&CellGlyph) -> Option<
 /// `area` is cut out while the bar is at least half opaque, and so is their overlay (which
 /// draws after all text: dividers, dimming, cursors, underlines).
 pub fn lay_over(frame: &mut Frame, layer: Frame, area: Rect, alpha: f32, under: Rgb, line_h: f32) {
+    // It changes what the frame holds: deferred rows go in first.
+    frame.settle();
     let alpha = alpha.clamp(0.0, 1.0);
     if alpha >= 0.5 {
         cut_out(frame, area, line_h);

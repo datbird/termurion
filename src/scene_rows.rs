@@ -134,6 +134,8 @@ pub struct RowCache {
     /// Buffers a frame takes and gives back, so building rows does not allocate them again.
     pub(crate) orders: Vec<Option<Arc<crate::bidi::Order>>>,
     pub(crate) scratch: Vec<crate::scene::CellLook>,
+    /// The pane's copy for a frame whose rows are built after the parse thread is let go.
+    pub(crate) copy: Option<Box<crate::scene::PaneCopy>>,
 }
 
 impl Default for RowCache {
@@ -144,7 +146,7 @@ impl Default for RowCache {
 
 impl RowCache {
     pub fn new() -> Self {
-        RowCache { rows: HashMap::default(), count: 0, frame: 0, used: 0, since: Instant::now(), hits: 0, compares: 0, damage: None, last: Vec::new(), screen: 0, orders: Vec::new(), scratch: Vec::new() }
+        RowCache { rows: HashMap::default(), count: 0, frame: 0, used: 0, since: Instant::now(), hits: 0, compares: 0, damage: None, last: Vec::new(), screen: 0, orders: Vec::new(), scratch: Vec::new(), copy: None }
     }
 
     /// The buffer `build_row` fills with a row's looks: empty, its room kept.

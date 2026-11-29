@@ -2800,6 +2800,7 @@ pub(crate) mod tests {
             backgrounds: vec![],
             face_heights: vec![],
             fx: None,
+            pending: Default::default(),
         };
         r.draw(&frame, &view, w, h).unwrap();
         let px = read(&device, &queue, &tex, w, h);
@@ -2847,6 +2848,7 @@ pub(crate) mod tests {
             backgrounds: vec![],
             face_heights: vec![],
             fx: None,
+            pending: Default::default(),
         };
         r.draw(&frame, &view, 600, 32).unwrap();
         let _ = queue;
@@ -5715,6 +5717,7 @@ pub(crate) mod tests {
             backgrounds: vec![],
             face_heights: vec![],
             fx: None,
+            pending: Default::default(),
         };
         r.draw(&frame, &view, w, h).unwrap();
         let px = read(&device, &queue, &tex, w, h);

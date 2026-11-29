@@ -7402,6 +7402,13 @@ impl App {
                             }
                         }
                     }
+                    // Parse While Drawing: the rows are built from a copy once the parse thread is
+                    // let go (`Frame::defer`). A composer, Reduce Flicker, an IME composition or a
+                    // picture draws the pane now, after the deferred panes before it.
+                    let defer = self.parse_thread.is_some() && cover.is_none() && !reduce && look.ime.is_none() && !scene::shows_images(&s);
+                    if !defer {
+                        frame.settle();
+                    }
                     let marks = crate::flicker::Marks::of(&frame);
                     let (overlay_from, underline_from, strike_from, glyph_from) = (frame.overlay.len(), frame.underlines.len(), frame.strikes.len(), frame.glyphs.len());
                     // Reduce Flicker: while the program has the cursor hidden, the pane's last
@@ -7423,9 +7430,16 @@ impl App {
                             if let Some(c) = row_cache.as_mut().filter(|c| c.due(Instant::now()) || !draw.reuse_rows) {
                                 c.clear();
                             }
-                            scene::pane_with(&mut frame, &s, inner, cell, self.focused && id == tab.focused, &look, &draw, Some(&hl), face, row_cache.as_mut().filter(|_| draw.reuse_rows));
-                            if let Some(c) = row_cache.as_mut() {
-                                c.end_frame();
+                            if defer {
+                                let focused = self.focused && id == tab.focused;
+                                let mut copy = row_cache.as_mut().and_then(|c| c.copy.take()).unwrap_or_default();
+                                copy.take(&s, inner, cell, focused, &look, &draw, key_cursor, focused || frame.fx_unclaimed());
+                                frame.defer(scene::Deferred::new(id, copy, row_cache.take(), inner, cell, focused, look, draw, Some(hl.keep()), face));
+                            } else {
+                                scene::pane_with(&mut frame, &s, inner, cell, self.focused && id == tab.focused, &look, &draw, Some(&hl), face, row_cache.as_mut().filter(|_| draw.reuse_rows));
+                                if let Some(c) = row_cache.as_mut() {
+                                    c.end_frame();
+                                }
                             }
                             if let Some(c) = cover {
                                 composer_ui::skip_covered(&mut frame.overlay, overlay_from, &mut frame.underlines, underline_from, &mut frame.strikes, strike_from, &mut frame.glyphs, glyph_from, c);
@@ -7634,9 +7648,7 @@ impl App {
         if see_through {
             let (ww, wh) = self.gpu.as_ref().map_or((800.0, 600.0), |g| { let (w, h) = g.win.size(); (w as f32, h as f32) });
             let chrome = rgba(palette_bg, 1.0);
-            let mut quads = crate::transparency::backdrop(Rect { x: 0.0, y: 0.0, w: ww, h: wh }, area, chrome, &[]);
-            quads.append(&mut frame.quads);
-            frame.quads = quads;
+            frame.prepend_quads(crate::transparency::backdrop(Rect { x: 0.0, y: 0.0, w: ww, h: wh }, area, chrome, &[]));
         }
         self.attention_due = attention;
         self.block_buttons = block_buttons;
@@ -7694,6 +7706,18 @@ impl App {
         }
     }
 
+    /// Builds the rows the frame build left for later (`Frame::defer`) from their copies, and
+    /// gives each pane its row cache and copy back.
+    fn settle_rows(&mut self, frame: &mut Frame) {
+        frame.settle();
+        for d in frame.take_built() {
+            if let (Some(mut cache), Some(p)) = (d.cache, self.panes.get_mut(&d.id)) {
+                cache.copy = Some(d.copy);
+                p.rows = cache;
+            }
+        }
+    }
+
     fn render_frame(&mut self, timing: bool) {
         // A lost device draws nothing; the recovery remakes it and asks every window to draw.
         if self.gpu_recovery_blocks() {
@@ -7746,7 +7770,7 @@ impl App {
         let shown = self.gpu.as_ref().is_some_and(|g| g.scene.shown());
         let taken = self.gpu.as_mut().map_or(scene_cache::Take::Build { last: None }, |g| g.scene.take(size, now));
         let same_scene = matches!(taken, scene_cache::Take::Reuse(..));
-        let (frame, built, last) = match taken {
+        let (mut frame, built, last) = match taken {
             scene_cache::Take::Reuse(frame, built) => (frame, built, None),
             scene_cache::Take::Build { last } => {
                 let frame = self.build_frame();
@@ -7756,8 +7780,6 @@ impl App {
                 (frame, now, last)
             }
         };
-        // Nothing on screen changed: the window keeps what it shows (`skip_gpu`).
-        let same = worth_comparing(&frame) && last.as_ref() == Some(&frame);
         let mut title = None;
         if !will_reuse {
             // The caption's hit tests answer from what this frame drew.
@@ -7798,6 +7820,13 @@ impl App {
         // The menu bar's theme and view are read only when the bar draws.
         let bar_draws = bar_on || self.gpu.as_ref().is_some_and(|g| g.bar.busy());
         let bar_dark = bar_draws && self.dark();
+        // Every pane has been read: the parse thread parses again while the rows left for later
+        // are built from their copies, then the frame is drawn. From here nothing reads a pane
+        // (`the_draw_reads_no_pane`).
+        drop(hold);
+        self.settle_rows(&mut frame);
+        // Nothing on screen changed: the window keeps what it shows (`skip_gpu`).
+        let same = worth_comparing(&frame) && last.as_ref() == Some(&frame);
         let Some(gpu) = self.gpu.as_mut() else { return };
         // Only a changed title goes out: the compositor hears every set_title (H2).
         if let Some(title) = &title {
@@ -7835,9 +7864,6 @@ impl App {
             gpu.pace_fx(fx_now, focused_window, fx_pacing, true);
             return;
         }
-        // The drawing and the present read no pane (`the_draw_reads_no_pane`): the parse thread
-        // parses them meanwhile.
-        drop(hold);
         let draw = || {
             let Some(gpu) = self.gpu.as_mut() else { return None };
             let start_gap = before.map(|b| now.saturating_duration_since(b).as_secs_f64() * 1000.0);

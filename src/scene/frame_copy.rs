@@ -1,0 +1,604 @@
+//! Parse While Drawing: the frame build holds the parse thread off every pane only while it
+//! reads them. A pane's rows are the costly part of that read, so the build copies what they
+//! need (`PaneCopy`, under the pane's lock) and leaves the pane's slot in the frame for later
+//! (`Frame::defer`). The parse thread is let go, then the rows are built from the copies and
+//! put in their slots (`Frame::settle`), so the frame is the one `pane_with` would have built.
+//!
+//! Anything that changes what the frame already holds (a popup cutting the text under it, a
+//! backdrop under every quad) settles first, so it sees the rows where they belong.
+
+use super::*;
+use crate::scene_rows::RowCache;
+use alacritty_terminal::term::cell::Cell;
+
+/// A pane's visible rows and what its frame reads besides, copied while the pane is locked. The
+/// pane keeps it (in its row cache) and refills it each frame: the buffers keep their room, so
+/// a steady flood allocates nothing for it.
+pub struct PaneCopy {
+    rows: Vec<Vec<Cell>>,
+    orders: Vec<Option<std::sync::Arc<crate::bidi::Order>>>,
+    palette: crate::palette::Palette,
+    term_selection: Option<alacritty_terminal::selection::Selection>,
+    blink_allowed: bool,
+    normalization: crate::encoding::Form,
+    read: PaneRead,
+}
+
+impl Default for PaneCopy {
+    fn default() -> Self {
+        PaneCopy { rows: Vec::new(), orders: Vec::new(), palette: crate::palette::Palette::default(), term_selection: None, blink_allowed: false, normalization: crate::encoding::Form::None, read: PaneRead::default() }
+    }
+}
+
+impl PaneCopy {
+    /// Copies what `pane_with(frame, screen, rect, cell, focused, look, draw, ..)` reads from
+    /// `screen`. `key_cursor` is the highlights' (the key glyph replaces the cursor), and
+    /// `fx_wanted` says this pane is the one the render plugins describe.
+    #[allow(clippy::too_many_arguments)] // `pane_with`'s own pieces
+    pub fn take(&mut self, screen: &Screen, rect: Rect, cell: (f32, f32), focused: bool, look: &CursorLook, draw: &DrawPrefs, key_cursor: bool, fx_wanted: bool) {
+        let term = screen.term();
+        self.palette.clone_from(&screen.palette);
+        if let Some(preset) = draw.fx_cursor {
+            self.palette.cursor = term.colors()[alacritty_terminal::vte::ansi::NamedColor::Cursor as usize].unwrap_or(preset);
+        }
+        self.read = read_pane(screen, &self.palette, rect, cell, focused, look, draw, key_cursor, fx_wanted, &mut self.orders);
+        let live = Rows::Live(term.grid(), self.read.display_offset);
+        self.rows.resize_with(self.read.lines, Vec::new);
+        for (row, cells) in self.rows.iter_mut().enumerate() {
+            cells.clear();
+            cells.extend_from_slice(live.row(row));
+        }
+        self.term_selection.clone_from(&term.selection);
+        self.blink_allowed = screen.blink_allowed;
+        self.normalization = screen.normalization;
+    }
+
+    fn src(&self) -> Src<'_> {
+        Src { rows: Rows::Copy(&self.rows), images: None, term_selection: self.term_selection.as_ref(), blink_allowed: self.blink_allowed, normalization: self.normalization }
+    }
+
+    /// The room of every buffer, for the test that the copy allocates nothing once warm.
+    #[cfg(test)]
+    fn room(&self) -> Vec<usize> {
+        let mut r = vec![self.rows.capacity(), self.orders.capacity()];
+        r.extend(self.rows.iter().map(Vec::capacity));
+        r
+    }
+}
+
+/// Whether a visible cell of `screen` shows an inline image. A copy has no images, so such a
+/// pane is drawn at once.
+pub fn shows_images(screen: &Screen) -> bool {
+    let term = screen.term();
+    let rows = Rows::Live(term.grid(), term.grid().display_offset() as i32);
+    (0..term.screen_lines()).any(|row| rows.row(row).iter().any(|c| c.image().is_some()))
+}
+
+/// `Highlights` that own their lists, so a deferred pane keeps them past the build.
+#[derive(Clone, Debug)]
+pub struct KeptHighlights {
+    matches: Vec<crate::find::Match>,
+    color: Rgb,
+    hover: Option<crate::find::Match>,
+    link: Rgb,
+    labels: Vec<(crate::find::Pos, String)>,
+    notes: Vec<(crate::find::Match, Option<String>)>,
+    dim: crate::dim::Dim,
+    key_cursor: bool,
+    bg_alpha: f32,
+    opaque_colors: bool,
+    text_blink_on: bool,
+    selections: Vec<crate::seltext::Sub>,
+    command_region: Option<(usize, usize)>,
+    shade: Option<[f32; 4]>,
+    outline: [Rgb; 2],
+}
+
+impl Highlights<'_> {
+    /// The same highlights, owning their lists (an empty list allocates nothing).
+    pub fn keep(&self) -> KeptHighlights {
+        let Highlights { matches, color, hover, link, labels, notes, dim, key_cursor, bg_alpha, opaque_colors, text_blink_on, selections, command_region, shade, outline } = *self;
+        KeptHighlights { matches: matches.to_vec(), color, hover, link, labels: labels.to_vec(), notes: notes.to_vec(), dim, key_cursor, bg_alpha, opaque_colors, text_blink_on, selections: selections.to_vec(), command_region, shade, outline }
+    }
+}
+
+impl KeptHighlights {
+    fn view(&self) -> Highlights<'_> {
+        let KeptHighlights { matches, color, hover, link, labels, notes, dim, key_cursor, bg_alpha, opaque_colors, text_blink_on, selections, command_region, shade, outline } = self;
+        Highlights { matches, color: *color, hover: *hover, link: *link, labels, notes, dim: *dim, key_cursor: *key_cursor, bg_alpha: *bg_alpha, opaque_colors: *opaque_colors, text_blink_on: *text_blink_on, selections, command_region: *command_region, shade: *shade, outline: *outline }
+    }
+}
+
+/// How long each of the frame's lists is: where a deferred pane's part goes.
+#[derive(Clone, Copy, Debug, Default)]
+struct Lens {
+    backgrounds: usize,
+    quads: usize,
+    images: usize,
+    rows: usize,
+    glyphs: usize,
+    overlay: usize,
+    underlines: usize,
+    strikes: usize,
+    popups: usize,
+    scrollbars: usize,
+}
+
+/// Runs `$m!(list)` for every list a pane's rows can add to (the frame's draw-ordered lists).
+macro_rules! each_list {
+    ($m:ident) => {
+        $m!(backgrounds);
+        $m!(quads);
+        $m!(images);
+        $m!(rows);
+        $m!(glyphs);
+        $m!(overlay);
+        $m!(underlines);
+        $m!(strikes);
+        $m!(popups);
+        $m!(scrollbars);
+    };
+}
+
+impl Lens {
+    fn of(f: &Frame) -> Lens {
+        let mut l = Lens::default();
+        macro_rules! len {
+            ($v:ident) => {
+                l.$v = f.$v.len();
+            };
+        }
+        each_list!(len);
+        l
+    }
+}
+
+/// A pane whose rows the frame builds later from its copy: everything `pane_with` was given.
+pub struct Deferred {
+    pub id: crate::layout::PaneId,
+    pub copy: Box<PaneCopy>,
+    /// The pane's row cache, ended for the frame (`RowCache::end_frame`) once the rows are built.
+    pub cache: Option<RowCache>,
+    rect: Rect,
+    cell: (f32, f32),
+    focused: bool,
+    look: CursorLook,
+    draw: DrawPrefs,
+    highlights: Option<KeptHighlights>,
+    face: u16,
+    at: Lens,
+}
+
+impl Deferred {
+    /// `copy` must have been taken with the same `rect`, `cell`, `focused`, `look` and `draw`.
+    #[allow(clippy::too_many_arguments)] // `pane_with`'s own pieces
+    pub fn new(id: crate::layout::PaneId, copy: Box<PaneCopy>, cache: Option<RowCache>, rect: Rect, cell: (f32, f32), focused: bool, look: CursorLook, draw: DrawPrefs, highlights: Option<KeptHighlights>, face: u16) -> Deferred {
+        Deferred { id, copy, cache, rect, cell, focused, look, draw, highlights, face, at: Lens::default() }
+    }
+}
+
+/// The deferred panes of a frame, and those built since, waiting to give their copies back.
+/// Frames compare and clone without them: a frame is compared, kept or drawn only settled.
+#[derive(Default)]
+pub struct Pending {
+    waiting: Vec<Deferred>,
+    built: Vec<Deferred>,
+}
+
+impl Clone for Pending {
+    fn clone(&self) -> Self {
+        debug_assert!(self.waiting.is_empty(), "a frame is cloned with rows still to build");
+        Pending::default()
+    }
+}
+
+impl PartialEq for Pending {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Frame {
+    /// Leaves `d`'s rows for `settle`: they go where `pane_with` would have put them now.
+    pub fn defer(&mut self, mut d: Deferred) {
+        d.at = Lens::of(self);
+        self.pending.waiting.push(d);
+    }
+
+    /// Whether no pane before this one has claimed the render plugins' pane (the first pane
+    /// drawn does, unless the focused one comes).
+    pub fn fx_unclaimed(&self) -> bool {
+        self.fx.is_none() && self.pending.waiting.iter().all(|d| d.copy.read.fx.is_none())
+    }
+
+    /// Whether every deferred pane has been built.
+    pub fn settled(&self) -> bool {
+        self.pending.waiting.is_empty()
+    }
+
+    /// Builds every deferred pane's rows from its copy, in pane order, into its slot.
+    pub fn settle(&mut self) {
+        if self.pending.waiting.is_empty() {
+            return;
+        }
+        let waiting = std::mem::take(&mut self.pending.waiting);
+        // Each pane's slot moves down by what the panes before it put in.
+        let mut moved = Lens::default();
+        for mut d in waiting {
+            let end = Lens::of(self);
+            let hl = d.highlights.as_ref().map(KeptHighlights::view);
+            let cache = d.cache.as_mut().filter(|_| d.draw.reuse_rows);
+            build_pane(self, &d.copy.src(), &d.copy.read, &d.copy.orders, &d.copy.palette, d.rect, d.cell, d.focused, &d.look, &d.draw, hl.as_ref(), d.face, cache);
+            if let Some(c) = d.cache.as_mut() {
+                c.end_frame();
+            }
+            macro_rules! place {
+                ($v:ident) => {
+                    let added = self.$v.len() - end.$v;
+                    self.$v[d.at.$v + moved.$v..].rotate_right(added);
+                    moved.$v += added;
+                };
+            }
+            each_list!(place);
+            self.pending.built.push(d);
+        }
+    }
+
+    /// The deferred panes built so far, to give each pane its copy and row cache back.
+    pub fn take_built(&mut self) -> Vec<Deferred> {
+        std::mem::take(&mut self.pending.built)
+    }
+
+    /// Puts `quads` under every quad the frame has (a see-through window's backdrop).
+    pub fn prepend_quads(&mut self, mut quads: Vec<Quad>) {
+        let n = quads.len();
+        quads.append(&mut self.quads);
+        self.quads = quads;
+        for d in &mut self.pending.waiting {
+            d.at.quads += n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::find::{Match, Pos};
+    use alacritty_terminal::index::{Column, Line, Point, Side};
+    use alacritty_terminal::selection::{Selection, SelectionType};
+
+    const RECT: Rect = Rect { x: 4.0, y: 6.0, w: 800.0, h: 480.0 };
+    const CELL: (f32, f32) = (10.0, 20.0);
+
+    fn hl() -> Highlights<'static> {
+        Highlights { matches: &[], color: rgb(255, 255, 0), hover: None, link: rgb(0, 0, 255), labels: &[], notes: &[], dim: crate::dim::Dim::NONE, key_cursor: false, bg_alpha: 1.0, opaque_colors: false, text_blink_on: true, selections: &[], command_region: None, shade: None, outline: [rgb(1, 2, 3), rgb(4, 5, 6)] }
+    }
+
+    /// One pane to draw: its screen and what `pane_with` is given.
+    struct Case {
+        name: &'static str,
+        screen: Screen,
+        rect: Rect,
+        focused: bool,
+        look: CursorLook,
+        draw: DrawPrefs,
+        hl: Option<KeptHighlights>,
+    }
+
+    fn case(name: &'static str, screen: Screen) -> Case {
+        Case { name, screen, rect: RECT, focused: true, look: CursorLook::shown(true), draw: DrawPrefs::default(), hl: None }
+    }
+
+    fn fed(cols: usize, lines: usize, bytes: &[u8]) -> Screen {
+        let mut s = Screen::new(cols, lines);
+        s.feed(bytes);
+        s
+    }
+
+    /// Screens and settings that reach every part of `pane_with` a copy can draw.
+    fn cases() -> Vec<Case> {
+        let p = |row: i32, col: usize| Point::new(Line(row), Column(col));
+        let mut out = Vec::new();
+        let mut s = Screen::new(80, 24);
+        for n in 0..200 {
+            s.feed(format!("line {n} of the \x1b[3{}mscroll\x1b[0m\r\n", n % 8).as_bytes());
+        }
+        out.push(case("scroll", s));
+        let mut s = Screen::new(80, 24);
+        for n in 0..200 {
+            s.feed(format!("line {n}\r\n").as_bytes());
+        }
+        s.term_mut().scroll_display(alacritty_terminal::grid::Scroll::Delta(7));
+        out.push(case("scroll-back-7", s));
+        let text = b"first line here\r\nsecond \x1b[1;31mred bold\x1b[0m line\r\nthird\x1b[4m under\x1b[0m\r\nlink \x1b]8;;http://x\x07here\x1b]8;;\x07 ok";
+        let mut s = fed(30, 6, text);
+        s.term_mut().selection = Some(Selection::new(SelectionType::Simple, p(0, 3), Side::Left));
+        s.term_mut().selection.as_mut().unwrap().update(p(2, 4), Side::Right);
+        out.push(case("selection", s));
+        let matches = [Match { start: Pos { row: 0, col: 6 }, end: Pos { row: 0, col: 9 } }];
+        let labels = [(Pos { row: 2, col: 2 }, "ab".to_string())];
+        let notes = [(Match { start: Pos { row: 0, col: 0 }, end: Pos { row: 0, col: 4 } }, Some("a note".to_string()))];
+        let extra = [crate::seltext::Sub { start: Pos { row: 1, col: 2 }, end: Pos { row: 1, col: 6 }, mode: crate::seltext::Mode::Character, window: None, connected: false }];
+        let h = Highlights { matches: &matches, hover: Some(Match { start: Pos { row: 3, col: 5 }, end: Pos { row: 3, col: 8 } }), labels: &labels, notes: &notes, selections: &extra, command_region: Some((1, 2)), shade: Some([0.0, 0.0, 0.0, 0.25]), ..hl() };
+        out.push(Case { hl: Some(h.keep()), ..case("highlights", fed(30, 6, text)) });
+        let dim = Highlights { dim: crate::dim::Dim { amount: 0.5, only_text: true }, ..hl() };
+        out.push(Case { focused: false, hl: Some(dim.keep()), ..case("unfocused-dim", fed(30, 6, text)) });
+        out.push(Case { focused: false, ..case("unfocused-legacy-dim", fed(30, 6, text)) });
+        out.push(Case { hl: Some(Highlights { key_cursor: true, ..hl() }.keep()), ..case("key-cursor", fed(30, 6, b"Password: ")) });
+        let colored = b"\x1b[41m  red \x1b[44m blue\x1b[0m\r\n\x1b[42mgreen\x1b[0m cursor\x1b[2;8H";
+        let mut look = CursorLook::shown(true);
+        look.smart = Some((0.5, 0.5));
+        out.push(Case { look, ..case("smart-cursor", fed(30, 6, colored)) });
+        out.push(case("cjk-rtl", fed(30, 5, "ascii \u{4e2d}\u{6587} wide\r\nab \u{5d0}\u{5d1}\u{5d2} cd\r\n\u{627}\u{644}\u{639}\u{631}\u{628} end".as_bytes())));
+        out.push(Case { rect: Rect { y: 6.5, ..RECT }, ..case("fractional-top", fed(30, 6, b"\x1b[4munder\x1b[0m line\r\n\x1b[9mstruck\x1b[0m\r\n\x1b[4:3mcurly\x1b[0m")) });
+        let boxes = "\u{250c}\u{2500}\u{2510}\r\n\u{2502}a\u{2502}\r\n\u{2514}\u{2500}\u{2518}\r\n\u{e0b0}\u{e0b2} \u{2588}\u{2591}";
+        out.push(Case { draw: DrawPrefs { powerline: true, ..DrawPrefs::default() }, ..case("box-and-powerline", fed(30, 6, boxes.as_bytes())) });
+        // The render plugins' pane: Claude Code's input box and its painted cursor.
+        let claude = "\u{256d}\u{2500}\u{2500}\u{2500}\u{2500}\u{256e}\r\n\u{2502} > hi \u{2502}\r\n\u{2570}\u{2500}\u{2500}\u{2500}\u{2500}\u{256f}\x1b[?25l\x1b[2;6H";
+        let fx = DrawPrefs { fx_cursor: Some(rgb(255, 0, 0)), ..DrawPrefs::default() };
+        out.push(Case { draw: fx, ..case("effects", fed(30, 6, claude.as_bytes())) });
+        out.push(case("blink", fed(30, 4, b"\x1b[5mblinking\x1b[0m text")));
+        out
+    }
+
+    /// What every case's frame holds besides the pane, before and after it.
+    fn around(f: &mut Frame, at: f32) {
+        f.quads.push(Quad { rect: Rect { x: at, y: 0.0, w: 3.0, h: 3.0 }, color: [1.0, 0.0, 0.0, 1.0] });
+        f.overlay.push(Quad { rect: Rect { x: at, y: 1.0, w: 3.0, h: 3.0 }, color: [0.0, 1.0, 0.0, 1.0] });
+        let span = Span { text: format!("chrome {at}"), color: rgb(9, 9, 9), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+        f.rows.push(TextRow { x: at, y: 0.0, spans: vec![span].into(), clip: RECT, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        f.underlines.push(Quad { rect: Rect { x: at, y: 2.0, w: 1.0, h: 1.0 }, color: [0.0, 0.0, 1.0, 1.0] });
+    }
+
+    fn now(f: &mut Frame, c: &Case, cache: Option<&mut RowCache>) {
+        let hl = c.hl.as_ref().map(KeptHighlights::view);
+        pane_with(f, &c.screen, c.rect, CELL, c.focused, &c.look, &c.draw, hl.as_ref(), crate::render::DEFAULT_FACE, cache);
+    }
+
+    fn later(f: &mut Frame, c: &Case, copy: Box<PaneCopy>, cache: Option<RowCache>) {
+        let mut copy = copy;
+        let key = c.hl.as_ref().is_some_and(|h| h.key_cursor);
+        copy.take(&c.screen, c.rect, CELL, c.focused, &c.look, &c.draw, key, c.focused || f.fx_unclaimed());
+        f.defer(Deferred::new(1, copy, cache, c.rect, CELL, c.focused, c.look.clone(), c.draw.clone(), c.hl.clone(), crate::render::DEFAULT_FACE));
+    }
+
+    /// A pane built later from its copy lands where `pane_with` would have drawn it: the frames
+    /// are equal, field by field and in the baseline's text, with chrome before and after it.
+    #[test]
+    fn a_deferred_pane_is_the_pane_drawn_at_once() {
+        for c in cases() {
+            for reuse in [false, true] {
+                let draw = DrawPrefs { reuse_rows: reuse, ..c.draw.clone() };
+                let c = Case { draw, ..c.clone_case() };
+                let mut want = Frame::default();
+                around(&mut want, 1.0);
+                now(&mut want, &c, reuse.then(RowCache::new).as_mut());
+                around(&mut want, 2.0);
+                let mut got = Frame::default();
+                around(&mut got, 1.0);
+                later(&mut got, &c, Box::default(), reuse.then(RowCache::new));
+                around(&mut got, 2.0);
+                assert!(!got.settled());
+                got.settle();
+                assert!(got.settled());
+                assert_eq!(format!("{got:#?}"), format!("{want:#?}"), "{} (reuse {reuse})", c.name);
+                assert!(got == want, "{}", c.name);
+                assert_eq!(got.take_built().len(), 1);
+            }
+        }
+    }
+
+    impl Case {
+        fn clone_case(&self) -> Case {
+            Case { name: self.name, screen: rebuild(self.name), rect: self.rect, focused: self.focused, look: self.look.clone(), draw: self.draw.clone(), hl: self.hl.clone() }
+        }
+    }
+
+    /// A case's screen again (a `Screen` does not clone).
+    fn rebuild(name: &str) -> Screen {
+        cases().into_iter().find(|c| c.name == name).unwrap().screen
+    }
+
+    /// Several panes deferred in a frame keep their order, the render plugins describe the
+    /// focused one (else the first), and a pane drawn at once between them sees the ones before
+    /// it built first.
+    #[test]
+    fn deferred_panes_keep_their_order() {
+        let all = cases();
+        let pick = |n: &str| all.iter().find(|c| c.name == n).unwrap();
+        let (a, b, e) = (pick("unfocused-legacy-dim"), pick("selection"), pick("effects"));
+        let a = Case { focused: false, ..a.clone_case() };
+        let e2 = Case { focused: false, rect: Rect { x: 400.0, ..RECT }, ..e.clone_case() };
+        for order in [[&a, b, &e2], [&e2, &a, b]] {
+            let mut want = Frame::default();
+            let mut got = Frame::default();
+            for (i, c) in order.iter().enumerate() {
+                around(&mut want, i as f32);
+                now(&mut want, c, None);
+                around(&mut got, i as f32);
+                if i == 1 {
+                    // Drawn at once, as a pane with an image or a composer is.
+                    got.settle();
+                    now(&mut got, c, None);
+                } else {
+                    later(&mut got, c, Box::default(), None);
+                }
+            }
+            around(&mut want, 9.0);
+            around(&mut got, 9.0);
+            got.settle();
+            assert_eq!(format!("{got:#?}"), format!("{want:#?}"));
+            assert!(want.fx.is_some());
+        }
+    }
+
+    /// A popup drawn over a deferred pane cuts its text: the rows are built first.
+    #[test]
+    fn a_cut_over_a_deferred_pane_cuts_its_rows() {
+        let c = cases().into_iter().find(|c| c.name == "scroll").unwrap();
+        let popup = Rect { x: 50.0, y: 40.0, w: 120.0, h: 60.0 };
+        let ops: [fn(&mut Frame, Rect); 4] = [|f, r| cut_out(f, r, 20.0), |f, r| cut_rows_from(f, r, 20.0), cut_quads, cut_glyphs];
+        for op in ops {
+            let mut want = Frame::default();
+            now(&mut want, &c, None);
+            around(&mut want, 5.0);
+            op(&mut want, popup);
+            let mut got = Frame::default();
+            later(&mut got, &c, Box::default(), None);
+            around(&mut got, 5.0);
+            op(&mut got, popup);
+            assert!(got.settled(), "the cut built the rows first");
+            assert_eq!(format!("{got:#?}"), format!("{want:#?}"));
+        }
+        // A see-through window's backdrop goes under the rows' quads too.
+        let backdrop = vec![Quad { rect: RECT, color: [0.0; 4] }; 3];
+        let mut want = Frame::default();
+        around(&mut want, 1.0);
+        now(&mut want, &c, None);
+        want.prepend_quads(backdrop.clone());
+        let mut got = Frame::default();
+        around(&mut got, 1.0);
+        later(&mut got, &c, Box::default(), None);
+        got.prepend_quads(backdrop);
+        got.settle();
+        assert_eq!(format!("{got:#?}"), format!("{want:#?}"));
+    }
+
+    /// A flood: 100 frames of new output, each copied the way the frame build copies it. Once
+    /// the first frame has sized the buffers, no copy allocates and no buffer grows.
+    #[test]
+    fn the_copy_reuses_its_buffers() {
+        let mut s = Screen::new(173, 45);
+        let mut copy = Box::<PaneCopy>::default();
+        let (look, draw) = (CursorLook::shown(true), DrawPrefs::default());
+        let mut room = Vec::new();
+        for frame in 0..100 {
+            for n in 0..60 {
+                s.feed(format!("\x1b[3{}m{frame:03} line {n} of a colored flood that fills most of the row with text\x1b[0m\r\n", n % 8).as_bytes());
+            }
+            let ((), allocs) = crate::render_fx::counting::count(|| copy.take(&s, RECT, CELL, true, &look, &draw, false, true));
+            if frame == 0 {
+                room = copy.room();
+                continue;
+            }
+            assert_eq!(allocs, 0, "frame {frame} allocated");
+            assert_eq!(copy.room(), room, "frame {frame} grew a buffer");
+        }
+    }
+
+    /// The hold: the part of a frame the parse thread waits for is the copy, a small part of the
+    /// build. A 240 by 80 pane with every row new (a flood), the medians of 15 frames: the copy
+    /// takes under a fifth of the rows' build.
+    #[test]
+    fn the_hold_is_a_small_part_of_the_build() {
+        let mut s = Screen::new(240, 80);
+        let (look, draw) = (CursorLook::shown(true), DrawPrefs::default());
+        let mut copy = Box::<PaneCopy>::default();
+        let (mut held, mut built) = (Vec::new(), Vec::new());
+        for frame in 0..15 {
+            for n in 0..100 {
+                s.feed(format!("\x1b[3{}m{frame} row {n} \x1b[1mbold\x1b[0m and plain text, {}\r\n", n % 8, "word ".repeat(40)).as_bytes());
+            }
+            let mut f = Frame::default();
+            let t = std::time::Instant::now();
+            copy.take(&s, RECT, CELL, true, &look, &draw, false, true);
+            held.push(t.elapsed());
+            f.defer(Deferred::new(1, copy, None, RECT, CELL, true, look.clone(), draw.clone(), None, crate::render::DEFAULT_FACE));
+            let t = std::time::Instant::now();
+            f.settle();
+            built.push(t.elapsed());
+            copy = f.take_built().pop().unwrap().copy;
+        }
+        held.sort();
+        built.sort();
+        let (h, b) = (held[7], built[7]);
+        assert!(h * 5 < b, "the copy {h:?} is not well below the build {b:?}");
+    }
+
+    /// Only changed rows are built again (1.1.7) when they come from the copy: the damage the
+    /// pane took under its lock still skips the rows nothing touched.
+    #[test]
+    fn undamaged_rows_skip_the_compare_from_the_copy() {
+        let mut s = Screen::new(40, 24);
+        let text: String = (0..24).map(|n| format!("\x1b[{};1Hrow number {n}", n + 1)).collect();
+        s.feed(text.as_bytes());
+        let (look, draw) = (CursorLook::shown(true), DrawPrefs { reuse_rows: true, ..DrawPrefs::default() });
+        let mut cache = RowCache::new();
+        let mut copy = Box::<PaneCopy>::default();
+        let frame = |s: &mut Screen, cache: RowCache, copy: Box<PaneCopy>| {
+            let mut cache = cache;
+            cache.set_damage(s.take_render_damage());
+            let mut copy = copy;
+            copy.take(s, RECT, CELL, true, &look, &draw, false, true);
+            let mut f = Frame::default();
+            f.defer(Deferred::new(1, copy, Some(cache), RECT, CELL, true, look.clone(), draw.clone(), None, crate::render::DEFAULT_FACE));
+            f.settle();
+            let d = f.take_built().pop().unwrap();
+            (f, d.cache.unwrap(), d.copy)
+        };
+        (_, cache, copy) = frame(&mut s, cache, copy);
+        (_, cache, copy) = frame(&mut s, cache, copy);
+        s.feed(b"\x1b[6;1Hx");
+        let before = cache.compares();
+        let (f, cache, _) = frame(&mut s, cache, copy);
+        let compared = cache.compares() - before;
+        // The written row and the row the cursor left (it was never cached).
+        assert!(compared <= 2, "compared {compared} rows");
+        let mut full = Frame::default();
+        pane_with(&mut full, &s, RECT, CELL, true, &look, &DrawPrefs::default(), None, crate::render::DEFAULT_FACE, None);
+        assert!(f == full, "the frame equals a full build");
+    }
+
+    /// Every function here that changes what a frame already holds (not only adds to it) builds
+    /// the deferred rows first, so a new one cannot cut around rows not there yet.
+    #[test]
+    fn whatever_changes_the_frame_settles_first() {
+        let scene = include_str!("../scene.rs");
+        let live = scene.split("\n#[cfg(test)]\nmod ").next().unwrap();
+        let changes = ["frame.rows.iter_mut()", "frame.quads.remove(", "frame.quads[k].rect =", "&mut frame.glyphs", "for quads in [&mut frame.underlines", "frame.overlay = frame.overlay.drain(", "frame.quads = "];
+        // Functions that only touch what they themselves just added.
+        let own = ["pub fn codecierge("];
+        let mut bad = Vec::new();
+        for f in live.split("\npub fn ").skip(1).chain(live.split("\nfn ").skip(1)) {
+            let body = &f[..f.find("\n}\n").unwrap_or(f.len())];
+            let name = &body[..body.find('(').unwrap_or(0)];
+            if own.iter().any(|o| o.contains(&format!("fn {name}("))) {
+                continue;
+            }
+            if changes.iter().any(|c| body.contains(c)) && !body.contains("frame.settle();") {
+                bad.push(name.to_string());
+            }
+        }
+        assert!(bad.is_empty(), "these change the frame without settling it: {bad:?}");
+        // The app's own changes: the backdrop goes through `prepend_quads`.
+        let app = include_str!("../app/mod.rs");
+        let build = &app[app.find("    fn build_frame(&mut self) -> Frame {").unwrap()..];
+        let build = &build[..build.find("\n    }\n").unwrap()];
+        assert!(!build.contains("frame.quads = ") && build.contains("frame.prepend_quads("));
+    }
+
+    /// The app: rows are left for later only while the parse thread runs (Parse While Drawing
+    /// off draws every pane at once, as before), and the frame is settled once the thread is let
+    /// go, before it is compared or drawn.
+    #[test]
+    fn the_app_defers_only_under_the_thread() {
+        let app = include_str!("../app/mod.rs");
+        let build = &app[app.find("    fn build_frame(&mut self) -> Frame {").unwrap()..];
+        let build = &build[..build.find("\n    }\n").unwrap()];
+        let decide = &build[build.find("let defer = ").expect("the decision")..];
+        let decide = &decide[..decide.find(";\n").unwrap()];
+        assert!(decide.contains("self.parse_thread.is_some()"), "{decide}");
+        for kept in ["cover.is_none()", "!reduce", "look.ime.is_none()", "!scene::shows_images(&s)"] {
+            assert!(decide.contains(kept), "{kept}: {decide}");
+        }
+        assert!(build.contains("if !defer {\n                        frame.settle();"));
+        let render = &app[app.find("    fn render_frame(&mut self, timing: bool) {").unwrap()..];
+        let render = &render[..render.find("\n    }\n").unwrap()];
+        let (free, settle, same, draw) = (render.find("drop(hold);").unwrap(), render.find("self.settle_rows(&mut frame);").unwrap(), render.find("let same = ").unwrap(), render.find("let draw = ").unwrap());
+        assert!(free < settle && settle < same && same < draw);
+        // Nothing between letting the thread go and the draw reads a pane's screen.
+        for banned in [".screen()", ".state()", ".own()", "caption_text", "publish_caption"] {
+            assert!(!render[free..draw].contains(banned), "{banned} after the hold");
+        }
+    }
+}
