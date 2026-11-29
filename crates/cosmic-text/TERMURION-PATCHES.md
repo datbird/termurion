@@ -39,3 +39,13 @@ and `shape.rs` had an em dash, now a colon. Changes:
    `a_full_cache_skips_the_eviction_pass_until_the_next_trim`.
 7. `lib.rs`: the crate doc example's text `"Hello, Rust! "` plus a crab emoji is written with the
    escape `\u{1F980}`, the same string with no emoji in the source.
+8. `attrs.rs`, `shape.rs` (`ShapeWord::build`, `shape_run_cached`), `shape_run_cache.rs`: shaping a
+   word whose runs are in the run cache allocates nothing. `AttrsList::get_span` and `Attrs::from`
+   an `AttrsOwned` copy the font features (a `Vec`), so `ShapeWord::build` now compares the stored
+   attributes in place (`AttrsOwned::compatible`, `AttrsList::get_span_owned`, `defaults_owned`),
+   and `get_span` copies the defaults only when no span covers the index. `shape_run_cached`
+   builds its lookup key in the key of the last hit (`ShapeRunCache::take_key` / `put_key`),
+   overwriting the text, the default attributes and the spans in place (`AttrsOwned::assign`);
+   a miss moves the key into the cache as before. A Termurion flood frame made about half its
+   allocations building these keys and copies. Test:
+   `shape::run_cache_tests::a_reused_key_finds_the_runs_a_new_key_finds`.

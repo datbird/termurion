@@ -40,6 +40,8 @@ pub struct ShapeRunCache {
     // nothing (every run was used this frame), so later misses skip the pass until a trim.
     spans: usize,
     full_at: Option<u64>,
+    // Termurion patch 8: the last hit's key, written over by the next lookup.
+    key: Option<ShapeRunKey>,
     #[cfg(test)]
     passes: usize,
 }
@@ -55,6 +57,7 @@ impl Default for ShapeRunCache {
             misses: 0,
             spans: 0,
             full_at: None,
+            key: None,
             #[cfg(test)]
             passes: 0,
         }
@@ -138,6 +141,15 @@ impl ShapeRunCache {
         self.full_at = None;
         // Increase age
         self.age += 1;
+    }
+
+    // Termurion patch 8: the lookup key kept from hit to hit.
+    pub(crate) fn take_key(&mut self) -> Option<ShapeRunKey> {
+        self.key.take()
+    }
+
+    pub(crate) fn put_key(&mut self, key: ShapeRunKey) {
+        self.key = Some(key);
     }
 
     // Termurion patch 3: the rest of this impl.

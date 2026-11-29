@@ -705,3 +705,102 @@ fn a_failed_prepare_loses_no_write() {
     assert_eq!(r.row_prepares(), prepared, "the row was prepared again, so this proves nothing");
     assert_same(&after.name, &got, &pixels(&mut rows(false, true), &after), size.0);
 }
+
+/// A frame of the bench's flood: `per_frame` new lines (number, "flood" in a color, prose) on a
+/// 120x30 screen, built the way the app builds a pane.
+fn flood_frames(r: &Renderer, frames: usize, per_frame: usize) -> Vec<PixelCase> {
+    const WORDS: [&str; 12] = ["the", "renderer", "keeps", "each", "row", "it", "built", "and", "draws", "again", "while", "text"];
+    let size = grid_size(r, 120.0, 30.0);
+    let mut s = crate::screen::Screen::new(120, 30);
+    let mut seed = 0x2545f4914f6cdd1du64;
+    let mut next = move || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut i = 0;
+    (0..frames)
+        .map(|f| {
+            for _ in 0..per_frame {
+                i += 1;
+                let mut prose = String::new();
+                let len = 40 + (next() % 80) as usize;
+                while prose.len() < len {
+                    prose.push_str(WORDS[(next() % WORDS.len() as u64) as usize]);
+                    prose.push(' ');
+                }
+                s.feed(format!("{i:07} \x1b[3{}mflood\x1b[0m {prose}\r\n", 1 + i % 6).as_bytes());
+            }
+            screen_case(&format!("flood-{f:03}"), r, &s, size, true)
+        })
+        .collect()
+}
+
+/// Task 16: the allocations 1.1.12 made preparing `a_flood_frame_allocates_less`'s 60 frames,
+/// measured on each system before rows reused their buffers.
+#[cfg(target_os = "linux")]
+const FLOOD_ALLOCS_1_1_12: u64 = 867_442;
+#[cfg(target_os = "macos")]
+const FLOOD_ALLOCS_1_1_12: u64 = 877_659;
+#[cfg(windows)]
+const FLOOD_ALLOCS_1_1_12: u64 = 867_444;
+
+/// Task 16: a flood frame (every row new) prepares with at most half the allocations 1.1.12 made.
+#[test]
+fn a_flood_frame_allocates_less() {
+    let mut r = Renderer::cpu_only(FACE, PX);
+    let frames = flood_frames(&r, 90, 40);
+    let prepare = |r: &mut Renderer, c: &PixelCase| {
+        let (list, up) = r.prepare(&c.frame, c.size.0, c.size.1).unwrap();
+        r.recycle(list, up);
+    };
+    // Warm-up: the atlas holds every glyph and the lists have their size.
+    for c in &frames[..30] {
+        prepare(&mut r, c);
+    }
+    let ((), allocs) = crate::render_fx::counting::count(|| {
+        for c in &frames[30..] {
+            prepare(&mut r, c);
+        }
+    });
+    println!("60 flood frames: {allocs} allocations, {} per frame (1.1.12: {FLOOD_ALLOCS_1_1_12})", allocs / 60);
+    assert!(allocs * 2 <= FLOOD_ALLOCS_1_1_12, "{allocs} allocations, 1.1.12 made {FLOOD_ALLOCS_1_1_12}");
+}
+
+/// What a shaped buffer lays out: every run's line and every glyph (id, font, position, width,
+/// offsets, level, size, flags and color).
+fn layout_of(b: &glyphon::cosmic_text::Buffer) -> Vec<String> {
+    b.layout_runs().map(|run| format!("{} {} {} {} {:?}", run.line_i, run.line_y, run.line_w, run.rtl, run.glyphs)).collect()
+}
+
+/// Task 16: a row shaped in a buffer that held another row lays out exactly as in a new buffer,
+/// with the same cluster fixes, for every distinct row of every pixel case.
+#[test]
+fn a_reused_buffer_shapes_like_a_fresh_one() {
+    let mut r = Renderer::cpu_only(FACE, PX);
+    let mut seen = std::collections::HashSet::new();
+    let mut rows = Vec::new();
+    for c in pixel_cases(&r) {
+        for row in c.frame.rows {
+            if seen.insert(format!("{:?} {} {} {}", row.spans, row.clip.w, row.scale, row.face)) {
+                rows.push(row);
+            }
+        }
+    }
+    assert!(rows.len() > 300, "only {} distinct rows", rows.len());
+    let mut held = r.new_row_buffer();
+    // Forward, then back: each row follows a longer row and a shorter one, of other faces and scales.
+    let order: Vec<usize> = (0..rows.len()).chain((0..rows.len()).rev()).collect();
+    let mut before = None;
+    for i in order {
+        let row = &rows[i];
+        let mut fresh = r.new_row_buffer();
+        let want = r.shape_row_into(&mut fresh, row);
+        let got = r.shape_row_into(&mut held, row);
+        let name = format!("row {i} {:?} after row {before:?}", row.spans.iter().map(|s| s.text.as_str()).collect::<String>());
+        assert_eq!(got, want, "{name}: the cluster fixes differ");
+        assert_eq!(layout_of(&held), layout_of(&fresh), "{name}: the glyphs differ");
+        before = Some(i);
+    }
+}

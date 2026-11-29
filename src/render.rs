@@ -224,10 +224,12 @@ fn shape_hash(spans: &[Span], w: f32, scale: f32, face: u16, badge_bold: bool) -
 /// their cell in a pane (scene), a joined run (Arabic) keeps its letters touching, and interface
 /// text in the terminal font keeps the advances its own layout measured. The last cluster is
 /// left alone: nothing follows it, so its advance moves nothing.
-fn cluster_fixes(buffer: &Buffer, spans: &[Span], cell: f32) -> Vec<(usize, f32)> {
+/// `text` and `fixes` are scratch kept from row to row; `fixes` holds the answer.
+fn cluster_fixes(buffer: &Buffer, spans: &[Span], cell: f32, text: &mut String, fixes: &mut Vec<(usize, f32)>) {
     use unicode_width::UnicodeWidthChar;
-    let text: String = spans.iter().map(|s| s.text.as_str()).collect();
-    let mut fixes = Vec::new();
+    text.clear();
+    text.extend(spans.iter().map(|s| s.text.as_str()));
+    fixes.clear();
     for run in buffer.layout_runs() {
         let glyphs = run.glyphs;
         let mut i = 0;
@@ -247,7 +249,6 @@ fn cluster_fixes(buffer: &Buffer, spans: &[Span], cell: f32) -> Vec<(usize, f32)
         }
     }
     fixes.sort_by_key(|f| f.0);
-    fixes
 }
 
 /// A pixel size to 1/64 pixel: faces re-measured after a scale change land on the keys the app
@@ -329,6 +330,21 @@ struct GpuHalf {
     draw: WgpuDraw,
 }
 
+/// What `prepare` uses to find and shape rows, kept from frame to frame.
+#[derive(Default)]
+struct RowScratch {
+    /// Last frame's buffers, each taken when a row finds it.
+    old: Vec<Option<Shaped>>,
+    /// Each old buffer's `shape_hash` and index, sorted.
+    keys: Vec<(u64, usize)>,
+    /// This frame's rows' found buffers, None for a row to shape.
+    found: Vec<Option<Shaped>>,
+    /// A row's spans' tracking, its text and its cluster fixes.
+    tracking: Vec<f32>,
+    text: String,
+    fixes: Vec<(usize, f32)>,
+}
+
 pub struct Renderer {
     #[cfg(not(target_os = "macos"))]
     /// None for `cpu_only`: such a renderer measures and prepares but never draws.
@@ -369,6 +385,12 @@ pub struct Renderer {
     /// shaped). A row finds its buffer by those, not by its slot, so a row that only moved is not
     /// shaped again.
     buffers: Vec<Shaped>,
+    /// Text buffers no row of the last frame took: a row whose text changed is shaped into one
+    /// (its lines, attributes and shaped glyphs keep their storage) before a new one is made.
+    /// Never more than one frame's rows.
+    spare_rows: Vec<Buffer>,
+    /// The row shaping's scratch, kept so a frame does not allocate it.
+    row_scratch: RowScratch,
     /// A porthole's prose font: Segoe UI Variable, else Segoe UI.
     prose_family: String,
     /// The badge font (bold): the default profile's Badge Font, Arial when not installed.
@@ -530,6 +552,8 @@ impl Renderer {
             row_instances: true,
             serial: 0,
             buffers: Vec::new(),
+            spare_rows: Vec::new(),
+            row_scratch: RowScratch::default(),
             family: family.to_string(),
             view_formats: true,
             alt_family: None,
@@ -1613,6 +1637,138 @@ impl Renderer {
         self.spare = Some((list, up));
     }
 
+    /// A buffer for a row's text, before it is shaped.
+    pub(crate) fn new_row_buffer(&mut self) -> Buffer {
+        let metrics = Metrics::new(self.font_px, self.cell.1);
+        Buffer::new(&mut self.font_system, metrics)
+    }
+
+    /// Shapes `row` into `buffer`, a new buffer or one that held another row: every setting the
+    /// row's shape depends on is set again. `family` is the row's face's drawn family. The cluster
+    /// fixes it applied are left in `scratch.fixes`.
+    fn shape_row(&mut self, buffer: &mut Buffer, row: &TextRow, family: &str, badge_weight: Weight, scratch: &mut RowScratch) {
+        // The row's own face: its fonts, pixel size and cell (a row of another face is never
+        // shaped with these).
+        let face = self.faces.get(row.face as usize).unwrap_or(&self.faces[0]);
+        let ((cw, ch), px) = (face.cell, face.px);
+        let alt_family = face.key.alt_family.as_deref();
+        let (bold_weight, use_bold, use_italic, regular_weight) = (face.bold, face.use_bold, face.use_italic, face.key.weight);
+        let table_fonts = &face.table_fonts;
+        let metrics = Metrics::new(px * row.scale, ch * row.scale);
+        buffer.set_metrics_and_size(metrics, Some(row.clip.w + cw * row.scale), Some(ch * row.scale));
+        buffer.set_wrap(Wrap::None);
+        // Terminal text of a monospace face places its own glyphs on the grid: each span is
+        // tracked by the cell minus its font's advance, so a glyph keeps its natural size at
+        // the start of its cell (iTerm2's horizontal spacing), and a wider bold or a Special
+        // Font Config entry still fits. Whatever the shaper then advances differently (a
+        // ligature, a glyph wider than "W") is corrected per cluster (`cluster_fixes`).
+        // cosmic-text's monospace width is not used there: it rounds advances to multiples of
+        // cell / px, which drifts at a fractional px (any zoom step). The toolbelt keeps its
+        // own advance.
+        let terminal = !row.spans.iter().any(|s| s.prose || s.badge || s.icon || s.toolbelt);
+        let own_advance = terminal && face.monospace;
+        buffer.set_monospace_width((!own_advance && !row.spans.iter().any(|s| s.toolbelt)).then_some(cw));
+        let mut tracking = std::mem::take(&mut scratch.tracking);
+        tracking.clear();
+        tracking.extend(row.spans.iter().map(|s| {
+            if !own_advance || s.alt_font {
+                return 0.0;
+            }
+            // The font and size the span draws in (a Special Font Config entry's own).
+            let (font, size) = table_font(s, table_fonts).map_or((family, px), |(f, size)| (f, size.unwrap_or(px)));
+            let (weight, italic) = terminal_style(s, regular_weight, use_bold, bold_weight, use_italic);
+            let entry = if table_font(s, table_fonts).is_some() { s.font } else { 0 };
+            let advance = *self.advances.entry((row.face, entry, weight.0, italic)).or_insert_with(|| w_advance(&mut self.font_system, font, weight, italic, size));
+            if advance > 0.0 { (cw - advance) / size } else { 0.0 }
+        }));
+        let base = Attrs::new().family(Family::Name(family));
+        let alt = alt_family.map(|f| Attrs::new().family(Family::Name(f)));
+        let icons = Attrs::new().family(Family::Name(&self.icon_family));
+        let prose = Attrs::new().family(Family::Name(&self.prose_family));
+        let badge = Attrs::new().family(Family::Name(&self.badge_family));
+        let toolbelt = Attrs::new().family(Family::Name(&self.toolbelt_family));
+        let attrs: Vec<Attrs> = row.spans.iter().zip(&tracking).map(|(s, &tracking)| {
+            // A terminal span a Special Font Config entry draws takes that entry's font and size.
+            let start = if let Some((family, size)) = table_font(s, table_fonts) {
+                let attrs = Attrs::new().family(Family::Name(family));
+                match size {
+                    Some(px) => attrs.metrics(Metrics::new(px * row.scale, ch * row.scale)),
+                    None => attrs,
+                }
+            } else if s.icon {
+                icons.clone()
+            } else if s.badge {
+                badge.clone()
+            } else if s.toolbelt {
+                toolbelt.clone()
+            } else if s.prose {
+                prose.clone()
+            } else if s.alt_font {
+                alt.clone().unwrap_or_else(|| base.clone())
+            } else {
+                base.clone()
+            };
+            // Terminal text follows its profile's switches (Use Bold Font, Use Italic Font);
+            // chrome and prose never do. A terminal bold span draws in the face's bold weight,
+            // or in the regular one when none is heavy enough (the double strike is a second row).
+            let terminal = !(s.icon || s.badge || s.toolbelt || s.prose);
+            let (weight, slant) = if s.badge {
+                (badge_weight, s.italic)
+            } else if terminal {
+                terminal_style(s, regular_weight, use_bold, bold_weight, use_italic)
+            } else {
+                (if s.bold { Weight::BOLD } else { Weight::NORMAL }, s.italic)
+            };
+            // Terminal text shapes with its ligature level's features. Non-ASCII text at level 0
+            // is one cell per piece (or a joined run of a cursive script), so it keeps the
+            // shaper's own features: nothing can ligate there and Arabic keeps its forms.
+            let chosen = if s.alt_font { &face.key.non_ascii_features } else { &face.key.ascii_features };
+            let start = if terminal && (s.ligatures > 0 || s.text.is_ascii()) { start.font_features(fonts::features_with(s.ligatures, chosen)) } else { start };
+            // Terminal text carries its mask mode in the glyph cache key (`from_bits_retain`
+            // keeps Termurion's bits), so each mode is cached apart and filtered in glyphon.
+            let start = if terminal { start.cache_key_flags(CacheKeyFlags::from_bits_retain(fonts::MaskMode::from_code(s.mask).flags())) } else { start };
+            let start = if tracking != 0.0 { start.letter_spacing(tracking) } else { start };
+            let attrs = start
+                .color(Color::rgb(s.color.r, s.color.g, s.color.b))
+                .weight(weight)
+                .style(if slant { Style::Italic } else { Style::Normal });
+            attrs
+        }).collect();
+        buffer.set_rich_text(pieces(&row.spans, &attrs, &tracking, &[]), &base, Shaping::Advanced, None);
+        // A terminal piece starts at its cell, the row's x, also when it reads right to left
+        // (cosmic-text lays an RTL line out from the right edge of the buffer by default).
+        if terminal {
+            left_align(buffer);
+        }
+        buffer.shape_until_scroll(&mut self.font_system, false);
+        self.shapes += 1;
+        scratch.fixes.clear();
+        if own_advance {
+            cluster_fixes(buffer, &row.spans, cw * row.scale, &mut scratch.text, &mut scratch.fixes);
+            if !scratch.fixes.is_empty() {
+                buffer.set_rich_text(pieces(&row.spans, &attrs, &tracking, &scratch.fixes), &base, Shaping::Advanced, None);
+                left_align(buffer);
+                buffer.shape_until_scroll(&mut self.font_system, false);
+                self.shapes += 1;
+            }
+        }
+        drop(attrs);
+        scratch.tracking = tracking;
+    }
+
+    #[cfg(test)]
+    /// `shape_row` as `prepare` calls it, returning the cluster fixes.
+    pub(crate) fn shape_row_into(&mut self, buffer: &mut Buffer, row: &TextRow) -> Vec<(usize, f32)> {
+        let drawn: Vec<String> = self.faces.iter().map(|f| self.drawn_family(&f.key.family)).collect();
+        let family = drawn.get(row.face as usize).unwrap_or(&drawn[0]);
+        let mut scratch = std::mem::take(&mut self.row_scratch);
+        let badge_weight = self.badge_weight();
+        self.shape_row(buffer, row, family, badge_weight, &mut scratch);
+        let fixes = scratch.fixes.clone();
+        self.row_scratch = scratch;
+        fixes
+    }
+
     /// The CPU half of a draw: shapes the rows, prepares their glyphs (atlas changes and glyph
     /// instances), builds the vertex lists and works out which bytes of the persistent buffers
     /// change. No GPU is touched. It already counts the returned list's row writes and the
@@ -1620,8 +1776,6 @@ impl Renderer {
     /// GPU falls behind for good. A failed glyph prepare (a full atlas) keeps what it wrote for
     /// the next frame.
     pub(crate) fn prepare(&mut self, frame: &Frame, width: u32, height: u32) -> Result<(DrawList, Uploads), String> {
-        let (_, ch) = self.cell;
-        let metrics = Metrics::new(self.font_px, ch);
         let mixed = frame.rows.iter().any(|r| r.spans.windows(2).any(|w| w[0].ligatures != w[1].ligatures));
         let split;
         let rows: &[TextRow] = if mixed {
@@ -1630,148 +1784,51 @@ impl Renderer {
         } else {
             &frame.rows
         };
-        let badge_weight = self.badge_weight();
         let doubles = self.double_strikes(rows);
         let all_rows: Vec<&TextRow> = rows.iter().chain(&doubles).collect();
-        // Last frame's buffers, found again by what shaped them. Any left over after this frame
-        // are dropped, so the cache never holds more than one frame of rows.
-        let mut old: Vec<Option<_>> = std::mem::take(&mut self.buffers).into_iter().map(Some).collect();
-        let mut by_hash: rustc_hash::FxHashMap<u64, Vec<usize>> = Default::default();
-        for (i, o) in old.iter().enumerate() {
-            if let Some((_, spans, w, scale, face, bold, _)) = o {
-                by_hash.entry(shape_hash(spans, *w, *scale, *face, *bold)).or_default().push(i);
-            }
-        }
-        // Each face's drawn family, looked up before the buffers are borrowed.
-        let drawn: Vec<String> = self.faces.iter().map(|f| self.drawn_family(&f.key.family)).collect();
+        // Last frame's buffers, found again by what shaped them. The ones no row takes are spares
+        // for this frame's new rows, so the cache never holds more than one frame of rows.
         let bold_badge = self.badge_bold;
         let shapes = self.shapes;
-        let mut used = Vec::with_capacity(all_rows.len());
+        let mut scratch = std::mem::take(&mut self.row_scratch);
+        let mut used = std::mem::take(&mut self.buffers);
+        scratch.old.clear();
+        scratch.old.extend(used.drain(..).map(Some));
+        scratch.keys.clear();
+        scratch.keys.extend(scratch.old.iter().enumerate().filter_map(|(i, o)| o.as_ref().map(|(_, spans, w, scale, face, bold, _)| (shape_hash(spans, *w, *scale, *face, *bold), i))));
+        scratch.keys.sort_unstable();
+        scratch.found.clear();
         for row in all_rows.iter().copied() {
             // Two rows with the same text each take their own buffer, so both draw.
-            let hit = by_hash.get_mut(&shape_hash(&row.spans, row.clip.w, row.scale, row.face, bold_badge)).and_then(|list| {
-                let at = list.iter().position(|&i| matches!(&old[i], Some((_, s, w, sc, f, b, _)) if *s == row.spans && *w == row.clip.w && *sc == row.scale && *f == row.face && *b == bold_badge))?;
-                old[list.swap_remove(at)].take()
-            });
-            if let Some(found) = hit {
+            let h = shape_hash(&row.spans, row.clip.w, row.scale, row.face, bold_badge);
+            let from = scratch.keys.partition_point(|k| k.0 < h);
+            let old = &mut scratch.old;
+            let hit = scratch.keys[from..].iter().take_while(|k| k.0 == h).map(|k| k.1).find(|&i| matches!(&old[i], Some((_, s, w, sc, f, b, _)) if *s == row.spans && *w == row.clip.w && *sc == row.scale && *f == row.face && *b == bold_badge));
+            scratch.found.push(hit.and_then(|i| old[i].take()));
+        }
+        self.spare_rows.extend(scratch.old.drain(..).flatten().map(|(buffer, ..)| buffer));
+        // Each face's drawn family, looked up once a row needs shaping.
+        let mut drawn: Vec<String> = Vec::new();
+        let badge_weight = self.badge_weight();
+        let mut found_rows = std::mem::take(&mut scratch.found);
+        for (row, found) in all_rows.iter().copied().zip(found_rows.drain(..)) {
+            if let Some(found) = found {
                 used.push(found);
                 continue;
             }
+            if drawn.is_empty() {
+                drawn = self.faces.iter().map(|f| self.drawn_family(&f.key.family)).collect();
+            }
+            let mut buffer = self.spare_rows.pop().unwrap_or_else(|| self.new_row_buffer());
+            let family = drawn.get(row.face as usize).unwrap_or(&drawn[0]);
+            self.shape_row(&mut buffer, row, family, badge_weight, &mut scratch);
             self.serial += 1;
-            used.push((Buffer::new(&mut self.font_system, metrics), Spans::default(), 0.0, 1.0, DEFAULT_FACE, bold_badge, self.serial));
-            let slot = used.last_mut().unwrap();
-            let (buffer, last, last_w, last_scale, last_face, ..) = slot;
-            // The row's own face: its fonts, pixel size and cell (a row of another face is never
-            // shaped with these).
-            let face = self.faces.get(row.face as usize).unwrap_or(&self.faces[0]);
-            let ((cw, ch), px) = (face.cell, face.px);
-            let (family, alt_family) = (drawn.get(row.face as usize).unwrap_or(&drawn[0]).clone(), face.key.alt_family.clone());
-            let (bold_weight, use_bold, use_italic, regular_weight) = (face.bold, face.use_bold, face.use_italic, face.key.weight);
-            let table_fonts = if row.spans.iter().any(|s| s.font != 0) { face.table_fonts.clone() } else { Default::default() };
-            let metrics = Metrics::new(px * row.scale, ch * row.scale);
-            buffer.set_metrics_and_size(metrics, Some(row.clip.w + cw * row.scale), Some(ch * row.scale));
-            buffer.set_wrap(Wrap::None);
-            // Terminal text of a monospace face places its own glyphs on the grid: each span is
-            // tracked by the cell minus its font's advance, so a glyph keeps its natural size at
-            // the start of its cell (iTerm2's horizontal spacing), and a wider bold or a Special
-            // Font Config entry still fits. Whatever the shaper then advances differently (a
-            // ligature, a glyph wider than "W") is corrected per cluster (`cluster_fixes`).
-            // cosmic-text's monospace width is not used there: it rounds advances to multiples of
-            // cell / px, which drifts at a fractional px (any zoom step). The toolbelt keeps its
-            // own advance.
-            let terminal = !row.spans.iter().any(|s| s.prose || s.badge || s.icon || s.toolbelt);
-            let own_advance = terminal && face.monospace;
-            buffer.set_monospace_width((!own_advance && !row.spans.iter().any(|s| s.toolbelt)).then_some(cw));
-            let tracking: Vec<f32> = row
-                .spans
-                .iter()
-                .map(|s| {
-                    if !own_advance || s.alt_font {
-                        return 0.0;
-                    }
-                    // The font and size the span draws in (a Special Font Config entry's own).
-                    let (font, size) = table_font(s, &table_fonts).map_or((family.as_str(), px), |(f, size)| (f, size.unwrap_or(px)));
-                    let (weight, italic) = terminal_style(s, regular_weight, use_bold, bold_weight, use_italic);
-                    let entry = if table_font(s, &table_fonts).is_some() { s.font } else { 0 };
-                    let advance = *self.advances.entry((row.face, entry, weight.0, italic)).or_insert_with(|| w_advance(&mut self.font_system, font, weight, italic, size));
-                    if advance > 0.0 { (cw - advance) / size } else { 0.0 }
-                })
-                .collect();
-            let base = Attrs::new().family(Family::Name(&family));
-            let alt = alt_family.as_deref().map(|f| Attrs::new().family(Family::Name(f)));
-            let icons = Attrs::new().family(Family::Name(&self.icon_family));
-            let prose = Attrs::new().family(Family::Name(&self.prose_family));
-            let badge = Attrs::new().family(Family::Name(&self.badge_family));
-            let toolbelt = Attrs::new().family(Family::Name(&self.toolbelt_family));
-            let attrs: Vec<Attrs> = row.spans.iter().zip(&tracking).map(|(s, &tracking)| {
-                // A terminal span a Special Font Config entry draws takes that entry's font and size.
-                let start = if let Some((family, size)) = table_font(s, &table_fonts) {
-                    let attrs = Attrs::new().family(Family::Name(family));
-                    match size {
-                        Some(px) => attrs.metrics(Metrics::new(px * row.scale, ch * row.scale)),
-                        None => attrs,
-                    }
-                } else if s.icon {
-                    icons.clone()
-                } else if s.badge {
-                    badge.clone()
-                } else if s.toolbelt {
-                    toolbelt.clone()
-                } else if s.prose {
-                    prose.clone()
-                } else if s.alt_font {
-                    alt.clone().unwrap_or_else(|| base.clone())
-                } else {
-                    base.clone()
-                };
-                // Terminal text follows its profile's switches (Use Bold Font, Use Italic Font);
-                // chrome and prose never do. A terminal bold span draws in the face's bold weight,
-                // or in the regular one when none is heavy enough (the double strike is a second row).
-                let terminal = !(s.icon || s.badge || s.toolbelt || s.prose);
-                let (weight, slant) = if s.badge {
-                    (badge_weight, s.italic)
-                } else if terminal {
-                    terminal_style(s, regular_weight, use_bold, bold_weight, use_italic)
-                } else {
-                    (if s.bold { Weight::BOLD } else { Weight::NORMAL }, s.italic)
-                };
-                // Terminal text shapes with its ligature level's features. Non-ASCII text at level 0
-                // is one cell per piece (or a joined run of a cursive script), so it keeps the
-                // shaper's own features: nothing can ligate there and Arabic keeps its forms.
-                let chosen = if s.alt_font { &face.key.non_ascii_features } else { &face.key.ascii_features };
-                let start = if terminal && (s.ligatures > 0 || s.text.is_ascii()) { start.font_features(fonts::features_with(s.ligatures, chosen)) } else { start };
-                // Terminal text carries its mask mode in the glyph cache key (`from_bits_retain`
-                // keeps Termurion's bits), so each mode is cached apart and filtered in glyphon.
-                let start = if terminal { start.cache_key_flags(CacheKeyFlags::from_bits_retain(fonts::MaskMode::from_code(s.mask).flags())) } else { start };
-                let start = if tracking != 0.0 { start.letter_spacing(tracking) } else { start };
-                let attrs = start
-                    .color(Color::rgb(s.color.r, s.color.g, s.color.b))
-                    .weight(weight)
-                    .style(if slant { Style::Italic } else { Style::Normal });
-                attrs
-            }).collect();
-            buffer.set_rich_text(pieces(&row.spans, &attrs, &tracking, &[]), &base, Shaping::Advanced, None);
-            // A terminal piece starts at its cell, the row's x, also when it reads right to left
-            // (cosmic-text lays an RTL line out from the right edge of the buffer by default).
-            if terminal {
-                left_align(buffer);
-            }
-            buffer.shape_until_scroll(&mut self.font_system, false);
-            self.shapes += 1;
-            if own_advance {
-                let fixes = cluster_fixes(buffer, &row.spans, cw * row.scale);
-                if !fixes.is_empty() {
-                    buffer.set_rich_text(pieces(&row.spans, &attrs, &tracking, &fixes), &base, Shaping::Advanced, None);
-                    left_align(buffer);
-                    buffer.shape_until_scroll(&mut self.font_system, false);
-                    self.shapes += 1;
-                }
-            }
-            *last = row.spans.clone();
-            *last_w = row.clip.w;
-            *last_scale = row.scale;
-            *last_face = row.face;
+            used.push((buffer, row.spans.clone(), row.clip.w, row.scale, row.face, bold_badge, self.serial));
         }
+        scratch.found = found_rows;
+        self.row_scratch = scratch;
+        // Spares past one frame's rows are dropped.
+        self.spare_rows.truncate(all_rows.len());
         self.buffers = used;
         if self.shapes != shapes {
             self.font_system.shape_run_cache.trim(SHAPE_KEEP_FRAMES);

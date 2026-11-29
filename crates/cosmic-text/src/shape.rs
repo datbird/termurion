@@ -423,7 +423,7 @@ fn shape_run_cached(
     end_run: usize,
     span_rtl: bool,
 ) {
-    use crate::{AttrsOwned, ShapeRunKey, MAX_RUN_BYTES};
+    use crate::{ShapeRunKey, MAX_RUN_BYTES};
 
     // Termurion patch 3: off, or a run too long to keep, shapes as if there were no cache.
     let cache = &mut font_system.shape_run_cache;
@@ -444,13 +444,22 @@ fn shape_run_cached(
     }
 
     let run_range = start_run..end_run;
-    let mut key = ShapeRunKey {
-        text: line[run_range.clone()].to_string(),
-        default_attrs: AttrsOwned::new(&attrs_list.defaults()),
-        attrs_spans: Vec::new(),
-        // Termurion patch 2: the direction is part of the key.
-        rtl: span_rtl,
-    };
+    // Termurion patch 8: the key is written over the last hit's key, so a hit allocates nothing.
+    let mut key = font_system
+        .shape_run_cache
+        .take_key()
+        .unwrap_or_else(|| ShapeRunKey {
+            text: String::new(),
+            default_attrs: attrs_list.defaults_owned().clone(),
+            attrs_spans: Vec::new(),
+            rtl: false,
+        });
+    key.text.clear();
+    key.text.push_str(&line[run_range.clone()]);
+    key.default_attrs.assign(attrs_list.defaults_owned());
+    // Termurion patch 2: the direction is part of the key.
+    key.rtl = span_rtl;
+    let mut spans = 0;
     for (attrs_range, attrs) in attrs_list.spans.overlapping(&run_range) {
         if attrs == &key.default_attrs {
             // Skip if attrs matches default attrs
@@ -460,9 +469,16 @@ fn shape_run_cached(
         let end = min(attrs_range.end, end_run).saturating_sub(start_run);
         if end > start {
             let range = start..end;
-            key.attrs_spans.push((range, attrs.clone()));
+            if let Some(slot) = key.attrs_spans.get_mut(spans) {
+                slot.0 = range;
+                slot.1.assign(attrs);
+            } else {
+                key.attrs_spans.push((range, attrs.clone()));
+            }
+            spans += 1;
         }
     }
+    key.attrs_spans.truncate(spans);
     if let Some(cache_glyphs) = font_system.shape_run_cache.get(&key) {
         for mut glyph in cache_glyphs.iter().cloned() {
             // Adjust glyph start and end to match run position
@@ -470,6 +486,7 @@ fn shape_run_cached(
             glyph.end += start_run;
             glyphs.push(glyph);
         }
+        font_system.shape_run_cache.put_key(key);
         return;
     }
 
@@ -841,12 +858,13 @@ impl ShapeWord {
         let is_simple_ascii =
             word.is_ascii() && !word.chars().any(|c| c.is_ascii_control() && c != '\t');
 
+        // Termurion patch 8: the attributes are compared where they are stored, not copied.
         if is_simple_ascii && !word.is_empty() && {
-            let attrs_start = attrs_list.get_span(word_range.start);
+            let attrs_start = attrs_list.get_span_owned(word_range.start);
             attrs_list.spans_iter().all(|(other_range, other_attrs)| {
                 word_range.end <= other_range.start
                     || other_range.end <= word_range.start
-                    || attrs_start.compatible(&other_attrs.as_attrs())
+                    || attrs_start.compatible(other_attrs)
             })
         } {
             shaping.run(
@@ -861,11 +879,11 @@ impl ShapeWord {
         } else {
             // Complex text path: Full grapheme iteration and attribute processing
             let mut start_run = word_range.start;
-            let mut attrs = attrs_list.defaults();
+            let mut attrs = attrs_list.defaults_owned();
             for (egc_i, _egc) in word.grapheme_indices(true) {
                 let start_egc = word_range.start + egc_i;
-                let attrs_egc = attrs_list.get_span(start_egc);
-                if !attrs.compatible(&attrs_egc) {
+                let attrs_egc = attrs_list.get_span_owned(start_egc);
+                if !attrs.compatible(attrs_egc) {
                     shaping.run(
                         &mut glyphs,
                         font_system,
@@ -3213,5 +3231,47 @@ mod run_cache_tests {
         let fits = "x".repeat(crate::MAX_RUN_BYTES);
         glyphs(&mut fs, &fits, &attrs, Level::ltr());
         assert_eq!(fs.shape_run_cache.len(), len + 1);
+    }
+
+    /// Termurion patch 8: a lookup key written over the last one finds exactly the runs a new
+    /// key finds: lines whose words carry other spans (colors, features) alternate with a plain
+    /// line, and each word shapes as with the cache off.
+    #[test]
+    fn a_reused_key_finds_the_runs_a_new_key_finds() {
+        let mut liga_off = FontFeatures::new();
+        liga_off.disable(FeatureTag::STANDARD_LIGATURES);
+        let base = Attrs::new().family(Family::Name(FAMILIES[1]));
+        let line = "0001234 flood a->b != c";
+        let mut rich = AttrsList::new(&base);
+        rich.add_span(0..8, &base.clone().color(Color::rgb(1, 2, 3)).font_features(liga_off.clone()));
+        rich.add_span(8..13, &base.clone().color(Color::rgb(205, 0, 0)));
+        rich.add_span(16..18, &base.clone().font_features(liga_off));
+        let plain = AttrsList::new(&base);
+        let words = [0..7, 8..13, 14..18, 19..21, 22..23];
+        let shape = |fs: &mut FontSystem, list: &AttrsList| -> Vec<String> {
+            words
+                .iter()
+                .map(|w| {
+                    let word = ShapeWord::new(fs, line, list, w.clone(), Level::ltr(), false, Shaping::Advanced);
+                    format!("{:?}", word.glyphs)
+                })
+                .collect()
+        };
+        let mut fs = font_system();
+        fs.shape_run_cache.set_enabled(false);
+        let want = [shape(&mut fs, &rich), shape(&mut fs, &plain)];
+        fs.shape_run_cache.set_enabled(true);
+        for _ in 0..2 {
+            assert_eq!(shape(&mut fs, &rich), want[0]);
+            assert_eq!(shape(&mut fs, &plain), want[1]);
+        }
+        let (hits, misses) = fs.shape_run_cache.stats();
+        for _ in 0..2 {
+            assert_eq!(shape(&mut fs, &plain), want[1]);
+            assert_eq!(shape(&mut fs, &rich), want[0]);
+        }
+        let (hits2, misses2) = fs.shape_run_cache.stats();
+        assert_eq!(misses2, misses, "a warm run missed");
+        assert!(hits2 > hits);
     }
 }

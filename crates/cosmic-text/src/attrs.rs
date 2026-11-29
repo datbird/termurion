@@ -473,6 +473,31 @@ impl AttrsOwned {
         }
     }
 
+    /// Termurion patch 8: [`Attrs::compatible`] between two owned attributes, with no copy.
+    pub(crate) fn compatible(&self, other: &Self) -> bool {
+        self.family_owned == other.family_owned
+            && self.stretch == other.stretch
+            && self.style == other.style
+            && self.weight == other.weight
+    }
+
+    /// Termurion patch 8: makes these attributes equal to `other`, keeping the features' storage.
+    pub(crate) fn assign(&mut self, other: &Self) {
+        self.color_opt = other.color_opt;
+        self.family_owned.clone_from(&other.family_owned);
+        self.stretch = other.stretch;
+        self.style = other.style;
+        self.weight = other.weight;
+        self.metadata = other.metadata;
+        self.cache_key_flags = other.cache_key_flags;
+        self.metrics_opt = other.metrics_opt;
+        self.letter_spacing_opt = other.letter_spacing_opt;
+        self.font_features
+            .features
+            .clone_from(&other.font_features.features);
+        self.text_decoration = other.text_decoration;
+    }
+
     pub fn as_attrs(&self) -> Attrs<'_> {
         Attrs {
             color_opt: self.color_opt,
@@ -512,6 +537,16 @@ impl AttrsList {
         self.defaults.as_attrs()
     }
 
+    /// Termurion patch 8: the default attributes, not copied.
+    pub(crate) const fn defaults_owned(&self) -> &AttrsOwned {
+        &self.defaults
+    }
+
+    /// Termurion patch 8: [`Self::get_span`], not copied.
+    pub(crate) fn get_span_owned(&self, index: usize) -> &AttrsOwned {
+        self.spans.get(&index).unwrap_or(&self.defaults)
+    }
+
     /// Get the current attribute spans
     pub fn spans(&self) -> Vec<(&Range<usize>, &AttrsOwned)> {
         self.spans_iter().collect()
@@ -543,8 +578,7 @@ impl AttrsList {
     pub fn get_span(&self, index: usize) -> Attrs<'_> {
         self.spans
             .get(&index)
-            .map(|v| v.as_attrs())
-            .unwrap_or(self.defaults.as_attrs())
+            .map_or_else(|| self.defaults.as_attrs(), AttrsOwned::as_attrs)
     }
 
     /// Split attributes list at an offset
