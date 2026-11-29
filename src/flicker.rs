@@ -33,21 +33,23 @@ pub struct Held {
     pub glyphs: Vec<scene::CellGlyph>,
 }
 
-/// Where a pane's own part of the frame starts: the length of each list before it draws.
+/// Where a pane's own part of the frame starts: the place at the end of each list before it
+/// draws (places that rows deferred before them move, `scene::Frame::at`).
 #[derive(Clone, Copy, Debug)]
 pub struct Marks {
-    quads: usize,
-    images: usize,
-    rows: usize,
-    overlay: usize,
-    underlines: usize,
-    strikes: usize,
-    glyphs: usize,
+    quads: scene::Mark,
+    images: scene::Mark,
+    rows: scene::Mark,
+    overlay: scene::Mark,
+    underlines: scene::Mark,
+    strikes: scene::Mark,
+    glyphs: scene::Mark,
 }
 
 impl Marks {
     pub fn of(frame: &scene::Frame) -> Marks {
-        Marks { quads: frame.quads.len(), images: frame.images.len(), rows: frame.rows.len(), overlay: frame.overlay.len(), underlines: frame.underlines.len(), strikes: frame.strikes.len(), glyphs: frame.glyphs.len() }
+        use scene::List;
+        Marks { quads: frame.mark(List::Quads), images: frame.mark(List::Images), rows: frame.mark(List::Rows), overlay: frame.mark(List::Overlay), underlines: frame.mark(List::Underlines), strikes: frame.mark(List::Strikes), glyphs: frame.mark(List::Glyphs) }
     }
 }
 
@@ -65,13 +67,13 @@ impl Held {
             alt_screen,
             face,
             cell,
-            quads: frame.quads[from.quads..].to_vec(),
-            images: frame.images[from.images..].to_vec(),
-            rows: frame.rows[from.rows..].to_vec(),
-            overlay: frame.overlay[from.overlay..].to_vec(),
-            underlines: frame.underlines[from.underlines..].to_vec(),
-            strikes: frame.strikes[from.strikes..].to_vec(),
-            glyphs: frame.glyphs[from.glyphs.min(frame.glyphs.len())..].to_vec(),
+            quads: frame.quads[frame.at(from.quads)..].to_vec(),
+            images: frame.images[frame.at(from.images)..].to_vec(),
+            rows: frame.rows[frame.at(from.rows)..].to_vec(),
+            overlay: frame.overlay[frame.at(from.overlay)..].to_vec(),
+            underlines: frame.underlines[frame.at(from.underlines)..].to_vec(),
+            strikes: frame.strikes[frame.at(from.strikes)..].to_vec(),
+            glyphs: frame.glyphs.get(frame.at(from.glyphs)..).map_or_else(Vec::new, <[_]>::to_vec),
         }
     }
 

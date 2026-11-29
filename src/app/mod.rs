@@ -7318,7 +7318,7 @@ impl App {
                         let selection = self.panes.get(&id).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen().palette.selection);
                         let bar = scene::FindBar { query: &f.query, count: &count, mode: self.find_mode().label(), error: false, notice: None, progress: None, selection };
                         scene::find_strip(&mut frame, row);
-                        let first_quad = frame.quads.len();
+                        let first_quad = frame.mark(scene::List::Quads);
                         // The one find bar: `UseOldStyleDropDownViews` picks its layout on a browser pane too.
                         let (mode_rect, old) = if self.dropdown_views.old_style() {
                             let o = scene::find_bar_old(&mut frame, &bar, row, self.pane_cell(id), self.scale());
@@ -7327,7 +7327,7 @@ impl App {
                             (scene::find_bar(&mut frame, &bar, row, self.pane_cell(id)), None)
                         };
                         if id == tab.focused {
-                            browser_find_drawn = frame.quads.get(first_quad).map(|q| (q.rect, mode_rect, old));
+                            browser_find_drawn = frame.quads.get(frame.at(first_quad)).map(|q| (q.rect, mode_rect, old));
                         }
                     }
                     continue;
@@ -7347,7 +7347,7 @@ impl App {
                 self.draw_badge(&mut frame, id, rect);
                 // The badge sizes itself in pixels against the default font and keeps the default
                 // face; the rows from here on are laid out in the pane's cell and take its face.
-                let rows_from = frame.rows.len();
+                let rows_from = frame.mark(scene::List::Rows);
                 // The pane's row cache is taken out for the draw (the pane is borrowed for reading) and put back after.
                 let mut row_cache = self.panes.get_mut(&id).map(|p| std::mem::take(&mut p.rows));
                 if let Some(p) = self.panes.get(&id) {
@@ -7410,7 +7410,7 @@ impl App {
                         frame.settle();
                     }
                     let marks = crate::flicker::Marks::of(&frame);
-                    let (overlay_from, underline_from, strike_from, glyph_from) = (frame.overlay.len(), frame.underlines.len(), frame.strikes.len(), frame.glyphs.len());
+                    let (overlay_from, underline_from, strike_from, glyph_from) = (frame.mark(scene::List::Overlay), frame.mark(scene::List::Underlines), frame.mark(scene::List::Strikes), frame.mark(scene::List::Glyphs));
                     // Reduce Flicker: while the program has the cursor hidden, the pane's last
                     // live picture stands in for the one it is drawing.
                     let hidden_at = s.cursor_hidden_at;
@@ -7420,7 +7420,8 @@ impl App {
                         Some(h) => {
                             h.replay(&mut frame);
                             if let Some(c) = cover {
-                                composer_ui::skip_covered(&mut frame.overlay, overlay_from, &mut frame.underlines, underline_from, &mut frame.strikes, strike_from, &mut frame.glyphs, glyph_from, c);
+                                let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
+                                composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
                             }
                             held_updates.push((id, None, hidden_at.map(|t| t + crate::flicker::HOLD)));
                         }
@@ -7434,7 +7435,8 @@ impl App {
                                 let focused = self.focused && id == tab.focused;
                                 let mut copy = row_cache.as_mut().and_then(|c| c.copy.take()).unwrap_or_default();
                                 copy.take(&s, inner, cell, focused, &look, &draw, key_cursor, focused || frame.fx_unclaimed());
-                                frame.defer(scene::Deferred::new(id, copy, row_cache.take(), inner, cell, focused, look, draw, Some(hl.keep()), face));
+                                copy.keep_highlights(Some(&hl));
+                                frame.defer(scene::Deferred::new(id, copy, row_cache.take(), inner, cell, focused, look, draw, face));
                             } else {
                                 scene::pane_with(&mut frame, &s, inner, cell, self.focused && id == tab.focused, &look, &draw, Some(&hl), face, row_cache.as_mut().filter(|_| draw.reuse_rows));
                                 if let Some(c) = row_cache.as_mut() {
@@ -7442,7 +7444,8 @@ impl App {
                                 }
                             }
                             if let Some(c) = cover {
-                                composer_ui::skip_covered(&mut frame.overlay, overlay_from, &mut frame.underlines, underline_from, &mut frame.strikes, strike_from, &mut frame.glyphs, glyph_from, c);
+                                let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
+                                composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
                             }
                             // Kept for the next hold; dropped when the switch is off.
                             let held = reduce.then(|| crate::flicker::Held::slice(&frame, &marks, Instant::now(), rect, alt, face, cell));
@@ -7544,6 +7547,7 @@ impl App {
                     scene::url_preview(&mut frame, text, rect, link, cell);
                 }
                 self.draw_inline_progress(&mut frame, id, rect);
+                let rows_from = frame.at(rows_from);
                 for row in frame.rows[rows_from..].iter_mut().filter(|r| r.face == crate::render::DEFAULT_FACE) {
                     row.face = face;
                 }
@@ -7565,14 +7569,14 @@ impl App {
                 let restricted = self.panes.get_mut(&tab.focused).is_some_and(|p| find_ui::find_restricted(p.search_region().is_some(), f.filter, p.state().live.is_some()));
                 let palette_selection = self.panes.get(&tab.focused).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen().palette.selection);
                 let bar = scene::FindBar { query: &f.query, count: &count, mode: mode.label(), error: f.error.is_some(), notice: restricted.then_some(crate::cmdsel::NOTICE), progress: f.progress, selection: palette_selection };
-                let first_quad = frame.quads.len();
+                let first_quad = frame.mark(scene::List::Quads);
                 let (mode_rect, old) = if self.dropdown_views.old_style() {
                     let o = scene::find_bar_old(&mut frame, &bar, rect, cell, self.scale());
                     (o.mode, Some(o))
                 } else {
                     (scene::find_bar(&mut frame, &bar, rect, cell), None)
                 };
-                self.find_bar_rect = frame.quads.get(first_quad).map(|q| q.rect);
+                self.find_bar_rect = frame.quads.get(frame.at(first_quad)).map(|q| q.rect);
                 self.find_mode_rect = Some(mode_rect);
                 self.find_old_buttons = old;
             }

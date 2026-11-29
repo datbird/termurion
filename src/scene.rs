@@ -13,7 +13,7 @@ use crate::scene_rows::{RowCache, RowKey, RowOut};
 use crate::screen::Screen;
 
 mod frame_copy;
-pub use frame_copy::{Deferred, KeptHighlights, PaneCopy, shows_images};
+pub use frame_copy::{Deferred, KeptHighlights, List, Mark, PaneCopy, shows_images};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Quad {
