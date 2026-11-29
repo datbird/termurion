@@ -8,6 +8,9 @@
 #   cpu%   CPU time of the config's own processes per wall second: the app, its session host and the
 #          OpenConsole (or conhost) its ConPTY started, found by parentage from the config's own launch,
 #          never by name (a terminal the owner runs is never counted); the writer shell is left out
+#   cyc%   the same CPU counted in CPU cycles (QueryProcessCycleTime summed over those processes, turned into
+#          % of one core with the TSC rate measured at start). cpu% is charged in 15.6 ms clock ticks and swings
+#          by about 1.5 points on a run of 4% of a core; use cyc% for rows under about 10%
 #   ws%    the same for dwm.exe (the compositor; the column keeps draw-bench's name)
 #   dwm%   dwm.exe's CPU over the run minus dwm's own CPU over the -BaseSecs seconds just before it: the
 #          compositor's cost of the run itself. Shown beside cpu%, never added to it
@@ -340,7 +343,7 @@ if ($KillExisting) { Start-Sleep 1 }
 if ($script:keep.Count) { [Console]::Error.WriteLine("draw-bench-win: leaving $($script:keep.Count) already running process(es) alone (pids $(($script:keep.Keys | Sort-Object) -join ' '))") }
 New-Item -ItemType Directory -Force -Path $work, $Out | Out-Null
 $results = Join-Path $Out 'results.tsv'
-"config`tworkload`tpass`twall_s`tcpu_pct`tws_pct`tfps`tmb_s`tother_pct`tfront`tnote`trss_mb`tdwm_net_pct" | Set-Content -Encoding ASCII $results
+"config`tworkload`tpass`twall_s`tcpu_pct`tws_pct`tfps`tmb_s`tother_pct`tfront`tnote`trss_mb`tdwm_net_pct`tcpu_cyc_pct" | Set-Content -Encoding ASCII $results
 $utf8 = New-Object Text.UTF8Encoding($false)
 
 # The shell the terminal runs: it waits for a go file, runs the workload from the driver's
@@ -483,6 +486,23 @@ Add-Type -Namespace Bench -Name Win -MemberDefinition @'
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool AttachThreadInput(uint from, uint to, bool attach);
 [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
 [System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern System.IntPtr GetConsoleWindow();
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern System.IntPtr OpenProcess(uint access, bool inherit, uint pid);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool CloseHandle(System.IntPtr h);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern bool QueryProcessCycleTime(System.IntPtr h, out ulong cycles);
+// Cycles a process has used (0 when it cannot be opened or has gone).
+public static ulong Cycles(int pid) {
+    System.IntPtr h = OpenProcess(0x1000, false, (uint)pid);
+    if (h == System.IntPtr.Zero) return 0;
+    ulong c; if (!QueryProcessCycleTime(h, out c)) c = 0;
+    CloseHandle(h); return c;
+}
+// Cycles per second of this machine's counter, measured on this process over 300 ms.
+public static double Hz() {
+    System.IntPtr me = System.Diagnostics.Process.GetCurrentProcess().Handle;
+    ulong a, b; var sw = System.Diagnostics.Stopwatch.StartNew();
+    QueryProcessCycleTime(me, out a); while (sw.ElapsedMilliseconds < 300) {} QueryProcessCycleTime(me, out b);
+    return (b - a) / sw.Elapsed.TotalSeconds;
+}
 public delegate bool EnumProc(System.IntPtr h, System.IntPtr l);
 [System.Runtime.InteropServices.DllImport("user32.dll")] public static extern bool EnumWindows(EnumProc f, System.IntPtr l);
 // The first visible top-level window of any of the pids.
@@ -547,6 +567,13 @@ function Track-Roots {
     foreach ($r in $script:roots) { $p = Get-Process -Id $r -ErrorAction SilentlyContinue; if ($p) { Track-Tree $p } }
 }
 function Own-Ids { Track-Roots; return @(Tracked-Live | ForEach-Object { $_.Id } | Where-Object { $_ -ne $script:shellPid }) }
+# pid -> CPU cycles, for the given pids (see cyc% above).
+function Snap-Cycles($ids) {
+    $h = @{}
+    foreach ($i in $ids) { $h[[int]$i] = [double][Bench.Win]::Cycles([int]$i) }
+    return $h
+}
+$script:tscHz = [Bench.Win]::Hz()
 function Snap-Ids($ids) {
     $h = @{}
     foreach ($i in $ids) { $p = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($p) { try { $h[$p.Id] = $p.TotalProcessorTime.TotalSeconds } catch {} } }
@@ -702,7 +729,7 @@ function Run-Ceiling {
         $top = Top-Other $a0 $a1 $skip (([DateTime]::UtcNow - $tBegin).TotalSeconds)
     }
     if (Test-Path $oc) { Get-Content $oc | Add-Content -Encoding ASCII (Join-Path $Out 'ceiling.txt') }
-    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), '0.0', '-', ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), 'yes', ('{0:N0}' -f ($rssLast / 1MB)), ('{0:N1}' -f $base), $top, '-')
+    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), '0.0', '-', ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), 'yes', ('{0:N0}' -f ($rssLast / 1MB)), ('{0:N1}' -f $base), $top, '-', '-')
 }
 
 # One measured run: returns the fields wall, cpu, ws, fps, mb, other, front, rss.
@@ -725,11 +752,11 @@ function Run-One($cfg, $wl) {
         $pm = Start-Process -FilePath $presentMonExe -ArgumentList "--process_name $exeName.exe --timed $Secs --terminate_after_timed --output_file `"$pmFile`" --stop_existing_session" -PassThru -WindowStyle Hidden
         Start-Sleep -Milliseconds 800
     }
-    $c0 = Snap-Ids $own; $w0 = Snap @('dwm'); $t0 = [DateTime]::UtcNow
+    $c0 = Snap-Ids $own; $y0 = Snap-Cycles $own; $w0 = Snap @('dwm'); $t0 = [DateTime]::UtcNow
     Set-Content -Encoding ASCII (Join-Path $work "go.$key") "$wl $Secs"
     [void](Wait-File (Join-Path $work "done.$key") ($Secs + 30))
     $own = Own-Ids
-    $c1 = Snap-Ids $own; $w1 = Snap @('dwm'); $t1 = [DateTime]::UtcNow
+    $c1 = Snap-Ids $own; $y1 = Snap-Cycles $own; $w1 = Snap @('dwm'); $t1 = [DateTime]::UtcNow
     $rss = 0.0
     foreach ($i in $own) { $p = Get-Process -Id $i -ErrorAction SilentlyContinue; if ($p) { $rss += $p.WorkingSet64 } }
     # done.<key> is "<bytes> <seconds of the write loop>"; with no seconds, the wall time stands in.
@@ -745,6 +772,7 @@ function Run-One($cfg, $wl) {
     }
     $wall = ($t1 - $t0).TotalSeconds
     $cpu = 100 * (Delta $c0 $c1 $null) / $wall
+    $cyc = 100 * (Delta $y0 $y1 $null) / $script:tscHz / $wall
     $ws = 100 * (Delta $w0 $w1 $null) / $wall
     # Everything that is not the terminal, the compositor or the writer shell is noise.
     $skip = @{}
@@ -755,7 +783,7 @@ function Run-One($cfg, $wl) {
     $top = Top-Other $a0 $a1 $skip (($tAll1 - $tAll0).TotalSeconds)
     $dwmNet = $ws - $script:dwmBase
     $front = if ($f0 -like 'own:*' -and $f1 -like 'own:*') { 'yes' } else { "no($f0/$f1)" }
-    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), ('{0:N1}' -f $ws), $fps, ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), $front, ('{0:N0}' -f ($rss / 1MB)), ('{0:N1}' -f $base), $top, ('{0:N1}' -f $dwmNet))
+    return @(('{0:N2}' -f $wall), ('{0:N1}' -f $cpu), ('{0:N1}' -f $ws), $fps, ('{0:N2}' -f ($bytes / $(if ($loopSecs -gt 0) { $loopSecs } else { $wall }) / 1e6)), ('{0:N1}' -f $other), $front, ('{0:N0}' -f ($rss / 1MB)), ('{0:N1}' -f $base), $top, ('{0:N1}' -f $dwmNet), ('{0:N2}' -f $cyc))
 }
 
 function Med($v) {
@@ -781,16 +809,16 @@ try {
                     [Console]::Error.WriteLine("draw-bench-win: $cfg $wl try ${try}: front $($f[6]), other processes $($f[5])% of a core against $($f[8])% before; again (top: $($f[9]))")
                     if ($try -eq 8) { $note = 'noisy' }
                 }
-                (@($cfg, $wl, $pass) + $f[0..6] + @($(if ($note) { $note } else { "bg $($f[8])%; top $($f[9])" }), $f[7], $f[10])) -join "`t" | Add-Content -Encoding ASCII $results
-                [Console]::Error.WriteLine(('{0,-13} {1,-9} pass {2}: cpu {3}%  ws {4}%  dwm-net {10}%  fps {5}  {6} MB/s  other {7}% (before {9}%)  front {8}' -f $cfg, $wl, $pass, $f[1], $f[2], $f[3], $f[4], $f[5], $f[6], $f[8], $f[10]))
+                (@($cfg, $wl, $pass) + $f[0..6] + @($(if ($note) { $note } else { "bg $($f[8])%; top $($f[9])" }), $f[7], $f[10], $f[11])) -join "`t" | Add-Content -Encoding ASCII $results
+                [Console]::Error.WriteLine(('{0,-13} {1,-9} pass {2}: cpu {3}%  cyc {11}%  ws {4}%  dwm-net {10}%  fps {5}  {6} MB/s  other {7}% (before {9}%)  front {8}' -f $cfg, $wl, $pass, $f[1], $f[2], $f[3], $f[4], $f[5], $f[6], $f[8], $f[10], $f[11]))
             }
         }
     }
     # The table: the median over passes of each config and workload (same layout as draw-bench).
     $rows = @(Import-Csv -Delimiter "`t" $results)
     $tbl = New-Object Collections.Generic.List[string]
-    $tbl.Add('| config | workload | CPU % | WindowServer % | dwm net % | frames/s | MB/s | RSS MB |')
-    $tbl.Add('|---|---|---|---|---|---|---|---|')
+    $tbl.Add('| config | workload | CPU % | CPU % by cycles | WindowServer % | dwm net % | frames/s | MB/s | RSS MB |')
+    $tbl.Add('|---|---|---|---|---|---|---|---|---|')
     $seen = @{}
     foreach ($r in $rows) {
         $k = $r.config + "`t" + $r.workload
@@ -801,7 +829,9 @@ try {
         $fpsText = if ($fpsv.Count) { '{0:N1}' -f (Med $fpsv) } else { '-' }
         $dv = @($g | ForEach-Object { $_.dwm_net_pct } | Where-Object { $_ -and $_ -ne '-' })
         $dwmText = if ($dv.Count) { '{0:N1}' -f (Med $dv) } else { '-' }
-        $tbl.Add(('| {0} | {1} | {2:N1} | {3:N1} | {7} | {4} | {5:N2} | {6:N0} |' -f $r.config, $r.workload, (Med ($g | ForEach-Object { $_.cpu_pct })), (Med ($g | ForEach-Object { $_.ws_pct })), $fpsText, (Med ($g | ForEach-Object { $_.mb_s })), (Med ($g | ForEach-Object { $_.rss_mb })), $dwmText))
+        $cv = @($g | ForEach-Object { $_.cpu_cyc_pct } | Where-Object { $_ -and $_ -ne '-' })
+        $cycText = if ($cv.Count) { '{0:N2}' -f (Med $cv) } else { '-' }
+        $tbl.Add(('| {0} | {1} | {2:N1} | {8} | {3:N1} | {7} | {4} | {5:N2} | {6:N0} |' -f $r.config, $r.workload, (Med ($g | ForEach-Object { $_.cpu_pct })), (Med ($g | ForEach-Object { $_.ws_pct })), $fpsText, (Med ($g | ForEach-Object { $_.mb_s })), (Med ($g | ForEach-Object { $_.rss_mb })), $dwmText, $cycText))
     }
     Write-Output ''
     $tbl | Tee-Object -FilePath (Join-Path $Out 'table.md')
