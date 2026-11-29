@@ -173,7 +173,7 @@ fn drain(src: &impl OutputSource, ring: &mut Ring, acked: u64, attached: bool, f
 /// `Exited` goes now: this pump read everything there was, or the cap since the exit passed and
 /// `since_exit` bytes read after it prove the shell's own output is all out. Time alone is not
 /// enough: an app slower than the cap would see the end before the shell's last bytes.
-fn exit_due(drained: bool, seen: Instant, now: Instant, since_exit: u64) -> bool {
+pub(crate) fn exit_due(drained: bool, seen: Instant, now: Instant, since_exit: u64) -> bool {
     drained || (now.saturating_duration_since(seen) >= EXIT_DRAIN_CAP && since_exit > EXIT_DRAIN_BYTES)
 }
 

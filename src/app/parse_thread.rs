@@ -663,8 +663,8 @@ pub(super) fn reconcile(t: &ParseThread, panes: &mut HashMap<PaneId, Pane>, prep
 }
 
 /// The main thread's part of a turn for the thread's panes: what it parsed (and the reports it
-/// made, written now), and the exit check of each pane it has read to the end. The exit waits
-/// for that, as a slice's does (`Pane::after_reads`).
+/// made, written now), and the exit check of each pane it has. The exit waits for the thread
+/// to read the pane to the end, or for the drain cap, as a slice's does (`Pane::after_reads`).
 pub(super) fn thread_turn(t: &ParseThread, panes: &mut HashMap<PaneId, Pane>, parsed: &mut Parsed) {
     for (id, r) in t.take_parsed().results {
         if let Some(p) = panes.get_mut(&id) {
@@ -673,8 +673,10 @@ pub(super) fn thread_turn(t: &ParseThread, panes: &mut HashMap<PaneId, Pane>, pa
         }
     }
     for (id, p) in panes.iter_mut() {
-        if t.caught_up(*id) && p.exited.is_none() {
-            let r = p.after_reads(false, false);
+        if t.has(*id) && p.exited.is_none() {
+            // Not caught up: output is still unread, and the exit waits for it no longer than
+            // `END_DRAIN_CAP` (a background writer that outlives the shell), as a slice's does.
+            let r = p.after_reads(false, !t.caught_up(*id));
             if r.changed {
                 match parsed.results.iter_mut().find(|(q, _)| q == id) {
                     Some((_, was)) => was.changed = true,

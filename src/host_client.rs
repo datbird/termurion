@@ -83,6 +83,11 @@ struct Incoming {
     /// The offset last sent to the host in `Consumed`.
     acked: u64,
     exited: Option<u32>,
+    /// When `Exited` came, and `direct_read` then: a background writer that outlives the shell
+    /// holds a direct read unsettled, so the end waits no longer than the host's would.
+    exit_at: Option<(std::time::Instant, u64)>,
+    /// Bytes Termurion read from the pty itself.
+    direct_read: u64,
     host_pending: u64,
     /// The connection to the host is gone.
     lost: bool,
@@ -398,6 +403,8 @@ fn dispatch(inner: &Inner, m: Msg, welcome: &mut Option<mpsc::Sender<Result<Welc
             if let Some(slot) = inner.slot(id) {
                 let mut s = slot.lock().unwrap();
                 s.exited = Some(code);
+                let read = s.direct_read;
+                s.exit_at.get_or_insert((std::time::Instant::now(), read));
                 wake(&s);
             }
             // An attach to a session the host no longer has ends here.
@@ -886,8 +893,13 @@ fn exit_of(s: &Incoming) -> Option<u32> {
     match &s.source {
         // The answer may still bring the last of the output.
         Source::Asked(_) => None,
+        // The host's rule (`host::exit_due`): all read, or the cap passed and more came after
+        // the exit than the shell can have left behind.
         #[cfg(unix)]
-        Source::Reading(d) => s.exited.filter(|_| s.queue.is_empty() && d.output_settled() && d.budget().queued() == 0),
+        Source::Reading(d) => {
+            let drained = s.queue.is_empty() && d.output_settled() && d.budget().queued() == 0;
+            s.exited.filter(|_| drained || s.exit_at.is_some_and(|(at, from)| crate::host::exit_due(false, at, std::time::Instant::now(), s.direct_read - from)))
+        }
         _ => s.exited,
     }
 }
@@ -913,7 +925,10 @@ fn read_slot(inner: &Inner, id: u64, mut s: std::sync::MutexGuard<'_, Incoming>)
         // pty is no end here: the host says when the program ended.
         #[cfg(unix)]
         None if let Source::Reading(d) = &s.source => match d.try_read() {
-            Read::Data(d) => Read::Data(d),
+            Read::Data(d) => {
+                s.direct_read += d.len() as u64;
+                Read::Data(d)
+            }
             _ => Read::Empty,
         },
         None => Read::Empty,
@@ -1690,6 +1705,38 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(p.exit_code(), Some(3));
+    }
+
+    /// A background writer that outlives the shell keeps a direct read busy for good: the end
+    /// waits no longer than the host's own rule would (`host::exit_due`).
+    #[cfg(unix)]
+    #[test]
+    fn a_background_writer_cannot_hold_a_direct_exit() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let c = reconnect(&name);
+        c.set_direct(true);
+        let p = c.launch_reaped("/bin/sh -c 'echo ready; (trap \"\" HUP; yes background | head -c 4000000000) & sleep 0.3; exit 5'", None, &[], 80, 24, quiet()).unwrap();
+        wait_direct(&p);
+        let end = Instant::now() + Duration::from_secs(30);
+        while p.slot.lock().unwrap().exited.is_none() {
+            assert!(Instant::now() < end, "the host never said the shell ended");
+            let _ = p.try_read();
+        }
+        let said = Instant::now();
+        let mut after = 0usize;
+        // A pane slower than the writer: the tty and the budget stay full, so the read never
+        // settles.
+        while p.exit_code().is_none() {
+            assert!(said.elapsed() < Duration::from_secs(5), "the background writer held the end ({after} bytes read since the exit)");
+            if let Read::Data(d) = p.try_read() {
+                after += d.len();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(p.exit_code(), Some(5));
+        assert!(said.elapsed() >= Duration::from_millis(200), "the end came before the cap");
+        assert!(p.is_direct(), "the writer was still writing");
+        c.kill_all();
     }
 
     /// Undo Close pauses a direct pane: the app's own reader stops (the host's is parked).

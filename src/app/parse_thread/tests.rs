@@ -328,7 +328,10 @@ fn trigger_pane() -> Pane {
     // comes last: its text starts the next line, so it matches again on every line after it.
     let words = ["HL", "SEND", "RUN", "CAP", "ALERT", "COPROC", "BUF", "PROF", "RPC", "plain"];
     let chunks = (0..400).map(|i| format!("row L{i} {} end\r\n", if i == 395 { "INJ" } else { words[i % words.len()] }).into_bytes()).collect();
-    let p = Pane::chunked_for_test(1, chunks);
+    let mut p = Pane::chunked_for_test(1, chunks);
+    // A chunked pane's shell has ended from the start: the drain cap would record that mid
+    // flood on a slow run and hand the pane back, where the slices act after a slice.
+    p.hold_exit_cap_for_test();
     p.screen().set_triggers(
         vec![
             trig(r"L\d+ HL", "HighlightTrigger", "{#ff0000,#000000}"),
@@ -1178,4 +1181,23 @@ fn a_changed_signal_posts_at_once_inside_the_gap() {
     wait_posts(&times, 3);
     let late = times.lock().unwrap()[2] - changed;
     assert!(late < SOON, "the exit waited {late:?} for the gap");
+}
+
+#[test]
+fn a_writer_that_outlives_the_shell_cannot_hold_the_end_on_the_thread() {
+    // The shell has ended (a chunked pane's has), and output keeps coming faster than it parses.
+    let chunk = ("w".repeat(126) + "\r\n").repeat(32).into_bytes();
+    let mut panes: HashMap<PaneId, Pane> = HashMap::from([(1, Pane::chunked_for_test(1, vec![chunk; 20_000]))]);
+    let t = ParseThread::start_with(|| {});
+    reconcile(&t, &mut panes, &PREP);
+    assert!(t.has(1));
+    let started = Instant::now();
+    while panes[&1].exited.is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5), "the end waited for all of the output");
+        let mut parsed = Parsed::new(0, Instant::now());
+        thread_turn(&t, &mut panes, &mut parsed);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let left = panes[&1].state().source.as_ref().map_or(0, |s| (&**s as &dyn Any).downcast_ref::<crate::pane::ChunkSource>().map_or(0, |c| c.len()));
+    assert!(left > 0, "the output ran out first: the cap was not what ended it");
 }
