@@ -6,16 +6,6 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
 
 ## Open
 
-20. **Two pairs of menu items share a key.** Seen 2026-11-03 in the macOS port's final review;
-    the pairs come straight from iTerm2's main menu and ship on Windows too. Decrease Height and
-    Select Pane Above are both Cmd+Opt+Up (Increase Height and Select Pane Below both
-    Cmd+Opt+Down), and Show Clippings (Cmd+Shift+=) is the same key press as Make Text Bigger
-    (Cmd++) on a US layout. Only one item of each pair can run. On macOS it can even be a
-    different one by window: a terminal window resolves the chord through `command_for_chord`,
-    while Settings and other windows get AppKit's first match in menu order. It should pick
-    iTerm2's winner for each pair and use it on every OS, with the loser's shortcut dropped or
-    shown as taken.
-
 38. **On Linux a leftover session host makes the next launch exit silently.** Seen 2026-11-27 on
     the bench machine: a `termurion-host` from an earlier session kept running after its window
     closed, and the next `termurion` launch exited with no window and no message. It should open
@@ -62,6 +52,8 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
 21. **Settings text ran past the window and the pages did not fill it.** Seen 2026-11-10 on macOS. Long rows were cut off in a narrow window, and pages stayed narrow in a wide window. Done in 1.0.1: pages fill the window and rows, the tab bar and profile tabs wrap.
 
 22. **Columns from `ls` drew on top of each other.** Seen 2026-11-10 on macOS. BSD `ls` lines up columns with tabs, and the renderer shaped the tab cell at the tab's own width. Done in 1.0.1: a tab cell draws as a blank (`scene.rs`, test `a_tab_draws_as_a_blank_cell`). Copy still reads the tab.
+
+20. **Two pairs of menu items share a key.** Seen 2026-11-03 in the macOS port's final review; the pairs come straight from iTerm2's main menu and ship on Windows too. Decrease Height and Select Pane Above are both Cmd+Opt+Up (Increase Height and Select Pane Below both Cmd+Opt+Down), and Show Clippings (Cmd+Shift+=) is the same key press as Make Text Bigger (Cmd++) on a US layout. Only one item of each pair can run. On macOS it can even be a different one by window: a terminal window resolves the chord through `command_for_chord`, while Settings and other windows get AppKit's first match in menu order. It should pick iTerm2's winner for each pair and use it on every OS, with the loser's shortcut dropped or shown as taken. Done in 1.1.14: iTerm2's xib really gives both items of each pair the same chord, and AppKit runs the first one in menu order, so that item wins on every OS: Select Pane Above and Select Pane Below (Window menu) over Decrease Height and Increase Height, and Show Clippings (View menu) over Make Text Bigger. The later item of a shared chord has no shortcut (`Item::chord`, which the menus, the key router and `command_for_chord` all read, so the macOS menu and a terminal window agree); Make Text Bigger keeps its extra Cmd+= chord. Menu text is unchanged. Tests `no_two_menu_items_share_a_chord` and `the_first_item_in_menu_order_keeps_a_shared_chord`. iTerm2 itself may pass the chord on to Decrease Height or Increase Height while a tab has a single pane and Select Pane is disabled; Termurion does not.
 
 19. **Ctrl+V did not paste.** Seen 2026-10-30 on the desktop. Cause: only the Shortcut Key's
     Paste (iTerm2's Cmd+V, Ctrl+Shift+V by default) pasted; a plain Ctrl+V went to the program

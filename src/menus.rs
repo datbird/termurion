@@ -124,11 +124,41 @@ impl Item {
         self.path.join(" > ")
     }
 
-    /// The Windows chord for this item's key equivalent, if it has one.
-    pub fn chord(&self) -> Option<Chord> {
+    /// The chord iTerm2's xib gives this item, shared or not.
+    fn xib_chord(&self) -> Option<Chord> {
         let has = |m: &str| self.mods.iter().any(|x| x == m);
         chord_of_key(&self.key, has("cmd"), has("opt"), has("shift"), has("ctrl"))
     }
+
+    /// The chord this item keeps on every OS, if it has one. iTerm2's xib gives a few pairs the
+    /// same chord (Select Pane Above and Decrease Height, Select Pane Below and Increase Height,
+    /// Show Clippings and Make Text Bigger); AppKit runs the first item in menu order, so the
+    /// later one of a pair has no shortcut here.
+    pub fn chord(&self) -> Option<Chord> {
+        let chord = self.xib_chord()?;
+        (!losers().contains(&self.id())).then_some(chord)
+    }
+}
+
+/// The items that lose a chord to an earlier item of the same chord (alternates count last, as
+/// AppKit and `items_for` order them), by id.
+fn losers() -> &'static std::collections::HashSet<String> {
+    static LOSERS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
+    LOSERS.get_or_init(|| {
+        let commands = shown_items().filter(|i| !i.separator && !i.submenu && !i.selector.is_empty());
+        let (normal, alternates): (Vec<_>, Vec<_>) = commands.partition(|i| !i.alternate);
+        let mut seen = Vec::new();
+        let mut out = std::collections::HashSet::new();
+        for i in normal.into_iter().chain(alternates) {
+            let Some(c) = i.xib_chord() else { continue };
+            if seen.contains(&c) {
+                out.insert(i.id());
+            } else {
+                seen.push(c);
+            }
+        }
+        out
+    })
 }
 
 /// The chord for a key equivalent string (iTerm2's key characters, the same ones AppKit reports as
@@ -322,6 +352,33 @@ mod tests {
 
     /// The Windows default terminal pair (a registry setting) and the Mac's Services submenu have
     /// nothing to do on Linux, so its menus leave them out.
+    /// iTerm2's xib shares three chords between pairs of items; the later item of a pair has no
+    /// shortcut, so no two shown items share one on any OS.
+    #[test]
+    fn no_two_menu_items_share_a_chord() {
+        let with: Vec<(&Item, Chord)> = shown_items().filter(|i| !i.separator && !i.submenu && !i.selector.is_empty()).filter_map(|i| i.chord().map(|c| (i, c))).collect();
+        for (n, (a, c)) in with.iter().enumerate() {
+            for (b, d) in &with[n + 1..] {
+                assert!(c != d, "{} and {} share {}", a.id(), b.id(), chord_label(c));
+            }
+        }
+    }
+
+    /// The winners are the items first in iTerm2's menu order.
+    #[test]
+    fn the_first_item_in_menu_order_keeps_a_shared_chord() {
+        let up = Chord { key: ChordKey::Up, cmd: true, alt: true, shift: false, ctrl: false };
+        let down = Chord { key: ChordKey::Down, cmd: true, alt: true, shift: false, ctrl: false };
+        let by = |sel: &str| shown_items().find(|i| i.selector == sel).unwrap();
+        assert_eq!(by("selectPaneUp:").chord(), Some(up.clone()));
+        assert_eq!(by("selectPaneDown:").chord(), Some(down.clone()));
+        assert_eq!(by("decreaseHeight:").chord(), None);
+        assert_eq!(by("increaseHeight:").chord(), None);
+        assert!(by("toggleShowClippings:").chord().is_some());
+        assert_eq!(by("biggerFont:").chord(), None);
+        assert_eq!(items_for(&up).len(), 1);
+    }
+
     #[test]
     fn linux_menus_leave_out_the_windows_and_mac_only_items() {
         let linux = cfg!(target_os = "linux");
@@ -417,7 +474,7 @@ mod tests {
 
     #[test]
     fn shifted_punctuation_matches_its_key() {
-        assert_eq!(item("biggerFont:").chord(), Some(Chord { shift: true, ..win(ChordKey::Char('=')) }));
+        assert_eq!(item("biggerFont:").xib_chord(), Some(Chord { shift: true, ..win(ChordKey::Char('=')) }));
         assert_eq!(item("showHelp:").chord(), Some(Chord { shift: true, ..win(ChordKey::Char('/')) }));
     }
 
