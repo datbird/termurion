@@ -12,7 +12,7 @@ use super::unix::log_store as imp;
 use super::windows::log_store as imp;
 
 /// The folders a log may go in, best first: `%TEMP%` when the judge accepts it (a share is never
-/// one), then `%LOCALAPPDATA%\Termurion\Logs`. Unix has no log folder yet: none.
+/// one), then `%LOCALAPPDATA%\Termurion\Logs`. Unix has one per-user folder.
 pub fn log_dirs_with(env: &dyn Fn(&str) -> Option<String>) -> Vec<LocalPath> {
     imp::log_dirs_with(env)
 }

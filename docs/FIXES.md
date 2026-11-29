@@ -16,11 +16,6 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
     iTerm2's winner for each pair and use it on every OS, with the loser's shortcut dropped or
     shown as taken.
 
-30. **The debug log has no folder on macOS and Linux.** Seen 2026-11-17 on macOS: Toggle Debug
-    Logging and Start Debug Logging Automatically run, but `platform/unix/log_store.rs` has no log
-    folder, so the log is never saved. It should save as it does on Windows, in a per-user folder
-    (`~/Library/Logs/Termurion` on macOS, the XDG state folder on Linux).
-
 38. **On Linux a leftover session host makes the next launch exit silently.** Seen 2026-11-27 on
     the bench machine: a `termurion-host` from an earlier session kept running after its window
     closed, and the next `termurion` launch exited with no window and no message. It should open
@@ -47,6 +42,8 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
 32. **Termurion still used about a quarter of a core while Claude streamed.** Seen 2026-11-17 on macOS with 1.1.7: 18 to 27% CPU. A profile put most of `build_frame` in hashing each row's cells with Rust's default SipHash to look it up in the row cache, and every cursor blink changed the key of every row, so each blink built the whole pane again. Done in 1.1.8: the row, highlight and shaping hashes use FxHash (`rustc-hash`), the cache still compares the cells in full after a hash match, and only a row with blinking text hashes the blink phase (`a_blink_edge_keeps_rows_without_blinking_text`, `blinking_text_follows_the_phase_through_the_cache`).
 
 31. **The announcement bar hid the whole row it partly covered.** Seen 2026-11-17 on macOS: after `clear`, the "clear scrollback" bar sat over the first row and the top few pixels of the second, and the prompt on that second row vanished while its cursor still drew. A key press dismissed the bar and the prompt came back. Since 2026-09-24 (1.1.6 too). Done in 1.1.7: a row that reaches below the bar keeps the part below it, and a row wholly under the bar stays hidden (`info_bar_keeps_the_row_it_only_partly_covers`).
+
+30. **The debug log has no folder on macOS and Linux.** Seen 2026-11-17 on macOS: Toggle Debug Logging and Start Debug Logging Automatically run, but `platform/unix/log_store.rs` has no log folder, so the log is never saved. It should save as it does on Windows, in a per-user folder (`~/Library/Logs/Termurion` on macOS, the XDG state folder on Linux). Done in 1.1.14: macOS and Linux save the log like Windows does: an owner-only `debuglog.txt` that is never written through a link, with its size cap and `.old` generation, in `~/Library/Logs/Termurion` on macOS and `$XDG_STATE_HOME/termurion` (else `~/.local/state/termurion`) on Linux (`platform/unix/log_store.rs`; tests `the_log_folder_follows_the_os_rules`, `a_save_writes_an_owner_only_file_and_appends`, `a_link_at_the_log_name_is_never_written_through`, `a_full_file_becomes_the_old_generation`).
 
 29. **Every screen change rebuilt the whole picture.** Seen 2026-11-17 on macOS: with an effect paused and only a tmux status bar and an idle Claude Code on screen, Termurion used 3 to 30% of a core, and 27 to 37% while Claude streamed. Each change (one status bar cell, one spinner) ran `build_frame` over every cell of every pane and shaped every row again. Ghostty rebuilds only the rows a change marked dirty. Done in 1.1.7: each pane keeps the rows it built, found by their cells, highlights and the fraction of their pixel top (`scene_rows::RowCache`), and builds only rows that changed; the renderer finds shaped text by the row's content, so a scrolled row is not shaped again (`scrolled_rows_are_not_shaped_again`). Every pane builds in full at least every 0.5 s. Advanced > Drawing > Redraw only the rows that changed (on by default) turns it off. Reused frames equal full ones exactly (`both_ways` tests and the recorded pane frames in `tests/fixtures/pane-frames`).
 
