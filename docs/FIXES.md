@@ -6,7 +6,7 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
 
 ## Open
 
-(none)
+40. **The usage message names `termurion.exe` on macOS and Linux.** Seen 2026-11-29 on Linux with 1.1.14: `termurion --version` showed an error dialog that read "Usage: termurion.exe [--url URL | ...]". It should use the program's own name on each OS (and `--version` could print the version).
 
 ## In progress
 
