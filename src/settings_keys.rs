@@ -4487,6 +4487,7 @@ mod tests {
         let rows = [
             ("NoSyncNeverAskAboutMouseReportingFrustration", "Suppress the notification asking if you want to disable mouse reporting that is shown after a drag followed by Win+C when mouse reporting is on?"),
             ("NoSyncNeverAskAboutDEC2048Frustration", "Suppress the notification asking if you want to disable resize reporting"),
+            ("NoSyncNeverAskAboutDEC2031Frustration", "Suppress the notification asking if you want to disable light/dark mode change reporting"),
         ];
         for (key, text) in rows {
             let s = schema::find_global(key).unwrap_or_else(|| panic!("{key}"));

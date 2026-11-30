@@ -281,4 +281,8 @@ test data) is left out. Changes:
     `scroll_down`, `scroll_lr`), and `Grid::resize` (`grow_lines`, `grow_columns`,
     `shrink_columns`).
 
+48. `term/mod.rs`: `Term.kitty_whole_replaces` counts whole-value kitty keyboard mode writes
+    (`CSI = flags ; 1 u` via `Handler::set_keyboard_mode` with `Replace`), excluding push, pop,
+    merge modes (2 and 3), alternate-screen swaps, and `clear_keyboard_modes` (local resets).
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

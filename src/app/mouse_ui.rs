@@ -379,6 +379,19 @@ impl App {
         }
     }
 
+    /// DEC mode 2031's light/dark report goes to the program (`Pane::reply`), and its echo is
+    /// watched for as mouse and DEC 2048 reports are (`dcaf334ad`).
+    pub(super) fn write_dark_mode_report(&mut self, pane: PaneId, bytes: &[u8]) {
+        use super::host_offers_ui::{Offer, bar_id};
+        let watch = !self.globals.bool("NoSyncNeverAskAboutDEC2031Frustration") && !self.bars.get(&pane).is_some_and(|b| b.has(bar_id(Offer::DarkModeReporting)));
+        if let Some(p) = self.panes.get_mut(&pane) {
+            if watch {
+                p.state().stuck.get_or_insert_with(Default::default).armed_as(bytes, Instant::now(), crate::stuck_mouse::Turd::Dec2031);
+            }
+            p.reply(bytes);
+        }
+    }
+
     /// A pane whose output echoed a report back: reporting is on for a program that has gone
     /// (`PS:14102-14133`). The saved answer decides, else 13b's offer asks. Each notice is taken
     /// here, and the detector is spent per match, so one occurrence asks once.
@@ -390,6 +403,7 @@ impl App {
             let (offer, never_ask, on) = match kind {
                 Turd::Mouse => (Offer::Mouse, "NoSyncNeverAskAboutMouseReportingFrustration", self.mouse_allowed(id) && self.modes(id).tracking != mouse::Tracking::Off),
                 Turd::Dec2048 => (Offer::Dec2048, "NoSyncNeverAskAboutDEC2048Frustration", self.panes.get(&id).is_some_and(|p| p.own().resize_reports())),
+                Turd::Dec2031 => (Offer::DarkModeReporting, "NoSyncNeverAskAboutDEC2031Frustration", self.panes.get(&id).is_some_and(|p| p.own().color_scheme_reports())),
             };
             if self.globals.bool(never_ask) || !on {
                 continue;

@@ -1303,6 +1303,10 @@ impl Screen {
         if self.resize_reports() {
             self.set_resize_reports(false);
         }
+        // iTerm2 also turns DEC 2031 (light/dark reports) off outright here, without a question.
+        if self.color_scheme_reports() {
+            self.set_color_scheme_reports(false);
+        }
         let [mouse, focus, paste] = offers;
         LeftOn { mouse, focus, paste }
     }
@@ -1398,6 +1402,8 @@ impl Screen {
                 if !std::mem::take(&mut self.marks.in_command) {
                     return;
                 }
+                self.key_offer_pending = false;
+                self.stuck_keys.command_started(true, self.app_kitty_flags());
                 let Some(cur) = self.marks.current else { return };
                 let end = self.anchor_here(cur);
                 let start = self.marks.command_start.take();
@@ -1448,6 +1454,10 @@ impl Screen {
                         self.marks.records.remove(&cur);
                     }
                     return;
+                }
+                if self.stuck_keys.command_ended(self.app_kitty_flags()) && !self.keys.profile_csi_u {
+                    self.key_offer_pending = true;
+                    self.requests.push(Request::OfferKeyReportingReset);
                 }
                 let target = aid
                     .and_then(|a| self.marks.records.values().find(|m| m.aid.as_deref() == Some(a.as_str())).map(|m| m.id))

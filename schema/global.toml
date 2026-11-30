@@ -1971,6 +1971,15 @@ default = false
 help = "Suppress the notification asking if you want to disable resize reporting"
 
 [[setting]]
+key = "NoSyncNeverAskAboutDEC2031Frustration"
+tab = "Advanced"
+section = "Warnings"
+label = "Suppress the notification asking if you want to disable light/dark mode change reporting"
+type = "bool"
+default = false
+help = "Suppress the notification asking if you want to disable light/dark mode change reporting"
+
+[[setting]]
 key = "NoSyncSuppressDownloadConfirmation"
 tab = "Advanced"
 section = "General"

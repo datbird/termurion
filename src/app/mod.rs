@@ -5437,12 +5437,19 @@ impl App {
         let dark = self.dark();
         let bidi = crate::bidi::Rules::from_globals(&self.globals);
         let copy = crate::seltext::Options::from_globals(&self.globals);
-        for pane in self.panes.values_mut() {
+        let mut dark_reports = Vec::new();
+        for (&id, pane) in self.panes.iter_mut() {
             let p = self.store.get(&pane.profile).unwrap_or_else(|| self.store.default_profile());
-            pane.restyle(Palette::from_profile(p, dark), Look::from_profile(p));
+            let report = pane.restyle_report(Palette::from_profile(p, dark), Look::from_profile(p));
+            if !report.is_empty() {
+                dark_reports.push((id, report));
+            }
             pane.set_bidi_rules(bidi);
             pane.set_copy_options(copy);
             screen_follows_profile(&mut pane.own_mut(), p);
+        }
+        for (id, report) in dark_reports {
+            self.write_dark_mode_report(id, &report);
         }
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         for id in ids {

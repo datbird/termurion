@@ -19,9 +19,13 @@ pub(super) enum Offer {
     Paste,
     /// DEC mode 2048 (resize reports), offered by 13o's stuck-report detector.
     Dec2048,
+    /// DEC mode 2031 (light/dark mode change reports), offered by stuck-report detection.
+    DarkModeReporting,
+    /// Kitty key reporting flags left on by a command (`1acab0d1d`).
+    KeyReporting,
 }
 
-const OFFERS: [Offer; 4] = [Offer::Focus, Offer::Mouse, Offer::Paste, Offer::Dec2048];
+const OFFERS: [Offer; 6] = [Offer::Focus, Offer::Mouse, Offer::Paste, Offer::Dec2048, Offer::DarkModeReporting, Offer::KeyReporting];
 
 /// Paste bracketing's Help button (`NC:560`).
 pub(super) const PASTE_HELP_URL: &str = crate::links::HELP_PASTE_BRACKETING;
@@ -33,6 +37,8 @@ pub(super) fn offer_key(o: Offer) -> &'static str {
         Offer::Mouse => "NoSyncTurnOffMouseReportingOnHostChange",
         Offer::Paste => "NoSyncTurnOffBracketedPasteOnHostChange",
         Offer::Dec2048 => "NoSyncTurnOffDEC2048OnHostChange",
+        Offer::DarkModeReporting => "NoSyncTurnOffDEC2031OnHostChange",
+        Offer::KeyReporting => "NoSyncResetKeyReportingModeOnPrompt",
     }
 }
 
@@ -43,6 +49,8 @@ pub(super) fn bar_id(o: Offer) -> &'static str {
         Offer::Mouse => "TurnOffMouseReportingOnHostChange",
         Offer::Paste => "TurnOffBracketedPasteOnHostChange",
         Offer::Dec2048 => "TurnOffDEC2048OnHostChange",
+        Offer::DarkModeReporting => "TurnOffDEC2031OnHostChange",
+        Offer::KeyReporting => "ResetKeyReportingMode",
     }
 }
 
@@ -52,12 +60,14 @@ pub(super) fn offer_text(o: Offer) -> &'static str {
         Offer::Mouse => "Looks like mouse reporting was left on when an ssh session ended unexpectedly or an app misbehaved. Turn it off?",
         Offer::Paste => "Looks like paste bracketing was left on when an ssh session ended unexpectedly or an app misbehaved. Turn it off?",
         Offer::Dec2048 => "Looks like resize reporting was left on when an ssh session ended unexpectedly or an app misbehaved. Turn it off?",
+        Offer::DarkModeReporting => "Looks like light/dark mode change reporting was left on when an ssh session ended unexpectedly or an app misbehaved. Turn it off?",
+        Offer::KeyReporting => "The key reporting mode may have been left in an unusual setting when an ssh session died or an app crashed. Restore?",
     }
 }
 
 pub(super) fn offer_buttons(o: Offer) -> &'static [&'static str] {
     match o {
-        Offer::Focus | Offer::Mouse | Offer::Dec2048 => &["_Yes", "Always", "Never"],
+        Offer::Focus | Offer::Mouse | Offer::Dec2048 | Offer::DarkModeReporting | Offer::KeyReporting => &["_Yes", "Always", "Never"],
         Offer::Paste => &["_Yes", "Always", "Never", "Help"],
     }
 }
@@ -80,7 +90,7 @@ fn toggle_label(o: Offer) -> Option<&'static str> {
         Offer::Mouse => Some("Mouse Reporting"),
         Offer::Paste => Some("Paste Bracketing"),
         // No toggle: the mode is switched off on the screen itself.
-        Offer::Dec2048 => None,
+        Offer::Dec2048 | Offer::DarkModeReporting | Offer::KeyReporting => None,
     }
 }
 
@@ -141,8 +151,37 @@ impl App {
                 Some(label) => {
                     p.own_mut().feed(crate::marks::toggle_off(label));
                 }
-                None => p.own_mut().set_resize_reports(false),
+                None => match o {
+                    Offer::Dec2048 => p.own_mut().set_resize_reports(false),
+                    Offer::DarkModeReporting => p.own_mut().set_color_scheme_reports(false),
+                    Offer::KeyReporting => p.own_mut().reset_key_reporting_locally(),
+                    _ => {}
+                },
             }
+            self.redraw();
+        }
+    }
+
+    /// Offers to reset kitty key reporting when a command left it enabled (`1acab0d1d`).
+    pub(super) fn offer_key_reporting_reset(&mut self, pane: PaneId) {
+        if self.panes.get(&pane).is_some_and(|p| p.own().keys.profile_csi_u) {
+            return;
+        }
+        match crate::stuck_mouse::next(self.globals.optional_bool(offer_key(Offer::KeyReporting))) {
+            crate::stuck_mouse::Next::TurnOff => self.turn_off(pane, Offer::KeyReporting),
+            crate::stuck_mouse::Next::Offer => {
+                if !self.bars.get(&pane).is_some_and(|b| b.has(bar_id(Offer::KeyReporting))) {
+                    self.ask(pane, bar_id(Offer::KeyReporting), offer_text(Offer::KeyReporting), offer_buttons(Offer::KeyReporting), true);
+                }
+            }
+            crate::stuck_mouse::Next::Nothing => {}
+        }
+    }
+
+    /// Dismisses any pending key reporting reset offer when the shell enables key reporting itself.
+    pub(super) fn dismiss_key_reporting_offer(&mut self, pane: PaneId) {
+        if let Some(b) = self.bars.get_mut(&pane) {
+            b.retain(|bar| bar.id != bar_id(Offer::KeyReporting));
             self.redraw();
         }
     }
@@ -184,6 +223,185 @@ mod tests {
         assert_eq!(offer_key(Dec2048), "NoSyncTurnOffDEC2048OnHostChange");
         assert_eq!(bar_id(Dec2048), "TurnOffDEC2048OnHostChange");
         assert!(crate::schema::find_global("NoSyncTurnOffDEC2048OnHostChange").is_none());
+        assert_eq!(offer_text(DarkModeReporting), left_on("light/dark mode change reporting"));
+        assert_eq!(offer_buttons(DarkModeReporting), ["_Yes", "Always", "Never"]);
+        assert_eq!(offer_key(DarkModeReporting), "NoSyncTurnOffDEC2031OnHostChange");
+        assert_eq!(bar_id(DarkModeReporting), "TurnOffDEC2031OnHostChange");
+        assert!(crate::schema::find_global("NoSyncTurnOffDEC2031OnHostChange").is_none());
+        assert_eq!(offer_text(KeyReporting), "The key reporting mode may have been left in an unusual setting when an ssh session died or an app crashed. Restore?");
+        assert_eq!(offer_buttons(KeyReporting), ["_Yes", "Always", "Never"]);
+        assert_eq!(offer_key(KeyReporting), "NoSyncResetKeyReportingModeOnPrompt");
+        assert_eq!(bar_id(KeyReporting), "ResetKeyReportingMode");
+        assert!(crate::schema::find_global("NoSyncResetKeyReportingModeOnPrompt").is_none());
         assert_eq!(PASTE_HELP_URL, "https://github.com/datbird/termurion/blob/main/docs/help/paste-bracketing.md");
+    }
+
+    #[test]
+    fn an_echoed_997_report_offers_to_turn_2031_off() {
+        use std::time::{Duration, Instant};
+        use crate::screen::Screen;
+        use crate::stuck_mouse::{Detector, Turd};
+
+        let mut s = Screen::new(40, 10);
+        s.feed(b"\x1b[?2031h");
+        assert!(s.color_scheme_reports());
+        let report = s.feed(b"\x1b]11;rgb:ffff/ffff/ffff\x07");
+        assert_eq!(report, b"\x1b[?997;2n");
+        let report_dark = s.feed(b"\x1b]111\x07");
+        assert_eq!(report_dark, b"\x1b[?997;1n");
+
+        let t = Instant::now();
+        let mut d = Detector::default();
+        d.armed_as(&report_dark, t, Turd::Dec2031);
+        assert!(d.is_armed(t), "6-byte 997;1n arms DEC 2031 detector");
+        assert_eq!(d.kind(), Turd::Dec2031);
+        assert!(d.output(b"$ 997;1n", t + Duration::from_millis(20)));
+        assert!(!d.output(b"$ 997;1n", t + Duration::from_millis(30)), "offer appears once");
+
+        assert_eq!(offer_text(Offer::DarkModeReporting), "Looks like light/dark mode change reporting was left on when an ssh session ended unexpectedly or an app misbehaved. Turn it off?");
+        assert_eq!(offer_key(Offer::DarkModeReporting), "NoSyncTurnOffDEC2031OnHostChange");
+        assert_eq!(bar_id(Offer::DarkModeReporting), "TurnOffDEC2031OnHostChange");
+        assert_eq!(offer_buttons(Offer::DarkModeReporting), ["_Yes", "Always", "Never"]);
+        assert_eq!(answer(Some("_Yes")), (None, true));
+
+        let mouse_ui = include_str!("mouse_ui.rs");
+        assert!(mouse_ui.contains("Turd::Dec2031 => (Offer::DarkModeReporting, \"NoSyncNeverAskAboutDEC2031Frustration\""), "stuck_tick wires DEC 2031 offer");
+        assert!(include_str!("mod.rs").contains("self.write_dark_mode_report("), "restyle arms DEC 2031 detector");
+
+        s.set_color_scheme_reports(false);
+        assert!(!s.color_scheme_reports());
+        assert_eq!(s.feed(b"\x1b]11;rgb:ffff/ffff/ffff\x07"), b"");
+    }
+
+    #[test]
+    fn a_host_change_turns_2031_off() {
+        let mut s = crate::screen::Screen::new(40, 10);
+        s.feed(b"\x1b[?2031h\x1b]1337;RemoteHost=u@a\x07");
+        assert!(s.color_scheme_reports(), "first host keeps 2031 on");
+        s.feed(b"\x1b]1337;RemoteHost=u@a\x07\x1b]1337;RemoteHost=v@a\x07");
+        assert!(s.color_scheme_reports(), "same host, another user keeps 2031 on");
+        s.feed(b"\x1b]1337;RemoteHost=u@b\x07");
+        assert!(!s.color_scheme_reports(), "new host turns 2031 off");
+        assert_eq!(s.feed(b"\x1b]11;rgb:ffff/ffff/ffff\x07"), b"");
+    }
+
+    #[test]
+    fn the_suppress_setting_skips_the_offer() {
+        let s = crate::schema::find_global("NoSyncNeverAskAboutDEC2031Frustration").expect("NoSyncNeverAskAboutDEC2031Frustration in schema");
+        assert_eq!((s.tab.as_str(), s.section.as_str(), s.kind), ("Advanced", "Warnings", crate::schema::Kind::Bool));
+        assert_eq!(s.default, Some(toml::Value::Boolean(false)));
+        assert_eq!(s.label, "Suppress the notification asking if you want to disable light/dark mode change reporting");
+        assert_eq!(s.help, "Suppress the notification asking if you want to disable light/dark mode change reporting");
+
+        let mouse_ui = include_str!("mouse_ui.rs");
+        assert!(mouse_ui.contains("!self.globals.bool(\"NoSyncNeverAskAboutDEC2031Frustration\")"), "watch respects suppress setting");
+        assert!(mouse_ui.contains("if self.globals.bool(never_ask) || !on {"), "stuck_tick respects suppress setting");
+    }
+
+    #[test]
+    fn a_shell_that_writes_the_whole_key_mode_gets_no_offer() {
+        use crate::screen::{Request, Screen};
+        let prompt = b"\x1b]133;A\x07$ \x1b]133;B\x07";
+        let cmd_start = b"\r\n\x1b]133;C\x07";
+        let cmd_end = b"\x1b]133;D;0\x07";
+        let offers = |s: &mut Screen| s.take_requests().into_iter().filter(|r| matches!(r, Request::OfferKeyReportingReset)).count();
+
+        let mut s = Screen::new(80, 24);
+        // Unmanaged command cycle first.
+        s.feed(prompt);
+        s.feed(cmd_start);
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 0);
+
+        // Between FTCS D and the next FTCS C the shell sends CSI = 0 ; 1 u.
+        s.feed(b"\x1b[=0;1u");
+        s.feed(prompt);
+        s.feed(cmd_start);
+        // App then turns flags on and exits without restoring.
+        s.feed(b"\x1b[=15u");
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 0, "shell owns the key reporting mode: no offer");
+
+        // Managing shell replaces the leftover flags at its next prompt (CSI = 5 u) and disarms
+        // (CSI = 0 ; 1 u) before FTCS C.
+        s.feed(b"\x1b[=5u");
+        s.feed(prompt);
+        s.feed(b"\x1b[=0;1u");
+        s.feed(cmd_start);
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 0);
+
+        // Switching to a shell that does NOT write the mode restores the offer on the following command.
+        s.feed(prompt);
+        s.feed(cmd_start);
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 0);
+
+        s.feed(prompt);
+        s.feed(cmd_start);
+        s.feed(b"\x1b[=15u");
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 1, "unmanaged shell after managed one offers again");
+
+        // Termurion's own reset must not teach that the shell owns the mode.
+        s.reset_key_reporting_locally();
+        s.feed(prompt);
+        s.feed(cmd_start);
+        s.feed(b"\x1b[=15u");
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 1, "local reset is not evidence of shell ownership");
+
+        // Dismisses a pending offer if key reporting is turned on at the prompt.
+        s.feed(b"\x1b[=0u");
+        s.feed(b"\x1b[=5u");
+        assert!(s.take_requests().iter().any(|r| matches!(r, Request::DismissKeyReportingOffer)));
+
+        // Profiles with Use libtickit protocol (CSI u) never offer.
+        let mut tickit = Screen::with_look(80, 24, Default::default(), crate::screen::Look { csi_u: true, ..Default::default() });
+        tickit.feed(prompt);
+        tickit.feed(cmd_start);
+        tickit.feed(b"\x1b[=15u");
+        tickit.feed(cmd_end);
+        assert_eq!(offers(&mut tickit), 0, "profile CSI u mode skips the offer");
+    }
+
+    #[test]
+    fn push_and_pop_do_not_count_as_the_shell_owning_it() {
+        use crate::screen::{Request, Screen};
+        let prompt = b"\x1b]133;A\x07$ \x1b]133;B\x07";
+        let cmd_start = b"\r\n\x1b]133;C\x07";
+        let cmd_end = b"\x1b]133;D;0\x07";
+        let offers = |s: &mut Screen| s.take_requests().into_iter().filter(|r| matches!(r, Request::OfferKeyReportingReset)).count();
+
+        let mut s = Screen::new(80, 24);
+        // Shell brackets its prompt with push/pop (CSI > 5 u / CSI < u), leaving flags 0 at C.
+        s.feed(prompt);
+        s.feed(b"\x1b[>5u\x1b[<u");
+        s.feed(cmd_start);
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 0);
+
+        // Next command leaks flags: offer must still fire.
+        s.feed(prompt);
+        s.feed(b"\x1b[>5u\x1b[<u");
+        s.feed(cmd_start);
+        s.feed(b"\x1b[=15u");
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 1, "push and pop do not count as whole-value writes");
+
+        // Merge modes (=5;2u / =5;3u) also do not count as whole-value writes.
+        s.reset_key_reporting_locally();
+        s.feed(prompt);
+        s.feed(b"\x1b[=5;2u\x1b[=5;3u");
+        s.feed(cmd_start);
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 0);
+
+        s.feed(prompt);
+        s.feed(b"\x1b[=5;2u\x1b[=5;3u");
+        s.feed(cmd_start);
+        s.feed(b"\x1b[=15u");
+        s.feed(cmd_end);
+        assert_eq!(offers(&mut s), 1, "merge modes 2 and 3 do not count as whole-value writes");
     }
 }

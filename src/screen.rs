@@ -353,6 +353,12 @@ pub struct Screen {
     pub progress: crate::progress::Progress,
     /// `Term::resets` as last looked at.
     resets_seen: u64,
+    /// `Term::kitty_whole_replaces` as last looked at.
+    kitty_replaces_seen: u64,
+    /// Tracks whether the shell owns the kitty key reporting mode (`1acab0d1d`).
+    pub(crate) stuck_keys: crate::stuck_keys::ShellOwnsMode,
+    /// True once `OfferKeyReportingReset` was queued, until cleared or dismissed.
+    pub(crate) key_offer_pending: bool,
     /// Clears seen: ED 2, ED 3, RIS and leaving the alternate screen (FX detection forgets on a change).
     pub clears: u64,
     erases_seen: u64,
@@ -590,6 +596,10 @@ pub enum Request {
     /// A command finished in a session a chat streams or Codecierge runs: its exit code and mark
     /// (`chat_watch`, `codecierge_watch`).
     CommandEnded { code: i32, mark: Option<u32> },
+    /// A command left kitty key reporting flags enabled behind it (`1acab0d1d`).
+    OfferKeyReportingReset,
+    /// The shell enabled key reporting itself, so any pending reset offer is dismissed.
+    DismissKeyReportingOffer,
 }
 
 /// Key reporting and emulation chosen in Session > Terminal State.
@@ -787,6 +797,9 @@ impl Screen {
             bell_count: 0,
             progress: crate::progress::Progress::Stopped,
             resets_seen: 0,
+            kitty_replaces_seen: 0,
+            stuck_keys: crate::stuck_keys::ShellOwnsMode::default(),
+            key_offer_pending: false,
             clears: 0,
             erases_seen: 0,
             splices_taken: 0,
@@ -1880,9 +1893,9 @@ impl Screen {
         std::mem::take(&mut self.composer_events)
     }
 
-    /// How keys are reported now: the program's requests and the menu's choices.
-    pub fn keyboard(&self) -> crate::keyproto::Keyboard {
-        use crate::keyproto::{self as kp, KeyMode, Keyboard};
+    /// The kitty keyboard protocol flags programs currently enabled on this screen.
+    pub fn app_kitty_flags(&self) -> u8 {
+        use crate::keyproto as kp;
         let m = self.term.mode();
         let mut app = 0;
         for (bit, flag) in [
@@ -1896,6 +1909,14 @@ impl Screen {
                 app |= bit;
             }
         }
+        app
+    }
+
+    /// How keys are reported now: the program's requests and the menu's choices.
+    pub fn keyboard(&self) -> crate::keyproto::Keyboard {
+        use crate::keyproto::KeyMode;
+        use crate::keyproto::Keyboard;
+        let app = self.app_kitty_flags();
         let kitty = (app | self.keys.kitty_on) & !self.keys.kitty_off;
         let mode = if self.keys.raw {
             KeyMode::Raw
@@ -1946,10 +1967,29 @@ impl Screen {
         brightness < 128.0
     }
 
+    /// Whether DEC mode 2031 (color scheme reports) is on.
+    pub fn color_scheme_reports(&self) -> bool {
+        self.color_reports
+    }
+
     /// Mode 2031: turns color scheme reports on or off.
     pub(crate) fn set_color_scheme_reports(&mut self, on: bool) {
         self.color_reports = on;
         self.last_dark = self.is_dark();
+    }
+
+    /// Resets key reporting locally (user accepted the reset offer).
+    pub fn reset_key_reporting_locally(&mut self) {
+        self.key_offer_pending = false;
+        let term = &mut self.term;
+        let keys = &mut self.keys;
+        self.stuck_keys.ignoring_our_own_writes(|_| {
+            term.clear_keyboard_modes();
+            keys.kitty_on = 0;
+            keys.kitty_off = 0;
+            keys.raw = false;
+            keys.csi_u = keys.profile_csi_u;
+        });
     }
 
     /// The color scheme report owed after the background crossed between dark and light.
@@ -2599,7 +2639,16 @@ impl Screen {
         });
         self.term.honor_bdsm = self.bidi_rules.honor_bdsm;
         self.term.bidi_enabled = self.bidi_rules.enabled;
+        let prev_kitty_flags = self.app_kitty_flags();
         self.parser.advance(&mut self.term, bytes);
+        if self.term.kitty_whole_replaces != self.kitty_replaces_seen {
+            self.kitty_replaces_seen = self.term.kitty_whole_replaces;
+            self.stuck_keys.key_reporting_changed(true);
+        }
+        if prev_kitty_flags == 0 && self.app_kitty_flags() != 0 && self.key_offer_pending {
+            self.key_offer_pending = false;
+            self.requests.push(Request::DismissKeyReportingOffer);
+        }
         self.bidi_explicit = self.term.bidi_explicit;
         // RIS stops the progress bar (`terminalDidReset`).
         self.clears += self.term.erases.saturating_sub(self.erases_seen);
@@ -3017,6 +3066,8 @@ impl Screen {
         self.restart_scanner();
         self.term.clear_keyboard_modes();
         self.keys = KeyState { literal: self.keys.literal, ..KeyState::new(self.keys.profile_csi_u) };
+        self.stuck_keys = Default::default();
+        self.key_offer_pending = false;
     }
 
     /// What an SSH conductor restores when it unhooks (iTerm2's savedState, Decision: the

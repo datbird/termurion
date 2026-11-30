@@ -367,6 +367,9 @@ pub struct Term<T> {
     /// Termurion: xterm's modifyOtherKeys level (0, 1, or 2), set when `kitty_keyboard` allows.
     pub modify_other_keys: u8,
 
+    /// Termurion patch: counts whole-value kitty keyboard mode writes (`CSI = flags ; 1 u`).
+    pub kitty_whole_replaces: u64,
+
     /// Termurion: the emulation level (100 to 500) device attributes report.
     pub emulation_level: u16,
 
@@ -595,6 +598,7 @@ impl<T> Term<T> {
             inactive_keyboard_mode_stack: Default::default(),
             keyboard_mode_stack: Default::default(),
             modify_other_keys: 0,
+            kitty_whole_replaces: 0,
             emulation_level: 500,
             da1_clipboard: true,
             alternate_scroll_allowed: true,
@@ -2185,6 +2189,9 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn set_keyboard_mode(&mut self, mode: KeyboardModes, apply: KeyboardModesApplyBehavior) {
+        if matches!(apply, KeyboardModesApplyBehavior::Replace) {
+            self.kitty_whole_replaces = self.kitty_whole_replaces.wrapping_add(1);
+        }
         if !self.config.kitty_keyboard {
             return;
         }

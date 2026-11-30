@@ -15,6 +15,9 @@ pub const DEADLINE: Duration = Duration::from_millis(100);
 pub const MAX_LEN: usize = 32;
 /// The pattern must be at least this long to arm (iTerm2: longer than 6).
 pub const MIN_LEN: usize = 7;
+/// Light/dark mode reports (`CSI ? 997 ; Ps n`) leave 6 printable bytes (`997;1n`),
+/// distinctive enough to match (`dcaf334ad`).
+pub const DEC2031_MIN_LEN: usize = 6;
 
 /// Termurion's slow-link check (FIXES 18), beside iTerm2's: an echo of any reports written in
 /// the last second counts, so a shell behind a slow ssh link is still caught while the mouse
@@ -51,6 +54,14 @@ pub enum Turd {
     #[default]
     Mouse,
     Dec2048,
+    Dec2031,
+}
+
+const fn min_len(kind: Turd) -> usize {
+    match kind {
+        Turd::Mouse | Turd::Dec2048 => MIN_LEN,
+        Turd::Dec2031 => DEC2031_MIN_LEN,
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -76,7 +87,12 @@ impl Detector {
     /// `armed` for a report of this kind. One detector serves every kind, as iTerm2's one
     /// `_turdDetector`: the kind of the last report written is kept.
     pub fn armed_as(&mut self, report: &[u8], now: Instant, kind: Turd) {
-        self.kind = kind;
+        if self.kind != kind {
+            self.pattern.clear();
+            self.recent.clear();
+            self.slow_carry.clear();
+            self.kind = kind;
+        }
         self.remember(printable(report), now);
         if !self.deadline.is_some_and(|d| now < d) {
             self.pattern.clear();
@@ -87,9 +103,9 @@ impl Detector {
             self.pattern.drain(..cut);
         }
         self.carry.clear();
-        // iTerm2 sets its expectation only for a pattern past 6 characters; a short one leaves
-        // none, so the next report starts over (`PTYSession.m:14086-14099`).
-        if self.pattern.len() < MIN_LEN {
+        // iTerm2 sets its expectation only past the kind's minimum length; a short one leaves
+        // none, so the next report starts over (`PTYSession.m:14086-14099`, `dcaf334ad`).
+        if self.pattern.len() < min_len(kind) {
             self.deadline = None;
             return;
         }
@@ -103,7 +119,7 @@ impl Detector {
 
     /// Armed: the pattern is long enough and its deadline has not passed.
     pub fn is_armed(&self, now: Instant) -> bool {
-        self.pattern.len() >= MIN_LEN && self.deadline.is_some_and(|d| now < d)
+        self.pattern.len() >= min_len(self.kind) && self.deadline.is_some_and(|d| now < d)
     }
 
     /// Output arrived. True when the pattern is in it (across chunks); the detector is then
@@ -296,6 +312,23 @@ mod tests {
         d.armed(b"\x1b[<0;12;5M", t + ms(500));
         assert_eq!(d.kind(), Turd::Mouse, "the last armed kind wins");
         assert_eq!((next(None), next(Some(true)), next(Some(false))), (Next::Offer, Next::TurnOff, Next::Nothing));
+    }
+
+    #[test]
+    fn dec2031_turds_follow_iterm2() {
+        let t = Instant::now();
+        let report = crate::reports::color_scheme(true);
+        assert_eq!(printable(&report), b"997;1n");
+        let mut d = Detector::default();
+        d.armed_as(&report, t, Turd::Dec2031);
+        assert!(d.is_armed(t), "one 997;1n report (6 printable bytes) arms DEC 2031");
+        assert_eq!(d.kind(), Turd::Dec2031);
+        assert!(d.output(b"$ 997;1n", t + ms(20)));
+        assert_eq!(d.kind(), Turd::Dec2031);
+        assert!(!d.output(b"$ 997;1n", t + ms(30)), "spent after one match");
+        // Five bytes still do not arm DEC 2031.
+        d.armed_as(b"\x1b[?99;1", t + ms(40), Turd::Dec2031);
+        assert!(!d.is_armed(t + ms(40)));
     }
 
     /// FIXES 18: over a slow link (ssh through a tunnel) the echo comes back after iTerm2's
