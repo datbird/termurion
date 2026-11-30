@@ -7,7 +7,8 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -18,6 +19,7 @@ use tungstenite::protocol::Role;
 use tungstenite::{Message, WebSocket};
 
 use crate::api_http;
+use crate::platform::ipc::{ApiStream, ApiUnixListener};
 use crate::platform::pty::Notify;
 
 /// Maps a connection (peer, local) to the peer's pid, or refuses it with a reason (Task 3).
@@ -86,6 +88,7 @@ const ACCEPT_LOG_EVERY: Duration = Duration::from_secs(60);
 
 pub struct Server {
     addrs: Vec<SocketAddr>,
+    unix: Option<PathBuf>,
     events: Option<Receiver<Event>>,
     shared: Arc<Shared>,
     accepts: Vec<JoinHandle<()>>,
@@ -148,7 +151,7 @@ struct Slot {
     conn: u64,
     mailbox: Arc<Mailbox>,
     /// A handle on the socket, to end the reader's reads.
-    stream: TcpStream,
+    stream: ApiStream,
     reader: Option<JoinHandle<()>>,
     authorized: bool,
 }
@@ -179,7 +182,7 @@ impl Drop for Slot {
 struct Control {
     mailbox: Arc<Mailbox>,
     /// A second handle on the socket, to cut the connection off.
-    stream: TcpStream,
+    stream: ApiStream,
 }
 
 /// What a connection thread waits on (its reader's chunks, the UI's frames and verdict, the
@@ -290,7 +293,7 @@ impl Mailbox {
 /// thread queued (`WouldBlock` when none are left), writes go straight to the socket, which is
 /// non-blocking from then on (`WouldBlock` when it has no room; tungstenite keeps the bytes).
 struct Pipe {
-    stream: TcpStream,
+    stream: ApiStream,
     buf: Vec<u8>,
     at: usize,
 }
@@ -323,13 +326,29 @@ impl Write for Pipe {
 
 impl Server {
     /// Listens on 127.0.0.1 and [::1] at `port` (port 0: V4 takes an ephemeral port and V6 the
-    /// same one). A missing IPv6 stack leaves V4 alone; a port in use on either is an error.
+    /// same one), and on Unix also on the private Unix domain socket when `port != 0`. A missing
+    /// IPv6 stack leaves V4 alone; a port in use on either is an error.
     pub fn start(port: u16, peer: PeerCheck, cookie: CookieCheck, wake: Notify) -> Result<Server, String> {
-        serve_on(bind_pair(port)?, peer, cookie, wake)
+        let unix = if port != 0 { crate::platform::ipc::api_socket_path() } else { None };
+        Self::start_with_unix(port, unix, peer, cookie, wake)
+    }
+
+    /// Listens on loopback TCP and optionally on a private Unix domain socket at `unix_path`.
+    pub fn start_with_unix(port: u16, unix_path: Option<PathBuf>, peer: PeerCheck, cookie: CookieCheck, wake: Notify) -> Result<Server, String> {
+        let tcp = bind_pair(port)?;
+        let unix = match unix_path {
+            Some(path) => Some(ApiUnixListener::bind(&path)?),
+            None => None,
+        };
+        serve_all(tcp, unix, peer, cookie, wake)
     }
 
     pub fn addrs(&self) -> Vec<SocketAddr> {
         self.addrs.clone()
+    }
+
+    pub fn unix_path(&self) -> Option<&Path> {
+        self.unix.as_deref()
     }
 
     pub fn try_event(&self) -> Option<Event> {
@@ -427,13 +446,20 @@ impl Server {
     }
 }
 
-/// Serves already bound listeners.
+/// Serves already bound TCP listeners.
+#[cfg(test)]
 fn serve_on(listeners: Vec<TcpListener>, peer: PeerCheck, cookie: CookieCheck, wake: Notify) -> Result<Server, String> {
+    serve_all(listeners, None, peer, cookie, wake)
+}
+
+/// Serves bound TCP listeners and an optional Unix domain socket listener.
+fn serve_all(listeners: Vec<TcpListener>, unix: Option<ApiUnixListener>, peer: PeerCheck, cookie: CookieCheck, wake: Notify) -> Result<Server, String> {
     let mut addrs = Vec::new();
     for l in &listeners {
         l.set_nonblocking(true).map_err(|e| e.to_string())?;
         addrs.push(l.local_addr().map_err(|e| e.to_string())?);
     }
+    let unix_path = unix.as_ref().map(|u| u.path().to_path_buf());
     let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE);
     let shared = Arc::new(Shared {
         stop: AtomicBool::new(false),
@@ -445,14 +471,18 @@ fn serve_on(listeners: Vec<TcpListener>, peer: PeerCheck, cookie: CookieCheck, w
         cookie,
         wake,
     });
-    let accepts = listeners
+    let mut accepts: Vec<JoinHandle<()>> = listeners
         .into_iter()
         .map(|l| {
             let (shared, tx) = (shared.clone(), tx.clone());
             std::thread::spawn(move || accept_loop(l, shared, tx))
         })
         .collect();
-    Ok(Server { addrs, events: Some(rx), shared, accepts })
+    if let Some(u) = unix {
+        let (shared, tx) = (shared.clone(), tx.clone());
+        accepts.push(std::thread::spawn(move || accept_loop_unix(u, shared, tx)));
+    }
+    Ok(Server { addrs, unix: unix_path, events: Some(rx), shared, accepts })
 }
 
 impl Drop for Server {
@@ -508,22 +538,45 @@ fn bind_pair_with(port: u16, bind6: &mut dyn FnMut(SocketAddr) -> std::io::Resul
     Err("no ephemeral port was free on both 127.0.0.1 and [::1]".to_string())
 }
 
+fn log_accept_error(e: std::io::Error, last_log: &mut Option<Instant>, unlogged: &mut u32) {
+    if last_log.is_none_or(|t| t.elapsed() >= ACCEPT_LOG_EVERY) {
+        let more = if *unlogged > 0 { format!(" ({unlogged} more since the last)") } else { String::new() };
+        eprintln!("termurion: the Python API could not accept a connection: {e}{more}");
+        *last_log = Some(Instant::now());
+        *unlogged = 0;
+    } else {
+        *unlogged += 1;
+    }
+}
+
 fn accept_loop(listener: TcpListener, shared: Arc<Shared>, tx: SyncSender<Event>) {
     let mut last_log: Option<Instant> = None;
     let mut unlogged = 0u32;
     while !shared.stop.load(Ordering::SeqCst) {
         match listener.accept() {
-            Ok((stream, peer)) => admit(stream, peer, &shared, &tx),
+            Ok((stream, peer)) => {
+                let Ok(local) = stream.local_addr() else { continue };
+                let peer_res = (shared.peer)(peer, local);
+                admit(ApiStream::from(stream), peer_res, &shared, &tx);
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(POLL),
             Err(e) => {
-                if last_log.is_none_or(|t| t.elapsed() >= ACCEPT_LOG_EVERY) {
-                    let more = if unlogged > 0 { format!(" ({unlogged} more since the last)") } else { String::new() };
-                    eprintln!("termurion: the Python API could not accept a connection: {e}{more}");
-                    last_log = Some(Instant::now());
-                    unlogged = 0;
-                } else {
-                    unlogged += 1;
-                }
+                log_accept_error(e, &mut last_log, &mut unlogged);
+                std::thread::sleep(POLL);
+            }
+        }
+    }
+}
+
+fn accept_loop_unix(mut listener: ApiUnixListener, shared: Arc<Shared>, tx: SyncSender<Event>) {
+    let mut last_log: Option<Instant> = None;
+    let mut unlogged = 0u32;
+    while !shared.stop.load(Ordering::SeqCst) {
+        match listener.accept() {
+            Ok((stream, peer_res)) => admit(stream, peer_res, &shared, &tx),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(POLL),
+            Err(e) => {
+                log_accept_error(e, &mut last_log, &mut unlogged);
                 std::thread::sleep(POLL);
             }
         }
@@ -539,17 +592,16 @@ fn post_now(shared: &Shared, tx: &SyncSender<Event>, e: Event) {
 
 /// Answers `code` on the accept thread with one non-blocking write (the socket is still in the
 /// listener's non-blocking mode) and closes; no thread, no linger.
-fn refuse_now(mut stream: TcpStream, code: u16) {
+fn refuse_now(mut stream: ApiStream, code: u16) {
     let _ = stream.write(api_http::status_response(code).as_bytes());
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 /// Runs the peer check and the caps on the accept thread, then starts the connection's thread.
-fn admit(stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>, tx: &SyncSender<Event>) {
-    let Ok(local) = stream.local_addr() else { return };
+fn admit(stream: ApiStream, peer_res: Result<u32, String>, shared: &Arc<Shared>, tx: &SyncSender<Event>) {
     // iTerm2 checks the peer before reading anything (`S:457-472`); here also before any thread
     // exists, so another user's process never gets one.
-    let peer_pid = match (shared.peer)(peer, local) {
+    let peer_pid = match peer_res {
         Ok(pid) => pid,
         Err(reason) => {
             refuse_now(stream, 401);
@@ -606,11 +658,11 @@ fn admit(stream: TcpStream, peer: SocketAddr, shared: &Arc<Shared>, tx: &SyncSen
 /// reads only once the readiness poll says the socket is readable (so the read returns at once), and
 /// between polls looks for the connection's end: on Windows neither `shutdown` nor the other
 /// handle's close wakes a blocking read, and a poll timing out consumes and cancels nothing.
-fn read_into(mut stream: TcpStream, mailbox: &Mailbox) {
+fn read_into(mut stream: ApiStream, mailbox: &Mailbox) {
     let mut buf = vec![0u8; CHUNK];
     loop {
         let want_write = mailbox.mail.lock().unwrap().want_write;
-        let (read, write) = match crate::platform::net::ready(&stream, want_write, READER_POLL) {
+        let (read, write) = match stream.ready(want_write, READER_POLL) {
             Ok(r) => r,
             Err(_) => {
                 mailbox.update(|m| m.eof = true);
@@ -693,7 +745,7 @@ impl Connection {
 
     /// iTerm2's sequence after the peer check (`S:497-608`): the request, the checks, the
     /// verdict, then the upgrade. Returns the connection's last event.
-    fn serve(&mut self, stream: &TcpStream, peer_pid: u32) -> Option<Event> {
+    fn serve(&mut self, stream: &ApiStream, peer_pid: u32) -> Option<Event> {
         let read_failed = || Some(Event::Rejected { key: None, reason: api_http::READ_FAILED.to_string() });
         let Some((head, tail)) = self.read_head() else {
             self.refuse(stream, 400);
@@ -794,7 +846,7 @@ impl Connection {
     /// Answers `code` and closes, as iTerm2's `sendResponseWithCode` does (`HC:85-120`), letting
     /// the client read the answer before the socket goes: the write side is shut and whatever the
     /// client still sends is discarded for up to `LINGER`.
-    fn refuse(&self, mut stream: &TcpStream, code: u16) {
+    fn refuse(&self, mut stream: &ApiStream, code: u16) {
         if stream.write_all(api_http::status_response(code).as_bytes()).is_err() {
             return;
         }
@@ -906,6 +958,7 @@ mod tests {
     use crate::test_tmp::TempDir;
     use super::*;
     use crate::platform::net::bind_exclusive;
+    use std::net::TcpStream;
     use tungstenite::client::IntoClientRequest;
 
     fn allow() -> PeerCheck {
@@ -1659,5 +1712,54 @@ mod tests {
         let out = script_process.0.take().unwrap().wait_with_output().unwrap();
         let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
         assert_eq!(stdout.trim(), "2", "stderr: {stderr}\nrefusals: {rejected:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_upgrades_and_carries_frames() {
+        use std::os::unix::fs::MetadataExt;
+        let td = TempDir::new("api-unix");
+        let priv_dir = td.path().join("app").join("priv");
+        let sock = priv_dir.join("api.sock");
+        let s = Server::start_with_unix(0, Some(sock.clone()), allow(), Arc::new(|c: &str| c == "good"), Arc::new(|| {})).unwrap();
+        assert_eq!(s.unix_path(), Some(sock.as_path()));
+        assert_eq!(std::fs::symlink_metadata(&priv_dir).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::symlink_metadata(&sock).unwrap().mode() & 0o777, 0o600);
+
+        let sock_c = sock.clone();
+        let client_t = std::thread::spawn(move || {
+            let mut c = crate::api_client::Client::connect_unix(&sock_c, Some("good"), None, "demo.py", Duration::from_secs(5))?;
+            use crate::cc_status::Api;
+            c.invoke("42", "iterm2.set_status(status: \"idle\")")
+        });
+
+        let p = pending(&s);
+        assert_eq!(p.peer_pid, std::process::id());
+        assert!(p.upgrade.preauthorized);
+        s.verdict(p.conn, true);
+
+        match next(&s) {
+            Event::Message { conn, bytes } => {
+                let req = crate::api_proto::decode(&bytes).unwrap();
+                let m = crate::api_proto::pb::ServerOriginatedMessage {
+                    id: req.id,
+                    submessage: Some(crate::api_proto::pb::server_originated_message::Submessage::InvokeFunctionResponse(
+                        crate::api_proto::pb::InvokeFunctionResponse {
+                            disposition: Some(crate::api_proto::pb::invoke_function_response::Disposition::Success(
+                                crate::api_proto::pb::invoke_function_response::Success { json_result: Some("{\"ok\":true}".into()) },
+                            )),
+                        },
+                    )),
+                };
+                s.respond(conn, crate::api_proto::encode(&m));
+            }
+            e => panic!("expected Message, got {e:?}"),
+        }
+
+        let res = client_t.join().unwrap().unwrap();
+        assert_eq!(res, serde_json::json!({"ok": true}));
+
+        s.stop();
+        assert!(!sock.exists(), "clean stop removes the Unix socket");
     }
 }

@@ -6,19 +6,18 @@
 //! close-on-exec from birth, and the peer's uid is read before a byte is.
 
 use std::collections::VecDeque;
+use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::api_auth::NoauthFile;
+use crate::api_auth::{FileKind, NoauthFile, noauth_contents};
 use crate::api_peer::Peer;
 use crate::platform::Unsupported;
 
 const FEATURE: &str = "Session host";
-const API: &str = "The automation API";
-const ALLOW_ALL: &str = "The automation allow-all file";
 
 fn no<T>() -> Result<T, String> {
     Err(Unsupported { feature: FEATURE, plural: false }.into())
@@ -513,32 +512,36 @@ impl Drop for Listener {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn peer_ids_fd(fd: RawFd) -> Result<(u32, u32), String> {
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let r = unsafe { libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
+    if r < 0 {
+        return Err(format!("SO_PEERCRED failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok((cred.uid, cred.pid as u32))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peer_ids_fd(fd: RawFd) -> Result<(u32, u32), String> {
+    let (mut uid, mut gid) = (0 as libc::uid_t, 0 as libc::gid_t);
+    if unsafe { libc::getpeereid(fd, &mut uid, &mut gid) } < 0 {
+        return Err(format!("getpeereid failed: {}", std::io::Error::last_os_error()));
+    }
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let r = unsafe { libc::getsockopt(fd, libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&mut pid as *mut libc::pid_t).cast(), &mut len) };
+    if r < 0 {
+        return Err(format!("LOCAL_PEERPID failed: {}", std::io::Error::last_os_error()));
+    }
+    Ok((uid, pid as u32))
+}
+
 impl Pipe {
     /// The peer's (uid, pid), as the kernel recorded them.
-    #[cfg(target_os = "linux")]
     fn peer_ids(&self) -> Result<(u32, u32), String> {
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let r = unsafe { libc::getsockopt(self.fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, (&mut cred as *mut libc::ucred).cast(), &mut len) };
-        if r < 0 {
-            return Err(format!("SO_PEERCRED failed: {}", std::io::Error::last_os_error()));
-        }
-        Ok((cred.uid, cred.pid as u32))
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    fn peer_ids(&self) -> Result<(u32, u32), String> {
-        let (mut uid, mut gid) = (0 as libc::uid_t, 0 as libc::gid_t);
-        if unsafe { libc::getpeereid(self.fd.as_raw_fd(), &mut uid, &mut gid) } < 0 {
-            return Err(format!("getpeereid failed: {}", std::io::Error::last_os_error()));
-        }
-        let mut pid: libc::pid_t = 0;
-        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
-        let r = unsafe { libc::getsockopt(self.fd.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, (&mut pid as *mut libc::pid_t).cast(), &mut len) };
-        if r < 0 {
-            return Err(format!("LOCAL_PEERPID failed: {}", std::io::Error::last_os_error()));
-        }
-        Ok((uid, pid as u32))
+        peer_ids_fd(self.fd.as_raw_fd())
     }
 
     /// Reads what is there (blocking). 0 means the other end closed or reset.
@@ -784,26 +787,391 @@ pub fn user_sid() -> Result<String, String> {
 }
 
 pub fn available() -> Result<(), Unsupported> {
-    Err(Unsupported { feature: ALLOW_ALL, plural: false })
+    Ok(())
 }
 
-pub fn set_file_owner_to_user(_file: &std::fs::File) -> Result<(), String> {
-    Err(Unsupported { feature: ALLOW_ALL, plural: false }.into())
+/// Sets mode 0600 on `file` and verifies its owner is the current effective user.
+pub fn set_file_owner_to_user(file: &std::fs::File) -> Result<(), String> {
+    let fd = file.as_raw_fd();
+    if unsafe { libc::fchmod(fd, 0o600) } < 0 {
+        return Err(format!("fchmod failed: {}", std::io::Error::last_os_error()));
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+        return Err(format!("fstat failed: {}", std::io::Error::last_os_error()));
+    }
+    same_user(st.st_uid, euid()).map_err(|_| format!("file is owned by user {}, not this user", st.st_uid))
 }
 
-pub fn create_new_for_write(_path: &str, _set_owner: bool) -> Result<std::fs::File, String> {
-    Err(Unsupported { feature: ALLOW_ALL, plural: false }.into())
+/// Creates a new file at `path` for writing without following symlinks (`O_CREAT | O_EXCL | O_NOFOLLOW | O_WRONLY`).
+pub fn create_new_for_write(path: &str, set_owner: bool) -> Result<std::fs::File, String> {
+    let judged = crate::localfs::judge(path).ok_or_else(|| crate::localfs::refused().to_string())?;
+    let c = std::ffi::CString::new(judged.path().as_os_str().as_bytes()).map_err(|_| format!("{path} holds a NUL"))?;
+    let mode: libc::mode_t = if set_owner { 0o600 } else { 0o644 };
+    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_WRONLY | libc::O_CLOEXEC;
+    // SAFETY: `c` is NUL-terminated and `mode` is passed for O_CREAT.
+    let raw = unsafe { libc::open(c.as_ptr(), flags, mode as libc::c_uint) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    // SAFETY: `raw` is a fresh descriptor owned by us.
+    let file = std::fs::File::from(unsafe { OwnedFd::from_raw_fd(raw) });
+    if set_owner {
+        set_file_owner_to_user(&file)?;
+    }
+    Ok(file)
 }
 
-/// No peer check on Unix yet, so every connection is refused.
-pub fn check_peer(_peer: std::net::SocketAddr, _local: std::net::SocketAddr) -> Result<u32, String> {
-    Err(Unsupported { feature: API, plural: false }.into())
+/// Checks the peer of a loopback TCP connection (`peer` -> `local`), returning the peer PID.
+pub fn check_peer(peer: std::net::SocketAddr, local: std::net::SocketAddr) -> Result<u32, String> {
+    super::tcp_owner::check(peer, local)
 }
 
-/// No allow-all file is read on Unix: the check is Windows' (owner SID and DACL), so every start
-/// has none and the API keeps asking for the cookie (the safe answer).
-pub fn read_noauth_file(_path: &str) -> Option<NoauthFile> {
-    None
+/// Reads the allow-all file without following symlinks (`O_RDONLY | O_NOFOLLOW`). Rejects symlinks,
+/// wrong owners, and group-or-world writable files.
+pub fn read_noauth_file(path: &str) -> Option<NoauthFile> {
+    let judged = crate::localfs::judge(path)?;
+    let c = std::ffi::CString::new(judged.path().as_os_str().as_bytes()).ok()?;
+    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    // SAFETY: `c` is NUL-terminated.
+    let raw = unsafe { libc::open(c.as_ptr(), flags) };
+    if raw < 0 {
+        return None;
+    }
+    // SAFETY: `raw` is a fresh descriptor owned by us.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &mut st) } < 0 {
+        return None;
+    }
+    let kind = match st.st_mode & libc::S_IFMT {
+        libc::S_IFREG => FileKind::Regular,
+        libc::S_IFDIR => FileKind::Directory,
+        _ => return None,
+    };
+    if st.st_uid != euid() || st.st_mode & 0o022 != 0 {
+        return None;
+    }
+    let size = u64::try_from(st.st_size).ok()?;
+    let expected = noauth_contents(path).len() as u64;
+    let contents = if kind == FileKind::Regular && size == expected {
+        let mut file = std::fs::File::from(fd);
+        let mut bytes = Vec::new();
+        match (&mut file).take(expected + 1).read_to_end(&mut bytes) {
+            Ok(_) => String::from_utf8(bytes).ok(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    Some(NoauthFile { kind, size, owner_is_user: true, contents })
+}
+
+/// Resolves the private Unix domain socket path for the Python API.
+pub fn api_socket_path() -> Option<PathBuf> {
+    let override_path = std::env::var_os("ITERM2_SOCKET_PATH").filter(|v| !v.is_empty()).map(PathBuf::from);
+    let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let xdg_data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
+    let home = super::paths::home_dir();
+    let tmp = std::env::var_os("TMPDIR").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/tmp"));
+    Some(api_socket_path_from(
+        override_path.as_deref(),
+        xdg_runtime.as_deref(),
+        xdg_data.as_deref(),
+        home.as_deref(),
+        &tmp,
+        euid(),
+    ))
+}
+
+/// Pure path selection for `api_socket_path`.
+pub fn api_socket_path_from(
+    override_path: Option<&Path>,
+    xdg_runtime: Option<&Path>,
+    xdg_data: Option<&Path>,
+    home: Option<&Path>,
+    tmp: &Path,
+    uid: u32,
+) -> PathBuf {
+    if let Some(p) = override_path
+        && p.is_absolute()
+    {
+        return p.to_path_buf();
+    }
+    if cfg!(target_os = "macos") {
+        if let Some(h) = home.filter(|p| p.is_absolute()) {
+            return h.join("Library").join("Application Support").join("Termurion").join("private").join("socket");
+        }
+        return tmp.join(format!("termurion-{uid}")).join("api.sock");
+    }
+    if let Some(x) = xdg_runtime
+        && x.is_absolute()
+        && crate::localfs::judge(x).is_some_and(|_| check_private(x).is_ok())
+    {
+        return x.join("termurion").join("api.sock");
+    }
+    if let Some(d) = xdg_data.filter(|p| p.is_absolute()) {
+        return d.join("termurion").join("private").join("socket");
+    }
+    if let Some(h) = home.filter(|p| p.is_absolute()) {
+        return h.join(".local").join("share").join("termurion").join("private").join("socket");
+    }
+    tmp.join(format!("termurion-{uid}")).join("api.sock")
+}
+
+/// A connected Python API stream (either loopback TCP or private Unix domain socket).
+pub enum ApiStream {
+    Tcp(std::net::TcpStream),
+    Unix(std::os::unix::net::UnixStream),
+}
+
+impl From<std::net::TcpStream> for ApiStream {
+    fn from(s: std::net::TcpStream) -> Self {
+        Self::Tcp(s)
+    }
+}
+
+impl AsRawFd for ApiStream {
+    fn as_raw_fd(&self) -> RawFd {
+        match self {
+            Self::Tcp(s) => s.as_raw_fd(),
+            Self::Unix(s) => s.as_raw_fd(),
+        }
+    }
+}
+
+impl ApiStream {
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Tcp(s) => s.try_clone().map(Self::Tcp),
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+        }
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_nonblocking(nonblocking),
+            Self::Unix(s) => s.set_nonblocking(nonblocking),
+        }
+    }
+
+    pub fn set_nodelay(&self, nodelay: bool) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_nodelay(nodelay),
+            Self::Unix(_) => Ok(()),
+        }
+    }
+
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_read_timeout(dur),
+            Self::Unix(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.set_write_timeout(dur),
+            Self::Unix(s) => s.set_write_timeout(dur),
+        }
+    }
+
+    pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.shutdown(how),
+            Self::Unix(s) => s.shutdown(how),
+        }
+    }
+
+    pub fn ready(&self, write: bool, wait_ms: i32) -> std::io::Result<(bool, bool)> {
+        let events = if write { libc::POLLIN | libc::POLLOUT } else { libc::POLLIN };
+        let mut fd = libc::pollfd { fd: self.as_raw_fd(), events, revents: 0 };
+        // SAFETY: one valid pollfd, and the count says so.
+        match unsafe { libc::poll(&mut fd, 1, wait_ms) } {
+            n if n < 0 => {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted { Ok((false, false)) } else { Err(e) }
+            }
+            0 => Ok((false, false)),
+            _ => Ok((fd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0, fd.revents & libc::POLLOUT != 0)),
+        }
+    }
+}
+
+impl Read for ApiStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.read(buf),
+            Self::Unix(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for ApiStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Tcp(s) => s.write(buf),
+            Self::Unix(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Tcp(s) => s.flush(),
+            Self::Unix(s) => s.flush(),
+        }
+    }
+}
+
+impl Write for &ApiStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match *self {
+            ApiStream::Tcp(s) => {
+                let mut s = s;
+                s.write(buf)
+            }
+            ApiStream::Unix(s) => {
+                let mut s = s;
+                s.write(buf)
+            }
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match *self {
+            ApiStream::Tcp(s) => {
+                let mut s = s;
+                s.flush()
+            }
+            ApiStream::Unix(s) => {
+                let mut s = s;
+                s.flush()
+            }
+        }
+    }
+}
+
+/// Private Unix domain socket listener for the Python API.
+pub struct ApiUnixListener {
+    listener: Listener,
+}
+
+impl ApiUnixListener {
+    /// Binds a private Unix domain socket at `path` (`0700` parent directory, `0600` socket),
+    /// replacing a stale socket only on `ECONNREFUSED`.
+    pub fn bind(path: &Path) -> Result<Self, String> {
+        if !path.is_absolute() {
+            return Err(format!("{} is not an absolute path", path.display()));
+        }
+        let parent = path.parent().ok_or_else(|| format!("{} has no parent folder", path.display()))?;
+        if let Some(grandparent) = parent.parent() {
+            if let Some(great) = grandparent.parent() {
+                let judged = crate::localfs::judge(great).ok_or_else(|| crate::localfs::refused().to_string())?;
+                crate::localfs::create_dir_all(&judged).map_err(|e| format!("{}: {e}", great.display()))?;
+            }
+            match std::fs::DirBuilder::new().mode(0o700).create(grandparent) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("{}: {e}", grandparent.display())),
+            }
+            check_parent(grandparent)?;
+        }
+        match std::fs::DirBuilder::new().mode(0o700).create(parent) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{}: {e}", parent.display())),
+        }
+        check_private(parent)?;
+        let lock = HostLock::take(path)?;
+        let (fd, id) = bind_socket(path)?;
+        Ok(Self {
+            listener: Listener {
+                fd,
+                path: path.to_path_buf(),
+                id,
+                lock,
+                touched: Instant::now(),
+                name: path.to_string_lossy().into_owned(),
+                checked: Instant::now(),
+            },
+        })
+    }
+
+    /// Non-blocking accept returning `(stream, peer_pid_result)`.
+    pub fn accept(&mut self) -> std::io::Result<(ApiStream, Result<u32, String>)> {
+        let fd = accept_cloexec(self.listener.fd.as_raw_fd())?;
+        set_nonblocking(fd.as_raw_fd(), false)?;
+        raise_buffers(fd.as_raw_fd());
+        let peer_res = peer_ids_fd(fd.as_raw_fd()).and_then(|(uid, pid)| same_user(uid, euid()).map(|()| pid));
+        let stream = ApiStream::Unix(std::os::unix::net::UnixStream::from(fd));
+        Ok((stream, peer_res))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.listener.path
+    }
+}
+
+/// Connects to the private Unix domain socket at `path`, verifying it is a real socket owned by
+/// this user and that the peer server runs as this user.
+pub fn connect_api_unix(path: &Path, timeout: Duration) -> Result<ApiStream, String> {
+    if !path.is_absolute() {
+        return Err(format!("{} is not an absolute path", path.display()));
+    }
+    let judged = crate::localfs::judge(path).ok_or_else(|| crate::localfs::refused().to_string())?;
+    let c = std::ffi::CString::new(judged.path().as_os_str().as_bytes()).map_err(|_| format!("{} holds a NUL", path.display()))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::lstat(c.as_ptr(), &mut st) } < 0 {
+        return Err(format!("could not connect to {}: {}", path.display(), std::io::Error::last_os_error()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        return Err(format!("{} is not a socket", path.display()));
+    }
+    if st.st_uid != euid() {
+        return Err("the API socket belongs to another user".to_string());
+    }
+    let (sa, len) = addr_for(path)?;
+    let fd = new_socket().map_err(|e| format!("socket failed: {e}"))?;
+    set_nonblocking(fd.as_raw_fd(), true).map_err(|e| format!("fcntl failed: {e}"))?;
+    let rc = unsafe { libc::connect(fd.as_raw_fd(), (&sa as *const libc::sockaddr_un).cast(), len) };
+    if rc < 0 {
+        let e = std::io::Error::last_os_error();
+        if errno_is(&e, &[libc::EINPROGRESS]) {
+            let end = Instant::now() + timeout;
+            loop {
+                let left = end.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(format!("timed out connecting to {}", path.display()));
+                }
+                let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
+                let n = unsafe { libc::poll(&mut p, 1, ms) };
+                if n > 0 {
+                    let mut err: libc::c_int = 0;
+                    let mut err_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                    if unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&mut err as *mut libc::c_int).cast(), &mut err_len) } < 0 {
+                        return Err(format!("could not connect to {}: {}", path.display(), std::io::Error::last_os_error()));
+                    }
+                    if err != 0 {
+                        return Err(format!("could not connect to {}: {}", path.display(), std::io::Error::from_raw_os_error(err)));
+                    }
+                    break;
+                }
+                if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                    return Err(format!("poll failed: {}", std::io::Error::last_os_error()));
+                }
+            }
+        } else {
+            return Err(format!("could not connect to {}: {e}", path.display()));
+        }
+    }
+    set_nonblocking(fd.as_raw_fd(), false).map_err(|e| format!("fcntl failed: {e}"))?;
+    let (uid, _) = peer_ids_fd(fd.as_raw_fd())?;
+    same_user(uid, euid()).map_err(|_| "the API server belongs to another user".to_string())?;
+    let stream = std::os::unix::net::UnixStream::from(fd);
+    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    Ok(ApiStream::Unix(stream))
 }
 
 /// Socket names handed to tests, removed (with their lock files) when the test run exits.
@@ -1307,8 +1675,6 @@ mod tests {
     fn the_unbuilt_servers_stay_unsupported() {
         assert!(elevated().is_err());
         assert!(user_sid().is_err());
-        assert!(available().is_err());
-        assert!(create_new_for_write("x", true).is_err());
         assert!(own_peer().is_err());
         assert!(thread_peer().is_err());
         assert!(secret_pipe_name().is_err());
@@ -1316,8 +1682,154 @@ mod tests {
     }
 
     #[test]
+    fn noauth_file_operations_follow_unix_security_rules() {
+        use crate::api_auth::{noauth_contents, noauth_status, AllowAll, FileKind};
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(available().is_ok());
+
+        let dir = scratch(0o700);
+        let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+
+        assert!(read_noauth_file(&at("missing")).is_none());
+
+        // create_new_for_write creates new files with expected permissions, refuses existing and relative.
+        assert!(create_new_for_write("relative-noauth", true).is_err());
+        let owned = at("owned");
+        {
+            let mut f = create_new_for_write(&owned, true).unwrap();
+            f.write_all(noauth_contents(&owned).as_bytes()).unwrap();
+        }
+        assert_eq!(std::fs::symlink_metadata(&owned).unwrap().mode() & 0o777, 0o600);
+        assert!(create_new_for_write(&owned, true).is_err(), "O_EXCL refuses existing");
+
+        let f = read_noauth_file(&owned).unwrap();
+        assert_eq!(f.kind, FileKind::Regular);
+        assert!(f.owner_is_user);
+        assert_eq!(noauth_status(&owned, Some(&f)), AllowAll::Valid);
+
+        // set_file_owner_to_user enforces 0600 and verifies uid.
+        let unowned_mode = at("mode");
+        {
+            let f = create_new_for_write(&unowned_mode, false).unwrap();
+            assert_eq!(f.metadata().unwrap().mode() & 0o777, 0o644);
+            set_file_owner_to_user(&f).unwrap();
+            assert_eq!(f.metadata().unwrap().mode() & 0o777, 0o600);
+        }
+
+        // World-writable and group-writable files are rejected.
+        for bad_mode in [0o666, 0o620, 0o602] {
+            let writable = at(&format!("writable-{bad_mode:o}"));
+            std::fs::write(&writable, noauth_contents(&writable)).unwrap();
+            std::fs::set_permissions(&writable, PermissionsExt::from_mode(bad_mode)).unwrap();
+            assert!(read_noauth_file(&writable).is_none(), "mode {bad_mode:o} must be rejected");
+        }
+
+        // Symlinks are rejected (O_NOFOLLOW).
+        let link = at("link");
+        std::os::unix::fs::symlink(&owned, &link).unwrap();
+        assert!(read_noauth_file(&link).is_none(), "symlink must be rejected");
+        assert!(create_new_for_write(&link, true).is_err());
+
+        // Corrupt contents on a 0600 file read as Corrupt.
+        let corrupt = at("corrupt");
+        std::fs::write(&corrupt, b"wrong").unwrap();
+        std::fs::set_permissions(&corrupt, PermissionsExt::from_mode(0o600)).unwrap();
+        let fc = read_noauth_file(&corrupt).unwrap();
+        assert_eq!(noauth_status(&corrupt, Some(&fc)), AllowAll::Corrupt);
+
+        // Directory reads as Directory (not Valid).
+        let sub = at("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::set_permissions(&sub, PermissionsExt::from_mode(0o700)).unwrap();
+        let fd = read_noauth_file(&sub).unwrap();
+        assert_eq!(fd.kind, FileKind::Directory);
+        assert_eq!(noauth_status(&sub, Some(&fd)), AllowAll::None);
+    }
+
+    #[test]
     fn the_host_socket_lives_in_the_runtime_folder() {
         let name = host_pipe_name().unwrap();
         assert_eq!(Path::new(&name), runtime_dir().unwrap().join("host.sock"));
+    }
+
+    #[test]
+    fn api_socket_path_follows_os_conventions() {
+        let tmp = Path::new("/tmp");
+        let home = Path::new("/home/alice");
+        let uid = euid();
+        // Explicit override takes precedence when absolute.
+        assert_eq!(
+            api_socket_path_from(Some(Path::new("/var/run/custom.sock")), None, None, Some(home), tmp, uid),
+            PathBuf::from("/var/run/custom.sock")
+        );
+        // Relative override is ignored.
+        let non_override = api_socket_path_from(Some(Path::new("rel.sock")), None, None, Some(home), tmp, uid);
+        if cfg!(target_os = "macos") {
+            assert_eq!(non_override, PathBuf::from("/home/alice/Library/Application Support/Termurion/private/socket"));
+            assert_eq!(
+                api_socket_path_from(None, None, None, None, tmp, uid),
+                PathBuf::from(format!("/tmp/termurion-{uid}/api.sock"))
+            );
+        } else {
+            let xdg = scratch(0o700);
+            assert_eq!(
+                api_socket_path_from(None, Some(&xdg), None, Some(home), tmp, uid),
+                xdg.join("termurion").join("api.sock")
+            );
+            assert_eq!(
+                api_socket_path_from(None, None, Some(Path::new("/data")), Some(home), tmp, uid),
+                PathBuf::from("/data/termurion/private/socket")
+            );
+            assert_eq!(non_override, PathBuf::from("/home/alice/.local/share/termurion/private/socket"));
+            assert_eq!(
+                api_socket_path_from(None, None, None, None, tmp, uid),
+                PathBuf::from(format!("/tmp/termurion-{uid}/api.sock"))
+            );
+        }
+    }
+
+    #[test]
+    fn api_unix_listener_stale_active_and_cleanup() {
+        let base = scratch(0o700);
+        let sock = base.join("private").join("socket");
+
+        // Stale socket left by a dead listener is replaced.
+        std::fs::create_dir_all(sock.parent().unwrap()).unwrap();
+        std::fs::set_permissions(sock.parent().unwrap(), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
+        assert!(sock.exists());
+
+        let mut l = ApiUnixListener::bind(&sock).unwrap();
+        assert_eq!(std::fs::symlink_metadata(sock.parent().unwrap()).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(std::fs::symlink_metadata(&sock).unwrap().mode() & 0o777, 0o600);
+
+        // Active listener is never deleted or replaced.
+        assert!(ApiUnixListener::bind(&sock).is_err());
+        assert!(sock.exists());
+
+        let sock_c = sock.clone();
+        let client_t = std::thread::spawn(move || connect_api_unix(&sock_c, Duration::from_secs(2)));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let (_server_stream, peer_res) = loop {
+            match l.accept() {
+                Ok(pair) => break pair,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(e) => panic!("accept: {e}"),
+            }
+        };
+        assert_eq!(peer_res.unwrap(), std::process::id());
+        client_t.join().unwrap().unwrap();
+
+        // Symlink to socket is refused by connect_api_unix.
+        let link = base.join("link.sock");
+        std::os::unix::fs::symlink(&sock, &link).unwrap();
+        assert!(connect_api_unix(&link, Duration::from_secs(1)).is_err());
+
+        drop(l);
+        assert!(!sock.exists(), "clean shutdown removes socket");
     }
 }

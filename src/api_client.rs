@@ -26,18 +26,21 @@ pub fn request_headers(host: &str, cookie: Option<&str>, key: Option<&str>, advi
 }
 
 /// A connected client: one request in flight at a time, each answered within the timeout.
-#[cfg(windows)]
 pub struct Client {
-    ws: tungstenite::WebSocket<std::net::TcpStream>,
+    ws: tungstenite::WebSocket<crate::platform::ipc::ApiStream>,
     timeout: std::time::Duration,
     next_id: i64,
 }
 
-#[cfg(windows)]
 impl Client {
-    /// Connects to 127.0.0.1, then [::1], on the API port.
+    /// Connects over the platform's private Unix socket when available, else 127.0.0.1 then [::1] on the API port.
     pub fn connect(cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
         use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        if let Some(sock) = crate::platform::ipc::api_socket_path()
+            && let Ok(c) = Self::connect_unix(&sock, cookie, key, advisory, timeout)
+        {
+            return Ok(c);
+        }
         let port = crate::api_http::PORT;
         let first = Self::connect_to(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), cookie, key, advisory, timeout);
         match first {
@@ -46,12 +49,21 @@ impl Client {
         }
     }
 
+    pub fn connect_unix(path: &std::path::Path, cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
+        let stream = crate::platform::ipc::connect_api_unix(path, timeout)?;
+        Self::handshake(stream, "ws://localhost/", cookie, key, advisory, timeout)
+    }
+
     pub fn connect_to(addr: std::net::SocketAddr, cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
-        use tungstenite::client::IntoClientRequest;
         let stream = std::net::TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("could not connect: {e}"))?;
         stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
         stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        let mut req = format!("ws://{addr}/").into_client_request().map_err(|e| e.to_string())?;
+        Self::handshake(crate::platform::ipc::ApiStream::from(stream), &format!("ws://{addr}/"), cookie, key, advisory, timeout)
+    }
+
+    fn handshake(stream: crate::platform::ipc::ApiStream, url: &str, cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
+        use tungstenite::client::IntoClientRequest;
+        let mut req = url.into_client_request().map_err(|e| e.to_string())?;
         for (k, v) in request_headers("localhost", cookie, key, advisory) {
             let name = tungstenite::http::HeaderName::from_bytes(k.as_bytes()).map_err(|e| e.to_string())?;
             let mut value = tungstenite::http::HeaderValue::from_str(&v).map_err(|_| "a header value is not valid".to_string())?;
@@ -66,7 +78,6 @@ impl Client {
     }
 }
 
-#[cfg(windows)]
 impl crate::cc_status::Api for Client {
     fn invoke(&mut self, session: &str, invocation: &str) -> Result<serde_json::Value, String> {
         use crate::api_proto::pb;
@@ -108,7 +119,6 @@ impl crate::cc_status::Api for Client {
 }
 
 /// An invocation's answer: its JSON result, or the reason it failed.
-#[cfg(windows)]
 fn answer(f: crate::api_proto::pb::InvokeFunctionResponse) -> Result<serde_json::Value, String> {
     use crate::api_proto::pb::invoke_function_response::{Disposition, Status};
     match f.disposition {
@@ -118,7 +128,7 @@ fn answer(f: crate::api_proto::pb::InvokeFunctionResponse) -> Result<serde_json:
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::api_proto::pb;
@@ -205,5 +215,37 @@ mod tests {
         let started = Instant::now();
         assert!(h.join().unwrap().is_err());
         assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn client_connects_over_unix_socket() {
+        let td = crate::test_tmp::TempDir::new("client-unix");
+        let sock = td.path().join("app").join("priv").join("api.sock");
+        assert!(Client::connect_unix(&sock, Some("c"), None, "cc-status", Duration::from_millis(200)).is_err());
+
+        let s = Server::start_with_unix(0, Some(sock.clone()), Arc::new(|_, _| Ok(1)), Arc::new(|c: &str| c == "c"), Arc::new(|| {})).unwrap();
+        let t = Duration::from_secs(5);
+        let sock_c = sock.clone();
+        let h = std::thread::spawn(move || {
+            let mut c = Client::connect_unix(&sock_c, Some("c"), None, "cc-status", t)?;
+            c.invoke("7", "iterm2.set_status(status: \"working\")")
+        });
+        allow_known(&s);
+        match next(&s) {
+            Event::Message { conn, bytes } => {
+                let req = pb::ClientOriginatedMessage::decode(&bytes[..]).unwrap();
+                reply(
+                    &s,
+                    conn,
+                    req.id,
+                    pb::invoke_function_response::Disposition::Success(pb::invoke_function_response::Success { json_result: Some("{}".into()) }),
+                );
+            }
+            e => panic!("{e:?}"),
+        }
+        assert_eq!(h.join().unwrap().unwrap(), serde_json::json!({}));
+        s.stop();
+        assert!(!sock.exists());
     }
 }

@@ -3,7 +3,7 @@
 //! (status, colors, detail, background task count) and reports it to Termurion's Python API as
 //! `iterm2.set_status(...)`. Its input is untrusted: any local program can run it and feed it
 //! any bytes, so everything shown is capped and every failure is a quiet exit 0. Pure here;
-//! `real_main` (Windows) wires stdin, the environment and the socket.
+//! `real_main` wires stdin, the environment and the socket.
 
 use serde_json::Value;
 
@@ -316,14 +316,12 @@ pub fn run(term_session_id: Option<&str>, stdin: &str, api: &mut dyn Api, err: &
 }
 
 /// Reports a status over a connection made only when something is sent.
-#[cfg(windows)]
 struct Lazy {
     cookie: Option<String>,
     key: Option<String>,
     client: Option<Result<crate::api_client::Client, String>>,
 }
 
-#[cfg(windows)]
 impl Api for Lazy {
     fn invoke(&mut self, session: &str, invocation: &str) -> Result<Value, String> {
         let (cookie, key) = (self.cookie.as_deref(), self.key.as_deref());
@@ -337,7 +335,6 @@ impl Api for Lazy {
 
 /// The hook as a program: stdin (read to its end, at most 16 MiB), `TERM_SESSION_ID`,
 /// `ITERM2_COOKIE` and `ITERM2_KEY`, one connection (5 s) made only when `map` gave an update.
-#[cfg(windows)]
 pub fn real_main() -> i32 {
     use std::io::Read;
     let mut raw = Vec::new();

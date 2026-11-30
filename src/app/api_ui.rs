@@ -1438,11 +1438,6 @@ mod tests {
         let dir = _td.to_path_buf();
         let path = format!("{}/Library/Application Support/iTerm2/disable-automation-auth", dir.display());
         // The owner step (an elevated Termurion's) works for a normal one too.
-        if !crate::platform::IS_WINDOWS {
-            // Nothing is written where the reader denies.
-            assert!(write_noauth_file(&path, true).unwrap_err().contains("not available"));
-            return;
-        }
         write_noauth_file(&path, true).unwrap();
         let file = read_noauth_file(&path).unwrap();
         assert!(file.owner_is_user);
@@ -1450,7 +1445,7 @@ mod tests {
         // A second write, setting the owner only when elevated as `set_allow_all` does,
         // replaces the file, leaving no temporary file behind.
         std::fs::write(&path, "stale").unwrap();
-        write_noauth_file(&path, crate::platform::ipc::elevated().unwrap()).unwrap();
+        write_noauth_file(&path, crate::platform::ipc::elevated().unwrap_or(false)).unwrap();
         assert_eq!(noauth_status(&path, read_noauth_file(&path).as_ref()), AllowAll::Valid);
         let parent = std::path::Path::new(&path).parent().unwrap();
         assert_eq!(std::fs::read_dir(parent).unwrap().count(), 1);

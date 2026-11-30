@@ -102,30 +102,35 @@ pub fn it2(args: &[String], io: &mut crate::util_cli::Io) -> i32 {
             return 2;
         }
     };
-    #[cfg(windows)]
-    {
-        let nonempty = |n: &str| (io.env)(n).filter(|v| !v.is_empty());
-        let (cookie, key, term) = (nonempty("ITERM2_COOKIE"), nonempty("ITERM2_KEY"), nonempty("TERM_SESSION_ID"));
-        let mut api = Lazy { cookie, key, client: None };
-        run(&cmd, term.as_deref(), &mut api, io.err)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = cmd;
-        let _ = writeln!(io.err, "it2: Termurion's API is available on Windows only");
-        1
-    }
+    let nonempty = |n: &str| (io.env)(n).filter(|v| !v.is_empty());
+    let (cookie, key, term) = (nonempty("ITERM2_COOKIE"), nonempty("ITERM2_KEY"), nonempty("TERM_SESSION_ID"));
+    let mut api = Lazy { cookie, key, client: None };
+    run(&cmd, term.as_deref(), &mut api, io.err)
+}
+
+/// Standalone `it2` binary entrypoint.
+pub fn real_main() -> i32 {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let cmd = match parse(&args, None) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("{e}");
+            return 2;
+        }
+    };
+    let nonempty = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
+    let (cookie, key, term) = (nonempty("ITERM2_COOKIE"), nonempty("ITERM2_KEY"), nonempty("TERM_SESSION_ID"));
+    let mut api = Lazy { cookie, key, client: None };
+    run(&cmd, term.as_deref(), &mut api, &mut std::io::stderr())
 }
 
 /// A connection made only when a request is sent.
-#[cfg(windows)]
 struct Lazy {
     cookie: Option<String>,
     key: Option<String>,
     client: Option<Result<crate::api_client::Client, String>>,
 }
 
-#[cfg(windows)]
 impl crate::cc_status::Api for Lazy {
     fn invoke(&mut self, session: &str, invocation: &str) -> Result<serde_json::Value, String> {
         let (cookie, key) = (self.cookie.as_deref(), self.key.as_deref());
@@ -223,5 +228,16 @@ mod tests {
         assert!(crate::util_cli::NAMES.contains(&"it2"));
         assert_eq!(crate::util_cli::name_of("C:\\t\\utilities\\IT2.EXE"), Some("it2"));
         assert!(include_str!("util_cli.rs").contains("\"it2\" => crate::it2_session::it2(args, io)"));
+    }
+
+    #[test]
+    fn it2_runs_on_all_oses() {
+        let mut h = crate::util_cli::Harness::default();
+        let code = h.with_io(&mut |io| it2(&args(&["session", "archive-clippings"]), io));
+        assert_eq!(code, 1);
+        let err = String::from_utf8(h.err).unwrap();
+        assert!(!err.contains("Windows only"), "{err}");
+        assert!(err.contains("no session"), "{err}");
+        assert!(include_str!("bin/it2.rs").contains("termurion::it2_session::real_main()"));
     }
 }

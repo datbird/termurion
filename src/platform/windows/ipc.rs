@@ -928,3 +928,94 @@ pub fn read_noauth_file(path: &str) -> Option<NoauthFile> {
     };
     Some(NoauthFile { kind, size, owner_is_user, contents })
 }
+
+/// Windows uses loopback TCP for the Python API, so there is no Unix domain socket path.
+pub fn api_socket_path() -> Option<std::path::PathBuf> {
+    None
+}
+
+/// A connected Python API stream (loopback TCP on Windows).
+pub struct ApiStream(std::net::TcpStream);
+
+impl From<std::net::TcpStream> for ApiStream {
+    fn from(s: std::net::TcpStream) -> Self {
+        Self(s)
+    }
+}
+
+impl ApiStream {
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        self.0.try_clone().map(Self)
+    }
+
+    pub fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        self.0.set_nonblocking(nonblocking)
+    }
+
+    pub fn set_nodelay(&self, nodelay: bool) -> std::io::Result<()> {
+        self.0.set_nodelay(nodelay)
+    }
+
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_read_timeout(dur)
+    }
+
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        self.0.set_write_timeout(dur)
+    }
+
+    pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        self.0.shutdown(how)
+    }
+
+    pub fn ready(&self, write: bool, wait_ms: i32) -> std::io::Result<(bool, bool)> {
+        super::net::ready(&self.0, write, wait_ms)
+    }
+}
+
+impl std::io::Read for ApiStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.0.read(buf)
+    }
+}
+
+impl std::io::Write for ApiStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+impl std::io::Write for &ApiStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        (&self.0).write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        (&self.0).flush()
+    }
+}
+
+/// Uninhabited Unix socket listener stub on Windows.
+pub struct ApiUnixListener(std::convert::Infallible);
+
+impl ApiUnixListener {
+    pub fn bind(_path: &std::path::Path) -> Result<Self, String> {
+        Err("Unix domain sockets are not supported on Windows".to_string())
+    }
+
+    pub fn accept(&mut self) -> std::io::Result<(ApiStream, Result<u32, String>)> {
+        match self.0 {}
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        match self.0 {}
+    }
+}
+
+pub fn connect_api_unix(_path: &std::path::Path, _timeout: Duration) -> Result<ApiStream, String> {
+    Err("Unix domain sockets are not supported on Windows".to_string())
+}

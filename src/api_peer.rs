@@ -238,7 +238,6 @@ mod tests {
         assert!(ipc::process_token_facts(0).is_err());
     }
 
-    #[cfg(windows)]
     #[test]
     fn server_runs_the_peer_check() {
         use crate::api_server::{Event, Server};
