@@ -778,6 +778,10 @@ impl App {
                         self.restore_ssh_conductor(id, &session);
                     }
                     if let Some(p) = self.panes.get_mut(&id) {
+                        if !archive {
+                            let (explicit, dir) = crate::restore_state::load_bidi_state(&session);
+                            p.screen().set_bidi_state(explicit, dir);
+                        }
                         if archive {
                             // The saved text, then the banner, whatever the text holds (`MS:6580-6581`).
                             let grays = crate::restore_state::banner_grays(p.screen().palette.bg);
@@ -791,10 +795,6 @@ impl App {
                         } else if let Some(text) = arrangement::contents(&session) {
                             // The saved text comes back as the session's history, as plain text.
                             p.screen().feed_inert(&format!("{text}\n"));
-                        }
-                        if !archive {
-                            let (explicit, dir) = crate::restore_state::load_bidi_state(&session);
-                            p.screen().set_bidi_state(explicit, dir);
                         }
                     }
                     if let Some(g) = &gateway_back {

@@ -784,6 +784,18 @@ mod tests {
         assert!(v.contains("mouse::cell_at(") && !v.contains("mouse_report_coord("), "{v}");
     }
 
+    #[test]
+    fn globals_changed_propagates_bidi_rules_and_redraws() {
+        let g = body(MOD, "globals_changed");
+        assert!(g.contains("Rules::from_globals(&self.globals)"), "{g}");
+        assert!(g.contains("p.set_bidi_rules("), "{g}");
+        assert!(g.contains("self.redraw();"), "{g}");
+        let ar = include_str!("arrange_ui.rs");
+        let restore = &ar[ar.find("crate::restore_state::load_bidi_state(").unwrap()..];
+        let feed = restore.find("feed_restored_sized(").unwrap();
+        assert!(restore.find("set_bidi_state(").unwrap() < feed, "restore applies saved bidi state before feeding lines");
+    }
+
     /// 13m Task 7 and 9 App side (B5): every pane-scoped site that draws or hit-tests the grid
     /// takes the pane's one `text_rect`, and every pixel-to-grid conversion takes the room
     /// through `grid_size_for`, `tmux_cols` or the window's scrollbar room: tmux, resize,

@@ -3565,6 +3565,53 @@ mod tests {
         assert_eq!(s2.mouse_report_coord(19, 1), (19, 1));
         s2.bidi_rules.enabled = false;
         assert_eq!(s2.mouse_report_coord(19, 2), (19, 2));
+
+        // Explicit mode (CSI 8 l) keeps mouse report coordinates 1:1 on an RTL row.
+        let mut s3 = Screen::new(20, 3);
+        s3.bidi_rules.detect_direction = true;
+        s3.feed(b"\x1b[8l");
+        s3.feed(persian.as_bytes());
+        assert!(s3.row_order(0).is_none());
+        assert_eq!(s3.mouse_report_coord(19, 0), (19, 0));
+        assert_eq!(s3.mouse_report_coord(0, 0), (0, 0));
+
+        // A double-wide character on a reordered RTL row maps both visual cells to its logical
+        // columns (wide base at logical 1, spacer at logical 2).
+        let mut s4 = Screen::new(10, 2);
+        s4.bidi_rules.detect_direction = true;
+        s4.feed("\u{5d0}\u{4e2d}\u{5d1}".as_bytes());
+        assert_eq!(s4.mouse_report_coord(9, 0), (0, 0));
+        assert_eq!(s4.mouse_report_coord(7, 0), (1, 0));
+        assert_eq!(s4.mouse_report_coord(8, 0), (2, 0));
+        assert_eq!(s4.mouse_report_coord(6, 0), (3, 0));
+    }
+
+    #[test]
+    fn set_bidi_state_before_restore_stamps_rows_and_survives_feed() {
+        use alacritty_terminal::index::Line;
+        use crate::bidi::LineDir;
+        let mut explicit = Screen::new(20, 4);
+        explicit.set_bidi_state(true, LineDir::Default);
+        explicit.feed_restored_sized("ab \u{5d0}\u{5d1}", None, None, Some((12, 4)));
+        assert!(explicit.bidi_explicit);
+        assert!(!explicit.term().grid()[Line(0)].rtl());
+        assert!(explicit.row_order(0).is_none());
+
+        let mut dir_rtl = Screen::new(20, 4);
+        dir_rtl.set_bidi_state(false, LineDir::Rtl);
+        dir_rtl.feed_restored_sized("ab \u{5d0}\u{5d1}", None, None, Some((12, 4)));
+        assert!(!dir_rtl.bidi_explicit);
+        assert_eq!(dir_rtl.bidi_dir(), LineDir::Rtl);
+        assert!(dir_rtl.term().grid()[Line(0)].rtl());
+        assert_eq!(LineDir::from_raw(dir_rtl.term().grid()[Line(0)].bidi_dir()), LineDir::Rtl);
+        assert!(dir_rtl.row_order(0).unwrap().paragraph_rtl);
+
+        let mut inert = Screen::new(20, 4);
+        inert.set_bidi_state(false, LineDir::Rtl);
+        inert.feed_inert("ab \u{5d0}\u{5d1}");
+        assert_eq!(inert.bidi_dir(), LineDir::Rtl);
+        assert_eq!(LineDir::from_raw(inert.term().grid()[Line(0)].bidi_dir()), LineDir::Rtl);
+        assert!(inert.row_order(0).unwrap().paragraph_rtl);
     }
 
     #[test]

@@ -5346,9 +5346,11 @@ impl App {
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         // PathsToIgnore or EnableSemanticHistoryOnNetworkMounts may have changed.
         let probe = self.path_probe();
+        let bidi = crate::bidi::Rules::from_globals(&self.globals);
         for id in ids {
             self.apply_emu_rules(id);
             if let Some(p) = self.panes.get_mut(&id) {
+                p.set_bidi_rules(bidi);
                 p.screen().set_path_probe(probe.clone());
             }
         }
@@ -5364,6 +5366,7 @@ impl App {
         self.refresh_scroll_style();
         self.presence_globals_changed();
         self.bonjour_sync();
+        self.redraw();
     }
 
     /// Starts watching and scanning the Scripts folder the settings name (`FM:236-252`).

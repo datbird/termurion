@@ -6447,4 +6447,27 @@ mod tests {
             assert_eq!(p.decode_output(b"\xa0b".to_vec()), "\u{3042}b".as_bytes());
         }
     }
+
+    #[test]
+    fn global_bidi_setting_change_updates_open_pane() {
+        let td = crate::test_tmp::TempDir::new("pane-bidi-globals");
+        let mut g = crate::globals::Globals::empty(&td.file("g.toml"));
+        let mut p = Pane::recording(1, 20, 4);
+        p.set_bidi_rules(crate::bidi::Rules::from_globals(&g));
+        assert_eq!(p.own_mut().feed(b"\x1b[8$p"), b"\x1b[8;1$y");
+
+        // Turning HonorBidiSupportModeEscapeSequence off on an open pane takes effect at once.
+        g.set("HonorBidiSupportModeEscapeSequence", toml::Value::Boolean(false));
+        p.set_bidi_rules(crate::bidi::Rules::from_globals(&g));
+        p.own_mut().feed(b"\x1b[8l");
+        assert!(!p.own().bidi_explicit);
+        assert_eq!(p.own_mut().feed(b"\x1b[8$p"), b"\x1b[8;4$y");
+
+        // Turning it back on restores BDSM handling on the same open pane.
+        g.set("HonorBidiSupportModeEscapeSequence", toml::Value::Boolean(true));
+        p.set_bidi_rules(crate::bidi::Rules::from_globals(&g));
+        p.own_mut().feed(b"\x1b[8l");
+        assert!(p.own().bidi_explicit);
+        assert_eq!(p.own_mut().feed(b"\x1b[8$p"), b"\x1b[8;2$y");
+    }
 }
