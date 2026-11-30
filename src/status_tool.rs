@@ -6,16 +6,27 @@
 
 use std::collections::BTreeMap;
 
+use alacritty_terminal::vte::ansi::Rgb;
 use toml::Value;
 
 use crate::layout::PaneId;
 
-/// One priority pattern: a lowercase substring to match against status text, and whether a
-/// match posts a notification (`SPS`, `StatusPriorityEntry`).
+/// One priority pattern: a lowercase substring to match against status text, whether a match
+/// posts a notification, and optional draw-time color overrides (`SPS`, `StatusPriorityEntry`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pattern {
     pub pattern: String,
     pub notify: bool,
+    pub dot: Option<Rgb>,
+    pub text: Option<Rgb>,
+}
+
+pub type Priority = Pattern;
+
+impl Pattern {
+    pub fn new(pattern: impl Into<String>, notify: bool) -> Self {
+        Self { pattern: pattern.into(), notify, dot: None, text: None }
+    }
 }
 
 /// The new-format storage key: an array of `{pattern, notify}` tables (`SPS:14`). iTerm2
@@ -26,6 +37,8 @@ pub const PATTERNS_KEY: &str = "StatusPriorityEntries";
 pub const LEGACY_KEY: &str = "StatusPriorities";
 /// Recorded once a saved priority list has had `done` and `error` inserted (`addedDoneAndErrorDefaultsKey`).
 pub const ADDED_DONE_AND_ERROR_KEY: &str = "StatusPriorityAddedDoneAndError";
+/// Recorded once a saved priority list has had `background` inserted (`addedBackgroundDefaultsKey`).
+pub const ADDED_BACKGROUND_KEY: &str = "StatusPriorityAddedBackground";
 /// Collapses each workgroup to one row (`merge_rows`).
 pub const MERGE_KEY: &str = "StatusMergeWorkgroups";
 /// Whether a session's status appears on its tab (text and colored dot).
@@ -34,30 +47,66 @@ pub const SUBTITLE_KEY: &str = "ShowSessionStatusInTabSubtitle";
 /// (`ToolStatus.swift:22`).
 pub const LAST_USE_KEY: &str = "NoSyncStatusToolLastUseDate";
 
+/// Column titles and tooltips for the color wells (`StatusPriority.*Color*`).
+pub const DOT_COLOR_COLUMN: &str = "Dot";
+pub const TEXT_COLOR_COLUMN: &str = "Text";
+pub const DOT_COLOR_TOOLTIP: &str = "Color of the dot for statuses that match this pattern. Leave it empty to use the color the program chose.";
+pub const TEXT_COLOR_TOOLTIP: &str = "Color of the status text for statuses that match this pattern. Leave it empty to use the color the program chose.";
+
+/// Parses `#rrggbb` (`StatusPrioritySettings.srgbColor(hex:)`).
+pub fn srgb_color(hex: &str) -> Option<Rgb> {
+    let digits = hex.strip_prefix('#')?;
+    if digits.len() != 6 || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let r = u8::from_str_radix(&digits[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&digits[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&digits[4..6], 16).ok()?;
+    Some(Rgb { r, g, b })
+}
+
+/// Formats `c` as `#rrggbb` (`StatusPrioritySettings.hexString`).
+pub fn hex_color(c: Rgb) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+}
+
+fn index_matching(status: &str, entries: &[Pattern]) -> Option<usize> {
+    entries.iter().position(|e| {
+        let p = e.pattern.to_lowercase();
+        !p.is_empty() && status.contains(&p)
+    })
+}
+
 /// Inserts `"done"` and `"error"` after whatever matches `"waiting"` (or first if nothing does),
 /// with `"idle"`'s notify setting (`StatusPrioritySettings.addingDoneAndError(to:)`).
 pub fn adding_done_and_error(saved: &[Pattern]) -> Vec<Pattern> {
-    let index_matching = |status: &str, entries: &[Pattern]| -> Option<usize> {
-        entries.iter().position(|e| {
-            let p = e.pattern.to_lowercase();
-            !p.is_empty() && status.contains(&p)
-        })
-    };
     let turn_end_notify = index_matching("idle", saved).is_some_and(|i| saved[i].notify);
     let mut result = saved.to_vec();
     let mut insertion_index = index_matching("waiting", &result).map_or(0, |i| i + 1);
     for status in ["done", "error"] {
         if index_matching(status, &result).is_none() {
-            result.insert(insertion_index, Pattern { pattern: status.to_string(), notify: turn_end_notify });
+            result.insert(insertion_index, Pattern::new(status, turn_end_notify));
             insertion_index += 1;
         }
     }
     result
 }
 
-/// Loads stored patterns and applies the one-time `done`/`error` migration when `added_done_and_error`
-/// is false and saved patterns were present. Returns `(patterns, migrated)`.
-pub fn load_patterns_with_migration(entries: Option<&Value>, legacy: Option<&Value>, added_done_and_error: bool) -> (Vec<Pattern>, bool) {
+/// Inserts `"background"` after whatever matches `"working"`, else before `"idle"`, else last
+/// (`StatusPrioritySettings.addingBackground(to:)`).
+pub fn adding_background(saved: &[Pattern]) -> Vec<Pattern> {
+    if index_matching("background", saved).is_some() {
+        return saved.to_vec();
+    }
+    let insertion_index = index_matching("working", saved).map(|i| i + 1).or_else(|| index_matching("idle", saved)).unwrap_or(saved.len());
+    let mut result = saved.to_vec();
+    result.insert(insertion_index, Pattern::new("background", false));
+    result
+}
+
+/// Loads stored patterns and applies one-time `done`/`error` and `background` migrations when
+/// needed. Returns `(patterns, migrated)`.
+pub fn load_patterns_with_migrations(entries: Option<&Value>, legacy: Option<&Value>, added_done_and_error: bool, added_background: bool) -> (Vec<Pattern>, bool) {
     let loaded = if let Some(arr) = entries.and_then(Value::as_array) {
         Some(
             arr.iter()
@@ -65,33 +114,54 @@ pub fn load_patterns_with_migration(entries: Option<&Value>, legacy: Option<&Val
                     let t = item.as_table()?;
                     let pattern = t.get("pattern")?.as_str()?.to_string();
                     let notify = t.get("notify").and_then(Value::as_bool).unwrap_or(false);
-                    Some(Pattern { pattern, notify })
+                    let dot = t.get("dotColor").and_then(Value::as_str).and_then(srgb_color);
+                    let text = t.get("textColor").and_then(Value::as_str).and_then(srgb_color);
+                    Some(Pattern { pattern, notify, dot, text })
                 })
                 .collect::<Vec<_>>(),
         )
     } else {
-        legacy.and_then(Value::as_array).map(|arr| arr.iter().filter_map(|item| item.as_str().map(|s| Pattern { pattern: s.to_string(), notify: false })).collect::<Vec<_>>())
+        legacy.and_then(Value::as_array).map(|arr| arr.iter().filter_map(|item| item.as_str().map(|s| Pattern::new(s, false))).collect::<Vec<_>>())
     };
     match loaded {
-        Some(saved) if added_done_and_error => (saved, false),
-        Some(saved) => (adding_done_and_error(&saved), true),
-        None => (crate::tabstatus::PRIORITIES.iter().map(|p| Pattern { pattern: p.to_string(), notify: false }).collect(), false),
+        Some(saved) => {
+            let mut migrated = false;
+            let mut result = saved;
+            if !added_done_and_error {
+                result = adding_done_and_error(&result);
+                migrated = true;
+            }
+            if !added_background {
+                result = adding_background(&result);
+                migrated = true;
+            }
+            (result, migrated)
+        }
+        None => (crate::tabstatus::PRIORITIES.iter().map(|p| Pattern::new(*p, false)).collect(), false),
     }
 }
 
-/// Migrates saved status priority patterns in `globals` once to include `done` and `error`.
+/// Loads stored patterns and applies the one-time `done`/`error` migration when `added_done_and_error`
+/// is false and saved patterns were present. Returns `(patterns, migrated)`.
+pub fn load_patterns_with_migration(entries: Option<&Value>, legacy: Option<&Value>, added_done_and_error: bool) -> (Vec<Pattern>, bool) {
+    load_patterns_with_migrations(entries, legacy, added_done_and_error, true)
+}
+
+/// Migrates saved status priority patterns in `globals` once to include `done`, `error`, and `background`.
 /// Returns true if `globals` changed.
 pub fn migrate_globals(globals: &mut crate::globals::Globals) -> bool {
     let entries = globals.get(PATTERNS_KEY);
     let legacy = globals.get(LEGACY_KEY);
     let done = globals.bool(ADDED_DONE_AND_ERROR_KEY);
-    let (patterns, migrated) = load_patterns_with_migration(entries.as_ref(), legacy.as_ref(), done);
+    let bg = globals.bool(ADDED_BACKGROUND_KEY);
+    let (patterns, migrated) = load_patterns_with_migrations(entries.as_ref(), legacy.as_ref(), done, bg);
     if !migrated {
         return false;
     }
     globals.set(PATTERNS_KEY, patterns_value(&patterns));
     globals.unset(LEGACY_KEY);
     globals.set(ADDED_DONE_AND_ERROR_KEY, Value::Boolean(true));
+    globals.set(ADDED_BACKGROUND_KEY, Value::Boolean(true));
     true
 }
 
@@ -99,10 +169,11 @@ pub fn migrate_globals(globals: &mut crate::globals::Globals) -> bool {
 /// off), else iTerm2's defaults (`tabstatus::PRIORITIES`, notify off) (`SPS`'s `init`, trying
 /// the new format first).
 pub fn load_patterns(entries: Option<&Value>, legacy: Option<&Value>) -> Vec<Pattern> {
-    load_patterns_with_migration(entries, legacy, true).0
+    load_patterns_with_migrations(entries, legacy, true, true).0
 }
 
-/// Patterns as the new-format value: an array of `{pattern, notify}` tables.
+/// Patterns as the new-format value: an array of `{pattern, notify}` tables (with optional
+/// `dotColor` and `textColor` only when set).
 pub fn patterns_value(patterns: &[Pattern]) -> Value {
     Value::Array(
         patterns
@@ -111,10 +182,33 @@ pub fn patterns_value(patterns: &[Pattern]) -> Value {
                 let mut t = toml::Table::new();
                 t.insert("pattern".to_string(), Value::String(p.pattern.clone()));
                 t.insert("notify".to_string(), Value::Boolean(p.notify));
+                if let Some(c) = p.dot {
+                    t.insert("dotColor".to_string(), Value::String(hex_color(c)));
+                }
+                if let Some(c) = p.text {
+                    t.insert("textColor".to_string(), Value::String(hex_color(c)));
+                }
                 Value::Table(t)
             })
             .collect(),
     )
+}
+
+/// First pattern whose non-empty lowercased pattern is contained in `text`.
+fn matching_pattern<'a>(text: Option<&str>, patterns: &'a [Pattern]) -> Option<&'a Pattern> {
+    let t = text?;
+    let low = t.to_lowercase();
+    patterns.iter().find(|p| !p.pattern.is_empty() && low.contains(&p.pattern.to_lowercase()))
+}
+
+/// The dot color override from the first matching pattern (`StatusPrioritySettings.dotColorOverride(for:)`).
+pub fn dot_color_override(text: Option<&str>, patterns: &[Pattern]) -> Option<Rgb> {
+    matching_pattern(text, patterns).and_then(|p| p.dot)
+}
+
+/// The status text color override from the first matching pattern (`StatusPrioritySettings.textColorOverride(for:)`).
+pub fn text_color_override(text: Option<&str>, patterns: &[Pattern]) -> Option<Rgb> {
+    matching_pattern(text, patterns).and_then(|p| p.text)
 }
 
 /// A status text's priority: the index of the first pattern it contains, case-insensitively;
@@ -125,7 +219,7 @@ pub fn priority(text: Option<&str>, patterns: &[Pattern]) -> usize {
     match text {
         Some(t) if !patterns.is_empty() => {
             let low = t.to_lowercase();
-            patterns.iter().position(|p| low.contains(&p.pattern.to_lowercase())).unwrap_or(patterns.len())
+            patterns.iter().position(|p| !p.pattern.is_empty() && low.contains(&p.pattern.to_lowercase())).unwrap_or(patterns.len())
         }
         _ => patterns.len() + 1,
     }
@@ -134,9 +228,7 @@ pub fn priority(text: Option<&str>, patterns: &[Pattern]) -> usize {
 /// Whether a status text should notify: the first matching pattern's flag, or false with no
 /// text or no match.
 pub fn should_notify(text: Option<&str>, patterns: &[Pattern]) -> bool {
-    let Some(t) = text else { return false };
-    let low = t.to_lowercase();
-    patterns.iter().find(|p| low.contains(&p.pattern.to_lowercase())).is_some_and(|p| p.notify)
+    matching_pattern(text, patterns).is_some_and(|p| p.notify)
 }
 
 /// A wire status value's display text: the three canonical values map to their localized,
@@ -310,8 +402,13 @@ pub fn absorb_acknowledged(
 }
 
 /// The colored dot shown on a tab for `indicator`, hidden when `show_on_tabs` is off (`d81b6f6ea`).
-pub fn tab_dot(indicator: Option<&str>, show_on_tabs: bool) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+pub fn tab_dot(indicator: Option<&str>, show_on_tabs: bool) -> Option<Rgb> {
     show_on_tabs.then(|| indicator.and_then(crate::tabstatus::xterm_color)).flatten()
+}
+
+/// The colored dot shown on a tab with user color overrides applied (`9c191a02f`).
+pub fn tab_dot_with_patterns(status: &crate::tabstatus::Status, patterns: &[Pattern], show_on_tabs: bool) -> Option<Rgb> {
+    show_on_tabs.then(|| status.display_dot_color(patterns)).flatten()
 }
 
 /// One pass of Notify on Status Change (`NOC:31-275`). A session watch compares the status its
@@ -445,11 +542,7 @@ mod tests {
 
     #[test]
     fn status_rows_sort_like_iterm2() {
-        let patterns = vec![
-            Pattern { pattern: "wait".to_string(), notify: false },
-            Pattern { pattern: "work".to_string(), notify: false },
-            Pattern { pattern: "idle".to_string(), notify: false },
-        ];
+        let patterns = vec![Pattern::new("wait", false), Pattern::new("work", false), Pattern::new("idle", false)];
         assert_eq!(priority(Some("Waiting for input"), &patterns), 0);
         assert_eq!(priority(Some("WORKING"), &patterns), 1);
         assert_eq!(priority(Some("done"), &patterns), 3, "unmatched ranks as count");
@@ -496,21 +589,22 @@ mod tests {
         assert_eq!(
             defaults,
             vec![
-                Pattern { pattern: "wait".to_string(), notify: false },
-                Pattern { pattern: "done".to_string(), notify: false },
-                Pattern { pattern: "error".to_string(), notify: false },
-                Pattern { pattern: "work".to_string(), notify: false },
-                Pattern { pattern: "idle".to_string(), notify: false },
+                Pattern::new("wait", false),
+                Pattern::new("done", false),
+                Pattern::new("error", false),
+                Pattern::new("work", false),
+                Pattern::new("background", false),
+                Pattern::new("idle", false),
             ]
         );
 
         let legacy = Value::Array(vec![Value::String("a".to_string()), Value::String("b".to_string())]);
         let migrated = load_patterns(None, Some(&legacy));
-        assert_eq!(migrated, vec![Pattern { pattern: "a".to_string(), notify: false }, Pattern { pattern: "b".to_string(), notify: false }]);
+        assert_eq!(migrated, vec![Pattern::new("a", false), Pattern::new("b", false)]);
 
         // entries wins over legacy when both are present.
-        let entries = patterns_value(&[Pattern { pattern: "c".to_string(), notify: true }]);
-        assert_eq!(load_patterns(Some(&entries), Some(&legacy)), vec![Pattern { pattern: "c".to_string(), notify: true }]);
+        let entries = patterns_value(&[Pattern::new("c", true)]);
+        assert_eq!(load_patterns(Some(&entries), Some(&legacy)), vec![Pattern::new("c", true)]);
 
         // patterns_value round-trips as an array of {pattern, notify} tables.
         let value = patterns_value(&migrated);
@@ -519,7 +613,7 @@ mod tests {
         assert_eq!(arr[0]["notify"].as_bool(), Some(false));
         assert_eq!(load_patterns(Some(&value), None), migrated);
 
-        let notify_patterns = vec![Pattern { pattern: "err".to_string(), notify: true }, Pattern { pattern: "wait".to_string(), notify: false }];
+        let notify_patterns = vec![Pattern::new("err", true), Pattern::new("wait", false)];
         assert!(should_notify(Some("an ERROR occurred"), &notify_patterns), "case-insensitive, first match's flag");
         assert!(!should_notify(Some("waiting"), &notify_patterns));
         assert!(!should_notify(None, &notify_patterns));
@@ -564,19 +658,20 @@ mod tests {
     fn the_default_order_is_waiting_done_error_working_idle() {
         let defaults = load_patterns(None, None);
         let names: Vec<&str> = defaults.iter().map(|p| p.pattern.as_str()).collect();
-        assert_eq!(names, ["wait", "done", "error", "work", "idle"]);
-        let ranks: Vec<usize> = ["waiting", "done", "error", "working", "idle"].into_iter().map(|s| priority(Some(s), &defaults)).collect();
-        assert_eq!(ranks, vec![0, 1, 2, 3, 4]);
+        assert_eq!(names, ["wait", "done", "error", "work", "background", "idle"]);
+        let ranks: Vec<usize> = ["waiting", "done", "error", "working", "background", "idle"].into_iter().map(|s| priority(Some(s), &defaults)).collect();
+        assert_eq!(ranks, vec![0, 1, 2, 3, 4, 5]);
         assert!(priority(Some("idle"), &defaults) < priority(Some("unmatched"), &defaults));
-        // Workgroups and orchestration treat done and error as idle.
+        // Workgroups and orchestration treat done and error as idle, background as working.
         let st = |text: &str| Status { status: Some(text.to_string()), ..Status::default() };
         assert_eq!(crate::session_state::reported_state(&st("done")), crate::session_state::State::Idle);
         assert_eq!(crate::session_state::reported_state(&st("error")), crate::session_state::State::Idle);
+        assert_eq!(crate::session_state::reported_state(&st("background")), crate::session_state::State::Working);
     }
 
     #[test]
     fn saved_priorities_gain_done_and_error_below_waiting() {
-        let p = |pat: &str, notify: bool| Pattern { pattern: pat.to_string(), notify };
+        let p = |pat: &str, notify: bool| Pattern::new(pat, notify);
         let saved = vec![p("idle", false), p("wait", false), p("work", false)];
         let migrated = adding_done_and_error(&saved);
         assert_eq!(migrated.iter().map(|e| e.pattern.as_str()).collect::<Vec<_>>(), vec!["idle", "wait", "done", "error", "work"]);
@@ -711,5 +806,122 @@ mod tests {
         assert!(!MERGE_LABEL.1.is_empty());
         let app = include_str!("app/toolbelt_more_ui.rs");
         assert!(app.contains("status_tool::merge_rows(rows,"), "Session Status applies the merge");
+    }
+
+    #[test]
+    fn a_dot_override_recolors_only_existing_dots() {
+        let green = crate::palette::rgb(0, 255, 0);
+        let patterns = vec![Pattern { pattern: "wait".into(), notify: false, dot: Some(green), text: None }];
+        let with_dot = Status { status: Some("Waiting".into()), indicator: Some("#5f87ff".into()), ..Status::default() };
+        assert_eq!(with_dot.display_dot_color(&patterns), Some(green));
+        assert_eq!(tab_dot_with_patterns(&with_dot, &patterns, true), Some(green));
+        assert_eq!(tab_dot_with_patterns(&with_dot, &patterns, false), None);
+
+        let without_dot = Status { status: Some("Waiting".into()), indicator: None, ..Status::default() };
+        assert_eq!(without_dot.display_dot_color(&patterns), None, "a dot override never adds a dot");
+        assert_eq!(tab_dot_with_patterns(&without_dot, &patterns, true), None);
+
+        assert_eq!(DOT_COLOR_COLUMN, "Dot");
+        assert_eq!(TEXT_COLOR_COLUMN, "Text");
+        assert_eq!(DOT_COLOR_TOOLTIP, "Color of the dot for statuses that match this pattern. Leave it empty to use the color the program chose.");
+        assert_eq!(TEXT_COLOR_TOOLTIP, "Color of the status text for statuses that match this pattern. Leave it empty to use the color the program chose.");
+        let pop = include_str!("status_popover_ui.rs");
+        assert!(pop.contains("DOT_COLOR_COLUMN") && pop.contains("TEXT_COLOR_COLUMN"));
+        assert!(pop.contains("DOT_COLOR_TOOLTIP") && pop.contains("TEXT_COLOR_TOOLTIP"));
+    }
+
+    #[test]
+    fn a_text_override_applies_without_a_program_color() {
+        let green = crate::palette::rgb(0, 255, 0);
+        let red = crate::palette::rgb(255, 0, 0);
+        let patterns = vec![Pattern { pattern: "wait".into(), notify: false, dot: Some(green), text: Some(red) }];
+        let text_only = Status { status: Some("Waiting".into()), ..Status::default() };
+        assert_eq!(text_only.display_text_color(&patterns), Some(red));
+        assert_eq!(text_only.display_dot_color(&patterns), None);
+
+        let plain = vec![Pattern { pattern: "wait".into(), notify: false, dot: None, text: None }];
+        assert_eq!(text_only.display_text_color(&plain), None);
+
+        let with_prog = Status { status: Some("Waiting".into()), status_color: Some("#888888".into()), ..Status::default() };
+        assert_eq!(with_prog.display_text_color(&plain), crate::tabstatus::xterm_color("#888888"));
+    }
+
+    #[test]
+    fn the_first_matching_pattern_decides() {
+        let red = crate::palette::rgb(255, 0, 0);
+        let patterns = vec![
+            Pattern { pattern: "working".into(), notify: false, dot: None, text: None },
+            Pattern { pattern: "work".into(), notify: false, dot: Some(red), text: Some(red) },
+        ];
+        let st = Status {
+            status: Some("working".into()),
+            indicator: Some("#ff9500".into()),
+            status_color: Some("#ff9500".into()),
+            ..Status::default()
+        };
+        let orange = crate::tabstatus::xterm_color("#ff9500");
+        assert_eq!(st.display_dot_color(&patterns), orange);
+        assert_eq!(st.display_text_color(&patterns), orange);
+
+        // An empty pattern matches nothing.
+        let empty = vec![Pattern { pattern: String::new(), notify: false, dot: Some(red), text: Some(red) }];
+        assert_eq!(st.display_dot_color(&empty), orange);
+        assert_eq!(st.display_text_color(&empty), orange);
+
+        // Serialization omits empty color keys and preserves set ones.
+        let no_color = patterns_value(&[Pattern { pattern: "wait".into(), notify: false, dot: None, text: None }]);
+        let t = no_color.as_array().unwrap()[0].as_table().unwrap();
+        assert!(t.get("dotColor").is_none() && t.get("textColor").is_none());
+        let colored = patterns_value(&[Pattern { pattern: "wait".into(), notify: true, dot: Some(red), text: Some(crate::palette::rgb(0, 255, 0)) }]);
+        assert_eq!(load_patterns(Some(&colored), None), vec![Pattern { pattern: "wait".into(), notify: true, dot: Some(red), text: Some(crate::palette::rgb(0, 255, 0)) }]);
+    }
+
+    #[test]
+    fn stored_and_api_colors_stay_the_programs() {
+        let red = crate::palette::rgb(255, 0, 0);
+        let green = crate::palette::rgb(0, 255, 0);
+        let patterns = vec![Pattern { pattern: "wait".into(), notify: false, dot: Some(red), text: Some(green) }];
+        let st = Status {
+            status: Some("Waiting".into()),
+            indicator: Some("#5f87ff".into()),
+            status_color: Some("#5f87ff".into()),
+            ..Status::default()
+        };
+        assert_eq!(st.display_dot_color(&patterns), Some(red));
+        assert_eq!(st.display_text_color(&patterns), Some(green));
+        assert_eq!(st.indicator.as_deref(), Some("#5f87ff"));
+        assert_eq!(st.status_color.as_deref(), Some("#5f87ff"));
+
+        let mut saved = toml::Table::new();
+        crate::restore_state::save_tab_status(&mut saved, &st);
+        let restored = crate::restore_state::load_tab_status(&toml::Value::Table(saved)).unwrap();
+        assert_eq!(restored.indicator.as_deref(), Some("#5f87ff"));
+        assert_eq!(restored.status_color.as_deref(), Some("#5f87ff"));
+
+        let req = include_str!("app/requests_ui.rs");
+        assert!(req.contains("display_dot_color"), "tab drawing uses draw-time dot override");
+        let more = include_str!("app/toolbelt_more_ui.rs");
+        assert!(more.contains("display_dot_color") && more.contains("display_text_color"), "Session Status tool uses draw-time overrides");
+    }
+
+    #[test]
+    fn status_follows_a_rename() {
+        let more = include_str!("app/toolbelt_more_ui.rs");
+        let extra = &more[more.find("fn status_extra(").unwrap()..more.find("fn prune_snoozes(").unwrap()];
+        assert!(extra.contains("self.session_label(id).0.hash(h)"));
+        // Hidden peers in workgroups also hash their session label so renames refresh their row.
+        assert!(extra.matches("session_label(").count() >= 2, "both visible and hidden peer renames invalidate status_extra");
+        // Pattern color edits also invalidate status_extra.
+        assert!(extra.contains("p.dot") && extra.contains("p.text"));
+        // Terminal/trigger/script/Edit-Session title changes invalidate toolbelt rows.
+        let req = include_str!("app/requests_ui.rs");
+        let share = &req[req.find("fn share_window_title(").unwrap()..req.find("fn set_window_frame(").unwrap()];
+        assert!(share.contains("self.tools_changed()"), "OSC window title rename updates Session Status");
+        let trig = include_str!("app/triggers_ui.rs");
+        let set_title = &trig[trig.find("TriggerRequest::SetTitle").unwrap()..trig.find("TriggerRequest::TabStatus").unwrap()];
+        assert!(set_title.contains("self.tools_changed()"), "SetTitle trigger rename updates Session Status");
+        let edit = include_str!("app/edit_session_ui.rs");
+        let sess_edit = &edit[edit.find("pub(super) fn session_edit(").unwrap()..edit.find("pub(super) fn follow_edit_session(").unwrap()];
+        assert!(sess_edit.contains("set_title(None)"), "Edit Session Name clears program title like set_name");
     }
 }

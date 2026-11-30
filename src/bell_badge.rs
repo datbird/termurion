@@ -290,7 +290,7 @@ mod tests {
     use super::*;
     use std::cell::RefCell;
 
-    const PRIORITIES: [&str; 5] = crate::tabstatus::PRIORITIES;
+    const PRIORITIES: [&str; 6] = crate::tabstatus::PRIORITIES;
 
     #[test]
     fn badge_count_follows_iterm2() {

@@ -79,8 +79,11 @@ static CATALOG: [Builtin; 24] = [
             ("then_text_color", Ty::Str),
             ("then_dot_color", Ty::Str),
             ("then_detail", Ty::Str),
+            ("turn_open", Ty::Num),
+            ("if_turn_open", Ty::Num),
+            ("agent", Ty::Str),
         ],
-        &["status", "text_color", "dot_color", "detail", "background_tasks", "progress", "expires_on", "then_status", "then_text_color", "then_dot_color", "then_detail"],
+        &["status", "text_color", "dot_color", "detail", "background_tasks", "progress", "expires_on", "then_status", "then_text_color", "then_dot_color", "then_detail", "turn_open", "if_turn_open", "agent"],
         &[("session_id", "id")],
         Some("[set_status]"),
     ),
@@ -306,6 +309,9 @@ pub struct ParsedSetStatus {
     pub fallback: Option<Vec<(String, String)>>,
     pub background_tasks: Option<i64>,
     pub progress: Option<crate::progress::Progress>,
+    pub turn_open: Option<Option<bool>>,
+    pub required_turn_open: Option<bool>,
+    pub agent: Option<String>,
 }
 
 fn populate_status_pairs(
@@ -361,7 +367,16 @@ pub fn parse_set_status(args: &BTreeMap<String, Value>) -> Result<ParsedSetStatu
         None if has_fallback_args => return Err(THEN_WITHOUT_EXPIRES_ON.to_string()),
         None => (None, None),
     };
-    Ok(ParsedSetStatus { pairs, expires_on, fallback, background_tasks, progress })
+    let turn_open = args.get("turn_open").and_then(|v| {
+        if let Some(b) = v.as_bool() {
+            Some(Some(b))
+        } else {
+            v.as_i64().map(|n| if n < 0 { None } else { Some(n != 0) })
+        }
+    });
+    let required_turn_open = args.get("if_turn_open").and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)));
+    let agent = args.get("agent").and_then(Value::as_str).map(str::to_string);
+    Ok(ParsedSetStatus { pairs, expires_on, fallback, background_tasks, progress, turn_open, required_turn_open, agent })
 }
 
 /// "Undeclared identifier ..." (`BIF:270-276`).

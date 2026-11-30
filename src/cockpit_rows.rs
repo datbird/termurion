@@ -1,7 +1,7 @@
 //! The Cockpit's outline (`CockpitWindowController`): windows, status buckets or tabs, and
 //! sessions, built from a snapshot the app fills. Pure.
 
-use crate::cockpit::{status_tint, GroupMode, Tint};
+use crate::cockpit::{status_tint_with, GroupMode, Tint};
 use crate::inert_files::shown_name;
 use crate::layout::PaneId;
 use crate::status_tool::{priority, Pattern};
@@ -178,9 +178,9 @@ fn matches(s: &SessionFact, search: &str, filter: Option<&str>) -> bool {
     (search.is_empty() || title_of(s).to_lowercase().contains(&search.to_lowercase())) && filter.is_none_or(|f| status_key(&s.status) == f)
 }
 
-fn session_row(s: &SessionFact) -> Row {
+fn session_row(s: &SessionFact, patterns: &[Pattern]) -> Row {
     let key = status_key(&s.status);
-    Row { key: RowKey::Session(s.pane), title: title_of(s), detail: s.status.detail.clone(), status: (key != NO_STATUS).then_some(key), armed: s.armed, tint: status_tint(&s.status), children: Vec::new() }
+    Row { key: RowKey::Session(s.pane), title: title_of(s), detail: s.status.detail.clone(), status: (key != NO_STATUS).then_some(key), armed: s.armed, tint: status_tint_with(&s.status, patterns), children: Vec::new() }
 }
 
 /// Status buckets over `sessions`: each present bucket in order, empty ones left out.
@@ -195,7 +195,7 @@ fn buckets(scope: &str, sessions: &[&SessionFact], patterns: &[Pattern]) -> Vec<
     bucket_order(&mut keys, patterns);
     keys.into_iter()
         .map(|k| {
-            let kids: Vec<Row> = sessions.iter().filter(|s| status_key(&s.status) == k).map(|s| session_row(s)).collect();
+            let kids: Vec<Row> = sessions.iter().filter(|s| status_key(&s.status) == k).map(|s| session_row(s, patterns)).collect();
             Row { key: RowKey::Group { scope: scope.to_string(), status: k.clone() }, title: format!("{} \u{00B7} {}", shown_name(&k), kids.len()), detail: None, status: None, armed: false, tint: Tint::Secondary, children: kids }
         })
         .collect()
@@ -214,7 +214,7 @@ pub fn build(mode: GroupMode, world: &World, patterns: &[Pattern], search: &str,
         // (`CW:2151-2172`); an instance with none the search keeps is left out.
         GroupMode::Workgroup => {
             for w in &world.workgroups {
-                let kids: Vec<Row> = w.members.iter().filter_map(|m| world.session(m.pane)).filter(keep).map(session_row).collect();
+                let kids: Vec<Row> = w.members.iter().filter_map(|m| world.session(m.pane)).filter(keep).map(|s| session_row(s, patterns)).collect();
                 if !kids.is_empty() {
                     rows.push(container(RowKey::Workgroup(w.id.clone()), workgroup_title(w), false, kids));
                 }
@@ -236,7 +236,7 @@ pub fn build(mode: GroupMode, world: &World, patterns: &[Pattern], search: &str,
             for w in &world.windows {
                 let mut tabs = Vec::new();
                 for (i, t) in w.tabs.iter().enumerate() {
-                    let kids: Vec<Row> = t.sessions.iter().filter(keep).map(session_row).collect();
+                    let kids: Vec<Row> = t.sessions.iter().filter(keep).map(|s| session_row(s, patterns)).collect();
                     if !kids.is_empty() {
                         tabs.push(container(RowKey::Tab(t.id), tab_title(&t.title, i + 1), false, kids));
                     }
@@ -245,7 +245,7 @@ pub fn build(mode: GroupMode, world: &World, patterns: &[Pattern], search: &str,
                     rows.push(container(RowKey::Window(w.guid.clone()), window_title(w.number, &w.title), w.armed, tabs));
                 }
             }
-            let buried: Vec<Row> = world.buried.iter().filter(keep).map(session_row).collect();
+            let buried: Vec<Row> = world.buried.iter().filter(keep).map(|s| session_row(s, patterns)).collect();
             if !buried.is_empty() {
                 rows.push(container(RowKey::BuriedRoot, BURIED.to_string(), false, buried));
             }

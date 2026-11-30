@@ -588,6 +588,161 @@ fn write_replacing(path: &Path, text: &str, backup: bool) -> std::io::Result<()>
     written
 }
 
+/// What the Claude Code hook has said about a session, kept apart from what is displayed
+/// (`ClaudeCodeHookFacts`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HookFacts {
+    pub turn_open: Option<bool>,
+    pub background_tasks: i64,
+    pub last_message: Option<String>,
+}
+
+/// State reported by an agent via OSC 7501 (`ProgramStatusReport.State`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReportState {
+    Idle,
+    Working,
+    Blocked,
+    Done,
+    Error,
+    Clear,
+}
+
+/// Combined outcome of an agent report and hook facts (`ClaudeCodeStatusOverlay.Resolution`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayResolution {
+    AsReported,
+    Background(i64),
+    Detail(String),
+}
+
+/// Resolves an agent status report against the Claude Code hook's facts (`ClaudeCodeStatusOverlay.resolve`).
+pub fn resolve_overlay(state: ReportState, is_root: bool, has_message: bool, facts: &HookFacts) -> OverlayResolution {
+    match state {
+        ReportState::Blocked | ReportState::Error | ReportState::Clear => return OverlayResolution::AsReported,
+        ReportState::Working | ReportState::Done | ReportState::Idle => {}
+    }
+    if facts.turn_open != Some(false) {
+        return OverlayResolution::AsReported;
+    }
+    if facts.background_tasks > 0 {
+        return OverlayResolution::Background(facts.background_tasks);
+    }
+    if matches!(state, ReportState::Done | ReportState::Idle)
+        && is_root
+        && !has_message
+        && let Some(msg) = facts.last_message.as_deref().filter(|m| !m.is_empty())
+    {
+        return OverlayResolution::Detail(msg.to_string());
+    }
+    OverlayResolution::AsReported
+}
+
+/// One OSC 7501 report snapshot held for merging with `cc-status` hook facts (`3e937a620`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentReport {
+    pub state: ReportState,
+    pub is_root: bool,
+    pub message: Option<String>,
+}
+
+/// Coordinates OSC 7501 agent status reports with Claude Code hook facts on a session
+/// (`ProgramStatusController` overlay state, `3e937a620`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentOverlay {
+    pub reporting: bool,
+    pub last_message: Option<String>,
+    pub report: Option<AgentReport>,
+}
+
+impl AgentOverlay {
+    /// Applies an OSC 7501 agent report and merges it with any hook facts.
+    pub fn apply_report(&mut self, report: AgentReport, status: &mut crate::tabstatus::Status, ctl: &mut crate::tabstatus::Controller) -> bool {
+        if report.state == ReportState::Clear && report.is_root {
+            self.reset();
+            return ctl.apply(status, crate::tabstatus::Update { pairs: crate::tabstatus::Update::clear(), ..Default::default() });
+        }
+        self.reporting = true;
+        if let Some(prev) = &self.report
+            && matches!(prev.state, ReportState::Done | ReportState::Idle)
+            && report.state == ReportState::Working
+            && status.turn_open == Some(false)
+        {
+            self.last_message = None;
+            status.turn_open = None;
+        }
+        self.report = Some(report);
+        self.apply_resolved(status, ctl)
+    }
+
+    /// Parks a Claude Code hook write as facts while OSC 7501 is reporting, then re-evaluates
+    /// the combined status (`claudeCodeHookDidWrite`).
+    pub fn hook_did_write(&mut self, update: &crate::tabstatus::Update, status: &mut crate::tabstatus::Status, ctl: &mut crate::tabstatus::Controller) -> bool {
+        let holds = update.preconditions_hold(status);
+        let mut changed = ctl.apply(status, update.bookkeeping_only());
+        if holds {
+            if update.turn_open == Some(Some(true)) {
+                self.last_message = None;
+            }
+            if let Some(st) = update.pairs.iter().rfind(|(k, _)| k == "status").map(|(_, v)| v.as_str()) {
+                let detail = update.pairs.iter().rfind(|(k, _)| k == "detail").map(|(_, v)| v.as_str());
+                if st == "done" || (st == "idle" && detail.is_some_and(|d| !d.is_empty())) {
+                    self.last_message = detail.filter(|d| !d.is_empty()).map(str::to_string);
+                } else {
+                    self.last_message = None;
+                }
+            }
+        }
+        changed |= self.apply_resolved(status, ctl);
+        changed
+    }
+
+    /// Recomputes and applies the overlaid status from the current report and hook facts.
+    pub fn apply_resolved(&self, status: &mut crate::tabstatus::Status, ctl: &mut crate::tabstatus::Controller) -> bool {
+        let Some(report) = &self.report else { return false };
+        let facts = HookFacts { turn_open: status.turn_open, background_tasks: status.background_tasks, last_message: self.last_message.clone() };
+        let has_message = report.message.as_deref().is_some_and(|m| !m.is_empty());
+        let (st, dot, text, detail) = match resolve_overlay(report.state, report.is_root, has_message, &facts) {
+            OverlayResolution::Background(count) => ("background", crate::cc_status::BACKGROUND, crate::cc_status::BACKGROUND, crate::cc_status::background_detail(count)),
+            OverlayResolution::Detail(msg) => {
+                let (st, dot, text) = Self::palette_for(report.state);
+                (st, dot, text, msg)
+            }
+            OverlayResolution::AsReported => {
+                let (st, dot, text) = Self::palette_for(report.state);
+                (st, dot, text, report.message.clone().unwrap_or_default())
+            }
+        };
+        if st.is_empty() {
+            return false;
+        }
+        let pairs = vec![
+            ("status".to_string(), st.to_string()),
+            ("indicator".to_string(), dot.to_string()),
+            ("status-color".to_string(), text.to_string()),
+            ("detail".to_string(), detail),
+        ];
+        ctl.apply(status, crate::tabstatus::Update { pairs, ..Default::default() })
+    }
+
+    fn palette_for(state: ReportState) -> (&'static str, &'static str, &'static str) {
+        match state {
+            ReportState::Idle => ("idle", crate::cc_status::IDLE_DOT, crate::cc_status::IDLE_TEXT),
+            ReportState::Working => ("working", crate::cc_status::WORKING, crate::cc_status::WORKING),
+            ReportState::Blocked => ("waiting", crate::cc_status::WAITING, crate::cc_status::WAITING),
+            ReportState::Done => ("done", crate::cc_status::IDLE_DOT, crate::cc_status::IDLE_DOT),
+            ReportState::Error => ("error", "#ff3b30", "#ff3b30"),
+            ReportState::Clear => ("", "", ""),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.reporting = false;
+        self.last_message = None;
+        self.report = None;
+    }
+}
+
 /// The settings file's bytes, judged before it is read (the folder may be a stored one, P17).
 fn read_judged(path: &Path) -> std::io::Result<Vec<u8>> {
     crate::localfs::judge_io(path).and_then(|p| crate::localfs::read(&p))

@@ -303,14 +303,12 @@ impl App {
     fn share_window_title(&mut self, pane: PaneId, title: Option<String>) {
         let window: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.layout.panes()).collect();
         let targets = share_targets(&window, pane, self.globals.bool("SeparateWindowTitlePerTab"));
-        if targets.is_empty() {
-            return;
-        }
         for id in targets {
             if let Some(p) = self.panes.get_mut(&id) {
                 p.own_mut().set_title(title.clone());
             }
         }
+        self.tools_changed();
         self.redraw();
     }
 
@@ -385,8 +383,8 @@ impl App {
         // A pane has a status when it has text or an indicator (`hasActiveStatus`,
         // `iTermSessionTabStatus.swift:178`), not a color or detail alone.
         let status_of = |id: &PaneId| self.panes.get(id).map(|p| p.own().tab_status.clone()).filter(|s| s.is_active());
+        let patterns = self.status_patterns();
         let st: Option<tabstatus::Status> = status_of(&t.focused).or_else(|| {
-            let patterns = self.status_patterns();
             panes.iter().filter_map(status_of).enumerate().min_by_key(|(i, s)| (crate::status_tool::priority(s.status.as_deref(), &patterns), *i)).map(|(_, s)| s)
         });
         // The status text in its display form (`localizedStatusForDisplay`) joins the subtitle
@@ -394,7 +392,8 @@ impl App {
         let show_on_tabs = self.globals.bool(crate::status_tool::SUBTITLE_KEY);
         let status = st.as_ref().and_then(|s| s.status.as_deref().filter(|t| !t.is_empty())).map(crate::status_tool::display_status);
         let subtitle = crate::tab_layout::subtitle_text(&self.subtitle_text(t.focused), status.as_deref(), show_on_tabs);
-        let dot = crate::status_tool::tab_dot(st.as_ref().and_then(|s| s.indicator.as_deref()), show_on_tabs);
+        let subtitle_color = st.as_ref().filter(|_| show_on_tabs && status.is_some()).and_then(|s| s.display_text_color(&patterns));
+        let dot = st.as_ref().filter(|_| show_on_tabs).and_then(|s| s.display_dot_color(&patterns));
         // A program's (or tmux's saved) tab color, else the profile's.
         let color = self.pane_tab_color(t.focused);
         let dead = self.panes.get(&t.focused).is_some_and(|p| p.exited.is_some());
@@ -411,7 +410,7 @@ impl App {
         let ind = crate::progress::tab_indicator(hide, foreground, self.any_processing(&panes), penabled, pstate);
         let processing = ind == crate::progress::TabIndicator::Spinner;
         let paused_indicator = ind == crate::progress::TabIndicator::Pause;
-        scene::TabLook { title, subtitle, dot, color, icon, processing, paused_indicator, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.collapsed), icon_image: self.tab_icon_for(t.focused), progress: self.tab_progress_look(t) }
+        scene::TabLook { title, subtitle, subtitle_color, dot, color, icon, processing, paused_indicator, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.collapsed), icon_image: self.tab_icon_for(t.focused), progress: self.tab_progress_look(t) }
     }
 
     /// Colors every pane of the tab (None: no color), as iTerm2's Tab Color does for each

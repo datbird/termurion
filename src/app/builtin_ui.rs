@@ -254,9 +254,13 @@ impl App {
                         expires_on: parsed.expires_on,
                         fallback: parsed.fallback,
                         background_tasks: parsed.background_tasks,
+                        turn_open: parsed.turn_open,
+                        required_turn_open: parsed.required_turn_open,
                     };
-                    p.own_mut().apply_tab_status_update(update);
-                    if let Some(prog) = parsed.progress {
+                    let holds = update.preconditions_hold(&p.own().tab_status);
+                    let reporting = parsed.agent.as_deref() == Some("claude") && p.own().agent_overlay.reporting;
+                    p.own_mut().apply_tab_status_for_agent(update, parsed.agent.as_deref());
+                    if holds && !reporting && let Some(prog) = parsed.progress {
                         p.own_mut().set_progress(prog);
                         p.own_mut().tab_status_progress_reported(prog);
                         took_progress = true;

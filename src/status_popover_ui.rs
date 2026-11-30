@@ -13,12 +13,13 @@ use crate::egui_host::EguiHost;
 use crate::layout::Rect;
 use crate::status_tool::{self, Pattern};
 
-/// The settings popover's size, points (`SPS`, `contentSize`).
-const SETTINGS_W: f64 = 280.0;
+/// The settings popover's size, points (`SPS`, `contentSize`, `StatusPriorityPopoverLayout`).
+const SETTINGS_W: f64 = 320.0;
 pub const SETTINGS_H: f64 = 322.0;
-/// Its margin, and the Notify column's width, points (`SPS:273-279`, `notifyColumnWidth`).
+/// Its margin, Notify column width, and each color well column's width, points (`SPS:515-520`).
 const MARGIN: f32 = 10.0;
 const NOTIFY_W: f32 = 44.0;
+const COLOR_W: f32 = 36.0;
 /// The information popover's width, and a line's height, points.
 const INFO_W: f64 = 320.0;
 const INFO_LINE: f64 = 20.0;
@@ -181,11 +182,13 @@ impl StatusPopover {
                 // The table takes what the controls below leave.
                 let controls = 24.0 + 3.0 * 8.0 + 2.0 * 18.0;
                 let table_h = (ui.available_height() - controls).max(40.0);
-                let text_w = (ui.available_width() - NOTIFY_W - 24.0).max(20.0);
+                let text_w = (ui.available_width() - NOTIFY_W - 2.0 * COLOR_W - 36.0).max(20.0);
                 ui.horizontal(|ui| {
                     ui.add_space(20.0);
                     ui.add_sized([text_w, 16.0], egui::Label::new(egui::RichText::new("Pattern").strong()));
                     ui.add_sized([NOTIFY_W, 16.0], egui::Label::new(egui::RichText::new("Notify").strong()));
+                    ui.add_sized([COLOR_W, 16.0], egui::Label::new(egui::RichText::new(status_tool::DOT_COLOR_COLUMN).strong())).on_hover_text(status_tool::DOT_COLOR_TOOLTIP);
+                    ui.add_sized([COLOR_W, 16.0], egui::Label::new(egui::RichText::new(status_tool::TEXT_COLOR_COLUMN).strong())).on_hover_text(status_tool::TEXT_COLOR_TOOLTIP);
                 });
                 let mut moved: Option<(usize, usize)> = None;
                 let mut changed = false;
@@ -210,6 +213,16 @@ impl StatusPopover {
                             }
                             ui.add_space(((NOTIFY_W - 18.0) / 2.0).max(0.0));
                             if ui.checkbox(&mut p.notify, "").changed() {
+                                *selected = Some(i);
+                                changed = true;
+                            }
+                            ui.add_space(((NOTIFY_W - 18.0) / 2.0).max(0.0));
+                            if color_well(ui, egui::Id::new(("status-dot-color", i)), &mut p.dot, status_tool::DOT_COLOR_TOOLTIP) {
+                                *selected = Some(i);
+                                changed = true;
+                            }
+                            ui.add_space(6.0);
+                            if color_well(ui, egui::Id::new(("status-text-color", i)), &mut p.text, status_tool::TEXT_COLOR_TOOLTIP) {
                                 *selected = Some(i);
                                 changed = true;
                             }
@@ -250,12 +263,53 @@ impl StatusPopover {
                     out = PopoverEvent::Subtitle(*subtitle);
                 }
             });
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ui.ctx()) {
                 out = PopoverEvent::Close;
             }
         });
         out
     }
+}
+
+/// One optional sRGB color well (`CPKColorWell` with empty state = program's color).
+fn color_well(ui: &mut egui::Ui, id: egui::Id, color: &mut Option<crate::palette::Rgb>, tip: &str) -> bool {
+    let mut changed = false;
+    let size = egui::vec2(26.0, 16.0);
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    if let Some(c) = *color {
+        ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(c.r, c.g, c.b));
+        ui.painter().rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+    } else {
+        ui.painter().rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+        ui.painter().rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+        let inner = rect.shrink(3.0);
+        ui.painter().line_segment([inner.left_bottom(), inner.right_top()], stroke);
+    }
+    let response = response.on_hover_text(tip);
+    response.context_menu(|ui| {
+        if ui.add_enabled(color.is_some(), egui::Button::new("Clear")).clicked() {
+            *color = None;
+            changed = true;
+            ui.close();
+        }
+    });
+    egui::Popup::from_toggle_button_response(&response).id(id).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        let mut c32 = match *color {
+            Some(c) => egui::Color32::from_rgb(c.r, c.g, c.b),
+            None => egui::Color32::from_rgb(0xff, 0x95, 0x00),
+        };
+        if egui::color_picker::color_picker_color32(ui, &mut c32, egui::color_picker::Alpha::Opaque) {
+            *color = Some(crate::palette::Rgb { r: c32.r(), g: c32.g(), b: c32.b() });
+            changed = true;
+        }
+        if ui.add_enabled(color.is_some(), egui::Button::new("Use Program Color")).clicked() {
+            *color = None;
+            changed = true;
+            ui.close();
+        }
+    });
+    changed
 }
 
 /// A plain popover of label and value lines (Jobs' Inspect).

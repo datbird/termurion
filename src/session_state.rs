@@ -27,7 +27,7 @@ impl State {
 fn spoken(st: &Status) -> Option<State> {
     match st.status.as_deref().map(str::to_lowercase).as_deref() {
         Some("idle" | "done" | "error") => Some(State::Idle),
-        Some("working") => Some(State::Working),
+        Some("working" | "background") => Some(State::Working),
         Some("waiting") => Some(State::Waiting),
         _ => None,
     }

@@ -10,7 +10,7 @@ use crate::mention::Chip;
 use crate::session_state::State;
 use crate::inert_files::shown_name;
 use crate::layout::PaneId;
-use crate::tabstatus::{xterm_color, Status};
+use crate::tabstatus::Status;
 
 /// The window's title (`CX:23`).
 pub const TITLE: &str = "Cockpit";
@@ -136,10 +136,13 @@ pub enum Tint {
 
 /// The status color when it parses, else the indicator when it does, else secondary.
 pub fn status_tint(st: &Status) -> Tint {
-    [st.status_color.as_deref(), st.indicator.as_deref()]
-        .into_iter()
-        .flatten()
-        .find_map(|t| xterm_color(t.trim()))
+    status_tint_with(st, &[])
+}
+
+/// `status_tint` with user priority pattern color overrides applied at draw time (`9c191a02f`).
+pub fn status_tint_with(st: &Status, patterns: &[crate::status_tool::Pattern]) -> Tint {
+    st.display_text_color(patterns)
+        .or_else(|| st.display_dot_color(patterns))
         .map_or(Tint::Secondary, |c| Tint::Rgb(c.r, c.g, c.b))
 }
 

@@ -381,6 +381,8 @@ pub struct Screen {
     pub tab_status: crate::tabstatus::Status,
     /// Expiration and acknowledgment state for `tab_status`.
     pub(crate) tab_status_ctl: crate::tabstatus::Controller,
+    /// Combines OSC 7501 agent status reports with Claude Code hook facts (`3e937a620`).
+    pub agent_overlay: crate::claude_code::AgentOverlay,
     /// When `tab_status` last changed: a tick shared by every screen, so it also orders
     /// changes across panes (Session Status' "older first", its snooze, and the tool's
     /// refresh). 0 until the first change.
@@ -716,6 +718,35 @@ impl Screen {
         changed
     }
 
+    /// Applies an OSC 7501 agent status report merged with any Claude Code hook facts (`3e937a620`).
+    pub fn apply_agent_report(&mut self, state: crate::claude_code::ReportState, is_root: bool, message: Option<String>) -> bool {
+        let changed = self.agent_overlay.apply_report(crate::claude_code::AgentReport { state, is_root, message }, &mut self.tab_status, &mut self.tab_status_ctl);
+        if changed {
+            self.tab_status_ctl.clear_acknowledged();
+            self.tab_status_changed();
+        }
+        changed
+    }
+
+    /// Parks a Claude Code hook update while OSC 7501 is reporting and refreshes the merged status.
+    pub fn apply_claude_hook_update(&mut self, update: crate::tabstatus::Update) -> bool {
+        let changed = self.agent_overlay.hook_did_write(&update, &mut self.tab_status, &mut self.tab_status_ctl);
+        if changed {
+            self.tab_status_changed();
+        }
+        changed
+    }
+
+    /// Dispatches `iterm2.set_status`: merges with active OSC 7501 reports when `agent == Some("claude")`
+    /// and the agent is reporting, else applies directly.
+    pub fn apply_tab_status_for_agent(&mut self, update: crate::tabstatus::Update, agent: Option<&str>) -> bool {
+        if agent == Some("claude") && self.agent_overlay.reporting {
+            self.apply_claude_hook_update(update)
+        } else {
+            self.apply_tab_status_update(update)
+        }
+    }
+
     /// Stores the status's background task count; a change moves `tab_status_gen`.
     pub fn set_tab_background_tasks(&mut self, n: i64) -> bool {
         self.set_tab_background_tasks_at(n, std::time::Instant::now())
@@ -855,6 +886,7 @@ impl Screen {
             dnd: Default::default(),
             tab_status: crate::tabstatus::Status::default(),
             tab_status_ctl: crate::tabstatus::Controller::default(),
+            agent_overlay: crate::claude_code::AgentOverlay::default(),
             tab_status_gen: 0,
             blocks: crate::blocks::Blocks::default(),
             buttons: crate::blocks::Buttons::default(),
@@ -3111,6 +3143,7 @@ impl Screen {
         self.kitty.pending = None;
         let had_status = !self.tab_status.is_empty() || self.tab_status.expires_on.is_some();
         self.tab_status_ctl.program_did_exit(&mut self.tab_status);
+        self.agent_overlay.reset();
         if had_status {
             self.tab_status_changed();
         }

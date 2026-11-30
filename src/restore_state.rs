@@ -279,6 +279,7 @@ pub fn load_tab_status(session: &Value) -> Option<crate::tabstatus::Status> {
         status_color: hex("Status Text Color"),
         detail: text("Detail Text"),
         background_tasks: 0,
+        turn_open: None,
         expires_on: None,
     };
     st.is_active().then_some(st)

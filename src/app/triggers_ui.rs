@@ -130,6 +130,7 @@ impl App {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.own_mut().set_title(Some(title));
                 }
+                self.tools_changed();
                 self.redraw();
             }
             TriggerRequest::TabStatus { status, dot, text } => {

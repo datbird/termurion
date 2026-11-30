@@ -81,12 +81,30 @@ pub struct Update {
     pub expires_on: Option<ExpiresOn>,
     pub fallback: Option<Vec<(String, String)>>,
     pub background_tasks: Option<i64>,
+    pub turn_open: Option<Option<bool>>,
+    pub required_turn_open: Option<bool>,
 }
 
 impl Update {
     /// Clears all visible status fields while leaving background tasks untouched.
     pub fn clear() -> Vec<(String, String)> {
         ["indicator", "status", "status-color", "detail"].into_iter().map(|k| (k.to_string(), String::new())).collect()
+    }
+
+    /// Bookkeeping-only update (count, turn flag, and preconditions) with no visible fields
+    /// (`VT100TabStatusUpdate.bookkeepingOnly`).
+    pub fn bookkeeping_only(&self) -> Self {
+        Self {
+            background_tasks: self.background_tasks,
+            turn_open: self.turn_open,
+            required_turn_open: self.required_turn_open,
+            ..Default::default()
+        }
+    }
+
+    /// True when the update's preconditions hold against `status`.
+    pub fn preconditions_hold(&self, status: &Status) -> bool {
+        self.required_turn_open.is_none_or(|req| status.turn_open == Some(req))
     }
 
     /// True when the update asserts something about the session's status (visible fields or
@@ -140,6 +158,9 @@ pub struct Status {
     /// Claude Code's still-running background tasks, kept for a later idle prompt
     /// (`iTermSessionTabStatus.backgroundTaskCount`): RAM only, never part of what a status shows.
     pub background_tasks: i64,
+    /// Whether the reporting agent's turn is open (`None` = unknown): RAM only, never part of
+    /// what a status shows (`iTermSessionTabStatus.turnOpen`).
+    pub turn_open: Option<bool>,
     /// When this status stops being true on its own (`VT100TabStatusExpirationReason`).
     pub expires_on: Option<ExpiresOn>,
 }
@@ -147,6 +168,22 @@ pub struct Status {
 pub type TabStatus = Status;
 
 impl Status {
+    /// The dot color to draw (`iTermSessionTabStatus.displayIndicatorColor`): the first
+    /// matching pattern's override when an indicator dot exists, else the program's color.
+    /// Never adds a dot when none was sent.
+    pub fn display_dot_color(&self, patterns: &[crate::status_tool::Pattern]) -> Option<Rgb> {
+        let program = self.indicator.as_deref().and_then(xterm_color)?;
+        Some(crate::status_tool::dot_color_override(self.status.as_deref(), patterns).unwrap_or(program))
+    }
+
+    /// The status text color to draw (`iTermSessionTabStatus.displayStatusTextColor`): the
+    /// first matching pattern's override (even without a program text color), else the
+    /// program's text color.
+    pub fn display_text_color(&self, patterns: &[crate::status_tool::Pattern]) -> Option<Rgb> {
+        crate::status_tool::text_color_override(self.status.as_deref(), patterns)
+            .or_else(|| self.status_color.as_deref().and_then(xterm_color))
+    }
+
     /// Stores the background task count (`max(0, n)`); true when it changed.
     pub fn set_background_tasks(&mut self, n: i64) -> bool {
         let n = n.max(0);
@@ -214,8 +251,11 @@ impl Default for Controller {
 }
 
 impl Controller {
-    /// Applies `update` to `status`; returns true when visible fields or background tasks changed.
+    /// Applies `update` to `status`; returns true when visible fields or bookkeeping changed.
     pub fn apply(&mut self, status: &mut Status, update: Update) -> bool {
+        if !update.preconditions_hold(status) {
+            return false;
+        }
         let asserts = update.asserts_status();
         if asserts {
             let previous_was_held = status.expires_on.is_some() && self.head_start_elapsed && self.generation == self.operation_end_generation && status.background_tasks > 0;
@@ -231,6 +271,12 @@ impl Controller {
             }
         }
         let mut changed = status.apply(&update.pairs);
+        if let Some(t) = update.turn_open
+            && status.turn_open != t
+        {
+            status.turn_open = t;
+            changed = true;
+        }
         if let Some(n) = update.background_tasks {
             changed |= status.set_background_tasks(n);
             if !asserts && self.head_start_elapsed && self.generation == self.operation_end_generation {
@@ -349,7 +395,7 @@ impl Controller {
 }
 
 /// iTerm2's default priority patterns, highest first.
-pub const PRIORITIES: [&str; 5] = ["wait", "done", "error", "work", "idle"];
+pub const PRIORITIES: [&str; 6] = ["wait", "done", "error", "work", "background", "idle"];
 
 /// The status a tab shows: the focused pane's if it has one, else the other panes' status
 /// whose text matches the earliest priority pattern (case-insensitive substring). A status
@@ -361,7 +407,7 @@ pub fn aggregate<'a>(focused: Option<&'a Status>, others: &[&'a Status], priorit
     let rank = |s: &Status| match s.status.as_deref() {
         Some(text) => {
             let text = text.to_lowercase();
-            priorities.iter().position(|p| text.contains(&p.to_lowercase())).unwrap_or(priorities.len())
+            priorities.iter().position(|p| !p.is_empty() && text.contains(&p.to_lowercase())).unwrap_or(priorities.len())
         }
         None => priorities.len() + 1,
     };
@@ -477,7 +523,7 @@ mod tests {
         let pats = crate::status_tool::load_patterns(None, None);
         let names: Vec<&str> = pats.iter().map(|p| p.pattern.as_str()).collect();
         assert!(crate::bell_badge::is_waiting(text.as_deref(), &names), "the highest-priority pattern counts on the taskbar");
-        let notify = [crate::status_tool::Pattern { pattern: "waiting".into(), notify: true }];
+        let notify = [crate::status_tool::Pattern::new("waiting", true)];
         assert!(crate::status_tool::should_notify(text.as_deref(), &notify), "a pattern flagged to notify raises one");
         let alerts = include_str!("app/alerts_ui.rs");
         let tick = &alerts[alerts.find("fn tick_status_change").unwrap()..];
@@ -630,6 +676,7 @@ mod tests {
             status_color: Some("#ff9500".into()),
             detail: Some("running tests".into()),
             background_tasks: 3,
+            turn_open: None,
             expires_on: Some(ExpiresOn::ProgressEnd),
         };
         crate::restore_state::save_tab_status(&mut saved, &st);

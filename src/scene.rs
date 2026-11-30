@@ -3292,6 +3292,7 @@ pub fn inline_buttons(frame: &mut Frame, buttons: &[(Rect, ButtonFace, bool)], b
 pub struct TabLook {
     pub title: String,
     pub subtitle: String,
+    pub subtitle_color: Option<Rgb>,
     pub dot: Option<Rgb>,
     pub color: Option<Rgb>,
     /// The one indicator a tab shows (when no status dot does).
@@ -3881,7 +3882,7 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             let sw = text.subtitle_width * scale;
             let x = if text.subtitle_truncate { sl.x } else { sl.x + (sl.w - sw) / 2.0 };
             let y = cell.y + ((cell.h - sub_h) / 2.0).floor() + offset + title_h + SUBTITLE_OFFSET * scale;
-            frame.rows.push(TextRow { x, y, spans: vec![span(sub.clone(), color, false, false, false)].into(), clip, scale: sub_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: vec![span(sub.clone(), tab.subtitle_color.unwrap_or(color), false, false, false)].into(), clip, scale: sub_scale, face: crate::render::DEFAULT_FACE });
         }
     }
     // Minimal: the bar's room before the first tab is drawn as an unselected tab, or as the selected

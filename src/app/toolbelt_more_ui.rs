@@ -815,13 +815,14 @@ impl App {
 
     /// What Session Status shows: its rows with their colors and bells.
     pub(super) fn status_shown(&self) -> Shown {
+        let patterns = self.status_patterns();
         let items: Vec<StatusItem> = self
             .status_rows()
             .into_iter()
             .map(|row| {
                 let st = self.panes.get(&row.pane).map(|p| p.own().tab_status.clone()).unwrap_or_default();
                 let watched = self.status_watches.contains_key(&row.pane);
-                StatusItem { dot: st.indicator.as_deref().and_then(crate::tabstatus::xterm_color), color: st.status_color.as_deref().and_then(crate::tabstatus::xterm_color), watched, row }
+                StatusItem { dot: st.display_dot_color(&patterns), color: st.display_text_color(&patterns), watched, row }
             })
             .collect();
         let rows: Vec<StatusRow> = items.iter().map(|i| i.row.clone()).collect();
@@ -849,15 +850,18 @@ impl App {
         for inst in self.workgroups.values() {
             (&inst.id, &inst.active).hash(h);
             for (_, q) in &inst.peers {
-                if let Some(p) = q.and_then(|q| self.panes.get(&q)) {
+                if let Some(id) = *q
+                    && let Some(p) = self.panes.get(&id)
+                {
                     p.own().tab_status_gen.hash(h);
+                    self.session_label(id).0.hash(h);
                 }
             }
         }
         (self.active, self.focused_id(), &self.belt.snoozed, &self.status_watches, self.status_armed).hash(h);
         (self.globals.int("SwitchTabModifier"), self.globals.int("SwitchPaneModifier")).hash(h);
         for p in self.status_patterns() {
-            (p.pattern, p.notify).hash(h);
+            (p.pattern, p.notify, p.dot, p.text).hash(h);
         }
     }
 
@@ -991,6 +995,7 @@ impl App {
     fn set_status_patterns(&mut self, patterns: &[Pattern]) {
         self.globals.set(status_tool::PATTERNS_KEY, status_tool::patterns_value(patterns));
         self.globals.set(status_tool::ADDED_DONE_AND_ERROR_KEY, toml::Value::Boolean(true));
+        self.globals.set(status_tool::ADDED_BACKGROUND_KEY, toml::Value::Boolean(true));
         self.globals.unset(status_tool::LEGACY_KEY);
         self.save_globals();
         self.tools_changed();
@@ -1023,7 +1028,7 @@ impl App {
                 // An empty pattern adds nothing (`makeNew`); the new one goes at the end.
                 let mut patterns = self.status_patterns();
                 if let Some(t) = text.filter(|t| !t.is_empty()) {
-                    patterns.push(Pattern { pattern: t, notify: false });
+                    patterns.push(Pattern::new(t, false));
                     self.set_status_patterns(&patterns);
                 }
                 if let Some(p) = self.status_popover.as_mut() {

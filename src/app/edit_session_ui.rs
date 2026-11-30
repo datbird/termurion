@@ -33,6 +33,11 @@ impl App {
     /// A first edit in Edit Session on a pane with no copy yet (a followed pane): the pane
     /// divorces now, once, and takes the changed values.
     pub(super) fn session_edit(&mut self, pane: PaneId, values: Vec<(String, Option<toml::Value>)>) {
+        if values.iter().any(|(k, _)| k == crate::profile::NAME)
+            && let Some(p) = self.panes.get_mut(&pane)
+        {
+            p.own_mut().set_title(None);
+        }
         self.set_session_values(pane, &values);
         self.point_edit_session(Some(pane));
         for s in self.aps.values_mut() {

@@ -7,8 +7,9 @@
 
 use serde_json::Value;
 
-/// The status colors (`CS:44-187`).
+/// The status colors (`CS:44-187`, `AgentHookPalette`).
 pub const WORKING: &str = "#ff9500";
+pub const BACKGROUND: &str = "#af5fff";
 pub const WAITING: &str = "#5f87ff";
 pub const IDLE_DOT: &str = "#00d75f";
 pub const IDLE_TEXT: &str = "#888888";
@@ -35,6 +36,9 @@ pub struct Update {
     pub detail: Option<String>,
     pub background_tasks: Option<i64>,
     pub expires_on_progress_end: bool,
+    pub turn_open: Option<Option<bool>>,
+    pub required_turn_open: Option<bool>,
+    pub agent: Option<String>,
 }
 
 impl Update {
@@ -58,6 +62,18 @@ impl Update {
         if let Some(n) = self.background_tasks {
             args.push(format!("background_tasks: {n}"));
         }
+        if let Some(t) = self.turn_open {
+            match t {
+                Some(b) => args.push(format!("turn_open: {b}")),
+                None => args.push("turn_open: -1".to_string()),
+            }
+        }
+        if let Some(req) = self.required_turn_open {
+            args.push(format!("if_turn_open: {req}"));
+        }
+        if let Some(agent) = &self.agent {
+            args.push(format!("agent: {}", q(agent)));
+        }
         if self.expires_on_progress_end {
             args.push("expires_on: \"progress-end\"".to_string());
             args.push(format!("then_status: {}", q("idle")));
@@ -79,6 +95,10 @@ impl Update {
         self.paint("working", WORKING, WORKING, Some(detail));
     }
 
+    fn background(&mut self, detail: String) {
+        self.paint("background", BACKGROUND, BACKGROUND, Some(detail));
+    }
+
     fn idle(&mut self, detail: String) {
         self.paint("idle", IDLE_DOT, IDLE_TEXT, Some(detail));
     }
@@ -94,17 +114,54 @@ fn text<'a>(event: &'a Value, key: &str) -> Option<&'a str> {
     event.get(key).and_then(Value::as_str)
 }
 
-/// The status for a hook event; `None` is a quiet exit (`CS:44-187`). `stored` reads the stored
-/// count and is called only where iTerm2 reads it. Whatever the payload holds, the detail
-/// that comes out is at most `DETAIL_LIMIT` characters.
-pub fn map(event: &Value, stored: &mut dyn FnMut() -> i64) -> Option<Update> {
+/// Maps a hook event using `(background_tasks, turn_open, current_status)` from `read_state`
+/// when needed (`d6b8b0d88`).
+pub fn map_with_state(event: &Value, read_state: &mut dyn FnMut() -> (i64, Option<bool>, Option<String>)) -> Option<Update> {
     let name = text(event, "hook_event_name")?;
     let mut u = Update::default();
     let last_message = |e: &Value| text(e, "last_assistant_message").map_or_else(String::new, |m| condense(m, DETAIL_LIMIT));
+    let subagent_activity = |u: &mut Update, count: Option<i64>, working_detail: String, cur: (i64, Option<bool>, Option<String>)| -> bool {
+        let running = count.unwrap_or(cur.0).max(0);
+        if cur.1 == Some(false) {
+            if running > 0 {
+                if count.is_none() && cur.2.as_deref() == Some("background") {
+                    return false;
+                }
+                u.background(background_detail(running));
+                u.required_turn_open = Some(false);
+                return true;
+            }
+            if cur.2.as_deref() == Some("waiting") {
+                u.background(String::new());
+                u.required_turn_open = Some(false);
+                return true;
+            }
+            return false;
+        }
+        u.working(working_detail);
+        u.expires_on_progress_end = true;
+        if cur.1 == Some(true) {
+            u.required_turn_open = Some(true);
+        }
+        true
+    };
     match name {
-        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
+        "UserPromptSubmit" => {
             u.working(String::new());
             u.expires_on_progress_end = true;
+            u.turn_open = Some(Some(true));
+        }
+        "PreToolUse" | "PostToolUse" => {
+            if text(event, "agent_id").is_some() {
+                let cur = read_state();
+                if !subagent_activity(&mut u, None, String::new(), cur) {
+                    return None;
+                }
+            } else {
+                u.working(String::new());
+                u.expires_on_progress_end = true;
+                u.turn_open = Some(Some(true));
+            }
         }
         "PermissionRequest" => {
             u.paint("waiting", WAITING, WAITING, permission_detail(event));
@@ -113,12 +170,13 @@ pub fn map(event: &Value, stored: &mut dyn FnMut() -> i64) -> Option<Update> {
         "Notification" => {
             let kind = text(event, "notification_type");
             if kind == Some("idle_prompt") {
-                let running = background_count(event, None).unwrap_or_else(|| stored().max(0));
+                let running = background_count(event, None).unwrap_or_else(|| read_state().0.max(0));
                 if running > 0 {
-                    u.working(background_detail(running));
+                    u.background(background_detail(running));
                 } else {
                     u.idle(last_message(event));
                 }
+                u.turn_open = Some(Some(false));
             } else {
                 let detail = if kind == Some("permission_prompt") { None } else { text(event, "message").map(|m| condense(m, DETAIL_LIMIT)) };
                 u.paint("waiting", WAITING, WAITING, detail);
@@ -129,36 +187,49 @@ pub fn map(event: &Value, stored: &mut dyn FnMut() -> i64) -> Option<Update> {
             let counted = background_count(event, None);
             u.background_tasks = counted;
             match counted.unwrap_or(0) {
-                n if n > 0 => u.working(background_detail(n)),
+                n if n > 0 => u.background(background_detail(n)),
                 _ => u.idle(last_message(event)),
             }
+            u.turn_open = Some(Some(false));
         }
         "SubagentStop" => {
             let remaining = background_count(event, text(event, "agent_id"))?;
             u.background_tasks = Some(remaining);
             if remaining > 0 {
-                u.working(background_detail(remaining));
-                u.expires_on_progress_end = true;
+                let cur = read_state();
+                if !subagent_activity(&mut u, Some(remaining), background_detail(remaining), cur) {
+                    return Some(Update { background_tasks: Some(remaining), ..Default::default() });
+                }
             }
         }
         "StopFailure" => {
             let counted = background_count(event, None);
             u.background_tasks = counted;
-            let running = counted.unwrap_or_else(|| stored().max(0));
+            let running = counted.unwrap_or_else(|| read_state().0.max(0));
             if running > 0 {
-                u.working(background_detail(running));
+                u.background(background_detail(running));
             } else {
                 u.idle(String::new());
             }
+            u.turn_open = Some(Some(false));
         }
+        "SessionStart" if text(event, "source") == Some("compact") => return None,
         "SessionStart" | "SessionEnd" => {
             u.idle(String::new());
             u.background_tasks = Some(0);
+            u.turn_open = Some(Some(false));
         }
         _ => return None,
     }
     u.detail = u.detail.map(|d| condense(&d, DETAIL_LIMIT));
     Some(u)
+}
+
+/// The status for a hook event; `None` is a quiet exit (`CS:44-187`). `stored` reads the stored
+/// count and is called only where iTerm2 reads it. Whatever the payload holds, the detail
+/// that comes out is at most `DETAIL_LIMIT` characters.
+pub fn map(event: &Value, stored: &mut dyn FnMut() -> i64) -> Option<Update> {
+    map_with_state(event, &mut || (stored(), None, None))
 }
 
 /// Whitespace runs collapsed to one space, cut to `limit` characters with an ellipsis (`CS:430-440`).
@@ -313,8 +384,13 @@ pub trait Api {
     fn invoke(&mut self, session: &str, invocation: &str) -> Result<Value, String>;
 }
 
-/// One hook run: always 0. A failure prints one line (never a cookie) unless the app dropped the status.
-pub fn run(term_session_id: Option<&str>, stdin: &str, api: &mut dyn Api, err: &mut dyn std::io::Write) -> i32 {
+/// One hook run: always 0. Inside Zellij (`ZELLIJ` set) or without `TERM_SESSION_ID`, nothing
+/// is reported (`569dde456`). A failure prints one line (never a cookie) unless the app dropped
+/// the status.
+pub fn run_with_env(term_session_id: Option<&str>, zellij: Option<&str>, stdin: &str, api: &mut dyn Api, err: &mut dyn std::io::Write) -> i32 {
+    if zellij.is_some() {
+        return 0;
+    }
     let Some(session) = session_id(term_session_id) else { return 0 };
     let Ok(event) = serde_json::from_str::<Value>(stdin) else { return 0 };
     let Some(name) = text(&event, "hook_event_name").map(str::to_string) else { return 0 };
@@ -323,12 +399,18 @@ pub fn run(term_session_id: Option<&str>, stdin: &str, api: &mut dyn Api, err: &
         Ok(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0).max(0),
         _ => 0,
     };
-    let Some(update) = map(&event, &mut stored) else { return 0 };
+    let Some(mut update) = map(&event, &mut stored) else { return 0 };
+    update.agent = Some("claude".to_string());
     if let Err(reason) = api.invoke(&session, &update.invocation())
         && reason != DROPPED {
             let _ = writeln!(err, "cc-status: could not update Termurion for {}: {reason}", crate::inert_files::shown_name(&name));
         }
     0
+}
+
+/// One hook run without `ZELLIJ` set.
+pub fn run(term_session_id: Option<&str>, stdin: &str, api: &mut dyn Api, err: &mut dyn std::io::Write) -> i32 {
+    run_with_env(term_session_id, None, stdin, api, err)
 }
 
 /// Reports a status over a connection made only when something is sent.
@@ -349,7 +431,7 @@ impl Api for Lazy {
     }
 }
 
-/// The hook as a program: stdin (read to its end, at most 16 MiB), `TERM_SESSION_ID`,
+/// The hook as a program: stdin (read to its end, at most 16 MiB), `TERM_SESSION_ID`, `ZELLIJ`,
 /// `ITERM2_COOKIE` and `ITERM2_KEY`, one connection (5 s) made only when `map` gave an update.
 pub fn real_main() -> i32 {
     use std::io::Read;
@@ -357,9 +439,10 @@ pub fn real_main() -> i32 {
     let _ = std::io::stdin().lock().take(16 * 1024 * 1024).read_to_end(&mut raw);
     let stdin = String::from_utf8_lossy(&raw).into_owned();
     let term = std::env::var("TERM_SESSION_ID").ok();
+    let zellij = std::env::var("ZELLIJ").ok();
     let nonempty = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
     let mut api = Lazy { cookie: nonempty("ITERM2_COOKIE"), key: nonempty("ITERM2_KEY"), client: None };
-    run(term.as_deref(), &stdin, &mut api, &mut std::io::stderr())
+    run_with_env(term.as_deref(), zellij.as_deref(), &stdin, &mut api, &mut std::io::stderr())
 }
 
 #[cfg(test)]
@@ -379,17 +462,25 @@ mod tests {
     }
 
     fn upd(status: &str, dot: &str, text: &str, detail: Option<&str>, tasks: Option<i64>) -> Update {
-        Update { status: Some(status.into()), dot_color: Some(dot.into()), text_color: Some(text.into()), detail: detail.map(str::to_string), background_tasks: tasks, expires_on_progress_end: false }
+        Update { status: Some(status.into()), dot_color: Some(dot.into()), text_color: Some(text.into()), detail: detail.map(str::to_string), background_tasks: tasks, expires_on_progress_end: false, turn_open: None, required_turn_open: None, agent: None }
     }
 
     fn turn(status: &str, dot: &str, text: &str, detail: Option<&str>, tasks: Option<i64>) -> Update {
         Update { expires_on_progress_end: true, ..upd(status, dot, text, detail, tasks) }
     }
 
+    fn closed(status: &str, dot: &str, text: &str, detail: Option<&str>, tasks: Option<i64>) -> Update {
+        Update { turn_open: Some(Some(false)), ..upd(status, dot, text, detail, tasks) }
+    }
+
+    fn opened(status: &str, dot: &str, text: &str, detail: Option<&str>, tasks: Option<i64>) -> Update {
+        Update { turn_open: Some(Some(true)), ..turn(status, dot, text, detail, tasks) }
+    }
+
     #[test]
     fn events_follow_iterm2() {
         for name in ["UserPromptSubmit", "PreToolUse", "PostToolUse"] {
-            assert_eq!(mapped(json!({"hook_event_name": name})), (Some(turn("working", WORKING, WORKING, Some(""), None)), 0), "{name}");
+            assert_eq!(mapped(json!({"hook_event_name": name})), (Some(opened("working", WORKING, WORKING, Some(""), None)), 0), "{name}");
         }
         let ask = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "ls"}});
         assert_eq!(mapped(ask).0, Some(turn("waiting", WAITING, WAITING, Some("Allow Bash: ls?"), None)));
@@ -398,18 +489,18 @@ mod tests {
         assert_eq!(mapped(q).0.unwrap().detail.as_deref(), Some("One ? Two ?"));
         // idle_prompt reads the stored count only when the payload has no task list.
         let idle = json!({"hook_event_name": "Notification", "notification_type": "idle_prompt"});
-        assert_eq!(mapped(idle), (Some(upd("working", WORKING, WORKING, Some("2 background tasks running"), None)), 1));
+        assert_eq!(mapped(idle), (Some(closed("background", BACKGROUND, BACKGROUND, Some("2 background tasks running"), None)), 1));
         let done = json!({"hook_event_name": "Notification", "notification_type": "idle_prompt", "background_tasks": [], "last_assistant_message": "Done.\n\nAll good"});
-        assert_eq!(mapped(done), (Some(upd("idle", IDLE_DOT, IDLE_TEXT, Some("Done. All good"), None)), 0));
+        assert_eq!(mapped(done), (Some(closed("idle", IDLE_DOT, IDLE_TEXT, Some("Done. All good"), None)), 0));
         let other = json!({"hook_event_name": "Notification", "notification_type": "other", "message": "Need input"});
         assert_eq!(mapped(other).0, Some(turn("waiting", WAITING, WAITING, Some("Need input"), None)));
         let perm = json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "m"});
         assert_eq!(mapped(perm).0, Some(turn("waiting", WAITING, WAITING, None, None)));
         // Stop.
         let stop = json!({"hook_event_name": "Stop", "background_tasks": [{"status": "running"}, {"status": "completed"}]});
-        assert_eq!(mapped(stop), (Some(upd("working", WORKING, WORKING, Some("1 background task running"), Some(1))), 0));
+        assert_eq!(mapped(stop), (Some(closed("background", BACKGROUND, BACKGROUND, Some("1 background task running"), Some(1))), 0));
         let stop = json!({"hook_event_name": "Stop", "last_assistant_message": "ok"});
-        assert_eq!(mapped(stop), (Some(upd("idle", IDLE_DOT, IDLE_TEXT, Some("ok"), None)), 0), "no field: no count, the stored count is not read");
+        assert_eq!(mapped(stop), (Some(closed("idle", IDLE_DOT, IDLE_TEXT, Some("ok"), None)), 0), "no field: no count, the stored count is not read");
         // SubagentStop.
         assert_eq!(mapped(json!({"hook_event_name": "SubagentStop"})), (None, 0));
         let sub = json!({"hook_event_name": "SubagentStop", "agent_id": "a1", "background_tasks": [{"id": "a1"}, {"id": "b"}]});
@@ -417,11 +508,11 @@ mod tests {
         let sub = json!({"hook_event_name": "SubagentStop", "agent_id": "a1", "background_tasks": [{"id": "a1"}]});
         assert_eq!(mapped(sub).0, Some(Update { background_tasks: Some(0), ..Default::default() }));
         // StopFailure reads the stored count without a list.
-        assert_eq!(mapped(json!({"hook_event_name": "StopFailure"})), (Some(upd("working", WORKING, WORKING, Some("2 background tasks running"), None)), 1));
+        assert_eq!(mapped(json!({"hook_event_name": "StopFailure"})), (Some(closed("background", BACKGROUND, BACKGROUND, Some("2 background tasks running"), None)), 1));
         let fail = json!({"hook_event_name": "StopFailure", "background_tasks": []});
-        assert_eq!(mapped(fail), (Some(upd("idle", IDLE_DOT, IDLE_TEXT, Some(""), Some(0))), 0));
+        assert_eq!(mapped(fail), (Some(closed("idle", IDLE_DOT, IDLE_TEXT, Some(""), Some(0))), 0));
         for name in ["SessionStart", "SessionEnd"] {
-            assert_eq!(mapped(json!({"hook_event_name": name})).0, Some(upd("idle", IDLE_DOT, IDLE_TEXT, Some(""), Some(0))), "{name}");
+            assert_eq!(mapped(json!({"hook_event_name": name})).0, Some(closed("idle", IDLE_DOT, IDLE_TEXT, Some(""), Some(0))), "{name}");
         }
         for bad in [json!({}), json!({"hook_event_name": 4}), json!({"hook_event_name": "Bogus"}), json!([]), json!("")] {
             assert_eq!(mapped(bad), (None, 0));
@@ -524,7 +615,7 @@ mod tests {
         assert_eq!(api.calls.len(), 2);
         assert_eq!(api.calls[0], ("42".to_string(), GET_COUNT.to_string()));
         assert_eq!(api.calls[1].0, "42");
-        assert!(api.calls[1].1.starts_with("iterm2.set_status(status: \"working\""));
+        assert!(api.calls[1].1.starts_with("iterm2.set_status(status: \"background\""));
         // A failing API: one line on stderr, exit 0.
         let mut bad = Fake { fail: Some("no route".into()), ..Default::default() };
         let (code, err) = ran(Some("w0t0p0:42"), r#"{"hook_event_name":"Stop"}"#, &mut bad);
@@ -549,5 +640,114 @@ mod tests {
         assert!(has("x-iterm2-disable-auth-ui", "true"));
         assert!(has("x-iterm2-cookie", "c"));
         assert!(!headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("x-iterm2-key")));
+    }
+
+    #[test]
+    fn a_turn_over_with_work_running_is_background() {
+        assert_eq!(BACKGROUND, "#af5fff");
+        // Stop with background work reports background (purple).
+        let stop = json!({"hook_event_name": "Stop", "background_tasks": [{"status": "running"}]});
+        assert_eq!(mapped(stop), (Some(closed("background", BACKGROUND, BACKGROUND, Some("1 background task running"), Some(1))), 0));
+        // StopFailure with stored background work reports background.
+        assert_eq!(mapped(json!({"hook_event_name": "StopFailure"})), (Some(closed("background", BACKGROUND, BACKGROUND, Some("2 background tasks running"), None)), 1));
+        // Notification idle_prompt with stored background work reports background.
+        let idle = json!({"hook_event_name": "Notification", "notification_type": "idle_prompt"});
+        assert_eq!(mapped(idle), (Some(closed("background", BACKGROUND, BACKGROUND, Some("2 background tasks running"), None)), 1));
+        // SessionStart after compaction does not reset status or turn state.
+        let compact = json!({"hook_event_name": "SessionStart", "source": "compact"});
+        assert_eq!(mapped(compact), (None, 0));
+        // Subagent activity when turn is closed and work remains reports background.
+        let sub = json!({"hook_event_name": "SubagentStop", "agent_id": "a1", "background_tasks": [{"id": "a1"}, {"id": "b"}]});
+        let u = map_with_state(&sub, &mut || (2, Some(false), None)).unwrap();
+        assert_eq!(u.status.as_deref(), Some("background"));
+        assert_eq!(u.dot_color.as_deref(), Some(BACKGROUND));
+        assert_eq!(u.required_turn_open, Some(false));
+        // Workgroups / session_state treat background as working.
+        let st = crate::tabstatus::Status { status: Some("background".into()), ..Default::default() };
+        assert_eq!(crate::session_state::reported_state(&st), crate::session_state::State::Working);
+    }
+
+    #[test]
+    fn agent_status_reports_merge_with_the_hook() {
+        use crate::claude_code::{HookFacts, OverlayResolution, ReportState, resolve_overlay};
+        let closed_with_msg = HookFacts { turn_open: Some(false), background_tasks: 0, last_message: Some("All set.".into()) };
+        assert_eq!(resolve_overlay(ReportState::Done, true, false, &closed_with_msg), OverlayResolution::Detail("All set.".into()));
+        assert_eq!(resolve_overlay(ReportState::Idle, true, false, &closed_with_msg), OverlayResolution::Detail("All set.".into()));
+        assert_eq!(resolve_overlay(ReportState::Done, true, true, &closed_with_msg), OverlayResolution::AsReported);
+        assert_eq!(resolve_overlay(ReportState::Done, false, false, &closed_with_msg), OverlayResolution::AsReported);
+        let closed_with_bg = HookFacts { turn_open: Some(false), background_tasks: 2, last_message: Some("Started.".into()) };
+        assert_eq!(resolve_overlay(ReportState::Working, true, false, &closed_with_bg), OverlayResolution::Background(2));
+        assert_eq!(resolve_overlay(ReportState::Done, true, false, &closed_with_bg), OverlayResolution::Background(2));
+        assert_eq!(resolve_overlay(ReportState::Blocked, true, false, &closed_with_bg), OverlayResolution::AsReported);
+        assert_eq!(resolve_overlay(ReportState::Error, true, false, &closed_with_bg), OverlayResolution::AsReported);
+
+        // End-to-end session merge: OSC 7501 report + hook last message (in either order) show both.
+        let mut sc = crate::screen::Screen::new(20, 4);
+        sc.apply_agent_report(ReportState::Done, true, None);
+        let hook_stop = crate::tabstatus::Update {
+            pairs: vec![("status".into(), "done".into()), ("detail".into(), "All tests pass".into())],
+            turn_open: Some(Some(false)),
+            background_tasks: Some(0),
+            ..Default::default()
+        };
+        sc.apply_claude_hook_update(hook_stop.clone());
+        assert_eq!(sc.tab_status.status.as_deref(), Some("done"));
+        assert_eq!(sc.tab_status.detail.as_deref(), Some("All tests pass"));
+
+        // Reverse order: hook arrives before the OSC 7501 report.
+        let mut sc2 = crate::screen::Screen::new(20, 4);
+        sc2.apply_claude_hook_update(hook_stop);
+        sc2.apply_agent_report(ReportState::Done, true, None);
+        assert_eq!(sc2.tab_status.status.as_deref(), Some("done"));
+        assert_eq!(sc2.tab_status.detail.as_deref(), Some("All tests pass"));
+
+        // With background tasks running after turn ends, merged status is background whether
+        // the hook arrives after Working or after Done.
+        sc2.apply_claude_hook_update(crate::tabstatus::Update {
+            pairs: vec![("status".into(), "background".into()), ("detail".into(), "2 background tasks running".into())],
+            turn_open: Some(Some(false)),
+            background_tasks: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(sc2.tab_status.status.as_deref(), Some("background"));
+        assert_eq!(sc2.tab_status.detail.as_deref(), Some("2 background tasks running"));
+
+        let mut sc3 = crate::screen::Screen::new(20, 4);
+        sc3.apply_agent_report(ReportState::Working, true, None);
+        sc3.apply_claude_hook_update(crate::tabstatus::Update {
+            pairs: vec![("status".into(), "background".into()), ("detail".into(), "2 background tasks running".into())],
+            turn_open: Some(Some(false)),
+            background_tasks: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(sc3.tab_status.status.as_deref(), Some("background"));
+        assert_eq!(sc3.tab_status.detail.as_deref(), Some("2 background tasks running"));
+        // Repeating Working while background agents run keeps background.
+        sc3.apply_agent_report(ReportState::Working, true, None);
+        assert_eq!(sc3.tab_status.status.as_deref(), Some("background"));
+
+        // Going from Done back to Working opens a new turn even if no UserPromptSubmit arrived.
+        sc.apply_agent_report(ReportState::Working, true, None);
+        assert_eq!(sc.tab_status.status.as_deref(), Some("working"));
+        assert_eq!(sc.tab_status.turn_open, None);
+    }
+
+    #[test]
+    fn inside_zellij_reports_no_status() {
+        let mut api = Fake::default();
+        let mut err = Vec::new();
+        let code = run_with_env(Some("w0t0p0:42"), Some("0"), r#"{"hook_event_name":"UserPromptSubmit"}"#, &mut api, &mut err);
+        assert_eq!((code, err.is_empty()), (0, true));
+        assert!(api.calls.is_empty(), "inside Zellij: no status sent");
+
+        // Even an empty ZELLIJ value means inside Zellij.
+        let code2 = run_with_env(Some("w0t0p0:42"), Some(""), r#"{"hook_event_name":"Stop"}"#, &mut api, &mut err);
+        assert_eq!(code2, 0);
+        assert!(api.calls.is_empty());
+
+        // Without ZELLIJ, status is sent normally.
+        let code3 = run_with_env(Some("w0t0p0:42"), None, r#"{"hook_event_name":"Stop"}"#, &mut api, &mut err);
+        assert_eq!(code3, 0);
+        assert_eq!(api.calls.len(), 1);
     }
 }
