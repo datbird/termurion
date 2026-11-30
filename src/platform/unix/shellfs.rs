@@ -149,10 +149,7 @@ fn move_across_fs(local: &crate::localfs::LocalPath, dest: &crate::localfs::Loca
         return Ok(());
     }
     if st.is_dir {
-        if let Err(e) = crate::localfs::copy_dir_no_follow(local, dest, &|t, l| std::os::unix::fs::symlink(t, l)) {
-            let _ = crate::localfs::remove_dir_all(dest);
-            return Err(e);
-        }
+        crate::localfs::copy_dir_no_follow(local, dest, &|t, l| std::os::unix::fs::symlink(t, l))?;
         if let Err(e) = crate::localfs::remove_dir_all(local) {
             let _ = crate::localfs::remove_dir_all(dest);
             return Err(e);
@@ -443,5 +440,20 @@ mod recycle_tests {
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         assert!(fail_f.exists());
         assert!(!trash.join("info/fail.txt.trashinfo").exists());
+
+        // EXDEV directory collision preserves the pre-existing Trash directory entry.
+        let existing_dir = trash.join("files/dir_race");
+        std::fs::create_dir_all(&existing_dir).unwrap();
+        std::fs::write(existing_dir.join("keep.txt"), b"preserve").unwrap();
+        let src_dir = td.path().join("dir_race");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::write(src_dir.join("new.txt"), b"incoming").unwrap();
+        let l_src_dir = crate::localfs::LocalPath::judge(&src_dir).unwrap();
+        let l_existing = crate::localfs::LocalPath::judge(&existing_dir).unwrap();
+        let st_dir = crate::localfs::lstat(&l_src_dir).unwrap();
+        let race_err = move_across_fs(&l_src_dir, &l_existing, &st_dir).unwrap_err();
+        assert_eq!(race_err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(existing_dir.join("keep.txt")).unwrap(), b"preserve");
+        assert!(src_dir.join("new.txt").exists());
     }
 }

@@ -222,6 +222,7 @@ fn has_active_linux_prefix(sample: &[u8]) -> bool {
         || head.starts_with(b"<svg")
         || head.starts_with(b"<script")
         || head.starts_with(b"<?xml")
+        || head.starts_with(b"[desktop entry]")
 }
 
 fn is_text_sample(f: &mut File) -> io::Result<bool> {
@@ -274,7 +275,11 @@ pub(crate) fn prepare_edit(p: &LocalPath) -> Result<PathBuf, String> {
             return Err(format!("{} is in a shared or foreign folder and cannot be edited.", cur.path().display()));
         }
     }
-    let mut f = crate::localfs::open(&cur).map_err(|e| format!("{}: {e}", cur.path().display()))?;
+    let unfollowed = crate::localfs::Unfollowed::from(cur.clone());
+    let mut f = crate::localfs::open_unfollowed(&unfollowed, |o| {
+        o.read(true);
+    })
+    .map_err(|e| format!("{}: {e}", cur.path().display()))?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `f` is an open file descriptor and `st` is writable.
     if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } < 0 {
@@ -430,10 +435,15 @@ mod tests {
         // Unknown verb is rejected.
         assert!(shell_verb("print", &LocalPath::judge(&txt).unwrap(), None, false).is_err());
 
-        // Plain text and binary checks apply everywhere.
+        // Plain text, binary, and FIFO checks apply everywhere.
         let p_txt = prepare_edit(&LocalPath::judge(&txt).unwrap()).unwrap();
         assert_eq!(p_txt, std::fs::canonicalize(&txt).unwrap());
         assert!(prepare_edit(&LocalPath::judge(&bin).unwrap()).is_err());
+
+        let fifo = dir.join("pipe.txt");
+        let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o644) }, 0);
+        assert!(prepare_edit(&LocalPath::judge(&fifo).unwrap()).is_err());
 
         if cfg!(not(target_os = "macos")) {
             // Linux blocks executable files, high_risk/runnable types, shebangs, and active HTML/SVG.
@@ -452,6 +462,7 @@ mod tests {
                 ("pic.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>\n"),
                 ("shebang_no_ext", "#!/usr/bin/env python3\nprint(1)\n"),
                 ("disguised_html", "  <!DOCTYPE html><html></html>"),
+                ("desktop_no_ext", "[Desktop Entry]\nType=Application\nExec=sh\n"),
             ] {
                 let f = dir.join(name);
                 std::fs::write(&f, body).unwrap();

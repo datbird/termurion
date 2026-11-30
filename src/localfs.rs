@@ -358,13 +358,13 @@ pub fn copy(from: &LocalPath, to: &LocalPath) -> io::Result<u64> {
 }
 
 /// Copies a judged directory tree to a new judged destination without following symlinks,
-/// failing if `dst` already exists or if any entry is a special file.
+/// failing if `dst` already exists or if any entry is a special file. Only cleans up `dst` if
+/// populating it fails after `dst` itself was created.
 pub fn copy_dir_no_follow(src: &LocalPath, dst: &LocalPath, make_link: &dyn Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
-    fn inner(src: &Path, dst: &Path, make_link: &dyn Fn(&Path, &Path) -> io::Result<()>, depth: u32) -> io::Result<()> {
+    fn copy_children(src: &Path, dst: &Path, make_link: &dyn Fn(&Path, &Path) -> io::Result<()>, depth: u32) -> io::Result<()> {
         if depth > 128 {
             return Err(io::Error::other("directory tree is too deep"));
         }
-        std::fs::create_dir(dst)?;
         for entry in std::fs::read_dir(src)? {
             let entry = entry?;
             let ft = entry.file_type()?;
@@ -374,7 +374,8 @@ pub fn copy_dir_no_follow(src: &LocalPath, dst: &LocalPath, make_link: &dyn Fn(&
                 let target = std::fs::read_link(&from)?;
                 make_link(&target, &to)?;
             } else if ft.is_dir() {
-                inner(&from, &to, make_link, depth + 1)?;
+                std::fs::create_dir(&to)?;
+                copy_children(&from, &to, make_link, depth + 1)?;
             } else if ft.is_file() {
                 let mut r = File::open(&from)?;
                 let mut w = OpenOptions::new().write(true).create_new(true).open(&to)?;
@@ -385,7 +386,12 @@ pub fn copy_dir_no_follow(src: &LocalPath, dst: &LocalPath, make_link: &dyn Fn(&
         }
         Ok(())
     }
-    inner(&src.0, &dst.0, make_link, 0)
+    std::fs::create_dir(&dst.0)?;
+    if let Err(e) = copy_children(&src.0, &dst.0, make_link, 0) {
+        let _ = std::fs::remove_dir_all(&dst.0);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// A judged file or folder into an archive. Links are stored as links, never followed
