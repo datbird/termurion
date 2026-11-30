@@ -6871,4 +6871,93 @@ mod tests {
         s.feed(b"abcdefghij\x1b[1;4H\x1b[2147483639X");
         assert_eq!(raw_row(&s, 0), "abc       ");
     }
+
+    #[test]
+    fn deccra_wide_char_splits_and_default_rect_params() {
+        use alacritty_terminal::term::cell::Flags;
+
+        // Omitted / 0 bottom and right parameters default to screen edges.
+        let mut s = filled_test_screen();
+        s.feed(b"\x1b[65;14;18;;$x");
+        assert_eq!(&raw_row(&s, 13)[17..], "AAA");
+        assert_eq!(&raw_row(&s, 14)[17..], "AAA");
+        assert_eq!(&raw_row(&s, 12)[17..], "pqr");
+        s.feed(b"\x1b[14;18;;$z");
+        assert_eq!(&raw_row(&s, 13)[17..], "   ");
+        assert_eq!(&raw_row(&s, 14)[17..], "   ");
+        s.feed(b"\x1b[1;1;;;1;2;3;1$v");
+        assert_eq!(&raw_row(&s, 1)[2..], "abcdefghijklmnopqr");
+        s.feed(b"\x1b[;;;$z");
+        for row in 0..15 {
+            assert_eq!(raw_row(&s, row), "                    ");
+        }
+
+        // DECCRA cutting the left or right half of a wide character blanks the cut half.
+        let mut w = Screen::new(6, 3);
+        w.feed("a\u{4e00}b".as_bytes());
+        // Row 0: [a, \u4e00(WIDE_CHAR), ' '(WIDE_CHAR_SPACER), b, ' ', ' '].
+        // Copy cols 3..4 (1-based: starts on WIDE_CHAR_SPACER at col 2) to row 2 col 1.
+        w.feed(b"\x1b[1;3;1;4;1;2;1;1$v");
+        let dst0 = &w.term().grid()[Line(1)][Column(0)];
+        assert_eq!(dst0.c, ' ');
+        assert!(!dst0.flags.intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER));
+        assert_eq!(w.term().grid()[Line(1)][Column(1)].c, 'b');
+
+        // Copy cols 1..2 (1-based: ends on WIDE_CHAR at col 1) to row 3 col 1.
+        w.feed(b"\x1b[1;1;1;2;1;3;1;1$v");
+        assert_eq!(w.term().grid()[Line(2)][Column(0)].c, 'a');
+        let dst1 = &w.term().grid()[Line(2)][Column(1)];
+        assert_eq!(dst1.c, ' ');
+        assert!(!dst1.flags.intersects(Flags::WIDE_CHAR | Flags::WIDE_CHAR_SPACER));
+
+        // Erasing only the right half of a wide char clears WIDE_CHAR on the left half; erasing
+        // only the left half clears WIDE_CHAR_SPACER on the right half.
+        let mut e = Screen::new(6, 2);
+        e.feed("a\u{4e00}b".as_bytes());
+        e.feed(b"\x1b[1;3;1;3$z");
+        assert_eq!(e.term().grid()[Line(0)][Column(1)].c, ' ');
+        assert!(!e.term().grid()[Line(0)][Column(1)].flags.contains(Flags::WIDE_CHAR));
+        let mut e2 = Screen::new(6, 2);
+        e2.feed("a\u{4e00}b".as_bytes());
+        e2.feed(b"\x1b[1;2;1;2$z");
+        assert!(!e2.term().grid()[Line(0)][Column(2)].flags.contains(Flags::WIDE_CHAR_SPACER));
+    }
+
+    #[test]
+    fn decera_clears_leading_wide_char_spacer_at_col_2() {
+        use alacritty_terminal::term::cell::Flags;
+
+        // Wrap a wide character onto row 1 Column(0)..Column(1), placing LEADING_WIDE_CHAR_SPACER
+        // at row 0 last_column().
+        let make_wrapped = || {
+            let mut s = Screen::new(5, 3);
+            s.feed("abcd\u{4e00}z".as_bytes());
+            assert!(s.term().grid()[Line(0)][Column(4)].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+            assert!(s.term().grid()[Line(1)][Column(0)].flags.contains(Flags::WIDE_CHAR));
+            assert!(s.term().grid()[Line(1)][Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER));
+            s
+        };
+
+        // Split at left == 1 (1-based column 2) via DECERA, DECFRA, and DECCRA.
+        let mut s = make_wrapped();
+        s.feed(b"\x1b[2;2;2;2$z");
+        assert!(!s.term().grid()[Line(0)][Column(4)].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+        assert!(!s.term().grid()[Line(1)][Column(0)].flags.contains(Flags::WIDE_CHAR));
+
+        let mut s = make_wrapped();
+        s.feed(b"\x1b[88;2;2;2;2$x");
+        assert!(!s.term().grid()[Line(0)][Column(4)].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+        assert_eq!(s.term().grid()[Line(1)][Column(1)].c, 'X');
+
+        let mut s = make_wrapped();
+        s.feed(b"\x1b[1;1;1;1;1;2;2;1$v");
+        assert!(!s.term().grid()[Line(0)][Column(4)].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+        assert_eq!(s.term().grid()[Line(1)][Column(1)].c, 'a');
+
+        // Split at left == 0 (1-based column 1) also clears LEADING_WIDE_CHAR_SPACER.
+        let mut s = make_wrapped();
+        s.feed(b"\x1b[2;1;2;1$z");
+        assert!(!s.term().grid()[Line(0)][Column(4)].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+        assert!(!s.term().grid()[Line(1)][Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER));
+    }
 }

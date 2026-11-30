@@ -1423,12 +1423,13 @@ impl<T> Term<T> {
 
     /// Clear wide-character halves split across `[left..=right]` on `line`.
     fn clear_split_wide_edges(&mut self, line: Line, left: usize, right: usize) {
-        if self.grid[line][Column(left)].flags.contains(Flags::WIDE_CHAR_SPACER) && left > 0 {
-            self.grid[line][Column(left - 1)].clear_wide();
-        }
-        if left == 0 && self.grid[line][Column(0)].flags.contains(Flags::WIDE_CHAR) && line > self.topmost_line() {
+        // Check Column(0) before `clear_wide()` below removes its WIDE_CHAR flag when `left == 1`.
+        if left <= 1 && self.grid[line][Column(0)].flags.contains(Flags::WIDE_CHAR) && line > self.topmost_line() {
             let last = self.last_column();
             self.grid[line - 1i32][last].flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+        }
+        if self.grid[line][Column(left)].flags.contains(Flags::WIDE_CHAR_SPACER) && left > 0 {
+            self.grid[line][Column(left - 1)].clear_wide();
         }
         if self.grid[line][Column(right)].flags.contains(Flags::WIDE_CHAR) && right + 1 < self.columns() {
             self.grid[line][Column(right + 1)].flags.remove(Flags::WIDE_CHAR_SPACER);
