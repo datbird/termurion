@@ -402,8 +402,15 @@ impl App {
         let icon = scene::tab_icon(dot.is_some(), dead, bell, new_output, idle);
         let index = self.tabs.iter().position(|x| x.id == t.id);
         let foreground = index == Some(self.active);
-        let processing = activity_ui::tab_processing(self.any_processing(&panes), foreground, self.globals.bool("HideActivityIndicator"));
-        scene::TabLook { title, subtitle, dot, color, icon, processing, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.collapsed), icon_image: self.tab_icon_for(t.focused), progress: self.tab_progress_look(t) }
+        let hide = self.globals.bool("HideActivityIndicator");
+        let state = |id: &PaneId| self.panes.get(id).map_or(crate::progress::Progress::Stopped, |p| p.screen().progress);
+        let others: Vec<PaneId> = panes.iter().copied().filter(|id| *id != t.focused).collect();
+        let pstate = crate::progress::tab_progress(state(&t.focused), &others.iter().map(state).collect::<Vec<_>>());
+        let penabled = self.profile_of(t.focused).is_none_or(|p| p.bool("Enable Progress Bars"));
+        let ind = crate::progress::tab_indicator(hide, foreground, self.any_processing(&panes), penabled, pstate);
+        let processing = ind == crate::progress::TabIndicator::Spinner;
+        let paused_indicator = ind == crate::progress::TabIndicator::Pause;
+        scene::TabLook { title, subtitle, dot, color, icon, processing, paused_indicator, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.collapsed), icon_image: self.tab_icon_for(t.focused), progress: self.tab_progress_look(t) }
     }
 
     /// Colors every pane of the tab (None: no color), as iTerm2's Tab Color does for each

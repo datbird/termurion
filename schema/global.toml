@@ -5728,6 +5728,15 @@ type = "float"
 default = 0.1
 help = "Minimum time between beeping or flashing screen on bell, in seconds.\nIf the time interval between bells is less than this amount of time, it will be ignored."
 
+[[setting]]
+key = "ProgressReportTimeout"
+tab = "Advanced"
+section = "Terminal"
+label = "Hide a progress bar reported with OSC 9;4 after this many seconds without an update."
+type = "float"
+default = 15.0
+help = "Hide a progress bar reported with OSC 9;4 after this many seconds without an update.\nA program that exits without clearing its progress bar would otherwise leave it showing. Set to 0 to keep it until the program clears it."
+
 # Taskbar button and mark sounds (13w)
 
 [[setting]]

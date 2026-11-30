@@ -3298,6 +3298,8 @@ pub struct TabLook {
     pub icon: Option<TabIcon>,
     /// The activity spinner shows (`activity_ui::tab_processing`).
     pub processing: bool,
+    /// Paused indeterminate indicator (`PSMPausedIndicator`) shows instead of the spinner.
+    pub paused_indicator: bool,
     /// The tab's number, from 1.
     pub number: usize,
     /// The close button is held down (`closeButtonPressed`).
@@ -3350,6 +3352,9 @@ pub fn progress_bar(frame: &mut Frame, rect: Rect, look: &ProgressLook, bg: Opti
             for center in anim.indeterminate_offsets(rect.w, dark, now) {
                 gradient_bar(frame, Rect { x: rect.x + center - rect.w / 2.0, ..rect }, &colors, clip);
             }
+        }
+        Progress::PausedIndeterminate => {
+            gradient_bar(frame, rect, &progress::paused_colors(dark), clip);
         }
         Progress::Success(_) | Progress::ErrorAt(_) | Progress::Warning(_) => {
             let w = (anim.width(now) * rect.w).clamp(0.0, rect.w);
@@ -3833,8 +3838,12 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             let letter_w = bar.texts.get(k).map_or(0.0, |t| t.letter_width);
             tab_graphic(frame, image, g, 1.0 - close, back, clip, scale, font_scale, line, letter_w);
         }
-        if let Some(ind) = c.indicator.filter(|_| tab.processing) {
-            spinner(frame, at(ind), turn, color, scale);
+        if let Some(ind) = c.indicator.filter(|_| tab.processing || tab.paused_indicator) {
+            if tab.paused_indicator {
+                paused_indicator(frame, at(ind), pal.dark_controls, scale);
+            } else {
+                spinner(frame, at(ind), turn, color, scale);
+            }
         }
         let Some(text) = bar.texts.get(k) else { continue };
         // `YS:1000`: a pinned tab with an icon shows no title.
@@ -4385,6 +4394,28 @@ pub fn spinner(frame: &mut Frame, rect: Rect, turn: f32, color: Rgb, scale: f32)
         let rect = Rect { x: cx + radius * a.cos() - d / 2.0, y: cy + radius * a.sin() - d / 2.0, w: d, h: d };
         frame.quads.push(Quad { rect, color: rgba(color, 0.25 + 0.75 * k as f32 / (DOTS - 1) as f32) });
     }
+}
+
+/// Paused indeterminate indicator (`PSMPausedIndicator`, `49936d3a5`): faint track ring with
+/// two centered vertical pause bars in warning amber, standing still.
+pub fn paused_indicator(frame: &mut Frame, rect: Rect, dark: bool, scale: f32) {
+    let color = if dark { rgb(255, 153, 26) } else { rgb(255, 128, 0) };
+    const TRACK_DOTS: usize = 12;
+    let d = (1.5 * scale).round().max(1.0);
+    let radius = rect.w.min(rect.h) / 2.0 - d;
+    let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+    for k in 0..TRACK_DOTS {
+        let a = (k as f32 / TRACK_DOTS as f32) * std::f32::consts::TAU;
+        let dot = Rect { x: cx + radius * a.cos() - d / 2.0, y: cy + radius * a.sin() - d / 2.0, w: d, h: d };
+        frame.quads.push(Quad { rect: dot, color: rgba(color, 0.20) });
+    }
+    let bar_w = (rect.w * 0.14).round().max((1.5 * scale).round()).max(1.0);
+    let bar_h = (rect.h * 0.42).round().max(1.0);
+    let gap = (rect.w * 0.12).round().max((1.5 * scale).round()).max(1.0);
+    let left = (cx - (2.0 * bar_w + gap) / 2.0).round();
+    let top = (cy - bar_h / 2.0).round();
+    frame.quads.push(Quad { rect: Rect { x: left, y: top, w: bar_w, h: bar_h }, color: rgba(color, 1.0) });
+    frame.quads.push(Quad { rect: Rect { x: left + bar_w + gap, y: top, w: bar_w, h: bar_h }, color: rgba(color, 1.0) });
 }
 
 /// The split pane dividers, in the theme's `color` (`App::divider_color`).
@@ -10839,6 +10870,46 @@ mod drawn_overlay_tests {
         let mut c = Frame::default();
         progress_bar(&mut c, rect, &look(Progress::Success(100)), None, Rect { x: 30.0, y: 0.0, w: 20.0, h: 2.0 }, t0);
         assert!(c.overlay.iter().all(|q| q.rect.x >= 30.0 && q.rect.x + q.rect.w <= 50.0));
+        // PausedIndeterminate: a still yellow/amber band fading to 0 at both ends, identical over time.
+        let p_ind = look(Progress::PausedIndeterminate);
+        let (mut p1, mut p2) = (Frame::default(), Frame::default());
+        progress_bar(&mut p1, rect, &p_ind, None, rect, t0);
+        progress_bar(&mut p2, rect, &p_ind, None, rect, t0 + Duration::from_secs(5));
+        assert!(!p1.overlay.is_empty());
+        assert_eq!(p1.overlay, p2.overlay, "paused indeterminate bar stands still");
+        assert!(p1.overlay[0].color[3] < p1.overlay[p1.overlay.len() / 2].color[3]);
+        assert!(p1.overlay[p1.overlay.len() / 2].color[0] > p1.overlay[p1.overlay.len() / 2].color[2]);
+    }
+
+    #[test]
+    fn paused_indeterminate_draws_pause_glyph_in_tab() {
+        use crate::tab_layout::{self, TabInput};
+        use crate::tab_theme::{Inputs, MinimalKnobs, TabStyle, palette};
+        let pal = palette(
+            TabStyle::Light,
+            &Inputs { system_dark: false, system_high_contrast: false, focused: true, light_darkness: 0.07, dark_darkness: 0.5, high_visibility: true, session_bg: rgb(0, 0, 0), dimming: 0.0, minimal: MinimalKnobs::default(), colored_outline: 0.5, colored_text_prominence: 0.5, tabs: 2 },
+        );
+        let plain_looks = vec![TabLook { title: "one".into(), number: 1, ..TabLook::default() }, TabLook { title: "two".into(), number: 2, ..TabLook::default() }];
+        let paused_looks = vec![TabLook { title: "one".into(), number: 1, ..TabLook::default() }, TabLook { title: "two".into(), number: 2, paused_indicator: true, ..TabLook::default() }];
+        let inputs: Vec<TabInput> = paused_looks
+            .iter()
+            .map(|l| TabInput { title: l.title.clone(), subtitle: String::new(), icon: false, processing: l.processing || l.paused_indicator, number: l.number, pinned: false, group: None, hidden: false, graphic: false, letter: String::new() })
+            .collect();
+        let s = tab_layout::Settings::from_globals(&crate::globals::Globals::empty(std::path::Path::new("unused.toml")));
+        let six = |t: &str, _pt: f32, _bold: bool| t.chars().count() as f32 * 6.0;
+        let bar = tab_layout::build(&inputs, 0, 400.0, 0.0, None, &s, &six);
+        let area = Rect { x: 0.0, y: 10.0, w: 400.0, h: 24.0 };
+        let (mut plain, mut paused) = (Frame::default(), Frame::default());
+        tab_bar(&mut plain, &plain_looks, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &pal);
+        tab_bar(&mut paused, &paused_looks, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &pal);
+        let ind = bar.cells[1].1.indicator.unwrap();
+        let ind_px = Rect { x: area.x + ind.x, y: area.y + ind.y, w: ind.w, h: ind.h };
+        let inside = |q: &&Quad| q.rect.x >= ind_px.x && q.rect.x + q.rect.w <= ind_px.x + ind_px.w && q.rect.y >= ind_px.y && q.rect.y + q.rect.h <= ind_px.y + ind_px.h;
+        assert_eq!(paused.quads.len() - plain.quads.len(), 14, "12 faint track dots + 2 solid pause bars");
+        let extra: Vec<&Quad> = paused.quads.iter().filter(inside).collect();
+        assert_eq!(plain.quads.iter().filter(inside).count(), 0);
+        assert_eq!(extra.len(), 14, "12 faint track dots + 2 solid pause bars");
+        assert_eq!(extra.iter().filter(|q| q.color[3] == 1.0).count(), 2, "two solid pause bars");
     }
 
     /// 13p: a tab's cell draws its bar 2 points high at its top (`PSMTabBarProgressBarHeight`),

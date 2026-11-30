@@ -972,7 +972,7 @@ fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &S
         hovered,
         counter: x.counters[i].as_ref().map(|c| counter_width(c.1)),
         icon: t.icon,
-        indicator: t.processing,
+        indicator: !s.hide_activity && t.processing,
         title_width: x.widths[i],
         min_label: s.min_label,
         pinned: t.pinned,
@@ -1156,7 +1156,7 @@ pub fn build(
     let n = tabs.len();
     let x = texts(tabs, s, measure, true);
     let desired: Vec<f32> = (0..n)
-        .map(|i| desired_width(x.widths[i], tabs[i].icon, x.counters[i].as_ref().map(|c| counter_width(c.1)), tabs[i].processing))
+        .map(|i| desired_width(x.widths[i], tabs[i].icon, x.counters[i].as_ref().map(|c| counter_width(c.1)), !s.hide_activity && tabs[i].processing))
         .collect();
     let slots = slots(tabs, measure);
     let laid = if slots.len() > n {
@@ -2147,5 +2147,15 @@ mod tests {
         // A bar that fits: the "+" follows the last tab and nothing is cut.
         let three = [input("a", 1), input("b", 2), input("c", 3)];
         assert_eq!(tab_area_width(&build(&three, 0, 600.0, 0.0, None, &s, &six_per_char), 600.0), 600.0);
+    }
+
+    #[test]
+    fn hide_activity_hides_tab_indicator() {
+        let tabs = [TabInput { processing: true, ..input("a", 1) }, input("b", 2)];
+        let shown = defaults();
+        let hidden = Settings { hide_activity: true, ..defaults() };
+        assert!(build(&tabs, 0, 600.0, 0.0, None, &shown, &six_per_char).cells[0].1.indicator.is_some());
+        assert!(build(&tabs, 0, 600.0, 0.0, None, &hidden, &six_per_char).cells[0].1.indicator.is_none());
+        assert!(build_vertical(&tabs, 150.0, 200.0, 0.0, None, &hidden, &six_per_char).cells[0].1.indicator.is_none());
     }
 }

@@ -5246,6 +5246,7 @@ mod tests {
             ("TraditionalVisualBell", Kind::Bool, Value::Boolean(false), "Visual bell flashes the whole screen, not just a bell icon."),
             ("IndicatorFlashInitialAlpha", Kind::Float, Value::Float(0.5), "Initial alpha value when flashing the visual bell or search wraparound indicator"),
             ("BellRateLimit", Kind::Float, Value::Float(0.1), "Minimum time between beeping or flashing screen on bell, in seconds.\nIf the time interval between bells is less than this amount of time, it will be ignored."),
+            ("ProgressReportTimeout", Kind::Float, Value::Float(15.0), "Hide a progress bar reported with OSC 9;4 after this many seconds without an update.\nA program that exits without clearing its progress bar would otherwise leave it showing. Set to 0 to keep it until the program clears it."),
         ];
         for (key, kind, default, help) in rows {
             let row = schema::find_global(key).unwrap_or_else(|| panic!("{key} missing"));

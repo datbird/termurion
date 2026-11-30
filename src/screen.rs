@@ -351,6 +351,8 @@ pub struct Screen {
     pub bell_count: u64,
     /// What OSC 9;4 last reported (`VT100ScreenProgress`).
     pub progress: crate::progress::Progress,
+    /// Monotonic counter incremented on every OSC 9;4 report, reset, or restore (`progressGeneration`).
+    pub progress_gen: u64,
     /// `Term::resets` as last looked at.
     resets_seen: u64,
     /// `Term::kitty_whole_replaces` as last looked at.
@@ -796,6 +798,7 @@ impl Screen {
             app_vars: std::collections::HashMap::new(),
             bell_count: 0,
             progress: crate::progress::Progress::Stopped,
+            progress_gen: 0,
             resets_seen: 0,
             kitty_replaces_seen: 0,
             stuck_keys: crate::stuck_keys::ShellOwnsMode::default(),

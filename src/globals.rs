@@ -77,6 +77,7 @@ const BOUNDS: &[(&str, Bound)] = &[
     ("NoSyncCodeReviewLastSelectedPromptUUID", Bound::Text { max: 36, ok: |c| c.is_ascii_hexdigit() || c == '-' }),
     // B6: never below the beep floor (`bell::BELL_FLOOR`), and a flash alpha is an alpha.
     ("BellRateLimit", Bound::Number { min: 0.05, max: 60.0 }),
+    ("ProgressReportTimeout", Bound::Number { min: 0.0, max: 86400.0 }),
     ("IndicatorFlashInitialAlpha", Bound::Number { min: 0.0, max: 1.0 }),
     ("FakeFullyQualifiedDomainName", Bound::Text { max: 255, ok: |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') }),
     // B2/B4: a sound name is short text with no control character (`bell_badge::resolve` judges it again).

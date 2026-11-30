@@ -176,6 +176,7 @@ impl App {
             && let Some(t) = v.as_table_mut()
         {
             crate::restore_state::save_bidi_state(t, s.bidi_explicit, s.bidi_dir());
+            crate::restore_state::save_progress(t, s.progress);
         }
         drop(s);
         if let (Some((key, text)), Some(t)) = (saved, v.as_table_mut()) {
@@ -781,6 +782,13 @@ impl App {
                         if !archive {
                             let (explicit, dir) = crate::restore_state::load_bidi_state(&session);
                             p.screen().set_bidi_state(explicit, dir);
+                            let restored_progress = crate::restore_state::load_progress(&session);
+                            if restored_progress.visible() {
+                                p.own_mut().restore_progress(restored_progress);
+                                let generation = p.own().progress_gen;
+                                p.progress_gen_seen = generation;
+                                p.progress_timeout.report(Instant::now(), self.progress_timeout_secs);
+                            }
                         }
                         if archive {
                             // The saved text, then the banner, whatever the text holds (`MS:6580-6581`).

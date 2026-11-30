@@ -1733,6 +1733,8 @@ pub struct App {
     /// When the next OSC 9;4 bar frame is due (`tick_progress`); panes are shared by every
     /// window, so app-wide and not in `swap_live`.
     progress_frame: Option<Instant>,
+    /// Current `ProgressReportTimeout` in seconds (`globals_changed` updates active timers).
+    progress_timeout_secs: f64,
     /// Prevent Sleep (13p): the one request, what the last look saw, and the Session tab's line.
     sleep: crate::sleep_guard::Guard,
     sleep_tracker: crate::sleep_guard::Tracker,
@@ -2721,6 +2723,7 @@ pub fn run() {
         route_snapshot: Arc::new(std::sync::RwLock::new(keyroute::Snapshot::default())),
         exempt_map: Arc::new(std::sync::RwLock::new(toml::Table::new())),
         frame_settings: frame_settings::cell(&globals),
+        progress_timeout_secs: globals.number("ProgressReportTimeout").unwrap_or(crate::progress::Timeout::DEFAULT_SECS),
         globals,
         workgroup_model,
         workgroups: Default::default(),
@@ -3857,7 +3860,7 @@ impl App {
                     title: l.title.clone(),
                     subtitle: l.subtitle.clone(),
                     icon: l.dot.is_some() || l.icon.is_some(),
-                    processing: l.processing,
+                    processing: l.processing || l.paused_indicator,
                     number: l.number,
                     pinned: l.pinned,
                     hidden: group.as_ref().is_some_and(|g| g.collapsed),
@@ -5375,6 +5378,7 @@ impl App {
         self.refresh_scroll_style();
         self.presence_globals_changed();
         self.bonjour_sync();
+        self.progress_timeout_changed(Instant::now());
         self.redraw();
     }
 
@@ -5997,6 +6001,7 @@ impl App {
         self.run_automatic_profile_switching();
         self.take_downloads();
         self.take_requests();
+        self.sync_progress_timers(now);
         self.composer_output(outputs);
         self.check_marks();
         // The check marks follow output only when it moved something a menu shows.

@@ -2,7 +2,7 @@
 //! the bar shows (inline in a pane or in the tab's cell), its colors and its animation clock.
 //! Pure, so the rules are tested here; `app::progress_ui` draws them.
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// What a pane's program last reported (`VT100ScreenProgress`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -11,6 +11,7 @@ pub enum Progress {
     Stopped,
     Error,
     Indeterminate,
+    PausedIndeterminate,
     Success(u8),
     ErrorAt(u8),
     Warning(u8),
@@ -21,7 +22,7 @@ impl Progress {
     pub fn percentage(self) -> Option<u8> {
         match self {
             Progress::Success(n) | Progress::ErrorAt(n) | Progress::Warning(n) => Some(n),
-            Progress::Stopped | Progress::Error | Progress::Indeterminate => None,
+            Progress::Stopped | Progress::Error | Progress::Indeterminate | Progress::PausedIndeterminate => None,
         }
     }
 
@@ -30,12 +31,13 @@ impl Progress {
         self != Progress::Stopped
     }
 
-    /// 0 stopped, 1 error, 2 indeterminate, 3 a percentage: the kinds of `PBV Mode`.
+    /// 0 stopped, 1 error, 2 indeterminate, 3 a percentage, 4 paused indeterminate: the kinds of `PBV Mode`.
     fn kind(self) -> u8 {
         match self {
             Progress::Stopped => 0,
             Progress::Error => 1,
             Progress::Indeterminate => 2,
+            Progress::PausedIndeterminate => 4,
             _ => 3,
         }
     }
@@ -85,8 +87,12 @@ pub fn parse(body: Option<&str>, current: Progress) -> Option<Progress> {
         3 => Some(Progress::Indeterminate),
         4 => match (in_range, pr) {
             (Some(n), _) => Some(Progress::Warning(n)),
-            // Absent: keep the shown percentage when above 0, else show the minimum.
-            (None, None) => Some(Progress::Warning(current.percentage().filter(|n| *n > 0).unwrap_or(MIN_VISIBLE))),
+            // Absent: pause a spinner as PausedIndeterminate (`TDEL:1816-1820`), else keep the
+            // shown percentage when above 0 or show the minimum.
+            (None, None) => match current {
+                Progress::Indeterminate | Progress::PausedIndeterminate => Some(Progress::PausedIndeterminate),
+                _ => Some(Progress::Warning(current.percentage().filter(|n| *n > 0).unwrap_or(MIN_VISIBLE))),
+            },
             // Present and out of range: ignored.
             (None, Some(_)) => None,
         },
@@ -113,6 +119,74 @@ pub fn inline_shown(enabled: bool, p: Progress, tabs: usize, panes_in_tab: usize
 /// Enable Progress Bars on, and a visible progress.
 pub fn tab_shown(tabs: usize, active_enabled: bool, p: Progress) -> bool {
     tabs > 1 && active_enabled && p.visible()
+}
+
+/// What a tab's right-side activity indicator shows (`PSMTabBarCell updateIndicators`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TabIndicator {
+    #[default]
+    None,
+    Spinner,
+    Pause,
+}
+
+/// What the tab's right-side activity indicator shows (`7e862eb49`, `49936d3a5`): hidden when
+/// `hide_activity` (`HideActivityIndicator`) or on the foreground tab, else a `PausedIndeterminate`
+/// bar shows the pause glyph, an `Indeterminate` bar (when `progress_enabled`) or recent output
+/// (`processing`) shows the spinner.
+pub fn tab_indicator(
+    hide_activity: bool,
+    foreground: bool,
+    processing: bool,
+    progress_enabled: bool,
+    progress: Progress,
+) -> TabIndicator {
+    if hide_activity || foreground {
+        return TabIndicator::None;
+    }
+    if progress_enabled {
+        match progress {
+            Progress::PausedIndeterminate => return TabIndicator::Pause,
+            Progress::Indeterminate => return TabIndicator::Spinner,
+            _ => {}
+        }
+    }
+    if processing {
+        TabIndicator::Spinner
+    } else {
+        TabIndicator::None
+    }
+}
+
+/// One deadline per pane for taking down a stale OSC 9;4 bar (`70a4ca8bc`): each report moves
+/// the single deadline rather than scheduling another timer; `None` when stopped or disabled.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Timeout {
+    pub deadline: Option<Instant>,
+}
+
+impl Timeout {
+    /// Default `ProgressReportTimeout` in seconds.
+    pub const DEFAULT_SECS: f64 = 15.0;
+
+    /// Arms or moves the deadline `secs` past `now`; `secs <= 0` or non-finite clears it.
+    pub fn report(&mut self, now: Instant, secs: f64) {
+        self.deadline = if secs > 0.0 && secs.is_finite() {
+            Duration::try_from_secs_f64(secs).ok().and_then(|d| now.checked_add(d))
+        } else {
+            None
+        };
+    }
+
+    /// Clears any pending deadline.
+    pub fn clear(&mut self) {
+        self.deadline = None;
+    }
+
+    /// Whether the deadline has arrived at `now`.
+    pub fn expired(&self, now: Instant) -> bool {
+        self.deadline.is_some_and(|d| now >= d)
+    }
 }
 
 /// A color as sRGB floats with alpha.
@@ -162,6 +236,17 @@ pub fn error_colors(dark: bool) -> (Vec<Color>, Vec<Color>) {
     } else {
         (vec![c(0.8, 0.2, 0.2), c(1.0, 0.0, 0.0), c(1.0, 0.2, 0.2)], vec![c(0.9, 0.6, 0.6), c(1.0, 0.5, 0.5), c(1.0, 0.6, 0.6)])
     }
+}
+
+/// The paused-indeterminate band (`PBV pausedColors`, `49936d3a5`): fades to nothing at both
+/// ends in the warning color, standing still.
+pub fn paused_colors(dark: bool) -> Vec<Color> {
+    let (rgb, alphas): ([f32; 3], &[f32]) = if dark {
+        ([1.0, 0.6, 0.1], &[0.0, 0.5, 1.0, 1.0, 0.5, 0.0])
+    } else {
+        ([0.85, 0.65, 0.0], &[0.0, 0.3, 1.0, 0.3, 0.0])
+    };
+    alphas.iter().map(|&a| [rgb[0], rgb[1], rgb[2], a]).collect()
 }
 
 /// The bar's height in points, from 1 up to the top margin (`PSV:365-371`).
@@ -255,7 +340,7 @@ impl Anim {
     /// percentage only while its width eases.
     pub fn animating(&self, now: Instant) -> bool {
         match self.shown {
-            Progress::Stopped => false,
+            Progress::Stopped | Progress::PausedIndeterminate => false,
             Progress::Error | Progress::Indeterminate => true,
             _ => self.width_at.is_some_and(|t| now.saturating_duration_since(t).as_secs_f32() < EASE_SECS),
         }
@@ -509,5 +594,158 @@ mod tests {
         progress(&mut s);
         s.feed(b"\x1bc");
         assert!(progress(&mut s).is_empty());
+    }
+
+    #[test]
+    fn a_bar_hides_after_15_seconds_without_a_report() {
+        use crate::screen::{Request, Screen};
+        let t0 = Instant::now();
+        let mut s = Screen::new(40, 4);
+        s.feed(b"\x1b]9;4;1;100\x07");
+        let _ = s.take_requests();
+        let generation = s.progress_gen;
+        let mut timer = Timeout::default();
+        timer.report(t0, Timeout::DEFAULT_SECS);
+        assert!(!timer.expired(t0 + Duration::from_millis(14_999)));
+        assert!(timer.expired(t0 + Duration::from_secs(15)));
+        assert!(!s.expire_progress(Progress::Success(50), generation), "mismatched progress must not expire");
+        assert!(s.expire_progress(Progress::Success(100), generation));
+        assert_eq!(s.progress, Progress::Stopped);
+        assert!(s.progress_gen > generation);
+        assert!(s.take_requests().iter().any(|r| matches!(r, Request::Progress(false))));
+    }
+
+    #[test]
+    fn zero_keeps_the_bar() {
+        let t0 = Instant::now();
+        let mut timer = Timeout::default();
+        timer.report(t0, 15.0);
+        assert!(timer.deadline.is_some());
+        timer.report(t0, 0.0);
+        assert_eq!(timer.deadline, None);
+        assert!(!timer.expired(t0 + Duration::from_secs(3600)));
+        timer.report(t0, -5.0);
+        assert_eq!(timer.deadline, None);
+        timer.report(t0, f64::NAN);
+        assert_eq!(timer.deadline, None);
+    }
+
+    #[test]
+    fn a_newer_report_moves_the_deadline() {
+        use crate::screen::Screen;
+        let t0 = Instant::now();
+        let mut s = Screen::new(40, 4);
+        s.feed(b"\x1b]9;4;1;50\x07");
+        let gen1 = s.progress_gen;
+        let mut timer = Timeout::default();
+        timer.report(t0, 15.0);
+
+        let t1 = t0 + Duration::from_secs(10);
+        s.feed(b"\x1b]9;4;1;50\x07");
+        let gen2 = s.progress_gen;
+        assert!(gen2 > gen1, "even an identical report moves the generation");
+        timer.report(t1, 15.0);
+
+        assert!(!s.expire_progress(Progress::Success(50), gen1), "stale generation must not hide newer bar");
+        assert_eq!(s.progress, Progress::Success(50));
+        assert!(!timer.expired(t0 + Duration::from_secs(15)));
+        assert!(timer.expired(t0 + Duration::from_secs(25)));
+        assert!(s.expire_progress(Progress::Success(50), gen2));
+        assert_eq!(s.progress, Progress::Stopped);
+    }
+
+    #[test]
+    fn a_restored_bar_starts_the_timer() {
+        use crate::screen::Screen;
+        let t0 = Instant::now();
+        let mut table = toml::Table::new();
+        for p in [
+            Progress::Stopped,
+            Progress::Error,
+            Progress::Indeterminate,
+            Progress::PausedIndeterminate,
+            Progress::Success(40),
+            Progress::ErrorAt(75),
+            Progress::Warning(15),
+        ] {
+            crate::restore_state::save_progress(&mut table, p);
+            assert_eq!(crate::restore_state::load_progress(&toml::Value::Table(table.clone())), p);
+        }
+        assert_eq!(crate::restore_state::load_progress(&toml::Value::Table(toml::Table::new())), Progress::Stopped);
+
+        crate::restore_state::save_progress(&mut table, Progress::Success(40));
+        let restored_p = crate::restore_state::load_progress(&toml::Value::Table(table));
+        let mut s = Screen::new(40, 4);
+        s.restore_progress(restored_p);
+        assert_eq!(s.progress, Progress::Success(40));
+        let generation = s.progress_gen;
+        assert!(generation > 0);
+        let mut timer = Timeout::default();
+        timer.report(t0, Timeout::DEFAULT_SECS);
+        assert!(!timer.expired(t0 + Duration::from_secs(14)));
+        assert!(timer.expired(t0 + Duration::from_secs(15)));
+        assert!(s.expire_progress(Progress::Success(40), generation));
+        assert_eq!(s.progress, Progress::Stopped);
+    }
+
+    #[test]
+    fn osc_9_4_4_over_a_spinner_is_a_paused_spinner() {
+        use crate::screen::Screen;
+        use Progress::*;
+        assert_eq!(parse(Some("4"), Indeterminate), Some(PausedIndeterminate));
+        assert_eq!(parse(Some("4"), PausedIndeterminate), Some(PausedIndeterminate));
+        assert_eq!(parse(Some("4;20"), Indeterminate), Some(Warning(20)));
+        assert_eq!(parse(Some("3"), PausedIndeterminate), Some(Indeterminate));
+        assert!(PausedIndeterminate.visible());
+        assert_eq!(PausedIndeterminate.percentage(), None);
+
+        let mut s = Screen::new(40, 4);
+        s.feed(b"\x1b]9;4;3\x07");
+        assert_eq!(s.progress, Indeterminate);
+        s.feed(b"\x1b]9;4;4\x07");
+        assert_eq!(s.progress, PausedIndeterminate);
+
+        let t0 = Instant::now();
+        let mut a = Anim::default();
+        a.update(Indeterminate, 100.0, t0);
+        assert!(a.animating(t0 + Duration::from_secs(1)));
+        a.update(PausedIndeterminate, 100.0, t0 + Duration::from_secs(1));
+        assert!(!a.animating(t0 + Duration::from_secs(2)), "paused spinner stands still with zero extra redraws");
+        assert_eq!(paused_colors(true), [0.0, 0.5, 1.0, 1.0, 0.5, 0.0].map(|alpha| [1.0, 0.6, 0.1, alpha]));
+        assert_eq!(paused_colors(false), [0.0, 0.3, 1.0, 0.3, 0.0].map(|alpha| [0.85, 0.65, 0.0, alpha]));
+    }
+
+    #[test]
+    fn a_progress_flood_moves_one_timer() {
+        use crate::screen::Screen;
+        let t0 = Instant::now();
+        let mut s = Screen::new(40, 4);
+        let mut timer = Timeout::default();
+        let mut last_gen = 0;
+        for i in 0..10_000u64 {
+            let pct = (i % 101) as u8;
+            s.feed(format!("\x1b]9;4;1;{pct}\x07").as_bytes());
+            assert!(s.progress_gen > last_gen);
+            last_gen = s.progress_gen;
+            timer.report(t0 + Duration::from_millis(i), Timeout::DEFAULT_SECS);
+        }
+        assert_eq!(std::mem::size_of::<Timeout>(), std::mem::size_of::<Option<Instant>>());
+        assert_eq!(timer.deadline, Some(t0 + Duration::from_millis(9_999) + Duration::from_secs(15)));
+    }
+
+    #[test]
+    fn hide_activity_indicator_hides_the_tab_spinner() {
+        use Progress::*;
+        assert_eq!(tab_indicator(false, false, false, true, Indeterminate), TabIndicator::Spinner);
+        assert_eq!(tab_indicator(false, false, false, true, PausedIndeterminate), TabIndicator::Pause);
+        assert_eq!(tab_indicator(false, false, true, true, PausedIndeterminate), TabIndicator::Pause);
+        assert_eq!(tab_indicator(false, false, true, true, Stopped), TabIndicator::Spinner);
+        assert_eq!(tab_indicator(false, false, true, false, Indeterminate), TabIndicator::Spinner);
+        assert_eq!(tab_indicator(false, false, false, false, Indeterminate), TabIndicator::None);
+        assert_eq!(tab_indicator(true, false, false, true, Indeterminate), TabIndicator::None);
+        assert_eq!(tab_indicator(true, false, false, true, PausedIndeterminate), TabIndicator::None);
+        assert_eq!(tab_indicator(true, false, true, true, Stopped), TabIndicator::None);
+        assert_eq!(tab_indicator(false, true, true, true, Indeterminate), TabIndicator::None);
+        assert_eq!(tab_indicator(false, true, false, true, PausedIndeterminate), TabIndicator::None);
     }
 }

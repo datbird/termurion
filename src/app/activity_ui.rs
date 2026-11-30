@@ -106,18 +106,29 @@ impl App {
     }
 
     /// Whether some window's tab bar is showing a spinner: a visible bar with a background tab
-    /// that is processing.
+    /// that is processing or showing an indeterminate progress bar.
     pub(super) fn spinner_shown(&self, now: Instant) -> bool {
         let processing = |p: &PaneId| self.activity.get(p).is_some_and(|a| a.is_processing(now));
-        let look = |full: bool, flashing: bool, tabs: Vec<Vec<PaneId>>, active: usize| WindowSpin {
+        let tab_spins = |t: &Tab| {
+            let state = |id: &PaneId| self.panes.get(id).map_or(crate::progress::Progress::Stopped, |p| p.screen().progress);
+            let ids = t.layout.panes();
+            let others: Vec<PaneId> = ids.iter().copied().filter(|id| *id != t.focused).collect();
+            let shown = crate::progress::tab_progress(state(&t.focused), &others.iter().map(state).collect::<Vec<_>>());
+            let enabled = self.profile_of(t.focused).is_none_or(|p| p.bool("Enable Progress Bars"));
+            if enabled && shown == crate::progress::Progress::PausedIndeterminate {
+                return false;
+            }
+            (enabled && shown == crate::progress::Progress::Indeterminate) || ids.iter().any(processing)
+        };
+        let look = |full: bool, flashing: bool, tabs: &[Tab], active: usize| WindowSpin {
             bar: self.window_bar_visible(full, flashing, tabs.len()),
-            processing: tabs.iter().map(|t| t.iter().any(processing)).collect(),
+            processing: tabs.iter().map(tab_spins).collect(),
             active,
         };
-        let mut windows = vec![look(self.full_screen(), self.tab_flash.flashing(), self.tabs.iter().map(|t| t.layout.panes()).collect(), self.active)];
+        let mut windows = vec![look(self.full_screen(), self.tab_flash.flashing(), &self.tabs, self.active)];
         for (_, s) in self.windows.parked() {
             let full = s.gpu.as_ref().is_some_and(|g| g.window.fullscreen().is_some());
-            windows.push(look(full, s.tab_flash.flashing(), s.tabs.iter().map(|t| t.layout.panes()).collect(), s.active));
+            windows.push(look(full, s.tab_flash.flashing(), &s.tabs, s.active));
         }
         spinner_in(&windows, self.globals.bool("HideActivityIndicator"))
     }

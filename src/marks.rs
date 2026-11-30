@@ -1215,11 +1215,28 @@ impl Screen {
     pub(crate) fn set_progress(&mut self, next: crate::progress::Progress) {
         let (was, shown) = (self.progress.visible(), next.visible());
         self.progress = next;
+        self.progress_gen = self.progress_gen.wrapping_add(1);
         if shown != was {
             self.requests.push(crate::screen::Request::Progress(shown));
             let word = if shown { "appeared" } else { "disappeared" };
             self.fire_event(crate::trigger_events::EventKind::ProgressBarChanged, &crate::trigger_events::EventFacts { appeared: shown, ..Default::default() }, &[word.to_string()]);
         }
+    }
+
+    /// Restores a saved progress bar (`70a4ca8bc`), advancing `progress_gen` so the app arms
+    /// the expiration timer like a fresh report.
+    pub fn restore_progress(&mut self, restored: crate::progress::Progress) {
+        self.progress = restored;
+        self.progress_gen = self.progress_gen.wrapping_add(1);
+    }
+
+    /// Hides a progress bar that OSC 9;4 put up if nothing has changed it since (`70a4ca8bc`).
+    pub fn expire_progress(&mut self, expected: crate::progress::Progress, generation: u64) -> bool {
+        if self.progress_gen != generation || self.progress != expected {
+            return false;
+        }
+        self.set_progress(crate::progress::Progress::Stopped);
+        true
     }
 
     /// Acts on one shell-integration OSC at the current cursor position. A full-screen app

@@ -71,10 +71,91 @@ impl App {
         scene::progress_bar(frame, bar, &(p.screen().progress, p.progress_anim.clone(), scheme, dark), Some(bg), rect, Instant::now());
     }
 
+    /// Reads `ProgressReportTimeout` from global settings, falling back to 15 s.
+    pub(super) fn progress_timeout_from_globals(&self) -> f64 {
+        self.globals.number("ProgressReportTimeout").unwrap_or(progress::Timeout::DEFAULT_SECS)
+    }
+
+    /// Arms or moves each pane's OSC 9;4 expiration deadline when its screen reported or restored
+    /// progress since the app last looked, and clears it when stopped.
+    pub(super) fn sync_progress_timers(&mut self, now: Instant) {
+        let secs = self.progress_timeout_secs;
+        let mut redraw = Vec::new();
+        for (id, p) in self.panes.iter_mut() {
+            let (prog, generation) = {
+                let s = p.own();
+                (s.progress, s.progress_gen)
+            };
+            if p.progress_gen_seen == generation {
+                continue;
+            }
+            p.progress_gen_seen = generation;
+            if prog.visible() {
+                p.progress_timeout.report(now, secs);
+                redraw.push(*id);
+            } else {
+                p.progress_timeout.clear();
+            }
+        }
+        for id in redraw {
+            self.redraw_pane_window(id);
+        }
+    }
+
+    /// Re-arms or clears active OSC 9;4 expiration timers when `ProgressReportTimeout` changes
+    /// live in Settings.
+    pub(super) fn progress_timeout_changed(&mut self, now: Instant) {
+        let secs = self.progress_timeout_from_globals();
+        if (secs - self.progress_timeout_secs).abs() <= f64::EPSILON {
+            return;
+        }
+        self.progress_timeout_secs = secs;
+        for p in self.panes.values_mut() {
+            if p.own().progress.visible() {
+                p.progress_timeout.report(now, secs);
+            } else {
+                p.progress_timeout.clear();
+            }
+        }
+    }
+
     /// Asks for the frames bars need: a redraw of each animating pane's window each `FAST_GAP`,
-    /// and nothing at all (the loop sleeps) when no bar moves. Run in `about_to_wait`.
+    /// and nothing at all (the loop sleeps) when no bar moves. Also expires stale OSC 9;4 bars.
+    /// Run in `about_to_wait`.
     pub(super) fn tick_progress(&mut self) {
         let now = Instant::now();
+        self.sync_progress_timers(now);
+        let expired: Vec<(PaneId, Progress, u64)> = self
+            .panes
+            .iter_mut()
+            .filter_map(|(id, p)| {
+                if !p.progress_timeout.expired(now) {
+                    return None;
+                }
+                p.progress_timeout.clear();
+                let s = p.own();
+                Some((*id, s.progress, s.progress_gen))
+            })
+            .collect();
+        let mut any_expired = false;
+        let mut redraw = Vec::new();
+        for (id, expected, generation) in expired {
+            if let Some(p) = self.panes.get_mut(&id) {
+                let did = p.own_mut().expire_progress(expected, generation);
+                let next_gen = p.own().progress_gen;
+                p.progress_gen_seen = next_gen;
+                if did {
+                    any_expired = true;
+                    redraw.push(id);
+                }
+            }
+        }
+        if any_expired {
+            self.take_requests();
+            for id in redraw {
+                self.redraw_pane_window(id);
+            }
+        }
         let candidates: Vec<PaneId> = self.panes.iter().filter(|(id, p)| p.screen().progress.visible() && p.progress_anim.animating(now) && self.progress_profile(**id).0).map(|(id, _)| *id).collect();
         let running = if candidates.is_empty() { candidates } else { drawn(candidates, &self.panes_on_screen()) };
         if running.is_empty() {
@@ -108,9 +189,9 @@ impl App {
         out
     }
 
-    /// When the next bar frame is due, None when no bar animates (set by `tick_progress`).
+    /// When the next bar frame or OSC 9;4 expiration timeout is due, None when idle.
     pub(super) fn progress_wake(&self) -> Option<Instant> {
-        self.progress_frame
+        self.panes.values().filter_map(|p| p.progress_timeout.deadline).chain(self.progress_frame).min()
     }
 }
 
@@ -163,5 +244,9 @@ mod tests {
         assert!(include_str!("requests_ui.rs").contains("Request::Progress(_) => self.redraw_pane_window(pane),"));
         assert!(include_str!("requests_ui.rs").contains("progress: self.tab_progress_look(t) }"));
         assert!(include_str!("frames_ui.rs").contains("|| self.progress_frame.is_some()"));
+        assert!(me.contains("progress_timeout.expired(now)") && me.contains("expire_progress"));
+        assert!(me.contains("progress_timeout.deadline") && m.contains("progress_timeout_changed"));
+        assert!(m.contains("sync_progress_timers(now)"));
+        assert!(include_str!("arrange_ui.rs").contains("restore_progress(") && include_str!("arrange_ui.rs").contains("save_progress("));
     }
 }

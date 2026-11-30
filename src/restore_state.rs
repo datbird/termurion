@@ -202,6 +202,45 @@ pub fn load_bidi_state(session: &Value) -> (bool, crate::bidi::LineDir) {
     (!support, dir)
 }
 
+/// Saved OSC 9;4 progress bar state (`kScreenStateProgressKey`).
+pub const PROGRESS_KEY: &str = "Progress";
+
+/// Saves a visible progress bar (`VT100ScreenProgress` integer encoding); removes the key when
+/// stopped so untouched sessions stay compact.
+pub fn save_progress(session: &mut toml::Table, p: crate::progress::Progress) {
+    use crate::progress::Progress;
+    let raw = match p {
+        Progress::Stopped => {
+            session.remove(PROGRESS_KEY);
+            return;
+        }
+        Progress::Error => -1,
+        Progress::Indeterminate => -2,
+        Progress::PausedIndeterminate => -3,
+        Progress::Success(n) => 1000 + i64::from(n.min(100)),
+        Progress::ErrorAt(n) => 2000 + i64::from(n.min(100)),
+        Progress::Warning(n) => 3000 + i64::from(n.min(100)),
+    };
+    session.insert(PROGRESS_KEY.into(), Value::Integer(raw));
+}
+
+/// Loads saved OSC 9;4 progress bar state; absent or unrecognized values read `Stopped`.
+pub fn load_progress(session: &Value) -> crate::progress::Progress {
+    use crate::progress::Progress;
+    let Some(raw) = session.get(PROGRESS_KEY).and_then(Value::as_integer) else {
+        return Progress::Stopped;
+    };
+    match raw {
+        -1 => Progress::Error,
+        -2 => Progress::Indeterminate,
+        -3 => Progress::PausedIndeterminate,
+        1000..=1100 => Progress::Success((raw - 1000) as u8),
+        2000..=2100 => Progress::ErrorAt((raw - 2000) as u8),
+        3000..=3100 => Progress::Warning((raw - 3000) as u8),
+        _ => Progress::Stopped,
+    }
+}
+
 /// The banner's (background, text) grays from the profile's background: iTerm2's system
 /// message colors, lighter on a dark background and darker on a light one.
 pub fn banner_grays(bg: Rgb) -> (u8, u8) {
