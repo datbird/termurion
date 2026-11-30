@@ -74,6 +74,7 @@ impl App {
                 panes.get(&t).map(|p| broadcast::TargetState { exited: p.exited.is_some(), ended: p.ended, password: p.at_password_prompt() })
             });
         }
+        let mut ack_redraw = false;
         for t in targets {
             // The person's own typing makes the line theirs: a model's held text no longer
             // describes it (Task 10 fix round 2).
@@ -94,6 +95,9 @@ impl App {
                 self.redraw();
             }
             if let Some(p) = self.panes.get_mut(&t) {
+                if !program && what == Write::Key && p.own_mut().acknowledge_status_key() {
+                    ack_redraw = true;
+                }
                 // Every user-initiated write (keystrokes, pastes, password entry, broadcast fan-out)
                 // opens the cursor smear input window on each target pane; AI agent and automated
                 // program writes do not.
@@ -102,6 +106,10 @@ impl App {
                 }
                 p.input(bytes);
             }
+        }
+        if ack_redraw {
+            self.tools_changed();
+            self.redraw();
         }
         // tmux panes' typing goes out as send-keys now.
         self.tmux_send_input();

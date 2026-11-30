@@ -1348,8 +1348,8 @@ impl Screen {
             }
             Osc::Sync(_) | Osc::Held(_) => {}
             Osc::TabStatus(payload) => {
-                let pairs = crate::tabstatus::parse(&payload);
-                self.apply_tab_status(&pairs);
+                let update = crate::tabstatus::Update::parse_osc(&payload);
+                self.apply_tab_status_update(update);
             }
             // iTerm2 sets the shape when the name is known and puts the default back otherwise.
             Osc::Pointer(name) => self.pointer = crate::pointer_shape::from_x11(&name),
@@ -1509,6 +1509,7 @@ impl Screen {
                 // out-of-range field is ignored. The event fires when the bar appears or goes.
                 if let Some(next) = crate::progress::parse(body.as_deref(), self.progress) {
                     self.set_progress(next);
+                    self.tab_status_progress_reported(next);
                 }
             }
             Osc::Sixel(data) => self.sixel(&data),

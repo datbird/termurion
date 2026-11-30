@@ -67,8 +67,20 @@ static CATALOG: [Builtin; 24] = [
     f("urlEncode", &[("string", Ty::Str)], &[], &[], None),
     f(
         "set_status",
-        &[("status", Ty::Str), ("text_color", Ty::Str), ("dot_color", Ty::Str), ("detail", Ty::Str), ("background_tasks", Ty::Num)],
-        &["status", "text_color", "dot_color", "detail", "background_tasks"],
+        &[
+            ("status", Ty::Str),
+            ("text_color", Ty::Str),
+            ("dot_color", Ty::Str),
+            ("detail", Ty::Str),
+            ("background_tasks", Ty::Num),
+            ("progress", Ty::Str),
+            ("expires_on", Ty::Str),
+            ("then_status", Ty::Str),
+            ("then_text_color", Ty::Str),
+            ("then_dot_color", Ty::Str),
+            ("then_detail", Ty::Str),
+        ],
+        &["status", "text_color", "dot_color", "detail", "background_tasks", "progress", "expires_on", "then_status", "then_text_color", "then_dot_color", "then_detail"],
         &[("session_id", "id")],
         Some("[set_status]"),
     ),
@@ -271,9 +283,86 @@ pub const MISSING_ARGUMENT: &str = "Missing required argument";
 pub const INVALID_DIRECTION: &str = "Invalid direction. Should be left, right, above or below.";
 pub const INVALID_TEXT_COLOR: &str = "Invalid text_color (expected #rrggbb)";
 pub const INVALID_DOT_COLOR: &str = "Invalid dot_color (expected #rrggbb)";
+pub const INVALID_THEN_TEXT_COLOR: &str = "Invalid then_text_color (expected #rrggbb)";
+pub const INVALID_THEN_DOT_COLOR: &str = "Invalid then_dot_color (expected #rrggbb)";
+pub const THEN_WITHOUT_EXPIRES_ON: &str = "The then_ arguments only mean something with expires_on, which was not given.";
 pub const NOT_TMUX: &str = "Not a tmux integration session";
 /// tmux answered `run_tmux_command` with an error (`PS:23737-23741`).
 pub const TMUX_ERROR: &str = "tmux error";
+
+pub fn unknown_expires_on(v: &str) -> String {
+    format!("Unknown expires_on \u{201c}{v}\u{201d}. The only supported value is progress-end.")
+}
+
+pub fn unknown_progress(v: &str) -> String {
+    format!("Unknown progress \u{201c}{v}\u{201d}. The supported values are running and stopped.")
+}
+
+/// Validated `iterm2.set_status(...)` arguments (`SetStatusBuiltInFunction.update(from:)`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ParsedSetStatus {
+    pub pairs: Vec<(String, String)>,
+    pub expires_on: Option<crate::tabstatus::ExpiresOn>,
+    pub fallback: Option<Vec<(String, String)>>,
+    pub background_tasks: Option<i64>,
+    pub progress: Option<crate::progress::Progress>,
+}
+
+fn populate_status_pairs(
+    args: &BTreeMap<String, Value>,
+    keys: [(&str, &str); 4],
+    bad_text: &str,
+    bad_dot: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let mut pairs = Vec::new();
+    for (arg, field) in keys {
+        let Some(v) = args.get(arg).and_then(Value::as_str) else { continue };
+        let bad = match field {
+            "status-color" => Some(bad_text),
+            "indicator" => Some(bad_dot),
+            _ => None,
+        };
+        if let Some(msg) = bad.filter(|_| !v.is_empty() && !is_hash_color(v)) {
+            return Err(msg.to_string());
+        }
+        let cleaned = if bad.is_none() { crate::inert_files::shown_name(v) } else { v.to_string() };
+        pairs.push((field.to_string(), cleaned));
+    }
+    Ok(pairs)
+}
+
+/// Parses and validates `iterm2.set_status(...)` arguments (`SetStatusBuiltInFunction.update(from:)`).
+pub fn parse_set_status(args: &BTreeMap<String, Value>) -> Result<ParsedSetStatus, String> {
+    let pairs = populate_status_pairs(
+        args,
+        [("status", "status"), ("text_color", "status-color"), ("dot_color", "indicator"), ("detail", "detail")],
+        INVALID_TEXT_COLOR,
+        INVALID_DOT_COLOR,
+    )?;
+    let background_tasks = args.get("background_tasks").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)).or_else(|| v.as_bool().map(i64::from)));
+    let progress = match args.get("progress").and_then(Value::as_str) {
+        Some("running") => Some(crate::progress::Progress::Indeterminate),
+        Some("stopped") => Some(crate::progress::Progress::Stopped),
+        Some(other) => return Err(unknown_progress(other)),
+        None => None,
+    };
+    let then_keys = [("then_status", "status"), ("then_text_color", "status-color"), ("then_dot_color", "indicator"), ("then_detail", "detail")];
+    let has_fallback_args = then_keys.iter().any(|(k, _)| args.get(*k).and_then(Value::as_str).is_some());
+    let (expires_on, fallback) = match args.get("expires_on").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        Some("progress-end") => {
+            let fb = if has_fallback_args {
+                populate_status_pairs(args, then_keys, INVALID_THEN_TEXT_COLOR, INVALID_THEN_DOT_COLOR)?
+            } else {
+                crate::tabstatus::Update::clear()
+            };
+            (Some(crate::tabstatus::ExpiresOn::ProgressEnd), Some(fb))
+        }
+        Some(other) => return Err(unknown_expires_on(other)),
+        None if has_fallback_args => return Err(THEN_WITHOUT_EXPIRES_ON.to_string()),
+        None => (None, None),
+    };
+    Ok(ParsedSetStatus { pairs, expires_on, fallback, background_tasks, progress })
+}
 
 /// "Undeclared identifier ..." (`BIF:270-276`).
 pub fn undeclared(sig: &str) -> String {

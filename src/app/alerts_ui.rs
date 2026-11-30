@@ -143,6 +143,30 @@ impl App {
         self.post_alert(pane, AlertKind::SessionEnded);
     }
 
+    /// Fires any expired `expires-on=progress-end` tab statuses and returns the earliest
+    /// remaining deadline.
+    pub(super) fn tick_tab_status(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        let mut wake: Option<Instant> = None;
+        let mut expired = Vec::new();
+        for (id, p) in self.panes.iter_mut() {
+            let mut s = p.own_mut();
+            if s.tick_tab_status(now) {
+                expired.push(*id);
+            }
+            if let Some(d) = s.tab_status_deadline() {
+                wake = Some(wake.map_or(d, |w| w.min(d)));
+            }
+        }
+        if !expired.is_empty() {
+            self.tools_changed();
+            for id in expired {
+                self.redraw_pane_window(id);
+            }
+        }
+        wake
+    }
+
     /// Status changes, seen once per pass: the pattern notifications, the Session Status
     /// bell's watch, and Window > Notify on Status Change (armed, the next change of a
     /// session's status shows a bar, then it disarms) (`status_changes`).

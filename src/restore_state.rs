@@ -241,6 +241,49 @@ pub fn load_progress(session: &Value) -> crate::progress::Progress {
     }
 }
 
+/// Saved session tab status (`SESSION_ARRANGEMENT_TAB_STATUS`, `iTermSessionTabStatus.arrangementDictionary`).
+pub const TAB_STATUS_KEY: &str = "Tab Status";
+
+/// Saves an active tab status in iTerm2's arrangement dictionary form; omits inactive statuses
+/// and RAM-only bookkeeping (`background_tasks`, `expires_on`).
+pub fn save_tab_status(session: &mut toml::Table, st: &crate::tabstatus::Status) {
+    if !st.is_active() {
+        session.remove(TAB_STATUS_KEY);
+        return;
+    }
+    let mut t = toml::Table::new();
+    if let Some(c) = st.indicator.as_deref().and_then(crate::tabstatus::xterm_color) {
+        t.insert("Indicator Color".into(), crate::arrangement::color_dict(c));
+    }
+    if let Some(text) = &st.status {
+        t.insert("Status Text".into(), Value::String(text.clone()));
+    }
+    if let Some(c) = st.status_color.as_deref().and_then(crate::tabstatus::xterm_color) {
+        t.insert("Status Text Color".into(), crate::arrangement::color_dict(c));
+    }
+    if let Some(detail) = &st.detail {
+        t.insert("Detail Text".into(), Value::String(detail.clone()));
+    }
+    session.insert(TAB_STATUS_KEY.into(), Value::Table(t));
+}
+
+/// Loads a saved tab status (`iTermSessionTabStatus.fromArrangementDictionary`); returns `None`
+/// when absent or inactive.
+pub fn load_tab_status(session: &Value) -> Option<crate::tabstatus::Status> {
+    let t = session.get(TAB_STATUS_KEY)?.as_table()?;
+    let hex = |k: &str| t.get(k).and_then(crate::arrangement::color_of_dict).map(|c| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b));
+    let text = |k: &str| t.get(k).and_then(Value::as_str).map(crate::inert_files::shown_name).filter(|s| !s.is_empty());
+    let st = crate::tabstatus::Status {
+        indicator: hex("Indicator Color"),
+        status: text("Status Text"),
+        status_color: hex("Status Text Color"),
+        detail: text("Detail Text"),
+        background_tasks: 0,
+        expires_on: None,
+    };
+    st.is_active().then_some(st)
+}
+
 /// The banner's (background, text) grays from the profile's background: iTerm2's system
 /// message colors, lighter on a dark background and darker on a light one.
 pub fn banner_grays(bg: Rgb) -> (u8, u8) {

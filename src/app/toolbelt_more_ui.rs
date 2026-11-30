@@ -990,9 +990,11 @@ impl App {
     /// New patterns from the popover (or its prompt): stored, and every tab and tool follows.
     fn set_status_patterns(&mut self, patterns: &[Pattern]) {
         self.globals.set(status_tool::PATTERNS_KEY, status_tool::patterns_value(patterns));
+        self.globals.set(status_tool::ADDED_DONE_AND_ERROR_KEY, toml::Value::Boolean(true));
+        self.globals.unset(status_tool::LEGACY_KEY);
         self.save_globals();
         self.tools_changed();
-        self.redraw_all();
+        self.redraw();
     }
 
     /// Handles an event for the settings popover or its + prompt. False for other windows.
@@ -1045,7 +1047,7 @@ impl App {
             PopoverEvent::Subtitle(on) => {
                 self.globals.set(status_tool::SUBTITLE_KEY, toml::Value::Boolean(on));
                 self.save_globals();
-                self.redraw_all();
+                self.redraw();
             }
             // "New Priority Pattern" (`makeNew`); the popover stays open while it asks.
             PopoverEvent::AddPattern => {
@@ -1083,9 +1085,12 @@ impl App {
     /// Window > Notify on Status Change's, on the first change (one alert for a session both
     /// watch, `NotifyOnStatusChangeController.flush`).
     pub(super) fn status_changes(&mut self, changes: &[(PaneId, Option<String>, Option<String>)]) {
-        if !changes.is_empty() {
+        let acknowledged: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.own().status_is_acknowledged()).map(|(id, _)| *id).collect();
+        let mut raw = changes.to_vec();
+        let real = status_tool::absorb_acknowledged(&mut raw, &mut self.status_watches, &acknowledged);
+        if !real.is_empty() {
             let patterns = self.status_patterns();
-            for (pane, from, to) in changes {
+            for (pane, from, to) in &real {
                 let Some(text) = to.as_deref().filter(|t| !t.is_empty()) else { continue };
                 if from.as_deref() == Some(text) || !status_tool::should_notify(Some(text), &patterns) {
                     continue;
@@ -1109,7 +1114,7 @@ impl App {
             return;
         }
         let panes = &self.panes;
-        let fired = status_tool::fire(changes, &armed, &self.status_watches, &|p| panes.get(&p).map(|x| x.own().tab_status.status.clone()));
+        let fired = status_tool::fire(&real, &armed, &self.status_watches, &|p| panes.get(&p).map(|x| x.own().tab_status.status.clone()));
         for pane in &fired.disarm_sessions {
             self.status_watches.remove(pane);
         }

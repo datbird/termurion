@@ -246,7 +246,7 @@ impl StatusPopover {
                     out = PopoverEvent::Merge(*merge);
                 }
                 ui.add_space(8.0);
-                if ui.checkbox(subtitle, status_tool::SUBTITLE_LABEL).changed() {
+                if ui.checkbox(subtitle, status_tool::SHOW_ON_TABS_LABEL).changed() {
                     out = PopoverEvent::Subtitle(*subtitle);
                 }
             });

@@ -26,7 +26,7 @@ impl State {
 /// The state a status states in words (lower-cased but not trimmed, as iTerm2 does).
 fn spoken(st: &Status) -> Option<State> {
     match st.status.as_deref().map(str::to_lowercase).as_deref() {
-        Some("idle") => Some(State::Idle),
+        Some("idle" | "done" | "error") => Some(State::Idle),
         Some("working") => Some(State::Working),
         Some("waiting") => Some(State::Waiting),
         _ => None,

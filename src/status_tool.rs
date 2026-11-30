@@ -24,35 +24,82 @@ pub struct Pattern {
 pub const PATTERNS_KEY: &str = "StatusPriorityEntries";
 /// The legacy key: a plain array of pattern strings, migrated once (`SPS:13`).
 pub const LEGACY_KEY: &str = "StatusPriorities";
+/// Recorded once a saved priority list has had `done` and `error` inserted (`addedDoneAndErrorDefaultsKey`).
+pub const ADDED_DONE_AND_ERROR_KEY: &str = "StatusPriorityAddedDoneAndError";
 /// Collapses each workgroup to one row (`merge_rows`).
 pub const MERGE_KEY: &str = "StatusMergeWorkgroups";
-/// Whether a tab's subtitle shows its status text (already a schema key; `requests_ui.rs`
-/// reads it today with the fixed `PRIORITIES` list, which Task 6 changes to the user's
-/// patterns per the correction below).
+/// Whether a session's status appears on its tab (text and colored dot).
 pub const SUBTITLE_KEY: &str = "ShowSessionStatusInTabSubtitle";
 /// When the Session Status tool was last shown, for the toolbelt's "recently used" ordering
 /// (`ToolStatus.swift:22`).
 pub const LAST_USE_KEY: &str = "NoSyncStatusToolLastUseDate";
 
+/// Inserts `"done"` and `"error"` after whatever matches `"waiting"` (or first if nothing does),
+/// with `"idle"`'s notify setting (`StatusPrioritySettings.addingDoneAndError(to:)`).
+pub fn adding_done_and_error(saved: &[Pattern]) -> Vec<Pattern> {
+    let index_matching = |status: &str, entries: &[Pattern]| -> Option<usize> {
+        entries.iter().position(|e| {
+            let p = e.pattern.to_lowercase();
+            !p.is_empty() && status.contains(&p)
+        })
+    };
+    let turn_end_notify = index_matching("idle", saved).is_some_and(|i| saved[i].notify);
+    let mut result = saved.to_vec();
+    let mut insertion_index = index_matching("waiting", &result).map_or(0, |i| i + 1);
+    for status in ["done", "error"] {
+        if index_matching(status, &result).is_none() {
+            result.insert(insertion_index, Pattern { pattern: status.to_string(), notify: turn_end_notify });
+            insertion_index += 1;
+        }
+    }
+    result
+}
+
+/// Loads stored patterns and applies the one-time `done`/`error` migration when `added_done_and_error`
+/// is false and saved patterns were present. Returns `(patterns, migrated)`.
+pub fn load_patterns_with_migration(entries: Option<&Value>, legacy: Option<&Value>, added_done_and_error: bool) -> (Vec<Pattern>, bool) {
+    let loaded = if let Some(arr) = entries.and_then(Value::as_array) {
+        Some(
+            arr.iter()
+                .filter_map(|item| {
+                    let t = item.as_table()?;
+                    let pattern = t.get("pattern")?.as_str()?.to_string();
+                    let notify = t.get("notify").and_then(Value::as_bool).unwrap_or(false);
+                    Some(Pattern { pattern, notify })
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        legacy.and_then(Value::as_array).map(|arr| arr.iter().filter_map(|item| item.as_str().map(|s| Pattern { pattern: s.to_string(), notify: false })).collect::<Vec<_>>())
+    };
+    match loaded {
+        Some(saved) if added_done_and_error => (saved, false),
+        Some(saved) => (adding_done_and_error(&saved), true),
+        None => (crate::tabstatus::PRIORITIES.iter().map(|p| Pattern { pattern: p.to_string(), notify: false }).collect(), false),
+    }
+}
+
+/// Migrates saved status priority patterns in `globals` once to include `done` and `error`.
+/// Returns true if `globals` changed.
+pub fn migrate_globals(globals: &mut crate::globals::Globals) -> bool {
+    let entries = globals.get(PATTERNS_KEY);
+    let legacy = globals.get(LEGACY_KEY);
+    let done = globals.bool(ADDED_DONE_AND_ERROR_KEY);
+    let (patterns, migrated) = load_patterns_with_migration(entries.as_ref(), legacy.as_ref(), done);
+    if !migrated {
+        return false;
+    }
+    globals.set(PATTERNS_KEY, patterns_value(&patterns));
+    globals.unset(LEGACY_KEY);
+    globals.set(ADDED_DONE_AND_ERROR_KEY, Value::Boolean(true));
+    true
+}
+
 /// The stored patterns: the new format when present, else the legacy array migrated (notify
 /// off), else iTerm2's defaults (`tabstatus::PRIORITIES`, notify off) (`SPS`'s `init`, trying
 /// the new format first).
 pub fn load_patterns(entries: Option<&Value>, legacy: Option<&Value>) -> Vec<Pattern> {
-    if let Some(arr) = entries.and_then(Value::as_array) {
-        return arr
-            .iter()
-            .filter_map(|item| {
-                let t = item.as_table()?;
-                let pattern = t.get("pattern")?.as_str()?.to_string();
-                let notify = t.get("notify").and_then(Value::as_bool).unwrap_or(false);
-                Some(Pattern { pattern, notify })
-            })
-            .collect();
-    }
-    if let Some(arr) = legacy.and_then(Value::as_array) {
-        return arr.iter().filter_map(|item| item.as_str().map(|s| Pattern { pattern: s.to_string(), notify: false })).collect();
-    }
-    crate::tabstatus::PRIORITIES.iter().map(|p| Pattern { pattern: p.to_string(), notify: false }).collect()
+    load_patterns_with_migration(entries, legacy, true).0
 }
 
 /// Patterns as the new-format value: an array of `{pattern, notify}` tables.
@@ -242,6 +289,31 @@ pub struct Fired {
     pub disarm_sessions: Vec<PaneId>,
 }
 
+/// Filters out acknowledged status changes and updates matching watch baselines to the
+/// acknowledged status so Notify on Status Change neither alerts nor disarms (`84dc60625`).
+pub fn absorb_acknowledged(
+    changes: &mut Vec<(PaneId, Option<String>, Option<String>)>,
+    watches: &mut BTreeMap<PaneId, Option<String>>,
+    acknowledged_panes: &[PaneId],
+) -> Vec<(PaneId, Option<String>, Option<String>)> {
+    let mut real = Vec::with_capacity(changes.len());
+    for (pane, from, to) in changes.drain(..) {
+        if acknowledged_panes.contains(&pane) {
+            if let Some(base) = watches.get_mut(&pane) {
+                *base = to;
+            }
+        } else {
+            real.push((pane, from, to));
+        }
+    }
+    real
+}
+
+/// The colored dot shown on a tab for `indicator`, hidden when `show_on_tabs` is off (`d81b6f6ea`).
+pub fn tab_dot(indicator: Option<&str>, show_on_tabs: bool) -> Option<alacritty_terminal::vte::ansi::Rgb> {
+    show_on_tabs.then(|| indicator.and_then(crate::tabstatus::xterm_color)).flatten()
+}
+
 /// One pass of Notify on Status Change (`NOC:31-275`). A session watch compares the status its
 /// pane has now with the one captured at arming and fires when they differ (a change back
 /// before the pass gives nothing); a pane that is gone drops the watch with no alert. A
@@ -316,12 +388,11 @@ pub fn notify_tip(session: bool, armed: bool) -> &'static str {
 /// `StatusPriority.MergeWorkgroups` / `MergeWorkgroupsTooltip`); `merge_rows` applies it.
 pub const MERGE_LABEL: (&str, &str) = ("Merge workgroup statuses", "When enabled, only the most recent status from each workgroup is shown.");
 
-/// The "Show status in tab subtitle" checkbox's label (`SPS`,
-/// `StatusPriority.ShowStatusInTabSubtitle`).
-pub const SUBTITLE_LABEL: &str = "Show status in tab subtitle";
+/// The "Show status on tabs" checkbox's label (`SPS`, `StatusPriority.ShowStatusOnTabs`).
+pub const SHOW_ON_TABS_LABEL: &str = "Show status on tabs";
 
 /// The help popover's markdown (`ToolStatus.helpMarkdown`).
-pub const HELP_TEXT: &str = "## Session Status\n\nThe **Session Status** tool shows the status of sessions across all tabs. Each entry displays the session name, a colored indicator dot, status text, and a keyboard shortcut to jump to that session.\n\n### Setting Status\n\n**Triggers:** Add a **Set Tab Status** trigger in **Prefs > Profiles > Advanced > Triggers**. It lets you set the status text, dot color, and text color when a regex matches terminal output.\n\n**Control Sequence (OSC 21337):** Programs can set tab status directly:\n\n`printf '\\e]21337;status=Working;indicator=#ffa500\\a'`\n\nSupported keys (separated by `;`):\n\n* `status=TEXT` \u{2014} Sets the status text (e.g., \u{201c}Working\u{201d}, \u{201c}Waiting\u{201d}).\n* `indicator=COLOR` \u{2014} Sets the dot color.\n* `status-color=COLOR` \u{2014} Sets the status text color.\n* `detail=TEXT` \u{2014} Sets optional detail text shown below the status (wraps up to 3 lines).\n\nColors use xterm format: `rgb:RR/GG/BB` (hex, 1\u{2013}4 digits per component) or `#RRGGBB`.\n\nSet a key to empty to clear it: `status=` clears the status text.\n\n**Clear all status:** `printf '\\e]21337;status=;indicator=\\a'`\n\n### Priority Sorting\n\nSessions are sorted by priority. Click the \u{2699} button to configure which status keywords have the highest priority. The default order is: waiting, working, idle.\n\n### Snoozing\n\nRight-click a row and choose **Snooze** to move it to the bottom of the list and dim it. A snoozed entry automatically un-snoozes the next time its status changes.";
+pub const HELP_TEXT: &str = "## Session Status\n\nThe **Session Status** tool shows the status of sessions across all tabs. Each entry displays the session name, a colored indicator dot, status text, and a keyboard shortcut to jump to that session.\n\n### Setting Status\n\n**Triggers:** Add a **Set Tab Status** trigger in **Prefs > Profiles > Advanced > Triggers**. It lets you set the status text, dot color, and text color when a regex matches terminal output.\n\n**Control Sequence (OSC 21337):** Programs can set tab status directly:\n\n`printf '\\e]21337;status=Working;indicator=#ffa500\\a'`\n\nSupported keys (separated by `;`):\n\n* `status=TEXT` \u{2014} Sets the status text (e.g., \u{201c}Working\u{201d}, \u{201c}Waiting\u{201d}).\n* `indicator=COLOR` \u{2014} Sets the dot color.\n* `status-color=COLOR` \u{2014} Sets the status text color.\n* `detail=TEXT` \u{2014} Sets optional detail text shown below the status (wraps up to 3 lines).\n\nColors use xterm format: `rgb:RR/GG/BB` (hex, 1\u{2013}4 digits per component) or `#RRGGBB`.\n\nSet a key to empty to clear it: `status=` clears the status text.\n\n**Clear all status:** `printf '\\e]21337;status=;indicator=\\a'`\n\n**Program Status Protocol (OSC 7501):** A program can report that it is idle, working, waiting on you, done, or failed, and can report on several tasks at once. A session with more than one lists up to four of them, most urgent first, under its own row.\n\n### Priority Sorting\n\nSessions are sorted by priority. Click the \u{2699} button to configure which status keywords have the highest priority. The default order is: waiting, done, error, working, idle.\n\n### Snoozing\n\nRight-click a row and choose **Snooze** to move it to the bottom of the list and dim it. A snoozed entry automatically un-snoozes the next time its status changes.";
 
 #[cfg(test)]
 mod tests {
@@ -426,6 +497,8 @@ mod tests {
             defaults,
             vec![
                 Pattern { pattern: "wait".to_string(), notify: false },
+                Pattern { pattern: "done".to_string(), notify: false },
+                Pattern { pattern: "error".to_string(), notify: false },
                 Pattern { pattern: "work".to_string(), notify: false },
                 Pattern { pattern: "idle".to_string(), notify: false },
             ]
@@ -469,9 +542,109 @@ mod tests {
         assert_eq!(SETTINGS_TEXT, "Statuses are sorted by priority. Items near the top have higher priority. Drag to reorder. Click to edit.");
         assert_eq!(NEW_PATTERN, ("New Priority Pattern", "Enter a substring to match against status text (case-insensitive)."));
         assert_eq!(MERGE_LABEL, ("Merge workgroup statuses", "When enabled, only the most recent status from each workgroup is shown."));
-        assert_eq!(SUBTITLE_LABEL, "Show status in tab subtitle");
+        assert_eq!(SHOW_ON_TABS_LABEL, "Show status on tabs");
         assert!(HELP_TEXT.starts_with("## Session Status"));
-        assert!(HELP_TEXT.contains("waiting, working, idle"));
+        assert!(HELP_TEXT.contains("waiting, done, error, working, idle"));
+    }
+
+    #[test]
+    fn the_tabs_checkbox_follows_iterm2() {
+        assert_eq!(SHOW_ON_TABS_LABEL, "Show status on tabs");
+        let pop = include_str!("status_popover_ui.rs");
+        assert!(pop.contains("status_tool::SHOW_ON_TABS_LABEL"), "popover checkbox uses SHOW_ON_TABS_LABEL");
+        let req = include_str!("app/requests_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let look = &req[req.find("fn tab_look(").unwrap()..req.find("fn set_tab_color_for(").unwrap()];
+        assert!(look.contains("tab_dot(") || look.contains("show_on_tabs"), "dot follows Show status on tabs");
+        assert_eq!(tab_dot(Some("#00ff00"), false), None, "off hides the colored dot on the tab");
+        assert_eq!(tab_dot(Some("#00ff00"), true), crate::tabstatus::xterm_color("#00ff00"));
+        assert_eq!(crate::tab_layout::subtitle_text("sub", Some("Working"), false), "sub");
+    }
+
+    #[test]
+    fn the_default_order_is_waiting_done_error_working_idle() {
+        let defaults = load_patterns(None, None);
+        let names: Vec<&str> = defaults.iter().map(|p| p.pattern.as_str()).collect();
+        assert_eq!(names, ["wait", "done", "error", "work", "idle"]);
+        let ranks: Vec<usize> = ["waiting", "done", "error", "working", "idle"].into_iter().map(|s| priority(Some(s), &defaults)).collect();
+        assert_eq!(ranks, vec![0, 1, 2, 3, 4]);
+        assert!(priority(Some("idle"), &defaults) < priority(Some("unmatched"), &defaults));
+        // Workgroups and orchestration treat done and error as idle.
+        let st = |text: &str| Status { status: Some(text.to_string()), ..Status::default() };
+        assert_eq!(crate::session_state::reported_state(&st("done")), crate::session_state::State::Idle);
+        assert_eq!(crate::session_state::reported_state(&st("error")), crate::session_state::State::Idle);
+    }
+
+    #[test]
+    fn saved_priorities_gain_done_and_error_below_waiting() {
+        let p = |pat: &str, notify: bool| Pattern { pattern: pat.to_string(), notify };
+        let saved = vec![p("idle", false), p("wait", false), p("work", false)];
+        let migrated = adding_done_and_error(&saved);
+        assert_eq!(migrated.iter().map(|e| e.pattern.as_str()).collect::<Vec<_>>(), vec!["idle", "wait", "done", "error", "work"]);
+        // Without waiting, done and error go first.
+        assert_eq!(adding_done_and_error(&[p("work", false)]), vec![p("done", false), p("error", false), p("work", false)]);
+        // Inherits idle's notify flag.
+        let with_idle_notify = vec![p("wait", false), p("idle", true)];
+        assert_eq!(adding_done_and_error(&with_idle_notify), vec![p("wait", false), p("done", true), p("error", true), p("idle", true)]);
+        // Keeps existing matches and flags.
+        let existing = vec![p("wait", true), p("err", true)];
+        assert_eq!(adding_done_and_error(&existing), vec![p("wait", true), p("done", false), p("err", true)]);
+        // Migrates saved entries once via ADDED_DONE_AND_ERROR_KEY.
+        let entries = patterns_value(&saved);
+        let (got, did) = load_patterns_with_migration(Some(&entries), None, false);
+        assert!(did);
+        assert_eq!(got.iter().map(|e| e.pattern.as_str()).collect::<Vec<_>>(), vec!["idle", "wait", "done", "error", "work"]);
+        let (again, did_again) = load_patterns_with_migration(Some(&entries), None, true);
+        assert!(!did_again);
+        assert_eq!(again, saved);
+    }
+
+    #[test]
+    fn acknowledging_is_not_a_change_for_notify() {
+        let mut watches: BTreeMap<PaneId, Option<String>> = [(1, st("done"))].into();
+        let armed_windows = vec![(7u64, vec![1u64])];
+        let mut ack_changes = vec![(1u64, st("done"), st("idle"))];
+        let ack = absorb_acknowledged(&mut ack_changes, &mut watches, &[1u64]);
+        assert!(ack.is_empty(), "an acknowledged transition produces no change for notifications or watches");
+        assert_eq!(watches.get(&1), Some(&st("idle")), "the watch stays armed with the acknowledged baseline");
+        let f = fire(&ack, &armed_windows, &watches, &|p| (p == 1).then(|| st("idle")));
+        assert_eq!(f, Fired::default());
+        // The next real change alerts from the acknowledged baseline.
+        let f2 = fire(&[(1, st("idle"), st("working"))], &armed_windows, &watches, &|p| (p == 1).then(|| st("working")));
+        assert_eq!(f2.alerts, vec![(1, st("idle"), st("working"))]);
+        assert_eq!(f2.disarm_sessions, vec![1]);
+        assert_eq!(f2.disarm_windows, vec![7]);
+    }
+
+    #[test]
+    fn the_help_text_follows_iterm2() {
+        let expected = concat!(
+            "## Session Status\n\n",
+            "The **Session Status** tool shows the status of sessions across all tabs. Each entry displays the ",
+            "session name, a colored indicator dot, status text, and a keyboard shortcut to jump to that session.\n\n",
+            "### Setting Status\n\n",
+            "**Triggers:** Add a **Set Tab Status** trigger in **Prefs > Profiles > Advanced > Triggers**. ",
+            "It lets you set the status text, dot color, and text color when a regex matches terminal output.\n\n",
+            "**Control Sequence (OSC 21337):** Programs can set tab status directly:\n\n",
+            "`printf '\\e]21337;status=Working;indicator=#ffa500\\a'`\n\n",
+            "Supported keys (separated by `;`):\n\n",
+            "* `status=TEXT` \u{2014} Sets the status text (e.g., \u{201c}Working\u{201d}, \u{201c}Waiting\u{201d}).\n",
+            "* `indicator=COLOR` \u{2014} Sets the dot color.\n",
+            "* `status-color=COLOR` \u{2014} Sets the status text color.\n",
+            "* `detail=TEXT` \u{2014} Sets optional detail text shown below the status (wraps up to 3 lines).\n\n",
+            "Colors use xterm format: `rgb:RR/GG/BB` (hex, 1\u{2013}4 digits per component) or `#RRGGBB`.\n\n",
+            "Set a key to empty to clear it: `status=` clears the status text.\n\n",
+            "**Clear all status:** `printf '\\e]21337;status=;indicator=\\a'`\n\n",
+            "**Program Status Protocol (OSC 7501):** A program can report that it is idle, working, ",
+            "waiting on you, done, or failed, and can report on several tasks at once. A session with ",
+            "more than one lists up to four of them, most urgent first, under its own row.\n\n",
+            "### Priority Sorting\n\n",
+            "Sessions are sorted by priority. Click the \u{2699} button to configure which status ",
+            "keywords have the highest priority. The default order is: waiting, done, error, working, idle.\n\n",
+            "### Snoozing\n\n",
+            "Right-click a row and choose **Snooze** to move it to the bottom of the list and ",
+            "dim it. A snoozed entry automatically un-snoozes the next time its status changes.",
+        );
+        assert_eq!(HELP_TEXT, expected);
     }
 
     #[test]

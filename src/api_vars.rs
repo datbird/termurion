@@ -644,6 +644,18 @@ mod tests {
         assert_eq!(t.get("user.b"), Some(&json!([2])));
     }
 
+    #[test]
+    fn the_status_variable_holds_the_status() {
+        let mut v = crate::prompted::Vars::default();
+        let empty = scope_values(&v, Scope::Session);
+        assert_eq!(gets(&["status".to_string()], &empty), vec!["null".to_string()]);
+        v.session.insert("status", "working".into());
+        let with_status = scope_values(&v, Scope::Session);
+        assert_eq!(gets(&["status".to_string()], &with_status), vec!["\"working\"".to_string()]);
+        let prompted = include_str!("app/prompted_ui.rs");
+        assert!(prompted.contains("v.session.insert(\"status\""), "session_variables exposes status");
+    }
+
     fn nreq(scope: Scope, id: Option<&str>, name: &str, subscribe: Option<bool>) -> pb::NotificationRequest {
         pb::NotificationRequest {
             session: None,

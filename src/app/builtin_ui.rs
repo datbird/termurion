@@ -82,21 +82,9 @@ fn done(r: Result<Value, String>) -> HostOutcome {
     }
 }
 
-/// `set_status`'s fields as tab status pairs (`BF/SetStatusBuiltInFunction.swift:40-104`):
-/// an empty value clears its field, a color must be `#rrggbb` (or `#rgb`, `#rrrrggggbbbb`);
-/// `background_tasks` is stored apart from the pairs (`background_tasks_arg`). Nothing applies when a color is bad.
+/// `set_status`'s fields as tab status pairs (`BF/SetStatusBuiltInFunction.swift:40-104`).
 fn status_pairs(args: &BTreeMap<String, Value>) -> Result<Vec<(String, String)>, String> {
-    let mut pairs = Vec::new();
-    for (arg, key, bad) in [("status", "status", None), ("text_color", "status-color", Some(bf::INVALID_TEXT_COLOR)), ("dot_color", "indicator", Some(bf::INVALID_DOT_COLOR)), ("detail", "detail", None)] {
-        let Some(v) = str_arg(args, arg) else { continue };
-        if let Some(text) = bad.filter(|_| !v.is_empty() && !bf::is_hash_color(v)) {
-            return Err(text.to_string());
-        }
-        // Text shown to the person is cleaned and capped here, whoever sent it.
-        let v = if bad.is_none() { crate::inert_files::shown_name(v) } else { v.to_string() };
-        pairs.push((key.to_string(), v));
-    }
-    Ok(pairs)
+    bf::parse_set_status(args).map(|p| p.pairs)
 }
 
 /// `set_status`'s `background_tasks` argument, when it is given as a number.
@@ -265,17 +253,29 @@ impl App {
                     Ok(p) => p,
                     Err(e) => return failed(e),
                 };
-                let pairs = match status_pairs(args) {
+                let parsed = match bf::parse_set_status(args) {
                     Ok(p) => p,
                     Err(e) => return failed(&e),
                 };
+                let mut took_progress = false;
                 if let Some(p) = self.panes.get_mut(&pane) {
-                    p.own_mut().apply_tab_status(&pairs);
-                    if let Some(n) = background_tasks_arg(args) {
-                        p.own_mut().set_tab_background_tasks(n);
+                    let update = crate::tabstatus::Update {
+                        pairs: parsed.pairs,
+                        expires_on: parsed.expires_on,
+                        fallback: parsed.fallback,
+                        background_tasks: parsed.background_tasks,
+                    };
+                    p.own_mut().apply_tab_status_update(update);
+                    if let Some(prog) = parsed.progress {
+                        p.own_mut().set_progress(prog);
+                        p.own_mut().tab_status_progress_reported(prog);
+                        took_progress = true;
                     }
                 }
-                self.redraw_all();
+                if took_progress {
+                    self.take_requests();
+                }
+                self.tools_changed();
                 self.redraw();
                 HostOutcome::Done(Value::Null)
             }

@@ -34,6 +34,7 @@ pub struct Update {
     pub text_color: Option<String>,
     pub detail: Option<String>,
     pub background_tasks: Option<i64>,
+    pub expires_on_progress_end: bool,
 }
 
 impl Update {
@@ -56,6 +57,13 @@ impl Update {
         }
         if let Some(n) = self.background_tasks {
             args.push(format!("background_tasks: {n}"));
+        }
+        if self.expires_on_progress_end {
+            args.push("expires_on: \"progress-end\"".to_string());
+            args.push(format!("then_status: {}", q("idle")));
+            args.push(format!("then_text_color: {}", q(IDLE_TEXT)));
+            args.push(format!("then_dot_color: {}", q(IDLE_DOT)));
+            args.push("then_detail: \"\"".to_string());
         }
         format!("iterm2.set_status({})", args.join(", "))
     }
@@ -94,8 +102,14 @@ pub fn map(event: &Value, stored: &mut dyn FnMut() -> i64) -> Option<Update> {
     let mut u = Update::default();
     let last_message = |e: &Value| text(e, "last_assistant_message").map_or_else(String::new, |m| condense(m, DETAIL_LIMIT));
     match name {
-        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => u.working(String::new()),
-        "PermissionRequest" => u.paint("waiting", WAITING, WAITING, permission_detail(event)),
+        "UserPromptSubmit" | "PreToolUse" | "PostToolUse" => {
+            u.working(String::new());
+            u.expires_on_progress_end = true;
+        }
+        "PermissionRequest" => {
+            u.paint("waiting", WAITING, WAITING, permission_detail(event));
+            u.expires_on_progress_end = true;
+        }
         "Notification" => {
             let kind = text(event, "notification_type");
             if kind == Some("idle_prompt") {
@@ -108,6 +122,7 @@ pub fn map(event: &Value, stored: &mut dyn FnMut() -> i64) -> Option<Update> {
             } else {
                 let detail = if kind == Some("permission_prompt") { None } else { text(event, "message").map(|m| condense(m, DETAIL_LIMIT)) };
                 u.paint("waiting", WAITING, WAITING, detail);
+                u.expires_on_progress_end = true;
             }
         }
         "Stop" => {
@@ -123,6 +138,7 @@ pub fn map(event: &Value, stored: &mut dyn FnMut() -> i64) -> Option<Update> {
             u.background_tasks = Some(remaining);
             if remaining > 0 {
                 u.working(background_detail(remaining));
+                u.expires_on_progress_end = true;
             }
         }
         "StopFailure" => {
@@ -363,16 +379,20 @@ mod tests {
     }
 
     fn upd(status: &str, dot: &str, text: &str, detail: Option<&str>, tasks: Option<i64>) -> Update {
-        Update { status: Some(status.into()), dot_color: Some(dot.into()), text_color: Some(text.into()), detail: detail.map(str::to_string), background_tasks: tasks }
+        Update { status: Some(status.into()), dot_color: Some(dot.into()), text_color: Some(text.into()), detail: detail.map(str::to_string), background_tasks: tasks, expires_on_progress_end: false }
+    }
+
+    fn turn(status: &str, dot: &str, text: &str, detail: Option<&str>, tasks: Option<i64>) -> Update {
+        Update { expires_on_progress_end: true, ..upd(status, dot, text, detail, tasks) }
     }
 
     #[test]
     fn events_follow_iterm2() {
         for name in ["UserPromptSubmit", "PreToolUse", "PostToolUse"] {
-            assert_eq!(mapped(json!({"hook_event_name": name})), (Some(upd("working", WORKING, WORKING, Some(""), None)), 0), "{name}");
+            assert_eq!(mapped(json!({"hook_event_name": name})), (Some(turn("working", WORKING, WORKING, Some(""), None)), 0), "{name}");
         }
         let ask = json!({"hook_event_name": "PermissionRequest", "tool_name": "Bash", "tool_input": {"command": "ls"}});
-        assert_eq!(mapped(ask).0, Some(upd("waiting", WAITING, WAITING, Some("Allow Bash: ls?"), None)));
+        assert_eq!(mapped(ask).0, Some(turn("waiting", WAITING, WAITING, Some("Allow Bash: ls?"), None)));
         assert_eq!(mapped(json!({"hook_event_name": "PermissionRequest", "tool_name": "ExitPlanMode"})).0.unwrap().detail.as_deref(), Some("Review proposed plan?"));
         let q = json!({"hook_event_name": "PermissionRequest", "tool_name": "AskUserQuestion", "tool_input": {"questions": [{"question": "One  ?"}, {"question": "Two\n?"}]}});
         assert_eq!(mapped(q).0.unwrap().detail.as_deref(), Some("One ? Two ?"));
@@ -382,9 +402,9 @@ mod tests {
         let done = json!({"hook_event_name": "Notification", "notification_type": "idle_prompt", "background_tasks": [], "last_assistant_message": "Done.\n\nAll good"});
         assert_eq!(mapped(done), (Some(upd("idle", IDLE_DOT, IDLE_TEXT, Some("Done. All good"), None)), 0));
         let other = json!({"hook_event_name": "Notification", "notification_type": "other", "message": "Need input"});
-        assert_eq!(mapped(other).0, Some(upd("waiting", WAITING, WAITING, Some("Need input"), None)));
+        assert_eq!(mapped(other).0, Some(turn("waiting", WAITING, WAITING, Some("Need input"), None)));
         let perm = json!({"hook_event_name": "Notification", "notification_type": "permission_prompt", "message": "m"});
-        assert_eq!(mapped(perm).0, Some(upd("waiting", WAITING, WAITING, None, None)));
+        assert_eq!(mapped(perm).0, Some(turn("waiting", WAITING, WAITING, None, None)));
         // Stop.
         let stop = json!({"hook_event_name": "Stop", "background_tasks": [{"status": "running"}, {"status": "completed"}]});
         assert_eq!(mapped(stop), (Some(upd("working", WORKING, WORKING, Some("1 background task running"), Some(1))), 0));
@@ -393,7 +413,7 @@ mod tests {
         // SubagentStop.
         assert_eq!(mapped(json!({"hook_event_name": "SubagentStop"})), (None, 0));
         let sub = json!({"hook_event_name": "SubagentStop", "agent_id": "a1", "background_tasks": [{"id": "a1"}, {"id": "b"}]});
-        assert_eq!(mapped(sub).0, Some(upd("working", WORKING, WORKING, Some("1 background task running"), Some(1))));
+        assert_eq!(mapped(sub).0, Some(turn("working", WORKING, WORKING, Some("1 background task running"), Some(1))));
         let sub = json!({"hook_event_name": "SubagentStop", "agent_id": "a1", "background_tasks": [{"id": "a1"}]});
         assert_eq!(mapped(sub).0, Some(Update { background_tasks: Some(0), ..Default::default() }));
         // StopFailure reads the stored count without a list.

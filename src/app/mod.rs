@@ -2643,6 +2643,10 @@ pub fn run() {
             banners.set("globals", format!("Could not save settings: {e}"));
         }
     }
+    if crate::status_tool::migrate_globals(&mut globals)
+        && let Err(e) = globals.save() {
+            banners.set("globals", format!("Could not save settings: {e}"));
+        }
     // The Script Console starts with the Automatic Profile Switching entry while its logging
     // is on (`SH:340-351`).
     let aps_logging = globals.bool(aps_ui::LOG_KEY);
@@ -6594,6 +6598,12 @@ impl App {
                     p.clear_selection();
                 }
             if self.tmux_key_by_name(sender, key) {
+                if let Some(p) = self.panes.get_mut(&sender)
+                    && p.own_mut().acknowledge_status_key()
+                {
+                    self.tools_changed();
+                    self.redraw();
+                }
                 return;
             }
             self.user_write(sender, &bytes, crate::broadcast::Write::Key);
@@ -8587,6 +8597,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.tick_bell();
         let badge_due = self.tick_badge();
         let activity = self.tick_activity();
+        let tab_status_due = self.tick_tab_status();
         self.tick_status_change();
         let idle_codes = self.tick_idle_codes();
         let status_bars = self.tick_status_bars();
@@ -8728,7 +8739,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return event_loop.set_control_flow(flow);
             }
         }
-        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due];
+        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();

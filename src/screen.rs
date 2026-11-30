@@ -379,6 +379,8 @@ pub struct Screen {
     pub porthole_wide_default: bool,
     /// OSC 21337: what the pane's program says it is doing.
     pub tab_status: crate::tabstatus::Status,
+    /// Expiration and acknowledgment state for `tab_status`.
+    pub(crate) tab_status_ctl: crate::tabstatus::Controller,
     /// When `tab_status` last changed: a tick shared by every screen, so it also orders
     /// changes across panes (Session Status' "older first", its snooze, and the tool's
     /// refresh). 0 until the first change.
@@ -699,7 +701,15 @@ impl Screen {
     /// Applies OSC 21337 or Set Tab Status fields (`tabstatus::Status::apply`); a change moves
     /// `tab_status_gen`. True when something changed.
     pub fn apply_tab_status(&mut self, pairs: &[(String, String)]) -> bool {
-        let changed = self.tab_status.apply(pairs);
+        self.apply_tab_status_update(crate::tabstatus::Update { pairs: pairs.to_vec(), ..Default::default() })
+    }
+
+    /// Applies an update with optional expiration and fallback; a change moves `tab_status_gen`.
+    pub fn apply_tab_status_update(&mut self, update: crate::tabstatus::Update) -> bool {
+        if update.asserts_status() {
+            self.tab_status_ctl.clear_acknowledged();
+        }
+        let changed = self.tab_status_ctl.apply(&mut self.tab_status, update);
         if changed {
             self.tab_status_changed();
         }
@@ -708,19 +718,73 @@ impl Screen {
 
     /// Stores the status's background task count; a change moves `tab_status_gen`.
     pub fn set_tab_background_tasks(&mut self, n: i64) -> bool {
-        let changed = self.tab_status.set_background_tasks(n);
+        self.set_tab_background_tasks_at(n, std::time::Instant::now())
+    }
+
+    /// Stores the status's background task count at `now`, releasing any held expiration if due.
+    pub fn set_tab_background_tasks_at(&mut self, n: i64, now: std::time::Instant) -> bool {
+        let changed = self.tab_status_ctl.set_background_tasks(&mut self.tab_status, n, now);
         if changed {
             self.tab_status_changed();
         }
         changed
     }
 
+    /// Records an explicit OSC 9;4 or `set_status(progress:)` state for expiring statuses.
+    pub fn tab_status_progress_reported(&mut self, p: crate::progress::Progress) {
+        self.tab_status_ctl.progress_protocol_did_report(&self.tab_status, p, std::time::Instant::now());
+    }
+
+    /// Fires a pending status expiration if its head start has elapsed; returns true on change.
+    pub fn tick_tab_status(&mut self, now: std::time::Instant) -> bool {
+        let changed = self.tab_status_ctl.tick(&mut self.tab_status, now);
+        if changed {
+            self.tab_status_ctl.clear_acknowledged();
+            self.tab_status_changed();
+        }
+        changed
+    }
+
+    /// Next pending status expiration deadline, if any.
+    pub fn tab_status_deadline(&self) -> Option<std::time::Instant> {
+        self.tab_status_ctl.deadline()
+    }
+
+    /// Keypress in a `done` or `error` session turns it `idle` as an acknowledgment (`49936d3a5`).
+    pub fn acknowledge_status_key(&mut self) -> bool {
+        if self.tab_status_ctl.user_did_press_key(&mut self.tab_status) {
+            self.tab_status_changed();
+            self.tab_status_ctl.mark_acknowledged(self.tab_status_gen);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// True if the current status generation came from a keypress acknowledgment (`84dc60625`).
+    pub fn status_is_acknowledged(&self) -> bool {
+        self.tab_status_ctl.is_acknowledged(self.tab_status_gen)
+    }
+
+    /// Adopts a status restored from a saved arrangement and bumps `tab_status_gen` (`87d83b8f2`).
+    pub fn restore_tab_status(&mut self, restored: crate::tabstatus::Status) {
+        self.tab_status = restored;
+        self.tab_status_ctl.clear(&mut self.tab_status);
+        self.tab_status_ctl.clear_acknowledged();
+        self.tab_status_changed();
+    }
+
     /// Clears an active status and its background count (a new prompt); an inactive status, a
-    /// count alone included, stays (`PTYSession.m:25702-25705`).
+    /// count alone included, stays (`PTYSession.m:25702-25705`), though any armed expiration is
+    /// still cleared so it cannot resurrect later.
     pub(crate) fn clear_tab_status(&mut self) {
         if self.tab_status.is_active() {
             self.tab_status = crate::tabstatus::Status::default();
+            self.tab_status_ctl.clear(&mut self.tab_status);
+            self.tab_status_ctl.clear_acknowledged();
             self.tab_status_changed();
+        } else if self.tab_status.expires_on.is_some() {
+            self.tab_status_ctl.clear(&mut self.tab_status);
         }
     }
 
@@ -790,6 +854,7 @@ impl Screen {
             trusted: true,
             dnd: Default::default(),
             tab_status: crate::tabstatus::Status::default(),
+            tab_status_ctl: crate::tabstatus::Controller::default(),
             tab_status_gen: 0,
             blocks: crate::blocks::Blocks::default(),
             buttons: crate::blocks::Buttons::default(),
@@ -3044,7 +3109,11 @@ impl Screen {
         self.copy = Default::default();
         self.dnd = Default::default();
         self.kitty.pending = None;
-        self.tab_status = Default::default();
+        let had_status = !self.tab_status.is_empty() || self.tab_status.expires_on.is_some();
+        self.tab_status_ctl.program_did_exit(&mut self.tab_status);
+        if had_status {
+            self.tab_status_changed();
+        }
         // A dead program's OSC 9;4 bar goes with it (13p seam S8, P21), through the one setter so
         // the window redraws.
         self.set_progress(crate::progress::Progress::Stopped);

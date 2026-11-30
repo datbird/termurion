@@ -177,6 +177,7 @@ impl App {
         {
             crate::restore_state::save_bidi_state(t, s.bidi_explicit, s.bidi_dir());
             crate::restore_state::save_progress(t, s.progress);
+            crate::restore_state::save_tab_status(t, &s.tab_status);
         }
         drop(s);
         if let (Some((key, text)), Some(t)) = (saved, v.as_table_mut()) {
@@ -788,6 +789,11 @@ impl App {
                                 let generation = p.own().progress_gen;
                                 p.progress_gen_seen = generation;
                                 p.progress_timeout.report(Instant::now(), self.progress_timeout_secs);
+                            }
+                            if let Some(restored_status) = crate::restore_state::load_tab_status(&session) {
+                                let text = restored_status.status.clone();
+                                p.own_mut().restore_tab_status(restored_status);
+                                self.last_status.insert(id, text);
                             }
                         }
                         if archive {

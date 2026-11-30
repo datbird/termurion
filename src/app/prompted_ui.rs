@@ -417,6 +417,9 @@ impl App {
         if let Some(pr) = self.store.get(&p.profile) {
             v.session.insert("profileName", pr.name());
         }
+        if let Some(status) = &s.tab_status.status {
+            v.session.insert("status", status.clone());
+        }
         for (k, val) in &s.shell.vars {
             v.user.insert(k.clone(), val.clone());
         }

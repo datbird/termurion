@@ -66,6 +66,70 @@ pub fn xterm_color(s: &str) -> Option<Rgb> {
     Some(Rgb { r: lead(0)?, g: lead(1)?, b: lead(2)? })
 }
 
+/// Why a status that was true when it was set can stop being true on its own
+/// (`VT100TabStatusExpirationReason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExpiresOn {
+    ProgressEnd,
+}
+
+/// An incremental update from OSC 21337 or `iterm2.set_status`, carrying visible fields,
+/// background task count, and optional expiration with fallback (`VT100TabStatusUpdate`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Update {
+    pub pairs: Vec<(String, String)>,
+    pub expires_on: Option<ExpiresOn>,
+    pub fallback: Option<Vec<(String, String)>>,
+    pub background_tasks: Option<i64>,
+}
+
+impl Update {
+    /// Clears all visible status fields while leaving background tasks untouched.
+    pub fn clear() -> Vec<(String, String)> {
+        ["indicator", "status", "status-color", "detail"].into_iter().map(|k| (k.to_string(), String::new())).collect()
+    }
+
+    /// True when the update asserts something about the session's status (visible fields or
+    /// expiration), rather than only parking bookkeeping (`VT100TabStatusUpdate.assertsStatus`).
+    pub fn asserts_status(&self) -> bool {
+        !self.pairs.is_empty() || self.expires_on.is_some()
+    }
+
+    /// Parses an OSC 21337 payload, including `expires-on` and `then-*` fallback fields
+    /// (`VT100Terminal.tabStatusUpdateForOSC21337Payload:`).
+    pub fn parse_osc(payload: &str) -> Self {
+        let mut out = Update::default();
+        let mut fallback: Vec<(String, String)> = Vec::new();
+        for (k, v) in parse(payload) {
+            if k == "expires-on" {
+                out.expires_on = if v == "progress-end" { Some(ExpiresOn::ProgressEnd) } else { None };
+                continue;
+            }
+            if let Some(rest) = k.strip_prefix("then-") {
+                if Self::known_field(rest, &v) {
+                    fallback.push((rest.to_string(), v));
+                }
+                continue;
+            }
+            if matches!(k.as_str(), "indicator" | "status" | "status-color" | "detail") {
+                out.pairs.push((k, v));
+            }
+        }
+        if out.expires_on == Some(ExpiresOn::ProgressEnd) {
+            out.fallback = Some(if fallback.is_empty() { Self::clear() } else { fallback });
+        }
+        out
+    }
+
+    fn known_field(key: &str, value: &str) -> bool {
+        match key {
+            "indicator" | "status-color" => value.is_empty() || xterm_color(value).is_some(),
+            "status" | "detail" => true,
+            _ => false,
+        }
+    }
+}
+
 /// A pane's status. Each field is absent until set.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Status {
@@ -76,7 +140,11 @@ pub struct Status {
     /// Claude Code's still-running background tasks, kept for a later idle prompt
     /// (`iTermSessionTabStatus.backgroundTaskCount`): RAM only, never part of what a status shows.
     pub background_tasks: i64,
+    /// When this status stops being true on its own (`VT100TabStatusExpirationReason`).
+    pub expires_on: Option<ExpiresOn>,
 }
+
+pub type TabStatus = Status;
 
 impl Status {
     /// Stores the background task count (`max(0, n)`); true when it changed.
@@ -88,9 +156,9 @@ impl Status {
     }
 
     /// Applies fields: a missing key leaves its field, an empty value clears it, a value sets
-    /// it; unknown keys are ignored. True when something changed.
+    /// it; unknown keys are ignored. True when something visible changed.
     pub fn apply(&mut self, pairs: &[(String, String)]) -> bool {
-        let before = self.clone();
+        let before = (self.indicator.clone(), self.status.clone(), self.status_color.clone(), self.detail.clone());
         for (k, v) in pairs {
             let field = match k.as_str() {
                 "indicator" => &mut self.indicator,
@@ -101,13 +169,13 @@ impl Status {
             };
             *field = (!v.is_empty()).then(|| v.clone());
         }
-        *self != before
+        (self.indicator.as_ref(), self.status.as_ref(), self.status_color.as_ref(), self.detail.as_ref()) != (before.0.as_ref(), before.1.as_ref(), before.2.as_ref(), before.3.as_ref())
     }
 
-    /// No text, indicator, color or detail; the background count is not part of a status
-    /// (`hasActiveStatus` ignores it).
+    /// No text, indicator, color or detail; the background count and expiration are not part of
+    /// a visible status (`hasActiveStatus` ignores them).
     pub fn is_empty(&self) -> bool {
-        Status { background_tasks: 0, ..self.clone() } == Status::default()
+        self.indicator.is_none() && self.status.is_none() && self.status_color.is_none() && self.detail.is_none()
     }
 
     /// Text or an indicator is set: a color or a detail alone is no status
@@ -117,8 +185,170 @@ impl Status {
     }
 }
 
+/// Governs a session's tab status expiration and keypress acknowledgment (`iTermTabStatusController`).
+#[derive(Clone, Debug)]
+pub struct Controller {
+    progress_end_delay: std::time::Duration,
+    armed_fallback: Option<Vec<(String, String)>>,
+    generation: u64,
+    progress_was_running: bool,
+    head_start_elapsed: bool,
+    operation_end_generation: u64,
+    pending_deadline: Option<std::time::Instant>,
+    acknowledged_gen: Option<u64>,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            progress_end_delay: std::time::Duration::from_secs(3),
+            armed_fallback: None,
+            generation: 0,
+            progress_was_running: false,
+            head_start_elapsed: false,
+            operation_end_generation: 0,
+            pending_deadline: None,
+            acknowledged_gen: None,
+        }
+    }
+}
+
+impl Controller {
+    /// Applies `update` to `status`; returns true when visible fields or background tasks changed.
+    pub fn apply(&mut self, status: &mut Status, update: Update) -> bool {
+        let asserts = update.asserts_status();
+        if asserts {
+            let previous_was_held = status.expires_on.is_some() && self.head_start_elapsed && self.generation == self.operation_end_generation && status.background_tasks > 0;
+            self.armed_fallback = None;
+            status.expires_on = update.expires_on;
+            if update.expires_on == Some(ExpiresOn::ProgressEnd) {
+                self.armed_fallback = update.fallback.or_else(|| Some(Update::clear()));
+            }
+            self.pending_deadline = None;
+            self.generation = self.generation.wrapping_add(1);
+            if previous_was_held && status.expires_on.is_some() {
+                self.operation_end_generation = self.generation;
+            }
+        }
+        let mut changed = status.apply(&update.pairs);
+        if let Some(n) = update.background_tasks {
+            changed |= status.set_background_tasks(n);
+            if !asserts && self.head_start_elapsed && self.generation == self.operation_end_generation {
+                changed |= self.expire_now(status);
+            }
+        }
+        changed
+    }
+
+    /// Updates `background_tasks` as bookkeeping at `now`, releasing a held expiration if due.
+    pub fn set_background_tasks(&mut self, status: &mut Status, n: i64, now: std::time::Instant) -> bool {
+        let expired = self.tick(status, now);
+        let mut changed = status.set_background_tasks(n);
+        if self.head_start_elapsed && self.generation == self.operation_end_generation {
+            changed |= self.expire_now(status);
+        }
+        expired || changed
+    }
+
+    /// Records a progress protocol state (`progressProtocolDidReport:`); only explicit OSC 9;4
+    /// (and `set_status` `progress`) belong here, never screen reset or bar timeout.
+    pub fn progress_protocol_did_report(&mut self, status: &Status, p: crate::progress::Progress, now: std::time::Instant) {
+        if !Self::ends_operation(p) {
+            self.progress_was_running = true;
+            self.head_start_elapsed = false;
+            self.pending_deadline = None;
+            self.generation = self.generation.wrapping_add(1);
+            return;
+        }
+        if !self.progress_was_running {
+            return;
+        }
+        self.progress_was_running = false;
+        self.generation = self.generation.wrapping_add(1);
+        self.operation_end_generation = self.generation;
+        if status.expires_on == Some(ExpiresOn::ProgressEnd) {
+            self.pending_deadline = Some(now + self.progress_end_delay);
+        }
+    }
+
+    /// Fires a pending expiration once its head start has elapsed; returns true if `status` changed.
+    pub fn tick(&mut self, status: &mut Status, now: std::time::Instant) -> bool {
+        if self.pending_deadline.is_some_and(|d| now >= d) {
+            self.pending_deadline = None;
+            self.head_start_elapsed = true;
+            return self.expire_now(status);
+        }
+        false
+    }
+
+    pub fn deadline(&self) -> Option<std::time::Instant> {
+        self.pending_deadline
+    }
+
+    /// Clears any armed expiration without dropping `progress_was_running`.
+    pub fn clear(&mut self, status: &mut Status) {
+        self.armed_fallback = None;
+        self.pending_deadline = None;
+        self.generation = self.generation.wrapping_add(1);
+        status.expires_on = None;
+    }
+
+    /// Resets all status and progress-protocol tracking when the program exits.
+    pub fn program_did_exit(&mut self, status: &mut Status) {
+        *status = Status::default();
+        self.armed_fallback = None;
+        self.pending_deadline = None;
+        self.generation = self.generation.wrapping_add(1);
+        self.progress_was_running = false;
+        self.head_start_elapsed = false;
+        self.operation_end_generation = 0;
+        self.acknowledged_gen = None;
+    }
+
+    /// Typing in a session showing `done` or `error` turns it `idle`, keeping `detail`
+    /// (`TabStatusController.userDidPressKey`).
+    pub fn user_did_press_key(&mut self, status: &mut Status) -> bool {
+        let Some(text) = status.status.as_deref() else { return false };
+        if !matches!(text.to_lowercase().as_str(), "done" | "error") {
+            return false;
+        }
+        let pairs = vec![
+            ("status".to_string(), "idle".to_string()),
+            ("indicator".to_string(), "#00d75f".to_string()),
+            ("status-color".to_string(), "#888888".to_string()),
+        ];
+        self.apply(status, Update { pairs, ..Default::default() })
+    }
+
+    pub fn mark_acknowledged(&mut self, generation: u64) {
+        self.acknowledged_gen = Some(generation);
+    }
+
+    pub fn clear_acknowledged(&mut self) {
+        self.acknowledged_gen = None;
+    }
+
+    pub fn is_acknowledged(&self, current_gen: u64) -> bool {
+        self.acknowledged_gen == Some(current_gen)
+    }
+
+    fn ends_operation(p: crate::progress::Progress) -> bool {
+        use crate::progress::Progress;
+        matches!(p, Progress::Stopped | Progress::Error | Progress::ErrorAt(_))
+    }
+
+    fn expire_now(&mut self, status: &mut Status) -> bool {
+        if status.expires_on != Some(ExpiresOn::ProgressEnd) || status.background_tasks != 0 {
+            return false;
+        }
+        let Some(fallback) = self.armed_fallback.take() else { return false };
+        status.expires_on = None;
+        status.apply(&fallback)
+    }
+}
+
 /// iTerm2's default priority patterns, highest first.
-pub const PRIORITIES: [&str; 3] = ["wait", "work", "idle"];
+pub const PRIORITIES: [&str; 5] = ["wait", "done", "error", "work", "idle"];
 
 /// The status a tab shows: the focused pane's if it has one, else the other panes' status
 /// whose text matches the earliest priority pattern (case-insensitive substring). A status
@@ -291,5 +521,132 @@ mod tests {
         let mut sc = Screen::new(20, 4);
         sc.feed(b"\x1b]21337;status=busy\x07\x1b]133;A;k=s\x07\x1b]133;P;k=c\x07");
         assert_eq!(sc.tab_status.status.as_deref(), Some("busy"));
+    }
+
+    #[test]
+    fn typing_in_a_done_session_turns_it_idle_without_notifying() {
+        let mut sc = Screen::new(20, 4);
+        sc.feed(b"\x1b]21337;status=done;indicator=#00d75f;detail=All tests pass\x07");
+        assert_eq!(sc.tab_status.status.as_deref(), Some("done"));
+        assert!(sc.acknowledge_status_key());
+        assert_eq!(sc.tab_status.status.as_deref(), Some("idle"));
+        assert_eq!(sc.tab_status.detail.as_deref(), Some("All tests pass"));
+        assert_eq!(sc.tab_status.indicator.as_deref(), Some("#00d75f"));
+        assert_eq!(sc.tab_status.status_color.as_deref(), Some("#888888"));
+        assert!(sc.status_is_acknowledged());
+
+        // Error also turns idle on keypress.
+        sc.feed(b"\x1b]21337;status=error\x07");
+        assert!(!sc.status_is_acknowledged(), "a new program report clears the acknowledgment mark");
+        assert!(sc.acknowledge_status_key());
+        assert_eq!(sc.tab_status.status.as_deref(), Some("idle"));
+        assert!(sc.status_is_acknowledged());
+
+        // Other statuses and absent statuses stay alone.
+        for text in ["working", "waiting", "idle", "Deploying"] {
+            sc.feed(format!("\x1b]21337;status={text}\x07").as_bytes());
+            let before = sc.tab_status_gen;
+            assert!(!sc.acknowledge_status_key(), "{text}");
+            assert_eq!(sc.tab_status.status.as_deref(), Some(text));
+            assert_eq!(sc.tab_status_gen, before);
+        }
+        let mut empty = Screen::new(20, 4);
+        assert!(!empty.acknowledge_status_key());
+        assert!(empty.tab_status.is_empty());
+    }
+
+    #[test]
+    fn a_status_expires_when_its_progress_ends() {
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut sc = Screen::new(20, 4);
+        sc.feed(b"\x1b]21337;status=working;expires-on=progress-end;then-status=idle;then-detail=\x07");
+        assert_eq!(sc.tab_status.expires_on, Some(ExpiresOn::ProgressEnd));
+
+        // Stop without prior running does nothing.
+        sc.feed(b"\x1b]9;4;0\x07");
+        assert!(!sc.tick_tab_status(t0 + Duration::from_secs(10)));
+        assert_eq!(sc.tab_status.status.as_deref(), Some("working"));
+
+        // Indeterminate then stopped expires after 3s head start.
+        sc.feed(b"\x1b]9;4;3\x07");
+        sc.feed(b"\x1b]9;4;0\x07");
+        assert!(!sc.tick_tab_status(t0 + Duration::from_secs(2)));
+        assert_eq!(sc.tab_status.status.as_deref(), Some("working"));
+        assert!(sc.tick_tab_status(t0 + Duration::from_secs(4)));
+        assert_eq!(sc.tab_status.status.as_deref(), Some("idle"));
+        assert_eq!(sc.tab_status.expires_on, None);
+
+        // Background tasks hold expiration past head start and release when 0.
+        sc.feed(b"\x1b]21337;status=working;expires-on=progress-end\x07");
+        sc.set_tab_background_tasks(2);
+        sc.feed(b"\x1b]9;4;3\x07\x1b]9;4;0\x07");
+        assert!(!sc.tick_tab_status(t0 + Duration::from_secs(4)));
+        assert_eq!(sc.tab_status.status.as_deref(), Some("working"));
+        sc.set_tab_background_tasks_at(0, t0 + Duration::from_secs(5));
+        assert!(sc.tab_status.is_empty(), "no then-* clears the status");
+
+        // Error ends the operation; paused and percentage do not.
+        sc.feed(b"\x1b]21337;status=working;expires-on=progress-end;then-status=idle\x07");
+        sc.feed(b"\x1b]9;4;3\x07\x1b]9;4;4;50\x07");
+        assert!(!sc.tick_tab_status(t0 + Duration::from_secs(10)));
+        assert_eq!(sc.tab_status.status.as_deref(), Some("working"));
+        sc.feed(b"\x1b]9;4;2\x07");
+        assert!(sc.tick_tab_status(t0 + Duration::from_secs(14)));
+        assert_eq!(sc.tab_status.status.as_deref(), Some("idle"));
+
+        // cc_status scopes turn statuses to the turn.
+        let u = crate::cc_status::map(&serde_json::json!({"hook_event_name": "PreToolUse"}), &mut || 0).unwrap();
+        assert!(u.expires_on_progress_end);
+        assert!(u.invocation().contains("expires_on: \"progress-end\""));
+        let stop = crate::cc_status::map(&serde_json::json!({"hook_event_name": "Stop"}), &mut || 0).unwrap();
+        assert!(!stop.expires_on_progress_end);
+    }
+
+    #[test]
+    fn an_unknown_expires_on_is_refused_with_iterm2s_text() {
+        use std::collections::BTreeMap;
+        let args = |pairs: &[(&str, &str)]| -> BTreeMap<String, crate::expr::Value> {
+            pairs.iter().map(|(k, v)| (k.to_string(), serde_json::json!(v))).collect()
+        };
+        let err = crate::builtin_fns::parse_set_status(&args(&[("expires_on", "tomorrow")])).unwrap_err();
+        assert_eq!(err, "Unknown expires_on \u{201c}tomorrow\u{201d}. The only supported value is progress-end.");
+        let err = crate::builtin_fns::parse_set_status(&args(&[("then_status", "idle")])).unwrap_err();
+        assert_eq!(err, "The then_ arguments only mean something with expires_on, which was not given.");
+        let err = crate::builtin_fns::parse_set_status(&args(&[("progress", "half")])).unwrap_err();
+        assert_eq!(err, "Unknown progress \u{201c}half\u{201d}. The supported values are running and stopped.");
+        let ok = crate::builtin_fns::parse_set_status(&args(&[("status", "working"), ("expires_on", "progress-end"), ("then_status", "idle"), ("progress", "running")])).unwrap();
+        assert_eq!(ok.expires_on, Some(ExpiresOn::ProgressEnd));
+        assert_eq!(ok.progress, Some(crate::progress::Progress::Indeterminate));
+    }
+
+    #[test]
+    fn a_restored_status_shows_on_the_tab() {
+        let mut saved = toml::Table::new();
+        let st = Status {
+            indicator: Some("#ff9500".into()),
+            status: Some("working".into()),
+            status_color: Some("#ff9500".into()),
+            detail: Some("running tests".into()),
+            background_tasks: 3,
+            expires_on: Some(ExpiresOn::ProgressEnd),
+        };
+        crate::restore_state::save_tab_status(&mut saved, &st);
+        let restored = crate::restore_state::load_tab_status(&toml::Value::Table(saved)).expect("restored tab status");
+        assert_eq!(restored.indicator.as_deref(), Some("#ff9500"));
+        assert_eq!(restored.status.as_deref(), Some("working"));
+        assert_eq!(restored.status_color.as_deref(), Some("#ff9500"));
+        assert_eq!(restored.detail.as_deref(), Some("running tests"));
+        assert_eq!(restored.background_tasks, 0, "background tasks are RAM only");
+        assert_eq!(restored.expires_on, None, "expiration is not restored");
+
+        let mut sc = Screen::new(20, 4);
+        assert_eq!(sc.tab_status_gen, 0);
+        sc.restore_tab_status(restored);
+        assert!(sc.tab_status_gen > 0, "adopting a restored status notifies listeners");
+        assert_eq!(sc.tab_status.status.as_deref(), Some("working"));
+
+        let arrange = include_str!("app/arrange_ui.rs");
+        assert!(arrange.contains("save_tab_status") && arrange.contains("load_tab_status") && arrange.contains("restore_tab_status"));
     }
 }
