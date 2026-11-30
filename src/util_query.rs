@@ -300,7 +300,7 @@ pub fn read_stanza(next: &mut dyn FnMut() -> Option<u8>) -> String {
 pub fn it2ul(args: &[String], io: &mut Io) -> i32 {
     let location = args.first().cloned().unwrap_or_else(|| io.cwd.to_string_lossy().into_owned());
     // Termurion never lets a program open a network path for it (implementer rule).
-    if !util_cli::may_open(&util_cli::join_local(&io.cwd, &location)) {
+    if crate::prompted::network_path(util_cli::local_form(&location)) || !util_cli::may_open(&util_cli::join_local(&io.cwd, &location)) {
         put(io.err, &format!("Fatal error: {location}: network paths are not supported\n"));
         return 1;
     }
@@ -756,13 +756,15 @@ mod tests {
         assert!(h.out.is_empty() && h.runs.is_empty());
         assert!(h.tty.modes.is_empty() && !h.tty.restored, "no console mode is set before the refusal");
         assert_eq!(text(&h.err), "Fatal error: \\\\host\\share: network paths are not supported\n");
-        // A verbatim local destination is local; verbatim UNC and GLOBALROOT forms are not.
-        let verbatim = format!("\\\\?\\{loc}");
-        let mut h = console(b"ok\nQUJD\r\r");
-        h.answers = [ok(version), ok("")].into();
-        assert_eq!(h.run("it2ul", &[verbatim.as_str()]), 0);
-        assert_eq!(h.runs.len(), 2, "tar runs");
-        assert_eq!(h.runs[1].args, ["-x", "-z", "-C", verbatim.as_str(), "-f", "-"]);
+        // A verbatim local destination is local on Windows; verbatim UNC and GLOBALROOT forms are not.
+        if crate::platform::IS_WINDOWS {
+            let verbatim = format!("\\\\?\\{loc}");
+            let mut h = console(b"ok\nQUJD\r\r");
+            h.answers = [ok(version), ok("")].into();
+            assert_eq!(h.run("it2ul", &[verbatim.as_str()]), 0);
+            assert_eq!(h.runs.len(), 2, "tar runs");
+            assert_eq!(h.runs[1].args, ["-x", "-z", "-C", verbatim.as_str(), "-f", "-"]);
+        }
         for refused in ["\\\\?\\UNC\\host\\share", "\\\\?\\GLOBALROOT\\Device\\Mup\\host\\share"] {
             let mut h = console(b"ok\nQUJD\r\r");
             h.answers = [ok(version), ok("")].into();

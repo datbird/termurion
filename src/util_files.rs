@@ -780,7 +780,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("sub").join("x.txt"), b"hello\n").unwrap();
         let mut h = harness(&dir);
-        assert_eq!(h.run("it2dl", &["sub\\x.txt"]), 0);
+        assert_eq!(h.run("it2dl", &[crate::platform::by_os("sub\\x.txt", "sub/x.txt")]), 0);
         assert!(text(&h.out).starts_with(&format!("\x1b]1337;File=name={};size=6:", b64(b"x.txt"))));
     }
 

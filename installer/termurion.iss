@@ -56,6 +56,7 @@ Source: "{#Rel}\termurion-host.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\termurion-git.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\termurion-utils.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\cc-status.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Rel}\it2.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"

@@ -36,10 +36,7 @@ fn copy_help(name: &str) -> String {
 fn arm_st(out: &mut dyn Write, pending: Option<&'static str>) {
     // The handler writes to the console handle directly: what is buffered goes first.
     let _ = out.flush();
-    #[cfg(windows)]
     crate::util_console::set_pending_st(pending);
-    #[cfg(not(windows))]
-    let _ = pending;
 }
 
 /// `print_osc; inosc=1; printf <body>; print_st; inosc=0`, one sequence at a time.
@@ -439,8 +436,14 @@ mod tests {
         // A verbatim local path, and a name with a space (the script's unquoted redirect would
         // refuse it; the port copies it).
         std::fs::write(dir.join("my notes.txt"), b"hello\n").unwrap();
-        let verbatim = format!("\\\\?\\{}", dir.join("notes.txt").display());
-        for arg in [verbatim.as_str(), "my notes.txt"] {
+        let abs = dir.join("notes.txt").display().to_string();
+        let mut args = vec![abs.as_str(), "my notes.txt"];
+        let verbatim;
+        if crate::platform::IS_WINDOWS {
+            verbatim = format!("\\\\?\\{abs}");
+            args.push(verbatim.as_str());
+        }
+        for arg in args {
             let mut h = harness(&dir, None);
             assert_eq!(h.run("it2copy", &[arg]), 0, "{arg}");
             assert_eq!(text(&h.out), "\x1b]1337;Copy=:aGVsbG8K\n\x07", "{arg}");

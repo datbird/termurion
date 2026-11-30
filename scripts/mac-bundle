@@ -21,7 +21,7 @@ ver=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 app=target/release/Termurion.app
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-cp target/release/termurion target/release/termurion-host "$app/Contents/MacOS/" || step copy
+cp target/release/termurion target/release/termurion-host target/release/termurion-git target/release/termurion-utils target/release/cc-status target/release/it2 "$app/Contents/MacOS/" || step copy
 sed -e "s|@BUNDLE_ID@|dev.termurion.Termurion|" -e "s|@VERSION@|$ver|" -e "s|@SHORT_VERSION@|${ver%%-*}|" \
   packaging/macos/Info.plist.in > "$app/Contents/Info.plist" || step plist
 # The icon: sizes 16 to 256 with their 2x, from the 256 art.
@@ -34,7 +34,9 @@ for s in 16 32 128 256; do
 done
 iconutil -c icns "$set_dir" -o "$app/Contents/Resources/Termurion.icns" || step icon
 # Sign inside out, then check.
-codesign --force --sign - "$app/Contents/MacOS/termurion-host" >&2 || step sign
+for bin in termurion-host termurion-git termurion-utils cc-status it2; do
+  codesign --force --sign - "$app/Contents/MacOS/$bin" >&2 || step sign
+done
 codesign --force --sign - --identifier dev.termurion.Termurion "$app" >&2 || step sign
 codesign --verify --deep --strict "$app" >&2 || step verify
 zip="target/release/Termurion-$ver-arm64.zip"

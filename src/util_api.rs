@@ -31,33 +31,54 @@ pub fn script() -> String {
 /// is never asked about any other, nor about a candidate that is a link to a share.
 pub fn python_candidates(path_var: &str, is_file: &dyn Fn(&Path) -> bool) -> Vec<Vec<String>> {
     let dirs: Vec<PathBuf> = crate::util_cli::path_dirs(path_var).collect();
-    let alias = |p: &Path| p.to_string_lossy().to_ascii_lowercase().replace('/', "\\").contains("\\windowsapps\\");
-    let usable = |p: &Path| !alias(p) && crate::util_cli::may_open(p) && is_file(p);
-    let mut out = Vec::new();
-    if let Some(py) = dirs.iter().map(|d| d.join("py.exe")).find(|p| usable(p)) {
-        out.push(vec![py.to_string_lossy().into_owned(), "-3".to_string()]);
-    }
-    for dir in &dirs {
-        for name in ["python.exe", "python3.exe"] {
-            let exe = dir.join(name);
-            if usable(&exe) {
-                out.push(vec![exe.to_string_lossy().into_owned()]);
+    if crate::platform::IS_WINDOWS {
+        let alias = |p: &Path| p.to_string_lossy().to_ascii_lowercase().replace('/', "\\").contains("\\windowsapps\\");
+        let usable = |p: &Path| !alias(p) && crate::util_cli::may_open(p) && is_file(p);
+        let mut out = Vec::new();
+        if let Some(py) = dirs.iter().map(|d| d.join("py.exe")).find(|p| usable(p)) {
+            out.push(vec![py.to_string_lossy().into_owned(), "-3".to_string()]);
+        }
+        for dir in &dirs {
+            for name in ["python.exe", "python3.exe"] {
+                let exe = dir.join(name);
+                if usable(&exe) {
+                    out.push(vec![exe.to_string_lossy().into_owned()]);
+                }
             }
         }
+        out
+    } else {
+        let usable = |p: &Path| crate::util_cli::may_open(p) && is_file(p);
+        let mut out = Vec::new();
+        for dir in &dirs {
+            for name in ["python3", "python"] {
+                let exe = dir.join(name);
+                if usable(&exe) {
+                    out.push(vec![exe.to_string_lossy().into_owned()]);
+                }
+            }
+        }
+        out
     }
-    out
 }
 
-/// Where the script is: beside the program (`utilities\it2api.exe`), else in the
-/// `utilities` folder beside it (`termurion-utils.exe it2api` beside termurion.exe).
+/// Where the script is: beside the program, in `utilities` beside it, or in the platform
+/// utilities folder (`config_dir()/utilities` on Unix).
 pub fn script_path(own_dir: &Path, is_file: &dyn Fn(&Path) -> bool) -> Option<PathBuf> {
     let file = crate::utilities::API_SCRIPT;
-    [own_dir.join(file), own_dir.join(crate::utilities::FOLDER).join(file)].into_iter().find(|p| is_file(p))
+    let folder = crate::platform::utilities::folder(own_dir).join(file);
+    [own_dir.join(file), own_dir.join(crate::utilities::FOLDER).join(file), folder]
+        .into_iter()
+        .find(|p| is_file(p))
 }
 
 /// What it2api prints when no Python 3 is found.
 pub fn no_python() -> String {
-    "it2api needs Python 3. Install it, then run:\n\n    $ py -m pip install iterm2\n".to_string()
+    if crate::platform::IS_WINDOWS {
+        "it2api needs Python 3. Install it, then run:\n\n    $ py -m pip install iterm2\n".to_string()
+    } else {
+        "it2api needs Python 3. Install it, then run:\n\n    $ python3 -m pip install iterm2\n".to_string()
+    }
 }
 
 /// What it2api prints when `it2api.py` is found neither beside the program in `dir` nor in
@@ -127,81 +148,117 @@ mod tests {
     }
 
     #[test]
-    fn python_follows_windows() {
-        let path = r"C:\Users\u\AppData\Local\Microsoft\WindowsApps;C:\Py312;C:\Windows";
-        let files = [r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python.exe", r"C:\Py312\python.exe", r"C:\Windows\py.exe"];
-        let is_file = |p: &Path| files.iter().any(|f| Path::new(f) == p);
-        assert_eq!(
-            python_candidates(path, &is_file),
-            vec![vec![r"C:\Windows\py.exe".to_string(), "-3".to_string()], vec![r"C:\Py312\python.exe".to_string()]]
-        );
-        assert!(python_candidates(path, &|_: &Path| false).is_empty());
-        // A py.exe under WindowsApps is never a candidate either.
-        let apps = r"C:\Users\u\AppData\Local\Microsoft\WindowsApps";
-        assert!(python_candidates(apps, &|_: &Path| true).is_empty(), "nothing under WindowsApps");
-        // The alias is recognized with forward slashes and in any case too.
-        for apps in [r"C:/Users/u/AppData/Local/Microsoft/WindowsApps", r"C:/Users/u/AppData/Local/Microsoft/windowsapps/", r"C:\Users\u\AppData\Local\Microsoft\WINDOWSAPPS"] {
-            assert!(python_candidates(apps, &|_: &Path| true).is_empty(), "nothing under {apps}");
+    fn python_follows_os() {
+        if crate::platform::IS_WINDOWS {
+            let path = r"C:\Users\u\AppData\Local\Microsoft\WindowsApps;C:\Py312;C:\Windows";
+            let files = [r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python.exe", r"C:\Py312\python.exe", r"C:\Windows\py.exe"];
+            let is_file = |p: &Path| files.iter().any(|f| Path::new(f) == p);
+            assert_eq!(
+                python_candidates(path, &is_file),
+                vec![vec![r"C:\Windows\py.exe".to_string(), "-3".to_string()], vec![r"C:\Py312\python.exe".to_string()]]
+            );
+            assert!(python_candidates(path, &|_: &Path| false).is_empty());
+            let apps = r"C:\Users\u\AppData\Local\Microsoft\WindowsApps";
+            assert!(python_candidates(apps, &|_: &Path| true).is_empty(), "nothing under WindowsApps");
+            for apps in [r"C:/Users/u/AppData/Local/Microsoft/WindowsApps", r"C:/Users/u/AppData/Local/Microsoft/windowsapps/", r"C:\Users\u\AppData\Local\Microsoft\WINDOWSAPPS"] {
+                assert!(python_candidates(apps, &|_: &Path| true).is_empty(), "nothing under {apps}");
+            }
+            let probed = std::cell::RefCell::new(Vec::new());
+            let every = |p: &Path| {
+                probed.borrow_mut().push(p.to_path_buf());
+                true
+            };
+            let unsafe_path = r".;bin;C:rel;\rooted;\\host\s\py;//host/s/py;\\?\UNC\host\s\py;\\?\GLOBALROOT\Device\Mup\host\s;C:\Py312";
+            assert_eq!(
+                python_candidates(unsafe_path, &every),
+                vec![
+                    vec![r"C:\Py312\py.exe".to_string(), "-3".to_string()],
+                    vec![r"C:\Py312\python.exe".to_string()],
+                    vec![r"C:\Py312\python3.exe".to_string()],
+                ]
+            );
+            assert!(probed.borrow().iter().all(|p| p.starts_with(r"C:\Py312")), "probed {:?}", probed.borrow());
+
+            assert_eq!(no_python(), "it2api needs Python 3. Install it, then run:\n\n    $ py -m pip install iterm2\n");
+            let own = Path::new(r"C:\T\utilities");
+            let script = r"C:\T\utilities\it2api.py";
+            let args: Vec<String> = vec!["list-sessions".into()];
+
+            let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
+            assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &|_: &Path| false)), 1);
+            assert_eq!(String::from_utf8(h.err.clone()).unwrap(), no_python());
+            assert!(h.out.is_empty() && h.runs.is_empty());
+
+            let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
+            assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &is_file)), 1);
+            assert_eq!(String::from_utf8(h.err.clone()).unwrap(), no_script(own));
+            assert!(h.runs.is_empty());
+
+            let with_script = |p: &Path| is_file(p) || p == Path::new(script);
+            let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
+            h.answers.push_back(Ok(Output { code: 7, stdout: Vec::new() }));
+            assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &with_script)), 7);
+            assert_eq!(h.runs.len(), 1);
+            let c = &h.runs[0];
+            let argv: Vec<&str> = std::iter::once(c.program.as_str()).chain(c.args.iter().map(String::as_str)).collect();
+            assert_eq!(argv, vec![r"C:\Windows\py.exe", "-3", script, "list-sessions"]);
+            assert!(c.inherit);
+            assert!(h.err.is_empty() && h.out.is_empty());
+
+            let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
+            h.answers.push_back(Err("not found".into()));
+            assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &with_script)), 1);
+            assert_eq!(String::from_utf8(h.err.clone()).unwrap(), "it2api: C:\\Windows\\py.exe: not found\n");
+        } else {
+            let path = "/opt/py/bin:/usr/bin";
+            let files = ["/opt/py/bin/python3", "/usr/bin/python"];
+            let is_file = |p: &Path| files.iter().any(|f| Path::new(f) == p);
+            assert_eq!(
+                python_candidates(path, &is_file),
+                vec![vec!["/opt/py/bin/python3".to_string()], vec!["/usr/bin/python".to_string()]]
+            );
+            assert!(python_candidates(path, &|_: &Path| false).is_empty());
+            let probed = std::cell::RefCell::new(Vec::new());
+            let every = |p: &Path| {
+                probed.borrow_mut().push(p.to_path_buf());
+                true
+            };
+            let unsafe_path = ".:bin://host/s/py:\\\\host\\s\\py:/opt/py/bin";
+            assert_eq!(
+                python_candidates(unsafe_path, &every),
+                vec![vec!["/opt/py/bin/python3".to_string()], vec!["/opt/py/bin/python".to_string()]]
+            );
+            assert!(probed.borrow().iter().all(|p| p.starts_with("/opt/py/bin")));
+            assert_eq!(no_python(), "it2api needs Python 3. Install it, then run:\n\n    $ python3 -m pip install iterm2\n");
+
+            let own = Path::new("/tmp/T/utilities");
+            let script = "/tmp/T/utilities/it2api.py";
+            let args: Vec<String> = vec!["list-sessions".into()];
+
+            let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
+            assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &|_: &Path| false)), 1);
+            assert_eq!(String::from_utf8(h.err.clone()).unwrap(), no_python());
+
+            let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
+            assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &is_file)), 1);
+            assert_eq!(String::from_utf8(h.err.clone()).unwrap(), no_script(own));
+
+            let with_script = |p: &Path| is_file(p) || p == Path::new(script);
+            let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
+            h.answers.push_back(Ok(Output { code: 7, stdout: Vec::new() }));
+            assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &with_script)), 7);
+            let c = &h.runs[0];
+            assert_eq!(c.program, "/opt/py/bin/python3");
+            assert_eq!(c.args, vec![script, "list-sessions"]);
+            assert!(c.inherit);
         }
-        // Only absolute, local PATH folders are ever looked in: never the working folder, a
-        // relative, drive-relative or rooted folder, or a network one (the Script runtime's
-        // `find_backend` uses this list too).
-        let probed = std::cell::RefCell::new(Vec::new());
-        let every = |p: &Path| {
-            probed.borrow_mut().push(p.to_path_buf());
-            true
-        };
-        let unsafe_path = r".;bin;C:rel;\rooted;\\host\s\py;//host/s/py;\\?\UNC\host\s\py;\\?\GLOBALROOT\Device\Mup\host\s;C:\Py312";
-        assert_eq!(
-            python_candidates(unsafe_path, &every),
-            vec![
-                vec![r"C:\Py312\py.exe".to_string(), "-3".to_string()],
-                vec![r"C:\Py312\python.exe".to_string()],
-                vec![r"C:\Py312\python3.exe".to_string()],
-            ]
-        );
-        assert!(probed.borrow().iter().all(|p| p.starts_with(r"C:\Py312")), "probed {:?}", probed.borrow());
-
-        assert_eq!(no_python(), "it2api needs Python 3. Install it, then run:\n\n    $ py -m pip install iterm2\n");
-        let own = Path::new(r"C:\T\utilities");
-        let script = r"C:\T\utilities\it2api.py";
-        let args: Vec<String> = vec!["list-sessions".into()];
-
-        // No Python.
-        let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
-        assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &|_: &Path| false)), 1);
-        assert_eq!(String::from_utf8(h.err.clone()).unwrap(), no_python());
-        assert!(h.out.is_empty() && h.runs.is_empty());
-
-        // A Python, no script.
-        let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
-        assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &is_file)), 1);
-        assert_eq!(String::from_utf8(h.err.clone()).unwrap(), no_script(own));
-        assert!(h.runs.is_empty());
-
-        // Both: the script runs with the arguments, streams shared, and its code is returned.
-        let with_script = |p: &Path| is_file(p) || p == Path::new(script);
-        let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
-        h.answers.push_back(Ok(Output { code: 7, stdout: Vec::new() }));
-        assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &with_script)), 7);
-        assert_eq!(h.runs.len(), 1);
-        let c = &h.runs[0];
-        let argv: Vec<&str> = std::iter::once(c.program.as_str()).chain(c.args.iter().map(String::as_str)).collect();
-        assert_eq!(argv, vec![r"C:\Windows\py.exe", "-3", script, "list-sessions"]);
-        assert!(c.inherit);
-        assert!(h.err.is_empty() && h.out.is_empty());
-
-        // A Python that cannot start: its error, exit 1.
-        let mut h = Harness { env: [("PATH".to_string(), path.to_string())].into(), ..Default::default() };
-        h.answers.push_back(Err("not found".into()));
-        assert_eq!(h.with_io(&mut |io| launch(&args, io, own, &with_script)), 1);
-        assert_eq!(String::from_utf8(h.err.clone()).unwrap(), "it2api: C:\\Windows\\py.exe: not found\n");
     }
 
     #[test]
     fn it2api_entry_needs_python() {
         // Through `util_cli::run`'s arm: no Python on PATH prints `no_python()`, exit 1.
-        let mut h = Harness { env: [("PATH".to_string(), r"C:\termurion-no-such-folder".to_string())].into(), ..Default::default() };
+        let missing = crate::platform::by_os(r"C:\termurion-no-such-folder", "/termurion-no-such-folder");
+        let mut h = Harness { env: [("PATH".to_string(), missing.to_string())].into(), ..Default::default() };
         assert_eq!(h.run("it2api", &["list-sessions"]), 1);
         assert_eq!(String::from_utf8(h.err.clone()).unwrap(), no_python());
         assert!(h.out.is_empty() && h.runs.is_empty());
@@ -209,28 +266,35 @@ mod tests {
 
     #[test]
     fn script_path_follows_the_program() {
-        let own = Path::new(r"C:\T");
-        let beside = Path::new(r"C:\T\it2api.py");
-        let inside = Path::new(r"C:\T\utilities\it2api.py");
+        let own = Path::new(crate::platform::by_os(r"C:\T", "/tmp/T"));
+        let beside = own.join("it2api.py");
+        let inside = own.join("utilities").join("it2api.py");
         assert_eq!(script_path(own, &|p: &Path| p == beside || p == inside), Some(beside.to_path_buf()));
         assert_eq!(script_path(own, &|p: &Path| p == inside), Some(inside.to_path_buf()));
         assert_eq!(script_path(own, &|_: &Path| false), None);
         let text = no_script(own);
-        assert!(text.starts_with("it2api: it2api.py is not in C:\\T or C:\\T\\utilities."), "{text}");
+        assert!(text.starts_with(&format!("it2api: it2api.py is not in {} or {}.", own.display(), own.join("utilities").display())), "{text}");
         assert!(text.ends_with('\n'));
     }
 
-    /// A Python with the stock `iterm2` package: this checkout's `target\\api-venv`, else the
-    /// main checkout's (11a's), else `py -3`. Nothing is ever installed or downloaded here.
-    #[cfg(windows)]
     fn python_with_iterm2() -> Option<(PathBuf, Vec<&'static str>)> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let venv = |r: &Path| r.join("target").join("api-venv").join("Scripts").join("python.exe");
+        let venv = |r: &Path| {
+            if crate::platform::IS_WINDOWS {
+                r.join("target").join("api-venv").join("Scripts").join("python.exe")
+            } else {
+                r.join("target").join("api-venv").join("bin").join("python")
+            }
+        };
         let mut candidates = vec![(venv(root), vec![])];
         if let Some(parent) = root.parent() {
             candidates.push((venv(&parent.join("termurion")), vec![]));
         }
-        candidates.push((PathBuf::from("py"), vec!["-3"]));
+        if crate::platform::IS_WINDOWS {
+            candidates.push((PathBuf::from("py"), vec!["-3"]));
+        } else {
+            candidates.push((PathBuf::from("python3"), vec![]));
+        }
         candidates.into_iter().find(|(exe, args)| {
             std::process::Command::new(exe)
                 .args(args)
@@ -243,10 +307,6 @@ mod tests {
         })
     }
 
-    /// The shipped script, run by a real Python with the stock `iterm2` package, lists the
-    /// fixture's sessions and its focus through 11a's server on port 1912. Run with
-    /// `scripts/xt test --lib it2api_lists -- --ignored`.
-    #[cfg(windows)]
     #[test]
     #[ignore]
     fn it2api_lists_sessions() {

@@ -37,6 +37,7 @@ pub mod handoff;
 pub mod hotkey;
 pub mod drag;
 pub mod http;
+pub mod imgls;
 pub mod ipc;
 pub mod iterm2_prefs;
 pub mod log_store;
@@ -70,6 +71,7 @@ pub mod ssh_secret;
 pub mod sysinfo;
 pub mod tcp_owner;
 pub mod trust;
+pub mod util_console;
 pub mod utilities;
 pub mod update_fetch;
 pub mod window;
@@ -260,7 +262,7 @@ mod tests {
             "Finding the process on a port is", "Installing Python for scripts is", "Moving to the Trash is",
             "Notifications are", "Password manager command line tools are", "Password manager is", "Printing is", "Python API scripts are",
             "Running a command line is", "Settings from a URL are", "The automation API is", "The color dialog is",
-            "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "The terminal utilities are", "Verifying a signed script archive is", "Virtual desktops are", "X is",
+            "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "Verifying a signed script archive is", "Virtual desktops are", "X is",
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {

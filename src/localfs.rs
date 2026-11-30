@@ -803,7 +803,7 @@ pub(crate) mod tests {
         ("store.rs", "load", 1, "Termurion's own profiles file"),
         ("store.rs", "save", 3, "Termurion's own profiles file"),
         ("terminfo.rs", "ensure", 3, "Termurion's own terminfo folder under %APPDATA%\\Termurion"),
-        ("util_console.rs", "open_console", 1, "the console devices CONIN$ and CONOUT$, not paths"),
+        ("platform/windows/util_console.rs", "open_console", 1, "the console devices CONIN$ and CONOUT$, not paths"),
         ("platform/windows/utilities.rs", "ensure", 5, "Termurion's own utilities folder under %APPDATA%\\Termurion"),
         ("platform/windows/utilities.rs", "refresh", 6, "Termurion's own utilities folder under %APPDATA%\\Termurion"),
         ("platform/windows/shell_open.rs", "shell_verb", 1, "the file sink: it takes a path localfs::shell_verb got as a judged LocalPath (open_file passes the same), the one way a file from outside reaches ShellExecuteW"),
@@ -1047,7 +1047,7 @@ pub(crate) mod tests {
     fn there_is_one_device_name_rule() {
         let copies: Vec<String> = sources()
             .into_iter()
-            .filter(|(f, t)| f != "inert_files.rs" && f != "util_console.rs" && live_code(t).contains("\"CONOUT$\""))
+            .filter(|(f, t)| f != "inert_files.rs" && f != "platform/windows/util_console.rs" && live_code(t).contains("\"CONOUT$\""))
             .map(|(f, _)| f)
             .collect();
         assert!(copies.is_empty(), "a second list of device names: {copies:?}");

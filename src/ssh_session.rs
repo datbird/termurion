@@ -140,23 +140,27 @@ impl PaneSsh {
     }
 }
 
-/// The pane banner of an SSH profile with SSH Integration on when `it2ssh.exe` is missing.
-pub const NO_IT2SSH: &str = "The utilities folder has no it2ssh.exe, so this SSH profile runs plain ssh.";
+/// The pane banner of an SSH profile with SSH Integration on when `it2ssh` is missing.
+pub const NO_IT2SSH: &str = if crate::platform::IS_WINDOWS {
+    "The utilities folder has no it2ssh.exe, so this SSH profile runs plain ssh."
+} else {
+    "The utilities folder has no it2ssh, so this SSH profile runs plain ssh."
+};
 
-/// Why an SSH profile with SSH Integration on runs plain ssh: `it2ssh.exe` is missing
+/// Why an SSH profile with SSH Integration on runs plain ssh: `it2ssh` is missing
 /// (`NO_IT2SSH`); None otherwise.
 pub fn profile_banner(ssh: bool, integration_on: bool, it2ssh_present: bool) -> Option<&'static str> {
     (ssh && integration_on && !it2ssh_present).then_some(NO_IT2SSH)
 }
 
-/// The `it2ssh.exe` an SSH profile runs: in the utilities folder `utilities::ensure` made
+/// The `it2ssh` an SSH profile runs: in the utilities folder `utilities::ensure` made
 /// (None when it refused one, so its network and link checks hold), looked for only once the
 /// conductor hook exists; None when it is missing.
 pub fn profile_it2ssh(folder: Option<&Path>, ready: bool, is_file: impl Fn(&Path) -> bool) -> Option<PathBuf> {
     if !ready {
         return None;
     }
-    folder.map(|f| f.join("it2ssh.exe")).filter(|exe| is_file(exe))
+    folder.map(|f| f.join(crate::utilities::exe_name("it2ssh"))).filter(|exe| is_file(exe))
 }
 
 /// The bootstrap to type for a version 3 `SendConductor`, when the conductor hook exists.
@@ -174,7 +178,13 @@ mod tests {
         assert_eq!(profile_banner(true, true, true), None);
         assert_eq!(profile_banner(true, false, false), None);
         assert_eq!(profile_banner(false, true, false), None);
-        assert_eq!(NO_IT2SSH, "The utilities folder has no it2ssh.exe, so this SSH profile runs plain ssh.");
+        assert_eq!(
+            NO_IT2SSH,
+            crate::platform::by_os(
+                "The utilities folder has no it2ssh.exe, so this SSH profile runs plain ssh.",
+                "The utilities folder has no it2ssh, so this SSH profile runs plain ssh.",
+            )
+        );
     }
 
     #[test]
@@ -190,7 +200,7 @@ mod tests {
         assert_eq!(profile_it2ssh(None, true, yes), None, "a folder ensure refused is never probed");
         assert_eq!(asked.get(), 0);
         assert_eq!(profile_it2ssh(Some(folder), true, |_| false), None);
-        assert_eq!(profile_it2ssh(Some(folder), true, yes), Some(folder.join("it2ssh.exe")));
+        assert_eq!(profile_it2ssh(Some(folder), true, yes), Some(folder.join(crate::utilities::exe_name("it2ssh"))));
         assert_eq!(asked.get(), 1);
     }
 

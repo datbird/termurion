@@ -751,8 +751,10 @@ pub fn host_pipe_name() -> Result<String, String> {
     path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
 }
 
+/// The SSH origin secret socket: `ssh-secret.sock` in the runtime folder.
 pub fn secret_pipe_name() -> Result<String, String> {
-    no()
+    let path = runtime_dir()?.join("ssh-secret.sock");
+    path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
 }
 
 /// The launch socket a second start hands its request to (Linux; macOS has the reopen event).
@@ -1864,5 +1866,16 @@ mod tests {
 
         drop(l);
         assert!(!sock.exists(), "clean shutdown removes socket");
+    }
+
+    #[test]
+    fn secret_pipe_name_lives_in_private_runtime_dir() {
+        let name = secret_pipe_name().expect("secret_pipe_name");
+        let p = Path::new(&name);
+        assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("ssh-secret.sock"));
+        let parent = p.parent().unwrap();
+        assert_eq!(parent, runtime_dir().unwrap());
+        let mode = std::fs::symlink_metadata(parent).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o700);
     }
 }

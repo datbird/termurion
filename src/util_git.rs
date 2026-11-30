@@ -228,7 +228,8 @@ mod tests {
         // each line guarded as the poller's (a repository whose config names programs).
         let tmp = TempDir::new("termurion-util-git");
         let dir = tmp.to_path_buf();
-        std::fs::write(dir.join("git.exe"), b"").unwrap();
+        let git_exe = dir.join(crate::platform::gitrun::GIT_BINARY);
+        std::fs::write(&git_exe, b"").unwrap();
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(dir.join(".git").join("config"), "[core]\n\tfsmonitor = calc.exe\n[filter \"evil\"]\n\tclean = calc.exe\n").unwrap();
         let mut h = Harness { cwd: dir.clone(), ..Default::default() };
@@ -251,7 +252,7 @@ mod tests {
         assert_eq!(String::from_utf8(h.out.clone()).unwrap(), expected);
         assert!(!expected.contains('\n') && !expected.contains("tmux"));
         assert_eq!(h.runs.len(), 8);
-        assert!(h.runs.iter().all(|c| c.program == dir.join("git.exe").display().to_string() && c.cwd.as_deref() == Some(dir.as_path())));
+        assert!(h.runs.iter().all(|c| c.program == git_exe.display().to_string() && c.cwd.as_deref() == Some(dir.as_path())));
         assert_eq!(h.runs.iter().filter(|c| !c.quiet).count(), 2, "only ls-files keeps its stderr");
         let script: [&[&str]; 8] = [
             &["rev-parse", "--git-dir"],
@@ -271,25 +272,27 @@ mod tests {
             assert!(c.env.contains(&("GIT_NO_LAZY_FETCH".to_string(), Some("1".to_string()))) && c.env.contains(&("GIT_DIR".to_string(), None)));
         }
 
-        // A verbatim local working folder is the same folder: git runs there, in the plain form.
-        let verbatim = std::path::PathBuf::from(format!("\\\\?\\{}", dir.display()));
-        let mut h = Harness { cwd: verbatim, ..Default::default() };
-        h.env.insert("PATH".into(), dir.display().to_string());
-        h.answers = [
-            answer(0, ".git\n"),
-            answer(0, " M a\n?? b\nD  c\n"),
-            answer(0, "1\t2\n"),
-            answer(0, "main\n"),
-            answer(0, "b\n"),
-            answer(0, ""),
-            answer(0, "3\t4\ta\n-\t-\tbin\n"),
-            answer(0, " M a\n?? b\nD  c\n"),
-        ]
-        .into();
-        assert_eq!(h.run("it2git", &[]), 0);
-        assert_eq!(String::from_utf8(h.out.clone()).unwrap(), expected);
-        assert_eq!(h.runs.len(), 8, "the verbatim folder is vetted as the plain one");
-        assert!(h.runs.iter().all(|c| c.cwd.as_deref() == Some(dir.as_path())), "git runs in the plain form");
+        // A verbatim local working folder is the same folder on Windows: git runs there, in the plain form.
+        if crate::platform::IS_WINDOWS {
+            let verbatim = std::path::PathBuf::from(format!("\\\\?\\{}", dir.display()));
+            let mut h = Harness { cwd: verbatim, ..Default::default() };
+            h.env.insert("PATH".into(), dir.display().to_string());
+            h.answers = [
+                answer(0, ".git\n"),
+                answer(0, " M a\n?? b\nD  c\n"),
+                answer(0, "1\t2\n"),
+                answer(0, "main\n"),
+                answer(0, "b\n"),
+                answer(0, ""),
+                answer(0, "3\t4\ta\n-\t-\tbin\n"),
+                answer(0, " M a\n?? b\nD  c\n"),
+            ]
+            .into();
+            assert_eq!(h.run("it2git", &[]), 0);
+            assert_eq!(String::from_utf8(h.out.clone()).unwrap(), expected);
+            assert_eq!(h.runs.len(), 8, "the verbatim folder is vetted as the plain one");
+            assert!(h.runs.iter().all(|c| c.cwd.as_deref() == Some(dir.as_path())), "git runs in the plain form");
+        }
 
         // A partial clone on a git before 2.44 (no GIT_NO_LAZY_FETCH) is no repository; on a
         // newer git it is read.
@@ -319,7 +322,9 @@ mod tests {
         let empty: String = VARS.iter().map(|n| set_user_var(n, "")).collect();
         assert_eq!(String::from_utf8(h.out.clone()).unwrap(), empty);
         assert!(empty.starts_with("\x1b]1337;SetUserVar=gitBranch=\x07\x1b]1337;SetUserVar=gitDirty=\x07"));
-        assert!(h.runs.is_empty(), "no git found: nothing runs");
+        if crate::platform::gitrun::TRUSTED_DIRS.is_empty() {
+            assert!(h.runs.is_empty(), "no git found: nothing runs");
+        }
 
         let mut s = Screen::new(80, 24);
         s.feed(expected.as_bytes());
@@ -331,7 +336,6 @@ mod tests {
     /// A repository whose config names an fsmonitor hook and a clean filter: it2git, run
     /// with the real git, runs neither (plain `git status` afterwards measures whether the
     /// setup would have).
-    #[cfg(windows)]
     #[test]
     fn repository_programs_never_run() {
         use std::process::{Command, Stdio};
@@ -393,7 +397,6 @@ mod tests {
     /// A populated submodule whose own config (`.git/modules/sub/config`, which `vet_repo`
     /// never reads) defines a clean filter: it2git's diff line must not start a status inside
     /// it (plain `git diff` afterwards measures whether the setup would have).
-    #[cfg(windows)]
     #[test]
     fn submodule_programs_never_run() {
         use std::process::{Command, Stdio};

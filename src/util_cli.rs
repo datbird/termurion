@@ -171,19 +171,19 @@ pub fn join_local(cwd: &std::path::Path, arg: &str) -> PathBuf {
     std::path::Path::new(local_form(&cwd)).join(local_form(arg))
 }
 
-/// The folders of a PATH value that may be looked in, in order: each `;`-separated entry
-/// trimmed and unquoted (`"C:\Program Files\x"` is that folder), in `local_form`, kept only
-/// when it is a local drive path (`prompted::local_path_ok`: never the working folder, a
-/// relative, drive-relative, rooted or network folder) with no link on the way to a network
-/// path (`may_open`). Nothing but link targets is read. The one rule for every PATH walker:
-/// `found_on_path`, `util_api::python_candidates` and `git_state::find_git`.
+/// The folders of a PATH value that may be looked in, in order: each entry from
+/// `std::env::split_paths` (`;` on Windows, `:` on Unix), trimmed and unquoted, in `local_form`,
+/// kept only when it is a local absolute path (`git_state::local_path_ok`: never the working
+/// folder, a relative, drive-relative, rooted or network folder) with no link on the way to a
+/// network path (`may_open`). Nothing but link targets is read. The one rule for every PATH
+/// walker: `found_on_path`, `util_api::python_candidates` and `git_state::find_git`.
 pub fn path_dirs(path_var: &str) -> impl Iterator<Item = PathBuf> + '_ {
-    path_var
-        .split(';')
-        .map(crate::git_state::unquote)
-        .map(local_form)
-        .filter(|d| crate::prompted::local_path_ok(d))
-        .map(PathBuf::from)
+    std::env::split_paths(path_var)
+        .filter_map(|p| {
+            let s = p.to_str()?;
+            let s = local_form(crate::git_state::unquote(s));
+            crate::git_state::local_path_ok(s).then(|| PathBuf::from(s))
+        })
         .filter(|d| may_open(d))
 }
 
@@ -198,7 +198,7 @@ pub fn found_on_path(program: &str, path_var: &str, pathext: &str, cwd: &std::pa
     }
     path_dirs(path_var).any(|dir| {
         let base = dir.join(program);
-        local(&base) || pathext.split(';').filter(|e| !e.is_empty()).any(|e| local(&PathBuf::from(format!("{}{e}", base.display()))))
+        local(&base) || pathext.split(crate::utilities::PATH_SEP).filter(|e| !e.is_empty()).any(|e| local(&PathBuf::from(format!("{}{e}", base.display()))))
     })
 }
 
@@ -231,9 +231,8 @@ pub fn run(name: &str, args: &[String], io: &mut Io) -> i32 {
         "it2api" => crate::util_api::it2api(args, io),
         "it2" => crate::it2_session::it2(args, io),
         "it2ssh" => crate::util_it2ssh::run(args, io),
-        #[cfg(windows)]
         "imgls" => {
-            let fs = crate::util_imgls::WinFs::new(io.cwd.clone());
+            let fs = crate::platform::imgls::RealFs::new(io.cwd.clone());
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
             // `stamps::local` takes unsigned seconds: a time before 1970 reads as 1970.
             let local = |t: i64| crate::stamps::local(t.max(0) as u64);
@@ -489,19 +488,21 @@ mod tests {
         let dir = _td.to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         assert!(may_open(&dir.join("a.txt")), "a local path that is not there yet");
-        // A verbatim local path is read in its plain form (git_state's link rule); every
-        // other verbatim or device form stays refused.
-        let verbatim = format!("\\\\?\\{}", dir.join("a.txt").display());
-        assert!(may_open(std::path::Path::new(&verbatim)), "{verbatim}");
-        assert_eq!(local_form(&verbatim), dir.join("a.txt").to_str().unwrap());
+        // A verbatim local path is read in its plain form on Windows (git_state's link rule);
+        // every other verbatim or device form stays refused on all OSes.
+        if crate::platform::IS_WINDOWS {
+            let verbatim = format!("\\\\?\\{}", dir.join("a.txt").display());
+            assert!(may_open(std::path::Path::new(&verbatim)), "{verbatim}");
+            assert_eq!(local_form(&verbatim), dir.join("a.txt").to_str().unwrap());
+            assert_eq!(join_local(Path::new(&verbatim).parent().unwrap(), "b.txt"), dir.join("b.txt"));
+            assert_eq!(join_local(Path::new("C:\\w"), &verbatim), dir.join("a.txt"));
+        }
         for p in ["\\\\?\\UNC\\h\\s", "\\\\?\\GLOBALROOT\\Device\\Mup\\h\\s", "\\\\?\\Volume{0}\\x", "\\\\.\\C:\\x", "\\??\\C:\\x", "//?/C:/x"] {
             assert_eq!(local_form(p), p);
             assert!(!may_open(Path::new(p)), "{p}");
         }
-        assert_eq!(join_local(Path::new(&verbatim).parent().unwrap(), "b.txt"), dir.join("b.txt"));
-        assert_eq!(join_local(Path::new("C:\\w"), &verbatim), dir.join("a.txt"));
-        #[cfg(windows)]
-        match std::os::windows::fs::symlink_dir("\\\\nohost.invalid\\share", dir.join("net")) {
+        let net_target = Path::new(crate::platform::by_os("\\\\nohost.invalid\\share", "//nohost.invalid/share"));
+        match crate::platform::util_console::test_symlink_dir(net_target, &dir.join("net")) {
             Ok(()) => {
                 assert!(!may_open(&dir.join("net")));
                 assert!(!may_open(&dir.join("net").join("x")));
@@ -509,6 +510,7 @@ mod tests {
             Err(e) => eprintln!("MEASURED: no symbolic link to a network path made ({e}); git_state's link tests cover the rule"),
         }
         let _ = std::fs::remove_dir(dir.join("net"));
+        let _ = std::fs::remove_file(dir.join("net"));
     }
 
     #[test]
@@ -519,49 +521,97 @@ mod tests {
         let dir = _td.to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         let net = dir.join("net");
-        #[cfg(windows)]
-        let linked = std::os::windows::fs::symlink_dir("\\\\nohost.invalid\\share", &net).is_ok();
-        #[cfg(not(windows))]
-        let linked = false;
+        let net_target = Path::new(crate::platform::by_os("\\\\nohost.invalid\\share", "//nohost.invalid/share"));
+        let linked = crate::platform::util_console::test_symlink_dir(net_target, &net).is_ok();
         if !linked {
             eprintln!("MEASURED: no symbolic link to a network path made; network_paths_are_never_opened covers the rule");
         }
-        let path = format!("/\\h\\s;\\/h/s;\\\\?\\UNC\\h\\s;\\\\h\\s;//h/s; \"C:\\Q\" ;{};relative;.;C:rel;\\rooted;;\\\\?\\C:\\V", net.display());
-        let mut want = vec![PathBuf::from("C:\\Q")];
-        if !linked {
-            want.push(net.clone());
-        }
-        want.push(PathBuf::from("C:\\V"));
-        assert_eq!(path_dirs(&path).collect::<Vec<_>>(), want);
+        if crate::platform::IS_WINDOWS {
+            let path = format!("/\\h\\s;\\/h/s;\\\\?\\UNC\\h\\s;\\\\h\\s;//h/s; \"C:\\Q\" ;{};relative;.;C:rel;\\rooted;;\\\\?\\C:\\V", net.display());
+            let mut want = vec![PathBuf::from("C:\\Q")];
+            if !linked {
+                want.push(net.clone());
+            }
+            want.push(PathBuf::from("C:\\V"));
+            assert_eq!(path_dirs(&path).collect::<Vec<_>>(), want);
 
-        // `command -V curl` asks about nothing outside those folders.
-        let probed = RefCell::new(Vec::new());
-        let none = |p: &Path| {
-            probed.borrow_mut().push(p.to_path_buf());
-            false
-        };
-        assert!(!found_on_path("curl", &path, ".COM;.EXE;", Path::new("C:\\w"), &none));
-        let probed = probed.into_inner();
-        assert!(probed.iter().all(|p| p.starts_with("C:\\Q") || p.starts_with("C:\\V") || (!linked && p.starts_with(&net))), "{probed:?}");
-        for f in ["C:\\Q\\curl", "C:\\Q\\curl.COM", "C:\\Q\\curl.EXE", "C:\\V\\curl.EXE"] {
-            assert!(probed.contains(&PathBuf::from(f)), "{f} in {probed:?}");
-        }
-        let exe = |p: &Path| p == Path::new("C:\\Q\\curl.EXE");
-        assert!(found_on_path("curl", &path, ".COM;.EXE", Path::new("C:\\w"), &exe));
+            let probed = RefCell::new(Vec::new());
+            let none = |p: &Path| {
+                probed.borrow_mut().push(p.to_path_buf());
+                false
+            };
+            assert!(!found_on_path("curl", &path, ".COM;.EXE;", Path::new("C:\\w"), &none));
+            let probed = probed.into_inner();
+            assert!(probed.iter().all(|p| p.starts_with("C:\\Q") || p.starts_with("C:\\V") || (!linked && p.starts_with(&net))), "{probed:?}");
+            for f in ["C:\\Q\\curl", "C:\\Q\\curl.COM", "C:\\Q\\curl.EXE", "C:\\V\\curl.EXE"] {
+                assert!(probed.contains(&PathBuf::from(f)), "{f} in {probed:?}");
+            }
+            let exe = |p: &Path| p == Path::new("C:\\Q\\curl.EXE");
+            assert!(found_on_path("curl", &path, ".COM;.EXE", Path::new("C:\\w"), &exe));
 
-        // A name with a separator is the file itself, in the working folder when relative;
-        // a network one is never asked about.
-        let probed = RefCell::new(Vec::new());
-        let at = |p: &Path| {
-            probed.borrow_mut().push(p.to_path_buf());
-            p == Path::new("C:\\w\\bin\\curl.exe")
-        };
-        assert!(found_on_path("bin\\curl.exe", "", ".EXE", Path::new("C:\\w"), &at));
-        for p in ["\\\\h\\s\\curl.exe", "//h/s/curl.exe", "/\\h\\s\\curl.exe", "\\/h/s/curl.exe", "\\\\?\\UNC\\h\\s\\curl.exe"] {
-            assert!(!found_on_path(p, "", ".EXE", Path::new("C:\\w"), &at), "{p}");
+            let probed = RefCell::new(Vec::new());
+            let at = |p: &Path| {
+                probed.borrow_mut().push(p.to_path_buf());
+                p == Path::new("C:\\w\\bin\\curl.exe")
+            };
+            assert!(found_on_path("bin\\curl.exe", "", ".EXE", Path::new("C:\\w"), &at));
+            for p in ["\\\\h\\s\\curl.exe", "//h/s/curl.exe", "/\\h\\s\\curl.exe", "\\/h/s/curl.exe", "\\\\?\\UNC\\h\\s\\curl.exe"] {
+                assert!(!found_on_path(p, "", ".EXE", Path::new("C:\\w"), &at), "{p}");
+            }
+            assert_eq!(probed.into_inner(), [PathBuf::from("C:\\w\\bin\\curl.exe")]);
+        } else {
+            let q = dir.join("Q");
+            let v = dir.join("V");
+            std::fs::create_dir_all(&q).unwrap();
+            std::fs::create_dir_all(&v).unwrap();
+            let path = format!("/\\h\\s:\\/h/s:\\\\?\\UNC\\h\\s:\\\\h\\s://h/s:\"{}\":{}:relative:.::{}", q.display(), net.display(), v.display());
+            let mut want = vec![q.clone()];
+            if !linked {
+                want.push(net.clone());
+            }
+            want.push(v.clone());
+            assert_eq!(path_dirs(&path).collect::<Vec<_>>(), want);
+
+            let probed = RefCell::new(Vec::new());
+            let none = |p: &Path| {
+                probed.borrow_mut().push(p.to_path_buf());
+                false
+            };
+            assert!(!found_on_path("curl", &path, "", Path::new("/tmp"), &none));
+            let probed = probed.into_inner();
+            assert!(probed.iter().all(|p| p.starts_with(&q) || p.starts_with(&v) || (!linked && p.starts_with(&net))), "{probed:?}");
+            assert!(probed.contains(&q.join("curl")));
+            assert!(probed.contains(&v.join("curl")));
+            let exe = |p: &Path| p == q.join("curl");
+            assert!(found_on_path("curl", &path, "", Path::new("/tmp"), &exe));
+
+            let probed = RefCell::new(Vec::new());
+            let at = |p: &Path| {
+                probed.borrow_mut().push(p.to_path_buf());
+                p == dir.join("bin/curl")
+            };
+            assert!(found_on_path("bin/curl", "", "", &dir, &at));
+            for p in ["\\\\h\\s\\curl", "//h/s/curl", "/\\h\\s\\curl", "\\/h/s/curl", "\\\\?\\UNC\\h\\s\\curl"] {
+                assert!(!found_on_path(p, "", "", &dir, &at), "{p}");
+            }
+            assert_eq!(probed.into_inner(), [dir.join("bin/curl")]);
         }
-        assert_eq!(probed.into_inner(), [PathBuf::from("C:\\w\\bin\\curl.exe")]);
         let _ = std::fs::remove_dir(&net);
+        let _ = std::fs::remove_file(&net);
+    }
+
+    #[test]
+    fn unix_path_dirs_splits_colons_and_filters_unsafe() {
+        if !crate::platform::IS_WINDOWS {
+            let _td = TempDir::new("util-cli-unix-path");
+            let dir = _td.to_path_buf();
+            std::fs::create_dir_all(&dir).unwrap();
+            let sub = dir.join("bin");
+            std::fs::create_dir_all(&sub).unwrap();
+            let path = format!("\"/{}\" :relative:.://host/s:{}", sub.display().to_string().trim_start_matches('/'), dir.display());
+            let got: Vec<PathBuf> = path_dirs(&path).collect();
+            assert_eq!(got, vec![sub, dir]);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
-//! Putting the command line utilities beside the program: one `.exe` link per utility name.
+//! Putting the command line utilities in the utilities folder: one link (or copy) per utility name.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::utilities::Ensured;
 
@@ -9,12 +9,18 @@ use super::unix::utilities as imp;
 #[cfg(windows)]
 use super::windows::utilities as imp;
 
-/// Makes `exe_dir\utilities` and brings one `<name>.exe` per `util_cli::NAMES` entry up to date with
-/// `exe_dir\termurion-utils.exe` (see the Windows backend). Unix does not put them on PATH yet.
+pub use imp::{EXE, PATH_SEP, default_folder, std_path};
+
+/// Makes the utilities folder and brings one `<name>` (or `<name>.exe` on Windows) per
+/// `util_cli::NAMES` entry up to date with `exe_dir`'s `termurion-utils` binary.
 pub fn ensure(exe_dir: &Path) -> Result<Ensured, String> {
     imp::ensure(exe_dir)
 }
 
-/// Whether this OS keeps a utilities folder beside the program. Unix has none, so a start there
-/// neither makes one nor says anything about it.
-pub const HAS_FOLDER: bool = cfg!(windows);
+/// The utilities folder path on this OS for `exe_dir`.
+pub fn folder(exe_dir: &Path) -> PathBuf {
+    default_folder(exe_dir)
+}
+
+/// Whether this OS keeps a utilities folder.
+pub const HAS_FOLDER: bool = true;
