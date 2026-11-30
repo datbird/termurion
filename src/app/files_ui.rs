@@ -152,11 +152,17 @@ pub(super) fn download_where_spec() -> crate::warnings::Spec {
     yes_no_spec("NoSyncPromptForDownloadLocation", "Save Terminal-Initiated Download", "Where would you like to save this download?".to_string(), ["Save to Downloads", "Choose\u{2026}"])
 }
 
+/// Whether a chunk growing from `before` to `after` crosses the `BIG_DOWNLOAD` threshold
+/// (`VT100ScreenCrossesBigFileDownloadThreshold`, `312060454`).
+pub(super) fn crosses_big_download_threshold(before: usize, after: usize) -> bool {
+    before <= BIG_DOWNLOAD && after > BIG_DOWNLOAD
+}
+
 /// Whether an allowed download asks the large file question next: only when its question was
 /// silenced as it was asked (a shown one already asked the person) and the file is larger
 /// than `BIG_DOWNLOAD` (`PS:19812-19817`).
 pub(super) fn needs_big_question(was_silenced: bool, allowed: bool, size: usize) -> bool {
-    was_silenced && allowed && size > BIG_DOWNLOAD
+    was_silenced && allowed && crosses_big_download_threshold(0, size)
 }
 
 /// The name a download will be saved under in `dir` (the question shows it).
@@ -531,6 +537,9 @@ mod tests {
         assert_eq!(b.id.as_deref(), Some("NoSyncAllowBigDownload"));
         assert_eq!((b.kind, b.cancel), (Kind::Permanent, None));
         assert_eq!(BIG_DOWNLOAD, 1 << 30);
+        assert!(crosses_big_download_threshold(BIG_DOWNLOAD, BIG_DOWNLOAD + 1));
+        assert!(!crosses_big_download_threshold(BIG_DOWNLOAD + 1, BIG_DOWNLOAD + 100), "subsequent chunks past the threshold do not re-trigger");
+        assert!(!crosses_big_download_threshold(0, BIG_DOWNLOAD));
         assert!(needs_big_question(true, true, BIG_DOWNLOAD + 1));
         assert!(!needs_big_question(true, true, BIG_DOWNLOAD), "only larger than the limit");
         assert!(!needs_big_question(false, true, BIG_DOWNLOAD + 1), "a shown question already asked");

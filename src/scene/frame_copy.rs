@@ -91,7 +91,7 @@ impl PaneCopy {
     }
 
     fn src(&self) -> Src<'_> {
-        Src { rows: Rows::Copy(&self.rows), images: None, term_selection: self.term_selection.as_ref(), blink_allowed: self.blink_allowed, normalization: self.normalization }
+        Src { rows: Rows::Copy(&self.rows), images: None, kitty: None, term_selection: self.term_selection.as_ref(), blink_allowed: self.blink_allowed, normalization: self.normalization }
     }
 
     /// The room of every buffer, for the test that the copy allocates nothing once warm.
@@ -111,12 +111,12 @@ impl PaneCopy {
 /// pane is drawn at once.
 pub fn shows_images(screen: &Screen) -> bool {
     // No picture is stored, so no cell can show one (a flood scans nothing).
-    if screen.images.by_id.is_empty() {
+    if screen.images.by_id.is_empty() && screen.kitty.virtual_placements.is_empty() {
         return false;
     }
     let term = screen.term();
     let rows = Rows::Live(term.grid(), term.grid().display_offset() as i32);
-    (0..term.screen_lines()).any(|row| rows.row(row).iter().any(|c| c.image().is_some()))
+    (0..term.screen_lines()).any(|row| rows.row(row).iter().any(|c| c.image().is_some() || c.c == '\u{10EEEE}'))
 }
 
 /// `Highlights` that own their lists, so a deferred pane keeps them past the build.

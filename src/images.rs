@@ -37,6 +37,11 @@ pub struct Image {
 
 static NEXT_UID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// Allocates a unique texture cache id across all inline and kitty images.
+pub fn next_uid() -> u64 {
+    NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A decoded file: its size and frames.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Decoded {
@@ -124,8 +129,9 @@ pub enum Dim {
 }
 
 /// An image's size in cells, as iTerm2 works it out: pixels become `ceil(px / cell)`,
-/// percent is of the grid, auto keeps the shape; too wide for the space left means the
-/// full grid width (the height scaled to match); at most MAX_ROWS rows.
+/// percent is of the grid, auto keeps the shape; too wide for the space left shrinks to
+/// the columns left (the height scaled to match); at most MAX_ROWS rows (the width
+/// narrowed in proportion).
 pub fn size_in_cells(img: (u32, u32), w: Dim, h: Dim, keep_aspect: bool, cell: (f32, f32), grid: (usize, usize), cursor_col: usize) -> (usize, usize) {
     let (cw, ch) = (cell.0.max(1.0) as f64, cell.1.max(1.0) as f64);
     let (iw, ih) = (img.0.max(1) as f64, img.1.max(1) as f64);
@@ -144,14 +150,16 @@ pub fn size_in_cells(img: (u32, u32), w: Dim, h: Dim, keep_aspect: bool, cell: (
         (Some(w), Some(h)) => (w, h),
     };
     let (mut w, mut h) = (w.max(1.0), h.max(1.0));
-    if w > grid.0.saturating_sub(cursor_col) as f64 {
-        let full = grid.0.max(1) as f64;
-        if keep_aspect {
-            h = (h * full / w).ceil().max(1.0);
-        }
-        w = full;
+    let left = grid.0.saturating_sub(cursor_col).max(1) as f64;
+    if w > left {
+        h = (h * (left / w)).ceil().max(1.0);
+        w = left;
     }
-    (w as usize, (h as usize).min(MAX_ROWS))
+    if h > MAX_ROWS as f64 {
+        w = (w * (MAX_ROWS as f64 / h)).ceil().max(1.0);
+        h = MAX_ROWS as f64;
+    }
+    (w as usize, h as usize)
 }
 
 #[derive(Clone, Debug, Default)]
@@ -162,7 +170,7 @@ pub struct Store {
 
 impl Store {
     pub fn add(&mut self, mut image: Image) -> u32 {
-        image.uid = NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        image.uid = next_uid();
         self.next += 1;
         self.by_id.insert(self.next, image);
         self.next
@@ -178,7 +186,7 @@ impl Screen {
         use alacritty_terminal::index::{Column, Line};
         use alacritty_terminal::term::cell::Cell;
         use alacritty_terminal::vte::ansi::Handler;
-        let (cols, rows) = (image.cols.max(1), image.rows.max(1));
+        let (cols, rows) = (image.cols.max(1), image.rows.clamp(1, 65535));
         // All images together stay under the budget: drop unused ones, else refuse.
         let size: usize = image.frames.iter().map(|f| f.rgba.len()).sum();
         let held = |s: &Screen| s.images.by_id.values().flat_map(|i| &i.frames).map(|f| f.rgba.len()).sum::<usize>();
@@ -193,6 +201,7 @@ impl Screen {
         let start = self.term().grid().cursor.point;
         let columns = self.term().columns();
         let mut scrolled = 0i32;
+        let mut overwrote = false;
         for y in 0..rows {
             if y > 0 {
                 let before = self.term().grid().cursor.point.line;
@@ -210,6 +219,9 @@ impl Screen {
                     break;
                 }
                 let cell = &mut grid[line][Column(col)];
+                if cell.image().is_some() {
+                    overwrote = true;
+                }
                 *cell = Cell::default();
                 cell.set_image(Some(Tile { image: id, x: x as u16, y: y as u16 }));
             }
@@ -217,9 +229,12 @@ impl Screen {
         let grid = self.term_mut().grid_mut();
         grid.cursor.input_needs_wrap = false;
         if move_cursor {
-            grid.cursor.point.column = Column((start.column.0 + cols).min(columns - 1));
+            grid.cursor.point.column = Column(start.column.0.saturating_add(cols).min(columns.saturating_sub(1)));
         } else {
             grid.cursor.point = alacritty_terminal::index::Point::new(Line((start.line.0 - scrolled).max(0)), start.column);
+        }
+        if overwrote {
+            self.prune_images();
         }
         id
     }
@@ -243,8 +258,8 @@ impl Screen {
                 }
             }
         }
-        // Folded lines keep their images for when they unfold.
-        for row in self.folded_rows() {
+        // Folded lines and porthole-covered rows keep their images for when they come back.
+        for row in self.folded_rows().chain(self.portholes.values().flat_map(|p| p.saved.iter())) {
             for c in 0..row.len() {
                 if let Some(t) = row[Column(c)].image() {
                     used.insert(t.image);
@@ -403,7 +418,8 @@ mod tests {
 
     #[test]
     fn wide_images_shrink_to_the_grid() {
-        assert_eq!(size_in_cells((2000, 100), Dim::Auto, Dim::Auto, true, (10.0, 20.0), (80, 24), 30), (80, 2));
+        assert_eq!(size_in_cells((2000, 100), Dim::Auto, Dim::Auto, true, (10.0, 20.0), (80, 24), 0), (80, 2));
+        assert_eq!(size_in_cells((2000, 100), Dim::Auto, Dim::Auto, true, (10.0, 20.0), (80, 24), 30), (50, 2));
     }
 
     #[test]
@@ -447,5 +463,50 @@ mod tests {
         assert_eq!(s.place_image(big(600), true), 0, "over the budget while the first still shows");
         s.feed(b"\x1b[2J\x1b[3J");
         assert_ne!(s.place_image(big(600), true), 0, "the first was dropped");
+    }
+
+    #[test]
+    fn a_too_wide_image_shrinks_to_the_columns_left() {
+        // Grid 80, cursor col 60, image 40 cells wide keep-aspect: width 20, height scaled by 20/40.
+        assert_eq!(size_in_cells((400, 400), Dim::Cells(40), Dim::Cells(20), true, (10.0, 20.0), (80, 24), 60), (20, 10));
+        // Even with preserveAspectRatio=0, shrinking to columns left scales height in proportion.
+        assert_eq!(size_in_cells((200, 80), Dim::Cells(20), Dim::Cells(4), false, (10.0, 20.0), (20, 15), 10), (10, 2));
+    }
+
+    #[test]
+    fn a_tall_image_capped_at_255_rows_narrows_in_proportion() {
+        // 1000 rows, wide 100: rows 255, width ceil(100 * 255 / 1000) = 26.
+        assert_eq!(size_in_cells((1000, 20_000), Dim::Cells(100), Dim::Cells(1000), true, (10.0, 20.0), (200, 24), 0), (26, MAX_ROWS));
+        // Even with preserveAspectRatio=0, capping at 255 narrows width in proportion.
+        assert_eq!(size_in_cells((100, 1020), Dim::Cells(10), Dim::Cells(510), false, (10.0, 20.0), (80, 24), 0), (5, MAX_ROWS));
+    }
+
+    #[test]
+    fn an_image_drawn_over_is_released() {
+        let mut s = Screen::new(20, 6);
+        let first = s.place_image(picture(3, 2), true);
+        assert_eq!(s.images.by_id.len(), 1);
+        s.feed(b"\x1b[H");
+        let second = s.place_image(picture(4, 3), true);
+        assert_eq!(s.images.by_id.len(), 1, "first image should be released immediately when drawn over");
+        assert!(!s.images.by_id.contains_key(&first));
+        assert!(s.images.by_id.contains_key(&second));
+    }
+
+    #[test]
+    fn inline_images_survive_scrolling_into_history_until_evicted() {
+        let mut s = Screen::with_scrollback(20, 4, 6);
+        s.set_rules(crate::emu::Rules { clear_history: Some(false), ..Default::default() });
+        let id = s.place_image(picture(2, 2), true);
+        // Burst of output + ED2 pushes the image into history within the 6-line scrollback.
+        s.feed(b"\r\na\r\nb\r\nc\r\n\x1b[2J");
+        s.prune_tags();
+        assert!(s.images.by_id.contains_key(&id), "image in scrollback history must be kept");
+        // Now push enough lines to evict it past the 6-line scrollback limit.
+        for _ in 0..10 {
+            s.feed(b"more\r\n");
+        }
+        s.prune_tags();
+        assert!(!s.images.by_id.contains_key(&id), "image evicted past scrollback must be dropped");
     }
 }

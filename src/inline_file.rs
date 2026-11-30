@@ -650,4 +650,22 @@ mod tests {
         }
         assert!(crate::inert_files::is_device_name("aux") && crate::inert_files::is_device_name("aux.c") && !crate::inert_files::is_device_name("auxc"));
     }
+
+    #[test]
+    fn big_download_check_triggers_only_when_crossing_threshold() {
+        let mut s = Screen::new(20, 6);
+        let b64 = png_b64();
+        // MultipartFile=inline=1 holds once at the header; FilePart chunks do not re-hold.
+        s.feed(b"\x1b]1337;MultipartFile=inline=1;size=10\x07");
+        assert!(s.holding_inline());
+        s.inline_answered(true);
+        assert!(!s.holding_inline());
+        let mid = b64.len() / 2;
+        s.feed(format!("\x1b]1337;FilePart={}\x07", &b64[..mid]).as_bytes());
+        assert!(!s.holding_inline(), "FilePart must not re-pause the stream");
+        s.feed(format!("\x1b]1337;FilePart={}\x07", &b64[mid..]).as_bytes());
+        assert!(!s.holding_inline(), "subsequent FilePart must not re-pause");
+        s.feed(b"\x1b]1337;FileEnd\x07");
+        assert_eq!(s.images.by_id.len(), 1);
+    }
 }

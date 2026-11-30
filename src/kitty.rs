@@ -22,22 +22,100 @@ impl Command {
     }
 }
 
-/// Kitty image data kept at most (iTerm2's cache budget); the oldest goes first.
+/// Kitty image data kept at most (iTerm2's cache budget); the least recently displayed goes first.
 pub const BUDGET: usize = 320 << 20;
 
+#[derive(Clone, Debug)]
+struct ImageMeta {
+    number: Option<u32>,
+    seq: u64,
+    uid: u64,
+}
+
+/// A Kitty Unicode placeholder virtual placement (`U=1`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct VirtualPlacement {
+    pub image_id: u32,
+    pub placement_id: u32,
+    /// Source crop in top-left image pixels: (x, y, width, height).
+    pub source: (u32, u32, u32, u32),
+    pub cols: usize,
+    pub rows: usize,
+}
+
+/// In-flight chunked kitty transfer (`m=1`).
+#[derive(Clone, Debug)]
+pub struct Pending {
+    first: Command,
+    b64_tail: Vec<u8>,
+    decoded: Vec<u8>,
+    raw_len: usize,
+}
+
 /// Stored kitty images and a transfer in progress.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Kitty {
-    /// By kitty image id: the decoded picture (width, height, RGBA) and when it came.
+    /// By kitty image id: the decoded picture (width, height, RGBA) and its recency stamp.
     pub images: HashMap<u32, (u32, u32, std::sync::Arc<Vec<u8>>, u64)>,
-    /// Image number (I) to the id Termurion gave it.
+    /// Image number (I) to the newest id Termurion gave it.
     pub numbers: HashMap<u32, u32>,
     /// Placements: kitty image id, placement id, and the image store id showing it.
     pub placements: Vec<(u32, u32, u32)>,
-    /// The first chunk's command and the payload so far, while `m=1` chunks arrive.
-    pub pending: Option<Command>,
+    /// Virtual placements (`U=1`) drawn at `U+10EEEE` placeholder cells.
+    pub virtual_placements: Vec<VirtualPlacement>,
+    /// The first chunk's command and accumulated data while `m=1` chunks arrive.
+    pub pending: Option<Pending>,
+    meta: HashMap<u32, ImageMeta>,
+    discarded: Option<Command>,
     next_id: u32,
     arrivals: u64,
+    seq: u64,
+    /// Cache/transmission budget (defaults to `BUDGET`; tests may shrink it).
+    pub budget: usize,
+}
+
+impl Default for Kitty {
+    fn default() -> Self {
+        Self {
+            images: HashMap::new(),
+            numbers: HashMap::new(),
+            placements: Vec::new(),
+            virtual_placements: Vec::new(),
+            pending: None,
+            meta: HashMap::new(),
+            discarded: None,
+            next_id: 0,
+            arrivals: 0,
+            seq: 0,
+            budget: BUDGET,
+        }
+    }
+}
+
+impl Kitty {
+    /// Marks `id` as most recently displayed so it outlives older unused images.
+    pub fn touch(&mut self, id: u32) {
+        if let Some(entry) = self.images.get_mut(&id) {
+            self.arrivals += 1;
+            entry.3 = self.arrivals;
+        }
+    }
+
+    /// Returns the newest virtual placement matching `(image_id, placement_id)`.
+    pub fn virtual_placement(&self, image_id: u32, placement_id: u32) -> Option<&VirtualPlacement> {
+        if placement_id != 0 {
+            self.virtual_placements.iter().rev().find(|vp| vp.image_id == image_id && vp.placement_id == placement_id)
+        } else {
+            self.virtual_placements.iter().rev().find(|vp| vp.image_id == image_id && vp.cols > 0 && vp.rows > 0)
+        }
+    }
+
+    /// Returns `(width, height, rgba, texture_uid)` for a stored kitty image without altering LRU order.
+    pub fn image_entry(&self, id: u32) -> Option<(u32, u32, &std::sync::Arc<Vec<u8>>, u64)> {
+        let img = self.images.get(&id)?;
+        let uid = self.meta.get(&id).map_or(0, |m| m.uid);
+        Some((img.0, img.1, &img.2, uid))
+    }
 }
 
 pub fn parse(body: &[u8]) -> Result<Command, String> {
@@ -59,8 +137,8 @@ pub fn parse(body: &[u8]) -> Result<Command, String> {
 
 /// Pixels a kitty image may have on a side.
 const MAX_SIDE: u32 = crate::images::MAX_SIDE;
-/// A file or inflated payload may be at most this large.
-const MAX_BYTES: u64 = 400 << 20;
+/// A file or inflated payload may be at most the kitty cache budget (`500c4799b`).
+const MAX_BYTES: u64 = BUDGET as u64;
 
 fn base64_lenient(data: &[u8]) -> Option<Vec<u8>> {
     use base64::Engine;
@@ -257,35 +335,96 @@ fn read_file(raw: &[u8], temporary: bool) -> Option<Vec<u8>> {
     read_open(&real, &Rule::System)
 }
 
-/// The picture a transmit or query carries: width, height, RGBA.
-fn decode_data(cmd: &Command) -> Result<(u32, u32, Vec<u8>), String> {
-    // A file that is read but is not a picture gets the same answer as one that cannot be read.
-    let from_file = matches!(cmd.char('t', 'd'), 'f' | 't');
-    decode_payload(cmd).map_err(|e| if from_file { bad_file() } else { e })
+const DATA_TOO_LARGE: &str = "ENOSPC:Image data exceeds the storage quota";
+
+fn nonzero_id(cmd: &Command) -> Option<u32> {
+    cmd.num('i').filter(|&v| v != 0)
 }
 
-fn decode_payload(cmd: &Command) -> Result<(u32, u32, Vec<u8>), String> {
-    let raw = base64_lenient(&cmd.payload).ok_or("EINVAL:The payload is not base64")?;
+fn nonzero_num(cmd: &Command) -> Option<u32> {
+    cmd.num('I').filter(|&v| v != 0)
+}
+
+fn apply_final_chunk_keys(first: &mut Command, final_cmd: &Command) {
+    if first.char('a', 't') == 't' && final_cmd.char('a', 't') == 'T' {
+        first.keys.insert('a', "T".to_string());
+        for k in ['c', 'r', 'x', 'y', 'w', 'h', 'p', 'C', 'U', 'P', 'Q'] {
+            if let Some(v) = final_cmd.keys.get(&k) {
+                first.keys.insert(k, v.clone());
+            }
+        }
+    }
+    if final_cmd.num('q').is_some_and(|v| v != 0)
+        && let Some(q) = final_cmd.keys.get(&'q')
+    {
+        first.keys.insert('q', q.clone());
+    }
+}
+
+fn append_chunk_b64(pend: &mut Pending, payload: &[u8], is_final: bool) -> Result<(), String> {
+    use base64::Engine;
+    pend.b64_tail.extend(payload.iter().copied().filter(|b| !b.is_ascii_whitespace()));
+    if is_final || pend.b64_tail.ends_with(b"=") {
+        let chunk = base64_lenient(&pend.b64_tail).ok_or("EINVAL:The payload is not base64")?;
+        pend.decoded.extend_from_slice(&chunk);
+        pend.b64_tail.clear();
+        return Ok(());
+    }
+    let full = pend.b64_tail.len() / 4 * 4;
+    if full > 0 {
+        let chunk = base64::engine::general_purpose::STANDARD
+            .decode(&pend.b64_tail[..full])
+            .map_err(|_| "EINVAL:The payload is not base64")?;
+        pend.decoded.extend_from_slice(&chunk);
+        pend.b64_tail.drain(..full);
+    }
+    Ok(())
+}
+
+/// The picture a transmit or query carries: width, height, RGBA.
+fn decode_data(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> Result<(u32, u32, Vec<u8>), String> {
+    // A file that is read but is not a picture gets the same answer as one that cannot be read.
+    let from_file = matches!(cmd.char('t', 'd'), 'f' | 't');
+    decode_payload(cmd, predecoded, budget).map_err(|e| if from_file { bad_file() } else { e })
+}
+
+fn decode_payload(cmd: &Command, predecoded: Option<Vec<u8>>, budget: usize) -> Result<(u32, u32, Vec<u8>), String> {
+    let raw = match predecoded {
+        Some(bytes) => bytes,
+        None => base64_lenient(&cmd.payload).ok_or("EINVAL:The payload is not base64")?,
+    };
     let bytes = match cmd.char('t', 'd') {
         'd' => raw,
         m @ ('f' | 't') => read_file(&raw, m == 't').ok_or_else(bad_file)?,
         's' => return Err("EINVAL:Shared memory is not supported".into()),
         _ => return Err("EINVAL:Unknown transmission medium".into()),
     };
+    if bytes.len() > budget {
+        return Err(DATA_TOO_LARGE.into());
+    }
     let bytes = if cmd.char('o', ' ') == 'z' {
         use std::io::Read;
+        if bytes.is_empty() {
+            return Err("EINVAL:The zlib data is bad".into());
+        }
         let mut out = Vec::new();
-        flate2::read::ZlibDecoder::new(bytes.as_slice()).take(MAX_BYTES).read_to_end(&mut out).map_err(|_| "EINVAL:The zlib data is bad")?;
+        flate2::read::ZlibDecoder::new(bytes.as_slice())
+            .take(budget as u64 + 1)
+            .read_to_end(&mut out)
+            .map_err(|_| "EINVAL:The zlib data is bad")?;
+        if out.len() > budget {
+            return Err(DATA_TOO_LARGE.into());
+        }
         out
     } else {
         bytes
     };
-    match cmd.num('f').unwrap_or(32) {
+    let (w, h, rgba) = match cmd.num('f').unwrap_or(32) {
         100 => {
             // Fixed string so decoder errors from untrusted bytes never echo to PTY input.
             let d = crate::images::decode(&bytes).map_err(|_| "EBADPNG:Failed to decode image")?;
             let f = d.frames.into_iter().next().ok_or("EBADPNG:No frames")?;
-            Ok((d.width, d.height, std::sync::Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone())))
+            (d.width, d.height, std::sync::Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone()))
         }
         bpp @ (24 | 32) => {
             let (w, h) = (cmd.num('s').unwrap_or(0), cmd.num('v').unwrap_or(0));
@@ -293,14 +432,19 @@ fn decode_payload(cmd: &Command) -> Result<(u32, u32, Vec<u8>), String> {
                 return Err("EINVAL:Bad image size".into());
             }
             let px = (bpp / 8) as usize;
-            if bytes.len() != w as usize * h as usize * px {
+            let need = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(px)).ok_or("EINVAL:Bad image size")?;
+            if bytes.len() != need {
                 return Err("EINVAL:The data does not match the image size".into());
             }
             let rgba = if px == 4 { bytes } else { bytes.as_chunks::<3>().0.iter().flat_map(|c| [c[0], c[1], c[2], 255]).collect() };
-            Ok((w, h, rgba))
+            (w, h, rgba)
         }
-        _ => Err("EINVAL:Unknown format".into()),
+        _ => return Err("EINVAL:Unknown format".into()),
+    };
+    if rgba.len() > budget {
+        return Err(DATA_TOO_LARGE.into());
     }
+    Ok((w, h, rgba))
 }
 
 impl Screen {
@@ -308,39 +452,101 @@ impl Screen {
     /// program through `feed`'s reply.
     pub fn kitty(&mut self, body: &[u8]) {
         let Ok(cmd) = parse(body) else { return };
-        // Chunks: the first carries the keys; later ones add payload until m=0.
         let more = cmd.num('m') == Some(1);
-        let cmd = match self.kitty.pending.take() {
-            Some(mut first) => {
-                first.payload.extend_from_slice(&cmd.payload);
-                if first.payload.len() > self.limits.transfer {
-                    return;
-                }
+        if let Some(mut disc) = self.kitty.discarded.take() {
+            let disc_id = nonzero_id(&disc);
+            let cmd_id = nonzero_id(&cmd);
+            if disc_id.is_none() || cmd_id.is_none() || disc_id == cmd_id {
                 if more {
-                    self.kitty.pending = Some(first);
+                    self.kitty.discarded = Some(disc);
                     return;
                 }
-                first
+                apply_final_chunk_keys(&mut disc, &cmd);
+                self.kitty_reply(&disc, Err(DATA_TOO_LARGE.into()), None);
+                return;
+            }
+        }
+        let (cmd, predecoded) = match self.kitty.pending.take() {
+            Some(mut pend) => {
+                let pend_id = nonzero_id(&pend.first);
+                let cmd_id = nonzero_id(&cmd);
+                if pend_id.is_some() && cmd_id.is_some() && pend_id != cmd_id {
+                    if more {
+                        self.kitty_reply(&cmd, Err("EINVAL:Image ID mismatch in chunked transmission".into()), None);
+                        return;
+                    }
+                    (cmd, None)
+                } else {
+                    pend.raw_len = pend.raw_len.saturating_add(cmd.payload.len());
+                    if pend.raw_len > self.limits.transfer {
+                        if more {
+                            self.kitty.discarded = Some(pend.first);
+                        } else {
+                            apply_final_chunk_keys(&mut pend.first, &cmd);
+                            self.kitty_reply(&pend.first, Err(DATA_TOO_LARGE.into()), None);
+                        }
+                        return;
+                    }
+                    if let Err(e) = append_chunk_b64(&mut pend, &cmd.payload, !more) {
+                        if more {
+                            self.kitty.pending = Some(pend);
+                        } else {
+                            apply_final_chunk_keys(&mut pend.first, &cmd);
+                            self.kitty_reply(&pend.first, Err(e), None);
+                        }
+                        return;
+                    }
+                    if pend.decoded.len() > self.kitty.budget {
+                        if more {
+                            self.kitty.discarded = Some(pend.first);
+                        } else {
+                            apply_final_chunk_keys(&mut pend.first, &cmd);
+                            self.kitty_reply(&pend.first, Err(DATA_TOO_LARGE.into()), None);
+                        }
+                        return;
+                    }
+                    if more {
+                        self.kitty.pending = Some(pend);
+                        return;
+                    }
+                    apply_final_chunk_keys(&mut pend.first, &cmd);
+                    (pend.first, Some(pend.decoded))
+                }
             }
             None if more => {
-                if cmd.payload.len() <= self.limits.transfer {
-                    self.kitty.pending = Some(cmd);
+                if cmd.payload.len() > self.limits.transfer {
+                    self.kitty.discarded = Some(cmd);
+                    return;
+                }
+                let raw_len = cmd.payload.len();
+                let mut cmd = cmd;
+                let first_payload = std::mem::take(&mut cmd.payload);
+                let mut pend = Pending { first: cmd, b64_tail: Vec::new(), decoded: Vec::new(), raw_len };
+                if append_chunk_b64(&mut pend, &first_payload, false).is_ok() && pend.decoded.len() <= self.kitty.budget {
+                    self.kitty.pending = Some(pend);
+                } else if pend.decoded.len() > self.kitty.budget {
+                    self.kitty.discarded = Some(pend.first);
                 }
                 return;
             }
-            None => cmd,
+            None => (cmd, None),
         };
+        let mut resolved_id = None;
         let result = match cmd.char('a', 't') {
-            'q' => decode_data(&cmd).map(|_| ()),
-            a @ ('t' | 'T') => match decode_data(&cmd) {
+            'q' => decode_data(&cmd, predecoded, self.kitty.budget).map(|_| ()),
+            a @ ('t' | 'T') => match decode_data(&cmd, predecoded, self.kitty.budget) {
                 Err(e) => Err(e),
                 Ok(pic) => {
                     let id = self.kitty_store(&cmd, pic);
+                    resolved_id = Some(id);
                     if a == 'T' { self.kitty_display(id, &cmd) } else { Ok(()) }
                 }
             },
             'p' => match self.kitty_id(&cmd) {
-                Some(id) if self.kitty.images.contains_key(&id) => self.kitty_display(id, &cmd),
+                Some(id) if self.kitty.images.contains_key(&id) => {
+                    resolved_id = Some(id);
+                    self.kitty_display(id, &cmd)
+                }
                 _ => Err("ENOENT:No such image".into()),
             },
             'd' => {
@@ -350,48 +556,84 @@ impl Screen {
             'a' | 'f' | 'c' => Ok(()),
             _ => Err("EINVAL:Unknown action".into()),
         };
-        self.kitty_reply(&cmd, result);
+        self.kitty_reply(&cmd, result, resolved_id);
     }
 
     fn kitty_id(&self, cmd: &Command) -> Option<u32> {
-        cmd.num('i').or_else(|| cmd.num('I').and_then(|n| self.kitty.numbers.get(&n).copied()))
+        nonzero_id(cmd).or_else(|| {
+            let num = nonzero_num(cmd)?;
+            self.kitty
+                .meta
+                .iter()
+                .filter(|(id, m)| m.number == Some(num) && self.kitty.images.contains_key(id))
+                .max_by_key(|(_, m)| m.seq)
+                .map(|(id, _)| *id)
+        })
     }
 
     /// Keeps a transmitted picture under its id (a new one for an image number), dropping
-    /// the oldest pictures past the budget.
+    /// the least recently displayed pictures past the budget.
     fn kitty_store(&mut self, cmd: &Command, (w, h, px): (u32, u32, Vec<u8>)) -> u32 {
         let k = &mut self.kitty;
-        let id = match (cmd.num('i'), cmd.num('I')) {
-            (Some(i), _) => i,
-            (None, Some(n)) => {
-                k.next_id = k.next_id.wrapping_add(1).max(1 << 31);
-                k.numbers.insert(n, k.next_id);
-                k.next_id
-            }
-            (None, None) => {
-                k.next_id = k.next_id.wrapping_add(1).max(1 << 31);
+        let num = nonzero_num(cmd);
+        let id = match nonzero_id(cmd) {
+            Some(i) => i,
+            None => {
+                loop {
+                    k.next_id = k.next_id.wrapping_add(1).max(1 << 31);
+                    if k.next_id != 0 && !k.images.contains_key(&k.next_id) {
+                        break;
+                    }
+                }
                 k.next_id
             }
         };
+        if let Some(n) = num {
+            k.numbers.insert(n, id);
+        }
         k.arrivals += 1;
+        k.seq += 1;
         k.images.insert(id, (w, h, std::sync::Arc::new(px), k.arrivals));
-        while k.images.values().map(|i| i.2.len()).sum::<usize>() > BUDGET {
+        k.meta.insert(id, ImageMeta { number: num, seq: k.seq, uid: crate::images::next_uid() });
+        while k.images.values().map(|i| i.2.len()).sum::<usize>() > k.budget {
             let Some(oldest) = k.images.iter().min_by_key(|(_, i)| i.3).map(|(id, _)| *id) else { break };
             k.images.remove(&oldest);
+            k.meta.remove(&oldest);
         }
+        // Refresh any placeholders already on screen waiting for this image.
+        let _ = self.term_mut();
         id
     }
 
-    /// Shows a stored picture at the cursor: its source rectangle (x, y, w, h), in `c`
-    /// columns and `r` rows when given; `C=1` leaves the cursor where it is.
+    /// Shows a stored picture at the cursor (or registers a `U=1` virtual placement): its source
+    /// rectangle (x, y, w, h), in `c` columns and `r` rows when given; `C=1` leaves the cursor
+    /// where it is.
     fn kitty_display(&mut self, id: u32, cmd: &Command) -> Result<(), String> {
         use alacritty_terminal::grid::Dimensions;
         use crate::images::{Dim, Frame, Image};
+        self.kitty.touch(id);
         let (w, h, px, _) = self.kitty.images.get(&id).cloned().ok_or("ENOENT:No such image")?;
         let x = cmd.num('x').unwrap_or(0).min(w.saturating_sub(1));
         let y = cmd.num('y').unwrap_or(0).min(h.saturating_sub(1));
         let sw = cmd.num('w').filter(|v| *v > 0).unwrap_or(w - x).min(w - x);
         let sh = cmd.num('h').filter(|v| *v > 0).unwrap_or(h - y).min(h - y);
+        let (cols, rows) = (cmd.num('c'), cmd.num('r'));
+        let (cw, ch) = self.cell_px();
+        let dim = |v: Option<u32>| v.filter(|n| *n > 0).map_or(Dim::Auto, Dim::Cells);
+        let keep = cols.is_none() || rows.is_none();
+        if cmd.num('U') == Some(1) {
+            if cmd.num('P').is_some() || cmd.num('Q').is_some() {
+                return Err("EINVAL:Virtual placement cannot have parent".into());
+            }
+            let grid_w = cols.filter(|&c| c > 0).map_or(self.term().columns(), |c| self.term().columns().max(c as usize));
+            let grid = (grid_w, self.term().screen_lines());
+            let (c, r) = crate::images::size_in_cells((sw, sh), dim(cols), dim(rows), keep, (cw as f32, ch as f32), grid, 0);
+            let pid = cmd.num('p').unwrap_or(0);
+            self.kitty.virtual_placements.retain(|vp| !(vp.image_id == id && vp.placement_id == pid));
+            self.kitty.virtual_placements.push(VirtualPlacement { image_id: id, placement_id: pid, source: (x, y, sw, sh), cols: c, rows: r });
+            let _ = self.term_mut();
+            return Ok(());
+        }
         let (pixels, pw, ph) = if (x, y, sw, sh) == (0, 0, w, h) {
             (px, w, h)
         } else {
@@ -402,12 +644,8 @@ impl Screen {
             }
             (std::sync::Arc::new(out), sw, sh)
         };
-        let (cols, rows) = (cmd.num('c'), cmd.num('r'));
-        let (cw, ch) = self.cell_px();
         let grid = (self.term().columns(), self.term().screen_lines());
         let col = self.term().grid().cursor.point.column.0;
-        let dim = |v: Option<u32>| v.filter(|n| *n > 0).map_or(Dim::Auto, Dim::Cells);
-        let keep = cols.is_none() || rows.is_none();
         let (c, r) = crate::images::size_in_cells((pw, ph), dim(cols), dim(rows), keep, (cw as f32, ch as f32), grid, col);
         let image = Image { width_px: pw, height_px: ph, cols: c, rows: r, frames: vec![Frame { rgba: pixels, delay_ms: 0 }], broken: false, keep_aspect: keep, uid: 0, filename: None, paused: None };
         let store_id = self.place_image(image, cmd.num('C') != Some(1));
@@ -415,19 +653,21 @@ impl Screen {
         Ok(())
     }
 
-    /// Removes placements from the screen, chosen by `d` (upper and lower case alike, as in
-    /// iTerm2).
+    /// Removes placements from the screen, chosen by `d` (upper and lower case alike, and
+    /// uppercase also frees the stored images).
     fn kitty_delete(&mut self, cmd: &Command) {
         use alacritty_terminal::grid::Dimensions;
         use alacritty_terminal::index::{Column, Line};
-        let which = cmd.char('d', 'a').to_ascii_lowercase();
+        let raw_d = cmd.char('d', 'a');
+        let which = raw_d.to_ascii_lowercase();
+        let free_images = raw_d.is_ascii_uppercase();
         let id = self.kitty_id(cmd);
         let placements = self.kitty.placements.clone();
         let by = |f: &dyn Fn(&(u32, u32, u32)) -> bool| placements.iter().filter(|p| f(p)).map(|p| p.2).collect::<Vec<u32>>();
         // The store ids showing at a cell (1-based column and row on screen).
         let at = |s: &Screen, x: u32, y: u32| -> Vec<u32> {
             let g = s.term().grid();
-                if x == 0 || y == 0 || y as usize > g.screen_lines() || x as usize > g.columns() {
+            if x == 0 || y == 0 || y as usize > g.screen_lines() || x as usize > g.columns() {
                 return Vec::new();
             }
             let (l, c) = (y as i32 - 1, x as usize);
@@ -467,28 +707,72 @@ impl Screen {
             }
             _ => Vec::new(),
         };
-        if gone.is_empty() {
-            return;
+        match which {
+            'i' | 'n' => {
+                let p = cmd.num('p');
+                self.kitty.virtual_placements.retain(|vp| !(Some(vp.image_id) == id && p.is_none_or(|p| p == vp.placement_id)));
+            }
+            'r' => {
+                let (lo, hi) = (cmd.num('x').unwrap_or(0), cmd.num('y').unwrap_or(0));
+                self.kitty.virtual_placements.retain(|vp| !(lo..=hi).contains(&vp.image_id));
+            }
+            'a' if free_images => self.kitty.virtual_placements.clear(),
+            _ => {}
         }
-        let grid = self.term_mut().grid_mut();
-        let top = -(grid.history_size() as i32);
-        for l in top..grid.screen_lines() as i32 {
-            for c in 0..grid.columns() {
-                let cell = &mut grid[Line(l)][Column(c)];
-                if cell.image().is_some_and(|t| gone.contains(&t.image)) {
-                    cell.set_image(None);
+        if !gone.is_empty() {
+            let grid = self.term_mut().grid_mut();
+            let top = -(grid.history_size() as i32);
+            for l in top..grid.screen_lines() as i32 {
+                for c in 0..grid.columns() {
+                    let cell = &mut grid[Line(l)][Column(c)];
+                    if cell.image().is_some_and(|t| gone.contains(&t.image)) {
+                        cell.set_image(None);
+                    }
                 }
             }
+            self.kitty.placements.retain(|p| !gone.contains(&p.2));
+            self.prune_images();
         }
-        self.kitty.placements.retain(|p| !gone.contains(&p.2));
+        if free_images {
+            match which {
+                'a' => {
+                    self.kitty.images.clear();
+                    self.kitty.meta.clear();
+                    self.kitty.numbers.clear();
+                }
+                'i' | 'n' => {
+                    if let Some(id) = id
+                        && !self.kitty.placements.iter().any(|p| p.0 == id)
+                        && !self.kitty.virtual_placements.iter().any(|vp| vp.image_id == id)
+                    {
+                        self.kitty.images.remove(&id);
+                        self.kitty.meta.remove(&id);
+                    }
+                }
+                'r' => {
+                    let (lo, hi) = (cmd.num('x').unwrap_or(0), cmd.num('y').unwrap_or(0));
+                    let active: std::collections::HashSet<u32> = self
+                        .kitty
+                        .placements
+                        .iter()
+                        .map(|p| p.0)
+                        .chain(self.kitty.virtual_placements.iter().map(|vp| vp.image_id))
+                        .collect();
+                    self.kitty.images.retain(|k, _| !(lo..=hi).contains(k) || active.contains(k));
+                    self.kitty.meta.retain(|k, _| self.kitty.images.contains_key(k));
+                }
+                _ => {}
+            }
+        }
     }
 
-    fn kitty_reply(&mut self, cmd: &Command, result: Result<(), String>) {
+    fn kitty_reply(&mut self, cmd: &Command, result: Result<(), String>, resolved_id: Option<u32>) {
         let quiet = cmd.num('q').unwrap_or(0);
-        let (i, n) = (cmd.num('i'), cmd.num('I'));
+        let (i, n) = (nonzero_id(cmd), nonzero_num(cmd));
         if i.is_none() && n.is_none() {
             return;
         }
+        let i_reply = i.or(resolved_id);
         let text = match result {
             Ok(()) if quiet >= 1 => return,
             Err(_) if quiet >= 2 => return,
@@ -496,13 +780,13 @@ impl Screen {
             Err(e) => e,
         };
         let mut head = Vec::new();
-        if let Some(i) = i.or_else(|| n.and_then(|n| self.kitty.numbers.get(&n).copied())) {
+        if let Some(i) = i_reply {
             head.push(format!("i={i}"));
         }
         if let Some(n) = n {
             head.push(format!("I={n}"));
         }
-        if let Some(p) = cmd.num('p') {
+        if let Some(p) = cmd.num('p').filter(|&p| p != 0) {
             head.push(format!("p={p}"));
         }
         self.replies.extend_from_slice(format!("\x1b_G{};{text}\x1b\\", head.join(",")).as_bytes());
@@ -845,5 +1129,198 @@ mod tests {
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=x&&cmd,p=bad", &[1, 2, 3, 4]), "");
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,I=x&&cmd,p=bad", &[1, 2, 3, 4]), "");
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=7,p=bad", &[1, 2, 3, 4]), "\x1b_Gi=7;OK\x1b\\");
+    }
+
+    #[test]
+    fn kitty_rows_cap_at_65535() {
+        use alacritty_terminal::grid::Dimensions;
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let reply = send(&mut s, "a=T,f=32,s=1,v=1,i=1,r=4294967295", &[1, 2, 3, 4]);
+        assert_eq!(reply, "\x1b_Gi=1;OK\x1b\\");
+        assert!(s.term().grid().history_size() <= 65535);
+    }
+
+    #[test]
+    fn kitty_raw_size_overflow_is_rejected() {
+        let mut s = Screen::new(20, 6);
+        let reply = send(&mut s, "a=t,f=32,s=4294967295,v=4294967295,i=1", &[1, 2, 3, 4]);
+        assert!(reply.starts_with("\x1b_Gi=1;EINVAL"), "{reply}");
+        assert!(!s.kitty.images.contains_key(&1));
+    }
+
+    #[test]
+    fn kitty_truncated_zlib_is_an_error() {
+        use std::io::Write;
+        let mut s = Screen::new(20, 6);
+        let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        z.write_all(&[9, 9, 9, 255]).unwrap();
+        let compressed = z.finish().unwrap();
+        let half = &compressed[..compressed.len() / 2];
+        let r_half = send(&mut s, "a=t,f=32,s=1,v=1,o=z,i=1", half);
+        assert!(r_half.starts_with("\x1b_Gi=1;EINVAL"), "truncated half: {r_half}");
+        let r_hdr = send(&mut s, "a=t,f=32,s=1,v=1,o=z,i=2", &[0x78, 0x9c]);
+        assert!(r_hdr.starts_with("\x1b_Gi=2;EINVAL"), "header only: {r_hdr}");
+        let r_empty = send(&mut s, "a=t,f=32,s=1,v=1,o=z,i=3", b"");
+        assert!(r_empty.starts_with("\x1b_Gi=3;EINVAL"), "empty zlib: {r_empty}");
+        assert!(s.kitty.images.is_empty());
+    }
+
+    #[test]
+    fn a_cropped_placeholder_draws_its_part() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        // 40x40 image: top 10 rows red, middle 20 rows (10..30) green, bottom 10 rows blue.
+        let mut rgba = Vec::with_capacity(40 * 40 * 4);
+        for row in 0..40 {
+            let px = if row < 10 {
+                [255, 0, 0, 255]
+            } else if row < 30 {
+                [0, 255, 0, 255]
+            } else {
+                [0, 0, 255, 255]
+            };
+            for _ in 0..40 {
+                rgba.extend_from_slice(&px);
+            }
+        }
+        let reply = send(&mut s, "a=T,U=1,f=32,s=40,v=40,i=1,x=0,y=10,w=40,h=20,c=2,r=2", &rgba);
+        assert_eq!(reply, "\x1b_Gi=1;OK\x1b\\");
+        assert!(s.kitty.placements.is_empty(), "U=1 must not create a direct placement");
+        assert_eq!((s.term().grid().cursor.point.line.0, s.term().grid().cursor.point.column.0), (0, 0), "U=1 must not move cursor");
+        // Write 2x2 Unicode placeholder cells (image id = 1 in fg, row/col diacritics U+0305=0, U+030D=1).
+        s.feed("\x1b[38;2;0;0;1m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\r\n\u{10EEEE}\u{030D}\u{0305}\u{10EEEE}\u{030D}\u{030D}\x1b[0m".as_bytes());
+        let mut frame = crate::scene::Frame::default();
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
+        let look = crate::cursor_look::CursorLook::shown(false);
+        crate::scene::pane_with(&mut frame, &s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert!(!frame.images.is_empty(), "cropped placeholder cells must emit image quads");
+        for q in &frame.images {
+            assert!(q.uv[1] >= 0.25 - 1e-5 && q.uv[3] <= 0.75 + 1e-5, "must sample only rows 10..30 (v in 0.25..0.75), got {:?}", q.uv);
+        }
+        // A 1x4 tall placement of a 40x20 crop has top and bottom cells entirely in letterbox padding -> skipped.
+        let mut s2 = Screen::new(20, 6);
+        s2.set_cell_px(10, 20);
+        send(&mut s2, "a=T,U=1,f=32,s=40,v=40,i=2,x=0,y=10,w=40,h=20,c=1,r=4", &rgba);
+        s2.feed("\x1b[38;2;0;0;2m\u{10EEEE}\u{0305}\u{0305}\r\n\u{10EEEE}\u{030D}\u{0305}\r\n\u{10EEEE}\u{030E}\u{0305}\r\n\u{10EEEE}\u{0310}\u{0305}\x1b[0m".as_bytes());
+        let mut frame2 = crate::scene::Frame::default();
+        crate::scene::pane_with(&mut frame2, &s2, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(frame2.images.len(), 2, "only the middle two rows intersect the cropped image; outer padding rows are skipped");
+        for q in &frame2.images {
+            assert!(q.uv[1] >= 0.25 - 1e-5 && q.uv[3] <= 0.75 + 1e-5, "got {:?}", q.uv);
+        }
+    }
+
+    #[test]
+    fn kitty_images_addressed_by_number() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        // Single-chunk a=T with I=7 and p=3 chooses an id and replies i=<id>,I=7,p=3;OK.
+        let r1 = send(&mut s, "a=T,f=32,s=1,v=1,I=7,p=3,c=1,r=1", &[1, 2, 3, 4]);
+        assert!(r1.starts_with("\x1b_Gi=") && r1.ends_with(",I=7,p=3;OK\x1b\\"), "{r1}");
+        let id1: u32 = r1.strip_prefix("\x1b_Gi=").unwrap().split(',').next().unwrap().parse().unwrap();
+        assert_eq!(s.kitty.placements.len(), 1);
+        // Transmitting two images with I=7 then deleting the newer one by id falls back to the surviving newest I=7.
+        let r2 = send(&mut s, "a=t,f=32,s=1,v=1,I=7", &[5, 6, 7, 8]);
+        let id2: u32 = r2.strip_prefix("\x1b_Gi=").unwrap().split(',').next().unwrap().parse().unwrap();
+        assert_ne!(id1, id2);
+        send(&mut s, &format!("a=d,d=I,i={id2},q=2"), b"");
+        let r3 = send(&mut s, "a=p,I=7,c=1,r=1", b"");
+        assert_eq!(r3, format!("\x1b_Gi={id1},I=7;OK\x1b\\"));
+        // Unknown I=9 returns ENOENT without an id.
+        let r4 = send(&mut s, "a=p,I=9,c=1,r=1", b"");
+        assert!(r4.starts_with("\x1b_GI=9;ENOENT:"), "{r4}");
+        // Failed transmit with I=7 must not leak an earlier image's id into the error reply.
+        let r5 = send(&mut s, "a=t,f=32,s=100000,v=100000,I=7", &[1, 2, 3, 4]);
+        assert!(r5.starts_with("\x1b_GI=7;EINVAL"), "failed transmit should not report old id: {r5}");
+    }
+
+    #[test]
+    fn kitty_chunked_transmit_and_display_shows_and_replies_once() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let bytes = png.into_inner();
+        let mid = bytes.len() / 2;
+        let c1 = b64(&bytes[..mid]);
+        let c2 = b64(&bytes[mid..]);
+        // Repeating a=T on every chunk displays once (with first chunk's C=0) and replies once.
+        let r1 = String::from_utf8(s.feed(format!("\x1b_Ga=T,f=100,t=d,i=5,c=1,r=2,m=1;{c1}\x1b\\").as_bytes())).unwrap();
+        assert!(r1.is_empty());
+        let r2 = String::from_utf8(s.feed(format!("\x1b_Ga=T,f=100,t=d,i=5,c=1,r=2,C=1,m=0;{c2}\x1b\\").as_bytes())).unwrap();
+        assert_eq!(r2, "\x1b_Gi=5;OK\x1b\\");
+        assert_eq!(s.kitty.placements.len(), 1, "must place once");
+        assert_eq!(s.term().grid().cursor.point.line.0, 1, "first chunk did not set C=1 so cursor moved");
+        // First chunk a=t, final chunk a=T displays once with final chunk's display keys.
+        let mut s2 = Screen::new(20, 6);
+        s2.set_cell_px(10, 20);
+        s2.feed(format!("\x1b_Ga=t,f=100,t=d,i=5,m=1;{c1}\x1b\\").as_bytes());
+        let r3 = String::from_utf8(s2.feed(format!("\x1b_Ga=T,f=100,t=d,i=5,c=1,r=1,m=0;{c2}\x1b\\").as_bytes())).unwrap();
+        assert_eq!(r3, "\x1b_Gi=5;OK\x1b\\");
+        assert_eq!(s2.kitty.placements.len(), 1);
+        // Abandoned chunked a=T (i=5, m=1) followed by complete a=T (i=6) displays i=6 cleanly.
+        let mut s3 = Screen::new(20, 6);
+        s3.set_cell_px(10, 20);
+        s3.feed(format!("\x1b_Ga=T,f=100,t=d,i=5,c=1,r=1,m=1;{c1}\x1b\\").as_bytes());
+        let r4 = send(&mut s3, "a=T,f=100,t=d,i=6,c=1,r=1", &bytes);
+        assert_eq!(r4, "\x1b_Gi=6;OK\x1b\\");
+        assert_eq!(s3.kitty.placements.len(), 1);
+        assert_eq!(s3.kitty.placements[0].0, 6);
+        // Independently padded chunks (with '=' padding at the end of chunk 1) decode cleanly too.
+        let mut s_pad = Screen::new(20, 6);
+        let p1 = b64(&bytes[..1]); // ends with "=="
+        let p2 = b64(&bytes[1..]);
+        s_pad.feed(format!("\x1b_Ga=t,f=100,t=d,i=5,m=1;{p1}\x1b\\").as_bytes());
+        let r_pad = String::from_utf8(s_pad.feed(format!("\x1b_Gm=0;{p2}\x1b\\").as_bytes())).unwrap();
+        assert_eq!(r_pad, "\x1b_Gi=5;OK\x1b\\");
+        assert!(s_pad.kitty.images.contains_key(&5));
+    }
+
+    #[test]
+    fn kitty_evicts_the_least_recently_displayed() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        // Each 5x5 RGBA image is 100 bytes; budget 250 holds two but not three.
+        s.kitty.budget = 250;
+        let px = vec![7u8; 100];
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=1", &px), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=2", &px), "\x1b_Gi=2;OK\x1b\\");
+        // Drawing the oldest image refreshes its recency so the middle one goes next.
+        assert_eq!(send(&mut s, "a=p,i=1,c=1,r=1", b""), "\x1b_Gi=1;OK\x1b\\");
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=3", &px), "\x1b_Gi=3;OK\x1b\\");
+        assert!(s.kitty.images.contains_key(&1), "displayed image must stay");
+        assert!(!s.kitty.images.contains_key(&2), "least recently displayed middle image must go");
+        assert!(s.kitty.images.contains_key(&3), "newest image must stay");
+        // Direct touch() also refreshes recency ahead of image 3.
+        s.kitty.touch(1);
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=4", &px), "\x1b_Gi=4;OK\x1b\\");
+        assert!(s.kitty.images.contains_key(&1));
+        assert!(!s.kitty.images.contains_key(&3));
+        assert!(s.kitty.images.contains_key(&4));
+    }
+
+    #[test]
+    fn kitty_chunked_replies_use_first_chunk_id_and_quiet() {
+        let mut s = Screen::new(20, 6);
+        s.limits.transfer = 64;
+        let chunk = b64(&[1u8; 30]); // 40 base64 chars
+        // Oversized chunked transfer replies on m=0 with the first chunk's id.
+        let r1 = String::from_utf8(s.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=5,m=1;{chunk}\x1b\\").as_bytes())).unwrap();
+        let r2 = String::from_utf8(s.feed(format!("\x1b_Gm=1;{chunk}\x1b\\").as_bytes())).unwrap();
+        assert!(r1.is_empty() && r2.is_empty());
+        let r3 = String::from_utf8(s.feed(format!("\x1b_Gm=0;{chunk}\x1b\\").as_bytes())).unwrap();
+        assert!(r3.starts_with("\x1b_Gi=5;ENOSPC"), "oversize chunked reply must carry i=5: {r3}");
+        // First chunk q=2 suppresses error reply on m=0.
+        s.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=5,q=2,m=1;{chunk}\x1b\\").as_bytes());
+        s.feed(format!("\x1b_Gm=1;{chunk}\x1b\\").as_bytes());
+        let r4 = String::from_utf8(s.feed(format!("\x1b_Gm=0;{chunk}\x1b\\").as_bytes())).unwrap();
+        assert!(r4.is_empty(), "q=2 on first chunk must suppress reply: {r4}");
+        // Nonzero q=2 on final chunk suppresses OK reply.
+        let mut s2 = Screen::new(20, 6);
+        s2.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=5,m=1;{chunk}\x1b\\").as_bytes());
+        let r5 = String::from_utf8(s2.feed(b"\x1b_Gm=0,q=2;AAAA\x1b\\")).unwrap();
+        assert!(r5.is_empty(), "q=2 on final chunk must suppress reply: {r5}");
     }
 }

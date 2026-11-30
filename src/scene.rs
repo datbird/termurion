@@ -333,6 +333,184 @@ pub fn ms_to_next_frame(frames: &[crate::images::Frame], now_ms: u64) -> Option<
     None
 }
 
+/// Kitty Unicode placeholder diacritic table (297 sorted codepoints matching kitty and iTerm2).
+const KITTY_DIACRITICS: [char; 297] = [
+    '\u{0305}', '\u{030D}', '\u{030E}', '\u{0310}', '\u{0312}', '\u{033D}', '\u{033E}', '\u{033F}', '\u{0346}', '\u{034A}',
+    '\u{034B}', '\u{034C}', '\u{0350}', '\u{0351}', '\u{0352}', '\u{0357}', '\u{035B}', '\u{0363}', '\u{0364}', '\u{0365}',
+    '\u{0366}', '\u{0367}', '\u{0368}', '\u{0369}', '\u{036A}', '\u{036B}', '\u{036C}', '\u{036D}', '\u{036E}', '\u{036F}',
+    '\u{0483}', '\u{0484}', '\u{0485}', '\u{0486}', '\u{0487}', '\u{0592}', '\u{0593}', '\u{0594}', '\u{0595}', '\u{0597}',
+    '\u{0598}', '\u{0599}', '\u{059C}', '\u{059D}', '\u{059E}', '\u{059F}', '\u{05A0}', '\u{05A1}', '\u{05A8}', '\u{05A9}',
+    '\u{05AB}', '\u{05AC}', '\u{05AF}', '\u{05C4}', '\u{0610}', '\u{0611}', '\u{0612}', '\u{0613}', '\u{0614}', '\u{0615}',
+    '\u{0616}', '\u{0617}', '\u{0657}', '\u{0658}', '\u{0659}', '\u{065A}', '\u{065B}', '\u{065D}', '\u{065E}', '\u{06D6}',
+    '\u{06D7}', '\u{06D8}', '\u{06D9}', '\u{06DA}', '\u{06DB}', '\u{06DC}', '\u{06DF}', '\u{06E0}', '\u{06E1}', '\u{06E2}',
+    '\u{06E4}', '\u{06E7}', '\u{06E8}', '\u{06EB}', '\u{06EC}', '\u{0730}', '\u{0732}', '\u{0733}', '\u{0735}', '\u{0736}',
+    '\u{073A}', '\u{073D}', '\u{073F}', '\u{0740}', '\u{0741}', '\u{0743}', '\u{0745}', '\u{0747}', '\u{0749}', '\u{074A}',
+    '\u{07EB}', '\u{07EC}', '\u{07ED}', '\u{07EE}', '\u{07EF}', '\u{07F0}', '\u{07F1}', '\u{07F3}', '\u{0816}', '\u{0817}',
+    '\u{0818}', '\u{0819}', '\u{081B}', '\u{081C}', '\u{081D}', '\u{081E}', '\u{081F}', '\u{0820}', '\u{0821}', '\u{0822}',
+    '\u{0823}', '\u{0825}', '\u{0826}', '\u{0827}', '\u{0829}', '\u{082A}', '\u{082B}', '\u{082C}', '\u{082D}', '\u{0951}',
+    '\u{0953}', '\u{0954}', '\u{0F82}', '\u{0F83}', '\u{0F86}', '\u{0F87}', '\u{135D}', '\u{135E}', '\u{135F}', '\u{17DD}',
+    '\u{193A}', '\u{1A17}', '\u{1A75}', '\u{1A76}', '\u{1A77}', '\u{1A78}', '\u{1A79}', '\u{1A7A}', '\u{1A7B}', '\u{1A7C}',
+    '\u{1B6B}', '\u{1B6D}', '\u{1B6E}', '\u{1B6F}', '\u{1B70}', '\u{1B71}', '\u{1B72}', '\u{1B73}', '\u{1CD0}', '\u{1CD1}',
+    '\u{1CD2}', '\u{1CDA}', '\u{1CDB}', '\u{1CE0}', '\u{1DC0}', '\u{1DC1}', '\u{1DC3}', '\u{1DC4}', '\u{1DC5}', '\u{1DC6}',
+    '\u{1DC7}', '\u{1DC8}', '\u{1DC9}', '\u{1DCB}', '\u{1DCC}', '\u{1DD1}', '\u{1DD2}', '\u{1DD3}', '\u{1DD4}', '\u{1DD5}',
+    '\u{1DD6}', '\u{1DD7}', '\u{1DD8}', '\u{1DD9}', '\u{1DDA}', '\u{1DDB}', '\u{1DDC}', '\u{1DDD}', '\u{1DDE}', '\u{1DDF}',
+    '\u{1DE0}', '\u{1DE1}', '\u{1DE2}', '\u{1DE3}', '\u{1DE4}', '\u{1DE5}', '\u{1DE6}', '\u{1DFE}', '\u{20D0}', '\u{20D1}',
+    '\u{20D4}', '\u{20D5}', '\u{20D6}', '\u{20D7}', '\u{20DB}', '\u{20DC}', '\u{20E1}', '\u{20E7}', '\u{20E9}', '\u{20F0}',
+    '\u{2CEF}', '\u{2CF0}', '\u{2CF1}', '\u{2DE0}', '\u{2DE1}', '\u{2DE2}', '\u{2DE3}', '\u{2DE4}', '\u{2DE5}', '\u{2DE6}',
+    '\u{2DE7}', '\u{2DE8}', '\u{2DE9}', '\u{2DEA}', '\u{2DEB}', '\u{2DEC}', '\u{2DED}', '\u{2DEE}', '\u{2DEF}', '\u{2DF0}',
+    '\u{2DF1}', '\u{2DF2}', '\u{2DF3}', '\u{2DF4}', '\u{2DF5}', '\u{2DF6}', '\u{2DF7}', '\u{2DF8}', '\u{2DF9}', '\u{2DFA}',
+    '\u{2DFB}', '\u{2DFC}', '\u{2DFD}', '\u{2DFE}', '\u{2DFF}', '\u{A66F}', '\u{A67C}', '\u{A67D}', '\u{A6F0}', '\u{A6F1}',
+    '\u{A8E0}', '\u{A8E1}', '\u{A8E2}', '\u{A8E3}', '\u{A8E4}', '\u{A8E5}', '\u{A8E6}', '\u{A8E7}', '\u{A8E8}', '\u{A8E9}',
+    '\u{A8EA}', '\u{A8EB}', '\u{A8EC}', '\u{A8ED}', '\u{A8EE}', '\u{A8EF}', '\u{A8F0}', '\u{A8F1}', '\u{AAB0}', '\u{AAB2}',
+    '\u{AAB3}', '\u{AAB7}', '\u{AAB8}', '\u{AABE}', '\u{AABF}', '\u{AAC1}', '\u{FE20}', '\u{FE21}', '\u{FE22}', '\u{FE23}',
+    '\u{FE24}', '\u{FE25}', '\u{FE26}', '\u{10A0F}', '\u{10A38}', '\u{1D185}', '\u{1D186}', '\u{1D187}', '\u{1D188}', '\u{1D189}',
+    '\u{1D1AA}', '\u{1D1AB}', '\u{1D1AC}', '\u{1D1AD}', '\u{1D242}', '\u{1D243}', '\u{1D244}',
+];
+
+#[derive(Default)]
+struct KittyPlaceholderState {
+    prev_col: Option<u32>,
+    prev_row: Option<u32>,
+    prev_msb: Option<u32>,
+}
+
+fn decode_kitty_color(c: alacritty_terminal::vte::ansi::Color, msb: u32) -> Option<u32> {
+    use alacritty_terminal::vte::ansi::{Color, NamedColor};
+    let low = match c {
+        Color::Spec(rgb) => ((rgb.r as u32) << 16) | ((rgb.g as u32) << 8) | (rgb.b as u32),
+        Color::Indexed(i) => i as u32,
+        Color::Named(n) => match n {
+            NamedColor::Black => 0,
+            NamedColor::Red => 1,
+            NamedColor::Green => 2,
+            NamedColor::Yellow => 3,
+            NamedColor::Blue => 4,
+            NamedColor::Magenta => 5,
+            NamedColor::Cyan => 6,
+            NamedColor::White => 7,
+            NamedColor::BrightBlack => 8,
+            NamedColor::BrightRed => 9,
+            NamedColor::BrightGreen => 10,
+            NamedColor::BrightYellow => 11,
+            NamedColor::BrightBlue => 12,
+            NamedColor::BrightMagenta => 13,
+            NamedColor::BrightCyan => 14,
+            NamedColor::BrightWhite => 15,
+            _ => return None,
+        },
+    };
+    Some(((msb & 0xff) << 24) | low)
+}
+
+fn decode_kitty_placeholder(c: &alacritty_terminal::term::cell::Cell, state: &mut KittyPlaceholderState) -> Option<(u32, u32, u32, u32)> {
+    if c.c != '\u{10EEEE}' {
+        *state = KittyPlaceholderState::default();
+        return None;
+    }
+    let mut row = None;
+    let mut col = None;
+    let mut msb = None;
+    if let Some(extra) = c.zerowidth() {
+        for &ch in extra {
+            if let Ok(idx) = KITTY_DIACRITICS.binary_search(&ch) {
+                let idx = idx as u32;
+                if row.is_none() {
+                    row = Some(idx);
+                } else if col.is_none() {
+                    col = Some(idx);
+                } else if msb.is_none() {
+                    msb = Some(idx);
+                    break;
+                }
+            }
+        }
+    }
+    let col = col.or_else(|| state.prev_col.map(|p| p + 1));
+    let row = row.or(state.prev_row);
+    state.prev_col = col;
+    state.prev_row = row;
+    let msb = match (msb, state.prev_msb) {
+        (Some(m), _) => {
+            state.prev_msb = Some(m);
+            m
+        }
+        (None, Some(m)) => m,
+        (None, None) => 0,
+    };
+    let (col, row) = (col?, row?);
+    let image_id = decode_kitty_color(c.fg, msb)?;
+    let placement_id = c.underline_color().and_then(|u| decode_kitty_color(u, 0)).unwrap_or(0);
+    Some((col, row, image_id, placement_id))
+}
+
+/// The cropped image quad for one `U+10EEEE` Kitty Unicode placeholder cell (`923838c76` +
+/// `5f1786330`): clips each cell's source rectangle to the virtual placement's `source` crop,
+/// shrinks `dest` in proportion, and skips cells falling entirely in letterbox padding.
+pub fn placeholder_quad(kitty: &crate::kitty::Kitty, cell_rect: Rect, image_id: u32, placement_id: u32, src_col: u32, src_row: u32) -> Option<ImageQuad> {
+    let vp = kitty.virtual_placement(image_id, placement_id)?;
+    let (img_w, img_h, pixels, uid) = kitty.image_entry(vp.image_id)?;
+    let (p_cols, p_rows) = (vp.cols as f32, vp.rows as f32);
+    let (cw, ch) = (cell_rect.w, cell_rect.h);
+    if p_cols <= 0.0 || p_rows <= 0.0 || cw <= 0.0 || ch <= 0.0 || img_w == 0 || img_h == 0 {
+        return None;
+    }
+    let (sf_x, sf_y, sf_w, sf_h) = (vp.source.0 as f32, vp.source.1 as f32, vp.source.2 as f32, vp.source.3 as f32);
+    if sf_w <= 0.0 || sf_h <= 0.0 {
+        return None;
+    }
+    let total_w = p_cols * cw;
+    let total_h = p_rows * ch;
+    let image_aspect = sf_w / sf_h;
+    let grid_aspect = total_w / total_h;
+    let (scaled_w, scaled_h, src_cell_w, src_cell_h) = if image_aspect > grid_aspect {
+        let sw = total_w;
+        let sh = sw / image_aspect;
+        let scw = sf_w / p_cols;
+        let sch = scw * (ch / cw);
+        (sw, sh, scw, sch)
+    } else {
+        let sh = total_h;
+        let sw = sh * image_aspect;
+        let sch = sf_h / p_rows;
+        let scw = sch * (cw / ch);
+        (sw, sh, scw, sch)
+    };
+    if src_cell_w <= 0.0 || src_cell_h <= 0.0 {
+        return None;
+    }
+    let h_pad = (total_w - scaled_w) / 2.0;
+    let v_pad = (total_h - scaled_h) / 2.0;
+    let adj_x = src_col as f32 * src_cell_w - h_pad * (src_cell_w / cw);
+    let adj_y = src_row as f32 * src_cell_h - v_pad * (src_cell_h / ch);
+    let sr_x0 = sf_x + adj_x;
+    let sr_y0 = sf_y + adj_y;
+    let sr_x1 = sr_x0 + src_cell_w;
+    let sr_y1 = sr_y0 + src_cell_h;
+    let clip_x0 = sr_x0.max(sf_x);
+    let clip_y0 = sr_y0.max(sf_y);
+    let clip_x1 = sr_x1.min(sf_x + sf_w);
+    let clip_y1 = sr_y1.min(sf_y + sf_h);
+    if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
+        return None;
+    }
+    let x_scale = cw / src_cell_w;
+    let y_scale = ch / src_cell_h;
+    let (iw, ih) = (img_w as f32, img_h as f32);
+    Some(ImageQuad {
+        rect: Rect {
+            x: cell_rect.x + (clip_x0 - sr_x0) * x_scale,
+            y: cell_rect.y + (clip_y0 - sr_y0) * y_scale,
+            w: (clip_x1 - clip_x0) * x_scale,
+            h: (clip_y1 - clip_y0) * y_scale,
+        },
+        uv: [clip_x0 / iw, clip_y0 / ih, clip_x1 / iw, clip_y1 / ih],
+        key: (uid, 0),
+        pixels: pixels.clone(),
+        size: (img_w, img_h),
+        repeat: false,
+    })
+}
+
 /// The image pieces for one cell showing `tile` of `image` at `cell_rect`.
 pub fn tile_quad(image: &crate::images::Image, tile: alacritty_terminal::term::cell::Tile, cell_rect: Rect, frame: usize) -> Option<ImageQuad> {
     let (cw, ch) = (cell_rect.w, cell_rect.h);
@@ -1617,6 +1795,7 @@ struct RowCtx<'a> {
     /// The pane's rows: its screen's, or a copy (`PaneCopy`).
     rows: Rows<'a>,
     images: Option<&'a crate::images::Store>,
+    kitty: Option<&'a crate::kitty::Kitty>,
     /// alacritty's selection (a visual selection's runs).
     term_selection: Option<&'a alacritty_terminal::selection::Selection>,
     blink_allowed: bool,
@@ -1669,6 +1848,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
     let blank = || CellLook { ul: None, text: " ".into(), fg: palette.fg, bg: palette.bg, bold: false, italic: false, selected: false, level: cell_level(" ", draw), mask: cell_mask(" ", draw, dark(palette.fg, palette.bg)), cursor: false, wide: false, joins: false, table: None };
     looks.clear();
     looks.reserve(cols);
+    let mut ph_state = KittyPlaceholderState::default();
     for col in 0..cols {
         let point = alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(row as i32 - display_offset), alacritty_terminal::index::Column(col));
         let c = &cells[col];
@@ -1747,21 +1927,34 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             // A fading cursor (smooth blink) takes the text color part of the way.
             fg = if look.alpha < 1.0 { blend(fg, cursor_text, look.alpha) } else { cursor_text };
         }
-        if let Some(t) = c.image()
-            && let Some(img) = cx.images.and_then(|i| i.by_id.get(&t.image)) {
+        if let Some(t) = c.image() {
+            ph_state = KittyPlaceholderState::default();
+            if let Some(img) = cx.images.and_then(|i| i.by_id.get(&t.image)) {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
                 // Row-relative, like every row: `RowOut::place` moves it down.
                 let r = Rect { x: rect.x + col as f32 * cw, y: frac, w: cw, h: ch };
                 if let Some(q) = tile_quad(img, t, r, img.paused.unwrap_or_else(|| frame_at(&img.frames, now))) {
                     images.push(q);
                 }
+            } else {
+                // Missing image info draws a brown placeholder until the info arrives (`701a31261`).
+                bg = rgb(0x99, 0x66, 0x33);
             }
+        } else if let Some((src_col, src_row, image_id, placement_id)) = decode_kitty_placeholder(c, &mut ph_state)
+            && let Some(kitty) = cx.kitty
+        {
+            let r = Rect { x: rect.x + col as f32 * cw, y: frac, w: cw, h: ch };
+            if let Some(q) = placeholder_quad(kitty, r, image_id, placement_id, src_col, src_row) {
+                images.push(q);
+            }
+        }
         // Blinking text hides in the off phase when the profile allows it
         // (`iTermMetalPerFrameState.m:1691`); the background keeps drawing, and so do the
         // neighbors' lines, but the cell's own underline and strikethrough go with its glyph.
         let blink_off = cx.blink_allowed && c.flags.contains(Flags::BLINK) && !highlights.is_none_or(|h| h.text_blink_on);
+        let is_placeholder = c.c == '\u{10EEEE}';
         let mut text = crate::cell_text::CellText::new();
-        if hidden || blink_off {
+        if hidden || blink_off || is_placeholder {
             text.push(' ');
         } else if !c.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
             // U+200B in a cell of its own (13o, Zero-Width Space Advances Cursor) draws as a
@@ -1783,7 +1976,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             let u = palette.color(u);
             if c.flags.contains(Flags::DIM) { blend(palette.cell(c.fg, c.bg, c.flags - Flags::DIM).1, u, palette.faint_alpha) } else { u }
         });
-        let ul = (!hidden && !blink_off && c.image().is_none()).then_some(Ul { style, strike, sgr });
+        let ul = (!hidden && !blink_off && c.image().is_none() && !is_placeholder).then_some(Ul { style, strike, sgr });
         let level = cell_level(text.as_str(), draw);
         let mask = cell_mask(text.as_str(), draw, dark(fg, bg));
         looks.push(CellLook {
@@ -2139,6 +2332,8 @@ struct Src<'a> {
     rows: Rows<'a>,
     /// Inline images by id; a copy has none (a pane showing one is never copied).
     images: Option<&'a crate::images::Store>,
+    /// Kitty images and virtual placements; a copy has none.
+    kitty: Option<&'a crate::kitty::Kitty>,
     /// alacritty's selection, for a visual selection's runs.
     term_selection: Option<&'a alacritty_terminal::selection::Selection>,
     blink_allowed: bool,
@@ -2292,7 +2487,7 @@ pub fn pane_with(
     let mut cache = rows.filter(|_| draw.reuse_rows);
     let mut orders = cache.as_deref_mut().map(|c| std::mem::take(&mut c.orders)).unwrap_or_default();
     let read = read_pane(screen, palette, rect, cell, focused, look, draw, highlights.is_some_and(|h| h.key_cursor), focused || frame.fx.is_none(), &mut orders);
-    let src = Src { rows: Rows::Live(term.grid(), read.display_offset), images: Some(&screen.images), term_selection: term.selection.as_ref(), blink_allowed: screen.blink_allowed, normalization: screen.normalization };
+    let src = Src { rows: Rows::Live(term.grid(), read.display_offset), images: Some(&screen.images), kitty: Some(&screen.kitty), term_selection: term.selection.as_ref(), blink_allowed: screen.blink_allowed, normalization: screen.normalization };
     build_pane(frame, &src, &read, &orders, palette, rect, cell, focused, look, draw, highlights, face, cache.as_deref_mut());
     // Hand the orders back, emptied, for the next frame.
     if let Some(c) = cache {
@@ -2333,7 +2528,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     let opaque_colors = highlights.is_some_and(|h| h.opaque_colors);
     let scratch = cache.as_deref_mut().map(|c| std::cell::RefCell::new(std::mem::take(c.scratch())));
     let visual_col = |row: usize, col: usize| orders.get(row).and_then(|o| o.as_ref()).and_then(|o| o.lut.get(col)).map_or(col, |&v| v as usize);
-    let cx = RowCtx { rows: src.rows, images: src.images, term_selection: src.term_selection, blink_allowed: src.blink_allowed, normalization: src.normalization, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: read.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders, scratch: scratch.as_ref() };
+    let cx = RowCtx { rows: src.rows, images: src.images, kitty: src.kitty, term_selection: src.term_selection, blink_allowed: src.blink_allowed, normalization: src.normalization, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: read.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders, scratch: scratch.as_ref() };
     // These rows are always built: the
     // cursor's, the ones beside it when Smart Cursor Color looks at its neighbors, the ones under
     // the IME popup and any in a display order.
@@ -2377,7 +2572,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                 kept.place(frame, base, rect, row, &mut hovered);
                 continue;
             }
-            if !cells.iter().any(|c| c.image().is_some()) {
+            if !cells.iter().any(|c| c.image().is_some() || c.c == '\u{10EEEE}') {
                 let out = if let Some(hit) = cache.get_parts(context, cells, extra) {
                     hit.clone()
                 } else {
@@ -11915,6 +12110,51 @@ mod row_reuse_tests {
                 s.place_image(img, true);
             }
         });
+    }
+
+    #[test]
+    fn kitty_diacritics_are_sorted() {
+        assert!(KITTY_DIACRITICS.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn placeholders_refresh_when_image_info_arrives() {
+        // A row holding placeholder cells before image info arrives must refresh when the image
+        // info is added later, with RowCache enabled (`both_ways`).
+        let mut px = Vec::with_capacity(4 * 4 * 4);
+        for _ in 0..16 {
+            px.extend_from_slice(&[0, 200, 100, 255]);
+        }
+        let ph = "\x1b[38;2;0;0;1m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m".as_bytes();
+        let script: Vec<&[u8]> = vec![ph, b"", b""];
+        let xs = std::cell::RefCell::new(Vec::new());
+        both_ways(20, 4, &script, |s, _, i| {
+            if i == 1 {
+                s.set_cell_px(10, 20);
+                s.kitty(format!("a=T,U=1,f=32,s=4,v=4,i=1,c=2,r=1;{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &px)).as_bytes());
+                let mut f = Frame::default();
+                pane_with(&mut f, s, Rect { x: 0.0, y: 0.0, w: 200.0, h: 80.0 }, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
+                *xs.borrow_mut() = f.images.iter().map(|q| q.rect.x).collect();
+            }
+        });
+        assert_eq!(*xs.borrow(), vec![0.0, 10.0], "placeholder cells must draw at cols 0..1 once image info arrives");
+
+        // An inline image Tile whose info is missing draws a brown placeholder, and refreshes to
+        // the real image once image info arrives in `images.by_id`.
+        let mut s = Screen::new(20, 4);
+        s.term_mut().grid_mut()[alacritty_terminal::index::Line(0)][alacritty_terminal::index::Column(0)].set_image(Some(alacritty_terminal::term::cell::Tile { image: 42, x: 0, y: 0 }));
+        let mut f1 = Frame::default();
+        let mut cache = crate::scene_rows::RowCache::default();
+        let rect = Rect { x: 0.0, y: 0.0, w: 200.0, h: 80.0 };
+        let look = CursorLook::shown(false);
+        pane_with(&mut f1, &s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, Some(&mut cache));
+        assert!(f1.images.is_empty());
+        assert!(f1.quads.iter().any(|q| q.color == rgba(rgb(0x99, 0x66, 0x33), 1.0)), "missing image info draws brown placeholder");
+        s.images.by_id.insert(42, crate::images::Image { width_px: 10, height_px: 20, cols: 1, rows: 1, frames: vec![crate::images::Frame { rgba: std::sync::Arc::new(vec![9; 10 * 20 * 4]), delay_ms: 0 }], broken: false, keep_aspect: false, uid: 99, filename: None, paused: None });
+        let mut f2 = Frame::default();
+        pane_with(&mut f2, &s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, Some(&mut cache));
+        assert_eq!(f2.images.len(), 1, "placeholder refreshes to real image once info arrives");
+        assert!(!f2.quads.iter().any(|q| q.color == rgba(rgb(0x99, 0x66, 0x33), 1.0)), "brown placeholder is gone");
     }
 
     #[test]
