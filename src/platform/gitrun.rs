@@ -8,7 +8,7 @@ use super::windows::gitrun as imp;
 
 pub use imp::SystemGitRun;
 
-pub(crate) const GIT_BINARY: &str = imp::GIT_BINARY;
+pub const GIT_BINARY: &str = imp::GIT_BINARY;
 pub(crate) const TRUSTED_DIRS: &[&str] = imp::TRUSTED_DIRS;
 
 pub(crate) fn local_path_ok(path: &str) -> bool {

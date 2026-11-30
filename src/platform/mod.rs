@@ -259,8 +259,7 @@ mod tests {
             "Dynamic Profiles are", "Editing a file with its app is", "Finding the process on a connection is",
             "Finding the process on a port is", "Installing Python for scripts is", "Moving to the Trash is",
             "Notifications are", "Password manager command line tools are", "Password manager is", "Printing is", "Python API scripts are",
-            "Reporting to Termurion is", "Running a command line is", "Running git is", "Saving the debug log is",
-            "Saving the debug log's files is", "Settings from a URL are", "The color dialog is",
+            "Running a command line is", "Settings from a URL are", "The automation API is", "The color dialog is",
             "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "The terminal utilities are", "Verifying a signed script archive is", "Virtual desktops are", "X is",
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<String>) {

@@ -47,7 +47,7 @@ fn run(program: &Path, cwd: &Path, args: &[OsString]) -> bool {
         Some(program).filter(|p| gs::local_path_ok(&p.to_string_lossy())).and_then(LocalPath::judge).filter(localfs::is_file).map(LocalPath::into_path_buf)
     };
     let Some(git) = git else {
-        eprintln!("git.exe was not found in a folder on this computer.\r");
+        eprintln!("{} was not found in a folder on this computer.\r", termurion::platform::gitrun::GIT_BINARY);
         return false;
     };
     let mut cmd = std::process::Command::new(git);
