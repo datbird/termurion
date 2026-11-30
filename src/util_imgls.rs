@@ -1,5 +1,5 @@
 //! imgls (milestone 11e): iTerm2's perl `ls` with thumbnails (`OtherResources/Utilities/imgls`),
-//! byte for byte. Pure over `Fs`; `WinFs` is the real file system.
+//! byte for byte. Pure over `Fs`; `platform::imgls::RealFs` is the real file system.
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};

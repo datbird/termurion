@@ -81,12 +81,22 @@ pub fn no_python() -> String {
     }
 }
 
-/// What it2api prints when `it2api.py` is found neither beside the program in `dir` nor in
-/// `dir\utilities`.
+/// What it2api prints when `it2api.py` is not found in `dir`, `dir/utilities`, or the
+/// platform utilities folder.
 pub fn no_script(dir: &Path) -> String {
     let file = crate::utilities::API_SCRIPT;
     let inside = dir.join(crate::utilities::FOLDER);
-    format!("it2api: {file} is not in {} or {}. Start Termurion once to write it.\n", dir.display(), inside.display())
+    let platform_folder = crate::platform::utilities::folder(dir);
+    if platform_folder == inside {
+        format!("it2api: {file} is not in {} or {}. Start Termurion once to write it.\n", dir.display(), inside.display())
+    } else {
+        format!(
+            "it2api: {file} is not in {}, {}, or {}. Start Termurion once to write it.\n",
+            dir.display(),
+            inside.display(),
+            platform_folder.display()
+        )
+    }
 }
 
 /// `it2api [arguments...]`: runs the script with the first Python found, the arguments after
@@ -269,11 +279,26 @@ mod tests {
         let own = Path::new(crate::platform::by_os(r"C:\T", "/tmp/T"));
         let beside = own.join("it2api.py");
         let inside = own.join("utilities").join("it2api.py");
+        let platform_folder = crate::platform::utilities::folder(own);
+        let platform_script = platform_folder.join("it2api.py");
         assert_eq!(script_path(own, &|p: &Path| p == beside || p == inside), Some(beside.to_path_buf()));
         assert_eq!(script_path(own, &|p: &Path| p == inside), Some(inside.to_path_buf()));
+        assert_eq!(script_path(own, &|p: &Path| p == platform_script), Some(platform_script.clone()));
         assert_eq!(script_path(own, &|_: &Path| false), None);
         let text = no_script(own);
-        assert!(text.starts_with(&format!("it2api: it2api.py is not in {} or {}.", own.display(), own.join("utilities").display())), "{text}");
+        if platform_folder == own.join("utilities") {
+            assert!(text.starts_with(&format!("it2api: it2api.py is not in {} or {}.", own.display(), own.join("utilities").display())), "{text}");
+        } else {
+            assert!(
+                text.starts_with(&format!(
+                    "it2api: it2api.py is not in {}, {}, or {}.",
+                    own.display(),
+                    own.join("utilities").display(),
+                    platform_folder.display()
+                )),
+                "{text}"
+            );
+        }
         assert!(text.ends_with('\n'));
     }
 

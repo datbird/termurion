@@ -43,10 +43,10 @@ pub fn set_child_owns_ctrl_c(owned: bool) {
 /// Restores saved termios if active. Async-signal-safe.
 pub fn restore_all() {
     if HAS_SAVED_TERMIOS.swap(false, Ordering::AcqRel) {
-        let fd = SAVED_FD.load(Ordering::Acquire);
+        let fd = SAVED_FD.swap(-1, Ordering::AcqRel);
         if fd >= 0 {
-            let ptr = unsafe { (*SAVED_TERMIOS.0.get()).as_ptr() };
-            unsafe { libc::tcsetattr(fd, libc::TCSANOW, ptr) };
+            let orig = unsafe { (*SAVED_TERMIOS.0.get()).assume_init_read() };
+            unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
         }
     }
 }
@@ -258,8 +258,9 @@ impl Tty for Console {
 
     fn restore(&mut self) {
         if let Some(orig) = self.saved.take() {
-            HAS_SAVED_TERMIOS.store(false, Ordering::Release);
             unsafe { libc::tcsetattr(self.fd, libc::TCSANOW, &orig) };
+            HAS_SAVED_TERMIOS.store(false, Ordering::Release);
+            SAVED_FD.store(-1, Ordering::Release);
         }
     }
 
@@ -283,6 +284,8 @@ mod tests {
     use super::*;
     use std::os::fd::{FromRawFd, OwnedFd};
 
+    static PTY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn open_pty_pair() -> (OwnedFd, OwnedFd) {
         let (mut master, mut slave): (RawFd, RawFd) = (-1, -1);
         let mut ws = libc::winsize { ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0 };
@@ -300,6 +303,7 @@ mod tests {
     #[test]
     fn unix_console_modes_read_timeout_and_drop_restore() {
         use std::os::fd::AsRawFd;
+        let _guard = PTY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (master, slave) = open_pty_pair();
         let orig = termios_of(slave.as_raw_fd());
 
@@ -332,6 +336,30 @@ mod tests {
 
             // Drop restores original termios without calling restore() explicitly.
         }
+
+        let after = termios_of(slave.as_raw_fd());
+        let lflags = libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN;
+        assert_eq!(after.c_lflag & lflags, orig.c_lflag & lflags);
+        assert_eq!(after.c_iflag, orig.c_iflag);
+        assert_eq!(after.c_oflag, orig.c_oflag);
+    }
+
+    #[test]
+    fn unix_console_restore_all_restores_pty_termios() {
+        use std::os::fd::AsRawFd;
+        let _guard = PTY_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_master, slave) = open_pty_pair();
+        let orig = termios_of(slave.as_raw_fd());
+
+        let mut c = Console { fd: slave.as_raw_fd(), owns_fd: false, saved: None, queue: VecDeque::new() };
+        c.set_mode(Mode::Raw);
+        let raw = termios_of(slave.as_raw_fd());
+        assert_eq!(raw.c_lflag & (libc::ICANON | libc::ECHO | libc::ISIG), 0);
+
+        // Simulate signal/panic handler calling restore_all() before Console::restore/Drop.
+        restore_all();
+        assert!(!HAS_SAVED_TERMIOS.load(Ordering::Acquire));
+        assert_eq!(SAVED_FD.load(Ordering::Acquire), -1);
 
         let after = termios_of(slave.as_raw_fd());
         let lflags = libc::ICANON | libc::ECHO | libc::ISIG | libc::IEXTEN;
