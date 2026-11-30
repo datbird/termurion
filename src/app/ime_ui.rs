@@ -172,9 +172,8 @@ impl App {
             return true;
         }
         let h = keystroke::key_of(&ev.logical_key, ev.text.as_deref()).and_then(|k| ime::handback(&k, self.mods));
-        self.ime.hold_handback(h);
-        if self.ime_handback.is_none() {
-            self.ime_handback = h.map(|_| ev.clone());
+        if self.ime.hold_handback(h) {
+            self.ime_handback = Some(ev.clone());
         }
         true
     }

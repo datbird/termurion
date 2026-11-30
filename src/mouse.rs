@@ -150,6 +150,11 @@ pub struct FocusClick {
     pub row: u32,
 }
 
+/// Whether a non-reported click 1 should be saved for a possible focus+click double-click forward.
+pub fn should_save_focus_click(mods: Mods, modes: Modes, clicks: u8) -> bool {
+    clicks == 1 && !mods.alt && modes.tracking != Tracking::Off
+}
+
 /// Press and release bytes for a saved focus click when the next click continues the same
 /// multi-click sequence on the same pane and is reportable.
 pub fn focus_click_reports(pending: Option<FocusClick>, pane: u64, clicks: u8, reportable: bool, modes: Modes) -> Vec<u8> {
@@ -781,5 +786,17 @@ mod tests {
         assert!(focus_click_reports(Some(first), 7, 1, true, SGR_CLICK).is_empty());
         assert!(focus_click_reports(Some(first), 8, 2, true, SGR_CLICK).is_empty());
         assert!(focus_click_reports(Some(first), 7, 2, false, SGR_CLICK).is_empty());
+        // Saving a focus click requires click 1, no Alt, and mouse tracking active.
+        assert!(should_save_focus_click(Mods::default(), SGR_CLICK, 1));
+        assert!(!should_save_focus_click(Mods { alt: true, ..Mods::default() }, SGR_CLICK, 1));
+        assert!(!should_save_focus_click(Mods::default(), Modes::default(), 1));
+        assert!(!should_save_focus_click(Mods::default(), SGR_CLICK, 2));
+        // ActivateOnly saves even when the clicked pane was already active in the inactive window.
+        let mod_rs = include_str!("app/mod.rs");
+        let act = mod_rs.split("mouse::FirstClick::ActivateOnly =>").nth(1).and_then(|s| s.split("mouse::FirstClick::FocusOnly =>").next()).unwrap();
+        assert!(!act.contains("!was_focused"), "ActivateOnly must save focus click even when was_focused is true");
+        assert!(act.contains("should_save_focus_click("));
+        let foc = mod_rs.split("mouse::FirstClick::FocusOnly =>").nth(1).and_then(|s| s.split("mouse::FirstClick::Normal =>").next()).unwrap();
+        assert!(foc.contains("should_save_focus_click("));
     }
 }

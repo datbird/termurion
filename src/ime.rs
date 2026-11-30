@@ -66,8 +66,6 @@ pub fn holds_keys(p: Option<&Preedit>) -> bool {
 /// Keys an IME can commit a composition and hand back (`iTermKeyboardHandler.m:169-179`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Handback {
-    Backspace,
-    Return,
     Tab,
     Backtab,
     Left,
@@ -76,11 +74,10 @@ pub enum Handback {
     Down,
 }
 
+#[cfg(test)]
 impl Handback {
     pub fn bytes(self, app_cursor: bool) -> Vec<u8> {
         let (key, mods) = match self {
-            Handback::Backspace => (crate::keys::Key::Backspace, crate::mouse::Mods::default()),
-            Handback::Return => (crate::keys::Key::Enter, crate::mouse::Mods::default()),
             Handback::Tab => (crate::keys::Key::Tab, crate::mouse::Mods::default()),
             Handback::Backtab => (crate::keys::Key::Tab, crate::mouse::Mods { shift: true, ..Default::default() }),
             Handback::Left => (crate::keys::Key::Left, crate::mouse::Mods::default()),
@@ -98,8 +95,6 @@ pub fn handback(key: &crate::keys::Key, mods: crate::mouse::Mods) -> Option<Hand
         return None;
     }
     match key {
-        Key::Backspace if !mods.shift => Some(Handback::Backspace),
-        Key::Enter if !mods.shift => Some(Handback::Return),
         Key::Tab if mods.shift => Some(Handback::Backtab),
         Key::Tab => Some(Handback::Tab),
         Key::Left if !mods.shift => Some(Handback::Left),
@@ -201,10 +196,12 @@ impl State {
         }
     }
 
-    pub fn hold_handback(&mut self, h: Option<Handback>) {
-        if self.composing() && self.handback.is_none() {
+    pub fn hold_handback(&mut self, h: Option<Handback>) -> bool {
+        if self.composing() && self.handback.is_none() && h.is_some() {
             self.handback = h;
+            return true;
         }
+        false
     }
 
     pub fn commit_with_handback(&mut self, focused: Option<u64>, key_window: bool) -> (Option<u64>, Option<Handback>) {
@@ -584,18 +581,38 @@ mod tests {
         use crate::keys::Key;
         use crate::mouse::Mods;
         let none = Mods::default();
-        for (k, want, bytes) in [(Key::Enter, Handback::Return, b"\r".as_slice()), (Key::Backspace, Handback::Backspace, b"\x7f".as_slice())] {
-            let mut s = State::default();
-            s.store(7, pre("\u{314e}", Some(3)));
-            s.input_started();
-            s.hold_handback(handback(&k, none));
-            s.hold_handback(handback(&k, none));
-            s.end();
-            let (pane, got) = s.commit_with_handback(Some(7), true);
-            assert_eq!(pane, Some(7));
-            assert_eq!(got, Some(want));
-            assert_eq!(got.unwrap().bytes(false), bytes);
-            assert_eq!(s.commit_with_handback(Some(7), true), (Some(7), None), "acts once");
-        }
+        assert_eq!(handback(&Key::Enter, none), None, "IME consumes Return to confirm composition");
+        assert_eq!(handback(&Key::Backspace, none), None, "IME consumes Backspace inside composition");
+        let mut s = State::default();
+        s.store(7, pre("\u{314e}", Some(3)));
+        s.input_started();
+        s.hold_handback(handback(&Key::Left, none));
+        s.hold_handback(handback(&Key::Tab, none));
+        s.end();
+        let (pane, got) = s.commit_with_handback(Some(7), true);
+        assert_eq!(pane, Some(7));
+        assert_eq!(got, Some(Handback::Left));
+        assert_eq!(got.unwrap().bytes(false), b"\x1b[D");
+        assert_eq!(s.commit_with_handback(Some(7), true), (Some(7), None), "acts once");
+    }
+
+    #[test]
+    fn input_started_clears_stale_handback_so_later_key_never_replays_wrong_key() {
+        use crate::keys::Key;
+        use crate::mouse::Mods;
+        let none = Mods::default();
+        let mut s = State::default();
+        s.store(7, pre("\u{314e}", Some(3)));
+        s.input_started();
+        s.hold_handback(handback(&Key::Tab, none));
+        // Another key arrives without committing: stale Tab handback is cleared.
+        s.input_started();
+        s.hold_handback(handback(&Key::Left, none));
+        s.end();
+        assert_eq!(s.commit_with_handback(Some(7), true), (Some(7), Some(Handback::Left)));
+        // Verify App::key and ime_holds_key keep ime_handback in lockstep with State.
+        let mod_rs = include_str!("app/mod.rs");
+        let after_started = mod_rs.split("self.ime.input_started();").nth(1).and_then(|x| x.split("if self.ime_holds_key").next()).unwrap();
+        assert!(after_started.contains("self.ime_handback = None;"), "App::key must clear ime_handback alongside input_started");
     }
 }

@@ -3685,6 +3685,7 @@ impl App {
         self.bell_badge.tab_selected(&sessions);
         self.expand_selected_group();
         if changed {
+            self.dead_key.clear();
             self.flash_tab_bar();
         }
         self.scroll_active_tab_into_view();
@@ -6348,25 +6349,12 @@ impl App {
         // composition (before the hold below, so the Esc that cancels sets the wait again).
         if ev.state == ElementState::Pressed {
             self.ime.input_started();
+            self.ime_handback = None;
         }
         // While the focused pane has a composition its keys are the IME's, not the session's;
         // Esc cancels the composition first.
         if self.ime_holds_key(ev) {
             return;
-        }
-        if ev.state == ElementState::Pressed {
-            if let winit::keyboard::Key::Dead(dc) = ev.logical_key {
-                let ch = dc.or_else(|| match ev.key_without_modifiers() {
-                    winit::keyboard::Key::Character(s) => s.chars().next(),
-                    _ => None,
-                });
-                if let Some(ch) = ch {
-                    self.dead_key.record_dead(ch, self.mods, self.sides, self.bucky_of(self.focused_id().unwrap_or(0)), crate::platform::keys::vk_of(ev.physical_key));
-                }
-                return;
-            } else if !labels_ui::is_modifier_key(&ev.logical_key) {
-                self.dead_key.begin_key();
-            }
         }
         // Esc ends a title bar drag (the drag session cancels, nothing moves).
         if ev.state == ElementState::Pressed && ev.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) && self.title_drag_lost(pane_move_ui::DragLost::Escape) {
@@ -6426,6 +6414,22 @@ impl App {
         self.banners.clear("action");
         if self.picker_key(ev) || self.inline_key(ev) || self.clip_key(ev) || self.shortcut_key(ev) || self.find_key(ev) || self.copy_mode_key(ev) || self.completion_key(ev) {
             return;
+        }
+        if ev.state == ElementState::Pressed {
+            if let winit::keyboard::Key::Dead(dc) = ev.logical_key {
+                if self.keyboard().kitty & crate::keyproto::ALL_AS_ESCAPES != 0 && !self.terminal_refuses_keys() {
+                    let ch = dc.or_else(|| match ev.key_without_modifiers() {
+                        winit::keyboard::Key::Character(s) => s.chars().next(),
+                        _ => None,
+                    });
+                    if let Some(ch) = ch {
+                        self.dead_key.record_dead(ch, self.mods, self.sides, self.bucky_of(self.focused_id().unwrap_or(0)), crate::platform::keys::vk_of(ev.physical_key));
+                    }
+                }
+                return;
+            } else if !labels_ui::is_modifier_key(&ev.logical_key) {
+                self.dead_key.begin_key();
+            }
         }
         let base = keystroke::key_of(&ev.key_without_modifiers(), None);
         let Some(key) = keystroke::key_of(&ev.logical_key, ev.text.as_deref()) else { return };
@@ -6766,7 +6770,9 @@ impl App {
             mouse::FirstClick::ActivateOnly => {
                 let os = self.os_clicks(b);
                 let clicks = self.pointer_clicks.press(b, os);
-                if clicks == 1 && !was_focused && let Some(button) = mb {
+                if mouse::should_save_focus_click(self.mods, self.modes(id), clicks)
+                    && let Some(button) = mb
+                {
                     let (rcol, rrow) = self.report_cell(id, rect, x, y);
                     self.unreported_focus_click = Some(mouse::FocusClick { pane: id, button, mods: self.mods, col: rcol, row: rrow });
                 }
@@ -6776,7 +6782,10 @@ impl App {
                 let os = self.os_clicks(b);
                 let clicks = self.pointer_clicks.press(b, os);
                 self.focus_stamped(id);
-                if clicks == 1 && !was_focused && let Some(button) = mb {
+                if !was_focused
+                    && mouse::should_save_focus_click(self.mods, self.modes(id), clicks)
+                    && let Some(button) = mb
+                {
                     let (rcol, rrow) = self.report_cell(id, rect, x, y);
                     self.unreported_focus_click = Some(mouse::FocusClick { pane: id, button, mods: self.mods, col: rcol, row: rrow });
                 }
@@ -6801,7 +6810,7 @@ impl App {
         let app_tracking = modes.tracking != Tracking::Off;
         let os = self.os_clicks(b);
         let clicks = self.pointer_clicks.press(b, os);
-        if !reportable && !was_focused && clicks == 1 && let Some(button) = mb {
+        if !reportable && !was_focused && mouse::should_save_focus_click(self.mods, modes, clicks) && let Some(button) = mb {
             self.unreported_focus_click = Some(mouse::FocusClick { pane: id, button, mods: self.mods, col: rcol, row: rrow });
         }
         let map = self.globals.table("PointerActions");
@@ -9769,6 +9778,8 @@ impl App {
             self.composer_keys.clear();
             // A half-typed composition is dropped, not committed.
             self.ime_cancel();
+            self.dead_key.clear();
+            self.unreported_focus_click = None;
             // Keys held while the window loses focus send no release to Termurion.
             self.sent_keys.clear();
         }
@@ -10297,6 +10308,8 @@ mod tests {
         ("self.replay_keys.clear", "clear_keys"),
         ("self.composer_keys.clear", "clear_keys"),
         ("self.ime_cancel", "clear_keys"),
+        ("self.dead_key.clear", "clear_keys"),
+        ("self.unreported_focus_click", "clear_keys"),
         ("self.sent_keys.clear", "clear_keys"),
         ("self.focused", "flag"),
         ("self.apply_border", "flag"),

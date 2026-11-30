@@ -94,15 +94,19 @@ pub fn caps_lock_switches_input_source() -> bool {
 
 /// Whether Caps Lock is currently locked. On macOS reads AppKit's live modifier flags so synthetic
 /// input-source switch events carry the real lock state.
-pub fn caps_lock_is_locked(pressed: bool) -> bool {
+pub fn caps_lock_is_locked(was_locked: bool, pressed: bool, repeat: bool) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let _ = pressed;
+        let _ = (was_locked, pressed, repeat);
         use objc2_app_kit::{NSEvent, NSEventModifierFlags};
         return NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock);
     }
     #[cfg(not(target_os = "macos"))]
-    pressed
+    if pressed && !repeat {
+        !was_locked
+    } else {
+        was_locked
+    }
 }
 
 #[cfg(test)]
@@ -126,5 +130,17 @@ mod tests {
         let e = set_hotkeys(vec![(1, chord)], Vec::new(), std::time::Duration::ZERO, std::time::Duration::ZERO).unwrap_err();
         assert!(e.contains("Wayland"), "{e}");
         force_session(None);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn caps_lock_is_locked_tracks_toggle_across_press_and_release() {
+        let locked = caps_lock_is_locked(false, true, false);
+        assert!(locked);
+        assert!(caps_lock_is_locked(locked, true, true), "repeat preserves lock state");
+        assert!(caps_lock_is_locked(locked, false, false), "release preserves lock state");
+        let unlocked = caps_lock_is_locked(true, true, false);
+        assert!(!unlocked);
+        assert!(!caps_lock_is_locked(unlocked, false, false), "unlock release stays unlocked");
     }
 }

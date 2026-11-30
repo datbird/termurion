@@ -415,7 +415,6 @@ pub enum Modifier {
     RightCtrl,
     RightAlt,
     RightSuper,
-    CapsLock,
 }
 
 /// Pending and active dead-key state across consecutive key presses (`iTermModernKeyMapper.swift`).
@@ -506,13 +505,37 @@ impl DeadKeyState {
     /// preceding dead key under kitty `ALL_AS_ESCAPES`.
     pub fn encode_commit_if_dead(&mut self, kb: Keyboard, text: &str) -> Option<Vec<u8>> {
         if kb.kitty & ALL_AS_ESCAPES == 0 {
+            self.preceding = None;
             return None;
         }
-        let dead = self.preceding?;
+        let dead = self.preceding.take()?;
         let mut buf = [0u8; 4];
         if text == dead.ch.encode_utf8(&mut buf) {
-            self.preceding = None;
             return Self::encode_dead(dead, kb.kitty);
+        }
+        if let Some(rest) = text.strip_prefix(dead.ch)
+            && !rest.is_empty()
+        {
+            let mut out = Self::encode_dead(dead, kb.kitty).unwrap_or_default();
+            let rest_key = Key::Text(rest.to_string());
+            let second = KeyEvent {
+                key: &rest_key,
+                base: rest.chars().next(),
+                text: Some(rest),
+                mods: Mods::default(),
+                kind: Kind::Press,
+                altgr: false,
+                vk: 0,
+                sides: Sides::default(),
+                bucky: Bucky::default(),
+                alt_sends: None,
+            };
+            if let Some(b) = encode(kb, &second) {
+                out.extend_from_slice(&b);
+            } else {
+                out.extend_from_slice(rest.as_bytes());
+            }
+            return Some(out);
         }
         None
     }
@@ -544,6 +567,7 @@ impl CapsLockState {
     pub fn report(
         &mut self,
         physical: bool,
+        pressed: bool,
         was_locked: bool,
         is_locked: bool,
         switches_input_source: bool,
@@ -575,13 +599,13 @@ impl CapsLockState {
             }
             return Some(out);
         }
-        if !is_locked {
+        if !pressed {
             if flags & EVENT_TYPES == 0 {
                 return None;
             }
-            return Some(Self::format_report(mods, sides, bucky, false, true));
+            return Some(Self::format_report(mods, sides, bucky, is_locked, true));
         }
-        Some(Self::format_report(mods, sides, bucky, true, false))
+        Some(Self::format_report(mods, sides, bucky, is_locked, false))
     }
 }
 
@@ -601,7 +625,6 @@ pub fn kitty_modifier(key: Modifier, mods: Mods, sides: Sides, bucky: Bucky, kin
         RightCtrl => 57448,
         RightAlt => 57449,
         RightSuper => 57450,
-        CapsLock => 57358,
     };
     // The state after the event: the key's own side, then the modifier it stands for.
     let down = kind != Kind::Release;
@@ -613,7 +636,6 @@ pub fn kitty_modifier(key: Modifier, mods: Mods, sides: Sides, bucky: Bucky, kin
         RightCtrl => sd.rctrl = down,
         LeftSuper => sd.lwin = down,
         RightSuper => sd.rwin = down,
-        CapsLock => {}
     }
     if matches!(key, LeftCtrl | RightCtrl) {
         m.ctrl = sd.lctrl || sd.rctrl;
@@ -922,7 +944,34 @@ mod tests {
         let space = Key::Text(" ".into());
         let sp = state3.encode_with_dead(kb, &ev(&space, Some(' '), Some("^"), NONE)).unwrap();
         assert_eq!(String::from_utf8(sp).unwrap(), "\x1b[32u");
+        // Multi-character non-combining IME commit reports dead key then rest; non-ALL_AS_ESCAPES drops it.
+        let mut state4 = DeadKeyState::default();
+        state4.record_dead('\u{b4}', NONE, Sides::default(), Bucky::default(), 0);
+        state4.begin_key();
+        let multi = state4.encode_commit_if_dead(kb, "\u{b4}x").unwrap();
+        assert_eq!(String::from_utf8(multi).unwrap(), "\x1b[180u\x1b[120u");
+        let mut state5 = DeadKeyState::default();
+        state5.record_dead('\u{b4}', NONE, Sides::default(), Bucky::default(), 0);
+        state5.begin_key();
+        assert_eq!(state5.encode_commit_if_dead(Keyboard::default(), "\u{b4}x"), None);
+        assert_eq!(state5.encode_commit_if_dead(kb, "\u{b4}"), None, "consumed when ALL_AS_ESCAPES is off");
         let _ = combined_text;
+    }
+
+    #[test]
+    fn non_switching_caps_lock_reports_press_and_release_with_toggle_state() {
+        let mut st = CapsLockState::default();
+        let flags = ALL_AS_ESCAPES | EVENT_TYPES;
+        // Press to lock -> press with lock bit (65). Release after locking -> release with lock bit (65:3).
+        let lock_press = st.report(true, true, false, true, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        assert_eq!(String::from_utf8(lock_press).unwrap(), "\x1b[57358;65u");
+        let lock_rel = st.report(true, false, true, true, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        assert_eq!(String::from_utf8(lock_rel).unwrap(), "\x1b[57358;65:3u");
+        // Press to unlock -> press without lock bit (57358u). Release after unlocking -> release without lock bit (1:3).
+        let unlock_press = st.report(true, true, true, false, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        assert_eq!(String::from_utf8(unlock_press).unwrap(), "\x1b[57358u");
+        let unlock_rel = st.report(true, false, false, false, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        assert_eq!(String::from_utf8(unlock_rel).unwrap(), "\x1b[57358;1:3u");
     }
 
     #[cfg(target_os = "macos")]
@@ -931,19 +980,19 @@ mod tests {
         let mut st = CapsLockState::default();
         let flags = ALL_AS_ESCAPES | EVENT_TYPES;
         // Tap that switches input source: physical on, synthetic off, physical off -> nothing, never CSI ; u.
-        assert_eq!(st.report(true, false, true, true, NONE, Sides::default(), Bucky::default(), flags), None);
-        assert_eq!(st.report(false, true, false, true, NONE, Sides::default(), Bucky::default(), flags), None);
-        assert_eq!(st.report(true, false, false, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        assert_eq!(st.report(true, true, false, true, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        assert_eq!(st.report(false, false, true, false, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        assert_eq!(st.report(true, false, false, false, true, NONE, Sides::default(), Bucky::default(), flags), None);
         // Hold that locks: synthetic restore emits well-formed Caps Lock press and release.
-        assert_eq!(st.report(true, false, true, true, NONE, Sides::default(), Bucky::default(), flags), None);
-        assert_eq!(st.report(false, true, false, true, NONE, Sides::default(), Bucky::default(), flags), None);
-        let lock = st.report(false, false, true, true, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        assert_eq!(st.report(true, true, false, true, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        assert_eq!(st.report(false, false, true, false, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        let lock = st.report(false, true, false, true, true, NONE, Sides::default(), Bucky::default(), flags).unwrap();
         assert_eq!(String::from_utf8(lock).unwrap(), "\x1b[57358;65u\x1b[57358;65:3u");
         // Setting off with synthetic keycode 255 still reports Caps Lock key number 57358, never bare CSI 1:3 u.
         let mut off = CapsLockState::default();
-        let press = off.report(false, false, true, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        let press = off.report(false, true, false, true, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
         assert_eq!(String::from_utf8(press).unwrap(), "\x1b[57358;65u");
-        let rel = off.report(false, true, false, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        let rel = off.report(false, false, true, false, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
         assert_eq!(String::from_utf8(rel).unwrap(), "\x1b[57358;1:3u");
     }
 }

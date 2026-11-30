@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_CHAR,
-    MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput,
+    GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_CHAR,
+    MAPVK_VK_TO_VSC, MapVirtualKeyW, SendInput, VK_CAPITAL,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetForegroundWindow, GetMessageW, GetSystemMetrics, SM_SWAPBUTTON, HC_ACTION, KBDLLHOOKSTRUCT, MSG, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
@@ -47,8 +47,9 @@ pub fn caps_lock_switches_input_source() -> bool {
 }
 
 /// Whether Caps Lock is currently locked.
-pub fn caps_lock_is_locked(pressed: bool) -> bool {
-    pressed
+pub fn caps_lock_is_locked(was_locked: bool, pressed: bool, repeat: bool) -> bool {
+    let _ = (was_locked, pressed, repeat);
+    unsafe { (GetKeyState(VK_CAPITAL as i32) & 1) != 0 }
 }
 
 struct Hook {

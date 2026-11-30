@@ -135,6 +135,9 @@ impl App {
     /// as last use (13j P21, never `focus_quietly`). A locked pane takes focus like any other.
     pub(super) fn focus_stamped(&mut self, pane: PaneId) {
         let Some(t) = self.tabs.get_mut(self.active) else { return };
+        if t.focused != pane {
+            self.dead_key.clear();
+        }
         t.focused = pane;
         self.refresh_route();
     }
@@ -143,6 +146,9 @@ impl App {
     /// changes, a zoomed tab unzooms, and the pane is recorded as seen.
     pub(super) fn focus_quietly(&mut self, tab: usize, pane: PaneId) {
         let Some(t) = self.tabs.get_mut(tab) else { return };
+        if t.focused != pane {
+            self.dead_key.clear();
+        }
         t.focused = pane;
         t.zoomed = None;
         let id = t.id;

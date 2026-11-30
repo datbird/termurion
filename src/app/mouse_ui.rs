@@ -463,7 +463,7 @@ impl App {
             }
             AltScroll::Discard => {
                 self.swipe_tabs(dx, ev.precise);
-                return self.redraw();
+                return;
             }
             AltScroll::NoAndInfer => {
                 let change = self.alt_infer.entry(id).or_default().scroll(dy, dx);
@@ -548,6 +548,8 @@ impl App {
         if now == self.alt_infer_focus {
             return;
         }
+        self.dead_key.clear();
+        self.ime_handback = None;
         if let Some(old) = std::mem::replace(&mut self.alt_infer_focus, now)
             && let Some(inf) = self.alt_infer.get_mut(&old) {
                 let change = inf.reset();

@@ -176,6 +176,9 @@ impl App {
     /// A press's bytes under the pane's protocol. None: the standard bytes.
     pub(super) fn protocol_bytes(&mut self, ev: &KeyEvent, key: &Key, base: Option<&Key>) -> Option<Vec<u8>> {
         let kb = self.keyboard();
+        if kb.kitty & keyproto::ALL_AS_ESCAPES == 0 {
+            self.dead_key.clear();
+        }
         if kb == keyproto::Keyboard::default() {
             return None;
         }
@@ -195,12 +198,18 @@ impl App {
             let kb = self.keyboard();
             let physical = !synthetic_caps;
             let was_locked = self.caps_lock.locked;
-            let is_locked = crate::platform::keys::caps_lock_is_locked(pressed);
+            let is_locked = crate::platform::keys::caps_lock_is_locked(was_locked, pressed, ev.repeat);
             let switches = crate::platform::keys::caps_lock_switches_input_source();
-            if let (Some(b), Some(id)) = (self.caps_lock.report(physical, was_locked, is_locked, switches, self.mods, self.sides, self.focused_bucky(), kb.kitty), self.focused_id()) {
+            let bytes = self.caps_lock.report(physical, pressed, was_locked, is_locked, switches, self.mods, self.sides, self.focused_bucky(), kb.kitty);
+            let bytes = if bytes.is_none() && kb.kitty == 0 && kb.mode == KeyMode::Raw && !ev.repeat && !synthetic_caps {
+                Some(keyproto::raw_modifiers(self.mods))
+            } else {
+                bytes
+            };
+            if let (Some(b), Some(id)) = (bytes, self.focused_id()) {
                 self.user_write(id, &b, crate::broadcast::Write::Key);
             }
-            return true;
+            return kb.kitty != 0;
         }
         if let Some(which) = modifier_of(ev) {
             let kb = self.keyboard();
@@ -260,7 +269,6 @@ fn after(mut m: Mods, which: Modifier, down: bool) -> Mods {
         Modifier::LeftCtrl | Modifier::RightCtrl => m.ctrl = down,
         Modifier::LeftAlt | Modifier::RightAlt => m.alt = down,
         Modifier::LeftSuper | Modifier::RightSuper => m.cmd = down,
-        Modifier::CapsLock => {}
     }
     m
 }
@@ -299,5 +307,22 @@ mod tests {
         held.press(a, 2);
         held.clear();
         assert_eq!(held.release(a), None, "focus loss forgets held keys");
+    }
+
+    #[test]
+    fn dead_key_and_caps_lock_live_wiring_constraints() {
+        let mod_rs = include_str!("mod.rs");
+        let key_body = mod_rs.split("fn key(&mut self,").nth(1).and_then(|s| s.split("\n    /// Runs a key press").next()).unwrap();
+        let find_idx = key_body.find("self.find_key(").unwrap();
+        let dead_idx = key_body.find("Key::Dead(").unwrap();
+        assert!(dead_idx > find_idx, "Key::Dead must not be swallowed before overlays/find");
+        assert!(key_body[dead_idx..].contains("ALL_AS_ESCAPES"), "dead key only records when ALL_AS_ESCAPES is active");
+        let focus_body = mod_rs.split("fn apply_focus(").nth(1).and_then(|s| s.split("\n    /// ").next()).unwrap();
+        assert!(focus_body.contains("self.dead_key.clear()"), "apply_focus clears dead_key");
+        assert!(focus_body.contains("self.unreported_focus_click = None"), "apply_focus clears unreported_focus_click");
+        let pb = include_str!("keyproto_ui.rs").split("fn protocol_bytes(").nth(1).and_then(|s| s.split("\n    /// Key releases").next()).unwrap();
+        assert!(pb.contains("self.dead_key.clear()"), "protocol_bytes clears dead_key when ALL_AS_ESCAPES == 0");
+        let pk = include_str!("keyproto_ui.rs").split("fn protocol_key_event(").nth(1).and_then(|s| s.split("\n/// The modifier key").next()).unwrap();
+        assert!(pk.contains("KeyMode::Raw"), "CapsLock handles KeyMode::Raw when kitty == 0");
     }
 }
