@@ -1,6 +1,6 @@
 # iTerm2 parity audit and 1.1.16 design
 
-Date: 2026-11-30. Status: design, waiting for the owner's rulings. Target release: 1.1.16 on Windows, macOS, and Linux.
+Date: 2026-11-30. Status: approved, implementing 1.1.16. Target releases: 1.1.16 (Wave 0 + Wave 1) and 1.1.17 (Wave 2) on Windows, macOS, and Linux.
 
 ## Intent
 
@@ -201,19 +201,20 @@ The work organizes into cleanly ordered waves so every commit leaves `main` gree
 
 ---
 
-## Open decisions for the owner
+## Owner rulings (2026-11-30)
 
-Every item below changes scope or visible app behavior and waits for the owner's call before code starts:
+Confirmed before implementation started:
 
-1. **Release slicing (phased vs single 1.1.16 release):**
-   - **Option A (Recommended, matches the two Release Checkpoints in the 2026-11-24 plan):** Ship **1.1.16** with Wave 0 (security + Tier 2A Unix parity foundations so API, `it2`, `cc-status`, `git`, utilities, `it2ssh`, password CLIs, and Dynamic Profiles work on macOS and Linux) + Wave 1 (all Class A upstream parity through 2026-11-30, AI catalog v7, Password Manager export/import, OSC 7501, Bell Sound, Lock Location, Claude Code resume, API 1.20 + `escape_html` + `move_session_beside`). Then ship **1.1.17** with Wave 2 (the Class B features: Floating Panes, SSH Integration 2.0 flow control, tmux Workgroups, Nested Tab Groups, Control-Tab switcher, Quick Look hover, Menu bar item, Rich Tab Content, Vertical Tab Search/Sort, API 1.25).
-   - **Option B:** Hold the release until Waves 0, 1, and 2 are all complete, and ship everything together as one large **1.1.16**.
-2. **New 3.7.10beta2 Class B tab features (2026-11-24 to 2026-11-30):**
-   - Should the three new tab features added upstream this past week (**Shift-click multi-tab grouping**, **Vertical tab bar search + Status/Directory sort**, and **Rich tab content + Tab Snooze**) be included in Wave 2 alongside Nested Tab Groups and Control-Tab Switcher?
-3. **`RestoreWindowsToSameSpaces` default flip (`73b4492f1`):**
-   - Upstream changed `"Restore windows to same Spaces"` from default `off` to default `on` on 2026-11-26 (with a one-time notice when a restored window lands on another desktop). Because this changes startup behavior on Windows (and Unix desktops once wired), should Termurion flip the default to `on` with upstream's notice, or keep default `off`?
-4. **Unix cross-OS parity scope (Tier 2A + Tier 2B):**
-   - Confirm **Tier 2A** (Unix Python API/`it2`/`cc-status`, local `git` runner, `termurion-utils`/`it2ssh`/origin-secret, password CLI runner, Dynamic Profiles watcher) is in scope so macOS and Linux have real parity on those features instead of `Unsupported` stubs.
-   - Which **Tier 2B** Unix items, if any, do you also want pulled in now: **Coprocesses**, **Python API script launching (`uv` venv)**, **Move to Trash / Open for Edit**, **`DisableAppNap` + `HotKey Window Dock Click Action` on macOS**, **Printing**, **Spaces/Virtual Desktops**, **Bonjour**? (Browser pane stays Windows WebView2 only unless you say otherwise.)
-5. **Output-fairness design on 1.1.13's parse thread (Task 44):**
-   - Confirm keeping 1.1.13's single persistent `parse_thread` (so flood speed stays at 122 to 224 MB/s with zero lock contention) and implementing `LimitSessionsProcessingOutput`, `VisibleSessionExecutionWeight` (4x), and `TokenExecutionTimeSlice` (5 ms) as weighted time-slice scheduling on that thread rather than spawning a multi-thread parser pool.
+1. **Release slicing (Option A, phased):**
+   - **1.1.16:** Wave 0 (3 post-Nov-23 security hardening commits + 5 Tier 2A Unix backends + 4 quick Tier 2B Unix items) + Wave 1 (all Class A upstream parity through `d47d14052`, including `RestoreWindowsToSameSpaces` default flip with upstream's one-time notice).
+   - **1.1.17:** Wave 2 (Class B features, including all three new 3.7.10beta2 tab features).
+2. **New 3.7.10beta2 Class B tab features:**
+   - Include all three (**Shift-click multi-tab grouping**, **Vertical tab bar search + Status/Directory sort**, and **Rich tab content + Tab Snooze**) in Wave 2 (1.1.17) alongside Nested Tab Groups and Control-Tab Switcher.
+3. **`RestoreWindowsToSameSpaces` default (`73b4492f1`):**
+   - Match iTerm2: flip default from `false` to `true` with upstream's one-time notice (ships in 1.1.16 Wave 1).
+4. **Unix cross-OS parity scope:**
+   - **In 1.1.16 Wave 0:** All 5 Tier 2A backends (Unix Python API / `it2` / `cc-status` IPC & peer auth, Unix `SystemGitRun`, Unix `termurion-utils` + `utilities::ensure` + `ssh_secret` + bundle packaging, Unix `ProcessRunner` for password CLIs, Unix `DynamicScanner` + `ScriptsScanner`) plus the 4 quick Tier 2B items (**Coprocesses**, **Move to Trash / Open for Edit**, **`DisableAppNap`** on macOS, **`HotKey Window Dock Click Action`** on macOS).
+   - **Deferred to a later cross-OS release:** Python `uv` script launcher, Printing, Spaces/Virtual Desktops, Bonjour. Browser stays Windows WebView2 only.
+5. **Performance and optimization preservation (standing rule):**
+   - Never downgrade any of Termurion's recent defaults, features, or performance optimizations (`parse_thread`, `ReadSessionOutputInApp`, `jobwatch` subtree scan, native Metal renderer, kept-scene cache, effect costs/pacing, etc.).
+   - Only modify performance-sensitive architecture or defaults if the change is a proven upgrade in general correctness, stability, or measured performance. For Task 44 (in 1.1.17), keep our single `parse_thread` fast path intact; do not adopt any scheduling overhead that degrades single-session flood throughput.
