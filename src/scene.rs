@@ -2496,6 +2496,25 @@ pub fn pane_with(
     }
 }
 
+/// Draws a pane via `pane_with` and refreshes LRU recency for any kitty images rendered.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_pane(
+    frame: &mut Frame,
+    screen: &mut Screen,
+    rect: Rect,
+    cell: (f32, f32),
+    focused: bool,
+    look: &CursorLook,
+    draw: &DrawPrefs,
+    highlights: Option<&Highlights>,
+    face: u16,
+    rows: Option<&mut RowCache>,
+) {
+    let from = frame.images.len();
+    pane_with(frame, screen, rect, cell, focused, look, draw, highlights, face, rows);
+    screen.touch_drawn_kitty(&frame.images[from..]);
+}
+
 /// Draws a pane's rows, cursor and highlights from what `read_pane` read and the rows in `src`
 /// (the screen's own, or a copy). It reads no screen.
 #[allow(clippy::too_many_arguments)]

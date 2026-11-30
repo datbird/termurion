@@ -50,6 +50,7 @@ pub struct Pending {
     b64_tail: Vec<u8>,
     decoded: Vec<u8>,
     raw_len: usize,
+    failed: Option<&'static str>,
 }
 
 /// Stored kitty images and a transfer in progress.
@@ -361,7 +362,7 @@ fn apply_final_chunk_keys(first: &mut Command, final_cmd: &Command) {
     }
 }
 
-fn append_chunk_b64(pend: &mut Pending, payload: &[u8], is_final: bool) -> Result<(), String> {
+fn append_chunk_b64(pend: &mut Pending, payload: &[u8], is_final: bool) -> Result<(), &'static str> {
     use base64::Engine;
     pend.b64_tail.extend(payload.iter().copied().filter(|b| !b.is_ascii_whitespace()));
     if is_final || pend.b64_tail.ends_with(b"=") {
@@ -379,6 +380,22 @@ fn append_chunk_b64(pend: &mut Pending, payload: &[u8], is_final: bool) -> Resul
         pend.b64_tail.drain(..full);
     }
     Ok(())
+}
+
+fn sync_numbers(k: &mut Kitty) {
+    k.numbers.clear();
+    let mut best: HashMap<u32, (u64, u32)> = HashMap::new();
+    for (&id, m) in &k.meta {
+        if let Some(num) = m.number
+            && k.images.contains_key(&id)
+            && best.get(&num).is_none_or(|&(seq, _)| m.seq > seq)
+        {
+            best.insert(num, (m.seq, id));
+        }
+    }
+    for (num, (_, id)) in best {
+        k.numbers.insert(num, id);
+    }
 }
 
 /// The picture a transmit or query carries: width, height, RGBA.
@@ -477,6 +494,15 @@ impl Screen {
                     }
                     (cmd, None)
                 } else {
+                    if let Some(err) = pend.failed {
+                        if more {
+                            self.kitty.pending = Some(pend);
+                        } else {
+                            apply_final_chunk_keys(&mut pend.first, &cmd);
+                            self.kitty_reply(&pend.first, Err(err.into()), None);
+                        }
+                        return;
+                    }
                     pend.raw_len = pend.raw_len.saturating_add(cmd.payload.len());
                     if pend.raw_len > self.limits.transfer {
                         if more {
@@ -489,10 +515,13 @@ impl Screen {
                     }
                     if let Err(e) = append_chunk_b64(&mut pend, &cmd.payload, !more) {
                         if more {
+                            pend.failed = Some(e);
+                            pend.b64_tail.clear();
+                            pend.decoded.clear();
                             self.kitty.pending = Some(pend);
                         } else {
                             apply_final_chunk_keys(&mut pend.first, &cmd);
-                            self.kitty_reply(&pend.first, Err(e), None);
+                            self.kitty_reply(&pend.first, Err(e.into()), None);
                         }
                         return;
                     }
@@ -521,11 +550,16 @@ impl Screen {
                 let raw_len = cmd.payload.len();
                 let mut cmd = cmd;
                 let first_payload = std::mem::take(&mut cmd.payload);
-                let mut pend = Pending { first: cmd, b64_tail: Vec::new(), decoded: Vec::new(), raw_len };
-                if append_chunk_b64(&mut pend, &first_payload, false).is_ok() && pend.decoded.len() <= self.kitty.budget {
+                let mut pend = Pending { first: cmd, b64_tail: Vec::new(), decoded: Vec::new(), raw_len, failed: None };
+                if let Err(e) = append_chunk_b64(&mut pend, &first_payload, false) {
+                    pend.failed = Some(e);
+                    pend.b64_tail.clear();
+                    pend.decoded.clear();
                     self.kitty.pending = Some(pend);
                 } else if pend.decoded.len() > self.kitty.budget {
                     self.kitty.discarded = Some(pend.first);
+                } else {
+                    self.kitty.pending = Some(pend);
                 }
                 return;
             }
@@ -595,10 +629,15 @@ impl Screen {
         k.seq += 1;
         k.images.insert(id, (w, h, std::sync::Arc::new(px), k.arrivals));
         k.meta.insert(id, ImageMeta { number: num, seq: k.seq, uid: crate::images::next_uid() });
+        let mut evicted = false;
         while k.images.values().map(|i| i.2.len()).sum::<usize>() > k.budget {
             let Some(oldest) = k.images.iter().min_by_key(|(_, i)| i.3).map(|(id, _)| *id) else { break };
             k.images.remove(&oldest);
             k.meta.remove(&oldest);
+            evicted = true;
+        }
+        if evicted {
+            sync_numbers(k);
         }
         // Refresh any placeholders already on screen waiting for this image.
         let _ = self.term_mut();
@@ -716,7 +755,7 @@ impl Screen {
                 let (lo, hi) = (cmd.num('x').unwrap_or(0), cmd.num('y').unwrap_or(0));
                 self.kitty.virtual_placements.retain(|vp| !(lo..=hi).contains(&vp.image_id));
             }
-            'a' if free_images => self.kitty.virtual_placements.clear(),
+            'a' => self.kitty.virtual_placements.clear(),
             _ => {}
         }
         if !gone.is_empty() {
@@ -747,6 +786,7 @@ impl Screen {
                     {
                         self.kitty.images.remove(&id);
                         self.kitty.meta.remove(&id);
+                        sync_numbers(&mut self.kitty);
                     }
                 }
                 'r' => {
@@ -760,8 +800,38 @@ impl Screen {
                         .collect();
                     self.kitty.images.retain(|k, _| !(lo..=hi).contains(k) || active.contains(k));
                     self.kitty.meta.retain(|k, _| self.kitty.images.contains_key(k));
+                    sync_numbers(&mut self.kitty);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Refreshes LRU recency for every kitty image whose pixels appear in `quads`.
+    /// Uses a fixed stack buffer so frame drawing never allocates.
+    pub fn touch_drawn_kitty(&mut self, quads: &[crate::scene::ImageQuad]) {
+        if self.kitty.images.is_empty() || quads.is_empty() {
+            return;
+        }
+        let mut seen = [0u64; 16];
+        let mut n = 0usize;
+        for q in quads {
+            let uid = q.key.0;
+            if uid == 0 || seen[..n].contains(&uid) {
+                continue;
+            }
+            if n < seen.len() {
+                seen[n] = uid;
+                n += 1;
+            }
+            if let Some(id) = self.kitty.meta.iter().find(|(_, m)| m.uid == uid).map(|(id, _)| *id) {
+                self.kitty.touch(id);
+                continue;
+            }
+            if let Some(store_id) = self.images.by_id.iter().find(|(_, img)| img.uid == uid).map(|(id, _)| *id)
+                && let Some(kitty_id) = self.kitty.placements.iter().find(|p| p.2 == store_id).map(|p| p.0)
+            {
+                self.kitty.touch(kitty_id);
             }
         }
     }
@@ -1322,5 +1392,80 @@ mod tests {
         s2.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=5,m=1;{chunk}\x1b\\").as_bytes());
         let r5 = String::from_utf8(s2.feed(b"\x1b_Gm=0,q=2;AAAA\x1b\\")).unwrap();
         assert!(r5.is_empty(), "q=2 on final chunk must suppress reply: {r5}");
+    }
+
+    #[test]
+    fn kitty_bad_base64_in_first_or_middle_chunk_errors_on_final_chunk() {
+        let mut s = Screen::new(20, 6);
+        // Bad base64 in first m=1 chunk must absorb remaining chunks and reply with first chunk's id on m=0.
+        let r1 = String::from_utf8(s.feed(b"\x1b_Ga=t,f=32,s=1,v=1,i=5,m=1;!!!!\x1b\\")).unwrap();
+        assert!(r1.is_empty(), "no reply before final chunk: {r1}");
+        let r2 = String::from_utf8(s.feed(b"\x1b_Gm=1;AAAA\x1b\\")).unwrap();
+        assert!(r2.is_empty());
+        let r3 = String::from_utf8(s.feed(b"\x1b_Gm=0;AAAA\x1b\\")).unwrap();
+        assert_eq!(r3, "\x1b_Gi=5;EINVAL:The payload is not base64\x1b\\");
+        assert!(s.kitty.images.is_empty());
+        // Bad base64 in middle m=1 chunk must not be skipped when m=0 has valid base64.
+        let valid = b64(&[1, 2]);
+        let rest = b64(&[3, 4]);
+        s.feed(format!("\x1b_Ga=t,f=32,s=1,v=1,i=6,m=1;{valid}\x1b\\").as_bytes());
+        let r4 = String::from_utf8(s.feed(b"\x1b_Gm=1;!!!!\x1b\\")).unwrap();
+        assert!(r4.is_empty());
+        let r5 = String::from_utf8(s.feed(format!("\x1b_Gm=0;{rest}\x1b\\").as_bytes())).unwrap();
+        assert_eq!(r5, "\x1b_Gi=6;EINVAL:The payload is not base64\x1b\\");
+        assert!(s.kitty.images.is_empty());
+    }
+
+    #[test]
+    fn kitty_delete_all_lowercase_clears_virtual_placements_and_numbers_sync_on_evict_and_delete() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        s.kitty.budget = 250;
+        let px = vec![7u8; 100];
+        let r1 = send(&mut s, "a=T,U=1,f=32,s=5,v=5,I=7,c=1,r=1", &px);
+        let id1: u32 = r1.strip_prefix("\x1b_Gi=").unwrap().split(',').next().unwrap().parse().unwrap();
+        assert_eq!(s.kitty.virtual_placements.len(), 1);
+        assert_eq!(s.kitty.numbers.get(&7), Some(&id1));
+        // Lowercase d=a clears virtual_placements while keeping stored images.
+        send(&mut s, "a=d,d=a,q=2", b"");
+        assert!(s.kitty.virtual_placements.is_empty(), "d=a must clear virtual placements");
+        assert!(s.kitty.images.contains_key(&id1), "lowercase d=a keeps stored images");
+        // Second image with I=7 updates numbers, then deleting id2 via d=I restores numbers[7] -> id1.
+        let r2 = send(&mut s, "a=t,f=32,s=5,v=5,I=7", &px);
+        let id2: u32 = r2.strip_prefix("\x1b_Gi=").unwrap().split(',').next().unwrap().parse().unwrap();
+        assert_eq!(s.kitty.numbers.get(&7), Some(&id2));
+        send(&mut s, &format!("a=d,d=I,i={id2},q=2"), b"");
+        assert_eq!(s.kitty.numbers.get(&7), Some(&id1), "d=I must sync numbers back to surviving id1");
+        // Image with I=8 gets evicted when budget overflows, removing I=8 from numbers.
+        send(&mut s, "a=t,f=32,s=5,v=5,I=8", &px);
+        assert!(s.kitty.numbers.contains_key(&8));
+        send(&mut s, "a=p,i=1,c=1,r=1,q=2", b"");
+        send(&mut s, "a=t,f=32,s=5,v=5,i=50", &px);
+        send(&mut s, "a=t,f=32,s=5,v=5,i=51", &px);
+        assert!(!s.kitty.numbers.contains_key(&8), "evicted image number must be removed from kitty.numbers");
+    }
+
+    #[test]
+    fn kitty_rendered_virtual_placement_refreshes_lru_on_draw() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        s.kitty.budget = 250;
+        let px = vec![7u8; 100];
+        // Image 1: U=1 virtual placement rendered via U+10EEEE cell.
+        assert_eq!(send(&mut s, "a=T,U=1,f=32,s=5,v=5,i=1,c=1,r=1", &px), "\x1b_Gi=1;OK\x1b\\");
+        s.feed("\x1b[38;2;0;0;1m\u{10EEEE}\u{0305}\u{0305}\x1b[0m".as_bytes());
+        // Image 2: idle image transmitted later.
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=2", &px), "\x1b_Gi=2;OK\x1b\\");
+        // Drawing the screen frame refreshes image 1's recency via Kitty::touch.
+        let mut frame = crate::scene::Frame::default();
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
+        let look = crate::cursor_look::CursorLook::shown(false);
+        crate::scene::draw_pane(&mut frame, &mut s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(frame.images.len(), 1);
+        // Image 3 pushes over budget 250 -> idle image 2 must be evicted, rendered image 1 kept.
+        assert_eq!(send(&mut s, "a=t,f=32,s=5,v=5,i=3", &px), "\x1b_Gi=3;OK\x1b\\");
+        assert!(s.kitty.images.contains_key(&1), "rendered virtual placement image must survive LRU eviction");
+        assert!(!s.kitty.images.contains_key(&2), "idle middle image must be evicted");
+        assert!(s.kitty.images.contains_key(&3));
     }
 }

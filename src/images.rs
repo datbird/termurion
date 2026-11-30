@@ -258,8 +258,8 @@ impl Screen {
                 }
             }
         }
-        // Folded lines and porthole-covered rows keep their images for when they come back.
-        for row in self.folded_rows().chain(self.portholes.values().flat_map(|p| p.saved.iter())) {
+        // Folded and porthole-covered lines keep their images for when they come back.
+        for row in self.folded_rows() {
             for c in 0..row.len() {
                 if let Some(t) = row[Column(c)].image() {
                     used.insert(t.image);
