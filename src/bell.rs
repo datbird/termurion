@@ -221,6 +221,10 @@ pub fn bell_notification_due(icon_on: bool, newly_marked: bool) -> bool {
 pub fn ring_sound(choice: crate::bell_sound::Choice, play: &dyn Fn(&std::path::Path) -> Result<(), String>, system: &dyn Fn()) {
     match choice {
         crate::bell_sound::Choice::System => system(),
+        crate::bell_sound::Choice::Missing(_) => {
+            crate::dlog!("Bell sound not found; playing system alert sound");
+            system();
+        }
         crate::bell_sound::Choice::File(path) => {
             if let Err(_err) = play(&path) {
                 crate::dlog!("Bell sound could not be played; playing system alert sound");

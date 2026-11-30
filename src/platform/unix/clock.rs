@@ -168,19 +168,41 @@ pub fn sound_dirs() -> Vec<std::path::PathBuf> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn sound_extensions() -> &'static [&'static str] {
-    &["oga", "ogg", "wav", "flac", "mp3", "opus", "aiff", "aif", "au", "snd"]
+fn is_aplay_only(player: Option<&std::path::Path>) -> bool {
+    player.and_then(|p| p.file_name()).and_then(|n| n.to_str()) == Some("aplay")
+}
+
+/// Extensions supported by `player` on Linux (`aplay` handles WAV/AU/SND/VOC only).
+#[cfg(not(target_os = "macos"))]
+pub fn sound_extensions_for(player: Option<&std::path::Path>) -> &'static [&'static str] {
+    if is_aplay_only(player) {
+        &["wav", "au", "snd", "voc"]
+    } else {
+        &["oga", "ogg", "wav", "flac", "mp3", "opus", "aiff", "aif", "au", "snd", "voc"]
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn has_audio_header(judged: &crate::localfs::LocalPath) -> bool {
+pub fn sound_extensions() -> &'static [&'static str] {
+    let player = find_player_in(&std::env::var_os("PATH").unwrap_or_default());
+    sound_extensions_for(player.as_deref())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_audio_header_for(judged: &crate::localfs::LocalPath, aplay_only: bool) -> bool {
     use std::io::Read;
     let Ok(mut f) = crate::localfs::open(judged) else { return false };
-    let mut buf = [0u8; 16];
+    let mut buf = [0u8; 20];
     let Ok(n) = f.read(&mut buf) else { return false };
     let b = &buf[..n];
-    (b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE")
-        || (b.len() >= 4 && matches!(&b[..4], b"OggS" | b"fLaC" | b".snd" | b"\x1a\x45\xdf\xa3"))
+    let basic = (b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE")
+        || (b.len() >= 4 && &b[..4] == b".snd")
+        || (b.len() >= 19 && &b[..19] == b"Creative Voice File");
+    if aplay_only {
+        return basic;
+    }
+    basic
+        || (b.len() >= 4 && matches!(&b[..4], b"OggS" | b"fLaC" | b"\x1a\x45\xdf\xa3"))
         || (b.len() >= 12 && &b[..4] == b"FORM" && matches!(&b[8..12], b"AIFF" | b"AIFC"))
         || (b.len() >= 3 && &b[..3] == b"ID3")
         || (b.len() >= 2 && b[0] == 0xFF && (b[1] & 0xE0) == 0xE0)
@@ -188,10 +210,16 @@ fn has_audio_header(judged: &crate::localfs::LocalPath) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub fn can_play_file(path: &std::path::Path) -> bool {
+pub fn can_play_file_in(path: &std::path::Path, path_env: &std::ffi::OsStr) -> bool {
     let Some(judged) = crate::localfs::LocalPath::judge(path) else { return false };
     let Ok(st) = crate::localfs::stat(&judged) else { return false };
-    st.is_file && st.len > 0 && has_audio_header(&judged)
+    let aplay_only = is_aplay_only(find_player_in(path_env).as_deref());
+    st.is_file && st.len > 0 && has_audio_header_for(&judged, aplay_only)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn can_play_file(path: &std::path::Path) -> bool {
+    can_play_file_in(path, &std::env::var_os("PATH").unwrap_or_default())
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -205,13 +233,30 @@ fn spawn_player(player: &std::path::Path, file: &std::path::Path) -> Result<(), 
     unsafe {
         cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
     }
-    let mut child = {
+    let child = {
         let _gate = super::pty::spawn_gate();
         cmd.spawn().map_err(|e| format!("{}: {e}", player.display()))?
     };
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    struct ReapOnDrop(Option<std::process::Child>);
+    impl Drop for ReapOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut c) = self.0.take() {
+                let _ = c.wait();
+            }
+        }
+    }
+    let mut guard = ReapOnDrop(Some(child));
+    if std::thread::Builder::new()
+        .name("bell-reaper".into())
+        .spawn(move || {
+            if let Some(mut c) = guard.0.take() {
+                let _ = c.wait();
+            }
+        })
+        .is_err()
+    {
+        crate::dlog!("bell-reaper thread could not start");
+    }
     Ok(())
 }
 
@@ -223,7 +268,7 @@ pub fn play_file_in(path: &std::path::Path, path_env: &std::ffi::OsStr) -> Resul
     })?;
     let judged = crate::localfs::LocalPath::judge(path).ok_or_else(|| "Refused bell sound path".to_string())?;
     let st = crate::localfs::stat(&judged).map_err(|e| format!("Cannot read bell sound: {e}"))?;
-    if !st.is_file || st.len == 0 || !has_audio_header(&judged) {
+    if !st.is_file || st.len == 0 || !has_audio_header_for(&judged, is_aplay_only(Some(&player))) {
         return Err(format!("Cannot play bell sound: {}", judged.path().display()));
     }
     spawn_player(&player, judged.path())

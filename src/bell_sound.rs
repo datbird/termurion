@@ -19,6 +19,7 @@ pub const UNPLAYABLE_NOTE: &str = "This sound can\u{2019}t be played, so the bel
 pub enum Choice {
     System,
     File(PathBuf),
+    Missing(String),
 }
 
 fn is_drive_path(s: &str) -> bool {
@@ -106,8 +107,9 @@ pub fn installed() -> Vec<(String, PathBuf)> {
     installed_in(&crate::platform::clock::sound_dirs(), crate::platform::clock::sound_extensions())
 }
 
-/// Resolves `value` using `installed` and `home` for `~/` expansion. Non-strings and `""` resolve to `System`.
-pub fn resolve_with(value: &toml::Value, installed: &[(String, PathBuf)], home: Option<&Path>) -> Choice {
+/// Resolves `value` lazily: empty and non-string values return `System` immediately, explicit
+/// file specs only consult `home` for `~/` expansion, and `installed` is called only for bare names.
+pub fn resolve_with_lazy(value: &toml::Value, installed: &dyn Fn() -> Vec<(String, PathBuf)>, home: &dyn Fn() -> Option<PathBuf>) -> Choice {
     let Some(s) = value.as_str() else {
         crate::dlog!("Bell sound value is not a string; using the system alert sound");
         return Choice::System;
@@ -117,21 +119,27 @@ pub fn resolve_with(value: &toml::Value, installed: &[(String, PathBuf)], home: 
     }
     if is_file_spec(s) {
         if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\"))
-            && let Some(h) = home
+            && let Some(h) = home()
         {
             return Choice::File(h.join(rest));
         }
         return Choice::File(PathBuf::from(s));
     }
-    if let Some((_, path)) = installed.iter().find(|(n, _)| n == s).or_else(|| installed.iter().find(|(n, _)| n.eq_ignore_ascii_case(s))) {
+    let list = installed();
+    if let Some((_, path)) = list.iter().find(|(n, _)| n == s).or_else(|| list.iter().find(|(n, _)| n.eq_ignore_ascii_case(s))) {
         return Choice::File(path.clone());
     }
-    Choice::File(PathBuf::from(s))
+    Choice::Missing(s.to_string())
+}
+
+/// Resolves `value` using `installed` and `home` for `~/` expansion. Non-strings and `""` resolve to `System`.
+pub fn resolve_with(value: &toml::Value, installed: &[(String, PathBuf)], home: Option<&Path>) -> Choice {
+    resolve_with_lazy(value, &|| installed.to_vec(), &|| home.map(Path::to_path_buf))
 }
 
 /// Resolves a stored `Bell Sound` value against the running OS's installed sounds.
 pub fn resolve(value: &toml::Value) -> Choice {
-    resolve_with(value, &installed(), crate::platform::paths::home_dir().as_deref())
+    resolve_with_lazy(value, &installed, &crate::platform::paths::home_dir)
 }
 
 /// Resolves an optional profile `Bell Sound` value (`None` is `Choice::System`).
@@ -167,6 +175,7 @@ pub fn is_playable_with(value: Option<&toml::Value>, installed: &[(String, PathB
     }
     match resolve_with(&toml::Value::String(stored), installed, home) {
         Choice::System => true,
+        Choice::Missing(_) => false,
         Choice::File(path) => can_play(&path),
     }
 }
@@ -368,5 +377,70 @@ mod tests {
         assert_eq!(display_name(""), "");
         assert_eq!(value_for_picked(Path::new("/sounds/Ding.wav"), &installed), "Ding");
         assert_eq!(value_for_picked(Path::new("/other/custom.wav"), &installed), "/other/custom.wav");
+    }
+
+    #[test]
+    fn unknown_bare_name_does_not_probe_cwd_and_lazy_resolve_skips_installed() {
+        let scans = std::cell::Cell::new(0u32);
+        let list = || {
+            scans.set(scans.get() + 1);
+            vec![("Ding".to_string(), PathBuf::from("/sounds/Ding.wav"))]
+        };
+        assert_eq!(resolve_with_lazy(&toml::Value::String(String::new()), &list, &|| None), Choice::System);
+        assert_eq!(resolve_with_lazy(&toml::Value::Integer(5), &list, &|| None), Choice::System);
+        assert_eq!(resolve_with_lazy(&toml::Value::String("/tmp/a.wav".into()), &list, &|| None), Choice::File(PathBuf::from("/tmp/a.wav")));
+        assert_eq!(
+            resolve_with_lazy(&toml::Value::String("~/a.wav".into()), &list, &|| Some(PathBuf::from("/home/u"))),
+            Choice::File(PathBuf::from("/home/u/a.wav"))
+        );
+        assert_eq!(scans.get(), 0, "installed() must not run for empty, non-string, or explicit paths");
+
+        assert_eq!(resolve_with_lazy(&toml::Value::String("Ding".into()), &list, &|| None), Choice::File(PathBuf::from("/sounds/Ding.wav")));
+        assert_eq!(scans.get(), 1);
+
+        // An unknown bare name matching a filename in CWD must not become Choice::File or be probed.
+        let unknown = toml::Value::String("bell_in_cwd.wav".into());
+        assert_eq!(resolve_with_lazy(&unknown, &Vec::new, &|| None), Choice::Missing("bell_in_cwd.wav".to_string()));
+        assert!(!is_playable_with(Some(&unknown), &[], None, &|_| true));
+
+        let system_called = std::cell::Cell::new(0u32);
+        ring_with(Some(&unknown), &[], None, &|_| panic!("unknown bare name must not call play"), &|| {
+            system_called.set(system_called.get() + 1)
+        });
+        assert_eq!(system_called.get(), 1);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn aplay_only_restricts_formats_to_aplay_supported() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = TempDir::new("bell-aplay-only");
+        let bin = td.file("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let aplay = bin.join("aplay");
+        std::fs::write(&aplay, b"#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(&aplay).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&aplay, perms).unwrap();
+
+        let exts = crate::platform::unix::clock::sound_extensions_for(Some(&aplay));
+        assert!(exts.contains(&"wav"));
+        assert!(!exts.contains(&"oga") && !exts.contains(&"ogg") && !exts.contains(&"flac") && !exts.contains(&"mp3"));
+
+        let wav = td.file("ok.wav");
+        std::fs::write(&wav, minimal_wav()).unwrap();
+        let ogg = td.file("no.oga");
+        std::fs::write(&ogg, b"OggS\x00\x02").unwrap();
+        let flac = td.file("no.flac");
+        std::fs::write(&flac, b"fLaC\x00\x00").unwrap();
+        let mp3 = td.file("no.mp3");
+        std::fs::write(&mp3, b"ID3\x03\x00").unwrap();
+
+        let path_env = bin.as_os_str();
+        assert!(crate::platform::unix::clock::can_play_file_in(&wav, path_env));
+        assert!(!crate::platform::unix::clock::can_play_file_in(&ogg, path_env));
+        assert!(!crate::platform::unix::clock::can_play_file_in(&flac, path_env));
+        assert!(!crate::platform::unix::clock::can_play_file_in(&mp3, path_env));
+        assert!(crate::platform::unix::clock::play_file_in(&ogg, path_env).is_err());
     }
 }

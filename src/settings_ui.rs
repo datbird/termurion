@@ -2392,7 +2392,7 @@ fn bell_sound_row(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting) -> bool
     let raw = profile.get(&s.key);
     let current = crate::bell_sound::profile_value(raw.as_ref());
     let installed_id = egui::Id::new("bell_sound_installed");
-    let installed: Vec<(String, std::path::PathBuf)> = match ui.ctx().data(|d| d.get_temp(installed_id)) {
+    let mut installed: Vec<(String, std::path::PathBuf)> = match ui.ctx().data(|d| d.get_temp(installed_id)) {
         Some(list) => list,
         None => {
             let list = crate::bell_sound::installed();
@@ -2464,16 +2464,18 @@ fn bell_sound_row(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting) -> bool
         if let Some(local) = crate::localfs::pick_file(dialog) {
             let fresh = crate::bell_sound::installed();
             ui.ctx().data_mut(|d| d.insert_temp(installed_id, fresh.clone()));
-            picked = Some(crate::bell_sound::value_for_picked(local.path(), &fresh));
+            installed = fresh;
+            picked = Some(crate::bell_sound::value_for_picked(local.path(), &installed));
         }
     }
-    let changed = if let Some(val) = picked {
-        let value = Value::String(val);
+    let (changed, current) = if let Some(val) = picked {
+        let value = Value::String(val.clone());
         profile.set(&s.key, value.clone());
-        crate::bell::ring_sound(crate::bell_sound::resolve(&value), &crate::platform::clock::play_file, &crate::platform::clock::beep);
-        true
+        let resolved = crate::bell_sound::resolve_with(&value, &installed, crate::platform::paths::home_dir().as_deref());
+        crate::bell::ring_sound(resolved, &crate::platform::clock::play_file, &crate::platform::clock::beep);
+        (true, val)
     } else {
-        false
+        (false, current)
     };
     let playable_id = egui::Id::new("bell_sound_playable");
     let playable: bool = match ui.ctx().data(|d| d.get_temp::<(String, bool)>(playable_id)) {
