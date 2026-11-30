@@ -477,6 +477,37 @@ seed = { r = 0.062745, g = 0.062745, b = 0.062745, a = 1.0 }
 seed_light = { r = 0.062745, g = 0.062745, b = 0.062745, a = 1.0 }
 seed_dark = { r = 0.861979, g = 0.862, b = 0.861989, a = 1.0 }
 [[setting]]
+key = "HDR Text"
+tab = "Colors"
+mode = "terminal"
+section = "Basic Colors"
+label = "HDR text in focused pane"
+type = "bool"
+default = false
+help = "When enabled, and when the current display can use HDR (High Dynamic Range), text in the focused pane is drawn brighter than any white that normally appears in an application. Only applies over a dark background."
+light_dark = true
+macos_only = false
+
+default_light = false
+default_dark = false
+[[setting]]
+key = "HDR Text Brightness"
+tab = "Colors"
+mode = "terminal"
+section = "Basic Colors"
+label = "HDR text brightness"
+type = "float"
+default = 3.0
+min = 1.5
+max = 16.0
+step = 0.5
+help = "Brightness of HDR text, as a multiple of normal white. Dim colors get brighter by the same factor. The display shows at most what its HDR headroom allows."
+light_dark = true
+macos_only = false
+
+default_light = 3.0
+default_dark = 3.0
+[[setting]]
 key = "Cursor Color"
 tab = "Colors"
 mode = "terminal"
@@ -555,6 +586,23 @@ macos_only = false
 
 default_light = false
 default_dark = false
+[[setting]]
+key = "HDR Cursor Brightness"
+tab = "Colors"
+mode = "terminal"
+section = "Cursor"
+label = "HDR cursor brightness"
+type = "float"
+default = 16.0
+min = 2.0
+max = 16.0
+step = 1.0
+help = "Peak brightness of the HDR cursor, as a multiple of normal white. The display shows at most what its current HDR headroom allows, so higher values may look the same."
+light_dark = true
+macos_only = false
+
+default_light = 16.0
+default_dark = 16.0
 [[setting]]
 key = "Cursor Guide Color"
 tab = "Colors"

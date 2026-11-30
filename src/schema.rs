@@ -48,6 +48,7 @@ pub struct Setting {
     pub seed_dark: Option<toml::Value>,
     pub min: Option<toml::Value>,
     pub max: Option<toml::Value>,
+    pub step: Option<toml::Value>,
     #[serde(default)]
     pub choices: Vec<Choice>,
     #[serde(default)]
@@ -86,6 +87,10 @@ impl Setting {
 
     pub fn max_f64(&self) -> Option<f64> {
         self.max.as_ref().and_then(number)
+    }
+
+    pub fn step_f64(&self) -> Option<f64> {
+        self.step.as_ref().and_then(number)
     }
 
     /// iTerm2's DEFINE_OPTIONAL_BOOL: a bool with no default, so a key never set reads as
@@ -128,14 +133,31 @@ fn this_os_defaults(mut settings: Vec<Setting>) -> Vec<Setting> {
     settings
 }
 
+/// Termurion draws to an SDR surface on every OS, so the HDR rows note why they do nothing yet.
+fn hdr_sdr_note(key: &str) -> Option<String> {
+    let why = match key {
+        "HDR Cursor" | "HDR Cursor Brightness" => crate::platform::Unsupported { feature: "HDR cursor", plural: false },
+        "HDR Text" | "HDR Text Brightness" => crate::platform::Unsupported { feature: "HDR text", plural: false },
+        _ => return None,
+    };
+    Some(format!("{why}: Termurion draws to a standard dynamic range surface."))
+}
+
 pub fn profile() -> &'static [Setting] {
     static SETTINGS: OnceLock<Vec<Setting>> = OnceLock::new();
     SETTINGS.get_or_init(|| {
-        worded(
+        let mut settings = worded(
             toml::from_str::<File>(include_str!("../schema/profile.toml"))
                 .expect("schema/profile.toml must parse; the schema tests check it")
                 .setting,
-        )
+        );
+        for s in &mut settings {
+            if let Some(note) = hdr_sdr_note(&s.key) {
+                s.help.push_str("\n\n");
+                s.help.push_str(&note);
+            }
+        }
+        settings
     })
 }
 
@@ -321,5 +343,63 @@ mod tests {
         let file: toml::Value = toml::from_str(include_str!("../schema/profile.toml")).unwrap();
         let row = file["setting"].as_array().unwrap().iter().find(|r| r["key"].as_str() == Some("Mouse Reporting")).unwrap();
         assert!(row.get("default_note").is_none(), "the note about the old default goes");
+    }
+
+    #[test]
+    fn hdr_brightness_follows_iterm2() {
+        let s = find("HDR Cursor Brightness").expect("HDR Cursor Brightness is in the schema");
+        assert_eq!((s.tab.as_str(), s.section.as_str(), s.kind), ("Colors", "Cursor", Kind::Float));
+        assert!(s.light_dark);
+        assert!(!s.macos_only);
+        assert_eq!(s.label, "HDR cursor brightness");
+        assert_eq!(s.default, Some(toml::Value::Float(16.0)));
+        assert_eq!(s.default_light, Some(toml::Value::Float(16.0)));
+        assert_eq!(s.default_dark, Some(toml::Value::Float(16.0)));
+        assert_eq!((s.min_f64(), s.max_f64(), s.step_f64()), (Some(2.0), Some(16.0), Some(1.0)));
+        assert!(
+            s.help.starts_with("Peak brightness of the HDR cursor, as a multiple of normal white. The display shows at most what its current HDR headroom allows, so higher values may look the same."),
+            "{}",
+            s.help
+        );
+        let p = crate::profile::Profile::default();
+        assert_eq!(p.float_for("HDR Cursor Brightness", false), 16.0);
+        assert_eq!(p.float_for("HDR Cursor Brightness", true), 16.0);
+    }
+
+    #[test]
+    fn hdr_text_follows_iterm2() {
+        let text = find("HDR Text").expect("HDR Text is in the schema");
+        assert_eq!((text.tab.as_str(), text.kind), ("Colors", Kind::Bool));
+        assert!(text.light_dark);
+        assert!(!text.macos_only);
+        assert_eq!(text.label, "HDR text in focused pane");
+        assert_eq!(text.default, Some(toml::Value::Boolean(false)));
+        assert_eq!(text.default_light, Some(toml::Value::Boolean(false)));
+        assert_eq!(text.default_dark, Some(toml::Value::Boolean(false)));
+        assert!(
+            text.help.starts_with("When enabled, and when the current display can use HDR (High Dynamic Range), text in the focused pane is drawn brighter than any white that normally appears in an application. Only applies over a dark background."),
+            "{}",
+            text.help
+        );
+
+        let bright = find("HDR Text Brightness").expect("HDR Text Brightness is in the schema");
+        assert_eq!((bright.tab.as_str(), bright.kind), ("Colors", Kind::Float));
+        assert!(bright.light_dark);
+        assert!(!bright.macos_only);
+        assert_eq!(bright.label, "HDR text brightness");
+        assert_eq!(bright.default, Some(toml::Value::Float(3.0)));
+        assert_eq!(bright.default_light, Some(toml::Value::Float(3.0)));
+        assert_eq!(bright.default_dark, Some(toml::Value::Float(3.0)));
+        assert_eq!((bright.min_f64(), bright.max_f64(), bright.step_f64()), (Some(1.5), Some(16.0), Some(0.5)));
+        assert!(
+            bright.help.starts_with("Brightness of HDR text, as a multiple of normal white. Dim colors get brighter by the same factor. The display shows at most what its HDR headroom allows."),
+            "{}",
+            bright.help
+        );
+        let p = crate::profile::Profile::default();
+        assert!(!p.bool_for("HDR Text", false));
+        assert!(!p.bool_for("HDR Text", true));
+        assert_eq!(p.float_for("HDR Text Brightness", false), 3.0);
+        assert_eq!(p.float_for("HDR Text Brightness", true), 3.0);
     }
 }

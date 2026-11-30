@@ -2186,6 +2186,8 @@ pub fn profile_row_enabled(p: &Profile, key: &str, dark: bool) -> bool {
         "Custom Locale" => p.int("Set Local Environment Vars") == 2,
         // The swatch follows its switch (`ProfilesColorsPreferencesViewController.m:468`).
         "Underline Color" => p.bool_for("Use Underline Color", dark),
+        "HDR Cursor Brightness" => p.bool_for("HDR Cursor", dark),
+        "HDR Text Brightness" => p.bool_for("HDR Text", dark),
         // The logging rows follow "Automatically Log", the archive folder "Archive On Closure"
         // (`ProfilesSessionPreferencesViewController.m:187-213`).
         "Log Directory" | "Log Filename Format" | "Plain Text Logging" => p.bool("Automatically Log"),
@@ -2450,7 +2452,13 @@ fn control_inner(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting, dark: bo
                     let mut f = current.as_ref().and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64))).unwrap_or(0.0);
                     let ranged = s.min_f64().is_some() && s.max_f64().is_some();
                     let r = match (s.min_f64(), s.max_f64()) {
-                        (Some(a), Some(b)) => ui.add(egui::Slider::new(&mut f, a..=b)),
+                        (Some(a), Some(b)) => {
+                            let mut slider = egui::Slider::new(&mut f, a..=b);
+                            if let Some(step) = s.step_f64() {
+                                slider = slider.step_by(step);
+                            }
+                            ui.add(slider)
+                        }
                         _ => ui.add(egui::DragValue::new(&mut f).speed(0.01)),
                     };
                     if r.changed() {

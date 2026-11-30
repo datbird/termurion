@@ -127,6 +127,11 @@ pub fn body(ui: &mut egui::Ui, profile: &mut Profile, dark: bool) -> bool {
             g.well(ui, "Background Color", &background);
             g.well(ui, "Foreground Color", &foreground);
         });
+        g.line(ui, "", |g, ui| g.put(ui, "HDR Text"));
+        g.line(ui, "", |g, ui| {
+            ui.add_space(20.0);
+            g.put(ui, "HDR Text Brightness");
+        });
         g.line(ui, &cursor, |g, ui| {
             g.well(ui, "Cursor Color", &background);
             g.well(ui, "Cursor Text Color", &foreground);
@@ -134,6 +139,10 @@ pub fn body(ui: &mut egui::Ui, profile: &mut Profile, dark: bool) -> bool {
         g.line(ui, "", |g, ui| g.put(ui, "Smart Cursor Color"));
         g.line(ui, &row("Cursor Boost").label.clone(), |g, ui| g.put(ui, "Cursor Boost"));
         g.line(ui, "", |g, ui| g.put(ui, "HDR Cursor"));
+        g.line(ui, "", |g, ui| {
+            ui.add_space(20.0);
+            g.put(ui, "HDR Cursor Brightness");
+        });
         g.line(ui, &row("Cursor Guide Color").label.clone(), |g, ui| {
             g.put(ui, "Cursor Guide Color");
             g.put(ui, "Use Cursor Guide");
@@ -193,4 +202,48 @@ pub fn body(ui: &mut egui::Ui, profile: &mut Profile, dark: bool) -> bool {
         });
     });
     g.committed
+}
+
+#[cfg(test)]
+mod tests {
+    use toml::Value;
+
+    #[test]
+    fn the_hdr_rows_say_why_they_do_nothing() {
+        let os = crate::platform::OS_NAME;
+        let cursor_note = format!("\n\nHDR cursor is not available on {os} yet: Termurion draws to a standard dynamic range surface.");
+        for key in ["HDR Cursor", "HDR Cursor Brightness"] {
+            let s = crate::schema::find(key).unwrap_or_else(|| panic!("{key} missing"));
+            assert!(s.help.ends_with(&cursor_note), "{key}: {}", s.help);
+        }
+        let text_note = format!("\n\nHDR text is not available on {os} yet: Termurion draws to a standard dynamic range surface.");
+        for key in ["HDR Text", "HDR Text Brightness"] {
+            let s = crate::schema::find(key).unwrap_or_else(|| panic!("{key} missing"));
+            assert!(s.help.ends_with(&text_note), "{key}: {}", s.help);
+        }
+    }
+
+    #[test]
+    fn hdr_brightness_rows_follow_their_switches() {
+        let mut p = crate::profile::Profile::default();
+        assert!(!crate::settings_ui::profile_row_enabled(&p, "HDR Cursor Brightness", false));
+        assert!(!crate::settings_ui::profile_row_enabled(&p, "HDR Text Brightness", false));
+
+        p.set("HDR Cursor", Value::Boolean(true));
+        p.set("HDR Text", Value::Boolean(true));
+        assert!(crate::settings_ui::profile_row_enabled(&p, "HDR Cursor Brightness", false));
+        assert!(crate::settings_ui::profile_row_enabled(&p, "HDR Cursor Brightness", true));
+        assert!(crate::settings_ui::profile_row_enabled(&p, "HDR Text Brightness", false));
+        assert!(crate::settings_ui::profile_row_enabled(&p, "HDR Text Brightness", true));
+
+        p.set("Use Separate Colors for Light and Dark Mode", Value::Boolean(true));
+        p.set("HDR Cursor (Dark)", Value::Boolean(false));
+        p.set("HDR Cursor (Light)", Value::Boolean(true));
+        p.set("HDR Text (Dark)", Value::Boolean(false));
+        p.set("HDR Text (Light)", Value::Boolean(true));
+        assert!(!crate::settings_ui::profile_row_enabled(&p, "HDR Cursor Brightness", true));
+        assert!(crate::settings_ui::profile_row_enabled(&p, "HDR Cursor Brightness", false));
+        assert!(!crate::settings_ui::profile_row_enabled(&p, "HDR Text Brightness", true));
+        assert!(crate::settings_ui::profile_row_enabled(&p, "HDR Text Brightness", false));
+    }
 }

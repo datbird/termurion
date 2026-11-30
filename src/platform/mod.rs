@@ -259,7 +259,7 @@ mod tests {
         let want = [
             "Bonjour discovery is", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is",
             "Finding the process on a connection is",
-            "Finding the process on a port is", "Installing Python for scripts is",
+            "Finding the process on a port is", "HDR cursor is", "HDR text is", "Installing Python for scripts is",
             "Notifications are", "Password manager is", "Printing is", "Python API scripts are",
             "Running a command line is", "Settings from a URL are", "The automation API is", "The color dialog is",
             "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "Verifying a signed script archive is", "Virtual desktops are", "X is",

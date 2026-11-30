@@ -83,6 +83,7 @@ const EXEMPT: &[(&str, &[&str], &str)] = &[
         "iTerm2 draws the window size as one line (a units popup, two fields and 'columns by'); Termurion draws that line in one row and these labels are never drawn",
     ),
     ("profile", &["Custom Window Title", "Custom Tab Title", "Idle Code", "Idle Period"], "iTerm2's text field has no label of its own; it follows its checkbox"),
+    ("profile", &["HDR Cursor Brightness", "HDR Text Brightness"], "iTerm2's brightness slider has no label of its own in the xib; it follows its checkbox"),
     ("profile", &["Custom Locale"], "iTerm2's Change Locale button; the row is drawn by the locale button, not by its label"),
     ("profile", &["Render Plugins", "Effects Claude Enter", "Effects Claude Done", "Effects Claude Line Color", "Effects Claude Live Lines", "Effects Claude Prompt", "Effects Signals", "Effects Jumps", "Effects Idle"], "Termurion only: iTerm2 has no render plugins; drawn by the Effects editor (settings_effects)"),
     ("profile", &["Jobs to Ignore"], "iTerm2's Edit button next to 'If there are jobs besides:'; drawn by the jobs list editor"),

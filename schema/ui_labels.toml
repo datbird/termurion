@@ -1934,6 +1934,16 @@ left = 195.0
 
 [[control]]
 scope = "profile"
+key = "HDR Text"
+label = "HDR text in focused pane"
+how = "title"
+outlet = "hdrText"
+type = "kPreferenceInfoTypeCheckbox"
+source = "ProfilesColorsPreferencesViewController.m:291"
+pane = "ProfilesColorsPreferencesViewController"
+
+[[control]]
+scope = "profile"
 key = "Use Theme Mark Colors"
 label = "Use ANSI colors for mark indicators"
 how = "title"

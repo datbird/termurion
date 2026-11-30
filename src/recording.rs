@@ -111,7 +111,9 @@ pub const DRAWING_KEYS: &[&str] = &[
     "Faint Text Alpha",
     "Cursor Boost",
     "HDR Cursor",
-    // iTerm2 also allows "HDR Cursor Brightness"; Termurion has no such key yet (the parity plan adds it).
+    "HDR Cursor Brightness",
+    "HDR Text",
+    "HDR Text Brightness",
     "Use Active Pane Border",
     "Normal Font",
     "Non Ascii Font",
@@ -638,5 +640,24 @@ mod tests {
         for k in DRAWING_KEYS {
             assert!(crate::schema::find(k).is_some(), "{k} is not a profile key");
         }
+    }
+
+    #[test]
+    fn hdr_keys_import_in_recordings() {
+        let got: std::collections::HashMap<_, _> = sanitized_profile(
+            &INSTALLED,
+            &obj(json!({
+                "HDR Cursor": true,
+                "HDR Cursor Brightness": 8.0,
+                "HDR Text": true,
+                "HDR Text Brightness": 4.5,
+            })),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(got.get("HDR Cursor"), Some(&toml::Value::Boolean(true)));
+        assert_eq!(got.get("HDR Cursor Brightness"), Some(&toml::Value::Float(8.0)));
+        assert_eq!(got.get("HDR Text"), Some(&toml::Value::Boolean(true)));
+        assert_eq!(got.get("HDR Text Brightness"), Some(&toml::Value::Float(4.5)));
     }
 }
