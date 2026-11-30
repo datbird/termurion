@@ -21,7 +21,19 @@ pub enum Request {
     Embedding,
 }
 
-pub const USAGE: &str = "Usage: termurion.exe [--url URL | --new-window [GUID] | --new-tab [GUID] | --arrangement NAME | PATH...]";
+/// The program name shown in usage text and passed as argv0 to the URL argument parser.
+pub const PROGRAM: &str = if crate::platform::IS_WINDOWS { "termurion.exe" } else { "termurion" };
+
+/// The usage message for the given OS family.
+pub const fn usage_for(windows: bool) -> &'static str {
+    if windows {
+        "Usage: termurion.exe [--url URL | --new-window [GUID] | --new-tab [GUID] | --arrangement NAME | PATH...]"
+    } else {
+        "Usage: termurion [--url URL | --new-window [GUID] | --new-tab [GUID] | --arrangement NAME | PATH...]"
+    }
+}
+
+pub const USAGE: &str = usage_for(crate::platform::IS_WINDOWS);
 
 /// The whole message at most this long (P2); the 8 KiB URL cap stays inside `url_launch::url_ok`.
 pub const MAX_MESSAGE: usize = 16 * 1024;
@@ -96,7 +108,7 @@ pub fn parse(args: &[String], cwd: &Path) -> Result<Request, String> {
             _ => usage(),
         };
     }
-    let argv: Vec<std::ffi::OsString> = std::iter::once("termurion.exe".into()).chain(args.iter().map(std::ffi::OsString::from)).collect();
+    let argv: Vec<std::ffi::OsString> = std::iter::once(PROGRAM.into()).chain(args.iter().map(std::ffi::OsString::from)).collect();
     match crate::url_launch::url_argument(&argv) {
         crate::url_launch::UrlArg::Url(url) => return Ok(Request::Url { url }),
         crate::url_launch::UrlArg::Refused(_) => return usage(),
@@ -369,7 +381,21 @@ mod tests {
         for r in [Request::Reopen, Request::Open { paths: vec![] }, Request::Url { url: "ssh://h".into() }, Request::NewWindow { guid: None }, Request::NewTab { guid: None }, Request::Arrangement { name: "a".into() }] {
             assert!(forwardable(&r), "{r:?}");
         }
-        assert_eq!(USAGE, "Usage: termurion.exe [--url URL | --new-window [GUID] | --new-tab [GUID] | --arrangement NAME | PATH...]");
+        assert_eq!(USAGE, usage_for(crate::platform::IS_WINDOWS));
+    }
+
+    #[test]
+    fn usage_names_the_os_program() {
+        assert_eq!(
+            usage_for(true),
+            "Usage: termurion.exe [--url URL | --new-window [GUID] | --new-tab [GUID] | --arrangement NAME | PATH...]"
+        );
+        assert_eq!(
+            usage_for(false),
+            "Usage: termurion [--url URL | --new-window [GUID] | --new-tab [GUID] | --arrangement NAME | PATH...]"
+        );
+        assert_eq!(USAGE, usage_for(crate::platform::IS_WINDOWS));
+        assert_eq!(parse(&args(&["--bogus"]), Path::new(".")), Err(USAGE.to_string()));
     }
 
     /// P24: `-Embedding` only alone; the Explorer drive-root quirk is repaired, any other quote refused.
