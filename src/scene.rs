@@ -1110,7 +1110,7 @@ fn band_box(term: &alacritty_terminal::Term<crate::screen::Listener>, palette: &
     }
     let width = pane.1 - pane.0 + 1;
     let cell = |r: usize, c: usize| &term.grid()[Line(r as i32 - display_offset as i32)][Column(c)];
-    let bg = |r: usize, c: usize| palette.color(cell(r, c).bg);
+    let bg = |r: usize, c: usize| palette.cell_bg_of(cell(r, c));
     // The run of `color` on row `r` that holds column `at`.
     let run = |r: usize, at: usize, color: Rgb| -> Option<(usize, usize)> {
         if bg(r, at) != color {
@@ -1222,7 +1222,7 @@ pub fn painted_cursor(screen: &Screen, rules: &FxRules) -> Option<(usize, usize,
     let marked = |cell: &alacritty_terminal::term::cell::Cell| {
         marks.iter().any(|m| match m {
             PaintedMark::Reverse => cell.flags.contains(Flags::INVERSE),
-            PaintedMark::Background(c) => palette.color(cell.bg) == *c,
+            PaintedMark::Background(c) => palette.cell_bg_of(cell) == *c,
         })
     };
     let reverse = |rows: std::ops::Range<usize>| {
@@ -1852,7 +1852,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
     for col in 0..cols {
         let point = alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(row as i32 - display_offset), alacritty_terminal::index::Column(col));
         let c = &cells[col];
-        let (raw_fg, raw_bg) = palette.cell(c.fg, c.bg, c.flags);
+        let (raw_fg, raw_bg) = palette.cell_of(c);
         // Minimum contrast adjusts the raw text color against the raw background, before Cursor
         // Boost mutes and Dim Only Text dims (`iTermColorMap.m:318-360`). Block characters
         // (`contrastIneligible`, `iTermAttributedStringBuilder.m:755`) and hidden cells keep theirs.
@@ -1972,9 +1972,8 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
         // classifies it (S1: `cell_level`, `cell_mask`, the box-glyph and ligature tests).
         text.normalize(cx.normalization);
         let (style, strike) = crate::underline::style_for(c.flags, !hover && c.hyperlink().is_some(), draw.underline_hyperlinks);
-        let sgr = c.underline_color().map(|u| {
-            let u = palette.color(u);
-            if c.flags.contains(Flags::DIM) { blend(palette.cell(c.fg, c.bg, c.flags - Flags::DIM).1, u, palette.faint_alpha) } else { u }
+        let sgr = palette.underline_of(c).map(|u| {
+            if c.flags.contains(Flags::DIM) { blend(palette.cell_of_flags(c, c.flags - Flags::DIM).1, u, palette.faint_alpha) } else { u }
         });
         let ul = (!hidden && !blink_off && c.image().is_none() && !is_placeholder).then_some(Ul { style, strike, sgr });
         let level = cell_level(text.as_str(), draw);
@@ -2370,12 +2369,12 @@ fn read_pane(screen: &Screen, palette: &crate::palette::Palette, rect: Rect, cel
             (r >= 0 && c >= 0 && (r as usize) < lines && (c as usize) < cols).then(|| term.grid()[alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(r as i32 - content.display_offset as i32), alacritty_terminal::index::Column(c as usize))].clone())
         };
         let own = at(row as i64, col as i64)?;
-        let (fg, bg) = palette.cell(own.fg, own.bg, own.flags);
+        let (fg, bg) = palette.cell_of(&own);
         let (r, c) = (row as i64, col as i64);
         let neighbors: Vec<Rgb> = [(r - 1, c), (r, c - 1), (r, c + 1), (r + 1, c)]
             .into_iter()
             .filter_map(|(r, c)| at(r, c))
-            .map(|n| palette.cell(n.fg, n.bg, n.flags - Flags::BOLD - Flags::DIM).1)
+            .map(|n| palette.cell_of_flags(&n, n.flags - Flags::BOLD - Flags::DIM).1)
             .collect();
         Some(crate::cursor_look::smart_colors(fg, bg, &neighbors, bg_t as f64, fg_t as f64))
     });
@@ -4771,7 +4770,8 @@ pub fn offscreen_band(frame: &mut Frame, screen: &Screen, band: Rect, text_origi
         // In the profile's Unicode Normalization form, as the pane draws it (S12, 13o).
         crate::encoding::normalize_in_place(&mut text, screen.normalization);
         let ascii = text.is_ascii();
-        let fg = if c.flags.contains(Flags::HIDDEN) { palette.cell(c.fg, c.bg, c.flags).1 } else { palette.cell(c.fg, c.bg, c.flags).0 };
+        let (resolved_fg, resolved_bg) = palette.cell_of(c);
+        let fg = if c.flags.contains(Flags::HIDDEN) { resolved_bg } else { resolved_fg };
         let (bold, italic) = (c.flags.contains(Flags::BOLD), c.flags.contains(Flags::ITALIC));
         let span = |text: String| Span { text, color: fg, bold, italic, alt_font: !ascii, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: bold, ligatures: 0, mask: 0, font: 0 };
         if !ascii {

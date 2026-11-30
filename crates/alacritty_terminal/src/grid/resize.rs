@@ -9,15 +9,17 @@ use crate::term::cell::{Flags, ResetDiscriminant};
 use crate::grid::row::Row;
 use crate::grid::{Dimensions, Grid, GridCell};
 
-impl<T: GridCell + Default + PartialEq> Grid<T> {
+impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
     /// Resize the grid's width and/or height.
     pub fn resize<D>(&mut self, reflow: bool, lines: usize, columns: usize)
     where
         T: ResetDiscriminant<D>,
         D: PartialEq,
     {
-        // Use empty template cell for resetting cells due to resize.
-        let template = mem::take(&mut self.cursor.template);
+        // Use a blank template carrying only the current background (including dual-mode dark bg)
+        // for cells created during resize.
+        let blank = T::blank_from(&self.cursor.template);
+        let template = mem::replace(&mut self.cursor.template, blank);
 
         // Termurion patch 34: ConPTY reflows the old screen into the new size in one step, so
         // with fewer rows the columns change first (at the old height, where the text still
@@ -66,7 +68,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         let lines_added = target - self.lines;
 
         // Need to resize before updating buffer.
-        self.raw.grow_visible_lines(target);
+        self.raw.grow_visible_lines_with(target, &self.cursor.template);
         self.lines = target;
 
         let history_size = self.history_size();
@@ -224,7 +226,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 Some(last_row) if should_reflow(last_row) && last_row.alt != row.alt => {
                     let end = last_row.len() - 1;
                     last_row[Column(end)].flags_mut().remove(Flags::WRAPLINE);
-                    last_row.grow(columns);
+                    last_row.grow_with(columns, &self.cursor.template);
                     last_row[Column(columns - 1)].flags_mut().insert(Flags::WRAPLINE);
                     reversed.push(row);
                     continue;
@@ -328,7 +330,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
             let delta = (self.lines - reversed.len()) as i32;
             padded = delta as usize;
             self.cursor.point.line = max(self.cursor.point.line - delta, Line(0));
-            reversed.resize_with(self.lines, || Row::new(columns));
+            reversed.resize_with(self.lines, || Row::filled(columns, &self.cursor.template));
         }
 
         // Pull content down to put cursor in correct position, or move cursor up if there's no
@@ -345,7 +347,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         let mut new_raw = Vec::with_capacity(reversed.len());
         for mut row in reversed.drain(..).rev() {
             if row.len() < columns {
-                row.grow(columns);
+                row.grow_with(columns, &self.cursor.template);
             }
             new_raw.push(row);
         }
@@ -355,7 +357,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         // take their place below; the cursor stays with its text.
         let pulled = removed_visible.saturating_sub(padded);
         if self.grow_keeps_rows && reflow && pulled > 0 {
-            new_raw.splice(0..0, (0..pulled).map(|_| Row::new(columns)));
+            new_raw.splice(0..0, (0..pulled).map(|_| Row::filled(columns, &self.cursor.template)));
             self.cursor.point.line = max(self.cursor.point.line - pulled, Line(0));
         }
 
@@ -489,7 +491,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                         if wraps_on && let Some(c) = wrapped.last_mut() {
                             c.flags_mut().remove(Flags::WRAPLINE);
                         }
-                        wrapped.resize_with(columns, T::default);
+                        wrapped.resize_with(columns, || self.cursor.template.clone());
                         if wraps_on && let Some(c) = wrapped.last_mut() {
                             c.flags_mut().insert(Flags::WRAPLINE);
                         }

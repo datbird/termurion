@@ -114,9 +114,10 @@ impl<T: Copy> ResetDiscriminant<T> for T {
     }
 }
 
-impl ResetDiscriminant<Color> for Cell {
-    fn discriminant(&self) -> Color {
-        self.bg
+impl ResetDiscriminant<(Color, Option<Color>)> for Cell {
+    #[inline]
+    fn discriminant(&self) -> (Color, Option<Color>) {
+        (self.bg, self.dark_bg())
     }
 }
 
@@ -133,6 +134,26 @@ pub struct CellExtra {
     hyperlink: Option<Hyperlink>,
     /// Termurion patch: the inline image tile this cell shows.
     image: Option<Tile>,
+    /// Termurion patch: dark-mode variants for dual-mode SGR colors (`38:12/13`, `48:12/13`, `58:12/13`).
+    #[cfg_attr(feature = "serde", serde(default))]
+    dark_fg: Option<Color>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    dark_bg: Option<Color>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    dark_underline_color: Option<Color>,
+}
+
+impl CellExtra {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.zerowidth.is_empty()
+            && self.underline_color.is_none()
+            && self.hyperlink.is_none()
+            && self.image.is_none()
+            && self.dark_fg.is_none()
+            && self.dark_bg.is_none()
+            && self.dark_underline_color.is_none()
+    }
 }
 
 /// Termurion patch: which image a cell shows, and the cell's column and row in it.
@@ -199,14 +220,13 @@ impl Cell {
 
     /// Set underline color on the cell.
     pub fn set_underline_color(&mut self, color: Option<Color>) {
-        // If we reset color and we don't have zerowidth we should drop extra storage.
-        if color.is_none()
-            && self
-                .extra
-                .as_ref()
-                .is_none_or(|extra| extra.zerowidth.is_empty() && extra.hyperlink.is_none() && extra.image.is_none())
-        {
-            self.extra = None;
+        if color.is_none() {
+            if let Some(extra) = self.extra.as_mut() {
+                Arc::make_mut(extra).underline_color = None;
+                if extra.is_empty() {
+                    self.extra = None;
+                }
+            }
         } else {
             let extra = self.extra.get_or_insert(Default::default());
             Arc::make_mut(extra).underline_color = color;
@@ -221,14 +241,13 @@ impl Cell {
 
     /// Set hyperlink.
     pub fn set_hyperlink(&mut self, hyperlink: Option<Hyperlink>) {
-        let should_drop = hyperlink.is_none()
-            && self
-                .extra
-                .as_ref()
-                .is_none_or(|extra| extra.zerowidth.is_empty() && extra.underline_color.is_none() && extra.image.is_none());
-
-        if should_drop {
-            self.extra = None;
+        if hyperlink.is_none() {
+            if let Some(extra) = self.extra.as_mut() {
+                Arc::make_mut(extra).hyperlink = None;
+                if extra.is_empty() {
+                    self.extra = None;
+                }
+            }
         } else {
             let extra = self.extra.get_or_insert(Default::default());
             Arc::make_mut(extra).hyperlink = hyperlink;
@@ -249,16 +268,103 @@ impl Cell {
 
     /// Termurion patch: shows an image tile in this cell (None removes it).
     pub fn set_image(&mut self, tile: Option<Tile>) {
-        let should_drop = tile.is_none()
-            && self.extra.as_ref().is_none_or(|extra| {
-                extra.zerowidth.is_empty() && extra.underline_color.is_none() && extra.hyperlink.is_none()
-            });
-        if should_drop {
-            self.extra = None;
+        if tile.is_none() {
+            if let Some(extra) = self.extra.as_mut() {
+                Arc::make_mut(extra).image = None;
+                if extra.is_empty() {
+                    self.extra = None;
+                }
+            }
         } else {
             let extra = self.extra.get_or_insert(Default::default());
             Arc::make_mut(extra).image = tile;
         }
+    }
+
+    /// Termurion patch: dark-mode foreground color for `SGR 38:12` / `38:13`.
+    #[inline]
+    pub fn dark_fg(&self) -> Option<Color> {
+        self.extra.as_ref()?.dark_fg
+    }
+
+    /// Termurion patch: sets or clears the dark-mode foreground color.
+    pub fn set_dark_fg(&mut self, color: Option<Color>) {
+        if color.is_none() {
+            if let Some(extra) = self.extra.as_mut() {
+                Arc::make_mut(extra).dark_fg = None;
+                if extra.is_empty() {
+                    self.extra = None;
+                }
+            }
+        } else {
+            let extra = self.extra.get_or_insert(Default::default());
+            Arc::make_mut(extra).dark_fg = color;
+        }
+    }
+
+    /// Termurion patch: dark-mode background color for `SGR 48:12` / `48:13`.
+    #[inline]
+    pub fn dark_bg(&self) -> Option<Color> {
+        self.extra.as_ref()?.dark_bg
+    }
+
+    /// Termurion patch: sets or clears the dark-mode background color.
+    pub fn set_dark_bg(&mut self, color: Option<Color>) {
+        if color.is_none() {
+            if let Some(extra) = self.extra.as_mut() {
+                Arc::make_mut(extra).dark_bg = None;
+                if extra.is_empty() {
+                    self.extra = None;
+                }
+            }
+        } else {
+            let extra = self.extra.get_or_insert(Default::default());
+            Arc::make_mut(extra).dark_bg = color;
+        }
+    }
+
+    /// Termurion patch: dark-mode underline color for `SGR 58:12` / `58:13`.
+    #[inline]
+    pub fn dark_underline_color(&self) -> Option<Color> {
+        self.extra.as_ref()?.dark_underline_color
+    }
+
+    /// Termurion patch: sets or clears the dark-mode underline color.
+    pub fn set_dark_underline_color(&mut self, color: Option<Color>) {
+        if color.is_none() {
+            if let Some(extra) = self.extra.as_mut() {
+                Arc::make_mut(extra).dark_underline_color = None;
+                if extra.is_empty() {
+                    self.extra = None;
+                }
+            }
+        } else {
+            let extra = self.extra.get_or_insert(Default::default());
+            Arc::make_mut(extra).dark_underline_color = color;
+        }
+    }
+
+    /// Termurion patch: a blank cell carrying only `template`'s background (and its dual-mode
+    /// dark variant, if any). Reuses `template.extra`'s `Arc` when it holds nothing else, so
+    /// erases, scrolls, and resizes do zero heap allocations per cell.
+    #[inline]
+    pub fn blank_from(template: &Self) -> Self {
+        let extra = match &template.extra {
+            None => None,
+            Some(e) if e.dark_bg.is_none() => None,
+            Some(e)
+                if e.zerowidth.is_empty()
+                    && e.underline_color.is_none()
+                    && e.hyperlink.is_none()
+                    && e.image.is_none()
+                    && e.dark_fg.is_none()
+                    && e.dark_underline_color.is_none() =>
+            {
+                Some(Arc::clone(e))
+            },
+            Some(e) => Some(Arc::new(CellExtra { dark_bg: e.dark_bg, ..CellExtra::default() })),
+        };
+        Cell { bg: template.bg, extra, ..Cell::default() }
     }
 }
 
@@ -277,8 +383,10 @@ impl GridCell for Cell {
                     | Flags::LEADING_WIDE_CHAR_SPACER,
             )
             && self.extra.as_ref().map(|extra| extra.zerowidth.is_empty()) != Some(false)
-            // Termurion patch: a cell showing an image tile is not empty.
-            && self.extra.as_ref().is_none_or(|extra| extra.image.is_none())
+            // Termurion patch: a cell showing an image tile or dual-mode color is not empty.
+            && self.extra.as_ref().is_none_or(|extra| {
+                extra.image.is_none() && extra.dark_bg.is_none() && extra.dark_fg.is_none()
+            })
     }
 
     #[inline]
@@ -292,18 +400,23 @@ impl GridCell for Cell {
     }
 
     #[inline]
+    fn blank_from(template: &Self) -> Self {
+        Cell::blank_from(template)
+    }
+
+    #[inline]
     fn reset(&mut self, template: &Self) {
-        *self = Cell { bg: template.bg, ..Cell::default() };
+        *self = Cell::blank_from(template);
     }
 
     // Termurion patch 43: a reset cell never depends on the old one, so one blank fills the run.
     #[inline]
     fn reset_span(cells: &mut [Self], template: &Self) {
-        let blank = Cell { bg: template.bg, ..Cell::default() };
+        let blank = Cell::blank_from(template);
         for cell in cells {
-            // Only a cell with extra storage has anything to drop.
-            if cell.extra.is_some() {
-                cell.extra = None;
+            // Only touch extra when either side has extra storage.
+            if cell.extra.is_some() || blank.extra.is_some() {
+                cell.extra = blank.extra.clone();
             }
             cell.c = blank.c;
             cell.fg = blank.fg;

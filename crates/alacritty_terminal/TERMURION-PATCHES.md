@@ -156,10 +156,11 @@ test data) is left out. Changes:
     stays), and stays narrow when it is off. A regional indicator right after a cell holding a
     lone regional indicator joins it as a zero-width mark (one cluster) and the pair is always
     two cells: it widens a one-cell first indicator the same way (iTerm2 `StringToScreenChars`).
-    A skin tone modifier keeps its own cell, as in iTerm2 with its default
-    AggressiveBaseCharacterDetection (CharsetTests.swift:453-515); a pictograph (`is_pictograph`)
-    right after a ZWJ in a pictograph's (or a skin tone's) cell joins it, so a ZWJ sequence is as
-    wide as its first emoji.
+    A skin tone modifier after an `is_modifier_base` (`Emoji_Modifier_Base`, optionally
+    separated by one U+FE0F) joins that cell as one two-column cell, widening a narrow base even
+    in the alternate screen (iTerm2 `ec087cf9b`). After anything else, a skin tone modifier keeps
+    its own cell; a pictograph (`is_pictograph`) right after a ZWJ in a pictograph's (or a skin
+    tone's) cell joins it, so a ZWJ sequence is as wide as its first emoji.
 26. `term/mod.rs`: ED 2 in the alternate screen first scrolls the screen into its history when
     `alt_scrollback` is on (iTerm2 `MS:1712-1720`; patch 24 did it for ED 0 at home only).
     `Term.history_splices` and `take_history_splices`: leaving the alternate screen records
@@ -269,5 +270,14 @@ test data) is left out. Changes:
     `bidi_dir`, `honor_bdsm`, `bidi_enabled`, and `is_rtl`; `write_at_cursor`, `input`,
     `input_ascii`, `copy_rect`, and `fill_rect` update per-row RTL metadata, and `reset_state`
     restores implicit mode and default direction.
+
+47. `term/cell.rs`, `grid/mod.rs`, `grid/row.rs`, `grid/storage.rs`, `grid/resize.rs`,
+    `term/mod.rs`: dual-mode light/dark SGR colors (`38:12/13`, `48:12/13`, `58:12/13`). `Cell`
+    keeps the light variant in `fg`/`bg`/`underline_color` and stores optional dark variants in
+    `CellExtra` (`dark_fg`, `dark_bg`, `dark_underline_color`). `Cell::blank_from` carries only `bg`
+    and `dark_bg` (reusing `template.extra`'s `Arc` when it holds nothing else, zero heap
+    allocations per cell) across `reset`, `reset_span`, `ResetDiscriminant`, erases (`EL`, `ED`,
+    `ECH`, `ICH`, `DCH`, `DECERA`), scrolls (`scroll_up`, `scroll_down`, `scroll_lr`), and
+    `Grid::resize` (`grow_lines`, `grow_columns`, `shrink_columns`).
 
 To update alacritty_terminal, copy the new version here and apply these changes again.

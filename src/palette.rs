@@ -122,6 +122,40 @@ impl Palette {
         }
     }
 
+    /// Whether the palette's background has perceived brightness < 0.5 (dual-mode dark variant).
+    pub fn is_dark(&self) -> bool {
+        (0.299 * self.bg.r as f32 + 0.587 * self.bg.g as f32 + 0.114 * self.bg.b as f32) < 128.0
+    }
+
+    /// Resolves `(fg, bg)` for `c`, picking the dual-mode dark variant when `is_dark()` holds.
+    pub fn cell_of(&self, c: &alacritty_terminal::term::cell::Cell) -> (Rgb, Rgb) {
+        self.cell_of_flags(c, c.flags)
+    }
+
+    /// Like `cell_of`, using explicit `flags`.
+    pub fn cell_of_flags(&self, c: &alacritty_terminal::term::cell::Cell, flags: Flags) -> (Rgb, Rgb) {
+        let dark = self.is_dark();
+        let fg = if dark { c.dark_fg().unwrap_or(c.fg) } else { c.fg };
+        let bg = if dark { c.dark_bg().unwrap_or(c.bg) } else { c.bg };
+        self.cell(fg, bg, flags)
+    }
+
+    /// Resolves a cell's raw background color, picking the dual-mode dark variant when `is_dark()`.
+    pub fn cell_bg_of(&self, c: &alacritty_terminal::term::cell::Cell) -> Rgb {
+        let bg = if self.is_dark() { c.dark_bg().unwrap_or(c.bg) } else { c.bg };
+        self.color(bg)
+    }
+
+    /// Resolves a cell's SGR 58 underline color, picking the dual-mode dark variant when `is_dark()`.
+    pub fn underline_of(&self, c: &alacritty_terminal::term::cell::Cell) -> Option<Rgb> {
+        let u = if self.is_dark() {
+            c.dark_underline_color().or_else(|| c.underline_color())
+        } else {
+            c.underline_color()
+        }?;
+        Some(self.color(u))
+    }
+
     /// The (foreground, background) a cell draws with.
     pub fn cell(&self, fg: Color, bg: Color, flags: Flags) -> (Rgb, Rgb) {
         let bold = flags.contains(Flags::BOLD);

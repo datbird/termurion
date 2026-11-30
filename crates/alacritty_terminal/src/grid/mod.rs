@@ -26,6 +26,14 @@ pub trait GridCell: Sized {
     /// Perform an opinionated cell reset based on a template cell.
     fn reset(&mut self, template: &Self);
 
+    /// Termurion patch: a blank cell carrying only `template`'s background attributes.
+    fn blank_from(_template: &Self) -> Self
+    where
+        Self: Default,
+    {
+        Self::default()
+    }
+
     /// Termurion patch 43: reset a run of cells; the same as `reset` on each.
     fn reset_span(cells: &mut [Self], template: &Self) {
         for cell in cells {
@@ -373,17 +381,22 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
         // Determine how many lines to scroll up by.
         let end = Point::new(Line(self.lines as i32 - 1), Column(self.columns()));
         let mut iter = self.iter_from(end);
+        let mut positions = 0;
         while let Some(cell) = iter.prev() {
-            if !cell.is_empty() || cell.point.line < 0 {
+            if cell.point.line < 0 {
+                break;
+            }
+            if !cell.is_empty() {
+                positions = (cell.point.line.0 + 1) as usize;
                 break;
             }
         }
-        debug_assert!(iter.point.line >= -1);
-        let positions = (iter.point.line.0 + 1) as usize;
         let region = Line(0)..Line(self.lines as i32);
 
         // Clear the viewport.
-        self.scroll_up(&region, positions);
+        if positions > 0 {
+            self.scroll_up(&region, positions);
+        }
 
         // Reset rotated lines.
         for line in (0..(self.lines - positions)).map(Line::from) {

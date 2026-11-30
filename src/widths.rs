@@ -179,9 +179,28 @@ pub fn is_flag(c: u32, version: u8) -> bool {
 }
 
 /// An emoji skin tone modifier (U+1F3FB to U+1F3FF), which `iTermStringContainsModifierForcingFullWidth`
-/// counts beside VS16 and which grapheme clusters keep with their base.
+/// counts beside VS16 and which attaches to a preceding `Emoji_Modifier_Base`.
 pub fn is_skin_tone(c: u32) -> bool {
     (0x1F3FB..=0x1F3FF).contains(&c)
+}
+
+const EMOJI_MODIFIER_BASE: &[(u32, u32)] = &[
+    (0x261d, 0x261d), (0x26f9, 0x26f9), (0x270a, 0x270d), (0x1f385, 0x1f385),
+    (0x1f3c2, 0x1f3c4), (0x1f3c7, 0x1f3c7), (0x1f3ca, 0x1f3cc), (0x1f442, 0x1f443),
+    (0x1f446, 0x1f450), (0x1f466, 0x1f478), (0x1f47c, 0x1f47c), (0x1f481, 0x1f483),
+    (0x1f485, 0x1f487), (0x1f48f, 0x1f48f), (0x1f491, 0x1f491), (0x1f4aa, 0x1f4aa),
+    (0x1f574, 0x1f575), (0x1f57a, 0x1f57a), (0x1f590, 0x1f590), (0x1f595, 0x1f596),
+    (0x1f645, 0x1f647), (0x1f64b, 0x1f64f), (0x1f6a3, 0x1f6a3), (0x1f6b4, 0x1f6b6),
+    (0x1f6c0, 0x1f6c0), (0x1f6cc, 0x1f6cc), (0x1f90c, 0x1f90c), (0x1f90f, 0x1f90f),
+    (0x1f918, 0x1f91f), (0x1f926, 0x1f926), (0x1f930, 0x1f939), (0x1f93c, 0x1f93e),
+    (0x1f977, 0x1f977), (0x1f9b5, 0x1f9b6), (0x1f9b8, 0x1f9b9), (0x1f9bb, 0x1f9bb),
+    (0x1f9cd, 0x1f9cf), (0x1f9d1, 0x1f9dd), (0x1fac3, 0x1fac5), (0x1faf0, 0x1faf8),
+];
+
+/// `iTermIsEmojiModifierBase`: code points from `emoji-data.txt` that form a single two-column
+/// emoji modifier sequence with a following skin tone modifier (iTerm2 `ec087cf9b`).
+pub fn is_emoji_modifier_base(c: u32) -> bool {
+    in_ranges(c, EMOJI_MODIFIER_BASE)
 }
 
 /// Extended_Pictographic (emoji-data.txt, Unicode 16, reserved ranges included), the characters a
@@ -312,9 +331,14 @@ mod tests {
 
     #[test]
     fn tables_are_sorted_and_disjoint() {
-        for t in [FULL8, FULL9, AMB8, AMB9, VS16] {
+        for t in [FULL8, FULL9, AMB8, AMB9, VS16, EMOJI_MODIFIER_BASE] {
             assert!(t.iter().all(|&(a, b)| a <= b));
             assert!(t.windows(2).all(|w| w[0].1 < w[1].0));
         }
+        assert!(is_emoji_modifier_base(0x261D));
+        assert!(is_emoji_modifier_base(0x1F44D));
+        assert!(is_emoji_modifier_base(0x270B));
+        assert!(!is_emoji_modifier_base(0x41));
+        assert!(!is_emoji_modifier_base(0x1F3FB));
     }
 }

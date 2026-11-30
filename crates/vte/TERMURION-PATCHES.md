@@ -27,4 +27,7 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
 
 6. `ansi.rs`: `NamedMode::BidiSupport = 8` for BDSM (`CSI 8 h` / `CSI 8 l` / `CSI 8 $ p`).
 
+7. `ansi.rs`: `Attr::{DualForeground, DualBackground, DualUnderlineColor}` for colon-only
+   dual-mode light/dark SGR colors (`38:12`, `38:13`, `48:12`, `48:13`, `58:12`, `58:13`).
+
 To update vte, copy the new version here and apply these changes again.

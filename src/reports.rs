@@ -112,7 +112,13 @@ fn sgr(cell: &alacritty_terminal::term::cell::Cell) -> String {
         }
     }
     out.extend(color(cell.fg, 30));
+    if let Some(dark) = cell.dark_fg() {
+        out.extend(crate::styled_copy::dual_color_code(cell.fg, dark, 38));
+    }
     out.extend(color(cell.bg, 40));
+    if let Some(dark) = cell.dark_bg() {
+        out.extend(crate::styled_copy::dual_color_code(cell.bg, dark, 48));
+    }
     out.join(";")
 }
 

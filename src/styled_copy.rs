@@ -158,7 +158,7 @@ fn runs_spans(screen: &Screen, spans: &[(i32, usize, usize)], exact_last: bool) 
         };
         for c in cells {
             let c = &g[Line(line)][Column(c)];
-            let (fg, bg) = palette.cell(c.fg, c.bg, c.flags);
+            let (fg, bg) = palette.cell_of(c);
             let mut text = cell_char(c).to_string();
             if let Some(extra) = c.zerowidth() {
                 text.extend(extra);
@@ -493,7 +493,13 @@ fn sgr_grid(g: &alacritty_terminal::grid::Grid<Cell>, spans: &[(i32, usize, usiz
 pub fn sgr_codes(c: &Cell) -> Vec<String> {
     let mut out = vec!["0".to_string()];
     out.extend(color_code(c.fg, 30, 38));
+    if let Some(dark) = c.dark_fg() {
+        out.extend(dual_color_code(c.fg, dark, 38));
+    }
     out.extend(color_code(c.bg, 40, 48));
+    if let Some(dark) = c.dark_bg() {
+        out.extend(dual_color_code(c.bg, dark, 48));
+    }
     for (flag, code) in [
         (Flags::BOLD, "1"),
         (Flags::DIM, "2"),
@@ -518,7 +524,18 @@ pub fn sgr_codes(c: &Cell) -> Vec<String> {
         Some(Color::Named(n)) if (n as usize) < 16 => out.push(format!("58:5:{}", n as usize)),
         _ => {}
     }
+    if let (Some(light), Some(dark)) = (c.underline_color(), c.dark_underline_color()) {
+        out.extend(dual_color_code(light, dark, 58));
+    }
     out
+}
+
+pub(crate) fn dual_color_code(light: Color, dark: Color, ext: usize) -> Option<String> {
+    match (light, dark) {
+        (Color::Spec(l), Color::Spec(d)) => Some(format!("{ext}:12:{}:{}:{}:{}:{}:{}", l.r, l.g, l.b, d.r, d.g, d.b)),
+        (Color::Indexed(l), Color::Indexed(d)) => Some(format!("{ext}:13:{l}:{d}")),
+        _ => None,
+    }
 }
 
 /// A color's SGR parameter: `base` + 0 to 7, `base` + 60 + 0 to 7 for bright, else the

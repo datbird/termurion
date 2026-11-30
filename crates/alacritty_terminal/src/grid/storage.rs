@@ -76,6 +76,7 @@ impl<T> Storage<T> {
 
     /// Increase the number of lines in the buffer.
     #[inline]
+    #[allow(dead_code)]
     pub fn grow_visible_lines(&mut self, next: usize)
     where
         T: Default,
@@ -87,6 +88,23 @@ impl<T> Storage<T> {
         self.initialize(additional_lines, columns);
 
         // Update visible lines.
+        self.visible_lines = next;
+    }
+
+    /// Termurion patch: increase visible lines, filling new rows with `template`.
+    #[inline]
+    pub fn grow_visible_lines_with(&mut self, next: usize, template: &T)
+    where
+        T: Clone,
+    {
+        let additional_lines = next - self.visible_lines;
+        let columns = self[Line(0)].len();
+        if self.len + additional_lines > self.inner.len() {
+            self.rezero();
+            let realloc_size = self.inner.len() + max(additional_lines, MAX_CACHE_SIZE);
+            self.inner.resize_with(realloc_size, || Row::filled(columns, template));
+        }
+        self.len += additional_lines;
         self.visible_lines = next;
     }
 
@@ -122,6 +140,7 @@ impl<T> Storage<T> {
 
     /// Dynamically grow the storage buffer at runtime.
     #[inline]
+    #[allow(dead_code)]
     pub fn initialize(&mut self, additional_rows: usize, columns: usize)
     where
         T: Default,

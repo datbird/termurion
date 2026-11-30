@@ -200,6 +200,37 @@ impl<T: Default> Row<T> {
     }
 }
 
+impl<T: Clone> Row<T> {
+    /// Termurion patch: create a row filled with `template`.
+    pub fn filled(columns: usize, template: &T) -> Row<T> {
+        debug_assert!(columns >= 1);
+        Row {
+            inner: vec![template.clone(); columns],
+            occ: 0,
+            mark: 0,
+            manual: 0,
+            time: 0,
+            fold: 0,
+            note: 0,
+            block: 0,
+            button: 0,
+            porthole: 0,
+            alt: false,
+            rtl: false,
+            bidi_dir: 0,
+        }
+    }
+
+    /// Termurion patch: increase the number of columns, filling new cells with `template`.
+    #[inline]
+    pub fn grow_with(&mut self, columns: usize, template: &T) {
+        if self.inner.len() >= columns {
+            return;
+        }
+        self.inner.resize_with(columns, || template.clone());
+    }
+}
+
 #[cfg(test)]
 impl<T: Default> Row<T> {
     /// The reset as it was before patch 43, the tests' oracle.
@@ -619,11 +650,15 @@ mod bulk_reset_tests {
         let mut with_extra = Cell { bg: Color::Named(NamedColor::Blue), ..Cell::default() };
         with_extra.set_hyperlink(Some(Hyperlink::new(Some("t"), "https://t.x".into())));
         with_extra.set_underline_color(Some(Color::Indexed(9)));
+        let mut dual_bg = Cell { bg: Color::Spec(Rgb { r: 200, g: 0, b: 0 }), ..Cell::default() };
+        dual_bg.set_dark_bg(Some(Color::Spec(Rgb { r: 0, g: 200, b: 0 })));
+        dual_bg.set_hyperlink(Some(Hyperlink::new(Some("d"), "https://d.x".into())));
         vec![
             Cell::default(),
             Cell { bg: Color::Spec(Rgb { r: 9, g: 8, b: 7 }), flags: Flags::BOLD, ..Cell::default() },
             Cell { fg: Color::Indexed(2), ..Cell::default() },
             with_extra,
+            dual_bg,
         ]
     }
 

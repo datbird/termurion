@@ -511,4 +511,16 @@ mod tests {
         assert!(PAIRS.windows(2).all(|w| w[0].0 < w[1].0), "sorted by code point, no duplicates");
         assert!(PAIRS.len() >= 428, "iTerm2's table has 428 rows, got {}", PAIRS.len());
     }
+
+    #[test]
+    fn non_bmp_mirror_pairs_are_skipped() {
+        // Unicode 18 added mirroring pairs involving supplementary code points (e.g. 221D;1DB10).
+        // Both directions must be omitted so the BMP table stays an involution.
+        assert_eq!(counterpart(0x221D), 0x221D);
+        for &(a, b) in PAIRS {
+            assert_eq!(counterpart(b), a, "PAIRS must stay an involution for {a:#x} <-> {b:#x}");
+        }
+        assert_eq!(crate::bidi::mirror('\u{221D}'), '\u{221D}');
+        assert_eq!(crate::bidi::mirror('\u{1DB10}'), '\u{1DB10}');
+    }
 }

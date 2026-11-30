@@ -1221,6 +1221,12 @@ pub enum Attr {
     Background(Color),
     /// Underline color.
     UnderlineColor(Option<Color>),
+    /// Termurion patch: dual-mode light/dark foreground color (`38:12` / `38:13`).
+    DualForeground { light: Color, dark: Color },
+    /// Termurion patch: dual-mode light/dark background color (`48:12` / `48:13`).
+    DualBackground { light: Color, dark: Color },
+    /// Termurion patch: dual-mode light/dark underline color (`58:12` / `58:13`).
+    DualUnderlineColor { light: Color, dark: Color },
 }
 
 /// Identifiers which can be assigned to a graphic character set.
@@ -1952,7 +1958,10 @@ fn attrs_from_sgr_parameters<H: Handler>(handler: &mut H, params: &mut ParamsIte
                 let mut iter = params.map(|param| param[0]);
                 parse_sgr_color(&mut iter).map(Attr::Foreground)
             },
-            [38, params @ ..] => handle_colon_rgb(params).map(Attr::Foreground),
+            [38, params @ ..] => handle_colon_color(params).map(|(light, dark)| match dark {
+                Some(dark) => Attr::DualForeground { light, dark },
+                None => Attr::Foreground(light),
+            }),
             [39] => Some(Attr::Foreground(Color::Named(NamedColor::Foreground))),
             [40] => Some(Attr::Background(Color::Named(NamedColor::Black))),
             [41] => Some(Attr::Background(Color::Named(NamedColor::Red))),
@@ -1966,15 +1975,19 @@ fn attrs_from_sgr_parameters<H: Handler>(handler: &mut H, params: &mut ParamsIte
                 let mut iter = params.map(|param| param[0]);
                 parse_sgr_color(&mut iter).map(Attr::Background)
             },
-            [48, params @ ..] => handle_colon_rgb(params).map(Attr::Background),
+            [48, params @ ..] => handle_colon_color(params).map(|(light, dark)| match dark {
+                Some(dark) => Attr::DualBackground { light, dark },
+                None => Attr::Background(light),
+            }),
             [49] => Some(Attr::Background(Color::Named(NamedColor::Background))),
             [58] => {
                 let mut iter = params.map(|param| param[0]);
                 parse_sgr_color(&mut iter).map(|color| Attr::UnderlineColor(Some(color)))
             },
-            [58, params @ ..] => {
-                handle_colon_rgb(params).map(|color| Attr::UnderlineColor(Some(color)))
-            },
+            [58, params @ ..] => handle_colon_color(params).map(|(light, dark)| match dark {
+                Some(dark) => Attr::DualUnderlineColor { light, dark },
+                None => Attr::UnderlineColor(Some(light)),
+            }),
             [59] => Some(Attr::UnderlineColor(None)),
             [90] => Some(Attr::Foreground(Color::Named(NamedColor::BrightBlack))),
             [91] => Some(Attr::Foreground(Color::Named(NamedColor::BrightRed))),
@@ -1999,6 +2012,32 @@ fn attrs_from_sgr_parameters<H: Handler>(handler: &mut H, params: &mut ParamsIte
             Some(attr) => handler.terminal_attribute(attr),
             None => continue,
         }
+    }
+}
+
+/// Handle colon separated rgb or dual-mode (12/13) color escape sequence.
+#[inline]
+fn handle_colon_color(params: &[u16]) -> Option<(Color, Option<Color>)> {
+    match params {
+        [12, rl, gl, bl, rd, gd, bd, ..] => {
+            let light = Color::Spec(Rgb {
+                r: u8::try_from(*rl).ok()?,
+                g: u8::try_from(*gl).ok()?,
+                b: u8::try_from(*bl).ok()?,
+            });
+            let dark = Color::Spec(Rgb {
+                r: u8::try_from(*rd).ok()?,
+                g: u8::try_from(*gd).ok()?,
+                b: u8::try_from(*bd).ok()?,
+            });
+            Some((light, Some(dark)))
+        },
+        [13, nl, nd, ..] => {
+            let light = Color::Indexed(u8::try_from(*nl).ok()?);
+            let dark = Color::Indexed(u8::try_from(*nd).ok()?);
+            Some((light, Some(dark)))
+        },
+        _ => handle_colon_rgb(params).map(|color| (color, None)),
     }
 }
 

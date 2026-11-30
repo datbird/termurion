@@ -285,8 +285,10 @@ pub struct WidthRule {
     pub vs16: bool,
     pub vs16_primary: bool,
     pub accepts_vs16: fn(char) -> bool,
-    /// An emoji skin tone modifier: it keeps its own cell, and a ZWJ pictograph after it joins.
+    /// An emoji skin tone modifier: joins a preceding `is_modifier_base` cell, else keeps its own cell.
     pub is_modifier: fn(char) -> bool,
+    /// Emoji_Modifier_Base: a code point that an emoji skin tone modifier attaches to.
+    pub is_modifier_base: fn(char) -> bool,
     /// Extended_Pictographic: it joins the cell before it when a ZWJ and a pictograph precede.
     pub is_pictograph: fn(char) -> bool,
 }
@@ -1370,7 +1372,7 @@ impl<T> Term<T> {
         }
         let (left, right) = self.lr_margin;
         let right = cmp::min(right, self.last_column().0);
-        let bg = self.grid.cursor.template.bg;
+        let blank_cell = Cell::blank_from(&self.grid.cursor.template);
         let copy = |term: &mut Self, from: Line, to: Line| {
             for c in left..=right {
                 let cell = term.grid[from][Column(c)].clone();
@@ -1389,7 +1391,7 @@ impl<T> Term<T> {
         let blank = if up { rows - lines..rows } else { 0..lines };
         for i in blank {
             for c in left..=right {
-                self.grid[origin + i][Column(c)] = bg.into();
+                self.grid[origin + i][Column(c)] = blank_cell.clone();
             }
         }
         self.mark_fully_damaged();
@@ -1731,12 +1733,33 @@ impl<T: EventListener> Handler for Term<T> {
             }
         }
 
-        // Termurion patch: a pictograph after a ZWJ joins the cell before it (grapheme clusters,
-        // iTerm2 `StringToScreenChars`; `enumerateComposedCharacters` never splits a code point
-        // preceded by a ZWJ). A skin tone modifier keeps its own cell (iTerm2's default
-        // AggressiveBaseCharacterDetection), and the pictograph after a ZWJ that follows one
-        // joins that cell.
+        // Termurion patch: an emoji skin tone modifier (U+1F3FB..U+1F3FF) after an
+        // Emoji_Modifier_Base (optionally separated by a single U+FE0F) joins that cell as one
+        // two-column glyph (iTerm2 ec087cf9b, issue 13079). After anything else it keeps its own
+        // cell. A pictograph after a ZWJ joins the cell before it (grapheme clusters).
         if let Some(rule) = rule.filter(|_| !ascii) {
+            if (rule.is_modifier)(c) {
+                if let Some(column) = self.previous_cell_column() {
+                    let line = self.grid.cursor.point.line;
+                    let cell = &self.grid[line][column];
+                    let z = cell.zerowidth().unwrap_or(&[]);
+                    let preceding = match z {
+                        [] => Some(cell.c),
+                        ['\u{FE0F}'] => Some(cell.c),
+                        [.., prev, '\u{FE0F}'] => Some(*prev),
+                        [.., last] => Some(*last),
+                    };
+                    if preceding.is_some_and(rule.is_modifier_base) {
+                        let wide = cell.flags.contains(Flags::WIDE_CHAR);
+                        self.grid[line][column].push_zerowidth(c);
+                        self.apply_bidi_write(line, c);
+                        if !wide {
+                            self.widen_previous();
+                        }
+                        return;
+                    }
+                }
+            }
             if (rule.is_pictograph)(c) {
                 if let Some(column) = self.previous_cell_column() {
                     let line = self.grid.cursor.point.line;
@@ -2012,8 +2035,7 @@ impl<T: EventListener> Handler for Term<T> {
         // and acts on the last column, matching xterm (iTerm2 86296f248).
         self.grid.cursor.input_needs_wrap = false;
 
-        let cursor = &self.grid.cursor;
-        let bg = cursor.template.bg;
+        let blank = Cell::blank_from(&self.grid.cursor.template);
 
         // Termurion patch 38: inside the left and right margins the line ends at the right margin.
         let columns = if self.lr_active() && self.cursor_in_lr() { self.lr_margin.1 + 1 } else { self.columns() };
@@ -2038,7 +2060,7 @@ impl<T: EventListener> Handler for Term<T> {
         // Cells were just moved out toward the end of the line;
         // fill in between source and dest with blanks.
         for cell in &mut row[source.0..destination] {
-            *cell = bg.into();
+            *cell = blank.clone();
         }
     }
 
@@ -2441,12 +2463,12 @@ impl<T: EventListener> Handler for Term<T> {
         let end = start + count;
 
         // Cleared cells have current background color set.
-        let bg = self.grid.cursor.template.bg;
+        let blank = Cell::blank_from(&self.grid.cursor.template);
         let line = cursor.point.line;
         self.damage.damage_line(line.0 as usize, start.0, end.0);
         let row = &mut self.grid[line];
         for cell in &mut row[start..end] {
-            *cell = bg.into();
+            *cell = blank.clone();
         }
     }
 
@@ -2461,8 +2483,8 @@ impl<T: EventListener> Handler for Term<T> {
         // Termurion patch 45: DCH right after printing in the last column cancels pending wrap
         // and acts on the last column, matching xterm (iTerm2 86296f248).
         self.grid.cursor.input_needs_wrap = false;
+        let blank = Cell::blank_from(&self.grid.cursor.template);
         let cursor = &self.grid.cursor;
-        let bg = cursor.template.bg;
 
         // Ensure deleting within terminal bounds.
         // Termurion patch 38: never more than the cells from the cursor to the line's end, so the
@@ -2484,7 +2506,7 @@ impl<T: EventListener> Handler for Term<T> {
         // 1 cell.
         let end = columns - count;
         for cell in &mut row[end..columns] {
-            *cell = bg.into();
+            *cell = blank.clone();
         }
     }
 
@@ -2560,8 +2582,8 @@ impl<T: EventListener> Handler for Term<T> {
     fn clear_line(&mut self, mode: ansi::LineClearMode) {
         trace!("Clearing line: {mode:?}");
 
+        let blank = Cell::blank_from(&self.grid.cursor.template);
         let cursor = &self.grid.cursor;
-        let bg = cursor.template.bg;
         let point = cursor.point;
 
         let (left, right) = match mode {
@@ -2576,7 +2598,7 @@ impl<T: EventListener> Handler for Term<T> {
         let whole = left.0 == 0 && right.0 == self.columns();
         let row = &mut self.grid[point.line];
         for cell in &mut row[left..right] {
-            *cell = bg.into();
+            *cell = blank.clone();
         }
         // Termurion patch 36: a row erased whole is this screen's blank row.
         if whole {
@@ -2688,7 +2710,7 @@ impl<T: EventListener> Handler for Term<T> {
     #[inline]
     fn clear_screen(&mut self, mode: ansi::ClearMode) {
         trace!("Clearing screen: {mode:?}");
-        let bg = self.grid.cursor.template.bg;
+        let blank = Cell::blank_from(&self.grid.cursor.template);
 
         let screen_lines = self.screen_lines();
 
@@ -2705,7 +2727,7 @@ impl<T: EventListener> Handler for Term<T> {
                 // Clear up to the current column in the current line.
                 let end = cmp::min(cursor.column + 1, Column(self.columns()));
                 for cell in &mut self.grid[cursor.line][..end] {
-                    *cell = bg.into();
+                    *cell = blank.clone();
                 }
                 // Termurion patch 36: a row erased whole is this screen's blank row.
                 if end.0 == self.columns() {
@@ -2728,7 +2750,7 @@ impl<T: EventListener> Handler for Term<T> {
                     self.scroll_screen_into_history();
                 }
                 for cell in &mut self.grid[cursor.line][cursor.column..] {
-                    *cell = bg.into();
+                    *cell = blank.clone();
                 }
                 // Termurion patch 36: a row erased whole is this screen's blank row.
                 if cursor.column.0 == 0 {
@@ -2866,14 +2888,38 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Setting attribute: {attr:?}");
         let cursor = &mut self.grid.cursor;
         match attr {
-            Attr::Foreground(color) => cursor.template.fg = color,
-            Attr::Background(color) => cursor.template.bg = color,
-            Attr::UnderlineColor(color) => cursor.template.set_underline_color(color),
+            Attr::Foreground(color) => {
+                cursor.template.fg = color;
+                cursor.template.set_dark_fg(None);
+            },
+            Attr::Background(color) => {
+                cursor.template.bg = color;
+                cursor.template.set_dark_bg(None);
+            },
+            Attr::UnderlineColor(color) => {
+                cursor.template.set_underline_color(color);
+                cursor.template.set_dark_underline_color(None);
+            },
+            Attr::DualForeground { light, dark } => {
+                cursor.template.fg = light;
+                cursor.template.set_dark_fg(Some(dark));
+            },
+            Attr::DualBackground { light, dark } => {
+                cursor.template.bg = light;
+                cursor.template.set_dark_bg(Some(dark));
+            },
+            Attr::DualUnderlineColor { light, dark } => {
+                cursor.template.set_underline_color(Some(light));
+                cursor.template.set_dark_underline_color(Some(dark));
+            },
             Attr::Reset => {
                 cursor.template.fg = Color::Named(NamedColor::Foreground);
                 cursor.template.bg = Color::Named(NamedColor::Background);
                 cursor.template.flags = Flags::empty();
                 cursor.template.set_underline_color(None);
+                cursor.template.set_dark_fg(None);
+                cursor.template.set_dark_bg(None);
+                cursor.template.set_dark_underline_color(None);
             },
             Attr::Reverse => cursor.template.flags.insert(Flags::INVERSE),
             Attr::CancelReverse => cursor.template.flags.remove(Flags::INVERSE),
@@ -3497,7 +3543,7 @@ impl<T: EventListener> Handler for Term<T> {
         let Some((top, left, bottom, right)) = self.resolve_rect(r) else {
             return;
         };
-        let bg = self.grid.cursor.template.bg;
+        let blank = Cell::blank_from(&self.grid.cursor.template);
         let whole_cols = left == 0 && right + 1 == self.columns();
         for row_idx in top..=bottom {
             let line = Line(row_idx as i32);
@@ -3506,7 +3552,7 @@ impl<T: EventListener> Handler for Term<T> {
                 self.grid[line].alt = false;
             }
             for cell in &mut self.grid[line][Column(left)..Column(right + 1)] {
-                *cell = bg.into();
+                *cell = blank.clone();
             }
         }
         self.finish_rect_mutation(top, left, bottom, right);

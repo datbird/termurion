@@ -87,6 +87,7 @@ pub fn width_rule(look: &Look, rules: &crate::emu::Rules, version_override: u8) 
         vs16_primary: rules.vs16_primary,
         accepts_vs16: |c| crate::widths::accepts_vs16(c as u32),
         is_modifier: |c| crate::widths::is_skin_tone(c as u32),
+        is_modifier_base: |c| crate::widths::is_emoji_modifier_base(c as u32),
         is_pictograph: |c| crate::widths::is_extended_pictographic(c as u32),
     }
 }
@@ -2556,7 +2557,7 @@ impl Screen {
         let (cols, lines, offset) = (self.term.columns(), self.term.screen_lines(), grid.display_offset() as i32);
         let edge = |row: usize, col: usize| {
             let c = &grid[Point::new(Line(row as i32 - offset), Column(col))];
-            let bg = self.palette.cell(c.fg, c.bg, c.flags).1;
+            let bg = self.palette.cell_of(c).1;
             (bg != self.palette.bg).then_some(bg)
         };
         (0..lines).map(|row| (edge(row, 0), edge(row, cols.saturating_sub(1)))).collect()
@@ -6456,8 +6457,9 @@ mod tests {
         assert_eq!(x_at(false, "\u{A7}"), Some(1));
     }
 
-    /// Task 5 fix round 1: a skin tone modifier joins its base, and a ZWJ sequence is one cell
-    /// run as wide as its first emoji (iTerm2: grapheme clusters, `StringToScreenChars`).
+    /// Task 5 (iTerm2 ec087cf9b): a skin tone modifier after an Emoji_Modifier_Base joins its
+    /// cell as one two-column cell; after anything else it keeps its own cell; a ZWJ sequence
+    /// is one cell run as wide as its first emoji.
     #[test]
     fn skin_tones_keep_their_own_cells_and_zwj_joins() {
         let x_at = |text: &str, prefix: &str| {
@@ -6465,17 +6467,15 @@ mod tests {
             s.feed(format!("{prefix}{text}x").as_bytes());
             column_of(&s, 0, 'x')
         };
-        // iTerm2 (AggressiveBaseCharacterDetection, default on): a skin tone takes its own cells
-        // (CharsetTests.swift:453-515): victory hand 1 + 2, thumbs up 2 + 2, a tone alone 2.
-        assert_eq!(x_at("\u{270C}\u{1F3FD}", ""), Some(3));
-        assert_eq!(x_at("\u{1F44D}\u{1F3FD}", ""), Some(4));
-        assert_eq!(x_at("\u{1F44D}\u{1F3FB}", ""), Some(4));
-        assert_eq!(x_at("\u{270C}\u{1F3FD}", "\x1b[?1049h"), Some(3));
+        assert_eq!(x_at("\u{270C}\u{1F3FD}", ""), Some(2));
+        assert_eq!(x_at("\u{1F44D}\u{1F3FD}", ""), Some(2));
+        assert_eq!(x_at("\u{1F44D}\u{1F3FB}", ""), Some(2));
+        assert_eq!(x_at("\u{270C}\u{1F3FD}", "\x1b[?1049h"), Some(2));
         assert_eq!(x_at("a\u{1F3FD}", ""), Some(3));
         assert_eq!(x_at("\u{1F3FD}", ""), Some(2));
-        // ZWJ sequences: a family is two cells; a tone after a ZWJ joins the pictograph before it.
+        // ZWJ sequences: a family is two cells; skin tones on Emoji_Modifier_Base stay in one cell.
         assert_eq!(x_at("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}", ""), Some(2));
-        assert_eq!(x_at("\u{1F468}\u{1F3FD}\u{200D}\u{1F469}\u{1F3FD}", ""), Some(6), "man | tone ZWJ woman | tone");
+        assert_eq!(x_at("\u{1F468}\u{1F3FD}\u{200D}\u{1F469}\u{1F3FD}", ""), Some(2));
         assert_eq!(x_at("a\u{200D}\u{1F469}", ""), Some(3));
         assert_eq!(x_at("\u{2764}\u{FE0F}\u{200D}\u{1F525}", ""), Some(2), "heart on fire");
         // Extended_Pictographic is the exact table: a check mark and a cross are not pictographs.
@@ -7213,5 +7213,285 @@ mod tests {
         s.feed(b"\x1b[2;1;2;1$z");
         assert!(!s.term().grid()[Line(0)][Column(4)].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
         assert!(!s.term().grid()[Line(1)][Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER));
+    }
+
+    #[test]
+    fn a_skin_tone_after_a_modifier_base_joins_one_wide_cell() {
+        use alacritty_terminal::term::cell::Flags;
+        // Thumbs up + light skin tone: columns 0..2, one cell holding both code points.
+        let mut s = Screen::new(10, 3);
+        s.feed("\u{1F44D}\u{1F3FB}x".as_bytes());
+        let c0 = width_cell(&s, 0, 0);
+        assert_eq!(c0.c, '\u{1F44D}');
+        assert_eq!(c0.zerowidth(), Some(&['\u{1F3FB}'][..]));
+        assert!(c0.flags.contains(Flags::WIDE_CHAR));
+        assert!(width_cell(&s, 0, 1).flags.contains(Flags::WIDE_CHAR_SPACER));
+        assert_eq!(column_of(&s, 0, 'x'), Some(2));
+
+        // Narrow Emoji_Modifier_Base (U+261D) + skin tone becomes one 2-column cell even in alt screen.
+        for prefix in ["", "\x1b[?1049h"] {
+            let mut s = Screen::new(10, 3);
+            s.feed(format!("{prefix}\u{261D}\u{1F3FB}x").as_bytes());
+            let c0 = width_cell(&s, 0, 0);
+            assert_eq!(c0.c, '\u{261D}', "prefix={prefix:?}");
+            assert_eq!(c0.zerowidth(), Some(&['\u{1F3FB}'][..]));
+            assert!(c0.flags.contains(Flags::WIDE_CHAR));
+            assert!(width_cell(&s, 0, 1).flags.contains(Flags::WIDE_CHAR_SPACER));
+            assert_eq!(column_of(&s, 0, 'x'), Some(2));
+        }
+
+        // Optional VS16 between base and skin tone still joins one cell.
+        let mut s = Screen::new(10, 3);
+        s.feed("\u{261D}\u{FE0F}\u{1F3FB}x".as_bytes());
+        assert_eq!(width_cell(&s, 0, 0).c, '\u{261D}');
+        assert_eq!(width_cell(&s, 0, 0).zerowidth(), Some(&['\u{FE0F}', '\u{1F3FB}'][..]));
+        assert_eq!(column_of(&s, 0, 'x'), Some(2));
+
+        // ZWJ sequence with skin tones stays one two-column cell.
+        let mut s = Screen::new(10, 3);
+        s.feed("\u{1F468}\u{1F3FD}\u{200D}\u{1F469}\u{1F3FD}x".as_bytes());
+        assert_eq!(column_of(&s, 0, 'x'), Some(2));
+    }
+
+    #[test]
+    fn a_skin_tone_after_anything_else_keeps_its_own_cell() {
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(10, 3);
+        s.feed("a\u{1F3FB}x".as_bytes());
+        assert_eq!(width_cell(&s, 0, 0).c, 'a');
+        assert_eq!(width_cell(&s, 0, 0).zerowidth(), None);
+        assert_eq!(width_cell(&s, 0, 1).c, '\u{1F3FB}');
+        assert!(width_cell(&s, 0, 1).flags.contains(Flags::WIDE_CHAR));
+        assert!(width_cell(&s, 0, 2).flags.contains(Flags::WIDE_CHAR_SPACER));
+        assert_eq!(column_of(&s, 0, 'x'), Some(3));
+
+        // Second modifier follows a modifier, not a base, so it gets its own cell.
+        let mut s = Screen::new(10, 3);
+        s.feed("\u{1F44D}\u{1F3FB}\u{1F3FF}x".as_bytes());
+        assert_eq!(width_cell(&s, 0, 0).zerowidth(), Some(&['\u{1F3FB}'][..]));
+        assert_eq!(width_cell(&s, 0, 2).c, '\u{1F3FF}');
+        assert_eq!(column_of(&s, 0, 'x'), Some(4));
+    }
+
+    #[test]
+    fn a_skin_tone_in_a_later_write_merges() {
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(10, 3);
+        s.feed("\u{1F44D}".as_bytes());
+        s.feed("\u{1F3FB}".as_bytes());
+        s.feed(b"x");
+        let c0 = width_cell(&s, 0, 0);
+        assert_eq!(c0.c, '\u{1F44D}');
+        assert_eq!(c0.zerowidth(), Some(&['\u{1F3FB}'][..]));
+        assert!(c0.flags.contains(Flags::WIDE_CHAR));
+        assert!(width_cell(&s, 0, 1).flags.contains(Flags::WIDE_CHAR_SPACER));
+        assert_eq!(column_of(&s, 0, 'x'), Some(2));
+
+        // Narrow base across writes also widens to two columns.
+        let mut s = Screen::new(10, 3);
+        s.feed("\u{261D}".as_bytes());
+        s.feed("\u{1F3FB}".as_bytes());
+        s.feed(b"x");
+        assert_eq!(width_cell(&s, 0, 0).zerowidth(), Some(&['\u{1F3FB}'][..]));
+        assert_eq!(column_of(&s, 0, 'x'), Some(2));
+    }
+
+    #[test]
+    fn spacing_combining_runs_do_not_panic() {
+        let run: String = std::iter::repeat('\u{0903}').take(1000).collect();
+        let mut s = Screen::new(20, 4);
+        s.feed(format!("a{run}").as_bytes());
+
+        let mut s0 = Screen::new(20, 4);
+        s0.feed(run.as_bytes());
+    }
+
+    #[test]
+    fn writing_on_a_wide_right_half_lands_in_place() {
+        use alacritty_terminal::term::cell::Flags;
+        let mut s = Screen::new(6, 2);
+        s.feed("\u{1F603}\x1b[1Dx".as_bytes());
+        assert_eq!(width_cell(&s, 0, 0).c, ' ');
+        assert!(!width_cell(&s, 0, 0).flags.contains(Flags::WIDE_CHAR));
+        assert_eq!(width_cell(&s, 0, 1).c, 'x');
+        assert!(!width_cell(&s, 0, 1).flags.contains(Flags::WIDE_CHAR_SPACER));
+
+        // Issue 9852 sequence: wide char, move back onto DWC_RIGHT, write "|" and another wide char.
+        let mut s = Screen::new(4, 1);
+        s.feed("\u{1F603}\x1b[1D|\u{1F603}".as_bytes());
+        assert_eq!(width_cell(&s, 0, 0).c, ' ');
+        assert_eq!(width_cell(&s, 0, 1).c, '|');
+        assert_eq!(width_cell(&s, 0, 2).c, '\u{1F603}');
+        assert!(width_cell(&s, 0, 2).flags.contains(Flags::WIDE_CHAR));
+        assert!(width_cell(&s, 0, 3).flags.contains(Flags::WIDE_CHAR_SPACER));
+    }
+
+    #[test]
+    fn dual_mode_background_survives_erase_scroll_and_resize() {
+        use alacritty_terminal::vte::ansi::{Color, Rgb};
+        let set_dual = b"\x1b[48:12:200:0:0:0:200:0m";
+        let light = Rgb { r: 200, g: 0, b: 0 };
+        let dark = Rgb { r: 0, g: 200, b: 0 };
+        let light_pal = Palette { bg: Rgb { r: 255, g: 255, b: 255 }, ..Palette::default() };
+        let dark_pal = Palette { bg: Rgb { r: 0, g: 0, b: 0 }, ..Palette::default() };
+        let assert_dual = |s: &Screen, row: usize, cols: std::ops::Range<usize>, label: &str| {
+            let g = s.term().grid();
+            for col in cols {
+                let cell = &g[Line(row as i32)][Column(col)];
+                assert_eq!(cell.bg, Color::Spec(light), "{label} cell ({col}, {row}) bg");
+                assert_eq!(cell.dark_bg(), Some(Color::Spec(dark)), "{label} cell ({col}, {row}) dark_bg");
+                assert_eq!(light_pal.cell_of(cell).1, light, "{label} light resolved bg");
+                assert_eq!(dark_pal.cell_of(cell).1, dark, "{label} dark resolved bg");
+                assert!(cell.hyperlink().is_none(), "{label} cell ({col}, {row}) leaked url");
+                assert!(cell.underline_color().is_none(), "{label} cell ({col}, {row}) leaked underline");
+            }
+        };
+
+        // EL (end, whole, start) and with open OSC 8 hyperlink (must not copy URL onto erased cells).
+        let mut s = Screen::new(10, 4);
+        s.feed(set_dual);
+        s.feed(b"\x1b]8;;https://example.com\x1b\\ab\x1b[K");
+        assert_dual(&s, 0, 2..10, "EL right");
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"abcdef");
+        s.feed(set_dual);
+        s.feed(b"\x1b[2K");
+        assert_dual(&s, 0, 0..10, "EL all");
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"abcdef");
+        s.feed(set_dual);
+        s.feed(b"\x1b[1;4H\x1b[1K");
+        assert_dual(&s, 0, 0..4, "EL left");
+
+        // ED (below, above, all)
+        let mut s = Screen::new(10, 4);
+        s.feed(set_dual);
+        s.feed(b"\x1b[2J");
+        for r in 0..4 {
+            assert_dual(&s, r, 0..10, "ED 2");
+        }
+
+        // ECH, ICH, DCH
+        let mut s = Screen::new(10, 4);
+        s.feed(b"abcdef");
+        s.feed(set_dual);
+        s.feed(b"\x1b[1;2H\x1b[3X");
+        assert_dual(&s, 0, 1..4, "ECH");
+        s.feed(b"\x1b[1;2H\x1b[2@");
+        assert_dual(&s, 0, 1..3, "ICH");
+        s.feed(b"\x1b[1;2H\x1b[2P");
+        assert_dual(&s, 0, 8..10, "DCH");
+
+        // Scroll-in: newline at bottom, scroll region, RI, IL, DL
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[4;1H");
+        s.feed(set_dual);
+        s.feed(b"\n");
+        assert_dual(&s, 3, 0..10, "LF scroll");
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;3r\x1b[3;1H");
+        s.feed(set_dual);
+        s.feed(b"\n");
+        assert_dual(&s, 2, 0..10, "DECSTBM scroll");
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"abc\x1b[1;1H");
+        s.feed(set_dual);
+        s.feed(b"\x1bM");
+        assert_dual(&s, 0, 0..10, "RI");
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"abc\r\ndef\x1b[1;1H");
+        s.feed(set_dual);
+        s.feed(b"\x1b[L");
+        assert_dual(&s, 0, 0..10, "IL");
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"abc\r\ndef\x1b[1;1H");
+        s.feed(set_dual);
+        s.feed(b"\x1b[M");
+        assert_dual(&s, 3, 0..10, "DL");
+
+        // Resize: taller, wider, alt screen, restored line tail.
+        let mut s = Screen::new(10, 4);
+        s.feed(set_dual);
+        s.feed(b"\x1b[2J");
+        s.resize(10, 7);
+        for r in 0..7 {
+            assert_dual(&s, r, 0..10, "grow taller");
+        }
+        s.resize(15, 7);
+        for r in 0..7 {
+            assert_dual(&s, r, 0..15, "grow wider");
+        }
+
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[?1049h");
+        s.feed(set_dual);
+        s.feed(b"\x1b[2J");
+        s.resize(12, 7);
+        for r in 0..7 {
+            assert_dual(&s, r, 0..12, "alt screen resize");
+        }
+
+        // Reset clears dual background so subsequent EL carries none.
+        let mut s = Screen::new(10, 4);
+        s.feed(set_dual);
+        s.feed(b"ab\x1b[0m\x1b[K");
+        assert!(s.term().grid()[Line(0)][Column(2)].extra.is_none());
+
+        // Non-dual-mode SGR 41 creates no CellExtra on EL or resize.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[41mab\x1b[K");
+        s.resize(14, 6);
+        for r in 0..6 {
+            for col in 0..14 {
+                assert!(s.term().grid()[Line(r as i32)][Column(col)].extra.is_none());
+            }
+        }
+
+        // Shrinking after clear carries dual background.
+        let mut s = Screen::new(10, 4);
+        s.feed(set_dual);
+        s.feed(b"\x1b[2J");
+        s.resize(7, 3);
+        for r in 0..3 {
+            assert_dual(&s, r, 0..7, "shrink");
+        }
+
+        // Left/right margin scroll (DECLRMM + DECSLRM) carries dual background.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[?69h\x1b[3;8s\x1b[4;3H");
+        s.feed(set_dual);
+        s.feed(b"\x1b[1S");
+        assert_dual(&s, 3, 2..8, "scroll_lr");
+
+        // Indexed dual-mode background (48:13:226:54) survives erase, scroll, and resize.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[48:13:226:54mab\x1b[K");
+        s.resize(12, 5);
+        let c = &s.term().grid()[Line(0)][Column(2)];
+        assert_eq!(c.bg, Color::Indexed(226));
+        assert_eq!(c.dark_bg(), Some(Color::Indexed(54)));
+        assert_eq!(light_pal.cell_of(c).1, light_pal.indexed(226));
+        assert_eq!(dark_pal.cell_of(c).1, dark_pal.indexed(54));
+        assert!(crate::styled_copy::sgr_codes(c).contains(&"48:13:226:54".to_string()));
+        let decrqss = String::from_utf8(s.feed(b"\x1bP$qm\x1b\\")).unwrap();
+        assert!(decrqss.contains("48:13:226:54"), "decrqss={decrqss:?}");
+
+        // Dual-mode FG (38:12), underline (58:12), chained fallback, and semicolon rejection.
+        let mut s = Screen::new(10, 2);
+        s.feed(b"\x1b[38;2;7;7;7;38:12:11:22:33:44:55:66;58:12:1:2:3:4:5:6ma");
+        s.feed(b"\x1b[0m\x1b[38;12;1;2;3;4;5;6mb");
+        let a = &s.term().grid()[Line(0)][Column(0)];
+        assert_eq!(light_pal.cell_of(a).0, Rgb { r: 11, g: 22, b: 33 });
+        assert_eq!(dark_pal.cell_of(a).0, Rgb { r: 44, g: 55, b: 66 });
+        assert_eq!(light_pal.underline_of(a), Some(Rgb { r: 1, g: 2, b: 3 }));
+        assert_eq!(dark_pal.underline_of(a), Some(Rgb { r: 4, g: 5, b: 6 }));
+        let b = &s.term().grid()[Line(0)][Column(1)];
+        assert_eq!(b.dark_fg(), None, "semicolon 38;12 must be rejected");
     }
 }
