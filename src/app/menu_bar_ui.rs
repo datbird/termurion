@@ -22,6 +22,7 @@ pub(super) struct BarUi {
     ctx: egui::Context,
     #[cfg(not(target_os = "macos"))]
     renderer: Option<egui_wgpu::Renderer>,
+    #[cfg(not(target_os = "macos"))]
     dark: Option<bool>,
     /// A pop-up asked for, drawn by the next frame that gets to the surface.
     pending: Option<crate::platform::chrome::QueuedPopup>,
@@ -44,6 +45,7 @@ impl Default for BarUi {
             ctx,
             #[cfg(not(target_os = "macos"))]
             renderer: None,
+            #[cfg(not(target_os = "macos"))]
             dark: None,
             pending: None,
             cached_key: None,
@@ -58,6 +60,7 @@ impl Default for BarUi {
 }
 
 /// Frame parameters binding `BarUi` to `gpu_window::WindowOverlay` for one frame.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 pub(super) struct BarOverlay<'a> {
     pub ui: &'a mut BarUi,
     pub bar: Option<&'a muda::Menu>,
