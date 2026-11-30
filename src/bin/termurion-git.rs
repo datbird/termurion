@@ -37,14 +37,14 @@ fn main() {
 /// folder's `git.exe`) must be on a local drive with no link on the way to a share.
 fn run(program: &Path, cwd: &Path, args: &[OsString]) -> bool {
     use termurion::localfs::{self, LocalPath};
-    let Some(cwd) = Some(cwd).filter(|c| termurion::prompted::local_path_ok(&c.to_string_lossy())).and_then(LocalPath::judge) else {
+    let Some(cwd) = Some(cwd).filter(|c| gs::local_path_ok(&c.to_string_lossy())).and_then(LocalPath::judge) else {
         eprintln!("git does not run in a network folder.\r");
         return false;
     };
     let git = if program == Path::new("git") {
         gs::find_git(&std::env::var("PATH").unwrap_or_default(), &localfs::is_file)
     } else {
-        Some(program).filter(|p| termurion::prompted::local_path_ok(&p.to_string_lossy())).and_then(LocalPath::judge).filter(localfs::is_file).map(LocalPath::into_path_buf)
+        Some(program).filter(|p| gs::local_path_ok(&p.to_string_lossy())).and_then(LocalPath::judge).filter(localfs::is_file).map(LocalPath::into_path_buf)
     };
     let Some(git) = git else {
         eprintln!("git.exe was not found in a folder on this computer.\r");

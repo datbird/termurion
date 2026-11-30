@@ -855,7 +855,7 @@ impl App {
         }
         let Some(status) = command.status() else { return };
         // Never in a network folder, nor with a network git.
-        let dir = gp.menu_dir.clone().or_else(|| self.git_directory(pane)).filter(|d| crate::prompted::local_path_ok(d));
+        let dir = gp.menu_dir.clone().or_else(|| self.git_directory(pane)).filter(|d| gs::local_path_ok(d));
         let Some(dir) = dir else {
             self.banners.set("git", "git runs only in folders on this computer.");
             return self.redraw();

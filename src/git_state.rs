@@ -37,7 +37,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::localfs::{self, LocalPath};
-use crate::prompted::{local_path_ok, network_path};
+use crate::platform::gitrun::{GIT_BINARY, TRUSTED_DIRS};
+use crate::prompted::network_path;
+
+/// Whether `path` is a local absolute path suitable for git operations on this OS.
+pub fn local_path_ok(path: &str) -> bool {
+    crate::platform::gitrun::local_path_ok(path)
+}
 
 /// The repository operation in progress (libgit2's `git_repository_state`, folded as
 /// `GCL:660-689` folds it).
@@ -713,21 +719,25 @@ pub const NO_LAZY_FETCH_VERSION: (u32, u32) = (2, 44);
 pub const MENU_BRANCHES: usize = 7;
 
 /// The git the status bar runs, from `gitSearchPath`: empty is `git` from PATH (see
-/// `find_git`), else the first `;`-separated folder's `git.exe`; a folder that fails
-/// `local_path_ok`, or that the judge refuses (a link to a share, a mapped drive), is no git.
+/// `find_git`), else the first PATH-separated folder's git binary (`git.exe` on Windows,
+/// `git` on Unix); a folder that fails `local_path_ok`, or that the judge refuses (a link
+/// to a share, a mapped drive), is no git.
 pub fn git_program(search_path: &str) -> Option<PathBuf> {
     git_program_named(search_path).filter(|p| p == Path::new("git") || program_links_local(p))
 }
 
 /// `git_program` from the text alone, without looking at the disk: `git`, or the first
-/// folder's `git.exe` when that folder passes `local_path_ok`. Whoever runs it checks the
+/// folder's git binary when that folder passes `local_path_ok`. Whoever runs it checks the
 /// links (`program_links_local`).
 pub fn git_program_named(search_path: &str) -> Option<PathBuf> {
-    let first = unquote(search_path.split(';').next().unwrap_or(""));
+    let first = std::env::split_paths(search_path)
+        .next()
+        .and_then(|p| p.to_str().map(|s| unquote(s).to_string()))
+        .unwrap_or_default();
     if first.is_empty() {
         return Some(PathBuf::from("git"));
     }
-    local_path_ok(first).then(|| exe_in(first))
+    local_path_ok(&first).then(|| exe_in(&first))
 }
 
 /// The judge passes `program` (no link on the way to it leads to a network path, and no mapped or
@@ -736,12 +746,28 @@ pub fn program_links_local(program: &Path) -> bool {
     localfs::judged(program)
 }
 
-/// `git.exe` in the first `util_cli::path_dirs` folder that has it, with no link on the way
-/// to a network path. Network and relative folders, and folders reached through a link to a
-/// network path, are skipped without being looked in (a UNC entry probed on every poll would
-/// leak).
+/// The OS git binary (`git.exe` on Windows, `git` on Unix) in the first valid local `path_var`
+/// folder that has it, with no link on the way to a network path. On Unix, falls back to
+/// standard trusted directories when `path_var` has none. Network and relative folders, `.`,
+/// and folders reached through a link to a network path are skipped without being looked in.
 pub fn find_git(path_var: &str, is_file: &dyn Fn(&LocalPath) -> bool) -> Option<PathBuf> {
-    crate::util_cli::path_dirs(path_var).filter_map(|d| LocalPath::judge(d.join("git.exe"))).find(|p| is_file(p)).map(LocalPath::into_path_buf)
+    let from_path = std::env::split_paths(path_var)
+        .filter_map(|p| {
+            let s = p.to_str()?;
+            let s = crate::util_cli::local_form(unquote(s));
+            local_path_ok(s).then(|| Path::new(s).join(GIT_BINARY))
+        })
+        .filter_map(LocalPath::judge)
+        .find(|p| is_file(p))
+        .map(LocalPath::into_path_buf);
+    if from_path.is_some() {
+        return from_path;
+    }
+    TRUSTED_DIRS
+        .iter()
+        .filter_map(|d| LocalPath::judge(Path::new(d).join(GIT_BINARY)))
+        .find(|p| is_file(p))
+        .map(LocalPath::into_path_buf)
 }
 
 /// A PATH entry trimmed, its surrounding double quotes removed.
@@ -751,8 +777,7 @@ pub(crate) fn unquote(s: &str) -> &str {
 }
 
 fn exe_in(dir: &str) -> PathBuf {
-    let sep = if dir.ends_with(['\\', '/']) { "" } else { "\\" };
-    PathBuf::from(format!("{dir}{sep}git.exe"))
+    Path::new(dir).join(GIT_BINARY)
 }
 
 /// Whether git may run in `dir` at all (see `vet_repo`).
@@ -2057,9 +2082,6 @@ mod tests {
     }
 
     #[test]
-    // The file-backed checks need real local paths: `local_path_ok` accepts only drive
-    // paths, so on Linux every temp folder is refused (the suite runs on Windows).
-    #[cfg_attr(not(windows), ignore = "needs a drive-letter temp folder")]
     fn git_never_runs_off_local_paths() {
         let fake = Fake::new(|_| exit(PORC));
         for d in [r"\\server\share\repo", "//server/share/repo", r"\\?\C:\x", r"\\?\UNC\server\share"] {
@@ -2093,34 +2115,99 @@ mod tests {
         let near = Fake::new(move |s| if s == "status" { exit(PORC) } else { exit(local.as_bytes()) });
         assert_eq!(fetch_state(&near, Path::new(GIT), &d2, 4 * SEC).state.unwrap().repo_state, RepoState::Merge);
 
-        assert_eq!(git_program("\\\\server\\tools"), None);
-        assert_eq!(git_program("//server/tools;C:\\Git\\cmd"), None, "only the first entry is used");
-        assert_eq!(git_program(""), Some(PathBuf::from("git")));
-        assert_eq!(git_program("C:\\Git\\cmd;D:\\x"), Some(PathBuf::from("C:\\Git\\cmd\\git.exe")));
-        assert_eq!(git_program("\"C:\\Program Files\\Git\\cmd\\\""), Some(PathBuf::from("C:\\Program Files\\Git\\cmd\\git.exe")));
-        assert_eq!(git_program_named("\\\\server\\tools"), None, "the text check alone refuses a share");
-        assert_eq!(git_program_named("//server/tools"), None);
-        assert_eq!(git_program_named(""), Some(PathBuf::from("git")));
-        assert_eq!(git_program_named("C:\\Git\\cmd;D:\\x"), Some(PathBuf::from("C:\\Git\\cmd\\git.exe")));
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(git_program("\\\\server\\tools"), None);
+            assert_eq!(git_program("//server/tools;C:\\Git\\cmd"), None, "only the first entry is used");
+            assert_eq!(git_program(""), Some(PathBuf::from("git")));
+            assert_eq!(git_program("C:\\Git\\cmd;D:\\x"), Some(PathBuf::from("C:\\Git\\cmd\\git.exe")));
+            assert_eq!(git_program("\"C:\\Program Files\\Git\\cmd\\\""), Some(PathBuf::from("C:\\Program Files\\Git\\cmd\\git.exe")));
+            assert_eq!(git_program_named("\\\\server\\tools"), None, "the text check alone refuses a share");
+            assert_eq!(git_program_named("//server/tools"), None);
+            assert_eq!(git_program_named(""), Some(PathBuf::from("git")));
+            assert_eq!(git_program_named("C:\\Git\\cmd;D:\\x"), Some(PathBuf::from("C:\\Git\\cmd\\git.exe")));
 
-        // Finding git on PATH never looks in a network folder.
+            // Finding git on PATH never looks in a network folder.
+            let looked = Mutex::new(Vec::new());
+            let is_file = |p: &LocalPath| {
+                looked.lock().unwrap().push(p.path().to_path_buf());
+                p.path() == Path::new("D:\\Git\\cmd\\git.exe")
+            };
+            assert_eq!(find_git("\\\\server\\bin;relative;C:\\none;\"D:\\Git\\cmd\"", &is_file), Some(PathBuf::from("D:\\Git\\cmd\\git.exe")));
+            assert_eq!(*looked.lock().unwrap(), vec![PathBuf::from("C:\\none\\git.exe"), PathBuf::from("D:\\Git\\cmd\\git.exe")]);
+            assert_eq!(find_git("\\\\server\\bin", &is_file), None);
+        }
+        for p in [d, d2, merging] {
+            fs::remove_dir_all(p).unwrap();
+        }
+    }
+
+    #[test]
+    fn find_git_and_git_program_follow_os_paths() {
+        let td = TempDir::new("find-git-os");
+        let root = td.to_path_buf();
+        let bin = root.join("bin");
+        let missing = root.join("missing");
+        let evil_dir = root.join("evil");
+        fs::create_dir_all(&bin).unwrap();
+        fs::create_dir_all(&evil_dir).unwrap();
+
+        let bin_name = if crate::platform::IS_WINDOWS { "git.exe" } else { "git" };
+        let expected = bin.join(bin_name);
+        fs::write(&expected, b"").unwrap();
+
+        let evil_git = evil_dir.join(bin_name);
+        #[cfg(unix)]
+        let linked_evil = std::os::unix::fs::symlink("//server/share/git", &evil_git).is_ok();
+        #[cfg(not(unix))]
+        let linked_evil = false;
+        let _ = linked_evil;
+
+        let sep = if crate::platform::IS_WINDOWS { ";" } else { ":" };
+        let path_entries = [
+            "//server/bin",
+            r"\\server\bin",
+            r"/\server\bin",
+            ".",
+            "",
+            "relative/bin",
+            evil_dir.to_str().unwrap(),
+            missing.to_str().unwrap(),
+            bin.to_str().unwrap(),
+        ];
+        let joined = path_entries.join(sep);
+
         let looked = Mutex::new(Vec::new());
         let is_file = |p: &LocalPath| {
             looked.lock().unwrap().push(p.path().to_path_buf());
-            p.path() == Path::new("D:\\Git\\cmd\\git.exe")
+            p.path() == expected
         };
-        assert_eq!(find_git("\\\\server\\bin;relative;C:\\none;\"D:\\Git\\cmd\"", &is_file), Some(PathBuf::from("D:\\Git\\cmd\\git.exe")));
-        assert_eq!(*looked.lock().unwrap(), vec![PathBuf::from("C:\\none\\git.exe"), PathBuf::from("D:\\Git\\cmd\\git.exe")]);
-        assert_eq!(find_git("\\\\server\\bin", &is_file), None);
-        for p in [d, d2, merging] {
-            fs::remove_dir_all(p).unwrap();
+        assert_eq!(find_git(&joined, &is_file), Some(expected.clone()));
+        let probed = looked.lock().unwrap();
+        assert!(!probed.iter().any(|p| p.to_string_lossy().contains("server") || p.to_string_lossy().contains("relative") || p == Path::new(bin_name)), "never probes network or relative paths: {probed:?}");
+        if linked_evil {
+            assert!(!probed.contains(&evil_git), "symlink to network path is never probed: {probed:?}");
+        }
+        assert!(probed.contains(&missing.join(bin_name)), "{probed:?}");
+
+        assert_eq!(git_program_named(""), Some(PathBuf::from("git")));
+        assert_eq!(git_program_named("//server/tools"), None);
+        assert_eq!(git_program_named("relative"), None);
+        assert_eq!(git_program_named("."), None);
+        let two = format!("{}{sep}{}", bin.display(), missing.display());
+        assert_eq!(git_program_named(&two), Some(expected.clone()));
+
+        if !crate::platform::IS_WINDOWS {
+            // Minimal or empty PATH falls back to trusted Unix system directories when git is installed there.
+            let found = find_git("", &crate::localfs::is_file);
+            if ["/usr/bin/git", "/opt/homebrew/bin/git", "/usr/local/bin/git"].iter().any(|p| Path::new(p).is_file()) {
+                assert!(found.is_some(), "expected fallback to trusted Unix directory");
+            }
         }
     }
 
     /// Task 6 round 1, item 1 (class: a repository's own config is untrusted): a repo that sets any key
     /// that runs a program is refused for a launch, whatever the key.
     #[test]
-    #[cfg_attr(not(windows), ignore = "needs a drive-letter temp folder")]
     fn launch_refuses_a_repo_that_configures_programs() {
         let cases = [
             ("pager", "[core]\n\tpager = calc.exe\n"),
@@ -2203,7 +2290,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg_attr(not(windows), ignore = "needs a drive-letter temp folder")]
     fn a_folder_outside_any_repository_has_no_root() {
         let (_td, d) = temp("no-repo");
         let v = vet_repo(&d).expect("outside a repository is not unsafe");
@@ -2275,9 +2361,6 @@ mod tests {
     }
 
     #[test]
-    // The file-backed checks need real local paths: `local_path_ok` accepts only drive
-    // paths, so on Linux every temp folder is refused (the suite runs on Windows).
-    #[cfg_attr(not(windows), ignore = "needs a drive-letter temp folder")]
     fn repo_config_cannot_run_programs_or_reach_shares() {
         let fake = Fake::new(|_| exit(PORC));
         let (_td, d) = temp_repo("filters");
@@ -2316,7 +2399,7 @@ mod tests {
         assert!(refused("bad-name", "config", "[filter \"a=b\"]\n\tclean = x\n"), "a name -c cannot carry");
         assert!(refused("deep", "config", "[include]\n\tpath = config\n"), "an include loop");
         assert!(!refused("plain", "config", "[remote \"origin\"]\n\turl = https://example.com/r.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n"));
-        assert!(!refused("local-alt", "objects/info/alternates", "# comment\nC:/objects\n../../other/objects\n"));
+        assert!(!refused("local-alt", "objects/info/alternates", if crate::platform::IS_WINDOWS { "# comment\nC:/objects\n../../other/objects\n" } else { "# comment\n/objects\n../../other/objects\n" }));
 
         // A bare repository git would find above the directory is checked too.
         let (_td, bare) = temp("bare");
@@ -2330,9 +2413,6 @@ mod tests {
     }
 
     #[test]
-    // The file-backed checks need real local paths: `local_path_ok` accepts only drive
-    // paths, so on Linux every temp folder is refused (the suite runs on Windows).
-    #[cfg_attr(not(windows), ignore = "needs a drive-letter temp folder")]
     fn fetch_state_shares_one_deadline() {
         let (_td, d) = temp_repo("deadline");
         let mut fake = Fake::new(|s| if s == "status" { exit(PORC) } else { exit(b"") });
@@ -2734,9 +2814,6 @@ This often happens in very large repositories or when the working tree is on a s
     }
 
     #[test]
-    // The file-backed checks need real local paths: `local_path_ok` accepts only drive
-    // paths, so on Linux every temp folder is refused (the suite runs on Windows).
-    #[cfg_attr(not(windows), ignore = "needs a drive-letter temp folder")]
     fn hostile_repos_are_not_polled() {
         let refused = |name: &str, file: &str, text: &str| {
             let (_td, d) = temp_repo(name);
@@ -2763,7 +2840,8 @@ This often happens in very large repositories or when the working tree is on a s
         }
         assert!(refused("mixed-inc", "config", "[include]\n\tpath = /\\\\server/x\n"));
         assert!(refused("mixed-any", "config", "[remote \"x\"]\n\turl = \\\\/server/x\n"), "any value, not only path keys");
-        assert!(!refused("local-paths", "config", "[core]\n\texcludesFile = ~/.gitignore_global\n\tattributesFile = .gitattributes-local\n\thooksPath = C:/hooks\n"));
+        let hooks = if crate::platform::IS_WINDOWS { "C:/hooks" } else { "/hooks" };
+        assert!(!refused("local-paths", "config", &format!("[core]\n\texcludesFile = ~/.gitignore_global\n\tattributesFile = .gitattributes-local\n\thooksPath = {hooks}\n")));
 
         // A partial clone on git without GIT_NO_LAZY_FETCH is not polled; on 2.44 it is.
         let (_td, d) = temp_repo("partial");
@@ -3217,7 +3295,6 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc d.rs\0";
 
     /// A real repository: staged, unstaged and untracked changes, the base and the stats against real
     /// git (R13xy-8). Skipped with a note when git is not found.
-    #[cfg(windows)]
     #[test]
     fn base_and_stats_follow_iterm2() {
         use std::process::Command;
@@ -3240,7 +3317,7 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc d.rs\0";
         g(&["add", "a.txt"]);
         fs::write(dir.join("b.txt"), "changed\n").unwrap();
         fs::write(dir.join("u.txt"), "untracked\n").unwrap();
-        let run = crate::git_run_win::WinGitRun;
+        let run = crate::platform::gitrun::SystemGitRun;
         let timeout = Duration::from_secs(20);
         let got = fetch_state_with(&run, &git, &dir, timeout, None, true).state.expect("a state");
         assert_eq!(got.file_statuses, Some(vec![st("a.txt", Change::Modified, Change::None), st("b.txt", Change::None, Change::Modified)]), "no u.txt");
