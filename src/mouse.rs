@@ -139,6 +139,31 @@ pub fn first_click(first_mouse: bool, cmd: bool, always_accept: bool, ffm: bool,
     (FirstClick::Normal, first_mouse)
 }
 
+/// A single-click press in an unfocused pane that went unreported because it focused the pane
+/// (`PTYMouseHandler.m:335-340`, `1378-1396`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FocusClick {
+    pub pane: u64,
+    pub button: Button,
+    pub mods: Mods,
+    pub col: u32,
+    pub row: u32,
+}
+
+/// Press and release bytes for a saved focus click when the next click continues the same
+/// multi-click sequence on the same pane and is reportable.
+pub fn focus_click_reports(pending: Option<FocusClick>, pane: u64, clicks: u8, reportable: bool, modes: Modes) -> Vec<u8> {
+    let Some(c) = pending else { return Vec::new() };
+    if c.pane != pane || clicks <= 1 || !reportable {
+        return Vec::new();
+    }
+    let mut out = encode(modes, report_event(c.button, Action::Press, c.mods, c.col, c.row)).unwrap_or_default();
+    if let Some(rel) = encode(modes, report_event(c.button, Action::Release, c.mods, c.col, c.row)) {
+        out.extend_from_slice(&rel);
+    }
+    out
+}
+
 /// What the pointer entering a Termurion window does under focus follows mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Enter {
@@ -730,5 +755,31 @@ mod tests {
         assert_eq!(report_coord(Some(&order), 9, 2), (0, 2));
         assert_eq!(report_coord(Some(&order), 6, 2), (3, 2));
         assert_eq!(report_coord(None, 9, 2), (9, 2));
+    }
+
+    #[test]
+    fn mode_1003_reports_motion_at_once() {
+        let mut s = crate::screen::Screen::new(80, 24);
+        crate::app::parse_thread::test_feed(&mut s, b"\x1b[?1003h\x1b[?1006h");
+        let modes = s.mouse_modes();
+        assert_eq!(modes, Modes { tracking: Tracking::Any, sgr: true });
+        assert!(should_report(modes, Mods::default(), Kind::Hover, ALL));
+        let bytes = encode(modes, report_event(Button::None, Action::Motion, Mods::default(), 4, 2));
+        assert_eq!(bytes, Some(b"\x1b[<35;5;3M".to_vec()));
+        // Pointer shape also refreshes on output when mouse mode changes.
+        let mod_rs = include_str!("app/mod.rs");
+        let after = mod_rs.split("pub(super) fn after_output(").nth(1).and_then(|x| x.split("\n    }\n").next()).unwrap();
+        assert!(after.contains("refresh_pointer_shape()"), "after_output refreshes pointer shape on mode change");
+    }
+
+    #[test]
+    fn a_double_click_in_an_unfocused_reporting_pane_reports_both() {
+        let first = FocusClick { pane: 7, button: Button::Left, mods: Mods::default(), col: 4, row: 2 };
+        let got = focus_click_reports(Some(first), 7, 2, true, SGR_CLICK);
+        assert_eq!(got, b"\x1b[<0;5;3M\x1b[<0;5;3m");
+        // Single click, different pane, or unreportable second click emits nothing.
+        assert!(focus_click_reports(Some(first), 7, 1, true, SGR_CLICK).is_empty());
+        assert!(focus_click_reports(Some(first), 8, 2, true, SGR_CLICK).is_empty());
+        assert!(focus_click_reports(Some(first), 7, 2, false, SGR_CLICK).is_empty());
     }
 }

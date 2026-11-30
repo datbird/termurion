@@ -25,6 +25,9 @@ pub enum AltScroll {
     Arrows { vertical_only: bool },
     /// Send nothing and do not scroll (a custom string is set; iTerm2 sends its empty string).
     Swallow,
+    /// Vertical-only alternate scroll owns the wheel, so discard sideways deltas without scrolling
+    /// history (tab swiping still gets a chance).
+    Discard,
 }
 
 /// Whether alternate scroll is on and whether it is restricted to vertical movement
@@ -49,7 +52,7 @@ pub fn alternate(alt_screen: bool, writable: bool, reporting: bool, alt_held: bo
         return AltScroll::No;
     }
     if !vertical && vertical_only {
-        return AltScroll::No;
+        return if enabled { AltScroll::Discard } else { AltScroll::No };
     }
     if enabled {
         return AltScroll::Arrows { vertical_only };
@@ -315,7 +318,7 @@ mod tests {
         assert_eq!(alternate(true, true, false, false, true, on, false), AltScroll::Arrows { vertical_only: false });
         let vo = AltSwitches { term_1007: true, profile_vertical_only: true, ..S0 };
         assert_eq!(alternate(true, true, false, false, true, vo, false), AltScroll::Arrows { vertical_only: true });
-        assert_eq!(alternate(true, true, false, false, false, vo, false), AltScroll::No);
+        assert_eq!(alternate(true, true, false, false, false, vo, false), AltScroll::Discard);
         let adv = AltSwitches { advanced: true, profile_vertical_only: true, ..S0 };
         assert_eq!(alternate(true, true, false, false, false, adv, false), AltScroll::Arrows { vertical_only: false });
         let auto = AltSwitches { profile_auto: true, ..S0 };
@@ -525,5 +528,16 @@ mod tests {
         // A line-based notch (3 lines) is half a magnification; a touchpad's lines scale alike.
         assert_eq!(pinch_amount(3.0, 3.0), MAG_PER_NOTCH);
         assert_eq!(pinch_amount(-1.5, 3.0), -MAG_PER_NOTCH / 2.0);
+    }
+
+    #[test]
+    fn sideways_scroll_never_scrolls_history_with_vertical_only_alt_scroll() {
+        let vo = AltSwitches { term_1007: true, profile_vertical_only: true, ..S0 };
+        assert_eq!(alternate(true, true, false, false, false, vo, false), AltScroll::Discard);
+        let auto_vo = AltSwitches { profile_auto: true, profile_vertical_only: true, ..S0 };
+        assert_eq!(alternate(true, true, false, false, false, auto_vo, false), AltScroll::Discard);
+        // When alternate scroll is off, vertical_only alone still lets default handling run.
+        let off_vo = AltSwitches { profile_vertical_only: true, ..S0 };
+        assert_eq!(alternate(true, true, false, false, false, off_vo, false), AltScroll::No);
     }
 }

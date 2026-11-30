@@ -1421,6 +1421,10 @@ pub struct App {
     status_armed: bool,
     /// The IME's composition for the current window (per window: `WinSlot`).
     ime: crate::ime::State,
+    ime_handback: Option<KeyEvent>,
+    dead_key: crate::keyproto::DeadKeyState,
+    caps_lock: crate::keyproto::CapsLockState,
+    unreported_focus_click: Option<mouse::FocusClick>,
     /// When the current window may draw after pane output (per window: `WinSlot`).
     pacer: crate::cadence::Pacer,
     /// The FPS meter's moving average of frame periods (per window: `WinSlot`).
@@ -2996,6 +3000,10 @@ pub fn run() {
         alert_limits: crate::triggers::RateLimit::default(),
         status_armed: false,
         ime: Default::default(),
+        ime_handback: None,
+        dead_key: Default::default(),
+        caps_lock: Default::default(),
+        unreported_focus_click: None,
         pacer: Default::default(),
         fps: crate::perf_stats::MovingAverage::new(crate::perf_stats::FPS_ALPHA),
         frame_number: 0,
@@ -5993,6 +6001,7 @@ impl App {
         // The check marks follow output only when it moved something a menu shows.
         if Some(self.output_menu_key()) != self.menu_key {
             self.sync_checks();
+            self.refresh_pointer_shape();
         }
         self.paced_redraw(outputs, now);
     }
@@ -6319,13 +6328,7 @@ impl App {
     /// What a key sends to the terminal, with the focused profile's Keys options.
     fn key_bytes(&self, key: &Key, base: Option<&Key>, text: Option<&str>, keypad: bool) -> Option<Vec<u8>> {
         let t = self.tabs.get(self.active)?;
-        let pane = self.panes.get(&t.focused)?;
-        let mode = *pane.own().term().mode();
-        let opts = self.store.get(&pane.profile).map_or(KeyOptions { left_option: 2, right_option: 2, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false }, KeyOptions::from_profile);
-        // DECSET 1036 (Advanced SupportDecsetMetaSendsEscape): a program may switch a changeable side to Esc+.
-        let support = self.globals.bool("SupportDecsetMetaSendsEscape");
-        let meta = pane.own().meta_sends_escape();
-        let opts = KeyOptions { left_option: opts.effective(AltSide::Left, meta, support), right_option: opts.effective(AltSide::Right, meta, support), ..opts };
+        let (opts, mode) = self.key_options_of(t.focused)?;
         keys::press_bytes_with(key, base, text, self.mods, self.alt_side, mode.contains(TermMode::APP_CURSOR), mode.contains(TermMode::APP_KEYPAD), keypad, &opts)
     }
 
@@ -6350,6 +6353,20 @@ impl App {
         // Esc cancels the composition first.
         if self.ime_holds_key(ev) {
             return;
+        }
+        if ev.state == ElementState::Pressed {
+            if let winit::keyboard::Key::Dead(dc) = ev.logical_key {
+                let ch = dc.or_else(|| match ev.key_without_modifiers() {
+                    winit::keyboard::Key::Character(s) => s.chars().next(),
+                    _ => None,
+                });
+                if let Some(ch) = ch {
+                    self.dead_key.record_dead(ch, self.mods, self.sides, self.bucky_of(self.focused_id().unwrap_or(0)), crate::platform::keys::vk_of(ev.physical_key));
+                }
+                return;
+            } else if !labels_ui::is_modifier_key(&ev.logical_key) {
+                self.dead_key.begin_key();
+            }
         }
         // Esc ends a title bar drag (the drag session cancels, nothing moves).
         if ev.state == ElementState::Pressed && ev.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) && self.title_drag_lost(pane_move_ui::DragLost::Escape) {
@@ -6582,6 +6599,7 @@ impl App {
         // that activated the window must not leave it for the next terminal click), and the
         // last click's hold ends; the terminal part applies it after every UI hit test (B6).
         let first = self.first_mouse();
+        let pending_focus = self.unreported_focus_click.take();
         self.first_mouse_down = false;
         self.menu_peek.press();
         // Any press ends a navigator click waiting out the double-click time: a second click
@@ -6738,10 +6756,30 @@ impl App {
         let was_focused = self.focused_id() == Some(id);
         let (kind, counts) = mouse::first_click(first, self.pointer_mods().cmd, self.globals.bool("AlwaysAcceptFirstMouse"), self.globals.bool("FocusFollowsMouse"), self.focused_id() == Some(id));
         self.first_mouse_down = counts;
+        let mb = match b {
+            0 => Some(Button::Left),
+            1 => Some(Button::Right),
+            2 => Some(Button::Middle),
+            _ => None,
+        };
         match kind {
-            mouse::FirstClick::ActivateOnly => return,
+            mouse::FirstClick::ActivateOnly => {
+                let os = self.os_clicks(b);
+                let clicks = self.pointer_clicks.press(b, os);
+                if clicks == 1 && !was_focused && let Some(button) = mb {
+                    let (rcol, rrow) = self.report_cell(id, rect, x, y);
+                    self.unreported_focus_click = Some(mouse::FocusClick { pane: id, button, mods: self.mods, col: rcol, row: rrow });
+                }
+                return;
+            }
             mouse::FirstClick::FocusOnly => {
+                let os = self.os_clicks(b);
+                let clicks = self.pointer_clicks.press(b, os);
                 self.focus_stamped(id);
+                if clicks == 1 && !was_focused && let Some(button) = mb {
+                    let (rcol, rrow) = self.report_cell(id, rect, x, y);
+                    self.unreported_focus_click = Some(mouse::FocusClick { pane: id, button, mods: self.mods, col: rcol, row: rrow });
+                }
                 return self.redraw();
             }
             mouse::FirstClick::Normal => {}
@@ -6759,16 +6797,13 @@ impl App {
         let (rcol, rrow) = self.report_cell(id, rect, x, y);
         let mods = self.pointer_mods();
         let modes = self.modes(id);
-        let mb = match b {
-            0 => Some(Button::Left),
-            1 => Some(Button::Right),
-            2 => Some(Button::Middle),
-            _ => None,
-        };
         let reportable = mb.is_some() && self.report_gate(id, mouse::Kind::Click);
         let app_tracking = modes.tracking != Tracking::Off;
         let os = self.os_clicks(b);
         let clicks = self.pointer_clicks.press(b, os);
+        if !reportable && !was_focused && clicks == 1 && let Some(button) = mb {
+            self.unreported_focus_click = Some(mouse::FocusClick { pane: id, button, mods: self.mods, col: rcol, row: rrow });
+        }
         let map = self.globals.table("PointerActions");
         let down = pointer::on_down(b, clicks, mods, reportable, app_tracking, &map, &self.pointer_prefs());
         if down == Down::Bound {
@@ -6801,6 +6836,10 @@ impl App {
             }
         }
         if let (true, Some(mb)) = (reportable, mb) {
+            let prefix = mouse::focus_click_reports(pending_focus, id, clicks, true, modes);
+            if !prefix.is_empty() {
+                self.write_mouse_report(id, &prefix);
+            }
             let ev = mouse::report_event(mb, mouse::Action::Press, self.mods, rcol, rrow);
             if let Some(bytes) = mouse::encode(modes, ev) {
                 self.write_mouse_report(id, &bytes);

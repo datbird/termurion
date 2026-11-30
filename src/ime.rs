@@ -63,6 +63,53 @@ pub fn holds_keys(p: Option<&Preedit>) -> bool {
     p.is_some_and(|p| !p.text.is_empty())
 }
 
+/// Keys an IME can commit a composition and hand back (`iTermKeyboardHandler.m:169-179`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handback {
+    Backspace,
+    Return,
+    Tab,
+    Backtab,
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+impl Handback {
+    pub fn bytes(self, app_cursor: bool) -> Vec<u8> {
+        let (key, mods) = match self {
+            Handback::Backspace => (crate::keys::Key::Backspace, crate::mouse::Mods::default()),
+            Handback::Return => (crate::keys::Key::Enter, crate::mouse::Mods::default()),
+            Handback::Tab => (crate::keys::Key::Tab, crate::mouse::Mods::default()),
+            Handback::Backtab => (crate::keys::Key::Tab, crate::mouse::Mods { shift: true, ..Default::default() }),
+            Handback::Left => (crate::keys::Key::Left, crate::mouse::Mods::default()),
+            Handback::Right => (crate::keys::Key::Right, crate::mouse::Mods::default()),
+            Handback::Up => (crate::keys::Key::Up, crate::mouse::Mods::default()),
+            Handback::Down => (crate::keys::Key::Down, crate::mouse::Mods::default()),
+        };
+        crate::keys::encode(&key, mods, app_cursor).unwrap_or_default()
+    }
+}
+
+pub fn handback(key: &crate::keys::Key, mods: crate::mouse::Mods) -> Option<Handback> {
+    use crate::keys::Key;
+    if mods.ctrl || mods.alt || mods.cmd {
+        return None;
+    }
+    match key {
+        Key::Backspace if !mods.shift => Some(Handback::Backspace),
+        Key::Enter if !mods.shift => Some(Handback::Return),
+        Key::Tab if mods.shift => Some(Handback::Backtab),
+        Key::Tab => Some(Handback::Tab),
+        Key::Left if !mods.shift => Some(Handback::Left),
+        Key::Right if !mods.shift => Some(Handback::Right),
+        Key::Up if !mods.shift => Some(Handback::Up),
+        Key::Down if !mods.shift => Some(Handback::Down),
+        _ => None,
+    }
+}
+
 /// One window's IME state. Panes are shared by every window but the key window and its focused
 /// pane are not, so the composition is owned by (this window, a pane) and carries a generation
 /// that every cancel bumps: a Commit is delivered only to its owner, only while that pane is
@@ -82,6 +129,7 @@ pub struct State {
     dropping: bool,
     /// The candidate window's area `ime_area` last gave the system, to set it only on a change.
     pub area: Option<[i32; 4]>,
+    handback: Option<Handback>,
 }
 
 impl State {
@@ -104,17 +152,20 @@ impl State {
     pub fn store(&mut self, pane: u64, p: Preedit) {
         self.owner = Some((pane, self.generation));
         self.dropping = false;
+        self.handback = None;
         self.preedit = Some(p);
     }
 
     /// A new entry begins (`Ime::Enabled`).
     pub fn begin(&mut self) {
         self.dropping = false;
+        self.handback = None;
     }
 
     /// A key press reached the app: whatever the IME sends next is new input.
     pub fn input_started(&mut self) {
         self.dropping = false;
+        self.handback = None;
     }
 
     /// The system IME context was reset or its window replaced: it has no candidate area yet.
@@ -134,6 +185,7 @@ impl State {
         self.owner = None;
         self.generation += 1;
         self.dropping = true;
+        self.handback = None;
     }
 
     /// The IME commits text. Returns the pane that takes it as typed input, None to drop it.
@@ -147,6 +199,18 @@ impl State {
             Some((pane, g)) => Some(pane).filter(|p| g == self.generation && Some(*p) == focused && key_window),
             None => focused.filter(|_| key_window),
         }
+    }
+
+    pub fn hold_handback(&mut self, h: Option<Handback>) {
+        if self.composing() && self.handback.is_none() {
+            self.handback = h;
+        }
+    }
+
+    pub fn commit_with_handback(&mut self, focused: Option<u64>, key_window: bool) -> (Option<u64>, Option<Handback>) {
+        let h = self.handback.take();
+        let pane = self.commit(focused, key_window);
+        (pane, pane.and(h))
     }
 
     /// Called at each frame of this window: a composition belongs to its focused pane while the
@@ -479,5 +543,59 @@ mod tests {
         s.store(7, pre("ha", Some(2)));
         assert_eq!(s.commit(Some(7), true), Some(7));
         assert!(!s.composing(), "a commit ends it");
+    }
+
+    #[test]
+    fn arrow_or_tab_while_composing_commits_and_acts() {
+        use crate::keys::Key;
+        use crate::mouse::Mods;
+        let none = Mods::default();
+        let mut s = State::default();
+        s.store(7, pre("\u{314e}", Some(3)));
+        s.input_started();
+        s.hold_handback(handback(&Key::Left, none));
+        s.end();
+        let (pane, key) = s.commit_with_handback(Some(7), true);
+        assert_eq!(pane, Some(7));
+        assert_eq!(key, Some(Handback::Left));
+        assert_eq!(key.unwrap().bytes(false), b"\x1b[D");
+        // Tab and Shift+Tab act too.
+        s.store(7, pre("\u{314e}", Some(3)));
+        s.input_started();
+        s.hold_handback(handback(&Key::Tab, none));
+        assert_eq!(s.commit_with_handback(Some(7), true), (Some(7), Some(Handback::Tab)));
+        s.store(7, pre("\u{314e}", Some(3)));
+        s.input_started();
+        s.hold_handback(handback(&Key::Tab, Mods { shift: true, ..none }));
+        assert_eq!(s.commit_with_handback(Some(7), true), (Some(7), Some(Handback::Backtab)));
+        // Arrow consumed by IME (preedit updates instead of committing) does not act.
+        s.store(7, pre("\u{306b}", Some(3)));
+        s.input_started();
+        s.hold_handback(handback(&Key::Left, none));
+        s.store(7, pre("\u{306b}", Some(0)));
+        assert_eq!(s.commit_with_handback(Some(7), true), (Some(7), None));
+        // Unlisted keys (Option+Up, plain letter) are not handed back.
+        assert_eq!(handback(&Key::Up, Mods { alt: true, ..none }), None);
+        assert_eq!(handback(&Key::Text("a".into()), none), None);
+    }
+
+    #[test]
+    fn return_and_backspace_while_composing_act_once() {
+        use crate::keys::Key;
+        use crate::mouse::Mods;
+        let none = Mods::default();
+        for (k, want, bytes) in [(Key::Enter, Handback::Return, b"\r".as_slice()), (Key::Backspace, Handback::Backspace, b"\x7f".as_slice())] {
+            let mut s = State::default();
+            s.store(7, pre("\u{314e}", Some(3)));
+            s.input_started();
+            s.hold_handback(handback(&k, none));
+            s.hold_handback(handback(&k, none));
+            s.end();
+            let (pane, got) = s.commit_with_handback(Some(7), true);
+            assert_eq!(pane, Some(7));
+            assert_eq!(got, Some(want));
+            assert_eq!(got.unwrap().bytes(false), bytes);
+            assert_eq!(s.commit_with_handback(Some(7), true), (Some(7), None), "acts once");
+        }
     }
 }

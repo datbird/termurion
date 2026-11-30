@@ -27,6 +27,8 @@ pub struct KeyEvent<'a> {
     pub sides: Sides,
     /// The pane's Control and Win key mappings.
     pub bucky: Bucky,
+    /// Option Key Sends (0 Normal, 1 Meta, 2 Esc+), when known.
+    pub alt_sends: Option<i64>,
 }
 
 /// Which Alt, Control and Win keys are down, left and right apart.
@@ -243,6 +245,14 @@ pub fn csi_u(ev: &KeyEvent) -> Option<Vec<u8>> {
         return Some(format!("\x1b[1;{}Z", param(m)).into_bytes());
     }
     if let Some(code) = control_code(ev.key) {
+        if matches!(ev.key, Key::Backspace)
+            && m.alt
+            && !m.ctrl
+            && !m.shift
+            && let Some(alt_sends @ (1 | 2)) = ev.alt_sends
+        {
+            return Some(if alt_sends == 1 { vec![0x7f | 0x80] } else { vec![0x1b, 0x7f] });
+        }
         return Some(format!("\x1b[{};{}u", code, param(m)).into_bytes());
     }
     let c = text_char(ev)?;
@@ -250,6 +260,20 @@ pub fn csi_u(ev: &KeyEvent) -> Option<Vec<u8>> {
         return None;
     }
     let b = base_char(ev).unwrap_or(c);
+    if m.alt && !m.ctrl
+        && let Some(alt_sends @ (1 | 2)) = ev.alt_sends
+    {
+        let ch = if m.shift { c } else { b };
+        let mut bytes = ch.to_string().into_bytes();
+        if alt_sends == 1 {
+            if let Some(first) = bytes.first_mut() {
+                *first |= 0x80;
+            }
+        } else {
+            bytes.insert(0, 0x1b);
+        }
+        return Some(bytes);
+    }
     if m.ctrl && !m.alt && !m.shift {
         if b == ' ' {
             return Some(vec![0]);
@@ -391,6 +415,174 @@ pub enum Modifier {
     RightCtrl,
     RightAlt,
     RightSuper,
+    CapsLock,
+}
+
+/// Pending and active dead-key state across consecutive key presses (`iTermModernKeyMapper.swift`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeadKeyState {
+    pending: Option<DeadKey>,
+    preceding: Option<DeadKey>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DeadKey {
+    ch: char,
+    mods: Mods,
+    sides: Sides,
+    bucky: Bucky,
+    vk: u16,
+}
+
+impl DeadKeyState {
+    pub fn record_dead(&mut self, ch: char, mods: Mods, sides: Sides, bucky: Bucky, vk: u16) {
+        self.pending = Some(DeadKey { ch, mods, sides, bucky, vk });
+        self.preceding = None;
+    }
+
+    pub fn begin_key(&mut self) {
+        self.preceding = self.pending.take();
+    }
+
+    pub fn clear(&mut self) {
+        self.pending = None;
+        self.preceding = None;
+    }
+
+    fn encode_dead(dead: DeadKey, flags: u8) -> Option<Vec<u8>> {
+        let s = dead.ch.to_string();
+        let ev = KeyEvent {
+            key: &Key::Text(s.clone()),
+            base: Some(dead.ch),
+            text: Some(&s),
+            mods: dead.mods,
+            kind: Kind::Press,
+            altgr: false,
+            vk: dead.vk,
+            sides: dead.sides,
+            bucky: dead.bucky,
+            alt_sends: None,
+        };
+        kitty(&ev, flags)
+    }
+
+    /// Encodes a key press, reporting any uncomposed leftover dead key before the second key when
+    /// kitty `ALL_AS_ESCAPES` is active (`iTermModernKeyMapper.swift:595-655`).
+    pub fn encode_with_dead(&mut self, kb: Keyboard, ev: &KeyEvent) -> Option<Vec<u8>> {
+        let preceding = self.preceding.take();
+        if kb.kitty & ALL_AS_ESCAPES == 0 || ev.kind != Kind::Press {
+            return encode(kb, ev);
+        }
+        if let Some(dead) = preceding
+            && ev.base != Some(' ')
+            && let Some(text) = ev.text
+        {
+            let mut buf = [0u8; 4];
+            let dead_str = dead.ch.encode_utf8(&mut buf);
+            if text == dead_str && ev.base != Some(dead.ch) {
+                return Self::encode_dead(dead, kb.kitty);
+            }
+            if let Some(rest) = text.strip_prefix(dead.ch)
+                && !rest.is_empty()
+                && ev.base != Some(dead.ch)
+            {
+                let mut out = Self::encode_dead(dead, kb.kitty).unwrap_or_default();
+                let rest_key = Key::Text(rest.to_string());
+                let second = KeyEvent {
+                    key: if matches!(ev.key, Key::Text(_)) { &rest_key } else { ev.key },
+                    text: Some(rest),
+                    ..*ev
+                };
+                if let Some(b) = encode(kb, &second) {
+                    out.extend_from_slice(&b);
+                }
+                return Some(out);
+            }
+        }
+        encode(kb, ev)
+    }
+
+    /// Encodes an IME commit as a dead key report when it delivers the uncomposed leftover of a
+    /// preceding dead key under kitty `ALL_AS_ESCAPES`.
+    pub fn encode_commit_if_dead(&mut self, kb: Keyboard, text: &str) -> Option<Vec<u8>> {
+        if kb.kitty & ALL_AS_ESCAPES == 0 {
+            return None;
+        }
+        let dead = self.preceding?;
+        let mut buf = [0u8; 4];
+        if text == dead.ch.encode_utf8(&mut buf) {
+            self.preceding = None;
+            return Self::encode_dead(dead, kb.kitty);
+        }
+        None
+    }
+}
+
+/// macOS Caps Lock input-source switching state (`iTermModernKeyMapper.swift`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CapsLockState {
+    started_locked: Option<bool>,
+    pub locked: bool,
+}
+
+impl CapsLockState {
+    fn format_report(mods: Mods, sides: Sides, bucky: Bucky, locked: bool, release: bool) -> Vec<u8> {
+        let mut cooked = cook(mods, sides, bucky);
+        if locked {
+            cooked |= 64;
+        }
+        if release {
+            format!("\x1b[57358;{}:3u", cooked + 1).into_bytes()
+        } else if cooked == 0 {
+            b"\x1b[57358u".to_vec()
+        } else {
+            format!("\x1b[57358;{}u", cooked + 1).into_bytes()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn report(
+        &mut self,
+        physical: bool,
+        was_locked: bool,
+        is_locked: bool,
+        switches_input_source: bool,
+        mods: Mods,
+        sides: Sides,
+        bucky: Bucky,
+        flags: u8,
+    ) -> Option<Vec<u8>> {
+        self.locked = is_locked;
+        if flags & ALL_AS_ESCAPES == 0 {
+            return None;
+        }
+        if switches_input_source {
+            if was_locked == is_locked {
+                return None;
+            }
+            if physical {
+                self.started_locked = Some(was_locked);
+                return None;
+            }
+            let started = self.started_locked.unwrap_or(was_locked);
+            if is_locked == started {
+                return None;
+            }
+            self.started_locked = None;
+            let mut out = Self::format_report(mods, sides, bucky, is_locked, false);
+            if flags & EVENT_TYPES != 0 {
+                out.extend_from_slice(&Self::format_report(mods, sides, bucky, is_locked, true));
+            }
+            return Some(out);
+        }
+        if !is_locked {
+            if flags & EVENT_TYPES == 0 {
+                return None;
+            }
+            return Some(Self::format_report(mods, sides, bucky, false, true));
+        }
+        Some(Self::format_report(mods, sides, bucky, true, false))
+    }
 }
 
 /// A modifier key's own press or release under kitty flag 8. `mods` is the state before
@@ -409,6 +601,7 @@ pub fn kitty_modifier(key: Modifier, mods: Mods, sides: Sides, bucky: Bucky, kin
         RightCtrl => 57448,
         RightAlt => 57449,
         RightSuper => 57450,
+        CapsLock => 57358,
     };
     // The state after the event: the key's own side, then the modifier it stands for.
     let down = kind != Kind::Release;
@@ -420,6 +613,7 @@ pub fn kitty_modifier(key: Modifier, mods: Mods, sides: Sides, bucky: Bucky, kin
         RightCtrl => sd.rctrl = down,
         LeftSuper => sd.lwin = down,
         RightSuper => sd.rwin = down,
+        CapsLock => {}
     }
     if matches!(key, LeftCtrl | RightCtrl) {
         m.ctrl = sd.lctrl || sd.rctrl;
@@ -490,7 +684,7 @@ mod tests {
     }
 
     fn ev<'a>(key: &'a Key, base: Option<char>, text: Option<&'a str>, mods: Mods) -> KeyEvent<'a> {
-        KeyEvent { key, base, text, mods, kind: Kind::Press, altgr: false, vk: 0, sides: Sides::default(), bucky: Bucky::default() }
+        KeyEvent { key, base, text, mods, kind: Kind::Press, altgr: false, vk: 0, sides: Sides::default(), bucky: Bucky::default(), alt_sends: None }
     }
 
     fn s(v: Option<Vec<u8>>) -> Option<String> {
@@ -540,7 +734,7 @@ mod tests {
     }
 
     fn k(key: &Key, base: Option<char>, text: Option<&str>, mods: Mods, kind: Kind, flags: u8) -> Option<String> {
-        s(kitty(&KeyEvent { key, base, text, mods, kind, altgr: false, vk: 0, sides: Sides::default(), bucky: Bucky::default() }, flags))
+        s(kitty(&KeyEvent { key, base, text, mods, kind, altgr: false, vk: 0, sides: Sides::default(), bucky: Bucky::default(), alt_sends: None }, flags))
     }
 
     #[test]
@@ -591,7 +785,7 @@ mod tests {
     #[test]
     fn altgr_types_its_character() {
         let at = Key::Text("@".into());
-        let e = KeyEvent { key: &at, base: Some('q'), text: Some("@"), mods: m(false, true, true), kind: Kind::Press, altgr: true, vk: 0x51, sides: Sides::default(), bucky: Bucky::default() };
+        let e = KeyEvent { key: &at, base: Some('q'), text: Some("@"), mods: m(false, true, true), kind: Kind::Press, altgr: true, vk: 0x51, sides: Sides::default(), bucky: Bucky::default(), alt_sends: None };
         assert_eq!(s(modify_other_keys(&e, 2)).as_deref(), Some("@"));
         assert_eq!(s(csi_u(&e)).as_deref(), Some("@"));
         assert_eq!(s(kitty(&e, DISAMBIGUATE)).as_deref(), Some("@"));
@@ -601,7 +795,7 @@ mod tests {
     #[test]
     fn raw_reports_key_down_and_up() {
         let a = Key::Text("a".into());
-        let mut e = KeyEvent { key: &a, base: Some('a'), text: Some("a"), mods: m(true, false, false), kind: Kind::Press, altgr: false, vk: 0x41, sides: Sides::default(), bucky: Bucky::default() };
+        let mut e = KeyEvent { key: &a, base: Some('a'), text: Some("a"), mods: m(true, false, false), kind: Kind::Press, altgr: false, vk: 0x41, sides: Sides::default(), bucky: Bucky::default(), alt_sends: None };
         assert_eq!(String::from_utf8(raw(&e)).unwrap(), "\x1b]1337;d;2;61;65;61\x07");
         e.kind = Kind::Release;
         assert!(String::from_utf8(raw(&e)).unwrap().starts_with("\x1b]1337;u;2;"));
@@ -685,5 +879,71 @@ mod tests {
         assert_eq!(is_altgr(both, Some("@"), Some('q')), crate::platform::IS_WINDOWS, "AltGr+Q on a German layout (Ctrl+Alt on Windows only)");
         assert!(!is_altgr(m(false, true, false), Some("@"), Some('q')), "Alt alone");
         assert!(!is_altgr(both, None, Some('a')));
+    }
+
+    #[test]
+    fn csi_u_with_option_as_meta_sends_the_meta_byte() {
+        let a = Key::Text("a".into());
+        let kb = Keyboard { mode: KeyMode::CsiU, kitty: 0 };
+        let mut e = ev(&a, Some('a'), Some("\u{e5}"), m(false, true, false));
+        e.alt_sends = Some(1);
+        assert_eq!(encode(kb, &e), Some(vec![b'a' | 0x80]));
+        let mut esc = e;
+        esc.alt_sends = Some(2);
+        assert_eq!(encode(kb, &esc), Some(b"\x1ba".to_vec()));
+        // Kitty disambiguation is unaffected.
+        assert_eq!(s(encode(Keyboard { mode: KeyMode::Standard, kitty: DISAMBIGUATE }, &e)).as_deref(), Some("\x1b[97;3u"));
+    }
+
+    #[test]
+    fn a_dead_key_that_does_not_combine_reports_both() {
+        let kb = Keyboard { mode: KeyMode::Standard, kitty: DISAMBIGUATE | ALTERNATE_KEYS | ALL_AS_ESCAPES };
+        let mut state = DeadKeyState::default();
+        state.record_dead('\u{b4}', NONE, Sides::default(), Bucky::default(), 0);
+        state.begin_key();
+        let x = Key::Text("x".into());
+        let combined_text = Key::Text("\u{b4}x".into());
+        let second = ev(&x, Some('x'), Some("\u{b4}x"), NONE);
+        let got = state.encode_with_dead(kb, &second).unwrap();
+        assert_eq!(String::from_utf8(got).unwrap(), "\x1b[180u\x1b[120u");
+        // Only the first insertion after a dead key is the dead key.
+        let mut state2 = DeadKeyState::default();
+        state2.record_dead('^', NONE, Sides::default(), Bucky::default(), 0);
+        state2.begin_key();
+        let less = Key::Text("<".into());
+        let first = state2.encode_with_dead(kb, &KeyEvent { text: Some("^"), ..ev(&less, Some('<'), Some("^"), NONE) }).unwrap();
+        let rest = state2.encode_with_dead(kb, &ev(&less, Some('<'), Some("<"), NONE)).unwrap();
+        assert_eq!(String::from_utf8(first).unwrap(), "\x1b[94u");
+        assert_eq!(String::from_utf8(rest).unwrap(), "\x1b[60u");
+        // Dead key followed by space or composing character reports only the second key.
+        let mut state3 = DeadKeyState::default();
+        state3.record_dead('^', NONE, Sides::default(), Bucky::default(), 0);
+        state3.begin_key();
+        let space = Key::Text(" ".into());
+        let sp = state3.encode_with_dead(kb, &ev(&space, Some(' '), Some("^"), NONE)).unwrap();
+        assert_eq!(String::from_utf8(sp).unwrap(), "\x1b[32u");
+        let _ = combined_text;
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn caps_lock_input_switch_sends_no_malformed_report() {
+        let mut st = CapsLockState::default();
+        let flags = ALL_AS_ESCAPES | EVENT_TYPES;
+        // Tap that switches input source: physical on, synthetic off, physical off -> nothing, never CSI ; u.
+        assert_eq!(st.report(true, false, true, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        assert_eq!(st.report(false, true, false, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        assert_eq!(st.report(true, false, false, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        // Hold that locks: synthetic restore emits well-formed Caps Lock press and release.
+        assert_eq!(st.report(true, false, true, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        assert_eq!(st.report(false, true, false, true, NONE, Sides::default(), Bucky::default(), flags), None);
+        let lock = st.report(false, false, true, true, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        assert_eq!(String::from_utf8(lock).unwrap(), "\x1b[57358;65u\x1b[57358;65:3u");
+        // Setting off with synthetic keycode 255 still reports Caps Lock key number 57358, never bare CSI 1:3 u.
+        let mut off = CapsLockState::default();
+        let press = off.report(false, false, true, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        assert_eq!(String::from_utf8(press).unwrap(), "\x1b[57358;65u");
+        let rel = off.report(false, true, false, false, NONE, Sides::default(), Bucky::default(), flags).unwrap();
+        assert_eq!(String::from_utf8(rel).unwrap(), "\x1b[57358;1:3u");
     }
 }

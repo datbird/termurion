@@ -144,6 +144,10 @@ pub(super) struct WinSlot {
     pub(super) status_armed: bool,
     /// The IME's composition in this window (13k): per window, since panes are shared.
     pub(super) ime: crate::ime::State,
+    pub(super) ime_handback: Option<KeyEvent>,
+    pub(super) dead_key: crate::keyproto::DeadKeyState,
+    pub(super) caps_lock: crate::keyproto::CapsLockState,
+    pub(super) unreported_focus_click: Option<mouse::FocusClick>,
     /// When this window may draw after pane output (13l: `cadence::Pacer`).
     pub(super) pacer: crate::cadence::Pacer,
     /// The FPS meter's average and frame count for this window (13l).
@@ -252,6 +256,10 @@ impl WinSlot {
             text_blinking: false,
             status_armed: false,
             ime: Default::default(),
+            ime_handback: None,
+            dead_key: Default::default(),
+            caps_lock: Default::default(),
+            unreported_focus_click: None,
             pacer: Default::default(),
             fps: crate::perf_stats::MovingAverage::new(crate::perf_stats::FPS_ALPHA),
             frame_number: 0,
@@ -390,6 +398,10 @@ impl App {
         swap(&mut self.text_blinking, &mut s.text_blinking);
         swap(&mut self.status_armed, &mut s.status_armed);
         swap(&mut self.ime, &mut s.ime);
+        swap(&mut self.ime_handback, &mut s.ime_handback);
+        swap(&mut self.dead_key, &mut s.dead_key);
+        swap(&mut self.caps_lock, &mut s.caps_lock);
+        swap(&mut self.unreported_focus_click, &mut s.unreported_focus_click);
         swap(&mut self.pacer, &mut s.pacer);
         swap(&mut self.fps, &mut s.fps);
         swap(&mut self.frame_number, &mut s.frame_number);
@@ -1267,6 +1279,10 @@ impl WinSlot {
             text_blinking: false,
             status_armed: false,
             ime: Default::default(),
+            ime_handback: None,
+            dead_key: Default::default(),
+            caps_lock: Default::default(),
+            unreported_focus_click: None,
             pacer: Default::default(),
             fps: crate::perf_stats::MovingAverage::new(crate::perf_stats::FPS_ALPHA),
             frame_number: 0,

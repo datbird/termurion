@@ -59,6 +59,8 @@ pub struct Over {
     pub image: bool,
     /// The program would receive a click here (`mouseReportingAllowedForEvent` and tracking on).
     pub reporting: bool,
+    /// Alt (Option) is held, which bypasses mouse reporting.
+    pub alt: bool,
     /// One of Termurion's buttons or overlays.
     pub button: bool,
     /// A fold's summary line.
@@ -81,7 +83,7 @@ pub fn choose(o: Over) -> Shape {
         Shape::PointingHand
     } else if o.image {
         Shape::Arrow
-    } else if o.reporting {
+    } else if o.reporting && !o.alt {
         o.program.unwrap_or(Shape::IBeamWithCircle)
     } else if o.button || o.fold {
         Shape::Arrow
@@ -255,5 +257,19 @@ mod tests {
         let mid_row = 7usize;
         assert!(ring[(mid_row * w as usize) * 4 + 3] > 0 || ring[(mid_row * w as usize + 1) * 4 + 3] > 0);
         assert_eq!(plain[(mid_row * w as usize) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn alt_press_shows_the_ibeam_while_mouse_reporting() {
+        assert_eq!(choose(over(|o| o.reporting = true)), Shape::IBeamWithCircle);
+        assert_eq!(choose(over(|o| { o.reporting = true; o.alt = true; })), Shape::IBeam);
+        assert_eq!(choose(over(|o| { o.reporting = true; o.alt = false; })), Shape::IBeamWithCircle);
+        // ModifiersChanged updates hover and pointer shape even without Cmd or cursor motion.
+        let mod_rs = include_str!("app/mod.rs");
+        let mc = mod_rs.split("WindowEvent::ModifiersChanged(m) => {").nth(1).and_then(|s| s.split("\n            WindowEvent::").next()).unwrap();
+        assert!(mc.contains("self.update_hover()"), "ModifiersChanged updates pointer shape without moving");
+        let sem = include_str!("app/semantic_ui.rs");
+        let uh = sem.split("pub(super) fn update_hover(").nth(1).and_then(|s| s.split("\n    }").next()).unwrap();
+        assert!(uh.contains("self.refresh_pointer_shape()"), "update_hover refreshes pointer even without Cmd");
     }
 }

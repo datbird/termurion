@@ -64,6 +64,47 @@ pub fn punctuation(_vk: u16) -> Option<char> {
     None
 }
 
+/// Whether macOS is set to switch input sources with Caps Lock (`TISRomanSwitchState`).
+pub fn caps_lock_switches_input_source() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        use core_foundation::base::{CFType, TCFType};
+        use core_foundation::boolean::CFBoolean;
+        use core_foundation::number::CFNumber;
+        use core_foundation::string::CFString;
+        use core_foundation_sys::preferences::{CFPreferencesAppSynchronize, CFPreferencesCopyAppValue, kCFPreferencesAnyApplication};
+        unsafe {
+            CFPreferencesAppSynchronize(kCFPreferencesAnyApplication);
+            let key = CFString::new("TISRomanSwitchState");
+            let raw = CFPreferencesCopyAppValue(key.as_concrete_TypeRef(), kCFPreferencesAnyApplication);
+            if raw.is_null() {
+                return false;
+            }
+            let val = CFType::wrap_under_create_rule(raw);
+            if let Some(b) = val.downcast::<CFBoolean>() {
+                return b == CFBoolean::true_value();
+            }
+            if let Some(n) = val.downcast::<CFNumber>() {
+                return n.to_i64().unwrap_or(0) != 0;
+            }
+        }
+    }
+    false
+}
+
+/// Whether Caps Lock is currently locked. On macOS reads AppKit's live modifier flags so synthetic
+/// input-source switch events carry the real lock state.
+pub fn caps_lock_is_locked(pressed: bool) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = pressed;
+        use objc2_app_kit::{NSEvent, NSEventModifierFlags};
+        return NSEvent::modifierFlags_class().contains(NSEventModifierFlags::CapsLock);
+    }
+    #[cfg(not(target_os = "macos"))]
+    pressed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -41,6 +41,16 @@ pub fn punctuation(vk: u16) -> Option<char> {
     Some(char::from_u32(c)?.to_ascii_lowercase())
 }
 
+/// Only macOS has the Caps Lock input-source switch setting.
+pub fn caps_lock_switches_input_source() -> bool {
+    false
+}
+
+/// Whether Caps Lock is currently locked.
+pub fn caps_lock_is_locked(pressed: bool) -> bool {
+    pressed
+}
+
 struct Hook {
     remapper: Mutex<Remapper>,
     tags: Arc<RwLock<Tags>>,

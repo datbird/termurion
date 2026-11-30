@@ -91,10 +91,19 @@ impl Keystroke {
                 return Some(k);
             }
             let portable = self.portable();
-            if let Some(k) = map.keys().find(|k| parse(k).is_some_and(|c| c.portable() == portable)) {
-                return Some(k);
+            let legacy = self.legacy();
+            let mut character_match: Option<&'a str> = None;
+            for k in map.keys() {
+                let Some(c) = parse(k) else { continue };
+                if c.keycode.is_some() {
+                    if c.portable() == portable {
+                        return Some(k.as_str());
+                    }
+                } else if !c.char_is_modified && character_match.is_none() && c.legacy() == legacy {
+                    character_match = Some(k.as_str());
+                }
             }
-            return has(&self.legacy());
+            return character_match.or_else(|| has(&legacy));
         }
         if let Some(k) = has(&self.serialized()).or_else(|| has(&self.legacy())).or_else(|| has(&self.modified_key())) {
             return Some(k);
@@ -106,6 +115,16 @@ impl Keystroke {
     /// Same character and flags (iTerm2's isEqual:), keycode aside.
     pub fn same_key(&self, other: &Keystroke) -> bool {
         self.ch == other.ch && self.flags == other.flags
+    }
+
+    /// True when `map` has a binding whose physical key matches this keystroke (used when offering
+    /// to turn on physical-key matching).
+    pub fn has_physical_match(&self, map: &toml::Table) -> bool {
+        if self.keycode.is_none() || self.char_is_modified {
+            return false;
+        }
+        let portable = self.portable();
+        map.keys().any(|k| parse(k).is_some_and(|c| c.keycode.is_some() && c.portable() == portable))
     }
 
     /// "Ctrl+Shift+Alt+Left": how the key reads on Windows.
@@ -166,7 +185,18 @@ fn hex(s: &str) -> Option<u64> {
     u64::from_str_radix(s.trim().trim_start_matches("0x").trim_start_matches("0X"), 16).ok()
 }
 
-/// Reads any stored key form: "0xf700-0x260000", "0x61-0x100000-0x0", ":0x21:0x40000".
+/// Older three-part bindings wrote keycode 0 for "unknown" as well as kVK_ANSI_A. Trust
+/// keycode 0 in a three-part key only when the character can come from the A key (a/A, never
+/// control characters, function keys, or numeric keypad keys). Four-part keys always trust it.
+fn plausible_for_keycode_zero(ch: u32, flags: u64) -> bool {
+    if flags & NUMPAD != 0 || (0xF700..=0xF8FF).contains(&ch) || ch < 0x20 || ch == 0x7f {
+        return false;
+    }
+    matches!(ch, 0x61 | 0x41)
+}
+
+/// Reads any stored key form: "0xf700-0x260000", "0x61-0x100000-0x0", "0x3b-0x40000-0x0-0x1",
+/// ":0x21:0x40000".
 pub fn parse(s: &str) -> Option<Keystroke> {
     if let Some(rest) = s.strip_prefix(':') {
         let (ch, flags) = rest.split_once(':')?;
@@ -178,7 +208,14 @@ pub fn parse(s: &str) -> Option<Keystroke> {
     let parts: Vec<&str> = s.split('-').collect();
     let (ch, flags, keycode) = match parts[..] {
         [c, f] => (hex(c)?, hex(f)?, None),
-        [c, f, k] => (hex(c)?, hex(f)?, Some(hex(k)? as u16)),
+        [c, f, k] => {
+            let ch = hex(c)?;
+            let flags = hex(f)?;
+            let code = hex(k)? as u16;
+            let trusted = code != 0 || plausible_for_keycode_zero(ch as u32, flags);
+            (ch, flags, trusted.then_some(code))
+        }
+        [c, f, k, _v] => (hex(c)?, hex(f)?, Some(hex(k)? as u16)),
         _ => return None,
     };
     Some(Keystroke::new(ch as u32, flags, keycode, ch as u32))
@@ -428,5 +465,29 @@ mod tests {
     fn mods_become_flags() {
         let m = crate::mouse::Mods { shift: true, alt: true, ctrl: false, cmd: true };
         assert_eq!(from_mods(m), SHIFT | OPTION | COMMAND);
+    }
+
+    #[test]
+    fn old_bindings_do_not_hijack_a_in_physical_mode() {
+        // Saved binding with empty character (0x0) and keycode 0, or Forward Delete (0xf728) and keycode 0.
+        let mut map = toml::Table::new();
+        map.insert("0x0-0x0-0x0".into(), toml::Value::Table(toml::Table::new()));
+        map.insert("0xf728-0x0-0x0".into(), toml::Value::Table(toml::Table::new()));
+        let press_a = Keystroke::new(0x61, 0, Some(0), 0x61);
+        assert_eq!(press_a.find(&map, true), None, "old keycode-0 binding must not hijack A");
+        assert!(parse("0x0-0x0-0x0").unwrap().keycode.is_none());
+        assert!(parse("0xf728-0x0-0x0").unwrap().keycode.is_none());
+        // No offer to turn physical mode on for ^A when map only has old Ctrl-Home with keycode 0.
+        let mut home_map = toml::Table::new();
+        home_map.insert("0xf729-0x40000-0x0".into(), toml::Value::Table(toml::Table::new()));
+        let ctrl_a = Keystroke::new(0x61, CONTROL, Some(0), 0x61);
+        assert!(!ctrl_a.has_physical_match(&home_map));
+        // Real keycode-0 bindings (a/A, or four-part format) still match physically.
+        assert_eq!(parse("0x61-0x40000-0x0").unwrap().keycode, Some(0));
+        assert_eq!(parse("0x3b-0x40000-0x0-0x1").unwrap().keycode, Some(0));
+        let mut alt_del = toml::Table::new();
+        alt_del.insert("0xf728-0x80000-0x0".into(), toml::Value::Table(toml::Table::new()));
+        let press_alt_del = Keystroke::new(DELETE, OPTION, Some(0x75), DELETE);
+        assert_eq!(press_alt_del.find(&alt_del, true), Some("0xf728-0x80000-0x0"));
     }
 }

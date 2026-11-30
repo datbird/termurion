@@ -144,7 +144,24 @@ impl App {
         self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| p.own().keyboard()).unwrap_or_default()
     }
 
-    fn proto_event<'a>(&self, ev: &'a KeyEvent, key: &'a Key, base: Option<&'a Key>, kind: Kind, bucky: keyproto::Bucky) -> keyproto::KeyEvent<'a> {
+    pub(super) fn key_options_of(&self, pane: PaneId) -> Option<(KeyOptions, TermMode)> {
+        let p = self.panes.get(&pane)?;
+        let mode = *p.own().term().mode();
+        let opts = self.store.get(&p.profile).map_or(KeyOptions { left_option: 2, right_option: 2, option_is_alt: true, app_keypad_allowed: false, left_changeable: true, right_changeable: false, right_unset: false }, KeyOptions::from_profile);
+        let support = self.globals.bool("SupportDecsetMetaSendsEscape");
+        let meta = p.own().meta_sends_escape();
+        Some((KeyOptions { left_option: opts.effective(AltSide::Left, meta, support), right_option: opts.effective(AltSide::Right, meta, support), ..opts }, mode))
+    }
+
+    fn alt_sends_of(&self, pane: PaneId) -> Option<i64> {
+        let (opts, _) = self.key_options_of(pane)?;
+        Some(match self.alt_side {
+            AltSide::Left => opts.left_option,
+            AltSide::Right => opts.right_option,
+        })
+    }
+
+    fn proto_event<'a>(&self, ev: &'a KeyEvent, key: &'a Key, base: Option<&'a Key>, kind: Kind, bucky: keyproto::Bucky, alt_sends: Option<i64>) -> keyproto::KeyEvent<'a> {
         let text = ev.text.as_deref().filter(|t| !t.chars().any(char::is_control));
         let mods = Mods { cmd: false, ..self.mods };
         let base = match base {
@@ -153,22 +170,38 @@ impl App {
         };
         // Windows reports AltGr as Ctrl+Alt.
         let altgr = keyproto::is_altgr(mods, text, base);
-        keyproto::KeyEvent { key, base, text, mods, kind, altgr, vk: crate::platform::keys::vk_of(ev.physical_key), sides: self.sides, bucky }
+        keyproto::KeyEvent { key, base, text, mods, kind, altgr, vk: crate::platform::keys::vk_of(ev.physical_key), sides: self.sides, bucky, alt_sends }
     }
 
     /// A press's bytes under the pane's protocol. None: the standard bytes.
-    pub(super) fn protocol_bytes(&self, ev: &KeyEvent, key: &Key, base: Option<&Key>) -> Option<Vec<u8>> {
+    pub(super) fn protocol_bytes(&mut self, ev: &KeyEvent, key: &Key, base: Option<&Key>) -> Option<Vec<u8>> {
         let kb = self.keyboard();
         if kb == keyproto::Keyboard::default() {
             return None;
         }
+        let pane = self.focused_id()?;
         let kind = if ev.repeat { Kind::Repeat } else { Kind::Press };
-        keyproto::encode(kb, &self.proto_event(ev, key, base, kind, self.focused_bucky()))
+        let bucky = self.bucky_of(pane);
+        let alt_sends = self.alt_sends_of(pane);
+        let pev = self.proto_event(ev, key, base, kind, bucky, alt_sends);
+        self.dead_key.encode_with_dead(kb, &pev)
     }
 
     /// Key releases and modifier keys, when the protocol reports them. True when handled.
     pub(super) fn protocol_key_event(&mut self, ev: &KeyEvent) -> bool {
         let pressed = ev.state == ElementState::Pressed;
+        let synthetic_caps = matches!(ev.physical_key, winit::keyboard::PhysicalKey::Unidentified(winit::keyboard::NativeKeyCode::MacOS(255)));
+        if matches!(ev.logical_key, WKey::Named(NamedKey::CapsLock)) || synthetic_caps {
+            let kb = self.keyboard();
+            let physical = !synthetic_caps;
+            let was_locked = self.caps_lock.locked;
+            let is_locked = crate::platform::keys::caps_lock_is_locked(pressed);
+            let switches = crate::platform::keys::caps_lock_switches_input_source();
+            if let (Some(b), Some(id)) = (self.caps_lock.report(physical, was_locked, is_locked, switches, self.mods, self.sides, self.focused_bucky(), kb.kitty), self.focused_id()) {
+                self.user_write(id, &b, crate::broadcast::Write::Key);
+            }
+            return true;
+        }
         if let Some(which) = modifier_of(ev) {
             let kb = self.keyboard();
             let kind = if !pressed { Kind::Release } else if ev.repeat { Kind::Repeat } else { Kind::Press };
@@ -196,7 +229,7 @@ impl App {
         }
         let base = keystroke::key_of(&ev.key_without_modifiers(), None);
         let Some(key) = keystroke::key_of(&ev.logical_key, ev.text.as_deref()).or_else(|| base.clone()) else { return true };
-        let bytes = keyproto::encode(kb, &self.proto_event(ev, &key, base.as_ref(), Kind::Release, self.bucky_of(pane)));
+        let bytes = keyproto::encode(kb, &self.proto_event(ev, &key, base.as_ref(), Kind::Release, self.bucky_of(pane), self.alt_sends_of(pane)));
         if let Some(b) = bytes.filter(|b| !b.is_empty() && self.panes.contains_key(&pane)) {
             self.user_write(pane, &b, crate::broadcast::Write::KeyRelease);
         }
@@ -227,6 +260,7 @@ fn after(mut m: Mods, which: Modifier, down: bool) -> Mods {
         Modifier::LeftCtrl | Modifier::RightCtrl => m.ctrl = down,
         Modifier::LeftAlt | Modifier::RightAlt => m.alt = down,
         Modifier::LeftSuper | Modifier::RightSuper => m.cmd = down,
+        Modifier::CapsLock => {}
     }
     m
 }

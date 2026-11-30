@@ -19,8 +19,12 @@ impl App {
         match ime::step(&ime) {
             // Windows sends Enabled only when a new entry begins: a cancel stops waiting for
             // the stray commit of the composition it cancelled.
-            Step::Begin => self.ime.begin(),
+            Step::Begin => {
+                self.ime.begin();
+                self.ime_handback = None;
+            }
             Step::Clear => {
+                self.ime_handback = None;
                 if self.ime.preedit.is_some() {
                     self.ime.cancel();
                     self.redraw();
@@ -31,14 +35,22 @@ impl App {
                 self.redraw();
             }
             Step::Store(p) => {
+                self.ime_handback = None;
                 self.ime.store(id, p);
                 self.redraw();
             }
             Step::Commit(text) => {
                 // Only to the pane that owns the composition, while it is still this window's
                 // focused pane; after a cancel or a pane switch the text is dropped.
-                if self.ime.commit(Some(id), self.focused) == Some(id) {
+                let (pane, handback) = self.ime.commit_with_handback(Some(id), self.focused);
+                let handback_ev = self.ime_handback.take();
+                if pane == Some(id) {
                     self.ime_type(id, &text, event_loop);
+                    if handback.is_some()
+                        && let Some(ev) = handback_ev
+                    {
+                        self.key(&ev, event_loop);
+                    }
                 }
                 self.redraw();
             }
@@ -117,9 +129,11 @@ impl App {
                     return;
                 }
                 self.end_read_only_view();
+                let kb = self.keyboard();
+                let dead_bytes = self.dead_key.encode_commit_if_dead(kb, text);
                 let Some(pane) = self.panes.get_mut(&id) else { return };
                 pane.scroll(Scroll::Bottom);
-                self.user_write(id, text.as_bytes(), crate::broadcast::Write::Key);
+                self.user_write(id, dead_bytes.as_deref().unwrap_or(text.as_bytes()), crate::broadcast::Write::Key);
             }
         }
     }
@@ -128,6 +142,7 @@ impl App {
     /// IME's own: turning the IME off and on again makes Windows cancel it. Whatever it commits
     /// afterwards is dropped.
     pub(super) fn ime_cancel(&mut self) {
+        self.ime_handback = None;
         if self.ime.preedit.is_none() {
             return;
         }
@@ -154,6 +169,12 @@ impl App {
         }
         if ev.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
             self.ime_cancel();
+            return true;
+        }
+        let h = keystroke::key_of(&ev.logical_key, ev.text.as_deref()).and_then(|k| ime::handback(&k, self.mods));
+        self.ime.hold_handback(h);
+        if self.ime_handback.is_none() {
+            self.ime_handback = h.map(|_| ev.clone());
         }
         true
     }
@@ -163,6 +184,7 @@ impl App {
     /// read, so another window's frames never touch it.
     pub(super) fn ime_sync(&mut self) {
         if self.ime.sync(self.focused_id(), self.focused) {
+            self.ime_handback = None;
             self.ime_reset_system();
         }
     }
