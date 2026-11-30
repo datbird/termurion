@@ -153,20 +153,83 @@ pub fn entry_is_hidden(_m: &std::fs::Metadata) -> bool {
     false
 }
 
-/// Only Windows has verbs: "open" is the default app, anything else is not offered.
+/// Supports "open" (via the open judge) and "edit" (non-executing text edit); any other verb
+/// is rejected.
 pub fn shell_verb(verb: &str, p: &LocalPath, cwd: Option<&LocalPath>, background: bool) -> Result<(), String> {
     // The folder only matters to ShellExecute.
     let _ = cwd;
-    if verb != "open" {
-        return Err(crate::platform::Unsupported { feature: "Editing a file with its app", plural: false }.into());
+    match verb {
+        "open" => {
+            // open and xdg-open run programs: the open judge shows those, and hands the opener the
+            // canonical path it judged (a link swapped after the judge no longer matters).
+            match super::open_judge::judged_open(p.path()) {
+                super::open_judge::Judged::Open(real) => crate::platform::shell_open::open_file(&real, background),
+                super::open_judge::Judged::Missing(gone) => Err(format!("{} does not exist.", gone.display())),
+                super::open_judge::Judged::Reveal(shown) => crate::platform::shell_open::reveal(&shown.to_string_lossy()),
+            }
+        }
+        "edit" => {
+            let real = prepare_edit(p)?;
+            super::shell_open::edit_file(&real, background)
+        }
+        _ => Err(format!("Unsupported file verb: {verb}")),
     }
-    // open and xdg-open run programs: the open judge shows those, and hands the opener the
-    // canonical path it judged (a link swapped after the judge no longer matters).
-    match super::open_judge::judged_open(p.path()) {
-        super::open_judge::Judged::Open(real) => crate::platform::shell_open::open_file(&real, background),
-        super::open_judge::Judged::Missing(gone) => Err(format!("{} does not exist.", gone.display())),
-        super::open_judge::Judged::Reveal(shown) => crate::platform::shell_open::reveal(&shown.to_string_lossy()),
+}
+
+#[cfg(not(target_os = "macos"))]
+const EDIT_BLOCKED_BIN_TYPES: &[&str] = &[
+    "exe", "dll", "so", "dylib", "msi", "bat", "cmd", "com", "vbs", "ps1", "jar", "class", "pyc", "pyo", "o", "a", "bin", "elf",
+];
+
+#[cfg(not(target_os = "macos"))]
+fn has_blocked_edit_type(path: &std::path::Path) -> bool {
+    if super::open_judge::runnable_type(path) {
+        return true;
     }
+    path.extension().is_some_and(|ext| EDIT_BLOCKED_BIN_TYPES.iter().any(|t| ext.eq_ignore_ascii_case(t)))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_text_sample(f: &mut File) -> io::Result<bool> {
+    use std::io::Read;
+    let mut buf = [0u8; 4096];
+    let n = f.read(&mut buf)?;
+    let sample = &buf[..n];
+    if sample.starts_with(b"\x7fELF") || sample.contains(&0) {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Validates and canonicalizes `p` for safe non-executing editing, returning the canonical path.
+pub(crate) fn prepare_edit(p: &LocalPath) -> Result<PathBuf, String> {
+    use std::os::fd::AsRawFd;
+    let real = crate::localfs::canonicalize(p).ok_or_else(|| format!("{} does not exist.", p.path().display()))?;
+    if super::open_judge::shown_by_owner(real.path()) {
+        return Err(format!("{} is in a shared or foreign folder and cannot be edited.", real.path().display()));
+    }
+    let mut f = crate::localfs::open(&real).map_err(|e| format!("{}: {e}", real.path().display()))?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `f` is an open file descriptor and `st` is writable.
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } < 0 {
+        return Err(format!("{}: {}", real.path().display(), io::Error::last_os_error()));
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(format!("{} is not a regular file.", real.path().display()));
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if (st.st_mode & 0o111) != 0 {
+            return Err(format!("{} is executable and will not be opened for edit.", real.path().display()));
+        }
+        if has_blocked_edit_type(real.path()) {
+            return Err(format!("{} is not a plain text file for editing.", real.path().display()));
+        }
+        if !is_text_sample(&mut f).map_err(|e| format!("{}: {e}", real.path().display()))? {
+            return Err(format!("{} appears to be binary and will not be opened for edit.", real.path().display()));
+        }
+    }
+    Ok(real.into_path_buf())
 }
 
 #[cfg(test)]
@@ -268,5 +331,56 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
+    }
+
+    #[test]
+    fn shell_verb_edit_validates_and_builds_non_executing_command() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = TempDir::new("edit-verb");
+        let dir = td.to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let missing = LocalPath::judge(dir.join("missing.txt")).unwrap();
+        assert!(shell_verb("edit", &missing, None, false).is_err());
+
+        let subdir = dir.join("sub");
+        std::fs::create_dir_all(&subdir).unwrap();
+        assert!(shell_verb("edit", &LocalPath::judge(&subdir).unwrap(), None, false).is_err());
+
+        let txt = dir.join("note.txt");
+        std::fs::write(&txt, "hello\n").unwrap();
+        std::fs::set_permissions(&txt, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let py = dir.join("script.py");
+        std::fs::write(&py, "print('hi')\n").unwrap();
+        std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let exec = dir.join("runme.txt");
+        std::fs::write(&exec, "echo hi\n").unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sh = dir.join("run.sh");
+        std::fs::write(&sh, "#!/bin/sh\necho hi\n").unwrap();
+        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let bin = dir.join("blob.dat");
+        std::fs::write(&bin, b"\x7fELF\0\0\0").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Unknown verb is rejected.
+        assert!(shell_verb("print", &LocalPath::judge(&txt).unwrap(), None, false).is_err());
+
+        // On Linux, executable files, shell scripts, and binary files are refused for edit.
+        if cfg!(not(target_os = "macos")) {
+            assert!(shell_verb("edit", &LocalPath::judge(&exec).unwrap(), None, false).is_err());
+            assert!(shell_verb("edit", &LocalPath::judge(&sh).unwrap(), None, false).is_err());
+            assert!(shell_verb("edit", &LocalPath::judge(&bin).unwrap(), None, false).is_err());
+        }
+
+        // Plain text and .py scripts are valid edit targets (tested via prepare_edit so we do not launch a GUI app).
+        let p_txt = prepare_edit(&LocalPath::judge(&txt).unwrap()).unwrap();
+        let p_py = prepare_edit(&LocalPath::judge(&py).unwrap()).unwrap();
+        assert_eq!(p_txt, std::fs::canonicalize(&txt).unwrap());
+        assert_eq!(p_py, std::fs::canonicalize(&py).unwrap());
     }
 }

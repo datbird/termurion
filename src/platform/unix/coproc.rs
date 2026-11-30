@@ -1,61 +1,353 @@
-//! No coprocess on Unix yet. `start` reports Unsupported, so a `Coprocess` can never exist.
+//! Unix coprocesses: `sh -c <command>` in its own process group, with piped stdin, stdout,
+//! and stderr, bounded input backlog, and process-group teardown on stop or drop.
 
-use std::sync::Arc;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
-use crate::platform::Unsupported;
+use crate::coprocess::{Backlog, Stderr};
 
+/// Chunks of coprocess output that may wait for the window; past this the reader waits,
+/// so a coprocess that floods is held back by its own pipe.
+const QUEUED_CHUNKS: usize = 16;
+const READ_SIZE: usize = 1024;
+const TERM_GRACE: Duration = Duration::from_millis(100);
+const TERM_POLL: Duration = Duration::from_millis(5);
+const STDERR_FLUSH_WAIT: Duration = Duration::from_millis(10);
+
+/// A running coprocess.
 pub struct Coprocess {
     pub command: String,
     /// Run Silent Coprocess: the session's output is not drawn while it runs.
     pub mute: bool,
-    never: std::convert::Infallible,
+    child: Option<Child>,
+    pgid: Option<libc::pid_t>,
+    pid: u32,
+    input: Option<mpsc::Sender<Vec<u8>>>,
+    consumed: Arc<AtomicUsize>,
+    backlog: Backlog,
+    output: Option<Receiver<Vec<u8>>>,
+    /// A piece `finished` took while looking; `try_output` gives it first.
+    held: Option<Vec<u8>>,
+    stdout_done: Arc<AtomicBool>,
+    stderr: Arc<Mutex<Stderr>>,
+    stderr_done: Arc<(Mutex<bool>, Condvar)>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+fn spawn(command: &str, cwd: &std::path::Path) -> Result<Child, String> {
+    let cwd = crate::localfs::LocalPath::judge(cwd).ok_or_else(|| crate::localfs::refused().to_string())?;
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(command);
+    crate::localfs::set_cwd(&mut cmd, &cwd);
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.process_group(0);
+    super::pty::spawn_gated(|| cmd.spawn()).map_err(|e| format!("Failed to start coprocess: {e}"))
+}
+
+fn read_pipe<R: Read>(mut reader: R, mut each: impl FnMut(&[u8]) -> bool) {
+    let mut buf = [0u8; READ_SIZE];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if !each(&buf[..n]) {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+fn write_all_eintr<W: Write>(writer: &mut W, mut buf: &[u8]) -> std::io::Result<()> {
+    while !buf.is_empty() {
+        match writer.write(buf) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            Ok(n) => buf = &buf[n..],
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 impl Coprocess {
-    pub fn start(_command: &str, _mute: bool, _cwd: &std::path::Path, _notify: Arc<dyn Fn() + Send + Sync>) -> Result<Coprocess, String> {
-        Err(Unsupported { feature: "Coprocesses", plural: true }.into())
+    /// Starts `command` in `cwd`. `notify` wakes the window when output comes or it ends.
+    pub fn start(command: &str, mute: bool, cwd: &std::path::Path, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Coprocess, String> {
+        let mut child = spawn(command, cwd)?;
+        let pid = child.id();
+        let pgid = libc::pid_t::try_from(pid).ok().filter(|p| *p > 0);
+        let Some(mut child_in) = child.stdin.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Failed to open coprocess stdin".into());
+        };
+        let Some(child_out) = child.stdout.take() else {
+            drop(child_in);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Failed to open coprocess stdout".into());
+        };
+        let Some(child_err) = child.stderr.take() else {
+            drop(child_in);
+            drop(child_out);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Failed to open coprocess stderr".into());
+        };
+
+        // stdin: a writer thread, so a coprocess that does not read never blocks the window.
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let taken = consumed.clone();
+        let writer = std::thread::spawn(move || {
+            for chunk in rx {
+                if write_all_eintr(&mut child_in, &chunk).is_err() {
+                    // The coprocess closed its stdin: later writes are dropped.
+                    break;
+                }
+                taken.fetch_add(chunk.len(), Ordering::Relaxed);
+            }
+        });
+
+        let (otx, orx): (SyncSender<Vec<u8>>, Receiver<Vec<u8>>) = mpsc::sync_channel(QUEUED_CHUNKS);
+        let stdout_done = Arc::new(AtomicBool::new(false));
+        let (n1, n2, flag) = (notify.clone(), notify, stdout_done.clone());
+        let out_thread = std::thread::spawn(move || {
+            read_pipe(child_out, |b| {
+                let ok = otx.send(b.to_vec()).is_ok();
+                n1();
+                ok
+            });
+            // Drop sender before marking done so finished() sees Disconnected immediately.
+            drop(otx);
+            flag.store(true, Ordering::Release);
+            n2();
+        });
+
+        let stderr = Arc::new(Mutex::new(Stderr::default()));
+        let stderr_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let (keep, err_flag) = (stderr.clone(), stderr_done.clone());
+        let err_thread = std::thread::spawn(move || {
+            read_pipe(child_err, |b| {
+                keep.lock().unwrap_or_else(|e| e.into_inner()).push(&String::from_utf8_lossy(b));
+                true
+            });
+            let (lock, cv) = &*err_flag;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        });
+
+        Ok(Coprocess {
+            command: command.to_string(),
+            mute,
+            child: Some(child),
+            pgid,
+            pid,
+            input: Some(tx),
+            consumed,
+            backlog: Backlog::default(),
+            output: Some(orx),
+            held: None,
+            stdout_done,
+            stderr,
+            stderr_done,
+            threads: vec![writer, out_thread, err_thread],
+        })
     }
 
     pub fn pid(&self) -> u32 {
-        match self.never {}
+        self.pid
     }
 
-    pub fn write(&mut self, _bytes: &[u8]) {
-        match self.never {}
+    /// Terminal output for the coprocess (raw, before parsing). Past the backlog cap it is
+    /// dropped and counted in `dropped()`.
+    pub fn write(&mut self, bytes: &[u8]) {
+        self.backlog.sent(self.consumed.swap(0, Ordering::Relaxed));
+        let Some(tx) = &self.input else { return };
+        if self.backlog.admit(bytes.len()) && tx.send(bytes.to_vec()).is_err() {
+            self.input = None;
+        }
     }
 
+    /// Bytes dropped because the coprocess did not read them.
     pub fn dropped(&self) -> usize {
-        match self.never {}
+        self.backlog.dropped
     }
 
+    /// The next piece of coprocess output, if any.
     pub fn try_output(&mut self) -> Option<Vec<u8>> {
-        match self.never {}
+        if let Some(h) = self.held.take() {
+            return Some(h);
+        }
+        self.output.as_ref()?.try_recv().ok()
     }
 
+    /// Its stdout closed (it exited) and every piece was taken.
     pub fn finished(&mut self) -> bool {
-        match self.never {}
+        if self.held.is_some() || !self.stdout_done.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(rx) = &self.output else {
+            return true;
+        };
+        match rx.try_recv() {
+            Ok(c) => {
+                self.held = Some(c);
+                false
+            }
+            Err(TryRecvError::Empty) => false,
+            Err(TryRecvError::Disconnected) => {
+                if let Some(child) = self.child.as_mut()
+                    && matches!(child.try_wait(), Ok(Some(_)))
+                {
+                    self.child = None;
+                }
+                if self.child.is_none() {
+                    let (lock, cv) = &*self.stderr_done;
+                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if !*guard {
+                        let _ = cv.wait_timeout_while(guard, STDERR_FLUSH_WAIT, |done| !*done);
+                    }
+                }
+                true
+            }
+        }
     }
 
     pub fn stderr(&self) -> String {
-        match self.never {}
+        self.stderr.lock().unwrap_or_else(|e| e.into_inner()).text().to_string()
     }
 
+    /// Closes its input (end of file for the coprocess).
     pub fn close_input(&mut self) {
-        match self.never {}
+        self.input = None;
     }
 
+    /// Ends the coprocess and every program in its process group, and reaps cleanly.
     pub fn stop(&mut self) {
-        match self.never {}
+        self.input = None;
+        self.output = None;
+        self.held = None;
+        if let Some(mut child) = self.child.take() {
+            let already_exited = matches!(child.try_wait(), Ok(Some(_)));
+            if !already_exited {
+                if let Some(pg) = self.pgid {
+                    // SAFETY: `child` has not been reaped yet, so `pg` is still its process group.
+                    unsafe { libc::kill(-pg, libc::SIGTERM) };
+                } else {
+                    let _ = child.kill();
+                }
+                let deadline = Instant::now() + TERM_GRACE;
+                let mut reaped = false;
+                while Instant::now() < deadline {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        reaped = true;
+                        break;
+                    }
+                    std::thread::sleep(TERM_POLL);
+                }
+                if !reaped {
+                    if let Some(pg) = self.pgid {
+                        // SAFETY: `child` has still not been reaped, so `pg` is valid.
+                        unsafe { libc::kill(-pg, libc::SIGKILL) };
+                    }
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Coprocess {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_tmp::TempDir;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    fn wait_for(co: &mut Coprocess, secs: u64) -> Vec<u8> {
+        let mut got = Vec::new();
+        let end = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < end && !co.finished() {
+            while let Some(c) = co.try_output() {
+                got.extend(c);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        while let Some(c) = co.try_output() {
+            got.extend(c);
+        }
+        got
+    }
+
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(p) = libc::pid_t::try_from(pid) else { return false };
+        if p <= 0 {
+            return false;
+        }
+        // SAFETY: kill(pid, 0) only probes whether the pid exists.
+        unsafe { libc::kill(p, 0) == 0 }
+    }
 
     #[test]
-    fn unix_coprocess_start_is_unsupported() {
-        let e = Coprocess::start("cat", false, std::path::Path::new("."), Arc::new(|| {})).err().unwrap();
-        assert!(e.contains("Coprocesses are not available"), "{e}");
+    fn unix_coprocess_round_trip() {
+        let td = TempDir::new("coproc-rt");
+        let notified = Arc::new(AtomicBool::new(false));
+        let flag = notified.clone();
+        let mut co = Coprocess::start("cat", false, td.path(), Arc::new(move || flag.store(true, Ordering::Release))).unwrap();
+        assert!(co.pid() > 0);
+        co.write(b"hello\n");
+        std::thread::sleep(Duration::from_millis(100));
+        co.close_input();
+        let out = wait_for(&mut co, 10);
+        assert_eq!(String::from_utf8_lossy(&out), "hello\n", "err: {:?}", co.stderr());
+        assert!(co.finished());
+        assert!(notified.load(Ordering::Acquire));
+        assert_eq!(co.dropped(), 0);
+
+        let mut e = Coprocess::start("echo oops 1>&2", false, td.path(), Arc::new(|| {})).unwrap();
+        wait_for(&mut e, 10);
+        assert!(e.finished());
+        assert!(e.stderr().contains("oops"), "{:?}", e.stderr());
+    }
+
+    #[test]
+    fn unix_coprocess_stop_kills_process_group() {
+        let td = TempDir::new("coproc-stop");
+        let mut co = Coprocess::start("sleep 60", false, td.path(), Arc::new(|| {})).unwrap();
+        let root_pid = co.pid();
+        std::thread::sleep(Duration::from_millis(150));
+        let desc_pids: Vec<u32> = crate::platform::proc::descendants_now(root_pid).unwrap_or_default().into_iter().map(|p| p.pid).collect();
+        let start = Instant::now();
+        co.stop();
+        assert!(start.elapsed() < Duration::from_secs(3), "stop should finish promptly");
+        assert!(!pid_alive(root_pid), "root process {root_pid} still alive");
+        for p in desc_pids {
+            assert!(!pid_alive(p), "descendant {p} still alive");
+        }
+    }
+
+    #[test]
+    fn unix_coprocess_refuses_non_local_cwd() {
+        let err = Coprocess::start("cat", false, std::path::Path::new("//server/share/dir"), Arc::new(|| {})).err().unwrap();
+        assert!(!err.is_empty());
     }
 }

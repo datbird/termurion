@@ -21,6 +21,24 @@ pub fn dll_hardening() -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+pub fn opt_out_of_power_throttling() -> Result<(), String> {
+    use std::sync::OnceLock;
+    use objc2_foundation::{ns_string, NSActivityOptions, NSProcessInfo};
+
+    static ACTIVITY: OnceLock<()> = OnceLock::new();
+    ACTIVITY.get_or_init(|| {
+        let token = NSProcessInfo::processInfo().beginActivityWithOptions_reason(
+            NSActivityOptions::UserInitiatedAllowingIdleSystemSleep,
+            ns_string!("Disable App Nap"),
+        );
+        // Retained for the process lifetime so App Nap stays disabled until exit.
+        std::mem::forget(token);
+    });
+    Ok(())
+}
+
+#[cfg(not(target_os = "macos"))]
 pub fn opt_out_of_power_throttling() -> Result<(), String> {
     Err(super::super::Unsupported { feature: "Disable App Nap", plural: false }.into())
 }
@@ -41,5 +59,19 @@ mod tests {
         assert!(dll_hardening().is_ok());
         taskbar_watch(1);
         taskbar_clear_all();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn disable_app_nap_succeeds_and_is_idempotent() {
+        assert_eq!(opt_out_of_power_throttling(), Ok(()));
+        assert_eq!(opt_out_of_power_throttling(), Ok(()));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn disable_app_nap_is_unsupported_on_linux() {
+        let err = opt_out_of_power_throttling().unwrap_err();
+        assert!(err.contains("Disable App Nap is not available on Linux"), "{err}");
     }
 }

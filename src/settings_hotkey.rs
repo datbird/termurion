@@ -325,7 +325,7 @@ fn sheet(ctx: &egui::Context, sh: &mut Sheet, keys: &mut KeysState, others: &[(S
             ui.checkbox(&mut m.animates, "Animate showing and hiding");
             ui.checkbox(&mut m.floats, "Floating window");
             ui.label(egui::RichText::new("Floating windows stay above other windows.").small());
-            ui.label("On notification area icon click:");
+            ui.label(crate::platform::hotkey::DOCK_CLICK_LABEL);
             for (v, text) in [(0, "Don't do anything special"), (1, "Show this Hotkey Window"), (2, "Show this Hotkey Window if no other window is open")] {
                 ui.radio_value(&mut m.dock, v, text);
             }
@@ -730,5 +730,49 @@ mod tests {
         assert_eq!(s.label, "On notification area icon click:");
         let values: Vec<Value> = s.choices.iter().map(|c| c.value.clone()).collect();
         assert_eq!(values, vec![Value::Integer(0), Value::Integer(1), Value::Integer(2)]);
+    }
+
+    #[test]
+    fn dock_click_label_matches_os_and_round_trips() {
+        let expected_label = if crate::platform::OS_NAME == "macOS" {
+            "On Dock icon click:"
+        } else {
+            "On notification area icon click:"
+        };
+        assert_eq!(crate::platform::hotkey::DOCK_CLICK_LABEL, expected_label);
+
+        let mut p = Profile::new("dock-click-test");
+        p.set("Has Hotkey", Value::Boolean(true));
+        p.set("HotKey Key Code", Value::Integer(0x31));
+        p.set("HotKey Modifier Flags", Value::Integer(keystroke::OPTION as i64));
+        p.set("HotKey Characters", Value::String(" ".into()));
+        p.set("HotKey Characters Ignoring Modifiers", Value::String(" ".into()));
+        for action in [0_i64, 1, 2] {
+            p.set("HotKey Window Dock Click Action", Value::Integer(action));
+            let model = Model::from_profile(&p);
+            assert_eq!(model.dock, action);
+            let table = model.to_table();
+            assert_eq!(table.get("HotKey Window Dock Click Action"), Some(&Value::Integer(action)));
+        }
+
+        let ctx = egui::Context::default();
+        let mut sh = Sheet::edit("dock-click-test", &p);
+        let mut keys = KeysState::default();
+        let mut texts = Vec::new();
+        for _ in 0..2 {
+            let mut full = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let _ = sheet(ui.ctx(), &mut sh, &mut keys, &[], None);
+            });
+            full.textures_delta.clear();
+            texts = full
+                .shapes
+                .iter()
+                .filter_map(|s| match &s.shape {
+                    egui::Shape::Text(t) => Some(t.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect();
+        }
+        assert!(texts.iter().any(|t| t == expected_label), "expected {expected_label:?} in {texts:?}");
     }
 }

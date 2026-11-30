@@ -67,6 +67,28 @@ pub fn open_file(path: &Path, _background: bool) -> Result<(), String> {
     spawn_and_wait(file_opener(path), Kind::Opener, None)
 }
 
+/// Command used to open a judged file for editing without executing it.
+#[cfg(target_os = "macos")]
+fn edit_command(path: &Path, background: bool) -> Command {
+    let mut cmd = Command::new("/usr/bin/open");
+    if background {
+        cmd.arg("-g");
+    }
+    cmd.arg("-t").arg("--").arg(path);
+    cmd
+}
+
+/// Command used to open a judged non-executable text file for editing on Linux.
+#[cfg(not(target_os = "macos"))]
+fn edit_command(path: &Path, _background: bool) -> Command {
+    file_opener(path)
+}
+
+/// Opens a judged file in a text editor without executing it.
+pub fn edit_file(path: &Path, background: bool) -> Result<(), String> {
+    spawn_and_wait(edit_command(path, background), Kind::Opener, None)
+}
+
 /// Another app's scheme, already judged and percent-encoded: the same opener.
 pub fn open_scheme(encoded_url: &str, _background: bool) -> Result<(), String> {
     spawn_and_wait(opener(OsStr::new(encoded_url)), Kind::Opener, None)
@@ -159,5 +181,20 @@ mod tests {
         let odd = dbus_reveal_args(&[PathBuf::from("/tmp/a,b/caf\u{e9}")]).unwrap();
         assert!(odd.contains(&"array:string:file:///tmp/a%2Cb/caf%C3%A9".to_string()), "{odd:?}");
         assert!(reveal_all(&[PathBuf::from("rel")]).is_err());
+    }
+
+    #[test]
+    fn edit_command_is_non_executing() {
+        let p = Path::new("/tmp/test script.py");
+        let cmd = edit_command(p, false);
+        let prog = cmd.get_program().to_string_lossy().into_owned();
+        let argv = args(&cmd);
+        if cfg!(target_os = "macos") {
+            assert_eq!(prog, "/usr/bin/open");
+            assert_eq!(argv, vec!["-t".to_string(), "--".to_string(), "/tmp/test script.py".to_string()]);
+        } else {
+            assert_eq!(prog, "xdg-open");
+            assert_eq!(argv, vec!["/tmp/test script.py".to_string()]);
+        }
     }
 }

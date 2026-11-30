@@ -102,7 +102,7 @@ pub fn shown_for_owner(owner: u32, euid: u32, parent_mode: u32, parent_gid: u32,
         || (!sticky && (parent_mode & 0o002 != 0 || (parent_mode & 0o020 != 0 && !private_group)))
 }
 
-fn shown_by_owner(real: &Path) -> bool {
+pub(super) fn shown_by_owner(real: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     let Ok(meta) = std::fs::metadata(real) else { return true };
     let Some(parent) = real.parent() else { return false };
@@ -127,7 +127,7 @@ fn is_link(path: &Path) -> bool {
     }
 }
 
-fn runnable_type(path: &Path) -> bool {
+pub(super) fn runnable_type(path: &Path) -> bool {
     path.extension().is_some_and(|ext| RUNNABLE_TYPES.iter().any(|t| ext.eq_ignore_ascii_case(t)))
 }
 
