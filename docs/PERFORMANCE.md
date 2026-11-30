@@ -9,6 +9,8 @@ another OS or another machine.
 The goal of 1.1.12 was simple: an effect should be cheap enough to leave on just for fun.
 The goal of 1.1.13 was the flood: reading and parsing a burst of output as fast as the best
 terminal on each OS, for less CPU.
+The goal of 1.1.15 was idle and effect cost: cutting the job watcher on every OS and cutting
+per-frame effect and menu bar work on Linux.
 
 ## How we measure
 
@@ -125,6 +127,19 @@ of a build with no host at all. 1.1.12 drew about 62 frames a second during a fl
 over the display's pace; 1.1.13 holds about 59, as Ghostty does. Idle, stream20 and claude are
 equal or better than 1.1.12 in every config (idle 1.4%, stream20 7.6 against 8.1, claude 5.8
 against 6.0 for direct).
+
+### 1.1.15 vs 1.1.14 (job watcher)
+
+1.1.15 walks only the watched shells' subtrees with `proc_listchildpids` instead of scanning
+every process on the machine twice a second. Same-session comparison on the macOS VM (1 pass,
+20 seconds each). Source: `target/draw-bench/r115-mac`.
+
+| Workload | 1.1.14 CPU % | 1.1.15 CPU % | 1.1.14 MB/s | 1.1.15 MB/s |
+|---|---|---|---|---|
+| idle | 0.9 | 0.6 | 0.00 | 0.00 |
+| stream20 | 7.6 | 7.1 | 0.00 | 0.00 |
+| claude | 6.9 | 6.2 | 0.01 | 0.01 |
+| flood | 191.1 | 190.9 | 120.8 | 121.7 |
 
 ### Every effect at idle
 
@@ -287,6 +302,27 @@ building the block, so they read about 25% low (135 against 182 MB/s on the same
 CPU for other terminals missed their console process, so it read far too low (73 to 83% for
 Windows Terminal, against about 258% in the earlier session).
 
+### 1.1.15 vs 1.1.14 (job watcher and single submit)
+
+1.1.15 replaces `CreateToolhelp32Snapshot` in the job watcher with `NtQuerySystemInformation`
+class 252 (`SystemBasicProcessInformation`), caches per-process metadata by sequence number,
+and records uniform uploads and copies into one command buffer per frame. Same-session
+comparison, mean of 2 interleaved passes, 20 seconds each, using the cycle counter (`CPU % by
+cycles`). Source: `target/draw-bench/r115-win`.
+
+| Config | Workload | 1.1.14 CPU % (cycles) | 1.1.15 CPU % (cycles) | 1.1.14 MB/s | 1.1.15 MB/s |
+|---|---|---|---|---|---|
+| Termurion | idle | 2.59 | 0.29 | 0.00 | 0.00 |
+| Termurion | stream20 | 5.25 | 3.99 | 0.00 | 0.00 |
+| Termurion | claude | 3.38 | 2.05 | 0.01 | 0.01 |
+| Termurion | flood | 229.49 | 218.25 | 223.2 | 224.1 |
+| Termurion + Lightning (Smooth) | idle | - | 3.83 | - | 0.00 |
+| Termurion + Lightning (Smooth) | claude | - | 6.64 | - | 0.01 |
+
+The job watcher cost drops from about 1.9% of a core to under 0.05%. Plain idle falls from
+2.59% to 0.29%, claude falls from 3.38% to 2.05%, and flood uses 5% less CPU per MB/s (0.974
+against 1.028). Lightning at Smooth (60 frames a second) idles at 3.83% by cycles.
+
 ## Linux
 
 Linux draws with wgpu on Vulkan, with OpenGL as the fallback. Measured on a GNOME desktop on
@@ -392,6 +428,60 @@ to 1.4 points of a core, inside the spread of 3 passes (idle 2.0 against 1.9, cl
 against 8.3 with Lightning off). Lightning idles at 8 to 11% of a core on every Termurion
 build, 1.1.12 included, against 1.8% for Ghostty.
 
+### 1.1.15 vs 1.1.14 (Linux effect cost and job watcher)
+
+Profiling 1.1.14 on the Linux test machine (Wayland, OpenGL fallback) found why Lightning idled
+at 10.4% of a core at 40 frames a second while Ghostty + Lightning idled at 1.6%:
+
+1. **Frame rate difference.** Termurion ran at 40 frames a second (GPU-bound on the integrated
+   OpenGL driver, not timer-limited). Ghostty runs the same shader across the whole window
+   without region scissoring, so its GPU stalls at 3.4 frames a second at idle (about 305 ms per
+   frame). Per frame, Ghostty spent about 4.7 ms of CPU against Termurion 1.1.14's 2.6 ms.
+2. **Job watcher.** Scanning all of `/proc` twice a second cost about 1.7% of a core on every
+   workload (two thirds of plain idle CPU).
+3. **In-window menu bar.** Rebuilding the closed egui menu bar and submitting a second full-screen
+   render pass on every animation frame cost about 3.0 to 3.7% of a core plus 3 points of
+   compositor CPU.
+4. **OpenGL effect passes.** The `ENCODE` pass ran three `pow()` calls per pixel, `DECODE` ran a
+   full-screen fragment shader instead of a raw texture copy, and uniform uploads submitted an
+   extra command buffer per frame.
+
+1.1.15 walks only the watched shells' subtrees via `/proc/<pid>/task/*/children`, caches the
+closed menu bar's uploaded egui buffers and merges its draw into the frame's single render pass
+and submit, replaces `ENCODE` `pow()` with a 256-entry LUT, replaces `DECODE` with
+`copy_texture_to_texture`, uses `LoadOp::DontCare` on full-screen overwrites, and records
+uniform uploads into the frame's command encoder. The idle animation rate is unchanged.
+
+Same-session comparison, mean of 2 passes, 20 seconds each. Source: `target/draw-bench/r115-linux`.
+
+| Terminal | Workload | CPU % | Compositor % | frames/s | MB/s | memory MB |
+|---|---|---|---|---|---|---|
+| Termurion 1.1.14 | idle | 2.8 | 1.5 | - | 0.00 | 143 |
+| Termurion 1.1.15 | idle | 0.5 | 0.6 | - | 0.00 | 144 |
+| Termurion 1.1.14 | stream20 | 11.8 | 6.2 | - | 0.00 | 155 |
+| Termurion 1.1.15 | stream20 | 10.4 | 6.7 | - | 0.00 | 156 |
+| Termurion 1.1.14 | claude | 7.5 | 3.1 | - | 0.01 | 155 |
+| Termurion 1.1.15 | claude | 5.5 | 3.5 | - | 0.01 | 156 |
+| Termurion 1.1.14 | flood | 216.1 | 17.9 | - | 74.4 | 161 |
+| Termurion 1.1.15 | flood | 213.9 | 17.8 | - | 75.3 | 162 |
+| Termurion 1.1.14 + Lightning | idle | 10.4 | 11.2 | 40.0 | 0.00 | 152 |
+| Termurion 1.1.15 + Lightning | idle | 5.1 | 8.8 | 36.0 | 0.00 | 155 |
+| Ghostty + Lightning (different grid) | idle | 1.6 | 1.9 | 3.4 | 0.00 | 163 |
+| Termurion 1.1.15 + Lightning | stream20 | 10.5 | 6.3 | - | 0.00 | 168 |
+| Ghostty + Lightning (different grid) | stream20 | 19.6 | 8.7 | - | 0.00 | 165 |
+| Termurion 1.1.14 + Lightning | claude | 9.2 | 5.5 | - | 0.01 | 162 |
+| Termurion 1.1.15 + Lightning | claude | 6.6 | 5.3 | - | 0.01 | 168 |
+| Ghostty + Lightning (different grid) | claude | 4.2 | 1.8 | - | 0.01 | 166 |
+| Termurion 1.1.15 + Lightning | flood | 192.2 | 14.8 | - | 68.3 | 174 |
+| Ghostty + Lightning (different grid) | flood | 106.4 | 11.8 | - | 5.4 | 175 |
+
+Plain idle drops from 2.8% to 0.5% (5.6x lower). Lightning idle drops in half from 10.4% to 5.1%
+at 36.0 frames a second (1.42 ms of CPU per frame, 3.3x cheaper per frame than Ghostty's 4.7 ms
+at 3.4 frames a second), and compositor CPU drops from 11.2% to 8.8%. With Lightning on, 1.1.15
+is cheaper than 1.1.14 without Lightning on both stream20 (10.5% against 11.8%) and claude
+(6.6% against 7.5%), and uses almost half of Ghostty + Lightning's CPU on stream20 (10.5%
+against 19.6%).
+
 ## Read session output in the app: the default per OS
 
 The setting "Read session output in Termurion, not through termurion-host" is on by default
@@ -430,6 +520,7 @@ no number was taken.
 | 1.1.11 | Flow control, ASCII parsed in runs, 16 KiB host relay, cached shaped words (FIXES 36) | flood memory 970 to 175 MB, 26 to 55 frames/s, 64 to 69 to 97 MB/s; claude 8.6 to 7.5% |
 | 1.1.12 | Native Metal on macOS, cheaper effect frames on every OS, Smooth (60 frames a second) by default (FIXES 37) | effect idle 8.4 to 9.6% at 28 frames/s to 3.3 to 4.0% at 60 frames/s; claude 6.4% plain, 5.7% with Lightning; flood 86 MB/s at 178 MB |
 | 1.1.13 | Flood: output read in the app on macOS and Linux (setting on by default there), a parse thread that keeps running, rows built under the frame hold, fewer allocations per frame | macOS flood 87 to 123 MB/s (Ghostty 122) at 2.95 to 1.56 CPU per MB/s; Linux 61 to 76 MB/s; Windows 217 to 222 MB/s for 5% less CPU |
+| 1.1.15 | Subtree job watcher on Linux and macOS, `SystemBasicProcessInformation` (class 252) on Windows, cached closed Linux menu bar, single submit, LUT `ENCODE` and texture-copy `DECODE` | Linux plain idle 2.8 to 0.5%, Lightning idle 10.4 to 5.1% at 36 fps (1.42 ms/frame vs Ghostty 4.7 ms/frame at 3.4 fps); Windows idle 2.59 to 0.29% and claude 3.38 to 2.05% (cycles); macOS idle 0.9 to 0.6% and claude 6.9 to 6.2% |
 
 The flood rate moves a lot from one session to the next: Ghostty itself took 90 MB/s in one
 session (`target/draw-bench/phase-a/table.md`) and 122 MB/s in the 1.1.12 run. The 1.1.11-era

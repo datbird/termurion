@@ -6,13 +6,17 @@ commit. The list from before the beta is in [`TWEAKS.md`](TWEAKS.md).
 
 ## Open
 
-40. **The usage message names `termurion.exe` on macOS and Linux.** Seen 2026-11-29 on Linux with 1.1.14: `termurion --version` showed an error dialog that read "Usage: termurion.exe [--url URL | ...]". It should use the program's own name on each OS (and `--version` could print the version).
+(none)
 
 ## In progress
 
 (none)
 
 ## Done
+
+41. **Linux effect cost and job watcher CPU on every OS.** Seen 2026-11-29 in 1.1.14: Lightning idled at 10.4% of a core on Linux against Ghostty's 1.6%, and the job watcher cost about 1.9% of a core on Windows and 1.7% on Linux while a window had focus. Done in 1.1.15: the job watcher walks only the watched shells' subtrees on Linux (`/proc/<pid>/task/*/children`) and macOS (`proc_listchildpids`) and uses `NtQuerySystemInformation` class 252 (`SystemBasicProcessInformation`) with per-sequence metadata caching on Windows (`src/platform/*/proc_table.rs`, `src/jobwatch.rs`). On Linux the closed in-window menu bar caches its uploaded egui buffers and draws in the same render pass and submit as the terminal (`src/app/menu_bar_ui.rs`, `src/gpu_window.rs`). The effect chain replaces OpenGL `ENCODE` `pow()` with a 256-entry LUT, replaces `DECODE` with `copy_texture_to_texture`, uses `LoadOp::DontCare` on full-screen overwrites, and records uniform uploads into the frame's single command encoder (`src/render_fx_gpu.rs`, `crates/glyphon/src/upload.rs`). Measured in [`PERFORMANCE.md`](PERFORMANCE.md): Linux plain idle 2.8% to 0.5%, Lightning idle 10.4% to 5.1% at 36.0 frames/s (1.42 ms/frame vs Ghostty's 4.7 ms/frame at 3.4 frames/s), Lightning claude 9.2% to 6.6%; Windows idle 2.59% to 0.29% and claude 3.38% to 2.05% by cycles; macOS idle 0.9% to 0.6% and claude 6.9% to 6.2%.
+
+40. **The usage message names `termurion.exe` on macOS and Linux.** Seen 2026-11-29 on Linux with 1.1.14: `termurion --version` showed an error dialog that read "Usage: termurion.exe [--url URL | ...]". Done in 1.1.15: `launch::PROGRAM` and `launch::USAGE` select `termurion.exe` on Windows and `termurion` on macOS and Linux via `platform::IS_WINDOWS` (test `launch::tests::usage_names_the_os_program`).
 
 38. **On Linux a leftover session host makes the next launch exit silently.** Seen 2026-11-27 on the bench machine: a `termurion-host` from an earlier session kept running after its window closed, and the next `termurion` launch exited with no window and no message. It should open a new window through that host, or replace the stale host and start fresh. Done in 1.1.14: two ways a launch could end with nothing on screen are closed. A host that listens but never answers hello (stuck, or left over) made the launch retry every older protocol for 10 s each and then run without it; now the launch reads it as unresponsive, stops that host process (it runs as this user: SIGTERM, then SIGKILL after 3 s) and starts a new one, and a host that cannot be stopped is a banner as before (`host_client::connect_or_replace`, test `a_stale_host_that_never_answers_is_replaced`; Windows keeps the old banner). And a start that a running Termurion left unanswered used to end with a line in host.log only; it now says so in a message box (`AfterHand::Refuse` in `app::run`). The exact bench failure could not be reproduced on the build machine: a host left by a killed or closed Termurion, with or without a live shell, gave a window every time.
 
