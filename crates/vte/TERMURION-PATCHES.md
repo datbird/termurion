@@ -21,4 +21,8 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
    keeps the run's last character for REP. alacritty_terminal writes a run's cells in one pass
    (its patch 42), the flood parse's largest cost.
 
+5. `ansi.rs`: `Rect1` and `Handler::{copy_rect, fill_rect, erase_rect}` for DECCRA (`$ v`),
+   DECFRA (`$ x`), and DECERA (`$ z`), passing the 1-based parameters (`0` for omitted/default
+   bottom or right).
+
 To update vte, copy the new version here and apply these changes again.

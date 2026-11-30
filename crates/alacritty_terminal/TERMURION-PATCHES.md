@@ -256,4 +256,11 @@ test data) is left out. Changes:
     memory is on the way while the line parses. x86_64 only (`_mm_prefetch`); the aarch64 hint cost 9%
     (Task 4b). Results in Task 14c's report.
 
+45. `term/mod.rs`: rectangular area operations `copy_rect` (DECCRA), `fill_rect` (DECFRA, 32..=126
+    and 160..=255 only), and `erase_rect` (DECERA) for VT400+, clipping to the screen or active
+    margins in origin mode, copying through a temporary buffer for overlaps. Also `insert_blank`
+    (ICH), `delete_chars` (DCH), and `erase_chars` (ECH) clear `input_needs_wrap` so they act on
+    the last column right after printing there (while ICH and DCH still return early outside
+    left/right margins), and `erase_chars` clamps `count` before adding to `start`.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

@@ -6627,4 +6627,248 @@ mod tests {
         live_over(&mut s, 0, 0, 9);
         assert_eq!(s.selection_text().as_deref(), Some("a\tb"));
     }
+
+    fn raw_row(s: &Screen, l: i32) -> String {
+        (0..s.term.columns()).map(|c| s.term.grid()[Line(l)][Column(c)].c).collect()
+    }
+
+    fn filled_test_screen() -> Screen {
+        let mut s = Screen::new(20, 15);
+        for row in 0..15 {
+            let mut line = String::new();
+            for col in 0..20 {
+                let ch = (b'a' + ((row * 2 + col) % 26) as u8) as char;
+                line.push(ch);
+            }
+            s.feed(format!("\x1b[{};1H{line}", row + 1).as_bytes());
+        }
+        s
+    }
+
+    #[test]
+    fn deccra_reads_destination_row_then_column() {
+        let mut s = filled_test_screen();
+        // Copy rows 1..2 cols 1..2 ("ab" on row 1, "cd" on row 2) to Ptd=5, Pld=10 (0-based row 4, col 9).
+        s.feed(b"\x1b[1;1;2;2;1;5;10;1$v");
+        assert_eq!(&raw_row(&s, 4)[9..11], "ab");
+        assert_eq!(&raw_row(&s, 5)[9..11], "cd");
+        // Source rows and other cells remain intact.
+        assert_eq!(&raw_row(&s, 0)[..4], "abcd");
+        assert_eq!(&raw_row(&s, 9)[..4], "stuv");
+
+        // Overlapping copy (shift right and down by 1) uses a temporary copy.
+        let mut o = Screen::new(6, 3);
+        o.feed(b"abc\r\ndef");
+        o.feed(b"\x1b[1;1;2;3;1;2;2;1$v");
+        assert_eq!(raw_row(&o, 0), "abc   ");
+        assert_eq!(raw_row(&o, 1), "dabc  ");
+        assert_eq!(raw_row(&o, 2), " def  ");
+    }
+
+    #[test]
+    fn deccra_destination_counts_from_margins_in_origin_mode() {
+        let mut s = filled_test_screen();
+        // DECOM on, DECSTBM 3..10, DECSLRM 5..20: Ptd=1, Pld=1 means 0-based row 2, col 4.
+        s.feed(b"\x1b[?69h\x1b[3;10r\x1b[5;20s\x1b[?6h");
+        // Source 1;1;2;2 inside margins is rows 2..3 cols 4..5 ("ij" and "kl").
+        s.feed(b"\x1b[1;1;2;2;1;1;1;1$v");
+        assert_eq!(&raw_row(&s, 2)[4..6], "ij");
+        assert_eq!(&raw_row(&s, 3)[4..6], "kl");
+        // Copy margins' top-left 1x2 ("ij") to margins' row 2, col 3 (0-based row 3, col 6).
+        s.feed(b"\x1b[1;1;1;2;1;2;3;1$v");
+        assert_eq!(&raw_row(&s, 3)[6..8], "ij");
+        // Destination clipped to bottom/right margin in origin mode (cannot spill past row 10 / col 20).
+        s.feed(b"\x1b[1;1;2;2;1;8;16;1$v");
+        assert_eq!(&raw_row(&s, 9)[19..20], "i");
+        // With DECOM off, destination is absolute.
+        let mut abs = filled_test_screen();
+        abs.feed(b"\x1b[1;1;1;2;1;2;3;1$v");
+        assert_eq!(&raw_row(&abs, 1)[2..4], "ab");
+        // Below VT400, rectangle ops are ignored.
+        abs.set_level(300);
+        let snap = raw_row(&abs, 0);
+        abs.feed(b"\x1b[65;1;1;1;3$x\x1b[1;1;1;3$z\x1b[2;1;2;3;1;1;1;1$v");
+        assert_eq!(raw_row(&abs, 0), snap);
+    }
+
+    #[test]
+    fn decfra_rejects_out_of_range_characters() {
+        let mut s = filled_test_screen();
+        let before: Vec<String> = (0..15).map(|r| raw_row(&s, r)).collect();
+        for bad in [0u32, 31, 127, 159, 256, 65568, 65601] {
+            s.feed(format!("\x1b[{bad};1;1;1;3$x").as_bytes());
+            let after: Vec<String> = (0..15).map(|r| raw_row(&s, r)).collect();
+            assert_eq!(after, before, "code {bad} must fill nothing");
+        }
+        s.feed(b"\x1b[65;1;1;1;3$x");
+        assert_eq!(&raw_row(&s, 0)[..5], "AAAde");
+        // Boundary valid codes 32, 126, 160, 255 fill.
+        s.feed(b"\x1b[32;2;1;2;1$x\x1b[126;2;2;2;2$x\x1b[160;2;3;2;3$x\x1b[255;2;4;2;4$x");
+        assert_eq!(raw_row(&s, 1).chars().take(4).collect::<String>(), " ~\u{a0}\u{ff}");
+    }
+
+    #[test]
+    fn decera_erases_to_blank_keeping_nothing() {
+        use alacritty_terminal::term::cell::Flags;
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;31;44;7;4mabcdefghij\r\nklmnopqrst\x1b[0m");
+        // Erase row 1 cols 2..4 (0-based row 0, cols 1..=3).
+        s.feed(b"\x1b[1;2;1;4$z");
+        assert_eq!(raw_row(&s, 0), "a   efghij");
+        for col in 1..=3 {
+            let cell = &s.term().grid()[Line(0)][Column(col)];
+            assert_eq!(cell.c, ' ');
+            assert_eq!(cell.fg, Color::Named(NamedColor::Foreground));
+            assert_eq!(cell.bg, Color::Named(NamedColor::Background));
+            assert_eq!(cell.flags, Flags::empty());
+            assert!(cell.extra.is_none());
+        }
+        // Adjacent cells keep their styling.
+        let kept = &s.term().grid()[Line(0)][Column(0)];
+        assert!(kept.flags.contains(Flags::BOLD | Flags::INVERSE));
+    }
+
+    #[test]
+    fn dch_at_the_right_margin_deletes_that_cell() {
+        // Cursor moved to the last column with CUP: CSI P deletes that cell and next char lands there.
+        let mut s = Screen::new(10, 3);
+        s.feed(b"abcdefghij\x1b[1;10H\x1b[P");
+        assert_eq!(raw_row(&s, 0), "abcdefghi ");
+        assert_eq!(s.term().grid().cursor.point.column, Column(9));
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghiZ");
+        assert_eq!(raw_row(&s, 1), "          ");
+
+        // Right after printing in the last column (pending wrap set): CSI P clears pending wrap and
+        // deletes the last column (xterm & upstream 86296f248).
+        let mut s = Screen::new(10, 3);
+        s.feed(b"abcdefghij\x1b[P");
+        assert_eq!(raw_row(&s, 0), "abcdefghi ");
+        assert_eq!(s.term().grid().cursor.point.column, Column(9));
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghiZ");
+        assert_eq!(raw_row(&s, 1), "          ");
+
+        // Large count with pending wrap deletes only the last column.
+        let mut s = Screen::new(10, 3);
+        s.feed(b"abcdefghij\x1b[3P");
+        assert_eq!(raw_row(&s, 0), "abcdefghi ");
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghiZ");
+        assert_eq!(raw_row(&s, 1), "          ");
+
+        // With DECSLRM right margin on the last column: DCH acts on the last column.
+        let mut s = Screen::new(10, 3);
+        s.feed(b"\x1b[?69h\x1b[3;10s\x1b[1;1Habcdefghij\x1b[P");
+        assert_eq!(raw_row(&s, 0), "abcdefghi ");
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghiZ");
+        assert_eq!(raw_row(&s, 1), "          ");
+
+        // With DECSLRM right margin left of the last column and wrap pending outside margins:
+        // DCH does nothing and the wrap stays pending.
+        let mut s = Screen::new(10, 3);
+        s.feed(b"abcdef\x1b[?69h\x1b[1;5s\x1b[1;7Hghij\x1b[P");
+        assert_eq!(raw_row(&s, 0), "abcdefghij");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghij");
+        assert_eq!(raw_row(&s, 1), "Z         ");
+    }
+
+    #[test]
+    fn ich_and_ech_on_pending_wrap() {
+        // ICH right after printing in the last column cancels pending wrap and inserts at last col.
+        let mut s = Screen::new(10, 3);
+        s.feed(b"abcdefghij\x1b[@");
+        assert_eq!(raw_row(&s, 0), "abcdefghi ");
+        assert_eq!(s.term().grid().cursor.point.column, Column(9));
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghiZ");
+        assert_eq!(raw_row(&s, 1), "          ");
+
+        // ECH right after printing in the last column cancels pending wrap and erases last col.
+        let mut s = Screen::new(10, 3);
+        s.feed(b"abcdefghij\x1b[X");
+        assert_eq!(raw_row(&s, 0), "abcdefghi ");
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghiZ");
+        assert_eq!(raw_row(&s, 1), "          ");
+
+        // ECH with huge count and pending wrap erases only the last column.
+        let mut s = Screen::new(10, 3);
+        s.feed(b"abcdefghij\x1b[3X");
+        assert_eq!(raw_row(&s, 0), "abcdefghi ");
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghiZ");
+        assert_eq!(raw_row(&s, 1), "          ");
+
+        // Outside left/right margins with pending wrap: ICH does nothing (wrap stays pending),
+        // while ECH has no margin check and erases the last column.
+        let mut s = Screen::new(10, 3);
+        s.feed(b"abcdef\x1b[?69h\x1b[1;5s\x1b[1;7Hghij\x1b[@");
+        assert_eq!(raw_row(&s, 0), "abcdefghij");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 1), "Z         ");
+
+        let mut s = Screen::new(10, 3);
+        s.feed(b"abcdef\x1b[?69h\x1b[1;5s\x1b[1;7Hghij\x1b[X");
+        assert_eq!(raw_row(&s, 0), "abcdefghi ");
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghiZ");
+        assert_eq!(raw_row(&s, 1), "          ");
+    }
+
+    #[test]
+    fn huge_rect_params_clip_to_the_screen() {
+        // Huge DECFRA fills on-screen cells cleanly.
+        let mut s = filled_test_screen();
+        s.feed(b"\x1b[88;1;1;2147483639;2147483639$x");
+        for row in 0..15 {
+            assert_eq!(raw_row(&s, row), "X".repeat(20));
+        }
+
+        // Huge corner in origin mode clips to margins.
+        let mut s = filled_test_screen();
+        s.feed(b"\x1b[?69h\x1b[11;15r\x1b[11;20s\x1b[?6h");
+        s.feed(b"\x1b[88;1;1;2147483639;2147483639$x");
+        assert_eq!(&raw_row(&s, 9)[..], "stuvwxyzabcdefghijkl");
+        assert_eq!(&raw_row(&s, 10)[10..], "XXXXXXXXXX");
+        assert_eq!(&raw_row(&s, 14)[10..], "XXXXXXXXXX");
+
+        // Huge DECERA in origin mode clips to margins.
+        s.feed(b"\x1b[1;1;2147483639;2147483639$z");
+        assert_eq!(&raw_row(&s, 10)[10..], "          ");
+        assert_eq!(&raw_row(&s, 10)[..10], "uvwxyzabcd");
+
+        // Huge DECCRA source and destination do not panic or overflow; off-screen dest is a no-op.
+        let mut s = filled_test_screen();
+        let before: Vec<String> = (0..15).map(|r| raw_row(&s, r)).collect();
+        s.feed(b"\x1b[2147483639;2147483639;2147483639;2147483639;2147483639;2147483639;2147483639;2147483639$v");
+        let after: Vec<String> = (0..15).map(|r| raw_row(&s, r)).collect();
+        assert_eq!(after, before);
+
+        // Huge source bottom/right clips to screen and copies to (1,1).
+        let mut s = filled_test_screen();
+        s.feed(b"\x1b[2;3;2147483639;2147483639;1;1;1;1$v");
+        assert_eq!(&raw_row(&s, 0)[..18], &before[1][2..20]);
+
+        // Huge DCH/ICH/ECH counts clip to the line without overflowing.
+        let mut s = Screen::new(10, 2);
+        s.feed(b"abcdefghij\x1b[1;4H\x1b[2147483639P");
+        assert_eq!(raw_row(&s, 0), "abc       ");
+        let mut s = Screen::new(10, 2);
+        s.feed(b"abcdefghij\x1b[1;4H\x1b[2147483639@");
+        assert_eq!(raw_row(&s, 0), "abc       ");
+        let mut s = Screen::new(10, 2);
+        s.feed(b"abcdefghij\x1b[1;4H\x1b[2147483639X");
+        assert_eq!(raw_row(&s, 0), "abc       ");
+    }
 }

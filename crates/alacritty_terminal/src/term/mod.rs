@@ -22,7 +22,7 @@ use crate::term::color::Colors;
 use crate::vi_mode::{ViModeCursor, ViMotion};
 use crate::vte::ansi::{
     self, Attr, CharsetIndex, Color, CursorShape, CursorStyle, Handler, Hyperlink, KeyboardModes, ModifyOtherKeys,
-    KeyboardModesApplyBehavior, NamedColor, NamedMode, NamedPrivateMode, PrivateMode, Rgb,
+    KeyboardModesApplyBehavior, NamedColor, NamedMode, NamedPrivateMode, PrivateMode, Rect1, Rgb,
     StandardCharset,
 };
 
@@ -1375,6 +1375,74 @@ impl<T> Term<T> {
         self.mark_fully_damaged();
     }
 
+    /// Termurion patch 45: 0-based inclusive bounds for rectangular operations (`DECOM` clips to
+    /// the active margins; otherwise the screen).
+    fn rect_bounds(&self) -> (i64, i64, i64, i64) {
+        let lines = self.screen_lines() as i64;
+        let cols = self.columns() as i64;
+        if self.mode.contains(TermMode::ORIGIN) {
+            let min_row = self.scroll_region.start.0.max(0) as i64;
+            let max_row = (self.scroll_region.end.0 as i64 - 1).min(lines - 1);
+            let (min_col, max_col) = if self.lr_mode {
+                (self.lr_margin.0 as i64, (self.lr_margin.1 as i64).min(cols - 1))
+            } else {
+                (0, cols - 1)
+            };
+            (min_row, max_row, min_col, max_col)
+        } else {
+            (0, lines - 1, 0, cols - 1)
+        }
+    }
+
+    /// Termurion patch 45: resolve 1-based rectangle parameters to 0-based inclusive bounds.
+    fn resolve_rect(&self, r: Rect1) -> Option<(usize, usize, usize, usize)> {
+        let (min_row, max_row, min_col, max_col) = self.rect_bounds();
+        if min_row > max_row || min_col > max_col {
+            return None;
+        }
+        let top1 = if r.top <= 0 { 1 } else { r.top };
+        let left1 = if r.left <= 0 { 1 } else { r.left };
+        let bottom1 = if r.bottom <= 0 { max_row - min_row + 1 } else { r.bottom };
+        let right1 = if r.right <= 0 { max_col - min_col + 1 } else { r.right };
+        if bottom1 < top1 || right1 < left1 {
+            return None;
+        }
+        let top = min_row.saturating_add(top1 - 1);
+        let left = min_col.saturating_add(left1 - 1);
+        let bottom = min_row.saturating_add(bottom1 - 1);
+        let right = min_col.saturating_add(right1 - 1);
+        if top > max_row || left > max_col || bottom < min_row || right < min_col {
+            return None;
+        }
+        let top = top.max(min_row) as usize;
+        let left = left.max(min_col) as usize;
+        let bottom = bottom.min(max_row) as usize;
+        let right = right.min(max_col) as usize;
+        (top <= bottom && left <= right).then_some((top, left, bottom, right))
+    }
+
+    /// Clear wide-character halves split across `[left..=right]` on `line`.
+    fn clear_split_wide_edges(&mut self, line: Line, left: usize, right: usize) {
+        if self.grid[line][Column(left)].flags.contains(Flags::WIDE_CHAR_SPACER) && left > 0 {
+            self.grid[line][Column(left - 1)].clear_wide();
+        }
+        if left == 0 && self.grid[line][Column(0)].flags.contains(Flags::WIDE_CHAR) && line > self.topmost_line() {
+            let last = self.last_column();
+            self.grid[line - 1i32][last].flags.remove(Flags::LEADING_WIDE_CHAR_SPACER);
+        }
+        if self.grid[line][Column(right)].flags.contains(Flags::WIDE_CHAR) && right + 1 < self.columns() {
+            self.grid[line][Column(right + 1)].flags.remove(Flags::WIDE_CHAR_SPACER);
+        }
+    }
+
+    fn finish_rect_mutation(&mut self, top: usize, left: usize, bottom: usize, right: usize) {
+        for row in top..=bottom {
+            self.damage.damage_line(row, left, right);
+        }
+        let range = Line(top as i32)..=Line(bottom as i32);
+        self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+    }
+
     /// Insert a linebreak at the current cursor position.
     #[inline]
     fn wrapline(&mut self)
@@ -1895,15 +1963,19 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn insert_blank(&mut self, count: usize) {
+        // Termurion patch 38: outside the left and right margins ICH does nothing.
+        if self.lr_active() && !self.cursor_in_lr() {
+            return;
+        }
+        // Termurion patch 45: ICH right after printing in the last column cancels pending wrap
+        // and acts on the last column, matching xterm (iTerm2 86296f248).
+        self.grid.cursor.input_needs_wrap = false;
+
         let cursor = &self.grid.cursor;
         let bg = cursor.template.bg;
 
         // Termurion patch 38: inside the left and right margins the line ends at the right margin.
         let columns = if self.lr_active() && self.cursor_in_lr() { self.lr_margin.1 + 1 } else { self.columns() };
-        // Termurion patch 38: outside the left and right margins ICH does nothing.
-        if self.lr_active() && !self.cursor_in_lr() {
-            return;
-        }
         let cursor = &self.grid.cursor;
 
         // Ensure inserting within terminal bounds
@@ -2313,12 +2385,19 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn erase_chars(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        // Termurion patch 45: ECH has no margin check and cancels pending wrap, acting on the
+        // last column, matching xterm (iTerm2 86296f248).
+        self.grid.cursor.input_needs_wrap = false;
         let cursor = &self.grid.cursor;
 
         trace!("Erasing chars: count={}, col={}", count, cursor.point.column);
 
         let start = cursor.point.column;
-        let end = cmp::min(start + count, Column(self.columns()));
+        let count = cmp::min(count, self.columns().saturating_sub(start.0));
+        let end = start + count;
 
         // Cleared cells have current background color set.
         let bg = self.grid.cursor.template.bg;
@@ -2338,6 +2417,9 @@ impl<T: EventListener> Handler for Term<T> {
         if self.lr_active() && !self.cursor_in_lr() {
             return;
         }
+        // Termurion patch 45: DCH right after printing in the last column cancels pending wrap
+        // and acts on the last column, matching xterm (iTerm2 86296f248).
+        self.grid.cursor.input_needs_wrap = false;
         let cursor = &self.grid.cursor;
         let bg = cursor.template.bg;
 
@@ -3219,6 +3301,121 @@ impl<T: EventListener> Handler for Term<T> {
     fn text_area_size_chars(&mut self) {
         let text = format!("\x1b[8;{};{}t", self.screen_lines(), self.columns());
         self.event_proxy.send_event(Event::PtyWrite(text));
+    }
+
+    #[inline]
+    fn copy_rect(&mut self, src: Rect1, dst_top: i64, dst_left: i64) {
+        if self.emulation_level < 400 {
+            return;
+        }
+        let Some((src_top, src_left, src_bottom, src_right)) = self.resolve_rect(src) else {
+            return;
+        };
+        let (min_row, max_row, min_col, max_col) = self.rect_bounds();
+        let dst_top1 = if dst_top <= 0 { 1 } else { dst_top };
+        let dst_left1 = if dst_left <= 0 { 1 } else { dst_left };
+        let dst_y = min_row.saturating_add(dst_top1 - 1);
+        let dst_x = min_col.saturating_add(dst_left1 - 1);
+        if dst_y > max_row || dst_x > max_col {
+            return;
+        }
+        let dst_y = dst_y as usize;
+        let dst_x = dst_x as usize;
+        let copy_rows = (src_bottom - src_top + 1).min(max_row as usize - dst_y + 1);
+        let copy_cols = (src_right - src_left + 1).min(max_col as usize - dst_x + 1);
+        if copy_rows == 0 || copy_cols == 0 {
+            return;
+        }
+
+        // Snapshot through a temporary buffer so overlapping source and destination copy cleanly.
+        let mut buf = Vec::with_capacity(copy_rows * copy_cols);
+        for r in 0..copy_rows {
+            let line = Line((src_top + r) as i32);
+            for c in 0..copy_cols {
+                let mut cell = self.grid[line][Column(src_left + c)].clone();
+                cell.flags.remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
+                let cut_left = c == 0 && cell.flags.contains(Flags::WIDE_CHAR_SPACER);
+                let cut_right = c + 1 == copy_cols && cell.flags.contains(Flags::WIDE_CHAR);
+                if cut_left || cut_right {
+                    cell = Cell::from(cell.bg);
+                }
+                buf.push(cell);
+            }
+        }
+
+        let dst_right = dst_x + copy_cols - 1;
+        let mut iter = buf.into_iter();
+        for r in 0..copy_rows {
+            let line = Line((dst_y + r) as i32);
+            self.clear_split_wide_edges(line, dst_x, dst_right);
+            self.grid[line].time = self.stamp;
+            self.grid[line].alt = false;
+            for c in dst_x..=dst_right {
+                if let Some(cell) = iter.next() {
+                    self.grid[line][Column(c)] = cell;
+                }
+            }
+        }
+        self.finish_rect_mutation(dst_y, dst_x, dst_y + copy_rows - 1, dst_right);
+    }
+
+    #[inline]
+    fn fill_rect(&mut self, ch: u32, r: Rect1) {
+        if self.emulation_level < 400 {
+            return;
+        }
+        // Only printable GL (32..=126) and GR (160..=255) codes fill, checked before narrowing.
+        if ch < 32 || (ch > 126 && ch < 160) || ch > 255 {
+            return;
+        }
+        let Some(ch) = char::from_u32(ch) else {
+            return;
+        };
+        let Some((top, left, bottom, right)) = self.resolve_rect(r) else {
+            return;
+        };
+        let mapped = self.grid.cursor.charsets[self.active_charset].map(ch);
+        let template = &self.grid.cursor.template;
+        let fill = Cell {
+            c: mapped,
+            fg: template.fg,
+            bg: template.bg,
+            flags: template.flags,
+            extra: template.extra.clone(),
+        };
+        for row_idx in top..=bottom {
+            let line = Line(row_idx as i32);
+            self.clear_split_wide_edges(line, left, right);
+            self.grid[line].time = self.stamp;
+            self.grid[line].alt = false;
+            for cell in &mut self.grid[line][Column(left)..Column(right + 1)] {
+                *cell = fill.clone();
+            }
+        }
+        self.finish_rect_mutation(top, left, bottom, right);
+    }
+
+    #[inline]
+    fn erase_rect(&mut self, r: Rect1) {
+        if self.emulation_level < 400 {
+            return;
+        }
+        let Some((top, left, bottom, right)) = self.resolve_rect(r) else {
+            return;
+        };
+        let bg = self.grid.cursor.template.bg;
+        let whole_cols = left == 0 && right + 1 == self.columns();
+        for row_idx in top..=bottom {
+            let line = Line(row_idx as i32);
+            self.clear_split_wide_edges(line, left, right);
+            if whole_cols {
+                self.grid[line].alt = false;
+            }
+            for cell in &mut self.grid[line][Column(left)..Column(right + 1)] {
+                *cell = bg.into();
+            }
+        }
+        self.finish_rect_mutation(top, left, bottom, right);
     }
 }
 

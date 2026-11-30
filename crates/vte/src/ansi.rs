@@ -745,6 +745,24 @@ pub trait Handler {
 
     // Set SCP control.
     fn set_scp(&mut self, _char_path: ScpCharPath, _update_mode: ScpUpdateMode) {}
+
+    /// DECCRA - Copy rectangular area.
+    fn copy_rect(&mut self, _src: Rect1, _dst_top: i64, _dst_left: i64) {}
+
+    /// DECFRA - Fill rectangular area.
+    fn fill_rect(&mut self, _ch: u32, _r: Rect1) {}
+
+    /// DECERA - Erase rectangular area.
+    fn erase_rect(&mut self, _r: Rect1) {}
+}
+
+/// 1-based rectangle parameters before clipping (0 means omitted / default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rect1 {
+    pub top: i64,
+    pub left: i64,
+    pub bottom: i64,
+    pub right: i64,
 }
 
 bitflags! {
@@ -1794,8 +1812,42 @@ where
                 handler.pop_keyboard_modes(next_param_or(1));
             },
             ('u', []) => handler.restore_cursor_position(),
+            ('v', [b'$']) => {
+                // DECCRA: CSI Pts;Pls;Pbs;Prs;Pps;Ptd;Pld;Ppd $ v (page parameters ignored).
+                let src = Rect1 {
+                    top: i64::from(next_param_or(1)),
+                    left: i64::from(next_param_or(1)),
+                    bottom: i64::from(next_param_or(0)),
+                    right: i64::from(next_param_or(0)),
+                };
+                let _src_page = next_param_or(1);
+                let dst_top = i64::from(next_param_or(1));
+                let dst_left = i64::from(next_param_or(1));
+                handler.copy_rect(src, dst_top, dst_left);
+            },
             ('X', []) => handler.erase_chars(next_param_or(1) as usize),
+            ('x', [b'$']) => {
+                // DECFRA: CSI Pch;Pt;Pl;Pb;Pr $ x.
+                let ch = u32::from(next_param_or(0));
+                let r = Rect1 {
+                    top: i64::from(next_param_or(1)),
+                    left: i64::from(next_param_or(1)),
+                    bottom: i64::from(next_param_or(0)),
+                    right: i64::from(next_param_or(0)),
+                };
+                handler.fill_rect(ch, r);
+            },
             ('Z', []) => handler.move_backward_tabs(next_param_or(1)),
+            ('z', [b'$']) => {
+                // DECERA: CSI Pt;Pl;Pb;Pr $ z.
+                let r = Rect1 {
+                    top: i64::from(next_param_or(1)),
+                    left: i64::from(next_param_or(1)),
+                    bottom: i64::from(next_param_or(0)),
+                    right: i64::from(next_param_or(0)),
+                };
+                handler.erase_rect(r);
+            },
             _ => unhandled!(),
         }
     }
