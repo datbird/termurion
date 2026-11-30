@@ -250,8 +250,9 @@ impl Controller {
         expired || changed
     }
 
-    /// Records a progress protocol state (`progressProtocolDidReport:`); only explicit OSC 9;4
-    /// (and `set_status` `progress`) belong here, never screen reset or bar timeout.
+    /// Records a progress protocol state (`progressProtocolDidReport:`); explicit OSC 9;4,
+    /// `set_status` `progress`, and `expire_progress` (15-second bar timeout) belong here,
+    /// never screen reset.
     pub fn progress_protocol_did_report(&mut self, status: &Status, p: crate::progress::Progress, now: std::time::Instant) {
         if !Self::ends_operation(p) {
             self.progress_was_running = true;
@@ -648,5 +649,29 @@ mod tests {
 
         let arrange = include_str!("app/arrange_ui.rs");
         assert!(arrange.contains("save_tab_status") && arrange.contains("load_tab_status") && arrange.contains("restore_tab_status"));
+    }
+
+    #[test]
+    fn expire_progress_expires_an_expiring_status() {
+        use std::time::{Duration, Instant};
+        let mut sc = Screen::new(20, 4);
+        sc.feed(b"\x1b]21337;status=working;expires-on=progress-end;then-status=idle\x07\x1b]9;4;3\x07");
+        let generation = sc.progress_gen;
+        assert!(sc.expire_progress(crate::progress::Progress::Indeterminate, generation));
+        let deadline = sc.tab_status_deadline().expect("15-second bar timeout arms progress-end expiration");
+        assert!(!sc.tick_tab_status(deadline - Duration::from_secs(1)));
+        assert_eq!(sc.tab_status.status.as_deref(), Some("working"));
+        assert!(sc.tick_tab_status(deadline + Duration::from_millis(1)));
+        assert_eq!(sc.tab_status.status.as_deref(), Some("idle"));
+        assert_eq!(sc.tab_status.expires_on, None);
+
+        // App::about_to_wait runs tick_tab_status after tick_progress so a timeout-armed
+        // deadline is included in other_dues.
+        let app = include_str!("app/mod.rs");
+        let progress_pos = app.find("self.tick_progress();").unwrap();
+        let tab_status_pos = app.find("let tab_status_due = self.tick_tab_status();").unwrap();
+        let dues_pos = app.find("let other_dues =").unwrap();
+        assert!(progress_pos < tab_status_pos && tab_status_pos < dues_pos);
+        let _ = Instant::now();
     }
 }

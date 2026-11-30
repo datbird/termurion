@@ -82,16 +82,6 @@ fn done(r: Result<Value, String>) -> HostOutcome {
     }
 }
 
-/// `set_status`'s fields as tab status pairs (`BF/SetStatusBuiltInFunction.swift:40-104`).
-fn status_pairs(args: &BTreeMap<String, Value>) -> Result<Vec<(String, String)>, String> {
-    bf::parse_set_status(args).map(|p| p.pairs)
-}
-
-/// `set_status`'s `background_tasks` argument, when it is given as a number.
-fn background_tasks_arg(args: &BTreeMap<String, Value>) -> Option<i64> {
-    args.get("background_tasks").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
-}
-
 /// An id argument as text (a number from a tab scope's `id` too).
 fn id_text(v: &Value) -> Option<String> {
     match v {
@@ -592,6 +582,14 @@ fn dialog_token(d: &Dialog) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status_pairs(args: &BTreeMap<String, Value>) -> Result<Vec<(String, String)>, String> {
+        bf::parse_set_status(args).map(|p| p.pairs)
+    }
+
+    fn background_tasks_arg(args: &BTreeMap<String, Value>) -> Option<i64> {
+        args.get("background_tasks").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+    }
 
     #[test]
     fn background_tasks_follow_iterm2() {

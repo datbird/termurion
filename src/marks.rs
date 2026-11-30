@@ -1236,6 +1236,7 @@ impl Screen {
             return false;
         }
         self.set_progress(crate::progress::Progress::Stopped);
+        self.tab_status_progress_reported(crate::progress::Progress::Stopped);
         true
     }
 

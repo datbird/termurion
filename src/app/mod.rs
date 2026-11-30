@@ -8597,8 +8597,6 @@ impl ApplicationHandler<UserEvent> for App {
         self.tick_bell();
         let badge_due = self.tick_badge();
         let activity = self.tick_activity();
-        let tab_status_due = self.tick_tab_status();
-        self.tick_status_change();
         let idle_codes = self.tick_idle_codes();
         let status_bars = self.tick_status_bars();
         let notes_due = self.tick_notes();
@@ -8714,6 +8712,8 @@ impl ApplicationHandler<UserEvent> for App {
         let restart_due = self.tick_restarts();
         self.tick_progress();
         let progress_due = self.progress_wake();
+        let tab_status_due = self.tick_tab_status();
+        self.tick_status_change();
         self.log_tick();
         self.archive_tick();
         let sleep_due = self.recompute_sleep(Instant::now());
