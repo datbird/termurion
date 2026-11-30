@@ -347,14 +347,35 @@ impl WgpuDraw {
     /// Draws `list` into `view`. `raw` is a non-sRGB view of the same target for the fade pass
     /// (see `Renderer::draw_with`).
     pub fn run(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, list: &DrawList, up: &Uploads, view: &wgpu::TextureView, raw: Option<&wgpu::TextureView>) -> Result<(), String> {
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        self.encode(device, queue, &mut encoder, list, up, view, raw, None)?;
+        self.uploads.submit(queue, Some(encoder.finish()));
+        Ok(())
+    }
+
+    /// Records `list` and its uploads into `encoder` without submitting. Returns true if `after`
+    /// ran inside the main render pass (skipped when a fade pass follows, so the caller runs it
+    /// after the fade).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        list: &DrawList,
+        up: &Uploads,
+        view: &wgpu::TextureView,
+        raw: Option<&wgpu::TextureView>,
+        after: Option<&mut dyn FnMut(&mut wgpu::RenderPass<'static>)>,
+    ) -> Result<bool, String> {
         if self.quad_uniform != Some(list.quad_uniform) {
-            self.uploads.write(device, &self.quads.uniform, 0, bytemuck::cast_slice(&list.quad_uniform));
+            self.uploads.write_into(device, encoder, &self.quads.uniform, 0, bytemuck::cast_slice(&list.quad_uniform));
             self.quad_uniform = Some(list.quad_uniform);
         }
         for w in &up.buffers {
             match w {
                 BufferWrite::Grow { which, size } => self.bufs[which.index()].buf = GpuVec::alloc(device, *size),
-                BufferWrite::Quads { which, offset, bytes } => self.uploads.write(device, &self.bufs[which.index()].buf, *offset, up.bytes_of(bytes)),
+                BufferWrite::Quads { which, offset, bytes } => self.uploads.write_into(device, encoder, &self.bufs[which.index()].buf, *offset, up.bytes_of(bytes)),
             }
         }
         // The glyphs the CPU placed, the rows' slots and table, then this frame's glyph instances.
@@ -370,7 +391,7 @@ impl WgpuDraw {
         let quads = |which: QuadBuf, verts: u32| self.bufs[which.index()].buf.slice(..verts as u64 * QUAD_STRIDE);
         let pictures = |which: QuadBuf, list: &[ImageDraw]| self.bufs[which.index()].buf.slice(..list.len() as u64 * 6 * IMAGE_STRIDE);
 
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+        let mut ran_after = false;
         {
             let [r, g, b, a] = list.clear;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -416,6 +437,13 @@ impl WgpuDraw {
                 pass.set_vertex_buffer(0, quads(QuadBuf::Over, list.over.end));
                 pass.draw(list.over.clone(), 0..1);
             }
+            if list.fade.is_none()
+                && let Some(after) = after
+            {
+                let mut pass = pass.forget_lifetime();
+                after(&mut pass);
+                ran_after = true;
+            }
         }
         // A fading window: the whole target, premultiplied, scaled by the fade, in a pass of its own
         // on the non-sRGB view.
@@ -447,7 +475,6 @@ impl WgpuDraw {
             pass.set_vertex_buffer(0, quads(QuadBuf::Cover, 6));
             pass.draw(0..6, 0..1);
         }
-        self.uploads.submit(queue, Some(encoder.finish()));
-        Ok(())
+        Ok(ran_after)
     }
 }

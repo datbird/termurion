@@ -87,25 +87,29 @@ pub struct Acquire {
     pub dropped: bool,
 }
 
-/// What the in-window menu bar draws on, over the frame and before the present (Linux).
+/// Two-phase in-window menu bar overlay (Linux): prepared into the frame's command encoder before
+/// the render pass, drawn inside the final pass (or a pass in the same encoder), then cleaned up
+/// after the single `queue.submit`.
 #[cfg(not(target_os = "macos"))]
-pub struct Overlay<'a> {
-    pub device: &'a wgpu::Device,
-    pub queue: &'a wgpu::Queue,
-    pub target: &'a wgpu::TextureView,
-    pub format: wgpu::TextureFormat,
-    pub size: (u32, u32),
+pub trait WindowOverlay {
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) -> (Option<String>, Vec<wgpu::CommandBuffer>);
+    fn render(&self, pass: &mut wgpu::RenderPass<'static>, size: (u32, u32));
+    fn finish(&mut self);
 }
 
 /// macOS has no in-window bar (the menu is the system's): nothing to draw on.
 #[cfg(target_os = "macos")]
-pub struct Overlay<'a> {
-    pub size: (u32, u32),
-    _frame: std::marker::PhantomData<&'a ()>,
-}
+pub trait WindowOverlay {}
 
 /// Draws over a frame and answers the menu item chosen.
-pub type OverlayDraw<'a> = &'a mut dyn FnMut(&Overlay<'_>) -> Option<String>;
+pub type OverlayDraw<'a> = &'a mut dyn WindowOverlay;
 
 /// What a display link tick asks for (`WindowGpu::take_display_tick`).
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -187,7 +191,7 @@ impl WgpuWindow {
         let format = pick_format(&caps).ok_or("the surface offers no format")?;
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_DST),
             format,
             width: size.width.max(1),
             height: size.height.max(1),
@@ -319,8 +323,9 @@ impl WgpuWindow {
         self.draw_into(Target::Surface(texture), frame, fx, overlay)
     }
 
-    /// Draws `frame` into a drawable, lets `overlay` draw over it, and presents it.
-    fn draw_into(&mut self, target: Target, frame: &Frame, fx: Option<FxFrame<'_>>, overlay: Option<OverlayDraw<'_>>) -> Result<Drawn, RenderError> {
+    /// Draws `frame` into a drawable, lets `overlay` draw over it in the same command buffer and
+    /// submit, and presents it.
+    fn draw_into(&mut self, target: Target, frame: &Frame, fx: Option<FxFrame<'_>>, mut overlay: Option<OverlayDraw<'_>>) -> Result<Drawn, RenderError> {
         let texture = target.texture();
         let (w, h) = (self.config.width, self.config.height);
         let fx = fx.filter(|_| self.chain.is_some());
@@ -330,25 +335,71 @@ impl WgpuWindow {
         let view = (!fx_raw || bar_draws).then(|| texture.create_view(&wgpu::TextureViewDescriptor::default()));
         // The non-sRGB view a fade needs on an sRGB target; no fade, no view.
         let raw = self.config.view_formats.first().filter(|_| frame.fade < 1.0).map(|f| texture.create_view(&wgpu::TextureViewDescriptor { format: Some(*f), ..Default::default() }));
+        let copy_dst = self.config.usage.contains(wgpu::TextureUsages::COPY_DST);
         let draw_start = self.timing.then(Instant::now);
-        let kept = match (fx, self.chain.as_mut()) {
+        let on = self.on().clone();
+        let mut encoder = on.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
+        let (bar, bar_extra) = match overlay.as_deref_mut() {
+            Some(ov) => ov.prepare(&on.device, &on.queue, &mut encoder, self.config.format, (w, h)),
+            None => (None, Vec::new()),
+        };
+        let (kept, ran_overlay) = match (fx, self.chain.as_mut()) {
             (Some(fx), Some(chain)) => {
                 // The passes write the window through its non-sRGB view (set_effect made sure it has one).
                 // A frame shades only its region (`draw_fx_for`); a frame whose own region is
                 // full tells the chain no next frame can, so it skips the kept output.
                 chain.keep_output(fx.keep_output);
-                // Without view formats (OpenGL) the chain's last copy writes the window's own view.
-                let out = if chain.wants_raw_out() { texture.create_view(&wgpu::TextureViewDescriptor { format: Some(render_fx_gpu::raw_format(self.config.format)), ..Default::default() }) } else { view.clone().expect("made unless the chain writes the raw view") };
-                self.renderer.draw_fx_for(frame, chain, fx.uniforms, &out, w, h, fx.same_scene, fx.region)
+                // Without view formats (OpenGL) the chain's last copy writes the window's own sRGB view,
+                // so the menu bar can draw inside that exact same render pass.
+                let wants_raw = chain.wants_raw_out();
+                let out = if wants_raw { texture.create_view(&wgpu::TextureViewDescriptor { format: Some(render_fx_gpu::raw_format(self.config.format)), ..Default::default() }) } else { view.clone().expect("made unless the chain writes the raw view") };
+                let out_tex = (wants_raw && copy_dst).then_some(texture);
+                let mut draw_bar = |rp: &mut wgpu::RenderPass<'static>| {
+                    if let Some(ov) = overlay.as_deref() {
+                        ov.render(rp, (w, h));
+                    }
+                };
+                let after = (!wants_raw && bar_draws).then_some(&mut draw_bar as &mut dyn FnMut(&mut wgpu::RenderPass<'static>));
+                match self.renderer.draw_fx_into(frame, chain, fx.uniforms, &out, out_tex, w, h, fx.same_scene, fx.region, &mut encoder, after) {
+                    Ok(ran) => (Ok(()), ran),
+                    Err(e) => (Err(e), false),
+                }
             }
-            _ => self.renderer.draw_with(frame, view.as_ref().expect("made without effects"), raw.as_ref(), w, h),
+            _ => {
+                let mut draw_bar = |rp: &mut wgpu::RenderPass<'static>| {
+                    if let Some(ov) = overlay.as_deref() {
+                        ov.render(rp, (w, h));
+                    }
+                };
+                let after = bar_draws.then_some(&mut draw_bar as &mut dyn FnMut(&mut wgpu::RenderPass<'static>));
+                match self.renderer.draw_with_into(frame, view.as_ref().expect("made without effects"), raw.as_ref(), w, h, &mut encoder, after) {
+                    Ok(ran) => (Ok(()), ran),
+                    Err(e) => (Err(e), false),
+                }
+            }
         };
+        if kept.is_ok()
+            && !ran_overlay
+            && let Some(ov) = overlay.as_deref()
+        {
+            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("menu bar"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: view.as_ref().expect("made when the bar draws"), depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut pass = pass.forget_lifetime();
+            ov.render(&mut pass, (w, h));
+        }
+        if kept.is_ok() {
+            self.renderer.submit_uploads(bar_extra.into_iter().chain(Some(encoder.finish())));
+        }
+        if let Some(ov) = overlay.as_deref_mut() {
+            ov.finish();
+        }
         let draw = draw_start.map(|t| t.elapsed());
-        // The menu bar and any open menu go over the terminal, on the same frame.
-        let bar = overlay.and_then(|paint| {
-            let on = self.on();
-            paint(&Overlay { device: &on.device, queue: &on.queue, target: view.as_ref().expect("made when the bar draws"), format: self.config.format, size: (w, h) })
-        });
         let present_start = self.timing.then(Instant::now);
         match target {
             Target::Surface(t) => self.on().queue.present(t),
@@ -421,7 +472,8 @@ impl WgpuWindow {
         let old = &self.config;
         let alpha_mode = if caps.alpha_modes.contains(&old.alpha_mode) { old.alpha_mode } else { crate::transparency::pick_alpha_mode(&caps.alpha_modes, false) };
         let view_formats = if target.is_some() && format.is_srgb() && render_fx_gpu::view_formats_supported(&on.adapter) { vec![format.remove_srgb_suffix()] } else { vec![] };
-        self.config = wgpu::SurfaceConfiguration { format, alpha_mode, view_formats, ..self.config.clone() };
+        let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_DST);
+        self.config = wgpu::SurfaceConfiguration { usage, format, alpha_mode, view_formats, ..self.config.clone() };
         surface.configure(&on.device, &self.config);
         // The atlas, rows and spare lists start over with the backend (`Renderer::rebuild_gpu`).
         self.renderer.rebuild_gpu(&on.device, &on.queue, format);

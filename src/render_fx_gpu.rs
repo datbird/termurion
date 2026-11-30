@@ -5,6 +5,8 @@
 
 #[cfg(not(target_os = "macos"))]
 use std::borrow::Cow;
+#[cfg(not(target_os = "macos"))]
+use wgpu::util::DeviceExt;
 
 #[cfg(not(target_os = "macos"))]
 use crate::render_fx::{Compiled, Layout, RegionTerm, Uniforms, uniform_layout};
@@ -20,23 +22,6 @@ fn vs_main(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
 }
 ";
 
-#[cfg(not(target_os = "macos"))]
-/// Where the card cannot view one texture in two formats (OpenGL): the frame's sRGB texture is
-/// read back to linear by the sampler, so this pass stores it sRGB-encoded in a plain texture,
-/// the same bytes the raw view would have shown the shaders.
-const DECODE: &str = "
-@group(0) @binding(0) var src: texture_2d<f32>;
-fn enc(c: f32) -> f32 {
-    if c <= 0.0031308 { return c * 12.92; }
-    return 1.055 * pow(c, 1.0 / 2.4) - 0.055;
-}
-@fragment
-fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
-    let c = textureLoad(src, vec2<i32>(p.xy), 0);
-    return vec4<f32>(enc(c.r), enc(c.g), enc(c.b), c.a);
-}
-";
-
 /// The kept output into the window, byte for byte: no filtering and no color conversion.
 pub(crate) const COPY: &str = "
 @group(0) @binding(0) var src: texture_2d<f32>;
@@ -47,18 +32,47 @@ fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 ";
 
 #[cfg(not(target_os = "macos"))]
-/// The other way, into the window's sRGB view: the stored values are decoded to linear here and
-/// the card encodes them again on the write, so the window gets the bytes the chain made.
-const ENCODE: &str = "
+/// `COPY` forcing alpha to 1.0 (opaque window), so all four channels write and `LoadOp::DontCare` is safe.
+const COPY_OPAQUE: &str = "
 @group(0) @binding(0) var src: texture_2d<f32>;
+@fragment
+fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(p.xy), 0);
+    return vec4<f32>(c.rgb, 1.0);
+}
+";
+
+#[cfg(not(target_os = "macos"))]
+/// Without view formats (OpenGL): copies raw sRGB bytes into the window's sRGB view by decoding
+/// each 8-bit channel through a 256-entry precomputed LUT so the card encodes the exact same bytes
+/// back on write (zero `pow()` per pixel).
+const ENCODE_ALPHA: &str = "
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> lut: array<vec4<f32>, 64>;
 fn dec(c: f32) -> f32 {
-    if c <= 0.04045 { return c / 12.92; }
-    return pow((c + 0.055) / 1.055, 2.4);
+    let i = min(u32(c * 255.0 + 0.5), 255u);
+    return lut[i >> 2u][i & 3u];
 }
 @fragment
 fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
     let c = textureLoad(src, vec2<i32>(p.xy), 0);
     return vec4<f32>(dec(c.r), dec(c.g), dec(c.b), c.a);
+}
+";
+
+#[cfg(not(target_os = "macos"))]
+/// `ENCODE_ALPHA` forcing alpha to 1.0 (opaque window), so `LoadOp::DontCare` is safe.
+const ENCODE_OPAQUE: &str = "
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> lut: array<vec4<f32>, 64>;
+fn dec(c: f32) -> f32 {
+    let i = min(u32(c * 255.0 + 0.5), 255u);
+    return lut[i >> 2u][i & 3u];
+}
+@fragment
+fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(p.xy), 0);
+    return vec4<f32>(dec(c.r), dec(c.g), dec(c.b), 1.0);
 }
 ";
 
@@ -71,11 +85,12 @@ pub fn view_formats_supported(adapter: &wgpu::Adapter) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
-/// The two copy passes of a chain that has no second view (`Chain::without_view_formats`).
+/// The encode pass of a chain that has no second view (`Chain::without_view_formats`).
+/// Frame-to-raw copy uses `copy_texture_to_texture` (no shader).
 struct Blits {
     layout: wgpu::BindGroupLayout,
-    decode: wgpu::RenderPipeline,
     encode: wgpu::RenderPipeline,
+    lut: wgpu::Buffer,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -97,11 +112,11 @@ struct Target {
 
 #[cfg(not(target_os = "macos"))]
 /// Without view formats: the frame in the window's format, and two plain textures the passes
-/// read and write (the first holds the decoded frame).
+/// read and write (the first receives the raw bytes of `frame_tex` via `copy_texture_to_texture`).
 struct Plain {
-    _frame_tex: wgpu::Texture,
+    frame_tex: wgpu::Texture,
     frame: wgpu::TextureView,
-    _textures: [wgpu::Texture; 2],
+    textures: [wgpu::Texture; 2],
     raw: [wgpu::TextureView; 2],
 }
 
@@ -168,7 +183,7 @@ pub enum Shade<'a> {
 #[cfg(not(target_os = "macos"))]
 /// The chain's kept output (raw format, window size) and the copy that puts it in the window.
 struct Kept {
-    _texture: wgpu::Texture,
+    texture: wgpu::Texture,
     view: wgpu::TextureView,
     /// With view formats: the copy into the window's raw view and its bind group (without view
     /// formats the encode copy reads `view` instead).
@@ -258,43 +273,56 @@ impl Chain {
     }
 
     /// For a card that cannot view a texture in a second format (`view_formats_supported` false):
-    /// the frame is drawn in the window's format and copied into plain textures for the shaders,
-    /// and the result is copied into the window's own view. A window format with no sRGB suffix
-    /// needs no copies.
+    /// the frame is drawn in the window's format, copied byte-for-byte into plain textures for the
+    /// shaders, and the result is encoded into the window's sRGB view via a 256-entry LUT.
+    /// A window format with no sRGB suffix needs no copies.
     pub fn without_view_formats(mut self, device: &wgpu::Device) -> Chain {
         if self.format == raw_format(self.format) {
             return self;
         }
+        let srgb_lut: [f32; 256] = std::array::from_fn(|i| {
+            let c = i as f32 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        });
+        let lut = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("render_fx srgb lut"),
+            contents: bytemuck::cast_slice(&srgb_lut),
+            usage: wgpu::BufferUsages::UNIFORM,
+        });
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("render_fx copy"),
-            entries: &[wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
-                count: None,
-            }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("render_fx copy"), bind_group_layouts: &[Some(&layout)], ..Default::default() });
         let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("render_fx vertex"), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VERTEX)) });
-        let pipe = |src: &'static str, format: wgpu::TextureFormat, write_mask: wgpu::ColorWrites| {
-            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("render_fx copy"), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)) });
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("render_fx copy"),
-                layout: Some(&pl),
-                vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-                fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask })] }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        // The window keeps its alpha only when the last pass would have kept it.
-        let out_mask = if self.keep_alpha { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::COLOR };
-        let decode = pipe(DECODE, raw_format(self.format), wgpu::ColorWrites::ALL);
-        let encode = pipe(ENCODE, self.format, out_mask);
-        self.blits = Some(Blits { layout, decode, encode });
+        // Always write all channels (forcing alpha = 1.0 when !keep_alpha) so LoadOp::DontCare is sound.
+        let src = if self.keep_alpha { ENCODE_ALPHA } else { ENCODE_OPAQUE };
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("render_fx copy"), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)) });
+        let encode = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("render_fx copy"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format: self.format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        self.blits = Some(Blits { layout, encode, lut });
         self.targets.clear();
         self.binds.clear();
         self.copy_binds.clear();
@@ -378,12 +406,12 @@ impl Chain {
             })
         };
         let both = wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING;
-        let frame_tex = make("render_fx frame", format, both);
-        let a = make("render_fx plain", raw_format(format), both);
+        let frame_tex = make("render_fx frame", format, both | wgpu::TextureUsages::COPY_SRC);
+        let a = make("render_fx plain", raw_format(format), both | wgpu::TextureUsages::COPY_DST);
         let b = make("render_fx plain", raw_format(format), both);
         let frame = frame_tex.create_view(&Default::default());
         let raw = [a.create_view(&Default::default()), b.create_view(&Default::default())];
-        Plain { _frame_tex: frame_tex, frame, _textures: [a, b], raw }
+        Plain { frame_tex, frame, textures: [a, b], raw }
     }
 
     /// The views the renderer draws the frame into this frame (made again on a resize):
@@ -471,7 +499,7 @@ impl Chain {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: raw_format(self.format),
-            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -479,18 +507,15 @@ impl Chain {
             // The pipeline outlives a resize; only its bind group follows the texture.
             let (layout, pipeline) = match self.kept.take().and_then(|k| k.copy) {
                 Some((l, p, _)) => (l, p),
-                None => {
-                    let out_mask = if self.keep_alpha { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::COLOR };
-                    copy_pipeline(device, raw_format(self.format), out_mask)
-                }
+                None => copy_pipeline(device, raw_format(self.format), self.keep_alpha),
             };
             let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("render_fx kept"), layout: &layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }] });
             (layout, pipeline, bind)
         });
         let keep_alpha = self.keep_alpha;
         let (fill_layout, _, _) = self.fill.get_or_insert_with(|| {
-            let (layout, all) = copy_pipeline(device, raw_format(self.format), wgpu::ColorWrites::ALL);
-            let last = if keep_alpha { all.clone() } else { copy_pipeline_with(device, &layout, raw_format(self.format), wgpu::ColorWrites::COLOR) };
+            let (layout, all) = copy_pipeline(device, raw_format(self.format), true);
+            let last = if keep_alpha { all.clone() } else { copy_pipeline_with(device, &layout, raw_format(self.format), false) };
             (layout, all, last)
         });
         let first_input = match &self.plain {
@@ -498,15 +523,18 @@ impl Chain {
             _ => &self.targets[0].raw,
         };
         let fill = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("render_fx fill"), layout: fill_layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(first_input) }] });
-        self.kept = Some(Kept { _texture: texture, view, copy, fill });
+        self.kept = Some(Kept { texture, view, copy, fill });
         self.kept_made += 1;
     }
 
-    /// One copy pass from `src` into `dst`.
-    fn blit(encoder: &mut wgpu::CommandEncoder, bind: &wgpu::BindGroup, pipeline: &wgpu::RenderPipeline, dst: &wgpu::TextureView) {
+    /// One full-screen overwrite copy pass from `src` into `dst`. Optional `after` draws into the
+    /// same render pass (the Linux in-window menu bar on OpenGL, avoiding a second pass and submit).
+    fn blit(encoder: &mut wgpu::CommandEncoder, bind: &wgpu::BindGroup, pipeline: &wgpu::RenderPipeline, dst: &wgpu::TextureView, after: Option<&mut dyn FnMut(&mut wgpu::RenderPass<'static>)>) {
+        // SAFETY: the full-screen triangle writes all four channels of every pixel before store or overlay.
+        let load = wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() });
         let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("render_fx copy"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: dst, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store } })],
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: dst, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
             depth_stencil_attachment: None,
             timestamp_writes: None,
             occlusion_query_set: None,
@@ -515,6 +543,10 @@ impl Chain {
         rp.set_pipeline(pipeline);
         rp.set_bind_group(0, bind, &[]);
         rp.draw(0..3, 0..1);
+        if let Some(after) = after {
+            let mut rp = rp.forget_lifetime();
+            after(&mut rp);
+        }
     }
 
     /// Makes the bind groups for the textures just made: the passes read the same views every
@@ -544,9 +576,15 @@ impl Chain {
         self.copy_binds = match plain {
             Some((b, p)) => {
                 let last = self.passes.len().saturating_sub(1);
-                let make = |src: &wgpu::TextureView| device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("render_fx copy"), layout: &b.layout, entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(src) }] });
                 let result = self.kept.as_ref().map_or(&p.raw[(last + 1) % 2], |k| &k.view);
-                vec![make(&p.frame), make(result)]
+                vec![device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("render_fx copy"),
+                    layout: &b.layout,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(result) },
+                        wgpu::BindGroupEntry { binding: 1, resource: b.lut.as_entire_binding() },
+                    ],
+                })]
             }
             None => Vec::new(),
         };
@@ -583,6 +621,37 @@ impl Chain {
         if self.targets.is_empty() && self.plain.is_none() {
             return;
         }
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("render_fx") });
+        self.encode_with(device, queue, uploads.as_deref_mut(), &mut encoder, uniforms, out, None, shade, None);
+        match uploads {
+            Some(up) => {
+                up.submit(queue, [encoder.finish()]);
+            }
+            None => {
+                queue.submit([encoder.finish()]);
+            }
+        }
+    }
+
+    /// Records the chain's uniform uploads and passes into `encoder` without submitting.
+    /// Returns true if `after_out` was already invoked inside the final pass on `out`
+    /// (OpenGL `without_view_formats` blit, or a non-raw pass writing `out`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_with(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut uploads: Option<&mut glyphon::UploadBelt>,
+        encoder: &mut wgpu::CommandEncoder,
+        uniforms: &Uniforms,
+        out: &wgpu::TextureView,
+        out_tex: Option<&wgpu::Texture>,
+        shade: Shade<'_>,
+        mut after_out: Option<&mut dyn FnMut(&mut wgpu::RenderPass<'static>)>,
+    ) -> bool {
+        if self.targets.is_empty() && self.plain.is_none() {
+            return false;
+        }
         let (rects, fresh) = match shade {
             Shade::Full => (None, false),
             Shade::Kept(r) => (Some(r).filter(|_| self.kept.is_some() && self.kept_ok), false),
@@ -601,7 +670,7 @@ impl Chain {
                     let range = upload_range(&layout.clock_span(), packed, last);
                     let (at, bytes) = (range.start, &packed[range]);
                     match uploads.as_deref_mut() {
-                        Some(up) => up.write(device, &pass.uniforms, at as u64, bytes),
+                        Some(up) => up.write_into(device, encoder, &pass.uniforms, at as u64, bytes),
                         None => queue.write_buffer(&pass.uniforms, at as u64, bytes),
                     }
                     // The old bytes become the next frame's scratch: no allocation.
@@ -610,31 +679,44 @@ impl Chain {
                 }
             }
         }
-        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("render_fx") });
         let last = self.passes.len().saturating_sub(1);
         // Without view formats every pass reads and writes the plain pair, and the copies wrap them.
         let plain = match (&self.blits, &self.plain) {
             (Some(b), Some(p)) => Some((b, p)),
-            (Some(_), None) => return,
+            (Some(_), None) => return false,
             (None, _) => None,
         };
-        // An animation-only region frame finds the decoded frame still there: with a kept output
-        // no pass writes it.
-        if let Some((b, p)) = plain.filter(|_| rects.is_none() || fresh) {
-            Self::blit(&mut encoder, &self.copy_binds[0], &b.decode, &p.raw[0]);
+        // An animation-only region frame finds the raw frame still there: with a kept output
+        // no pass writes it. Raw byte copy replaces the old DECODE pow() shader.
+        if let Some((_, p)) = plain.filter(|_| rects.is_none() || fresh) {
+            encoder.copy_texture_to_texture(
+                p.frame_tex.as_image_copy(),
+                p.textures[0].as_image_copy(),
+                wgpu::Extent3d { width: self.size.0.max(1), height: self.size.1.max(1), depth_or_array_layers: 1 },
+            );
         }
         // A full frame no next frame builds on writes the window directly (the copy passes
         // without view formats run anyway, so there the kept output stays).
         let skip_kept = rects.is_none() && !self.keep_next && plain.is_none();
         let kept = self.kept.as_ref().map(|k| &k.view).filter(|_| !skip_kept);
-        // An animation-only region frame keeps every pixel outside its rects from the last frame.
-        let load = if rects.is_some() && !fresh { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) };
         // A fresh region frame starts each pass's output as the new frame, which is what every
         // pass leaves outside the effect's region.
         let fill = match (&self.fill, &self.kept) {
             (Some((_, all, last_mask)), Some(k)) if fresh && rects.is_some() => Some((all, last_mask, &k.fill)),
             _ => None,
         };
+        // An animation-only region frame keeps every pixel outside its rects from the last frame;
+        // a fresh region frame writes every pixel via `fill` (so DontCare is safe); a full pass
+        // may leave alpha untouched when !keep_alpha so it clears to opaque black.
+        let load = if rects.is_some() && !fresh {
+            wgpu::LoadOp::Load
+        } else if fill.is_some() {
+            // SAFETY: `fill` draws a full-screen triangle writing all four channels before any scissor pass.
+            wgpu::LoadOp::DontCare(unsafe { wgpu::LoadOpDontCare::enabled() })
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+        };
+        let mut ran_after = false;
         for (i, pass) in self.passes.iter().enumerate() {
             // Ping-pong: pass i reads target i % 2 (its bind group) and writes the other, or the
             // kept output or the window when it is the last.
@@ -676,27 +758,33 @@ impl Chain {
             }
         }
         match (plain, &self.kept) {
-            (Some((b, _)), _) => Self::blit(&mut encoder, &self.copy_binds[1], &b.encode, out),
-            (None, Some(Kept { copy: Some((_, pipeline, bind)), .. })) if !skip_kept => Self::blit(&mut encoder, bind, pipeline, out),
+            (Some((b, _)), _) => {
+                ran_after = after_out.is_some();
+                Self::blit(encoder, &self.copy_binds[0], &b.encode, out, after_out.take());
+            }
+            (None, Some(Kept { texture, copy: Some((_, pipeline, bind)), .. })) if !skip_kept => {
+                if let Some(dst) = out_tex {
+                    encoder.copy_texture_to_texture(
+                        texture.as_image_copy(),
+                        dst.as_image_copy(),
+                        wgpu::Extent3d { width: self.size.0.max(1), height: self.size.1.max(1), depth_or_array_layers: 1 },
+                    );
+                } else {
+                    Self::blit(encoder, bind, pipeline, out, None);
+                }
+            }
             (None, _) => {}
-        }
-        match uploads {
-            Some(up) => {
-                up.submit(queue, [encoder.finish()]);
-            }
-            None => {
-                queue.submit([encoder.finish()]);
-            }
         }
         self.kept_ok = self.kept.is_some() && !skip_kept;
         self.shaded_region = rects.is_some();
         self.ran = true;
+        ran_after
     }
 }
 
 #[cfg(not(target_os = "macos"))]
-/// The kept output's copy into the window's raw view (`COPY`).
-fn copy_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, write_mask: wgpu::ColorWrites) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
+/// The kept output's copy into the window's raw view (`COPY` / `COPY_OPAQUE`).
+fn copy_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, keep_alpha: bool) -> (wgpu::BindGroupLayout, wgpu::RenderPipeline) {
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("render_fx kept"),
         entries: &[wgpu::BindGroupLayoutEntry {
@@ -706,21 +794,22 @@ fn copy_pipeline(device: &wgpu::Device, format: wgpu::TextureFormat, write_mask:
             count: None,
         }],
     });
-    let pipeline = copy_pipeline_with(device, &layout, format, write_mask);
+    let pipeline = copy_pipeline_with(device, &layout, format, keep_alpha);
     (layout, pipeline)
 }
 
 #[cfg(not(target_os = "macos"))]
-/// `copy_pipeline` for a layout already made.
-fn copy_pipeline_with(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, write_mask: wgpu::ColorWrites) -> wgpu::RenderPipeline {
+/// `copy_pipeline` for a layout already made. Always writes all four channels so `LoadOp::DontCare` is safe.
+fn copy_pipeline_with(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, keep_alpha: bool) -> wgpu::RenderPipeline {
     let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("render_fx kept"), bind_group_layouts: &[Some(layout)], ..Default::default() });
     let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("render_fx vertex"), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(VERTEX)) });
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("render_fx kept"), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(COPY)) });
+    let src = if keep_alpha { COPY } else { COPY_OPAQUE };
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("render_fx kept"), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)) });
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("render_fx kept"),
         layout: Some(&pl),
         vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
-        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask })] }),
+        fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
         primitive: wgpu::PrimitiveState::default(),
         depth_stencil: None,
         multisample: wgpu::MultisampleState::default(),

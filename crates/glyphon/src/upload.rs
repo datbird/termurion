@@ -81,6 +81,22 @@ impl UploadBelt {
         encoder.copy_buffer_to_buffer(&chunk.buffer, at, target, offset, size);
     }
 
+    /// Like `write`, but records the copy into `encoder` so the frame submits one command buffer
+    /// instead of two. Call `submit` with `encoder.finish()` once the frame's passes are recorded.
+    pub fn write_into(&mut self, device: &Device, encoder: &mut CommandEncoder, target: &Buffer, offset: BufferAddress, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        let size = bytes.len() as BufferAddress;
+        assert!(size % wgpu::COPY_BUFFER_ALIGNMENT == 0 && offset % wgpu::COPY_BUFFER_ALIGNMENT == 0, "an upload of {size} bytes at {offset} is not 4-byte aligned");
+        let i = self.chunk_for(device, size);
+        let chunk = &mut self.active[i];
+        let at = chunk.used;
+        chunk.used = (at + size).next_multiple_of(wgpu::MAP_ALIGNMENT);
+        chunk.buffer.slice(at..at + size).get_mapped_range_mut().expect("an upload chunk stays mapped while it is active").copy_from_slice(bytes);
+        encoder.copy_buffer_to_buffer(&chunk.buffer, at, target, offset, size);
+    }
+
     /// An active chunk with room for `size`: one already open, else a free one, else a new one.
     fn chunk_for(&mut self, device: &Device, size: BufferAddress) -> usize {
         let fits = |c: &Chunk| c.used + size <= c.buffer.size();

@@ -210,6 +210,10 @@ impl Overlay {
         !self.levels.is_empty()
     }
 
+    pub fn hover_title(&self) -> Option<usize> {
+        self.hover_title
+    }
+
     pub fn close(&mut self) {
         if self.is_open() {
             self.dirty = true;

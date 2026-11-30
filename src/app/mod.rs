@@ -7825,6 +7825,7 @@ impl App {
         // The menu bar's theme and view are read only when the bar draws.
         let bar_draws = bar_on || self.gpu.as_ref().is_some_and(|g| g.bar.busy());
         let bar_dark = bar_draws && self.dark();
+        let bar_id = self.menu_bar.as_ref().map(|b| b.id).filter(|_| bar_on);
         // Every pane has been read: the parse thread parses again while the rows left for later
         // are built from their copies, then the frame is drawn. From here nothing reads a pane
         // (`the_draw_reads_no_pane`).
@@ -7833,11 +7834,15 @@ impl App {
         // Nothing on screen changed: the window keeps what it shows (`skip_gpu`).
         let same = worth_comparing(&frame) && last.as_ref() == Some(&frame);
         let Some(gpu) = self.gpu.as_mut() else { return };
+        if !bar_draws {
+            gpu.bar.clear_cache();
+        }
+        let bar_changes = gpu.bar.needs_redraw(gpu.win.size(), bar_scale, bar_dark, bar_id);
         // Only a changed title goes out: the compositor hears every set_title (H2).
         if let Some(title) = &title {
             gpu.title_sent.send(&gpu.window, &crate::platform::window::os_title(title));
         }
-        let skip = Skip { same, fx_active: gpu.fx.as_ref().is_some_and(|f| f.active()), bar_busy: bar_on || gpu.bar.busy(), alpha_changed, fade: frame.fade };
+        let skip = Skip { same, fx_active: gpu.fx.as_ref().is_some_and(|f| f.active()), bar_busy: bar_changes, alpha_changed, fade: frame.fade };
         if skip_gpu(&skip) {
             gpu.scene.keep(frame, built, size);
             // Counted as a frame that needed no drawable.
@@ -7876,17 +7881,13 @@ impl App {
             // tells the chain no next frame can, so it skips the kept output.
             let region = gpu.fx.as_mut().filter(|f| f.active()).map(|fx| fx.region(fx_cell, (w, h)));
             let fx = gpu.fx.as_ref().zip(region.as_deref()).map(|(fx, region)| FxFrame { uniforms: fx.uniforms(), region: Some(region), same_scene, keep_output: region.own.is_some() });
-            // The menu bar and any open menu go over the terminal, on the same frame.
+            // The menu bar and any open menu go over the terminal, on the same frame and submit.
             let menu = self.menu_bar.as_ref().map(|b| &b.menu).filter(|_| bar_on);
-            let bar = &mut gpu.bar;
-            #[cfg(not(target_os = "macos"))]
-            let mut paint = |o: &crate::gpu_window::Overlay<'_>| bar.draw(&menu_bar_ui::BarFrame { device: o.device, queue: o.queue, target: o.target, format: o.format, size: o.size, scale: bar_scale, dark: bar_dark }, menu);
-            #[cfg(target_os = "macos")]
-            let mut paint = |o: &crate::gpu_window::Overlay<'_>| bar.draw(&menu_bar_ui::BarFrame { _frame: std::marker::PhantomData, size: o.size, scale: bar_scale, dark: bar_dark }, menu);
+            let mut bar_overlay = menu_bar_ui::BarOverlay { ui: &mut gpu.bar, bar: menu, bar_id, scale: bar_scale, dark: bar_dark };
             #[cfg(debug_assertions)]
             let capturing = gpu_capture::begin(&gpu.win);
             gpu.win.set_timing(timing);
-            let rendered = gpu.win.render(&frame, fx, if bar_draws { Some(&mut paint) } else { None });
+            let rendered = gpu.win.render(&frame, fx, if bar_draws { Some(&mut bar_overlay) } else { None });
             #[cfg(debug_assertions)]
             if capturing {
                 gpu_capture::end(&gpu.win);
@@ -7945,9 +7946,11 @@ impl App {
                 }
                 self.banners.set("gpu", e);
             }
+            // Only an open or changed bar invalidates; a static closed bar stays equal.
             if bar_draws {
-                // Drawn over the frame, which does not say so: the next one draws whole.
-                gpu.scene.invalidate();
+                if bar_changes || gpu.bar.busy() {
+                    gpu.scene.invalidate();
+                }
                 if gpu.bar.animating() {
                     gpu.redraw();
                 }

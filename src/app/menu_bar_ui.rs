@@ -5,6 +5,17 @@
 use super::*;
 use crate::menu_overlay::{Consumed, Overlay};
 
+/// Cache key for the closed, static menu bar strip. When unchanged and no dropdown/popup is open,
+/// the already-uploaded egui buffers and clipped primitives are replayed with zero egui work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BarKey {
+    size: (u32, u32),
+    scale_bits: u32,
+    dark: bool,
+    hover: Option<usize>,
+    bar_id: u64,
+}
+
 /// One window's overlay and the egui parts that draw it.
 pub(super) struct BarUi {
     overlay: Overlay,
@@ -14,6 +25,14 @@ pub(super) struct BarUi {
     dark: Option<bool>,
     /// A pop-up asked for, drawn by the next frame that gets to the surface.
     pending: Option<crate::platform::chrome::QueuedPopup>,
+    /// Present only when the last uploaded frame was a closed, static bar strip matching this key.
+    cached_key: Option<BarKey>,
+    #[cfg(not(target_os = "macos"))]
+    cached_jobs: Vec<egui::ClippedPrimitive>,
+    #[cfg(not(target_os = "macos"))]
+    cached_ppp: f32,
+    #[cfg(not(target_os = "macos"))]
+    pending_free: Vec<egui::TextureId>,
 }
 
 impl Default for BarUi {
@@ -27,23 +46,22 @@ impl Default for BarUi {
             renderer: None,
             dark: None,
             pending: None,
+            cached_key: None,
+            #[cfg(not(target_os = "macos"))]
+            cached_jobs: Vec::new(),
+            #[cfg(not(target_os = "macos"))]
+            cached_ppp: 1.0,
+            #[cfg(not(target_os = "macos"))]
+            pending_free: Vec::new(),
         }
     }
 }
 
-/// What a frame hands the overlay. macOS has no in-window bar, so nothing to draw on there.
-pub(super) struct BarFrame<'a> {
-    #[cfg(not(target_os = "macos"))]
-    pub device: &'a wgpu::Device,
-    #[cfg(not(target_os = "macos"))]
-    pub queue: &'a wgpu::Queue,
-    #[cfg(not(target_os = "macos"))]
-    pub target: &'a wgpu::TextureView,
-    #[cfg(not(target_os = "macos"))]
-    pub format: wgpu::TextureFormat,
-    #[cfg(target_os = "macos")]
-    pub _frame: std::marker::PhantomData<&'a ()>,
-    pub size: (u32, u32),
+/// Frame parameters binding `BarUi` to `gpu_window::WindowOverlay` for one frame.
+pub(super) struct BarOverlay<'a> {
+    pub ui: &'a mut BarUi,
+    pub bar: Option<&'a muda::Menu>,
+    pub bar_id: Option<u64>,
     pub scale: f32,
     pub dark: bool,
 }
@@ -54,6 +72,25 @@ impl BarUi {
         self.overlay.is_open() || self.pending.is_some() || self.overlay.has_choice()
     }
 
+    /// True when the bar's pixels differ from the last drawn frame (open/pending menu, or a
+    /// changed size/scale/theme/hover/menu generation). False for a closed, static bar strip.
+    pub(super) fn needs_redraw(&self, size: (u32, u32), scale: f32, dark: bool, bar_id: Option<u64>) -> bool {
+        if self.busy() {
+            return true;
+        }
+        match bar_id {
+            Some(id) => self.cached_key != Some(BarKey { size, scale_bits: scale.to_bits(), dark, hover: self.overlay.hover_title(), bar_id: id }),
+            None => self.cached_key.is_some(),
+        }
+    }
+
+    /// Drops the cached closed-bar key (called when the bar is hidden so showing it rebuilds).
+    pub(super) fn clear_cache(&mut self) {
+        self.cached_key = None;
+        #[cfg(not(target_os = "macos"))]
+        self.cached_jobs.clear();
+    }
+
     /// A menu scrolls under a resting pointer: the window asks for the next frame.
     pub(super) fn animating(&self) -> bool {
         self.overlay.animating()
@@ -61,67 +98,113 @@ impl BarUi {
 
     pub(super) fn queue(&mut self, popup: crate::platform::chrome::QueuedPopup) {
         self.pending = Some(popup);
+        self.cached_key = None;
     }
 
-    /// Draws the bar (when `bar` is given) and any open menu over `frame.target`. Returns the id of
-    /// an item chosen since the last frame.
-    pub(super) fn draw(&mut self, frame: &BarFrame, bar: Option<&muda::Menu>) -> Option<String> {
-        self.overlay.set_screen(frame.size.0 as f32, frame.size.1 as f32, frame.scale);
-        if self.dark != Some(frame.dark) {
-            self.dark = Some(frame.dark);
-            self.overlay.set_dark(&self.ctx, frame.dark);
+    /// Prepares the bar into `encoder`: returns immediately on a closed-bar cache hit, else runs
+    /// egui layout, tessellation and buffer upload.
+    #[cfg(not(target_os = "macos"))]
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+        scale: f32,
+        dark: bool,
+        bar: Option<&muda::Menu>,
+        bar_id: Option<u64>,
+    ) -> (Option<String>, Vec<wgpu::CommandBuffer>) {
+        let key = (!self.busy())
+            .then_some(bar_id)
+            .flatten()
+            .map(|id| BarKey { size, scale_bits: scale.to_bits(), dark, hover: self.overlay.hover_title(), bar_id: id });
+        if key.is_some() && self.cached_key == key && self.renderer.is_some() {
+            return (None, Vec::new());
+        }
+        self.overlay.set_screen(size.0 as f32, size.1 as f32, scale);
+        if self.dark != Some(dark) {
+            self.dark = Some(dark);
+            self.overlay.set_dark(&self.ctx, dark);
         }
         if let Some(p) = self.pending.take() {
             match p.at {
-                Some((x, y)) => self.overlay.open_popup(p.items, egui::pos2(x / frame.scale, y / frame.scale)),
+                Some((x, y)) => self.overlay.open_popup(p.items, egui::pos2(x / scale, y / scale)),
                 None => self.overlay.open_popup_at_pointer(p.items),
             }
         }
         let chosen = self.overlay.paint(&self.ctx, bar);
-        let Some(out) = self.overlay.take_output() else { return chosen };
-        self.paint_output(frame, out);
-        chosen
-    }
-
-    /// The overlay's egui output over the frame, after the terminal.
-    #[cfg(not(target_os = "macos"))]
-    fn paint_output(&mut self, frame: &BarFrame, mut out: egui::FullOutput) {
-        let renderer = self.renderer.get_or_insert_with(|| egui_wgpu::Renderer::new(frame.device, frame.format, egui_wgpu::RendererOptions::default()));
+        let Some(mut out) = self.overlay.take_output() else {
+            self.cached_jobs.clear();
+            self.cached_key = None;
+            return (chosen, Vec::new());
+        };
+        let renderer = self.renderer.get_or_insert_with(|| egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default()));
         let jobs = self.ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
-        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [frame.size.0, frame.size.1], pixels_per_point: out.pixels_per_point };
+        let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: out.pixels_per_point };
         for (id, deltas) in &out.textures_delta.set {
             for delta in deltas {
-                renderer.update_texture(frame.device, frame.queue, *id, delta);
+                renderer.update_texture(device, queue, *id, delta);
             }
         }
-        let mut encoder = frame.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("menu bar") });
-        let extra = renderer.update_buffers(frame.device, frame.queue, &mut encoder, &jobs, &screen);
-        {
-            // Loads what the terminal drew: the overlay goes over it.
-            let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("menu bar"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: frame.target, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store } })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut pass = pass.forget_lifetime();
-            renderer.render(&mut pass, &jobs, &screen);
-        }
-        frame.queue.submit(extra.into_iter().chain(Some(encoder.finish())));
-        for id in &out.textures_delta.free {
-            renderer.free_texture(id);
-        }
+        let extra = renderer.update_buffers(device, queue, encoder, &jobs, &screen);
+        self.cached_jobs = jobs;
+        self.cached_ppp = out.pixels_per_point;
+        self.pending_free.extend(std::mem::take(&mut out.textures_delta.free));
         out.textures_delta.clear();
+        self.cached_key = if !self.busy() && chosen.is_none() { key } else { None };
+        (chosen, extra)
     }
 
-    /// macOS draws no bar in the window: the output goes, its texture changes with it.
-    #[cfg(target_os = "macos")]
-    fn paint_output(&mut self, _frame: &BarFrame, mut out: egui::FullOutput) {
-        out.textures_delta.clear();
+    #[cfg(not(target_os = "macos"))]
+    fn render(&self, pass: &mut wgpu::RenderPass<'static>, size: (u32, u32)) {
+        if self.cached_jobs.is_empty() {
+            return;
+        }
+        if let Some(renderer) = &self.renderer {
+            let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: self.cached_ppp };
+            renderer.render(pass, &self.cached_jobs, &screen);
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn finish_textures(&mut self) {
+        if self.pending_free.is_empty() {
+            return;
+        }
+        if let Some(renderer) = &mut self.renderer {
+            for id in self.pending_free.drain(..) {
+                renderer.free_texture(&id);
+            }
+        }
     }
 }
+
+#[cfg(not(target_os = "macos"))]
+impl crate::gpu_window::WindowOverlay for BarOverlay<'_> {
+    fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        format: wgpu::TextureFormat,
+        size: (u32, u32),
+    ) -> (Option<String>, Vec<wgpu::CommandBuffer>) {
+        self.ui.prepare(device, queue, encoder, format, size, self.scale, self.dark, self.bar, self.bar_id)
+    }
+
+    fn render(&self, pass: &mut wgpu::RenderPass<'static>, size: (u32, u32)) {
+        self.ui.render(pass, size);
+    }
+
+    fn finish(&mut self) {
+        self.ui.finish_textures();
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl crate::gpu_window::WindowOverlay for BarOverlay<'_> {}
 
 impl App {
     /// The strip the in-window bar takes at the top of this window, in pixels; None when no bar
@@ -190,5 +273,24 @@ mod tests {
         assert_eq!(ui.overlay.paint(&ctx, None).as_deref(), Some("pick"));
         assert!(!ui.busy());
         assert_eq!(ui.overlay.paint(&ctx, None), None, "delivered exactly once");
+    }
+
+    #[test]
+    fn closed_bar_cache_reuses_until_state_changes() {
+        let mut ui = BarUi::default();
+        let size = (800, 600);
+        // First draw always needs an upload.
+        assert!(ui.needs_redraw(size, 1.0, true, Some(1)));
+        // Simulate a cached closed-bar upload for bar_id 1.
+        ui.cached_key = Some(BarKey { size, scale_bits: 1.0f32.to_bits(), dark: true, hover: None, bar_id: 1 });
+        assert!(!ui.needs_redraw(size, 1.0, true, Some(1)), "unchanged closed bar hits cache");
+        assert!(ui.needs_redraw((801, 600), 1.0, true, Some(1)), "resize misses cache");
+        assert!(ui.needs_redraw(size, 2.0, true, Some(1)), "scale change misses cache");
+        assert!(ui.needs_redraw(size, 1.0, false, Some(1)), "theme change misses cache");
+        assert!(ui.needs_redraw(size, 1.0, true, Some(2)), "rebuilt menu bar misses cache");
+        assert!(ui.needs_redraw(size, 1.0, true, None), "hiding bar invalidates cache");
+        ui.clear_cache();
+        assert!(!ui.needs_redraw(size, 1.0, true, None), "hidden bar stays clean");
+        assert!(ui.needs_redraw(size, 1.0, true, Some(1)), "showing bar rebuilds");
     }
 }

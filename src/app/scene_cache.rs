@@ -340,7 +340,7 @@ mod tests {
         let window = include_str!("../gpu_window.rs");
         assert!(window.contains("(!fx_raw || bar_draws).then("));
         // The acquire comes before the draw, inside the window object.
-        assert!(window.find("get_current_texture()").unwrap() < window.find("self.renderer.draw_with(").unwrap());
+        assert!(window.find("get_current_texture()").unwrap() < window.find("self.renderer.draw_with_into(").unwrap());
         for input in ["same_scene", "shown", "bar_busy", "alpha_changed", "frame.fade"] {
             assert!(check.contains(input), "the still check reads {input}");
         }

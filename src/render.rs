@@ -1339,21 +1339,54 @@ impl Renderer {
     #[allow(clippy::too_many_arguments)]
     pub fn draw_fx_for(&mut self, frame: &Frame, chain: &mut crate::render_fx_gpu::Chain, uniforms: &crate::render_fx::Uniforms, out: &wgpu::TextureView, w: u32, h: u32, same_scene: bool, region: Option<&crate::render_fx::FrameRegion>) -> Result<(), String> {
         let device = self.gpu.as_ref().ok_or(NO_DEVICE)?.device.clone();
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("render_fx") });
+        self.draw_fx_into(frame, chain, uniforms, out, None, w, h, same_scene, region, &mut encoder, None)?;
+        self.submit_uploads(Some(encoder.finish()));
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// `draw_fx_for` recording into `encoder` without submitting, so the window can merge the
+    /// effect chain and in-window menu bar into one command buffer and one `queue.submit`.
+    /// Returns true when `after_out` was already invoked inside the final pass on `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_fx_into(
+        &mut self,
+        frame: &Frame,
+        chain: &mut crate::render_fx_gpu::Chain,
+        uniforms: &crate::render_fx::Uniforms,
+        out: &wgpu::TextureView,
+        out_tex: Option<&wgpu::Texture>,
+        w: u32,
+        h: u32,
+        same_scene: bool,
+        region: Option<&crate::render_fx::FrameRegion>,
+        encoder: &mut wgpu::CommandEncoder,
+        after_out: Option<&mut dyn FnMut(&mut wgpu::RenderPass<'static>)>,
+    ) -> Result<bool, String> {
+        let device = self.gpu.as_ref().ok_or(NO_DEVICE)?.device.clone();
         let (view, raw) = chain.frame_views(&device, (w, h));
         let (view, raw) = (view.clone(), raw.cloned());
         let animation_only = same_scene && chain.frame_kept();
         if !animation_only {
             // Not the window's picture until the draw succeeds.
             chain.set_frame_drawn(false);
-            self.draw_with(frame, &view, raw.as_ref(), w, h)?;
+            self.draw_with_into(frame, &view, raw.as_ref(), w, h, encoder, None)?;
             chain.set_frame_drawn(true);
         }
         use crate::render_fx_gpu::Shade;
         let rects = region.and_then(|r| if animation_only { r.with_last.as_deref().map(Shade::Kept) } else { r.own.as_deref().map(Shade::Fresh) });
         let shade = rects.unwrap_or(Shade::Full);
         let g = self.gpu.as_mut().ok_or(NO_DEVICE)?;
-        chain.run_with(&g.device, &g.queue, Some(&mut g.draw.uploads), uniforms, out, shade);
-        Ok(())
+        Ok(chain.encode_with(&g.device, &g.queue, Some(&mut g.draw.uploads), encoder, uniforms, out, out_tex, shade, after_out))
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// Submits any staged uploads ahead of `commands` in a single `queue.submit`.
+    pub fn submit_uploads(&mut self, commands: impl IntoIterator<Item = wgpu::CommandBuffer>) {
+        if let Some(g) = self.gpu.as_mut() {
+            g.draw.uploads.submit(&g.queue, commands);
+        }
     }
 
     /// Changes whenever a setting changed that alters how an equal frame draws: a frame equal to
@@ -1641,6 +1674,30 @@ impl Renderer {
         let (list, up) = self.prepare(frame, width, height)?;
         let g = self.gpu.as_mut().expect("checked above");
         let drawn = g.draw.run(&g.device, &g.queue, &list, &up, view, raw);
+        self.recycle(list, up);
+        drawn
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// `draw_with` recording into `encoder` without submitting. Returns true if `after` ran inside
+    /// the main render pass (false when a fade pass followed).
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_with_into(
+        &mut self,
+        frame: &Frame,
+        view: &wgpu::TextureView,
+        raw: Option<&wgpu::TextureView>,
+        width: u32,
+        height: u32,
+        encoder: &mut wgpu::CommandEncoder,
+        after: Option<&mut dyn FnMut(&mut wgpu::RenderPass<'static>)>,
+    ) -> Result<bool, String> {
+        if self.gpu.is_none() {
+            return Err(NO_DEVICE.into());
+        }
+        let (list, up) = self.prepare(frame, width, height)?;
+        let g = self.gpu.as_mut().expect("checked above");
+        let drawn = g.draw.encode(&g.device, &g.queue, encoder, &list, &up, view, raw, after);
         self.recycle(list, up);
         drawn
     }
