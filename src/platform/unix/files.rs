@@ -22,8 +22,18 @@ pub fn finder_alias(path: &std::path::Path) -> Option<Result<PathBuf, String>> {
     }
 }
 
-pub fn open_unfollowed(_p: &Unfollowed, _configure: impl FnOnce(&mut OpenOptions)) -> io::Result<File> {
-    unsupported("Opening a file without following a link")
+/// Computes a stable `(dev, ino)` identity from `libc::stat` for `Stat::id` and folder checks.
+pub(crate) fn stat_id(st: &libc::stat) -> (u32, u64) {
+    let dev = st.st_dev as u64;
+    (((dev >> 32) ^ dev) as u32, st.st_ino as u64)
+}
+
+/// Opens the entry itself without following a symbolic link (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`).
+pub fn open_unfollowed(p: &Unfollowed, configure: impl FnOnce(&mut OpenOptions)) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut options = OpenOptions::new();
+    configure(&mut options);
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK).open(p.path())
 }
 
 /// Makes a NEW file at the entry, readable and writable by this user alone (mode 0600), refusing an
@@ -227,5 +237,36 @@ mod tests {
         assert_eq!((std::fs::read_to_string(&a).unwrap(), std::fs::read_to_string(&b).unwrap()), ("A".into(), "B".into()));
         rename_no_replace(&judged(&a), &judged(&c)).unwrap();
         assert!(!a.exists() && std::fs::read_to_string(&c).unwrap() == "A");
+    }
+
+    #[test]
+    fn open_unfollowed_opens_file_and_dir_and_rejects_symlink() {
+        use std::io::Read;
+        let td = TempDir::new("open-unfollowed");
+        let dir = td.to_path_buf();
+        let file = dir.join("real.txt");
+        std::fs::write(&file, b"ok").unwrap();
+        let link = dir.join("link.txt");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+
+        let judged_dir = LocalPath::judge(&dir).unwrap();
+        let mut f = open_unfollowed(&judged_dir.unfollowed("real.txt").unwrap(), |o| {
+            o.read(true);
+        })
+        .unwrap();
+        let mut s = String::new();
+        f.read_to_string(&mut s).unwrap();
+        assert_eq!(s, "ok");
+
+        let d = open_unfollowed(&Unfollowed::from(judged_dir.clone()), |o| {
+            o.read(true);
+        });
+        assert!(d.is_ok(), "opening a directory without following links should succeed: {d:?}");
+
+        let err = open_unfollowed(&judged_dir.unfollowed("link.txt").unwrap(), |o| {
+            o.read(true);
+        })
+        .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP), "{err}");
     }
 }

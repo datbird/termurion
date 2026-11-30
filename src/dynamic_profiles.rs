@@ -1327,7 +1327,12 @@ mod tests {
         let handle = trust.split("pub fn open(path: &crate::localfs::LocalPath").nth(1).and_then(|r| r.split("\n}\n").next()).expect("the open takes a judged path");
         assert!(handle.contains("localfs::open_unfollowed("), "the one no-follow handle stays");
         // The judge itself, with no I/O on the network: a share, a device name and a relative path.
-        for p in ["\\\\host\\share\\dp", "\\\\?\\UNC\\host\\share\\dp", "C:\\dp\\CON.json", "dp\\a.json"] {
+        let cases: &[&str] = if crate::platform::IS_WINDOWS {
+            &["\\\\host\\share\\dp", "\\\\?\\UNC\\host\\share\\dp", "C:\\dp\\CON.json", "dp\\a.json"]
+        } else {
+            &["\\\\host\\share\\dp", "//host/share/dp", "/dp/CON.json", "dp/a.json"]
+        };
+        for p in cases {
             assert!(!system_local(Path::new(p)), "{p}");
             assert!(system_open(Path::new(p)).is_err(), "{p} is never opened");
         }

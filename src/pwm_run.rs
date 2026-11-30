@@ -141,19 +141,12 @@ const MIN_DRAIN: Duration = Duration::from_millis(200);
 #[cfg(windows)]
 mod win {
     use super::*;
-    use std::io::{Read, Write};
     use std::os::windows::process::CommandExt;
-    use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{mpsc, Arc, Mutex};
+    use std::process::{Child, Command, Stdio};
     use std::time::Instant;
 
     /// No console flashes for a CLI Termurion spawns on the user's behalf.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    /// How often a timed-out wait polls the child (`git_run_win.rs` uses the same idea with a
-    /// Job Object; a plain `op`/`lpass` invocation never spawns children of its own, so a
-    /// simple poll-and-kill is enough here).
-    const POLL: Duration = Duration::from_millis(20);
 
     /// Runs `op` and `lpass` as real child processes.
     #[derive(Default)]
@@ -173,175 +166,22 @@ mod win {
             cmd.creation_flags(CREATE_NO_WINDOW);
             // A request with its own stdin data closes the pipe after the write as ever; only
             // one without is watched for a mid-command password prompt (pipe kept open).
-            let watched = r.interactive.clone().filter(|_| r.stdin.is_none());
-            cmd.stdin(if r.stdin.is_some() || watched.is_some() { Stdio::piped() } else { Stdio::null() });
+            let has_stdin = r.stdin.is_some();
+            let has_interactive = r.interactive.is_some();
+            cmd.stdin(if has_stdin || has_interactive { Stdio::piped() } else { Stdio::null() });
             cmd.stdout(Stdio::piped());
             cmd.stderr(Stdio::piped());
             for (k, v) in &r.env {
                 cmd.env(k, v.expose());
             }
-            let mut child = cmd.spawn().map_err(|e| format!("{} could not start: {e}", r.program))?;
-            let job = Job::new(&child);
-
-            if let Some(input) = r.stdin {
-                let mut stdin = child.stdin.take().expect("piped stdin");
-                std::thread::spawn(move || {
-                    let mut bytes = input.expose().as_bytes().to_vec();
-                    let _ = stdin.write_all(&bytes);
-                    drop(stdin);
-                    // The write leaves a copy of the secret in this buffer; zero it at once
-                    // (the caller's own `Secret` is dropped, and zeroed, by its normal owner).
-                    zero(&mut bytes);
-                });
-            }
-
-            let mut stdout_pipe = child.stdout.take().expect("piped stdout");
-            let mut stderr_pipe = child.stderr.take().expect("piped stderr");
-            let stdin_slot: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(if watched.is_some() { child.stdin.take() } else { None }));
-            let canceled = Arc::new(AtomicBool::new(false));
-            let exited = Arc::new(AtomicBool::new(false));
-            // Set once the password was written and stdin closed; text after that is a re-prompt.
-            let answered = Arc::new(AtomicBool::new(false));
-            let reprompted = Arc::new(AtomicBool::new(false));
-            let clock = Arc::new(Clock::default());
-            let (tx_out, rx_out) = mpsc::channel();
-            let (tx_err, rx_err) = mpsc::channel();
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                let _ = (&mut stdout_pipe).take(MAX_OUTPUT).read_to_end(&mut buf);
-                let _ = tx_out.send(buf);
-            });
-            let (slot, cancel_flag, exit_flag, answered_flag, reprompt_flag, ask_clock) = (stdin_slot.clone(), canceled.clone(), exited.clone(), answered.clone(), reprompted.clone(), clock.clone());
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                match watched {
-                    None => {
-                        let _ = (&mut stderr_pipe).take(MAX_OUTPUT).read_to_end(&mut buf);
-                    }
-                    Some(i) => {
-                        let mut watch = Watch::new(i.needs_login);
-                        let mut chunk = [0u8; 4096];
-                        while let Ok(n) = stderr_pipe.read(&mut chunk) {
-                            if n == 0 {
-                                break;
-                            }
-                            if buf.len() < WATCH_CAP {
-                                buf.extend_from_slice(&chunk[..n]);
-                            }
-                            // Text after the one answer is the child asking again (or failing).
-                            if answered_flag.load(Ordering::SeqCst) {
-                                reprompt_flag.store(true, Ordering::SeqCst);
-                            }
-                            // The text is only classified, never logged or shown.
-                            if watch.feed(&String::from_utf8_lossy(&chunk[..n])) == Step::Ask && !exit_flag.load(Ordering::SeqCst) {
-                                ask_clock.pause();
-                                let answer = ask_for_password(&i, &exit_flag);
-                                ask_clock.resume();
-                                match answer {
-                                    Some(password) => {
-                                        write_password(&slot, &password);
-                                        answered_flag.store(true, Ordering::SeqCst);
-                                    }
-                                    None => cancel_flag.store(true, Ordering::SeqCst),
-                                }
-                            }
-                        }
-                    }
+            let child = cmd.spawn().map_err(|e| format!("{} could not start: {e}", r.program))?;
+            run_spawned(child, r.stdin, r.timeout, r.interactive, start, Job::new, |job, c| {
+                if let Some(j) = job {
+                    j.kill();
                 }
-                let _ = tx_err.send(buf);
-            });
-
-            let status = if r.timeout.is_some() || r.interactive.is_some() {
-                match wait_polling(&mut child, r.timeout, &canceled, &clock) {
-                    Waited::Done(status) => status,
-                    Waited::TimedOut | Waited::Canceled => {
-                        let canceled = canceled.load(Ordering::SeqCst);
-                        exited.store(true, Ordering::SeqCst);
-                        if let Some(j) = &job {
-                            j.kill();
-                        }
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        stdin_slot.lock().unwrap().take();
-                        return Err(if canceled { CANCELED } else { TIMED_OUT }.to_string());
-                    }
-                }
-            } else {
-                child.wait().map_err(|e| e.to_string())?
-            };
-            exited.store(true, Ordering::SeqCst);
-            stdin_slot.lock().unwrap().take();
-            // Bounded so a grandchild that inherited the pipe handles (one that did not
-            // redirect its own stdio) cannot hang the worker forever even though the process
-            // we started has already exited: a request with its own timeout gets whatever is
-            // left of it (at least MIN_DRAIN), an untimed one gets a flat safety net.
-            let drain = match r.timeout {
-                Some(d) => (start + d + clock.paused()).saturating_duration_since(Instant::now()).max(MIN_DRAIN),
-                None => UNTIMED_DRAIN,
-            };
-            let stdout_bytes = rx_out.recv_timeout(drain).unwrap_or_default();
-            let stderr_bytes = rx_err.recv_timeout(drain).unwrap_or_default();
-            // `from_utf8` moves the buffer into the String at no cost when it is already valid
-            // UTF-8 (the common case); only the rare invalid-UTF-8 path makes a lossy copy, and
-            // that copy's source bytes are zeroed right after.
-            let stdout = match String::from_utf8(stdout_bytes) {
-                Ok(s) => Secret::new(s),
-                Err(e) => {
-                    let mut raw = e.into_bytes();
-                    let lossy = Secret::new(String::from_utf8_lossy(&raw).into_owned());
-                    zero(&mut raw);
-                    lossy
-                }
-            };
-            let code = status.code().unwrap_or(-1);
-            // The child asked again after its one answer and failed: the answer was wrong.
-            if code != 0 && reprompted.load(Ordering::SeqCst) {
-                return Err(WRONG_PASSWORD.to_string());
-            }
-            Ok(Output { code, stdout, stderr: String::from_utf8_lossy(&stderr_bytes).into_owned() })
-        }
-    }
-
-    /// Overwrites a buffer with zeros so a secret's plaintext copy does not linger past its use.
-    fn zero(bytes: &mut [u8]) {
-        for b in bytes.iter_mut() {
-            // SAFETY: a plain byte write into our own buffer.
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-    }
-
-    enum Waited {
-        Done(ExitStatus),
-        TimedOut,
-        Canceled,
-    }
-
-    /// The request's clock stops while the person answers a prompt (a person cannot read an alert
-    /// and type a master password inside `ls`'s 5 s), so the time spent asking is not counted.
-    #[derive(Default)]
-    struct Clock {
-        // One mutex, so no two locks can ever be taken in opposite orders: (time already spent
-        // asking, start of the ask still open).
-        state: Mutex<(Duration, Option<Instant>)>,
-    }
-
-    impl Clock {
-        fn pause(&self) {
-            self.state.lock().unwrap().1 = Some(Instant::now());
-        }
-
-        fn resume(&self) {
-            let mut s = self.state.lock().unwrap();
-            if let Some(t) = s.1.take() {
-                s.0 += t.elapsed();
-            }
-        }
-
-        /// Time spent asking so far, including an ask still open.
-        fn paused(&self) -> Duration {
-            let s = self.state.lock().unwrap();
-            s.0 + s.1.map(|t| t.elapsed()).unwrap_or_default()
+                let _ = c.kill();
+                let _ = c.wait();
+            })
         }
     }
 
@@ -388,9 +228,6 @@ mod win {
         }
     }
 
-    /// The most output read from a child (untrusted; read under the cap, not trimmed after).
-    const MAX_OUTPUT: u64 = 64 << 20;
-
     /// `program` as the absolute file to start. A name with no folder is looked up in the ABSOLUTE
     /// PATH entries only, with its own extension or each PATHEXT one (`bw.cmd` as well as
     /// `bw.exe`); a path must already be absolute. Never the bare name: Rust's own search would
@@ -427,50 +264,6 @@ mod win {
             }
         }
         Err(not_found())
-    }
-
-    /// Polls the child until it exits, `timeout` passes (if any, not counting time spent asking)
-    /// or the person cancels; on the last two the child is left running for the caller to kill.
-    fn wait_polling(child: &mut Child, timeout: Option<Duration>, canceled: &AtomicBool, clock: &Clock) -> Waited {
-        let start = Instant::now();
-        loop {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Waited::Done(status);
-            }
-            if canceled.load(Ordering::SeqCst) {
-                return Waited::Canceled;
-            }
-            if timeout.is_some_and(|t| start.elapsed().saturating_sub(clock.paused()) >= t) {
-                return Waited::TimedOut;
-            }
-            std::thread::sleep(POLL);
-        }
-    }
-
-    /// Asks the person (through the app's single asker, so two never open at once) and waits.
-    /// The wait gives up when the request ends (`ended`), so a stale ask never holds the thread.
-    fn ask_for_password(i: &Interactive, ended: &Arc<AtomicBool>) -> Option<Secret> {
-        let (reply, answer) = mpsc::channel();
-        i.ask.send(Ask { reply, ended: ended.clone() }).ok()?;
-        loop {
-            match answer.recv_timeout(POLL) {
-                Ok(a) => return a,
-                Err(mpsc::RecvTimeoutError::Timeout) if !ended.load(Ordering::SeqCst) => {}
-                Err(_) => return None,
-            }
-        }
-    }
-
-    /// Writes `password + "\n"` to the child's open stdin and closes it (a re-prompt then reads
-    /// end of file instead of hanging), then zeroes the copy.
-    fn write_password(slot: &Mutex<Option<ChildStdin>>, password: &Secret) {
-        let mut bytes = password.expose().as_bytes().to_vec();
-        bytes.push(b'\n');
-        if let Some(mut stdin) = slot.lock().unwrap().take() {
-            let _ = stdin.write_all(&bytes);
-            let _ = stdin.flush();
-        }
-        zero(&mut bytes);
     }
 
     #[cfg(test)]
@@ -627,15 +420,244 @@ mod win {
 
 #[cfg(windows)]
 pub use win::ProcessRunner;
+#[cfg(unix)]
+pub use crate::platform::unix::proc::ProcessRunner;
+
+/// How often a timed-out wait polls the child.
+const POLL: Duration = Duration::from_millis(20);
+/// The most output read from a child (untrusted; read under the cap, not trimmed after).
+const MAX_OUTPUT: u64 = 64 << 20;
+
+/// Overwrites a buffer with zeros so a secret's plaintext copy does not linger past its use.
+pub(crate) fn zero(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: a plain byte write into our own buffer.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+enum Waited {
+    Done(std::process::ExitStatus),
+    TimedOut,
+    Canceled,
+}
+
+/// The request's clock stops while the person answers a prompt (a person cannot read an alert
+/// and type a master password inside `ls`'s 5 s), so the time spent asking is not counted.
+#[derive(Default)]
+pub(crate) struct Clock {
+    // One mutex, so no two locks can ever be taken in opposite orders: (time already spent
+    // asking, start of the ask still open).
+    state: std::sync::Mutex<(Duration, Option<std::time::Instant>)>,
+}
+
+impl Clock {
+    pub(crate) fn pause(&self) {
+        self.state.lock().unwrap().1 = Some(std::time::Instant::now());
+    }
+
+    pub(crate) fn resume(&self) {
+        let mut s = self.state.lock().unwrap();
+        if let Some(t) = s.1.take() {
+            s.0 += t.elapsed();
+        }
+    }
+
+    /// Time spent asking so far, including an ask still open.
+    pub(crate) fn paused(&self) -> Duration {
+        let s = self.state.lock().unwrap();
+        s.0 + s.1.map(|t| t.elapsed()).unwrap_or_default()
+    }
+}
+
+/// Polls the child until it exits, `timeout` passes (if any, not counting time spent asking)
+/// or the person cancels; on the last two the child is left running for the caller to kill.
+fn wait_polling(child: &mut std::process::Child, timeout: Option<Duration>, canceled: &std::sync::atomic::AtomicBool, clock: &Clock) -> Waited {
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(Some(status)) = child.try_wait() {
+            return Waited::Done(status);
+        }
+        if canceled.load(std::sync::atomic::Ordering::SeqCst) {
+            return Waited::Canceled;
+        }
+        if timeout.is_some_and(|t| start.elapsed().saturating_sub(clock.paused()) >= t) {
+            return Waited::TimedOut;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+/// Asks the person (through the app's single asker, so two never open at once) and waits.
+/// The wait gives up when the request ends (`ended`), so a stale ask never holds the thread.
+fn ask_for_password(i: &Interactive, ended: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Secret> {
+    let (reply, answer) = std::sync::mpsc::channel();
+    i.ask.send(Ask { reply, ended: ended.clone() }).ok()?;
+    loop {
+        match answer.recv_timeout(POLL) {
+            Ok(a) => return a,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) if !ended.load(std::sync::atomic::Ordering::SeqCst) => {}
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Writes `password + "\n"` to the child's open stdin and closes it (a re-prompt then reads
+/// end of file instead of hanging), then zeroes the copy.
+fn write_password(slot: &std::sync::Mutex<Option<std::process::ChildStdin>>, password: &Secret) {
+    use std::io::Write;
+    let mut bytes = password.expose().as_bytes().to_vec();
+    bytes.push(b'\n');
+    if let Some(mut stdin) = slot.lock().unwrap().take() {
+        let _ = stdin.write_all(&bytes);
+        let _ = stdin.flush();
+    }
+    zero(&mut bytes);
+}
+
+/// Drives a spawned child's piped stdio, interactive stderr watch, timeout/cancel termination,
+/// bounded output drain, and secret zeroing. On normal exit `kill_tree` is NOT called so any
+/// background agent process started by the CLI (`lpass`) keeps running.
+pub(crate) fn run_spawned<J>(
+    mut child: std::process::Child,
+    stdin_data: Option<Secret>,
+    timeout: Option<Duration>,
+    interactive: Option<Interactive>,
+    start: std::time::Instant,
+    after_spawn: impl FnOnce(&std::process::Child) -> J,
+    kill_tree: impl FnOnce(&J, &mut std::process::Child),
+) -> Result<Output, String> {
+    use std::io::{Read, Write};
+    use std::process::ChildStdin;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc, Mutex};
+
+    let job = after_spawn(&child);
+    let watched = interactive.filter(|_| stdin_data.is_none());
+    let has_interactive = watched.is_some();
+
+    if let Some(input) = stdin_data {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        std::thread::spawn(move || {
+            let mut bytes = input.expose().as_bytes().to_vec();
+            let _ = stdin.write_all(&bytes);
+            drop(stdin);
+            // The write leaves a copy of the secret in this buffer; zero it at once
+            // (the caller's own `Secret` is dropped, and zeroed, by its normal owner).
+            zero(&mut bytes);
+        });
+    }
+
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdin_slot: Arc<Mutex<Option<ChildStdin>>> = Arc::new(Mutex::new(if watched.is_some() { child.stdin.take() } else { None }));
+    let canceled = Arc::new(AtomicBool::new(false));
+    let exited = Arc::new(AtomicBool::new(false));
+    // Set once the password was written and stdin closed; text after that is a re-prompt.
+    let answered = Arc::new(AtomicBool::new(false));
+    let reprompted = Arc::new(AtomicBool::new(false));
+    let clock = Arc::new(Clock::default());
+    let (tx_out, rx_out) = mpsc::channel();
+    let (tx_err, rx_err) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = (&mut stdout_pipe).take(MAX_OUTPUT).read_to_end(&mut buf);
+        let _ = tx_out.send(buf);
+    });
+    let (slot, cancel_flag, exit_flag, answered_flag, reprompt_flag, ask_clock) = (stdin_slot.clone(), canceled.clone(), exited.clone(), answered.clone(), reprompted.clone(), clock.clone());
+    std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        match watched {
+            None => {
+                let _ = (&mut stderr_pipe).take(MAX_OUTPUT).read_to_end(&mut buf);
+            }
+            Some(i) => {
+                let mut watch = Watch::new(i.needs_login);
+                let mut chunk = [0u8; 4096];
+                while let Ok(n) = stderr_pipe.read(&mut chunk) {
+                    if n == 0 {
+                        break;
+                    }
+                    if buf.len() < WATCH_CAP {
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    // Text after the one answer is the child asking again (or failing).
+                    if answered_flag.load(Ordering::SeqCst) {
+                        reprompt_flag.store(true, Ordering::SeqCst);
+                    }
+                    // The text is only classified, never logged or shown.
+                    if watch.feed(&String::from_utf8_lossy(&chunk[..n])) == Step::Ask && !exit_flag.load(Ordering::SeqCst) {
+                        ask_clock.pause();
+                        let answer = ask_for_password(&i, &exit_flag);
+                        ask_clock.resume();
+                        match answer {
+                            Some(password) => {
+                                write_password(&slot, &password);
+                                answered_flag.store(true, Ordering::SeqCst);
+                            }
+                            None => cancel_flag.store(true, Ordering::SeqCst),
+                        }
+                    }
+                }
+            }
+        }
+        let _ = tx_err.send(buf);
+    });
+
+    let status = if timeout.is_some() || has_interactive {
+        match wait_polling(&mut child, timeout, &canceled, &clock) {
+            Waited::Done(status) => status,
+            Waited::TimedOut | Waited::Canceled => {
+                let was_canceled = canceled.load(Ordering::SeqCst);
+                exited.store(true, Ordering::SeqCst);
+                kill_tree(&job, &mut child);
+                stdin_slot.lock().unwrap().take();
+                return Err(if was_canceled { CANCELED } else { TIMED_OUT }.to_string());
+            }
+        }
+    } else {
+        child.wait().map_err(|e| e.to_string())?
+    };
+    exited.store(true, Ordering::SeqCst);
+    stdin_slot.lock().unwrap().take();
+    // Bounded so a grandchild that inherited the pipe handles (one that did not
+    // redirect its own stdio) cannot hang the worker forever even though the process
+    // we started has already exited: a request with its own timeout gets whatever is
+    // left of it (at least MIN_DRAIN), an untimed one gets a flat safety net.
+    let drain = match timeout {
+        Some(d) => (start + d + clock.paused()).saturating_duration_since(std::time::Instant::now()).max(MIN_DRAIN),
+        None => UNTIMED_DRAIN,
+    };
+    let stdout_bytes = rx_out.recv_timeout(drain).unwrap_or_default();
+    let stderr_bytes = rx_err.recv_timeout(drain).unwrap_or_default();
+    // `from_utf8` moves the buffer into the String at no cost when it is already valid
+    // UTF-8 (the common case); only the rare invalid-UTF-8 path makes a lossy copy, and
+    // that copy's source bytes are zeroed right after.
+    let stdout = match String::from_utf8(stdout_bytes) {
+        Ok(s) => Secret::new(s),
+        Err(e) => {
+            let mut raw = e.into_bytes();
+            let lossy = Secret::new(String::from_utf8_lossy(&raw).into_owned());
+            zero(&mut raw);
+            lossy
+        }
+    };
+    let code = status.code().unwrap_or(-1);
+    // The child asked again after its one answer and failed: the answer was wrong.
+    if code != 0 && reprompted.load(Ordering::SeqCst) {
+        return Err(WRONG_PASSWORD.to_string());
+    }
+    Ok(Output { code, stdout, stderr: String::from_utf8_lossy(&stderr_bytes).into_owned() })
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The pure shapes compile and hold what they are given; the real process runner is
-    /// `#[cfg(windows)]` and is exercised by the CLI sources' own tests through a fake `Runner`
-    /// (this milestone's checklist covers the real child process by hand, as with Credential
-    /// Manager in Task 3).
+    /// The pure shapes compile and hold what they are given; the real process runner is exercised
+    /// by the CLI sources' own tests through a fake `Runner` and by the live tests in `win_tests`
+    /// and `unix_tests`.
     #[test]
     fn request_and_output_are_plain_data() {
         let r = Request::new("op", vec!["item".to_string(), "list".to_string()]);
@@ -798,6 +820,179 @@ mod tests {
                 assert!(flag.load(std::sync::atomic::Ordering::SeqCst));
             }
             let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[cfg(unix)]
+    mod unix_tests {
+        use super::*;
+        use crate::platform::unix::proc::ProcessRunner;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+        use std::time::Instant;
+
+        fn script(name: &str, body: &str) -> (crate::test_tmp::TempDir, String) {
+            let dir = crate::test_tmp::TempDir::new(&format!("pwm-{name}"));
+            let file = dir.join("t.sh");
+            std::fs::write(&file, format!("#!/bin/sh\n{body}\n")).unwrap();
+            (dir, file.to_string_lossy().into_owned())
+        }
+
+        fn interactive(answer: Option<&'static str>) -> (Interactive, Arc<AtomicUsize>) {
+            let (ask, rx) = mpsc::channel::<Ask>();
+            let count = Arc::new(AtomicUsize::new(0));
+            let c = count.clone();
+            std::thread::spawn(move || {
+                for ask in rx {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    let _ = ask.reply.send(answer.map(|a| Secret::new(a.to_string())));
+                }
+            });
+            (Interactive { ask, needs_login: |t| t.contains("lpass login") }, count)
+        }
+
+        fn request(file: &str, i: Interactive) -> Request {
+            let mut r = Request::new("/bin/sh", vec![file.to_string()]);
+            r.interactive = Some(i);
+            r.timeout = Some(Duration::from_secs(20));
+            r
+        }
+
+        #[test]
+        fn process_runner_runs_reads_caps_and_times_out() {
+            let mut runner = ProcessRunner::new();
+            let out = runner.run(Request::new("/bin/sh", vec!["-c".to_string(), "exit 3".to_string()])).unwrap();
+            assert_eq!(out.code, 3);
+
+            let mut echo = Request::new("cat", Vec::new());
+            echo.stdin = Some(Secret::new("hello\n".to_string()));
+            let out = runner.run(echo).unwrap();
+            assert_eq!(out.stdout.expose().trim(), "hello");
+            assert!(out.stderr.is_empty());
+
+            let both = Request::new("/bin/sh", vec!["-c".to_string(), "echo out_line; echo err_line >&2".to_string()]);
+            let out = runner.run(both).unwrap();
+            assert_eq!(out.stdout.expose().trim(), "out_line");
+            assert_eq!(out.stderr.trim(), "err_line");
+
+            let cap = Request::new("/bin/sh", vec!["-c".to_string(), "dd if=/dev/zero bs=1048576 count=65 2>/dev/null".to_string()]);
+            let out = runner.run(cap).unwrap();
+            assert_eq!(out.stdout.expose().len(), 64 << 20);
+
+            let mut hang = Request::new("/bin/sh", vec!["-c".to_string(), "sleep 30".to_string()]);
+            hang.timeout = Some(Duration::from_millis(300));
+            let start = Instant::now();
+            let err = runner.run(hang).unwrap_err();
+            assert_eq!(err, TIMED_OUT);
+            assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
+        }
+
+        #[test]
+        fn timing_out_kills_the_whole_process_group() {
+            let dir = crate::test_tmp::TempDir::new("pwm-kill");
+            let pid_file = dir.join("child.pid");
+            let mut req = Request::new("/bin/sh", vec!["-c".to_string(), format!("sleep 30 & echo $! > '{}'; wait", pid_file.display())]);
+            req.timeout = Some(Duration::from_millis(400));
+            assert_eq!(ProcessRunner::new().run(req).unwrap_err(), TIMED_OUT);
+            let child_pid: libc::pid_t = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+            let until = Instant::now() + Duration::from_secs(2);
+            while unsafe { libc::kill(child_pid, 0) } == 0 && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_ne!(unsafe { libc::kill(child_pid, 0) }, 0, "a grandchild outlived the timed-out request");
+        }
+
+        #[test]
+        fn a_normal_end_leaves_a_started_agent_running() {
+            let dir = crate::test_tmp::TempDir::new("pwm-agent");
+            let marker = dir.join("marker.txt");
+            let req = Request::new(
+                "/bin/sh",
+                vec!["-c".to_string(), format!("(sleep 1; touch '{}') >/dev/null 2>&1 </dev/null &", marker.display())],
+            );
+            ProcessRunner::new().run(req).unwrap();
+            assert!(!marker.exists(), "the agent had not finished yet");
+            let until = Instant::now() + Duration::from_secs(4);
+            while !marker.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(marker.exists(), "a normal exit killed a background agent child");
+        }
+
+        #[test]
+        fn lastpass_reauth_follows_iterm2() {
+            let (_dir, file) = script("ok", "printf 'Enter master password: ' >&2\nIFS= read -r L\nprintf 'Enter master password: ' >&2\nprintf '%s\\n' \"$L\"");
+            let (i, count) = interactive(Some("pw"));
+            let out = ProcessRunner::new().run(request(&file, i)).unwrap();
+            assert_eq!(out.stdout.expose().trim(), "pw");
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+
+            let (_dir, file) = script("cancel", "printf 'Enter master password: ' >&2\nIFS= read -r L");
+            let (i, _) = interactive(None);
+            assert_eq!(ProcessRunner::new().run(request(&file, i)).unwrap_err(), CANCELED);
+
+            let (_dir, file) = script("login", "printf \"Please run 'lpass login' first\\n\" >&2\nexit 1");
+            let (i, count) = interactive(Some("pw"));
+            let out = ProcessRunner::new().run(request(&file, i)).unwrap();
+            assert_eq!(out.code, 1);
+            assert!(out.stderr.contains("lpass login"));
+            assert_eq!(count.load(Ordering::SeqCst), 0);
+        }
+
+        #[test]
+        fn reauth_clock_stops_while_waiting_for_the_answer() {
+            let (_dir, file) = script("slow", "printf 'Enter master password: ' >&2\nIFS= read -r L\nprintf '%s\\n' \"$L\"");
+            let (ask, rx) = mpsc::channel::<Ask>();
+            std::thread::spawn(move || {
+                for ask in rx {
+                    std::thread::sleep(Duration::from_millis(1200));
+                    let _ = ask.reply.send(Some(Secret::new("pw".to_string())));
+                }
+            });
+            let mut r = request(&file, Interactive { ask, needs_login: |_| false });
+            r.timeout = Some(Duration::from_millis(500));
+            assert_eq!(ProcessRunner::new().run(r).unwrap().stdout.expose().trim(), "pw");
+
+            let (_dir, file) = script("hang", "printf 'Enter master password: ' >&2\nIFS= read -r L\nsleep 30");
+            let (i, _) = interactive(Some("pw"));
+            let mut r = request(&file, i);
+            r.timeout = Some(Duration::from_millis(600));
+            assert_eq!(ProcessRunner::new().run(r).unwrap_err(), TIMED_OUT);
+        }
+
+        #[test]
+        fn reauth_second_prompt_is_a_wrong_password() {
+            let (_dir, file) = script(
+                "wrong",
+                "printf 'Enter master password: ' >&2\nIFS= read -r L\nprintf 'Incorrect master password; please try again.\\n' >&2\nprintf 'Enter master password: ' >&2\nif ! IFS= read -r L; then exit 1; fi",
+            );
+            let (i, count) = interactive(Some("bad"));
+            let mut r = request(&file, i);
+            r.timeout = None;
+            assert_eq!(ProcessRunner::new().run(r).unwrap_err(), WRONG_PASSWORD);
+            assert_eq!(count.load(Ordering::SeqCst), 1);
+        }
+
+        #[test]
+        fn reauth_ask_is_released_when_the_request_ends() {
+            let (_dir, file) = script("stale", "printf 'Enter master password: ' >&2\nexit 1");
+            let (ask, rx) = mpsc::channel::<Ask>();
+            let seen = Arc::new(std::sync::Mutex::new(Vec::<Arc<std::sync::atomic::AtomicBool>>::new()));
+            let s = seen.clone();
+            std::thread::spawn(move || {
+                for ask in rx {
+                    s.lock().unwrap().push(ask.ended.clone());
+                    std::thread::sleep(Duration::from_secs(5));
+                    drop(ask);
+                }
+            });
+            let start = Instant::now();
+            let out = ProcessRunner::new().run(request(&file, Interactive { ask, needs_login: |_| false }));
+            assert!(out.is_ok() || out.is_err());
+            assert!(start.elapsed() < Duration::from_secs(4), "{:?}", start.elapsed());
+            for flag in seen.lock().unwrap().iter() {
+                assert!(flag.load(Ordering::SeqCst));
+            }
         }
     }
 }

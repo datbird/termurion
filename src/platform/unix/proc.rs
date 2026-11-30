@@ -256,8 +256,52 @@ impl KillJob {
     }
 }
 
-/// Runs a password manager CLI (`op`, `lpass`): no child process is started on Unix yet, so every
-/// request reports why.
+/// Standard Unix bin directories searched after `PATH` when resolving a bare password manager CLI name.
+const STANDARD_BIN_DIRS: &[&str] = &["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"];
+
+fn is_executable(p: &crate::localfs::LocalPath) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(p.path().as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: `c` is NUL-terminated and `p` passed the local path judge.
+    unsafe { libc::access(c.as_ptr(), libc::X_OK) == 0 }
+}
+
+/// Resolves `program` to an absolute local path: an explicit path must already be absolute and
+/// pass `localfs`; a bare name searches absolute local entries in `path` then `extra_dirs` for an
+/// executable regular file (skipping empty, relative, UNC, and network entries).
+pub(crate) fn resolve_in(program: &str, path: &std::ffi::OsStr, extra_dirs: &[&str]) -> Result<String, String> {
+    let not_found = || format!("{program} was not found");
+    if program.is_empty() {
+        return Err(not_found());
+    }
+    if program.contains('/') {
+        let p = std::path::Path::new(program);
+        return if p.is_absolute() && crate::localfs::LocalPath::judge(p).is_some() {
+            Ok(program.to_string())
+        } else {
+            Err(not_found())
+        };
+    }
+    for dir in std::env::split_paths(path).chain(extra_dirs.iter().map(std::path::PathBuf::from)) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() || crate::remote_prefs::is_unc(&dir.to_string_lossy()) {
+            continue;
+        }
+        let candidate = dir.join(program);
+        let Some(judged) = crate::localfs::LocalPath::judge(&candidate) else {
+            continue;
+        };
+        if crate::localfs::is_file(&judged) && is_executable(&judged) {
+            return Ok(judged.path().to_string_lossy().into_owned());
+        }
+    }
+    Err(not_found())
+}
+
+/// Runs a password manager CLI (`op`, `lpass`, `bw`, `keepassxc-cli`, `keeper`) in its own
+/// process group with piped stdio, interactive stderr monitoring, and process-group termination on
+/// timeout or cancel.
 #[derive(Default)]
 pub struct ProcessRunner;
 
@@ -268,8 +312,43 @@ impl ProcessRunner {
 }
 
 impl crate::pwm_run::Runner for ProcessRunner {
-    fn run(&mut self, _r: crate::pwm_run::Request) -> Result<crate::pwm_run::Output, String> {
-        Err(Unsupported { feature: "Password manager command line tools", plural: true }.into())
+    fn run(&mut self, r: crate::pwm_run::Request) -> Result<crate::pwm_run::Output, String> {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let start = std::time::Instant::now();
+        let path_from_req = r.env.iter().rev().find(|(k, _)| k == "PATH").map(|(_, v)| std::ffi::OsString::from(v.expose()));
+        let path = path_from_req.unwrap_or_else(|| std::env::var_os("PATH").unwrap_or_default());
+        let program = resolve_in(&r.program, &path, STANDARD_BIN_DIRS)?;
+
+        let mut cmd = Command::new(program);
+        cmd.args(&r.args);
+        cmd.stdin(if r.stdin.is_some() || r.interactive.is_some() { Stdio::piped() } else { Stdio::null() });
+        cmd.stdout(Stdio::piped());
+        cmd.stderr(Stdio::piped());
+        for (k, v) in &r.env {
+            cmd.env(k, v.expose());
+        }
+        cmd.process_group(0);
+
+        let child = super::pty::spawn_gated(|| cmd.spawn()).map_err(|e| format!("{} could not start: {e}", r.program))?;
+        crate::pwm_run::run_spawned(
+            child,
+            r.stdin,
+            r.timeout,
+            r.interactive,
+            start,
+            |c| libc::pid_t::try_from(c.id()).ok(),
+            |pgid, c| {
+                if let Some(pgid) = pgid {
+                    // SAFETY: `pgid` is the child's own process group (`process_group(0)`), and
+                    // the child has not been reaped yet so its pid/pgid cannot be reused.
+                    unsafe { libc::kill(-*pgid, libc::SIGKILL) };
+                }
+                let _ = c.kill();
+                let _ = c.wait();
+            },
+        )
     }
 }
 
@@ -407,5 +486,36 @@ mod tests {
         assert_eq!(w.error(), None);
         w.forget(pid);
         console_event(pid, false, running()).join().unwrap().unwrap();
+    }
+
+    #[test]
+    fn pwm_run_resolve_skips_relative_non_exec_and_network_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = crate::test_tmp::TempDir::new("unix-pwm-resolve");
+        let dir = td.to_path_buf();
+        let noexec_dir = dir.join("noexec");
+        let exec_dir = dir.join("exec");
+        std::fs::create_dir_all(&noexec_dir).unwrap();
+        std::fs::create_dir_all(&exec_dir).unwrap();
+        let tool = format!("termurion-pwm-test-{}", std::process::id());
+        let non_exec = noexec_dir.join(&tool);
+        let exec = exec_dir.join(&tool);
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::write(&exec, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let path = format!(":.:rel://host/share:{}:{}", noexec_dir.display(), exec_dir.display());
+        let found = resolve_in(&tool, std::ffi::OsStr::new(&path), &[]).unwrap();
+        assert_eq!(found, exec.to_string_lossy());
+
+        assert!(resolve_in("", std::ffi::OsStr::new(&path), &[]).is_err());
+        assert!(resolve_in("rel/tool", std::ffi::OsStr::new(""), &[]).is_err());
+        assert!(resolve_in("//host/share/op", std::ffi::OsStr::new(""), &[]).is_err());
+        if cfg!(target_os = "macos") {
+            assert!(resolve_in("/net/evil.example/op", std::ffi::OsStr::new(""), &[]).is_err());
+        }
+        let sh = resolve_in("sh", std::ffi::OsStr::new(""), STANDARD_BIN_DIRS).unwrap();
+        assert!(sh.ends_with("/sh"), "{sh}");
     }
 }

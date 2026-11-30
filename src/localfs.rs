@@ -648,6 +648,7 @@ pub(crate) mod tests {
         ("platform/windows/files.rs", "open_unfollowed", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
         ("platform/windows/files.rs", "watch_tree", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
         ("platform/unix/files.rs", "create_owner_only", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
+        ("platform/unix/files.rs", "open_unfollowed", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
         ("platform/unix/files.rs", "entry_is_reparse", 1, "asked of a Metadata that was already read (no path is touched here)"),
         ("platform/unix/open_judge.rs", "runs_by_kind", 3, "only the kind and mode of a path the open path already passed through netpath::may_probe (semantic::open_local_result) or a name Termurion made; nothing is opened"),
         ("platform/unix/open_judge.rs", "is_link", 2, "a path Semantic History judged (netpath::may_probe in semantic::open_local_result) or a LocalPath: the link and its target are read to judge them, nothing is opened"),

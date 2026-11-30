@@ -193,9 +193,129 @@ pub fn open(path: &crate::localfs::LocalPath, limit: usize) -> Result<Opened, St
     Ok(Opened { dir, trust, bytes, stat })
 }
 
-#[cfg(not(windows))]
-pub fn open(_path: &crate::localfs::LocalPath, _limit: usize) -> Result<Opened, String> {
-    Err("Dynamic Profiles are read on Windows only".into())
+#[cfg(unix)]
+pub fn open(path: &crate::localfs::LocalPath, limit: usize) -> Result<Opened, String> {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+
+    let mut file = match crate::localfs::open_unfollowed(&crate::localfs::Unfollowed::from(path.clone()), |o| {
+        o.read(true);
+    }) {
+        Ok(f) => f,
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Ok(Opened {
+                dir: false,
+                trust: Err("it is a link (a symbolic link or junction), which Termurion does not follow".into()),
+                bytes: Err("not read".into()),
+                stat: Stat::default(),
+            });
+        }
+        Err(e) => return Err(e.to_string()),
+    };
+
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is open and `st` is writable.
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } < 0 {
+        return Err(format!("it could not be examined ({})", std::io::Error::last_os_error()));
+    }
+    let fmt = st.st_mode & libc::S_IFMT;
+    let dir = fmt == libc::S_IFDIR;
+    let reg = fmt == libc::S_IFREG;
+    let links = u32::try_from(st.st_nlink).unwrap_or(u32::MAX);
+    let stat = Stat {
+        mtime: crate::localfs::file_stat(&file).ok().and_then(|s| s.modified),
+        id: Some(crate::platform::unix::files::stat_id(&st)),
+        links,
+    };
+    if !dir && !reg {
+        return Ok(Opened {
+            dir: false,
+            trust: Err("it is not a regular file or folder".into()),
+            bytes: Err("not read".into()),
+            stat,
+        });
+    }
+
+    // SAFETY: `geteuid` and `getegid` always succeed and read process credentials only.
+    let (me, my_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let private_group = (st.st_mode as u32 & 0o020) != 0 && is_private_group(st.st_gid, me, my_gid);
+    let trust = judge_unix_facts(dir, links, st.st_uid, me, st.st_mode as u32, private_group);
+    if dir || trust.is_err() {
+        return Ok(Opened { dir, trust, bytes: Err("not read".into()), stat });
+    }
+
+    let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
+    let bytes = if size > limit as u64 {
+        Err(format!("file too large (the limit is {limit} bytes)"))
+    } else {
+        let mut out = Vec::new();
+        match (&mut file).take(limit as u64 + 1).read_to_end(&mut out) {
+            Ok(_) if out.len() > limit => Err(format!("file too large (the limit is {limit} bytes)")),
+            Ok(_) => Ok(out),
+            Err(e) => Err(e.to_string()),
+        }
+    };
+    Ok(Opened { dir, trust, bytes, stat })
+}
+
+#[cfg(unix)]
+fn judge_unix_facts(dir: bool, links: u32, uid: libc::uid_t, me: libc::uid_t, mode: u32, private_group: bool) -> Result<(), String> {
+    if !dir && links > 1 && uid != me {
+        return Err("it has more than one name and is not yours".into());
+    }
+    if uid != me {
+        return Err("owned by another user".into());
+    }
+    if mode & 0o002 != 0 {
+        return Err("writable by other users".into());
+    }
+    if mode & 0o020 != 0 && !private_group {
+        return Err("writable by other users".into());
+    }
+    Ok(())
+}
+
+/// True only when `gid` is the user's own single-member primary group (Linux UPG under umask 0002):
+/// same name as the user and no other users listed in its member list.
+#[cfg(unix)]
+fn is_private_group(gid: libc::gid_t, uid: libc::uid_t, my_gid: libc::gid_t) -> bool {
+    if gid != my_gid {
+        return false;
+    }
+    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
+    let mut pw_buf = vec![0u8; 4096];
+    let mut pw_ptr: *mut libc::passwd = std::ptr::null_mut();
+    // SAFETY: `getpwuid_r` writes into our stack `pw` and `pw_buf`.
+    if unsafe { libc::getpwuid_r(uid, &mut pw, pw_buf.as_mut_ptr().cast(), pw_buf.len(), &mut pw_ptr) } != 0 || pw_ptr.is_null() || pw.pw_name.is_null() {
+        return false;
+    }
+    // SAFETY: `pw.pw_name` is a NUL-terminated string inside `pw_buf`.
+    let my_name = unsafe { std::ffi::CStr::from_ptr(pw.pw_name) }.to_bytes().to_vec();
+
+    let mut gr: libc::group = unsafe { std::mem::zeroed() };
+    let mut gr_buf = vec![0u8; 4096];
+    let mut gr_ptr: *mut libc::group = std::ptr::null_mut();
+    // SAFETY: `getgrgid_r` writes into our stack `gr` and `gr_buf`.
+    if unsafe { libc::getgrgid_r(gid, &mut gr, gr_buf.as_mut_ptr().cast(), gr_buf.len(), &mut gr_ptr) } != 0 || gr_ptr.is_null() || gr.gr_name.is_null() {
+        return false;
+    }
+    // SAFETY: `gr.gr_name` is a NUL-terminated string inside `gr_buf`.
+    let gr_name = unsafe { std::ffi::CStr::from_ptr(gr.gr_name) }.to_bytes();
+    if gr_name != my_name.as_slice() {
+        return false;
+    }
+    if !gr.gr_mem.is_null() {
+        let mut cur = gr.gr_mem;
+        // SAFETY: `gr.gr_mem` is a NULL-terminated array of C strings inside `gr_buf`.
+        while unsafe { !(*cur).is_null() } {
+            let member = unsafe { std::ffi::CStr::from_ptr(*cur) }.to_bytes();
+            if member != my_name.as_slice() {
+                return false;
+            }
+            cur = unsafe { cur.add(1) };
+        }
+    }
+    true
 }
 
 /// A FILETIME (100 ns ticks since 1601) as a `SystemTime`, as `Metadata::modified` makes it.
@@ -364,5 +484,58 @@ mod tests {
         // C:\Users\Public is writable by everyone.
         assert!(open(std::path::Path::new("C:\\Users\\Public"), 1 << 20).unwrap().trust.is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_dynamic_open_reads_file_and_rejects_symlink_and_world_writable() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = crate::test_tmp::TempDir::new("dp-unix-open");
+        let dir = td.to_path_buf();
+        let file = dir.join("a.json");
+        std::fs::write(&file, b"{\"Profiles\": []}").unwrap();
+        let j_dir = crate::localfs::LocalPath::judge(&dir).unwrap();
+        let j_file = crate::localfs::LocalPath::judge(&file).unwrap();
+
+        let got = open(&j_file, 1 << 20).unwrap();
+        assert!(!got.dir && got.trust.is_ok(), "{:?}", got.trust);
+        assert_eq!(got.bytes.unwrap(), b"{\"Profiles\": []}");
+        assert!(got.stat.id.is_some());
+
+        let d = open(&j_dir, 1 << 20).unwrap();
+        assert!(d.dir && d.trust.is_ok(), "{:?}", d.trust);
+
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let j_link = crate::localfs::LocalPath::judge(&link).unwrap();
+        let l = open(&j_link, 1 << 20).unwrap();
+        assert!(l.trust.unwrap_err().contains("link"));
+        assert!(l.bytes.is_err(), "a refused symlink is not read");
+
+        let writable = dir.join("world.json");
+        std::fs::write(&writable, b"{}").unwrap();
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o666)).unwrap();
+        let j_writable = crate::localfs::LocalPath::judge(&writable).unwrap();
+        let w = open(&j_writable, 1 << 20).unwrap();
+        assert!(w.trust.unwrap_err().contains("writable by other users"));
+        assert!(w.bytes.is_err());
+
+        let big = dir.join("big.json");
+        std::fs::write(&big, vec![b' '; 2000]).unwrap();
+        let j_big = crate::localfs::LocalPath::judge(&big).unwrap();
+        assert!(open(&j_big, 1000).unwrap().bytes.is_err());
+
+        let j_tmp = crate::localfs::LocalPath::judge(std::path::Path::new("/tmp")).unwrap();
+        assert!(open(&j_tmp, 1 << 20).unwrap().trust.is_err(), "/tmp is owned by root and world-writable");
+
+        let j_missing = crate::localfs::LocalPath::judge(&dir.join("missing.json")).unwrap();
+        assert!(open(&j_missing, 1 << 20).is_err());
+
+        assert_eq!(judge_unix_facts(false, 1, 1000, 1000, 0o600, false), Ok(()));
+        assert_eq!(judge_unix_facts(false, 1, 1000, 1000, 0o664, true), Ok(()));
+        assert!(judge_unix_facts(false, 1, 1000, 1000, 0o664, false).unwrap_err().contains("writable by other users"));
+        assert!(judge_unix_facts(false, 1, 1000, 1000, 0o646, true).unwrap_err().contains("writable by other users"));
+        assert!(judge_unix_facts(false, 1, 0, 1000, 0o600, false).unwrap_err().contains("owned by another user"));
+        assert!(judge_unix_facts(false, 2, 0, 1000, 0o600, false).unwrap_err().contains("more than one name"));
     }
 }

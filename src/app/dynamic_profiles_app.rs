@@ -812,7 +812,12 @@ mod tests {
         let dir = scratch("stay");
         let stamp = Stamp::new(b"x", dp::Stat::default());
         let never = Fs { open: &|_| panic!("opened outside the folder"), write_new: &|_, _| panic!("wrote outside the folder"), rename: &|_, _, _, _| panic!("renamed outside the folder"), ..real() };
-        for name in ["..\\x.json", "..\\..\\x.json", "C:\\x.json", "\\\\h\\s\\x.json", "sub\\..\\..\\x.json", "\\x.json", "", ".", "C:x.json"] {
+        let bad: &[&str] = if crate::platform::IS_WINDOWS {
+            &["..\\x.json", "..\\..\\x.json", "C:\\x.json", "\\\\h\\s\\x.json", "sub\\..\\..\\x.json", "\\x.json", "", ".", "C:x.json"]
+        } else {
+            &["../x.json", "../../x.json", "/x.json", "//h/s/x.json", "sub/../../x.json", "", "."]
+        };
+        for name in bad {
             assert!(matches!(rewrite(&never, &dir, name, &stamp, "G", &rename_it), Outcome::Refused(_)), "{name:?}");
         }
         // An absolute path inside another folder is outside this one.
