@@ -70,7 +70,7 @@ impl Rules {
             max_url: int("MaxURLLength", d.max_url as i64).max(0) as usize,
             rep: flag("SupportREPCode", d.rep),
             reset_sgr_on_prompt: flag("ResetSGROnPrompt", d.reset_sgr_on_prompt),
-            decrqcra_off: g.optional_bool("NoSyncDisableDECRQCRA"),
+            decrqcra_off: g.optional_bool(DECRQCRA_ID),
             tabs_wrap: flag("TabsWrapAround", d.tabs_wrap),
             zwsp_advances: flag("ZeroWidthSpaceAdvancesCursor", d.zwsp_advances),
             vs16_all: flag("Vs16Supported", d.vs16_all),
@@ -97,8 +97,8 @@ pub fn clear_history_decision(prevent: Option<bool>) -> crate::prompted::Decisio
     }
 }
 
-/// Identifier of the DECRQCRA question (iTerm2's `NoSyncDisableDECRQCRA` announcement).
-pub const DECRQCRA_ID: &str = "NoSyncDisableDECRQCRA";
+/// Identifier of the DECRQCRA question (iTerm2's `DisableDECRQCRA` setting).
+pub const DECRQCRA_ID: &str = "DisableDECRQCRA";
 pub const DECRQCRA_TEXT: &str = "An app tried to read screen contents with DECRQCRA. Enable this feature?";
 
 /// The rectangle a DECRQCRA names, `params` being `Pid;Pp;Pt;Pl;Pb;Pr` (a missing or 0 value is
@@ -121,16 +121,16 @@ pub fn decrqcra_rect(params: &[i64], cols: usize, lines: usize) -> Option<(usize
     Some((top as usize - 1, left as usize - 1, bottom.min(lines as i64) as usize - 1, right.min(cols as i64) as usize - 1))
 }
 
-/// The sum of the UTF-16 code units of the characters given (one cell's text after another).
-pub fn checksum(chars: impl Iterator<Item = char>) -> i32 {
+/// The sum of the UTF-16 code units of the characters given (one cell's text after another),
+/// wrapping in unsigned arithmetic.
+pub fn checksum(chars: impl Iterator<Item = char>) -> u32 {
     let mut units = [0u16; 2];
-    chars.fold(0i32, |sum, c| c.encode_utf16(&mut units).iter().fold(sum, |sum, u| sum.wrapping_add(i32::from(*u))))
+    chars.fold(0u32, |sum, c| c.encode_utf16(&mut units).iter().fold(sum, |sum, u| sum.wrapping_add(u32::from(*u))))
 }
 
-/// The DECRQCRA answer, `DCS Pid ! ~ xxxx ST`: iTerm2 prints `(short)checksum` with `%04x`, so a
-/// sum past 32767 sign-extends.
-pub fn checksum_reply(id: i64, sum: i32) -> String {
-    format!("\x1bP{id}!~{:04x}\x1b\\", sum as i16 as i32 as u32)
+/// The DECRQCRA answer, `DCS Pid ! ~ xxxx ST`: always four lowercase hex digits (`sum & 0xffff`).
+pub fn checksum_reply(id: i64, sum: u32) -> String {
+    format!("\x1bP{id}!~{:04x}\x1b\\", sum & 0xffff)
 }
 
 /// A title as it may go into a report: replaces every control character (C0, DEL, C1), line
@@ -480,7 +480,7 @@ mod tests {
         assert_eq!((r.tab_width, r.xterm_version, r.color_16, r.focus_reporting, r.accept_osc7, r.buffer_depth), (4, 95, false, false, false, 7));
         let mut g = empty();
         g.set("PreventEscapeSequenceFromClearingHistory", Value::Boolean(false));
-        g.set("NoSyncDisableDECRQCRA", Value::Boolean(true));
+        g.set("DisableDECRQCRA", Value::Boolean(true));
         let r = Rules::from_globals(&g);
         assert_eq!((r.clear_history, r.decrqcra_off), (Some(false), Some(true)));
     }
@@ -505,7 +505,8 @@ mod tests {
         assert_eq!(checksum("ab".chars()), 195);
         assert_eq!(checksum("\u{1F600}".chars()), 0xD83D + 0xDE00, "UTF-16 units");
         assert_eq!(checksum_reply(1, 195), "\x1bP1!~00c3\x1b\\");
-        assert_eq!(checksum_reply(1, 40000), "\x1bP1!~ffff9c40\x1b\\");
+        assert_eq!(checksum_reply(1, 40000), "\x1bP1!~9c40\x1b\\");
+        assert_eq!(checksum_reply(1, 0x1_0000 + 5), "\x1bP1!~0005\x1b\\");
     }
 
     /// 13o Task 6 (B6): a title in a report is never able to type into the shell.

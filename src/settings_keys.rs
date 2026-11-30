@@ -98,6 +98,7 @@ pub const RENAMED: &[(&str, &str)] = &[
     ("pythonRuntimeBetaDownloadURL", "PythonRuntimeBetaDownloadURL"),
     ("pythonRuntimeUsesUV", "PythonRuntimeUsesUV"),
     ("setIT2AppPath", "SetIT2AppPath"),
+    ("NoSyncDisableDECRQCRA", "DisableDECRQCRA"),
 ];
 
 /// iTerm2's defaults key for an Advanced setting: its name with the first letter capitalized
@@ -2225,7 +2226,8 @@ mod tests {
         }
         assert!(!RENAMED.is_empty());
         for (old, new) in RENAMED {
-            assert_eq!(&capitalized(old), new, "{old}");
+            // Most renames capitalized an old lower-case key; NoSyncDisableDECRQCRA also dropped its prefix.
+            assert_eq!(&capitalized(old.strip_prefix("NoSync").unwrap_or(old)), new, "{old}");
             assert_ne!(old, new);
             assert!(crate::schema::find_global(new).is_some(), "{new}: not a schema key");
             assert!(crate::schema::find_global(old).is_none(), "{old}: still a schema key");
@@ -4990,7 +4992,7 @@ mod tests {
     /// 13o Task 6: the DECRQCRA row (`AS:493`).
     #[test]
     fn decrqcra_row_follows_iterm2() {
-        let row = schema::find_global("NoSyncDisableDECRQCRA").expect("row");
+        let row = schema::find_global("DisableDECRQCRA").expect("row");
         assert_eq!((row.tab.as_str(), row.section.as_str(), row.kind), ("Advanced", "General", Kind::Bool));
         assert_eq!(row.default, Some(Value::Boolean(true)));
         assert_eq!(row.label, "Disable DECRQCRA?");

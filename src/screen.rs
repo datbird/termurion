@@ -1828,14 +1828,15 @@ impl Screen {
 
     /// DECRQCRA's checksum over a rectangle (top, left, bottom, right): the UTF-16 units of every
     /// cell that holds text. Alacritty cannot tell a written space from an untouched cell, so
-    /// a blank counts 0 (Decision); the spacer of a wide character holds nothing.
-    fn checksum_in(&self, (top, left, bottom, right): (usize, usize, usize, usize)) -> i32 {
+    /// a blank counts 0 (Decision); wide-character spacers and tab fillers hold no text.
+    fn checksum_in(&self, (top, left, bottom, right): (usize, usize, usize, usize)) -> u32 {
         use alacritty_terminal::term::cell::Flags;
         let grid = self.term.grid();
         let cells = (top..=bottom).flat_map(|y| (left..=right).map(move |x| (y, x))).filter_map(|(y, x)| {
             let cell = &grid[Line(y as i32)][Column(x)];
-            let blank = (cell.c == ' ' || cell.c == '\0') && cell.zerowidth().is_none_or(|z| z.is_empty());
-            (!blank && !cell.flags.contains(Flags::WIDE_CHAR_SPACER)).then_some(cell)
+            let spacer = cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER);
+            let blank = matches!(cell.c, ' ' | '\0' | '\t') && cell.zerowidth().is_none_or(|z| z.is_empty());
+            (!blank && !spacer).then_some(cell)
         });
         crate::emu::checksum(cells.flat_map(|c| std::iter::once(c.c).chain(c.zerowidth().into_iter().flatten().copied())))
     }
@@ -5318,6 +5319,19 @@ mod tests {
         let mut s = make(Some(false), 500, true);
         s.feed(b"\x1b[1;1;1;1;1;2*yZ");
         assert_eq!(row_text(&s, 0), "abZ");
+    }
+
+    #[test]
+    fn decrqcra_skips_wide_halves_and_tab_fillers() {
+        use crate::emu::Rules;
+        let mut s = Screen::new(20, 3);
+        s.set_rules(Rules { decrqcra_off: Some(false), ..Default::default() });
+        s.set_level(500);
+        s.trusted = true;
+        s.feed("\u{4e00}".as_bytes());
+        assert_eq!(s.feed(b"\x1b[1;1;1;1;1;2*y"), b"\x1bP1!~4e00\x1b\\");
+        s.feed(b"\r\n\tA");
+        assert_eq!(s.feed(b"\x1b[2;1;2;1;2;9*y"), b"\x1bP2!~0041\x1b\\");
     }
 
     /// 13o Task 6 (Review Focus 5): CSI 21 t answers only with Allow Title Reporting.

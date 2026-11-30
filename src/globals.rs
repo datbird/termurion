@@ -143,7 +143,7 @@ pub fn default_path() -> PathBuf {
 /// person, on or off, ends its one-time question (`RemoteCommand+Mac.swift:36-38`,
 /// `object(forKey:) != nil`); "SUEnableAutomaticChecks" present is Sparkle's "answered"
 /// (`SUUpdater.m:199`).
-const KEPT_WHEN_DEFAULT: [&str; 3] = [crate::ai_settings::SAFETY_CHECK, "NoSyncDisableDECRQCRA", crate::update::AUTOMATIC_KEY];
+const KEPT_WHEN_DEFAULT: [&str; 3] = [crate::ai_settings::SAFETY_CHECK, crate::emu::DECRQCRA_ID, crate::update::AUTOMATIC_KEY];
 
 /// What iTerm2 reads for a key that is not set. The AI prompts' defaults live in their
 /// resource files, not the schema.
@@ -661,13 +661,22 @@ mod tests {
     fn decrqcra_no_is_remembered() {
         let (_td, path) = scratch("decrqcra");
         let mut g = Globals::empty(&path);
-        assert_eq!(g.optional_bool("NoSyncDisableDECRQCRA"), None);
-        g.set("NoSyncDisableDECRQCRA", Value::Boolean(true));
+        assert_eq!(g.optional_bool("DisableDECRQCRA"), None);
+        g.set("DisableDECRQCRA", Value::Boolean(true));
         g.save().unwrap();
-        assert_eq!(Globals::load(&path).unwrap().optional_bool("NoSyncDisableDECRQCRA"), Some(true));
+        assert_eq!(Globals::load(&path).unwrap().optional_bool("DisableDECRQCRA"), Some(true));
         let mut g = Globals::empty(&path);
-        g.set("NoSyncDisableDECRQCRA", Value::Boolean(false));
-        assert_eq!(g.optional_bool("NoSyncDisableDECRQCRA"), Some(false));
+        g.set("DisableDECRQCRA", Value::Boolean(false));
+        assert_eq!(g.optional_bool("DisableDECRQCRA"), Some(false));
+    }
+
+    #[test]
+    fn the_old_decrqcra_key_still_loads() {
+        let (_td, path) = scratch("decrqcra-old");
+        std::fs::write(&path, "[settings]\nNoSyncDisableDECRQCRA = false\n").unwrap(); // old key on purpose
+        let g = Globals::load(&path).unwrap();
+        assert_eq!(g.optional_bool("DisableDECRQCRA"), Some(false));
+        assert!(g.raw("NoSyncDisableDECRQCRA").is_none()); // old key on purpose
     }
 
     #[test]

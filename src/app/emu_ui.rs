@@ -67,7 +67,7 @@ impl App {
         self.ask(pane, DECRQCRA_ID, DECRQCRA_TEXT, &["Yes", "No"], false);
     }
 
-    /// "Yes" stores Disable DECRQCRA false, "No" true (iTerm2's `NoSyncDisableDECRQCRA`); either
+    /// "Yes" stores Disable DECRQCRA false, "No" true (iTerm2's `DisableDECRQCRA`); either
     /// is kept in the file (`KEPT_WHEN_DEFAULT`), so the question is asked once. A closed bar
     /// stores nothing.
     pub(super) fn decrqcra_answered(&mut self, button: &str) {
