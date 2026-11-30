@@ -229,6 +229,7 @@ impl App {
         let duration = self.slide_duration();
         let max_cells = self.globals.int("CursorSlideAnimationMaxCells");
         let min_distance = self.globals.number("CursorAnimationMinDistance").unwrap_or(150.0) as f32 * scale;
+        let input_window = self.globals.number("CursorAnimationInputWindow").unwrap_or(1.0);
         let slide_on = self.panes.get(&pane).and_then(|p| self.store.get(&p.profile)).is_some_and(|p| p.bool("Cursor Smooth Slide"));
         let (animate, interactive_only) = self.panes.get(&pane).and_then(|p| self.store.get(&p.profile)).map_or((false, false), |p| (p.bool("Animate Movement"), p.bool("Animate Movement Only in Interactive Apps")));
         let hide_unfocused = self.panes.get(&pane).and_then(|p| self.store.get(&p.profile)).is_some_and(|p| p.bool("Cursor Hidden When Unfocused"));
@@ -249,13 +250,13 @@ impl App {
             return;
         };
         let rect = crate::cursor_look::cursor_rect(&geometry, shape, (inner.x, inner.y), cell, row, col, wide);
-        let solid_line = matches!(shape, alacritty_terminal::vte::ansi::CursorShape::Underline | alacritty_terminal::vte::ansi::CursorShape::Beam);
-        let slide_ok = slide_on && solid_line && drawn && !key_cursor;
+        let slide_ok = slide_on && cursor_anim::slide_allowed(shape, focused, drawn, key_cursor);
         // iTerm2 animates only a solid rectangle: a bar, an underline or a focused box (the
         // blink phase does not matter); a hollow box forgets where it was
         // (`PTYTextView.m:1600`, `iTermTextDrawingHelper.m:3804`).
-        let solid = drawn && !key_cursor && (solid_line || focused);
-        let smear_ok = solid && animate && (!interactive_only || alt);
+        let solid_line = matches!(shape, alacritty_terminal::vte::ansi::CursorShape::Underline | alacritty_terminal::vte::ansi::CursorShape::Beam);
+        let solid = drawn && !key_cursor && (solid_line || (focused && shape == alacritty_terminal::vte::ansi::CursorShape::Block));
+        let smear_ok = solid && animate && cursor_anim::smear_gate_is_open(interactive_only, alt, p.last_user_input, now, input_window);
         let rule = cursor_anim::MoveRule { slide_ok, max_cells, cell_w: cell.0, smear_ok, min_distance };
         match p.motion.classify(rect, inner, rule) {
             Some(cursor_anim::Started::Slide(from, to)) => p.motion.begin_slide(from, to, now, duration),
@@ -303,5 +304,23 @@ mod tests {
         // Without blinking text the phase rests visible, as 13k ruled.
         assert!(!blink_needed(true && !smooth, false));
         assert!(smooth_pins_phase(false));
+    }
+
+    #[test]
+    fn input_window_and_user_input_routes_are_wired() {
+        let cursor_ui = include_str!("cursor_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let note = &cursor_ui[cursor_ui.find("fn note_cursor_moves").unwrap()..];
+        assert!(note.contains("CursorAnimationInputWindow"));
+        assert!(note.contains("p.last_user_input"));
+        assert!(note.contains("cursor_anim::smear_gate_is_open("));
+        assert!(note.contains("cursor_anim::slide_allowed("));
+        let broadcast = include_str!("broadcast_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let domain = &broadcast[broadcast.find("fn write_to_domain").unwrap()..];
+        let domain = &domain[..domain.find("\n    /// Shell > Broadcast").unwrap()];
+        assert!(domain.contains("p.note_user_input()"));
+        let mouse = include_str!("mouse_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let report = &mouse[mouse.find("fn write_mouse_report").unwrap()..];
+        let report = &report[..report.find("\n    /// DEC mode 2048").unwrap()];
+        assert!(report.contains("p.note_user_input()"));
     }
 }

@@ -360,6 +360,7 @@ impl App {
                 p.state().stuck.get_or_insert_with(Default::default).armed(bytes, Instant::now());
             }
         if let Some(p) = self.panes.get_mut(&pane) {
+            p.note_user_input();
             p.input(bytes);
         }
     }

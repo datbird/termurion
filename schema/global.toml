@@ -4262,6 +4262,15 @@ default = 0.1
 help = "Duration in seconds for the \u201cAnimate large movements\u201d cursor animation."
 
 [[setting]]
+key = "CursorAnimationInputWindow"
+tab = "Advanced"
+section = "Drawing"
+label = "When animated cursor movement is enabled, only animate a movement that happens within this many seconds of your last keystroke or mouse action."
+type = "float"
+default = 1.0
+help = "When animated cursor movement is enabled, only animate a movement that happens within this many seconds of your last keystroke or mouse action.\nThis keeps programs that redraw the screen on their own, like top, from drawing streaks across the screen. Raise it if you use a slow connection."
+
+[[setting]]
 key = "CursorSlideAnimationDuration"
 tab = "Advanced"
 section = "Drawing"

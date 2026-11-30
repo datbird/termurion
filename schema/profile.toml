@@ -1328,7 +1328,7 @@ section = "Cursor"
 label = "Smooth-typing animation"
 type = "bool"
 default = false
-help = "Animates small cursor movements with an eased slide instead of an instant jump."
+help = "Whether to smoothly slide underscore, vertical bar, and block cursors"
 light_dark = false
 macos_only = false
 

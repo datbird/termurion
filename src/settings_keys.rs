@@ -4647,7 +4647,7 @@ mod tests {
         let thr = |what: &str, side: &str| {
             format!("Threshold for Smart Cursor Color for {what} (0 to 1).\n0 means the cursor\u{2019}s {side} color will always be the cell\u{2019}s {}, while 1 means it will always be black or white.", if what == "background color" { "text color" } else { "background color" })
         };
-        let rows: [(&str, &str, Kind, Value, String); 12] = [
+        let rows: [(&str, &str, Kind, Value, String); 13] = [
             ("TimeBetweenBlinks", "Terminal", Kind::Float, Value::Float(0.5), "Cursor blink speed (seconds).".into()),
             ("SmartCursorColorBgThreshold", "Terminal", Kind::Float, Value::Float(0.5), thr("background color", "background")),
             ("SmartCursorColorFgThreshold", "Terminal", Kind::Float, Value::Float(0.75), thr("text color", "text")),
@@ -4658,6 +4658,7 @@ mod tests {
             ("UnderlineCursorHeight", "Drawing", Kind::Float, Value::Float(2.0), "Thickness of underline cursor.".into()),
             ("CursorAnimationMinDistance", "Drawing", Kind::Float, Value::Float(150.0), "When animated cursor movement is enabled, only perform animation if the cursor moves at least this distance in points.".into()),
             ("CursorSmearAnimationDuration", "Drawing", Kind::Float, Value::Float(0.1), "Duration in seconds for the \u{201c}Animate large movements\u{201d} cursor animation.".into()),
+            ("CursorAnimationInputWindow", "Drawing", Kind::Float, Value::Float(1.0), "When animated cursor movement is enabled, only animate a movement that happens within this many seconds of your last keystroke or mouse action.\nThis keeps programs that redraw the screen on their own, like top, from drawing streaks across the screen. Raise it if you use a slow connection.".into()),
             ("CursorSlideAnimationDuration", "Drawing", Kind::Float, Value::Float(0.05), "Duration in seconds for smooth cursor slide animation.\nThis affects the \"Smooth slide\" cursor movement option.".into()),
             ("CursorSlideAnimationMaxCells", "Drawing", Kind::Int, Value::Integer(1), "Maximum horizontal distance in cells for smooth cursor slide animation.\nCursor movements larger than this will not animate.".into()),
         ];

@@ -788,8 +788,6 @@ pub(crate) struct CellLook {
     level: u8,
     /// The mask mode of the cell's text (`fonts::MaskMode::code`).
     mask: u8,
-    /// The cursor is on this cell: a ligature never joins it to a neighbor.
-    cursor: bool,
     /// The terminal made the cell two columns (`Flags::WIDE_CHAR`): 13o's width rules widen
     /// cells unicode-width calls narrow (ambiguous, VS16, lone flags), so this, not the text's
     /// width, keeps a wide cell out of a ligature group (S2).
@@ -867,10 +865,10 @@ fn piece_continues(prev: &CellLook, next: &CellLook, group: bool) -> bool {
 }
 
 /// Whether a ligature must not join `prev` and `next`, two neighboring cells: only when one of
-/// them is shaped with ligatures, a color change, the cursor or the selection edge ends the run
-/// (iTerm2 builds its attributed string per color and per cursor and selection state).
+/// them is shaped with ligatures, a color change or the selection edge ends the run. A block
+/// cursor keeps ligatures whole (`31f52b277`) and recolors only pixels inside the cursor box.
 fn ligature_break(prev: &CellLook, next: &CellLook) -> bool {
-    (prev.level > 0 || next.level > 0) && (prev.fg != next.fg || prev.cursor != next.cursor || prev.selected != next.selected || prev.bold != next.bold || prev.italic != next.italic)
+    (prev.level > 0 || next.level > 0) && (prev.fg != next.fg || prev.selected != next.selected || prev.bold != next.bold || prev.italic != next.italic)
 }
 
 /// Find matches to mark in a pane.
@@ -1819,6 +1817,7 @@ struct RowCtx<'a> {
     cursor_at: Option<(usize, usize)>,
     cursor: Option<(usize, usize)>,
     wide_cursor: bool,
+    split_cursor: bool,
     cursor_box: Rgb,
     cursor_text: Rgb,
     bg_brightness: f32,
@@ -1845,7 +1844,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
     // Thin Strokes on Dark Backgrounds is decided per cell: the cell's background is darker than
     // its text (`iTermTextDrawingHelper.m:3045`, `iTermMetalPerFrameState.m:2186`).
     let dark = |fg: Rgb, bg: Rgb| crate::tab_theme::hsp(bg) < crate::tab_theme::hsp(fg);
-    let blank = || CellLook { ul: None, text: " ".into(), fg: palette.fg, bg: palette.bg, bold: false, italic: false, selected: false, level: cell_level(" ", draw), mask: cell_mask(" ", draw, dark(palette.fg, palette.bg)), cursor: false, wide: false, joins: false, table: None };
+    let blank = || CellLook { ul: None, text: " ".into(), fg: palette.fg, bg: palette.bg, bold: false, italic: false, selected: false, level: cell_level(" ", draw), mask: cell_mask(" ", draw, dark(palette.fg, palette.bg)), wide: false, joins: false, table: None };
     looks.clear();
     looks.reserve(cols);
     let mut ph_state = KittyPlaceholderState::default();
@@ -1922,7 +1921,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             bg = crate::cursor_look::mute(palette.selection, palette.bg, look.boost);
             selected = true;
         }
-        if block_cursor && cursor_at == Some((row, col)) {
+        if block_cursor && !cx.split_cursor && cursor_at == Some((row, col)) {
             // The cursor box is its own quad (after the background runs); the text takes its color.
             // A fading cursor (smooth blink) takes the text color part of the way.
             fg = if look.alpha < 1.0 { blend(fg, cursor_text, look.alpha) } else { cursor_text };
@@ -1988,8 +1987,6 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             selected,
             level,
             mask,
-            // The logical cursor cell (the row is not in display order yet); only a block cursor breaks a ligature.
-            cursor: block_cursor && cursor_at == Some((row, col)),
             wide: c.flags.contains(Flags::WIDE_CHAR),
             joins: false,
             table: None,
@@ -2067,7 +2064,9 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
     }
     if block_cursor && cursor.is_some_and(|(r, _)| r == row) {
         let (_, col) = cursor.unwrap();
-        let r = box_rect(&look.geometry, (rect.x, frac), cell, 0, col, wide_cursor);
+        let mut r = box_rect(&look.geometry, (rect.x, frac), cell, 0, col, wide_cursor);
+        r.x += look.offset.0;
+        r.y += look.offset.1;
         frame.quads.push(Quad { rect: r, color: rgba(cursor_box, look.alpha) });
     }
     // Text pieces. An ASCII run shares one piece. Any other character gets its own
@@ -2297,6 +2296,7 @@ struct PaneRead {
     cursor: Option<(usize, usize)>,
     wide_cursor: bool,
     block_cursor: bool,
+    cursor_ligature: bool,
     cursor_box: Rgb,
     cursor_text: Rgb,
     /// The pane the render plugins read, when this pane is the one they describe.
@@ -2305,7 +2305,7 @@ struct PaneRead {
 
 impl Default for PaneRead {
     fn default() -> Self {
-        PaneRead { history: 0, display_offset: 0, cols: 0, lines: 0, selection: None, shape: CursorShape::Hidden, own_cursor: None, painted: None, cursor_at: None, cursor: None, wide_cursor: false, block_cursor: false, cursor_box: rgb(0, 0, 0), cursor_text: rgb(0, 0, 0), fx: None }
+        PaneRead { history: 0, display_offset: 0, cols: 0, lines: 0, selection: None, shape: CursorShape::Hidden, own_cursor: None, painted: None, cursor_at: None, cursor: None, wide_cursor: false, block_cursor: false, cursor_ligature: false, cursor_box: rgb(0, 0, 0), cursor_text: rgb(0, 0, 0), fx: None }
     }
 }
 
@@ -2380,6 +2380,20 @@ fn read_pane(screen: &Screen, palette: &crate::palette::Palette, rect: Rect, cel
     });
     let cursor_box = smart_box.map_or(palette.cursor, |(b, _)| b);
     let cursor_text = smart_box.map_or(palette.cursor_text, |(_, t)| t);
+    let cursor_ligature = block_cursor
+        && cursor_at.is_some_and(|(r, c)| {
+            let cell = &term.grid()[alacritty_terminal::index::Line(r as i32 - content.display_offset as i32)][alacritty_terminal::index::Column(c)];
+            if cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
+                return false;
+            }
+            let mut text = crate::cell_text::CellText::new();
+            text.push(if matches!(cell.c, '\u{200B}' | '\t') { ' ' } else { cell.c });
+            if let Some(extra) = cell.zerowidth() {
+                text.extend(extra.iter().copied());
+            }
+            text.normalize(screen.normalization);
+            cell_level(text.as_str(), draw) > 0
+        });
     // Each row's display order (right-to-left text); None draws it as it is. A row is its own
     // line of program output: nothing here moves a cell to another row.
     let display_offset_u = content.display_offset;
@@ -2454,7 +2468,7 @@ fn read_pane(screen: &Screen, palette: &crate::palette::Palette, rect: Rect, cel
             prompt_mark,
         }
     });
-    PaneRead { history, display_offset, cols, lines, selection: content.selection, shape, own_cursor, painted, cursor_at, cursor, wide_cursor, block_cursor, cursor_box, cursor_text, fx }
+    PaneRead { history, display_offset, cols, lines, selection: content.selection, shape, own_cursor, painted, cursor_at, cursor, wide_cursor, block_cursor, cursor_ligature, cursor_box, cursor_text, fx }
 }
 
 #[allow(clippy::too_many_arguments)] // a parameter struct would only move the list; callers pass the pieces they already hold
@@ -2514,12 +2528,114 @@ pub fn draw_pane(
     screen.touch_drawn_kitty(&frame.images[from..]);
 }
 
+/// Recolors pixels inside the focused block cursor box `box_r` on `cursor_row` (`row_y`) without
+/// splitting ligature spans (`31f52b277`) and supporting smooth block cursor slides (`ea23bff03`):
+/// `TextRow`s and `CellGlyph`s on that row whose horizontal extent overlaps `[x0, x1]` keep their
+/// normal color outside `[x0, x1]` and draw a copy clipped to `[x0, x1]` in `cursor_text`
+/// (crossfaded by `alpha`).
+#[allow(clippy::too_many_arguments)]
+fn split_block_cursor_row(
+    frame: &mut Frame,
+    rows_start: usize,
+    glyphs_start: usize,
+    rect: Rect,
+    box_r: Rect,
+    row_y: f32,
+    cw: f32,
+    cursor_text: Rgb,
+    alpha: f32,
+) {
+    let x0 = box_r.x.max(rect.x);
+    let x1 = (box_r.x + box_r.w).min(rect.x + rect.w);
+    if x1 <= x0 {
+        return;
+    }
+    let recolor = |c: Rgb| if alpha < 1.0 { blend(c, cursor_text, alpha) } else { cursor_text };
+
+    let mut extra_rows = Vec::new();
+    for row in frame.rows[rows_start..].iter_mut() {
+        if (row.y - row_y).abs() >= 0.5 {
+            continue;
+        }
+        let c = row.clip;
+        let max_end = row.x + (row.spans.iter().map(|s| s.text.chars().count()).sum::<usize>() * 2 + 1) as f32 * cw;
+        if row.x >= x1 || max_end <= x0 || c.x >= x1 || c.x + c.w <= x0 {
+            continue;
+        }
+        let ix0 = x0.max(c.x);
+        let ix1 = x1.min(c.x + c.w);
+        if ix1 <= ix0 {
+            continue;
+        }
+        let mut inside = row.clone();
+        inside.clip = Rect { x: ix0, w: ix1 - ix0, ..c };
+        for sp in inside.spans.iter_mut() {
+            sp.color = recolor(sp.color);
+        }
+        let right = (c.x + c.w > x1 && max_end > x1).then(|| {
+            let mut r = row.clone();
+            r.clip = Rect { x: x1, w: c.x + c.w - x1, ..c };
+            r
+        });
+        if x0 > c.x {
+            row.clip = Rect { w: (x0 - c.x).min(c.w), ..c };
+            extra_rows.push(inside);
+            if let Some(r) = right {
+                extra_rows.push(r);
+            }
+        } else {
+            *row = inside;
+            if let Some(r) = right {
+                extra_rows.push(r);
+            }
+        }
+    }
+    frame.rows.extend(extra_rows);
+
+    let mut extra_glyphs = Vec::new();
+    for g in frame.glyphs[glyphs_start..].iter_mut() {
+        if (g.rect.y - row_y).abs() >= 0.5 {
+            continue;
+        }
+        let c = g.clip;
+        if g.rect.x >= x1 || g.rect.x + g.rect.w <= x0 || c.x >= x1 || c.x + c.w <= x0 {
+            continue;
+        }
+        let ix0 = x0.max(c.x);
+        let ix1 = x1.min(c.x + c.w);
+        if ix1 <= ix0 {
+            continue;
+        }
+        let mut inside = g.clone();
+        inside.clip = Rect { x: ix0, w: ix1 - ix0, ..c };
+        inside.color = recolor(inside.color);
+        let right = (c.x + c.w > x1 && g.rect.x + g.rect.w > x1).then(|| {
+            let mut r = g.clone();
+            r.clip = Rect { x: x1, w: c.x + c.w - x1, ..c };
+            r
+        });
+        if x0 > c.x {
+            g.clip = Rect { w: (x0 - c.x).min(c.w), ..c };
+            extra_glyphs.push(inside);
+            if let Some(r) = right {
+                extra_glyphs.push(r);
+            }
+        } else {
+            *g = inside;
+            if let Some(r) = right {
+                extra_glyphs.push(r);
+            }
+        }
+    }
+    frame.glyphs.extend(extra_glyphs);
+}
+
 /// Draws a pane's rows, cursor and highlights from what `read_pane` read and the rows in `src`
 /// (the screen's own, or a copy). It reads no screen.
 #[allow(clippy::too_many_arguments)]
 #[allow(clippy::single_range_in_vec_init)]
 fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<std::sync::Arc<crate::bidi::Order>>], palette: &crate::palette::Palette, rect: Rect, cell: (f32, f32), focused: bool, look: &CursorLook, draw: &DrawPrefs, highlights: Option<&Highlights>, face: u16, mut cache: Option<&mut RowCache>) {
-    let PaneRead { history, display_offset, cols, lines, shape, own_cursor, painted, cursor_at, cursor, wide_cursor, block_cursor, cursor_box, cursor_text, .. } = *read;
+    let PaneRead { history, display_offset, cols, lines, shape, own_cursor, painted, cursor_at, cursor, wide_cursor, block_cursor, cursor_ligature, cursor_box, cursor_text, .. } = *read;
     // Underlines and strikethrough come from the cells' flags (`CellLook.ul`); the Win-click
     // target under the pointer gets a solid line in the link color.
     let mut hovered: Vec<(usize, usize)> = Vec::new();
@@ -2546,7 +2662,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     let opaque_colors = highlights.is_some_and(|h| h.opaque_colors);
     let scratch = cache.as_deref_mut().map(|c| std::cell::RefCell::new(std::mem::take(c.scratch())));
     let visual_col = |row: usize, col: usize| orders.get(row).and_then(|o| o.as_ref()).and_then(|o| o.lut.get(col)).map_or(col, |&v| v as usize);
-    let cx = RowCtx { rows: src.rows, images: src.images, kitty: src.kitty, term_selection: src.term_selection, blink_allowed: src.blink_allowed, normalization: src.normalization, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: read.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders, scratch: scratch.as_ref() };
+    let split_cursor = block_cursor && (look.offset != (0.0, 0.0) || cursor_ligature);
+    let cx = RowCtx { rows: src.rows, images: src.images, kitty: src.kitty, term_selection: src.term_selection, blink_allowed: src.blink_allowed, normalization: src.normalization, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: read.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, split_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders, scratch: scratch.as_ref() };
     // These rows are always built: the
     // cursor's, the ones beside it when Smart Cursor Color looks at its neighbors, the ones under
     // the IME popup and any in a display order.
@@ -2573,6 +2690,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         }
         orders.iter().enumerate().filter(|(_, o)| o.is_some()).for_each(|(r, _)| mark(r));
     }
+    let rows_start = frame.rows.len();
+    let glyphs_start = frame.glyphs.len();
     for row in 0..lines {
         // Every row is built near y 0 and moved to its place, so a reused row and a new one do
         // the same arithmetic.
@@ -2606,6 +2725,14 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
             c.note_row(row, None);
         }
         build_row(&cx, row, frac).place(frame, base, rect, row, &mut hovered);
+    }
+
+    if split_cursor && let Some((cursor_row, cursor_col)) = cursor {
+        let mut box_r = box_rect(&look.geometry, (rect.x, rect.y), cell, cursor_row, cursor_col, wide_cursor);
+        box_r.x += look.offset.0;
+        box_r.y += look.offset.1;
+        let row_y = rect.y + cursor_row as f32 * ch;
+        split_block_cursor_row(frame, rows_start, glyphs_start, rect, box_r, row_y, cw, cursor_text, look.alpha);
     }
 
     if let Some(h) = highlights {
@@ -2712,6 +2839,9 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                 }
             }
             _ if !block_cursor => {
+                let mut r = r;
+                r.x += look.offset.0;
+                r.y += look.offset.1;
                 for edge in [
                     Rect { h: 1.0, ..r },
                     Rect { y: r.y + r.h - 1.0, h: 1.0, ..r },
@@ -7412,16 +7542,57 @@ mod tests {
         // A color change inside a ligature splits its span.
         let r = rows(b"-\x1b[31m>\x1b[0m", &CursorLook::shown(false));
         assert_eq!(r.iter().map(|(_, s)| s.len()).sum::<usize>(), 2, "{r:?}");
-        // The cursor cell is its own piece: the arrow before it cannot join it.
-        let r = rows(b"->=\x1b[1D", &CursorLook::shown(true));
-        assert!(r.len() >= 2 && r.iter().any(|(x, s)| *x == 20.0 && s[0].0 == "="), "{r:?}");
-        // 13n final 5: only a block cursor breaks the run (iTerm2); a bar or an underline cursor
-        // leaves the ligature whole.
+        // 31f52b277: a block cursor keeps the ligature whole and recolors only the cursor cell
+        // via a clipped copy, leaving the span unbroken.
+        let s = screen(b"->=\x1b[1D");
+        let mut f = Frame::default();
+        pane_with(&mut f, &s, RECT, CELL, true, &CursorLook::shown(true), &on, None, crate::render::DEFAULT_FACE, None);
+        assert!(f.rows.iter().any(|r| r.clip.x == 0.0 && r.clip.w == 20.0 && r.spans.iter().any(|sp| sp.text.trim_end() == "->=" && sp.ligatures == 2)), "{:?}", f.rows);
+        assert!(f.rows.iter().any(|r| r.clip.x == 20.0 && r.clip.w == 10.0 && r.spans.iter().any(|sp| sp.text.trim_end() == "->=" && sp.color == s.palette.cursor_text)), "{:?}", f.rows);
+        // A bar or an underline cursor leaves the ligature whole in a single row.
         for shape in [&b"\x1b[6 q"[..], b"\x1b[4 q"] {
             let bytes = [&b"->="[..], shape, b"\x1b[1D"].concat();
             let r = rows(&bytes, &CursorLook::shown(true));
             assert_eq!(r.iter().map(|(_, s)| s.len()).sum::<usize>(), 1, "a non-block cursor does not split the ligature: {r:?}");
         }
+    }
+
+    #[test]
+    fn a_block_cursor_keeps_a_ligature_whole() {
+        use crate::fonts::LigatureRules;
+        let on = DrawPrefs { ligatures: LigatureRules { ascii: true, non_ascii: false, prefer_speed: false, level: 2 }, ..DrawPrefs::default() };
+        let s = screen(b"--\x1b[1D");
+        let mut f = Frame::default();
+        pane_with(&mut f, &s, RECT, CELL, true, &CursorLook::shown(true), &on, None, crate::render::DEFAULT_FACE, None);
+        // Both "-" cells remain one whole "--" ligature span, with the normal color on cell 0
+        // and the cursor-text color clipped strictly to the cursor cell (10..20).
+        let normal_left = f.rows.iter().find(|r| r.clip.x == 0.0 && r.clip.w == 10.0 && r.spans.iter().any(|sp| sp.text.trim_end() == "--" && sp.color == s.palette.fg && sp.ligatures == 2));
+        assert!(normal_left.is_some(), "left half of '--' keeps normal fg and whole span: {:?}", f.rows);
+        let cursor_right = f.rows.iter().find(|r| r.clip.x == 10.0 && r.clip.w == 10.0 && r.spans.iter().any(|sp| sp.text.trim_end() == "--" && sp.color == s.palette.cursor_text && sp.ligatures == 2));
+        assert!(cursor_right.is_some(), "cursor cell of '--' draws inverted whole span clipped to cursor cell: {:?}", f.rows);
+        assert!(f.quads.iter().any(|q| q.color == rgba(s.palette.cursor, 1.0) && q.rect == Rect { x: 10.0, y: 0.0, w: 10.0, h: 20.0 }));
+
+        // Sliding block cursor halfway across columns 0 and 1: box and inverted clip move together.
+        let mut slide = CursorLook::shown(true);
+        slide.offset = (-5.0, 0.0);
+        let mut sf = Frame::default();
+        pane_with(&mut sf, &s, RECT, CELL, true, &slide, &on, None, crate::render::DEFAULT_FACE, None);
+        assert!(sf.quads.iter().any(|q| q.color == rgba(s.palette.cursor, 1.0) && q.rect == Rect { x: 5.0, y: 0.0, w: 10.0, h: 20.0 }), "{:?}", sf.quads);
+        assert!(sf.rows.iter().any(|r| r.clip.x == 5.0 && r.clip.w == 10.0 && r.spans.iter().any(|sp| sp.text.trim_end() == "--" && sp.color == s.palette.cursor_text)), "{:?}", sf.rows);
+        assert!(sf.rows.iter().any(|r| r.clip.x == 0.0 && r.clip.w == 5.0 && r.spans.iter().any(|sp| sp.text.trim_end() == "--" && sp.color == s.palette.fg)), "{:?}", sf.rows);
+    }
+
+    #[test]
+    fn disabled_ligatures_stay_off_when_not_preferring_speed() {
+        use crate::fonts::LigatureRules;
+        let off = DrawPrefs { ligatures: LigatureRules { ascii: false, non_ascii: false, prefer_speed: false, level: 2 }, ..DrawPrefs::default() };
+        let s = screen(b"fi");
+        let mut f = Frame::default();
+        pane_with(&mut f, &s, RECT, CELL, false, &CursorLook::shown(false), &off, None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(f.rows.len(), 1);
+        assert_eq!(f.rows[0].spans.len(), 1);
+        assert_eq!(f.rows[0].spans[0].text.trim_end(), "fi");
+        assert_eq!(f.rows[0].spans[0].ligatures, 0);
     }
 
     #[test]
@@ -9589,7 +9760,7 @@ mod tests {
         assert_eq!(find(&f, 0.0), Some(red));
         assert_eq!(find(&f, 10.0), Some(rgba(green, 1.0)));
         // The default color is the cell's final text color: a selected cell's.
-        let runs = underline_runs(&[CellLook { ul: Some(Ul { style: crate::underline::Style::Single, strike: false, sgr: None }), text: "a".into(), fg: rgb(1, 2, 3), bg: rgb(0, 0, 0), bold: false, italic: false, selected: false, level: 0, mask: 0, cursor: false, wide: false, joins: false, table: None }], None);
+        let runs = underline_runs(&[CellLook { ul: Some(Ul { style: crate::underline::Style::Single, strike: false, sgr: None }), text: "a".into(), fg: rgb(1, 2, 3), bg: rgb(0, 0, 0), bold: false, italic: false, selected: false, level: 0, mask: 0, wide: false, joins: false, table: None }], None);
         assert_eq!(runs[0].color, rgb(1, 2, 3));
     }
 

@@ -851,3 +851,30 @@ fn spares_go_once_the_screen_is_quiet() {
     r.set_font_px(PX + 1.0);
     assert_eq!(r.spare_rows_held(), 0, "a font change kept spares shaped for the old font");
 }
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn block_cursor_slide_and_ligature_match_the_full_path() {
+    use crate::fonts::LigatureRules;
+    use crate::scene::{DrawPrefs, pane_with, rgba};
+    for vf in [true, false] {
+        if !can_run(vf) {
+            continue;
+        }
+        let (mut on, mut off) = (rows(vf, true), rows(vf, false));
+        let mut s = crate::screen::Screen::new(10, 2);
+        s.feed(b"--\x1b[1D");
+        let cell = on.cell;
+        let size = grid_size(&on, 10.0, 2.0);
+        let rect = crate::layout::Rect { x: 0.0, y: 0.0, w: size.0 as f32, h: size.1 as f32 };
+        let prefs = DrawPrefs { ligatures: LigatureRules { ascii: true, non_ascii: false, prefer_speed: false, level: 2 }, ..DrawPrefs::default() };
+        for (name, offset) in [("ligature-block-rest", (0.0, 0.0)), ("ligature-block-slide", (-cell.0 * 0.5, 0.0))] {
+            let mut look = crate::cursor_look::CursorLook::shown(true);
+            look.offset = offset;
+            let mut frame = Frame { clear: rgba(s.palette.bg, 1.0), fade: 1.0, ..Default::default() };
+            pane_with(&mut frame, &s, rect, cell, true, &look, &prefs, None, crate::render::DEFAULT_FACE, None);
+            let case = PixelCase { name: name.into(), frame, size };
+            same(&mut on, &mut off, &case, vf);
+        }
+    }
+}

@@ -307,6 +307,30 @@ impl Smear {
     }
 }
 
+/// Whether the cursor shape and state allow smooth sliding (`cursorSupportsSmoothSlide`,
+/// `iTermTextDrawingHelper.m`): underscore, vertical bar, and focused block cursors.
+pub fn slide_allowed(shape: alacritty_terminal::vte::ansi::CursorShape, focused: bool, drawn: bool, key_cursor: bool) -> bool {
+    use alacritty_terminal::vte::ansi::CursorShape;
+    let solid = matches!(shape, CursorShape::Underline | CursorShape::Beam) || (focused && shape == CursorShape::Block);
+    drawn && !key_cursor && solid
+}
+
+/// Whether user input happened within `window_secs` before `now`. `None` means no user input
+/// has occurred (`INFINITY` in iTerm2), so it returns false.
+pub fn within_input_window(last_input: Option<Instant>, now: Instant, window_secs: f64) -> bool {
+    let Some(last) = last_input else { return false };
+    if window_secs.is_nan() {
+        return false;
+    }
+    now.saturating_duration_since(last).as_secs_f64() <= window_secs
+}
+
+/// Whether the smear gate is open (`smearGateIsOpen`, `PTYTextView.m`): respects both the
+/// interactive-app restriction and `CursorAnimationInputWindow`.
+pub fn smear_gate_is_open(interactive_only: bool, in_interactive: bool, last_input: Option<Instant>, now: Instant, window_secs: f64) -> bool {
+    (!interactive_only || in_interactive) && within_input_window(last_input, now, window_secs)
+}
+
 /// What decides a move's animation: the profile's switches and the advanced limits.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MoveRule {
@@ -841,5 +865,93 @@ mod tests {
         let first = m.smear.clone().unwrap();
         m.begin_smear(rect(400.0, 300.0), a, t0 + ms(30));
         assert_ne!(m.smear.unwrap(), first);
+    }
+
+    #[test]
+    fn a_large_jump_long_after_input_does_not_smear() {
+        let t0 = Instant::now();
+        let visible = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 1000.0 };
+        let mut m = Motion::default();
+        let a = rect(20.0, 20.0);
+        let b = rect(400.0, 300.0);
+        let c = rect(20.0, 300.0);
+        let rule_at = |last: Option<Instant>, now: Instant| MoveRule {
+            slide_ok: false,
+            max_cells: 1,
+            cell_w: 10.0,
+            smear_ok: smear_gate_is_open(false, false, last, now, 1.0),
+            min_distance: 150.0,
+        };
+        assert_eq!(m.classify(a, visible, rule_at(None, t0)), None);
+        // Never had user input: a large jump must not smear.
+        assert_eq!(m.classify(b, visible, rule_at(None, t0 + ms(100))), None);
+        // Input at t0, jump 2 seconds later (past the 1.0 s window): must not smear.
+        assert_eq!(m.classify(c, visible, rule_at(Some(t0), t0 + ms(2000))), None);
+        // Even while gated out, last_rect tracks c so a later jump smears from c.
+        assert_eq!(m.classify(a, visible, rule_at(Some(t0 + ms(2500)), t0 + ms(2600))), Some(Started::Smear(c, a)));
+    }
+
+    #[test]
+    fn a_large_jump_right_after_input_smears() {
+        let t0 = Instant::now();
+        let visible = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 1000.0 };
+        let mut m = Motion::default();
+        let a = rect(20.0, 20.0);
+        let b = rect(400.0, 300.0);
+        let rule = MoveRule {
+            slide_ok: false,
+            max_cells: 1,
+            cell_w: 10.0,
+            smear_ok: smear_gate_is_open(false, false, Some(t0), t0 + ms(200), 1.0),
+            min_distance: 150.0,
+        };
+        assert_eq!(m.classify(a, visible, rule), None);
+        assert_eq!(m.classify(b, visible, rule), Some(Started::Smear(a, b)));
+    }
+
+    #[test]
+    fn the_window_setting_moves_the_cutoff() {
+        let row = crate::schema::find_global("CursorAnimationInputWindow").expect("CursorAnimationInputWindow row");
+        assert_eq!((row.tab.as_str(), row.section.as_str(), row.kind), ("Advanced", "Drawing", crate::schema::Kind::Float));
+        assert_eq!(row.default, Some(toml::Value::Float(1.0)));
+        assert_eq!(
+            row.label,
+            "When animated cursor movement is enabled, only animate a movement that happens within this many seconds of your last keystroke or mouse action."
+        );
+        assert_eq!(
+            row.help,
+            "When animated cursor movement is enabled, only animate a movement that happens within this many seconds of your last keystroke or mouse action.\nThis keeps programs that redraw the screen on their own, like top, from drawing streaks across the screen. Raise it if you use a slow connection."
+        );
+        let t0 = Instant::now();
+        let mut g = crate::globals::Globals::empty(std::path::Path::new("window-test.toml"));
+        let w = g.number("CursorAnimationInputWindow").unwrap_or(1.0);
+        assert!(!smear_gate_is_open(false, false, Some(t0), t0 + ms(1500), w));
+        g.set("CursorAnimationInputWindow", toml::Value::Float(3.0));
+        let w = g.number("CursorAnimationInputWindow").unwrap();
+        assert!(smear_gate_is_open(false, false, Some(t0), t0 + ms(1500), w));
+        g.set("CursorAnimationInputWindow", toml::Value::Float(0.1));
+        let w = g.number("CursorAnimationInputWindow").unwrap();
+        assert!(!smear_gate_is_open(false, false, Some(t0), t0 + ms(200), w));
+    }
+
+    #[test]
+    fn smooth_slide_includes_the_block_cursor() {
+        use alacritty_terminal::vte::ansi::CursorShape;
+        let setting = crate::schema::find("Cursor Smooth Slide").expect("Cursor Smooth Slide setting");
+        assert_eq!(setting.help, "Whether to smoothly slide underscore, vertical bar, and block cursors");
+        let mut p = crate::profile::Profile::default();
+        for ty in [0, 1, 2] {
+            p.set("Cursor Type", toml::Value::Integer(ty));
+            assert!(crate::settings_ui::profile_row_enabled(&p, "Cursor Smooth Slide", true), "type {ty} should be enabled");
+        }
+        assert!(slide_allowed(CursorShape::Block, true, true, false));
+        assert!(!slide_allowed(CursorShape::Block, false, true, false), "unfocused block does not start a slide");
+        assert!(slide_allowed(CursorShape::Underline, false, true, false));
+        assert!(slide_allowed(CursorShape::Beam, false, true, false));
+        let visible = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 1000.0 };
+        let mut m = Motion::default();
+        let rule = MoveRule { slide_ok: slide_allowed(CursorShape::Block, true, true, false), max_cells: 1, cell_w: 10.0, smear_ok: false, min_distance: 150.0 };
+        assert_eq!(m.classify(rect(10.0, 0.0), visible, rule), None);
+        assert_eq!(m.classify(rect(20.0, 0.0), visible, rule), Some(Started::Slide(rect(10.0, 0.0), rect(20.0, 0.0))));
     }
 }

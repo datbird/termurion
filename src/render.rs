@@ -3560,6 +3560,19 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn disabled_ligatures_stay_off_when_not_preferring_speed_draws_two_glyphs() {
+        let mut r = font_renderer("DejaVu Sans Mono", 16.0);
+        r.font_system.db_mut().load_font_data(include_bytes!("../tests/fixtures/fonts/TermurionRtlTest-Regular.ttf").to_vec());
+        r.font_system.db_mut().load_font_data(include_bytes!("../tests/fixtures/fonts/TermurionLigatureTest-Regular.ttf").to_vec());
+        r.set_fonts(RTL_TEST, None, 16.0, 1.0, 1.0);
+        let glyphs = row_glyphs(&mut r, vec![Span { ligatures: 0, ..terminal_span("fi", false, false) }]);
+        assert_eq!(glyphs.len(), 2, "'fi' with ligatures off must draw two glyphs: {glyphs:?}");
+        r.set_fonts(LIGATURE_TEST, None, 16.0, 1.0, 1.0);
+        let glyphs = row_glyphs(&mut r, vec![Span { ligatures: 0, ..terminal_span("=>", false, false) }]);
+        assert_eq!(glyphs.len(), 2, "'=>' with ligatures off must draw two glyphs: {glyphs:?}");
+    }
+
     #[cfg(not(target_os = "macos"))]
     /// Item (b): a font that is not installed draws in a monospace face, and on the grid.
     #[test]

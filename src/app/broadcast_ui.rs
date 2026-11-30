@@ -94,6 +94,12 @@ impl App {
                 self.redraw();
             }
             if let Some(p) = self.panes.get_mut(&t) {
+                // Every user-initiated write (keystrokes, pastes, password entry, broadcast fan-out)
+                // opens the cursor smear input window on each target pane; AI agent and automated
+                // program writes do not.
+                if !program && !matches!(what, Write::Agent | Write::FocusReport | Write::Trigger | Write::Upload | Write::BufferRelease) {
+                    p.note_user_input();
+                }
                 p.input(bytes);
             }
         }

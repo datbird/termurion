@@ -2151,8 +2151,9 @@ fn url_schemes_control(ui: &mut egui::Ui, globals: &mut Globals, guid: &str, ask
 
 /// Whether a profile row is enabled by the rows it depends on; every key without a rule is. The cursor rules
 /// are iTerm2's: Cursor Color and Cursor Text Color give way to Smart Cursor Color on a box cursor
-/// (`ProfilesColorsPreferencesViewController.m:471-476`), Smart Cursor Color is for the box, the shadow and
-/// the smooth slide for the underline and the bar (`ProfilesTextPreferencesViewController.m:512-530`),
+/// (`ProfilesColorsPreferencesViewController.m:471-476`), Smart Cursor Color is for the box, the shadow
+/// is for the underline and the bar while smooth slide includes the box when GPU rendering is used
+/// (`ProfilesTextPreferencesViewController.m:512-543`),
 /// smooth blink needs Blinking Cursor and its six timings both (`:537-560`), and the interactive-apps check
 /// needs Animate Movement (`:168-175`). `dark` picks the variant of a Light and Dark key.
 pub fn profile_row_enabled(p: &Profile, key: &str, dark: bool) -> bool {
@@ -2160,7 +2161,8 @@ pub fn profile_row_enabled(p: &Profile, key: &str, dark: bool) -> bool {
     match key {
         "Cursor Color" | "Cursor Text Color" => !(p.bool_for("Smart Cursor Color", dark) && box_cursor),
         "Smart Cursor Color" => box_cursor,
-        "Cursor Shadow" | "Cursor Smooth Slide" => matches!(p.int("Cursor Type"), 0 | 1),
+        "Cursor Shadow" => matches!(p.int("Cursor Type"), 0 | 1),
+        "Cursor Smooth Slide" => matches!(p.int("Cursor Type"), 0 | 1 | 2),
         "Cursor Smooth Blink" => p.bool("Blinking Cursor"),
         "Presets"
         | "Cursor Blink Fade In Duration"
@@ -3237,11 +3239,11 @@ mod tests {
             p.set("Cursor Type", Value::Integer(ty));
             assert_eq!(on(&p, "Smart Cursor Color"), want, "type {ty}");
         }
-        // The shadow and the smooth slide are for the underline and the bar.
+        // The shadow is for the underline and the bar; smooth slide works for the box too.
         for (ty, want) in [(0, true), (1, true), (2, false)] {
             p.set("Cursor Type", Value::Integer(ty));
             assert_eq!(on(&p, "Cursor Shadow"), want, "type {ty}");
-            assert_eq!(on(&p, "Cursor Smooth Slide"), want, "type {ty}");
+            assert!(on(&p, "Cursor Smooth Slide"), "type {ty}");
         }
         // Smooth blink needs Blinking Cursor; the six timings need both.
         let mut p = Profile::default();
