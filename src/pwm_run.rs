@@ -563,7 +563,9 @@ pub(crate) fn run_spawned<J>(
     std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = (&mut stdout_pipe).take(MAX_OUTPUT).read_to_end(&mut buf);
-        let _ = tx_out.send(buf);
+        if let Err(mpsc::SendError(mut buf)) = tx_out.send(buf) {
+            zero(&mut buf);
+        }
     });
     let (slot, cancel_flag, exit_flag, answered_flag, reprompt_flag, ask_clock) = (stdin_slot.clone(), canceled.clone(), exited.clone(), answered.clone(), reprompted.clone(), clock.clone());
     std::thread::spawn(move || {

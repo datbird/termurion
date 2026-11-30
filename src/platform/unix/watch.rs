@@ -94,22 +94,26 @@ struct EntrySnap {
     modified: Option<SystemTime>,
 }
 
-/// Bounded tree snapshot through `localfs` (never follows links, never probes network paths).
-fn snapshot(folder: &Path, max_entries: usize, max_depth: usize) -> Option<DirSnapshot> {
+/// Bounded BFS tree snapshot through `localfs` (never follows links, never probes network paths).
+/// When `skip_hidden` is true (Scripts folder), dot-prefixed entries such as `.venv` are skipped.
+fn snapshot(folder: &Path, max_entries: usize, max_depth: usize, skip_hidden: bool) -> Option<DirSnapshot> {
     let judged = LocalPath::judge(folder)?;
     let root_stat = localfs::stat(&judged).ok()?;
     if !root_stat.is_dir {
         return None;
     }
     let mut entries = Vec::new();
-    let mut stack = vec![(judged, String::new(), 0usize)];
-    while let Some((dir, prefix, depth)) = stack.pop() {
+    let mut queue = std::collections::VecDeque::from([(judged, String::new(), 0usize)]);
+    while let Some((dir, prefix, depth)) = queue.pop_front() {
         let left = max_entries.saturating_sub(entries.len()).saturating_add(1);
         let Ok(read) = localfs::entries_upto(&dir, left) else {
             continue;
         };
         for entry in read {
             let name = entry.name.to_string_lossy().into_owned();
+            if skip_hidden && name.starts_with('.') {
+                continue;
+            }
             let rel = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
             entries.push(EntrySnap { rel: rel.clone(), is_dir: entry.stat.is_dir, len: entry.stat.len, modified: entry.stat.modified });
             if entries.len() > max_entries {
@@ -118,7 +122,7 @@ fn snapshot(folder: &Path, max_entries: usize, max_depth: usize) -> Option<DirSn
             if entry.stat.is_dir && !entry.stat.is_link && !entry.stat.is_reparse && depth < max_depth
                 && let Some(sub) = entry.local()
             {
-                stack.push((sub, rel, depth + 1));
+                queue.push_back((sub, rel, depth + 1));
             }
         }
         if entries.len() > max_entries {
@@ -182,7 +186,7 @@ impl Drop for DynamicScanner {
 }
 
 fn run_dynamic(folder: PathBuf, latency: Duration, notify: Notify, reload: Arc<AtomicBool>, wake: Arc<WakeState>) {
-    let mut last = snapshot(&folder, DP_MAX_ENTRIES, DP_MAX_DEPTH);
+    let mut last = snapshot(&folder, DP_MAX_ENTRIES, DP_MAX_DEPTH, false);
     let mut due = Some(Instant::now());
     let mut first: Option<Instant> = None;
 
@@ -201,7 +205,7 @@ fn run_dynamic(folder: PathBuf, latency: Duration, notify: Notify, reload: Arc<A
         if wait_step(&wake, wait) {
             break;
         }
-        let next = snapshot(&folder, DP_MAX_ENTRIES, DP_MAX_DEPTH);
+        let next = snapshot(&folder, DP_MAX_ENTRIES, DP_MAX_DEPTH, false);
         if next != last {
             let edge = next.is_some() != last.is_some();
             last = next;
@@ -229,6 +233,8 @@ pub struct ScriptsScanner {
     wake: Arc<WakeState>,
     held: bool,
     active: bool,
+    #[cfg(test)]
+    force_slow: Arc<AtomicBool>,
     #[cfg_attr(not(test), allow(dead_code))]
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -242,10 +248,20 @@ impl ScriptsScanner {
     fn start_with(folder: PathBuf, notify: Notify, read_link: &dyn Fn(&Path) -> Option<PathBuf>) -> ScriptsScanner {
         let (event_tx, events) = mpsc::channel();
         let wake = WakeState::new();
+        let force_slow = Arc::new(AtomicBool::new(false));
         if !scripts::ancestors_stay_local(&folder, read_link) {
             let _ = event_tx.send(ScanEvent::Done(ScanResult::default()));
             notify();
-            return ScriptsScanner { folder, events, wake, held: false, active: false, worker: None };
+            return ScriptsScanner {
+                folder,
+                events,
+                wake,
+                held: false,
+                active: false,
+                #[cfg(test)]
+                force_slow,
+                worker: None,
+            };
         }
         if let Some(judged) = LocalPath::judge(&folder) {
             let _ = localfs::create_dir_all(&judged);
@@ -258,9 +274,20 @@ impl ScriptsScanner {
             wake: wake.clone(),
             disabled: false,
             held: false,
+            #[cfg(test)]
+            force_slow: force_slow.clone(),
         };
         let handle = std::thread::spawn(move || worker.run());
-        ScriptsScanner { folder, events, wake, held: false, active: true, worker: Some(handle) }
+        ScriptsScanner {
+            folder,
+            events,
+            wake,
+            held: false,
+            active: true,
+            #[cfg(test)]
+            force_slow,
+            worker: Some(handle),
+        }
     }
 
     pub fn try_event(&self) -> Option<ScanEvent> {
@@ -316,6 +343,8 @@ struct ScriptWorker {
     wake: Arc<WakeState>,
     disabled: bool,
     held: bool,
+    #[cfg(test)]
+    force_slow: Arc<AtomicBool>,
 }
 
 impl ScriptWorker {
@@ -335,11 +364,13 @@ impl ScriptWorker {
                 *due = Some(Instant::now());
             }
         }
+        // Discard any stray or late answer when no slow-scan prompt is open.
+        g.answer = None;
         false
     }
 
     fn run(mut self) {
-        let mut last = snapshot(&self.folder, SCRIPTS_MAX_ENTRIES, scripts::MAX_DEPTH);
+        let mut last = snapshot(&self.folder, SCRIPTS_MAX_ENTRIES, scripts::MAX_DEPTH, true);
         let mut due = Some(Instant::now());
         loop {
             if self.drain_commands(&mut due) {
@@ -378,12 +409,13 @@ impl ScriptWorker {
             if self.drain_commands(&mut due) {
                 break;
             }
-            let next = snapshot(&self.folder, SCRIPTS_MAX_ENTRIES, scripts::MAX_DEPTH);
+            let next = snapshot(&self.folder, SCRIPTS_MAX_ENTRIES, scripts::MAX_DEPTH, true);
             if next != last {
                 let vanished = last.is_some() && next.is_none();
                 last = next;
                 if !self.held {
-                    due = Some(if vanished { Instant::now() } else { Instant::now() + SETTLE });
+                    let next_due = if vanished { Instant::now() } else { Instant::now() + SETTLE };
+                    due = Some(due.map_or(next_due, |d| d.min(next_due)));
                 }
             }
         }
@@ -398,7 +430,19 @@ impl ScriptWorker {
         let (mut gone, mut again, mut held) = (false, false, self.held);
         let result = {
             let (events, notify, wake) = (&self.events, &self.notify, &self.wake);
-            scripts::scan(&self.folder, &RealFs, &mut || start.elapsed(), &mut || {
+            #[cfg(test)]
+            let force_slow = &self.force_slow;
+            let mut elapsed = || {
+                #[cfg(test)]
+                if force_slow.swap(false, Ordering::SeqCst) {
+                    return scripts::SCAN_LIMIT;
+                }
+                start.elapsed()
+            };
+            scripts::scan(&self.folder, &RealFs, &mut elapsed, &mut || {
+                if let Ok(mut g) = wake.inner.lock() {
+                    g.answer = None;
+                }
                 let _ = events.send(ScanEvent::Slow);
                 notify();
                 let Ok(mut g) = wake.inner.lock() else {
@@ -587,5 +631,120 @@ mod tests {
         assert!(net.worker.take().is_none());
         assert!(!net_dir.exists());
         assert!(matches!(net.try_event(), Some(ScanEvent::Done(r)) if r == ScanResult::default()));
+    }
+
+    #[test]
+    fn scripts_scan_watch_skips_hidden_venv_and_does_not_starve_siblings() {
+        let _guard = WATCH_TEST_GATE.read().unwrap();
+        let tmp = TempDir::new("unix-sc-venv");
+        let dir = tmp.0.clone();
+        let venv = dir.join(".venv").join("lib").join("site-packages");
+        std::fs::create_dir_all(&venv).unwrap();
+        for i in 0..2150 {
+            std::fs::write(venv.join(format!("m{i}.py")), "").unwrap();
+        }
+        let auto = dir.join("AutoLaunch");
+        std::fs::create_dir_all(&auto).unwrap();
+        std::fs::write(auto.join("a.py"), "").unwrap();
+
+        let snap = snapshot(&dir, SCRIPTS_MAX_ENTRIES, scripts::MAX_DEPTH, true).unwrap();
+        assert!(!snap.entries.iter().any(|e| e.rel.contains(".venv")), "hidden .venv must be skipped");
+        assert!(snap.entries.iter().any(|e| e.rel == "AutoLaunch/a.py"));
+
+        // BFS check: a deep folder cannot starve shallow siblings when the entry cap is tight.
+        let bfs_tmp = TempDir::new("unix-sc-bfs");
+        let bfs_dir = bfs_tmp.0.clone();
+        std::fs::create_dir_all(bfs_dir.join("deep").join("l1").join("l2").join("l3")).unwrap();
+        std::fs::write(bfs_dir.join("deep").join("l1").join("l2").join("l3").join("leaf.py"), "").unwrap();
+        std::fs::create_dir_all(bfs_dir.join("sibling")).unwrap();
+        std::fs::write(bfs_dir.join("sibling").join("s.py"), "").unwrap();
+        let bfs_snap = snapshot(&bfs_dir, 4, scripts::MAX_DEPTH, true).unwrap();
+        assert!(bfs_snap.entries.iter().any(|e| e.rel == "sibling"), "BFS must visit shallow sibling before deep subtrees: {:?}", bfs_snap.entries.iter().map(|e| &e.rel).collect::<Vec<_>>());
+
+        let mut s = ScriptsScanner::start(dir.clone(), Arc::new(|| {}));
+        assert_eq!(wait_for_done(&s, &["AutoLaunch/a.py"]), ["AutoLaunch/a.py"]);
+        std::fs::write(auto.join("b.py"), "").unwrap();
+        assert_eq!(wait_for_done(&s, &["AutoLaunch/a.py", "AutoLaunch/b.py"]), ["AutoLaunch/a.py", "AutoLaunch/b.py"]);
+        let worker = s.worker.take().unwrap();
+        drop(s);
+        assert!(worker_finished(worker));
+    }
+
+    #[test]
+    fn scripts_scan_watch_stray_answer_slow_is_ignored() {
+        let _guard = WATCH_TEST_GATE.read().unwrap();
+        let tmp = TempDir::new("unix-sc-stray");
+        let dir = tmp.0.clone();
+        std::fs::write(dir.join("a.py"), "").unwrap();
+        let mut s = ScriptsScanner::start(dir.clone(), Arc::new(|| {}));
+        assert_eq!(wait_for_done(&s, &["a.py"]), ["a.py"]);
+
+        // Stray answer while no slow prompt is open, followed by a rescan that hits Slow.
+        s.answer_slow(false);
+        std::thread::sleep(Duration::from_millis(250));
+        s.answer_slow(false);
+        s.force_slow.store(true, Ordering::SeqCst);
+        s.rescan();
+
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut saw_slow = false;
+        while Instant::now() < until {
+            match s.try_event() {
+                Some(ScanEvent::Slow) => {
+                    saw_slow = true;
+                    break;
+                }
+                Some(ScanEvent::Done(r)) => panic!("stray answer_slow took effect prematurely: stopped={}", r.stopped),
+                None => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+        assert!(saw_slow, "expected ScanEvent::Slow");
+        std::thread::sleep(Duration::from_millis(80));
+        assert!(s.try_event().is_none(), "stray answer_slow answered the new prompt");
+        s.answer_slow(true);
+
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut got_done = None;
+        while Instant::now() < until {
+            if let Some(ScanEvent::Done(r)) = s.try_event() {
+                got_done = Some(r);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let r = got_done.expect("Done after answer_slow(true)");
+        assert!(!r.stopped);
+        assert_eq!(scripts::all_scripts(&r.tree), ["a.py"]);
+        let worker = s.worker.take().unwrap();
+        drop(s);
+        assert!(worker_finished(worker));
+    }
+
+    #[test]
+    fn scripts_scan_watch_rescan_and_unhold_are_not_delayed_by_settle() {
+        let _guard = WATCH_TEST_GATE.read().unwrap();
+        let tmp = TempDir::new("unix-sc-fast");
+        let dir = tmp.0.clone();
+        std::fs::write(dir.join("a.py"), "").unwrap();
+        let mut s = ScriptsScanner::start(dir.clone(), Arc::new(|| {}));
+        assert_eq!(wait_for_done(&s, &["a.py"]), ["a.py"]);
+
+        std::fs::write(dir.join("b.py"), "").unwrap();
+        let start = Instant::now();
+        s.rescan();
+        assert_eq!(wait_for_done(&s, &["a.py", "b.py"]), ["a.py", "b.py"]);
+        assert!(start.elapsed() < Duration::from_millis(350), "rescan was delayed by SETTLE: {:?}", start.elapsed());
+
+        s.hold(true);
+        std::fs::write(dir.join("c.py"), "").unwrap();
+        std::thread::sleep(Duration::from_millis(250));
+        let start = Instant::now();
+        s.hold(false);
+        assert_eq!(wait_for_done(&s, &["a.py", "b.py", "c.py"]), ["a.py", "b.py", "c.py"]);
+        assert!(start.elapsed() < Duration::from_millis(350), "hold(false) was delayed by SETTLE: {:?}", start.elapsed());
+
+        let worker = s.worker.take().unwrap();
+        drop(s);
+        assert!(worker_finished(worker));
     }
 }

@@ -338,7 +338,7 @@ impl crate::pwm_run::Runner for ProcessRunner {
             r.timeout,
             r.interactive,
             start,
-            |c| libc::pid_t::try_from(c.id()).ok(),
+            |c| libc::pid_t::try_from(c.id()).ok().filter(|p| *p > 0),
             |pgid, c| {
                 if let Some(pgid) = pgid {
                     // SAFETY: `pgid` is the child's own process group (`process_group(0)`), and

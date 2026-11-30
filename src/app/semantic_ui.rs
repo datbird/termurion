@@ -916,6 +916,7 @@ mod tests {
         ("platform/windows/pty.rs", "start_pipes", "a pane's shell, from its profile"),
         ("pwm_run.rs", "run", "the password manager CLI the user set up"),
         ("platform/unix/proc.rs", "run", "the password manager CLI the user set up on Unix"),
+        ("platform/unix/gitrun.rs", "run_impl", "git for the status bar and repository state on Unix, Termurion's own arguments"),
         ("script_proc.rs", "start", "a local Python API script"),
         ("platform/windows/provision.rs", "run_watched", "the scripts' Python setup steps"),
         ("update_fetch_win.rs", "fetch", "curl.exe from System32 with Termurion's own fixed arguments (update::fetch_args), https only"),
