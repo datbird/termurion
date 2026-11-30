@@ -176,26 +176,64 @@ pub fn shell_verb(verb: &str, p: &LocalPath, cwd: Option<&LocalPath>, background
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-const EDIT_BLOCKED_BIN_TYPES: &[&str] = &[
-    "exe", "dll", "so", "dylib", "msi", "bat", "cmd", "com", "vbs", "ps1", "jar", "class", "pyc", "pyo", "o", "a", "bin", "elf",
+#[cfg(target_os = "macos")]
+const EDIT_BLOCKED_MAC_TYPES: &[&str] = &[
+    "exe", "dll", "so", "dylib", "o", "a", "bin", "elf", "pyc", "pyo", "class", "jar", "wasm", "app", "dmg", "pkg", "mpkg", "scpt", "scptd",
+    "terminal", "command", "prefpane", "saver", "qlgenerator", "kext", "plugin", "osax", "webloc", "inetloc", "fileloc", "afploc", "vncloc",
+    "ftploc", "mobileconfig", "sparsebundle", "sparseimage", "cdr",
 ];
 
 #[cfg(not(target_os = "macos"))]
+const EDIT_BLOCKED_LINUX_EXTRA: &[&str] = &[
+    "html", "htm", "xhtml", "xht", "svg", "svgz", "mht", "mhtml", "xml", "xsl", "xslt", "dll", "so", "dylib", "o", "a", "bin", "elf", "pyc", "pyo",
+    "class", "wasm",
+];
+
 fn has_blocked_edit_type(path: &std::path::Path) -> bool {
-    if super::open_judge::runnable_type(path) {
-        return true;
+    #[cfg(target_os = "macos")]
+    {
+        path.extension().is_some_and(|ext| EDIT_BLOCKED_MAC_TYPES.iter().any(|t| ext.eq_ignore_ascii_case(t)))
     }
-    path.extension().is_some_and(|ext| EDIT_BLOCKED_BIN_TYPES.iter().any(|t| ext.eq_ignore_ascii_case(t)))
+    #[cfg(not(target_os = "macos"))]
+    {
+        super::open_judge::named_runnable(path)
+            || path.extension().is_some_and(|ext| EDIT_BLOCKED_LINUX_EXTRA.iter().any(|t| ext.eq_ignore_ascii_case(t)))
+    }
+}
+
+fn is_binary_magic(sample: &[u8]) -> bool {
+    sample.starts_with(b"\x7fELF")
+        || sample.starts_with(b"\xfe\xed\xfa\xce")
+        || sample.starts_with(b"\xfe\xed\xfa\xcf")
+        || sample.starts_with(b"\xce\xfa\xed\xfe")
+        || sample.starts_with(b"\xcf\xfa\xed\xfe")
+        || sample.starts_with(b"\xca\xfe\xba\xbe")
 }
 
 #[cfg(not(target_os = "macos"))]
+fn has_active_linux_prefix(sample: &[u8]) -> bool {
+    let stripped = sample.strip_prefix(b"\xef\xbb\xbf").unwrap_or(sample).trim_ascii_start();
+    if stripped.starts_with(b"#!") {
+        return true;
+    }
+    let head: Vec<u8> = stripped.iter().take(16).map(u8::to_ascii_lowercase).collect();
+    head.starts_with(b"<html")
+        || head.starts_with(b"<!doctype")
+        || head.starts_with(b"<svg")
+        || head.starts_with(b"<script")
+        || head.starts_with(b"<?xml")
+}
+
 fn is_text_sample(f: &mut File) -> io::Result<bool> {
     use std::io::Read;
     let mut buf = [0u8; 4096];
     let n = f.read(&mut buf)?;
     let sample = &buf[..n];
-    if sample.starts_with(b"\x7fELF") || sample.contains(&0) {
+    if is_binary_magic(sample) || sample.contains(&0) {
+        return Ok(false);
+    }
+    #[cfg(not(target_os = "macos"))]
+    if has_active_linux_prefix(sample) {
         return Ok(false);
     }
     Ok(true)
@@ -204,32 +242,58 @@ fn is_text_sample(f: &mut File) -> io::Result<bool> {
 /// Validates and canonicalizes `p` for safe non-executing editing, returning the canonical path.
 pub(crate) fn prepare_edit(p: &LocalPath) -> Result<PathBuf, String> {
     use std::os::fd::AsRawFd;
-    let real = crate::localfs::canonicalize(p).ok_or_else(|| format!("{} does not exist.", p.path().display()))?;
-    if super::open_judge::shown_by_owner(real.path()) {
-        return Err(format!("{} is in a shared or foreign folder and cannot be edited.", real.path().display()));
+    #[cfg_attr(not(target_os = "macos"), allow(unused_mut))]
+    let mut cur = crate::localfs::canonicalize(p).ok_or_else(|| format!("{} does not exist.", p.path().display()))?;
+    if super::open_judge::shown_by_owner(cur.path()) {
+        return Err(format!("{} is in a shared or foreign folder and cannot be edited.", cur.path().display()));
     }
-    let mut f = crate::localfs::open(&real).map_err(|e| format!("{}: {e}", real.path().display()))?;
+    #[cfg(target_os = "macos")]
+    {
+        let mut resolved = false;
+        for _ in 0..=super::open_judge::ALIAS_DEPTH {
+            if super::open_judge::shown_by_owner(cur.path()) {
+                return Err(format!("{} is in a shared or foreign folder and cannot be edited.", cur.path().display()));
+            }
+            match finder_alias(cur.path()) {
+                None => {
+                    resolved = true;
+                    break;
+                }
+                Some(Ok(next)) => {
+                    cur = crate::localfs::judge(&next)
+                        .and_then(|lp| crate::localfs::canonicalize(&lp))
+                        .ok_or_else(|| format!("{} alias target is unavailable.", cur.path().display()))?;
+                }
+                Some(Err(e)) => return Err(e),
+            }
+        }
+        if !resolved {
+            return Err("Alias chain is too deep.".to_string());
+        }
+        if super::open_judge::shown_by_owner(cur.path()) {
+            return Err(format!("{} is in a shared or foreign folder and cannot be edited.", cur.path().display()));
+        }
+    }
+    let mut f = crate::localfs::open(&cur).map_err(|e| format!("{}: {e}", cur.path().display()))?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `f` is an open file descriptor and `st` is writable.
     if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } < 0 {
-        return Err(format!("{}: {}", real.path().display(), io::Error::last_os_error()));
+        return Err(format!("{}: {}", cur.path().display(), io::Error::last_os_error()));
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(format!("{} is not a regular file.", real.path().display()));
+        return Err(format!("{} is not a regular file.", cur.path().display()));
     }
     #[cfg(not(target_os = "macos"))]
-    {
-        if (st.st_mode & 0o111) != 0 {
-            return Err(format!("{} is executable and will not be opened for edit.", real.path().display()));
-        }
-        if has_blocked_edit_type(real.path()) {
-            return Err(format!("{} is not a plain text file for editing.", real.path().display()));
-        }
-        if !is_text_sample(&mut f).map_err(|e| format!("{}: {e}", real.path().display()))? {
-            return Err(format!("{} appears to be binary and will not be opened for edit.", real.path().display()));
-        }
+    if (st.st_mode & 0o111) != 0 {
+        return Err(format!("{} is executable and will not be opened for edit.", cur.path().display()));
     }
-    Ok(real.into_path_buf())
+    if has_blocked_edit_type(cur.path()) {
+        return Err(format!("{} is not a plain text file for editing.", cur.path().display()));
+    }
+    if !is_text_sample(&mut f).map_err(|e| format!("{}: {e}", cur.path().display()))? {
+        return Err(format!("{} appears to be binary or active content and will not be opened for edit.", cur.path().display()));
+    }
+    Ok(cur.into_path_buf())
 }
 
 #[cfg(test)]
@@ -359,10 +423,6 @@ mod tests {
         std::fs::write(&exec, "echo hi\n").unwrap();
         std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let sh = dir.join("run.sh");
-        std::fs::write(&sh, "#!/bin/sh\necho hi\n").unwrap();
-        std::fs::set_permissions(&sh, std::fs::Permissions::from_mode(0o644)).unwrap();
-
         let bin = dir.join("blob.dat");
         std::fs::write(&bin, b"\x7fELF\0\0\0").unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -370,17 +430,81 @@ mod tests {
         // Unknown verb is rejected.
         assert!(shell_verb("print", &LocalPath::judge(&txt).unwrap(), None, false).is_err());
 
-        // On Linux, executable files, shell scripts, and binary files are refused for edit.
-        if cfg!(not(target_os = "macos")) {
-            assert!(shell_verb("edit", &LocalPath::judge(&exec).unwrap(), None, false).is_err());
-            assert!(shell_verb("edit", &LocalPath::judge(&sh).unwrap(), None, false).is_err());
-            assert!(shell_verb("edit", &LocalPath::judge(&bin).unwrap(), None, false).is_err());
-        }
-
-        // Plain text and .py scripts are valid edit targets (tested via prepare_edit so we do not launch a GUI app).
+        // Plain text and binary checks apply everywhere.
         let p_txt = prepare_edit(&LocalPath::judge(&txt).unwrap()).unwrap();
-        let p_py = prepare_edit(&LocalPath::judge(&py).unwrap()).unwrap();
         assert_eq!(p_txt, std::fs::canonicalize(&txt).unwrap());
-        assert_eq!(p_py, std::fs::canonicalize(&py).unwrap());
+        assert!(prepare_edit(&LocalPath::judge(&bin).unwrap()).is_err());
+
+        if cfg!(not(target_os = "macos")) {
+            // Linux blocks executable files, high_risk/runnable types, shebangs, and active HTML/SVG.
+            assert!(shell_verb("edit", &LocalPath::judge(&exec).unwrap(), None, false).is_err());
+            assert!(shell_verb("edit", &LocalPath::judge(&py).unwrap(), None, false).is_err());
+
+            for (name, body) in [
+                ("run.sh", "#!/bin/sh\necho hi\n"),
+                ("run.csh", "echo hi\n"),
+                ("run.ksh", "echo hi\n"),
+                ("app.js", "console.log(1)\n"),
+                ("app.jse", "x\n"),
+                ("app.hta", "<script>x</script>\n"),
+                ("job.wsf", "<job/>\n"),
+                ("page.html", "<html><body>hi</body></html>\n"),
+                ("pic.svg", "<svg xmlns='http://www.w3.org/2000/svg'/>\n"),
+                ("shebang_no_ext", "#!/usr/bin/env python3\nprint(1)\n"),
+                ("disguised_html", "  <!DOCTYPE html><html></html>"),
+            ] {
+                let f = dir.join(name);
+                std::fs::write(&f, body).unwrap();
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+                assert!(prepare_edit(&LocalPath::judge(&f).unwrap()).is_err(), "Linux edit should refuse {name}");
+            }
+        } else {
+            // macOS uses `open -t` so .py is safe, while binaries and bundle/installer types are refused.
+            let p_py = prepare_edit(&LocalPath::judge(&py).unwrap()).unwrap();
+            assert_eq!(p_py, std::fs::canonicalize(&py).unwrap());
+            for name in ["pkg.pkg", "tool.command", "disk.dmg", "lib.dylib"] {
+                let f = dir.join(name);
+                std::fs::write(&f, "placeholder").unwrap();
+                std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+                assert!(prepare_edit(&LocalPath::judge(&f).unwrap()).is_err(), "macOS edit should refuse {name}");
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_edit_follows_and_checks_finder_aliases() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = TempDir::new("edit-alias");
+        let dir = td.to_path_buf();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let real_txt = dir.join("real.txt");
+        std::fs::write(&real_txt, "hello\n").unwrap();
+        let alias_txt = dir.join("alias.txt");
+        crate::platform::macos::alias::make_alias(&real_txt, &alias_txt);
+        assert_eq!(prepare_edit(&LocalPath::judge(&alias_txt).unwrap()).unwrap(), std::fs::canonicalize(&real_txt).unwrap());
+
+        // Alias to binary is refused.
+        let bin = dir.join("macho");
+        std::fs::write(&bin, b"\xcf\xfa\xed\xfe\0\0\0\0").unwrap();
+        let alias_bin = dir.join("innocent.txt");
+        crate::platform::macos::alias::make_alias(&bin, &alias_bin);
+        assert!(prepare_edit(&LocalPath::judge(&alias_bin).unwrap()).is_err());
+
+        // Alias to directory is refused.
+        let sub = dir.join("folder");
+        std::fs::create_dir_all(&sub).unwrap();
+        let alias_dir = dir.join("dir_alias.txt");
+        crate::platform::macos::alias::make_alias(&sub, &alias_dir);
+        assert!(prepare_edit(&LocalPath::judge(&alias_dir).unwrap()).is_err());
+
+        // Dangling alias is refused.
+        let gone = dir.join("gone.txt");
+        std::fs::write(&gone, "temp").unwrap();
+        let alias_gone = dir.join("dangling.txt");
+        crate::platform::macos::alias::make_alias(&gone, &alias_gone);
+        std::fs::remove_file(&gone).unwrap();
+        assert!(prepare_edit(&LocalPath::judge(&alias_gone).unwrap()).is_err());
     }
 }

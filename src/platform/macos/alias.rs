@@ -126,6 +126,9 @@ fn resolve(url: &CFURL) -> Result<PathBuf, String> {
 }
 
 #[cfg(test)]
+pub(crate) use tests::make_alias;
+
+#[cfg(test)]
 mod tests {
     use crate::test_tmp::TempDir;
     use super::*;
@@ -166,7 +169,7 @@ mod tests {
     }
 
     /// Writes a Finder alias at `alias` naming `target` (what the Finder's Make Alias does).
-    fn make_alias(target: &Path, alias: &Path) {
+    pub(crate) fn make_alias(target: &Path, alias: &Path) {
         let t = CFURL::from_path(target, target.is_dir()).unwrap();
         let a = CFURL::from_path(alias, false).unwrap();
         let mut err: CFErrorRef = std::ptr::null_mut();

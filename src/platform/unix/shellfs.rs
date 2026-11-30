@@ -119,7 +119,69 @@ fn unique_trash_name(base: &str, n: usize) -> String {
 }
 
 #[cfg(any(test, not(target_os = "macos")))]
+fn move_across_fs(local: &crate::localfs::LocalPath, dest: &crate::localfs::LocalPath, st: &crate::localfs::Stat) -> std::io::Result<()> {
+    use std::io;
+    if st.is_link {
+        let target = crate::localfs::read_link(local).ok_or_else(|| io::Error::other("could not read symlink target"))?;
+        std::os::unix::fs::symlink(&target, dest.path())?;
+        if let Err(e) = crate::localfs::remove_unfollowed(&crate::localfs::Unfollowed::from(local.clone())) {
+            let _ = crate::localfs::remove_unfollowed(&crate::localfs::Unfollowed::from(dest.clone()));
+            return Err(e);
+        }
+        return Ok(());
+    }
+    if st.is_file {
+        let mut src = crate::localfs::open(local)?;
+        let mut dst = crate::localfs::open_custom(dest, |o| {
+            o.write(true).create_new(true);
+        })?;
+        if let Err(e) = io::copy(&mut src, &mut dst) {
+            drop(dst);
+            let _ = crate::localfs::remove_file(dest);
+            return Err(e);
+        }
+        drop(dst);
+        drop(src);
+        if let Err(e) = crate::localfs::remove_file(local) {
+            let _ = crate::localfs::remove_file(dest);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    if st.is_dir {
+        if let Err(e) = crate::localfs::copy_dir_no_follow(local, dest, &|t, l| std::os::unix::fs::symlink(t, l)) {
+            let _ = crate::localfs::remove_dir_all(dest);
+            return Err(e);
+        }
+        if let Err(e) = crate::localfs::remove_dir_all(local) {
+            let _ = crate::localfs::remove_dir_all(dest);
+            return Err(e);
+        }
+        return Ok(());
+    }
+    Err(io::Error::other("cannot move special file across filesystems"))
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn move_for_trash(local: &crate::localfs::LocalPath, dest: &crate::localfs::LocalPath, st: &crate::localfs::Stat) -> std::io::Result<()> {
+    match crate::localfs::rename_no_replace(local, dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => move_across_fs(local, dest, st),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
 fn xdg_trash_into(local: &crate::localfs::LocalPath, trash_dir: &Path) -> std::io::Result<PathBuf> {
+    xdg_trash_into_with(local, trash_dir, &move_for_trash)
+}
+
+#[cfg(any(test, not(target_os = "macos")))]
+fn xdg_trash_into_with(
+    local: &crate::localfs::LocalPath,
+    trash_dir: &Path,
+    mover: &dyn Fn(&crate::localfs::LocalPath, &crate::localfs::LocalPath, &crate::localfs::Stat) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
     use std::io::Write;
     let st = crate::localfs::lstat(local)?;
     let trash = crate::localfs::judge_io(trash_dir)?;
@@ -159,22 +221,17 @@ fn xdg_trash_into(local: &crate::localfs::LocalPath, trash_dir: &Path) -> std::i
         }
         drop(info_file);
 
-        let moved = match crate::localfs::rename(local, &dest_path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.raw_os_error() == Some(libc::EXDEV) && st.is_file && !st.is_link => {
-                crate::localfs::copy(local, &dest_path).and_then(|_| crate::localfs::remove_file(local)).inspect_err(|_| {
-                    let _ = crate::localfs::remove_file(&dest_path);
-                })
+        match mover(local, &dest_path, &st) {
+            Ok(()) => return Ok(dest_path.into_path_buf()),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let _ = crate::localfs::remove_file(&info_path);
+                continue;
             }
-            Err(e) => Err(e),
-        };
-        return match moved {
-            Ok(()) => Ok(dest_path.into_path_buf()),
             Err(e) => {
                 let _ = crate::localfs::remove_file(&info_path);
-                Err(e)
+                return Err(e);
             }
-        };
+        }
     }
     Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "could not allocate unique trash entry"))
 }
@@ -276,22 +333,8 @@ mod recycle_tests {
     use crate::test_tmp::TempDir;
 
     #[test]
-    fn recycle_moves_file_and_ignores_missing() {
-        let td = TempDir::new("recycle");
-        let f = td.file("termurion-recycle-test.txt");
-        std::fs::write(&f, b"bye").unwrap();
-        let local = crate::localfs::LocalPath::judge(&f).unwrap();
-        let trashed = recycle_local(&local);
-        assert!(!f.exists(), "recycled file should no longer exist at {}", f.display());
-        if let Some(t) = trashed {
-            let _ = std::fs::remove_file(&t);
-            #[cfg(not(target_os = "macos"))]
-            if let Some(name) = t.file_name()
-                && let Some(trash) = t.parent().and_then(|p| p.parent())
-            {
-                let _ = std::fs::remove_file(trash.join("info").join(format!("{}.trashinfo", name.to_string_lossy())));
-            }
-        }
+    fn recycle_ignores_missing_and_unjudged_without_touching_real_trash() {
+        let td = TempDir::new("recycle-noop");
         assert!(recycle(&td.file("missing.txt")).is_ok());
         assert!(recycle(Path::new("//server/share/x")).is_ok());
     }
@@ -330,6 +373,75 @@ mod recycle_tests {
         assert!(d_sym.symlink_metadata().unwrap().file_type().is_symlink());
         assert_eq!(std::fs::read(&target).unwrap(), b"stay");
 
+        // Directory is moved into Trash cleanly.
+        let sub = td.path().join("folder");
+        std::fs::create_dir_all(sub.join("inner")).unwrap();
+        std::fs::write(sub.join("inner/item.txt"), b"inside").unwrap();
+        let l_dir = crate::localfs::LocalPath::judge(&sub).unwrap();
+        let d_dir = xdg_trash_into(&l_dir, &trash).unwrap();
+        assert!(!sub.exists());
+        assert_eq!(std::fs::read(d_dir.join("inner/item.txt")).unwrap(), b"inside");
+
         assert_eq!(percent_encode_path(Path::new("/tmp/a b/caf\u{e9}")), "/tmp/a%20b/caf%C3%A9");
+    }
+
+    #[test]
+    fn xdg_trash_handles_exdev_and_race_collisions() {
+        let td = TempDir::new("xdg-exdev");
+        let trash = td.path().join("Trash");
+
+        // Regular file across filesystems.
+        let f = td.path().join("cross.txt");
+        std::fs::write(&f, b"cross-fs").unwrap();
+        let lf = crate::localfs::LocalPath::judge(&f).unwrap();
+        let df = xdg_trash_into_with(&lf, &trash, &move_across_fs).unwrap();
+        assert!(!f.exists());
+        assert_eq!(std::fs::read(&df).unwrap(), b"cross-fs");
+
+        // Dangling symlink across filesystems.
+        let sym = td.path().join("dangling.sym");
+        std::os::unix::fs::symlink(td.path().join("no-such-target"), &sym).unwrap();
+        let ls = crate::localfs::LocalPath::judge(&sym).unwrap();
+        let ds = xdg_trash_into_with(&ls, &trash, &move_across_fs).unwrap();
+        assert!(sym.symlink_metadata().is_err());
+        assert_eq!(std::fs::read_link(&ds).unwrap(), td.path().join("no-such-target"));
+
+        // Non-empty directory with nested file and symlink across filesystems.
+        let dir = td.path().join("tree");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/a.txt"), b"abc").unwrap();
+        std::os::unix::fs::symlink(Path::new("a.txt"), dir.join("sub/link.txt")).unwrap();
+        let ld = crate::localfs::LocalPath::judge(&dir).unwrap();
+        let dd = xdg_trash_into_with(&ld, &trash, &move_across_fs).unwrap();
+        assert!(!dir.exists());
+        assert_eq!(std::fs::read(dd.join("sub/a.txt")).unwrap(), b"abc");
+        assert_eq!(std::fs::read_link(dd.join("sub/link.txt")).unwrap(), Path::new("a.txt"));
+
+        // Simulated AlreadyExists race retries the next unique suffix and cleans stale .trashinfo.
+        let r = td.path().join("race.txt");
+        std::fs::write(&r, b"raced").unwrap();
+        let lr = crate::localfs::LocalPath::judge(&r).unwrap();
+        let attempts = std::cell::Cell::new(0);
+        let dr = xdg_trash_into_with(&lr, &trash, &|src, dst, st| {
+            let n = attempts.get();
+            attempts.set(n + 1);
+            if n == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
+            }
+            move_for_trash(src, dst, st)
+        })
+        .unwrap();
+        assert_eq!(dr.file_name().unwrap(), "race.2.txt");
+        assert!(!trash.join("info/race.txt.trashinfo").exists());
+        assert!(trash.join("info/race.2.txt.trashinfo").is_file());
+
+        // Move failure removes .trashinfo and leaves the source intact.
+        let fail_f = td.path().join("fail.txt");
+        std::fs::write(&fail_f, b"keep").unwrap();
+        let l_fail = crate::localfs::LocalPath::judge(&fail_f).unwrap();
+        let err = xdg_trash_into_with(&l_fail, &trash, &|_, _, _| Err(std::io::Error::other("io fail"))).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert!(fail_f.exists());
+        assert!(!trash.join("info/fail.txt.trashinfo").exists());
     }
 }

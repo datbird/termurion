@@ -357,6 +357,37 @@ pub fn copy(from: &LocalPath, to: &LocalPath) -> io::Result<u64> {
     std::fs::copy(&from.0, &to.0)
 }
 
+/// Copies a judged directory tree to a new judged destination without following symlinks,
+/// failing if `dst` already exists or if any entry is a special file.
+pub fn copy_dir_no_follow(src: &LocalPath, dst: &LocalPath, make_link: &dyn Fn(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+    fn inner(src: &Path, dst: &Path, make_link: &dyn Fn(&Path, &Path) -> io::Result<()>, depth: u32) -> io::Result<()> {
+        if depth > 128 {
+            return Err(io::Error::other("directory tree is too deep"));
+        }
+        std::fs::create_dir(dst)?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            if ft.is_symlink() {
+                let target = std::fs::read_link(&from)?;
+                make_link(&target, &to)?;
+            } else if ft.is_dir() {
+                inner(&from, &to, make_link, depth + 1)?;
+            } else if ft.is_file() {
+                let mut r = File::open(&from)?;
+                let mut w = OpenOptions::new().write(true).create_new(true).open(&to)?;
+                io::copy(&mut r, &mut w)?;
+            } else {
+                return Err(io::Error::other("cannot move special file across filesystems"));
+            }
+        }
+        Ok(())
+    }
+    inner(&src.0, &dst.0, make_link, 0)
+}
+
 /// A judged file or folder into an archive. Links are stored as links, never followed
 /// (`follow_symlinks(false)`), so the walk below a judged folder reads nothing a link leads to.
 pub fn append_to_tar<W: io::Write>(tar: &mut tar::Builder<W>, name: &Path, p: &LocalPath) -> io::Result<()> {

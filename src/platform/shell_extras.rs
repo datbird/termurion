@@ -38,8 +38,8 @@ pub fn dll_hardening() -> Result<(), String> {
     imp::dll_hardening()
 }
 
-/// Disable App Nap: opts the process out of EcoQoS execution-speed throttling (Windows). Unix has no
-/// such switch yet and says so.
+/// Disable App Nap: opts out of EcoQoS execution-speed throttling on Windows and App Nap via
+/// `NSProcessInfo` on macOS; Linux returns `Unsupported`.
 pub fn opt_out_of_power_throttling() -> Result<(), String> {
     imp::opt_out_of_power_throttling()
 }

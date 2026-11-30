@@ -15,8 +15,8 @@ pub fn desktop() -> Option<PathBuf> {
     imp::desktop()
 }
 
-/// Moves a file or folder to the Recycle Bin (`trashItemAtURL:`), with undo allowed and no
-/// question or error window. Unix has no Trash call yet and says so.
+/// Moves a file or folder to the Recycle Bin (`trashItemAtURL:` on macOS, `gio trash` / XDG
+/// Trash on Linux, `SHFileOperationW` on Windows), with undo allowed and no question or error window.
 pub fn recycle(path: &Path) -> Result<(), Unsupported> {
     imp::recycle(path)
 }

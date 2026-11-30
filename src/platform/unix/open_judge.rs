@@ -43,7 +43,7 @@ pub fn runnable(path: &str) -> bool {
 }
 
 /// How many aliases deep a chain is followed before it counts as runnable.
-const ALIAS_DEPTH: u32 = 8;
+pub(super) const ALIAS_DEPTH: u32 = 8;
 
 /// What one look at a path decided.
 enum Verdict {
@@ -114,7 +114,7 @@ pub(super) fn shown_by_owner(real: &Path) -> bool {
 }
 
 /// The name judged as text (the Windows floor) and as the real bytes (the Unix types).
-fn named_runnable(path: &Path) -> bool {
+pub(super) fn named_runnable(path: &Path) -> bool {
     crate::inert_files::high_risk(&path.to_string_lossy()) || runnable_type(path)
 }
 

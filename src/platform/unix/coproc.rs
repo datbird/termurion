@@ -210,12 +210,10 @@ impl Coprocess {
                 {
                     self.child = None;
                 }
-                if self.child.is_none() {
-                    let (lock, cv) = &*self.stderr_done;
-                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    if !*guard {
-                        let _ = cv.wait_timeout_while(guard, STDERR_FLUSH_WAIT, |done| !*done);
-                    }
+                let (lock, cv) = &*self.stderr_done;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                if !*guard {
+                    let _ = cv.wait_timeout_while(guard, STDERR_FLUSH_WAIT, |done| !*done);
                 }
                 true
             }
