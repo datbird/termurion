@@ -322,5 +322,9 @@ mod tests {
         let report = &mouse[mouse.find("fn write_mouse_report").unwrap()..];
         let report = &report[..report.find("\n    /// DEC mode 2048").unwrap()];
         assert!(report.contains("p.note_user_input()"));
+        let tmux_tabs = include_str!("tmux_tabs_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let tmux_key = &tmux_tabs[tmux_tabs.find("fn tmux_key_by_name").unwrap()..];
+        let tmux_key = &tmux_key[..tmux_key.find("\n    /// A tmux pane that takes focus").unwrap()];
+        assert!(tmux_key.contains("p.note_user_input()"));
     }
 }

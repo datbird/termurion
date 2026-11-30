@@ -1459,6 +1459,9 @@ impl App {
         let tolerate = crate::tmux_gateway::Flags { tolerate: true, ..Default::default() };
         t.gw.send_list(vec![(crate::tmux_keys::key_name_command(tpane, &name), None, tolerate)], false);
         self.tmux_flush(gw);
+        if let Some(p) = self.panes.get_mut(&pane) {
+            p.note_user_input();
+        }
         true
     }
 
