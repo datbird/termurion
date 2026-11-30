@@ -1497,7 +1497,7 @@ mod tests {
     #[test]
     fn rejects_64bit_length_with_msb_set() {
         let s = start_with(allow());
-        for bad_len in [0x8000_0000_0000_0001u64, 0xffff_ffff_ffff_ffffu64] {
+        for bad_len in [0x8000_0000_0000_0000u64, 0x8000_0000_0000_0001u64, 0xffff_ffff_ffff_ffffu64] {
             let (mut stream, conn) = raw_upgrade(&s);
             stream.write_all(&ws_frame_64bit(bad_len, b"hello")).unwrap();
             match next(&s) {
@@ -1550,7 +1550,8 @@ mod tests {
         let (mut stream, conn) = raw_upgrade(&s);
         let half = vec![0xabu8; MAX_MESSAGE / 2 + 1];
         stream.write_all(&ws_frame(false, 2, &half)).unwrap();
-        stream.write_all(&ws_frame(true, 0, &half)).unwrap();
+        // Server may close the socket mid-write once the second frame header exceeds MAX_MESSAGE.
+        let _ = stream.write_all(&ws_frame(true, 0, &half));
         match next(&s) {
             Event::Closed { conn: c } => assert_eq!(c, conn),
             other => panic!("expected Closed for oversized fragmented message, got {other:?}"),

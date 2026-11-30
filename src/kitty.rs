@@ -843,6 +843,7 @@ mod tests {
         assert_eq!(bad_png, "\x1b_Gi=1;EBADPNG:Failed to decode image\x1b\\");
         // Non-numeric i, I, or p never echo into the reply.
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=x&&cmd,p=bad", &[1, 2, 3, 4]), "");
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,I=x&&cmd,p=bad", &[1, 2, 3, 4]), "");
         assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=7,p=bad", &[1, 2, 3, 4]), "\x1b_Gi=7;OK\x1b\\");
     }
 }
