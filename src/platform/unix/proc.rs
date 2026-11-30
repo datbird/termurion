@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
-use super::proc_table::{open, rows};
+use super::proc_table::{open, rows, rows_under};
 use crate::jobwatch::{snapshot, Cache};
 use crate::platform::Unsupported;
 use crate::proctree::{self, Job, Proc};
@@ -26,7 +26,7 @@ pub fn process_image(pid: u32) -> Option<String> {
 
 /// The ids of the processes started by `pid`.
 pub fn children(pid: u32) -> Vec<u32> {
-    rows().map(|all| all.into_iter().filter(|r| r.pid != r.ppid && r.ppid == pid).map(|r| r.pid).collect()).unwrap_or_default()
+    rows_under(&[pid]).map(|all| all.into_iter().filter(|r| r.pid != r.ppid && r.ppid == pid).map(|r| r.pid).collect()).unwrap_or_default()
 }
 
 /// What a shell left running after it exited: every process still in its session, found by the

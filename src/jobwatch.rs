@@ -42,12 +42,13 @@ pub fn subsystem(head: &[u8]) -> Option<u16> {
     Some(u16::from_le_bytes(at(pe + 24 + 68, 2)?.try_into().ok()?))
 }
 
-/// Program facts kept between looks: the GUI flag by image path, and command lines by
-/// (pid, creation time).
+/// Program facts kept between looks: the GUI flag by image path, command lines by
+/// (pid, creation time), and (creation time, gui) by (pid, sequence number) on Windows.
 #[derive(Default)]
 pub struct Cache {
     gui: HashMap<String, bool>,
     lines: HashMap<(u32, u64), Option<String>>,
+    meta: HashMap<(u32, u64), (u64, bool)>,
 }
 
 impl Cache {
@@ -70,7 +71,7 @@ pub type Trees = HashMap<u32, Vec<Proc>>;
 /// shell first, each with its command line (the Jobs tool's tree). Command lines are read once
 /// per process, kept by pid and creation time while the process lives.
 pub fn snapshot_trees(roots: &[u32], trees: &[u32], cache: &mut Cache) -> Result<(Vec<Proc>, Trees), String> {
-    let all = proc_table::rows()?;
+    let all = proc_table::rows_under(roots)?;
     let mut kids: HashMap<u32, Vec<usize>> = HashMap::new();
     for (i, r) in all.iter().enumerate() {
         if r.pid != r.ppid {
@@ -89,14 +90,34 @@ pub fn snapshot_trees(roots: &[u32], trees: &[u32], cache: &mut Cache) -> Result
         i += 1;
     }
     let mut procs = Vec::with_capacity(want.len());
+    let mut live_meta: HashSet<(u32, u64)> = HashSet::new();
     for i in want {
         let row = &all[i];
-        let h = proc_table::open(row.pid);
-        let made = h.as_ref().map_or(0, Opened::created);
-        // The PE header check means nothing off Windows: skip even the image lookup.
-        let gui = crate::platform::IS_WINDOWS && h.as_ref().and_then(Opened::image).is_some_and(|p| cache.is_gui(&p));
+        let (made, gui) = if let Some(created) = row.created {
+            // Unix table readers already carry the start time, and PE GUI checks apply only on Windows.
+            (created, false)
+        } else if let Some(id) = row.identity {
+            let key = (row.pid, id);
+            live_meta.insert(key);
+            if let Some(&cached) = cache.meta.get(&key) {
+                cached
+            } else {
+                let h = proc_table::open(row.pid);
+                let made = h.as_ref().map_or(0, Opened::created);
+                let gui = crate::platform::IS_WINDOWS && h.as_ref().and_then(Opened::image).is_some_and(|p| cache.is_gui(&p));
+                cache.meta.insert(key, (made, gui));
+                (made, gui)
+            }
+        } else {
+            let h = proc_table::open(row.pid);
+            let made = h.as_ref().map_or(0, Opened::created);
+            // The PE header check means nothing off Windows: skip even the image lookup.
+            let gui = crate::platform::IS_WINDOWS && h.as_ref().and_then(Opened::image).is_some_and(|p| cache.is_gui(&p));
+            (made, gui)
+        };
         procs.push(Proc { pid: row.pid, ppid: row.ppid, name: row.name.clone(), created: made, gui, cmdline: None, background: row.background });
     }
+    cache.meta.retain(|k, _| live_meta.contains(k));
     let mut live = HashSet::new();
     let mut line_of = |p: &mut Proc, cache: &mut Cache| {
         let key = (p.pid, p.created);
@@ -517,5 +538,20 @@ mod tests {
         assert_eq!(wait_pids(&w.lock().jobs, true), vec![21], "the ended shell is not waited on");
         assert!(!w.lock().roots.contains(&10), "nor looked at again");
         assert_eq!(w.job(10), ShellJob::default(), "nor reported");
+    }
+
+    #[test]
+    fn snapshot_reuses_and_prunes_metadata_cache() {
+        let me = std::process::id();
+        let mut cache = Cache::default();
+        cache.meta.insert((999_999, 42), (123, true));
+        let procs = snapshot(&[me], &mut cache).unwrap();
+        let mine = procs.iter().find(|p| p.pid == me).expect("our own process");
+        assert!(mine.created > 0);
+        assert!(!cache.meta.contains_key(&(999_999, 42)), "stale entry pruned");
+        let second = snapshot(&[me], &mut cache).unwrap();
+        let mine2 = second.iter().find(|p| p.pid == me).expect("our own process on second look");
+        assert_eq!(mine2.created, mine.created);
+        assert_eq!(mine2.gui, mine.gui);
     }
 }

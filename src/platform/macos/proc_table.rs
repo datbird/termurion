@@ -1,5 +1,6 @@
 //! The macOS process table, from libproc and sysctl.
 
+use std::collections::{HashSet, VecDeque};
 use std::ffi::c_void;
 
 use crate::platform::proc_table::Row;
@@ -29,6 +30,21 @@ fn name_of(info: &libc::proc_bsdinfo) -> String {
     if long.is_empty() { c_name(&info.pbi_comm) } else { long }
 }
 
+fn start_of(info: &libc::proc_bsdinfo) -> u64 {
+    info.pbi_start_tvsec.saturating_mul(1_000_000).saturating_add(info.pbi_start_tvusec)
+}
+
+fn row_of(pid: u32, info: &libc::proc_bsdinfo) -> Row {
+    Row {
+        pid,
+        ppid: info.pbi_ppid,
+        name: name_of(info),
+        background: info.pbi_pgid != info.e_tpgid,
+        created: Some(start_of(info)),
+        identity: None,
+    }
+}
+
 /// Every live process. A zombie is skipped; a process whose group is not its terminal's
 /// foreground group (or that has no terminal) is background.
 pub fn rows() -> Result<Vec<Row>, String> {
@@ -54,7 +70,87 @@ pub fn rows() -> Result<Vec<Row>, String> {
         if info.pbi_status == ZOMBIE {
             continue;
         }
-        out.push(Row { pid: pid as u32, ppid: info.pbi_ppid, name: name_of(&info), background: info.pbi_pgid != info.e_tpgid });
+        out.push(row_of(pid as u32, &info));
+    }
+    Ok(out)
+}
+
+/// Direct children of `pid` from `proc_listchildpids`. Uses a 64-entry stack buffer for the
+/// common case and grows from the kernel's upper bound only when a process has 64+ children.
+fn child_pids(pid: u32, out: &mut Vec<u32>) {
+    let mut stack = [0i32; 64];
+    // SAFETY: `stack` has length `stack.len() * size_of::<i32>()` bytes; `proc_listchildpids`
+    // returns the number of pids written (or <= 0 on error / no children).
+    let got = unsafe {
+        libc::proc_listchildpids(
+            pid as libc::c_int,
+            stack.as_mut_ptr().cast::<c_void>(),
+            (stack.len() * std::mem::size_of::<i32>()) as libc::c_int,
+        )
+    };
+    if got <= 0 {
+        return;
+    }
+    let got = got as usize;
+    if got < stack.len() {
+        out.extend(stack[..got].iter().copied().filter(|&p| p > 0).map(|p| p as u32));
+        return;
+    }
+    // Buffer filled: ask the kernel for an upper bound and retry into a heap buffer.
+    // SAFETY: null buffer queries the upper bound; the second call fills a buffer sized for it.
+    unsafe {
+        let cap = libc::proc_listchildpids(pid as libc::c_int, std::ptr::null_mut(), 0);
+        if cap <= 0 {
+            out.extend(stack.iter().copied().filter(|&p| p > 0).map(|p| p as u32));
+            return;
+        }
+        let mut buf = vec![0i32; cap as usize + 64];
+        let got = libc::proc_listchildpids(
+            pid as libc::c_int,
+            buf.as_mut_ptr().cast::<c_void>(),
+            (buf.len() * std::mem::size_of::<i32>()) as libc::c_int,
+        );
+        if got > 0 {
+            let n = (got as usize).min(buf.len());
+            out.extend(buf[..n].iter().copied().filter(|&p| p > 0).map(|p| p as u32));
+        }
+    }
+}
+
+/// Only the live processes in `roots` and their descendants, walking `proc_listchildpids` so a
+/// look inspects only the shells' trees instead of every process on the machine.
+pub fn rows_under(roots: &[u32]) -> Result<Vec<Row>, String> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen: HashSet<u32> = HashSet::with_capacity(roots.len() * 4);
+    let mut queue: VecDeque<u32> = VecDeque::with_capacity(roots.len() * 4);
+    for &pid in roots {
+        if seen.insert(pid) {
+            queue.push_back(pid);
+        }
+    }
+    let mut out = Vec::with_capacity(roots.len() * 2);
+    let mut kids = Vec::new();
+    while let Some(pid) = queue.pop_front() {
+        let Some(info) = bsdinfo(pid) else { continue };
+        if info.pbi_status == ZOMBIE {
+            continue;
+        }
+        out.push(row_of(pid, &info));
+        if seen.len() >= 4096 {
+            continue;
+        }
+        kids.clear();
+        child_pids(pid, &mut kids);
+        for &child in &kids {
+            if seen.len() >= 4096 {
+                break;
+            }
+            if seen.insert(child) {
+                queue.push_back(child);
+            }
+        }
     }
     Ok(out)
 }
@@ -67,7 +163,7 @@ pub struct Opened {
 
 pub fn open(pid: u32) -> Option<Opened> {
     let info = bsdinfo(pid).filter(|i| i.pbi_status != ZOMBIE)?;
-    Some(Opened { pid, start: info.pbi_start_tvsec.saturating_mul(1_000_000).saturating_add(info.pbi_start_tvusec) })
+    Some(Opened { pid, start: start_of(&info) })
 }
 
 impl Opened {
@@ -171,5 +267,23 @@ mod tests {
         assert!(o.image().unwrap().starts_with('/'));
         assert!(o.cmdline().is_some_and(|c| !c.is_empty()));
         assert!(open(4_000_000).is_none());
+    }
+
+    #[test]
+    fn rows_under_finds_our_tree_matching_rows() {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn().unwrap();
+        let me = std::process::id();
+        let cid = child.id();
+        let sub = rows_under(&[me]).unwrap();
+        let all = rows().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        for pid in [me, cid] {
+            let from_sub = sub.iter().find(|r| r.pid == pid).expect("in rows_under");
+            let from_all = all.iter().find(|r| r.pid == pid).expect("in rows");
+            assert_eq!(from_sub, from_all);
+            assert!(from_sub.created.is_some_and(|c| c > 0));
+        }
+        assert!(!sub.iter().any(|r| r.pid == 1), "subtree walk stays under root");
     }
 }

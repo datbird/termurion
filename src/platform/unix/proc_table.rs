@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-pub use crate::platform::linux::proc_table::{open, rows, Opened};
+pub use crate::platform::linux::proc_table::{open, rows, rows_under, Opened};
 #[cfg(target_os = "macos")]
-pub use crate::platform::macos::proc_table::{open, rows, Opened};
+pub use crate::platform::macos::proc_table::{open, rows, rows_under, Opened};
 
 /// Sleeps `gap`. Unix cannot wait on a process that is not our child, so a job's end is seen at
 /// the next look, at most `jobwatch::FAST` later.

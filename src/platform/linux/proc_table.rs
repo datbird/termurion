@@ -1,5 +1,8 @@
 //! The Linux process table, from `/proc`.
 
+use std::collections::{HashSet, VecDeque};
+use std::sync::OnceLock;
+
 use crate::platform::proc_table::Row;
 use crate::platform::unix::proc_table::{join_argv, split_nul};
 
@@ -43,6 +46,10 @@ fn stat_of(pid: u32) -> Option<Stat> {
     parse_stat(&String::from_utf8_lossy(&std::fs::read(format!("/proc/{pid}/stat")).ok()?))
 }
 
+fn row_of(pid: u32, s: Stat) -> Row {
+    Row { pid, ppid: s.ppid, name: s.comm, background: s.tpgid != s.pgid, created: Some(s.start), identity: None }
+}
+
 /// Every live process. A zombie is gone for our purposes, and a process whose group is not its
 /// terminal's foreground group (or that has no terminal) is background.
 pub fn rows() -> Result<Vec<Row>, String> {
@@ -55,7 +62,71 @@ pub fn rows() -> Result<Vec<Row>, String> {
         if s.state == 'Z' {
             continue;
         }
-        out.push(Row { pid, ppid: s.ppid, name: s.comm, background: s.tpgid != s.pgid });
+        out.push(row_of(pid, s));
+    }
+    Ok(out)
+}
+
+/// Whether this kernel exposes `/proc/<pid>/task/<tid>/children` (`CONFIG_PROC_CHILDREN`).
+fn has_children_file() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        let me = std::process::id();
+        std::fs::metadata(format!("/proc/{me}/task/{me}/children")).is_ok()
+    })
+}
+
+/// Direct children of every thread of `pid`, from `/proc/<pid>/task/*/children`.
+fn children_of(pid: u32, out: &mut Vec<u32>) {
+    let Ok(dir) = std::fs::read_dir(format!("/proc/{pid}/task")) else { return };
+    for entry in dir.flatten() {
+        let Ok(bytes) = std::fs::read(entry.path().join("children")) else { continue };
+        for word in String::from_utf8_lossy(&bytes).split_whitespace() {
+            if let Ok(child) = word.parse::<u32>() {
+                out.push(child);
+            }
+        }
+    }
+}
+
+/// Only the live processes in `roots` and their descendants, walking `/proc/<pid>/task/*/children`
+/// so a look touches only the shells' trees instead of every process on the machine. Falls back
+/// to `rows()` on kernels built without `CONFIG_PROC_CHILDREN`.
+pub fn rows_under(roots: &[u32]) -> Result<Vec<Row>, String> {
+    if roots.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !has_children_file() {
+        return rows();
+    }
+    let mut seen: HashSet<u32> = HashSet::with_capacity(roots.len() * 4);
+    let mut queue: VecDeque<u32> = VecDeque::with_capacity(roots.len() * 4);
+    for &pid in roots {
+        if seen.insert(pid) {
+            queue.push_back(pid);
+        }
+    }
+    let mut out = Vec::with_capacity(roots.len() * 2);
+    let mut kids = Vec::new();
+    while let Some(pid) = queue.pop_front() {
+        let Some(s) = stat_of(pid) else { continue };
+        if s.state == 'Z' {
+            continue;
+        }
+        out.push(row_of(pid, s));
+        if seen.len() >= 4096 {
+            continue;
+        }
+        kids.clear();
+        children_of(pid, &mut kids);
+        for &child in &kids {
+            if seen.len() >= 4096 {
+                break;
+            }
+            if seen.insert(child) {
+                queue.push_back(child);
+            }
+        }
     }
     Ok(out)
 }
@@ -124,5 +195,25 @@ mod tests {
         assert!(o.image().unwrap().starts_with('/'));
         assert!(o.cmdline().is_some());
         assert!(open(4_000_000).is_none());
+    }
+
+    #[test]
+    fn rows_under_finds_our_tree_matching_rows() {
+        let mut child = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+        let me = std::process::id();
+        let cid = child.id();
+        let sub = rows_under(&[me]).unwrap();
+        let all = rows().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        for pid in [me, cid] {
+            let from_sub = sub.iter().find(|r| r.pid == pid).expect("in rows_under");
+            let from_all = all.iter().find(|r| r.pid == pid).expect("in rows");
+            assert_eq!(from_sub, from_all);
+            assert!(from_sub.created.is_some_and(|c| c > 0));
+        }
+        if has_children_file() {
+            assert!(!sub.iter().any(|r| r.pid == 1), "subtree walk stays under root");
+        }
     }
 }

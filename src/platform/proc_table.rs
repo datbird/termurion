@@ -6,7 +6,7 @@ use super::unix::proc_table as imp;
 #[cfg(windows)]
 use super::windows::proc_table as imp;
 
-pub use imp::{open, rows, wait_any, Opened};
+pub use imp::{open, rows, rows_under, wait_any, Opened};
 
 /// One process in the table.
 #[derive(Clone, Debug, PartialEq)]
@@ -17,4 +17,8 @@ pub struct Row {
     pub name: String,
     /// Not in its terminal's foreground group (Unix); always false on Windows.
     pub background: bool,
+    /// Start time when the table reader already carries it (Linux stat ticks, macOS microseconds).
+    pub created: Option<u64>,
+    /// Monotonic process sequence number when the table reader carries one (Windows basic info).
+    pub identity: Option<u64>,
 }

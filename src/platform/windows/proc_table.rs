@@ -6,10 +6,67 @@ use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW, WaitForMultipleObjects};
 
-use super::super::proc_table::Row;
+use std::cell::RefCell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use super::super::proc_table::Row;
+
 const SYNCHRONIZE: u32 = 0x0010_0000;
+const SYSTEM_BASIC_PROCESS_INFORMATION: u32 = 252;
+const STATUS_NOT_IMPLEMENTED: i32 = 0xC000_0002u32 as i32;
+const STATUS_INVALID_INFO_CLASS: i32 = 0xC000_0003u32 as i32;
+const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;
+
+type NtQuerySystemInfoFn = unsafe extern "system" fn(u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+type NtQueryInfoProcessFn = unsafe extern "system" fn(HANDLE, u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
+
+#[repr(C)]
+struct UnicodeString {
+    length: u16,
+    maximum_length: u16,
+    buffer: *const u16,
+}
+
+#[repr(C)]
+struct SystemBasicProcessInfo {
+    next_entry_offset: u32,
+    unique_process_id: usize,
+    inherited_from_unique_process_id: usize,
+    sequence_number: u64,
+    image_name: UnicodeString,
+}
+
+fn nt_query_system_info() -> Option<NtQuerySystemInfoFn> {
+    static FN: OnceLock<Option<NtQuerySystemInfoFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: ntdll is always loaded; the resolved symbol matches the NT syscall prototype.
+        unsafe {
+            let f = GetProcAddress(GetModuleHandleW(ntdll.as_ptr()), c"NtQuerySystemInformation".as_ptr().cast())?;
+            Some(std::mem::transmute::<_, NtQuerySystemInfoFn>(f))
+        }
+    })
+}
+
+fn nt_query_info_process() -> Option<NtQueryInfoProcessFn> {
+    static FN: OnceLock<Option<NtQueryInfoProcessFn>> = OnceLock::new();
+    *FN.get_or_init(|| {
+        let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain(Some(0)).collect();
+        // SAFETY: ntdll is always loaded; the resolved symbol matches the NT syscall prototype.
+        unsafe {
+            let f = GetProcAddress(GetModuleHandleW(ntdll.as_ptr()), c"NtQueryInformationProcess".as_ptr().cast())?;
+            Some(std::mem::transmute::<_, NtQueryInfoProcessFn>(f))
+        }
+    })
+}
+
+static BASIC_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    static BASIC_BUF: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
 
 pub(super) fn os_err(what: &str) -> String {
     format!("{what} failed: {}", std::io::Error::last_os_error())
@@ -50,8 +107,103 @@ pub fn open(pid: u32) -> Option<Opened> {
     open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION).map(Opened)
 }
 
-/// Every process's pid, parent, and image name.
+/// Every process's pid, parent, image name, and sequence number. Uses the lightweight
+/// `SystemBasicProcessInformation` (class 252) query when available, falling back to Toolhelp.
 pub fn rows() -> Result<Vec<Row>, String> {
+    if !BASIC_UNSUPPORTED.load(Ordering::Relaxed)
+        && let Some(rows) = rows_basic()
+    {
+        return Ok(rows);
+    }
+    rows_toolhelp()
+}
+
+/// Same as `rows()` on Windows: class 252 returns the whole table in one ~40 us call.
+pub fn rows_under(_roots: &[u32]) -> Result<Vec<Row>, String> {
+    rows()
+}
+
+/// Parses a `SystemBasicProcessInformation` (class 252) buffer filled by `NtQuerySystemInformation`.
+fn rows_basic() -> Option<Vec<Row>> {
+    let query = nt_query_system_info()?;
+    BASIC_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        if buf.len() < 8192 {
+            buf.resize(8192, 0);
+        }
+        let mut used = 0usize;
+        for _ in 0..6 {
+            let mut need = 0u32;
+            let bytes = (buf.len() * 8) as u32;
+            // SAFETY: `buf` is 8-byte aligned and holds `bytes` writable bytes.
+            let status = unsafe { query(SYSTEM_BASIC_PROCESS_INFORMATION, buf.as_mut_ptr().cast(), bytes, &mut need) };
+            if status == 0 {
+                used = (need as usize).min(buf.len() * 8);
+                break;
+            }
+            if status == STATUS_INFO_LENGTH_MISMATCH {
+                let want_bytes = (need as usize).max(buf.len() * 16) + 4096;
+                buf.resize(want_bytes.div_ceil(8), 0);
+                continue;
+            }
+            if status == STATUS_INVALID_INFO_CLASS || status == STATUS_NOT_IMPLEMENTED {
+                BASIC_UNSUPPORTED.store(true, Ordering::Relaxed);
+            }
+            return None;
+        }
+        if used < std::mem::size_of::<SystemBasicProcessInfo>() {
+            return None;
+        }
+        let base = buf.as_ptr() as *const u8;
+        let base_addr = base as usize;
+        let end_addr = base_addr.checked_add(used)?;
+        let stride = std::mem::size_of::<SystemBasicProcessInfo>();
+        let align = std::mem::align_of::<SystemBasicProcessInfo>();
+        let mut out = Vec::with_capacity(512);
+        let mut off = 0usize;
+        while off + stride <= used && off.is_multiple_of(align) {
+            // SAFETY: `off` is aligned and `off + stride <= used <= buf.len() * 8`.
+            let info = unsafe { (base.add(off) as *const SystemBasicProcessInfo).read() };
+            let name = if info.image_name.length > 0 && !info.image_name.buffer.is_null() {
+                let ptr_addr = info.image_name.buffer as usize;
+                let byte_len = info.image_name.length as usize;
+                if byte_len.is_multiple_of(2)
+                    && ptr_addr.is_multiple_of(2)
+                    && ptr_addr >= base_addr
+                    && ptr_addr.checked_add(byte_len).is_some_and(|e| e <= end_addr)
+                {
+                    // SAFETY: verified aligned and fully inside `buf[..used]`.
+                    let slice = unsafe { std::slice::from_raw_parts(info.image_name.buffer, byte_len / 2) };
+                    String::from_utf16_lossy(slice)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            };
+            out.push(Row {
+                pid: info.unique_process_id as u32,
+                ppid: info.inherited_from_unique_process_id as u32,
+                name,
+                background: false,
+                created: None,
+                identity: Some(info.sequence_number),
+            });
+            if info.next_entry_offset == 0 {
+                break;
+            }
+            let Some(next) = off.checked_add(info.next_entry_offset as usize) else { break };
+            if next <= off {
+                break;
+            }
+            off = next;
+        }
+        Some(out)
+    })
+}
+
+/// Every process's pid, parent, and image name via Toolhelp (fallback when class 252 is absent).
+fn rows_toolhelp() -> Result<Vec<Row>, String> {
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
@@ -64,7 +216,14 @@ pub fn rows() -> Result<Vec<Row>, String> {
         let mut ok = Process32FirstW(snap.0, &mut e);
         while ok != 0 {
             let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
-            out.push(Row { pid: e.th32ProcessID, ppid: e.th32ParentProcessID, name: String::from_utf16_lossy(&e.szExeFile[..len]), background: false });
+            out.push(Row {
+                pid: e.th32ProcessID,
+                ppid: e.th32ParentProcessID,
+                name: String::from_utf16_lossy(&e.szExeFile[..len]),
+                background: false,
+                created: None,
+                identity: None,
+            });
             ok = Process32NextW(snap.0, &mut e);
         }
         Ok(out)
@@ -88,10 +247,7 @@ pub(super) fn image_path(h: &Handle) -> Option<String> {
 
 /// A process's command line (NtQueryInformationProcess, ProcessCommandLineInformation).
 fn command_line(h: &Handle) -> Option<String> {
-    type Query = unsafe extern "system" fn(HANDLE, u32, *mut core::ffi::c_void, u32, *mut u32) -> i32;
-    let ntdll: Vec<u16> = "ntdll.dll".encode_utf16().chain(Some(0)).collect();
-    let f = unsafe { GetProcAddress(GetModuleHandleW(ntdll.as_ptr()), c"NtQueryInformationProcess".as_ptr().cast())? };
-    let query: Query = unsafe { std::mem::transmute(f) };
+    let query = nt_query_info_process()?;
     let mut size = 1024u32;
     for _ in 0..4 {
         // A UNICODE_STRING (length, max length, pointer) followed by the text it points to.
@@ -190,5 +346,22 @@ mod tests {
     fn real_programs_are_told_gui_from_console() {
         assert!(crate::jobwatch::is_gui_exe(r"C:\Windows\notepad.exe"));
         assert!(!crate::jobwatch::is_gui_exe(r"C:\Windows\System32\cmd.exe"));
+    }
+
+    #[test]
+    fn basic_process_table_matches_toolhelp() {
+        let mut child = std::process::Command::new("cmd.exe").args(["/d", "/c", "ping -n 4 127.0.0.1 >NUL"]).spawn().unwrap();
+        let me = std::process::id();
+        let cid = child.id();
+        let fast = rows().unwrap();
+        let slow = rows_toolhelp().unwrap();
+        let _ = child.kill();
+        let _ = child.wait();
+        for pid in [me, cid] {
+            let a = fast.iter().find(|r| r.pid == pid).expect("in rows");
+            let b = slow.iter().find(|r| r.pid == pid).expect("in toolhelp");
+            assert_eq!(a.ppid, b.ppid, "ppid for {pid}");
+            assert!(a.name.eq_ignore_ascii_case(&b.name), "name mismatch: {:?} vs {:?}", a.name, b.name);
+        }
     }
 }
