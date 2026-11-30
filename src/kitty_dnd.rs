@@ -101,6 +101,17 @@ impl Message {
         self.metadata.get(key)?.parse().ok()
     }
 
+    pub fn uint32(&self, key: &str) -> Option<u32> {
+        self.metadata.get(key)?.parse().ok()
+    }
+
+    /// Re-serializes `key` as a 32-bit decimal integer (signed or unsigned, as the spec allows),
+    /// or `None` if absent or non-numeric, so replies never echo request text.
+    pub fn echoable_int(&self, key: &str) -> Option<String> {
+        let value: i64 = self.metadata.get(key)?.parse().ok()?;
+        (i64::from(i32::MIN)..=i64::from(u32::MAX)).contains(&value).then(|| value.to_string())
+    }
+
     fn kind(&self) -> &str {
         self.metadata.get("t").map_or("", String::as_str)
     }
@@ -204,7 +215,8 @@ pub struct Controller {
     reassembler: Reassembler,
     accepting: bool,
     /// The program's routing id (`t=a:i=..`), stamped on what is sent after (`KC:290`).
-    id: Option<String>,
+    /// Kept as `u32` so replies never echo text the program chose.
+    id: Option<u32>,
     hovering: bool,
     last_move: Option<((i64, i64), (i64, i64))>,
     drop: Option<Drop>,
@@ -264,11 +276,11 @@ impl Controller {
         }
         let Some(m) = message else { return out };
         match m.kind() {
-            // The capability query echoes its id and nothing else (`KC:347`).
+            // The capability query echoes its numeric id and nothing else (`KC:347`).
             "q" => {
                 let mut reply = msg(&[("t", "q".into())], None);
-                if let Some(i) = m.metadata.get("i") {
-                    reply.metadata.insert("i".into(), i.clone());
+                if let Some(i) = m.uint32("i") {
+                    reply.metadata.insert("i".into(), i.to_string());
                 }
                 out.push(reply.serialize());
             }
@@ -290,8 +302,8 @@ impl Controller {
         if text.len() > MAX_MIME_LIST_BYTES || text.split_whitespace().count() > MAX_MIME_TYPES {
             return vec![self.send(msg(&[("t", "E".into())], Some("EFBIG".into())))];
         }
-        if let Some(i) = m.metadata.get("i") {
-            self.id = Some(value_echo(i));
+        if let Some(i) = m.uint32("i") {
+            self.id = Some(i);
         }
         self.accepting = true;
         Vec::new()
@@ -325,8 +337,8 @@ impl Controller {
     }
 
     fn send(&self, mut m: Message) -> String {
-        if let (Some(id), false) = (&self.id, m.metadata.contains_key("i")) {
-            m.metadata.insert("i".into(), id.clone());
+        if let (Some(id), false) = (self.id, m.metadata.contains_key("i")) {
+            m.metadata.insert("i".into(), id.to_string());
         }
         m.serialize()
     }
@@ -432,9 +444,9 @@ impl Controller {
             self.drop = None;
             return Vec::new();
         }
-        // Every key the request addressed is echoed, so a client can match the answer; a value the
-        // filter would change is left out rather than echoed as a different one (`x=9<SI>7` is not `x=97`).
-        let addressing: Vec<(&str, String)> = ["x", "y", "Y"].iter().filter_map(|k| m.metadata.get(*k).filter(|v| value_echo(v) == **v).map(|v| (*k, v.clone()))).collect();
+        // Every numeric addressing key the request sent is re-serialized from its integer so a
+        // client can match the answer without ever echoing non-numeric request text.
+        let addressing: Vec<(&str, String)> = ["x", "y", "Y"].iter().filter_map(|k| m.echoable_int(k).map(|v| (*k, v))).collect();
         self.expire(now);
         if has("Y") {
             return vec![self.error(&addressing, "EINVAL")];
@@ -633,7 +645,7 @@ mod tests {
         assert_eq!(c.inbound("t=r:x=2"), vec!["\x1b]72;t=R:x=2;ENOENT\x1b\\".to_string()], "index out of bounds");
         assert_eq!(c.inbound("t=r:x=0"), vec!["\x1b]72;t=R:x=0;ENOENT\x1b\\".to_string()]);
         assert_eq!(c.inbound("t=r:x=1:y=4"), vec!["\x1b]72;t=R:x=1:y=4;ENOENT\x1b\\".to_string()]);
-        assert_eq!(c.inbound("t=r:x=1:y=z"), vec!["\x1b]72;t=R:x=1:y=z;EINVAL\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=r:x=1:y=z"), vec!["\x1b]72;t=R:x=1;EINVAL\x1b\\".to_string()]);
         assert_eq!(c.inbound("t=r:y=1"), vec!["\x1b]72;t=R:y=1;EINVAL\x1b\\".to_string()], "a sub-index with no MIME index is malformed");
         assert_eq!(c.inbound("t=r:Y=5"), vec!["\x1b]72;t=R:Y=5;EINVAL\x1b\\".to_string()], "directory handles are not built");
         // A directory has no data to read.
@@ -681,27 +693,27 @@ mod tests {
 
     #[test]
     fn kitty_dnd_replies_never_echo_controls() {
-        // Every byte a program can put in i= and in a registration stays out of the reply
-        // unless it is on the whitelist, and the reply is one framed message.
+        // Non-numeric i values (controls, punctuation, or text) are never echoed in replies.
         let hostile = "a\u{f}\t\u{3}\u{7f}\u{85}\u{e9}b<>\"' c".to_string();
         let mut c = Controller::default();
         let r = c.inbound(&format!("t=q:i={hostile}"));
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0], "\x1b]72;t=q:i=abc\x1b\\");
-        // ':' and ';' cannot start another key or a payload in the echo.
-        assert_eq!(c.inbound("t=q:i=ab:x=5;zzz"), vec!["\x1b]72;t=q:i=ab\x1b\\".to_string()]);
+        assert_eq!(r, vec!["\x1b]72;t=q\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=q:i=ab:x=5;zzz"), vec!["\x1b]72;t=q\x1b\\".to_string()]);
         let long = "z".repeat(500);
-        assert_eq!(c.inbound(&format!("t=q:i={long}")), vec![format!("\x1b]72;t=q:i={}\x1b\\", "z".repeat(64))]);
-        // The multiplexer id from a registration is stamped on later replies, filtered the same way.
+        assert_eq!(c.inbound(&format!("t=q:i={long}")), vec!["\x1b]72;t=q\x1b\\".to_string()]);
+        // A non-numeric multiplexer id is ignored; a valid u32 id is stamped on later replies.
         c.inbound(&format!("t=a:i={hostile};text/uri-list"));
         c.drag_entered((1, 2), (3, 4), &["text/uri-list".to_string()]);
+        assert_eq!(c.drag_exited(), vec!["\x1b]72;t=m:X=0:Y=0:o=0:x=-1:y=-1\x1b\\".to_string()]);
+        c.inbound("t=a:i=77;text/uri-list");
+        c.drag_entered((1, 2), (3, 4), &["text/uri-list".to_string()]);
         let m = c.drag_exited();
-        assert_eq!(m, vec!["\x1b]72;t=m:X=0:Y=0:i=abc:o=0:x=-1:y=-1\x1b\\".to_string()]);
-        // Addressing keys echoed in an error are filtered too; an odd key is not echoed at all.
+        assert_eq!(m, vec!["\x1b]72;t=m:X=0:Y=0:i=77:o=0:x=-1:y=-1\x1b\\".to_string()]);
+        // Non-numeric addressing keys in an error are omitted; an odd key is not echoed at all.
         dropped(&mut c, &["C:\\a.txt"]);
         let e = c.inbound(&format!("t=r:x=9\u{f}7:\u{3}z=1:yy=2:y={hostile}"));
         assert_eq!(e.len(), 1);
-        assert_eq!(e[0], "\x1b]72;t=R:i=abc;EINVAL\x1b\\", "a value the filter changed is not echoed, so it cannot name another request");
+        assert_eq!(e[0], "\x1b]72;t=R:i=77;EINVAL\x1b\\", "non-numeric addressing keys are never echoed");
         for r in c.inbound("t=r:x=9\u{f}") {
             assert!(r.bytes().all(|b| b == 0x1b || (0x20..0x7f).contains(&b)), "{r:?}");
         }
@@ -851,5 +863,37 @@ mod tests {
         c.forget_hover();
         assert!(!c.hovering());
         assert_eq!(c.drag_entered((1, 1), (5, 5), &mimes).len(), 1, "a new drag reports again");
+    }
+
+    #[test]
+    fn kitty_dnd_replies_echo_numbers_only() {
+        let injection = "x&&open -a Calculator";
+        let mut c = Controller::default();
+        assert_eq!(c.inbound(&format!("t=q:i={injection}")), vec!["\x1b]72;t=q\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=q:i=x&&cmd\x0f"), vec!["\x1b]72;t=q\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=q:i=abc"), vec!["\x1b]72;t=q\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=q:i=-1"), vec!["\x1b]72;t=q\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=q:i=4294967296"), vec!["\x1b]72;t=q\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=q:i=4294967295"), vec!["\x1b]72;t=q:i=4294967295\x1b\\".to_string()]);
+
+        let mut c = Controller::default();
+        c.inbound(&format!("t=a:i={injection};text/uri-list"));
+        let entered = c.drag_entered((0, 0), (0, 0), &["text/uri-list".to_string()]);
+        assert_eq!(entered, vec!["\x1b]72;t=m:X=0:Y=0:o=1:x=0:y=0;text/uri-list\x1b\\".to_string()]);
+
+        let mut c = Controller::default();
+        c.inbound("t=a:i=bad.id;text/uri-list");
+        let entered = c.drag_entered((0, 0), (0, 0), &["text/uri-list".to_string()]);
+        assert_eq!(entered, vec!["\x1b]72;t=m:X=0:Y=0:o=1:x=0:y=0;text/uri-list\x1b\\".to_string()]);
+
+        let mut c = registered();
+        dropped(&mut c, &["C:\\a.txt"]);
+        assert_eq!(c.inbound(&format!("t=r:Y={injection}:x=1")), vec!["\x1b]72;t=R:x=1;EINVAL\x1b\\".to_string()]);
+        assert_eq!(c.inbound(&format!("t=r:x=1:y={injection}")), vec!["\x1b]72;t=R:x=1;EINVAL\x1b\\".to_string()]);
+        assert_eq!(c.inbound(&format!("t=r:x=9:y={injection}")), vec!["\x1b]72;t=R:x=9;ENOENT\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=r:x=1:y=bad.name"), vec!["\x1b]72;t=R:x=1;EINVAL\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=r:x=9:y=-1"), vec!["\x1b]72;t=R:x=9:y=-1;ENOENT\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=r:x=+7"), vec!["\x1b]72;t=R:x=7;ENOENT\x1b\\".to_string()]);
+        assert_eq!(c.inbound("t=r:x=4294967296"), vec!["\x1b]72;t=R;ENOENT\x1b\\".to_string()]);
     }
 }

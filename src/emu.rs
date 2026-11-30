@@ -133,13 +133,23 @@ pub fn checksum_reply(id: i64, sum: i32) -> String {
     format!("\x1bP{id}!~{:04x}\x1b\\", sum as i16 as i32 as u32)
 }
 
-/// A title as it may go into a report: iTerm2 replaces `|`, `;`, CR, LF and ESC with spaces.
-/// Termurion also replaces every other control (C0, DEL, C1, U+2028, U+2029) and cuts at
+/// A title as it may go into a report: replaces every control character (C0, DEL, C1), line
+/// separator (U+2028, U+2029), and shell metacharacter with a space, and cuts at
 /// `host_state::MAX_TITLE`, since the report is typed into the shell's input.
 pub fn safe_title(t: &str) -> String {
     t.chars()
         .take(crate::host_state::MAX_TITLE)
-        .map(|c| if matches!(c, '|' | ';' | '\u{2028}' | '\u{2029}') || c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if matches!(
+                c,
+                ';' | '|' | '&' | '$' | '`' | '\\' | '"' | '\'' | '(' | ')' | '{' | '}' | '[' | ']' | '<' | '>' | '*' | '?' | '~' | '!' | '#' | '\u{2028}' | '\u{2029}'
+            ) || c.is_control()
+            {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect()
 }
 
@@ -512,6 +522,28 @@ mod tests {
         let long = "x".repeat(10_000);
         assert_eq!(safe_title(&long).chars().count(), crate::host_state::MAX_TITLE);
         assert_eq!(title_report(21, &long).chars().count(), crate::host_state::MAX_TITLE + 5);
+    }
+
+    #[test]
+    fn safe_title_strips_shell_metacharacters() {
+        assert_eq!(safe_title("x && rm file"), "x    rm file");
+        assert_eq!(safe_title("$(id)"), "  id ");
+        assert_eq!(safe_title("a\nb;c|d&e$f`g"), "a b c d e f g");
+        assert_eq!(safe_title("a(b)c{d}e[f]g<h>i"), "a b c d e f g h i");
+        assert_eq!(safe_title("*?~!#"), "     ");
+        assert_eq!(safe_title("\\\"'"), "   ");
+        assert_eq!(safe_title("a\u{0f}\u{7f}\u{9b}b"), "a   b");
+        assert_eq!(
+            safe_title("EBADF:The file \u{201C}x;touch pwn;z\u{201D} couldn\u{2019}t be opened."),
+            "EBADF:The file \u{201C}x touch pwn z\u{201D} couldn\u{2019}t be opened."
+        );
+        assert_eq!(safe_title("plain text"), "plain text");
+        assert_eq!(safe_title("/tmp/x and 100% of it"), "/tmp/x and 100% of it");
+        let rtl_zwj = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} \u{200F}\u{05E9}\u{05DC}\u{05D5}\u{05DD}";
+        assert_eq!(safe_title(rtl_zwj), rtl_zwj);
+        for c in ";|&$`\\\"'(){}[]<>*?~!#".chars() {
+            assert_eq!(safe_title(&format!("a{c}b")), "a b", "{c:?}");
+        }
     }
 
     /// 13o Task 6 (R8): the resize report's bytes.

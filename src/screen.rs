@@ -5344,6 +5344,15 @@ mod tests {
         assert!(row_text(&s, 0).ends_with("ok"));
     }
 
+    #[test]
+    fn safe_title_report_strips_shell_metacharacters_on_screen() {
+        let allow = Look { allow_title_reporting: true, ..Look::default() };
+        let mut s = Screen::with_look(80, 3, Palette::default(), allow);
+        s.feed(b"\x1b]2;x && rm file $(id) `uname`\x07");
+        assert_eq!(s.feed(b"\x1b[21t"), b"\x1b]lx    rm file   id   uname \x1b\\");
+        assert_eq!(s.feed(b"\x1b[20t"), b"\x1b]Lx    rm file   id   uname \x1b\\");
+    }
+
     /// 13o Task 6: ENQ answers the profile's answerback.
     #[test]
     fn answerback_follows_iterm2() {

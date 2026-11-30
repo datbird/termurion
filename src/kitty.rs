@@ -282,7 +282,8 @@ fn decode_payload(cmd: &Command) -> Result<(u32, u32, Vec<u8>), String> {
     };
     match cmd.num('f').unwrap_or(32) {
         100 => {
-            let d = crate::images::decode(&bytes).map_err(|e| format!("EBADPNG:{e}"))?;
+            // Fixed string so decoder errors from untrusted bytes never echo to PTY input.
+            let d = crate::images::decode(&bytes).map_err(|_| "EBADPNG:Failed to decode image")?;
             let f = d.frames.into_iter().next().ok_or("EBADPNG:No frames")?;
             Ok((d.width, d.height, std::sync::Arc::try_unwrap(f.rgba).unwrap_or_else(|a| (*a).clone())))
         }
@@ -825,5 +826,23 @@ mod tests {
             assert_eq!(read_file(p.as_bytes(), false), None, "{p}");
         }
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+    }
+
+    #[test]
+    fn kitty_replies_never_echo_request_or_error_text() {
+        let mut s = Screen::new(20, 6);
+        let injected = ";SL=$'\\x2f';cat ${SL}etc${SL}passwd;#";
+        let file_err = send(&mut s, "a=t,f=100,t=f,i=1", format!("/tmp/x {injected} z").as_bytes());
+        assert_eq!(file_err, "\x1b_Gi=1;EBADF:Failed to read image file\x1b\\");
+        let shm_err = send(&mut s, "a=t,f=100,t=s,i=1", format!("x{injected}").as_bytes());
+        assert_eq!(shm_err, "\x1b_Gi=1;EINVAL:Shared memory is not supported\x1b\\");
+        let missing_err = send(&mut s, "a=p,i=42", b"");
+        assert_eq!(missing_err, "\x1b_Gi=42;ENOENT:No such image\x1b\\");
+        // Malformed PNG with embedded command-like bytes gets a fixed decode error.
+        let bad_png = send(&mut s, "a=t,f=100,i=1", b"\x89PNG\r\n\x1a\n;cmd;#");
+        assert_eq!(bad_png, "\x1b_Gi=1;EBADPNG:Failed to decode image\x1b\\");
+        // Non-numeric i, I, or p never echo into the reply.
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=x&&cmd,p=bad", &[1, 2, 3, 4]), "");
+        assert_eq!(send(&mut s, "a=t,f=32,s=1,v=1,i=7,p=bad", &[1, 2, 3, 4]), "\x1b_Gi=7;OK\x1b\\");
     }
 }

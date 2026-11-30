@@ -1424,6 +1424,140 @@ mod tests {
         assert!(TcpStream::connect_timeout(&addr, Duration::from_secs(5)).is_err());
     }
 
+    fn ws_frame(fin: bool, opcode: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(if fin { 0x80 } else { 0x00 } | (opcode & 0x0f));
+        let mask = [0x12u8, 0x34, 0x56, 0x78];
+        if payload.len() < 126 {
+            out.push(0x80 | (payload.len() as u8));
+        } else if payload.len() <= u16::MAX as usize {
+            out.push(0x80 | 126);
+            out.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            out.push(0x80 | 127);
+            out.extend_from_slice(&(payload.len() as u64).to_be_bytes());
+        }
+        out.extend_from_slice(&mask);
+        for (i, b) in payload.iter().enumerate() {
+            out.push(b ^ mask[i % 4]);
+        }
+        out
+    }
+
+    fn ws_frame_64bit(len64: u64, trailing: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.push(0x82); // FIN=1, opcode=binary
+        out.push(0x80 | 127); // MASK=1, 64-bit length
+        out.extend_from_slice(&len64.to_be_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(trailing);
+        out
+    }
+
+    fn raw_upgrade(s: &Server) -> (TcpStream, u64) {
+        let mut stream = TcpStream::connect(s.addrs()[0]).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        stream.write_all(head("/", "python 2.24", "").as_bytes()).unwrap();
+        let p = pending(s);
+        s.verdict(p.conn, true);
+        let mut resp = Vec::new();
+        let mut byte = [0u8; 1];
+        while !resp.ends_with(b"\r\n\r\n") {
+            stream.read_exact(&mut byte).unwrap();
+            resp.push(byte[0]);
+        }
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 101"), "{resp:?}");
+        (stream, p.conn)
+    }
+
+    fn read_ws_frame(stream: &mut TcpStream) -> (bool, u8, Vec<u8>) {
+        let mut hdr = [0u8; 2];
+        stream.read_exact(&mut hdr).unwrap();
+        let fin = (hdr[0] & 0x80) != 0;
+        let opcode = hdr[0] & 0x0f;
+        assert_eq!(hdr[1] & 0x80, 0, "server frames must be unmasked");
+        let len = match hdr[1] & 0x7f {
+            126 => {
+                let mut b = [0u8; 2];
+                stream.read_exact(&mut b).unwrap();
+                u16::from_be_bytes(b) as usize
+            }
+            127 => {
+                let mut b = [0u8; 8];
+                stream.read_exact(&mut b).unwrap();
+                u64::from_be_bytes(b) as usize
+            }
+            n => n as usize,
+        };
+        let mut payload = vec![0u8; len];
+        stream.read_exact(&mut payload).unwrap();
+        (fin, opcode, payload)
+    }
+
+    #[test]
+    fn rejects_64bit_length_with_msb_set() {
+        let s = start_with(allow());
+        for bad_len in [0x8000_0000_0000_0001u64, 0xffff_ffff_ffff_ffffu64] {
+            let (mut stream, conn) = raw_upgrade(&s);
+            stream.write_all(&ws_frame_64bit(bad_len, b"hello")).unwrap();
+            match next(&s) {
+                Event::Closed { conn: closed } => assert_eq!(closed, conn),
+                other => panic!("expected Closed for MSB length 0x{bad_len:016x}, got {other:?}"),
+            }
+            // Connection closes without delivering a message; client sees close or EOF.
+            let mut buf = [0u8; 64];
+            let _ = stream.read(&mut buf);
+        }
+        settle(&s, (0, 0));
+    }
+
+    #[test]
+    fn fragmented_binary_with_interleaved_ping() {
+        let s = start_with(allow());
+        let (mut stream, conn) = raw_upgrade(&s);
+        stream.write_all(&ws_frame(false, 2, b"hello ")).unwrap();
+        stream.write_all(&ws_frame(true, 9, b"ping1")).unwrap();
+        let (fin, opcode, pong) = read_ws_frame(&mut stream);
+        assert!(fin);
+        assert_eq!(opcode, 10, "expected Pong");
+        assert_eq!(pong, b"ping1");
+        assert!(s.try_event().is_none(), "incomplete fragmented message must not emit yet");
+
+        stream.write_all(&ws_frame(false, 0, b"world")).unwrap();
+        stream.write_all(&ws_frame(true, 0, b"!")).unwrap();
+        match next(&s) {
+            Event::Message { conn: c, bytes } => {
+                assert_eq!(c, conn);
+                assert_eq!(bytes, b"hello world!");
+            }
+            other => panic!("expected assembled Message, got {other:?}"),
+        }
+        s.send(conn, vec![4, 5, 6]);
+        let (fin, opcode, reply) = read_ws_frame(&mut stream);
+        assert!(fin);
+        assert_eq!(opcode, 2);
+        assert_eq!(reply, [4, 5, 6]);
+        stream.write_all(&ws_frame(true, 8, &[])).unwrap();
+        match next(&s) {
+            Event::Closed { conn: c } => assert_eq!(c, conn),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_oversized_fragmented_message() {
+        let s = start_with(allow());
+        let (mut stream, conn) = raw_upgrade(&s);
+        let half = vec![0xabu8; MAX_MESSAGE / 2 + 1];
+        stream.write_all(&ws_frame(false, 2, &half)).unwrap();
+        stream.write_all(&ws_frame(true, 0, &half)).unwrap();
+        match next(&s) {
+            Event::Closed { conn: c } => assert_eq!(c, conn),
+            other => panic!("expected Closed for oversized fragmented message, got {other:?}"),
+        }
+        settle(&s, (0, 0));
+    }
+
     /// A Python with the stock `iterm2` package: `target\\api-venv` when someone prepared it,
     /// else `py -3`. Nothing is ever installed or downloaded here.
     fn python_with_iterm2() -> Option<(std::path::PathBuf, Vec<&'static str>)> {
