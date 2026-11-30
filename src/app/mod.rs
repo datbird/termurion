@@ -6078,32 +6078,35 @@ impl App {
         let term = screen.term();
         let (col, row, side) = fonts_ui::pointer_cell(self.pane_cell(id), (inner.x, inner.y), x, y, term.columns() as u32, term.screen_lines() as u32, self.neighbor_fraction());
         // A right-to-left row: the pointer's visual cell is a different logical cell, and its
-        // halves turn over (the left half of the cell is the character's end). Mouse reports
-        // do not use this column: iTerm2 reports the visual one (`report_cell`).
+        // halves turn over (the left half of the cell is the character's end).
         let right = side == Side::Right;
         let (logical, rtl) = screen.logical_col(row as usize, col as usize);
         let side = if right != rtl { Side::Right } else { Side::Left };
         (logical as u32, row, side)
     }
 
-    /// The cell a mouse report names: the VISUAL column under the pointer, as iTerm2 reports it
-    /// (`PTYMouseHandler.m:1404`, `mouseHandlerCoordForPointInView`: plain pixel division, no
-    /// bidi conversion). Clamped to the grid like `cell_at`.
+    /// The cell a mouse report names: maps the visual column under the pointer to its logical
+    /// cell on a bidi-reordered line (`PTYTextView.m:mouseReportCoordForVisualCoord`). Clamped to
+    /// the grid like `cell_at`.
     fn report_cell(&self, id: PaneId, rect: Rect, x: f32, y: f32) -> (u32, u32) {
         let (cw, ch) = self.pane_cell(id);
         let inner = self.text_rect(id, rect);
         let screen = self.panes[&id].screen();
         let term = screen.term();
-        mouse::cell_at((x - inner.x) as f64, (y - inner.y) as f64, cw as f64, ch as f64, term.columns() as u32, term.screen_lines() as u32)
+        let (col, row) = mouse::cell_at((x - inner.x) as f64, (y - inner.y) as f64, cw as f64, ch as f64, term.columns() as u32, term.screen_lines() as u32);
+        screen.mouse_report_coord(col, row)
     }
 
     /// The pointer on screen as a visual selection sees it: grid line, visual column, and
     /// whether it is in the right half of that cell.
     fn visual_pos(&self, id: PaneId, rect: Rect, x: f32, y: f32) -> (i32, usize, bool) {
-        let (col, row) = self.report_cell(id, rect, x, y);
-        let (cw, _) = self.pane_cell(id);
-        let right = crate::seltext::side_for(((x - self.text_rect(id, rect).x) - col as f32 * cw) / cw, self.neighbor_fraction()) == Side::Right;
-        let offset = self.panes[&id].screen().term().grid().display_offset() as i32;
+        let (cw, ch) = self.pane_cell(id);
+        let inner = self.text_rect(id, rect);
+        let screen = self.panes[&id].screen();
+        let term = screen.term();
+        let (col, row) = mouse::cell_at((x - inner.x) as f64, (y - inner.y) as f64, cw as f64, ch as f64, term.columns() as u32, term.screen_lines() as u32);
+        let right = crate::seltext::side_for(((x - inner.x) - col as f32 * cw) / cw, self.neighbor_fraction()) == Side::Right;
+        let offset = term.grid().display_offset() as i32;
         (row as i32 - offset, col as usize, right)
     }
 

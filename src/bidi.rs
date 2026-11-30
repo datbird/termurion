@@ -40,6 +40,26 @@ pub struct Order {
     pub paragraph_rtl: bool,
 }
 
+/// Base writing direction for bidi reordering of a line (SCP, `CSI Ps SP k`):
+/// `Default` uses `Rules::detect_direction`, `Ltr` forces left-to-right, `Rtl` forces right-to-left.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LineDir {
+    #[default]
+    Default = 0,
+    Ltr = 1,
+    Rtl = 2,
+}
+
+impl LineDir {
+    pub fn from_raw(raw: u8) -> Self {
+        match raw {
+            1 => Self::Ltr,
+            2 => Self::Rtl,
+            _ => Self::Default,
+        }
+    }
+}
+
 /// The settings that decide whether and how a row is reordered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rules {
@@ -52,12 +72,14 @@ pub struct Rules {
     pub right_justify: bool,
     /// `DisableBidiInAlternateScreen`.
     pub off_in_alternate: bool,
+    /// `HonorBidiSupportModeEscapeSequence`: let apps control reordering via BDSM and SCP.
+    pub honor_bdsm: bool,
 }
 
 impl Default for Rules {
     /// iTerm2's defaults.
     fn default() -> Self {
-        Rules { enabled: true, detect_direction: false, right_justify: true, off_in_alternate: false }
+        Rules { enabled: true, detect_direction: false, right_justify: true, off_in_alternate: false, honor_bdsm: true }
     }
 }
 
@@ -68,6 +90,7 @@ impl Rules {
             detect_direction: g.bool("DetectParagraphDirection"),
             right_justify: g.bool("RightJustifyRTLLines"),
             off_in_alternate: g.bool("DisableBidiInAlternateScreen"),
+            honor_bdsm: g.bool("HonorBidiSupportModeEscapeSequence"),
         }
     }
 }
@@ -122,6 +145,11 @@ pub fn mirror(c: char) -> char {
 /// The display order of a row, or None when it needs none: disabled, the alternate screen with
 /// `off_in_alternate`, no right-to-left letter, or anything the algorithm cannot place.
 pub fn order(cells: &[CellText], rules: Rules, alternate: bool) -> Option<Order> {
+    order_with_dir(cells, rules, alternate, LineDir::Default)
+}
+
+/// Like `order`, honoring an explicit per-line SCP base direction (`dir`).
+pub fn order_with_dir(cells: &[CellText], rules: Rules, alternate: bool, dir: LineDir) -> Option<Order> {
     if !rules.enabled || (alternate && rules.off_in_alternate) || cells.is_empty() || cells.len() > MAX_CELLS {
         return None;
     }
@@ -150,7 +178,11 @@ pub fn order(cells: &[CellText], rules: Rules, alternate: bool) -> Option<Order>
     if !has_rtl(&text) {
         return None;
     }
-    let paragraph_rtl = rules.detect_direction && paragraph_is_rtl(&text);
+    let paragraph_rtl = match dir {
+        LineDir::Ltr => false,
+        LineDir::Rtl => true,
+        LineDir::Default => rules.detect_direction && paragraph_is_rtl(&text),
+    };
     let info = BidiInfo::new(&text, Some(if paragraph_rtl { Level::rtl() } else { Level::ltr() }));
     if info.paragraphs.len() != 1 {
         return None;
@@ -268,7 +300,7 @@ mod tests {
     }
 
     fn on() -> Rules {
-        Rules { enabled: true, detect_direction: false, right_justify: true, off_in_alternate: false }
+        Rules { enabled: true, detect_direction: false, right_justify: true, off_in_alternate: false, honor_bdsm: true }
     }
 
     fn detect() -> Rules {
@@ -489,5 +521,17 @@ mod tests {
         assert_eq!(visual_spans(&o, 1..3), vec![1..3]);
         // Past the order's end the columns map to themselves.
         assert_eq!(visual_spans(&o, 3..6), vec![3..6]);
+    }
+
+    #[test]
+    fn order_with_dir_respects_scp_direction() {
+        // Mixed English + Hebrew: Default follows detect_direction, Ltr/Rtl override it.
+        let he_first = cells("\u{5d0}\u{5d1} ab");
+        let en_first = cells("ab \u{5d0}\u{5d1}");
+        assert!(!order_with_dir(&he_first, on(), false, LineDir::Default).unwrap().paragraph_rtl);
+        assert!(order_with_dir(&he_first, on(), false, LineDir::Rtl).unwrap().paragraph_rtl);
+        assert!(order_with_dir(&en_first, on(), false, LineDir::Rtl).unwrap().paragraph_rtl);
+        assert!(!order_with_dir(&he_first, detect(), false, LineDir::Ltr).unwrap().paragraph_rtl);
+        assert!(order_with_dir(&he_first, detect(), false, LineDir::Default).unwrap().paragraph_rtl);
     }
 }

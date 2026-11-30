@@ -150,7 +150,7 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 row.grow(columns);
             }
             while row.len() > columns {
-                let (time, block, porthole, alt) = (row.time, row.block, row.porthole, row.alt);
+                let (time, block, porthole, alt, rtl, bidi_dir) = (row.time, row.block, row.porthole, row.alt, row.rtl, row.bidi_dir);
                 let Some(mut rest) = row.shrink(columns) else { break };
                 if let Some(cell) = row.last_mut() {
                     cell.flags_mut().insert(Flags::WRAPLINE);
@@ -165,6 +165,8 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                 row.block = block;
                 row.porthole = porthole;
                 row.alt = alt;
+                row.rtl = rtl;
+                row.bidi_dir = bidi_dir;
             }
             fitted.push(row);
         }
@@ -497,12 +499,16 @@ impl<T: GridCell + Default + PartialEq> Grid<T> {
                     let block = new_raw.last().map_or(0, |r: &Row<T>| r.block);
                     let porthole = new_raw.last().map_or(0, |r: &Row<T>| r.porthole);
                     let alt = new_raw.last().is_some_and(|r: &Row<T>| r.alt);
+                    let rtl = new_raw.last().is_some_and(|r: &Row<T>| r.rtl);
+                    let bidi_dir = new_raw.last().map_or(0, |r: &Row<T>| r.bidi_dir);
                     // A wrap moved to the last column counts as written, so a reset clears it.
                     row = Row::from_vec(wrapped, if wraps_on { columns } else { occ });
                     row.time = time;
                     row.block = block;
                     row.porthole = porthole;
                     row.alt = alt;
+                    row.rtl = rtl;
+                    row.bidi_dir = bidi_dir;
 
                     if i < self.display_offset {
                         // Since we added a new line, rotate up the viewport.

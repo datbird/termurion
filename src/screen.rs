@@ -211,7 +211,7 @@ impl Default for Limits {
 
 /// A cached row order with the row it was made for, compared on every hit.
 struct BidiEntry {
-    sig: (usize, bool, bool),
+    sig: (usize, bool, bool, crate::bidi::LineDir),
     texts: Vec<crate::bidi::CellText>,
     order: Option<std::sync::Arc<crate::bidi::Order>>,
 }
@@ -232,6 +232,8 @@ pub struct Screen {
     pub blink_allowed: bool,
     /// Right-to-left display rules (the globals `Bidi` and its Advanced siblings); the app sets them.
     pub bidi_rules: crate::bidi::Rules,
+    /// BDSM explicit mode (`CSI 8 l` sets true, `CSI 8 h` sets false).
+    pub bidi_explicit: bool,
     /// What a copy does with whitespace (the globals `TrimWhitespaceOnCopy`, `CopyLastNewline`); the app sets it.
     pub copy_options: crate::seltext::Options,
     /// Display orders by row content (`row_order`); `pane_with` holds `&Screen` and fills it.
@@ -723,11 +725,13 @@ impl Screen {
         term.set_cursor_blink_change(look.blink_change);
         term.set_alt_scrollback(look.alt_scrollback);
         term.width_rule = Some(width_rule(&look, &crate::emu::Rules::default(), 0));
+        term.is_rtl = Some(crate::bidi::is_rtl_letter);
         Self {
             term,
             sel: Default::default(),
             blink_allowed: look.blink_allowed,
             bidi_rules: crate::bidi::Rules::default(),
+            bidi_explicit: false,
             copy_options: crate::seltext::Options { trim: true, last_newline: false },
             bidi_cache: Default::default(),
             parser: Processor::new(),
@@ -869,6 +873,10 @@ impl Screen {
             return None;
         }
         let row = &grid[Line(line)];
+        if !row.rtl() {
+            return None;
+        }
+        let dir = crate::bidi::LineDir::from_raw(row.bidi_dir());
         let cols = grid.columns();
         let spacer = Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER;
         // Quick scan: an ASCII row, the common case, costs one pass and no allocation.
@@ -900,7 +908,7 @@ impl Screen {
                 crate::bidi::CellText { text, wide: c.flags.contains(Flags::WIDE_CHAR), spacer: is_spacer }
             })
             .collect();
-        let sig = (cols, rules.detect_direction, rules.right_justify);
+        let sig = (cols, rules.detect_direction, rules.right_justify, dir);
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (sig, &texts).hash(&mut h);
         let key = h.finish();
@@ -912,13 +920,38 @@ impl Screen {
             && hit.sig == sig && hit.texts == texts {
                 return hit.order.clone();
             }
-        let made = crate::bidi::order(&texts, rules, alternate).map(|o| std::sync::Arc::new(if rules.right_justify && used < cols { crate::bidi::pad(&o, cols) } else { o }));
+        let made = crate::bidi::order_with_dir(&texts, rules, alternate, dir).map(|o| std::sync::Arc::new(if rules.right_justify && used < cols { crate::bidi::pad(&o, cols) } else { o }));
         let mut cache = self.bidi_cache.borrow_mut();
         if cache.len() >= 4 * grid.screen_lines().max(1) {
             cache.clear();
         }
         cache.insert(key, BidiEntry { sig, texts, order: made.clone() });
         made
+    }
+
+    /// Updates `bidi_rules` and mirrors the escape-sequence switches into `Term`.
+    pub fn set_bidi_rules(&mut self, rules: crate::bidi::Rules) {
+        self.bidi_rules = rules;
+        self.term.honor_bdsm = rules.honor_bdsm;
+        self.term.bidi_enabled = rules.enabled;
+    }
+
+    /// The current SCP base direction hint (`CSI Ps SP k`).
+    pub fn bidi_dir(&self) -> crate::bidi::LineDir {
+        crate::bidi::LineDir::from_raw(self.term.bidi_dir)
+    }
+
+    /// Restores the saved BDSM explicit flag and SCP base direction hint.
+    pub fn set_bidi_state(&mut self, explicit: bool, dir: crate::bidi::LineDir) {
+        self.term.bidi_explicit = explicit;
+        self.term.bidi_dir = dir as u8;
+        self.bidi_explicit = explicit;
+    }
+
+    /// The `(col, row)` to send in a mouse report for live-screen visual cell `(col, row)`.
+    pub fn mouse_report_coord(&self, col: u32, row: u32) -> (u32, u32) {
+        let order = self.row_order(row as i32).filter(|o| o.lut.len() <= self.term.columns());
+        crate::mouse::report_coord(order.as_deref(), col, row)
     }
 
     /// The display order of viewport row `row` (as drawn: the view's scroll offset applied),
@@ -1895,7 +1928,10 @@ impl Screen {
 
     /// Ends a synchronized update now (its time ran out). Returns the replies it produced.
     pub fn flush_sync(&mut self) -> Vec<u8> {
+        self.term.honor_bdsm = self.bidi_rules.honor_bdsm;
+        self.term.bidi_enabled = self.bidi_rules.enabled;
         self.parser.stop_sync(&mut self.term);
+        self.bidi_explicit = self.term.bidi_explicit;
         let mut reply = self.drain_events();
         reply.extend(self.color_scheme_change());
         reply
@@ -2560,7 +2596,10 @@ impl Screen {
         self.term.stamp = self.clock.unwrap_or_else(|| {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as u32)
         });
+        self.term.honor_bdsm = self.bidi_rules.honor_bdsm;
+        self.term.bidi_enabled = self.bidi_rules.enabled;
         self.parser.advance(&mut self.term, bytes);
+        self.bidi_explicit = self.term.bidi_explicit;
         // RIS stops the progress bar (`terminalDidReset`).
         self.clears += self.term.erases.saturating_sub(self.erases_seen);
         self.erases_seen = self.term.erases;
@@ -2920,6 +2959,9 @@ impl Screen {
         self.restart_scanner();
         // Key reporting goes back to the profile's: no program flags, no menu choices.
         self.term.clear_keyboard_modes();
+        self.term.bidi_explicit = false;
+        self.term.bidi_dir = 0;
+        self.bidi_explicit = false;
         self.keys = KeyState { literal: self.keys.literal, ..KeyState::new(self.keys.profile_csi_u) };
     }
 
@@ -3358,6 +3400,171 @@ mod tests {
         s.bidi_rules.right_justify = false;
         let o = s.row_order(0).unwrap();
         assert_eq!(o.lut.len(), 2);
+    }
+
+    #[test]
+    fn csi_8_l_writes_text_unreordered() {
+        use alacritty_terminal::index::Line;
+        let mut s = Screen::new(20, 4);
+        s.feed(b"\x1b[8l");
+        assert!(s.bidi_explicit);
+        s.feed("\u{5e9}\u{5dc}\u{5d5}\u{5dd}".as_bytes());
+        assert!(!s.term().grid()[Line(0)].rtl(), "explicit mode clears the line's RTL flag");
+        assert!(s.row_order(0).is_none(), "explicit-mode row is unreordered");
+        assert_eq!(s.logical_col(0, 0), (0, false), "per-cell RTL status is clear");
+        // Returning to implicit mode leaves the earlier explicit line unreordered, while a new
+        // line written in implicit mode is reordered.
+        s.feed(b"\x1b[8h\r\n");
+        assert!(!s.bidi_explicit);
+        s.feed("\u{5e9}\u{5dc}\u{5d5}\u{5dd}".as_bytes());
+        assert!(s.term().grid()[Line(1)].rtl());
+        assert!(s.row_order(1).is_some());
+        assert!(s.logical_col(1, 0).1);
+        assert!(s.row_order(0).is_none());
+        // Writing ASCII in explicit mode onto an earlier implicit-mode RTL line clears its sticky flag.
+        s.feed(b"\x1b[8l\x1b[2;1Hx");
+        assert!(!s.term().grid()[Line(1)].rtl());
+        assert!(s.row_order(1).is_none());
+    }
+
+    #[test]
+    fn scp_sets_the_base_direction() {
+        use alacritty_terminal::index::Line;
+        use crate::bidi::LineDir;
+        let mut s = Screen::new(20, 4);
+        s.feed(b"\x1b[2 k");
+        s.feed("ab \u{5d0}\u{5d1}".as_bytes());
+        assert_eq!(LineDir::from_raw(s.term().grid()[Line(0)].bidi_dir()), LineDir::Rtl);
+        assert!(s.row_order(0).unwrap().paragraph_rtl);
+        s.feed(b"\x1b[0 k\r\n");
+        s.feed("ab \u{5d0}\u{5d1}".as_bytes());
+        assert_eq!(LineDir::from_raw(s.term().grid()[Line(1)].bidi_dir()), LineDir::Default);
+        assert!(!s.row_order(1).unwrap().paragraph_rtl);
+        // CSI 1 SP k forces Ltr even when DetectParagraphDirection is on.
+        s.bidi_rules.detect_direction = true;
+        s.feed(b"\x1b[1 k\r\n");
+        s.feed("\u{5d0}\u{5d1} ab".as_bytes());
+        assert_eq!(LineDir::from_raw(s.term().grid()[Line(2)].bidi_dir()), LineDir::Ltr);
+        assert!(!s.row_order(2).unwrap().paragraph_rtl);
+    }
+
+    #[test]
+    fn decrqm_8_reports_the_mode() {
+        let mut s = Screen::new(20, 4);
+        assert_eq!(s.feed(b"\x1b[8$p"), b"\x1b[8;1$y");
+        s.feed(b"\x1b[8l");
+        assert_eq!(s.feed(b"\x1b[8$p"), b"\x1b[8;2$y");
+        s.feed(b"\x1b[8h");
+        assert_eq!(s.feed(b"\x1b[8$p"), b"\x1b[8;1$y");
+        s.bidi_rules.enabled = false;
+        assert_eq!(s.feed(b"\x1b[8$p"), b"\x1b[8;4$y");
+    }
+
+    #[test]
+    fn the_setting_off_ignores_both() {
+        use alacritty_terminal::index::Line;
+        use crate::bidi::LineDir;
+        let mut s = Screen::new(20, 4);
+        s.bidi_rules.honor_bdsm = false;
+        s.feed(b"\x1b[8l\x1b[2 k");
+        assert!(!s.bidi_explicit);
+        s.feed("\u{5d0}\u{5d1} ab".as_bytes());
+        assert!(s.term().grid()[Line(0)].rtl());
+        assert_eq!(LineDir::from_raw(s.term().grid()[Line(0)].bidi_dir()), LineDir::Default);
+        assert!(s.row_order(0).is_some());
+        assert_eq!(s.feed(b"\x1b[8$p"), b"\x1b[8;4$y");
+    }
+
+    #[test]
+    fn reset_restores_implicit_and_default() {
+        use crate::bidi::LineDir;
+        let mut s = Screen::new(20, 4);
+        s.feed(b"\x1b[8l\x1b[2 k");
+        assert!(s.bidi_explicit);
+        assert_eq!(s.bidi_dir(), LineDir::Rtl);
+        s.feed(b"\x1bc");
+        assert!(!s.bidi_explicit);
+        assert_eq!(s.bidi_dir(), LineDir::Default);
+        assert_eq!(s.feed(b"\x1b[8$p"), b"\x1b[8;1$y");
+
+        s.feed(b"\x1b[8l\x1b[1 k");
+        s.soft_reset();
+        assert!(!s.bidi_explicit);
+        assert_eq!(s.bidi_dir(), LineDir::Default);
+        assert_eq!(s.feed(b"\x1b[8$p"), b"\x1b[8;1$y");
+    }
+
+    #[test]
+    fn turning_reordering_off_drops_alternate_screen_tables() {
+        let mut s = Screen::new(20, 4);
+        s.feed("\u{5e9}\u{5dc}\u{5d5}\u{5dd}".as_bytes());
+        s.feed(b"\x1b[?1049h");
+        s.feed("\u{5e9}\u{5dc}\u{5d5}\u{5dd} \u{5e2}\u{5d5}\u{5dc}\u{5dd}".as_bytes());
+        assert!(s.row_order(0).is_some(), "precondition: alternate screen is reordered");
+        s.bidi_rules.off_in_alternate = true;
+        assert!(s.row_order(0).is_none(), "turning off reordering drops alternate-screen table");
+        assert_eq!(s.logical_col(0, 0), (0, false));
+        s.feed(b"\x1b[?1049l");
+        assert!(s.row_order(0).is_some(), "primary screen stays reordered");
+    }
+
+    #[test]
+    fn synchronized_update_keeps_bidi_order() {
+        let mut s = Screen::new(20, 4);
+        let persian = "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}";
+        s.feed(format!("{persian}\r\n").as_bytes());
+        let live = s.row_order(0).expect("RTL row is reordered");
+        // Opening ?2026 keeps the live row's bidi order while updates are buffered.
+        s.feed(format!("\x1b[?2026h\x1b[1;1H\x1b[2Khello world").as_bytes());
+        assert_eq!(s.row_order(0), Some(live.clone()));
+        s.feed(b"\x1b[?2026l");
+        assert!(s.row_order(0).is_none(), "after ?2026l the rewritten LTR row has no bidi order");
+
+        // Rewriting to different RTL + SCP inside ?2026 updates cleanly at ?2026l.
+        s.feed(format!("\x1b[1;1H\x1b[2K{persian}\x1b[?2026h\x1b[1;1H\x1b[2K\x1b[2 k\u{5d0}\u{5d1} ab").as_bytes());
+        assert_eq!(s.row_order(0), Some(live));
+        s.feed(b"\x1b[?2026l");
+        let after = s.row_order(0).expect("rewritten RTL row has order");
+        assert!(after.paragraph_rtl);
+    }
+
+    #[test]
+    fn grid_copy_preserves_bidi_line_metadata() {
+        use alacritty_terminal::index::Line;
+        use crate::bidi::LineDir;
+        let mut s = Screen::new(20, 4);
+        s.feed(b"\x1b[2 k");
+        s.feed("ab \u{5d0}\u{5d1}\r\n".as_bytes());
+        s.feed(b"\x1b[8l");
+        s.feed("\u{5d0}\u{5d1}".as_bytes());
+        let snap = crate::screenshot::snapshot(&s);
+        assert!(snap.term().grid()[Line(0)].rtl());
+        assert_eq!(LineDir::from_raw(snap.term().grid()[Line(0)].bidi_dir()), LineDir::Rtl);
+        assert!(snap.row_order(0).unwrap().paragraph_rtl);
+        assert!(!snap.term().grid()[Line(1)].rtl());
+        assert!(snap.row_order(1).is_none());
+    }
+
+    #[test]
+    fn mouse_report_maps_visual_to_logical_on_bidi_lines() {
+        let persian = "\u{633}\u{644}\u{627}\u{645} \u{62f}\u{646}\u{6cc}\u{627}";
+        let mut s = Screen::new(20, 3);
+        s.bidi_rules.detect_direction = true;
+        s.feed(persian.as_bytes());
+        assert!(s.row_order(0).is_some());
+        assert_eq!(s.mouse_report_coord(19, 0), (0, 0), "right edge is first letter");
+        assert_eq!(s.mouse_report_coord(11, 0), (8, 0), "left end of text is last letter");
+        assert!(s.mouse_report_coord(0, 0).0 >= 9, "empty left side is past the text");
+
+        // LTR row is unchanged; live screen row ignores scrollback history.
+        let mut s2 = Screen::new(20, 3);
+        s2.bidi_rules.detect_direction = true;
+        s2.feed(format!("one\r\ntwo\r\nthree\r\n{persian}").as_bytes());
+        assert_eq!(s2.term().grid().history_size(), 1);
+        assert_eq!(s2.mouse_report_coord(19, 2), (0, 2));
+        assert_eq!(s2.mouse_report_coord(19, 1), (19, 1));
+        s2.bidi_rules.enabled = false;
+        assert_eq!(s2.mouse_report_coord(19, 2), (19, 2));
     }
 
     #[test]
@@ -3875,7 +4082,7 @@ mod tests {
     fn right_justify_follows_iterm2() {
         let row = |detect: bool, justify: bool| {
             let mut s = Screen::new(6, 2);
-            s.bidi_rules = crate::bidi::Rules { enabled: true, detect_direction: detect, right_justify: justify, off_in_alternate: false };
+            s.bidi_rules = crate::bidi::Rules { enabled: true, detect_direction: detect, right_justify: justify, off_in_alternate: false, honor_bdsm: true };
             s.feed("\u{5d0}\u{5d1}".as_bytes());
             s.row_order(0).unwrap().lut.clone()
         };

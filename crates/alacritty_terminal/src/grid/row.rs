@@ -55,6 +55,14 @@ pub struct Row<T> {
 
     /// Termurion patch: the row came from the alternate screen's history.
     pub(crate) alt: bool,
+
+    /// Termurion patch: right-to-left text was written to this row in implicit BDSM mode.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) rtl: bool,
+
+    /// Termurion patch: SCP base direction on this row (0 Default, 1 LTR, 2 RTL).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub(crate) bidi_dir: u8,
 }
 
 impl<T: PartialEq> PartialEq for Row<T> {
@@ -122,7 +130,7 @@ impl<T: Default> Row<T> {
             inner.set_len(columns);
         }
 
-        Row { inner, occ: 0, mark: 0, manual: 0, time: 0, fold: 0, note: 0, block: 0, button: 0, porthole: 0, alt: false }
+        Row { inner, occ: 0, mark: 0, manual: 0, time: 0, fold: 0, note: 0, block: 0, button: 0, porthole: 0, alt: false, rtl: false, bidi_dir: 0 }
     }
 
     /// Increase the number of columns in the row.
@@ -187,6 +195,8 @@ impl<T: Default> Row<T> {
         self.button = 0;
         self.porthole = 0;
         self.alt = false;
+        self.rtl = false;
+        self.bidi_dir = 0;
     }
 }
 
@@ -215,6 +225,8 @@ impl<T: Default> Row<T> {
         self.button = 0;
         self.porthole = 0;
         self.alt = false;
+        self.rtl = false;
+        self.bidi_dir = 0;
     }
 }
 
@@ -222,7 +234,7 @@ impl<T: Default> Row<T> {
 impl<T> Row<T> {
     #[inline]
     pub fn from_vec(vec: Vec<T>, occ: usize) -> Row<T> {
-        Row { inner: vec, occ, mark: 0, manual: 0, time: 0, fold: 0, note: 0, block: 0, button: 0, porthole: 0, alt: false }
+        Row { inner: vec, occ, mark: 0, manual: 0, time: 0, fold: 0, note: 0, block: 0, button: 0, porthole: 0, alt: false, rtl: false, bidi_dir: 0 }
     }
 
     /// Termurion patch: the mark id on this row, 0 for none.
@@ -305,6 +317,28 @@ impl<T> Row<T> {
         self.alt = alt;
     }
 
+    /// Termurion patch: whether right-to-left text was written to this row in implicit BDSM mode.
+    #[inline]
+    pub fn rtl(&self) -> bool {
+        self.rtl
+    }
+
+    #[inline]
+    pub fn set_rtl(&mut self, rtl: bool) {
+        self.rtl = rtl;
+    }
+
+    /// Termurion patch: SCP base direction on this row (0 Default, 1 LTR, 2 RTL).
+    #[inline]
+    pub fn bidi_dir(&self) -> u8 {
+        self.bidi_dir
+    }
+
+    #[inline]
+    pub fn set_bidi_dir(&mut self, dir: u8) {
+        self.bidi_dir = dir;
+    }
+
     /// Termurion patch: the fold this row stands for.
     #[inline]
     pub fn fold(&self) -> u32 {
@@ -337,6 +371,10 @@ impl<T> Row<T> {
             }
         }
         self.time = self.time.max(other.time);
+        self.rtl |= other.rtl;
+        if self.bidi_dir == 0 {
+            self.bidi_dir = other.bidi_dir;
+        }
     }
 
     #[inline]

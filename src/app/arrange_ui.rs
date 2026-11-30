@@ -172,6 +172,11 @@ impl App {
             }
             Contents::KeysOnly => None,
         };
+        if contents.restoring()
+            && let Some(t) = v.as_table_mut()
+        {
+            crate::restore_state::save_bidi_state(t, s.bidi_explicit, s.bidi_dir());
+        }
         drop(s);
         if let (Some((key, text)), Some(t)) = (saved, v.as_table_mut()) {
             t.insert(key.into(), Value::String(text));
@@ -786,6 +791,10 @@ impl App {
                         } else if let Some(text) = arrangement::contents(&session) {
                             // The saved text comes back as the session's history, as plain text.
                             p.screen().feed_inert(&format!("{text}\n"));
+                        }
+                        if !archive {
+                            let (explicit, dir) = crate::restore_state::load_bidi_state(&session);
+                            p.screen().set_bidi_state(explicit, dir);
                         }
                     }
                     if let Some(g) = &gateway_back {

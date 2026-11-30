@@ -766,21 +766,22 @@ mod tests {
         assert!(!b.contains("fn report_gate_with"), "{b}");
     }
 
-    /// iTerm2 reports the VISUAL column to a program (`PTYMouseHandler.m:1404`, plain pixel
-    /// division, no bidi conversion), so every report path takes `report_cell`, never `cell_at`.
+    /// Every mouse-report path takes `report_cell` (mapping visual column to logical cell on a
+    /// bidi-reordered line), never `cell_at`, while `visual_pos` keeps the visual column.
     #[test]
-    fn mouse_reports_carry_the_visual_column() {
+    fn mouse_reports_map_visual_column_to_logical() {
         for name in ["send_motion", "mouse_release", "wheel"] {
             let b = body(MOD, name);
             assert!(b.contains("self.report_cell("), "{name}: {b}");
             assert!(!b.contains("self.cell_at("), "{name} reports through cell_at");
         }
         let press = body(MOD, "mouse_press");
-        assert!(press.contains("self.report_cell("), "the press report takes the visual column");
+        assert!(press.contains("self.report_cell("), "the press report takes report_cell");
         assert!(press.contains("self.mods, rcol, rrow"), "the press event carries it");
         let b = body(MOD, "report_cell");
-        assert!(b.contains("mouse::cell_at(") && !b.contains("logical_col"), "{b}");
-        assert!(!MOD.contains("PTYTextView.m:7353"), "the accessibility helper is not the mouse-report path");
+        assert!(b.contains("mouse::cell_at(") && b.contains("mouse_report_coord("), "{b}");
+        let v = body(MOD, "visual_pos");
+        assert!(v.contains("mouse::cell_at(") && !v.contains("mouse_report_coord("), "{v}");
     }
 
     /// 13m Task 7 and 9 App side (B5): every pane-scoped site that draws or hit-tests the grid

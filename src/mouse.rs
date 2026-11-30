@@ -348,6 +348,13 @@ pub fn cell_at(x: f64, y: f64, cell_w: f64, cell_h: f64, cols: u32, rows: u32) -
     (col, row)
 }
 
+/// Maps a live-screen visual cell `(col, row)` to the logical cell to send in a mouse report
+/// (`PTYTextView.m:mouseReportCoordForVisualCoord`). On a bidi-reordered line, the program
+/// knows only the logical cells it wrote, so it receives the logical cell drawn under the mouse.
+pub fn report_coord(order: Option<&crate::bidi::Order>, col: u32, row: u32) -> (u32, u32) {
+    (crate::bidi::logical_for_visual(order, col as usize) as u32, row)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -708,5 +715,20 @@ mod tests {
         assert_eq!((z.x, z.w), (97.0, 10.0));
         assert!(z.contains(98.0, 50.0) && z.contains(106.0, 50.0));
         assert!(!z.contains(96.0, 50.0));
+    }
+
+    #[test]
+    fn report_coord_maps_visual_column_through_bidi_order() {
+        let base = crate::bidi::Order {
+            lut: vec![3, 2, 1, 0],
+            inverse: vec![3, 2, 1, 0],
+            rtl: vec![true; 4],
+            mirrored: vec![false; 4],
+            paragraph_rtl: true,
+        };
+        let order = crate::bidi::pad(&base, 10);
+        assert_eq!(report_coord(Some(&order), 9, 2), (0, 2));
+        assert_eq!(report_coord(Some(&order), 6, 2), (3, 2));
+        assert_eq!(report_coord(None, 9, 2), (9, 2));
     }
 }

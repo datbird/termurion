@@ -3114,22 +3114,24 @@ mod tests {
         let detect = "Auto-detect paragraph writing direction based on the first strong directional character?\nRequires right-to-left text support to be enabled.";
         let justify = "Right-justify lines in paragraphs with base writing direction of right-to-left?\nRequires BOTH \u{201c}right-to-left text support\u{201d} and \u{201c}auto-detect paragraph writing detection\u{201d} to be enabled.";
         let alt = "Do not reorder right-to-left text in the alternate screen?\nFull-screen apps (editors and some CLIs) position their own text and may already order it for display, so reordering it again fights their layout. Turn this on to leave alternate-screen text unreordered. Requires right-to-left text support.";
-        for (key, default, help) in [("DetectParagraphDirection", false, detect), ("RightJustifyRTLLines", true, justify), ("DisableBidiInAlternateScreen", false, alt)] {
+        let honor = "Let apps control right-to-left reordering with the BDSM and SCP escape sequences?\nSome full-screen apps lay out their own text and are scrambled by reordering. When this is on, text written after CSI 8 l (explicit mode) is left as is, and CSI 8 h (implicit mode, the default) turns reordering back on. CSI 1 SP k and CSI 2 SP k set the base direction of reordered lines to left-to-right or right-to-left, and CSI 0 SP k restores the default. Requires right-to-left text support.";
+        for (key, default, help) in [("DetectParagraphDirection", false, detect), ("RightJustifyRTLLines", true, justify), ("DisableBidiInAlternateScreen", false, alt), ("HonorBidiSupportModeEscapeSequence", true, honor)] {
             let row = schema::find_global(key).unwrap_or_else(|| panic!("{key}"));
             assert_eq!((row.tab.as_str(), row.section.as_str()), ("Advanced", "Experimental Features"), "{key}");
             assert_eq!((row.kind, row.default.clone()), (Kind::Bool, Some(Value::Boolean(default))), "{key}");
             assert_eq!(row.help.as_str(), help, "{key}");
             assert_eq!(row.label.as_str(), help.lines().next().unwrap(), "{key}");
         }
-        // The rules read the four rows, the General one included.
+        // The rules read the five rows, the General one included.
         let _td = TempDir::new("bidi-rows");
         let mut g = Globals::empty(&_td.file("x.toml"));
-        assert_eq!(Rules::from_globals(&g), Rules { enabled: true, detect_direction: false, right_justify: true, off_in_alternate: false });
+        assert_eq!(Rules::from_globals(&g), Rules { enabled: true, detect_direction: false, right_justify: true, off_in_alternate: false, honor_bdsm: true });
         g.set("Bidi", Value::Boolean(false));
         g.set("DetectParagraphDirection", Value::Boolean(true));
         g.set("RightJustifyRTLLines", Value::Boolean(false));
         g.set("DisableBidiInAlternateScreen", Value::Boolean(true));
-        assert_eq!(Rules::from_globals(&g), Rules { enabled: false, detect_direction: true, right_justify: false, off_in_alternate: true });
+        g.set("HonorBidiSupportModeEscapeSequence", Value::Boolean(false));
+        assert_eq!(Rules::from_globals(&g), Rules { enabled: false, detect_direction: true, right_justify: false, off_in_alternate: true, honor_bdsm: false });
     }
 
     #[test]

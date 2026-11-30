@@ -167,6 +167,8 @@ fn fit_row(src: &Row<Cell>, cols: usize) -> Row<Cell> {
     for x in 0..cols.min(src.len()) {
         r[Column(x)] = src[Column(x)].clone();
     }
+    r.set_rtl(src.rtl());
+    r.set_bidi_dir(src.bidi_dir());
     r
 }
 

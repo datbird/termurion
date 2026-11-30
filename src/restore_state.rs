@@ -183,6 +183,25 @@ pub fn banner_text(date: &str) -> String {
     format!("Session Contents Restored on {date}")
 }
 
+/// BDSM and SCP terminal state keys (`kTerminalStateBidiSupportModeKey` / `kTerminalStateBidiDirectionHintKey`).
+pub const BIDI_SUPPORT_MODE_KEY: &str = "Bidi Support Mode";
+pub const BIDI_DIRECTION_HINT_KEY: &str = "Bidi Direction Hint";
+
+/// Saves both BDSM (`!bidi_explicit`, matching iTerm2's `bidiSupportMode`) and SCP (`LineDir`).
+pub fn save_bidi_state(session: &mut toml::Table, bidi_explicit: bool, dir: crate::bidi::LineDir) {
+    session.insert(BIDI_SUPPORT_MODE_KEY.into(), Value::Boolean(!bidi_explicit));
+    session.insert(BIDI_DIRECTION_HINT_KEY.into(), Value::Integer(dir as i64));
+}
+
+/// Loads `(bidi_explicit, dir)` from a saved session table; older states lack the keys and
+/// default to implicit mode (`bidi_explicit = false`) and `LineDir::Default`.
+pub fn load_bidi_state(session: &Value) -> (bool, crate::bidi::LineDir) {
+    let support = session.get(BIDI_SUPPORT_MODE_KEY).and_then(Value::as_bool).unwrap_or(true);
+    let dir_raw = session.get(BIDI_DIRECTION_HINT_KEY).and_then(Value::as_integer).unwrap_or(0);
+    let dir = u8::try_from(dir_raw).map(crate::bidi::LineDir::from_raw).unwrap_or(crate::bidi::LineDir::Default);
+    (!support, dir)
+}
+
 /// The banner's (background, text) grays from the profile's background: iTerm2's system
 /// message colors, lighter on a dark background and darker on a light one.
 pub fn banner_grays(bg: Rgb) -> (u8, u8) {
@@ -329,5 +348,24 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"two");
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
         assert_eq!(left.len(), 1, "no temporary file stays: {left:?}");
+    }
+
+    #[test]
+    fn bidi_state_round_trips_and_defaults_when_missing() {
+        use crate::bidi::LineDir;
+        let mut t = toml::Table::new();
+        save_bidi_state(&mut t, true, LineDir::Rtl);
+        let v = Value::Table(t);
+        let state = State { host: None, windows: vec![Value::Table([("Session".into(), v)].into_iter().collect())] };
+        let back = decode(&encode(&state).unwrap()).unwrap();
+        assert_eq!(load_bidi_state(&back.windows[0]["Session"]), (true, LineDir::Rtl));
+
+        let mut t2 = toml::Table::new();
+        save_bidi_state(&mut t2, false, LineDir::Ltr);
+        assert_eq!(load_bidi_state(&Value::Table(t2)), (false, LineDir::Ltr));
+
+        // Missing keys (older state files) default to implicit mode and LineDir::Default.
+        let legacy = Value::Table(toml::Table::new());
+        assert_eq!(load_bidi_state(&legacy), (false, LineDir::Default));
     }
 }

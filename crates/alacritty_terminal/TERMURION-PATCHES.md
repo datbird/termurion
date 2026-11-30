@@ -263,4 +263,11 @@ test data) is left out. Changes:
     the last column right after printing there (while ICH and DCH still return early outside
     left/right margins), and `erase_chars` clamps `count` before adding to `start`.
 
+46. `grid/row.rs`, `grid/resize.rs`, `term/mod.rs`: BDSM (`CSI 8 h` / `CSI 8 l`, `DECRQM 8`) and
+    SCP (`CSI Ps SP k`). `Row` stores `rtl: bool` and `bidi_dir: u8` (cleared on `reset`, carried
+    across `splice` and `shrink_columns`, merged by `absorb_tags`). `Term` tracks `bidi_explicit`,
+    `bidi_dir`, `honor_bdsm`, `bidi_enabled`, and `is_rtl`; `write_at_cursor`, `input`,
+    `input_ascii`, `copy_rect`, and `fill_rect` update per-row RTL metadata, and `reset_state`
+    restores implicit mode and default direction.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

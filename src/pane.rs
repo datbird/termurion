@@ -2988,7 +2988,7 @@ impl Pane {
     /// The right-to-left display rules, on the pane's own screen and any view.
     pub fn set_bidi_rules(&mut self, rules: crate::bidi::Rules) {
         for screen in self.state().screens_mut() {
-            screen.bidi_rules = rules;
+            screen.set_bidi_rules(rules);
         }
     }
 

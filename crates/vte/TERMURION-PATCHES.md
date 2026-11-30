@@ -25,4 +25,6 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
    DECFRA (`$ x`), and DECERA (`$ z`), passing the 1-based parameters (`0` for omitted/default
    bottom or right).
 
+6. `ansi.rs`: `NamedMode::BidiSupport = 8` for BDSM (`CSI 8 h` / `CSI 8 l` / `CSI 8 $ p`).
+
 To update vte, copy the new version here and apply these changes again.

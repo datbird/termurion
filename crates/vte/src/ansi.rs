@@ -890,6 +890,7 @@ impl Mode {
     fn new(mode: u16) -> Self {
         match mode {
             4 => Self::Named(NamedMode::Insert),
+            8 => Self::Named(NamedMode::BidiSupport),
             20 => Self::Named(NamedMode::LineFeedNewLine),
             _ => Self::Unknown(mode),
         }
@@ -916,6 +917,8 @@ impl From<NamedMode> for Mode {
 pub enum NamedMode {
     /// IRM Insert Mode.
     Insert = 4,
+    /// BDSM Bi-Directional Support Mode.
+    BidiSupport = 8,
     LineFeedNewLine = 20,
 }
 

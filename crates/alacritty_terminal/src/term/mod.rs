@@ -453,6 +453,21 @@ pub struct Term<T> {
     /// Termurion patch: whether programs may change the cursor's blink (patch 17).
     cursor_blink_change: bool,
 
+    /// Termurion patch: BDSM explicit mode (CSI 8 l sets true, CSI 8 h sets false).
+    pub bidi_explicit: bool,
+
+    /// Termurion patch: SCP base direction hint (0 Default, 1 LTR, 2 RTL).
+    pub bidi_dir: u8,
+
+    /// Termurion patch: HonorBidiSupportModeEscapeSequence (allows CSI 8 h/l and CSI Ps SP k).
+    pub honor_bdsm: bool,
+
+    /// Termurion patch: global Bidi preference (for DECRQM 8 reporting 4 when off).
+    pub bidi_enabled: bool,
+
+    /// Termurion patch: predicate for strong RTL letters (`crate::bidi::is_rtl_letter`).
+    pub is_rtl: Option<fn(char) -> bool>,
+
     /// Currently inactive keyboard mode stack.
     inactive_keyboard_mode_stack: Vec<KeyboardModes>,
 
@@ -604,6 +619,11 @@ impl<T> Term<T> {
             ascii_bulk: 0,
             scrollback_with_region: true,
             cursor_blink_change: true,
+            bidi_explicit: false,
+            bidi_dir: 0,
+            honor_bdsm: true,
+            bidi_enabled: true,
+            is_rtl: None,
             active_charset: Default::default(),
             vi_mode_cursor: Default::default(),
             cursor_style: Default::default(),
@@ -1481,6 +1501,18 @@ impl<T> Term<T> {
         self.damage_cursor();
     }
 
+    /// Termurion patch: update per-row bidi metadata when a character or combining mark is written.
+    #[inline(always)]
+    fn apply_bidi_write(&mut self, line: Line, c: char) {
+        if self.bidi_explicit {
+            self.grid[line].rtl = false;
+            self.grid[line].bidi_dir = 0;
+        } else if self.is_rtl.is_some_and(|f| f(c)) {
+            self.grid[line].rtl = true;
+            self.grid[line].bidi_dir = self.bidi_dir;
+        }
+    }
+
     /// Write `c` to the cell at the cursor position.
     #[inline(always)]
     fn write_at_cursor(&mut self, c: char) {
@@ -1495,6 +1527,7 @@ impl<T> Term<T> {
         self.grid[line].time = self.stamp;
         // Termurion patch 36: a row written now is this screen's, whatever it held before.
         self.grid[line].alt = false;
+        self.apply_bidi_write(line, c);
         if self.block != 0 {
             self.grid[line].block = self.block;
         }
@@ -1689,6 +1722,7 @@ impl<T: EventListener> Handler for Term<T> {
                 if is_regional_indicator(cell.c) && cell.zerowidth().is_none_or(|z| z.is_empty()) {
                     let wide = cell.flags.contains(Flags::WIDE_CHAR);
                     self.grid[line][column].push_zerowidth(c);
+                    self.apply_bidi_write(line, c);
                     if !wide {
                         self.widen_previous();
                     }
@@ -1710,6 +1744,7 @@ impl<T: EventListener> Handler for Term<T> {
                     let joins = cell.zerowidth().is_some_and(|z| z.last() == Some(&'\u{200D}'));
                     if joins && ((rule.is_pictograph)(cell.c) || (rule.is_modifier)(cell.c)) {
                         self.grid[line][column].push_zerowidth(c);
+                        self.apply_bidi_write(line, c);
                         return;
                     }
                 }
@@ -1731,6 +1766,7 @@ impl<T: EventListener> Handler for Term<T> {
             }
 
             self.grid[line][column].push_zerowidth(c);
+            self.apply_bidi_write(line, c);
 
             // Termurion patch: VS16 after a narrow emoji base widens it (iTerm2's Vs16Supported and
             // Vs16SupportedInPrimaryScreen; the primary-screen rule reads the screen itself).
@@ -1862,6 +1898,10 @@ impl<T: EventListener> Handler for Term<T> {
             let row = &mut self.grid[line];
             row.time = self.stamp;
             row.alt = false;
+            if self.bidi_explicit {
+                row.rtl = false;
+                row.bidi_dir = 0;
+            }
             if self.block != 0 {
                 row.block = self.block;
             }
@@ -2774,8 +2814,10 @@ impl<T: EventListener> Handler for Term<T> {
         self.tabs = TabStops::new(self.columns(), self.tab_width);
         self.title_stack = Vec::new();
         self.title = None;
-        // Termurion patch: RIS turns DEC mode 2048 off.
+        // Termurion patch: RIS turns DEC mode 2048 off and restores implicit BDSM / default SCP.
         self.resize_reports = false;
+        self.bidi_explicit = false;
+        self.bidi_dir = 0;
         self.resets += 1;
         self.selection = None;
         self.vi_mode_cursor = Default::default();
@@ -3101,6 +3143,11 @@ impl<T: EventListener> Handler for Term<T> {
         trace!("Setting public mode: {mode:?}");
         match mode {
             NamedMode::Insert => self.mode.insert(TermMode::INSERT),
+            NamedMode::BidiSupport => {
+                if self.honor_bdsm {
+                    self.bidi_explicit = false;
+                }
+            },
             NamedMode::LineFeedNewLine => self.mode.insert(TermMode::LINE_FEED_NEW_LINE),
         }
     }
@@ -3121,6 +3168,11 @@ impl<T: EventListener> Handler for Term<T> {
                 self.mode.remove(TermMode::INSERT);
                 self.mark_fully_damaged();
             },
+            NamedMode::BidiSupport => {
+                if self.honor_bdsm {
+                    self.bidi_explicit = true;
+                }
+            },
             NamedMode::LineFeedNewLine => self.mode.remove(TermMode::LINE_FEED_NEW_LINE),
         }
     }
@@ -3131,6 +3183,13 @@ impl<T: EventListener> Handler for Term<T> {
         let state = match mode {
             ansi::Mode::Named(mode) => match mode {
                 NamedMode::Insert => self.mode.contains(TermMode::INSERT).into(),
+                NamedMode::BidiSupport => {
+                    if self.bidi_enabled && self.honor_bdsm {
+                        (!self.bidi_explicit).into()
+                    } else {
+                        ModeState::PermanentlyReset
+                    }
+                },
                 NamedMode::LineFeedNewLine => {
                     self.mode.contains(TermMode::LINE_FEED_NEW_LINE).into()
                 },
@@ -3143,6 +3202,18 @@ impl<T: EventListener> Handler for Term<T> {
             mode.raw(),
             state as u8,
         )));
+    }
+
+    #[inline]
+    fn set_scp(&mut self, char_path: ansi::ScpCharPath, _update_mode: ansi::ScpUpdateMode) {
+        if !self.honor_bdsm {
+            return;
+        }
+        self.bidi_dir = match char_path {
+            ansi::ScpCharPath::Default => 0,
+            ansi::ScpCharPath::LTR => 1,
+            ansi::ScpCharPath::RTL => 2,
+        };
     }
 
     #[inline]
@@ -3330,8 +3401,10 @@ impl<T: EventListener> Handler for Term<T> {
 
         // Snapshot through a temporary buffer so overlapping source and destination copy cleanly.
         let mut buf = Vec::with_capacity(copy_rows * copy_cols);
+        let mut row_bidi = Vec::with_capacity(copy_rows);
         for r in 0..copy_rows {
             let line = Line((src_top + r) as i32);
+            let mut row_rtl = false;
             for c in 0..copy_cols {
                 let mut cell = self.grid[line][Column(src_left + c)].clone();
                 cell.flags.remove(Flags::WRAPLINE | Flags::LEADING_WIDE_CHAR_SPACER);
@@ -3340,17 +3413,33 @@ impl<T: EventListener> Handler for Term<T> {
                 if cut_left || cut_right {
                     cell = Cell::from(cell.bg);
                 }
+                if self.is_rtl.is_some_and(|f| f(cell.c)) {
+                    row_rtl = true;
+                }
                 buf.push(cell);
             }
+            let src_row = &self.grid[line];
+            row_bidi.push((src_row.rtl && row_rtl, src_row.bidi_dir));
         }
 
         let dst_right = dst_x + copy_cols - 1;
+        let whole_width = dst_x == 0 && copy_cols == self.columns();
         let mut iter = buf.into_iter();
-        for r in 0..copy_rows {
+        for (r, (src_rtl, src_dir)) in row_bidi.into_iter().enumerate() {
             let line = Line((dst_y + r) as i32);
             self.clear_split_wide_edges(line, dst_x, dst_right);
             self.grid[line].time = self.stamp;
             self.grid[line].alt = false;
+            if self.bidi_explicit {
+                self.grid[line].rtl = false;
+                self.grid[line].bidi_dir = 0;
+            } else if whole_width {
+                self.grid[line].rtl = src_rtl;
+                self.grid[line].bidi_dir = if src_rtl { src_dir } else { 0 };
+            } else if src_rtl {
+                self.grid[line].rtl = true;
+                self.grid[line].bidi_dir = src_dir;
+            }
             for c in dst_x..=dst_right {
                 if let Some(cell) = iter.next() {
                     self.grid[line][Column(c)] = cell;
@@ -3389,6 +3478,10 @@ impl<T: EventListener> Handler for Term<T> {
             self.clear_split_wide_edges(line, left, right);
             self.grid[line].time = self.stamp;
             self.grid[line].alt = false;
+            if self.bidi_explicit {
+                self.grid[line].rtl = false;
+                self.grid[line].bidi_dir = 0;
+            }
             for cell in &mut self.grid[line][Column(left)..Column(right + 1)] {
                 *cell = fill.clone();
             }
@@ -3430,6 +3523,8 @@ enum ModeState {
     Set = 1,
     /// The mode is currently not set.
     Reset = 2,
+    /// The mode is permanently reset.
+    PermanentlyReset = 4,
 }
 
 impl From<bool> for ModeState {
