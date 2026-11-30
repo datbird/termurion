@@ -92,20 +92,20 @@ mod imp {
         let mut found: Option<(u32, u64)> = None;
         for line in text.lines().skip(1) {
             let mut cols = line.split_whitespace();
-            let _sl = cols.next()?;
-            let row_local = parse_addr(cols.next()?, v6);
-            let row_remote = parse_addr(cols.next()?, v6);
-            let state = cols.next()?;
-            let _queues = cols.next()?;
-            let _tr = cols.next()?;
-            let _retr = cols.next()?;
-            let uid = cols.next()?.parse::<u32>().ok()?;
-            let _timeout = cols.next()?;
-            let inode = cols.next()?.parse::<u64>().ok()?;
+            let Some(_sl) = cols.next() else { continue };
+            let Some(local_tok) = cols.next() else { continue };
+            let Some(remote_tok) = cols.next() else { continue };
+            let Some(state) = cols.next() else { continue };
+            let Some(_queues) = cols.next() else { continue };
+            let Some(_tr) = cols.next() else { continue };
+            let Some(_retr) = cols.next() else { continue };
+            let Some(Ok(uid)) = cols.next().map(str::parse::<u32>) else { continue };
+            let Some(_timeout) = cols.next() else { continue };
+            let Some(Ok(inode)) = cols.next().map(str::parse::<u64>) else { continue };
             if state == "0A" || inode == 0 {
                 continue;
             }
-            let (Some(rl), Some(rr)) = (row_local, row_remote) else { continue };
+            let (Some(rl), Some(rr)) = (parse_addr(local_tok, v6), parse_addr(remote_tok, v6)) else { continue };
             if rl.ip() == peer.ip() && rl.port() == peer.port() && rr.ip() == local.ip() && rr.port() == local.port() {
                 match found {
                     None => found = Some((uid, inode)),
@@ -230,6 +230,9 @@ mod imp {
             let p6: SocketAddr = "[::1]:50001".parse().unwrap();
             let l6: SocketAddr = "[::1]:1912".parse().unwrap();
             assert_eq!(find_socket_owner(v6, p6, l6), Some((1001, 444)));
+
+            let with_blank_and_truncated = format!("\n{v4}\n\n   4: 0100007F:C352 0100007F:0778");
+            assert_eq!(find_socket_owner(&with_blank_and_truncated, peer, local), Some((1000, 222)));
         }
     }
 }
@@ -314,6 +317,21 @@ mod imp {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct InSockV4 {
+        in4_tos: u8,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct InSockV6 {
+        in6_hlim: u8,
+        in6_cksum: libc::c_int,
+        in6_ifindex: u16,
+        in6_hops: i16,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct InSockInfo {
         insi_fport: libc::c_int,
         insi_lport: libc::c_int,
@@ -325,11 +343,8 @@ mod imp {
         rfu_1: u32,
         insi_faddr: InAddrUnion,
         insi_laddr: InAddrUnion,
-        in4_tos: u8,
-        in6_hlim: u8,
-        in6_cksum: libc::c_int,
-        in6_ifindex: u16,
-        in6_hops: i16,
+        insi_v4: InSockV4,
+        insi_v6: InSockV6,
     }
 
     #[repr(C)]
@@ -387,6 +402,10 @@ mod imp {
     const _: () = assert!(std::mem::size_of::<ProcFileInfo>() == 24);
     const _: () = assert!(std::mem::size_of::<VinfoStat>() == 136);
     const _: () = assert!(std::mem::size_of::<InSockInfo>() == 80);
+    const _: () = assert!(std::mem::offset_of!(InSockInfo, insi_faddr) == 32);
+    const _: () = assert!(std::mem::offset_of!(InSockInfo, insi_laddr) == 48);
+    const _: () = assert!(std::mem::offset_of!(InSockInfo, insi_v4) == 64);
+    const _: () = assert!(std::mem::offset_of!(InSockInfo, insi_v6) == 68);
     const _: () = assert!(std::mem::size_of::<TcpSockInfo>() == 120);
     const _: () = assert!(std::mem::size_of::<SocketInfo>() == 768);
     const _: () = assert!(std::mem::size_of::<SocketFdInfo>() == 792);

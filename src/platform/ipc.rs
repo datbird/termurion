@@ -10,6 +10,23 @@ pub use imp::{
     secret_pipe_name, thread_peer, url_pipe_name, user_sid,
 };
 
+/// Classification of a Unix API socket connection failure.
+#[derive(Debug)]
+pub enum UnixConnectError {
+    /// No live listener at the socket path (`ENOENT` / `ECONNREFUSED`), so TCP fallback may proceed.
+    Absent(String),
+    /// Connected or refused for security/timeout reasons; must not fall back to TCP.
+    Failed(String),
+}
+
+impl UnixConnectError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Absent(s) | Self::Failed(s) => s,
+        }
+    }
+}
+
 /// A pipe or socket name no other test run shares, for the live host tests.
 #[cfg(all(test, unix))]
 pub(crate) use super::unix::ipc::test_name;

@@ -1016,6 +1016,6 @@ impl ApiUnixListener {
     }
 }
 
-pub fn connect_api_unix(_path: &std::path::Path, _timeout: Duration) -> Result<ApiStream, String> {
-    Err("Unix domain sockets are not supported on Windows".to_string())
+pub fn connect_api_unix(_path: &std::path::Path, _timeout: Duration) -> Result<ApiStream, super::super::ipc::UnixConnectError> {
+    Err(super::super::ipc::UnixConnectError::Absent("Unix domain sockets are not supported on Windows".to_string()))
 }

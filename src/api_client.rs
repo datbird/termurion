@@ -33,36 +33,90 @@ pub struct Client {
 }
 
 impl Client {
-    /// Connects over the platform's private Unix socket when available, else 127.0.0.1 then [::1] on the API port.
+    /// Connects over the platform's private Unix socket when available, falling back to 127.0.0.1
+    /// then [::1] on the API port only when the Unix socket is absent or refused (`ENOENT` /
+    /// `ECONNREFUSED`). A single deadline bounds the full fallback sequence, and any post-connect
+    /// refusal or timeout returns immediately without falling back.
     pub fn connect(cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
         use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-        if let Some(sock) = crate::platform::ipc::api_socket_path()
-            && let Ok(c) = Self::connect_unix(&sock, cookie, key, advisory, timeout)
-        {
-            return Ok(c);
-        }
         let port = crate::api_http::PORT;
-        let first = Self::connect_to(SocketAddr::from((Ipv4Addr::LOCALHOST, port)), cookie, key, advisory, timeout);
-        match first {
-            Ok(c) => Ok(c),
-            Err(_) => Self::connect_to(SocketAddr::from((Ipv6Addr::LOCALHOST, port)), cookie, key, advisory, timeout),
+        let addrs = [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))];
+        Self::connect_with(crate::platform::ipc::api_socket_path().as_deref(), &addrs, cookie, key, advisory, timeout)
+    }
+
+    pub fn connect_with(
+        unix_path: Option<&std::path::Path>,
+        tcp_addrs: &[std::net::SocketAddr],
+        cookie: Option<&str>,
+        key: Option<&str>,
+        advisory: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Client, String> {
+        use crate::platform::ipc::UnixConnectError;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut last_err: Option<String> = None;
+        if let Some(sock) = unix_path {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err("timed out".to_string());
+            }
+            match crate::platform::ipc::connect_api_unix(sock, left) {
+                Ok(stream) => return Self::handshake_with_deadline(stream, "ws://localhost/", cookie, key, advisory, timeout, deadline),
+                Err(UnixConnectError::Absent(e)) => last_err = Some(e),
+                Err(UnixConnectError::Failed(e)) => return Err(e),
+            }
         }
+        for &addr in tcp_addrs {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(last_err.unwrap_or_else(|| "timed out".to_string()));
+            }
+            match std::net::TcpStream::connect_timeout(&addr, left) {
+                Ok(stream) => {
+                    return Self::handshake_with_deadline(
+                        crate::platform::ipc::ApiStream::from(stream),
+                        &format!("ws://{addr}/"),
+                        cookie,
+                        key,
+                        advisory,
+                        timeout,
+                        deadline,
+                    );
+                }
+                Err(e) => last_err = Some(format!("could not connect: {e}")),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| "could not connect".to_string()))
     }
 
     pub fn connect_unix(path: &std::path::Path, cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
-        let stream = crate::platform::ipc::connect_api_unix(path, timeout)?;
-        Self::handshake(stream, "ws://localhost/", cookie, key, advisory, timeout)
+        let deadline = std::time::Instant::now() + timeout;
+        let stream = crate::platform::ipc::connect_api_unix(path, timeout).map_err(crate::platform::ipc::UnixConnectError::into_message)?;
+        Self::handshake_with_deadline(stream, "ws://localhost/", cookie, key, advisory, timeout, deadline)
     }
 
     pub fn connect_to(addr: std::net::SocketAddr, cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
+        let deadline = std::time::Instant::now() + timeout;
         let stream = std::net::TcpStream::connect_timeout(&addr, timeout).map_err(|e| format!("could not connect: {e}"))?;
-        stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-        Self::handshake(crate::platform::ipc::ApiStream::from(stream), &format!("ws://{addr}/"), cookie, key, advisory, timeout)
+        Self::handshake_with_deadline(crate::platform::ipc::ApiStream::from(stream), &format!("ws://{addr}/"), cookie, key, advisory, timeout, deadline)
     }
 
-    fn handshake(stream: crate::platform::ipc::ApiStream, url: &str, cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
+    fn handshake_with_deadline(
+        stream: crate::platform::ipc::ApiStream,
+        url: &str,
+        cookie: Option<&str>,
+        key: Option<&str>,
+        advisory: &str,
+        timeout: std::time::Duration,
+        deadline: std::time::Instant,
+    ) -> Result<Client, String> {
         use tungstenite::client::IntoClientRequest;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err("timed out".to_string());
+        }
+        stream.set_read_timeout(Some(left)).map_err(|e| e.to_string())?;
+        stream.set_write_timeout(Some(left)).map_err(|e| e.to_string())?;
         let mut req = url.into_client_request().map_err(|e| e.to_string())?;
         for (k, v) in request_headers("localhost", cookie, key, advisory) {
             let name = tungstenite::http::HeaderName::from_bytes(k.as_bytes()).map_err(|e| e.to_string())?;
@@ -247,5 +301,36 @@ mod tests {
         assert_eq!(h.join().unwrap().unwrap(), serde_json::json!({}));
         s.stop();
         assert!(!sock.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_refusal_does_not_fall_back_to_tcp() {
+        let td = crate::test_tmp::TempDir::new("client-no-fallback");
+        let sock = td.path().join("app").join("priv").join("api.sock");
+        let missing = td.path().join("app").join("priv").join("missing.sock");
+
+        let unix_server = Server::start_with_unix(0, Some(sock.clone()), Arc::new(|_, _| Ok(1)), Arc::new(|c: &str| c == "c"), Arc::new(|| {})).unwrap();
+        let tcp_fallback = server();
+        let fallback_addr = tcp_fallback.addrs()[0];
+
+        // A live Unix socket that denies auth (401) must fail immediately and never touch the TCP fallback.
+        let sock_c = sock.clone();
+        let h = std::thread::spawn(move || Client::connect_with(Some(&sock_c), &[fallback_addr], None, None, "cc-status", Duration::from_secs(3)).map(|_| ()));
+        match next(&unix_server) {
+            Event::Pending(p) => unix_server.verdict(p.conn, false),
+            e => panic!("expected Pending on unix_server, got {e:?}"),
+        }
+        assert!(h.join().unwrap().is_err(), "Unix 401 refusal must fail");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(tcp_fallback.try_event().is_none(), "TCP fallback must not be contacted after Unix socket refusal");
+
+        // When the Unix socket is absent, fallback to TCP succeeds within the shared deadline.
+        let h = std::thread::spawn(move || Client::connect_with(Some(&missing), &[fallback_addr], Some("c"), None, "cc-status", Duration::from_secs(3)).map(|_| ()));
+        allow_known(&tcp_fallback);
+        assert!(h.join().unwrap().is_ok());
+
+        unix_server.stop();
+        tcp_fallback.stop();
     }
 }

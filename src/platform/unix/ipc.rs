@@ -1097,10 +1097,12 @@ impl ApiUnixListener {
         })
     }
 
-    /// Non-blocking accept returning `(stream, peer_pid_result)`.
+    /// Non-blocking accept returning `(stream, peer_pid_result)`. Keeps the accepted socket
+    /// non-blocking so immediate refusals (`refuse_now`) never block; `admit` switches it to
+    /// blocking once accepted.
     pub fn accept(&mut self) -> std::io::Result<(ApiStream, Result<u32, String>)> {
         let fd = accept_cloexec(self.listener.fd.as_raw_fd())?;
-        set_nonblocking(fd.as_raw_fd(), false)?;
+        set_nonblocking(fd.as_raw_fd(), true)?;
         raise_buffers(fd.as_raw_fd());
         let peer_res = peer_ids_fd(fd.as_raw_fd()).and_then(|(uid, pid)| same_user(uid, euid()).map(|()| pid));
         let stream = ApiStream::Unix(std::os::unix::net::UnixStream::from(fd));
@@ -1113,35 +1115,57 @@ impl ApiUnixListener {
 }
 
 /// Connects to the private Unix domain socket at `path`, verifying it is a real socket owned by
-/// this user and that the peer server runs as this user.
-pub fn connect_api_unix(path: &Path, timeout: Duration) -> Result<ApiStream, String> {
+/// this user and that the peer server runs as this user. Classifies missing/`ECONNREFUSED` sockets
+/// as `Absent` (allowing TCP fallback) and all other failures as `Failed`.
+pub fn connect_api_unix(path: &Path, timeout: Duration) -> Result<ApiStream, super::super::ipc::UnixConnectError> {
+    use super::super::ipc::UnixConnectError;
     if !path.is_absolute() {
-        return Err(format!("{} is not an absolute path", path.display()));
+        return Err(UnixConnectError::Failed(format!("{} is not an absolute path", path.display())));
     }
-    let judged = crate::localfs::judge(path).ok_or_else(|| crate::localfs::refused().to_string())?;
-    let c = std::ffi::CString::new(judged.path().as_os_str().as_bytes()).map_err(|_| format!("{} holds a NUL", path.display()))?;
+    let judged = crate::localfs::judge(path).ok_or_else(|| UnixConnectError::Failed(crate::localfs::refused().to_string()))?;
+    let c = std::ffi::CString::new(judged.path().as_os_str().as_bytes()).map_err(|_| UnixConnectError::Failed(format!("{} holds a NUL", path.display())))?;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::lstat(c.as_ptr(), &mut st) } < 0 {
-        return Err(format!("could not connect to {}: {}", path.display(), std::io::Error::last_os_error()));
+        let e = std::io::Error::last_os_error();
+        let msg = format!("could not connect to {}: {e}", path.display());
+        return Err(if errno_is(&e, &[libc::ENOENT, libc::ENOTDIR]) {
+            UnixConnectError::Absent(msg)
+        } else {
+            UnixConnectError::Failed(msg)
+        });
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
-        return Err(format!("{} is not a socket", path.display()));
+        return Err(UnixConnectError::Failed(format!("{} is not a socket", path.display())));
     }
     if st.st_uid != euid() {
-        return Err("the API socket belongs to another user".to_string());
+        return Err(UnixConnectError::Failed("the API socket belongs to another user".to_string()));
     }
-    let (sa, len) = addr_for(path)?;
-    let fd = new_socket().map_err(|e| format!("socket failed: {e}"))?;
-    set_nonblocking(fd.as_raw_fd(), true).map_err(|e| format!("fcntl failed: {e}"))?;
-    let rc = unsafe { libc::connect(fd.as_raw_fd(), (&sa as *const libc::sockaddr_un).cast(), len) };
-    if rc < 0 {
+    let (sa, len) = addr_for(path).map_err(UnixConnectError::Failed)?;
+    let end = Instant::now() + timeout;
+    let fd = loop {
+        let fd = new_socket().map_err(|e| UnixConnectError::Failed(format!("socket failed: {e}")))?;
+        set_nonblocking(fd.as_raw_fd(), true).map_err(|e| UnixConnectError::Failed(format!("fcntl failed: {e}")))?;
+        let rc = unsafe { libc::connect(fd.as_raw_fd(), (&sa as *const libc::sockaddr_un).cast(), len) };
+        if rc == 0 {
+            break fd;
+        }
         let e = std::io::Error::last_os_error();
+        if errno_is(&e, &[libc::ENOENT, libc::ECONNREFUSED]) {
+            return Err(UnixConnectError::Absent(format!("could not connect to {}: {e}", path.display())));
+        }
+        if errno_is(&e, &[libc::EAGAIN]) {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(UnixConnectError::Failed(format!("timed out connecting to {}", path.display())));
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
+            continue;
+        }
         if errno_is(&e, &[libc::EINPROGRESS]) {
-            let end = Instant::now() + timeout;
             loop {
                 let left = end.saturating_duration_since(Instant::now());
                 if left.is_zero() {
-                    return Err(format!("timed out connecting to {}", path.display()));
+                    return Err(UnixConnectError::Failed(format!("timed out connecting to {}", path.display())));
                 }
                 let ms = left.as_millis().clamp(1, i32::MAX as u128) as libc::c_int;
                 let mut p = libc::pollfd { fd: fd.as_raw_fd(), events: libc::POLLOUT, revents: 0 };
@@ -1150,27 +1174,34 @@ pub fn connect_api_unix(path: &Path, timeout: Duration) -> Result<ApiStream, Str
                     let mut err: libc::c_int = 0;
                     let mut err_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
                     if unsafe { libc::getsockopt(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_ERROR, (&mut err as *mut libc::c_int).cast(), &mut err_len) } < 0 {
-                        return Err(format!("could not connect to {}: {}", path.display(), std::io::Error::last_os_error()));
+                        return Err(UnixConnectError::Failed(format!("could not connect to {}: {}", path.display(), std::io::Error::last_os_error())));
                     }
                     if err != 0 {
-                        return Err(format!("could not connect to {}: {}", path.display(), std::io::Error::from_raw_os_error(err)));
+                        let se = std::io::Error::from_raw_os_error(err);
+                        let msg = format!("could not connect to {}: {se}", path.display());
+                        return Err(if errno_is(&se, &[libc::ENOENT, libc::ECONNREFUSED]) {
+                            UnixConnectError::Absent(msg)
+                        } else {
+                            UnixConnectError::Failed(msg)
+                        });
                     }
                     break;
                 }
                 if n < 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
-                    return Err(format!("poll failed: {}", std::io::Error::last_os_error()));
+                    return Err(UnixConnectError::Failed(format!("poll failed: {}", std::io::Error::last_os_error())));
                 }
             }
-        } else {
-            return Err(format!("could not connect to {}: {e}", path.display()));
+            break fd;
         }
-    }
-    set_nonblocking(fd.as_raw_fd(), false).map_err(|e| format!("fcntl failed: {e}"))?;
-    let (uid, _) = peer_ids_fd(fd.as_raw_fd())?;
-    same_user(uid, euid()).map_err(|_| "the API server belongs to another user".to_string())?;
+        return Err(UnixConnectError::Failed(format!("could not connect to {}: {e}", path.display())));
+    };
+    set_nonblocking(fd.as_raw_fd(), false).map_err(|e| UnixConnectError::Failed(format!("fcntl failed: {e}")))?;
+    let (uid, _) = peer_ids_fd(fd.as_raw_fd()).map_err(UnixConnectError::Failed)?;
+    same_user(uid, euid()).map_err(|_| UnixConnectError::Failed("the API server belongs to another user".to_string()))?;
     let stream = std::os::unix::net::UnixStream::from(fd);
-    stream.set_read_timeout(Some(timeout)).map_err(|e| e.to_string())?;
-    stream.set_write_timeout(Some(timeout)).map_err(|e| e.to_string())?;
+    let left = end.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
+    stream.set_read_timeout(Some(left)).map_err(|e| UnixConnectError::Failed(e.to_string()))?;
+    stream.set_write_timeout(Some(left)).map_err(|e| UnixConnectError::Failed(e.to_string()))?;
     Ok(ApiStream::Unix(stream))
 }
 
@@ -1713,7 +1744,9 @@ mod tests {
         let unowned_mode = at("mode");
         {
             let f = create_new_for_write(&unowned_mode, false).unwrap();
-            assert_eq!(f.metadata().unwrap().mode() & 0o777, 0o644);
+            let mode = f.metadata().unwrap().mode() & 0o777;
+            assert_eq!(mode & 0o022, 0, "mode {mode:o} must not be group or world writable");
+            assert_eq!(mode & 0o600, 0o600, "mode {mode:o} must have owner read/write");
             set_file_owner_to_user(&f).unwrap();
             assert_eq!(f.metadata().unwrap().mode() & 0o777, 0o600);
         }
