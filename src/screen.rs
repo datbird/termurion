@@ -2639,13 +2639,12 @@ impl Screen {
         });
         self.term.honor_bdsm = self.bidi_rules.honor_bdsm;
         self.term.bidi_enabled = self.bidi_rules.enabled;
-        let prev_kitty_flags = self.app_kitty_flags();
         self.parser.advance(&mut self.term, bytes);
         if self.term.kitty_whole_replaces != self.kitty_replaces_seen {
             self.kitty_replaces_seen = self.term.kitty_whole_replaces;
             self.stuck_keys.key_reporting_changed(true);
         }
-        if prev_kitty_flags == 0 && self.app_kitty_flags() != 0 && self.key_offer_pending {
+        if self.app_kitty_flags() == 0 && self.key_offer_pending {
             self.key_offer_pending = false;
             self.requests.push(Request::DismissKeyReportingOffer);
         }
@@ -3013,6 +3012,10 @@ impl Screen {
         self.term.bidi_dir = 0;
         self.bidi_explicit = false;
         self.keys = KeyState { literal: self.keys.literal, ..KeyState::new(self.keys.profile_csi_u) };
+        self.stuck_keys = Default::default();
+        if std::mem::take(&mut self.key_offer_pending) {
+            self.requests.push(Request::DismissKeyReportingOffer);
+        }
     }
 
     /// The scanner leaves a string the program left open (an OSC or DCS cut short by its end).

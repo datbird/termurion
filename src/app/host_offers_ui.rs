@@ -178,9 +178,11 @@ impl App {
         }
     }
 
-    /// Dismisses any pending key reporting reset offer when the shell enables key reporting itself.
+    /// Dismisses any pending key reporting reset offer when key reporting is restored or another command starts.
     pub(super) fn dismiss_key_reporting_offer(&mut self, pane: PaneId) {
-        if let Some(b) = self.bars.get_mut(&pane) {
+        if let Some(b) = self.bars.get_mut(&pane)
+            && b.has(bar_id(Offer::KeyReporting))
+        {
             b.retain(|bar| bar.id != bar_id(Offer::KeyReporting));
             self.redraw();
         }
@@ -351,10 +353,31 @@ mod tests {
         s.feed(cmd_end);
         assert_eq!(offers(&mut s), 1, "local reset is not evidence of shell ownership");
 
-        // Dismisses a pending offer if key reporting is turned on at the prompt.
+        // Dismisses a pending offer immediately when key reporting is restored to 0 at the prompt.
         s.feed(b"\x1b[=0u");
-        s.feed(b"\x1b[=5u");
-        assert!(s.take_requests().iter().any(|r| matches!(r, Request::DismissKeyReportingOffer)));
+        assert!(s.take_requests().iter().any(|r| matches!(r, Request::DismissKeyReportingOffer)), "CSI = 0 u dismisses pending offer");
+
+        // Dismisses a pending offer when a new command starts (FTCS C) while an offer is pending.
+        let mut s2 = Screen::new(80, 24);
+        s2.feed(prompt);
+        s2.feed(cmd_start);
+        s2.feed(b"\x1b[=15u");
+        s2.feed(cmd_end);
+        assert_eq!(offers(&mut s2), 1);
+        s2.feed(prompt);
+        s2.feed(cmd_start);
+        assert!(s2.take_requests().iter().any(|r| matches!(r, Request::DismissKeyReportingOffer)), "FTCS C dismisses pending offer");
+        s2.feed(cmd_end);
+        s2.reset_key_reporting_locally();
+
+        // soft_reset while an offer is pending clears stuck_keys and dismisses the offer.
+        s2.feed(prompt);
+        s2.feed(cmd_start);
+        s2.feed(b"\x1b[=15u");
+        s2.feed(cmd_end);
+        assert_eq!(offers(&mut s2), 1);
+        s2.soft_reset();
+        assert!(s2.take_requests().iter().any(|r| matches!(r, Request::DismissKeyReportingOffer)), "soft_reset dismisses pending offer");
 
         // Profiles with Use libtickit protocol (CSI u) never offer.
         let mut tickit = Screen::with_look(80, 24, Default::default(), crate::screen::Look { csi_u: true, ..Default::default() });

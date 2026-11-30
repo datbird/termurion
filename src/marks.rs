@@ -1402,7 +1402,9 @@ impl Screen {
                 if !std::mem::take(&mut self.marks.in_command) {
                     return;
                 }
-                self.key_offer_pending = false;
+                if std::mem::take(&mut self.key_offer_pending) {
+                    self.requests.push(Request::DismissKeyReportingOffer);
+                }
                 self.stuck_keys.command_started(true, self.app_kitty_flags());
                 let Some(cur) = self.marks.current else { return };
                 let end = self.anchor_here(cur);

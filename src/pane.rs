@@ -2814,14 +2814,13 @@ impl Pane {
     /// New colors and cursor for the pane, on its own screen and any view, returning any
     /// DEC 2031 color scheme change report without writing it yet.
     pub fn restyle_report(&mut self, palette: crate::palette::Palette, look: crate::screen::Look) -> Vec<u8> {
-        if let Some(live) = &mut self.state().live {
-            live.set_palette(palette.clone());
-            live.set_look(look);
+        let mut st = self.state();
+        for screen in st.screens_mut() {
+            screen.set_palette(palette.clone());
+            screen.set_look(look);
         }
-        self.screen().set_palette(palette);
-        self.screen().set_look(look);
         // A background that crossed between dark and light is reported (mode 2031).
-        self.screen().take_replies()
+        st.own_mut().take_replies()
     }
 
     /// New colors and cursor for the pane, on its own screen and any view.
