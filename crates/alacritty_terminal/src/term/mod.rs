@@ -3457,7 +3457,7 @@ impl<T: EventListener> Handler for Term<T> {
                 let cut_left = c == 0 && cell.flags.contains(Flags::WIDE_CHAR_SPACER);
                 let cut_right = c + 1 == copy_cols && cell.flags.contains(Flags::WIDE_CHAR);
                 if cut_left || cut_right {
-                    cell = Cell::from(cell.bg);
+                    cell = Cell::blank_from(&cell);
                 }
                 if self.is_rtl.is_some_and(|f| f(cell.c)) {
                     row_rtl = true;

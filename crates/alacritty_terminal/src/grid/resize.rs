@@ -149,7 +149,7 @@ impl<T: GridCell + Default + PartialEq + Clone> Grid<T> {
         let mut fitted: Vec<Row<T>> = Vec::with_capacity(with.len());
         for mut row in with {
             if row.len() < columns {
-                row.grow(columns);
+                row.grow_with(columns, &T::default());
             }
             while row.len() > columns {
                 let (time, block, porthole, alt, rtl, bidi_dir) = (row.time, row.block, row.porthole, row.alt, row.rtl, row.bidi_dir);

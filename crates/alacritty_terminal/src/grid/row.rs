@@ -223,9 +223,16 @@ impl<T: Clone> Row<T> {
 
     /// Termurion patch: increase the number of columns, filling new cells with `template`.
     #[inline]
-    pub fn grow_with(&mut self, columns: usize, template: &T) {
+    pub fn grow_with(&mut self, columns: usize, template: &T)
+    where
+        T: PartialEq,
+    {
         if self.inner.len() >= columns {
             return;
+        }
+        // Preserve Row's invariant that all cells at >= self.occ equal the last cell.
+        if self.inner.last() != Some(template) {
+            self.occ = self.inner.len();
         }
         self.inner.resize_with(columns, || template.clone());
     }

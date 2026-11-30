@@ -277,7 +277,8 @@ test data) is left out. Changes:
     `CellExtra` (`dark_fg`, `dark_bg`, `dark_underline_color`). `Cell::blank_from` carries only `bg`
     and `dark_bg` (reusing `template.extra`'s `Arc` when it holds nothing else, zero heap
     allocations per cell) across `reset`, `reset_span`, `ResetDiscriminant`, erases (`EL`, `ED`,
-    `ECH`, `ICH`, `DCH`, `DECERA`), scrolls (`scroll_up`, `scroll_down`, `scroll_lr`), and
-    `Grid::resize` (`grow_lines`, `grow_columns`, `shrink_columns`).
+    `ECH`, `ICH`, `DCH`, `DECERA`), `copy_rect` split wide edges, scrolls (`scroll_up`,
+    `scroll_down`, `scroll_lr`), and `Grid::resize` (`grow_lines`, `grow_columns`,
+    `shrink_columns`).
 
 To update alacritty_terminal, copy the new version here and apply these changes again.

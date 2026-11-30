@@ -7298,12 +7298,33 @@ mod tests {
 
     #[test]
     fn spacing_combining_runs_do_not_panic() {
-        let run: String = std::iter::repeat('\u{0903}').take(1000).collect();
+        // Spacing combining marks (U+0903, General_Category Mc) each take 1 cell (width 1).
+        let spacing_run: String = std::iter::repeat('\u{0903}').take(1000).collect();
         let mut s = Screen::new(20, 4);
-        s.feed(format!("a{run}").as_bytes());
+        s.feed(format!("a{spacing_run}").as_bytes());
+        assert_eq!(s.term().history_size(), 47);
+        assert_eq!(s.term().grid()[Line(-47)][Column(0)].c, 'a');
+        assert_eq!(width_cell(&s, 3, 0).c, '\u{0903}');
+        assert_eq!(s.term().grid().cursor.point.column, Column(1));
 
         let mut s0 = Screen::new(20, 4);
-        s0.feed(run.as_bytes());
+        s0.feed(spacing_run.as_bytes());
+        assert_eq!(s0.term().history_size(), 46);
+        assert_eq!(width_cell(&s0, 3, 19).c, '\u{0903}');
+        assert!(s0.term().grid().cursor.input_needs_wrap);
+
+        // Zero-width combining marks (U+0301, General_Category Mn) cap at MAX_ZEROWIDTH (16).
+        let mark_run: String = std::iter::repeat('\u{0301}').take(1000).collect();
+        let mut s_mn = Screen::new(20, 4);
+        s_mn.feed(format!("a{mark_run}").as_bytes());
+        let c0 = width_cell(&s_mn, 0, 0);
+        assert_eq!(c0.c, 'a');
+        assert_eq!(c0.zerowidth().map(|z| z.len()), Some(16));
+        assert_eq!(s_mn.term().grid().cursor.point.column, Column(1));
+
+        let mut s_mn0 = Screen::new(20, 4);
+        s_mn0.feed(mark_run.as_bytes());
+        assert_eq!(s_mn0.term().grid().cursor.point.column, Column(0));
     }
 
     #[test]
@@ -7315,6 +7336,17 @@ mod tests {
         assert!(!width_cell(&s, 0, 0).flags.contains(Flags::WIDE_CHAR));
         assert_eq!(width_cell(&s, 0, 1).c, 'x');
         assert!(!width_cell(&s, 0, 1).flags.contains(Flags::WIDE_CHAR_SPACER));
+
+        // Multi-character ASCII run starting on the spacer exercises Term::input_ascii's any_wide path.
+        let mut s = Screen::new(6, 2);
+        s.feed("\u{1F603}\x1b[1Dxyz".as_bytes());
+        assert_eq!(width_cell(&s, 0, 0).c, ' ');
+        assert!(!width_cell(&s, 0, 0).flags.contains(Flags::WIDE_CHAR));
+        assert_eq!(width_cell(&s, 0, 1).c, 'x');
+        assert_eq!(width_cell(&s, 0, 2).c, 'y');
+        assert_eq!(width_cell(&s, 0, 3).c, 'z');
+        assert!(!width_cell(&s, 0, 1).flags.contains(Flags::WIDE_CHAR_SPACER));
+        assert_eq!(s.term().grid().cursor.point.column, Column(4));
 
         // Issue 9852 sequence: wide char, move back onto DWC_RIGHT, write "|" and another wide char.
         let mut s = Screen::new(4, 1);
@@ -7493,5 +7525,28 @@ mod tests {
         assert_eq!(dark_pal.underline_of(a), Some(Rgb { r: 4, g: 5, b: 6 }));
         let b = &s.term().grid()[Line(0)][Column(1)];
         assert_eq!(b.dark_fg(), None, "semicolon 38;12 must be rejected");
+
+        // Widen an initially empty (occ == 0) row with 48:12 active, then ED 2: every column
+        // 0..new_cols must be reset to dual-mode bg (Row::grow_with updates occ).
+        let mut s = Screen::new(10, 4);
+        s.feed(set_dual);
+        s.resize(15, 4);
+        s.feed(b"\x1b[2J");
+        for r in 0..4 {
+            assert_dual(&s, r, 0..15, "widen then ED 2");
+        }
+
+        // DECCRA splitting a wide char with dual-mode bg + open URL keeps dual bg without leaking URL.
+        let mut s = Screen::new(10, 4);
+        s.feed(set_dual);
+        s.feed(b"\x1b[38:12:1:2:3:4:5:6m\x1b]8;;https://example.com\x1b\\");
+        s.feed("a\u{4e00}b".as_bytes());
+        s.feed(b"\x1b[0m\x1b]8;;\x1b\\");
+        // Copy cols 3..4 (1-based: starts on WIDE_CHAR_SPACER at col 2) to row 2 col 1.
+        s.feed(b"\x1b[1;3;1;4;1;2;1;1$v");
+        assert_dual(&s, 1, 0..1, "DECCRA split wide left");
+        // Copy cols 1..2 (1-based: ends on WIDE_CHAR at col 1) to row 3 col 1.
+        s.feed(b"\x1b[1;1;1;2;1;3;1;1$v");
+        assert_dual(&s, 2, 1..2, "DECCRA split wide right");
     }
 }
