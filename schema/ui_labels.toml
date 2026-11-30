@@ -3046,6 +3046,18 @@ left = 191.0
 
 [[control]]
 scope = "profile"
+key = "Bell Sound"
+label = "Bell sound:"
+how = "related"
+outlet = "bellSound"
+type = "kPreferenceInfoTypeStringPopup"
+source = "ProfilesTerminalPreferencesViewController.m:265"
+pane = "ProfilesTerminalPreferencesViewController"
+top = 348.0
+left = 190.0
+
+[[control]]
+scope = "profile"
 key = "BM Growl"
 label = "Notification Center alerts"
 how = "title"

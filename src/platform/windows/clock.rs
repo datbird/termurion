@@ -134,3 +134,57 @@ pub fn local_at_signed(secs: i64) -> Option<Local> {
     Some((local.wYear, local.wMonth, local.wDay, local.wDayOfWeek, local.wHour, local.wMinute, local.wSecond))
 }
 
+/// `%WINDIR%\Media` for installed Windows bell sounds.
+pub fn sound_dirs() -> Vec<std::path::PathBuf> {
+    std::env::var_os("SystemRoot")
+        .or_else(|| std::env::var_os("WINDIR"))
+        .map(|w| std::path::PathBuf::from(w).join("Media"))
+        .into_iter()
+        .collect()
+}
+
+/// Only `.wav` files are playable by `PlaySoundW`.
+pub fn sound_extensions() -> &'static [&'static str] {
+    &["wav"]
+}
+
+pub fn sound_player_note() -> Option<String> {
+    None
+}
+
+fn validate_wav(path: &std::path::Path) -> Result<crate::localfs::LocalPath, String> {
+    use std::io::Read;
+    let ext_ok = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("wav"));
+    if !ext_ok {
+        return Err(format!("Bell sound is not a .wav file: {}", path.display()));
+    }
+    let judged = crate::localfs::LocalPath::judge(path).ok_or_else(|| "Refused bell sound path".to_string())?;
+    let st = crate::localfs::stat(&judged).map_err(|e| format!("Cannot read bell sound: {e}"))?;
+    if !st.is_file || st.len < 12 || st.len > crate::bell_badge::MAX_SOUND_BYTES {
+        return Err(format!("Cannot play bell sound: {}", judged.path().display()));
+    }
+    let mut f = crate::localfs::open(&judged).map_err(|e| format!("Cannot open bell sound: {e}"))?;
+    let mut hdr = [0u8; 12];
+    if f.read_exact(&mut hdr).is_err() || &hdr[..4] != b"RIFF" || &hdr[8..12] != b"WAVE" {
+        return Err(format!("Bell sound is not a valid WAV file: {}", judged.path().display()));
+    }
+    Ok(judged)
+}
+
+pub fn can_play_file(path: &std::path::Path) -> bool {
+    validate_wav(path).is_ok()
+}
+
+/// Plays a judged `.wav` file asynchronously through `PlaySoundW`.
+pub fn play_file(path: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+    let judged = validate_wav(path)?;
+    let wide: Vec<u16> = judged.path().as_os_str().encode_wide().chain(Some(0)).collect();
+    // SAFETY: `wide` is NUL-terminated and outlives the PlaySoundW call (Windows copies SND_FILENAME).
+    if unsafe { PlaySoundW(wide.as_ptr(), std::ptr::null_mut(), SND_FILENAME | SND_ASYNC | SND_NODEFAULT) } == 0 {
+        return Err(format!("PlaySoundW failed for {}", judged.path().display()));
+    }
+    Ok(())
+}
+

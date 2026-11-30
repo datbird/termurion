@@ -76,3 +76,28 @@ pub fn local_now() -> (u16, u16, u16, u16, u16, u16, u16, u16) {
 pub fn local_at_signed(secs: i64) -> Option<Local> {
     imp::local_at_signed(secs)
 }
+
+/// Plays a local audio file for the terminal bell; Err when missing, unplayable, or no player exists.
+pub fn play_file(path: &std::path::Path) -> Result<(), String> {
+    imp::play_file(path)
+}
+
+/// Whether `path` is a local audio file this OS can play (without playing it).
+pub fn can_play_file(path: &std::path::Path) -> bool {
+    imp::can_play_file(path)
+}
+
+/// The folders searched for installed bell sounds, in precedence order.
+pub fn sound_dirs() -> Vec<std::path::PathBuf> {
+    imp::sound_dirs()
+}
+
+/// File extensions accepted as installed bell sounds on this OS.
+pub fn sound_extensions() -> &'static [&'static str] {
+    imp::sound_extensions()
+}
+
+/// A note when custom bell sounds are unavailable on this OS (for example Linux without a player).
+pub fn sound_player_note() -> Option<String> {
+    imp::sound_player_note()
+}

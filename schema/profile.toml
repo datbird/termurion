@@ -2377,6 +2377,18 @@ light_dark = false
 macos_only = false
 
 [[setting]]
+key = "Bell Sound"
+tab = "Terminal"
+mode = "terminal"
+section = "Notifications"
+label = "Bell sound:"
+type = "string"
+default = ""
+help = "The sound the terminal bell plays, or empty for the system alert sound"
+light_dark = false
+macos_only = false
+
+[[setting]]
 key = "Flashing Bell"
 tab = "Terminal"
 mode = "terminal"

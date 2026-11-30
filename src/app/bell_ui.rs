@@ -66,7 +66,8 @@ impl App {
         if let Some(e) = ring.effects {
             crate::dlog!("bell effects: beep {} icon {} flash {}", e.beep, e.icon, e.flash);
             if e.beep && self.bell_limiter.beep(now) {
-                crate::platform::clock::beep();
+                let raw = self.panes.get(&pane).and_then(|p| self.store.get(&p.profile)).and_then(|p| p.get(crate::bell_sound::KEY));
+                crate::bell::ring_sound(crate::bell_sound::resolve_opt(raw.as_ref()), &crate::platform::clock::play_file, &crate::platform::clock::beep);
             }
             let marked = e.icon && !self.looking_at(pane) && self.bell_icons.insert(pane);
             if crate::bell::bell_notification_due(e.icon, marked) {

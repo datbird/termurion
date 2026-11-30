@@ -216,6 +216,20 @@ pub fn bell_notification_due(icon_on: bool, newly_marked: bool) -> bool {
     icon_on && newly_marked
 }
 
+/// Plays the resolved bell sound choice (`Choice::File`) or falls back to `system` when it is
+/// `Choice::System` or `play` returns an error.
+pub fn ring_sound(choice: crate::bell_sound::Choice, play: &dyn Fn(&std::path::Path) -> Result<(), String>, system: &dyn Fn()) {
+    match choice {
+        crate::bell_sound::Choice::System => system(),
+        crate::bell_sound::Choice::File(path) => {
+            if let Err(_err) = play(&path) {
+                crate::dlog!("Bell sound could not be played; playing system alert sound");
+                system();
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

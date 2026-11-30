@@ -1633,6 +1633,10 @@ impl SettingsWindow {
                             let mut changed = false;
                             if s.key == "Progress Bar Height" {
                                 ui.add_enabled_ui(enabled, |ui| changed = progress_height_row(ui, profile, s, globals.int("TerminalVMargin")));
+                            } else if s.key == crate::bell_sound::KEY {
+                                let top = ui.cursor().top();
+                                ui.add_enabled_ui(enabled, |ui| changed = bell_sound_row(ui, profile, s));
+                                crate::settings_search::flash_if_marked(ui, &s.key, top);
                             } else {
                                 ui.add_enabled_ui(enabled, |ui| changed = control(ui, profile, s, dark));
                             }
@@ -2182,6 +2186,7 @@ pub fn profile_row_enabled(p: &Profile, key: &str, dark: bool) -> bool {
         }
         // The bar's height and scheme need Enable Progress Bars (`PSV:357-385`).
         "Progress Bar Height" | "Progress Bar Color Scheme" => p.bool("Enable Progress Bars"),
+        "Bell Sound" => !p.bool("Silence Bell"),
         // Change Locale is for the Custom mode (`PTM:397-445`).
         "Custom Locale" => p.int("Set Local Environment Vars") == 2,
         // The swatch follows its switch (`ProfilesColorsPreferencesViewController.m:468`).
@@ -2378,6 +2383,112 @@ fn background_image_row(ui: &mut egui::Ui, profile: &mut Profile) -> bool {
 /// The warning beside the Minimum Contrast slider: shown at 0.97 and above (`PCP:459-463`).
 fn contrast_warning(key: &str, value: f64) -> Option<&'static str> {
     (key == "Minimum Contrast" && crate::contrast::warns(value)).then_some(crate::contrast::WARNING_TEXT)
+}
+
+/// The "Bell sound:" popup row (`ProfilesTerminalPreferencesViewController.m:265-285`):
+/// "System Alert Sound", installed OS sounds, a custom/stale profile entry if any, and "Other...".
+/// Shows a note under the menu when Linux lacks a player or the selected sound cannot be played.
+fn bell_sound_row(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting) -> bool {
+    let raw = profile.get(&s.key);
+    let current = crate::bell_sound::profile_value(raw.as_ref());
+    let installed_id = egui::Id::new("bell_sound_installed");
+    let installed: Vec<(String, std::path::PathBuf)> = match ui.ctx().data(|d| d.get_temp(installed_id)) {
+        Some(list) => list,
+        None => {
+            let list = crate::bell_sound::installed();
+            ui.ctx().data_mut(|d| d.insert_temp(installed_id, list.clone()));
+            list
+        }
+    };
+    let player_id = egui::Id::new("bell_sound_player_note");
+    let player_note: Option<String> = match ui.ctx().data(|d| d.get_temp::<Option<String>>(player_id)) {
+        Some(note) => note,
+        None => {
+            let note = crate::platform::clock::sound_player_note();
+            ui.ctx().data_mut(|d| d.insert_temp(player_id, note.clone()));
+            note
+        }
+    };
+    let shown = if current.is_empty() {
+        crate::bell_sound::SYSTEM_ALERT_LABEL.to_string()
+    } else if let Some((name, _)) = installed.iter().find(|(n, _)| n == &current) {
+        name.clone()
+    } else {
+        crate::bell_sound::display_name(&current)
+    };
+    let mut picked: Option<String> = None;
+    let mut browse = false;
+    let mut rect = None;
+    ui.horizontal(|ui| {
+        ui.label(&s.label);
+        let r = egui::ComboBox::from_id_salt(&s.key).selected_text(shown).show_ui(ui, |ui| {
+            if ui.selectable_label(current.is_empty(), crate::bell_sound::SYSTEM_ALERT_LABEL).clicked() {
+                picked = Some(String::new());
+            }
+            if !installed.is_empty() {
+                ui.separator();
+                for (name, _) in &installed {
+                    if ui.selectable_label(current == *name, name.as_str()).clicked() {
+                        picked = Some(name.clone());
+                    }
+                }
+            }
+            if !current.is_empty() && !installed.iter().any(|(n, _)| n == &current) {
+                ui.separator();
+                let title = crate::bell_sound::display_name(&current);
+                let _ = ui.selectable_label(true, title);
+            }
+            ui.separator();
+            if ui.selectable_label(false, crate::bell_sound::OTHER_LABEL).clicked() {
+                browse = true;
+            }
+        });
+        if r.response.clicked() {
+            // Refresh installed sounds, player check, and playability when opening the menu.
+            ui.ctx().data_mut(|d| {
+                d.remove_temp::<Vec<(String, std::path::PathBuf)>>(installed_id);
+                d.remove_temp::<Option<String>>(player_id);
+                d.remove_temp::<(String, bool)>(egui::Id::new("bell_sound_playable"));
+            });
+        }
+        rect = Some(r.response.rect);
+    })
+    .response
+    .on_hover_text(&s.help);
+    if let Some(r) = rect.filter(|_| settings_keys::indicate_non_default() && !profile_is_default(profile, s, &s.key)) {
+        settings_keys::non_default_bar(ui, r, ui.is_enabled());
+    }
+    if browse {
+        let exts = crate::platform::clock::sound_extensions();
+        let dialog = rfd::FileDialog::new().set_title(crate::bell_sound::CHOOSE_TITLE).add_filter("Audio", exts);
+        if let Some(local) = crate::localfs::pick_file(dialog) {
+            let fresh = crate::bell_sound::installed();
+            ui.ctx().data_mut(|d| d.insert_temp(installed_id, fresh.clone()));
+            picked = Some(crate::bell_sound::value_for_picked(local.path(), &fresh));
+        }
+    }
+    let changed = if let Some(val) = picked {
+        let value = Value::String(val);
+        profile.set(&s.key, value.clone());
+        crate::bell::ring_sound(crate::bell_sound::resolve(&value), &crate::platform::clock::play_file, &crate::platform::clock::beep);
+        true
+    } else {
+        false
+    };
+    let playable_id = egui::Id::new("bell_sound_playable");
+    let playable: bool = match ui.ctx().data(|d| d.get_temp::<(String, bool)>(playable_id)) {
+        Some((cached_val, ok)) if cached_val == current && !changed => ok,
+        _ => {
+            let home = crate::platform::paths::home_dir();
+            let ok = crate::bell_sound::is_playable_with(profile.get(&s.key).as_ref(), &installed, home.as_deref(), &crate::platform::clock::can_play_file);
+            ui.ctx().data_mut(|d| d.insert_temp(playable_id, (current.clone(), ok)));
+            ok
+        }
+    };
+    if let Some(note) = player_note.or_else(|| (!playable).then(|| crate::bell_sound::UNPLAYABLE_NOTE.to_string())) {
+        ui.label(egui::RichText::new(note).small().color(ui.visuals().weak_text_color()));
+    }
+    changed
 }
 
 /// One control for one setting. Returns true when a change is committed: at once for
@@ -3598,6 +3709,24 @@ mod tests {
         let mut plain = Profile::new("P");
         plain.set("Guid", Value::String("p".into()));
         assert!(!copied_profile(&marked, &plain).values.contains_key("Is Dynamic Profile"));
+    }
+
+    #[test]
+    fn bell_sound_row_follows_silence_bell() {
+        let mut p = Profile::new("Bell");
+        assert!(profile_row_enabled(&p, crate::bell_sound::KEY, false));
+        p.set("Silence Bell", Value::Boolean(true));
+        assert!(!profile_row_enabled(&p, crate::bell_sound::KEY, false));
+        let s = crate::schema::find(crate::bell_sound::KEY).unwrap();
+        let ctx = egui::Context::default();
+        let mut drawn = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let before = ui.min_rect().height();
+            let _ = bell_sound_row(ui, &mut p, s);
+            drawn = ui.min_rect().height() - before;
+        });
+        out.textures_delta.clear();
+        assert!(drawn > 0.0);
     }
 }
 

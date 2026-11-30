@@ -388,6 +388,7 @@ const PROFILE_ELSEWHERE: &[&str] = &[
     "Browser Extensions Root",
     "Browser Extension Active IDs",
     "Progress Bar Height",
+    "Bell Sound",
 ];
 
 /// Every profile row of a tab is a control: `control` draws it, or the profile loop does with a

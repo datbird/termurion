@@ -110,6 +110,130 @@ pub fn local_at_signed(secs: i64) -> Option<Local> {
     Some(((t.tm_year + 1900) as u16, (t.tm_mon + 1) as u16, t.tm_mday as u16, t.tm_wday as u16, t.tm_hour as u16, t.tm_min as u16, t.tm_sec as u16))
 }
 
+#[cfg(target_os = "macos")]
+pub fn play_file(path: &std::path::Path) -> Result<(), String> {
+    super::super::macos::sound::play_file(path)
+}
+
+#[cfg(target_os = "macos")]
+pub fn can_play_file(path: &std::path::Path) -> bool {
+    super::super::macos::sound::can_play_file(path)
+}
+
+#[cfg(target_os = "macos")]
+pub fn sound_dirs() -> Vec<std::path::PathBuf> {
+    super::super::macos::sound::sound_dirs()
+}
+
+#[cfg(target_os = "macos")]
+pub fn sound_extensions() -> &'static [&'static str] {
+    super::super::macos::sound::sound_extensions()
+}
+
+#[cfg(target_os = "macos")]
+pub fn sound_player_note() -> Option<String> {
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
+const LINUX_PLAYERS: [&str; 3] = ["pw-play", "paplay", "aplay"];
+
+/// Finds the first available Linux audio player (`pw-play`, `paplay`, `aplay`) on `path_env`.
+#[cfg(not(target_os = "macos"))]
+pub fn find_player_in(path_env: &std::ffi::OsStr) -> Option<std::path::PathBuf> {
+    LINUX_PLAYERS.iter().find_map(|name| super::proc::resolve_in(name, path_env, &[]).ok().map(std::path::PathBuf::from))
+}
+
+/// Returns the Linux note when none of `pw-play`, `paplay`, `aplay` is present on `path_env`.
+#[cfg(not(target_os = "macos"))]
+pub fn sound_player_note_in(path_env: &std::ffi::OsStr) -> Option<String> {
+    find_player_in(path_env).is_none().then(|| {
+        format!("{}: no pw-play, paplay or aplay was found.", crate::platform::Unsupported { feature: "Bell sound", plural: false })
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sound_player_note() -> Option<String> {
+    sound_player_note_in(&std::env::var_os("PATH").unwrap_or_default())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sound_dirs() -> Vec<std::path::PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = super::paths::home_dir() {
+        dirs.push(home.join(".local/share/sounds"));
+    }
+    dirs.push(std::path::PathBuf::from("/usr/share/sounds/freedesktop/stereo"));
+    dirs
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn sound_extensions() -> &'static [&'static str] {
+    &["oga", "ogg", "wav", "flac", "mp3", "opus", "aiff", "aif", "au", "snd"]
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_audio_header(judged: &crate::localfs::LocalPath) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = crate::localfs::open(judged) else { return false };
+    let mut buf = [0u8; 16];
+    let Ok(n) = f.read(&mut buf) else { return false };
+    let b = &buf[..n];
+    (b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WAVE")
+        || (b.len() >= 4 && matches!(&b[..4], b"OggS" | b"fLaC" | b".snd" | b"\x1a\x45\xdf\xa3"))
+        || (b.len() >= 12 && &b[..4] == b"FORM" && matches!(&b[8..12], b"AIFF" | b"AIFC"))
+        || (b.len() >= 3 && &b[..3] == b"ID3")
+        || (b.len() >= 2 && b[0] == 0xFF && (b[1] & 0xE0) == 0xE0)
+        || (b.len() >= 8 && &b[4..8] == b"ftyp")
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn can_play_file(path: &std::path::Path) -> bool {
+    let Some(judged) = crate::localfs::LocalPath::judge(path) else { return false };
+    let Ok(st) = crate::localfs::stat(&judged) else { return false };
+    st.is_file && st.len > 0 && has_audio_header(&judged)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn spawn_player(player: &std::path::Path, file: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(player);
+    cmd.arg("--").arg(file);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    // SAFETY: setsid is async-signal-safe and detaches the audio player into its own session.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
+    let mut child = {
+        let _gate = super::pty::spawn_gate();
+        cmd.spawn().map_err(|e| format!("{}: {e}", player.display()))?
+    };
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+/// Plays a judged audio file on Linux using the first available player on `path_env`.
+#[cfg(not(target_os = "macos"))]
+pub fn play_file_in(path: &std::path::Path, path_env: &std::ffi::OsStr) -> Result<(), String> {
+    let player = find_player_in(path_env).ok_or_else(|| {
+        format!("{}: no pw-play, paplay or aplay was found.", crate::platform::Unsupported { feature: "Bell sound", plural: false })
+    })?;
+    let judged = crate::localfs::LocalPath::judge(path).ok_or_else(|| "Refused bell sound path".to_string())?;
+    let st = crate::localfs::stat(&judged).map_err(|e| format!("Cannot read bell sound: {e}"))?;
+    if !st.is_file || st.len == 0 || !has_audio_header(&judged) {
+        return Err(format!("Cannot play bell sound: {}", judged.path().display()));
+    }
+    spawn_player(&player, judged.path())
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn play_file(path: &std::path::Path) -> Result<(), String> {
+    play_file_in(path, &std::env::var_os("PATH").unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

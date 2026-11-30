@@ -257,7 +257,7 @@ mod tests {
     #[test]
     fn every_unsupported_text_has_its_own_verb() {
         let want = [
-            "Bonjour discovery is", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is",
+            "Bell sound is", "Bonjour discovery is", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is",
             "Finding the process on a connection is",
             "Finding the process on a port is", "HDR cursor is", "HDR text is", "Installing Python for scripts is",
             "Notifications are", "Password manager is", "Printing is", "Python API scripts are",
