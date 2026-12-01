@@ -572,13 +572,30 @@ impl Screen {
     }
 
     /// The cells to leave out of the command in `a..=b`: the right prompts whose cells still
-    /// hold what they held (an erased one, or one typed over, is gone), then, on each row of
-    /// the command that no wrap continues, an unmarked one. A shell that does not mark its
-    /// right prompt leaves a run of empty cells after the command and the prompt's text running
-    /// to the margin; the longest such run ends the line (iTerm2's null policy, which the grid
-    /// cannot see as nulls: an empty cell is a space here). Each cut is inclusive.
+    /// hold what they held (an erased one, or one typed over, is gone), then, on the first row
+    /// of the command only, an unmarked one. A shell draws its right prompt on the row where
+    /// the command starts, and later rows (a continuation, a here-document, pasted lines) can
+    /// hold any text. A shell that does not mark its right prompt leaves a run of empty cells
+    /// after the command and the prompt's text running to the margin; the longest such run ends
+    /// the line (iTerm2's null policy, which the grid cannot see as nulls: an empty cell is a
+    /// space here). So a user-typed run of 2 or more spaces at the end of the first row is cut
+    /// only when more text follows it right up to the last 4 columns, which a command that
+    /// size would have wrapped. Each cut is inclusive.
     fn command_cuts(&self, a: Point, b: Point) -> Vec<(Point, Point)> {
-        use crate::prompt_state::{MAX_GAP_ROWS, RIGHT_EDGE, RIGHT_GAP};
+        use crate::prompt_state::{RIGHT_EDGE, RIGHT_GAP};
+        let grid = self.term.primary_grid();
+        let cols = grid.columns();
+        let row = &grid[a.line];
+        let empty = |c: usize| row[Column(c)].c == ' ' && !row[Column(c)].flags.contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER);
+        // A right prompt's text reaches the margin, and the range must hold the row to its end:
+        // the final row only does at wrap-pending, with the cursor past the last cell.
+        let candidate = cols >= RIGHT_EDGE + RIGHT_GAP + 2
+            && !self.wrapped(a.line.0)
+            && (b.line > a.line || b.column.0 == cols - 1)
+            && !(cols - RIGHT_EDGE..cols).all(empty);
+        if self.marks.right.is_empty() && !candidate {
+            return Vec::new();
+        }
         let mut cuts: Vec<(Point, Point)> = Vec::new();
         for r in &self.marks.right {
             if self.text_of_cells(r.start, r.end) != r.text {
@@ -589,26 +606,10 @@ impl Screen {
                 cuts.push((s, l));
             }
         }
-        let grid = self.term.primary_grid();
-        let cols = grid.columns();
-        if b.line.0 - a.line.0 < MAX_GAP_ROWS as i32 {
-            for line in a.line.0..=b.line.0 {
-                if self.wrapped(line) || cols < RIGHT_EDGE + RIGHT_GAP + 2 {
-                    continue;
-                }
-                let row = &grid[Line(line)];
-                let first = if line == a.line.0 { a.column.0 } else { 0 };
-                let end = if line == b.line.0 { b.column.0 } else { cols - 1 };
-                // The prompt's text must reach the margin, and the range the whole row.
-                if end != cols - 1 {
-                    continue;
-                }
-                let empty = |c: usize| row[Column(c)].c == ' ' && !row[Column(c)].flags.contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER);
-                let Some(content) = (first..=end).find(|c| !empty(*c)) else { continue };
-                let Some(last) = (first..=end).rev().find(|c| !empty(*c)) else { continue };
-                if last + RIGHT_EDGE < cols {
-                    continue;
-                }
+        if candidate {
+            let end = cols - 1;
+            let first = a.column.0;
+            if let (Some(content), Some(last)) = ((first..=end).find(|c| !empty(*c)), (first..=end).rev().find(|c| !empty(*c))) {
                 // The longest run of empty cells between the content and the last text.
                 let (mut best, mut run_start, mut c) = (None::<(usize, usize)>, 0, content);
                 while c <= last {
@@ -626,7 +627,7 @@ impl Screen {
                     }
                 }
                 if let Some((from, _)) = best {
-                    cuts.push((Point::new(Line(line), Column(from)), Point::new(Line(line), Column(end))));
+                    cuts.push((Point::new(a.line, Column(from)), Point::new(a.line, Column(end))));
                 }
             }
         }
@@ -3581,5 +3582,25 @@ mod tests {
             s.feed(b"\x1b]133;P;k=r\x07");
         }
         assert!(s.marks.right.len() <= MAX_RIGHT_PROMPTS);
+    }
+
+    #[test]
+    fn a_continuation_row_with_a_double_space_keeps_every_character() {
+        // Only the first row can hold an unmarked right prompt: a later row of 78 characters
+        // with a double space inside it, a hard newline after it, is all command.
+        let row2 = format!("{}  {}", "a".repeat(30), "b".repeat(46));
+        assert_eq!(row2.len(), 78);
+        let mut s = Screen::new(80, 10);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo one \\\r\n");
+        s.feed(format!("> {row2}\r\n> tail\r\n").as_bytes());
+        s.feed(b"\x1b]133;C\x07");
+        let want = format!("echo one \\\n> {row2}\n> tail");
+        assert_eq!(last_command(&s), want.trim_end());
+        let (a, b) = s.last_command_range().unwrap();
+        assert!(s.term().bounds_to_string(a, b).contains(&row2));
+        // Typed spaces at the end of the first row, with nothing after them, stay in the range.
+        let mut s = Screen::new(40, 10);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo a    \r\n\x1b]133;C\x07");
+        assert_eq!(last_command(&s), "echo a");
     }
 }

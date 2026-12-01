@@ -252,12 +252,12 @@ pub const MAX_RIGHT_PROMPTS: usize = 8;
 /// A right prompt spans at most this many rows; a longer range is not one.
 pub const MAX_RIGHT_ROWS: i64 = 4;
 /// A gap of this many empty cells after content, with more text running to the margin, is an
-/// unmarked right prompt (see `Screen::command_text`).
+/// unmarked right prompt (see `Screen::command_cuts`). Two is the least a shell leaves between
+/// a command and its right prompt; a single typed space never counts.
 pub const RIGHT_GAP: usize = 2;
-/// The text of an unmarked right prompt reaches within this many cells of the margin.
+/// The text of an unmarked right prompt reaches within this many cells of the margin: zsh
+/// leaves one blank cell there, and a few more cover a user's RPROMPT indent.
 pub const RIGHT_EDGE: usize = 4;
-/// Rows of a command searched for an unmarked right prompt.
-pub const MAX_GAP_ROWS: i64 = 32;
 
 impl RightPrompt {
     pub fn overlaps(&self, other: &RightPrompt) -> bool {
