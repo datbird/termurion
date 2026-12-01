@@ -489,7 +489,7 @@ pub const MERGE_LABEL: (&str, &str) = ("Merge workgroup statuses", "When enabled
 pub const SHOW_ON_TABS_LABEL: &str = "Show status on tabs";
 
 /// The help popover's markdown (`ToolStatus.helpMarkdown`).
-pub const HELP_TEXT: &str = "## Session Status\n\nThe **Session Status** tool shows the status of sessions across all tabs. Each entry displays the session name, a colored indicator dot, status text, and a keyboard shortcut to jump to that session.\n\n### Setting Status\n\n**Triggers:** Add a **Set Tab Status** trigger in **Prefs > Profiles > Advanced > Triggers**. It lets you set the status text, dot color, and text color when a regex matches terminal output.\n\n**Control Sequence (OSC 21337):** Programs can set tab status directly:\n\n`printf '\\e]21337;status=Working;indicator=#ffa500\\a'`\n\nSupported keys (separated by `;`):\n\n* `status=TEXT`: Sets the status text (e.g., \u{201c}Working\u{201d}, \u{201c}Waiting\u{201d}).\n* `indicator=COLOR`: Sets the dot color.\n* `status-color=COLOR`: Sets the status text color.\n* `detail=TEXT`: Sets optional detail text shown below the status (wraps up to 3 lines).\n\nColors use xterm format: `rgb:RR/GG/BB` (hex, 1-4 digits per component) or `#RRGGBB`.\n\nSet a key to empty to clear it: `status=` clears the status text.\n\n**Clear all status:** `printf '\\e]21337;status=;indicator=\\a'`\n\n**Program Status Protocol (OSC 7501):** A program can report that it is idle, working, waiting on you, done, or failed, and can report on several tasks at once. A session with more than one lists up to four of them, most urgent first, under its own row.\n\n### Priority Sorting\n\nSessions are sorted by priority. Click the settings button to configure which status keywords have the highest priority. The default order is: waiting, done, error, working, idle.\n\n### Snoozing\n\nRight-click a row and choose **Snooze** to move it to the bottom of the list and dim it. A snoozed entry automatically un-snoozes the next time its status changes.";
+pub const HELP_TEXT: &str = "## Session Status\n\nThe **Session Status** tool shows the status of sessions across all tabs. Each entry displays the session name, a colored indicator dot, status text, and a keyboard shortcut to jump to that session.\n\n### Setting Status\n\n**Triggers:** Add a **Set Tab Status** trigger in **Prefs > Profiles > Advanced > Triggers**. It lets you set the status text, dot color, and text color when a regex matches terminal output.\n\n**Control Sequence (OSC 21337):** Programs can set tab status directly:\n\n`printf '\\e]21337;status=Working;indicator=#ffa500\\a'`\n\nSupported keys (separated by `;`):\n\n* `status=TEXT`: Sets the status text (e.g., \u{201c}Working\u{201d}, \u{201c}Waiting\u{201d}).\n* `indicator=COLOR`: Sets the dot color.\n* `status-color=COLOR`: Sets the status text color.\n* `detail=TEXT`: Sets optional detail text shown below the status (wraps up to 3 lines).\n\nColors use xterm format: `rgb:RR/GG/BB` (hex, 1-4 digits per component) or `#RRGGBB`.\n\nSet a key to empty to clear it: `status=` clears the status text.\n\n**Clear all status:** `printf '\\e]21337;status=;indicator=\\a'`\n\n**Program Status Protocol (OSC 7501):** A program can report that it is idle, working, waiting on you, done, or failed, and can report on several tasks at once. A session with more than one lists up to four of them, most urgent first, under its own row.\n\n### Priority Sorting\n\nSessions are sorted by priority. Click the settings button to configure which status keywords have the highest priority. The default order is: waiting, done, error, working, background, idle.\n\n### Snoozing\n\nRight-click a row and choose **Snooze** to move it to the bottom of the list and dim it. A snoozed entry automatically un-snoozes the next time its status changes.";
 
 #[cfg(test)]
 mod tests {
@@ -638,7 +638,7 @@ mod tests {
         assert_eq!(MERGE_LABEL, ("Merge workgroup statuses", "When enabled, only the most recent status from each workgroup is shown."));
         assert_eq!(SHOW_ON_TABS_LABEL, "Show status on tabs");
         assert!(HELP_TEXT.starts_with("## Session Status"));
-        assert!(HELP_TEXT.contains("waiting, done, error, working, idle"));
+        assert!(HELP_TEXT.contains("waiting, done, error, working, background, idle"));
     }
 
     #[test]
@@ -734,7 +734,7 @@ mod tests {
             "more than one lists up to four of them, most urgent first, under its own row.\n\n",
             "### Priority Sorting\n\n",
             "Sessions are sorted by priority. Click the settings button to configure which status ",
-            "keywords have the highest priority. The default order is: waiting, done, error, working, idle.\n\n",
+            "keywords have the highest priority. The default order is: waiting, done, error, working, background, idle.\n\n",
             "### Snoozing\n\n",
             "Right-click a row and choose **Snooze** to move it to the bottom of the list and ",
             "dim it. A snoozed entry automatically un-snoozes the next time its status changes.",

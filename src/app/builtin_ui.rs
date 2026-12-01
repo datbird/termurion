@@ -280,6 +280,34 @@ impl App {
                 };
                 HostOutcome::Done(Value::from(self.panes.get(&pane).map_or(0, |p| p.own().tab_status.background_tasks)))
             }
+            "get_status" => {
+                let pane = match self.session_arg(args, "session_id", false) {
+                    Ok(p) => p,
+                    Err(e) => return failed(e),
+                };
+                let v = match self.panes.get(&pane) {
+                    Some(p) => {
+                        let s = &p.own().tab_status;
+                        serde_json::json!({
+                            "status": s.status,
+                            "text_color": s.status_color,
+                            "dot_color": s.indicator,
+                            "detail": s.detail,
+                            "background_tasks": s.background_tasks,
+                            "turn_open": s.turn_open,
+                        })
+                    }
+                    None => serde_json::json!({
+                        "status": Value::Null,
+                        "text_color": Value::Null,
+                        "dot_color": Value::Null,
+                        "detail": Value::Null,
+                        "background_tasks": 0,
+                        "turn_open": Value::Null,
+                    }),
+                };
+                HostOutcome::Done(v)
+            }
             "set_status_bar_component_unread_count" => {
                 let id = str_arg(args, "identifier").unwrap_or_default().to_string();
                 let n = count_arg(args);

@@ -33,7 +33,7 @@ fn cut_at_cap(buf: &[u8]) -> bool {
 }
 
 /// OSC payload prefixes Termurion acts on.
-const WANTED: [&[u8]; 8] = [b"133;", b"7;", b"1337;", b"52;", b"21337;", b"9;", b"72;", b"22;"];
+const WANTED: [&[u8]; 9] = [b"133;", b"7;", b"1337;", b"52;", b"21337;", b"9;", b"72;", b"22;", b"7501;"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PromptKind {
@@ -80,6 +80,8 @@ pub enum Osc {
     Held(crate::emu::Held),
     /// OSC 72: the kitty drag-and-drop protocol, everything after `72;` (13o Task 9).
     KittyDnd(Vec<u8>),
+    /// OSC 7501: program status protocol report (or `?` capability query).
+    ProgramStatus(String),
 }
 
 use alacritty_terminal::vte::{self, Params, Perform, State as VState};
@@ -724,6 +726,7 @@ pub fn parse(payload: &str) -> Option<Osc> {
         }
         "52" => Some(Osc::Clipboard(rest.as_bytes().to_vec())),
         "21337" => Some(Osc::TabStatus(rest.to_string())),
+        "7501" => Some(Osc::ProgramStatus(rest.to_string())),
         "22" => Some(Osc::Pointer(rest.chars().take(POINTER_NAME_KEPT).collect())),
         "72" => Some(Osc::KittyDnd(rest.as_bytes().to_vec())),
         "1337" => {
@@ -808,6 +811,15 @@ mod tests {
         let ev = s.scan(b"\x1b]9;5\x07\x1b]9;9;\"C:\\x\"\x07");
         assert_eq!(ev.len(), 1);
         assert!(matches!(&ev[0].1, Osc::Kv(k, v) if k == "CurrentDir" && v == "C:\\x"));
+    }
+
+    #[test]
+    fn osc_7501_is_scanned() {
+        let mut s = Scanner::default();
+        let ev = s.scan(b"\x1b]7501;state=done:app=claude-code\x07\x1b]7501;?\x1b\\");
+        assert_eq!(ev.len(), 2);
+        assert!(matches!(&ev[0].1, Osc::ProgramStatus(p) if p == "state=done:app=claude-code"));
+        assert!(matches!(&ev[1].1, Osc::ProgramStatus(p) if p == "?"));
     }
 
     #[test]

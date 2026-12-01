@@ -743,6 +743,144 @@ impl AgentOverlay {
     }
 }
 
+/// Parsed fields of an OSC 7501 Program Status Protocol report (`iTermProgramStatus.swift`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParsedProgramStatus {
+    pub state: ReportState,
+    pub id: Option<String>,
+    pub is_root: bool,
+    pub msg: Option<String>,
+    pub title: Option<String>,
+    pub app: Option<String>,
+    pub kind: Option<String>,
+    pub progress: Option<f64>,
+}
+
+/// Outcome of parsing an OSC 7501 payload (`?` query or validated report).
+#[derive(Clone, Debug, PartialEq)]
+pub enum ProgramStatusEvent {
+    Query,
+    Report(ParsedProgramStatus),
+}
+
+fn valid_segment(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'+'))
+}
+
+fn valid_id(s: &str) -> bool {
+    let mut count = 0usize;
+    for seg in s.split('/') {
+        count += 1;
+        if count > 8 || !valid_segment(seg) {
+            return false;
+        }
+    }
+    count >= 1
+}
+
+fn decode_program_status_b64(encoded: &str) -> Option<String> {
+    use base64::Engine;
+    use base64::alphabet::STANDARD;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    if encoded.is_empty() {
+        return Some(String::new());
+    }
+    const DECODER: GeneralPurpose = GeneralPurpose::new(&STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
+    let bytes = DECODER.decode(encoded).ok()?;
+    if bytes.len() > 1024 {
+        return None;
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    if text.chars().any(|c| (c as u32) <= 0x1f || (0x7f..=0x9f).contains(&(c as u32))) {
+        return None;
+    }
+    Some(text)
+}
+
+/// Parses the body after `7501;` into a query or validated program status report (`3e937a620`).
+pub fn parse_program_status(body: &str) -> Option<ProgramStatusEvent> {
+    if body.len() > 4088 {
+        return None;
+    }
+    if body == "?" {
+        return Some(ProgramStatusEvent::Query);
+    }
+    if body.is_empty() {
+        return None;
+    }
+    let mut state: Option<ReportState> = None;
+    let mut id: Option<String> = None;
+    let mut msg: Option<String> = None;
+    let mut title: Option<String> = None;
+    let mut app: Option<String> = None;
+    let mut kind: Option<String> = None;
+    let mut progress: Option<f64> = None;
+    for part in body.split(':') {
+        let (k, v) = part.split_once('=')?;
+        if k.is_empty() || k.len() > 16 || !k.bytes().all(|b| b.is_ascii_lowercase()) {
+            return None;
+        }
+        if !v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')) {
+            return None;
+        }
+        match k {
+            "state" => {
+                state = Some(match v {
+                    "idle" => ReportState::Idle,
+                    "working" => ReportState::Working,
+                    "blocked" => ReportState::Blocked,
+                    "done" => ReportState::Done,
+                    "error" => ReportState::Error,
+                    "clear" => ReportState::Clear,
+                    _ => return None,
+                });
+            }
+            "id" => {
+                if !v.is_empty() {
+                    if !valid_id(v) {
+                        return None;
+                    }
+                    id = Some(v.to_string());
+                } else {
+                    id = None;
+                }
+            }
+            "msg" => {
+                msg = Some(decode_program_status_b64(v)?);
+            }
+            "title" => {
+                title = Some(decode_program_status_b64(v)?);
+            }
+            "app" => {
+                if !v.is_empty() {
+                    if !valid_segment(v) {
+                        return None;
+                    }
+                    app = Some(v.to_string());
+                }
+            }
+            "kind" => {
+                if !v.is_empty() {
+                    if !valid_segment(v) {
+                        return None;
+                    }
+                    kind = Some(v.to_string());
+                }
+            }
+            "progress" => {
+                if let Ok(p) = v.parse::<f64>()
+                    && p.is_finite() {
+                        progress = Some(p);
+                    }
+            }
+            _ => {}
+        }
+    }
+    let state = state?;
+    let is_root = id.is_none();
+    Some(ProgramStatusEvent::Report(ParsedProgramStatus { state, id, is_root, msg, title, app, kind, progress }))
+}
+
 /// The settings file's bytes, judged before it is read (the folder may be a stored one, P17).
 fn read_judged(path: &Path) -> std::io::Result<Vec<u8>> {
     crate::localfs::judge_io(path).and_then(|p| crate::localfs::read(&p))

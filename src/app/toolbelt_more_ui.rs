@@ -973,7 +973,14 @@ impl App {
     /// A press on a gear while the popover is open (or just closed by that press) closes it
     /// instead of opening another. True when it did.
     pub(super) fn status_popover_closes(&mut self) -> bool {
-        if self.status_popover.take().is_some() || self.status_popover_closed.is_some_and(|t| t.elapsed() < REOPEN_GUARD) {
+        if let Some(mut p) = self.status_popover.take() {
+            if let Some(v) = p.pending_patterns() {
+                self.set_status_patterns(&v, true);
+            }
+            self.status_prompt = None;
+            return true;
+        }
+        if self.status_popover_closed.is_some_and(|t| t.elapsed() < REOPEN_GUARD) {
             self.status_prompt = None;
             return true;
         }
@@ -991,13 +998,16 @@ impl App {
         }
     }
 
-    /// New patterns from the popover (or its prompt): stored, and every tab and tool follows.
-    fn set_status_patterns(&mut self, patterns: &[Pattern]) {
+    /// New patterns from the popover (or its prompt): stored in memory immediately, and written
+    /// to disk when `save` is true (color-picker dragging defers `save_globals()` until release/close).
+    fn set_status_patterns(&mut self, patterns: &[Pattern], save: bool) {
         self.globals.set(status_tool::PATTERNS_KEY, status_tool::patterns_value(patterns));
         self.globals.set(status_tool::ADDED_DONE_AND_ERROR_KEY, toml::Value::Boolean(true));
         self.globals.set(status_tool::ADDED_BACKGROUND_KEY, toml::Value::Boolean(true));
         self.globals.unset(status_tool::LEGACY_KEY);
-        self.save_globals();
+        if save {
+            self.save_globals();
+        }
         self.tools_changed();
         self.redraw();
     }
@@ -1023,13 +1033,13 @@ impl App {
                 self.status_prompt = None;
                 // An edit still in the popover's field lands first.
                 if let Some(v) = self.status_popover.as_mut().and_then(|p| p.pending_patterns()) {
-                    self.set_status_patterns(&v);
+                    self.set_status_patterns(&v, true);
                 }
                 // An empty pattern adds nothing (`makeNew`); the new one goes at the end.
                 let mut patterns = self.status_patterns();
                 if let Some(t) = text.filter(|t| !t.is_empty()) {
                     patterns.push(Pattern::new(t, false));
-                    self.set_status_patterns(&patterns);
+                    self.set_status_patterns(&patterns, true);
                 }
                 if let Some(p) = self.status_popover.as_mut() {
                     p.hold = false;
@@ -1043,7 +1053,7 @@ impl App {
         let answer = p.event(event);
         match answer {
             PopoverEvent::None => {}
-            PopoverEvent::Patterns(v) => self.set_status_patterns(&v),
+            PopoverEvent::Patterns { patterns: v, save } => self.set_status_patterns(&v, save),
             PopoverEvent::Merge(on) => {
                 self.globals.set(status_tool::MERGE_KEY, toml::Value::Boolean(on));
                 self.save_globals();
@@ -1072,9 +1082,9 @@ impl App {
                 }
             }
             PopoverEvent::Close => {
-                // A focus loss closes before the field lets go: its edit lands now.
+                // A focus loss closes before the field lets go or color drag saves: flush now.
                 if let Some(v) = self.status_popover.as_mut().and_then(|p| p.pending_patterns()) {
-                    self.set_status_patterns(&v);
+                    self.set_status_patterns(&v, true);
                 }
                 self.status_popover = None;
                 self.status_prompt = None;

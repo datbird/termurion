@@ -1352,6 +1352,18 @@ impl Screen {
                 let update = crate::tabstatus::Update::parse_osc(&payload);
                 self.apply_tab_status_update(update);
             }
+            Osc::ProgramStatus(payload) => match crate::claude_code::parse_program_status(&payload) {
+                Some(crate::claude_code::ProgramStatusEvent::Query) => {
+                    self.replies.extend_from_slice(b"\x1b]7501;?\x1b\\");
+                }
+                Some(crate::claude_code::ProgramStatusEvent::Report(r))
+                    if r.app.as_deref().is_none_or(|a| a == "claude-code")
+                        || (r.state == crate::claude_code::ReportState::Clear && r.is_root) =>
+                {
+                    self.apply_agent_report(r.state, r.is_root, r.msg);
+                }
+                _ => {}
+            }
             // iTerm2 sets the shape when the name is known and puts the default back otherwise.
             Osc::Pointer(name) => self.pointer = crate::pointer_shape::from_x11(&name),
             Osc::Clipboard(payload) => match crate::clipboard_osc::osc52(&payload) {

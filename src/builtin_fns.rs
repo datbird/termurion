@@ -53,7 +53,7 @@ const fn m(on: On, name: &'static str, args: &'static [(&'static str, Ty)], opti
 /// The ported built-ins (`BIF:164-183`, `PS:815`, `PTYTab.m:335`, and the objects'
 /// `objectMethodRegistry`). The session id default is `iTermVariableKeySessionID` ("id"),
 /// the tab id's `iTermVariableKeyTabID` ("id").
-static CATALOG: [Builtin; 24] = [
+static CATALOG: [Builtin; 25] = [
     f("add_clipping", &[("type", Ty::Str), ("title", Ty::Str), ("detail", Ty::Str)], &[], &[("session", "id")], Some("[add_clipping]")),
     f("archive_clippings", &[], &[], &[("session", "id")], Some("[archive_clippings]")),
     f("count", &[("array", Ty::Array)], &[], &[], None),
@@ -88,6 +88,7 @@ static CATALOG: [Builtin; 24] = [
         Some("[set_status]"),
     ),
     f("get_background_task_count", &[], &[], &[("session_id", "id")], None),
+    f("get_status", &[], &[], &[("session_id", "id")], None),
     f("move_tab_to_window", &[], &[], &[("tab_id", "id")], Some("[move_tab_to_window]")),
     m(On::Session, "set_name", &[("name", Ty::Str)], &[], Some("[set_name]")),
     m(On::Session, "run_tmux_command", &[("command", Ty::Str)], &[], Some("[run_tmux_command]")),
@@ -439,6 +440,7 @@ mod tests {
         assert!(find(On::Function, "alert(buttons,subtitle,title)").is_none(), "the namespace is part of the name");
         assert_eq!(find(On::Function, "iterm2.set_status()").map(|b| b.name), Some("set_status"));
         assert_eq!(find(On::Function, "iterm2.set_status(detail,status)").map(|b| b.name), Some("set_status"));
+        assert_eq!(find(On::Function, "iterm2.get_status()").map(|b| b.name), Some("get_status"));
         assert_eq!(find(On::Session, "iterm2.set_name(name)").map(|b| (b.name, b.on)), Some(("set_name", On::Session)));
         assert!(find(On::Tab, "iterm2.set_name(name)").is_none());
         assert!(find(On::Function, "iterm2.set_name(name)").is_none(), "methods are not functions");
@@ -494,6 +496,7 @@ mod tests {
             "urlEncode",
             "set_status",
             "get_background_task_count",
+            "get_status",
             "move_tab_to_window",
         ]
         .into_iter()
@@ -553,6 +556,6 @@ mod tests {
         let b = find(On::Session, "iterm2.get_time_offset()").expect("get_time_offset");
         assert!(b.args.is_empty() && b.placeholder.is_none() && b.defaults.is_empty());
         assert!(find(On::Function, "iterm2.get_time_offset()").is_none(), "a session method");
-        assert_eq!(catalog().len(), 24);
+        assert_eq!(catalog().len(), 25);
     }
 }

@@ -23,6 +23,9 @@ pub const PATH_LIMIT: usize = 60;
 /// The invocation that reads the stored background task count.
 pub const GET_COUNT: &str = "iterm2.get_background_task_count()";
 
+/// The invocation that reads the stored status, background task count, and turn state.
+pub const GET_STATUS: &str = "iterm2.get_status()";
+
 /// The reason the app gives for a status whose cookie is not its session's (ruling P14); the
 /// hook drops it without a word.
 pub const DROPPED: &str = "The cookie does not belong to that session.";
@@ -394,12 +397,24 @@ pub fn run_with_env(term_session_id: Option<&str>, zellij: Option<&str>, stdin: 
     let Some(session) = session_id(term_session_id) else { return 0 };
     let Ok(event) = serde_json::from_str::<Value>(stdin) else { return 0 };
     let Some(name) = text(&event, "hook_event_name").map(str::to_string) else { return 0 };
-    let mut stored = || match api.invoke(&session, GET_COUNT) {
-        Ok(Value::Number(n)) => n.as_i64().unwrap_or(0).max(0),
-        Ok(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0).max(0),
-        _ => 0,
+    let mut read_state = || match api.invoke(&session, GET_STATUS) {
+        Ok(Value::Object(m)) => {
+            let tasks = m.get("background_tasks").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+            let turn_open = m.get("turn_open").and_then(|v| v.as_bool());
+            let status = m.get("status").and_then(|v| v.as_str()).map(str::to_string);
+            (tasks, turn_open, status)
+        }
+        Err(reason) if reason.contains("Undeclared") => {
+            let count = match api.invoke(&session, GET_COUNT) {
+                Ok(Value::Number(n)) => n.as_i64().unwrap_or(0).max(0),
+                Ok(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0).max(0),
+                _ => 0,
+            };
+            (count, None, None)
+        }
+        _ => (0, None, None),
     };
-    let Some(mut update) = map(&event, &mut stored) else { return 0 };
+    let Some(mut update) = map_with_state(&event, &mut read_state) else { return 0 };
     update.agent = Some("claude".to_string());
     if let Err(reason) = api.invoke(&session, &update.invocation())
         && reason != DROPPED {
@@ -582,6 +597,7 @@ mod tests {
     struct Fake {
         calls: Vec<(String, String)>,
         fail: Option<String>,
+        status_reply: Option<Value>,
     }
 
     impl Api for Fake {
@@ -589,6 +605,7 @@ mod tests {
             self.calls.push((session.to_string(), invocation.to_string()));
             match &self.fail {
                 Some(e) => Err(e.clone()),
+                None if invocation == GET_STATUS => Ok(self.status_reply.clone().unwrap_or_else(|| json!({"background_tasks": 2, "turn_open": null, "status": null}))),
                 None if invocation == GET_COUNT => Ok(json!(2)),
                 None => Ok(Value::Null),
             }
@@ -613,7 +630,7 @@ mod tests {
         let (code, err) = ran(Some("w0t0p0:42"), r#"{"hook_event_name":"Notification","notification_type":"idle_prompt"}"#, &mut api);
         assert_eq!((code, err.as_str()), (0, ""));
         assert_eq!(api.calls.len(), 2);
-        assert_eq!(api.calls[0], ("42".to_string(), GET_COUNT.to_string()));
+        assert_eq!(api.calls[0], ("42".to_string(), GET_STATUS.to_string()));
         assert_eq!(api.calls[1].0, "42");
         assert!(api.calls[1].1.starts_with("iterm2.set_status(status: \"background\""));
         // A failing API: one line on stderr, exit 0.
@@ -665,6 +682,25 @@ mod tests {
         // Workgroups / session_state treat background as working.
         let st = crate::tabstatus::Status { status: Some("background".into()), ..Default::default() };
         assert_eq!(crate::session_state::reported_state(&st), crate::session_state::State::Working);
+
+        // Runtime run_with_env queries turn_open + background_tasks via GET_STATUS so
+        // SubagentStop after a closed turn keeps background instead of emitting working.
+        let mut bg_api = Fake {
+            status_reply: Some(json!({"background_tasks": 2, "turn_open": false, "status": "background"})),
+            ..Default::default()
+        };
+        let mut err = Vec::new();
+        let code = run_with_env(
+            Some("w0t0p0:42"),
+            None,
+            r#"{"hook_event_name":"SubagentStop","agent_id":"a1","background_tasks":[{"id":"a1"},{"id":"b"}]}"#,
+            &mut bg_api,
+            &mut err,
+        );
+        assert_eq!((code, err.is_empty()), (0, true));
+        assert_eq!(bg_api.calls.len(), 2);
+        assert_eq!(bg_api.calls[0], ("42".to_string(), GET_STATUS.to_string()));
+        assert!(bg_api.calls[1].1.contains("status: \"background\""), "got {}", bg_api.calls[1].1);
     }
 
     #[test]
@@ -730,6 +766,24 @@ mod tests {
         sc.apply_agent_report(ReportState::Working, true, None);
         assert_eq!(sc.tab_status.status.as_deref(), Some("working"));
         assert_eq!(sc.tab_status.turn_open, None);
+
+        // Raw OSC 7501 bytes fed into Screen::feed parse, answer feature query, and merge with hook.
+        let mut sc4 = crate::screen::Screen::new(20, 4);
+        let q = sc4.feed(b"\x1b]7501;?\x07");
+        assert_eq!(q, b"\x1b]7501;?\x1b\\");
+        let _ = sc4.feed(b"\x1b]7501;state=done:app=claude-code\x07");
+        assert_eq!(sc4.tab_status.status.as_deref(), Some("done"));
+        sc4.apply_claude_hook_update(crate::tabstatus::Update {
+            pairs: vec![("status".into(), "done".into()), ("detail".into(), "All tests pass".into())],
+            turn_open: Some(Some(false)),
+            background_tasks: Some(0),
+            ..Default::default()
+        });
+        assert_eq!(sc4.tab_status.status.as_deref(), Some("done"));
+        assert_eq!(sc4.tab_status.detail.as_deref(), Some("All tests pass"));
+        let _ = sc4.feed(b"\x1b]7501;state=blocked:app=claude-code:msg=QWxsb3cgZWRpdD8\x07");
+        assert_eq!(sc4.tab_status.status.as_deref(), Some("waiting"));
+        assert_eq!(sc4.tab_status.detail.as_deref(), Some("Allow edit?"));
     }
 
     #[test]

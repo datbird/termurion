@@ -28,8 +28,9 @@ const INFO_LINE: f64 = 20.0;
 #[derive(Clone, Debug, PartialEq)]
 pub enum PopoverEvent {
     None,
-    /// The patterns as edited (a pattern's text, a Notify box, a drag, or -).
-    Patterns(Vec<Pattern>),
+    /// The patterns as edited; `save` is false during live color-picker dragging so disk
+    /// writes wait until pointer release, commit, or close.
+    Patterns { patterns: Vec<Pattern>, save: bool },
     Merge(bool),
     Subtitle(bool),
     /// + was pressed: the app asks for the new pattern (`NEW_PATTERN`).
@@ -114,6 +115,8 @@ pub struct StatusPopover {
     selected: Option<usize>,
     /// A pattern's text changed and is not yet sent (sent when its field lets go).
     dirty: bool,
+    /// A color well was dragged and has not yet persisted to disk.
+    color_dirty: bool,
     focused: bool,
     /// Kept open through a focus loss: the new-pattern prompt has the focus.
     pub hold: bool,
@@ -132,7 +135,7 @@ impl StatusPopover {
     ) -> Result<StatusPopover, String> {
         let host = popover_window(event_loop, gpu, "Session Status", SETTINGS_W, SETTINGS_H, at, work)?;
         host.ctx().set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
-        Ok(StatusPopover { host, patterns, merge, subtitle, selected: None, dirty: false, focused: false, hold: false })
+        Ok(StatusPopover { host, patterns, merge, subtitle, selected: None, dirty: false, color_dirty: false, focused: false, hold: false })
     }
 
     pub fn id(&self) -> WindowId {
@@ -149,14 +152,17 @@ impl StatusPopover {
         self.patterns = patterns;
         self.selected = None;
         self.dirty = false;
+        self.color_dirty = false;
         self.host.request_redraw();
     }
 
-    /// A pattern edit not yet sent (its field still has the focus): the patterns with it, once.
+    /// A pattern edit or color drag not yet persisted: the patterns with it, once.
     /// The app reads this before the popover closes or its patterns are replaced, so a focus
     /// loss or a + answer does not drop the edit.
     pub fn pending_patterns(&mut self) -> Option<Vec<Pattern>> {
-        std::mem::take(&mut self.dirty).then(|| self.patterns.clone())
+        let text_dirty = std::mem::take(&mut self.dirty);
+        let color_dirty = std::mem::take(&mut self.color_dirty);
+        (text_dirty || color_dirty).then(|| self.patterns.clone())
     }
 
     /// Handles one of its window's events.
@@ -167,6 +173,9 @@ impl StatusPopover {
         if matches!(event, WindowEvent::RedrawRequested) {
             return self.redraw();
         }
+        if matches!(event, WindowEvent::MouseInput { state: winit::event::ElementState::Released, .. }) && self.color_dirty {
+            self.host.request_redraw();
+        }
         self.host.event(event);
         PopoverEvent::None
     }
@@ -174,7 +183,8 @@ impl StatusPopover {
     /// Draws a frame: the label, the table, + and -, the checkboxes (bottom up, `SPS:230-310`).
     pub fn redraw(&mut self) -> PopoverEvent {
         let mut out = PopoverEvent::None;
-        let (patterns, merge, subtitle, selected, dirty) = (&mut self.patterns, &mut self.merge, &mut self.subtitle, &mut self.selected, &mut self.dirty);
+        let (patterns, merge, subtitle, selected, dirty, color_dirty) =
+            (&mut self.patterns, &mut self.merge, &mut self.subtitle, &mut self.selected, &mut self.dirty, &mut self.color_dirty);
         self.host.paint(|ui| {
             egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(MARGIN)).show(ui, |ui| {
                 ui.label(egui::RichText::new(status_tool::SETTINGS_TEXT).small().weak());
@@ -191,13 +201,17 @@ impl StatusPopover {
                     ui.add_sized([COLOR_W, 16.0], egui::Label::new(egui::RichText::new(status_tool::TEXT_COLOR_COLUMN).strong())).on_hover_text(status_tool::TEXT_COLOR_TOOLTIP);
                 });
                 let mut moved: Option<(usize, usize)> = None;
-                let mut changed = false;
+                let mut other_edit = false;
+                let mut picker_changed = false;
+                let mut cleared = false;
                 egui::ScrollArea::vertical().max_height(table_h).auto_shrink([false, false]).show(ui, |ui| {
                     for (i, p) in patterns.iter_mut().enumerate() {
                         let row = ui.horizontal(|ui| {
                             // The grip drags the row to a new place (`supportsReorder`).
-                            ui.dnd_drag_source(egui::Id::new(("status-pattern", i)), i, |ui| {
-                                ui.label("::");
+                            ui.add_sized([20.0, 16.0], |ui: &mut egui::Ui| {
+                                ui.dnd_drag_source(egui::Id::new(("status-pattern", i)), i, |ui| {
+                                    ui.label("::");
+                                }).response
                             });
                             let r = ui.add(egui::TextEdit::singleline(&mut p.pattern).desired_width(text_w));
                             if r.gained_focus() || r.clicked() {
@@ -209,22 +223,33 @@ impl StatusPopover {
                             // Click to edit: the edit lands when the field lets go.
                             if r.lost_focus() && *dirty {
                                 *dirty = false;
-                                changed = true;
+                                other_edit = true;
                             }
-                            ui.add_space(((NOTIFY_W - 18.0) / 2.0).max(0.0));
-                            if ui.checkbox(&mut p.notify, "").changed() {
+                            if ui.add_sized([NOTIFY_W, 16.0], egui::Checkbox::without_text(&mut p.notify)).changed() {
                                 *selected = Some(i);
-                                changed = true;
+                                other_edit = true;
                             }
-                            ui.add_space(((NOTIFY_W - 18.0) / 2.0).max(0.0));
-                            if color_well(ui, egui::Id::new(("status-dot-color", i)), &mut p.dot, status_tool::DOT_COLOR_TOOLTIP) {
+                            let mut dot_change = WellChange::default();
+                            ui.add_sized([COLOR_W, 16.0], |ui: &mut egui::Ui| {
+                                let (resp, ch) = color_well(ui, egui::Id::new(("status-dot-color", i)), &mut p.dot, status_tool::DOT_COLOR_TOOLTIP);
+                                dot_change = ch;
+                                resp
+                            });
+                            if dot_change.any() {
                                 *selected = Some(i);
-                                changed = true;
+                                picker_changed |= dot_change.picker;
+                                cleared |= dot_change.cleared;
                             }
-                            ui.add_space(6.0);
-                            if color_well(ui, egui::Id::new(("status-text-color", i)), &mut p.text, status_tool::TEXT_COLOR_TOOLTIP) {
+                            let mut text_change = WellChange::default();
+                            ui.add_sized([COLOR_W, 16.0], |ui: &mut egui::Ui| {
+                                let (resp, ch) = color_well(ui, egui::Id::new(("status-text-color", i)), &mut p.text, status_tool::TEXT_COLOR_TOOLTIP);
+                                text_change = ch;
+                                resp
+                            });
+                            if text_change.any() {
                                 *selected = Some(i);
-                                changed = true;
+                                picker_changed |= text_change.picker;
+                                cleared |= text_change.cleared;
                             }
                         });
                         if let Some(from) = row.response.dnd_release_payload::<usize>() {
@@ -236,7 +261,7 @@ impl StatusPopover {
                     let item = patterns.remove(from);
                     patterns.insert(to, item);
                     *selected = Some(to);
-                    changed = true;
+                    other_edit = true;
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -248,11 +273,15 @@ impl StatusPopover {
                         && let Some(i) = selected.take() {
                             patterns.remove(i);
                             *dirty = false;
-                            changed = true;
+                            other_edit = true;
                         }
                 });
-                if changed {
-                    out = PopoverEvent::Patterns(patterns.clone());
+                let pointer_down = ui.input(|i| i.pointer.any_down());
+                let (preview, commit) = color_edit_action(picker_changed, pointer_down, cleared, other_edit, color_dirty);
+                if commit {
+                    out = PopoverEvent::Patterns { patterns: patterns.clone(), save: true };
+                } else if preview {
+                    out = PopoverEvent::Patterns { patterns: patterns.clone(), save: false };
                 }
                 ui.add_space(8.0);
                 if ui.checkbox(merge, status_tool::MERGE_LABEL.0).on_hover_text(status_tool::MERGE_LABEL.1).changed() {
@@ -271,9 +300,42 @@ impl StatusPopover {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct WellChange {
+    picker: bool,
+    cleared: bool,
+}
+
+impl WellChange {
+    fn any(self) -> bool {
+        self.picker || self.cleared
+    }
+}
+
+/// Decides whether a pattern color edit should preview live (`save = false`) or commit to disk.
+fn color_edit_action(picker_changed: bool, pointer_down: bool, cleared: bool, other_edit: bool, color_dirty: &mut bool) -> (bool, bool) {
+    let mut commit = cleared || other_edit;
+    if picker_changed {
+        if pointer_down {
+            *color_dirty = true;
+        } else {
+            *color_dirty = false;
+            commit = true;
+        }
+    } else if *color_dirty && !pointer_down {
+        *color_dirty = false;
+        commit = true;
+    }
+    if commit {
+        *color_dirty = false;
+    }
+    let preview = picker_changed && !commit;
+    (preview, commit)
+}
+
 /// One optional sRGB color well (`CPKColorWell` with empty state = program's color).
-fn color_well(ui: &mut egui::Ui, id: egui::Id, color: &mut Option<crate::palette::Rgb>, tip: &str) -> bool {
-    let mut changed = false;
+fn color_well(ui: &mut egui::Ui, id: egui::Id, color: &mut Option<crate::palette::Rgb>, tip: &str) -> (egui::Response, WellChange) {
+    let mut change = WellChange::default();
     let size = egui::vec2(26.0, 16.0);
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
@@ -290,7 +352,7 @@ fn color_well(ui: &mut egui::Ui, id: egui::Id, color: &mut Option<crate::palette
     response.context_menu(|ui| {
         if ui.add_enabled(color.is_some(), egui::Button::new("Clear")).clicked() {
             *color = None;
-            changed = true;
+            change.cleared = true;
             ui.close();
         }
     });
@@ -301,15 +363,15 @@ fn color_well(ui: &mut egui::Ui, id: egui::Id, color: &mut Option<crate::palette
         };
         if egui::color_picker::color_picker_color32(ui, &mut c32, egui::color_picker::Alpha::Opaque) {
             *color = Some(crate::palette::Rgb { r: c32.r(), g: c32.g(), b: c32.b() });
-            changed = true;
+            change.picker = true;
         }
         if ui.add_enabled(color.is_some(), egui::Button::new("Use Program Color")).clicked() {
             *color = None;
-            changed = true;
+            change.cleared = true;
             ui.close();
         }
     });
-    changed
+    (response, change)
 }
 
 /// A plain popover of label and value lines (Jobs' Inspect).
@@ -455,5 +517,22 @@ mod tests {
         assert_eq!(popover_size((0.0, -5.0), work, 1.0, 8192.0), (1.0, 1.0));
         assert_eq!(popover_size((f64::NAN, 1e12), None, 1.0, 8192.0), (8192.0, 8192.0), "no monitor: the device limit");
         assert_eq!(popover_size((100.0, 100.0), work, 0.0, 8192.0), (100.0, 100.0), "a bad scale reads as 1");
+    }
+
+    #[test]
+    fn color_picker_drag_defers_save_until_release() {
+        let mut color_dirty = false;
+        // Pointer-down frame inside color_picker_color32 emits preview (save = false) only.
+        assert_eq!(color_edit_action(true, true, false, false, &mut color_dirty), (true, false));
+        assert!(color_dirty);
+        // Subsequent drag frame while pointer remains down also stays preview-only.
+        assert_eq!(color_edit_action(true, true, false, false, &mut color_dirty), (true, false));
+        assert!(color_dirty);
+        // Releasing pointer commits without requiring another picker change.
+        assert_eq!(color_edit_action(false, false, false, false, &mut color_dirty), (false, true));
+        assert!(!color_dirty);
+        // Clearing color commits immediately.
+        assert_eq!(color_edit_action(false, false, true, false, &mut color_dirty), (false, true));
+        assert!(!color_dirty);
     }
 }
