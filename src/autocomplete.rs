@@ -84,6 +84,21 @@ fn context_before(lines: &[Vec<char>], row: usize, col: usize, max: usize, word:
     out
 }
 
+/// What choosing `command` adds to the line: everything after what is typed, when the command
+/// still starts with it (compared without case, as the history lookup does), else None. The
+/// typed text is read when the row is chosen, never when the list opened, so an
+/// autosuggestion drawn after the cursor cannot leave it stale ("aws" then "awss", iTerm2
+/// `71309eb6b`).
+pub fn missing_after(command: &str, typed: &str) -> Option<String> {
+    let mut rest = command.chars();
+    for t in typed.chars() {
+        if !rest.next()?.to_lowercase().eq(t.to_lowercase()) {
+            return None;
+        }
+    }
+    Some(rest.collect())
+}
+
 /// The query at the cursor (`row`, `col`: the cell the cursor is on).
 pub fn query_at(lines: &[Vec<char>], row: usize, col: usize, word: &dyn Fn(char) -> bool) -> Query {
     let Some(line) = lines.get(row) else { return Query::default() };
@@ -327,6 +342,19 @@ mod tests {
         let mut m = Model::new(20);
         from_screen(&l, 1, 7, &q, &w, &mut m);
         assert_eq!(values(&m), vec!["tk"]);
+    }
+
+    #[test]
+    fn auto_completion_inserts_only_what_is_missing() {
+        // "aws" is typed, with an autosuggestion drawn after the cursor: choosing "aws s3" adds
+        // " s3", not a second "s".
+        assert_eq!(missing_after("aws s3", "aws").as_deref(), Some(" s3"));
+        assert_eq!(missing_after("AWS s3", "aws").as_deref(), Some(" s3"), "case is not compared");
+        assert_eq!(missing_after("aws", "aws").as_deref(), Some(""));
+        // The typed text moved on and no longer starts the command: nothing is inserted.
+        assert_eq!(missing_after("aws s3", "awx"), None);
+        assert_eq!(missing_after("aws", "aws s3"), None);
+        assert_eq!(missing_after("\u{e9}cho hi", "\u{e9}"), Some("cho hi".into()), "by character, not byte");
     }
 
     #[test]

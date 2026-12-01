@@ -188,6 +188,15 @@ pub struct Marks {
     /// The prompt start (set with the range at A) and the command start (at B) as anchors,
     /// which survive reflow: the range is derived from them again when rows move.
     prompt_anchors: (Option<Anchor>, Option<Anchor>),
+    /// The right and secondary prompts of the prompt being typed at, which are not command text.
+    right: Vec<crate::prompt_state::RightPrompt>,
+    /// Where the non-initial prompt now being drawn started (`133;P;k=r` and its kin).
+    right_open: Option<(i64, usize)>,
+    /// A non-initial prompt is open, so the next 133;B closes it.
+    extra_open: bool,
+    /// The primary prompt has not sent its 133;B yet: one that closes a prompt nested inside it
+    /// also starts the command (reedline draws its right prompt before its only B).
+    awaiting_b: bool,
     /// Path-shaped text in the newest prompt, waiting for the app to ask the disk (B4): text
     /// only, nothing here probes anything.
     path_candidates: Vec<crate::pathnav::PathCandidate>,
@@ -510,8 +519,171 @@ impl Screen {
         if !self.marks.in_command {
             return None;
         }
-        let (a, b) = self.last_command_range()?;
-        Some(self.term.bounds_to_string(a, b))
+        let start = self.resolve(self.marks.command_start?)?;
+        Some(self.command_text(start, self.before(self.cursor_point())))
+    }
+
+    /// The grid cell at `(absolute line, column)`, None once its row left the buffer.
+    fn abs_point(&self, abs: (i64, usize)) -> Option<Point> {
+        let g = self.term.primary_grid();
+        let line = abs.0 - g.scrolled_off() as i64;
+        let (top, bottom) = (-(g.history_size() as i64), g.screen_lines() as i64 - 1);
+        (line >= top && line <= bottom).then(|| Point::new(Line(line as i32), Column(abs.1.min(g.columns().saturating_sub(1)))))
+    }
+
+    /// The text of the cells from `start` up to but not including `end` (both as
+    /// `abs_cursor` gives them); a prompt that ends at the margin ends at the column count.
+    fn text_of_cells(&self, start: (i64, usize), end: (i64, usize)) -> String {
+        let (Some(a), Some(last)) = (self.abs_point(start), if end.1 == 0 { self.abs_point((end.0 - 1, usize::MAX)) } else { self.abs_point((end.0, end.1 - 1)) }) else { return String::new() };
+        if last < a {
+            return String::new();
+        }
+        self.term.bounds_to_string(a, last)
+    }
+
+    /// A non-initial prompt starts (`133;P;k=r`, `k=s`, `k=c`): the user is still typing the
+    /// same command, so no mark is made and the prompt state does not move. Its cells are
+    /// recorded as excluded when its 133;B arrives (`terminalPromptDidStart`).
+    fn extra_prompt_start(&mut self) {
+        self.marks.extra_open = true;
+        self.marks.right_open = Some(self.abs_cursor());
+    }
+
+    /// The 133;B that closes a non-initial prompt: its cells, from where it started to the
+    /// cursor, are excluded from the command (`recordPendingExcludedSubrangeForNonInitialB`).
+    fn extra_prompt_end(&mut self) {
+        self.marks.extra_open = false;
+        let Some(start) = self.marks.right_open.take() else { return };
+        // Only a prompt still being built or typed at.
+        if !self.marks.current.and_then(|c| self.marks.records.get(&c)).is_some_and(|m| m.command_range.is_none()) {
+            return;
+        }
+        let mut end = self.abs_cursor();
+        if end < start {
+            // The shell drew it inside a cursor save and restore (reedline): it ran to the end
+            // of its row.
+            end = (start.0, self.term.columns());
+        }
+        if end <= start || end.0 - start.0 >= crate::prompt_state::MAX_RIGHT_ROWS {
+            return;
+        }
+        let text = self.text_of_cells(start, end);
+        crate::prompt_state::add_right_prompt(&mut self.marks.right, crate::prompt_state::RightPrompt { start, end, text });
+    }
+
+    /// The cells to leave out of the command in `a..=b`: the right prompts whose cells still
+    /// hold what they held (an erased one, or one typed over, is gone), then, on each row of
+    /// the command that no wrap continues, an unmarked one. A shell that does not mark its
+    /// right prompt leaves a run of empty cells after the command and the prompt's text running
+    /// to the margin; the longest such run ends the line (iTerm2's null policy, which the grid
+    /// cannot see as nulls: an empty cell is a space here). Each cut is inclusive.
+    fn command_cuts(&self, a: Point, b: Point) -> Vec<(Point, Point)> {
+        use crate::prompt_state::{MAX_GAP_ROWS, RIGHT_EDGE, RIGHT_GAP};
+        let mut cuts: Vec<(Point, Point)> = Vec::new();
+        for r in &self.marks.right {
+            if self.text_of_cells(r.start, r.end) != r.text {
+                continue;
+            }
+            let last = if r.end.1 == 0 { self.abs_point((r.end.0 - 1, usize::MAX)) } else { self.abs_point((r.end.0, r.end.1 - 1)) };
+            if let (Some(s), Some(l)) = (self.abs_point(r.start), last) {
+                cuts.push((s, l));
+            }
+        }
+        let grid = self.term.primary_grid();
+        let cols = grid.columns();
+        if b.line.0 - a.line.0 < MAX_GAP_ROWS as i32 {
+            for line in a.line.0..=b.line.0 {
+                if self.wrapped(line) || cols < RIGHT_EDGE + RIGHT_GAP + 2 {
+                    continue;
+                }
+                let row = &grid[Line(line)];
+                let first = if line == a.line.0 { a.column.0 } else { 0 };
+                let end = if line == b.line.0 { b.column.0 } else { cols - 1 };
+                // The prompt's text must reach the margin, and the range the whole row.
+                if end != cols - 1 {
+                    continue;
+                }
+                let empty = |c: usize| row[Column(c)].c == ' ' && !row[Column(c)].flags.contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER);
+                let Some(content) = (first..=end).find(|c| !empty(*c)) else { continue };
+                let Some(last) = (first..=end).rev().find(|c| !empty(*c)) else { continue };
+                if last + RIGHT_EDGE < cols {
+                    continue;
+                }
+                // The longest run of empty cells between the content and the last text.
+                let (mut best, mut run_start, mut c) = (None::<(usize, usize)>, 0, content);
+                while c <= last {
+                    if empty(c) {
+                        run_start = c;
+                        while c <= last && empty(c) {
+                            c += 1;
+                        }
+                        let len = c - run_start;
+                        if len >= RIGHT_GAP && best.is_none_or(|(_, l)| len >= l) {
+                            best = Some((run_start, len));
+                        }
+                    } else {
+                        c += 1;
+                    }
+                }
+                if let Some((from, _)) = best {
+                    cuts.push((Point::new(Line(line), Column(from)), Point::new(Line(line), Column(end))));
+                }
+            }
+        }
+        cuts.sort();
+        cuts
+    }
+
+    /// The cell after `p`, the first of the next row at the margin.
+    fn after(&self, p: Point) -> Point {
+        if p.column.0 + 1 >= self.term.columns() { Point::new(p.line + 1, Column(0)) } else { Point::new(p.line, Column(p.column.0 + 1)) }
+    }
+
+    /// One piece of a command text: the cells `s..=e`, after the break that the row's end
+    /// between it and the piece before would have made.
+    fn push_piece(&self, out: &mut String, prev_end: &mut Option<Point>, s: Point, e: Point) {
+        if e < s {
+            return;
+        }
+        if prev_end.is_some_and(|p| s.line > p.line && !self.wrapped(p.line.0)) {
+            out.push('\n');
+        }
+        out.push_str(&self.term.bounds_to_string(s, e));
+        *prev_end = Some(e);
+    }
+
+    /// The text of the command in `a..=b` without its right prompts.
+    fn command_text(&self, a: Point, b: Point) -> String {
+        if b < a {
+            return String::new();
+        }
+        let cuts = self.command_cuts(a, b);
+        if cuts.is_empty() {
+            return self.term.bounds_to_string(a, b);
+        }
+        let (mut out, mut from, mut prev_end) = (String::new(), a, None);
+        for (cs, ce) in cuts {
+            if cs > from {
+                self.push_piece(&mut out, &mut prev_end, from, self.before(cs).min(b));
+            }
+            from = from.max(self.after(ce));
+            if from > b {
+                return out;
+            }
+        }
+        self.push_piece(&mut out, &mut prev_end, from, b);
+        out
+    }
+
+    /// `b` with the trailing right prompts of the command taken off it.
+    fn trim_right_prompts(&self, a: Point, mut b: Point) -> Point {
+        for (cs, ce) in self.command_cuts(a, b).into_iter().rev() {
+            // A cut that touches the end (the next cell is past `b`) is not part of the range.
+            if cs > a && self.after(ce) > b && cs <= b {
+                b = self.before(cs);
+            }
+        }
+        b
     }
 
     /// The last `max` rows (scrollback and screen) as characters, and the cursor's row in
@@ -814,7 +986,8 @@ impl Screen {
         let Some(from) = self.composer_from else { return };
         let cursor = self.abs_cursor();
         self.composer_from = Some(cursor);
-        if cursor <= from {
+        // A right or secondary prompt being drawn is not echo of the command.
+        if cursor <= from || self.marks.extra_open {
             return;
         }
         let (part, cells) = self.echo_between(from, cursor);
@@ -1122,7 +1295,10 @@ impl Screen {
     pub fn last_command_range(&self) -> Option<(Point, Point)> {
         if self.marks.in_command {
             let start = self.resolve(self.marks.command_start?)?;
-            return Some((start, self.before(self.cursor_point())));
+            let last = self.before(self.cursor_point());
+            // An erased right prompt, or one typed over, excludes nothing: the text over its
+            // cells stays in the range (iTerm2 `3a6a0cb14`).
+            return Some((start, self.trim_right_prompts(start, last)));
         }
         let m = self.marks.records.get(&self.marks.last_command?)?;
         let (a, b) = m.command_range?;
@@ -1377,6 +1553,17 @@ impl Screen {
                 // Any A reaches the machine (`PSM:291-305`); only the kinds that make a mark
                 // move the prompt range, which stays with the marks.
                 let counted = matches!(kind, PromptKind::Initial | PromptKind::Unknown);
+                // A right, secondary or continuation prompt is drawn in the middle of the
+                // command line: no new mark, and the prompt state stays where it is.
+                if !counted {
+                    self.extra_prompt_start();
+                    return;
+                }
+                // Whatever an earlier draw of this prompt excluded no longer describes the screen.
+                self.marks.right.clear();
+                self.marks.right_open = None;
+                self.marks.extra_open = false;
+                self.marks.awaiting_b = true;
                 let events = self.prompt_state.a();
                 self.composer_events.extend(events);
                 let redraw = self.marks.in_command;
@@ -1398,6 +1585,15 @@ impl Screen {
                 }
             }
             Osc::CommandStart => {
+                // A B that closes a non-initial prompt is not the command's start, unless the
+                // primary prompt has not had its own yet.
+                if std::mem::take(&mut self.marks.extra_open) {
+                    self.extra_prompt_end();
+                    if !std::mem::take(&mut self.marks.awaiting_b) {
+                        return;
+                    }
+                }
+                self.marks.awaiting_b = false;
                 let events = self.prompt_state.b();
                 self.composer_events.extend(events);
                 self.marks.in_command = true;
@@ -1439,12 +1635,22 @@ impl Screen {
                 }
                 self.stuck_keys.command_started(true, self.app_kitty_flags());
                 let Some(cur) = self.marks.current else { return };
-                let end = self.anchor_here(cur);
+                let mut end = self.anchor_here(cur);
                 let start = self.marks.command_start.take();
                 let text = match (start.and_then(|a| self.resolve(a)), end) {
-                    (Some(a), Some(_)) => self.term.bounds_to_string(a, self.before(self.cursor_point())),
+                    (Some(a), Some(_)) => {
+                        let last = self.before(self.cursor_point());
+                        // A right prompt after the command is no part of its range either.
+                        let trimmed = self.trim_right_prompts(a, last);
+                        if trimmed != last {
+                            end = self.anchor_at(cur, self.after(trimmed)).or(end);
+                        }
+                        self.command_text(a, trimmed)
+                    }
                     _ => String::new(),
                 };
+                self.marks.right.clear();
+                self.marks.right_open = None;
                 let text = text.trim().to_string();
                 // Output starts at the next line when the cursor is past column 0.
                 let p = self.cursor_point();
@@ -1479,6 +1685,9 @@ impl Screen {
                 self.marks.running = false;
                 self.marks.prompt_range = Default::default();
                 self.marks.prompt_anchors = (None, None);
+                self.marks.right.clear();
+                self.marks.right_open = None;
+                self.marks.extra_open = false;
                 if std::mem::take(&mut self.marks.in_command) {
                     // Ended without starting (Ctrl+C at the prompt): the mark goes away.
                     if let Some(cur) = self.marks.current.take() {
@@ -2802,18 +3011,18 @@ mod tests {
     }
 
     #[test]
-    fn any_prompt_kind_reaches_the_machine() {
-        use crate::prompt_state::{Event, State};
+    fn a_non_initial_prompt_leaves_the_machine_alone() {
+        use crate::prompt_state::State;
         let mut s = Screen::new(40, 10);
         s.prompt_state.enabled = true;
         s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
         s.take_composer_events();
         let marks = s.marks_in_order().len();
-        // A continuation prompt (k=s) dismisses as PSM:291 does for any A, makes no mark, and
-        // keeps the prompt range (so B does not re-capture: the range is unchanged).
+        // A continuation prompt (k=s) is drawn in the middle of the command line (iTerm2
+        // `terminalPromptDidStart`): no mark, no dismiss, the state and the prompt range stay.
         s.feed(b"\r\n\x1b]133;A;k=s\x07> ");
-        assert_eq!(s.take_composer_events(), vec![Event::Dismiss]);
-        assert_eq!(s.prompt_state.state, State::ReceivingPrompt);
+        assert!(s.take_composer_events().is_empty());
+        assert!(matches!(s.prompt_state.state, State::Entering { .. }));
         assert_eq!(s.marks_in_order().len(), marks);
         assert_eq!(s.prompt_rows().1, vec!["$ ".to_string()]);
     }
@@ -3212,5 +3421,165 @@ mod tests {
         assert_eq!((color(&m, true), color(&m, false)), (MarkColor::Other, MarkColor::Error));
         assert_eq!(crate::scrollbar::series_of_mark(Some(143), true), crate::scrollbar::Series::Other);
         assert_eq!(crate::scrollbar::series_of_mark(Some(143), false), crate::scrollbar::Series::Error);
+    }
+
+    // A zsh-like right prompt: drawn at column 32 (1-based 33) after the primary prompt's B,
+    // marked or not, then the cursor goes back to just after the prompt. 40 columns, so the
+    // prompt's text "RPROMPT" ends at column 38 and the margin has one blank cell.
+    const RIGHT_DRAWN: &[u8] = b"\x1b[33G";
+    const BACK_TO_COMMAND: &[u8] = b"\x1b[3G";
+
+    fn right_prompt_screen(marked: bool) -> Screen {
+        let mut s = Screen::new(40, 10);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        s.feed(RIGHT_DRAWN);
+        if marked {
+            s.feed(b"\x1b]133;P;k=r\x07RPROMPT\x1b]133;B\x07");
+        } else {
+            s.feed(b"RPROMPT");
+        }
+        s.feed(BACK_TO_COMMAND);
+        s
+    }
+
+    fn last_command(s: &Screen) -> String {
+        s.shell.history.last().map(|r| r.command.clone()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_marked_right_prompt_is_not_in_the_command() {
+        let mut s = right_prompt_screen(true);
+        assert!(s.at_prompt() == Some(true), "the right prompt's B did not end the command line");
+        s.feed(b"ls -l");
+        assert_eq!(s.typed_command().as_deref(), Some("ls -l"));
+        // The shell's Enter leaves the cursor on the next row, past the right prompt's row.
+        s.feed(b"\r\n\x1b]133;C\x07out\r\n");
+        assert_eq!(last_command(&s), "ls -l");
+        let m = s.marks_in_order()[0].1.clone();
+        assert_eq!(m.command, "ls -l");
+        let (a, b) = s.last_command_range().unwrap();
+        assert_eq!(s.term().bounds_to_string(a, b).trim_end(), "ls -l", "the command's range stops before the prompt too");
+        // A command spanning rows keeps its second row, with the right prompt out of the first.
+        let mut s = right_prompt_screen(true);
+        s.feed(b"echo a \\\r\n> echo b");
+        s.feed(b"\r\n\x1b]133;C\x07");
+        assert_eq!(last_command(&s), "echo a \\\n> echo b");
+        // A right prompt marked again (a redraw) does not pile up.
+        let mut s = right_prompt_screen(true);
+        for _ in 0..50 {
+            s.feed(b"\x1b[33G\x1b]133;P;k=r\x07RPROMPT\x1b]133;B\x07");
+        }
+        assert_eq!(s.marks.right.len(), 1);
+        s.feed(BACK_TO_COMMAND);
+        s.feed(b"pwd\r\n\x1b]133;C\x07");
+        assert_eq!(last_command(&s), "pwd");
+    }
+
+    #[test]
+    fn an_unmarked_rprompt_after_nulls_is_not_in_the_command() {
+        let mut s = right_prompt_screen(false);
+        s.feed(b"ls -l");
+        s.feed(b"\r\n\x1b]133;C\x07out\r\n");
+        assert_eq!(last_command(&s), "ls -l", "the empty cells end the line");
+        // Later rows are still read.
+        let mut s = right_prompt_screen(false);
+        s.feed(b"echo a \\\r\n> echo b");
+        s.feed(b"\r\n\x1b]133;C\x07");
+        assert_eq!(last_command(&s), "echo a \\\n> echo b");
+        // Spaces the user typed inside the command stay: no text runs to the margin after them.
+        let mut s = Screen::new(40, 10);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo a    b\r\n\x1b]133;C\x07");
+        assert_eq!(last_command(&s), "echo a    b");
+        // Nor does a short gap before text that happens to end at the margin.
+        let mut s = Screen::new(40, 10);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo a b cdefghijklmnopqrstuvwxyz01234\r\n\x1b]133;C\x07");
+        assert_eq!(last_command(&s), "echo a b cdefghijklmnopqrstuvwxyz01234");
+    }
+
+    #[test]
+    fn a_long_command_reaching_the_right_prompt_keeps_every_character() {
+        // zsh erases the right prompt when the text reaches it and draws the command over its
+        // cells, so the exclusion that was recorded no longer describes anything.
+        let typed = "ls abcdefghijklmnopqrstuvwxyz0123456";
+        assert_eq!(typed.len() + 2, 38);
+        for erase in [true, false] {
+            // Without the erase the text has to cover the prompt's last cell to leave nothing of it.
+            let typed = if erase { typed.to_string() } else { format!("{typed}x") };
+            let typed = typed.as_str();
+            let mut s = right_prompt_screen(true);
+            let (head, tail) = typed.split_at(28);
+            s.feed(head.as_bytes());
+            if erase {
+                s.feed(b"\x1b[K");
+            }
+            s.feed(tail.as_bytes());
+            assert_eq!(s.typed_command().as_deref(), Some(typed), "erase={erase}");
+            s.feed(b"\r\n\x1b]133;C\x07");
+            assert_eq!(last_command(&s), typed, "erase={erase}");
+            let (a, b) = s.last_command_range().unwrap();
+            assert_eq!(s.term().bounds_to_string(a, b).trim_end(), typed, "erase={erase}");
+        }
+        // The same with no marks: the text reaches the margin with no gap.
+        let mut s = right_prompt_screen(false);
+        s.feed(b"\x1b[K");
+        s.feed(typed.as_bytes());
+        s.feed(b"\r\n\x1b]133;C\x07");
+        assert_eq!(last_command(&s), typed);
+    }
+
+    #[test]
+    fn select_current_command_keeps_text_typed_over_a_hidden_right_prompt() {
+        let typed = "ls abcdefghijklmnopqrstuvwxyz0123456";
+        let mut s = right_prompt_screen(true);
+        s.feed(typed[..28].as_bytes());
+        s.feed(b"\x1b[K");
+        s.feed(typed[28..].as_bytes());
+        // Still typing: the range is the typed text, every character of it.
+        let (a, b) = s.last_command_range().unwrap();
+        assert_eq!(s.term().bounds_to_string(a, b).trim_end(), typed);
+        // A prompt still showing is no part of the selection once the command is on the next row.
+        let mut s = right_prompt_screen(true);
+        s.feed(b"ls\r\n");
+        let (a, b) = s.last_command_range().unwrap();
+        assert_eq!(s.term().bounds_to_string(a, b).trim_end(), "ls", "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn right_prompt_marks_do_not_start_or_move_the_command() {
+        // reedline draws its right prompt between the primary A and its only B: that B also
+        // starts the command.
+        let mut s = Screen::new(40, 10);
+        s.feed(b"\x1b]133;A\x07$ \x1b[33G\x1b]133;P;k=r\x07RPROMPT\x1b[3G\x1b]133;B\x07");
+        assert_eq!(s.at_prompt(), Some(true));
+        s.feed(b"ls\r\n\x1b]133;C\x07");
+        assert_eq!(last_command(&s), "ls");
+        // After the primary B (powerlevel10k): the right prompt's B closes only itself.
+        let mut s = right_prompt_screen(true);
+        assert_eq!(s.at_prompt(), Some(true));
+        s.feed(b"x");
+        assert_eq!(s.typed_command().as_deref(), Some("x"));
+        // The prompt state machine never saw the right prompt as a prompt.
+        let mut s = Screen::new(40, 10);
+        s.prompt_state.enabled = true;
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        s.take_composer_events();
+        s.feed(b"\x1b[33G\x1b]133;P;k=r\x07RPROMPT\x1b]133;B\x07");
+        assert!(s.take_composer_events().is_empty());
+        assert!(s.prompt_state.entering());
+    }
+
+    #[test]
+    fn a_right_prompt_flood_stays_bounded() {
+        use crate::prompt_state::MAX_RIGHT_PROMPTS;
+        let mut s = right_prompt_screen(true);
+        for i in 0..5000 {
+            s.feed(format!("\x1b[{}G\x1b]133;P;k=r\x07R{i}\x1b]133;B\x07", 2 + i % 30).as_bytes());
+        }
+        assert!(s.marks.right.len() <= MAX_RIGHT_PROMPTS, "{}", s.marks.right.len());
+        // Starts with no end add nothing at all.
+        for _ in 0..5000 {
+            s.feed(b"\x1b]133;P;k=r\x07");
+        }
+        assert!(s.marks.right.len() <= MAX_RIGHT_PROMPTS);
     }
 }

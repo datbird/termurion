@@ -114,7 +114,13 @@ impl App {
             WKey::Named(NamedKey::Shift | NamedKey::Control | NamedKey::Alt | NamedKey::Super) => return false,
             _ => CKey::Other,
         };
+        // What is typed now, not what was when the list opened: a shell's autosuggestion or a
+        // key that raced the list must not leave the pick repeating a character.
+        let live = self.panes.get(&pane).and_then(|p| p.own().typed_command()).map(|t| t.trim_start().to_string());
         let Some((_, list)) = self.completion.as_mut() else { return false };
+        if let (Kind::Commands { typed }, Some(live)) = (&mut list.kind, live) {
+            *typed = live;
+        }
         let reply = list.key(key);
         // A closed Auto Command Completion list stays closed until the typed text changes.
         if let Kind::Commands { typed } = &list.kind

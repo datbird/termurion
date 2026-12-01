@@ -227,7 +227,9 @@ impl App {
         match what {
             // Only what was not typed yet goes (iTerm2's CommandHistoryPopup).
             PopupFor::Commands(typed) => {
-                let rest = shell_history::remainder(value, typed);
+                // What is typed now decides what is missing, not what was when the list opened.
+                let live = self.panes.get(&pane).and_then(|p| p.own().typed_command()).map_or_else(|| typed.clone(), |t| t.trim_start().to_string());
+                let Some(rest) = crate::autocomplete::missing_after(value, &live) else { return };
                 // A shown dropdown takes the pick (`PS:20422-20425`).
                 if self.composer_shown(pane) {
                     return self.composer_insert(pane, &rest);

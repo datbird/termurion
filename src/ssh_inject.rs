@@ -34,6 +34,10 @@ pub static FILES: [Embedded; 7] = [
     embedded!("iterm2-shell-integration-loader.fish", "fish/vendor_conf.d"),
 ];
 
+/// Scripts only the installer writes. iTerm2 never uploads tcsh's script over ssh, since tcsh
+/// cannot be injected, so it stays out of `FILES` and the payload.
+pub static LOCAL_ONLY: [Embedded; 1] = [embedded!("iterm2_shell_integration.tcsh", "")];
+
 /// The local folder every embedded file is said to live in, as iTerm2's flat bundle
 /// Resources hold all seven side by side.
 const RESOURCES: &str = "termurion-resources";
@@ -664,12 +668,12 @@ mod tests {
     fn embedded_files_are_iterm2s() {
         use sha2::{Digest, Sha256};
         let want = [
-            ("iterm2_shell_integration.bash", 47053, "2ba74f411bc8e43e"),
-            ("iterm2_shell_integration.zsh", 20739, "6826c8f0fedded72"),
-            ("iterm2_shell_integration.fish", 22450, "c38b0938c5f64431"),
-            ("iterm2_shell_integration.xonsh", 21563, "198b9ef8734f3698"),
+            ("iterm2_shell_integration.bash", 58277, "8c81a6ed8c707236"),
+            ("iterm2_shell_integration.zsh", 34216, "6553ad29b1e1a131"),
+            ("iterm2_shell_integration.fish", 35254, "1f6cc684d21e5525"),
+            ("iterm2_shell_integration.xonsh", 31939, "201ed5e7f2d6d592"),
             ("bash-si-loader", 2336, "0c1cd7ae5949b091"),
-            (".zshenv", 1438, "9393d21a9772bdbe"),
+            (".zshenv", 3064, "ee0267b2d8e8eb7e"),
             ("iterm2-shell-integration-loader.fish", 1528, "228a19f70f2928fd"),
         ];
         for (f, (name, len, sha)) in FILES.iter().zip(want) {
@@ -680,6 +684,36 @@ mod tests {
             assert!(!f.bytes.windows(2).any(|w| w == b"\r\n"), "{name} has CR LF");
             assert_eq!(f.subdir, if name.ends_with("loader.fish") { "fish/vendor_conf.d" } else { "" });
         }
+    }
+
+    /// The scripts are iTerm2's at d47d14052, byte for byte, except xonsh: its one docs link
+    /// points at Termurion's help page.
+    #[test]
+    fn the_embedded_scripts_match_upstream() {
+        use sha2::{Digest, Sha256};
+        let want = [
+            ("iterm2_shell_integration.bash", "8c81a6ed8c707236a658974d1d635080049fed9027db98789e31e4367d6b62fc"),
+            ("iterm2_shell_integration.zsh", "6553ad29b1e1a131ae4c446291f5305592e6e2322bc71e9d61b848d2969e9d76"),
+            ("iterm2_shell_integration.fish", "1f6cc684d21e5525a6b1a43bcc26878155f4dcadf1e82a6d577219ae2c8491f4"),
+            ("iterm2_shell_integration.tcsh", "9cd4d50c8f9c15751d2f34f13badcf440657a6c3c0c9c8231eb2e2998c2e567b"),
+            ("iterm2_shell_integration.xonsh", "201ed5e7f2d6d592f80fd600313f8c4335bf25308dd9e2b1d978e3b23734f365"),
+        ];
+        // The files in resources/, as the build sees them.
+        let on_disk: [(&str, &[u8]); 5] = [
+            ("iterm2_shell_integration.bash", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.bash")),
+            ("iterm2_shell_integration.zsh", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.zsh")),
+            ("iterm2_shell_integration.fish", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.fish")),
+            ("iterm2_shell_integration.tcsh", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.tcsh")),
+            ("iterm2_shell_integration.xonsh", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.xonsh")),
+        ];
+        let hex = |b: &[u8]| -> String { Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect() };
+        for (name, sha) in want {
+            let embedded = FILES.iter().chain(LOCAL_ONLY.iter()).find(|f| f.name == name).unwrap_or_else(|| panic!("{name} is not embedded"));
+            assert_eq!(hex(embedded.bytes), sha, "{name} differs from iTerm2's");
+            let file = on_disk.iter().find(|(n, _)| *n == name).unwrap().1;
+            assert_eq!(hex(file), sha, "{name} in resources/ differs");
+        }
+        assert!(!FILES.iter().any(|f| f.name.ends_with(".tcsh")), "tcsh is never uploaded over ssh");
     }
 
     #[test]

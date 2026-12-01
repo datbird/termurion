@@ -121,7 +121,8 @@ impl List {
                 _ => Reply::CloseAndPass,
             },
             Kind::Commands { typed } => {
-                let rest = chosen.map(|v| crate::shell_history::remainder(&v, typed));
+                // A pick that no longer starts with what is typed adds nothing.
+                let rest = chosen.and_then(|v| crate::autocomplete::missing_after(&v, typed));
                 match (key, rest) {
                     (Key::Enter, _) => Reply::CloseAndPass,
                     (Key::ShiftEnter, Some(r)) => Reply::Insert(r),

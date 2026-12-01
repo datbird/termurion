@@ -43,7 +43,7 @@ pub const WAITING_TEXT: &str = "\u{23f3} Waiting for command to complete\u{2026}
 pub const SEND_AGAIN: &str = "Send Again";
 pub const STEP1_DISCOVER: &str = "1. Discover.";
 pub const CONTINUE_TO_DISCOVER: &str = "\u{27a1} Select \u{201c}Continue\u{201d} to discover.";
-pub const SHELL_NOT_SUPPORTED: &str = "\u{1f6d1} Your shell is not supported.\n\nOnly bash, fish, xonsh, and zsh work with shell integration";
+pub const SHELL_NOT_SUPPORTED: &str = "\u{1f6d1} Your shell is not supported.\n\nOnly bash, fish, tcsh, xonsh, and zsh work with shell integration";
 pub const STEP2_WRITE: &str = "Step 2. Write the shell integration script.";
 pub const CONTINUE_TO_WRITE: &str = "\u{27a1} Select \u{201c}Continue\u{201d} to write the shell integration script.";
 pub const WROTE: &str = "\u{2705} Wrote the shell integration script.";
@@ -74,17 +74,19 @@ pub fn update_step(n: i32) -> String {
 pub enum Shell {
     Bash,
     Fish,
+    Tcsh,
     Xonsh,
     Zsh,
     Unknown,
 }
 
 impl Shell {
-    /// `iTermShellIntegrationShellString`. tcsh is not in the list: Termurion ships no tcsh script.
+    /// `iTermShellIntegrationShellString`.
     pub fn name(self) -> &'static str {
         match self {
             Shell::Bash => "bash",
             Shell::Fish => "fish",
+            Shell::Tcsh => "tcsh",
             Shell::Xonsh => "xonsh",
             Shell::Zsh => "zsh",
             Shell::Unknown => "an unsupported shell",
@@ -95,6 +97,8 @@ impl Shell {
         match name {
             "bash" => Shell::Bash,
             "fish" => Shell::Fish,
+            // macOS's /bin/csh is tcsh.
+            "tcsh" | "csh" => Shell::Tcsh,
             "xonsh" => Shell::Xonsh,
             "zsh" => Shell::Zsh,
             _ => Shell::Unknown,
@@ -176,11 +180,12 @@ pub fn script_text(shell: Shell, dotdir: &str, utilities: bool) -> Option<String
     let name = match shell {
         Shell::Bash => "iterm2_shell_integration.bash",
         Shell::Fish => "iterm2_shell_integration.fish",
+        Shell::Tcsh => "iterm2_shell_integration.tcsh",
         Shell::Xonsh => "iterm2_shell_integration.xonsh",
         Shell::Zsh => "iterm2_shell_integration.zsh",
         Shell::Unknown => return None,
     };
-    let file = crate::ssh_inject::FILES.iter().find(|f| f.name == name)?;
+    let file = crate::ssh_inject::FILES.iter().chain(crate::ssh_inject::LOCAL_ONLY.iter()).find(|f| f.name == name)?;
     let mut text = String::from_utf8_lossy(file.bytes).into_owned();
     if !utilities {
         return Some(text);
@@ -190,7 +195,9 @@ pub fn script_text(shell: Shell, dotdir: &str, utilities: bool) -> Option<String
         text.push_str("$PATH.insert(0, $HOME + '/.iterm2')");
         return Some(text);
     }
-    let aliases: Vec<String> = utility_names().into_iter().map(|c| format!("alias {c}={dotdir}/.iterm2/{c}")).collect();
+    // tcsh's alias takes a space where the other shells take an equals sign.
+    let eq = if shell == Shell::Tcsh { ' ' } else { '=' };
+    let aliases: Vec<String> = utility_names().into_iter().map(|c| format!("alias {c}{eq}{dotdir}/.iterm2/{c}")).collect();
     text.push_str(&aliases.join(";"));
     Some(text)
 }
@@ -252,6 +259,7 @@ pub fn dotfile_steps(shell: Shell, dotdir: &str) -> Option<Vec<Step>> {
     let mut first: Vec<String> = launch_bash(shell).trim().split('\n').map(|l| format!("{l}\n")).collect();
     let script = match shell {
         Shell::Zsh => format!("{dotdir}/.zshrc"),
+        Shell::Tcsh => "~/.login".to_string(),
         Shell::Bash => {
             first.push("IT2_INSTALLER_DOTFILE=$(test -f ~/.bash_profile && echo -n ~/.bash_profile || echo -n ~/.profile)\n".to_string());
             "\"$IT2_INSTALLER_DOTFILE\"".to_string()
@@ -348,7 +356,7 @@ impl Wizard {
     }
 
     pub fn go_back(&mut self) -> Vec<Act> {
-        self.cancel_run();
+        let acts = self.stop();
         self.page = match self.page {
             Page::Second | Page::PwshConfirm => Page::First,
             Page::Confirm | Page::Paste => Page::Second,
@@ -357,7 +365,7 @@ impl Wizard {
         self.stage = -1;
         self.shell = Shell::Unknown;
         self.unsupported = false;
-        Vec::new()
+        acts
     }
 
     pub fn choose_download(&mut self) {
@@ -384,6 +392,32 @@ impl Wizard {
     pub fn cancel_run(&mut self) {
         self.run = None;
         self.busy = false;
+    }
+
+    /// What types the helper shell out of a dotfile step that Cancel (or a restart) cut short
+    /// (iTerm2 `4eb90f351`). Cancel used to type nothing, so the helper stayed inside the if
+    /// statement or its here-document and the next install's discovery was read as part of it.
+    /// Control-U clears a half-typed line, a line ending the here-document comes next when one
+    /// is open, and a lone ")" is a syntax error that makes the shell throw the whole statement
+    /// away unrun, so the dotfile stays as it was. Once `fi` is typed the statement runs on its
+    /// own and only the exit is left. Nothing is typed before the helper has shown a prompt:
+    /// the exit would reach the user's own shell.
+    fn helper_stop_text(&self) -> Option<String> {
+        let run = self.run.as_ref().filter(|r| matches!(r.kind, RunKind::Dotfile { .. }))?;
+        let exit = exit_bash(self.shell);
+        match run.at {
+            1 | 4 => Some(format!("\u{15})\n{exit}")),
+            2 | 3 => Some(format!("\u{15}EOF\n)\n{exit}")),
+            5 => Some(exit.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Stops the run in progress and answers what must be typed to leave the helper shell.
+    pub fn stop(&mut self) -> Vec<Act> {
+        let text = self.helper_stop_text();
+        self.cancel_run();
+        text.map(Act::SendText).into_iter().collect()
     }
 
     // ----- the staged install -----
@@ -438,12 +472,12 @@ impl Wizard {
 
     /// The page's Back at a stage (`back:`).
     pub fn paste_back(&mut self) -> Vec<Act> {
-        self.cancel_run();
         if self.stage == 0 {
             return self.go_back();
         }
+        let acts = self.stop();
         self.stage -= 1;
-        Vec::new()
+        acts
     }
 
     /// The command Preview Command shows for the current stage (`NextCommandForSendShellCommands`).
@@ -623,8 +657,9 @@ impl View for WizardView {
 
     /// The close box is Cancel.
     fn on_close(&mut self) -> Vec<Act> {
-        self.wiz.cancel_run();
-        vec![Act::Close]
+        let mut acts = self.wiz.stop();
+        acts.push(Act::Close);
+        acts
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) -> Vec<Act> {
@@ -685,7 +720,10 @@ impl View for WizardView {
                 }
                 let enabled = !w.busy;
                 buttons_enabled(ui, &mut acts, &[(CANCEL, Side::Left, true), (GO_BACK, Side::Right, true), (CONTINUE, Side::Right, enabled)], &mut |name, acts| match name {
-                    CANCEL => acts.push(Act::CancelWork),
+                    CANCEL => {
+                        acts.extend(w.stop());
+                        acts.push(Act::CancelWork);
+                    }
                     GO_BACK => acts.extend(w.go_back()),
                     _ => acts.extend(w.download_continue()),
                 });
@@ -704,7 +742,8 @@ impl View for WizardView {
                     let r = ui.add(egui::Button::new(egui::RichText::new(label).small()));
                     if r.clicked() {
                         if w.busy {
-                            w.cancel_run();
+                            // A restart stops the earlier install first.
+                            acts.extend(w.stop());
                             acts.extend(w.paste_continue());
                         } else {
                             w.preview = !w.preview;
@@ -718,7 +757,10 @@ impl View for WizardView {
                 }
                 let (can_continue, can_skip) = (w.continue_enabled(), w.skip_enabled());
                 buttons_enabled(ui, &mut acts, &[(CANCEL, Side::Left, true), (GO_BACK, Side::Right, true), (SKIP, Side::Right, can_skip), (CONTINUE, Side::Right, can_continue)], &mut |name, acts| match name {
-                    CANCEL => acts.push(Act::CancelWork),
+                    CANCEL => {
+                        acts.extend(w.stop());
+                        acts.push(Act::CancelWork);
+                    }
                     GO_BACK => acts.extend(w.paste_back()),
                     SKIP => w.skip(),
                     _ => acts.extend(w.paste_continue()),
@@ -800,7 +842,7 @@ mod tests {
         assert_eq!(OFFLINE_CAPTION, "Guided manual installation. No download required.");
         assert_eq!(discovered("zsh"), "\u{2705} Discovered your shell: you use \u{201c}zsh\u{201d}.");
         assert_eq!(update_step(4), "Step 4. Update your shell\u{2019}s dotfile.");
-        assert!(SHELL_NOT_SUPPORTED.ends_with("Only bash, fish, xonsh, and zsh work with shell integration"));
+        assert!(SHELL_NOT_SUPPORTED.ends_with("Only bash, fish, tcsh, xonsh, and zsh work with shell integration"));
         for t in [FIRST_DESCRIPTION, SECOND_TEXT, UTILITIES_DESCRIPTION, FINISHED_TEXT] {
             assert!(!t.contains("iTerm2") && !t.contains("\u{2014}"), "{t}");
         }
@@ -818,8 +860,31 @@ mod tests {
     #[test]
     fn shells_are_named_by_the_last_word_of_the_path() {
         assert_eq!(Shell::from_name("zsh"), Shell::Zsh);
-        assert_eq!(Shell::from_name("tcsh"), Shell::Unknown, "tcsh ships no script");
+        assert_eq!(Shell::from_name("ksh"), Shell::Unknown);
         assert_eq!(Shell::Fish.name(), "fish");
+    }
+
+    #[test]
+    fn tcsh_is_a_known_shell() {
+        assert_eq!(Shell::from_name("tcsh"), Shell::Tcsh);
+        assert_eq!(Shell::from_name("csh"), Shell::Tcsh, "macOS's csh is tcsh");
+        assert_eq!(Shell::Tcsh.name(), "tcsh");
+        let text = script_text(Shell::Tcsh, "~", false).expect("tcsh has a script");
+        assert!(text.contains("133;P;k=r"), "the tcsh script marks its right prompt");
+        assert_eq!(script_path(Shell::Tcsh, "~"), "~/.iterm2_shell_integration.tcsh");
+        // tcsh reads ~/.login and aliases without an equals sign.
+        let typed: String = dotfile_steps(Shell::Tcsh, "~").unwrap().iter().map(|s| s.text.as_str()).collect();
+        assert!(typed.contains("grep iterm2_shell_integration ~/.login"), "{typed}");
+        assert!(typed.contains("test -e ~/.iterm2_shell_integration.tcsh && source ~/.iterm2_shell_integration.tcsh || true\n"), "{typed}");
+        let with = script_text(Shell::Tcsh, "~", true).unwrap();
+        assert!(with.contains("alias imgcat ~/.iterm2/imgcat"), "{}", &with[with.len() - 200..]);
+        // The wizard reaches it from a discovered shell.
+        let mut w = Wizard::new(Plan::Unix, false, "");
+        w.choose_offline();
+        w.paste_continue();
+        w.output(&lines(&["My shell is /bin/tcsh"]));
+        assert_eq!(w.shell(), Shell::Tcsh);
+        assert!(!w.paste_continue().is_empty(), "Continue types the script");
     }
 
     #[test]
@@ -851,7 +916,7 @@ mod tests {
         w.choose_offline();
         w.stage = 0;
         w.paste_continue();
-        w.output(&lines(&["My shell is /bin/tcsh"]));
+        w.output(&lines(&["My shell is /bin/ksh"]));
         assert_eq!(w.shell(), Shell::Unknown);
         assert!(w.paste_continue().is_empty(), "no script for it, so Continue types nothing");
         let (l, _) = w.stage_lines();
@@ -883,5 +948,62 @@ mod tests {
         plain.stage = 3;
         plain.skip();
         assert_eq!(plain.stage, 3, "without utilities there are four stages");
+    }
+
+    /// A wizard at the dotfile step with `at` texts sent (`4eb90f351`).
+    fn dotfile_run(shell: Shell, at: usize) -> Wizard {
+        let mut w = Wizard::new(Plan::Unix, false, "");
+        w.shell = shell;
+        w.stage = 2;
+        w.busy = true;
+        let steps = dotfile_steps(shell, "~").unwrap();
+        w.run = Some(Run { kind: RunKind::Dotfile { next: 3 }, steps, at, captures: Vec::new() });
+        w
+    }
+
+    fn typed(acts: &[Act]) -> Vec<String> {
+        acts.iter().filter_map(|a| if let Act::SendText(t) = a { Some(t.clone()) } else { None }).collect()
+    }
+
+    #[test]
+    fn cancel_in_the_dotfile_step_leaves_the_helper_shell() {
+        // In the if statement, or with its here-document closed: a syntax error drops it unrun.
+        for at in [1, 4] {
+            let mut w = dotfile_run(Shell::Zsh, at);
+            assert_eq!(typed(&w.stop()), vec!["\u{15})\nexit\nexit\n".to_string()], "at {at}");
+            assert!(!w.busy() && w.run.is_none());
+        }
+        // Inside the here-document: a line ends it first.
+        for at in [2, 3] {
+            let mut w = dotfile_run(Shell::Bash, at);
+            assert_eq!(typed(&w.stop()), vec!["\u{15}EOF\n)\nexit\nexit\n".to_string()], "at {at}");
+        }
+        // fi is typed: the statement runs on its own, so only the exit is left.
+        assert_eq!(typed(&dotfile_run(Shell::Fish, 5).stop()), vec!["exit\nexit\n".to_string()]);
+        // Nothing is typed before the helper showed a prompt, or after its exit: the exit would
+        // end the user's own shell.
+        assert!(dotfile_run(Shell::Zsh, 0).stop().is_empty());
+        assert!(dotfile_run(Shell::Zsh, 6).stop().is_empty());
+        // Xonsh's helper is a single bash.
+        let mut w = dotfile_run(Shell::Zsh, 3);
+        w.shell = Shell::Xonsh;
+        assert_eq!(typed(&w.stop()), vec!["\u{15}EOF\n)\nexit\n".to_string()]);
+    }
+
+    #[test]
+    fn only_the_dotfile_step_types_on_cancel() {
+        let mut w = Wizard::new(Plan::Unix, false, "");
+        w.choose_offline();
+        assert!(w.paste_continue().len() == 1);
+        assert!(w.stop().is_empty(), "discovery has no statement open");
+        assert!(!w.busy());
+    }
+
+    #[test]
+    fn going_back_from_a_dotfile_step_leaves_the_helper_too() {
+        let mut w = dotfile_run(Shell::Zsh, 2);
+        w.page = Page::Paste;
+        assert_eq!(typed(&w.paste_back()), vec!["\u{15}EOF\n)\nexit\nexit\n".to_string()]);
+        assert_eq!(w.stage, 1);
     }
 }

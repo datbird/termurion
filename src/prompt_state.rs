@@ -233,6 +233,48 @@ pub fn prompt_range(start: (i64, usize), end: (i64, usize)) -> ((i64, usize), (i
     (start, end)
 }
 
+/// A prompt drawn in the middle of the command line: a right prompt, or a continuation or
+/// secondary prompt (`OSC 133;P;k=r`, `k=c`, `k=s`). Its cells are not part of the command
+/// (`excludedSubranges`, iTerm2 `71309eb6b eaee1c8f4`). Positions are `(absolute line, column)`
+/// and the end is exclusive, so a prompt that ends at the margin ends at the column count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RightPrompt {
+    pub start: (i64, usize),
+    pub end: (i64, usize),
+    /// What the cells held when the prompt closed. When the command ends, a prompt whose cells
+    /// hold something else was erased or typed over, and no longer excludes anything.
+    pub text: String,
+}
+
+/// Most right prompts kept for one prompt. fish redraws its own after every key, but a new one
+/// replaces what it covers, so a shell that sends more than this is sending junk.
+pub const MAX_RIGHT_PROMPTS: usize = 8;
+/// A right prompt spans at most this many rows; a longer range is not one.
+pub const MAX_RIGHT_ROWS: i64 = 4;
+/// A gap of this many empty cells after content, with more text running to the margin, is an
+/// unmarked right prompt (see `Screen::command_text`).
+pub const RIGHT_GAP: usize = 2;
+/// The text of an unmarked right prompt reaches within this many cells of the margin.
+pub const RIGHT_EDGE: usize = 4;
+/// Rows of a command searched for an unmarked right prompt.
+pub const MAX_GAP_ROWS: i64 = 32;
+
+impl RightPrompt {
+    pub fn overlaps(&self, other: &RightPrompt) -> bool {
+        self.start < other.end && other.start < self.end
+    }
+}
+
+/// Adds `new`, replacing every prompt it overlaps (a redrawn one), and keeps at most
+/// `MAX_RIGHT_PROMPTS`, dropping the oldest.
+pub fn add_right_prompt(list: &mut Vec<RightPrompt>, new: RightPrompt) {
+    list.retain(|r| !r.overlaps(&new));
+    if list.len() >= MAX_RIGHT_PROMPTS {
+        list.remove(0);
+    }
+    list.push(new);
+}
+
 /// The key that holds the clear sequence (`ADV:675`), its default, and how long the probe
 /// waits for the echo (`PS:8703`).
 pub const CLEAR_KEY: &str = "ComposerClearSequence";
