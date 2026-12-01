@@ -1443,6 +1443,48 @@ mod tests {
         assert_eq!(f.results.matches.len(), 3);
     }
 
+    /// 3.7.8beta1: selecting a different command with Find open searches the new one.
+    #[test]
+    fn a_new_selected_command_is_searched() {
+        let mut p = commands_pane();
+        let mut f = typed("abc", Instant::now());
+        for (row, found) in [(4, 4), (8, 8)] {
+            let command = p.screen().prompt_at_or_before(row);
+            p.selected_command = command;
+            search_pane(&mut p, &mut f, find::Mode::SmartCase, true, true);
+            assert_eq!(f.results.matches.iter().map(|m| m.start.row).collect::<Vec<_>>(), [found]);
+        }
+        // Both ways the key goes off, the bar goes back to the whole buffer.
+        let src = include_str!("selection_ui.rs");
+        assert!(src.matches("self.find_range_changed(id)").count() >= 3);
+    }
+
+    /// 1429bf528: a click that selects a command re-runs the search quietly: the view stays where
+    /// it is and no match is picked.
+    #[test]
+    fn clicking_a_command_with_find_open_does_not_scroll() {
+        let mut p = crate::pane::Pane::recording(1, 30, 6);
+        let mut text = String::new();
+        for i in 0..30 {
+            text.push_str(&format!("\x1b]133;A\x07$ \x1b]133;B\x07c{i}\r\n\x1b]133;C\x07abc\r\n\x1b]133;D;0\x07"));
+        }
+        p.screen().feed(text.as_bytes());
+        p.screen().term_mut().scroll_display(alacritty_terminal::grid::Scroll::Delta(20));
+        let offset = p.screen().term().grid().display_offset();
+        assert!(offset > 0);
+        let command = p.screen().prompt_at_or_before(1 - offset as i32);
+        assert!(command.is_some());
+        p.selected_command = command;
+        let mut f = typed("abc", Instant::now());
+        search_pane(&mut p, &mut f, find::Mode::SmartCase, true, true);
+        assert_eq!(f.results.matches.len(), 1);
+        assert_eq!(f.results.current, None, "no match is current");
+        assert_eq!(p.screen().term().grid().display_offset(), offset, "the view did not move");
+        // The click path asks for the quiet kind.
+        let body = include_str!("find_ui.rs").split("pub(super) fn find_range_changed").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(body.contains("self.search_as(id, true, true)"));
+    }
+
     /// A Filter or Zoom view has no marks: its search is not restricted, and the bar says nothing.
     #[test]
     fn a_view_is_never_restricted() {

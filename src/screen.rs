@@ -690,6 +690,16 @@ impl PendingColors {
     }
 }
 
+/// The summary line a fold is made with.
+enum FoldLine {
+    /// Built from the folded rows: the first line's styles kept.
+    Own,
+    /// Built by the caller (a block's).
+    Row(Row<Cell>),
+    /// A caption, drawn muted (Fold All's).
+    Text(String),
+}
+
 impl Screen {
     /// Whether a file is arriving: a `File` string still open, or a `MultipartFile` before its end.
     pub fn receiving_file(&self) -> bool {
@@ -1235,10 +1245,52 @@ impl Screen {
         self.term.resize(GridSize { cols, rows });
         // The watched pane moved: any output counts again.
         self.term.print_watch = None;
+        // A selection of blank cells only is nothing to copy (754761537).
+        if self.selection_holds_only_nulls() {
+            self.clear_selection();
+        }
         self.sync_selection();
         // Reflow moved rows: triggers go on from the cursor.
         self.triggers_from_cursor();
         self.composer_rows_moved();
+    }
+
+    /// Whether the live selection covers nothing but blank default cells (iTerm2's nulls: no
+    /// character, no color, no image). A selection too big to read in one look counts as
+    /// holding something, so a resize never scans a whole scrollback.
+    fn selection_holds_only_nulls(&self) -> bool {
+        use alacritty_terminal::term::cell::Flags;
+        const LOOK: usize = 200_000;
+        let Some(range) = self.term.selection.as_ref().and_then(|s| s.to_range(&self.term)) else { return false };
+        let grid = self.term.grid();
+        let cols = grid.columns();
+        let (top, bottom) = (-(grid.history_size() as i32), grid.screen_lines() as i32 - 1);
+        let (a, b) = (range.start.line.0.max(top), range.end.line.0.min(bottom));
+        let (left, right) = (range.start.column.0.min(range.end.column.0), range.start.column.0.max(range.end.column.0));
+        let mut seen = 0;
+        for l in a..=b {
+            let (from, to) = if range.is_block {
+                (left, right)
+            } else {
+                (if l == range.start.line.0 { range.start.column.0 } else { 0 }, if l == range.end.line.0 { range.end.column.0 } else { cols - 1 })
+            };
+            seen += to.saturating_sub(from) + 1;
+            if seen > LOOK {
+                return false;
+            }
+            for c in from..=to.min(cols - 1) {
+                let cell = &grid[Line(l)][Column(c)];
+                let null = matches!(cell.c, ' ' | '\0')
+                    && cell.zerowidth().is_none()
+                    && cell.image().is_none()
+                    && cell.bg == Cell::default().bg
+                    && (cell.flags - Flags::WRAPLINE).is_empty();
+                if !null {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     /// Before the grid narrows to `cols`: the restored-session banner bar, made at the width the
@@ -2277,12 +2329,12 @@ impl Screen {
         if last <= first {
             return false;
         }
-        let text = |s: &Self, l: i32| {
-            let row = &s.term.primary_grid()[Line(l)];
-            (0..s.term.columns()).map(|c| row[Column(c)].c).collect::<String>()
+        let caption = {
+            let g = self.term.primary_grid();
+            let last_text = (0..g.columns()).map(|c| g[Line(last)][Column(c)].c).collect::<String>();
+            crate::fold::summary(&g[Line(first)], last_text.trim_start(), (last - first + 1 - 2) as usize, g.columns())
         };
-        let caption = crate::fold::summary(&text(self, first), text(self, last).trim_start(), (last - first + 1 - 2) as usize, self.term.columns());
-        let Some(fold) = self.fold_as(first, last, Some(caption)) else { return false };
+        let Some(fold) = self.fold_with(first, last, FoldLine::Row(caption)) else { return false };
         let g = self.term.primary_grid_mut();
         let (top, bottom) = (-(g.history_size() as i32), g.screen_lines() as i32 - 1);
         if let Some(l) = (top..=bottom).find(|l| g[Line(*l)].fold() == fold) {
@@ -2615,8 +2667,12 @@ impl Screen {
         self.fold_as(first, last, None)
     }
 
-    /// `fold` with a caption of its own for the summary line (Fold All's).
+    /// `fold` with a caption of its own for the summary line (Fold All's), shown muted.
     pub fn fold_as(&mut self, first: i32, last: i32, caption: Option<String>) -> Option<u32> {
+        self.fold_with(first, last, caption.map_or(FoldLine::Own, FoldLine::Text))
+    }
+
+    fn fold_with(&mut self, first: i32, last: i32, line: FoldLine) -> Option<u32> {
         use alacritty_terminal::term::cell::Flags;
         let grid = self.term.primary_grid();
         let (top, bottom) = (-(grid.history_size() as i32), grid.screen_lines() as i32 - 1);
@@ -2624,19 +2680,26 @@ impl Screen {
         if self.term.mode().contains(TermMode::ALT_SCREEN) || first > last || first < top || last > bottom || (first..=last).contains(&cursor) {
             return None;
         }
-        let text = |l: i32| (0..grid.columns()).map(|c| grid[Line(l)][Column(c)].c).collect::<String>();
-        let summary = caption.unwrap_or_else(|| crate::fold::summary(&text(first), &text(last), (last - first + 1) as usize, grid.columns()));
+        let mut row = match line {
+            FoldLine::Row(row) => row,
+            FoldLine::Own => {
+                let last_text = (0..grid.columns()).map(|c| grid[Line(last)][Column(c)].c).collect::<String>();
+                crate::fold::summary(&grid[Line(first)], &last_text, (last - first + 1) as usize, grid.columns())
+            }
+            FoldLine::Text(text) => {
+                let mut rows = self.text_rows(&[text]);
+                rows.truncate(1);
+                let mut row = rows.pop().unwrap_or_else(|| Row::new(self.term.columns()));
+                for c in 0..row.len() {
+                    row[Column(c)].flags.insert(Flags::DIM | Flags::ITALIC);
+                }
+                row
+            }
+        };
         self.next_fold += 1;
         let id = self.next_fold;
-        let mut rows = self.text_rows(&[summary]);
-        rows.truncate(1);
-        for row in rows.iter_mut() {
-            for c in 0..row.len() {
-                row[Column(c)].flags.insert(Flags::DIM | Flags::ITALIC);
-            }
-            row.set_fold(id);
-        }
-        let removed = self.splice_rows(first, last, rows);
+        row.set_fold(id);
+        let removed = self.splice_rows(first, last, vec![row]);
         self.folds.insert(id, removed);
         Some(id)
     }
@@ -7728,5 +7791,27 @@ mod tests {
         // Copy cols 1..2 (1-based: ends on WIDE_CHAR at col 1) to row 3 col 1.
         s.feed(b"\x1b[1;1;1;2;1;3;1;1$v");
         assert_dual(&s, 2, 1..2, "DECCRA split wide right");
+    }
+
+    /// 754761537: a selection of blank cells only is dropped when the pane resizes, one with
+    /// text on any line stays.
+    #[test]
+    fn a_selection_of_only_nulls_is_dropped_on_resize() {
+        use alacritty_terminal::index::{Point, Side};
+        use alacritty_terminal::selection::{Selection, SelectionType};
+        let pick = |s: &mut Screen, a: i32, b: i32| {
+            let mut sel = Selection::new(SelectionType::Simple, Point::new(Line(a), Column(2)), Side::Left);
+            sel.update(Point::new(Line(b), Column(5)), Side::Right);
+            s.set_selection(Some(sel), crate::seltext::Mode::Character);
+        };
+        let mut s = Screen::with_scrollback(20, 6, 100);
+        s.feed(b"top\r\n\r\n\r\nmiddle");
+        pick(&mut s, 1, 2);
+        assert!(s.term().selection.is_some());
+        s.resize(20, 8);
+        assert!(s.term().selection.is_none(), "nothing in it but nulls");
+        pick(&mut s, 0, 1);
+        s.resize(20, 9);
+        assert!(s.term().selection.is_some(), "text on its first line");
     }
 }

@@ -54,8 +54,14 @@ pub fn click_window(screen: &Screen, row: usize, col: usize) -> Option<(usize, u
 pub fn word_span(screen: &Screen, at: Pos, rule: &Rule, seg: &dyn Segmenter, window: Option<(usize, usize)>) -> (Pos, Pos) {
     // Only the rows a word can reach (B6): LONG_MAX cells to the right, and as far left as atoms
     // are laid out (REGEX_REACH with a regex), never the whole wrapped line a program printed.
-    let up = if rule.regex.is_some() { wordsel::REGEX_REACH } else { wordsel::LONG_MAX };
-    let Some(line) = find::logical_around(screen, at.row, window, up, wordsel::LONG_MAX) else { return (at, at) };
+    // A regex word also reads at most max(20, 2 x the screen height) rows (fcbc399f4).
+    let line = if rule.regex.is_some() && window.is_none() {
+        let rows = (2 * screen.term().grid().screen_lines()).max(20);
+        find::logical_around_rows(screen, at.row, rows)
+    } else {
+        find::logical_around(screen, at.row, window, wordsel::LONG_MAX, wordsel::LONG_MAX)
+    };
+    let Some(line) = line else { return (at, at) };
     let line = &line;
     let Some(offset) = line.offset_of(at) else { return (at, at) };
     let range = wordsel::word_at(line, offset, rule, seg);
@@ -315,8 +321,16 @@ impl App {
     pub(super) fn command_click_tick(&mut self) -> Option<Instant> {
         // The key turned off (Settings): no command stays selected (`textViewReloadSelectedCommand`).
         if !self.globals.bool("ClickToSelectCommand") && self.panes.values().any(|p| p.selected_command.is_some()) {
-            for p in self.panes.values_mut() {
+            let mut was = Vec::new();
+            for (id, p) in self.panes.iter_mut() {
+                if p.selected_command.is_some() {
+                    was.push(*id);
+                }
                 p.selected_command = None;
+            }
+            // An open Find bar looks at the whole buffer again.
+            for id in was {
+                self.find_range_changed(id);
             }
             self.redraw();
         }
@@ -370,8 +384,15 @@ impl App {
     pub(super) fn disable_command_selection(&mut self) {
         self.globals.set("ClickToSelectCommand", toml::Value::Boolean(false));
         self.save_globals();
-        for p in self.panes.values_mut() {
+        let mut was = Vec::new();
+        for (id, p) in self.panes.iter_mut() {
+            if p.selected_command.is_some() {
+                was.push(*id);
+            }
             p.selected_command = None;
+        }
+        for id in was {
+            self.find_range_changed(id);
         }
         self.command_info = None;
         self.redraw();
@@ -807,6 +828,30 @@ mod tests {
         small.feed(b"short word here\r\n");
         let (a, b) = word_span(&small, Pos { row: 0, col: 7 }, &rule, &seg, None);
         assert_eq!((a.col, b.col), (6, 9), "{a:?} {b:?}");
+    }
+
+    /// fcbc399f4: with a word regex, a match that runs on across a soft wrap is one word, and a
+    /// line wrapped for a million cells reads only a window of rows around the click.
+    #[test]
+    fn word_regex_matches_across_a_soft_wrap() {
+        let mut s = crate::screen::Screen::with_scrollback(20, 4, 1000);
+        s.feed(b"aaaaaaaaaaaaaaaaaaaaBBBB end");
+        let rule = Rule { regex_mode: true, chars: String::new(), regex: Rule::compile("a+B+") };
+        let seg = wordsel::NoSegmenter;
+        let (a, b) = word_span(&s, Pos { row: 0, col: 2 }, &rule, &seg, None);
+        assert_eq!((a, b), (Pos { row: 0, col: 0 }, Pos { row: 1, col: 3 }));
+        let (a, b) = word_span(&s, Pos { row: 1, col: 1 }, &rule, &seg, None);
+        assert_eq!((a, b), (Pos { row: 0, col: 0 }, Pos { row: 1, col: 3 }), "clicked on the second row");
+
+        let mut big = crate::screen::Screen::with_scrollback(80, 24, 20_000);
+        big.feed("x".repeat(1_000_000).as_bytes());
+        let rule = Rule { regex_mode: true, chars: String::new(), regex: Rule::compile("x+") };
+        crate::find::work::take();
+        let (a, b) = word_span(&big, Pos { row: 6000, col: 5 }, &rule, &seg, None);
+        let read = crate::find::work::take();
+        assert!(read <= 48 * 80, "{read} cells read, 2 x 24 rows at most");
+        assert!(a <= Pos { row: 6000, col: 5 } && Pos { row: 6000, col: 5 } <= b, "{a:?} {b:?}");
+        assert!(b.row - a.row < 48, "the match is cut at the window's edge");
     }
 
     /// Merge seam (S7): a plain press records 13r's path-mark press before 13s decides between a

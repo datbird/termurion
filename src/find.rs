@@ -199,6 +199,37 @@ pub fn logical_around(screen: &Screen, row: usize, window: Option<(usize, usize)
     logical_between(screen, first, last).into_iter().next()
 }
 
+/// The logical line holding buffer row `row`, read over at most `max_rows` of its rows with the
+/// clicked one in the middle; rows one side lacks go to the other (fcbc399f4: a regex word
+/// reads max(20, 2 x the screen height) rows, however long the wrapped line is). A match
+/// reaching past the window is cut at its edge. None past the buffer.
+pub fn logical_around_rows(screen: &Screen, row: usize, max_rows: usize) -> Option<Logical> {
+    use alacritty_terminal::grid::Dimensions;
+    let grid = screen.term().grid();
+    let (top, bottom) = (-(grid.history_size() as i32), grid.screen_lines() as i32 - 1);
+    let line = row as i32 + top;
+    if line < top || line > bottom {
+        return None;
+    }
+    let room = max_rows.max(1) as i32 - 1;
+    let (mut above, mut below) = (0, 0);
+    while above < room && line - above > top && wraps(screen, line - above - 1) {
+        above += 1;
+    }
+    while below < room && line + below < bottom && wraps(screen, line + below) {
+        below += 1;
+    }
+    let half = room / 2;
+    let (up, down) = if above <= half {
+        (above, below.min(room - above))
+    } else if below <= room - half {
+        (above.min(room - below), below)
+    } else {
+        (half, room - half)
+    };
+    logical_between(screen, line - up, line + down).into_iter().next()
+}
+
 /// The text of every logical line, oldest first, without the cell map (for Filter).
 pub fn logical_texts(screen: &Screen) -> Vec<String> {
     use alacritty_terminal::grid::Dimensions;
@@ -257,8 +288,10 @@ pub(crate) fn lines_over(screen: &Screen, first: usize, last: usize) -> Vec<(Str
 /// search matches what the pane draws (never across cells, so a match still covers whole cells).
 fn push_cell_text(out: &mut String, screen: &Screen, cell: &alacritty_terminal::term::cell::Cell) {
     // Nothing to normalize: the common case adds no allocation.
+    // A cell the cursor skipped over (CHA, CUF, CUP) holds no character: it reads as a space,
+    // so a search for "a b" matches across it (fe54bd10c).
     if screen.normalization == crate::encoding::Form::None || (cell.c.is_ascii() && cell.zerowidth().is_none()) {
-        out.push(cell.c);
+        out.push(if cell.c == '\0' { ' ' } else { cell.c });
         out.extend(cell.zerowidth().into_iter().flatten());
         return;
     }
@@ -286,7 +319,7 @@ pub(crate) fn lines_between(screen: &Screen, top: i32, bottom: i32) -> Vec<(Stri
     for l in top..=bottom {
         let row = &grid[Line(l)];
         let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-        let end = if wrapped { cols } else { (0..cols).rev().find(|&c| row[Column(c)].c != ' ').map_or(0, |c| c + 1) };
+        let end = if wrapped { cols } else { (0..cols).rev().find(|&c| !matches!(row[Column(c)].c, ' ' | '\0')).map_or(0, |c| c + 1) };
         for c in 0..end {
             let cell = &row[Column(c)];
             if !cell.flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER) {
@@ -338,7 +371,7 @@ fn logical_between(screen: &Screen, top: i32, bottom: i32) -> Vec<Logical> {
         let row = &grid[Line(l)];
         let r = (l + history) as usize;
         let wrapped = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-        let end = if wrapped { cols } else { (0..cols).rev().find(|&c| row[Column(c)].c != ' ').map_or(0, |c| c + 1) };
+        let end = if wrapped { cols } else { (0..cols).rev().find(|&c| !matches!(row[Column(c)].c, ' ' | '\0')).map_or(0, |c| c + 1) };
         #[cfg(test)]
         work::add(end);
         for c in 0..end {
@@ -383,7 +416,7 @@ pub fn rows_text(screen: &Screen, first: i32, last: i32, window: Option<(usize, 
     for l in first.max(top)..=last.min(bottom) {
         let row = &grid[Line(l)];
         let wraps = row[Column(cols - 1)].flags.contains(Flags::WRAPLINE);
-        let end = if wraps { to + 1 } else { (from..=to).rev().find(|&c| row[Column(c)].c != ' ').map_or(from, |c| c + 1) };
+        let end = if wraps { to + 1 } else { (from..=to).rev().find(|&c| !matches!(row[Column(c)].c, ' ' | '\0')).map_or(from, |c| c + 1) };
         let mut r = RowText { text: String::new(), cells: Vec::new(), wraps };
         #[cfg(test)]
         work::add(end.saturating_sub(from));
@@ -770,5 +803,51 @@ mod tests {
         let big = search(100_000);
         assert!(big < small * 8 + std::time::Duration::from_millis(50), "4x the rows took {big:?} against {small:?}");
         assert!(big < std::time::Duration::from_secs(5), "{big:?}");
+    }
+
+    /// fe54bd10c: a cell the cursor skipped counts as a space for Find.
+    #[test]
+    fn find_treats_skipped_cells_as_spaces() {
+        let mut s = Screen::with_scrollback(20, 4, 100);
+        s.feed(b"a\x1b[Cb");
+        assert_eq!(find_all(&s, "a b").unwrap().len(), 1);
+        // A cell that really holds NUL counts too, and a trailing one is no text.
+        {
+            use alacritty_terminal::index::{Column, Line};
+            let g = s.term_mut().grid_mut();
+            g[Line(1)][Column(0)].c = 'x';
+            g[Line(1)][Column(1)].c = '\0';
+            g[Line(1)][Column(2)].c = 'y';
+            g[Line(1)][Column(3)].c = '\0';
+        }
+        assert_eq!(find_all(&s, "x y").unwrap().len(), 1);
+        assert!(logical_texts(&s).iter().all(|t| !t.contains('\0')));
+    }
+
+    /// 710d0f737: going backward and wrapping reports the match the search began on once, at
+    /// the end of the lap, and no match twice in one lap.
+    #[test]
+    fn a_wrapped_backward_search_stops_before_its_first_match() {
+        let m = |r| Match { start: at(r, 0), end: at(r, 1) };
+        let mut r = Results { matches: vec![m(1), m(2), m(3)], current: None };
+        r.start_at(at(2, 0));
+        assert_eq!(r.current, Some(1));
+        let mut seen = Vec::new();
+        for _ in 0..3 {
+            let (hit, wrapped) = r.step(true);
+            seen.push((hit.unwrap().start.row, wrapped));
+        }
+        assert_eq!(seen, [(1, false), (3, true), (2, false)]);
+    }
+
+    /// fcbc399f4: a word regex reads the rows of a soft-wrapped line around the click, at most
+    /// `max_rows` of them.
+    #[test]
+    fn a_soft_wrapped_line_is_one_logical_line_for_the_word_window() {
+        let s = screen("..................wrap\nl3");
+        let one = logical_around_rows(&s, 1, 4).unwrap();
+        assert_eq!(one.text, "..................wrap");
+        let capped = logical_around_rows(&s, 1, 1).unwrap();
+        assert_eq!(capped.text, "ap", "one row only");
     }
 }
