@@ -121,6 +121,19 @@ pub fn osc4_answers(reply: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The OSC 7501 feature query's answer in a pane's reply bytes. tmux does not know the query, so
+/// a program in a tmux integration pane hears back from Termurion or never reports its status.
+pub fn program_status_answers(reply: &[u8]) -> Vec<u8> {
+    let n = crate::program_status::QUERY_REPLY;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(at) = reply[i..].windows(n.len()).position(|w| w == n) {
+        out.extend_from_slice(n);
+        i += at + n.len();
+    }
+    out
+}
+
 /// Whether the paste buffer offer shows: sync is off, never answered, and not showing.
 pub fn offer_paste_sync(sync_on: bool, answered: bool, bar_showing: bool) -> bool {
     !sync_on && !answered && !bar_showing
@@ -185,6 +198,12 @@ mod tests {
         let reply = b"\x1b[?62;c\x1b]4;1;rgb:cdcd/0000/0000\x07\x1b]11;rgb:0000/0000/0000\x1b\\\x1b]4;2;rgb:0000/cdcd/0000\x1b\\\x1b]4;3";
         assert_eq!(osc4_answers(reply), b"\x1b]4;1;rgb:cdcd/0000/0000\x07\x1b]4;2;rgb:0000/cdcd/0000\x1b\\");
         assert!(osc4_answers(b"\x1b[0n").is_empty());
+    }
+
+    #[test]
+    fn only_the_program_status_query_answer_leaves_tmux_panes_besides_osc4() {
+        assert_eq!(program_status_answers(b"\x1b[?62;c\x1b]7501;?\x1b\\\x1b[0n"), crate::program_status::QUERY_REPLY);
+        assert!(program_status_answers(b"\x1b[0n").is_empty());
     }
 
     #[test]

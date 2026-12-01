@@ -1381,8 +1381,11 @@ impl Pane {
                     // tmux answers queries for its panes itself, but OSC 4 when this
                     // client is the elected one.
                     let reply = match &self.pty {
-                        Some(Io::Tmux(t)) if t.answers_osc4.get() => crate::tmux_clients::osc4_answers(&reply),
-                        Some(Io::Tmux(_)) => Vec::new(),
+                        Some(Io::Tmux(t)) => {
+                            let mut answers = if t.answers_osc4.get() { crate::tmux_clients::osc4_answers(&reply) } else { Vec::new() };
+                            answers.extend(crate::tmux_clients::program_status_answers(&reply));
+                            answers
+                        }
                         _ => reply,
                     };
                     // A report passes the connecting queue (`PS:16212-16220`) but is held
@@ -1465,7 +1468,12 @@ impl Pane {
         }
         self.watch_stuck(bytes);
         let reply = feed_own(&mut self.state(), bytes);
-        if !reply.is_empty() && self.tmux_io().is_none() {
+        if self.tmux_io().is_some() {
+            let answers = crate::tmux_clients::program_status_answers(&reply);
+            if !answers.is_empty() {
+                self.reply(&answers);
+            }
+        } else if !reply.is_empty() {
             self.reply(&reply);
         }
     }

@@ -158,6 +158,9 @@ impl App {
                 wake = Some(wake.map_or(d, |w| w.min(d)));
             }
         }
+        if let Some(d) = self.tick_program_status(now) {
+            wake = Some(wake.map_or(d, |w| w.min(d)));
+        }
         if !expired.is_empty() {
             self.tools_changed();
             for id in expired {
@@ -165,6 +168,67 @@ impl App {
             }
         }
         wake
+    }
+
+    /// Held OSC 7501 notifications whose interval ended go out, one text for all of a session's
+    /// records. Returns the earliest deadline still waiting.
+    pub(super) fn tick_program_status(&mut self, now: Instant) -> Option<Instant> {
+        let patterns = self.status_patterns();
+        let mut wake: Option<Instant> = None;
+        let mut posts: Vec<(PaneId, String)> = Vec::new();
+        for (id, p) in self.panes.iter_mut() {
+            let mut s = p.own_mut();
+            if s.program_status_deadline().is_none() {
+                continue;
+            }
+            // A record that left a notifying state since its notice was held is no longer news.
+            let notifying = crate::status_tool::notifying_keys(&s.program_status_display(), &patterns);
+            s.program_status.notifier.retain(&notifying);
+            if let Some(text) = s.program_status.notifier.tick(now) {
+                posts.push((*id, text));
+            }
+            if let Some(d) = s.program_status_deadline() {
+                wake = Some(wake.map_or(d, |w| w.min(d)));
+            }
+        }
+        for (pane, text) in posts {
+            self.post_program_status_notice(pane, &text);
+        }
+        wake
+    }
+
+    /// Records the program moved into a new state: each one whose status notifies posts its
+    /// own notification, rate limited per session (`programStatusRecordDidChangeState`).
+    pub(super) fn program_status_announced(&mut self, pane: PaneId, records: Vec<(String, Option<String>, bool, String)>) {
+        let patterns = self.status_patterns();
+        let now = Instant::now();
+        let mut posts = Vec::new();
+        if let Some(p) = self.panes.get_mut(&pane) {
+            let mut s = p.own_mut();
+            for (key, label, is_root, status) in records {
+                if !crate::status_tool::should_notify(Some(&status), &patterns) {
+                    continue;
+                }
+                let text = crate::program_status::notice_text(label.as_deref(), is_root, &status);
+                if let Some(now_text) = s.program_status.notifier.notify(now, &key, text) {
+                    posts.push(now_text);
+                }
+            }
+            let notifying = crate::status_tool::notifying_keys(&s.program_status_display(), &patterns);
+            s.program_status.notifier.retain(&notifying);
+        }
+        for text in posts {
+            self.post_program_status_notice(pane, &text);
+        }
+        self.tools_changed();
+    }
+
+    fn post_program_status_notice(&mut self, pane: PaneId, text: &str) {
+        let (title, _) = crate::status_tool::notify_text(&self.session_label(pane).0, "");
+        match crate::platform::notify::show_with(&title, text, self.globals.bool("SilentUserNotifications")) {
+            Ok(()) => self.notified_pane(pane),
+            Err(e) => self.banners.set("notify", format!("Could not show a notification: {e}")),
+        }
     }
 
     /// Status changes, seen once per pass: the pattern notifications, the Session Status

@@ -364,6 +364,11 @@ pub fn notify_text(name: &str, status: &str) -> (String, String) {
     (format!("Session \u{201c}{name}\u{201d}"), format!("Status changed to \u{201c}{status}\u{201d}"))
 }
 
+/// The keys of the OSC 7501 records whose status the patterns notify for.
+pub fn notifying_keys(records: &[crate::program_status::Display], patterns: &[Pattern]) -> std::collections::HashSet<String> {
+    records.iter().filter(|r| should_notify(Some(&r.status), patterns)).map(|r| r.key.clone()).collect()
+}
+
 /// The Bell button's one-shot watch alert body (`iTermNotifyOnStatusChangeController.swift`,
 /// `presentAlert`): the session name, then the old and new status in their display form,
 /// `"none"` for an absent one.

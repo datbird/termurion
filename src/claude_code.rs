@@ -656,21 +656,10 @@ pub struct AgentOverlay {
 }
 
 impl AgentOverlay {
-    /// Applies an OSC 7501 agent report and merges it with any hook facts.
-    pub fn apply_report(&mut self, report: AgentReport, status: &mut crate::tabstatus::Status, ctl: &mut crate::tabstatus::Controller) -> bool {
-        if report.state == ReportState::Clear && report.is_root {
-            self.reset();
-            return ctl.apply(status, crate::tabstatus::Update { pairs: crate::tabstatus::Update::clear(), ..Default::default() });
-        }
-        self.reporting = true;
-        if let Some(prev) = &self.report
-            && matches!(prev.state, ReportState::Done | ReportState::Idle)
-            && report.state == ReportState::Working
-            && status.turn_open == Some(false)
-        {
-            self.last_message = None;
-            status.turn_open = None;
-        }
+    /// Applies the status the most urgent OSC 7501 record asks for. With `claude` set the hook's
+    /// facts are merged in (`3e937a620`); otherwise the record shows as reported.
+    pub fn apply_report(&mut self, report: AgentReport, claude: bool, status: &mut crate::tabstatus::Status, ctl: &mut crate::tabstatus::Controller) -> bool {
+        self.reporting = claude;
         self.report = Some(report);
         self.apply_resolved(status, ctl)
     }
@@ -700,16 +689,17 @@ impl AgentOverlay {
     /// Recomputes and applies the overlaid status from the current report and hook facts.
     pub fn apply_resolved(&self, status: &mut crate::tabstatus::Status, ctl: &mut crate::tabstatus::Controller) -> bool {
         let Some(report) = &self.report else { return false };
-        let facts = HookFacts { turn_open: status.turn_open, background_tasks: status.background_tasks, last_message: self.last_message.clone() };
+        // Outside Claude Code the hook's facts have no say.
+        let facts = if self.reporting { HookFacts { turn_open: status.turn_open, background_tasks: status.background_tasks, last_message: self.last_message.clone() } } else { HookFacts::default() };
         let has_message = report.message.as_deref().is_some_and(|m| !m.is_empty());
         let (st, dot, text, detail) = match resolve_overlay(report.state, report.is_root, has_message, &facts) {
             OverlayResolution::Background(count) => ("background", crate::cc_status::BACKGROUND, crate::cc_status::BACKGROUND, crate::cc_status::background_detail(count)),
             OverlayResolution::Detail(msg) => {
-                let (st, dot, text) = Self::palette_for(report.state);
+                let (st, dot, text) = crate::program_status::palette(report.state);
                 (st, dot, text, msg)
             }
             OverlayResolution::AsReported => {
-                let (st, dot, text) = Self::palette_for(report.state);
+                let (st, dot, text) = crate::program_status::palette(report.state);
                 (st, dot, text, report.message.clone().unwrap_or_default())
             }
         };
@@ -725,160 +715,11 @@ impl AgentOverlay {
         ctl.apply(status, crate::tabstatus::Update { pairs, ..Default::default() })
     }
 
-    fn palette_for(state: ReportState) -> (&'static str, &'static str, &'static str) {
-        match state {
-            ReportState::Idle => ("idle", crate::cc_status::IDLE_DOT, crate::cc_status::IDLE_TEXT),
-            ReportState::Working => ("working", crate::cc_status::WORKING, crate::cc_status::WORKING),
-            ReportState::Blocked => ("waiting", crate::cc_status::WAITING, crate::cc_status::WAITING),
-            ReportState::Done => ("done", crate::cc_status::IDLE_DOT, crate::cc_status::IDLE_DOT),
-            ReportState::Error => ("error", "#ff3b30", "#ff3b30"),
-            ReportState::Clear => ("", "", ""),
-        }
-    }
-
     pub fn reset(&mut self) {
         self.reporting = false;
         self.last_message = None;
         self.report = None;
     }
-}
-
-/// Parsed fields of an OSC 7501 Program Status Protocol report (`iTermProgramStatus.swift`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct ParsedProgramStatus {
-    pub state: ReportState,
-    pub id: Option<String>,
-    pub is_root: bool,
-    pub msg: Option<String>,
-    pub title: Option<String>,
-    pub app: Option<String>,
-    pub kind: Option<String>,
-    pub progress: Option<f64>,
-}
-
-/// Outcome of parsing an OSC 7501 payload (`?` query or validated report).
-#[derive(Clone, Debug, PartialEq)]
-pub enum ProgramStatusEvent {
-    Query,
-    Report(ParsedProgramStatus),
-}
-
-fn valid_segment(s: &str) -> bool {
-    !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'+'))
-}
-
-fn valid_id(s: &str) -> bool {
-    let mut count = 0usize;
-    for seg in s.split('/') {
-        count += 1;
-        if count > 8 || !valid_segment(seg) {
-            return false;
-        }
-    }
-    count >= 1
-}
-
-fn decode_program_status_b64(encoded: &str) -> Option<String> {
-    use base64::Engine;
-    use base64::alphabet::STANDARD;
-    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
-    if encoded.is_empty() {
-        return Some(String::new());
-    }
-    const DECODER: GeneralPurpose = GeneralPurpose::new(&STANDARD, GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent));
-    let bytes = DECODER.decode(encoded).ok()?;
-    if bytes.len() > 1024 {
-        return None;
-    }
-    let text = String::from_utf8(bytes).ok()?;
-    if text.chars().any(|c| (c as u32) <= 0x1f || (0x7f..=0x9f).contains(&(c as u32))) {
-        return None;
-    }
-    Some(text)
-}
-
-/// Parses the body after `7501;` into a query or validated program status report (`3e937a620`).
-pub fn parse_program_status(body: &str) -> Option<ProgramStatusEvent> {
-    if body.len() > 4088 {
-        return None;
-    }
-    if body == "?" {
-        return Some(ProgramStatusEvent::Query);
-    }
-    if body.is_empty() {
-        return None;
-    }
-    let mut state: Option<ReportState> = None;
-    let mut id: Option<String> = None;
-    let mut msg: Option<String> = None;
-    let mut title: Option<String> = None;
-    let mut app: Option<String> = None;
-    let mut kind: Option<String> = None;
-    let mut progress: Option<f64> = None;
-    for part in body.split(':') {
-        let (k, v) = part.split_once('=')?;
-        if k.is_empty() || k.len() > 16 || !k.bytes().all(|b| b.is_ascii_lowercase()) {
-            return None;
-        }
-        if !v.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b',' | b'+' | b'/' | b'=' | b'-')) {
-            return None;
-        }
-        match k {
-            "state" => {
-                state = Some(match v {
-                    "idle" => ReportState::Idle,
-                    "working" => ReportState::Working,
-                    "blocked" => ReportState::Blocked,
-                    "done" => ReportState::Done,
-                    "error" => ReportState::Error,
-                    "clear" => ReportState::Clear,
-                    _ => return None,
-                });
-            }
-            "id" => {
-                if !v.is_empty() {
-                    if !valid_id(v) {
-                        return None;
-                    }
-                    id = Some(v.to_string());
-                } else {
-                    id = None;
-                }
-            }
-            "msg" => {
-                msg = Some(decode_program_status_b64(v)?);
-            }
-            "title" => {
-                title = Some(decode_program_status_b64(v)?);
-            }
-            "app" => {
-                if !v.is_empty() {
-                    if !valid_segment(v) {
-                        return None;
-                    }
-                    app = Some(v.to_string());
-                }
-            }
-            "kind" => {
-                if !v.is_empty() {
-                    if !valid_segment(v) {
-                        return None;
-                    }
-                    kind = Some(v.to_string());
-                }
-            }
-            "progress" => {
-                if let Ok(p) = v.parse::<f64>()
-                    && p.is_finite() {
-                        progress = Some(p);
-                    }
-            }
-            _ => {}
-        }
-    }
-    let state = state?;
-    let is_root = id.is_none();
-    Some(ProgramStatusEvent::Report(ParsedProgramStatus { state, id, is_root, msg, title, app, kind, progress }))
 }
 
 /// The settings file's bytes, judged before it is read (the folder may be a stored one, P17).

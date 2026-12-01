@@ -11,7 +11,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::toolbelt_tools_ui::{Shown, is_modifier, now_ms, unix};
 use super::toolbelt_ui::{BeltDrag, ToolState, wrap_words};
@@ -72,6 +72,8 @@ pub(super) struct StatusItem {
     pub(super) color: Option<Rgb>,
     /// The bell watches this session.
     pub(super) watched: bool,
+    /// An OSC 7501 record (or the "+N" row) listed under its session's row.
+    pub(super) child: bool,
 }
 
 pub(super) struct StatusShown {
@@ -189,6 +191,7 @@ pub(super) fn captured_list_row(lines: &[String]) -> scene::ListRow {
 pub(super) fn status_list_row(item: &StatusItem, lines: &[String], rule_above: bool, avail: f32, scale: f32, dark: bool, width: &dyn Fn(&str) -> f32) -> scene::ListRow {
     let lead = status_lead(item, dark);
     let lead_w = scene::lead_width(&lead, scale);
+    let depth = usize::from(item.child);
     let right = item.row.shortcut.clone().map(|s| {
         let w = width(&s);
         (s, w)
@@ -200,6 +203,7 @@ pub(super) fn status_list_row(item: &StatusItem, lines: &[String], rule_above: b
         right,
         lines: lines.to_vec(),
         lines_indent: DETAIL_INDENT,
+        depth,
         dim: item.row.snoozed,
         rule_above,
         status_color: Some(item.color.unwrap_or(scene::list_secondary(dark))),
@@ -819,14 +823,101 @@ impl App {
         let items: Vec<StatusItem> = self
             .status_rows()
             .into_iter()
-            .map(|row| {
+            .flat_map(|row| {
                 let st = self.panes.get(&row.pane).map(|p| p.own().tab_status.clone()).unwrap_or_default();
                 let watched = self.status_watches.contains_key(&row.pane);
-                StatusItem { dot: st.display_dot_color(&patterns), color: st.display_text_color(&patterns), watched, row }
+                let kids = self.status_children(&row, &patterns);
+                let hide_detail = kids.is_some() && self.panes.get(&row.pane).is_some_and(|p| p.own().program_status_showing());
+                let mut row = row;
+                // The records set this status: a child row carries the message.
+                if hide_detail {
+                    row.detail = None;
+                }
+                let mut items = vec![StatusItem { dot: st.display_dot_color(&patterns), color: st.display_text_color(&patterns), watched, row, child: false }];
+                items.extend(kids.unwrap_or_default());
+                items
             })
             .collect();
         let rows: Vec<StatusRow> = items.iter().map(|i| i.row.clone()).collect();
         Shown::Status(StatusShown { separator: status_tool::separator_before(&rows), items, wraps: RefCell::default() })
+    }
+
+    /// The OSC 7501 records listed under a session's row, at most four, then a "+N" row. A
+    /// session with a single record lists none. In a merged workgroup every member's records
+    /// show under the one row, prefixed with the member's name, and members without records by
+    /// their plain status.
+    fn status_children(&self, row: &StatusRow, patterns: &[Pattern]) -> Option<Vec<StatusItem>> {
+        use crate::program_status::{self as ps, ChildRow};
+        let members: Vec<PaneId> = match self.globals.bool(status_tool::MERGE_KEY).then(|| self.workgroup_of(row.pane).map(|i| i.id.clone())).flatten() {
+            Some(group) => {
+                let mut m: Vec<PaneId> = self.panes.keys().copied().filter(|p| self.workgroup_of(*p).is_some_and(|i| i.id == group)).collect();
+                m.sort_unstable();
+                m
+            }
+            None => vec![row.pane],
+        };
+        let prefix = members.len() > 1;
+        let (mut from_records, mut from_statuses) = (Vec::new(), Vec::new());
+        for member in members {
+            let Some(p) = self.panes.get(&member) else { continue };
+            let own = p.own();
+            let name = prefix.then(|| self.session_label(member).0);
+            let shown = own.program_status_display();
+            let snoozed = self.belt.snoozed.get(&member) == Some(&own.tab_status_gen);
+            if !shown.is_empty() {
+                for d in &shown {
+                    from_records.push(ChildRow {
+                        session: member,
+                        key: d.key.clone(),
+                        label: ps::child_label(name.as_deref(), d),
+                        dot: status_tool::dot_color_override(Some(&d.status), patterns).or(d.dot),
+                        text: status_tool::text_color_override(Some(&d.status), patterns).or(d.text),
+                        status: d.status.clone(),
+                        progress: d.progress,
+                        detail: d.detail.clone().filter(|t| !t.is_empty()),
+                        updated: d.updated,
+                        snoozed,
+                    });
+                }
+            } else if let Some(n) = name.filter(|_| own.tab_status.is_active()) {
+                let st = &own.tab_status;
+                from_statuses.push(ChildRow {
+                    session: member,
+                    key: String::new(),
+                    label: n,
+                    status: st.status.clone().unwrap_or_default(),
+                    dot: st.display_dot_color(patterns),
+                    text: st.display_text_color(patterns),
+                    progress: None,
+                    detail: st.detail.clone().filter(|t| !t.is_empty()),
+                    updated: Instant::now(),
+                    snoozed,
+                });
+            }
+        }
+        if from_records.is_empty() {
+            return None;
+        }
+        from_records.extend(from_statuses);
+        if from_records.len() < 2 {
+            return None;
+        }
+        let (shown, hidden) = ps::child_rows(from_records, ps::MAX_CHILD_ROWS, &|s| status_tool::priority(Some(s), patterns));
+        let child_item = |c: &ChildRow, name: String, status: Option<String>, detail: Option<String>| StatusItem {
+            row: StatusRow { pane: c.session, snoozed: c.snoozed, priority: 0, changed: 0, name, status, detail, shortcut: None },
+            dot: c.dot,
+            color: c.text,
+            watched: false,
+            child: true,
+        };
+        let mut out: Vec<StatusItem> = shown.iter().map(|c| child_item(c, c.label.clone(), Some(ps::child_status_text(c)), c.detail.clone())).collect();
+        if let Some(first) = hidden.first() {
+            let mut more = child_item(first, format!("+{}", hidden.len()), None, None);
+            more.dot = None;
+            more.color = None;
+            out.push(more);
+        }
+        Some(out)
     }
 
     /// What Session Status reads: every pane of this window (its status's generation and its
@@ -838,7 +929,9 @@ impl App {
             for id in t.layout.panes() {
                 id.hash(h);
                 if let Some(p) = self.panes.get(&id) {
-                    p.own().tab_status_gen.hash(h);
+                    let own = p.own();
+                    own.tab_status_gen.hash(h);
+                    own.program_status.generation.hash(h);
                 }
                 self.session_label(id).0.hash(h);
                 self.buried.contains(id).hash(h);
@@ -854,6 +947,7 @@ impl App {
                     && let Some(p) = self.panes.get(&id)
                 {
                     p.own().tab_status_gen.hash(h);
+                    p.own().program_status.generation.hash(h);
                     self.session_label(id).0.hash(h);
                 }
             }
@@ -1108,6 +1202,13 @@ impl App {
             for (pane, from, to) in &real {
                 let Some(text) = to.as_deref().filter(|t| !t.is_empty()) else { continue };
                 if from.as_deref() == Some(text) || !status_tool::should_notify(Some(text), &patterns) {
+                    continue;
+                }
+                // A status the OSC 7501 records wrote was announced record by record already.
+                if self.panes.get(pane).is_some_and(|p| {
+                    let own = p.own();
+                    own.program_status.wrote_gen != 0 && own.program_status.wrote_gen == own.tab_status_gen
+                }) {
                     continue;
                 }
                 let (title, body) = status_tool::notify_text(&self.session_label(*pane).0, text);

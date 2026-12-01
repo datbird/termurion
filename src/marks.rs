@@ -1182,8 +1182,10 @@ impl Screen {
             return;
         }
         self.marks.running = false;
-        // A new prompt ends whatever the last program said it was doing (OSC 21337).
+        // A new prompt ends whatever the last program said it was doing (OSC 21337); records of
+        // OSC 7501 that finished stay and show again.
         self.clear_tab_status();
+        self.program_status_command_ended();
         if fresh_line && self.place_prompt_first_column && !self.pty_backed && self.cursor_point().column.0 > 0 {
             self.feed_raw(b"\r\n");
         }
@@ -1213,9 +1215,15 @@ impl Screen {
     /// Sets the progress bar's state; the request and the event follow a change of whether it
     /// shows (`PTYSession.m:24278-24279`).
     pub(crate) fn set_progress(&mut self, next: crate::progress::Progress) {
+        self.progress_gen = self.progress_gen.wrapping_add(1);
+        self.set_progress_quietly(next);
+    }
+
+    /// Sets the bar without moving `progress_gen`, so no 15 second timeout starts for it (a bar the
+    /// OSC 7501 records put up): the request and the event still follow a change of whether it shows.
+    pub(crate) fn set_progress_quietly(&mut self, next: crate::progress::Progress) {
         let (was, shown) = (self.progress.visible(), next.visible());
         self.progress = next;
-        self.progress_gen = self.progress_gen.wrapping_add(1);
         if shown != was {
             self.requests.push(crate::screen::Request::Progress(shown));
             let word = if shown { "appeared" } else { "disappeared" };
@@ -1249,6 +1257,11 @@ impl Screen {
                 return;
             }
             self.print_capture = None;
+        }
+        // Reports waiting are applied before another sequence acts, so each sees the order the
+        // program wrote them in.
+        if !matches!(osc, Osc::ProgramStatus(_)) {
+            self.flush_program_status();
         }
         use crate::trigger_events::{EventFacts, EventKind};
         let before = (self.shell.cwd.clone(), self.shell.host.clone(), self.shell.user.clone());
@@ -1352,18 +1365,7 @@ impl Screen {
                 let update = crate::tabstatus::Update::parse_osc(&payload);
                 self.apply_tab_status_update(update);
             }
-            Osc::ProgramStatus(payload) => match crate::claude_code::parse_program_status(&payload) {
-                Some(crate::claude_code::ProgramStatusEvent::Query) => {
-                    self.replies.extend_from_slice(b"\x1b]7501;?\x1b\\");
-                }
-                Some(crate::claude_code::ProgramStatusEvent::Report(r))
-                    if r.app.as_deref().is_none_or(|a| a == "claude-code")
-                        || (r.state == crate::claude_code::ReportState::Clear && r.is_root) =>
-                {
-                    self.apply_agent_report(r.state, r.is_root, r.msg);
-                }
-                _ => {}
-            }
+            Osc::ProgramStatus(payload) => self.program_status_osc(&payload),
             // iTerm2 sets the shape when the name is known and puts the default back otherwise.
             Osc::Pointer(name) => self.pointer = crate::pointer_shape::from_x11(&name),
             Osc::Clipboard(payload) => match crate::clipboard_osc::osc52(&payload) {
@@ -1522,6 +1524,7 @@ impl Screen {
                 // out-of-range field is ignored. The event fires when the bar appears or goes.
                 if let Some(next) = crate::progress::parse(body.as_deref(), self.progress) {
                     self.set_progress(next);
+                    self.program_status.controller.progress_protocol_did_report();
                     self.tab_status_progress_reported(next);
                 }
             }

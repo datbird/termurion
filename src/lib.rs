@@ -571,6 +571,7 @@ pub mod start_dir;
 pub mod shell_inject;
 pub mod sleep_guard;
 pub mod offscreen;
+pub mod program_status;
 pub mod progress;
 pub mod locale_guess;
 #[cfg(windows)]

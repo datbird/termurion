@@ -383,6 +383,8 @@ pub struct Screen {
     pub(crate) tab_status_ctl: crate::tabstatus::Controller,
     /// Combines OSC 7501 agent status reports with Claude Code hook facts (`3e937a620`).
     pub agent_overlay: crate::claude_code::AgentOverlay,
+    /// The pane's OSC 7501 records, the reports waiting to be applied, and the notification limiter.
+    pub program_status: crate::program_status::Session,
     /// When `tab_status` last changed: a tick shared by every screen, so it also orders
     /// changes across panes (Session Status' "older first", its snooze, and the tool's
     /// refresh). 0 until the first change.
@@ -574,6 +576,9 @@ pub enum Request {
     Notify { title: Option<String>, message: String },
     /// OSC 9;4: a progress bar appeared (true) or went away.
     Progress(bool),
+    /// OSC 7501 records that changed state: `(key, label, is root, status text)` each, for the
+    /// per-record notifications.
+    ProgramStatusAnnounce(Vec<(String, Option<String>, bool, String)>),
     /// A program set (Some) or reset (None) the session's title: the window's other sessions
     /// take it when SeparateWindowTitlePerTab is off.
     WindowTitle(Option<String>),
@@ -708,6 +713,11 @@ impl Screen {
 
     /// Applies an update with optional expiration and fallback; a change moves `tab_status_gen`.
     pub fn apply_tab_status_update(&mut self, update: crate::tabstatus::Update) -> bool {
+        // Only an update that changes what the session shows replaces a status the records put
+        // up; the hook's counts and turn flags say nothing about it.
+        if update.asserts_status() && update.preconditions_hold(&self.tab_status) {
+            self.program_status.controller.other_writer_did_set_status();
+        }
         if update.asserts_status() {
             self.tab_status_ctl.clear_acknowledged();
         }
@@ -718,14 +728,12 @@ impl Screen {
         changed
     }
 
-    /// Applies an OSC 7501 agent status report merged with any Claude Code hook facts (`3e937a620`).
+    /// Applies an OSC 7501 report from Claude Code (the root record, or one agent's) merged with
+    /// any hook facts (`3e937a620`), as the stream would deliver it.
     pub fn apply_agent_report(&mut self, state: crate::claude_code::ReportState, is_root: bool, message: Option<String>) -> bool {
-        let changed = self.agent_overlay.apply_report(crate::claude_code::AgentReport { state, is_root, message }, &mut self.tab_status, &mut self.tab_status_ctl);
-        if changed {
-            self.tab_status_ctl.clear_acknowledged();
-            self.tab_status_changed();
-        }
-        changed
+        let id = if is_root { Vec::new() } else { vec!["agent".to_string()] };
+        self.program_status.batch.add(crate::program_status::Report { state, id, kind: None, progress: None, app: Some(crate::program_status::CLAUDE_CODE_APP.to_string()), title: None, msg: message });
+        self.flush_program_status()
     }
 
     /// Parks a Claude Code hook update while OSC 7501 is reporting and refreshes the merged status.
@@ -783,6 +791,11 @@ impl Screen {
 
     /// Keypress in a `done` or `error` session turns it `idle` as an acknowledgment (`49936d3a5`).
     pub fn acknowledge_status_key(&mut self) -> bool {
+        // Records the program reported are seen first; the status they show follows.
+        if self.program_status_key() {
+            self.tab_status_ctl.mark_acknowledged(self.tab_status_gen);
+            return true;
+        }
         if self.tab_status_ctl.user_did_press_key(&mut self.tab_status) {
             self.tab_status_changed();
             self.tab_status_ctl.mark_acknowledged(self.tab_status_gen);
@@ -819,7 +832,7 @@ impl Screen {
         }
     }
 
-    fn tab_status_changed(&mut self) {
+    pub(crate) fn tab_status_changed(&mut self) {
         self.tab_status_gen = TAB_STATUS_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     }
 
@@ -887,6 +900,7 @@ impl Screen {
             tab_status: crate::tabstatus::Status::default(),
             tab_status_ctl: crate::tabstatus::Controller::default(),
             agent_overlay: crate::claude_code::AgentOverlay::default(),
+            program_status: Default::default(),
             tab_status_gen: 0,
             blocks: crate::blocks::Blocks::default(),
             buttons: crate::blocks::Buttons::default(),
@@ -1825,6 +1839,8 @@ impl Screen {
             }
         }
         reply.extend(self.feed_raw(&bytes[at..stop]));
+        // Reports read in this chunk are applied together: a flood costs one update.
+        self.flush_program_status();
         reply.extend(self.color_scheme_change());
         self.composer_accrue();
         self.run_triggers_after_feed();
@@ -2755,6 +2771,7 @@ impl Screen {
         if self.term.resets != self.resets_seen {
             self.clears += 1;
             self.resets_seen = self.term.resets;
+            self.program_status_removed();
             self.set_progress(crate::progress::Progress::Stopped);
             self.pointer = None;
         }
@@ -3150,6 +3167,10 @@ impl Screen {
         // A dead program's OSC 9;4 bar goes with it (13p seam S8, P21), through the one setter so
         // the window redraws.
         self.set_progress(crate::progress::Progress::Stopped);
+        // Done and error records outlive the program, so the user can still find out how it
+        // ended; the rest go with it.
+        self.program_status_bar_reset();
+        self.program_status_command_ended();
         self.unicode = Default::default();
         self.exec_failed = false;
         self.pointer = None;
