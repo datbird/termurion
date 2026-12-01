@@ -341,52 +341,63 @@ impl Records {
         if batch.is_empty() {
             return Changes::default();
         }
-        // The state each record was in before the batch, read up front: which records an earlier
-        // report evicted depends on how the batch was coalesced.
-        let before = self.map.clone();
+        // The state each reported record was in before the batch, read up front: which records an
+        // earlier report evicted depends on how the batch was coalesced. Only reported keys are
+        // looked at, so a flush costs by its reports, not by every record held.
         let mut reported: Vec<String> = Vec::new();
-        let mut seen: HashSet<String> = HashSet::new();
+        let mut before: HashMap<String, Option<State>> = HashMap::new();
         for report in batch {
             let key = report.key();
-            if seen.insert(key.clone()) {
+            if !before.contains_key(&key) {
+                before.insert(key.clone(), self.map.get(&key).map(|r| r.state));
                 reported.push(key);
             }
-            self.apply_one(report);
+        }
+        let mut changed = false;
+        for report in batch {
+            changed |= self.apply_one(report);
         }
         let order = ClearOrder::new(batch);
         let mut announce = Vec::new();
         for key in reported {
             // A later report in the batch may have removed the record.
             let Some(record) = self.map.get(&key) else { continue };
-            if before.get(&key).is_none_or(|b| !b.state.same_state(record.state)) || order.written_after_a_clear(&record.path) {
+            if before[&key].is_none_or(|b| !b.same_state(record.state)) || order.written_after_a_clear(&record.path) {
                 announce.push(key);
             }
         }
-        Changes { changed: self.map != before, announce }
+        Changes { changed, announce }
     }
 
-    fn apply_one(&mut self, report: &Report) {
+    /// Applies one report. True when what the records say changed: a record added, removed or
+    /// rewritten with other content (a rewrite that says the same is not a change).
+    fn apply_one(&mut self, report: &Report) -> bool {
         let key = report.key();
         let Some(state) = State::from_wire(report.state, report.kind) else {
+            let before = self.map.len();
             if report.id.is_empty() {
                 self.map.clear();
             } else {
                 let prefix = format!("{key}/");
                 self.map.retain(|k, _| *k != key && !k.starts_with(&prefix));
             }
-            return;
+            return self.map.len() != before;
         };
+        let mut changed = false;
         if !self.map.contains_key(&key)
             && self.map.len() >= self.capacity
             && let Some(oldest) = self.map.values().min_by_key(|r| r.serial).map(|r| r.id.clone())
         {
             self.map.remove(&oldest);
+            changed = true;
         }
+        changed |= self.map.get(&key).is_none_or(|old| old.state != state || old.message != report.msg || old.progress != report.progress || old.title != report.title || old.app != report.app);
         self.serial += 1;
         self.map.insert(
             key.clone(),
             Record { id: key, path: report.id.clone(), state, message: report.msg.clone(), progress: report.progress, title: report.title.clone(), app: report.app.clone(), serial: self.serial, updated: Instant::now() },
         );
+        changed
     }
 
     /// Removes records in these states written no later than `through`. True when any went.
@@ -1545,6 +1556,24 @@ mod tests {
     }
 
     #[test]
+    fn an_identical_rewrite_is_not_a_change() {
+        let mut r = Records::default();
+        assert!(r.apply(&[rep("state=working:id=a:progress=5")]).changed);
+        assert!(!r.apply(&[rep("state=working:id=a:progress=5")]).changed, "the same report again");
+        assert!(r.apply(&[rep("state=working:id=a:progress=6")]).changed);
+        assert!(!r.apply(&[rep("state=clear:id=zzz")]).changed, "clearing nothing");
+        assert!(r.apply(&[rep("state=clear:id=a")]).changed);
+        let mut s = crate::screen::Screen::new(20, 4);
+        feed(&mut s, "state=working:id=a");
+        let generation = s.program_status.generation;
+        assert!(generation > 0);
+        feed(&mut s, "state=working:id=a");
+        assert_eq!(s.program_status.generation, generation, "the tool is not told to redraw");
+        feed(&mut s, "state=done:id=a");
+        assert_eq!(s.program_status.generation, generation + 1);
+    }
+
+    #[test]
     fn blocked_records_say_why() {
         for (kind, text) in [("permission", "Waiting for approval"), ("question", "Waiting for an answer"), ("auth", "Waiting for login")] {
             let r = rep(&format!("state=blocked:kind={kind}"));
@@ -1614,6 +1643,13 @@ mod tests {
         let mut lone = crate::screen::Screen::new(20, 4);
         feed(&mut lone, "state=working");
         assert_eq!(child_label(None, &lone.program_status_display()[0]), "Overall");
+    }
+
+    #[test]
+    fn the_plus_n_row_hovers_with_its_hidden_records() {
+        // The row carries `more_tooltip` and the toolbelt hands it to the hover text.
+        assert!(include_str!("app/toolbelt_more_ui.rs").contains("more.tip = Some(ps::more_tooltip(&hidden));"));
+        assert!(include_str!("app/toolbelt_tools_ui.rs").contains("self.belt_tips.push((Rect { y: top, h: bottom - top, ..*r }, tip.clone()));"));
     }
 
     #[test]

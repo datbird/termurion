@@ -74,6 +74,8 @@ pub(super) struct StatusItem {
     pub(super) watched: bool,
     /// An OSC 7501 record (or the "+N" row) listed under its session's row.
     pub(super) child: bool,
+    /// Hover text: the "+N" row names the records it stands for (`configureMoreCell`).
+    pub(super) tip: Option<String>,
 }
 
 pub(super) struct StatusShown {
@@ -833,7 +835,7 @@ impl App {
                 if hide_detail {
                     row.detail = None;
                 }
-                let mut items = vec![StatusItem { dot: st.display_dot_color(&patterns), color: st.display_text_color(&patterns), watched, row, child: false }];
+                let mut items = vec![StatusItem { dot: st.display_dot_color(&patterns), color: st.display_text_color(&patterns), watched, row, child: false, tip: None }];
                 items.extend(kids.unwrap_or_default());
                 items
             })
@@ -909,12 +911,14 @@ impl App {
             color: c.text,
             watched: false,
             child: true,
+            tip: None,
         };
         let mut out: Vec<StatusItem> = shown.iter().map(|c| child_item(c, c.label.clone(), Some(ps::child_status_text(c)), c.detail.clone())).collect();
         if let Some(first) = hidden.first() {
             let mut more = child_item(first, format!("+{}", hidden.len()), None, None);
             more.dot = None;
             more.color = None;
+            more.tip = Some(ps::more_tooltip(&hidden));
             out.push(more);
         }
         Some(out)

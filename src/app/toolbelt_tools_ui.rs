@@ -581,7 +581,17 @@ impl App {
                 // Clear with nothing showing (`CO:268`).
                 Shown::Captured(c) if c.entries.is_empty() => disabled.push(ToolButton::Trash),
                 // Snooze needs a row; it and the bell light when on (`TS:595-625,1239-1255`).
-                Shown::Status(_) => {
+                Shown::Status(sh) => {
+                    // The "+N" row's hover text names the hidden records, as iTerm2's tooltip does.
+                    // The no-tooltips ruling is about buttons reading their label; this row has no
+                    // label to say it, and Snooze and the bell already hover through `belt_tips`.
+                    for (item, r) in sh.items.iter().zip(&l.rows) {
+                        // Only the part of the row the list shows answers the pointer.
+                        let (top, bottom) = (r.y.max(l.list.y), (r.y + r.h).min(l.list.y + l.list.h));
+                        if let Some(tip) = item.tip.as_ref().filter(|_| bottom > top) {
+                            self.belt_tips.push((Rect { y: top, h: bottom - top, ..*r }, tip.clone()));
+                        }
+                    }
                     let selected = self.status_selected();
                     let snoozed = selected.is_some_and(|p| self.belt.snoozed.contains_key(&p));
                     match selected {
