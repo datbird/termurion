@@ -126,14 +126,15 @@ pub struct Keys {
 impl Keys {
     /// The vendor's key, read from the store on first use and cached; None when there is no
     /// key or the read failed (a failure is retried on the next call). Code that can tell the
-    /// person why uses `get_checked`.
-    pub fn get(&mut self, v: Vendor, store: &mut dyn KeyStore) -> Option<Secret> {
+    /// person why uses `get_checked`. Private on purpose: a raw read is not a request's key, so
+    /// nothing outside this module can make one (a request goes through `for_model`).
+    fn get(&mut self, v: Vendor, store: &mut dyn KeyStore) -> Option<Secret> {
         self.get_checked(v, store).ok().flatten()
     }
 
     /// As `get`, but a failed read is the Err (for example the Unsupported text on a system with
     /// no credential store), not "no key", so a caller can show it.
-    pub fn get_checked(&mut self, v: Vendor, store: &mut dyn KeyStore) -> Result<Option<Secret>, String> {
+    fn get_checked(&mut self, v: Vendor, store: &mut dyn KeyStore) -> Result<Option<Secret>, String> {
         if let Some(cached) = self.cache.get(&v.raw()) {
             return Ok(cached.as_ref().map(Secret::duplicate));
         }
@@ -164,7 +165,7 @@ impl Keys {
     }
 
     /// The key stored for one manual model, read once and cached like a vendor's.
-    pub fn model_get(&mut self, id: &str, store: &mut dyn KeyStore) -> Option<Secret> {
+    fn model_get(&mut self, id: &str, store: &mut dyn KeyStore) -> Option<Secret> {
         if let Some(cached) = self.models.get(id) {
             return cached.as_ref().map(Secret::duplicate);
         }
@@ -224,7 +225,8 @@ impl Keys {
     }
 }
 
-/// The app's one key cache (12b's providers and the settings window share it).
+/// The app's one key cache (12b's providers and the settings window share it). Its public
+/// methods answer presence or take the store as an argument; the raw reads are private.
 pub fn shared() -> &'static Mutex<Keys> {
     static SHARED: OnceLock<Mutex<Keys>> = OnceLock::new();
     SHARED.get_or_init(|| Mutex::new(Keys::default()))
@@ -232,37 +234,77 @@ pub fn shared() -> &'static Mutex<Keys> {
 
 /// The key a request for `m` carries, through the app's one cache and the system store.
 pub fn stored_for(m: &Model) -> Option<Secret> {
-    shared().lock().unwrap_or_else(|e| e.into_inner()).for_model(m, &mut *system_store())
+    cache().for_model(m, &mut *system_store())
+}
+
+/// Whether the vendor has a key. It answers yes or no and hands out nothing.
+pub fn is_set(v: Vendor) -> bool {
+    cache().is_set(v, &mut *system_store())
 }
 
 /// Why the system's key store cannot be read for `v`, when it cannot (the Unsupported text where
 /// there is no credential store); None when the read works or the key is cached. For the prompt
 /// that asks for a key, so the person is told instead of seeing only a blank "no key".
 pub fn read_problem(v: Vendor) -> Option<String> {
-    shared().lock().unwrap_or_else(|e| e.into_inner()).get_checked(v, &mut *system_store()).err()
+    cache().get_checked(v, &mut *system_store()).err()
+}
+
+/// A vendor's key for the Manage AI API Keys dialog's field, which shows it back to the person
+/// who typed it. Never a request's key.
+pub fn dialog_key(v: Vendor) -> Option<Secret> {
+    cache().get(v, &mut *system_store())
+}
+
+/// A manual model's own key for its editor's field, read only when the person opens the editor
+/// on a model that uses one. Never a request's key.
+pub fn own_key(id: &str) -> Option<Secret> {
+    cache().model_get(id, &mut *system_store())
+}
+
+/// Stores the key the person typed for a vendor (an empty one deletes it).
+pub fn save_vendor(v: Vendor, key: &Secret) -> Result<(), String> {
+    cache().set(v, key, &mut *system_store())
+}
+
+/// Stores a manual model's own key, or deletes it when `key` is None.
+pub fn save_own_key(id: &str, key: Option<&Secret>) -> Result<(), String> {
+    cache().model_set(id, key, &mut *system_store())
+}
+
+fn cache() -> std::sync::MutexGuard<'static, Keys> {
+    shared().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Proof that the caller is this module. Only `ai_keys` can make one (the field is private), and
+/// the credential store's generic calls ask for it, so no other code can read, write or delete a
+/// vendor's key there: it would not compile.
+pub struct StorePass(());
+
+fn pass() -> StorePass {
+    StorePass(())
 }
 
 /// The system's key store: Credential Manager on Windows, the Keychain on macOS, the Secret Service on Linux.
-pub fn system_store() -> Box<dyn KeyStore> {
+fn system_store() -> Box<dyn KeyStore> {
     Box::new(CredStore)
 }
 
 /// The platform credential store, through `platform::credentials` (which refuses any target that is
 /// not Termurion's).
-pub struct CredStore;
+struct CredStore;
 
 impl KeyStore for CredStore {
     fn read(&mut self, target: &str) -> Result<Option<Secret>, String> {
-        crate::platform::credentials::read(target, "API key")
+        crate::platform::credentials::read(&pass(), target, "API key")
     }
 
     fn write(&mut self, target: &str, user: &str, key: &Secret) -> Result<(), String> {
-        crate::platform::credentials::write(target, user, key, COMMENT, "API key")
+        crate::platform::credentials::write(&pass(), target, user, key, COMMENT, "API key")
     }
 
     /// Clearing a key that is already gone is fine, so the bool is dropped.
     fn delete(&mut self, target: &str) -> Result<(), String> {
-        crate::platform::credentials::delete(target).map(|_| ())
+        crate::platform::credentials::delete(&pass(), target).map(|_| ())
     }
 }
 
@@ -652,20 +694,14 @@ mod tests {
         assert_eq!(crate::ai_turn::registration(&own, key.as_ref()), Some(crate::ai_turn::Key::Use("gateway-own")));
     }
 
-    /// The class guard: a request's key is read through `Keys::for_model` (policy first), never by
-    /// asking the credential store for a vendor's key. Outside the lists, no source file touches the
-    /// store or the shared key cache; each listed file does so for the reason beside it, a fixed
-    /// number of times.
+    /// The class is closed by types, not by this test: `Keys::get`, `get_checked` and `model_get` are
+    /// private, `system_store` and `CredStore` are private, and the credential store's generic calls
+    /// ask for a `StorePass` only this module can make, so a raw key read outside `ai_keys` does not
+    /// compile. This text check is a second net for what the types cannot say: outside this file,
+    /// nothing names the store, and only the settings window locks the shared cache (for the
+    /// presence its hints show).
     #[test]
     fn no_request_reads_a_vendor_key_directly() {
-        // (file, lines that name the store or the cache outside tests, why)
-        const ALLOWED: [(&str, usize, &str); 5] = [
-            ("settings_ai.rs", 9, "the settings window: the key dialog and a model's own key (typed by the person), Test Connection and Fetch Models through for_model and listing_key, which decide by policy first"),
-            ("app/ai_app.rs", 2, "the key prompt writes the key the person typed"),
-            ("app/ai_runs.rs", 1, "a presence check for the default model's vendor when no model resolves; it sends nothing"),
-            ("app/chat_window_app.rs", 2, "the provider list asks whether a vendor has a key; it sends nothing"),
-            ("ai_keys.rs", 3, "the one place: stored_for, read_problem and system_store"),
-        ];
         let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut dirs = vec![src.clone()];
         let mut wrong = Vec::new();
@@ -682,22 +718,44 @@ mod tests {
                 }
                 seen += 1;
                 let rel = p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                if rel == "ai_keys.rs" {
+                    continue;
+                }
                 let text = std::fs::read_to_string(&p).unwrap();
                 let live = text.split("#[cfg(test)]").next().unwrap_or("");
-                let n = live.lines().filter(|l| !l.trim_start().starts_with("//") && (l.contains("system_store()") || l.contains("keys::shared()"))).count();
-                match ALLOWED.iter().find(|(f, _, _)| *f == rel) {
-                    None if n > 0 => wrong.push(format!("{rel}: {n} direct key reads")),
-                    Some((_, want, _)) if n != *want => wrong.push(format!("{rel}: {n} direct key reads, the list says {want}")),
-                    _ => {}
+                let code = |l: &&str| !l.trim_start().starts_with("//");
+                let store = live.lines().filter(code).filter(|l| l.contains("system_store") || l.contains("CredStore") || l.contains("credentials::read(")).count();
+                let cache = live.lines().filter(code).filter(|l| l.contains("keys::shared()")).count();
+                let cache_ok = if rel == "settings_ai.rs" { 1 } else { 0 };
+                if store > 0 {
+                    wrong.push(format!("{rel}: {store} lines name the key store"));
+                }
+                if cache != cache_ok {
+                    wrong.push(format!("{rel}: {cache} lines lock the shared key cache, {cache_ok} allowed"));
                 }
             }
         }
         assert!(seen > 400, "every source file is read ({seen})");
-        for (f, _, why) in ALLOWED {
-            assert!(src.join(f).exists() && !why.is_empty(), "{f}");
+        assert!(wrong.is_empty(), "read a request's key through ai_keys::stored_for(&model):\n{}", wrong.join("\n"));
+    }
+
+    /// A failed read of a model's own key is no key, and is not remembered as one.
+    #[test]
+    fn a_failed_own_key_read_is_not_cached() {
+        struct Fails;
+        impl KeyStore for Fails {
+            fn read(&mut self, _: &str) -> Result<Option<Secret>, String> {
+                Err("denied".into())
+            }
+            fn write(&mut self, _: &str, _: &str, _: &Secret) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
         }
-        assert!(wrong.is_empty(), "read the key through ai_keys::stored_for(&model) or Keys::for_model:\n{}", wrong.join("\n"));
-        // And no live code asks the store for a vendor key by name outside those files.
-        assert!(!include_str!("app/chat_window_app.rs").split("#[cfg(test)]").next().unwrap().contains(".get(vendor,"));
+        let mut k = Keys::default();
+        assert!(k.model_get("ID-OWN", &mut Fails).is_none());
+        assert_eq!(k.model_presence("ID-OWN"), Presence::Unknown);
     }
 }

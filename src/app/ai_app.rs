@@ -203,10 +203,9 @@ impl App {
         let Some((_, vendor, then)) = self.ai_key_window.take() else { return true };
         let key = typed.and_then(|k| ai_keys::normalized(k.expose()).map(|t| Secret::new(t.to_string())));
         if let Some(k) = &key {
-            let mut cache = ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner());
             // The key is cached for the session and used now; a failed write (Unsupported where
             // there is no credential store) is shown, so the person knows it will not be kept.
-            if let Err(e) = cache.set(vendor, k, &mut *ai_keys::system_store()) {
+            if let Err(e) = ai_keys::save_vendor(vendor, k) {
                 self.banners.set("ai-keys", format!("The API key was not saved: {e}"));
             }
         }

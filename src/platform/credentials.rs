@@ -48,19 +48,22 @@ pub(crate) fn guard(target: &str) -> Result<(), String> {
     }
 }
 
+/// The three generic calls below serve the AI keys and ask for `ai_keys::StorePass`, which only
+/// `ai_keys` can make, so no other code can reach a vendor's key here.
+///
 /// Reads a generic credential's blob as UTF-8 text; `Ok(None)` when there is no such
 /// credential. `what` names the secret in the not-UTF-8 text ("password", "API key").
-pub fn read(target: &str, what: &str) -> Result<Option<Secret>, String> {
+pub fn read(_: &crate::ai_keys::StorePass, target: &str, what: &str) -> Result<Option<Secret>, String> {
     imp::read_generic(target, what)
 }
 
 /// Writes (creates or replaces) a generic credential. `what` names the secret in the too-long text.
-pub fn write(target: &str, user: &str, secret: &Secret, comment: &str, what: &str) -> Result<(), String> {
+pub fn write(_: &crate::ai_keys::StorePass, target: &str, user: &str, secret: &Secret, comment: &str, what: &str) -> Result<(), String> {
     imp::write_generic(target, user, secret, comment, what)
 }
 
 /// Deletes a generic credential: `Ok(true)` when one was deleted, `Ok(false)` when there was none.
-pub fn delete(target: &str) -> Result<bool, String> {
+pub fn delete(_: &crate::ai_keys::StorePass, target: &str) -> Result<bool, String> {
     imp::delete_generic(target)
 }
 

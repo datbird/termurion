@@ -527,9 +527,7 @@ impl App {
 
         // `providerIsAvailable` (`CVC:722-749`): Ollama always; the others need models and a key.
         let available: Vec<Vendor> = {
-            let mut keys = crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner());
-            let mut store = crate::ai_keys::system_store();
-            Vendor::POPUP_ORDER.into_iter().filter(|&v| v == Vendor::Llama || (crate::ai_model::recommended(v, g, catalog, &found).is_some() && keys.is_set(v, &mut *store))).collect()
+            Vendor::POPUP_ORDER.into_iter().filter(|&v| v == Vendor::Llama || (crate::ai_model::recommended(v, g, catalog, &found).is_some() && crate::ai_keys::is_set(v))).collect()
         };
         let current = model.as_ref().filter(|_| !is_manual).map(|m| m.vendor);
         let current_has_models = current.is_some_and(|v| v == Vendor::Llama || catalog.models.iter().any(|m| m.vendor == v));

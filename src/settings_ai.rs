@@ -676,7 +676,7 @@ fn drive_test(st: &mut State, g: &Globals, now: u64) {
         // (it may not be saved yet), any other the stored key of the vendor it names.
         let stored = match t.model().credential {
             ManualKey::Own => e.form.own_key.trimmed().map(|k| Secret::new(k.to_string())),
-            _ => keys().for_model(t.model(), &mut *ai_keys::system_store()),
+            _ => ai_keys::stored_for(t.model()),
         };
         let o = t.start(proof, stored.as_ref());
         if let Some(v) = t.needs_key() {
@@ -720,9 +720,7 @@ fn keys() -> std::sync::MutexGuard<'static, Keys> {
 /// calls fail at once until the service answers (platform::linux::secrets), so a hung service
 /// cannot stall this loop more than once.
 fn open_key_dialog(opened: u64) -> KeyDialog {
-    let mut store = ai_keys::system_store();
-    let mut cache = keys();
-    let initial: Vec<Secret> = Vendor::KEY_ORDER.iter().map(|v| cache.get(*v, &mut *store).unwrap_or_else(|| Secret::new(String::new()))).collect();
+    let initial: Vec<Secret> = Vendor::KEY_ORDER.iter().map(|v| ai_keys::dialog_key(*v).unwrap_or_else(|| Secret::new(String::new()))).collect();
     let now = initial.iter().map(Secret::duplicate).collect();
     KeyDialog { initial, now, focus: true, opened }
 }
@@ -730,12 +728,12 @@ fn open_key_dialog(opened: u64) -> KeyDialog {
 /// OK: writes the changed fields. A failed write keeps the key for the session (`Keys::set`)
 /// and becomes the settings window's error text, one line per failed vendor (Termurion's; iTerm2
 /// logs each failure, `KC:257-275`).
-fn save_keys(d: &KeyDialog, cache: &mut Keys, store: &mut dyn KeyStore) -> Option<String> {
+fn save_keys(d: &KeyDialog, save: &mut dyn FnMut(Vendor, &Secret) -> Result<(), String>) -> Option<String> {
     let failures: Vec<String> = changed_fields(&d.initial, &d.now)
         .into_iter()
         .filter_map(|i| {
             let v = Vendor::KEY_ORDER[i];
-            cache.set(v, &d.now[i], store).err().map(|e| format!("Could not save the {} API key: {}", v.provider_name(), e))
+            save(v, &d.now[i]).err().map(|e| format!("Could not save the {} API key: {}", v.provider_name(), e))
         })
         .collect();
     (!failures.is_empty()).then(|| failures.join("\n"))
@@ -773,7 +771,7 @@ fn key_dialog(ctx: &egui::Context, d: &mut KeyDialog, error: &mut Option<String>
             let ok = ui.add(egui::Button::new("OK").min_size(egui::vec2(76.0, 24.0))).clicked();
             let cancel = ui.add(egui::Button::new("Cancel").min_size(egui::vec2(76.0, 24.0))).clicked();
             if ok || enter {
-                *error = save_keys(d, &mut keys(), &mut *ai_keys::system_store());
+                *error = save_keys(d, &mut ai_keys::save_vendor);
                 done = true;
             } else if cancel || escape {
                 done = true;
@@ -1214,7 +1212,7 @@ fn sheet_modal(ctx: &egui::Context, g: &mut Globals, sh: &mut Sheet, editor: &mu
             sh.selected = am::delete_row(g, &mut sh.models, i, catalog);
             // A deleted model's own key goes with it.
             if let Some(id) = gone {
-                let _ = keys().model_set(&id, None, &mut *ai_keys::system_store());
+                let _ = ai_keys::save_own_key(&id, None);
             }
             changed = true;
         }
@@ -1260,7 +1258,8 @@ fn list_request(form: &EditorForm, url: &str, headers: &[(String, String)], api:
     let name = form.name.trim();
     let mut m = ai_model::model(name, &full, api, manual_vendor(api, &full, name), 0, 0, std::collections::BTreeSet::new());
     m.credential = form.credential;
-    let mut stored = |v: Vendor| keys().get(v, &mut *ai_keys::system_store()).map(|k| k.expose().to_string());
+    // Asked only when the policy sends a vendor's key, which `stored_for` decides again.
+    let mut stored = |_: Vendor| ai_keys::stored_for(&m).map(|k| k.expose().to_string());
     let key = ad::listing_key(&m, form.own_key.trimmed(), &mut stored);
     ad::ListRequest { endpoint: url.to_string(), api, headers: headers.to_vec(), key }
 }
@@ -1271,10 +1270,10 @@ fn list_request(form: &EditorForm, url: &str, headers: &[(String, String)], api:
 fn save_own_key(m: &ManualModel, typed: &am::KeyText, was_own: bool) -> Result<(), String> {
     if m.credential == ManualKey::Own {
         let key = typed.trimmed().map(|k| Secret::new(k.to_string()));
-        return keys().model_set(&m.id, key.as_ref(), &mut *ai_keys::system_store()).map_err(|e| format!("The API key was not saved: {e}"));
+        return ai_keys::save_own_key(&m.id, key.as_ref()).map_err(|e| format!("The API key was not saved: {e}"));
     }
     if was_own {
-        let _ = keys().model_set(&m.id, None, &mut *ai_keys::system_store());
+        let _ = ai_keys::save_own_key(&m.id, None);
     }
     Ok(())
 }
@@ -1288,7 +1287,7 @@ fn prefill_own_key(e: &mut Editor) {
     }
     let source = e.base.key_source.clone().or_else(|| Some(e.base.id.clone()).filter(|id| !id.is_empty()));
     if let Some(id) = source {
-        let key = keys().model_get(&id, &mut *ai_keys::system_store());
+        let key = ai_keys::own_key(&id);
         e.form.own_key = am::KeyText(key.map(|k| k.expose().to_string()).unwrap_or_default());
     }
 }
@@ -2187,8 +2186,7 @@ mod tests {
             }
         }
         let mut k = Keys::default();
-        assert!(k.get(Vendor::OpenAI, &mut Fails).is_none());
-        assert!(k.model_get("ID-OWN", &mut Fails).is_none());
+        assert!(!k.is_set(Vendor::OpenAI, &mut Fails));
         assert_eq!((k.presence(Vendor::OpenAI), k.model_presence("ID-OWN")), (ai_keys::Presence::Unknown, ai_keys::Presence::Unknown));
     }
 
@@ -2262,13 +2260,13 @@ mod tests {
         let d = KeyDialog { initial: secrets(&["", "", "", ""]), now: secrets(&["sk-1", "", "sk-ant-1", ""]), focus: false, opened: 0 };
         let mut cache = Keys::default();
         assert_eq!(
-            save_keys(&d, &mut cache, &mut FailingStore).as_deref(),
+            save_keys(&d, &mut |v, k| cache.set(v, k, &mut FailingStore)).as_deref(),
             Some("Could not save the OpenAI API key: denied TermurionAI/OpenAI\nCould not save the Gemini API key: denied TermurionAI/Gemini"),
             "every failed vendor is reported, not only the last"
         );
         assert!(cache.is_set(Vendor::OpenAI, &mut FailingStore), "the key stays for the session");
         let unchanged = KeyDialog { initial: secrets(&["a"]), now: secrets(&["a"]), focus: false, opened: 0 };
-        assert_eq!(save_keys(&unchanged, &mut cache, &mut FailingStore), None);
+        assert_eq!(save_keys(&unchanged, &mut |v, k| cache.set(v, k, &mut FailingStore)), None);
     }
 
     #[test]

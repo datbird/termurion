@@ -192,11 +192,22 @@ impl FileRunner {
         if self.key.is_none() {
             // A model set to send no key, or to use its own key with none stored, has no key to
             // ask for here: the registration prompt takes a vendor's key.
-            return match ai_policy::key_policy(&self.model.url, self.model.api, crate::ai_keys::choice_of(&self.model)) {
-                ai_policy::KeyPolicy::NoKeySelected => vec![FileOut::Failed(NO_KEY.to_string())],
-                ai_policy::KeyPolicy::ModelKey => vec![FileOut::Failed(crate::ai_turn::MISSING_MODEL_KEY.to_string())],
-                _ => vec![FileOut::NeedKey(crate::ai_keys::key_vendor(&self.model))],
+            let choice = crate::ai_keys::choice_of(&self.model);
+            let out = match ai_policy::key_policy(&self.model.url, self.model.api, choice) {
+                ai_policy::KeyPolicy::NoKeySelected => FileOut::Failed(NO_KEY.to_string()),
+                ai_policy::KeyPolicy::ModelKey => FileOut::Failed(crate::ai_turn::MISSING_MODEL_KEY.to_string()),
+                // No key goes to this endpoint whatever the person types (a local or unrecognized
+                // host, or the vendor's own name over plain http), so asking would loop until
+                // Cancel. Say why instead, the way a chat turn's auth failure does.
+                ai_policy::KeyPolicy::LocalEndpoint | ai_policy::KeyPolicy::UnrecognizedHost | ai_policy::KeyPolicy::OnDevice => {
+                    FileOut::Failed(ai_policy::withheld_key_hint(&self.model.url, self.model.api, &[], choice).unwrap_or_else(|| NO_KEY.to_string()))
+                }
+                ai_policy::KeyPolicy::VendorKey => FileOut::NeedKey(crate::ai_keys::key_vendor(&self.model)),
             };
+            if matches!(out, FileOut::Failed(_)) {
+                self.state = State::Done;
+            }
+            return vec![out];
         }
         let (step, url, content_type, body) = sent;
         self.send(step, "POST", url, Some(content_type), body);
@@ -553,6 +564,25 @@ mod tests {
         assert_eq!(r.start(Some(&key())), []);
         assert_eq!(r.poll(Instant::now()), [FileOut::Created("vs_2".into())]);
         assert_eq!(r.start(Some(&key())), [], "a runner starts once");
+
+        // A manual model at the vendor's name over plain http on Automatic sends no key: it fails
+        // with the reason instead of asking for a key that would be dropped, again and again.
+        for url in ["http://api.openai.com/v1/responses", "https://api.openai.com.evil.test/v1/responses"] {
+            let t = Arc::new(Recorded::new(vec![]));
+            let mut m = store_model();
+            m.url = url.to_string();
+            let mut r = FileRunner::new(m, Job::CreateStore { name: "chat".into() }, t.clone(), options(), noop());
+            let out = r.start(None);
+            assert!(matches!(&out[..], [FileOut::Failed(_)]), "{url}: {out:?}");
+            let again = r.start(Some(&key()));
+            assert_eq!(again, [], "{url}: a runner starts once, and nothing was asked");
+            assert!(t.requests().is_empty(), "{url}");
+        }
+        let t = Arc::new(Recorded::new(vec![]));
+        let mut m = store_model();
+        m.url = "http://api.openai.com/v1/responses".into();
+        let mut r = FileRunner::new(m, Job::CreateStore { name: "chat".into() }, t, options(), noop());
+        assert_eq!(r.start(Some(&key())), [FileOut::Failed(ai_policy::PLAIN_HTTP_KEY_WITHHELD_HINT.into())], "a typed key is not sent either, and the reason names https");
 
         // The App Review key contacts nothing.
         let t = Arc::new(Recorded::new(vec![]));

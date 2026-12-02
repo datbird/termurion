@@ -83,7 +83,7 @@ fn write_with(ops: &mut dyn Ops, target: &str, user: &str, secret: &Secret, comm
 
 /// Writes (creates or replaces) the item for `target`. `what` is unused: the Keychain has no
 /// size limit that needs the secret named.
-pub(crate) fn write_generic(target: &str, user: &str, secret: &Secret, comment: &str, _what: &str) -> Result<(), String> {
+pub(in crate::platform) fn write_generic(target: &str, user: &str, secret: &Secret, comment: &str, _what: &str) -> Result<(), String> {
     guard(target)?;
     write_with(&mut Real, target, user, secret, comment)
 }
@@ -99,7 +99,7 @@ fn wipe(buf: &mut [u8]) {
 
 /// Reads the item's secret as UTF-8 text; `Ok(None)` when there is no such item. `what` names the
 /// secret in the not-UTF-8 text ("password", "API key").
-pub(crate) fn read_generic(target: &str, what: &str) -> Result<Option<Secret>, String> {
+pub(in crate::platform) fn read_generic(target: &str, what: &str) -> Result<Option<Secret>, String> {
     guard(target)?;
     let mut q = by_service(target);
     q.load_data(true).limit(1);
@@ -122,7 +122,7 @@ pub(crate) fn read_generic(target: &str, what: &str) -> Result<Option<Secret>, S
 }
 
 /// Deletes the item: `Ok(true)` when one was deleted, `Ok(false)` when there was none.
-pub(crate) fn delete_generic(target: &str) -> Result<bool, String> {
+pub(in crate::platform) fn delete_generic(target: &str) -> Result<bool, String> {
     guard(target)?;
     delete_item(target)
 }

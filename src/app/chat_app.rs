@@ -905,15 +905,30 @@ const VERBOSE_KEY: &str = "AiChatVerboseConsoleLogging";
 
 /// A chat turn's requests: 12b's `Runner` over the App's transport, with the vendor's stored
 /// key read at the start.
-/// Stamps every chat that has a model name and no stamp where the name still says which vendor it
-/// is (`ai_model::infer_stamp`); a name that says nothing is left alone. Answers how many it
-/// stamped. A stamp already stored is never changed here.
+/// `backfillModelVendors`: stamps every chat that has a model name where the name still says which
+/// vendor it is (`ai_model::infer_stamp`); a name that says nothing is left alone. A stored cloud
+/// stamp that disagrees with what the name now says is corrected (a name that is now a local manual
+/// model moves to the manual stamp), or cleared when the name resolves to a model deliberately left
+/// unstamped. An Ollama or manual stamp is never changed, so a pin whose model is gone keeps
+/// failing instead of moving to a same-named model elsewhere. Answers how many it changed.
 pub(super) fn backfill_model_vendors_in(store: &mut Store, g: &crate::globals::Globals, catalog: &crate::ai_catalog::Catalog, found: &crate::ai_model::Discovered) -> usize {
     let Ok(chats) = store.chats() else { return 0 };
     let mut stamped = 0;
-    for chat in chats.into_iter().filter(|c| c.model_vendor.is_none()) {
-        let Some(stamp) = chat.model_name.as_deref().and_then(|n| crate::ai_model::infer_stamp(n, g, catalog, found)) else { continue };
-        if store.update_chat(&Chat { model_vendor: Some(stamp), ..chat }).is_ok() {
+    let fails_closed = [crate::ai_settings::Vendor::Llama.raw().to_string(), crate::ai_model::MANUAL_PIN.to_string()];
+    for chat in chats {
+        let Some(name) = chat.model_name.clone() else { continue };
+        if chat.model_vendor.as_ref().is_some_and(|v| fails_closed.contains(v)) {
+            continue;
+        }
+        let new = match crate::ai_model::infer_stamp(&name, g, catalog, found) {
+            Some(stamp) => Some(stamp),
+            None if chat.model_vendor.is_some() && crate::ai_model::named(&name, g, catalog, found).is_some() => None,
+            None => continue,
+        };
+        if new == chat.model_vendor {
+            continue;
+        }
+        if store.update_chat(&Chat { model_vendor: new, ..chat }).is_ok() {
             stamped += 1;
         }
     }
@@ -1399,14 +1414,20 @@ mod tests {
         let cloud = chat(Some("claude-opus-5-5"), None);
         let unknown = chat(Some("mystery"), None);
         let none = chat(None, None);
-        let kept = chat(Some("local-gpt"), Some("2"));
+        let stale = chat(Some("local-gpt"), Some("2"));
+        let ollama = chat(Some("local-gpt"), Some("3"));
+        let gone = chat(Some("claude-opus-5-5"), Some("1000"));
+        let right = chat(Some("claude-opus-5-5"), Some("4"));
         let found = crate::ai_model::Discovered::default();
-        assert_eq!(backfill_model_vendors_in(&mut store, &g, bundled(), &found), 2);
+        assert_eq!(backfill_model_vendors_in(&mut store, &g, bundled(), &found), 3);
         let stamp = |store: &Store, id: &str| store.chat(id).unwrap().unwrap().model_vendor;
         assert_eq!(stamp(&store, &manual).as_deref(), Some("1000"));
         assert_eq!(stamp(&store, &cloud).as_deref(), Some("4"));
         assert_eq!((stamp(&store, &unknown), stamp(&store, &none)), (None, None));
-        assert_eq!(stamp(&store, &kept).as_deref(), Some("2"), "a stored stamp is never changed here");
+        assert_eq!(stamp(&store, &stale).as_deref(), Some("1000"), "a stored cloud stamp moves to the manual stamp when the name is now a local manual model (staleCloud)");
+        assert_eq!(stamp(&store, &ollama).as_deref(), Some("3"), "an Ollama stamp is never changed");
+        assert_eq!(stamp(&store, &gone).as_deref(), Some("1000"), "a manual stamp is not replaced by a same-named catalog model's vendor");
+        assert_eq!(stamp(&store, &right).as_deref(), Some("4"), "a right stamp stays");
         // Once it ran, the manual model's removal fails the chat instead of moving it.
         let removed = crate::globals::Globals::empty(std::path::Path::new("backfill-test2.toml"));
         let row = store.chat(&manual).unwrap().unwrap();

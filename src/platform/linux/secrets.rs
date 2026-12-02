@@ -362,7 +362,7 @@ fn delete_all(run: &Run, target: &str) -> Result<bool, String> {
 /// Writes (creates or replaces) the item for `target`. The new item is created first, replacing one
 /// of the same user; items left under another user go after, so a failure never leaves the target
 /// empty. The comment has no attribute (the three are fixed); `what` is unused.
-pub(crate) fn write_generic(target: &str, user: &str, secret: &Secret, _comment: &str, _what: &str) -> Result<(), String> {
+pub(in crate::platform) fn write_generic(target: &str, user: &str, secret: &Secret, _comment: &str, _what: &str) -> Result<(), String> {
     guard(target)?;
     let (t, u, s) = (target.to_string(), user.to_string(), secret.duplicate());
     with_keyring(move |run| {
@@ -380,7 +380,7 @@ pub(crate) fn write_generic(target: &str, user: &str, secret: &Secret, _comment:
 
 /// Reads the item's secret as UTF-8 text; `Ok(None)` when there is no such item. `what` names the
 /// secret in the not-UTF-8 text ("password", "API key").
-pub(crate) fn read_generic(target: &str, what: &str) -> Result<Option<Secret>, String> {
+pub(in crate::platform) fn read_generic(target: &str, what: &str) -> Result<Option<Secret>, String> {
     guard(target)?;
     let (t, what) = (target.to_string(), what.to_string());
     with_keyring(move |run| {
@@ -399,7 +399,7 @@ pub(crate) fn read_generic(target: &str, what: &str) -> Result<Option<Secret>, S
 }
 
 /// Deletes the item: `Ok(true)` when one was deleted, `Ok(false)` when there was none.
-pub(crate) fn delete_generic(target: &str) -> Result<bool, String> {
+pub(in crate::platform) fn delete_generic(target: &str) -> Result<bool, String> {
     guard(target)?;
     let t = target.to_string();
     with_keyring(move |run| delete_all(run, &t))

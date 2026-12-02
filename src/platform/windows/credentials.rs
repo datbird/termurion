@@ -81,7 +81,7 @@ fn target(scope: Scope, a: &Account) -> Result<&str, String> {
 
 /// Writes (creates or replaces) a generic credential for the current user on this machine.
 /// `what` names the secret in the too-long text ("password", "API key").
-pub(crate) fn write_generic(target: &str, user: &str, secret: &Secret, comment: &str, what: &str) -> Result<(), String> {
+pub(in crate::platform) fn write_generic(target: &str, user: &str, secret: &Secret, comment: &str, what: &str) -> Result<(), String> {
     guard(target)?;
     let bytes = secret.expose().as_bytes();
     if bytes.len() > CRED_MAX_CREDENTIAL_BLOB_SIZE as usize {
@@ -117,7 +117,7 @@ pub(crate) fn write_generic(target: &str, user: &str, secret: &Secret, comment: 
 
 /// Reads a generic credential's blob as UTF-8 text; `Ok(None)` when there is no such
 /// credential. `what` names the secret in the not-UTF-8 text ("password", "API key").
-pub(crate) fn read_generic(target: &str, what: &str) -> Result<Option<Secret>, String> {
+pub(in crate::platform) fn read_generic(target: &str, what: &str) -> Result<Option<Secret>, String> {
     guard(target)?;
     let target_w = wide(target);
     let mut c: *mut CREDENTIALW = std::ptr::null_mut();
@@ -157,7 +157,7 @@ pub(crate) fn read_generic(target: &str, what: &str) -> Result<Option<Secret>, S
 
 /// Deletes a generic credential: `Ok(true)` when one was deleted, `Ok(false)` when there was
 /// none (still a success).
-pub(crate) fn delete_generic(target: &str) -> Result<bool, String> {
+pub(in crate::platform) fn delete_generic(target: &str) -> Result<bool, String> {
     guard(target)?;
     let target_w = wide(target);
     // SAFETY: a valid NUL-terminated target.

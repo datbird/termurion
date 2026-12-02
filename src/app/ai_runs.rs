@@ -156,7 +156,7 @@ impl App {
             }
         }
         let vendor = crate::ai_models::effective_vendor(&self.globals, catalog, &found);
-        crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner()).is_set(vendor, &mut *crate::ai_keys::system_store())
+        crate::ai_keys::is_set(vendor)
     }
 
     /// `template` evaluated in `pane`'s scope with the `ai.*` values (`ATO:380-396`). An
