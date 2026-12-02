@@ -39,7 +39,8 @@ const CHAT_SCHEMA: &str = "create table if not exists Chat
      claimedScopes text,
      watchers text,
      icon blob,
-     blobProtocol text)";
+     blobProtocol text,
+     modelVendor text)";
 const MESSAGE_SCHEMA: &str = "create table if not exists Message
     (seq integer primary key autoincrement,
      uniqueID text,
@@ -70,7 +71,7 @@ const BLOB_SCHEMA: &str = "create table if not exists ChatBlob
 
 // Columns added when missing, in iTerm2's order (`Chat+Database.swift:47-80`,
 // `Message+Database.swift:45-56`, `ChatBlob.swift:139-152`).
-const CHAT_MIGRATIONS: [(&str, &str); 9] = [
+const CHAT_MIGRATIONS: [(&str, &str); 10] = [
     ("vectorStore", "ALTER TABLE Chat ADD COLUMN vectorStore text"),
     ("modelName", "ALTER TABLE Chat ADD COLUMN modelName text"),
     ("sessionGuid", "ALTER TABLE Chat ADD COLUMN sessionGuid text"),
@@ -80,6 +81,7 @@ const CHAT_MIGRATIONS: [(&str, &str); 9] = [
     ("icon", "ALTER TABLE Chat ADD COLUMN icon blob"),
     ("orchestrationEnabled", "ALTER TABLE Chat ADD COLUMN orchestrationEnabled integer DEFAULT 0"),
     ("blobProtocol", "ALTER TABLE Chat ADD COLUMN blobProtocol text"),
+    ("modelVendor", "ALTER TABLE Chat ADD COLUMN modelVendor text"),
 ];
 const MESSAGE_MIGRATIONS: [(&str, &str); 3] = [
     ("responseID", "ALTER TABLE Message ADD COLUMN responseID text"),
@@ -174,6 +176,9 @@ pub struct Chat {
     pub icon: Option<Vec<u8>>,
     /// iTerm2's `iTermAIAPI` raw value as decimal text; None until the chat's blobs exist.
     pub blob_protocol: Option<String>,
+    /// The vendor the pinned model belongs to (`ai_model::pin_stamp`), as decimal text; says where a
+    /// chat may go if its model is removed. None until the chat's model is first stamped.
+    pub model_vendor: Option<String>,
 }
 
 impl Chat {
@@ -193,6 +198,7 @@ impl Chat {
             watchers: None,
             icon: None,
             blob_protocol: None,
+            model_vendor: None,
         }
     }
 }
@@ -268,6 +274,7 @@ fn chat_of(row: &Row) -> rusqlite::Result<Option<Chat>> {
         watchers: text_of(row.get_ref(11)?).filter(|s| !s.is_empty()),
         icon: bytes_of(row.get_ref(12)?),
         blob_protocol: text_of(row.get_ref(13)?),
+        model_vendor: text_of(row.get_ref(14)?),
     }))
 }
 
@@ -460,7 +467,7 @@ impl Store {
     pub fn chats(&self) -> Result<Vec<Chat>, String> {
         rows(
             &self.conn,
-            "select uuid, title, creationDate, lastModifiedDate, orchestrationEnabled, sessionGuid, browserSessionGuid, permissions, vectorStore, modelName, claimedScopes, watchers, icon, blobProtocol from Chat order by lastModifiedDate desc, rowid desc",
+            "select uuid, title, creationDate, lastModifiedDate, orchestrationEnabled, sessionGuid, browserSessionGuid, permissions, vectorStore, modelName, claimedScopes, watchers, icon, blobProtocol, modelVendor from Chat order by lastModifiedDate desc, rowid desc",
             [],
             chat_of,
         )
@@ -476,7 +483,7 @@ impl Store {
     pub fn chat(&self, id: &str) -> Result<Option<Chat>, String> {
         let found = rows(
             &self.conn,
-            "select uuid, title, creationDate, lastModifiedDate, orchestrationEnabled, sessionGuid, browserSessionGuid, permissions, vectorStore, modelName, claimedScopes, watchers, icon, blobProtocol from Chat where uuid = ? limit 1",
+            "select uuid, title, creationDate, lastModifiedDate, orchestrationEnabled, sessionGuid, browserSessionGuid, permissions, vectorStore, modelName, claimedScopes, watchers, icon, blobProtocol, modelVendor from Chat where uuid = ? limit 1",
             [id],
             chat_of,
         )
@@ -487,8 +494,8 @@ impl Store {
     pub fn add_chat(&mut self, c: &Chat) -> Result<(), String> {
         self.conn
             .execute(
-                "insert into Chat (uuid, title, creationDate, lastModifiedDate, orchestrationEnabled, sessionGuid, browserSessionGuid, permissions, vectorStore, modelName, claimedScopes, watchers, icon, blobProtocol)
-                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "insert into Chat (uuid, title, creationDate, lastModifiedDate, orchestrationEnabled, sessionGuid, browserSessionGuid, permissions, vectorStore, modelName, claimedScopes, watchers, icon, blobProtocol, modelVendor)
+                 values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 params![
                     c.id,
                     c.title,
@@ -504,6 +511,7 @@ impl Store {
                     c.watchers.as_deref().unwrap_or(""),
                     c.icon,
                     c.blob_protocol,
+                    c.model_vendor,
                 ],
             )
             .map(|_| ())
@@ -515,7 +523,7 @@ impl Store {
         self.conn
             .execute(
                 "update Chat set title = ?, creationDate = ?, lastModifiedDate = ?, orchestrationEnabled = ?, sessionGuid = ?, browserSessionGuid = ?, permissions = ?,
-                 vectorStore = ?, modelName = ?, claimedScopes = ?, watchers = ?, icon = ?, blobProtocol = ? where uuid = ?",
+                 vectorStore = ?, modelName = ?, claimedScopes = ?, watchers = ?, icon = ?, blobProtocol = ?, modelVendor = ? where uuid = ?",
                 params![
                     c.title,
                     c.creation_date,
@@ -530,6 +538,7 @@ impl Store {
                     c.watchers.as_deref().unwrap_or(""),
                     c.icon,
                     c.blob_protocol,
+                    c.model_vendor,
                     c.id,
                 ],
             )
@@ -720,9 +729,9 @@ mod tests {
         conn.query_row("select count(*) from sqlite_master where type = ? and name = ?", rusqlite::params![kind, name], |row| row.get::<_, i64>(0)).unwrap() == 1
     }
 
-    const CHAT_COLUMNS: [&str; 14] = [
+    const CHAT_COLUMNS: [&str; 15] = [
         "uuid", "title", "creationDate", "lastModifiedDate", "orchestrationEnabled", "sessionGuid", "browserSessionGuid", "permissions", "vectorStore", "modelName", "claimedScopes",
-        "watchers", "icon", "blobProtocol",
+        "watchers", "icon", "blobProtocol", "modelVendor",
     ];
     const MESSAGE_COLUMNS: [&str; 9] = ["seq", "uniqueID", "author", "chatID", "content", "sentDate", "responseID", "agentReasoning", "firstBlobRef"];
     const BLOB_COLUMNS: [&str; 9] = ["seq", "blobID", "chatID", "blobProtocol", "role", "payload", "responseID", "tokenCount", "wireFormatVersion"];
@@ -767,12 +776,12 @@ mod tests {
         )
         .unwrap();
         prepare(&mut conn).unwrap();
-        // iTerm2 adds nine columns in its migration order; it has no migration for `permissions`.
+        // iTerm2 adds ten columns in its migration order; it has no migration for `permissions`.
         assert_eq!(
             columns(&conn, "Chat"),
             [
                 "uuid", "title", "creationDate", "lastModifiedDate", "permissions", "vectorStore", "modelName", "sessionGuid", "browserSessionGuid", "claimedScopes", "watchers", "icon",
-                "orchestrationEnabled", "blobProtocol",
+                "orchestrationEnabled", "blobProtocol", "modelVendor",
             ]
         );
         assert_eq!(columns(&conn, "Message"), MESSAGE_COLUMNS);
@@ -1095,5 +1104,19 @@ mod tests {
         assert_eq!(OPEN_FAILED_HEADING, "Error");
         assert_eq!(OPEN_FAILED, "AI Chat could not open because of a problem loading the database. Verify there is only one instance of Termurion running.");
         assert!(default_path().ends_with(std::path::Path::new("Termurion").join("chatdb.sqlite")));
+    }
+
+    #[test]
+    fn a_chats_model_vendor_stamp_round_trips() {
+        let mut store = Store::open_in_memory().unwrap();
+        let mut c = Chat::new("t", 1.0);
+        assert_eq!(c.model_vendor, None);
+        store.add_chat(&c).unwrap();
+        assert_eq!(store.chat(&c.id).unwrap().unwrap().model_vendor, None);
+        c.model_name = Some("m".into());
+        c.model_vendor = Some("1000".into());
+        store.update_chat(&c).unwrap();
+        assert_eq!(store.chat(&c.id).unwrap().unwrap().model_vendor.as_deref(), Some("1000"));
+        assert_eq!(store.chats().unwrap()[0].model_vendor.as_deref(), Some("1000"));
     }
 }

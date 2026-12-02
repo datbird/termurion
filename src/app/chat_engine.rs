@@ -402,14 +402,21 @@ impl Engine {
         // `ChatProviderBinding`: a chat is bound to its first model's provider.
         match &row.model_name {
             None => {
-                let bound = Chat { model_name: Some(model.name.clone()), ..row.clone() };
+                let bound = Chat { model_name: Some(model.name.clone()), model_vendor: Some(crate::ai_model::pin_stamp(&model)), ..row.clone() };
                 let _ = cx.store.update_chat(&bound);
             }
             Some(bound) if *bound != model.name && crate::ai_models::vendor_for_model_name(bound).is_some_and(|v| v != model.vendor) && before.iter().any(|m| locks_provider(&m.content)) => {
                 Self::agent_says(cx, chat, Content::Markdown(chat_agent::provider_lock_text(bound, &model.name)));
                 return Self::end_turn(cx, chat);
             }
-            Some(_) => {}
+            Some(name) => {
+                // The model a pin resolved to may now be a manual one (its URL moved off its
+                // vendor's host): from then on a removal fails the chat, it does not move.
+                if *name == model.name
+                    && let Some(stamp) = crate::ai_model::restamp(row.model_vendor.as_deref(), &model) {
+                        let _ = cx.store.update_chat(&Chat { model_vendor: Some(stamp), ..row.clone() });
+                    }
+            }
         }
         if allow_files && model.vector_store == VectorStore::OpenAI {
             let files = chat_agent::attached_files(&user.content);

@@ -257,6 +257,7 @@ pub fn manual_title(model: &str, provider: &str) -> String {
 pub const NO_KEY_SELECTED: &str = "No API key is sent. If the endpoint requires authentication, use a custom header.";
 pub const MODEL_KEY_MISSING: &str = "No API key has been entered for this model yet.";
 pub const MODEL_KEY: &str = "Authorizes with the API key entered for this model.";
+pub const PLAIN_HTTP: &str = "No API key is sent automatically over plain http. Use an https URL, choose the key it needs, or use a custom header.";
 pub const UNRECOGNIZED_HOST: &str = "No API key is sent automatically, since this endpoint is not run by the model\u{2019}s provider. Choose the key it needs, or use a custom header.";
 
 /// The hint that says which key authorizes a model, shared by the main AI panel and the manual
@@ -265,12 +266,13 @@ pub const UNRECOGNIZED_HOST: &str = "No API key is sent automatically, since thi
 /// inferred one). `local` and `unrecognized` apply only to Automatic, the one choice that holds a
 /// key back from a local endpoint or from a host that is not the vendor's own. With
 /// `report_missing`, a key that has not been entered is called out using `key_set`.
-pub fn key_hint_text(kind: ManualKey, vendor: Vendor, local: bool, unrecognized: bool, report_missing: bool, key_set: bool) -> String {
+pub fn key_hint_text(kind: ManualKey, vendor: Vendor, local: bool, unrecognized: bool, plain_http: bool, report_missing: bool, key_set: bool) -> String {
     match kind {
         ManualKey::None => return NO_KEY_SELECTED.to_string(),
         ManualKey::Own if report_missing && !key_set => return MODEL_KEY_MISSING.to_string(),
         ManualKey::Own => return MODEL_KEY.to_string(),
         ManualKey::Automatic if local => return SELF_HOSTED.to_string(),
+        ManualKey::Automatic if unrecognized && plain_http => return PLAIN_HTTP.to_string(),
         ManualKey::Automatic if unrecognized => return UNRECOGNIZED_HOST.to_string(),
         ManualKey::Automatic | ManualKey::Vendor(_) => {}
     }
@@ -291,6 +293,8 @@ pub struct AutomaticKey {
     pub vendor: Vendor,
     pub local: bool,
     pub unrecognized: bool,
+    /// The endpoint is the vendor's own name, but over plain http: Automatic sends no key there.
+    pub plain_http: bool,
 }
 
 /// The same rule a request applies (`ai_policy::key_policy`), for a form's URL, API and name.
@@ -298,7 +302,8 @@ pub fn automatic_key(url: &str, api: Api, name: &str) -> AutomaticKey {
     let url = ai_policy::complete_scheme(url.trim());
     let vendor = manual_vendor(api, &url, name.trim());
     let policy = ai_policy::key_policy(&url, api, KeyChoice::automatic(vendor));
-    AutomaticKey { vendor, local: policy == KeyPolicy::LocalEndpoint, unrecognized: policy == KeyPolicy::UnrecognizedHost }
+    let unrecognized = policy == KeyPolicy::UnrecognizedHost;
+    AutomaticKey { vendor, local: policy == KeyPolicy::LocalEndpoint, unrecognized, plain_http: unrecognized && ai_policy::own_host_over_http(vendor, &url) }
 }
 
 /// The API key popup's Automatic title: it shows what Automatic resolves to, so a wrong guess is
@@ -334,7 +339,7 @@ pub fn editor_key_hint(form: &EditorForm) -> String {
         ManualKey::Vendor(v) => v,
         _ => a.vendor,
     };
-    key_hint_text(kind, vendor, a.local, a.unrecognized, false, true)
+    key_hint_text(kind, vendor, a.local, a.unrecognized, a.plain_http, false, true)
 }
 
 /// The preset popup's title for a tag (`G:696-717`): Custom, a catalog preset's name, or a
@@ -568,7 +573,8 @@ pub fn key_hint(g: &Globals, shown: &str, catalog: &Catalog, found: &Discovered,
         None => (ManualKey::Automatic, vendor, false, false, keys.presence(vendor)),
     };
     let report_missing = presence != ai_keys::Presence::Unknown;
-    Some(key_hint_text(kind, vendor, local, unrecognized, report_missing, presence == ai_keys::Presence::Present))
+    let plain_http = manual.as_ref().is_some_and(|m| m.credential == ManualKey::Automatic && automatic_key(&m.url, m.api, &m.name).plain_http);
+    Some(key_hint_text(kind, vendor, local, unrecognized, plain_http, report_missing, presence == ai_keys::Presence::Present))
 }
 
 /// Which General controls take input (`G:3285-3297`).
@@ -2111,7 +2117,9 @@ mod tests {
     fn key_hint_follows_iterm2() {
         let cat = bundled();
         let none = Discovered::default();
-        let g = with_models(&[manual("llama3", LLAMA3_URL, 5), manual("b", B_URL, 2), manual("remote", "https://example.com/v1", 5)]);
+        let mut plain = manual("plain", B_URL, 2);
+        plain.credential = ManualKey::Automatic;
+        let g = with_models(&[manual("llama3", LLAMA3_URL, 5), manual("b", B_URL, 2), manual("remote", "https://example.com/v1", 5), plain]);
         let anthropic_set = warmed(&[Vendor::Anthropic], &[]);
         let none_set = warmed(&[], &[Vendor::Anthropic, Vendor::OpenAI]);
         assert_eq!(key_hint(&g, "provider:4", cat, &none, &anthropic_set).as_deref(), Some("Authorizes with your Anthropic API key."));
@@ -2122,7 +2130,11 @@ mod tests {
         assert_eq!(key_hint(&g, "manual:llama3", cat, &none, &none_set).as_deref(), Some("No API key is sent to a local endpoint. If it requires authentication, use a custom header."));
         // An OpenAI-protocol model at a host that is not OpenAI's gets no automatic key, so the hint says
         // so rather than promising the OpenAI key.
-        assert_eq!(key_hint(&g, "manual:b", cat, &none, &anthropic_set).as_deref(), Some(UNRECOGNIZED_HOST));
+        assert_eq!(key_hint(&g, "manual:plain", cat, &none, &anthropic_set).as_deref(), Some(UNRECOGNIZED_HOST));
+        // "b" has no stored choice, so it was saved by an older build that sent the OpenAI key to
+        // any host: it keeps that, as the explicit OpenAI key.
+        assert_eq!(key_hint(&g, "manual:b", cat, &none, &anthropic_set).as_deref(), Some("Authorizes with your OpenAI API key."));
+        assert_eq!(key_hint(&g, "manual:b", cat, &none, &none_set).as_deref(), Some("No OpenAI API key is set yet."));
         assert_eq!(key_hint(&g, "manual:remote", cat, &none, &none_set).as_deref(), Some("No API key is used."));
     }
 
@@ -2200,7 +2212,7 @@ mod tests {
         for vendor in [Vendor::DeepSeek, Vendor::Gemini, Vendor::OpenAI, Vendor::Llama, Vendor::Anthropic, Vendor::Apple, Vendor::XAI] {
             for (local, host) in [(false, false), (true, false), (false, true)] {
                 for kind in [ManualKey::Automatic, ManualKey::Vendor(Vendor::OpenAI), ManualKey::Own, ManualKey::None] {
-                    let hint = key_hint_text(kind, vendor, local, host, false, true);
+                    let hint = key_hint_text(kind, vendor, local, host, false, false, true);
                     match kind {
                         ManualKey::None => assert_eq!(hint, NO_KEY_SELECTED),
                         ManualKey::Own => assert_eq!(hint, MODEL_KEY),
@@ -2266,6 +2278,8 @@ mod tests {
             f.url = url.into();
             f.api = api.raw();
             f.name = name.into();
+            // Not the choice an older build's model migrates to: Automatic is what is described.
+            f.credential = ManualKey::Automatic;
             f
         };
         assert_eq!(editor_key_hint(&form(" http://localhost:1234/v1/chat/completions", Api::ChatCompletions, "m")), SELF_HOSTED, "the URL is trimmed first");
@@ -2274,6 +2288,11 @@ mod tests {
         assert_eq!(editor_key_hint(&form("https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions, "gemini-pro")), UNRECOGNIZED_HOST);
         assert_eq!(editor_key_hint(&form("https://ollama.example.com/api/chat", Api::Llama, "m")), NO_KEY_USED);
         assert_eq!(editor_key_hint(&form("https://api.x.ai/v1/chat/completions", Api::ChatCompletions, "grok-4.7")), "Authorizes with your Grok API key.");
+        // The vendor's own name over plain http gets no automatic key, and the hint says why.
+        assert_eq!(editor_key_hint(&form("http://api.openai.com/v1/chat/completions", Api::ChatCompletions, "gpt-4o")), PLAIN_HTTP);
+        assert_eq!(editor_key_hint(&form("http://api.x.ai/v1/chat/completions", Api::ChatCompletions, "grok-4.7")), PLAIN_HTTP);
+        assert_eq!(editor_key_hint(&form("https://api.openai.com/v1/chat/completions", Api::ChatCompletions, "gpt-4o")), "Authorizes with your OpenAI API key.");
+        assert_eq!(PLAIN_HTTP, "No API key is sent automatically over plain http. Use an https URL, choose the key it needs, or use a custom header.");
         // A choice the person made is described as made, on any host.
         let mut f = form("https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions, "gemini-pro");
         f.credential = ManualKey::Vendor(Vendor::Gemini);

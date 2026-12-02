@@ -39,6 +39,7 @@ pub fn model(name: &str, url: &str, api: Api, vendor: Vendor, context: i64, resp
         custom_headers: Vec::new(),
         credential: ManualKey::Automatic,
         config_id: None,
+        manual: false,
     }
 }
 
@@ -83,6 +84,7 @@ pub fn from_manual(m: &ManualModel, catalog: &Catalog) -> Model {
     out.custom_headers = m.custom_headers.clone();
     out.credential = m.credential;
     out.config_id = Some(m.id.clone()).filter(|id| !id.is_empty());
+    out.manual = true;
     out
 }
 
@@ -112,6 +114,9 @@ pub fn legacy_model(g: &Globals) -> Option<Model> {
     let mut m = model(&name, &url, api, vendor, g.int(ai::TOKEN_LIMIT), g.int(ai::RESPONSE_TOKEN_LIMIT), features);
     m.vector_store = VectorStore::from_raw(g.int(ai::VECTOR_STORE)).unwrap_or(VectorStore::Disabled);
     m.custom_headers = ai_models::legacy_headers(g);
+    // The old single model was set up when Automatic sent its key to any host; it keeps that.
+    m.credential = ai_models::grandfathered_key(&url, api, &name);
+    m.manual = true;
     Some(m)
 }
 
@@ -298,16 +303,68 @@ pub fn model_not_configured(name: &str) -> String {
 /// moves to its vendor's recommended model, as it did when the catalog dropped it.
 const RETIRED: [(&str, Vendor); 2] = [("o4-mini", Vendor::OpenAI), ("deepseek-v4-flash", Vendor::DeepSeek)];
 
-/// The model a chat pinned to `name` sends to. A pin never falls through to the default model:
-/// that may be a cloud vendor, and a chat on a local or self-hosted model must never have its
-/// messages sent there. The Ollama placeholder is the Ollama vendor's recommended model once one
-/// is discovered, else an error asking to start Ollama; a name that resolves to no model is an
-/// error, except a model the catalog retired, which moves to its vendor's recommended model. A
-/// chat stores only the model's name, so a name that resolves to nothing could be a removed manual
-/// model on any host: it fails, the safe side of the F-382 stamp iTerm2 keeps.
-pub fn resolve_pinned(name: &str, g: &Globals, catalog: &Catalog, found: &Discovered) -> Result<Model, String> {
+/// The stamp of a chat pinned to a manual model that is not at its vendor's own host: not a vendor,
+/// it means "a manual model". Such a model's vendor is a guess from its name and host (an
+/// unrecognized host counts as OpenAI), so once it is removed the chat must not be sent to that
+/// vendor's cloud, even when a catalog model has the same name (F-382).
+pub const MANUAL_PIN: i64 = 1000;
+
+/// Where a chat pinned to `m` may go if `m` goes away, as the text stored in `Chat::model_vendor`:
+/// the vendor's raw value, `MANUAL_PIN` for a manual model off its vendor's own host, and Ollama
+/// for a manual Ollama model (`LLMMetadata.inferredVendor`).
+pub fn pin_stamp(m: &Model) -> String {
+    let v = if m.manual && m.api != Api::Llama && !crate::ai_keys::own_host(m.vendor, &m.url) { MANUAL_PIN } else { m.vendor.raw() };
+    v.to_string()
+}
+
+/// The stamp a chat now earns: a chat stamped with nothing or with a cloud vendor moves to the
+/// manual stamp when its model is now a manual one; an Ollama or manual stamp never changes. None
+/// when the stored stamp stands.
+pub fn restamp(stored: Option<&str>, m: &Model) -> Option<String> {
+    let now = pin_stamp(m);
+    let keep = match stored.and_then(|s| s.parse::<i64>().ok()) {
+        Some(v) if v == Vendor::Llama.raw() || v == MANUAL_PIN => true,
+        Some(_) => now != MANUAL_PIN.to_string(),
+        None => false,
+    };
+    (!keep && stored != Some(now.as_str())).then_some(now)
+}
+
+/// The model a chat pinned to `name` sends to (`resolvePinnedModel`). A pin never falls through to
+/// the default model: that may be a cloud vendor, and a chat on a local or self-hosted model must
+/// never have its messages sent there. By the chat's stamp (`pin_stamp`):
+/// - Ollama: the name must be an Ollama model (the placeholder is the recommended local model once
+///   one is discovered); a tag that is gone is an error.
+/// - manual: the name must be a configured manual model; one that was removed or renamed is an
+///   error, even when a catalog model has its name.
+/// - another vendor: the model the name resolves to, else that vendor's recommended model.
+/// - no stamp (a chat from before stamping, or never sent): the name must resolve, except a
+///   catalog model since retired, which moves to its vendor's recommended model.
+pub fn resolve_pinned(name: &str, stamp: Option<&str>, g: &Globals, catalog: &Catalog, found: &Discovered) -> Result<Model, String> {
+    let ollama = |name: &str| -> Result<Model, String> {
+        if name == OLLAMA_PENDING {
+            return recommended(Vendor::Llama, g, catalog, found).filter(|m| m.name != OLLAMA_PENDING).ok_or_else(|| NO_OLLAMA_MODEL.to_string());
+        }
+        manual_models(g, catalog, found)
+            .into_iter()
+            .find(|m| m.name == name && m.vendor == Vendor::Llama)
+            .or_else(|| found.default_models().iter().find(|m| m.name == name).cloned())
+            .ok_or_else(|| ollama_model_unavailable(name))
+    };
+    match stamp.and_then(|s| s.parse::<i64>().ok()) {
+        Some(v) if v == Vendor::Llama.raw() => return ollama(name),
+        Some(MANUAL_PIN) => {
+            return manual_models(g, catalog, found).into_iter().find(|m| m.name == name).ok_or_else(|| model_not_configured(name));
+        }
+        Some(v) => {
+            if let Some(vendor) = Vendor::from_raw(v) {
+                return named(name, g, catalog, found).or_else(|| recommended(vendor, g, catalog, found)).ok_or_else(|| model_not_configured(name));
+            }
+        }
+        None => {}
+    }
     if name == OLLAMA_PENDING {
-        return recommended(Vendor::Llama, g, catalog, found).filter(|m| m.name != OLLAMA_PENDING).ok_or_else(|| NO_OLLAMA_MODEL.to_string());
+        return ollama(name);
     }
     if let Some(m) = named(name, g, catalog, found) {
         return Ok(m);
@@ -321,11 +378,12 @@ pub fn resolve_pinned(name: &str, g: &Globals, catalog: &Catalog, found: &Discov
     Err(model_not_configured(name))
 }
 
-/// The model of a chat (`pin` is the chat's stored model name): the pinned model, or the default
-/// when the chat has no pin. Err is what the chat says instead of sending anything.
-pub fn for_chat(pin: Option<&str>, g: &Globals, catalog: &Catalog, found: &Discovered) -> Result<Model, String> {
+/// The model of a chat (`pin` is the chat's stored model name, `stamp` its stored vendor): the
+/// pinned model, or the default when the chat has no pin. Err is what the chat says instead of
+/// sending anything.
+pub fn for_chat(pin: Option<&str>, stamp: Option<&str>, g: &Globals, catalog: &Catalog, found: &Discovered) -> Result<Model, String> {
     match pin.filter(|n| !n.is_empty()) {
-        Some(name) => resolve_pinned(name, g, catalog, found),
+        Some(name) => resolve_pinned(name, stamp, g, catalog, found),
         None => configured(g, catalog, found).ok_or_else(|| crate::ai_turn::NO_MODEL.to_string()),
     }
 }
@@ -999,22 +1057,22 @@ mod tests {
         let none = Discovered::default();
         // The default is OpenAI's cloud; a chat pinned to the Ollama placeholder is never sent there.
         assert_eq!(name_of(configured(&g, c, &none)).as_deref(), Some("gpt-6.2-astra"));
-        assert_eq!(for_chat(Some(OLLAMA_PENDING), &g, c, &none).unwrap_err(), NO_OLLAMA_MODEL);
+        assert_eq!(for_chat(Some(OLLAMA_PENDING), None, &g, c, &none).unwrap_err(), NO_OLLAMA_MODEL);
         assert_eq!(NO_OLLAMA_MODEL, "No Ollama model was found. Start Ollama, or start a new chat with a different AI provider.");
         // Once Ollama lists a model, the placeholder is the vendor's recommended local model.
         let tags = found(&["qwen3:8b", "llama3.3"]);
-        let m = for_chat(Some(OLLAMA_PENDING), &g, c, &tags).unwrap();
+        let m = for_chat(Some(OLLAMA_PENDING), None, &g, c, &tags).unwrap();
         assert_eq!((m.name.as_str(), m.url.as_str(), m.vendor), ("llama3.3", OLLAMA_ENDPOINT, Vendor::Llama));
         // A tag Ollama no longer lists, or a Llama-family name, fails the same way.
-        assert_eq!(for_chat(Some("qwen3:8b"), &g, c, &none).unwrap_err(), ollama_model_unavailable("qwen3:8b"));
-        assert_eq!(for_chat(Some("llama3.2"), &g, c, &tags).unwrap_err(), ollama_model_unavailable("llama3.2"));
+        assert_eq!(for_chat(Some("qwen3:8b"), None, &g, c, &none).unwrap_err(), ollama_model_unavailable("qwen3:8b"));
+        assert_eq!(for_chat(Some("llama3.2"), None, &g, c, &tags).unwrap_err(), ollama_model_unavailable("llama3.2"));
         assert_eq!(ollama_model_unavailable("m:1b"), "The Ollama model \u{201c}m:1b\u{201d} is not available. Make sure Ollama is running and the model is installed, or choose a different model for this chat.");
         // A tag that is installed resolves to the local server.
-        assert_eq!(for_chat(Some("qwen3:8b"), &g, c, &tags).unwrap().url, OLLAMA_ENDPOINT);
+        assert_eq!(for_chat(Some("qwen3:8b"), None, &g, c, &tags).unwrap().url, OLLAMA_ENDPOINT);
         // No pin is the default model; a pin that resolves is that model.
-        assert_eq!(for_chat(None, &g, c, &none).unwrap().name, "gpt-6.2-astra");
-        assert_eq!(for_chat(Some("claude-opus-5-5"), &g, c, &none).unwrap().vendor, Vendor::Anthropic);
-        assert_eq!(for_chat(None, &manual_mode("[]"), c, &none).unwrap_err(), crate::ai_turn::NO_MODEL);
+        assert_eq!(for_chat(None, None, &g, c, &none).unwrap().name, "gpt-6.2-astra");
+        assert_eq!(for_chat(Some("claude-opus-5-5"), None, &g, c, &none).unwrap().vendor, Vendor::Anthropic);
+        assert_eq!(for_chat(None, None, &manual_mode("[]"), c, &none).unwrap_err(), crate::ai_turn::NO_MODEL);
     }
 
     #[test]
@@ -1022,22 +1080,48 @@ mod tests {
         let c = bundled();
         let none = Discovered::default();
         let with = globals_with(r#"[{name="local-gpt", url="http://127.0.0.1:8080/v1/chat/completions"}]"#);
-        let m = for_chat(Some("local-gpt"), &with, c, &none).unwrap();
+        let m = for_chat(Some("local-gpt"), None, &with, c, &none).unwrap();
         assert_eq!(m.url, "http://127.0.0.1:8080/v1/chat/completions");
         // Removed or renamed in Settings: the chat says so and sends nothing, not even to OpenAI,
         // whose key the default model would use.
         let without = globals_with("[]");
-        assert_eq!(for_chat(Some("local-gpt"), &without, c, &none).unwrap_err(), model_not_configured("local-gpt"));
-        assert_eq!(for_chat(Some("gpt-oss-20b"), &without, c, &none).unwrap_err(), model_not_configured("gpt-oss-20b"), "a name that only looks like OpenAI's");
+        assert_eq!(for_chat(Some("local-gpt"), None, &without, c, &none).unwrap_err(), model_not_configured("local-gpt"));
+        assert_eq!(for_chat(Some("gpt-oss-20b"), None, &without, c, &none).unwrap_err(), model_not_configured("gpt-oss-20b"), "a name that only looks like OpenAI's");
         assert_eq!(model_not_configured("m"), "The model \u{201c}m\u{201d} is no longer configured in Settings > General > AI. Add it again with the same name, or start a new chat with a different model.");
-        // A manual model proxying a catalog name is still found by it; the catalog without a manual
-        // entry resolves its own.
+        // A manual model proxying a catalog name is found by it while it is configured.
         let proxied = globals_with(r#"[{name="gpt-5.6-sol", url="https://proxy.test/v1/responses", api=2}]"#);
-        assert_eq!(for_chat(Some("gpt-5.6-sol"), &proxied, c, &none).unwrap().url, "https://proxy.test/v1/responses");
-        assert_eq!(for_chat(Some("gpt-5.6-sol"), &without, c, &none).unwrap().url, "https://api.openai.com/v1/responses");
+        let pinned = for_chat(Some("gpt-5.6-sol"), None, &proxied, c, &none).unwrap();
+        assert_eq!(pinned.url, "https://proxy.test/v1/responses");
+        // The chat is stamped as a manual one: the proxy is no vendor's host.
+        let stamp = pin_stamp(&pinned);
+        assert_eq!(stamp, MANUAL_PIN.to_string());
+        // Removed, the chat does NOT fall through to the catalog model of that name (F-382):
+        // that is the vendor's cloud, which would be sent the chat's history.
+        assert_eq!(for_chat(Some("gpt-5.6-sol"), Some(&stamp), &without, c, &none).unwrap_err(), model_not_configured("gpt-5.6-sol"));
+        assert_eq!(for_chat(Some("gpt-5.6-sol"), Some(&stamp), &proxied, c, &none).unwrap().url, "https://proxy.test/v1/responses");
+        // A chat pinned to the catalog model itself resolves it, and a vendor-stamped pin that no
+        // longer resolves moves within its vendor.
+        let own = pin_stamp(c.named("gpt-5.6-sol").unwrap());
+        assert_eq!(own, Vendor::OpenAI.raw().to_string());
+        assert_eq!(for_chat(Some("gpt-5.6-sol"), Some(&own), &without, c, &none).unwrap().url, "https://api.openai.com/v1/responses");
+        assert_eq!(for_chat(Some("gone-model"), Some(&own), &without, c, &none).unwrap().name, "gpt-6.2-astra");
+        // A manual model at its vendor's own host is stamped with the vendor, so it stays there.
+        let direct = globals_with(r#"[{name="my-gpt", url="https://api.openai.com/v1/responses", api=2}]"#);
+        let m = for_chat(Some("my-gpt"), None, &direct, c, &none).unwrap();
+        assert_eq!(pin_stamp(&m), Vendor::OpenAI.raw().to_string());
+        // A manual Ollama model is an Ollama pin.
+        assert_eq!(pin_stamp(&fixture("x", OLLAMA_ENDPOINT, Api::Llama)), Vendor::Llama.raw().to_string());
+        // An older chat's stamp moves to manual when its model is now a manual one, never back.
+        assert_eq!(restamp(None, &pinned), Some(MANUAL_PIN.to_string()));
+        assert_eq!(restamp(Some(&own), &pinned), Some(MANUAL_PIN.to_string()));
+        assert_eq!(restamp(Some(&stamp), c.named("gpt-5.6-sol").unwrap()), None);
+        assert_eq!(restamp(Some("3"), &pinned), None);
+        assert_eq!(restamp(Some(&own), c.named("gpt-5.6-sol").unwrap()), None);
+        // An Ollama stamp fails closed to Ollama models only, never a same-named cloud one.
+        assert_eq!(for_chat(Some("gpt-5.6-sol"), Some("3"), &without, c, &none).unwrap_err(), ollama_model_unavailable("gpt-5.6-sol"));
         // A model the catalog dropped moves to its vendor's recommended model, as before.
-        assert_eq!(for_chat(Some("o4-mini"), &without, c, &none).unwrap().name, "gpt-6.2-astra");
-        assert_eq!(for_chat(Some("deepseek-v4-flash"), &without, c, &none).unwrap().name, "deepseek-flash");
+        assert_eq!(for_chat(Some("o4-mini"), None, &without, c, &none).unwrap().name, "gpt-6.2-astra");
+        assert_eq!(for_chat(Some("deepseek-v4-flash"), None, &without, c, &none).unwrap().name, "deepseek-flash");
     }
 
     #[test]

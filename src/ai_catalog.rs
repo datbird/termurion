@@ -120,6 +120,9 @@ pub struct Model {
     /// The manual configuration this model came from; names its own key when `credential` is
     /// `Own`. None for a catalog or legacy model.
     pub config_id: Option<String>,
+    /// Set up by hand (a manual configuration or the legacy single model), not from the catalog or
+    /// discovered: its vendor is a guess, so a chat pinned to it is stamped apart (`pin_stamp`).
+    pub manual: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -220,6 +223,7 @@ impl ModelDto {
             custom_headers: Vec::new(),
             credential: ManualKey::Automatic,
             config_id: None,
+            manual: false,
         })
     }
 }

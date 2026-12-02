@@ -118,6 +118,16 @@ pub fn own_host_binding(vendor: Vendor, url: &str) -> Option<bool> {
     if !matches!(vendor, Vendor::Llama | Vendor::Apple) && !url_parts(url).is_some_and(|p| p.scheme.eq_ignore_ascii_case("https")) {
         return Some(false);
     }
+    host_binding(vendor, url)
+}
+
+/// Whether `url` is the vendor's own name over plain http: the one reason a vendor's own host
+/// still gets no automatic key, which the hints say so the person is not left guessing.
+pub fn own_host_over_http(vendor: Vendor, url: &str) -> bool {
+    url_parts(&complete_scheme(url)).is_some_and(|p| !p.scheme.eq_ignore_ascii_case("https")) && host_binding(vendor, &complete_scheme(url)) == Some(true)
+}
+
+fn host_binding(vendor: Vendor, url: &str) -> Option<bool> {
     match vendor {
         Vendor::OpenAI => Some(host_is_openai(url) || host_is_azure_ai_service(url)),
         Vendor::Anthropic => Some(host_is_anthropic(url)),
@@ -434,6 +444,9 @@ pub const SELF_HOSTED_HINT_GENERIC: &str =
 /// provider's own servers, so the person picks the key it takes.
 pub const GATEWAY_KEY_WITHHELD_HINT: &str = "Termurion did not send an API key with this request because \u{201c}Automatic\u{201d} sends a provider\u{2019}s key only to that provider\u{2019}s own servers. To send one to this endpoint, edit the model in \u{201c}Manage AI Models\u{201d} and choose the key it needs under \u{201c}API key\u{201d}, or add the header it expects under \u{201c}Custom headers\u{201d}.";
 
+/// The advice when a vendor's own name was reached over plain http, so Automatic sent no key.
+pub const PLAIN_HTTP_KEY_WITHHELD_HINT: &str = "Termurion did not send an API key with this request because \u{201c}Automatic\u{201d} sends a provider\u{2019}s key only over https. Use an https URL, or edit the model in \u{201c}Manage AI Models\u{201d} and choose the key it needs under \u{201c}API key\u{201d}.";
+
 /// Advice for a request that carried no vendor key because its endpoint is local, the person chose
 /// none, or the host is not the vendor's own; None when a key was sent, the model runs on the
 /// device, or a custom header that `merged_headers` would send already carries a plausible
@@ -452,6 +465,9 @@ pub fn withheld_key_hint(url: &str, api: Api, custom: &[(String, String)], choic
     });
     if authenticated {
         return None;
+    }
+    if gateway && own_host_over_http(choice.vendor, url) {
+        return Some(PLAIN_HTTP_KEY_WITHHELD_HINT.to_string());
     }
     if gateway {
         return Some(GATEWAY_KEY_WITHHELD_HINT.to_string());
@@ -840,6 +856,11 @@ mod tests {
         assert_eq!(withheld_key_hint(OPENROUTER_URL, Api::ChatCompletions, &h(&[("Authorization", "Bearer gw")]), auto), None);
         let advice = amended("Error from openrouter.ai: HTTP request failed with status 401.", "HTTP request failed with status 401.", OPENROUTER_URL, Api::ChatCompletions, &[], auto);
         assert!(advice.ends_with(&hint), "{advice}");
+        // The vendor's own name over plain http: told apart from a gateway.
+        let http = withheld_key_hint("http://api.openai.com/v1/chat/completions", Api::ChatCompletions, &[], auto);
+        assert_eq!(http.as_deref(), Some(PLAIN_HTTP_KEY_WITHHELD_HINT));
+        assert!(own_host_over_http(Vendor::OpenAI, "http://api.openai.com/v1") && own_host_over_http(Vendor::XAI, "http://us.api.x.ai/v1"));
+        assert!(!own_host_over_http(Vendor::OpenAI, "https://api.openai.com/v1") && !own_host_over_http(Vendor::OpenAI, "http://api.openai.com.evil.example/v1") && !own_host_over_http(Vendor::OpenAI, "http://openrouter.ai/v1"));
         // An explicit choice sends a key, so there is nothing to explain; None explains itself.
         let chosen = KeyChoice { key: ManualKey::Vendor(Vendor::OpenAI), vendor: Vendor::OpenAI };
         assert_eq!(withheld_key_hint(OPENROUTER_URL, Api::ChatCompletions, &[], chosen), None);

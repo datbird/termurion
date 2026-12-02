@@ -293,7 +293,7 @@ impl App {
         let Some(row) = self.chat_row(chat) else { return false };
         let found = self.ai_found();
         let catalog = crate::ai_catalog::bundled();
-        let model = crate::ai_model::for_chat(row.model_name.as_deref(), &self.globals, catalog, &found).ok();
+        let model = crate::ai_model::for_chat(row.model_name.as_deref(), row.model_vendor.as_deref(), &self.globals, catalog, &found).ok();
         model.is_some_and(|m| gate_open(&self.globals, &endpoint_of(&m)))
     }
 

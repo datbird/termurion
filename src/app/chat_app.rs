@@ -378,12 +378,19 @@ impl App {
     #[allow(dead_code)] // Called by the chat window (12d).
     pub(crate) fn chat_create(&mut self, title: &str, terminal_guid: Option<&str>, browser_guid: Option<&str>, permissions: &str, initial: Vec<Message>) -> Option<String> {
         let found = self.ai_found();
-        let model_name = crate::ai_model::configured(&self.globals, crate::ai_catalog::bundled(), &found).map(|m| m.name);
+        let model = crate::ai_model::configured(&self.globals, crate::ai_catalog::bundled(), &found);
+        let model_name = model.as_ref().map(|m| m.name.clone());
         self.chat_db()?;
         let db = self.chat_db.as_mut()?;
         let globals = &self.globals;
         let global = |c: Category| globals.int(c.global_key());
-        create_in(db, &mut self.chat_broker, &mut self.ai_overrides, title, terminal_guid, browser_guid, permissions, initial, model_name, &global, unix_now()).ok()
+        let id = create_in(db, &mut self.chat_broker, &mut self.ai_overrides, title, terminal_guid, browser_guid, permissions, initial, model_name, &global, unix_now()).ok()?;
+        // Stamped at once, so a manual model removed before the first turn still fails closed.
+        if let Some(m) = &model {
+            let stamp = crate::ai_model::pin_stamp(m);
+            super::chat_window_app::update_chat_in(db, &id, |c| c.model_vendor = Some(stamp));
+        }
+        Some(id)
     }
 
     /// The person's own send from a chat input (the window or the inline panel): the one
@@ -593,7 +600,7 @@ impl App {
         // The panes are read by `pane_of` and written by the explanation processor (it places
         // hidden notes); the two never run at once.
         let panes = std::cell::RefCell::new(&mut self.panes);
-        let model_for = |c: &Chat| crate::ai_model::for_chat(c.model_name.as_deref(), globals, catalog, &found);
+        let model_for = |c: &Chat| crate::ai_model::for_chat(c.model_name.as_deref(), c.model_vendor.as_deref(), globals, catalog, &found);
         let links_off = self.chat_links_off;
         let orch_system = |_: &Chat| crate::orch::system_message(globals);
         let orch_tools = |c: &Chat, ov: &Overrides| {

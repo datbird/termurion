@@ -8,7 +8,7 @@
 
 use crate::ai_catalog::Model;
 use crate::ai_policy::{self, KeyChoice};
-use crate::ai_settings::{ManualKey, Vendor};
+use crate::ai_settings::Vendor;
 use crate::pwm::Secret;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -195,9 +195,13 @@ impl Keys {
     /// The key a request for `m` carries, from the cache or the store: a manual model's own key,
     /// else its key vendor's. It never prompts; the caller asks when this is None.
     pub fn for_model(&mut self, m: &Model, store: &mut dyn KeyStore) -> Option<Secret> {
-        match m.credential {
-            ManualKey::Own => m.config_id.as_deref().and_then(|id| self.model_get(id, store)),
-            _ => self.get(key_vendor(m), store),
+        // The policy decides first: the store is read only when a key will be sent. Where none
+        // is, a key already in the cache is still returned (the App Review key short-circuits a
+        // request whatever its host), but nothing is read for it.
+        match ai_policy::key_policy(&m.url, m.api, choice_of(m)) {
+            ai_policy::KeyPolicy::ModelKey => m.config_id.as_deref().and_then(|id| self.model_get(id, store)),
+            ai_policy::KeyPolicy::VendorKey => self.get(key_vendor(m), store),
+            _ => self.cache.get(&key_vendor(m).raw()).and_then(|k| k.as_ref().map(Secret::duplicate)),
         }
     }
 
@@ -265,6 +269,7 @@ impl KeyStore for CredStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_settings::ManualKey;
     use crate::pwm_source;
     use std::collections::VecDeque;
 
@@ -559,8 +564,12 @@ mod tests {
         s.map.insert("TermurionAI/Model/ID-9".into(), Secret::new("own".into()));
         let mut k = Keys::default();
         let mut m = fixture("gpt-4o", "https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions);
-        // The vendor the model resolves to, unless the person chose another.
+        // Automatic at a gateway sends no key, so none is read; the vendor's own host reads it.
+        assert!(k.for_model(&m, &mut s).is_none());
+        assert_eq!(reads(&s), 0);
+        m.url = "https://api.openai.com/v1/chat/completions".into();
         assert!(is(&k.for_model(&m, &mut s), "sk-openai"));
+        m.url = "https://openrouter.ai/api/v1/chat/completions".into();
         m.credential = ManualKey::Vendor(Vendor::XAI);
         assert!(is(&k.for_model(&m, &mut s), "xai-key"));
         assert_eq!(key_vendor(&m), Vendor::XAI);
@@ -570,5 +579,38 @@ mod tests {
         assert!(is(&k.for_model(&m, &mut s), "own"));
         assert_eq!(key_vendor(&m), Vendor::OpenAI, "an own key has no vendor to ask for");
         assert_eq!(choice_of(&m), KeyChoice { key: ManualKey::Own, vendor: Vendor::OpenAI });
+    }
+
+    /// A key the policy will not send is never read from the store (a read can prompt), yet a key
+    /// already in the cache still answers, for the App Review key.
+    #[test]
+    fn the_store_is_read_only_when_a_key_will_be_sent() {
+        use crate::ai_model::fixture;
+        use crate::ai_settings::Api;
+        let mut s = FakeStore::default();
+        s.map.insert("TermurionAI/OpenAI".into(), Secret::new("sk-openai".into()));
+        let mut k = Keys::default();
+        for (url, key) in [
+            ("http://localhost:1234/v1/chat/completions", ManualKey::Automatic),
+            ("https://openrouter.ai/api/v1/chat/completions", ManualKey::Automatic),
+            ("https://api.openai.com/v1/chat/completions", ManualKey::None),
+        ] {
+            let mut m = fixture("gpt-4o", url, Api::ChatCompletions);
+            m.credential = key;
+            assert!(k.for_model(&m, &mut s).is_none(), "{url} {key:?}");
+        }
+        assert_eq!(reads(&s), 0, "no key goes there, so no read");
+        let mut own_host = fixture("gpt-4o", "https://api.openai.com/v1/chat/completions", Api::ChatCompletions);
+        assert!(is(&k.for_model(&own_host, &mut s), "sk-openai"));
+        assert_eq!(reads(&s), 1);
+        // Cached now, so a model that sends none still sees it (the review key's short-circuit).
+        own_host.url = "http://localhost:1234/v1/chat/completions".into();
+        assert!(is(&k.for_model(&own_host, &mut s), "sk-openai"));
+        assert_eq!(reads(&s), 1);
+        let mut own = fixture("m", "https://gw.example/v1", Api::ChatCompletions);
+        own.credential = ManualKey::Own;
+        own.config_id = Some("ID-5".into());
+        assert!(k.for_model(&own, &mut s).is_none());
+        assert_eq!(reads(&s), 2, "its own key is read: one will be sent");
     }
 }

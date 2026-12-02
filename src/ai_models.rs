@@ -65,6 +65,22 @@ const KNOWN_KEYS: [&str; 19] = [
 /// iTerm2's token fallback for a manual model (`G:3776`, `LM:582`).
 const FALLBACK_TOKENS: i64 = 8192;
 
+/// The explicit key choice that keeps a model saved by an older build (no stored choice) sending
+/// the key it used to send. Back then Automatic sent the inferred vendor's key to any non-local
+/// host, so a gateway set up with, say, an OpenRouter key saved as the OpenAI key relied on it.
+/// Automatic now sends that key only to the vendor's own host, so such a model gets the vendor
+/// choice written out; one whose key Automatic still sends, or never sent, stays Automatic. A
+/// local host never received a key, so it is never migrated (`LLMMetadata.grandfatheredCredential`).
+pub fn grandfathered_key(url: &str, api: Api, name: &str) -> ManualKey {
+    let vendor = manual_vendor(api, url, name);
+    let held_back = ai_policy::key_policy(url, api, ai_policy::KeyChoice::automatic(vendor)) == ai_policy::KeyPolicy::UnrecognizedHost;
+    if held_back && Vendor::KEY_ORDER.contains(&vendor) {
+        ManualKey::Vendor(vendor)
+    } else {
+        ManualKey::Automatic
+    }
+}
+
 /// The leading integer of a string as NSString `integerValue` reads it: leading whitespace, an
 /// optional sign, then digits; 0 when there are none.
 fn ns_integer_value(s: &str) -> i64 {
@@ -181,6 +197,11 @@ impl ManualModel {
         let name = t.get(NAME)?.as_str()?.to_string();
         let url = t.get(URL)?.as_str()?.to_string();
         let flag = |k: &str| bool_of(t.get(k)).unwrap_or(false);
+        let credential = match t.get(CREDENTIAL) {
+            // Saved before the choice existed: it keeps sending the key it sent.
+            None => grandfathered_key(&url, Api::from_raw_or_chat(integer_of(t.get(API)).unwrap_or(Api::ChatCompletions.raw())), &name),
+            Some(v) => v.as_str().map_or(ManualKey::Automatic, ManualKey::from_stored),
+        };
         Some(ManualModel {
             id: t.get(ID).and_then(Value::as_str).unwrap_or_default().to_string(),
             name,
@@ -200,7 +221,7 @@ impl ManualModel {
             dynamic_models: flag(DYNAMIC_MODELS),
             dynamic_selected_model: t.get(DYNAMIC_SELECTED_MODEL).and_then(Value::as_str).map(str::to_string),
             custom_headers: headers_of(t.get(CUSTOM_HEADERS)),
-            credential: t.get(CREDENTIAL).and_then(Value::as_str).map_or(ManualKey::Automatic, ManualKey::from_stored),
+            credential,
             key_source: None,
             extra: t.iter().filter(|(k, _)| !KNOWN_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
         })
@@ -288,7 +309,7 @@ fn legacy_model(g: &Globals) -> Option<ManualModel> {
         dynamic_models: false,
         dynamic_selected_model: None,
         custom_headers: Vec::new(),
-        credential: ManualKey::Automatic,
+        credential: grandfathered_key(&g.string(ai::URL), Api::from_raw_or_chat(g.int(ai::API)), &g.string(ai::MODEL)),
         key_source: None,
         extra: Table::new(),
     })
@@ -2025,10 +2046,16 @@ mod tests {
         let mut t = Table::new();
         t.insert(NAME.into(), Value::String("m".into()));
         t.insert(URL.into(), Value::String("https://gw.example/v1".into()));
-        // A configuration with no stored choice reads as Automatic, which is host-bound.
+        // A configuration with no stored choice, at a host that is not its vendor's, was saved
+        // when Automatic sent the vendor's key anywhere: it keeps that as an explicit choice.
         let m = ManualModel::from_table(&t).unwrap();
-        assert_eq!(m.credential, ManualKey::Automatic);
-        assert_eq!(m.to_table().get(CREDENTIAL).and_then(Value::as_str), Some("automatic"), "always stored, Automatic included");
+        assert_eq!(m.credential, ManualKey::Vendor(Vendor::OpenAI));
+        t.insert(CREDENTIAL.into(), Value::String("automatic".into()));
+        assert_eq!(ManualModel::from_table(&t).unwrap().credential, ManualKey::Automatic, "a stored Automatic is not migrated");
+        t.remove(CREDENTIAL);
+        assert_eq!(m.to_table().get(CREDENTIAL).and_then(Value::as_str), Some("vendor:2"), "always stored: the migrated choice is written");
+        let plain = ManualModel { credential: ManualKey::Automatic, ..m.clone() };
+        assert_eq!(plain.to_table().get(CREDENTIAL).and_then(Value::as_str), Some("automatic"), "always stored, Automatic included");
         for (stored, want) in [
             ("automatic", ManualKey::Automatic),
             ("model", ManualKey::Own),
@@ -2058,6 +2085,60 @@ mod tests {
         assert_eq!(copy.key_source.as_deref(), Some("ID-7"));
         assert_ne!(copy.id, "ID-7");
         assert!(!copy.to_table().contains_key("key_source") && !copy.to_table().contains_key("keySource"));
+    }
+
+    /// A model saved by 1.1.15 has no stored choice and relied on Automatic sending the vendor's key to
+    /// any non-local host: it must keep sending it, and the first write must say so.
+    #[test]
+    fn a_model_saved_by_an_older_build_keeps_its_key() {
+        let at = |url: &str, api: i64, name: &str| {
+            let mut t = Table::new();
+            t.insert(ID.into(), Value::String("ID-1".into()));
+            t.insert(NAME.into(), Value::String(name.into()));
+            t.insert(URL.into(), Value::String(url.into()));
+            t.insert(API.into(), Value::Integer(api));
+            ManualModel::from_table(&t).unwrap()
+        };
+        // A gateway: the key Automatic used to send, by API, then name, then host.
+        assert_eq!(at("https://openrouter.ai/api/v1/chat/completions", 1, "gpt-4o").credential, ManualKey::Vendor(Vendor::OpenAI));
+        assert_eq!(at("https://openrouter.ai/api/v1/chat/completions", 1, "anthropic/claude-sonnet-4").credential, ManualKey::Vendor(Vendor::Anthropic));
+        assert_eq!(at("https://gw.example/v1/messages", 7, "m").credential, ManualKey::Vendor(Vendor::Anthropic));
+        assert_eq!(at("https://gw.example/v1/chat/completions", 1, "grok-4.7").credential, ManualKey::Vendor(Vendor::XAI));
+        // Nothing to keep: the vendor's own host (Automatic still sends it), a local host (it never
+        // sent one), and a vendor whose key is not enterable.
+        assert_eq!(at("https://api.openai.com/v1/responses", 2, "gpt-4o").credential, ManualKey::Automatic);
+        assert_eq!(at("http://localhost:1234/v1/chat/completions", 1, "m").credential, ManualKey::Automatic);
+        assert_eq!(at("https://ollama.example.com/api/chat", 5, "m").credential, ManualKey::Automatic);
+        assert_eq!(at("https://gw.example/v1/chat/completions", 1, "meta-llama/llama-3").credential, ManualKey::Automatic);
+        // The first write persists the choice, so it no longer depends on the guess.
+        let mut g = empty();
+        write(&mut g, &[at("https://openrouter.ai/api/v1/chat/completions", 1, "gpt-4o")]);
+        let stored = g.get(ai::MANUAL_MODELS).and_then(|v| v.as_array().and_then(|a| a[0].as_table().cloned())).unwrap();
+        assert_eq!(stored[CREDENTIAL].as_str(), Some("vendor:2"));
+        assert_eq!(read(&g)[0].credential, ManualKey::Vendor(Vendor::OpenAI));
+        // And a rewrite keeps it even if the host later becomes the vendor's own.
+        let mut again = read(&g).remove(0);
+        again.url = "https://api.openai.com/v1/chat/completions".into();
+        write(&mut g, &[again]);
+        assert_eq!(read(&g)[0].credential, ManualKey::Vendor(Vendor::OpenAI));
+
+        // The single model of the settings before manual model lists.
+        let mut legacy = empty();
+        legacy.set(ai::USE_RECOMMENDED, Value::Boolean(false));
+        legacy.set(ai::URL, Value::String("https://gw.example/v1/chat/completions".into()));
+        legacy.set(ai::MODEL, Value::String("claude-sonnet".into()));
+        legacy.set(ai::API, Value::Integer(1));
+        assert_eq!(sheet_models(&legacy)[0].credential, ManualKey::Vendor(Vendor::Anthropic));
+        assert_eq!(crate::ai_model::legacy_model(&legacy).unwrap().credential, ManualKey::Vendor(Vendor::Anthropic));
+        legacy.set(ai::URL, Value::String("https://api.anthropic.com/v1/messages".into()));
+        legacy.set(ai::API, Value::Integer(7));
+        assert_eq!(crate::ai_model::legacy_model(&legacy).unwrap().credential, ManualKey::Automatic);
+        // The first write of the sheet's row persists the choice.
+        legacy.set(ai::URL, Value::String("https://gw.example/v1/chat/completions".into()));
+        legacy.set(ai::API, Value::Integer(1));
+        let rows = sheet_models(&legacy);
+        write(&mut legacy, &rows);
+        assert_eq!(read(&legacy)[0].credential, ManualKey::Vendor(Vendor::Anthropic));
     }
 
     #[test]
