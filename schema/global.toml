@@ -242,6 +242,15 @@ default = false
 help = "The pane under the pointer takes keyboard focus without a click."
 
 [[setting]]
+key = "FFM Including Subviews"
+tab = "Pointer"
+section = "General"
+label = "\u2026even to views like Search or Composer"
+type = "bool"
+default = false
+help = "Focus follows the pointer onto views in a pane such as the find bar and the composer, and back onto the terminal. Off: focus moves only between panes, and entering a pane restores what had focus in it."
+
+[[setting]]
 key = "FocusOnRightOrMiddleClick"
 tab = "Pointer"
 section = "General"

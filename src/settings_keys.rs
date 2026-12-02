@@ -1681,6 +1681,8 @@ pub fn row_enabled_with(g: &Globals, key: &str, both_gpu_kinds: bool) -> bool {
         "API Authentication Method" => g.bool("EnableAPIServer"),
         "CustomScriptsFolder" => g.bool("UseCustomScriptsFolder"),
         crate::remote_prefs::FOLDER_KEY => g.bool(crate::remote_prefs::LOAD_KEY),
+        // Narrows Focus Follows Mouse, so it is dimmed from the first show while that is off.
+        crate::ffm::SUBVIEWS_KEY => g.bool("FocusFollowsMouse"),
         // The bar can hide in full screen: Show off, or hidden with one tab (`APV:436-441`).
         "FlashTabBarInFullscreen" => !g.bool("ShowFullScreenTabBar") || g.bool("HideTab"),
         // The second title bar row follows the first (`APV:228-231`).

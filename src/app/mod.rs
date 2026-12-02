@@ -1288,6 +1288,9 @@ pub struct App {
     /// Focus follows mouse: the pointer's screen point when Termurion lost the foreground, then
     /// the point activation refuses to move focus from until the pointer moves. App-wide.
     ffm_saved: Option<(f64, f64)>,
+    /// Focus follows mouse: where the pointer was last, what had focus in each pane it left, and
+    /// a pane held back by a dialog. App-wide (pane ids are unique across windows).
+    ffm: crate::ffm::State,
     /// The Ctrl+wheel pinch's running total. App-wide.
     magnifier: crate::wheel::Magnifier,
     /// Windows the app hotkey minimized, to bring back on the next press.
@@ -2718,6 +2721,7 @@ pub fn run() {
         session_hotkey_seen: Default::default(),
         app_active: false,
         ffm_saved: None,
+        ffm: Default::default(),
         magnifier: Default::default(),
         app_hidden: Vec::new(),
         host_welcome,
@@ -7209,6 +7213,8 @@ impl App {
                     if self.modes(id).tracking == Tracking::Any && self.report_gate(id, mouse::Kind::Hover) {
                         self.send_motion(id, None, x, y);
                     }
+                } else {
+                    self.ffm_left_panes();
                 }
             }
         }

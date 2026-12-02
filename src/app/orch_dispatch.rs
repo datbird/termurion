@@ -678,6 +678,7 @@ impl App {
         }
         let Some(call_id) = orch::take_park(&mut self.orch_parks, request_id, chat_id) else { return };
         let Some(wait) = self.orch_waits.remove(request_id) else { return };
+        self.ffm_sheet_ended();
         if let Some(p) = self.chat_agents.get_mut(chat_id).and_then(|a| a.orch_pending.as_mut()) {
             p.1 = false;
         }

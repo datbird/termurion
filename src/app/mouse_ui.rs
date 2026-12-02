@@ -84,18 +84,127 @@ impl App {
         self.ime.composing() || self.windows.parked().any(|(_, w)| w.ime.composing())
     }
 
-    /// Plain focus follows mouse inside a window: the pane under the pointer takes focus.
-    /// Only in the key window with no dialog or approval waiting (`iTermFocusFollowsMouse.swift:
-    /// 118-158`), never at a password prompt (Termurion's own guard), never over one of Termurion's
-    /// overlays (the one list), never while composing (13k).
+    /// Plain focus follows mouse inside a window, on a pointer move over pane `id`
+    /// (`PaneFocusFollowsMouse.pointerMoved`): `ffm::decide` says whether the pointer entered a
+    /// pane, or with "FFM Including Subviews" a field in it; moving within one thing changes
+    /// nothing, so a field the person is typing in keeps focus. Only in the key window with no
+    /// dialog or approval waiting (`iTermFocusFollowsMouse.swift:118-158`), never at a password
+    /// prompt (Termurion's own guard), never while composing (13k). A pane entered while an
+    /// approval is open is focused when it ends (`ffm_sheet_ended`).
     pub(super) fn ffm_pane_focus(&mut self, id: PaneId, at: (f32, f32)) {
-        if !mouse::ffm_pane_may_focus(self.focused, !self.orch_waits.is_empty(), self.focused_password_prompt(), self.ffm_composing()) || self.termurion_ui_at(at.0, at.1) {
+        if !self.globals.bool("FocusFollowsMouse") {
             return;
         }
-        if self.globals.bool("FocusFollowsMouse") && self.tabs.get(self.active).is_some_and(|t| t.focused != id) {
-            self.focus_stamped(id);
-            self.redraw();
+        let include = self.globals.bool(crate::ffm::SUBVIEWS_KEY);
+        let view = if include { self.ffm_view_at(at.0, at.1) } else { crate::ffm::View::Nothing };
+        let now = crate::ffm::Target::new(id, view);
+        let (prev, still, dragging) = (self.ffm.prev, self.ffm.at == Some(at), self.pointer_down.is_some());
+        self.ffm.at = Some(at);
+        if !dragging {
+            self.ffm.prev = now;
         }
+        let Some(go) = crate::ffm::decide(prev, now, include, dragging, still) else { return };
+        if !mouse::ffm_pane_may_focus(self.focused, !self.orch_waits.is_empty(), self.focused_password_prompt(), self.ffm_composing()) {
+            self.ffm.blocked = (self.focused && !self.orch_waits.is_empty()).then_some(id);
+            return;
+        }
+        self.ffm.blocked = None;
+        self.ffm_go(go);
+    }
+
+    /// The pointer is over something that is not a pane. Coming back to a pane that is not the
+    /// focused one counts as entering it; coming back to the focused one does not.
+    pub(super) fn ffm_left_panes(&mut self) {
+        if !self.globals.bool("FocusFollowsMouse") {
+            return;
+        }
+        self.ffm.blocked = None;
+        self.ffm.at = None;
+        if self.ffm.prev.pane.is_some_and(|p| Some(p) != self.focused_id()) {
+            self.ffm.prev = crate::ffm::Target::default();
+        }
+    }
+
+    /// What the pointer is over inside a pane: a field that takes focus, another overlay, or the
+    /// terminal. Reads the rectangles the last draw recorded; it builds no list per move.
+    fn ffm_view_at(&self, x: f32, y: f32) -> crate::ffm::View {
+        use crate::ffm::View;
+        use crate::mouse::Overlay;
+        if self.find_bar_rect.is_some_and(|r| r.contains(x, y)) {
+            return View::Find;
+        }
+        match self.overlay_drawn.iter().find(|(_, r)| r.contains(x, y)) {
+            Some((Overlay::Composer, _)) => View::Composer,
+            Some(_) => View::Nothing,
+            None => View::Terminal,
+        }
+    }
+
+    /// What has the keyboard in `pane` now.
+    fn ffm_current_view(&self, pane: PaneId) -> crate::ffm::View {
+        use crate::ffm::View;
+        if self.finds.get(&pane).is_some_and(|f| f.open && f.typing) {
+            View::Find
+        } else if self.panes.get(&pane).is_some_and(|p| p.composer.focused || p.composer.field_focused) {
+            View::Composer
+        } else {
+            View::Terminal
+        }
+    }
+
+    /// Moves focus to `t`: the pane (what it had when the pointer left it, for `View::Nothing`)
+    /// and the field in it.
+    fn ffm_go(&mut self, t: crate::ffm::Target) {
+        use crate::ffm::View;
+        let Some(id) = t.pane else { return };
+        let focused = self.focused_id();
+        if let Some(left) = focused.filter(|f| *f != id) {
+            let was = self.ffm_current_view(left);
+            self.ffm.memory.remember(left, was);
+        }
+        let view = match t.view {
+            View::Nothing if focused == Some(id) => return,
+            View::Nothing => self.ffm.memory.recall(id),
+            v => v,
+        };
+        if focused != Some(id) {
+            self.focus_stamped(id);
+        }
+        match view {
+            View::Find if self.finds.get(&id).is_some_and(|f| f.open) => {
+                self.composer_yield_keys_but(None);
+                self.belt_yield_keys();
+                if let Some(f) = self.finds.get_mut(&id) {
+                    find_takes_keys(f);
+                }
+            }
+            View::Composer if self.composer_shown(id) => self.composer_take_keys(id),
+            _ => {
+                if let Some(f) = self.finds.get_mut(&id) {
+                    f.typing = false;
+                }
+                if focused == Some(id) {
+                    self.composer_yield_keys_but(None);
+                }
+            }
+        }
+        self.refresh_route();
+        self.redraw();
+    }
+
+    /// An approval ended (`sheetDidEnd`): the pane the pointer entered meanwhile takes focus if
+    /// the pointer is still in it.
+    pub(super) fn ffm_sheet_ended(&mut self) {
+        if self.ffm.blocked.is_none() || !self.orch_waits.is_empty() {
+            return;
+        }
+        let under = self.pane_at(self.cursor.0, self.cursor.1).map(|p| p.0);
+        let Some(id) = crate::ffm::after_sheet(self.ffm.blocked.take(), under, self.focused_id()) else { return };
+        if !self.globals.bool("FocusFollowsMouse") || !self.focused || self.pointer_down.is_some() {
+            return;
+        }
+        self.ffm.prev = crate::ffm::Target::new(id, crate::ffm::View::Nothing);
+        self.ffm_go(crate::ffm::Target::new(id, crate::ffm::View::Nothing));
     }
 
     /// Termurion lost the foreground: the pointer is remembered (`FFMC:99-102`).
@@ -164,6 +273,9 @@ impl App {
     fn focus_pane_at_screen(&mut self, hwnd: isize, screen: (f64, f64)) {
         let Some((px, py)) = crate::platform::window::screen_to_client(hwnd, screen.0 as i32, screen.1 as i32) else { return };
         if let Some((id, _)) = self.pane_at(px as f32, py as f32) {
+            // Activation focuses the pane under the pointer even if the pointer was already in it.
+            self.ffm.prev = crate::ffm::Target::default();
+            self.ffm.at = None;
             self.ffm_pane_focus(id, (px as f32, py as f32));
         }
     }
@@ -580,6 +692,12 @@ impl App {
 }
 
 /// The pointer's screen point as floats.
+/// The find field takes the keyboard back where it was: the query stays as typed and the caret
+/// stays at its end, nothing is selected (iTerm2 restores the field editor's selection).
+fn find_takes_keys(f: &mut super::find_ui::FindState) {
+    f.typing = true;
+}
+
 fn pointer_screen() -> Option<(f64, f64)> {
     tab_drag_ui::cursor_screen().map(|(x, y)| (x as f64, y as f64))
 }
@@ -1095,10 +1213,13 @@ mod tests {
         assert!(body(UI, "ffm_enter").contains("self.ffm_entered = false"), "one decision per entry");
     }
 
+    /// Focus follows mouse leaves fields alone (iTerm2 3.7): the overlay list says which field
+    /// is under the pointer, and only entering a pane or, with subviews on, a field moves focus.
     #[test]
     fn hovering_an_overlay_never_moves_focus() {
         let b = body(UI, "ffm_pane_focus");
-        assert!(b.contains("termurion_ui_at("), "the one overlay list");
+        assert!(body(UI, "ffm_view_at").contains("overlay_drawn") && !body(UI, "ffm_view_at").contains("ui_rects()"), "the recorded rectangles, no list per move");
+        assert!(b.contains("crate::ffm::decide(") && !b.contains("focus_stamped"), "the pure decision");
         assert!(b.contains("ffm_composing()"), "the 13k seam");
         assert!(body(UI, "focus_pane_at_screen").contains("ffm_pane_focus(id, "));
     }
@@ -1224,4 +1345,23 @@ mod tests {
         // 13i: the grab zone sits around a divider as wide as SplitPaneDividerWidth.
         assert!(body(UI, "divider_at").contains("self.gap()"), "divider_at reads 13i's gap()");
     }
+
+/// Focus follows mouse: the find field's caret.
+mod ffm_focus {
+    use crate::app::find_ui::{BarKey, FindState};
+    use super::super::find_takes_keys;
+
+    #[test]
+    fn the_find_caret_is_restored_not_selected() {
+        let mut f = FindState { open: true, query: "abc".into(), ..Default::default() };
+        // Away and back: the bar has the keyboard again with its text as it was.
+        f.typing = false;
+        find_takes_keys(&mut f);
+        assert!(f.typing && f.open);
+        assert_eq!(f.query, "abc", "nothing replaced or cleared");
+        // The next key goes after the text instead of replacing a selection.
+        f.key(BarKey::Text("d".into()), std::time::Instant::now());
+        assert_eq!(f.query, "abcd");
+    }
+}
 }

@@ -11,6 +11,7 @@ pub mod fx_detect;
 pub mod fx_profile;
 pub mod fx_store;
 pub mod posix_words;
+pub mod ffm;
 pub mod mouse;
 pub mod scrollbar;
 pub mod cursor_look;
