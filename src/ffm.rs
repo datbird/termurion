@@ -78,10 +78,22 @@ impl Memory {
         self.seen.push((pane, view));
     }
 
+    /// Drops what is kept for the pane.
+    pub fn forget(&mut self, pane: PaneId) {
+        self.seen.retain(|(p, _)| *p != pane);
+    }
+
     /// The pane's last focus; the terminal when nothing is kept.
     pub fn recall(&self, pane: PaneId) -> View {
         self.seen.iter().find(|(p, _)| *p == pane).map_or(View::Terminal, |e| e.1)
     }
+}
+
+/// What to focus when entering a pane for its last focus: what has the keyboard in it now (a
+/// find bar keeps it when the pane was left by a click or the keyboard), else what the pointer
+/// remembers from leaving it (a composer lets go when its pane loses focus).
+pub fn last_focus(live: View, remembered: View) -> View {
+    if live == View::Terminal || live == View::Nothing { remembered } else { live }
 }
 
 /// What focus follows mouse remembers between moves.
@@ -144,6 +156,25 @@ mod tests {
             m.remember(p, View::Find);
         }
         assert!(m.seen.len() <= REMEMBERED);
+    }
+
+    #[test]
+    fn a_pane_left_by_click_with_its_find_bar_focused_gets_it_back() {
+        let m = Memory::default();
+        // Left by a click: the pointer remembers nothing, but the find bar still types.
+        assert_eq!(last_focus(View::Find, m.recall(2)), View::Find);
+        // A composer let go when focus moved: the pointer's memory brings it back.
+        let mut m = Memory::default();
+        m.remember(2, View::Composer);
+        assert_eq!(last_focus(View::Terminal, m.recall(2)), View::Composer);
+        // A stale entry never beats what the pane has now, and a forgotten one is the terminal.
+        assert_eq!(last_focus(View::Find, m.recall(2)), View::Find);
+        m.forget(2);
+        assert_eq!(last_focus(View::Terminal, m.recall(2)), View::Terminal);
+        // The app asks the pane first.
+        let ui = include_str!("app/mouse_ui.rs");
+        let go = &ui[ui.find("fn ffm_go").unwrap()..];
+        assert!(go[..go.find("fn ffm_sheet_ended").unwrap()].contains("crate::ffm::last_focus(self.ffm_current_view(id)"));
     }
 
     #[test]

@@ -160,11 +160,19 @@ impl App {
         let focused = self.focused_id();
         if let Some(left) = focused.filter(|f| *f != id) {
             let was = self.ffm_current_view(left);
-            self.ffm.memory.remember(left, was);
+            if was == View::Terminal {
+                self.ffm.memory.forget(left);
+            } else {
+                self.ffm.memory.remember(left, was);
+            }
         }
         let view = match t.view {
             View::Nothing if focused == Some(id) => return,
-            View::Nothing => self.ffm.memory.recall(id),
+            View::Nothing => {
+                let view = crate::ffm::last_focus(self.ffm_current_view(id), self.ffm.memory.recall(id));
+                self.ffm.memory.forget(id);
+                view
+            }
             v => v,
         };
         if focused != Some(id) {
@@ -691,13 +699,13 @@ impl App {
     }
 }
 
-/// The pointer's screen point as floats.
 /// The find field takes the keyboard back where it was: the query stays as typed and the caret
 /// stays at its end, nothing is selected (iTerm2 restores the field editor's selection).
 fn find_takes_keys(f: &mut super::find_ui::FindState) {
     f.typing = true;
 }
 
+/// The pointer's screen point as floats.
 fn pointer_screen() -> Option<(f64, f64)> {
     tab_drag_ui::cursor_screen().map(|(x, y)| (x as f64, y as f64))
 }
@@ -1213,8 +1221,9 @@ mod tests {
         assert!(body(UI, "ffm_enter").contains("self.ffm_entered = false"), "one decision per entry");
     }
 
-    /// Focus follows mouse leaves fields alone (iTerm2 3.7): the overlay list says which field
-    /// is under the pointer, and only entering a pane or, with subviews on, a field moves focus.
+    /// Property: the pointer resting on or crossing a field or overlay never moves focus by
+    /// itself. Only the pure decider says when a pane or, with subviews on, a field is entered
+    /// (iTerm2 3.7), and the pointer events read the overlay rectangles the draw recorded.
     #[test]
     fn hovering_an_overlay_never_moves_focus() {
         let b = body(UI, "ffm_pane_focus");
@@ -1319,8 +1328,8 @@ mod tests {
         const NAV: &str = include_str!("pane_nav_ui.rs");
         let press = body(MOD, "mouse_press");
         assert!(press.matches("self.focus_stamped(id)").count() >= 2, "click and FocusOnly");
-        assert!(body(UI, "ffm_pane_focus").contains("self.focus_stamped(id)"));
-        for b in [press, body(UI, "ffm_pane_focus")] {
+        assert!(body(UI, "ffm_go").contains("self.focus_stamped(id)"), "focus follows mouse moves focus in ffm_go");
+        for b in [press, body(UI, "ffm_pane_focus"), body(UI, "ffm_go")] {
             assert!(!b.contains("focus_quietly") && !b.contains("pane_locked"));
         }
         let stamped = body(NAV, "focus_stamped");
