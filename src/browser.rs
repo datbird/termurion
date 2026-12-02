@@ -218,6 +218,27 @@ pub fn arrangement_url(url: &str) -> Option<String> {
 
 /// The toolbar's height in points (an `NSStackView` at its fitting height in iTerm2; Decision).
 pub const TOOLBAR_H: f32 = 32.0;
+/// A browser session's page zoom in percent, from the profile it follows now (iTerm2 67396d14f): its
+/// "Browser Zoom" when that is a positive number, else 100. A profile that is gone (deleted while a
+/// session still names it) reads the defaults, as `Profile::default()` does, and never crashes
+/// (iTerm2 cf5ac4e6e).
+pub fn profile_zoom(profile: Option<&crate::profile::Profile>) -> f64 {
+    let zoom = profile.map_or_else(|| crate::profile::Profile::default().int("Browser Zoom"), |p| p.int("Browser Zoom"));
+    if zoom > 0 { zoom as f64 } else { 100.0 }
+}
+
+/// Whether the profile a browser session follows records Instant Replay; a profile that is gone reads
+/// the default (iTerm2 67396d14f, cf5ac4e6e).
+pub fn profile_replay(profile: Option<&crate::profile::Profile>) -> bool {
+    profile.map_or_else(|| crate::profile::Profile::default().bool("Instant Replay"), |p| p.bool("Instant Replay"))
+}
+
+/// The height of a pane's toolbar strip in pixels: only a browser pane has one, and none while the
+/// person (or a script) has hidden it, which leaves the room to the page (iTerm2 3fdf2ae81).
+pub fn toolbar_strip(browser: bool, hidden: bool, scale: f32) -> Option<f32> {
+    (browser && !hidden).then_some(TOOLBAR_H * scale)
+}
+
 /// How long a press on Back or Forward must last to list its history (`BT:520-560`).
 pub const LONG_PRESS: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -1763,6 +1784,95 @@ mod tests {
         for c in [crate::jobtitle::PWD, crate::jobtitle::TTY, crate::jobtitle::USER, crate::jobtitle::HOST, crate::jobtitle::COMMAND_LINE, crate::jobtitle::SIZE] {
             assert!(component_hidden(c, true, 0));
         }
+
+    /// A browser session is never AI-titled, so its Title menu never offers the AI-generated name
+    /// (unless a stale selection has it, which stays so it can be turned off); a terminal profile does.
+    #[test]
+    fn the_ai_name_title_is_hidden_for_browser_profiles() {
+        use crate::jobtitle::AI;
+        assert!(component_hidden(AI, true, SESSION_NAME), "hidden for a browser profile");
+        assert!(!component_hidden(AI, true, AI | SESSION_NAME), "a stale selection stays so it can be turned off");
+        assert!(!component_hidden(AI, false, SESSION_NAME), "a terminal profile keeps it");
+        assert!(!component_hidden(SESSION_NAME, true, 0), "the name itself is never hidden");
+        // The Title popup asks the one filter for every item it would draw.
+        let ui = include_str!("settings_title.rs");
+        assert!(ui.contains("crate::browser::component_hidden(tag, browser, components)"));
+    }
+
+    /// iTerm2 67396d14f and cf5ac4e6e: a browser session reads its zoom and Instant Replay from the
+    /// profile it follows NOW, so a switch to another profile (Use Selected Profile, Change Profile) or an
+    /// edit takes effect, and a profile that was deleted meanwhile reads the defaults instead of failing.
+    #[test]
+    fn a_browser_session_follows_its_profile_after_a_switch() {
+        use crate::profile::Profile;
+        use toml::Value;
+        let mut zoomed = Profile::default();
+        zoomed.set("Browser Zoom", Value::Integer(150));
+        zoomed.set("Instant Replay", Value::Boolean(true));
+        let plain = Profile::default();
+        assert_eq!((profile_zoom(Some(&zoomed)), profile_replay(Some(&zoomed))), (150.0, true));
+        assert_eq!((profile_zoom(Some(&plain)), profile_replay(Some(&plain))), (100.0, false), "the switch back");
+        // The profile is gone: the defaults, not a panic.
+        assert_eq!((profile_zoom(None), profile_replay(None)), (100.0, false));
+        // A zoom that is no number of percent is the default.
+        let mut odd = Profile::default();
+        odd.set("Browser Zoom", Value::Integer(-5));
+        assert_eq!(profile_zoom(Some(&odd)), 100.0);
+        odd.set("Browser Zoom", Value::Integer(0));
+        assert_eq!(profile_zoom(Some(&odd)), 100.0);
+        // The wiring: every profile change reaches the follow, and the readers ask the pane's profile
+        // now rather than one fixed when the pane was made.
+        let strip = |src: &'static str| src.split("#[cfg(test)]").next().unwrap();
+        let refresh = include_str!("app/mod.rs");
+        let refresh = &refresh[refresh.find("    fn refresh_panes(&mut self) {").unwrap()..];
+        assert!(refresh[..refresh.find("\n    }\n").unwrap()].contains("self.browser_follow_profiles();"));
+        let session = include_str!("app/session_ui.rs");
+        let remarry = &session[session.find("pub(super) fn remarry").unwrap()..];
+        assert!(remarry[..remarry.find("\n    }\n").unwrap()].contains("self.refresh_panes();"), "a switch refreshes every pane");
+        let follow = strip(include_str!("app/browser_app.rs"));
+        let follow = &follow[follow.find("pub(super) fn browser_follow_profiles").unwrap()..];
+        let follow = &follow[..follow.find("\n    }\n").unwrap()];
+        assert!(follow.contains("browser::profile_zoom(self.profile_of(pane))") && follow.contains("v.set_zoom(zoom / 100.0)"));
+        assert!(follow.contains("let panes: Vec<PaneId> = self.browser_views.keys().copied().collect();"), "browser panes only, once per change");
+        for (name, src) in [("web_replay_app", include_str!("app/web_replay_app.rs")), ("browser_pages_app", include_str!("app/browser_pages_app.rs"))] {
+            assert!(strip(src).contains("crate::browser::profile_replay("), "{name}");
+            assert!(!strip(src).contains("is_some_and(|prof| prof.bool(\"Instant Replay\"))"), "{name} still fails a profile that is gone");
+        }
+        assert!(include_str!("app/browser_triggers_app.rs").contains("self.profile_of(pane).and_then(|p| p.get(\"Triggers\"))"), "triggers come from the pane's current profile");
+        assert!(include_str!("app/mod.rs").contains("self.browser_triggers_refresh();"), "and are resent after a profile change");
+    }
+
+    /// Web > Show Toolbar: only a browser pane has a strip, and hiding it hands the room to the page.
+    #[test]
+    fn show_toolbar_toggles_and_is_not_saved() {
+        assert_eq!(toolbar_strip(true, false, 2.0), Some(TOOLBAR_H * 2.0));
+        assert_eq!(toolbar_strip(true, true, 2.0), None, "hidden: the page fills the pane");
+        assert_eq!(toolbar_strip(false, false, 2.0), None, "a terminal never has one");
+        // Menu item: Web > Show Toolbar, after a separator, a check item.
+        let at = |p: &[&str]| crate::menus::items().iter().position(|i| i.path == p).unwrap_or_else(|| panic!("{p:?}"));
+        let show = at(&["Web", "Show Toolbar"]);
+        let item = &crate::menus::items()[show];
+        assert_eq!(item.selector, "browserToggleToolbar:");
+        assert!(crate::menus::items()[show - 1].separator && crate::menus::items()[show - 1].path == ["Web"], "after a separator, as in iTerm2");
+        assert!(crate::menus::items()[at(&["Web"])].submenu);
+        assert!(crate::menus::items()[at(&["Session"])..at(&["Web"])].iter().all(|i| i.path[0] == "Session"), "the Web menu follows Session (MainMenuMangler)");
+        assert!(include_str!("app/seltools_ui.rs").contains("\"browserToggleToolbar:\", \"toggleSelectionRespectsSoftBoundaries:\""), "a check item");
+        assert!(include_str!("app/menu.rs").contains("\"browserToggleToolbar:\" => self.browser_toggle_toolbar()"));
+        // Runtime only (3fdf2ae81): nothing a session saves, restores or copies mentions it.
+        for (name, src) in [("arrangement", include_str!("arrangement.rs")), ("browser_restore", include_str!("browser_restore.rs")), ("profile", include_str!("profile.rs")), ("session_profile", include_str!("session_profile.rs")), ("browser", include_str!("browser.rs").split("#[cfg(test)]").next().unwrap())] {
+            assert!(!src.contains("toolbar_hidden") && !src.contains("Toolbar Hidden"), "{name} would save the hidden toolbar");
+        }
+        // The state lives in the pane's bar, which no save reads, and the layout reads it for every browser pane.
+        let app = include_str!("app/browser_app.rs");
+        let bar = &app[app.find("pub(super) struct BarState").unwrap()..];
+        assert!(bar[..bar.find("\n}\n").unwrap()].contains("pub(super) toolbar_hidden: bool"));
+        assert!(include_str!("app/pane_title_ui.rs").contains("toolbar_strip(is_browser, is_browser && self.browser_toolbar_hidden(id), scale)"), "a terminal pane never looks the flag up");
+        // Hiding gives the keyboard to the page, and Open Location (the address focus) shows it again.
+        let hide = &app[app.find("pub(super) fn browser_set_toolbar_hidden").unwrap()..];
+        assert!(hide[..hide.find("\n    }\n").unwrap()].contains("self.blur_url_bar(pane, true)"));
+        let focus = &app[app.find("pub(super) fn focus_url_bar").unwrap()..];
+        assert!(focus[..focus.find("\n    }\n").unwrap()].contains("self.browser_set_toolbar_hidden(pane, false)"));
+    }
         // A page's title is another party's text.
         assert_eq!(shown_title("a\u{202e}b\u{7}c"), "abc");
         assert_eq!(shown_title(&"x".repeat(1000)).chars().count(), 201);

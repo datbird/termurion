@@ -308,23 +308,6 @@ pub fn shown_url(url: &str) -> String {
     out
 }
 
-/// `s` inside a single-quoted JavaScript string in a `<script>` element: backslash, quotes, `<`,
-/// `>`, `&`, `{`, line and control characters escaped as `\uXXXX`.
-fn js_single_quoted(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '\\' | '\'' | '"' | '<' | '>' | '&' | '{' | '}' | '`' | '\u{2028}' | '\u{2029}') || c.is_control() {
-            let mut buf = [0u16; 2];
-            for unit in c.encode_utf16(&mut buf) {
-                out.push_str(&format!("\\u{unit:04x}"));
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
 /// Whether the retry button may take the person to `url`: a scheme Termurion loads itself.
 fn retry_target(url: &str) -> bool {
     url.len() <= RETRY_URL_MAX && matches!(crate::webhost::scheme_of(url).as_str(), "http" | "https" | "file" | "iterm2-ssh")
@@ -336,15 +319,20 @@ fn retry_target(url: &str) -> bool {
 /// text, Termurion's text)
 pub const ERROR_PATCHES: [(&str, &str, &str); 4] = [
     ("SCRIPT", "    <script>\n        function retryLoad() {", "    <script nonce=\"{{NONCE}}\">\n        function retryLoad() {"),
-    ("BUTTON", "<button class=\"button retry-button\" onclick=\"retryLoad()\">", "<button class=\"button retry-button\" id=\"termurion-retry\">"),
-    ("LISTENER", "        // Add keyboard support\n", "        document.getElementById('termurion-retry').addEventListener('click', function(event) {\n            if (event.isTrusted) { retryLoad(); }\n        });\n\n        // Add keyboard support\n"),
+    ("BUTTON", " onclick=\"retryLoad()\">{{TRY_AGAIN}}</button>", ">{{TRY_AGAIN}}</button>"),
+    ("LISTENER", "        // Add keyboard support\n", "        document.getElementById('retry-button').addEventListener('click', function(event) {\n            if (event.isTrusted) { retryLoad(); }\n        });\n\n        // Add keyboard support\n"),
     ("KEYS", "if (event.key === 'Enter' || event.key === ' ') {", "if (event.isTrusted && (event.key === 'Enter' || event.key === ' ')) {"),
 ];
 
-/// The template filled (`EH:73-87`). The title and message are Termurion's text; the URL is escaped
-/// for its HTML slot and for its script slot, `{` is escaped in both so no `{{` of a URL can be
-/// read as a slot, and the nonce is left as `{{NONCE}}` for `with_nonce`. An empty string when a
-/// patch missed (no page is served).
+/// The button and the footer say what iTerm2's say (`EH:62-70`).
+pub const TRY_AGAIN: &str = "Try Again";
+pub const DETAILS: &str = "Check your internet connection and try reloading the page.";
+
+/// The template filled (`EH:73-87`). Every text is escaped for HTML (`{` too, because the nonce is
+/// filled in a second step, `with_nonce`): the title, the message (whose parts are escaped as they
+/// are made), the URL shown and the URL in the retry button's `data-original-url` attribute, which the
+/// script reads through `dataset` so the URL is never part of any JavaScript. The nonce is left as
+/// `{{NONCE}}`. An empty string when a patch missed (no page is served).
 fn error_html(title: &str, message: &str, url: Option<&str>) -> String {
     let template = match crate::view_source::apply_patches(crate::browser_js::resource("error-page.html").unwrap_or_default(), &ERROR_PATCHES) {
         Ok(t) => t,
@@ -355,8 +343,8 @@ fn error_html(title: &str, message: &str, url: Option<&str>) -> String {
     };
     let url = url.filter(|u| !u.is_empty());
     let shown = url.map(|u| format!("<div class=\"error-url\">{}</div>", escape_slot(&shown_url(u)))).unwrap_or_default();
-    let original = url.filter(|u| retry_target(u)).map(js_single_quoted).unwrap_or_default();
-    page(&template, &[("TITLE", title), ("MESSAGE", message), ("URL_DISPLAY", &shown), ("ORIGINAL_URL", &original)])
+    let original = url.filter(|u| retry_target(u)).map(escape_slot).unwrap_or_default();
+    page(&template, &[("TITLE", &escape_slot(title)), ("MESSAGE", message), ("URL_DISPLAY", &shown), ("ORIGINAL_URL", &original), ("TRY_AGAIN", &escape_slot(TRY_AGAIN)), ("DETAILS", &escape_slot(DETAILS))])
 }
 
 /// The page for a failure and the URL that failed (`EH:73-87`); a cancelled load has no page, so
@@ -1867,19 +1855,19 @@ mod error_tests {
         assert_eq!(error_texts(Failure::Cancelled), None);
 
         let page = error_page(Failure::HostNotFound, Some("https://a.b/"));
-        assert!(page.contains("<div class=\"error-url\">https://a.b/</div>") && page.contains("const originalURL = 'https://a.b/';"));
+        assert!(page.contains("<div class=\"error-url\">https://a.b/</div>") && page.contains("data-original-url=\"https://a.b/\""));
         assert!(!error_page(Failure::HostNotFound, None).contains("error-url\">"));
         assert!(default_error_page().contains("<title>Page Unavailable</title>"));
         // A hostile URL cannot leave its slots.
         let bad = "https://a/'</script><img src=x onerror=alert(1)>{{NONCE}}\u{2028}\\";
         let page = error_page(Failure::HostNotFound, Some(bad));
         assert!(!page.contains("</script><img") && !page.contains("<img src=x") && !page.contains("onerror=alert(1)>"));
-        assert!(page.contains("const originalURL = 'https://a/\\u0027\\u003c/script\\u003e"), "{page}");
+        assert!(page.contains("data-original-url=\"https://a/&#39;&lt;/script&gt;&lt;img src=x onerror=alert(1)&gt;&#123;&#123;NONCE}}\u{2028}\\\""), "{page}");
         assert_eq!(page.matches("{{NONCE}}").count(), 1, "only the script's own nonce slot is left");
         assert_eq!(page.matches("<script").count(), 1);
         // Glyphs are not applied to a substituted value (review I9).
         let page = error_page(Failure::HostNotFound, Some("https://a/\u{1F512}"));
-        assert!(page.contains("const originalURL = 'https://a/\u{1F512}';") && !page.contains("originalURL = 'https://a/<span"));
+        assert!(page.contains("data-original-url=\"https://a/\u{1F512}\"") && !page.contains("data-original-url=\"https://a/<span"));
         let d = described_error_page("Invalid file path: C:\\x", Some("file:///C:/x"));
         assert!(d.contains("<title>Page Can\u{2019}t Be Loaded</title>"));
         assert!(d.contains("<strong>An error occurred while loading this page. Invalid file path: C:\\x</strong><br/><br/>Invalid file path: C:\\x"));
@@ -1936,10 +1924,41 @@ mod error_tests {
         }
         let html = with_nonce(&error_page(Failure::TimedOut, Some("https://a.b/")), "n0nce");
         assert!(html.contains("<script nonce=\"n0nce\">") && !html.contains("onclick") && html.matches("<script").count() == 1);
-        assert!(html.contains("event.isTrusted") && html.contains("window.location.href = originalURL"), "Try Again is a plain navigation: the one verdict judges it");
+        assert!(html.contains("event.isTrusted") && html.contains("window.location.href = originalURL") && html.contains("dataset.originalUrl"), "Try Again is a plain navigation: the one verdict judges it");
         assert!(!html.contains("{{"), "every slot filled");
         let headers = response_headers("n0nce");
         assert!(headers.iter().any(|(k, v)| k == "Content-Security-Policy" && v.contains("frame-ancestors 'none'") && v.contains("script-src 'nonce-n0nce'")));
+    }
+
+    /// iTerm2 908e98a3b: the failed URL, the title and every other text are escaped for HTML. The URL
+    /// reaches the page as text and as an attribute the script reads through `dataset`; it is never
+    /// part of JavaScript, so a quote or markup in it shows as itself.
+    #[test]
+    fn the_error_page_escapes_the_url() {
+        let url = "https://h.invalid/\"><script>alert(1)</script>";
+        let page = error_page(Failure::HostNotFound, Some(url));
+        let escaped = "https://h.invalid/&quot;&gt;&lt;script&gt;alert(1)&lt;/script&gt;";
+        assert!(page.contains(&format!("<div class=\"error-url\">{escaped}</div>")), "shown as text");
+        assert!(page.contains(&format!("data-original-url=\"{escaped}\"")), "kept in an escaped attribute");
+        assert_eq!(page.matches("<script").count(), 1, "only the template's script");
+        assert_eq!(page.matches("</script>").count(), 1);
+        let script = &page[page.find("<script").unwrap()..page.find("</script>").unwrap()];
+        assert!(!script.contains("h.invalid") && !script.contains("alert"), "the URL is never in the script: {script}");
+        // The single-quote form of the old hole: a quote that ended a JavaScript string.
+        let page = error_page(Failure::HostNotFound, Some("http://host.invalid/');alert(1);//"));
+        assert!(page.contains("data-original-url=\"http://host.invalid/&#39;);alert(1);//\""));
+        assert!(!page.contains("');alert(1)"));
+        // A description (it can hold a path a person typed) and a title are text too.
+        let page = described_error_page("<img src=x onerror=alert(1)> \"q\" 'r'", Some("https://a/"));
+        assert!(!page.contains("<img") && page.contains("&lt;img src=x onerror=alert(1)&gt; &quot;q&quot; &#39;r&#39;"), "{page}");
+        // The button and the footer say what iTerm2's say.
+        let page = error_page(Failure::TimedOut, Some("https://a/"));
+        assert!(page.contains(">Try Again</button>") && page.contains("Check your internet connection and try reloading the page."));
+        // Every text slot is escaped where it is made: none is passed raw but the message's own markup.
+        let src = include_str!("browser_pages.rs");
+        let body = &src[src.find("fn error_html(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        assert!(body.contains("(\"TITLE\", &escape_slot(title))") && body.contains("map(escape_slot)") && !body.contains("js_single_quoted"));
     }
 
     #[test]
@@ -1953,9 +1972,9 @@ mod error_tests {
         assert_eq!(shown_url("https://a\u{202E}b/"), "https://ab/", "hidden characters go");
         // Too long to retry: no target, never a cut URL.
         let page = error_page(Failure::TimedOut, Some(&format!("https://a/{}", "p".repeat(RETRY_URL_MAX))));
-        assert!(page.contains("const originalURL = '';"));
+        assert!(page.contains("data-original-url=\"\""));
         let page = error_page(Failure::TimedOut, Some("javascript:alert(1)"));
-        assert!(page.contains("const originalURL = '';"), "only a scheme Termurion loads is retried");
+        assert!(page.contains("data-original-url=\"\""), "only a scheme Termurion loads is retried");
     }
 }
 

@@ -218,6 +218,13 @@ fn app_hiding_reason(selector: &str) -> Option<&'static str> {
     }
 }
 
+/// Why the browser's menu items cannot work here ("Browser is not available on <OS> yet"), or None
+/// where there is a browser engine.
+pub fn browser_refusal() -> Option<&'static str> {
+    static WHY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    WHY.get_or_init(|| crate::platform::browser::available().err().map(|u| u.to_string())).as_deref()
+}
+
 pub fn status(item: &Item) -> Status {
     // A partial note wins over DONE: the command runs, and the note says how it differs.
     if let Some((_, note)) = PARTIAL.iter().find(|(entry, _)| names(entry, item)) {
@@ -229,6 +236,13 @@ pub fn status(item: &Item) -> Status {
     // Wayland lets a program neither read nor set its window's place.
     if item.selector == "toggleLocationLocked:" {
         return match crate::lock_location::refusal(crate::platform::window_place::session()) {
+            Some(why) => Status::NotApplicable(why),
+            None => Status::Done,
+        };
+    }
+    // The embedded browser is WebView2: elsewhere its menu says so, with the one text every missing piece uses.
+    if item.selector == "browserToggleToolbar:" {
+        return match browser_refusal() {
             Some(why) => Status::NotApplicable(why),
             None => Status::Done,
         };
@@ -506,6 +520,24 @@ mod tests {
         }
         let tmux: Vec<&str> = items().iter().filter(|i| i.path.len() == 3 && i.path[..2] == ["Shell", "tmux"]).map(|i| i.label()).collect();
         assert_eq!(&tmux[tmux.len() - 2..], ["New psmux Session", "New tmux Session in WSL"]);
+    }
+
+    /// Web > Show Toolbar needs the embedded browser: where there is none (Linux, macOS) the item
+    /// says "Browser is not available on <OS> yet" and does nothing; on Windows it works.
+    #[test]
+    fn show_toolbar_reports_no_browser() {
+        let item = items().iter().find(|i| i.selector == "browserToggleToolbar:").expect("Web > Show Toolbar is in the menu");
+        assert_eq!(item.id(), "Web > Show Toolbar");
+        assert_eq!(item.chord(), None, "iTerm2 gives it no key");
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(status(item), Status::Done);
+            assert_eq!(browser_refusal(), None);
+        } else {
+            let why = format!("Browser is not available on {} yet", crate::platform::OS_NAME);
+            assert_eq!(browser_refusal(), Some(why.as_str()));
+            assert!(matches!(status(item), Status::NotApplicable(w) if w == why), "{:?}", status(item));
+            assert!(status(item).unavailable(), "the item is disabled");
+        }
     }
 
     #[test]

@@ -280,7 +280,9 @@ impl App {
         let c = chrome(rect, self.title_height(), self.tab_shows_titles(tab), bar, self.scale());
         let scale = self.scale();
         let toolbar = self.workgroup_toolbar_member(id).then_some(crate::workgroup_toolbar::TOOLBAR_H * scale);
-        let browser = self.is_browser_pane(id).then_some(crate::browser::TOOLBAR_H * scale);
+        // A hidden toolbar (Web > Show Toolbar) leaves its strip to the page.
+        let is_browser = self.is_browser_pane(id);
+        let browser = crate::browser::toolbar_strip(is_browser, is_browser && self.browser_toolbar_hidden(id), scale);
         take_strips(c, toolbar, browser)
     }
 }

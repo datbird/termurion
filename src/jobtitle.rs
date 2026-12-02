@@ -19,8 +19,8 @@ pub const TEMPORARY_NAME: u32 = 1 << 11;
 pub const AI: u32 = 1 << 12;
 
 /// The components that mean nothing to a browser session (`BST:44-66`): it has no job, tty, host,
-/// user, working directory, command line or terminal size.
-pub const BROWSER_HIDDEN: u32 = JOB | PWD | TTY | USER | HOST | COMMAND_LINE | SIZE;
+/// user, working directory, command line or terminal size, and it is never AI-titled (iTerm2 225c6e2d7).
+pub const BROWSER_HIDDEN: u32 = JOB | PWD | TTY | USER | HOST | COMMAND_LINE | SIZE | AI;
 
 /// Separates the title's parts (iTerm2 uses an em dash; Termurion's text uses none).
 const SEP: &str = " - ";

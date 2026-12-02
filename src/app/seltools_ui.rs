@@ -12,7 +12,7 @@ use crate::seltools::{self, End};
 
 /// Menu items with a check mark that milestone 4c adds, by selector.
 pub(super) const CHECKED: &[&str] =
-    &["toggleLocationLocked:", "toggleSelectionRespectsSoftBoundaries:", "toggleCopyMode:", "toggleShowTimestamps:", "toggleCursorGuide:", "showHideNotes:", "editSessionNote:", "toggleBufferInput:", "toggleEnableTriggersInInteractiveApps:", "toggleNotifyOnStatusChange:", "togglePinHotkeyWindow:", "disableBroadcasting:", "enableSendInputToAllTabs:", "enableSendInputToAllPanes:", "toggleUseBackgroundPatternIndicator:", "toggleBroadcastSource:", "toggleTmuxPausePane:", "toggleAutoCommandHistory:", "toggleShowClippings:", "toggleShowInlineChat:", "toggleToolbeltVisibility:", "toggleAutoComposer:", "toggleFullScreenTabBar:", "toggleUseTransparency:", "toggleDisableTransparencyForActiveWindow:", "toggleLockSplitPaneWidth:", "debugLogging:"];
+    &["toggleLocationLocked:", "browserToggleToolbar:", "toggleSelectionRespectsSoftBoundaries:", "toggleCopyMode:", "toggleShowTimestamps:", "toggleCursorGuide:", "showHideNotes:", "editSessionNote:", "toggleBufferInput:", "toggleEnableTriggersInInteractiveApps:", "toggleNotifyOnStatusChange:", "togglePinHotkeyWindow:", "disableBroadcasting:", "enableSendInputToAllTabs:", "enableSendInputToAllPanes:", "toggleUseBackgroundPatternIndicator:", "toggleBroadcastSource:", "toggleTmuxPausePane:", "toggleAutoCommandHistory:", "toggleShowClippings:", "toggleShowInlineChat:", "toggleToolbeltVisibility:", "toggleAutoComposer:", "toggleFullScreenTabBar:", "toggleUseTransparency:", "toggleDisableTransparencyForActiveWindow:", "toggleLockSplitPaneWidth:", "debugLogging:"];
 
 impl App {
     /// Edit > Copy with Styles: plain text, HTML, and RTF in the profile's font and colors.
@@ -99,6 +99,8 @@ impl App {
             "toggleBufferInput:" => self.focused_id().and_then(|id| self.panes.get(&id)).is_some_and(|p| p.buffer.on),
             "toggleNotifyOnStatusChange:" => self.status_armed,
             "toggleLocationLocked:" => self.loc_lock.is_some(),
+            // Checked while the focused browser pane shows its toolbar (iTerm2 3fdf2ae81).
+            "browserToggleToolbar:" => self.focused_id().is_some_and(|id| self.is_browser_pane(id) && !self.browser_toolbar_hidden(id)),
             "toggleEnableTriggersInInteractiveApps:" => self.focused_id().and_then(|id| self.panes.get(&id)).is_some_and(|p| p.own().triggers.prefs.interactive),
             _ => false,
         }

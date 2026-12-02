@@ -678,6 +678,18 @@ impl App {
                 HostOutcome::Started(token)
             }
             "browser_eval_js" => self.builtin_eval_js(pane, args),
+            // Hides or shows the toolbar of a browser session (iTerm2 3fdf2ae81): runtime only.
+            "browser_set_toolbar_hidden" => {
+                if let Some(why) = bf::browser_unavailable() {
+                    return failed(&why);
+                }
+                if !self.is_browser_pane(pane) {
+                    return failed(bf::TOOLBAR_NOT_BROWSER);
+                }
+                let hidden = args.get("hidden").is_some_and(|h| h.as_bool().unwrap_or_else(|| h.as_f64().is_some_and(|n| n != 0.0)));
+                self.browser_set_toolbar_hidden(pane, hidden);
+                HostOutcome::Done(Value::Bool(true))
+            }
             "stop_coprocess" => {
                 let running = self.panes.get(&pane).is_some_and(|p| p.coprocess_command().is_some());
                 if running {

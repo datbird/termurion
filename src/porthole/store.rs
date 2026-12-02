@@ -182,6 +182,14 @@ impl Screen {
         Some((first, last))
     }
 
+    /// The row a porthole starts on, counted from the oldest line of scrollback (the numbering Find's
+    /// rows use); None when its rows are gone (a hidden porthole has no line).
+    pub fn porthole_buffer_row(&self, id: u32) -> Option<usize> {
+        let (first, _) = self.porthole_rows(id)?;
+        let history = self.term.primary_grid().history_size() as i32;
+        usize::try_from(first + history).ok()
+    }
+
     /// Close: the saved rows come back (at the current width) in the porthole's place.
     pub fn close_porthole(&mut self, id: u32) -> bool {
         if self.term.mode().contains(TermMode::ALT_SCREEN) {

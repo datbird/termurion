@@ -667,9 +667,34 @@ pub fn page_call_script(body: &str, args: &Value) -> Result<String, String> {
 }
 
 /// `makeSafe` (`BWV:151-160`): an `undefined` result is null (a crash on some macOS versions; here
-/// the JSON answer would be empty).
+/// the JSON answer would be empty). The script's leading comments go first (iTerm2 4d5cac550):
+/// `return // comment` is a bare `return` once the line ends, so a script that began with a comment
+/// never ran.
 pub fn make_safe(script: &str) -> String {
+    let script = strip_leading_comments(script);
     format!("(() => {{\n    let __result__ = (function() {{\n        return {script}\n    }})();\n    return typeof __result__ === 'undefined' ? null : __result__;\n}})()")
+}
+
+/// The script without the white space and the `//` and `/* */` comments before its first token
+/// (`strippingLeadingComments`); an unterminated comment leaves nothing.
+pub fn strip_leading_comments(script: &str) -> &str {
+    let mut rest = script;
+    loop {
+        rest = rest.trim_start();
+        if let Some(line) = rest.strip_prefix("//") {
+            match line.find(['\n', '\r', '\u{b}', '\u{c}', '\u{85}', '\u{2028}', '\u{2029}']) {
+                Some(end) => rest = &line[end..],
+                None => return "",
+            }
+        } else if let Some(block) = rest.strip_prefix("/*") {
+            match block.find("*/") {
+                Some(end) => rest = &block[end + 2..],
+                None => return "",
+            }
+        } else {
+            return rest;
+        }
+    }
 }
 
 /// `iife` (`BWV:1051-1053`).
@@ -1088,6 +1113,52 @@ mod tests {
         assert_eq!(make_safe("1+1"), "(() => {\n    let __result__ = (function() {\n        return 1+1\n    })();\n    return typeof __result__ === 'undefined' ? null : __result__;\n})()");
         assert_eq!(iife("return 2;"), "(function() {return 2;})();");
         assert_eq!(js_string("a\"b\n"), "\"a\\\"b\\n\"");
+    }
+
+    /// iTerm2 cead3c225: `{{KEY}}`s are replaced in one pass over the template, so a value that holds
+    /// another key's name is inserted as it is, whatever order the keys come in. A key with no value
+    /// stays, and the common CSS and includes are read from the template only.
+    #[test]
+    fn placeholders_substitute_in_one_pass() {
+        for subs in [[("A", "{{B}}"), ("B", "x")], [("B", "x"), ("A", "{{B}}")]] {
+            assert_eq!(fill_template("{{A}}|{{B}}|{{C}}", &subs), "{{B}}|x|{{C}}");
+        }
+        assert_eq!(fill_template("{{A}}", &[("A", "{{A}}")]), "{{A}}", "a value that names its own key");
+        assert_eq!(fill_template("{{A}}", &[("A", "{{COMMON_CSS}}{{INCLUDE:error-page.html}}")]), "{{COMMON_CSS}}{{INCLUDE:error-page.html}}", "a value is never read for CSS or includes");
+        assert_eq!(fill_template("{{A}}{{", &[("A", "a}}")]), "a}}{{");
+        assert_eq!(fill_template("x", &[]), "x");
+        // The page loader: the same, after its own CSS step, and with the glyphs left out of values.
+        assert_eq!(crate::browser_pages::page("{{A}}{{B}}", &[("A", "{{B}}{{COMMON_CSS}}"), ("B", "\u{1F512}")]), "{{B}}{{COMMON_CSS}}\u{1F512}");
+        // View Source fills its own template in one pass too.
+        let p = crate::view_source::page("{{URL}}{{NONCE}}", "{{SOURCE}}", "", "N").unwrap();
+        assert!(p.contains("<code class=\"language-html source-code\">{{URL}}{{NONCE}}</code>"), "the source is text");
+        assert!(p.contains("data-url=\"{{SOURCE}}\"") && p.matches("{{NONCE}}").count() == 1, "values stay values");
+    }
+
+    /// iTerm2 4d5cac550: a script that starts with a comment is not turned into a bare `return`.
+    #[test]
+    fn reader_mode_and_remove_distractions_run() {
+        let body = |s: &str| make_safe(s).split("        return ").nth(1).unwrap().split("\n    })();").next().unwrap().to_string();
+        assert_eq!(body("// Explain the script\n(function() { return 42; })();"), "(function() { return 42; })();");
+        assert_eq!(body("/*\n * License\n */\n\n  // More\n(function() { return 'ran'; })();"), "(function() { return 'ran'; })();");
+        assert_eq!(body("1 + 1"), "1 + 1", "no leading comment: unchanged");
+        assert_eq!(body("  \n\t1 + 1"), "1 + 1");
+        assert_eq!(body("// c\n(function() { return '//x' + '/*y*/'; })()"), "(function() { return '//x' + '/*y*/'; })()", "comment markers later are left alone");
+        assert_eq!(body("/a\\/b/.test('a/b')"), "/a\\/b/.test('a/b')", "a regular expression is not a comment");
+        assert_eq!(body("// only a comment"), "", "an undefined result is null");
+        assert_eq!(body("/* never closed"), "");
+        assert!(make_safe("// nothing").contains("return \n    })();"));
+        // Every script Reader Mode and Remove Distractions send, on both ways of running a script, begins
+        // with its first token, never with a comment that the line end would turn into `return;`.
+        for name in ["enter-reader-mode.js", "exit-reader-mode.js", "enter-distraction-removal.js", "exit-distraction-removal.js", "load-reader-mode.js", "load-readability.js", "distraction-removal.js", "reader-mode-with-styles.js", "distraction-removal-helpers.js", "has-selection.js"] {
+            let text = resource(name).unwrap_or_else(|| panic!("{name}"));
+            let first = strip_leading_comments(text);
+            assert!(!first.starts_with("//") && !first.starts_with("/*"), "{name}");
+            let safe = make_safe(text);
+            let after_return = safe.split("        return ").nth(1).unwrap();
+            assert!(!after_return.starts_with("//") && !after_return.starts_with("/*"), "{name} would run as a bare return");
+            assert!(crate::browser_reader::expression_body(text).starts_with("return (\n"), "{name}: the other way keeps its parenthesis");
+        }
     }
 
     #[test]

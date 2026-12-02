@@ -174,6 +174,9 @@ pub(super) struct BarState {
     pub(super) color: crate::browser_restore::ColorLimit,
     /// The favicon decoded: a key for the texture, RGBA and its size.
     favicon: Option<(u64, std::sync::Arc<Vec<u8>>, (u32, u32))>,
+    /// The toolbar is hidden and the page fills the pane (Web > Show Toolbar, `browser_set_toolbar_hidden`).
+    /// Runtime only: it is never written to an arrangement or a profile (iTerm2 3fdf2ae81).
+    pub(super) toolbar_hidden: bool,
 }
 
 /// The id prefixes of the toolbar's menus.
@@ -284,7 +287,7 @@ impl App {
             return false;
         }
         let dev_null = p.bool("Dev Null Mode");
-        let zoom = if p.int("Browser Zoom") > 0 { p.int("Browser Zoom") as f64 } else { 100.0 };
+        let zoom = browser::profile_zoom(Some(p));
         let io = BrowserIo { url: url.clone(), dev_null, zoom, ..Default::default() };
         let cell = self.profile_cell(p);
         let (cols, rows) = self.grid_size_in(rect, cell, self.pane_room_for(id, p));
@@ -1374,8 +1377,60 @@ impl App {
         self.redraw();
     }
 
+    /// After a profile edit or a switch (`refresh_panes`, `remarry`): each browser pane takes the page zoom
+    /// of the profile it follows now, so a session that switched profiles (Use Selected Profile, Change
+    /// Profile) or whose profile was edited or deleted shows that profile's zoom. Triggers and Instant
+    /// Replay are read from the pane's current profile where they are used, so they follow it already
+    /// (iTerm2 67396d14f, cf5ac4e6e). It runs once per change, never per frame.
+    pub(super) fn browser_follow_profiles(&mut self) {
+        let panes: Vec<PaneId> = self.browser_views.keys().copied().collect();
+        for pane in panes {
+            let zoom = browser::profile_zoom(self.profile_of(pane));
+            let Some(io) = self.panes.get_mut(&pane).and_then(|p| p.browser_io_mut()) else { continue };
+            if io.zoom == zoom {
+                continue;
+            }
+            io.zoom = zoom;
+            if let Some(v) = self.browser_views.get(&pane).and_then(|b| b.view.as_ref()) {
+                v.set_zoom(zoom / 100.0);
+            }
+        }
+    }
+
+    /// Whether pane `pane`'s toolbar is hidden.
+    pub(super) fn browser_toolbar_hidden(&self, pane: PaneId) -> bool {
+        self.browser_views.get(&pane).is_some_and(|b| b.bar.toolbar_hidden)
+    }
+
+    /// Hides or shows a browser pane's toolbar (iTerm2 3fdf2ae81). Hiding while the address field has
+    /// the keyboard gives the keyboard to the page, so keys never go to a field nobody can see. The
+    /// page takes the strip's room at the next layout, which costs nothing per frame.
+    pub(super) fn browser_set_toolbar_hidden(&mut self, pane: PaneId, hidden: bool) {
+        let Some(bv) = self.browser_views.get_mut(&pane) else { return };
+        if bv.bar.toolbar_hidden == hidden {
+            return;
+        }
+        bv.bar.toolbar_hidden = hidden;
+        if hidden {
+            bv.bar.press = None;
+            self.blur_url_bar(pane, true);
+        }
+        self.relayout();
+        self.sync_checks();
+        self.redraw();
+    }
+
+    /// Web > Show Toolbar: the focused browser pane's toolbar goes away or comes back.
+    pub(super) fn browser_toggle_toolbar(&mut self) {
+        let Some(pane) = self.focused_id().filter(|p| self.is_browser_pane(*p)) else { return };
+        let hidden = self.browser_toolbar_hidden(pane);
+        self.browser_set_toolbar_hidden(pane, !hidden);
+    }
+
     /// The address field takes the keyboard and selects its whole text (`UH`, "selects all on focus").
+    /// Open Location always works: a hidden toolbar comes back first (iTerm2 3fdf2ae81).
     pub(super) fn focus_url_bar(&mut self, pane: PaneId) {
+        self.browser_set_toolbar_hidden(pane, false);
         let Some(url) = self.panes.get(&pane).and_then(|p| p.browser_io()).map(|io| browser::display_url(&io.url)) else { return };
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.focused = pane;

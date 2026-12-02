@@ -228,6 +228,15 @@ impl App {
         for v in self.porthole_views.values_mut() {
             v.marks.clear();
         }
+        let queries: HashMap<PaneId, regex::Regex> = self
+            .finds
+            .iter()
+            .filter(|(_, f)| f.open && !f.query.is_empty())
+            .filter_map(|(id, f)| regex::Regex::new(&crate::find::pattern(&f.query, mode)).ok().map(|re| (*id, re)))
+            .collect();
+        // With a command selected, Find looks only in its rows, and a porthole outside them is not
+        // searched or marked (iTerm2 3a184589a). Asked once per pane that searches.
+        let regions: HashMap<PaneId, Option<(usize, usize)>> = queries.keys().map(|id| (*id, self.panes.get_mut(id).and_then(|p| p.search_region()))).collect();
         let mut work: Vec<(PaneId, u32, std::ops::Range<usize>)> = Vec::new();
         for &(pane, rect) in panes {
             let cell = self.pane_cell(pane);
@@ -237,12 +246,6 @@ impl App {
                 work.push((pane, pid, v.layout.visible_range(inner.y - content_y, inner.y + inner.h - content_y)));
             }
         }
-        let queries: HashMap<PaneId, regex::Regex> = self
-            .finds
-            .iter()
-            .filter(|(_, f)| f.open && !f.query.is_empty())
-            .filter_map(|(id, f)| regex::Regex::new(&crate::find::pattern(&f.query, mode)).ok().map(|re| (*id, re)))
-            .collect();
         let faces: HashMap<PaneId, u16> = panes.iter().map(|(p, _)| (*p, self.pane_faces.face(*p).unwrap_or(crate::render::DEFAULT_FACE))).collect();
         let Some(gpu) = self.gpu.as_mut() else { return };
         let r = RefCell::new(gpu.win.renderer_mut());
@@ -253,7 +256,7 @@ impl App {
             if range.is_empty() {
                 continue;
             }
-            if let Some(re) = queries.get(&pane) {
+            if let Some(re) = queries.get(&pane).filter(|_| crate::find::row_in_region(p.screen().porthole_buffer_row(pid), regions.get(&pane).copied().flatten())) {
                 for (a, b) in view.layout.find_in(re, range.clone()) {
                     view.marks.extend(span_rects(&view.layout, a, b, &measure).into_iter().map(|m| (m, crate::palette::rgb(255, 255, 0), 0.8)));
                 }

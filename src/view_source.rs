@@ -2,10 +2,11 @@
 //! (`ViewSource/view-source.html`, `SH` = its scheme handler) and the rule for when Termurion serves it.
 //! Pure. The SOURCE is a web page's text and the URL is a web page's URL, so both ride the template
 //! as inert data: the source is HTML-escaped (and so can never open a tag, a script or an attribute
-//! in Termurion's `iterm2-about:` origin), the URL is escaped for the visible line and is a JSON string
-//! (`<`, `>`, `&` as `\u` escapes) in the script, and the template is filled in ONE pass so a value
-//! that holds `{{NONCE}}`, `{{URL}}` or `</script>` is never read as a slot. The response also
-//! carries `browser_pages`' per-load nonce policy; the one script is the copied highlighter.
+//! in Termurion's `iterm2-about:` origin), the URL is escaped for HTML and sits in a `data-url`
+//! attribute the script reads through `dataset` (iTerm2 cead3c225), and the template is filled in
+//! ONE pass so a value that holds `{{NONCE}}`, `{{URL}}` or `</script>` is never read as a slot. The
+//! response also carries `browser_pages`' per-load nonce policy; the one script is iTerm2's own
+//! highlighter, which links only http and https URLs and shows attribute values in their own spans.
 
 use crate::browser_js::resource;
 use serde_json::Value;
@@ -43,11 +44,6 @@ pub fn escape_source(raw: &str) -> String {
 /// The first five of them (`SI:391-399`).
 pub fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;").replace('\'', "&#39;")
-}
-
-/// A JSON string literal that is also safe inside a `<script>` element: no `<`, `>` or `&`.
-fn script_string(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()).replace('<', "\\u003c").replace('>', "\\u003e").replace('&', "\\u0026")
 }
 
 /// One pass over the template: each `{{KEY}}` of `subs` becomes its value, which is never scanned
@@ -102,23 +98,14 @@ fn template() -> Result<String, String> {
 
 fn render(source_html: &str, url: &str, common_css: &str, nonce: &str) -> Option<String> {
     let template = template().inspect_err(|e| crate::rlog!("{}", crate::dlog::name(e))).ok()?;
-    Some(fill(&template, &[("COMMON_CSS", common_css), ("NONCE", nonce), ("URL", &escape_html(url)), ("URL_JSON", &script_string(url)), ("SOURCE", source_html)]))
+    Some(fill(&template, &[("COMMON_CSS", common_css), ("NONCE", nonce), ("URL", &escape_html(url)), ("SOURCE", source_html)]))
 }
 
 /// The load-time patches of the copied template (R13x3-1/-2 pattern): each target must be found
-/// exactly once or no page is served. (name, iTerm2's text, Termurion's text)
-pub const PATCHES: [(&str, &str, &str); 5] = [
-    ("URL_JSON", "            const currentURL = '{{URL}}';\n",
-        "            const currentURL = {{URL_JSON}};\n"),
-    ("RESOLVE", "            function resolveURL(url) {\n                try {\n                    return new URL(url, currentURL).href;\n                } catch (e) {\n                    return url;\n                }\n            }\n",
-        "            function resolveURL(url) {\n                // Termurion: only a parsed http(s) URL is made a link (the parser percent-encodes spaces\n                // and quotes, so no source text can add an attribute to the anchor), never the raw text.\n                try {\n                    const u = new URL(url, currentURL);\n                    return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href : null;\n                } catch (e) {\n                    return null;\n                }\n            }\n"),
-    ("SITE_ESCAPED", "            html = html.replace(/(\\s(?:src|href|action|data|poster|background)=&quot;)([^&\"]+?)(&quot;)/gi, \n                (match, before, url, after) => {\n                    if (!url || url.trim() === '' || url === '#' || url.startsWith('javascript:') || url.startsWith('data:')) {\n                        return match;\n                    }\n                    \n                    const linkURL = url.startsWith('http') ? url : resolveURL(url);\n                    return `${before}<a href=\"${linkURL}\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"source-link\">${url}</a>${after}`;\n",
-        "            html = html.replace(/(\\s(?:src|href|action|data|poster|background)=&quot;)([^&\"]+?)(&quot;)/gi, \n                (match, before, url, after) => {\n                    if (!url || url.trim() === '' || url === '#' || url.startsWith('javascript:') || url.startsWith('data:')) {\n                        return match;\n                    }\n                    \n                    const linkURL = resolveURL(url);\n                    if (!linkURL) return match;\n                    return `${before}<a href=\"${linkURL}\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"source-link\">${url}</a>${after}`;\n"),
-    ("SITE_QUOTED", "            html = html.replace(/(\\s(?:src|href|action|data|poster|background)=\")([^\"]+?)(\")/gi, \n                (match, before, url, after) => {\n                    if (!url || url.trim() === '' || url === '#' || url.startsWith('javascript:') || url.startsWith('data:')) {\n                        return match;\n                    }\n                    \n                    const linkURL = url.startsWith('http') ? url : resolveURL(url);\n                    return `${before}<a href=\"${linkURL}\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"source-link\">${url}</a>${after}`;\n",
-        "            html = html.replace(/(\\s(?:src|href|action|data|poster|background)=\")([^\"]+?)(\")/gi, \n                (match, before, url, after) => {\n                    if (!url || url.trim() === '' || url === '#' || url.startsWith('javascript:') || url.startsWith('data:')) {\n                        return match;\n                    }\n                    \n                    const linkURL = resolveURL(url);\n                    if (!linkURL) return match;\n                    return `${before}<a href=\"${linkURL}\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"source-link\">${url}</a>${after}`;\n"),
-    ("SITE_CSS", "            html = html.replace(/(url\\()(&quot;|&#39;|\")([^&'\"]+?)(\\2)(\\))/gi, \n                (match, before, quote1, url, quote2, after) => {\n                    if (!url || url.trim() === '') {\n                        return match;\n                    }\n                    \n                    const linkURL = url.startsWith('http') ? url : resolveURL(url);\n                    return `${before}${quote1}<a href=\"${linkURL}\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"source-link\">${url}</a>${quote2}${after}`;\n",
-        "            html = html.replace(/(url\\()(&quot;|&#39;|\")([^&'\"]+?)(\\2)(\\))/gi, \n                (match, before, quote1, url, quote2, after) => {\n                    if (!url || url.trim() === '') {\n                        return match;\n                    }\n                    \n                    const linkURL = resolveURL(url);\n                    if (!linkURL) return match;\n                    return `${before}${quote1}<a href=\"${linkURL}\" target=\"_blank\" rel=\"noopener noreferrer\" class=\"source-link\">${url}</a>${quote2}${after}`;\n"),
-];
+/// exactly once or no page is served. None are left: iTerm2's own script now reads the URL from an
+/// escaped attribute and links only http and https URLs (cead3c225, e75f3617e), which is what the
+/// patches used to make it do. (name, iTerm2's text, Termurion's text)
+pub const PATCHES: [(&str, &str, &str); 0] = [];
 
 /// The page for a source and the URL it came from (`SH:15-32`), under this response's nonce.
 pub fn page(raw: &str, url: &str, common_css: &str, nonce: &str) -> Option<String> {
@@ -285,8 +272,8 @@ mod tests {
         assert_eq!(escape_html("a'b\"<"), "a&#39;b&quot;&lt;");
         let p = page("<p>{{URL}}</p>", "https://a/?q='x'", "CSS", "N1").unwrap();
         assert!(p.contains("<title>View Source</title>"));
-        assert!(p.contains("<p class=\"url\">https://a/?q=&#39;x&#39;</p>"));
-        assert!(p.contains("const currentURL = \"https://a/?q='x'\";"), "the script's URL is a JSON string (P12)");
+        assert!(p.contains("<p class=\"url\" id=\"source-url\" data-url=\"https://a/?q=&#39;x&#39;\">https://a/?q=&#39;x&#39;</p>"), "the URL is escaped text and an escaped attribute");
+        assert!(p.contains("const currentURL = document.getElementById('source-url').dataset.url;"), "the script reads it through dataset, never from source text");
         assert!(p.contains("&lt;p&gt;{{URL}}&lt;/p&gt;"), "the literal braces survive");
         assert!(p.contains("CSS") && !p.replace("{{URL}}", "").contains("{{"), "no slot is left, only the source's own braces");
         assert!(p.contains(&format!("{GLYPH_SPAN} Page Source")) && !p.contains('\u{1F4BB}'));
@@ -294,18 +281,41 @@ mod tests {
         assert_eq!(p.matches("<script").count(), 1);
     }
 
+    /// The page's URL is another party's text: it is escaped into the attribute and the visible line and
+    /// is never part of the script, so no URL can end the script, add an attribute or fill a slot.
     #[test]
     fn the_script_url_is_typed_data() {
-        for url in ["https://a/?q=\\", "https://a/?a=1&b=2", "https://a/#\"'", "https://a/#</script><img src=x onerror=alert(1)>"] {
+        for url in ["https://a/?q=\\", "https://a/?a=1&b=2", "https://a/#\"'", "https://a/#</script><img src=x onerror=alert(1)>", "https://a/{{NONCE}}{{SOURCE}}"] {
             let p = page("x", url, "", "N").unwrap();
-            let line = p.lines().find(|l| l.contains("const currentURL = ")).unwrap().trim();
-            let json = line.strip_prefix("const currentURL = ").unwrap().strip_suffix(';').unwrap();
-            let back: String = serde_json::from_str(json).unwrap_or_else(|e| panic!("{url}: {json}: {e}"));
-            assert_eq!(back, url, "the literal decodes to the URL");
-            assert!(!json.contains(['<', '>', '&']), "{json}");
+            let escaped = escape_html(url);
+            assert_eq!(p.matches(&escaped).count(), 2, "{url}: the attribute and the line, escaped");
+            assert!(p.contains(&format!("data-url=\"{escaped}\">{escaped}</p>")), "{url}");
             assert_eq!(p.matches("</script>").count(), 1, "{url}: a URL cannot end the script");
             assert!(!p.contains("<img"), "{url}");
+            assert_eq!(p.matches("nonce=\"").count(), 1, "{url}");
+            assert!(!p.contains("const currentURL = '") && !p.contains(&format!("= {escaped}")), "{url}");
         }
+        // A value that holds a slot's name is inserted as it is and never filled in (one pass).
+        let p = page("x", "https://a/{{NONCE}}", "", "REAL").unwrap();
+        assert!(p.contains("data-url=\"https://a/{{NONCE}}\"") && p.matches("REAL").count() == 1);
+    }
+
+    /// iTerm2 90240d2c6: `innerHTML` leaves quotes in text as they are, so the highlighter must find
+    /// attribute values in plain quotes, and iTerm2 e75f3617e: it links only what it parsed.
+    #[test]
+    fn view_source_shows_the_page_source_with_attribute_values_highlighted() {
+        let t = resource("view-source.html").unwrap();
+        assert!(t.contains(r#"(=)("[^"]*"|'[^']*')/g"#), "values are matched in plain quotes");
+        assert!(!t.contains("(&quot;[^&]*&quot;|&#39;[^&]*&#39;)"), "the old pattern never matched");
+        assert!(t.contains("token attr-value\">$3</span>"), "the value goes in its own span");
+        // Links: swapped for placeholders while the highlighter runs, restored after, http(s) only.
+        assert!(t.contains("function placeholderForLink") && t.contains("const allowedProtocols = ['http:', 'https:'];"));
+        assert!(t.contains("function decodeAttributeValue") && t.contains("new DOMParser()"), "link targets are decoded as an attribute does");
+        assert!(t.contains("class=\"source-link\">${url}</a>") && t.contains("escapeHTML(resolved.href)"), "the target is escaped, the text is the serialized source");
+        // Served: the source is still one escaped text node, so the values the highlighter wraps came from text.
+        let p = page("<div class=\"a b\" title='t' id=x>v</div>", "http://example.invalid/", "", "N").unwrap();
+        assert!(p.contains("&lt;div class=&quot;a b&quot; title=&#39;t&#39; id=x&gt;v&lt;/div&gt;"));
+        assert_eq!(p.matches("<script").count(), 1);
     }
 
     /// Security: hostile source is text. It cannot open a tag, end the script, plant a nonce or fill a slot.
@@ -373,34 +383,16 @@ mod tests {
         assert_eq!(DOM_BODY, "return document.documentElement.outerHTML");
     }
 
-    /// The copied file is iTerm2's but for the nonce on its script tag (the 13x precedent): every
-    /// Termurion change is a load-time patch (B6).
+    /// The copied file is iTerm2's but for the nonce on its script tag (the 13x precedent); no
+    /// Termurion patch is left, so the page served is the file with the glyph and the slots filled.
     #[test]
     fn the_copied_template_is_iterm2s_but_for_the_nonce() {
         let t = resource("view-source.html").unwrap();
         assert_eq!(t.matches("<script nonce=\"{{NONCE}}\">").count(), 1);
-        for (name, raw, typed) in PATCHES.iter() {
-            assert_eq!(t.matches(raw).count(), 1, "{name}: iTerm2's text is in the file exactly once");
-            assert!(!t.contains(typed), "{name}: Termurion's text is not in the file");
-        }
-        assert!(t.contains("const currentURL = '{{URL}}';") && !t.contains("{{URL_JSON}}"));
-    }
-
-    /// One pure test per patch: it applies alone, once, and changes exactly its own text.
-    #[test]
-    fn each_patch_applies_exactly_once() {
-        let t = resource("view-source.html").unwrap().replace(EMOJI, GLYPH_SPAN);
-        assert_eq!(PATCHES.len(), 5);
-        for (i, (name, raw, typed)) in PATCHES.iter().enumerate() {
-            let one = apply_patches(&t, &PATCHES[i..=i]).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(one, t.replacen(raw, typed, 1), "{name}: only its own text changes");
-            assert_eq!(one.matches(typed).count(), 1, "{name}");
-        }
-        let all = template().unwrap();
-        assert!(all.contains("const currentURL = {{URL_JSON}};") && !all.contains("'{{URL}}'"));
-        assert!(all.contains("return (u.protocol === 'http:' || u.protocol === 'https:') ? u.href : null;"));
-        assert_eq!(all.matches("const linkURL = resolveURL(url);\n                    if (!linkURL) return match;").count(), 3, "the three link sites");
-        assert!(!all.contains("url.startsWith('http') ? url"), "no site links raw text");
+        assert_eq!(t.matches("<script").count(), 1, "one script, and it is the one with the nonce");
+        assert!(t.contains("data-url=\"{{URL}}\"") && !t.contains("'{{URL}}'") && !t.contains("{{URL_JSON}}"));
+        assert!(PATCHES.is_empty());
+        assert_eq!(template().unwrap(), t.replace(EMOJI, GLYPH_SPAN), "nothing else is changed at load");
     }
 
     /// A target that is missing, or there twice, serves nothing.

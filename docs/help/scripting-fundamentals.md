@@ -86,7 +86,7 @@ These are available without any script:
 | `iterm2.move_session(session, destination, vertical, before)` | The older form of the same move, kept as it was |
 | `iterm2.interpolate(string)` | Returns its string, interpolated in the caller's scope (used by `it2 session list --format`) |
 
-Some functions are methods on a session, tab, or window: `set_name`, `run_tmux_command`, `run_coprocess`, `stop_coprocess`, `get_coprocess`, `get_time_offset` and `browser_eval_js` on a session; `set_title` and `select_pane_in_direction` on a tab; and `set_title` on a window.
+Some functions are methods on a session, tab, or window: `set_name`, `run_tmux_command`, `run_coprocess`, `stop_coprocess`, `get_coprocess`, `get_time_offset`, `browser_eval_js` and `browser_set_toolbar_hidden` on a session; `set_title` and `select_pane_in_direction` on a tab; and `set_title` on a window.
 
 ### Functions from scripts
 
@@ -95,6 +95,8 @@ A [Python API](python-api.md) script can register functions with the `iterm2` Py
 Scripts can also register title providers, status bar components, and context menu items. A context menu item can name a `submenu` (items from any script that share a title are grouped under it) and a `visible_when` expression. The expression is read when the menu opens, in the clicked session's scope, and the item shows only for a true boolean or a nonzero number; a string (even "1"), an undefined variable or an error hides it, and it cannot call functions. To test a variable a shell may have set, compare it: `user.flag == 1`.
 
 `browser_eval_js(js)` runs a function body in the page of a browser session and returns its JSON result, or null when it returns nothing. The body may `await`. The first call for each website asks you, and "Remember my choice" keeps your answer for that website (its scheme, host and port). Only http and https pages can be scripted. It needs the browser engine, so on Linux and macOS it answers "Browser is not available on <OS> yet".
+
+`browser_set_toolbar_hidden(hidden)` hides (1) or shows (0) the navigation buttons and address field of a browser session, so the page fills the session. Web > Show Toolbar toggles the same thing, and Open Location (Ctrl+L) shows the toolbar again. The setting is not saved with the session. A session that is not a browser answers "browser_set_toolbar_hidden is only supported in browser sessions", and Linux and macOS answer "Browser is not available on <OS> yet".
 
 ## Related
 

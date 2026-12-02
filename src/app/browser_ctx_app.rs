@@ -188,4 +188,37 @@ mod tests {
         let f = &rea[at..at + rea[at..].find("/// The Menu button").unwrap()];
         assert!(f.contains("self.browser_js_call(pane, &body,") && f.contains("reader::remove_element_body(x, y)") && !f.contains("browser_page_call"));
     }
+
+    /// iTerm2 98040bc3f: a page opened by a link or `window.open` is a browser tab of its own, and its
+    /// context menu opens in that tab. Nothing is shared with the page that opened it: the tab is a new
+    /// pane with its own view id, secrets and scripts, every view event is routed by the view that sent
+    /// it, and the menu is answered on that view only, so a right-click in the popup never opens a menu
+    /// (or acts) in the opener's view.
+    #[test]
+    fn a_popup_tabs_context_menu_acts_on_that_tab() {
+        let p = prod();
+        // The menu is built for, and answered on, the pane the event came from.
+        let menu = &p[p.find("pub(super) fn browser_context_menu(").unwrap()..p.find("/// A custom item of the menu").unwrap()];
+        assert!(menu.contains("let Some(bv) = self.browser_views.get_mut(&pane) else { return };"));
+        assert!(menu.contains("v.answer_context_menu(token, entries)") && menu.contains("bv.menu = Some((token, ctx, items))"));
+        assert!(!menu.contains("focused_id()") && !menu.contains("self.active"), "never whichever pane happens to be current");
+        // A pick is checked against the token this pane's own menu holds.
+        let pick = &p[p.find("pub(super) fn browser_ctx_event(").unwrap()..];
+        assert!(pick[..pick.find("\n    }\n").unwrap()].contains("bv.menu.as_ref().is_some_and(|(t, _, _)| *t == token)"));
+        // Events are routed by the view that sent them.
+        let app = include_str!("browser_app.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap()];
+        let route = &app[app.find("pub(super) fn browser_view_event(").unwrap()..];
+        assert!(route[..route.find("\n    }\n").unwrap()].contains("self.browser_pane_of(event.view())"));
+        let by_view = &app[app.find("fn browser_pane_of(").unwrap()..];
+        assert!(by_view[..by_view.find("\n    }\n").unwrap()].contains("b.id == view"));
+        assert!(app.contains("Event::ContextMenu { token, target, .. } => self.browser_context_menu(pane, *token, target.clone())"));
+        // A popup is a new tab with a view, secrets and scripts of its own, never the opener's.
+        let popup = &app[app.find("Event::NewWindow { url, .. } => {").unwrap()..];
+        let popup = &popup[..popup.find("Event::ExternalUri").unwrap()];
+        assert!(popup.contains("a.new_tab(guid.as_deref())") && popup.contains("nav_gate_tab(url)"));
+        let start = &app[app.find("let view = self.next_view_id();").unwrap()..];
+        let start = &start[..start.find("self.browser_triggers_init(id);").unwrap()];
+        assert!(start.contains("id: view") && start.contains("secret: crate::browser_js::new_secret()") && start.contains("dom_secret: crate::browser_js::new_secret()") && start.contains("triggers: None"), "a fresh view, fresh secrets, scripts made for it");
+    }
 }

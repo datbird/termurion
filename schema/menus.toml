@@ -1714,6 +1714,20 @@ selector = ""
 submenu = true
 
 [[item]]
+path = ["Web"]
+selector = ""
+identifier = "Web"
+submenu = true
+
+[[item]]
+path = ["Web"]
+separator = true
+
+[[item]]
+path = ["Web", "Show Toolbar"]
+selector = "browserToggleToolbar:"
+
+[[item]]
 path = ["Scripts"]
 selector = ""
 submenu = true

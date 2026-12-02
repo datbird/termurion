@@ -5712,6 +5712,28 @@ mod probe {
         p.finish();
     }
 
+    /// iTerm2 90240d2c6 and e75f3617e: the highlighter finds attribute values in plain quotes and wraps
+    /// only text, and a link whose URL holds `&` keeps its target. Needs the console session.
+    #[test]
+    #[ignore]
+    fn view_source_highlights_attribute_values() {
+        let raw = "<div class=\"a b\" title='t' id=x>v</div>\n<p title='\"><img src=y onerror=alert(1)>' data-x=\"'<b>\">w</p>\n<a href=\"/q?a=1&amp;b=2\">l</a>";
+        let css = crate::browser_js::resource("iterm-browser-common.css").unwrap_or_default();
+        let html = crate::view_source::page(raw, "https://termurion.test/", css, "N").expect("the page");
+        let Some(mut p) = Probe::start(&[(PAGE, html)], Vec::new()) else { return };
+        p.load(PAGE);
+        p.settle(500);
+        let text = p.page_string("document.querySelector('.source-code').textContent").expect("the text");
+        assert_eq!(text, raw.replace('\n', ""), "the source is text, whole");
+        let values = p.page_string("JSON.stringify(Array.from(document.querySelectorAll('.source-code .attr-value')).map(e => e.textContent))").expect("values");
+        let values: Vec<String> = serde_json::from_str(&values).expect("a list");
+        assert_eq!(values, ["\"a b\"", "'t'"], "plain-quoted values are wrapped, nothing else");
+        assert_eq!(p.page_string("document.querySelector('.source-code img, .source-code b, .source-code script') ? 'yes' : 'no'"), Ok("no".into()), "no element came out of the source");
+        let href = p.page_string("document.querySelector('a.source-link').getAttribute('href')").expect("link");
+        assert_eq!(href, "https://termurion.test/q?a=1&b=2", "the ampersand is intact");
+        p.finish();
+    }
+
     /// 13x4 Task 10 (R13x45-2): Save Page As writes a folder. A page answered from memory at
     /// `https://termurion.test/` references `s.css` (which has `url(bg.svg)`) and `i.svg`; the real saver
     /// scripts run in the page world, the resources are read from the page's own loaded copy through

@@ -586,6 +586,96 @@ mod tests {
         assert!(json(&handle("list-accounts", body("", "terminal").as_bytes(), &mut f)).get("error").is_some());
     }
 
+    /// A keepassxc-cli that keeps root-level entries and, like the real one, takes every `/` of an entry
+    /// path as a group separator: an entry in a group that does not exist is refused.
+    #[derive(Default)]
+    struct Cli {
+        entries: Vec<(String, String)>,
+        seen_args: Vec<Vec<String>>,
+        seen_stdin: Vec<String>,
+    }
+
+    impl Runner for Cli {
+        fn run(&mut self, r: Request) -> Result<Output, String> {
+            self.seen_args.push(r.args.clone());
+            self.seen_stdin.push(r.stdin.as_ref().map(|s| s.expose().to_string()).unwrap_or_default());
+            let last = r.args.last().cloned().unwrap_or_default();
+            let (code, out) = match r.args[0].as_str() {
+                "ls" => (0, self.entries.iter().map(|(p, _)| format!("{p}\n")).collect::<String>()),
+                "show" => match self.entries.iter().find(|(p, _)| *p == last) {
+                    Some((_, user)) => (0, format!("UserName: {user}\n")),
+                    None => (1, String::new()),
+                },
+                "add" if last.contains('/') => (1, String::new()),
+                "add" => {
+                    let user = r.args.iter().position(|a| a == "-u").map(|i| r.args[i + 1].clone()).unwrap_or_default();
+                    self.entries.push((last, user));
+                    (0, String::new())
+                }
+                _ => (0, String::new()),
+            };
+            Ok(Output { code, stdout: Secret::new(out), stderr: String::new() })
+        }
+    }
+
+    /// The adapter process, as the source talks to it: each call runs `handle` over the CLI.
+    struct Bridge(std::sync::Arc<std::sync::Mutex<Cli>>);
+
+    impl Runner for Bridge {
+        fn run(&mut self, r: Request) -> Result<Output, String> {
+            let stdin = r.stdin.as_ref().map(|s| s.expose().to_string()).unwrap_or_default();
+            let mut cli = self.0.lock().unwrap();
+            let out = handle(&r.args[0], stdin.as_bytes(), &mut *cli);
+            Ok(Output { code: 0, stdout: Secret::new(String::from_utf8(out).unwrap()), stderr: String::new() })
+        }
+    }
+
+    /// iTerm2 5794785e4: the browser names a remembered basic-auth credential after its protection space,
+    /// "http://localhost:8022 (Realm)", and keepassxc-cli cannot store a `/` in a title. The source
+    /// stores the `/` as U+2215 and maps it back, so the credential is saved, found by the same name,
+    /// and never found by another origin's. What is stored where: the entry (title, user name, password)
+    /// lives in the person's KeePassXC database, written by keepassxc-cli; the password and the master
+    /// password only ever ride its stdin; Termurion keeps nothing of them.
+    #[test]
+    fn keepassxc_remembers_basic_auth() {
+        use crate::browser_basic_auth::{account_name, pick_saved, save_plan, SavePlan};
+        use crate::pwm_source::{Kind, Scope, Source};
+        let cli = std::sync::Arc::new(std::sync::Mutex::new(Cli::default()));
+        let mut a = Adapter::new(Bridge(cli.clone()), Kind::KeePassXC, std::path::PathBuf::from("adapter"), Some("db.kdbx".into()), None, std::collections::HashMap::new(), None, Box::new(|_| Some(Secret::new("dbpw".to_string())))).with_scope(Scope::Browser);
+        let name = account_name("http", "localhost", 8022, "Realm");
+        assert_eq!(name, "http://localhost:8022 (Realm)");
+        assert!(a.accounts().expect("an empty database lists").is_empty());
+        assert!(matches!(save_plan(&[], &name, "alice"), SavePlan::Add));
+        a.add(&name, "alice", Secret::new("hunter2".to_string()), &[]).expect("Remember this password works");
+        {
+            let cli = cli.lock().unwrap();
+            let (title, user) = &cli.entries[0];
+            assert!(!title.contains('/') && title == "http:\u{2215}\u{2215}localhost:8022 (Realm)", "{title}");
+            assert_eq!(user, "alice");
+            // The secrets are on stdin and never an argument.
+            assert!(cli.seen_args.iter().flatten().all(|arg| !arg.contains("hunter2") && !arg.contains("dbpw")));
+            assert!(cli.seen_stdin.iter().any(|s| s.starts_with("dbpw\nhunter2\nhunter2\n")));
+        }
+        let accounts = a.accounts().expect("lists");
+        assert_eq!(accounts.len(), 1);
+        assert_eq!(accounts[0].account_name, name, "listed with its own name again");
+        assert_eq!(accounts[0].user_name, "alice");
+        assert_eq!(pick_saved(&accounts, &name, None).map(|x| x.user_name.as_str()), Some("alice"));
+        assert!(matches!(save_plan(&accounts, &name, "alice"), SavePlan::SetPassword(_)), "saving again replaces it");
+        // Another origin, port, scheme or realm never matches this credential.
+        for other in [account_name("http", "localhost", 8023, "Realm"), account_name("https", "localhost", 8022, "Realm"), account_name("http", "evil.test", 8022, "Realm"), account_name("http", "localhost", 8022, "Other"), "http:\u{2215}\u{2215}localhost:8022 (Realm)".to_string()] {
+            assert!(pick_saved(&accounts, &other, None).is_none(), "{other}");
+        }
+        // Other adapters are sent names as they are, and the codec is KeePassXC's alone.
+        assert_eq!(encode_account_name(Kind::Bitwarden, "a/b"), "a/b");
+        assert_eq!(encode_account_name(Kind::Keeper, "a/b"), "a/b");
+        assert_eq!(decode_account_name(Kind::Bitwarden, "a\u{2215}b"), "a\u{2215}b");
+        assert_eq!(decode_account_name(Kind::KeePassXC, &encode_account_name(Kind::KeePassXC, "a/b/c")), "a/b/c");
+        // The adapter still refuses a raw `/`, so no caller can make a group by accident.
+        let out = json(&handle("add-account", body(r#","userName":"u","accountName":"a/b","password":"p""#, "browser").as_bytes(), &mut Fake::default()));
+        assert_eq!(out["error"], "Invalid account name.");
+    }
+
     #[test]
     fn keepassxc_source_never_logs_or_spawns_a_shell() {
         let src = include_str!("pwm_keepassxc.rs");

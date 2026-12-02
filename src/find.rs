@@ -57,6 +57,17 @@ impl Mode {
     }
 }
 
+/// Whether a match that starts on buffer row `row` is eligible while Find is held to the selected
+/// command's rows `region` (inclusive; None is no command, so no limit): iTerm2's
+/// `absLineIsInSelectedCommand` (3a184589a). A row that is not there (a hidden porthole) never is.
+pub fn row_in_region(row: Option<usize>, region: Option<(usize, usize)>) -> bool {
+    match (row, region) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(r), Some((first, last))) => (first..=last).contains(&r),
+    }
+}
+
 /// A place in the buffer: `row` counts from the oldest line of scrollback.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Pos {
@@ -573,6 +584,45 @@ mod tests {
     fn bar_mode_titles_follow_iterm2() {
         let titles: Vec<&str> = Mode::ALL.iter().map(|m| m.menu_title()).collect();
         assert_eq!(titles, ["Smart Case Substring", "Case-Sensitive Substring", "Case-Insensitive Substring", "Case-Sensitive Regex", "Case-Insensitive Regex"]);
+    }
+
+    /// iTerm2 3a184589a: a porthole in the buffer never makes the matches around it disappear or stand
+    /// uncounted. Termurion's Find steps and counts the buffer's own matches (a porthole's are only
+    /// marked while the bar is open, `porthole_ui`), so the grid matches above and below one are all
+    /// there, in order, and Next and Previous walk them without wrapping onto a hidden one. With a command
+    /// selected, only a porthole inside its rows is searched, and one with no rows never is.
+    #[test]
+    fn find_on_page_with_porthole_results() {
+        use crate::porthole::store::Source;
+        let mut s = Screen::with_scrollback(20, 8, 1000);
+        s.feed("needle top\nplain\nplain\nneedle bottom\nneedle last\n$ ".replace('\n', "\r\n").as_bytes());
+        let id = s.render_range(1, 2, Source::default(), &|_| 2).expect("a porthole over the plain lines");
+        let found = find_all(&s, "needle").unwrap();
+        assert_eq!(found.len(), 3, "every grid match counts, above and below the porthole: {found:?}");
+        assert!(found.windows(2).all(|w| w[0].start < w[1].start), "in order, none a duplicate of another");
+        // Next (up) and Previous (down) walk all three and wrap only at the ends.
+        let mut r = Results::default();
+        r.update(found.clone(), None);
+        let order: Vec<(usize, bool)> = (0..4).map(|_| { let (m, wrapped) = r.step(true); (m.unwrap().start.row, wrapped) }).collect();
+        let rows: Vec<usize> = found.iter().map(|m| m.start.row).collect();
+        assert_eq!(order, vec![(rows[2], false), (rows[1], false), (rows[0], false), (rows[2], true)]);
+        assert_eq!(r.label(false), "3/3");
+        // The porthole's rows are known to Find's row numbering, and only they decide its eligibility.
+        let first = s.porthole_buffer_row(id).expect("it stands on rows");
+        assert_eq!(first, rows[0] + 1, "right under the first match");
+        assert!(row_in_region(Some(first), None), "no command selected: nothing is held back");
+        assert!(row_in_region(Some(first), Some((first, first + 3))));
+        assert!(!row_in_region(Some(first), Some((first + 2, first + 9))), "outside the selected command: not searched");
+        assert!(!row_in_region(Some(first), Some((0, first - 1))));
+        assert!(!row_in_region(None, None), "a hidden porthole (no line) is never searched, whatever the command");
+        assert!(!row_in_region(None, Some((0, 99))));
+        assert!(s.close_porthole(id));
+        assert_eq!(s.porthole_buffer_row(id), None, "a closed porthole has no row");
+        // The marks follow the same rule where they are drawn.
+        let ui = include_str!("app/porthole_ui.rs");
+        let marks = &ui[ui.find("fn porthole_marks").unwrap()..];
+        assert!(marks.contains("crate::find::row_in_region(p.screen().porthole_buffer_row(pid), regions.get(&pane).copied().flatten())"));
+        assert!(marks.find("search_region()").unwrap() < marks.find("find_in(re").unwrap(), "the region is asked once per pane, before the frame's loop");
     }
 
     fn screen(text: &str) -> Screen {

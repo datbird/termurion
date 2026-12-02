@@ -210,7 +210,7 @@ impl App {
                 self.browser_navigate(pane, ob::SETUP_URL);
             }
             ob::Action::GetSettingsStatus => {
-                let replay = self.panes.get(&pane).and_then(|p| self.store.get(&p.profile)).is_some_and(|p| p.bool("Instant Replay"));
+                let replay = crate::browser::profile_replay(self.profile_of(pane));
                 calls.push(ob::initial_script(self.globals.bool("WebKitAdblockEnabled"), replay, ob::has_browser_profile(&self.store)));
             }
             ob::Action::CompleteOnboarding => {

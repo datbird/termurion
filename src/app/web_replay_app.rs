@@ -58,7 +58,7 @@ impl App {
     /// Whether `pane` records now (see `web_replay::recording`).
     fn web_replay_wanted(&self, pane: PaneId) -> bool {
         let Some(p) = self.panes.get(&pane) else { return false };
-        let on = self.store.get(&p.profile).is_some_and(|prof| prof.bool("Instant Replay"));
+        let on = crate::browser::profile_replay(self.store.get(&p.profile));
         let dev_null = p.browser_io().is_some_and(|io| io.dev_null);
         let shown = self.browser_views.get(&pane).is_some_and(|b| b.view.is_some() && b.replay.shown);
         // `shown` is set by the placement, which a minimized window does not run: its window is asked.
@@ -92,7 +92,7 @@ impl App {
         let panes: Vec<PaneId> = self.browser_views.keys().copied().collect();
         for pane in panes {
             let wanted = self.web_replay_wanted(pane);
-            let profile_on = self.panes.get(&pane).and_then(|p| self.store.get(&p.profile)).is_some_and(|prof| prof.bool("Instant Replay"));
+            let profile_on = crate::browser::profile_replay(self.profile_of(pane));
             let Some(bv) = self.browser_views.get_mut(&pane) else { continue };
             let r = &mut bv.replay;
             // A profile with it off (or a setting of 0) keeps nothing (iTerm2 drops the builder).

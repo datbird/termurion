@@ -416,6 +416,25 @@ pub fn map_accounts(resp: ListAccountsResponse) -> Vec<PwmAccount> {
         .collect()
 }
 
+/// keepassxc-cli treats every `/` of an entry path as a group separator and cannot escape one, so a
+/// title such as `http://host:8022 (Realm)` (how the browser names a remembered basic-auth
+/// credential) could never be added, and neither could any other name with a `/` (iTerm2 5794785e4).
+/// For the KeePassXC adapter a `/` in a name is stored as U+2215 DIVISION SLASH, which looks the same
+/// in KeePassXC, and mapped back when the accounts are listed, so names still match. Entries are
+/// still addressed by the adapter's own id, never by the name. Every other adapter gets names as they
+/// are. Only the account's name is mapped: the password, the user name and the id are not.
+const KEEPASSXC_SLASH: char = '\u{2215}';
+
+/// A name as the adapter of `kind` is to be sent it.
+pub fn encode_account_name(kind: Kind, name: &str) -> String {
+    if kind == Kind::KeePassXC { name.replace('/', &KEEPASSXC_SLASH.to_string()) } else { name.to_string() }
+}
+
+/// A name the adapter of `kind` listed, as Termurion names it.
+pub fn decode_account_name(kind: Kind, name: &str) -> String {
+    if kind == Kind::KeePassXC { name.replace(KEEPASSXC_SLASH, "/") } else { name.to_string() }
+}
+
 /// Asks for an adapter's master password; `None` means the user canceled. The real prompt is a
 /// `prompt_ui::PromptWindow` wired in by the app layer that constructs `Adapter`, as with
 /// `pwm_cli::MasterPasswordPrompt`.
@@ -722,6 +741,11 @@ impl<R: Runner> Source for Adapter<R> {
     fn accounts(&mut self) -> Result<Vec<PwmAccount>, String> {
         let response: ListAccountsResponse = self.authed("list-accounts", |a| ListAccountsRequest { header: a.header(), user_account_id: a.user_account_id.clone(), token: a.token_value() })?;
         self.warning = response.warning.as_deref().map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
+        let kind = self.kind;
+        let mut response = response;
+        for account in &mut response.accounts {
+            account.account_name = decode_account_name(kind, &account.account_name);
+        }
         Ok(map_accounts(response))
     }
 
@@ -751,12 +775,13 @@ impl<R: Runner> Source for Adapter<R> {
 
     fn add(&mut self, name: &str, user: &str, p: Secret, flags: &[(String, bool)]) -> Result<PwmAccount, String> {
         let flags_map: Option<HashMap<String, bool>> = if flags.is_empty() { None } else { Some(flags.iter().cloned().collect()) };
+        let sent_name = encode_account_name(self.kind, name);
         let response: AddAccountResponse = self.authed("add-account", |a| AddAccountRequest {
             header: a.header(),
             user_account_id: a.user_account_id.clone(),
             token: a.token_value(),
             user_name: user.to_string(),
-            account_name: name.to_string(),
+            account_name: sent_name.clone(),
             password: Some(p.expose().to_string()),
             flags: flags_map.clone(),
         })?;
@@ -766,6 +791,7 @@ impl<R: Runner> Source for Adapter<R> {
     fn edit_in_place(&mut self, acc: &PwmAccount, name: Option<&str>, user: Option<&str>, p: Option<Secret>) -> Result<(), String> {
         let id = acc.id.clone();
         let label = acc.source_label.clone();
+        let sent_name = name.map(|n| encode_account_name(self.kind, n));
         let _resp: SetPasswordResponse = self.authed("set-password", |a| SetPasswordRequest {
             header: a.header(),
             user_account_id: a.user_account_id.clone(),
@@ -773,7 +799,7 @@ impl<R: Runner> Source for Adapter<R> {
             account_identifier: AccountIdentifier { account_id: id.clone() },
             new_password: p.as_ref().map(|s| s.expose().to_string()),
             source_label: label.clone(),
-            new_account_name: name.map(str::to_string),
+            new_account_name: sent_name.clone(),
             new_user_name: user.map(str::to_string),
         })?;
         Ok(())

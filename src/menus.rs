@@ -470,7 +470,7 @@ mod tests {
     fn loads_the_whole_menu() {
         assert!(items().len() >= 431, "{}", items().len());
         let top: Vec<&str> = items().iter().filter(|i| !i.separator && i.path.len() == 1).map(|i| i.label()).collect();
-        assert_eq!(top, ["Termurion", "Shell", "Edit", "View", "Session", "Scripts", "Profiles", "Window", "Help"]);
+        assert_eq!(top, ["Termurion", "Shell", "Edit", "View", "Session", "Web", "Scripts", "Profiles", "Window", "Help"]);
     }
 
     #[test]

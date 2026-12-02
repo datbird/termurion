@@ -106,13 +106,22 @@ pub fn parse_color(css: &str) -> Option<(u8, u8, u8)> {
 pub struct ColorLimit {
     last: Option<Instant>,
     pending: Option<Option<(u8, u8, u8)>>,
+    /// The reading applied last. A reading equal to it is not applied again (iTerm2 a92f32393): a stale
+    /// value must not use up the interval and hold back the real color behind it.
+    applied: Option<Option<(u8, u8, u8)>>,
 }
 
 impl ColorLimit {
     /// A new reading. Some(value) is to be applied now.
     pub fn offer(&mut self, c: Option<(u8, u8, u8)>, now: Instant) -> Option<Option<(u8, u8, u8)>> {
+        // The latest reading is the one already shown: nothing waits for it, and the interval is not spent.
+        if self.applied == Some(c) {
+            self.pending = None;
+            return None;
+        }
         if self.pending.is_none() && self.last.is_none_or(|t| now.saturating_duration_since(t) >= COLOR_INTERVAL) {
             self.last = Some(now);
+            self.applied = Some(c);
             return Some(c);
         }
         self.pending = Some(c);
@@ -123,6 +132,7 @@ impl ColorLimit {
     pub fn due(&mut self, now: Instant) -> Option<Option<(u8, u8, u8)>> {
         if self.pending.is_some() && self.last.is_none_or(|t| now.saturating_duration_since(t) >= COLOR_INTERVAL) {
             self.last = Some(now);
+            self.applied = self.pending;
             return self.pending.take();
         }
         None
@@ -281,6 +291,31 @@ mod tests {
         assert!(!l.waiting());
         assert_eq!(l.due(t0 + Duration::from_secs(5)), None);
         assert_eq!(l.offer(Some((3, 3, 3)), t0 + Duration::from_secs(5)), Some(Some((3, 3, 3))));
+    }
+
+    /// iTerm2 a92f32393: a reading equal to the color already applied (a stale one, read before the new
+    /// page's own arrived) neither spends the interval nor waits, so the real color is not held back.
+    #[test]
+    fn a_repeated_page_color_does_not_use_the_rate_limit() {
+        let mut l = ColorLimit::default();
+        let t0 = Instant::now();
+        let ms = |n: u64| t0 + Duration::from_millis(n);
+        assert_eq!(l.offer(Some((255, 255, 255)), t0), Some(Some((255, 255, 255))));
+        assert_eq!(l.offer(Some((255, 255, 255)), ms(10)), None, "a repeat is not applied again");
+        assert!(!l.waiting(), "and it waits for nothing");
+        assert_eq!(l.offer(Some((0, 0, 0)), ms(20)), None, "the real color waits for the interval as before");
+        assert!(l.waiting());
+        assert_eq!(l.offer(Some((255, 255, 255)), ms(30)), None, "back to what is shown: the waiting one is dropped");
+        assert!(!l.waiting());
+        assert_eq!(l.due(ms(300)), None);
+        // After the interval the real color goes at once, since the repeat spent nothing.
+        assert_eq!(l.offer(Some((0, 0, 0)), ms(400)), Some(Some((0, 0, 0))));
+        assert_eq!(l.offer(Some((0, 0, 0)), ms(410)), None);
+        // A waiting color that is applied becomes the one a repeat is judged against.
+        assert_eq!(l.offer(Some((9, 9, 9)), ms(420)), None);
+        assert_eq!(l.due(ms(700)), Some(Some((9, 9, 9))));
+        assert_eq!(l.offer(Some((9, 9, 9)), ms(710)), None);
+        assert!(!l.waiting());
     }
 
     /// Task 9 minor 1 (final review minor 11): a waiting reading names the time it is due, so the app

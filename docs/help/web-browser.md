@@ -22,6 +22,7 @@ A browser pane has a toolbar with Back, Forward, Reload, and an address bar.
 - Press Enter in the address bar. If the text looks like a URL, Termurion loads it. Otherwise it searches. The search engine comes from the Advanced setting "Template for URL of search engine" (Google by default, with `%@` standing for your text). Typing also shows suggestions, from "Template of URL for typeahead search suggestions".
 - Press and hold Back or Forward for the history list.
 - The toolbar menu holds Reader Mode, Remove Distractions, Ask AI, Add Bookmark, Manage Bookmarks, History, and Settings.
+- Web > Show Toolbar hides the toolbar so the page fills the pane, and shows it again. It has a check mark while the toolbar is showing. Ctrl+L (Open Location) brings a hidden toolbar back and puts the cursor in the address bar. The choice is for this session only and is not saved. A script can do the same with `browser_set_toolbar_hidden`.
 
 ## Reader mode and distraction removal
 

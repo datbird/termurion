@@ -866,6 +866,10 @@ impl App {
                 if *selector == "toggleCopyMode:" {
                     c.set_enabled(self.copy_mode_offered());
                 }
+                // Show Toolbar belongs to a browser session: it is off for a terminal.
+                if *selector == "browserToggleToolbar:" && crate::commands::browser_refusal().is_none() {
+                    c.set_enabled(self.focused_id().is_some_and(|id| self.is_browser_pane(id)));
+                }
                 // Releasing a lock is always possible; taking one needs a place to pin (Wayland keeps its refusal).
                 if *selector == "toggleLocationLocked:" && crate::lock_location::refusal(crate::platform::window_place::session()).is_none() {
                     c.set_enabled(self.loc_lock.is_some() || self.location_can_lock());
@@ -1055,6 +1059,7 @@ impl App {
             "toggleLockSplitPaneWidth:" => self.toggle_width_lock(),
             "toggleLayoutLocked:" => self.toggle_lock(true),
             "toggleLocationLocked:" => self.toggle_location_lock(),
+            "browserToggleToolbar:" => self.browser_toggle_toolbar(),
             "decreaseHeight:" => self.resize_window_by_cell(crate::winmodel::Resize::Height(-1)),
             "increaseHeight:" => self.resize_window_by_cell(crate::winmodel::Resize::Height(1)),
             "decreaseWidth:" => self.resize_window_by_cell(crate::winmodel::Resize::Width(-1)),

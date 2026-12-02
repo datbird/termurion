@@ -5505,6 +5505,7 @@ impl App {
         }
         // A browser pane's trigger list follows its profile (13x5 Task 9).
         self.browser_triggers_refresh();
+        self.browser_follow_profiles();
         self.tmux_resend_colors();
         self.tmux_save_tab_colors();
         // "Status bar enabled" may have changed for a tmux tab.

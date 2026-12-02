@@ -51,6 +51,32 @@ TERMURION_ADDITIONS = {
 }
 
 
+# Whole menus that iTerm2's XIB keeps outside the main menu (its MainMenuMangler adds the Web menu
+# after Session while a browser session has focus), emitted right after the named top-level menu:
+# (title, identifier, items). An item is (title, selector, identifier) or None for a separator. Only
+# what Termurion has built is listed: Open Location, Back, Forward, Reload Page and History stay
+# out until they are menu items here.
+TERMURION_MENUS_AFTER = {
+    "Session": [("Web", "Web", [None, ("Show Toolbar", "browserToggleToolbar:", "")])],
+}
+
+
+def add_menus_after(title):
+    for name, ident, items in TERMURION_MENUS_AFTER.get(title, []):
+        out.extend(["[[item]]", f"path = [{q(name)}]", 'selector = ""', f"identifier = {qa(ident)}", "submenu = true", ""])
+        for entry in items:
+            out.append("[[item]]")
+            if entry is None:
+                out.append(f"path = [{q(name)}]")
+                out.append("separator = true")
+            else:
+                out.append(f"path = [{q(name)}, {q(entry[0])}]")
+                out.append(f"selector = {q(entry[1])}")
+                if entry[2]:
+                    out.append(f"identifier = {qa(entry[2])}")
+            out.append("")
+
+
 def add_termurion_items(path):
     for entry in TERMURION_ADDITIONS.get(tuple(path), []):
         out.append("[[item]]")
@@ -115,6 +141,8 @@ def walk(menu, path):
         out.append("")
         if sub is not None:
             walk(sub, path + [title])
+            if not path:
+                add_menus_after(title)
     add_termurion_items(path)
 
 
