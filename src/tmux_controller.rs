@@ -531,6 +531,12 @@ impl Controller {
         gw.send_list(list, false);
     }
 
+    /// The app finished a layout pass and reported sizes (or had none to report): the layout
+    /// change that came before it is answered, so the next size report is not one.
+    pub fn layout_pass_done(&mut self) {
+        self.layout_driven = false;
+    }
+
     /// A refused fit tries once more when the guard's interval has passed: the refused size may be
     /// the one that fits, and nothing else would send it.
     fn retry_fit(&mut self) {
@@ -1238,6 +1244,8 @@ impl Controller {
         }
         self.cwd_gates.clear();
         self.windows.clear();
+        self.raw.clear();
+        self.zoomed.clear();
         self.openers.clear();
         self.open_initial(gw);
         vec![Action::CloseAll]
@@ -3024,6 +3032,20 @@ mod tests {
         // A user resize (no layout change before it) is never refused.
         r.ctl.tabs_resized(&[(0, (193, 43))], &mut r.gw);
         assert!(r.sent().starts_with("resize-window -x 193"));
+    }
+
+    #[test]
+    fn a_user_resize_after_a_quiet_layout_change_is_never_refused() {
+        let mut r = two_panes();
+        // tmux echoes a layout after a user resize; the tab size did not change, so no report.
+        r.lines(&[&format!("%layout-change @0 {TWO} {TWO} *")]);
+        r.ctl.layout_pass_done();
+        for w in [196, 193, 196, 193, 196, 193] {
+            r.ctl.tabs_resized(&[(0, (w, 43))], &mut r.gw);
+            assert!(r.sent().contains(&format!("resize-window -x {w}")), "{w}");
+            r.answer(Some(""));
+        }
+        assert_eq!(r.ctl.retry_due, None);
     }
 
     #[test]

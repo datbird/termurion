@@ -1027,6 +1027,10 @@ impl App {
             g.ctl.tabs_resized(&sizes, &mut g.gw);
             self.tmux_flush(gw);
         }
+        // The layout pass is over: a layout change before it no longer explains a later resize.
+        for g in self.tmux.values_mut() {
+            g.ctl.layout_pass_done();
+        }
     }
 
     /// AutoHideTmuxClientSession: the gateway is buried once its windows open, with iTerm2's
