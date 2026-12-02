@@ -152,6 +152,7 @@ impl App {
                 // A refresh drops only the chips whose window, tab or session went away; it never
                 // rewrites the others from the choice (rows move between groups mid-type).
                 view.chips.retain(|c| cockpit::chip_alive(c, &world));
+                view.forget_stale_names();
                 let items = cockpit::filter_items(total, &per);
                 let Some(w) = self.cockpit.as_mut() else { return true };
                 let acts = w.redraw(&mut self.cockpit_view, &rows, &items, &world);
@@ -226,6 +227,7 @@ impl App {
                 Act::RemoveChip(chip) => {
                     let world = self.cockpit_world();
                     self.cockpit_view.selected = cockpit::deselect_chip(&self.cockpit_view.selected, &chip, &world);
+                    self.cockpit_view.forget_stale_names();
                     self.cockpit_redraw();
                 }
                 // A picked item chooses its row when the list shows it; the chips stay as picked.
@@ -359,6 +361,7 @@ impl App {
     /// The chips whose window, tab or session has gone away leave the command bar (a refresh, a send).
     pub(super) fn cockpit_drop_gone_chips(&mut self, world: &World) {
         self.cockpit_view.chips.retain(|c| cockpit::chip_alive(c, world));
+        self.cockpit_view.forget_stale_names();
     }
 
     fn cockpit_redraw(&self) {

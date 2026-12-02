@@ -250,12 +250,12 @@ impl App {
         match (chat, showing) {
             (Some(c), None) if self.chat_picker.is_none() => {
                 self.chat_picker = Some(Pick { chat: c, terminal: true, then: PickThen::Mention });
-                self.redraw_all();
+                self.chat_state_changed();
             }
             (Some(c), Some(s)) if c == s => {}
             (_, Some(_)) => {
                 self.chat_picker = None;
-                self.redraw_all();
+                self.chat_state_changed();
             }
             _ => {}
         }
@@ -1064,6 +1064,16 @@ mod tests {
         assert_eq!(drawn.matches("is_mention(").count(), 2, "both draw paths offer a mention pick");
         let ui = include_str!("chat_window_app.rs");
         assert!(ui[ui.find("fn chat_mention_follow").unwrap()..].contains("self.sync_mention_pick()"), "the input's @ drives it");
+    }
+
+    /// Fix round 1: the pick's buttons show and clear in the current window too, which
+    /// `redraw_all` alone (parked windows) never repaints.
+    #[test]
+    fn the_mention_buttons_repaint_the_current_window() {
+        let prod = &include_str!("chat_session_app.rs")[..include_str!("chat_session_app.rs").find("#[cfg(test)]").unwrap()];
+        let sync = &prod[prod.find("pub(super) fn sync_mention_pick").unwrap()..prod.find("fn mention_picked").unwrap()];
+        assert_eq!(sync.matches("self.chat_state_changed()").count(), 2, "start and end");
+        assert!(!sync.contains("redraw_all"), "{sync}");
     }
 
     #[test]

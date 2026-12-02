@@ -159,6 +159,11 @@ pub fn prompt_filenames(files: &[Item], word: &str) -> Vec<String> {
 /// takes just the quoted suffix there. A directory the model wrote before the placeholder that is
 /// the typed word's own is not doubled.
 pub fn expand_file_placeholder(found: &Item, files: &[Item], word: &str, quote: &dyn Fn(&str) -> String) -> Vec<Item> {
+    expand_file_placeholder_on(found, files, word, quote, crate::platform::IS_WINDOWS)
+}
+
+/// `expand_file_placeholder` for a system whose path separators are `/` (and `\` when `windows`).
+fn expand_file_placeholder_on(found: &Item, files: &[Item], word: &str, quote: &dyn Fn(&str) -> String, windows: bool) -> Vec<Item> {
     let continues_word = found.kind == ItemKind::AiSuggestion && found.value.starts_with(FILE_PLACEHOLDER);
     let mut sorted: Vec<&Item> = files.iter().collect();
     sorted.sort_by(|a, b| a.value.cmp(&b.value));
@@ -169,16 +174,17 @@ pub fn expand_file_placeholder(found: &Item, files: &[Item], word: &str, quote: 
             if continues_word {
                 value = format!("{}{}", quote(&f.value), &value[FILE_PLACEHOLDER.len()..]);
             }
-            Item { value: substitute_file_placeholder(&value, word, &f.value, quote), ..found.clone() }
+            Item { value: substitute_file_placeholder(&value, word, &f.value, quote, windows), ..found.clone() }
         })
         .collect()
 }
 
 /// Each `{{FILE}}` of `value` becomes the quoted whole name, or the name inside the typed
 /// directory when the text right before the placeholder already ends with that directory.
-fn substitute_file_placeholder(value: &str, word: &str, suffix: &str, quote: &dyn Fn(&str) -> String) -> String {
+fn substitute_file_placeholder(value: &str, word: &str, suffix: &str, quote: &dyn Fn(&str) -> String, windows: bool) -> String {
     let full = quote(&format!("{word}{suffix}"));
-    let dir_end = word.rfind('/').map(|i| i + 1);
+    // The composer splits the word on both separators (a backslash only means one on Windows).
+    let dir_end = word.rfind(if windows { &['/', '\\'][..] } else { &['/'][..] }).map(|i| i + 1);
     let directory = dir_end.map_or("", |i| &word[..i]);
     let forms: Vec<String> = if directory.is_empty() { Vec::new() } else { vec![directory.to_string(), quote(directory)] };
     let in_directory = dir_end.map(|i| quote(&format!("{}{suffix}", &word[i..])));
@@ -405,6 +411,11 @@ mod tests {
         assert_eq!(expanded("cp x backup/logs/{{FILE}}", R, "logs/er", &["ror.log"]), ["cp x backup/logs/logs/error.log"], "a directory inside another path is not the typed one");
         assert_eq!(expanded("cp {{FILE}} backup/{{FILE}}", R, "logs/er", &["ror.log"]), ["cp logs/error.log backup/logs/error.log"]);
         assert_eq!(expanded("rm my\\ logs/{{FILE}}", R, "my logs/er", &["ror.log"]), ["rm my\\ logs/error.log"], "the escaped form counts too");
+        // On Windows the typed directory ends at a backslash too (eaa8dc072).
+        let plain = |n: &str| n.to_string();
+        let on = |windows: bool| expand_file_placeholder_on(&item("rm logs\\{{FILE}}", R), &suffixes(&["ror.log"]), "logs\\er", &plain, windows).remove(0).value;
+        assert_eq!(on(true), "rm logs\\error.log", "not logs\\logs\\error.log");
+        assert_eq!(on(false), "rm logs\\logs\\error.log", "a backslash is no separator elsewhere");
         // The prompt describes whole names, so the common prefix it offers is a name.
         let names = prompt_filenames(&suffixes(&["ror.log", "ror.txt"]), "logs/er");
         assert_eq!(names, ["logs/error.log", "logs/error.txt"]);

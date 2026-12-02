@@ -108,8 +108,8 @@ impl App {
     }
 
     /// The large Composer's AI button and Win+Y in it, and Win+Y in a status bar field: the
-    /// query goes straight to the model with no dialog (`LC:306-334`). No gate runs up front
-    /// (iTerm2 reaches it only through its registration, `RH:11-24`), but the request goes
+    /// query goes straight to the model with no dialog (`LC:306-334`). The Composer route asks
+    /// the gate first and sends nothing when it is closed (iTerm2 F-115); the request then goes
     /// through `ai_run`, whose gate runs before any byte is sent (ruling R12e-1).
     pub(super) fn engage_from_composer(&mut self, pane: PaneId) {
         // The Composer's own AI button is hidden while AI is unavailable, but Edit > Engage AI and

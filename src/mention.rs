@@ -402,8 +402,9 @@ pub fn chip_label(world: &World, chip: &Chip) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cockpit_rows::{SessionFact, TabFact, WindowFact, BURIED_SCOPE};
+    use crate::tabstatus::Status;
 
-    /// iTerm2 2df9602e0: only an "@" run with the caret in it drives the picker.
     /// iTerm2 25dea523e: a web browser session shows a globe on its chip and its picker row.
     #[test]
     fn browser_mentions_show_a_globe() {
@@ -426,6 +427,7 @@ mod tests {
         assert_eq!(icons, [Icon::Terminal, Icon::Globe]);
     }
 
+    /// iTerm2 2df9602e0: only an "@" run with the caret in it drives the picker.
     #[test]
     fn cockpit_picker_closes_after_at_space() {
         // "email me @ noon": once the caret is past the bare "@" the picker is shut.
@@ -452,9 +454,6 @@ mod tests {
         assert_eq!(byte_of_char(text, 7), text.len());
         assert_eq!(remove_run("ssh @bu now", 4, "bu"), "ssh  now");
     }
-    use crate::cockpit_rows::{SessionFact, TabFact, WindowFact, BURIED_SCOPE};
-    use crate::tabstatus::Status;
-
     const ID: &str = "ptys_0123456789ABW";
 
     fn m(range: Range<usize>, prefix: Option<&str>, id: &str) -> Mention {

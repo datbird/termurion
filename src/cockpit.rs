@@ -402,6 +402,17 @@ pub struct View {
     pub last_selection: Vec<(RowKey, Vec<Chip>)>,
 }
 
+impl View {
+    /// Drops the names of chips that are no longer in the bar (only when there are more names than
+    /// chips, so the common paint costs one comparison).
+    pub fn forget_stale_names(&mut self) {
+        if self.chip_names.len() > self.chips.len() {
+            let live: Vec<String> = self.chips.iter().map(Chip::token).collect();
+            self.chip_names.retain(|t, _| live.contains(t));
+        }
+    }
+}
+
 /// What a redraw asks the app to do (later tasks add variants).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Act {
@@ -969,6 +980,21 @@ mod tests {
     }
 
     #[test]
+    fn chip_names_do_not_outlive_their_chips() {
+        let mut v = View::default();
+        v.chips = vec![chip_for(1), chip_for(2)];
+        for c in &v.chips {
+            v.chip_names.insert(c.token(), "n".into());
+        }
+        v.chip_names.insert("gone".into(), "old".into());
+        v.forget_stale_names();
+        assert_eq!(v.chip_names.len(), 2);
+        v.chips.pop();
+        v.forget_stale_names();
+        assert_eq!(v.chip_names.keys().cloned().collect::<Vec<_>>(), [chip_for(1).token()]);
+    }
+
+    #[test]
     fn cockpit_opt_return_sends() {
         assert!(return_sends(true, false), "Shift-Return");
         assert!(return_sends(false, true), "Opt-Return acts as Send, not as enqueue each");
@@ -1000,6 +1026,16 @@ mod tests {
         let at = menu.find("let sel = item.selector.as_str();\n        // The Cockpit").expect("the menu handler");
         let head = &menu[at..at + 400];
         assert!(head.contains("cockpit::sessionless_refused(sel)") && head.contains("cockpit_is_key()"), "the menu refuses these while the Cockpit is key");
+    }
+
+    #[test]
+    fn advanced_paste_and_command_history_follow_the_cockpit() {
+        // iTerm2 bf9ebba38: both menu items are disabled while the Cockpit has the keyboard.
+        let menu = include_str!("app/menu.rs");
+        let sync = &menu[menu.find("fn sync_check_marks").unwrap()..];
+        let sync = &sync[..sync.find("let mode = self.tabs").unwrap()];
+        assert!(sync.contains("for (item, built) in &bar.sessionless_items") && sync.contains("*built && !cockpit_key"));
+        assert!(menu.contains("\"pasteOptions:\" | \"openCommandHistory:\") {\n                        sessionless_items.push"), "both items are collected");
     }
 
     #[test]

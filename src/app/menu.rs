@@ -193,6 +193,9 @@ pub(super) struct MenuBar {
     /// Edit > Engage Artificial Intelligence, enabled only while `GenerativeAIAllowed` is on
     /// (`PTA:169-171`; `sync_checks`).
     pub(super) engage_ai: Option<MenuItem>,
+    /// Edit > Advanced Paste and Session > Open Command History with the state they were built
+    /// in: both are disabled while the Cockpit has the keyboard (it has no session; F-377).
+    pub(super) sessionless_items: Vec<(MenuItem, bool)>,
     /// Termurion > Make Termurion Default Term, enabled while Termurion is not the default terminal (`AD:481-482`).
     pub(super) make_default: Option<MenuItem>,
     /// Edit > Explain Output with AI, enabled with a selection or a command mark in the focused
@@ -310,6 +313,7 @@ impl App {
         let mut make_default = None;
         let default_now = crate::default_term::make_enabled(&crate::reg::HkcuRegistry);
         let mut explain_ai = None;
+        let mut sessionless_items: Vec<(MenuItem, bool)> = Vec::new();
         let mut peer_items: Vec<MenuItem> = Vec::new();
         let mut tip_item = None;
         let mut move_to_window = None;
@@ -353,6 +357,9 @@ impl App {
                     }
                     if item.selector == "performNaturalLanguageQuery:" {
                         engage_ai = Some(m.clone());
+                    }
+                    if matches!(item.selector.as_str(), "pasteOptions:" | "openCommandHistory:") {
+                        sessionless_items.push((m.clone(), enabled));
                     }
                     if item.selector == "makeDefaultTerminal:" {
                         make_default = Some(m.clone());
@@ -482,7 +489,7 @@ impl App {
         });
         static NEXT_BAR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id = NEXT_BAR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, make_default, explain_ai, tip_item, move_to_window, move_to_tab, ssh_disconnect, ssh_download_files, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()] });
+        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, ssh_disconnect, ssh_download_files, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()] });
         self.runtime_menu_title();
         self.refresh_claude_menu();
         self.retitle_suppressed_menu();
@@ -807,6 +814,9 @@ impl App {
             if let Some(item) = &bar.engage_ai {
                 item.set_enabled(ai_allowed && !cockpit_key);
             }
+            for (item, built) in &bar.sessionless_items {
+                item.set_enabled(*built && !cockpit_key);
+            }
             if let Some(item) = &bar.explain_ai {
                 item.set_enabled(can_explain);
             }
@@ -981,8 +991,6 @@ impl App {
         if self.run_find_command(&item.selector, label) || self.run_seltools_command(&item.selector) || self.run_copymode_command(&item.selector) || self.run_fold_command(&item.selector) || self.run_view_command(&item.selector) || self.run_note_command(&item.selector, event_loop) {
             return self.relayout();
         }
-        // Commands that change the terminal itself act on the pane's own screen, and do
-        // nothing on a replaying pane (iTerm2 sends them to the shell-less replay view).
         let sel = item.selector.as_str();
         // The Cockpit's command bar has no session behind it: Engage AI, Advanced Paste and
         // Command History would act on whichever terminal is focused elsewhere (iTerm2 F-370, F-377).
@@ -993,6 +1001,8 @@ impl App {
         if self.browser_command(sel) {
             return;
         }
+        // Commands that change the terminal itself act on the pane's own screen, and do
+        // nothing on a replaying pane (iTerm2 sends them to the shell-less replay view).
         if crate::replay::blocks_command(sel)
             && let Some(id) = self.focused_id() {
                 if self.panes.get(&id).is_some_and(|p| p.replay.is_some()) {

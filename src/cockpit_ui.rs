@@ -433,9 +433,11 @@ impl CockpitWindow {
                 let id = ui.id().with("cockpit-command");
                 if !view.chips.is_empty() {
                     let shown: Vec<(mention::Icon, String)> = view.chips.iter().map(|c| (mention::chip_icon(world, c), mention::chip_label(world, c))).collect();
+                    // A name is stored when it is new or changed, never cloned on every paint.
                     for (c, (_, label)) in view.chips.iter().zip(&shown) {
-                        if label != mention::DEFUNCT {
-                            view.chip_names.insert(c.token(), label.clone());
+                        let token = c.token();
+                        if label != mention::DEFUNCT && view.chip_names.get(&token) != Some(label) {
+                            view.chip_names.insert(token, label.clone());
                         }
                     }
                     if let Some(i) = mention_picker_ui::chip_strip(ui, &shown) {

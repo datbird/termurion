@@ -467,6 +467,9 @@ impl Session {
         self.sent = None;
         self.call = None;
         self.queue.clear();
+        // The goal's conversation and command count go with it (iTerm2 eab34f50b).
+        self.messages.clear();
+        self.commands = 0;
         self.busy = false;
         self.stage = to;
         stopped
@@ -1086,8 +1089,6 @@ mod tests {
         assert_eq!((MIN_HEIGHT, BUSY_ALPHA), (130.0, 0.75));
     }
 
-    /// Task 7 fix: a feed that answers a reply's `execute` keeps the reply's append flag, and
-    /// later requests carry the model's call then its result.
     /// iTerm2 eab34f50b: the warning's Stop stops the session that asked; only Keep Going is remembered;
     /// a reply to a goal that stopped is dropped.
     #[test]
@@ -1106,15 +1107,20 @@ mod tests {
         assert_eq!(crate::ai_gate::silence_spec(&a).map(|s| s.never_remember), Some(vec![1]));
         // A goal that stopped has no request left to answer, even if a new goal starts.
         let mut s = running_session(Some(7));
+        s.messages.push(crate::ai_msg::Message::text(crate::ai_msg::Role::User, "x"));
+        s.commands = 4;
         assert!(s.awaits(7) && !s.awaits(8));
         let stopped = s.stop(Stage::GoalSetting);
         assert_eq!(stopped.cancel, Some(7));
         assert!(!s.awaits(7), "its late reply is dropped");
+        assert!(s.messages.is_empty() && s.commands == 0, "the goal's conversation and count are released");
         s.stage = Stage::Running;
         s.request = Some(9);
         assert!(!s.awaits(7) && s.awaits(9), "the next goal's reply is its own");
     }
 
+    /// Task 7 fix: a feed that answers a reply's `execute` keeps the reply's append flag, and
+    /// later requests carry the model's call then its result.
     #[test]
     fn a_feed_answer_keeps_the_append_flag_and_the_call() {
         use crate::ai_msg::{Body, CallId, FunctionCall, Message, Role};
