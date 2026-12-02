@@ -60,6 +60,10 @@ enum Req {
     PerTab,
     /// The attach list's `@tab_groups`.
     TabGroups,
+    /// `display -p '#{window_id}'` just before our select: if tmux is elsewhere, its echo is expected.
+    CurrentBeforeSelect { window: u32, id: u64 },
+    /// Our select-pane (it selects the pane's window too).
+    Selected(u64),
     Origins,
     TabColors,
     /// The attach list's `@hotkeys`.
@@ -373,6 +377,15 @@ pub struct Controller {
     initial_opened: bool,
     /// A kill-window went out for this session.
     killed_window: bool,
+    /// The attach list has been read: until then nothing is written to the window-state options,
+    /// or an empty value would erase what the session holds.
+    attach_read: bool,
+    /// %session-window-changed notifications still to ignore: each select we sent that moved tmux's
+    /// current window echoes one, and by then the UI has moved on (quick tab switching).
+    ignore_window_changes: u32,
+    /// Selects whose echo is counted, by id.
+    expecting_echo: BTreeSet<u64>,
+    next_select: u64,
     /// The attached session's current window as tmux last said, from its ordered stream.
     tmux_current: Option<u32>,
     /// Output dropped while a pane opens, scanned for what only Termurion keeps.
@@ -467,6 +480,10 @@ impl Controller {
             closed: BTreeSet::new(),
             initial_opened: false,
             killed_window: false,
+            attach_read: false,
+            ignore_window_changes: 0,
+            expecting_echo: BTreeSet::new(),
+            next_select: 0,
             tmux_current: None,
             dropped: Default::default(),
             origins: HashMap::new(),
@@ -698,6 +715,23 @@ impl Controller {
             Some(_) => vec![Action::Close(window)],
             None => Vec::new(),
         }
+    }
+
+    /// Termurion selects `pane` (its tab or pane took focus). The current window is read in the same
+    /// command list, which tmux runs without other clients' commands in between, and an echo is
+    /// expected only when the select moves tmux there. None sent when `command` is None (tmux 2.9).
+    pub fn select_pane(&mut self, pane: u32, command: Option<String>, gw: &mut Gateway) {
+        let Some(command) = command else { return };
+        let Some(window) = self.window_of(pane) else {
+            gw.send(&command, None, Flags::default());
+            return;
+        };
+        let id = self.next_select;
+        self.next_select += 1;
+        let tolerate = Flags { tolerate: true, ..Default::default() };
+        let d = self.tag(Req::CurrentBeforeSelect { window, id });
+        let s = self.tag(Req::Selected(id));
+        gw.send_list(vec![("display -p \"#{window_id}\"".to_string(), Some(d), tolerate), (command, Some(s), tolerate)], false);
     }
 
     pub fn kill_window(&mut self, window: u32, gw: &mut Gateway) {
@@ -1112,7 +1146,7 @@ impl Controller {
     /// buried indexes), each only when it changed; skipped while windows are opening.
     pub fn save_window_state(&mut self, groups: &[GroupState], gw: &mut Gateway) {
         let Some((s, _)) = self.session.clone() else { return };
-        if !self.openers.is_empty() {
+        if !self.openers.is_empty() || !self.attach_read {
             return;
         }
         use crate::tmux_persist::{option_command, WindowSettings};
@@ -1345,6 +1379,9 @@ impl Controller {
         self.groups_loaded = false;
         self.initial_opened = false;
         self.killed_window = false;
+        self.attach_read = false;
+        self.ignore_window_changes = 0;
+        self.expecting_echo.clear();
         self.tmux_current = None;
         self.dropped.reset();
         self.last_saved.remove("@per_tab_settings");
@@ -1399,6 +1436,19 @@ impl Controller {
         let mut out = Vec::new();
         match req {
             Req::Ignore => {}
+            Req::CurrentBeforeSelect { window, id } => {
+                // tmux sends no notification when the window is already current.
+                if ok && text.trim() != format!("@{window}") {
+                    self.ignore_window_changes += 1;
+                    self.expecting_echo.insert(id);
+                }
+            }
+            // tmux sends no notification for a select that failed (the pane is gone).
+            Req::Selected(id) => {
+                if self.expecting_echo.remove(&id) && !ok {
+                    self.ignore_window_changes = self.ignore_window_changes.saturating_sub(1);
+                }
+            }
             Req::ClientName => {
                 let me = text.trim();
                 if let (true, false, Some((s, _))) = (ok, me.is_empty(), self.session.clone()) {
@@ -1618,6 +1668,7 @@ impl Controller {
                 self.sessions = text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(id, name)| Some((id.strip_prefix('$')?.parse().ok()?, name.to_string()))).collect();
             }
             Req::ListWindows => {
+                self.attach_read = true;
                 let windows = tmux_windows::parse_windows(text, self.v(), self.tab_bug);
                 // Titles and groups of windows that no longer exist are forgotten (the next save
                 // writes the pruned set).
@@ -1965,6 +2016,11 @@ impl Controller {
                     // tmux's own word on its current window, before anything can ignore it. When it
                     // makes a window without -d this comes just before %window-add.
                     self.tmux_current = Some(window);
+                    // The echo of a select we sent: the UI has moved on since, so it is not acted on.
+                    if self.ignore_window_changes > 0 {
+                        self.ignore_window_changes -= 1;
+                        return Vec::new();
+                    }
                     if self.windows.contains_key(&window) {
                         return vec![Action::SelectWindow(window)];
                     }
@@ -2696,8 +2752,14 @@ mod tests {
         for reply in ["", "", "", "", "", "", mine.as_str(), "", "", "", "", ""] {
             r.answer(Some(reply));
         }
-        r.ctl.save_window_state(&state(vec![], vec![]), &mut r.gw);
-        assert_eq!(titles(&r.sent()).as_deref(), Some("1:t=bWluZQ=="), "only the new session's, and its hidden window's title kept");
+        // Its windows open (the list names @1), and only its own title is saved.
+        r.answer(Some("other\t@1\tzsh\t80\t24\tb25d,80x24,0,0,3\t*\t1\tb25d,80x24,0,0,3\toff"));
+        for _ in 0..6 {
+            r.answer(Some(""));
+        }
+        r.sent();
+        r.ctl.save_window_state(&state(vec![1], vec![(1, "mine".into())]), &mut r.gw);
+        assert_eq!(titles(&r.sent()).as_deref(), Some("1:t=bWluZQ=="), "only the new session's title");
     }
 
     /// Groups are saved as `@tab_groups` and read back with the tabs on the next attach; a group
@@ -2756,6 +2818,68 @@ mod tests {
         r.sent();
         r.ctl.save_tab_groups(&[], &mut r.gw);
         assert_eq!(r.sent(), "", "windows are still opening");
+    }
+
+    /// Two quick selects then the stale echo of the first: the UI stays on the last selected tab
+    /// and no select goes back to tmux. A select that fails leaves no echo to ignore (iTerm2 94a40e856).
+    #[test]
+    fn quick_selects_ignore_their_stale_echoes() {
+        let sel = |p: u32| crate::tmux_windows::select_pane_command(p, Some(3.1));
+        let mut r = opened();
+        r.ctl.windows.insert(1, vec![5]);
+        r.sent();
+        r.ctl.select_pane(0, sel(0), &mut r.gw);
+        r.ctl.select_pane(5, sel(5), &mut r.gw);
+        let sent = r.sent();
+        assert_eq!(sent.matches("select-pane").count(), 2, "{sent}");
+        // tmux was in @9, then @0 after the first select: both moves echo.
+        for reply in ["@9", "", "@0", ""] {
+            r.answer(Some(reply));
+        }
+        assert_eq!(r.ctl.ignore_window_changes, 2);
+        assert!(r.lines(&["%session-window-changed $0 @0"]).is_empty(), "stale: the UI is on the second tab");
+        assert!(r.lines(&["%session-window-changed $0 @1"]).is_empty());
+        assert_eq!(r.sent(), "", "nothing goes back to tmux");
+        // A later change, from another client, is acted on.
+        assert_eq!(r.lines(&["%session-window-changed $0 @0"]), vec![Action::SelectWindow(0)]);
+        // Already current: no echo is expected. A failed select takes back the one it counted.
+        r.ctl.select_pane(0, sel(0), &mut r.gw);
+        r.sent();
+        r.answer(Some("@0"));
+        r.answer(Some(""));
+        assert_eq!(r.ctl.ignore_window_changes, 0);
+        r.ctl.select_pane(5, sel(5), &mut r.gw);
+        r.sent();
+        r.answer(Some("@0"));
+        assert_eq!(r.ctl.ignore_window_changes, 1);
+        r.answer(None);
+        assert_eq!(r.ctl.ignore_window_changes, 0);
+        assert_eq!(r.lines(&["%session-window-changed $0 @0"]), vec![Action::SelectWindow(0)]);
+    }
+
+    /// The window-state options are not written before the attach list read them: the empty
+    /// values a %session-changed leaves behind would erase what the session holds.
+    #[test]
+    fn window_state_waits_for_the_attach_list() {
+        let groups = [GroupState { terminal: "pty-1".into(), windows: vec![], origin: (5, 6), size: Some(crate::tmux_persist::WinSize::Size(800, 600)), tab_titles: vec![] }];
+        let mut r = Rig::new();
+        r.lines(&["%session-changed $0 main"]);
+        r.sent();
+        r.ctl.save_window_state(&groups, &mut r.gw);
+        assert_eq!(r.sent(), "", "nothing before the list");
+        let mut r = opened();
+        r.sent();
+        r.ctl.save_window_state(&groups, &mut r.gw);
+        let sent = r.sent();
+        for o in ["@per_window_settings", "@per_tab_settings", "@buried_indexes"] {
+            assert!(sent.contains(o), "{o} in {sent}");
+        }
+        assert!(r.ctl.attach_read);
+        // Another session starts over.
+        r.lines(&["%session-changed $2 other"]);
+        r.sent();
+        r.ctl.save_window_state(&groups, &mut r.gw);
+        assert_eq!(r.sent(), "");
     }
 
     #[test]

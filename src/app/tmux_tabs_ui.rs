@@ -1561,8 +1561,8 @@ impl App {
             }
             if t.selected != mine {
                 t.selected = mine;
-                if let Some(cmd) = mine.and_then(|p| crate::tmux_windows::select_pane_command(p, t.hs.min)) {
-                    t.gw.send(&cmd, None, Default::default());
+                if let Some(p) = mine {
+                    t.ctl.select_pane(p, crate::tmux_windows::select_pane_command(p, t.hs.min), &mut t.gw);
                 }
             }
         }
