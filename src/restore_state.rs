@@ -392,8 +392,6 @@ mod tests {
         assert_eq!(arrangement::tmux_gateway(&bare.windows[0]["Session"]), None, "a flag with no session: a plain session");
     }
 
-    /// The loop ending on its own (the macOS stock Quit, a window manager closing everything) saves
-    /// the windows once: never after App::quit (quitting), a last-window close or a second copy (frozen).
     #[test]
     fn captured_output_checkmarks_are_saved_with_the_window() {
         let entry = |line: &str, state: bool, rows: i64| crate::captured::Captured { line: line.into(), values: vec!["v".into()], command: state.then(|| "open v".to_string()), state, abs_line: rows, mark: 9 };
@@ -414,6 +412,8 @@ mod tests {
         assert!(t.get(CAPTURED_KEY).is_none());
     }
 
+    /// The loop ending on its own (the macOS stock Quit, a window manager closing everything) saves
+    /// the windows once: never after App::quit (quitting), a last-window close or a second copy (frozen).
     #[test]
     fn the_exit_saves_once() {
         assert!(super::exit_saves(false, false), "the loop ends on its own: save");

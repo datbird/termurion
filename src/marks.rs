@@ -81,6 +81,9 @@ pub struct Mark {
     /// Where the command's output begins, set at 133;C for a command with text (iTerm2's
     /// `outputStart`, `MS:3359-3389`).
     pub output_start: Option<Anchor>,
+    /// The absolute line (lines scrolled off plus the grid line) where the output began, which
+    /// still says how much of it scrolled away once the mark's own row has.
+    pub output_abs: Option<i64>,
     /// The directory at the prompt's end.
     pub directory: Option<String>,
     /// The host and user shell integration reported at the prompt's end (Command Info's URL).
@@ -93,7 +96,7 @@ pub struct Mark {
 
 impl Mark {
     pub fn new(id: u32, kind: Kind) -> Mark {
-        Mark { id, kind, command: String::new(), code: None, start: None, end: None, aid: None, name: None, command_range: None, captured: Vec::new(), clear_count: 0, prompt_end: None, output_start: None, directory: None, host: None, user: None, line_style: false }
+        Mark { id, kind, command: String::new(), code: None, start: None, end: None, aid: None, name: None, command_range: None, captured: Vec::new(), clear_count: 0, prompt_end: None, output_start: None, output_abs: None, directory: None, host: None, user: None, line_style: false }
     }
 }
 
@@ -1744,6 +1747,7 @@ impl Screen {
                 let p = self.cursor_point();
                 let start_at = if p.column.0 > 0 { Point::new(p.line + 1, Column(0)) } else { Point::new(p.line, Column(0)) };
                 self.marks.output_start = self.anchor_at(cur, start_at);
+                let output_abs = self.term.primary_grid().scrolled_off() as i64 + i64::from(start_at.line.0);
                 self.marks.running = true;
                 // Nothing this command prints has been seen yet (`appendedTextSinceCommandExecuted`).
                 self.printed_at_output = self.term.printed;
@@ -1756,6 +1760,7 @@ impl Screen {
                     // iTerm2 marks output only for a command with text (`MS:3359-3389`).
                     if !text.is_empty() {
                         m.output_start = output_start;
+                        m.output_abs = Some(output_abs);
                     }
                 }
                 self.marks.last_command = Some(cur);

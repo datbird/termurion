@@ -457,7 +457,7 @@ mod tests {
             command_range: None,
             captured: Vec::new(),
             prompt_end: None,
-            output_start: None,
+            output_start: None, output_abs: None,
             directory: None,
             host: None,
             user: None,

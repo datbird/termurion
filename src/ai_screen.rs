@@ -292,12 +292,31 @@ impl Screen {
         if !is_prompt(&id) {
             return None;
         }
-        let line = marks.iter().find(|(_, m)| *m == id)?.0;
-        let start = self.resolve(self.marks.records.get(&id)?.output_start?)?;
-        let cursor = self.term.primary_grid().cursor.point;
-        let end = marks.iter().find(|(l, m)| *l > line && is_prompt(m)).map_or((cursor.line.0, cursor.column.0), |(l, _)| (*l, 0));
-        let top = -(self.term.primary_grid().history_size() as i32);
-        let first = start.line.0.max(top);
+        let record = self.marks.records.get(&id)?;
+        let abs_start = record.output_abs?;
+        let grid = self.term.primary_grid();
+        let top = -(grid.history_size() as i32);
+        // The mark's row, and where its output began while both are still in the buffer.
+        let line = marks.iter().find(|(_, m)| *m == id).map(|(l, _)| *l);
+        let start = line.and_then(|_| self.resolve(record.output_start?));
+        let (first, from_col, lost) = match start {
+            Some(p) => (p.line.0.max(top), p.column.0, 0),
+            // The start scrolled out: read from the top of the buffer and count what went (the
+            // rows scrolled off, less those history still holds).
+            None => (top, 0, ((grid.scrolled_off() as i64 - grid.history_size() as i64) - abs_start).max(0) as usize),
+        };
+        let cursor = grid.cursor.point;
+        let next = match line {
+            Some(l) => marks.iter().find(|(m_line, m)| *m_line > l && is_prompt(m)).map(|(l, _)| *l),
+            // The mark's row is gone: the output ends at the very next command's prompt, and
+            // when that has scrolled off too nothing of this output is left.
+            None => match self.marks.records.iter().filter(|(n, m)| **n > id && m.kind == Kind::Prompt).map(|(n, _)| *n).min() {
+                Some(n) => Some(marks.iter().find(|(_, m)| *m == n)?.0),
+                None if self.marks.last_command == Some(id) => None,
+                None => return None,
+            },
+        };
+        let end = next.map_or((cursor.line.0, cursor.column.0), |l| (l, 0));
         let mut last = if end.1 == 0 { end.0 - 1 } else { end.0 };
         let mut skipped = 0;
         while last >= first && skipped < MAX_CAPTURED_LINES && self.row_is_blank(last) {
@@ -308,9 +327,9 @@ impl Screen {
             return Some(String::new());
         }
         let kept_from = first.max(last - MAX_CAPTURED_LINES as i32 + 1);
-        let dropped = (kept_from - first) as usize;
-        let from_col = if kept_from == start.line.0 { start.column.0 } else { 0 };
-        let text = self.plain((kept_from, from_col), (last + 1, 0), Source::Main);
+        let dropped = lost + (kept_from - first) as usize;
+        let col = if kept_from == first { from_col } else { 0 };
+        let text = self.plain((kept_from, col), (last + 1, 0), Source::Main);
         Some(if dropped > 0 { format!("{}\n{text}", omitted_lines_note(dropped)) } else { text })
     }
 
@@ -324,14 +343,13 @@ impl Screen {
         if record.command.is_empty() {
             return None;
         }
-        let in_buffer = self.row_marks().iter().any(|(_, m)| *m == id);
         Some(Finished {
             mark: id,
             command: record.command.clone(),
             directory: record.directory.clone(),
             host: self.shell.host.clone(),
             user: self.shell.user.clone(),
-            output: if in_buffer { self.captured_output(id) } else { None },
+            output: self.captured_output(id),
         })
     }
 
@@ -454,6 +472,25 @@ mod tests {
     }
 
     #[test]
+    fn output_lost_to_scrollback_counts_as_omitted() {
+        let mut s = Screen::with_scrollback(40, 5, 10);
+        run(&mut s, "seq 100");
+        for n in 0..100 {
+            s.feed(format!("output {n}\r\n").as_bytes());
+        }
+        s.feed(b"\x1b]133;D;0\x07");
+        let id = s.marks.last_command.unwrap();
+        let out = s.finished_command(Some(id)).unwrap().output.expect("the tail survives");
+        let mut lines = out.lines();
+        let note = lines.next().unwrap();
+        let omitted: usize = note.trim_start_matches('[').split(' ').next().unwrap().parse().unwrap();
+        let kept = lines.count();
+        assert!(kept > 0 && kept < 100, "{kept}");
+        assert_eq!(omitted + kept, 100, "the kept and omitted lines add up to the whole output: {note}");
+        assert!(out.ends_with("output 99"));
+    }
+
+    #[test]
     fn a_finished_command_reads_its_own_mark() {
         let mut s = Screen::new(20, 10);
         s.feed(b"\x1b]7;file://box/home/me\x07");
@@ -470,7 +507,7 @@ mod tests {
         // A mark that is no longer in the buffer: the command is known if the record is, the
         // output is not, and the last command's output is never substituted (F32).
         let last = s.marks.last_command.unwrap();
-        s.marks.records.get_mut(&ls).unwrap().output_start = None;
+        s.marks.records.get_mut(&ls).unwrap().output_abs = None;
         assert_eq!(s.finished_command(Some(ls)).unwrap().output, None);
         assert_eq!(s.finished_command(Some(last)).unwrap().output.as_deref(), Some("/home"));
         assert_eq!(s.finished_command(Some(999)), None, "an unknown mark");
