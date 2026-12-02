@@ -75,7 +75,7 @@ muda = { version = "0.20", default-features = false }
 # Desktop notifications over the session bus (src/platform/linux/notify.rs): one shared connection.
 zbus = "5"
 # The hotkey window's X11 calls (src/platform/linux/hotkey.rs); already in the tree through arboard.
-x11rb = "0.13"
+x11rb = { version = "0.13", features = ["randr"] }
 secret-service = { version = "5", default-features = false, features = ["rt-async-io-crypto-rust"] }
 # A notification click's window activation on Wayland (src/platform/linux/activation.rs); all three
 # are already in the tree through winit.

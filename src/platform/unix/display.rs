@@ -1,11 +1,28 @@
 //! Windows-only extras: the display-change subclass and the DWM backdrop have no Unix meaning.
-//! winit raises its own events for monitor changes, and the compositor draws any blur.
+//! winit raises no event for a monitor coming or going, so `watch_changes` listens (macOS screen
+//! parameters notification, X11 RandR); the compositor draws any blur.
 
-/// Nothing tells the app that a monitor came or went.
-pub const REPORTS_CHANGES: bool = false;
+static ON_CHANGE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 
-/// winit reports display changes on Unix, so there is no hook to register.
-pub fn on_change(_f: Box<dyn Fn() + Send + Sync>) {}
+/// What to call when the monitors changed. Set once; nothing is heard until `watch_changes`.
+pub fn on_change(f: Box<dyn Fn() + Send + Sync>) {
+    let _ = ON_CHANGE.set(f);
+}
+
+/// A monitor change was heard (macOS observer, X11 RandR): the same callback Windows' subclass runs.
+pub fn changed() {
+    if let Some(f) = ON_CHANGE.get() {
+        f();
+    }
+}
+
+/// Starts the per-OS listener, once. Zero cost until a caller has something to protect.
+pub fn watch_changes() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::platform::macos::display_watch::watch();
+    #[cfg(not(target_os = "macos"))]
+    return crate::platform::linux::display_watch::watch();
+}
 
 /// No subclass is installed; false says so.
 pub fn watch(_hwnd: isize) -> bool {

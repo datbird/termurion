@@ -1807,7 +1807,7 @@ impl App {
     }
 }
 
-/// How often locked windows look at the monitors where the OS does not say they changed (Unix).
+/// How often locked windows look at the monitors where no change event can be had (fallback only).
 const LOCATION_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl App {
@@ -1861,7 +1861,7 @@ impl App {
         let Some(g) = self.gpu.as_ref() else { return };
         self.loc_lock = crate::lock_location::LockLocation::take(Self::location_rect(g), &Self::location_displays(g), whole);
         if self.loc_lock.is_some() {
-            self.loc_poll = Some(Instant::now() + LOCATION_LOOK);
+            self.location_listen();
         }
     }
 
@@ -1960,8 +1960,21 @@ impl App {
         }
     }
 
-    /// Where the OS tells nothing of a monitor change (Unix), a window with a lock looks at the
-    /// monitors every few seconds, and only while one is held. The next time it needs to run.
+    /// Starts hearing monitor changes when the first lock is taken (nothing listens before that).
+    /// A session that cannot deliver them (no RandR) falls back to looking, logged once.
+    fn location_listen(&mut self) {
+        if self.loc_watch.is_none() {
+            let heard = crate::platform::display::watch_changes();
+            if !heard {
+                eprintln!("Lock Location cannot hear monitor changes here; it looks every {} s while a lock is held", LOCATION_LOOK.as_secs());
+            }
+            self.loc_watch = Some(heard);
+        }
+    }
+
+    /// Locked windows are put back when the displays change (an event). Only where the session
+    /// cannot deliver that event do they look at the monitors every few seconds, and only while a
+    /// lock is held. The next time it needs to run.
     pub(super) fn location_tick(&mut self) -> Option<Instant> {
         let now = Instant::now();
         if self.loc_due.is_some_and(|t| now >= t) {
@@ -1971,7 +1984,7 @@ impl App {
         let any = self.loc_lock.is_some() || self.windows.parked().any(|(_, s)| s.loc_lock.is_some());
         if !any {
             self.loc_poll = None;
-        } else if !crate::platform::display::REPORTS_CHANGES {
+        } else if self.loc_watch == Some(false) {
             let due = *self.loc_poll.get_or_insert(now + LOCATION_LOOK);
             if now >= due {
                 self.loc_poll = Some(now + LOCATION_LOOK);
@@ -1982,7 +1995,7 @@ impl App {
                 }
             }
         }
-        [self.loc_due, self.loc_poll.filter(|_| !crate::platform::display::REPORTS_CHANGES)].into_iter().flatten().min()
+        [self.loc_due, self.loc_poll.filter(|_| self.loc_watch == Some(false))].into_iter().flatten().min()
     }
 
     /// A window restored from an arrangement takes its lock back, dormant, and gets its first
@@ -1995,7 +2008,7 @@ impl App {
         }
         self.loc_lock = Some(lock);
         self.loc_due = Some(Instant::now() + std::time::Duration::from_millis(250));
-        self.loc_poll = Some(Instant::now() + LOCATION_LOOK);
+        self.location_listen();
     }
 }
 

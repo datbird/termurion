@@ -13,7 +13,9 @@ const SUBCLASS_ID: usize = 0x7A4E;
 static ON_CHANGE: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 
 /// The window subclass hears display changes.
-pub const REPORTS_CHANGES: bool = true;
+pub fn watch_changes() -> bool {
+    true
+}
 
 /// What to call (from the UI thread) when the monitors or a work area changed. Set once.
 pub fn on_change(f: Box<dyn Fn() + Send + Sync>) {

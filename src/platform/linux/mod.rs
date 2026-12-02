@@ -2,6 +2,7 @@
 
 pub mod activation;
 pub mod app_entry;
+pub mod display_watch;
 pub mod hotkey;
 pub mod notify;
 pub mod proc_table;

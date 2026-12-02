@@ -941,7 +941,7 @@ section = "Startup"
 label = "Restore windows to same desktops"
 type = "bool"
 default = true
-help = "When windows are restored at launch, each goes back to the virtual desktop it was on, if that desktop still exists. On by default (iTerm2 73b4492f1): the first launch that puts a restored window on another desktop explains it once. Windows only: Linux and macOS have no desktop manager Termurion can ask yet, so Restore windows to same desktops is not available on those systems yet and this does nothing there."
+help = "When windows are restored at launch, each goes back to the virtual desktop it was on, if that desktop still exists. On by default (iTerm2 73b4492f1): the first launch that puts a restored window on another desktop explains it once. A choice made under an older build that left the box unticked was not stored (it was the default), so it reads as never chosen. Windows only: Linux and macOS have no desktop manager Termurion can ask yet, so Restore windows to same desktops is not available on those systems yet and this does nothing there."
 
 [[setting]]
 key = "AlwaysOpenWindowAtStartup"

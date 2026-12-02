@@ -1721,6 +1721,8 @@ pub struct App {
     /// look at the monitors where the OS tells nothing (Unix).
     loc_due: Option<Instant>,
     loc_poll: Option<Instant>,
+    /// Whether monitor change events are being heard (None: not asked yet, asked at the first lock).
+    loc_watch: Option<bool>,
     /// The setting is confirmed (the warning answered); the warning shows only while it is not.
     ui_element_confirmed: bool,
     /// Termurion is acting as a UI element now (`presence::is_ui_element`).
@@ -3173,6 +3175,7 @@ pub fn run() {
         display_due: None,
         loc_due: None,
         loc_poll: None,
+        loc_watch: None,
         ui_element_confirmed,
         ui_element_now: false,
         tray_on: false,
