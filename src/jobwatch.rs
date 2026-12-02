@@ -64,6 +64,16 @@ pub fn snapshot(roots: &[u32], cache: &mut Cache) -> Result<Vec<Proc>, String> {
     snapshot_trees(roots, &[], cache).map(|(procs, _)| procs)
 }
 
+/// The folder of the shell the person is typing into under the session's shell `root`
+/// (`proctree::foreground_shell`), as the system reads it now. None where the system cannot say.
+/// A table read and a few process reads: for a new session's folder, never a frame or an output.
+pub fn foreground_shell_dir(root: u32) -> Option<std::path::PathBuf> {
+    let procs = snapshot(&[root], &mut Cache::default()).ok()?;
+    let line = |p: &Proc| p.cmdline.clone().or_else(|| proc_table::open(p.pid).and_then(|h| h.cmdline()));
+    let shell = proctree::foreground_shell(&procs, root, &line)?;
+    proc_table::cwd_of(shell)
+}
+
 /// Each shell's whole tree, the shell first.
 pub type Trees = HashMap<u32, Vec<Proc>>;
 

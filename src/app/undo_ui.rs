@@ -25,6 +25,12 @@ impl Undone {
     }
 }
 
+/// A close whose shells ended after the undo timeout and whose sessions are in archive files:
+/// Undo Close opens them from there (iTerm2 4acdd013c).
+pub(super) struct ArchivedUndo {
+    pub paths: Vec<PathBuf>,
+}
+
 /// A close in progress: the panes it takes, collected by `close_pane`.
 pub(super) struct Capture {
     kind: Kind,
@@ -94,6 +100,14 @@ impl App {
     /// The shells of closes past their deadline end now.
     pub(super) fn expire_undo(&mut self) -> Option<Instant> {
         for gone in self.undo.expire(Instant::now()) {
+            // A close whose sessions were all archived stays undoable from the archives.
+            let ids: Vec<u64> = gone.panes().map(|p| p.id).collect();
+            if let Some(paths) = undo_close::archives_of(&ids, |id| self.archive_paths.get(&id).cloned()) {
+                self.undo_archived.push(ArchivedUndo { paths });
+            }
+            for id in ids {
+                self.archive_paths.remove(&id);
+            }
             self.end_undone(gone);
         }
         self.undo.next_deadline()
@@ -152,7 +166,9 @@ impl App {
 
     /// Shell > Undo Close.
     pub(super) fn undo_close(&mut self) {
-        let Some(entry) = self.undo.pop(Instant::now()) else { return };
+        let Some(entry) = self.undo.pop(Instant::now()) else {
+            return self.undo_close_from_archives();
+        };
         match entry {
             Undone::Session { pane, tab, window } => {
                 let id = pane.id;
@@ -206,6 +222,19 @@ impl App {
         self.show_restored();
         self.relayout();
         self.redraw();
+    }
+}
+
+impl App {
+    /// Shell > Undo Close when nothing alive waits: the newest close whose sessions were archived
+    /// comes back from its archive files, as sessions with no shell. It opens in a window of its
+    /// own, whatever tab it came from. Closing it again reuses its archive.
+    fn undo_close_from_archives(&mut self) {
+        let Some(entry) = self.undo_archived.pop() else { return };
+        // Each archive opens through Restore Archive's own gate: a bounded read, counted windows.
+        for path in entry.paths {
+            self.restore_archive(Some(path));
+        }
     }
 }
 

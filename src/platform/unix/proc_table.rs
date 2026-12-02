@@ -4,9 +4,9 @@
 use std::time::Duration;
 
 #[cfg(target_os = "linux")]
-pub use crate::platform::linux::proc_table::{open, rows, rows_under, Opened};
+pub use crate::platform::linux::proc_table::{cwd_of, open, rows, rows_under, Opened};
 #[cfg(target_os = "macos")]
-pub use crate::platform::macos::proc_table::{open, rows, rows_under, Opened};
+pub use crate::platform::macos::proc_table::{cwd_of, open, rows, rows_under, Opened};
 
 /// Sleeps `gap`. Unix cannot wait on a process that is not our child, so a job's end is seen at
 /// the next look, at most `jobwatch::FAST` later.
@@ -45,6 +45,21 @@ mod tests {
         assert_eq!(join_argv::<&str>(&[]), "");
         assert_eq!(split_nul(b"sh\0-c\0sleep 5\0"), vec!["sh", "-c", "sleep 5"]);
         assert!(split_nul(b"").is_empty());
+    }
+
+    /// A shell's folder is read from the system: a process started in a folder reports it.
+    #[test]
+    fn cwd_of_reads_a_process_folder() {
+        let td = crate::test_tmp::TempDir::new("cwd-of");
+        let judged = crate::localfs::judge(td.path()).expect("a temp folder is local");
+        let mut cmd = std::process::Command::new("sleep");
+        crate::localfs::set_cwd(&mut cmd, &judged);
+        let mut child = cmd.arg("30").spawn().expect("sleep starts");
+        let got = crate::platform::proc_table::cwd_of(child.id());
+        let _ = child.kill();
+        let _ = child.wait();
+        let resolve = |p: std::path::PathBuf| crate::localfs::judge(p).and_then(|j| crate::localfs::canonicalize(&j)).map(|j| j.into_path_buf());
+        assert_eq!(got.and_then(resolve), resolve(td.path().to_path_buf()));
     }
 
     #[test]

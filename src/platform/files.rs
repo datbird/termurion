@@ -13,6 +13,12 @@ use super::unix::files as imp;
 #[cfg(windows)]
 use super::windows::files as imp;
 
+/// Makes a folder, and the ones above it that are missing, that only this user can open where the OS
+/// has such a mode (0700 on Unix; on Windows the folder inherits the profile folder's access list).
+pub fn create_private_dir_all(p: &LocalPath) -> io::Result<()> {
+    imp::create_private_dir_all(p)
+}
+
 /// Opens the entry itself with the options `configure` sets; the reparse point is never followed
 /// (`FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS` are always set, last). Unix does not
 /// open this way yet and says so.

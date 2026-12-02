@@ -370,6 +370,10 @@ pub struct Term<T> {
     /// Termurion patch: counts whole-value kitty keyboard mode writes (`CSI = flags ; 1 u`).
     pub kitty_whole_replaces: u64,
 
+    /// Termurion patch 49: counts scroll regions a program set (DECSTBM that took effect), so a
+    /// restored session can tell its saved region from one set since.
+    pub scroll_region_sets: u64,
+
     /// Termurion: the emulation level (100 to 500) device attributes report.
     pub emulation_level: u16,
 
@@ -599,6 +603,7 @@ impl<T> Term<T> {
             keyboard_mode_stack: Default::default(),
             modify_other_keys: 0,
             kitty_whole_replaces: 0,
+            scroll_region_sets: 0,
             emulation_level: 500,
             da1_clipboard: true,
             alternate_scroll_allowed: true,
@@ -935,6 +940,58 @@ impl<T> Term<T> {
         let region = mem::replace(&mut self.scroll_region, Line(0)..Line(lines as i32));
         self.scroll_up_relative(Line(0), rows);
         self.scroll_region = region;
+    }
+
+    /// Termurion patch: iTerm2's `moveScreenContentToBottom`. Inserts blank rows at the top of the
+    /// main screen so the cursor and everything above it move toward the bottom row. Only empty
+    /// rows below the content (and the cursor's row) are given up, the history is untouched, and
+    /// a row's marks move with it. Does nothing in the alternate screen. Returns the rows moved.
+    pub fn move_screen_content_to_bottom(&mut self) -> usize {
+        if self.mode.contains(TermMode::ALT_SCREEN) {
+            return 0;
+        }
+        let lines = self.screen_lines();
+        let last = (0..lines)
+            .rev()
+            .find(|&l| (0..self.columns()).any(|c| !self.grid[Line(l as i32)][Column(c)].is_empty()))
+            .map_or(0, |l| l + 1);
+        let used = last.max(self.grid.cursor.point.line.0.max(0) as usize + 1);
+        let delta = lines.saturating_sub(used);
+        if delta == 0 {
+            return 0;
+        }
+        let region = mem::replace(&mut self.scroll_region, Line(0)..Line(lines as i32));
+        self.scroll_down_relative(Line(0), delta);
+        self.scroll_region = region;
+        self.grid.cursor.point.line += delta;
+        delta
+    }
+
+    /// Termurion patch: scrolls the whole main screen up `lines` rows into the history, whatever
+    /// the scroll region, and moves the cursor up with its text (a restored session's screen
+    /// slides back to the rows it was saved on). Returns the rows moved.
+    pub fn slide_screen_up(&mut self, lines: usize) -> usize {
+        let rows = self.screen_lines();
+        let lines = lines.min(rows.saturating_sub(1));
+        if lines == 0 || self.mode.contains(TermMode::ALT_SCREEN) {
+            return 0;
+        }
+        let region = mem::replace(&mut self.scroll_region, Line(0)..Line(rows as i32));
+        self.scroll_up_relative(Line(0), lines);
+        self.scroll_region = region;
+        self.grid.cursor.point.line = Line((self.grid.cursor.point.line.0 - lines as i32).max(0));
+        lines
+    }
+
+    /// Termurion patch: puts a scroll region back (a restored program's), with the cursor where it
+    /// is. The bottom is held to the screen and the region to at least two rows, as DECSTBM does.
+    pub fn restore_scroll_region(&mut self, top: usize, bottom: usize) {
+        let rows = self.screen_lines();
+        let bottom = bottom.min(rows);
+        if top + 1 >= bottom {
+            return;
+        }
+        self.scroll_region = Line(top as i32)..Line(bottom as i32);
     }
 
     /// Termurion patch: the history splices since the last call, oldest first. Absolute row
@@ -3291,6 +3348,7 @@ impl<T: EventListener> Handler for Term<T> {
         let screen_lines = Line(self.screen_lines() as i32);
         self.scroll_region.start = cmp::min(start, screen_lines);
         self.scroll_region.end = cmp::min(end, screen_lines);
+        self.scroll_region_sets = self.scroll_region_sets.wrapping_add(1);
         self.goto(0, 0);
     }
 

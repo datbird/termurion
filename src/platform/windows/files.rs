@@ -18,6 +18,12 @@ pub fn open_unfollowed(p: &Unfollowed, configure: impl FnOnce(&mut OpenOptions))
     options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS).open(p.path())
 }
 
+/// Makes a folder and the ones above it that are missing. A folder under the user's own profile
+/// inherits that folder's access list, which holds this user, the administrators and the system.
+pub fn create_private_dir_all(p: &LocalPath) -> io::Result<()> {
+    std::fs::DirBuilder::new().recursive(true).create(p.path())
+}
+
 /// Makes a NEW file at the entry, readable and writable by this user alone: owned by the user's SID
 /// (an elevated token would own it as Administrators) with a protected DACL of one allow entry for
 /// that SID (nothing inherited), `CREATE_NEW` so an existing entry (a

@@ -171,6 +171,15 @@ impl App {
                     c.insert("Row".into(), Value::Integer(row as i64));
                     c.insert("Column".into(), Value::Integer(col as i64));
                     t.insert(arrangement::CURSOR_KEY.into(), Value::Table(c));
+                    // A running program's scroll region comes back with the program (main screen only).
+                    let term = s.term();
+                    let region = term.scroll_region();
+                    if contents.restoring()
+                        && !term.mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+                        && let Some(r) = arrangement::scroll_region_value((region.start.0.max(0) as usize, region.end.0.max(0) as usize), grid.screen_lines())
+                    {
+                        t.insert(arrangement::SCROLL_REGION_KEY.into(), r);
+                    }
                 }
                 Some((arrangement::STYLED_KEY, crate::restore_state::cap_lines(&text, n).to_string()))
             }
@@ -710,6 +719,7 @@ impl App {
                 _ => arrangement::folder_for(&session, ssh),
             });
             let mut launched = true;
+            let mut reattached = false;
             // Where a new shell starts, for the command that resumes an agent conversation.
             let launch_dir = match &self.start_dir_override {
                 Some(arrangement::Folder::Forced(d)) => Some(d.clone()),
@@ -739,6 +749,7 @@ impl App {
                 Some((host_id, pid, since)) => match self.attach_pane(area, guid.as_deref(), host_id, pid, since, super::restore_ui::saved_cookie(&session)) {
                     Ok(id) => {
                         launched = false;
+                        reattached = true;
                         gateway_back = arrangement::tmux_gateway(&session);
                         Some(id)
                     }
@@ -836,6 +847,11 @@ impl App {
                             p.screen().stage_captured(crate::restore_state::load_captured(&session));
                             let grays = crate::restore_state::banner_grays(p.screen().palette.bg);
                             p.screen().feed_restored_sized(text, arrangement::saved_cursor(&session), banner.map(|b| (b, grays)), arrangement::saved_grid(&session));
+                            // The program that set a scroll region is the one that came back; a new
+                            // shell in its place starts with none.
+                            if reattached && let (Some(region), Some(size)) = (arrangement::saved_scroll_region(&session), arrangement::saved_grid(&session)) {
+                                p.screen().restore_scroll_region(region, arrangement::usable_saved_grid(size));
+                            }
                         } else if let Some(text) = arrangement::contents(&session) {
                             // The saved text comes back as the session's history, as plain text.
                             p.screen().feed_inert(&format!("{text}\n"));
@@ -1343,6 +1359,26 @@ mod tests {
         let groups: Vec<Option<&str>> = back.iter().map(|(_, g)| g.as_ref().map(|g| g.id.as_str())).collect();
         let pinned: Vec<bool> = back.iter().map(|(p, _)| *p).collect();
         assert_eq!(tab_groups::canonical_order(&groups, &pinned), vec![2, 0, 1], "settled, the pinned tab comes first");
+    }
+
+    /// The Assign Profile offer saves into a named arrangement, finding the session there by its
+    /// GUID: it shows only for a saved arrangement whose session has one (iTerm2 3d86c8d51 stopped
+    /// offering a save under a nil name). Termurion ties it to `from`, built from both.
+    #[test]
+    fn assign_profile_is_offered_only_for_a_saved_arrangement() {
+        assert_eq!(broken_profile_buttons(true), [ASSIGN_PROFILE]);
+        assert!(broken_profile_buttons(false).is_empty(), "no arrangement name, nothing to save to");
+        let mut with_guid = toml::Table::new();
+        with_guid.insert("Session GUID".into(), Value::String("g".into()));
+        let with = Value::Table(with_guid);
+        let without = Value::Table(toml::Table::new());
+        let offered = |name: Option<&str>, session: &Value| name.zip(arrangement::session_guid(session)).is_some();
+        assert!(offered(Some("Work"), &with));
+        assert!(!offered(None, &with), "a session restored without an arrangement name");
+        assert!(!offered(Some("Work"), &without), "a session with no GUID to find it by");
+        let me = include_str!("arrange_ui.rs");
+        assert!(me.contains("let from = name.zip(arrangement::session_guid(session)).map(|(n, g)| (n.to_string(), g));"));
+        assert!(me.contains("broken_profile_buttons(from.is_some())"));
     }
 
     /// The arrangement announcements' texts, buttons and ids (`NC:115-129`, `NC:266-298`,

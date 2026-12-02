@@ -198,12 +198,12 @@ impl App {
             Outcome::Close => self.close_pane(id, event_loop),
             Outcome::Keep { offer_restart } => {
                 if offer_restart {
-                    self.offer_restart(id);
+                    self.offer_restart_at_end(id);
                 }
             }
             // Programs the shell left running: the timer never ends them unasked, so the
             // offer shows instead and its Restart button asks (B7).
-            Outcome::RestartAfter(_) if !left.is_empty() => self.offer_restart(id),
+            Outcome::RestartAfter(_) if !left.is_empty() => self.offer_restart_at_end(id),
             Outcome::RestartAfter(delay) => {
                 // A pane that keeps ending stops restarting and offers instead (P11).
                 let now = Instant::now();
@@ -227,6 +227,16 @@ impl App {
             }
         }
         self.redraw();
+    }
+
+    /// The restart offer for a session that just ended. It covers the top rows of the pane, so a
+    /// short program's output goes down first, below the offer, but only when the offer is shown
+    /// (iTerm2 289681483, d6b55e7a6: a suppressed offer leaves the text where it was).
+    fn offer_restart_at_end(&mut self, id: PaneId) {
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.own_mut().move_content_to_bottom();
+        }
+        self.offer_restart(id);
     }
 
     /// The restart offer: "Session ended (command exited). Restart it?" (`NC:318-327`).

@@ -23,6 +23,20 @@ pub fn local_base() -> PathBuf {
     local_base_from(std::env::var("XDG_STATE_HOME").ok().as_deref(), home_dir().as_deref())
 }
 
+/// The user data base for this OS: `$XDG_DATA_HOME` (absolute) else `~/.local/share` on Linux,
+/// and the Application Support folder on macOS (where data and settings share one base).
+pub fn data_base() -> PathBuf {
+    data_base_from(std::env::var("XDG_DATA_HOME").ok().as_deref(), home_dir().as_deref())
+}
+
+/// `data_base`'s pure choice over the XDG variable and home.
+pub fn data_base_from(xdg: Option<&str>, home: Option<&Path>) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        return config_base_from(None, home);
+    }
+    xdg_or(xdg, home, ".local/share")
+}
+
 /// The pure choice over the XDG variable and home, so a test can feed both. macOS ignores XDG.
 pub fn config_base_from(xdg: Option<&str>, home: Option<&Path>) -> PathBuf {
     if cfg!(target_os = "macos") {

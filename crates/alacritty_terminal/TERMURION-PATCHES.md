@@ -285,4 +285,12 @@ test data) is left out. Changes:
     (`CSI = flags ; 1 u` via `Handler::set_keyboard_mode` with `Replace`), excluding push, pop,
     merge modes (2 and 3), alternate-screen swaps, and `clear_keyboard_modes` (local resets).
 
+49. `term/mod.rs`: session lifecycle helpers. `Term::move_screen_content_to_bottom` (iTerm2's
+    `moveScreenContentToBottom`: blank rows go in at the top of the main screen, only empty rows below
+    the content are given up, marks move with their rows), `Term::slide_screen_up` (scrolls the whole
+    main screen up into the history and moves the cursor with it, so a restored session returns to
+    the rows it was saved on) and `Term::restore_scroll_region` (sets a saved scroll region without
+    homing the cursor). `Term.scroll_region_sets` counts the regions a program set (DECSTBM that took
+    effect), so a restored session can tell its saved region from one set since.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

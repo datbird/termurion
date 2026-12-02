@@ -28,6 +28,12 @@ pub(crate) fn stat_id(st: &libc::stat) -> (u32, u64) {
     (((dev >> 32) ^ dev) as u32, st.st_ino as u64)
 }
 
+/// Makes a folder and the ones above it that are missing, mode 0700 (this user alone).
+pub fn create_private_dir_all(p: &LocalPath) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(p.path())
+}
+
 /// Opens the entry itself without following a symbolic link (`O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`).
 pub fn open_unfollowed(p: &Unfollowed, configure: impl FnOnce(&mut OpenOptions)) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;

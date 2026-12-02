@@ -220,6 +220,31 @@ struct BidiEntry {
 /// The most bytes ENQ answers (a profile's Answerback String is cut to this).
 pub const ANSWERBACK_MAX: usize = 256;
 
+/// How long after a restore the screen still slides back when the window is fit to it. The fit
+/// comes within a moment of the restore; a resize minutes later is the person's own.
+pub(crate) const RESTORE_FIT_WINDOW: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A restored session's screen as it was right after it was fed (iTerm2 9db0ed4b7, e33fa985a): a
+/// restored session is made at the wrong size and fit to its window later, and every resize can
+/// slide the content over the history or drop the program's scroll region.
+#[derive(Clone, Debug)]
+pub(crate) struct RestoreFit {
+    /// The cursor's line counted from the oldest history row: a resize slide keeps it.
+    pub abs_line: i64,
+    /// The cursor's row on the screen, and the screen's height, as restored.
+    pub line: i32,
+    pub rows: usize,
+    pub cols: usize,
+    /// Whether the screen still slides back (until output moves the cursor's line).
+    pub slide: bool,
+    /// The running program's scroll region as saved (top, bottom), put back when the screen is the
+    /// saved size again and nothing has set one since.
+    pub region: Option<(usize, usize)>,
+    /// `Term::scroll_region_sets` when the restore was fed: another count means a program set one.
+    pub region_sets: u64,
+    pub until: std::time::Instant,
+}
+
 pub struct Screen {
     pub(crate) term: Term<Listener>,
     /// What the live selection is beyond alacritty's own: its mode, column window and anchor.
@@ -269,6 +294,9 @@ pub struct Screen {
     /// the width the pane had when it was fed. A narrowing cuts that row's fill (`cut_bar_tail`)
     /// while the row still shows that text; once written over it is forgotten.
     pub(crate) restored_bar: Option<(i64, String)>,
+    /// Where a restored session's screen stood right after it was fed, until the window has been
+    /// fit (`RestoreFit`); None once it has, or when nothing was restored.
+    pub(crate) restore_fit: Option<RestoreFit>,
     /// A fixed clock for row stamps (tests); None uses the time.
     clock: Option<u32>,
     /// Inline images, by id.
@@ -893,6 +921,7 @@ impl Screen {
             pty_backed: false,
             tmux_pane: false,
             restored_bar: None,
+            restore_fit: None,
             clock: None,
             images: crate::images::Store::default(),
             downloads: Vec::new(),
@@ -1256,6 +1285,7 @@ impl Screen {
         self.term.set_grow_keeps_rows(self.pty_backed);
         self.cut_bar_tail(cols);
         self.term.resize(GridSize { cols, rows });
+        self.restore_fit_after_resize(cols, rows);
         // The watched pane moved: any output counts again.
         self.term.print_watch = None;
         // A selection of blank cells only is nothing to copy (754761537).
@@ -1266,6 +1296,63 @@ impl Screen {
         // Reflow moved rows: triggers go on from the cursor.
         self.triggers_from_cursor();
         self.composer_rows_moved();
+    }
+
+    /// Arms the restore fit for a screen that was just fed restored contents (see `RestoreFit`).
+    pub(crate) fn arm_restore_fit(&mut self) {
+        let g = self.term.grid();
+        let abs_line = g.history_size() as i64 + i64::from(g.cursor.point.line.0);
+        self.restore_fit = Some(RestoreFit { abs_line, line: g.cursor.point.line.0, rows: g.screen_lines(), cols: g.columns(), slide: true, region: None, region_sets: self.term.scroll_region_sets, until: std::time::Instant::now() + RESTORE_FIT_WINDOW });
+    }
+
+    /// Asks for the saved scroll region to come back when the screen is `size` (columns, rows)
+    /// again: the running program set it, and every resize since the restore reset it (iTerm2
+    /// e33fa985a). A restored session that is not reattached to its program never calls this.
+    pub fn restore_scroll_region(&mut self, region: (usize, usize), size: (usize, usize)) {
+        let until = std::time::Instant::now() + RESTORE_FIT_WINDOW;
+        let region_sets = self.term.scroll_region_sets;
+        let fit = self.restore_fit.get_or_insert(RestoreFit { abs_line: 0, line: 0, rows: size.1, cols: size.0, slide: false, region: None, region_sets, until });
+        fit.region = Some(region);
+        let (cols, rows) = (self.term.columns(), self.term.screen_lines());
+        self.restore_fit_after_resize(cols, rows);
+    }
+
+    /// After a resize while a restore waits for its fit: if only a resize slide moved the content
+    /// (the cursor's line counted from the top of the history is where it was, and the screen is
+    /// not taller than the saved one), the screen goes back up by the slide so the content is on
+    /// the rows it had when it was saved (iTerm2 9db0ed4b7). Then the saved scroll region comes
+    /// back if the screen is the saved size and no program set a region since (e33fa985a).
+    fn restore_fit_after_resize(&mut self, cols: usize, rows: usize) {
+        let Some(mut fit) = self.restore_fit.take() else { return };
+        if std::time::Instant::now() >= fit.until {
+            return;
+        }
+        let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let g = self.term.grid();
+        let abs = g.history_size() as i64 + i64::from(g.cursor.point.line.0);
+        if fit.slide {
+            if alternate || abs != fit.abs_line {
+                // Output arrived, or lines were rewrapped: not a slide, so leave it.
+                fit.slide = false;
+            } else if rows <= fit.rows && g.cursor.point.line.0 > fit.line {
+                let by = (g.cursor.point.line.0 - fit.line) as usize;
+                self.term.slide_screen_up(by);
+            }
+        }
+        if let Some((top, bottom)) = fit.region
+            && !alternate
+        {
+            if self.term.scroll_region_sets != fit.region_sets {
+                // A program set one since the restore: its own stands.
+                fit.region = None;
+            } else if (cols, rows) == (fit.cols, fit.rows) {
+                self.term.restore_scroll_region(top, bottom);
+                fit.region = None;
+            }
+        }
+        if fit.slide || fit.region.is_some() {
+            self.restore_fit = Some(fit);
+        }
     }
 
     /// Whether the live selection covers nothing but blank default cells (iTerm2's nulls: no
@@ -1685,6 +1772,8 @@ impl Screen {
     /// The user sent keys: the next printed character shows where they went (`echo_at`).
     pub fn note_typed(&mut self) {
         self.term.echo_armed = true;
+        // Whatever this starts (ssh, say) can make the next OSC 7 come from another machine.
+        self.shell.osc7_window = false;
     }
 
     /// What the menu bar reads from this screen and output can change. Cheap on purpose: it
@@ -3260,6 +3349,8 @@ impl Screen {
         self.shell.host = None;
         self.shell.user = None;
         self.shell.host_local = None;
+        self.shell.host_verified = false;
+        self.shell.osc7_window = false;
         self.shell.machine_id = None;
         self.marks.program_ended();
         self.restart_scanner();
@@ -5303,6 +5394,44 @@ mod tests {
         let mut light = Screen::new(20, 4);
         light.palette.bg = Rgb { r: 250, g: 250, b: 240 };
         assert_eq!(light.feed(b"\x1b[?996n"), b"\x1b[?997;2n");
+    }
+
+    /// A program's color change is remembered against the profile it was made under only as long as
+    /// that profile is the session's: a switch to another profile, or an edit of the profile's own
+    /// color, and the reset (OSC 110, 111) gives the colors the session has now, never the old ones
+    /// (iTerm2 3e8113c81, 289ba7d43). Termurion keeps no saved copy of the profile's color: the
+    /// screen's palette is the baseline, and a reset only drops the program's override.
+    #[test]
+    fn a_color_reset_gives_the_profile_the_session_has_now() {
+        let ask = |s: &mut Screen, code: u8| String::from_utf8(s.feed(format!("\x1b]{code};?\x07").as_bytes())).unwrap();
+        let hex = |c: Rgb| format!("rgb:{0:02x}{0:02x}/{1:02x}{1:02x}/{2:02x}{2:02x}", c.r, c.g, c.b);
+        let palette = |fg: Rgb, bg: Rgb| {
+            let mut p = Palette::default();
+            p.fg = fg;
+            p.bg = bg;
+            p
+        };
+        let (a_fg, a_bg) = (Rgb { r: 1, g: 2, b: 3 }, Rgb { r: 10, g: 0, b: 0 });
+        let (b_fg, b_bg) = (Rgb { r: 4, g: 5, b: 6 }, Rgb { r: 0, g: 20, b: 0 });
+        let mut s = Screen::new(20, 4);
+        s.set_palette(palette(a_fg, a_bg));
+        s.feed(b"\x1b]10;rgb:ffff/ffff/ffff\x07\x1b]11;rgb:eeee/eeee/eeee\x07");
+        assert_ne!(ask(&mut s, 11), format!("\x1b]11;{}\x07", hex(a_bg)), "the program changed it");
+        // The session switches to another profile; the program's colors are still in force.
+        s.set_palette(palette(b_fg, b_bg));
+        s.feed(b"\x1b]110\x07\x1b]111\x07");
+        assert_eq!(ask(&mut s, 10), format!("\x1b]10;{}\x07", hex(b_fg)), "the new profile's foreground");
+        assert_eq!(ask(&mut s, 11), format!("\x1b]11;{}\x07", hex(b_bg)), "the new profile's background, not the old one's");
+        // The color is edited in the profile while the program's is in force: the reset gives the edit.
+        s.feed(b"\x1b]11;rgb:dddd/dddd/dddd\x07");
+        let edited = Rgb { r: 7, g: 8, b: 9 };
+        s.set_palette(palette(b_fg, edited));
+        s.feed(b"\x1b]111\x07");
+        assert_eq!(ask(&mut s, 11), format!("\x1b]11;{}\x07", hex(edited)), "the edit is not undone by the reset");
+        // Back to the first profile and reset again: its colors, not what was remembered meanwhile.
+        s.set_palette(palette(a_fg, a_bg));
+        s.feed(b"\x1b]111\x07");
+        assert_eq!(ask(&mut s, 11), format!("\x1b]11;{}\x07", hex(a_bg)));
     }
 
     #[test]

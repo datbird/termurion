@@ -134,6 +134,56 @@ pub fn root_name(procs: &[Proc], root: u32) -> Option<String> {
     procs.iter().find(|p| p.pid == root).map(|p| strip_exe(&p.name).to_lowercase())
 }
 
+/// Shell programs, by the name a process table gives (lowercased, no ".exe", no login dash).
+const SHELLS: [&str; 14] = ["bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "xonsh", "pwsh", "powershell", "cmd", "elvish"];
+
+fn shell_name(name: &str) -> bool {
+    let n = strip_exe(name).trim_start_matches('-').to_lowercase();
+    SHELLS.contains(&n.as_str())
+}
+
+/// Whether a command line is a shell running something: `-c`, or a script to run. A shell with
+/// neither (flags like `-l` and `-i` aside) is one at its prompt. Unknown means interactive.
+fn runs_something(cmdline: Option<&str>) -> bool {
+    let Some(line) = cmdline else { return false };
+    for word in line.split_whitespace().skip(1) {
+        if word.starts_with("--") {
+            continue;
+        }
+        match word.strip_prefix('-') {
+            Some(flags) if flags.contains('c') => return true,
+            Some(_) => {}
+            // A word that is no flag is a script to run.
+            None => return true,
+        }
+    }
+    false
+}
+
+/// The shell the person is typing into: the nearest interactive shell at or above the foreground
+/// job (iTerm2 9c83fba6f reads that shell's folder, not the session's first shell's). A nested
+/// shell (`bash` inside `zsh`) wins over the one that started it; a shell running a script or `-c`
+/// is not one the person is in, and neither is a subshell of a job. The session's own shell when
+/// no other qualifies, None when it is gone.
+pub fn foreground_shell(procs: &[Proc], root: u32, cmdline: &dyn Fn(&Proc) -> Option<String>) -> Option<u32> {
+    let mut p = deepest(procs, root)?;
+    let mut guard = 0;
+    loop {
+        if shell_name(&p.name) && !runs_something(cmdline(p).as_deref()) {
+            return Some(p.pid);
+        }
+        if p.pid == root || guard > MAX_DEPTH {
+            break;
+        }
+        match procs.iter().find(|q| q.pid == p.ppid) {
+            Some(q) => p = q,
+            None => break,
+        }
+        guard += 1;
+    }
+    procs.iter().find(|q| q.pid == root && !q.gui).map(|q| q.pid)
+}
+
 /// Every process under the shell (not the shell), for the close prompt.
 pub fn descendants(procs: &[Proc], root: u32) -> Vec<&Proc> {
     walk(procs, root).into_iter().skip(1).map(|(p, _)| p).collect()
@@ -166,6 +216,41 @@ mod tests {
         let tie = vec![p(10, 1, "pwsh.exe", 100), p(11, 10, "a.exe", 110), p(12, 10, "b.exe", 120)];
         assert_eq!(display_job(&tie, 10).unwrap().name, "b", "the newest wins a tie");
         assert_eq!(display_job(&tie, 99), None, "the shell is gone");
+    }
+
+    /// The shell the person is in: a nested shell wins over the one that started it, a shell that
+    /// runs a script or -c is not one, and a job's own subshells are skipped.
+    #[test]
+    fn a_nested_shells_directory_wins() {
+        let line = |q: &Proc| q.cmdline.clone();
+        // zsh -> bash (nested, at its prompt): bash.
+        let nested = vec![p(10, 1, "zsh", 100), p(11, 10, "bash", 110)];
+        assert_eq!(foreground_shell(&nested, 10, &line), Some(11));
+        // zsh -> bash -> vim: still bash, the shell vim runs under.
+        let editing = vec![p(10, 1, "zsh", 100), p(11, 10, "bash", 110), p(12, 11, "vim", 120)];
+        assert_eq!(foreground_shell(&editing, 10, &line), Some(11));
+        // zsh -> sh -c 'cd /x; cmd': the one-shot shell is no prompt, zsh is.
+        let mut one_shot = p(11, 10, "sh", 110);
+        one_shot.cmdline = Some("sh -c cd /x; make".into());
+        let run = vec![p(10, 1, "zsh", 100), one_shot, p(12, 11, "make", 120)];
+        assert_eq!(foreground_shell(&run, 10, &line), Some(10));
+        // zsh -> bash script.sh -> sleep: a script is not a shell the person is in.
+        let mut script = p(11, 10, "bash", 110);
+        script.cmdline = Some("bash script.sh".into());
+        let scripted = vec![p(10, 1, "zsh", 100), script, p(12, 11, "sleep", 120)];
+        assert_eq!(foreground_shell(&scripted, 10, &line), Some(10));
+        // A login shell by name and flags is still a prompt.
+        let mut login = p(11, 10, "-bash", 110);
+        login.cmdline = Some("-bash -l".into());
+        assert_eq!(foreground_shell(&[p(10, 1, "zsh", 100), login], 10, &line), Some(11));
+        // A shell running in the background is not in front.
+        let mut away = p(11, 10, "bash", 110);
+        away.background = true;
+        assert_eq!(foreground_shell(&[p(10, 1, "zsh", 100), away], 10, &line), Some(10));
+        // The session's shell is gone.
+        assert_eq!(foreground_shell(&nested, 99, &line), None);
+        // A Windows shell by its image name.
+        assert_eq!(foreground_shell(&[p(10, 1, "pwsh.exe", 100), p(11, 10, "cmd.exe", 110)], 10, &line), Some(11));
     }
 
     #[test]

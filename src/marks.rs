@@ -147,6 +147,13 @@ pub struct Shell {
     pub host_local: Option<bool>,
     /// The OSC 7 `machineID` token of the report that named `host` (bounded, untrusted).
     pub machine_id: Option<String>,
+    /// Whether the host's locality was proven (a machine id token that this machine can judge)
+    /// rather than guessed from its name. Kept with `host_local`.
+    pub host_verified: bool,
+    /// Open from an OSC 7 that carried a verdict until the first command start, output start,
+    /// command end or typed input (iTerm2 673520779): a tokenless OSC 7 inside it is a third
+    /// party's hook reporting the same prompt, maybe with a stale `$HOST`, and is ignored.
+    pub osc7_window: bool,
     pub shell: Option<String>,
     pub version: Option<u32>,
     /// SetUserVar values, by name (iTerm2's `user.<name>` variables).
@@ -1536,6 +1543,11 @@ impl Screen {
         use crate::trigger_events::{EventFacts, EventKind};
         let before = (self.shell.cwd.clone(), self.shell.host.clone(), self.shell.user.clone());
         let was_local = self.shell.host_local;
+        let osc_was_location = matches!(osc, Osc::Location(_));
+        // 133;B, 133;C and 133;D end the same-prompt window of a verified OSC 7.
+        if matches!(osc, Osc::CommandStart | Osc::OutputStart | Osc::CommandEnd { .. }) {
+            self.shell.osc7_window = false;
+        }
         self.apply_osc(osc);
         // Directory, host, and user changes are events for triggers.
         let after = (self.shell.cwd.clone(), self.shell.host.clone(), self.shell.user.clone());
@@ -1552,6 +1564,7 @@ impl Screen {
                 crate::host_identity::is_local_session(Some(new), self.shell.machine_id.as_deref(), &self.host_policy.local_names, self.host_policy.ours.as_deref())
             };
             self.shell.host_local = Some(local);
+            self.shell.host_verified = self.locality_proven();
             let moved = before.1 != after.1 && host_changed(before.1.as_deref(), new, &self.host_policy.local_names);
             let left_on = if moved { self.reset_modes_on_host_change() } else { LeftOn::default() };
             self.requests.push(Request::HostChanged(left_on));
@@ -1564,11 +1577,24 @@ impl Screen {
                 self.requests.push(Request::HostMoved { previous, current: Remote { user: after.2.clone(), host: new.to_string(), local }, mode, title });
             }
         }
+        // The same host with another verdict (a token arrived, or went): the answer follows it,
+        // though no host changed (iTerm2 673520779).
+        if after.1.is_some() && before.1 == after.1 && before.2 == after.2 && osc_was_location && self.locality_proven() {
+            let local = crate::host_identity::is_local_session(after.1.as_deref(), self.shell.machine_id.as_deref(), &self.host_policy.local_names, self.host_policy.ours.as_deref());
+            self.shell.host_local = Some(local);
+            self.shell.host_verified = true;
+        }
         for (kind, old, new) in [(EventKind::DirectoryChanged, before.0, after.0), (EventKind::HostChanged, before.1, after.1), (EventKind::UserChanged, before.2, after.2)] {
             if let Some(v) = new.filter(|n| Some(n) != old.as_ref()) {
                 self.fire_event(kind, &EventFacts { value: v.clone(), ..Default::default() }, &[v]);
             }
         }
+    }
+
+    /// Whether the machine id token of the last report names this machine or another one for
+    /// certain (a name compare can be wrong: a stale `$HOST`, a name nobody here knows).
+    fn locality_proven(&self) -> bool {
+        crate::host_identity::locality(self.shell.machine_id.as_deref(), self.host_policy.ours.as_deref()) != crate::host_identity::Locality::Unknown
     }
 
     /// `maybeResetTerminalStateOnHostChange` (`PS:17987-18008`), here in the output where the
@@ -1859,6 +1885,11 @@ impl Screen {
             }
             Osc::Location(url) => {
                 let Some(Location { user, host, path, machine: token, has_machine_id: machine }) = parse_location(&url) else { return };
+                // A report vouched for by a token this machine can judge is proof; a report with no
+                // token at all (not even a bare `?machineID=`) can be a third party's.
+                let verdict = crate::host_identity::locality(token.as_deref(), self.host_policy.ours.as_deref());
+                let proven = verdict != crate::host_identity::Locality::Unknown;
+                let from_integration = token.as_deref().is_some_and(|t| !t.is_empty());
                 // Accept OSC 7 off: the sequence is ignored, after a warning when it carries a
                 // machine id and no proprietary location code was seen (`MS:4555-4565`,
                 // `MS:4636-4655`). One pending request at most, so a flood queues nothing more.
@@ -1867,6 +1898,13 @@ impl Screen {
                     if machine && !self.saw_location_code && !pending {
                         self.requests.push(crate::screen::Request::Osc7Disabled);
                     }
+                    return;
+                }
+                if proven {
+                    self.shell.osc7_window = true;
+                } else if !from_integration && self.shell.osc7_window {
+                    // The prompt shell integration just reported with proof: its host and folder
+                    // stand, and 133;A owns the prompt.
                     return;
                 }
                 if host.is_some() && (user.is_some() || host != self.shell.host) {
@@ -2747,6 +2785,58 @@ mod tests {
         s.feed(b"\x1b]7;file://far2/tmp?machineID=1:ab\x07");
         assert_eq!(s.shell.host_local, Some(false), "no identity of ours: names only");
         let _ = hmac_sha256_hex(b"k", b"m");
+    }
+
+    /// A third party's precmd hook (oh-my-zsh's) can send a tokenless OSC 7 right after shell
+    /// integration's verified one, with a `$HOST` gone stale: it must not turn a local session
+    /// remote. The first command start, output start, command end or typed input closes that
+    /// window, so a remote shell reached by plain ssh (always after input) is still believed.
+    #[test]
+    fn a_verified_osc7_is_not_overridden_by_a_stale_report() {
+        let fresh = || {
+            let mut s = Screen::new(40, 10);
+            s.host_policy.local_names = vec!["pc".to_string()].into();
+            s.host_policy.ours = Some("ab".into());
+            s
+        };
+        let mut s = fresh();
+        s.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07");
+        assert_eq!((s.shell.host.as_deref(), s.shell.host_local, s.shell.host_verified), (Some("pc"), Some(true), true));
+        // The hook's report in the same prompt names a host nobody here knows.
+        s.feed(b"\x1b]7;file://stale-name/tmp/a\x07");
+        assert_eq!((s.shell.host.as_deref(), s.shell.host_local, s.shell.cwd.as_deref()), (Some("pc"), Some(true), Some("/tmp/a")), "ignored");
+        assert_eq!(s.shell.machine_id.as_deref(), Some("1:ab"), "the proof stays");
+        // A bare machineID= is still a third party's.
+        s.feed(b"\x1b]7;file://stale-name/tmp/a?machineID=\x07");
+        assert_eq!(s.shell.host.as_deref(), Some("pc"));
+        // A report with a token of its own is never ignored.
+        s.feed(b"\x1b]7;file://other/tmp/c?machineID=1:cd\x07");
+        assert_eq!((s.shell.host.as_deref(), s.shell.host_local, s.shell.host_verified), (Some("other"), Some(false), true), "proven to be another machine");
+        // Each of these closes the window.
+        for (what, close) in [("133;B", &b"\x1b]133;B\x07"[..]), ("133;C", b"\x1b]133;C\x07"), ("133;D", b"\x1b]133;D;0\x07")] {
+            let mut s = fresh();
+            s.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07");
+            s.feed(close);
+            s.feed(b"\x1b]7;file://remote/srv\x07");
+            assert_eq!((s.shell.host.as_deref(), s.shell.cwd.as_deref(), s.shell.host_local, s.shell.host_verified), (Some("remote"), Some("/srv"), Some(false), false), "after {what}");
+        }
+        let mut typed = fresh();
+        typed.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07");
+        typed.note_typed();
+        typed.feed(b"\x1b]7;file://remote/srv\x07");
+        assert_eq!((typed.shell.host.as_deref(), typed.shell.host_local), (Some("remote"), Some(false)), "input closes the window: ssh was reached");
+        // The same host with another verdict: the answer follows, though no host changed.
+        let mut same = fresh();
+        same.feed(b"\x1b]7;file://pc/x\x07");
+        assert_eq!((same.shell.host_local, same.shell.host_verified), (Some(true), false), "a name compare only");
+        same.feed(b"\x1b]7;file://pc/x?machineID=1:ab\x07");
+        assert_eq!((same.shell.host_local, same.shell.host_verified), (Some(true), true), "now proven");
+        same.note_typed();
+        same.feed(b"\x1b]7;file://pc/x?machineID=1:cd\x07");
+        assert_eq!((same.shell.host_local, same.shell.host_verified), (Some(false), true), "proven to be another machine under the same name");
+        // The OSC 7 costs nothing per byte: the sequence is parsed once, here, and the window is two flags.
+        let src = include_str!("marks.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(src.contains("self.shell.osc7_window = false;"), "closed where 133 is applied, not per byte");
     }
 
     /// B9: the offers use the same names as the host stack, and a fake replaces them.

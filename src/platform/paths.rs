@@ -32,6 +32,19 @@ pub fn config_dir() -> PathBuf {
     config_base().join(APP_FOLDER)
 }
 
+/// The base for the person's own data files: `%APPDATA%` on Windows, `~/Library/Application Support` on
+/// macOS, `$XDG_DATA_HOME` (absolute) else `~/.local/share` on Linux. The temp folder when none is known.
+pub fn data_base() -> PathBuf {
+    imp::data_base()
+}
+
+/// The folder session archives go to when a profile archives on closure and names no folder:
+/// `%APPDATA%\Termurion\Archives`, `~/Library/Application Support/Termurion/Archives`, or
+/// `$XDG_DATA_HOME/termurion/Archives` (iTerm2 72c85bfd1).
+pub fn archives_dir() -> PathBuf {
+    data_base().join(APP_FOLDER).join("Archives")
+}
+
 /// The machine-local base: `%LOCALAPPDATA%`, `~/Library/Caches`, or `$XDG_STATE_HOME` (absolute) else
 /// `~/.local/state`. The temp folder when none is known.
 pub fn local_base() -> PathBuf {
@@ -60,6 +73,21 @@ pub fn windows_local_path(reported: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_data_base_follows_each_os() {
+        use super::super::unix::paths::data_base_from;
+        use std::path::Path;
+        if cfg!(target_os = "macos") {
+            assert_eq!(data_base_from(Some("/x"), Some(Path::new("/h"))), PathBuf::from("/h/Library/Application Support"), "XDG is ignored on macOS");
+        } else {
+            assert_eq!(data_base_from(Some("/x"), Some(Path::new("/h"))), PathBuf::from("/x"));
+            assert_eq!(data_base_from(Some("rel"), Some(Path::new("/h"))), PathBuf::from("/h/.local/share"));
+            assert_eq!(data_base_from(None, Some(Path::new("/h"))), PathBuf::from("/h/.local/share"));
+        }
+        assert_eq!(data_base_from(None, None), std::env::temp_dir());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

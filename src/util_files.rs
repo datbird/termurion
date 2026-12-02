@@ -702,6 +702,18 @@ mod tests {
         (name, crate::util_osc::unb64(data.trim_end_matches('\x07')))
     }
 
+    /// The script finds bash through `env`, so it runs where bash is not in /bin (iTerm2 7593ab037),
+    /// and so does every other shipped utility.
+    #[test]
+    fn it2dl_finds_bash_through_env() {
+        let script = include_str!("../dist/utilities/it2dl");
+        assert_eq!(script.lines().next(), Some("#!/usr/bin/env bash"));
+        for (name, bytes) in crate::shell_utilities::FILES.iter() {
+            let first = String::from_utf8_lossy(bytes).lines().next().unwrap_or_default().to_string();
+            assert!(first != "#!/bin/bash" && first != "#!/bin/sh", "{name}: {first}");
+        }
+    }
+
     #[test]
     fn it2dl_follows_the_script() {
         let (_td, dir) = fixture("it2dl");

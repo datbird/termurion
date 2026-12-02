@@ -239,6 +239,26 @@ pub fn previous_for(object: Object, focused_here: Option<PathBuf>, previous_wind
     }
 }
 
+/// The folder a new local session starts in when the person's shell is in one (iTerm2 fa73c179a,
+/// 9c83fba6f): `pushed` is what shell integration reported at its last prompt, `polled` what the
+/// shell the person is typing into says now. The shell's own folder wins, because a `cd` typed
+/// ahead of a command (`cd foo; claude`) is reported only at the next prompt, and a nested shell has
+/// its own. A report that names the same place as the poll (a link, not the place it leads to)
+/// keeps its own spelling. `same_place` compares two folders as the file system resolves them.
+pub fn local_directory(pushed: Option<PathBuf>, polled: Option<PathBuf>, same_place: &dyn Fn(&Path, &Path) -> bool) -> Option<PathBuf> {
+    match (pushed, polled) {
+        (pushed, None) => pushed,
+        (None, polled) => polled,
+        (Some(pushed), Some(polled)) => {
+            if pushed == polled || same_place(&pushed, &polled) {
+                Some(pushed)
+            } else {
+                Some(polled)
+            }
+        }
+    }
+}
+
 /// `PS:3623`.
 pub fn unavailable_text(dir: &str) -> String {
     format!("The directory \u{201c}{dir}\u{201d} is unavailable. Started in home directory instead.")
@@ -267,6 +287,28 @@ mod tests {
     }
 
     const ALL: [Object; 3] = [Object::Window, Object::Tab, Object::Pane];
+
+    /// A cd typed ahead of a command is not reported until the next prompt: the shell's own folder
+    /// decides, and the report's spelling stays when it is the same place.
+    #[test]
+    fn new_sessions_use_the_directory_after_a_typed_ahead_cd() {
+        let p = |s: &str| Some(PathBuf::from(s));
+        let never = |_: &Path, _: &Path| false;
+        // `cd foo; claude`: the last report says the old folder, the shell is in foo.
+        assert_eq!(local_directory(p("/work"), p("/work/foo"), &never), p("/work/foo"));
+        // Nothing to poll (no process, Windows): the report stands.
+        assert_eq!(local_directory(p("/work"), None, &never), p("/work"));
+        // Nothing reported yet: the poll is all there is.
+        assert_eq!(local_directory(None, p("/work/foo"), &never), p("/work/foo"));
+        assert_eq!(local_directory(None, None, &never), None);
+        // The report names the same place through a link: its spelling is kept.
+        let same = |a: &Path, b: &Path| a == Path::new("/home/u/link") && b == Path::new("/srv/real");
+        assert_eq!(local_directory(p("/home/u/link"), p("/srv/real"), &same), p("/home/u/link"));
+        assert_eq!(local_directory(p("/work"), p("/work"), &never), p("/work"));
+        // A report from a host that only looks local (a remote fish sends OSC 7 without a host) is
+        // replaced by the local shell's folder whatever it says.
+        assert_eq!(local_directory(p("/remote/only"), p("/home/u"), &never), p("/home/u"));
+    }
 
     #[test]
     fn initial_directory_follows_iterm2() {

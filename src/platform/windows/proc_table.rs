@@ -103,6 +103,13 @@ pub(super) fn open_with(pid: u32, access: u32) -> Option<Handle> {
     (!h.is_null()).then_some(Handle(h))
 }
 
+/// Windows keeps a process's folder in its own memory, which another process may not read without
+/// more rights than Termurion asks for; a new session there starts in the folder shell integration
+/// reported. Always None.
+pub fn cwd_of(_pid: u32) -> Option<std::path::PathBuf> {
+    None
+}
+
 pub fn open(pid: u32) -> Option<Opened> {
     open_with(pid, PROCESS_QUERY_LIMITED_INFORMATION).map(Opened)
 }

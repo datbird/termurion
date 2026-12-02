@@ -1677,6 +1677,13 @@ impl SettingsWindow {
                                     ui.label(egui::RichText::new(BUFFERING_NOTE).small());
                                 });
                             }
+                            // Turning on Archive Sessions on Closure with no folder fills in the default one.
+                            if changed
+                                && s.key == "Archive On Closure"
+                                && let Some(dir) = crate::archive::fill_default_folder(profile.bool("Archive On Closure"), &profile.string("Archive Directory"), &crate::archive::default_folder())
+                            {
+                                profile.set("Archive Directory", Value::String(dir));
+                            }
                             if s.key == "Prevent Sleep" && !sleep_status.is_empty() {
                                 ui.label(egui::RichText::new(sleep_status).small().color(ui.visuals().weak_text_color()));
                             }
@@ -2600,7 +2607,8 @@ fn control_inner(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting, dark: bo
                         ui.label(&s.label);
                     }
                     let mut text = current.as_ref().and_then(|v| v.as_str()).unwrap_or("").to_string();
-                    let r = ui.text_edit_singleline(&mut text);
+                    // An empty archive folder shows the folder that is used then (iTerm2 72c85bfd1).
+                    let r = if s.key == "Archive Directory" { ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::archive::default_folder())) } else { ui.text_edit_singleline(&mut text) };
                     if r.changed() {
                         changed = Some(Value::String(text));
                     }

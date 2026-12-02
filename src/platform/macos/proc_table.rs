@@ -161,6 +161,22 @@ pub struct Opened {
     start: u64,
 }
 
+/// The folder process `pid` is in now, as the kernel resolves it (`PROC_PIDVNODEPATHINFO`). None when
+/// the process is gone or its folder cannot be read.
+pub fn cwd_of(pid: u32) -> Option<std::path::PathBuf> {
+    // SAFETY: a plain C struct that the call fills; the size is checked on return.
+    let path = unsafe {
+        let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+        let got = libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDVNODEPATHINFO, 0, (&mut info as *mut libc::proc_vnodepathinfo).cast::<c_void>(), size);
+        if got != size {
+            return None;
+        }
+        c_name(&info.pvi_cdir.vip_path.iter().flatten().copied().collect::<Vec<libc::c_char>>())
+    };
+    (!path.is_empty()).then(|| std::path::PathBuf::from(path))
+}
+
 pub fn open(pid: u32) -> Option<Opened> {
     let info = bsdinfo(pid).filter(|i| i.pbi_status != ZOMBIE)?;
     Some(Opened { pid, start: start_of(&info) })

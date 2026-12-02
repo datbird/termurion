@@ -131,6 +131,14 @@ pub fn rows_under(roots: &[u32]) -> Result<Vec<Row>, String> {
     Ok(out)
 }
 
+/// The folder process `pid` is in now, as the kernel resolves it (symbolic links followed). None when
+/// the process is gone or its folder cannot be read.
+pub fn cwd_of(pid: u32) -> Option<std::path::PathBuf> {
+    let link = std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?;
+    // A folder removed while the shell is in it reads "path (deleted)": nowhere to start a session.
+    (!link.to_string_lossy().ends_with(" (deleted)")).then_some(link)
+}
+
 /// A process seen once: its start time is fixed at open, the rest is read when asked.
 pub struct Opened {
     pid: u32,

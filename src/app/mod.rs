@@ -1182,6 +1182,13 @@ pub struct App {
     single_use: HashMap<PaneId, git_ui::SingleUse>,
     /// Undo Close: closed things waiting, and the close being collected now.
     undo: crate::undo_close::Stack<undo_ui::Undone>,
+    /// Closes whose shells ended after the timeout and whose sessions are in archives (Undo Close
+    /// opens them from there), and the archive each closed pane wrote.
+    undo_archived: crate::undo_close::Archived<undo_ui::ArchivedUndo>,
+    archive_paths: HashMap<PaneId, PathBuf>,
+    /// Each terminal session's Custom Command as its saved profile last said it (a profile that
+    /// becomes a browser leaves the open terminals with this).
+    pane_commands: HashMap<PaneId, String>,
     undo_capture: Option<undo_ui::Capture>,
     /// What the archive writers' threads report (13q Task 8), collected by `archive_tick`.
     archive_results: archive_ui::Results,
@@ -2912,6 +2919,9 @@ pub fn run() {
         terminfo_dir: None,
         single_use: HashMap::new(),
         undo: Default::default(),
+        undo_archived: Default::default(),
+        archive_paths: HashMap::new(),
+        pane_commands: HashMap::new(),
         undo_capture: None,
         archive_results: Default::default(),
         pending_windows: Vec::new(),
@@ -5210,9 +5220,21 @@ impl App {
         };
         let here = match object {
             Object::Window => None,
-            _ => scope.and_then(|id| self.pane_dir(id)),
+            _ => scope.and_then(|id| self.new_session_dir(id)),
         };
         (crate::start_dir::previous_for(object, here, self.window_previous_dir.clone()), scope)
+    }
+
+    /// The folder a new session started from `id` begins in: shell integration's last report, unless
+    /// the shell the person is typing into is somewhere else now (a `cd` typed ahead of a command is
+    /// reported only at the next prompt; a nested shell has a folder of its own). Only a local pane
+    /// has one (`pane_dir`).
+    fn new_session_dir(&self, id: PaneId) -> Option<PathBuf> {
+        let pushed = self.pane_dir(id)?;
+        let polled = self.panes.get(&id).and_then(|p| p.shell_pid()).and_then(crate::jobwatch::foreground_shell_dir);
+        let resolved = |p: &std::path::Path| crate::localfs::judge(p).and_then(|j| crate::localfs::canonicalize(&j)).map(|j| j.into_path_buf());
+        let same = |a: &std::path::Path, b: &std::path::Path| resolved(a).zip(resolved(b)).is_some_and(|(a, b)| a == b);
+        crate::start_dir::local_directory(Some(pushed), polled, &same)
     }
 
     /// The directory a profile starts a session in (`start_dir::resolve`). The custom text is
@@ -5489,6 +5511,8 @@ impl App {
 
     /// Rebuilds every pane's colors and cursor from its profile and the system appearance.
     fn refresh_panes(&mut self) {
+        // A saved profile that changed type leaves its open sessions what they are.
+        self.keep_session_types();
         // Session copies follow edits to their saved profiles first.
         self.store.merge_sessions();
         self.tools_changed();

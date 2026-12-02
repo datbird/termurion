@@ -20,19 +20,54 @@ const DEFAULT_SESSION: &str = "Termurion Session";
 /// The longest session name taken, in UTF-16 units: the whole name stays under Windows' limit.
 const MAX_SESSION_NAME: usize = 100;
 
+/// The longest session name taken, in UTF-8 bytes: with the stamp and the extension the file name
+/// stays under the 255 bytes most volumes allow (iTerm2 800dcf986).
+const MAX_SESSION_BYTES: usize = 150;
+
 /// A session name made safe for a file name: every character Windows forbids (and "/") becomes
 /// "_", controls too, and the length is bounded. An empty result is the default name.
 fn clean_session(name: &str) -> String {
     let mut out = String::new();
     for c in name.trim().chars() {
         let c = if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() { '_' } else { c };
-        if out.encode_utf16().count() + c.len_utf16() > MAX_SESSION_NAME {
+        if out.encode_utf16().count() + c.len_utf16() > MAX_SESSION_NAME || out.len() + c.len_utf8() > MAX_SESSION_BYTES {
             break;
         }
         out.push(c);
     }
     let out = out.trim_end_matches(['.', ' ']).to_string();
+    // A leading dot would hide the file (iTerm2 800dcf986).
+    let out = match out.strip_prefix('.') {
+        Some(rest) => format!("_{rest}"),
+        None => out,
+    };
     if out.is_empty() { DEFAULT_SESSION.to_string() } else { out }
+}
+
+/// The folder archives go to when none is set: `crate::platform::paths::archives_dir()` as text
+/// (iTerm2 72c85bfd1).
+pub fn default_folder() -> String {
+    crate::platform::paths::archives_dir().to_string_lossy().into_owned()
+}
+
+/// The folder an archive is written to: the profile's own, else the default. A blank folder
+/// is no folder.
+pub fn folder_or_default(folder: &str) -> String {
+    if folder.trim().is_empty() { default_folder() } else { folder.to_string() }
+}
+
+/// What Archive Directory becomes when Archive Sessions on Closure is turned on: the default
+/// folder when it has none, else None (the person's own folder stays).
+pub fn fill_default_folder(turned_on: bool, folder: &str, default: &str) -> Option<String> {
+    (turned_on && folder.trim().is_empty()).then(|| default.to_string())
+}
+
+/// Makes the default folder, judged, private to this user where the OS has such a mode. Nothing else
+/// is ever created: a folder the person typed is theirs to make.
+pub fn make_default_folder() -> Result<(), String> {
+    let path = crate::platform::paths::archives_dir();
+    let judged = crate::localfs::judge_io(&path).map_err(|e| e.to_string())?;
+    crate::platform::files::create_private_dir_all(&judged).map_err(|e| format!("could not make {}: {e}", path.display()))
 }
 
 /// "<date and time> - <session name>.itermarchive" (`PSW:1676-1695`): the date short ("9/27/26")
@@ -201,6 +236,65 @@ mod tests {
         assert_eq!(failed_text("C:\\a.itermarchive", "denied"), "Archiving to C:\\a.itermarchive failed: denied");
         assert_eq!(EXTENSION, "itermarchive");
         assert_eq!((ARCHIVE_KEY, RECENTS_KEY, MAX_RECENTS, RESTORED_BANNER, MENU_ID), ("Archive", "NoSyncRecentArchives", 10, "Archive Restored", "archive:"));
+    }
+
+    /// A title with slashes (the tty, the folder) once made a nested path and the write failed;
+    /// every separator is an underscore, a leading dot does not hide the file, and a long name is
+    /// held to the length a file name may have (iTerm2 800dcf986).
+    #[test]
+    fn archive_names_replace_slashes() {
+        let when = parts(2026, 9, 27, 15, 4, 5);
+        let name = auto_file_name(&when, "IPython: Users/me (-bash) - ~ - /dev/ttys001");
+        assert_eq!(name, "9-27-26_3.04.05_PM - IPython_ Users_me (-bash) - ~ - _dev_ttys001.itermarchive");
+        assert!(!name.contains(['/', '\\']));
+        assert_eq!(save_name("a\\b/c:d"), "a_b_c_d.itermarchive");
+        assert_eq!(save_name(".config"), "_config.itermarchive", "a leading dot would hide the file");
+        assert_eq!(save_name("..."), "Termurion Session.itermarchive");
+        // A long name of wide characters stays inside a file name's 255 bytes.
+        let long = auto_file_name(&when, &"\u{4e2d}".repeat(300));
+        assert!(long.len() <= 255 && long.ends_with(".itermarchive"), "{} bytes", long.len());
+        // The folder it goes to is joined as one name, whatever the title held.
+        let path = crate::session_log::join_archive_path("/arch", &name, std::path::Path::new("/home/u"));
+        assert_eq!(path.parent(), Some(std::path::Path::new("/arch")));
+    }
+
+    /// An archive folder that is empty gets the default: Windows `%APPDATA%\Termurion\Archives`,
+    /// macOS `~/Library/Application Support/Termurion/Archives`, Linux
+    /// `$XDG_DATA_HOME/termurion/Archives` (iTerm2 72c85bfd1). It fills in when the setting is
+    /// turned on, and is used by profiles that already archive with none; a typed folder stays.
+    #[test]
+    fn an_empty_archive_folder_gets_the_default() {
+        let default = default_folder();
+        let path = std::path::PathBuf::from(&default);
+        assert!(path.is_absolute(), "{default}");
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("Archives"));
+        let app = path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str());
+        assert_eq!(app, Some(crate::platform::paths::APP_FOLDER));
+        assert_eq!(crate::platform::paths::archives_dir(), path);
+        assert_eq!(path.parent().and_then(|p| p.parent()), Some(crate::platform::paths::data_base().as_path()));
+        // Turned on with none: filled in. Already a folder: untouched. Turned off: nothing.
+        assert_eq!(fill_default_folder(true, "", &default), Some(default.clone()));
+        assert_eq!(fill_default_folder(true, "  ", &default), Some(default.clone()));
+        assert_eq!(fill_default_folder(true, "/mine", &default), None);
+        assert_eq!(fill_default_folder(false, "", &default), None);
+        // Used when a profile already archives with no folder.
+        assert_eq!(folder_or_default(""), default);
+        assert_eq!(folder_or_default("   "), default);
+        assert_eq!(folder_or_default("/mine"), "/mine");
+        // The default is one folder, never the home folder or the working folder.
+        let joined = crate::session_log::join_archive_path(&folder_or_default(""), "a.itermarchive", std::path::Path::new("/home/u"));
+        assert_eq!(joined, path.join("a.itermarchive"));
+        // It is made private where the OS has a mode, through the judge: the app wires both.
+        let ui = include_str!("app/archive_ui.rs");
+        let body = &ui[ui.find("pub(super) fn auto_archive(").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("ar::folder_or_default(") && body.contains("ar::make_default_folder()"), "{body}");
+        let make = include_str!("archive.rs").split("pub fn make_default_folder").nth(1).unwrap();
+        let make = &make[..make.find("\n}\n").unwrap()];
+        assert!(make.contains("judge_io(") && make.contains("create_private_dir_all("), "{make}");
+        // The setting shows it as the placeholder and fills it in on the checkbox.
+        let settings = include_str!("settings_ui.rs");
+        assert!(settings.contains("hint_text(crate::archive::default_folder())") && settings.contains("fill_default_folder("));
     }
 
     /// A name from a program's title can hold anything: no separator, device name or runnable

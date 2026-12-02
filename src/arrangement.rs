@@ -622,6 +622,29 @@ pub fn usable_saved_grid(saved: (usize, usize)) -> (usize, usize) {
     (saved.0.clamp(1, MAX_SAVED_GRID), saved.1.clamp(1, MAX_SAVED_GRID))
 }
 
+/// Session restoration: the scroll region a running program had set (`{Top, Bottom}`, the bottom
+/// one past the last row), saved only while it is not the whole screen.
+pub const SCROLL_REGION_KEY: &str = "Termurion Scroll Region";
+
+/// The saved scroll region, held to a sane shape: the file may be corrupt or another party's.
+pub fn saved_scroll_region(session: &Value) -> Option<(usize, usize)> {
+    let r = session.get(SCROLL_REGION_KEY)?;
+    let n = |k: &str| r.get(k).and_then(|v| v.as_integer()).filter(|i| (0..=MAX_SAVED_GRID as i64).contains(i)).map(|i| i as usize);
+    let (top, bottom) = (n("Top")?, n("Bottom")?);
+    (top + 1 < bottom).then_some((top, bottom))
+}
+
+/// The table `saved_scroll_region` reads, for a region that is not the whole `rows`-row screen.
+pub fn scroll_region_value(region: (usize, usize), rows: usize) -> Option<Value> {
+    if region == (0, rows) || region.0 + 1 >= region.1 {
+        return None;
+    }
+    let mut t = toml::Table::new();
+    t.insert("Top".into(), Value::Integer(region.0 as i64));
+    t.insert("Bottom".into(), Value::Integer(region.1 as i64));
+    Some(Value::Table(t))
+}
+
 pub fn saved_cursor(session: &Value) -> Option<(usize, usize)> {
     let c = session.get(CURSOR_KEY)?;
     let n = |k: &str| c.get(k).and_then(|v| v.as_integer()).filter(|i| (0..100_000).contains(i)).map(|i| i as usize);

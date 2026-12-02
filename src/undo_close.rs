@@ -38,6 +38,54 @@ pub fn timeout(secs: f64) -> Option<Duration> {
     (secs.is_finite() && secs > 0.0).then(|| Duration::from_secs_f64(secs.min(86400.0)))
 }
 
+/// The most closes kept after their shells ended, for an Undo Close from their archives (iTerm2
+/// 4acdd013c keeps the 20 most recent).
+pub const MAX_ARCHIVED: usize = 20;
+
+/// The archives of a close's panes, in order, when every one of them has one: a close with any
+/// pane that was not archived (its profile does not archive, or the write was refused) cannot come
+/// back from archives and is gone for good.
+pub fn archives_of(panes: &[u64], lookup: impl Fn(u64) -> Option<std::path::PathBuf>) -> Option<Vec<std::path::PathBuf>> {
+    if panes.is_empty() {
+        return None;
+    }
+    panes.iter().map(|id| lookup(*id)).collect()
+}
+
+/// The most recent closes whose shells ended but whose sessions are in archive files, newest
+/// last, at most `MAX_ARCHIVED`.
+#[derive(Debug)]
+pub struct Archived<T> {
+    items: Vec<T>,
+}
+
+impl<T> Default for Archived<T> {
+    fn default() -> Self {
+        Archived { items: Vec::new() }
+    }
+}
+
+impl<T> Archived<T> {
+    pub fn push(&mut self, t: T) {
+        self.items.push(t);
+        let extra = self.items.len().saturating_sub(MAX_ARCHIVED);
+        self.items.drain(..extra);
+    }
+
+    /// Undo Close with nothing alive to bring back: the newest archived close.
+    pub fn pop(&mut self) -> Option<T> {
+        self.items.pop()
+    }
+
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+}
+
 /// Closed things with their deadlines, newest last.
 #[derive(Debug)]
 pub struct Stack<T> {
@@ -91,6 +139,40 @@ impl<T> Stack<T> {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    /// A close whose undo time ran out keeps its archives, and Undo Close opens them (iTerm2
+    /// 4acdd013c): every pane must have one, the newest 20 are kept, the newest comes back first.
+    #[test]
+    fn undo_close_restores_from_archives_after_the_timeout() {
+        let p = |s: &str| std::path::PathBuf::from(s);
+        let archives = |id: u64| if id < 10 { Some(p(&format!("/a/{id}.itermarchive"))) } else { None };
+        assert_eq!(archives_of(&[1, 2], archives), Some(vec![p("/a/1.itermarchive"), p("/a/2.itermarchive")]));
+        assert_eq!(archives_of(&[1, 12], archives), None, "a pane that was not archived makes the close unrestorable");
+        assert_eq!(archives_of(&[], archives), None);
+        let mut kept: Archived<u64> = Archived::default();
+        for n in 0..25 {
+            kept.push(n);
+        }
+        assert_eq!(kept.len(), MAX_ARCHIVED, "the 20 most recent");
+        assert_eq!(kept.pop(), Some(24), "the newest first");
+        assert_eq!(kept.pop(), Some(23));
+        // The stack: an entry past its deadline is not undoable alive, it ends and is archived.
+        let t0 = Instant::now();
+        let mut s = Stack::default();
+        s.push("a", t0 + Duration::from_secs(5));
+        assert_eq!(s.pop(t0 + Duration::from_secs(6)), None, "alive no more");
+        assert_eq!(s.expire(t0 + Duration::from_secs(6)), vec!["a"]);
+        // Wired: the expiry records the archives, Undo Close with nothing alive opens the newest.
+        let ui = include_str!("app/undo_ui.rs");
+        let expire = &ui[ui.find("pub(super) fn expire_undo(").unwrap()..];
+        let expire = &expire[..expire.find("\n    }\n").unwrap()];
+        assert!(expire.contains("archives_of(") && expire.contains("undo_archived.push("), "{expire}");
+        let undo = &ui[ui.find("pub(super) fn undo_close(").unwrap()..];
+        assert!(undo[..400].contains("undo_close_from_archives()"));
+        assert!(ui.contains("self.restore_archive(Some(path))"), "each archive opens through Restore Archive's own gate");
+        // And a close archives only when it waits for Undo, so the paths are not kept for nothing.
+        assert!(include_str!("app/archive_ui.rs").contains("if self.undo_capture.is_some() {"));
+    }
 
     #[test]
     fn entries_expire() {

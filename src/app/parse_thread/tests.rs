@@ -1241,3 +1241,26 @@ fn a_handover_that_fails_after_the_exit_still_ends_the_pane() {
     assert!(took < Duration::from_millis(100), "the pane ended {took:?} after the refusal");
     c.kill_all();
 }
+
+/// The first bytes a new session writes are on its screen however the main thread and the parse
+/// thread race for them: a pane handed to the thread with its first chunk waiting, over and over
+/// (iTerm2 8f3ecc772 lost a new session's first tokens in a lazily made queue). Termurion's reader
+/// has no such lazy state; this keeps the handoff that way, and adds no lock or copy per read.
+#[test]
+fn first_output_is_never_lost() {
+    use alacritty_terminal::grid::Dimensions;
+    let t = ParseThread::start_with(|| {});
+    let mut panes: HashMap<PaneId, Pane> = HashMap::new();
+    for round in 0..200u64 {
+        let id = 1000 + round;
+        panes.insert(id, Pane::chunked_for_test(id, vec![format!("first {round}\r\n").into_bytes(), b"second\r\n".to_vec()]));
+        run_out(&t, &mut panes, |_, _| {});
+        let p = panes.get_mut(&id).unwrap();
+        let screen = p.screen();
+        let g = screen.term().grid();
+        let text: String = (0..g.screen_lines() as i32).map(|l| (0..g.columns()).map(|c| g[alacritty_terminal::index::Line(l)][alacritty_terminal::index::Column(c)].c).collect::<String>().trim_end().to_string() + "\n").collect();
+        assert!(text.contains(&format!("first {round}\nsecond")), "round {round}: {text:?}");
+        drop(screen);
+        panes.remove(&id);
+    }
+}

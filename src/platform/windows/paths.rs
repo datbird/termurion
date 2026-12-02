@@ -16,6 +16,11 @@ pub fn config_base() -> std::path::PathBuf {
     std::env::var_os("APPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)
 }
 
+/// The user data base: the same folder as settings, `%APPDATA%`.
+pub fn data_base() -> std::path::PathBuf {
+    config_base()
+}
+
 /// `%LOCALAPPDATA%`, else the temp folder.
 pub fn local_base() -> std::path::PathBuf {
     std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir)

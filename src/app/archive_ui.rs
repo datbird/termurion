@@ -1,7 +1,8 @@
 //! Session archives in the app (milestone 13q Task 8): Save Archive of Current Session, Archive
 //! On Closure, Restore Archive and the recent archives (`PSW:1676-1738`, `PTV:1006-1022`,
 //! `AMB:17-110`). The bytes are built on the UI thread; a short-lived worker writes them and
-//! nothing here probes, stats or creates a folder (a network folder included). A restored
+//! nothing here probes, stats or creates a folder (a network folder included), except the default
+//! archive folder in Termurion's own data folder. A restored
 //! archive opens through the arrangement loader's gate (`open_arrangement_windows`, B10).
 
 use super::*;
@@ -156,8 +157,13 @@ impl App {
         if !profile.bool("Archive On Closure") {
             return;
         }
-        let folder = profile.string("Archive Directory");
-        if folder.is_empty() {
+        // A profile with archiving on and no folder saves to the default one (iTerm2 72c85bfd1).
+        let typed = profile.string("Archive Directory");
+        let folder = ar::folder_or_default(&typed);
+        if folder == ar::default_folder()
+            && let Err(e) = ar::make_default_folder()
+        {
+            let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&folder, &e), false);
             return;
         }
         let name = ar::auto_file_name(&crate::session_log::now_parts().0, &self.session_title(id));
@@ -179,8 +185,17 @@ impl App {
             let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&path.display().to_string(), "the archive folder is not a full path"), false);
             return;
         }
-        if let Err(e) = self.save_archive_to(id, &path) {
-            let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&path.display().to_string(), &e), false);
+        match self.save_archive_to(id, &path) {
+            // Undo Close can bring the session back from this file after its undo time ran out.
+            Ok(()) => {
+                // Only a close that waits for Undo can come back; no other close keeps a path.
+                if self.undo_capture.is_some() {
+                    self.archive_paths.insert(id, path);
+                }
+            }
+            Err(e) => {
+                let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&path.display().to_string(), &e), false);
+            }
         }
     }
 

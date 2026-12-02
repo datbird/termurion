@@ -27,6 +27,48 @@ pub fn divorce(shared: &Profile, new_guid: String) -> SessionProfile {
     SessionProfile { profile, overridden: BTreeSet::new() }
 }
 
+/// The key that makes a profile a terminal's or a browser's.
+pub const TYPE_KEY: &str = "Custom Command";
+
+fn browser_of(p: &Profile) -> bool {
+    crate::browser::is_browser(&p.string(TYPE_KEY))
+}
+
+/// A write of `values` to a live session whose type is `browser`: a Custom Command that would make
+/// it the other kind is dropped, so the session keeps the type it was created with (iTerm2
+/// 0ab4c83f7; a terminal that claimed to be a browser lost its tab and window names).
+pub fn without_type_change(browser: bool, values: &[(String, Option<Value>)]) -> Vec<(String, Option<Value>)> {
+    values
+        .iter()
+        .filter(|(k, v)| {
+            k != TYPE_KEY || v.as_ref().and_then(Value::as_str).is_some_and(crate::browser::is_browser) == browser
+        })
+        .cloned()
+        .collect()
+}
+
+/// What a profile write needs the session to redo. Only a color needs just the colors; any other
+/// key, and any key nobody classified, runs the full reload: a mistake there is slow, never wrong
+/// (iTerm2 d2d73e836).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reload {
+    Colors,
+    Everything,
+}
+
+/// The reload the keys of a write call for: the colors alone when every key is a color of the
+/// profile (a base key or its Light or Dark variant), and the whole reload for an empty write.
+pub fn reload_for<'a>(keys: impl IntoIterator<Item = &'a str>) -> Reload {
+    let mut any = false;
+    for k in keys {
+        any = true;
+        if !crate::bindings::is_color_key(k) {
+            return Reload::Everything;
+        }
+    }
+    if any { Reload::Colors } else { Reload::Everything }
+}
+
 /// Keys that belong to the copy itself, never compared with the shared profile.
 fn own(key: &str) -> bool {
     key == GUID || key == ORIGINAL_GUID
@@ -64,6 +106,11 @@ impl SessionProfile {
 
     /// The shared profile changed: keys the session did not override follow it.
     pub fn merge(&mut self, shared: &Profile) {
+        // The shared profile changed type (Settings > General > Profile Type rewrites its Custom
+        // Command): this session keeps its own and follows the rest (iTerm2 0ab4c83f7).
+        if browser_of(shared) != browser_of(&self.profile) {
+            self.overridden.insert(TYPE_KEY.to_string());
+        }
         for (k, v) in &shared.values {
             if !own(k) && !self.overridden.contains(k) {
                 self.profile.values.insert(k.clone(), v.clone());
@@ -122,6 +169,92 @@ mod tests {
         base.values.remove("Cursor Type");
         s.merge(&base);
         assert!(!s.profile.values.contains_key("Cursor Type"));
+    }
+
+    fn typed(base: &Profile, command: &str) -> Profile {
+        let mut p = base.clone();
+        p.set(TYPE_KEY, Value::String(command.into()));
+        p
+    }
+
+    /// A shared profile that turns into a browser (or back) leaves its open sessions what they
+    /// are; they still follow every other edit. The names the person gave their tabs stay.
+    #[test]
+    fn changing_profile_type_keeps_names() {
+        let mut base = typed(&shared(), "No");
+        base.set("Name", Value::String("Work".into()));
+        let mut terminal = divorce(&base, "t".into());
+        // A browser session made from a terminal profile, as `open_in_browser_pane` makes it.
+        let mut browser = divorce(&base, "b".into());
+        browser.set(&[(TYPE_KEY.into(), Some(Value::String(crate::browser::BROWSER_VALUE.into())))], &base);
+        let mut edited = typed(&base, crate::browser::BROWSER_VALUE);
+        edited.set("Blend", Value::Float(0.1));
+        terminal.merge(&edited);
+        browser.merge(&edited);
+        assert!(!browser_of(&terminal.profile), "the terminal session stays a terminal");
+        assert!(terminal.overridden.contains(TYPE_KEY));
+        assert_eq!(terminal.profile.float("Blend"), 0.1, "and follows the rest of the shared profile");
+        assert!(browser_of(&browser.profile), "the browser session stays a browser");
+        // The profile turns back into a terminal: the browser session keeps its type again.
+        let back = typed(&edited, "Yes");
+        terminal.merge(&back);
+        browser.merge(&back);
+        assert_eq!(terminal.profile.string(TYPE_KEY), "No", "the session's own command stays until it matches the shared one");
+        assert!(terminal.overridden.contains(TYPE_KEY));
+        assert!(browser_of(&browser.profile));
+        assert!(browser.overridden.contains(TYPE_KEY));
+        // A session-specific write cannot change the type either.
+        let write = [(TYPE_KEY.to_string(), Some(Value::String(crate::browser::BROWSER_VALUE.into()))), ("Blend".to_string(), Some(Value::Float(0.4)))];
+        let kept = without_type_change(false, &write);
+        assert_eq!(kept, vec![("Blend".to_string(), Some(Value::Float(0.4)))]);
+        assert_eq!(without_type_change(true, &write), write.to_vec(), "a browser asking to be a browser is no change");
+        let to_terminal = [(TYPE_KEY.to_string(), Some(Value::String("No".into())))];
+        assert!(without_type_change(true, &to_terminal).is_empty());
+        assert!(without_type_change(true, &[(TYPE_KEY.to_string(), None)]).is_empty(), "removing the key is a change to a terminal");
+        assert_eq!(without_type_change(false, &to_terminal), to_terminal.to_vec());
+    }
+
+    /// A program that sets colors with escape sequences (a cursor color on every tmux pane switch)
+    /// rewrites colors only: those writes reload the colors, never the whole profile. A write that
+    /// holds anything else, or a key nobody classified, reloads everything.
+    #[test]
+    fn an_escape_color_change_reloads_only_colors_and_keeps_copy_mode() {
+        assert_eq!(reload_for(["Cursor Color"]), Reload::Colors);
+        assert_eq!(reload_for(["Cursor Color (Dark)", "Background Color (Light)", "Ansi 3 Color"]), Reload::Colors);
+        assert_eq!(reload_for(["Badge Color", "Tab Color"]), Reload::Colors);
+        assert_eq!(reload_for(["Cursor Color", "Blend"]), Reload::Everything, "one other key is the full reload");
+        assert_eq!(reload_for(["Use Separate Colors for Light and Dark Mode"]), Reload::Everything, "the switch changes how other keys resolve");
+        assert_eq!(reload_for(["No Such Key"]), Reload::Everything, "an unclassified key is never trusted");
+        assert_eq!(reload_for([]), Reload::Everything, "nothing changed is not a reason to skip the reload");
+        // Every color the schema knows is a colors-scope key: a new color key is classified by its type.
+        for s in crate::schema::profile().iter().filter(|s| s.kind == crate::schema::Kind::Color) {
+            assert_eq!(reload_for([s.key.as_str()]), Reload::Colors, "{}", s.key);
+        }
+        // Copy mode lives in the app, keyed by pane, and the colors reload never touches it. The
+        // writes go through `set_session_values`, which picks the reload from the keys.
+        let ui = include_str!("app/session_ui.rs");
+        let write = &ui[ui.find("fn set_session_values").unwrap()..];
+        let write = &write[..write.find("\n    }\n").unwrap()];
+        assert!(write.contains("reload_for(") && write.contains("refresh_pane_colors("), "{write}");
+        let colors = &ui[ui.find("fn refresh_pane_colors").unwrap()..];
+        let colors = &colors[..colors.find("\n    }\n").unwrap()];
+        assert!(!colors.contains("copy_modes") && !colors.contains("refresh_panes(") && !colors.contains("ensure_faces"), "{colors}");
+    }
+
+    /// A key missing from both profiles is no override: a color a program set and then reset
+    /// leaves the session following the profile again (iTerm2 61c2ca3c1).
+    #[test]
+    fn a_key_missing_from_both_is_not_overridden() {
+        let base = shared();
+        let mut s = divorce(&base, "g".into());
+        s.set(&[("Tab Color".into(), Some(Value::String("x".into())))], &base);
+        assert!(s.overridden.contains("Tab Color"), "set by the program: overridden");
+        s.set(&[("Tab Color".into(), None)], &base);
+        assert!(!s.overridden.contains("Tab Color"), "reset: gone from both, so equal");
+        let mut with = base.clone();
+        with.set("Tab Color", Value::String("y".into()));
+        s.merge(&with);
+        assert_eq!(s.profile.get("Tab Color"), Some(Value::String("y".into())), "a color added in Settings now reaches the session");
     }
 
     #[test]

@@ -629,9 +629,27 @@ impl Screen {
             self.resize(c, r);
         }
         self.feed_restored(text, cursor, banner);
+        // The window is fit to this screen later; a slide of its rows is undone then.
+        self.arm_restore_fit();
         if saved.is_some() {
             self.resize(own.0, own.1);
         }
+    }
+
+    /// iTerm2's `moveScreenContentToBottom`: the finished program's output and the end message go
+    /// down so the restart offer, which covers the top rows, does not hide them. Only empty rows
+    /// below the content are given up; the history is untouched.
+    pub fn move_content_to_bottom(&mut self) -> usize {
+        let moved = self.term.move_screen_content_to_bottom();
+        if moved > 0 {
+            // Rows moved: checking goes on from the cursor, and banner rows are not where they were.
+            self.triggers_from_cursor();
+            let off = self.term.grid().scrolled_off() as i64;
+            if let Some((n, _)) = self.restored_bar.as_mut().filter(|(n, _)| *n >= off) {
+                *n += moved as i64;
+            }
+        }
+        moved
     }
 
     pub fn feed_restored(&mut self, text: &str, cursor: Option<(usize, usize)>, banner: Option<(&str, (u8, u8))>) {
@@ -2776,5 +2794,171 @@ mod tests {
         s.set_triggers(vec![t], TriggerPrefs::default());
         s.feed(b"\x07");
         assert_eq!(requests(&mut s), vec![TriggerRequest::ProfileSetting { key: "Silence Bell".into(), on: false }]);
+    }
+}
+
+/// Session restoration and the end of a session (iTerm2 9db0ed4b7, e33fa985a, 2e23316c3, 289681483,
+/// d6b55e7a6).
+#[cfg(test)]
+mod lifecycle_tests {
+    use crate::screen::Screen;
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line};
+
+    /// The screen's rows (not the history), trailing blanks cut.
+    fn screen_rows(s: &Screen) -> Vec<String> {
+        let g = s.term().grid();
+        (0..g.screen_lines() as i32).map(|l| (0..g.columns()).map(|c| g[Line(l)][Column(c)].c).collect::<String>().trim_end().to_string()).collect()
+    }
+
+    /// A screen cleared with ED 2 and written on lower down, saved with its history.
+    fn cleared_and_saved() -> (String, (usize, usize)) {
+        let mut s = Screen::with_scrollback(30, 10, 1000);
+        for i in 1..=30 {
+            s.feed(format!("old {i}\r\n").as_bytes());
+        }
+        s.feed(b"\x1b[2J\x1b[4;1Hnew one\r\nnew two\r\n$ ");
+        crate::styled_copy::sgr_restorable(&s)
+    }
+
+    /// A restored session is made at the wrong size and fit to its window. The trip must not trim
+    /// the blank rows under a cleared screen and pull the old lines from the history onto it.
+    #[test]
+    fn a_cleared_screen_is_not_brought_back_on_restore() {
+        let (text, at) = cleared_and_saved();
+        for made in [5usize, 10, 25] {
+            for fit in [10usize, 8] {
+                let mut r = Screen::with_scrollback(30, made, 1000);
+                r.feed_restored_sized(&text, Some(at), Some(("Session Contents Restored", (38, 102))), Some((30, 10)));
+                r.resize(30, fit);
+                let rows = screen_rows(&r);
+                assert!(!rows.iter().any(|l| l.starts_with("old")), "made at {made}, fit to {fit}: the old lines came back: {rows:?}");
+                let (one, two) = (rows.iter().position(|l| l == "new one"), rows.iter().position(|l| l == "new two"));
+                assert!(one.is_some() && two == one.map(|n| n + 1), "made at {made}, fit to {fit}: {rows:?}");
+            }
+        }
+        // A window taller than the saved grid fills its extra rows from the history like any grow.
+        let mut taller = Screen::with_scrollback(30, 5, 1000);
+        taller.feed_restored_sized(&text, Some(at), None, Some((30, 10)));
+        taller.resize(30, 14);
+        assert!(screen_rows(&taller).iter().any(|l| l.starts_with("old")), "a taller window shows history");
+        // Output after the restore moves the cursor's line: a later resize is the person's own.
+        let mut r = Screen::with_scrollback(30, 5, 1000);
+        r.feed_restored_sized(&text, Some(at), None, Some((30, 10)));
+        r.feed(b"\r\nmore output\r\n");
+        r.resize(30, 10);
+        assert!(r.restore_fit.as_ref().is_none_or(|f| !f.slide), "output ends the slide");
+    }
+
+    /// A program that set a scroll region keeps it through the restore's resizes, back at the saved
+    /// size; a region set since, or none saved, stays as it is.
+    #[test]
+    fn a_running_programs_scroll_region_is_restored() {
+        let mut s = Screen::with_scrollback(30, 10, 100);
+        s.feed(b"\x1b[3;8r");
+        let region = (s.term().scroll_region().start.0 as usize, s.term().scroll_region().end.0 as usize);
+        assert_eq!(region, (2, 8));
+        // Saved with the session, and read back held to a sane shape.
+        let value = crate::arrangement::scroll_region_value(region, 10).expect("a partial region is saved");
+        let mut table = toml::Table::new();
+        table.insert(crate::arrangement::SCROLL_REGION_KEY.into(), value);
+        let session = toml::Value::Table(table);
+        assert_eq!(crate::arrangement::saved_scroll_region(&session), Some((2, 8)));
+        assert_eq!(crate::arrangement::scroll_region_value((0, 10), 10), None, "the whole screen is no region");
+        let bad = |top: i64, bottom: i64| {
+            let mut r = toml::Table::new();
+            r.insert("Top".into(), toml::Value::Integer(top));
+            r.insert("Bottom".into(), toml::Value::Integer(bottom));
+            let mut t = toml::Table::new();
+            t.insert(crate::arrangement::SCROLL_REGION_KEY.into(), toml::Value::Table(r));
+            crate::arrangement::saved_scroll_region(&toml::Value::Table(t))
+        };
+        assert_eq!((bad(5, 5), bad(7, 3), bad(-1, 4), bad(0, 99_999)), (None, None, None, None));
+        let (text, at) = crate::styled_copy::sgr_restorable(&s);
+        let full = |r: &Screen| (r.term().scroll_region().start.0, r.term().scroll_region().end.0);
+        // Made at another size, fed, the region asked for, fit back to the saved size.
+        let mut r = Screen::with_scrollback(30, 6, 100);
+        r.feed_restored_sized(&text, Some(at), None, Some((30, 10)));
+        r.restore_scroll_region((2, 8), (30, 10));
+        assert_eq!(full(&r), (0, 6), "not at the saved size yet");
+        r.resize(30, 10);
+        assert_eq!(full(&r), (2, 8), "back at the saved size");
+        // A different size on the way keeps waiting; a program's own region wins.
+        let mut r = Screen::with_scrollback(30, 6, 100);
+        r.feed_restored_sized(&text, Some(at), None, Some((30, 10)));
+        r.restore_scroll_region((2, 8), (30, 10));
+        r.resize(30, 12);
+        assert_eq!(full(&r), (0, 12));
+        r.feed(b"\x1b[2;4r");
+        r.resize(30, 10);
+        assert_eq!(full(&r), (0, 10), "a region set since is the program's: the resize reset it, the saved one is not forced");
+        // A session that is not reattached never asks: nothing comes back.
+        let mut fresh = Screen::with_scrollback(30, 6, 100);
+        fresh.feed_restored_sized(&text, Some(at), None, Some((30, 10)));
+        fresh.resize(30, 10);
+        assert_eq!(full(&fresh), (0, 10));
+    }
+
+    /// The restored banner leaves the cursor at the start of the row under it: the shell's first
+    /// output follows the banner at once, with no blank row, whatever the cursor did before.
+    #[test]
+    fn output_starts_right_after_the_restored_banner() {
+        let banner = "Session Contents Restored on Mon";
+        let rows_after = |text: &str, at: Option<(usize, usize)>, cols: usize| {
+            let mut r = Screen::with_scrollback(cols, 12, 100);
+            r.feed_restored_sized(text, at, Some((banner, (38, 102))), Some((cols, 12)));
+            r.feed(b"shell output");
+            screen_rows(&r)
+        };
+        let found = |rows: &[String], what: &str| rows.iter().position(|l| l.starts_with(what)).unwrap_or_else(|| panic!("{what:?} missing: {rows:?}"));
+        // The cursor was mid-line (a prompt): the banner goes under it.
+        let rows = rows_after("one\ntwo\n$ ", Some((2, 2)), 60);
+        assert_eq!(found(&rows, "Session Contents") , found(&rows, "$") + 1, "{rows:?}");
+        assert_eq!(found(&rows, "shell output"), found(&rows, "Session Contents") + 1, "no blank row: {rows:?}");
+        // The cursor was at the start of a row: the banner sits on that row.
+        let rows = rows_after("one\ntwo\n", Some((2, 0)), 60);
+        assert_eq!(found(&rows, "shell output"), found(&rows, "Session Contents") + 1, "{rows:?}");
+        // A banner wider than the pane wraps: the output still follows its last row.
+        let rows = rows_after("one\n$ ", Some((1, 2)), 20);
+        let first = found(&rows, "Session Contents");
+        let last = rows.iter().rposition(|l| !l.is_empty() && !l.starts_with("shell output") && l != "$").unwrap();
+        assert!(last > first, "the banner wrapped onto a second row: {rows:?}");
+        assert_eq!(found(&rows, "shell output"), last + 1, "{rows:?}");
+    }
+
+    /// The restart offer covers the top rows of the pane, so a short program's output and the end
+    /// message go down below it. Only empty rows below the content are given up, the history stays
+    /// as it was and a mark moves with its row; a full screen and the alternate screen do nothing.
+    #[test]
+    fn short_output_is_not_hidden_by_the_restart_offer() {
+        let mut s = Screen::with_scrollback(30, 10, 100);
+        s.feed(b"\x1b]1337;SetMark\x07first\r\nsecond\r\n");
+        let before_history = s.term().grid().history_size();
+        let moved = s.move_content_to_bottom();
+        assert_eq!(moved, 7, "ten rows, three used (two lines and the cursor's row)");
+        let rows = screen_rows(&s);
+        assert_eq!(rows[7], "first");
+        assert_eq!(rows[8], "second");
+        assert!(rows[..7].iter().all(String::is_empty), "{rows:?}");
+        assert_eq!(s.term().grid().cursor.point.line.0, 9, "the cursor went down with its text");
+        assert_eq!(s.term().grid().history_size(), before_history, "no history was touched");
+        assert!(s.term().grid()[Line(7)].manual() != 0, "the mark stayed on its line");
+        assert_eq!(s.move_content_to_bottom(), 0, "already at the bottom");
+        // Text that fills the screen has nothing to give up.
+        let mut full = Screen::with_scrollback(30, 4, 100);
+        full.feed(b"a\r\nb\r\nc\r\nd");
+        assert_eq!(full.move_content_to_bottom(), 0);
+        assert_eq!(screen_rows(&full), ["a", "b", "c", "d"]);
+        // The alternate screen is left alone.
+        let mut alt = Screen::with_scrollback(30, 6, 100);
+        alt.feed(b"\x1b[?1049hhi");
+        assert_eq!(alt.move_content_to_bottom(), 0);
+        // Where it is called: only when the offer is shown, never for a suppressed one.
+        let ui = include_str!("app/session_end_ui.rs");
+        let offer = &ui[ui.find("fn offer_restart_at_end(").unwrap()..];
+        let offer = &offer[..offer.find("\n    }\n").unwrap()];
+        assert!(offer.contains("move_content_to_bottom()") && offer.contains("self.offer_restart(id)"), "{offer}");
+        assert_eq!(ui.matches("self.offer_restart_at_end(id)").count(), 2, "the Keep and the running-programs arms");
+        assert!(crate::session_end::after_exit(crate::session_end::Exit { action: crate::session_end::EndAction::NoAction, restartable: true, short_lived_single_use: false }, true).1 == crate::session_end::Outcome::Keep { offer_restart: false }, "a suppressed offer is never shown");
     }
 }

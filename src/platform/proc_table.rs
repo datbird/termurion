@@ -6,7 +6,7 @@ use super::unix::proc_table as imp;
 #[cfg(windows)]
 use super::windows::proc_table as imp;
 
-pub use imp::{open, rows, rows_under, wait_any, Opened};
+pub use imp::{cwd_of, open, rows, rows_under, wait_any, Opened};
 
 /// One process in the table.
 #[derive(Clone, Debug, PartialEq)]
