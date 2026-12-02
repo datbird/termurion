@@ -117,6 +117,8 @@ pub const ROW_HEIGHT_DETAIL: f32 = 38.0;
 pub const WINDOW_GLYPH: char = '\u{E737}';
 pub const TAB_GLYPH: char = '\u{E7C4}';
 pub const SESSION_GLYPH: char = '\u{E756}';
+/// A web browser session's mark (Segoe's globe), where a terminal shows `SESSION_GLYPH`.
+pub const GLOBE_GLYPH: char = '\u{E774}';
 pub const BURIED_GLYPH: char = '\u{E7B8}';
 pub const WORKGROUP_GLYPH: char = '\u{E716}';
 pub const BELL_GLYPH: char = '\u{E7ED}';
@@ -390,6 +392,14 @@ pub struct View {
     pub picker: Option<crate::mention::Picker>,
     /// The command bar's text; only a person's Send types it (ruling P17).
     pub text: String,
+    /// The text selected in the command bar when a send key was pressed, else None: that send
+    /// types only the selection and leaves the field as it was (iTerm2 f96c57449).
+    pub selected_text: Option<String>,
+    /// Each chip's last known name by its token, so a send can name a target that closed since.
+    pub chip_names: std::collections::BTreeMap<String, String>,
+    /// What each chosen row contributed when it was chosen, so a later click knows which chips
+    /// came from a row the person has since left (iTerm2 `lastSelection`).
+    pub last_selection: Vec<(RowKey, Vec<Chip>)>,
 }
 
 /// What a redraw asks the app to do (later tasks add variants).
@@ -426,7 +436,8 @@ pub enum Act {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SendError {
     NothingChosen,
-    Unknown(Vec<String>),
+    /// Every target the command named has closed; the names the chips showed.
+    TargetsGone(Vec<String>),
     NoCommand,
     NoMatch,
     NoneRunning,
@@ -436,7 +447,7 @@ impl SendError {
     pub fn text(&self) -> String {
         match self {
             SendError::NothingChosen => "Type @ to pick a session, or select rows first".to_string(),
-            SendError::Unknown(tokens) => format!("Unknown target {}", tokens.join(" ")),
+            SendError::TargetsGone(names) => format!("Nothing was sent. These targets no longer exist: {}", names.join(", ")),
             SendError::NoCommand => "Add a command after the @mention".to_string(),
             SendError::NoMatch => "No matching sessions".to_string(),
             SendError::NoneRunning => "No running sessions to send to".to_string(),
@@ -444,9 +455,51 @@ impl SendError {
     }
 }
 
-/// "Sent to <n> sessions" (iTerm2 does not singularize).
+/// "Sent to <n> session(s)" (`Cockpit.SentToSessions`, plural one and other).
 pub fn sent_text(n: usize) -> String {
-    format!("Sent to {n} sessions")
+    format!("Sent to {n} session{}", if n == 1 { "" } else { "s" })
+}
+
+/// The status after a send: the count, and one sentence naming the targets that had closed and
+/// were skipped (`Cockpit.SentToSessionsSkippingGoneTargets`, iTerm2 3c44141a5 and e62653351).
+pub fn sent_status(n: usize, skipped: &[String]) -> String {
+    if skipped.is_empty() {
+        return sent_text(n);
+    }
+    format!("{}. Skipped targets that no longer exist: {}", sent_text(n), skipped.join(", "))
+}
+
+/// Return in the command bar that sends: Shift, Option, or both (`sendEachActsAsSend`: Opt-Return
+/// and Opt-Shift-Return send in the Cockpit like Shift-Return, since a chip is never a command to
+/// run one by one). A plain Return is a newline. As (shift, alt).
+pub const SEND_RETURNS: [(bool, bool); 3] = [(true, false), (false, true), (true, true)];
+
+pub fn return_sends(shift: bool, alt: bool) -> bool {
+    SEND_RETURNS.contains(&(shift, alt))
+}
+
+/// The command a send types and whether the field clears after it: the selection when there is
+/// one (the field stays as it was), else the whole field. An object-replacement character a
+/// selection may hold is no text.
+pub fn send_text(typed: &str, selected: Option<&str>) -> (String, bool) {
+    match selected.map(|s| s.replace('\u{FFFC}', "")) {
+        Some(s) if !s.is_empty() => (s, false),
+        _ => (typed.to_string(), true),
+    }
+}
+
+/// The characters between two caret positions of `text` (counted in characters, either order),
+/// None when they are one place.
+pub fn selected_slice(text: &str, a: usize, b: usize) -> Option<String> {
+    let (from, to) = (a.min(b), a.max(b));
+    (from < to).then(|| text.chars().skip(from).take(to - from).collect())
+}
+
+/// What the Cockpit's command bar has no session for: Engage AI (iTerm2 F-370: it crashed there),
+/// Advanced Paste and Command History (F-377: they did nothing). With the Cockpit key, a menu
+/// action that acts on the focused session is refused rather than reaching some other window's.
+pub fn sessionless_refused(selector: &str) -> bool {
+    matches!(selector, "performNaturalLanguageQuery:" | "pasteOptions:" | "openCommandHistory:")
 }
 
 fn push_new(out: &mut Vec<PaneId>, panes: impl IntoIterator<Item = PaneId>) {
@@ -457,9 +510,19 @@ fn push_new(out: &mut Vec<PaneId>, panes: impl IntoIterator<Item = PaneId>) {
     }
 }
 
+/// The sessions a send reaches, and the chips whose targets have closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Planned {
+    pub targets: Vec<PaneId>,
+    /// The names of the closed targets that were skipped (`ChipSendPlan.send(skipped:)`).
+    pub skipped: Vec<String>,
+}
+
 /// The sessions a send reaches (`CW:885-966`). Chips are tokens with their "@"; the keywords
 /// `@all`, `@working`, `@waiting` and `@idle` (any case) range over `shown`, the rest go to
-/// `resolve` without the "@". Ok(None) is a send with nothing to do.
+/// `resolve` without the "@". A chip that resolves to nothing has closed: it is skipped and named
+/// by `name` (its label, not its id); only when every target is gone is nothing sent. Ok(None) is
+/// a send with nothing to do.
 pub fn plan(
     chips: &[String],
     text: &str,
@@ -467,7 +530,8 @@ pub fn plan(
     shown: &[PaneId],
     state: &dyn Fn(PaneId) -> State,
     resolve: &dyn Fn(&str) -> Option<Vec<PaneId>>,
-) -> Result<Option<Vec<PaneId>>, SendError> {
+    name: &dyn Fn(&str) -> String,
+) -> Result<Option<Planned>, SendError> {
     let blank = text.trim().is_empty();
     if chips.is_empty() {
         if blank {
@@ -478,9 +542,13 @@ pub fn plan(
         }
         let mut out = Vec::new();
         push_new(&mut out, selected.iter().copied());
-        return Ok(Some(out));
+        return Ok(Some(Planned { targets: out, skipped: Vec::new() }));
     }
-    let mut unknown = Vec::new();
+    if blank {
+        return Err(SendError::NoCommand);
+    }
+    let mut gone: Vec<String> = Vec::new();
+    let mut gone_tokens: Vec<&str> = Vec::new();
     let mut targets = Vec::new();
     for chip in chips {
         let bare = chip.strip_prefix('@').unwrap_or(chip);
@@ -496,20 +564,19 @@ pub fn plan(
             Some(Some(s)) => push_new(&mut targets, shown.iter().copied().filter(|p| state(*p) == s)),
             None => match resolve(bare) {
                 Some(panes) => push_new(&mut targets, panes),
-                None => unknown.push(chip.clone()),
+                None => {
+                    if !gone_tokens.contains(&bare) {
+                        gone_tokens.push(bare);
+                        gone.push(name(bare));
+                    }
+                }
             },
         }
     }
-    if !unknown.is_empty() {
-        return Err(SendError::Unknown(unknown));
-    }
-    if blank {
-        return Err(SendError::NoCommand);
-    }
     if targets.is_empty() {
-        return Err(SendError::NoMatch);
+        return Err(if gone.is_empty() { SendError::NoMatch } else { SendError::TargetsGone(gone) });
     }
-    Ok(Some(targets))
+    Ok(Some(Planned { targets, skipped: gone }))
 }
 
 /// What is typed into each target: the text trimmed, then a CR unless it ends in CR or LF
@@ -537,9 +604,55 @@ pub fn writes(targets: &[PaneId], text: &str, typable: &dyn Fn(PaneId) -> bool) 
     targets.iter().copied().filter(|p| typable(*p)).map(|p| (p, bytes.clone())).collect()
 }
 
-/// After a send the chips follow the chosen rows (`CW:958-966`), not the old chips.
-pub fn chips_after_send(selected: &[RowKey], world: &World) -> Vec<Chip> {
-    crate::mention::chips_for_rows(selected, world)
+/// The chips the command bar holds after the chosen rows change (iTerm2 `composerTargets`,
+/// F-241). A click retargets: the chosen rows' chips replace any chip in `releasable` (one the
+/// person could see and did not choose); every other chip stays, ahead of the choice, in order.
+/// So a chip for a row that is collapsed or filtered out survives a click on another row, and
+/// the clear after a send.
+pub fn chips_after_choice(existing: &[Chip], chosen: &[Chip], releasable: &[Chip]) -> Vec<Chip> {
+    let mut out: Vec<Chip> = existing.iter().filter(|c| !releasable.contains(c) && !chosen.contains(c)).cloned().collect();
+    for c in chosen {
+        if !out.contains(c) {
+            out.push(c.clone());
+        }
+    }
+    out
+}
+
+/// The chips a change of choice may replace (iTerm2 `releasableTokens`): those of every window,
+/// tab and session row `visible` in the list now, and those a row chosen before contributed
+/// (`last`) when it is still in the list and no longer chosen (clicking away from a collapsed
+/// workgroup lets go of its hidden sessions). A row chosen before that is now hidden releases
+/// nothing: the person never deselected it.
+pub fn releasable(visible: &[RowKey], chosen: &[RowKey], last: &[(RowKey, Vec<Chip>)], world: &World) -> Vec<Chip> {
+    let mut out: Vec<Chip> = Vec::new();
+    for key in visible.iter().filter(|k| matches!(k, RowKey::Window(_) | RowKey::Tab(_) | RowKey::Session(_))) {
+        out.extend(crate::mention::chips_for_rows(std::slice::from_ref(key), world));
+    }
+    for (key, chips) in last {
+        if visible.contains(key) && !chosen.contains(key) {
+            out.extend(chips.iter().cloned());
+        }
+    }
+    out
+}
+
+/// What each chosen row contributes, kept for the next change of choice.
+pub fn remember_choice(chosen: &[RowKey], world: &World) -> Vec<(RowKey, Vec<Chip>)> {
+    chosen.iter().map(|k| (k.clone(), crate::mention::chips_for_rows(std::slice::from_ref(k), world))).collect()
+}
+
+/// Whether the chip's window, tab or session still exists (a refresh drops the chips of ones
+/// that went away, so the next send does not meet a target that is gone).
+pub fn chip_alive(chip: &Chip, world: &World) -> bool {
+    match chip {
+        Chip::Window { guid } => world.windows.iter().any(|w| &w.guid == guid),
+        Chip::Tab { id } => world.windows.iter().flat_map(|w| &w.tabs).any(|t| t.id == *id),
+        Chip::Session { stable_id } => {
+            let all = world.windows.iter().flat_map(|w| &w.tabs).flat_map(|t| &t.sessions).chain(&world.buried);
+            crate::stable_id::find(stable_id, all.map(|s| (s.pane, s.stable_id.as_str()))).is_some()
+        }
+    }
 }
 
 /// The row a chip stands for.
@@ -790,50 +903,151 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    fn planned(targets: &[PaneId], skipped: &[&str]) -> Option<Planned> {
+        Some(Planned { targets: targets.to_vec(), skipped: skipped.iter().map(|s| s.to_string()).collect() })
+    }
+
     #[test]
     fn send_plan_follows_iterm2() {
         let idle = |_: PaneId| State::Idle;
         let none = |_: &str| None;
+        let same = |t: &str| t.to_string();
         // No chips: the text goes to the chosen rows' sessions.
-        assert_eq!(plan(&[], "ls", &[3, 1], &[1, 2, 3], &idle, &none), Ok(Some(vec![3, 1])));
-        assert_eq!(plan(&[], "", &[3], &[3], &idle, &none), Ok(None));
-        assert_eq!(plan(&[], " \n ", &[], &[], &idle, &none), Ok(None));
-        let e = plan(&[], "ls", &[], &[1], &idle, &none).unwrap_err();
+        assert_eq!(plan(&[], "ls", &[3, 1], &[1, 2, 3], &idle, &none, &same), Ok(planned(&[3, 1], &[])));
+        assert_eq!(plan(&[], "", &[3], &[3], &idle, &none, &same), Ok(None));
+        assert_eq!(plan(&[], " \n ", &[], &[], &idle, &none, &same), Ok(None));
+        let e = plan(&[], "ls", &[], &[1], &idle, &none, &same).unwrap_err();
         assert_eq!(e, SendError::NothingChosen);
         assert_eq!(e.text(), "Type @ to pick a session, or select rows first");
-        // A target that does not resolve.
-        let e = plan(&strs(&["@nope", "@ptys_X"]), "ls", &[], &[1], &idle, &none).unwrap_err();
-        assert_eq!(e, SendError::Unknown(strs(&["@nope", "@ptys_X"])));
-        assert_eq!(e.text(), "Unknown target @nope @ptys_X");
-        // Targets that resolve need a command.
+        // Chips with no command: the person is told to add one, before any target is looked at.
         let two = |t: &str| (t == "ptys_X").then(|| vec![2]);
-        let e = plan(&strs(&["@ptys_X"]), "  ", &[], &[1], &idle, &two).unwrap_err();
+        let e = plan(&strs(&["@ptys_X"]), "  ", &[], &[1], &idle, &two, &same).unwrap_err();
         assert_eq!(e, SendError::NoCommand);
         assert_eq!(e.text(), "Add a command after the @mention");
-        // A chip that names no pane.
+        assert_eq!(plan(&strs(&["@nope"]), "", &[], &[1], &idle, &two, &same), Err(SendError::NoCommand));
+        // A chip that names no pane at all (a window with none).
         let empty = |_: &str| Some(Vec::new());
-        let e = plan(&strs(&["@win:x"]), "ls", &[], &[1], &idle, &empty).unwrap_err();
+        let e = plan(&strs(&["@win:x"]), "ls", &[], &[1], &idle, &empty, &same).unwrap_err();
         assert_eq!(e, SendError::NoMatch);
         assert_eq!(e.text(), "No matching sessions");
-        // The order of the errors: unknown, then no command, then no match.
-        assert_eq!(plan(&strs(&["@nope", "@ptys_X"]), "", &[], &[1], &idle, &two), Err(SendError::Unknown(strs(&["@nope"]))));
-        assert_eq!(plan(&strs(&["@ptys_X"]), "", &[], &[], &idle, &empty), Err(SendError::NoCommand));
         // Keywords run over what the list shows, whatever the case.
-        assert_eq!(plan(&strs(&["@all"]), "ls", &[], &[1, 2, 3], &idle, &none), Ok(Some(vec![1, 2, 3])));
+        assert_eq!(plan(&strs(&["@all"]), "ls", &[], &[1, 2, 3], &idle, &none, &same), Ok(planned(&[1, 2, 3], &[])));
         let st = |p: PaneId| match p {
             2 => State::Idle,
             _ => State::Working,
         };
-        assert_eq!(plan(&strs(&["@WORKING"]), "ls", &[], &[1, 2, 3], &st, &none), Ok(Some(vec![1, 3])));
+        assert_eq!(plan(&strs(&["@WORKING"]), "ls", &[], &[1, 2, 3], &st, &none, &same), Ok(planned(&[1, 3], &[])));
         // keyword_state reads unknown as idle; the caller passes it, so the plan only compares.
         let kw = |p: PaneId| if p == 4 { crate::session_state::keyword_state(&Default::default()) } else { st(p) };
-        assert_eq!(plan(&strs(&["@idle"]), "ls", &[], &[1, 2, 4], &kw, &none), Ok(Some(vec![2, 4])));
+        assert_eq!(plan(&strs(&["@idle"]), "ls", &[], &[1, 2, 4], &kw, &none, &same), Ok(planned(&[2, 4], &[])));
         // A keyword plus a session chip: the union, each pane once, first seen first.
         let waiting = |p: PaneId| if p == 3 || p == 2 { State::Waiting } else { State::Idle };
-        assert_eq!(plan(&strs(&["@waiting", "@ptys_X"]), "ls", &[], &[1, 2, 3], &waiting, &two), Ok(Some(vec![2, 3])));
+        assert_eq!(plan(&strs(&["@waiting", "@ptys_X"]), "ls", &[], &[1, 2, 3], &waiting, &two, &same), Ok(planned(&[2, 3], &[])));
         assert_eq!(SendError::NoneRunning.text(), "No running sessions to send to");
         assert_eq!(sent_text(3), "Sent to 3 sessions");
-        assert_eq!(sent_text(1), "Sent to 1 sessions");
+        assert_eq!(sent_text(1), "Sent to 1 session");
+    }
+
+    /// iTerm2 3c44141a5 and e62653351: a chip whose target closed is skipped and named, not fatal.
+    #[test]
+    fn cockpit_skips_closed_targets_and_names_them() {
+        let idle = |_: PaneId| State::Idle;
+        let live = |t: &str| (t == "ptys_X").then(|| vec![2]);
+        let name = |t: &str| if t == "ptys_Y" { "build".to_string() } else { t.to_string() };
+        // One gone: the command goes to the one that remains, and the status names the gone one.
+        let got = plan(&strs(&["@ptys_X", "@ptys_Y"]), "ls", &[], &[1], &idle, &live, &name).unwrap();
+        assert_eq!(got, planned(&[2], &["build"]));
+        assert_eq!(sent_status(1, &["build".to_string()]), "Sent to 1 session. Skipped targets that no longer exist: build");
+        assert_eq!(sent_status(2, &strs(&["a", "b"])), "Sent to 2 sessions. Skipped targets that no longer exist: a, b");
+        assert_eq!(sent_status(2, &[]), "Sent to 2 sessions", "nothing skipped, nothing said");
+        // All gone: nothing is sent, and the names are the chips' own, never the internal id.
+        let e = plan(&strs(&["@ptys_Y", "@ptys_Z", "@ptys_Y"]), "ls", &[], &[1], &idle, &|_: &str| None, &name).unwrap_err();
+        assert_eq!(e, SendError::TargetsGone(strs(&["build", "ptys_Z"])));
+        assert_eq!(e.text(), "Nothing was sent. These targets no longer exist: build, ptys_Z");
+        // A command is still asked for first.
+        assert_eq!(plan(&strs(&["@ptys_Y"]), " ", &[], &[1], &idle, &|_: &str| None, &name), Err(SendError::NoCommand));
+    }
+
+    #[test]
+    fn cockpit_opt_return_sends() {
+        assert!(return_sends(true, false), "Shift-Return");
+        assert!(return_sends(false, true), "Opt-Return acts as Send, not as enqueue each");
+        assert!(return_sends(true, true), "Opt-Shift-Return acts as Send, not as send each");
+        assert!(!return_sends(false, false), "a plain Return is a newline");
+    }
+
+    #[test]
+    fn cockpit_sends_only_the_selection() {
+        // Nothing selected: the whole field goes and the field clears.
+        assert_eq!(send_text("ls -la", None), ("ls -la".to_string(), true));
+        assert_eq!(send_text("ls -la", Some("")), ("ls -la".to_string(), true));
+        // A selection: only it goes, and the field is left as it was.
+        assert_eq!(send_text("echo one; echo two", Some("echo two")), ("echo two".to_string(), false));
+        assert_eq!(send_text("a\u{FFFC}b", Some("\u{FFFC}")), ("a\u{FFFC}b".to_string(), true), "a chip alone is no selection");
+        assert_eq!(selected_slice("hello world", 6, 11).as_deref(), Some("world"));
+        assert_eq!(selected_slice("hello world", 11, 6).as_deref(), Some("world"), "either way round");
+        assert_eq!(selected_slice("h\u{e9}llo", 1, 3).as_deref(), Some("\u{e9}l"), "characters, not bytes");
+        assert_eq!(selected_slice("hello", 2, 2), None);
+    }
+
+    #[test]
+    fn engage_ai_is_disabled_in_the_cockpit() {
+        for selector in ["performNaturalLanguageQuery:", "pasteOptions:", "openCommandHistory:"] {
+            assert!(sessionless_refused(selector), "{selector} has no session behind the command bar");
+        }
+        assert!(!sessionless_refused("paste:") && !sessionless_refused("copy:"), "ordinary editing still works");
+        let menu = include_str!("app/menu.rs");
+        let at = menu.find("let sel = item.selector.as_str();\n        // The Cockpit").expect("the menu handler");
+        let head = &menu[at..at + 400];
+        assert!(head.contains("cockpit::sessionless_refused(sel)") && head.contains("cockpit_is_key()"), "the menu refuses these while the Cockpit is key");
+    }
+
+    #[test]
+    fn the_cockpit_closes_with_the_shortcut_close() {
+        // iTerm2 01094a56e: Cmd-W closes the Cockpit (Ctrl-W on Windows and Linux, like every egui window).
+        let ui = include_str!("cockpit_ui.rs");
+        let at = ui.find("egui::Key::W) && i.modifiers.command").expect("the close key");
+        assert!(ui[at..].contains("Act::Closed"), "it answers Closed");
+    }
+
+    fn chip_for(pane: PaneId) -> Chip {
+        Chip::Session { stable_id: format!("ptys_0123456789A{}", ["BW", "CX", "DY"][pane as usize - 1]) }
+    }
+
+    /// iTerm2 2821a9cb0: a click replaces only the chips the person could see and did not choose.
+    #[test]
+    fn chips_survive_a_click_on_another_row() {
+        use RowKey::*;
+        let w = world();
+        let hidden = chip_for(1);
+        let shown = chip_for(3);
+        // The visible list holds the window, its tab and session 3; session 1 is collapsed away.
+        let visible = vec![Window("G".into()), Tab(7), Session(3)];
+        let none: Vec<(RowKey, Vec<Chip>)> = Vec::new();
+        let release = releasable(&visible, &[Session(3)], &none, &w);
+        // The chip for the hidden row 1 stays; the chosen row's chip is added once.
+        let after = chips_after_choice(&[hidden.clone(), shown.clone()], &[shown.clone()], &release);
+        assert_eq!(after, vec![hidden.clone(), shown.clone()]);
+        // Choosing nothing keeps only hidden chips: the visible one was seen and left unchosen.
+        let release = releasable(&visible, &[], &remember_choice(&[Session(3)], &w), &w);
+        assert_eq!(chips_after_choice(&[hidden.clone(), shown.clone()], &[], &release), vec![hidden.clone()]);
+        // A row chosen before that is now hidden releases nothing (the person never left it).
+        let release = releasable(&[Window("G".into())], &[], &remember_choice(&[Session(3)], &w), &w);
+        assert!(!release.contains(&shown));
+        // What a container contributed is let go when it is deselected and still shown.
+        let release = releasable(&[Window("G".into()), Tab(7)], &[Tab(7)], &remember_choice(&[Window("G".into())], &w), &w);
+        assert!(release.contains(&Chip::Window { guid: "G".into() }));
+        // The same choice twice is the same chips.
+        let once = chips_after_choice(&[], &[shown.clone()], &[]);
+        assert_eq!(chips_after_choice(&once, &[shown.clone()], &[]), once);
+    }
+
+    #[test]
+    fn a_gone_chip_is_not_alive() {
+        let w = world();
+        assert!(chip_alive(&chip_for(1), &w) && chip_alive(&Chip::Tab { id: 7 }, &w) && chip_alive(&Chip::Window { guid: "G".into() }, &w));
+        assert!(!chip_alive(&Chip::Tab { id: 99 }, &w) && !chip_alive(&Chip::Window { guid: "H".into() }, &w));
+        assert!(!chip_alive(&Chip::Session { stable_id: "ptys_0123456789AAA".into() }, &w));
     }
 
     #[test]
@@ -845,7 +1059,7 @@ mod tests {
     }
 
     fn session(pane: PaneId, id: &str, exited: bool) -> crate::cockpit_rows::SessionFact {
-        crate::cockpit_rows::SessionFact { pane, stable_id: id.into(), name: format!("s{pane}"), status: Default::default(), exited, alt_screen: false, ancestors: Vec::new(), armed: false, role: None }
+        crate::cockpit_rows::SessionFact { pane, stable_id: id.into(), name: format!("s{pane}"), status: Default::default(), exited, alt_screen: false, ancestors: Vec::new(), armed: false, role: None, browser: false }
     }
 
     fn world() -> World {
@@ -893,9 +1107,8 @@ mod tests {
         use RowKey::*;
         let w = world();
         let sel = vec![Window("G".into()), Session(1)];
-        assert_eq!(chips_after_send(&sel, &w), crate::mention::chips_for_rows(&sel, &w));
-        assert_eq!(chips_after_send(&sel, &w).len(), 2);
-        assert_eq!(chips_after_send(&[], &w), Vec::<Chip>::new());
+        assert_eq!(crate::mention::chips_for_rows(&sel, &w).len(), 2);
+        assert_eq!(crate::mention::chips_for_rows(&[], &w), Vec::<Chip>::new());
         // chip_row maps a chip back to its row.
         assert_eq!(chip_row(&Chip::Window { guid: "G".into() }, &w), Some(Window("G".into())));
         assert_eq!(chip_row(&Chip::Tab { id: 7 }, &w), Some(Tab(7)));

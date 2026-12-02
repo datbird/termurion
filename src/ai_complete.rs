@@ -117,22 +117,21 @@ pub fn item_from_line(line: &str, prefix: &str) -> Option<Item> {
 /// Every item of the model's answer, with `{{FILE}}` expanded over `files` and the files
 /// appended when nothing expanded (`AC:49-95`).
 pub fn items_from_response(content: &str, prefix: &str, files: &[Item]) -> Vec<Item> {
-    items_from_response_with(content, prefix, files, files)
+    items_from_response_with(content, prefix, files, files, "", &|n: &str| n.to_string())
 }
 
-/// `items_from_response` with the files to expand (the unescaped values the prompt carried) apart
-/// from the files to append (the escaped items the popup shows).
-pub fn items_from_response_with(content: &str, prefix: &str, expand: &[Item], append: &[Item]) -> Vec<Item> {
+/// `items_from_response` with the files to expand (the unescaped suffixes after the typed `word`)
+/// apart from the files to append (the escaped items the popup shows). `quote` escapes a name for
+/// the shell the line is typed into: a suggestion is inserted as it is, with none of the
+/// escaping a plain file completion gets.
+pub fn items_from_response_with(content: &str, prefix: &str, expand: &[Item], append: &[Item], word: &str, quote: &dyn Fn(&str) -> String) -> Vec<Item> {
     let other = regex::Regex::new(r"\{\{([A-Z0-9_]+)\}\}").expect("a fixed pattern");
     let mut expanded = false;
     let mut items: Vec<Item> = Vec::new();
     for found in content.split('\n').filter_map(|l| item_from_line(l, prefix)) {
         if found.value.contains(FILE_PLACEHOLDER) {
             expanded = true;
-            let mut sorted: Vec<&Item> = expand.iter().collect();
-            sorted.sort_by(|a, b| a.value.cmp(&b.value));
-            // The file goes into the surrounding text, so `rm {{FILE}}` stays a command.
-            items.extend(sorted.into_iter().map(|f| Item { value: found.value.replace(FILE_PLACEHOLDER, &f.value), ..found.clone() }));
+            items.extend(expand_file_placeholder(&found, expand, word, quote));
         } else if found.value.contains("{{") {
             let value = other.replace_all(&found.value, "($1)").into_owned();
             items.push(Item { value, ..found });
@@ -146,6 +145,64 @@ pub fn items_from_response_with(content: &str, prefix: &str, expand: &[Item], ap
     let mut seen = std::collections::HashSet::new();
     items.retain(|i| seen.insert(i.value.clone()));
     items
+}
+
+/// The names the prompt offers: a file completion is only the rest of the word being typed
+/// (`ror.log` for `er`), so the model is given the whole name (iTerm2 `promptFilenames`).
+pub fn prompt_filenames(files: &[Item], word: &str) -> Vec<String> {
+    files.iter().map(|f| format!("{word}{}", f.value)).collect()
+}
+
+/// `{{FILE}}` in one suggestion, once per file (iTerm2 `expandingFilePlaceholder`). A file item
+/// carries only the suffix to type after `word`, so the name is rebuilt as word + suffix and
+/// quoted. An append that opens with `{{FILE}}` goes right after the partly typed word, so it
+/// takes just the quoted suffix there. A directory the model wrote before the placeholder that is
+/// the typed word's own is not doubled.
+pub fn expand_file_placeholder(found: &Item, files: &[Item], word: &str, quote: &dyn Fn(&str) -> String) -> Vec<Item> {
+    let continues_word = found.kind == ItemKind::AiSuggestion && found.value.starts_with(FILE_PLACEHOLDER);
+    let mut sorted: Vec<&Item> = files.iter().collect();
+    sorted.sort_by(|a, b| a.value.cmp(&b.value));
+    sorted
+        .into_iter()
+        .map(|f| {
+            let mut value = found.value.clone();
+            if continues_word {
+                value = format!("{}{}", quote(&f.value), &value[FILE_PLACEHOLDER.len()..]);
+            }
+            Item { value: substitute_file_placeholder(&value, word, &f.value, quote), ..found.clone() }
+        })
+        .collect()
+}
+
+/// Each `{{FILE}}` of `value` becomes the quoted whole name, or the name inside the typed
+/// directory when the text right before the placeholder already ends with that directory.
+fn substitute_file_placeholder(value: &str, word: &str, suffix: &str, quote: &dyn Fn(&str) -> String) -> String {
+    let full = quote(&format!("{word}{suffix}"));
+    let dir_end = word.rfind('/').map(|i| i + 1);
+    let directory = dir_end.map_or("", |i| &word[..i]);
+    let forms: Vec<String> = if directory.is_empty() { Vec::new() } else { vec![directory.to_string(), quote(directory)] };
+    let in_directory = dir_end.map(|i| quote(&format!("{}{suffix}", &word[i..])));
+    let mut out = String::new();
+    let mut rest = value;
+    while let Some(at) = rest.find(FILE_PLACEHOLDER) {
+        out.push_str(&rest[..at]);
+        let doubled = forms.iter().any(|d| starts_word_with(&out, d));
+        out.push_str(match (&in_directory, doubled) {
+            (Some(name), true) => name,
+            _ => &full,
+        });
+        rest = &rest[at + FILE_PLACEHOLDER.len()..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Whether `text` ends with `directory` and that directory begins a shell word (after `./`
+/// too), so `backup/logs/` does not count as `logs/`.
+fn starts_word_with(text: &str, directory: &str) -> bool {
+    let Some(before) = text.strip_suffix(directory) else { return false };
+    let before = before.strip_suffix("./").unwrap_or(before);
+    before.chars().next_back().is_none_or(|c| c.is_whitespace() || matches!(c, '"' | '\'' | '='))
 }
 
 /// The last `HISTORY_COUNT` commands, oldest first (`PSS:1111-1154`); `uses` is oldest first.
@@ -318,6 +375,61 @@ mod tests {
         assert_eq!(one("replace\tBlank\t   ", "x"), None);
     }
 
+    /// A file item is only the suffix after the typed word (`ror.log` for `er`).
+    fn suffixes(names: &[&str]) -> Vec<Item> {
+        names.iter().map(|n| file(n)).collect()
+    }
+
+    fn expanded(value: &str, kind: ItemKind, word: &str, names: &[&str]) -> Vec<String> {
+        let bash = |n: &str| crate::shell_history::insertable_dir(n, Some("bash"));
+        let found = item(value, kind);
+        expand_file_placeholder(&found, &suffixes(names), word, &bash).into_iter().map(|i| i.value).collect()
+    }
+
+    /// iTerm2 25c6932e7 and eaa8dc072: `{{FILE}}` is the whole file name, never the suffix, and
+    /// the directory the model already wrote is not doubled.
+    #[test]
+    fn file_placeholders_expand_to_the_whole_name_once() {
+        use ItemKind::AiReplacement as R;
+        assert_eq!(expanded("rm {{FILE}}", R, "er", &["ror.log"]), ["rm error.log"]);
+        assert_eq!(expanded("cat {{FILE}}", R, "", &["b.txt", "a.txt"]), ["cat a.txt", "cat b.txt"]);
+        assert_eq!(expanded("cc {{FILE}}", R, "src/ma", &["in.c"]), ["cc src/main.c"]);
+        assert_eq!(expanded("rm {{FILE}}", R, "my fi", &["le.txt"]), ["rm my\\ file.txt"], "the typed word is the unescaped one");
+        assert_eq!(expanded("open {{FILE}}", R, "~/Docum", &["ents"]), ["open \\~/Documents"], "a tilde is a literal name");
+        // An append that starts with the placeholder goes right after the typed word: the suffix only.
+        assert_eq!(expanded("{{FILE}} | head", ItemKind::AiSuggestion, "er", &["ror.log"]), ["ror.log | head"]);
+        assert_eq!(expanded(" > {{FILE}}", ItemKind::AiSuggestion, "er", &["ror.log"]), [" > error.log"]);
+        // The model wrote the typed directory already.
+        assert_eq!(expanded("rm logs/{{FILE}}", R, "logs/er", &["ror.log"]), ["rm logs/error.log"]);
+        assert_eq!(expanded("cat ./a/b/{{FILE}} | wc -l", R, "a/b/c", &[".txt"]), ["cat ./a/b/c.txt | wc -l"]);
+        assert_eq!(expanded("cp x backup/logs/{{FILE}}", R, "logs/er", &["ror.log"]), ["cp x backup/logs/logs/error.log"], "a directory inside another path is not the typed one");
+        assert_eq!(expanded("cp {{FILE}} backup/{{FILE}}", R, "logs/er", &["ror.log"]), ["cp logs/error.log backup/logs/error.log"]);
+        assert_eq!(expanded("rm my\\ logs/{{FILE}}", R, "my logs/er", &["ror.log"]), ["rm my\\ logs/error.log"], "the escaped form counts too");
+        // The prompt describes whole names, so the common prefix it offers is a name.
+        let names = prompt_filenames(&suffixes(&["ror.log", "ror.txt"]), "logs/er");
+        assert_eq!(names, ["logs/error.log", "logs/error.txt"]);
+        let (p, _) = prompt(&inputs("cat logs/er", "", None, false), &[], &names);
+        assert!(p.contains("which is: logs/error."), "{p}");
+    }
+
+    /// iTerm2 996418e66 and 390aed4ed: file values are escaped once, where they are made; the early
+    /// item, the ghost and the rows all carry that one escaping.
+    #[test]
+    fn ghost_text_for_files_is_escaped() {
+        let entries = [("my file.txt".to_string(), false)];
+        let items = suggest::files(&entries, "my", 10, Some("bash"));
+        assert_eq!(items[0].value, "\\ file.txt", "the rest of the name, escaped");
+        assert_eq!(suggest::ghost(&items, true).as_deref(), Some("\\ file.txt"), "with AI off the ghost is the escaped text");
+        // With the model on, the early result is built from those values and pinned first: it
+        // is not escaped a second time, and no second copy of the row appears.
+        let early = early_item(&items, &[], "ls my").expect("an early item");
+        assert_eq!((early.value.as_str(), early.kind), ("\\ file.txt", ItemKind::File));
+        let (rows, ghost) = shown(&with_first(Some(early), items.clone()), &[]);
+        assert_eq!(rows.iter().filter(|r| r.value == "\\ file.txt").count(), 1, "one copy of the row");
+        assert!(rows.iter().all(|r| !r.value.contains("\\\\")), "never doubled: {rows:?}");
+        assert_eq!(ghost.as_deref(), Some("\\ file.txt"));
+    }
+
     #[test]
     fn ai_expansion_follows_iterm2() {
         let files = [file("b.log"), file("a.log")];
@@ -333,10 +445,13 @@ mod tests {
         let got = items_from_response("replace\tOne\tls\nreplace\tTwo\tls", "list", &[]);
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].detail, "One");
-        // The expansion's files and the appended files can differ (unescaped against escaped).
-        let got = items_from_response_with("replace\tOpen\tcat {{FILE}}", "show", &[file("my file")], &[file("my\\ file")]);
-        assert_eq!(got.iter().map(|i| i.value.as_str()).collect::<Vec<_>>(), ["cat my file"]);
-        let got = items_from_response_with("replace\tList\tls", "show", &[file("my file")], &[file("my\\ file")]);
+        // The expansion's files and the appended files can differ (unescaped against escaped); the
+        // expanded name is escaped for the shell, as a suggestion is inserted with none of the
+        // escaping a file completion gets.
+        let bash = |n: &str| crate::shell_history::insertable_dir(n, Some("bash"));
+        let got = items_from_response_with("replace\tOpen\tcat {{FILE}}", "show", &[file("my file")], &[file("my\\ file")], "", &bash);
+        assert_eq!(got.iter().map(|i| i.value.as_str()).collect::<Vec<_>>(), ["cat my\\ file"]);
+        let got = items_from_response_with("replace\tList\tls", "show", &[file("my file")], &[file("my\\ file")], "", &bash);
         assert_eq!(got.iter().map(|i| i.value.as_str()).collect::<Vec<_>>(), ["ls", "my\\ file"]);
         // A response with no usable line is just the files.
         assert_eq!(items_from_response("nonsense", "x", &files).len(), 2);

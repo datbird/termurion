@@ -8913,7 +8913,12 @@ impl ApplicationHandler<UserEvent> for App {
         // Which window holds the keyboard, before any window's own handler takes the event.
         if let WindowEvent::Focused(f) = &event {
             let terminal = self.is_terminal_window(id);
+            let cockpit_was_key = self.cockpit_is_key();
             self.key_aux = key_aux_after(self.key_aux, id, *f, terminal);
+            // Engage AI, Advanced Paste and Command History follow whether the Cockpit has the keyboard.
+            if cockpit_was_key != self.cockpit_is_key() {
+                self.sync_checks();
+            }
             if *f && terminal {
                 self.fx_scan = true;
             }

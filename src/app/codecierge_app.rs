@@ -164,7 +164,7 @@ impl App {
     /// queued text goes. A run that is no longer the session's request is dropped.
     pub(super) fn codecierge_done(&mut self, guid: &str, id: u64, finished: Finished) {
         let Some(s) = self.codecierge.get_mut(guid) else { return };
-        if s.request != Some(id) {
+        if !s.awaits(id) {
             return;
         }
         s.request = None;
@@ -360,15 +360,7 @@ impl App {
         }
         if due {
             // Last: a remembered answer acts at once and may stop the session.
-            self.ask_ai(crate::ai_gate::Alert {
-                heading: cc::USAGE_HEADING.to_string(),
-                text: cc::USAGE_TEXT.to_string(),
-                buttons: vec![cc::KEEP_GOING, cc::STOP],
-                silence: Some(cc::USAGE_ID.to_string()),
-                then: crate::ai_gate::Then::CodeciergeUsage(guid),
-                gate: false,
-                close: None,
-            });
+            self.ask_ai(cc::usage_alert(&guid));
         }
     }
 }

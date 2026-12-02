@@ -148,10 +148,14 @@ fn load_overrides(store: &Store, overrides: &mut Overrides) {
     }
 }
 
-/// Whether removing messages from `chat` must stop it first: a turn in progress, a driver
-/// still reading, a parked request or a running command would outlive the messages (ruling F12).
-fn removal_needs_stop(broker: &Broker, agent: Option<&Agent>, chat: &str) -> bool {
-    broker.turn_in_progress(chat) || agent.is_some_and(|a| a.in_turn || a.driver.is_some() || !a.parks.is_empty() || a.running.is_some())
+/// Whether removing `removed` from `chat` must stop it first (ruling F12, iTerm2
+/// `abandonInFlightTurnIfRemoved`): the running turn answers a message that is going, or what it
+/// holds (a parked request, a running command, the reply it is streaming) is. A cut that leaves
+/// them alone leaves the turn running; the queued messages it takes are dequeued by the broker.
+fn removal_needs_stop(broker: &Broker, agent: Option<&Agent>, chat: &str, removed: &[String]) -> bool {
+    let gone = |id: &str| removed.iter().any(|r| r == id);
+    broker.running_head(chat).is_some_and(gone)
+        || agent.is_some_and(|a| a.parks.iter().any(|p| gone(&p.request_id)) || a.running.as_ref().is_some_and(|(r, _)| gone(r)) || a.streaming_id.as_deref().is_some_and(gone))
 }
 
 /// The chat rows the cleanup reads and writes (the store, or a test's failing stand-in).
@@ -439,13 +443,15 @@ impl App {
     /// its messages (ruling F12). The removed ids are a suffix of the chat.
     #[allow(dead_code)] // Called by the chat window (12d).
     pub(crate) fn chat_remove(&mut self, chat: &str, ids: &[String]) {
-        if removal_needs_stop(&self.chat_broker, self.chat_agents.get(chat), chat) {
-            self.chat_stop(chat);
-        }
         if self.chat_db().is_none() {
             return;
         }
-        let effects = self.chat_broker.remove(chat, ids.to_vec());
+        // The cut runs from the earliest named row to the end, hidden rows included.
+        let removed = self.chat_db.as_ref().and_then(|db| db.messages(chat).ok()).map(|all| chat_store::truncation(&all, ids)).unwrap_or_default();
+        if removal_needs_stop(&self.chat_broker, self.chat_agents.get(chat), chat, &removed) {
+            self.chat_stop(chat);
+        }
+        let effects = self.chat_broker.remove(chat, removed);
         if let Some(db) = self.chat_db.as_mut() {
             for e in &effects {
                 let _ = db.atomically(|s| write_effect(s, e));
@@ -1195,19 +1201,41 @@ mod tests {
     fn edit_during_a_parked_request_stops_it() {
         let broker = Broker::new();
         let mut agent = Agent::default();
-        assert!(!removal_needs_stop(&broker, None, "c"), "an idle chat needs no stop");
-        assert!(!removal_needs_stop(&broker, Some(&agent), "c"));
+        let cut = vec!["r".to_string()];
+        assert!(!removal_needs_stop(&broker, None, "c", &cut), "an idle chat needs no stop");
+        assert!(!removal_needs_stop(&broker, Some(&agent), "c", &cut));
         agent.parks.push(chat_agent::Park { call_id: String::new(), request_id: "r".into(), call: Call::ExecuteCommand { command: "ls".into() }, safe: None, cleared_typing: true, guid: "S-7".into(), send: None, site: None });
-        assert!(removal_needs_stop(&broker, Some(&agent), "c"), "a parked request outlives its message otherwise");
+        assert!(removal_needs_stop(&broker, Some(&agent), "c", &cut), "a parked request outlives its message otherwise");
+        assert!(!removal_needs_stop(&broker, Some(&agent), "c", &["other".to_string()]), "a cut that leaves the request alone leaves it parked");
         agent.parks.clear();
         agent.running = Some(("r".into(), "S-7".into()));
-        assert!(removal_needs_stop(&broker, Some(&agent), "c"), "a running command");
+        assert!(removal_needs_stop(&broker, Some(&agent), "c", &cut), "a running command");
         agent.running = None;
-        agent.in_turn = true;
-        assert!(removal_needs_stop(&broker, Some(&agent), "c"), "a turn");
-        let mut busy = Broker::new();
-        busy.turn("c", crate::chat_message::TurnEvent::Started);
-        assert!(removal_needs_stop(&busy, None, "c"));
+        agent.streaming_id = Some("r".into());
+        assert!(removal_needs_stop(&broker, Some(&agent), "c", &cut), "the reply being streamed");
+    }
+
+    /// F-086: a deleted message is never sent, and its own turn stops; a cut that only takes
+    /// later queued messages leaves the running turn alone.
+    #[test]
+    fn a_deleted_message_is_not_sent_and_cancels_its_turn() {
+        let user = |text: &str| Message::new("c", Participant::User, Content::PlainText { text: text.into(), context: None }, 1.0);
+        let (first, second, third) = (user("one"), user("two"), user("three"));
+        let mut broker = Broker::new();
+        for m in [&first, &second, &third] {
+            broker.publish("c", m.clone(), false, None);
+        }
+        let head = broker.next_turn("c").unwrap();
+        assert_eq!((head.unique_id.as_str(), broker.running_head("c")), (first.unique_id.as_str(), Some(first.unique_id.as_str())));
+        // Deleting the queued "two" (and so "three") keeps the turn for "one" running and sends neither.
+        let cut = vec![second.unique_id.clone(), third.unique_id.clone()];
+        assert!(!removal_needs_stop(&broker, None, "c", &cut));
+        broker.remove("c", cut);
+        assert!(broker.queued_ids("c").is_empty(), "a deleted queued message is dropped from the queue");
+        // Deleting the message the turn answers stops that turn.
+        assert!(removal_needs_stop(&broker, None, "c", std::slice::from_ref(&first.unique_id)));
+        broker.turn_done("c");
+        assert_eq!(broker.running_head("c"), None);
     }
 
     #[test]

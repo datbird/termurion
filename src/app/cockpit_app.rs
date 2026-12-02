@@ -45,6 +45,12 @@ impl App {
         }
     }
 
+    /// A mention's icon: a globe for a browser session, a terminal otherwise (also for a session
+    /// that is gone, whose kind is unknown).
+    pub(super) fn mention_icon(&self, id: &str) -> crate::mention::Icon {
+        if self.pane_by_reference(id).is_some_and(|p| self.is_browser_pane(p)) { crate::mention::Icon::Globe } else { crate::mention::Icon::Terminal }
+    }
+
     /// A chip's label: "Window N", a tab's title, a session's name, else `DEFUNCT`.
     #[allow(dead_code)] // the window labels chips from the world it is handed; kept for the dispatcher's messages
     pub(super) fn cockpit_chip_label(&self, chip: &crate::mention::Chip) -> String {
@@ -56,7 +62,7 @@ impl App {
         // The label reads the pane's title under its own lock.
         let name = self.session_label(pane).0;
         let s = p.own();
-        Some(SessionFact { pane, stable_id: p.stable_id.clone(), name, status: s.tab_status.clone(), exited: p.exited.is_some(), alt_screen: s.alt_screen(), ancestors: s.shell.job_ancestors.clone(), armed: self.status_watches.contains_key(&pane), role: self.member_role_prefix(pane) })
+        Some(SessionFact { pane, stable_id: p.stable_id.clone(), name, status: s.tab_status.clone(), exited: p.exited.is_some(), alt_screen: s.alt_screen(), ancestors: s.shell.job_ancestors.clone(), armed: self.status_watches.contains_key(&pane), role: self.member_role_prefix(pane), browser: self.is_browser_pane(pane) })
     }
 
     /// The Cockpit's snapshot: every window by number (current or parked, as `quickly_sources`
@@ -143,6 +149,9 @@ impl App {
                 }
                 let rows = crate::cockpit_rows::build(view.mode, &world, &patterns, &view.search, view.status_filter.as_deref());
                 view.selected = crate::cockpit_rows::keep_selection(&view.selected, &rows);
+                // A refresh drops only the chips whose window, tab or session went away; it never
+                // rewrites the others from the choice (rows move between groups mid-type).
+                view.chips.retain(|c| cockpit::chip_alive(c, &world));
                 let items = cockpit::filter_items(total, &per);
                 let Some(w) = self.cockpit.as_mut() else { return true };
                 let acts = w.redraw(&mut self.cockpit_view, &rows, &items, &world);
@@ -226,6 +235,7 @@ impl App {
                         let rows = self.cockpit_rows(&world);
                         if !crate::cockpit_rows::keep_selection(std::slice::from_ref(&key), &rows).is_empty() && !self.cockpit_view.selected.contains(&key) {
                             self.cockpit_view.selected.push(key);
+                            self.cockpit_view.last_selection = cockpit::remember_choice(&self.cockpit_view.selected, &world);
                         }
                     }
                     self.cockpit_redraw();
@@ -251,10 +261,28 @@ impl App {
         crate::cockpit_rows::build(v.mode, world, &self.status_patterns(), &v.search, v.status_filter.as_deref())
     }
 
-    /// Chooses rows and makes their chips the command bar's targets (`CW:958-966`).
+    /// Whether the Cockpit has the keyboard now. Its command bar has no session behind it.
+    pub(super) fn cockpit_is_key(&self) -> bool {
+        self.key_aux.is_some() && self.key_aux == self.cockpit.as_ref().map(|w| w.id())
+    }
+
+    /// The chips the command bar holds once `chosen` rows are the choice (`CW:958-966`, iTerm2
+    /// F-241): the chosen rows' chips replace only the chips of rows the list shows now that the
+    /// person did not choose, plus what a row they just left had contributed. A chip for a row
+    /// that is collapsed or filtered out stays.
+    fn cockpit_chips_for(&self, chosen: &[RowKey], world: &World) -> Vec<crate::mention::Chip> {
+        let rows = self.cockpit_rows(world);
+        let v = &self.cockpit_view;
+        let visible: Vec<RowKey> = crate::cockpit_rows::flatten(&rows, &v.collapsed, !v.search.is_empty()).iter().map(|(_, r)| r.key.clone()).collect();
+        let release = cockpit::releasable(&visible, chosen, &v.last_selection, world);
+        cockpit::chips_after_choice(&v.chips, &crate::mention::chips_for_rows(chosen, world), &release)
+    }
+
+    /// Chooses rows and makes their chips the command bar's targets.
     pub(super) fn cockpit_select(&mut self, keys: Vec<RowKey>) {
         let world = self.cockpit_world();
-        self.cockpit_view.chips = cockpit::chips_after_send(&keys, &world);
+        self.cockpit_view.chips = self.cockpit_chips_for(&keys, &world);
+        self.cockpit_view.last_selection = cockpit::remember_choice(&keys, &world);
         self.cockpit_view.selected = keys;
         self.cockpit_redraw();
     }
@@ -284,19 +312,25 @@ impl App {
         let world = self.cockpit_world();
         let rows = self.cockpit_rows(&world);
         let tokens: Vec<String> = self.cockpit_view.chips.iter().map(|c| format!("@{}", c.token())).collect();
+        // Only the selection goes when text is selected (the field then stays as it is).
+        let (text, clears) = cockpit::send_text(&self.cockpit_view.text, self.cockpit_view.selected_text.take().as_deref());
         let selected = crate::cockpit_rows::sessions_under(&rows, &self.cockpit_view.selected);
         let shown = crate::cockpit_rows::all_sessions(&rows);
         let state = |p: PaneId| world.session(p).map_or(crate::session_state::State::Unknown, |s| crate::session_state::keyword_state(&s.status));
-        let text = self.cockpit_view.text.clone();
-        let targets = match cockpit::plan(&tokens, &text, &selected, &shown, &state, &|t| self.cockpit_resolve(t)) {
+        let names = &self.cockpit_view.chip_names;
+        let name = |token: &str| names.get(token).cloned().unwrap_or_else(|| token.to_string());
+        let planned = match cockpit::plan(&tokens, &text, &selected, &shown, &state, &|t| self.cockpit_resolve(t), &name) {
             Ok(None) => return,
             Err(e) => {
+                // Chips whose targets closed go even when nothing could be sent.
+                self.cockpit_drop_gone_chips(&world);
                 self.cockpit_view.tip.show(&e.text(), true, now);
                 self.cockpit_redraw();
                 return;
             }
             Ok(Some(t)) => t,
         };
+        let (targets, skipped) = (planned.targets, planned.skipped);
         let live = |p: PaneId| cockpit::typable(&world, p) && self.panes.get(&p).is_some_and(|x| x.exited.is_none());
         let writes = cockpit::writes(&targets, &text, &live);
         if writes.is_empty() {
@@ -310,10 +344,21 @@ impl App {
             self.enter_pane_window(pane);
             self.user_write(pane, &bytes, crate::broadcast::Write::SendTextLocal);
         }
-        self.cockpit_view.text.clear();
-        self.cockpit_view.chips = cockpit::chips_after_send(&self.cockpit_view.selected, &world);
-        self.cockpit_view.tip.show(&cockpit::sent_text(n), false, now);
+        // The chips keep following the rows, hidden ones included; a chip whose target has closed
+        // goes, so the next send does not skip it again. A selection send leaves the field as it was.
+        if clears {
+            self.cockpit_view.text.clear();
+            let selected = self.cockpit_view.selected.clone();
+            self.cockpit_view.chips = self.cockpit_chips_for(&selected, &world);
+        }
+        self.cockpit_drop_gone_chips(&world);
+        self.cockpit_view.tip.show(&cockpit::sent_status(n, &skipped), !skipped.is_empty(), now);
         self.cockpit_redraw();
+    }
+
+    /// The chips whose window, tab or session has gone away leave the command bar (a refresh, a send).
+    pub(super) fn cockpit_drop_gone_chips(&mut self, world: &World) {
+        self.cockpit_view.chips.retain(|c| cockpit::chip_alive(c, world));
     }
 
     fn cockpit_redraw(&self) {

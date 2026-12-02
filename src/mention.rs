@@ -101,6 +101,40 @@ pub fn completion_target(text: &str) -> Option<(usize, String)> {
     None
 }
 
+/// The "@" run that has the caret in it (iTerm2 `mentionContext`, F-240): the first "@" at a word
+/// start whose run (up to whitespace or a chip) holds the caret, anywhere after the "@" up to the
+/// run's end. An "@" the caret has left (`email me @ noon`) is plain text, so the picker closes and
+/// Return is a newline. `dismissed` is the start of a run an Escape closed: it is skipped. The
+/// offset of the "@" in bytes and the query after it; `caret` in bytes.
+pub fn completion_context(text: &str, caret: usize, dismissed: Option<usize>) -> Option<(usize, String)> {
+    let (mut at, mut before) = (0usize, None::<char>);
+    while at < text.len() {
+        let c = text[at..].chars().next()?;
+        if c == '@' && before.is_none_or(|b| b.is_whitespace() || b == '\u{FFFC}') {
+            let end = text[at + 1..].find(|c: char| c.is_whitespace() || c == '\u{FFFC}').map_or(text.len(), |n| at + 1 + n);
+            if caret > at && caret <= end && dismissed != Some(at) {
+                return Some((at, text[at + 1..end].to_string()));
+            }
+            before = text[..end].chars().next_back();
+            at = end;
+            continue;
+        }
+        before = Some(c);
+        at += c.len_utf8();
+    }
+    None
+}
+
+/// The byte offset of the `index`th character (the end of the text past its last).
+pub fn byte_of_char(text: &str, index: usize) -> usize {
+    text.char_indices().nth(index).map_or(text.len(), |(b, _)| b)
+}
+
+/// `text` without the "@query" run that starts at `at`.
+pub fn remove_run(text: &str, at: usize, query: &str) -> String {
+    format!("{}{}", &text[..at], &text[(at + 1 + query.len()).min(text.len())..])
+}
+
 /// `text` without the "@query" `completion_target` found (the picker's commit takes the typed
 /// query out and leaves the rest as it was).
 pub fn remove_target(text: &str) -> Option<String> {
@@ -109,11 +143,42 @@ pub fn remove_target(text: &str) -> Option<String> {
     Some(format!("{}{}", &text[..at], &text[end..]))
 }
 
+/// What shows before a chip or a picker row: a window, a tab, a terminal, or a globe for a web
+/// browser session (iTerm2 `ChatMentionDisplay.symbolName`, F-480).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Window,
+    Tab,
+    Terminal,
+    Globe,
+}
+
+/// The session fact a stable id names, if it is in the world.
+fn session_named<'a>(world: &'a World, stable_id: &str) -> Option<&'a cockpit_rows::SessionFact> {
+    let all = world.windows.iter().flat_map(|w| &w.tabs).flat_map(|t| &t.sessions).chain(&world.buried);
+    let pane = crate::stable_id::find(stable_id, all.clone().map(|s| (s.pane, s.stable_id.as_str())))?;
+    all.into_iter().find(|s| s.pane == pane)
+}
+
+/// A chip's icon. A session that is gone keeps the terminal: its kind is unknown.
+pub fn chip_icon(world: &World, chip: &Chip) -> Icon {
+    match chip {
+        Chip::Window { .. } => Icon::Window,
+        Chip::Tab { .. } => Icon::Tab,
+        Chip::Session { stable_id } => session_icon(session_named(world, stable_id)),
+    }
+}
+
+fn session_icon(s: Option<&cockpit_rows::SessionFact>) -> Icon {
+    if s.is_some_and(|s| s.browser) { Icon::Globe } else { Icon::Terminal }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PickerItem {
     pub chip: Chip,
     pub label: String,
     pub depth: u8,
+    pub icon: Icon,
 }
 
 /// The picker's list (`CW:985-1034`): each window, its tabs and their sessions in outline order,
@@ -122,13 +187,13 @@ pub struct PickerItem {
 pub fn picker_items(world: &World, query: &str) -> Vec<PickerItem> {
     let q = query.to_lowercase();
     let hit = |label: &str| q.is_empty() || label.to_lowercase().contains(&q);
-    let session = |s: &cockpit_rows::SessionFact, depth: u8| PickerItem { chip: Chip::Session { stable_id: s.stable_id.clone() }, label: cockpit_rows::session_title(&s.name, s.pane, s.role.as_deref()), depth };
+    let session = |s: &cockpit_rows::SessionFact, depth: u8| PickerItem { chip: Chip::Session { stable_id: s.stable_id.clone() }, label: cockpit_rows::session_title(&s.name, s.pane, s.role.as_deref()), depth, icon: session_icon(Some(s)) };
     let mut out = Vec::new();
     for w in &world.windows {
-        let window = PickerItem { chip: Chip::Window { guid: w.guid.clone() }, label: cockpit_rows::window_title(w.number, &w.title), depth: 0 };
+        let window = PickerItem { chip: Chip::Window { guid: w.guid.clone() }, label: cockpit_rows::window_title(w.number, &w.title), depth: 0, icon: Icon::Window };
         let mut kept = Vec::new();
         for (n, t) in w.tabs.iter().enumerate() {
-            let tab = PickerItem { chip: Chip::Tab { id: t.id }, label: cockpit_rows::tab_title(&t.title, n + 1), depth: 1 };
+            let tab = PickerItem { chip: Chip::Tab { id: t.id }, label: cockpit_rows::tab_title(&t.title, n + 1), depth: 1, icon: Icon::Tab };
             let sessions: Vec<PickerItem> = t.sessions.iter().map(|s| session(s, 2)).filter(|i| hit(&i.label)).collect();
             if hit(&tab.label) || !sessions.is_empty() {
                 kept.push(tab);
@@ -337,6 +402,56 @@ pub fn chip_label(world: &World, chip: &Chip) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// iTerm2 2df9602e0: only an "@" run with the caret in it drives the picker.
+    /// iTerm2 25dea523e: a web browser session shows a globe on its chip and its picker row.
+    #[test]
+    fn browser_mentions_show_a_globe() {
+        let mut browser = fact(2, Some("idle"), "docs");
+        browser.browser = true;
+        let term = fact(1, Some("idle"), "zsh");
+        let w = World {
+            windows: vec![WindowFact { guid: "G".into(), number: 1, title: String::new(), active_tab: 0, tabs: vec![TabFact { id: 7, title: String::new(), sessions: vec![term.clone(), browser.clone()] }], armed: false }],
+            ..Default::default()
+        };
+        let chip = |f: &SessionFact| Chip::Session { stable_id: f.stable_id.clone() };
+        assert_eq!(chip_icon(&w, &chip(&browser)), Icon::Globe);
+        assert_eq!(chip_icon(&w, &chip(&term)), Icon::Terminal);
+        assert_eq!((chip_icon(&w, &Chip::Window { guid: "G".into() }), chip_icon(&w, &Chip::Tab { id: 7 })), (Icon::Window, Icon::Tab));
+        // A session that no longer exists keeps the terminal.
+        assert_eq!(chip_icon(&w, &Chip::Session { stable_id: "ptys_0123456789AAA".into() }), Icon::Terminal);
+        // The picker row says the same, so the chip made from it matches.
+        let rows = picker_items(&w, "");
+        let icons: Vec<Icon> = rows.iter().filter(|i| matches!(i.chip, Chip::Session { .. })).map(|i| i.icon).collect();
+        assert_eq!(icons, [Icon::Terminal, Icon::Globe]);
+    }
+
+    #[test]
+    fn cockpit_picker_closes_after_at_space() {
+        // "email me @ noon": once the caret is past the bare "@" the picker is shut.
+        let text = "email me @ noon";
+        assert_eq!(completion_context(text, text.len(), None), None, "caret at the end, in no run");
+        assert_eq!(completion_context(text, 10, None), Some((9, String::new())), "just after the @ the picker is open");
+        assert_eq!(completion_context(text, 9, None), None, "before the @ it is not");
+        // Typing a query: the caret anywhere in the run keeps it open.
+        let text = "ssh @bu";
+        assert_eq!(completion_context(text, 7, None), Some((4, "bu".to_string())));
+        assert_eq!(completion_context(text, 6, None), Some((4, "bu".to_string())), "mid-run");
+        // A later run is found even when an earlier "@" has been left behind.
+        let text = "a @ b @bu";
+        assert_eq!(completion_context(text, 9, None), Some((6, "bu".to_string())));
+        // An address is not a mention: the "@" must start a word.
+        assert_eq!(completion_context("me@host", 7, None), None);
+        // Escape remembers the run, and the picker stays shut while the caret stays in it.
+        assert_eq!(completion_context("ssh @bu", 7, Some(4)), None);
+        assert_eq!(completion_context("ssh @bux", 8, Some(4)), None, "typing more of the run does not bring it back");
+        assert_eq!(completion_context("ssh @bu @x", 10, Some(4)), Some((8, "x".to_string())), "another run is its own");
+        // Multi-byte text before the run: offsets are bytes.
+        let text = "caf\u{e9} @b";
+        assert_eq!(completion_context(text, text.len(), None), Some((6, "b".to_string())));
+        assert_eq!(byte_of_char(text, 7), text.len());
+        assert_eq!(remove_run("ssh @bu now", 4, "bu"), "ssh  now");
+    }
     use crate::cockpit_rows::{SessionFact, TabFact, WindowFact, BURIED_SCOPE};
     use crate::tabstatus::Status;
 
@@ -431,7 +546,7 @@ mod tests {
 
     fn fact(pane: PaneId, status: Option<&str>, name: &str) -> SessionFact {
         let st = Status { status: status.map(str::to_string), ..Default::default() };
-        SessionFact { pane, stable_id: format!("ptys_{pane}00000000000{pane}").chars().take(18).collect(), name: name.into(), status: st, exited: false, alt_screen: false, ancestors: Vec::new(), armed: false, role: None }
+        SessionFact { pane, stable_id: format!("ptys_{pane}00000000000{pane}").chars().take(18).collect(), name: name.into(), status: st, exited: false, alt_screen: false, ancestors: Vec::new(), armed: false, role: None, browser: false }
     }
 
     fn sess(id: &str) -> Chip {

@@ -28,8 +28,10 @@ pub const ZIP_SENTENCE: &str = "If a zip file is provided (this is rare), you sh
 pub const ATTACHED_FILES: &str = "I have attached files for you to use.\n";
 
 /// Stands in for the output of a call whose result never arrived (a Stop, a closed gate), so
-/// the rebuilt history pairs every call (`AIChatToolCallRepair.interruptedToolCallOutput`).
-pub const INTERRUPTED_CALL: &str = "[Termurion was restarted before this tool call completed. The call did not finish; assume no side effects took place and re-issue if needed.]";
+/// the rebuilt history pairs every call (`AIChatToolCallRepair.interruptedToolCallOutput`, iTerm2
+/// 6b77dd670). It is usually a person who sent a new message instead of answering the permission
+/// request, so it does not claim a restart and does not invite the model to run the command again.
+pub const INTERRUPTED_CALL: &str = "[This tool call did not complete. Usually this means the user moved on without answering the request for permission to run it. It may also have been interrupted, for example by Termurion restarting. Its effects are unknown. Do not run it again unless the user asks.]";
 
 /// Ruling R12cd-2: a checked command whose prompt text changed before it ran.
 pub const STAGED_CHANGED_MODEL: &str = "The text on the command line changed after this command was reviewed, so it was not run. Try again.";
@@ -803,6 +805,15 @@ mod tests {
         let orphan = history(&[msg(Participant::Agent, request(call_json(&f, Some(&cid("c9"))), Call::IsAtPrompt)), msg(Participant::User, Content::PlainText { text: "next".into(), context: None })]);
         assert_eq!(orphan[1], ai_msg::Message::new(Some(Role::Function), Body::FunctionOutput { name: "f".into(), output: INTERRUPTED_CALL.into(), id: Some(cid("c9")) }));
         assert_eq!(orphan[2], ai_msg::Message::text(Role::User, "next"));
+    }
+
+    #[test]
+    fn an_unfinished_tool_call_is_described_accurately() {
+        assert!(!INTERRUPTED_CALL.contains("restarted before"), "no restart is claimed: {INTERRUPTED_CALL}");
+        assert!(!INTERRUPTED_CALL.contains("re-issue"), "no invitation to run it again: {INTERRUPTED_CALL}");
+        assert!(INTERRUPTED_CALL.contains("moved on without answering"));
+        assert!(INTERRUPTED_CALL.contains("Its effects are unknown. Do not run it again unless the user asks."));
+        assert!(INTERRUPTED_CALL.starts_with('[') && INTERRUPTED_CALL.ends_with(']'));
     }
 
     #[test]

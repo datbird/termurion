@@ -76,6 +76,8 @@ pub struct Broker {
     /// Chats whose agent is busy with a turn: `next_turn` hands out nothing until `turn_done`.
     busy: HashSet<String>,
     queues: HashMap<String, VecDeque<Message>>,
+    /// The message each running turn answers, by chat (iTerm2 keeps it at the queue's head).
+    heads: HashMap<String, String>,
     /// Chats whose running message is a watcher event (iTerm2 keeps the in-flight message at
     /// the queue's head, `ChatService.swift:31-39`; the queue here holds only waiting ones).
     running_watcher: HashSet<String>,
@@ -99,6 +101,7 @@ impl Broker {
             in_turn: HashSet::new(),
             busy: HashSet::new(),
             queues: HashMap::new(),
+            heads: HashMap::new(),
             running_watcher: HashSet::new(),
         }
     }
@@ -348,6 +351,11 @@ impl Broker {
             return Vec::new();
         }
         self.newest.remove(chat);
+        // A removed message still waiting for its turn is never sent (`ChatService.dequeue`). The
+        // running turn's own message stays: its owner ends it.
+        if let Some(q) = self.queues.get_mut(chat) {
+            q.retain(|m| !ids.contains(&m.unique_id));
+        }
         self.fan_out(chat, Update::Removed { ids: ids.clone(), chat: chat.to_string() });
         vec![Effect::Remove { chat: chat.to_string(), ids }]
     }
@@ -361,6 +369,7 @@ impl Broker {
         }
         let m = self.queues.get_mut(chat)?.pop_front()?;
         self.busy.insert(chat.to_string());
+        self.heads.insert(chat.to_string(), m.unique_id.clone());
         if is_watcher(&m) {
             self.running_watcher.insert(chat.to_string());
         } else {
@@ -372,7 +381,13 @@ impl Broker {
     /// The running turn finished; the queue moves on.
     pub fn turn_done(&mut self, chat: &str) {
         self.busy.remove(chat);
+        self.heads.remove(chat);
         self.running_watcher.remove(chat);
+    }
+
+    /// The id of the message the running turn answers.
+    pub fn running_head(&self, chat: &str) -> Option<&str> {
+        self.heads.get(chat).map(String::as_str)
     }
 
     /// The ids of the chat's messages still waiting for their turn (iTerm2's `historyExcluding`
@@ -394,6 +409,7 @@ impl Broker {
         self.typing.retain(|(c, _)| c != chat);
         self.in_turn.remove(chat);
         self.busy.remove(chat);
+        self.heads.remove(chat);
         self.running_watcher.remove(chat);
         self.queues.remove(chat);
     }

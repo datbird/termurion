@@ -19,6 +19,9 @@ pub struct Button {
 pub const ENABLE_ORCHESTRATION: &str = "Enable Orchestration";
 /// The picker's button (`iTermSessionSelector`).
 pub const PICK_REASON: &str = "Link this session to AI chat?";
+/// Over each session while an `@` is being typed in an orchestration chat (iTerm2
+/// `ChatInputView.MentionSessionReason`).
+pub const MENTION_REASON: &str = "Mention this session in AI chat?";
 
 const CANCEL: &str = "Cancel";
 

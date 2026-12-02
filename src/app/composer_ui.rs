@@ -318,6 +318,10 @@ pub(super) struct Fetch {
     files: Vec<Item>,
     expand: Vec<Item>,
     ai_prefix: String,
+    /// The whole word being completed (directory included) and the shell the line goes to: a
+    /// suggestion's `{{FILE}}` is rebuilt from the word and escaped for that shell.
+    word: String,
+    shell: Option<String>,
 }
 
 /// Whether a model's answer is for the fetch still waiting (a newer fetch or a text change
@@ -1494,7 +1498,7 @@ impl App {
             Some(i) => (&prefix[..=i], &prefix[i + 1..]),
             None => ("", prefix),
         };
-        let fetch = Fetch { generation, explicit, line: line.clone(), name: name.to_string(), history, inputs, ai_history, first: None, files: Vec::new(), expand: Vec::new(), ai_prefix: String::new() };
+        let fetch = Fetch { generation, explicit, line: line.clone(), name: name.to_string(), history, inputs, ai_history, first: None, files: Vec::new(), expand: Vec::new(), ai_prefix: String::new(), word: prefix.to_string(), shell: None };
         v.waiting = Some(fetch);
         if name.is_empty() || crate::prompted::network_path(dir_part) {
             return self.composer_found(pane, generation, Vec::new());
@@ -1544,7 +1548,9 @@ impl App {
             v.ghost = f.first.as_ref().map(|i| suggest::shown_ghost(i.value.trim_end_matches(['\r', '\n']), at_end).to_string()).filter(|g| !g.is_empty());
             // iTerm2 hands the model the unescaped values (the remainders after the word).
             f.expand = files.iter().map(|i| Item { value: crate::shell_history::remainder(&i.detail, &f.name), ..i.clone() }).collect();
-            let values: Vec<String> = f.expand.iter().map(|i| i.value.clone()).collect();
+            // The prompt names whole files, not the rest of the word (iTerm2 `promptFilenames`).
+            let values = crate::ai_complete::prompt_filenames(&f.expand, &f.word);
+            f.shell = shell.clone();
             let (text, prefix) = crate::ai_complete::prompt(&f.inputs, &f.ai_history, &values);
             f.ai_prefix = prefix;
             f.files = files;
@@ -1592,7 +1598,10 @@ impl App {
         }
         let Some(f) = v.waiting.take() else { return };
         let ai_items = match finished {
-            Finished::Choice(text) => crate::ai_complete::items_from_response_with(&text, &f.ai_prefix, &f.expand, &f.files),
+            Finished::Choice(text) => {
+                let shell = f.shell.clone();
+                crate::ai_complete::items_from_response_with(&text, &f.ai_prefix, &f.expand, &f.files, &f.word, &|n: &str| suggest::quote_name(n, shell.as_deref()))
+            }
             Finished::Failed(_) => f.files.clone(),
             Finished::Canceled => {
                 self.redraw();

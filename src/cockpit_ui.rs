@@ -231,22 +231,45 @@ pub struct CockpitWindow {
     painted: Instant,
     /// The query the picker was last opened for, so it is rebuilt only when the query changes.
     last_query: Option<String>,
-    /// The "@query" an Escape closed: the picker stays closed until the target changes.
-    dismissed: Option<(usize, String)>,
+    /// The start of the "@" run an Escape closed: the picker stays closed until the caret leaves
+    /// that run, however much more of it is typed.
+    dismissed: Option<usize>,
     keys: crate::shortcut_key::WindowKeys,
 }
 
-/// The picker's choice becomes a chip and the typed "@query" leaves the text.
-fn commit(view: &mut View) -> Option<mention::Chip> {
+/// The picker's choice becomes a chip and the typed "@query" leaves the text: the run the caret
+/// is in, which may not be the first "@" of the text.
+fn commit(view: &mut View, caret: Option<usize>, world: &World) -> Option<mention::Chip> {
     let chip = view.picker.as_ref().and_then(|p| p.current()).map(|i| i.chip.clone())?;
-    if let Some(rest) = mention::remove_target(&view.text) {
-        view.text = rest;
+    let run = caret.and_then(|c| mention::completion_context(&view.text, c, None));
+    match run {
+        Some((at, query)) => view.text = mention::remove_run(&view.text, at, &query),
+        None => {
+            if let Some(rest) = mention::remove_target(&view.text) {
+                view.text = rest;
+            }
+        }
     }
     if !view.chips.contains(&chip) {
         view.chips.push(chip.clone());
     }
+    // The chip keeps the name it showed, for a send that meets its target closed.
+    let label = mention::chip_label(world, &chip);
+    if label != mention::DEFUNCT {
+        view.chip_names.insert(chip.token(), label);
+    }
     view.picker = None;
     Some(chip)
+}
+
+/// The caret in the command bar as a byte offset: None while text is selected (a selection is
+/// not typing a mention), at the end before the field has a state.
+fn caret_of(ctx: &egui::Context, id: egui::Id, text: &str) -> Option<usize> {
+    match egui::TextEdit::load_state(ctx, id).and_then(|s| s.cursor.char_range()) {
+        Some(r) if r.is_empty() => Some(mention::byte_of_char(text, r.primary.index.0)),
+        Some(_) => None,
+        None => Some(text.len()),
+    }
 }
 
 impl CockpitWindow {
@@ -409,16 +432,39 @@ impl CockpitWindow {
                 // The chips: the targets chosen with `@`, a strip of rounded labels above the field.
                 let id = ui.id().with("cockpit-command");
                 if !view.chips.is_empty() {
-                    let shown: Vec<(mention::Chip, String)> = view.chips.iter().map(|c| (c.clone(), mention::chip_label(world, c))).collect();
+                    let shown: Vec<(mention::Icon, String)> = view.chips.iter().map(|c| (mention::chip_icon(world, c), mention::chip_label(world, c))).collect();
+                    for (c, (_, label)) in view.chips.iter().zip(&shown) {
+                        if label != mention::DEFUNCT {
+                            view.chip_names.insert(c.token(), label.clone());
+                        }
+                    }
                     if let Some(i) = mention_picker_ui::chip_strip(ui, &shown) {
                         acts.push(Act::RemoveChip(view.chips.remove(i)));
                     }
                 }
-                // Shift+Enter sends (the minimal composer's send key), picker open or not.
                 let focused = ui.memory(|m| m.has_focus(id));
-                if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::Enter)) {
+                let caret = caret_of(ui.ctx(), id, &view.text);
+                // Shift+Enter sends (the minimal composer's send key), picker open or not; so do
+                // Option+Enter and Option+Shift+Enter, which would otherwise be send each and
+                // enqueue each and empty the field (iTerm2 94a74f336). Selected text alone goes
+                // when there is some (f96c57449).
+                if focused {
+                    let sent = cockpit::SEND_RETURNS.iter().fold(false, |sent, (shift, alt)| {
+                        let mods = egui::Modifiers { shift: *shift, alt: *alt, ..egui::Modifiers::NONE };
+                        ui.input_mut(|i| i.consume_key(mods, egui::Key::Enter)) | sent
+                    });
+                    if sent {
+                        view.selected_text = egui::TextEdit::load_state(ui.ctx(), id).and_then(|s| s.cursor.char_range()).and_then(|r| cockpit::selected_slice(&view.text, r.primary.index.0, r.secondary.index.0));
+                        view.picker = None;
+                        acts.push(Act::Send);
+                    }
+                }
+                // Only an "@" run with the caret in it keeps the picker: a click or an arrow key moves
+                // off it without changing the text, and then the keys are the editor's again.
+                let in_run = caret.and_then(|c| mention::completion_context(&view.text, c, *dismissed));
+                if view.picker.is_some() && in_run.is_none() {
                     view.picker = None;
-                    acts.push(Act::Send);
+                    *last_query = None;
                 }
                 // Keys the picker owns are taken before the editor sees them: Up and Down move, Return
                 // commits, Escape closes. With it closed Return is the editor's newline.
@@ -436,11 +482,11 @@ impl CockpitWindow {
                         }
                     }
                     if enter {
-                        if let Some(c) = commit(view) {
+                        if let Some(c) = commit(view, caret, world) {
                             acts.push(Act::CommitPick(c));
                         }
                     } else if esc {
-                        *dismissed = mention::completion_target(&view.text);
+                        *dismissed = in_run.map(|(at, _)| at);
                         view.picker = None;
                     }
                 }
@@ -456,11 +502,14 @@ impl CockpitWindow {
                 }
                 // The text moves the picker: it opens under the field for the first "@" at a word
                 // start, with the query after it, and is rebuilt only when that query changes.
-                let raw = mention::completion_target(&view.text);
-                if dismissed.as_ref() != raw.as_ref() {
+                // The caret may have moved with the typing: read it again. An Escape is forgotten once
+                // the caret is out of the run it closed.
+                let caret = caret_of(ui.ctx(), id, &view.text);
+                let own_run = caret.and_then(|c| mention::completion_context(&view.text, c, None)).map(|(at, _)| at);
+                if own_run != *dismissed {
                     *dismissed = None;
                 }
-                let target = if dismissed.is_some() { None } else { raw };
+                let target = caret.and_then(|c| mention::completion_context(&view.text, c, *dismissed));
                 // A press on the picker takes the focus off the field for a moment; the click lands on the release.
                 let pointer = ui.input(|i| i.pointer.any_down() || i.pointer.any_released());
                 let query = target.map(|(_, q)| q).filter(|_| response.has_focus() || pointer);
@@ -473,7 +522,7 @@ impl CockpitWindow {
                         if let Some(p) = view.picker.as_mut() {
                             p.selected = i;
                         }
-                        if let Some(c) = commit(view) {
+                        if let Some(c) = commit(view, caret, world) {
                             acts.push(Act::CommitPick(c));
                         }
                         *last_query = None;

@@ -14,7 +14,6 @@ use serde_json::Value;
 use super::orch_dispatch::Wait;
 use super::App;
 use crate::ai_catalog::Model;
-use crate::ai_gate::Check;
 use crate::ai_msg::{Message as WireMessage, Role};
 use crate::ai_permissions::{Category, Permission};
 use crate::ai_turn::{Hosted, Runner, Turn, TurnInput, Wire};
@@ -467,19 +466,66 @@ impl App {
     }
 
     /// Everything the chat's watchers and timers hold ends, nothing said (ruling P7: Stop, AI
-    /// off, the mode off, a deleted chat).
-    pub(super) fn orch_watch_drop_chat(&mut self, chat: &str) {
-        let ids: Vec<String> = self.orch_watchers.remove(chat).unwrap_or_default().into_iter().map(|w| w.watcher_id).collect();
-        for id in &ids {
-            self.orch_drop_poll(id);
+    /// off, the mode off, a deleted chat). Answers how many timers and watches it was.
+    pub(super) fn orch_watch_drop_chat(&mut self, chat: &str) -> (usize, usize) {
+        let gone = self.orch_watchers.remove(chat).unwrap_or_default();
+        for w in &gone {
+            self.orch_drop_poll(&w.watcher_id);
         }
         if let Some(o) = self.orch_outbox.get_mut(chat) {
             o.clear();
         }
         self.orch_outbox.remove(chat);
-        if !ids.is_empty() {
+        if !gone.is_empty() {
             self.chat_update(chat, |c| c.watchers = None);
         }
+        let timers = gone.iter().filter(|w| w.effective_mode() == Mode::Timer).count();
+        (timers, gone.len() - timers)
+    }
+
+    /// What Stop or the mode off would cancel now: (timers, watches).
+    pub(super) fn orch_watch_counts(&self, chat: &str) -> (usize, usize) {
+        let list = self.orch_watchers.get(chat).map_or(&[][..], Vec::as_slice);
+        let timers = list.iter().filter(|w| w.effective_mode() == Mode::Timer).count();
+        (timers, list.len() - timers)
+    }
+
+    /// Says what a Stop or a disable cancelled, in a notice that starts no turn.
+    pub(super) fn orch_watch_cancel_notice(&mut self, chat: &str, cause: ow::Cause, (timers, watches): (usize, usize)) {
+        if let Some(text) = ow::cancelled_notice(cause, timers, watches) {
+            self.notice(chat, &text);
+        }
+    }
+
+    /// The chat is unlinked from its terminal (or relinked elsewhere): the watches that observed
+    /// the session end, the timers stay armed (iTerm2 F-110).
+    pub(super) fn orch_watch_unlinked(&mut self, chat: &str) {
+        let ids: Vec<String> = self.orch_watchers.get(chat).map(|l| l.iter().filter(|w| w.effective_mode() != Mode::Timer).map(|w| w.watcher_id.clone()).collect()).unwrap_or_default();
+        if ids.is_empty() {
+            return;
+        }
+        if let Some(l) = self.orch_watchers.get_mut(chat) {
+            ow::cancel_session_watches(l);
+        }
+        for id in &ids {
+            self.orch_drop_poll(id);
+        }
+        self.orch_watch_persist(chat);
+    }
+
+    /// The chat's timers taken out, so a change that stops its turn leaves them armed
+    /// (`orch_watch_restore` puts them back).
+    pub(super) fn orch_watch_take_timers(&mut self, chat: &str) -> Vec<Watcher> {
+        self.orch_watchers.get_mut(chat).map(ow::split_timers).unwrap_or_default()
+    }
+
+    pub(super) fn orch_watch_restore(&mut self, chat: &str, timers: Vec<Watcher>) {
+        if timers.is_empty() {
+            return;
+        }
+        self.orch_watchers.entry(chat.to_string()).or_default().extend(timers);
+        self.orch_watch_persist(chat);
+        (self.notify)();
     }
 
     fn orch_watch_drop_all(&mut self) {
@@ -497,7 +543,7 @@ impl App {
             return None;
         }
         // AI features turned off: nothing keeps running (ruling P7).
-        if matches!(crate::ai_gate::check_endpoint(&self.globals, None), Check::AdminOff | Check::AiOff) {
+        if ow::held_by_ai_off(&crate::ai_gate::check_endpoint(&self.globals, None)) {
             self.orch_watch_drop_all();
             return None;
         }
@@ -615,7 +661,7 @@ mod tests {
         assert!(!code.contains("self.orch_grant_mentions("));
         assert_eq!(code.matches("chat_publish(").count(), 1, "one publish, in the tick's outbox loop");
         let tick = body(code, "orch_watch_tick");
-        assert!(tick.contains("release(now, open)") && tick.contains("AdminOff"), "gate-checked release and the AI-off sweep");
+        assert!(tick.contains("release(now, open)") && tick.contains("held_by_ai_off"), "gate-checked release and the AI-off sweep");
     }
 
     /// Final review fix, ruling 1: the outbox releases only through the gate AND while the
@@ -627,13 +673,73 @@ mod tests {
         assert!(tick.contains("ow::may_release(self.orch_chat_gate(&chat), self.chat_agents.get(&chat).is_some_and(|a| a.is_awaiting_approval()))"), "{tick}");
     }
 
-    /// Task 11 fix round 1, ruling 3: an unlink or a relink ends the chat's watchers and
-    /// timers at once, and every read checks the link the watcher was made under.
+    /// iTerm2 850d060c0: a quit that brings the windows back is no close. Termurion's quit saves the
+    /// windows and drops the panes without closing them one by one, so no chat is unlinked and no
+    /// watch or timer is cancelled by it; only a close of a pane (`pane_gone`) does that.
+    #[test]
+    fn links_watches_and_timers_survive_a_restoring_quit() {
+        let menu = include_str!("menu.rs");
+        let quit = &menu[menu.find("quit confirmed with").unwrap()..];
+        let quit = &quit[..quit.find("/// The rectangles the active tab shows").unwrap()];
+        assert!(quit.contains("self.save_state_for_quit()"), "the windows are saved first");
+        for closes in ["pane_gone(", "chat_pane_gone", "chat_reference_gone", "unlink_chat", "orch_watch_drop", "orch_chat_ended"] {
+            assert!(!quit.contains(closes), "a quit never runs {closes}");
+        }
+        let host = include_str!("restore_ui.rs");
+        let leave = &host[host.find("fn leave_host(").unwrap()..host.find("fn restore_contents(").unwrap()];
+        assert!(!leave.contains("pane_gone") && !leave.contains("unlink_chat"), "nor does leaving the host");
+    }
+
+    /// iTerm2 66f8ce4ca, 699d4c2d2: turning orchestration on leaves the timers armed; Stop and the
+    /// switch off cancel them and say how many.
+    #[test]
+    fn orchestration_switches_say_what_they_cancel() {
+        let set = body(include_str!("orch_app.rs"), "set_orchestration");
+        let (take, stop, restore) = (set.find("orch_watch_take_timers").unwrap(), set.find("self.chat_stop(chat_id)").unwrap(), set.find("orch_watch_restore").unwrap());
+        assert!(take < stop && stop < restore, "the timers wait out the stop, then come back");
+        let off = &set[set.find("} else {").unwrap()..];
+        assert!(off.find("orch_watch_counts").unwrap() < off.find("self.chat_stop").unwrap(), "counted before the stop ends them");
+        assert!(off.contains("Cause::DisableOrchestration"));
+        let stop_fn = body(include_str!("chat_window_app.rs"), "stop_chat_for");
+        assert!(stop_fn.find("orch_watch_counts").unwrap() < stop_fn.find("self.chat_stop").unwrap() && stop_fn.contains("Cause::Stop"));
+    }
+
+    /// iTerm2 f3021bb83 and 759b8500b: under the administrator's lockout (or Enable AI off) no timer,
+    /// watch or Engage AI reaches the model.
+    #[test]
+    fn the_ai_lockout_covers_timers_watches_and_engage() {
+        let code = include_str!("orch_watch_app.rs");
+        // Timers, session watches and their judge requests all run from the tick, which ends them first.
+        let tick = body(code, "orch_watch_tick");
+        let gate = tick.find("ow::held_by_ai_off(").expect("the tick checks the lockout");
+        assert!(gate < tick.find("take_due_timers").unwrap() && gate < tick.find("orch_watch_step").unwrap(), "before any timer fires or any screen is judged");
+        assert!(tick[gate..].contains("orch_watch_drop_all()"), "and nothing keeps armed behind it");
+        // A held event leaves only through an open gate.
+        assert!(tick.contains("ow::may_release(self.orch_chat_gate("), "the outbox waits for the chat's own gate");
+        // The judge of a screen asks the model through the gate for its own host.
+        assert!(body(code, "orch_judge_start").contains("pass(&self.globals"), "a judge request spends the gate's proof");
+        // Engage AI in the Composer asks the gate before it sends.
+        let engage = include_str!("ai_engage_app.rs");
+        let from = &engage[engage.find("fn engage_from_composer").unwrap()..];
+        assert!(from.find("self.ai_check(false)").unwrap() < from.find("self.engage_send(").unwrap(), "the gate comes before the send");
+        // The pure rule: both the lockout and the switch hold everything still.
+        assert!(crate::orch_watch::held_by_ai_off(&crate::ai_gate::Check::AdminOff) && crate::orch_watch::held_by_ai_off(&crate::ai_gate::Check::AiOff));
+        // The chat is sent nothing either: the gate for its model answers closed.
+        let mut g = crate::globals::Globals::empty(std::path::Path::new("lockout-test.toml"));
+        g.set(crate::ai_settings::ADMIN, toml::Value::Boolean(false));
+        assert!(matches!(crate::ai_gate::check_endpoint(&g, None), crate::ai_gate::Check::AdminOff));
+    }
+
+    /// Task 11 fix round 1, ruling 3: an unlink or a relink ends the chat's session watches at
+    /// once (its timers stay armed, iTerm2 F-110), and every read checks the link the watcher
+    /// was made under.
     #[test]
     fn a_link_change_ends_the_watchers() {
         let session = include_str!("chat_session_app.rs");
-        assert!(body(session, "unlink_chat").contains("self.orch_watch_drop_chat(chat);"), "unlink");
-        assert!(body(session, "link_chat").contains("self.orch_watch_drop_chat(chat);"), "relink");
+        assert!(body(session, "unlink_chat").contains("self.orch_watch_unlinked(chat);"), "unlink");
+        assert!(body(session, "link_chat").contains("self.orch_watch_unlinked(chat);"), "relink");
+        assert!(!body(session, "unlink_chat").contains("orch_watch_drop_chat"), "an unlink never cancels a timer");
+        assert!(body(include_str!("orch_watch_app.rs"), "orch_watch_unlinked").contains("ow::cancel_session_watches"), "only session watches go");
         let code = include_str!("orch_watch_app.rs");
         assert!(body(code, "orch_register_watch_in").contains("linked: row.terminal_session_guid.clone(),"), "a watcher keeps its link");
         assert!(body(code, "orch_register_timer").contains("linked = row.terminal_session_guid"), "so does a timer");

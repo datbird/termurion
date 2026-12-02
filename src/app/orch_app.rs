@@ -116,6 +116,7 @@ impl App {
         if row.orchestration_enabled == on {
             return Ok(());
         }
+        let mut cancelled = (0, 0);
         if on {
             let check = crate::ai_gate::check_endpoint(&self.globals, None);
             if !orch::enable_allowed(&check) {
@@ -123,10 +124,14 @@ impl App {
                 self.ai_check_endpoint(None, false);
                 return Err("AI features are turned off.".to_string());
             }
+            // The chat's timers outlive the switch (iTerm2 F-278): the stop below ends only the
+            // rest.
+            let timers = self.orch_watch_take_timers(chat_id);
             // A turn running under the old mode ends, unless it is the one asking to switch.
             if self.chat_agents.get(chat_id).is_some_and(|a| a.in_turn && a.orch_pending.is_none()) {
                 self.chat_stop(chat_id);
             }
+            self.orch_watch_restore(chat_id, timers);
             if row.terminal_session_guid.is_some() {
                 self.unlink_chat(chat_id, true);
             }
@@ -136,6 +141,8 @@ impl App {
             self.stop_streaming(chat_id);
             self.ai_watermarks.remove(chat_id);
         } else {
+            // Counted before the stop ends them, so the chat can say what the switch cancelled.
+            cancelled = self.orch_watch_counts(chat_id);
             self.chat_stop(chat_id);
             self.orch_chat_ended(chat_id);
         }
@@ -143,6 +150,9 @@ impl App {
             return Err("The chat could not be saved.".to_string());
         }
         self.notice(chat_id, if on { orch::ENABLED_NOTICE } else { orch::DISABLED_NOTICE });
+        if !on {
+            self.orch_watch_cancel_notice(chat_id, crate::orch_watch::Cause::DisableOrchestration, cancelled);
+        }
         self.chat_refresh();
         self.chat_state_changed();
         Ok(())

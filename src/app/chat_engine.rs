@@ -647,6 +647,18 @@ impl Engine {
         Self::checked(cx, chat, request, None, None)
     }
 
+    /// Whether `request_id` is running or already has its result (iTerm2 `requestIsSettled`): a
+    /// second run repeats its effects and stores a second result for one tool call, which a
+    /// provider rejects when the history is replayed.
+    fn settled(cx: &Ctx, chat: &str, request_id: &str) -> bool {
+        cx.agents.get(chat).and_then(|a| a.running.as_ref()).is_some_and(|(r, _)| r == request_id) || Self::answered(cx, chat, request_id)
+    }
+
+    /// Whether the chat already holds a result for `request_id`.
+    fn answered(cx: &Ctx, chat: &str, request_id: &str) -> bool {
+        cx.store.messages(chat).unwrap_or_default().iter().any(|m| matches!(&m.content, Content::RemoteCommandResponse { request_id: r, .. } if r == request_id))
+    }
+
     /// A request published once; a republished one keeps its row.
     fn publish_or_replace(cx: &mut Ctx, chat: &str, m: Message) {
         if cx.store.message(&m.unique_id).ok().flatten().is_some() {
@@ -659,7 +671,7 @@ impl Engine {
     /// The check's verdict (or none): the request is published with it, then the permission
     /// gate decides (`processRemoteCommandRequest`, `CC:126-181`).
     pub(super) fn checked(cx: &mut Ctx, chat: &str, mut request: Message, send: Option<String>, safe: Option<bool>) -> Fx {
-        if !Self::in_turn(cx, chat) {
+        if !Self::in_turn(cx, chat) || Self::settled(cx, chat, &request.unique_id) {
             return Vec::new();
         }
         let Content::RemoteCommandRequest { payload: Payload::Classic(rc), .. } = &request.content else { return Vec::new() };
@@ -719,6 +731,10 @@ impl Engine {
     /// The one dispatch: the tool runs on the chat's pane (`performRemoteCommand`,
     /// `CC:204-231`), with its status notice, or for a command the executing bubble.
     fn run(cx: &mut Ctx, chat: &str, request_id: &str, guid: String, pane: PaneId, rc: RemoteCommand, send: Option<String>) -> Fx {
+        // Every way to a dispatch (auto-run, a button, a picker answer) ends here: once only.
+        if Self::settled(cx, chat, request_id) {
+            return Vec::new();
+        }
         // The offered set again at the one dispatch: a parked call's pane may have moved to a
         // private or unoffered page between the question and the button (task 2 review I1).
         if let Some(o) = Self::unoffered(cx, &rc.call, Some(pane)) {
@@ -758,6 +774,10 @@ impl Engine {
     /// A request's answer: its notice, the hidden response, then the turn goes on
     /// (`respondSuccessfullyToRemoteCommandRequest`, `CC:232-252`).
     fn answer(cx: &mut Ctx, chat: &str, request_id: &str, o: Outcome, resume_typing: bool) -> Fx {
+        // One result per tool call: a stale Allow or Deny, or a late finish, adds nothing.
+        if Self::answered(cx, chat, request_id) {
+            return Vec::new();
+        }
         if let Some(n) = &o.notice {
             Self::notice(cx, chat, n);
         }
@@ -1521,6 +1541,50 @@ mod tests {
         let mut stored = Overrides::default();
         stored.merge_encoded(&chat, &h.store.chat(&chat).unwrap().unwrap().permissions);
         assert_eq!(stored.get(&chat, "7", Category::RunCommands, &ask), Permission::Always);
+    }
+
+    /// iTerm2 F-461: a request is run, or answered, at most once.
+    #[test]
+    fn each_tool_request_runs_once() {
+        let mut h = H::new();
+        let chat = h.chat(Some("7"));
+        h.set(&chat, "7", Category::RunCommands, Permission::Always);
+        h.script(vec![invoke("execute_command", "{\"command\":\"ls\"}", "c1")]);
+        let fx = h.say(&chat, "hi");
+        let (_, _, request) = check_of(&fx);
+        let rid = request.unique_id.clone();
+        let fx = h.run(|cx| Engine::checked(cx, &chat, request.clone(), None, None));
+        assert_eq!(run_ids(&fx).len(), 1, "at Always it runs at once");
+        // While it runs, a second route to it (a stale Allow, a republish) runs nothing.
+        assert!(h.run(|cx| Engine::checked(cx, &chat, request.clone(), None, None)).is_empty());
+        assert!(h.run(|cx| Engine::answer_request(cx, &chat, &rid, Choice::AllowOnce)).is_empty());
+        // The next call keeps the turn alive after the first result.
+        h.after_tool(vec![invoke("execute_command", "{\"command\":\"pwd\"}", "c2")]);
+        h.run(|cx| Engine::tool_finished(cx, &chat, &rid, ran("out", None)));
+        assert!(h.in_turn(&chat), "the turn goes on, so a repeat is not refused for that");
+        assert_eq!(h.responses(&chat).len(), 1);
+        // Answered: it neither runs again nor stores a second result.
+        assert!(h.run(|cx| Engine::checked(cx, &chat, request.clone(), None, None)).is_empty());
+        assert!(h.run(|cx| Engine::answer(cx, &chat, &rid, ran("again", None), false)).is_empty());
+        assert!(h.run(|cx| Engine::tool_finished(cx, &chat, &rid, ran("late", None))).is_empty());
+        assert_eq!(h.responses(&chat), vec![(rid, "out".to_string())], "one result for one call");
+    }
+
+    /// F-268: stopping one chat's reply leaves the other chat's reply running.
+    #[test]
+    fn stopping_one_reply_leaves_the_other_chat() {
+        let mut h = H::new();
+        let (a, b) = (h.chat(None), h.chat(None));
+        h.say(&a, "one");
+        h.say(&b, "two");
+        assert!(h.in_turn(&a) && h.in_turn(&b));
+        h.run(|cx| Engine::stop(cx, &a));
+        assert!(!h.in_turn(&a), "the stopped chat ended");
+        assert!(h.in_turn(&b) && h.agents[&b].driver.is_some(), "the other chat's reply keeps its own request");
+        assert_eq!(h.count(&Ev::Cancel), 1, "one request cancelled, not both");
+        // A late result for the stopped chat's request never reaches the other one.
+        assert!(h.run(|cx| Engine::tool_finished(cx, &a, "R", ran("x", None))).is_empty());
+        assert!(h.in_turn(&b));
     }
 
     #[test]

@@ -31,6 +31,10 @@ pub(super) enum PickThen {
     Link,
     /// Answer a parked select-session request (its original request id).
     Request(String),
+    /// Mention the chosen session in the chat's input, where an `@` is being typed (iTerm2
+    /// 08b465561). Any kind of session offers itself; the click is the same act as choosing it
+    /// in the list.
+    Mention,
 }
 
 /// The button's answer as 12c's `Choice`, one to one.
@@ -70,6 +74,17 @@ pub(super) fn pane_gets_picker(terminal_pick: bool, browser_pane: bool, linkable
     if terminal_pick { !browser_pane } else { browser_pane && linkable }
 }
 
+/// A mention pick asks every session, whatever its kind: what it adds to the input is a token,
+/// and what the model may then do with it is the chat's own permissions.
+pub(super) fn is_mention(pick: &Pick) -> bool {
+    matches!(pick.then, PickThen::Mention)
+}
+
+/// The words over each session's button for this pick.
+pub(super) fn pick_reason(pick: &Pick) -> &'static str {
+    if is_mention(pick) { chat_buttons::MENTION_REASON } else { chat_buttons::PICK_REASON }
+}
+
 /// Whether a browser pane may be linked to a chat: never Dev Null, never a Termurion, power or local
 /// page (`ai_browser::offerable`, the one rule the tools use too).
 pub(super) fn browser_pane_linkable(url: &str, dev_null: bool) -> bool {
@@ -80,7 +95,7 @@ pub(super) fn browser_pane_linkable(url: &str, dev_null: bool) -> bool {
 /// to answer: it is dropped (ruling F29). A pick that only links never goes stale.
 pub(super) fn pick_stale(pick: &Pick, agent: Option<&Agent>) -> bool {
     match &pick.then {
-        PickThen::Link => false,
+        PickThen::Link | PickThen::Mention => false,
         PickThen::Request(id) => !agent.is_some_and(|a| a.parks.iter().any(|p| p.request_id == *id)),
     }
 }
@@ -93,6 +108,8 @@ pub(super) enum Outcome {
     Link { chat: String, pane: PaneId },
     /// Answer a parked select-session request: with the pane, or None to decline it.
     Answer { chat: String, request: String, pane: Option<PaneId> },
+    /// Put the chosen session in the chat's input as a mention.
+    Mention { chat: String, pane: PaneId },
 }
 
 /// The end of `pick` with `pane` chosen, or None for Cancel, Escape and no pane.
@@ -101,6 +118,8 @@ pub(super) fn pick_outcome(pick: &Pick, pane: Option<PaneId>) -> Outcome {
         (PickThen::Link, Some(pane)) => Outcome::Link { chat: pick.chat.clone(), pane },
         (PickThen::Link, None) => Outcome::Nothing,
         (PickThen::Request(id), pane) => Outcome::Answer { chat: pick.chat.clone(), request: id.clone(), pane },
+        (PickThen::Mention, Some(pane)) => Outcome::Mention { chat: pick.chat.clone(), pane },
+        (PickThen::Mention, None) => Outcome::Nothing,
     }
 }
 
@@ -137,10 +156,11 @@ impl App {
         if !changed {
             return Err(NOT_LINKED.to_string());
         }
-        // A relink ends the chat's watchers and timers at once: they were registered under
-        // the old session's permissions (Task 11 fix round 1). A browser link has none.
+        // A relink ends the chat's session watches at once: they were registered under the
+        // old session's permissions (Task 11 fix round 1); timers target no session and stay. A
+        // browser link has none.
         if terminal && before.as_deref() != Some(reference.as_str()) {
-            self.orch_watch_drop_chat(chat);
+            self.orch_watch_unlinked(chat);
         }
         // A new session starts from no watermark: "the screen is unchanged" must not carry over
         // from the old one (ruling F34).
@@ -197,9 +217,14 @@ impl App {
     /// answers the decline.
     pub(super) fn picked(&mut self, pane: Option<PaneId>) {
         let Some(pick) = self.chat_picker.take() else { return };
-        // A pick takes the kind of pane it asked for (a terminal pick never links a browser pane).
-        let pane = pane.filter(|p| self.session_ref(*p).is_some() && self.is_browser_pane(*p) != pick.terminal);
-        let pane = pane.filter(|p| pick.terminal || self.browser_linkable(*p));
+        // A pick takes the kind of pane it asked for (a terminal pick never links a browser pane);
+        // a mention takes any live session.
+        let pane = pane.filter(|p| self.session_ref(*p).is_some() && (is_mention(&pick) || self.is_browser_pane(*p) != pick.terminal));
+        let pane = pane.filter(|p| is_mention(&pick) || pick.terminal || self.browser_linkable(*p));
+        // An Escape (or a click that took nothing) ends the buttons for this `@`; typing brings them back.
+        if is_mention(&pick) && pane.is_none() {
+            self.chat_input.pick_dismissed = true;
+        }
         match pick_outcome(&pick, pane) {
             Outcome::Nothing => {}
             Outcome::Link { chat, pane } => {
@@ -208,13 +233,57 @@ impl App {
                 }
             }
             Outcome::Answer { chat, request, pane } => self.ai_session_selected(&chat, &request, pane),
+            Outcome::Mention { chat, pane } => self.mention_picked(&chat, pane),
         }
         self.chat_state_changed();
+    }
+
+    /// The chat's input has an `@` open: every session offers itself to click, until the mention
+    /// is finished, an Escape ends it, the chat changes or its window goes. Not a link, so the
+    /// chat says nothing; a link pick in progress is left alone.
+    pub(super) fn sync_mention_pick(&mut self) {
+        if !self.chat_input.mention_open() {
+            self.chat_input.pick_dismissed = false;
+        }
+        let chat = self.chat_shown.clone().filter(|_| self.chat_window.is_some() && self.chat_input.mention_open() && !self.chat_input.pick_dismissed);
+        let showing = self.chat_picker.as_ref().filter(|p| is_mention(p)).map(|p| p.chat.clone());
+        match (chat, showing) {
+            (Some(c), None) if self.chat_picker.is_none() => {
+                self.chat_picker = Some(Pick { chat: c, terminal: true, then: PickThen::Mention });
+                self.redraw_all();
+            }
+            (Some(c), Some(s)) if c == s => {}
+            (_, Some(_)) => {
+                self.chat_picker = None;
+                self.redraw_all();
+            }
+            _ => {}
+        }
+    }
+
+    /// A session was clicked for the `@` being typed: its token goes in where the query was, and
+    /// the chat window takes the keyboard back to carry on typing. Only into the chat the pick
+    /// was for, while it is still shown.
+    fn mention_picked(&mut self, chat: &str, pane: PaneId) {
+        if self.chat_shown.as_deref() != Some(chat) {
+            return;
+        }
+        let Some(id) = self.panes.get(&pane).map(|p| p.stable_id.clone()) else { return };
+        if self.chat_input.mention_session(&id) {
+            if let Some(w) = self.chat_window.as_ref() {
+                w.focus();
+            }
+            self.chat_window_refresh();
+        }
     }
 
     /// A pick nobody can answer any more is dropped (ruling F29): its request was stopped or
     /// answered, so the picker's buttons must not stay on every pane.
     pub(super) fn pick_tick(&mut self) {
+        // An `@` that was finished, escaped, or left with its chat takes its session buttons down.
+        if self.chat_picker.as_ref().is_some_and(is_mention) {
+            self.sync_mention_pick();
+        }
         let stale = self.chat_picker.as_ref().is_some_and(|p| pick_stale(p, self.chat_agents.get(&p.chat)));
         if stale {
             self.chat_picker = None;
@@ -234,7 +303,7 @@ impl App {
     /// The picker's button on a terminal pane while a pick for a terminal is open; answers the
     /// button's rectangle, which the frame keeps as this window's hits (`picker_hits`).
     pub(super) fn draw_session_picker(&self, frame: &mut Frame, id: PaneId, rect: Rect, cell: (f32, f32)) -> Option<(PaneId, Rect)> {
-        if !self.chat_picker.as_ref().is_some_and(|p| pane_gets_picker(p.terminal, self.is_browser_pane(id), true)) {
+        if !self.chat_picker.as_ref().is_some_and(|p| is_mention(p) || pane_gets_picker(p.terminal, self.is_browser_pane(id), true)) {
             return None;
         }
         let p = self.panes.get(&id)?;
@@ -242,7 +311,8 @@ impl App {
             let own = p.own();
             (own.palette.fg, own.palette.bg)
         };
-        Some((id, scene::session_picker_button(frame, rect, chat_buttons::PICK_REASON, fg, bg, cell, self.scale())))
+        let reason = self.chat_picker.as_ref().map_or(chat_buttons::PICK_REASON, pick_reason);
+        Some((id, scene::session_picker_button(frame, rect, reason, fg, bg, cell, self.scale())))
     }
 
     /// Whether the browser pane `pane` may be linked now (not Dev Null, not a Termurion or local page).
@@ -255,8 +325,8 @@ impl App {
     /// linkable pane. The label is a constant; no page title or address is drawn. The rectangle
     /// goes in the same `picker_hits` as a terminal pane's.
     pub(super) fn draw_browser_picker(&self, frame: &mut Frame, id: PaneId, bar: Rect, cell: (f32, f32)) -> Option<(PaneId, Rect)> {
-        let terminal = self.chat_picker.as_ref()?.terminal;
-        if !pane_gets_picker(terminal, true, self.browser_linkable(id)) {
+        let pick = self.chat_picker.as_ref()?;
+        if !(is_mention(pick) || pane_gets_picker(pick.terminal, true, self.browser_linkable(id))) {
             return None;
         }
         let p = self.panes.get(&id)?;
@@ -264,7 +334,8 @@ impl App {
             let own = p.own();
             (own.palette.fg, own.palette.bg)
         };
-        Some((id, scene::browser_picker_button(frame, bar, chat_buttons::PICK_REASON, fg, bg, cell, self.scale())))
+        let reason = self.chat_picker.as_ref().map_or(chat_buttons::PICK_REASON, pick_reason);
+        Some((id, scene::browser_picker_button(frame, bar, reason, fg, bg, cell, self.scale())))
     }
 
     /// Whether the picker's cover is drawn over `pane`'s strip now (its button is in this
@@ -504,7 +575,7 @@ impl App {
 
     /// Unlinks the chat's terminal (or browser) session (`unlinkTerminalSession`, `CVC:1403-1435`):
     /// streaming ends, the notice shows and the allowed set is published again. A terminal
-    /// unlink ends the chat's watchers and timers at once (Task 11 fix round 1).
+    /// unlink ends the chat's session watches at once (Task 11 fix round 1); its timers stay armed.
     pub(super) fn unlink_chat(&mut self, chat: &str, terminal: bool) {
         if terminal {
             self.stop_streaming(chat);
@@ -520,7 +591,7 @@ impl App {
             return;
         }
         if terminal {
-            self.orch_watch_drop_chat(chat);
+            self.orch_watch_unlinked(chat);
         } else {
             self.ai_browser_unlinked(chat);
         }
@@ -954,7 +1025,7 @@ mod tests {
         let prod = &src[..src.find("#[cfg(test)]").unwrap()];
         let draw = &prod[prod.find("pub(super) fn draw_browser_picker").unwrap()..prod.find("pub(super) fn picker_press").unwrap()];
         assert!(draw.contains("ai_browser::picker_in_toolbar(") || draw.contains("scene::browser_picker_button("), "the rectangle is the one rule");
-        assert!(draw.contains("pane_gets_picker(") && draw.contains("chat_buttons::PICK_REASON") && !draw.contains("title") && !draw.contains("io.url"), "a constant label, no page text");
+        assert!(draw.contains("pane_gets_picker(") && draw.contains("pick_reason") && draw.contains("chat_buttons::PICK_REASON") && !draw.contains("title") && !draw.contains("io.url"), "a constant label, no page text");
         let picked = &prod[prod.find("pub(super) fn picked").unwrap()..prod.find("pub(super) fn pick_tick").unwrap()];
         assert!(picked.contains("browser_linkable("), "a pick links only a linkable browser pane");
         let m = include_str!("mod.rs");
@@ -963,6 +1034,36 @@ mod tests {
         let b = include_str!("browser_app.rs");
         let press = &b[b.find("pub(super) fn browser_toolbar_press").unwrap()..b.find("fn browser_field_click").unwrap()];
         assert!(press.find("self.picker_press(").unwrap() < press.find("browser_suggest_rects").unwrap(), "the picker is asked first");
+    }
+
+    /// iTerm2 08b465561: while an `@` is typed, a click on any session picks the mention.
+    #[test]
+    fn clicking_a_session_picks_the_mention() {
+        let pick = Pick { chat: "c".into(), terminal: true, then: PickThen::Mention };
+        assert!(is_mention(&pick) && !is_mention(&Pick { then: PickThen::Link, ..pick.clone() }));
+        assert_eq!(pick_reason(&pick), "Mention this session in AI chat?");
+        assert_eq!(pick_reason(&Pick { then: PickThen::Link, ..pick.clone() }), "Link this session to AI chat?");
+        assert_eq!(pick_outcome(&pick, Some(4)), Outcome::Mention { chat: "c".into(), pane: 4 });
+        assert_eq!(pick_outcome(&pick, None), Outcome::Nothing, "an Escape or no pane mentions nothing");
+        assert!(!pick_stale(&pick, None), "the input, not a parked request, keeps it alive");
+        // The input: the click puts the token where the query was and grants it, once.
+        let mut input = crate::chat_input::InputState::default();
+        let id = "ptys_0123456789ABW";
+        assert!(!input.mention_session(id), "no @ is open, so a late click grants nothing");
+        input.typed("look at @bu".to_string());
+        let world = crate::cockpit_rows::World::default();
+        input.follow_mention(true, &world);
+        assert!(input.mention_open());
+        assert!(input.mention_session(id));
+        assert_eq!(input.draft.text, format!("look at @{id} "));
+        assert_eq!(input.draft.mentions, vec![id.to_string()]);
+        assert!(!input.mention_open(), "the mention is finished, so the buttons come down");
+        // The pick covers a browser pane's strip and a terminal alike.
+        let prod = &include_str!("chat_session_app.rs")[..include_str!("chat_session_app.rs").find("#[cfg(test)]").unwrap()];
+        let drawn = &prod[prod.find("pub(super) fn draw_session_picker").unwrap()..prod.find("pub(super) fn picker_press").unwrap()];
+        assert_eq!(drawn.matches("is_mention(").count(), 2, "both draw paths offer a mention pick");
+        let ui = include_str!("chat_window_app.rs");
+        assert!(ui[ui.find("fn chat_mention_follow").unwrap()..].contains("self.sync_mention_pick()"), "the input's @ drives it");
     }
 
     #[test]

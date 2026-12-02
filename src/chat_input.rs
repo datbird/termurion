@@ -711,11 +711,14 @@ pub struct InputState {
     /// The `@` picker under the field (orchestration chats only), and the "@query" an Escape closed.
     pub picker: Option<crate::mention::Picker>,
     pub dismissed: Option<(usize, String)>,
+    /// An Escape took the sessions' buttons down for the `@` being typed: they stay down until the
+    /// person types again or the `@` is done.
+    pub pick_dismissed: bool,
 }
 
 impl Default for InputState {
     fn default() -> InputState {
-        InputState { draft: Draft::default(), eligible: true, focus: 0, picker: None, dismissed: None }
+        InputState { draft: Draft::default(), eligible: true, focus: 0, picker: None, dismissed: None, pick_dismissed: false }
     }
 }
 
@@ -725,6 +728,7 @@ impl InputState {
     /// removes the grant and the token is plain text from then on, and typing or pasting a token
     /// never grants (the Task 5 fix round 2 ruling: only a pick in the picker grants).
     pub fn typed(&mut self, text: String) {
+        self.pick_dismissed = false;
         self.eligible = text.is_empty();
         let whole = crate::mention::session_tokens(&text);
         self.draft.mentions.retain(|id| whole.contains(id));
@@ -805,15 +809,31 @@ impl InputState {
             p.selected = i;
         }
         let Some(crate::mention::Chip::Session { stable_id }) = p.current().map(|i| i.chip.clone()) else { return false };
+        self.place_mention(&stable_id)
+    }
+
+    /// A session picked by clicking it while the `@` is being typed (iTerm2 08b465561): the same
+    /// as choosing it in the list. Nothing while no `@` is open, so a late click grants nothing.
+    pub fn mention_session(&mut self, stable_id: &str) -> bool {
+        self.picker.is_some() && self.place_mention(stable_id)
+    }
+
+    /// Puts the token where the `@query` was and records the grant.
+    fn place_mention(&mut self, stable_id: &str) -> bool {
         if let Some(text) = crate::mention::place_token(&self.draft.text, &format!("@{stable_id}")) {
             self.draft.text = text;
         }
-        if !self.draft.mentions.contains(&stable_id) {
-            self.draft.mentions.push(stable_id);
+        if !self.draft.mentions.iter().any(|m| m == stable_id) {
+            self.draft.mentions.push(stable_id.to_string());
         }
         self.picker = None;
         self.focus += 1;
         true
+    }
+
+    /// Whether an `@` is being typed now, which is when every session offers itself to click.
+    pub fn mention_open(&self) -> bool {
+        self.picker.is_some()
     }
 
     /// Escape: the picker closes and stays closed for this "@query".
@@ -1277,7 +1297,7 @@ mod tests {
 
     fn world_with(id: &str) -> crate::cockpit_rows::World {
         use crate::cockpit_rows::{SessionFact, TabFact, WindowFact};
-        let fact = SessionFact { pane: 1, stable_id: id.into(), name: "build".into(), status: Default::default(), exited: false, alt_screen: false, ancestors: Vec::new(), armed: false, role: None };
+        let fact = SessionFact { pane: 1, stable_id: id.into(), name: "build".into(), status: Default::default(), exited: false, alt_screen: false, ancestors: Vec::new(), armed: false, role: None, browser: false };
         crate::cockpit_rows::World { windows: vec![WindowFact { guid: "g".into(), number: 1, title: String::new(), active_tab: 0, armed: false, tabs: vec![TabFact { id: 5, title: String::new(), sessions: vec![fact] }] }], buried: Vec::new(), ..Default::default() }
     }
 

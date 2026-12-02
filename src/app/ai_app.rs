@@ -42,8 +42,9 @@ impl App {
     pub(super) fn ask_ai(&mut self, alert: Alert) {
         if let Some(id) = alert.silence.as_deref() {
             let selection = crate::warnings::selection_key(id);
-            if self.globals.bool(id) {
-                let index = usize::try_from(self.globals.int(&selection)).unwrap_or(0);
+            let index = usize::try_from(self.globals.int(&selection)).unwrap_or(0);
+            // An answer that is never remembered (a Stop an older version stored) asks again.
+            if self.globals.bool(id) && !ai_gate::never_remember(id).contains(&index) {
                 // A silence that answers for the person is listed in Suppressed Alerts (ruling F3).
                 if let Some(spec) = ai_gate::silence_spec(&alert) {
                     super::warnings_app::record_answer(&spec, index, &self.globals, &mut self.suppressed, super::warnings_app::unix_now());
@@ -135,7 +136,7 @@ impl App {
             ConfirmResult::Open | ConfirmResult::Ok { .. } | ConfirmResult::Cancel => return true,
         };
         let Some((_, alert)) = self.ai_alert.take() else { return true };
-        if let (true, Some(id)) = (suppress, alert.silence.as_deref()) {
+        if let (true, Some(id)) = (suppress, alert.silence.as_deref().filter(|id| !ai_gate::never_remember(id).contains(&index))) {
             self.globals.set(id, toml::Value::Boolean(true));
             self.globals.set(&crate::warnings::selection_key(id), toml::Value::Integer(index as i64));
             self.save_globals();
@@ -401,7 +402,7 @@ impl App {
             }
             // Only Stop Codecierge stops, and only a session that still runs.
             Then::CodeciergeUsage(guid) => {
-                if index == 1 && self.codecierge.get(&guid).is_some_and(|s| s.stage == crate::codecierge::Stage::Running) {
+                if self.codecierge.get(&guid).is_some_and(|s| crate::codecierge::usage_stops(index, s.stage)) {
                     self.codecierge_stop(&guid, crate::codecierge::Stage::GoalSetting);
                 }
             }

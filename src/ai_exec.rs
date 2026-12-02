@@ -118,6 +118,10 @@ pub fn unavailable_notice(command: &str) -> String {
 pub const UNAVAILABLE_MODEL: &str = "The executeCommand function call failed because the output of the command is not available. The buffer may have been cleared or some other technical issue occurred.";
 
 pub const CANCELED_MODEL: &str = "The function call was canceled by user request.";
+/// What a command waiting on a session that ended is answered (iTerm2
+/// `cancelRemoteCommandBecauseSessionEnded`): without it the tool call would never get a result
+/// and the turn would wait forever.
+pub const ENDED_MODEL: &str = "The function call was canceled because the terminal session ended.";
 
 /// A command that is running on a pane.
 #[derive(Clone, Debug)]
@@ -144,6 +148,11 @@ pub fn lost_outcome(command: &str, text: String) -> Outcome {
 /// The output was not available (the start line was dropped, or nothing came before the marker).
 pub fn unavailable_outcome(command: &str) -> Outcome {
     Outcome { model: UNAVAILABLE_MODEL.to_string(), notice: Some(unavailable_notice(command)) }
+}
+
+/// A command whose session ended under it: the model is told, the chat shows no notice.
+pub fn ended_outcome() -> Outcome {
+    Outcome { model: ENDED_MODEL.to_string(), notice: None }
 }
 
 /// A cancelled command: the model is told, the chat shows no notice.
@@ -224,5 +233,6 @@ mod tests {
         assert_eq!(UNAVAILABLE_MODEL, "The executeCommand function call failed because the output of the command is not available. The buffer may have been cleared or some other technical issue occurred.");
         assert_eq!(CANCELED_MODEL, "The function call was canceled by user request.");
         assert_eq!(canceled_outcome().notice, None);
+        assert_eq!((ENDED_MODEL, ended_outcome().notice), ("The function call was canceled because the terminal session ended.", None));
     }
 }

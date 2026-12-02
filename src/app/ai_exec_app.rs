@@ -42,14 +42,16 @@ fn marker_capture(screen: &Screen, running: &Running, uuid: &str) -> Option<Outc
     }
 }
 
-/// A running command's state on its pane's screen: None while it runs. A pane that is gone
-/// cancels it.
-fn capture(screen: Option<&Screen>, running: &Running) -> Option<Outcome> {
-    let Some(screen) = screen else { return Some(ai_exec::canceled_outcome()) };
-    match &running.path {
+/// A running command's state on its pane's screen: None while it runs. A pane that is gone, or
+/// whose program ended before the command did, answers that the session ended: nothing else
+/// would ever finish the command and the turn would wait for it forever.
+fn capture(screen: Option<&Screen>, ended: bool, running: &Running) -> Option<Outcome> {
+    let Some(screen) = screen else { return Some(ai_exec::ended_outcome()) };
+    let done = match &running.path {
         Path::Prompt => prompt_capture(screen, running),
         Path::Marker { uuid } => marker_capture(screen, running, uuid),
-    }
+    };
+    done.or_else(|| ended.then(ai_exec::ended_outcome))
 }
 
 /// A running command's start line after rows were spliced into the history: a row on the
@@ -101,14 +103,16 @@ impl App {
     }
 
     /// Each finished command (each `about_to_wait`; only panes in `ai_execs` cost anything).
-    /// A command a newer one replaced, and one whose pane closed, answer `CANCELED_MODEL`.
+    /// A command a newer one replaced answers `CANCELED_MODEL`; one whose pane closed or whose
+    /// program ended answers `ENDED_MODEL`.
     /// No timeout (iTerm2).
     pub(super) fn ai_exec_tick(&mut self) -> Vec<Finished> {
         let mut out: Vec<Finished> = self.ai_exec_canceled.drain(..).map(|(c, r)| (c, r, ai_exec::canceled_outcome())).collect();
         for pane in self.ai_execs.keys().copied().collect::<Vec<_>>() {
             let Some(running) = self.ai_execs.get(&pane) else { continue };
             let own = self.panes.get(&pane).map(|p| p.own());
-            let done = capture(own.as_deref(), running);
+            let ended = self.panes.get(&pane).is_some_and(|p| p.exited.is_some());
+            let done = capture(own.as_deref(), ended, running);
             drop(own);
             if let Some(outcome) = done
                 && let Some(r) = self.ai_execs.remove(&pane) {
@@ -144,7 +148,7 @@ mod tests {
         let mut lost = running(Path::Prompt, &small);
         lost.start_line -= 100_000;
         small.feed(b"x\r\n\x1b]133;D;0\x07\x1b]133;A\x07");
-        let o = capture(Some(&small), &lost).expect("the new prompt ended the command");
+        let o = capture(Some(&small), false, &lost).expect("the new prompt ended the command");
         assert_eq!(o.notice.as_deref(), Some(ai_exec::lost_notice("dir").as_str()), "lost-output notice, as the marker path");
         assert_ne!(o.model, ai_exec::UNAVAILABLE_MODEL);
         assert!(o.model.contains('x'), "the text from the oldest line kept: {:?}", o.model);
@@ -188,6 +192,20 @@ mod tests {
         assert_eq!(o.model, "\na\n");
     }
 
+    /// iTerm2 3.7.8: a command waiting on a session that ends gets an answer, so the chat goes on.
+    #[test]
+    fn a_dead_session_does_not_hang_the_chat() {
+        let mut s = Screen::new(40, 4);
+        s.feed(b"$ ");
+        for path in [Path::Prompt, Path::Marker { uuid: "U".into() }] {
+            let r = running(path, &s);
+            assert_eq!(capture(Some(&s), false, &r), None, "a live session keeps waiting");
+            let o = capture(Some(&s), true, &r).expect("the program ended before the command did");
+            assert_eq!((o.model.as_str(), o.notice), ("The function call was canceled because the terminal session ended.", None));
+            assert_eq!(capture(None, false, &r).map(|o| o.model), Some(ai_exec::ENDED_MODEL.to_string()), "so does a closed pane");
+        }
+    }
+
     #[test]
     fn exec_cancel_follows_iterm2() {
         let s = Screen::new(10, 3);
@@ -206,10 +224,13 @@ mod tests {
         let o = ai_exec::canceled_outcome();
         assert_eq!(o.model, ai_exec::CANCELED_MODEL);
         assert_eq!(o.notice, None);
-        // A pane that closed cancels its running command, of either path.
+        // A pane that closed, or whose program ended first, answers that the session ended, of
+        // either path: the turn never waits on a command nothing can finish.
         for path in [Path::Prompt, Path::Marker { uuid: "U".into() }] {
-            let o = capture(None, &running(path, &s)).expect("a closed pane answers");
-            assert_eq!((o.model.as_str(), o.notice), (ai_exec::CANCELED_MODEL, None));
+            let o = capture(None, false, &running(path.clone(), &s)).expect("a closed pane answers");
+            assert_eq!((o.model.as_str(), o.notice), (ai_exec::ENDED_MODEL, None));
+            let o = capture(Some(&s), true, &running(path, &s)).expect("an ended program answers");
+            assert_eq!(o.model, ai_exec::ENDED_MODEL);
         }
     }
 
@@ -221,9 +242,9 @@ mod tests {
         // The start line is long gone (a huge output): the command still runs.
         r.start_line -= 100_000;
         s.feed(b"out1\r\nout2\r\n");
-        assert!(capture(Some(&s), &r).is_none(), "the marker has not printed: keep waiting, never unavailable");
+        assert!(capture(Some(&s), false, &r).is_none(), "the marker has not printed: keep waiting, never unavailable");
         s.feed(b"-- FINISHED U\r\nC:\\> ");
-        let o = capture(Some(&s), &r).expect("the marker printed");
+        let o = capture(Some(&s), false, &r).expect("the marker printed");
         assert_eq!(o.notice.as_deref(), Some(ai_exec::lost_notice("dir").as_str()));
         assert!(o.model.contains("out1") && !o.model.contains("FINISHED"), "{:?}", o.model);
     }

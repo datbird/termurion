@@ -21,7 +21,7 @@ use crate::chat_search::{self, Hit};
 use crate::chat_toolbar::{self as tb, Popup, ProviderOption};
 use crate::chat_view::{self, Body, CodeBlock, Item, Part, Style};
 use crate::egui_host::EguiHost;
-use crate::mention::{Chip, Picker};
+use crate::mention::Picker;
 use crate::mention_picker_ui;
 use crate::palette::{rgb, Palette};
 use crate::porthole::detect::Language;
@@ -98,7 +98,7 @@ pub struct InputData {
     /// Changes when the app set the text and wants the field focused.
     pub focus: u64,
     /// The sessions picked with `@` (orchestration chats): a chip each, with its name.
-    pub chips: Vec<(Chip, String)>,
+    pub chips: Vec<(crate::mention::Icon, String)>,
     /// The `@` picker under the field, while it is open.
     pub picker: Option<Picker>,
 }

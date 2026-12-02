@@ -149,12 +149,21 @@ pub struct Alert {
     pub close: Option<&'static str>,
 }
 
+/// The buttons of a silenced alert that are never remembered, whatever the box says (iTerm2
+/// `doNotRememberLabels`, eab34f50b): the Codecierge usage warning's Stop, which a remembered
+/// answer would turn into every later goal ending silently once it reached the command count.
+/// Only Keep Going can be remembered. An answer an older version stored for it is ignored too.
+pub fn never_remember(silence: &str) -> &'static [usize] {
+    if silence == crate::codecierge::USAGE_ID { &[1] } else { &[] }
+}
+
 /// The warning spec of an alert that has a silence key, as Suppressed Alerts lists it (a
 /// permanent silence, buttons as labels), so an answer the silence gives on its own is recorded
 /// (ruling F3, 12c ruling 14). None for an alert with no key.
 pub fn silence_spec(alert: &Alert) -> Option<crate::warnings::Spec> {
     let id = alert.silence.clone()?;
-    Some(crate::warnings::Spec { id: Some(id), kind: crate::warnings::Kind::Permanent, heading: alert.heading.clone(), text: alert.text.clone(), labels: alert.buttons.iter().map(|b| b.to_string()).collect(), cancel: None, never_remember: Vec::new() })
+    let never = never_remember(&id).to_vec();
+    Some(crate::warnings::Spec { id: Some(id), kind: crate::warnings::Kind::Permanent, heading: alert.heading.clone(), text: alert.text.clone(), labels: alert.buttons.iter().map(|b| b.to_string()).collect(), cancel: None, never_remember: never })
 }
 
 pub const FEATURE_UNAVAILABLE: &str = "Feature Unavailable";

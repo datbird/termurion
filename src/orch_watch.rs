@@ -645,6 +645,54 @@ pub fn cancel_all(list: &mut Vec<Watcher>) -> usize {
     n
 }
 
+/// An unlink from the chat's terminal session (a person's act, or the session closing) ends the
+/// watches that observed it; timers target no session and stay armed (iTerm2
+/// `watchersKeptOnUnlink`). Answers how many watches went.
+pub fn cancel_session_watches(list: &mut Vec<Watcher>) -> usize {
+    let before = list.len();
+    list.retain(|w| w.effective_mode() == Mode::Timer);
+    before - list.len()
+}
+
+/// The timers taken out of the list, the rest left: what survives a change that must not end
+/// them (turning orchestration on, iTerm2 F-278) while it cancels everything else.
+pub fn split_timers(list: &mut Vec<Watcher>) -> Vec<Watcher> {
+    let (timers, rest): (Vec<Watcher>, Vec<Watcher>) = std::mem::take(list).into_iter().partition(|w| w.effective_mode() == Mode::Timer);
+    *list = rest;
+    timers
+}
+
+/// What cancelled a chat's timers and watches, for the notice that says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    Stop,
+    DisableOrchestration,
+}
+
+/// The chat notice counting what Stop or Disable Orchestration cancelled (iTerm2
+/// `cancelledWatchersNotice`, the English plural forms): None when nothing was pending. A
+/// client-local notice: it starts no turn and never reaches the model.
+pub fn cancelled_notice(cause: Cause, timers: usize, watches: usize) -> Option<String> {
+    let lead = match cause {
+        Cause::Stop => "Stop cancelled",
+        Cause::DisableOrchestration => "Disabling orchestration cancelled",
+    };
+    let timers_text = |n: usize| format!("{n} pending timer{}", if n == 1 { "" } else { "s" });
+    let watches_text = |n: usize, pending: bool| format!("{n}{} watch{}", if pending { " pending" } else { "" }, if n == 1 { "" } else { "es" });
+    match (timers > 0, watches > 0) {
+        (false, false) => None,
+        (true, false) => Some(format!("{lead} {}.", timers_text(timers))),
+        (false, true) => Some(format!("{lead} {}.", watches_text(watches, true))),
+        (true, true) => Some(format!("{lead} {} and {}.", timers_text(timers), watches_text(watches, false))),
+    }
+}
+
+/// Whether the AI lockout or the Enable AI switch holds every timer and watch still: a fire
+/// would send the chat to the model (iTerm2 F-089). Nothing is armed under it.
+pub fn held_by_ai_off(check: &crate::ai_gate::Check) -> bool {
+    matches!(check, crate::ai_gate::Check::AdminOff | crate::ai_gate::Check::AiOff)
+}
+
 /// The timers due at `now` (seconds since 1970), removed from the list.
 pub fn take_due_timers(list: &mut Vec<Watcher>, now: f64) -> Vec<Watcher> {
     let (due, rest): (Vec<Watcher>, Vec<Watcher>) = std::mem::take(list).into_iter().partition(|w| w.effective_mode() == Mode::Timer && w.fire_date.is_some_and(|d| d <= now));
@@ -985,6 +1033,52 @@ mod tests {
         let t = description(&Watcher::timer("T", 0.0, 60.0, Some("n\nx".into())), None);
         assert_eq!((t["fire_at"].as_str(), t["note"].as_str(), t.get("target_state")), (Some("1970-01-01T00:01:00Z"), Some("n x"), None));
         assert_eq!(description(&w(), Some("advice"))["note"], "advice");
+    }
+
+    #[test]
+    fn unlinking_keeps_timers() {
+        let now = 1_791_901_805.0;
+        let mut list = vec![Watcher::timer("T1", now, now + 10.0, None), w(), Watcher::timer("T2", now, now + 20.0, Some("n".into()))];
+        assert_eq!(cancel_session_watches(&mut list), 1, "the session watch goes");
+        assert_eq!(list.iter().map(|x| x.watcher_id.as_str()).collect::<Vec<_>>(), ["T1", "T2"], "both timers stay armed");
+        assert!(next_timer_wake(&list, now).is_some());
+        assert_eq!(cancel_session_watches(&mut list), 0, "nothing more to drop");
+        // Stop and Disable Orchestration still cancel timers.
+        assert_eq!(cancel_all(&mut list), 2);
+    }
+
+    #[test]
+    fn enabling_orchestration_keeps_timers() {
+        let now = 1_791_901_805.0;
+        let mut list = vec![Watcher::timer("T1", now, now + 10.0, None), w()];
+        let kept = split_timers(&mut list);
+        assert_eq!((kept.len(), list.len()), (1, 1));
+        // What the stop in between cancels is only the rest.
+        assert_eq!(cancel_all(&mut list), 1);
+        list.extend(kept);
+        assert!(next_timer_wake(&list, now).is_some(), "the timer is armed again");
+    }
+
+    #[test]
+    fn stop_says_what_it_cancelled() {
+        use Cause::*;
+        assert_eq!(cancelled_notice(Stop, 0, 0), None, "nothing pending, nothing said");
+        assert_eq!(cancelled_notice(Stop, 1, 0).as_deref(), Some("Stop cancelled 1 pending timer."));
+        assert_eq!(cancelled_notice(Stop, 2, 0).as_deref(), Some("Stop cancelled 2 pending timers."));
+        assert_eq!(cancelled_notice(Stop, 0, 1).as_deref(), Some("Stop cancelled 1 pending watch."));
+        assert_eq!(cancelled_notice(Stop, 0, 3).as_deref(), Some("Stop cancelled 3 pending watches."));
+        assert_eq!(cancelled_notice(Stop, 1, 2).as_deref(), Some("Stop cancelled 1 pending timer and 2 watches."));
+        assert_eq!(cancelled_notice(DisableOrchestration, 2, 1).as_deref(), Some("Disabling orchestration cancelled 2 pending timers and 1 watch."));
+        assert_eq!(cancelled_notice(DisableOrchestration, 1, 0).as_deref(), Some("Disabling orchestration cancelled 1 pending timer."));
+        assert_eq!(cancelled_notice(DisableOrchestration, 0, 2).as_deref(), Some("Disabling orchestration cancelled 2 pending watches."));
+    }
+
+    #[test]
+    fn the_ai_lockout_holds_timers_and_watches() {
+        use crate::ai_gate::Check;
+        assert!(held_by_ai_off(&Check::AdminOff), "the administrator's lockout");
+        assert!(held_by_ai_off(&Check::AiOff));
+        assert!(!held_by_ai_off(&Check::Pass));
     }
 
     #[test]

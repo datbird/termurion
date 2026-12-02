@@ -395,6 +395,26 @@ pub fn to_stop<'a>(sessions: impl IntoIterator<Item = &'a Session>, gate_open: b
     sessions.into_iter().filter(|s| s.stage != Stage::Onboarding).map(|s| s.guid.clone()).collect()
 }
 
+/// The usage warning for the session `guid` that asked (`CG:233-266`). Its Stop stops that
+/// session, never whichever one the toolbelt shows (iTerm2 eab34f50b), and is never remembered.
+pub fn usage_alert(guid: &str) -> crate::ai_gate::Alert {
+    crate::ai_gate::Alert {
+        heading: USAGE_HEADING.to_string(),
+        text: USAGE_TEXT.to_string(),
+        buttons: vec![KEEP_GOING, STOP],
+        silence: Some(USAGE_ID.to_string()),
+        then: crate::ai_gate::Then::CodeciergeUsage(guid.to_string()),
+        gate: false,
+        close: None,
+    }
+}
+
+/// Whether the usage warning's answer `index` stops a session at `stage`: only Stop Codecierge
+/// (the second button), and only a session that still runs.
+pub fn usage_stops(index: usize, stage: Stage) -> bool {
+    index == 1 && stage == Stage::Running
+}
+
 /// Whether the usage warning is due (`CG:233-266`).
 pub fn usage_due(count: u32, limit: i64) -> bool {
     i64::from(count) >= limit
@@ -408,6 +428,12 @@ pub struct Stopped {
 }
 
 impl Session {
+    /// Whether `id` is the request this session waits on. A reply to one it stopped waiting for (a
+    /// goal that ended, a new one that began) is dropped, never added to the new goal's transcript.
+    pub fn awaits(&self, id: u64) -> bool {
+        self.request == Some(id)
+    }
+
     /// A pending call is answered with `text` (a feed, "Done" or a refusal): the exchange that
     /// led to it, the model's call and the result join the conversation in that order, and the
     /// final answer keeps the request's own append flag (`ToolCodecierge.swift`: the answer goes
@@ -1062,6 +1088,33 @@ mod tests {
 
     /// Task 7 fix: a feed that answers a reply's `execute` keeps the reply's append flag, and
     /// later requests carry the model's call then its result.
+    /// iTerm2 eab34f50b: the warning's Stop stops the session that asked; only Keep Going is remembered;
+    /// a reply to a goal that stopped is dropped.
+    #[test]
+    fn codecierge_stops_the_right_pane() {
+        let a = usage_alert("S-A");
+        assert_eq!(a.then, crate::ai_gate::Then::CodeciergeUsage("S-A".into()), "the alert names the session that asked");
+        assert_ne!(a.then, usage_alert("S-B").then);
+        assert_eq!((a.silence.as_deref(), a.buttons.as_slice()), (Some(USAGE_ID), &[KEEP_GOING, STOP][..]));
+        // Only Stop stops, and only a running session.
+        assert!(usage_stops(1, Stage::Running));
+        assert!(!usage_stops(0, Stage::Running), "Keep Going");
+        assert!(!usage_stops(1, Stage::GoalSetting) && !usage_stops(1, Stage::Onboarding));
+        // Only Keep Going can be remembered, in the list of suppressed alerts too.
+        assert_eq!(crate::ai_gate::never_remember(USAGE_ID), &[1]);
+        assert!(crate::ai_gate::never_remember("NoSyncSomethingElse").is_empty());
+        assert_eq!(crate::ai_gate::silence_spec(&a).map(|s| s.never_remember), Some(vec![1]));
+        // A goal that stopped has no request left to answer, even if a new goal starts.
+        let mut s = running_session(Some(7));
+        assert!(s.awaits(7) && !s.awaits(8));
+        let stopped = s.stop(Stage::GoalSetting);
+        assert_eq!(stopped.cancel, Some(7));
+        assert!(!s.awaits(7), "its late reply is dropped");
+        s.stage = Stage::Running;
+        s.request = Some(9);
+        assert!(!s.awaits(7) && s.awaits(9), "the next goal's reply is its own");
+    }
+
     #[test]
     fn a_feed_answer_keeps_the_append_flag_and_the_call() {
         use crate::ai_msg::{Body, CallId, FunctionCall, Message, Role};

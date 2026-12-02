@@ -904,6 +904,31 @@ mod tests {
         assert!(code_blocks(&doc("no code here")).is_empty());
     }
 
+    /// iTerm2 1e4d2ca5c: "```c++" and "```Swift" are code, and the rest of the reply is not.
+    #[test]
+    fn fences_with_any_language_name_are_code() {
+        let doc = |md: &str| render(md, &Language::Markdown, &Palette::default(), true);
+        for info in ["c++", "Swift", "js title", "objective-c", "C#", "shell session", "  python", "Go"] {
+            let md = format!("intro\n\n```{info}\nlet x = 1;\n```\n\nafter the block");
+            let d = doc(&md);
+            let found = code_blocks(&d);
+            assert_eq!(found.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["let x = 1;"], "{info:?}");
+            let after = d.blocks.iter().find(|b| b.runs.iter().any(|r| r.text.contains("after the block"))).expect("the prose after the fence");
+            assert!(!after.code_bg, "{info:?}: the closing fence ends the block");
+        }
+    }
+
+    /// iTerm2 172b87ee6: a stream that ends with a space after the closing fence still ends in code.
+    #[test]
+    fn a_streamed_final_code_block_is_code() {
+        let doc = |md: &str| render(md, &Language::Markdown, &Palette::default(), true);
+        for tail in ["```", "``` ", "```\t", "```\n", "```\n  ", "``` \n \t"] {
+            let d = doc(&format!("run it:\n\n```sh\nls -la\nwhoami\n{tail}"));
+            assert_eq!(code_blocks(&d).iter().map(|b| b.text.as_str()).collect::<Vec<_>>(), ["ls -la\nwhoami"], "{tail:?}");
+            assert!(d.blocks.iter().all(|b| (b.scale - 1.0).abs() < f32::EPSILON), "{tail:?}: the last code line is not a heading");
+        }
+    }
+
     #[test]
     fn fork_titles_follow_iterm2() {
         assert_eq!(fork_title("Plan", "9/27/26 3:04 PM"), "Plan (Forked at 9/27/26 3:04 PM)");

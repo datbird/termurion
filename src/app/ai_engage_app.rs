@@ -112,6 +112,12 @@ impl App {
     /// (iTerm2 reaches it only through its registration, `RH:11-24`), but the request goes
     /// through `ai_run`, whose gate runs before any byte is sent (ruling R12e-1).
     pub(super) fn engage_from_composer(&mut self, pane: PaneId) {
+        // The Composer's own AI button is hidden while AI is unavailable, but Edit > Engage AI and
+        // its key still come here: the gate speaks first (the lockout's "Feature Unavailable" or the
+        // "enable AI" alert) and nothing is sent, however the model is configured (iTerm2 F-115).
+        if self.engage_route_of(pane) == Route::Composer && !self.ai_check(false) {
+            return;
+        }
         let Some(p) = self.panes.get(&pane) else { return };
         let c = &p.composer;
         match self.engage_route_of(pane) {

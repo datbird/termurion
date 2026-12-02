@@ -43,6 +43,8 @@ pub struct SessionFact {
     pub armed: bool,
     /// The workgroup role prefix of a member (`role_prefix`), None outside a workgroup.
     pub role: Option<String>,
+    /// A web browser session, which shows a globe where a terminal shows a terminal (F-480).
+    pub browser: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -339,7 +341,7 @@ mod tests {
 
     fn fact(pane: PaneId, status: Option<&str>, name: &str) -> SessionFact {
         let st = Status { status: status.map(str::to_string), indicator: (pane == 1).then(|| "#5f87ff".into()), ..Default::default() };
-        SessionFact { pane, stable_id: String::new(), name: name.into(), status: st, exited: false, alt_screen: false, ancestors: Vec::new(), armed: false, role: None }
+        SessionFact { pane, stable_id: String::new(), name: name.into(), status: st, exited: false, alt_screen: false, ancestors: Vec::new(), armed: false, role: None, browser: false }
     }
 
     fn world() -> World {

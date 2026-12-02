@@ -376,6 +376,16 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The ids a delete or edit removes (iTerm2 `ChatListModel.truncate`): every row from the
+/// earliest of `ids` to the end, hidden tool rows included, so no orphaned result reaches the
+/// next request. Rows that record chat state (permissions, vector store, rename) stay: the agent
+/// reads them back from the log. Empty when none of `ids` is in `messages` (in chat order).
+pub fn truncation(messages: &[Message], ids: &[String]) -> Vec<String> {
+    let Some(start) = messages.iter().position(|m| ids.contains(&m.unique_id)) else { return Vec::new() };
+    let state = |m: &Message| matches!(m.content, Content::SetPermissions(_) | Content::VectorStoreCreated(_) | Content::RenameChat(_));
+    messages[start..].iter().filter(|m| !state(m)).map(|m| m.unique_id.clone()).collect()
+}
+
 /// The open chat database. The lock file is held for the store's life.
 pub struct Store {
     conn: Connection,
@@ -735,6 +745,23 @@ mod tests {
     ];
     const MESSAGE_COLUMNS: [&str; 9] = ["seq", "uniqueID", "author", "chatID", "content", "sentDate", "responseID", "agentReasoning", "firstBlobRef"];
     const BLOB_COLUMNS: [&str; 9] = ["seq", "blobID", "chatID", "blobProtocol", "role", "payload", "responseID", "tokenCount", "wireFormatVersion"];
+
+    #[test]
+    fn a_delete_takes_every_row_after_the_cut_but_chat_state() {
+        let msg = |c: Content| Message::new("c", Participant::User, c, 1.0);
+        let text = |t: &str| msg(Content::PlainText { text: t.into(), context: None });
+        let (a, b, c) = (text("a"), text("b"), text("c"));
+        let hidden = msg(Content::RemoteCommandResponse { result: Ok("r".into()), request_id: "x".into(), function_name: "f".into(), function_call_id: None });
+        let perms = msg(Content::SetPermissions(Vec::new()));
+        let log = vec![a.clone(), b.clone(), hidden.clone(), perms.clone(), c.clone()];
+        // Only the displayed "b" is named: the hidden result after it goes too, the state row stays.
+        assert_eq!(truncation(&log, &[b.unique_id.clone()]), [b.unique_id.clone(), hidden.unique_id.clone(), c.unique_id.clone()]);
+        // The earliest of several names decides, whatever order they come in.
+        assert_eq!(truncation(&log, &[c.unique_id.clone(), a.unique_id.clone()]).len(), 4);
+        // Ids that are not in the chat remove nothing.
+        assert!(truncation(&log, &["nope".to_string()]).is_empty());
+        assert!(!truncation(&log, &[a.unique_id.clone()]).contains(&perms.unique_id), "permissions are chat state");
+    }
 
     #[test]
     fn schema_follows_iterm2() {

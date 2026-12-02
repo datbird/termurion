@@ -1282,6 +1282,8 @@ impl App {
         let orchestrating = self.chat_shown_orchestrating();
         let world = if orchestrating && crate::mention::completion_target(&self.chat_input.draft.text).is_some() { self.cockpit_world() } else { Default::default() };
         self.chat_input.follow_mention(orchestrating, &world);
+        // While an @ is open every session offers itself to click (iTerm2 08b465561).
+        self.sync_mention_pick();
     }
 
     /// What the input shows now.
@@ -1289,7 +1291,7 @@ impl App {
         let shown = self.chat_shown.as_deref();
         let stoppable = shown.is_some_and(|c| self.chat_broker.is_typing(c, Participant::Agent));
         let orchestrating = self.chat_shown_orchestrating();
-        let chips = self.chat_input.draft.mentions.iter().map(|id| (crate::mention::Chip::Session { stable_id: id.clone() }, self.mention_label(id))).collect();
+        let chips = self.chat_input.draft.mentions.iter().map(|id| (self.mention_icon(id), self.mention_label(id))).collect();
         let text = self.chat_input.draft.text.clone();
         InputData {
             send_enabled: chat_input::send_enabled(&text, false, stoppable),
@@ -1358,7 +1360,11 @@ impl App {
     /// streaming bubble's Stop.
     pub(super) fn stop_chat_for(&mut self, view: ChatView) {
         if let Some(chat) = self.view_chat(view) {
+            // Stop also ends the chat's timers and watches; the person is told how many, the
+            // model is not (a client-local notice starts no turn).
+            let cancelled = self.orch_watch_counts(&chat);
             self.chat_stop(&chat);
+            self.orch_watch_cancel_notice(&chat, crate::orch_watch::Cause::Stop, cancelled);
         }
     }
 

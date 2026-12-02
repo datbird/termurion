@@ -801,10 +801,11 @@ impl App {
         let can_explain = self.can_explain();
         self.explain_shown = Some(can_explain);
         let tip_showing = self.tip_window.is_some();
+        let cockpit_key = self.cockpit_is_key();
         self.sync_move_session_items();
         for bar in self.menu_bars_mut() {
             if let Some(item) = &bar.engage_ai {
-                item.set_enabled(ai_allowed);
+                item.set_enabled(ai_allowed && !cockpit_key);
             }
             if let Some(item) = &bar.explain_ai {
                 item.set_enabled(can_explain);
@@ -983,6 +984,11 @@ impl App {
         // Commands that change the terminal itself act on the pane's own screen, and do
         // nothing on a replaying pane (iTerm2 sends them to the shell-less replay view).
         let sel = item.selector.as_str();
+        // The Cockpit's command bar has no session behind it: Engage AI, Advanced Paste and
+        // Command History would act on whichever terminal is focused elsewhere (iTerm2 F-370, F-377).
+        if crate::cockpit::sessionless_refused(sel) && self.cockpit_is_key() {
+            return;
+        }
         // Make Text Bigger, Smaller, Normal Size, Copy and Paste reach a browser pane's page.
         if self.browser_command(sel) {
             return;

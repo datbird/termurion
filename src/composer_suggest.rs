@@ -133,7 +133,7 @@ pub fn history(store: &Store, host: &str, prefix: &str, max: usize, now: f64) ->
 /// that branch for `pwsh`/`cmd`, then the prefix is peeled back off (from just inside any
 /// opening quote mark `insertable_dir` added). A POSIX shell needs no such trick: a bare name
 /// already takes `insertable_dir`'s backslash-escaping branch correctly.
-fn quote_name(text: &str, shell: Option<&str>) -> String {
+pub(crate) fn quote_name(text: &str, shell: Option<&str>) -> String {
     let lower = shell.unwrap_or("").to_ascii_lowercase();
     if !matches!(lower.as_str(), "pwsh" | "powershell" | "cmd") {
         return shell_history::insertable_dir(text, shell);
