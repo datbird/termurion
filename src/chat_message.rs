@@ -105,7 +105,10 @@ pub struct TerminalCommand {
     pub directory: Option<String>,
     pub command: String,
     pub output: String,
-    pub exit_code: i32,
+    /// None for a command that was aborted (interrupted at the prompt, rejected by the shell):
+    /// it never exited, so it has no status. Saved as exit code 0 plus `aborted`, which older
+    /// builds ignore.
+    pub exit_code: Option<i32>,
     pub url: String,
 }
 
@@ -399,7 +402,8 @@ fn content_value(c: &Content) -> Value {
                     ("directory", tc.directory.as_deref().and_then(text)),
                     ("command", text(&tc.command)),
                     ("output", text(&tc.output)),
-                    ("exitCode", Some(tc.exit_code.into())),
+                    ("exitCode", Some(tc.exit_code.unwrap_or(0).into())),
+                    ("aborted", tc.exit_code.is_none().then_some(Value::Bool(true))),
                     ("url", text(&tc.url)),
                 ]),
             ),
@@ -472,7 +476,7 @@ fn content_of(v: &Value) -> Option<Content> {
                 directory: tc.opt_string("directory")?,
                 command: tc.string("command")?,
                 output: tc.string("output")?,
-                exit_code: i32::try_from(tc.get("exitCode")?.as_i64()?).ok()?,
+                exit_code: if tc.opt_bool("aborted")?.unwrap_or(false) { None } else { Some(i32::try_from(tc.get("exitCode")?.as_i64()?).ok()?) },
                 url: tc.string("url")?,
             })
         }
@@ -726,14 +730,19 @@ mod tests {
             Content::UserCommand(UserCommand::Other(json!({"revokeOrchestrationPermission":{"scope":"s"}}))),
             r#"{"userCommand":{"_0":{"revokeOrchestrationPermission":{"scope":"s"}}}}"#,
         );
-        let tc = TerminalCommand { username: Some("u".into()), hostname: Some("h".into()), directory: Some("d".into()), command: "c".into(), output: "o".into(), exit_code: 1, url: "file:///x".into() };
+        let tc = TerminalCommand { username: Some("u".into()), hostname: Some("h".into()), directory: Some("d".into()), command: "c".into(), output: "o".into(), exit_code: Some(1), url: "file:///x".into() };
         round(
             Content::TerminalCommand(tc.clone()),
             r#"{"terminalCommand":{"_0":{"username":"u","hostname":"h","directory":"d","command":"c","output":"o","exitCode":1,"url":"file:///x"}}}"#,
         );
         round(
-            Content::TerminalCommand(TerminalCommand { username: None, ..tc }),
+            Content::TerminalCommand(TerminalCommand { username: None, ..tc.clone() }),
             r#"{"terminalCommand":{"_0":{"hostname":"h","directory":"d","command":"c","output":"o","exitCode":1,"url":"file:///x"}}}"#,
+        );
+        // An abort saves exit code 0 and a flag; an older save without the flag is a success.
+        round(
+            Content::TerminalCommand(TerminalCommand { exit_code: None, ..tc.clone() }),
+            r#"{"terminalCommand":{"_0":{"username":"u","hostname":"h","directory":"d","command":"c","output":"o","exitCode":0,"aborted":true,"url":"file:///x"}}}"#,
         );
         round(Content::VectorStoreCreated("v".into()), r#"{"vectorStoreCreated":{"id":"v"}}"#);
         round(Content::Multipart { parts: vec![Subpart::PlainText("a".into())], vector_store_id: None }, r#"{"multipart":{"_0":[{"plainText":{"_0":"a"}}]}}"#);
@@ -904,7 +913,7 @@ mod tests {
             Content::UserCommand(UserCommand::Stop),
             Content::SetPermissions(vec![]),
             Content::VectorStoreCreated("v".into()),
-            Content::TerminalCommand(TerminalCommand { username: None, hostname: None, directory: None, command: "c".into(), output: String::new(), exit_code: 0, url: String::new() }),
+            Content::TerminalCommand(TerminalCommand { username: None, hostname: None, directory: None, command: "c".into(), output: String::new(), exit_code: Some(0), url: String::new() }),
             Content::Multipart { parts: vec![], vector_store_id: None },
             Content::Unsupported("{}".into()),
         ]
@@ -938,7 +947,7 @@ mod tests {
             snippet(&Content::RemoteCommandRequest { payload: Payload::External(json!({"kind":"external","markdownDescription":"Sending text"})), safe: None }, 40),
             "Sending text"
         );
-        let tc = TerminalCommand { username: None, hostname: None, directory: None, command: "c".into(), output: String::new(), exit_code: 0, url: String::new() };
+        let tc = TerminalCommand { username: None, hostname: None, directory: None, command: "c".into(), output: String::new(), exit_code: Some(0), url: String::new() };
         assert_eq!(snippet(&Content::TerminalCommand(tc.clone()), 40), "Ran `c`");
         assert_eq!(snippet(&Content::TerminalCommand(TerminalCommand { command: "c".repeat(50), ..tc }), 40), format!("Ran `{}\u{2026}`", "c".repeat(35)));
         assert_eq!(

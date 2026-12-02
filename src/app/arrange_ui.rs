@@ -178,6 +178,7 @@ impl App {
             crate::restore_state::save_bidi_state(t, s.bidi_explicit, s.bidi_dir());
             crate::restore_state::save_progress(t, s.progress);
             crate::restore_state::save_tab_status(t, &s.tab_status);
+            crate::restore_state::save_captured(t, &s.captured_state());
         }
         drop(s);
         if let (Some((key, text)), Some(t)) = (saved, v.as_table_mut()) {
@@ -804,6 +805,7 @@ impl App {
                         } else if let Some(text) = arrangement::styled_contents(&session) {
                             // Session restoration: styled text, then the banner when no job came back.
                             let banner = session.get(arrangement::BANNER_KEY).and_then(|b| b.as_str());
+                            p.screen().stage_captured(crate::restore_state::load_captured(&session));
                             let grays = crate::restore_state::banner_grays(p.screen().palette.bg);
                             p.screen().feed_restored_sized(text, arrangement::saved_cursor(&session), banner.map(|b| (b, grays)), arrangement::saved_grid(&session));
                         } else if let Some(text) = arrangement::contents(&session) {

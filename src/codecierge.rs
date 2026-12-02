@@ -299,7 +299,8 @@ pub struct Fed {
     pub directory: Option<String>,
     pub command: String,
     pub output: String,
-    pub code: i32,
+    /// None for an aborted command.
+    pub code: Option<i32>,
 }
 
 /// `user@host:directory%` as iTerm2 builds it (`CG:342-355`): the user and host only together,
@@ -323,8 +324,10 @@ pub fn prompt_prefix(f: &Fed) -> String {
 /// The message a finished command becomes (`CG:357-370`).
 pub fn feed(f: &Fed, auto: bool) -> String {
     let mut lines = vec![format!("{} {}", prompt_prefix(f), f.command), f.output.clone(), "-- end output --".to_string()];
-    if f.code != 0 {
-        lines.push(format!("The command failed with exit code {}.", f.code));
+    match f.code {
+        Some(0) => {}
+        Some(code) => lines.push(format!("The command failed with exit code {code}.")),
+        None => lines.push(crate::chat_agent::ABORTED.to_string()),
     }
     lines.push(if auto {
         "Briefly explain the output, especially if anything went wrong, and perform the next step.".to_string()
@@ -828,7 +831,7 @@ mod tests {
     }
 
     fn fed(user: Option<&str>, host: Option<&str>, dir: Option<&str>, code: i32) -> Fed {
-        Fed { user: user.map(String::from), host: host.map(String::from), directory: dir.map(String::from), command: "dir".into(), output: "a\nb".into(), code }
+        Fed { user: user.map(String::from), host: host.map(String::from), directory: dir.map(String::from), command: "dir".into(), output: "a\nb".into(), code: Some(code) }
     }
 
     #[test]
@@ -837,6 +840,9 @@ mod tests {
         assert_eq!(feed(&ok, false), "u@h:C:\\src% dir\na\nb\n-- end output --\nBriefly explain the output, especially if anything went wrong, and suggest the next step. If there is another command to run, please state it.");
         let bad = fed(Some("u"), Some("h"), Some("C:\\src"), 2);
         assert_eq!(feed(&bad, true), "u@h:C:\\src% dir\na\nb\n-- end output --\nThe command failed with exit code 2.\nBriefly explain the output, especially if anything went wrong, and perform the next step.");
+        // An abort is not a success and not a failure with a code.
+        let aborted = Fed { code: None, ..fed(None, None, None, 0) };
+        assert_eq!(feed(&aborted, true), format!("% dir\na\nb\n-- end output --\n{}\nBriefly explain the output, especially if anything went wrong, and perform the next step.", crate::chat_agent::ABORTED));
         assert_eq!(prompt_prefix(&fed(None, Some("h"), Some("C:\\src"), 0)), "C:\\src%");
         assert_eq!(prompt_prefix(&fed(Some("u"), None, Some("C:\\src"), 0)), "C:\\src%");
         assert_eq!(prompt_prefix(&fed(None, None, None, 0)), "%");

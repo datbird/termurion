@@ -739,7 +739,7 @@ mod tests {
     }
 
     fn tc(command: &str) -> Content {
-        Content::TerminalCommand(TerminalCommand { username: None, hostname: None, directory: None, command: command.into(), output: "o".into(), exit_code: 0, url: "iterm2:reveal-mark?s=1&m=2".into() })
+        Content::TerminalCommand(TerminalCommand { username: None, hostname: None, directory: None, command: command.into(), output: "o".into(), exit_code: Some(0), url: "iterm2:reveal-mark?s=1&m=2".into() })
     }
 
     fn attachment(id: &str, kind: serde_json::Value) -> Subpart {

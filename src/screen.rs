@@ -606,7 +606,10 @@ pub enum Request {
     SshEnd(String),
     /// A command finished in a session a chat streams or Codecierge runs: its exit code and mark
     /// (`chat_watch`, `codecierge_watch`).
-    CommandEnded { code: i32, mark: Option<u32> },
+    CommandEnded { code: Option<i32>, mark: Option<u32> },
+    /// The command being typed was aborted (Ctrl+C at the prompt, a line the shell rejected) in
+    /// such a session: no exit status, no output (`screenCommandDidAbortWithOutput`).
+    CommandAborted(Box<crate::ai_screen::Finished>),
     /// A command left kitty key reporting flags enabled behind it (`1acab0d1d`).
     OfferKeyReportingReset,
     /// The shell enabled key reporting itself, so any pending reset offer is dismissed.

@@ -173,6 +173,8 @@ pub struct Marks {
     command_start: Option<Anchor>,
     output_start: Option<Anchor>,
     last_output: Option<(Anchor, Anchor)>,
+    /// Captures saved with the window, waiting for the restored text (`restore_captured`).
+    restored_captured: Vec<crate::captured::Saved>,
     /// A mark was made (a prompt, or SetMark); the app may alert on it.
     made: bool,
     /// Alert on Next Mark is set for this session.
@@ -1243,10 +1245,95 @@ impl Screen {
     /// rows (what Command Info counts and copies).
     pub fn output_text(&self, id: u32) -> Option<String> {
         let (a, b) = self.output_range_of(id)?;
+        let b = self.without_prompt_sp(id, b);
+        if b < a {
+            return Some(String::new());
+        }
         let text = self.term.bounds_to_string(a, b);
         let lines: Vec<&str> = text.split('\n').map(|l| l.trim_end_matches([' ', '\0', '\r'])).collect();
         let end = lines.iter().rposition(|l| !l.is_empty()).map_or(0, |i| i + 1);
         Some(lines[..end].join("\n"))
+    }
+
+    /// `b`, the last cell of a finished command's output, without the end-of-line mark zsh's
+    /// PROMPT_SP writes after output with no newline (an inverse `%` or `#`) and the spaces that
+    /// pad it to the margin. Only when the row wraps into the next prompt's row and the mark is
+    /// there: spaces before it are the output's, and with no mark nothing is cut. One row, so it
+    /// costs the same however much the command printed (`numberOfPromptSPCellsOnLine:`).
+    fn without_prompt_sp(&self, id: u32, b: Point) -> Point {
+        use alacritty_terminal::term::cell::Flags;
+        let running = self.marks.running && self.marks.last_command == Some(id);
+        if running || !self.wrapped(b.line.0) {
+            return b;
+        }
+        let row = &self.term.primary_grid()[b.line];
+        let mut c = b.column.0.min(self.term.columns() - 1);
+        while c > 0 && matches!(row[Column(c)].c, ' ' | '\0') {
+            c -= 1;
+        }
+        let cell = &row[Column(c)];
+        if cell.flags.contains(Flags::INVERSE) && matches!(cell.c, '%' | '#') { self.before(Point::new(b.line, Column(c))) } else { b }
+    }
+
+    /// The Capture Output hits of the commands in the buffer, for window restoration: newest
+    /// marks first, at most `captured::MAX_SAVED` entries. Rows are counted up from the cursor.
+    pub fn captured_state(&self) -> Vec<crate::captured::Saved> {
+        let (cursor_line, cursor_abs) = (self.cursor_point().line.0, self.abs_cursor().0);
+        let mut left = crate::captured::MAX_SAVED;
+        let mut out = Vec::new();
+        for (line, id) in self.row_marks().into_iter().rev() {
+            let Some(m) = self.marks.records.get(&id).filter(|m| m.kind == Kind::Prompt && !m.captured.is_empty()) else { continue };
+            if left == 0 {
+                break;
+            }
+            let entries: Vec<_> = m.captured.iter().rev().take(left).rev().map(|c| crate::captured::Captured { abs_line: cursor_abs - c.abs_line, ..c.clone() }).collect();
+            left -= entries.len();
+            out.push(crate::captured::Saved { above: i64::from(cursor_line - line), entries });
+        }
+        out
+    }
+
+    /// The command being typed, aborted before it ran (Ctrl+C at the prompt, a line the shell
+    /// rejected), as a chat reads it: what was typed, no output and no exit status. None for an
+    /// empty line.
+    pub fn aborted_command(&self) -> Option<crate::ai_screen::Finished> {
+        let id = self.marks.current?;
+        let record = self.marks.records.get(&id).filter(|m| m.kind == Kind::Prompt)?;
+        let command = self.typed_command()?;
+        if command.trim().is_empty() {
+            return None;
+        }
+        Some(crate::ai_screen::Finished { mark: id, command, directory: record.directory.clone(), host: self.shell.host.clone(), user: self.shell.user.clone(), output: Some(String::new()) })
+    }
+
+    /// Captures to put back when the restored text arrives.
+    pub fn stage_captured(&mut self, saved: Vec<crate::captured::Saved>) {
+        self.marks.restored_captured = saved;
+    }
+
+    /// Gives the staged captures their marks in the restored text, checkmarks and all. The
+    /// cursor is where the shell left it, which is what the rows were counted from.
+    pub(crate) fn restore_captured(&mut self) {
+        let saved = std::mem::take(&mut self.marks.restored_captured);
+        if saved.is_empty() || self.alt_screen() {
+            return;
+        }
+        let (cursor_line, cursor_abs) = (self.cursor_point().line.0, self.abs_cursor().0);
+        let top = -(self.term.primary_grid().history_size() as i64);
+        let (made, added) = (self.marks.made, self.marks.marks_added);
+        for group in saved {
+            let line = i64::from(cursor_line) - group.above;
+            if line < top || line > i64::from(cursor_line) || group.above < 0 {
+                continue;
+            }
+            let id = self.new_mark(line as i32, Kind::Prompt);
+            if let Some(m) = self.marks.records.get_mut(&id) {
+                m.captured = group.entries.into_iter().map(|c| crate::captured::Captured { abs_line: cursor_abs - c.abs_line, mark: id, ..c }).collect();
+            }
+        }
+        // Marks that came back with a window are not new ones to alert on or send a command for.
+        self.marks.made = made;
+        self.marks.marks_added = added;
     }
 
     /// The fold sitting on the row where command `id`'s output begins: the row `fold` puts its
@@ -1689,8 +1776,16 @@ impl Screen {
                 self.marks.right.clear();
                 self.marks.right_open = None;
                 self.marks.extra_open = false;
-                if std::mem::take(&mut self.marks.in_command) {
-                    // Ended without starting (Ctrl+C at the prompt): the mark goes away.
+                if self.marks.in_command {
+                    // Ended without starting (Ctrl+C at the prompt): the mark goes away. A chat
+                    // or Codecierge that watches is told what was typed was aborted. The text is
+                    // read here, once, while the typed range still exists.
+                    if (self.chat_watch || self.codecierge_watch)
+                        && let Some(f) = self.aborted_command()
+                    {
+                        self.requests.push(Request::CommandAborted(Box::new(f)));
+                    }
+                    self.marks.in_command = false;
                     if let Some(cur) = self.marks.current.take() {
                         if let Some(line) = self.mark_line(cur) {
                             self.set_row_mark(line, 0);
@@ -1721,7 +1816,7 @@ impl Screen {
                     self.api_events.push(crate::api_notify::ApiEvent::CommandEnd { code: c, mark: target });
                 }
                 if self.chat_watch || self.codecierge_watch {
-                    self.requests.push(Request::CommandEnded { code: c, mark: target });
+                    self.requests.push(Request::CommandEnded { code: Some(c), mark: target });
                 }
                 self.fire_event(crate::trigger_events::EventKind::CommandFinished, &crate::trigger_events::EventFacts { exit_code: Some(c), ..Default::default() }, &[c.to_string()]);
             }
@@ -2437,6 +2532,49 @@ mod tests {
         assert!(id.is_none_or(|id| e.output_text(id).is_none()));
         s.feed(b"\x1b[?1049h");
         assert_eq!(s.output_text(ids[0]), None);
+    }
+
+    #[test]
+    fn a_prompt_taller_than_four_lines_reads_the_right_line() {
+        let mut s = Screen::new(30, 12);
+        s.feed(b"\x1b]133;A\x07l1\r\nl2\r\nl3\r\nl4\r\nl5\r\n$ \x1b]133;B\x07");
+        // Six lines tall: the last four are the prompt, not a range cut at line four.
+        let (_, text) = s.prompt_rows();
+        assert_eq!(text.iter().map(|t| t.trim_end()).collect::<Vec<_>>(), vec!["l3", "l4", "l5", "$"]);
+        let ((a, _), (b, _)) = s.marks.prompt_range;
+        assert_eq!(b - a, 3);
+    }
+
+    #[test]
+    fn output_size_stops_before_the_next_prompt() {
+        // "echo HELLO" showed 39 bytes in 2 lines upstream: the next prompt and what was typed at it.
+        let mut s = Screen::new(40, 10);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07echo HELLO\r\n\x1b]133;C\x07HELLO\r\n\x1b]133;D;0\x07");
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07sleep 2");
+        let first = s.marks_in_order().first().map(|(_, m)| m.id).unwrap();
+        let text = s.output_text(first);
+        assert_eq!(text.as_deref(), Some("HELLO"));
+        assert_eq!(crate::cmdinfo::output_stats(text.as_deref()), (5, 1));
+    }
+
+    #[test]
+    fn output_size_ignores_zshs_percent_marker() {
+        // zsh: the output, an inverse % and spaces to the margin, then the prompt on the next row.
+        let prompt_sp = |extra: &[u8], mark: &[u8]| {
+            let mut s = Screen::new(20, 10);
+            s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07printf abc\r\n\x1b]133;C\x07abc");
+            s.feed(mark);
+            s.feed(extra);
+            s.feed(b"\r\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+            let first = s.marks_in_order().first().map(|(_, m)| m.id).unwrap();
+            s.output_text(first)
+        };
+        let pad = " ".repeat(19);
+        assert_eq!(prompt_sp(pad.as_bytes(), b"\x1b[1;7m%\x1b[0m").as_deref(), Some("abc"));
+        assert_eq!(prompt_sp(pad.as_bytes(), b"\x1b[7m#\x1b[0m").as_deref(), Some("abc"));
+        // A plain % is the output's own, and a missing mark cuts nothing.
+        assert_eq!(prompt_sp(pad.as_bytes(), b"%").as_deref(), Some("abc%"));
+        assert_eq!(prompt_sp(pad.as_bytes(), b"").as_deref(), Some("abc"));
     }
 
     #[test]
@@ -3203,7 +3341,7 @@ mod tests {
         s.chat_watch = true;
         s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07pwd\r\n\x1b]133;C\x07\x1b]133;D;5\x07");
         let m = s.marks.last_command;
-        assert_eq!(ended(&mut s), vec![(5, m)]);
+        assert_eq!(ended(&mut s), vec![(Some(5), m)]);
         // A command that never started (Ctrl+C at the prompt) ended nothing.
         s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;D\x07");
         assert!(ended(&mut s).is_empty());
@@ -3213,13 +3351,46 @@ mod tests {
     }
 
     #[test]
+    fn an_aborted_command_is_reported_as_aborted() {
+        let aborted = |s: &mut Screen| {
+            s.take_requests()
+                .into_iter()
+                .filter_map(|r| match r {
+                    Request::CommandAborted(f) => Some(*f),
+                    Request::CommandEnded { .. } => panic!("an abort is not an exit"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut s = Screen::new(40, 10);
+        // Unwatched: nothing is read or queued.
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07nosuch\x1b]133;D;130\x07");
+        assert!(aborted(&mut s).is_empty());
+        s.chat_watch = true;
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07nosuch\x1b]133;D;130\x07");
+        let f = aborted(&mut s);
+        assert_eq!(f.len(), 1);
+        // No exit status to read, and no output; the mark is gone like before.
+        assert_eq!((f[0].command.as_str(), f[0].output.as_deref()), ("nosuch", Some("")));
+        assert!(s.marks.records.get(&f[0].mark).is_none());
+        // An empty line aborts nothing worth telling.
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;D;130\x07");
+        assert!(aborted(&mut s).is_empty());
+        // Codecierge hears it too.
+        s.chat_watch = false;
+        s.codecierge_watch = true;
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07oops\x1b]133;D;130\x07");
+        assert_eq!(aborted(&mut s).len(), 1);
+    }
+
+    #[test]
     fn a_finished_command_is_queued_while_codecierge_watches_too() {
         let mut s = Screen::new(40, 10);
         let ended = |s: &mut Screen| s.take_requests().into_iter().filter_map(|r| if let Request::CommandEnded { code, mark } = r { Some((code, mark)) } else { None }).collect::<Vec<_>>();
         s.codecierge_watch = true;
         s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07\x1b]133;D;3\x07");
         let m = s.marks.last_command;
-        assert_eq!(ended(&mut s), vec![(3, m)], "one event kind for both watchers");
+        assert_eq!(ended(&mut s), vec![(Some(3), m)], "one event kind for both watchers");
         s.codecierge_watch = false;
         s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07id\r\n\x1b]133;C\x07\x1b]133;D;0\x07");
         assert!(ended(&mut s).is_empty());

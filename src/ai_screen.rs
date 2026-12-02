@@ -8,7 +8,7 @@ use alacritty_terminal::index::{Column, Line};
 use alacritty_terminal::term::cell::{Cell, Flags};
 use alacritty_terminal::term::TermMode;
 
-use crate::ai_terminal::{DEFAULT_SCREEN_LINES, MAX_SCREEN_LINES, OUTPUT_CAP};
+use crate::ai_terminal::{omitted_lines_note, DEFAULT_SCREEN_LINES, MAX_CAPTURED_LINES, MAX_SCREEN_LINES, OUTPUT_CAP};
 use crate::marks::Kind;
 use crate::screen::Screen;
 
@@ -275,6 +275,45 @@ impl Screen {
         Some(if n > OUTPUT_CAP { text.chars().skip(n - OUTPUT_CAP).collect() } else { text })
     }
 
+    /// Whether a main-screen row holds nothing to read (no text, no image).
+    fn row_is_blank(&self, line: i32) -> bool {
+        self.tool_row(line, Source::Main).is_none_or(|row| (0..row.len()).all(|c| row[Column(c)].image().is_none() && (row[Column(c)].c.is_whitespace() || row[Column(c)].c == '\0')))
+    }
+
+    /// A finished command's output as a chat or Codecierge reads it: the last `MAX_CAPTURED_LINES`
+    /// rows that hold output, headed by a line saying how many earlier ones were left out
+    /// (`CommandOutput`, iTerm2 `2d98231fb`). Blank rows after the output do not count, and the
+    /// scan past them stops at the cap. Only the rows kept are read, so a command that printed a
+    /// million lines costs the same as one that printed 2,000. None when the mark's output is not
+    /// in the buffer.
+    pub fn captured_output(&self, id: u32) -> Option<String> {
+        let marks = self.row_marks();
+        let is_prompt = |id: &u32| self.marks.records.get(id).is_some_and(|m| m.kind == Kind::Prompt);
+        if !is_prompt(&id) {
+            return None;
+        }
+        let line = marks.iter().find(|(_, m)| *m == id)?.0;
+        let start = self.resolve(self.marks.records.get(&id)?.output_start?)?;
+        let cursor = self.term.primary_grid().cursor.point;
+        let end = marks.iter().find(|(l, m)| *l > line && is_prompt(m)).map_or((cursor.line.0, cursor.column.0), |(l, _)| (*l, 0));
+        let top = -(self.term.primary_grid().history_size() as i32);
+        let first = start.line.0.max(top);
+        let mut last = if end.1 == 0 { end.0 - 1 } else { end.0 };
+        let mut skipped = 0;
+        while last >= first && skipped < MAX_CAPTURED_LINES && self.row_is_blank(last) {
+            last -= 1;
+            skipped += 1;
+        }
+        if last < first {
+            return Some(String::new());
+        }
+        let kept_from = first.max(last - MAX_CAPTURED_LINES as i32 + 1);
+        let dropped = (kept_from - first) as usize;
+        let from_col = if kept_from == start.line.0 { start.column.0 } else { 0 };
+        let text = self.plain((kept_from, from_col), (last + 1, 0), Source::Main);
+        Some(if dropped > 0 { format!("{}\n{text}", omitted_lines_note(dropped)) } else { text })
+    }
+
     /// A finished command for a chat that streams (`streamLastCommand`, `CVC:2401-2455`): the
     /// ended mark's own command, directory, the host and user the shell reported, and its output
     /// only while that mark is still a prompt in the buffer (ruling F32: `command_output` would
@@ -292,7 +331,7 @@ impl Screen {
             directory: record.directory.clone(),
             host: self.shell.host.clone(),
             user: self.shell.user.clone(),
-            output: if in_buffer { self.command_output(Some(id)) } else { None },
+            output: if in_buffer { self.captured_output(id) } else { None },
         })
     }
 
@@ -378,6 +417,40 @@ mod tests {
         s.feed(b"\x1b[?1000h");
         assert_eq!(s.screen_contents(None, "tui", None)["screen_contents"]["mouse_reporting"], true);
         assert!(s.newest_visible_change().is_some());
+    }
+
+    #[test]
+    fn saved_output_keeps_the_last_2000_lines_and_says_how_many_were_left_out() {
+        let mut s = Screen::with_scrollback(40, 10, 5000);
+        run(&mut s, "seq 2500");
+        for n in 1..=2500 {
+            s.feed(format!("line {n}\r\n").as_bytes());
+        }
+        s.feed(b"\x1b]133;D;0\x07");
+        let id = s.marks.last_command.unwrap();
+        let out = s.captured_output(id).unwrap();
+        let mut lines = out.lines();
+        assert_eq!(lines.next(), Some("[500 earlier lines of output omitted.]"));
+        assert_eq!(lines.next(), Some("line 501"));
+        assert_eq!(out.lines().last(), Some("line 2500"));
+        assert_eq!(out.lines().count(), 2001);
+        // Under the cap nothing is said, and blank rows after the output do not count.
+        let mut small = Screen::with_scrollback(40, 10, 5000);
+        run(&mut small, "ls");
+        small.feed(b"a\r\nb\r\n\r\n\r\n\x1b]133;D;0\x07");
+        let id = small.marks.last_command.unwrap();
+        assert_eq!(small.captured_output(id).as_deref(), Some("a\nb"));
+        // One line left out is singular.
+        let mut one = Screen::with_scrollback(40, 10, 5000);
+        run(&mut one, "seq");
+        for n in 0..2001 {
+            one.feed(format!("{n}\r\n").as_bytes());
+        }
+        one.feed(b"\x1b]133;D;0\x07");
+        let id = one.marks.last_command.unwrap();
+        assert!(one.captured_output(id).unwrap().starts_with("[1 earlier line of output omitted.]\n1\n"));
+        // The stream reads the same text.
+        assert_eq!(one.finished_command(Some(id)).unwrap().output, one.captured_output(id));
     }
 
     #[test]

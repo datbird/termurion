@@ -1829,7 +1829,7 @@ mod tests {
     }
 
     fn streamed_command() -> Content {
-        Content::TerminalCommand(TerminalCommand { username: None, hostname: None, directory: None, command: "c".into(), output: "o".into(), exit_code: 0, url: String::new() })
+        Content::TerminalCommand(TerminalCommand { username: None, hostname: None, directory: None, command: "c".into(), output: "o".into(), exit_code: Some(0), url: String::new() })
     }
 
     /// Task 11 fix round 2: only the person's own send is the person. A streamed terminal
@@ -2058,7 +2058,7 @@ mod tests {
 
         let mut h = H::new();
         let chat = h.chat(Some("7"));
-        let t = TerminalCommand { username: None, hostname: None, directory: None, command: "c".into(), output: "o".into(), exit_code: 0, url: String::new() };
+        let t = TerminalCommand { username: None, hostname: None, directory: None, command: "c".into(), output: "o".into(), exit_code: Some(0), url: String::new() };
         h.run(|cx| Engine::send_terminal_command(cx, &chat, t.clone()));
         assert!(h.messages(&chat).iter().any(|m| m.author == Participant::User && m.content == Content::TerminalCommand(t.clone())));
         assert_eq!(h.log.borrow().inputs[0].messages.last(), Some(&crate::ai_msg::Message::text(Role::User, &chat_agent::terminal_command_prompt(&t))));

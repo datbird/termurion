@@ -538,7 +538,7 @@ mod tests {
             msg(Participant::User, Content::RemoteCommandRequest { payload: Payload::Classic(RemoteCommand::of(Value::Null, call)), safe: None }),
             msg(
                 Participant::User,
-                Content::TerminalCommand(crate::chat_message::TerminalCommand { username: None, hostname: None, directory: None, command: "ls".into(), output: "o".into(), exit_code: 0, url: String::new() }),
+                Content::TerminalCommand(crate::chat_message::TerminalCommand { username: None, hostname: None, directory: None, command: "ls".into(), output: "o".into(), exit_code: Some(0), url: String::new() }),
             ),
             msg(Participant::User, Content::Multipart { parts: vec![Subpart::PlainText("p".into()), Subpart::Context("c".into())], vector_store_id: None }),
         ];

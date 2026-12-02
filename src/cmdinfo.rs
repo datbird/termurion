@@ -343,6 +343,24 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_command_never_shows_negative_time() {
+        // C, D and the next A all arrive together: the start is stamped once, before the end.
+        let mut s = crate::screen::Screen::new(40, 10);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07true\r\n\x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07");
+        let id = s.marks.last_command.unwrap();
+        let m = s.command_record(id).unwrap();
+        let (start, end) = (m.start.unwrap(), m.end.unwrap());
+        assert!(end >= start);
+        let info = Info { mark: id, command: "true".into(), directory: None, host: None, user: None, code: m.code, start: Some(start), end: Some(end), output_bytes: 0, output_lines: 0, running: false, local: true };
+        assert!(info.running_time(end).starts_with("0:00."));
+        // A start that landed after the end (two clocks) reads as no time, never "0:-1.999".
+        let skewed = Info { start: Some(end + Duration::from_millis(2)), ..info };
+        assert_eq!(skewed.running_time(end), "0:00.000");
+        assert_eq!(hms(-0.001), "0:00.000");
+        assert_eq!(hms(-1.999), "0:00.000");
+    }
+
+    #[test]
     fn running_time_stops_when_the_program_is_gone() {
         let t = UNIX_EPOCH + Duration::from_secs(1_000_000);
         let mut info = Info { mark: 1, command: "x".into(), directory: None, host: None, user: None, code: None, start: Some(t), end: None, output_bytes: 0, output_lines: 0, running: true, local: true };

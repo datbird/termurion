@@ -344,7 +344,7 @@ mod tests {
         assert!(!provider_locked(&messages));
         messages.push(msg(Content::PlainText { text: "hi".into(), context: None }));
         assert!(provider_locked(&messages));
-        assert!(provider_locked(&[msg(Content::TerminalCommand(crate::chat_message::TerminalCommand { username: None, hostname: None, directory: None, command: "ls".into(), output: String::new(), exit_code: 0, url: String::new() }))]));
+        assert!(provider_locked(&[msg(Content::TerminalCommand(crate::chat_message::TerminalCommand { username: None, hostname: None, directory: None, command: "ls".into(), output: String::new(), exit_code: Some(0), url: String::new() }))]));
 
         let mut empty = vec![msg(Content::UserCommand(UserCommand::Stop)), msg(Content::SetPermissions(vec![])), msg(Content::WatcherEvent(json!({})))];
         assert!(trivially_empty(&empty));

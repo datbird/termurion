@@ -610,8 +610,8 @@ impl App {
     /// A finished command of a streamed session goes to every chat streaming it
     /// (`streamLastCommand`, `CVC:2401-2455`): its command, directory, host and user, the code,
     /// its own output while it is still in the buffer (else a sentence saying so, ruling F32), and
-    /// a reveal-mark link. A command with no text sends nothing.
-    pub(super) fn stream_command(&mut self, pane: PaneId, code: i32, mark: Option<u32>) {
+    /// a reveal-mark link. A command with no text sends nothing. No code means it was aborted.
+    pub(super) fn stream_command(&mut self, pane: PaneId, code: Option<i32>, f: crate::ai_screen::Finished) {
         if self.streaming_chats.is_empty() {
             return;
         }
@@ -621,7 +621,6 @@ impl App {
         if targets.is_empty() {
             return;
         }
-        let Some(f) = self.panes.get(&pane).and_then(|p| p.own().finished_command(mark)) else { return };
         let command = TerminalCommand {
             username: f.user,
             hostname: f.host,

@@ -81,6 +81,18 @@ pub fn find(list: &[Captured], key: (i64, usize)) -> Option<usize> {
     list.iter().enumerate().filter(|(_, e)| e.abs_line == key.0).nth(key.1).map(|(i, _)| i)
 }
 
+/// The most captures a session saves for window restoration (the newest marks first).
+pub const MAX_SAVED: usize = 500;
+
+/// One command's captures as saved with its window: how many rows above the cursor its mark sat,
+/// and its entries, each `abs_line` held as the rows above the cursor too (absolute lines mean
+/// nothing to a new buffer). The checkmarks go with them (`CapturedOutput.state`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Saved {
+    pub above: i64,
+    pub entries: Vec<Captured>,
+}
+
 /// The Capture Output trigger's warnings (`PS:25167-25233`).
 pub const NOT_VISIBLE: &str = "A Capture Output trigger fired, but the Captured Output tool is not visible.";
 pub const NO_SHELL_INTEGRATION: &str = "A Capture Output trigger fired, but Shell Integration is not installed.";
@@ -138,6 +150,48 @@ mod tests {
 
         // A clear_count above the caller's own shows nothing.
         assert!(visible(&list, 1, 0, &cleared).is_empty(), "a clear_count above the view's shows nothing");
+    }
+
+    #[test]
+    fn checkmarks_survive_a_restoration() {
+        use crate::screen::Screen;
+        let mut s = Screen::new(30, 8);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07");
+        let id = s.marks.last_command.unwrap();
+        let abs = s.abs_cursor_line();
+        let list = &mut s.marks.records.get_mut(&id).unwrap().captured;
+        add(list, Captured { line: "error: a".into(), values: vec!["a".into()], command: Some("open a".into()), state: true, abs_line: abs, mark: id });
+        add(list, Captured { line: "error: b".into(), values: vec![], command: None, state: false, abs_line: abs, mark: id });
+        s.feed(b"error: a\r\nerror: b\r\n");
+        let saved = s.captured_state();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].entries.iter().map(|e| e.state).collect::<Vec<_>>(), vec![true, false]);
+        // The same screen's text comes back into a new one, then the saved captures.
+        let text = s.restorable_text();
+        let mut t = Screen::new(30, 8);
+        t.stage_captured(saved);
+        t.feed_restored(&text, None, None);
+        let marks = t.marks_in_order();
+        let (_, mark) = marks.iter().find(|(_, m)| !m.captured.is_empty()).expect("the command's mark is back");
+        assert_eq!(mark.captured.iter().map(|e| (e.line.as_str(), e.state, e.command.as_deref())).collect::<Vec<_>>(), vec![("error: a", true, Some("open a")), ("error: b", false, None)]);
+        assert!(mark.captured.iter().all(|e| e.mark == mark.id));
+    }
+
+    #[test]
+    fn double_clicking_runs_a_command_with_session_variables() {
+        use crate::screen::Screen;
+        use crate::trigger_eval::TriggerPrefs;
+        // The stored command already holds the variable's value, so the double-click has a command.
+        let mut s = Screen::new(40, 8);
+        s.shell.cwd = Some("/srv/app".into());
+        let trigger = crate::triggers::Trigger { regex: "error: (.+)".into(), action: "CaptureTrigger".into(), parameter: "grep \\(matches[1]) \\(session.path)".into(), instant: false, enabled: true, name: String::new(), job: String::new(), match_type: 0, extra: toml::Table::new() };
+        s.set_triggers(vec![trigger], TriggerPrefs { interpolated: true, ..TriggerPrefs::default() });
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07error: boom\r\n");
+        let id = s.marks.last_command.unwrap();
+        let entry = &s.marks.records[&id].captured[0];
+        // Quoted for the shell that will run it; both values are in, and no variable is left.
+        let command = entry.command.as_deref().unwrap();
+        assert!(command.contains("boom") && command.contains("/srv/app") && !command.contains("\\("), "{command}");
     }
 
     #[test]

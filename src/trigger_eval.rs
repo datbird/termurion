@@ -612,6 +612,7 @@ impl Screen {
             bytes += &format!("\x1b[{};{}H", row + 1, col + 1);
         }
         self.feed_quiet(bytes.as_bytes());
+        self.restore_captured();
         if let Some((line, (bg, fg))) = banner {
             let mut b = String::new();
             if self.term.grid().cursor.point.column.0 != 0 {

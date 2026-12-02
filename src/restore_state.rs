@@ -285,6 +285,71 @@ pub fn load_tab_status(session: &Value) -> Option<crate::tabstatus::Status> {
     st.is_active().then_some(st)
 }
 
+/// Saved Captured Output entries, with their checkmarks (`kCapturedOutputStateKey`).
+pub const CAPTURED_KEY: &str = "Captured Output";
+
+/// Saves the session's Capture Output hits; removes the key when there are none.
+pub fn save_captured(session: &mut toml::Table, saved: &[crate::captured::Saved]) {
+    if saved.is_empty() {
+        session.remove(CAPTURED_KEY);
+        return;
+    }
+    let groups = saved
+        .iter()
+        .map(|g| {
+            let entries = g
+                .entries
+                .iter()
+                .map(|c| {
+                    let mut t = toml::Table::new();
+                    t.insert("Line".into(), Value::String(c.line.clone()));
+                    t.insert("Values".into(), Value::Array(c.values.iter().cloned().map(Value::String).collect()));
+                    if let Some(cmd) = &c.command {
+                        t.insert("Command".into(), Value::String(cmd.clone()));
+                    }
+                    t.insert("State".into(), Value::Boolean(c.state));
+                    t.insert("Rows Above".into(), Value::Integer(c.abs_line));
+                    Value::Table(t)
+                })
+                .collect();
+            let mut t = toml::Table::new();
+            t.insert("Rows Above".into(), Value::Integer(g.above));
+            t.insert("Entries".into(), Value::Array(entries));
+            Value::Table(t)
+        })
+        .collect();
+    session.insert(CAPTURED_KEY.into(), Value::Array(groups));
+}
+
+/// Loads them; older states have none, and a malformed entry is skipped.
+pub fn load_captured(session: &Value) -> Vec<crate::captured::Saved> {
+    let Some(groups) = session.get(CAPTURED_KEY).and_then(Value::as_array) else { return Vec::new() };
+    let mut left = crate::captured::MAX_SAVED;
+    let mut out = Vec::new();
+    for g in groups {
+        let (Some(above), Some(entries)) = (g.get("Rows Above").and_then(Value::as_integer), g.get("Entries").and_then(Value::as_array)) else { continue };
+        let entries: Vec<_> = entries
+            .iter()
+            .take(left)
+            .filter_map(|e| {
+                Some(crate::captured::Captured {
+                    line: e.get("Line")?.as_str()?.to_string(),
+                    values: e.get("Values").and_then(Value::as_array).map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default(),
+                    command: e.get("Command").and_then(Value::as_str).map(str::to_string),
+                    state: e.get("State").and_then(Value::as_bool).unwrap_or(false),
+                    abs_line: e.get("Rows Above")?.as_integer()?,
+                    mark: 0,
+                })
+            })
+            .collect();
+        left -= entries.len();
+        if !entries.is_empty() {
+            out.push(crate::captured::Saved { above, entries });
+        }
+    }
+    out
+}
+
 /// The banner's (background, text) grays from the profile's background: iTerm2's system
 /// message colors, lighter on a dark background and darker on a light one.
 pub fn banner_grays(bg: Rgb) -> (u8, u8) {
@@ -329,6 +394,26 @@ mod tests {
 
     /// The loop ending on its own (the macOS stock Quit, a window manager closing everything) saves
     /// the windows once: never after App::quit (quitting), a last-window close or a second copy (frozen).
+    #[test]
+    fn captured_output_checkmarks_are_saved_with_the_window() {
+        let entry = |line: &str, state: bool, rows: i64| crate::captured::Captured { line: line.into(), values: vec!["v".into()], command: state.then(|| "open v".to_string()), state, abs_line: rows, mark: 9 };
+        let saved = vec![crate::captured::Saved { above: 4, entries: vec![entry("a", true, 3), entry("b", false, 2)] }];
+        let mut t = toml::Table::new();
+        save_captured(&mut t, &saved);
+        // Through the state file itself.
+        let state = State { host: None, windows: vec![Value::Table([("Session".to_string(), Value::Table(t.clone()))].into_iter().collect())] };
+        let back = decode(&encode(&state).unwrap()).unwrap();
+        let loaded = load_captured(&back.windows[0]["Session"]);
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].above, 4);
+        // The checkmark, the line and the command come back; the mark is made anew.
+        assert_eq!(loaded[0].entries.iter().map(|e| (e.line.as_str(), e.state, e.command.as_deref(), e.abs_line, e.mark)).collect::<Vec<_>>(), vec![("a", true, Some("open v"), 3, 0), ("b", false, None, 2, 0)]);
+        // An older state has none; none saved removes the key.
+        assert!(load_captured(&Value::Table(toml::Table::new())).is_empty());
+        save_captured(&mut t, &[]);
+        assert!(t.get(CAPTURED_KEY).is_none());
+    }
+
     #[test]
     fn the_exit_saves_once() {
         assert!(super::exit_saves(false, false), "the loop ends on its own: save");

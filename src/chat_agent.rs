@@ -102,6 +102,9 @@ pub fn provider_lock_text(bound: &str, turn: &str) -> String {
     format!("This chat uses \u{201c}{bound}\u{201d}, and \u{201c}{turn}\u{201d} belongs to a different AI provider. A chat cannot change providers once the conversation has started; start a new chat to use \u{201c}{turn}\u{201d}.")
 }
 
+/// What the model is told of a command that never exited (iTerm2 `ccf07f53a`).
+pub const ABORTED: &str = "The command was aborted before it exited (for example, interrupted at the prompt or rejected by the shell), so it has no exit status.";
+
 /// `MPS:67-87`, with iTerm2 named Termurion.
 pub fn terminal_command_prompt(t: &TerminalCommand) -> String {
     let mut lines = vec![
@@ -119,7 +122,10 @@ pub fn terminal_command_prompt(t: &TerminalCommand) -> String {
             None => format!("The current hostname is {h}"),
         });
     }
-    lines.push(format!("The exit status of the command was {}", t.exit_code));
+    lines.push(match t.exit_code {
+        Some(code) => format!("The exit status of the command was {code}"),
+        None => ABORTED.to_string(),
+    });
     lines.push("It produced this output:".to_string());
     lines.push(t.output.clone());
     lines.join("\n")
@@ -673,13 +679,16 @@ mod tests {
         for c in [Content::ClientLocal(ClientLocal::Notice("n".into())), Content::SetPermissions(vec![]), Content::UserCommand(crate::chat_message::UserCommand::Stop), Content::RenameChat("r".into())] {
             assert_eq!(user_text(&c, &mut PromptMode::default()), None, "{c:?}");
         }
-        let mut t = TerminalCommand { username: Some("u".into()), hostname: Some("h".into()), directory: Some("d".into()), command: "c".into(), output: "o".into(), exit_code: 1, url: String::new() };
+        let mut t = TerminalCommand { username: Some("u".into()), hostname: Some("h".into()), directory: Some("d".into()), command: "c".into(), output: "o".into(), exit_code: Some(1), url: String::new() };
         assert_eq!(
             terminal_command_prompt(&t),
             "Termurion is sending you this message automatically because the user enabled sending terminal commands to AI for assistance. If you can provide useful non-obvious insights, respond with those. Do not restate information that is obvious from the output. If there is nothing important to say, just respond with \"Got it.\"\nI executed the following command line:\nc\nMy current directory was:\nd\nI am logged in as u@h\nThe exit status of the command was 1\nIt produced this output:\no"
         );
         t.username = None;
         assert!(terminal_command_prompt(&t).contains("\nThe current hostname is h\n"));
+        t.exit_code = None;
+        assert!(terminal_command_prompt(&t).contains(&format!("\n{ABORTED}\nIt produced this output:")) && !terminal_command_prompt(&t).contains("exit status of"));
+        t.exit_code = Some(1);
         t.hostname = None;
         let p = terminal_command_prompt(&t);
         assert!(!p.contains("hostname") && !p.contains("logged in"));

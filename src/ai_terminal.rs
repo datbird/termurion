@@ -7,6 +7,16 @@ use crate::ai_tools::Call;
 
 /// `getCommandOutputRemoteCommand`'s `cappedAtSize` (`PS:717`): the output's last characters.
 pub const OUTPUT_CAP: usize = 16384;
+/// The most lines of a finished command's output a chat or Codecierge keeps: the last ones
+/// (`iTermCommandOutput.maxLines`).
+pub const MAX_CAPTURED_LINES: usize = 2000;
+
+/// The line that heads a command's output when only its last lines were kept
+/// (`CommandExit.OmittedLinesNote`).
+pub fn omitted_lines_note(count: usize) -> String {
+    if count == 1 { "[1 earlier line of output omitted.]".to_string() } else { format!("[{count} earlier lines of output omitted.]") }
+}
+
 /// `get_screen_contents`' lines when the model asks for none (`WI:329`).
 pub const DEFAULT_SCREEN_LINES: i64 = 100;
 /// The most lines `get_screen_contents` returns (`trailingTranscript`, `WI:648-652`).

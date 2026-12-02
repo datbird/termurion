@@ -294,7 +294,7 @@ mod tests {
 
         assert_eq!(indexable(&plain("x")).as_deref(), Some("x"));
         assert_eq!(indexable(&Content::Markdown("**b**".into())).as_deref(), Some("b"));
-        let terminal = TerminalCommand { username: None, hostname: None, directory: None, command: "ls -l".into(), output: "out".into(), exit_code: 0, url: String::new() };
+        let terminal = TerminalCommand { username: None, hostname: None, directory: None, command: "ls -l".into(), output: "out".into(), exit_code: Some(0), url: String::new() };
         assert_eq!(indexable(&Content::TerminalCommand(terminal)).as_deref(), Some("ls -l"));
         assert_eq!(indexable(&Content::WatcherEvent(json!({"_0":{"reason":"stateReached","detail":"went idle"}}))).as_deref(), Some("went idle"));
         assert_eq!(indexable(&Content::ExplanationRequest(json!({"subjectMatter":"s","question":"q"}))), None, "an unreadable payload indexes nothing");

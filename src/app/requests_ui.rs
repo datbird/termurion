@@ -112,8 +112,17 @@ impl App {
                 if let Some(p) = self.panes.get_mut(&pane) {
                     p.fx_signal.command_ended(Instant::now());
                 }
-                self.stream_command(pane, code, mark);
-                self.codecierge_command_exited(pane, mark, code);
+                // Read the output only for a consumer that will use it (2,000 rows at most).
+                if self.streaming_chats.is_empty() && !self.codecierge_reads(pane) {
+                    return;
+                }
+                let Some(f) = self.panes.get(&pane).and_then(|p| p.own().finished_command(mark)) else { return };
+                self.stream_command(pane, code, f.clone());
+                self.codecierge_command_exited(pane, f, code);
+            }
+            Request::CommandAborted(f) => {
+                self.stream_command(pane, None, (*f).clone());
+                self.codecierge_command_exited(pane, *f, None);
             }
             Request::CursorGuide(on) => {
                 self.show_guide.insert(pane, on);

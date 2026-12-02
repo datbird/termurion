@@ -223,12 +223,13 @@ fn horizontal_space(c: char) -> bool {
     c == '\t' || (c.is_whitespace() && !matches!(c, '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{85}' | '\u{2028}' | '\u{2029}'))
 }
 
-/// The prompt's range from its start to the command start, cut as iTerm2 cuts it
-/// (`MS:4756-4760`): a prompt over `MAX_PROMPT_LINES` lines gets both lines set to absolute
-/// line 4, not its last four lines (kept).
+/// The prompt's range from its start to the command start. A prompt over `MAX_PROMPT_LINES`
+/// lines keeps its last four lines, from column 0 (iTerm2 `f53ab9c4f`; it used to set both lines
+/// to absolute line 4).
 pub fn prompt_range(start: (i64, usize), end: (i64, usize)) -> ((i64, usize), (i64, usize)) {
-    if end.0 - start.0 > MAX_PROMPT_LINES {
-        return ((MAX_PROMPT_LINES, start.1), (MAX_PROMPT_LINES, end.1));
+    // The end line is part of the range, so four lines span a difference of three.
+    if end.0 - start.0 + 1 > MAX_PROMPT_LINES {
+        return ((end.0 - MAX_PROMPT_LINES + 1, 0), end);
     }
     (start, end)
 }
@@ -505,9 +506,10 @@ mod tests {
         q.state = State::Ground;
         assert_eq!(q.again(), vec![Event::Dismiss]);
 
-        // The four-line cap sets both lines to absolute line 4 (kept).
-        assert_eq!(prompt_range((10, 0), (16, 3)), ((4, 0), (4, 3)));
-        assert_eq!(prompt_range((10, 0), (14, 3)), ((10, 0), (14, 3)));
+        // A prompt taller than four lines keeps its last four, from column 0.
+        assert_eq!(prompt_range((10, 2), (16, 3)), ((13, 0), (16, 3)));
+        assert_eq!(prompt_range((10, 2), (14, 3)), ((11, 0), (14, 3)));
+        assert_eq!(prompt_range((10, 0), (13, 3)), ((10, 0), (13, 3)));
         assert_eq!(prompt_range((10, 2), (10, 5)), ((10, 2), (10, 5)));
     }
 

@@ -316,15 +316,20 @@ impl App {
         }
     }
 
+    /// Whether a running Codecierge in `pane`'s window reads its commands.
+    pub(super) fn codecierge_reads(&self, pane: PaneId) -> bool {
+        let Some(guid) = self.panes.get(&pane).map(|p| &p.session_guid) else { return false };
+        self.codecierge.get(guid).is_some_and(|s| s.stage == Stage::Running) && self.codecierge_shown()
+    }
+
     /// A command finished in `pane` (`CG:183-266`), only while the tool is shown in the pane's
     /// window. A pending call is answered with the feed, else the feed is queued; each command
     /// counts toward the usage warning while the session runs.
-    pub(super) fn codecierge_command_exited(&mut self, pane: PaneId, mark: Option<u32>, code: i32) {
+    pub(super) fn codecierge_command_exited(&mut self, pane: PaneId, f: crate::ai_screen::Finished, code: Option<i32>) {
         let Some(guid) = self.panes.get(&pane).map(|p| p.session_guid.clone()) else { return };
-        if !self.codecierge.get(&guid).is_some_and(|s| s.stage == Stage::Running) || !self.codecierge_shown() {
+        if !self.codecierge_reads(pane) {
             return;
         }
-        let Some(f) = self.panes.get(&pane).and_then(|p| p.own().finished_command(mark)) else { return };
         let fed = Fed { user: f.user, host: f.host, directory: f.directory, command: f.command, output: f.output.unwrap_or_default().trim_end().to_string(), code };
         let limit = self.globals.int(cc::WARNING_COUNT_KEY);
         let Some(s) = self.codecierge.get_mut(&guid) else { return };
