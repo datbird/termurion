@@ -4585,7 +4585,7 @@ pub fn pane_title_bar(frame: &mut Frame, bar: &TitleBar, cell: (f32, f32)) {
             let runs = crate::pane_title::html_label(bar.text, cells);
             let mut spans = Vec::new();
             let mut x = g.label.x;
-            for r in &runs {
+            for r in runs.iter() {
                 let w = unicode_width::UnicodeWidthStr::width(r.text.as_str()) as f32 * cell.0;
                 let color = r.color.map_or(text, |[r, g, b]| rgb(r, g, b));
                 if r.underline {
@@ -10656,6 +10656,10 @@ mod title_bar_tests {
         assert_eq!(label(&f).unwrap()[0].0, "abc");
         // Nothing to show once the room is gone.
         assert!(pane_title::html_label("<b>x</b>", 0).is_empty());
+        // A title that fits and holds nothing hidden is the cached runs, not a copy of them.
+        let a = pane_title::html_label("<b>fits</b>", 20);
+        let b = pane_title::html_label("<b>fits</b>", 20);
+        assert!(std::rc::Rc::ptr_eq(&a, &b));
     }
 
     #[test]

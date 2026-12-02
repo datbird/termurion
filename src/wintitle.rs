@@ -232,6 +232,12 @@ mod tests {
         // Untitled and plain titles are unchanged.
         assert_eq!(caption_title(None, true, true, None, None, true), "Untitled");
         assert_eq!(caption_title(None, true, true, Some("a < b"), None, true), "a < b");
+        // 5000 frames with the same title parse it once: the caption reads the cache.
+        let parsed = crate::tab_layout::runs_parsed();
+        for _ in 0..5000 {
+            assert_eq!(caption_title(None, true, true, Some("<b>cached caption</b>"), None, true), "cached caption");
+        }
+        assert_eq!(crate::tab_layout::runs_parsed() - parsed, 1);
         // The caption path reads this function, not the bare rule.
         let ui = include_str!("app/windows_ui.rs");
         let base = &ui[ui.find("fn caption_base(").unwrap()..];

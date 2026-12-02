@@ -114,17 +114,36 @@ pub fn fit_label(text: &str, cells: usize) -> String {
 /// The label's styled runs when `HTMLTabTitles` is on (`SessionTitleView updateTitle`): the
 /// title parsed like a tab's (once per title, `html_runs_cached`), program text made inert as
 /// `fit_label` does, then cut to `cells` cells with an ellipsis, each kept character keeping
-/// its style.
-pub fn html_label(text: &str, cells: usize) -> Vec<crate::tab_layout::Run> {
+/// its style. A title with nothing hidden that fits is the cached runs themselves, so a bar that
+/// draws again allocates nothing; only one that must be cleaned or cut builds new runs.
+pub fn html_label(text: &str, cells: usize) -> std::rc::Rc<[crate::tab_layout::Run]> {
     use crate::tab_layout::Run;
-    let clean: Vec<Run> = crate::tab_layout::html_runs_cached(text)
+    use unicode_width::UnicodeWidthChar;
+    let cached = crate::tab_layout::html_runs_cached(text);
+    let (mut width, mut clean) = (0usize, true);
+    'scan: for r in cached.iter() {
+        for c in r.text.chars() {
+            if crate::inert_files::is_hidden(c) {
+                clean = false;
+                break 'scan;
+            }
+            width += c.width().unwrap_or(0);
+            if width > cells {
+                break 'scan;
+            }
+        }
+    }
+    if clean && width <= cells {
+        return cached;
+    }
+    let clean: Vec<Run> = cached
         .iter()
         .map(|r| Run { text: r.text.chars().filter(|&c| !crate::inert_files::is_hidden(c)).collect(), ..r.clone() })
         .filter(|r| !r.text.is_empty())
         .collect();
     let plain: String = clean.iter().map(|r| r.text.as_str()).collect();
     let fitted = fit_label(&plain, cells);
-    crate::tab_layout::cut_runs(&clean, &fitted, crate::tab_layout::Truncation::Tail)
+    crate::tab_layout::cut_runs(&clean, &fitted, crate::tab_layout::Truncation::Tail).into()
 }
 
 /// The lock mark's tooltip (`SessionTitleView.m:99`) and its accessibility description (`:88`;

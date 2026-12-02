@@ -61,20 +61,27 @@ pub fn lock_distance(vertical: bool, can_lock: bool) -> f32 {
     if vertical || can_lock { 40.0 } else { 20.0 }
 }
 
-/// Whether a tab drag is still locked to its own bar (`dragIsLockedToSourceTabBar`): while it is,
-/// the drag can only reorder. `can_lock` is a bar with more than one tab (a lone tab has nothing
-/// to reorder with); a pinned tab never unlocks (it never tears off); otherwise the pointer must
-/// stray `lock_distance` points across the bar from where the press began. Positions are in
-/// pixels, `scale` pixels a point.
-pub fn locked_to_bar(can_lock: bool, pinned: bool, start: (f32, f32), now: (f32, f32), scale: f32, vertical: bool) -> bool {
-    if !can_lock {
-        return false;
-    }
-    if pinned {
+/// Whether a drag has strayed far enough across its bar to leave it, once and for all
+/// (`updateDragThresholdForMouseLocation`: `_dragThresholdExceeded` stays set, so coming back
+/// does not lock it again). `was` is the drag's flag so far. A bar with one tab has nothing to
+/// reorder with and a pinned tab never leaves, so neither exceeds. Positions are in pixels,
+/// `scale` pixels a point.
+pub fn exceeded(was: bool, can_lock: bool, pinned: bool, start: (f32, f32), now: (f32, f32), scale: f32, vertical: bool) -> bool {
+    if was {
         return true;
     }
+    if !can_lock || pinned {
+        return false;
+    }
     let across = if vertical { now.0 - start.0 } else { now.1 - start.1 };
-    across.abs() / scale.max(f32::EPSILON) <= lock_distance(vertical, can_lock)
+    across.abs() / scale.max(f32::EPSILON) > lock_distance(vertical, can_lock)
+}
+
+/// Whether a tab drag is locked to its own bar (`dragIsLockedToSourceTabBar`): while it is, the
+/// drag can only reorder. `can_lock` is a bar with more than one tab; `exceeded` is the drag's
+/// sticky flag from `exceeded`; a pinned tab never unlocks.
+pub fn locked_to_bar(can_lock: bool, pinned: bool, exceeded: bool) -> bool {
+    can_lock && (pinned || !exceeded)
 }
 
 /// Where a locked drag drops while the pointer is off its bar: the pointer's place along the bar,
@@ -388,21 +395,30 @@ mod tests {
         let bar = r(0.0, 0.0, 400.0, 26.0);
         let start = (150.0, 13.0);
         // Horizontal bar, one pixel a point: sloppy up to 40 points above or below the press.
-        assert!(locked_to_bar(true, false, start, (150.0, 13.0), 1.0, false));
-        assert!(locked_to_bar(true, false, start, (390.0, 53.0), 1.0, false), "40 points below, any distance along");
-        assert!(!locked_to_bar(true, false, start, (150.0, 53.5), 1.0, false));
-        assert!(!locked_to_bar(true, false, start, (150.0, -28.0), 1.0, false), "above");
+        let ex = |was, can, pinned, now, scale, vertical| exceeded(was, can, pinned, start, now, scale, vertical);
+        assert!(!ex(false, true, false, (150.0, 13.0), 1.0, false));
+        assert!(!ex(false, true, false, (390.0, 53.0), 1.0, false), "40 points below, any distance along");
+        assert!(ex(false, true, false, (150.0, 53.5), 1.0, false));
+        assert!(ex(false, true, false, (150.0, -28.0), 1.0, false), "above");
         // A scale of 2: 40 points is 80 pixels.
-        assert!(locked_to_bar(true, false, start, (150.0, 93.0), 2.0, false));
-        assert!(!locked_to_bar(true, false, start, (150.0, 94.0), 2.0, false));
+        assert!(!ex(false, true, false, (150.0, 93.0), 2.0, false));
+        assert!(ex(false, true, false, (150.0, 94.0), 2.0, false));
         // A side bar measures sideways, 40 points too.
-        assert!(locked_to_bar(true, false, (10.0, 100.0), (50.0, 400.0), 1.0, true));
-        assert!(!locked_to_bar(true, false, (10.0, 100.0), (51.0, 100.0), 1.0, true));
+        assert!(!exceeded(false, true, false, (10.0, 100.0), (50.0, 400.0), 1.0, true));
+        assert!(exceeded(false, true, false, (10.0, 100.0), (51.0, 100.0), 1.0, true));
+        // Once exceeded it stays: coming back to the bar does not lock the drag again.
+        let far = ex(false, true, false, (150.0, 80.0), 1.0, false);
+        assert!(far && !locked_to_bar(true, false, far));
+        let back = ex(far, true, false, (150.0, 13.0), 1.0, false);
+        assert!(back && !locked_to_bar(true, false, back), "back on the bar, still exceeded");
+        assert!(locked_to_bar(true, false, false));
         // Nothing to reorder with: never held; the distance for a lone tab's bar is 20.
-        assert!(!locked_to_bar(false, false, start, (150.0, 13.0), 1.0, false));
+        assert!(!locked_to_bar(false, false, false));
+        assert!(!ex(false, false, false, (150.0, 500.0), 1.0, false));
         assert_eq!((lock_distance(false, true), lock_distance(false, false), lock_distance(true, false)), (40.0, 20.0, 40.0));
         // A pinned tab never tears off or leaves: always held.
-        assert!(locked_to_bar(true, true, start, (150.0, 2000.0), 1.0, false));
+        assert!(!ex(false, true, true, (150.0, 2000.0), 1.0, false));
+        assert!(locked_to_bar(true, true, false));
         // Off the bar but held: the drop point is the pointer's place along the bar.
         assert_eq!(tracked_point(bar, 120.0, 40.0), (120.0, 25.0));
         assert_eq!(tracked_point(bar, 120.0, -30.0), (120.0, 0.0));

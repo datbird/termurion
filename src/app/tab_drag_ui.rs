@@ -30,7 +30,7 @@ impl App {
             (Arm::Tab, tab_layout::Hit::Tab(from)) => {
                 // Called before the press selects the tab: this is the selection before it.
                 let before = self.tabs.get(self.active).map(|t| t.id);
-                self.drag = Drag::Tab { from, start, began: false, before };
+                self.drag = Drag::Tab { from, start, began: false, before, exceeded: false };
             }
             (Arm::Chip, _) => {
                 if let Some(group) = self.bar_chip_at(start.0, start.1) {
@@ -135,13 +135,20 @@ impl App {
             }
             self.hide_tab_tip();
         }
+        // Leaving the bar by far enough stays left for the rest of the drag.
+        if let Drag::Tab { from, start, exceeded, .. } = self.drag {
+            let now = self.drag_exceeded(from, start, exceeded, (x, y));
+            if let Drag::Tab { exceeded, .. } = &mut self.drag {
+                *exceeded = now;
+            }
+        }
         let join = match &self.drag {
             Drag::Chip { group, .. } => {
                 let group = group.clone();
                 self.tab_drop_marker = self.own_bar_group_slot(&group, x, y);
                 None
             }
-            Drag::Tab { from, start, .. } => match self.own_bar_drop(x, y, *from, *start) {
+            Drag::Tab { from, exceeded, .. } => match self.own_bar_drop(x, y, *from, *exceeded) {
                 Some(Drop::Slot(slot)) => {
                     self.tab_drop_marker = Some(slot);
                     None
@@ -171,7 +178,7 @@ impl App {
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         self.end_tab_drag();
         match drag {
-            Drag::Tab { from, start, began: true, before } => self.drop_tab(from, start, before, event_loop),
+            Drag::Tab { from, start, began: true, before, exceeded } => self.drop_tab(from, start, exceeded, before, event_loop),
             Drag::Chip { group, began: true, .. } => self.drop_group(&group, event_loop),
             _ => {}
         }
@@ -182,12 +189,13 @@ impl App {
     /// chip is under it; in another window's bar it moves there (joining a collapsed group
     /// there the same way); outside every bar it tears off, unless it is pinned. `before` is
     /// this window's selected tab before the press.
-    fn drop_tab(&mut self, from: usize, start: (f32, f32), before: Option<u64>, event_loop: &ActiveEventLoop) {
+    fn drop_tab(&mut self, from: usize, start: (f32, f32), exceeded: bool, before: Option<u64>, event_loop: &ActiveEventLoop) {
         if from >= self.tabs.len() {
             return;
         }
         let (x, y) = self.cursor;
-        let own = self.own_bar_drop(x, y, from, start);
+        let exceeded = self.drag_exceeded(from, start, exceeded, (x, y));
+        let own = self.own_bar_drop(x, y, from, exceeded);
         let screen = cursor_screen();
         let other = if own.is_none() { screen.and_then(|p| self.window_bar_drop(p)) } else { None };
         // A join has no slot of its own; the target rules only need where the pointer is.
@@ -305,17 +313,24 @@ impl App {
     /// bar until the pointer is well away from it (`tab_drag::locked_to_bar`): off the bar but
     /// held, the pointer's place along the bar still gives the slot, so a crooked reorder neither
     /// tears the tab off nor drops it in another window's bar.
-    fn own_bar_drop(&self, x: f32, y: f32, from: usize, start: (f32, f32)) -> Option<Drop> {
+    fn own_bar_drop(&self, x: f32, y: f32, from: usize, exceeded: bool) -> Option<Drop> {
         let bar = self.tab_bar_rect()?;
         let vertical = tab_position::vertical(self.tab_position());
         let (x, y) = if bar.contains(x, y) {
             (x, y)
-        } else if self.tabs.get(from).is_some_and(|t| tab_drag::locked_to_bar(self.tabs.len() > 1, t.pinned, start, (x, y), self.scale(), vertical)) {
+        } else if self.tabs.get(from).is_some_and(|t| tab_drag::locked_to_bar(self.tabs.len() > 1, t.pinned, exceeded)) {
             tab_drag::tracked_point(bar, x, y)
         } else {
             return None;
         };
         Some(tab_drag::tab_drop(&self.bar_tab_rects(), &self.bar_pills(Some(from)), x, y, vertical))
+    }
+
+    /// The drag's sticky "strayed far enough" flag after the pointer moved to `now`
+    /// (`tab_drag::exceeded`).
+    fn drag_exceeded(&self, from: usize, start: (f32, f32), was: bool, now: (f32, f32)) -> bool {
+        let vertical = tab_position::vertical(self.tab_position());
+        self.tabs.get(from).is_some_and(|t| tab_drag::exceeded(was, self.tabs.len() > 1, t.pinned, start, now, self.scale(), vertical))
     }
 
     /// The slot the group `group` dragged by its chip drops at under the window point

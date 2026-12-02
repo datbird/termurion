@@ -709,9 +709,31 @@ thread_local! {
 /// The most titles whose runs are kept.
 const RUNS_KEPT: usize = 256;
 
+/// The most bytes of a title that are parsed and kept: a program can set a title of any size, and
+/// a bar or caption that draws again must not scan it again.
+const RUNS_TITLE_BYTES: usize = 4096;
+
+#[cfg(test)]
+thread_local! {
+    /// How many titles `html_runs_cached` has parsed (a hit parses nothing).
+    static RUNS_PARSED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many titles the cache has parsed on this thread (tests count hits by what does not grow).
+#[cfg(test)]
+pub fn runs_parsed() -> usize {
+    RUNS_PARSED.with(std::cell::Cell::get)
+}
+
 /// `html_runs` once per distinct title: a bar that draws again with the same title reuses the
-/// runs. The keep is bounded, so a program cycling titles cannot grow it.
+/// runs. The keep is bounded in count and in the size of each title, so a program cycling or
+/// inflating titles cannot grow it or make a frame scan a huge one.
 pub fn html_runs_cached(title: &str) -> std::rc::Rc<[Run]> {
+    let mut end = title.len().min(RUNS_TITLE_BYTES);
+    while !title.is_char_boundary(end) {
+        end -= 1;
+    }
+    let title = &title[..end];
     RUNS_SEEN.with(|seen| {
         let mut seen = seen.borrow_mut();
         if let Some(r) = seen.get(title) {
@@ -720,16 +742,20 @@ pub fn html_runs_cached(title: &str) -> std::rc::Rc<[Run]> {
         if seen.len() >= RUNS_KEPT {
             seen.clear();
         }
+        #[cfg(test)]
+        RUNS_PARSED.with(|n| n.set(n.get() + 1));
         let runs: std::rc::Rc<[Run]> = html_runs(title).into();
         seen.insert(title.to_string(), runs.clone());
         runs
     })
 }
 
+
 /// The title's text without its HTML when HTML titles are on (`removingHTMLFromTabTitleIfNeeded`).
 pub fn plain_title(title: &str, html: bool) -> String {
     if html {
-        html_runs(title).into_iter().map(|r| r.text).collect()
+        // From the cache: the window caption asks each time it is built.
+        html_runs_cached(title).iter().map(|r| r.text.as_str()).collect()
     } else {
         title.to_string()
     }
@@ -1047,7 +1073,7 @@ pub(crate) fn cut_runs(runs: &[Run], truncated: &str, how: Truncation) -> Vec<Ru
 /// tab keeps only its first character, `YS:1016-1027`), their plain text and width, its number
 /// and the bar-wide truncation.
 struct Texts {
-    runs: Vec<Vec<Run>>,
+    runs: Vec<std::rc::Rc<[Run]>>,
     plains: Vec<String>,
     widths: Vec<f32>,
     counters: Vec<Option<(String, f32)>>,
@@ -1056,16 +1082,16 @@ struct Texts {
 
 fn texts(tabs: &[TabInput], s: &Settings, measure: &dyn Fn(&str, f32, bool) -> f32, first_char_pins: bool) -> Texts {
     let n = tabs.len();
-    let runs: Vec<Vec<Run>> = tabs
+    let runs: Vec<std::rc::Rc<[Run]>> = tabs
         .iter()
         .map(|t| {
             let title = limit_title(&t.title);
             if s.html {
-                html_runs_cached(&title).to_vec()
+                html_runs_cached(&title)
             } else if title.is_empty() {
-                Vec::new()
+                std::rc::Rc::from(Vec::new())
             } else {
-                vec![Run::plain(title)]
+                std::rc::Rc::from(vec![Run::plain(title)])
             }
         })
         .collect();
@@ -1073,7 +1099,7 @@ fn texts(tabs: &[TabInput], s: &Settings, measure: &dyn Fn(&str, f32, bool) -> f
     // The bar-wide rule reads every tab's whole title.
     let whole: Vec<String> = runs.iter().map(|r| plain_of(r)).collect();
     let how = truncation(&whole.iter().map(String::as_str).collect::<Vec<_>>(), s.smart);
-    let runs: Vec<Vec<Run>> = runs
+    let runs: Vec<std::rc::Rc<[Run]>> = runs
         .into_iter()
         .zip(tabs)
         .map(|(r, t)| {
@@ -1982,6 +2008,9 @@ mod tests {
         assert_eq!(plain_title("x &lt; y", false), "x &lt; y");
         // The cached parse is the same runs, and the cache stays bounded.
         assert_eq!(html_runs_cached("<b>x</b>").to_vec(), html_runs("<b>x</b>"));
+        // A huge title is cut before it is parsed or kept.
+        let huge = format!("<b>{}</b>", "x".repeat(1 << 20));
+        assert!(html_runs_cached(&huge).iter().map(|r| r.text.len()).sum::<usize>() <= RUNS_TITLE_BYTES);
         for n in 0..(RUNS_KEPT * 3) {
             html_runs_cached(&format!("<b>{n}</b>"));
         }

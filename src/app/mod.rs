@@ -402,7 +402,7 @@ enum Drag {
     /// whether the pointer has moved far enough to drag it, and the window's selected tab
     /// before the press selected this one (`preDragSelectedTabViewItem`, recorded in
     /// `PSMTabBarControl mouseDown:` before `tabClick:`, `PSMTabBarControl.m:3683-3703`).
-    Tab { from: usize, start: (f32, f32), began: bool, before: Option<u64> },
+    Tab { from: usize, start: (f32, f32), began: bool, before: Option<u64>, exceeded: bool },
     /// A left press on a group chip (`tab_drag_ui`): the group, where the press was (pixels),
     /// and whether the pointer has moved far enough to drag the whole group
     /// (`PSM:3763-3786`).
