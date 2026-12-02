@@ -419,6 +419,14 @@ pub fn is_tmux_pane_lookup(invocation: &str) -> bool {
     s == ")"
 }
 
+/// The cookie that owns a session: its own, or for a tmux pane (which runs no shell of its own, so has
+/// none) the cookie of its gateway, the session running `tmux -CC`. Nothing broader: another gateway's
+/// cookie, or another session's, does not own the pane. One map lookup, only when an invocation arrives.
+pub fn owning_cookie(panes: &std::collections::HashMap<crate::layout::PaneId, crate::pane::Pane>, id: crate::layout::PaneId) -> Option<&str> {
+    let pane = panes.get(&id)?;
+    pane.cookie.as_deref().or_else(|| pane.tmux_io().and_then(|t| panes.get(&t.gateway)).and_then(|g| g.cookie.as_deref()))
+}
+
 /// The API as the hook uses it.
 pub trait Api {
     fn invoke(&mut self, session: &str, invocation: &str) -> Result<Value, String>;
@@ -500,6 +508,30 @@ pub fn real_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Through the real ownership check: a gateway's cookie owns the tmux panes of that gateway only.
+    #[test]
+    fn a_gateway_cookie_owns_its_tmux_panes() {
+        use crate::pane::Pane;
+        let mut panes = std::collections::HashMap::new();
+        let mut gw1 = Pane::tmux(1, 0, 0, 10, 4);
+        gw1.cookie = Some("GW1".into());
+        let mut gw2 = Pane::tmux(2, 0, 0, 10, 4);
+        gw2.cookie = Some("GW2".into());
+        let mut shell = Pane::tmux(3, 0, 0, 10, 4);
+        shell.cookie = Some("SHELL".into());
+        panes.extend([(1, gw1), (2, gw2), (3, shell), (10, Pane::tmux(10, 1, 5, 10, 4)), (11, Pane::tmux(11, 2, 5, 10, 4)), (12, Pane::tmux(12, 99, 5, 10, 4))]);
+        let may = |pane, cookie: &str| may_report(owning_cookie(&panes, pane), Some(cookie));
+        assert!(may(10, "GW1"), "the gateway's cookie reaches its tmux pane");
+        assert!(!may(10, "GW2"), "another gateway's cookie does not");
+        assert!(!may(10, "SHELL"), "nor another session's");
+        assert!(!may(11, "GW1") && may(11, "GW2"));
+        assert!(!may(12, "GW1") && !may(12, ""), "a pane whose gateway is gone has no owner");
+        assert!(may(1, "GW1") && !may(1, "GW2"), "a session's own cookie, as before");
+        assert!(!may(404, "GW1"));
+        // The allowlist still leaves every other function in another session refused.
+        assert!(!hook_may_invoke(may(11, "GW1"), false, "iterm2.interpolate(string: \"x\")"));
+    }
 
     /// A cookie-bound connection may ask which session shows a tmux pane, and nothing else beyond its own
     /// session: not `interpolate` or any other function in the app's context, and not another session.

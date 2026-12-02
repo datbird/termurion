@@ -29,7 +29,7 @@ pub enum Command {
     List { json: bool, format: Option<String> },
 }
 
-const USAGE: &str = "Usage: it2 session list [--json] [--format STRING]\n         (--format reads other sessions only over an API key connection; a session cookie reaches its own session)\n       it2 session add-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] TYPE TITLE DETAIL\n       it2 session archive-clippings [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved]\n       it2 session delete-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] ID";
+const USAGE: &str = "Usage: it2 session list [--json] [--format STRING]\n         (--format fills in only the session that runs it2; other sessions show blank)\n       it2 session add-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] TYPE TITLE DETAIL\n       it2 session archive-clippings [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved]\n       it2 session delete-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] ID";
 
 /// `TmuxPaneOptions.malformedMessage`.
 const TMUX_MALFORMED: &str = "Could not parse the tmux pane address. --tmux should be the value of $TMUX (\u{201C}<socket path>,<server pid>,<session id>\u{201D}) and --tmux-pane the value of $TMUX_PANE (\u{201C}%0\u{201D}); both are required together.";
@@ -335,7 +335,7 @@ fn target(session: &Option<String>, tmux: &Tmux, term: Option<&str>, api: &mut d
                     Some(id) => return Ok(Some(id.to_string())),
                     None => "No session is showing that tmux pane.".to_string(),
                 },
-                Err(f) => f.reason().to_string(),
+                Err(f) => format!("Tmux pane lookup failed: {}", f.reason()),
             };
             if tmux.quiet { Ok(None) } else { Err(missing) }
         }
@@ -895,7 +895,7 @@ mod tests {
         // A failed lookup follows the same policy, with its reason.
         let mut broken = fake(|_, _| Err(Failure::Function("Undeclared identifier".into())));
         let (code, _, err) = go(&c, None, &mut broken);
-        assert_eq!((code, err.as_str()), (1, "it2: Undeclared identifier\n"));
+        assert_eq!((code, err.as_str()), (1, "it2: Tmux pane lookup failed: Undeclared identifier\n"));
         assert_eq!(go(&quiet, None, &mut broken).0, 0);
         // An explicit --session wins over the pane and sends no lookup.
         let both = cmd(&["session", "archive-clippings", "--session=4", "--tmux=/t/s,5,0", "--tmux-pane=%0"]);
@@ -912,7 +912,7 @@ mod tests {
         let (code, out, err) = go(&cmd(&["session", "list", "--format", "x"]), Some("w0t0p0:STALE"), &mut api);
         assert_eq!((code, out.as_str()), (1, ""));
         assert_eq!(err, "it2: Could not evaluate --format: The cookie does not belong to that session.\n");
-        assert!(USAGE.contains("--format reads other sessions only over an API key connection"));
+        assert!(USAGE.contains("--format fills in only the session that runs it2; other sessions show blank"));
     }
 
     #[test]
