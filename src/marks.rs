@@ -1532,6 +1532,8 @@ impl Screen {
             }
             self.print_capture = None;
         }
+        // Any report may write a session variable (directory, host, user, SetUserVar, a command).
+        self.note_own_vars();
         // Reports waiting are applied before another sequence acts, so each sees the order the
         // program wrote them in.
         if !matches!(osc, Osc::ProgramStatus(_)) {

@@ -190,8 +190,15 @@ impl App {
         for (scope, id, name, value) in sets {
             // `answer` passes only legal "user." names, which the store always takes.
             self.api_vars.set_user(scope, &id, &name, value).expect("answer passes only legal user. names");
-            if scope == Scope::Tab {
-                tabs.push(id);
+            match scope {
+                Scope::Tab => tabs.push(id),
+                // A session's own user variable: its tab's `tab.currentSession.user.*` when focused.
+                Scope::Session => {
+                    if let Ok(pane) = id.parse::<PaneId>() {
+                        super::tab::note_changed(pane);
+                    }
+                }
+                _ => {}
             }
         }
         // A tab variable was written: sessions watching `tab.user.x` compare and run.

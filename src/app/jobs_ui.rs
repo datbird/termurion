@@ -24,6 +24,8 @@ impl App {
             let mut s = p.own_mut();
             if now.root.is_some() && s.shell.job_root != now.root {
                 s.shell.job_root = now.root.clone();
+                // The shell the session reports follows its root.
+                super::tab::note_changed(id);
             }
             let (job, ancestors) = pane_job(now, remote);
             if s.job_differs(&job, &ancestors) {

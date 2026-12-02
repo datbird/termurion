@@ -317,6 +317,7 @@ impl Screen {
     /// `shell.job` sees a control or bidirectional character.
     pub fn set_job(&mut self, job: Option<crate::proctree::Job>, ancestors: Vec<String>) {
         let (job, ancestors) = cleaned_job(job, ancestors);
+        self.note_own_vars();
         let (started, ended) = job_events(&self.shell.job_ancestors, &ancestors);
         self.shell.job = job;
         self.shell.job_ancestors = ancestors;
@@ -349,6 +350,9 @@ impl Screen {
     /// A user variable set (SetUserVar, a trigger): Variable Changed when its value changed.
     pub(crate) fn set_user_var(&mut self, name: &str, value: String) {
         let changed = self.shell.vars.get(name) != Some(&value);
+        if changed {
+            self.note_own_vars();
+        }
         self.shell.vars.insert(name.to_string(), value.clone());
         if changed {
             let full = format!("user.{name}");

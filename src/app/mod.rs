@@ -6064,6 +6064,8 @@ impl App {
         }
         self.run_automatic_profile_switching();
         self.take_downloads();
+        // Before the requests: their flush checks what the focused sessions' reports changed.
+        self.own_vars_after_output(outputs);
         self.take_requests();
         self.sync_progress_timers(now);
         self.composer_output(outputs);

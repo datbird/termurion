@@ -423,6 +423,9 @@ pub struct Screen {
     /// changes across panes (Session Status' "older first", its snooze, and the tool's
     /// refresh). 0 until the first change.
     pub tab_status_gen: u64,
+    /// One of the session's own variables may have changed (a report, a user variable, the
+    /// job, the size): the app checks its tab once per output batch (`take_own_vars_moved`).
+    own_vars_moved: bool,
     /// The program's `Env=report=all` environment as `(name, value)` tuples in its order,
     /// kept for the SSH integration (iTerm2's `exfiltratedEnvironment`).
     pub env: Option<Vec<(String, String)>>,
@@ -881,7 +884,19 @@ impl Screen {
         }
     }
 
+    /// Every writer of a session variable calls this (one flag write; the app reads it per
+    /// output batch, only while a trigger watches a tab variable).
+    pub(crate) fn note_own_vars(&mut self) {
+        self.own_vars_moved = true;
+    }
+
+    /// Whether a session variable may have changed since the last call.
+    pub fn take_own_vars_moved(&mut self) -> bool {
+        std::mem::take(&mut self.own_vars_moved)
+    }
+
     pub(crate) fn tab_status_changed(&mut self) {
+        self.note_own_vars();
         self.tab_status_gen = TAB_STATUS_TICK.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     }
 
@@ -953,6 +968,7 @@ impl Screen {
             agent_overlay: crate::claude_code::AgentOverlay::default(),
             program_status: Default::default(),
             tab_status_gen: 0,
+            own_vars_moved: false,
             blocks: crate::blocks::Blocks::default(),
             buttons: crate::blocks::Buttons::default(),
             portholes: std::collections::HashMap::new(),
@@ -1285,6 +1301,7 @@ impl Screen {
         self.term.set_grow_keeps_rows(self.pty_backed);
         self.cut_bar_tail(cols);
         self.term.resize(GridSize { cols, rows });
+        self.note_own_vars();
         self.restore_fit_after_resize(cols, rows);
         // The watched pane moved: any output counts again.
         self.term.print_watch = None;
@@ -1814,9 +1831,13 @@ impl Screen {
     /// answers to device, color, and size queries. An app that gets no answer may hang.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
         let before = self.menu_facts();
+        let alternate = self.term.mode().contains(TermMode::ALT_SCREEN);
         let reply = self.feed_timed(bytes);
         if self.menu_facts() != before {
             self.menu_epoch = self.menu_epoch.wrapping_add(1);
+        }
+        if self.term.mode().contains(TermMode::ALT_SCREEN) != alternate {
+            self.note_own_vars();
         }
         reply
     }
@@ -3346,6 +3367,7 @@ impl Screen {
         self.pointer = None;
         self.color_sets.clear();
         self.key_labels = Default::default();
+        self.note_own_vars();
         self.shell.host = None;
         self.shell.user = None;
         self.shell.host_local = None;
@@ -3378,6 +3400,7 @@ impl Screen {
 
     /// restoreSavedState (`PS:20183-20185`) for what `ssh_saved` kept.
     pub fn restore_ssh_saved(&mut self, s: &crate::conductor::SavedState) {
+        self.note_own_vars();
         self.shell.cwd = s.cwd.clone();
         self.shell.host = s.host.clone();
         self.shell.user = s.user.clone();

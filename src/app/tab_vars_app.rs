@@ -55,7 +55,34 @@ pub(super) fn focus_moved(now: &TabVars, moved: &mut Vec<(String, String)>) {
     }
 }
 
+/// A session's own variables may have moved (`moved`, the screen's flag after an output
+/// batch): its tab is checked when it is the tab's focused session, whose names are the tab's
+/// `tab.currentSession.*` (iTerm2 resolves those through the focused session's scope at once).
+pub(super) fn note_own_change(pane: PaneId, moved: bool, focused: impl FnOnce() -> bool) {
+    if moved && focused() {
+        super::tab::note_changed(pane);
+    }
+}
+
 impl App {
+    /// After output: each pane whose screen says one of its own variables may have moved (a cd,
+    /// SetUserVar, a host or job report) notes its tab when it is the focused session. One flag
+    /// read per pane per batch, and only while a trigger watches a tab variable.
+    pub(super) fn own_vars_after_output(&mut self, outputs: &[PaneId]) {
+        if !self.tab_watchers {
+            return;
+        }
+        for &id in outputs {
+            let moved = self.panes.get(&id).is_some_and(|p| p.own_mut().take_own_vars_moved());
+            note_own_change(id, moved, || self.focused_in_its_tab(id));
+        }
+    }
+
+    /// Whether `pane` is the focused session of the tab holding it, in any window.
+    fn focused_in_its_tab(&self, pane: PaneId) -> bool {
+        self.tabs.iter().chain(self.windows.parked().flat_map(|(_, s)| s.tabs.iter())).find(|t| t.layout.panes().contains(&pane)).is_some_and(|t| t.focused() == pane)
+    }
+
     /// The tab holding `pane`, with its sessions.
     fn tab_holding(&self, pane: PaneId) -> Option<(u64, Vec<PaneId>)> {
         let ids = self.api_ids();
@@ -334,6 +361,59 @@ mod tests {
         assert_eq!((l.rounds, l.deepest), (1, 1));
         assert!(!has_notes());
         set_watched(false);
+    }
+
+    /// A cd (OSC 7) in the tab's focused session moves `tab.currentSession.path` with no other
+    /// write; the same cd in another session of the tab notes nothing.
+    #[test]
+    fn a_trigger_on_tab_current_session_path_fires_on_the_focused_session_cd() {
+        use super::super::tab::{set_watched, take_notes};
+        set_watched(true);
+        take_notes();
+        let mut watcher = Screen::new(40, 4);
+        watcher.set_triggers(vec![watching("tab.currentSession.path", "cd \\(matches[0])")], TriggerPrefs { interpolated: true, ..Default::default() });
+        let mut seen = std::collections::HashMap::new();
+        step(&mut seen, 3, vars(&[("tab.currentSession.path", "/old")]));
+        let (mut focused, mut other) = (Screen::new(40, 4), Screen::new(40, 4));
+        focused.take_own_vars_moved();
+        other.take_own_vars_moved();
+        focused.feed(b"\x1b]7;file://box/home/new\x07");
+        other.feed(b"\x1b]7;file://box/elsewhere\x07");
+        note_own_change(2, other.take_own_vars_moved(), || false);
+        assert_eq!(take_notes().changed, Vec::<PaneId>::new(), "an unfocused session's cd notes nothing");
+        note_own_change(1, focused.take_own_vars_moved(), || true);
+        assert_eq!(take_notes().changed, vec![1], "the focused session's cd notes its tab");
+        // The check that note runs: the tab now reads the focused session's new directory.
+        let path = focused.shell.cwd.clone().unwrap_or_default();
+        deliver(&mut watcher, step(&mut seen, 3, vars(&[("tab.currentSession.path", path.as_str())])));
+        assert_eq!(alerts(&mut watcher), vec![format!("cd {path}")]);
+        assert!(path.ends_with("new"));
+        set_watched(false);
+    }
+
+    /// The class: every screen function that writes a session variable says so
+    /// (`note_own_vars`), so the focused session's change reaches `tab.currentSession.*`.
+    /// `apply_osc` is covered by `apply`, its one caller.
+    #[test]
+    fn every_session_variable_writer_notes_its_tab_for_a_trigger() {
+        let write = regex::Regex::new(r"shell\.[a-z_]+(\s*=[^=]|\.(insert|remove|push|clear|take|retain|extend|truncate|pop)\()").unwrap();
+        let fn_start = regex::Regex::new(r"\n\s*(?:pub(?:\([a-z]+\))? )?fn ").unwrap();
+        let mut writers = 0;
+        for (name, text) in [("screen.rs", include_str!("../screen.rs")), ("marks.rs", include_str!("../marks.rs")), ("trigger_events.rs", include_str!("../trigger_events.rs")), ("trigger_eval.rs", include_str!("../trigger_eval.rs"))] {
+            let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+            for f in fn_start.split(code).skip(1) {
+                let fname = f.split('(').next().unwrap_or("");
+                if write.is_match(f) && fname != "apply_osc" {
+                    writers += 1;
+                    assert!(f.contains("note_own_vars()"), "{name}: {fname} writes a session variable without note_own_vars()");
+                }
+            }
+        }
+        assert!(writers >= 5, "the scan found the writers ({writers})");
+        assert!(include_str!("../marks.rs").contains("fn apply_osc("));
+        // The app's own writers note the tab directly.
+        let jobs = include_str!("jobs_ui.rs");
+        assert!(jobs.split("#[cfg(test)]").next().unwrap().matches("note_changed(").count() >= 2, "jobs_ui: the job and its root");
     }
 
     /// The class: no code outside `Tab` puts a session into a layout or reads the focus field.

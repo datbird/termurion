@@ -116,6 +116,8 @@ impl App {
         if let Some(p) = self.panes.get_mut(&pane) {
             let old = std::mem::replace(&mut p.profile, guid.to_string());
             self.forget_session_profile(&old);
+            // `profileName` moved; the tab reads it when this is its focused session.
+            super::tab::note_changed(pane);
         }
         self.refresh_panes();
     }
