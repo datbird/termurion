@@ -1776,7 +1776,8 @@ mod tests {
         h.cooked_text("a\tb", &Palette::default(), (&parts(), 0));
         assert!(!text(&html).contains('\t'), "{:?}", text(&html));
     }
-}    /// An automatic log's name stays within the 255 bytes ext4 and APFS take, with long names of
+
+    /// An automatic log's name stays within the 255 bytes ext4 and APFS take, with long names of
     /// wide letters and emoji, and keeps its ".log" (iTerm2 800dcf986).
     #[test]
     fn autolog_names_stay_within_255_bytes() {
@@ -1787,5 +1788,6 @@ mod tests {
         }
         assert_eq!(log_file_name(".hidden"), "_hidden.log");
     }
+}
 
 

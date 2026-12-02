@@ -109,6 +109,17 @@ impl App {
         self.undo.next_deadline()
     }
 
+    /// Quit, before the windows are saved: each close still waiting for Undo that has archives joins
+    /// the ones that ran out of time, so Undo Close brings it back after the next launch.
+    pub(super) fn keep_live_undo_for_quit(&mut self) {
+        for close in live_archived(&self.undo, |id| self.archive_paths.get(&id).cloned()) {
+            // Saved twice (the quit path may run twice) is kept once.
+            if !self.undo_archived.contains(&close) {
+                self.undo_archived.push(close);
+            }
+        }
+    }
+
     /// Quit: every waiting shell ends.
     pub(super) fn clear_undo(&mut self) {
         for gone in self.undo.clear() {
@@ -252,6 +263,12 @@ impl App {
     }
 }
 
+/// The closes still waiting for Undo that are in archive files already (written when they closed),
+/// oldest first: a close made just before Quit would otherwise be lost while older ones survive.
+fn live_archived(stack: &undo_close::Stack<Undone>, lookup: impl Fn(PaneId) -> Option<PathBuf>) -> Vec<undo_close::ArchivedClose> {
+    stack.iter().filter_map(|u| archived_close_of(u, &lookup)).collect()
+}
+
 /// The archives of a close that just ran out of time: its tabs as they were, each pane with the
 /// archive file written when it closed, when every pane has one.
 fn archived_close_of(gone: &Undone, lookup: impl Fn(PaneId) -> Option<PathBuf>) -> Option<undo_close::ArchivedClose> {
@@ -329,6 +346,37 @@ mod tests {
         let undo = &ui[ui.find("fn undo_close_from_archives(").unwrap()..];
         let undo = &undo[..undo.find("\n    }\n").unwrap()];
         assert!(undo.contains("entry.window(") && undo.contains("open_arrangement_windows(") && undo.contains("mark_state_dirty()"), "{undo}");
+    }
+
+    /// A close made just before Quit is restorable after the relaunch: the live entry becomes an
+    /// archived one, is saved with the windows, read back from the state file bytes, and comes back
+    /// as one window with its layout. Without the promotion the state holds nothing of it.
+    #[test]
+    fn an_undo_entry_alive_at_quit_is_restorable_after_relaunch() {
+        use crate::restore_state::{decode, encode, State};
+        let archives = |id: PaneId| Some(PathBuf::from(if crate::platform::IS_WINDOWS { format!("C:\\a\\{id}.itermarchive") } else { format!("/a/{id}.itermarchive") }));
+        let mut layout = Layout::new(2);
+        layout.split(2, Axis::Row, 3);
+        let mut stack = undo_close::Stack::default();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        stack.push(Undone::Tab { tab: Tab::new(0, layout, 2), panes: vec![Pane::recording(2, 10, 4), Pane::recording(3, 10, 4)], index: 0, window: None }, deadline);
+        stack.push(Undone::Session { pane: Pane::recording(7, 10, 4), tab: 0, window: None }, deadline);
+        let mut kept: undo_close::Archived<undo_close::ArchivedClose> = Default::default();
+        for close in live_archived(&stack, archives) {
+            kept.push(close);
+        }
+        let bytes = encode(&State { host: None, windows: vec![], undo_archives: kept.to_values() }).unwrap();
+        let mut after = undo_close::Archived::from_values(&decode(&bytes).unwrap().undo_archives);
+        assert_eq!(after.len(), 2);
+        let newest = after.pop().unwrap();
+        assert_eq!(newest.paths(), vec![&archives(7).unwrap()], "the newest close first");
+        let tab = after.pop().unwrap();
+        assert_eq!(tab.paths().len(), 2, "the tab's two panes");
+        assert!(matches!(tab.tabs[0].tree, crate::layout::Tree::Split { .. }), "with its split");
+        // Wired before the save, and the empty state of a resident app is not the quit save.
+        let quit = &include_str!("restore_ui.rs")[include_str!("restore_ui.rs").find("pub(super) fn save_state_for_quit(").unwrap()..];
+        let quit = &quit[..quit.find("\n    }\n").unwrap()];
+        assert!(quit.find("keep_live_undo_for_quit()").unwrap() < quit.find("self.save_state(true)").unwrap(), "{quit}");
     }
 
     #[test]

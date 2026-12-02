@@ -231,6 +231,13 @@ impl<T> Archived<T> {
         self.items.len()
     }
 
+    pub fn contains(&self, t: &T) -> bool
+    where
+        T: PartialEq,
+    {
+        self.items.contains(t)
+    }
+
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }

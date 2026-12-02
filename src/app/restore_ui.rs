@@ -54,6 +54,8 @@ impl App {
     /// Quit: the state as it is now, before any window closes; later saves are off.
     pub(super) fn save_state_for_quit(&mut self) {
         self.hand_back_direct_reads();
+        // A close made just before Quit is still waiting for Undo: it survives the relaunch too.
+        self.keep_live_undo_for_quit();
         self.save_state(true);
         self.state_frozen = true;
         // Then tmux lets go, as iTerm2's quit does.

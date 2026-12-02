@@ -106,12 +106,18 @@ pub(super) fn open_with(pid: u32, access: u32) -> Option<Handle> {
 /// The folder process `pid` is in now, read from its process environment block (the current
 /// directory the process keeps in its own parameters). Termurion's own shells and what they run are
 /// the same user's at the same level, so the read is allowed; a process that is gone, off limits or a
-/// 32-bit one (another block layout) gives None. Read once per new session, never polled.
+/// 32-bit one (WoW64: its 64-bit block is not what it keeps its folder in) gives None. Read once per new session, never polled.
 pub fn cwd_of(pid: u32) -> Option<std::path::PathBuf> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ.
     let h = open_with(pid, 0x0400 | 0x0010)?;
     let query = nt_query_info_process()?;
+    // A 32-bit process keeps its folder in a block of its own layout: no answer, never a stale one.
+    let (mut machine, mut native) = (0u16, 0u16);
+    // SAFETY: both outputs are valid for the call; the handle is open.
+    if unsafe { windows_sys::Win32::System::Threading::IsWow64Process2(h.0, &mut machine, &mut native) } == 0 || machine != 0 {
+        return None;
+    }
     // PROCESS_BASIC_INFORMATION: exit status, the PEB's address, then four more machine words.
     let mut info = [0usize; 6];
     // SAFETY: the buffer is the size passed; the handle is open for the call.
@@ -131,17 +137,17 @@ pub fn cwd_of(pid: u32) -> Option<std::path::PathBuf> {
         return None;
     }
     let mut dos = UnicodeString { length: 0, maximum_length: 0, buffer: std::ptr::null() };
-    if !read(params + 0x38, (&mut dos as *mut UnicodeString).cast(), std::mem::size_of::<UnicodeString>()) || dos.buffer.is_null() || dos.length == 0 || dos.length > 32_768 {
+    if !read(params + 0x38, (&mut dos as *mut UnicodeString).cast(), std::mem::size_of::<UnicodeString>()) || dos.buffer.is_null() {
         return None;
     }
-    let mut text = vec![0u16; dos.length as usize / 2];
-    if !read(dos.buffer as usize, text.as_mut_ptr().cast(), dos.length as usize) {
+    // The length is the child's to say: an odd or oversized one is refused, and exactly that many
+    // units are read into a buffer of exactly that many.
+    let units = super::super::proc_table::dos_path_units(dos.length)?;
+    let mut text = vec![0u16; units];
+    if !read(dos.buffer as usize, text.as_mut_ptr().cast(), units * 2) {
         return None;
     }
-    let path = String::from_utf16_lossy(&text);
-    // The block keeps a trailing separator ("C:\x\"); only a root ("C:\") keeps it.
-    let trimmed = if path.len() > 3 { path.trim_end_matches('\\') } else { path.as_str() };
-    Some(std::path::PathBuf::from(trimmed))
+    Some(super::super::proc_table::dos_path_from_units(&text))
 }
 
 pub fn open(pid: u32) -> Option<Opened> {
