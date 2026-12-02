@@ -948,6 +948,104 @@ impl GateWindow {
     }
 }
 
+/// What the passphrase window answered.
+pub enum PassphraseResult {
+    Open,
+    Cancel,
+    /// The passphrase and, when the window asks twice, its confirmation, moved out of the fields.
+    Ok(Secret, Secret),
+}
+
+/// Asks for the passphrase of a passwords file (`ModalPasswordAlert`): masked fields, an
+/// explanation or the last attempt's reason under the prompt, OK and Cancel. It needs no password
+/// manager window. Both fields are `Secret`s from the first key press until handed over.
+pub struct PassphraseWindow {
+    host: EguiHost,
+    prompt: String,
+    detail: String,
+    first: Secret,
+    confirm: Secret,
+    /// Ask twice (a new passphrase).
+    twice: bool,
+    focus: bool,
+    opened: Option<u64>,
+}
+
+#[derive(Default)]
+struct PassphraseUi {
+    ok: bool,
+    cancel: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn passphrase_body(ui: &mut egui::Ui, prompt: &str, detail: &str, first: &mut Secret, confirm: &mut Secret, twice: bool, focus: &mut bool, opened: &mut Option<u64>) -> PassphraseUi {
+    let mut out = PassphraseUi::default();
+    ui.label(prompt);
+    if !detail.is_empty() {
+        ui.label(detail);
+    }
+    ui.add_space(8.0);
+    let (id, id2) = (egui::Id::new("pwm-passphrase"), egui::Id::new("pwm-passphrase-confirm"));
+    crate::secret_field::secret_field(ui, id, first, true, Some("Passphrase"), GATE_FIELD, false);
+    if twice {
+        ui.add_space(4.0);
+        crate::secret_field::secret_field(ui, id2, confirm, true, Some("Confirm passphrase"), GATE_FIELD, false);
+    }
+    if std::mem::take(focus) {
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    ui.add_space(10.0);
+    let frame = *opened.get_or_insert_with(|| ui.ctx().cumulative_frame_nr());
+    let ids: Vec<egui::Id> = if twice { vec![id, id2] } else { vec![id] };
+    let (enter, escape) = crate::settings_ai::modal_keys(ui, frame, &ids);
+    ui.horizontal(|ui| {
+        out.ok = ui.add(egui::Button::new("OK").min_size(egui::vec2(76.0, 24.0))).clicked() || enter;
+        out.cancel |= ui.add(egui::Button::new("Cancel").min_size(egui::vec2(76.0, 24.0))).clicked() || escape;
+    });
+    out
+}
+
+impl PassphraseWindow {
+    pub fn open(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, prompt: &str, detail: &str, twice: bool) -> Result<PassphraseWindow, String> {
+        let host = EguiHost::open_with(event_loop, gpu, gate_attributes())?;
+        host.track_taskbar();
+        let host = host.as_dialog("Termurion", f64::from(GATE_START_H));
+        Ok(PassphraseWindow { host, prompt: prompt.to_string(), detail: detail.to_string(), first: Secret::new(String::new()), confirm: Secret::new(String::new()), twice, focus: true, opened: None })
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.host.id()
+    }
+
+    pub fn event(&mut self, event: &WindowEvent) -> bool {
+        self.host.event(event)
+    }
+
+    /// The answer was not accepted: say why, empty the fields and take typing again.
+    pub fn retry(&mut self, detail: &str) {
+        self.detail = detail.to_string();
+        self.first.clear();
+        self.confirm.clear();
+        self.focus = true;
+        self.opened = None;
+        self.host.request_redraw();
+    }
+
+    pub fn redraw(&mut self) -> PassphraseResult {
+        let (prompt, detail, twice) = (&self.prompt, &self.detail, self.twice);
+        let (first, confirm, focus, opened) = (&mut self.first, &mut self.confirm, &mut self.focus, &mut self.opened);
+        let mut got = PassphraseUi::default();
+        self.host.paint_dialog(|ui| got = passphrase_body(ui, prompt, detail, first, confirm, twice, focus, opened));
+        if got.cancel {
+            PassphraseResult::Cancel
+        } else if got.ok {
+            PassphraseResult::Ok(self.first.duplicate(), self.confirm.duplicate())
+        } else {
+            PassphraseResult::Open
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -986,6 +1084,26 @@ mod tests {
             out.textures_delta.clear();
         }
         assert!(cancel);
+    }
+
+    /// Escape is the passphrase window's Cancel, and the window never holds a passphrase it was not
+    /// typed.
+    #[test]
+    fn escape_cancels_the_passphrase_window() {
+        let ctx = egui::Context::default();
+        let (mut a, mut b, mut focus, mut opened) = (Secret::new(String::new()), Secret::new(String::new()), false, None);
+        let mut cancel = false;
+        for frame in 0..3 {
+            let mut input = egui::RawInput::default();
+            if frame == 2 {
+                input.events.push(egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() });
+            }
+            let mut out = ctx.run_ui(input, |ui| {
+                cancel |= passphrase_body(ui, "Choose a passphrase", "", &mut a, &mut b, true, &mut focus, &mut opened).cancel;
+            });
+            out.textures_delta.clear();
+        }
+        assert!(cancel && a.is_empty() && b.is_empty());
     }
 
     /// R13x77-3: a manager a page opened has no keyboard default. Return, Space, Tab, Delete,

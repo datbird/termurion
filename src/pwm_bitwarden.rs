@@ -123,10 +123,11 @@ fn wrong_master_password(message: &str) -> bool {
 }
 
 /// `bw`'s own message for a failed command: its stderr (where it writes errors), else its stdout
-/// in case a version prints them there, else its exit status. Plain bounded text, with each secret
+/// in case a version prints them there (never for `list` and `get`, whose stdout is vault JSON, a
+/// password or a one-time code: a deliberate departure from iTerm2), else its exit status. Plain bounded text, with each secret
 /// the call carried replaced.
-fn cli_message(out: &Output, secrets: &[Secret]) -> String {
-    let (err, stdout) = (out.stderr.trim(), out.stdout.expose().trim());
+fn cli_message(out: &Output, secrets: &[Secret], stdout_ok: bool) -> String {
+    let (err, stdout) = (out.stderr.trim(), if stdout_ok { out.stdout.expose().trim() } else { "" });
     let mut text = if !err.is_empty() {
         err.to_string()
     } else if !stdout.is_empty() {
@@ -184,7 +185,7 @@ impl<'a> Bw<'a> {
         r.timeout = Some(TIMEOUT);
         let out = self.runner.run(r).map_err(|_| Raw::NotRun)?;
         if out.code != 0 {
-            let message = cli_message(&out, &secrets);
+            let message = cli_message(&out, &secrets, !matches!(args.first(), Some(&("list" | "get"))));
             return Err(Raw::Failed { reauth: session.is_some() && session_gone(&message), message });
         }
         Ok(out.stdout)
@@ -693,7 +694,17 @@ mod tests {
         // With nothing on stderr, stdout is used, and then the exit status.
         let mut f = Fake::default();
         f.push(2, "printed on stdout");
-        assert_eq!(call(&mut f, "list-accounts", &list)["error"], "Failed to list folders: printed on stdout");
+        assert_eq!(call(&mut f, "list-accounts", &list)["error"], "Failed to list folders: exit status 2", "list and get never show stdout: it is vault data");
+        let mut f = Fake::default();
+        f.push(1, r#"[{"id":"a1","login":{"password":"hunter2"}}]"#);
+        let out = call(&mut f, "get-password", &format!(r#"{{"header":{{"mode":"terminal"}},"token":"{}","accountIdentifier":{{"accountID":"a1"}}}}"#, token("SK")));
+        assert!(!out["error"].as_str().unwrap().contains("hunter2"), "{out}");
+        // Other commands may use stdout when stderr is empty.
+        let mut f = Fake::default();
+        f.push(0, r#"{"status":"locked"}"#);
+        f.push(1, "Some version prints errors here.");
+        let out = json(&handle("login", br#"{"header":{"mode":"terminal"},"masterPassword":"pw"}"#, &mut f));
+        assert_eq!(out["error"], "Failed to unlock vault: Some version prints errors here.");
         let mut f = Fake::default();
         f.push(7, "");
         assert_eq!(call(&mut f, "list-accounts", &list)["error"], "Failed to list folders: exit status 7");

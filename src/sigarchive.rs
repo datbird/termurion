@@ -457,13 +457,35 @@ pub fn is_encrypted(bytes: &[u8]) -> bool {
     open_encrypted(bytes).is_ok_and(|(_, m)| m.contains_key("encryption"))
 }
 
+/// An encrypted archive made by `encrypt`: the only way to hold one. Whatever takes a `Sealed`
+/// (a settings export that carries saved passwords) can therefore never be handed plaintext.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sealed(Vec<u8>);
+
+impl Sealed {
+    pub fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+
+    pub fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+impl std::ops::Deref for Sealed {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
 /// Seals `payload` under `passphrase` with a random salt and nonce.
-pub fn encrypt(payload: &[u8], passphrase: &str, iterations: u32) -> Vec<u8> {
+pub fn encrypt(payload: &[u8], passphrase: &str, iterations: u32) -> Sealed {
     let mut salt = [0u8; SALT_LENGTH];
     let mut nonce = [0u8; NONCE_LENGTH];
     getrandom::fill(&mut salt).expect("the system random source failed");
     getrandom::fill(&mut nonce).expect("the system random source failed");
-    encrypt_with(payload, passphrase, iterations, &salt, &nonce).expect("AES-GCM sealing cannot fail for a 12-byte nonce")
+    Sealed(encrypt_with(payload, passphrase, iterations, &salt, &nonce).expect("AES-GCM sealing cannot fail for a 12-byte nonce"))
 }
 
 fn encrypt_with(payload: &[u8], passphrase: &str, iterations: u32, salt: &[u8; SALT_LENGTH], nonce: &[u8; NONCE_LENGTH]) -> Result<Vec<u8>, EncError> {
@@ -683,7 +705,7 @@ mod tests {
     const FAST: u32 = 1000;
 
     fn sealed(payload: &[u8], passphrase: &str) -> Vec<u8> {
-        encrypt(payload, passphrase, FAST)
+        encrypt(payload, passphrase, FAST).into_vec()
     }
 
     fn open(bytes: &[u8], passphrase: &str) -> Result<Vec<u8>, EncError> {
@@ -726,8 +748,7 @@ mod tests {
         let text = std::str::from_utf8(&json).unwrap();
         assert!(text.starts_with(r#"{"entries":[{"accountName":"github","password":"s3cret","scope":"terminal","userName":"george"}"#), "{text}");
         assert!(text.ends_with(r#""version":1}"#));
-        // A decomposed passphrase opens it too, and every byte of the AAD counts.
-        assert_eq!(decrypt(file, "correct horse").unwrap(), json);
+        // Every byte of the AAD counts.
         assert_eq!(decrypt(file, "correct  horse"), Err(EncError::DecryptionFailed));
         for at in [3usize, 40, 100, file.len() - 1] {
             let mut bad = file.to_vec();

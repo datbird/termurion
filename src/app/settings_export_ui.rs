@@ -36,9 +36,10 @@ struct Sources<'a> {
     /// Whether a path in the Scripts folder is read: false for one that is, or is reached
     /// through a link or junction to, a network path (`scripts::ancestors_stay_local`).
     local: &'a dyn Fn(&Path) -> bool,
-    /// The saved passwords, already sealed under the person's passphrase (a `.iterm2passwords`
-    /// file's bytes); None unless they opted in.
-    passwords: Option<&'a [u8]>,
+    /// The saved passwords, sealed under the person's passphrase. The type is the whole rule: only
+    /// `sigarchive::encrypt` makes one, so nothing can put passwords in the clear into an export.
+    /// None unless they opted in.
+    passwords: Option<&'a crate::sigarchive::Sealed>,
 }
 
 /// The entries of the Scripts folder and of its AutoLaunch folder that are read, AutoLaunch's
@@ -149,7 +150,7 @@ fn export_entity(entity: Entity, temp: &Path, src: &Sources) -> Result<(), Expor
         }
         // Already encrypted on its own: the archive around it is not.
         Entity::KeychainPasswords => match src.passwords {
-            Some(sealed) => std::fs::write(dest.join(se::PASSWORDS_FILE), sealed).map_err(|e| ExportError::Save(e.to_string())),
+            Some(sealed) => crate::localfs::judge_io(dest.join(se::PASSWORDS_FILE)).and_then(|file| crate::localfs::write(&file, sealed.as_slice())).map_err(|e| ExportError::Save(e.to_string())),
             None => Ok(()),
         },
         Entity::UserDefaults => save(se::USER_DEFAULTS_FILE, src.user_defaults.to_toml()),
@@ -359,22 +360,46 @@ impl App {
     /// save panel (Cancel does nothing), the export, then the file revealed in Explorer or
     /// "Problem Exporting" with the reason (`GP:4084-4086`, persistent).
     pub(super) fn export_all(&mut self) {
-        self.export_flow(se::PROBLEM_EXPORTING);
+        self.export_flow(se::PROBLEM_EXPORTING, true);
     }
 
     /// `performExportFlow`: the save panel and the export. None: canceled. Some(false): failed,
     /// and the reason is queued under `failed_heading`. Some(true): written (and revealed).
-    fn export_flow(&mut self, failed_heading: &str) -> Option<bool> {
+    fn export_flow(&mut self, failed_heading: &str, offer_passwords: bool) -> Option<bool> {
         let dialog = rfd::FileDialog::new().set_title(se::PANEL_TITLE).set_file_name(se::DEFAULT_NAME).add_filter(se::FILTER_NAME, &[se::EXTENSION]);
         let mut out = dialog.save_file()?;
         // A name typed without the extension gets it, as the save panel's content type does.
         if out.extension().is_none() {
             out.set_extension(se::EXTENSION);
         }
-        match self.export_to(&out) {
+        // Passwords are offered only when some password manager uses the system store, and never
+        // for the export before an erase (erasing leaves the store alone). Off unless asked for.
+        if offer_passwords && !self.archive_scopes_using_store().is_empty() {
+            let buttons = ["Include", "Don\u{2019}t Include", crate::api_auth::CANCEL];
+            self.ask_scripts(ask(se::INCLUDE_PASSWORDS, se::INCLUDE_PASSWORDS_NOTE, &buttons, None, Kind::Persistent, Then::ExportPasswords(out)));
+            return Some(true);
+        }
+        self.export_finish(&out, None, failed_heading)
+    }
+
+    /// The answer to "Include saved passwords": Include starts the passwords' own flow (which
+    /// authenticates, asks for a passphrase and then exports); Don't Include exports without.
+    pub(super) fn export_passwords_answered(&mut self, out: PathBuf, button: usize) {
+        match button {
+            0 => self.archive_settings_export(out),
+            1 => {
+                self.export_finish(&out, None, se::PROBLEM_EXPORTING);
+            }
+            _ => {}
+        }
+    }
+
+    /// Writes the archive, then reveals it or says why not.
+    pub(super) fn export_finish(&mut self, out: &Path, passwords: Option<&crate::sigarchive::Sealed>, failed_heading: &str) -> Option<bool> {
+        match self.export_to(out, passwords) {
             Ok(()) => {
                 if self.globals.bool(REVEAL_KEY) {
-                    self.reveal_path(&out);
+                    self.reveal_path(out);
                 }
                 Some(true)
             }
@@ -435,8 +460,23 @@ impl App {
         self.import_stage = None;
         self.close_panel(crate::panel_ui::Kind::Importing, None);
         match result {
-            Ok(()) => self.relaunch_due = true,
+            // The saved passwords, if the export carries any, are asked about now, before the
+            // restart (the settings imported next select the store for them). The restart waits.
+            Ok(()) => match self.staged_folder() {
+                Some(staging) => self.archive_settings_import(&staging),
+                None => self.relaunch_due = true,
+            },
             Err(e) => self.alert_ok(se::PROBLEM_IMPORTING, e, Then::Nothing),
+        }
+    }
+
+    /// The folder the import just staged, named by the marker in `%APPDATA%\Termurion`.
+    fn staged_folder(&self) -> Option<PathBuf> {
+        let marker = crate::localfs::judge(appdata_termurion().join(se::MARKER))?;
+        let text = crate::localfs::read_to_string(&marker).ok()?;
+        match se::pending(Some(&text), &|p| crate::localfs::is_local_dir(p)) {
+            Pending::Apply(staging) => Some(staging),
+            _ => None,
         }
     }
 
@@ -479,7 +519,7 @@ impl App {
     /// Export, the confirmation, with Cancel first so Enter cancels.
     pub(super) fn erase_export_answered(&mut self, index: usize) {
         match index {
-            0 if self.export_flow(se::PROBLEM_EXPORTING_ERASE) != Some(true) => return,
+            0 if self.export_flow(se::PROBLEM_EXPORTING_ERASE, false) != Some(true) => return,
             0 | 1 => {}
             _ => return,
         }
@@ -531,7 +571,7 @@ impl App {
 
     /// Writes the archive at `out`: the settings and profiles as they are now, `%APPDATA%\Termurion`
     /// and the Scripts folder. A Scripts folder on a network path is not read.
-    pub(super) fn export_to(&mut self, out: &Path) -> Result<(), ExportError> {
+    pub(super) fn export_to(&mut self, out: &Path, passwords: Option<&crate::sigarchive::Sealed>) -> Result<(), ExportError> {
         self.flush_notes();
         let settings = crate::globals::default_path();
         let app_support = settings.parent().unwrap_or(&settings).to_path_buf();
@@ -539,7 +579,7 @@ impl App {
         let local = crate::scripts::ancestors_stay_local(&scripts, &crate::netpath::read_reparse) && !crate::remote_prefs::is_unc(&scripts.to_string_lossy());
         let user_defaults = Snapshot::from_local(self.globals.values(), &self.store.saved_default_guid(), &self.store.file_profiles());
         let entry_local = |p: &Path| crate::scripts::ancestors_stay_local(p, &crate::netpath::read_reparse);
-        export_into(out, &Sources { app_support: &app_support, scripts: local.then_some(scripts.as_path()), user_defaults: &user_defaults, local: &entry_local, passwords: None })
+        export_into(out, &Sources { app_support: &app_support, scripts: local.then_some(scripts.as_path()), user_defaults: &user_defaults, local: &entry_local, passwords })
     }
 }
 
@@ -614,7 +654,7 @@ mod tests {
         let snap = user_defaults(&appdata);
         let scripts = appdata.join("Scripts");
         let sealed = crate::sigarchive::encrypt(b"{}", "pw", 1000);
-        for (with, name) in [(Some(sealed.as_slice()), "with.termurionexport"), (None, "without.termurionexport")] {
+        for (with, name) in [(Some(&sealed), "with.termurionexport"), (None, "without.termurionexport")] {
             let out = root.join(name);
             export_into(&out, &Sources { app_support: &appdata, scripts: Some(&scripts), user_defaults: &snap, local: &|_| true, passwords: with }).unwrap();
             let listing = tar(&["-tzf", &out.to_string_lossy()]);
@@ -625,9 +665,68 @@ mod tests {
                 let x = root.join("x");
                 std::fs::create_dir_all(&x).unwrap();
                 tar(&["-xzf", &out.to_string_lossy(), "-C", &x.to_string_lossy()]);
-                assert_eq!(std::fs::read(x.join("keychain-passwords").join("Passwords.iterm2passwords")).unwrap(), sealed);
+                assert_eq!(std::fs::read(x.join("keychain-passwords").join("Passwords.iterm2passwords")).unwrap(), sealed.as_slice());
             }
         }
+    }
+
+    /// An export carrying passwords stages with its passwords file in place, and that file opens
+    /// with the passphrase into the entries that were exported (Import All asks for them before
+    /// the restart). One without the folder's file imports nothing of the kind.
+    #[test]
+    fn an_export_carrying_passwords_imports_them() {
+        let root = temp("pw-import");
+        let appdata = root.join("Termurion");
+        std::fs::create_dir_all(appdata.join("Scripts")).unwrap();
+        std::fs::write(appdata.join("settings.toml"), "[settings]\n").unwrap();
+        std::fs::write(appdata.join("profiles.toml"), "default = \"g\"\n").unwrap();
+        let snap = user_defaults(&appdata);
+        let scripts = appdata.join("Scripts");
+        let entries = vec![crate::pwm_archive::ArchiveEntry { scope: crate::pwm_archive::ArchiveScope::Terminal, account_name: "github".into(), user_name: "me".into(), password: crate::pwm::Secret::new("s3cret".into()) }];
+        let sealed = crate::pwm_archive::write(&entries, &crate::pwm::Secret::new("correct horse".into()), 1000).unwrap();
+        for (with, name) in [(Some(&sealed), "with.termurionexport"), (None, "without.termurionexport")] {
+            let out = root.join(name);
+            export_into(&out, &Sources { app_support: &appdata, scripts: Some(&scripts), user_defaults: &snap, local: &|_| true, passwords: with }).unwrap();
+            let target = root.join(format!("target-{name}"));
+            std::fs::create_dir_all(&target).unwrap();
+            let staging_root = root.join(format!("staging-{name}"));
+            std::fs::create_dir_all(&staging_root).unwrap();
+            stage_import(&out, &staging_root, &target).unwrap();
+            let marker = std::fs::read_to_string(target.join(se::MARKER)).unwrap();
+            let staging = match se::pending(Some(&marker), &|p| crate::localfs::is_local_dir(p)) {
+                Pending::Apply(s) => s,
+                other => panic!("{other:?}"),
+            };
+            let file = staging.join(Entity::KeychainPasswords.key()).join(se::PASSWORDS_FILE);
+            assert_eq!(file.is_file(), with.is_some(), "{file:?}");
+            if with.is_some() {
+                let bytes = std::fs::read(&file).unwrap();
+                crate::pwm_archive::check(&bytes).unwrap();
+                let back = crate::pwm_archive::read(&bytes, &crate::pwm::Secret::new("correct horse".into()), Some(1000)).unwrap();
+                assert_eq!(back, entries);
+                assert!(crate::pwm_archive::read(&bytes, &crate::pwm::Secret::new("wrong".into()), Some(1000)).is_err());
+            }
+        }
+    }
+
+    /// The opt-in is a question after the save panel, only when a password manager uses the system
+    /// store and never for the export before an erase; Include runs the passwords' own flow, whose
+    /// sealed archive is the only thing an export accepts; Cancel exports nothing; the restart of
+    /// an import waits for its password questions.
+    #[test]
+    fn the_passwords_are_opt_in_and_the_restart_waits_for_them() {
+        let src = include_str!("settings_export_ui.rs");
+        let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
+        let flow = &prod[prod.find("fn export_flow").unwrap()..prod.find("pub(super) fn export_passwords_answered").unwrap()];
+        assert!(flow.contains("offer_passwords && !self.archive_scopes_using_store().is_empty()") && flow.contains("Then::ExportPasswords(out)"));
+        assert!(prod.contains("self.export_flow(se::PROBLEM_EXPORTING_ERASE, false)"), "no passwords for the export before an erase");
+        let answered = &prod[prod.find("pub(super) fn export_passwords_answered").unwrap()..prod.find("pub(super) fn export_finish").unwrap()];
+        assert!(answered.contains("0 => self.archive_settings_export(out)") && answered.contains("1 => {") && answered.contains("_ => {}"), "Include, Don't Include, Cancel");
+        assert!(prod.contains("passwords: Option<&'a crate::sigarchive::Sealed>"), "an export takes only a sealed archive");
+        let tick = &prod[prod.find("pub(super) fn import_stage_tick").unwrap()..prod.find("fn staged_folder").unwrap()];
+        assert!(tick.contains("self.archive_settings_import(&staging)"), "the passwords are asked about before the restart");
+        let archive = include_str!("pwm_archive_app.rs");
+        assert!(archive.contains("self.relaunch_due = true"), "the restart goes ahead however the passwords end");
     }
 
     /// Beyond the plan: scripts at the root and in AutoLaunch become zips, a full environment's

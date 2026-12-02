@@ -64,6 +64,8 @@ pub const PASSWORDS_FILE: &str = crate::pwm_archive::SETTINGS_FILE_NAME;
 /// The checkbox of the export panel that opts in; off by default and never remembered, because
 /// what it exports is so sensitive.
 pub const INCLUDE_PASSWORDS: &str = crate::pwm_archive::INCLUDE_PASSWORDS_CHECKBOX;
+/// The question's explanation (the panel's checkbox has none; this is a question here).
+pub const INCLUDE_PASSWORDS_NOTE: &str = "The passwords saved in the password manager can go into this export, encrypted with a passphrase you choose. You will be asked to authenticate first.";
 
 /// Entries of `%APPDATA%\Termurion` the Application Support entity leaves out (iTerm2's app-support
 /// exclusions, `IE:410-424`, for Termurion's files): the settings and profiles (the User Defaults

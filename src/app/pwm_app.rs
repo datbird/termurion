@@ -147,10 +147,6 @@ enum AlertFor {
     OpTooOld(bool),
     CannotFind(Kind, bool),
     LpAuthFailed(String),
-    /// An export's passphrase prompt, or an import's.
-    Passphrase(archive::PassphraseFor),
-    /// An import's conflict question: the thread waiting for the answer.
-    Conflict(Sender<crate::pwm_archive::ConflictDecision>),
 }
 
 /// What the gate holds back until the account password is right (Linux).
@@ -596,6 +592,7 @@ impl App {
                 }
         }
         self.open_gate_window(event_loop);
+        self.open_passphrase_window(event_loop);
         if let Some(email) = self.pwm.lp_terminal.take() {
             self.open_lp_login(event_loop, &email);
         }
@@ -972,6 +969,9 @@ impl App {
     /// Closes the windows of every store whose authentication was just revoked and forgets the
     /// account names the trigger pop-up listed: what a locked manager showed must go with it.
     fn pwm_close_revoked(&mut self) {
+        if !self.pwm.revoked.is_empty() {
+            self.archive_abandon();
+        }
         for scope in std::mem::take(&mut self.pwm.revoked) {
             pwm_prompt::forget_names(scope);
             let here = self.current_window();
@@ -1422,8 +1422,6 @@ impl App {
                     None => self.pwm_unavailable(),
                 }
             }
-            AlertFor::Passphrase(what) => self.archive_passphrase_answered(what, values),
-            AlertFor::Conflict(answer) => self.archive_conflict_answered(answer, button),
             AlertFor::LpAuthFailed(email) => match button {
                 Some(0) => self.pwm.lp_terminal = Some(email),
                 Some(1) => {
@@ -1750,6 +1748,9 @@ impl App {
             }
             pwm_prompt::forget_names(Scope::Terminal);
             self.pwm.revoked.clear();
+            // An export or import in progress holds the passwords in the clear or the proof of an
+            // authentication that just ended.
+            self.archive_abandon();
         }
     }
 

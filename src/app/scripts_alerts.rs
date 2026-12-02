@@ -234,6 +234,12 @@ pub(super) enum Then {
     /// "Importing Settings and Data" for the archive picked: OK (0) stages it and restarts
     /// Termurion; Cancel (1) does nothing.
     ImportConfirm(std::path::PathBuf),
+    /// "Include saved passwords" for an Export All of `path`: Include (0) reads, seals and exports
+    /// them with it; Don't Include (1) exports without; Cancel (2) exports nothing.
+    ExportPasswords(std::path::PathBuf),
+    /// "Password Already Saved" in a passwords import: Replace (0), Don't Replace (1), Always (2),
+    /// Never (3) or Cancel (4). Closing it cancels.
+    ArchiveConflict,
     /// "Erase All Settings and Data": Export First (0), Skip Export (1) or Cancel (2).
     EraseExportFirst,
     /// "Erase Everything?" or "Dry-Run Erase?": Cancel (0) or the action (1).
@@ -510,6 +516,8 @@ impl App {
             Then::AllowAutoLaunch(_) => self.scripts_answered(then, 0),
             // The finished download keeps both files.
             Then::SshKeepOrReplace { .. } => self.scripts_answered(then, 0),
+            // A conflict that could not be asked cancels the import.
+            Then::ArchiveConflict => self.archive_conflict_answered(4),
             Then::Paste(pane) => self.paste_answered(pane, None),
             Then::NonText(pane) => self.nontext_answered(pane, None),
             // The question could not open: a restored workgroup is not rebuilt unasked.
@@ -830,6 +838,8 @@ impl App {
                     self.reveal_path(&path);
                 }
             }
+            Then::ExportPasswords(path) => self.export_passwords_answered(path, index),
+            Then::ArchiveConflict => self.archive_conflict_answered(index),
             Then::ImportConfirm(file) => {
                 if index == 0 {
                     self.import_confirmed(file);

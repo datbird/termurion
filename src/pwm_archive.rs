@@ -181,7 +181,7 @@ struct PayloadIn {
 }
 
 /// Seals `entries` under `passphrase`. `iterations` is lowered only by tests.
-pub fn write(entries: &[ArchiveEntry], passphrase: &Secret, iterations: u32) -> Result<Vec<u8>, ArchiveError> {
+pub fn write(entries: &[ArchiveEntry], passphrase: &Secret, iterations: u32) -> Result<sigarchive::Sealed, ArchiveError> {
     let out = PayloadOut {
         entries: entries.iter().map(|e| EntryOut { account_name: &e.account_name, password: e.password.expose(), scope: e.scope, user_name: &e.user_name }).collect(),
         version: PAYLOAD_VERSION,
@@ -240,8 +240,8 @@ pub fn read_file(path: &crate::localfs::LocalPath) -> Result<Vec<u8>, ArchiveErr
 }
 
 /// Writes the sealed file. The path went through the local judge.
-pub fn write_file(path: &crate::localfs::LocalPath, sealed: &[u8]) -> Result<(), ArchiveError> {
-    crate::localfs::write(path, sealed).map_err(|e| ArchiveError::WriteFailed(e.to_string()))
+pub fn write_file(path: &crate::localfs::LocalPath, sealed: &sigarchive::Sealed) -> Result<(), ArchiveError> {
+    crate::localfs::write(path, sealed.as_slice()).map_err(|e| ArchiveError::WriteFailed(e.to_string()))
 }
 
 // --- Authentication ---
