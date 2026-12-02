@@ -294,6 +294,18 @@ pub const NOT_TMUX: &str = "Not a tmux integration session";
 /// tmux answered `run_tmux_command` with an error (`PS:23737-23741`).
 pub const TMUX_ERROR: &str = "tmux error";
 
+/// Why `run_tmux_command` fails at once, if it does (`PS:23700-23760`, iTerm2 0d9b291e5 6b74bfbbb):
+/// a session that is not part of tmux integration says so and sends nothing; one that is, but
+/// that tmux will never answer (a detach went out, the connection is over, or the pane stayed
+/// open with no connection), gets the same "tmux error" a bad command gets.
+pub fn tmux_command_refusal(tmux_session: bool, can_answer: bool) -> Option<&'static str> {
+    match (tmux_session, can_answer) {
+        (false, _) => Some(NOT_TMUX),
+        (true, false) => Some(TMUX_ERROR),
+        (true, true) => None,
+    }
+}
+
 pub fn unknown_expires_on(v: &str) -> String {
     format!("Unknown expires_on \u{201c}{v}\u{201d}. The only supported value is progress-end.")
 }
@@ -557,5 +569,34 @@ mod tests {
         assert!(b.args.is_empty() && b.placeholder.is_none() && b.defaults.is_empty());
         assert!(find(On::Function, "iterm2.get_time_offset()").is_none(), "a session method");
         assert_eq!(catalog().len(), 25);
+    }
+
+    /// A script's run_tmux_command that tmux will never answer fails at once, and a session that is
+    /// not tmux's says so and sends nothing (iTerm2 0d9b291e5 6b74bfbbb).
+    #[test]
+    fn run_tmux_command_fails_when_tmux_will_never_answer() {
+        assert_eq!(tmux_command_refusal(false, false), Some(NOT_TMUX));
+        assert_eq!(tmux_command_refusal(false, true), Some(NOT_TMUX), "never sent, so never completed a second time");
+        assert_eq!(tmux_command_refusal(true, false), Some(TMUX_ERROR), "detached, disconnected, or a pane left open after the detach");
+        assert_eq!(tmux_command_refusal(true, true), None);
+        // The gateway is the judge of "can answer": not after a detach, not once it let go.
+        let mut g = crate::tmux_gateway::Gateway::new("\r");
+        assert!(g.accepts());
+        g.detach();
+        assert!(!g.accepts());
+        let mut g = crate::tmux_gateway::Gateway::new("\r");
+        g.force_disconnect();
+        assert!(!g.accepts());
+        // And the connection ending before tmux replies fails what waits: every way it ends goes
+        // through the one that answers the waiting calls.
+        let ui = include_str!("app/tmux_ui.rs");
+        let gone = &ui[ui.find("pub(super) fn tmux_disconnected(").unwrap()..];
+        assert!(gone[..gone.find("self.tmux.remove(&pane)").unwrap()].contains("self.api_tmux_gone(pane);"));
+        let api = include_str!("app/api_requests.rs");
+        let gone = &api[api.find("pub(super) fn api_tmux_gone(").unwrap()..];
+        assert!(gone.contains("self.script_tmux.remove(&k)") && gone.contains("crate::builtin_fns::TMUX_ERROR"));
+        assert!(include_str!("app/mod.rs").contains("if self.tmux.contains_key(&id) {\n            self.api_tmux_gone(id);"), "the gateway's own pane closing");
+        let run = include_str!("app/builtin_ui.rs");
+        assert!(run.contains("bf::tmux_command_refusal(gw.is_some(), can_answer)"));
     }
 }

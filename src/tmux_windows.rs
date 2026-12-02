@@ -17,6 +17,7 @@ pub fn open_list(session: u32, w: u32, h: u32, detailed_format: &str) -> Vec<Str
         format!("show -v -q -t ${s} @affinities"),
         format!("show -v -q -t ${s} @per_window_settings"),
         format!("show -v -q -t ${s} @per_tab_settings"),
+        format!("show -v -q -t ${s} @tab_groups"),
         format!("show -v -q -t ${s} @origins"),
         format!("show -v -q -t ${s} @hotkeys"),
         format!("show -v -q -t ${s} @tab_colors"),
@@ -29,6 +30,29 @@ pub fn open_list(session: u32, w: u32, h: u32, detailed_format: &str) -> Vec<Str
 /// off), or opens behind it (`PT:3992`, `PT:13548-13552`).
 pub fn open_active(background_key: bool) -> bool {
     !background_key
+}
+
+/// tmux reported a new current window: whether Termurion selects that window's tab. Not while the
+/// person is in another tmux session's tab of the same window, or keystrokes would go to that
+/// session, maybe on another host (iTerm2 54d0da776). `selected`: the selected tab's gateway
+/// (None for a tab that is not tmux's); `this`: the gateway that reported.
+pub fn select_follows_tmux<T: PartialEq>(selected: Option<T>, this: T) -> bool {
+    selected.is_none_or(|s| s == this)
+}
+
+/// Whether a tmux window's saved origin moves the Termurion window that holds it (iTerm2 7f9f24a1c).
+/// A hotkey window's place comes from its profile (the top of the screen, say), never from where
+/// tmux last had a window. `use_original`: tmux windows open as tabs in the attaching window;
+/// `initial_tabs`: how many tabs it had first.
+pub fn should_apply_saved_origin(use_original: bool, initial_tabs: usize, initial: bool, hotkey: bool) -> bool {
+    !hotkey && (!use_original || initial_tabs < 2 || !initial)
+}
+
+/// A session Termurion runs itself (a file's command, a web page) may join the current tab as a
+/// split pane unless that tab is tmux's: the next `%layout-change` would end the session, tmux not
+/// knowing it, and the open would be lost (iTerm2 3932d4608).
+pub fn native_split_allowed(current_tab_is_tmux: bool) -> bool {
+    !current_tab_is_tmux
 }
 
 /// The height sent for the client: tmux 2.9 and 2.9a count the status bar inside it.
@@ -372,9 +396,9 @@ mod tests {
         let l = open_list(3, 1, 30, &f);
         assert_eq!(l[0], "show -v -q -t $3 @iterm2_id");
         assert_eq!(l[1], "refresh-client -C 2,30", "at least 2x2");
-        assert_eq!(&l[2..10], ["show -v -q -t $3 @hidden", "show -v -q -t $3 @buried_indexes", "show -v -q -t $3 @affinities", "show -v -q -t $3 @per_window_settings", "show -v -q -t $3 @per_tab_settings", "show -v -q -t $3 @origins", "show -v -q -t $3 @hotkeys", "show -v -q -t $3 @tab_colors"]);
-        assert_eq!(l[10], "list-sessions -F \"#{session_id} #{session_name}\"");
-        assert_eq!(l[11], format!("list-windows -F {f}"));
+        assert_eq!(&l[2..11], ["show -v -q -t $3 @hidden", "show -v -q -t $3 @buried_indexes", "show -v -q -t $3 @affinities", "show -v -q -t $3 @per_window_settings", "show -v -q -t $3 @per_tab_settings", "show -v -q -t $3 @tab_groups", "show -v -q -t $3 @origins", "show -v -q -t $3 @hotkeys", "show -v -q -t $3 @tab_colors"]);
+        assert_eq!(l[11], "list-sessions -F \"#{session_id} #{session_name}\"");
+        assert_eq!(l[12], format!("list-windows -F {f}"));
         assert_eq!((client_height(24, true, Some(2.91)), client_height(24, true, Some(3.4)), client_height(24, false, Some(2.9))), (25, 24, 24));
     }
 
@@ -476,5 +500,37 @@ mod tests {
         // The key on: a new tmux tab opens behind the selected one; off: it is selected.
         assert!(!open_active(true));
         assert!(open_active(false));
+    }
+
+    /// A current-window change tmux reports for one session must not move
+    /// the selection off a tab of a different tmux session in the same window (iTerm2 54d0da776).
+    #[test]
+    fn one_sessions_window_change_does_not_switch_another_sessions_tab() {
+        // Session A (gateway 10) reports; the selected tab is session B's (gateway 20).
+        assert!(!select_follows_tmux(Some(20u64), 10));
+        // Its own tab, a native tab and no tab at all follow tmux as before.
+        assert!(select_follows_tmux(Some(10u64), 10));
+        assert!(select_follows_tmux(None, 10u64));
+        let ui = include_str!("app/tmux_tabs_ui.rs");
+        let select = &ui[ui.find("Action::SelectWindow(window) =>").unwrap()..];
+        let select = &select[..select.find("select_tab(i)").unwrap()];
+        assert!(select.contains("select_follows_tmux(selected, gw)"));
+        assert!(select.find("enter_pane_window(first)").unwrap() < select.find("select_follows_tmux").unwrap(), "the window's own selected tab is the one looked at");
+    }
+
+    /// A hotkey window's place comes from its profile, never from a tmux window's saved origin.
+    #[test]
+    fn a_hotkey_window_does_not_move_to_a_tmux_position() {
+        for (use_original, tabs, initial) in [(true, 1, true), (false, 5, true), (true, 5, false), (true, 2, true)] {
+            assert!(!should_apply_saved_origin(use_original, tabs, initial, true));
+        }
+        // An ordinary window keeps iTerm2's rule: not when the attaching window has other tabs of
+        // its own and the windows open in it as tabs.
+        assert!(should_apply_saved_origin(false, 3, true, false));
+        assert!(should_apply_saved_origin(true, 1, true, false));
+        assert!(should_apply_saved_origin(true, 4, false, false));
+        assert!(!should_apply_saved_origin(true, 2, true, false));
+        let ui = include_str!("app/tmux_tabs_ui.rs");
+        assert!(ui.contains("should_apply_saved_origin(false, 0, false, self.hotkey.is_some())"));
     }
 }

@@ -137,6 +137,12 @@ impl Gateway {
         Gateway { newline: newline.into(), queue: VecDeque::new(), current: None, out: Vec::new(), held: Vec::new(), can_write: false, accept_notes: false, initialized: false, detach_sent: false, disconnected: false, stray: String::new(), logging: false, tolerate_unrecognized: false, paused: false, stash: Vec::new(), v3_2: false, psmux: false, session: None, left: false, end_guard_optional: true }
     }
 
+    /// Whether a command sent now can be answered: not after a detach, not once the connection
+    /// is gone.
+    pub fn accepts(&self) -> bool {
+        !self.detach_sent && !self.disconnected
+    }
+
     /// Sends one command. With no tag its errors are tolerated (iTerm2 does the same).
     pub fn send(&mut self, cmd: &str, tag: Option<Tag>, flags: Flags) {
         if self.detach_sent || self.disconnected {
@@ -740,5 +746,26 @@ mod tests {
         assert!(t.request_detach());
         assert_eq!(t.take_writes(), b"detach\r");
         assert!(!t.take_left() && !t.disconnected());
+    }
+
+    /// Termurion tells tmux which pane it is in when the person picks a tab, and tmux may have
+    /// closed that window already (a workgroup's teardown kills its panes). The command carries no
+    /// tag, so its error is tolerated and the connection goes on (iTerm2 db8daf71b).
+    #[test]
+    fn selecting_a_closed_window_keeps_the_connection() {
+        let mut g = started();
+        let cmd = crate::tmux_windows::select_pane_command(4, Some(3.4)).unwrap();
+        g.send(&cmd, None, Default::default());
+        assert_eq!(g.take_writes(), b"select-pane -t \"%4\"\r");
+        let ev = feed(&mut g, &["%begin 2 2 1", "can't find pane: %4", "%error 2 2 1"]);
+        assert!(!ev.iter().any(|e| matches!(e, Event::Abort(_) | Event::InitialFailed(_) | Event::Exit | Event::Lost)), "{ev:?}");
+        // The next command is answered as usual.
+        g.send("list-windows", Some(7), Default::default());
+        let ev = feed(&mut g, &["%begin 3 3 1", "@1", "%end 3 3 1"]);
+        assert!(ev.iter().any(|e| matches!(e, Event::Reply { tag: 7, ok: true, .. })), "{ev:?}");
+        // The commands a script sends are refused at once once nothing can answer them.
+        assert!(g.accepts());
+        g.detach();
+        assert!(!g.accepts() && g.detach_sent());
     }
 }

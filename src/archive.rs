@@ -154,6 +154,14 @@ pub fn needs_question(marked: bool, windows: usize, archive: bool) -> bool {
     marked || (archive && windows > 1)
 }
 
+/// Whether closing a pane writes an Archive On Closure file (`PS:4057-4065`): not for a tmux
+/// integration pane (Undo Close can never restore one, so the archives would only pile up; iTerm2
+/// 5cbc7d7b1), an archive's own pane, a loaded recording or a kept-open pane. `tmux_client` is
+/// what the pane was when it began to close, not what it is after tmux ended its session.
+pub fn archives_on_closure(tmux_client: bool, archived: bool, read_only: bool, hold_open: bool) -> bool {
+    !(tmux_client || archived || read_only || hold_open)
+}
+
 /// The path an automatic archive is written to: `path` when this run has not written it yet,
 /// else "name (2).itermarchive", "(3)" and so on (`taken` answers from this run's own list, never
 /// from the disk, so a network folder is not probed).
@@ -319,5 +327,25 @@ mod tests {
         let second = PathBuf::from(r"D:rc\9-27-26_3.04.05_PM - bash (2).itermarchive");
         assert_eq!(unique_path(a, &|p| p == first), second);
         assert_eq!(unique_path(a, &|p| p == first || p == second), PathBuf::from(r"D:rc\9-27-26_3.04.05_PM - bash (3).itermarchive"));
+    }
+
+    /// Closing a tmux integration pane writes no archive, even after tmux ended its session (iTerm2
+    /// 5cbc7d7b1: the kind of pane it was, not the state it is in).
+    #[test]
+    fn closing_a_tmux_pane_saves_no_archive() {
+        assert!(archives_on_closure(false, false, false, false));
+        assert!(!archives_on_closure(true, false, false, false));
+        assert!(!archives_on_closure(false, true, false, false), "an archive's own pane");
+        assert!(!archives_on_closure(false, false, true, false), "a loaded recording");
+        assert!(!archives_on_closure(false, false, false, true), "a kept-open pane");
+        // A tmux pane stays one after detach: the pane keeps its tmux io, so the closing pane is
+        // still seen as a client.
+        let p = crate::pane::Pane::tmux(5, 1, 3, 20, 4);
+        p.tmux_io().unwrap().end();
+        assert!(p.tmux_io().is_some(), "ended, and still a tmux pane");
+        assert!(!archives_on_closure(p.tmux_io().is_some(), p.archived, p.dvr.read_only, p.hold_open));
+        // The close path asks exactly this.
+        let ui = include_str!("app/archive_ui.rs");
+        assert!(ui.contains("ar::archives_on_closure(p.tmux_io().is_some(), p.archived, p.dvr.read_only, p.hold_open)"));
     }
 }

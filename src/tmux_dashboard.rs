@@ -26,6 +26,32 @@ pub fn new_session_name(existing: &[SessionRow]) -> String {
     name(n)
 }
 
+/// The session the sessions table selects (iTerm2 6c7024a6a): the one the person clicked while it
+/// is still listed, else the session this connection is attached to, else the first. The table
+/// never shows an empty selection, so without this it would fall to row 0 on every reload.
+pub fn pick_session(clicked: Option<u32>, attached: Option<u32>, sessions: &[SessionRow]) -> Option<u32> {
+    let listed = |s: &u32| sessions.iter().any(|r| r.id == *s);
+    clicked.filter(listed).or(attached).or(sessions.first().map(|s| s.id))
+}
+
+/// One other connection to look at for the grayed check mark.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Other {
+    pub server_pid: Option<u32>,
+    pub local: bool,
+    pub session: Option<u32>,
+}
+
+/// The sessions other connections to the same tmux server are attached to (shown with a grayed
+/// check mark). Session numbers mean something only within one server, and a pid is known only
+/// after connecting and is not the server's name on another machine, so only two connections to a
+/// server on this computer, with the same known pid, count.
+pub fn attached_by_others(mine: (Option<u32>, bool), others: &[Other]) -> std::collections::BTreeSet<u32> {
+    let (pid, local) = mine;
+    let (Some(pid), true) = (pid, local) else { return Default::default() };
+    others.iter().filter(|o| o.local && o.server_pid == Some(pid)).filter_map(|o| o.session).collect()
+}
+
 /// The windows the "Search Windows" field keeps (a case-insensitive part of the name).
 pub fn filter<'a>(rows: &'a [WindowRow], query: &str) -> Vec<&'a WindowRow> {
     let q = query.to_lowercase();
@@ -123,6 +149,29 @@ mod tests {
         assert_eq!(session_buttons_for(true, true), (false, false), "psmux: no new session, no attach");
         assert_eq!(list_windows(2, "\"F\""), "list-windows -F \"F\" -t \"$2\"");
         assert_eq!(list_sessions(), "list-sessions -F \"#{session_id} #{session_name}\"");
+    }
+
+    #[test]
+    fn the_dashboard_selects_the_attached_session() {
+        let s = |id: u32| SessionRow { id, name: format!("s{id}") };
+        let rows = [s(3), s(7), s(9)];
+        // Opening: no click yet, so the attached session, not row 0.
+        assert_eq!(pick_session(None, Some(7), &rows), Some(7));
+        // The person's click holds while its row exists, even as the attached session moves.
+        assert_eq!(pick_session(Some(9), Some(7), &rows), Some(9));
+        assert_eq!(pick_session(Some(9), Some(3), &rows), Some(9));
+        // A clicked session that went away gives way to the attached one; with none, the first.
+        assert_eq!(pick_session(Some(4), Some(7), &rows), Some(7));
+        assert_eq!(pick_session(Some(4), None, &rows), Some(3));
+        assert_eq!(pick_session(None, None, &[]), None);
+        // The attached session is chosen before its row has been listed.
+        assert_eq!(pick_session(None, Some(7), &[]), Some(7));
+        // The grayed check: other connections to the same local server.
+        let o = |pid: Option<u32>, local: bool, session: Option<u32>| Other { server_pid: pid, local, session };
+        let others = [o(Some(42), true, Some(9)), o(Some(43), true, Some(3)), o(Some(42), false, Some(4)), o(None, true, Some(5)), o(Some(42), true, None)];
+        assert_eq!(attached_by_others((Some(42), true), &others), [9].into(), "same server on this computer only");
+        assert!(attached_by_others((None, true), &others).is_empty(), "the pid is not known yet: no guess");
+        assert!(attached_by_others((Some(42), false), &others).is_empty(), "a server on another machine");
     }
 
     #[test]

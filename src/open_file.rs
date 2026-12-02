@@ -64,6 +64,15 @@ pub fn style(new_instance: i64, in_new_windows: bool, in_splits: bool, vertical:
     }
 }
 
+/// A split style becomes a tab where the current tab cannot take a session of Termurion's own
+/// (a tmux tab, `tmux_windows::native_split_allowed`; iTerm2 3932d4608).
+pub fn style_for(style: Style, split_allowed: bool) -> Style {
+    match style {
+        Style::VerticalSplit | Style::HorizontalSplit if !split_allowed => Style::Tab,
+        other => other,
+    }
+}
+
 /// `terminalToOpenFileIn` is nil (a new window) when `OpenFileInNewWindows` (`AD:3768-3774`).
 pub fn target_is_new_window(in_new_windows: bool) -> bool {
     in_new_windows
@@ -681,5 +690,27 @@ mod tests {
         assert_eq!(c.add(t0, 2), 2);
         assert_eq!(c.add(t0 + Duration::from_secs(5), 1), 3);
         assert_eq!(c.add(t0 + Duration::from_secs(5) + OPEN_SPAN + Duration::from_millis(1), 1), 1, "a new burst starts again");
+    }
+
+    /// A session Termurion runs itself never joins a tmux tab as a split pane: the next layout
+    /// change would end it. A split style opens a tab there (iTerm2 3932d4608).
+    #[test]
+    fn a_native_session_never_joins_a_tmux_tab() {
+        use crate::tmux_windows::native_split_allowed;
+        assert!(native_split_allowed(false) && !native_split_allowed(true));
+        for split in [Style::VerticalSplit, Style::HorizontalSplit] {
+            assert_eq!(style_for(split, true), split);
+            assert_eq!(style_for(split, false), Style::Tab);
+        }
+        for other in [Style::Window, Style::Tab] {
+            assert_eq!(style_for(other, false), other, "only a split is refused");
+        }
+        assert_eq!(crate::browser::style_for(crate::browser::Style::Vertical, false), crate::browser::Style::Tab);
+        assert_eq!(crate::browser::style_for(crate::browser::Style::Horizontal, false), crate::browser::Style::Tab);
+        assert_eq!(crate::browser::style_for(crate::browser::Style::Window, false), crate::browser::Style::Window);
+        assert_eq!(crate::browser::style_for(crate::browser::Style::Vertical, true), crate::browser::Style::Vertical);
+        // Both ways in ask.
+        assert!(include_str!("app/open_file_ui.rs").contains("crate::open_file::style_for(launch.style, self.native_split_allowed())"));
+        assert!(include_str!("app/browser_app.rs").contains("browser::style_for(style, self.native_split_allowed())"));
     }
 }

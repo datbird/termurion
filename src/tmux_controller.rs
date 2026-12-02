@@ -38,8 +38,8 @@ enum Req {
     PausePanes(Vec<u32>),
     /// The Dashboard's list of one session's windows.
     SessionWindows(u32),
-    /// `display -p` for a window tmux added.
-    DisplayOne,
+    /// `display -p` for a window tmux added (or one the Dashboard opens).
+    DisplayOne(u32),
     /// A capture for one opener (a window being opened, or one layout change's new panes).
     Capture { opener: u64, pane: u32, part: Part },
     /// The short list-windows after a client resize.
@@ -58,6 +58,8 @@ enum Req {
     Buried,
     PerWindow,
     PerTab,
+    /// The attach list's `@tab_groups`.
+    TabGroups,
     Origins,
     TabColors,
     /// The attach list's `@hotkeys`.
@@ -128,11 +130,16 @@ pub struct PaneOpen {
     pub user_vars: BTreeMap<String, String>,
     /// tmux's active pane of its window.
     pub active: bool,
+    /// Sequences the pane's shell sent while it was opening (user variables, host, directory),
+    /// to run once the screen is restored.
+    pub deferred: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    Open { window: Window, node: Node, panes: Vec<PaneOpen>, place: Place },
+    /// `background`: tmux made the window on its own and did not make it current (`new-window -d`),
+    /// or the setting forces it: the tab opens behind the selected one. `initial`: part of the attach.
+    Open { window: Window, node: Node, panes: Vec<PaneOpen>, place: Place, background: bool, initial: bool },
     /// A new layout: `added` panes open, `removed` panes close, `kept` panes (in layout
     /// order) keep their screens and name the tab.
     /// `zoomed`: tmux's Z flag, when the notification or list carried flags.
@@ -200,6 +207,15 @@ pub struct Restore {
     pub hotkeys: Vec<(u32, crate::hotkey::Shortcut)>,
     /// The tmux session's name, for the question about them.
     pub session_name: String,
+    /// The tab's group, as saved in `@tab_groups`.
+    pub tab_group: Option<crate::tmux_persist::GroupMember>,
+}
+
+/// A tab of this session as the app has it, for saving its group.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveTab {
+    pub window: u32,
+    pub group: Option<crate::tmux_persist::GroupMember>,
 }
 
 /// One Termurion window, as saved: its name, its tmux windows (tab order), where it is, its
@@ -345,6 +361,22 @@ pub struct Controller {
     /// Saved window state read on attach, and what Termurion changed since.
     per_window: HashMap<String, crate::tmux_persist::WindowSettings>,
     per_tab: HashMap<u32, String>,
+    /// The session's `@per_tab_settings` and `@tab_groups` have been read: nothing is written
+    /// before, or it would erase what the session holds.
+    per_tab_loaded: bool,
+    groups_loaded: bool,
+    /// Each tmux window's tab group as last read or saved.
+    tab_groups: std::collections::BTreeMap<u32, crate::tmux_persist::GroupMember>,
+    /// Windows tmux closed in this attach (their tabs may linger and must not be saved back).
+    closed: BTreeSet<u32>,
+    /// The attach's windows have all opened.
+    initial_opened: bool,
+    /// A kill-window went out for this session.
+    killed_window: bool,
+    /// The attached session's current window as tmux last said, from its ordered stream.
+    tmux_current: Option<u32>,
+    /// Output dropped while a pane opens, scanned for what only Termurion keeps.
+    dropped: crate::tmux_dropped::Tracker,
     origins: HashMap<u32, (i32, i32)>,
     buried: HashMap<String, Vec<(u32, usize)>>,
     tab_colors: HashMap<u32, Option<(u8, u8, u8)>>,
@@ -429,6 +461,14 @@ impl Controller {
             clip_set: 0,
             per_window: HashMap::new(),
             per_tab: HashMap::new(),
+            per_tab_loaded: false,
+            groups_loaded: false,
+            tab_groups: Default::default(),
+            closed: BTreeSet::new(),
+            initial_opened: false,
+            killed_window: false,
+            tmux_current: None,
+            dropped: Default::default(),
             origins: HashMap::new(),
             buried: HashMap::new(),
             tab_colors: HashMap::new(),
@@ -661,6 +701,7 @@ impl Controller {
     }
 
     pub fn kill_window(&mut self, window: u32, gw: &mut Gateway) {
+        self.killed_window = true;
         gw.send(&crate::tmux_edits::kill_window(window), None, Flags { tolerate: true, laggy: true, ..Default::default() });
     }
 
@@ -686,6 +727,12 @@ impl Controller {
         if !self.windows_due.iter().any(|(s, _)| *s == session) {
             self.windows_due.push((session, now + 1.5));
         }
+    }
+
+    /// A list of this session's windows is waiting its turn or on its way (the Dashboard shows a
+    /// spinner while its list is empty).
+    pub fn windows_loading(&self, session: u32) -> bool {
+        self.windows_due.iter().any(|(s, _)| *s == session) || self.tags.values().any(|r| matches!(r, Req::SessionWindows(s) if *s == session))
     }
 
     /// When the next Dashboard list is due (the app wakes for it).
@@ -781,7 +828,8 @@ impl Controller {
         let format = tmux_windows::detailed_format(self.v());
         for w in windows {
             self.intentional.insert(*w);
-            let t = self.tag(Req::DisplayOne);
+            self.dropped.awaiting_layout(*w);
+            let t = self.tag(Req::DisplayOne(*w));
             gw.send(&format!("display -p -F {format} -t @{w}"), Some(t), Flags { tolerate: true, ..Default::default() });
         }
     }
@@ -1056,6 +1104,7 @@ impl Controller {
             tab_colors: panes.iter().filter_map(|p| Some((*p, *self.tab_colors.get(p)?))).collect(),
             hotkeys: panes.iter().filter_map(|p| Some((*p, self.hotkeys.get(p)?.clone()))).collect(),
             session_name: self.session.as_ref().map(|(_, n)| n.clone()).unwrap_or_default(),
+            tab_group: self.tab_groups.get(&window).cloned(),
         }
     }
 
@@ -1068,13 +1117,21 @@ impl Controller {
         }
         use crate::tmux_persist::{option_command, WindowSettings};
         let windows: Vec<(String, WindowSettings)> = groups.iter().map(|g| (g.terminal.clone(), WindowSettings { size: g.size })).collect();
-        let tabs: Vec<(u32, String)> = groups.iter().flat_map(|g| g.tab_titles.iter().cloned()).collect();
+        let open: BTreeSet<u32> = groups.iter().flat_map(|g| g.windows.iter().copied()).filter(|w| !self.closed.contains(w)).collect();
+        let titles: Vec<(u32, String)> = groups.iter().flat_map(|g| g.tab_titles.iter().cloned()).collect();
         let origins: Vec<(Vec<u32>, (i32, i32))> = groups.iter().filter(|g| !g.windows.is_empty()).map(|g| (g.windows.clone(), g.origin)).collect();
         let mut buried: Vec<(String, Vec<(u32, usize)>)> = self.buried.iter().map(|(t, v)| (t.clone(), v.clone())).collect();
         buried.sort();
         let tolerate = Flags { tolerate: true, ..Default::default() };
         self.save_option("@per_window_settings", option_command(s, "@per_window_settings", &crate::tmux_persist::per_window_value(&windows)), tolerate, gw);
-        self.save_option("@per_tab_settings", option_command(s, "@per_tab_settings", &crate::tmux_persist::per_tab_value(&tabs)), tolerate, gw);
+        // Nothing goes to @per_tab_settings until the session's own has been read. Hidden windows
+        // keep their saved titles; the open tabs decide their own.
+        if self.per_tab_loaded {
+            let merged = crate::tmux_persist::merge_per_tab(&self.per_tab, &open, &titles);
+            self.per_tab = merged.iter().map(|(w, t)| (*w, t.clone())).collect();
+            let tabs: Vec<(u32, String)> = merged.into_iter().collect();
+            self.save_option("@per_tab_settings", option_command(s, "@per_tab_settings", &crate::tmux_persist::per_tab_value(&tabs)), tolerate, gw);
+        }
         // iTerm2 sends @origins without tolerating an error.
         self.save_option("@origins", option_command(s, "@origins", &crate::tmux_persist::origins_value(&origins)), Flags::default(), gw);
         self.save_option("@buried_indexes", option_command(s, "@buried_indexes", &crate::tmux_persist::buried_value(&buried)), tolerate, gw);
@@ -1083,6 +1140,38 @@ impl Controller {
                 self.origins.insert(*w, *point);
             }
         }
+    }
+
+    /// Saves the tabs' groups in `@tab_groups`. Windows without a tab (hidden, buried, still
+    /// opening) keep their entries, refreshed from live members of the same group; an entry goes
+    /// when its tab leaves the group or tmux closes the window. Nothing is saved until the attach's
+    /// windows have opened and the session's own groups were read.
+    pub fn save_tab_groups(&mut self, live: &[LiveTab], gw: &mut Gateway) {
+        let Some((s, _)) = self.session.clone() else { return };
+        if !self.initial_opened || !self.groups_loaded || !self.openers.is_empty() || gw.detach_sent() {
+            return;
+        }
+        let mut groups = self.tab_groups.clone();
+        let mut definitions: HashMap<String, crate::tmux_persist::GroupMember> = HashMap::new();
+        for t in live.iter().filter(|t| !self.closed.contains(&t.window)) {
+            match &t.group {
+                Some(g) => {
+                    groups.insert(t.window, g.clone());
+                    definitions.insert(g.id.clone(), g.clone());
+                }
+                None => {
+                    groups.remove(&t.window);
+                }
+            }
+        }
+        for m in groups.values_mut() {
+            if let Some(d) = definitions.get(&m.id) {
+                *m = d.clone();
+            }
+        }
+        self.tab_groups = groups;
+        let cmd = crate::tmux_persist::option_command(s, "@tab_groups", &crate::tmux_persist::tab_groups_value(&self.tab_groups));
+        self.save_option("@tab_groups", cmd, Flags::default(), gw);
     }
 
     /// Sends a saved option's command unless it is the last one sent for it.
@@ -1247,6 +1336,19 @@ impl Controller {
         self.raw.clear();
         self.zoomed.clear();
         self.openers.clear();
+        // The old session's saved tab state must not be written into the new session's options,
+        // which are not read yet.
+        self.per_tab.clear();
+        self.tab_groups.clear();
+        self.closed.clear();
+        self.per_tab_loaded = false;
+        self.groups_loaded = false;
+        self.initial_opened = false;
+        self.killed_window = false;
+        self.tmux_current = None;
+        self.dropped.reset();
+        self.last_saved.remove("@per_tab_settings");
+        self.last_saved.remove("@tab_groups");
         self.open_initial(gw);
         vec![Action::CloseAll]
     }
@@ -1277,8 +1379,8 @@ impl Controller {
         let Some((s, _)) = self.session.clone() else { return };
         let h = tmux_windows::client_height(h, self.status_bar, self.version);
         let format = tmux_windows::detailed_format(self.v());
-        let reqs = [Req::SessionGuid, Req::Ignore, Req::Hidden, Req::Buried, Req::Affinities, Req::PerWindow, Req::PerTab, Req::Origins, Req::Hotkeys, Req::TabColors, Req::ListSessions, Req::ListWindows];
-        let strict = [0usize, 10, 11];
+        let reqs = [Req::SessionGuid, Req::Ignore, Req::Hidden, Req::Buried, Req::Affinities, Req::PerWindow, Req::PerTab, Req::TabGroups, Req::Origins, Req::Hotkeys, Req::TabColors, Req::ListSessions, Req::ListWindows];
+        let strict = [0usize, 11, 12];
         let list = tmux_windows::open_list(s, w, h, &format)
             .into_iter()
             .zip(reqs)
@@ -1317,7 +1419,20 @@ impl Controller {
                 }
             }
             Req::PerWindow => self.per_window = crate::tmux_persist::parse_per_window(if ok { text } else { "" }),
-            Req::PerTab => self.per_tab = crate::tmux_persist::parse_per_tab(if ok { text } else { "" }),
+            Req::PerTab => {
+                self.per_tab = crate::tmux_persist::parse_per_tab(if ok { text } else { "" });
+                self.per_tab_loaded = true;
+            }
+            Req::TabGroups => {
+                let saved = crate::tmux_persist::parse_tab_groups(if ok { text } else { "" });
+                // Windows that share an affinity class open in the same Termurion window.
+                let aff = &self.affinities;
+                self.tab_groups = crate::tmux_persist::confine_groups(&saved, |w| {
+                    let class = aff.class_of(&w.to_string());
+                    (!class.is_empty()).then(|| class.into_iter().collect::<Vec<_>>().join(","))
+                });
+                self.groups_loaded = true;
+            }
             Req::Origins => self.origins = crate::tmux_persist::parse_origins(if ok { text } else { "" }),
             Req::TabColors => {
                 let (colors, red) = crate::tmux_persist::parse_tab_colors(if ok { text } else { "" });
@@ -1504,6 +1619,18 @@ impl Controller {
             }
             Req::ListWindows => {
                 let windows = tmux_windows::parse_windows(text, self.v(), self.tab_bug);
+                // Titles and groups of windows that no longer exist are forgotten (the next save
+                // writes the pruned set).
+                let existing: BTreeSet<u32> = windows.iter().map(|w| w.id).collect();
+                if ok {
+                    self.per_tab.retain(|w, _| existing.contains(w));
+                    self.tab_groups.retain(|w, _| existing.contains(w));
+                }
+                for w in &windows {
+                    if let Some(node) = tmux_layout::parse(&w.layout) {
+                        self.dropped.learned(w.id, &tmux_layout::panes(&node));
+                    }
+                }
                 let initial = tmux_windows::initial(windows, &self.hidden, &mut self.affinities, self.prefs.open_in, self.prefs.limit);
                 if let Some((t, x)) = initial.notify {
                     out.push(Action::Notify(t, x));
@@ -1511,6 +1638,7 @@ impl Controller {
                 }
                 if initial.open.is_empty() {
                     gw.accept_notifications();
+                    self.initial_opened = true;
                     out.push(Action::InitialWindowsOpened);
                 }
                 self.initial_pending = initial.open.len();
@@ -1525,12 +1653,16 @@ impl Controller {
                     out.extend(self.open_window(w, true, false, gw));
                 }
             }
-            Req::DisplayOne => {
-                if let Some(w) = tmux_windows::parse_windows(text, self.v(), self.tab_bug).into_iter().next()
-                    && !self.windows.contains_key(&w.id) && !self.openers.values().any(|o| o.window.id == w.id) {
+            Req::DisplayOne(window) => {
+                if let Some(w) = tmux_windows::parse_windows(text, self.v(), self.tab_bug).into_iter().next() {
+                    self.note_current_from_display(&w);
+                    if !self.windows.contains_key(&w.id) && !self.openers.values().any(|o| o.window.id == w.id) {
                         let anonymous = !self.intentional.remove(&w.id);
                         out.extend(self.open_window(w, false, anonymous, gw));
                     }
+                }
+                // The opener, if any, has registered its panes, so they keep being scanned.
+                self.dropped.stopped_awaiting(window);
             }
             Req::Capture { opener, pane, part } => {
                 let Some(o) = self.openers.get_mut(&opener) else { return Some(out) };
@@ -1551,7 +1683,7 @@ impl Controller {
                 if o.waiting == 0 {
                     let o = self.openers.remove(&opener).expect("opener");
                     let initial = o.initial && o.update.is_none() && !o.unpause;
-                    let action = self.finish_opener(o);
+                    let action = self.finish_opener(o, gw);
                     if let Action::Open { window, .. } = &action {
                         let w = window.id;
                         self.watch_window(w, gw);
@@ -1574,6 +1706,7 @@ impl Controller {
                     if initial && self.initial_pending > 0 {
                         self.initial_pending -= 1;
                         if self.initial_pending == 0 {
+                            self.initial_opened = true;
                             out.push(Action::InitialWindowsOpened);
                         }
                     }
@@ -1589,6 +1722,7 @@ impl Controller {
         let format = tmux_state::format();
         let mut list = Vec::new();
         for &p in panes {
+            self.dropped.will_open(p);
             let cmds = tmux_windows::capture_list(p, self.prefs.max_history, self.version, self.pause_mode, &format);
             let parts = [Part::Primary, Part::Alt, Part::State, Part::Pending, Part::Other];
             for (i, cmd) in cmds.into_iter().enumerate() {
@@ -1658,7 +1792,8 @@ impl Controller {
         tmux_layout::border_status(node, b == Some("top"), b == Some("bottom"), h)
     }
 
-    fn finish_opener(&mut self, mut o: Opener) -> Action {
+    fn finish_opener(&mut self, mut o: Opener, gw: &mut Gateway) -> Action {
+        let mut changed: Vec<(u32, BTreeMap<String, String>)> = Vec::new();
         let sizes: HashMap<u32, (u32, u32)> = tmux_layout::sizes(&o.node).into_iter().map(|(p, w, h)| (p, (w, h))).collect();
         let tab_bug = self.tab_bug;
         let panes: Vec<PaneOpen> = o
@@ -1668,11 +1803,34 @@ impl Controller {
                 let c = o.captured.remove(&p).unwrap_or_default();
                 let (w, h) = sizes.get(&p).copied().unwrap_or((80, 24));
                 let state = tmux_state::parse(&c.state, p, tab_bug);
-                let user_vars = crate::tmux_persist::parse_user_vars(&c.user_vars);
+                let mut user_vars = crate::tmux_persist::parse_user_vars(&c.user_vars);
+                // What the shell set while the pane opened is newer than what was fetched. It is
+                // saved to tmux and runs once the screen is restored.
+                let kept = self.dropped.take(p);
+                let before = user_vars.clone();
+                for (name, value) in kept.user_vars {
+                    match value {
+                        Some(v) => {
+                            user_vars.insert(name, v);
+                        }
+                        None => {
+                            user_vars.remove(&name);
+                        }
+                    }
+                }
+                if user_vars != before {
+                    changed.push((p, user_vars.clone()));
+                }
                 self.user_vars.insert(p, user_vars.clone());
-                PaneOpen { pane: p, w, h, restore: tmux_state::restore_bytes(&state, &c.primary, &c.alt, h as usize), pending: c.pending, user_vars, active: state.active() }
+                PaneOpen { pane: p, w, h, restore: tmux_state::restore_bytes(&state, &c.primary, &c.alt, h as usize), pending: c.pending, user_vars, active: state.active(), deferred: kept.bytes }
             })
             .collect();
+        self.dropped.finished(&o.panes);
+        for (p, vars) in changed {
+            if self.v() >= 3.1 {
+                gw.send(&crate::tmux_persist::user_vars_command(p, &crate::tmux_persist::user_vars_value(&vars)), None, Flags { tolerate: true, ..Default::default() });
+            }
+        }
         let all = tmux_layout::panes(&o.node);
         if o.unpause {
             return Action::Unpaused(panes);
@@ -1688,7 +1846,10 @@ impl Controller {
                 let open: Vec<u32> = self.windows.keys().copied().collect();
                 let place = tmux_windows::place(o.window.id, &self.affinities, &open, self.prefs.prevent_tab, o.initial, o.anonymous, self.prefs.open_in, self.prefs.anonymous_location);
                 self.windows.insert(o.window.id, all);
-                Action::Open { window: o.window, node: o.node, panes, place }
+                // A window tmux made on its own opens behind the selected tab unless tmux made it
+                // the session's current one, so `new-window -d` does not take focus.
+                let background = !o.initial && o.anonymous && self.tmux_current != Some(o.window.id);
+                Action::Open { window: o.window, node: o.node, panes, place, background, initial: o.initial }
             }
         }
     }
@@ -1715,6 +1876,9 @@ impl Controller {
                 if let Some(m) = &mut self.monitor {
                     m.set_latency(pane, latency_ms as f64 / 1000.0, self.clock);
                 }
+                // A pane still opening has no screen yet: what only Termurion keeps is read from
+                // its output (free when nothing is opening).
+                self.dropped.dropped(pane, &data);
                 if self.window_of(pane).is_some() {
                     if data.contains(&b'\n') {
                         self.pane_event(pane, PaneEvent::LineFeed, gw);
@@ -1723,6 +1887,7 @@ impl Controller {
                 }
             }
             Note::Output { pane, data } => {
+                self.dropped.dropped(pane, &data);
                 if self.window_of(pane).is_some() {
                     if data.contains(&b'\n') {
                         self.pane_event(pane, PaneEvent::LineFeed, gw);
@@ -1747,8 +1912,12 @@ impl Controller {
             Note::LayoutChange { window, layout, zoomed, visible } => return self.layout_changed(window, &layout, zoomed, visible.as_deref(), true, gw),
             Note::WindowAdd(window) => {
                 self.windows_changed();
+                // A window that left the session and came back with its id (move-window,
+                // link-window) is not a closed one.
+                self.closed.remove(&window);
                 if !self.windows.contains_key(&window) && !self.hidden.contains(&window) {
-                    let t = self.tag(Req::DisplayOne);
+                    self.dropped.awaiting_layout(window);
+                    let t = self.tag(Req::DisplayOne(window));
                     let format = tmux_windows::detailed_format(self.v());
                     gw.send(&format!("display -p -F {format} -t @{window}"), Some(t), Flags { tolerate: true, ..Default::default() });
                 }
@@ -1792,8 +1961,13 @@ impl Controller {
                 }
             }
             Note::SessionWindowChanged { session, window } => {
-                if self.session.as_ref().is_some_and(|(s, _)| *s == session) && self.windows.contains_key(&window) {
-                    return vec![Action::SelectWindow(window)];
+                if self.session.as_ref().is_some_and(|(s, _)| *s == session) {
+                    // tmux's own word on its current window, before anything can ignore it. When it
+                    // makes a window without -d this comes just before %window-add.
+                    self.tmux_current = Some(window);
+                    if self.windows.contains_key(&window) {
+                        return vec![Action::SelectWindow(window)];
+                    }
                 }
             }
             _ => {}
@@ -1803,7 +1977,13 @@ impl Controller {
 
     /// `notified`: it came as `%layout-change`, not from a list we asked for.
     fn layout_changed(&mut self, window: u32, layout: &str, zoomed: Option<bool>, visible: Option<&str>, notified: bool, gw: &mut Gateway) -> Vec<Action> {
-        let Some(old) = self.windows.get(&window).cloned() else { return Vec::new() };
+        let Some(old) = self.windows.get(&window).cloned() else {
+            // A hidden window's layout still tells which panes tmux has made.
+            if let Some(node) = tmux_layout::parse(layout) {
+                self.dropped.learned(window, &tmux_layout::panes(&node));
+            }
+            return Vec::new();
+        };
         // Whenever tmux resizes a zoomed window, even to its own size, it unzooms it, says so, and
         // zooms it again. Fitting to the transient layout would ask for a size that suits the
         // unzoomed panes, and the zoomed one would ask for another, for ever. So ask for the
@@ -1816,6 +1996,7 @@ impl Controller {
             return vec![Action::Abort(format!("Error parsing layout {layout}"))];
         };
         self.layout_driven = true;
+        self.dropped.learned(window, &tmux_layout::panes(&node));
         match zoomed {
             Some(true) => self.zoomed.insert(window),
             Some(false) => self.zoomed.remove(&window),
@@ -1857,7 +2038,11 @@ impl Controller {
     /// tmux's window is gone: its tab closes (or its open was still waiting).
     fn window_closed(&mut self, window: u32, gw: &mut Gateway) -> Vec<Action> {
         self.windows_changed();
-        self.openers.retain(|_, o| o.window.id != window);
+        self.drop_openers_of(window);
+        // Its title and group are forgotten, and a tab still going away must not save them back.
+        self.per_tab.remove(&window);
+        self.closed.insert(window);
+        self.tab_groups.remove(&window);
         self.zoomed.remove(&window);
         self.raw.remove(&window);
         self.unwatch_window(window, gw);
@@ -1866,6 +2051,37 @@ impl Controller {
         }
         // Never opened (or never will): no tab to close, but the app may be waiting.
         vec![Action::Abandoned(window)]
+    }
+
+    /// A display reply's `window_active`, trusted only when it describes our session (a window
+    /// can be linked into several).
+    fn note_current_from_display(&mut self, w: &Window) {
+        if self.session.as_ref().is_none_or(|(_, n)| *n != w.session) {
+            return;
+        }
+        if w.active {
+            self.tmux_current = Some(w.id);
+        } else if self.tmux_current == Some(w.id) {
+            // tmux has since moved on to a window we have not heard about yet.
+            self.tmux_current = None;
+        }
+    }
+
+    /// Whether tmux is expected to end control mode soon: a detach went out, or a window kill went
+    /// out and no hidden window keeps the session alive. A buried gateway comes back then, so the
+    /// app must not quit for having no windows in the meantime.
+    pub fn exit_expected(&self, gw: &Gateway) -> bool {
+        gw.detach_sent() || (self.killed_window && self.hidden.is_empty() && self.buried.values().all(Vec::is_empty))
+    }
+
+    /// The openers waiting on `window` end, and its panes are no longer being opened.
+    fn drop_openers_of(&mut self, window: u32) {
+        let gone: Vec<u64> = self.openers.iter().filter(|(_, o)| o.window.id == window).map(|(k, _)| *k).collect();
+        for k in gone {
+            if let Some(o) = self.openers.remove(&k) {
+                self.dropped.finished(&o.panes);
+            }
+        }
     }
 
     /// A monitor's new value: an action, or (the clipboard options) a level kept here.
@@ -1967,7 +2183,7 @@ mod tests {
         r.answer(Some(""));
         let list = r.sent();
         assert!(list.starts_with("show -v -q -t $0 @iterm2_id; refresh-client -C 80,24; "), "{list}");
-        for _ in 0..11 {
+        for _ in 0..12 {
             assert!(r.answer(Some("")).is_empty());
         }
         assert!(r.answer(Some(ONE_PANE)).is_empty(), "captures come first");
@@ -2269,7 +2485,7 @@ mod tests {
         let mut r = Rig::with_version(v);
         r.lines(&["%session-changed $0 main"]);
         r.answer(Some(""));
-        for _ in 0..11 {
+        for _ in 0..12 {
             r.answer(Some(""));
         }
         r.answer(Some(ONE_PANE));
@@ -2310,19 +2526,236 @@ mod tests {
     }
 
     /// A 3.1 attach whose option replies are given: buried, affinities, per-window,
-    /// per-tab, origins, tab colors.
-    fn attached_with(options: [&str; 6]) -> (Rig, Vec<Action>) {
+    /// per-tab, tab groups, origins, tab colors.
+    fn attached_with(options: [&str; 7]) -> (Rig, Vec<Action>) {
         let mut r = Rig::new();
         r.lines(&["%session-changed $0 main"]);
         r.answer(Some(""));
-        let [buried, aff, pw, pt, origins, colors] = options;
+        let [buried, aff, pw, pt, groups, origins, colors] = options;
         let mut out = Vec::new();
-        for reply in ["", "", "", buried, aff, pw, pt, origins, "", colors, ""] {
+        for reply in ["", "", "", buried, aff, pw, pt, groups, origins, "", colors, ""] {
             out.extend(r.answer(Some(reply)));
         }
         r.answer(Some(ONE_PANE));
         r.sent();
         (r, out)
+    }
+
+    /// tmux says whether a window it made on its own became current: `new-window -d` does not
+    /// take the selection, a plain `new-window` does (iTerm2 d5b299707).
+    #[test]
+    fn new_window_d_opens_a_background_tab() {
+        let row = |session: &str, active: u8| format!("{session}\t@4\tzsh\t80\t24\tb25d,80x24,0,0,6\t\t{active}\tb25d,80x24,0,0,6\toff");
+        let open = |r: &mut Rig| {
+            for _ in 0..4 {
+                r.answer(Some(""));
+            }
+            r.answer(Some(""))
+        };
+        // -d: no %session-window-changed, and the display reply says it is not active.
+        let mut r = opened();
+        r.sent();
+        r.lines(&["%window-add @4"]);
+        r.answer(Some(&row("main", 0)));
+        let a = open(&mut r);
+        assert!(matches!(&a[..], [Action::Open { window, background: true, initial: false, .. }] if window.id == 4), "{a:?}");
+        // No -d: tmux made it current first.
+        let mut r = opened();
+        r.sent();
+        r.lines(&["%session-window-changed $0 @4", "%window-add @4"]);
+        r.answer(Some(&row("main", 1)));
+        let a = open(&mut r);
+        assert!(matches!(&a[..], [Action::Open { background: false, .. }]), "{a:?}");
+        // The notification alone is enough, and so is the display reply alone.
+        let mut r = opened();
+        r.sent();
+        r.lines(&["%session-window-changed $0 @4", "%window-add @4"]);
+        r.answer(Some(&row("main", 0)));
+        let a = open(&mut r);
+        assert!(matches!(&a[..], [Action::Open { background: true, .. }]), "a display reply that says inactive wins: tmux moved on");
+        let mut r = opened();
+        r.sent();
+        r.lines(&["%window-add @4"]);
+        r.answer(Some(&row("main", 1)));
+        let a = open(&mut r);
+        assert!(matches!(&a[..], [Action::Open { background: false, .. }]), "{a:?}");
+        // A window linked into another session: its row describes that session, so it says nothing.
+        let mut r = opened();
+        r.sent();
+        r.lines(&["%window-add @4"]);
+        r.answer(Some(&row("other", 1)));
+        let a = open(&mut r);
+        assert!(matches!(&a[..], [Action::Open { background: true, .. }]), "{a:?}");
+        // A window of another session's change is not ours.
+        let mut r = opened();
+        r.sent();
+        r.lines(&["%session-window-changed $7 @4", "%window-add @4"]);
+        r.answer(Some(&row("main", 0)));
+        assert!(matches!(&open(&mut r)[..], [Action::Open { background: true, .. }]));
+        // The attach's own windows, and one Termurion asked for, never open behind.
+        let mut r = opened();
+        r.sent();
+        r.ctl.new_window(Some(0), &crate::tmux_edits::Dir::Home, None, &mut r.gw);
+        r.answer(Some("@7"));
+        r.lines(&["%window-add @7"]);
+        r.answer(Some("main\t@7\tzsh\t80\t24\tb25d,80x24,0,0,9\t\t0\tb25d,80x24,0,0,9\toff"));
+        let a = open(&mut r);
+        assert!(matches!(&a[..], [Action::Open { background: false, .. }]), "{a:?}");
+    }
+
+    /// A pane's shell sets a variable while the pane opens: the dropped output is read, the value
+    /// replaces the stale one, tmux holds it, and the pane runs it once restored (d2de7d6a4).
+    #[test]
+    fn user_vars_reported_while_opening_are_kept() {
+        let mut r = opened();
+        r.sent();
+        r.lines(&["%layout-change @0 8205,80x24,0,0{40x24,0,0,0,39x24,41,0,1} 8205,80x24,0,0{40x24,0,0,0,39x24,41,0,1} *"]);
+        r.lines(&["%output %1 \\033]1337;SetUserVar=host=b2xk\\007\\033]1337;SetUserVar=host=aGVsbG8=\\007plain\\033]1337;CurrentDir=/tmp\\007"]);
+        r.lines(&["%output %9 \\033]1337;SetUserVar=host=bm8=\\007"]);
+        r.sent();
+        r.answer(Some(""));
+        r.answer(Some(""));
+        r.answer(Some("pane_id=%1\tpane_active=1"));
+        r.answer(Some(""));
+        // The fetched @uservars is stale.
+        let a = r.answer(Some("u_757365722e686f73743d6f6c64"));
+        let [Action::Relayout { added, .. }, ..] = &a[..] else { panic!("{a:?}") };
+        assert_eq!(added[0].user_vars.get("user.host").map(String::as_str), Some("hello"));
+        assert_eq!(added[0].deferred, b"\x1b]1337;SetUserVar=host=aGVsbG8=\x1b\\\x1b]1337;CurrentDir=/tmp\x1b\\");
+        let saved = r.sent();
+        assert!(saved.contains("set -p -t %1 @uservars"), "tmux holds the new value: {saved}");
+        assert_eq!(r.ctl.user_vars[&1]["user.host"], "hello");
+        // A pane tmux made that is not opening was ignored, and the scan ended with the open.
+        r.lines(&["%output %1 \\033]1337;SetUserVar=host=bGF0ZQ==\\007"]);
+        assert_eq!(r.ctl.dropped.take(1), crate::tmux_dropped::Kept::default());
+    }
+
+    /// Titles and groups are one session's: a hidden window keeps its title, a closed one loses it,
+    /// windows that no longer exist are pruned on attach, and nothing of an old session reaches a
+    /// new one before the new one's own were read (iTerm2 cb2749b60 3ec44777a).
+    #[test]
+    fn custom_titles_and_groups_stay_per_session() {
+        use crate::tmux_persist::{encode_option, GroupMember};
+        let g = |name: &str| GroupMember { id: "G".into(), name: Some(name.into()), color: None, collapsed: false };
+        let groups = crate::tmux_persist::tab_groups_value(&[(0, g("Mine")), (9, g("Mine"))].into());
+        let (mut r, _) = attached_with(["", "", "", &encode_option("0:t=bG9ncw==;5:t=Z29uZQ==", "T_"), &encode_option(&groups, "g_"), "", ""]);
+        for _ in 0..6 {
+            r.answer(Some(""));
+        }
+        r.sent();
+        let titles = |sent: &str| sent.split("@per_tab_settings \"").nth(1).and_then(|t| t.split('"').next()).map(|t| crate::tmux_windows::decode_option(t, "T_"));
+        let group = |sent: &str| sent.split("@tab_groups \"").nth(1).and_then(|t| t.split('"').next()).map(|t| crate::tmux_persist::parse_tab_groups(t));
+        // Every command sent is answered, as tmux does, so the next reply is the next command's.
+        let take = |r: &mut Rig| {
+            let sent = r.sent();
+            for _ in 0..sent.matches('\r').count() {
+                r.answer(Some(""));
+            }
+            sent
+        };
+        // The windows that no longer exist (@5, @9) were pruned on attach; @0 opened.
+        let state = |windows: Vec<u32>, titles: Vec<(u32, String)>| [GroupState { terminal: "pty-1".into(), windows, origin: (0, 0), size: None, tab_titles: titles }];
+        // Hidden: no tab for @0, and its title stays.
+        r.ctl.save_window_state(&state(vec![], vec![]), &mut r.gw);
+        assert_eq!(titles(&take(&mut r)).as_deref(), Some("0:t=bG9ncw=="), "@5 pruned, @0 kept");
+        // A tab brings it back with a new title; a tab without one removes the entry.
+        r.ctl.save_window_state(&state(vec![0], vec![(0, "new".into())]), &mut r.gw);
+        assert_eq!(titles(&take(&mut r)).as_deref(), Some("0:t=bmV3"));
+        r.ctl.save_window_state(&state(vec![0], vec![]), &mut r.gw);
+        assert_eq!(titles(&take(&mut r)).as_deref(), Some(""), "an open tab decides");
+        // Groups: the window without a tab keeps its entry (@9 was pruned), a rename is saved.
+        assert!(r.ctl.initial_opened, "the attach finished");
+        r.ctl.save_tab_groups(&[], &mut r.gw);
+        assert_eq!(group(&take(&mut r)).map(|m| m.keys().copied().collect::<Vec<_>>()), Some(vec![0]));
+        r.ctl.save_tab_groups(&[LiveTab { window: 0, group: Some(g("Renamed")) }], &mut r.gw);
+        assert_eq!(group(&take(&mut r)).map(|m| m[&0].name.clone()), Some(Some("Renamed".to_string())));
+        // tmux closes the window: its title and group go, and a tab still going away cannot save
+        // them back.
+        r.ctl.save_window_state(&state(vec![0], vec![(0, "new".into())]), &mut r.gw);
+        take(&mut r);
+        r.lines(&["%window-close @0"]);
+        take(&mut r);
+        r.ctl.save_window_state(&state(vec![0], vec![(0, "new".into())]), &mut r.gw);
+        assert_eq!(titles(&take(&mut r)).as_deref(), Some(""));
+        r.ctl.save_tab_groups(&[LiveTab { window: 0, group: Some(g("Renamed")) }], &mut r.gw);
+        assert_eq!(group(&take(&mut r)).map(|m| m.len()), Some(0));
+        // It comes back with the same id (move-window): its changes are saved again.
+        r.lines(&["%window-add @0"]);
+        take(&mut r);
+        r.ctl.save_window_state(&state(vec![0], vec![(0, "again".into())]), &mut r.gw);
+        assert_eq!(titles(&take(&mut r)).as_deref(), Some("0:t=YWdhaW4="));
+        // The client moves to another session: its old titles and groups are gone, and nothing is
+        // saved until the new session's were read.
+        r.lines(&["%session-changed $2 other"]);
+        r.answer(Some(""));
+        r.ctl.save_window_state(&state(vec![], vec![(0, "old".into())]), &mut r.gw);
+        r.ctl.save_tab_groups(&[LiveTab { window: 0, group: Some(g("Old")) }], &mut r.gw);
+        let sent = r.sent();
+        assert!(!sent.contains("set -t $2 @per_tab_settings") && !sent.contains("set -t $2 @tab_groups"), "{sent}");
+        let mine = encode_option("1:t=bWluZQ==", "T_");
+        for reply in ["", "", "", "", "", "", mine.as_str(), "", "", "", "", ""] {
+            r.answer(Some(reply));
+        }
+        r.ctl.save_window_state(&state(vec![], vec![]), &mut r.gw);
+        assert_eq!(titles(&r.sent()).as_deref(), Some("1:t=bWluZQ=="), "only the new session's, and its hidden window's title kept");
+    }
+
+    /// Groups are saved as `@tab_groups` and read back with the tabs on the next attach; a group
+    /// an older Termurion split across windows stays with the window holding most of it.
+    #[test]
+    fn tab_groups_come_back_after_reattach() {
+        use crate::tmux_persist::{confine_groups, encode_option, parse_tab_groups, tab_groups_value, GroupMember};
+        let m = |id: &str, name: Option<&str>, color: Option<(u8, u8, u8)>, collapsed: bool| GroupMember { id: id.into(), name: name.map(str::to_string), color, collapsed };
+        // The encoding round trips and is the same whatever the order of the map.
+        let all = std::collections::BTreeMap::from([(1, m("A", Some("Build \u{201c}server\u{201d}"), Some((255, 0, 0)), true)), (2, m("A", Some("Build \u{201c}server\u{201d}"), Some((255, 0, 0)), true)), (5, m("B", None, None, false))]);
+        let text = tab_groups_value(&all);
+        assert_eq!(parse_tab_groups(&encode_option(&text, "g_")), all);
+        assert_eq!(text, r##"{"groups":{"A":{"collapsed":true,"color":"#ff0000","name":"Build “server”"},"B":{"collapsed":false}},"tabs":{"1":"A","2":"A","5":"B"}}"##.replace("\\u201c", "\u{201c}").replace("\\u201d", "\u{201d}"));
+        assert_eq!(tab_groups_value(&Default::default()), "");
+        assert!(parse_tab_groups("not json").is_empty() && parse_tab_groups("[1,2]").is_empty());
+        let skipped = parse_tab_groups(r#"{"groups":{"A":{"collapsed":false}},"tabs":{"1":"A","2":"Z","x":"A"}}"#);
+        assert_eq!(skipped.keys().copied().collect::<Vec<_>>(), vec![1], "an unknown group, a bad id");
+        // A member an older Termurion moved into another window leaves; a tie goes to the lowest id.
+        let key = |k: &'static [(u32, &'static str)]| move |w: u32| k.iter().find(|(x, _)| *x == w).map(|(_, v)| v.to_string());
+        let three = std::collections::BTreeMap::from([(1, m("A", None, None, false)), (2, m("A", None, None, false)), (3, m("A", None, None, false))]);
+        let kept = confine_groups(&three, key(&[(1, "w1"), (2, "w1"), (3, "w2")]));
+        assert_eq!(kept.keys().copied().collect::<Vec<_>>(), vec![1, 2]);
+        let tie = std::collections::BTreeMap::from([(4, m("A", None, None, false)), (7, m("A", None, None, false))]);
+        assert_eq!(confine_groups(&tie, key(&[(4, "w2"), (7, "w1")])).keys().copied().collect::<Vec<_>>(), vec![4]);
+        let unknown = std::collections::BTreeMap::from([(1, m("A", None, None, false)), (9, m("A", None, None, false))]);
+        assert_eq!(confine_groups(&unknown, key(&[(1, "w1")])).len(), 2, "a window with no known place is left alone");
+        // On attach the window's group is read and handed to its tab as it opens.
+        let saved = tab_groups_value(&std::collections::BTreeMap::from([(0, m("G", Some("Build"), Some((0, 128, 255)), true))]));
+        let (mut r, out) = attached_with(["", "", "", "", &encode_option(&saved, "g_"), "", ""]);
+        assert!(out.is_empty());
+        let mut acts = Vec::new();
+        for _ in 0..6 {
+            acts.extend(r.answer(Some("")));
+        }
+        assert!(matches!(acts.last(), Some(Action::InitialWindowsOpened)), "{acts:?}");
+        assert_eq!(r.ctl.restore_of(0, &[0]).tab_group, Some(m("G", Some("Build"), Some((0, 128, 255)), true)));
+        // Saving: unchanged sends nothing, a change is written, and it reads back.
+        r.sent();
+        let live = |g: Option<GroupMember>| [LiveTab { window: 0, group: g }];
+        r.ctl.save_tab_groups(&live(Some(m("G", Some("Build"), Some((0, 128, 255)), true))), &mut r.gw);
+        assert_eq!(r.sent(), format!("{}\r", crate::tmux_persist::option_command(0, "@tab_groups", &saved)), "the first save writes what is there");
+        r.ctl.save_tab_groups(&live(Some(m("G", Some("Build"), Some((0, 128, 255)), true))), &mut r.gw);
+        assert_eq!(r.sent(), "");
+        r.ctl.save_tab_groups(&live(Some(m("G", Some("Build"), Some((0, 128, 255)), false))), &mut r.gw);
+        let sent = r.sent();
+        let value = sent.split('"').nth(1).unwrap();
+        assert!(!parse_tab_groups(value)[&0].collapsed, "{sent}");
+        r.ctl.save_tab_groups(&live(None), &mut r.gw);
+        assert!(r.sent().contains("@tab_groups \"g_\""), "leaving the group removes its entry");
+    }
+
+    /// A tmux window shown before the attach finished is not saved over what tmux holds.
+    #[test]
+    fn groups_are_not_saved_before_the_attach_finishes() {
+        let mut r = attached();
+        r.sent();
+        r.ctl.save_tab_groups(&[], &mut r.gw);
+        assert_eq!(r.sent(), "", "windows are still opening");
     }
 
     #[test]
@@ -2347,7 +2780,7 @@ mod tests {
         r.answer(Some("%0\n%1"));
         assert_eq!(r.sent(), format!("{}\r", crate::tmux_persist::option_command(0, "@tab_colors", "0=#ff8000")));
         let enc = |p: &str, t: &str| crate::tmux_persist::encode_option(t, p);
-        let (mut a, out) = attached_with(["", "0,pty-1", &enc("w_", "pty-1:size={800, 600}"), &enc("T_", "0:t=bG9ncw=="), &enc("o_", "0:100,50"), &enc("t_", "0=#ff8000 9=p3#ffff00000000")]);
+        let (mut a, out) = attached_with(["", "0,pty-1", &enc("w_", "pty-1:size={800, 600}"), &enc("T_", "0:t=bG9ncw=="), "", &enc("o_", "0:100,50"), &enc("t_", "0=#ff8000 9=p3#ffff00000000")]);
         assert!(out.contains(&Action::RedTabColors), "{out:?}");
         let got = a.ctl.restore_of(0, &[0]);
         assert_eq!(got.settings.and_then(|s| s.size), Some(crate::tmux_persist::WinSize::Size(800, 600)));
@@ -2365,7 +2798,7 @@ mod tests {
         let mut r = Rig::new();
         r.lines(&["%session-changed $0 main"]);
         r.answer(Some(""));
-        for reply in ["", "", "", "", "", "", "", "", held.as_str(), "", ""] {
+        for reply in ["", "", "", "", "", "", "", "", "", held.as_str(), "", ""] {
             r.answer(Some(reply));
         }
         r.answer(Some(ONE_PANE));
@@ -3146,5 +3579,24 @@ mod tests {
         r.answer(Some(""));
         r.ctl.move_divider(0, &[1], 3, true, &mut r.gw);
         assert!(r.sent().starts_with("display -p -t @0 -F"));
+    }
+
+    /// tmux is expected to end control mode after a detach, or after a kill-window when no hidden
+    /// window keeps the session: a buried gateway then comes back (iTerm2 8bf82e429).
+    #[test]
+    fn exit_is_expected_after_a_detach_or_the_last_kill() {
+        let mut r = opened();
+        assert!(!r.ctl.exit_expected(&r.gw));
+        r.ctl.kill_window(0, &mut r.gw);
+        assert!(r.ctl.exit_expected(&r.gw), "the kill took the last window");
+        r.lines(&["%session-changed $2 other"]);
+        assert!(!r.ctl.exit_expected(&r.gw), "another session is a new start");
+        let mut r = opened();
+        r.ctl.hidden.insert(5);
+        r.ctl.kill_window(0, &mut r.gw);
+        assert!(!r.ctl.exit_expected(&r.gw), "a hidden window keeps the session alive");
+        let mut r = opened();
+        r.gw.detach();
+        assert!(r.ctl.exit_expected(&r.gw), "a detach went out");
     }
 }

@@ -168,6 +168,19 @@ pub const RESTART_BAR: &str = "session-end-restart";
 pub const STORM_BAR: &str = "session-end-storm";
 pub const TMUX_CLOSE_BAR: &str = "session-end-tmux-close";
 
+/// The panes that hear the answer to "Close tmux windows after detaching?" (iTerm2 6f5030ecb):
+/// each one whose bar asks it, which only a tmux window left open by a detach does, and the one
+/// answered. The gateway (a plain shell again after the detach) and every other session never
+/// asked, so Always never closes them.
+pub fn tmux_close_askers(bars: &std::collections::HashMap<u64, crate::infobar::Bars>, answered: u64) -> Vec<u64> {
+    let mut asking: Vec<u64> = bars.iter().filter(|(_, b)| b.has(TMUX_CLOSE_BAR)).map(|(p, _)| *p).collect();
+    if !asking.contains(&answered) {
+        asking.push(answered);
+    }
+    asking.sort_unstable();
+    asking
+}
+
 /// The words of the end message: the custom text (Advanced) when set, for every message as
 /// iTerm2 does (`appendBrokenPipeMessage:`, `PS:4525`); else the message's own words, `finished`
 /// being the Advanced "finished" text.
@@ -642,5 +655,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Always, answered for one tmux window left open by a detach, closes the windows that asked
+    /// and nothing else: not the gateway (a plain shell again), not unrelated sessions (iTerm2 6f5030ecb).
+    #[test]
+    fn always_closes_only_windows_the_detach_left() {
+        use super::*;
+        use crate::infobar::{Bar, Bars};
+        let asking = || {
+            let mut b = Bars::default();
+            b.push(Bar { id: TMUX_CLOSE_BAR.into(), text: TMUX_CLOSE_QUESTION.into(), buttons: vec![ALWAYS.into(), NEVER.into()], important: true });
+            b
+        };
+        let other = || {
+            let mut b = Bars::default();
+            b.push(Bar { id: RESTART_BAR.into(), text: RESTART_OFFER.into(), buttons: vec![RESTART.into()], important: true });
+            b
+        };
+        let mut bars = std::collections::HashMap::new();
+        bars.insert(1, Bars::default());
+        bars.insert(2, asking());
+        bars.insert(3, asking());
+        bars.insert(4, other());
+        bars.insert(5, Bars::default());
+        assert_eq!(tmux_close_askers(&bars, 2), vec![2, 3], "the gateway (1), a session with another question (4) and a bare one (5) stay");
+        assert_eq!(tmux_close_askers(&bars, 3), vec![2, 3]);
+        // The answered pane counts even when its bar already went.
+        bars.insert(3, Bars::default());
+        assert_eq!(tmux_close_askers(&bars, 3), vec![2, 3]);
     }
 }

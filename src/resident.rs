@@ -31,6 +31,15 @@ pub fn after_last_window(restoring: bool, terminals_left: usize, interacted: boo
     }
 }
 
+/// Closing the last tmux window can detach or kill the session before its `%exit` is handled. A
+/// buried tmux gateway then comes back as a window when tmux exits, so Termurion must not quit
+/// out from under it (iTerm2 8bf82e429, issue 12644). `returning`: auto-hiding the gateway is on and
+/// a buried gateway's controller expects tmux to exit. A gateway that is merely buried (its
+/// windows were hidden) does not come back on its own, so it does not count.
+pub fn defer_for_buried_gateway(decision: AfterLast, returning: bool) -> AfterLast {
+    if returning { AfterLast::StayResident } else { decision }
+}
+
 /// Where the resident icon stands. Windows and macOS always say `Up`: their rules never change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
@@ -275,5 +284,20 @@ mod tests {
         assert_eq!(downloads_dir("", known(), &all), known(), "an empty override");
         assert_eq!(downloads_dir("", known(), &|_: &Path| false), None, "a known folder that is not writable (the caller uses the profile folder)");
         assert_eq!(downloads_dir("", None, &all), None, "no known folder");
+    }
+
+    /// Closing the last tmux window with Detach or Kill must not quit while the buried gateway is
+    /// about to come back (iTerm2 8bf82e429).
+    #[test]
+    fn quit_waits_for_a_buried_gateway() {
+        assert_eq!(defer_for_buried_gateway(AfterLast::Quit, true), AfterLast::StayResident);
+        assert_eq!(defer_for_buried_gateway(AfterLast::Quit, false), AfterLast::Quit, "a gateway that is merely buried does not count");
+        assert_eq!(defer_for_buried_gateway(AfterLast::StayResident, false), AfterLast::StayResident);
+        // The last window of every kind closed, the setting on, and tmux told to go: stay.
+        let decision = after_last_window(false, 0, true, S(100), 10.0, true);
+        assert_eq!(decision, AfterLast::Quit);
+        assert_eq!(defer_for_buried_gateway(decision, true), AfterLast::StayResident);
+        let ui = include_str!("app/resident_ui.rs");
+        assert!(ui.contains("resident::defer_for_buried_gateway(decision, returning)") && ui.contains("self.buried.contains(*g) && t.ctl.exit_expected(&t.gw)") && ui.contains("\"AutoHideTmuxClientSession\""));
     }
 }

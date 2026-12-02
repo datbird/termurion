@@ -38,7 +38,7 @@ impl App {
     fn tmux_dash_retarget(&mut self, gw: Option<PaneId>) {
         self.tmux_dash_gw = gw;
         if let Some(w) = self.tmux_dash.as_mut() {
-            w.selected_session = None;
+            w.reset_selection();
         }
         if let Some(gw) = gw {
             let clock = self.started.elapsed().as_secs_f64();
@@ -89,7 +89,10 @@ impl App {
             data.sessions = t.ctl.sessions.iter().map(|(id, name)| model::SessionRow { id: *id, name: name.clone() }).collect();
             data.attached = t.ctl.session.as_ref().map(|(s, _)| *s);
             data.psmux = t.ctl.psmux;
+            let others: Vec<model::Other> = self.tmux.iter().filter(|(g, _)| Some(**g) != self.tmux_dash_gw).map(|(_, o)| model::Other { server_pid: o.hs.server_pid, local: o.ctl.server_local, session: o.ctl.session.as_ref().map(|(s, _)| *s) }).collect();
+            data.others = model::attached_by_others((t.hs.server_pid, t.ctl.server_local), &others);
             let s = selected.or(data.attached);
+            data.loading = s.is_some_and(|s| t.ctl.windows_loading(s));
             data.windows = s
                 .and_then(|s| t.ctl.session_windows.get(&s))
                 .map(|rows| rows.iter().map(|w| model::WindowRow { open: data.attached == s && t.ctl.windows.contains_key(&w.id), ..w.clone() }).collect())
@@ -98,6 +101,16 @@ impl App {
         if let Some(w) = self.tmux_dash.as_mut()
             && w.data != data {
                 w.set_data(data);
+            }
+        // The selection followed the attached session: its windows are listed too (iTerm2's
+        // selectedSessionDidChange).
+        let clock = self.started.elapsed().as_secs_f64();
+        let moved = self.tmux_dash.as_mut().and_then(|w| w.take_moved());
+        if let (Some(s), Some(gw)) = (moved, self.tmux_dash_gw)
+            && let Some(t) = self.tmux.get_mut(&gw) {
+                t.ctl.dashboard_windows(s, clock - 1.5);
+                t.ctl.poll(clock, &mut t.gw);
+                self.tmux_flush(gw);
             }
     }
 

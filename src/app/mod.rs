@@ -1325,6 +1325,9 @@ pub struct App {
     tab_colors: HashMap<PaneId, alacritty_terminal::vte::ansi::Rgb>,
     /// tmux windows opening in new Termurion windows: their saved origin and size, by tab.
     tmux_geometry: HashMap<u64, (Option<(i32, i32)>, Option<crate::tmux_persist::WinSize>)>,
+    /// Tab groups tmux saved as collapsed, to collapse once the attach's tabs are in, and whether they are.
+    tmux_collapsed: std::collections::BTreeSet<String>,
+    tmux_collapsed_armed: bool,
     /// Each Termurion window's last place and size while not minimized (by window key).
     tmux_last_geometry: HashMap<u64, ((i32, i32), Option<crate::tmux_persist::WinSize>)>,
     /// Background images by path (None for a file that does not load), and folder
@@ -3086,6 +3089,8 @@ pub fn run() {
         fireworks: HashMap::new(),
         tab_colors: HashMap::new(),
         tmux_geometry: HashMap::new(),
+        tmux_collapsed: Default::default(),
+        tmux_collapsed_armed: false,
         tmux_last_geometry: HashMap::new(),
         attention_due: None,
         steal_asked: None,
@@ -5794,6 +5799,10 @@ impl App {
     fn close_pane(&mut self, id: PaneId, event_loop: &ActiveEventLoop) {
         // Any member of a workgroup ending takes the instance down (`WI:257-296`).
         self.workgroup_member_ended(id);
+        // A gateway closing leaves nobody to read tmux's replies: scripts waiting on it fail now.
+        if self.tmux.contains_key(&id) {
+            self.api_tmux_gone(id);
+        }
         // The pane's own window is current for all that follows: an archive of a pane closed in
         // a background window is built from that window's frame, style and title.
         self.enter_pane_window(id);

@@ -41,6 +41,8 @@ impl App {
         let hotkeys = self.hotkey_windows().len().saturating_sub(usize::from(self.hotkey.is_some()));
         let decision = resident::after_last_window(false, hotkeys, self.user_interacted, ran, min, self.globals.bool(QUIT_KEY));
         let decision = resident::after_last_window_where(self.windowless_allowed(hotkeys), decision);
+        let returning = self.globals.bool("AutoHideTmuxClientSession") && self.tmux.iter().any(|(g, t)| self.buried.contains(*g) && t.ctl.exit_expected(&t.gw));
+        let decision = resident::defer_for_buried_gateway(decision, returning);
         let graced = !self.user_interacted && (ran.as_secs_f64() < min) && self.globals.bool(QUIT_KEY) && hotkeys == 0;
         if graced && decision == AfterLast::StayResident {
             crate::host_base::log(resident::grace_note());

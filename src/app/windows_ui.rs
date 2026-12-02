@@ -784,6 +784,8 @@ impl App {
                 self.tabs.extend(tabs);
                 self.active = 0;
                 self.settle_tabs();
+                // Groups tmux saved as collapsed stay so, as in the window they were made for.
+                self.tmux_settle_restored_groups();
                 self.relayout();
             }
             NewWindow::Arrangement(w, name) => {

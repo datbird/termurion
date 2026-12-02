@@ -166,8 +166,16 @@ impl App {
 
     /// iTerm2's startTmuxMode.
     fn tmux_enter(&mut self, pane: PaneId) {
-        if self.tmux.contains_key(&pane) {
-            return;
+        let client = self.panes.get(&pane).is_some_and(|p| p.tmux_io().is_some());
+        match crate::tmux_hook::start_in(self.tmux.contains_key(&pane), client) {
+            crate::tmux_hook::Start::Ignore => return,
+            // The client the program started waits in control mode: say why nothing happens (the
+            // alert is queued, so it never runs inside the read that found the start).
+            crate::tmux_hook::Start::Warn => {
+                self.ask_scripts(super::scripts_alerts::Ask::new(crate::tmux_hook::nest_spec(), super::scripts_alerts::Then::Nothing));
+                return;
+            }
+            crate::tmux_hook::Start::Begin => {}
         }
         let dcs_id = crate::pane::new_session_guid();
         if let Some(p) = self.panes.get_mut(&pane) {

@@ -229,4 +229,31 @@ mod tests {
         assert_eq!(color_report(11, (0x12, 0x34, 0x56), true), "\x1b]11;rgb:1212/3434/5656\x1b\\");
         assert_eq!(color_report(11, (0x12, 0x34, 0x56), false), "\x1b]11;rgb:12/34/56\x1b\\");
     }
+
+    /// A program in a tmux integration pane that asks Termurion's own questions gets the answers:
+    /// tmux does not know them, and a reply dropped as if it were tmux's would leave the program
+    /// waiting. The reply goes to the pane's program through tmux (send-keys), never to the
+    /// gateway's shell (iTerm2 fb30c1ede).
+    #[test]
+    fn iterm2_only_reports_answer_in_a_tmux_pane() {
+        use crate::screen::Request;
+        let mut p = crate::pane::Pane::tmux(5, 1, 3, 20, 4);
+        p.tmux_io().unwrap().push_output(b"\x1b]1337;ReportCellSize\x07\x1b]1337;ReportWindowFrame\x07\x1b]1337;ReportScreenFrames\x07\x1b]7501;?\x1b\\");
+        assert!(p.pump());
+        // The feature query answers at once, through the pane's own input.
+        assert_eq!(p.tmux_io().unwrap().take_input(), crate::program_status::QUERY_REPLY);
+        // The three reports reach the app as requests, as in any pane, and the app answers each with
+        // `Pane::reply`: that goes to the pane's input too, where it is not filtered.
+        assert_eq!(p.own_mut().take_requests(), [Request::ReportCellSize, Request::ReportWindowFrame, Request::ReportScreenFrames]);
+        for reply in [&b"\x1b]1337;ReportCellSize=18;9;2\x1b\\"[..], b"\x1b]1337;WindowFrame=10;20;800;600\x1b\\", b"\x1b]1337;ScreenFrames=0,0,1920,1080\x1b\\"] {
+            p.reply(reply);
+            assert_eq!(p.tmux_io().unwrap().take_input(), reply, "not dropped");
+        }
+        // tmux turns that input into send-keys for the pane, so the reply reaches the program there.
+        let cmds = crate::tmux_keys::encode(b"\x1b]1337;ReportCellSize=18;9;2\x1b\\", 3, Some(3.4), Some(3.4)).unwrap();
+        assert!(cmds.iter().all(|c| c.starts_with("send") && c.contains("%3")), "{cmds:?}");
+        // The gateway's shell is not involved: the pane routes its own output, and the
+        // controller's reply filter keeps only the answers tmux cannot give.
+        assert_eq!(program_status_answers(b"\x1b]7501;?\x1b\\"), crate::program_status::QUERY_REPLY);
+    }
 }

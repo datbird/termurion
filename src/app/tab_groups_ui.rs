@@ -153,6 +153,8 @@ impl App {
         if self.settle_tabs() {
             self.tmux_reorder();
         }
+        // Every membership change passes through here, so tmux's copy of the groups stays current.
+        self.tmux_groups_changed();
         self.relayout();
         self.redraw();
     }
@@ -228,6 +230,7 @@ impl App {
                                 }
                                 // Saved with the session, like every other group change.
                                 self.mark_state_dirty();
+                                self.tmux_groups_changed();
                                 self.redraw();
                             }
                         }
@@ -293,6 +296,7 @@ impl App {
             }
         }
         self.mark_state_dirty();
+        self.tmux_groups_changed();
         self.redraw();
     }
 
@@ -316,6 +320,7 @@ impl App {
                 g.collapsed = true;
             }
         }
+        self.tmux_groups_changed();
         self.relayout();
         self.redraw();
     }
@@ -330,6 +335,7 @@ impl App {
             }
         }
         if changed {
+            self.tmux_groups_changed();
             self.relayout();
             self.redraw();
         }

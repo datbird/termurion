@@ -1819,6 +1819,8 @@ impl App {
             }
         };
         self.browser_url_override = Some(url);
+        // A tmux tab's panes are tmux's: a split opens a tab instead.
+        let style = browser::style_for(style, self.native_split_allowed());
         match style {
             browser::Style::Tab => self.new_tab(Some(&guid)),
             browser::Style::Window => {

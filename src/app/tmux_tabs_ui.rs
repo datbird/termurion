@@ -2,6 +2,7 @@
 //! windows (iTerm2's TmuxWindowOpener and PTYSession's tmux window handlers).
 
 use super::*;
+use crate::tab_groups::TabGroup;
 use crate::tmux_controller::{Action, PaneOpen};
 use crate::tmux_layout::{self, Node};
 use crate::tmux_windows::{Place, Window};
@@ -28,7 +29,7 @@ impl App {
         let changes = actions.iter().any(|a| !matches!(a, Action::Output(..) | Action::StatusLine { .. } | Action::NewWindowReply { .. } | Action::Abandoned(..) | Action::PanePid { .. } | Action::Refused(_)));
         for a in actions {
             match a {
-                Action::Open { window, node, panes, place } => self.tmux_open(gw, window, node, panes, place),
+                Action::Open { window, node, panes, place, background, initial } => self.tmux_open(gw, window, node, panes, place, background, initial),
                 Action::NewWindowReply { tag, window } => self.api_tmux_new_window_reply(gw, tag, window),
                 // %paste-buffer-changed: mirrored with TmuxSyncClipboard, else offered once.
                 Action::PasteBuffer(name) => {
@@ -96,6 +97,8 @@ impl App {
                 // AutoHideTmuxClientSession: once the attach's windows have opened (they may
                 // still wait to become windows), the gateway is buried.
                 Action::InitialWindowsOpened => {
+                    self.tmux_collapsed_armed = true;
+                    self.tmux_settle_restored_groups();
                     if self.globals.bool("AutoHideTmuxClientSession")
                         && let Some(t) = self.tmux.get_mut(&gw) {
                             t.bury_pending = !t.auto_buried;
@@ -265,15 +268,21 @@ impl App {
                 }
                 Action::SelectWindow(window) => {
                     if let Some(first) = self.tmux_window_panes(gw, window).first().copied()
-                        && self.enter_pane_window(first)
-                            && let Some(i) = self.tabs.iter().position(|t| t.layout.panes().contains(&first)) {
-                                self.select_tab(i);
-                            }
+                        && self.enter_pane_window(first) {
+                            // The person may be working in another tmux session's tab here: keys
+                            // would go to that session, maybe on another host.
+                            let selected = self.tabs.get(self.active).and_then(|t| self.tmux_of(t.focused)).map(|(g, _, _)| g);
+                            if crate::tmux_windows::select_follows_tmux(selected, gw)
+                                && let Some(i) = self.tabs.iter().position(|t| t.layout.panes().contains(&first)) {
+                                    self.select_tab(i);
+                                }
+                        }
                 }
             }
         }
         self.tmux_forget_pids();
         if changes {
+            self.tmux_settle_restored_groups();
             self.relayout();
             self.tmux_save_affinities(gw);
             self.tmux_watch_status(gw);
@@ -338,7 +347,61 @@ impl App {
             t.ctl.save_affinities(&groups, &mut t.gw);
             t.ctl.save_window_state(&states, &mut t.gw);
         }
+        self.tmux_save_groups(gw);
+    }
+
+    /// The tab groups of `gw`'s tabs go to `@tab_groups` (iTerm2's saveTabGroups: also with every
+    /// save of the windows' state). Only this session's tabs count: window ids repeat across sessions.
+    pub(super) fn tmux_save_groups(&mut self, gw: PaneId) {
+        let mut live = Vec::new();
+        let mut add = |app: &App, tabs: &[Tab]| {
+            for t in tabs {
+                let Some((g, _, window)) = app.tmux_of(t.focused) else { continue };
+                if g == gw {
+                    live.push(crate::tmux_controller::LiveTab { window, group: t.group.as_ref().filter(|g| !g.id.is_empty()).map(group_member) });
+                }
+            }
+        };
+        add(self, &self.tabs);
+        for (_, slot) in self.windows.parked() {
+            add(self, &slot.tabs);
+        }
+        if let Some(t) = self.tmux.get_mut(&gw) {
+            t.ctl.save_tab_groups(&live, &mut t.gw);
+        }
         self.tmux_flush(gw);
+    }
+
+    /// Whether a tab group with this id already lives in another Termurion window (a group lives
+    /// in one window).
+    fn group_lives_elsewhere(&self, id: &str) -> bool {
+        self.windows.parked().any(|(_, slot)| slot.tabs.iter().any(|t| t.group.as_ref().is_some_and(|g| g.id == id)))
+    }
+
+    /// A tab group changed (its members, name, color or collapsed state): each session's copy follows.
+    pub(super) fn tmux_groups_changed(&mut self) {
+        if self.tmux.is_empty() {
+            return;
+        }
+        for gw in self.tmux_gateways() {
+            self.tmux_save_groups(gw);
+        }
+    }
+
+    /// Groups saved as collapsed stay collapsed once the attach has put its tabs in: a group
+    /// holding the selected tab collapses by moving the selection out (when it is not the whole
+    /// window, which cannot collapse).
+    pub(super) fn tmux_settle_restored_groups(&mut self) {
+        if !self.tmux_collapsed_armed {
+            return;
+        }
+        let pending: Vec<String> = self.tmux_collapsed.iter().filter(|id| !self.members(id).is_empty()).cloned().collect();
+        for id in pending {
+            self.tmux_collapsed.remove(&id);
+            if self.members(&id).first().and_then(|i| self.tabs[*i].group.as_ref()).is_some_and(|g| !g.collapsed) {
+                self.collapse_group(&id);
+            }
+        }
     }
 
     /// Every gateway's window state (a window moved, resized, or went full screen).
@@ -400,7 +463,8 @@ impl App {
             let (dw, dh) = (outer.width.saturating_sub(inner.width) as f64 / scale, outer.height.saturating_sub(inner.height) as f64 / scale);
             let _ = crate::platform::caption::request_inner_size(w, winit::dpi::LogicalSize::new((x as f64 - dw).max(100.0), (y as f64 - dh).max(100.0)));
         }
-        if let Some(p) = origin {
+        // A hotkey window's place is its profile's, not where tmux last had a window.
+        if let Some(p) = origin.filter(|_| crate::tmux_windows::should_apply_saved_origin(false, 0, false, self.hotkey.is_some())) {
             let monitors: Vec<(i32, i32, i32, i32)> = w.available_monitors().map(|m| (m.position().x, m.position().y, m.size().width as i32, m.size().height as i32)).collect();
             let outer = w.outer_size();
             let (x, y) = crate::tmux_persist::visible_origin(p, (outer.width as i32, outer.height as i32), &monitors);
@@ -476,19 +540,15 @@ impl App {
         self.tmux_close_window_question(anchor, None, true)
     }
 
+    /// Whether a session Termurion runs itself may join the current tab as a split pane: not a tmux tab.
+    pub(super) fn native_split_allowed(&self) -> bool {
+        let tmux_tab = self.tabs.get(self.active).is_some_and(|t| t.layout.panes().iter().any(|p| self.tmux_of(*p).is_some()));
+        crate::tmux_windows::native_split_allowed(tmux_tab)
+    }
+
     /// The tmux windows in this Termurion window, by session (`gw`, or every session).
     fn tmux_scope(&self, gw: Option<PaneId>) -> Vec<(PaneId, Vec<u32>)> {
-        let mut out: Vec<(PaneId, Vec<u32>)> = Vec::new();
-        for (g, _, w) in self.tabs.iter().filter_map(|t| self.tmux_of(t.focused)) {
-            if gw.is_some_and(|x| x != g) {
-                continue;
-            }
-            match out.iter_mut().find(|(x, _)| *x == g) {
-                Some((_, ws)) => ws.push(w),
-                None => out.push((g, vec![w])),
-            }
-        }
-        out
+        scope_by_session(self.tabs.iter().filter_map(|t| self.tmux_of(t.focused)).map(|(g, _, w)| (g, w)), gw)
     }
 
     /// Hide, Kill, or Detach tmux Session for each session's windows; `whole` closes this
@@ -774,6 +834,11 @@ impl App {
         // The rules go in before the restore is fed (the tab width is for a screen's first byte).
         pane.set_emu(self.emu_rules(), Some(&term));
         pane.own_mut().feed_tmux_restore(&p.restore);
+        // What its shell set while it opened (user variables, host, directory) runs now that the
+        // cursor is back.
+        if !p.deferred.is_empty() {
+            pane.feed_output(&p.deferred);
+        }
         let pending = match pane.screen_filter.as_mut() {
             Some(f) => f.feed(&p.pending),
             None => p.pending.clone(),
@@ -804,7 +869,7 @@ impl App {
         id
     }
 
-    fn tmux_open(&mut self, gw: PaneId, window: Window, node: Node, panes: Vec<PaneOpen>, place: Place) {
+    fn tmux_open(&mut self, gw: PaneId, window: Window, node: Node, panes: Vec<PaneOpen>, place: Place, background: bool, initial: bool) {
         let window_id = window.id;
         let mut ids = HashMap::new();
         for p in &panes {
@@ -847,6 +912,15 @@ impl App {
         let size = restore.settings.and_then(|s| s.size).filter(|_| self.globals.bool("RememberTmuxWindowSizes") && variable);
         let origin = restore.origin.filter(|_| !self.globals.bool("DisableTmuxWindowPositionRestoration"));
         let tab_index = restore.tab_index;
+        // The tab's saved group, unless it is one that lives in another window.
+        if let Some(m) = restore.tab_group.as_ref().filter(|m| !self.group_lives_elsewhere(&m.id)) {
+            // A collapsed group stays collapsed once the attach is in (see tmux_settle_restored_groups).
+            if m.collapsed && initial {
+                self.tmux_collapsed.insert(m.id.clone());
+                self.tmux_collapsed_armed = false;
+            }
+            tab.group = Some(TabGroup { id: m.id.clone(), name: m.name.clone().unwrap_or_default(), color: m.color.map_or(crate::tab_groups::next_color(0), |(r, g, b)| crate::palette::rgb(r, g, b)), collapsed: m.collapsed && !initial });
+        }
         let tab_id = tab.id;
         // A window hidden from a Termurion window that is still open goes back there, even
         // when no tmux tab is left in it.
@@ -872,7 +946,7 @@ impl App {
                 let at = tab_index.map_or(self.tabs.len(), |i| i.min(self.tabs.len()));
                 // With TmuxWindowsOpenInBackground the new tab opens behind the selected one,
                 // unless it is the window's only tab (`PT:13548-13552`).
-                let selects = crate::tmux_windows::open_active(self.globals.bool("TmuxWindowsOpenInBackground")) || self.tabs.is_empty();
+                let selects = (crate::tmux_windows::open_active(self.globals.bool("TmuxWindowsOpenInBackground")) && !background) || self.tabs.is_empty();
                 self.tabs.insert(at, tab);
                 if selects {
                     self.active = at;
@@ -899,7 +973,7 @@ impl App {
                     self.tmux_geometry.insert(tab_id, (origin, size));
                 }
                 // A new window opens without taking the keyboard focus when asked to (`PT:13567-13574`).
-                if !crate::tmux_windows::open_active(self.globals.bool("TmuxWindowsOpenInBackground")) {
+                if !crate::tmux_windows::open_active(self.globals.bool("TmuxWindowsOpenInBackground")) || background {
                     self.background_windows.insert(tab_id);
                 }
                 self.pending_windows.push(windows_ui::NewWindow::Tabs(vec![tab]));
@@ -1598,6 +1672,28 @@ fn tmux_rows(area_h: f32, ch: f32, pad: f32, title_h: f32, stack: usize) -> u16 
     ((area_h - stack as f32 * title_h - 2.0 * pad) / ch).floor().max(1.0) as u16
 }
 
+/// The tmux tabs being closed, grouped by session (`tabs`: each tab's gateway and window, in tab
+/// order): `only` limits it to one session, None takes every session in the window. The close
+/// question counts exactly these, and Detach detaches every session that has one (iTerm2 8647c2be2).
+fn scope_by_session(tabs: impl Iterator<Item = (PaneId, u32)>, only: Option<PaneId>) -> Vec<(PaneId, Vec<u32>)> {
+    let mut out: Vec<(PaneId, Vec<u32>)> = Vec::new();
+    for (g, w) in tabs {
+        if only.is_some_and(|x| x != g) {
+            continue;
+        }
+        match out.iter_mut().find(|(x, _)| *x == g) {
+            Some((_, ws)) => ws.push(w),
+            None => out.push((g, vec![w])),
+        }
+    }
+    out
+}
+
+/// A tab's group as tmux keeps it (`@tab_groups`).
+fn group_member(g: &TabGroup) -> crate::tmux_persist::GroupMember {
+    crate::tmux_persist::GroupMember { id: g.id.clone(), name: (!g.name.is_empty()).then(|| g.name.clone()), color: Some((g.color.r, g.color.g, g.color.b)), collapsed: g.collapsed }
+}
+
 #[cfg(test)]
 mod tests {
     /// Use Default Profile opens the tab New Tab would have opened without tmux, where it
@@ -1670,5 +1766,25 @@ mod tests {
         // New Tab to the Right asks the same question, carrying its tab for the answer.
         let right = tmux_new_ask(5, false, false, LocalTab::Beside(9));
         assert_eq!((right.spec.id, right.then), (a.spec.id, super::super::scripts_alerts::Then::TmuxNew { anchor: 5, window: false, local: LocalTab::Beside(9) }));
+    }
+
+    /// Closing a window that holds tabs of two tmux sessions counts and detaches both; closing one
+    /// session's last tab counts and detaches only that one (iTerm2 8647c2be2).
+    #[test]
+    fn detach_closes_every_tmux_session_in_the_window() {
+        use super::scope_by_session;
+        // Tabs in order: gateway 10's @0, gateway 20's @0 (ids repeat across sessions), 10's @3.
+        let tabs = [(10, 0), (20, 0), (10, 3)];
+        let whole = scope_by_session(tabs.into_iter(), None);
+        assert_eq!(whole, vec![(10, vec![0, 3]), (20, vec![0])], "every session with a tab being closed, each with its own windows");
+        assert_eq!(whole.iter().map(|(_, ws)| ws.len()).sum::<usize>(), 3);
+        let one = scope_by_session(tabs.into_iter(), Some(20));
+        assert_eq!(one, vec![(20, vec![0])], "the prompt counts only the tabs being closed");
+        assert!(scope_by_session(tabs.into_iter(), Some(30)).is_empty());
+        // Detach goes to each of them, not to whichever session the selected tab belongs to.
+        let ui = include_str!("tmux_tabs_ui.rs");
+        let answer = &ui[ui.find("fn tmux_close_answer(").unwrap()..];
+        let answer = &answer[..answer.find("pub(super) fn tmux_finish_close").unwrap()];
+        assert!(answer.contains("for (i, (gw, windows)) in scope.iter().enumerate()") && answer.contains("self.tmux_gateway_input(*gw, b\"\\x1b\", true)"));
     }
 }

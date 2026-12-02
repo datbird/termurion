@@ -47,12 +47,20 @@ pub struct DashData {
     pub open_if_hidden: bool,
     /// The connection is psmux: no new session and no attach.
     pub psmux: bool,
+    /// list-windows for the selected session is on its way.
+    pub loading: bool,
+    /// Sessions other connections to the same server are attached to.
+    pub others: BTreeSet<u32>,
 }
 
 pub struct TmuxDashboardWindow {
     host: EguiHost,
     pub data: DashData,
     pub selected_session: Option<u32>,
+    /// The session the person clicked, held while it is listed.
+    clicked: Option<u32>,
+    /// The selection moved by itself since the app last looked (it follows the attached session).
+    moved: bool,
     selected_windows: BTreeSet<u32>,
     search: String,
     editing_session: Option<(u32, String)>,
@@ -62,7 +70,7 @@ pub struct TmuxDashboardWindow {
 impl TmuxDashboardWindow {
     pub fn open(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared) -> Result<TmuxDashboardWindow, String> {
         let host = EguiHost::open(event_loop, gpu, "tmux Dashboard", 720.0, 460.0)?;
-        Ok(TmuxDashboardWindow { host, data: DashData::default(), selected_session: None, selected_windows: BTreeSet::new(), search: String::new(), editing_session: None, editing_window: None })
+        Ok(TmuxDashboardWindow { host, data: DashData::default(), selected_session: None, clicked: None, moved: false, selected_windows: BTreeSet::new(), search: String::new(), editing_session: None, editing_window: None })
     }
 
     pub fn id(&self) -> WindowId {
@@ -77,9 +85,25 @@ impl TmuxDashboardWindow {
         self.host.event(event)
     }
 
+    /// A different connection: nothing picked carries over to its sessions.
+    pub fn reset_selection(&mut self) {
+        self.selected_session = None;
+        self.clicked = None;
+    }
+
+    /// Whether the selection moved by itself since the last call (the windows list follows it).
+    pub fn take_moved(&mut self) -> Option<u32> {
+        std::mem::take(&mut self.moved).then_some(self.selected_session).flatten()
+    }
+
     pub fn set_data(&mut self, data: DashData) {
-        if self.selected_session.is_none_or(|s| !data.sessions.iter().any(|r| r.id == s)) {
-            self.selected_session = data.attached.or(data.sessions.first().map(|s| s.id));
+        if self.clicked.is_some_and(|s| !data.sessions.iter().any(|r| r.id == s)) {
+            self.clicked = None;
+        }
+        let want = model::pick_session(self.clicked, data.attached, &data.sessions);
+        if want != self.selected_session {
+            self.selected_session = want;
+            self.moved = true;
         }
         self.selected_windows.retain(|w| data.windows.iter().any(|r| r.id == *w));
         self.data = data;
@@ -89,7 +113,7 @@ impl TmuxDashboardWindow {
     pub fn redraw(&mut self) -> DashEvent {
         let mut out = DashEvent::None;
         let d = &self.data;
-        let (sel_s, sel_w, search, edit_s, edit_w) = (&mut self.selected_session, &mut self.selected_windows, &mut self.search, &mut self.editing_session, &mut self.editing_window);
+        let (sel_s, sel_w, search, edit_s, edit_w, clicked) = (&mut self.selected_session, &mut self.selected_windows, &mut self.search, &mut self.editing_session, &mut self.editing_window, &mut self.clicked);
         self.host.paint(|ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 if ui.input(|i| i.key_pressed(egui::Key::W) && i.modifiers.command) {
@@ -111,7 +135,6 @@ impl TmuxDashboardWindow {
                     ui.strong("Session");
                     egui::ScrollArea::vertical().id_salt("sessions").max_height(280.0).show(ui, |ui| {
                         for s in &d.sessions {
-                            let mark = if d.attached == Some(s.id) { "\u{2713} " } else { "   " };
                             match edit_s {
                                 Some((id, text)) if *id == s.id => {
                                     let r = ui.text_edit_singleline(text);
@@ -125,9 +148,24 @@ impl TmuxDashboardWindow {
                                     }
                                 }
                                 _ => {
-                                    let r = ui.selectable_label(*sel_s == Some(s.id), format!("{mark}{}", s.name));
+                                    let r = ui
+                                        .horizontal(|ui| {
+                                            // A check for the attached session, grayed for one
+                                            // another connection to this server is attached to.
+                                            let check = if d.attached == Some(s.id) {
+                                                egui::RichText::new("\u{2713}")
+                                            } else if d.others.contains(&s.id) {
+                                                egui::RichText::new("\u{2713}").weak()
+                                            } else {
+                                                egui::RichText::new("  ")
+                                            };
+                                            ui.label(check);
+                                            ui.selectable_label(*sel_s == Some(s.id), &s.name)
+                                        })
+                                        .inner;
                                     if r.clicked() {
                                         *sel_s = Some(s.id);
+                                        *clicked = Some(s.id);
                                         sel_w.clear();
                                         out = DashEvent::Session(s.id);
                                     }
@@ -159,6 +197,10 @@ impl TmuxDashboardWindow {
                     ui.add(egui::TextEdit::singleline(search).hint_text("Search Windows").desired_width(f32::INFINITY));
                     ui.strong("Window");
                     let shown = model::filter(&d.windows, search);
+                    // list-windows is on its way and nothing is listed yet.
+                    if d.loading && d.windows.is_empty() {
+                        ui.spinner();
+                    }
                     egui::ScrollArea::vertical().id_salt("windows").max_height(250.0).show(ui, |ui| {
                         for w in &shown {
                             match edit_w {

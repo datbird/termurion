@@ -429,10 +429,17 @@ impl App {
             "run_tmux_command" => {
                 // A tmux window's session or the gateway's own (both have a controller).
                 let gw = self.panes.get(&pane).and_then(|p| p.tmux_io()).map(|io| io.gateway).or_else(|| self.tmux.contains_key(&pane).then_some(pane));
+                // Not a tmux session: said, and nothing is sent. A tmux one tmux will never answer
+                // (detached, connection gone, a pane left open after the detach) fails now, not
+                // after the generic timeout.
+                let can_answer = gw.is_some_and(|g| self.tmux.get(&g).is_some_and(|t| t.gw.accepts()));
+                if let Some(why) = bf::tmux_command_refusal(gw.is_some(), can_answer) {
+                    return failed(why);
+                }
                 let Some(gw) = gw else { return failed(bf::NOT_TMUX) };
                 // Sent tolerating errors (`PS:23723-23727`): a bad command answers "tmux error".
                 let tolerant = crate::tmux_gateway::Flags { tolerate: true, ..Default::default() };
-                let Some(tag) = self.tmux_api_send(gw, str_arg(args, "command").unwrap_or_default(), tolerant) else { return failed(bf::NOT_TMUX) };
+                let Some(tag) = self.tmux_api_send(gw, str_arg(args, "command").unwrap_or_default(), tolerant) else { return failed(bf::TMUX_ERROR) };
                 let token = self.builtin_token();
                 self.script_tmux.insert((gw, tag), token);
                 HostOutcome::Started(token)

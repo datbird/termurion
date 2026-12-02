@@ -514,6 +514,7 @@ pub mod tmux_edits;
 pub mod tmux_persist;
 pub mod tmux_pause;
 pub mod tmux_dashboard;
+pub mod tmux_dropped;
 pub mod tmux_dashboard_ui;
 pub mod bury;
 pub mod transfers;

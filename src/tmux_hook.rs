@@ -5,6 +5,38 @@
 /// The DCS that starts tmux control mode.
 pub const START: &[u8] = b"\x1bP1000p";
 
+/// The warning for `tmux -CC` run inside a tmux integration pane (iTerm2's
+/// PTYSession.TmuxIntegrationCannotNest): the new client waits in control mode, and an empty
+/// line ends it.
+pub const CANNOT_NEST: &str = "tmux integration can\u{2019}t start in a session that is already part of tmux integration. The new tmux client is waiting in control mode; press Return in this session to end it.";
+pub const CANNOT_NEST_ID: &str = "NoSyncTmuxIntegrationCannotNest";
+
+/// What the control-mode start does in a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Start {
+    Begin,
+    /// A gateway already: tmux mode is on, nothing starts.
+    Ignore,
+    /// A pane of tmux integration: nothing starts, and the person is told why.
+    Warn,
+}
+
+/// `gateway`: the session is a tmux gateway; `client`: it is a pane tmux integration made.
+pub fn start_in(gateway: bool, client: bool) -> Start {
+    if client {
+        Start::Warn
+    } else if gateway {
+        Start::Ignore
+    } else {
+        Start::Begin
+    }
+}
+
+/// The warning as an alert: OK, permanently silenceable.
+pub fn nest_spec() -> crate::warnings::Spec {
+    crate::warnings::Spec { id: Some(CANNOT_NEST_ID.to_string()), kind: crate::warnings::Kind::Permanent, heading: String::new(), text: CANNOT_NEST.to_string(), labels: vec![crate::api_auth::OK.to_string()], cancel: None, never_remember: Vec::new() }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Out {
     /// Ordinary output for the pane's screen.
@@ -476,5 +508,30 @@ mod tests {
             [Out::Screen(bytes)] => assert_eq!(bytes.as_ptr(), at, "moved"),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// `tmux -CC` run inside a tmux integration pane starts nothing; the person is told why, and
+    /// that an empty line ends the client waiting in control mode (iTerm2 6aba6a57c).
+    #[test]
+    fn tmux_cc_inside_a_tmux_pane_explains() {
+        assert_eq!(start_in(false, false), Start::Begin);
+        assert_eq!(start_in(true, false), Start::Ignore, "a gateway is in tmux mode already, as before");
+        assert_eq!(start_in(false, true), Start::Warn);
+        assert_eq!(CANNOT_NEST, "tmux integration can\u{2019}t start in a session that is already part of tmux integration. The new tmux client is waiting in control mode; press Return in this session to end it.");
+        let spec = nest_spec();
+        assert_eq!((spec.id.as_deref(), spec.text.as_str(), spec.labels.as_slice()), (Some("NoSyncTmuxIntegrationCannotNest"), CANNOT_NEST, &["OK".to_string()][..]));
+        assert_eq!(spec.kind, crate::warnings::Kind::Permanent, "silenceable for good");
+        // The pane's hook does see the start, and holds the stream in control mode until the client
+        // ends, so the lines that follow never reach the screen.
+        let mut p = crate::pane::Pane::tmux(5, 1, 3, 20, 4);
+        p.tmux_io().unwrap().push_output(b"ssh\x1bP1000p%begin 1 1 0\n");
+        p.pump();
+        let outs = p.take_tmux();
+        assert!(outs.contains(&Out::Enter), "{outs:?}");
+        // And the app asks before it does anything else with that start.
+        let ui = include_str!("app/tmux_ui.rs");
+        let enter = &ui[ui.find("fn tmux_enter(").unwrap()..ui.find("fn tmux_start(").unwrap()];
+        assert!(enter.contains("start_in(self.tmux.contains_key(&pane), client)") && enter.contains("nest_spec()"));
+        assert!(enter.find("nest_spec()").unwrap() < enter.find("p.reply(&[3])").unwrap(), "no ^C goes to a pane that starts nothing");
     }
 }

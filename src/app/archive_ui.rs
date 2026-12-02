@@ -149,7 +149,7 @@ impl App {
     /// folder. A close kept for Undo Close archives too (Decision).
     pub(super) fn auto_archive(&mut self, id: PaneId) {
         let Some(p) = self.panes.get(&id) else { return };
-        if p.tmux_io().is_some() || p.archived || p.dvr.read_only || p.hold_open {
+        if !ar::archives_on_closure(p.tmux_io().is_some(), p.archived, p.dvr.read_only, p.hold_open) {
             return;
         }
         let profile = self.store.get(&p.profile).unwrap_or_else(|| self.store.default_profile());

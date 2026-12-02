@@ -247,7 +247,9 @@ impl App {
         let copy = self.add_session_copy(divorced, &shared, &values, fresh);
         let before = (self.tabs.len(), self.pending_tabs(), self.panes.len());
         let in_window = !(launch.new_window || self.tabs.is_empty());
-        let started = match (in_window, launch.style) {
+        // A tmux tab's panes are tmux's: a split opens a tab instead.
+        let style = crate::open_file::style_for(launch.style, self.native_split_allowed());
+        let started = match (in_window, style) {
             (true, Style::Tab) => {
                 self.add_tab(Some(&copy));
                 true

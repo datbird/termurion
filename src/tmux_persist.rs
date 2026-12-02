@@ -259,6 +259,7 @@ pub fn option_command(session: u32, name: &str, plain: &str) -> String {
         "@buried_indexes" => ("b_", true),
         "@tab_colors" => ("t_", true),
         "@hotkeys" => ("h_", true),
+        "@tab_groups" => ("g_", false),
         _ => ("", false),
     };
     let text = if escape { escape_quotes(plain) } else { plain.to_string() };
@@ -273,6 +274,113 @@ pub fn escape_quotes(s: &str) -> String {
 pub fn hidden_command(session: u32, hidden: &BTreeSet<u32>) -> String {
     let list: Vec<String> = hidden.iter().map(u32::to_string).collect();
     format!("set -t ${session} @hidden \"{}\"", encode_option(&list.join(","), "i_"))
+}
+
+/// One tmux window's tab group and the group's definition (iTerm2's iTermTmuxTabGroupMembership).
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupMember {
+    pub id: String,
+    pub name: Option<String>,
+    pub color: Option<(u8, u8, u8)>,
+    pub collapsed: bool,
+}
+
+/// `@tab_groups` (plain): JSON with sorted keys, so equal state always encodes alike. Empty when
+/// no window is in a group. When members of one group disagree, the lowest window id decides
+/// its definition.
+pub fn tab_groups_value(members: &std::collections::BTreeMap<u32, GroupMember>) -> String {
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    if members.is_empty() {
+        return String::new();
+    }
+    let mut groups: BTreeMap<String, Value> = BTreeMap::new();
+    let mut tabs: BTreeMap<String, Value> = BTreeMap::new();
+    for (w, m) in members {
+        tabs.insert(w.to_string(), Value::String(m.id.clone()));
+        if groups.contains_key(&m.id) {
+            continue;
+        }
+        let mut g: BTreeMap<String, Value> = BTreeMap::new();
+        g.insert("collapsed".into(), Value::Bool(m.collapsed));
+        if let Some(n) = &m.name {
+            g.insert("name".into(), Value::String(n.clone()));
+        }
+        if let Some((r, gr, b)) = m.color {
+            g.insert("color".into(), Value::String(format!("#{r:02x}{gr:02x}{b:02x}")));
+        }
+        groups.insert(m.id.clone(), serde_json::to_value(g).unwrap_or(Value::Null));
+    }
+    let mut root: BTreeMap<String, Value> = BTreeMap::new();
+    root.insert("groups".into(), serde_json::to_value(groups).unwrap_or(Value::Null));
+    root.insert("tabs".into(), serde_json::to_value(tabs).unwrap_or(Value::Null));
+    serde_json::to_string(&root).unwrap_or_default()
+}
+
+fn parse_hex_color(s: &str) -> Option<(u8, u8, u8)> {
+    let h = s.strip_prefix('#')?;
+    if h.len() != 6 || !h.is_ascii() {
+        return None;
+    }
+    let n = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
+    Some((n(0)?, n(2)?, n(4)?))
+}
+
+/// `@tab_groups` back to memberships. Malformed text gives none; a tab naming a group that is
+/// not defined, or a window id that is not a number, is skipped.
+pub fn parse_tab_groups(value: &str) -> std::collections::BTreeMap<u32, GroupMember> {
+    let text = crate::tmux_windows::decode_option(value, "g_");
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(&text) else { return out };
+    let (Some(serde_json::Value::Object(groups)), Some(serde_json::Value::Object(tabs))) = (root.get("groups"), root.get("tabs")) else { return out };
+    for (w, g) in tabs {
+        let (Ok(w), Some(id)) = (w.parse::<u32>(), g.as_str()) else { continue };
+        let Some(serde_json::Value::Object(def)) = groups.get(id) else { continue };
+        out.insert(
+            w,
+            GroupMember {
+                id: id.to_string(),
+                name: def.get("name").and_then(|n| n.as_str()).map(str::to_string),
+                color: def.get("color").and_then(|c| c.as_str()).and_then(parse_hex_color),
+                collapsed: def.get("collapsed").and_then(|c| c.as_bool()).unwrap_or(false),
+            },
+        );
+    }
+    out
+}
+
+/// A tab group lives in one window, but an older iTerm2 can move a member into another window
+/// without updating `@tab_groups`. Each group stays with the window holding most of its saved
+/// members (the lowest window id on a tie); members saved in other windows leave it. `key`
+/// names the Termurion window a tmux window opens in, None when unknown (left alone).
+pub fn confine_groups(members: &std::collections::BTreeMap<u32, GroupMember>, key: impl Fn(u32) -> Option<String>) -> std::collections::BTreeMap<u32, GroupMember> {
+    use std::collections::BTreeMap;
+    let mut placement: BTreeMap<&str, BTreeMap<String, Vec<u32>>> = BTreeMap::new();
+    for (w, m) in members {
+        if let Some(k) = key(*w) {
+            placement.entry(m.id.as_str()).or_default().entry(k).or_default().push(*w);
+        }
+    }
+    let mut out = members.clone();
+    for windows in placement.values().filter(|w| w.len() > 1) {
+        let owner = windows.iter().max_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| b.1.iter().min().cmp(&a.1.iter().min()))).map(|(k, _)| k.clone());
+        for (k, ws) in windows {
+            if Some(k) != owner.as_ref() {
+                for w in ws {
+                    out.remove(w);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// What `@per_tab_settings` holds after a save: the saved titles of windows with no open tab are
+/// kept (a hidden window keeps its title), and each open tab decides its own window's.
+pub fn merge_per_tab(saved: &std::collections::HashMap<u32, String>, open: &BTreeSet<u32>, titles: &[(u32, String)]) -> std::collections::BTreeMap<u32, String> {
+    let mut out: std::collections::BTreeMap<u32, String> = saved.iter().filter(|(w, _)| !open.contains(w)).map(|(w, t)| (*w, t.clone())).collect();
+    out.extend(titles.iter().filter(|(w, _)| open.contains(w)).cloned());
+    out
 }
 
 /// One Termurion window's tmux windows (in tab order), its name (`pty-...`), and whether it

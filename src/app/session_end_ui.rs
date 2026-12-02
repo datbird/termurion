@@ -295,10 +295,7 @@ impl App {
                 self.globals.set("TmuxWindowsShouldCloseAfterDetach", toml::Value::Boolean(always));
                 self.save_globals();
                 // Every session asking hears the answer (`NC:878-893`).
-                let mut asking: Vec<PaneId> = self.bars.iter().filter(|(_, b)| b.has(se::TMUX_CLOSE_BAR)).map(|(p, _)| *p).collect();
-                if !asking.contains(&pane) {
-                    asking.push(pane);
-                }
+                let asking = se::tmux_close_askers(&self.bars, pane);
                 for p in &asking {
                     if let Some(b) = self.bars.get_mut(p) {
                         b.retain(|x| x.id != se::TMUX_CLOSE_BAR);

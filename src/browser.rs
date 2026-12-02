@@ -1379,6 +1379,15 @@ pub enum Style {
     Horizontal,
 }
 
+/// A split becomes a tab where the current tab cannot take a session of Termurion's own (a tmux
+/// tab; iTerm2 3932d4608).
+pub fn style_for(style: Style, split_allowed: bool) -> Style {
+    match style {
+        Style::Vertical | Style::Horizontal if !split_allowed => Style::Tab,
+        other => other,
+    }
+}
+
 /// What opening a link does (`NSWorkspace+iTerm.m`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Open {
