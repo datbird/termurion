@@ -142,7 +142,8 @@ pub struct SingleMove {
 /// `singleTabMove` (`ORD`, Move Tab Left/Right): one step of moving a single tab one
 /// position in `offset`'s direction (+1 = right, -1 = left), with group membership changing
 /// at boundaries so the tab enters or exits a group instead of the whole group moving as a
-/// unit. Pinning is ignored; `canonical_order` enforces the invariants afterward. Rules for
+/// unit. `pinned` is parallel to `order` (empty: nothing is pinned) and only gates the join rule
+/// below; reorders ignore it and `canonical_order` enforces the invariants afterward. Rules for
 /// the tab at `selected` (group `g`), looking at the neighbor it would cross:
 ///   - g is set with other members, the neighbor is the same group: swap within the group.
 ///   - g is set with other members, the neighbor differs or the tab is at the group's edge
@@ -150,11 +151,15 @@ pub struct SingleMove {
 ///   - g is set and the tab is the group's ONLY member: it moves as a one-tab unit, keeping
 ///     its group. It jumps the adjacent unit (an ungrouped tab, a swap, or a whole group,
 ///     leaping the block to keep both groups contiguous) or wraps at the end.
-///   - g is None, the neighbor is in a group: join that group (no move).
+///   - g is None, the neighbor is in a group: join that group (no move), unless the group is
+///     across the pinned boundary: joining would copy the group's pinned state onto the tab,
+///     so nothing happens (f18c79a8a).
 ///   - g is None, the neighbor is ungrouped: swap.
 ///   - g is None and there is no neighbor (the tab is at the end): wrap to the far end.
-pub fn single_tab_move(order: &[Option<&str>], selected: usize, offset: i32) -> SingleMove {
+pub fn single_tab_move(order: &[Option<&str>], pinned: &[bool], selected: usize, offset: i32) -> SingleMove {
     let n = order.len();
+    debug_assert!(pinned.is_empty() || pinned.len() == n, "parallel arrays required");
+    let is_pinned = |i: usize| pinned.get(i).copied().unwrap_or(false);
     let identity: Vec<usize> = (0..n).collect();
     let moved = |order: Vec<usize>| SingleMove { order, new_group: None, changes_membership: false };
     if n < 2 || selected >= n || offset == 0 {
@@ -220,6 +225,12 @@ pub fn single_tab_move(order: &[Option<&str>], selected: usize, offset: i32) -> 
 
     // An ungrouped tab.
     if let Some(ng) = ng {
+        if is_pinned(s) != is_pinned(nb) {
+            // The group is across the pinned boundary. Joining it would change this tab's pinned
+            // state (a group's members share one), so it stays put, as a plain reorder across the
+            // boundary is held in its own zone.
+            return moved(identity);
+        }
         // Crossing into a group: join it, in place.
         return SingleMove { order: identity, new_group: Some(ng.to_string()), changes_membership: true };
     }
@@ -297,6 +308,20 @@ pub enum CloseTabs {
     /// Close Tabs to the Right (Below on a side bar): every tab after the group's last
     /// member but the pinned ones.
     Right,
+    /// A tab's menu, Close Other Tabs: every other tab but the pinned ones
+    /// (`PT closeOtherTabs:`).
+    Others,
+    /// A tab's menu, Close Tabs to the Right (Below on a side bar): every tab after it but the
+    /// pinned ones (`PT closeTabsToTheRight:`).
+    RightOfTab,
+}
+
+impl CloseTabs {
+    /// Whether the question is asked even when no tab would ask closed alone: the group commands
+    /// always ask, a tab's own commands only follow Prompt Before Closing (`alwaysConfirm:`).
+    pub fn always_asks(self) -> bool {
+        matches!(self, CloseTabs::Group | CloseTabs::Outside | CloseTabs::Right)
+    }
 }
 
 /// The heading of the one question those commands ask (`PT:9906`).
@@ -315,6 +340,8 @@ pub fn close_question(what: CloseTabs, vertical: bool, count: usize) -> String {
         CloseTabs::Outside => "Close all tabs outside this group?",
         CloseTabs::Right if vertical => "Close all tabs below this group?",
         CloseTabs::Right => "Close all tabs to the right of this group?",
+        CloseTabs::Others => crate::close_rules::CLOSE_OTHERS_QUESTION,
+        CloseTabs::RightOfTab => crate::close_rules::close_right_question(vertical),
     };
     format!("{question} ({count} tabs)")
 }
@@ -337,10 +364,16 @@ pub const PALETTE: [Rgb; 7] = [
 ];
 
 /// `didChangePinnedState` (`PTS:400-416`): where the tab at `index` moves when its pin
-/// changes, keeping pinned tabs in front: one past the last pinned tab other than itself.
-/// The index is `moveTabAtIndex:toIndex:`'s (the tab is taken out, then put back there).
+/// changes, keeping pinned tabs in front: one past the last pinned tab other than itself. The
+/// target is an index after the tab is taken out (`moveTabAtIndex:toIndex:`), so a tab left of
+/// that boundary, as an unpinned one is mid-unpin, lands at the boundary itself: one past it
+/// would be past the end (b754d09e6).
 pub fn pin_target(pinned: &[bool], index: usize) -> usize {
-    pinned.iter().enumerate().filter(|&(i, p)| *p && i != index).map(|(i, _)| i + 1).next_back().unwrap_or(0)
+    match pinned.iter().enumerate().filter(|&(i, p)| *p && i != index).map(|(i, _)| i).next_back() {
+        None => 0,
+        Some(last) if index < last => last,
+        Some(last) => last + 1,
+    }
 }
 
 /// `togglePinTab` (`PTS:355-397`) applied to an order: the tabs `members` (input indices, in
@@ -352,7 +385,10 @@ pub fn pin_target(pinned: &[bool], index: usize) -> usize {
 pub fn apply_pin(groups: &[Option<&str>], pinned: &[bool], members: &[usize], pin: bool) -> Vec<usize> {
     let mut flags = pinned.to_vec();
     let mut order: Vec<usize> = (0..groups.len()).collect();
-    for &m in members {
+    // Each member moves to the boundary as it toggles: pinned left to right and unpinned right
+    // to left lands every member next to the one before, so a group keeps its order.
+    let walk: Vec<usize> = if pin { members.to_vec() } else { members.iter().rev().copied().collect() };
+    for &m in &walk {
         if flags.get(m).is_none_or(|p| *p == pin) {
             continue;
         }
@@ -495,14 +531,40 @@ mod tests {
     fn single_tab_move_follows_iterm2() {
         let o = [N, A, A, N];
         let mv = |order: Vec<usize>, new_group: Option<&str>, changes: bool| SingleMove { order, new_group: new_group.map(str::to_string), changes_membership: changes };
-        assert_eq!(single_tab_move(&o, 1, -1), mv(identity(4), None, true), "leaves at the edge");
-        assert_eq!(single_tab_move(&o, 1, 1), mv(vec![0, 2, 1, 3], None, false), "swaps within");
-        assert_eq!(single_tab_move(&o, 0, 1), mv(identity(4), Some("a"), true), "joins in place");
-        assert_eq!(single_tab_move(&o, 3, 1), mv(vec![3, 0, 1, 2], None, false), "wraps to the front");
-        assert_eq!(single_tab_move(&[B, A, A], 0, 1), mv(vec![1, 2, 0], None, false), "a sole member jumps the whole group");
-        assert_eq!(single_tab_move(&[N, N], 0, 1), mv(vec![1, 0], None, false));
-        assert_eq!(single_tab_move(&[N], 0, 1), mv(identity(1), None, false));
-        assert_eq!(single_tab_move(&o, 1, 0), mv(identity(4), None, false));
+        assert_eq!(single_tab_move(&o, &[], 1, -1), mv(identity(4), None, true), "leaves at the edge");
+        assert_eq!(single_tab_move(&o, &[], 1, 1), mv(vec![0, 2, 1, 3], None, false), "swaps within");
+        assert_eq!(single_tab_move(&o, &[], 0, 1), mv(identity(4), Some("a"), true), "joins in place");
+        assert_eq!(single_tab_move(&o, &[], 3, 1), mv(vec![3, 0, 1, 2], None, false), "wraps to the front");
+        assert_eq!(single_tab_move(&[B, A, A], &[], 0, 1), mv(vec![1, 2, 0], None, false), "a sole member jumps the whole group");
+        assert_eq!(single_tab_move(&[N, N], &[], 0, 1), mv(vec![1, 0], None, false));
+        assert_eq!(single_tab_move(&[N], &[], 0, 1), mv(identity(1), None, false));
+        assert_eq!(single_tab_move(&o, &[], 1, 0), mv(identity(4), None, false));
+    }
+
+    /// f18c79a8a: Move Tab Left or Right never makes a tab join a group across the pinned
+    /// boundary (joining would copy the group's pinned state onto it); joins on the same side, and
+    /// every other move, are as before.
+    #[test]
+    fn move_tab_left_keeps_a_pinned_tab_out_of_groups() {
+        let stay = SingleMove { order: identity(3), new_group: None, changes_membership: false };
+        let join = |g: &str| SingleMove { order: identity(3), new_group: Some(g.to_string()), changes_membership: true };
+        // A pinned tab moving right next to an unpinned group stays where it is.
+        assert_eq!(single_tab_move(&[N, A, A], &[true, false, false], 0, 1), stay);
+        // An unpinned tab moving left next to a pinned group stays too (it was silently pinned).
+        assert_eq!(single_tab_move(&[A, A, N], &[true, true, false], 2, -1), stay);
+        // On the same side of the boundary the join happens: both pinned, both unpinned.
+        assert_eq!(single_tab_move(&[N, A, A], &[true, true, true], 0, 1), join("a"));
+        assert_eq!(single_tab_move(&[A, A, N], &[false, false, false], 2, -1), join("a"));
+        assert_eq!(single_tab_move(&[A, A, N], &[true, true, true], 2, -1), join("a"));
+        // No pinned flags: nothing is pinned, as before.
+        assert_eq!(single_tab_move(&[N, A, A], &[], 0, 1), join("a"));
+        // A plain swap and a member leaving its group ignore the boundary.
+        assert_eq!(single_tab_move(&[N, N, N], &[true, false, false], 0, 1).order, vec![1, 0, 2]);
+        assert_eq!(single_tab_move(&[A, A, N], &[false, false, false], 1, 1), SingleMove { order: identity(3), new_group: None, changes_membership: true });
+        // The App passes each tab's pin.
+        let ui = include_str!("app/tab_groups_ui.rs");
+        let step = &ui[ui.find("fn move_active_tab(").unwrap()..];
+        assert!(step[..step.find("\n    }\n").unwrap()].contains("single_tab_move(&order, &pinned, self.active, offset)"));
     }
 
     #[test]
@@ -518,14 +580,47 @@ mod tests {
     #[test]
     fn pin_moves_follow_iterm2() {
         assert_eq!(pin_target(&[true, false, false], 2), 1, "pinning moves the tab right after the pinned zone");
-        assert_eq!(pin_target(&[true, true, false], 0), 2, "unpinning tab 0: its own pin is excluded");
+        assert_eq!(pin_target(&[true, true, false], 0), 1, "unpinning tab 0: its own pin is excluded, and it lands at the boundary, not past it");
+        assert_eq!(pin_target(&[true, true, false], 1), 1, "the last pinned tab unpinning stays where it is");
         assert_eq!(pin_target(&[false, false], 1), 0);
         // Unpinning moves each member as a lone tab moves (`PTS:382-392`).
-        assert_eq!(apply_pin(&[A, N, N], &[true, true, false], &[0], false), vec![1, 2, 0], "[G1 P, X P, U1] unpinning G1 gives [X, U1, G1]");
-        assert_eq!(apply_pin(&[A, A, N, N], &[true, true, true, false], &[0, 1], false), vec![2, 3, 1, 0], "[G1 P, G2 P, X P, U1] gives [X, U1, G2, G1]");
-        assert_eq!(apply_pin(&[N, N, N, N], &[true, true, false, false], &[0], false), vec![1, 2, 0, 3], "a lone tab lands after the first unpinned tab");
+        assert_eq!(apply_pin(&[A, N, N], &[true, true, false], &[0], false), vec![1, 0, 2], "[G1 P, X P, U1] unpinning G1 gives [X, G1, U1]");
+        assert_eq!(apply_pin(&[A, A, N, N], &[true, true, true, false], &[0, 1], false), vec![2, 0, 1, 3], "[G1 P, G2 P, X P, U1] gives [X, G1, G2, U1]: the group keeps its order");
+        assert_eq!(apply_pin(&[N, N, N, N], &[true, true, false, false], &[0], false), vec![1, 0, 2, 3], "a lone tab lands right after the pinned zone");
         assert_eq!(apply_pin(&[N, A, A], &[false, false, false], &[1, 2], true), vec![1, 2, 0], "pinning a group keeps its order in front");
         assert_eq!(apply_pin(&[N, N], &[true, false], &[0], true), vec![0, 1], "no change, no move");
+    }
+
+    /// b754d09e6: unpinning a pinned tab that is not the rightmost pinned one, or a pinned group,
+    /// leaves the bar whole: every move lands in range, the pinned tabs stay in front, and a
+    /// group keeps its tabs in order.
+    #[test]
+    fn unpinning_a_middle_pinned_tab_keeps_the_bar_whole() {
+        // [P0 P1 P2 U3 U4], unpin the middle one: it lands at the boundary.
+        assert_eq!(apply_pin(&[N; 5], &[true, true, true, false, false], &[1], false), vec![0, 2, 1, 3, 4]);
+        assert_eq!(pin_target(&[true, false, true, false, false], 1), 2, "taken out, the other pinned tabs fill 0 and 1; it goes to 2");
+        // A pinned group in the middle of the pinned tabs, unpinned member by member right to left.
+        assert_eq!(apply_pin(&[N, A, A, N], &[true, true, true, true], &[1, 2], false), vec![0, 3, 1, 2], "[P G G P] gives [P P G G]");
+        // Every pin pattern of five tabs: the target is always in range, and unpinning any pinned
+        // tab leaves a permutation with the pinned tabs first.
+        for bits in 0u32..32 {
+            let pinned: Vec<bool> = (0..5).map(|i| bits & (1 << i) != 0).collect();
+            for index in 0..5 {
+                let mut flags = pinned.clone();
+                flags[index] = !flags[index];
+                assert!(pin_target(&flags, index) < 5, "{pinned:?} {index}");
+                let order = apply_pin(&[N; 5], &pinned, &[index], !pinned[index]);
+                let mut sorted = order.clone();
+                sorted.sort_unstable();
+                assert_eq!(sorted, vec![0, 1, 2, 3, 4], "{pinned:?} {index}");
+                let lead = order.iter().take_while(|&&i| flags[i]).count();
+                assert_eq!(lead, flags.iter().filter(|p| **p).count(), "pinned tabs lead: {pinned:?} {index} gave {order:?}");
+            }
+        }
+        // The drag's zone clamp counts the other pinned tabs too: a tab mid-unpin sits left of
+        // the boundary and must still land inside the bar (`tab_drag::clamp_to_zone`).
+        let ui = include_str!("tab_drag.rs");
+        assert!(ui.contains("fn clamp_to_zone("));
     }
 
     #[test]
@@ -542,6 +637,11 @@ mod tests {
         assert_eq!(close_question(CloseTabs::Outside, false, 1), "Close all tabs outside this group? (1 tabs)");
         assert_eq!(close_question(CloseTabs::Right, false, 2), "Close all tabs to the right of this group? (2 tabs)");
         assert_eq!(close_question(CloseTabs::Right, true, 2), "Close all tabs below this group? (2 tabs)");
+        assert_eq!(close_question(CloseTabs::Others, false, 4), "Close all other tabs? (4 tabs)");
+        assert_eq!(close_question(CloseTabs::RightOfTab, false, 2), "Close all tabs to the right of this one? (2 tabs)");
+        assert_eq!(close_question(CloseTabs::RightOfTab, true, 1), "Close all tabs below this one? (1 tabs)");
+        assert!(CloseTabs::Group.always_asks() && CloseTabs::Outside.always_asks() && CloseTabs::Right.always_asks());
+        assert!(!CloseTabs::Others.always_asks() && !CloseTabs::RightOfTab.always_asks());
         assert_eq!(CLOSE_TABS_HEADING, "Close Tabs");
         assert_eq!((CLOSE_TABS_BUTTONS, CLOSE_TABS_ID), (["Close", "Cancel"], "NoSyncCloseTabGroup"));
         assert_eq!(copy_name("Build"), "Build copy");

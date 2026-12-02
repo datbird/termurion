@@ -5,6 +5,7 @@
 //! `PT:9427-9478`). The rules are `crate::tab_groups`'s and `crate::tab_menu`'s.
 
 use super::*;
+use crate::close_rules;
 use crate::prompt_ui::{PromptResult, PromptWindow};
 use crate::tab_groups::{self, CloseTabs, TabGroup};
 use crate::tab_menu::{self, TabCtx};
@@ -83,7 +84,8 @@ impl App {
         }
         let step = {
             let order: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str())).collect();
-            tab_groups::single_tab_move(&order, self.active, offset)
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            tab_groups::single_tab_move(&order, &pinned, self.active, offset)
         };
         if step.changes_membership {
             self.set_tab_group(self.active, step.new_group);
@@ -384,17 +386,29 @@ impl App {
         self.close_tabs(ids, CloseTabs::Right);
     }
 
-    /// Closes the tabs `ids` after one question (`PT closeTabs:confirmWith:skippingPinned:`,
-    /// `PT:9890-9917`): iTerm2's persistent warning, in the alert queue, asked once while the
-    /// same question waits; each tab then closes as `closeTab:` does, a tmux tab asking tmux.
-    /// Lock Layout refuses.
+    /// Closes the tabs `ids` after one question (`PT closeTabs:confirmWith:skippingPinned:
+    /// alwaysConfirm:`, `PT:9890-9917`): iTerm2's persistent warning, in the alert queue, asked
+    /// once while the same question waits; each tab then closes as `closeTab:` does, a tmux tab
+    /// asking tmux. The group commands always ask; a tab's Close Other Tabs and Close Tabs to the
+    /// Right ask only when a tab would ask closed alone (Prompt Before Closing, a lock) or
+    /// "Confirm closing multiple sessions" applies, and list the running jobs
+    /// (`close_rules::batch_prompt_with`). Lock Layout refuses.
     fn close_tabs(&mut self, ids: Vec<u64>, what: CloseTabs) {
         if ids.is_empty() || !self.layout_allowed(LayoutOp::CloseTab) {
             return;
         }
         let Some(window) = self.current_window() else { return };
         let vertical = tab_position::vertical(self.tab_position());
-        let ask = close_tabs_ask(window, what, vertical, ids);
+        let tabs = self.batch_tab_jobs(&ids);
+        let panes: Vec<PaneId> = ids.iter().filter_map(|id| self.tabs.iter().find(|t| t.id == *id)).flat_map(|t| t.layout.panes()).collect();
+        let rules = close_rules::BatchRules { always: what.always_asks(), confirm_multiple: self.globals.bool("OnlyWhenMoreTabs") };
+        let notes: Vec<String> = self.workgroup_close_warning(&panes).into_iter().collect();
+        let Some(prompt) = close_rules::batch_prompt_with(&tabs, rules, &notes) else {
+            // Nothing to ask: they close on the loop's next pass, as an answered Close does.
+            self.pending_tab_closes.push((window, ids));
+            return;
+        };
+        let ask = close_tabs_ask_with(window, what, vertical, ids, &prompt);
         if !self.alert_waits(|then| *then == ask.then) {
             self.ask_scripts(ask);
         }
@@ -404,8 +418,8 @@ impl App {
     /// `ids` still in `window` on the loop's next pass (a close needs the event loop); Cancel,
     /// or closing the alert, closes nothing.
     pub(super) fn close_tabs_answered(&mut self, window: WindowId, ids: Vec<u64>, index: usize) {
-        if index == 0 {
-            self.pending_tab_closes.push((window, ids));
+        if let Some(closes) = answered_closes(window, ids, index) {
+            self.pending_tab_closes.push(closes);
         }
     }
 
@@ -419,13 +433,19 @@ impl App {
         }
     }
 
-    /// Closes the tabs `ids` as `closeTab:` does, asking nothing (a tmux tab asks tmux).
+    /// Closes the tabs `ids` as `closeTab:` does, asking nothing (a tmux tab asks tmux). A tab
+    /// that closed on its own meanwhile, while the question was up or while an earlier one
+    /// closed, is skipped (`PT closeTabs:`).
     fn close_each(&mut self, ids: Vec<u64>, event_loop: &ActiveEventLoop) {
         let Some(window) = self.current_window() else { return };
         for id in ids {
             // The window goes with its last tab.
             if !self.enter(window) {
                 break;
+            }
+            let open: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+            if close_rules::still_open(&[id], &open).is_empty() {
+                continue;
             }
             let Some(i) = self.tabs.iter().position(|t| t.id == id) else { continue };
             if !self.tmux_close_tab(i) {
@@ -615,6 +635,13 @@ impl App {
         let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
         match action {
             "select" => self.select_tab(at),
+            // `PT renameTabContextualMenuAction:`: the clicked tab (found by id above, so one that
+            // closed while the menu was open never gets here) is selected, then its title window
+            // opens; the window keeps the id and looks the tab up again when it is confirmed.
+            "rename-tab" => {
+                self.select_tab(at);
+                self.open_title_prompt_for(event_loop, Some(tab));
+            }
             // `PT editSession:`: the tab's focused session.
             "edit-session" => {
                 let pane = self.tabs[at].focused;
@@ -629,7 +656,9 @@ impl App {
                 let from = if action == "close-right" { at + 1 } else { 0 };
                 let close: Vec<usize> = (from..self.tabs.len()).filter(|&i| i != at && !self.tabs[i].pinned).collect();
                 let ids = self.tab_ids(&close);
-                self.close_each(ids, event_loop);
+                // One question for the batch (`PT closeTabs:confirmWith:`); a tab that closes
+                // while it is up is skipped when the answer comes.
+                self.close_tabs(ids, if action == "close-right" { CloseTabs::RightOfTab } else { CloseTabs::Others });
             }
             "move-window" if self.layout_allowed(LayoutOp::MoveTab) => self.move_tab_at_to_new_window(at),
             "pin" => self.toggle_pin(tab),
@@ -730,12 +759,26 @@ impl App {
     }
 }
 
-/// The group close commands' question for the tabs `ids` of `window` (`PT:9899-9907`): "<question>
+/// The close commands' question for the tabs `ids` of `window` (`PT:9899-9907`): "<question>
 /// (N tabs)" under "Close Tabs", Close or Cancel, the persistent `NoSyncCloseTabGroup`. Closing
 /// the alert presses Cancel.
+#[cfg(test)]
 pub(super) fn close_tabs_ask(window: WindowId, what: CloseTabs, vertical: bool, ids: Vec<u64>) -> super::scripts_alerts::Ask {
-    let text = tab_groups::close_question(what, vertical, ids.len());
+    close_tabs_ask_with(window, what, vertical, ids, &close_rules::Prompt { body: String::new() })
+}
+
+/// `close_tabs_ask` with the jobs and notes of `prompt` after the question.
+pub(super) fn close_tabs_ask_with(window: WindowId, what: CloseTabs, vertical: bool, ids: Vec<u64>, prompt: &close_rules::Prompt) -> super::scripts_alerts::Ask {
+    let question = tab_groups::close_question(what, vertical, ids.len());
+    // `close_question` ends with its count; the body follows as paragraphs.
+    let text = if prompt.body.is_empty() { question } else { format!("{question}\n\n{}", prompt.body) };
     super::scripts_alerts::ask(tab_groups::CLOSE_TABS_HEADING, &text, &tab_groups::CLOSE_TABS_BUTTONS, Some(tab_groups::CLOSE_TABS_ID), crate::warnings::Kind::Persistent, super::scripts_alerts::Then::CloseTabs { window, ids })
+}
+
+/// What the Close Tabs answer `index` does (0 is Close): the tabs to close, in their window. Cancel,
+/// or closing the alert, closes nothing.
+pub(super) fn answered_closes(window: WindowId, ids: Vec<u64>, index: usize) -> Option<(WindowId, Vec<u64>)> {
+    (index == 0).then_some((window, ids))
 }
 
 /// Collapse Group's plan (`PT collapseTabGroup:animated:`, `PT:9538-9580`) for `group` over
@@ -1020,6 +1063,49 @@ mod tests {
         queued.push_back(close_tabs_ask(window, CloseTabs::Right, true, vec![7, 8]));
         assert!(waits(None, &queued, |t| *t == ask.then));
         assert!(!waits(None, &queued, |t| *t == Then::CloseTabs { window, ids: vec![9] }));
+    }
+
+    /// 7ea65c742: Close Other Tabs asks once, with the jobs; closing goes on after the answer for the
+    /// tabs still in the window, and a tab that closed on its own while the question was up is
+    /// skipped, never replaced by whichever tab is current.
+    #[test]
+    fn close_others_skips_tabs_that_closed() {
+        use super::super::scripts_alerts::Then;
+        let window = WindowId::from(4);
+        // Tab 1 was clicked; tabs 2, 3 and 4 are to close, and tab 3 runs vim under a profile that asks.
+        let jobs = |number: usize, names: &[&str], ask: bool| close_rules::TabJobs { number, jobs: names.iter().map(|n| n.to_string()).collect(), live: 1, has_reason: ask, ..Default::default() };
+        let tabs = [jobs(2, &[], false), jobs(3, &["vim"], true), jobs(4, &[], false)];
+        let prompt = close_rules::batch_prompt(&tabs).expect("asks");
+        let ask = close_tabs_ask_with(window, CloseTabs::Others, false, vec![12, 13, 14], &prompt);
+        assert_eq!((ask.spec.heading.as_str(), ask.spec.text.as_str()), ("Close Tabs", "Close all other tabs? (3 tabs)\n\nTab #3 is running vim."));
+        assert_eq!(ask.spec.labels, vec!["Close".to_string(), "Cancel".to_string()]);
+        let Then::CloseTabs { window: asked_in, ids } = ask.then else { panic!("not a Close Tabs question") };
+        assert_eq!((asked_in, ids.clone()), (window, vec![12, 13, 14]));
+        // Cancel closes nothing; Close queues the tabs for the loop's next pass.
+        assert_eq!(answered_closes(window, ids.clone(), 1), None);
+        let (_, queued) = answered_closes(window, ids, 0).expect("Close");
+        assert_eq!(queued, vec![12, 13, 14]);
+        // Tab 13 closed on its own while the question was open: the pass closes 12 and 14 only,
+        // each looked up by id as `close_each` does at its turn.
+        let mut open = vec![11u64, 12, 14];
+        let mut closed = Vec::new();
+        for id in queued {
+            if close_rules::still_open(&[id], &open).is_empty() {
+                continue;
+            }
+            open.retain(|t| *t != id);
+            closed.push(id);
+        }
+        assert_eq!((closed, open), (vec![12, 14], vec![11]), "tab 11, the one kept, is untouched");
+        // The App's walk is this walk, and a menu pick goes through the one question.
+        let src = include_str!("tab_groups_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let each = &src[src.find("fn close_each(").unwrap()..];
+        assert!(each[..each.find("\n    }\n").unwrap()].contains("close_rules::still_open(&[id], &open)"));
+        let answered = &src[src.find("fn close_tabs_answered(").unwrap()..];
+        assert!(answered[..answered.find("\n    }\n").unwrap()].contains("answered_closes("));
+        let action = &src[src.find("\"close-others\" | \"close-right\"").unwrap()..];
+        let action = &action[..action.find("\"move-window\"").unwrap()];
+        assert!(action.contains("self.close_tabs(ids,") && !action.contains("self.close_each("), "{action}");
     }
 
     #[test]

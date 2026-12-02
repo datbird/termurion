@@ -97,6 +97,128 @@ pub fn with_notes(body: String, notes: &[String]) -> String {
     if notes.is_empty() { body } else { format!("{body}\n\n{}", notes.join("\n")) }
 }
 
+/// One tab of a batch close, as the question reads it (`closeConfirmationBodyForTabs:`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabJobs {
+    /// The tab's number as the bar shows it (from 1).
+    pub number: usize,
+    /// The programs running under every one of its sessions, not the shells.
+    pub jobs: Vec<String>,
+    /// Sessions whose shell has not exited.
+    pub live: usize,
+    pub pinned: bool,
+    /// Prompt Before Closing (or a lock, or a workgroup) gives a reason to ask about this tab.
+    pub has_reason: bool,
+    /// A session of the tab is locked.
+    pub locked: bool,
+}
+
+/// When a batch close asks beyond its tabs' own reasons.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BatchRules {
+    /// Asks even when no tab would ask closed alone (the group commands do).
+    pub always: bool,
+    /// "Confirm closing multiple sessions" (`OnlyWhenMoreTabs`).
+    pub confirm_multiple: bool,
+}
+
+/// What a batch close's question says after its first line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Prompt {
+    /// The paragraphs after the question, joined by blank lines; empty when there is nothing to add.
+    pub body: String,
+}
+
+impl Prompt {
+    /// The whole text: "<question> (N tabs)" and then the body (`confirmCloseTabs:question:`).
+    pub fn text(&self, question: &str, count: usize) -> String {
+        let first = format!("{question} ({count} tabs)");
+        if self.body.is_empty() { first } else { format!("{first}\n\n{}", self.body) }
+    }
+}
+
+/// The most job names a batch question lists in a sentence; more become one bullet per tab.
+const MAX_JOBS_IN_SENTENCE: usize = 3;
+
+/// The jobs of the tabs being closed together (`closeConfirmationBodyForTabs:`), None when none
+/// runs anything. A few jobs get a sentence; more get one bullet per tab with jobs.
+pub fn batch_body(tabs: &[TabJobs]) -> Option<String> {
+    let mut all: Vec<String> = Vec::new();
+    let mut bullets: Vec<String> = Vec::new();
+    let mut with_jobs: Vec<&TabJobs> = Vec::new();
+    for t in tabs.iter().filter(|t| !t.jobs.is_empty()) {
+        with_jobs.push(t);
+        all.extend(t.jobs.iter().cloned());
+        bullets.push(format!("\u{2022} Tab #{}: {}", t.number, oxford(&counted(&t.jobs))));
+    }
+    if all.is_empty() {
+        return None;
+    }
+    let sorted = counted(&all);
+    if sorted.len() <= MAX_JOBS_IN_SENTENCE {
+        let joined = oxford(&sorted);
+        return Some(match with_jobs.as_slice() {
+            [only] => format!("Tab #{} is running {joined}.", only.number),
+            _ => format!("The tabs being closed are running {joined}."),
+        });
+    }
+    let mut lines = vec!["The tabs being closed are running the following jobs:".to_string()];
+    lines.extend(bullets);
+    Some(lines.join("\n"))
+}
+
+/// Whether a batch close of `tabs` asks (`confirmCloseTabs:question:alwaysConfirm:`): `always`, a
+/// pinned tab, a tab with a live session and a reason, or more than one live session with
+/// "Confirm closing multiple sessions" on.
+pub fn batch_must_ask(tabs: &[TabJobs], rules: BatchRules) -> bool {
+    let live: usize = tabs.iter().map(|t| t.live).sum();
+    rules.always || tabs.iter().any(|t| t.pinned || (t.live > 0 && t.has_reason)) || (live > 1 && rules.confirm_multiple)
+}
+
+/// The question for closing `tabs` together, None when they close without asking: the jobs
+/// they run, a note when a session is locked, then the notes (a workgroup's cascade) the caller
+/// gathered. The first line is the caller's (`Prompt::text`).
+pub fn batch_prompt_with(tabs: &[TabJobs], rules: BatchRules, notes: &[String]) -> Option<Prompt> {
+    if !batch_must_ask(tabs, rules) {
+        return None;
+    }
+    let mut paragraphs: Vec<String> = Vec::new();
+    paragraphs.extend(batch_body(tabs));
+    if tabs.iter().any(|t| t.locked) {
+        paragraphs.push("Some of these tabs have locked sessions.".to_string());
+    }
+    paragraphs.extend(notes.iter().filter(|n| !n.is_empty()).cloned());
+    Some(Prompt { body: paragraphs.join("\n\n") })
+}
+
+/// `batch_prompt_with` for Close Other Tabs and Close Tabs to the Right: asks only when a tab's
+/// own rules ask, and not for "Confirm closing multiple sessions".
+pub fn batch_prompt(tabs: &[TabJobs]) -> Option<Prompt> {
+    batch_prompt_with(tabs, BatchRules::default(), &[])
+}
+
+/// The question's first line for Close Other Tabs (`closeOtherTabs:`).
+pub const CLOSE_OTHERS_QUESTION: &str = "Close all other tabs?";
+
+/// The question's first line for Close Tabs to the Right, or Below on a side bar
+/// (`closeTabsToTheRight:`).
+pub fn close_right_question(vertical: bool) -> &'static str {
+    if vertical { "Close all tabs below this one?" } else { "Close all tabs to the right of this one?" }
+}
+
+/// The jobs of every pane being closed, one list (`jobNamesForSessions:`): each pane adds to it
+/// and none replaces what the others named.
+pub fn every_pane_jobs(panes: &[Vec<String>]) -> Vec<String> {
+    panes.iter().flatten().cloned().collect()
+}
+
+/// The tabs of `wanted` (ids, in order) that are still open in `open`: a tab that closed while
+/// the question was up is skipped (`PT closeTabs:`, "A tab might have closed on its own while
+/// the confirmation was open").
+pub fn still_open(wanted: &[u64], open: &[u64]) -> Vec<u64> {
+    wanted.iter().copied().filter(|t| open.contains(t)).collect()
+}
+
 /// The tab to select after tab `closed` goes, leaving `remaining`; with
 /// moveLeftAfterClosingTab, the one to the left of a closed active tab.
 pub fn active_after_close(active: usize, closed: usize, remaining: usize, move_left: bool) -> usize {
@@ -215,6 +337,77 @@ pub fn quit_text(reasons: &[Reason], keep: bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    fn tab(number: usize, jobs: &[&str], live: usize) -> TabJobs {
+        TabJobs { number, jobs: jobs.iter().map(|j| j.to_string()).collect(), live, ..TabJobs::default() }
+    }
+
+    /// 7ea65c742: Close Other Tabs and Close Tabs to the Right follow Prompt Before Closing: they
+    /// ask when a tab with a live session has a reason (a profile that asks, a lock), when a pinned
+    /// tab is among them, or when the multiple-sessions setting applies; never for tabs with
+    /// nothing to ask about. The body lists the jobs.
+    #[test]
+    fn close_others_asks_when_jobs_run() {
+        let quiet = [tab(1, &[], 1), tab(3, &[], 1)];
+        assert_eq!(batch_prompt(&quiet), None, "nothing to ask about");
+        // A tab whose profile asks and has a live session.
+        let asks = TabJobs { has_reason: true, ..tab(2, &["vim"], 1) };
+        let p = batch_prompt(&[tab(1, &[], 1), asks.clone()]).expect("asks");
+        assert_eq!(p.body, "Tab #2 is running vim.");
+        assert_eq!(p.text(CLOSE_OTHERS_QUESTION, 2), "Close all other tabs? (2 tabs)\n\nTab #2 is running vim.");
+        // A reason on a tab with no live session asks nothing.
+        assert_eq!(batch_prompt(&[TabJobs { has_reason: true, ..tab(2, &[], 0) }]), None);
+        // Confirm closing multiple sessions: two live sessions ask, one does not.
+        let multi = BatchRules { confirm_multiple: true, ..BatchRules::default() };
+        assert!(batch_prompt_with(&quiet, multi, &[]).is_some());
+        assert_eq!(batch_prompt_with(&[tab(1, &[], 1)], multi, &[]), None);
+        assert_eq!(batch_prompt(&quiet), None, "the plain batch never reads that setting");
+        // A pinned tab always asks; the group commands ask even with nothing to say.
+        assert_eq!(batch_prompt(&[TabJobs { pinned: true, ..tab(1, &[], 0) }]).map(|p| p.body), Some(String::new()));
+        let always = BatchRules { always: true, ..BatchRules::default() };
+        assert_eq!(batch_prompt_with(&quiet, always, &[]).map(|p| p.text("Close this tab group?", 2)), Some("Close this tab group? (2 tabs)".to_string()));
+        // Locked sessions and a workgroup's cascade note follow the jobs, each a paragraph.
+        let locked = TabJobs { locked: true, has_reason: true, ..tab(4, &["vim"], 1) };
+        let p = batch_prompt_with(&[locked], BatchRules::default(), &["Closing this ends its workgroup.".to_string()]).unwrap();
+        assert_eq!(p.body, "Tab #4 is running vim.\n\nSome of these tabs have locked sessions.\n\nClosing this ends its workgroup.");
+        // The questions.
+        assert_eq!(CLOSE_OTHERS_QUESTION, "Close all other tabs?");
+        assert_eq!(close_right_question(false), "Close all tabs to the right of this one?");
+        assert_eq!(close_right_question(true), "Close all tabs below this one?");
+    }
+
+    /// 7ea65c742: a few jobs read as one sentence ("Tab #N is running ..." for one tab, "The tabs
+    /// being closed are running ..." for several); more than three kinds become one bullet per tab.
+    #[test]
+    fn batch_body_follows_iterm2() {
+        assert_eq!(batch_body(&[tab(1, &[], 1)]), None);
+        assert_eq!(batch_body(&[tab(3, &["vim", "ssh"], 1), tab(4, &[], 1)]).as_deref(), Some("Tab #3 is running ssh and vim."));
+        assert_eq!(batch_body(&[tab(1, &["vim"], 1), tab(2, &["htop"], 1)]).as_deref(), Some("The tabs being closed are running htop and vim."));
+        assert_eq!(batch_body(&[tab(1, &["sleep", "sleep", "vim"], 1)]).as_deref(), Some("Tab #1 is running 2 instances of \"sleep\" and vim."));
+        // Three kinds still fit a sentence; four do not.
+        assert_eq!(batch_body(&[tab(1, &["a", "b"], 1), tab(2, &["c"], 1)]).as_deref(), Some("The tabs being closed are running a, b, and c."));
+        let many = batch_body(&[tab(1, &["a", "b"], 1), tab(2, &[], 1), tab(5, &["c", "d", "c"], 1)]).unwrap();
+        assert_eq!(many, "The tabs being closed are running the following jobs:\n\u{2022} Tab #1: a and b\n\u{2022} Tab #5: 2 instances of \"c\" and d");
+    }
+
+    /// 7ea65c742: closing a window, or a tab with split panes, names the jobs of every pane, not
+    /// the last pane's.
+    #[test]
+    fn the_window_close_prompt_lists_every_panes_jobs() {
+        // Three panes of a window, each with its own jobs, collected as the close question does.
+        let panes: [Vec<String>; 3] = [vec!["vim".into()], vec!["htop".into(), "vim".into()], Vec::new()];
+        let all = every_pane_jobs(&panes);
+        assert_eq!(all, vec!["vim".to_string(), "htop".into(), "vim".into()]);
+        let sorted = counted(&all);
+        assert_eq!(body(Subject::Window, &sorted), "This window is running the following jobs: htop and 2 instances of \"vim\".");
+        assert_eq!(body(Subject::MultiPaneTab, &counted(&every_pane_jobs(&panes[..2]))), "This multi-pane tab is running the following jobs: htop and 2 instances of \"vim\".");
+        // The last pane having none does not empty the list (the old bug).
+        assert!(!body(Subject::Window, &sorted).contains("will be closed"));
+        // The App collects through this function, pane by pane.
+        let ui = include_str!("app/close_ui.rs");
+        let jobs = &ui[ui.find("fn job_names(").unwrap()..];
+        assert!(jobs[..jobs.find("\n    }\n").unwrap()].contains("every_pane_jobs"));
+    }
+
     use super::*;
 
     fn n(v: &[&str]) -> Vec<String> {

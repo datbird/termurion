@@ -1079,12 +1079,13 @@ impl App {
         let focused = self.tabs.get(self.active).map(|t| t.focused);
         // The gate is the FORMAT being non-empty, not its evaluated text (`PT:13636-13639`).
         let custom = self.win_title.as_deref().filter(|f| !f.is_empty()).map(|f| self.window_title_text(f, focused));
-        let title = crate::wintitle::window_title(
+        let title = crate::wintitle::caption_title(
             custom.as_deref(),
             self.tab_bar_visible(),
             self.globals.bool("ShowWindowTitleWhenTabBarInvisible"),
             focused.map(|f| self.window_title(f)).as_deref(),
             focused.map(|f| self.session_title(f)).as_deref(),
+            self.globals.bool("HTMLTabTitles"),
         );
         let client = focused.and_then(|f| self.tmux_client_of(f));
         crate::tmux_windows::window_title(&title, self.globals.bool("WindowNumber"), self.globals.bool("TmuxIncludeClientNameInWindowTitle"), client.as_deref())
@@ -1830,6 +1831,7 @@ impl App {
                 _ => {}
             }
         }
+        let had_focus = self.focused;
         let Some(g) = self.gpu.as_ref() else { return };
         let (outer, inner) = (g.window.outer_size(), g.window.inner_size());
         let pos = g.window.outer_position().unwrap_or_default();
@@ -1883,6 +1885,12 @@ impl App {
             crate::platform::window_style::set_skip_taskbar(w, accessory);
         }
         self.win_style = s;
+        // A window the person was typing in stays the key window when its title bar goes or comes.
+        if let Some(g) = self.gpu.as_ref()
+            && frames::refocus_after_style(had_focus, g.window.has_focus())
+        {
+            g.window.focus_window();
+        }
         // The style may enter or leave full screen: the border follows at once.
         self.apply_border();
         self.redraw();
@@ -2081,6 +2089,33 @@ pub(super) enum TitleEdit {
     Tab(WindowId, u64),
 }
 
+/// What a confirmed title window does.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TitleStep {
+    /// Set the window's title.
+    Window,
+    /// Set the title of the tab at this index of the window.
+    Tab(usize),
+    /// Its window or tab closed while the window was open: nothing changes.
+    Skip,
+}
+
+/// The index of the tab with id `tab` among the window's tabs `open` (their ids, in order).
+pub(super) fn title_edit_tab(open: &[u64], tab: u64) -> Option<usize> {
+    open.iter().position(|&t| t == tab)
+}
+
+/// What confirming `edit` does: `entered` says whether its window still exists, `open` is that
+/// window's tabs now. A tab is found by its id (`PT renameTabContextualMenuAction:` checks the
+/// clicked tab is still in the window); the current tab is never a stand-in for it.
+pub(super) fn title_step(edit: &TitleEdit, entered: bool, open: &[u64]) -> TitleStep {
+    match edit {
+        _ if !entered => TitleStep::Skip,
+        TitleEdit::Window(_) => TitleStep::Window,
+        TitleEdit::Tab(_, tab) => title_edit_tab(open, *tab).map_or(TitleStep::Skip, TitleStep::Tab),
+    }
+}
+
 impl App {
     /// The window settings a profile applies when its window opens: Hide After Opening and
     /// Lock Window Size Automatically.
@@ -2132,20 +2167,35 @@ impl App {
         let _ = crate::platform::caption::request_inner_size(&g.window, PhysicalSize::new(w, h));
     }
 
-    /// Edit Window Title and Edit Tab Title: a one-line window; an empty title clears it.
+    /// Edit Window Title and Edit Tab Title: a one-line window; an empty title clears it. Edit
+    /// Tab Title names the current tab.
     pub(super) fn open_title_prompt(&mut self, event_loop: &ActiveEventLoop, tab: bool) {
+        let named = if tab {
+            let Some(t) = self.tabs.get(self.active) else { return };
+            Some(t.id)
+        } else {
+            None
+        };
+        self.open_title_prompt_for(event_loop, named);
+    }
+
+    /// The title window for the tab `tab` (its id) or, with None, for the window. The tab is
+    /// named by id: a tab that closes while the window is open is skipped when it is confirmed
+    /// (`title_step`), never replaced by the current one. One already open is brought forward.
+    pub(super) fn open_title_prompt_for(&mut self, event_loop: &ActiveEventLoop, tab: Option<u64>) {
         if let Some((w, _)) = &self.title_prompt {
             return w.focus();
         }
         let Some(win) = self.current_window() else { return };
-        let (label, target, now) = if tab {
-            let Some(t) = self.tabs.get(self.active) else { return };
-            (crate::wintitle::TAB_TITLE_HELP, TitleEdit::Tab(win, t.id), t.title.clone().unwrap_or_default())
-        } else {
-            (crate::wintitle::WINDOW_TITLE_HELP, TitleEdit::Window(win), self.win_title.clone().unwrap_or_default())
+        let (label, target, now) = match tab {
+            Some(id) => {
+                let Some(t) = self.tabs.iter().find(|t| t.id == id) else { return };
+                (crate::wintitle::TAB_TITLE_HELP, TitleEdit::Tab(win, t.id), t.title.clone().unwrap_or_default())
+            }
+            None => (crate::wintitle::WINDOW_TITLE_HELP, TitleEdit::Window(win), self.win_title.clone().unwrap_or_default()),
         };
         let Some(g) = self.gpu.as_ref() else { return };
-        let title = if tab { crate::wintitle::SET_TAB_TITLE } else { crate::wintitle::SET_WINDOW_TITLE };
+        let title = if tab.is_some() { crate::wintitle::SET_TAB_TITLE } else { crate::wintitle::SET_WINDOW_TITLE };
         match crate::prompt_ui::PromptWindow::open(event_loop, &g.shared(), title, label, &now) {
             Ok(w) => self.title_prompt = Some((w, target)),
             Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
@@ -2153,17 +2203,18 @@ impl App {
     }
 
     /// Edit Tab Title's text for a tab of the current window (None clears it): a tmux tab's
-    /// names its tmux window.
+    /// names its tmux window. A tab that is gone is skipped.
     pub(super) fn apply_tab_title(&mut self, tab: u64, text: Option<String>) {
-        let first = self.tabs.iter().find(|t| t.id == tab).map(|t| t.focused);
-        let renamed = match (first, text.as_deref()) {
-            (Some(f), Some(name)) => self.tmux_rename(f, name),
-            _ => false,
+        let open: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let Some(at) = title_edit_tab(&open, tab) else { return };
+        let first = self.tabs[at].focused;
+        let renamed = match text.as_deref() {
+            Some(name) => self.tmux_rename(first, name),
+            None => false,
         };
-        if !renamed
-            && let Some(t) = self.tabs.iter_mut().find(|t| t.id == tab) {
-                t.title = text;
-            }
+        if !renamed {
+            self.tabs[at].title = text;
+        }
     }
 
     /// Events for the title window. False when `window` is not it.
@@ -2181,17 +2232,21 @@ impl App {
                 PromptResult::Ok(text) => {
                     let Some((_, target)) = self.title_prompt.take() else { return true };
                     let text = Some(text.trim().to_string()).filter(|t| !t.is_empty());
-                    match target {
-                        TitleEdit::Window(id) => {
-                            if self.enter(id) {
-                                self.win_title = text;
-                            }
-                        }
-                        TitleEdit::Tab(id, tab) => {
-                            if self.enter(id) {
+                    // The window and the tab are looked up again now, by the ids the window
+                    // was opened with: what closed meanwhile is skipped.
+                    let id = match target {
+                        TitleEdit::Window(id) | TitleEdit::Tab(id, _) => id,
+                    };
+                    let entered = self.enter(id);
+                    let open: Vec<u64> = if entered { self.tabs.iter().map(|t| t.id).collect() } else { Vec::new() };
+                    match title_step(&target, entered, &open) {
+                        TitleStep::Window => self.win_title = text,
+                        TitleStep::Tab(_) => {
+                            if let TitleEdit::Tab(_, tab) = target {
                                 self.apply_tab_title(tab, text);
                             }
                         }
+                        TitleStep::Skip => {}
                     }
                     self.redraw();
                 }
@@ -2299,6 +2354,51 @@ mod tests {
 
     fn tab(id: u64, pane: PaneId) -> Tab {
         Tab::new(id, Layout::new(pane), pane)
+    }
+
+    /// f74abc16e: Rename Tab opens the title window for the clicked tab, and confirming it renames
+    /// that tab by id. When the tab (or its window) closed while the window was open, nothing is
+    /// renamed: the current tab, or whichever tab now sits at the old index, is never a stand-in.
+    #[test]
+    fn rename_tab_skips_a_closed_tab() {
+        let window = WindowId::from(7);
+        // The tab menu picks "rename-tab" for tab 2 of [1, 2, 3]; the dialog is opened for it.
+        let (action, target) = crate::tab_menu::parse("tab-menu:rename-tab:2").unwrap();
+        assert_eq!(action, "rename-tab");
+        let edit = TitleEdit::Tab(window, target.parse().unwrap());
+        // The tabs as the confirm sees them, with their titles; the current tab is tab 3.
+        let confirm = |ids: &[u64], titles: &mut Vec<(u64, Option<String>)>, entered: bool, text: &str| {
+            if let TitleStep::Tab(i) = title_step(&edit, entered, ids) {
+                titles[i].1 = Some(text.to_string());
+            }
+        };
+        // Still there: tab 2 is renamed.
+        let mut titles = vec![(1, None), (2, None), (3, None)];
+        confirm(&[1, 2, 3], &mut titles, true, "build");
+        assert_eq!(titles, vec![(1, None), (2, Some("build".into())), (3, None)]);
+        // Tab 2 closed: tab 3 (now at index 1, and the current tab) keeps its title.
+        let mut titles = vec![(1, None), (3, None)];
+        confirm(&[1, 3], &mut titles, true, "build");
+        assert_eq!(titles, vec![(1, None), (3, None)]);
+        // Its window closed: nothing, even though a tab with the id may exist.
+        let mut titles = vec![(1, None), (2, None)];
+        confirm(&[1, 2], &mut titles, false, "build");
+        assert_eq!(titles, vec![(1, None), (2, None)]);
+        // The window's own title edit needs only its window.
+        assert_eq!(title_step(&TitleEdit::Window(window), true, &[]), TitleStep::Window);
+        assert_eq!(title_step(&TitleEdit::Window(window), false, &[]), TitleStep::Skip);
+        // The real paths: the menu's pick names the tab by id, the dialog keeps that id, and the
+        // confirm looks it up again (never `self.active`).
+        let menu = include_str!("tab_groups_ui.rs");
+        let pick = &menu[menu.find("\"rename-tab\" =>").unwrap()..];
+        let pick = &pick[..pick.find("\"new-tab\" =>").unwrap()];
+        assert!(pick.contains("open_title_prompt_for(event_loop, Some(tab))"), "{pick}");
+        let src = include_str!("windows_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let confirm_fn = &src[src.find("fn title_prompt_event(").unwrap()..];
+        let confirm_fn = &confirm_fn[..confirm_fn.find("\n    }\n").unwrap()];
+        assert!(confirm_fn.contains("title_step(&target, entered, &open)") && !confirm_fn.contains("self.active"));
+        let apply = &src[src.find("fn apply_tab_title(").unwrap()..];
+        assert!(apply[..apply.find("\n    }\n").unwrap()].contains("title_edit_tab(&open, tab)"));
     }
 
     #[test]

@@ -92,7 +92,7 @@ impl App {
             // One that named no session (a script failure, a debug notice, a link) still brings
             // Termurion forward.
             match older_click(&self.notified, click.shown) {
-                OlderClick::Session(pane) => self.reveal_pane(pane),
+                OlderClick::Session(pane) => self.reveal_notified_pane(pane),
                 OlderClick::Forward => self.bring_forward(),
             }
             self.activation = None;
@@ -117,7 +117,18 @@ impl App {
             return self.reveal_script_entry(&id);
         }
         let Some(pane) = self.last_notified else { return };
-        self.reveal_pane(pane);
+        self.reveal_notified_pane(pane);
+    }
+
+    /// A click on a notification about `pane` (a session's stable id, which survives tabs and
+    /// windows moving or closing around it): reveals the session where it is now, and does nothing
+    /// when it is gone (a016587a1). It never lands on another session or tab.
+    fn reveal_notified_pane(&mut self, pane: PaneId) {
+        let here = self.tabs.iter().map(|t| t.layout.panes()).collect::<Vec<_>>();
+        let parked: Vec<Vec<PaneId>> = self.windows.parked().flat_map(|(_, s)| s.tabs.iter().map(|t| t.layout.panes())).collect();
+        if click_target(pane, here.iter().chain(parked.iter()).flatten().copied(), |p| self.panes.contains_key(&p)).is_some() {
+            self.reveal_pane(pane);
+        }
     }
 
     /// Brings a pane to the front: its tab, the pane, the window.
@@ -325,6 +336,13 @@ fn notified_session(list: &std::collections::VecDeque<(u64, PaneId)>, shown: u64
     list.iter().rev().find(|(n, _)| *n == shown).map(|(_, p)| *p)
 }
 
+/// The session a click on a notification reveals: `pane` when it is still a live session in one
+/// of the windows' tabs (`in_tabs` lists the panes they hold), else nothing (a016587a1: "A click
+/// reveals the session in a tab with that ID, or does nothing").
+fn click_target(pane: PaneId, mut in_tabs: impl Iterator<Item = PaneId>, alive: impl Fn(PaneId) -> bool) -> Option<PaneId> {
+    (alive(pane) && in_tabs.any(|p| p == pane)).then_some(pane)
+}
+
 /// What a click on an older notification does.
 #[derive(Debug, PartialEq)]
 enum OlderClick {
@@ -344,6 +362,40 @@ mod tests {
 
     fn statuses(list: &[(PaneId, Option<&str>)]) -> HashMap<PaneId, Option<String>> {
         list.iter().map(|(id, s)| (*id, s.map(str::to_string))).collect()
+    }
+
+    /// a016587a1: a notification names its session by its stable id, so a click finds it after tabs
+    /// moved or closed, in any window; a session that is gone is not stood in for by another one.
+    #[test]
+    fn a_notification_click_finds_its_session_by_id() {
+        use std::collections::VecDeque;
+        let mut list: VecDeque<(u64, PaneId)> = VecDeque::new();
+        remember_notified(&mut list, 1, 30);
+        remember_notified(&mut list, 2, 50);
+        // Tabs reordered and an earlier tab closed: pane 30 is now the first of the window's tabs,
+        // but the click still names pane 30, not "tab 3".
+        let live = |p: PaneId| [10, 30, 50].contains(&p);
+        let tabs = || vec![30, 10, 50].into_iter();
+        assert_eq!(notified_session(&list, 1), Some(30));
+        assert_eq!(click_target(30, tabs(), live), Some(30));
+        // The session moved to another window (its panes are in that window's tabs now): found.
+        assert_eq!(click_target(50, vec![10, 30].into_iter().chain([50]), live), Some(50));
+        // Closed: nothing, whichever panes the tabs hold now.
+        let gone = |p: PaneId| [10, 50].contains(&p);
+        assert_eq!(click_target(30, vec![10, 50].into_iter(), gone), None);
+        // A pane id that a tab still lists but the session table dropped is nothing too.
+        assert_eq!(click_target(30, tabs(), gone), None);
+        // A click with no window at all (every tab closed).
+        assert_eq!(click_target(30, std::iter::empty(), live), None);
+        // Both click paths, the newest notification's and an older one's, reveal through it, and
+        // never `reveal_pane` on a stale id directly.
+        let src = include_str!("alerts_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let click = &src[src.find("fn reveal_notified(").unwrap()..];
+        let click = &click[..click.find("\n    }\n").unwrap()];
+        assert!(click.contains("self.reveal_notified_pane(pane)") && !click.contains("self.reveal_pane("), "{click}");
+        let newest = &src[src.find("fn reveal_newest(").unwrap()..];
+        let newest = &newest[..newest.find("\n    }\n").unwrap()];
+        assert!(newest.contains("self.reveal_notified_pane(pane)") && !newest.contains("self.reveal_pane("), "{newest}");
     }
 
     #[test]

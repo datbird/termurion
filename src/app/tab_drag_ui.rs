@@ -141,7 +141,7 @@ impl App {
                 self.tab_drop_marker = self.own_bar_group_slot(&group, x, y);
                 None
             }
-            Drag::Tab { from, .. } => match self.own_bar_drop(x, y, *from) {
+            Drag::Tab { from, start, .. } => match self.own_bar_drop(x, y, *from, *start) {
                 Some(Drop::Slot(slot)) => {
                     self.tab_drop_marker = Some(slot);
                     None
@@ -171,7 +171,7 @@ impl App {
         let drag = std::mem::replace(&mut self.drag, Drag::None);
         self.end_tab_drag();
         match drag {
-            Drag::Tab { from, began: true, before, .. } => self.drop_tab(from, before, event_loop),
+            Drag::Tab { from, start, began: true, before } => self.drop_tab(from, start, before, event_loop),
             Drag::Chip { group, began: true, .. } => self.drop_group(&group, event_loop),
             _ => {}
         }
@@ -182,12 +182,12 @@ impl App {
     /// chip is under it; in another window's bar it moves there (joining a collapsed group
     /// there the same way); outside every bar it tears off, unless it is pinned. `before` is
     /// this window's selected tab before the press.
-    fn drop_tab(&mut self, from: usize, before: Option<u64>, event_loop: &ActiveEventLoop) {
+    fn drop_tab(&mut self, from: usize, start: (f32, f32), before: Option<u64>, event_loop: &ActiveEventLoop) {
         if from >= self.tabs.len() {
             return;
         }
         let (x, y) = self.cursor;
-        let own = self.own_bar_drop(x, y, from);
+        let own = self.own_bar_drop(x, y, from, start);
         let screen = cursor_screen();
         let other = if own.is_none() { screen.and_then(|p| self.window_bar_drop(p)) } else { None };
         // A join has no slot of its own; the target rules only need where the pointer is.
@@ -301,10 +301,21 @@ impl App {
 
     /// Where the tab at `from`, dropped at the window point (`x`, `y`), goes in this window's
     /// tab bar: a slot, or the collapsed group whose chip is under it (the dragged tab is a
-    /// gap between pills); None off the bar.
-    fn own_bar_drop(&self, x: f32, y: f32, from: usize) -> Option<Drop> {
-        self.tab_bar_rect().filter(|b| b.contains(x, y))?;
-        Some(tab_drag::tab_drop(&self.bar_tab_rects(), &self.bar_pills(Some(from)), x, y, tab_position::vertical(self.tab_position())))
+    /// gap between pills); None off the bar. A drag that began at `start` stays locked to its
+    /// bar until the pointer is well away from it (`tab_drag::locked_to_bar`): off the bar but
+    /// held, the pointer's place along the bar still gives the slot, so a crooked reorder neither
+    /// tears the tab off nor drops it in another window's bar.
+    fn own_bar_drop(&self, x: f32, y: f32, from: usize, start: (f32, f32)) -> Option<Drop> {
+        let bar = self.tab_bar_rect()?;
+        let vertical = tab_position::vertical(self.tab_position());
+        let (x, y) = if bar.contains(x, y) {
+            (x, y)
+        } else if self.tabs.get(from).is_some_and(|t| tab_drag::locked_to_bar(self.tabs.len() > 1, t.pinned, start, (x, y), self.scale(), vertical)) {
+            tab_drag::tracked_point(bar, x, y)
+        } else {
+            return None;
+        };
+        Some(tab_drag::tab_drop(&self.bar_tab_rects(), &self.bar_pills(Some(from)), x, y, vertical))
     }
 
     /// The slot the group `group` dragged by its chip drops at under the window point

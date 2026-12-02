@@ -28,6 +28,14 @@ pub fn window_title(custom: Option<&str>, bar_visible: bool, show_window_title: 
     chosen.unwrap_or(UNTITLED).to_string()
 }
 
+/// The window's caption text: `window_title`, without the lightweight HTML of "Support basic HTML
+/// tags in tab titles" when it is on (d89b08f69, 62df824da). The caption is plain text, so
+/// every source is stripped: a custom title, a program's own (OSC 0 or 2, tmux) and the session
+/// title (which holds the profile name).
+pub fn caption_title(custom: Option<&str>, bar_visible: bool, show_window_title: bool, window_title_text: Option<&str>, session_title: Option<&str>, html: bool) -> String {
+    crate::tab_layout::plain_title(&window_title(custom, bar_visible, show_window_title, window_title_text, session_title), html)
+}
+
 /// Whether a title a program sets goes to every session of its window: when each tab may
 /// not have its own window title (SeparateWindowTitlePerTab off, `PT:15578-15584`).
 pub fn shares_title(separate_per_tab: bool) -> bool {
@@ -210,6 +218,24 @@ mod tests {
         // SeparateWindowTitlePerTab off shares a program's title (PT:15578-15584).
         assert!(shares_title(false));
         assert!(!shares_title(true));
+    }
+
+    /// d89b08f69 and 62df824da: with HTML titles on, no window title source shows its tags.
+    #[test]
+    fn window_title_strips_tags() {
+        // A program's own title, a session title (profile name included) and a custom one.
+        assert_eq!(caption_title(None, true, true, Some("<b>build</b> &amp; <i>test</i>"), Some("zsh"), true), "build & test");
+        assert_eq!(caption_title(None, false, false, Some("vim"), Some("<b>Work</b> - <u>zsh</u>"), true), "Work - zsh");
+        assert_eq!(caption_title(Some("<font color=#f00>red</font> tab"), true, true, Some("vim"), Some("zsh"), true), "red tab");
+        // Off: the text is as written, tags and all.
+        assert_eq!(caption_title(None, true, true, Some("<b>build</b>"), Some("zsh"), false), "<b>build</b>");
+        // Untitled and plain titles are unchanged.
+        assert_eq!(caption_title(None, true, true, None, None, true), "Untitled");
+        assert_eq!(caption_title(None, true, true, Some("a < b"), None, true), "a < b");
+        // The caption path reads this function, not the bare rule.
+        let ui = include_str!("app/windows_ui.rs");
+        let base = &ui[ui.find("fn caption_base(").unwrap()..];
+        assert!(base[..base.find("\n    }\n").unwrap()].contains("wintitle::caption_title("));
     }
 
     #[test]

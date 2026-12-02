@@ -111,6 +111,22 @@ pub fn fit_label(text: &str, cells: usize) -> String {
     out
 }
 
+/// The label's styled runs when `HTMLTabTitles` is on (`SessionTitleView updateTitle`): the
+/// title parsed like a tab's (once per title, `html_runs_cached`), program text made inert as
+/// `fit_label` does, then cut to `cells` cells with an ellipsis, each kept character keeping
+/// its style.
+pub fn html_label(text: &str, cells: usize) -> Vec<crate::tab_layout::Run> {
+    use crate::tab_layout::Run;
+    let clean: Vec<Run> = crate::tab_layout::html_runs_cached(text)
+        .iter()
+        .map(|r| Run { text: r.text.chars().filter(|&c| !crate::inert_files::is_hidden(c)).collect(), ..r.clone() })
+        .filter(|r| !r.text.is_empty())
+        .collect();
+    let plain: String = clean.iter().map(|r| r.text.as_str()).collect();
+    let fitted = fit_label(&plain, cells);
+    crate::tab_layout::cut_runs(&clean, &fitted, crate::tab_layout::Truncation::Tail)
+}
+
 /// The lock mark's tooltip (`SessionTitleView.m:99`) and its accessibility description (`:88`;
 /// Termurion's UI Automation model has no node for it, ruling W9).
 pub const LOCK_TIP: &str = "This pane is locked. It cannot be moved, swapped, or dragged, and closing it requires confirmation. Right-click to unlock.";

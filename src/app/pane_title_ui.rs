@@ -162,6 +162,7 @@ impl App {
         let distinct = distinct_tab_colors(panes.iter().map(|&p| self.pane_tab_color(p)));
         let bview = self.broadcast_view();
         let dim_inactive = self.globals.bool("DimInactiveSplitPanes");
+        let html = self.globals.bool("HTMLTabTitles");
         // A see-through frame (`build_frame` set `frame_alpha`) gives each pane its 13g alpha, as
         // the pane's own background takes it; an opaque window draws every bar opaque.
         let alphas = if self.frame_alpha { self.pane_alphas(tab) } else { Vec::new() };
@@ -198,7 +199,7 @@ impl App {
             let ordinal = pane_title::ordinal_of(&panes, id);
             let text = pane_title::title_text(&self.session_title(id), ordinal, tag);
             let geometry = pane_title::geometry(title, self.scale(), parts.locked);
-            scene::pane_title_bar(frame, &scene::TitleBar { geometry, look, text: &text, show_label: !bar_in_title }, cell);
+            scene::pane_title_bar(frame, &scene::TitleBar { geometry, look, text: &text, show_label: !bar_in_title, html }, cell);
             drawn.push((id, geometry));
         }
         self.title_bars = drawn;

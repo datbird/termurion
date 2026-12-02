@@ -144,6 +144,14 @@ pub struct Frame {
     pub fullscreen: bool,
 }
 
+/// Whether a window the person was typing in takes the keyboard focus back after its style
+/// changed (074d280c8): switching between a style with a title bar and one without can leave no
+/// window in front, and typing then goes nowhere and the window menu is disabled until a click.
+/// `had_focus` is the window's state before the change, `has_focus` after.
+pub fn refocus_after_style(had_focus: bool, has_focus: bool) -> bool {
+    had_focus && !has_focus
+}
+
 /// The Compact theme ids (13, 16, 18) are Normal, Maximized, and Centered.
 pub fn unthemed(style: i64) -> i64 {
     match style {
@@ -273,6 +281,24 @@ pub fn frame(i: &Input) -> Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 074d280c8: a style change that dropped the window's keyboard focus gives it back; a window
+    /// that did not have it, or kept it, is left alone (no focus stolen from another window).
+    #[test]
+    fn the_window_keeps_focus_after_a_style_change() {
+        assert!(refocus_after_style(true, false), "had it, lost it");
+        assert!(!refocus_after_style(true, true), "kept it");
+        assert!(!refocus_after_style(false, false), "never had it: another window may");
+        assert!(!refocus_after_style(false, true));
+        // The style change asks, once, after every window change of the style.
+        let ui = include_str!("app/windows_ui.rs");
+        let apply = &ui[ui.find("fn apply_window_style(").unwrap()..];
+        let apply = &apply[..apply.find("\n    }\n").unwrap()];
+        let last = apply.rfind("self.win_style = s;").unwrap();
+        let ask = apply.find("frames::refocus_after_style(had_focus").unwrap();
+        assert!(last < ask && apply.matches("focus_window()").count() == 1, "{apply}");
+    }
+
 
     fn input(style: i64) -> Input {
         Input {

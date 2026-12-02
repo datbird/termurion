@@ -630,6 +630,9 @@ mod tests {
         assert_eq!(html_text(&"<a".repeat(1 << 19)), "");
         assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
         assert_eq!(html_text("&#x41;&amp;&unknown;&"), "A&&unknown;&");
+        // 3c658db0b: the entities `iterm2.escape_html()` writes, and a font tag that only colors.
+        assert_eq!(html_text("a &lt;b&gt; &quot;c&quot; &#39;d&#39; &amp;lt;"), "a <b> \"c\" 'd' &lt;");
+        assert_eq!(html_text("<font color=#ff0000>red</font> text"), "red text");
         assert_eq!(ERROR_HEADING, "Status Bar Script Error");
     }
 

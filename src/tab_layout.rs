@@ -542,53 +542,188 @@ pub struct Run {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    /// A `<font color=#rrggbb>` color; None draws in the label's own color.
+    pub color: Option<[u8; 3]>,
+}
+
+impl Run {
+    /// Text with no style.
+    pub fn plain(text: impl Into<String>) -> Run {
+        Run { text: text.into(), bold: false, italic: false, underline: false, color: None }
+    }
+
+    /// What decides whether two neighbors can merge: everything but the text.
+    fn look(&self) -> ([bool; 3], Option<[u8; 3]>) {
+        ([self.bold, self.italic, self.underline], self.color)
+    }
+}
+
+/// What makes a title HTML, found in any case: a tag, a font tag or one of the entities the
+/// parser decodes (`NSA newAttributedStringWithHTML:attributes:`, `PSMDecodeHTMLEntities`).
+const HTML_MARKERS: [&str; 13] = ["<b>", "<i>", "<u>", "</b>", "</i>", "</u>", "<font", "</font>", "&lt;", "&gt;", "&quot;", "&#39;", "&amp;"];
+
+/// `#rgb` or `#rrggbb` (the `PSMColorFromHTMLHexString` rule), trimmed of white space.
+fn hex_color(text: &str) -> Option<[u8; 3]> {
+    let hex = text.trim().strip_prefix('#')?;
+    if !hex.is_ascii() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let byte = |s: &str| u8::from_str_radix(s, 16).ok();
+    match hex.len() {
+        3 => {
+            let d = |i: usize| byte(&hex[i..=i]).map(|v| v * 17);
+            Some([d(0)?, d(1)?, d(2)?])
+        }
+        6 => Some([byte(&hex[0..2])?, byte(&hex[2..4])?, byte(&hex[4..6])?]),
+        _ => None,
+    }
+}
+
+/// Entities decoded in HTML text; "&amp;" last, so "&amp;lt;" reads "&lt;" (`PSMDecodeHTMLEntities`).
+fn decode_entities(text: &str) -> String {
+    if !text.contains('&') {
+        return text.to_string();
+    }
+    text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&#39;", "'").replace("&amp;", "&")
+}
+
+/// How far white space runs from `at` in `s` (a Unicode space counts, as the parser's `\s`).
+fn skip_space(s: &str, at: usize) -> usize {
+    at + s[at..].char_indices().find(|(_, c)| !c.is_whitespace()).map_or(s.len() - at, |(i, _)| i)
+}
+
+/// A `<font color=...>` tag at the start of `s` (already lower case): its length and the color
+/// it names (None when the value is not a hex color). The tag is `<font`, white space, `color`,
+/// `=`, a double-quoted, single-quoted or bare value, then `>`.
+fn font_tag(s: &str) -> Option<(usize, Option<[u8; 3]>)> {
+    let rest = s.strip_prefix("<font")?;
+    let at = skip_space(rest, 0);
+    if at == 0 {
+        return None;
+    }
+    let rest = rest[at..].strip_prefix("color")?;
+    let rest = &rest[skip_space(rest, 0)..];
+    let rest = rest.strip_prefix('=')?;
+    let rest = &rest[skip_space(rest, 0)..];
+    let value_len = |text: &str| -> Option<usize> {
+        // Each way to write the value, in order, then white space and the closing ">".
+        let mut ways: Vec<usize> = Vec::new();
+        for q in ['"', '\''] {
+            if let Some(inner) = text.strip_prefix(q)
+                && let Some(end) = inner.find(q) {
+                    ways.push(end + 2);
+                }
+        }
+        ways.push(text.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>')).unwrap_or(text.len()));
+        ways.into_iter().find(|&n| text[skip_space(text, n)..].starts_with('>'))
+    };
+    let n = value_len(rest)?;
+    let end = skip_space(rest, n) + 1;
+    let consumed = s.len() - rest.len() + end;
+    // The color is read from the value as a program wrote it: an optional quote, then up to
+    // a quote, white space or ">".
+    let value = &rest[..n];
+    let value = value.strip_prefix(['"', '\'']).unwrap_or(value).trim_start();
+    let value = value.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>')).next().unwrap_or("");
+    Some((consumed, hex_color(value)))
 }
 
 /// An HTML tab title's styled runs (`NSA newAttributedStringWithHTML:attributes:`). A title is
-/// HTML only when it holds "<b>", "<i>" or "<u>" (exactly, as iTerm2's `containsString:`);
-/// otherwise it is one plain run as written. In HTML, the six tags are found in any case, but
-/// only the lower-case ones toggle their style; "&lt;" and "&amp;" are decoded between tags.
+/// HTML when it holds one of the tags `<b>`, `<i>`, `<u>`, `<font` or their closers, or one of
+/// the entities `&lt;` `&gt;` `&quot;` `&#39;` `&amp;`, in any case; otherwise it is one plain
+/// run as written. In HTML the tags toggle their style in any case, `<font color=#rrggbb>`
+/// colors its text until its `</font>`, and the five entities are decoded between tags.
 pub fn html_runs(title: &str) -> Vec<Run> {
+    let lower = title.to_ascii_lowercase();
+    if !HTML_MARKERS.iter().any(|m| lower.contains(m)) {
+        return if title.is_empty() { Vec::new() } else { vec![Run::plain(title)] };
+    }
     const OPEN: [&str; 3] = ["<b>", "<i>", "<u>"];
     const CLOSE: [&str; 3] = ["</b>", "</i>", "</u>"];
-    let plain = |text: &str| Run { text: text.to_string(), bold: false, italic: false, underline: false };
-    if !OPEN.iter().any(|t| title.contains(t)) {
-        return if title.is_empty() { Vec::new() } else { vec![plain(title)] };
-    }
     let mut runs: Vec<Run> = Vec::new();
     let mut style = [false; 3];
-    let mut push = |text: &str, style: [bool; 3]| {
-        let text = text.replace("&lt;", "<").replace("&amp;", "&");
+    // Each <font> pushes its color, or nothing when it has none, so its </font> gives back
+    // the color outside it.
+    let mut colors: Vec<Option<[u8; 3]>> = Vec::new();
+    let mut push = |text: &str, style: [bool; 3], colors: &[Option<[u8; 3]>]| {
+        let text = decode_entities(text);
         if text.is_empty() {
             return;
         }
+        let color = colors.iter().rev().find_map(|c| *c);
         match runs.last_mut() {
-            Some(r) if [r.bold, r.italic, r.underline] == style => r.text.push_str(&text),
-            _ => runs.push(Run { text, bold: style[0], italic: style[1], underline: style[2] }),
+            Some(r) if r.look() == (style, color) => r.text.push_str(&text),
+            _ => runs.push(Run { text, bold: style[0], italic: style[1], underline: style[2], color }),
         }
     };
-    let bytes = title.as_bytes();
     let (mut cursor, mut i) = (0, 0);
-    while i < bytes.len() {
-        let tag = OPEN.iter().chain(CLOSE.iter()).find(|t| {
-            bytes.get(i..i + t.len()).is_some_and(|b| b.eq_ignore_ascii_case(t.as_bytes()))
-        });
-        let Some(tag) = tag else {
+    while i < title.len() {
+        if !lower.is_char_boundary(i) {
+            i += 1;
+            continue;
+        }
+        let here = &lower[i..];
+        let tag = if here.starts_with('<') {
+            OPEN.iter().chain(CLOSE.iter()).find(|t| here.starts_with(**t)).map(|t| (t.len(), Some(*t), None)).or_else(|| {
+                if here.starts_with("</font>") {
+                    Some((7, Some("</font>"), None))
+                } else {
+                    font_tag(here).map(|(n, c)| (n, Some("<font"), c))
+                }
+            })
+        } else {
+            None
+        };
+        let Some((len, kind, color)) = tag else {
             i += 1;
             continue;
         };
-        push(&title[cursor..i], style);
-        let found = &title[i..i + tag.len()];
-        if let Some(k) = OPEN.iter().position(|t| *t == found) {
-            style[k] = true;
-        } else if let Some(k) = CLOSE.iter().position(|t| *t == found) {
-            style[k] = false;
+        push(&title[cursor..i], style, &colors);
+        match kind {
+            Some("<font") => colors.push(color),
+            Some("</font>") => {
+                colors.pop();
+            }
+            Some(t) => {
+                if let Some(k) = OPEN.iter().position(|o| *o == t) {
+                    style[k] = true;
+                } else if let Some(k) = CLOSE.iter().position(|c| *c == t) {
+                    style[k] = false;
+                }
+            }
+            None => {}
         }
-        i += tag.len();
+        i += len;
         cursor = i;
     }
-    push(&title[cursor..], style);
+    push(&title[cursor..], style, &colors);
     runs
+}
+
+thread_local! {
+    /// The styled runs of the titles seen lately, by title: a title is parsed when it changes,
+    /// not each time a bar draws.
+    static RUNS_SEEN: std::cell::RefCell<std::collections::HashMap<String, std::rc::Rc<[Run]>>> = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// The most titles whose runs are kept.
+const RUNS_KEPT: usize = 256;
+
+/// `html_runs` once per distinct title: a bar that draws again with the same title reuses the
+/// runs. The keep is bounded, so a program cycling titles cannot grow it.
+pub fn html_runs_cached(title: &str) -> std::rc::Rc<[Run]> {
+    RUNS_SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        if let Some(r) = seen.get(title) {
+            return r.clone();
+        }
+        if seen.len() >= RUNS_KEPT {
+            seen.clear();
+        }
+        let runs: std::rc::Rc<[Run]> = html_runs(title).into();
+        seen.insert(title.to_string(), runs.clone());
+        runs
+    })
 }
 
 /// The title's text without its HTML when HTML titles are on (`removingHTMLFromTabTitleIfNeeded`).
@@ -617,6 +752,16 @@ pub fn subtitle_text(subtitle: &str, status: Option<&str>, show_status: bool) ->
         Some(s) => format!("{s} \u{2013} {subtitle}"),
         None => subtitle.to_string(),
     }
+}
+
+/// A tab's title as the bar shows it, built in one place (`PTYTab tabBarLabel`, 6b64d5802): a tmux
+/// tab's label first, else the title the person set (Edit Tab Title, Rename Tab, or the
+/// profile's custom tab title) when it is not empty, else the session's own title. Every label
+/// refresh (a status change, a subtitle change, a new session name) goes through here, so none
+/// of them can put the session's name where the person's title was. `session` is read only
+/// when it is needed.
+pub fn tab_title(tmux_label: Option<String>, manual: Option<String>, session: impl FnOnce() -> String) -> String {
+    tmux_label.or_else(|| manual.filter(|t| !t.is_empty())).unwrap_or_else(session)
 }
 
 /// The tab's tooltip (`PT tabView:toolTipForTabViewItem:`); `name` is already without HTML.
@@ -863,36 +1008,36 @@ pub fn to_px(r: Rect, scale: f32) -> Rect {
 
 /// The styled runs of `truncated`, a cut of the runs' text by `truncate`: each kept character
 /// keeps its style, the ellipsis takes its neighbor's.
-fn cut_runs(runs: &[Run], truncated: &str, how: Truncation) -> Vec<Run> {
+pub(crate) fn cut_runs(runs: &[Run], truncated: &str, how: Truncation) -> Vec<Run> {
     // Nothing fits, not even the ellipsis: nothing is drawn.
     if truncated.is_empty() {
         return Vec::new();
     }
-    let styled: Vec<(char, [bool; 3])> =
-        runs.iter().flat_map(|r| r.text.chars().map(move |c| (c, [r.bold, r.italic, r.underline]))).collect();
+    type Look = ([bool; 3], Option<[u8; 3]>);
+    let styled: Vec<(char, Look)> = runs.iter().flat_map(|r| r.text.chars().map(move |c| (c, r.look()))).collect();
     let plain: String = styled.iter().map(|(c, _)| c).collect();
     if plain == truncated {
         return runs.to_vec();
     }
     let kept = truncated.chars().count().saturating_sub(1);
-    let chars: Vec<(char, [bool; 3])> = match how {
+    let chars: Vec<(char, Look)> = match how {
         Truncation::Tail => {
             let mut v = styled[..kept].to_vec();
-            v.push(('\u{2026}', v.last().or(styled.first()).map_or([false; 3], |s| s.1)));
+            v.push(('\u{2026}', v.last().or(styled.first()).map_or(([false; 3], None), |s| s.1)));
             v
         }
         Truncation::Head => {
             let tail = &styled[styled.len() - kept..];
-            let mut v = vec![('\u{2026}', tail.first().or(styled.last()).map_or([false; 3], |s| s.1))];
+            let mut v = vec![('\u{2026}', tail.first().or(styled.last()).map_or(([false; 3], None), |s| s.1))];
             v.extend_from_slice(tail);
             v
         }
     };
     let mut out: Vec<Run> = Vec::new();
-    for (c, st) in chars {
+    for (c, (st, color)) in chars {
         match out.last_mut() {
-            Some(r) if [r.bold, r.italic, r.underline] == st => r.text.push(c),
-            _ => out.push(Run { text: c.to_string(), bold: st[0], italic: st[1], underline: st[2] }),
+            Some(r) if r.look() == (st, color) => r.text.push(c),
+            _ => out.push(Run { text: c.to_string(), bold: st[0], italic: st[1], underline: st[2], color }),
         }
     }
     out
@@ -916,11 +1061,11 @@ fn texts(tabs: &[TabInput], s: &Settings, measure: &dyn Fn(&str, f32, bool) -> f
         .map(|t| {
             let title = limit_title(&t.title);
             if s.html {
-                html_runs(&title)
+                html_runs_cached(&title).to_vec()
             } else if title.is_empty() {
                 Vec::new()
             } else {
-                vec![Run { text: title, bold: false, italic: false, underline: false }]
+                vec![Run::plain(title)]
             }
         })
         .collect();
@@ -1748,7 +1893,11 @@ mod tests {
     }
 
     fn run(text: &str, bold: bool, italic: bool, underline: bool) -> Run {
-        Run { text: text.into(), bold, italic, underline }
+        Run { text: text.into(), bold, italic, underline, color: None }
+    }
+
+    fn tinted(text: &str, color: [u8; 3]) -> Run {
+        Run { color: Some(color), ..run(text, false, false, false) }
     }
 
     #[test]
@@ -1757,21 +1906,86 @@ mod tests {
             html_runs("a<b>b</b>c"),
             vec![run("a", false, false, false), run("b", true, false, false), run("c", false, false, false)]
         );
-        // iTerm2's `isHTML` check is case-sensitive: upper-case tags alone are not HTML.
-        assert_eq!(html_runs("<B>x</B>"), vec![run("<B>x</B>", false, false, false)]);
-        // In an HTML title an upper-case tag is dropped but toggles nothing (`indexOfObject:`
-        // compares exactly).
-        assert_eq!(html_runs("<b>a</b><I>c</I>"), vec![run("a", true, false, false), run("c", false, false, false)]);
+        // iTerm2's check for HTML and its tags are case-insensitive since 3c658db0b.
+        assert_eq!(html_runs("<B>x</B>"), vec![run("x", true, false, false)]);
+        assert_eq!(html_runs("<b>a</b><I>c</I>"), vec![run("a", true, false, false), run("c", false, true, false)]);
         assert_eq!(html_runs("<i><u>x</u></i>"), vec![run("x", false, true, true)]);
-        assert_eq!(html_runs("1 &lt; 2 &amp; 3"), vec![run("1 &lt; 2 &amp; 3", false, false, false)]);
+        assert_eq!(html_runs("1 &lt; 2 &amp; 3"), vec![run("1 < 2 & 3", false, false, false)]);
         assert_eq!(html_runs("<b>1 &lt; 2</b>"), vec![run("1 < 2", true, false, false)]);
-        assert_eq!(html_runs("<font>x</font>"), vec![run("<font>x</font>", false, false, false)]);
+        // A font tag with no color is text; its closer is still a tag.
+        assert_eq!(html_runs("<font>x</font>"), vec![run("<font>x", false, false, false)]);
         assert_eq!(html_runs("<b>x</b> <font>y"), vec![run("x", true, false, false), run(" <font>y", false, false, false)]);
         assert_eq!(html_runs(""), vec![]);
         assert_eq!(plain_title("<b>x</b>", true), "x");
         assert_eq!(plain_title("<b>x</b>", false), "<b>x</b>");
         assert_eq!(limit_title(&"a".repeat(300)), format!("{}\u{2026}", "a".repeat(255)));
         assert_eq!(limit_title(&"a".repeat(255)), "a".repeat(255));
+    }
+
+    /// 6b64d5802: a title the person set survives every label refresh: the session's title (profile
+    /// name, job, status text) changing under it, the status or subtitle changing, a session with
+    /// no name yet. Only an empty override shows the session's.
+    #[test]
+    fn a_manual_tab_title_survives_a_label_refresh() {
+        let manual = Some("Build".to_string());
+        // Each refresh builds the label again from the same inputs, whatever changed.
+        for next in ["zsh", "vim", "Claude Code: working", "", "<b>zsh</b>"] {
+            let session = next.to_string();
+            assert_eq!(tab_title(None, manual.clone(), || session.clone()), "Build", "after the session became {next:?}");
+        }
+        // The session's title is not even read.
+        assert_eq!(tab_title(None, manual.clone(), || panic!("read the session title")), "Build");
+        // No override, or an empty one, shows the session's; none at all is an empty title, not "(null)".
+        assert_eq!(tab_title(None, None, || "vim".into()), "vim");
+        assert_eq!(tab_title(None, Some(String::new()), || "vim".into()), "vim");
+        assert_eq!(tab_title(None, None, String::new), "");
+        // A tmux tab's label wins over both.
+        assert_eq!(tab_title(Some("tmux: a".into()), manual, || "zsh".into()), "tmux: a");
+        // The bar's label comes from here, in one place.
+        let look = include_str!("app/requests_ui.rs");
+        let look = &look[look.find("fn tab_look(").unwrap()..];
+        let look = &look[..look.find("\n    }\n").unwrap()];
+        assert!(look.contains("tab_layout::tab_title(self.tmux_tab_label(t.focused), self.tab_title_text(t), || self.session_title(t.focused))"), "{look}");
+    }
+
+    /// 3c658db0b: `<font color=#rrggbb>` (or #rgb, quoted either way or bare) colors its text until
+    /// its closer; a bad color colors nothing; nested fonts give back the outer color.
+    #[test]
+    fn html_font_colors_follow_iterm2() {
+        let red = [255, 0, 0];
+        assert_eq!(html_runs("a<font color=#ff0000>b</font>c"), vec![run("a", false, false, false), tinted("b", red), run("c", false, false, false)]);
+        assert_eq!(html_runs("<font color=\"#f00\">b</font>"), vec![tinted("b", red)]);
+        assert_eq!(html_runs("<FONT COLOR='#FF0000'>b</FONT>"), vec![tinted("b", red)]);
+        assert_eq!(html_runs("<font  color = \" #ff0000 \" >b"), vec![tinted("b", red)]);
+        assert_eq!(html_runs("<font color=red>b</font>"), vec![run("b", false, false, false)], "a name is no color");
+        assert_eq!(html_runs("<font color=#ff00>b</font>"), vec![run("b", false, false, false)], "four digits");
+        // Nested: the inner color, then the outer again; an inner font with no color keeps the outer's.
+        assert_eq!(
+            html_runs("<font color=#f00>a<font color=#00f>b</font>c<font color=zz>d</font></font>e"),
+            vec![tinted("a", red), tinted("b", [0, 0, 255]), tinted("cd", red), run("e", false, false, false)]
+        );
+        // Bold and color together; a stray closer pops nothing.
+        assert_eq!(html_runs("<b><font color=#0f0>x</font></b></font>"), vec![Run { color: Some([0, 255, 0]), ..run("x", true, false, false) }]);
+        // A tag that never closes is text.
+        assert_eq!(html_runs("<font color=#f00 b"), vec![run("<font color=#f00 b", false, false, false)]);
+    }
+
+    /// 71fb6def7 and 3c658db0b: a title with no tag still decodes the five entities, "&amp;"
+    /// last, and a title with none of the markers is shown as written.
+    #[test]
+    fn entities_decode_without_tags() {
+        assert_eq!(html_runs("a &lt;b&gt; &amp; &quot;c&quot; &#39;d&#39;"), vec![run("a <b> & \"c\" 'd'", false, false, false)]);
+        assert_eq!(html_runs("&amp;lt;"), vec![run("&lt;", false, false, false)], "one level only");
+        assert_eq!(html_runs("fish & chips <3"), vec![run("fish & chips <3", false, false, false)], "no marker, no decoding");
+        assert_eq!(html_runs("&AMP;"), vec![run("&AMP;", false, false, false)], "entity names are lower case");
+        assert_eq!(plain_title("x &lt; y", true), "x < y");
+        assert_eq!(plain_title("x &lt; y", false), "x &lt; y");
+        // The cached parse is the same runs, and the cache stays bounded.
+        assert_eq!(html_runs_cached("<b>x</b>").to_vec(), html_runs("<b>x</b>"));
+        for n in 0..(RUNS_KEPT * 3) {
+            html_runs_cached(&format!("<b>{n}</b>"));
+        }
+        assert!(RUNS_SEEN.with(|s| s.borrow().len()) <= RUNS_KEPT);
     }
 
     #[test]

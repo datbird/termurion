@@ -62,7 +62,7 @@ fn item(id: String, label: &str, enabled: bool) -> Entry {
 }
 
 /// The tab's context menu (`PT:8253-8500`) in iTerm2's sections: Select (more than one tab),
-/// Edit Session\u{2026}; New Tab to the Right (Below on a side bar) and Duplicate Tab (not
+/// Rename Tab\u{2026} and Edit Session\u{2026}; New Tab to the Right (Below on a side bar) and Duplicate Tab (not
 /// tmux); Close Tab, Close Other Tabs and Close Tabs to the Right when unpinned tabs qualify;
 /// Move to New Window (more than one tab, not pinned) and Pin or Unpin Tab (not tmux); Add Tab
 /// to Group with Rename Group\u{2026} and Remove Tab from Group for a grouped tab
@@ -84,6 +84,8 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
         menu.push(Entry::Separator);
     }
     separate(&mut menu);
+    // Rename Tab\u{2026} sits right before Edit Session\u{2026} (`addRenameTab`, `addEditSession`).
+    menu.push(item(id("rename-tab"), "Rename Tab\u{2026}", true));
     menu.push(item(id("edit-session"), "Edit Session\u{2026}", true));
     separate(&mut menu);
     menu.push(item(id("new-tab"), if c.vertical { "New Tab Below" } else { "New Tab to the Right" }, free));
@@ -208,7 +210,7 @@ mod tests {
         assert_eq!(
             labels(&menu),
             [
-                "Select", "-", "Edit Session\u{2026}", "-", "New Tab to the Right", "Duplicate Tab", "-", "Close Tab", "Close Other Tabs",
+                "Select", "-", "Rename Tab\u{2026}", "Edit Session\u{2026}", "-", "New Tab to the Right", "Duplicate Tab", "-", "Close Tab", "Close Other Tabs",
                 "Close Tabs to the Right", "-", "Move to New Window", "Pin Tab", "-", "Add Tab to Group", "-", "Save Tab as Window Arrangement", "-",
                 "Tab Color",
             ]
@@ -228,7 +230,7 @@ mod tests {
         for gone in ["Select", "Move to New Window", "Close Other Tabs", "Close Tabs to the Right"] {
             assert!(!l.contains(&gone.to_string()), "{gone}");
         }
-        assert_eq!(l[0], "Edit Session\u{2026}");
+        assert_eq!(l[..2], ["Rename Tab\u{2026}", "Edit Session\u{2026}"]);
         no_doubled_separators(&menu);
 
         // A side bar says Below.
@@ -268,11 +270,39 @@ mod tests {
         for label in ["New Tab to the Right", "Duplicate Tab", "Close Tab", "Close Other Tabs", "Close Tabs to the Right", "Move to New Window"] {
             assert!(matches!(find(&menu, label), Entry::Item { enabled: false, .. }), "{label}");
         }
-        for label in ["Edit Session\u{2026}", "Pin Tab", "Save Tab as Window Arrangement", "Tab Color"] {
+        for label in ["Rename Tab\u{2026}", "Edit Session\u{2026}", "Pin Tab", "Save Tab as Window Arrangement", "Tab Color"] {
             assert!(matches!(find(&menu, label), Entry::Item { enabled: true, .. }), "{label}");
         }
         assert_eq!(parse("tab-menu:join:1:G1"), Some(("join".into(), "1:G1".into())));
         assert_eq!(parse("tab-menu:close:7"), Some(("close".into(), "7".into())));
+    }
+
+    /// f74abc16e: right-clicking a tab offers Rename Tab\u{2026}, which names the clicked tab (by id, so
+    /// a tab that closes while the menu is open is never swapped for the current one), in every
+    /// state of the window: Lock Layout, pinned, tmux, one tab.
+    #[test]
+    fn the_tab_menu_has_rename_tab() {
+        let at = |c: &TabCtx| {
+            let menu = tab_menu(c);
+            let l = labels(&menu);
+            let i = l.iter().position(|x| x == "Rename Tab\u{2026}").expect("Rename Tab");
+            assert_eq!(l[i + 1], "Edit Session\u{2026}", "right before Edit Session");
+            assert!(i == 0 || l[i - 1] == "-", "after a separator, or first");
+            menu
+        };
+        let menu = at(&ctx());
+        assert_eq!(find(&menu, "Rename Tab\u{2026}"), &Entry::Item { id: "tab-menu:rename-tab:1".into(), label: "Rename Tab\u{2026}".into(), enabled: true, checked: None });
+        assert_eq!(parse("tab-menu:rename-tab:1"), Some(("rename-tab".into(), "1".into())));
+        let second = TabCtx { tab: 2, index: 1, ..ctx() };
+        assert!(matches!(find(&at(&second), "Rename Tab\u{2026}"), Entry::Item { id, .. } if id == "tab-menu:rename-tab:2"));
+        for c in [
+            TabCtx { layout_locked: true, ..ctx() },
+            TabCtx { pinned: vec![true, false, false], ..ctx() },
+            TabCtx { tmux: true, ..ctx() },
+            TabCtx { labels: vec!["a".into()], ids: vec![1], pinned: vec![false], ..ctx() },
+        ] {
+            assert!(matches!(find(&at(&c), "Rename Tab\u{2026}"), Entry::Item { enabled: true, .. }));
+        }
     }
 
     #[test]

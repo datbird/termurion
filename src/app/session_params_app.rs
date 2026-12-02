@@ -80,6 +80,20 @@ pub(super) fn restart_profile(base: &Profile, answers: Option<&[(String, String)
     answers.map(|a| answered_keys(base, a, &["Command", "Working Directory"]))
 }
 
+/// A session's saved profile table with the answers its prompt got put into the command and the
+/// folder (15e5a48b8): what Duplicate Tab and a saved arrangement keep, so the copy starts the
+/// answered program and never asks, or starts with empty answers. The Name already holds its
+/// answers. A table with nothing to substitute is left as it is.
+pub(super) fn keep_answers(profile: &mut toml::Table, answers: &[(String, String)]) {
+    for key in ["Command", "Working Directory"] {
+        let Some(before) = profile.get(key).and_then(|v| v.as_str()) else { continue };
+        let after = sp::apply(before, answers);
+        if after != before {
+            profile.insert(key.to_string(), toml::Value::String(after));
+        }
+    }
+}
+
 /// The command whose program the start log line names (review I4): the command before the answers
 /// for a start that has them, so nothing typed into the prompt reaches the log. The line names the
 /// shared profile (a session's own Name may hold an answer).
@@ -339,6 +353,37 @@ mod tests {
         assert!(spawn.contains("self.param_profile.is_some().then(|| profile::command_line(base, &self.shell, None))"));
         assert!(spawn.contains("crate::session_profile::ORIGINAL_GUID"), "a session's own Name is never logged");
         assert!(!spawn.contains("crate::dlog::name(&p.name())"));
+    }
+
+    /// 15e5a48b8: Duplicate Tab and saved arrangements keep what the prompt was answered: the saved
+    /// session carries its answered command and folder, and a copy restored from it (which never
+    /// prompts, and would read every name as "") starts the same program.
+    #[test]
+    fn duplicate_tab_keeps_variable_prompt_answers() {
+        let mut table = toml::Table::new();
+        for (k, v) in [("Command", "ssh $$HOST$$ -p $$PORT$$ echo $$$$"), ("Working Directory", "/srv/$$ENV$$"), ("Name", "box $$HOST$$"), ("Columns", "80")] {
+            table.insert(k.to_string(), toml::Value::String(v.to_string()));
+        }
+        let answers = vec![("$$HOST$$".to_string(), "prod".to_string()), ("$$PORT$$".to_string(), "2222".to_string())];
+        keep_answers(&mut table, &answers);
+        assert_eq!(table["Command"].as_str(), Some("ssh prod -p 2222 echo $$"));
+        assert_eq!(table["Working Directory"].as_str(), Some("/srv/$$ENV$$"), "an unanswered name stays as written");
+        assert_eq!(table["Name"].as_str(), Some("box $$HOST$$"), "the Name holds its answers already");
+        assert_eq!(table["Columns"].as_str(), Some("80"));
+        // What the copy then reads: nothing to ask for the answered names.
+        assert_eq!(sp::double_dollar_variables(table["Command"].as_str().unwrap()).len(), 0);
+        // No answers, or nothing to substitute: the table is as it was.
+        let mut plain = toml::Table::new();
+        plain.insert("Command".into(), toml::Value::String("zsh".into()));
+        let before = plain.clone();
+        keep_answers(&mut plain, &answers);
+        keep_answers(&mut plain, &[]);
+        assert_eq!(plain, before);
+        // A session with answers is saved through it, whichever way it is saved.
+        let arrange = include_str!("arrange_ui.rs");
+        let value = &arrange[arrange.find("fn session_value(").unwrap()..];
+        let value = &value[..value.find("\n    }\n").unwrap()];
+        assert!(value.contains("session_params_app::keep_answers("), "{value}");
     }
 
     /// Review I1, I3: a restart applies the kept answers and never runs before the last answer; the

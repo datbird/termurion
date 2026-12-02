@@ -42,17 +42,46 @@ pub fn marker(rects: &[Rect], slot: usize, bar: Rect, vertical: bool) -> Option<
 }
 
 /// `moveTabAtIndex:toIndex:` (`PT:12296-12332`): the index a tab moving from `from` to `to`
-/// ends at, kept in its zone. `pinned` is each tab's pinned flag before the move. A pinned
-/// tab stops at the last pinned slot; an unpinned tab stops at the first unpinned slot.
+/// ends at, kept in its zone. `pinned` is each tab's pinned flag before the move; `to` is an
+/// index after the tab is taken out, where the other pinned tabs fill the first slots. A pinned
+/// tab stops after them; an unpinned tab stops at the first slot past them. The other pinned
+/// tabs are counted, not the last pinned index read, so a tab left of the boundary (one
+/// mid-unpin) still ends inside the bar (b754d09e6).
 pub fn clamp_to_zone(from: usize, to: usize, pinned: &[bool]) -> usize {
-    let last_pinned = pinned.iter().rposition(|p| *p);
-    match (pinned.get(from).copied().unwrap_or(false), last_pinned) {
-        // A pinned tab cannot move past the unpinned zone.
-        (true, Some(last)) if to > last => last,
-        // An unpinned tab cannot move into the pinned zone.
-        (false, Some(last)) if to <= last => last + 1,
-        _ => to,
+    let others = pinned.iter().enumerate().filter(|&(i, p)| *p && i != from).count();
+    let to = if pinned.get(from).copied().unwrap_or(false) { to.min(others) } else { to.max(others) };
+    to.min(pinned.len().saturating_sub(1))
+}
+
+/// How far, in points, the pointer must move across a bar (up or down on a top bar, sideways on
+/// a side one) before a tab drag leaves it (`PSMTabDragAssistant dragThreshold`): a bar with
+/// another tab to reorder with gives a generous 40, so a sloppy reorder does not tear the tab
+/// off; a lone tab's drag 20 on a top bar.
+pub fn lock_distance(vertical: bool, can_lock: bool) -> f32 {
+    if vertical || can_lock { 40.0 } else { 20.0 }
+}
+
+/// Whether a tab drag is still locked to its own bar (`dragIsLockedToSourceTabBar`): while it is,
+/// the drag can only reorder. `can_lock` is a bar with more than one tab (a lone tab has nothing
+/// to reorder with); a pinned tab never unlocks (it never tears off); otherwise the pointer must
+/// stray `lock_distance` points across the bar from where the press began. Positions are in
+/// pixels, `scale` pixels a point.
+pub fn locked_to_bar(can_lock: bool, pinned: bool, start: (f32, f32), now: (f32, f32), scale: f32, vertical: bool) -> bool {
+    if !can_lock {
+        return false;
     }
+    if pinned {
+        return true;
+    }
+    let across = if vertical { now.0 - start.0 } else { now.1 - start.1 };
+    across.abs() / scale.max(f32::EPSILON) <= lock_distance(vertical, can_lock)
+}
+
+/// Where a locked drag drops while the pointer is off its bar: the pointer's place along the bar,
+/// with the cross-axis coordinate pulled onto the bar, so the slot it was tracking keeps following
+/// it and a release anywhere lands in the bar.
+pub fn tracked_point(bar: Rect, x: f32, y: f32) -> (f32, f32) {
+    (x.clamp(bar.x, bar.x + (bar.w - 1.0).max(0.0)), y.clamp(bar.y, bar.y + (bar.h - 1.0).max(0.0)))
 }
 
 /// Where a dragged tab drops.
@@ -349,6 +378,50 @@ mod tests {
         // A pinned tab stops at the last pinned slot.
         assert_eq!(clamp_to_zone(0, 3, &[true, true, false, false]), 1);
         assert_eq!(clamp_to_zone(2, 3, &[false; 4]), 3);
+    }
+
+    /// db940e958: a tab drag stays on its bar until the pointer is well away (40 points across a
+    /// bar that has another tab), and a release before that drops the tab into the slot it was
+    /// tracking, wherever the pointer is. A pinned tab never leaves; a lone tab's drag is not held.
+    #[test]
+    fn a_tab_drag_stays_on_the_bar_until_well_away() {
+        let bar = r(0.0, 0.0, 400.0, 26.0);
+        let start = (150.0, 13.0);
+        // Horizontal bar, one pixel a point: sloppy up to 40 points above or below the press.
+        assert!(locked_to_bar(true, false, start, (150.0, 13.0), 1.0, false));
+        assert!(locked_to_bar(true, false, start, (390.0, 53.0), 1.0, false), "40 points below, any distance along");
+        assert!(!locked_to_bar(true, false, start, (150.0, 53.5), 1.0, false));
+        assert!(!locked_to_bar(true, false, start, (150.0, -28.0), 1.0, false), "above");
+        // A scale of 2: 40 points is 80 pixels.
+        assert!(locked_to_bar(true, false, start, (150.0, 93.0), 2.0, false));
+        assert!(!locked_to_bar(true, false, start, (150.0, 94.0), 2.0, false));
+        // A side bar measures sideways, 40 points too.
+        assert!(locked_to_bar(true, false, (10.0, 100.0), (50.0, 400.0), 1.0, true));
+        assert!(!locked_to_bar(true, false, (10.0, 100.0), (51.0, 100.0), 1.0, true));
+        // Nothing to reorder with: never held; the distance for a lone tab's bar is 20.
+        assert!(!locked_to_bar(false, false, start, (150.0, 13.0), 1.0, false));
+        assert_eq!((lock_distance(false, true), lock_distance(false, false), lock_distance(true, false)), (40.0, 20.0, 40.0));
+        // A pinned tab never tears off or leaves: always held.
+        assert!(locked_to_bar(true, true, start, (150.0, 2000.0), 1.0, false));
+        // Off the bar but held: the drop point is the pointer's place along the bar.
+        assert_eq!(tracked_point(bar, 120.0, 40.0), (120.0, 25.0));
+        assert_eq!(tracked_point(bar, 120.0, -30.0), (120.0, 0.0));
+        assert_eq!(tracked_point(bar, 500.0, 10.0), (399.0, 10.0));
+        let side = r(0.0, 0.0, 150.0, 300.0);
+        assert_eq!(tracked_point(side, 190.0, 120.0), (149.0, 120.0));
+        // The slot it was tracking: a release 30 points below the bar at x 160 drops in slot 1.
+        let row = [r(0.0, 0.0, 100.0, 26.0), r(100.0, 0.0, 100.0, 26.0), r(200.0, 0.0, 100.0, 26.0)];
+        let (x, y) = tracked_point(bar, 160.0, 56.0);
+        assert_eq!(drop_index(&row, x, y, false), 2, "past the second tab's center");
+        let (x, y) = tracked_point(bar, 60.0, -20.0);
+        assert_eq!(drop_index(&row, x, y, false), 1);
+        // The zone clamp counts the other pinned tabs: a tab mid-unpin left of the boundary still
+        // lands in the bar (the old read of the last pinned index put it one past the end).
+        assert_eq!(clamp_to_zone(1, 5, &[true, false, true, false, false]), 5.min(4));
+        assert_eq!(clamp_to_zone(1, 0, &[true, false, true, false, false]), 2, "unpinned stays out of the pinned zone");
+        assert_eq!(clamp_to_zone(0, 3, &[true, true, true, false]), 2, "pinned stops after the other pinned tabs");
+        assert_eq!(clamp_to_zone(0, 0, &[true, false]), 0);
+        assert_eq!(clamp_to_zone(0, 0, &[]), 0);
     }
 
     #[test]

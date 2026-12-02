@@ -653,6 +653,29 @@ mod tests {
         assert!(only_live(visible_rects(&l, None, AREA, 1.0), |_| false).is_empty());
     }
 
+    /// dcd01a915: un-maximizing a pane after the window was resized fills the window as it is now.
+    /// A tab's rectangles come from its tree and the window's current area each time they are
+    /// asked for (nothing keeps the pre-maximize size), so the restored panes tile the new area.
+    #[test]
+    fn unmaximize_after_window_resize_fills_the_window() {
+        let mut l = Layout::new(1);
+        l.split(1, Axis::Row, 2);
+        l.split(2, Axis::Column, 3);
+        let before = Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 };
+        let after = Rect { x: 0.0, y: 0.0, w: 640.0, h: 480.0 };
+        // Maximized at the old size, the window resized, then un-maximized.
+        let zoomed = visible_rects(&l, Some(2), before, 1.0);
+        assert_eq!(zoomed, vec![(2, before)]);
+        let back = visible_rects(&l, None, after, 1.0);
+        assert_eq!(back.len(), 3);
+        let (right, bottom) = back.iter().fold((0.0f32, 0.0f32), |(r, b), (_, rect)| (r.max(rect.x + rect.w), b.max(rect.y + rect.h)));
+        assert!((right - after.w).abs() < 0.5 && (bottom - after.h).abs() < 0.5, "the panes reach the new window's far edges: {right} {bottom}");
+        assert!(back.iter().all(|(_, r)| r.x >= 0.0 && r.y >= 0.0 && r.x + r.w <= after.w && r.y + r.h <= after.h));
+        // The same tree at the old size still fills the old one: the size is the window's, not the tree's.
+        let old = visible_rects(&l, None, before, 1.0);
+        assert!((old.iter().fold(0.0f32, |r, (_, rect)| r.max(rect.x + rect.w)) - before.w).abs() < 0.5);
+    }
+
     /// 13u minor: the per-frame title question counts and searches without building a list.
     #[test]
     fn count_and_any_agree_with_the_list() {

@@ -351,6 +351,33 @@ mod tests {
         assert_eq!((r.front, r.back), (Vec::new(), Vec::new()));
     }
 
+    /// 0e2105cdc: a title that changes every 100 ms in a tab that is not showing keeps moving on the
+    /// tab bar. Termurion batches nothing for a hidden session: each change is output of a back
+    /// pane, routed to its window's pacer like any other, so the bar follows at the pacer's own
+    /// rate. Nothing is added for it: with no output nothing is routed, no frame is asked for and no
+    /// timer is set, so a window with no title animating is as idle as before.
+    #[test]
+    fn background_animated_titles_keep_moving() {
+        let (front, back) = split_tabs(vec![vec![1], vec![2, 3]], 0);
+        // Twenty spinner frames in the background tab's pane 3: every one reaches the window.
+        for _ in 0..20 {
+            let r = route_output(&[3], &front, &back);
+            assert_eq!((r.front, r.back), (Vec::new(), vec![3]));
+        }
+        // No title animating, no output: nothing is routed.
+        let r = route_output(&[], &front, &back);
+        assert_eq!((r.front, r.back), (Vec::new(), Vec::new()));
+        let src = include_str!("frames_ui.rs").split("#[cfg(test)]").next().unwrap();
+        // The decision reads the back panes that got output (the tab bar shows their title).
+        let decision = &src[src.find("fn output_decision(").unwrap()..];
+        assert!(decision[..decision.find("\n    }\n").unwrap()].contains("routed.back"));
+        // An empty batch returns before anything is read, drawn or scheduled.
+        let draw = &src[src.find("fn paced_draw(").unwrap()..];
+        let draw = &draw[..draw.find("\n    }\n").unwrap()];
+        assert!(draw.find("if outputs.is_empty()").unwrap() < draw.find("self.pacer").unwrap());
+        assert!(!src.contains("title_timer") && !src.contains("title_flush"), "no timer of its own for titles");
+    }
+
     /// A still window is drawn once its period has passed, and not before; a zero period never
     /// forces a frame and never sets a wake (an idle app sleeps).
     #[test]

@@ -147,7 +147,11 @@ impl App {
         let Some(p) = self.panes.get(&id) else { return Value::Table(Default::default()) };
         let s = p.own();
         let grid = s.term().grid();
-        let profile = self.store.get(&p.profile).map(|pr| pr.values.clone().into_iter().collect()).unwrap_or_default();
+        let mut profile: toml::Table = self.store.get(&p.profile).map(|pr| pr.values.clone().into_iter().collect()).unwrap_or_default();
+        // What the session's prompt was answered stays in its saved command and folder.
+        if let Some(answers) = self.param_answers_of(id) {
+            super::session_params_app::keep_answers(&mut profile, answers);
+        }
         // OSC 7 reports "/C:/x"; the arrangement keeps a folder a shell can start in.
         let ssh_profile = self.store.get(&p.profile).is_some_and(crate::profile::is_ssh);
         let cwd = saved_cwd(self.remote_text(id), ssh_profile, s.shell.cwd.as_deref());

@@ -3866,14 +3866,16 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
         let y = cell.y + ((cell.h - title_h) / 2.0).floor() + offset;
         let mut run_x = x;
         let font_px = bar.font * scale;
+        // A `<font color>` run draws in its own color.
+        let run_color = |r: &crate::tab_layout::Run| r.color.map_or(color, |[r, g, b]| crate::palette::rgb(r, g, b));
         for (run, w) in &text.runs {
             if run.underline {
                 let under = (y + (title_h + font_px * 0.8) / 2.0).round();
-                frame.quads.push(Quad { rect: Rect { x: run_x, y: under, w: w * scale, h: 1.0 }, color: rgba(color, 1.0) });
+                frame.quads.push(Quad { rect: Rect { x: run_x, y: under, w: w * scale, h: 1.0 }, color: rgba(run_color(run), 1.0) });
             }
             run_x += w * scale;
         }
-        let spans: Vec<Span> = text.runs.iter().map(|(r, _)| span(r.text.clone(), color, r.bold, r.italic, false)).collect();
+        let spans: Vec<Span> = text.runs.iter().map(|(r, _)| span(r.text.clone(), run_color(r), r.bold, r.italic, false)).collect();
         if !spans.is_empty() {
             frame.rows.push(TextRow { x, y, spans: spans.into(), clip, scale: title_scale, face: crate::render::DEFAULT_FACE });
         }
@@ -4549,6 +4551,8 @@ pub struct TitleBar<'a> {
     pub look: crate::pane_title::Look,
     pub text: &'a str,
     pub show_label: bool,
+    /// `HTMLTabTitles`: the label's `<b>`, `<i>`, `<u>` and font tags style it, as in the tab bar.
+    pub html: bool,
 }
 
 /// Glyph size against a part's box (12 of the tab bar's 17 point close box).
@@ -4573,10 +4577,33 @@ pub fn pane_title_bar(frame: &mut Frame, bar: &TitleBar, cell: (f32, f32)) {
     // The usable height centers the label above the line.
     let usable = if look.line.is_some() { g.line.y - g.bar.y } else { g.bar.h };
     if bar.show_label && g.label.w > 0.0 && cell.0 > 0.0 {
-        let label = crate::pane_title::fit_label(bar.text, (g.label.w / cell.0) as usize);
-        if !label.is_empty() {
-            let y = g.bar.y + ((usable - cell.1) / 2.0).floor();
-            frame.rows.push(TextRow { x: g.label.x, y, spans: vec![span(label, text, false)].into(), clip: g.label, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        let y = g.bar.y + ((usable - cell.1) / 2.0).floor();
+        let cells = (g.label.w / cell.0) as usize;
+        if bar.html {
+            // The runs are parsed once per title (`html_runs_cached`), cut to the room, and each
+            // drawn in its style; an underline is a line under its cells.
+            let runs = crate::pane_title::html_label(bar.text, cells);
+            let mut spans = Vec::new();
+            let mut x = g.label.x;
+            for r in &runs {
+                let w = unicode_width::UnicodeWidthStr::width(r.text.as_str()) as f32 * cell.0;
+                let color = r.color.map_or(text, |[r, g, b]| rgb(r, g, b));
+                if r.underline {
+                    frame.quads.push(Quad { rect: Rect { x, y: y + cell.1 - 2.0, w, h: 1.0 }, color: rgba(color, 1.0) });
+                }
+                x += w;
+                let mut s = span(r.text.clone(), color, false);
+                (s.bold, s.italic) = (r.bold, r.italic);
+                spans.push(s);
+            }
+            if !spans.is_empty() {
+                frame.rows.push(TextRow { x: g.label.x, y, spans: spans.into(), clip: g.label, scale: 1.0, face: crate::render::DEFAULT_FACE });
+            }
+        } else {
+            let label = crate::pane_title::fit_label(bar.text, cells);
+            if !label.is_empty() {
+                frame.rows.push(TextRow { x: g.label.x, y, spans: vec![span(label, text, false)].into(), clip: g.label, scale: 1.0, face: crate::render::DEFAULT_FACE });
+            }
         }
     }
     let mut glyph = |ch: char, r: Rect, color: Rgb| {
@@ -10520,7 +10547,7 @@ mod title_bar_tests {
 
     fn bar<'a>(text: &'a str, show_label: bool) -> TitleBar<'a> {
         let g = pane_title::geometry(Rect { x: 0.0, y: 0.0, w: 400.0, h: 22.0 }, 1.0, false);
-        TitleBar { geometry: g, look: dark_active(), text, show_label }
+        TitleBar { geometry: g, look: dark_active(), text, show_label, html: false }
     }
 
     fn texts(f: &Frame) -> Vec<String> {
@@ -10593,6 +10620,42 @@ mod title_bar_tests {
         assert_eq!(pane_title::fit_label("bash", cells), "bash");
         assert_eq!(pane_title::fit_label("bash", 0), "");
         assert_eq!(pane_title::fit_label("bash", 1), "\u{2026}");
+    }
+
+    /// d89b08f69: with HTML titles on the pane's label wears the tags' styles and colors, as the
+    /// tab bar's does, and shows no tag text; with them off the tags are text.
+    #[test]
+    fn pane_title_bars_render_html_titles() {
+        let label = |f: &Frame| f.rows.iter().find(|r| !r.spans[0].icon).map(|r| r.spans.iter().map(|s| (s.text.clone(), s.bold, s.italic, s.color)).collect::<Vec<_>>());
+        let mut f = Frame::default();
+        pane_title_bar(&mut f, &TitleBar { html: true, ..bar("a<b>b</b><i>c</i><font color=#ff0000>d</font>", true) }, CELL);
+        let red = crate::palette::rgb(255, 0, 0);
+        let text = white(0.8);
+        assert_eq!(
+            label(&f).unwrap(),
+            vec![("a".to_string(), false, false, text), ("b".to_string(), true, false, text), ("c".to_string(), false, true, text), ("d".to_string(), false, false, red)]
+        );
+        // Underline is a line under its cells.
+        let mut f = Frame::default();
+        pane_title_bar(&mut f, &TitleBar { html: true, ..bar("<u>ab</u>", true) }, CELL);
+        assert_eq!(f.quads.iter().filter(|q| q.rect.h == 1.0 && q.rect.w == 2.0 * CELL.0).count(), 1);
+        // Off: the label is the text as written.
+        let mut f = Frame::default();
+        pane_title_bar(&mut f, &bar("<b>x</b>", true), CELL);
+        assert_eq!(label(&f).unwrap()[0].0, "<b>x</b>");
+        // Cut to the room, the style kept to the ellipsis; a hostile title stays inert.
+        let cells = (346.0f32 / CELL.0) as usize;
+        let long = format!("<b>{}</b>", "x".repeat(500));
+        let mut f = Frame::default();
+        pane_title_bar(&mut f, &TitleBar { html: true, ..bar(&long, true) }, CELL);
+        let spans = label(&f).unwrap();
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].1 && spans[0].0.chars().count() == cells && spans[0].0.ends_with('\u{2026}'));
+        let mut f = Frame::default();
+        pane_title_bar(&mut f, &TitleBar { html: true, ..bar("<b>a\u{202e}b\r\nc</b>", true) }, CELL);
+        assert_eq!(label(&f).unwrap()[0].0, "abc");
+        // Nothing to show once the room is gone.
+        assert!(pane_title::html_label("<b>x</b>", 0).is_empty());
     }
 
     #[test]

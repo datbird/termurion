@@ -62,27 +62,49 @@ impl App {
     }
 
     /// The programs running under the panes' shells (not the shells), for the question, and
-    /// a note for each shell whose programs could not be read.
-    fn job_names(&self, panes: &[PaneId]) -> (Vec<String>, Vec<String>) {
-        let (mut out, mut notes) = (Vec::new(), Vec::new());
+    /// a note for each shell whose programs could not be read. Every pane adds its own: the
+    /// last pane's never stands for the rest (`jobNamesForSessions:`).
+    pub(super) fn job_names(&self, panes: &[PaneId]) -> (Vec<String>, Vec<String>) {
+        let (mut per_pane, mut notes): (Vec<Vec<String>>, Vec<String>) = (Vec::new(), Vec::new());
         for id in panes {
             let Some(p) = self.panes.get(id) else { continue };
             // An ended pane's running programs are the survivors of its shell.
             if p.exited.is_some() {
-                out.extend(p.live_survivors());
+                per_pane.push(p.live_survivors());
                 continue;
             }
             if let Some(names) = p.remote_process_names() {
-                out.extend(names);
+                per_pane.push(names);
                 continue;
             }
             match p.shell_pid().map(crate::platform::proc::descendants_now) {
-                Some(Ok(procs)) => out.extend(procs.iter().map(|q| crate::proctree::strip_exe(&q.name).to_string()).filter(|n| !n.eq_ignore_ascii_case("conhost") && !n.eq_ignore_ascii_case("OpenConsole"))),
+                Some(Ok(procs)) => per_pane.push(procs.iter().map(|q| crate::proctree::strip_exe(&q.name).to_string()).filter(|n| !n.eq_ignore_ascii_case("conhost") && !n.eq_ignore_ascii_case("OpenConsole")).collect()),
                 Some(Err(e)) => notes.push(format!("Termurion could not read the programs running in a session ({e}).")),
                 None => {}
             }
         }
-        (out, notes)
+        (close_rules::every_pane_jobs(&per_pane), notes)
+    }
+
+    /// The tabs `ids` (current window) as a batch close's question reads them.
+    pub(super) fn batch_tab_jobs(&self, ids: &[u64]) -> Vec<close_rules::TabJobs> {
+        ids.iter()
+            .filter_map(|id| self.tabs.iter().position(|t| t.id == *id))
+            .map(|i| {
+                let tab = &self.tabs[i];
+                let panes = tab.layout.panes();
+                let live = panes.iter().filter(|id| self.panes.get(id).is_some_and(|p| p.exited.is_none() || !p.live_survivors().is_empty())).count();
+                let has_reason = !self.close_reasons(&panes).is_empty() || self.workgroup_close_warning(&panes).is_some();
+                close_rules::TabJobs {
+                    number: i + 1,
+                    jobs: self.job_names(&panes).0,
+                    live,
+                    pinned: tab.pinned,
+                    has_reason,
+                    locked: panes.iter().any(|id| self.panes.get(id).is_some_and(|p| p.locked)),
+                }
+            })
+            .collect()
     }
 
     /// True when the panes may close: nothing to ask about, or the user chose OK. A
