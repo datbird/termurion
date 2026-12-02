@@ -697,41 +697,44 @@ fn write_target(path: &Path) -> std::io::Result<(crate::localfs::LocalPath, bool
     }
 }
 
-/// Writes `text` to a temp file in the real file's folder, then renames it over the real file, which
-/// keeps its mode; with `backup`, the file being replaced is copied aside first. A dangling link is
-/// replaced by a new file with the mode any new file gets. The temp file never outlives a failure,
-/// and a failure names settings.json, never the temp file (`write_failed`).
-fn write_replacing(path: &Path, text: &str, backup: bool) -> std::io::Result<()> {
+/// Writes `bytes` to `dest` through a temp file made beside it: a random name, created exclusively and
+/// never through a link (a link planted at a guessed name would otherwise carry the person's API keys
+/// elsewhere, or truncate a file such as authorized_keys), with the mode of `like`, then renamed over
+/// `dest`, which replaces a link at that name instead of following it. The temp file never outlives a
+/// failure.
+fn write_beside(dir: &crate::localfs::LocalPath, dest: &crate::localfs::LocalPath, bytes: &[u8], like: Option<&std::fs::File>) -> std::io::Result<()> {
     use crate::localfs::{self, judge_io};
     use std::io::Write;
-    let (local, dangling) = write_target(path)?;
-    let real = local.path().to_path_buf();
-    if backup && !dangling {
-        localfs::copy(&local, &judge_io(backup_path(&real))?)?;
-    }
-    let mut name = real.file_name().map(|n| n.to_os_string()).unwrap_or_default();
-    name.push(format!(".termurion-{}.tmp", std::process::id()));
-    let temp = judge_io(real.with_file_name(name))?;
+    let name = dest.path().file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp = dir.unfollowed(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple())).ok_or_else(localfs::refused)?;
     let written = (|| {
-        // A copy of the file being replaced carries its mode, so a 0600 settings.json is not made
-        // readable by others; a new file gets the mode any new file gets.
-        let mut f = if !dangling && localfs::is_file(&local) {
-            localfs::copy(&local, &temp)?;
-            localfs::open_custom(&temp, |o| {
-                o.write(true).truncate(true);
-            })?
-        } else {
-            localfs::create(&temp)?
-        };
-        f.write_all(text.as_bytes())?;
+        let mut f = localfs::create_new_like(&temp, like)?;
+        f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        localfs::rename(&temp, &local)
+        localfs::rename(&judge_io(temp.path())?, dest)
     })();
     if written.is_err() {
-        let _ = localfs::remove_file(&temp);
+        let _ = localfs::remove_unfollowed(&temp);
     }
     written
+}
+
+/// Writes `text` over the real file (a link is resolved first, see `write_target`), which keeps its
+/// mode; with `backup`, the file being replaced is first written aside the same way. A dangling link is
+/// replaced by a new file with the mode any new file gets. A failure names settings.json, never a temp
+/// file (`write_failed`).
+fn write_replacing(path: &Path, text: &str, backup: bool) -> std::io::Result<()> {
+    use crate::localfs::{self, judge_io};
+    let (local, dangling) = write_target(path)?;
+    let real = local.path().to_path_buf();
+    let dir = local.parent().ok_or_else(localfs::refused)?;
+    let source = if dangling { None } else { localfs::open(&local).ok() };
+    if backup && let Some(src) = source.as_ref() {
+        let kept = localfs::read(&local)?;
+        write_beside(&dir, &judge_io(backup_path(&real))?, &kept, Some(src))?;
+    }
+    write_beside(&dir, &local, text.as_bytes(), source.as_ref())
 }
 
 /// What the Claude Code hook has said about a session, kept apart from what is displayed
@@ -962,21 +965,78 @@ pub fn classify_claude_arguments(arguments: &[String]) -> ClaudeInvocation {
     ClaudeInvocation::Undetermined
 }
 
-/// Classifies a process's command line as the process table gives it: words joined by a space, a
-/// word with a blank in it in double quotes. Only a line that splits back into exactly the words it
-/// was joined from is judged: a prompt with a quote in it loses its boundaries, and a quoted prompt
-/// split into words could read as a flag or a subcommand and be declined for good. Such a line is
-/// left undetermined, as is any line on Windows, where the boundaries were never kept.
+/// Classifies a process's command line as the process table gives it. Unix: words joined by a blank,
+/// a word with a blank in it in double quotes; only a line that splits back into exactly the words it
+/// was joined from is judged (a prompt with a quote in it loses its boundaries, and a quoted prompt
+/// split into words could read as a flag or a subcommand and be declined for good); such a line is
+/// left undetermined. Windows: the one line the program was started with, split by
+/// `CommandLineToArgvW`'s rules, so `claude -p` and `claude plugin list` are told as on Unix.
 pub fn classify_claude_cmdline(cmdline: &str) -> ClaudeInvocation {
-    if crate::platform::IS_WINDOWS {
-        return ClaudeInvocation::Undetermined;
-    }
-    let Ok(words) = crate::posix_words::split(cmdline) else { return ClaudeInvocation::Undetermined };
-    let joined = words.iter().map(|w| if w.is_empty() || w.contains(char::is_whitespace) { format!("\"{w}\"") } else { w.clone() }).collect::<Vec<_>>().join(" ");
-    if joined != cmdline.trim() || words.iter().any(|w| w.contains(['"', '\\', '\''])) {
-        return ClaudeInvocation::Undetermined;
-    }
+    let Some(words) = crate::cc_status::split_command_line(cmdline) else { return ClaudeInvocation::Undetermined };
     classify_claude_arguments(words.get(1..).unwrap_or_default())
+}
+
+// ---- when an interactive claude is worth an offer (iTerm2 afce7c434)
+
+/// The terminal mode of the tty claude runs on. Interactive Claude Code puts its tty in raw mode
+/// (ICANON off) to read single keys; a non-interactive run leaves it canonical.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TtyMode {
+    Raw,
+    Canonical,
+    /// The tty cannot be read from here.
+    Unknown,
+}
+
+impl TtyMode {
+    /// From the console-mode bits `pty::console_mode_unless` gives: `ENABLE_LINE_INPUT` is ICANON.
+    pub fn of_console_mode(mode: u32) -> TtyMode {
+        if mode & crate::pwm_prompt::ENABLE_LINE_INPUT == 0 { TtyMode::Raw } else { TtyMode::Canonical }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Offer,
+    /// Not a session: stop checking until claude runs again.
+    Decline,
+    /// Look again once claude has run this long (a deadline, never a poll).
+    CheckAt(std::time::Duration),
+}
+
+/// Raw mode counts only once claude has run this long: a raw reading earlier could still be the
+/// shell's line editor at its prompt.
+pub const SETTLE: std::time::Duration = std::time::Duration::from_millis(1500);
+/// When the tty cannot be read, offer if claude is still running after this long. Short-lived runs
+/// like `claude plugin list` finish well within it.
+pub const FALLBACK_DWELL: std::time::Duration = std::time::Duration::from_secs(3);
+/// A claude that kept its tty canonical this long is not going to start a session.
+pub const GIVE_UP: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// The decision for a run of claude from its command line, its tty mode and how long it has run.
+/// `claude_has_foreground` is whether claude's own process group has the tty (a raw reading means
+/// something only then: every common shell goes raw at its prompt); None when it cannot be told.
+pub fn decide(invocation: ClaudeInvocation, mode: TtyMode, claude_has_foreground: Option<bool>, elapsed: std::time::Duration) -> Decision {
+    if invocation == ClaudeInvocation::NonInteractive {
+        return Decision::Decline;
+    }
+    // Usually a shell's prompt read after claude exited. It says nothing about claude; give up eventually.
+    if claude_has_foreground == Some(false) {
+        return if elapsed >= GIVE_UP { Decision::Decline } else { Decision::CheckAt(next_milestone(elapsed)) };
+    }
+    match mode {
+        TtyMode::Raw if elapsed >= SETTLE => Decision::Offer,
+        TtyMode::Raw => Decision::CheckAt(SETTLE),
+        TtyMode::Canonical if elapsed >= GIVE_UP => Decision::Decline,
+        TtyMode::Canonical => Decision::CheckAt(next_milestone(elapsed)),
+        TtyMode::Unknown if elapsed >= FALLBACK_DWELL => Decision::Offer,
+        TtyMode::Unknown => Decision::CheckAt(FALLBACK_DWELL),
+    }
+}
+
+/// The next time after `elapsed` at which the answer can change by itself.
+fn next_milestone(elapsed: std::time::Duration) -> std::time::Duration {
+    [SETTLE, FALLBACK_DWELL, GIVE_UP].into_iter().find(|m| *m > elapsed).unwrap_or(GIVE_UP)
 }
 
 // ---- impl end
@@ -1658,10 +1718,97 @@ mod tests {
             // A line that lost its boundaries (a prompt with a quote in it) is not read.
             assert_eq!(classify_claude_cmdline("claude \"say \"hi -p\" now\""), ClaudeInvocation::Undetermined);
         } else {
-            assert_eq!(classify_claude_cmdline("claude -p hi"), ClaudeInvocation::Undetermined, "Windows keeps no argument boundaries");
+            // Windows keeps the line as started, split by CommandLineToArgvW's rules.
+            assert_eq!(classify_claude_cmdline(r#""C:\Users\u\.local\bin\claude.exe" -p hi"#), ClaudeInvocation::NonInteractive);
+            assert_eq!(classify_claude_cmdline("claude.exe plugin list"), ClaudeInvocation::NonInteractive);
+            assert_eq!(classify_claude_cmdline(r#"claude.exe "update the readme""#), ClaudeInvocation::Undetermined);
+            assert_eq!(classify_claude_cmdline(r#"claude.exe "say \"hi -p\" now""#), ClaudeInvocation::Undetermined);
+            assert_eq!(classify_claude_cmdline("claude.exe"), ClaudeInvocation::Undetermined);
         }
+        // The checks wait on one deadline the loop wakes for; none polls, and a resume waiting for a
+        // prompt hears of it from the screen instead of looking each pass.
+        let app = include_str!("app/claude_code_app.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(app.contains("pub(super) fn claude_tick(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant>"));
+        assert!(app.contains("cc::decide(cc::ClaudeInvocation::Undetermined, self.claude_tty_mode(*pane), Some(true), elapsed)"));
+        let tick = &app[app.find("pub(super) fn agent_resume_tick").unwrap()..app.find("fn apply_resume_effects").unwrap()];
+        assert!(!tick.contains("at_prompt"), "{tick}");
+        assert!(include_str!("app/mod.rs").contains("progress_due, sleep_due, claude_due];"), "the one wake is the loop's");
+
         // The announcement counts only runs that are not one-off.
         let app = include_str!("app/claude_code_app.rs").split("#[cfg(test)]").next().unwrap();
         assert!(app.contains("&& !claude_is_one_off(&own.shell)"));
+    }
+
+    /// Settings.json and its backup are written through a random temp name made exclusively and never
+    /// through a link: a link planted at a guessed name, or at the backup's, is never followed.
+    #[cfg(unix)]
+    #[test]
+    fn a_planted_link_is_never_followed() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = scratch("planted");
+        let victim = dir.join("authorized_keys");
+        std::fs::write(&victim, "ssh-ed25519 AAA keep\n").unwrap();
+        let path = dir.join("settings.json");
+        std::fs::write(&path, "{\"model\": \"opus\", \"env\": {\"KEY\": \"sk-secret\"}}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // The names the old code used: the temp with this process's id, and the backup.
+        let old_temp = dir.join(format!("settings.json.termurion-{}.tmp", std::process::id()));
+        symlink(&victim, &old_temp).unwrap();
+        symlink(&victim, dir.join("settings.json.termurion-backup")).unwrap();
+        assert_eq!(install_to(&path, CMD), Ok(true));
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ssh-ed25519 AAA keep\n", "nothing was written through a planted link");
+        assert!(std::fs::symlink_metadata(&old_temp).unwrap().file_type().is_symlink(), "the planted link is left as it was");
+        // The backup name now holds a regular file with the original text and the original's mode.
+        let backup = dir.join("settings.json.termurion-backup");
+        let meta = std::fs::symlink_metadata(&backup).unwrap();
+        assert!(meta.file_type().is_file(), "the backup replaced the link, it did not follow it");
+        assert!(std::fs::read_to_string(&backup).unwrap().contains("sk-secret"));
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600, "never wider than the file it copies");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // No temp is left, and a temp's name cannot be guessed: two writes use two names.
+        let temps = |d: &Path| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".tmp") && !n.contains("termurion-")).count();
+        assert_eq!(temps(&dir), 0);
+        // The temp itself: an existing entry at a name is refused, never reused.
+        let local = crate::localfs::judge_io(dir.path()).unwrap();
+        let name = local.unfollowed("taken.tmp").unwrap();
+        std::fs::write(dir.join("taken.tmp"), "x").unwrap();
+        assert!(crate::localfs::create_new_like(&name, None).is_err());
+        std::fs::remove_file(dir.join("taken.tmp")).unwrap();
+        symlink(&victim, dir.join("taken.tmp")).unwrap();
+        assert!(crate::localfs::create_new_like(&name, None).is_err(), "a link at the name is refused");
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "ssh-ed25519 AAA keep\n");
+    }
+
+    #[test]
+    fn a_new_claude_is_offered_once_its_tty_says_so() {
+        use std::time::Duration as D;
+        let ms = D::from_millis;
+        let go = |inv, mode, fg, t| decide(inv, mode, fg, t);
+        let u = ClaudeInvocation::Undetermined;
+        // `claude -p` is never offered, whatever the tty says.
+        assert_eq!(go(ClaudeInvocation::NonInteractive, TtyMode::Raw, Some(true), D::from_secs(9)), Decision::Decline);
+        // Raw only counts after the settle time; the deadline is the settle time, not a cadence.
+        assert_eq!(go(u, TtyMode::Raw, Some(true), ms(100)), Decision::CheckAt(SETTLE));
+        assert_eq!(go(u, TtyMode::Raw, Some(true), SETTLE), Decision::Offer);
+        // A canonical tty (a claude -p that outlives three seconds) waits, then is given up on.
+        assert_eq!(go(u, TtyMode::Canonical, Some(true), ms(100)), Decision::CheckAt(SETTLE));
+        assert_eq!(go(u, TtyMode::Canonical, Some(true), D::from_secs(4)), Decision::CheckAt(GIVE_UP));
+        assert_eq!(go(u, TtyMode::Canonical, Some(true), GIVE_UP), Decision::Decline);
+        // A tty that cannot be read: the dwell, as upstream's fallback.
+        assert_eq!(go(u, TtyMode::Unknown, None, ms(100)), Decision::CheckAt(FALLBACK_DWELL));
+        assert_eq!(go(u, TtyMode::Unknown, None, FALLBACK_DWELL), Decision::Offer);
+        // A raw reading while a shell holds the foreground says nothing about claude.
+        assert_eq!(go(u, TtyMode::Raw, Some(false), D::from_secs(5)), Decision::CheckAt(GIVE_UP));
+        assert_eq!(go(u, TtyMode::Raw, Some(false), GIVE_UP), Decision::Decline);
+        // Every wait ends: nothing asks for a time before now, or past the give-up.
+        for t in [0u64, 1, 2, 3, 5, 14, 15, 60] {
+            for mode in [TtyMode::Raw, TtyMode::Canonical, TtyMode::Unknown] {
+                if let Decision::CheckAt(at) = go(u, mode, Some(true), D::from_secs(t)) {
+                    assert!(at > D::from_secs(t) && at <= GIVE_UP, "{t} {mode:?} {at:?}");
+                }
+            }
+        }
+        assert_eq!(TtyMode::of_console_mode(0), TtyMode::Raw);
+        assert_eq!(TtyMode::of_console_mode(crate::pwm_prompt::ENABLE_LINE_INPUT | crate::pwm_prompt::ENABLE_ECHO_INPUT), TtyMode::Canonical);
     }
 }

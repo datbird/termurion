@@ -245,14 +245,12 @@ fn record_consent() -> std::io::Result<()> {
 
 /// The allow-all file's path, from `USERPROFILE`.
 fn noauth_path() -> Option<String> {
-    crate::platform::paths::home_dir().map(|p| api_auth::noauth_path(&p.to_string_lossy()))
+    api_auth::noauth_file_path()
 }
 
 /// What the allow-all file says now, and what was found at its path.
 fn noauth_now() -> (AllowAll, Option<api_auth::NoauthFile>) {
-    let Some(path) = noauth_path() else { return (AllowAll::None, None) };
-    let file = api_auth::read_noauth_file(&path);
-    (api_auth::noauth_status(&path, file.as_ref()), file)
+    api_auth::noauth_now()
 }
 
 /// Writes the allow-all file as iTerm2 does (`H:538-560`): the contents go to a new temporary

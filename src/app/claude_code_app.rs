@@ -57,6 +57,23 @@ fn cookie_ask() -> Ask {
     ask(cc::COOKIE_HEADING, cc::COOKIE_TEXT, &cc::COOKIE_BUTTONS, None, Kind::Persistent, Then::ClaudeCookie)
 }
 
+/// What the watcher has decided about one claude.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ClaudeState {
+    Pending,
+    /// An interactive session: counts toward the offer.
+    Interactive,
+    /// Not a session (a `claude -p` that outlived the dwell): never counts.
+    OneOff,
+}
+
+/// One claude the watcher is judging: when it began, and what is decided.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ClaudeCheck {
+    pub(super) since: Instant,
+    pub(super) state: ClaudeState,
+}
+
 /// Whether the foreground job is a `claude` whose command line says it never becomes a session here
 /// (`claude -p`, `claude plugin list`): not worth an offer of the integration (iTerm2 afce7c434). The
 /// command line is only known for the foreground job itself; a claude that is not it (a hook, a tool
@@ -159,8 +176,16 @@ impl App {
 
     /// Each pass: a setup an answer asked for opens, and the open setup window shows what has
     /// become done (the Enable alert answered, say).
-    pub(super) fn claude_tick(&mut self, event_loop: &ActiveEventLoop) {
-        self.agent_resume_tick();
+    ///
+    /// Returns the one wake it needs: a claude's check that waits for its settle time, or the end of
+    /// a resume's wait for a prompt. Nothing else is polled.
+    pub(super) fn claude_tick(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant> {
+        let resume_due = self.agent_resume_tick();
+        let now = Instant::now();
+        if self.claude_check_due.is_some_and(|t| now >= t) {
+            self.claude_check_due = None;
+            self.claude_jobs_changed();
+        }
         if std::mem::take(&mut self.claude_install_due) {
             self.install_claude_code(event_loop);
         }
@@ -168,6 +193,7 @@ impl App {
             self.claude_sync_steps(&mut w);
             self.cc_onboarding = Some(w);
         }
+        [self.claude_check_due, resume_due].into_iter().flatten().min()
     }
 
     /// Events for the setup window. False when `window` is not it.
@@ -356,9 +382,13 @@ impl App {
             })
             .map(|(id, _)| *id)
             .collect();
+        // A claude that left takes its check with it, so a relaunch starts a new one.
+        self.claude_checks.retain(|p, _| claude.contains(p));
         if claude.is_empty() {
+            self.claude_check_due = None;
             return;
         }
+        let offered = self.claude_decide(&claude);
         // The health monitor: once per launch, on the first Claude pane, while the integration
         // is recorded as installed and no other question is up (it waits for the next change).
         if !self.claude_health_done && self.globals.bool(cc::COMPLETED_KEY) && !self.claude_alert_busy() {
@@ -370,11 +400,11 @@ impl App {
                 }
             }
         }
-        // The announcement: three or more panes run Claude, and nothing says the person knows
-        // the integration.
+        // The announcement: three or more panes run an interactive Claude, and nothing says the
+        // person knows the integration.
         let last_use = self.globals.number(crate::status_tool::LAST_USE_KEY).unwrap_or(0.0);
         let visible = self.belt.visible && self.toolbelt_tools().contains(&ToolId::SessionStatus);
-        if claude.len() >= cc::WATCHER_THRESHOLD && cc::watcher_enabled(self.globals.bool(cc::WATCHER_OFF_KEY), last_use, visible) && !self.claude_watcher_off {
+        if offered >= cc::WATCHER_THRESHOLD && cc::watcher_enabled(self.globals.bool(cc::WATCHER_OFF_KEY), last_use, visible) && !self.claude_watcher_off {
             let live: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.exited.is_none()).map(|(id, _)| *id).collect();
             for pane in live {
                 if !self.bars.get(&pane).is_some_and(|b| b.has(cc::WATCHER_BAR)) {
@@ -382,6 +412,54 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Decides, for each claude not yet decided, whether it is an interactive session worth counting
+    /// toward the offer (iTerm2 afce7c434): its tty must be in raw mode once it has run `SETTLE`; a
+    /// tty that cannot be read counts after `FALLBACK_DWELL`; one that stays canonical is given up on
+    /// at `GIVE_UP`. Looked at on the job events that bring claude here, and once more at each
+    /// deadline (`claude_check_due`, the one wake), never on a cadence: at most three reads of the
+    /// tty per claude. Returns how many are interactive.
+    fn claude_decide(&mut self, claude: &[PaneId]) -> usize {
+        let now = Instant::now();
+        let mut due: Option<Instant> = None;
+        for pane in claude {
+            let check = self.claude_checks.entry(*pane).or_insert(ClaudeCheck { since: now, state: ClaudeState::Pending });
+            if check.state != ClaudeState::Pending {
+                continue;
+            }
+            let since = check.since;
+            let elapsed = now.saturating_duration_since(since);
+            // claude is in the foreground job's ancestry (that is how it is found here), so its own
+            // group has the tty.
+            let decision = cc::decide(cc::ClaudeInvocation::Undetermined, self.claude_tty_mode(*pane), Some(true), elapsed);
+            let state = match decision {
+                cc::Decision::Offer => ClaudeState::Interactive,
+                cc::Decision::Decline => ClaudeState::OneOff,
+                cc::Decision::CheckAt(at) => {
+                    due = Some(due.map_or(since + at, |d| d.min(since + at)));
+                    ClaudeState::Pending
+                }
+            };
+            if let Some(c) = self.claude_checks.get_mut(pane) {
+                c.state = state;
+            }
+        }
+        self.claude_check_due = due;
+        self.claude_checks.values().filter(|c| c.state == ClaudeState::Interactive).count()
+    }
+
+    /// The mode of the tty claude runs on: read off the pty on Unix and macOS (`tcgetattr`). Windows
+    /// has the console's input mode too (`console_mode_unless` attaches to the pane's console), but
+    /// that is the job watcher's work on its own thread, not this one's, so there it is unknown and
+    /// the dwell decides, as upstream does when a tty cannot be read.
+    fn claude_tty_mode(&self, pane: PaneId) -> cc::TtyMode {
+        if crate::platform::IS_WINDOWS {
+            return cc::TtyMode::Unknown;
+        }
+        let Some(p) = self.panes.get(&pane) else { return cc::TtyMode::Unknown };
+        let (Some(pid), Some(paused)) = (p.shell_pid(), p.console_pause_flag()) else { return cc::TtyMode::Unknown };
+        crate::platform::pty::console_mode_unless(pid, &paused).map_or(cc::TtyMode::Unknown, cc::TtyMode::of_console_mode)
     }
 
     /// The announcement bar's answer. False for other bars.
@@ -479,19 +557,22 @@ impl App {
         true
     }
 
-    /// Each pass: a resume that waited for its shell's first prompt is typed once the prompt shows.
-    /// Costs nothing while none waits.
-    pub(super) fn agent_resume_tick(&mut self) {
-        if !self.agent_resume.has_awaiting() {
-            return;
+    /// The session drew a prompt that a waiting resume asked to hear of: the command is typed now.
+    pub(super) fn agent_resume_prompt(&mut self, pane: PaneId) {
+        let live = |p: PaneId| self.panes.get(&p).is_some_and(|x| x.exited.is_none());
+        let effects = self.agent_resume.prompt_did_show(pane, &live);
+        self.apply_resume_effects(effects);
+    }
+
+    /// Each pass: gives up a resume that waited too long for a prompt (`announce::AWAIT_LIMIT`); the
+    /// wake for the oldest one still waiting. Nothing while none waits.
+    pub(super) fn agent_resume_tick(&mut self) -> Option<Instant> {
+        let due = self.agent_resume.next_expiry()?;
+        if Instant::now() >= due {
+            self.agent_resume.expire_awaiting(Instant::now());
+            return self.agent_resume.next_expiry();
         }
-        for pane in self.agent_resume.awaiting_panes() {
-            if self.panes.get(&pane).is_some_and(|p| p.own().at_prompt() == Some(true)) {
-                let live = |p: PaneId| self.panes.get(&p).is_some_and(|x| x.exited.is_none());
-                let effects = self.agent_resume.prompt_did_show(pane, &live);
-                self.apply_resume_effects(effects);
-            }
-        }
+        Some(due)
     }
 
     fn apply_resume_effects(&mut self, effects: Vec<ResumeEffect>) {
@@ -520,6 +601,11 @@ impl App {
                     let shell = crate::pathnav::shell_of(self.composer_shell(pane).as_deref());
                     let line = format!("{}\n", record.command(launch_dir.as_deref(), shell));
                     self.user_write(pane, line.as_bytes(), crate::broadcast::Write::SendTextLocal);
+                }
+                ResumeEffect::WatchPrompt { pane } => {
+                    if let Some(p) = self.panes.get_mut(&pane) {
+                        p.own_mut().prompt_wanted = true;
+                    }
                 }
                 ResumeEffect::Disable => {
                     self.globals.set(an::RESUME_SETTING, toml::Value::Boolean(false));

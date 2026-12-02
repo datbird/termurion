@@ -43,6 +43,21 @@ pub fn create_owner_only(p: &Unfollowed) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(p.path())
 }
 
+/// `create_new_like`: `O_CREAT | O_EXCL | O_NOFOLLOW` at the mode of `like`, then `fchmod` to exactly it
+/// (the umask only ever narrows the mode a file is created with).
+pub fn create_new_like(p: &Unfollowed, like: Option<&File>) -> io::Result<File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mode = match like {
+        Some(f) => Some(f.metadata()?.permissions().mode() & 0o7777),
+        None => None,
+    };
+    let f = OpenOptions::new().write(true).create_new(true).mode(mode.unwrap_or(0o666)).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p.path())?;
+    if let Some(m) = mode {
+        f.set_permissions(std::fs::Permissions::from_mode(m))?;
+    }
+    Ok(f)
+}
+
 /// The owner-only access list is a Windows fact; nothing on Unix calls this.
 pub fn is_owner_only(_f: &File) -> bool {
     false

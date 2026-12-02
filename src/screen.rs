@@ -324,6 +324,8 @@ pub struct Screen {
     pub dnd: crate::kitty_dnd::Controller,
     /// What output asked the window to do, taken by the app.
     pub requests: Vec<Request>,
+    /// The app asked to hear of the next shell prompt (one resume waits for it): said once, then off.
+    pub(crate) prompt_wanted: bool,
     /// The escape-code preset and colors waiting for the window (fixed size; emitted by
     /// `take_requests`): a preset in the stream is pending until taken, and colors after it wait
     /// in their slots behind it.
@@ -536,6 +538,8 @@ pub enum Request {
     AskClearHistory,
     /// DECRQCRA arrived while Disable DECRQCRA is unset: ask once whether to allow it.
     AskDecrqcra,
+    /// The next shell prompt drew (asked for by `Screen::prompt_wanted`).
+    PromptShown,
     /// OSC 7 with a machine id arrived while Accept OSC 7 is off.
     Osc7Disabled,
     /// Put text on the clipboard (if the user allows programs to).
@@ -954,6 +958,7 @@ impl Screen {
             clipboard_allowed: false,
             host_policy: Default::default(),
             requests: Vec::new(),
+            prompt_wanted: false,
             pending: PendingColors::default(),
             copy: crate::clipboard_osc::Copy::default(),
             capture: None,

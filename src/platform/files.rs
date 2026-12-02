@@ -26,6 +26,15 @@ pub fn create_owner_only(p: &Unfollowed) -> io::Result<File> {
     imp::create_owner_only(p)
 }
 
+/// Makes a NEW file at the entry for a write that will be renamed over a file the person keeps:
+/// refusing an existing entry (a planted file or link, `O_EXCL` / `CREATE_NEW`), never following a
+/// link at the name, and with the mode of `like` (the file it replaces) from the moment it exists,
+/// so a 0600 file is never readable by others, not even briefly. A new file with no `like` gets the
+/// mode any new file gets.
+pub fn create_new_like(p: &Unfollowed, like: Option<&File>) -> io::Result<File> {
+    imp::create_new_like(p, like)
+}
+
 /// Whether the open file is this user's own plain single-link file with the owner-only access list
 /// `create_owner_only` makes. The handle was opened with read access. Unix has no such list: false.
 pub fn is_owner_only(f: &File) -> bool {

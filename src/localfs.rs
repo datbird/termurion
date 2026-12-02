@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub use crate::platform::files::{create_owner_only, dacl_sddl, dacl_sddl_of, final_path, free_space, is_owner_only, link_count, open_unfollowed, rename_no_replace, watch_tree};
+pub use crate::platform::files::{create_new_like, create_owner_only, dacl_sddl, dacl_sddl_of, final_path, free_space, is_owner_only, link_count, open_unfollowed, rename_no_replace, watch_tree};
 
 /// A path the judge found local: every folder from the root down was read for links (each link's
 /// target judged the same way) and no step touched the network. Only `LocalPath::judge` (and its
@@ -684,6 +684,8 @@ pub(crate) mod tests {
         ("platform/windows/files.rs", "free_space", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
         ("platform/windows/files.rs", "open_unfollowed", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
         ("platform/windows/files.rs", "watch_tree", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
+        ("platform/unix/files.rs", "create_new_like", 3, "a path localfs judged, handed over as a judged Unfollowed: the new file is made exclusively and never through a link, with the mode of the file it replaces"),
+        ("platform/windows/files.rs", "create_new_like", 1, "a path localfs judged, handed over as a judged Unfollowed: the new file is made exclusively and never through a link"),
         ("platform/unix/files.rs", "create_owner_only", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
         ("platform/unix/files.rs", "open_unfollowed", 1, "a path localfs judged, handed over as a judged Unfollowed or LocalPath (the gate's own calls, moved under platform)"),
         ("platform/unix/files.rs", "entry_is_reparse", 1, "asked of a Metadata that was already read (no path is touched here)"),

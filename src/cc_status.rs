@@ -390,58 +390,79 @@ pub fn hook_may_invoke(owns_session: bool, app_target: bool, invocation: &str) -
     owns_session || (app_target && is_tmux_pane_lookup(invocation))
 }
 
-/// The calls a hook makes about its own session.
-const HOOK_FUNCTIONS: [&str; 4] = ["set_status", "get_status", "get_background_task_count", "set_agent_conversation"];
+/// The functions a hook connection may call: the status hook's own, and what `it2` uses (clippings
+/// for the code review agent, `interpolate` for `session list --format`). Nothing else: a hook has
+/// no business focusing, pasting, moving or reading the profile of anything.
+const HOOK_FUNCTIONS: [&str; 7] = ["set_status", "get_status", "get_background_task_count", "set_agent_conversation", "add_clipping", "archive_clippings", "delete_clipping"];
 
-/// Exactly one call of one of the hook's functions with literal arguments: no other call, no
-/// interpolation (`\(...)` in a string), and no argument that names another session. Anything looser
-/// could carry a second call or reach a session the text names.
-pub fn is_hook_call(invocation: &str) -> bool {
-    let Some(rest) = invocation.strip_prefix("iterm2.") else { return false };
-    let Some(open) = rest.find('(') else { return false };
-    if !HOOK_FUNCTIONS.contains(&&rest[..open]) {
-        return false;
-    }
-    let body = &rest[open + 1..];
-    let (mut in_string, mut escaped, mut ident) = (false, false, String::new());
-    for (i, c) in body.char_indices() {
-        if in_string {
-            match (escaped, c) {
-                (true, '(') => return false,
-                (true, _) => escaped = false,
-                (false, '\\') => escaped = true,
-                (false, '"') => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-        match c {
-            '"' => {
-                in_string = true;
-                ident.clear();
-            }
-            ')' => return body[i + 1..].is_empty(),
-            ':' => {
-                if matches!(ident.as_str(), "session_id" | "session") {
-                    return false;
-                }
-                ident.clear();
-            }
-            c if c.is_ascii_alphanumeric() || c == '_' => ident.push(c),
-            ' ' | ',' | '-' | '.' => ident.clear(),
-            _ => return false,
-        }
-    }
-    false
+/// The arguments that name a session. A hook may name only a session its cookie owns.
+const SESSION_LABELS: [&str; 2] = ["session_id", "session"];
+
+/// The arguments that name a tab, a window or a place to move to: a hook never has one.
+const TARGET_LABELS: [&str; 4] = ["tab_id", "window_id", "destination", "window"];
+
+/// Whether a hook connection may run `invocation`, decided on the parsed calls (never on the text:
+/// the tokenizer skips blanks, so `session_id : "7"` is the same label). Every call anywhere in it,
+/// the ones inside an interpolated string and in an argument too, must be one of `HOOK_FUNCTIONS`
+/// (or `interpolate`, whose own argument is then walked the same way), with only literal values
+/// for the arguments that name a session, and each such session one `owns` says the hook's cookie
+/// owns. A tab, window or destination argument, a reference (`&x`) and a call of anything else
+/// (a script's registered function included) is refused. Paths are read in the invocation's own
+/// scope, which is the hook's own session.
+pub fn hook_call_allowed(invocation: &str, owns: &dyn Fn(&str) -> bool) -> bool {
+    let Ok(calls) = crate::expr::parse_calls(invocation) else { return false };
+    !calls.is_empty() && calls.iter().all(|c| hook_call_ok(c, owns))
 }
 
-/// Whether a hook connection that presented no cookie may run an invocation on a session. Only while
-/// all apps are allowed to connect (Settings > General > Python API, which hands every program of
-/// the person's a connection without a cookie anyway), only the hook's own calls, and only on a
-/// session that has no cookie of its own: the guard that binds a cookie to its session never has
-/// anything taken from it (iTerm2 797018cec).
-pub fn cookieless_hook_may_invoke(allow_all: bool, session_cookie: Option<&str>, invocation: &str) -> bool {
-    allow_all && session_cookie.is_none_or(str::is_empty) && is_hook_call(invocation)
+fn hook_call_ok(c: &crate::expr::Call, owns: &dyn Fn(&str) -> bool) -> bool {
+    use crate::expr::{Arg, Expr};
+    let allowed = c.namespace.as_deref() == Some("iterm2") && (HOOK_FUNCTIONS.contains(&c.name.as_str()) || c.name == "interpolate");
+    allowed
+        && c.args.iter().all(|(label, arg)| {
+            let Arg::Value(e) = arg else { return false };
+            if SESSION_LABELS.contains(&label.as_str()) {
+                // A literal id only: a string or number that is exactly a pane id.
+                let id = match e {
+                    Expr::Str(parts) => match parts.as_slice() {
+                        [crate::expr::Part::Text(t)] => t.clone(),
+                        _ => return false,
+                    },
+                    Expr::Num(n) if n.fract() == 0.0 && *n >= 0.0 && *n < 1e15 => format!("{}", *n as u64),
+                    _ => return false,
+                };
+                return owns(&id);
+            }
+            !TARGET_LABELS.contains(&label.as_str()) && hook_expr_ok(e, owns)
+        })
+}
+
+fn hook_expr_ok(e: &crate::expr::Expr, owns: &dyn Fn(&str) -> bool) -> bool {
+    use crate::expr::{Expr, Part};
+    match e {
+        Expr::Num(_) | Expr::Bool(_) | Expr::Null | Expr::Path { .. } => true,
+        Expr::Str(parts) => parts.iter().all(|p| match p {
+            Part::Text(_) => true,
+            Part::Expr(e) => hook_expr_ok(e, owns),
+        }),
+        Expr::Index { index, .. } => hook_expr_ok(index, owns),
+        Expr::Array(items) => items.iter().all(|i| hook_expr_ok(i, owns)),
+        Expr::Call(c) => hook_call_ok(c, owns),
+        Expr::Not(x) | Expr::Neg(x) | Expr::Opt(x) => hook_expr_ok(x, owns),
+        Expr::Bin(l, _, r) => hook_expr_ok(l, owns) && hook_expr_ok(r, owns),
+        Expr::Cond(c, t, f) => hook_expr_ok(c, owns) && hook_expr_ok(t, owns) && hook_expr_ok(f, owns),
+    }
+}
+
+/// Whether a session is one a hook connection owns: with the cookie it presented, the session whose
+/// cookie it is (a gateway's own, for its tmux panes: `owning_cookie`); with none, a session that has
+/// no cookie of its own, and only while all apps are allowed to connect without one
+/// (`allow_all`, read last because it reads a file). The guard that binds a cookie to its session
+/// never has anything taken from it (iTerm2 797018cec).
+pub fn hook_owns(presented: Option<&str>, session_cookie: Option<&str>, allow_all: &dyn Fn() -> bool) -> bool {
+    match presented {
+        Some(c) => may_report(session_cookie, Some(c)),
+        None => session_cookie.is_none_or(str::is_empty) && allow_all(),
+    }
 }
 
 /// Exactly `iterm2.session_id_for_tmux_pane(socket_path: "..", server_pid: N, pane: N, origin: "..")`, as it2
@@ -645,35 +666,82 @@ pub fn run_mode_of_agent(agent: Agent, start: u32, facts: &dyn Fn(u32) -> Option
     RunMode::Undetermined
 }
 
-/// A process's command line as words, when they can be told apart. The process table joins words
-/// with a blank and puts a word that holds one in double quotes, so a line that does not split back
-/// into the words it was joined from has lost its boundaries and is not read (a prompt with a quote
-/// in it would read as flags). Windows keeps one line, split on blanks outside double quotes.
-pub fn split_command_line(line: &str) -> Option<Vec<String>> {
-    if crate::platform::IS_WINDOWS {
-        let (mut words, mut cur, mut quoted, mut live) = (Vec::new(), String::new(), false, false);
-        for c in line.chars() {
-            match c {
-                '"' => {
+/// A Windows command line as words, by the rules of `CommandLineToArgvW`: blanks separate words
+/// outside double quotes; 2n backslashes before a quote are n backslashes and the quote opens or
+/// closes a span, 2n+1 are n backslashes and a literal quote; backslashes elsewhere are literal. The
+/// program name (the first word) takes no escapes: it runs to the next quote, or the next blank.
+pub fn split_windows_command_line(line: &str) -> Vec<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let n = chars.len();
+    let (mut words, mut i) = (Vec::new(), 0);
+    while i < n && matches!(chars[i], ' ' | '\t') {
+        i += 1;
+    }
+    if i >= n {
+        return words;
+    }
+    // The program name.
+    let mut first = String::new();
+    if chars[i] == '"' {
+        i += 1;
+        while i < n && chars[i] != '"' {
+            first.push(chars[i]);
+            i += 1;
+        }
+        i += 1;
+    } else {
+        while i < n && !matches!(chars[i], ' ' | '\t') {
+            first.push(chars[i]);
+            i += 1;
+        }
+    }
+    words.push(first);
+    loop {
+        while i < n && matches!(chars[i], ' ' | '\t') {
+            i += 1;
+        }
+        if i >= n {
+            return words;
+        }
+        let (mut word, mut quoted) = (String::new(), false);
+        while i < n && (quoted || !matches!(chars[i], ' ' | '\t')) {
+            let mut slashes = 0;
+            while i < n && chars[i] == '\\' {
+                slashes += 1;
+                i += 1;
+            }
+            if i < n && chars[i] == '"' {
+                word.extend(std::iter::repeat_n('\\', slashes / 2));
+                if slashes % 2 == 1 {
+                    word.push('"');
+                } else if quoted && chars.get(i + 1) == Some(&'"') {
+                    // A doubled quote inside a span is one literal quote.
+                    word.push('"');
+                    i += 1;
+                } else {
                     quoted = !quoted;
-                    live = true;
                 }
-                c if c.is_whitespace() && !quoted => {
-                    if live {
-                        words.push(std::mem::take(&mut cur));
-                    }
-                    live = false;
-                }
-                c => {
-                    cur.push(c);
-                    live = true;
+                i += 1;
+            } else {
+                word.extend(std::iter::repeat_n('\\', slashes));
+                if i < n && (quoted || !matches!(chars[i], ' ' | '\t')) {
+                    word.push(chars[i]);
+                    i += 1;
                 }
             }
         }
-        if live {
-            words.push(cur);
-        }
-        return Some(words);
+        words.push(word);
+    }
+}
+
+/// A process's command line as words, when they can be told apart. Windows keeps the one line the
+/// program was started with, which splits by `CommandLineToArgvW`'s rules. The Unix process table
+/// joins words with a blank and puts a word that holds one in double quotes, so a line that does not
+/// split back into the words it was joined from has lost its boundaries and is not read (a prompt
+/// with a quote in it would read as flags).
+pub fn split_command_line(line: &str) -> Option<Vec<String>> {
+    if crate::platform::IS_WINDOWS {
+        return Some(split_windows_command_line(line));
     }
     let words = crate::posix_words::split(line).ok()?;
     let joined = words.iter().map(|w| if w.contains(char::is_whitespace) { format!("\"{w}\"") } else { w.clone() }).collect::<Vec<_>>().join(" ");
@@ -869,7 +937,7 @@ mod tests {
         }
         // The guard uses it, before anything runs.
         let guard = include_str!("app/api_requests.rs");
-        assert!(guard.contains("crate::cc_status::hook_may_invoke(own_session || cookieless, matches!(target, Target::App)"));
+        assert!(guard.contains("crate::cc_status::hook_may_invoke(own_session, matches!(target, Target::App)"));
     }
     use serde_json::json;
 
@@ -1263,7 +1331,7 @@ mod tests {
         assert_eq!(quit.invocation(Agent::Claude, true), format!("iterm2.set_agent_conversation(conversation_id: \"{ID}\", ended: true, quit: true)"));
         // A directory with a quote or a backslash cannot open an interpolation or end the string.
         let odd = ConversationChange::Started { conversation_id: ID.into(), directory: Some("/w/\"\\(x)".into()), transcript: None };
-        assert!(is_hook_call(&odd.invocation(Agent::Claude, true)), "{}", odd.invocation(Agent::Claude, true));
+        assert!(hook_call_allowed(&odd.invocation(Agent::Claude, true), &|_| false), "{}", odd.invocation(Agent::Claude, true));
     }
 
     #[test]
@@ -1321,38 +1389,92 @@ mod tests {
         assert_eq!(api.0.len(), 1);
     }
 
-    /// Allow all apps (the setting that hands any program of the person's a connection without a
-    /// cookie) lets a hook with no cookie report for a session, but only its own calls, and only on a
-    /// session no cookie guards: nothing the guard binds to a cookie today is opened.
+    /// What a hook connection may run: its own functions, with every session it names one its cookie owns.
+    /// Decided on the parsed call, so a blank before the colon, an escape or a nested call changes nothing.
     #[test]
-    fn allow_all_apps_lets_a_hook_report_without_a_cookie() {
-        let set = "iterm2.set_status(status: \"idle\", detail: \"a (b) 5\")";
-        assert!(cookieless_hook_may_invoke(true, None, set));
-        assert!(cookieless_hook_may_invoke(true, Some(""), set));
-        assert!(!cookieless_hook_may_invoke(false, None, set), "only while all apps are allowed");
-        assert!(!cookieless_hook_may_invoke(true, Some("c"), set), "a session with a cookie answers to it");
-        for call in [
-            "iterm2.set_status(status: \"idle\") + iterm2.focus()",
-            "iterm2.alert(title: \"x\")",
-            "iterm2.set_status(detail: \"\\(session.name)\")",
+    fn a_hook_names_only_sessions_it_owns() {
+        let owns = |id: &str| id == "7" || id == "8";
+        let ok = |t: &str| hook_call_allowed(t, &owns);
+        for yes in [
+            "iterm2.set_status(status: \"idle\", detail: \"a (b) 5\")",
+            "iterm2.get_status()",
+            "iterm2.get_background_task_count()",
+            "iterm2.set_agent_conversation(conversation_id: \"a\", ended: true, quit: true)",
+            "iterm2.set_status(background_tasks: 2, turn_open: -1, if_turn_open: false)",
             "iterm2.set_status(session_id: \"7\", status: \"idle\")",
-            "iterm2.set_agent_conversation(session: \"7\", conversation_id: \"a\")",
-            "iterm2.set_status(status: foo())",
-            "iterm2.set_status(status: \"idle\"",
-            "iterm2.set_status(status: \"idle\") ",
-            "set_status()",
+            "iterm2.set_status(session_id : \"7\")",
+            "iterm2.set_status(session_id:7)",
+            "iterm2.add_clipping(type: \"T\", title: \"a \\\"q\\\"\", detail: \"d\")",
+            "iterm2.archive_clippings()",
+            "iterm2.delete_clipping(id: \"x\")",
+            "iterm2.interpolate(string: \"\\(session.id) and \\(iterm2.get_status())\")",
         ] {
-            assert!(!cookieless_hook_may_invoke(true, None, call), "{call}");
+            assert!(ok(yes), "{yes}");
         }
-        assert!(is_hook_call("iterm2.get_status()") && is_hook_call("iterm2.get_background_task_count()"));
-        assert!(is_hook_call("iterm2.set_agent_conversation(conversation_id: \"a\", ended: true, quit: true)"));
-        assert!(is_hook_call("iterm2.set_status(background_tasks: 2, turn_open: -1, if_turn_open: false)"));
-        // The guard in the app: a cookie keeps being proved first, the cookieless path reads the setting
-        // only for a connection with no cookie, and the refusal stays.
+        for no in [
+            // Another session, however the label is spelled.
+            "iterm2.set_status(session_id: \"9\", status: \"idle\")",
+            "iterm2.set_status(session_id : \"9\")",
+            "iterm2.get_status(session_id\\t: \"9\")",
+            "iterm2.get_status(session_id:\"9\")",
+            "iterm2.get_status(session_id: 9)",
+            "iterm2.get_background_task_count(session_id: \"7\" + \"1\")",
+            "iterm2.get_status(session_id: \"\\(1)\")",
+            "iterm2.get_status(session_id: \"07\")",
+            "iterm2.add_clipping(session: \"9\", type: \"a\", title: \"b\", detail: \"c\")",
+            "iterm2.archive_clippings(session : \"9\")",
+            "iterm2.delete_clipping(session: \"9\", id: \"x\")",
+            // Functions a hook never needs, and ones a script registered.
+            "iterm2.focus(session_id: \"7\")",
+            "iterm2.focus()",
+            "iterm2.paste()",
+            "iterm2.get_profile_property(key: \"x\")",
+            "iterm2.move_session(session: \"7\", destination: \"8\")",
+            "iterm2.move_session_beside(session: \"7\", destination: \"7\", side: \"left\")",
+            "iterm2.move_tab_to_window(tab_id: \"1\")",
+            "iterm2.alert(title: \"x\")",
+            "myscript.do_it(session_id: \"7\")",
+            "do_it()",
+            // A second call hidden in the first's arguments or in an interpolated string.
+            "iterm2.set_status(detail: iterm2.focus(session_id: \"9\"))",
+            "iterm2.set_status(detail: \"\\(iterm2.focus(session_id: \"9\"))\")",
+            "iterm2.interpolate(string: \"\\(iterm2.get_status(session_id: \"9\"))\")",
+            "iterm2.set_status(detail: &x)",
+            "iterm2.set_status(status: \"idle\"",
+            "",
+        ] {
+            assert!(!ok(no), "{no}");
+        }
+        // What owns a session: the cookie it presented, or with none a session without a cookie while all apps are allowed.
+        let off = || false;
+        let on = || true;
+        assert!(hook_owns(Some("c"), Some("c"), &off));
+        assert!(!hook_owns(Some("c"), Some("d"), &on) && !hook_owns(Some("c"), None, &on) && !hook_owns(Some("c"), Some(""), &on));
+        assert!(hook_owns(None, None, &on) && hook_owns(None, Some(""), &on));
+        assert!(!hook_owns(None, None, &off) && !hook_owns(None, Some("c"), &on));
+        // The setting is read last: not at all when a cookie decides.
+        assert!(!hook_owns(None, Some("c"), &|| panic!("read the file for a session with a cookie")));
+        // The guard in the app: every call is judged by what the cookie owns, before anything runs, and a refusal stays.
         let code = include_str!("app/api_requests.rs").split("#[cfg(test)]").next().unwrap();
         let guard = &code[code.find("if let Some(presented) = self.api_hooks.get(&conn) {").unwrap()..code.find("let scope = match target {").unwrap()];
-        assert!(guard.contains("presented.is_none() && matches!(target, Target::Session(p) if crate::cc_status::cookieless_hook_may_invoke(crate::api_auth::allow_all_apps_now(), crate::cc_status::owning_cookie(&self.panes, p),"));
-        assert!(guard.contains("hook_may_invoke(own_session || cookieless, matches!(target, Target::App)") && guard.contains("if !owns {"));
-        assert!(code.matches("allow_all_apps_now()").count() == 1);
+        assert!(guard.contains("crate::cc_status::hook_call_allowed(inv, &|id| self.hook_owns_id(presented.as_deref(), id))"));
+        assert!(guard.contains("hook_may_invoke(own_session, matches!(target, Target::App)") && guard.contains("if !owns {"));
+        assert_eq!(code.matches("crate::api_auth::allow_all_apps_now").count(), 1, "one reader of the setting");
+    }
+
+    #[test]
+    fn a_windows_command_line_splits_like_commandlinetoargvw() {
+        let w = split_windows_command_line;
+        assert_eq!(w(r#"claude.exe -p "two words" x"#), ["claude.exe", "-p", "two words", "x"]);
+        assert_eq!(w(r#""C:\Program Files\claude\claude.exe" plugin list"#), [r"C:\Program Files\claude\claude.exe", "plugin", "list"]);
+        assert_eq!(w(r#"c a\"b"#), ["c", "a\"b"], "backslash-quote is a quote");
+        assert_eq!(w(r#"c "a\\" b"#), ["c", r"a\", "b"], "two backslashes before a closing quote are one");
+        assert_eq!(w(r#"c a\\b a\b"#), ["c", r"a\\b", r"a\b"], "backslashes elsewhere are literal");
+        assert_eq!(w(r#"c "say \"hi -p\" now""#), ["c", "say \"hi -p\" now"]);
+        assert_eq!(w(r#"c "" d"#), ["c", "", "d"]);
+        assert_eq!(w(r#"c "a ""b"" c""#), ["c", "a \"b\" c"]);
+        assert_eq!(w("  c   d  "), ["c", "d"]);
+        assert!(w("").is_empty() && w("   ").is_empty());
+        assert_eq!(w(r#"c "unclosed one"#), ["c", "unclosed one"]);
     }
 }

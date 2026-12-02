@@ -2033,6 +2033,9 @@ pub struct App {
     cc_onboarding: Option<crate::cc_onboarding_ui::OnboardingWindow>,
     claude_health_done: bool,
     claude_watcher_off: bool,
+    /// Each claude the watcher has not decided on yet, with when it began, and the one wake for the next look.
+    claude_checks: HashMap<PaneId, claude_code_app::ClaudeCheck>,
+    claude_check_due: Option<Instant>,
     claude_install_due: bool,
     /// The agent conversation each session runs, and the offers to resume them (iTerm2 3b08436fa).
     agent_resume: crate::announce::ResumeOffers,
@@ -3341,6 +3344,8 @@ pub fn run() {
         cc_onboarding: None,
         claude_health_done: false,
         claude_watcher_off: false,
+        claude_checks: HashMap::new(),
+        claude_check_due: None,
         claude_install_due: false,
         agent_resume: Default::default(),
         chat_sub: None,
@@ -8587,7 +8592,7 @@ impl ApplicationHandler<UserEvent> for App {
         self.replay_follow_focus(event_loop);
         self.replay_panels_follow_app();
         self.cockpit_follows_app();
-        self.claude_tick(event_loop);
+        let claude_due = self.claude_tick(event_loop);
         let cockpit_due = self.cockpit_tick();
         // Menu checks that follow the current tab and pane (broadcast input) refresh when
         // either changes.
@@ -8786,7 +8791,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return event_loop.set_control_flow(flow);
             }
         }
-        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due];
+        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();

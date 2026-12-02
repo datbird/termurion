@@ -178,12 +178,23 @@ pub fn noauth_status(path: &str, file: Option<&NoauthFile>) -> AllowAll {
 // The reader lives under platform (Windows opens it without following a link, Unix reads none).
 pub use crate::platform::ipc::read_noauth_file;
 
+/// The allow-all file's path from the person's profile folder.
+pub fn noauth_file_path() -> Option<String> {
+    crate::platform::paths::home_dir().map(|p| noauth_path(&p.to_string_lossy()))
+}
+
+/// What the allow-all file says now, and what was found at its path. The one reader: the setting's
+/// own switch and the hook guard both ask here.
+pub fn noauth_now() -> (AllowAll, Option<NoauthFile>) {
+    let Some(path) = noauth_file_path() else { return (AllowAll::None, None) };
+    let file = read_noauth_file(&path);
+    (noauth_status(&path, file.as_ref()), file)
+}
+
 /// Whether the allow-all file is valid now: every program running as the person may connect to the
-/// Python API without a cookie. Read when asked, never kept.
+/// Python API without a cookie.
 pub fn allow_all_apps_now() -> bool {
-    let Some(home) = crate::platform::paths::home_dir() else { return false };
-    let path = noauth_path(&home.to_string_lossy());
-    noauth_status(&path, read_noauth_file(&path).as_ref()) == AllowAll::Valid
+    noauth_now().0 == AllowAll::Valid
 }
 
 /// The name a connection shows in alerts and the Log: "\u{2248}" and the advisory name, or

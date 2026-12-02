@@ -1476,6 +1476,9 @@ impl Screen {
         self.marks.current = Some(id);
         self.marks.in_command = false;
         self.marks.prompts += 1;
+        if std::mem::take(&mut self.prompt_wanted) {
+            self.requests.push(crate::screen::Request::PromptShown);
+        }
         self.fire_event(crate::trigger_events::EventKind::PromptDetected, &Default::default(), &[]);
     }
 
@@ -2178,6 +2181,20 @@ mod tests {
         s.feed(cmd.as_bytes());
         s.feed(b"\r\n\x1b]133;C\x07output\r\n");
         s.feed(format!("\x1b]133;D;{code}\x07").as_bytes());
+    }
+
+    /// A resume that waits for a prompt asks the screen to say when one draws: once, and only when asked.
+    #[test]
+    fn a_wanted_prompt_is_reported_once() {
+        let mut s = Screen::new(40, 10);
+        s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(!s.take_requests().iter().any(|r| matches!(r, crate::screen::Request::PromptShown)), "not asked for");
+        s.prompt_wanted = true;
+        s.feed(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert_eq!(s.take_requests().iter().filter(|r| matches!(r, crate::screen::Request::PromptShown)).count(), 1);
+        assert!(!s.prompt_wanted);
+        s.feed(b"\r\n\x1b]133;A\x07$ \x1b]133;B\x07");
+        assert!(!s.take_requests().iter().any(|r| matches!(r, crate::screen::Request::PromptShown)), "said once");
     }
 
     #[test]

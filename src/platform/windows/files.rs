@@ -51,6 +51,15 @@ pub fn create_owner_only(p: &Unfollowed) -> io::Result<File> {
     }
 }
 
+/// `create_new_like`: `CREATE_NEW` (an existing entry, a planted link included, is refused) and the
+/// reparse point never followed. The new file inherits its folder's access list, as the file it
+/// replaces did.
+pub fn create_new_like(p: &Unfollowed, _like: Option<&File>) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+    OpenOptions::new().write(true).create_new(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p.path())
+}
+
 /// Whether the open file is this user's own plain single-link file with the owner-only DACL
 /// `create_owner_only` makes: owned by the user's SID, protected, one allow entry (full access)
 /// for that SID. The handle was opened with read access.

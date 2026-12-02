@@ -1337,6 +1337,16 @@ impl App {
         }
     }
 
+    /// Whether a hook connection that presented `cookie` owns the session `pane` (`cc_status::hook_owns`).
+    fn hook_owns_pane(&self, cookie: Option<&str>, pane: crate::layout::PaneId) -> bool {
+        crate::cc_status::hook_owns(cookie, crate::cc_status::owning_cookie(&self.panes, pane), &crate::api_auth::allow_all_apps_now)
+    }
+
+    /// The same for a session id as an invocation names it: exactly a pane's number.
+    fn hook_owns_id(&self, cookie: Option<&str>, id: &str) -> bool {
+        id.parse::<crate::layout::PaneId>().ok().filter(|p| p.to_string() == id).is_some_and(|p| self.hook_owns_pane(cookie, p))
+    }
+
     /// InvokeFunction (`H:4257-4394`): a context naming no object answers at once; otherwise
     /// the invocation runs with side effects on and answers when it finishes (at once when
     /// it needs no script).
@@ -1351,10 +1361,11 @@ impl App {
         // shell taken back after a relaunch keeps an old TERM_SESSION_ID that can now name
         // another pane. Anything else it asks for is refused the same way.
         if let Some(presented) = self.api_hooks.get(&conn) {
-            let own_session = matches!(target, Target::Session(p) if crate::cc_status::may_report(crate::cc_status::owning_cookie(&self.panes, p), presented.as_deref()));
-            // No cookie, all apps allowed: the hook's own calls on a session no cookie guards.
-            let cookieless = presented.is_none() && matches!(target, Target::Session(p) if crate::cc_status::cookieless_hook_may_invoke(crate::api_auth::allow_all_apps_now(), crate::cc_status::owning_cookie(&self.panes, p), r.invocation.as_deref().unwrap_or_default()));
-            let owns = crate::cc_status::hook_may_invoke(own_session || cookieless, matches!(target, Target::App), r.invocation.as_deref().unwrap_or_default());
+            // Every call in the invocation, and every session it names, is judged against what this
+            // cookie owns before anything runs: an explicit `session_id` overrides the invocation's own.
+            let inv = r.invocation.as_deref().unwrap_or_default();
+            let own_session = matches!(target, Target::Session(p) if self.hook_owns_pane(presented.as_deref(), p)) && crate::cc_status::hook_call_allowed(inv, &|id| self.hook_owns_id(presented.as_deref(), id));
+            let owns = crate::cc_status::hook_may_invoke(own_session, matches!(target, Target::App), inv);
             if !owns {
                 return reply(req, Resp::InvokeFunctionResponse(crate::script_eval::invoke_error(pb::invoke_function_response::Status::Failed, Some(crate::cc_status::DROPPED))));
             }
@@ -1636,7 +1647,8 @@ mod tests {
         let run = f.find("self.invoke(").expect("the invocation");
         assert!(guard < run, "the guard runs before the invocation");
         let g = &f[guard..run];
-        assert!(g.contains("matches!(target, Target::Session(p) if crate::cc_status::may_report(crate::cc_status::owning_cookie(&self.panes, p), presented.as_deref()))"), "only the target pane's own cookie, and only a session target:\n{g}");
+        assert!(g.contains("matches!(target, Target::Session(p) if self.hook_owns_pane(presented.as_deref(), p))"), "only the target pane's own cookie, and only a session target:\n{g}");
+        assert!(g.contains("hook_call_allowed(inv, &|id| self.hook_owns_id(presented.as_deref(), id))"), "every named session is the cookie's:\n{g}");
         assert!(g.contains("if !owns {") && g.contains("Some(crate::cc_status::DROPPED)") && g.contains("return reply("), "a refusal answers DROPPED and returns:\n{g}");
         // A connection is a hook only by the cookie it upgraded with.
         let ui = include_str!("api_ui.rs").split("#[cfg(test)]").next().unwrap();

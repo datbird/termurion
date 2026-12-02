@@ -99,6 +99,8 @@ pub enum ResumeEffect {
     Type { pane: PaneId, record: AgentConversation, launch_dir: Option<String> },
     /// The person said Don't Ask Again: turn the setting off.
     Disable,
+    /// A resume waits for the session's next prompt: ask the session to say when one shows.
+    WatchPrompt { pane: PaneId },
 }
 
 #[derive(Clone, Debug)]
@@ -108,7 +110,13 @@ struct Offer {
     /// Where the new shell starts.
     launch_dir: Option<String>,
     actions: Vec<ResumeAction>,
+    /// When the person asked for it, while it waits for a prompt.
+    since: Option<std::time::Instant>,
 }
+
+/// How long a resume the person asked for waits for the shell's first prompt. A line typed minutes
+/// later, when the person has moved on, is worse than none.
+pub const AWAIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// The agent conversation each session runs, and the offers to resume them in restored sessions.
 /// Offers wait until launch-time restoration has created every session it is going to, so each
@@ -156,14 +164,17 @@ impl ResumeOffers {
         self.shown.iter().find(|o| o.pane == pane).map(|o| o.actions.clone())
     }
 
-    /// The sessions with a resume waiting for a prompt.
-    pub fn awaiting_panes(&self) -> Vec<PaneId> {
-        self.awaiting.iter().map(|o| o.pane).collect()
+    /// When the oldest resume waiting for a prompt gives up: the one deadline the app wakes for.
+    pub fn next_expiry(&self) -> Option<std::time::Instant> {
+        self.awaiting.iter().filter_map(|o| o.since).map(|t| t + AWAIT_LIMIT).min()
     }
 
-    /// Whether any offer is waiting for a prompt (the app looks at prompts only then).
-    pub fn has_awaiting(&self) -> bool {
-        !self.awaiting.is_empty()
+    /// Gives up the resumes that waited past `AWAIT_LIMIT` for a prompt that never came (no shell
+    /// integration to say, a shell that never draws one). The conversation is kept, not typed.
+    pub fn expire_awaiting(&mut self, now: std::time::Instant) -> Vec<PaneId> {
+        let gone: Vec<PaneId> = self.awaiting.iter().filter(|o| o.since.is_some_and(|t| now.saturating_duration_since(t) >= AWAIT_LIMIT)).map(|o| o.pane).collect();
+        self.awaiting.retain(|o| !gone.contains(&o.pane));
+        gone
     }
 
     fn set_conversation(&mut self, pane: PaneId, record: Option<AgentConversation>) -> Vec<ResumeEffect> {
@@ -211,7 +222,7 @@ impl ResumeOffers {
         if !enabled {
             return Vec::new();
         }
-        let offer = Offer { pane, record, launch_dir, actions: Vec::new() };
+        let offer = Offer { pane, record, launch_dir, actions: Vec::new(), since: None };
         if !self.finished {
             self.pending.push(offer);
             return Vec::new();
@@ -312,10 +323,11 @@ impl ResumeOffers {
     /// Without shell integration there is no telling, and the person asked for it.
     fn resume(&mut self, pane: PaneId, ready: &dyn Fn(PaneId) -> bool) -> Vec<ResumeEffect> {
         let Some(i) = self.shown.iter().position(|o| o.pane == pane) else { return Vec::new() };
-        let offer = self.shown.remove(i);
+        let mut offer = self.shown.remove(i);
         if !ready(pane) {
+            offer.since = Some(std::time::Instant::now());
             self.awaiting.push(offer);
-            return Vec::new();
+            return vec![ResumeEffect::WatchPrompt { pane }];
         }
         self.type_into(offer)
     }
@@ -546,11 +558,11 @@ mod tests {
         running(&mut o, 1, ID1, &dir, &transcript);
         o.session_did_relaunch(1, None, &ancestors(), true, &alive);
         o.restoration_did_finish(&alive);
-        assert!(o.answered(1, Some("Resume"), &alive, &|_| false).is_empty());
-        assert!(o.is_awaiting_prompt(1) && o.has_awaiting() && o.awaiting_panes() == vec![1]);
+        assert_eq!(o.answered(1, Some("Resume"), &alive, &|_| false), vec![ResumeEffect::WatchPrompt { pane: 1 }]);
+        assert!(o.is_awaiting_prompt(1) && o.next_expiry().is_some());
         assert!(o.conversation(1).is_some(), "kept until it is typed");
         assert!(matches!(o.prompt_did_show(1, &alive).as_slice(), [ResumeEffect::Type { pane: 1, .. }]));
-        assert!(!o.has_awaiting() && o.conversation(1).is_none());
+        assert!(o.next_expiry().is_none() && o.conversation(1).is_none());
         // The hook replacing the conversation in the meantime cancels it.
         running(&mut o, 2, ID1, &dir, &transcript);
         o.session_did_relaunch(2, None, &ancestors(), true, &alive);
@@ -559,9 +571,19 @@ mod tests {
         drop(late);
         o.answered(2, Some("Resume"), &alive, &|_| false);
         o.conversation_did_start(2, ID2, "claude", Some(&dir), None, true);
-        assert!(!o.has_awaiting() && o.prompt_did_show(2, &alive).is_empty());
+        assert!(o.next_expiry().is_none() && o.prompt_did_show(2, &alive).is_empty());
         // A session that went away takes its offer with it.
         o.forget(2);
         assert!(o.conversation(2).is_none());
+        // A resume that never gets its prompt is given up after the limit, and typed never.
+        running(&mut o, 3, ID1, &dir, &transcript);
+        o.session_did_relaunch(3, None, &ancestors(), true, &alive);
+        o.restoration_did_finish(&alive);
+        o.answered(3, Some("Resume"), &alive, &|_| false);
+        let at = o.next_expiry().unwrap();
+        assert!(o.expire_awaiting(at - std::time::Duration::from_secs(1)).is_empty() && o.is_awaiting_prompt(3));
+        assert_eq!(o.expire_awaiting(at), vec![3]);
+        assert!(!o.is_awaiting_prompt(3) && o.prompt_did_show(3, &alive).is_empty());
+        assert!(o.conversation(3).is_some(), "kept, not typed");
     }
 }
