@@ -11,10 +11,6 @@ use std::ops::Range;
 // Minimum subsequence matcher (`iTermMinimumSubsequenceMatcher.m`).
 // -------------------------------------------------------------------------------------------
 
-/// The smallest-span match of `query` as a subsequence of `doc`, case-insensitive: the char
-/// indexes into `doc` of each matched query character, in order. `None` when a query character
-/// does not occur in `doc` at all. An empty query has no defined span, so it is `None`; callers
-/// score an empty query separately (`score_feature`) and never call this for one.
 /// A menu row that opens a window of its own and wants the keyboard there: Open Quickly does not
 /// first raise the terminal window over it (iTerm2's note kept its focus when the window became
 /// key after it).
@@ -22,6 +18,10 @@ pub fn menu_item_takes_the_keyboard(id: &str) -> bool {
     id == "View > Show Session Note"
 }
 
+/// The smallest-span match of `query` as a subsequence of `doc`, case-insensitive: the char
+/// indexes into `doc` of each matched query character, in order. `None` when a query character
+/// does not occur in `doc` at all. An empty query has no defined span, so it is `None`; callers
+/// score an empty query separately (`score_feature`) and never call this for one.
 pub fn matched(query: &str, doc: &str) -> Option<Vec<usize>> {
     // Folded one char at a time (not `str::to_lowercase`, which can turn one char into several,
     // e.g. '\u{130}' into two): this keeps `q` and `d` the same length as the originals, so their
