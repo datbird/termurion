@@ -1748,6 +1748,7 @@ pub struct GetPropertyRequest {
     /// "grid_size" -> { "width": number, "height": number }
     /// "buried" -> boolean
     /// "number_of_lines" -> { "overflow": number, "grid": number, "history": number }
+    /// "session_note" -> { "text": string, "visible": boolean, "collapsed": boolean }
     ///
     /// For windows:
     /// "frame" -> { "origin": { "x": number, "y": number }, "size": { "width": number, "height": number } }
@@ -1838,6 +1839,8 @@ pub struct SetPropertyRequest {
     /// For sessions:
     /// grid_size      { "width": 80, "height": 25 }
     /// buried         true
+    /// "session_note" -> { "text": string, "visible": boolean, "collapsed": boolean }
+    /// Accepts a partial object; omitted keys retain their current values.
     #[prost(string, optional, tag = "3")]
     pub name: ::core::option::Option<::prost::alloc::string::String>,
     #[prost(string, optional, tag = "4")]

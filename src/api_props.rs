@@ -14,6 +14,7 @@ pub enum Prop {
     GridSize,
     Buried,
     NumberOfLines,
+    SessionNote,
 }
 
 /// A window's properties, got and set alike (`H:2790-2791`, `H:2918-2919`).
@@ -30,6 +31,7 @@ pub fn session_prop(name: &str, setting: bool) -> Option<Prop> {
     match name {
         "grid_size" => Some(Prop::GridSize),
         "buried" => Some(Prop::Buried),
+        "session_note" => Some(Prop::SessionNote),
         "number_of_lines" if !setting => Some(Prop::NumberOfLines),
         _ => None,
     }

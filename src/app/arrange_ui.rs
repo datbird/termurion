@@ -218,6 +218,10 @@ impl App {
                 t.insert(TIMESTAMP_BASELINE_KEY.into(), Value::Float(b));
             }
             t.extend(self.clippings_table(id));
+            // The session note, shown or not (`PS:8422`).
+            if let Some(v) = crate::notes::arrangement_value(&p.session_note, self.session_notes.get(id)) {
+                t.insert(crate::notes::ARRANGEMENT_KEY.into(), v);
+            }
             // The workgroup toolbar toggles, written only when on (`PS:7445-7462`).
             if p.auto_send_clippings {
                 t.insert(crate::workgroup::AUTO_SEND_KEY.into(), Value::Boolean(true));
@@ -824,6 +828,7 @@ impl App {
                         self.restore_tmux_gateway(id, g);
                     }
                     self.restore_clippings(id, &session);
+                    self.restore_session_note(id, &session);
                     if let Some(p) = self.panes.get_mut(&id) {
                         // P9: only a member adopted into a restored instance takes the saved toggles.
                         let on = |k: &str| session.get(k).and_then(Value::as_bool).unwrap_or(false);

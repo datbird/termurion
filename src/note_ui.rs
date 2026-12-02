@@ -19,12 +19,14 @@ pub enum NoteEvent {
     /// Delete confirmed with OK, the checkbox `suppress` checked or not.
     Delete { suppress: bool },
     Close,
+    /// Escape in the session note: it collapses and the terminal gets the keyboard.
+    Collapse,
 }
 
 pub struct NoteWindow {
     host: EguiHost,
     text: String,
-    /// Offers Delete, with iTerm2's confirmation.
+    /// Offers Delete, with iTerm2's confirmation. False for the session note.
     deletable: bool,
     /// The inline question shows.
     confirming: bool,
@@ -65,6 +67,12 @@ impl NoteWindow {
         self.confirming = true;
         self.suppress = false;
         self.host.request_redraw();
+    }
+
+    /// Opens without asking for the keyboard (the API shows a note and leaves the terminal's focus).
+    pub fn without_focus(mut self) -> NoteWindow {
+        self.first = false;
+        self
     }
 
     pub fn id(&self) -> WindowId {
@@ -125,8 +133,10 @@ impl NoteWindow {
                 if r.changed() {
                     out = NoteEvent::Changed(text.clone());
                 }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    out = NoteEvent::Close;
+                // Escape ends an annotation's edit; the session note collapses instead. Return, with
+                // Shift or not, stays a newline in the field.
+                if ui.input(|i| crate::notes::editor_key(i.key_pressed(egui::Key::Escape), false)) == crate::notes::EditorKey::Collapse {
+                    out = if deletable { NoteEvent::Close } else { NoteEvent::Collapse };
                 }
             });
         });

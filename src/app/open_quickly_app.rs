@@ -544,7 +544,9 @@ impl App {
             ItemKind::MenuItem(id) => {
                 // On the next turn, after the palette is gone; the command runs only if it
                 // still does (`run_command` skips a command owned by a later milestone).
-                self.bring_forward();
+                if !open_quickly::menu_item_takes_the_keyboard(id) {
+                    self.bring_forward();
+                }
                 let sent = self.proxy.lock().map_err(|e| e.to_string()).and_then(|p| p.send_event(UserEvent::Menu(id.clone())).map_err(|e| e.to_string()));
                 if let Err(e) = sent {
                     self.banners.set("open quickly", format!("Could not run the menu item: {e}"));

@@ -739,6 +739,7 @@ impl App {
                 match api_props::session_prop(name, false) {
                     Some(Prop::GridSize) => Some(api_props::grid_json(g.columns(), g.screen_lines())),
                     Some(Prop::Buried) => Some(api_props::is_buried(self.buried.contains(pane), self.api_tmux_hidden(pane)).to_string()),
+                    Some(Prop::SessionNote) => Some(crate::notes::state_json(&p.session_note, self.session_notes.get(pane))),
                     Some(Prop::NumberOfLines) => {
                         let (off, history) = (api_buffer::above(g), g.history_size() as i64);
                         Some(api_props::lines_json(off - history, g.screen_lines() as i64, history, off - g.display_offset() as i64))
@@ -840,6 +841,31 @@ impl App {
                         }
                         self.redraw();
                         Status::Ok
+                    }
+                    // A strict, atomic patch (`setSessionNote`): a failed one changes nothing.
+                    Some(Prop::SessionNote) => {
+                        use crate::notes::Refused;
+                        let Some(update) = crate::notes::parse_update(&value) else { return Status::InvalidValue };
+                        let Some(p) = self.panes.get(&pane) else { return Status::InvalidTarget };
+                        let has_view = !self.buried.contains(pane);
+                        match crate::notes::plan(&p.session_note, self.session_notes.get(pane), has_view, &update) {
+                            Err(Refused::InvalidValue) => Status::InvalidValue,
+                            Err(Refused::Impossible) => Status::Impossible,
+                            Ok(plan) => {
+                                let changed = p.session_note != plan.text;
+                                if let Some(p) = self.panes.get_mut(&pane) {
+                                    p.session_note = plan.text;
+                                }
+                                self.session_notes.set(pane, plan.state);
+                                self.sync_session_note(pane, event_loop, false);
+                                // The Notes tool's Session mode shows the same text.
+                                if changed {
+                                    self.tools_changed();
+                                    self.redraw_all();
+                                }
+                                Status::Ok
+                            }
+                        }
                     }
                     _ => Status::UnrecognizedName,
                 }

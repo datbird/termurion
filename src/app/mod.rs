@@ -896,6 +896,8 @@ pub struct App {
     command_info: Option<selection_ui::CommandInfo>,
     /// The annotation or session note window: its pane and note (None for the session note).
     note_win: Option<(crate::note_ui::NoteWindow, PaneId, Option<u32>)>,
+    /// Each pane's session note beyond its text: shown, collapsed. App-wide.
+    session_notes: crate::notes::Sessions,
     /// Annotation navigation: the row each pane is at.
     note_pos: HashMap<PaneId, i32>,
     /// View > Show Timestamps and Show Cursor Guide, per pane, over the profile's choice.
@@ -2806,6 +2808,7 @@ pub fn run() {
         stamp_near: false,
         anim_due: None,
         note_win: None,
+        session_notes: Default::default(),
         note_pos: HashMap::new(),
         ctx_pending: None,
         ts_baseline: HashMap::new(),
@@ -5947,7 +5950,9 @@ impl App {
         self.tab_colors.remove(&id);
         if self.note_win.as_ref().is_some_and(|(_, p, _)| *p == id) {
             self.note_win = None;
+            self.session_notes.focused = false;
         }
+        self.session_notes.forget(id);
         self.clips.remove(&id);
         self.inline_drop(id);
         if self.add_clip_win.as_ref().is_some_and(|(_, p)| *p == id) {
@@ -8500,6 +8505,9 @@ impl ApplicationHandler<UserEvent> for App {
         self.waits += 1;
         if self.fx_wake_pass(event_loop) {
             return;
+        }
+        if !self.session_notes.reopen.is_empty() {
+            self.note_reopen(event_loop);
         }
         self.full_pass_at = Instant::now();
         self.other_wake = None;

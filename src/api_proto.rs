@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 /// iTerm2's protocol version, sent as `X-iTerm2-Protocol-Version` on a successful upgrade
 /// (`W:520-547`).
-pub const PROTOCOL_VERSION: &str = "1.19";
+pub const PROTOCOL_VERSION: &str = "1.20";
 
 /// The WebSocket subprotocol iTerm2 (and Termurion) speak.
 pub const SUBPROTOCOL: &str = "api.iterm2.com";
@@ -20,7 +20,7 @@ pub const MALFORMED: &str = "Invalid request. Upgrade Termurion to a newer versi
 
 /// Lowercase hex SHA-256 of the vendored `proto/api.proto`. `proto_is_vendored_unchanged` checks
 /// this against the file itself, so a forgotten regeneration after an edit fails the test suite.
-pub const PROTO_SHA256: &str = "1a946faa4ab5ae67ef6260a035aa0a35705f3e66d44ed018b9ea517e4ab5f4e8";
+pub const PROTO_SHA256: &str = "e6c7fb443038d5e52b1721f9c151a4c53ba242986f8a391ecd2661349094f958";
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn proto_sha256(bytes: &[u8]) -> String {

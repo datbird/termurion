@@ -16,19 +16,16 @@ impl App {
             "addNoteAtCursor:" => self.note_at_cursor(id, event_loop),
             "annotateSelection:" => self.annotate_selection(id, event_loop),
             "nextAnnotation:" | "previousAnnotation:" => self.step_note(id, selector == "nextAnnotation:", event_loop),
+            // Show Session Note: an open note hides, anything else (hidden, or collapsed by
+            // Escape) shows expanded and takes the keyboard.
             "editSessionNote:" => {
-                if self.note_win.as_ref().is_some_and(|(_, p, n)| *p == id && n.is_none()) {
-                    self.note_win = None;
-                } else {
-                    let text = self.panes.get(&id).map(|p| p.session_note.clone()).unwrap_or_default();
-                    self.note_win = None;
-                    let Some(g) = self.gpu.as_ref() else { return true };
-                    match NoteWindow::open(event_loop, &g.shared(), "Session Note", &text, false) {
-                        Ok(w) => self.note_win = Some((w, id, None)),
-                        Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
-                    }
+                let mut st = self.session_notes.get(id);
+                st.visible = !self.session_note_open(id);
+                if st.visible {
+                    st.collapsed = false;
                 }
-                self.sync_checks();
+                self.session_notes.set(id, st);
+                self.sync_session_note(id, event_loop, true);
             }
             "showHideNotes:" => {
                 let Some(p) = self.panes.get_mut(&id) else { return true };
@@ -111,9 +108,91 @@ impl App {
         }
     }
 
+    /// The session note window of `pane` is the one open.
+    pub(super) fn session_note_open(&self, pane: PaneId) -> bool {
+        self.note_win.as_ref().is_some_and(|(_, p, n)| *p == pane && n.is_none())
+    }
+
+    /// Closes the note window; a session note it showed is no longer shown.
+    fn close_note_window(&mut self) {
+        if let Some((_, pane, None)) = self.note_win.take() {
+            let mut st = self.session_notes.get(pane);
+            st.visible = false;
+            self.session_notes.set(pane, st);
+        }
+        self.session_notes.focused = false;
+    }
+
+    /// A note that had the keyboard gives it back to the terminal when it hides or collapses
+    /// (`hideSessionNote`); one that did not never moves it.
+    pub(super) fn note_return_focus(&mut self, pane: PaneId) {
+        if std::mem::take(&mut self.session_notes.focused) {
+            self.reveal_pane(pane);
+        }
+    }
+
+    /// Makes the note window match the pane's note state: open while the note is shown and
+    /// expanded, closed otherwise. `take_keys`: showing it gives it the keyboard (the menu does,
+    /// the API leaves the terminal's focus alone).
+    pub(super) fn sync_session_note(&mut self, pane: PaneId, event_loop: &ActiveEventLoop, take_keys: bool) {
+        let want = self.session_notes.get(pane).expanded();
+        let open = self.session_note_open(pane);
+        let text = self.panes.get(&pane).map(|p| p.session_note.clone()).unwrap_or_default();
+        if want && open {
+            if let Some((w, _, _)) = self.note_win.as_mut() {
+                w.set_text(&text);
+            }
+        } else if want {
+            // One note window at a time: a note of another pane, or an annotation, goes.
+            let had_keys = self.focused;
+            self.close_note_window();
+            if let Some(g) = self.gpu.as_ref() {
+                match NoteWindow::open(event_loop, &g.shared(), "Session Note", &text, false) {
+                    Ok(w) => self.note_win = Some((if take_keys { w } else { w.without_focus() }, pane, None)),
+                    Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
+                }
+            }
+            if !take_keys && had_keys {
+                self.bring_forward();
+            }
+        } else if open {
+            self.note_win = None;
+            self.note_return_focus(pane);
+        }
+        self.sync_checks();
+        self.redraw();
+    }
+
+    /// A restored session's note (the arrangement's "Session Note"); the window comes back
+    /// when the event loop next turns.
+    pub(super) fn restore_session_note(&mut self, pane: PaneId, session: &toml::Value) {
+        let Some((text, state)) = crate::notes::from_arrangement(session) else { return };
+        if let Some(p) = self.panes.get_mut(&pane) {
+            p.session_note = text;
+        }
+        self.session_notes.set(pane, state);
+        if state.expanded() {
+            self.session_notes.reopen.push(pane);
+        }
+    }
+
+    /// Opens the restored note windows: the focused pane's note, else the last; the rest stay
+    /// shown but collapsed, as there is one note window.
+    pub(super) fn note_reopen(&mut self, event_loop: &ActiveEventLoop) {
+        let ids: Vec<PaneId> = std::mem::take(&mut self.session_notes.reopen).into_iter().filter(|id| self.panes.contains_key(id)).collect();
+        let focused = self.focused_id();
+        let Some(pick) = ids.iter().copied().find(|id| Some(*id) == focused).or_else(|| ids.last().copied()) else { return };
+        for id in ids.into_iter().filter(|id| *id != pick) {
+            let mut st = self.session_notes.get(id);
+            st.collapsed = true;
+            self.session_notes.set(id, st);
+        }
+        self.sync_session_note(pick, event_loop, false);
+    }
+
     pub(super) fn open_note(&mut self, pane: PaneId, note: u32, event_loop: &ActiveEventLoop) {
         let text = self.panes.get(&pane).and_then(|p| p.screen().notes.by_id.get(&note).map(|n| n.text.clone())).unwrap_or_default();
-        self.note_win = None;
+        self.close_note_window();
         let Some(g) = self.gpu.as_ref() else { return };
         match NoteWindow::open(event_loop, &g.shared(), "Annotation", &text, true) {
             Ok(w) => self.note_win = Some((w, pane, Some(note))),
@@ -163,12 +242,26 @@ impl App {
         let (pane, note) = (*pane, *note);
         match event {
             WindowEvent::CloseRequested => {
-                self.note_win = None;
+                self.close_note_window();
                 self.sync_checks();
+            }
+            WindowEvent::Focused(f) => {
+                self.session_notes.focused = *f;
+                w.event(event);
             }
             WindowEvent::RedrawRequested => match w.redraw() {
                 NoteEvent::None => {}
-                NoteEvent::Close => self.note_win = None,
+                NoteEvent::Close => self.close_note_window(),
+                // Escape: the note collapses (still shown, its window closed) and the terminal
+                // gets the keyboard.
+                NoteEvent::Collapse => {
+                    let mut st = self.session_notes.get(pane);
+                    st.collapsed = true;
+                    self.session_notes.set(pane, st);
+                    self.note_win = None;
+                    self.note_return_focus(pane);
+                    self.sync_checks();
+                }
                 NoteEvent::Changed(text) => {
                     if let Some(p) = self.panes.get_mut(&pane) {
                         match note {
@@ -213,7 +306,7 @@ impl App {
         if let (Some(p), Some(n)) = (self.panes.get_mut(&pane), note) {
             p.screen().remove_note(n);
         }
-        self.note_win = None;
+        self.close_note_window();
         self.redraw();
     }
 }

@@ -311,6 +311,166 @@ impl GlobalNote {
     }
 }
 
+/// A session note's state beyond its text (iTerm2's `SessionNoteModel` and the note view): shown
+/// at all, and collapsed. Termurion's note is a small window: expanded is the window open, and
+/// collapsed keeps the note shown but closed until Show Session Note expands it again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct State {
+    pub visible: bool,
+    pub collapsed: bool,
+}
+
+impl State {
+    /// The window is open.
+    pub fn expanded(self) -> bool {
+        self.visible && !self.collapsed
+    }
+}
+
+/// What the app keeps about session notes, by pane. Pane ids are unique across windows.
+#[derive(Debug, Default)]
+pub struct Sessions {
+    states: std::collections::HashMap<u64, State>,
+    /// Panes restored with an expanded note whose window is not open yet.
+    pub reopen: Vec<u64>,
+    /// The note window has the keyboard.
+    pub focused: bool,
+}
+
+impl Sessions {
+    pub fn get(&self, pane: u64) -> State {
+        self.states.get(&pane).copied().unwrap_or_default()
+    }
+
+    pub fn set(&mut self, pane: u64, state: State) {
+        if state == State::default() {
+            self.states.remove(&pane);
+        } else {
+            self.states.insert(pane, state);
+        }
+    }
+
+    pub fn forget(&mut self, pane: u64) {
+        self.states.remove(&pane);
+        self.reopen.retain(|p| *p != pane);
+    }
+}
+
+/// A `session_note` SetProperty value: any of the three keys, the others kept
+/// (`SessionNoteAPIUpdate`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Update {
+    pub text: Option<String>,
+    pub visible: Option<bool>,
+    pub collapsed: Option<bool>,
+}
+
+/// The update `value` asks for: an object with at least one key, only `text`, `visible` and
+/// `collapsed`, the text a string and the others real booleans (a number is refused). None
+/// answers INVALID_VALUE.
+pub fn parse_update(value: &serde_json::Value) -> Option<Update> {
+    use serde_json::Value;
+    let object = value.as_object().filter(|o| !o.is_empty())?;
+    if object.keys().any(|k| !matches!(k.as_str(), "text" | "visible" | "collapsed")) {
+        return None;
+    }
+    let text = match object.get("text") {
+        None => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => return None,
+    };
+    let flag = |key: &str| match object.get(key) {
+        None => Some(None),
+        Some(Value::Bool(b)) => Some(Some(*b)),
+        Some(_) => None,
+    };
+    Some(Update { text, visible: flag("visible")?, collapsed: flag("collapsed")? })
+}
+
+/// Why an update is refused, as SetProperty's status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    InvalidValue,
+    Impossible,
+}
+
+/// What an accepted update leaves: the note's text (empty means the note is removed) and state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub text: String,
+    pub state: State,
+}
+
+/// `iTermAPIHelper setSessionNote` and `applySessionNoteAPIUpdate`: an empty note cannot be shown
+/// or collapsed; a note in a session with no window (`has_view` false) cannot be shown; an empty
+/// text removes the note; omitted keys keep what the note has.
+pub fn plan(text: &str, state: State, has_view: bool, update: &Update) -> Result<Plan, Refused> {
+    let resulting = update.text.as_deref().unwrap_or(text);
+    if resulting.is_empty() && (update.visible == Some(true) || update.collapsed == Some(true)) {
+        return Err(Refused::InvalidValue);
+    }
+    if update.visible == Some(true) && !has_view {
+        return Err(Refused::Impossible);
+    }
+    if resulting.is_empty() {
+        return Ok(Plan { text: String::new(), state: State::default() });
+    }
+    let next = State { visible: update.visible.unwrap_or(state.visible), collapsed: update.collapsed.unwrap_or(state.collapsed) };
+    if next.visible && !has_view {
+        return Err(Refused::InvalidValue);
+    }
+    Ok(Plan { text: resulting.to_string(), state: next })
+}
+
+/// A `session_note` GetProperty answer.
+pub fn state_json(text: &str, state: State) -> String {
+    serde_json::json!({"text": text, "visible": state.visible, "collapsed": state.collapsed}).to_string()
+}
+
+/// What a key in the note's editor does (`SessionNoteView`): Escape collapses the note and gives
+/// the terminal the keyboard; Return, with or without Shift, is a newline, as in chat and prompt
+/// inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditorKey {
+    Collapse,
+    Newline,
+    Pass,
+}
+
+pub fn editor_key(escape: bool, enter: bool) -> EditorKey {
+    if escape {
+        EditorKey::Collapse
+    } else if enter {
+        EditorKey::Newline
+    } else {
+        EditorKey::Pass
+    }
+}
+
+/// The arrangement key a session's note is saved under (iTerm2's own).
+pub const ARRANGEMENT_KEY: &str = "Session Note";
+
+/// The note as an arrangement keeps it, None for no note.
+pub fn arrangement_value(text: &str, state: State) -> Option<toml::Value> {
+    if text.is_empty() {
+        return None;
+    }
+    let mut t = toml::Table::new();
+    t.insert("text".into(), toml::Value::String(text.to_string()));
+    t.insert("collapsed".into(), toml::Value::Boolean(state.collapsed));
+    t.insert("visible".into(), toml::Value::Boolean(state.visible));
+    Some(toml::Value::Table(t))
+}
+
+/// A saved note: its text and state. An arrangement from before visibility was saved always
+/// brought the note back showing, so a missing key means visible.
+pub fn from_arrangement(session: &toml::Value) -> Option<(String, State)> {
+    let t = session.get(ARRANGEMENT_KEY)?.as_table()?;
+    let text = t.get("text")?.as_str().filter(|s| !s.is_empty())?.to_string();
+    let flag = |k: &str, default: bool| t.get(k).and_then(toml::Value::as_bool).unwrap_or(default);
+    Some((text, State { visible: flag("visible", true), collapsed: flag("collapsed", false) }))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::test_tmp::TempDir;
@@ -432,5 +592,139 @@ mod tests {
         assert_eq!(g.flush(), Ok(Wrote::Deferred));
         assert!(path.is_dir());
         assert_eq!(std::fs::read_to_string(path.with_file_name("notes-discarded.txt")).unwrap(), "typed at quit");
+    }
+
+    fn upd(json: &str) -> Update {
+        parse_update(&serde_json::from_str(json).unwrap()).unwrap()
+    }
+
+    const SHOWN: State = State { visible: true, collapsed: false };
+
+    #[test]
+    fn escape_collapses_and_returns_to_the_terminal() {
+        assert_eq!(editor_key(true, false), EditorKey::Collapse);
+        assert_eq!(editor_key(true, true), EditorKey::Collapse);
+        // Collapsing keeps the note shown and its text; the window closes.
+        let collapsed = State { collapsed: true, ..SHOWN };
+        assert!(SHOWN.expanded() && !collapsed.expanded());
+        let p = plan("keep", SHOWN, true, &upd(r#"{"collapsed": true}"#)).unwrap();
+        assert_eq!((p.text.as_str(), p.state), ("keep", collapsed));
+        // The window's Escape is a collapse, an annotation's a plain close, and focus goes to the pane.
+        let ui = include_str!("note_ui.rs");
+        assert!(ui.contains("NoteEvent::Collapse") && ui.contains("editor_key("));
+        let app = include_str!("app/annotations_ui.rs");
+        let handler = &app[app.find("NoteEvent::Collapse =>").unwrap()..];
+        assert!(handler[..handler.find("NoteEvent::Changed").unwrap()].contains("self.note_return_focus("));
+    }
+
+    #[test]
+    fn shift_return_inserts_a_newline() {
+        assert_eq!(editor_key(false, true), EditorKey::Newline);
+        assert_eq!(editor_key(false, false), EditorKey::Pass);
+        // Shift-Return no longer collapses: nothing but Escape does.
+        assert!(!include_str!("note_ui.rs").contains("Key::Enter"), "the editor leaves Return to the text field");
+    }
+
+    #[test]
+    fn the_note_stays_above_clippings() {
+        // The note is a window of its own, never a panel in the pane's right gutter where
+        // Clippings and the chat sit, so nothing added there can land on top of it. It was this
+        // way before the change; the test keeps it so.
+        let ui = include_str!("note_ui.rs");
+        assert!(ui.contains("EguiHost::open("), "its own window");
+        assert!(!include_str!("clippings.rs").contains("NoteWindow") && !include_str!("note_ui.rs").contains("clip_panels"));
+    }
+
+    #[test]
+    fn open_quickly_shows_the_note_and_keeps_it() {
+        // The palette's "Show Session Note" row opens the note and leaves the keyboard in it:
+        // Open Quickly does not first raise the terminal window over it.
+        assert!(crate::open_quickly::menu_item_takes_the_keyboard("View > Show Session Note"));
+        assert!(!crate::open_quickly::menu_item_takes_the_keyboard("View > Show Timestamps"));
+        let app = include_str!("app/open_quickly_app.rs");
+        let arm = &app[app.find("ItemKind::MenuItem(id) =>").unwrap()..];
+        assert!(arm.contains("menu_item_takes_the_keyboard(id)"));
+        // Showing sets the state; losing the keyboard never hides it, empty or not.
+        let mut s = Sessions::default();
+        s.set(7, SHOWN);
+        assert!(s.get(7).expanded());
+        assert!(!include_str!("app/annotations_ui.rs").contains("Focused(false)"), "no hide on blur");
+    }
+
+    #[test]
+    fn hiding_a_focused_note_returns_focus() {
+        // A hide or a collapse from outside (the API, the menu) gives the terminal the keyboard
+        // when the note had it, and never takes it when the note did not.
+        let app = include_str!("app/annotations_ui.rs");
+        let f = &app[app.find("fn note_return_focus").unwrap()..];
+        let f = &f[..f.find("\n    }\n").unwrap()];
+        assert!(f.contains("self.session_notes.focused") && f.contains("reveal_pane("), "{f}");
+        let w = &app[app.find("fn sync_session_note").unwrap()..];
+        let w = &w[..w.find("\n    }\n").unwrap()];
+        assert!(w.contains("note_return_focus("), "a hide closes through the one path");
+        let p = plan("t", SHOWN, true, &upd(r#"{"visible": false}"#)).unwrap();
+        assert_eq!(p.state, State { visible: false, collapsed: false });
+    }
+
+    #[test]
+    fn a_floating_note_reappears_after_restore() {
+        let v = arrangement_value("remember", SHOWN).unwrap();
+        let mut session = toml::Table::new();
+        session.insert(ARRANGEMENT_KEY.into(), v);
+        let session = toml::Value::Table(session);
+        assert_eq!(from_arrangement(&session), Some(("remember".to_string(), SHOWN)));
+        // A hidden note stays hidden, a collapsed one stays collapsed.
+        for state in [State::default(), State { visible: true, collapsed: true }] {
+            let mut t = toml::Table::new();
+            t.insert(ARRANGEMENT_KEY.into(), arrangement_value("x", state).unwrap());
+            assert_eq!(from_arrangement(&toml::Value::Table(t)).unwrap().1, state);
+        }
+        // An older arrangement has no visibility and came back showing.
+        let old: toml::Value = toml::from_str("[\"Session Note\"]\ntext = \"old\"\ncollapsed = false").unwrap();
+        assert_eq!(from_arrangement(&old), Some(("old".to_string(), SHOWN)));
+        // No text, no note.
+        assert_eq!(arrangement_value("", SHOWN), None);
+        assert_eq!(from_arrangement(&toml::from_str::<toml::Value>("[\"Session Note\"]\ntext = \"\"").unwrap()), None);
+        // Saved with the session and given back by restoring it.
+        let save = include_str!("app/arrange_ui.rs");
+        assert!(save.contains("notes::arrangement_value(") && save.contains("self.restore_session_note("));
+    }
+
+    #[test]
+    fn note_api_reads_and_writes_the_note() {
+        assert_eq!(state_json("hi", SHOWN), r#"{"text":"hi","visible":true,"collapsed":false}"#);
+        // Strict, atomic parse: only the three keys, real booleans, at least one key.
+        for bad in ["{}", "[]", "5", "null", r#"{"text": 5}"#, r#"{"visible": 1}"#, r#"{"collapsed": "true"}"#, r#"{"text": "a", "extra": true}"#] {
+            assert_eq!(parse_update(&serde_json::from_str(bad).unwrap()), None, "{bad}");
+        }
+        assert_eq!(upd(r#"{"text": "a"}"#), Update { text: Some("a".into()), visible: None, collapsed: None });
+        // A partial patch keeps the rest.
+        let p = plan("old", State { visible: true, collapsed: true }, true, &upd(r#"{"text": "new"}"#)).unwrap();
+        assert_eq!((p.text.as_str(), p.state), ("new", State { visible: true, collapsed: true }));
+        // A new note is not shown until asked.
+        let p = plan("", State::default(), true, &upd(r#"{"text": "a"}"#)).unwrap();
+        assert_eq!(p.state, State::default());
+        let p = plan("", State::default(), true, &upd(r#"{"text": "a", "visible": true}"#)).unwrap();
+        assert_eq!(p.state, SHOWN);
+        // An empty text removes the note, and cannot also show or collapse it.
+        let p = plan("old", SHOWN, true, &upd(r#"{"text": ""}"#)).unwrap();
+        assert_eq!((p.text.as_str(), p.state), ("", State::default()));
+        assert_eq!(plan("old", SHOWN, true, &upd(r#"{"text": "", "visible": true}"#)), Err(Refused::InvalidValue));
+        assert_eq!(plan("old", SHOWN, true, &upd(r#"{"text": "", "collapsed": true}"#)), Err(Refused::InvalidValue));
+        // No text to show or collapse; hiding a note whose text is gone is fine.
+        assert_eq!(plan("", State::default(), true, &upd(r#"{"visible": true}"#)), Err(Refused::InvalidValue));
+        assert_eq!(plan("", State::default(), true, &upd(r#"{"collapsed": true}"#)), Err(Refused::InvalidValue));
+        assert!(plan("", SHOWN, true, &upd(r#"{"visible": false}"#)).is_ok());
+        // A session in no window cannot show it, but can hold it hidden.
+        assert_eq!(plan("a", State::default(), false, &upd(r#"{"visible": true}"#)), Err(Refused::Impossible));
+        assert!(plan("a", State::default(), false, &upd(r#"{"collapsed": true}"#)).is_ok());
+        // The property is documented in the vendored protocol and answered by both requests.
+        let proto = include_str!("../proto/api.proto");
+        assert_eq!(proto.matches("\"session_note\" -> { \"text\": string, \"visible\": boolean, \"collapsed\": boolean }").count(), 2);
+        let props = include_str!("api_props.rs");
+        assert!(props.contains("\"session_note\" => Some(Prop::SessionNote)"));
+        assert_eq!(crate::api_proto::PROTOCOL_VERSION, "1.20");
+        let api = include_str!("app/api_requests.rs");
+        assert!(api.matches("Prop::SessionNote").count() >= 2, "got and set");
     }
 }
