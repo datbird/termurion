@@ -29,7 +29,7 @@ pub enum Command {
     List { json: bool, format: Option<String> },
 }
 
-const USAGE: &str = "Usage: it2 session list [--json] [--format STRING]\n       it2 session add-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] TYPE TITLE DETAIL\n       it2 session archive-clippings [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved]\n       it2 session delete-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] ID";
+const USAGE: &str = "Usage: it2 session list [--json] [--format STRING]\n         (--format reads other sessions only over an API key connection; a session cookie reaches its own session)\n       it2 session add-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] TYPE TITLE DETAIL\n       it2 session archive-clippings [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved]\n       it2 session delete-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] ID";
 
 /// `TmuxPaneOptions.malformedMessage`.
 const TMUX_MALFORMED: &str = "Could not parse the tmux pane address. --tmux should be the value of $TMUX (\u{201C}<socket path>,<server pid>,<session id>\u{201D}) and --tmux-pane the value of $TMUX_PANE (\u{201C}%0\u{201D}); both are required together.";
@@ -335,7 +335,7 @@ fn target(session: &Option<String>, tmux: &Tmux, term: Option<&str>, api: &mut d
                     Some(id) => return Ok(Some(id.to_string())),
                     None => "No session is showing that tmux pane.".to_string(),
                 },
-                Err(f) => format!("Tmux pane lookup failed: {}", f.reason()),
+                Err(f) => f.reason().to_string(),
             };
             if tmux.quiet { Ok(None) } else { Err(missing) }
         }
@@ -423,7 +423,11 @@ fn format_all(format: &str, sessions: &[Listed], term: Option<&str>, api: &mut d
     let own = crate::cc_status::session_id(term);
     let probe = sessions.iter().find(|s| Some(&s.id) == own.as_ref()).or(sessions.first());
     if let Some(p) = probe {
-        api.invoke(Some(&p.id), "iterm2.interpolate(string: \"\")").map_err(|f| format!("This version of Termurion doesn\u{2019}t support --format: {}", f.reason()))?;
+        api.invoke(Some(&p.id), "iterm2.interpolate(string: \"\")").map_err(|f| match f {
+            // A stale TERM_SESSION_ID can land the probe on a session this cookie does not own: say so.
+            Failure::Function(r) if r == crate::cc_status::DROPPED => format!("Could not evaluate --format: {r}"),
+            f => format!("This version of Termurion doesn\u{2019}t support --format: {}", f.reason()),
+        })?;
     }
     let call = format!("iterm2.interpolate(string: {})", swifty_literal(format));
     let mut values = Vec::new();
@@ -891,13 +895,24 @@ mod tests {
         // A failed lookup follows the same policy, with its reason.
         let mut broken = fake(|_, _| Err(Failure::Function("Undeclared identifier".into())));
         let (code, _, err) = go(&c, None, &mut broken);
-        assert_eq!((code, err.as_str()), (1, "it2: Tmux pane lookup failed: Undeclared identifier\n"));
+        assert_eq!((code, err.as_str()), (1, "it2: Undeclared identifier\n"));
         assert_eq!(go(&quiet, None, &mut broken).0, 0);
         // An explicit --session wins over the pane and sends no lookup.
         let both = cmd(&["session", "archive-clippings", "--session=4", "--tmux=/t/s,5,0", "--tmux-pane=%0"]);
         let mut api = ok_null();
         assert_eq!(go(&both, None, &mut api).0, 0);
         assert_eq!(api.calls, vec![(Some("4".to_string()), "iterm2.archive_clippings()".to_string())]);
+    }
+
+    /// A probe that a cookie-bound connection is refused is reported as the refusal, not as an old app.
+    #[test]
+    fn a_refused_probe_is_reported_as_refused() {
+        let mut api = fake(|_, _| Err(Failure::Function(crate::cc_status::DROPPED.into())));
+        api.sessions = vec![listed("S1", "")];
+        let (code, out, err) = go(&cmd(&["session", "list", "--format", "x"]), Some("w0t0p0:STALE"), &mut api);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert_eq!(err, "it2: Could not evaluate --format: The cookie does not belong to that session.\n");
+        assert!(USAGE.contains("--format reads other sessions only over an API key connection"));
     }
 
     #[test]

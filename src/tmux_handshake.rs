@@ -119,6 +119,8 @@ pub struct Handshake {
     pub known: bool,
     pub tab_bug: bool,
     pub server_pid: Option<u32>,
+    /// The server's `#{socket_path}` (tmux 2.2 and later), from the probe's first line.
+    pub socket_path: Option<String>,
     pub set_titles: bool,
     /// The server is psmux (native Windows tmux): it answers `phony-command`, which every
     /// tmux refuses as an unknown command.
@@ -140,6 +142,37 @@ pub fn server_is_local(native: bool, pid: Option<u32>, name: Option<&str>) -> bo
     let stem = stem.strip_suffix(".exe").or_else(|| stem.strip_suffix(".EXE")).unwrap_or(stem).to_ascii_lowercase();
     // psmux installs itself as psmux.exe, pmux.exe and tmux.exe.
     matches!(stem.as_str(), "psmux" | "pmux" | "tmux")
+}
+
+/// Whether a tmux pane address is one `session_id_for_tmux_pane` answers (`TmuxPaneLocator.addressIsInRange`):
+/// an empty socket path would match a server too old to report one, by pid alone.
+pub fn address_in_range(socket_path: &str, server_pid: i64, pane: i64) -> bool {
+    !socket_path.is_empty() && server_pid > 0 && server_pid <= i64::from(i32::MAX) && (0..=i64::from(i32::MAX)).contains(&pane)
+}
+
+/// Whether a connected server is the one an address names (`servesRequestedServer`): the pid must
+/// match, and the socket path too when the server told us its own (tmux before 2.2 has none).
+pub fn serves_requested_server(pid: Option<u32>, socket: Option<&str>, req_pid: i64, req_socket: &str) -> bool {
+    pid.is_some_and(|p| i64::from(p) == req_pid) && socket.is_none_or(|s| s == req_socket)
+}
+
+/// One connected tmux server as `locate_pane` sees it: its pid and socket path, whether it runs on this
+/// computer, and the session showing the asked pane (if its gateway has opened it).
+pub struct ServerView<'a> {
+    pub pid: Option<u32>,
+    pub socket: Option<&'a str>,
+    pub local: bool,
+    pub shown: Option<u64>,
+}
+
+/// `TmuxPaneLocator.session`: the session showing `pane` of the server an address names, or None when no
+/// connected server answers to it (the function then answers an empty string). Only a local server can
+/// answer an empty origin; Termurion has no conductor, so a named origin never matches.
+pub fn locate_pane(servers: &[ServerView], socket_path: &str, server_pid: i64, pane: i64, origin: &str) -> Option<u64> {
+    if !address_in_range(socket_path, server_pid, pane) || !origin.is_empty() {
+        return None;
+    }
+    servers.iter().filter(|s| s.local && serves_requested_server(s.pid, s.socket, server_pid, socket_path)).find_map(|s| s.shown)
 }
 
 /// The name of the foreground job under the gateway pane's shell `pid` (the tmux client, or ssh).
@@ -217,6 +250,9 @@ impl Handshake {
     /// A reply to one of the handshake's commands (`None`: it failed).
     pub fn reply(&mut self, ask: Ask, text: Option<&str>, gw: &mut Gateway) -> Vec<Step> {
         let mut steps = Vec::new();
+        if ask == Ask::Probe22 {
+            self.socket_path = text.and_then(|t| t.lines().next()).map(|l| l.trim().to_string()).filter(|l| !l.is_empty());
+        }
         match ask {
             Ask::Phony => {
                 self.phony_since = None;
@@ -496,6 +532,32 @@ mod tests {
         assert!(ps.server_local_on(true, &|_| Some("psmux.exe".into()), &|| None));
         assert!(server_is_local(true, Some(42), Some("/usr/bin/tmux (deleted)")), "a replaced binary still reads as tmux");
         assert!(process_name(std::process::id()).is_some_and(|n| !n.contains(['/', '\\'])), "the file name, from the platform");
+    }
+
+    #[test]
+    fn a_pane_address_finds_its_session() {
+        let v = |pid, socket, local, shown| ServerView { pid, socket, local, shown };
+        let servers = [v(Some(7), Some("/tmp/s/a"), true, None), v(Some(42), Some("/tmp/s/b"), true, Some(9)), v(Some(42), None, true, Some(10))];
+        // The server's pid and socket path match: the session showing the pane.
+        assert_eq!(locate_pane(&servers, "/tmp/s/b", 42, 3, ""), Some(9));
+        assert_eq!(locate_pane(&servers, "/tmp/s/zzz", 42, 3, ""), Some(10), "a server too old to report its socket path matches on pid alone");
+        assert_eq!(locate_pane(&servers[..2], "/tmp/s/zzz", 42, 3, ""), None, "wrong socket path");
+        assert_eq!(locate_pane(&servers, "/tmp/s/b", 43, 3, ""), None, "wrong pid");
+        assert_eq!(locate_pane(&servers[..1], "/tmp/s/a", 7, 0, ""), None, "the server shows no such pane");
+        assert_eq!(locate_pane(&[], "/tmp/s/a", 7, 0, ""), None);
+        // A server over ssh, a named origin, and an address out of range answer nothing.
+        assert_eq!(locate_pane(&[v(Some(42), Some("/tmp/s/b"), false, Some(9))], "/tmp/s/b", 42, 3, ""), None);
+        assert_eq!(locate_pane(&servers, "/tmp/s/b", 42, 3, "conductor-1"), None);
+        assert_eq!(locate_pane(&servers, "", 42, 3, ""), None);
+        assert_eq!(locate_pane(&servers, "/tmp/s/b", 0, 3, ""), None);
+        assert_eq!(locate_pane(&servers, "/tmp/s/b", 42, -1, ""), None);
+        // The handshake keeps the first line of the socket path probe.
+        let mut g = started();
+        let mut h = Handshake::default();
+        h.reply(Ask::Probe22, Some("/tmp/tmux-1000/default\n/tmp/tmux-1000/default"), &mut g);
+        assert_eq!(h.socket_path.as_deref(), Some("/tmp/tmux-1000/default"));
+        h.reply(Ask::Probe22, None, &mut g);
+        assert_eq!(h.socket_path, None);
     }
 
     #[test]

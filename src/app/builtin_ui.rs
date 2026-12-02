@@ -369,6 +369,17 @@ impl App {
             }
             "move_tab_to_window" => self.builtin_move_tab(args),
             "escape_html" => HostOutcome::Done(bf::escape_html(args.get("string"))),
+            "session_id_for_tmux_pane" => {
+                let (Some(path), Some(pid), Some(pane), Some(origin)) = (str_arg(args, "socket_path"), num_arg(args, "server_pid"), num_arg(args, "pane"), str_arg(args, "origin")) else { return failed(bf::TMUX_PANE_MISSING_ARGUMENT) };
+                let servers: Vec<crate::tmux_handshake::ServerView> = self
+                    .tmux
+                    .values()
+                    .map(|t| crate::tmux_handshake::ServerView { pid: t.hs.server_pid, socket: t.hs.socket_path.as_deref(), local: t.ctl.server_local, shown: u32::try_from(pane as i64).ok().and_then(|p| t.panes.get(&p)).map(|(pane, _)| *pane).filter(|p| self.panes.contains_key(p)) })
+                    .collect();
+                // Empty when no connected server answers, as iTerm2's.
+                let id = crate::tmux_handshake::locate_pane(&servers, path, pid as i64, pane as i64, origin);
+                HostOutcome::Done(Value::String(id.map(|p| p.to_string()).unwrap_or_default()))
+            }
             "interpolate" => match args.get("string") {
                 Some(v @ Value::String(_)) => HostOutcome::Done(v.clone()),
                 _ => failed(bf::INTERPOLATE_MISSING_ARGUMENT),

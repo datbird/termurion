@@ -53,7 +53,7 @@ const fn m(on: On, name: &'static str, args: &'static [(&'static str, Ty)], opti
 /// The ported built-ins (`BIF:164-183`, `PS:815`, `PTYTab.m:335`, and the objects'
 /// `objectMethodRegistry`). The session id default is `iTermVariableKeySessionID` ("id"),
 /// the tab id's `iTermVariableKeyTabID` ("id").
-static CATALOG: [Builtin; 31] = [
+static CATALOG: [Builtin; 32] = [
     f("add_clipping", &[("type", Ty::Str), ("title", Ty::Str), ("detail", Ty::Str)], &[], &[("session", "id")], Some("[add_clipping]")),
     f("archive_clippings", &[], &[], &[("session", "id")], Some("[archive_clippings]")),
     f("delete_clipping", &[("id", Ty::Str)], &[], &[("session", "id")], Some("[delete_clipping]")),
@@ -98,6 +98,9 @@ static CATALOG: [Builtin; 31] = [
     // Its argument, already interpolated in the caller's scope (a string literal in an invocation is an
     // interpolated string); `it2 session list --format` uses it.
     f("interpolate", &[("string", Ty::Str)], &[], &[], None),
+    // The session showing a tmux pane (`SetStatusBuiltInFunction.swift`, app context). An empty
+    // origin is this computer; it names no conductor, since Termurion has none.
+    f("session_id_for_tmux_pane", &[("socket_path", Ty::Str), ("server_pid", Ty::Num), ("pane", Ty::Num), ("origin", Ty::Str)], &[], &[], None),
     m(On::Session, "set_name", &[("name", Ty::Str)], &[], Some("[set_name]")),
     m(On::Session, "run_tmux_command", &[("command", Ty::Str)], &[], Some("[run_tmux_command]")),
     m(On::Session, "set_status_bar_component_unread_count", &[("identifier", Ty::Str), ("count", Ty::Num)], &[], Some("[set_status_bar_component_unread_count]")),
@@ -482,6 +485,8 @@ pub const MISSING_ARGUMENT: &str = "Missing required argument";
 /// `DeleteClipping.MissingArgument`.
 pub const DELETE_CLIPPING_MISSING_ARGUMENT: &str = "Missing required argument";
 /// `Interpolate.MissingArgument`.
+/// `SessionIDForTmuxPane.MissingArgument`.
+pub const TMUX_PANE_MISSING_ARGUMENT: &str = "Missing required argument";
 pub const INTERPOLATE_MISSING_ARGUMENT: &str = "interpolate requires a string";
 
 /// `DeleteClipping.NotFound`: the ID is the one `add_clipping` answered.
@@ -719,6 +724,7 @@ mod tests {
             "move_session",
             "move_session_beside",
             "interpolate",
+            "session_id_for_tmux_pane",
         ]
         .into_iter()
         .map(|n| (On::Function, n))
@@ -925,7 +931,7 @@ mod tests {
         let b = find(On::Session, "iterm2.get_time_offset()").expect("get_time_offset");
         assert!(b.args.is_empty() && b.placeholder.is_none() && b.defaults.is_empty());
         assert!(find(On::Function, "iterm2.get_time_offset()").is_none(), "a session method");
-        assert_eq!(catalog().len(), 31);
+        assert_eq!(catalog().len(), 32);
     }
 
     /// A script's run_tmux_command that tmux will never answer fails at once, and a session that is

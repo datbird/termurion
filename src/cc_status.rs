@@ -382,6 +382,43 @@ pub fn may_report(pane_cookie: Option<&str>, request_cookie: Option<&str>) -> bo
     }
 }
 
+/// Whether a hook connection (one that upgraded with a cookie) may run an invocation. It acts on the
+/// session its cookie was minted for (`owns_session`). The one thing it may ask beyond that is
+/// `session_id_for_tmux_pane`, in the app's context: it answers a session id and no session's
+/// content, and `it2 --tmux` needs it to find the caller's own session.
+pub fn hook_may_invoke(owns_session: bool, app_target: bool, invocation: &str) -> bool {
+    owns_session || (app_target && is_tmux_pane_lookup(invocation))
+}
+
+/// Exactly `iterm2.session_id_for_tmux_pane(socket_path: "..", server_pid: N, pane: N, origin: "..")`, as it2
+/// writes it. Anything looser could carry another call or an interpolation (`\(...)`) that a string
+/// literal would evaluate in the app's scope.
+pub fn is_tmux_pane_lookup(invocation: &str) -> bool {
+    fn string(s: &str) -> Option<&str> {
+        let rest = s.strip_prefix('"')?;
+        let mut esc = false;
+        for (i, c) in rest.char_indices() {
+            match (esc, c) {
+                (true, '(') => return None,
+                (true, _) => esc = false,
+                (false, '\\') => esc = true,
+                (false, '"') => return Some(&rest[i + 1..]),
+                _ => {}
+            }
+        }
+        None
+    }
+    fn number(s: &str) -> Option<&str> {
+        let digits = s.strip_prefix('-').unwrap_or(s);
+        let n = digits.bytes().take_while(u8::is_ascii_digit).count();
+        (n > 0 && n <= 12).then(|| &digits[n..])
+    }
+    let Some(s) = invocation.strip_prefix("iterm2.session_id_for_tmux_pane(socket_path: ") else { return false };
+    let Some(s) = string(s).and_then(|s| s.strip_prefix(", server_pid: ")).and_then(number) else { return false };
+    let Some(s) = s.strip_prefix(", pane: ").and_then(number).and_then(|s| s.strip_prefix(", origin: ")).and_then(string) else { return false };
+    s == ")"
+}
+
 /// The API as the hook uses it.
 pub trait Api {
     fn invoke(&mut self, session: &str, invocation: &str) -> Result<Value, String>;
@@ -463,6 +500,35 @@ pub fn real_main() -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cookie-bound connection may ask which session shows a tmux pane, and nothing else beyond its own
+    /// session: not `interpolate` or any other function in the app's context, and not another session.
+    #[test]
+    fn a_hook_may_look_up_a_tmux_pane_and_nothing_else() {
+        let lookup = "iterm2.session_id_for_tmux_pane(socket_path: \"/tmp/tmux-501/default\", server_pid: 52533, pane: 3, origin: \"\")";
+        assert!(is_tmux_pane_lookup(lookup));
+        assert!(hook_may_invoke(false, true, lookup), "in the app's context");
+        assert!(!hook_may_invoke(false, false, lookup), "in another session's context it is just another session");
+        assert!(hook_may_invoke(true, false, "iterm2.set_status(status: \"idle\")"), "its own session");
+        for other in [
+            "iterm2.interpolate(string: \"\\(session.path)\")",
+            "iterm2.add_clipping(type: \"a\", title: \"b\", detail: \"c\")",
+            "iterm2.session_id_for_tmux_pane(socket_path: \"\\(user.x)\", server_pid: 1, pane: 0, origin: \"\")",
+            "iterm2.session_id_for_tmux_pane(socket_path: \"a\", server_pid: 1, pane: 0, origin: \"\") + iterm2.count(array: [])",
+            "iterm2.session_id_for_tmux_pane(socket_path: \"a\"), iterm2.focus(), server_pid: 1, pane: 0, origin: \"\")",
+            "iterm2.session_id_for_tmux_pane(socket_path: \"a\", server_pid: 1, pane: 0, origin: \"\\(x)\")",
+            "iterm2.session_id_for_tmux_pane(socket_path: \"a\", server_pid: x, pane: 0, origin: \"\")",
+            "iterm2.session_id_for_tmux_pane(socket_path: \"a\", server_pid: 1, pane: 0, origin: \"\") ",
+            "iterm2.session_id_for_tmux_pane()",
+            "",
+        ] {
+            assert!(!hook_may_invoke(false, true, other), "{other}");
+            assert!(!hook_may_invoke(false, false, other), "{other}");
+        }
+        // The guard uses it, before anything runs.
+        let guard = include_str!("app/api_requests.rs");
+        assert!(guard.contains("crate::cc_status::hook_may_invoke(own_session, matches!(target, Target::App)"));
+    }
     use serde_json::json;
 
     /// `map` with a `stored` closure that counts its calls and answers 2.
