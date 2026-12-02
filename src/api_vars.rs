@@ -173,10 +173,18 @@ pub fn scope_values(v: &crate::prompted::Vars, scope: Scope) -> Values {
         put_typed(out, prefix, &v.window);
         put_user(out, &format!("{prefix}user."), &v.window_user);
     };
+    // The tab's focused session, by its own names (`tab.currentSession` is a scope, not a value).
+    let current = |out: &mut Values, prefix: &str| {
+        if let Some(c) = if v.current_is_self { Some(v) } else { v.current.as_deref() } {
+            put_typed(out, prefix, &c.session);
+            put_user(out, &format!("{prefix}user."), &c.user);
+        }
+    };
     let tab = |out: &mut Values, prefix: &str| {
         put_typed(out, prefix, &v.tab);
         put_user(out, &format!("{prefix}user."), &v.tab_user);
         window(out, &format!("{prefix}window."));
+        current(out, &format!("{prefix}currentSession."));
     };
     let app = |out: &mut Values, prefix: &str| {
         put_typed(out, prefix, &v.app);
@@ -465,6 +473,34 @@ mod tests {
 
     fn values(pairs: &[(&str, serde_json::Value)]) -> Values {
         pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect()
+    }
+
+    /// A tab lists its focused session's variables under `currentSession.`, never a plain
+    /// `currentSession` value (it is a scope in iTerm2), so a trigger watching
+    /// `tab.currentSession.path` sees the path.
+    #[test]
+    fn a_trigger_sees_tab_current_session_paths_not_a_plain_value() {
+        let mut focused = crate::prompted::Vars::default();
+        focused.session.insert("path", "/f".into());
+        focused.user.insert("x".into(), "1".into());
+        let mut v = crate::prompted::Vars::default();
+        v.session.insert("path", "/own".into());
+        v.tab.insert("id", "3".into());
+        v.current = Some(Box::new(focused));
+        let text = |vals: &Values, k: &str| vals.get(k).and_then(|x| x.as_str()).map(str::to_string);
+        let s = scope_values(&v, Scope::Session);
+        assert_eq!(text(&s, "tab.currentSession.path").as_deref(), Some("/f"));
+        assert_eq!(text(&s, "tab.currentSession.user.x").as_deref(), Some("1"));
+        assert!(!s.contains_key("tab.currentSession"));
+        let t = scope_values(&v, Scope::Tab);
+        assert_eq!(text(&t, "currentSession.path").as_deref(), Some("/f"));
+        v.current = None;
+        v.current_is_self = true;
+        let s = scope_values(&v, Scope::Session);
+        assert_eq!(text(&s, "tab.currentSession.path").as_deref(), Some("/own"));
+        // The gatherer stores no plain id for it.
+        let code = include_str!("app/prompted_ui.rs");
+        assert!(!code.contains("insert(\"currentSession\""));
     }
 
     #[test]

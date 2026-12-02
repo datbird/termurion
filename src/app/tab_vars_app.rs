@@ -1,9 +1,9 @@
 //! Variable Changed triggers on tab variables (`tab.title`, `tab.user.x`, iTerm2 1e66fea95 and
 //! the 3.7.8 note). A tab's variables change only when something writes one: a title (a
 //! program's, a trigger's, Edit Tab Title, tmux's), the focused session, a job, an API set, or
-//! a session joining the tab. Each of those calls `tab_vars_check` or `tab_session_joined`.
-//! Both start with one flag test, so with no trigger watching a tab variable (the usual case)
-//! a write costs a compare, and output bytes cost nothing.
+//! a session joining the tab. Each of those notes the tab (`tab::note_changed`, `set_focused`,
+//! `Tab::join`) only while a trigger watches a tab variable, and `flush_tab_vars` runs the
+//! checks; with none (the usual case) a write costs a flag test, and output bytes cost nothing.
 
 use std::collections::BTreeMap;
 
@@ -38,6 +38,23 @@ pub(super) fn step(seen: &mut std::collections::HashMap<u64, TabVars>, tab: u64,
     }
 }
 
+/// iTerm2 makes `tab.currentSession` a reference to the focused session's scope, and setting it
+/// to another session fires every observer of a path through it, whether or not the value
+/// differs (`PTYTab.m:1285`, `iTermVariables didChangeNonterminalValueWithPath:`).
+pub(super) fn focus_moved(now: &TabVars, moved: &mut Vec<(String, String)>) {
+    const PATH: &str = "tab.currentSession";
+    let mut add = |k: &str, v: &str| {
+        if !moved.iter().any(|(m, _)| m == k) {
+            moved.push((k.to_string(), v.to_string()));
+        }
+    };
+    // The reference itself is a scope, read as text it is empty.
+    add(PATH, "");
+    for (k, v) in now.iter().filter(|(k, _)| k.strip_prefix(PATH).is_some_and(|r| r.starts_with('.'))) {
+        add(k, v);
+    }
+}
+
 impl App {
     /// The tab holding `pane`, with its sessions.
     fn tab_holding(&self, pane: PaneId) -> Option<(u64, Vec<PaneId>)> {
@@ -52,20 +69,23 @@ impl App {
     }
 
     /// Runs what the tabs noted since the last pass: a focus or title change checks its tab, a
-    /// session that joined one gets the join. Called once per request batch and per loop turn,
-    /// so a flood of title writes is one compare, not one per write. One thread-local read
-    /// when nothing is noted.
+    /// session that joined one gets the join, then the requests those fires made are acted on.
+    /// Called once per request batch and per loop turn, so a flood of title writes is one
+    /// compare, not one per write. A flush never nests: the requests' own notes wait for the
+    /// next round (`tab::flush`). One thread-local read when nothing is noted.
     pub(super) fn flush_tab_vars(&mut self) {
-        if !super::tab::has_notes() {
-            return;
-        }
-        let (changed, joined) = super::tab::take_notes();
-        for pane in changed {
-            self.tab_vars_check(pane);
-        }
-        for pane in joined {
-            self.tab_session_joined(pane);
-        }
+        super::tab::flush(|notes| {
+            for pane in notes.changed {
+                self.tab_vars_check(pane, false);
+            }
+            for pane in notes.moved {
+                self.tab_vars_check(pane, true);
+            }
+            for pane in notes.joined {
+                self.tab_session_joined(pane);
+            }
+            self.take_requests();
+        });
     }
 
     /// Whether any session watches a tab variable. Run when triggers are loaded, never per write.
@@ -79,8 +99,9 @@ impl App {
 
     /// A write to one of `pane`'s tab's variables (or something one is made from): sessions of
     /// the tab whose triggers watch the changed path run them. A value that did not change
-    /// fires nothing.
-    pub(super) fn tab_vars_check(&mut self, pane: PaneId) {
+    /// fires nothing, except that a focus move (`focus`) fires every `tab.currentSession` path.
+    /// What the fires ask for is acted on by the caller (`flush_tab_vars`).
+    fn tab_vars_check(&mut self, pane: PaneId, focus: bool) {
         if !self.tab_watchers {
             return;
         }
@@ -91,9 +112,9 @@ impl App {
             return;
         };
         let now = self.tab_snapshot(first);
-        let moved = step(&mut self.tab_var_seen, tab, now);
-        if moved.is_empty() {
-            return;
+        let mut moved = step(&mut self.tab_var_seen, tab, now.clone());
+        if focus {
+            focus_moved(&now, &mut moved);
         }
         for (path, value) in &moved {
             for id in &watchers {
@@ -102,7 +123,6 @@ impl App {
                 }
             }
         }
-        self.take_requests();
     }
 
     /// A new session joined its tab (a split): every `tab.` path gets the tab's value for it, as
@@ -121,7 +141,6 @@ impl App {
                 s.tab_variable_changed(&path, value);
             }
         }
-        self.take_requests();
     }
 }
 
@@ -200,41 +219,121 @@ mod tests {
     }
 
     /// A focus change (a close, a click, a script) is a `set_focused`: it notes the session once,
-    /// and the check then sees `tab.currentSession` move.
+    /// and the check fires every `tab.currentSession` path, as iTerm2 re-points the reference
+    /// and runs each observer through it, even when the new session's value is the same.
     #[test]
     fn a_trigger_on_the_current_session_fires_when_the_focus_moves() {
         let mut s = Screen::new(40, 4);
-        s.set_triggers(vec![watching("tab.currentSession", "now \\(matches[0])")], TriggerPrefs { interpolated: true, ..Default::default() });
+        s.set_triggers(vec![watching("tab.currentSession.path", "now \\(matches[0])"), watching("tab.currentSession", "moved")], TriggerPrefs { interpolated: true, ..Default::default() });
         let mut seen = std::collections::HashMap::new();
-        step(&mut seen, 3, vars(&[("tab.currentSession", "6"), ("tab.title", "t")]));
-        // The close of pane 6 hands the focus to pane 5.
-        let moved = step(&mut seen, 3, vars(&[("tab.currentSession", "5"), ("tab.title", "t")]));
+        step(&mut seen, 3, vars(&[("tab.currentSession.path", "/x"), ("tab.title", "t")]));
+        // The close of pane 6 hands the focus to pane 5, in the same directory.
+        let now = vars(&[("tab.currentSession.path", "/x"), ("tab.title", "t")]);
+        let mut moved = step(&mut seen, 3, now.clone());
+        assert!(moved.is_empty(), "no value differs");
+        focus_moved(&now, &mut moved);
         deliver(&mut s, moved);
-        assert_eq!(alerts(&mut s), vec!["now 5"]);
+        let mut got = alerts(&mut s);
+        got.sort();
+        assert_eq!(got, vec!["moved", "now /x"]);
+        // A title write that is not a focus move fires nothing for an unchanged path.
+        deliver(&mut s, step(&mut seen, 3, now));
+        assert!(alerts(&mut s).is_empty());
     }
 
+    /// Stands in for the app around `tab::flush`: a round checks the noted tab, delivers what
+    /// moved, acts on the requests (Set Title writes the title and notes the tab again) and,
+    /// as `take_requests` does, ends with a flush.
+    struct Loop {
+        s: Screen,
+        title: String,
+        seen: std::collections::HashMap<u64, TabVars>,
+        depth: u32,
+        deepest: u32,
+        rounds: u32,
+        alerts: Vec<String>,
+    }
+
+    impl Loop {
+        fn new(t: Trigger) -> Loop {
+            let mut s = Screen::new(40, 4);
+            s.set_triggers(vec![t], TriggerPrefs { interpolated: true, ..Default::default() });
+            let mut seen = std::collections::HashMap::new();
+            step(&mut seen, 1, vars(&[("tab.title", "a")]));
+            Loop { s, title: "a".into(), seen, depth: 0, deepest: 0, rounds: 0, alerts: Vec::new() }
+        }
+
+        fn flush(&mut self) {
+            super::super::tab::flush(|notes| self.round(notes));
+        }
+
+        fn round(&mut self, notes: super::super::tab::Notes) {
+            self.depth += 1;
+            self.deepest = self.deepest.max(self.depth);
+            self.rounds += 1;
+            for _ in notes.changed {
+                let moved = step(&mut self.seen, 1, vars(&[("tab.title", self.title.as_str())]));
+                deliver(&mut self.s, moved);
+            }
+            for r in self.s.take_requests() {
+                match r {
+                    Request::Trigger(TriggerRequest::SetTitle(t)) if t != self.title => {
+                        self.title = t;
+                        // Stops a runaway (the old nesting) instead of overflowing the stack.
+                        if self.rounds < 50 {
+                            super::super::tab::note_changed(1);
+                        }
+                    }
+                    Request::Trigger(TriggerRequest::Alert { text, .. }) => self.alerts.push(text),
+                    _ => {}
+                }
+            }
+            self.flush();
+            self.depth -= 1;
+        }
+    }
+
+    fn set_title_on_tab_title() -> Trigger {
+        Trigger { action: "iTermSetTitleTrigger".into(), ..watching("tab.title", "\\(matches[0])!") }
+    }
+
+    /// Set Title "\(matches[0])!" on `tab.title` feeds itself. A flush never runs inside a
+    /// flush, a turn runs a bounded number of rounds, and the rest waits for a later turn.
     #[test]
-    fn tab_notes_come_from_the_setter_and_the_join_for_a_trigger() {
-        use super::super::tab::{set_watched, take_notes, Tab};
-        use crate::layout::{Axis, Layout};
+    fn a_self_feeding_tab_trigger_never_nests_and_runs_bounded_rounds_per_turn() {
+        use super::super::tab::{has_notes, new_turn, note_changed, set_watched, ROUNDS_PER_TURN};
         set_watched(true);
-        let mut t = Tab::new(1, Layout::new(5), 5);
-        t.set_focused(5);
-        assert_eq!(take_notes(), (vec![], vec![5]), "a tab's first session joined; an unchanged focus notes nothing");
-        assert!(t.join(5, Axis::Row, 6), "a split session joins");
-        t.set_focused(6);
-        t.set_focused(6);
-        assert_eq!(take_notes(), (vec![6], vec![6]));
-        // A pane moved into another tab joins through the same function.
-        let mut other = Tab::new(2, Layout::new(7), 7);
-        take_notes();
-        assert!(other.join_at(7, Axis::Column, 8, true, 0.5));
-        assert_eq!(take_notes(), (vec![], vec![8]));
-        // With nothing watching, nothing is kept.
+        new_turn();
+        let mut l = Loop::new(set_title_on_tab_title());
+        l.title = "b".into();
+        note_changed(1);
+        l.flush();
+        assert_eq!(l.deepest, 1, "a flush never nests");
+        assert_eq!(l.rounds, ROUNDS_PER_TURN);
+        assert_eq!(l.title, format!("b{}", "!".repeat(ROUNDS_PER_TURN as usize)));
+        assert!(has_notes(), "the chain is not dropped, it waits");
+        l.flush();
+        assert_eq!(l.rounds, ROUNDS_PER_TURN, "this turn's rounds are spent");
+        new_turn();
+        l.flush();
+        assert_eq!((l.rounds, l.deepest), (2 * ROUNDS_PER_TURN, 1));
         set_watched(false);
-        t.set_focused(5);
-        assert!(t.join(5, Axis::Row, 9));
-        assert_eq!(take_notes(), (vec![], vec![]));
+    }
+
+    /// The usual case: one write, one fire, done in one round.
+    #[test]
+    fn a_single_tab_trigger_fire_still_runs() {
+        use super::super::tab::{has_notes, new_turn, note_changed, set_watched};
+        set_watched(true);
+        new_turn();
+        let mut l = Loop::new(watching("tab.title", "title \\(matches[0])"));
+        l.title = "build".into();
+        note_changed(1);
+        l.flush();
+        assert_eq!(l.alerts, vec!["title build"]);
+        assert_eq!((l.rounds, l.deepest), (1, 1));
+        assert!(!has_notes());
+        set_watched(false);
     }
 
     /// The class: no code outside `Tab` puts a session into a layout or reads the focus field.

@@ -8512,6 +8512,8 @@ impl ApplicationHandler<UserEvent> for App {
     /// event, a worker's notify, a web view's post) marks itself, and a wake nothing explains
     /// counts as other.
     fn new_events(&mut self, _event_loop: &ActiveEventLoop, cause: StartCause) {
+        // Tab-variable checks get a fresh round budget each turn (`tab::flush`).
+        tab::new_turn();
         let own_timer = match cause {
             StartCause::ResumeTimeReached { requested_resume, .. } => self.fx_wake_at == Some(requested_resume),
             StartCause::WaitCancelled { requested_resume: Some(t), .. } => self.fx_wake_at == Some(t),

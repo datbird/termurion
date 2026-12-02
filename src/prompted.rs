@@ -222,6 +222,10 @@ pub struct Vars {
     pub tab_user: std::collections::BTreeMap<String, String>,
     pub window_user: std::collections::BTreeMap<String, String>,
     pub app_user: std::collections::BTreeMap<String, String>,
+    /// The tab's focused session's own variables (`tab.currentSession.`), when that is another
+    /// session; `current_is_self` when it is this one.
+    pub current: Option<Box<Vars>>,
+    pub current_is_self: bool,
 }
 
 /// Whether a name (as `variable` takes it) is one that copies the session's selection to
@@ -234,6 +238,13 @@ pub fn names_selection(name: &str) -> bool {
 /// `tab.`, `tab.window.`, `iterm2.`, each scope with its own `user.`. Anything else
 /// (`session.name` too) is None.
 pub fn variable(name: &str, vars: &Vars) -> Option<String> {
+    if let Some(n) = name.strip_prefix("tab.currentSession.") {
+        // The focused session's own names; its `tab.` and `iterm2.` are this session's.
+        if n.contains('.') && !n.starts_with("user.") {
+            return variable(n, vars);
+        }
+        return if vars.current_is_self { variable(n, vars) } else { vars.current.as_deref().and_then(|c| variable(n, c)) };
+    }
     if let Some(n) = name.strip_prefix("user.") {
         return vars.user.get(n).cloned();
     }
@@ -330,6 +341,29 @@ pub fn upload_lines(archive: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use crate::test_tmp::TempDir;
+
+    /// `tab.currentSession` is the tab's focused session (iTerm2 keeps a reference to its scope,
+    /// `PTYTab.m:1285`): a name under it is that session's, and its own `tab.` is this tab.
+    #[test]
+    fn a_trigger_reads_tab_current_session_through_the_focused_session() {
+        use super::{variable, Vars};
+        let mut focused = Vars::default();
+        focused.session.insert("path", "/f".into());
+        focused.user.insert("x".into(), "1".into());
+        let mut v = Vars::default();
+        v.session.insert("path", "/own".into());
+        v.tab.insert("id", "3".into());
+        v.current = Some(Box::new(focused));
+        assert_eq!(variable("tab.currentSession.path", &v).as_deref(), Some("/f"));
+        assert_eq!(variable("tab.currentSession.user.x", &v).as_deref(), Some("1"));
+        assert_eq!(variable("tab.currentSession.tab.id", &v).as_deref(), Some("3"), "its tab is this one");
+        assert_eq!(variable("tab.currentSession", &v), None, "a scope, not a value");
+        v.current = None;
+        v.current_is_self = true;
+        assert_eq!(variable("tab.currentSession.path", &v).as_deref(), Some("/own"));
+        v.current_is_self = false;
+        assert_eq!(variable("tab.currentSession.path", &v), None, "no tab, no focused session");
+    }
     use super::*;
     use serde_json::json;
 

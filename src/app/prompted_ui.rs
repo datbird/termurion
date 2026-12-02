@@ -334,6 +334,17 @@ impl App {
     /// The session's variables; with `titles` off the tab's and window's title overrides are
     /// their formats, unevaluated (what a title's own evaluation reads, so it never recurses).
     fn session_variables(&self, pane: PaneId, selection: bool, titles: bool) -> prompted::Vars {
+        let mut v = self.own_variables(pane, selection);
+        // The tab and window scopes read other panes' titles, this one's too.
+        if self.panes.contains_key(&pane) {
+            self.scope_variables(pane, &mut v, titles);
+        }
+        v
+    }
+
+    /// The session's own variables, without its tab and window (`tab.currentSession.` of
+    /// another session reads these, so it never recurses).
+    fn own_variables(&self, pane: PaneId, selection: bool) -> prompted::Vars {
         let mut v = prompted::Vars::default();
         let Some(p) = self.panes.get(&pane) else { return v };
         let log_path = p.state().log.as_ref().and_then(|l| l.path()).map(|path| path.display().to_string());
@@ -423,9 +434,7 @@ impl App {
         for (k, val) in &s.shell.vars {
             v.user.insert(k.clone(), val.clone());
         }
-        // The tab and window scopes read other panes' titles, this one's too: after its lock.
         drop(s);
-        self.scope_variables(pane, &mut v, titles);
         // iTerm2's gitBase on a workgroup's leader (13y1), from the live instance.
         if let Some(base) = self.workgroups.git_base_of_leader(pane) {
             v.session.insert("gitBase", base.to_string());
@@ -453,7 +462,15 @@ impl App {
             let index = tab.layout.panes().iter().position(|x| *x == pane).unwrap_or(0);
             v.session.insert("termid", crate::session_env::termid(number, t, index, &pane.to_string()));
             v.tab.insert("id", tab.id.to_string());
-            v.tab.insert("currentSession", tab.focused().to_string());
+            let focused = tab.focused();
+            if focused == pane {
+                v.current_is_self = true;
+            } else {
+                let mut c = self.own_variables(focused, false);
+                let at = tab.layout.panes().iter().position(|x| *x == focused).unwrap_or(0);
+                c.session.insert("termid", crate::session_env::termid(number, t, at, &focused.to_string()));
+                v.current = Some(Box::new(c));
+            }
             let own = if titles { self.tab_title_text(tab) } else { tab.title.clone() };
             v.tab.insert("title", self.tmux_tab_label(tab.focused()).or_else(|| own.clone().filter(|t| !t.is_empty())).unwrap_or_else(|| self.session_title(tab.focused())));
             // A tmux tab's Edit Tab Title text is kept by the gateway (its `title` holds the
