@@ -249,6 +249,8 @@ pub struct TriggerState {
     /// (iTerm2 e5b20cc63).
     scan: Vec<usize>,
     pub(crate) firing: Firing,
+    /// A Variable Changed trigger watches a `tab.` variable (set with the list).
+    pub(crate) tab_watch: bool,
     /// Fires that came while firing was held, in order.
     pub(crate) held: Vec<(usize, Vec<String>)>,
     /// Test only: how many parameters a pre-parsed template filled in.
@@ -484,6 +486,11 @@ impl Screen {
         // What the line scan visits: text triggers that can fire. A disabled one or one with no
         // pattern never does, so it costs nothing per line.
         self.triggers.scan = self.triggers.list.iter().enumerate().filter(|(_, c)| c.re.is_some() && c.trigger.match_type == 0 && c.trigger.enabled && !c.trigger.regex.is_empty() && !c.inert).map(|(i, _)| i).collect();
+        self.triggers.tab_watch = self.triggers.list.iter().any(|c| {
+            c.trigger.enabled
+                && c.trigger.match_type == crate::trigger_events::EventKind::VariableChanged.match_type()
+                && c.trigger.extra.get("eventParams").and_then(|v| v.as_table()).and_then(|t| t.get("variableName")).and_then(|v| v.as_str()).is_none_or(|n| n.is_empty() || n.starts_with("tab."))
+        });
         // A held fire stays only when its place in the list still holds the trigger it came from.
         let list = &self.triggers.list;
         self.triggers.held.retain(|(i, _)| list.get(*i).zip(old.get(*i)).is_some_and(|(n, o)| n.trigger == o.trigger));

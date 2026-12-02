@@ -13,6 +13,7 @@ impl App {
         }
         self.tmux_forget_pids();
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
+        let mut moved = Vec::new();
         for id in ids {
             // A local tmux pane's job is read from its own process, as iTerm2 reads it from tmuxClientProcessID.
             let Some(pid) = self.panes.get(&id).and_then(|p| p.shell_pid().or_else(|| p.tmux_local_pid())) else { continue };
@@ -27,7 +28,12 @@ impl App {
             let (job, ancestors) = pane_job(now, remote);
             if s.job_differs(&job, &ancestors) {
                 s.set_job(job, ancestors);
+                // The tab's title may follow the job.
+                moved.push(id);
             }
+        }
+        for id in moved {
+            self.tab_vars_check(id);
         }
         // Job Started and Job Ended triggers leave their actions as requests.
         self.take_requests();

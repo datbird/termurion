@@ -126,6 +126,7 @@ mod sleep_ui;
 mod menu;
 mod porthole_ui;
 mod prompted_ui;
+mod tab_vars_app;
 mod triggers_ui;
 mod trigger_file_ui;
 mod requests_ui;
@@ -1102,6 +1103,10 @@ pub struct App {
     dynamic_scan: Option<crate::platform::watch::DynamicScanner>,
     /// Errors of a burst that came while an alert for the first still waited (`_pendingErrors`).
     dynamic_errors_pending: usize,
+    /// Some session's triggers watch a tab variable, and each tab's `tab.` variables as last
+    /// looked at (`tab_vars_app`).
+    tab_watchers: bool,
+    tab_var_seen: HashMap<u64, tab_vars_app::TabVars>,
     /// Each dynamic profile's file as read (its text and what it looked like), for a write-back.
     dynamic_files: HashMap<String, dynamic_profiles_app::Source>,
     /// Rewritable dynamic profiles edited since the last write-back, and when it falls due.
@@ -2882,6 +2887,8 @@ pub fn run() {
         scripts_scan: None,
         dynamic_scan: None,
         dynamic_errors_pending: 0,
+        tab_watchers: false,
+        tab_var_seen: HashMap::new(),
         dynamic_files: HashMap::new(),
         dynamic_write: BTreeSet::new(),
         dynamic_write_due: None,
@@ -5159,6 +5166,7 @@ impl App {
         if let Some(p) = self.panes.get_mut(&id) {
             p.own_mut().resume_firing();
         }
+        self.note_tab_watchers();
     }
 
     /// Instant Replay: every pane, background tabs and tmux panes included, records a frame
@@ -5539,6 +5547,7 @@ impl App {
         for id in ids {
             self.apply_emu_rules(id);
         }
+        self.note_tab_watchers();
         // A browser pane's trigger list follows its profile (13x5 Task 9).
         self.browser_triggers_refresh();
         self.browser_follow_profiles();
@@ -5855,6 +5864,7 @@ impl App {
             self.check_alpha_surfaces();
             self.apply_width_pins();
             self.relayout();
+            self.tab_session_joined(id);
         }
     }
 

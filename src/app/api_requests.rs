@@ -186,43 +186,25 @@ impl App {
         if sets.is_empty() {
             return resp;
         }
-        let mut tab_changes = Vec::new();
+        let mut tabs = Vec::new();
         for (scope, id, name, value) in sets {
-            let before = (scope == Scope::Tab).then(|| self.api_vars.user(scope, &id).get(name.strip_prefix("user.").unwrap_or(&name)).cloned().unwrap_or(serde_json::Value::Null));
             // `answer` passes only legal "user." names, which the store always takes.
-            self.api_vars.set_user(scope, &id, &name, value.clone()).expect("answer passes only legal user. names");
-            if before.is_some_and(|b| b != value) {
-                tab_changes.push((id, name, value));
+            self.api_vars.set_user(scope, &id, &name, value).expect("answer passes only legal user. names");
+            if scope == Scope::Tab {
+                tabs.push(id);
             }
         }
-        self.tab_variables_changed(tab_changes);
+        // A tab variable was written: sessions watching `tab.user.x` compare and run.
+        for tab in tabs {
+            let first = self.api_ids().windows.iter().flat_map(|(_, _, t)| t.iter()).find(|(t, _)| t.to_string() == tab).and_then(|(_, p)| p.first().copied());
+            if let Some(first) = first {
+                self.tab_vars_check(first);
+            }
+        }
         // Titles and status bars may interpolate them.
         self.redraw();
         self.redraw_all();
         resp
-    }
-
-    /// Variable Changed triggers for tab variables a script set: each pane of the tab runs the
-    /// ones watching `tab.user.x`. Only a set that changed a value gets here, never output.
-    fn tab_variables_changed(&mut self, changes: Vec<(String, String, serde_json::Value)>) {
-        if changes.is_empty() {
-            return;
-        }
-        let ids = self.api_ids();
-        for (tab, name, value) in changes {
-            let text = match &value {
-                serde_json::Value::Null => String::new(),
-                serde_json::Value::String(s) => s.clone(),
-                other => other.to_string(),
-            };
-            let panes: Vec<u64> = ids.windows.iter().flat_map(|(_, _, tabs)| tabs.iter()).filter(|(t, _)| t.to_string() == tab).flat_map(|(_, panes)| panes.iter().copied()).collect();
-            for id in panes {
-                if let Some(p) = self.panes.get_mut(&id) {
-                    p.own_mut().tab_variable_changed(&name, text.clone());
-                }
-            }
-        }
-        self.take_requests();
     }
 
     /// A VARIABLE_CHANGE (un)subscribe (`H:1804-1864`). The objects a new subscription
@@ -668,6 +650,7 @@ impl App {
         tab.zoomed = None;
         self.apply_width_pins();
         self.relayout();
+        self.tab_session_joined(id);
         SplitResult::Made(id)
     }
 

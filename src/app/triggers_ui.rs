@@ -132,6 +132,7 @@ impl App {
                 }
                 self.tools_changed();
                 self.redraw();
+                self.tab_vars_check(pane);
             }
             TriggerRequest::TabStatus { status, dot, text } => {
                 let word = match status.as_str() {

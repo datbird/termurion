@@ -321,6 +321,8 @@ impl App {
         }
         self.tools_changed();
         self.redraw();
+        // The tab's title follows the session's.
+        self.tab_vars_check(pane);
     }
 
     fn set_window_frame(&mut self, pane: PaneId, x: f64, y: f64, w: f64, h: f64) {

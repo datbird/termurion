@@ -140,6 +140,8 @@ impl App {
         }
         t.focused = pane;
         self.refresh_route();
+        // The tab's title is the focused session's.
+        self.tab_vars_check(pane);
     }
 
     /// Focuses a pane without a stamp (iTerm2's `updateActivityCounter:NO`): the tab's focus
@@ -154,6 +156,7 @@ impl App {
         let id = t.id;
         self.pane_seen.insert(id, pane);
         self.refresh_route();
+        self.tab_vars_check(pane);
     }
 }
 

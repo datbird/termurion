@@ -299,6 +299,12 @@ impl Screen {
         }
     }
 
+    /// Whether a Variable Changed trigger watches a `tab.` variable (or every variable): the
+    /// app then compares a tab's variables when one of them is written, and not otherwise.
+    pub fn watches_tab_vars(&self) -> bool {
+        self.triggers.tab_watch
+    }
+
     /// Whether any trigger waits on time (the window's timer checks back).
     pub fn has_timed_events(&self) -> bool {
         let timed = [EventKind::Idle.match_type(), EventKind::ActivityAfterIdle.match_type(), EventKind::LongRunningCommand.match_type()];
@@ -330,11 +336,12 @@ impl Screen {
         self.shell.job != job || self.shell.job_ancestors != ancestors
     }
 
-    /// A tab variable set through the API (`user.x` on the tab): Variable Changed for every
-    /// trigger watching `tab.user.x`, once, when the value changed. Only a set calls this, so
-    /// output pays nothing for it (the 3.7.8 note, iTerm2 1e66fea95).
-    pub fn tab_variable_changed(&mut self, name: &str, value: String) {
-        let full = format!("tab.{name}");
+    /// A tab variable's write, named by its session-scope path as iTerm2 names it (`tab.title`,
+    /// `tab.user.x`): Variable Changed for every trigger watching that path. The caller checked
+    /// that the value changed. Only a write calls this, so output pays nothing for it (the 3.7.8
+    /// note, iTerm2 1e66fea95).
+    pub fn tab_variable_changed(&mut self, full: &str, value: String) {
+        let full = full.to_string();
         let facts = EventFacts { value: value.clone(), name: full.clone(), ..Default::default() };
         self.fire_event(EventKind::VariableChanged, &facts, &[value, full]);
     }
@@ -693,18 +700,18 @@ mod tests {
         let mut s = Screen::new(40, 4);
         s.set_triggers(vec![event(EventKind::VariableChanged, "tab \\(matches[0]) is \\(matches[1])", &watch)], TriggerPrefs { interpolated: true, ..Default::default() });
         s.hold_firing();
-        s.tab_variable_changed("user.mode", "7".into());
-        s.tab_variable_changed("user.other", "1".into());
+        s.tab_variable_changed("tab.user.mode", "7".into());
+        s.tab_variable_changed("tab.user.other", "1".into());
         s.set_user_var("mode", "9".into());
         assert!(alerts(&mut s).is_empty(), "the new pane is not ready");
         s.resume_firing();
         assert_eq!(alerts(&mut s), vec!["tab 7 is tab.user.mode"], "only the tab variable it watches");
-        s.tab_variable_changed("user.mode", "8".into());
+        s.tab_variable_changed("tab.user.mode", "8".into());
         assert_eq!(alerts(&mut s), vec!["tab 8 is tab.user.mode"], "live again");
         // A trigger watching the session variable ignores the tab's.
         let watch = [("variableName", toml::Value::String("user.mode".into()))];
         s.set_triggers(vec![event(EventKind::VariableChanged, "session", &watch)], TriggerPrefs::default());
-        s.tab_variable_changed("user.mode", "1".into());
+        s.tab_variable_changed("tab.user.mode", "1".into());
         assert!(alerts(&mut s).is_empty());
         s.set_user_var("mode", "2".into());
         assert_eq!(alerts(&mut s), vec!["session"]);

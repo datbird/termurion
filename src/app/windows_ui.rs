@@ -2424,6 +2424,7 @@ impl App {
         if !renamed {
             self.tabs[at].title = text;
         }
+        self.tab_vars_check(first);
     }
 
     /// Events for the title window. False when `window` is not it.

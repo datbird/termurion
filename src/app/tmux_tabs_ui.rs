@@ -92,6 +92,7 @@ impl App {
                             Some(t) => t.title = Some(title),
                             None => self.with_tab_of(first, |t| t.title = Some(title)),
                         }
+                        self.tab_vars_check(first);
                     }
                 }
                 // AutoHideTmuxClientSession: once the attach's windows have opened (they may
@@ -141,6 +142,7 @@ impl App {
                     let title = self.tmux_title(&name);
                     if let Some(first) = self.tmux_window_panes(gw, window).first().copied() {
                         self.with_tab_of(first, |t| t.title = Some(title));
+                        self.tab_vars_check(first);
                     }
                 }
                 Action::CloseAll => {
@@ -860,6 +862,7 @@ impl App {
         if let Some(p) = self.panes.get_mut(&id) {
             p.own_mut().resume_firing();
         }
+        self.note_tab_watchers();
         let sixteen = self.emu_rules().color_16;
         // The job is watched only when the profile shows an icon (iTerm2's PS:10098).
         let job = profile.int("Icon") != 0;
