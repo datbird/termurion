@@ -176,6 +176,12 @@ pub fn ranges(subs: &[Sub], width: usize) -> Vec<(Pos, Pos, bool)> {
             && let Some(last) = parts.last() {
                 connectors.insert(last.1);
             }
+        // A windowed sub's lines join, all but the last: each is a line wrapped at the window's
+        // edge, as iTerm2 connects them (`iTermSelection.m:1427-1433`).
+        if sub.window.is_some() {
+            let end = sub.end.row * width + sub.end.col.min(width - 1);
+            connectors.extend(parts.iter().map(|p| p.1).filter(|&e| e != end));
+        }
         for (a, b) in parts {
             events.push(a);
             events.push(b + 1);
@@ -441,6 +447,25 @@ mod tests {
         // A run that crosses a row boundary stays one run.
         let got = ranges(&[sub((0, 8), (1, 1), Mode::Character), sub((5, 0), (5, 0), Mode::Character)], 10);
         assert_eq!(got[0], (p(0, 8), p(1, 1), true));
+    }
+
+    /// iTerm2 connects every line of a windowed selection but the last, so the text joins them
+    /// (the Python module's `async_get_string` split them; iTerm2 ebda02119).
+    #[test]
+    fn selection_string_joins_windowed_lines() {
+        let p = |r, c| Pos { row: r, col: c };
+        let mut windowed = sub((0, 3), (2, 6), Mode::Character);
+        windowed.window = Some((2, 9));
+        let later = sub((4, 0), (4, 1), Mode::Character);
+        let got = ranges(&[windowed.clone(), later.clone()], 12);
+        assert_eq!(got, vec![(p(0, 3), p(0, 9), false), (p(1, 2), p(1, 9), false), (p(2, 2), p(2, 6), true), (p(4, 0), p(4, 1), false)]);
+        let cells = FakeCells::new(12, &[("XXabcdefghXX", false), ("XXijklmnopXX", false), ("XXqrstuvwxXX", false), ("............", false), ("yzXXXXXXXXXX", false)]);
+        assert_eq!(extract(&cells, &[windowed.clone(), later.clone()], TRIM), "bcdefghijklmnopqrstu\nyz");
+        // A connected sub is joined to the next as before.
+        let mut first = sub((0, 0), (0, 3), Mode::Character);
+        first.connected = true;
+        let got = ranges(&[first, later], 12);
+        assert!(!got[0].2);
     }
 
     #[test]

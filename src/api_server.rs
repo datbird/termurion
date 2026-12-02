@@ -549,38 +549,99 @@ fn log_accept_error(e: std::io::Error, last_log: &mut Option<Instant>, unlogged:
     }
 }
 
-fn accept_loop(listener: TcpListener, shared: Arc<Shared>, tx: SyncSender<Event>) {
-    let mut last_log: Option<Instant> = None;
-    let mut unlogged = 0u32;
-    while !shared.stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, peer)) => {
-                let Ok(local) = stream.local_addr() else { continue };
-                let peer_res = (shared.peer)(peer, local);
-                admit(ApiStream::from(stream), peer_res, &shared, &tx);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(POLL),
-            Err(e) => {
-                log_accept_error(e, &mut last_log, &mut unlogged);
-                std::thread::sleep(POLL);
+/// The first and the longest wait after an accept error (iTerm2 76bd5c9f8: 100 ms doubling to
+/// 1 s). A refused connection costs a descriptor until it closes, so retrying at once would
+/// spin; waiting lets the descriptors come back.
+const BACKOFF_FIRST: Duration = Duration::from_millis(100);
+const BACKOFF_MAX: Duration = Duration::from_secs(1);
+
+/// What an accept loop does after one `accept`.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Nothing to do but call again.
+    Again,
+    /// Wait this long, then call again.
+    Wait(Duration),
+}
+
+/// An accept loop's memory of how it is failing: the current wait, and whether the error that
+/// started it was said (once, and once when accepting works again).
+#[derive(Default)]
+struct AcceptState {
+    backoff: Option<Duration>,
+    last_log: Option<Instant>,
+    unlogged: u32,
+}
+
+impl AcceptState {
+    /// A connection arrived: a loop that was backing off is working again.
+    fn accepted(&mut self) {
+        if self.backoff.take().is_some() {
+            eprintln!("termurion: the Python API accepts connections again");
+        }
+    }
+
+    /// The accept call failed. Nothing waiting is the poll wait; an aborted connection or a
+    /// signal costs nothing; anything else (out of descriptors, buffers or memory included) is
+    /// waited out on a doubling timer. The loop never ends because of an error.
+    fn failed(&mut self, e: std::io::Error) -> Next {
+        use std::io::ErrorKind::{ConnectionAborted, Interrupted, WouldBlock};
+        match e.kind() {
+            WouldBlock => Next::Wait(POLL),
+            ConnectionAborted | Interrupted => Next::Again,
+            _ => {
+                let wait = self.backoff.map_or(BACKOFF_FIRST, |d| (d * 2).min(BACKOFF_MAX));
+                if self.backoff.is_none() {
+                    eprintln!("termurion: the Python API cannot accept connections ({e}); retrying");
+                } else {
+                    log_accept_error(e, &mut self.last_log, &mut self.unlogged);
+                }
+                self.backoff = Some(wait);
+                Next::Wait(wait)
             }
         }
     }
 }
 
-fn accept_loop_unix(mut listener: ApiUnixListener, shared: Arc<Shared>, tx: SyncSender<Event>) {
-    let mut last_log: Option<Instant> = None;
-    let mut unlogged = 0u32;
-    while !shared.stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((stream, peer_res)) => admit(stream, peer_res, &shared, &tx),
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(POLL),
+/// Accepts until stopped: `accept` is called, a connection goes to `serve`, an error to
+/// `AcceptState::failed`, whose wait is `sleep`. Shared by the TCP and Unix loops.
+fn accept_until_stopped<T>(stop: &AtomicBool, accept: &mut dyn FnMut() -> std::io::Result<T>, sleep: &mut dyn FnMut(Duration), serve: &mut dyn FnMut(T)) {
+    let mut state = AcceptState::default();
+    while !stop.load(Ordering::SeqCst) {
+        match accept() {
+            Ok(conn) => {
+                state.accepted();
+                serve(conn);
+            }
             Err(e) => {
-                log_accept_error(e, &mut last_log, &mut unlogged);
-                std::thread::sleep(POLL);
+                if let Next::Wait(mut left) = state.failed(e) {
+                    // In short steps, so a stop is never kept waiting for a long backoff.
+                    while !left.is_zero() && !stop.load(Ordering::SeqCst) {
+                        let step = left.min(POLL);
+                        sleep(step);
+                        left -= step;
+                    }
+                }
             }
         }
     }
+}
+
+fn accept_loop(listener: TcpListener, shared: Arc<Shared>, tx: SyncSender<Event>) {
+    accept_until_stopped(
+        &shared.stop,
+        &mut || listener.accept(),
+        &mut std::thread::sleep,
+        &mut |(stream, peer): (std::net::TcpStream, SocketAddr)| {
+            let Ok(local) = stream.local_addr() else { return };
+            let peer_res = (shared.peer)(peer, local);
+            admit(ApiStream::from(stream), peer_res, &shared, &tx);
+        },
+    );
+}
+
+fn accept_loop_unix(mut listener: ApiUnixListener, shared: Arc<Shared>, tx: SyncSender<Event>) {
+    accept_until_stopped(&shared.stop, &mut || listener.accept(), &mut std::thread::sleep, &mut |(stream, peer_res)| admit(stream, peer_res, &shared, &tx));
 }
 
 /// Queues an event without ever blocking the accept thread; a full queue drops it.
@@ -1761,5 +1822,64 @@ mod tests {
 
         s.stop();
         assert!(!sock.exists(), "clean stop removes the Unix socket");
+    }
+
+    /// The accept loop never ends for an error and never spins: out of descriptors it waits 100 ms,
+    /// doubling to 1 s, and once descriptors are back the next connection is served (iTerm2 76bd5c9f8).
+    #[test]
+    fn the_server_accepts_after_fd_exhaustion() {
+        let stop = AtomicBool::new(false);
+        let exhausted = || std::io::Error::from_raw_os_error(24);
+        let mut script: VecDeque<std::io::Result<u32>> = VecDeque::from([
+            Err(exhausted()),
+            Err(exhausted()),
+            Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted)),
+            Err(exhausted()),
+            Err(exhausted()),
+            Ok(7),
+            Err(std::io::Error::from(std::io::ErrorKind::WouldBlock)),
+            Err(exhausted()),
+            Ok(8),
+        ]);
+        let (mut slept, mut served) = (Vec::new(), Vec::new());
+        accept_until_stopped(
+            &stop,
+            &mut || {
+                script.pop_front().unwrap_or_else(|| {
+                    stop.store(true, Ordering::SeqCst);
+                    Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                })
+            },
+            &mut |d| slept.push(d),
+            &mut |c| served.push(c),
+        );
+        // Both connections were served, the second after more exhaustion than the first.
+        assert_eq!(served, [7, 8]);
+        // No wait is ever zero, so a failing accept cannot spin, and none is over the poll step.
+        assert!(slept.iter().all(|d| !d.is_zero() && *d <= POLL), "{slept:?}");
+        // 100 + 200, the abort free, 400 + 800 (the doubling went on past it); the connection (7)
+        // starts it over, so the poll step for nothing waiting (50) and a fresh 100. The last empty
+        // accept stops the loop, which does not wait first.
+        let total: Duration = slept.iter().sum();
+        assert_eq!(total, Duration::from_millis(100 + 200 + 400 + 800 + 50 + 100));
+    }
+
+    #[test]
+    fn accept_errors_back_off_and_reset() {
+        use std::io::ErrorKind;
+        let mut s = AcceptState::default();
+        let exhausted = || std::io::Error::from_raw_os_error(24);
+        let waits: Vec<Next> = (0..6).map(|_| s.failed(exhausted())).collect();
+        let ms = [100, 200, 400, 800, 1000, 1000].map(|m| Next::Wait(Duration::from_millis(m)));
+        assert_eq!(waits, ms, "doubling to a second, then level");
+        // A connection that was aborted before it was taken, or a signal, costs nothing and keeps the wait.
+        assert_eq!(s.failed(std::io::Error::from(ErrorKind::ConnectionAborted)), Next::Again);
+        assert_eq!(s.failed(std::io::Error::from(ErrorKind::Interrupted)), Next::Again);
+        assert_eq!(s.failed(exhausted()), Next::Wait(Duration::from_secs(1)));
+        // Nothing waiting is the poll step and does not count as a failure.
+        assert_eq!(s.failed(std::io::Error::from(ErrorKind::WouldBlock)), Next::Wait(POLL));
+        // Working again starts the next failure over at 100 ms.
+        s.accepted();
+        assert_eq!(s.failed(exhausted()), Next::Wait(Duration::from_millis(100)));
     }
 }

@@ -2185,6 +2185,20 @@ pub mod rpc_registration_request {
         pub display_name: ::core::option::Option<::prost::alloc::string::String>,
         #[prost(string, optional, tag = "2")]
         pub unique_identifier: ::core::option::Option<::prost::alloc::string::String>,
+        /// If set, the item appears in a submenu with this title. Items from any
+        /// script that share a submenu title are grouped together. Added in
+        /// protocol 1.23.
+        #[prost(string, optional, tag = "3")]
+        pub submenu: ::core::option::Option<::prost::alloc::string::String>,
+        /// If set, an expression evaluated in the clicked session's scope when the
+        /// menu opens. The item is shown only if it evaluates to a boolean or
+        /// number that is true or nonzero; a string result (even "1") hides it, as
+        /// do undefined variables and errors. To test a flag that may have been set
+        /// from the shell (and so be a string), compare it: `user.flag == 1`. It must not call functions, since it
+        /// is evaluated synchronously. When unset the item is always shown. Added
+        /// in protocol 1.23.
+        #[prost(string, optional, tag = "4")]
+        pub visible_when: ::core::option::Option<::prost::alloc::string::String>,
     }
     #[derive(
         Clone,
@@ -3699,6 +3713,14 @@ pub mod split_tree_node {
         }
     }
 }
+/// A pane that floats over its tab's split panes. Added in protocol 1.21.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FloatingPane {
+    /// The session's frame is the float's frame in the tab, in points, with the
+    /// origin at the tab's top left and y increasing downward.
+    #[prost(message, optional, tag = "1")]
+    pub session: ::core::option::Option<SessionSummary>,
+}
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ListSessionsResponse {
     #[prost(message, repeated, tag = "1")]
@@ -3753,6 +3775,29 @@ pub mod list_sessions_response {
         pub tab_group_color: ::core::option::Option<::prost::alloc::string::String>,
         #[prost(bool, optional, tag = "11")]
         pub tab_group_collapsed: ::core::option::Option<bool>,
+        /// The tab's floating panes, back to front. Their sessions are not in
+        /// `root`. Added in protocol 1.21.
+        #[prost(message, repeated, tag = "12")]
+        pub floating_panes: ::prost::alloc::vec::Vec<super::FloatingPane>,
+        /// Whether the tab's floating panes are hidden. Added in protocol 1.21.
+        #[prost(bool, optional, tag = "13")]
+        pub floating_panes_hidden: ::core::option::Option<bool>,
+        /// When the tab's group is a sub-group, the definition of its parent group.
+        /// Nesting is one level deep. All of a parent's sub-group tabs carry the
+        /// same parent values. tab_group_parent_id is unset for a top-level group;
+        /// the other three are meaningful only when it is set. Added in protocol 1.24.
+        #[prost(string, optional, tag = "14")]
+        pub tab_group_parent_id: ::core::option::Option<::prost::alloc::string::String>,
+        #[prost(string, optional, tag = "15")]
+        pub tab_group_parent_name: ::core::option::Option<
+            ::prost::alloc::string::String,
+        >,
+        #[prost(string, optional, tag = "16")]
+        pub tab_group_parent_color: ::core::option::Option<
+            ::prost::alloc::string::String,
+        >,
+        #[prost(bool, optional, tag = "17")]
+        pub tab_group_parent_collapsed: ::core::option::Option<bool>,
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]

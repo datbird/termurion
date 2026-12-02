@@ -27,7 +27,7 @@ pub(super) struct CtxPending {
     mark: Option<u32>,
     foldable: Option<u32>,
     /// The script providers' items shown (title, unique id).
-    providers: Vec<(String, String)>,
+    providers: Vec<crate::ctx_menu::Provider>,
     /// Quick Look Link's URL and the pointer (screen pixels) when the menu opened.
     quick_look: Option<(String, (f64, f64))>,
     /// The short selection the menu was made for (the URL items act on it).
@@ -61,7 +61,7 @@ impl CtxPending {
     }
 
     /// A pending menu for `pane` with nothing else.
-    pub(super) fn for_pane(pane: PaneId, providers: Vec<(String, String)>) -> Self {
+    pub(super) fn for_pane(pane: PaneId, providers: Vec<crate::ctx_menu::Provider>) -> Self {
         CtxPending { pane, link: None, actions: Vec::new(), cwd: String::new(), fold: None, mark: None, foldable: None, providers, quick_look: None, selection: None, full: None, helpers: Vec::new(), search: None, scp: None, image: None, point: None, stamp: None, copy: None }
     }
 }
@@ -209,7 +209,9 @@ impl App {
         let names: Vec<String> = self.fx_profiles.profiles.iter().map(|p| p.rules.name.clone()).collect();
         c.fx_profile = ctx_menu::fx_profile_rows(&names, self.panes.get(&id).and_then(|p| p.fx_pick.as_deref()));
         // The script providers' items (`CMH:898-914`), for that session.
-        pend.providers = crate::script_fn::context_rows(&self.api_fns.context_menu_items());
+        // `visible_when` is read against the clicked session now, with no script asked.
+        let scope = self.session_values(id, false);
+        pend.providers = crate::script_fn::context_rows(&self.api_fns.context_menu_items(), scope.as_ref().map(|s| s as &dyn crate::expr::Scope));
         c.providers = pend.providers.clone();
         self.ctx_pending = Some(pend);
         let rows = ctx_menu::build(&c);
@@ -336,7 +338,7 @@ impl App {
             CtxPick::Gone => {}
             CtxPick::Swap(pane) => self.start_pane_move(pane, false, event_loop),
             CtxPick::Provider { pane, unique_id } => {
-                let title = pend.providers.iter().find(|(_, id)| *id == unique_id).map(|(t, _)| t.clone()).unwrap_or_default();
+                let title = pend.providers.iter().find(|p| p.id == unique_id).map(|p| p.title.clone()).unwrap_or_default();
                 self.context_provider_picked(pane, &unique_id, &title);
             }
             CtxPick::Command { id, focus, restore } => {
@@ -623,9 +625,9 @@ mod tests {
     /// (P16, `m11c-rulings.txt:161`).
     #[test]
     fn the_pending_item_is_built_for_the_menus_pane() {
-        let pend = CtxPending::for_pane(2, vec![("Item".into(), "u1".into())]);
+        let pend = CtxPending::for_pane(2, vec![crate::ctx_menu::Provider::top("Item", "u1")]);
         assert!(pend.link.is_none() && pend.fold.is_none() && pend.actions.is_empty());
-        assert_eq!(pend.providers, vec![("Item".to_string(), "u1".to_string())]);
+        assert_eq!(pend.providers, vec![crate::ctx_menu::Provider::top("Item", "u1")]);
     }
 
     /// The helper rows are inert and bounded, and a color copies nothing (`CMU:336-363`).

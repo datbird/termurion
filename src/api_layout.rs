@@ -69,6 +69,21 @@ pub fn isomorphic(a: &pb::SplitTreeNode, b: &pb::SplitTreeNode) -> bool {
     })
 }
 
+/// Whether two isomorphic split trees give every session the same grid size (iTerm2 f1cd67a6b).
+/// SetTabLayout leaves a tab alone when this holds: turning grid sizes into pane sizes and back
+/// can lose a cell, so applying an unchanged layout would shrink the panes on every call.
+pub fn same_grid_sizes(a: &pb::SplitTreeNode, b: &pb::SplitTreeNode) -> bool {
+    a.links.len() == b.links.len()
+        && a.links.iter().zip(&b.links).all(|(x, y)| match (&x.child, &y.child) {
+            (Some(Child::Node(m)), Some(Child::Node(n))) => same_grid_sizes(m, n),
+            (Some(Child::Session(m)), Some(Child::Session(n))) => {
+                let size = |s: &pb::SessionSummary| s.grid_size.as_ref().map(|g| (g.width.unwrap_or(0), g.height.unwrap_or(0)));
+                size(m) == size(n)
+            }
+            _ => false,
+        })
+}
+
 /// A link's size in cells as `TAB:setSizesFromSplitTreeNode:splitView:` adds it: a session's
 /// grid size; a node's children summed along its axis (`vertical` sums widths) and the
 /// largest across it.
@@ -303,5 +318,73 @@ mod tests {
         // A value the enum lacks: the Objective-C runtime keeps it as an unknown field and the
         // action reads the default RESTORE (GPBMessage.m:2240-2248), source over the brief.
         assert_eq!(arrange(&req(Some(7), "x", None), &known), Ok(Arrange::Restore { name: "x".into(), window: None }));
+    }
+
+    #[test]
+    fn an_unchanged_layout_leaves_the_tab_alone() {
+        let now = node(true, vec![session("1", 40, 24), sub(node(false, vec![session("2", 39, 12), session("3", 39, 11)]))]);
+        // Ids differ between the snapshot and a request; only the grids count.
+        let same = node(true, vec![session("7", 40, 24), sub(node(false, vec![session("8", 39, 12), session("9", 39, 11)]))]);
+        assert!(same_grid_sizes(&now, &same));
+        // One session a cell narrower is a real change.
+        let narrower = node(true, vec![session("1", 40, 24), sub(node(false, vec![session("2", 38, 12), session("3", 39, 11)]))]);
+        assert!(!same_grid_sizes(&now, &narrower));
+        let shorter = node(true, vec![session("1", 40, 24), sub(node(false, vec![session("2", 39, 12), session("3", 39, 10)]))]);
+        assert!(!same_grid_sizes(&now, &shorter));
+        // A different shape never matches (the caller checks isomorphism first).
+        assert!(!same_grid_sizes(&now, &node(true, vec![session("1", 40, 24)])));
+        assert!(!same_grid_sizes(&node(true, vec![session("1", 1, 1)]), &node(true, vec![sub(node(true, vec![session("1", 1, 1)]))])));
+        // A link with no child is never the same.
+        let empty = node(true, vec![SplitTreeLink { child: None }]);
+        assert!(!same_grid_sizes(&empty, &empty));
+        // The ratios of an unchanged layout, taken from its own cells, are what a request that is
+        // applied anyway would set: the check above is what keeps the cells from drifting.
+        let tree = split(Axis::Row, leaf(1), split(Axis::Column, leaf(2), leaf(3)));
+        assert_eq!(ratios(&now, &tree), vec![(vec![], 40.0 / 79.0), (vec![true], 12.0 / 23.0)]);
+    }
+
+    #[test]
+    fn update_layout_gives_each_pane_its_size() {
+        // Three panes side by side asking for 20, 30 and 50 cells: the splits' shares give each
+        // its width, whichever way the chain nests.
+        let req = node(true, vec![session("1", 20, 10), session("2", 30, 10), session("3", 50, 10)]);
+        let widths = |tree: &Tree<u64>| -> Vec<f32> {
+            fn go(t: &Tree<u64>, ratios: &[(Vec<bool>, f32)], path: &mut Vec<bool>, w: f32, out: &mut Vec<f32>) {
+                match t {
+                    Tree::Leaf(_) => out.push(w),
+                    Tree::Split { a, b, .. } => {
+                        let r = ratios.iter().find(|(p, _)| p == path).map_or(0.5, |(_, r)| *r);
+                        path.push(false);
+                        go(a, ratios, path, w * r, out);
+                        path.pop();
+                        path.push(true);
+                        go(b, ratios, path, w * (1.0 - r), out);
+                        path.pop();
+                    }
+                }
+            }
+            let mut out = Vec::new();
+            go(tree, &ratios(&req, tree), &mut Vec::new(), 100.0, &mut out);
+            out
+        };
+        let close = |got: Vec<f32>, want: [f32; 3]| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-3);
+        assert!(close(widths(&split(Axis::Row, leaf(1), split(Axis::Row, leaf(2), leaf(3)))), [20.0, 30.0, 50.0]));
+        assert!(close(widths(&split(Axis::Row, split(Axis::Row, leaf(1), leaf(2)), leaf(3))), [20.0, 30.0, 50.0]));
+        // A split that moved while the root kept its size: only the shares change.
+        let moved = node(true, vec![session("1", 60, 10), session("2", 40, 10)]);
+        assert_eq!(ratios(&moved, &split(Axis::Row, leaf(1), leaf(2))), vec![(vec![], 0.6)]);
+    }
+
+    #[test]
+    fn a_layout_with_a_browser_pane_keeps_sizes() {
+        // A browser pane's grid is its cells like any pane's here, so asking for the sizes the
+        // tab already has asks for nothing, and a real change shares the width as asked.
+        let now = node(true, vec![session("1", 120, 40), session("2", 60, 40)]);
+        assert!(same_grid_sizes(&now, &node(true, vec![session("5", 120, 40), session("6", 60, 40)])));
+        assert_eq!(ratios(&now, &split(Axis::Row, leaf(1), leaf(2))), vec![(vec![], 120.0 / 180.0)]);
+        // Never anything near the points-for-cells blowup: the shares stay within 0 to 1.
+        let wide = node(true, vec![session("1", 1444, 1024), session("2", 80, 24)]);
+        let r = ratios(&wide, &split(Axis::Row, leaf(1), leaf(2)));
+        assert!(r.iter().all(|(_, s)| *s > 0.0 && *s < 1.0));
     }
 }

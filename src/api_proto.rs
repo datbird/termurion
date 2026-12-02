@@ -11,6 +11,45 @@ use sha2::{Digest, Sha256};
 /// (`W:520-547`).
 pub const PROTOCOL_VERSION: &str = "1.20";
 
+/// Each protocol version past 1.19 with a check that its feature is implemented, in order
+/// (iTerm2's own: 1.20 Session Note, 1.21 floating panes, 1.22 `browser_eval_js`, 1.23 context
+/// menu submenus and `visible_when`, 1.24 nested tab groups, 1.25 `move_session_beside`).
+/// `PROTOCOL_VERSION` may not run past the last row of the unbroken run of true checks.
+pub const FEATURES: &[(&str, fn() -> bool)] = &[
+    ("1.20", session_note),
+    ("1.21", floating_panes),
+    ("1.22", eval_javascript),
+    ("1.23", context_submenus),
+    ("1.24", nested_tab_groups),
+    ("1.25", move_session_beside),
+];
+
+fn session_note() -> bool {
+    crate::api_props::session_prop("session_note", false).is_some() && crate::api_props::session_prop("session_note", true).is_some()
+}
+
+/// Floating panes are Wave 2 (Task 50).
+fn floating_panes() -> bool {
+    false
+}
+
+fn eval_javascript() -> bool {
+    crate::builtin_fns::find(crate::builtin_fns::On::Session, "iterm2.browser_eval_js(js)").is_some()
+}
+
+fn context_submenus() -> bool {
+    crate::script_fn::visible_when_check("user.flag == 1").is_ok() && crate::script_fn::visible_when_check("f()").is_err()
+}
+
+/// Nested tab groups are Wave 2 (Task 45, and 1.21 besides).
+fn nested_tab_groups() -> bool {
+    false
+}
+
+fn move_session_beside() -> bool {
+    crate::builtin_fns::find(crate::builtin_fns::On::Function, "iterm2.move_session_beside(session,destination,side)").is_some()
+}
+
 /// The WebSocket subprotocol iTerm2 (and Termurion) speak.
 pub const SUBPROTOCOL: &str = "api.iterm2.com";
 
@@ -20,7 +59,7 @@ pub const MALFORMED: &str = "Invalid request. Upgrade Termurion to a newer versi
 
 /// Lowercase hex SHA-256 of the vendored `proto/api.proto`. `proto_is_vendored_unchanged` checks
 /// this against the file itself, so a forgotten regeneration after an edit fails the test suite.
-pub const PROTO_SHA256: &str = "e6c7fb443038d5e52b1721f9c151a4c53ba242986f8a391ecd2661349094f958";
+pub const PROTO_SHA256: &str = "78db2b2ef2378c61ec2f7991301f408e5db65c17f4e2fad094dd6f41baaca826";
 
 /// Lowercase hex SHA-256 of `bytes`.
 pub fn proto_sha256(bytes: &[u8]) -> String {
@@ -164,5 +203,23 @@ mod tests {
     #[test]
     fn proto_is_vendored_unchanged() {
         assert_eq!(proto_sha256(include_bytes!("../proto/api.proto")), PROTO_SHA256);
+    }
+
+    fn minor(v: &str) -> u32 {
+        v.strip_prefix("1.").and_then(|m| m.parse().ok()).unwrap()
+    }
+
+    /// The version sent is the highest whose every feature, and every one before it, is done.
+    #[test]
+    fn advertised_version_has_every_feature() {
+        let rows: Vec<u32> = FEATURES.iter().map(|(v, _)| minor(v)).collect();
+        assert_eq!(rows, (20..20 + rows.len() as u32).collect::<Vec<_>>(), "one row per version, in order");
+        let complete = FEATURES.iter().take_while(|(_, ok)| ok()).count() as u32;
+        assert!(complete >= 1, "1.20 must hold: Session Note");
+        let last_complete = 19 + complete;
+        assert!(minor(PROTOCOL_VERSION) <= last_complete, "{PROTOCOL_VERSION} runs ahead of 1.{last_complete}");
+        // The rows each check what their text says.
+        assert!(session_note() && eval_javascript() && context_submenus() && move_session_beside());
+        assert!(!floating_panes() && !nested_tab_groups(), "wave 2 rows stay false until their tasks land");
     }
 }

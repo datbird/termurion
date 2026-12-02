@@ -764,14 +764,17 @@ impl App {
     pub(super) fn orch_type(&mut self, pane: PaneId, text: &str, newline: bool) -> bool {
         let Some(p) = self.panes.get(&pane) else { return false };
         let bracketed = p.own().term().mode().contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE);
-        let keys = text.chars().any(|c| (c as u32) < 0x20 && c != '\n');
+        // A trailing newline is the Return key, sent on its own (iTerm2 a65edebd7).
+        let (body, submits) = ot::split_trailing_submit(text, newline);
+        let keys = body.chars().any(|c| (c as u32) < 0x20 && c != '\n');
         self.enter_pane_window(pane);
-        if bracketed && !keys {
-            self.user_write(pane, &crate::pane::paste_bytes(text, true), Write::Agent);
-            return newline;
+        // With nothing to paste (a lone newline) the CR has nothing to wait behind: it goes out as is.
+        if bracketed && !keys && !body.is_empty() {
+            self.user_write(pane, &crate::pane::paste_bytes(body, true), Write::Agent);
+            return submits;
         }
-        let mut bytes = text.as_bytes().to_vec();
-        if newline {
+        let mut bytes = body.as_bytes().to_vec();
+        if submits {
             bytes.push(b'\r');
         }
         self.user_write(pane, &bytes, Write::Agent);
@@ -859,7 +862,8 @@ impl App {
         match command {
             None => {
                 let cr_due = self.orch_type(t.pane, &t.text, t.append_newline);
-                self.ai_staged.insert(t.pane, state.staged(prompts, orch_gate::submits(&t.text, t.append_newline)));
+                let (body, submits) = ot::split_trailing_submit(&t.text, t.append_newline);
+                self.ai_staged.insert(t.pane, state.staged(prompts, orch_gate::submits(body, submits)));
                 if cr_due {
                     self.orch_pending_cr.push(PendingCr { due: Instant::now() + CR_DELAY, pane: t.pane, chat: chat.to_string(), call_id: call_id.to_string() });
                     return Outcome::Running;

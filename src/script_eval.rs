@@ -1145,4 +1145,18 @@ mod tests {
         assert_ne!(template_deps(&parts, &v), before, "a path in a call-decided branch");
         assert_eq!(template_failed_text("\\(f())", "boom"), "Invocation of \u{201c}\\(f())\u{201d} failed with error:\nboom\n");
     }
+
+    /// A built-in that succeeds with no value answers JSON `null`, never an empty result the
+    /// client cannot decode (iTerm2 bfc4d0ec7). Already so here: kept as a test.
+    #[test]
+    fn nsnull_results_are_json_null() {
+        use pb::invoke_function_response::{Disposition, Success};
+        assert_eq!(expr::json_text(&Value::Null), "null");
+        let ok = invoke_response(&Ok(Value::Null));
+        assert_eq!(ok.disposition, Some(Disposition::Success(Success { json_result: Some("null".into()) })));
+        // Every built-in that has nothing to return (set_title, focus, paste, the moves) is one.
+        for name in ["set_title", "focus", "paste", "move_session", "move_session_beside", "select_pane_in_direction"] {
+            assert!(crate::builtin_fns::catalog().iter().any(|b| b.name == name), "{name}");
+        }
+    }
 }

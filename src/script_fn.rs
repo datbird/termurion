@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use crate::api_proto::pb;
+use crate::ctx_menu::Provider;
 use crate::expr::{self, FailKind, Failure, Value};
 use pb::rpc_registration_request::{Role, RoleSpecificAttributes};
 
@@ -93,7 +94,42 @@ pub fn validate(r: &pb::RpcRegistrationRequest) -> Result<(), String> {
             return Err(format!("Two arguments share the name '{arg}'. Argument names must be unique."));
         }
     }
+    if let Some(RoleSpecificAttributes::ContextMenuAttributes(a)) = &r.role_specific_attributes
+        && let Some(text) = a.visible_when.as_deref().filter(|t| !t.is_empty())
+    {
+        visible_when_check(text)?;
+    }
     Ok(())
+}
+
+/// Registration's check of a `visible_when` expression (iTerm2 fe8cbff71): it must parse and
+/// must not call a function, since the menu evaluates it at once, with no script to wait on.
+pub fn visible_when_check(text: &str) -> Result<(), String> {
+    match expr::parse_expression(text) {
+        Err(e) => Err(format!("visible_when expression '{text}' is invalid: {e}")),
+        Ok(e) if expr::contains_call(&e) => Err(format!("visible_when expression '{text}' may not call functions")),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Whether a provider's `visible_when` shows its item in `scope`: only a true boolean or a
+/// nonzero number does. A string (even "1"), an undefined variable, an error or a call hides
+/// it; so does no scope at all. Nothing is ever sent to a script.
+pub fn visible_when_shows(text: &str, scope: Option<&dyn expr::Scope>) -> bool {
+    if text.is_empty() {
+        return true;
+    }
+    let Some(scope) = scope else { return false };
+    let Ok(e) = expr::parse_expression(text) else { return false };
+    if expr::contains_call(&e) {
+        return false;
+    }
+    let cx = expr::Ctx { invocation: text, lax: false };
+    match expr::eval(&e, scope, &mut expr::NoCalls, &cx) {
+        expr::Outcome::Done(Value::Bool(b)) => b,
+        expr::Outcome::Done(Value::Number(n)) => n.as_f64().is_some_and(|n| n != 0.0),
+        _ => false,
+    }
 }
 
 /// The namespace a registration's attributes give it (`H:165-178`): the role's prefix and
@@ -507,14 +543,30 @@ pub fn context_attrs(r: &pb::RpcRegistrationRequest) -> Option<(&str, &str)> {
     }
 }
 
+/// Control characters in a menu label show as spaces: a tab would move the rest into the
+/// menu's shortcut column and a NUL would cut the label, where iTerm2's menu shows the text
+/// as it is.
+fn menu_label(s: &str) -> String {
+    s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect()
+}
+
 /// The right-click menu's provider rows (`CMH:898-914`): each registration's display name
-/// and unique id, in order. Control characters in the name show as spaces: a tab would move
-/// the rest into the menu's shortcut column and a NUL would cut the label, where iTerm2's menu
-/// shows the text as it is.
-pub fn context_rows(items: &[pb::RpcRegistrationRequest]) -> Vec<(String, String)> {
+/// and unique id, in order, with its submenu title when it has one (iTerm2 fe8cbff71). An item
+/// whose `visible_when` is not true in `scope` is left out (`visible_when_shows`).
+pub fn context_rows(items: &[pb::RpcRegistrationRequest], scope: Option<&dyn expr::Scope>) -> Vec<Provider> {
     items
         .iter()
-        .map(|r| context_attrs(r).map_or_else(Default::default, |(d, u)| (d.chars().map(|c| if c.is_control() { ' ' } else { c }).collect(), u.to_string())))
+        .filter(|r| match &r.role_specific_attributes {
+            Some(RoleSpecificAttributes::ContextMenuAttributes(a)) => visible_when_shows(a.visible_when.as_deref().unwrap_or_default(), scope),
+            _ => true,
+        })
+        .map(|r| {
+            let submenu = match &r.role_specific_attributes {
+                Some(RoleSpecificAttributes::ContextMenuAttributes(a)) => a.submenu.as_deref().filter(|t| !t.is_empty()).map(menu_label),
+                _ => None,
+            };
+            context_attrs(r).map_or_else(Default::default, |(d, u)| Provider { submenu, title: menu_label(d), id: u.to_string() })
+        })
         .collect()
 }
 
@@ -558,7 +610,18 @@ mod tests {
 
     fn menu(mut r: pb::RpcRegistrationRequest, display: &str, id: &str) -> pb::RpcRegistrationRequest {
         r.role = Some(Role::ContextMenu as i32);
-        r.role_specific_attributes = Some(RoleSpecificAttributes::ContextMenuAttributes(ContextMenuAttributes { display_name: Some(display.into()), unique_identifier: Some(id.into()) }));
+        r.role_specific_attributes = Some(RoleSpecificAttributes::ContextMenuAttributes(ContextMenuAttributes { display_name: Some(display.into()), unique_identifier: Some(id.into()), ..Default::default() }));
+        r
+    }
+
+    fn menu_with(mut r: pb::RpcRegistrationRequest, display: &str, id: &str, submenu: Option<&str>, visible_when: Option<&str>) -> pb::RpcRegistrationRequest {
+        r.role = Some(Role::ContextMenu as i32);
+        r.role_specific_attributes = Some(RoleSpecificAttributes::ContextMenuAttributes(ContextMenuAttributes {
+            display_name: Some(display.into()),
+            unique_identifier: Some(id.into()),
+            submenu: submenu.map(str::to_string),
+            visible_when: visible_when.map(str::to_string),
+        }));
         r
     }
 
@@ -847,8 +910,8 @@ mod tests {
             subscribe(&mut fns, 1, menu(reg(name, &[]), display, &format!("id.{name}")));
         }
         subscribe(&mut fns, 1, reg("generic", &[]));
-        let rows = context_rows(&fns.context_menu_items());
-        let want: Vec<(String, String)> = [("A", "id.f2"), ("b", "id.f1"), ("c", "id.f3")].iter().map(|(d, u)| (d.to_string(), u.to_string())).collect();
+        let rows = context_rows(&fns.context_menu_items(), None);
+        let want: Vec<Provider> = [("A", "id.f2"), ("b", "id.f1"), ("c", "id.f3")].iter().map(|(d, u)| Provider::top(d, u)).collect();
         assert_eq!(rows, want);
         // The pick's invocation comes from the registration's defaults.
         let r = menu(with_defaults(reg("g", &["session_id"]), &[("session_id", "id")]), "G", "com.x");
@@ -861,9 +924,46 @@ mod tests {
         assert_eq!(context_menu_timeout_secs(&timed), 2.5);
         assert_eq!(reg_invocation(&r).as_deref(), Some("contextMenu.com.x.g(session_id:id)"));
         // A tab or NUL in a display name shows as a space.
-        let rows = context_rows(&[menu(reg("h", &[]), "a\tb\0c", "u")]);
-        assert_eq!(rows, vec![("a b c".to_string(), "u".to_string())]);
+        let rows = context_rows(&[menu(reg("h", &[]), "a\tb\0c", "u")], None);
+        assert_eq!(rows, vec![Provider::top("a b c", "u")]);
         assert_eq!(context_attrs(&reg("h", &[])), None);
         assert_eq!(crate::script_eval::menu_origin("Copy it"), "Menu Item \u{201c}Copy it\u{201d}");
+    }
+
+    fn flag(v: Value) -> Vars {
+        Vars(BTreeMap::from([("user.flag".to_string(), v)]))
+    }
+
+    #[test]
+    fn visible_when_hides_unless_true() {
+        let on = |t: &str, v: Value| visible_when_shows(t, Some(&flag(v)));
+        assert!(on("user.flag", json!(true)) && on("user.flag", json!(2)) && on("user.flag == 1", json!("1")) && on("user.flag == 1", json!(true)));
+        // A string is never truthy, "1" included; neither is zero, false or a missing variable.
+        assert!(!on("user.flag", json!("1")) && !on("user.flag", json!(0)) && !on("user.flag", json!(false)) && !on("user.other", json!(true)));
+        // No scope, or an expression that will not run, hides the item; none at all shows it.
+        assert!(!visible_when_shows("1", None) && !visible_when_shows("1 +", Some(&flag(json!(1)))));
+        assert!(visible_when_shows("", None));
+        // An item with no expression shows, one that is false does not, in the menu's rows.
+        let items = [menu_with(reg("a", &[]), "A", "a.a", None, None), menu_with(reg("b", &[]), "B", "b.b", None, Some("user.flag == 1")), menu_with(reg("c", &[]), "C", "c.c", None, Some("user.nope"))];
+        let ids = |scope: Option<&dyn expr::Scope>| context_rows(&items, scope).into_iter().map(|p| p.id).collect::<Vec<_>>();
+        assert_eq!(ids(Some(&flag(json!("1")))), ["a.a", "b.b"]);
+        assert_eq!(ids(Some(&flag(json!(0)))), ["a.a"]);
+        assert_eq!(ids(None), ["a.a"]);
+    }
+
+    #[test]
+    fn visible_when_refuses_calls() {
+        let mut fns = Registry::default();
+        let bad = |w: &str| menu_with(reg("f", &[]), "F", "id.f", None, Some(w));
+        for (text, why) in [("user.flag ==", "is invalid"), ("iterm2.count(array: [1])", "may not call functions"), ("user.flag ? iterm2.urlEncode(string: \"a\") : 0", "may not call functions"), ("\"x \\(foo.bar())\"", "may not call functions")] {
+            let (status, log) = fns.request(1, &notif(Some(true), Some(bad(text))));
+            assert_eq!(status, Status::RequestMalformed, "{text}");
+            let log = log.unwrap_or_default();
+            assert!(log.contains(why) && log.contains(&format!("'{text}'")), "{text}: {log}");
+        }
+        assert!(!fns.has_signature(&reg_signature(&bad("x"))));
+        // A plain comparison registers.
+        subscribe(&mut fns, 1, menu_with(reg("g", &[]), "G", "id.g", Some("More"), Some("user.flag == 1")));
+        assert_eq!(context_rows(&fns.context_menu_items(), Some(&flag(json!(1)))), [Provider { submenu: Some("More".into()), title: "G".into(), id: "id.g".into() }]);
     }
 }

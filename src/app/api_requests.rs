@@ -1070,6 +1070,12 @@ impl App {
         if t.zoomed.is_some() || self.panes.get(&t.focused).is_some_and(|p| p.tmux_io().is_some()) {
             return Status::Ok;
         }
+        // Every grid as it is now: nothing to change, so leave the panes and the window alone
+        // (iTerm2 f1cd67a6b; sizes turned into shares and back drift a cell on every call).
+        let now = crate::api_model::split_node(&self.api_tab(&self.tabs[index], false).root);
+        if api_layout::same_grid_sizes(&now, &requested) {
+            return Status::Ok;
+        }
         for (path, ratio) in api_layout::ratios(&requested, &t.layout.tree()) {
             self.tabs[index].layout.set_ratio(&path, ratio);
         }

@@ -782,6 +782,35 @@ impl App {
         self.browser_evaluate(pane, frame, browser_js::make_safe(script), done);
     }
 
+    /// The main frame's `location.origin`, read in the page world for a script's JavaScript
+    /// permission: the document's own origin, never the view's URL, which names where a pending
+    /// navigation is going. `done` gets the text (page-controlled, checked by the caller).
+    pub(super) fn browser_page_origin(&mut self, pane: PaneId, done: JsDone) {
+        let params = json!({"expression": "location.origin", "returnByValue": true, "userGesture": false});
+        self.devtools_send_capped(pane, None, "Runtime.evaluate", &params, 4096, Box::new(move |app, pane, r| {
+            let r = r.and_then(|v| browser_world::evaluate_result(&v.to_string()));
+            if let Err(e) = &r {
+                log_js_failure(e);
+            }
+            done(app, pane, r)
+        }));
+    }
+
+    /// A script's JavaScript (`browser_eval_js`, only after the person allowed it for the page's
+    /// origin) in the page world of the main frame, awaiting the promise it returns. The answer
+    /// is JSON, `undefined` is null; neither the code nor the answer is ever logged, only the
+    /// kind of a failure.
+    pub(super) fn browser_page_script(&mut self, pane: PaneId, expression: &str, done: JsDone) {
+        let params = json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": false});
+        self.devtools_send(pane, None, "Runtime.evaluate", &params, Box::new(move |app, pane, r| {
+            let r = r.and_then(|v| browser_world::evaluate_result(&v.to_string()));
+            if let Err(e) = &r {
+                log_js_failure(e);
+            }
+            done(app, pane, r)
+        }));
+    }
+
     /// The page-world runner of later plans: no bridge, no secret, no argument.
     pub(super) fn browser_page_call(&mut self, pane: PaneId, body: &str, args: Value, done: JsDone) {
         let Some(done) = self.seam_intercept(pane, super::browser_test_seam::Runner::Page, body, done) else { return };

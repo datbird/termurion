@@ -1100,7 +1100,7 @@ impl App {
     /// A tab of the current window: pane frames in window pixels, grids from each pane's own
     /// screen, names as the tab bar shows them, and the tmux window and client of its active
     /// pane.
-    fn api_tab(&self, tab: &super::Tab, titles: bool) -> api_model::ApiTab {
+    pub(super) fn api_tab(&self, tab: &super::Tab, titles: bool) -> api_model::ApiTab {
         use alacritty_terminal::grid::Dimensions;
         let rects: std::collections::HashMap<_, _> = self.visible(tab).into_iter().collect();
         let session = |p: crate::layout::PaneId| api_model::ApiSession {

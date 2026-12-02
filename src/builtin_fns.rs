@@ -53,7 +53,7 @@ const fn m(on: On, name: &'static str, args: &'static [(&'static str, Ty)], opti
 /// The ported built-ins (`BIF:164-183`, `PS:815`, `PTYTab.m:335`, and the objects'
 /// `objectMethodRegistry`). The session id default is `iTermVariableKeySessionID` ("id"),
 /// the tab id's `iTermVariableKeyTabID` ("id").
-static CATALOG: [Builtin; 25] = [
+static CATALOG: [Builtin; 29] = [
     f("add_clipping", &[("type", Ty::Str), ("title", Ty::Str), ("detail", Ty::Str)], &[], &[("session", "id")], Some("[add_clipping]")),
     f("archive_clippings", &[], &[], &[("session", "id")], Some("[archive_clippings]")),
     f("count", &[("array", Ty::Array)], &[], &[], None),
@@ -90,6 +90,10 @@ static CATALOG: [Builtin; 25] = [
     f("get_background_task_count", &[], &[], &[("session_id", "id")], None),
     f("get_status", &[], &[], &[("session_id", "id")], None),
     f("move_tab_to_window", &[], &[], &[("tab_id", "id")], Some("[move_tab_to_window]")),
+    // A value to show as text: any type, and a null (an unset `name?`) gives an empty string.
+    f("escape_html", &[("string", Ty::Any)], &["string"], &[], None),
+    f("move_session", &[("session", Ty::Str), ("destination", Ty::Str), ("vertical", Ty::Num), ("before", Ty::Num)], &[], &[], Some("[move_session]")),
+    f("move_session_beside", &[("session", Ty::Str), ("destination", Ty::Str), ("side", Ty::Str)], &[], &[], Some("[move_session_beside]")),
     m(On::Session, "set_name", &[("name", Ty::Str)], &[], Some("[set_name]")),
     m(On::Session, "run_tmux_command", &[("command", Ty::Str)], &[], Some("[run_tmux_command]")),
     m(On::Session, "set_status_bar_component_unread_count", &[("identifier", Ty::Str), ("count", Ty::Num)], &[], Some("[set_status_bar_component_unread_count]")),
@@ -97,6 +101,7 @@ static CATALOG: [Builtin; 25] = [
     m(On::Session, "get_coprocess", &[], &[], None),
     m(On::Session, "run_coprocess", &[("commandLine", Ty::Str), ("mute", Ty::Num)], &["mute"], Some("[run_coprocess]")),
     m(On::Session, "get_time_offset", &[], &[], None),
+    m(On::Session, "browser_eval_js", &[("js", Ty::Str)], &[], Some("[browser_eval_js]")),
     m(On::Tab, "set_title", &[("title", Ty::Str)], &[], Some("[set_title]")),
     m(On::Tab, "select_pane_in_direction", &[("direction", Ty::Str)], &[], Some("[select_pane_in_direction]")),
     m(On::Window, "set_title", &[("title", Ty::Str)], &[], Some("[set_title]")),
@@ -246,6 +251,166 @@ pub fn with_alpha(color: &str, alpha: f64) -> Result<Value, String> {
     let byte = |v: u16| (f64::from(v) / 65535.0 * 255.0 + 1e-9) as u8;
     let a = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
     Ok(Value::String(format!("#{:02x}{:02x}{:02x}{a:02x}", byte(c[0]), byte(c[1]), byte(c[2]))))
+}
+
+/// `iterm2.escape_html(string:)` (`BF/EscapeHTMLBuiltInFunction.swift`, iTerm2 3c658db0b): the
+/// characters HTML gives a meaning become entities, so a value can sit in lightweight HTML
+/// without being read as markup. Any value is shown as plain interpolation shows it; null or
+/// nothing is an empty string.
+pub fn escape_html(v: Option<&Value>) -> Value {
+    let text = v.map(expr::to_text).unwrap_or_default();
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    Value::String(out)
+}
+
+// `move_session` and `move_session_beside` (`BF/MoveSessionBuiltInFunction.swift`, adc5b788e).
+pub const MOVE_INVALID_ARGUMENT: &str = "Invalid argument";
+pub const MOVE_INVALID_SESSION_ID: &str = "Invalid session ID";
+pub const MOVE_INCOMPATIBLE: &str = "Sessions are not compatible";
+pub const MOVE_NO_TAB: &str = "Session has no tab";
+pub const MOVE_LOCKED: &str = "Can't move locked session";
+pub const MOVE_INVALID_SIDE: &str = "The side must be left, right, above, or below";
+
+/// Where `move_session` puts the moved session. For a horizontal split `before: true` puts it
+/// below the destination, the opposite of what the docs say; scripts may depend on that, so it
+/// is kept as it always was and `move_session_beside` is the one to use.
+pub fn move_session_half(vertical: bool, before: bool) -> crate::pane_move::Half {
+    use crate::pane_move::Half;
+    match (vertical, before) {
+        (false, false) => Half::North,
+        (false, true) => Half::South,
+        (true, false) => Half::East,
+        (true, true) => Half::West,
+    }
+}
+
+/// The half of the destination a `move_session_beside` side names.
+pub fn move_session_side(side: &str) -> Option<crate::pane_move::Half> {
+    use crate::pane_move::Half;
+    match side {
+        "left" => Some(Half::West),
+        "right" => Some(Half::East),
+        "above" => Some(Half::North),
+        "below" => Some(Half::South),
+        _ => None,
+    }
+}
+
+// `browser_eval_js(js:)` (`PTYSession.m` browserEvalJS, iTerm2 2c11be0df 57695ac60). The first
+// use on an origin asks, and the answer is remembered per origin. Only http and https pages
+// can be scripted, and the page's own `location.origin` names the origin (never the URL a
+// pending navigation points to).
+
+/// The warning identifier prefix, so a remembered answer is `NoSyncBrowserJavaScriptAllowed_<origin>`.
+pub const EVAL_JS_ID_PREFIX: &str = "NoSyncBrowserJavaScriptAllowed_";
+/// Errors a script sees.
+pub const EVAL_JS_NOT_BROWSER: &str = "browser_eval_js is only supported in browser sessions.";
+pub const EVAL_JS_NOT_WEB_PAGE: &str = "browser_eval_js requires an http or https page.";
+pub const EVAL_JS_DENIED: &str = "The user denied permission to run JavaScript.";
+pub const EVAL_JS_CLOSED: &str = "The browser session closed before the JavaScript could run.";
+pub const EVAL_JS_MOVED: &str = "The page changed before the JavaScript could run.";
+/// The most JavaScript one call may carry (Termurion's bound).
+pub const EVAL_JS_MAX: usize = 1 << 20;
+pub const EVAL_JS_TOO_BIG: &str = "The JavaScript is too long.";
+
+/// Why `browser_eval_js` cannot run on this OS: the browser engine is WebView2, so Linux and
+/// macOS say "Browser is not available on <OS> yet".
+pub fn eval_js_unavailable() -> Option<String> {
+    crate::platform::browser::available().err().map(|u| u.to_string())
+}
+
+/// The origin of a page as the page names it (`location.origin`): scheme, host and a port that is
+/// not the scheme's own, lowercased, nothing else. None for any other scheme, an opaque origin
+/// ("null"), a user name, a path or anything not shaped like an origin, so one approval never
+/// covers more than one scheme, host and port.
+pub fn js_origin(text: &str) -> Option<String> {
+    let (scheme, rest) = text.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default_port = match scheme.as_str() {
+        "https" => 443,
+        "http" => 80,
+        _ => return None,
+    };
+    let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
+        let (addr, tail) = v6.split_once(']')?;
+        if addr.is_empty() || !addr.chars().all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.') {
+            return None;
+        }
+        let port = match tail {
+            "" => None,
+            t => Some(t.strip_prefix(':')?),
+        };
+        (format!("[{}]", addr.to_ascii_lowercase()), port)
+    } else {
+        let (host, port) = match rest.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (rest, None),
+        };
+        if host.is_empty() || host.len() > 253 || !host.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_') {
+            return None;
+        }
+        (host.to_ascii_lowercase(), port)
+    };
+    let port = match port {
+        None | Some("") => default_port,
+        Some(p) if p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()) => p.parse::<u32>().ok().filter(|n| (1..=65535).contains(n))?,
+        Some(_) => return None,
+    };
+    Some(if port == default_port { format!("{scheme}://{host}") } else { format!("{scheme}://{host}:{port}") })
+}
+
+/// The warning that asks whether scripts may run JavaScript on `origin`: OK then Cancel, remembered
+/// permanently under `NoSyncBrowserJavaScriptAllowed_<origin>`. A remembered selection of OK means
+/// allowed; a Cancel is never remembered, so a refusal is asked again next time.
+pub fn eval_js_spec(origin: &str, script: &str) -> crate::warnings::Spec {
+    crate::warnings::Spec {
+        id: Some(format!("{EVAL_JS_ID_PREFIX}{origin}")),
+        kind: crate::warnings::Kind::Permanent,
+        heading: format!("{script} wants to run JavaScript in this browser session."),
+        text: format!("Allow scripts to read and control pages on {origin}?"),
+        labels: vec!["OK".to_string(), "Cancel".to_string()],
+        cancel: Some(1),
+        never_remember: Vec::new(),
+    }
+}
+
+/// What an answered prompt does. The call only goes ahead when the person chose OK and the script
+/// is still waiting: a prompt answered after the script's call timed out (its token is gone)
+/// runs nothing and remembers nothing, so a script that retried never acts twice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EvalAnswer {
+    pub remember: bool,
+    pub run: bool,
+}
+
+pub fn eval_js_answer(waiting: bool, index: usize, checked: bool) -> EvalAnswer {
+    EvalAnswer { remember: waiting && checked, run: waiting && index == 0 }
+}
+
+/// The JavaScript a call runs in the page world: an async function body (it may `await` and
+/// should `return` its value), run only if the page is still at `origin`, the one the person
+/// approved, checked in the same evaluation. Nothing but the origin literal is added to the body.
+pub fn eval_js_expression(origin: &str, js: &str) -> String {
+    let literal = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".to_string());
+    format!("(async function() {{\nif (location.origin !== {literal}) {{ throw new Error({moved}); }}\n{js}\n}})()", moved = serde_json::to_string(EVAL_JS_MOVED).unwrap_or_default())
+}
+
+/// `set_status_bar_component_unread_count` refuses a count below zero (iTerm2 7837941a9): the
+/// badge cannot show one, and the count would be kept for every later rebuild.
+pub const NEGATIVE_UNREAD_COUNT: &str = "The unread count must not be negative";
+
+pub fn unread_count_error(count: i64) -> Option<&'static str> {
+    (count < 0).then_some(NEGATIVE_UNREAD_COUNT)
 }
 
 /// `select_pane_in_direction`'s direction (`PTYTab.m:7927-7942`).
@@ -510,13 +675,137 @@ mod tests {
             "get_background_task_count",
             "get_status",
             "move_tab_to_window",
+            "escape_html",
+            "move_session",
+            "move_session_beside",
         ]
         .into_iter()
         .map(|n| (On::Function, n))
-        .chain(["set_name", "run_tmux_command", "set_status_bar_component_unread_count", "stop_coprocess", "get_coprocess", "run_coprocess", "get_time_offset"].into_iter().map(|n| (On::Session, n)))
+        .chain(["set_name", "run_tmux_command", "set_status_bar_component_unread_count", "stop_coprocess", "get_coprocess", "run_coprocess", "get_time_offset", "browser_eval_js"].into_iter().map(|n| (On::Session, n)))
         .chain([(On::Tab, "set_title"), (On::Tab, "select_pane_in_direction"), (On::Window, "set_title")])
         .collect();
         assert_eq!(names, want);
+    }
+
+    #[test]
+    fn escape_html_follows_iterm2() {
+        assert_eq!(escape_html(Some(&json!("<b>\"Tom\" & 'Jerry'</b>"))), json!("&lt;b&gt;&quot;Tom&quot; &amp; &#39;Jerry&#39;&lt;/b&gt;"));
+        // A null (an unset `name?`), or no value, is empty; a number shows as interpolation shows it.
+        assert_eq!(escape_html(Some(&Value::Null)), json!(""));
+        assert_eq!(escape_html(None), json!(""));
+        assert_eq!(escape_html(Some(&json!(3))), json!("3"));
+        assert_eq!(escape_html(Some(&json!("&amp;"))), json!("&amp;amp;"));
+        // The one argument is optional and any type.
+        assert!(find(On::Function, "iterm2.escape_html()").is_some());
+        assert!(type_check(find(On::Function, "iterm2.escape_html(string)").unwrap(), &args(&[("string", json!([1]))])).is_ok());
+    }
+
+    #[test]
+    fn moving_a_session_follows_iterm2() {
+        use crate::pane_move::Half;
+        // `move_session` is frozen: before puts a horizontal split's session below.
+        assert_eq!([move_session_half(false, false), move_session_half(false, true), move_session_half(true, false), move_session_half(true, true)], [Half::North, Half::South, Half::East, Half::West]);
+        assert_eq!([move_session_side("left"), move_session_side("right"), move_session_side("above"), move_session_side("below")], [Some(Half::West), Some(Half::East), Some(Half::North), Some(Half::South)]);
+        assert_eq!(move_session_side("Left"), None);
+        assert_eq!(move_session_side(""), None);
+        let beside = find(On::Function, "iterm2.move_session_beside(destination,session,side)").expect("move_session_beside");
+        assert!(beside.args.iter().all(|(n, _)| !beside.optional.contains(n)));
+        assert!(find(On::Function, "iterm2.move_session_beside(destination,session)").is_none());
+        assert_eq!(find(On::Function, "iterm2.move_session(before,destination,session,vertical)").map(|b| b.name), Some("move_session"));
+    }
+
+    #[test]
+    fn eval_js_origins_are_exact() {
+        assert_eq!(js_origin("https://example.com").as_deref(), Some("https://example.com"));
+        assert_eq!(js_origin("HTTPS://Example.COM:443").as_deref(), Some("https://example.com"));
+        assert_eq!(js_origin("http://example.com:80").as_deref(), Some("http://example.com"));
+        assert_eq!(js_origin("https://example.com:8443").as_deref(), Some("https://example.com:8443"));
+        assert_eq!(js_origin("http://[::1]:3000").as_deref(), Some("http://[::1]:3000"));
+        assert_eq!(js_origin("https://[2001:DB8::1]").as_deref(), Some("https://[2001:db8::1]"));
+        // Only web pages: a blank page, a file, an opaque origin, Termurion's own pages.
+        for no in ["null", "about:blank", "file:///etc/hosts", "ftp://example.com", "javascript://x", "termurion://settings", "chrome://version", "data:text/html,x", "", "https://", "https://:80"] {
+            assert_eq!(js_origin(no), None, "{no}");
+        }
+        // Anything that is not only scheme, host and port.
+        for no in ["https://example.com/path", "https://user@example.com", "https://example.com?x", "https://exa mple.com", "https://example.com:0", "https://example.com:65536", "https://example.com:80a", "https://[::1]x", "https://[]", "https://[zz]", "https://example.com\n"] {
+            assert_eq!(js_origin(no), None, "{no:?}");
+        }
+        // Another scheme or port is another origin, so another answer.
+        assert_ne!(js_origin("http://example.com"), js_origin("https://example.com"));
+        assert_ne!(js_origin("https://example.com:8443"), js_origin("https://example.com"));
+    }
+
+    /// An answer is asked once per origin: remembered under its own key, never shared with another
+    /// scheme, host or port, and a Cancel is never remembered.
+    #[test]
+    fn eval_js_asks_once_per_origin() {
+        use crate::warnings::{self, Preempt};
+        let mut g = crate::globals::Globals::empty(std::path::Path::new("unused.toml"));
+        let a = eval_js_spec("https://a.example", "A script");
+        assert_eq!(a.id.as_deref(), Some("NoSyncBrowserJavaScriptAllowed_https://a.example"));
+        assert_eq!((a.labels.as_slice(), a.heading.as_str(), a.text.as_str()), (&["OK".to_string(), "Cancel".to_string()][..], "A script wants to run JavaScript in this browser session.", "Allow scripts to read and control pages on https://a.example?"));
+        assert_eq!(warnings::preempt(&a, &g, 0.0, false), Preempt::Show, "the first use asks");
+        // Cancel, even with the box checked, is not kept.
+        warnings::remember(&a, &mut g, 1, true, 0.0);
+        assert_eq!(warnings::preempt(&a, &g, 0.0, false), Preempt::Show);
+        // OK with the box checked is kept for good: the next call is answered, never shown.
+        warnings::remember(&a, &mut g, 0, true, 0.0);
+        assert_eq!(warnings::preempt(&a, &g, 5.0e9, false), Preempt::Answer(0));
+        // OK without the box is a one-off.
+        let b = eval_js_spec("https://b.example", "A script");
+        warnings::remember(&b, &mut g, 0, false, 0.0);
+        assert_eq!(warnings::preempt(&b, &g, 0.0, false), Preempt::Show);
+        // The same host over plain HTTP, or on another port, is another origin.
+        for other in ["http://a.example", "https://a.example:8443", "https://sub.a.example"] {
+            assert_eq!(warnings::preempt(&eval_js_spec(other, "x"), &g, 0.0, false), Preempt::Show, "{other}");
+        }
+        // The stored key is the identifier itself.
+        assert_eq!(g.get("NoSyncBrowserJavaScriptAllowed_https://a.example"), Some(toml::Value::Boolean(true)));
+    }
+
+    /// A prompt answered after the script gave up (its call timed out) never runs the JavaScript
+    /// and never records the answer.
+    #[test]
+    fn eval_js_refuses_after_a_timeout_answer() {
+        assert_eq!(eval_js_answer(true, 0, false), EvalAnswer { remember: false, run: true });
+        assert_eq!(eval_js_answer(true, 0, true), EvalAnswer { remember: true, run: true });
+        assert_eq!(eval_js_answer(true, 1, true), EvalAnswer { remember: true, run: false }, "Cancel runs nothing");
+        assert_eq!(eval_js_answer(false, 0, true), EvalAnswer { remember: false, run: false });
+        assert_eq!(eval_js_answer(false, 0, false), EvalAnswer { remember: false, run: false });
+        // The close button answers Cancel's index, so it is a refusal as well.
+        let labels = ["OK", "Cancel"];
+        assert!(!eval_js_answer(true, crate::prompt_ui::close_index(&labels), false).run);
+    }
+
+    #[test]
+    fn eval_js_reports_no_browser_on_unix() {
+        let got = eval_js_unavailable();
+        if crate::platform::OS_NAME == "Windows" {
+            assert_eq!(got, None, "WebView2 is there");
+        } else {
+            assert_eq!(got, Some(format!("Browser is not available on {} yet", crate::platform::OS_NAME)));
+        }
+        // It is a method of a session, with the one required argument.
+        let b = find(On::Session, "iterm2.browser_eval_js(js)").expect("browser_eval_js");
+        assert!(find(On::Session, "iterm2.browser_eval_js()").is_none() && find(On::Function, "iterm2.browser_eval_js(js)").is_none());
+        assert_eq!(b.placeholder, Some("[browser_eval_js]"));
+    }
+
+    #[test]
+    fn eval_js_runs_only_at_the_approved_origin() {
+        let e = eval_js_expression("https://a.example", "return await fetch('/x').then(r => r.status);");
+        assert!(e.starts_with("(async function() {\nif (location.origin !== \"https://a.example\") { throw new Error("));
+        assert!(e.contains("\nreturn await fetch('/x')") && e.ends_with("\n})()"));
+        // The guard is before the script's own text.
+        assert!(e.find("location.origin").unwrap() < e.find("fetch").unwrap());
+    }
+
+    #[test]
+    fn a_negative_unread_count_is_refused() {
+        assert_eq!(unread_count_error(-1), Some("The unread count must not be negative"));
+        assert_eq!(unread_count_error(i64::MIN), Some(NEGATIVE_UNREAD_COUNT));
+        assert_eq!((unread_count_error(0), unread_count_error(7)), (None, None));
+        assert_eq!(NO_SUCH_TAB, "No such tab");
     }
 
     #[test]
@@ -568,7 +857,7 @@ mod tests {
         let b = find(On::Session, "iterm2.get_time_offset()").expect("get_time_offset");
         assert!(b.args.is_empty() && b.placeholder.is_none() && b.defaults.is_empty());
         assert!(find(On::Function, "iterm2.get_time_offset()").is_none(), "a session method");
-        assert_eq!(catalog().len(), 25);
+        assert_eq!(catalog().len(), 29);
     }
 
     /// A script's run_tmux_command that tmux will never answer fails at once, and a session that is

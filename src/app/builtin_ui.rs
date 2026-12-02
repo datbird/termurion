@@ -17,6 +17,7 @@ use crate::expr::{Failure, Value};
 use crate::layout::PaneId;
 use crate::prompt_ui::{ConfirmResult, ConfirmWindow, PromptResult, PromptWindow};
 use crate::script_eval::HostOutcome;
+use crate::warnings::{Preempt, Spec};
 
 /// A dialog waiting to open: `alert`'s (`BF/iTermAlertBuiltInFunction.m:22-76`) or
 /// `get_string`'s (`:80-140`), with the token its answer is delivered under.
@@ -24,6 +25,23 @@ use crate::script_eval::HostOutcome;
 pub(super) enum Dialog {
     Alert { token: u64, title: String, subtitle: String, buttons: Vec<String> },
     Text { token: u64, title: String, subtitle: String, placeholder: String, default: String },
+    /// `browser_eval_js`'s question: may scripts run JavaScript on this origin? `remembered` is the
+    /// saved answer's label when Always show alerts with remembered selections puts it back up.
+    Consent { token: u64, spec: Spec, remembered: Option<String>, run: EvalJs },
+}
+
+/// A script's JavaScript waiting on the person's answer. Its Debug never shows the code.
+#[derive(Clone, PartialEq)]
+pub(super) struct EvalJs {
+    pub(super) pane: PaneId,
+    pub(super) origin: String,
+    js: String,
+}
+
+impl std::fmt::Debug for EvalJs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "EvalJs({} bytes for {})", self.js.len(), self.origin)
+    }
 }
 
 /// The most identifiers `set_status_bar_component_unread_count` keeps, app-wide and per
@@ -37,6 +55,7 @@ pub(super) const DIALOG_DROPPED: &str = "Too many dialogs were waiting, so this 
 pub(super) enum Open {
     Alert { window: ConfirmWindow, token: u64, buttons: Vec<String> },
     Text { window: PromptWindow, token: u64 },
+    Consent { window: ConfirmWindow, token: u64, spec: Spec, remembered: bool, run: EvalJs },
 }
 
 /// The buttons of an alert: the strings among `buttons`, else NSAlert's lone OK.
@@ -98,11 +117,11 @@ impl App {
     /// (`iTermObject.m:73-91`). A synchronous evaluation cannot wait, so a built-in that
     /// waits for an answer answers null there without acting.
     pub(super) fn builtin(&mut self, b: &'static Builtin, args: BTreeMap<String, Value>, receiver: Option<(On, u64)>, side_effects: bool, sync: bool) -> HostOutcome {
-        if !side_effects && receiver.is_none()
+        if !side_effects && (receiver.is_none() || b.name == "browser_eval_js")
             && let Some(p) = b.placeholder {
                 return HostOutcome::Done(json!(p));
             }
-        let waits = matches!((b.on, b.name), (On::Function, "alert" | "get_string" | "move_tab_to_window") | (On::Session, "run_tmux_command" | "get_time_offset"));
+        let waits = matches!((b.on, b.name), (On::Function, "alert" | "get_string" | "move_tab_to_window") | (On::Session, "run_tmux_command" | "get_time_offset" | "browser_eval_js"));
         if sync && waits {
             return HostOutcome::Done(Value::Null);
         }
@@ -141,7 +160,7 @@ impl App {
     }
 
     /// A token for a built-in's later answer.
-    fn builtin_token(&mut self) -> u64 {
+    pub(super) fn builtin_token(&mut self) -> u64 {
         let token = self.script_next;
         self.script_next += 1;
         token
@@ -311,6 +330,9 @@ impl App {
             "set_status_bar_component_unread_count" => {
                 let id = str_arg(args, "identifier").unwrap_or_default().to_string();
                 let n = count_arg(args);
+                if let Some(why) = bf::unread_count_error(n) {
+                    return failed(why);
+                }
                 // A new identifier past the cap is ignored (a trigger could pass one per match).
                 if self.unread_counts.contains_key(&id) || self.unread_counts.len() < MAX_UNREAD_IDS {
                     self.unread_counts.insert(id, n);
@@ -320,7 +342,112 @@ impl App {
                 HostOutcome::Done(Value::Null)
             }
             "move_tab_to_window" => self.builtin_move_tab(args),
+            "escape_html" => HostOutcome::Done(bf::escape_html(args.get("string"))),
+            "move_session" | "move_session_beside" => self.builtin_move_session(name, args),
             _ => HostOutcome::Done(Value::Null),
+        }
+    }
+
+    /// `move_session` (`vertical`, `before`) and `move_session_beside` (`side`): the session goes
+    /// beside the destination, with iTerm2's errors in its order (`MoveSessionBuiltInFunction`).
+    fn builtin_move_session(&mut self, name: &str, args: &BTreeMap<String, Value>) -> HostOutcome {
+        let flag = |n: &str| args.get(n).and_then(|v| v.as_bool().or_else(|| v.as_f64().map(|f| f != 0.0)));
+        let (Some(session), Some(destination)) = (str_arg(args, "session"), str_arg(args, "destination")) else { return failed(bf::MOVE_INVALID_ARGUMENT) };
+        let half = if name == "move_session" {
+            let (Some(vertical), Some(before)) = (flag("vertical"), flag("before")) else { return failed(bf::MOVE_INVALID_ARGUMENT) };
+            bf::move_session_half(vertical, before)
+        } else {
+            let Some(side) = str_arg(args, "side") else { return failed(bf::MOVE_INVALID_ARGUMENT) };
+            let Some(half) = bf::move_session_side(side) else { return failed(bf::MOVE_INVALID_SIDE) };
+            half
+        };
+        let ids = self.api_ids();
+        let find = |s: &str| s.parse::<u64>().ok().filter(|p| p.to_string() == s && ids.pane_tab(*p).is_some());
+        let (Some(source), Some(dest)) = (find(session), find(destination)) else { return failed(bf::MOVE_INVALID_SESSION_ID) };
+        match self.script_move_session(source, dest, half) {
+            Ok(()) => HostOutcome::Done(Value::Null),
+            Err(why) => failed(why),
+        }
+    }
+
+    /// `browser_eval_js` (`PTYSession.m`, iTerm2 2c11be0df 57695ac60): the page's origin first,
+    /// then the person's say on it (asked once per origin, `NoSyncBrowserJavaScriptAllowed_<origin>`),
+    /// then the script's code in the page world. The answer comes later, under the call's token; a
+    /// call that timed out meanwhile (its token is gone) is never acted on.
+    fn builtin_eval_js(&mut self, pane: PaneId, args: &BTreeMap<String, Value>) -> HostOutcome {
+        if let Some(why) = bf::eval_js_unavailable() {
+            return failed(&why);
+        }
+        let js = str_arg(args, "js").unwrap_or_default();
+        if js.len() > bf::EVAL_JS_MAX {
+            return failed(bf::EVAL_JS_TOO_BIG);
+        }
+        if !self.browser_views.contains_key(&pane) {
+            return failed(bf::EVAL_JS_NOT_BROWSER);
+        }
+        let token = self.builtin_token();
+        let js = js.to_string();
+        self.browser_page_origin(pane, Box::new(move |app, pane, r| app.eval_js_origin(token, pane, js, r)));
+        HostOutcome::Started(token)
+    }
+
+    fn eval_js_failed(&mut self, token: u64, why: &str) {
+        self.api_rpc_done.push_back((token, Err(Failure::plain(why))));
+    }
+
+    /// The page named its origin: judge it, then allow, refuse or ask.
+    fn eval_js_origin(&mut self, token: u64, pane: PaneId, js: String, r: Result<Value, String>) {
+        if !self.script_tokens.contains_key(&token) {
+            return;
+        }
+        let origin = match &r {
+            Ok(Value::String(s)) => bf::js_origin(s),
+            _ => None,
+        };
+        let Some(origin) = origin else {
+            let why = if r.as_ref().is_err_and(|e| e.as_str() == "no view") { bf::EVAL_JS_CLOSED } else { bf::EVAL_JS_NOT_WEB_PAGE };
+            return self.eval_js_failed(token, why);
+        };
+        let run = EvalJs { pane, origin, js };
+        let spec = bf::eval_js_spec(&run.origin, "A script");
+        match self.warning_preempt(&spec) {
+            // A remembered answer is the answer: OK runs it, anything else refuses.
+            Preempt::Answer(i) => self.eval_js_decided(token, run, bf::eval_js_answer(true, i, false).run),
+            Preempt::Show => self.queue_dialog(Dialog::Consent { token, spec, remembered: None, run }),
+            Preempt::ShowRemembered { saved_label } => self.queue_dialog(Dialog::Consent { token, spec, remembered: Some(saved_label), run }),
+        }
+    }
+
+    /// The person (or a remembered answer) said yes or no.
+    fn eval_js_decided(&mut self, token: u64, run: EvalJs, allowed: bool) {
+        if !self.script_tokens.contains_key(&token) {
+            return;
+        }
+        if !allowed {
+            return self.eval_js_failed(token, bf::EVAL_JS_DENIED);
+        }
+        // The session may have closed while the prompt was up.
+        if !self.browser_views.contains_key(&run.pane) {
+            return self.eval_js_failed(token, bf::EVAL_JS_CLOSED);
+        }
+        let expression = bf::eval_js_expression(&run.origin, &run.js);
+        self.browser_page_script(run.pane, &expression, Box::new(move |app, _, r| app.api_rpc_done.push_back((token, r.map_err(Failure::plain)))));
+    }
+
+    /// A shown prompt was answered with button `index`.
+    fn eval_js_prompt_answered(&mut self, token: u64, spec: Spec, remembered: bool, run: EvalJs, index: usize, checked: bool) {
+        // "Permanently Forget Saved Selection" asks again, now without the saved answer.
+        if remembered && index == spec.labels.len() {
+            self.warning_window_answered(&spec, true, index, checked);
+            return self.queue_dialog(Dialog::Consent { token, spec, remembered: None, run });
+        }
+        let waiting = self.script_tokens.contains_key(&token);
+        let answer = bf::eval_js_answer(waiting, index, checked);
+        if answer.remember {
+            self.warning_answered(&spec, index, true);
+        }
+        if waiting {
+            self.eval_js_decided(token, run, answer.run);
         }
     }
 
@@ -349,14 +476,15 @@ impl App {
         self.redraw();
     }
 
-    /// `move_tab_to_window` (`BF/iTermMoveTabToWindowBuiltInFunction.m`): no `tab_id` is "No
-    /// such tab"; an id naming no tab finds no window ("Tab has no window", as iTerm2's nil
-    /// tab does); the window's only tab stays. The answer is the new window's id, once the
+    /// `move_tab_to_window` (`BF/iTermMoveTabToWindowBuiltInFunction.m`): no `tab_id`, or an id
+    /// naming no tab, is "No such tab" (iTerm2 0466d672d); a tab in no window is "Tab has no
+    /// window"; the window's only tab stays. The answer is the new window's id, once the
     /// window opens.
     fn builtin_move_tab(&mut self, args: &BTreeMap<String, Value>) -> HostOutcome {
         let Some(id) = args.get("tab_id").and_then(id_text) else { return failed(bf::NO_SUCH_TAB) };
         let ids = self.api_ids();
-        let Some((tab, k)) = ids.tab_by_id(&id).and_then(|t| Some((t, ids.tab_window(t)?))) else { return failed(bf::TAB_HAS_NO_WINDOW) };
+        let Some(tab) = ids.tab_by_id(&id) else { return failed(bf::NO_SUCH_TAB) };
+        let Some(k) = ids.tab_window(tab) else { return failed(bf::TAB_HAS_NO_WINDOW) };
         if !self.window_id_of_key(k).is_some_and(|w| self.enter(w)) {
             return failed(bf::TAB_HAS_NO_WINDOW);
         }
@@ -447,6 +575,9 @@ impl App {
             "set_status_bar_component_unread_count" => {
                 let id = str_arg(args, "identifier").unwrap_or_default().to_string();
                 let n = count_arg(args);
+                if let Some(why) = bf::unread_count_error(n) {
+                    return failed(why);
+                }
                 let key = (pane, id);
                 if self.unread_session_counts.contains_key(&key) || self.unread_session_counts.keys().filter(|(p, _)| *p == pane).count() < MAX_UNREAD_IDS {
                     self.unread_session_counts.insert(key, n);
@@ -471,6 +602,7 @@ impl App {
                 self.ssh_apply(pane);
                 HostOutcome::Started(token)
             }
+            "browser_eval_js" => self.builtin_eval_js(pane, args),
             "stop_coprocess" => {
                 let running = self.panes.get(&pane).is_some_and(|p| p.coprocess_command().is_some());
                 if running {
@@ -558,6 +690,10 @@ impl App {
             Dialog::Text { title, subtitle, placeholder, default, .. } => {
                 PromptWindow::open(event_loop, &g.shared(), &title, &subtitle, &default).map(|w| Open::Text { window: w.with_hint(&placeholder).ok_only(), token })
             }
+            Dialog::Consent { spec, remembered, run, .. } => {
+                let underline = self.globals.bool("AlertsIndicateShortcuts");
+                super::warnings_app::open_warning(event_loop, &g.shared(), &spec, remembered.as_deref(), underline).map(|window| Open::Consent { window, token, spec, remembered: remembered.is_some(), run })
+            }
         };
         match opened {
             Ok(open) => self.script_dialog = Some(open),
@@ -572,6 +708,28 @@ impl App {
     /// `alert_closed`'s); a text dialog with the field's text whatever closes it. False for
     /// other windows.
     pub(super) fn script_dialog_event(&mut self, window: WindowId, event: &WindowEvent) -> bool {
+        // The JavaScript prompt: a button (closing is Cancel) answers it.
+        if let Some(Open::Consent { window: w, .. }) = self.script_dialog.as_mut()
+            && w.id() == window
+        {
+            let answer = match event {
+                WindowEvent::CloseRequested => w.close_answer(),
+                WindowEvent::RedrawRequested => w.redraw(),
+                other => {
+                    w.event(other);
+                    ConfirmResult::Open
+                }
+            };
+            let (index, checked) = match answer {
+                ConfirmResult::Open => return true,
+                ConfirmResult::Action { index, suppress } => (index, suppress),
+                ConfirmResult::Cancel | ConfirmResult::Ok { .. } => (usize::MAX, false),
+            };
+            if let Some(Open::Consent { token, spec, remembered, run, .. }) = self.script_dialog.take() {
+                self.eval_js_prompt_answered(token, spec, remembered, run, index, checked);
+            }
+            return true;
+        }
         let answer = match self.script_dialog.as_mut() {
             Some(Open::Alert { window: w, token, buttons }) if w.id() == window => {
                 let value = match event {
@@ -614,7 +772,7 @@ impl App {
 
 fn dialog_token(d: &Dialog) -> u64 {
     match d {
-        Dialog::Alert { token, .. } | Dialog::Text { token, .. } => *token,
+        Dialog::Alert { token, .. } | Dialog::Text { token, .. } | Dialog::Consent { token, .. } => *token,
     }
 }
 
@@ -628,6 +786,53 @@ mod tests {
 
     fn background_tasks_arg(args: &BTreeMap<String, Value>) -> Option<i64> {
         args.get("background_tasks").and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+    }
+
+    /// The body of `fn name(` in this file's own code.
+    fn body(name: &str) -> &'static str {
+        let src = include_str!("builtin_ui.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        let at = prod.find(&format!("fn {name}(")).unwrap();
+        let rest = &prod[at..];
+        let end = ["\n    fn ", "\n    pub(super) fn "].iter().filter_map(|p| rest[1..].find(p)).min().map_or(rest.len(), |e| e + 1);
+        &rest[..end]
+    }
+
+    /// `browser_eval_js` goes through every gate, in order, before any JavaScript is sent, and a
+    /// call that timed out is never acted on (its token is gone).
+    #[test]
+    fn browser_eval_js_runs_only_after_its_gates() {
+        let call = body("builtin_eval_js");
+        let at = |needle: &str| call.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(at("eval_js_unavailable()") < at("EVAL_JS_MAX") && at("EVAL_JS_MAX") < at("browser_views.contains_key") && at("browser_views.contains_key") < at("browser_page_origin"));
+        assert!(!call.contains("browser_page_script"), "no JavaScript before the origin and the person's say");
+        let origin = body("eval_js_origin");
+        assert!(origin.contains("script_tokens.contains_key(&token)") && origin.contains("bf::js_origin") && origin.contains("warning_preempt"));
+        assert!(!origin.contains("browser_page_script"));
+        let decided = body("eval_js_decided");
+        assert!(decided.find("script_tokens.contains_key(&token)").unwrap() < decided.find("if !allowed").unwrap());
+        assert!(decided.find("EVAL_JS_DENIED").unwrap() < decided.find("browser_page_script").unwrap());
+        assert!(decided.contains("eval_js_expression(&run.origin"), "the origin the person approved is checked in the same evaluation");
+        // Only the prompt's answer can remember, and only while the script waits.
+        let answered = body("eval_js_prompt_answered");
+        assert!(answered.contains("let waiting = self.script_tokens.contains_key(&token)") && answered.contains("answer.remember") && answered.contains("if waiting"));
+        // A synchronous evaluation and one with side effects off never reach the page.
+        let run = body("builtin");
+        assert!(run.contains("\"browser_eval_js\"") && run.matches("browser_eval_js").count() >= 2);
+        // Neither the code nor an answer is ever written to a log here.
+        let all = [call, origin, decided, answered].concat();
+        for line in all.lines().filter(|l| l.contains("log!") || l.contains("println!") || l.contains("dlog!")) {
+            panic!("a log line in the browser_eval_js path: {line}");
+        }
+    }
+
+    /// `move_tab_to_window` names an unknown tab; a negative unread count is refused in both forms.
+    #[test]
+    fn script_calls_refuse_what_iterm2_refuses() {
+        let mv = body("builtin_move_tab");
+        assert!(mv.contains("let Some(tab) = ids.tab_by_id(&id) else { return failed(bf::NO_SUCH_TAB) }"));
+        let src = include_str!("builtin_ui.rs");
+        assert_eq!(src[..src.find("#[cfg(test)]").unwrap()].matches("bf::unread_count_error(n)").count(), 2, "the function and the session method");
     }
 
     #[test]

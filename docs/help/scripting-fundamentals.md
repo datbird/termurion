@@ -79,15 +79,20 @@ These are available without any script:
 | `iterm2.add_clipping(type, title, detail)` | Adds a clipping |
 | `iterm2.archive_clippings()` | Archives clippings |
 | `iterm2.move_tab_to_window()` | Moves the tab to its own window |
-| `iterm2.set_status_bar_component_unread_count(identifier, count)` | Sets a status bar count |
+| `iterm2.set_status_bar_component_unread_count(identifier, count)` | Sets a status bar count (not below zero) |
+| `iterm2.escape_html(string)` | Replaces `&`, `<`, `>`, `"` and `'` with entities, for lightweight HTML |
+| `iterm2.move_session_beside(session, destination, side)` | Moves a session to the left, right, above or below another |
+| `iterm2.move_session(session, destination, vertical, before)` | The older form of the same move, kept as it was |
 
-Some functions are methods on a session, tab, or window: `set_name`, `run_tmux_command`, `run_coprocess`, `stop_coprocess`, `get_coprocess`, and `get_time_offset` on a session; `set_title` and `select_pane_in_direction` on a tab; and `set_title` on a window.
+Some functions are methods on a session, tab, or window: `set_name`, `run_tmux_command`, `run_coprocess`, `stop_coprocess`, `get_coprocess`, `get_time_offset` and `browser_eval_js` on a session; `set_title` and `select_pane_in_direction` on a tab; and `set_title` on a window.
 
 ### Functions from scripts
 
 A [Python API](python-api.md) script can register functions with the `iterm2` Python package. Once registered, you can call them from the places above. The Scripting Inspector (open it from Scripts > Manage > Console > Inspector) lists the registered functions and the script that owns each one. It also lets you browse [variables](variables.md).
 
-Scripts can also register title providers, status bar components, and context menu items.
+Scripts can also register title providers, status bar components, and context menu items. A context menu item can name a `submenu` (items from any script that share a title are grouped under it) and a `visible_when` expression. The expression is read when the menu opens, in the clicked session's scope, and the item shows only for a true boolean or a nonzero number; a string (even "1"), an undefined variable or an error hides it, and it cannot call functions. To test a variable a shell may have set, compare it: `user.flag == 1`.
+
+`browser_eval_js(js)` runs a function body in the page of a browser session and returns its JSON result, or null when it returns nothing. The body may `await`. The first call for each website asks you, and "Remember my choice" keeps your answer for that website (its scheme, host and port). Only http and https pages can be scripted. It needs the browser engine, so on Linux and macOS it answers "Browser is not available on <OS> yet".
 
 ## Related
 

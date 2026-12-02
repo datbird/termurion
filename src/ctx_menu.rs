@@ -22,6 +22,52 @@ pub enum Row {
     Sep,
 }
 
+/// A script provider's menu item: its title and unique id, and the submenu it asks to be in.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Provider {
+    pub submenu: Option<String>,
+    pub title: String,
+    pub id: String,
+}
+
+impl Provider {
+    pub fn top(title: &str, id: &str) -> Provider {
+        Provider { submenu: None, title: title.to_string(), id: id.to_string() }
+    }
+}
+
+/// The provider items as menu rows (iTerm2 fe8cbff71): items that share a submenu title are
+/// grouped under one parent, in the order they come, and the top level (plain items and those
+/// parents) is sorted by title, ignoring case, keeping the order of equal ones.
+pub fn provider_rows(providers: &[Provider]) -> Vec<Row> {
+    let mut top: Vec<Row> = Vec::new();
+    let mut parents: Vec<(&str, usize)> = Vec::new();
+    for p in providers {
+        let row = item(&format!("provider.{}", p.id), &p.title, true);
+        let Some(title) = p.submenu.as_deref() else {
+            top.push(row);
+            continue;
+        };
+        match parents.iter().find(|(t, _)| *t == title) {
+            Some((_, at)) => {
+                if let Row::Sub { rows, .. } = &mut top[*at] {
+                    rows.push(row);
+                }
+            }
+            None => {
+                parents.push((title, top.len()));
+                top.push(Row::Sub { label: title.to_string(), rows: vec![row] });
+            }
+        }
+    }
+    let key = |r: &Row| match r {
+        Row::Item { label, .. } | Row::Sub { label, .. } => label.to_lowercase(),
+        Row::Sep => String::new(),
+    };
+    top.sort_by_cached_key(key);
+    top
+}
+
 /// A plain item.
 pub fn item(action: &str, label: &str, enabled: bool) -> Row {
     Row::Item { id: format!("{CTX_ID}{action}"), label: label.to_string(), enabled, checked: None, swatch: None }
@@ -148,7 +194,7 @@ pub struct Ctx {
     /// Smart Selection actions for the selection: title and whether each can run.
     pub actions: Vec<(String, bool)>,
     /// The script providers' items: title and unique id.
-    pub providers: Vec<(String, String)>,
+    pub providers: Vec<Provider>,
     pub layout_locked: bool,
     pub pane_locked: bool,
     pub tab_has_many: bool,
@@ -361,9 +407,7 @@ fn main_rows(m: &mut Vec<Row>, c: &Ctx) {
     if !c.providers.is_empty() {
         // addAPIProvidedMenuItems adds its own line first, then the caller adds one after.
         sep(m);
-        for (title, id) in &c.providers {
-            m.push(item(&format!("provider.{id}"), title, true));
-        }
+        m.extend(provider_rows(&c.providers));
         sep(m);
     }
     // CMH:583-594.
@@ -822,7 +866,7 @@ mod tests {
         c.has_coprocess = true;
         c.tmux_paused = Some(false);
         c.annotation_hidden = true;
-        c.providers = vec![("Mine".into(), "id1".into())];
+        c.providers = vec![Provider::top("Mine", "id1")];
         c.actions = vec![("Open \"x\"".into(), true)];
         let got = lines(&c);
         // CMH:612-636 Copy Link Address follows Copy (a plain URL says Copy URL, CMH:630).
@@ -923,5 +967,22 @@ mod tests {
         let c = Ctx { fx_profile: fx_profile_rows(&names, None), ..Ctx::default() };
         assert!(outline(&build(&c)).contains(&"FX Profile >".to_string()));
         assert!(!outline(&build(&Ctx::default())).contains(&"FX Profile >".to_string()));
+    }
+
+    #[test]
+    fn submenu_items_merge_by_title() {
+        let p = |sub: Option<&str>, title: &str, id: &str| Provider { submenu: sub.map(str::to_string), title: title.into(), id: id.into() };
+        // Two scripts share "Tools"; the parent sorts among the plain items by title, ignoring case.
+        let rows = provider_rows(&[p(Some("Tools"), "Beta", "s1.b"), p(None, "zed", "s3.z"), p(Some("Tools"), "Alpha", "s2.a"), p(Some("Other"), "One", "s4.o"), p(None, "Apple", "s5.a")]);
+        assert_eq!(outline(&rows), ["Apple", "Other >", "  One", "Tools >", "  Beta", "  Alpha", "zed"]);
+        // An empty title is no submenu at all.
+        assert_eq!(outline(&provider_rows(&[p(None, "x", "u")])), ["x"]);
+        let mut c = plain();
+        c.providers = vec![p(Some("Tools"), "Alpha", "s2.a")];
+        let got = lines(&c);
+        assert!(got.contains(&"Tools >".to_string()) && got.contains(&"  Alpha".to_string()));
+        // With every provider hidden the menu shows no provider lines at all.
+        c.providers.clear();
+        assert!(!lines(&c).contains(&"Tools >".to_string()));
     }
 }

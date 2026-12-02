@@ -77,8 +77,8 @@ pub fn decl(name: &str) -> Option<ToolDecl> {
         "list_workgroup_clippings" => decl_of(name, "List the clippings posted to a workgroup. Clippings are structured snippets (type, title, detail) that the user or other agents have posted to the workgroup leader for shared reference. Optional type_filter limits to clippings of a particular type (e.g. \u{201C}Code Review Comment\u{201D}).", object(&[("workgroup_id", json!({"type": "string"})), ("type_filter", nullable("string", "Optional. Only return clippings whose type matches this string exactly. Use null for all types."))])),
         "send_text" => decl_of(
             name,
-            "Type text into a session as if the user typed it. By default appends a newline. The text supports a small backslash-escape vocabulary so you can send control keys and special characters: \\\\ for a literal backslash, \\n for newline, \\r for carriage return, \\t for tab, and \\uXXXX (four hex digits, JSON-style) for any Unicode scalar. Use this to drive control keys: \\u0003 for Ctrl-C (prefer the dedicated interrupt tool), \\u0004 for Ctrl-D / EOF, \\u001a for Ctrl-Z, \\u000c for Ctrl-L, \\u001b for Escape, etc. When sending a standalone control key, pass append_newline=false so you don't tack an Enter onto it. You may combine control bytes with text and a trailing newline in a single call (e.g. \\u001b:q\\n to quit vim). Termurion detects embedded control bytes and sends the payload as a raw keystroke stream rather than a bracketed paste, so the control bytes are interpreted by the target program rather than inserted as literal data. The return value `{\"ack\":{}}` only confirms that the bytes were transmitted; it does NOT confirm the program behaved as you expected. For interactive TUIs (vim, emacs, less, htop, fzf, etc.) always follow up with `get_screen_contents` to verify the effect before telling the user it worked. Requires the user to have approved this chat to control the workgroup; the user is prompted inline on the first send to an unclaimed workgroup.",
-            object(&[guid(), ("text", json!({"type": "string"})), ("append_newline", nullable("boolean", "Whether to append a newline to the text. Use null for the default true. Set to false when sending control keys (e.g. \\u001b for Escape) by themselves."))]),
+            "Type text into a session as if the user typed it. By default presses Return after the text (append_newline=true). A single trailing \\n or \\r in the text also counts as pressing Return rather than as pasted data, so text \\n with append_newline=false presses Return once, and foo\\n submits foo once whether or not append_newline is set. The text supports a small backslash-escape vocabulary so you can send control keys and special characters: \\\\ for a literal backslash, \\n for newline, \\r for carriage return, \\t for tab, and \\uXXXX (four hex digits, JSON-style) for any Unicode scalar. Use this to drive control keys: \\u0003 for Ctrl-C (prefer the dedicated interrupt tool), \\u0004 for Ctrl-D / EOF, \\u001a for Ctrl-Z, \\u000c for Ctrl-L, \\u001b for Escape, etc. When sending a standalone control key, pass append_newline=false so you don't tack an Enter onto it. You may combine control bytes with text and a trailing newline in a single call (e.g. \\u001b:q\\n to quit vim). Termurion detects embedded control bytes and sends the payload as a raw keystroke stream rather than a bracketed paste, so the control bytes are interpreted by the target program rather than inserted as literal data. The return value `{\"ack\":{}}` only confirms that the bytes were transmitted; it does NOT confirm the program behaved as you expected. For interactive TUIs (vim, emacs, less, htop, fzf, etc.) always follow up with `get_screen_contents` to verify the effect before telling the user it worked. Requires the user to have approved this chat to control the workgroup; the user is prompted inline on the first send to an unclaimed workgroup.",
+            object(&[guid(), ("text", json!({"type": "string"})), ("append_newline", nullable("boolean", "Whether to press Return after the text. Use null for the default true. Set to false when sending control keys (e.g. \\u001b for Escape) by themselves, or when typing a partial line that should not be submitted yet."))]),
         ),
         "interrupt" => decl_of(name, "Send SIGINT to the foreground process of a session, equivalent to the user pressing Ctrl-C. Requires workgroup claim.", object(&[guid()])),
         "add_workgroup_clipping" => decl_of(
@@ -221,6 +221,17 @@ pub fn result_json(key: &str, payload: Value) -> String {
     let mut m = Map::new();
     m.insert(key.to_string(), payload);
     crate::orch::model_json(&Value::Object(m))
+}
+
+/// A trailing newline in a send is the Return key, not pasted data (iTerm2 a65edebd7): one
+/// trailing CRLF, LF or CR comes off the body and counts as the submit, so it goes as its own
+/// CR after the paste, as `append_newline` does. Interior newlines stay in the body, and only
+/// one is peeled, so "foo\n\n" still pastes a line break before it submits.
+pub fn split_trailing_submit(text: &str, append_newline: bool) -> (&str, bool) {
+    match text.strip_suffix("\r\n").or_else(|| text.strip_suffix(['\n', '\r'])) {
+        Some(body) => (body, true),
+        None => (text, append_newline),
+    }
 }
 
 /// iTerm2's escape vocabulary (`decodeAIBackslashEscapes`, 12c's copy), a bad escape malformed.
@@ -1016,5 +1027,25 @@ mod tests {
         assert_eq!(result_json("clippings", clippings_value(&list, Some("Bug"))), result_json("clippings", json!([{"type": "Bug", "title": "T", "detail": "D"}])));
         assert_eq!(clippings_value(&list, None).as_array().unwrap().len(), 2);
         assert_eq!(parse_list_workgroup_clippings(&json!({"workgroup_id": "wg-1", "type_filter": null})).unwrap(), ListClippings { workgroup_id: "wg-1".into(), type_filter: None });
+    }
+
+    #[test]
+    fn send_text_peels_one_trailing_newline_as_return() {
+        assert_eq!(split_trailing_submit("\n", false), ("", true));
+        assert_eq!(split_trailing_submit("foo\n", false), ("foo", true));
+        // With the default append it still submits once, not twice.
+        assert_eq!(split_trailing_submit("foo\n", true), ("foo", true));
+        assert_eq!(split_trailing_submit("foo\r\n", false), ("foo", true));
+        assert_eq!(split_trailing_submit("foo\r", false), ("foo", true));
+        // Only one is peeled; interior ones stay.
+        assert_eq!(split_trailing_submit("foo\n\n", false), ("foo\n", true));
+        assert_eq!(split_trailing_submit("a\nb", false), ("a\nb", false));
+        assert_eq!(split_trailing_submit("a\nb", true), ("a\nb", true));
+        assert_eq!(split_trailing_submit("foo", false), ("foo", false));
+        assert_eq!(split_trailing_submit("", true), ("", true));
+        assert_eq!(split_trailing_submit("", false), ("", false));
+        // The description says so.
+        let d = decl("send_text").unwrap().description;
+        assert!(d.contains("A single trailing \\n or \\r in the text also counts as pressing Return"));
     }
 }

@@ -517,6 +517,11 @@ impl App {
     /// (an incompatible or locked target, a half that plans nothing); true when the pick ended.
     pub(super) fn drop_pane(&mut self, target: PaneId, half: Half, event_loop: &ActiveEventLoop) -> bool {
         let _ = event_loop;
+        self.drop_pane_on(target, half)
+    }
+
+    /// `drop_pane` with no window to hand: a script's move runs it too.
+    fn drop_pane_on(&mut self, target: PaneId, half: Half) -> bool {
         let Some(pm) = self.pane_move.clone() else { return false };
         let source = pm.source;
         // P10: a pane that left its window cancels the pick.
@@ -556,6 +561,43 @@ impl App {
         self.end_pane_move();
         self.redraw_all();
         done
+    }
+
+    /// `move_session` and `move_session_beside` (`MoveSessionBuiltInFunction.swift`): the source
+    /// goes to `half` of the destination as a drop on it would, by way of a pick of its own that
+    /// leaves the person's own pick (if any) as it was. Locked and incompatible panes are refused
+    /// with iTerm2's texts; a drop that plans nothing changes nothing, as iTerm2's does.
+    pub(super) fn script_move_session(&mut self, source: PaneId, dest: PaneId, half: Half) -> Result<(), &'static str> {
+        use crate::builtin_fns as bf;
+        let (Some(sid), Some(tid)) = (self.pane_window_id(source), self.pane_window_id(dest)) else { return Err(bf::MOVE_NO_TAB) };
+        let gateway = |p: PaneId| self.tmux_of(p).map(|(gw, _, _)| gw);
+        if !pane_move::compatible(gateway(source), gateway(dest)) {
+            return Err(bf::MOVE_INCOMPATIBLE);
+        }
+        if self.pane_move_refused(source) || self.pane_window_forbids(dest, crate::winmodel::LayoutOp::MovePane) {
+            return Err(bf::MOVE_LOCKED);
+        }
+        if source == dest {
+            return Ok(());
+        }
+        // A maximized pane in either tab goes back to its split first.
+        for (w, p) in [(sid, source), (tid, dest)] {
+            self.in_window(w, |a| {
+                if let Some(t) = a.tabs.iter_mut().find(|t| t.layout.panes().contains(&p)) {
+                    t.zoomed = None;
+                }
+            });
+        }
+        let person_pick = self.pane_move.take();
+        self.pane_move = Some(PaneMove { source, swap: false, hover: None, drag: false });
+        if sid == tid {
+            self.enter(sid);
+        }
+        self.drop_pane_on(dest, half);
+        self.end_pane_move();
+        self.pane_move = person_pick;
+        self.redraw_all();
+        Ok(())
     }
 
     /// A tab that left: its MRU entry, broadcast setting and variables go.
