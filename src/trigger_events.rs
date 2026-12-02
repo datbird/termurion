@@ -138,6 +138,16 @@ fn user_name(n: &str) -> String {
     format!("user.{}", n.strip_prefix("user.").unwrap_or(n))
 }
 
+/// A watched variable's name: a tab variable is written as `tab.user.x`, anything else is a
+/// session user variable with or without its `user.` prefix.
+fn variable_key(n: &str) -> String {
+    if n.starts_with("tab.") {
+        n.to_string()
+    } else {
+        user_name(n)
+    }
+}
+
 /// Whether a trigger's filters pass for an event.
 pub fn passes(kind: EventKind, params: Option<&toml::Table>, f: &EventFacts) -> bool {
     match kind {
@@ -155,7 +165,7 @@ pub fn passes(kind: EventKind, params: Option<&toml::Table>, f: &EventFacts) -> 
         },
         EventKind::JobStarted | EventKind::JobEnded => param(params, "jobName").is_some_and(|j| !j.trim().is_empty() && crate::proctree::same_job(j, &f.name)),
         EventKind::VariableChanged => {
-            param(params, "variableName").is_none_or(|n| n.is_empty() || user_name(n) == user_name(&f.name))
+            param(params, "variableName").is_none_or(|n| n.is_empty() || variable_key(n) == variable_key(&f.name))
                 && regex_param_matches(param(params, "variableValueRegex"), &f.value, false)
         }
         _ => true,
@@ -174,10 +184,9 @@ pub struct EventState {
 impl Screen {
     /// A session being set up cannot act on triggers yet (a split pane joins its tab, which
     /// changes a variable, before the pane is ready): fires wait until `resume_firing`.
+    /// A session restarted in place holds again (it was stopped when it ended).
     pub fn hold_firing(&mut self) {
-        if self.triggers.firing == Firing::Live {
-            self.triggers.firing = Firing::Held;
-        }
+        self.triggers.firing = Firing::Held;
     }
 
     /// Delivers what was held, in order. After `stop_firing` it makes the session live again.
@@ -187,11 +196,10 @@ impl Screen {
             return;
         }
         self.triggers.firing = Firing::Live;
-        for (trigger, captures) in held {
-            // A trigger the profile dropped since the fire is gone with it.
-            if let Some(i) = self.triggers.list.iter().position(|c| c.trigger == trigger) {
-                self.fire_trigger_with(i, &captures);
-            }
+        // Held by place in the list (`set_triggers` dropped the ones whose trigger changed), so
+        // two identical triggers both fire.
+        for (i, captures) in held {
+            self.fire_trigger_with(i, &captures);
         }
     }
 
@@ -322,6 +330,15 @@ impl Screen {
         self.shell.job != job || self.shell.job_ancestors != ancestors
     }
 
+    /// A tab variable set through the API (`user.x` on the tab): Variable Changed for every
+    /// trigger watching `tab.user.x`, once, when the value changed. Only a set calls this, so
+    /// output pays nothing for it (the 3.7.8 note, iTerm2 1e66fea95).
+    pub fn tab_variable_changed(&mut self, name: &str, value: String) {
+        let full = format!("tab.{name}");
+        let facts = EventFacts { value: value.clone(), name: full.clone(), ..Default::default() };
+        self.fire_event(EventKind::VariableChanged, &facts, &[value, full]);
+    }
+
     /// A user variable set (SetUserVar, a trigger): Variable Changed when its value changed.
     pub(crate) fn set_user_var(&mut self, name: &str, value: String) {
         let changed = self.shell.vars.get(name) != Some(&value);
@@ -346,11 +363,14 @@ impl Screen {
     /// True to stop the rest.
     pub(crate) fn fire_trigger_with(&mut self, i: usize, captures: &[String]) -> bool {
         let Some(c) = self.triggers.list.get(i) else { return false };
+        if c.inert {
+            return false;
+        }
         match self.triggers.firing {
             Firing::Live => {}
             Firing::Held => {
                 if self.triggers.held.len() < MAX_HELD_FIRES {
-                    self.triggers.held.push((c.trigger.clone(), captures.to_vec()));
+                    self.triggers.held.push((i, captures.to_vec()));
                 }
                 return false;
             }
@@ -666,19 +686,45 @@ mod tests {
 
     /// The 3.7.8 note: a Variable Changed trigger on a tab variable also runs for a new split pane.
     /// The pane joins its tab, and the variable changes, before the pane is ready; the fire waits
-    /// and then runs instead of being lost.
+    /// and then runs instead of being lost. A session variable of the same name is another variable.
     #[test]
     fn variable_changed_on_a_tab_runs_for_a_new_split() {
-        let watch = [("variableName", toml::Value::String("user.tab".into()))];
+        let watch = [("variableName", toml::Value::String("tab.user.mode".into()))];
         let mut s = Screen::new(40, 4);
         s.set_triggers(vec![event(EventKind::VariableChanged, "tab \\(matches[0]) is \\(matches[1])", &watch)], TriggerPrefs { interpolated: true, ..Default::default() });
         s.hold_firing();
-        s.set_user_var("tab", "7".into());
-        s.set_user_var("other", "1".into());
+        s.tab_variable_changed("user.mode", "7".into());
+        s.tab_variable_changed("user.other", "1".into());
+        s.set_user_var("mode", "9".into());
         assert!(alerts(&mut s).is_empty(), "the new pane is not ready");
         s.resume_firing();
-        assert_eq!(alerts(&mut s), vec!["tab 7 is user.tab"]);
-        s.set_user_var("tab", "8".into());
-        assert_eq!(alerts(&mut s), vec!["tab 8 is user.tab"], "live again");
+        assert_eq!(alerts(&mut s), vec!["tab 7 is tab.user.mode"], "only the tab variable it watches");
+        s.tab_variable_changed("user.mode", "8".into());
+        assert_eq!(alerts(&mut s), vec!["tab 8 is tab.user.mode"], "live again");
+        // A trigger watching the session variable ignores the tab's.
+        let watch = [("variableName", toml::Value::String("user.mode".into()))];
+        s.set_triggers(vec![event(EventKind::VariableChanged, "session", &watch)], TriggerPrefs::default());
+        s.tab_variable_changed("user.mode", "1".into());
+        assert!(alerts(&mut s).is_empty());
+        s.set_user_var("mode", "2".into());
+        assert_eq!(alerts(&mut s), vec!["session"]);
+    }
+
+    /// Two identical triggers are two triggers: a held fire belongs to the one it came from.
+    #[test]
+    fn held_event_triggers_are_matched_by_place_not_by_value() {
+        let mut s = Screen::new(40, 4);
+        let bell = event(EventKind::BellReceived, "bell", &[]);
+        s.set_triggers(vec![bell.clone(), bell.clone()], TriggerPrefs::default());
+        s.hold_firing();
+        s.feed(b"\x07");
+        s.resume_firing();
+        assert_eq!(alerts(&mut s), vec!["bell", "bell"]);
+        // A reload that changes a trigger drops its held fire and keeps the other's.
+        s.hold_firing();
+        s.feed(b"\x07");
+        s.set_triggers(vec![bell.clone(), event(EventKind::BellReceived, "changed", &[])], TriggerPrefs::default());
+        s.resume_firing();
+        assert_eq!(alerts(&mut s), vec!["bell"]);
     }
 }

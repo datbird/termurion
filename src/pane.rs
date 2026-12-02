@@ -780,6 +780,9 @@ impl Pane {
             let mut b = old.state();
             std::mem::swap(&mut a.screen, &mut b.screen);
             a.screen.pty_backed = true;
+            // The old session ended and stopped its event triggers: the new one holds them until
+            // it is installed (`install_pane` resumes them).
+            a.screen.hold_firing();
         }
         fresh.session_note = std::mem::take(&mut old.session_note);
         fresh.locked = old.locked;
@@ -4719,6 +4722,23 @@ mod tests {
         let text = p.screen().all_text();
         assert!(text.contains("termurion-end"), "{text:?}");
         assert!(text.contains(" Session Ended "), "{text:?}");
+    }
+
+    /// A restart in place keeps the screen, which stopped its event triggers when the session
+    /// ended: the new session holds them until it is installed, then runs them.
+    #[test]
+    fn a_relaunched_pane_holds_its_event_triggers_again() {
+        use crate::trigger_eval::Firing;
+        let mut a = start(by_os("cmd.exe /c echo first-run", "/bin/sh -c 'echo first-run'"));
+        assert!(pump_until(&mut a, |p| p.exited.is_some()), "no exit");
+        a.ended = true;
+        a.own_mut().stop_firing();
+        assert_eq!(a.screen().triggers.firing, Firing::Stopped);
+        let b = start(by_os("cmd.exe /c echo second-run", "/bin/sh -c 'echo second-run'"));
+        let mut a = Pane::relaunch(a, b);
+        assert_eq!(a.screen().triggers.firing, Firing::Held, "not stopped, not yet live");
+        a.own_mut().resume_firing();
+        assert_eq!(a.screen().triggers.firing, Firing::Live);
     }
 
     #[test]

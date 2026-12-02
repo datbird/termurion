@@ -224,6 +224,8 @@ pub struct Compiled {
     /// The parameter as pieces when it reads only the match (`matches[N]`, `line`): parsed once
     /// here so a match never parses it again (iTerm2 3a97d1ca0).
     pub(crate) local: Option<Vec<crate::interp::LocalPart>>,
+    /// An Invoke Script Function trigger whose stored parameter was not text: never runs.
+    pub(crate) inert: bool,
 }
 
 /// Whether event triggers may run. A session that is still being set up holds them and a
@@ -248,7 +250,10 @@ pub struct TriggerState {
     scan: Vec<usize>,
     pub(crate) firing: Firing,
     /// Fires that came while firing was held, in order.
-    pub(crate) held: Vec<(Trigger, Vec<String>)>,
+    pub(crate) held: Vec<(usize, Vec<String>)>,
+    /// Test only: how many parameters a pre-parsed template filled in.
+    #[cfg(test)]
+    pub(crate) local_fills: u64,
     pub prefs: TriggerPrefs,
     /// The next row number to check (rows before it were checked or skipped).
     next: i64,
@@ -472,10 +477,16 @@ impl Screen {
                     Err(e) => (None, Some(e)),
                 };
                 let local = crate::interp::local_parts(&trigger.parameter);
-                Compiled { trigger, re, error, last_line: None, off_here: false, events: Default::default(), cpu: Default::default(), local }
+                let inert = trigger.extra.contains_key(triggers::NOT_TEXT_KEY);
+                Compiled { trigger, re, error, last_line: None, off_here: false, events: Default::default(), cpu: Default::default(), local, inert }
             })
             .collect();
-        self.triggers.scan = self.triggers.list.iter().enumerate().filter(|(_, c)| c.re.is_some() && c.trigger.match_type == 0).map(|(i, _)| i).collect();
+        // What the line scan visits: text triggers that can fire. A disabled one or one with no
+        // pattern never does, so it costs nothing per line.
+        self.triggers.scan = self.triggers.list.iter().enumerate().filter(|(_, c)| c.re.is_some() && c.trigger.match_type == 0 && c.trigger.enabled && !c.trigger.regex.is_empty() && !c.inert).map(|(i, _)| i).collect();
+        // A held fire stays only when its place in the list still holds the trigger it came from.
+        let list = &self.triggers.list;
+        self.triggers.held.retain(|(i, _)| list.get(*i).zip(old.get(*i)).is_some_and(|(n, o)| n.trigger == o.trigger));
         self.triggers.prefs = prefs;
     }
 
@@ -956,6 +967,8 @@ impl Screen {
                     let runs = triggers::runs_command(&self.triggers.list[i].trigger.action);
                     // A parameter that reads only its own match needs no parse and no lookup.
                     let local = if runs { None } else { self.triggers.list[i].local.as_deref().and_then(|p| crate::interp::fill_local(p, &groups, row)) };
+                    #[cfg(test)]
+                    let used_local = local.is_some();
                     let evaluated = if let Some(v) = local {
                         Ok(v)
                     } else if runs {
@@ -963,6 +976,10 @@ impl Screen {
                     } else {
                         crate::interp::evaluate(&param, &var, &groups)
                     };
+                    #[cfg(test)]
+                    if used_local {
+                        self.triggers.local_fills += 1;
+                    }
                     match evaluated {
                         Ok(v) => v,
                         Err(e) => {
@@ -1207,8 +1224,6 @@ impl Screen {
             "ScriptTrigger" => ask(self, TriggerRequest::RunCommand(value.to_string())),
             "iTermSetTitleTrigger" => ask(self, TriggerRequest::SetTitle(value.to_string())),
             "PasswordTrigger" => ask(self, TriggerRequest::OpenPasswordManager(value.to_string())),
-            // Nothing to call (a parameter that was not text is dropped on load).
-            "iTermRPCTrigger" if value.is_empty() => Flow::More,
             // Every match on the line invokes (`iTermRPCTrigger.m:78` returns YES).
             "iTermRPCTrigger" => {
                 let captures = groups.iter().map(|g| g.unwrap_or("").to_string()).collect();
@@ -2742,10 +2757,43 @@ mod tests {
         }).collect();
         let got: Vec<(String, String)> = texts.chunks(2).map(|c| (c[0].clone(), c[1].clone())).collect();
         assert_eq!(got, want, "the template and the general path agree");
+        // The first trigger filled its parameter from the pre-parsed template every time; the
+        // second reads the session and never does.
+        assert_eq!(s.triggers.local_fills, 60, "the template path was taken");
         // A match number past the groups goes the general way, which says what it always said.
         s.set_triggers(vec![trig("go", "AlertTrigger", "\\(matches[4])", false)], prefs);
         s.feed(b"go\r\n");
         assert_eq!(alerts(&mut s), 1);
+        assert_eq!(s.triggers.local_fills, 60, "and the general path answered this one");
+    }
+
+    /// iTerm2 c788da7f3: Invoke Script Function runs only a parameter that is text. A stored
+    /// number loads, marked at load, and never invokes; an empty text still goes to the script
+    /// runner, which reports the parse error.
+    #[test]
+    fn invoke_script_function_trigger_needs_a_text_parameter() {
+        let load = |param: &str| hand_written(&format!("action = \"iTermRPCTrigger\"\nregex = \"go\"\nparameter = {param}"));
+        let number = load("7");
+        assert!(number.extra.contains_key(triggers::NOT_TEXT_KEY) && !number.to_table().contains_key(triggers::NOT_TEXT_KEY), "marked on load, never written back");
+        assert!(!load("\"\"").extra.contains_key(triggers::NOT_TEXT_KEY));
+        let run = |t: Trigger| {
+            let mut s = Screen::new(40, 4);
+            s.set_triggers(vec![t], TriggerPrefs::default());
+            s.feed(b"go\r\n");
+            requests(&mut s)
+        };
+        assert!(run(number.clone()).is_empty(), "a number is not a function call");
+        assert!(run(load("[1]")).is_empty());
+        assert!(matches!(run(load("\"\"")).as_slice(), [TriggerRequest::Invoke { invocation, .. }] if invocation.is_empty()), "empty text goes on to be reported");
+        assert!(matches!(run(load("\"f()\"")).as_slice(), [TriggerRequest::Invoke { .. }]));
+        // As an event trigger too.
+        let mut ev = number;
+        ev.regex.clear();
+        ev.match_type = crate::trigger_events::EventKind::BellReceived.match_type();
+        let mut s = Screen::new(40, 4);
+        s.set_triggers(vec![ev], TriggerPrefs::default());
+        s.feed(b"\x07");
+        assert!(requests(&mut s).is_empty());
     }
 
     /// iTerm2 e5b20cc63: event triggers are not part of the line scan, so output with only
@@ -2770,6 +2818,11 @@ mod tests {
         assert_eq!(s.trigger_cpu().len(), 1);
         assert_eq!(s.triggers.list[0].cpu.samples().len() + s.triggers.list[2].cpu.samples().len(), 0, "event triggers are never timed");
         assert_eq!(s.triggers.list[1].cpu.samples().len(), 1);
+        // A disabled trigger and one with no pattern never fire, so the scan leaves them out.
+        let mut off = trig("x", "AlertTrigger", "d", false);
+        off.enabled = false;
+        s.set_triggers(vec![off, trig("", "AlertTrigger", "e", false), trig("x", "AlertTrigger", "ok", false)], TriggerPrefs::default());
+        assert_eq!(s.triggers.scan, vec![2]);
         // A burst of lines with only event triggers is not offered a slow-triggers turn-off.
         let mut s = Screen::with_scrollback(40, 5, 100);
         let mut ev = trig("", "AlertTrigger", "e", false);

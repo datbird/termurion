@@ -22,6 +22,10 @@ pub struct Trigger {
     pub extra: toml::Table,
 }
 
+/// Set (in `extra`, never written back) on an Invoke Script Function trigger whose stored
+/// parameter was not text: it loads, and never runs (iTerm2 c788da7f3).
+pub const NOT_TEXT_KEY: &str = "\u{1}notText";
+
 const KNOWN: [&str; 8] = ["regex", "action", "parameter", "partial", "disabled", "name", "job", "matchType"];
 
 impl Trigger {
@@ -40,10 +44,14 @@ impl Trigger {
             _ => None,
         };
         let parameter = match t.get("parameter") {
-            Some(v) if action == "iTermRPCTrigger" && number(v).is_some() => String::new(),
+            Some(v) if action == "iTermRPCTrigger" && !v.is_str() => String::new(),
             Some(v) => number(v).unwrap_or_else(|| s("parameter")),
             None => String::new(),
         };
+        let mut extra: toml::Table = t.iter().filter(|(k, _)| !KNOWN.contains(&k.as_str()) && k.as_str() != NOT_TEXT_KEY).map(|(k, v)| (k.clone(), v.clone())).collect();
+        if action == "iTermRPCTrigger" && t.get("parameter").is_some_and(|v| !v.is_str()) {
+            extra.insert(NOT_TEXT_KEY.into(), true.into());
+        }
         Trigger {
             regex: s("regex"),
             action,
@@ -53,12 +61,13 @@ impl Trigger {
             name: s("name"),
             job: s("job"),
             match_type: t.get("matchType").and_then(|v| v.as_integer()).unwrap_or(0),
-            extra: t.iter().filter(|(k, _)| !KNOWN.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
+            extra,
         }
     }
 
     pub fn to_table(&self) -> toml::Table {
         let mut t = self.extra.clone();
+        t.remove(NOT_TEXT_KEY);
         t.insert("regex".into(), self.regex.clone().into());
         t.insert("action".into(), self.action.clone().into());
         t.insert("parameter".into(), self.parameter.clone().into());

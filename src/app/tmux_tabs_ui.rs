@@ -814,6 +814,8 @@ impl App {
         self.next_id += 1;
         let guid = self.tmux_profile_guid(gw);
         let mut pane = Pane::tmux(id, gw, p.pane, p.w.clamp(1, u16::MAX as u32) as u16, p.h.clamp(1, u16::MAX as u32) as u16);
+        // Event triggers wait until the pane is whole: its restore and deferred output run first.
+        pane.own_mut().hold_firing();
         pane.wheel = crate::wheel::PaneWheel::new(self.globals.number("HorizontalScrollingSensitivity").unwrap_or(0.1));
         let profile = self.profile(Some(&guid));
         pane.restyle(Palette::from_profile(&profile, self.dark()), Look::from_profile(&profile));
@@ -855,6 +857,9 @@ impl App {
         self.apply_emu_rules(id);
         self.apply_new_pane_defaults(id);
         self.apply_session_start(id);
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.own_mut().resume_firing();
+        }
         let sixteen = self.emu_rules().color_16;
         // The job is watched only when the profile shows an icon (iTerm2's PS:10098).
         let job = profile.int("Icon") != 0;
