@@ -5157,6 +5157,7 @@ mod tests {
         let t = |v: &str| Some(Value::String(v.to_string()));
         let rows: Vec<(&str, &str, Kind, Option<Value>, String)> = vec![
             ("SuppressRestartAnnouncement", "Session", Kind::Bool, b(false), "Suppress the Restart Session offer.\nWhen a session terminates, it will offer to restart itself. Turn this on to suppress the offer permanently.".into()),
+            ("OfferToResumeAgentConversations", "Session", Kind::Bool, b(true), "Offer to resume Claude Code and Codex conversations that a restart ended.\nWhen a restored session had to start a new shell because its job is gone, as after rebooting, and the Claude Code integration had reported a conversation running there, show a banner offering to resume it.".into()),
             ("AutoLogFormat", "Session", Kind::String, t(auto_log), "Format for automatic session log filenames.\nSee the Badges documentation for supported substitutions.".into()),
             ("AutologAppends", "Session", Kind::Bool, b(true), "Automatic session logging appends to existing files.\nWhen set to No, the file will be overwritten instead.".into()),
             ("LogTimestampFormat", "Session", Kind::String, t("yyyy-MM-dd hh.mm.ss.SSS"), "Format for log timestamps. See Unicode TR 35-31 for syntax.\nYou must restart Termurion for changes to this setting to take effect.".into()),

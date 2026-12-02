@@ -5,6 +5,8 @@
 //! renamed over the old one. Every path is passed in, so a test never reaches the real
 //! `%USERPROFILE%\.claude`.
 
+pub mod hook_command;
+
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -230,10 +232,18 @@ pub fn command_path(command: &str) -> String {
     }
 }
 
-/// Whether a hook command runs cc-status (iTerm2's ends in "/cc-status"; Termurion's is the exe).
+/// Whether a hook command refers to the status hook (`CCStatusHookCommand.refersToCCStatus`): a word
+/// whose last part is cc-status or cc-status.exe, however it is spelled (`$HOME/...`, `~/...`, in a
+/// wrapper), or `it2 handle-agent-hook`. A command that only mentions the name (`echo cc-status`,
+/// `> /tmp/cc-status`) is not ours. An older install's unquoted path with backslashes is one word
+/// with no shell meaning, so it is read as a plain path.
 pub fn is_cc_status(command: &str) -> bool {
-    let path = command_path(command).to_lowercase();
-    matches!(path.rsplit(['/', '\\']).next(), Some("cc-status.exe" | "cc-status"))
+    let c = command.trim();
+    let plain = !c.is_empty() && c.chars().all(|ch| !ch.is_whitespace() && !"\"'`$;|&<>()".contains(ch));
+    if plain && c.contains('\\') {
+        return c.rsplit(['/', '\\']).next().is_some_and(|b| matches!(b.to_ascii_lowercase().as_str(), "cc-status" | "cc-status.exe"));
+    }
+    hook_command::refers_to_hook(c)
 }
 
 /// The settings file's text from what reading it returned. Only a missing file is `None`;
@@ -272,21 +282,91 @@ fn fresh_group(command: &str) -> Value {
     sorted_object(vec![("hooks".into(), Value::Array(vec![entry]))])
 }
 
-/// Points every cc-status entry of an event's groups at `command`; whether there was one.
-fn rewrite_entries(groups: &mut [Value], command: &str) -> bool {
-    let mut found = false;
-    for group in groups {
-        let Some(Value::Array(entries)) = group.get_mut("hooks") else { continue };
-        for entry in entries {
-            if entry.get("command").and_then(Value::as_str).is_some_and(is_cc_status) {
-                found = true;
-                if entry["command"] != command {
-                    entry["command"] = command.into();
-                }
-            }
-        }
+/// What a reinstall does with an existing hook command that refers to the hook
+/// (`existingHookAction`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExistingAction {
+    /// It runs the hook, or might: keep it as it is.
+    Keep,
+    /// Make it run our command.
+    Rewrite,
+    /// It cannot run the hook but runs something of the person's too: leave it, add ours beside it.
+    AddAlongside,
+}
+
+/// A plain absolute path is the form the installer writes, so it is updated whenever it differs.
+/// Anything else was written by the person (`$HOME/...` for a settings.json shared between
+/// computers, a wrapper that tolerates a missing program): kept unless every reference resolves to
+/// a path that is not a program, which means the hook cannot work. Even then a command that also
+/// runs something else is not replaced, since that would drop the rest of it.
+pub fn existing_action(existing: &str, command: &str, env: &dyn Fn(&str) -> Option<String>, is_executable: &dyn Fn(&str) -> bool) -> ExistingAction {
+    if existing == command {
+        return ExistingAction::Keep;
     }
-    found
+    if hook_command::is_installer_form(existing) {
+        return ExistingAction::Rewrite;
+    }
+    let resolutions = hook_command::resolutions(existing, env, is_executable);
+    let broken = !resolutions.is_empty() && resolutions.iter().all(|r| matches!(r, hook_command::Resolution::NotExecutable(_)));
+    if !broken {
+        return ExistingAction::Keep;
+    }
+    if hook_command::runs_only_hook(existing) { ExistingAction::Rewrite } else { ExistingAction::AddAlongside }
+}
+
+/// The process environment, as hook commands are judged here (Termurion has no login shell to ask).
+pub fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// One event's groups with the hook run once: the first existing entry of ours is kept, rewritten
+/// or left beside a new one as `existing_action` decides; further entries that only run the hook
+/// are removed (the agent would run each), and a group emptied by that goes.
+fn merge_event(groups: &mut Vec<Value>, command: &str, env: &dyn Fn(&str) -> Option<String>, is_executable: &dyn Fn(&str) -> bool) {
+    let mut found = false;
+    let mut g = 0;
+    while g < groups.len() {
+        let Some(Value::Array(entries)) = groups[g].get_mut("hooks") else {
+            g += 1;
+            continue;
+        };
+        let mut removed = false;
+        let mut e = 0;
+        while e < entries.len() {
+            let Some(existing) = entries[e].get("command").and_then(Value::as_str).filter(|c| is_cc_status(c)).map(str::to_string) else {
+                e += 1;
+                continue;
+            };
+            if found {
+                if hook_command::runs_only_hook(&existing) {
+                    entries.remove(e);
+                    removed = true;
+                    continue;
+                }
+                e += 1;
+                continue;
+            }
+            match existing_action(&existing, command, env, is_executable) {
+                ExistingAction::Keep => found = true,
+                ExistingAction::Rewrite => {
+                    found = true;
+                    if entries[e]["command"] != command {
+                        entries[e]["command"] = command.into();
+                    }
+                }
+                ExistingAction::AddAlongside => {}
+            }
+            e += 1;
+        }
+        if removed && entries.is_empty() {
+            groups.remove(g);
+            continue;
+        }
+        g += 1;
+    }
+    if !found {
+        groups.push(fresh_group(command));
+    }
 }
 
 /// The settings with Termurion's hook on all ten events (`OB:1581-1726`): an old cc-status entry is
@@ -295,6 +375,11 @@ fn rewrite_entries(groups: &mut [Value], command: &str) -> bool {
 /// byte. Text that is not a JSON object is an `Err`: it is refused, never replaced (iTerm2
 /// starts from `{}`); the caller names the file.
 pub fn merge(existing: Option<&str>, command: &str) -> Result<String, String> {
+    merge_with(existing, command, &process_env, &runnable_path)
+}
+
+/// `merge` with the environment and the program check supplied (a test never reads the real ones).
+pub fn merge_with(existing: Option<&str>, command: &str, env: &dyn Fn(&str) -> Option<String>, is_executable: &dyn Fn(&str) -> bool) -> Result<String, String> {
     let original = match existing {
         None => Value::Object(Map::new()),
         Some(t) => parse_object(t).ok_or_else(|| "settings.json is not a JSON object".to_string())?,
@@ -309,11 +394,7 @@ pub fn merge(existing: Option<&str>, command: &str) -> Result<String, String> {
     for event in HOOK_EVENTS {
         let present = hooks.contains_key(event);
         match hooks.get_mut(event) {
-            Some(Value::Array(groups)) => {
-                if !rewrite_entries(groups, command) {
-                    groups.push(fresh_group(command));
-                }
-            }
+            Some(Value::Array(groups)) => merge_event(groups, command, env, is_executable),
             _ if present => {
                 hooks.insert(event.into(), Value::Array(vec![fresh_group(command)]));
             }
@@ -351,7 +432,8 @@ impl StripError {
 }
 
 /// Removes Termurion's cc-status entries, then the groups, events and `hooks` that this left
-/// empty, and nothing else; text with none of ours comes back as it was.
+/// empty, and nothing else; text with none of ours comes back as it was. An entry that also runs
+/// something of the person's (`cc-status && notify`) stays: removing it would stop that too.
 pub fn strip(text: &str) -> Result<String, StripError> {
     let original = parse_object(text).ok_or(StripError::Malformed)?;
     let mut root = original.clone();
@@ -369,7 +451,7 @@ pub fn strip(text: &str) -> Result<String, StripError> {
                 let mut emptied = false;
                 if let Some(Value::Array(entries)) = group.get_mut("hooks") {
                     let before = entries.len();
-                    entries.retain(|e| !e.get("command").and_then(Value::as_str).is_some_and(is_cc_status));
+                    entries.retain(|e| !e.get("command").and_then(Value::as_str).is_some_and(|c| is_cc_status(c) && hook_command::runs_only_hook(c)));
                     emptied = entries.len() != before && entries.is_empty();
                     event_removed |= entries.len() != before;
                 }
@@ -393,23 +475,56 @@ pub fn strip(text: &str) -> Result<String, StripError> {
     Ok(pretty(&root))
 }
 
-/// Whether an event's groups hold a cc-status entry whose program passes `ok`.
-fn has_entry(groups: &Value, ok: &dyn Fn(&str) -> bool) -> bool {
-    groups.as_array().into_iter().flatten().filter_map(|g| g.get("hooks")?.as_array()).flatten().filter_map(|e| e.get("command")?.as_str()).any(|c| is_cc_status(c) && ok(&command_path(c)))
+/// The hook commands of an event's groups that refer to the hook.
+fn hook_commands(groups: &Value) -> impl Iterator<Item = &str> {
+    groups.as_array().into_iter().flatten().filter_map(|g| g.get("hooks")?.as_array()).flatten().filter_map(|e| e.get("command")?.as_str()).filter(|c| is_cc_status(c))
 }
 
-/// The strict check (`OB:461-495`): all ten events have a cc-status entry whose program
-/// `runnable` accepts.
+/// The strict check (`OB:461-495`): all ten events have a cc-status entry that works. A command
+/// works when some reference to the hook resolves to a program, or cannot be resolved without
+/// running a shell: like Claude Code, we cannot know whether such a command works, and a false
+/// alarm at every launch is worse than missing a rare real breakage.
 pub fn healthy(text: Option<&str>, runnable: &dyn Fn(&str) -> bool) -> bool {
+    healthy_in(text, &process_env, runnable)
+}
+
+/// `healthy` with the environment that expands `~` and variables supplied.
+pub fn healthy_in(text: Option<&str>, env: &dyn Fn(&str) -> Option<String>, runnable: &dyn Fn(&str) -> bool) -> bool {
     let Some(root) = text.and_then(parse_object) else { return false };
     let Some(hooks) = root.get("hooks") else { return false };
-    HOOK_EVENTS.iter().all(|e| hooks.get(e).is_some_and(|g| has_entry(g, runnable)))
+    HOOK_EVENTS.iter().all(|e| {
+        hooks.get(e).is_some_and(|g| {
+            hook_commands(g).any(|c| hook_command::resolutions(c, env, runnable).iter().any(|r| !matches!(r, hook_command::Resolution::NotExecutable(_))))
+        })
+    })
 }
 
 /// The loose check (`OB:505-525`): any cc-status entry on any event.
 pub fn any_hook(text: Option<&str>) -> bool {
     let Some(root) = text.and_then(parse_object) else { return false };
-    root.get("hooks").and_then(Value::as_object).is_some_and(|h| h.values().any(|g| has_entry(g, &|_| true)))
+    root.get("hooks").and_then(Value::as_object).is_some_and(|h| h.values().any(|g| hook_commands(g).next().is_some()))
+}
+
+/// The distinct hook commands in the text, in order. After an uninstall these are the ones it left
+/// in place because they also run something of the person's (`ccStatusCommandsOnDisk`).
+pub fn hook_commands_in(text: Option<&str>) -> Vec<String> {
+    let Some(root) = text.and_then(parse_object) else { return Vec::new() };
+    let mut out: Vec<String> = Vec::new();
+    for event in HOOK_EVENTS {
+        for c in root.get("hooks").and_then(|h| h.get(event)).into_iter().flat_map(hook_commands) {
+            if !out.iter().any(|o| o == c) {
+                out.push(c.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// After an uninstall: "Some Hooks Were Left in Place" and why.
+pub const KEPT_HEADING: &str = "Some Hooks Were Left in Place";
+
+pub fn kept_text(path: &Path, commands: &[String]) -> String {
+    format!("Some hook commands in {} refer to Termurion\u{2019}s status hook but also run other programs, so Uninstall didn\u{2019}t remove them. If you don\u{2019}t want them anymore, edit the file by hand:\n\n{}", path.display(), commands.join("\n"))
 }
 
 /// Whether a hook's program exists as a file. A network path is never probed.
@@ -562,21 +677,52 @@ fn backup_path(path: &Path) -> PathBuf {
     path.with_file_name(name)
 }
 
-/// Writes `text` to a temp file in `path`'s folder, then renames it over `path`; with
-/// `backup`, the file being replaced is copied aside first. The temp file never outlives a
-/// failure.
+/// Where a write to `path` goes, and whether `path` is a dangling link. People keep settings.json
+/// in a dotfiles repo (GNU Stow, chezmoi) as a symlink: renaming a temp file over the link's own
+/// path would replace the link with a regular file, so the real file silently stops getting changes
+/// and the copy would not inherit its mode. Every link is resolved first, so the rename happens
+/// next to the real file. A dangling link resolves to nothing, so writing through one replaces it
+/// (iTerm2 7ade1ebf3, bc248c3ab).
+fn write_target(path: &Path) -> std::io::Result<(crate::localfs::LocalPath, bool)> {
+    use crate::localfs::{self, judge_io};
+    let local = judge_io(path)?;
+    if !localfs::lstat(&local).is_ok_and(|s| s.is_link) {
+        return Ok((local, false));
+    }
+    match localfs::canonicalize(&local) {
+        Some(real) => Ok((real, false)),
+        // The link leads somewhere that exists but the judge refused (a network share): not ours to write.
+        None if localfs::stat(&local).is_ok() => Err(localfs::refused()),
+        None => Ok((local, true)),
+    }
+}
+
+/// Writes `text` to a temp file in the real file's folder, then renames it over the real file, which
+/// keeps its mode; with `backup`, the file being replaced is copied aside first. A dangling link is
+/// replaced by a new file with the mode any new file gets. The temp file never outlives a failure,
+/// and a failure names settings.json, never the temp file (`write_failed`).
 fn write_replacing(path: &Path, text: &str, backup: bool) -> std::io::Result<()> {
     use crate::localfs::{self, judge_io};
     use std::io::Write;
-    let local = judge_io(path)?;
-    if backup {
-        localfs::copy(&local, &judge_io(backup_path(path))?)?;
+    let (local, dangling) = write_target(path)?;
+    let real = local.path().to_path_buf();
+    if backup && !dangling {
+        localfs::copy(&local, &judge_io(backup_path(&real))?)?;
     }
-    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    let mut name = real.file_name().map(|n| n.to_os_string()).unwrap_or_default();
     name.push(format!(".termurion-{}.tmp", std::process::id()));
-    let temp = judge_io(path.with_file_name(name))?;
+    let temp = judge_io(real.with_file_name(name))?;
     let written = (|| {
-        let mut f = localfs::create(&temp)?;
+        // A copy of the file being replaced carries its mode, so a 0600 settings.json is not made
+        // readable by others; a new file gets the mode any new file gets.
+        let mut f = if !dangling && localfs::is_file(&local) {
+            localfs::copy(&local, &temp)?;
+            localfs::open_custom(&temp, |o| {
+                o.write(true).truncate(true);
+            })?
+        } else {
+            localfs::create(&temp)?
+        };
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         drop(f);
@@ -772,6 +918,67 @@ pub fn old_folder_settings(stored: &str, current: &Path) -> Option<PathBuf> {
     let same = current.parent().is_some_and(|p| same_path(&dir, p));
     (!same).then(|| settings_path(&dir))
 }
+// ---- which runs of claude are worth offering the integration for (iTerm2 afce7c434)
+
+/// What claude's command line says about the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClaudeInvocation {
+    /// A one-off run that never becomes a session here: `-p`, `--version`, a management subcommand.
+    NonInteractive,
+    /// Nothing on the command line rules out a session. A bare `claude` and `claude "fix the bug"`
+    /// are sessions, but so is anything not recognized, so this is not proof of one.
+    Undetermined,
+}
+
+/// Flags that make claude exit without starting a session in this terminal.
+const NON_INTERACTIVE_FLAGS: [&str; 8] = ["-p", "--print", "-v", "--version", "-h", "--help", "--bg", "--background"];
+
+/// Subcommands, as of Claude Code 2.1.289 plus a few older ones. None starts a session, even the
+/// ones that prompt. `attach` is missing on purpose: it opens a background session in this terminal.
+const SUBCOMMANDS: [&str; 22] = [
+    "agents", "auth", "auto-mode", "config", "doctor", "gateway", "import", "install", "kill", "logs", "mcp", "migrate-installer", "plugin", "plugins", "purge", "respawn", "rm", "setup-token", "stop", "ultrareview", "update", "upgrade",
+];
+
+/// Classifies claude's arguments (argv without argv[0]).
+pub fn classify_claude_arguments(arguments: &[String]) -> ClaudeInvocation {
+    // A subcommand counts only as the first argument: a word after an option may be that option's
+    // value (`claude --add-dir config`, `claude --resume update` are sessions).
+    if arguments.first().is_some_and(|a| SUBCOMMANDS.contains(&a.as_str())) {
+        return ClaudeInvocation::NonInteractive;
+    }
+    for a in arguments {
+        // Everything after `--` is the prompt.
+        if a == "--" {
+            return ClaudeInvocation::Undetermined;
+        }
+        if a.starts_with('-') {
+            // An attached value (--print=x) still names the flag.
+            let flag = a.split_once('=').map_or(a.as_str(), |(f, _)| f);
+            if NON_INTERACTIVE_FLAGS.contains(&flag) {
+                return ClaudeInvocation::NonInteractive;
+            }
+        }
+    }
+    ClaudeInvocation::Undetermined
+}
+
+/// Classifies a process's command line as the process table gives it: words joined by a space, a
+/// word with a blank in it in double quotes. Only a line that splits back into exactly the words it
+/// was joined from is judged: a prompt with a quote in it loses its boundaries, and a quoted prompt
+/// split into words could read as a flag or a subcommand and be declined for good. Such a line is
+/// left undetermined, as is any line on Windows, where the boundaries were never kept.
+pub fn classify_claude_cmdline(cmdline: &str) -> ClaudeInvocation {
+    if crate::platform::IS_WINDOWS {
+        return ClaudeInvocation::Undetermined;
+    }
+    let Ok(words) = crate::posix_words::split(cmdline) else { return ClaudeInvocation::Undetermined };
+    let joined = words.iter().map(|w| if w.is_empty() || w.contains(char::is_whitespace) { format!("\"{w}\"") } else { w.clone() }).collect::<Vec<_>>().join(" ");
+    if joined != cmdline.trim() || words.iter().any(|w| w.contains(['"', '\\', '\''])) {
+        return ClaudeInvocation::Undetermined;
+    }
+    classify_claude_arguments(words.get(1..).unwrap_or_default())
+}
+
 // ---- impl end
 
 #[cfg(test)]
@@ -1242,5 +1449,219 @@ mod tests {
         assert!(same_path(&link, &real));
         assert_eq!(old_folder_settings(&link.to_string_lossy(), &settings_path(&real)), None);
         let _ = std::fs::remove_dir(&link);
+    }
+
+    // ---- settings.json the person keeps their own way (iTerm2 7ade1ebf3 f8363613b 7c0477c87 cf33c462d 4ccf2bc25 bc248c3ab bf655e047)
+
+    fn env_of(name: &str) -> Option<String> {
+        match name {
+            "HOME" => Some("/home/u".to_string()),
+            "PATH" => Some("/usr/bin".to_string()),
+            _ => None,
+        }
+    }
+
+    const INSTALLED: &str = "\"/opt/t/cc-status\"";
+
+    /// A settings.json kept in a dotfiles repo (GNU Stow, chezmoi) is a symlink: the edit goes to the
+    /// real file, the link stays, and the real file keeps its mode (it can hold API keys).
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_settings_json_is_edited_through_the_link() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = scratch("link");
+        let repo = dir.join("dotfiles");
+        let claude = dir.join(".claude");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+        let real = repo.join("settings.json");
+        std::fs::write(&real, "{\"model\": \"opus\"}").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        // An absolute link, then a relative (Stow-style) one.
+        for (name, to) in [("abs", real.clone()), ("rel", PathBuf::from("../dotfiles/settings.json"))] {
+            let link = claude.join(format!("{name}.json"));
+            symlink(&to, &link).unwrap();
+            std::fs::write(&real, "{\"model\": \"opus\"}").unwrap();
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+            assert_eq!(install_to(&link, CMD), Ok(true), "{name}");
+            assert_eq!(std::fs::read_link(&link).unwrap(), to, "{name}: the link survives and still points where it did");
+            let v = parse(&std::fs::read_to_string(&real).unwrap());
+            assert_eq!(v["model"], "opus");
+            assert_eq!(entries(&v, "Stop"), [CMD], "{name}: the real file has the hook");
+            assert_eq!(mode(&real), 0o600, "{name}: and keeps its mode");
+            assert_eq!(uninstall_from(&link), Ok(()), "{name}");
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "{name}: still a link after the uninstall");
+            assert_eq!(parse(&std::fs::read_to_string(&real).unwrap()), serde_json::json!({"model": "opus"}));
+            assert_eq!(mode(&real), 0o600);
+            std::fs::remove_file(&link).unwrap();
+        }
+        // Nothing but the file, the backup beside it, and the links' folder is left behind.
+        let names: Vec<_> = std::fs::read_dir(&repo).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(names.iter().all(|n| n == "settings.json" || n == "settings.json.termurion-backup"), "{names:?}");
+    }
+
+    /// A dangling link is replaced by a new regular file with the mode any new file gets, not the link's
+    /// own mode (0755).
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_gets_mode_0644() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = scratch("dangling");
+        let link = dir.join("settings.json");
+        symlink(dir.join("gone").join("settings.json"), &link).unwrap();
+        let fresh = dir.join("fresh");
+        std::fs::write(&fresh, b"x").unwrap();
+        let new_file_mode = std::fs::metadata(&fresh).unwrap().permissions().mode() & 0o777;
+        assert_eq!(install_to(&link, CMD), Ok(true));
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(meta.file_type().is_file(), "the link is replaced by a file");
+        assert_eq!(meta.permissions().mode() & 0o777, new_file_mode);
+        assert_ne!(meta.permissions().mode() & 0o777, 0o755);
+        assert!(!dir.join("gone").exists(), "nothing is made where the link led");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert_eq!(names.len(), 2, "no temp file is left: {names:?}");
+    }
+
+    /// A settings.json that cannot be read or parsed is never written: install, reinstall and uninstall
+    /// leave the person's permissions and env where they are, through a link too.
+    #[test]
+    fn an_unparseable_settings_json_is_left_alone() {
+        let dir = scratch("unparseable2");
+        let path = dir.join("settings.json");
+        let broken = b"{\n  \"permissions\": {\"allow\": [\"Bash(ls)\"]},\n  \"env\": {\"K\": \"v\"},\n  \"model\": \n}\n";
+        std::fs::write(&path, broken).unwrap();
+        let e = install_to(&path, CMD).unwrap_err();
+        assert_eq!(e, not_json(&path), "the alert names the file and what to do");
+        assert_eq!(uninstall_from(&path), Err(StripError::Malformed));
+        assert_eq!(std::fs::read(&path).unwrap(), broken);
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.json");
+            std::os::unix::fs::symlink(&path, &link).unwrap();
+            assert!(install_to(&link, CMD).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), broken, "left alone through a link too");
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        }
+        // A write that fails says settings.json, never the temp file it was made in.
+        let text = write_failed(&path, std::io::Error::from(ErrorKind::PermissionDenied));
+        assert!(text.contains("settings.json") && !text.contains(".tmp") && !text.replace(&path.display().to_string(), "").contains("termurion-"), "{text}");
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).filter(|n| n.contains(".tmp") || n.contains("backup")).collect();
+        assert!(names.is_empty(), "{names:?}");
+    }
+
+    /// An empty or blank settings.json holds no hooks: uninstalling it succeeds and touches nothing.
+    #[test]
+    fn an_empty_settings_json_uninstalls_quietly() {
+        let dir = scratch("empty");
+        let path = dir.join("settings.json");
+        for blank in ["", " \n\t ", "\u{feff}"] {
+            std::fs::write(&path, blank).unwrap();
+            assert_eq!(uninstall_from(&path), Ok(()), "{blank:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), blank, "not rewritten");
+        }
+        assert_eq!(strip("{}"), Ok("{}".to_string()));
+        // Install still starts from an empty object.
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(install_to(&path, CMD), Ok(true));
+        assert_eq!(entries(&parse(&std::fs::read_to_string(&path).unwrap()), "Stop"), [CMD]);
+    }
+
+    /// `$HOME/...`, `~/...` and a wrapper that tolerates a missing program are the person's own: Reinstall
+    /// keeps them (no second entry), the health check does not call them broken, Uninstall removes them
+    /// because they run only the hook.
+    #[test]
+    fn home_tilde_and_wrapper_hooks_are_recognized() {
+        let wrapper = "[ -x \"$HOME/x/cc-status\" ] || exit 0; exec \"$HOME/x/cc-status\"";
+        let mine = [("$HOME/.config/termurion/cc-status", true), ("~/.config/termurion/cc-status", true), (wrapper, true)];
+        let exec = |p: &str| p == "/home/u/.config/termurion/cc-status" || p == "/home/u/x/cc-status";
+        for (command, _) in mine {
+            let settings = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": command}]}]}}).to_string();
+            let merged = merge_with(Some(&settings), INSTALLED, &env_of, &exec).unwrap();
+            let v = parse(&merged);
+            assert_eq!(entries(&v, "Stop"), [command], "{command}: kept, no second entry");
+            assert_eq!(entries(&v, "Stop").len(), 1);
+            for e in HOOK_EVENTS.iter().filter(|e| **e != "Stop") {
+                assert_eq!(entries(&v, e), [INSTALLED], "{e}");
+            }
+            assert!(any_hook(Some(&settings)), "{command}");
+            let all = serde_json::json!({"hooks": HOOK_EVENTS.iter().map(|e| (e.to_string(), serde_json::json!([{"hooks": [{"command": command}]}]))).collect::<serde_json::Map<_, _>>()}).to_string();
+            assert!(healthy_in(Some(&all), &env_of, &exec), "{command}: works");
+            assert!(!healthy_in(Some(&all), &env_of, &|_| false), "{command}: judged by where it resolves");
+            // Uninstall removes it: it runs only the hook.
+            assert_eq!(strip(&all).map(|t| parse(&t)), Ok(serde_json::json!({})), "{command}");
+        }
+        // A command that cannot be resolved without running a shell counts as working.
+        let subst = serde_json::json!({"hooks": HOOK_EVENTS.iter().map(|e| (e.to_string(), serde_json::json!([{"hooks": [{"command": "$(brew --prefix)/bin/cc-status"}]}]))).collect::<serde_json::Map<_, _>>()}).to_string();
+        assert!(healthy_in(Some(&subst), &env_of, &|_| false));
+        // One that resolves to a path that is not a program is broken, and is rewritten.
+        let gone = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"command": "$HOME/gone/cc-status"}]}]}}).to_string();
+        assert_eq!(entries(&parse(&merge_with(Some(&gone), INSTALLED, &env_of, &|_| false).unwrap()), "Stop"), [INSTALLED]);
+        // The installer's own forms are updated when they differ.
+        for form in ["\"/old/cc-status\"", "/old/cc-status", "\"/old/it2\" handle-agent-hook"] {
+            let old = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"command": form}]}]}}).to_string();
+            assert_eq!(entries(&parse(&merge_with(Some(&old), INSTALLED, &env_of, &exec).unwrap()), "Stop"), [INSTALLED], "{form}");
+        }
+        // Two entries that only run the hook are one too many: the agent would run each.
+        let twice = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"command": "\"/a/cc-status\""}]}, {"hooks": [{"command": "$HOME/b/cc-status"}, {"command": "mine"}]}]}}).to_string();
+        let v = parse(&merge_with(Some(&twice), INSTALLED, &env_of, &exec).unwrap());
+        assert_eq!(entries(&v, "Stop"), [INSTALLED, "mine"]);
+    }
+
+    /// An entry that also runs the person's own programs is left by Uninstall and by Reinstall, and an
+    /// entry that only mentions the name is not ours at all.
+    #[test]
+    fn a_hook_that_runs_other_programs_is_kept() {
+        let dir = scratch("others");
+        let path = dir.join("settings.json");
+        let keep = ["/opt/t/cc-status && say done", "$HOME/x/cc-status; notify-send hi", "echo done > /tmp/cc-status", "notify cc-status"];
+        let events = serde_json::json!({"hooks": {"Stop": keep.iter().map(|c| serde_json::json!({"hooks": [{"type": "command", "command": c}]})).collect::<Vec<_>>()}});
+        std::fs::write(&path, events.to_string()).unwrap();
+        assert_eq!(uninstall_from(&path), Ok(()));
+        let v = parse(&std::fs::read_to_string(&path).unwrap());
+        assert_eq!(entries(&v, "Stop"), keep, "none of them was removed");
+        // The ones that run the hook are the warning's list; a mention is not.
+        let kept = hook_commands_in(Some(&std::fs::read_to_string(&path).unwrap()));
+        assert_eq!(kept, ["/opt/t/cc-status && say done", "$HOME/x/cc-status; notify-send hi"]);
+        assert!(kept_text(&path, &kept).contains("/opt/t/cc-status && say done") && kept_text(&path, &kept).starts_with("Some hook commands in "));
+        // Reinstall: a broken one that also runs something else gets a fresh entry beside it.
+        let broken = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"command": "~/gone/cc-status; notify"}]}]}}).to_string();
+        let v = parse(&merge_with(Some(&broken), INSTALLED, &env_of, &|_| false).unwrap());
+        assert_eq!(entries(&v, "Stop"), ["~/gone/cc-status; notify", INSTALLED]);
+        // And Uninstall after that removes only ours.
+        let v = parse(&strip(&v.to_string()).unwrap());
+        assert_eq!(entries(&v, "Stop"), ["~/gone/cc-status; notify"]);
+        // A working one that also runs something else is kept as it is, nothing added.
+        let works = serde_json::json!({"hooks": {"Stop": [{"hooks": [{"command": "/opt/t/cc-status && notify"}]}]}}).to_string();
+        let v = parse(&merge_with(Some(&works), INSTALLED, &env_of, &|p| p == "/opt/t/cc-status").unwrap());
+        assert_eq!(entries(&v, "Stop"), ["/opt/t/cc-status && notify"]);
+    }
+
+    /// Only a run that can become a session is worth offering the integration for: not `claude -p`,
+    /// not `claude plugin list`.
+    #[test]
+    fn the_offer_skips_claude_p_and_plugin_list() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for off in [&["-p", "hi"][..], &["--print"], &["--print=x"], &["--version"], &["-v"], &["-h"], &["--help"], &["--bg"], &["--background"], &["plugin", "list"], &["mcp", "add"], &["doctor"], &["update"], &["--model", "x", "-p"]] {
+            assert_eq!(classify_claude_arguments(&a(off)), ClaudeInvocation::NonInteractive, "{off:?}");
+        }
+        for on in [&[][..], &["fix the bug"], &["--resume"], &["attach"], &["--add-dir", "config"], &["--resume", "update"], &["--", "-p"], &["-c"], &["update the readme"]] {
+            assert_eq!(classify_claude_arguments(&a(on)), ClaudeInvocation::Undetermined, "{on:?}");
+        }
+        if !crate::platform::IS_WINDOWS {
+            assert_eq!(classify_claude_cmdline("claude -p hi"), ClaudeInvocation::NonInteractive);
+            assert_eq!(classify_claude_cmdline("/usr/bin/claude plugin list"), ClaudeInvocation::NonInteractive);
+            assert_eq!(classify_claude_cmdline("claude --print=x"), ClaudeInvocation::NonInteractive);
+            // A quoted prompt keeps its words together and is a session.
+            assert_eq!(classify_claude_cmdline("claude \"update the readme\""), ClaudeInvocation::Undetermined);
+            assert_eq!(classify_claude_cmdline("claude"), ClaudeInvocation::Undetermined);
+            // A line that lost its boundaries (a prompt with a quote in it) is not read.
+            assert_eq!(classify_claude_cmdline("claude \"say \"hi -p\" now\""), ClaudeInvocation::Undetermined);
+        } else {
+            assert_eq!(classify_claude_cmdline("claude -p hi"), ClaudeInvocation::Undetermined, "Windows keeps no argument boundaries");
+        }
+        // The announcement counts only runs that are not one-off.
+        let app = include_str!("app/claude_code_app.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(app.contains("&& !claude_is_one_off(&own.shell)"));
     }
 }

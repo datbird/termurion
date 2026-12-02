@@ -318,6 +318,16 @@ impl App {
                 self.redraw();
                 HostOutcome::Done(Value::Null)
             }
+            "set_agent_conversation" => {
+                let pane = match self.session_arg(args, "session_id", false) {
+                    Ok(p) => p,
+                    Err(e) => return failed(e),
+                };
+                let Some(id) = str_arg(args, "conversation_id") else { return failed("set_agent_conversation requires a conversation_id") };
+                let flag = |name: &str| args.get(name).is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_i64().is_some_and(|n| n != 0)));
+                self.agent_conversation_reported(pane, id, flag("ended"), flag("quit"), str_arg(args, "agent"), str_arg(args, "directory"), str_arg(args, "transcript"));
+                HostOutcome::Done(Value::Null)
+            }
             "get_background_task_count" => {
                 let pane = match self.session_arg(args, "session_id", false) {
                     Ok(p) => p,

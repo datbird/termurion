@@ -53,7 +53,7 @@ const fn m(on: On, name: &'static str, args: &'static [(&'static str, Ty)], opti
 /// The ported built-ins (`BIF:164-183`, `PS:815`, `PTYTab.m:335`, and the objects'
 /// `objectMethodRegistry`). The session id default is `iTermVariableKeySessionID` ("id"),
 /// the tab id's `iTermVariableKeyTabID` ("id").
-static CATALOG: [Builtin; 32] = [
+static CATALOG: [Builtin; 33] = [
     f("add_clipping", &[("type", Ty::Str), ("title", Ty::Str), ("detail", Ty::Str)], &[], &[("session", "id")], Some("[add_clipping]")),
     f("archive_clippings", &[], &[], &[("session", "id")], Some("[archive_clippings]")),
     f("delete_clipping", &[("id", Ty::Str)], &[], &[("session", "id")], Some("[delete_clipping]")),
@@ -90,6 +90,15 @@ static CATALOG: [Builtin; 32] = [
     ),
     f("get_background_task_count", &[], &[], &[("session_id", "id")], None),
     f("get_status", &[], &[], &[("session_id", "id")], None),
+    // The agent hook's report of the conversation a session runs, for the offer to resume it after a
+    // restart. Its session is the invocation's own (the default), never named by the hook.
+    f(
+        "set_agent_conversation",
+        &[("conversation_id", Ty::Str), ("ended", Ty::Num), ("quit", Ty::Num), ("agent", Ty::Str), ("directory", Ty::Str), ("transcript", Ty::Str)],
+        &["ended", "quit", "agent", "directory", "transcript"],
+        &[("session_id", "id")],
+        Some("[set_agent_conversation]"),
+    ),
     f("move_tab_to_window", &[], &[], &[("tab_id", "id")], Some("[move_tab_to_window]")),
     // A value to show as text: any type, and a null (an unset `name?`) gives an empty string.
     f("escape_html", &[("string", Ty::Any)], &["string"], &[], None),
@@ -719,6 +728,7 @@ mod tests {
             "set_status",
             "get_background_task_count",
             "get_status",
+            "set_agent_conversation",
             "move_tab_to_window",
             "escape_html",
             "move_session",
@@ -931,7 +941,7 @@ mod tests {
         let b = find(On::Session, "iterm2.get_time_offset()").expect("get_time_offset");
         assert!(b.args.is_empty() && b.placeholder.is_none() && b.defaults.is_empty());
         assert!(find(On::Function, "iterm2.get_time_offset()").is_none(), "a session method");
-        assert_eq!(catalog().len(), 32);
+        assert_eq!(catalog().len(), 33);
     }
 
     /// A script's run_tmux_command that tmux will never answer fails at once, and a session that is

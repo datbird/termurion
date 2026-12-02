@@ -1352,7 +1352,9 @@ impl App {
         // another pane. Anything else it asks for is refused the same way.
         if let Some(presented) = self.api_hooks.get(&conn) {
             let own_session = matches!(target, Target::Session(p) if crate::cc_status::may_report(crate::cc_status::owning_cookie(&self.panes, p), presented.as_deref()));
-            let owns = crate::cc_status::hook_may_invoke(own_session, matches!(target, Target::App), r.invocation.as_deref().unwrap_or_default());
+            // No cookie, all apps allowed: the hook's own calls on a session no cookie guards.
+            let cookieless = presented.is_none() && matches!(target, Target::Session(p) if crate::cc_status::cookieless_hook_may_invoke(crate::api_auth::allow_all_apps_now(), crate::cc_status::owning_cookie(&self.panes, p), r.invocation.as_deref().unwrap_or_default()));
+            let owns = crate::cc_status::hook_may_invoke(own_session || cookieless, matches!(target, Target::App), r.invocation.as_deref().unwrap_or_default());
             if !owns {
                 return reply(req, Resp::InvokeFunctionResponse(crate::script_eval::invoke_error(pb::invoke_function_response::Status::Failed, Some(crate::cc_status::DROPPED))));
             }

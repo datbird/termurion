@@ -2034,6 +2034,8 @@ pub struct App {
     claude_health_done: bool,
     claude_watcher_off: bool,
     claude_install_due: bool,
+    /// The agent conversation each session runs, and the offers to resume them (iTerm2 3b08436fa).
+    agent_resume: crate::announce::ResumeOffers,
     chat_sub: Option<crate::chat_broker::SubId>,
     chat_shown: Option<String>,
     /// The shown chat's input (text, pending attachments), the drafts of the chats not shown,
@@ -3340,6 +3342,7 @@ pub fn run() {
         claude_health_done: false,
         claude_watcher_off: false,
         claude_install_due: false,
+        agent_resume: Default::default(),
         chat_sub: None,
         chat_shown: None,
         chat_input: Default::default(),
@@ -4865,6 +4868,7 @@ impl App {
     /// Every drop path calls this, so an app-wide map keyed by pane cannot leak.
     pub(super) fn pane_gone(&mut self, id: PaneId) {
         self.focus_reported.forget(id);
+        self.agent_resume.forget(id);
         self.report_seen.forget(id);
         self.page_save_cancel(id);
         self.browser_extensions_pane_gone(id);
@@ -8476,6 +8480,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.restoring_windows = false;
             self.restore_count_reset();
             self.browser_restoration_done();
+            self.agent_resume_restoration_done();
         }
     }
 
@@ -8569,6 +8574,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.restoring_windows = false;
             self.restore_count_reset();
             self.browser_restoration_done();
+            self.agent_resume_restoration_done();
         }
         self.api_tmux_tabs_opened();
         self.tmux_auto_bury();

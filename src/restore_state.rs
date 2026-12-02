@@ -350,6 +350,159 @@ pub fn load_captured(session: &Value) -> Vec<crate::captured::Saved> {
     out
 }
 
+// ---- the agent conversation a session runs (iTerm2 3b08436fa)
+
+/// A saved session's agent conversation (`iTermAgentConversationRecord`), only with contents: a
+/// saved arrangement or a duplicate is a new session, which must not offer to resume a conversation
+/// another session is still running.
+pub const AGENT_CONVERSATION_KEY: &str = "Agent Conversation";
+/// The foreground job's ancestry when the session was saved (lowercased names, deepest first), so a
+/// restore can tell whether the agent was running then.
+pub const FOREGROUND_ANCESTORS_KEY: &str = "Foreground Job Ancestors";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeAgent {
+    Claude,
+    Codex,
+}
+
+impl ResumeAgent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ResumeAgent::Claude => "claude",
+            ResumeAgent::Codex => "codex",
+        }
+    }
+}
+
+/// Which agent conversation was last reported running in a session. The values come through the
+/// scripting API, which any program the person runs can reach, and they end up typed into a shell, so
+/// this accepts only what the command needs: a known agent, a UUID, and an absolute directory and
+/// transcript without control characters. The command itself is built here, never taken from the caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentConversation {
+    pub agent: ResumeAgent,
+    /// Lowercase canonical UUID.
+    pub conversation_id: String,
+    /// The folder the agent ran in; None when unknown.
+    pub directory: Option<String>,
+    /// The file the agent keeps the conversation in; None when unknown. The agent writes it only once
+    /// the conversation has a message; until then there is nothing to resume.
+    pub transcript: Option<String>,
+}
+
+impl AgentConversation {
+    pub fn new(agent: &str, conversation_id: &str, directory: Option<&str>, transcript: Option<&str>) -> Option<AgentConversation> {
+        let agent = match agent {
+            "claude" => ResumeAgent::Claude,
+            "codex" => ResumeAgent::Codex,
+            _ => return None,
+        };
+        let id = uuid::Uuid::parse_str(conversation_id).ok()?.hyphenated().to_string().to_lowercase();
+        Some(AgentConversation { agent, conversation_id: id, directory: usable_path(directory), transcript: usable_path(transcript) })
+    }
+
+    /// The command that resumes the conversation, typed into a shell that starts in `launch_dir`. It
+    /// changes folder first when the agent ran somewhere else, since an agent looks for the
+    /// conversation among those of the folder it starts in.
+    pub fn command(&self, launch_dir: Option<&str>, shell: crate::pathnav::Shell) -> String {
+        use crate::pathnav::Shell;
+        let resume = match self.agent {
+            ResumeAgent::Claude => format!("claude --resume {}", self.conversation_id),
+            ResumeAgent::Codex => format!("codex resume {}", self.conversation_id),
+        };
+        let Some(dir) = self.directory.as_deref().filter(|d| !same_directory(d, launch_dir)) else { return resume };
+        // A folder the shell could read as something else is not typed: the resume then fails
+        // loudly in the wrong folder, which beats running a line the path could rewrite.
+        let Ok(quoted) = crate::pathnav::quote_for(dir, shell) else { return resume };
+        match shell {
+            Shell::PowerShell => format!("cd {quoted}; {resume}"),
+            Shell::Cmd => format!("cd /d {quoted} && {resume}"),
+            Shell::Posix | Shell::Unknown => format!("cd {quoted} && {resume}"),
+        }
+    }
+
+    /// Whether the agent was running in the session when its state was saved, judging by the foreground
+    /// job's ancestry then. Without this, a conversation that ended in a way the hook could not see (a
+    /// crash, an exit mid-turn) would be offered after every later restart. The agent's own name must
+    /// appear: npm installs of both agents run a native binary (claude, or codex with a platform suffix
+    /// such as codex-x86_64-pc-windows-msvc) rather than running inside node, so a node process in the
+    /// ancestry is some other program, such as a dev server started after the agent ended.
+    pub fn was_running(&self, ancestors: &[String]) -> bool {
+        let name = self.agent.as_str();
+        ancestors.iter().any(|a| {
+            let base = a.rsplit(['/', '\\']).next().unwrap_or(a).to_ascii_lowercase();
+            let base = crate::proctree::strip_exe(&base);
+            base == name || base.starts_with(&format!("{name}-")) || base.starts_with(&format!("{name}."))
+        })
+    }
+
+    /// Whether resuming makes sense here: the agent's folder must still be there (a network folder is
+    /// no folder: it is never probed).
+    pub fn directory_exists(&self) -> bool {
+        self.directory.as_deref().is_none_or(|d| crate::localfs::is_local_dir(std::path::Path::new(d)))
+    }
+
+    /// Whether there is a conversation to resume: the agent has written its transcript. True when the
+    /// transcript is unknown.
+    pub fn transcript_exists(&self) -> bool {
+        self.transcript.as_deref().is_none_or(|t| crate::localfs::is_local_file(std::path::Path::new(t)))
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut t = toml::Table::new();
+        t.insert("agent".into(), Value::String(self.agent.as_str().into()));
+        t.insert("conversation id".into(), Value::String(self.conversation_id.clone()));
+        if let Some(d) = &self.directory {
+            t.insert("directory".into(), Value::String(d.clone()));
+        }
+        if let Some(x) = &self.transcript {
+            t.insert("transcript".into(), Value::String(x.clone()));
+        }
+        Value::Table(t)
+    }
+
+    pub fn from_value(v: &Value) -> Option<AgentConversation> {
+        let text = |k: &str| v.get(k).and_then(Value::as_str);
+        AgentConversation::new(text("agent")?, text("conversation id")?, text("directory"), text("transcript"))
+    }
+}
+
+/// `path` when it is absolute and free of control characters.
+fn usable_path(path: Option<&str>) -> Option<String> {
+    let p = path?;
+    (crate::claude_code::hook_command::is_absolute(p) && !p.chars().any(char::is_control)).then(|| p.to_string())
+}
+
+fn same_directory(a: &str, b: Option<&str>) -> bool {
+    let Some(b) = b else { return false };
+    let norm = |p: &str| {
+        let t = p.replace('\\', "/");
+        let t = t.trim_end_matches('/');
+        if crate::platform::IS_WINDOWS { t.to_lowercase() } else { t.to_string() }
+    };
+    norm(a) == norm(b)
+}
+
+/// Writes the session's conversation and the foreground ancestry into its saved table.
+pub fn save_agent_conversation(session: &mut toml::Table, conversation: Option<&AgentConversation>, ancestors: &[String]) {
+    if let Some(c) = conversation {
+        session.insert(AGENT_CONVERSATION_KEY.into(), c.to_value());
+    }
+    if !ancestors.is_empty() {
+        session.insert(FOREGROUND_ANCESTORS_KEY.into(), Value::Array(ancestors.iter().take(64).map(|a| Value::String(a.clone())).collect()));
+    }
+}
+
+pub fn load_agent_conversation(session: &Value) -> Option<AgentConversation> {
+    session.get(AGENT_CONVERSATION_KEY).and_then(AgentConversation::from_value)
+}
+
+/// The saved ancestry; entries that are not text are dropped.
+pub fn load_foreground_ancestors(session: &Value) -> Vec<String> {
+    session.get(FOREGROUND_ANCESTORS_KEY).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).take(64).collect()).unwrap_or_default()
+}
+
 /// The banner's (background, text) grays from the profile's background: iTerm2's system
 /// message colors, lighter on a dark background and darker on a light one.
 pub fn banner_grays(bg: Rgb) -> (u8, u8) {
@@ -535,5 +688,46 @@ mod tests {
         // Missing keys (older state files) default to implicit mode and LineDir::Default.
         let legacy = Value::Table(toml::Table::new());
         assert_eq!(load_bidi_state(&legacy), (false, LineDir::Default));
+    }
+
+    #[test]
+    fn an_agent_conversation_round_trips_and_is_checked() {
+        let id = "0A1B2C3D-0000-4000-8000-000000000001";
+        let c = AgentConversation::new("claude", id, Some("/w/p"), Some("/t/x.jsonl")).unwrap();
+        assert_eq!(c.conversation_id, id.to_lowercase());
+        let mut saved = toml::Table::new();
+        save_agent_conversation(&mut saved, Some(&c), &["claude".to_string(), "zsh".to_string()]);
+        let v = Value::Table(saved);
+        assert_eq!(load_agent_conversation(&v), Some(c.clone()));
+        assert_eq!(load_foreground_ancestors(&v), ["claude", "zsh"]);
+        // Nothing saved when nothing runs; older states load without the keys.
+        let mut empty = toml::Table::new();
+        save_agent_conversation(&mut empty, None, &[]);
+        assert!(empty.is_empty());
+        assert_eq!(load_agent_conversation(&Value::Table(empty.clone())), None);
+        assert!(load_foreground_ancestors(&Value::Table(empty)).is_empty());
+        // What came through the scripting API is checked: it is typed into a shell.
+        assert!(AgentConversation::new("rm", id, None, None).is_none());
+        assert!(AgentConversation::new("claude", "x; rm -rf /", None, None).is_none());
+        let odd = AgentConversation::new("claude", id, Some("rel/dir"), Some("/t/\u{1b}x")).unwrap();
+        assert_eq!((odd.directory, odd.transcript), (None, None), "a relative path and a control character are dropped");
+    }
+
+    #[test]
+    fn the_resume_command_changes_folder_only_when_it_must() {
+        use crate::pathnav::Shell;
+        let id = "0a1b2c3d-0000-4000-8000-000000000001";
+        let c = AgentConversation::new("claude", id, Some("/w/my proj"), None).unwrap();
+        assert_eq!(c.command(Some("/w/my proj"), Shell::Posix), format!("claude --resume {id}"));
+        assert_eq!(c.command(Some("/w/my proj/"), Shell::Posix), format!("claude --resume {id}"), "the same folder");
+        assert_eq!(c.command(Some("/home/u"), Shell::Posix), format!("cd /w/my\\ proj && claude --resume {id}"));
+        assert_eq!(c.command(None, Shell::Unknown), format!("cd \"/w/my proj\" && claude --resume {id}"));
+        assert_eq!(c.command(None, Shell::PowerShell), format!("cd '/w/my proj'; claude --resume {id}"));
+        assert_eq!(c.command(None, Shell::Cmd), format!("cd /d \"/w/my proj\" && claude --resume {id}"));
+        let x = AgentConversation::new("codex", id, None, None).unwrap();
+        assert_eq!(x.command(None, Shell::Posix), format!("codex resume {id}"));
+        // A folder a shell could read as something else is not typed.
+        let tricky = AgentConversation::new("claude", id, Some("/w/$(id)"), None).unwrap();
+        assert_eq!(tricky.command(None, Shell::Posix), format!("claude --resume {id}"));
     }
 }

@@ -4757,6 +4757,15 @@ default = false
 help = "Suppress the Restart Session offer.\nWhen a session terminates, it will offer to restart itself. Turn this on to suppress the offer permanently."
 
 [[setting]]
+key = "OfferToResumeAgentConversations"
+tab = "Advanced"
+section = "Session"
+label = "Offer to resume Claude Code and Codex conversations that a restart ended."
+type = "bool"
+default = true
+help = "Offer to resume Claude Code and Codex conversations that a restart ended.\nWhen a restored session had to start a new shell because its job is gone, as after rebooting, and the Claude Code integration had reported a conversation running there, show a banner offering to resume it."
+
+[[setting]]
 key = "AutoLogFormat"
 tab = "Advanced"
 section = "Session"

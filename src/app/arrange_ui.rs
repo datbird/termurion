@@ -183,6 +183,9 @@ impl App {
             crate::restore_state::save_progress(t, s.progress);
             crate::restore_state::save_tab_status(t, &s.tab_status);
             crate::restore_state::save_captured(t, &s.captured_state());
+            // Only with contents: a saved arrangement or a duplicate is a new session, which must not
+            // offer to resume a conversation another session is still running.
+            crate::restore_state::save_agent_conversation(t, self.agent_resume.conversation(id), &s.shell.job_ancestors);
         }
         drop(s);
         if let (Some((key, text)), Some(t)) = (saved, v.as_table_mut()) {
@@ -707,6 +710,11 @@ impl App {
                 _ => arrangement::folder_for(&session, ssh),
             });
             let mut launched = true;
+            // Where a new shell starts, for the command that resumes an agent conversation.
+            let launch_dir = match &self.start_dir_override {
+                Some(arrangement::Folder::Forced(d)) => Some(d.clone()),
+                _ => None,
+            };
             self.restoring_session = true;
             // Off Windows the shell starts at the grid it was saved at (ConPTY keeps its own rules).
             // `saved_grid` holds it to 1250 columns and rows.
@@ -783,6 +791,15 @@ impl App {
                     // `PS:1852`: the baseline for relative timestamps comes back with the pane.
                     if let Some(b) = baseline_of(&session) {
                         self.ts_baseline.insert(id, b);
+                    }
+                    // The conversation the session ran, and with a new shell in place of a job that is
+                    // gone (contents came back, so this is a restoration and not a new copy), the offer
+                    // to resume it. An archive never launches a shell.
+                    if !archive && let Some(conversation) = crate::restore_state::load_agent_conversation(&session) {
+                        self.agent_resume.restore(id, conversation);
+                        if launched && arrangement::styled_contents(&session).is_some() {
+                            self.agent_session_relaunched(id, launch_dir.clone(), &session);
+                        }
                     }
                     if archive {
                         // No shell, no conductor, nothing to take back.

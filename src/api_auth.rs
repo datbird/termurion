@@ -178,6 +178,14 @@ pub fn noauth_status(path: &str, file: Option<&NoauthFile>) -> AllowAll {
 // The reader lives under platform (Windows opens it without following a link, Unix reads none).
 pub use crate::platform::ipc::read_noauth_file;
 
+/// Whether the allow-all file is valid now: every program running as the person may connect to the
+/// Python API without a cookie. Read when asked, never kept.
+pub fn allow_all_apps_now() -> bool {
+    let Some(home) = crate::platform::paths::home_dir() else { return false };
+    let path = noauth_path(&home.to_string_lossy());
+    noauth_status(&path, read_noauth_file(&path).as_ref()) == AllowAll::Valid
+}
+
 /// The name a connection shows in alerts and the Log: "\u{2248}" and the advisory name, or
 /// "Unknown" (`H:1547`).
 pub fn display_name(advisory: Option<&str>) -> String {

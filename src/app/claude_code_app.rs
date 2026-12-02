@@ -57,6 +57,14 @@ fn cookie_ask() -> Ask {
     ask(cc::COOKIE_HEADING, cc::COOKIE_TEXT, &cc::COOKIE_BUTTONS, None, Kind::Persistent, Then::ClaudeCookie)
 }
 
+/// Whether the foreground job is a `claude` whose command line says it never becomes a session here
+/// (`claude -p`, `claude plugin list`): not worth an offer of the integration (iTerm2 afce7c434). The
+/// command line is only known for the foreground job itself; a claude that is not it (a hook, a tool
+/// call in front of it) is judged an interactive one.
+fn claude_is_one_off(shell: &crate::marks::Shell) -> bool {
+    shell.job.as_ref().is_some_and(|j| crate::proctree::same_job(&j.name, "claude") && cc::classify_claude_cmdline(&j.cmdline) == cc::ClaudeInvocation::NonInteractive)
+}
+
 impl App {
     /// The cookie setting and whether Termurion turned it on.
     fn claude_cookie(&self) -> cc::CookieState {
@@ -152,6 +160,7 @@ impl App {
     /// Each pass: a setup an answer asked for opens, and the open setup window shows what has
     /// become done (the Enable alert answered, say).
     pub(super) fn claude_tick(&mut self, event_loop: &ActiveEventLoop) {
+        self.agent_resume_tick();
         if std::mem::take(&mut self.claude_install_due) {
             self.install_claude_code(event_loop);
         }
@@ -290,6 +299,16 @@ impl App {
                     let _ = cc::uninstall_from(&old);
                 }
                 self.claude_uninstalled();
+                // A hook command that also runs the person's own programs stays: say so, or they
+                // would think the hook is gone while it keeps running.
+                let text = cc::read_settings(crate::localfs::judge_io(&file).and_then(|f| crate::localfs::read(&f)), &file).ok().flatten();
+                let kept = cc::hook_commands_in(text.as_deref());
+                if !kept.is_empty() {
+                    self.globals.set(cc::HOOKS_KEY, toml::Value::Boolean(true));
+                    self.save_globals();
+                    self.refresh_claude_menu();
+                    self.ask_scripts(ask(cc::KEPT_HEADING, &cc::kept_text(&file, &kept), &[crate::api_auth::OK], None, Kind::Persistent, Then::Nothing));
+                }
             }
             Err(e) => self.ask_scripts(remove_failed_ask(&e.text(&file))),
         }
@@ -333,7 +352,7 @@ impl App {
             .filter(|(_, p)| p.exited.is_none() && p.conductor.is_none() && p.remote_job().is_none() && p.tmux_io().is_none())
             .filter(|(_, p)| {
                 let own = p.own();
-                crate::session_state::kind(&own.shell.job_ancestors, own.alt_screen()) == crate::session_state::Kind::ClaudeCode
+                crate::session_state::kind(&own.shell.job_ancestors, own.alt_screen()) == crate::session_state::Kind::ClaudeCode && !claude_is_one_off(&own.shell)
             })
             .map(|(id, _)| *id)
             .collect();
@@ -404,6 +423,109 @@ impl App {
                 self.claude_set_cookie(next);
             }
             _ => {}
+        }
+    }
+}
+
+// ---- resuming agent conversations a restart ended (iTerm2 3b08436fa)
+
+use crate::announce::{self as an, ResumeEffect};
+
+impl App {
+    /// `iterm2.set_agent_conversation(...)` from the agent hook, in the session it came from.
+    pub(super) fn agent_conversation_reported(&mut self, pane: PaneId, conversation_id: &str, ended: bool, quit: bool, agent: Option<&str>, directory: Option<&str>, transcript: Option<&str>) {
+        let effects = if ended {
+            self.agent_resume.conversation_did_end(pane, conversation_id, quit)
+        } else if let Some(agent) = agent {
+            // An agent on a remote host, or in a tmux pane, would not run in a relaunched shell here.
+            let can_resume = self.panes.get(&pane).is_some_and(|p| p.conductor.is_none() && p.remote_job().is_none() && p.tmux_io().is_none());
+            self.agent_resume.conversation_did_start(pane, conversation_id, agent, directory, transcript, can_resume)
+        } else {
+            Vec::new()
+        };
+        self.apply_resume_effects(effects);
+    }
+
+    fn resume_enabled(&self) -> bool {
+        self.globals.get(an::RESUME_SETTING).and_then(|v| v.as_bool()).unwrap_or(true)
+    }
+
+    /// Restoring `pane` started a new shell with its saved contents. `launch_dir` is where the new
+    /// shell starts; `session` is the saved table.
+    pub(super) fn agent_session_relaunched(&mut self, pane: PaneId, launch_dir: Option<String>, session: &toml::Value) {
+        let ancestors = crate::restore_state::load_foreground_ancestors(session);
+        let live = |p: PaneId| self.panes.get(&p).is_some_and(|x| x.exited.is_none());
+        let effects = self.agent_resume.session_did_relaunch(pane, launch_dir, &ancestors, self.resume_enabled(), &live);
+        self.apply_resume_effects(effects);
+    }
+
+    /// Launch-time restoration has created its sessions: the offers waiting for it go up.
+    pub(super) fn agent_resume_restoration_done(&mut self) {
+        let live = |p: PaneId| self.panes.get(&p).is_some_and(|x| x.exited.is_none());
+        let effects = self.agent_resume.restoration_did_finish(&live);
+        self.apply_resume_effects(effects);
+    }
+
+    /// A button of the offer's banner, or its closing. False for other bars.
+    pub(super) fn agent_resume_bar(&mut self, pane: PaneId, id: &str, button: Option<&str>) -> bool {
+        if id != an::RESUME_ID {
+            return false;
+        }
+        let panes = &self.panes;
+        let live = |p: PaneId| panes.get(&p).is_some_and(|x| x.exited.is_none());
+        let ready = |p: PaneId| panes.get(&p).is_some_and(|x| x.own().at_prompt() != Some(false));
+        let effects = self.agent_resume.answered(pane, button, &live, &ready);
+        self.apply_resume_effects(effects);
+        true
+    }
+
+    /// Each pass: a resume that waited for its shell's first prompt is typed once the prompt shows.
+    /// Costs nothing while none waits.
+    pub(super) fn agent_resume_tick(&mut self) {
+        if !self.agent_resume.has_awaiting() {
+            return;
+        }
+        for pane in self.agent_resume.awaiting_panes() {
+            if self.panes.get(&pane).is_some_and(|p| p.own().at_prompt() == Some(true)) {
+                let live = |p: PaneId| self.panes.get(&p).is_some_and(|x| x.exited.is_none());
+                let effects = self.agent_resume.prompt_did_show(pane, &live);
+                self.apply_resume_effects(effects);
+            }
+        }
+    }
+
+    fn apply_resume_effects(&mut self, effects: Vec<ResumeEffect>) {
+        for effect in effects {
+            match effect {
+                ResumeEffect::Show { pane, text, buttons } => {
+                    if let Some(b) = self.bars.get_mut(&pane) {
+                        b.retain(|x| x.id != an::RESUME_ID);
+                    }
+                    if !self.ask(pane, an::RESUME_ID, text, &buttons, false) {
+                        self.agent_resume.not_shown(pane);
+                    }
+                }
+                ResumeEffect::Dismiss { pane } => {
+                    if let Some(b) = self.bars.get_mut(&pane) {
+                        b.retain(|x| x.id != an::RESUME_ID);
+                    }
+                    self.redraw();
+                }
+                ResumeEffect::Type { pane, record, launch_dir } => {
+                    // Never into a session that ended or is asking for a password.
+                    let typable = self.panes.get(&pane).is_some_and(|p| p.exited.is_none() && !p.ended && !p.at_password_prompt());
+                    if !typable {
+                        continue;
+                    }
+                    let shell = crate::pathnav::shell_of(self.composer_shell(pane).as_deref());
+                    let line = format!("{}\n", record.command(launch_dir.as_deref(), shell));
+                    self.user_write(pane, line.as_bytes(), crate::broadcast::Write::SendTextLocal);
+                }
+                ResumeEffect::Disable => {
+                    self.globals.set(an::RESUME_SETTING, toml::Value::Boolean(false));
+                    self.save_globals();
+                }
+            }
         }
     }
 }

@@ -390,6 +390,60 @@ pub fn hook_may_invoke(owns_session: bool, app_target: bool, invocation: &str) -
     owns_session || (app_target && is_tmux_pane_lookup(invocation))
 }
 
+/// The calls a hook makes about its own session.
+const HOOK_FUNCTIONS: [&str; 4] = ["set_status", "get_status", "get_background_task_count", "set_agent_conversation"];
+
+/// Exactly one call of one of the hook's functions with literal arguments: no other call, no
+/// interpolation (`\(...)` in a string), and no argument that names another session. Anything looser
+/// could carry a second call or reach a session the text names.
+pub fn is_hook_call(invocation: &str) -> bool {
+    let Some(rest) = invocation.strip_prefix("iterm2.") else { return false };
+    let Some(open) = rest.find('(') else { return false };
+    if !HOOK_FUNCTIONS.contains(&&rest[..open]) {
+        return false;
+    }
+    let body = &rest[open + 1..];
+    let (mut in_string, mut escaped, mut ident) = (false, false, String::new());
+    for (i, c) in body.char_indices() {
+        if in_string {
+            match (escaped, c) {
+                (true, '(') => return false,
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match c {
+            '"' => {
+                in_string = true;
+                ident.clear();
+            }
+            ')' => return body[i + 1..].is_empty(),
+            ':' => {
+                if matches!(ident.as_str(), "session_id" | "session") {
+                    return false;
+                }
+                ident.clear();
+            }
+            c if c.is_ascii_alphanumeric() || c == '_' => ident.push(c),
+            ' ' | ',' | '-' | '.' => ident.clear(),
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Whether a hook connection that presented no cookie may run an invocation on a session. Only while
+/// all apps are allowed to connect (Settings > General > Python API, which hands every program of
+/// the person's a connection without a cookie anyway), only the hook's own calls, and only on a
+/// session that has no cookie of its own: the guard that binds a cookie to its session never has
+/// anything taken from it (iTerm2 797018cec).
+pub fn cookieless_hook_may_invoke(allow_all: bool, session_cookie: Option<&str>, invocation: &str) -> bool {
+    allow_all && session_cookie.is_none_or(str::is_empty) && is_hook_call(invocation)
+}
+
 /// Exactly `iterm2.session_id_for_tmux_pane(socket_path: "..", server_pid: N, pane: N, origin: "..")`, as it2
 /// writes it. Anything looser could carry another call or an interpolation (`\(...)`) that a string
 /// literal would evaluate in the app's scope.
@@ -432,22 +486,246 @@ pub trait Api {
     fn invoke(&mut self, session: &str, invocation: &str) -> Result<Value, String>;
 }
 
+/// Starts the reason of a failure to reach Termurion at all (not running, a socket nobody answers).
+/// The hook says nothing then: it is installed in Claude Code's user-level settings, so it also
+/// runs where there is no Termurion to report to, and reporting status must never get in the
+/// agent's way (iTerm2 2825b1da4).
+pub const UNREACHABLE: &str = "cannot reach Termurion: ";
+
+/// The agents whose hooks this handles. Both send the same event names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Agent {
+    Claude,
+    Codex,
+}
+
+impl Agent {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Agent::Claude => "claude",
+            Agent::Codex => "codex",
+        }
+    }
+
+    pub fn parse(name: &str) -> Option<Agent> {
+        match name {
+            "claude" => Some(Agent::Claude),
+            "codex" => Some(Agent::Codex),
+            _ => None,
+        }
+    }
+}
+
+/// The SessionEnd reasons that mean the person quit on purpose. SessionEnd also fires when the agent
+/// is killed, as while the computer shuts down, and forgetting the conversation then would defeat
+/// resuming it. Claude Code's "clear" and "resume" are followed by a SessionStart that names the new
+/// conversation. "exit" is Codex CLI's.
+pub const USER_EXIT_REASONS: [&str; 3] = ["prompt_input_exit", "logout", "exit"];
+
+/// What a hook event says about which conversation runs in the session (`AgentConversationChange`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConversationChange {
+    /// A conversation started, or the session switched to another one (`/clear`, `/resume`).
+    /// A compaction is not a start: it happens mid-conversation and keeps the ID.
+    Started { conversation_id: String, directory: Option<String>, transcript: Option<String> },
+    /// The conversation ended. Named, not cleared: on `/clear` this end and the new conversation's
+    /// start are separate hook processes, and the end may arrive last.
+    Ended { conversation_id: String, user_quit: bool },
+}
+
+impl ConversationChange {
+    /// None when the event changes nothing.
+    pub fn from_event(event: &Value) -> Option<ConversationChange> {
+        let id = text(event, "session_id").filter(|s| !s.is_empty())?.to_string();
+        match text(event, "hook_event_name")? {
+            "SessionStart" => {
+                if text(event, "source") == Some("compact") {
+                    return None;
+                }
+                let opt = |k: &str| text(event, k).filter(|s| !s.is_empty()).map(str::to_string);
+                Some(ConversationChange::Started { conversation_id: id, directory: opt("cwd"), transcript: opt("transcript_path") })
+            }
+            "SessionEnd" => Some(ConversationChange::Ended { conversation_id: id, user_quit: text(event, "reason").is_some_and(|r| USER_EXIT_REASONS.contains(&r)) }),
+            _ => None,
+        }
+    }
+
+    /// `iterm2.set_agent_conversation(...)`. The session is the invocation's own, never named in it.
+    /// `full` adds what the offer to resume needs (agent, directory, transcript).
+    pub fn invocation(&self, agent: Agent, full: bool) -> String {
+        let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+        let mut args;
+        match self {
+            ConversationChange::Started { conversation_id, directory, transcript } => {
+                args = vec![format!("conversation_id: {}", q(conversation_id))];
+                if full {
+                    args.push(format!("agent: {}", q(agent.as_str())));
+                    if let Some(d) = directory {
+                        args.push(format!("directory: {}", q(d)));
+                    }
+                    if let Some(t) = transcript {
+                        args.push(format!("transcript: {}", q(t)));
+                    }
+                }
+            }
+            ConversationChange::Ended { conversation_id, user_quit } => {
+                args = vec![format!("conversation_id: {}", q(conversation_id)), "ended: true".to_string()];
+                if *user_quit {
+                    args.push("quit: true".to_string());
+                }
+            }
+        }
+        format!("iterm2.set_agent_conversation({})", args.join(", "))
+    }
+}
+
+/// Whether the agent whose hook is running is a one-off run (`claude -p`, `codex exec`), from a
+/// script or from a Bash tool call inside an interactive agent. Such runs fire SessionStart like any
+/// other, and recording their conversation would replace the one the person is having in the session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RunMode {
+    Headless,
+    /// Interactive, or nothing said otherwise.
+    Undetermined,
+}
+
+/// Classifies a run from its arguments, without argv[0].
+pub fn classify_run(agent: Agent, arguments: &[String]) -> RunMode {
+    // Everything after `--` is a prompt.
+    let options: Vec<&String> = arguments.iter().take_while(|a| a.as_str() != "--").collect();
+    match agent {
+        Agent::Claude => {
+            for a in options.iter().filter(|a| a.starts_with('-')) {
+                // An attached value (--print=x) still names the flag.
+                let flag = a.split_once('=').map_or(a.as_str(), |(f, _)| f);
+                if flag == "-p" || flag == "--print" {
+                    return RunMode::Headless;
+                }
+                // Short flags combine, as in -cp (continue, print).
+                if !flag.starts_with("--") && flag.chars().count() > 2 && flag.chars().skip(1).any(|c| c == 'p') {
+                    return RunMode::Headless;
+                }
+            }
+            RunMode::Undetermined
+        }
+        // `codex exec`, or its alias `e`, which counts only as the first argument since anywhere else
+        // it may be an option's value.
+        Agent::Codex => {
+            if options.first().is_some_and(|a| a.as_str() == "e") || options.iter().any(|a| a.as_str() == "exec") {
+                RunMode::Headless
+            } else {
+                RunMode::Undetermined
+            }
+        }
+    }
+}
+
+/// The shells an agent may run its hook command through.
+const SHELLS: [&str; 10] = ["sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh", "cmd", "powershell"];
+
+fn shell_name(argv0: &str) -> String {
+    let base = argv0.rsplit(['/', '\\']).next().unwrap_or(argv0).trim_start_matches('-').to_ascii_lowercase();
+    base.strip_suffix(".exe").map(str::to_string).unwrap_or(base)
+}
+
+/// Classifies the agent that ran this hook, found by walking up from `start` (the hook's parent) past
+/// any shell the hook command ran in. `facts` gives a process's parent and arguments. Undetermined
+/// when the agent cannot be found.
+pub fn run_mode_of_agent(agent: Agent, start: u32, facts: &dyn Fn(u32) -> Option<(u32, Vec<String>)>) -> RunMode {
+    let mut pid = start;
+    for _ in 0..4 {
+        let Some((parent, argv)) = (pid > 1).then(|| facts(pid)).flatten() else { return RunMode::Undetermined };
+        let Some(argv0) = argv.first() else { return RunMode::Undetermined };
+        let name = shell_name(argv0);
+        if !(SHELLS.contains(&name.as_str()) || name == "pwsh") {
+            return classify_run(agent, &argv[1..]);
+        }
+        pid = parent;
+    }
+    RunMode::Undetermined
+}
+
+/// A process's command line as words, when they can be told apart. The process table joins words
+/// with a blank and puts a word that holds one in double quotes, so a line that does not split back
+/// into the words it was joined from has lost its boundaries and is not read (a prompt with a quote
+/// in it would read as flags). Windows keeps one line, split on blanks outside double quotes.
+pub fn split_command_line(line: &str) -> Option<Vec<String>> {
+    if crate::platform::IS_WINDOWS {
+        let (mut words, mut cur, mut quoted, mut live) = (Vec::new(), String::new(), false, false);
+        for c in line.chars() {
+            match c {
+                '"' => {
+                    quoted = !quoted;
+                    live = true;
+                }
+                c if c.is_whitespace() && !quoted => {
+                    if live {
+                        words.push(std::mem::take(&mut cur));
+                    }
+                    live = false;
+                }
+                c => {
+                    cur.push(c);
+                    live = true;
+                }
+            }
+        }
+        if live {
+            words.push(cur);
+        }
+        return Some(words);
+    }
+    let words = crate::posix_words::split(line).ok()?;
+    let joined = words.iter().map(|w| if w.contains(char::is_whitespace) { format!("\"{w}\"") } else { w.clone() }).collect::<Vec<_>>().join(" ");
+    (joined == line.trim() && !words.iter().any(|w| w.is_empty() || w.contains(['"', '\\', '\'']))).then_some(words)
+}
+
+/// The run mode of this process's agent, read from the process table (only at a session boundary,
+/// so one scan per conversation, never per tool call).
+pub fn real_run_mode(agent: Agent) -> RunMode {
+    let Ok(rows) = crate::platform::proc_table::rows() else { return RunMode::Undetermined };
+    let me = std::process::id();
+    let Some(start) = rows.iter().find(|r| r.pid == me).map(|r| r.ppid) else { return RunMode::Undetermined };
+    run_mode_of_agent(agent, start, &|pid| {
+        let ppid = rows.iter().find(|r| r.pid == pid)?.ppid;
+        let line = crate::platform::proc_table::open(pid)?.cmdline()?;
+        Some((ppid, split_command_line(&line)?))
+    })
+}
+
+/// Tells Termurion which conversation the session now runs, or that it ended. Quiet and best effort:
+/// an older Termurion refuses the new arguments and costs nothing but the offer to resume, so it is
+/// never reported. A start that the app refuses with its extra arguments is tried again with only
+/// the conversation.
+fn note_conversation(api: &mut dyn Api, session: &str, agent: Agent, change: &ConversationChange) {
+    let full = change.invocation(agent, true);
+    let basic = change.invocation(agent, false);
+    if api.invoke(session, &full).is_err() && full != basic {
+        let _ = api.invoke(session, &basic);
+    }
+}
+
 /// One hook run: always 0. Inside Zellij (`ZELLIJ` set) or without `TERM_SESSION_ID`, nothing
 /// is reported (`569dde456`). A failure prints one line (never a cookie) unless the app dropped
-/// the status.
-pub fn run_with_env(term_session_id: Option<&str>, zellij: Option<&str>, stdin: &str, api: &mut dyn Api, err: &mut dyn std::io::Write) -> i32 {
+/// the status or cannot be reached at all. `run_mode` is asked only at a session boundary.
+pub fn run_agent_hook(agent: Agent, term_session_id: Option<&str>, zellij: Option<&str>, stdin: &str, api: &mut dyn Api, err: &mut dyn std::io::Write, run_mode: &dyn Fn() -> RunMode) -> i32 {
     if zellij.is_some() {
         return 0;
     }
     let Some(session) = session_id(term_session_id) else { return 0 };
     let Ok(event) = serde_json::from_str::<Value>(stdin) else { return 0 };
     let Some(name) = text(&event, "hook_event_name").map(str::to_string) else { return 0 };
+    let mut unreachable = false;
     let mut read_state = || match api.invoke(&session, GET_STATUS) {
         Ok(Value::Object(m)) => {
             let tasks = m.get("background_tasks").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
             let turn_open = m.get("turn_open").and_then(|v| v.as_bool());
             let status = m.get("status").and_then(|v| v.as_str()).map(str::to_string);
             (tasks, turn_open, status)
+        }
+        Err(reason) if reason.starts_with(UNREACHABLE) => {
+            unreachable = true;
+            (0, None, None)
         }
         Err(reason) if reason.contains("Undeclared") => {
             let count = match api.invoke(&session, GET_COUNT) {
@@ -459,13 +737,33 @@ pub fn run_with_env(term_session_id: Option<&str>, zellij: Option<&str>, stdin: 
         }
         _ => (0, None, None),
     };
-    let Some(mut update) = map_with_state(&event, &mut read_state) else { return 0 };
-    update.agent = Some("claude".to_string());
-    if let Err(reason) = api.invoke(&session, &update.invocation())
-        && reason != DROPPED {
-            let _ = writeln!(err, "cc-status: could not update Termurion for {}: {reason}", crate::inert_files::shown_name(&name));
+    let update = map_with_state(&event, &mut read_state);
+    if unreachable {
+        return 0;
+    }
+    if let Some(mut update) = update {
+        update.agent = Some(agent.as_str().to_string());
+        match api.invoke(&session, &update.invocation()) {
+            Err(reason) if reason.starts_with(UNREACHABLE) => return 0,
+            Err(reason) if reason != DROPPED => {
+                let _ = writeln!(err, "cc-status: could not update Termurion for {}: {reason}", crate::inert_files::shown_name(&name));
+            }
+            _ => {}
         }
+    }
+    // A one-off run (`claude -p`, `codex exec`) says nothing either way: it is often started from
+    // inside an interactive agent, whose conversation it must not replace or end.
+    if let Some(change) = ConversationChange::from_event(&event)
+        && run_mode() != RunMode::Headless
+    {
+        note_conversation(api, &session, agent, &change);
+    }
     0
+}
+
+/// One Claude hook run without `ZELLIJ` set, whose runs are all undetermined.
+pub fn run_with_env(term_session_id: Option<&str>, zellij: Option<&str>, stdin: &str, api: &mut dyn Api, err: &mut dyn std::io::Write) -> i32 {
+    run_agent_hook(Agent::Claude, term_session_id, zellij, stdin, api, err, &|| RunMode::Undetermined)
 }
 
 /// One hook run without `ZELLIJ` set.
@@ -474,10 +772,16 @@ pub fn run(term_session_id: Option<&str>, stdin: &str, api: &mut dyn Api, err: &
 }
 
 /// Reports a status over a connection made only when something is sent.
-struct Lazy {
+pub struct Lazy {
     cookie: Option<String>,
     key: Option<String>,
     client: Option<Result<crate::api_client::Client, String>>,
+}
+
+impl Lazy {
+    pub fn new(cookie: Option<String>, key: Option<String>) -> Lazy {
+        Lazy { cookie, key, client: None }
+    }
 }
 
 impl Api for Lazy {
@@ -486,7 +790,8 @@ impl Api for Lazy {
         let c = self.client.get_or_insert_with(|| crate::api_client::Client::connect(cookie, key, "cc-status", std::time::Duration::from_secs(5)));
         match c {
             Ok(c) => c.invoke(session, invocation),
-            Err(e) => Err(e.clone()),
+            // One failed connect is the answer for the rest of this run: no second wait.
+            Err(e) => Err(format!("{UNREACHABLE}{e}")),
         }
     }
 }
@@ -494,6 +799,11 @@ impl Api for Lazy {
 /// The hook as a program: stdin (read to its end, at most 16 MiB), `TERM_SESSION_ID`, `ZELLIJ`,
 /// `ITERM2_COOKIE` and `ITERM2_KEY`, one connection (5 s) made only when `map` gave an update.
 pub fn real_main() -> i32 {
+    real_main_for(Agent::Claude)
+}
+
+/// The same for either agent; `it2 handle-agent-hook --agent codex` runs it for Codex.
+pub fn real_main_for(agent: Agent) -> i32 {
     use std::io::Read;
     let mut raw = Vec::new();
     let _ = std::io::stdin().lock().take(16 * 1024 * 1024).read_to_end(&mut raw);
@@ -501,8 +811,8 @@ pub fn real_main() -> i32 {
     let term = std::env::var("TERM_SESSION_ID").ok();
     let zellij = std::env::var("ZELLIJ").ok();
     let nonempty = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
-    let mut api = Lazy { cookie: nonempty("ITERM2_COOKIE"), key: nonempty("ITERM2_KEY"), client: None };
-    run_with_env(term.as_deref(), zellij.as_deref(), &stdin, &mut api, &mut std::io::stderr())
+    let mut api = Lazy::new(nonempty("ITERM2_COOKIE"), nonempty("ITERM2_KEY"));
+    run_agent_hook(agent, term.as_deref(), zellij.as_deref(), &stdin, &mut api, &mut std::io::stderr(), &|| real_run_mode(agent))
 }
 
 #[cfg(test)]
@@ -559,7 +869,7 @@ mod tests {
         }
         // The guard uses it, before anything runs.
         let guard = include_str!("app/api_requests.rs");
-        assert!(guard.contains("crate::cc_status::hook_may_invoke(own_session, matches!(target, Target::App)"));
+        assert!(guard.contains("crate::cc_status::hook_may_invoke(own_session || cookieless, matches!(target, Target::App)"));
     }
     use serde_json::json;
 
@@ -901,5 +1211,148 @@ mod tests {
         let code3 = run_with_env(Some("w0t0p0:42"), None, r#"{"hook_event_name":"Stop"}"#, &mut api, &mut err);
         assert_eq!(code3, 0);
         assert_eq!(api.calls.len(), 1);
+    }
+
+    // ---- the hook without the app, and the agent conversation it reports (iTerm2 2825b1da4, 3b08436fa)
+
+    /// A hook runs where there is no Termurion to report to (not started, another computer's settings
+    /// file): it exits 0 at once, says nothing, and does not try again for each question it has.
+    #[test]
+    fn the_hook_does_nothing_without_the_app() {
+        for event in [r#"{"hook_event_name":"UserPromptSubmit"}"#, r#"{"hook_event_name":"Stop"}"#, r#"{"hook_event_name":"SessionStart","session_id":"11111111-2222-3333-4444-555555555555","cwd":"/w"}"#] {
+            let mut api = Fake { fail: Some(format!("{UNREACHABLE}connection refused")), ..Default::default() };
+            let (code, err) = ran(Some("w0t0p0:42"), event, &mut api);
+            assert_eq!((code, err.as_str()), (0, ""), "{event}");
+            assert!(api.calls.len() <= 1, "one failed try ends the run: {:?}", api.calls);
+        }
+        // Outside any Termurion session there is no one to ask at all.
+        let mut api = Fake::default();
+        assert_eq!(ran(None, r#"{"hook_event_name":"Stop"}"#, &mut api), (0, String::new()));
+        assert!(api.calls.is_empty());
+        // The connection that failed answers the rest of its run without trying again.
+        let mut lazy = Lazy::new(None, None);
+        lazy.client = Some(Err("no socket".into()));
+        assert_eq!(lazy.invoke("1", "x"), Err(format!("{UNREACHABLE}no socket")));
+        assert_eq!(lazy.invoke("1", "y"), Err(format!("{UNREACHABLE}no socket")));
+    }
+
+    fn started(id: &str) -> Value {
+        json!({"hook_event_name": "SessionStart", "session_id": id, "cwd": "/w/p", "transcript_path": "/t/x.jsonl", "source": "startup"})
+    }
+
+    const ID: &str = "0a1b2c3d-0000-4000-8000-000000000001";
+
+    #[test]
+    fn a_session_start_and_end_say_which_conversation_runs() {
+        assert_eq!(ConversationChange::from_event(&started(ID)), Some(ConversationChange::Started { conversation_id: ID.into(), directory: Some("/w/p".into()), transcript: Some("/t/x.jsonl".into()) }));
+        // A compaction keeps the conversation; an event without an id says nothing.
+        let mut compact = started(ID);
+        compact["source"] = json!("compact");
+        assert_eq!(ConversationChange::from_event(&compact), None);
+        assert_eq!(ConversationChange::from_event(&json!({"hook_event_name": "SessionStart"})), None);
+        assert_eq!(ConversationChange::from_event(&json!({"hook_event_name": "Stop", "session_id": ID})), None);
+        // Quitting on purpose is told apart from being killed.
+        for (reason, quit) in [("prompt_input_exit", true), ("logout", true), ("exit", true), ("clear", false), ("other", false)] {
+            let end = json!({"hook_event_name": "SessionEnd", "session_id": ID, "reason": reason});
+            assert_eq!(ConversationChange::from_event(&end), Some(ConversationChange::Ended { conversation_id: ID.into(), user_quit: quit }), "{reason}");
+        }
+        let change = ConversationChange::from_event(&started(ID)).unwrap();
+        assert_eq!(change.invocation(Agent::Claude, true), format!("iterm2.set_agent_conversation(conversation_id: \"{ID}\", agent: \"claude\", directory: \"/w/p\", transcript: \"/t/x.jsonl\")"));
+        assert_eq!(change.invocation(Agent::Codex, false), format!("iterm2.set_agent_conversation(conversation_id: \"{ID}\")"));
+        let quit = ConversationChange::Ended { conversation_id: ID.into(), user_quit: true };
+        assert_eq!(quit.invocation(Agent::Claude, true), format!("iterm2.set_agent_conversation(conversation_id: \"{ID}\", ended: true, quit: true)"));
+        // A directory with a quote or a backslash cannot open an interpolation or end the string.
+        let odd = ConversationChange::Started { conversation_id: ID.into(), directory: Some("/w/\"\\(x)".into()), transcript: None };
+        assert!(is_hook_call(&odd.invocation(Agent::Claude, true)), "{}", odd.invocation(Agent::Claude, true));
+    }
+
+    #[test]
+    fn one_off_runs_say_nothing_about_the_conversation() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for yes in [&["-p", "hi"][..], &["--print"], &["--print=x"], &["-cp"], &["--model", "x", "-p"]] {
+            assert_eq!(classify_run(Agent::Claude, &a(yes)), RunMode::Headless, "{yes:?}");
+        }
+        for no in [&[][..], &["--resume", "x"], &["fix it"], &["--", "-p"], &["--prompt"]] {
+            assert_eq!(classify_run(Agent::Claude, &a(no)), RunMode::Undetermined, "{no:?}");
+        }
+        assert_eq!(classify_run(Agent::Codex, &a(&["exec", "x"])), RunMode::Headless);
+        assert_eq!(classify_run(Agent::Codex, &a(&["e", "x"])), RunMode::Headless);
+        assert_eq!(classify_run(Agent::Codex, &a(&["--model", "e"])), RunMode::Undetermined);
+        assert_eq!(classify_run(Agent::Codex, &a(&["resume"])), RunMode::Undetermined);
+        // The agent is found past the shell its hook ran in; a process that cannot be read says nothing.
+        let table = |pid: u32| match pid {
+            30 => Some((20, a(&["-bash", "-c", "hook"]))),
+            20 => Some((10, a(&["/usr/bin/claude", "-p", "x"]))),
+            11 => Some((10, a(&["claude", "--resume"]))),
+            _ => None,
+        };
+        assert_eq!(run_mode_of_agent(Agent::Claude, 30, &table), RunMode::Headless);
+        assert_eq!(run_mode_of_agent(Agent::Claude, 11, &table), RunMode::Undetermined);
+        assert_eq!(run_mode_of_agent(Agent::Claude, 99, &table), RunMode::Undetermined);
+        assert_eq!(run_mode_of_agent(Agent::Claude, 1, &table), RunMode::Undetermined);
+        // The hook's own run: a headless agent reports no conversation, an interactive one does.
+        let event = started(ID).to_string();
+        for (mode, calls) in [(RunMode::Headless, 1), (RunMode::Undetermined, 2)] {
+            let mut api = Fake::default();
+            let mut err = Vec::new();
+            assert_eq!(run_agent_hook(Agent::Claude, Some("w0t0p0:42"), None, &event, &mut api, &mut err, &move || mode), 0);
+            assert_eq!(api.calls.len(), calls, "{mode:?}: {:?}", api.calls);
+        }
+    }
+
+    /// An app that knows only the conversation refuses the extra arguments; the hook tries again with it.
+    #[test]
+    fn a_start_an_older_app_refuses_is_sent_again_plain() {
+        struct Picky(Vec<String>);
+        impl Api for Picky {
+            fn invoke(&mut self, _: &str, invocation: &str) -> Result<Value, String> {
+                self.0.push(invocation.to_string());
+                if invocation.contains("agent:") { Err("Undeclared argument agent".into()) } else { Ok(Value::Null) }
+            }
+        }
+        let mut api = Picky(Vec::new());
+        let change = ConversationChange::from_event(&started(ID)).unwrap();
+        note_conversation(&mut api, "42", Agent::Claude, &change);
+        assert_eq!(api.0.len(), 2);
+        assert!(api.0[0].contains("agent:") && !api.0[1].contains("agent:") && api.0[1].contains(ID));
+        // An end has nothing more to drop, so it is sent once.
+        let mut api = Picky(Vec::new());
+        note_conversation(&mut api, "42", Agent::Claude, &ConversationChange::Ended { conversation_id: ID.into(), user_quit: false });
+        assert_eq!(api.0.len(), 1);
+    }
+
+    /// Allow all apps (the setting that hands any program of the person's a connection without a
+    /// cookie) lets a hook with no cookie report for a session, but only its own calls, and only on a
+    /// session no cookie guards: nothing the guard binds to a cookie today is opened.
+    #[test]
+    fn allow_all_apps_lets_a_hook_report_without_a_cookie() {
+        let set = "iterm2.set_status(status: \"idle\", detail: \"a (b) 5\")";
+        assert!(cookieless_hook_may_invoke(true, None, set));
+        assert!(cookieless_hook_may_invoke(true, Some(""), set));
+        assert!(!cookieless_hook_may_invoke(false, None, set), "only while all apps are allowed");
+        assert!(!cookieless_hook_may_invoke(true, Some("c"), set), "a session with a cookie answers to it");
+        for call in [
+            "iterm2.set_status(status: \"idle\") + iterm2.focus()",
+            "iterm2.alert(title: \"x\")",
+            "iterm2.set_status(detail: \"\\(session.name)\")",
+            "iterm2.set_status(session_id: \"7\", status: \"idle\")",
+            "iterm2.set_agent_conversation(session: \"7\", conversation_id: \"a\")",
+            "iterm2.set_status(status: foo())",
+            "iterm2.set_status(status: \"idle\"",
+            "iterm2.set_status(status: \"idle\") ",
+            "set_status()",
+        ] {
+            assert!(!cookieless_hook_may_invoke(true, None, call), "{call}");
+        }
+        assert!(is_hook_call("iterm2.get_status()") && is_hook_call("iterm2.get_background_task_count()"));
+        assert!(is_hook_call("iterm2.set_agent_conversation(conversation_id: \"a\", ended: true, quit: true)"));
+        assert!(is_hook_call("iterm2.set_status(background_tasks: 2, turn_open: -1, if_turn_open: false)"));
+        // The guard in the app: a cookie keeps being proved first, the cookieless path reads the setting
+        // only for a connection with no cookie, and the refusal stays.
+        let code = include_str!("app/api_requests.rs").split("#[cfg(test)]").next().unwrap();
+        let guard = &code[code.find("if let Some(presented) = self.api_hooks.get(&conn) {").unwrap()..code.find("let scope = match target {").unwrap()];
+        assert!(guard.contains("presented.is_none() && matches!(target, Target::Session(p) if crate::cc_status::cookieless_hook_may_invoke(crate::api_auth::allow_all_apps_now(), crate::cc_status::owning_cookie(&self.panes, p),"));
+        assert!(guard.contains("hook_may_invoke(own_session || cookieless, matches!(target, Target::App)") && guard.contains("if !owns {"));
+        assert!(code.matches("allow_all_apps_now()").count() == 1);
     }
 }

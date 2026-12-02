@@ -457,9 +457,64 @@ fn format_all(format: &str, sessions: &[Listed], term: Option<&str>, api: &mut d
     Ok(values)
 }
 
+/// What `it2 handle-agent-hook [--agent claude|codex]` asks for (iTerm2 911c38938): the hook an agent
+/// runs on every event, the same code as `cc-status`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookRun {
+    /// Not the hook command.
+    NotHook,
+    /// The hook command with options it does not understand: it still does nothing and exits 0.
+    Bad,
+    Agent(crate::cc_status::Agent),
+}
+
+/// Reads the hook command's arguments.
+pub fn hook_run(args: &[String]) -> HookRun {
+    if args.first().map(String::as_str) != Some(HOOK_COMMAND) {
+        return HookRun::NotHook;
+    }
+    let mut agent = crate::cc_status::Agent::Claude;
+    let mut rest = args[1..].iter();
+    while let Some(a) = rest.next() {
+        let value = match a.as_str() {
+            "--agent" => rest.next().map(String::as_str),
+            other => other.strip_prefix("--agent="),
+        };
+        match value.and_then(crate::cc_status::Agent::parse) {
+            Some(parsed) => agent = parsed,
+            None => return HookRun::Bad,
+        }
+    }
+    HookRun::Agent(agent)
+}
+
+/// The agent hook's command name. It always exits 0: it is installed in the agent's
+/// user-level settings, so it also runs where there is no Termurion to report to, and a nonzero
+/// status there would show an error on every event, or with 2 block every prompt (iTerm2 2825b1da4).
+pub const HOOK_COMMAND: &str = "handle-agent-hook";
+
+/// One run of the hook with what the environment gave it; the same call `cc-status` makes.
+pub fn handle_agent_hook(agent: crate::cc_status::Agent, term: Option<&str>, zellij: Option<&str>, stdin: &str, api: &mut dyn crate::cc_status::Api, err: &mut dyn std::io::Write, run_mode: &dyn Fn() -> crate::cc_status::RunMode) -> i32 {
+    crate::cc_status::run_agent_hook(agent, term, zellij, stdin, api, err, run_mode)
+}
+
 /// The utility: `ITERM2_COOKIE` and `ITERM2_KEY` from the environment authenticate it as the session that
 /// started it; one connection of 5 seconds.
 pub fn it2(args: &[String], io: &mut crate::util_cli::Io) -> i32 {
+    match hook_run(args) {
+        HookRun::NotHook => {}
+        HookRun::Bad => return 0,
+        HookRun::Agent(agent) => {
+            use std::io::Read;
+            let mut raw = Vec::new();
+            let _ = (&mut *io.input).take(16 * 1024 * 1024).read_to_end(&mut raw);
+            let stdin = String::from_utf8_lossy(&raw).into_owned();
+            let nonempty = |n: &str| (io.env)(n).filter(|v| !v.is_empty());
+            let mut api = crate::cc_status::Lazy::new(nonempty("ITERM2_COOKIE"), nonempty("ITERM2_KEY"));
+            let (term, zellij) = ((io.env)("TERM_SESSION_ID"), (io.env)("ZELLIJ"));
+            return handle_agent_hook(agent, term.as_deref(), zellij.as_deref(), &stdin, &mut api, io.err, &|| crate::cc_status::real_run_mode(agent));
+        }
+    }
     let cmd = match parse(args, None) {
         Ok(c) => c,
         Err(e) => {
@@ -476,6 +531,11 @@ pub fn it2(args: &[String], io: &mut crate::util_cli::Io) -> i32 {
 /// Standalone `it2` binary entrypoint.
 pub fn real_main() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match hook_run(&args) {
+        HookRun::NotHook => {}
+        HookRun::Bad => return 0,
+        HookRun::Agent(agent) => return crate::cc_status::real_main_for(agent),
+    }
     let cmd = match parse(&args, None) {
         Ok(c) => c,
         Err(e) => {
@@ -954,5 +1014,53 @@ mod tests {
         assert!(!err.contains("Windows only"), "{err}");
         assert!(err.contains("no session"), "{err}");
         assert!(include_str!("bin/it2.rs").contains("termurion::it2_session::real_main()"));
+    }
+
+    /// A fake app for the hook: every call is recorded, status reads answer a fixed state.
+    #[derive(Default)]
+    struct HookApi(Vec<(String, String)>);
+
+    impl crate::cc_status::Api for HookApi {
+        fn invoke(&mut self, session: &str, invocation: &str) -> Result<Value, String> {
+            self.0.push((session.to_string(), invocation.to_string()));
+            Ok(if invocation == crate::cc_status::GET_STATUS { json!({"background_tasks": 0, "turn_open": null, "status": null}) } else { Value::Null })
+        }
+    }
+
+    /// `it2 handle-agent-hook` is the same code as `cc-status`: the same events make the same calls,
+    /// for Claude Code and (with `--agent codex`) for Codex, and it always exits 0.
+    #[test]
+    fn handle_agent_hook_matches_cc_status() {
+        use crate::cc_status::{Agent, RunMode};
+        assert_eq!(hook_run(&args(&["handle-agent-hook"])), HookRun::Agent(Agent::Claude));
+        assert_eq!(hook_run(&args(&["handle-agent-hook", "--agent", "codex"])), HookRun::Agent(Agent::Codex));
+        assert_eq!(hook_run(&args(&["handle-agent-hook", "--agent=claude"])), HookRun::Agent(Agent::Claude));
+        for bad in [&["handle-agent-hook", "--agent", "other"][..], &["handle-agent-hook", "--agent"], &["handle-agent-hook", "x"]] {
+            assert_eq!(hook_run(&args(bad)), HookRun::Bad, "{bad:?}");
+        }
+        assert_eq!(hook_run(&args(&["session", "list"])), HookRun::NotHook);
+        for event in [r#"{"hook_event_name":"UserPromptSubmit"}"#, r#"{"hook_event_name":"Stop","last_assistant_message":"done"}"#, r#"{"hook_event_name":"SessionStart","session_id":"0a1b2c3d-0000-4000-8000-000000000001","cwd":"/w"}"#] {
+            let (mut via_it2, mut via_cc, mut err) = (HookApi::default(), HookApi::default(), Vec::new());
+            let a = handle_agent_hook(Agent::Claude, Some("w0t0p0:42"), None, event, &mut via_it2, &mut err, &|| RunMode::Undetermined);
+            let b = crate::cc_status::run(Some("w0t0p0:42"), event, &mut via_cc, &mut err);
+            assert_eq!((a, b), (0, 0));
+            assert_eq!(via_it2.0, via_cc.0, "{event}");
+        }
+        // Codex tags its status as Codex's.
+        let mut api = HookApi::default();
+        handle_agent_hook(Agent::Codex, Some("w0t0p0:42"), None, r#"{"hook_event_name":"UserPromptSubmit"}"#, &mut api, &mut Vec::new(), &|| RunMode::Undetermined);
+        assert!(api.0.iter().any(|(_, i)| i.contains("agent: \"codex\"")), "{:?}", api.0);
+        // The utility runs it from stdin and the environment, and says nothing and exits 0 with no app.
+        let mut h = crate::util_cli::Harness::default();
+        h.input = br#"{"hook_event_name":"Stop"}"#.to_vec();
+        let code = h.with_io(&mut |io| it2(&args(&["handle-agent-hook"]), io));
+        assert_eq!(code, 0);
+        assert!(h.err.is_empty(), "{}", String::from_utf8_lossy(&h.err));
+        assert!(h.with_io(&mut |io| it2(&args(&["handle-agent-hook", "--bogus"]), io)) == 0);
+        // Another command that cannot reach the app is a client failure, 1, never the 2 that blocks a hook.
+        let mut h = crate::util_cli::Harness::default();
+        assert_eq!(h.with_io(&mut |io| it2(&args(&["session", "archive-clippings"]), io)), 1);
+        assert!(include_str!("bin/it2.rs").contains("termurion::it2_session::real_main()"));
+        assert!(include_str!("bin/cc-status.rs").contains("termurion::cc_status::real_main()"));
     }
 }
