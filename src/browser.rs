@@ -1784,6 +1784,10 @@ mod tests {
         for c in [crate::jobtitle::PWD, crate::jobtitle::TTY, crate::jobtitle::USER, crate::jobtitle::HOST, crate::jobtitle::COMMAND_LINE, crate::jobtitle::SIZE] {
             assert!(component_hidden(c, true, 0));
         }
+        // A page's title is another party's text.
+        assert_eq!(shown_title("a\u{202e}b\u{7}c"), "abc");
+        assert_eq!(shown_title(&"x".repeat(1000)).chars().count(), 201);
+    }
 
     /// A browser session is never AI-titled, so its Title menu never offers the AI-generated name
     /// (unless a stale selection has it, which stays so it can be turned off); a terminal profile does.
@@ -1848,12 +1852,13 @@ mod tests {
         assert_eq!(toolbar_strip(true, false, 2.0), Some(TOOLBAR_H * 2.0));
         assert_eq!(toolbar_strip(true, true, 2.0), None, "hidden: the page fills the pane");
         assert_eq!(toolbar_strip(false, false, 2.0), None, "a terminal never has one");
-        // Menu item: Web > Show Toolbar, after a separator, a check item.
+        // Menu item: Web > Show Toolbar, a check item.
         let at = |p: &[&str]| crate::menus::items().iter().position(|i| i.path == p).unwrap_or_else(|| panic!("{p:?}"));
         let show = at(&["Web", "Show Toolbar"]);
         let item = &crate::menus::items()[show];
         assert_eq!(item.selector, "browserToggleToolbar:");
-        assert!(crate::menus::items()[show - 1].separator && crate::menus::items()[show - 1].path == ["Web"], "after a separator, as in iTerm2");
+        assert!(!crate::menus::items()[show - 1].separator, "alone in its menu: no separator before it until the items iTerm2 puts above it exist");
+        assert!(include_str!("app/menu.rs").contains("p == \"Web\") && !self.globals.bool(\"BrowserProfiles\")"), "no Web menu without browser-style profiles");
         assert!(crate::menus::items()[at(&["Web"])].submenu);
         assert!(crate::menus::items()[at(&["Session"])..at(&["Web"])].iter().all(|i| i.path[0] == "Session"), "the Web menu follows Session (MainMenuMangler)");
         assert!(include_str!("app/seltools_ui.rs").contains("\"browserToggleToolbar:\", \"toggleSelectionRespectsSoftBoundaries:\""), "a check item");
@@ -1872,10 +1877,6 @@ mod tests {
         assert!(hide[..hide.find("\n    }\n").unwrap()].contains("self.blur_url_bar(pane, true)"));
         let focus = &app[app.find("pub(super) fn focus_url_bar").unwrap()..];
         assert!(focus[..focus.find("\n    }\n").unwrap()].contains("self.browser_set_toolbar_hidden(pane, false)"));
-    }
-        // A page's title is another party's text.
-        assert_eq!(shown_title("a\u{202e}b\u{7}c"), "abc");
-        assert_eq!(shown_title(&"x".repeat(1000)).chars().count(), 201);
     }
 
     #[test]

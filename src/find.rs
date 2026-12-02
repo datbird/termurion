@@ -621,7 +621,7 @@ mod tests {
         // The marks follow the same rule where they are drawn.
         let ui = include_str!("app/porthole_ui.rs");
         let marks = &ui[ui.find("fn porthole_marks").unwrap()..];
-        assert!(marks.contains("crate::find::row_in_region(p.screen().porthole_buffer_row(pid), regions.get(&pane).copied().flatten())"));
+        assert!(marks.contains("crate::find::row_in_region(Some(row), regions.get(&pane).copied().flatten())"));
         assert!(marks.find("search_region()").unwrap() < marks.find("find_in(re").unwrap(), "the region is asked once per pane, before the frame's loop");
     }
 

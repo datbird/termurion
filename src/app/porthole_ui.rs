@@ -95,6 +95,11 @@ fn frame_top(top: i32, found: u32, rows: u32, at_buffer_top: bool) -> i32 {
     }
 }
 
+/// A grid line as a buffer row (counted from the oldest line of scrollback); `top_line` is the oldest.
+fn buffer_row(line: i32, top_line: i32) -> usize {
+    usize::try_from(line - top_line).unwrap_or(0)
+}
+
 /// The width a pane's portholes lay out at.
 fn text_width(cols: usize, cell_w: f32) -> f32 {
     (cols as f32 * cell_w - 2.0 * PORTHOLE_MARGIN).max(cell_w)
@@ -237,26 +242,26 @@ impl App {
         // With a command selected, Find looks only in its rows, and a porthole outside them is not
         // searched or marked (iTerm2 3a184589a). Asked once per pane that searches.
         let regions: HashMap<PaneId, Option<(usize, usize)>> = queries.keys().map(|id| (*id, self.panes.get_mut(id).and_then(|p| p.search_region()))).collect();
-        let mut work: Vec<(PaneId, u32, std::ops::Range<usize>)> = Vec::new();
+        let mut work: Vec<(PaneId, u32, usize, std::ops::Range<usize>)> = Vec::new();
         for &(pane, rect) in panes {
             let cell = self.pane_cell(pane);
-            for (pid, frame, inner) in self.porthole_frames(pane, rect, cell) {
+            for (pid, frame, inner, row) in self.porthole_frames(pane, rect, cell) {
                 let Some(v) = self.porthole_views.get(&(pane, pid)) else { continue };
                 let content_y = frame.y + PORTHOLE_MARGIN + cell.1;
-                work.push((pane, pid, v.layout.visible_range(inner.y - content_y, inner.y + inner.h - content_y)));
+                work.push((pane, pid, row, v.layout.visible_range(inner.y - content_y, inner.y + inner.h - content_y)));
             }
         }
         let faces: HashMap<PaneId, u16> = panes.iter().map(|(p, _)| (*p, self.pane_faces.face(*p).unwrap_or(crate::render::DEFAULT_FACE))).collect();
         let Some(gpu) = self.gpu.as_mut() else { return };
         let r = RefCell::new(gpu.win.renderer_mut());
-        for (pane, pid, range) in work {
+        for (pane, pid, row, range) in work {
             let face = faces.get(&pane).copied().unwrap_or(crate::render::DEFAULT_FACE);
             let measure = |t: &str, f: Face, s: f32| r.borrow_mut().text_width_in(face, t, f == Face::Prose, s);
             let (Some(p), Some(view)) = (self.panes.get(&pane), self.porthole_views.get_mut(&(pane, pid))) else { continue };
             if range.is_empty() {
                 continue;
             }
-            if let Some(re) = queries.get(&pane).filter(|_| crate::find::row_in_region(p.screen().porthole_buffer_row(pid), regions.get(&pane).copied().flatten())) {
+            if let Some(re) = queries.get(&pane).filter(|_| crate::find::row_in_region(Some(row), regions.get(&pane).copied().flatten())) {
                 for (a, b) in view.layout.find_in(re, range.clone()) {
                     view.marks.extend(span_rects(&view.layout, a, b, &measure).into_iter().map(|m| (m, crate::palette::rgb(255, 255, 0), 0.8)));
                 }
@@ -532,7 +537,7 @@ impl App {
     }
 
     /// The portholes on a pane's rows in view: id, frame, and the pane's text area.
-    fn porthole_frames(&self, id: PaneId, rect: Rect, cell: (f32, f32)) -> Vec<(u32, Rect, Rect)> {
+    fn porthole_frames(&self, id: PaneId, rect: Rect, cell: (f32, f32)) -> Vec<(u32, Rect, Rect, usize)> {
         let Some(p) = self.panes.get(&id) else { return Vec::new() };
         let s = p.screen();
         if s.term().mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN) || s.portholes.is_empty() {
@@ -562,7 +567,8 @@ impl App {
             let found = (bottom - top + 1) as u32;
             let start = frame_top(top, found, ph.rows, top == top_line);
             let frame = Rect { x: inner.x, y: inner.y + (start + off) as f32 * cell.1 + 4.0, w: inner.w, h: (bottom - start + 1) as f32 * cell.1 - 8.0 };
-            out.push((pid, frame, inner));
+            // The porthole's first row in buffer numbering, from what this walk already found.
+            out.push((pid, frame, inner, buffer_row(top, top_line)));
         }
         out
     }
@@ -573,7 +579,7 @@ impl App {
         let frames = self.porthole_frames(id, rect, cell);
         let s = p.screen();
         let mut hits = Vec::new();
-        for (pid, prect, inner) in frames {
+        for (pid, prect, inner, _) in frames {
             let (Some(ph), Some(view)) = (s.portholes.get(&pid), self.porthole_views.get(&(id, pid))) else { continue };
             let content_y = prect.y + PORTHOLE_MARGIN + cell.1;
             let shown = view.layout.visible(inner.y - content_y, inner.y + inner.h - content_y);
@@ -588,6 +594,24 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    /// Perf rule: the frame's find marks take each porthole's row from the walk `porthole_frames` already
+    /// makes. They never look a porthole up from the oldest scrollback line (`porthole_rows`), which would
+    /// cost O(scrollback) per visible porthole per frame while Find has a query.
+    #[test]
+    fn find_marks_never_walk_the_scrollback() {
+        assert_eq!(super::buffer_row(-7, -10), 3);
+        assert_eq!(super::buffer_row(0, 0), 0);
+        let src = include_str!("porthole_ui.rs");
+        let marks = &src[src.find("fn porthole_marks").unwrap()..];
+        let marks = &marks[..marks.find("\n    }\n").unwrap()];
+        for banned in ["porthole_rows(", "porthole_buffer_row(", "history_size", "primary_grid"] {
+            assert!(!marks.contains(banned), "porthole_marks calls {banned}");
+        }
+        assert!(marks.contains("for (pid, frame, inner, row) in self.porthole_frames("), "the row comes with the frame");
+        // Asked only for a pane whose Find has a query.
+        assert!(marks.contains("queries.keys().map("));
+    }
+
     #[test]
     fn a_porthole_cut_at_the_buffer_top_keeps_its_tail_in_place() {
         assert_eq!(super::frame_top(-3, 5, 5, false), -3, "whole: where its rows start");

@@ -3,6 +3,8 @@
 // Crate-wide, because they conflict with the repo's style at dozens of sites:
 // - type_complexity: tuple and callback types are spelled inline next to their one use (a named alias per site hides the shape).
 // - field_reassign_with_default: tests (and settings code) build a value from Default and set only the fields under test.
+// A #[test] nested inside another fn is never run: refuse to compile one.
+#![deny(unnameable_test_items)]
 #![allow(clippy::type_complexity)]
 #![allow(clippy::field_reassign_with_default)]
 

@@ -55,9 +55,10 @@ TERMURION_ADDITIONS = {
 # after Session while a browser session has focus), emitted right after the named top-level menu:
 # (title, identifier, items). An item is (title, selector, identifier) or None for a separator. Only
 # what Termurion has built is listed: Open Location, Back, Forward, Reload Page and History stay
-# out until they are menu items here.
+# out until they are menu items here, and so is the separator iTerm2 puts before Show Toolbar (a lone
+# item gets none).
 TERMURION_MENUS_AFTER = {
-    "Session": [("Web", "Web", [None, ("Show Toolbar", "browserToggleToolbar:", "")])],
+    "Session": [("Web", "Web", [("Show Toolbar", "browserToggleToolbar:", "")])],
 }
 
 

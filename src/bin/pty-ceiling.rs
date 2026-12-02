@@ -4,6 +4,7 @@
 //! ceiling lands in the same table as the terminals.
 //! Usage: pty-ceiling [--secs N] [--exe-dir DIR] -- <command...>
 //! `--exe-dir` is where Windows looks for the shipped ConPTY (default: beside this exe).
+#![deny(unnameable_test_items)]
 
 use std::time::{Duration, Instant};
 use termurion::platform::pty::{self, Read};

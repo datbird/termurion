@@ -319,6 +319,10 @@ impl App {
         let mut claude: [Option<MenuItem>; 3] = [None, None, None];
         let mut suppressed = None;
         for item in menus::shown_items() {
+            // Browser-style profiles off: the Web menu is not there (iTerm2's MainMenuMangler removes it).
+            if item.path.first().is_some_and(|p| p == "Web") && !self.globals.bool("BrowserProfiles") {
+                continue;
+            }
             // With the recents off at launch the item is removed (`AD:1340-1342`).
             if item.selector == "removeRecentProfilesFromDockMenu:" && !self.globals.bool(super::jumplist_ui::KEY) {
                 continue;
@@ -954,6 +958,12 @@ impl App {
     /// Runs one iTerm2 menu command. Commands owned by a later milestone do nothing.
     pub(super) fn run_command(&mut self, item: &'static Item, event_loop: &ActiveEventLoop) {
         if commands::status(item).unavailable() {
+            // A missing piece of this OS (the browser engine, Lock Location under Wayland) says so, shown
+            // and logged, so a key binding or the palette never fails in silence.
+            if let commands::Status::NotApplicable(why) = commands::status(item) && why.contains(" is not available on ") {
+                crate::rlog!("{}", why);
+                self.banners.set("menu", why.to_string());
+            }
             return;
         }
         crate::dlog!("menu command {}", crate::dlog::name(&item.selector));

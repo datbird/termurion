@@ -1720,10 +1720,6 @@ identifier = "Web"
 submenu = true
 
 [[item]]
-path = ["Web"]
-separator = true
-
-[[item]]
 path = ["Web", "Show Toolbar"]
 selector = "browserToggleToolbar:"
 

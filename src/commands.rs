@@ -540,6 +540,20 @@ mod tests {
         }
     }
 
+    /// A command a key binding or the palette runs while its item is unavailable for want of this OS's
+    /// piece (the browser, Lock Location under Wayland) shows and logs the reason; it is never silent.
+    #[test]
+    fn an_unavailable_command_says_why() {
+        let menu = include_str!("app/menu.rs");
+        let run = &menu[menu.find("pub(super) fn run_command(").unwrap()..];
+        let run = &run[..run.find("crate::dlog!(\"menu command").unwrap()];
+        assert!(run.contains("Status::NotApplicable(why)") && run.contains("is not available on") && run.contains("crate::rlog!(\"{}\", why)") && run.contains("self.banners.set(\"menu\", why.to_string())"));
+        assert!(crate::lock_location::WAYLAND_REFUSAL.contains(" is not available on "), "Lock Location's reason takes the same path");
+        if !crate::platform::IS_WINDOWS {
+            assert!(browser_refusal().is_some_and(|w| w.contains(" is not available on ")));
+        }
+    }
+
     #[test]
     fn a_not_applicable_command_is_unavailable_and_owns_no_chord() {
         let item = find("toggleRemoteHostCanControlIterm2:", "Remote host can control Termurion");
