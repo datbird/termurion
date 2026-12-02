@@ -24,6 +24,9 @@ pub const PROBLEM_EXPORTING: &str = "Problem Exporting";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Entity {
     PythonRuntimes,
+    /// Saved passwords, passphrase-encrypted, in the one file `PASSWORDS_FILE`; exported only when
+    /// the person opts in (`KeychainPasswordsImporterExporter`, f66776ac9).
+    KeychainPasswords,
     UserDefaults,
     AppSupport,
     Scripts,
@@ -34,6 +37,7 @@ impl Entity {
     pub fn key(self) -> &'static str {
         match self {
             Entity::PythonRuntimes => "python-runtimes",
+            Entity::KeychainPasswords => "keychain-passwords",
             Entity::UserDefaults => "user-defaults",
             Entity::AppSupport => "app-support",
             Entity::Scripts => "scripts",
@@ -43,6 +47,7 @@ impl Entity {
     pub fn display_name(self) -> &'static str {
         match self {
             Entity::PythonRuntimes => "Python Runtimes",
+            Entity::KeychainPasswords => "Saved Passwords",
             Entity::UserDefaults => "User Defaults",
             Entity::AppSupport => "Application Support",
             Entity::Scripts => "Python API Scripts",
@@ -50,8 +55,15 @@ impl Entity {
     }
 }
 
-/// The entities in iTerm2's order.
-pub const ENTITIES: [Entity; 4] = [Entity::PythonRuntimes, Entity::UserDefaults, Entity::AppSupport, Entity::Scripts];
+/// The entities in iTerm2's order: the passwords come before the user defaults, whose import
+/// restarts the app, so the passphrase is asked for before the restart.
+pub const ENTITIES: [Entity; 5] = [Entity::PythonRuntimes, Entity::KeychainPasswords, Entity::UserDefaults, Entity::AppSupport, Entity::Scripts];
+
+/// The passwords' file inside the entity's folder.
+pub const PASSWORDS_FILE: &str = crate::pwm_archive::SETTINGS_FILE_NAME;
+/// The checkbox of the export panel that opts in; off by default and never remembered, because
+/// what it exports is so sensitive.
+pub const INCLUDE_PASSWORDS: &str = crate::pwm_archive::INCLUDE_PASSWORDS_CHECKBOX;
 
 /// Entries of `%APPDATA%\Termurion` the Application Support entity leaves out (iTerm2's app-support
 /// exclusions, `IE:410-424`, for Termurion's files): the settings and profiles (the User Defaults
@@ -314,9 +326,10 @@ mod tests {
     #[test]
     fn entities_follow_iterm2() {
         let keys: Vec<&str> = ENTITIES.iter().map(|e| e.key()).collect();
-        assert_eq!(keys, ["python-runtimes", "user-defaults", "app-support", "scripts"]);
+        assert_eq!(keys, ["python-runtimes", "keychain-passwords", "user-defaults", "app-support", "scripts"]);
         let names: Vec<&str> = ENTITIES.iter().map(|e| e.display_name()).collect();
-        assert_eq!(names, ["Python Runtimes", "User Defaults", "Application Support", "Python API Scripts"]);
+        assert_eq!(names, ["Python Runtimes", "Saved Passwords", "User Defaults", "Application Support", "Python API Scripts"]);
+        assert_eq!(PASSWORDS_FILE, "Passwords.iterm2passwords");
         for name in ["settings.toml", "profiles.toml", "settings.toml.tmp", "profiles.toml.recovered", "Scripts", "uv", "python-api-consent", "host.log", "import-pending", "workgroup-approval-key"] {
             assert!(excluded(name), "{name}");
         }
@@ -387,7 +400,7 @@ mod tests {
         let (out, temp) = (Path::new(r"C:\Users\u\Termurion State.termurionexport"), Path::new(r"C:\T\abc"));
         assert_eq!(
             archive_args(out, temp),
-            ["-czf", r"C:\Users\u\Termurion State.termurionexport", "-C", r"C:\T\abc", "python-runtimes", "user-defaults", "app-support", "scripts"]
+            ["-czf", r"C:\Users\u\Termurion State.termurionexport", "-C", r"C:\T\abc", "python-runtimes", "keychain-passwords", "user-defaults", "app-support", "scripts"]
         );
         assert_eq!(script_zip_name(false, "U"), "script U.zip");
         assert_eq!(script_zip_name(true, "U"), "autolaunch U.zip");

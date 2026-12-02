@@ -198,6 +198,8 @@ impl App {
             Kind::ColorPresets => self.open_color_file(&f.path),
             Kind::ProfileTab => self.open_profile_tab(&f.path),
             Kind::Triggers => self.import_triggers_file(&f, event_loop),
+            // Asks for the account password and the file's passphrase itself, so nothing is read here.
+            Kind::Passwords => self.archive_open_file(&f.path),
             Kind::Folder => self.open_folder_or_script(&f, event_loop),
             Kind::Script => self.open_folder_or_script(&f, event_loop),
         }

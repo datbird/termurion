@@ -36,6 +36,9 @@ struct Sources<'a> {
     /// Whether a path in the Scripts folder is read: false for one that is, or is reached
     /// through a link or junction to, a network path (`scripts::ancestors_stay_local`).
     local: &'a dyn Fn(&Path) -> bool,
+    /// The saved passwords, already sealed under the person's passphrase (a `.iterm2passwords`
+    /// file's bytes); None unless they opted in.
+    passwords: Option<&'a [u8]>,
 }
 
 /// The entries of the Scripts folder and of its AutoLaunch folder that are read, AutoLaunch's
@@ -144,6 +147,11 @@ fn export_entity(entity: Entity, temp: &Path, src: &Sources) -> Result<(), Expor
             let (requirements, have_basic) = src.scripts.map(|s| runtime_requirements(s, src.local)).unwrap_or_default();
             save(se::RUNTIMES_FILE, se::runtimes_json(&requirements, have_basic))
         }
+        // Already encrypted on its own: the archive around it is not.
+        Entity::KeychainPasswords => match src.passwords {
+            Some(sealed) => std::fs::write(dest.join(se::PASSWORDS_FILE), sealed).map_err(|e| ExportError::Save(e.to_string())),
+            None => Ok(()),
+        },
         Entity::UserDefaults => save(se::USER_DEFAULTS_FILE, src.user_defaults.to_toml()),
         Entity::AppSupport => {
             // A missing folder exports nothing (`IE:626-628`).
@@ -531,7 +539,7 @@ impl App {
         let local = crate::scripts::ancestors_stay_local(&scripts, &crate::netpath::read_reparse) && !crate::remote_prefs::is_unc(&scripts.to_string_lossy());
         let user_defaults = Snapshot::from_local(self.globals.values(), &self.store.saved_default_guid(), &self.store.file_profiles());
         let entry_local = |p: &Path| crate::scripts::ancestors_stay_local(p, &crate::netpath::read_reparse);
-        export_into(out, &Sources { app_support: &app_support, scripts: local.then_some(scripts.as_path()), user_defaults: &user_defaults, local: &entry_local })
+        export_into(out, &Sources { app_support: &app_support, scripts: local.then_some(scripts.as_path()), user_defaults: &user_defaults, local: &entry_local, passwords: None })
     }
 }
 
@@ -573,7 +581,7 @@ mod tests {
         let snap = user_defaults(&appdata);
         let out = root.join("Termurion State.termurionexport");
         let scripts = appdata.join("Scripts");
-        export_into(&out, &Sources { app_support: &appdata, scripts: Some(&scripts), user_defaults: &snap, local: &|_| true }).unwrap();
+        export_into(&out, &Sources { app_support: &appdata, scripts: Some(&scripts), user_defaults: &snap, local: &|_| true, passwords: None }).unwrap();
         assert!(out.is_file());
 
         let listing = tar(&["-tzf", &out.to_string_lossy()]);
@@ -592,6 +600,34 @@ mod tests {
         assert_eq!(back.settings.get("FocusFollowsMouse"), Some(&toml::Value::Boolean(true)));
         assert!(!back.settings.contains_key("NoSyncX"));
         assert_eq!(std::fs::read_to_string(x.join(r"python-runtimes\PythonRuntimes.json")).unwrap(), r#"{"requirements":[],"haveAnyBasicScripts":false}"#);
+    }
+
+    /// The saved passwords are an optional part (f66776ac9): sealed on their own, in the entity's
+    /// folder under iTerm2's file name, and the folder is there, empty, when they are left out.
+    #[test]
+    fn export_carries_the_sealed_passwords_only_when_given() {
+        let root = temp("passwords");
+        let appdata = root.join("Termurion");
+        std::fs::create_dir_all(appdata.join("Scripts")).unwrap();
+        std::fs::write(appdata.join("settings.toml"), "[settings]\n").unwrap();
+        std::fs::write(appdata.join("profiles.toml"), "default = \"g\"\n").unwrap();
+        let snap = user_defaults(&appdata);
+        let scripts = appdata.join("Scripts");
+        let sealed = crate::sigarchive::encrypt(b"{}", "pw", 1000);
+        for (with, name) in [(Some(sealed.as_slice()), "with.termurionexport"), (None, "without.termurionexport")] {
+            let out = root.join(name);
+            export_into(&out, &Sources { app_support: &appdata, scripts: Some(&scripts), user_defaults: &snap, local: &|_| true, passwords: with }).unwrap();
+            let listing = tar(&["-tzf", &out.to_string_lossy()]);
+            let names: Vec<&str> = listing.lines().map(|l| l.trim_end_matches('/')).collect();
+            assert!(names.contains(&"keychain-passwords"), "{names:?}");
+            assert_eq!(names.contains(&"keychain-passwords/Passwords.iterm2passwords"), with.is_some(), "{names:?}");
+            if with.is_some() {
+                let x = root.join("x");
+                std::fs::create_dir_all(&x).unwrap();
+                tar(&["-xzf", &out.to_string_lossy(), "-C", &x.to_string_lossy()]);
+                assert_eq!(std::fs::read(x.join("keychain-passwords").join("Passwords.iterm2passwords")).unwrap(), sealed);
+            }
+        }
     }
 
     /// Beyond the plan: scripts at the root and in AutoLaunch become zips, a full environment's
@@ -618,7 +654,7 @@ mod tests {
         std::fs::write(full.join(r"Full\Full.py"), "print(4)\n").unwrap();
         let snap = user_defaults(&appdata);
         let out = root.join("out.termurionexport");
-        export_into(&out, &Sources { app_support: &appdata, scripts: Some(&scripts), user_defaults: &snap, local: &|_| true }).unwrap();
+        export_into(&out, &Sources { app_support: &appdata, scripts: Some(&scripts), user_defaults: &snap, local: &|_| true, passwords: None }).unwrap();
 
         let x = root.join("x");
         std::fs::create_dir_all(&x).unwrap();
@@ -660,7 +696,7 @@ mod tests {
             p != remote && p != far && p != auto
         };
         let out = root.join("out.termurionexport");
-        export_into(&out, &Sources { app_support: &appdata, scripts: Some(&scripts), user_defaults: &snap, local: &local }).unwrap();
+        export_into(&out, &Sources { app_support: &appdata, scripts: Some(&scripts), user_defaults: &snap, local: &local, passwords: None }).unwrap();
         assert!(asked.borrow().contains(&auto), "AutoLaunch is checked before it is listed");
 
         let x = root.join("x");
@@ -1002,7 +1038,7 @@ mod tests {
         std::fs::write(scripts.join(r"AutoLaunch\auto.py"), "print(1)\n").unwrap();
         let snap = user_defaults(&from);
         let out = root.join("x.termurionexport");
-        export_into(&out, &Sources { app_support: &from, scripts: Some(&scripts), user_defaults: &snap, local: &|_| true }).unwrap();
+        export_into(&out, &Sources { app_support: &from, scripts: Some(&scripts), user_defaults: &snap, local: &|_| true, passwords: None }).unwrap();
 
         let (to, temp_dir) = (root.join("To"), root.join("Temp"));
         std::fs::create_dir_all(&temp_dir).unwrap();

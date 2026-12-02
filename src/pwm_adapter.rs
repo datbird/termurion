@@ -324,7 +324,8 @@ pub struct ErrorResponse {
 pub enum AdapterError {
     /// The adapter rejected the login attempt; the message is its own reported reason.
     Login(String),
-    NotAuthenticated,
+    /// The adapter rejected the session; its own message, which may be empty.
+    NotAuthenticated(String),
     InvalidOutput,
     Handshake,
     Incompatible,
@@ -338,7 +339,8 @@ impl AdapterError {
     pub fn text(&self) -> String {
         match self {
             AdapterError::Login(message) => format!("Could not log in: {message}"),
-            AdapterError::NotAuthenticated => "Not authenticated.".to_string(),
+            AdapterError::NotAuthenticated(message) if message.trim().is_empty() => "Not authenticated.".to_string(),
+            AdapterError::NotAuthenticated(message) => message.clone(),
             AdapterError::InvalidOutput => "Invalid output.".to_string(),
             AdapterError::Handshake => "Handshake failed.".to_string(),
             AdapterError::Incompatible => "Incompatible protocol. Please update Termurion.".to_string(),
@@ -422,6 +424,77 @@ pub type MasterPasswordPrompt = Box<dyn FnMut(&str) -> Option<Secret> + Send>;
 /// The protocol's own subcommands, which a custom command may not name (`AP:1152-1156`).
 const BUILT_IN_SUBCOMMANDS: [&str; 7] = ["handshake", "login", "list-accounts", "get-password", "set-password", "add-account", "delete-account"];
 
+/// The login session an adapter is using, and the rules for recovering when the adapter rejects
+/// one (`AdapterSession.swift`). Every login gets a new generation; a command remembers the
+/// generation it was built with, so a rejection is matched to the session it was about even when
+/// several commands are in flight: one may log in again while another, built with the old session,
+/// is still running and then fails.
+#[derive(Default)]
+pub struct AdapterSession {
+    token: Option<Secret>,
+    generation: u64,
+    /// Whether the current session has been accepted by the adapter at least once.
+    accepted: bool,
+}
+
+/// What to do after the adapter rejects a session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Recovery {
+    /// Build the command again and run it. Building logs in first when there is no session.
+    Retry,
+    /// Logging in again will not help: the password manager rejected a session it had just issued,
+    /// before it ever worked. Show the error instead of asking for the master password in a loop.
+    Stop,
+}
+
+impl AdapterSession {
+    pub fn token(&self) -> Option<&Secret> {
+        self.token.as_ref()
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn accepted(&self) -> bool {
+        self.accepted
+    }
+
+    /// A login succeeded with a new session. An adapter without sessions gives no token, so every
+    /// command logs in first, as before.
+    pub fn logged_in(&mut self, token: Option<Secret>) {
+        self.token = token;
+        self.generation += 1;
+        self.accepted = false;
+    }
+
+    /// Forgets the session, as when the configuration is reset.
+    pub fn clear(&mut self) {
+        self.token = None;
+        self.accepted = false;
+    }
+
+    /// The adapter got past checking the session `generation` names, which proves the session works
+    /// even if the command then failed for another reason. `None` means unknown: the current one.
+    pub fn note_accepted(&mut self, generation: Option<u64>) {
+        if generation.unwrap_or(self.generation) == self.generation {
+            self.accepted = true;
+        }
+    }
+
+    /// The adapter rejected the session `generation` names. `None` means unknown: the current one.
+    pub fn note_rejected(&mut self, generation: Option<u64>) -> Recovery {
+        if generation.unwrap_or(self.generation) != self.generation || self.token.is_none() {
+            // An older session, or one already dropped. Whatever replaced it may be fine, so leave
+            // it alone and try again with it.
+            return Recovery::Retry;
+        }
+        let worked = self.accepted;
+        self.clear();
+        if worked { Recovery::Retry } else { Recovery::Stop }
+    }
+}
+
 /// One of the bundled adapters (KeePassXC, Bitwarden or Keeper) as a `Source`, speaking the
 /// protocol above over `runner`. `path_to_database`, `path_to_executable` and `settings` are
 /// already-resolved values the caller supplies (as `OnePassword::new` takes an already-resolved
@@ -436,8 +509,10 @@ pub struct Adapter<R: Runner> {
     user_account_id: Option<String>,
     prompt: MasterPasswordPrompt,
     handshake: Option<HandshakeResponse>,
-    /// The session token from `login`, kept only for this run (never written to disk).
-    token: Option<Secret>,
+    /// The session from `login`, kept only for this run (never written to disk).
+    session: AdapterSession,
+    /// Where the adapter's PATH comes from (the user's shell); None keeps the app's own.
+    shell_env: Option<std::sync::Arc<crate::pwm_shell_env::ShellEnvironment>>,
     /// The last account list's warning, trimmed and non-empty, until `take_warning`.
     warning: Option<String>,
     scope: Scope,
@@ -455,12 +530,19 @@ impl<R: Runner> Adapter<R> {
         user_account_id: Option<String>,
         prompt: MasterPasswordPrompt,
     ) -> Adapter<R> {
-        Adapter { runner, kind, path, path_to_database, path_to_executable, settings, user_account_id, prompt, handshake: None, token: None, warning: None, scope: Scope::Terminal }
+        Adapter { runner, kind, path, path_to_database, path_to_executable, settings, user_account_id, prompt, handshake: None, session: AdapterSession::default(), shell_env: None, warning: None, scope: Scope::Terminal }
     }
 
     /// Serves one password manager scope: its requests carry that scope's `mode`.
     pub fn with_scope(mut self, scope: Scope) -> Adapter<R> {
         self.scope = scope;
+        self
+    }
+
+    /// Runs the adapter with the user's shell PATH (ba0042135), so a tool that is a script finds its
+    /// interpreter. Not given on Windows, where the app's own environment is the user's.
+    pub fn with_shell_env(mut self, env: Option<std::sync::Arc<crate::pwm_shell_env::ShellEnvironment>>) -> Adapter<R> {
+        self.shell_env = env;
         self
     }
 
@@ -478,7 +560,7 @@ impl<R: Runner> Adapter<R> {
     }
 
     fn token_value(&self) -> Option<String> {
-        self.token.as_ref().map(|t| t.expose().to_string())
+        self.session.token().map(|t| t.expose().to_string())
     }
 
     /// One process run: `subcommand` is the adapter's one argument, `request` is encoded as JSON
@@ -489,7 +571,8 @@ impl<R: Runner> Adapter<R> {
         let req = Request {
             program: self.path.to_string_lossy().into_owned(),
             args: vec![subcommand.to_string()],
-            env: Vec::new(),
+            // Only the PATH: the adapter and the tool it runs find each other and their interpreters.
+            env: self.shell_env.as_ref().map(|e| vec![("PATH".to_string(), Secret::new(e.path()))]).unwrap_or_default(),
             stdin: Some(Secret::new(body)),
             timeout: Some(timeout_for(subcommand)),
             interactive: None,
@@ -497,7 +580,7 @@ impl<R: Runner> Adapter<R> {
         let out = self.runner.run(req).map_err(AdapterError::Other)?;
         let stdout = out.stdout.expose();
         if let Ok(err) = serde_json::from_str::<ErrorResponse>(stdout) {
-            return Err(if err.needs_authentication == Some(true) { AdapterError::NotAuthenticated } else { AdapterError::Other(err.error) });
+            return Err(if err.needs_authentication == Some(true) { AdapterError::NotAuthenticated(err.error) } else { AdapterError::Other(err.error) });
         }
         if out.code != 0 {
             return Err(AdapterError::Other(format!("Adapter returned code {}", out.code)));
@@ -523,51 +606,92 @@ impl<R: Runner> Adapter<R> {
     /// Handshakes if needed, then logs in if there is no session token yet, prompting for a
     /// master password only when the handshake says one is required (`AP:459-525`). Termurion never
     /// persists a master password or session token across runs (a Decision below), so this asks
-    /// again every time the token is cleared.
+    /// again every time the token is cleared. A wrong master password (the adapter flags it) asks
+    /// again with the reason under the prompt, a few times.
     fn ensure_authenticated(&mut self) -> Result<(), AdapterError> {
         self.ensure_handshake()?;
-        if self.token.is_some() {
+        if self.session.token().is_some() {
             return Ok(());
         }
-        let handshake = self.handshake.as_ref().ok_or(AdapterError::Handshake)?;
-        let master_password = if handshake.requires_master_password {
-            let label = handshake.master_password_label.as_deref().unwrap_or("master password");
-            let prompt_text = format!("Enter {label} for {}:", handshake.name);
-            let Some(password) = (self.prompt)(&prompt_text) else {
-                return Err(AdapterError::Other("Canceled.".to_string()));
+        let mut reason: Option<String> = None;
+        for _ in 0..MASTER_PASSWORD_TRIES {
+            let handshake = self.handshake.as_ref().ok_or(AdapterError::Handshake)?;
+            let master_password = if handshake.requires_master_password {
+                let label = handshake.master_password_label.as_deref().unwrap_or("master password");
+                let mut prompt_text = format!("Enter {label} for {}:", handshake.name);
+                if let Some(why) = &reason {
+                    prompt_text = format!("{prompt_text}\n{why}");
+                }
+                let Some(password) = (self.prompt)(&prompt_text) else {
+                    return Err(AdapterError::Other("Canceled.".to_string()));
+                };
+                Some(password)
+            } else {
+                None
             };
-            Some(password)
-        } else {
-            None
-        };
-        let request = LoginRequest { header: self.header(), user_account_id: self.user_account_id.clone(), master_password: master_password.as_ref().map(|p| p.expose().to_string()) };
-        let response: LoginResponse = match self.run("login", &request) {
-            Ok(r) => r,
-            Err(AdapterError::Other(message)) => return Err(AdapterError::Login(message)),
-            Err(e) => return Err(e),
-        };
-        self.token = response.token.map(Secret::new);
-        Ok(())
+            let request = LoginRequest { header: self.header(), user_account_id: self.user_account_id.clone(), master_password: master_password.as_ref().map(|p| p.expose().to_string()) };
+            match self.run::<_, LoginResponse>("login", &request) {
+                Ok(response) => {
+                    self.session.logged_in(response.token.map(Secret::new));
+                    return Ok(());
+                }
+                // A wrong master password: ask again, and say why.
+                Err(AdapterError::NotAuthenticated(message)) if master_password.is_some() && !message.trim().is_empty() => reason = Some(message),
+                Err(AdapterError::Other(message) | AdapterError::NotAuthenticated(message)) => return Err(AdapterError::Login(message)),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(AdapterError::Login(reason.unwrap_or_default()))
     }
 
     /// Ensures authentication, sends one request built by `build`, and decodes `Resp`. A reply
-    /// flagged `needsAuthentication` clears the token and retries the whole thing once, as every
-    /// recipe's `recovery` closure does in `AP` (e.g. `AP:656-664`).
+    /// flagged `needsAuthentication` is matched to the session the request was built with: the
+    /// session is dropped and the request rebuilt with a fresh login, once, unless that session was
+    /// issued a moment ago and never worked, which stops with the adapter's own message instead of
+    /// asking for the master password in a loop (`AdapterSession`, 5c7a35dd4).
     fn authed<Req: Serialize, Resp: for<'de> Deserialize<'de>>(&mut self, subcommand: &str, mut build: impl FnMut(&mut Self) -> Req) -> Result<Resp, String> {
         self.ensure_authenticated().map_err(|e| e.text())?;
+        let generation = self.session.generation();
         let request = build(self);
         match self.run(subcommand, &request) {
-            Ok(resp) => Ok(resp),
-            Err(AdapterError::NotAuthenticated) => {
-                self.token = None;
-                self.ensure_authenticated().map_err(|e| e.text())?;
-                let request = build(self);
-                self.run(subcommand, &request).map_err(|e| e.text())
+            Ok(resp) => {
+                self.session.note_accepted(Some(generation));
+                Ok(resp)
             }
-            Err(e) => Err(e.text()),
+            Err(AdapterError::NotAuthenticated(message)) => {
+                if self.session.note_rejected(Some(generation)) == Recovery::Stop {
+                    return Err(AdapterError::NotAuthenticated(message).text());
+                }
+                self.ensure_authenticated().map_err(|e| e.text())?;
+                let generation = self.session.generation();
+                let request = build(self);
+                match self.run(subcommand, &request) {
+                    Ok(resp) => {
+                        self.session.note_accepted(Some(generation));
+                        Ok(resp)
+                    }
+                    Err(e) => {
+                        // A second rejection is the session's too; any other failure got past it.
+                        if matches!(e, AdapterError::NotAuthenticated(_)) {
+                            self.session.note_rejected(Some(generation));
+                        } else {
+                            self.session.note_accepted(Some(generation));
+                        }
+                        Err(e.text())
+                    }
+                }
+            }
+            Err(e) => {
+                // Failing for another reason (an item deleted elsewhere) still got past the check.
+                self.session.note_accepted(Some(generation));
+                Err(e.text())
+            }
         }
     }
 }
+
+/// How many times a wrong master password is asked for again.
+const MASTER_PASSWORD_TRIES: usize = 3;
 
 impl<R: Runner> Source for Adapter<R> {
     fn kind(&self) -> Kind {
@@ -673,7 +797,7 @@ impl<R: Runner> Source for Adapter<R> {
         // Decision below); resetting drops the in-memory handshake and session only, so the next
         // call re-handshakes and re-logs in.
         self.handshake = None;
-        self.token = None;
+        self.session.clear();
     }
 
     fn take_warning(&mut self) -> Option<String> {
@@ -1028,5 +1152,160 @@ mod tests {
         let calls = requests.lock().unwrap();
         let (_, _, stdin) = calls.iter().find(|(_, args, _)| args == &vec!["list-accounts".to_string()]).expect("a list-accounts call");
         assert!(stdin.as_deref().unwrap().contains("\"mode\":\"browser\""));
+    }
+
+    fn session(token: &str) -> (AdapterSession, u64) {
+        let mut s = AdapterSession::default();
+        s.logged_in(Some(Secret::new(token.to_string())));
+        let g = s.generation();
+        (s, g)
+    }
+
+    #[test]
+    fn a_session_that_worked_is_renewed_and_one_that_never_did_stops() {
+        let (mut s, a) = session("A");
+        s.note_accepted(Some(a));
+        assert_eq!(s.note_rejected(Some(a)), Recovery::Retry);
+        assert!(s.token().is_none(), "the rejected session is dropped so the retry logs in");
+        // A fresh session rejected before it ever worked stops: logging in again would loop.
+        let (mut s, a) = session("A");
+        assert_eq!(s.note_rejected(Some(a)), Recovery::Stop);
+        assert!(s.token().is_none());
+        // A failure that is not an authentication one counts as accepted.
+        let (mut s, a) = session("A");
+        s.note_accepted(Some(a));
+        assert!(s.accepted());
+        assert_eq!(s.note_rejected(Some(a)), Recovery::Retry);
+    }
+
+    #[test]
+    fn a_stale_rejection_keeps_the_newer_session() {
+        let (mut s, a) = session("A");
+        s.note_accepted(Some(a));
+        // Two commands were built with A. The first is rejected, which renews the session.
+        assert_eq!(s.note_rejected(Some(a)), Recovery::Retry);
+        s.logged_in(Some(Secret::new("B".to_string())));
+        // The second, still carrying A, is rejected after the new login: retry with the current one.
+        assert_eq!(s.note_rejected(Some(a)), Recovery::Retry);
+        assert_eq!(s.token().map(Secret::expose), Some("B"), "the new session survives a stale rejection");
+        assert!(!s.accepted());
+        s.note_accepted(Some(s.generation()));
+        assert!(s.accepted());
+        // A success of the old session says nothing about the new one.
+        let (mut s, a) = session("A");
+        s.logged_in(Some(Secret::new("B".to_string())));
+        s.note_accepted(Some(a));
+        assert!(!s.accepted());
+        assert_eq!(s.note_rejected(Some(s.generation())), Recovery::Stop);
+    }
+
+    #[test]
+    fn rejections_with_no_session_unknown_generations_and_clear() {
+        let mut s = AdapterSession::default();
+        assert_eq!(s.note_rejected(None), Recovery::Retry);
+        // An adapter without sessions returns no token at login.
+        s.logged_in(None);
+        assert_eq!(s.note_rejected(Some(s.generation())), Recovery::Retry);
+        let (mut s, _) = session("A");
+        s.note_accepted(None);
+        assert!(s.accepted());
+        assert_eq!(s.note_rejected(None), Recovery::Retry);
+        assert!(s.token().is_none());
+        let (mut s, g) = session("A");
+        s.note_accepted(Some(g));
+        s.clear();
+        assert!((s.token().is_none()) && !s.accepted());
+    }
+
+    const REJECTED: &str = r#"{"error":"The vault is locked.","needsAuthentication":true}"#;
+
+    #[test]
+    fn a_rejected_working_session_logs_in_again_and_retries_the_rebuilt_command() {
+        let mut runner = FakeRunner::default();
+        let requests = runner.requests.clone();
+        runner.push(&handshake_json(serde_json::json!({"requiresMasterPassword": false})));
+        runner.push(r#"{"token":"first"}"#);
+        runner.push(r#"{"accounts":[]}"#);
+        runner.push(REJECTED);
+        runner.push(r#"{"token":"second"}"#);
+        runner.push(r#"{"accounts":[]}"#);
+        let mut a = adapter(runner, Box::new(|_| None));
+        a.accounts().expect("the first list works and proves the session");
+        a.accounts().expect("the rejection renews it and the rebuilt command carries the new token");
+        let calls = requests.lock().unwrap().clone();
+        let lists: Vec<&String> = calls.iter().filter(|c| c.1 == ["list-accounts"]).filter_map(|c| c.2.as_ref()).collect();
+        assert_eq!(lists.len(), 3);
+        assert!(lists[0].contains("first") && lists[1].contains("first") && lists[2].contains("second") && !lists[2].contains("first"), "the retry does not rerun a command that still carries the old token");
+    }
+
+    #[test]
+    fn a_session_rejected_before_it_worked_stops_with_the_adapters_message() {
+        let mut runner = FakeRunner::default();
+        let requests = runner.requests.clone();
+        runner.push(&handshake_json(serde_json::json!({"requiresMasterPassword": false})));
+        runner.push(r#"{"token":"fresh"}"#);
+        runner.push(REJECTED);
+        let mut a = adapter(runner, Box::new(|_| None));
+        assert_eq!(a.accounts().unwrap_err(), "The vault is locked.", "the message is shown, not \"Not authenticated.\"");
+        assert_eq!(requests.lock().unwrap().iter().filter(|c| c.1 == ["login"]).count(), 1, "no login loop");
+    }
+
+    #[test]
+    fn a_wrong_master_password_asks_again_with_the_reason() {
+        let mut runner = FakeRunner::default();
+        runner.push(&handshake_json(serde_json::json!({})));
+        runner.push(r#"{"error":"Incorrect master password.","needsAuthentication":true}"#);
+        runner.push(r#"{"token":"tok"}"#);
+        runner.push(r#"{"accounts":[]}"#);
+        let asked = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = asked.clone();
+        let mut a = adapter(runner, Box::new(move |text| {
+            log.lock().unwrap().push(text.to_string());
+            Some(Secret::new("pw".to_string()))
+        }));
+        a.accounts().expect("the second try works");
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 2);
+        assert!(!asked[0].contains("Incorrect") && asked[1].ends_with("\nIncorrect master password."), "{asked:?}");
+        // Three wrong answers in a row end with the reason.
+        let mut runner = FakeRunner::default();
+        runner.push(&handshake_json(serde_json::json!({})));
+        for _ in 0..3 {
+            runner.push(r#"{"error":"Incorrect master password.","needsAuthentication":true}"#);
+        }
+        let mut a = adapter(runner, Box::new(|_| Some(Secret::new("pw".to_string()))));
+        assert_eq!(a.accounts().unwrap_err(), "Could not log in: Incorrect master password.");
+    }
+
+    /// Records the environment a request carries (the `FakeRunner` keeps only the program, the
+    /// arguments and stdin).
+    struct EnvRunner(std::sync::Arc<Mutex<Vec<Vec<(String, String)>>>>, std::collections::VecDeque<String>);
+
+    impl Runner for EnvRunner {
+        fn run(&mut self, r: Request) -> Result<Output, String> {
+            self.0.lock().unwrap().push(r.env.iter().map(|(k, v)| (k.clone(), v.expose().to_string())).collect());
+            Ok(Output { code: 0, stdout: Secret::new(self.1.pop_front().ok_or("no more outputs")?), stderr: String::new() })
+        }
+    }
+
+    #[test]
+    fn an_adapter_runs_with_the_shell_path_and_nothing_else() {
+        let seen = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let outputs = [handshake_json(serde_json::json!({"requiresMasterPassword": false})), r#"{"token":"t"}"#.to_string(), r#"{"accounts":[]}"#.to_string()];
+        let env = crate::pwm_shell_env::ShellEnvironment::new(std::sync::Arc::new(|| Some("/home/u/.nvm/bin:/usr/bin".to_string())), Duration::from_secs(5), Duration::from_secs(30), Duration::from_secs(600));
+        let mut a = Adapter::new(EnvRunner(seen.clone(), outputs.clone().into()), Kind::Bitwarden, PathBuf::from("adapter"), None, None, HashMap::new(), None, Box::new(|_| None)).with_shell_env(Some(env));
+        a.accounts().expect("accounts");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3);
+        for e in seen.iter() {
+            assert_eq!(e.len(), 1, "only the PATH");
+            assert_eq!(e[0].0, "PATH");
+            assert!(e[0].1.starts_with("/home/u/.nvm/bin:/usr/bin:/opt/homebrew/bin"), "{}", e[0].1);
+        }
+        // Without one (Windows) the request carries no environment at all.
+        let none = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let mut a = Adapter::new(EnvRunner(none.clone(), outputs.into()), Kind::Bitwarden, PathBuf::from("adapter"), None, None, HashMap::new(), None, Box::new(|_| None));
+        a.accounts().expect("accounts");
+        assert!(none.lock().unwrap().iter().all(Vec::is_empty));
     }
 }

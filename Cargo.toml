@@ -34,6 +34,10 @@ prost = "0.14"
 rfd = "0.17"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+# Password Manager export files: iTerm2's SIGArchive encryption (AES-256-GCM, PBKDF2-HMAC-SHA256, NFC passphrase).
+aes-gcm = { version = "0.10", default-features = false, features = ["aes", "alloc", "zeroize"] }
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+unicode-normalization = "0.1"
 serde_json = { version = "1", features = ["preserve_order"] }
 pulldown-cmark = { version = "0.13", default-features = false }
 syntect = { version = "5", default-features = false, features = ["default-fancy"] }

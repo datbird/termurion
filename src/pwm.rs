@@ -507,9 +507,8 @@ fn item<T>(title: &str, checked: bool, enabled: bool, act: T) -> Entry<T> {
 /// What a gear menu item does.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GearItem {
-    RequireOpen,
-    RequireLock,
-    RequireEvery,
+    /// One of the four exclusive authentication choices.
+    Mode(AuthMode),
     Probe,
     SendReturn,
     Source(crate::pwm_source::Kind),
@@ -520,6 +519,8 @@ pub enum GearItem {
     /// An adapter's custom command, by name.
     Command(String),
     Reload,
+    Export,
+    Import,
 }
 
 /// What the gear menu shows: the stored settings as they are (the menu applies iTerm2's
@@ -528,9 +529,8 @@ pub enum GearItem {
 pub struct Gear {
     /// Every item is disabled while not authenticated (`W:1740-1742`).
     pub authenticated: bool,
-    pub require_open: bool,
-    pub require_lock: bool,
-    pub require_every: bool,
+    /// The stored authentication settings, shown as one choice.
+    pub mode: AuthMode,
     /// `should_probe`.
     pub probe: bool,
     pub send_return: bool,
@@ -549,9 +549,8 @@ pub struct Gear {
     pub browser: bool,
 }
 
-pub const GEAR_REQUIRE_OPEN: &str = "Require Authentication to Open Password Manager";
-pub const GEAR_REQUIRE_LOCK: &str = "Require Authentication after Screen Locks";
-pub const GEAR_REQUIRE_EVERY: &str = "Require Authentication on Every Open";
+pub const GEAR_EXPORT: &str = "Export Passwords\u{2026}";
+pub const GEAR_IMPORT: &str = "Import Passwords\u{2026}";
 pub const GEAR_PROBE: &str = "Probe Before Sending Password";
 pub const GEAR_SEND_RETURN: &str = "Automatically Send Return Key after Password";
 pub const GEAR_RESET_INTEGRATION: &str = "Reset Integration Configuration";
@@ -575,19 +574,16 @@ pub fn reset_title(can_reset: bool, name: &str) -> String {
 }
 
 /// The gear menu in the xib's order (`WX:243-314`) with iTerm2's `validateMenuItem:`
-/// (`W:1739-1813`): nothing while unauthenticated; the screen-lock and every-open items only
-/// with authentication required, and the screen-lock item checked and disabled while every-open
-/// is on (a kept bug: its stored value is not shown). An adapter's Settings and custom commands
+/// (`W:1739-1813`): nothing while unauthenticated; the four authentication choices as one
+/// exclusive set (e81d5c2c4), the current one checked. An adapter's Settings and custom commands
 /// go after Switch Account with a separator before them (`W:1670-1729`); the xib's separator
-/// before Reload Items stays.
+/// before Reload Items stays. Export and Import Passwords follow Reload Items after a separator
+/// and are enabled only while the system store is the source (f66776ac9).
 pub fn gear_menu(g: &Gear) -> Vec<Entry<GearItem>> {
     use crate::pwm_source::Kind;
-    let mut v = vec![
-        item(GEAR_REQUIRE_OPEN, g.require_open, true, GearItem::RequireOpen),
-        item(GEAR_REQUIRE_LOCK, g.require_lock || (g.require_open && g.require_every), g.require_open && !g.require_every, GearItem::RequireLock),
-        item(GEAR_REQUIRE_EVERY, g.require_every, g.require_open, GearItem::RequireEvery),
-        Entry::Separator,
-    ];
+    let mut v = Vec::new();
+    v.extend(AuthMode::ALL.into_iter().map(|m| item(m.title(), m == g.mode, true, GearItem::Mode(m))));
+    v.push(Entry::Separator);
     // The browser's window removes Probe, Send Return and the separator after them (`PMW:2406-2408`).
     if !g.browser {
         v.push(item(GEAR_PROBE, g.probe, true, GearItem::Probe));
@@ -609,6 +605,12 @@ pub fn gear_menu(g: &Gear) -> Vec<Entry<GearItem>> {
     }
     v.push(Entry::Separator);
     v.push(item(GEAR_RELOAD, false, true, GearItem::Reload));
+    v.push(Entry::Separator);
+    // Only the system store's passwords are exported and imported: other password managers have
+    // their own export, and importing into a store this window is not showing would confuse.
+    let store = g.source == Kind::CredentialManager;
+    v.push(item(GEAR_EXPORT, false, store, GearItem::Export));
+    v.push(item(GEAR_IMPORT, false, store, GearItem::Import));
     if !g.authenticated {
         for e in &mut v {
             if let Entry::Item { enabled, .. } = e {
@@ -836,11 +838,70 @@ pub fn setting(stored: &dyn Fn(&str) -> Option<bool>, key: &str) -> bool {
     stored(key).unwrap_or(matches!(key, REQUIRE_OPEN_KEY | PROBE_KEY | SEND_RETURN_KEY))
 }
 
+/// How often the password manager asks for the account password, Touch ID or Hello. The stored
+/// settings stay three independent ones for older versions; the menu shows them as one choice
+/// (`PasswordManagerAuthenticationMode`, e81d5c2c4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AuthMode {
+    Never,
+    OncePerLaunch,
+    OncePerLaunchAndAfterScreenLocks,
+    EveryOpen,
+}
+
+pub const MODE_NEVER: &str = "Don\u{2019}t Require Authentication";
+pub const MODE_ONCE: &str = "Require Authentication Once per Launch";
+pub const MODE_ONCE_AND_LOCK: &str = "Require Authentication Once per Launch and after Screen Locks";
+pub const MODE_EVERY: &str = "Require Authentication on Every Open";
+
+impl AuthMode {
+    pub const ALL: [AuthMode; 4] = [AuthMode::Never, AuthMode::OncePerLaunch, AuthMode::OncePerLaunchAndAfterScreenLocks, AuthMode::EveryOpen];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            AuthMode::Never => MODE_NEVER,
+            AuthMode::OncePerLaunch => MODE_ONCE,
+            AuthMode::OncePerLaunchAndAfterScreenLocks => MODE_ONCE_AND_LOCK,
+            AuthMode::EveryOpen => MODE_EVERY,
+        }
+    }
+
+    /// The mode the three stored settings mean. Every open wins over after-screen-locks because it
+    /// already asks on the first open after a lock; leftovers from before authentication was
+    /// turned off do not matter.
+    pub fn from_settings(required: bool, after_lock: bool, every_open: bool) -> AuthMode {
+        if !required {
+            AuthMode::Never
+        } else if every_open {
+            AuthMode::EveryOpen
+        } else if after_lock {
+            AuthMode::OncePerLaunchAndAfterScreenLocks
+        } else {
+            AuthMode::OncePerLaunch
+        }
+    }
+
+    /// What choosing the mode stores: (required, after screen locks, every open).
+    pub fn settings(self) -> (bool, bool, bool) {
+        (self != AuthMode::Never, self == AuthMode::OncePerLaunchAndAfterScreenLocks, self == AuthMode::EveryOpen)
+    }
+
+    /// Whether a screen lock revokes the cached authentication and closes an open window. True for
+    /// every mode that asks again after a lock: with every open, a window left open across a lock
+    /// would show passwords to whoever unlocks the screen.
+    pub fn revoked_by_screen_lock(self) -> bool {
+        matches!(self, AuthMode::OncePerLaunchAndAfterScreenLocks | AuthMode::EveryOpen)
+    }
+}
+
 /// The password manager's authentication for this run, shared by every window
 /// (`PasswordManagerDataSourceProvider.authenticated`).
 #[derive(Debug, Default)]
 pub struct Auth {
     pub authenticated: bool,
+    /// Counts revocations. A window's gate remembers the count it opened under, so a revocation
+    /// ends that open for good even if another caller authenticates later.
+    pub revocations: u64,
 }
 
 impl Auth {
@@ -865,17 +926,109 @@ impl Auth {
         self.authenticated = true;
     }
 
-    /// The prompt's answer: success authenticates, failure revokes.
-    pub fn granted(&mut self, ok: bool) {
-        self.authenticated = ok;
+    /// The prompt's answer: success authenticates, failure revokes. True when this revoked an
+    /// authentication that stood (the caller then locks the windows and forgets the names).
+    pub fn granted(&mut self, ok: bool) -> bool {
+        if ok {
+            self.authenticated = true;
+            false
+        } else {
+            self.revoke()
+        }
     }
 
-    /// The screen locked (`staticScreenDidLock:`): revoked when `after_lock`
-    /// (RequireAuthenticationAfterScreenLocks) is on.
-    pub fn screen_locked(&mut self, after_lock: bool) {
-        if after_lock {
-            self.authenticated = false;
+    /// Drops the authentication (`revokeAuthentication`); true when there was one.
+    pub fn revoke(&mut self) -> bool {
+        let was = self.authenticated;
+        self.authenticated = false;
+        if was {
+            self.revocations += 1;
         }
+        was
+    }
+
+    /// The screen locked (`staticScreenDidLock:`): revoked when the mode asks again after a lock
+    /// (`AuthMode::revoked_by_screen_lock`). True when an authentication was revoked.
+    pub fn screen_locked(&mut self, after_lock: bool) -> bool {
+        after_lock && self.revoke()
+    }
+}
+
+/// One window's right to show account data (`PasswordManagerOpenGate`). The provider caches a
+/// successful authentication for the launch, but in every-open mode each open must authenticate
+/// again before it shows anything, even while the provider is still authenticated from an earlier
+/// open; and a revocation ends this open for good.
+#[derive(Debug)]
+pub struct OpenGate {
+    for_this_open: bool,
+    revocations: u64,
+}
+
+impl OpenGate {
+    /// An earlier unlock counts for this window only when the mode lets it be reused.
+    pub fn new(auth: &Auth, may_reuse: bool) -> OpenGate {
+        OpenGate { for_this_open: auth.authenticated && may_reuse, revocations: auth.revocations }
+    }
+
+    /// Whether this window must authenticate before it shows accounts.
+    pub fn needs_authentication(&self, auth: &Auth) -> bool {
+        !self.unlocked(auth)
+    }
+
+    /// Records the result of this window's own prompt.
+    pub fn authentication_did_complete(&mut self, ok: bool, auth: &Auth) {
+        self.for_this_open = ok;
+        self.revocations = auth.revocations;
+    }
+
+    /// Whether the window may show account data now: its own open succeeded, the provider is still
+    /// authenticated, and nothing was revoked since.
+    pub fn unlocked(&self, auth: &Auth) -> bool {
+        self.for_this_open && auth.authenticated && auth.revocations == self.revocations
+    }
+
+    /// True once, when this window was unlocked and a revocation has since locked it: it clears its
+    /// rows and closes. A window still waiting on its own prompt shows nothing, so it is not told.
+    pub fn locked_by_revocation(&mut self, auth: &Auth) -> bool {
+        if self.for_this_open && auth.revocations != self.revocations {
+            self.for_this_open = false;
+            return true;
+        }
+        false
+    }
+}
+
+/// A request for a password that something waits on (an scp transfer asking the password manager).
+/// The waiter is called exactly once: with the chosen password, or with `None` when the manager
+/// closes without one, so it never waits forever (82344fba2). Dropping the request cancels it.
+pub struct PasswordRequest {
+    completion: Option<Box<dyn FnOnce(Option<Secret>) + Send>>,
+}
+
+impl PasswordRequest {
+    pub fn new(completion: impl FnOnce(Option<Secret>) + Send + 'static) -> PasswordRequest {
+        PasswordRequest { completion: Some(Box::new(completion)) }
+    }
+
+    /// A password was chosen. The completion is taken before it runs, so a reentrant call cannot
+    /// run it a second time.
+    pub fn chosen(&mut self, password: Secret) {
+        if let Some(done) = self.completion.take() {
+            done(Some(password));
+        }
+    }
+
+    /// The manager closed: cancels the request unless it was already answered.
+    pub fn closed(&mut self) {
+        if let Some(done) = self.completion.take() {
+            done(None);
+        }
+    }
+}
+
+impl Drop for PasswordRequest {
+    fn drop(&mut self) {
+        self.closed();
     }
 }
 
@@ -1027,9 +1180,7 @@ mod tests {
         };
         let gear = Gear {
             authenticated: true,
-            require_open: true,
-            require_lock: false,
-            require_every: false,
+            mode: AuthMode::OncePerLaunch,
             probe: should_probe(true, 0.5),
             send_return: false,
             source: Kind::CredentialManager,
@@ -1044,8 +1195,9 @@ mod tests {
         assert_eq!(
             titles(&menu),
             vec![
-                "Require Authentication to Open Password Manager",
-                "Require Authentication after Screen Locks",
+                "Don\u{2019}t Require Authentication",
+                "Require Authentication Once per Launch",
+                "Require Authentication Once per Launch and after Screen Locks",
                 "Require Authentication on Every Open",
                 "-",
                 "Probe Before Sending Password",
@@ -1062,6 +1214,9 @@ mod tests {
                 "Switch Account",
                 "-",
                 "Reload Items",
+                "-",
+                "Export Passwords\u{2026}",
+                "Import Passwords\u{2026}",
             ]
         );
         let item = |v: &[Entry<GearItem>], want: GearItem| -> (bool, bool) {
@@ -1072,8 +1227,13 @@ mod tests {
                 })
                 .expect("the item is in the menu")
         };
-        assert_eq!(item(&menu, GearItem::RequireOpen), (true, true));
-        assert_eq!(item(&menu, GearItem::RequireLock), (false, true));
+        // One exclusive choice: exactly the current mode is checked, and every choice is enabled.
+        for m in AuthMode::ALL {
+            assert_eq!(item(&menu, GearItem::Mode(m)), (m == AuthMode::OncePerLaunch, true));
+        }
+        assert_eq!(item(&menu, GearItem::Export), (false, true));
+        let other = Gear { source: Kind::Bitwarden, ..gear.clone() };
+        assert_eq!(item(&gear_menu(&other), GearItem::Import), (false, false), "only the system store exports and imports");
         assert_eq!(item(&menu, GearItem::Probe), (true, true));
         assert_eq!(item(&menu, GearItem::Source(Kind::CredentialManager)), (true, true));
         assert_eq!(item(&menu, GearItem::Source(Kind::OnePassword)), (false, true));
@@ -1081,13 +1241,11 @@ mod tests {
         assert_eq!(item(&menu, GearItem::SwitchAccount), (false, false));
         assert!(!should_probe(true, 0.0) && !should_probe(false, 0.5));
 
-        // The kept bug: after-screen-locks shows checked and disabled while every-open is on.
-        let every = Gear { require_every: true, ..gear.clone() };
-        assert_eq!(item(&gear_menu(&every), GearItem::RequireLock), (true, false));
-        assert_eq!(item(&gear_menu(&every), GearItem::RequireEvery), (true, true));
-        let open_off = Gear { require_open: false, ..gear.clone() };
-        assert!(!item(&gear_menu(&open_off), GearItem::RequireLock).1);
-        assert!(!item(&gear_menu(&open_off), GearItem::RequireEvery).1);
+        for m in AuthMode::ALL {
+            let shown = Gear { mode: m, ..gear.clone() };
+            let checked: Vec<_> = AuthMode::ALL.into_iter().filter(|x| item(&gear_menu(&shown), GearItem::Mode(*x)).0).collect();
+            assert_eq!(checked, [m]);
+        }
         let locked = Gear { authenticated: false, ..gear.clone() };
         assert!(gear_menu(&locked).iter().all(|e| !matches!(e, Entry::Item { enabled: true, .. })));
 
@@ -1103,8 +1261,8 @@ mod tests {
         };
         let menu = gear_menu(&adapter);
         assert_eq!(
-            titles(&menu)[14..].to_vec(),
-            vec!["Reset KeePassXC Configuration", "Switch Account", "-", "Settings\u{2026}", "Sync Now", "-", "Reload Items"]
+            titles(&menu)[15..].to_vec(),
+            vec!["Reset KeePassXC Configuration", "Switch Account", "-", "Settings\u{2026}", "Sync Now", "-", "Reload Items", "-", "Export Passwords\u{2026}", "Import Passwords\u{2026}"]
         );
         assert_eq!(item(&menu, GearItem::Command("sync".to_string())), (false, true));
         assert_eq!(item(&menu, GearItem::Reset), (false, true));
@@ -1362,9 +1520,7 @@ mod tests {
     fn browser_gear_follows_iterm2() {
         let gear = Gear {
             authenticated: true,
-            require_open: true,
-            require_lock: false,
-            require_every: false,
+            mode: AuthMode::OncePerLaunch,
             probe: true,
             send_return: false,
             source: crate::pwm_source::Kind::CredentialManager,
@@ -1396,5 +1552,150 @@ mod tests {
         let at = expect.iter().position(|a| a.is_none()).unwrap();
         expect.remove(at + 1);
         assert_eq!(browser, expect);
+    }
+
+    #[test]
+    fn the_three_settings_show_as_one_choice() {
+        let mode = AuthMode::from_settings;
+        // Leftovers from before authentication was turned off do not matter.
+        for (lock, every) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(mode(false, lock, every), AuthMode::Never);
+        }
+        assert_eq!(mode(true, false, false), AuthMode::OncePerLaunch);
+        assert_eq!(mode(true, true, false), AuthMode::OncePerLaunchAndAfterScreenLocks);
+        // Every open takes precedence: it already asks on the first open after a lock.
+        assert_eq!(mode(true, false, true), AuthMode::EveryOpen);
+        assert_eq!(mode(true, true, true), AuthMode::EveryOpen);
+        // Choosing a mode stores settings that read back as it.
+        for m in AuthMode::ALL {
+            let (required, lock, every) = m.settings();
+            assert_eq!(mode(required, lock, every), m);
+        }
+        assert!(AuthMode::OncePerLaunchAndAfterScreenLocks.revoked_by_screen_lock() && AuthMode::EveryOpen.revoked_by_screen_lock());
+        assert!(!AuthMode::OncePerLaunch.revoked_by_screen_lock() && !AuthMode::Never.revoked_by_screen_lock());
+        assert_eq!(
+            AuthMode::ALL.map(AuthMode::title),
+            ["Don\u{2019}t Require Authentication", "Require Authentication Once per Launch", "Require Authentication Once per Launch and after Screen Locks", "Require Authentication on Every Open"]
+        );
+    }
+
+    #[test]
+    fn every_open_mode_asks_each_open_and_hides_accounts() {
+        let every = |a: &Auth| a.needs_prompt(true, true);
+        let mut auth = Auth::default();
+        auth.granted(true); // unlocked earlier in this launch
+        // Every open: the earlier unlock is not reused, so each open asks.
+        assert!(every(&auth));
+        let mut gate = OpenGate::new(&auth, Auth::may_reuse(true, true));
+        assert!(gate.needs_authentication(&auth) && !gate.unlocked(&auth), "no accounts behind the prompt");
+        gate.authentication_did_complete(true, &auth);
+        assert!(!gate.needs_authentication(&auth) && gate.unlocked(&auth));
+        // The next open starts over, however long the first stays open.
+        let second = OpenGate::new(&auth, Auth::may_reuse(true, true));
+        assert!(second.needs_authentication(&auth));
+        // A failed prompt stays locked.
+        let mut failed = OpenGate::new(&auth, false);
+        failed.authentication_did_complete(false, &auth);
+        assert!(!failed.unlocked(&auth));
+        // Once per launch (with or without screen locks), or no authentication: an earlier unlock
+        // is reused, so nothing is asked and nothing is hidden.
+        let reused = OpenGate::new(&auth, Auth::may_reuse(true, false));
+        assert!(!reused.needs_authentication(&auth) && reused.unlocked(&auth));
+        // The first open of a launch is locked until its prompt succeeds.
+        let mut fresh_auth = Auth::default();
+        let mut first = OpenGate::new(&fresh_auth, true);
+        assert!(first.needs_authentication(&fresh_auth));
+        fresh_auth.granted(true);
+        first.authentication_did_complete(true, &fresh_auth);
+        assert!(first.unlocked(&fresh_auth));
+        // Not required: no prompt and the open authenticates silently.
+        let mut off = Auth::default();
+        assert!(!off.needs_prompt(false, true));
+        off.open_unprompted();
+        assert!(off.authenticated);
+    }
+
+    #[test]
+    fn a_revoked_window_stays_locked_and_is_told_once() {
+        let mut auth = Auth::default();
+        auth.granted(true);
+        let mut gate = OpenGate::new(&auth, true);
+        assert!(gate.unlocked(&auth));
+        // A failed or cancelled prompt from any caller revokes it.
+        assert!(auth.granted(false), "a standing authentication was revoked");
+        assert!(!gate.unlocked(&auth));
+        assert!(gate.locked_by_revocation(&auth), "the window is told, to clear its rows");
+        assert!(!gate.locked_by_revocation(&auth), "only once");
+        // Another caller authenticating later does not unlock this open again.
+        auth.granted(true);
+        assert!(!gate.unlocked(&auth));
+        // Revoking when nothing stood tells nobody.
+        let mut bare = Auth::default();
+        let mut waiting = OpenGate::new(&bare, true);
+        assert!(!bare.revoke() && !waiting.locked_by_revocation(&bare));
+        // A window waiting on its own prompt is not told; its prompt's result decides.
+        let mut other = Auth::default();
+        other.granted(true);
+        let mut pending = OpenGate::new(&other, false);
+        other.revoke();
+        assert!(!pending.locked_by_revocation(&other));
+        other.granted(true);
+        pending.authentication_did_complete(true, &other);
+        assert!(pending.unlocked(&other));
+    }
+
+    #[test]
+    fn a_screen_lock_revokes_and_forgets_names() {
+        use crate::pwm_prompt::{cached_names, forget_names, set_cached_names};
+        use crate::pwm_source::Scope;
+        // The modes that ask again after a lock revoke on a lock; the others keep the grant.
+        for (mode, revoked) in [(AuthMode::Never, false), (AuthMode::OncePerLaunch, false), (AuthMode::OncePerLaunchAndAfterScreenLocks, true), (AuthMode::EveryOpen, true)] {
+            let mut auth = Auth::default();
+            auth.granted(true);
+            assert_eq!(auth.screen_locked(mode.revoked_by_screen_lock()), revoked, "{mode:?}");
+            assert_eq!(auth.authenticated, !revoked, "{mode:?}");
+        }
+        // A lock without a window still revokes: nothing here needs a window.
+        let mut auth = Auth::default();
+        auth.granted(true);
+        let mut gate = OpenGate::new(&auth, true);
+        auth.screen_locked(true);
+        assert!(gate.locked_by_revocation(&auth));
+        // The account names the trigger pop-up lists are forgotten with the terminal's grant, and
+        // the browser's revocation leaves the terminal's names alone.
+        set_cached_names(vec!["secret user".to_string()]);
+        forget_names(Scope::Browser);
+        assert_eq!(cached_names(), ["secret user"]);
+        forget_names(Scope::Terminal);
+        assert!(cached_names().is_empty());
+    }
+
+    #[test]
+    fn closing_the_manager_cancels_an_scp_password_request() {
+        use std::sync::{Arc, Mutex};
+        let calls: Arc<Mutex<Vec<Option<String>>>> = Arc::default();
+        let make = || {
+            let calls = calls.clone();
+            PasswordRequest::new(move |p| calls.lock().unwrap().push(p.map(|s| s.expose().to_string())))
+        };
+        let mut closed = make();
+        closed.closed();
+        assert_eq!(calls.lock().unwrap().as_slice(), [None], "closing without a choice cancels");
+        calls.lock().unwrap().clear();
+        let mut chosen = make();
+        chosen.chosen(Secret::new("hunter2".to_string()));
+        assert_eq!(calls.lock().unwrap().as_slice(), [Some("hunter2".to_string())]);
+        chosen.closed();
+        drop(chosen);
+        assert_eq!(calls.lock().unwrap().len(), 1, "closing after a choice does not call again");
+        calls.lock().unwrap().clear();
+        let mut twice = make();
+        twice.closed();
+        twice.closed();
+        drop(twice);
+        assert_eq!(calls.lock().unwrap().as_slice(), [None], "closing twice calls once");
+        calls.lock().unwrap().clear();
+        drop(make());
+        assert_eq!(calls.lock().unwrap().as_slice(), [None], "a request dropped unanswered is cancelled");
     }
 }

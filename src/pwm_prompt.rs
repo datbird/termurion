@@ -116,6 +116,14 @@ pub fn set_cached_names(names: Vec<String>) {
     *CACHED.lock().unwrap_or_else(|e| e.into_inner()) = names;
 }
 
+/// Forgets the names when a store's authentication is revoked (`PasswordManagerCachedNamesTests`):
+/// only the terminal's names are cached, so a browser revocation leaves them alone.
+pub fn forget_names(scope: crate::pwm_source::Scope) {
+    if scope == crate::pwm_source::Scope::Terminal {
+        set_cached_names(Vec::new());
+    }
+}
+
 pub fn cached_names() -> Vec<String> {
     CACHED.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }

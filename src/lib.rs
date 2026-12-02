@@ -539,6 +539,8 @@ pub mod open_quickly;
 pub mod pwm;
 pub mod echo_probe;
 pub mod pwm_prompt;
+pub mod pwm_archive;
+pub mod pwm_shell_env;
 pub mod pwm_source;
 pub mod pwm_run;
 pub mod pwm_cli;

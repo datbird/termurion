@@ -64,6 +64,7 @@ pub mod pty;
 pub mod quarantine;
 pub mod registry;
 pub mod shell_extras;
+pub mod shell_path;
 pub mod sizing;
 pub mod shell_open;
 pub mod shellfs;

@@ -4,6 +4,8 @@
 //! The file is untrusted input: every length is checked arithmetic, nothing allocates from a
 //! length the file claims, and nothing is unpacked here.
 
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use sha2::{Digest, Sha256};
 
 /// The header chunk's text (`SIGArchiveHeaderMagicString`).
@@ -55,6 +57,8 @@ pub enum SigError {
     TrustFailed,
     InputFileMalformed,
     IoRead,
+    /// A passphrase-encrypted archive is opened with `decrypt`, never verified as a script.
+    Encrypted,
 }
 
 pub const CORRUPT: &str = "This script archive is corrupt and cannot be installed.";
@@ -96,6 +100,7 @@ impl SigError {
             SigError::TrustFailed => "Trust chain verification failed",
             SigError::SignatureDoesNotMatchPayload => "Signature does not match payload",
             SigError::IoRead => "Error reading source file",
+            SigError::Encrypted => "The archive is encrypted",
         };
         format!("{t}.")
     }
@@ -152,6 +157,10 @@ fn parse_detail(bytes: &[u8]) -> Result<Parsed, (SigError, Option<String>)> {
     }
     let m = first_with(Tag::Metadata).ok_or(plain(SigError::NoMetadata))?;
     let metadata = std::str::from_utf8(data(bytes, &cs[m])).map_err(|_| plain(SigError::MalformedMetadata))?;
+    // An encrypted archive is never signed, so ciphertext is never mistaken for a verified payload.
+    if parse_metadata(metadata).is_ok_and(|d| d.contains_key("encryption")) {
+        return Err(plain(SigError::Encrypted));
+    }
     verify_metadata(metadata)?;
     // SAR:146-167: signature2 is the last chunk, and signs every chunk before it.
     let last = cs.last().filter(|c| c.tag == Tag::Signature2 as i64).ok_or(plain(SigError::NoSignature))?;
@@ -315,6 +324,220 @@ pub fn verify_file(bytes: &[u8], v: &dyn Verifier) -> Result<Verified, String> {
     Ok(Verified { payload, leaf, author, issuer })
 }
 
+// --- Passphrase encryption (`SIGArchiveEncryption.m`, `SIGArchiveBuilder.m`, `SIGArchiveReader.m`) ---
+//
+// An encrypted archive is a header chunk, a metadata chunk and one payload chunk holding an
+// AES-256-GCM sealed box (12-byte nonce, ciphertext, 16-byte tag). The key is PBKDF2-HMAC-SHA256
+// over the NFC form of the passphrase, with the iteration count and salt in the metadata. The
+// additional authenticated data is every byte that precedes the sealed box (the header, the
+// metadata with its KDF parameters, and the payload chunk's tag and length), so the file moves
+// between iTerm2 and Termurion unchanged. Integrity comes from GCM alone: the tag check is
+// constant time, and nothing here compares secrets itself.
+
+pub const ENCRYPTION_AES256GCM: &str = "aes-256-gcm";
+pub const KDF_PBKDF2_SHA256: &str = "pbkdf2-sha256";
+pub const KEY_LENGTH: usize = 32;
+pub const SALT_LENGTH: usize = 16;
+const NONCE_LENGTH: usize = 12;
+/// Nonce plus tag.
+pub const OVERHEAD: usize = 12 + 16;
+pub const DEFAULT_ITERATIONS: u32 = 600_000;
+/// Readers refuse fewer, so a forged file cannot downgrade the work factor.
+pub const MINIMUM_ITERATIONS: u32 = 100_000;
+/// Caps the work a crafted file can make a reader do.
+pub const MAXIMUM_ITERATIONS: u32 = 10_000_000;
+/// Every metadata key a reader looks at; the rest are ignored (`SIGArchiveGetKnownKeys`).
+const KNOWN_KEYS: [&str; 6] = ["version", "digest-type", "encryption", "kdf", "kdf-iterations", "kdf-salt"];
+
+/// Why an encrypted archive could not be made or opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EncError {
+    /// The file is not a well-formed archive (the same errors the script verifier gives).
+    Archive(SigError),
+    NotEncrypted,
+    /// An algorithm or an iteration count this version does not support; the detail is for the log.
+    Unsupported(Option<String>),
+    BadParameters,
+    /// A wrong passphrase, or a file that was changed after it was written.
+    DecryptionFailed,
+    EncryptionFailed,
+}
+
+impl EncError {
+    /// iTerm2's text (`SIGError.m`) with a final period.
+    pub fn text(&self) -> String {
+        match self {
+            EncError::Archive(e) => e.text(),
+            EncError::NotEncrypted => "The archive is not encrypted.".to_string(),
+            EncError::Unsupported(Some(detail)) => format!("{detail}."),
+            EncError::Unsupported(None) => SigError::UnsupportedAlgorithm.text(),
+            EncError::BadParameters => "The archive\u{2019}s encryption parameters are invalid.".to_string(),
+            EncError::DecryptionFailed => "Decryption failed. The passphrase is wrong or the file is damaged.".to_string(),
+            EncError::EncryptionFailed => "Encryption failed.".to_string(),
+        }
+    }
+}
+
+impl From<SigError> for EncError {
+    fn from(e: SigError) -> EncError {
+        EncError::Archive(e)
+    }
+}
+
+/// Overwrites a buffer with zeros in a way the optimizer keeps.
+pub fn wipe(bytes: &mut [u8]) {
+    for b in bytes.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusive reference.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+/// A derived key, wiped when dropped.
+struct Key([u8; KEY_LENGTH]);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// The key for `passphrase`: it is normalized to NFC first, so one typed composed and one pasted
+/// from a file name (decomposed) give the same key.
+fn derive_key(passphrase: &str, salt: &[u8], iterations: u32) -> Key {
+    use unicode_normalization::UnicodeNormalization;
+    let mut normalized = String::with_capacity(passphrase.len().saturating_mul(3).saturating_add(16));
+    normalized.extend(passphrase.nfc());
+    let mut bytes = normalized.into_bytes();
+    let mut key = Key([0u8; KEY_LENGTH]);
+    pbkdf2::pbkdf2_hmac::<Sha256>(&bytes, salt, iterations.max(1), &mut key.0);
+    wipe(&mut bytes);
+    key
+}
+
+fn chunk_bytes(tag: Tag, payload: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(16 + payload.len());
+    v.extend((tag as i64).to_be_bytes());
+    v.extend((payload.len() as i64).to_be_bytes());
+    v.extend(payload);
+    v
+}
+
+/// The metadata's `key=value` rows: only known keys count, and a repeated one is malformed
+/// (`SIGArchiveParseMetadata`).
+fn parse_metadata(metadata: &str) -> Result<std::collections::HashMap<&str, &str>, SigError> {
+    let mut map = std::collections::HashMap::new();
+    for row in metadata.split('\n') {
+        let Some((key, value)) = row.split_once('=') else { continue };
+        if !KNOWN_KEYS.contains(&key) {
+            continue;
+        }
+        if map.insert(key, value).is_some() {
+            return Err(SigError::MalformedMetadata);
+        }
+    }
+    Ok(map)
+}
+
+/// The archive's chunks with its header checked and its metadata read.
+fn open_encrypted(bytes: &[u8]) -> Result<(Vec<Chunk>, std::collections::HashMap<&str, &str>), SigError> {
+    let cs = chunks(bytes)?;
+    let h = cs.iter().position(|c| c.tag == Tag::Header as i64).ok_or(SigError::NoHeader)?;
+    if h != 0 || data(bytes, &cs[0]) != MAGIC.as_bytes() {
+        return Err(SigError::MalformedHeader);
+    }
+    let m = cs.iter().find(|c| c.tag == Tag::Metadata as i64).ok_or(SigError::NoMetadata)?;
+    let metadata = std::str::from_utf8(data(bytes, m)).map_err(|_| SigError::MalformedMetadata)?;
+    let map = parse_metadata(metadata)?;
+    Ok((cs, map))
+}
+
+/// Whether the file is a passphrase-encrypted archive (`isEncrypted`).
+pub fn is_encrypted(bytes: &[u8]) -> bool {
+    open_encrypted(bytes).is_ok_and(|(_, m)| m.contains_key("encryption"))
+}
+
+/// Seals `payload` under `passphrase` with a random salt and nonce.
+pub fn encrypt(payload: &[u8], passphrase: &str, iterations: u32) -> Vec<u8> {
+    let mut salt = [0u8; SALT_LENGTH];
+    let mut nonce = [0u8; NONCE_LENGTH];
+    getrandom::fill(&mut salt).expect("the system random source failed");
+    getrandom::fill(&mut nonce).expect("the system random source failed");
+    encrypt_with(payload, passphrase, iterations, &salt, &nonce).expect("AES-GCM sealing cannot fail for a 12-byte nonce")
+}
+
+fn encrypt_with(payload: &[u8], passphrase: &str, iterations: u32, salt: &[u8; SALT_LENGTH], nonce: &[u8; NONCE_LENGTH]) -> Result<Vec<u8>, EncError> {
+    use base64::Engine as _;
+    let metadata = format!(
+        "version=2\nencryption={ENCRYPTION_AES256GCM}\nkdf={KDF_PBKDF2_SHA256}\nkdf-iterations={iterations}\nkdf-salt={}",
+        base64::engine::general_purpose::STANDARD.encode(salt)
+    );
+    let mut out = chunk_bytes(Tag::Header, MAGIC.as_bytes());
+    out.extend(chunk_bytes(Tag::Metadata, metadata.as_bytes()));
+    // The AAD is everything already written plus this chunk's tag and length.
+    let sealed_len = payload.len().checked_add(OVERHEAD).ok_or(EncError::EncryptionFailed)?;
+    out.extend((Tag::Payload as i64).to_be_bytes());
+    out.extend((sealed_len as i64).to_be_bytes());
+    let aad = out.clone();
+    let key = derive_key(passphrase, salt, iterations);
+    let cipher = Aes256Gcm::new_from_slice(&key.0).map_err(|_| EncError::EncryptionFailed)?;
+    let sealed = cipher.encrypt(Nonce::from_slice(nonce), Payload { msg: payload, aad: &aad }).map_err(|_| EncError::EncryptionFailed)?;
+    out.extend(nonce);
+    out.extend(sealed);
+    Ok(out)
+}
+
+/// Opens an encrypted archive, refusing fewer than `MINIMUM_ITERATIONS` (`decryptedPayload`).
+pub fn decrypt(bytes: &[u8], passphrase: &str) -> Result<Vec<u8>, EncError> {
+    decrypt_with_minimum(bytes, passphrase, MINIMUM_ITERATIONS)
+}
+
+/// `decrypt` with a lower floor, for tests that would otherwise run 100,000 rounds each.
+pub fn decrypt_with_minimum(bytes: &[u8], passphrase: &str, minimum: u32) -> Result<Vec<u8>, EncError> {
+    use base64::Engine as _;
+    let (cs, meta) = open_encrypted(bytes)?;
+    if !meta.contains_key("encryption") {
+        return Err(EncError::NotEncrypted);
+    }
+    if leading_integer(meta.get("version").copied().unwrap_or("")) > 2 {
+        return Err(SigError::VersionTooNew.into());
+    }
+    if meta.get("encryption") != Some(&ENCRYPTION_AES256GCM) || meta.get("kdf") != Some(&KDF_PBKDF2_SHA256) {
+        return Err(EncError::Unsupported(None));
+    }
+    // NSScanner: the whole string is digits; a number too big for 64 bits counts as huge.
+    let text = meta.get("kdf-iterations").copied().unwrap_or("");
+    let scanned: Option<u64> = (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse().unwrap_or(u64::MAX));
+    let salt = meta.get("kdf-salt").and_then(|s| base64::engine::general_purpose::STANDARD.decode(s).ok());
+    if let Some(n) = scanned.filter(|n| *n > u64::from(MAXIMUM_ITERATIONS)) {
+        // Not necessarily damage: a newer version may use more iterations than this one allows.
+        return Err(EncError::Unsupported(Some(format!("The archive uses {n} key derivation iterations, more than the maximum of {MAXIMUM_ITERATIONS}"))));
+    }
+    let (Some(iterations), Some(salt)) = (scanned, salt) else { return Err(EncError::BadParameters) };
+    if iterations < u64::from(minimum) || salt.len() != SALT_LENGTH {
+        return Err(EncError::BadParameters);
+    }
+    let payload = cs.iter().find(|c| c.tag == Tag::Payload as i64).ok_or(SigError::NoPayload)?;
+    // Nothing may follow the sealed box: bytes after it are not authenticated.
+    if cs.last().is_some_and(|c| c.offset != payload.offset) {
+        return Err(SigError::InputFileMalformed.into());
+    }
+    // The AAD is everything before the payload, so the metadata must be in it.
+    if cs.iter().find(|c| c.tag == Tag::Metadata as i64).is_some_and(|m| m.offset > payload.offset) {
+        return Err(SigError::InputFileMalformed.into());
+    }
+    let sealed = data(bytes, payload);
+    // `offset` is where the payload starts; its 16-byte tag and length precede it.
+    let aad = &bytes[..payload.offset as usize];
+    if sealed.len() < OVERHEAD {
+        return Err(EncError::DecryptionFailed);
+    }
+    let key = derive_key(passphrase, &salt, iterations as u32);
+    let cipher = Aes256Gcm::new_from_slice(&key.0).map_err(|_| EncError::DecryptionFailed)?;
+    let (nonce, boxed) = sealed.split_at(NONCE_LENGTH);
+    cipher.decrypt(Nonce::from_slice(nonce), Payload { msg: boxed, aad }).map_err(|_| EncError::DecryptionFailed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -454,5 +677,142 @@ mod tests {
         assert_eq!(verify_file(&good(), &Fake(Ok(None))), Err(CERT_BAD.to_string()));
         assert_eq!(verify_file(&leaf_archive, &Fake(Err(SigError::TrustFailed))), Err("Trust chain verification failed.".to_string()));
         assert_eq!(verify_file(&with_meta(b"version=2\ndigest-type=MD5"), &Fake(Ok(None))), Err("Algorithm \"MD5\" not supported.".to_string()));
+    }
+
+    // Far below the production minimum so the tests stay fast; readers are lowered to match.
+    const FAST: u32 = 1000;
+
+    fn sealed(payload: &[u8], passphrase: &str) -> Vec<u8> {
+        encrypt(payload, passphrase, FAST)
+    }
+
+    fn open(bytes: &[u8], passphrase: &str) -> Result<Vec<u8>, EncError> {
+        decrypt_with_minimum(bytes, passphrase, FAST)
+    }
+
+    #[test]
+    fn an_encrypted_archive_round_trips() {
+        let payload = b"the payload";
+        let file = sealed(payload, "hunter2");
+        assert!(is_encrypted(&file));
+        assert_eq!(open(&file, "hunter2").unwrap(), payload);
+        assert_eq!(open(&sealed(b"", "hunter2"), "hunter2").unwrap(), b"");
+        // Never stored in the clear, and a fresh salt and nonce make each file different.
+        assert!(!file.windows(payload.len()).any(|w| w == payload));
+        assert_ne!(sealed(payload, "hunter2"), file);
+        assert_eq!(open(&file, "wrong"), Err(EncError::DecryptionFailed));
+        assert_eq!(EncError::DecryptionFailed.text(), "Decryption failed. The passphrase is wrong or the file is damaged.");
+    }
+
+    #[test]
+    fn an_encrypted_archive_is_laid_out_like_upstream() {
+        let file = sealed(b"abc", "x");
+        let cs = chunks(&file).unwrap();
+        assert_eq!(cs.iter().map(|c| c.tag).collect::<Vec<_>>(), [0, 2, 1]);
+        assert_eq!(data(&file, &cs[0]), MAGIC.as_bytes());
+        let meta = std::str::from_utf8(data(&file, &cs[1])).unwrap();
+        assert!(meta.starts_with("version=2\nencryption=aes-256-gcm\nkdf=pbkdf2-sha256\nkdf-iterations=1000\nkdf-salt="), "{meta}");
+        assert_eq!(cs[2].len as usize, 3 + OVERHEAD);
+    }
+
+    /// `tests/fixtures/pwm/upstream.iterm2passwords` is written by `make_fixture.py`, which follows
+    /// `SIGArchiveBuilder.m` and `SIGArchiveEncryption.m` with Python's own crypto (upstream's tests
+    /// only round-trip, so they publish no bytes). The passphrase is PasswordArchiveTests'.
+    #[test]
+    fn decrypts_the_upstream_fixture() {
+        let file = include_bytes!("../tests/fixtures/pwm/upstream.iterm2passwords");
+        // The production floor: the fixture uses exactly 100000 rounds.
+        let json = decrypt(file, "correct horse").unwrap();
+        let text = std::str::from_utf8(&json).unwrap();
+        assert!(text.starts_with(r#"{"entries":[{"accountName":"github","password":"s3cret","scope":"terminal","userName":"george"}"#), "{text}");
+        assert!(text.ends_with(r#""version":1}"#));
+        // A decomposed passphrase opens it too, and every byte of the AAD counts.
+        assert_eq!(decrypt(file, "correct horse").unwrap(), json);
+        assert_eq!(decrypt(file, "correct  horse"), Err(EncError::DecryptionFailed));
+        for at in [3usize, 40, 100, file.len() - 1] {
+            let mut bad = file.to_vec();
+            bad[at] ^= 1;
+            assert!(decrypt(&bad, "correct horse").is_err(), "a change at {at} is caught");
+        }
+        // What this reader writes opens with the same bytes the fixture's parameters give.
+        let salt: [u8; SALT_LENGTH] = std::array::from_fn(|i| i as u8);
+        let nonce: [u8; NONCE_LENGTH] = std::array::from_fn(|i| 0xa0 + i as u8);
+        assert_eq!(encrypt_with(&json, "correct horse", 100_000, &salt, &nonce).unwrap(), file);
+    }
+
+    fn with_meta_value(file: &[u8], from: &str, to: &str) -> Vec<u8> {
+        // The metadata chunk is rewritten with its length, so the file stays well formed.
+        let cs = chunks(file).unwrap();
+        let meta = std::str::from_utf8(data(file, &cs[1])).unwrap().replace(from, to);
+        let mut out = chunk(0, MAGIC.as_bytes());
+        out.extend(chunk(2, meta.as_bytes()));
+        out.extend(&file[(cs[2].offset - 16) as usize..]);
+        out
+    }
+
+    #[test]
+    fn too_few_or_too_many_iterations_are_refused() {
+        let file = sealed(b"x", "pw");
+        // Below the production floor.
+        assert_eq!(decrypt(&file, "pw"), Err(EncError::BadParameters));
+        // Above the cap: unsupported, not damaged, since a newer version may allow more.
+        let many = with_meta_value(&file, "kdf-iterations=1000", "kdf-iterations=99999999");
+        let err = open(&many, "pw").unwrap_err();
+        assert!(matches!(&err, EncError::Unsupported(Some(d)) if d == "The archive uses 99999999 key derivation iterations, more than the maximum of 10000000"), "{err:?}");
+        let huge = with_meta_value(&file, "kdf-iterations=1000", "kdf-iterations=99999999999999999999999");
+        assert!(matches!(open(&huge, "pw"), Err(EncError::Unsupported(Some(_)))));
+        // Exactly the cap gets past the check (and then fails to authenticate, the rewrite breaks the AAD).
+        let cap = with_meta_value(&file, "kdf-iterations=1000", "kdf-iterations=10000000");
+        assert_eq!(open(&cap, "pw"), Err(EncError::DecryptionFailed));
+        // Not a number, a wrong salt length, a missing salt, an unknown algorithm.
+        for (from, to) in [("kdf-iterations=1000", "kdf-iterations=10x0"), ("kdf-iterations=1000", "kdf-iterations="), ("kdf-iterations=1000", "kdf-iterations=-5")] {
+            assert_eq!(open(&with_meta_value(&file, from, to), "pw"), Err(EncError::BadParameters), "{to}");
+        }
+        let short_salt = {
+            let text = std::str::from_utf8(data(&file, &chunks(&file).unwrap()[1])).unwrap().to_string();
+            let salt = text.split("kdf-salt=").nth(1).unwrap().to_string();
+            with_meta_value(&file, &format!("kdf-salt={salt}"), "kdf-salt=AAAAAA==")
+        };
+        assert_eq!(open(&short_salt, "pw"), Err(EncError::BadParameters));
+        assert_eq!(open(&with_meta_value(&file, "kdf=pbkdf2-sha256", "kdf=scrypt"), "pw"), Err(EncError::Unsupported(None)));
+        assert_eq!(open(&with_meta_value(&file, "version=2", "version=3"), "pw"), Err(EncError::Archive(SigError::VersionTooNew)));
+        // A repeated known key is malformed.
+        assert_eq!(open(&with_meta_value(&file, "version=2", "version=2\nversion=2"), "pw"), Err(EncError::Archive(SigError::MalformedMetadata)));
+    }
+
+    #[test]
+    fn nfc_and_nfd_passphrases_match() {
+        let (decomposed, composed) = ("cafe\u{0301}", "caf\u{00E9}");
+        assert_ne!(decomposed.as_bytes(), composed.as_bytes());
+        let file = sealed(b"secret", decomposed);
+        assert_eq!(open(&file, composed).unwrap(), b"secret");
+        assert_eq!(open(&sealed(b"secret", composed), decomposed).unwrap(), b"secret");
+    }
+
+    #[test]
+    fn a_changed_header_metadata_or_ciphertext_fails_to_open() {
+        let file = sealed(b"some bytes to encrypt", "pw");
+        // The metadata is authenticated: a change that still parses must fail.
+        assert_eq!(open(&with_meta_value(&file, "version=2", "version=1"), "pw"), Err(EncError::DecryptionFailed));
+        let mut last = file.clone();
+        *last.last_mut().unwrap() ^= 1;
+        assert_eq!(open(&last, "pw"), Err(EncError::DecryptionFailed));
+        // A chunk after the sealed box is not covered by the tag, so it is refused.
+        let mut trailing = file.clone();
+        trailing.extend(chunk(4, b"extra"));
+        assert_eq!(open(&trailing, "pw"), Err(EncError::Archive(SigError::InputFileMalformed)));
+        // Too short to hold a nonce and a tag.
+        let short = [chunk(0, MAGIC.as_bytes()), chunk(2, std::str::from_utf8(data(&file, &chunks(&file).unwrap()[1])).unwrap().as_bytes()), chunk(1, b"tiny")].concat();
+        assert_eq!(open(&short, "pw"), Err(EncError::DecryptionFailed));
+        assert_eq!(open(&[chunk(0, MAGIC.as_bytes()), chunk(2, META), chunk(1, b"ZIP")].concat(), "pw"), Err(EncError::NotEncrypted));
+        assert_eq!(open(b"hello", "pw"), Err(EncError::Archive(SigError::IoRead)));
+    }
+
+    #[test]
+    fn the_script_verifier_refuses_an_encrypted_archive() {
+        let file = sealed(b"x", "pw");
+        assert_eq!(parse(&file), Err(SigError::Encrypted));
+        assert_eq!(SigError::Encrypted.text(), "The archive is encrypted.");
+        assert!(!is_encrypted(&good()));
     }
 }

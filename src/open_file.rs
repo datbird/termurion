@@ -20,6 +20,8 @@ pub enum Kind {
     Recording,
     Arrangement,
     Triggers,
+    /// A Password Manager export (`.iterm2passwords`, f66776ac9).
+    Passwords,
     Script,
 }
 
@@ -37,6 +39,7 @@ pub fn classify(path: &Path, is_dir: bool) -> Kind {
         "itr" => Kind::Recording,
         "iterm2arrangement" => Kind::Arrangement,
         "it2triggers" => Kind::Triggers,
+        "iterm2passwords" => Kind::Passwords,
         _ => Kind::Script,
     }
 }
@@ -459,6 +462,7 @@ mod tests {
         assert_eq!(k("w.iterm2arrangement"), Kind::Arrangement);
         assert_eq!(k("w.itermarrangement"), Kind::Script, "not an iTerm2 type (R13vw-5)");
         assert_eq!(k("t.it2triggers"), Kind::Triggers);
+        assert_eq!(k("P.ITERM2PASSWORDS"), Kind::Passwords);
         for p in ["s.ps1", "s.sh", "noext"] {
             assert_eq!(k(p), Kind::Script, "{p}");
         }

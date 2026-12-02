@@ -9,8 +9,10 @@
 //! call's `BW_SESSION` environment variable (iTerm2 passes `--session <key>`, which shows in a
 //! process listing; `bw` reads the variable identically). Neither is ever an argument, written to
 //! disk or logged. `bw`'s own output is untrusted: JSON is parsed under `MAX_CLI_JSON`, item
-//! names and user names pass `inert_files::display_text`, and `bw`'s error text is never shown
-//! (it can quote a password back), only a fixed text. The Bitwarden folder keeps iTerm2's name,
+//! names and user names pass `inert_files::display_text`. `bw`'s own error message is shown
+//! (5c7a35dd4), so the person sees what went wrong instead of an empty list, but only as plain,
+//! bounded text, with every secret the failed call carried (the master password, the session, a
+//! password being saved) taken out of it first. The Bitwarden folder keeps iTerm2's name,
 //! "iTerm2", so a vault shared with a Mac stays in one folder (a Decision).
 
 use std::time::Duration;
@@ -20,7 +22,7 @@ use serde::Deserialize;
 use crate::inert_files::display_text;
 use crate::pwm::Secret;
 use crate::pwm_adapter::*;
-use crate::pwm_run::{Request, Runner};
+use crate::pwm_run::{Output, Request, Runner};
 
 /// The CLI looked up on PATH when the handshake's `pathToExecutable` is empty.
 pub const CLI: &str = "bw";
@@ -42,6 +44,13 @@ const MAX_NAME: usize = 200;
 
 /// The most items one listing returns.
 const MAX_ITEMS: usize = 50_000;
+
+/// The most of `bw`'s error message that is shown.
+const MAX_MESSAGE: usize = 400;
+
+/// The text of an unlock that failed because the master password was wrong, which the app asks
+/// for again with this as the reason.
+pub const WRONG_MASTER_PASSWORD: &str = "Incorrect master password.";
 
 #[derive(Deserialize)]
 struct Status {
@@ -75,7 +84,15 @@ struct Login {
     totp: Option<String>,
 }
 
-/// Why a step failed: a fixed text, flagged when the app should log in again.
+/// Why one `bw` run failed.
+enum Raw {
+    /// It could not be started.
+    NotRun,
+    /// It ran and failed: its message, flagged when the session was rejected.
+    Failed { message: String, reauth: bool },
+}
+
+/// Why a step failed: its text, flagged when the app should log in again.
 struct Failure {
     text: String,
     reauth: bool,
@@ -91,26 +108,71 @@ impl Failure {
     }
 }
 
-/// `bw` says one of these when the session key is missing, wrong or expired.
-fn session_gone(stderr: &str) -> bool {
-    let lower = stderr.to_lowercase();
-    lower.contains("vault is locked") || lower.contains("you are not logged in") || lower.contains("invalid session")
+/// `bw` says one of these when the session key is missing, wrong or expired, so the app should
+/// unlock again rather than show the error.
+fn session_gone(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("vault is locked") || lower.contains("master password is required") || lower.contains("you are not logged in") || lower.contains("invalid session")
+}
+
+/// Whether a failed unlock means the master password was wrong. Recent versions of `bw` report it
+/// as a failure to decrypt the key with the password; older ones say "Invalid master password."
+fn wrong_master_password(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    lower.contains("decryption operation failed") || lower.contains("invalid master password")
+}
+
+/// `bw`'s own message for a failed command: its stderr (where it writes errors), else its stdout
+/// in case a version prints them there, else its exit status. Plain bounded text, with each secret
+/// the call carried replaced.
+fn cli_message(out: &Output, secrets: &[Secret]) -> String {
+    let (err, stdout) = (out.stderr.trim(), out.stdout.expose().trim());
+    let mut text = if !err.is_empty() {
+        err.to_string()
+    } else if !stdout.is_empty() {
+        stdout.to_string()
+    } else {
+        format!("exit status {}", out.code)
+    };
+    for secret in secrets.iter().filter(|s| !s.is_empty()) {
+        text = text.replace(secret.expose(), "[hidden]");
+    }
+    display_text(&text, MAX_MESSAGE, false)
 }
 
 struct Bw<'a> {
     program: String,
     runner: &'a mut dyn Runner,
+    /// Secrets a message of `bw` must not quote back, beyond the ones each call carries.
+    hidden: Vec<Secret>,
 }
 
 impl<'a> Bw<'a> {
     fn new(path: Option<&str>, runner: &'a mut dyn Runner) -> Bw<'a> {
         let program = path.filter(|p| !p.is_empty()).unwrap_or(CLI).to_string();
-        Bw { program, runner }
+        Bw { program, runner, hidden: Vec::new() }
+    }
+
+    /// A secret no message may quote (a password being saved).
+    fn hide(&mut self, secret: &Secret) {
+        self.hidden.push(secret.duplicate());
     }
 
     /// Runs `bw <args>`; the session key and the stdin payload travel only as the request's
-    /// environment and stdin. A non-zero exit is a `Failure` with `what` as its fixed text.
+    /// environment and stdin. A non-zero exit is a `Failure` saying `what` failed and `bw`'s own
+    /// message (`cli_message`). Failing to start `bw` at all says so.
     fn run(&mut self, args: &[&str], session: Option<&Secret>, stdin: Option<Secret>, extra_env: Vec<(String, Secret)>, what: &str) -> Result<Secret, Failure> {
+        self.run_raw(args, session, stdin, extra_env).map_err(|failure| match failure {
+            Raw::NotRun => fail(&format!("{what}: bw could not be run. Is the Bitwarden CLI installed?")),
+            Raw::Failed { message, reauth } => Failure { text: format!("{what}: {message}"), reauth },
+        })
+    }
+
+    fn run_raw(&mut self, args: &[&str], session: Option<&Secret>, stdin: Option<Secret>, extra_env: Vec<(String, Secret)>) -> Result<Secret, Raw> {
+        let mut secrets: Vec<Secret> = self.hidden.iter().map(Secret::duplicate).collect();
+        secrets.extend(session.map(Secret::duplicate));
+        secrets.extend(stdin.as_ref().map(Secret::duplicate));
+        secrets.extend(extra_env.iter().map(|(_, v)| v.duplicate()));
         let mut r = Request::new(self.program.clone(), args.iter().map(|a| a.to_string()).collect());
         // `bw` must never stop to ask a question on a pipe nobody reads.
         r.env.push(("BW_NOINTERACTION".to_string(), Secret::new("true".to_string())));
@@ -120,9 +182,10 @@ impl<'a> Bw<'a> {
         r.env.extend(extra_env);
         r.stdin = stdin;
         r.timeout = Some(TIMEOUT);
-        let out = self.runner.run(r).map_err(|_| fail(&format!("{what} Is the bw CLI installed?")))?;
+        let out = self.runner.run(r).map_err(|_| Raw::NotRun)?;
         if out.code != 0 {
-            return Err(Failure { text: what.to_string(), reauth: session.is_some() && session_gone(&out.stderr) });
+            let message = cli_message(&out, &secrets);
+            return Err(Raw::Failed { reauth: session.is_some() && session_gone(&message), message });
         }
         Ok(out.stdout)
     }
@@ -136,9 +199,9 @@ impl<'a> Bw<'a> {
 
 fn parse<T: for<'d> Deserialize<'d>>(out: &Secret, what: &str) -> Result<T, Failure> {
     if out.expose().len() > MAX_CLI_JSON {
-        return Err(fail(&format!("{what} The output was too large.")));
+        return Err(fail(&format!("{what}: the output was too large.")));
     }
-    serde_json::from_str(out.expose()).map_err(|_| fail(&format!("{what} The output was not valid.")))
+    serde_json::from_str(out.expose()).map_err(|_| fail(&format!("{what}: the output was not valid.")))
 }
 
 /// An id goes on a command line, so only what Bitwarden ids are made of (UUIDs) is accepted: it
@@ -166,7 +229,7 @@ fn encoded(value: &serde_json::Value) -> Secret {
 }
 
 fn folder_id(bw: &mut Bw, session: &Secret) -> Result<Option<String>, Failure> {
-    let folders: Vec<Folder> = bw.json(&["list", "folders"], Some(session), "Failed to list folders.")?;
+    let folders: Vec<Folder> = bw.json(&["list", "folders"], Some(session), "Failed to list folders")?;
     Ok(folders.into_iter().find(|f| f.name == FOLDER).and_then(|f| f.id))
 }
 
@@ -174,9 +237,15 @@ fn folder_id_creating(bw: &mut Bw, session: &Secret) -> Result<String, Failure> 
     if let Some(id) = folder_id(bw, session)? {
         return Ok(id);
     }
-    let out = bw.run(&["create", "folder"], Some(session), Some(encoded(&serde_json::json!({ "name": FOLDER }))), Vec::new(), "Failed to create folder.")?;
-    let folder: Folder = parse(&out, "Failed to create folder.")?;
-    folder.id.filter(|id| valid_id(id)).ok_or_else(|| fail("Failed to create folder."))
+    let out = bw.run(&["create", "folder"], Some(session), Some(encoded(&serde_json::json!({ "name": FOLDER }))), Vec::new(), "Failed to create folder \u{201c}iTerm2\u{201d}")?;
+    let folder: Folder = parse(&out, "Failed to create folder \u{201c}iTerm2\u{201d}")?;
+    folder.id.filter(|id| valid_id(id)).ok_or_else(|| fail("Failed to create folder \u{201c}iTerm2\u{201d}"))
+}
+
+/// The warning for a terminal list when the vault has no "iTerm2" folder (the folder keeps iTerm2's
+/// name so a vault shared with a Mac stays in one folder).
+pub fn missing_folder_warning() -> String {
+    format!("Termurion shows only Bitwarden items in a folder named \u{201c}{FOLDER}\u{201d}, and your vault has no such folder yet. Items you add from Termurion are saved there, or you can move existing items into it.")
 }
 
 fn is_terminal(header: &RequestHeader) -> bool {
@@ -218,22 +287,34 @@ fn login(stdin: &[u8], runner: &mut dyn Runner) -> Result<Vec<u8>, Failure> {
         return Err(fail("Master password is required"));
     }
     let mut bw = Bw::new(request.header.path_to_executable.as_deref(), runner);
-    let status: Status = bw.json(&["status"], None, "Failed to get Bitwarden status.")?;
+    bw.hide(&password);
+    let status: Status = bw.json(&["status"], None, "Failed to get Bitwarden status")?;
     match status.status.as_str() {
         "unauthenticated" => return Err(fail("Not logged in to Bitwarden. Please run 'bw login' first to authenticate, then try again.")),
         // An unlocked vault gives no way to read its session key, so it is unlocked again.
         "locked" | "unlocked" => {}
         _ => return Err(fail("Unknown Bitwarden status.")),
     }
-    let out = bw
-        .run(&["unlock", "--passwordenv", PASSWORD_ENV, "--raw"], None, None, vec![(PASSWORD_ENV.to_string(), password)], "Invalid master password")
-        .map_err(|f| if f.text == "Invalid master password" { f } else { fail("Failed to unlock vault.") })?;
+    let unlocked = bw.run_raw(&["unlock", "--passwordenv", PASSWORD_ENV, "--raw"], None, None, vec![(PASSWORD_ENV.to_string(), password)]);
+    let out = match unlocked {
+        Ok(out) => out,
+        // A wrong master password is flagged so the app asks for it again, with this as the reason.
+        Err(Raw::Failed { message, .. }) if wrong_master_password(&message) => return Err(Failure { text: WRONG_MASTER_PASSWORD.to_string(), reauth: true }),
+        Err(Raw::Failed { message, .. }) => return Err(fail(&format!("Failed to unlock vault: {message}"))),
+        Err(Raw::NotRun) => return Err(fail("Failed to unlock vault: bw could not be run. Is the Bitwarden CLI installed?")),
+    };
     let session = Secret::new(out.expose().trim().to_string());
     if session.is_empty() {
-        return Err(fail("Failed to unlock vault."));
+        return Err(fail("Failed to unlock vault: bw did not return a session key"));
     }
-    // A failed sync is not fatal: the vault is still usable from its cache.
-    let _ = bw.run(&["sync"], Some(&session), None, Vec::new(), "Failed to sync.");
+    // A failed sync is not fatal: the vault is still usable from its cache. (A sync succeeds even
+    // with an invalid session, so it cannot be used to check the session.)
+    let _ = bw.run(&["sync"], Some(&session), None, Vec::new(), "Failed to sync");
+    // Make sure bw accepts the session it just issued, with a command that needs one. If it does
+    // not, nothing else will work and logging in again will not help, so say so now.
+    if let Err(Raw::Failed { message, reauth: true }) = bw.run_raw(&["list", "folders"], Some(&session), None, Vec::new()) {
+        return Err(fail(&format!("The Bitwarden CLI unlocked the vault but then rejected its own session ({message}). This usually means its saved state is damaged. In a terminal, run \u{201c}bw logout\u{201d} and then \u{201c}bw login\u{201d}, and make sure the Bitwarden CLI is up to date.")));
+    }
     Ok(ok_json(&LoginResponse { token: Some(encode_token(&session)) }))
 }
 
@@ -245,12 +326,14 @@ fn list_accounts(stdin: &[u8], runner: &mut dyn Runner) -> Result<Vec<u8>, Failu
     let folder = if is_terminal(&request.header) {
         match folder_id(&mut bw, &session)? {
             Some(id) if valid_id(&id) => id,
-            _ => return Ok(ok_json(&ListAccountsResponse { accounts: Vec::new(), warning: None })),
+            // Nothing has been added from here yet. Say why the list is empty, rather than show an
+            // empty one.
+            _ => return Ok(ok_json(&ListAccountsResponse { accounts: Vec::new(), warning: Some(missing_folder_warning()) })),
         }
     } else {
         "null".to_string()
     };
-    let items: Vec<Item> = bw.json(&["list", "items", "--folderid", &folder], Some(&session), "Failed to list accounts.")?;
+    let items: Vec<Item> = bw.json(&["list", "items", "--folderid", &folder], Some(&session), "Failed to list accounts")?;
     let accounts = items
         .into_iter()
         .take(MAX_ITEMS)
@@ -271,7 +354,7 @@ fn get_password(stdin: &[u8], runner: &mut dyn Runner) -> Result<Vec<u8>, Failur
     let session = session_of(request.token.as_deref())?;
     let id = account_id(&request.account_identifier)?;
     let mut bw = Bw::new(request.header.path_to_executable.as_deref(), runner);
-    let password = bw.run(&["get", "password", id], Some(&session), None, Vec::new(), "Failed to get password.")?;
+    let password = bw.run(&["get", "password", id], Some(&session), None, Vec::new(), "Failed to get password")?;
     // The TOTP is optional: no TOTP, or a failure, just leaves it out.
     let otp = bw.run(&["get", "totp", id], Some(&session), None, Vec::new(), "").ok().map(|o| o.expose().trim().to_string()).filter(|t| !t.is_empty());
     Ok(ok_json(&Password { password: password.expose().trim().to_string(), otp }))
@@ -285,12 +368,13 @@ fn set_password(stdin: &[u8], runner: &mut dyn Runner) -> Result<Vec<u8>, Failur
     };
     let id = account_id(&request.account_identifier)?;
     let mut bw = Bw::new(request.header.path_to_executable.as_deref(), runner);
-    let mut item: serde_json::Value = bw.json(&["get", "item", id], Some(&session), "Failed to get item.")?;
+    bw.hide(&new_password);
+    let mut item: serde_json::Value = bw.json(&["get", "item", id], Some(&session), "Failed to get item")?;
     let Some(login) = item.get_mut("login").and_then(|l| l.as_object_mut()) else {
         return Err(fail("Failed to parse item data"));
     };
     login.insert("password".to_string(), serde_json::Value::String(new_password.expose().to_string()));
-    bw.run(&["edit", "item", id], Some(&session), Some(encoded(&item)), Vec::new(), "Failed to set password.")?;
+    bw.run(&["edit", "item", id], Some(&session), Some(encoded(&item)), Vec::new(), "Failed to set password")?;
     Ok(ok_json(&SetPasswordResponse {}))
 }
 
@@ -299,16 +383,18 @@ fn add_account(stdin: &[u8], runner: &mut dyn Runner) -> Result<Vec<u8>, Failure
     let session = session_of(request.token.as_deref())?;
     let password = Secret::new(request.password.take().unwrap_or_default());
     let mut bw = Bw::new(request.header.path_to_executable.as_deref(), runner);
+    bw.hide(&password);
     let mut item = serde_json::json!({
         "type": 1,
         "name": request.account_name,
         "login": { "username": request.user_name, "password": password.expose() },
     });
     if is_terminal(&request.header) {
-        let folder = folder_id_creating(&mut bw, &session).map_err(|_| fail(&format!("Failed to create or find folder: {FOLDER}")))?;
+        // bw's own message, not a guess about which of the two steps failed.
+        let folder = folder_id_creating(&mut bw, &session)?;
         item["folderId"] = serde_json::Value::String(folder);
     }
-    let out = bw.run(&["create", "item"], Some(&session), Some(encoded(&item)), Vec::new(), "Failed to add account.")?;
+    let out = bw.run(&["create", "item"], Some(&session), Some(encoded(&item)), Vec::new(), "Failed to add account")?;
     let created: Item = parse(&out, "Failed to parse created item response")?;
     if !valid_id(&created.id) {
         return Err(fail("Failed to parse created item response"));
@@ -322,7 +408,7 @@ fn delete_account(stdin: &[u8], runner: &mut dyn Runner) -> Result<Vec<u8>, Fail
     let id = account_id(&request.account_identifier)?;
     let mut bw = Bw::new(request.header.path_to_executable.as_deref(), runner);
     // Bitwarden's default delete moves the item to the trash.
-    bw.run(&["delete", "item", id], Some(&session), None, Vec::new(), "Failed to delete account.")?;
+    bw.run(&["delete", "item", id], Some(&session), None, Vec::new(), "Failed to delete account")?;
     Ok(ok_json(&DeleteAccountResponse {}))
 }
 
@@ -419,15 +505,17 @@ mod tests {
         f.push(0, r#"{"status":"locked"}"#);
         f.push(0, "SESSIONKEY\n");
         f.push(0, "Syncing complete.");
+        f.push(0, "[]");
         let out = json(&handle("login", br#"{"header":{"pathToExecutable":"C:\\bw\\bw.exe","mode":"terminal"},"masterPassword":"hunter2-master"}"#, &mut f));
         let calls = f.calls();
-        assert_eq!(calls.len(), 3);
+        assert_eq!(calls.len(), 4);
         assert_eq!(calls[0].program, "C:\\bw\\bw.exe");
         assert_eq!(calls[0].args, ["status"]);
         assert_eq!(calls[1].args, ["unlock", "--passwordenv", "BW_MASTER_PASSWORD", "--raw"]);
         assert_eq!(env_of(&calls[1], "BW_MASTER_PASSWORD"), Some("hunter2-master"));
         assert_eq!(calls[2].args, ["sync"]);
         assert_eq!(env_of(&calls[2], "BW_SESSION"), Some("SESSIONKEY"));
+        assert_eq!(calls[3].args, ["list", "folders"], "bw must accept the session it just issued");
         assert_eq!(decode_token(out["token"].as_str()).unwrap().expose(), "SESSIONKEY");
         for c in &calls {
             assert!(!c.args.iter().any(|a| a.contains("hunter2") || a.contains("SESSIONKEY")), "{:?}", c.args);
@@ -577,6 +665,126 @@ mod tests {
         // Unknown subcommand.
         let out = json(&handle("frobnicate", b"{}", &mut Fake::default()));
         assert_eq!(out["error"], "Unknown command: frobnicate");
+    }
+
+    fn stderr(f: &mut Fake, code: i32, text: &str) {
+        f.outputs.push_back(Ok((code, String::new(), text.to_string())));
+    }
+
+    fn call(f: &mut Fake, command: &str, body: &str) -> serde_json::Value {
+        json(&handle(command, body.as_bytes(), f))
+    }
+
+    #[test]
+    fn bitwarden_reports_the_cli_error_and_the_missing_folder() {
+        let list = format!(r#"{{"header":{{"mode":"terminal"}},"token":"{}"}}"#, token("SK"));
+
+        // The folder lookup says what bw said, not a guess.
+        let mut f = Fake::default();
+        stderr(&mut f, 1, "You are not logged in.");
+        let out = call(&mut f, "list-accounts", &list);
+        assert_eq!(out["error"], "Failed to list folders: You are not logged in.");
+        assert_eq!(out["needsAuthentication"], true, "a session bw rejects is flagged so the app unlocks again");
+        let mut f = Fake::default();
+        stderr(&mut f, 1, "Something else broke.\n");
+        let out = call(&mut f, "list-accounts", &list);
+        assert_eq!(out["error"], "Failed to list folders: Something else broke.");
+        assert!(out.get("needsAuthentication").is_none());
+        // With nothing on stderr, stdout is used, and then the exit status.
+        let mut f = Fake::default();
+        f.push(2, "printed on stdout");
+        assert_eq!(call(&mut f, "list-accounts", &list)["error"], "Failed to list folders: printed on stdout");
+        let mut f = Fake::default();
+        f.push(7, "");
+        assert_eq!(call(&mut f, "list-accounts", &list)["error"], "Failed to list folders: exit status 7");
+
+        // A vault with no "iTerm2" folder says so instead of showing an empty list.
+        let mut f = Fake::default();
+        f.push(0, r#"[{"id":"f0","name":"Other"}]"#);
+        let out = call(&mut f, "list-accounts", &list);
+        assert_eq!(out["accounts"], serde_json::json!([]));
+        assert_eq!(
+            out["warning"],
+            "Termurion shows only Bitwarden items in a folder named \u{201c}iTerm2\u{201d}, and your vault has no such folder yet. Items you add from Termurion are saved there, or you can move existing items into it."
+        );
+        assert_eq!(f.calls().len(), 1, "no listing of items without the folder");
+        // The browser's root has no folder to be missing.
+        let mut f = Fake::default();
+        f.push(0, "[]");
+        let out = call(&mut f, "list-accounts", &format!(r#"{{"header":{{"mode":"browser"}},"token":"{}"}}"#, token("SK")));
+        assert!(out.get("warning").is_none());
+
+        // Adding creates the folder and reports bw's message when that fails.
+        let add = format!(r#"{{"header":{{"mode":"terminal"}},"token":"{}","userName":"u","accountName":"Site","password":"pw-add"}}"#, token("SK"));
+        let mut f = Fake::default();
+        f.push(0, "[]");
+        stderr(&mut f, 1, "Folder name is too long. pw-add");
+        let out = call(&mut f, "add-account", &add);
+        assert_eq!(out["error"], "Failed to create folder \u{201c}iTerm2\u{201d}: Folder name is too long. [hidden]", "a secret bw quotes back is taken out");
+        let mut f = Fake::default();
+        stderr(&mut f, 1, "Not enough permission.");
+        assert_eq!(call(&mut f, "add-account", &add)["error"], "Failed to list folders: Not enough permission.");
+
+        // Other commands name what failed and bw's message.
+        let get = format!(r#"{{"header":{{"mode":"terminal"}},"token":"{}","accountIdentifier":{{"accountID":"a1"}}}}"#, token("SK"));
+        let mut f = Fake::default();
+        stderr(&mut f, 1, "Not found.");
+        assert_eq!(call(&mut f, "get-password", &get)["error"], "Failed to get password: Not found.");
+        let mut f = Fake::default();
+        stderr(&mut f, 1, "Not found.");
+        assert_eq!(call(&mut f, "delete-account", &get)["error"], "Failed to delete account: Not found.");
+
+        // The message is plain, bounded text.
+        let mut f = Fake::default();
+        stderr(&mut f, 1, &format!("bad\u{202e}\u{7}{}", "x".repeat(1000)));
+        let message = call(&mut f, "get-password", &get)["error"].as_str().unwrap().to_string();
+        assert!(!message.contains('\u{202e}') && !message.contains('\u{7}') && message.chars().count() <= "Failed to get password: ".len() + MAX_MESSAGE, "{message}");
+    }
+
+    #[test]
+    fn bitwarden_login_tells_a_wrong_master_password_from_other_failures() {
+        let login = br#"{"header":{"mode":"terminal"},"masterPassword":"pw-quoted"}"#;
+        // Recent bw says it could not decrypt; older ones say the password is invalid. Both are
+        // flagged so the app asks again, with a fixed reason that quotes nothing.
+        for said in ["Decryption operation failed.", "Invalid master password. pw-quoted"] {
+            let mut f = Fake::default();
+            f.push(0, r#"{"status":"locked"}"#);
+            stderr(&mut f, 1, said);
+            let out = json(&handle("login", login, &mut f));
+            assert_eq!(out["error"], "Incorrect master password.", "{said}");
+            assert_eq!(out["needsAuthentication"], true);
+        }
+        // Any other unlock failure shows bw's message, without the password it may have quoted.
+        let mut f = Fake::default();
+        f.push(0, r#"{"status":"locked"}"#);
+        stderr(&mut f, 1, "Network is down for pw-quoted.");
+        let out = json(&handle("login", login, &mut f));
+        assert_eq!(out["error"], "Failed to unlock vault: Network is down for [hidden].");
+        assert!(out.get("needsAuthentication").is_none());
+        // A status that fails says why.
+        let mut f = Fake::default();
+        stderr(&mut f, 1, "bw: command not found");
+        assert_eq!(json(&handle("login", login, &mut f))["error"], "Failed to get Bitwarden status: bw: command not found");
+        // No session key.
+        let mut f = Fake::default();
+        f.push(0, r#"{"status":"locked"}"#);
+        f.push(0, "  \n");
+        assert_eq!(json(&handle("login", login, &mut f))["error"], "Failed to unlock vault: bw did not return a session key");
+        // bw that rejects its own session right after issuing it stops the login with the advice.
+        let mut f = Fake::default();
+        f.push(0, r#"{"status":"locked"}"#);
+        f.push(0, "SK\n");
+        f.push(0, "ok");
+        stderr(&mut f, 1, "Vault is locked.");
+        let out = json(&handle("login", login, &mut f));
+        let error = out["error"].as_str().unwrap();
+        assert!(error.starts_with("The Bitwarden CLI unlocked the vault but then rejected its own session (Vault is locked.).") && error.contains("bw logout"), "{error}");
+        assert!(out.get("needsAuthentication").is_none() && out.get("token").is_none());
+        // "Master password is required" counts as a rejected session too.
+        let mut f = Fake::default();
+        stderr(&mut f, 1, "Master password is required.");
+        let out = call(&mut f, "get-password", &format!(r#"{{"header":{{"mode":"terminal"}},"token":"{}","accountIdentifier":{{"accountID":"a1"}}}}"#, token("SK")));
+        assert_eq!(out["needsAuthentication"], true);
     }
 
     #[test]

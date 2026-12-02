@@ -49,6 +49,9 @@ const AUTH_FAILED_TITLE: &str = "Authentication Failed";
 const PROMPT_USER: &str = "user";
 const PROMPT_PASSWORD: &str = "password";
 
+#[path = "pwm_archive_app.rs"]
+mod archive;
+
 impl PwmWin {
     /// Follows a forced appearance (`tab_theme::forced_dark`), or Windows' when `None`.
     pub(super) fn follow_theme(&self, forced: Option<bool>) {
@@ -99,6 +102,9 @@ pub(super) struct PwmWin {
     pending_user: Option<String>,
     /// The challenge origin a picker lists for and picks within.
     pick_page: Option<PwPage>,
+    /// Whether this open may show account data: a revocation ends it for good, and a list that
+    /// arrives after one shows no rows (`PasswordManagerOpenGate`).
+    gate: pwm::OpenGate,
 }
 
 impl PwmWin {
@@ -141,6 +147,10 @@ enum AlertFor {
     OpTooOld(bool),
     CannotFind(Kind, bool),
     LpAuthFailed(String),
+    /// An export's passphrase prompt, or an import's.
+    Passphrase(archive::PassphraseFor),
+    /// An import's conflict question: the thread waiting for the answer.
+    Conflict(Sender<crate::pwm_archive::ConflictDecision>),
 }
 
 /// What the gate holds back until the account password is right (Linux).
@@ -149,6 +159,8 @@ pub(super) enum GateThen {
     Open(PwmOpen),
     /// A basic-auth login the person asked to remember.
     Save { pane: PaneId, space: SpaceKey, credential: crate::browser_basic_auth::Credential },
+    /// An export or import that asked to authenticate first.
+    Archive(archive::ArchiveOp),
 }
 
 impl GateThen {
@@ -164,6 +176,7 @@ impl GateThen {
         match self {
             GateThen::Open(o) => o.scope,
             GateThen::Save { .. } => Scope::Browser,
+            GateThen::Archive(op) => op.scope(),
         }
     }
 }
@@ -222,6 +235,11 @@ pub(super) struct PwmState {
     /// "Success: Logged in as".
     lp_terminal: Option<String>,
     lp_watch: Option<PaneId>,
+    /// Stores whose authentication was just revoked (a refused prompt, a screen lock): their windows
+    /// close and their names are forgotten on the next pass.
+    revoked: Vec<Scope>,
+    /// Export and import: their threads' channel and what waits on the person.
+    archive: archive::ArchiveJobs,
 }
 
 /// How a manager is asked for (`openPasswordManagerToAccountName:inSession:forUser:didSendUserName:`).
@@ -465,7 +483,9 @@ impl PwmState {
             crate::platform::user_auth::Answer::Canceled => "password entry was cancelled.".to_string(),
             crate::platform::user_auth::Answer::Failed(reason) => reason,
         };
-        self.auth_mut(scope).granted(false);
+        if self.auth_mut(scope).granted(false) {
+            self.revoked.push(scope);
+        }
         Err(reason)
     }
 
@@ -505,8 +525,11 @@ impl PwmState {
 
     /// The screen locked: both stores re-lock when "after lock" is on.
     fn screen_locked(&mut self, after: bool) {
-        self.auth.screen_locked(after);
-        self.browser_auth.screen_locked(after);
+        for scope in [Scope::Terminal, Scope::Browser] {
+            if self.auth_mut(scope).screen_locked(after) {
+                self.revoked.push(scope);
+            }
+        }
     }
 }
 
@@ -725,7 +748,13 @@ impl App {
             focus_after_user,
             pending_user: None,
             pick_page,
+            gate: pwm::OpenGate::new(self.pwm.auth_of(scope), true),
         });
+        // Opening is the one time the shell's PATH is read again (at most every ten minutes), and
+        // only when an adapter is the source.
+        if crate::platform::shell_path::USES_SHELL_PATH && adapter_identifier(self.pwm_kind_for(scope)).is_some() {
+            crate::pwm_shell_env::ShellEnvironment::shared().prefetch();
+        }
         self.pwm_job(Work::Load, true);
         true
     }
@@ -806,6 +835,12 @@ impl App {
     /// The gate ended without a grant: the store stays locked, the person is told why, and what
     /// waited on it ends (a picker's challenge, a login that was to be saved).
     fn gate_ended(&mut self, then: GateThen, answer: crate::platform::user_auth::Answer) {
+        // A refused export or import says so and leaves the manager's own authentication alone.
+        if let GateThen::Archive(op) = then {
+            self.archive_answered(op, answer);
+            self.run_queued_saves();
+            return;
+        }
         self.gate_failed(then.scope(), answer);
         if let Some(n) = then.challenge() {
             self.basic_auth_picked(n, None);
@@ -883,8 +918,14 @@ impl App {
                     self.gate_ended(then, answer);
                     return;
                 }
+                if let GateThen::Archive(op) = then {
+                    self.archive_answered(op, answer);
+                    self.run_queued_saves();
+                    return;
+                }
                 let _ = self.pwm.apply_answer(then.scope(), answer);
                 match then {
+                    GateThen::Archive(_) => {}
                     GateThen::Open(o) => self.open_password_manager_with(PwmOpen { gated: true, ..o }),
                     GateThen::Save { pane, space, credential } => self.basic_auth_saved_now(pane, space, credential, true),
                 }
@@ -905,6 +946,44 @@ impl App {
     /// A gear setting's value (stored, else iTerm2's default).
     fn pwm_setting(&self, key: &str) -> bool {
         pwm::setting(&|k| self.globals.get(k).and_then(|v| v.as_bool()), key)
+    }
+
+    /// The three stored authentication settings as the one choice the menu shows.
+    pub(super) fn pwm_auth_mode(&self) -> pwm::AuthMode {
+        pwm::AuthMode::from_settings(self.pwm_setting(pwm::REQUIRE_OPEN_KEY), self.pwm_setting(pwm::REQUIRE_LOCK_KEY), self.pwm_setting(pwm::REQUIRE_EVERY_KEY))
+    }
+
+    /// Choosing an authentication mode stores the three settings it means, writing only the ones
+    /// that change, since a synced setting written needlessly can prompt to save.
+    fn pwm_set_auth_mode(&mut self, mode: pwm::AuthMode) {
+        let (required, after_lock, every) = mode.settings();
+        let mut changed = false;
+        for (key, want) in [(pwm::REQUIRE_OPEN_KEY, required), (pwm::REQUIRE_LOCK_KEY, after_lock), (pwm::REQUIRE_EVERY_KEY, every)] {
+            if self.pwm_setting(key) != want {
+                self.globals.set(key, toml::Value::Boolean(want));
+                changed = true;
+            }
+        }
+        if changed {
+            self.save_globals();
+        }
+    }
+
+    /// Closes the windows of every store whose authentication was just revoked and forgets the
+    /// account names the trigger pop-up listed: what a locked manager showed must go with it.
+    fn pwm_close_revoked(&mut self) {
+        for scope in std::mem::take(&mut self.pwm.revoked) {
+            pwm_prompt::forget_names(scope);
+            let here = self.current_window();
+            for owner in self.pwm_owners() {
+                if self.enter(owner) && self.pwm_window.as_ref().is_some_and(|w| w.scope == scope) {
+                    self.close_pwm();
+                }
+            }
+            if let Some(h) = here {
+                self.enter(h);
+            }
+        }
     }
 
     fn probe_duration(&self) -> f64 {
@@ -1016,9 +1095,7 @@ impl App {
         let authenticated = self.pwm.auth_of(scope).authenticated;
         pwm::Gear {
             authenticated,
-            require_open: self.pwm_setting(pwm::REQUIRE_OPEN_KEY),
-            require_lock: self.pwm_setting(pwm::REQUIRE_LOCK_KEY),
-            require_every: self.pwm_setting(pwm::REQUIRE_EVERY_KEY),
+            mode: self.pwm_auth_mode(),
             probe: pwm::should_probe(self.pwm_setting(pwm::PROBE_KEY), self.probe_duration()),
             send_return: self.pwm_setting(pwm::SEND_RETURN_KEY),
             source: self.pwm_kind(),
@@ -1222,9 +1299,7 @@ impl App {
         }
         let (name, caps) = self.pwm_info();
         match item {
-            GearItem::RequireOpen => self.pwm_toggle(pwm::REQUIRE_OPEN_KEY),
-            GearItem::RequireLock => self.pwm_toggle(pwm::REQUIRE_LOCK_KEY),
-            GearItem::RequireEvery => self.pwm_toggle(pwm::REQUIRE_EVERY_KEY),
+            GearItem::Mode(m) => self.pwm_set_auth_mode(m),
             GearItem::SendReturn => self.pwm_toggle(pwm::SEND_RETURN_KEY),
             GearItem::Probe => {
                 // `setProbeForPassword:`: turning it on with the probe's time at 0 reverts the
@@ -1257,6 +1332,8 @@ impl App {
             }
             GearItem::Command(c) => self.pwm_job(Work::Command(c), true),
             GearItem::Reload => self.pwm_job(Work::Reload, true),
+            GearItem::Export => self.pwm_export_passwords(),
+            GearItem::Import => self.pwm_import_passwords(),
         }
     }
 
@@ -1345,6 +1422,8 @@ impl App {
                     None => self.pwm_unavailable(),
                 }
             }
+            AlertFor::Passphrase(what) => self.archive_passphrase_answered(what, values),
+            AlertFor::Conflict(answer) => self.archive_conflict_answered(answer, button),
             AlertFor::LpAuthFailed(email) => match button {
                 Some(0) => self.pwm.lp_terminal = Some(email),
                 Some(1) => {
@@ -1559,9 +1638,13 @@ impl App {
     /// Handles the worker's replies, the probes' deadlines, broadcast rounds and a screen lock.
     /// Returns when the next probe deadline is due.
     pub(super) fn tick_pwm(&mut self) -> Option<Instant> {
+        if !self.pwm.revoked.is_empty() {
+            self.pwm_close_revoked();
+        }
         if crate::platform::screen_lock::take() {
             self.pwm_screen_locked();
         }
+        self.pwm_archive_tick();
         if crate::platform::screen_lock::watched() == 0 && (self.pwm.auth.authenticated || self.pwm.browser_auth.authenticated)
             && let Some(h) = self.view() {
                 // The view is the HWND on Windows; macOS watches app-wide and ignores it.
@@ -1650,9 +1733,12 @@ impl App {
 
     /// The screen locked (`staticScreenDidLock:`, `instanceScreenDidLock:`).
     pub(super) fn pwm_screen_locked(&mut self) {
-        let after = self.pwm_setting(pwm::REQUIRE_LOCK_KEY);
+        // Every mode that asks again after a lock revokes, closes the windows and forgets the
+        // names; every open included, since a window left open across a lock would show passwords
+        // to whoever unlocks the screen.
+        let after = self.pwm_auth_mode().revoked_by_screen_lock();
         self.pwm.screen_locked(after);
-        if self.pwm_setting(pwm::REQUIRE_OPEN_KEY) && after {
+        if after {
             let here = self.current_window();
             for owner in self.pwm_owners() {
                 if self.enter(owner) {
@@ -1662,6 +1748,8 @@ impl App {
             if let Some(h) = here {
                 self.enter(h);
             }
+            pwm_prompt::forget_names(Scope::Terminal);
+            self.pwm.revoked.clear();
         }
     }
 
@@ -1724,6 +1812,10 @@ impl App {
         match done {
             Done::Prompt { .. } | Done::Pick { .. } | Done::AuthLooked { .. } | Done::AuthSaved { .. } => {}
             Done::Listed { accounts, warning } => {
+                // A list that finishes after a revocation shows no rows.
+                if self.pwm_window.as_ref().is_some_and(|w| !w.gate.unlocked(self.pwm.auth_of(w.scope))) {
+                    return;
+                }
                 // A browser manager over a page lists only the accounts for that page's exact origin.
                 let (scope, target) = self.pwm_window.as_ref().map_or((Scope::Terminal, PwmTarget::Session), |w| (w.scope, w.target));
                 let page = match target {
@@ -2764,7 +2856,20 @@ fn build(config: &Config, ctx: &Ctx) -> Result<Box<dyn Source>, NeedCli> {
             let path = crate::pwm_adapter::adapter_path(config.kind, &exe_dir).unwrap_or_default();
             let a = &config.adapter;
             let settings = a.settings.iter().cloned().collect();
-            Ok(Box::new(crate::pwm_adapter::Adapter::new(ProcessRunner::new(), config.kind, path, a.db.clone(), a.exe.clone(), settings, None, ctx.master_prompt()).with_scope(config.scope)))
+            // Tools that are scripts need the shell's PATH to find their interpreter, and the tool
+            // itself is looked for there before the person is asked to locate it (the path as
+            // found, a symlink kept, so an upgrade that repoints it is followed).
+            let shell_env = crate::platform::shell_path::USES_SHELL_PATH.then(crate::pwm_shell_env::ShellEnvironment::shared);
+            let cli = match config.kind {
+                Kind::Bitwarden => Some(crate::pwm_bitwarden::CLI),
+                Kind::KeePassXC => Some(crate::pwm_keepassxc::CLI),
+                _ => None,
+            };
+            let exe = a.exe.clone().or_else(|| {
+                let found = crate::pwm_shell_env::find_executable(cli?, &shell_env.as_ref()?.path())?;
+                Some(found.to_string_lossy().into_owned())
+            });
+            Ok(Box::new(crate::pwm_adapter::Adapter::new(ProcessRunner::new(), config.kind, path, a.db.clone(), exe, settings, None, ctx.master_prompt()).with_scope(config.scope).with_shell_env(shell_env)))
         }
     }
 }
