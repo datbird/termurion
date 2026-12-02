@@ -217,9 +217,10 @@ impl App {
                     Err(e) => return failed(e),
                 };
                 let (Some(kind), Some(title), Some(detail)) = (str_arg(args, "type"), str_arg(args, "title"), str_arg(args, "detail")) else { return failed(bf::MISSING_ARGUMENT) };
-                let clip = crate::clippings::Clipping { kind: kind.to_string(), title: title.to_string(), detail: detail.to_string() };
+                let clip = crate::clippings::Clipping { kind: kind.to_string(), title: title.to_string(), detail: detail.to_string(), ..Default::default() };
                 let home = self.clip_home(pane);
-                if !self.clips.entry(home).or_default().model.add(clip) {
+                let id = self.clips.entry(home).or_default().model.add_with_id(clip);
+                if id.is_none() {
                     self.banners.set("clippings", format!("This session has {} clippings; archive or remove some to add more.", crate::clippings::MAX_LIVE));
                 }
                 self.mark_state_dirty();
@@ -227,6 +228,31 @@ impl App {
                 if self.enter_pane_window(home) {
                     self.relayout();
                 }
+                self.sync_checks();
+                self.redraw_all();
+                // The new clipping's ID, which `delete_clipping` takes.
+                HostOutcome::Done(id.map_or(Value::Null, Value::String))
+            }
+            "delete_clipping" => {
+                let pane = match self.session_arg(args, "session", false) {
+                    Ok(p) => p,
+                    Err(e) => return failed(e),
+                };
+                let Some(id) = str_arg(args, "id") else { return failed(bf::DELETE_CLIPPING_MISSING_ARGUMENT) };
+                // Same routing as `add_clipping`: a review peer deletes from the leader's list.
+                let home = self.clip_home(pane);
+                let deleted = self.clips.get_mut(&home).is_some_and(|c| {
+                    let gone = c.model.delete_id(id);
+                    // Rows moved up, so a selection by row would name other clippings.
+                    if gone {
+                        c.selected.clear();
+                    }
+                    gone
+                });
+                if !deleted {
+                    return failed(&bf::delete_clipping_not_found(id));
+                }
+                self.mark_state_dirty();
                 self.sync_checks();
                 self.redraw_all();
                 HostOutcome::Done(Value::Null)
@@ -343,6 +369,10 @@ impl App {
             }
             "move_tab_to_window" => self.builtin_move_tab(args),
             "escape_html" => HostOutcome::Done(bf::escape_html(args.get("string"))),
+            "interpolate" => match args.get("string") {
+                Some(v @ Value::String(_)) => HostOutcome::Done(v.clone()),
+                _ => failed(bf::INTERPOLATE_MISSING_ARGUMENT),
+            },
             "move_session" | "move_session_beside" => self.builtin_move_session(name, args),
             _ => HostOutcome::Done(Value::Null),
         }

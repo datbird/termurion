@@ -1,24 +1,84 @@
-//! `it2 session add-clipping` and `it2 session archive-clippings` (milestone 13y1, Task 7, B7): the two
-//! verbs of iTerm2's Swift `it2` that the code review agent uses to hand its findings back
-//! (`SessionCommand.swift:807-906`). They call the app's `iterm2.add_clipping(...)` and
-//! `iterm2.archive_clippings()` over the authenticated Python API with the calling session's cookie, so a
+//! `it2 session list`, `add-clipping`, `archive-clippings` and `delete-clipping` (milestone 13y1, Task 7, B7;
+//! Task 26 of 1.1.16): the verbs of iTerm2's Swift `it2` (`SessionCommand.swift`) that the code review agent
+//! and scripts use. They call the app's `iterm2.add_clipping(...)`, `iterm2.archive_clippings()` and
+//! `iterm2.delete_clipping(id:)` over the authenticated Python API with the calling session's cookie, so a
 //! cookie can only touch its own session's clippings (the hook guard in `api_invoke_function`); no new
 //! listener and no new authentication. Every field is bounded here and again by `Clippings::add`.
 
+use serde_json::{Value, json};
+
 use crate::clippings::{MAX_DETAIL, MAX_TITLE, MAX_TYPE};
+
+/// The tmux pane a clippings verb may name instead of a session (`TmuxPaneOptions`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tmux {
+    /// The value of `$TMUX`.
+    pub tmux: Option<String>,
+    /// The value of `$TMUX_PANE`.
+    pub pane: Option<String>,
+    /// Exit 0 without a message when the pane cannot be resolved.
+    pub quiet: bool,
+}
 
 /// What `it2 session ...` asks for.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
-    Add { session: Option<String>, kind: String, title: String, detail: String },
-    Archive { session: Option<String> },
+    Add { session: Option<String>, tmux: Tmux, kind: String, title: String, detail: String },
+    Archive { session: Option<String>, tmux: Tmux },
+    Delete { session: Option<String>, tmux: Tmux, id: String },
+    List { json: bool, format: Option<String> },
 }
 
-const USAGE: &str = "Usage: it2 session add-clipping [--session=ID] TYPE TITLE DETAIL\n       it2 session archive-clippings [--session=ID]";
+const USAGE: &str = "Usage: it2 session list [--json] [--format STRING]\n       it2 session add-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] TYPE TITLE DETAIL\n       it2 session archive-clippings [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved]\n       it2 session delete-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] ID";
+
+/// `TmuxPaneOptions.malformedMessage`.
+const TMUX_MALFORMED: &str = "Could not parse the tmux pane address. --tmux should be the value of $TMUX (\u{201C}<socket path>,<server pid>,<session id>\u{201D}) and --tmux-pane the value of $TMUX_PANE (\u{201C}%0\u{201D}); both are required together.";
 
 /// A session id as given: after the first colon of a `TERM_SESSION_ID` (`w0t0p0:<id>`), else as it is.
 fn session_of(v: &str) -> String {
     crate::cc_status::session_id(Some(v)).unwrap_or_else(|| v.to_string())
+}
+
+/// A tmux pane as a process inside it names itself.
+#[derive(Debug, PartialEq)]
+struct Address {
+    socket_path: String,
+    server_pid: i32,
+    pane: i32,
+}
+
+enum Resolution {
+    NotRequested,
+    Malformed,
+    Address(Address),
+}
+
+impl Tmux {
+    /// Empty strings count as absent; a half-empty pair is malformed (`TmuxPaneOptions.resolution`).
+    fn resolution(&self) -> Resolution {
+        let (t, p) = (self.tmux.as_deref().unwrap_or(""), self.pane.as_deref().unwrap_or(""));
+        if t.is_empty() && p.is_empty() {
+            return Resolution::NotRequested;
+        }
+        let pane = p.strip_prefix('%').and_then(|n| n.parse::<i32>().ok()).filter(|n| *n >= 0);
+        match (address_of(t), pane) {
+            (Some((socket_path, server_pid)), Some(pane)) => Resolution::Address(Address { socket_path, server_pid, pane }),
+            _ => Resolution::Malformed,
+        }
+    }
+}
+
+/// The socket path and pid of a `$TMUX` (`TmuxAddress.server(inTMUX:)`). A socket path may hold commas, so
+/// it is everything before the last two fields. The session id is checked, not kept.
+fn address_of(tmux: &str) -> Option<(String, i32)> {
+    let fields: Vec<&str> = tmux.split(',').collect();
+    if fields.len() < 3 {
+        return None;
+    }
+    let path = fields[..fields.len() - 2].join(",");
+    let pid: i32 = fields[fields.len() - 2].parse().ok().filter(|p| *p > 0)?;
+    let _: i32 = fields[fields.len() - 1].parse().ok().filter(|s| *s >= 0)?;
+    (!path.is_empty()).then_some((path, pid))
 }
 
 /// Parses the arguments after `it2`. `--session=ID`, `--session ID` and `-s ID` name the session; `--`
@@ -30,24 +90,59 @@ pub fn parse(args: &[String], _term_session_id: Option<&str>) -> Result<Command,
     }
     let verb = args.get(1).map(String::as_str).ok_or_else(usage)?;
     let mut session = None;
+    let mut tmux = Tmux::default();
+    let (mut json, mut format) = (false, None);
+    // Which option family was used, so a verb refuses the other's options.
+    let (mut list_opts, mut clip_opts) = (false, false);
     let mut positional: Vec<String> = Vec::new();
     let mut rest = args[2..].iter();
     let mut options = true;
     while let Some(a) = rest.next() {
         if options && a == "--" {
             options = false;
-        } else if options && (a == "--session" || a == "-s") {
-            session = Some(session_of(rest.next().ok_or_else(usage)?));
-        } else if let Some(v) = options.then(|| a.strip_prefix("--session=")).flatten() {
-            session = Some(session_of(v));
-        } else if options && a.starts_with('-') && a.len() > 1 {
-            return Err(format!("it2: unknown option {}\n{USAGE}", crate::inert_files::shown_name(a)));
-        } else {
+            continue;
+        }
+        if !options || !a.starts_with('-') || a.len() == 1 {
             positional.push(a.clone());
+            continue;
+        }
+        // `--name=value`, or `--name value` for the options that take one.
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) if n.starts_with("--") => (n, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        let mut value = || inline.clone().or_else(|| rest.next().cloned()).ok_or_else(usage);
+        match name {
+            "--session" | "-s" => {
+                session = Some(session_of(&value()?));
+                clip_opts = true;
+            }
+            "--tmux" => {
+                tmux.tmux = Some(value()?);
+                clip_opts = true;
+            }
+            "--tmux-pane" => {
+                tmux.pane = Some(value()?);
+                clip_opts = true;
+            }
+            "--quiet-if-unresolved" if inline.is_none() => {
+                tmux.quiet = true;
+                clip_opts = true;
+            }
+            "--json" if inline.is_none() => {
+                json = true;
+                list_opts = true;
+            }
+            "--format" => {
+                format = Some(value()?);
+                list_opts = true;
+            }
+            _ => return Err(format!("it2: unknown option {}\n{USAGE}", crate::inert_files::shown_name(a))),
         }
     }
     match (verb, positional.as_slice()) {
-        ("add-clipping", [kind, title, detail]) => {
+        ("list", []) if !clip_opts => Ok(Command::List { json, format }),
+        ("add-clipping", [kind, title, detail]) if !list_opts => {
             if kind.chars().count() > MAX_TYPE {
                 return Err(format!("it2: the type is longer than {MAX_TYPE} characters"));
             }
@@ -57,39 +152,305 @@ pub fn parse(args: &[String], _term_session_id: Option<&str>) -> Result<Command,
             if detail.len() > MAX_DETAIL {
                 return Err(format!("it2: the detail is longer than {} KiB", MAX_DETAIL / 1024));
             }
-            Ok(Command::Add { session, kind: kind.clone(), title: title.clone(), detail: detail.clone() })
+            checked(&tmux)?;
+            Ok(Command::Add { session, tmux, kind: kind.clone(), title: title.clone(), detail: detail.clone() })
         }
-        ("archive-clippings", []) => Ok(Command::Archive { session }),
+        ("archive-clippings", []) if !list_opts => {
+            checked(&tmux)?;
+            Ok(Command::Archive { session, tmux })
+        }
+        ("delete-clipping", [id]) if !list_opts => {
+            checked(&tmux)?;
+            Ok(Command::Delete { session, tmux, id: id.clone() })
+        }
         _ => Err(usage()),
     }
 }
 
-/// The invocation the app evaluates. Strings are JSON-quoted (as `jsonString` does), so a backslash is
-/// doubled and no text can open an interpolation.
+/// A malformed tmux address is a usage error, even beside an explicit `--session` (`validate()`).
+fn checked(t: &Tmux) -> Result<(), String> {
+    match t.resolution() {
+        Resolution::Malformed => Err(format!("it2: {TMUX_MALFORMED}")),
+        _ => Ok(()),
+    }
+}
+
+/// `jsonString`: a JSON string literal, so no text can open an interpolation.
+fn q(s: &str) -> String {
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+/// Quotes the body of an interpolated string (`\(session.path) "x"`) as a string literal: a bare quote or a
+/// trailing backslash in the literal text is escaped, `\(...)` is copied as it is, since quotes in there
+/// belong to the embedded expression (`swiftyStringLiteral`).
+pub fn swifty_literal(body: &str) -> String {
+    #[derive(Clone, Copy, PartialEq)]
+    enum State {
+        Literal,
+        Expression,
+        ExpressionString,
+        ExpressionStringEscape,
+    }
+    let mut state = State::Literal;
+    let mut parens = 0usize;
+    let mut stack: Vec<usize> = Vec::new();
+    let mut out = String::from("\"");
+    let chars: Vec<char> = body.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        i += 1;
+        match state {
+            State::Literal => {
+                if c == '\\' {
+                    let Some(&next) = chars.get(i) else {
+                        out.push_str("\\\\");
+                        continue;
+                    };
+                    i += 1;
+                    out.push(c);
+                    out.push(next);
+                    if next == '(' {
+                        parens = 1;
+                        state = State::Expression;
+                    }
+                } else if c == '"' {
+                    out.push_str("\\\"");
+                } else {
+                    out.push(c);
+                }
+            }
+            State::Expression => {
+                out.push(c);
+                match c {
+                    '(' => parens += 1,
+                    ')' => {
+                        parens = parens.saturating_sub(1);
+                        if parens == 0 {
+                            match stack.pop() {
+                                Some(outer) => {
+                                    parens = outer;
+                                    state = State::ExpressionString;
+                                }
+                                None => state = State::Literal,
+                            }
+                        }
+                    }
+                    '"' => state = State::ExpressionString,
+                    _ => {}
+                }
+            }
+            State::ExpressionString => {
+                out.push(c);
+                if c == '\\' {
+                    state = State::ExpressionStringEscape;
+                } else if c == '"' {
+                    state = State::Expression;
+                }
+            }
+            State::ExpressionStringEscape => {
+                out.push(c);
+                if c == '(' {
+                    stack.push(parens);
+                    parens = 1;
+                    state = State::Expression;
+                } else {
+                    state = State::ExpressionString;
+                }
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// The invocation the app evaluates for a verb. Strings are JSON-quoted (as `jsonString` does).
 pub fn invocation(c: &Command) -> String {
-    let q = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
     match c {
         Command::Add { kind, title, detail, .. } => format!("iterm2.add_clipping(type: {}, title: {}, detail: {})", q(kind), q(title), q(detail)),
         Command::Archive { .. } => "iterm2.archive_clippings()".to_string(),
+        Command::Delete { id, .. } => format!("iterm2.delete_clipping(id: {})", q(id)),
+        Command::List { format, .. } => format.as_deref().map(|f| format!("iterm2.interpolate(string: {})", swifty_literal(f))).unwrap_or_default(),
+    }
+}
+
+/// Why a call failed: the function reported it, or the exchange broke (the app quit, a timeout).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Failure {
+    Function(String),
+    Transport(String),
+}
+
+impl Failure {
+    fn reason(&self) -> &str {
+        match self {
+            Failure::Function(r) | Failure::Transport(r) => r,
+        }
+    }
+}
+
+/// One session of `session list`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub id: String,
+    pub title: String,
+    pub cols: i32,
+    pub rows: i32,
+    pub window_id: String,
+    pub tab_id: String,
+    pub is_tmux: bool,
+}
+
+/// What it2 asks of the app: an invocation in a session's context (or the app's), the session list, and a
+/// session's variables.
+pub trait It2Api {
+    fn invoke(&mut self, session: Option<&str>, invocation: &str) -> Result<Value, Failure>;
+    fn list_sessions(&mut self) -> Result<Vec<Listed>, String>;
+    /// Each variable's JSON text, in order; None when unset.
+    fn variables(&mut self, session: &str, names: &[&str]) -> Result<Vec<Option<String>>, String>;
+}
+
+fn say(err: &mut dyn std::io::Write, text: &str) {
+    let _ = writeln!(err, "it2: {}", crate::inert_files::shown_name(text));
+}
+
+/// The session a clippings verb acts on. An explicit `--session` wins (and `all` is no target), then a
+/// tmux pane, then the caller's own session. Ok(None) is a pane that did not resolve under
+/// `--quiet-if-unresolved`. Never falls back to another session: a pane that was asked for and not
+/// found fails rather than land on whatever is current.
+fn target(session: &Option<String>, tmux: &Tmux, term: Option<&str>, api: &mut dyn It2Api) -> Result<Option<String>, String> {
+    if let Some(s) = session.as_deref().filter(|s| !s.is_empty()) {
+        if s == "all" {
+            return Err("\u{201C}all\u{201D} is not a target for this command; it acts on one session. Name a session ID, or omit --session for the active one.".to_string());
+        }
+        return Ok(Some(s.to_string()));
+    }
+    match tmux.resolution() {
+        Resolution::NotRequested => crate::cc_status::session_id(term).map(Some).ok_or_else(|| "no session: pass --session or run it inside a Termurion session".to_string()),
+        Resolution::Malformed => Err(TMUX_MALFORMED.to_string()),
+        Resolution::Address(a) => {
+            let call = format!("iterm2.session_id_for_tmux_pane(socket_path: {}, server_pid: {}, pane: {}, origin: \"\")", q(&a.socket_path), a.server_pid, a.pane);
+            let missing = match api.invoke(None, &call) {
+                Ok(v) => match v.as_str().filter(|s| !s.is_empty()) {
+                    Some(id) => return Ok(Some(id.to_string())),
+                    None => "No session is showing that tmux pane.".to_string(),
+                },
+                Err(f) => format!("Tmux pane lookup failed: {}", f.reason()),
+            };
+            if tmux.quiet { Ok(None) } else { Err(missing) }
+        }
     }
 }
 
 /// Runs one command: 0, or 1 with one line on `err` (never a cookie).
-pub fn run(c: &Command, term_session_id: Option<&str>, api: &mut dyn crate::cc_status::Api, err: &mut dyn std::io::Write) -> i32 {
-    let session = match c {
-        Command::Add { session, .. } | Command::Archive { session } => session.clone(),
+pub fn run(c: &Command, term_session_id: Option<&str>, api: &mut dyn It2Api, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> i32 {
+    let result = match c {
+        Command::List { json, format } => list(*json, format.as_deref(), term_session_id, api, out, err),
+        Command::Add { session, tmux, .. } | Command::Archive { session, tmux } | Command::Delete { session, tmux, .. } => clippings(c, session, tmux, term_session_id, api, out),
     };
-    let Some(session) = session.or_else(|| crate::cc_status::session_id(term_session_id)) else {
-        let _ = writeln!(err, "it2: no session: pass --session or run it inside a Termurion session");
-        return 1;
-    };
-    match api.invoke(&session, &invocation(c)) {
-        Ok(_) => 0,
+    match result {
+        Ok(()) => 0,
         Err(reason) => {
-            let _ = writeln!(err, "it2: {}", crate::inert_files::shown_name(&reason));
+            say(err, &reason);
             1
         }
     }
+}
+
+fn clippings(c: &Command, session: &Option<String>, tmux: &Tmux, term: Option<&str>, api: &mut dyn It2Api, out: &mut dyn std::io::Write) -> Result<(), String> {
+    let Some(session) = target(session, tmux, term, api)? else { return Ok(()) };
+    let failure = match c {
+        Command::Add { .. } => "Add clipping failed",
+        Command::Archive { .. } => "Archive clippings failed",
+        _ => "Delete clipping failed",
+    };
+    let answer = api.invoke(Some(&session), &invocation(c)).map_err(|f| format!("{failure}: {}", f.reason()))?;
+    // `add_clipping` answers the new clipping's ID.
+    if matches!(c, Command::Add { .. })
+        && let Some(id) = answer.as_str().filter(|s| !s.is_empty())
+    {
+        let _ = writeln!(out, "{id}");
+    }
+    Ok(())
+}
+
+/// The text of a JSON-encoded string value; empty for anything else.
+fn plain(json: Option<&str>) -> String {
+    json.and_then(|j| serde_json::from_str::<Value>(j).ok()).and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+fn list(as_json: bool, format: Option<&str>, term: Option<&str>, api: &mut dyn It2Api, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> Result<(), String> {
+    let sessions = api.list_sessions()?;
+    let formatted = match format {
+        Some(f) => Some(format_all(f, &sessions, term, api, err)?),
+        None => None,
+    };
+    // A formatted line replaces the columns.
+    if let (Some(lines), false) = (&formatted, as_json) {
+        for l in lines {
+            let _ = writeln!(out, "{l}");
+        }
+        return Ok(());
+    }
+    let mut rows = Vec::new();
+    for (i, s) in sessions.iter().enumerate() {
+        let vars = api.variables(&s.id, &["session.name", "session.tty"]).unwrap_or_default();
+        let (name, tty) = (plain(vars.first().and_then(|v| v.as_deref())), plain(vars.get(1).and_then(|v| v.as_deref())));
+        let mut entry = json!({"id": s.id, "name": name, "title": s.title, "tty": tty, "cols": s.cols, "rows": s.rows, "window_id": s.window_id, "tab_id": s.tab_id, "is_tmux": s.is_tmux});
+        if let Some(lines) = &formatted {
+            entry["formatted"] = Value::String(lines[i].clone());
+        }
+        rows.push(entry);
+    }
+    if as_json {
+        let _ = writeln!(out, "{}", serde_json::to_string_pretty(&rows).unwrap_or_default());
+    } else {
+        for r in &rows {
+            let t = |k: &str| r[k].as_str().unwrap_or_default().to_string();
+            let _ = writeln!(out, "{}\t{}\t{}\t{}x{}\t{}", t("id"), t("name"), t("title"), r["cols"], r["rows"], t("tty"));
+        }
+    }
+    Ok(())
+}
+
+/// The `--format` string evaluated in each session's context, in order. An app without
+/// `iterm2.interpolate` fails the probe, so nothing is evaluated. Past that, a session whose evaluation
+/// the function reports failing gets an empty string and each distinct reason is noted once on stderr;
+/// when every session fails the format itself is at fault, so that is an error. A failure of the exchange
+/// (the app quit mid-listing) is an error, not a blank for the remaining sessions.
+fn format_all(format: &str, sessions: &[Listed], term: Option<&str>, api: &mut dyn It2Api, err: &mut dyn std::io::Write) -> Result<Vec<String>, String> {
+    // The probe runs in a session: a hook connection may only act on its own session.
+    let own = crate::cc_status::session_id(term);
+    let probe = sessions.iter().find(|s| Some(&s.id) == own.as_ref()).or(sessions.first());
+    if let Some(p) = probe {
+        api.invoke(Some(&p.id), "iterm2.interpolate(string: \"\")").map_err(|f| format!("This version of Termurion doesn\u{2019}t support --format: {}", f.reason()))?;
+    }
+    let call = format!("iterm2.interpolate(string: {})", swifty_literal(format));
+    let mut values = Vec::new();
+    let mut failures: Vec<(String, String)> = Vec::new();
+    for s in sessions {
+        match api.invoke(Some(&s.id), &call) {
+            Ok(v) => values.push(v.as_str().unwrap_or_default().to_string()),
+            Err(Failure::Function(reason)) => {
+                failures.push((s.id.clone(), format!("Could not evaluate --format: {reason}")));
+                values.push(String::new());
+            }
+            Err(Failure::Transport(reason)) => return Err(format!("Could not evaluate --format: {reason}")),
+        }
+    }
+    if let Some((_, first)) = failures.first()
+        && failures.len() == sessions.len()
+    {
+        return Err(first.clone());
+    }
+    let mut reported: Vec<&str> = Vec::new();
+    for (id, reason) in &failures {
+        if !reported.contains(&reason.as_str()) {
+            reported.push(reason);
+            say(err, &format!("{reason} (session {id})"));
+        }
+    }
+    Ok(values)
 }
 
 /// The utility: `ITERM2_COOKIE` and `ITERM2_KEY` from the environment authenticate it as the session that
@@ -105,7 +466,7 @@ pub fn it2(args: &[String], io: &mut crate::util_cli::Io) -> i32 {
     let nonempty = |n: &str| (io.env)(n).filter(|v| !v.is_empty());
     let (cookie, key, term) = (nonempty("ITERM2_COOKIE"), nonempty("ITERM2_KEY"), nonempty("TERM_SESSION_ID"));
     let mut api = Lazy { cookie, key, client: None };
-    run(&cmd, term.as_deref(), &mut api, io.err)
+    run(&cmd, term.as_deref(), &mut api, io.out, io.err)
 }
 
 /// Standalone `it2` binary entrypoint.
@@ -121,7 +482,7 @@ pub fn real_main() -> i32 {
     let nonempty = |n: &str| std::env::var(n).ok().filter(|v| !v.is_empty());
     let (cookie, key, term) = (nonempty("ITERM2_COOKIE"), nonempty("ITERM2_KEY"), nonempty("TERM_SESSION_ID"));
     let mut api = Lazy { cookie, key, client: None };
-    run(&cmd, term.as_deref(), &mut api, &mut std::io::stderr())
+    run(&cmd, term.as_deref(), &mut api, &mut std::io::stdout(), &mut std::io::stderr())
 }
 
 /// A connection made only when a request is sent.
@@ -131,14 +492,69 @@ struct Lazy {
     client: Option<Result<crate::api_client::Client, String>>,
 }
 
-impl crate::cc_status::Api for Lazy {
-    fn invoke(&mut self, session: &str, invocation: &str) -> Result<serde_json::Value, String> {
+impl Lazy {
+    fn client(&mut self) -> Result<&mut crate::api_client::Client, String> {
         let (cookie, key) = (self.cookie.as_deref(), self.key.as_deref());
         let c = self.client.get_or_insert_with(|| crate::api_client::Client::connect(cookie, key, "it2", std::time::Duration::from_secs(5)));
-        match c {
-            Ok(c) => c.invoke(session, invocation),
-            Err(e) => Err(e.clone()),
+        c.as_mut().map_err(|e| e.clone())
+    }
+}
+
+impl It2Api for Lazy {
+    fn invoke(&mut self, session: Option<&str>, invocation: &str) -> Result<Value, Failure> {
+        match self.client().map_err(Failure::Transport)?.invoke_in(session, invocation) {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(reason)) => Err(Failure::Function(reason)),
+            Err(reason) => Err(Failure::Transport(reason)),
         }
+    }
+
+    fn list_sessions(&mut self) -> Result<Vec<Listed>, String> {
+        use crate::api_proto::pb;
+        use pb::client_originated_message::Submessage as Req;
+        use pb::server_originated_message::Submessage as Resp;
+        let Resp::ListSessionsResponse(r) = self.client()?.round_trip(Req::ListSessionsRequest(pb::ListSessionsRequest {}))? else { return Err("No list sessions response".to_string()) };
+        fn walk(node: &pb::SplitTreeNode, visit: &mut dyn FnMut(&pb::SessionSummary)) {
+            use pb::split_tree_node::split_tree_link::Child;
+            for link in &node.links {
+                match &link.child {
+                    Some(Child::Session(s)) => visit(s),
+                    Some(Child::Node(n)) => walk(n, visit),
+                    None => {}
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for w in &r.windows {
+            for t in &w.tabs {
+                let is_tmux = t.tmux_window_id.as_deref().is_some_and(|id| id != "-1");
+                let mut add = |s: &pb::SessionSummary| {
+                    let (cols, rows) = s.grid_size.as_ref().map_or((0, 0), |g| (g.width.unwrap_or(0), g.height.unwrap_or(0)));
+                    out.push(Listed { id: s.unique_identifier.clone().unwrap_or_default(), title: s.title.clone().unwrap_or_default(), cols, rows, window_id: w.window_id.clone().unwrap_or_default(), tab_id: t.tab_id.clone().unwrap_or_default(), is_tmux });
+                };
+                if let Some(root) = &t.root {
+                    walk(root, &mut add);
+                }
+                for f in &t.floating_panes {
+                    if let Some(s) = &f.session {
+                        add(s);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn variables(&mut self, session: &str, names: &[&str]) -> Result<Vec<Option<String>>, String> {
+        use crate::api_proto::pb;
+        use pb::client_originated_message::Submessage as Req;
+        use pb::server_originated_message::Submessage as Resp;
+        let request = pb::VariableRequest { set: Vec::new(), get: names.iter().map(|n| n.to_string()).collect(), scope: Some(pb::variable_request::Scope::SessionId(session.to_string())) };
+        let Resp::VariableResponse(r) = self.client()?.round_trip(Req::VariableRequest(request))? else { return Err("No variable response".to_string()) };
+        if r.status.unwrap_or(0) != pb::variable_response::Status::Ok as i32 {
+            return Err("variable request failed".to_string());
+        }
+        Ok((0..names.len()).map(|i| r.values.get(i).cloned()).collect())
     }
 }
 
@@ -150,24 +566,50 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    fn tmux() -> Tmux {
+        Tmux::default()
+    }
+
+    fn add(session: Option<&str>, kind: &str, title: &str, detail: &str) -> Command {
+        Command::Add { session: session.map(String::from), tmux: tmux(), kind: kind.into(), title: title.into(), detail: detail.into() }
+    }
+
     /// `it2 session add-clipping` and `archive-clippings` (`SessionCommand.swift:807-906`).
     #[test]
     fn it2_session_follows_iterm2() {
-        let add = parse(&args(&["session", "add-clipping", "--session=w0t0p0:ABC-1", "Code Review Comment", "A title", "The detail"]), None).unwrap();
-        assert_eq!(add, Command::Add { session: Some("ABC-1".into()), kind: "Code Review Comment".into(), title: "A title".into(), detail: "The detail".into() });
+        let cmd = parse(&args(&["session", "add-clipping", "--session=w0t0p0:ABC-1", "Code Review Comment", "A title", "The detail"]), None).unwrap();
+        assert_eq!(cmd, add(Some("ABC-1"), "Code Review Comment", "A title", "The detail"));
         // The short form, the separate form, and no session (the caller's own).
         let a = |v: &[&str]| parse(&args(v), None).unwrap();
-        assert_eq!(a(&["session", "add-clipping", "-s", "X", "t", "u", "d"]), Command::Add { session: Some("X".into()), kind: "t".into(), title: "u".into(), detail: "d".into() });
-        assert_eq!(a(&["session", "add-clipping", "--session", "w1t2p3:Y", "t", "u", "d"]), Command::Add { session: Some("Y".into()), kind: "t".into(), title: "u".into(), detail: "d".into() });
-        assert_eq!(a(&["session", "add-clipping", "t", "u", "d"]), Command::Add { session: None, kind: "t".into(), title: "u".into(), detail: "d".into() });
-        assert_eq!(a(&["session", "archive-clippings", "--session=w0t0p0:Z"]), Command::Archive { session: Some("Z".into()) });
-        assert_eq!(a(&["session", "archive-clippings"]), Command::Archive { session: None });
-        for bad in [&["session"][..], &["session", "add-clipping", "t", "u"], &["session", "add-clipping", "t", "u", "d", "e"], &["session", "nope"], &["list"], &["session", "archive-clippings", "extra"], &["session", "add-clipping", "--wat", "t", "u", "d"]] {
+        assert_eq!(a(&["session", "add-clipping", "-s", "X", "t", "u", "d"]), add(Some("X"), "t", "u", "d"));
+        assert_eq!(a(&["session", "add-clipping", "--session", "w1t2p3:Y", "t", "u", "d"]), add(Some("Y"), "t", "u", "d"));
+        assert_eq!(a(&["session", "add-clipping", "t", "u", "d"]), add(None, "t", "u", "d"));
+        assert_eq!(a(&["session", "archive-clippings", "--session=w0t0p0:Z"]), Command::Archive { session: Some("Z".into()), tmux: tmux() });
+        assert_eq!(a(&["session", "archive-clippings"]), Command::Archive { session: None, tmux: tmux() });
+        assert_eq!(a(&["session", "delete-clipping", "-s", "Q", "ID-1"]), Command::Delete { session: Some("Q".into()), tmux: tmux(), id: "ID-1".into() });
+        assert_eq!(a(&["session", "list"]), Command::List { json: false, format: None });
+        assert_eq!(a(&["session", "list", "--json", "--format", "\\(session.id)"]), Command::List { json: true, format: Some("\\(session.id)".into()) });
+        assert_eq!(a(&["session", "list", "--format=x"]), Command::List { json: false, format: Some("x".into()) });
+        for bad in [
+            &["session"][..],
+            &["session", "add-clipping", "t", "u"],
+            &["session", "add-clipping", "t", "u", "d", "e"],
+            &["session", "nope"],
+            &["list"],
+            &["session", "archive-clippings", "extra"],
+            &["session", "add-clipping", "--wat", "t", "u", "d"],
+            &["session", "delete-clipping"],
+            &["session", "delete-clipping", "a", "b"],
+            &["session", "list", "extra"],
+            &["session", "list", "--session=1"],
+            &["session", "archive-clippings", "--json"],
+            &["session", "list", "--format"],
+        ] {
             assert!(parse(&args(bad), None).is_err(), "{bad:?}");
         }
         // The invocations: strings are JSON-quoted, so no text can open an interpolation.
-        assert_eq!(invocation(&Command::Archive { session: None }), "iterm2.archive_clippings()");
-        let c = Command::Add { session: None, kind: "T".into(), title: "a \"q\" \\(x)".into(), detail: "l1\nl2 \\".into() };
+        assert_eq!(invocation(&Command::Archive { session: None, tmux: tmux() }), "iterm2.archive_clippings()");
+        let c = add(None, "T", "a \"q\" \\(x)", "l1\nl2 \\");
         assert_eq!(invocation(&c), "iterm2.add_clipping(type: \"T\", title: \"a \\\"q\\\" \\\\(x)\", detail: \"l1\\nl2 \\\\\")");
     }
 
@@ -182,33 +624,291 @@ mod tests {
         assert!(a("t", "t", &long(64 * 1024 + 1)).is_err());
     }
 
-    struct Fake(Vec<(String, String)>, Result<serde_json::Value, String>);
+    /// A fake app: a session list, per-session variables, and a function that answers every invocation.
+    struct Fake {
+        calls: Vec<(Option<String>, String)>,
+        sessions: Vec<Listed>,
+        vars: Vec<(String, String)>,
+        reply: Box<dyn FnMut(Option<&str>, &str) -> Result<Value, Failure>>,
+    }
 
-    impl crate::cc_status::Api for Fake {
-        fn invoke(&mut self, session: &str, invocation: &str) -> Result<serde_json::Value, String> {
-            self.0.push((session.to_string(), invocation.to_string()));
-            self.1.clone()
+    fn listed(id: &str, title: &str) -> Listed {
+        Listed { id: id.into(), title: title.into(), cols: 80, rows: 24, window_id: "pty-w0".into(), tab_id: "1".into(), is_tmux: false }
+    }
+
+    fn fake(reply: impl FnMut(Option<&str>, &str) -> Result<Value, Failure> + 'static) -> Fake {
+        Fake { calls: Vec::new(), sessions: Vec::new(), vars: Vec::new(), reply: Box::new(reply) }
+    }
+
+    fn ok_null() -> Fake {
+        fake(|_, _| Ok(Value::Null))
+    }
+
+    impl It2Api for Fake {
+        fn invoke(&mut self, session: Option<&str>, invocation: &str) -> Result<Value, Failure> {
+            self.calls.push((session.map(String::from), invocation.to_string()));
+            (self.reply)(session, invocation)
         }
+
+        fn list_sessions(&mut self) -> Result<Vec<Listed>, String> {
+            Ok(self.sessions.clone())
+        }
+
+        fn variables(&mut self, session: &str, _names: &[&str]) -> Result<Vec<Option<String>>, String> {
+            let i = self.sessions.iter().position(|s| s.id == session).ok_or("no such session")?;
+            let (name, tty) = self.vars[i].clone();
+            Ok(vec![Some(serde_json::to_string(&name).unwrap()), Some(serde_json::to_string(&tty).unwrap())])
+        }
+    }
+
+    /// Runs a command; the exit code, what it printed and what it said on stderr.
+    fn go(cmd: &Command, term: Option<&str>, api: &mut Fake) -> (i32, String, String) {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(cmd, term, api, &mut out, &mut err);
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+
+    fn cmd(v: &[&str]) -> Command {
+        parse(&args(v), None).unwrap()
     }
 
     /// The session is `--session`'s id (the part after the first colon), else the caller's `TERM_SESSION_ID`;
     /// the answer is the exit code and one line on failure.
     #[test]
     fn it2_session_runs_over_the_api() {
-        let mut api = Fake(Vec::new(), Ok(serde_json::Value::Null));
-        let mut err = Vec::new();
-        let cmd = parse(&args(&["session", "add-clipping", "--session=w0t0p0:ID9", "T", "t", "d"]), Some("w9t9p9:OTHER")).unwrap();
-        assert_eq!(run(&cmd, Some("w9t9p9:OTHER"), &mut api, &mut err), 0);
-        assert_eq!(api.0[0].0, "ID9", "--session wins");
-        let cmd = parse(&args(&["session", "archive-clippings"]), None).unwrap();
-        assert_eq!(run(&cmd, Some("w9t9p9:OTHER"), &mut api, &mut err), 0);
-        assert_eq!(api.0[1], ("OTHER".to_string(), "iterm2.archive_clippings()".to_string()));
-        assert_eq!(run(&cmd, None, &mut api, &mut err), 1, "no session at all");
-        assert!(String::from_utf8(err.clone()).unwrap().contains("session"));
-        let mut failing = Fake(Vec::new(), Err("The cookie does not belong to that session.".into()));
-        err.clear();
-        assert_eq!(run(&cmd, Some("w0t0p0:A"), &mut failing, &mut err), 1);
-        assert!(String::from_utf8(err).unwrap().starts_with("it2: "));
+        let mut api = ok_null();
+        let c = cmd(&["session", "add-clipping", "--session=w0t0p0:ID9", "T", "t", "d"]);
+        assert_eq!(go(&c, Some("w9t9p9:OTHER"), &mut api).0, 0);
+        assert_eq!(api.calls[0].0.as_deref(), Some("ID9"), "--session wins");
+        let c = cmd(&["session", "archive-clippings"]);
+        assert_eq!(go(&c, Some("w9t9p9:OTHER"), &mut api).0, 0);
+        assert_eq!(api.calls[1], (Some("OTHER".to_string()), "iterm2.archive_clippings()".to_string()));
+        let (code, _, err) = go(&c, None, &mut api);
+        assert_eq!(code, 1, "no session at all");
+        assert!(err.contains("session"));
+        assert_eq!(api.calls.len(), 2, "nothing was sent");
+        let mut failing = fake(|_, _| Err(Failure::Function("The cookie does not belong to that session.".into())));
+        let (code, _, err) = go(&c, Some("w0t0p0:A"), &mut failing);
+        assert_eq!(code, 1);
+        assert_eq!(err, "it2: Archive clippings failed: The cookie does not belong to that session.\n");
+    }
+
+    /// A session that closed fails cleanly: the call goes to that session and no other, and nothing
+    /// lands on the caller's own session instead.
+    #[test]
+    fn a_closed_session_fails_without_acting_elsewhere() {
+        let mut api = fake(|s, _| if s == Some("GONE") { Err(Failure::Function("No such session".into())) } else { Ok(Value::Null) });
+        let c = cmd(&["session", "delete-clipping", "--session=GONE", "ID"]);
+        let (code, out, err) = go(&c, Some("w0t0p0:MINE"), &mut api);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert_eq!(err, "it2: Delete clipping failed: No such session\n");
+        assert_eq!(api.calls.len(), 1);
+        assert_eq!(api.calls[0].0.as_deref(), Some("GONE"));
+        // `all` is no target for a clippings verb.
+        let all = cmd(&["session", "archive-clippings", "--session=all"]);
+        let (code, _, err) = go(&all, Some("w0t0p0:MINE"), &mut api);
+        assert_eq!(code, 1);
+        assert!(err.contains("is not a target for this command"), "{err}");
+        assert_eq!(api.calls.len(), 1);
+    }
+
+    #[test]
+    fn list_prints_plain_values() {
+        let mut api = ok_null();
+        api.sessions = vec![listed("S1", "title one")];
+        api.vars = vec![("a/b".into(), "/dev/ttys001".into())];
+        let (code, out, err) = go(&cmd(&["session", "list"]), None, &mut api);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out, "S1\ta/b\ttitle one\t80x24\t/dev/ttys001\n");
+        // JSON keeps the slashes as they are: no `\/`.
+        let (_, out, _) = go(&cmd(&["session", "list", "--json"]), None, &mut api);
+        assert!(out.contains("\"/dev/ttys001\"") && out.contains("\"a/b\""), "{out}");
+        assert!(!out.contains("\\/"), "{out}");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v[0]["id"], "S1");
+        assert_eq!((v[0]["cols"].as_i64(), v[0]["rows"].as_i64(), v[0]["is_tmux"].as_bool()), (Some(80), Some(24), Some(false)));
+        assert_eq!((v[0]["window_id"].as_str(), v[0]["tab_id"].as_str()), (Some("pty-w0"), Some("1")));
+        assert!(v[0].get("formatted").is_none());
+    }
+
+    fn two_sessions() -> Fake {
+        let mut api = fake(|s, inv| if inv == "iterm2.interpolate(string: \"\")" { Ok(json!("")) } else { Ok(json!(format!("line for {}", s.unwrap_or("?")))) });
+        api.sessions = vec![listed("S1", "one"), listed("S2", "two")];
+        api.vars = vec![("n1".into(), "/dev/pts/1".into()), ("n2".into(), "/dev/pts/2".into())];
+        api
+    }
+
+    #[test]
+    fn format_prints_one_line_per_session() {
+        let mut api = two_sessions();
+        let (code, out, err) = go(&cmd(&["session", "list", "--format", "\\(session.id) \"q\""]), Some("w0t0p0:S2"), &mut api);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out, "line for S1\nline for S2\n");
+        // The probe, then one evaluation per session, in order, each in its own session; the literal's bare
+        // quote is escaped and the expression is copied as it is.
+        assert_eq!(api.calls[0], (Some("S2".into()), "iterm2.interpolate(string: \"\")".into()), "the probe runs in the caller's own session");
+        assert_eq!(api.calls[1], (Some("S1".into()), "iterm2.interpolate(string: \"\\(session.id) \\\"q\\\"\")".into()));
+        assert_eq!(api.calls[2].0.as_deref(), Some("S2"));
+        assert_eq!(api.calls.len(), 3);
+    }
+
+    #[test]
+    fn format_with_json_adds_formatted() {
+        let mut api = two_sessions();
+        let (code, out, _) = go(&cmd(&["session", "list", "--json", "--format", "x"]), None, &mut api);
+        assert_eq!(code, 0);
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v[0]["formatted"], "line for S1");
+        assert_eq!(v[1]["formatted"], "line for S2");
+        assert_eq!(v[1]["name"], "n2", "the columns' values stay");
+    }
+
+    #[test]
+    fn a_failing_session_gets_an_empty_line() {
+        let mut api = fake(|s, inv| match (s, inv) {
+            (_, "iterm2.interpolate(string: \"\")") => Ok(json!("")),
+            (Some("S2" | "S3"), _) => Err(Failure::Function("boom".into())),
+            (s, _) => Ok(json!(format!("ok {}", s.unwrap()))),
+        });
+        api.sessions = vec![listed("S1", ""), listed("S2", ""), listed("S3", "")];
+        let (code, out, err) = go(&cmd(&["session", "list", "--format", "x"]), None, &mut api);
+        assert_eq!(code, 0);
+        assert_eq!(out, "ok S1\n\n\n");
+        // The same reason is noted once.
+        assert_eq!(err, "it2: Could not evaluate --format: boom (session S2)\n");
+        // Every session failing means the format itself is at fault.
+        let mut all = fake(|_, inv| if inv == "iterm2.interpolate(string: \"\")" { Ok(json!("")) } else { Err(Failure::Function("syntax".into())) });
+        all.sessions = vec![listed("S1", ""), listed("S2", "")];
+        let (code, out, err) = go(&cmd(&["session", "list", "--format", "x"]), None, &mut all);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert_eq!(err, "it2: Could not evaluate --format: syntax\n");
+        // The app quitting mid-listing is an error, not a blank for the rest.
+        let mut quits = fake(|s, inv| if inv == "iterm2.interpolate(string: \"\")" || s == Some("S1") { Ok(json!("a")) } else { Err(Failure::Transport("closed".into())) });
+        quits.sessions = vec![listed("S1", ""), listed("S2", ""), listed("S3", "")];
+        let (code, _, err) = go(&cmd(&["session", "list", "--format", "x"]), None, &mut quits);
+        assert_eq!(code, 1);
+        assert_eq!(err, "it2: Could not evaluate --format: closed\n");
+        assert_eq!(quits.calls.len(), 3, "S3 was never asked");
+    }
+
+    #[test]
+    fn an_older_app_without_interpolate_fails_cleanly() {
+        let mut api = fake(|_, _| Err(Failure::Function("Undeclared identifier iterm2.interpolate()".into())));
+        api.sessions = vec![listed("S1", ""), listed("S2", "")];
+        let (code, out, err) = go(&cmd(&["session", "list", "--json", "--format", "x"]), None, &mut api);
+        assert_eq!((code, out.as_str()), (1, ""));
+        assert_eq!(err, "it2: This version of Termurion doesn\u{2019}t support --format: Undeclared identifier iterm2.interpolate()\n");
+        assert_eq!(api.calls.len(), 1, "only the probe ran");
+    }
+
+    #[test]
+    fn add_clipping_prints_its_id() {
+        let mut api = fake(|_, _| Ok(json!("0F3A-ID")));
+        let (code, out, err) = go(&cmd(&["session", "add-clipping", "--session=7", "T", "title", "detail"]), None, &mut api);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "0F3A-ID\n", ""));
+        // An app that answers nothing prints nothing, and still succeeds.
+        let mut older = ok_null();
+        let (code, out, _) = go(&cmd(&["session", "add-clipping", "--session=7", "T", "title", "detail"]), None, &mut older);
+        assert_eq!((code, out.as_str()), (0, ""));
+    }
+
+    #[test]
+    fn delete_clipping_removes_by_id() {
+        let mut api = ok_null();
+        let (code, out, _) = go(&cmd(&["session", "delete-clipping", "--session=7", "AB\"C"]), None, &mut api);
+        assert_eq!((code, out.as_str()), (0, ""));
+        assert_eq!(api.calls[0], (Some("7".into()), "iterm2.delete_clipping(id: \"AB\\\"C\")".into()));
+        // The app's model: a live clipping goes by ID, an archived one stays, and the others keep theirs.
+        let mut k = crate::clippings::Clippings::default();
+        let clip = |t: &str| crate::clippings::Clipping { title: t.into(), ..Default::default() };
+        let (a, b, c) = (k.add_with_id(clip("a")).unwrap(), k.add_with_id(clip("b")).unwrap(), k.add_with_id(clip("c")).unwrap());
+        assert!(a != b && b != c && a != c, "IDs are unique");
+        assert!(k.delete_id(&b));
+        assert_eq!(k.live.iter().map(|x| x.id.clone()).collect::<Vec<_>>(), vec![a.clone(), c.clone()]);
+        assert!(!k.delete_id(&b), "gone");
+        k.archive_all();
+        assert!(!k.delete_id(&a), "an archived clipping is not deleted");
+        assert_eq!(k.archive[0].len(), 2);
+    }
+
+    #[test]
+    fn delete_clipping_errors_follow_iterm2() {
+        assert_eq!(crate::builtin_fns::DELETE_CLIPPING_MISSING_ARGUMENT, "Missing required argument");
+        assert_eq!(crate::builtin_fns::delete_clipping_not_found("X-1"), "No clipping with ID X-1");
+        assert_eq!(crate::builtin_fns::INTERPOLATE_MISSING_ARGUMENT, "interpolate requires a string");
+        // The app's refusal comes back through it2 with its failure line in front.
+        let mut api = fake(|_, _| Err(Failure::Function(crate::builtin_fns::delete_clipping_not_found("X-1"))));
+        let (code, _, err) = go(&cmd(&["session", "delete-clipping", "--session=7", "X-1"]), None, &mut api);
+        assert_eq!(code, 1);
+        assert_eq!(err, "it2: Delete clipping failed: No clipping with ID X-1\n");
+        // `delete_clipping(id:)` and `interpolate(string:)` are built-ins with the right shape.
+        use crate::builtin_fns::{On, find};
+        assert!(find(On::Function, "iterm2.delete_clipping(id)").is_some() && find(On::Function, "iterm2.interpolate(string)").is_some());
+        assert_eq!(find(On::Function, "iterm2.delete_clipping(id)").unwrap().placeholder, Some("[delete_clipping]"));
+        assert_eq!(find(On::Function, "iterm2.interpolate(string)").unwrap().placeholder, None);
+    }
+
+    #[test]
+    fn clippings_take_tmux_and_tmux_pane() {
+        let t = |v: &[&str]| parse(&args(v), None);
+        let ok = t(&["session", "add-clipping", "--tmux", "/tmp/tmux-501/default,52533,0", "--tmux-pane=%3", "T", "t", "d"]).unwrap();
+        assert_eq!(ok, Command::Add { session: None, tmux: Tmux { tmux: Some("/tmp/tmux-501/default,52533,0".into()), pane: Some("%3".into()), quiet: false }, kind: "T".into(), title: "t".into(), detail: "d".into() });
+        // A socket path may hold commas; empty strings count as absent.
+        assert!(t(&["session", "archive-clippings", "--tmux=/a,b/default,5,0", "--tmux-pane=%0"]).is_ok());
+        assert!(t(&["session", "archive-clippings", "--tmux=", "--tmux-pane="]).is_ok());
+        // A half pair, a bad pane or a bad $TMUX is a usage error, even beside --session.
+        for bad in [
+            &["--tmux=/a/default,5,0"][..],
+            &["--tmux-pane=%0"],
+            &["--tmux=/a/default,5,0", "--tmux-pane=0"],
+            &["--tmux=/a/default,5,0", "--tmux-pane=%-1"],
+            &["--tmux=/a/default,0,0", "--tmux-pane=%0"],
+            &["--tmux=/a/default,5", "--tmux-pane=%0"],
+        ] {
+            let mut v = vec!["session", "archive-clippings"];
+            v.extend_from_slice(bad);
+            assert!(t(&v).unwrap_err().contains("Could not parse the tmux pane address"), "{bad:?}");
+        }
+        assert!(t(&["session", "archive-clippings", "--session=9", "--tmux=junk", "--tmux-pane=%0"]).is_err());
+
+        // The pane resolves through the app; the clippings call then goes to the session it names.
+        let c = cmd(&["session", "add-clipping", "--tmux=/tmp/tmux-501/default,52533,0", "--tmux-pane=%3", "T", "t", "d"]);
+        let mut api = fake(|s, inv| if s.is_none() && inv.starts_with("iterm2.session_id_for_tmux_pane(") { Ok(json!("S9")) } else { Ok(json!("NEWID")) });
+        let (code, out, _) = go(&c, Some("w0t0p0:MINE"), &mut api);
+        assert_eq!((code, out.as_str()), (0, "NEWID\n"));
+        assert_eq!(api.calls[0], (None, "iterm2.session_id_for_tmux_pane(socket_path: \"/tmp/tmux-501/default\", server_pid: 52533, pane: 3, origin: \"\")".into()));
+        assert_eq!(api.calls[1].0.as_deref(), Some("S9"));
+
+        // Not found: an error, never the caller's own session; with --quiet-if-unresolved, a silent 0.
+        let mut none = fake(|_, _| Ok(json!("")));
+        let (code, _, err) = go(&c, Some("w0t0p0:MINE"), &mut none);
+        assert_eq!((code, err.as_str()), (1, "it2: No session is showing that tmux pane.\n"));
+        assert_eq!(none.calls.len(), 1, "nothing was sent to another session");
+        let quiet = cmd(&["session", "add-clipping", "--tmux=/tmp/tmux-501/default,52533,0", "--tmux-pane=%3", "--quiet-if-unresolved", "T", "t", "d"]);
+        let (code, out, err) = go(&quiet, Some("w0t0p0:MINE"), &mut none);
+        assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+        assert_eq!(none.calls.len(), 2, "only the lookup");
+        // A failed lookup follows the same policy, with its reason.
+        let mut broken = fake(|_, _| Err(Failure::Function("Undeclared identifier".into())));
+        let (code, _, err) = go(&c, None, &mut broken);
+        assert_eq!((code, err.as_str()), (1, "it2: Tmux pane lookup failed: Undeclared identifier\n"));
+        assert_eq!(go(&quiet, None, &mut broken).0, 0);
+        // An explicit --session wins over the pane and sends no lookup.
+        let both = cmd(&["session", "archive-clippings", "--session=4", "--tmux=/t/s,5,0", "--tmux-pane=%0"]);
+        let mut api = ok_null();
+        assert_eq!(go(&both, None, &mut api).0, 0);
+        assert_eq!(api.calls, vec![(Some("4".to_string()), "iterm2.archive_clippings()".to_string())]);
+    }
+
+    #[test]
+    fn the_format_literal_is_quoted_like_iterm2() {
+        assert_eq!(swifty_literal("plain"), "\"plain\"");
+        assert_eq!(swifty_literal("a \"b\" c"), "\"a \\\"b\\\" c\"");
+        assert_eq!(swifty_literal("\\(session.id)\\t\\(session.path)"), "\"\\(session.id)\\t\\(session.path)\"");
+        // Quotes inside an expression belong to it.
+        assert_eq!(swifty_literal("\\(a ? \"x\" : \"y\") \"z\""), "\"\\(a ? \"x\" : \"y\") \\\"z\\\"\"");
+        assert_eq!(swifty_literal("nested \\(f(\"\\(g)\"))"), "\"nested \\(f(\"\\(g)\"))\"");
+        assert_eq!(swifty_literal("trailing \\"), "\"trailing \\\\\"");
     }
 
     /// The connection is a hook connection (the app's cookie guard applies): its library version is the
@@ -218,8 +918,8 @@ mod tests {
         let h = crate::api_client::request_headers("localhost", Some("c"), None, "it2");
         let get = |k: &str| h.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
         assert_eq!(get("x-iterm2-library-version"), Some(crate::api_client::LIBRARY_VERSION));
-        assert_eq!(get("x-iterm2-disable-auth-ui"), Some("true"));
         assert_eq!(get("x-iterm2-advisory-name"), Some("it2"));
+        assert_eq!(get("x-iterm2-disable-auth-ui"), Some("true"));
         assert!(include_str!("app/api_ui.rs").contains("p.upgrade.library_version == crate::api_client::LIBRARY_VERSION"));
     }
 

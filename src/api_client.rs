@@ -132,19 +132,13 @@ impl Client {
     }
 }
 
-impl crate::cc_status::Api for Client {
-    fn invoke(&mut self, session: &str, invocation: &str) -> Result<serde_json::Value, String> {
+impl Client {
+    /// Sends one request and waits for the answer that carries its id, within the timeout.
+    pub(crate) fn round_trip(&mut self, request: crate::api_proto::pb::client_originated_message::Submessage) -> Result<crate::api_proto::pb::server_originated_message::Submessage, String> {
         use crate::api_proto::pb;
-        use pb::client_originated_message::Submessage as Req;
-        use pb::server_originated_message::Submessage as Resp;
         let id = self.next_id;
         self.next_id += 1;
-        let request = pb::InvokeFunctionRequest {
-            invocation: Some(invocation.to_string()),
-            timeout: Some(self.timeout.as_secs_f64()),
-            context: Some(pb::invoke_function_request::Context::Session(pb::invoke_function_request::Session { session_id: Some(session.to_string()) })),
-        };
-        let m = pb::ClientOriginatedMessage { id: Some(id), submessage: Some(Req::InvokeFunctionRequest(request)) };
+        let m = pb::ClientOriginatedMessage { id: Some(id), submessage: Some(request) };
         self.ws.send(tungstenite::Message::binary(prost::Message::encode_to_vec(&m))).map_err(|e| e.to_string())?;
         let deadline = std::time::Instant::now() + self.timeout;
         loop {
@@ -160,15 +154,38 @@ impl crate::cc_status::Api for Client {
                         continue;
                     }
                     return match r.submessage {
-                        Some(Resp::InvokeFunctionResponse(f)) => answer(f),
-                        Some(Resp::Error(e)) => Err(e),
-                        _ => Err("unexpected answer".to_string()),
+                        Some(pb::server_originated_message::Submessage::Error(e)) => Err(e),
+                        Some(other) => Ok(other),
+                        None => Err("unexpected answer".to_string()),
                     };
                 }
                 tungstenite::Message::Close(_) => return Err("closed".to_string()),
                 _ => {}
             }
         }
+    }
+
+    /// An invocation in a session's context, or the app's when `session` is None. The error says
+    /// whether the function failed (`Ok(Err)`) or the exchange did (`Err`).
+    pub(crate) fn invoke_in(&mut self, session: Option<&str>, invocation: &str) -> Result<Result<serde_json::Value, String>, String> {
+        use crate::api_proto::pb;
+        use pb::client_originated_message::Submessage as Req;
+        use pb::server_originated_message::Submessage as Resp;
+        let context = match session {
+            Some(s) => pb::invoke_function_request::Context::Session(pb::invoke_function_request::Session { session_id: Some(s.to_string()) }),
+            None => pb::invoke_function_request::Context::App(pb::invoke_function_request::App {}),
+        };
+        let request = pb::InvokeFunctionRequest { invocation: Some(invocation.to_string()), timeout: Some(self.timeout.as_secs_f64()), context: Some(context) };
+        match self.round_trip(Req::InvokeFunctionRequest(request))? {
+            Resp::InvokeFunctionResponse(f) => Ok(answer(f)),
+            _ => Err("unexpected answer".to_string()),
+        }
+    }
+}
+
+impl crate::cc_status::Api for Client {
+    fn invoke(&mut self, session: &str, invocation: &str) -> Result<serde_json::Value, String> {
+        self.invoke_in(Some(session), invocation)?
     }
 }
 

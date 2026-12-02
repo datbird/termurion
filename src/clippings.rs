@@ -18,6 +18,11 @@ pub const MAX_TITLE: usize = 200;
 pub const MAX_DETAIL: usize = 64 * 1024;
 pub const MAX_LIVE: usize = 200;
 
+/// A new clipping ID: a UUID, as iTerm2's.
+fn new_id() -> String {
+    uuid::Uuid::new_v4().to_string().to_uppercase()
+}
+
 /// `s` without the characters no shown text keeps, cut to `max` characters.
 fn bounded(s: &str, max: usize) -> String {
     crate::inert_files::display_text(s, max, false)
@@ -37,6 +42,9 @@ fn bounded_bytes(s: &str, max: usize) -> String {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Clipping {
+    /// Unique among a session's clippings and kept across save and load; `add` gives a new one its ID
+    /// (iTerm2's `identifier`), `delete_clipping` names it.
+    pub id: String,
     /// iTerm2's `type`: kept, never shown.
     pub kind: String,
     pub title: String,
@@ -84,13 +92,30 @@ impl Clippings {
     /// and detail are cut and their hidden characters removed (newlines and tabs of a detail stay), and a
     /// list of `MAX_LIVE` takes no more. False when the clipping was dropped.
     pub fn add(&mut self, c: Clipping) -> bool {
+        self.add_with_id(c).is_some()
+    }
+
+    /// `add`, answering the new clipping's ID (None when it was dropped). The ID is always a fresh one.
+    pub fn add_with_id(&mut self, c: Clipping) -> Option<String> {
         if self.live.len() >= MAX_LIVE {
-            return false;
+            return None;
         }
-        self.live.push(Clipping { kind: bounded(&c.kind, MAX_TYPE), title: bounded(&c.title, MAX_TITLE), detail: bounded_bytes(&c.detail, MAX_DETAIL) });
+        let id = new_id();
+        self.live.push(Clipping { id: id.clone(), kind: bounded(&c.kind, MAX_TYPE), title: bounded(&c.title, MAX_TITLE), detail: bounded_bytes(&c.detail, MAX_DETAIL) });
         self.view = None;
         self.visible = true;
-        true
+        Some(id)
+    }
+
+    /// Removes the live clipping with this ID (never an archived one). False when there is none.
+    pub fn delete_id(&mut self, id: &str) -> bool {
+        match self.live.iter().position(|c| c.id == id) {
+            Some(i) => {
+                self.live.remove(i);
+                true
+            }
+            None => false,
+        }
     }
 
     /// Removes rows of the live list (nothing while an archive shows).
@@ -180,8 +205,16 @@ impl Clippings {
     }
 
     pub fn from_table(t: &Table) -> Clippings {
-        let live = t.get("Clippings").map(list_of).unwrap_or_default();
-        let archive: Vec<Vec<Clipping>> = t.get("Clippings Archive").and_then(Value::as_array).map(|a| a.iter().map(list_of).collect()).unwrap_or_default();
+        let mut live = t.get("Clippings").map(list_of).unwrap_or_default();
+        let mut archive: Vec<Vec<Clipping>> = t.get("Clippings Archive").and_then(Value::as_array).map(|a| a.iter().map(list_of).collect()).unwrap_or_default();
+        // Files from before IDs have none, and a hand-edited file may repeat one: each gets a fresh ID,
+        // and every later save keeps it.
+        let mut seen = std::collections::HashSet::new();
+        for c in live.iter_mut().chain(archive.iter_mut().flatten()) {
+            while c.id.is_empty() || !seen.insert(c.id.clone()) {
+                c.id = new_id();
+            }
+        }
         let index = t.get("Clippings View Index").and_then(Value::as_integer).unwrap_or(-1);
         let view = usize::try_from(index).ok().filter(|&i| i < archive.len());
         let visible = t.get("Clippings Visible").and_then(Value::as_bool).unwrap_or(false);
@@ -194,6 +227,7 @@ fn list_value(list: &[Clipping]) -> Value {
         list.iter()
             .map(|c| {
                 let mut t = Table::new();
+                t.insert("id".into(), Value::String(c.id.clone()));
                 t.insert("type".into(), Value::String(c.kind.clone()));
                 t.insert("title".into(), Value::String(c.title.clone()));
                 t.insert("detail".into(), Value::String(c.detail.clone()));
@@ -210,7 +244,7 @@ fn list_of(v: &Value) -> Vec<Clipping> {
         .filter_map(|x| {
             let t = x.as_table()?;
             let s = |k: &str| t.get(k).and_then(Value::as_str).map(str::to_string);
-            Some(Clipping { kind: s("type")?, title: s("title")?, detail: s("detail")? })
+            Some(Clipping { id: s("id").unwrap_or_default(), kind: s("type")?, title: s("title")?, detail: s("detail")? })
         })
         .collect()
 }
@@ -433,7 +467,7 @@ mod tests {
     use super::*;
 
     fn c(title: &str, detail: &str) -> Clipping {
-        Clipping { kind: String::new(), title: title.into(), detail: detail.into() }
+        Clipping { kind: String::new(), title: title.into(), detail: detail.into(), ..Default::default() }
     }
 
     /// B7/P16: `add` is the one entry point of a clipping from outside (the API, the model, the panel) and
@@ -442,10 +476,10 @@ mod tests {
     fn add_is_bounded() {
         let mut k = Clippings::default();
         let long = |n: usize| "x".repeat(n);
-        assert!(k.add(Clipping { kind: long(100), title: long(300), detail: long(70 * 1024) }));
+        assert!(k.add(Clipping { kind: long(100), title: long(300), detail: long(70 * 1024), ..Default::default() }));
         let first = &k.live[0];
         assert_eq!((first.kind.chars().count(), first.title.chars().count(), first.detail.len()), (MAX_TYPE, MAX_TITLE, MAX_DETAIL));
-        assert!(k.add(Clipping { kind: "k\u{202e}".into(), title: "t\u{7}\u{200b}".into(), detail: "line1\nline2\u{1b}[31m".into() }));
+        assert!(k.add(Clipping { kind: "k\u{202e}".into(), title: "t\u{7}\u{200b}".into(), detail: "line1\nline2\u{1b}[31m".into(), ..Default::default() }));
         let cleaned = &k.live[1];
         assert_eq!((cleaned.kind.as_str(), cleaned.title.as_str(), cleaned.detail.as_str()), ("k", "t", "line1\nline2[31m"), "hidden characters go, newlines stay");
         for i in 2..MAX_LIVE {
@@ -533,13 +567,13 @@ mod tests {
         assert_eq!(m.move_row(2, 0), Some(0));
         assert_eq!(m.live.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["a", "b", "c"]);
         m.remove(&[2, 0]);
-        assert_eq!(m.live, vec![c("b", "")]);
+        assert_eq!(m.live.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["b"]);
     }
 
     #[test]
     fn clippings_round_trip_arrangements() {
         let mut k = Clippings::default();
-        k.add(Clipping { kind: "review".into(), title: "t".into(), detail: "d".into() });
+        k.add(Clipping { kind: "review".into(), title: "t".into(), detail: "d".into(), ..Default::default() });
         k.archive_all();
         k.add(c("live", "x"));
         k.view = Some(0);
@@ -558,6 +592,59 @@ mod tests {
         assert_eq!(back.live.len(), 1);
         assert_eq!(Clippings::from_table(&Table::new()), Clippings::default());
         assert_eq!(Clippings::default().to_table(), Table::new());
+    }
+
+    /// Every clipping has its own ID, the ID survives a save and load (and a move), and a file from before
+    /// IDs, or one that repeats an ID, gets fresh ones on load that the next save keeps.
+    #[test]
+    fn ids_are_unique_and_stable() {
+        let mut k = Clippings::default();
+        let ids: Vec<String> = ["a", "b", "c"].iter().map(|t| k.add_with_id(c(t, "")).unwrap()).collect();
+        k.archive_all();
+        let more: Vec<String> = ["d", "e"].iter().map(|t| k.add_with_id(c(t, "")).unwrap()).collect();
+        let all: std::collections::HashSet<&String> = ids.iter().chain(&more).collect();
+        assert_eq!(all.len(), 5, "no two share an ID");
+        assert!(ids.iter().all(|i| !i.is_empty()));
+        // Saved and loaded: the same IDs, live and archived.
+        let back = Clippings::from_table(&k.to_table());
+        assert_eq!(back.live.iter().map(|x| x.id.clone()).collect::<Vec<_>>(), more);
+        assert_eq!(back.archive[0].iter().map(|x| x.id.clone()).collect::<Vec<_>>(), ids);
+        // Moving a row keeps its ID.
+        let mut m = back.clone();
+        m.move_row(0, 2);
+        assert_eq!(m.live[1].id, more[0]);
+
+        // An old file: no IDs. Each clipping gets one, they differ, and a second save and load keep them.
+        let mut old = k.to_table();
+        for key in ["Clippings"] {
+            let list: Vec<Value> = old[key].as_array().unwrap().iter().map(|v| { let mut t = v.as_table().unwrap().clone(); t.remove("id"); Value::Table(t) }).collect();
+            old.insert(key.into(), Value::Array(list));
+        }
+        let archive: Vec<Value> = old["Clippings Archive"].as_array().unwrap().iter().map(|l| Value::Array(l.as_array().unwrap().iter().map(|v| { let mut t = v.as_table().unwrap().clone(); t.remove("id"); Value::Table(t) }).collect())).collect();
+        old.insert("Clippings Archive".into(), Value::Array(archive));
+        let loaded = Clippings::from_table(&old);
+        let fresh: std::collections::HashSet<String> = loaded.live.iter().chain(loaded.archive.iter().flatten()).map(|x| x.id.clone()).collect();
+        assert_eq!(fresh.len(), 5);
+        assert!(fresh.iter().all(|i| !i.is_empty()));
+        assert_eq!(Clippings::from_table(&loaded.to_table()), loaded, "stable once assigned");
+        assert_eq!(loaded.live.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(), ["d", "e"], "the text is untouched");
+
+        // A repeated ID in a file: the first keeps it, the other is renewed.
+        let mut dup = k.to_table();
+        let mut list = dup["Clippings"].as_array().unwrap().clone();
+        let mut second = list[1].as_table().unwrap().clone();
+        second.insert("id".into(), list[0].as_table().unwrap()["id"].clone());
+        list[1] = Value::Table(second);
+        dup.insert("Clippings".into(), Value::Array(list));
+        let fixed = Clippings::from_table(&dup);
+        assert_eq!(fixed.live[0].id, more[0]);
+        assert_ne!(fixed.live[1].id, more[0]);
+        assert!(!fixed.live[1].id.is_empty());
+        // `add` never trusts an ID it is handed.
+        let mut z = Clippings::default();
+        let given = Clipping { id: "mine".into(), ..c("t", "") };
+        let got = z.add_with_id(given).unwrap();
+        assert_ne!(got, "mine");
     }
 
     fn r(x: f32, y: f32, w: f32, h: f32) -> Rect {

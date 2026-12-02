@@ -439,7 +439,7 @@ impl App {
                 if let Some(o) = self.orch_claim(chat, call_id, &scope, name, args, None) {
                     return Ok(o);
                 }
-                if !self.clips.entry(home).or_default().model.add(crate::clippings::Clipping { kind: a.kind, title: a.title, detail: a.detail }) {
+                if !self.clips.entry(home).or_default().model.add(crate::clippings::Clipping { kind: a.kind, title: a.title, detail: a.detail, ..Default::default() }) {
                     self.banners.set("clippings", format!("This session has {} clippings; archive or remove some to add more.", crate::clippings::MAX_LIVE));
                 }
                 self.redraw();

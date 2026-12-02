@@ -76,13 +76,15 @@ These are available without any script:
 | `iterm2.paste()` | Pastes into the session |
 | `iterm2.set_status(...)` | Sets the session's status |
 | `iterm2.get_background_task_count()` | Number of background tasks |
-| `iterm2.add_clipping(type, title, detail)` | Adds a clipping |
+| `iterm2.add_clipping(type, title, detail)` | Adds a clipping and returns its ID |
+| `iterm2.delete_clipping(id)` | Deletes a live clipping by the ID `add_clipping` returned |
 | `iterm2.archive_clippings()` | Archives clippings |
 | `iterm2.move_tab_to_window()` | Moves the tab to its own window |
 | `iterm2.set_status_bar_component_unread_count(identifier, count)` | Sets a status bar count (not below zero) |
 | `iterm2.escape_html(string)` | Replaces `&`, `<`, `>`, `"` and `'` with entities, for lightweight HTML |
 | `iterm2.move_session_beside(session, destination, side)` | Moves a session to the left, right, above or below another |
 | `iterm2.move_session(session, destination, vertical, before)` | The older form of the same move, kept as it was |
+| `iterm2.interpolate(string)` | Returns its string, interpolated in the caller's scope (used by `it2 session list --format`) |
 
 Some functions are methods on a session, tab, or window: `set_name`, `run_tmux_command`, `run_coprocess`, `stop_coprocess`, `get_coprocess`, `get_time_offset` and `browser_eval_js` on a session; `set_title` and `select_pane_in_direction` on a tab; and `set_title` on a window.
 

@@ -421,7 +421,7 @@ impl App {
                     self.add_clip_win = None;
                     // The panel's add always passes an empty type (iTerm2's).
                     let home = self.clip_home(pane);
-                    self.clips.entry(home).or_default().model.add(Clipping { kind: String::new(), title, detail });
+                    self.clips.entry(home).or_default().model.add(Clipping { kind: String::new(), title, detail, ..Default::default() });
                     self.mark_state_dirty();
                     self.relayout();
                     self.sync_checks();

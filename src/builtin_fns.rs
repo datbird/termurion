@@ -53,9 +53,10 @@ const fn m(on: On, name: &'static str, args: &'static [(&'static str, Ty)], opti
 /// The ported built-ins (`BIF:164-183`, `PS:815`, `PTYTab.m:335`, and the objects'
 /// `objectMethodRegistry`). The session id default is `iTermVariableKeySessionID` ("id"),
 /// the tab id's `iTermVariableKeyTabID` ("id").
-static CATALOG: [Builtin; 29] = [
+static CATALOG: [Builtin; 31] = [
     f("add_clipping", &[("type", Ty::Str), ("title", Ty::Str), ("detail", Ty::Str)], &[], &[("session", "id")], Some("[add_clipping]")),
     f("archive_clippings", &[], &[], &[("session", "id")], Some("[archive_clippings]")),
+    f("delete_clipping", &[("id", Ty::Str)], &[], &[("session", "id")], Some("[delete_clipping]")),
     f("count", &[("array", Ty::Array)], &[], &[], None),
     f("alert", &[("title", Ty::Str), ("subtitle", Ty::Str), ("buttons", Ty::Array), ("window_id", Ty::Any)], &["window_id"], &[("window_id", "")], Some("[alert]")),
     f("get_string", &[("title", Ty::Str), ("subtitle", Ty::Str), ("placeholder", Ty::Str), ("defaultValue", Ty::Str), ("window_id", Ty::Any)], &["window_id"], &[], Some("[get_string]")),
@@ -94,6 +95,9 @@ static CATALOG: [Builtin; 29] = [
     f("escape_html", &[("string", Ty::Any)], &["string"], &[], None),
     f("move_session", &[("session", Ty::Str), ("destination", Ty::Str), ("vertical", Ty::Num), ("before", Ty::Num)], &[], &[], Some("[move_session]")),
     f("move_session_beside", &[("session", Ty::Str), ("destination", Ty::Str), ("side", Ty::Str)], &[], &[], Some("[move_session_beside]")),
+    // Its argument, already interpolated in the caller's scope (a string literal in an invocation is an
+    // interpolated string); `it2 session list --format` uses it.
+    f("interpolate", &[("string", Ty::Str)], &[], &[], None),
     m(On::Session, "set_name", &[("name", Ty::Str)], &[], Some("[set_name]")),
     m(On::Session, "run_tmux_command", &[("command", Ty::Str)], &[], Some("[run_tmux_command]")),
     m(On::Session, "set_status_bar_component_unread_count", &[("identifier", Ty::Str), ("count", Ty::Num)], &[], Some("[set_status_bar_component_unread_count]")),
@@ -475,6 +479,15 @@ pub const TAB_HAS_NO_WINDOW: &str = "Tab has no window";
 pub const ONLY_ONE_TAB: &str = "Window has only one tab";
 pub const WINDOW_FAILED: &str = "Failed to create new window";
 pub const MISSING_ARGUMENT: &str = "Missing required argument";
+/// `DeleteClipping.MissingArgument`.
+pub const DELETE_CLIPPING_MISSING_ARGUMENT: &str = "Missing required argument";
+/// `Interpolate.MissingArgument`.
+pub const INTERPOLATE_MISSING_ARGUMENT: &str = "interpolate requires a string";
+
+/// `DeleteClipping.NotFound`: the ID is the one `add_clipping` answered.
+pub fn delete_clipping_not_found(id: &str) -> String {
+    format!("No clipping with ID {id}")
+}
 pub const INVALID_DIRECTION: &str = "Invalid direction. Should be left, right, above or below.";
 pub const INVALID_TEXT_COLOR: &str = "Invalid text_color (expected #rrggbb)";
 pub const INVALID_DOT_COLOR: &str = "Invalid dot_color (expected #rrggbb)";
@@ -688,6 +701,7 @@ mod tests {
         let want: Vec<(On, &str)> = [
             "add_clipping",
             "archive_clippings",
+            "delete_clipping",
             "count",
             "alert",
             "get_string",
@@ -704,6 +718,7 @@ mod tests {
             "escape_html",
             "move_session",
             "move_session_beside",
+            "interpolate",
         ]
         .into_iter()
         .map(|n| (On::Function, n))
@@ -910,7 +925,7 @@ mod tests {
         let b = find(On::Session, "iterm2.get_time_offset()").expect("get_time_offset");
         assert!(b.args.is_empty() && b.placeholder.is_none() && b.defaults.is_empty());
         assert!(find(On::Function, "iterm2.get_time_offset()").is_none(), "a session method");
-        assert_eq!(catalog().len(), 29);
+        assert_eq!(catalog().len(), 31);
     }
 
     /// A script's run_tmux_command that tmux will never answer fails at once, and a session that is

@@ -1022,7 +1022,7 @@ mod tests {
         assert_eq!(clipping_target(wg), Ok(ClippingTarget::Workgroup(wg)));
         assert_eq!(clipping_target("wg-1"), Err(OrchError::UnknownWorkgroup("wg-1".into())), "not an instance id");
         assert_eq!(clipping_target("x"), Err(OrchError::UnknownWorkgroup("x".into())));
-        let c = |k: &str| crate::clippings::Clipping { kind: k.into(), title: "T".into(), detail: "D".into() };
+        let c = |k: &str| crate::clippings::Clipping { kind: k.into(), title: "T".into(), detail: "D".into(), ..Default::default() };
         let list = [c("Bug"), c("Note")];
         assert_eq!(result_json("clippings", clippings_value(&list, Some("Bug"))), result_json("clippings", json!([{"type": "Bug", "title": "T", "detail": "D"}])));
         assert_eq!(clippings_value(&list, None).as_array().unwrap().len(), 2);
