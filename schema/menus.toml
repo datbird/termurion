@@ -1209,8 +1209,8 @@ mods = ["cmd"]
 path = ["View", "Show Clippings"]
 selector = "toggleShowClippings:"
 identifier = "Show Clippings"
-key = "="
-mods = ["shift", "cmd"]
+key = "G"
+mods = ["opt", "shift", "cmd"]
 
 [[item]]
 path = ["View", "Show Inline Chat"]

@@ -42,6 +42,54 @@ pub fn code_page(ns_encoding: i64) -> Option<u32> {
     CHOICES.iter().find(|(v, _, _)| *v == ns_encoding).map(|c| c.2).filter(|&cp| cp != 0)
 }
 
+/// The popup's name for an encoding value, None when this build does not know it.
+pub fn name_of(ns_encoding: i64) -> Option<&'static str> {
+    CHOICES.iter().find(|(v, _, _)| *v == ns_encoding).map(|c| c.1)
+}
+
+/// Whether `ns_encoding` is one the profile can use (0 means none chosen).
+pub fn is_available(ns_encoding: i64) -> bool {
+    ns_encoding != 0 && name_of(ns_encoding).is_some()
+}
+
+/// What the key binding editor's popup shows for a value it does not know.
+pub const UNAVAILABLE_NAME: &str = "Unavailable Encoding";
+
+/// Every encoding sorted by name, ignoring case (the key binding editor's popup order).
+pub fn sorted_choices() -> &'static [(i64, &'static str)] {
+    static SORTED: std::sync::OnceLock<Vec<(i64, &'static str)>> = std::sync::OnceLock::new();
+    SORTED.get_or_init(|| {
+        let mut v: Vec<(i64, &'static str)> = CHOICES.iter().map(|c| (c.0, c.1)).collect();
+        v.sort_by_key(|(_, n)| n.to_lowercase());
+        v
+    })
+}
+
+/// The parameter text of a Set Character Encoding binding as a value, 0 when it is not a number.
+pub fn parameter_value(text: &str) -> i64 {
+    text.trim().parse().unwrap_or(0)
+}
+
+/// The encoding a Set Character Encoding binding applies, None for one to ignore.
+pub fn action_value(text: &str) -> Option<i64> {
+    Some(parameter_value(text)).filter(|v| is_available(*v))
+}
+
+/// The binding's name in a table: `Set Character Encoding to \u{201c}name\u{201d}`, or the
+/// unavailable wording when this build lacks the encoding.
+pub fn binding_name(text: &str) -> String {
+    let value = parameter_value(text);
+    match name_of(value).filter(|_| is_available(value)) {
+        Some(n) => format!("Set Character Encoding to \u{201c}{n}\u{201d}"),
+        None => "Set Character Encoding to unavailable encoding".to_string(),
+    }
+}
+
+/// The message after the action ran.
+pub fn changed_message(ns_encoding: i64) -> String {
+    format!("Character encoding set to {}", name_of(ns_encoding).unwrap_or_default())
+}
+
 /// What the system's conversions do for a code page. `Decoder` and `encode_input` hold the
 /// stream logic and call these for the characters.
 pub trait CodePage {

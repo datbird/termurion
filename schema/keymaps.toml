@@ -333,6 +333,7 @@ name = "Profile"
 items = [
   [37, "Change Profile"],
   [40, "Load Color Preset"],
+  [78, "Set Character Encoding…"],
 ]
 
 [[action_group]]

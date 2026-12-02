@@ -304,6 +304,8 @@ pub enum Arg {
     Setting,
     /// A color preset's name (Load Color Preset).
     ColorPreset,
+    /// A character encoding (Set Character Encoding): its number as text.
+    Encoding,
     Other,
 }
 
@@ -322,6 +324,7 @@ fn arg_of(code: i64) -> Arg {
         25 => Arg::MenuItem,
         26..=29 | 37 => Arg::Profile,
         40 => Arg::ColorPreset,
+        78 => Arg::Encoding,
         66 => Arg::Sequence,
         75 => Arg::Setting,
         35 | 36 | 41 | 42 | 45..=48 | 60 | 63 | 64 | 65 | 72 | 73 => Arg::Other,
@@ -355,7 +358,7 @@ pub fn groups() -> Vec<(&'static str, Vec<i64>)> {
     keymaps_groups().iter().map(|(g, items)| (g.as_str(), items.iter().map(|(c, _)| *c).collect())).collect()
 }
 
-/// Every action code, -1 to 76, with iTerm2's menu name.
+/// Every action code, -1 to 76 and 78, with iTerm2's menu name (77 is not here yet).
 pub fn actions() -> &'static [ActionInfo] {
     static LIST: OnceLock<Vec<ActionInfo>> = OnceLock::new();
     LIST.get_or_init(|| {
@@ -404,10 +407,45 @@ mod tests {
 
     #[test]
     fn every_action_code_has_a_name() {
-        assert_eq!(actions().len(), 78); // -1 through 76
+        assert_eq!(actions().len(), 79); // -1 through 76, and 78
         assert_eq!(info(32).unwrap().name, "Cycle Tabs Forward");
         assert_eq!(info(14).unwrap().name, "Unsupported Command");
         assert!(groups().iter().any(|(g, items)| *g == "Send Keystrokes" && items.contains(&12)));
+    }
+
+    #[test]
+    fn actions_list_runs_to_78() {
+        assert_eq!(actions().len(), 79);
+        assert!(info(77).is_none(), "77 waits for the floating pane action");
+        let a = info(78).unwrap();
+        assert_eq!((a.name.as_str(), a.arg), ("Set Character Encoding\u{2026}", Arg::Encoding));
+        assert!(groups().iter().any(|(g, items)| *g == "Profile" && items.contains(&78)));
+    }
+
+    #[test]
+    fn action_78_sets_the_encoding() {
+        use crate::encoding;
+        assert_eq!(encoding::action_value("4"), Some(4));
+        assert_eq!(encoding::action_value(" 8 "), Some(8));
+        assert_eq!(encoding::binding_name("4"), "Set Character Encoding to \u{201c}Unicode (UTF-8)\u{201d}");
+        assert_eq!(encoding::changed_message(8), "Character encoding set to Japanese (Shift JIS)");
+        assert_eq!(status(78), Status::Done);
+    }
+
+    #[test]
+    fn an_unavailable_encoding_is_kept_and_ignored() {
+        use crate::encoding;
+        for text in ["987654321", "", "0", "x"] {
+            assert_eq!(encoding::action_value(text), None, "{text:?} does nothing");
+            assert_eq!(encoding::binding_name(text), "Set Character Encoding to unavailable encoding");
+        }
+        let mut b = Binding::new(78, "987654321");
+        b.apply_mode = 0;
+        let back = Binding::from_value(&b.to_value()).unwrap();
+        assert_eq!(back.text, "987654321", "saving does not rewrite it");
+        assert_eq!(encoding::name_of(987654321), None);
+        let names: Vec<&str> = encoding::sorted_choices().iter().map(|c| c.1).collect();
+        assert!(names.windows(2).all(|w| w[0].to_lowercase() <= w[1].to_lowercase()));
     }
 
     #[test]
@@ -441,7 +479,7 @@ mod tests {
 
     #[test]
     fn statuses_split_now_from_later() {
-        for code in [0, 2, 4, 9, 10, 11, 12, 13, 16, 17, 18, 21, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 37, 38, 39, 49, 52, 53, 56, 59, 61, 66, 67, 68, 69, 70, 74, 75, 76] {
+        for code in [0, 2, 4, 9, 10, 11, 12, 13, 16, 17, 18, 21, 23, 25, 27, 28, 29, 30, 31, 32, 33, 34, 37, 38, 39, 49, 52, 53, 56, 59, 61, 66, 67, 68, 69, 70, 74, 75, 76, 78] {
             assert_eq!(status(code), Status::Done, "{code}");
         }
         assert_eq!(status(15), Status::Done, "10a: Start Instant Replay");

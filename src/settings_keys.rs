@@ -237,6 +237,7 @@ fn action_name(b: &Binding) -> String {
         // Compose...: `Compose \u{201c}<text>\u{201d}`, the whole text (`iTermKeyBindingAction.m:291-292`).
         _ if b.action == 64 => format!("Compose \u{201c}{}\u{201d}", b.text),
         Arg::Sequence => format!("{name} ({} steps)", keyaction::sequence(&b.text).len()),
+        Arg::Encoding => crate::encoding::binding_name(&b.text),
         _ if b.text.is_empty() => name,
         // Load Color Preset: `Load Color Preset \u{201c}<name>\u{201d}` (`iTermKeyBindingAction.m:341-342`).
         Arg::ColorPreset => format!("Load Color Preset \u{201c}{}\u{201d}", b.text),
@@ -508,6 +509,33 @@ fn profile_combo(ui: &mut egui::Ui, salt: &str, guid: &mut String, profiles: &[(
     changed
 }
 
+/// The encodings a Set Character Encoding binding can name. An empty parameter starts at UTF-8; one
+/// this build lacks stays as it is and shows as "Unavailable Encoding".
+fn encoding_combo(ui: &mut egui::Ui, salt: &str, text: &mut String) -> bool {
+    use crate::encoding as enc;
+    let mut changed = false;
+    let mut value = enc::parameter_value(text);
+    if value == 0 {
+        value = enc::UTF8;
+        *text = value.to_string();
+        changed = true;
+    }
+    let shown = enc::name_of(value).unwrap_or(enc::UNAVAILABLE_NAME);
+    ui.label("Encoding:");
+    egui::ComboBox::from_id_salt(salt).width(240.0).height(420.0).selected_text(shown).show_ui(ui, |ui| {
+        if enc::name_of(value).is_none() {
+            ui.selectable_label(true, enc::UNAVAILABLE_NAME);
+        }
+        for (v, n) in enc::sorted_choices() {
+            if ui.selectable_label(*v == value, *n).clicked() {
+                *text = v.to_string();
+                changed = true;
+            }
+        }
+    });
+    changed
+}
+
 /// The color presets a Load Color Preset binding can name (`preset_names()`).
 fn preset_combo(ui: &mut egui::Ui, salt: &str, name: &mut String) -> bool {
     let mut changed = false;
@@ -648,6 +676,7 @@ pub(crate) fn param_editor(ui: &mut egui::Ui, salt: &str, b: &mut Binding, profi
             });
         }
         Arg::ColorPreset => changed |= preset_combo(ui, &format!("{salt}-preset"), &mut b.text),
+        Arg::Encoding => changed |= encoding_combo(ui, &format!("{salt}-encoding"), &mut b.text),
         Arg::VimText | Arg::Other => {
             let edit = egui::TextEdit::singleline(&mut b.text).hint_text(param_placeholder(b.action).unwrap_or(""));
             changed |= ui.add(edit).changed();

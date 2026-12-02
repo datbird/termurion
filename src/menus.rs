@@ -366,6 +366,22 @@ mod tests {
 
     /// The winners are the items first in iTerm2's menu order.
     #[test]
+    fn show_clippings_is_shift_alt_shortcut_g() {
+        let by = |sel: &str| shown_items().find(|i| i.selector == sel).unwrap();
+        let want = Chord { key: ChordKey::Char('g'), cmd: true, alt: true, shift: true, ctrl: false };
+        assert_eq!(by("toggleShowClippings:").chord(), Some(want.clone()));
+        assert_eq!(items_for(&want).len(), 1, "nothing else wants it");
+    }
+
+    #[test]
+    fn make_text_bigger_owns_shift_equals() {
+        let by = |sel: &str| shown_items().find(|i| i.selector == sel).unwrap();
+        let chord = Chord { key: ChordKey::Char('='), cmd: true, alt: false, shift: true, ctrl: false };
+        assert_eq!(by("biggerFont:").chord(), Some(chord.clone()));
+        assert_eq!(items_for(&chord).iter().map(|i| i.selector.as_str()).collect::<Vec<_>>(), ["biggerFont:"]);
+    }
+
+    #[test]
     fn the_first_item_in_menu_order_keeps_a_shared_chord() {
         let up = Chord { key: ChordKey::Up, cmd: true, alt: true, shift: false, ctrl: false };
         let down = Chord { key: ChordKey::Down, cmd: true, alt: true, shift: false, ctrl: false };
@@ -375,7 +391,6 @@ mod tests {
         assert_eq!(by("decreaseHeight:").chord(), None);
         assert_eq!(by("increaseHeight:").chord(), None);
         assert!(by("toggleShowClippings:").chord().is_some());
-        assert_eq!(by("biggerFont:").chord(), None);
         assert_eq!(items_for(&up).len(), 1);
     }
 

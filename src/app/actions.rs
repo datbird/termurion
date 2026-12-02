@@ -298,6 +298,13 @@ impl App {
                 }
             }
             38 => self.send_to_focused(keyaction::expand(&b.text, b.vim_escaping()).as_bytes()),
+            // Set Character Encoding: an unavailable encoding is ignored.
+            78 => {
+                if let (Some(id), Some(value)) = (self.focused_pane_id(), crate::encoding::action_value(&b.text)) {
+                    self.set_session_values(id, &[("Character Encoding".to_string(), Some(toml::Value::Integer(value)))]);
+                    self.banners.set("action", crate::encoding::changed_message(value));
+                }
+            }
             // Send Text without Broadcasting.
             76 => self.send_focused_as(keyaction::expand(&b.text, b.vim_escaping()).as_bytes(), crate::broadcast::Write::SendTextLocal),
             // Start Instant Replay (`PS:12035-12042`): not in a tmux gateway. Once replaying,

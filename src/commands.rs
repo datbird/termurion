@@ -380,10 +380,9 @@ mod tests {
 
     #[test]
     fn a_shared_chord_goes_to_the_command_that_works() {
-        // Show Clippings (Shift+Cmd+=) comes first in iTerm2's menu and works since
-        // milestone 9f, so it gets the chord; Make Text Bigger keeps Cmd+=.
+        // Shift+Cmd+= is Make Text Bigger again; Show Clippings moved to Shift+Alt+Cmd+G.
         use crate::menus::ChordKey::Char;
-        assert_eq!(command_for_chord(&win(Char('='), true)).unwrap().selector, "toggleShowClippings:");
+        assert_eq!(command_for_chord(&win(Char('='), true)).unwrap().selector, "biggerFont:");
         assert_eq!(command_for_chord(&win(Char('='), false)).unwrap().selector, "biggerFont:");
     }
 
