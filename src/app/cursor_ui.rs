@@ -47,7 +47,7 @@ impl App {
     /// The terminal's own style is read, not the profile: it carries a program's change where
     /// "Allow Change Cursor Blink" lets it.
     pub(super) fn blink_clock_needed(&self) -> bool {
-        let cursor = self.focused && self.cursor_alpha.is_none() && self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).is_some_and(|p| scene::cursor_blinks_shown(&*p.screen()));
+        let cursor = self.focused && self.cursor_alpha.is_none() && self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).is_some_and(|p| scene::cursor_blinks_shown(&*p.screen()));
         blink_needed(cursor, self.focused && self.text_blinking)
     }
 
@@ -162,7 +162,7 @@ impl App {
     /// is stored for drawing; a redraw is asked only when it changed, so a dwell sleeps and a
     /// fade runs frame by frame (`FAST_GAP`).
     fn tick_smooth_blink(&mut self, now: Instant, text_blinks: bool) -> Option<Option<Instant>> {
-        let pane = self.tabs.get(self.active).map(|t| t.focused);
+        let pane = self.tabs.get(self.active).map(|t| t.focused());
         let p = pane.and_then(|id| self.panes.get(&id));
         let smooth = p.and_then(|p| self.store.get(&p.profile)).filter(|prof| prof.bool("Cursor Smooth Blink")).map(crate::cursor_anim::FadeTimes::from_profile);
         let (Some(p), Some(times)) = (p, smooth) else {
@@ -224,7 +224,7 @@ impl App {
     /// starts a slide for a move of the pixel rect that qualifies (`PTYTextView.m:1590-1644`).
     fn note_cursor_moves(&mut self, pane: PaneId, inner: Rect, now: Instant) {
         let (cell, base, scale) = (self.pane_cell(pane), self.pane_base_cell(pane), self.scale());
-        let focused = self.focused && self.tabs.get(self.active).is_some_and(|t| t.focused == pane);
+        let focused = self.focused && self.tabs.get(self.active).is_some_and(|t| t.focused() == pane);
         let geometry = Geometry::from_globals(&self.globals, scale, base);
         let duration = self.slide_duration();
         let max_cells = self.globals.int("CursorSlideAnimationMaxCells");

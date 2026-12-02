@@ -2407,7 +2407,7 @@ impl App {
         if self.open_window(event_loop, None).is_err() {
             return;
         }
-        let Some(pane) = self.tabs.get(self.active).map(|t| t.focused) else { return };
+        let Some(pane) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
         self.user_write(pane, pwm_cli::lp_login_command(email).as_bytes(), Write::SendText);
         self.pwm.lp_watch = Some(pane);
     }

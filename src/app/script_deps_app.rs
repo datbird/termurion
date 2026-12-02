@@ -433,7 +433,7 @@ impl App {
         let made = self.open_window(event_loop, None);
         self.start_command_override = None;
         self.start_env_override = None;
-        let pane = made.ok().and_then(|_| self.tabs.get(self.active).map(|t| t.focused));
+        let pane = made.ok().and_then(|_| self.tabs.get(self.active).map(|t| t.focused()));
         if let Some(p) = pane {
             if let Some(pane) = self.panes.get_mut(&p) {
                 pane.hold_open = true;

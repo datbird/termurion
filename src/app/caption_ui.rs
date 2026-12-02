@@ -77,7 +77,7 @@ impl App {
     pub(super) fn window_name(&self) -> Option<String> {
         let top_bar = self.tab_bar_visible() && self.tab_position() == TabPosition::Top;
         let mode = caption::name_mode(self.globals.int("ShowWindowNameBesideTabs"));
-        let focused = self.tabs.get(self.active).map(|t| t.focused);
+        let focused = self.tabs.get(self.active).map(|t| t.focused());
         let custom = self.win_title.as_deref().filter(|f| !f.is_empty()).map(|f| self.window_title_text(f, focused));
         let automatic = if mode == caption::NameMode::Always && self.compact_window() { self.caption_base() } else { String::new() };
         caption::name_beside_tabs(mode, self.compact_window(), self.full_screen(), top_bar, custom.as_deref(), &automatic)

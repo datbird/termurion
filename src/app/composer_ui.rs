@@ -1950,7 +1950,7 @@ impl App {
     fn composer_focus_pane(&mut self, button: MouseButton, pane: PaneId) {
         if let Some(p) = press_focus(button == MouseButton::Left, pane, self.focused_id()) {
             if let Some(t) = self.tabs.get_mut(self.active) {
-                t.focused = p;
+                t.set_focused(p);
             }
             self.refresh_route();
         }

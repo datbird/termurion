@@ -109,11 +109,11 @@ impl App {
     /// key changed the focus itself.
     fn replay_held_keys(&mut self, pane: PaneId, keys: Vec<pv::Held<KeyEvent, Mods>>, event_loop: &ActiveEventLoop) {
         let Some(at) = self.tabs.iter().position(|t| t.layout.panes().contains(&pane)) else { return };
-        let (tab_id, was_active, was_focused) = (self.tabs[at].id, self.active, self.tabs[at].focused);
+        let (tab_id, was_active, was_focused) = (self.tabs[at].id, self.active, self.tabs[at].focused());
         let (mods, phys) = (self.mods, self.phys_mods);
         for held in &keys {
             self.active = at;
-            self.tabs[at].focused = pane;
+            self.tabs[at].set_focused(pane);
             self.mods = held.mods;
             self.phys_mods = held.phys_mods;
             self.key(&held.key, event_loop);
@@ -123,8 +123,8 @@ impl App {
         }
         self.mods = mods;
         self.phys_mods = phys;
-        if let Some(t) = self.tabs.get_mut(at).filter(|t| t.id == tab_id && t.focused == pane) {
-            t.focused = was_focused;
+        if let Some(t) = self.tabs.get_mut(at).filter(|t| t.id == tab_id && t.focused() == pane) {
+            t.set_focused(was_focused);
             if self.active == at && was_active < self.tabs.len() {
                 self.active = was_active;
             }

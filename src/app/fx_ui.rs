@@ -139,7 +139,7 @@ impl App {
     /// The plugin ids the focused pane's profile lists, in order, and its shared switches (in
     /// `render_fx::SWITCHES` order).
     fn fx_wanted(&self) -> (Vec<String>, Vec<bool>) {
-        let Some(id) = self.tabs.get(self.active).map(|t| t.focused) else { return (Vec::new(), Vec::new()) };
+        let Some(id) = self.tabs.get(self.active).map(|t| t.focused()) else { return (Vec::new(), Vec::new()) };
         let profile = self.panes.get(&id).and_then(|p| self.store.get(&p.profile)).unwrap_or_else(|| self.store.default_profile());
         (crate::settings_lists::strings(profile, render_fx::PROFILE_KEY), render_fx::SWITCHES.iter().map(|(k, ..)| profile.bool(k)).collect())
     }
@@ -484,7 +484,7 @@ impl App {
     /// Picks each pane's profile after output, a key or a focus move; the folder is looked at
     /// only on that activity. The time of the next look, None when nothing waits.
     pub(super) fn tick_fx_profiles(&mut self) -> Option<Instant> {
-        let focused = self.tabs.get(self.active).map(|t| t.focused);
+        let focused = self.tabs.get(self.active).map(|t| t.focused());
         if focused != self.fx_focus {
             self.fx_focus = focused;
             if let Some(p) = focused.and_then(|id| self.panes.get_mut(&id)) {

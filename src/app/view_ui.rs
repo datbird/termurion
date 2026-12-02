@@ -491,9 +491,9 @@ impl App {
             return;
         }
         let Some(tab) = self.tabs.get(self.active) else { return };
-        let Some((_, rect)) = self.visible(tab).into_iter().find(|(id, _)| *id == tab.focused) else { return };
-        let Some(p) = self.panes.get(&tab.focused) else { return };
-        let inner = self.text_rect(tab.focused, rect);
+        let Some((_, rect)) = self.visible(tab).into_iter().find(|(id, _)| *id == tab.focused()) else { return };
+        let Some(p) = self.panes.get(&tab.focused()) else { return };
+        let inner = self.text_rect(tab.focused(), rect);
         let screen = p.screen();
         let grid = screen.term().grid();
         let row = grid.cursor.point.line.0 + grid.display_offset() as i32;

@@ -112,9 +112,9 @@ impl App {
         let tab_spins = |t: &Tab| {
             let state = |id: &PaneId| self.panes.get(id).map_or(crate::progress::Progress::Stopped, |p| p.screen().progress);
             let ids = t.layout.panes();
-            let others: Vec<PaneId> = ids.iter().copied().filter(|id| *id != t.focused).collect();
-            let shown = crate::progress::tab_progress(state(&t.focused), &others.iter().map(state).collect::<Vec<_>>());
-            let enabled = self.profile_of(t.focused).is_none_or(|p| p.bool("Enable Progress Bars"));
+            let others: Vec<PaneId> = ids.iter().copied().filter(|id| *id != t.focused()).collect();
+            let shown = crate::progress::tab_progress(state(&t.focused()), &others.iter().map(state).collect::<Vec<_>>());
+            let enabled = self.profile_of(t.focused()).is_none_or(|p| p.bool("Enable Progress Bars"));
             if enabled && shown == crate::progress::Progress::PausedIndeterminate {
                 return false;
             }

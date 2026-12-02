@@ -134,7 +134,7 @@ mod tests {
         let split = menu.split("fn split_as(").nth(1).and_then(|t| t.split("fn close_pane(").next()).unwrap();
         assert!(split.contains("self.apply_width_pins();"), "split_as re-pins");
         let api = include_str!("api_requests.rs");
-        let body = api.split("tab.layout.split(target, axis, id);").nth(1).and_then(|t| t.split("SplitResult::Made(id)").next()).unwrap();
+        let body = api.split("tab.join(target, axis, id);").nth(1).and_then(|t| t.split("SplitResult::Made(id)").next()).unwrap();
         assert!(body.contains("self.apply_width_pins();"), "api_split re-pins");
     }
 

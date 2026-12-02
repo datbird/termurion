@@ -489,7 +489,7 @@ impl Screen {
         self.triggers.tab_watch = self.triggers.list.iter().any(|c| {
             c.trigger.enabled
                 && c.trigger.match_type == crate::trigger_events::EventKind::VariableChanged.match_type()
-                && c.trigger.extra.get("eventParams").and_then(|v| v.as_table()).and_then(|t| t.get("variableName")).and_then(|v| v.as_str()).is_none_or(|n| n.is_empty() || n.starts_with("tab."))
+                && c.trigger.extra.get("eventParams").and_then(|v| v.as_table()).and_then(|t| t.get("variableName")).and_then(|v| v.as_str()).is_some_and(|n| n.starts_with("tab."))
         });
         // A held fire stays only when its place in the list still holds the trigger it came from.
         let list = &self.triggers.list;
@@ -2513,6 +2513,7 @@ mod tests {
         let mut s = Screen::new(40, 5);
         let mut t = trig("", "iTermRPCTrigger", "g()", false);
         t.match_type = crate::trigger_events::EventKind::VariableChanged.match_type();
+        t.extra.insert("eventParams".into(), toml::Value::Table(toml::Table::from_iter([("variableName".to_string(), toml::Value::String("user.n".into()))])));
         s.set_triggers(vec![t], TriggerPrefs::default());
         s.feed(b"$ ");
         s.set_user_var("n", "1".into());

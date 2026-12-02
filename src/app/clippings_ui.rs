@@ -153,7 +153,7 @@ impl App {
         super::inline_chat_ui::release_gutter_keys(&mut self.clips, &mut self.inline, super::inline_chat_ui::GutterOwner::Clippings(id));
         // The panel's session becomes the focused one.
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.focused = id;
+            t.set_focused(id);
         }
         self.refresh_route();
         let (layout, _) = self.clip_layout(id, panel);

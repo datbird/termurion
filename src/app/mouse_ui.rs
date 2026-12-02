@@ -267,7 +267,7 @@ impl App {
     /// A focused pane of any window sits at a password prompt.
     fn focused_password_prompt(&self) -> bool {
         let mut tabs = self.tabs.iter().chain(self.windows.parked().flat_map(|(_, s)| s.tabs.iter()));
-        tabs.any(|t| self.panes.get(&t.focused).is_some_and(|p| p.at_password_prompt()))
+        tabs.any(|t| self.panes.get(&t.focused()).is_some_and(|p| p.at_password_prompt()))
     }
 
     /// The Termurion terminal window under the screen point: its id and handle.
@@ -463,7 +463,7 @@ impl App {
             horizontal: self.globals.bool("ReportHorizontalScrollEvents"),
             first_mouse_blocks: self.first_mouse_down && !self.globals.bool("ReportOnFirstMouse"),
             ui_over: !matches!(kind, mouse::Kind::Drag) && (self.termurion_ui_at(x, y) || self.scrollbar_at(x, y).is_some()),
-            view_focused: self.focused && self.tabs.get(self.active).is_some_and(|t| t.focused == pane),
+            view_focused: self.focused && self.tabs.get(self.active).is_some_and(|t| t.focused() == pane),
         };
         mouse::should_report(self.modes(pane), mods, kind, gates)
     }
@@ -1205,7 +1205,7 @@ mod tests {
         assert!(!enter.contains("Drag::App"), "a held press keeps its pane");
         let act = body(UI, "ffm_became_active");
         assert!(act.contains("ffm_on_activate(") && act.contains("AggressiveFocusFollowsMouse"));
-        assert!(!body(MOD, "mouse_move").contains("self.tabs[self.active].focused = id"), "the pane focus moved into one helper");
+        assert!(!body(MOD, "mouse_move").contains("self.tabs[self.active].set_focused(id)"), "the pane focus moved into one helper");
     }
 
     /// 13j task 8 round 1: focus follows mouse reacts to a pointer over a terminal pane with no

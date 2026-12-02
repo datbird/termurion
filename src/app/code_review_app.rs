@@ -264,7 +264,7 @@ impl App {
         let g = geom(panel, cell, s);
         let Some((_, instance, config)) = self.review_overlay_of(pane).map(|(o, i, c)| (o.focused, i, c)) else { return true };
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.focused = pane;
+            t.set_focused(pane);
         }
         if g.start.contains(x, y) {
             let text = self.workgroups.get(&instance).and_then(|i| i.review.overlays.get(&config)).map(|o| o.edit.text.clone()).unwrap_or_default();

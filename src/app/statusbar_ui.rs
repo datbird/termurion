@@ -322,13 +322,13 @@ impl App {
     /// Bars per pane: "Separate status bars per pane", except in a tmux tab, whose bar
     /// is always the window's (`PTYTab.m:600-608`).
     pub(super) fn per_pane_bars(&self, tab: &Tab) -> bool {
-        self.fs().separate_status_bars && !self.panes.get(&tab.focused).is_some_and(|p| p.tmux_io().is_some())
+        self.fs().separate_status_bars && !self.panes.get(&tab.focused()).is_some_and(|p| p.tmux_io().is_some())
     }
 
     /// The session whose bar the window shows across the tab: the current session, when
     /// its profile shows one and bars are not per pane.
     pub(super) fn shared_bar_pane(&self, tab: &Tab) -> Option<PaneId> {
-        (!self.per_pane_bars(tab) && self.shows_status_bar(tab.focused)).then_some(tab.focused)
+        (!self.per_pane_bars(tab) && self.shows_status_bar(tab.focused())).then_some(tab.focused())
     }
 
     /// The area a tab's panes share: the window's, less the shared bar. A tmux tab's size
@@ -715,7 +715,7 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return false };
         let Some(bar) = self.status_bars(tab).into_iter().find(|b| b.rect.contains(x, y)) else { return false };
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.focused = bar.pane;
+            t.set_focused(bar.pane);
         }
         self.refresh_route();
         let p = self.place_bar(&bar);

@@ -304,7 +304,7 @@ impl App {
     /// arrangement and session restoration); a duplicate and an archive carry none (P9).
     fn tab_value(&self, t: &Tab, tree: &crate::layout::Tree<PaneId>, contents: Contents, selected: bool, workgroups: bool) -> Value {
         let area = self.content_area();
-        let active = tree.leaves().iter().position(|p| **p == t.focused);
+        let active = tree.leaves().iter().position(|p| **p == t.focused());
         let tree = tree.clone().map(&mut |id| {
             let mut v = self.session_value(id, contents);
             if let (true, Some(d), Some(t)) = (workgroups, self.workgroup_descriptor(id, contents), v.as_table_mut()) {

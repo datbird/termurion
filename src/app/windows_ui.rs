@@ -611,7 +611,7 @@ impl App {
     /// profile's custom window title, `PT:486-491`, `:887-890`): that session's profile, else
     /// `guid`'s, else the default profile.
     pub(super) fn apply_custom_window_title(&mut self, guid: Option<&str>) {
-        let session = self.tabs.first().and_then(|t| self.panes.get(&t.focused)).and_then(|p| self.store.get(&p.profile));
+        let session = self.tabs.first().and_then(|t| self.panes.get(&t.focused())).and_then(|p| self.store.get(&p.profile));
         let profile = session.or_else(|| guid.and_then(|g| self.store.get(g))).unwrap_or_else(|| self.store.default_profile());
         self.win_title = crate::wintitle::custom_window_format(profile.bool("Use Custom Window Title"), &profile.string("Custom Window Title"));
     }
@@ -741,8 +741,8 @@ impl App {
         let first_guid = match &first {
             NewWindow::Profile(g) => g.clone(),
             NewWindow::ProfilesIn(g, _) => Some(g.clone()),
-            NewWindow::Tab(t) | NewWindow::TornOff(t, _) => self.panes.get(&t.focused).map(|p| self.store.shared_guid(&p.profile)),
-            NewWindow::Tabs(ts) => ts.first().and_then(|t| self.panes.get(&t.focused)).map(|p| self.store.shared_guid(&p.profile)),
+            NewWindow::Tab(t) | NewWindow::TornOff(t, _) => self.panes.get(&t.focused()).map(|p| self.store.shared_guid(&p.profile)),
+            NewWindow::Tabs(ts) => ts.first().and_then(|t| self.panes.get(&t.focused())).map(|p| self.store.shared_guid(&p.profile)),
             NewWindow::Arrangement(w, _) | NewWindow::Restored(w) => self.first_arrangement_guid(w),
             NewWindow::Orphans(_) => None,
             NewWindow::Hotkey(g, _) | NewWindow::HotkeyRestored(g, _) => Some(g.clone()),
@@ -1079,7 +1079,7 @@ impl App {
     /// The current window's title before its number: the title rules, then the tmux client's
     /// name when the number shows (`PT:3105-3122`).
     pub(super) fn caption_base(&self) -> String {
-        let focused = self.tabs.get(self.active).map(|t| t.focused);
+        let focused = self.tabs.get(self.active).map(|t| t.focused());
         // The gate is the FORMAT being non-empty, not its evaluated text (`PT:13636-13639`).
         let custom = self.win_title.as_deref().filter(|f| !f.is_empty()).map(|f| self.window_title_text(f, focused));
         let title = crate::wintitle::caption_title(
@@ -1576,7 +1576,7 @@ impl App {
     /// Session > Move Session > Move Session to Window: the focused pane leaves its tab
     /// for a new window (a one-pane tab moves whole).
     pub(super) fn move_session_to_window(&mut self) {
-        let Some(pane) = self.tabs.get(self.active).map(|t| t.focused) else { return };
+        let Some(pane) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
         // A loaded recording and a locked pane are not moved (`PT:13883-13893`; the menu item
         // is static here, so the refusal beeps), nor a hidden workgroup peer (seam S4).
         if self.pane_locked(pane) || self.member_refuses_move(pane) {
@@ -1592,7 +1592,7 @@ impl App {
         self.end_replays(&[pane]);
         let Some(t) = self.tabs.get_mut(self.active) else { return };
         if t.layout.remove(pane) {
-            t.focused = t.layout.panes()[0];
+            t.set_focused(t.layout.panes()[0]);
             t.zoomed = None;
         }
         let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
@@ -1605,7 +1605,7 @@ impl App {
     /// Session > Move Session > Move Session to Tab: the focused pane leaves its tab for a
     /// new tab of this window (only when the tab has other panes).
     pub(super) fn move_session_to_tab(&mut self) {
-        let Some(pane) = self.tabs.get(self.active).map(|t| t.focused) else { return };
+        let Some(pane) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
         if self.pane_locked(pane) || self.member_refuses_move(pane) {
             return find_ui::beep();
         }
@@ -1616,7 +1616,7 @@ impl App {
         if t.layout.panes().len() < 2 || !t.layout.remove(pane) {
             return;
         }
-        t.focused = t.layout.panes()[0];
+        t.set_focused(t.layout.panes()[0]);
         t.zoomed = None;
         let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
         self.next_tab_id += 1;
@@ -1649,9 +1649,9 @@ impl App {
             // place to put it, so the drop is refused.
             let Some((gw, ..)) = self.tmux_of(pane) else { return };
             let ids: Vec<Option<(PaneId, u32)>> = if window == source {
-                self.tabs.iter().map(|t| self.tmux_of(t.focused).map(|(g, _, w)| (g, w))).collect()
+                self.tabs.iter().map(|t| self.tmux_of(t.focused()).map(|(g, _, w)| (g, w))).collect()
             } else {
-                self.windows.parked().find(|(_, s)| s.gpu.as_ref().is_some_and(|g| g.window.id() == window)).map(|(_, s)| s.tabs.iter().map(|t| self.tmux_of(t.focused).map(|(g, _, w)| (g, w))).collect()).unwrap_or_default()
+                self.windows.parked().find(|(_, s)| s.gpu.as_ref().is_some_and(|g| g.window.id() == window)).map(|(_, s)| s.tabs.iter().map(|t| self.tmux_of(t.focused()).map(|(g, _, w)| (g, w))).collect()).unwrap_or_default()
             };
             let Some(beside) = super::pane_move_ui::tmux_drop_sibling(&ids, index, gw) else {
                 super::find_ui::beep();
@@ -1838,7 +1838,7 @@ impl App {
     /// Window > Lock Location can take a new lock here (the menu allows releasing one always).
     pub(super) fn location_can_lock(&self) -> bool {
         // A window that opens on the screen with the cursor has no place to pin.
-        let follows_cursor = self.tabs.first().and_then(|t| self.panes.get(&t.focused)).and_then(|p| self.store.get(&p.profile)).is_some_and(|p| p.int("Screen") == -2);
+        let follows_cursor = self.tabs.first().and_then(|t| self.panes.get(&t.focused())).and_then(|p| self.store.get(&p.profile)).is_some_and(|p| p.int("Screen") == -2);
         crate::lock_location::can_lock(self.location_mode(), follows_cursor)
     }
 
@@ -2025,7 +2025,7 @@ impl App {
         let Some((work, screen)) = self.monitor_rects() else {
             return self.banners.set("window", "Could not read this window's monitor.");
         };
-        let profile = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).and_then(|p| self.store.get(&p.profile)).unwrap_or_else(|| self.store.default_profile()).clone();
+        let profile = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).and_then(|p| self.store.get(&p.profile)).unwrap_or_else(|| self.store.default_profile()).clone();
         // `measurements(profile:)`: an eligible type's explicit percentages, else cells.
         let percents = {
             let (w, h) = frames::profile_percents(&profile);
@@ -2123,7 +2123,7 @@ impl App {
     /// Screen setting.
     /// Takes the window's profile slot (its frame is kept there when it closes).
     pub(super) fn claim_slot(&mut self) -> (String, u32) {
-        let guid = self.tabs.first().and_then(|t| self.panes.get(&t.focused)).map(|p| self.store.shared_guid(&p.profile)).unwrap_or_else(|| self.store.default_guid.clone());
+        let guid = self.tabs.first().and_then(|t| self.panes.get(&t.focused())).map(|p| self.store.shared_guid(&p.profile)).unwrap_or_else(|| self.store.default_guid.clone());
         let slot = self.slots.take(&guid);
         self.win_slot = Some((guid.clone(), slot));
         (guid, slot)
@@ -2416,7 +2416,7 @@ impl App {
     pub(super) fn apply_tab_title(&mut self, tab: u64, text: Option<String>) {
         let open: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
         let Some(at) = title_edit_tab(&open, tab) else { return };
-        let first = self.tabs[at].focused;
+        let first = self.tabs[at].focused();
         let renamed = match text.as_deref() {
             Some(name) => self.tmux_rename(first, name),
             None => false,
@@ -2424,7 +2424,7 @@ impl App {
         if !renamed {
             self.tabs[at].title = text;
         }
-        self.tab_vars_check(first);
+        super::tab::note_changed(first);
     }
 
     /// Events for the title window. False when `window` is not it.

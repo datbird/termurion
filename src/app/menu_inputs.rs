@@ -26,7 +26,7 @@ pub(super) struct OutputMenuKey {
 
 impl App {
     pub(super) fn output_menu_key(&self) -> OutputMenuKey {
-        let focused = self.tabs.get(self.active).map(|t| t.focused);
+        let focused = self.tabs.get(self.active).map(|t| t.focused());
         let pane = focused.and_then(|id| self.panes.get(&id));
         let epochs = self.panes.values().fold(0u64, |sum, p| {
             let st = p.state();

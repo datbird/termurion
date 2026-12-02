@@ -300,7 +300,7 @@ impl App {
 
     /// The cell of the focused pane of the current tab (window sizing and snapping follow it).
     pub(super) fn focused_cell(&self) -> (f32, f32) {
-        self.tabs.get(self.active).map_or_else(|| self.cell(), |t| self.pane_cell(t.focused))
+        self.tabs.get(self.active).map_or_else(|| self.cell(), |t| self.pane_cell(t.focused()))
     }
 
     /// The cell of the pane under the pointer, else the focused pane's: a line of the wheel.
@@ -310,7 +310,7 @@ impl App {
 
     fn tab_focused_cell(&self, pane: PaneId) -> Option<(f32, f32)> {
         let tab = self.tabs.iter().find(|t| t.layout.panes().contains(&pane))?;
-        self.pane_faces.cell(tab.focused)
+        self.pane_faces.cell(tab.focused())
     }
 
     /// The columns and rows a pane's rectangle holds at the pane's own cell.
@@ -337,7 +337,7 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return Vec::new() };
         let all: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.layout.panes()).collect();
         let view = self.broadcast_view();
-        let mut targets = adjust_targets(tab.focused, &all, self.globals.bool("FontChangeAffectsBroadcastingSessions"), &|p| self.broadcast.receives(&view, p));
+        let mut targets = adjust_targets(tab.focused(), &all, self.globals.bool("FontChangeAffectsBroadcastingSessions"), &|p| self.broadcast.receives(&view, p));
         widen_to_tmux_windows(&mut targets, &all, &|p| self.tmux_of(p).map(|(gateway, _, window)| (gateway, window)));
         targets
     }
@@ -379,7 +379,7 @@ impl App {
 
     fn resize_text(&mut self, dir: i32) {
         let targets = self.sessions_to_adjust();
-        let Some(focused) = self.tabs.get(self.active).map(|t| t.focused) else { return };
+        let Some(focused) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
         let (cell, grid) = (self.pane_cell(focused), self.grid_size_for(focused, self.content_area()));
         for pane in &targets {
             self.change_font_size(*pane, dir);

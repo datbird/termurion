@@ -173,7 +173,7 @@ impl App {
             // A status bar in the title bar replaces the label (`STV:190-194`) and may color it.
             let bar_in_title = chrome.bar.is_some_and(|b| title.contains(b.x, b.y));
             let bar_bg = bar_in_title.then(|| self.bar_layout(id).0.advanced.background_color.as_ref().and_then(statusbar_ui::color_of).map(|(c, _)| c)).flatten();
-            let focused_pane = id == tab.focused;
+            let focused_pane = id == tab.focused();
             let dim = self.pane_dim(tab, id, &bview);
             let parts = pane_title::Parts {
                 style,
@@ -219,7 +219,7 @@ impl App {
         let Some((pane, hit)) = self.title_hit_at(x, y) else { return false };
         if press_focuses(hit, button_number(button)) {
             if let Some(t) = self.tabs.get_mut(self.active) {
-                t.focused = pane;
+                t.set_focused(pane);
             }
             self.refresh_route();
         }
@@ -266,11 +266,11 @@ impl App {
 
     /// `maximizePane:` for the focused pane: a tmux pane zooms through tmux, any other toggles.
     pub(super) fn toggle_maximize(&mut self) {
-        let Some(focused) = self.tabs.get(self.active).map(|t| t.focused) else { return };
+        let Some(focused) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
         if self.tmux_of(focused).is_some() {
             self.tmux_zoom(focused);
         } else if let Some(t) = self.tabs.get_mut(self.active) {
-            t.zoomed = if t.zoomed.is_some() { None } else { Some(t.focused) };
+            t.zoomed = if t.zoomed.is_some() { None } else { Some(t.focused()) };
         }
     }
 

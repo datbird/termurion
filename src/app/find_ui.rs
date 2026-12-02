@@ -1189,7 +1189,7 @@ impl App {
         }
         if let Some(t) = self.tabs.iter().position(|t| t.layout.panes().contains(&id)) {
             self.select_tab(t);
-            self.tabs[t].focused = id;
+            self.tabs[t].set_focused(id);
             self.tabs[t].zoomed = None;
         }
     }

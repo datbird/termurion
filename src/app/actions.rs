@@ -92,7 +92,7 @@ impl App {
     }
 
     pub(super) fn focused_pane_id(&self) -> Option<PaneId> {
-        self.tabs.get(self.active).map(|t| t.focused)
+        self.tabs.get(self.active).map(|t| t.focused())
     }
 
     /// Bytes an action sends, as if typed.
@@ -120,7 +120,7 @@ impl App {
     pub(super) fn select_pane_dir(&mut self, dir: Dir) {
         let next = self.tabs.get(self.active).and_then(|t| self.pane_in_direction(t, dir));
         if let (Some(id), Some(t)) = (next, self.tabs.get_mut(self.active)) {
-            t.focused = id;
+            t.set_focused(id);
             t.zoomed = None;
         }
     }
@@ -140,12 +140,12 @@ impl App {
     }
 
     fn swap_with(&mut self, other: Option<PaneId>) {
-        if let (Some(f), Some(o)) = (self.tabs.get(self.active).map(|t| t.focused), other)
+        if let (Some(f), Some(o)) = (self.tabs.get(self.active).map(|t| t.focused()), other)
             && self.tmux_swap(f, o) {
                 return;
             }
         if let (Some(t), Some(o)) = (self.tabs.get_mut(self.active), other) {
-            t.layout.swap(t.focused, o);
+            t.layout.swap(t.focused(), o);
         }
     }
 
@@ -158,7 +158,7 @@ impl App {
             Axis::Column => ch / area.h.max(1.0),
         };
         if let Some(t) = self.tabs.get_mut(self.active) {
-            let f = t.focused;
+            let f = t.focused();
             t.layout.grow(f, axis, if grow { step } else { -step });
         }
     }
@@ -336,12 +336,12 @@ impl App {
             36 => self.find_regex(&b.text),
             73 => self.copy_mode_commands(&b.text),
             45..=48 => {
-                if let Some(id) = self.tabs.get(self.active).map(|t| t.focused) {
+                if let Some(id) = self.tabs.get(self.active).map(|t| t.focused()) {
                     self.move_selection_end(id, b.action, &b.text);
                 }
             }
             57 | 58 => {
-                if let Some(id) = self.tabs.get(self.active).map(|t| t.focused) {
+                if let Some(id) = self.tabs.get(self.active).map(|t| t.focused()) {
                     self.find_step(id, b.action == 58);
                 }
             }
@@ -443,14 +443,14 @@ impl App {
         let before = self.focused_pane_id();
         if target != Target::Focused
             && let Some(t) = self.tabs.get_mut(self.active) {
-                t.focused = pane;
+                t.set_focused(pane);
             }
         self.run_pointer_action_here(b, pane, cell, event_loop);
         // Text actions leave focus where it was; the click itself did not move it.
         if target == Target::Clicked
             && let (Some(t), Some(prev)) = (self.tabs.get_mut(self.active), before)
                 && t.layout.panes().contains(&prev) {
-                    t.focused = prev;
+                    t.set_focused(prev);
                 }
     }
 

@@ -1112,11 +1112,11 @@ impl App {
             title: if titles { self.session_title(p) } else { String::new() },
         };
         let (root, minimized) = api_model::node_of(&tab.layout.tree(), tab.zoomed, &session);
-        let tmux = self.tmux_of(tab.focused).and_then(|(gateway, _, window)| Some((self.tmux.get(&gateway)?.client.clone(), window)));
+        let tmux = self.tmux_of(tab.focused()).and_then(|(gateway, _, window)| Some((self.tmux.get(&gateway)?.client.clone(), window)));
         api_model::ApiTab {
             id: tab.id,
             root,
-            active: tab.layout.panes().contains(&tab.focused).then(|| tab.focused.to_string()),
+            active: tab.layout.panes().contains(&tab.focused()).then(|| tab.focused().to_string()),
             tmux_window: tmux.as_ref().map_or_else(|| "-1".to_string(), |(_, w)| w.to_string()),
             tmux_connection: tmux.map(|(client, _)| client),
             minimized,

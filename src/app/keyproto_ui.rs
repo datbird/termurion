@@ -136,12 +136,12 @@ impl App {
     }
 
     fn focused_bucky(&self) -> keyproto::Bucky {
-        self.tabs.get(self.active).map(|t| self.bucky_of(t.focused)).unwrap_or_default()
+        self.tabs.get(self.active).map(|t| self.bucky_of(t.focused())).unwrap_or_default()
     }
 
     /// The focused pane's key reporting.
     pub(super) fn keyboard(&self) -> keyproto::Keyboard {
-        self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| p.own().keyboard()).unwrap_or_default()
+        self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).map(|p| p.own().keyboard()).unwrap_or_default()
     }
 
     pub(super) fn key_options_of(&self, pane: PaneId) -> Option<(KeyOptions, TermMode)> {

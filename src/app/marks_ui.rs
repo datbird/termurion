@@ -91,7 +91,7 @@ pub(super) fn offset_for(line: i32, rows: usize, history: usize, center: bool) -
 
 impl App {
     fn focused_id_for_marks(&self) -> Option<PaneId> {
-        self.tabs.get(self.active).map(|t| t.focused)
+        self.tabs.get(self.active).map(|t| t.focused())
     }
 
     /// Scrolls pane `id` so grid line `line` is at the top (or centered).

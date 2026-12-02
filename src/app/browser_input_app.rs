@@ -434,7 +434,7 @@ impl App {
                 if self.globals.bool("FocusOnRightOrMiddleClick") {
                     self.in_pane_window(pane, |a| {
                         if let Some(t) = a.tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
-                            t.focused = pane;
+                            t.set_focused(pane);
                         }
                         a.redraw();
                     });

@@ -165,7 +165,7 @@ pub fn passes(kind: EventKind, params: Option<&toml::Table>, f: &EventFacts) -> 
         },
         EventKind::JobStarted | EventKind::JobEnded => param(params, "jobName").is_some_and(|j| !j.trim().is_empty() && crate::proctree::same_job(j, &f.name)),
         EventKind::VariableChanged => {
-            param(params, "variableName").is_none_or(|n| n.is_empty() || variable_key(n) == variable_key(&f.name))
+            param(params, "variableName").is_some_and(|n| !n.is_empty() && variable_key(n) == variable_key(&f.name))
                 && regex_param_matches(param(params, "variableValueRegex"), &f.value, false)
         }
         _ => true,

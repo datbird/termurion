@@ -526,7 +526,7 @@ impl App {
             }
             Click::Reload => {
                 if let Some(t) = self.tabs.get_mut(self.active) {
-                    t.focused = pane;
+                    t.set_focused(pane);
                 }
                 self.workgroup_reload(pane);
             }

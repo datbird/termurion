@@ -813,14 +813,14 @@ impl App {
                 item.set_enabled(!tip_showing);
             }
         }
-        let mode = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| *p.screen().term().mode());
+        let mode = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).map(|p| *p.screen().term().mode());
         let Some(bar) = &self.menu_bar else { return };
         for (label, _, _, flag) in TOGGLES {
             if let Some(c) = bar.checks.get(label) {
                 c.set_checked(mode.is_some_and(|m| m.intersects(flag)));
             }
         }
-        let screen = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| p.own());
+        let screen = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).map(|p| p.own());
         let kb = screen.as_ref().map(|s| s.keyboard());
         let check = |label: &str, on: bool| {
             if let Some(c) = bar.checks.get(label) {
@@ -840,12 +840,12 @@ impl App {
         drop(screen);
         check("Size Changes Update Profile", self.globals.bool(fonts_ui::SIZE_CHANGES_AFFECT_PROFILE));
         // Log to File: disabled with no session or an ended one, checked while logging.
-        let (log_enabled, log_on) = super::log_ui::log_menu_state(self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).map(|p| (p.ended || p.exited.is_some(), p.state().log.is_some())));
+        let (log_enabled, log_on) = super::log_ui::log_menu_state(self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).map(|p| (p.ended || p.exited.is_some(), p.state().log.is_some())));
         if let Some(c) = bar.checks.get("Log to File") {
             c.set_enabled(log_enabled);
         }
         check("Log to File", log_on);
-        let alert_next = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).is_some_and(|p| p.own().marks.alert_next);
+        let alert_next = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).is_some_and(|p| p.own().marks.alert_next);
         let action = self.globals.string("Mark Alert Action");
         self.refresh_named_marks();
         self.refresh_profiles_menu();
@@ -948,11 +948,11 @@ impl App {
     /// splits, and Edit Session use.
     pub(super) fn focused_guid(&self) -> Option<String> {
         let t = self.tabs.get(self.active)?;
-        self.panes.get(&t.focused).map(|p| self.store.shared_guid(&p.profile))
+        self.panes.get(&t.focused()).map(|p| self.store.shared_guid(&p.profile))
     }
 
     pub(super) fn focused_id(&self) -> Option<PaneId> {
-        self.tabs.get(self.active).map(|t| t.focused)
+        self.tabs.get(self.active).map(|t| t.focused())
     }
 
     /// Runs one iTerm2 menu command. Commands owned by a later milestone do nothing.
@@ -1050,7 +1050,7 @@ impl App {
             // Disabled while a pick is on (`PTYTextView.m:587-591`).
             "movePane:" => {
                 if self.pane_move.is_none()
-                    && let Some(pane) = self.tabs.get(self.active).map(|t| t.focused) {
+                    && let Some(pane) = self.tabs.get(self.active).map(|t| t.focused()) {
                         self.start_pane_move(pane, true, event_loop);
                     }
             }
@@ -1289,7 +1289,7 @@ impl App {
                 self.menus_dirty = true;
             }
             "pasteSelection:" => {
-                let text = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).and_then(|p| p.screen().selection_text());
+                let text = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).and_then(|p| p.screen().selection_text());
                 if let (Some(text), Some(id)) = (text, self.focused_id()) {
                     self.user_paste(id, &text, crate::broadcast::Write::Paste);
                 }
@@ -1419,7 +1419,7 @@ impl App {
                     _ => Dir::Right,
                 };
                 if let Some(t) = self.tabs.get_mut(self.active) {
-                    let focused = t.focused;
+                    let focused = t.focused();
                     // iTerm2 moves the divider on that side; failing that, the one on the other side.
                     let opposite = match dir {
                         Dir::Up => Dir::Down,
@@ -1465,7 +1465,7 @@ impl App {
     /// offers Rich Text. Saving the selected text with nothing selected saves the contents.
     fn save_text(&mut self, selection_only: bool) {
         use crate::save_panel::{self as sp, Format};
-        let Some(id) = self.tabs.get(self.active).map(|t| t.focused) else { return };
+        let Some(id) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
         let Some(p) = self.panes.get(&id) else { return };
         let selected = if selection_only { p.screen().selection_text().filter(|t| !t.is_empty()) } else { None };
         if selected.is_none() && p.screen().all_text().trim().is_empty() {
@@ -1899,7 +1899,7 @@ pub(super) fn move_session_enabled(locked: bool, window_sessions: usize, tab_ses
 pub(super) fn set_move_session_items(bar: &MenuBar, tabs: &[super::Tab], active: usize, panes: &std::collections::HashMap<crate::layout::PaneId, crate::pane::Pane>) {
     let (to_window, to_tab) = tabs.get(active).map_or((false, false), |t| {
         let window_sessions: usize = tabs.iter().map(|t| t.layout.panes().len()).sum();
-        move_session_enabled(panes.get(&t.focused).is_some_and(|p| p.locked), window_sessions, t.layout.panes().len())
+        move_session_enabled(panes.get(&t.focused()).is_some_and(|p| p.locked), window_sessions, t.layout.panes().len())
     });
     if let Some(item) = &bar.move_to_window {
         item.set_enabled(to_window);

@@ -1971,7 +1971,7 @@ mod tests {
         let look = include_str!("app/requests_ui.rs");
         let look = &look[look.find("fn tab_look(").unwrap()..];
         let look = &look[..look.find("\n    }\n").unwrap()];
-        assert!(look.contains("tab_layout::tab_title(self.tmux_tab_label(t.focused), self.tab_title_text(t), || self.session_title(t.focused))"), "{look}");
+        assert!(look.contains("tab_layout::tab_title(self.tmux_tab_label(t.focused()), self.tab_title_text(t), || self.session_title(t.focused()))"), "{look}");
     }
 
     /// 3c658db0b: `<font color=#rrggbb>` (or #rgb, quoted either way or bare) colors its text until

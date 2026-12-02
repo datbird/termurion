@@ -141,7 +141,7 @@ impl App {
         }
         if let Some(i) = self.tabs.iter().position(|t| t.layout.panes().contains(&pane)) {
             self.select_tab(i);
-            self.tabs[i].focused = pane;
+            self.tabs[i].set_focused(pane);
         }
         // A minimized window takes no focus until it is restored; a hidden hotkey window shows.
         self.bring_forward();

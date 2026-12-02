@@ -28,7 +28,7 @@ impl App {
     /// The same, with browser panes counted as members (browser input goes between browsers, Task 8).
     pub(super) fn broadcast_view_in(&self, with_browsers: bool) -> View {
         let tabs = self.tabs.iter().map(|t| TabView { broadcasting: self.broadcast_tabs.contains(&t.id), panes: t.layout.panes() }).collect();
-        let current = self.tabs.get(self.active).map_or(0, |t| t.focused);
+        let current = self.tabs.get(self.active).map_or(0, |t| t.focused());
         // A terminal's typing never goes to a browser pane; browser input has its own path (`browser_broadcast`).
         let exited = self.panes.iter().filter(|(_, p)| p.exited.is_some() || (!with_browsers && p.browser_io().is_some())).map(|(id, _)| *id).collect();
         View { tabs, current_tab: self.active, current, exited }

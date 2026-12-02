@@ -350,7 +350,7 @@ impl App {
                 if self.windows.current() == Some(*k) {
                     return self.focused_id();
                 }
-                self.windows.parked().find(|(kk, _)| **kk == *k).and_then(|(_, s)| s.active_tab()).map(|t| t.focused)
+                self.windows.parked().find(|(kk, _)| **kk == *k).and_then(|(_, s)| s.active_tab()).map(|t| t.focused())
             }
             _ => None,
         }

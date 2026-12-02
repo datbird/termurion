@@ -495,7 +495,7 @@ impl App {
         let Some((instance, _)) = self.member_config(pane) else { return };
         let Some(base) = self.workgroups.get(&instance).map(|i| i.git_base.clone()) else { return };
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.focused = pane;
+            t.set_focused(pane);
         }
         let mut edit = crate::text_edit::TextEdit::default();
         edit.load(&base);

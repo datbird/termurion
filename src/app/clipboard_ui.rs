@@ -62,6 +62,8 @@ impl App {
                 other => self.window_request(pane, other),
             }
         }
+        // Tab variables the batch wrote (titles, focus) are checked once, here.
+        self.flush_tab_vars();
     }
 
     fn clipboard_write(&mut self, pane: PaneId, text: String) {

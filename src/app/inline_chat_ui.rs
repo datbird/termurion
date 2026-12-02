@@ -450,7 +450,7 @@ impl App {
         // The panel's session becomes the focused one, and only this panel may hold the keys.
         release_gutter_keys(&mut self.clips, &mut self.inline, GutterOwner::Inline(pane));
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.focused = pane;
+            t.set_focused(pane);
         }
         self.refresh_route();
         match hit {

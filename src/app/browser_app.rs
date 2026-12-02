@@ -666,7 +666,7 @@ impl App {
                 self.browser_page_took_keyboard(pane);
                 self.in_pane_window(pane, |a| {
                     if let Some(t) = a.tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
-                        t.focused = pane;
+                        t.set_focused(pane);
                     }
                     a.redraw();
                 });
@@ -1020,7 +1020,7 @@ impl App {
             return true;
         }
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.focused = pane;
+            t.set_focused(pane);
         }
         // A row of the list picks.
         if let Some(i) = self.browser_suggest_rects(pane, bar, area).iter().position(|r| r.contains(x, y)) {
@@ -1433,7 +1433,7 @@ impl App {
         self.browser_set_toolbar_hidden(pane, false);
         let Some(url) = self.panes.get(&pane).and_then(|p| p.browser_io()).map(|io| browser::display_url(&io.url)) else { return };
         if let Some(t) = self.tabs.get_mut(self.active) {
-            t.focused = pane;
+            t.set_focused(pane);
         }
         self.browser_find_yield_to_address(pane);
         if let Some(bv) = self.browser_views.get_mut(&pane) {
@@ -1885,7 +1885,7 @@ impl App {
             browser::Style::Vertical | browser::Style::Horizontal => {
                 if let (Some(n), Some(t)) = (near, self.tabs.get_mut(self.active))
                     && t.layout.panes().contains(&n) {
-                        t.focused = n;
+                        t.set_focused(n);
                     }
                 self.split(if style == browser::Style::Vertical { Axis::Row } else { Axis::Column }, Some(&guid));
             }

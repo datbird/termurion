@@ -31,7 +31,7 @@ impl App {
         let mut multiple = false;
         self.in_pane_window(pane, |a| {
             if let Some(t) = a.tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
-                t.focused = pane;
+                t.set_focused(pane);
                 multiple = t.layout.panes().len() > 1;
             }
             scale = f64::from(a.scale());
@@ -77,7 +77,7 @@ impl App {
         let mut save_page = false;
         self.in_pane_window(pane, |a| {
             if let Some(t) = a.tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
-                t.focused = pane;
+                t.set_focused(pane);
             }
             match item {
                 Item::SplitVertically => a.split(Axis::Row, guid.as_deref()),
@@ -152,7 +152,7 @@ mod tests {
         // To the end of the function, so every later arm (View Source, Save Page As) is inside the pin.
         let run = &p[from..from + p[from..].find("\n        });\n        if save_page").unwrap()];
         assert!(run.contains("Item::RemoveElement") && run.contains("Item::SavePageAs"), "the pin spans all the arms");
-        assert!(run.find("t.focused = pane;").unwrap() < run.find("match item").unwrap());
+        assert!(run.find("t.set_focused(pane);").unwrap() < run.find("match item").unwrap());
         assert_eq!(run.matches("a.browser_page_open(").count(), 1);
         for banned in ["open_url_in_browser(", "open_link(", "execute(", "execute_with(", "Command::new(", "guard_open(", "shell_open("] {
             assert!(!p.contains(banned), "{banned}");

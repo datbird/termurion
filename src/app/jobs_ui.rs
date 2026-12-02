@@ -33,7 +33,7 @@ impl App {
             }
         }
         for id in moved {
-            self.tab_vars_check(id);
+            super::tab::note_changed(id);
         }
         // Job Started and Job Ended triggers leave their actions as requests.
         self.take_requests();

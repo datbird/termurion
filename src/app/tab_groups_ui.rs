@@ -29,7 +29,7 @@ impl App {
     /// (`tab_groups::apply_pin`, `PTS:372-392`).
     pub(super) fn toggle_pin(&mut self, tab: u64) {
         let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
-        if self.tmux_of(self.tabs[at].focused).is_some() || !self.layout_allowed(LayoutOp::ReorderTab) {
+        if self.tmux_of(self.tabs[at].focused()).is_some() || !self.layout_allowed(LayoutOp::ReorderTab) {
             return;
         }
         let pinned = !self.tabs[at].pinned;
@@ -37,7 +37,7 @@ impl App {
             Some(gid) => (0..self.tabs.len()).filter(|&i| self.tabs[i].group.as_ref().is_some_and(|g| g.id == gid)).collect(),
             None => vec![at],
         };
-        if members.iter().any(|&i| self.tmux_of(self.tabs[i].focused).is_some()) {
+        if members.iter().any(|&i| self.tmux_of(self.tabs[i].focused()).is_some()) {
             return;
         }
         let order = {
@@ -560,7 +560,7 @@ impl App {
     /// not be made (a banner says why).
     fn duplicate_here(&mut self, at: usize) -> Option<u64> {
         let value = self.snapshot_tab(at)?;
-        let tmux = self.tmux_of(self.tabs[at].focused).is_some();
+        let tmux = self.tmux_of(self.tabs[at].focused()).is_some();
         let (place, group) = duplicate_placement(at, self.tabs.len(), self.globals.bool("DuplicatedTabsOpenAdjacentToOriginal"), tmux, true, self.tabs[at].group.as_ref());
         let tab = match self.build_tab(&value, None, false, false) {
             Ok(t) => t,
@@ -594,7 +594,7 @@ impl App {
             ids: self.tabs.iter().map(|t| t.id).collect(),
             index,
             pinned: self.tabs.iter().map(|t| t.pinned).collect(),
-            tmux: self.tmux_of(t.focused).is_some(),
+            tmux: self.tmux_of(t.focused()).is_some(),
             vertical: tab_position::vertical(self.tab_position()),
             group: t.group.as_ref().map(|g| g.id.clone()).filter(|g| !g.is_empty()),
             groups,
@@ -644,7 +644,7 @@ impl App {
             }
             // `PT editSession:`: the tab's focused session.
             "edit-session" => {
-                let pane = self.tabs[at].focused;
+                let pane = self.tabs[at].focused();
                 self.edit_session(Some(pane), event_loop);
             }
             "new-tab" => self.new_tab_beside(at),

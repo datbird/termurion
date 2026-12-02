@@ -66,7 +66,7 @@ impl App {
         for k in self.registry.order() {
             let (Some(guid), Some(number), Some((tabs, active))) = (self.registry.guid(k), self.registry.number(k), self.window_tabs(k)) else { continue };
             let custom = if self.windows.current() == Some(k) { self.win_title.clone() } else { self.windows.parked().find(|(kk, _)| **kk == k).and_then(|(_, s)| s.win_title.clone()) };
-            let title = custom.filter(|t| !t.is_empty()).or_else(|| tabs.get(active).map(|t| self.window_title(t.focused))).unwrap_or_default();
+            let title = custom.filter(|t| !t.is_empty()).or_else(|| tabs.get(active).map(|t| self.window_title(t.focused()))).unwrap_or_default();
             let tabs = tabs.iter().map(|t| TabFact { id: t.id, title: t.title.clone().unwrap_or_default(), sessions: t.layout.panes().into_iter().filter_map(|p| self.session_fact(p)).collect() }).collect();
             world.windows.push(WindowFact { guid: guid.to_string(), number, title, active_tab: active, tabs, armed: self.window_armed(k) });
         }
@@ -329,8 +329,8 @@ impl App {
     pub(super) fn cockpit_jump(&mut self, jump: Jump) {
         let pane = match jump {
             Jump::Session(p) => Some(p),
-            Jump::Window(guid) => self.registry.by_guid(&guid).and_then(|k| self.window_tabs(k)).and_then(|(tabs, active)| tabs.get(active).map(|t| t.focused)),
-            Jump::Tab(id) => self.registry.order().into_iter().find_map(|k| self.window_tabs(k).and_then(|(tabs, _)| tabs.iter().find(|t| t.id == id).map(|t| t.focused))),
+            Jump::Window(guid) => self.registry.by_guid(&guid).and_then(|k| self.window_tabs(k)).and_then(|(tabs, active)| tabs.get(active).map(|t| t.focused())),
+            Jump::Tab(id) => self.registry.order().into_iter().find_map(|k| self.window_tabs(k).and_then(|(tabs, _)| tabs.iter().find(|t| t.id == id).map(|t| t.focused()))),
             Jump::Workgroup(id) => self.workgroups.get(&id).map(|i| i.leader),
             Jump::Nothing => None,
         };

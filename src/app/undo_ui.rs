@@ -191,8 +191,9 @@ impl App {
                     Where::SameTab => {
                         if let Some(i) = self.tabs.iter().position(|t| t.id == tab) {
                             let t = &mut self.tabs[i];
-                            t.layout.split(t.focused, Axis::Row, id);
-                            t.focused = id;
+                            let at = t.focused();
+                            t.join(at, Axis::Row, id);
+                            t.set_focused(id);
                             t.zoomed = None;
                             // The tab may be hidden in a group collapsed since.
                             self.select_tab(i);
@@ -289,8 +290,8 @@ fn keep_held(tabs: Vec<(Tab, usize)>, held: &[PaneId]) -> Vec<(Tab, usize)> {
             let mut t = t;
             t.layout = Layout::from_tree(tree);
             let panes = t.layout.panes();
-            if !panes.contains(&t.focused) {
-                t.focused = panes[0];
+            if !panes.contains(&t.focused()) {
+                t.set_focused(panes[0]);
             }
             t.zoomed = t.zoomed.filter(|z| panes.contains(z));
             Some((t, i))
@@ -393,6 +394,6 @@ mod tests {
         let (t, i) = &kept[0];
         assert_eq!((t.id, *i), (7, 0));
         assert_eq!(t.layout.panes(), vec![1]);
-        assert_eq!((t.focused, t.zoomed), (1, None));
+        assert_eq!((t.focused(), t.zoomed), (1, None));
     }
 }

@@ -92,7 +92,7 @@ impl App {
                             Some(t) => t.title = Some(title),
                             None => self.with_tab_of(first, |t| t.title = Some(title)),
                         }
-                        self.tab_vars_check(first);
+                        super::tab::note_changed(first);
                     }
                 }
                 // AutoHideTmuxClientSession: once the attach's windows have opened (they may
@@ -110,7 +110,7 @@ impl App {
                     self.tmux_relayout(gw, window, node, added, removed, kept, zoom, event_loop);
                     // tmux's zoom shows as Maximize Active Pane.
                     if let (Some(z), Some(id)) = (zoomed, first.and_then(|p| self.tmux.get(&gw).and_then(|t| t.panes.get(&p)).map(|(id, _)| *id))) {
-                        self.with_tab_of(id, |t| t.zoomed = if z { Some(t.focused) } else { None });
+                        self.with_tab_of(id, |t| t.zoomed = if z { Some(t.focused()) } else { None });
                     }
                 }
                 // Closed while still opening: a waiting CreateWindow gets no tab ("0").
@@ -142,7 +142,7 @@ impl App {
                     let title = self.tmux_title(&name);
                     if let Some(first) = self.tmux_window_panes(gw, window).first().copied() {
                         self.with_tab_of(first, |t| t.title = Some(title));
-                        self.tab_vars_check(first);
+                        super::tab::note_changed(first);
                     }
                 }
                 Action::CloseAll => {
@@ -202,7 +202,7 @@ impl App {
                         t.selected = Some(pane);
                     }
                     let _ = window;
-                    self.with_tab_of(id, |t| t.focused = id);
+                    self.with_tab_of(id, |t| t.set_focused(id));
                 }
                 // iTerm2's didAttachWithHiddenWindows:tooManyWindows:.
                 Action::Attached { too_many, hidden } => {
@@ -273,7 +273,7 @@ impl App {
                         && self.enter_pane_window(first) {
                             // The person may be working in another tmux session's tab here: keys
                             // would go to that session, maybe on another host.
-                            let selected = self.tabs.get(self.active).and_then(|t| self.tmux_of(t.focused)).map(|(g, _, _)| g);
+                            let selected = self.tabs.get(self.active).and_then(|t| self.tmux_of(t.focused())).map(|(g, _, _)| g);
                             if crate::tmux_windows::select_follows_tmux(selected, gw)
                                 && let Some(i) = self.tabs.iter().position(|t| t.layout.panes().contains(&first)) {
                                     self.select_tab(i);
@@ -330,7 +330,7 @@ impl App {
         let mut geometry = Vec::new();
         let overrides = self.tmux.get(&gw).map(|t| t.tab_overrides.clone()).unwrap_or_default();
         let mut add = |app: &App, key: u64, tabs: &[Tab], gpu: Option<&Gpu>| {
-            let windows: Vec<u32> = tabs.iter().filter_map(|t| app.tmux_of(t.focused)).filter(|(g, _, _)| *g == gw).map(|(_, _, w)| w).collect();
+            let windows: Vec<u32> = tabs.iter().filter_map(|t| app.tmux_of(t.focused())).filter(|(g, _, _)| *g == gw).map(|(_, _, w)| w).collect();
             // A minimized window keeps the place and size it had before.
             let (origin, size) = gpu.and_then(|g| window_geometry(&g.window)).or_else(|| app.tmux_last_geometry.get(&key).copied()).unwrap_or(((0, 0), None));
             geometry.push((key, (origin, size)));
@@ -358,7 +358,7 @@ impl App {
         let mut live = Vec::new();
         let mut add = |app: &App, tabs: &[Tab]| {
             for t in tabs {
-                let Some((g, _, window)) = app.tmux_of(t.focused) else { continue };
+                let Some((g, _, window)) = app.tmux_of(t.focused()) else { continue };
                 if g == gw {
                     live.push(crate::tmux_controller::LiveTab { window, group: t.group.as_ref().filter(|g| !g.id.is_empty()).map(group_member) });
                 }
@@ -485,9 +485,9 @@ impl App {
     /// Close Tab on a tmux tab: iTerm2's question (the window question when it is the
     /// session's only tab here; only the tab closes). True when the question took over.
     pub(super) fn tmux_close_tab(&mut self, index: usize) -> bool {
-        let Some(focused) = self.tabs.get(index).map(|t| t.focused) else { return false };
+        let Some(focused) = self.tabs.get(index).map(|t| t.focused()) else { return false };
         let Some((gw, _, window)) = self.tmux_of(focused) else { return false };
-        let same = self.tabs.iter().filter(|t| self.tmux_of(t.focused).is_some_and(|(g, _, _)| g == gw)).count();
+        let same = self.tabs.iter().filter(|t| self.tmux_of(t.focused()).is_some_and(|(g, _, _)| g == gw)).count();
         if same > 1 {
             self.ask_tmux_close(tmux_close_tab_ask(focused, gw, window));
             return true;
@@ -538,7 +538,7 @@ impl App {
     /// Close Window with tmux tabs, after Termurion's own confirmation: the question first.
     /// True when it took over the close.
     pub(super) fn tmux_close_window(&mut self) -> bool {
-        let Some(anchor) = self.tabs.iter().find(|t| self.tmux_of(t.focused).is_some()).map(|t| t.focused) else { return false };
+        let Some(anchor) = self.tabs.iter().find(|t| self.tmux_of(t.focused()).is_some()).map(|t| t.focused()) else { return false };
         self.tmux_close_window_question(anchor, None, true)
     }
 
@@ -550,7 +550,7 @@ impl App {
 
     /// The tmux windows in this Termurion window, by session (`gw`, or every session).
     fn tmux_scope(&self, gw: Option<PaneId>) -> Vec<(PaneId, Vec<u32>)> {
-        scope_by_session(self.tabs.iter().filter_map(|t| self.tmux_of(t.focused)).map(|(g, _, w)| (g, w)), gw)
+        scope_by_session(self.tabs.iter().filter_map(|t| self.tmux_of(t.focused())).map(|(g, _, w)| (g, w)), gw)
     }
 
     /// Hide, Kill, or Detach tmux Session for each session's windows; `whole` closes this
@@ -934,16 +934,16 @@ impl App {
         // when no tmux tab is left in it.
         let home = restore.terminal.as_deref().and_then(|t| t.strip_prefix("pty-")).and_then(|k| k.parse::<u64>().ok()).and_then(|k| {
             if self.windows.current() == Some(k) {
-                self.tabs.first().map(|t| t.focused)
+                self.tabs.first().map(|t| t.focused())
             } else {
-                self.windows.parked().find(|(x, _)| **x == k).and_then(|(_, s)| s.tabs.first().map(|t| t.focused))
+                self.windows.parked().find(|(x, _)| **x == k).and_then(|(_, s)| s.tabs.first().map(|t| t.focused()))
             }
         });
         let others_here = |app: &App| app.tabs.iter().flat_map(|t| t.layout.panes()).any(|id| app.panes.get(&id).and_then(|p| p.tmux_io()).is_some_and(|io| io.gateway != gw));
         let target = match place {
             Place::WithSibling(w) => self.tmux_window_panes(gw, w).into_iter().find(|id| !ids.values().any(|x| x == id)),
             Place::GatewayWindow => Some(gw),
-            Place::Focused => (!others_here(self)).then(|| self.tabs.get(self.active).map(|t| t.focused)).flatten(),
+            Place::Focused => (!others_here(self)).then(|| self.tabs.get(self.active).map(|t| t.focused())).flatten(),
             Place::Topmost => self.tmux.get(&gw).and_then(|t| t.panes.values().map(|(id, _)| *id).find(|id| !ids.values().any(|x| x == id))),
             Place::NewWindow => None,
         };
@@ -1014,8 +1014,8 @@ impl App {
         if let Some(layout) = tmux_layout::to_layout(&node, &ids) {
             match kept_ids.first().copied() {
                 Some(anchor) => self.with_tab_of(anchor, |t| {
-                    if !layout.panes().contains(&t.focused) {
-                        t.focused = anchor;
+                    if !layout.panes().contains(&t.focused()) {
+                        t.set_focused(anchor);
                     }
                     t.layout = layout;
                     t.tmux_node = Some(node.clone());
@@ -1049,7 +1049,7 @@ impl App {
         let Some(node) = tab.tmux_node.as_ref().filter(|_| tab.zoomed.is_none()) else { return area };
         // The inverse of the size report: tmux's cells plus what the report took off.
         let room = tmux_layout::Room {
-            cell: self.pane_cell(tab.focused),
+            cell: self.pane_cell(tab.focused()),
             gap: self.gap(),
             margins: self.margins(),
             titles: self.tab_shows_titles(tab).then(|| self.title_height()),
@@ -1087,10 +1087,10 @@ impl App {
             .map(|t| {
                 let area = self.content_area_for(t);
                 let stack = if self.tab_shows_titles(t) { crate::layout::max_stack(&t.layout, Axis::Column) } else { 0 };
-                let (cw, ch) = self.pane_cell(t.focused);
+                let (cw, ch) = self.pane_cell(t.focused());
                 // The panes of the widest row each give up their room (scrollbar, timestamp column).
                 let row_room = crate::layout::widest_row_room(&t.layout, &|id| self.pane_room(id));
-                (t.focused, (crate::margins::tmux_cols(area.w, cw, self.margins().0, row_room), tmux_rows(area.h, ch, self.margins().1, self.title_height(), stack)))
+                (t.focused(), (crate::margins::tmux_cols(area.w, cw, self.margins().0, row_room), tmux_rows(area.h, ch, self.margins().1, self.title_height(), stack)))
             })
             .collect();
         let mut changed: Vec<PaneId> = Vec::new();
@@ -1145,7 +1145,7 @@ impl App {
 
     /// A tmux window hidden by Termurion: which Termurion window and tab it came from.
     pub(super) fn tmux_note_burial(&mut self, gw: PaneId, window: u32) {
-        let Some(index) = self.tabs.iter().position(|t| self.tmux_of(t.focused).is_some_and(|(g, _, w)| g == gw && w == window)) else { return };
+        let Some(index) = self.tabs.iter().position(|t| self.tmux_of(t.focused()).is_some_and(|(g, _, w)| g == gw && w == window)) else { return };
         let Some(key) = self.windows.current() else { return };
         if let Some(t) = self.tmux.get_mut(&gw) {
             t.ctl.bury_window(window, &format!("pty-{key}"), index);
@@ -1301,7 +1301,7 @@ impl App {
     pub(super) fn tmux_reorder(&mut self) {
         let mut orders: HashMap<PaneId, Vec<u32>> = HashMap::new();
         for t in &self.tabs {
-            if let Some((gw, _, window)) = self.tmux_of(t.focused) {
+            if let Some((gw, _, window)) = self.tmux_of(t.focused()) {
                 orders.entry(gw).or_default().push(window);
             }
         }

@@ -542,7 +542,7 @@ impl App {
             if t.zoomed.is_some() {
                 t.zoomed = Some(pane);
             }
-            t.focused = pane;
+            t.set_focused(pane);
         }
         if let Some(w) = self.current_window() {
             self.focus_terminal_window(w);
@@ -729,7 +729,7 @@ impl App {
                 let Some(i) = self.tabs.iter().position(|t| t.id == tab) else { return HostOutcome::Done(Value::Null) };
                 let Some(next) = self.pane_in_direction(&self.tabs[i], dir) else { return HostOutcome::Done(Value::Null) };
                 let t = &mut self.tabs[i];
-                t.focused = next;
+                t.set_focused(next);
                 t.zoomed = None;
                 self.relayout();
                 self.redraw();

@@ -229,7 +229,7 @@ impl App {
     /// A change of tab or of active pane in the current window since last looked
     /// (`TAB:907-909`, `PT:7520-7528`).
     pub(super) fn replay_follow_focus(&mut self, event_loop: &ActiveEventLoop) {
-        let now = self.tabs.get(self.active).map(|t| (t.id, t.focused));
+        let now = self.tabs.get(self.active).map(|t| (t.id, t.focused()));
         let Some(before) = std::mem::replace(&mut self.replay_seen, now) else { return };
         let Some(now) = now else { return };
         if before.0 != now.0 {
@@ -252,7 +252,7 @@ impl App {
                     w.place(at);
                 }
                 self.replay_window = Some(w);
-                self.replay_seen = self.tabs.get(self.active).map(|t| (t.id, t.focused));
+                self.replay_seen = self.tabs.get(self.active).map(|t| (t.id, t.focused()));
             }
             Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
         }

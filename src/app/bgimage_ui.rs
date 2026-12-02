@@ -100,7 +100,7 @@ impl App {
     pub(super) fn pane_backgrounds(&mut self) -> Vec<PaneBackground> {
         let Some(tab) = self.tabs.get(self.active) else { return Vec::new() };
         let visible = self.visible(tab);
-        let focused = tab.focused;
+        let focused = tab.focused();
         let per_pane = self.globals.bool("PerPaneBackgroundImage");
         let content = self.content_area();
         let shared = if per_pane { None } else { self.background_of(focused) };

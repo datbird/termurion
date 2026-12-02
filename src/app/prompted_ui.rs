@@ -453,11 +453,12 @@ impl App {
             let index = tab.layout.panes().iter().position(|x| *x == pane).unwrap_or(0);
             v.session.insert("termid", crate::session_env::termid(number, t, index, &pane.to_string()));
             v.tab.insert("id", tab.id.to_string());
+            v.tab.insert("currentSession", tab.focused().to_string());
             let own = if titles { self.tab_title_text(tab) } else { tab.title.clone() };
-            v.tab.insert("title", self.tmux_tab_label(tab.focused).or_else(|| own.clone().filter(|t| !t.is_empty())).unwrap_or_else(|| self.session_title(tab.focused)));
+            v.tab.insert("title", self.tmux_tab_label(tab.focused()).or_else(|| own.clone().filter(|t| !t.is_empty())).unwrap_or_else(|| self.session_title(tab.focused())));
             // A tmux tab's Edit Tab Title text is kept by the gateway (its `title` holds the
             // tmux window's name).
-            let tmux = self.tmux_window_of(tab.focused);
+            let tmux = self.tmux_window_of(tab.focused());
             // For a tmux tab the gateway keeps the evaluated text, so the "format" is that text.
             let (over, format) = match tmux {
                 Some((gw, win)) => {
@@ -472,7 +473,7 @@ impl App {
             v.tab.insert("window", guid.clone());
             v.tab_user = user_strings(self.api_vars.user(Scope::Tab, &tab.id.to_string()));
         }
-        let front = w.front.map(|t| t.focused);
+        let front = w.front.map(|t| t.focused());
         let over = match w.title {
             Some(f) if titles => Some(self.window_title_text(f, front)),
             other => other.map(str::to_string),
@@ -531,11 +532,11 @@ impl App {
     /// evaluated in the tab's scope; a tmux tab's (the tmux window's name) as it is.
     pub(super) fn tab_title_text(&self, t: &super::Tab) -> Option<String> {
         let format = t.title.as_deref()?;
-        if self.tmux_window_of(t.focused).is_some() {
+        if self.tmux_window_of(t.focused()).is_some() {
             return Some(format.to_string());
         }
         let lax = self.globals.bool("LaxNilPolicyInInterpolatedStrings");
-        Some(crate::wintitle::evaluate(format, &self.tab_title_lookup(t.focused), lax))
+        Some(crate::wintitle::evaluate(format, &self.tab_title_lookup(t.focused()), lax))
     }
 
     /// The tmux gateway and tmux window id of a tmux pane.

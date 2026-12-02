@@ -1018,7 +1018,7 @@ impl App {
         let made = self.open_window(event_loop, None);
         self.start_command_override = None;
         self.start_env_override = None;
-        let pane = made.ok().and_then(|_| self.tabs.get(self.active).map(|t| t.focused));
+        let pane = made.ok().and_then(|_| self.tabs.get(self.active).map(|t| t.focused()));
         if let Some(p) = pane {
             // Held open when the interpreter ends (no CloseOnTermination,
             // `iTermController.m:2189-2191`): it ends as No Action and is never restarted.

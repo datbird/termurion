@@ -54,7 +54,7 @@ impl App {
 
     /// Whether the user is looking at this pane (Termurion in front, its tab shown, focused).
     pub(super) fn looking_at(&self, pane: PaneId) -> bool {
-        self.focused && self.tabs.get(self.active).is_some_and(|t| t.focused == pane)
+        self.focused && self.tabs.get(self.active).is_some_and(|t| t.focused() == pane)
     }
 
     /// A bell from a program (`count` BELs of one burst) or a Ring Bell trigger (1).
@@ -139,7 +139,7 @@ impl App {
         if crate::bell_badge::clear_on(self.globals.bool("ClearBellIconAggressively")) != crate::bell_badge::ClearOn::Activation {
             return;
         }
-        if let Some(id) = self.tabs.get(self.active).map(|t| t.focused).filter(|_| self.focused)
+        if let Some(id) = self.tabs.get(self.active).map(|t| t.focused()).filter(|_| self.focused)
             && self.bell_icons.remove(&id) {
                 self.redraw();
             }

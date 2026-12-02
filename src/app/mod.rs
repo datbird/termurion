@@ -126,6 +126,7 @@ mod sleep_ui;
 mod menu;
 mod porthole_ui;
 mod prompted_ui;
+mod tab;
 mod tab_vars_app;
 mod triggers_ui;
 mod trigger_file_ui;
@@ -337,31 +338,7 @@ pub enum UserEvent {
     PwmGate(u64, Result<(), String>),
 }
 
-#[derive(Clone)]
-struct Tab {
-    /// Stable across moves, for the most-recently-used order.
-    id: u64,
-    layout: Layout,
-    focused: PaneId,
-    /// Maximize Active Pane: this pane fills the tab.
-    zoomed: Option<PaneId>,
-    /// Edit Tab Title's text, instead of the session title.
-    title: Option<String>,
-    /// Pinned tabs stay at the front of the bar (`PTS:355-416`).
-    pinned: bool,
-    /// The tab's group; its definition rides every member (`TABH:99-115`).
-    group: Option<crate::tab_groups::TabGroup>,
-    /// A tmux tab's window layout as tmux last sent it: what the tab draws at when it is smaller
-    /// than the area (the filler fills the rest, 13u Task 10).
-    tmux_node: Option<crate::tmux_layout::Node>,
-}
-
-impl Tab {
-    /// A tab with no title, not pinned and in no group.
-    pub(super) fn new(id: u64, layout: Layout, focused: PaneId) -> Tab {
-        Tab { id, layout, focused, zoomed: None, title: None, pinned: false, group: None, tmux_node: None }
-    }
-}
+use tab::Tab;
 
 /// A press whose pointer binding runs when the button comes up.
 struct PointerDown {
@@ -4444,7 +4421,7 @@ impl App {
         let session_bg = self
             .tabs
             .get(self.active)
-            .and_then(|t| self.panes.get(&t.focused))
+            .and_then(|t| self.panes.get(&t.focused()))
             .map_or_else(|| crate::palette::Palette::default().bg, |p| p.screen().palette.bg);
         let focused = self.focused && self.app_active;
         let float = |key: &str, default: f32| g.number(key).map_or(default, |v| v as f32);
@@ -4488,7 +4465,7 @@ impl App {
     /// under the dimming overlay, and Dim only text has no key, so both conditions hold.
     pub(super) fn divider_color(&self) -> crate::palette::Rgb {
         let bg = |id: PaneId| self.panes.get(&id).map(|p| p.screen().palette.bg);
-        let current = self.tabs.get(self.active).map(|t| t.focused);
+        let current = self.tabs.get(self.active).map(|t| t.focused());
         let decoration_bg = current.and_then(bg).unwrap_or_else(|| crate::palette::Palette::default().bg);
         let prominence = self.globals.number("MinimalSplitPaneDividerProminence").map_or(0.15, |v| v as f32);
         let panes: Vec<(PaneId, crate::palette::Rgb)> = self.tabs.iter().flat_map(|t| t.layout.panes()).filter_map(|id| bg(id).map(|c| (id, c))).collect();
@@ -4510,8 +4487,8 @@ impl App {
     /// is `self.focused`.
     fn pane_dim(&self, tab: &Tab, id: PaneId, bview: &crate::broadcast::View) -> crate::dim::Dim {
         use crate::dim;
-        let (receives, current_receives) = dim::broadcast_inputs(&self.broadcast, bview, id, tab.focused);
-        let split = dim::inactive_split(self.globals.bool("DimInactiveSplitPanes"), id == tab.focused, receives, current_receives);
+        let (receives, current_receives) = dim::broadcast_inputs(&self.broadcast, bview, id, tab.focused());
+        let split = dim::inactive_split(self.globals.bool("DimInactiveSplitPanes"), id == tab.focused(), receives, current_receives);
         let background = dim::background(self.globals.bool("DimBackgroundWindows"), self.focused);
         dim::Dim { amount: dim::amount(split, background, self.dim_base()), only_text: self.globals.bool("DimOnlyText") }
     }
@@ -5265,7 +5242,7 @@ impl App {
     fn previous_dir(&self) -> Option<std::path::PathBuf> {
         // Through the guard (`new_session_dir` asks `pane_dir`): a framing pane's reported folder is
         // remote text (P10). The shell's own folder wins over a report that is behind it.
-        self.new_session_dir(self.tabs.get(self.active)?.focused)
+        self.new_session_dir(self.tabs.get(self.active)?.focused())
     }
 
     /// The Settings window on one page.
@@ -5815,7 +5792,7 @@ impl App {
             });
             // "New tabs open at end of tab bar": off puts it next to the current tab (`PT:12174`).
             let at = if self.globals.bool("AddNewTabAtEndOfTabs") || self.tabs.is_empty() { self.tabs.len() } else { (self.active + 1).min(self.tabs.len()) };
-            self.tabs.insert(at, Tab { title, ..Tab::new(self.next_tab_id, Layout::new(id), id) });
+            self.tabs.insert(at, Tab::titled(self.next_tab_id, Layout::new(id), id, title));
             self.next_tab_id += 1;
             self.active = at;
             self.check_alpha_surfaces();
@@ -5836,13 +5813,13 @@ impl App {
         if crate::replay::on_event(self.in_instant_replay(), crate::replay::ReplayEvent::Split) == crate::replay::Close::Refuse {
             return;
         }
-        let Some(target) = self.tabs.get(self.active).map(|t| t.focused) else { return };
+        let Some(target) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
         self.pane_move_event(pane_move_ui::PickEvent::NewSession { by_person });
         if self.tmux_split(target, axis == Axis::Row) {
             return;
         }
         let tab = &self.tabs[self.active];
-        let target_was_active = target == tab.focused;
+        let target_was_active = target == tab.focused();
         let area = self.content_area();
         let Some((_, rect)) = tab.layout.rects(area, self.gap()).into_iter().find(|(id, _)| *id == target) else { return };
         let half = match axis {
@@ -5856,15 +5833,14 @@ impl App {
         self.start_tab = None;
         if let Some(id) = started {
             let tab = &mut self.tabs[self.active];
-            tab.layout.split(target, axis, id);
+            tab.join(target, axis, id);
             if pane_nav_ui::focus_new_split(self.globals.bool("FocusFollowsMouse"), self.globals.bool("FocusNewSplitPaneWithFocusFollowsMouse"), target_was_active) {
-                self.tabs[self.active].focused = id;
+                self.tabs[self.active].set_focused(id);
             }
             self.tabs[self.active].zoomed = None;
             self.check_alpha_surfaces();
             self.apply_width_pins();
             self.relayout();
-            self.tab_session_joined(id);
         }
     }
 
@@ -6013,8 +5989,8 @@ impl App {
         if let Some(t) = self.tabs.iter().position(|t| t.layout.panes().contains(&id)) {
             let tab = &mut self.tabs[t];
             if tab.layout.remove(id) {
-                if tab.focused == id {
-                    tab.focused = tab.layout.panes()[0];
+                if tab.focused() == id {
+                    tab.set_focused(tab.layout.panes()[0]);
                 }
             } else {
                 let gone = self.tabs.remove(t);
@@ -6170,7 +6146,7 @@ impl App {
     }
 
     fn focused_pane(&mut self) -> Option<&mut Pane> {
-        let id = self.tabs.get(self.active)?.focused;
+        let id = self.tabs.get(self.active)?.focused();
         self.panes.get_mut(&id)
     }
 
@@ -6275,7 +6251,7 @@ impl App {
                 }
             }
             Action::ClosePane => {
-                if let Some(id) = self.tabs.get(self.active).map(|t| t.focused).filter(|_| self.layout_allowed(crate::winmodel::LayoutOp::ClosePane)).filter(|id| self.confirm_close(close_ui::Closing::Session(*id))) {
+                if let Some(id) = self.tabs.get(self.active).map(|t| t.focused()).filter(|_| self.layout_allowed(crate::winmodel::LayoutOp::ClosePane)).filter(|id| self.confirm_close(close_ui::Closing::Session(*id))) {
                     self.close_session_undoable(id, event_loop);
                 }
             }
@@ -6289,7 +6265,7 @@ impl App {
             Action::PrevTab if n > 0 => self.select_tab((self.active + n - 1) % n),
             Action::SelectTab(i) if i < n => self.select_tab(i),
             Action::Copy => {
-                if let Some(id) = self.tabs.get(self.active).map(|t| t.focused) {
+                if let Some(id) = self.tabs.get(self.active).map(|t| t.focused()) {
                     self.copy_selection(id);
                     // Termurion's copy chord is iTerm2's Cmd-C to the frustration detector.
                     self.frustration_copy(id);
@@ -6309,7 +6285,7 @@ impl App {
 
     fn focused_profile(&self) -> Option<&Profile> {
         let t = self.tabs.get(self.active)?;
-        self.panes.get(&t.focused).and_then(|p| self.store.get(&p.profile))
+        self.panes.get(&t.focused()).and_then(|p| self.store.get(&p.profile))
     }
 
     /// Runs `f` with the key routing inputs: the focused profile's map, the global map,
@@ -6422,7 +6398,7 @@ impl App {
     /// What a key sends to the terminal, with the focused profile's Keys options.
     fn key_bytes(&self, key: &Key, base: Option<&Key>, text: Option<&str>, keypad: bool) -> Option<Vec<u8>> {
         let t = self.tabs.get(self.active)?;
-        let (opts, mode) = self.key_options_of(t.focused)?;
+        let (opts, mode) = self.key_options_of(t.focused())?;
         keys::press_bytes_with(key, base, text, self.mods, self.alt_side, mode.contains(TermMode::APP_CURSOR), mode.contains(TermMode::APP_KEYPAD), keypad, &opts)
     }
 
@@ -7430,10 +7406,10 @@ impl App {
         if let Some(tab) = self.tabs.get(self.active) {
             let strips = self.tmux_filler(tab);
             if strips.iter().any(Option::is_some) {
-                let bg = self.panes.get(&tab.focused).map_or(palette_bg, |p| p.screen().palette.bg);
+                let bg = self.panes.get(&tab.focused()).map_or(palette_bg, |p| p.screen().palette.bg);
                 let black = self.full_screen() && self.globals.bool("UseBlackFillerColorForTmuxInFullScreen");
                 let color = scene::filler_color(bg, scene::filler_dark(bg), black);
-                let alpha = if see_through { alphas.iter().find(|(a, _)| *a == tab.focused).map_or(1.0, |(_, a)| *a) } else { 1.0 };
+                let alpha = if see_through { alphas.iter().find(|(a, _)| *a == tab.focused()).map_or(1.0, |(_, a)| *a) } else { 1.0 };
                 let color = if see_through { crate::transparency::premultiplied([color.r, color.g, color.b], alpha) } else { scene::rgba(color, 1.0) };
                 for rect in strips.into_iter().flatten() {
                     frame.quads.push(scene::Quad { rect, color });
@@ -7489,7 +7465,7 @@ impl App {
                         } else {
                             (scene::find_bar(&mut frame, &bar, row, self.pane_cell(id)), None)
                         };
-                        if id == tab.focused {
+                        if id == tab.focused() {
                             browser_find_drawn = frame.quads.get(frame.at(first_quad)).map(|q| (q.rect, mode_rect, old));
                         }
                     }
@@ -7524,13 +7500,13 @@ impl App {
                     let bg_alpha = if see_through { alphas.iter().find(|(a, _)| *a == id).map_or(1.0, |(_, a)| *a) } else { 1.0 };
                     let opaque_colors = see_through && self.store.get(&p.profile).is_some_and(|pr| pr.bool("Only The Default BG Color Uses Transparency"));
                     let dim = self.pane_dim(tab, id, &bview);
-                    let key_cursor = self.focused && id == tab.focused && p.at_password_prompt();
+                    let key_cursor = self.focused && id == tab.focused() && p.at_password_prompt();
                     let shade_alpha = self.globals.number("AlphaForDeselectedCommandShade").map_or(0.25, |a| (a as f32).clamp(0.0, 1.0));
                     let (inner, outer, stamp) = (self.text_rect(id, rect), self.text_outer(id, rect), self.stamp_column(id, rect));
                     let extend = self.globals.bool("ExtendBackgroundColorIntoMargins");
                     // An Auto Composer hides the terminal cursor and the rows it covers.
                     let cover = self.auto_composer_cover(id, rect);
-                    let look = self.cursor_look_for(id, self.focused && id == tab.focused, cover.is_none());
+                    let look = self.cursor_look_for(id, self.focused && id == tab.focused(), cover.is_none());
                     let reduce = self.store.get(&p.profile).is_some_and(|pr| pr.bool("Reduce Flicker"));
                     // One lock for the whole row read: the helpers above take their own.
                     let mut s = p.screen();
@@ -7597,13 +7573,13 @@ impl App {
                                 c.clear();
                             }
                             if defer {
-                                let focused = self.focused && id == tab.focused;
+                                let focused = self.focused && id == tab.focused();
                                 let mut copy = row_cache.as_mut().and_then(|c| c.copy.take()).unwrap_or_default();
                                 copy.take(&s, inner, cell, focused, &look, &draw, key_cursor, focused || frame.fx_unclaimed());
                                 copy.keep_highlights(Some(&hl));
                                 frame.defer(scene::Deferred::new(id, copy, row_cache.take(), inner, cell, focused, look, draw, face));
                             } else {
-                                scene::pane_with(&mut frame, &s, inner, cell, self.focused && id == tab.focused, &look, &draw, Some(&hl), face, row_cache.as_mut().filter(|_| draw.reuse_rows));
+                                scene::pane_with(&mut frame, &s, inner, cell, self.focused && id == tab.focused(), &look, &draw, Some(&hl), face, row_cache.as_mut().filter(|_| draw.reuse_rows));
                                 if let Some(c) = row_cache.as_mut() {
                                     c.end_frame();
                                 }
@@ -7703,7 +7679,7 @@ impl App {
                 // them is cut out.
                 overlay_drawn.extend(self.draw_composer(&mut frame, id, rect, cell));
                 overlay_drawn.extend(self.draw_completion(&mut frame, id, rect, cell).map(|r| (mouse::Overlay::Completion, r)));
-                if id == tab.focused
+                if id == tab.focused()
                     && let Some(text) = self.fps_overlay() {
                         fps_rect = scene::fps_meter(&mut frame, &text, self.text_rect(id, rect), cell);
                     }
@@ -7728,12 +7704,12 @@ impl App {
             self.find_old_buttons = browser_find_drawn.and_then(|d| d.2);
             // A pane whose status bar shows its find (a Search or Filter Tool) has no find bar; a
             // browser pane's was drawn above its page.
-            let bar_pane = self.visible(tab).into_iter().find(|(id, _)| *id == tab.focused).filter(|_| self.bar_find_host(tab.focused).is_none() && !self.is_browser_pane(tab.focused));
-            if let (Some((_, rect)), Some(f)) = (bar_pane, self.finds.get(&tab.focused).filter(|f| f.open)) {
+            let bar_pane = self.visible(tab).into_iter().find(|(id, _)| *id == tab.focused()).filter(|_| self.bar_find_host(tab.focused()).is_none() && !self.is_browser_pane(tab.focused()));
+            if let (Some((_, rect)), Some(f)) = (bar_pane, self.finds.get(&tab.focused()).filter(|f| f.open)) {
                 let count = if f.filter { "Filter".to_string() } else { f.results.label(self.globals.bool("SwapFindNextPrevious")) };
                 let mode = self.find_mode();
-                let restricted = self.panes.get_mut(&tab.focused).is_some_and(|p| find_ui::find_restricted(p.search_region().is_some(), f.filter, p.state().live.is_some()));
-                let palette_selection = self.panes.get(&tab.focused).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen().palette.selection);
+                let restricted = self.panes.get_mut(&tab.focused()).is_some_and(|p| find_ui::find_restricted(p.search_region().is_some(), f.filter, p.state().live.is_some()));
+                let palette_selection = self.panes.get(&tab.focused()).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen().palette.selection);
                 let bar = scene::FindBar { query: &f.query, count: &count, mode: mode.label(), error: f.error.is_some(), notice: restricted.then_some(crate::cmdsel::NOTICE), progress: f.progress, selection: palette_selection };
                 let first_quad = frame.mark(scene::List::Quads);
                 let (mode_rect, old) = if self.dropdown_views.old_style() {
@@ -7977,7 +7953,7 @@ impl App {
         let fx_cell = self.focused_id().map_or_else(|| self.cell(), |id| self.pane_cell(id));
         // Render plugins: the focused pane's Enter and done signals (done fires on quiet here).
         let signals_on = self.gpu.as_ref().and_then(|g| g.fx.as_ref()).is_some_and(|f| f.signals);
-        let fx_signals = self.tabs.get(self.active).map(|t| t.focused).and_then(|id| self.panes.get_mut(&id)).filter(|_| signals_on).map(|p| {
+        let fx_signals = self.tabs.get(self.active).map(|t| t.focused()).and_then(|id| self.panes.get_mut(&id)).filter(|_| signals_on).map(|p| {
             p.fx_signal.tick(Instant::now());
             p.fx_signal.clone()
         });
@@ -8553,6 +8529,8 @@ impl ApplicationHandler<UserEvent> for App {
 
     /// Runs the cursor blink when the focused pane's profile asks for it.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        // Focus and join notes from this turn's events (a flag-free read when there are none).
+        self.flush_tab_vars();
         // The next paint is outside a drag: it only draws.
         self.waits += 1;
         if self.fx_wake_pass(event_loop) {
@@ -8637,7 +8615,7 @@ impl ApplicationHandler<UserEvent> for App {
         let cockpit_due = self.cockpit_tick();
         // Menu checks that follow the current tab and pane (broadcast input) refresh when
         // either changes.
-        let key = (self.current_window(), self.active, self.tabs.get(self.active).map(|t| t.focused));
+        let key = (self.current_window(), self.active, self.tabs.get(self.active).map(|t| t.focused()));
         // A tab or pane change inside the window (not a switch of windows) moves the
         // composer's keyboard.
         let focus_key = (key.1, key.2);
@@ -9005,7 +8983,7 @@ impl ApplicationHandler<UserEvent> for App {
                         win.fonts = g.win.renderer().installed_families();
                     }
                     // The focused pane is locked only while the preview reads it.
-                    let (panes, focused) = (&self.panes, self.tabs.get(self.active).map(|t| t.focused));
+                    let (panes, focused) = (&self.panes, self.tabs.get(self.active).map(|t| t.focused()));
                     let preview = |rules: &crate::fx_profile::FxRules| focused.and_then(|id| panes.get(&id)).map(|p| crate::settings_fx_profiles::preview(&p.screen(), rules));
                     let edit = win.redraw(&mut self.store, &mut self.globals, &mut self.snippets, &mut self.fx_profiles, &preview);
                     let fx_actions = std::mem::take(&mut win.fx_actions);

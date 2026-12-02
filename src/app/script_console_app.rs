@@ -237,8 +237,8 @@ impl App {
                 }
                 Some(*p)
             }
-            Object::Tab(t) => ids.tab_window(*t).and_then(|k| self.window_id_of_key(k)).filter(|id| self.enter(*id)).and_then(|_| self.tabs.iter().find(|x| x.id == *t).map(|x| x.focused)),
-            Object::Window(guid) => ids.window_key(guid).and_then(|k| self.window_id_of_key(k)).filter(|id| self.enter(*id)).and_then(|_| self.tabs.get(self.active).map(|x| x.focused)),
+            Object::Tab(t) => ids.tab_window(*t).and_then(|k| self.window_id_of_key(k)).filter(|id| self.enter(*id)).and_then(|_| self.tabs.iter().find(|x| x.id == *t).map(|x| x.focused())),
+            Object::Window(guid) => ids.window_key(guid).and_then(|k| self.window_id_of_key(k)).filter(|id| self.enter(*id)).and_then(|_| self.tabs.get(self.active).map(|x| x.focused())),
             Object::App | Object::Buried => None,
         };
         if let Some(p) = pane.filter(|p| self.panes.contains_key(p)) {

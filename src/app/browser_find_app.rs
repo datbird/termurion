@@ -755,7 +755,7 @@ mod tests {
         assert!(place.contains("self.browser_web_rect(id, r)"), "the view is placed in the same rectangle");
         let m = prod(include_str!("mod.rs"));
         assert!(m.contains("self.browser_split(id, rect).0") && m.contains("scene::find_strip(&mut frame, row)") && m.contains("scene::find_bar(&mut frame, &bar, row, self.pane_cell(id))"), "the scene draws the bar at the strip row");
-        assert!(m.contains("&& !self.is_browser_pane(tab.focused)"), "the terminal's bar block skips a browser pane");
+        assert!(m.contains("&& !self.is_browser_pane(tab.focused())"), "the terminal's bar block skips a browser pane");
         // Only the strip's own call sites cut it: the status bar's Search Tool needs none.
         assert!(overlay.contains("self.bar_find_host(id).is_none()"));
     }

@@ -51,9 +51,27 @@ impl App {
         crate::api_vars::scope_values(&v, crate::api_vars::Scope::Session).into_iter().filter(|(k, _)| k.starts_with("tab.")).map(|(k, v)| (k, text_of(&v))).collect()
     }
 
+    /// Runs what the tabs noted since the last pass: a focus or title change checks its tab, a
+    /// session that joined one gets the join. Called once per request batch and per loop turn,
+    /// so a flood of title writes is one compare, not one per write. One thread-local read
+    /// when nothing is noted.
+    pub(super) fn flush_tab_vars(&mut self) {
+        if !super::tab::has_notes() {
+            return;
+        }
+        let (changed, joined) = super::tab::take_notes();
+        for pane in changed {
+            self.tab_vars_check(pane);
+        }
+        for pane in joined {
+            self.tab_session_joined(pane);
+        }
+    }
+
     /// Whether any session watches a tab variable. Run when triggers are loaded, never per write.
     pub(super) fn note_tab_watchers(&mut self) {
         self.tab_watchers = self.panes.values().any(|p| p.own().watches_tab_vars());
+        super::tab::set_watched(self.tab_watchers);
         if !self.tab_watchers {
             self.tab_var_seen.clear();
         }
@@ -94,10 +112,9 @@ impl App {
         if !self.tab_watchers || !self.panes.get(&pane).is_some_and(|p| p.own().watches_tab_vars()) {
             return;
         }
+        let Some((tab, _)) = self.tab_holding(pane) else { return };
         let now = self.tab_snapshot(pane);
-        if let Some((tab, _)) = self.tab_holding(pane) {
-            self.tab_var_seen.entry(tab).or_insert_with(|| now.clone());
-        }
+        self.tab_var_seen.entry(tab).or_insert_with(|| now.clone());
         if let Some(p) = self.panes.get_mut(&pane) {
             let mut s = p.own_mut();
             for (path, value) in now {
@@ -182,20 +199,63 @@ mod tests {
         assert_eq!(alerts(&mut s), vec!["mode 7"], "only the path it watches");
     }
 
-    /// Every writer of a tab variable asks for the compare, and the compare starts with a flag.
+    /// A focus change (a close, a click, a script) is a `set_focused`: it notes the session once,
+    /// and the check then sees `tab.currentSession` move.
     #[test]
-    fn the_tab_variable_writers_check_for_a_trigger() {
-        let src = |f: &str, from: &str| -> String { f[f.find(from).unwrap_or_else(|| panic!("{from}"))..].chars().take(2500).collect() };
-        assert!(src(include_str!("requests_ui.rs"), "fn share_window_title(").contains("self.tab_vars_check(pane);"));
-        assert!(src(include_str!("triggers_ui.rs"), "TriggerRequest::SetTitle(title)").contains("self.tab_vars_check(pane);"));
-        assert!(src(include_str!("windows_ui.rs"), "fn apply_tab_title(").contains("self.tab_vars_check(first);"));
-        assert!(src(include_str!("jobs_ui.rs"), "fn jobs_changed(").contains("self.tab_vars_check(id);"));
-        assert!(src(include_str!("pane_nav_ui.rs"), "fn focus_stamped(").contains("self.tab_vars_check(pane);"));
-        assert!(src(include_str!("pane_nav_ui.rs"), "fn focus_quietly(").contains("self.tab_vars_check(pane);"));
-        assert!(src(include_str!("api_requests.rs"), "fn api_variable(").contains("self.tab_vars_check(first);"));
-        assert!(src(include_str!("mod.rs"), "fn split_as(").contains("self.tab_session_joined(id);"));
-        assert!(include_str!("api_requests.rs").contains("self.tab_session_joined(id);"));
-        let check = src(include_str!("tab_vars_app.rs"), "pub(super) fn tab_vars_check(");
-        assert!(check[..check.find("let Some").unwrap()].contains("if !self.tab_watchers"), "one flag test first");
+    fn a_trigger_on_the_current_session_fires_when_the_focus_moves() {
+        let mut s = Screen::new(40, 4);
+        s.set_triggers(vec![watching("tab.currentSession", "now \\(matches[0])")], TriggerPrefs { interpolated: true, ..Default::default() });
+        let mut seen = std::collections::HashMap::new();
+        step(&mut seen, 3, vars(&[("tab.currentSession", "6"), ("tab.title", "t")]));
+        // The close of pane 6 hands the focus to pane 5.
+        let moved = step(&mut seen, 3, vars(&[("tab.currentSession", "5"), ("tab.title", "t")]));
+        deliver(&mut s, moved);
+        assert_eq!(alerts(&mut s), vec!["now 5"]);
+    }
+
+    #[test]
+    fn tab_notes_come_from_the_setter_and_the_join_for_a_trigger() {
+        use super::super::tab::{set_watched, take_notes, Tab};
+        use crate::layout::{Axis, Layout};
+        set_watched(true);
+        let mut t = Tab::new(1, Layout::new(5), 5);
+        t.set_focused(5);
+        assert_eq!(take_notes(), (vec![], vec![5]), "a tab's first session joined; an unchanged focus notes nothing");
+        assert!(t.join(5, Axis::Row, 6), "a split session joins");
+        t.set_focused(6);
+        t.set_focused(6);
+        assert_eq!(take_notes(), (vec![6], vec![6]));
+        // A pane moved into another tab joins through the same function.
+        let mut other = Tab::new(2, Layout::new(7), 7);
+        take_notes();
+        assert!(other.join_at(7, Axis::Column, 8, true, 0.5));
+        assert_eq!(take_notes(), (vec![], vec![8]));
+        // With nothing watching, nothing is kept.
+        set_watched(false);
+        t.set_focused(5);
+        assert!(t.join(5, Axis::Row, 9));
+        assert_eq!(take_notes(), (vec![], vec![]));
+    }
+
+    /// The class: no code outside `Tab` puts a session into a layout or reads the focus field.
+    #[test]
+    fn no_trigger_tab_write_bypasses_the_tab_methods() {
+        for (name, text) in [("mod.rs", include_str!("mod.rs")), ("api_requests.rs", include_str!("api_requests.rs")), ("bury_ui.rs", include_str!("bury_ui.rs")), ("undo_ui.rs", include_str!("undo_ui.rs")), ("pane_move_ui.rs", include_str!("pane_move_ui.rs")), ("workgroup_app.rs", include_str!("workgroup_app.rs"))] {
+            let code = text.split("#[cfg(test)]").next().unwrap();
+            assert!(!code.contains(".layout.split(") && !code.contains(".layout.split_at("), "{name}");
+        }
+    }
+
+    /// An empty variable name watches nothing (iTerm2 skips such a trigger).
+    #[test]
+    fn a_trigger_with_no_variable_name_watches_nothing() {
+        let mut s = Screen::new(40, 4);
+        let mut named = watching("", "empty");
+        named.extra.clear();
+        s.set_triggers(vec![watching("", "empty"), named], TriggerPrefs::default());
+        assert!(!s.watches_tab_vars());
+        s.tab_variable_changed("tab.title", "x".into());
+        s.set_user_var("x", "1".into());
+        assert!(alerts(&mut s).is_empty());
     }
 }

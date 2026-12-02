@@ -907,7 +907,7 @@ impl App {
         let made = self.open_window(event_loop, None);
         self.start_command_override = None;
         self.start_dir_override = None;
-        made.ok().and_then(|_| self.tabs.get(self.active).map(|t| t.focused))
+        made.ok().and_then(|_| self.tabs.get(self.active).map(|t| t.focused()))
     }
 
     /// A git command's session ended (its completion, `GIT:628-631`): its owner's status clears

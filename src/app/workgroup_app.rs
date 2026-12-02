@@ -531,7 +531,7 @@ impl App {
             Place::Split { parent, vertical, before, fraction } => {
                 let axis = if vertical { Axis::Row } else { Axis::Column };
                 let at = self.tabs.iter().position(|t| t.layout.panes().contains(&parent)).unwrap_or(t);
-                if !self.tabs[at].layout.split_at(parent, axis, id, before, fraction as f32) {
+                if !self.tabs[at].join_at(parent, axis, id, before, fraction as f32) {
                     self.workgroups.to_close.push(id);
                     return Made::Failed;
                 }
@@ -834,8 +834,8 @@ impl App {
         let swapped = match self.tabs.iter().position(|t| t.layout.panes().contains(&from)) {
             Some(t) if self.tabs[t].layout.replace(from, to) => {
                 let tab = &mut self.tabs[t];
-                if tab.focused == from {
-                    tab.focused = to;
+                if tab.focused() == from {
+                    tab.set_focused(to);
                 }
                 if tab.zoomed == Some(from) {
                     tab.zoomed = Some(to);
@@ -965,7 +965,7 @@ impl App {
     /// Shell > Workgroups: the workgroups above the separator, checked for the current one, and
     /// Exit Workgroup enabled in a workgroup. The separator is out while there are none.
     pub(super) fn refresh_workgroups_menu(&mut self) {
-        let focused = self.tabs.get(self.active).map(|t| t.focused).filter(|p| self.panes.contains_key(p));
+        let focused = self.tabs.get(self.active).map(|t| t.focused()).filter(|p| self.panes.contains_key(p));
         let facts = focused.and_then(|p| self.workgroup_facts(p));
         let entries = run::menu_entries(&self.workgroup_model.workgroups, facts.as_ref().map(|(i, g, l)| (i.as_str(), g.as_str(), *l)), focused.is_some(), false);
         let in_workgroup = facts.is_some();
@@ -1004,7 +1004,7 @@ impl App {
     /// A pick from Shell > Workgroups. False for other ids.
     pub(super) fn workgroup_picked(&mut self, id: &str) -> bool {
         let Some(wid) = id.strip_prefix(run::MENU_ID) else { return false };
-        if let Some(pane) = self.tabs.get(self.active).map(|t| t.focused) {
+        if let Some(pane) = self.tabs.get(self.active).map(|t| t.focused()) {
             self.enter_workgroup(wid, pane, Mechanism::Menu);
         }
         true

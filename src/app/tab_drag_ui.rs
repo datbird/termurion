@@ -436,7 +436,7 @@ impl App {
             return;
         }
         let moving = self.take_tab(from);
-        let gateway = self.tmux_of(moving.focused).map(|(gw, _, _)| gw);
+        let gateway = self.tmux_of(moving.focused()).map(|(gw, _, _)| gw);
         // Its browser views move to `dest` before this window can close (final review I4).
         self.browser_views_follow(&moving.layout.panes(), dest);
         if self.tabs.is_empty() {
@@ -490,7 +490,7 @@ impl App {
         let Some(source) = self.current_window() else { return };
         let mut tab = self.take_tab(from);
         tab.group = None;
-        let gateway = self.tmux_of(tab.focused).map(|(gw, _, _)| gw);
+        let gateway = self.tmux_of(tab.focused()).map(|(gw, _, _)| gw);
         if !self.tabs.is_empty() {
             self.active = crate::close_rules::active_after_close(self.active, from, self.tabs.len(), self.globals.bool("MoveLeftAfterClosingTab"));
             self.expand_selected_group();
@@ -578,7 +578,7 @@ impl App {
             }
         }
         self.active = stay.and_then(|a| self.tabs.iter().position(|t| t.id == a)).unwrap_or(0);
-        let mut gateways: Vec<PaneId> = moving.iter().filter_map(|t| self.tmux_of(t.focused).map(|(gw, _, _)| gw)).collect();
+        let mut gateways: Vec<PaneId> = moving.iter().filter_map(|t| self.tmux_of(t.focused()).map(|(gw, _, _)| gw)).collect();
         gateways.sort_unstable();
         gateways.dedup();
         Some((moving, gateways))

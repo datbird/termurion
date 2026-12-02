@@ -215,7 +215,7 @@ impl App {
         let Some(key) = self.windows.current() else { return };
         // The keyboard may be in a web view: WebView2 raises its own UI Automation focus then (B7).
         let web_held = self.web_focus_held.is_some() && self.web_focus_held == self.current_window();
-        let target = access_target(self.focused, web_held, self.tabs.get(self.active).is_some_and(|t| self.is_browser_pane(t.focused)), ()).and_then(|()| self.tabs.get(self.active).map(|t| (key, t.focused)));
+        let target = access_target(self.focused, web_held, self.tabs.get(self.active).is_some_and(|t| self.is_browser_pane(t.focused())), ()).and_then(|()| self.tabs.get(self.active).map(|t| (key, t.focused())));
         if target == self.access_focus_sent {
             return;
         }
@@ -241,7 +241,7 @@ impl App {
         let Some((title, (wx, wy), size)) = self.gpu.as_ref().map(|g| (g.window.title(), g.window.inner_position().map_or((0, 0), |p| (p.x, p.y)), g.window.inner_size())) else { return };
         let tab = self.tabs.get(self.active);
         let shown: Vec<(PaneId, crate::layout::Rect)> = tab.map(|t| self.visible(t)).unwrap_or_default().into_iter().filter(|(id, _)| self.panes.contains_key(id)).collect();
-        let tab_focus = tab.map(|t| t.focused);
+        let tab_focus = tab.map(|t| t.focused());
         let mut signals: Vec<(PaneId, Signal)> = Vec::with_capacity(shown.len());
         for (id, r) in &shown {
             let p = &self.panes[id];

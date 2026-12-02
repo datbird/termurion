@@ -332,7 +332,7 @@ impl App {
     pub(super) fn context_picked(&mut self, id: &str, event_loop: &ActiveEventLoop) -> bool {
         let Some(item) = id.strip_prefix(CTX_ID) else { return false };
         let Some(pend) = self.ctx_pending.take() else { return true };
-        let focused = self.tabs.get(self.active).map(|t| t.focused);
+        let focused = self.tabs.get(self.active).map(|t| t.focused());
         let in_tab = self.tabs.get(self.active).is_some_and(|t| t.layout.panes().contains(&pend.pane));
         match ctx_pick(id, pend.pane, focused, in_tab) {
             CtxPick::Gone => {}
@@ -345,15 +345,15 @@ impl App {
                 // The command acts on the menu's pane: it takes the focus for the command, and
                 // the pane that had it gets it back (iTerm2 never moves it, `CMH:542-547`).
                 if let (Some(pane), Some(t)) = (focus, self.tabs.get_mut(self.active)) {
-                    t.focused = pane;
+                    t.set_focused(pane);
                     self.refresh_route();
                 }
                 if let Some(item) = crate::menus::by_id(&id) {
                     self.run_command(item, event_loop);
                 }
-                let back = self.tabs.get(self.active).and_then(|t| restore_focus(restore, pend.pane, t.layout.panes().contains(&pend.pane), t.focused, t.zoomed.is_some(), |p| t.layout.panes().contains(&p)));
+                let back = self.tabs.get(self.active).and_then(|t| restore_focus(restore, pend.pane, t.layout.panes().contains(&pend.pane), t.focused(), t.zoomed.is_some(), |p| t.layout.panes().contains(&p)));
                 if let (Some(pane), Some(t)) = (back, self.tabs.get_mut(self.active)) {
-                    t.focused = pane;
+                    t.set_focused(pane);
                     self.refresh_route();
                 }
             }

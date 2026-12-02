@@ -91,7 +91,7 @@ impl App {
 
     /// The pane `offset` places from the tab's focus in the one order, wrapping.
     pub(super) fn pane_in_order(&self, tab: &Tab, offset: isize) -> Option<PaneId> {
-        pane_order::step(&self.ordered_panes(tab), tab.focused, offset)
+        pane_order::step(&self.ordered_panes(tab), tab.focused(), offset)
     }
 
     /// The pane a number key picks (9 is the last pane).
@@ -104,8 +104,8 @@ impl App {
     pub(super) fn pane_in_direction(&self, tab: &Tab, dir: Dir) -> Option<PaneId> {
         let (area, margin) = (self.pane_area_for(tab), self.scale());
         let activity = |id: PaneId| self.panes.get(&id).map_or(0, |p| p.activity);
-        let adjacent = tab.layout.adjacent(tab.focused, dir, area, self.gap(), margin);
-        let wrap = if adjacent.is_empty() { tab.layout.wraparound(tab.focused, dir, area, self.gap(), margin) } else { Vec::new() };
+        let adjacent = tab.layout.adjacent(tab.focused(), dir, area, self.gap(), margin);
+        let wrap = if adjacent.is_empty() { tab.layout.wraparound(tab.focused(), dir, area, self.gap(), margin) } else { Vec::new() };
         pick_direction(&adjacent, &wrap, self.globals.bool("WrapFocus"), &activity)
     }
 
@@ -113,7 +113,7 @@ impl App {
     /// directional pick, new split and API select stamps; quiet moves record themselves).
     pub(super) fn sync_pane_activity(&mut self) {
         for i in 0..self.tabs.len() {
-            let (tab_id, focused) = (self.tabs[i].id, self.tabs[i].focused);
+            let (tab_id, focused) = (self.tabs[i].id, self.tabs[i].focused());
             if let Some(stamps) = activity_step(self.pane_seen.get(&tab_id).copied(), focused, self.activity_seq) {
                 for (id, n) in stamps {
                     if let Some(p) = self.panes.get_mut(&id) {
@@ -135,28 +135,25 @@ impl App {
     /// as last use (13j P21, never `focus_quietly`). A locked pane takes focus like any other.
     pub(super) fn focus_stamped(&mut self, pane: PaneId) {
         let Some(t) = self.tabs.get_mut(self.active) else { return };
-        if t.focused != pane {
+        if t.focused() != pane {
             self.dead_key.clear();
         }
-        t.focused = pane;
+        t.set_focused(pane);
         self.refresh_route();
-        // The tab's title is the focused session's.
-        self.tab_vars_check(pane);
     }
 
     /// Focuses a pane without a stamp (iTerm2's `updateActivityCounter:NO`): the tab's focus
     /// changes, a zoomed tab unzooms, and the pane is recorded as seen.
     pub(super) fn focus_quietly(&mut self, tab: usize, pane: PaneId) {
         let Some(t) = self.tabs.get_mut(tab) else { return };
-        if t.focused != pane {
+        if t.focused() != pane {
             self.dead_key.clear();
         }
-        t.focused = pane;
+        t.set_focused(pane);
         t.zoomed = None;
         let id = t.id;
         self.pane_seen.insert(id, pane);
         self.refresh_route();
-        self.tab_vars_check(pane);
     }
 }
 
@@ -188,7 +185,7 @@ impl App {
     pub(super) fn draw_active_border(&self, frame: &mut scene::Frame, tab: &Tab, id: PaneId, rect: Rect) {
         let Some(profile) = self.panes.get(&id).and_then(|p| self.store.get(&p.profile)) else { return };
         let dark = self.dark();
-        if !shows_border(profile.bool_for("Use Active Pane Border", dark), id == tab.focused) {
+        if !shows_border(profile.bool_for("Use Active Pane Border", dark), id == tab.focused()) {
             return;
         }
         let color = profile.color_for("Active Pane Border Color", dark);
@@ -253,7 +250,7 @@ mod tests {
         assert!(app.contains("focus_new_split("), "split uses the rule");
         assert!(api.contains("focus_new_split("), "the API split uses the rule");
         // PT:11364: the target must be the window's CURRENT tab's active pane, not a background tab's.
-        assert!(api.contains("index == self.active && self.tabs[index].focused == target"), "an API split of a background tab keeps its focus");
+        assert!(api.contains("index == self.active && self.tabs[index].focused() == target"), "an API split of a background tab keeps its focus");
     }
 
     #[test]

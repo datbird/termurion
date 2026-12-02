@@ -74,8 +74,8 @@ impl App {
             .filter(|k| windows.iter().any(|(w, _, _)| w == k))
             .and_then(|k| self.window_tabs(k))
             .and_then(|(tabs, a)| tabs.get(a))
-            .filter(|t| t.layout.panes().contains(&t.focused))
-            .map(|t| t.focused);
+            .filter(|t| t.layout.panes().contains(&t.focused()))
+            .map(|t| t.focused());
         Snapshot {
             windows,
             buried: self.buried.items().into_iter().map(|(p, _)| p).collect(),
@@ -198,7 +198,7 @@ impl App {
         for tab in tabs {
             let first = self.api_ids().windows.iter().flat_map(|(_, _, t)| t.iter()).find(|(t, _)| t.to_string() == tab).and_then(|(_, p)| p.first().copied());
             if let Some(first) = first {
-                self.tab_vars_check(first);
+                super::tab::note_changed(first);
             }
         }
         // Titles and status bars may interpolate them.
@@ -341,7 +341,7 @@ impl App {
                     if t.zoomed.is_some() {
                         t.zoomed = Some(pane);
                     }
-                    t.focused = pane;
+                    t.set_focused(pane);
                 }
                 self.relayout();
             }
@@ -542,7 +542,7 @@ impl App {
                 if self.tabs.len() == count {
                     return None;
                 }
-                let pane = self.tabs.last()?.focused;
+                let pane = self.tabs.last()?.focused();
                 if select {
                     // In front within Termurion, never activating it (iTerm2's CreateTab sets
                     // canActivate NO and makes the window key only, `H:2489-2498`).
@@ -558,7 +558,7 @@ impl App {
         match self.open_window(event_loop, Some(guid)) {
             Ok(w) => {
                 self.last_window = Some(w);
-                Some((w, self.tabs.first()?.focused))
+                Some((w, self.tabs.first()?.focused()))
             }
             Err(e) => {
                 self.banners.set("window", format!("Could not open a window: {e}"));
@@ -638,19 +638,18 @@ impl App {
         (self.start_object, self.start_from) = (crate::start_dir::Object::Tab, None);
         self.start_tab = None;
         let Some(id) = started else { return SplitResult::Refused };
-        let focus = super::pane_nav_ui::focus_new_split(self.globals.bool("FocusFollowsMouse"), self.globals.bool("FocusNewSplitPaneWithFocusFollowsMouse"), index == self.active && self.tabs[index].focused == target);
+        let focus = super::pane_nav_ui::focus_new_split(self.globals.bool("FocusFollowsMouse"), self.globals.bool("FocusNewSplitPaneWithFocusFollowsMouse"), index == self.active && self.tabs[index].focused() == target);
         let tab = &mut self.tabs[index];
-        tab.layout.split(target, axis, id);
+        tab.join(target, axis, id);
         if before {
             tab.layout.swap(target, id);
         }
         if focus {
-            tab.focused = id;
+            tab.set_focused(id);
         }
         tab.zoomed = None;
         self.apply_width_pins();
         self.relayout();
-        self.tab_session_joined(id);
         SplitResult::Made(id)
     }
 
@@ -1079,7 +1078,7 @@ impl App {
         if !api_layout::isomorphic(&before, &requested) {
             return Status::WrongTree;
         }
-        if t.zoomed.is_some() || self.panes.get(&t.focused).is_some_and(|p| p.tmux_io().is_some()) {
+        if t.zoomed.is_some() || self.panes.get(&t.focused()).is_some_and(|p| p.tmux_io().is_some()) {
             return Status::Ok;
         }
         // Every grid as it is now: nothing to change, so leave the panes and the window alone
@@ -1160,7 +1159,7 @@ impl App {
             }
             let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { continue };
             let moving = self.take_tab(at);
-            if let Some((gw, _, _)) = self.tmux_of(moving.focused)
+            if let Some((gw, _, _)) = self.tmux_of(moving.focused())
                 && !gateways.contains(&gw) {
                     gateways.push(gw);
                 }
@@ -1632,9 +1631,9 @@ impl Objects for ApiObjects<'_> {
             Scope::Session => id.parse::<PaneId>().ok(),
             Scope::Tab => id.parse::<u64>().ok().and_then(|t| {
                 let (tabs, _) = app.window_tabs(self.ids.tab_window(t)?)?;
-                tabs.iter().find(|x| x.id == t).map(|x| x.focused)
+                tabs.iter().find(|x| x.id == t).map(|x| x.focused())
             }),
-            Scope::Window => self.ids.window_key(id).and_then(|k| app.window_tabs(k)).and_then(|(tabs, a)| tabs.get(a)).map(|t| t.focused),
+            Scope::Window => self.ids.window_key(id).and_then(|k| app.window_tabs(k)).and_then(|(tabs, a)| tabs.get(a)).map(|t| t.focused()),
             Scope::App => app.panes.keys().next().copied(),
         };
         let vars = pane.map(|p| app.variables_with(p, self.selection)).unwrap_or_default();

@@ -166,8 +166,8 @@ impl App {
         let Some(group) = self.session_hotkey_ids.get(index) else { return };
         let group: Vec<PaneId> = group.iter().copied().filter(|p| self.panes.contains_key(p)).collect();
         let fg = hotkey_ui::foreground();
-        let mut windows = vec![(self.hwnd() == Some(fg), self.tabs.get(self.active).map(|t| t.focused))];
-        windows.extend(self.windows.parked().map(|(_, s)| (s.gpu.as_ref().and_then(|g| menu::hwnd_of(&g.window)) == Some(fg), s.active_tab().map(|t| t.focused))));
+        let mut windows = vec![(self.hwnd() == Some(fg), self.tabs.get(self.active).map(|t| t.focused()))];
+        windows.extend(self.windows.parked().map(|(_, s)| (s.gpu.as_ref().and_then(|g| menu::hwnd_of(&g.window)) == Some(fg), s.active_tab().map(|t| t.focused()))));
         let (first, background) = session_hotkeys::focus_state(&windows);
         if let Some(pane) = session_hotkeys::pick(&group, first, &background) {
             self.reveal_pane(pane);

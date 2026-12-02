@@ -934,7 +934,7 @@ mod tests {
         let b = include_str!("browser_app.rs");
         let press = &b[b.find("pub(super) fn browser_toolbar_press").unwrap()..];
         assert!(press.find("self.picker_press(x, y)").unwrap() < press.find("self.picker_covers(pane) && bar.contains(x, y)").unwrap());
-        assert!(press.find("self.picker_covers(pane)").unwrap() < press.find("t.focused = pane").unwrap());
+        assert!(press.find("self.picker_covers(pane)").unwrap() < press.find("t.set_focused(pane)").unwrap());
         let key = &b[b.find("pub(super) fn browser_key").unwrap()..];
         assert!(key.find("picker_cover_key(pane, ev)").unwrap() < key.find("b.bar.keys").unwrap());
     }

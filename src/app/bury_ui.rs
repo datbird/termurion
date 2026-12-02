@@ -51,8 +51,8 @@ impl App {
         let name = self.session_title(id);
         let tabref = &mut self.tabs[t];
         if tabref.layout.remove(id) {
-            if tabref.focused == id {
-                tabref.focused = tabref.layout.panes()[0];
+            if tabref.focused() == id {
+                tabref.set_focused(tabref.layout.panes()[0]);
             }
             if tabref.zoomed == Some(id) {
                 tabref.zoomed = None;
@@ -100,9 +100,9 @@ impl App {
             Restore::InTab(_, tab) => {
                 if let Some(i) = self.tabs.iter().position(|t| t.id == tab) {
                     let t = &mut self.tabs[i];
-                    let f = t.focused;
-                    t.layout.split(f, Axis::Row, id);
-                    t.focused = id;
+                    let f = t.focused();
+                    t.join(f, Axis::Row, id);
+                    t.set_focused(id);
                     self.select_tab(i);
                 }
                 self.relayout();

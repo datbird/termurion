@@ -716,7 +716,7 @@ mod tests {
     fn tab_indexing_is_guarded_while_resident() {
         let m = production(MOD);
         let split = body(m, "split_as");
-        assert!(split.contains("let Some(target) = self.tabs.get(self.active).map(|t| t.focused) else { return };"));
+        assert!(split.contains("let Some(target) = self.tabs.get(self.active).map(|t| t.focused()) else { return };"));
         assert_eq!(m.matches("tabs[self.active]").count(), split.matches("tabs[self.active]").count(), "every index sits behind split_as's guard");
         assert!(m.contains("let Some(tab) = self.tabs.get_mut(self.active) else { return };"), "the divider drag is guarded");
         assert_eq!(production(include_str!("menu.rs")).matches("tabs[self.active]").count(), 0, "menu.rs indexes no tab");

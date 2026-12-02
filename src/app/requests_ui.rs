@@ -252,7 +252,7 @@ impl App {
     fn reveal(&mut self, pane: PaneId) {
         if let Some(t) = self.tabs.iter().position(|t| t.layout.panes().contains(&pane)) {
             self.select_tab(t);
-            self.tabs[t].focused = pane;
+            self.tabs[t].set_focused(pane);
         }
         self.bring_forward();
         if let Some(hwnd) = self.hwnd() {
@@ -321,8 +321,8 @@ impl App {
         }
         self.tools_changed();
         self.redraw();
-        // The tab's title follows the session's.
-        self.tab_vars_check(pane);
+        // The tab's title follows the session's: checked once for the batch.
+        super::tab::note_changed(pane);
     }
 
     fn set_window_frame(&mut self, pane: PaneId, x: f64, y: f64, w: f64, h: f64) {
@@ -389,7 +389,7 @@ impl App {
     pub(super) fn tab_look(&self, t: &Tab) -> scene::TabLook {
         use crate::tabstatus;
         // Edit Tab Title's (or the profile's) title evaluated; an empty one shows the session's.
-        let title = crate::tab_layout::tab_title(self.tmux_tab_label(t.focused), self.tab_title_text(t), || self.session_title(t.focused));
+        let title = crate::tab_layout::tab_title(self.tmux_tab_label(t.focused()), self.tab_title_text(t), || self.session_title(t.focused()));
         let panes = t.layout.panes();
         // The focused pane's status when it has one, else the best by the user's priority
         // patterns, the first on a tie (`PTYTab.m:7747-7801`).
@@ -397,19 +397,19 @@ impl App {
         // `iTermSessionTabStatus.swift:178`), not a color or detail alone.
         let status_of = |id: &PaneId| self.panes.get(id).map(|p| p.own().tab_status.clone()).filter(|s| s.is_active());
         let patterns = self.status_patterns();
-        let st: Option<tabstatus::Status> = status_of(&t.focused).or_else(|| {
+        let st: Option<tabstatus::Status> = status_of(&t.focused()).or_else(|| {
             panes.iter().filter_map(status_of).enumerate().min_by_key(|(i, s)| (crate::status_tool::priority(s.status.as_deref(), &patterns), *i)).map(|(_, s)| s)
         });
         // The status text in its display form (`localizedStatusForDisplay`) joins the subtitle
         // line (`TAB:740-751`); when "Show status on tabs" is off, both the text and dot hide.
         let show_on_tabs = self.globals.bool(crate::status_tool::SUBTITLE_KEY);
         let status = st.as_ref().and_then(|s| s.status.as_deref().filter(|t| !t.is_empty())).map(crate::status_tool::display_status);
-        let subtitle = crate::tab_layout::subtitle_text(&self.subtitle_text(t.focused), status.as_deref(), show_on_tabs);
+        let subtitle = crate::tab_layout::subtitle_text(&self.subtitle_text(t.focused()), status.as_deref(), show_on_tabs);
         let subtitle_color = st.as_ref().filter(|_| show_on_tabs && status.is_some()).and_then(|s| s.display_text_color(&patterns));
         let dot = st.as_ref().filter(|_| show_on_tabs).and_then(|s| s.display_dot_color(&patterns));
         // A program's (or tmux's saved) tab color, else the profile's.
-        let color = self.pane_tab_color(t.focused);
-        let dead = self.panes.get(&t.focused).is_some_and(|p| p.exited.is_some());
+        let color = self.pane_tab_color(t.focused());
+        let dead = self.panes.get(&t.focused()).is_some_and(|p| p.exited.is_some());
         let bell = panes.iter().any(|id| self.bell_icons.contains(id));
         let (new_output, idle) = self.activity_icons(&panes);
         let icon = scene::tab_icon(dot.is_some(), dead, bell, new_output, idle);
@@ -417,13 +417,13 @@ impl App {
         let foreground = index == Some(self.active);
         let hide = self.globals.bool("HideActivityIndicator");
         let state = |id: &PaneId| self.panes.get(id).map_or(crate::progress::Progress::Stopped, |p| p.screen().progress);
-        let others: Vec<PaneId> = panes.iter().copied().filter(|id| *id != t.focused).collect();
-        let pstate = crate::progress::tab_progress(state(&t.focused), &others.iter().map(state).collect::<Vec<_>>());
-        let penabled = self.profile_of(t.focused).is_none_or(|p| p.bool("Enable Progress Bars"));
+        let others: Vec<PaneId> = panes.iter().copied().filter(|id| *id != t.focused()).collect();
+        let pstate = crate::progress::tab_progress(state(&t.focused()), &others.iter().map(state).collect::<Vec<_>>());
+        let penabled = self.profile_of(t.focused()).is_none_or(|p| p.bool("Enable Progress Bars"));
         let ind = crate::progress::tab_indicator(hide, foreground, self.any_processing(&panes), penabled, pstate);
         let processing = ind == crate::progress::TabIndicator::Spinner;
         let paused_indicator = ind == crate::progress::TabIndicator::Pause;
-        scene::TabLook { title, subtitle, subtitle_color, dot, color, icon, processing, paused_indicator, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.collapsed), icon_image: self.tab_icon_for(t.focused), progress: self.tab_progress_look(t) }
+        scene::TabLook { title, subtitle, subtitle_color, dot, color, icon, processing, paused_indicator, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.collapsed), icon_image: self.tab_icon_for(t.focused()), progress: self.tab_progress_look(t) }
     }
 
     /// Colors every pane of the tab (None: no color), as iTerm2's Tab Color does for each
@@ -443,7 +443,7 @@ impl App {
     /// `DisableTabBarTooltips` or no such tab.
     pub(super) fn tab_tip_text(&self, tab: usize) -> Option<String> {
         let t = self.tabs.get(tab)?;
-        let pane = self.panes.get(&t.focused)?;
+        let pane = self.panes.get(&t.focused())?;
         let (own, original) = tip_profile_names(&self.store, &pane.profile);
         let look = self.tab_look(t);
         tip_text(self.globals.bool("DisableTabBarTooltips"), &tab_label(&look.title, &look.subtitle), self.globals.bool("HTMLTabTitles"), &own, original.as_deref(), &pane.command)

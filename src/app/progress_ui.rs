@@ -38,14 +38,14 @@ impl App {
     pub(super) fn tab_progress_look(&self, t: &Tab) -> Option<scene::ProgressLook> {
         let state = |id: &PaneId| self.panes.get(id).map_or(Progress::Stopped, |p| p.screen().progress);
         let ids = t.layout.panes();
-        let others: Vec<PaneId> = ids.iter().copied().filter(|id| *id != t.focused).collect();
-        let shown = progress::tab_progress(state(&t.focused), &others.iter().map(state).collect::<Vec<_>>());
-        let (enabled, scheme) = self.progress_profile(t.focused);
+        let others: Vec<PaneId> = ids.iter().copied().filter(|id| *id != t.focused()).collect();
+        let shown = progress::tab_progress(state(&t.focused()), &others.iter().map(state).collect::<Vec<_>>());
+        let (enabled, scheme) = self.progress_profile(t.focused());
         if !progress::tab_shown(self.tabs.len(), enabled, shown) {
             return None;
         }
         // The pane the state came from carries the clock.
-        let from = if state(&t.focused).visible() { Some(t.focused) } else { others.iter().copied().find(|id| state(id).visible()) };
+        let from = if state(&t.focused()).visible() { Some(t.focused()) } else { others.iter().copied().find(|id| state(id).visible()) };
         let anim = from.and_then(|id| self.panes.get(&id)).map(|p| p.progress_anim.clone())?;
         Some((shown, anim, scheme, self.dark()))
     }

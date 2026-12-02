@@ -181,8 +181,8 @@ pub(super) fn primary_down(swapped: bool, left: bool, right: bool) -> bool {
 /// `from` takes `to`'s id in the tab's layout, focus and zoom.
 fn replace_pane(tab: &mut Tab, from: PaneId, to: PaneId) {
     tab.layout = Layout::from_tree(tab.layout.tree().map(&mut |p| if p == from { to } else { p }));
-    if tab.focused == from {
-        tab.focused = to;
+    if tab.focused() == from {
+        tab.set_focused(to);
     }
     if tab.zoomed == Some(from) {
         tab.zoomed = Some(to);
@@ -208,20 +208,20 @@ pub(super) fn detach(tabs: &mut Vec<Tab>, source: PaneId) -> Detached {
     if !tab.layout.remove(source) {
         return Detached::Refused;
     }
-    tab.focused = tab.layout.panes()[0];
+    tab.set_focused(tab.layout.panes()[0]);
     tab.zoomed = None;
     Detached::Kept
 }
 
 /// Splits `target` of `tab` with `source` (West and North put it first) and focuses it.
 fn attach(tab: &mut Tab, source: PaneId, target: PaneId, axis: Axis, before: bool) -> bool {
-    if !tab.layout.split(target, axis, source) {
+    if !tab.join(target, axis, source) {
         return false;
     }
     if before {
         tab.layout.swap(source, target);
     }
-    tab.focused = source;
+    tab.set_focused(source);
     tab.zoomed = None;
     true
 }
@@ -831,9 +831,9 @@ mod tests {
         let got = apply_drop(&mut tabs, 1, 3, Plan::Split { axis: Axis::Row, before: false });
         assert_eq!(got, Applied::Moved { emptied_tab: None });
         assert_eq!(tabs[0].layout.panes(), vec![2]);
-        assert_eq!((tabs[0].focused, tabs[0].zoomed), (2, None), "the source tab's focus moves off the pane that left");
+        assert_eq!((tabs[0].focused(), tabs[0].zoomed), (2, None), "the source tab's focus moves off the pane that left");
         assert_eq!(tabs[1].layout.panes(), vec![3, 1]);
-        assert_eq!((tabs[1].focused, tabs[1].zoomed), (1, None), "the moved pane is focused and the target tab unzoomed");
+        assert_eq!((tabs[1].focused(), tabs[1].zoomed), (1, None), "the moved pane is focused and the target tab unzoomed");
 
         // 3 dropped on 1's north half: B is empty and gone; A's left side is 3 over 1.
         let mut tabs = window();
@@ -842,7 +842,7 @@ mod tests {
         assert_eq!(tabs.len(), 1);
         let left = Tree::Split { axis: Axis::Column, ratio: 0.5, a: Box::new(Tree::Leaf(3)), b: Box::new(Tree::Leaf(1)) };
         assert_eq!(tabs[0].layout.tree(), Tree::Split { axis: Axis::Row, ratio: 0.5, a: Box::new(left), b: Box::new(Tree::Leaf(2)) });
-        assert_eq!(tabs[0].focused, 3);
+        assert_eq!(tabs[0].focused(), 3);
 
         // The west half puts the moved pane first.
         let mut tabs = window();
@@ -854,7 +854,7 @@ mod tests {
         let got = apply_drop(&mut tabs, 1, 2, Plan::Split { axis: Axis::Column, before: false });
         assert_eq!(got, Applied::Moved { emptied_tab: None });
         assert_eq!(tabs[0].layout.panes(), vec![2, 1]);
-        assert_eq!(tabs[0].focused, 1);
+        assert_eq!(tabs[0].focused(), 1);
 
         // A swap in one tab keeps the shape.
         let mut tabs = window();
@@ -867,7 +867,7 @@ mod tests {
         assert_eq!(apply_drop(&mut tabs, 1, 3, Plan::Swap), Applied::Swapped);
         assert_eq!(tabs[0].layout.panes(), vec![3, 2]);
         assert_eq!(tabs[1].layout.panes(), vec![1]);
-        assert_eq!((tabs[0].focused, tabs[1].focused), (3, 1));
+        assert_eq!((tabs[0].focused(), tabs[1].focused()), (3, 1));
 
         // A move onto itself, a missing pane and a cancel do nothing.
         let mut tabs = window();

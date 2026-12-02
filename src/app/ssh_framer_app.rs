@@ -153,7 +153,7 @@ impl App {
     /// Retitles Shell > ssh > Disconnect for the focused pane, applied only when it changed
     /// (`TV:155-163`; the last shown value is per window, `WinSlot`). Called by `tick_ssh`.
     pub(super) fn refresh_ssh_menu(&mut self) {
-        let name = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused)).and_then(|p| p.conductor.as_ref()).map(|c| c.identity().description());
+        let name = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).and_then(|p| p.conductor.as_ref()).map(|c| c.identity().description());
         if self.ssh_menu_shown.as_ref() == Some(&name) {
             return;
         }
