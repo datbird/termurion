@@ -131,6 +131,8 @@ pub(super) fn on_close(then: &Then, fallback: usize) -> Answer {
         Then::DownloadWhere(..) => Answer::Button(0),
         // No, Deny, Don't Copy and Discard Local Changes.
         Then::Download(..) | Then::BigDownload(..) | Then::Inline { .. } | Then::BigInline(..) | Then::PrefsCopyNow | Then::PrefsOverwrite | Then::SessionHotkey { .. } => Answer::Button(1),
+        // Closing the desktops notice keeps the windows where they are, as its first button does.
+        Then::SpacesRestored => Answer::Button(0),
         _ => Answer::Button(fallback),
     }
 }
@@ -139,6 +141,9 @@ pub(super) fn on_close(then: &Then, fallback: usize) -> Answer {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Then {
     Nothing,
+    /// "Windows Restored to Their Spaces" (iTerm2 73b4492f1): Keep Windows on Their Spaces (0), or
+    /// Restore Windows to Current Space (1), which turns the setting off and brings them over.
+    SpacesRestored,
     /// "Could not Import Profile" for a JSON file with more files after it: OK (0) goes on with them,
     /// Abort (1) stops. Neither is remembered by a button (the alert is only temporarily silenceable).
     JsonImport(Vec<crate::localfs::LocalPath>),
@@ -838,6 +843,11 @@ impl App {
             }
             Then::PrefsUrlPrompt(_) | Then::PrefsFailedUrl { .. } | Then::PrefsLocationNotSet | Then::PrefsOverwrite | Then::PrefsQuit | Then::PrefsQuitData | Then::PrefsCopyNow => self.prefs_answered(then, index),
             Then::DataConsent(_) | Then::DataConflict(_) => self.data_files_answered(then, index),
+            Then::SpacesRestored => {
+                if index == 1 {
+                    self.spaces_notice_reverted();
+                }
+            }
             Then::ExcludeFromTaskbar => {
                 if index == 0 {
                     self.exclude_from_taskbar_confirmed();

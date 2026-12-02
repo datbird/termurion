@@ -61,4 +61,5 @@ pub mod utilities;
 pub mod web_popover;
 pub mod update_fetch;
 pub mod window;
+pub mod window_place;
 pub mod window_style;

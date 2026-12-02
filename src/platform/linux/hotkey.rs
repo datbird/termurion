@@ -17,9 +17,9 @@ use crate::platform::Unsupported;
 
 const ALL_DESKTOPS: u32 = 0xFFFF_FFFF;
 
-struct Xc {
-    conn: RustConnection,
-    root: u32,
+pub(super) struct Xc {
+    pub(super) conn: RustConnection,
+    pub(super) root: u32,
     active: u32,
     current_desktop: u32,
     wm_desktop: u32,
@@ -52,7 +52,7 @@ fn connect() -> Result<Xc, String> {
 
 /// Runs `f` on the shared connection, made on first use (and again when DISPLAY changes). A failing call drops the connection so the
 /// next one starts clean; None when X cannot be reached or the call failed.
-fn with_x<T>(f: impl FnOnce(&Xc) -> Result<T, x11rb::errors::ReplyError>) -> Option<T> {
+pub(super) fn with_x<T>(f: impl FnOnce(&Xc) -> Result<T, x11rb::errors::ReplyError>) -> Option<T> {
     let xc = {
         let mut g = CONN.lock().unwrap_or_else(|e| e.into_inner());
         let display = std::env::var_os("DISPLAY");

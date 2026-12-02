@@ -75,6 +75,7 @@ pub mod util_console;
 pub mod utilities;
 pub mod update_fetch;
 pub mod window;
+pub mod window_place;
 pub mod window_style;
 
 /// Name of the OS this build runs on, for messages.

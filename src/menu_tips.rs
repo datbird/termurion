@@ -7,6 +7,7 @@
 //!
 //! The tip texts are iTerm2's with "iTerm2" as "Termurion", "the macOS Keychain" as "Windows
 //! Credential Manager", "Keychain" as "Credential Manager", "macOS-native" as "native",
+//! "macOS puts a returning window on whatever Space" as "the system puts ... desktop" (Lock Location),
 //! "/tmp/debuglog.txt" as "%TEMP%\debuglog.txt" (with the folder 13w's debug log falls back to) and
 //! the Markdown marks removed. iTerm2's tip
 //! images show macOS screenshots and are left out (Decision).
@@ -117,6 +118,7 @@ pub const TIPS: &[MenuTip] = &[
     MenuTip { identifier: "Broadcast Input.Current Session is Broadcast Source", text: "When enabled, typing in this session is broadcast to other sessions in the same broadcast domain. Typing in other sessions sends input only to those sessions." },
     MenuTip { identifier: "Lock Size", text: "Locked windows resist being resized. This can be useful when Windows moves your windows around when connecting or disconnecting displays." },
     MenuTip { identifier: "Lock Layout", text: "When a window\u{2019}s layout is locked, its tabs and panes can\u{2019}t be added, closed, reordered, dragged, or moved to another window, so a stray click or drag can\u{2019}t rearrange it. Resizing panes, opening new windows, and closing the window still work. This is an alternative to Lock Size; turning one on turns the other off." },
+    MenuTip { identifier: "Lock Location", text: "When a window\u{2019}s location is locked, it returns to the display and position it had when you locked it if anything moves it. Window styles that fill or attach to the screen, such as Maximized, Centered, and the top, bottom, left, and right styles, keep their usual shape and are held to their display instead. If that display is disconnected, as happens when a laptop sleeps, the window waits and goes back when the display returns. Dragging the window unlocks it. Note that the system puts a returning window on whatever desktop its display is currently showing, which may not be the desktop it started on." },
     MenuTip { identifier: "Notify on Status Change", text: "When enabled, the next time any session in this window changes its status (such as waiting, idle, or busy) an alert is shown and this setting turns itself back off. This is the same toggle as the bell button in the Session Status toolbelt tool, which must be open for this to be available." },
     MenuTip { identifier: "Toggle Buffer Input", text: "While Buffer Input is turned on, keyboard input is stored in a buffer. It will be sent when Buffer Input is turned off. You can also configure a trigger to change the Buffer Input setting." },
     MenuTip { identifier: "Toolbelt.Session Status", text: "The Session Status tool shows the status of sessions across all tabs. Statuses can be set by the Set Tab Status trigger or by programs using a control sequence. Each entry shows the session name, a colored indicator dot, status text, and a keyboard shortcut to jump to that session." },
@@ -253,10 +255,10 @@ mod tests {
     /// toolbelt's tools.
     #[test]
     fn menu_tips_follow_iterm2() {
-        assert_eq!(TIPS.len(), 69);
+        assert_eq!(TIPS.len(), 70);
         let in_menus = |id: &str| menus::shown_items().any(|i| !i.separator && !i.identifier.is_empty() && i.identifier == id);
         let (tools, items): (Vec<&MenuTip>, Vec<&MenuTip>) = TIPS.iter().partition(|t| t.identifier.starts_with("Toolbelt."));
-        assert_eq!(items.len(), 58);
+        assert_eq!(items.len(), 59);
         for t in &items {
             assert!(in_menus(t.identifier), "{} names no menu item", t.identifier);
         }

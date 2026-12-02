@@ -2971,7 +2971,7 @@ mod tests {
         let s = schema::find_global("RestoreWindowsToSameSpaces").unwrap();
         assert_eq!((s.tab.as_str(), s.section.as_str(), s.label.as_str()), ("General", "Startup", "Restore windows to same desktops"));
         assert_eq!(s.kind, Kind::Bool);
-        assert_eq!(s.default, Some(Value::Boolean(false)));
+        assert_eq!(s.default, Some(Value::Boolean(true)), "on by default since iTerm2 73b4492f1");
         let mut g = Globals::empty(std::path::Path::new("restore-spaces-test.toml"));
         for (arr, none) in [(false, false), (true, false), (false, true), (true, true)] {
             g.set("OpenArrangementAtStartup", Value::Boolean(arr));

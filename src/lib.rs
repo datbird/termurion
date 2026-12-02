@@ -289,6 +289,7 @@ pub mod wheel;
 pub mod keyproto;
 pub mod reports;
 pub mod layout;
+pub mod lock_location;
 pub mod list_popup_ui;
 pub mod palette;
 pub mod contrast;

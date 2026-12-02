@@ -1,6 +1,9 @@
 //! Windows-only extras: the display-change subclass and the DWM backdrop have no Unix meaning.
 //! winit raises its own events for monitor changes, and the compositor draws any blur.
 
+/// Nothing tells the app that a monitor came or went.
+pub const REPORTS_CHANGES: bool = false;
+
 /// winit reports display changes on Unix, so there is no hook to register.
 pub fn on_change(_f: Box<dyn Fn() + Send + Sync>) {}
 

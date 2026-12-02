@@ -91,6 +91,7 @@ pub(super) struct WinSlot {
     pub(super) win_style: i64,
     win_slot: Option<(String, u32)>,
     win_locks: crate::winmodel::Locks,
+    loc_lock: Option<crate::lock_location::LockLocation>,
     pub(super) win_title: Option<String>,
     window_menu_text: (String, String),
     border_applied: Option<u32>,
@@ -220,6 +221,7 @@ impl WinSlot {
             win_style: 0,
             win_slot: None,
             win_locks: Default::default(),
+            loc_lock: None,
             win_title: None,
             window_menu_text: Default::default(),
             border_applied: None,
@@ -362,6 +364,7 @@ impl App {
         swap(&mut self.win_style, &mut s.win_style);
         swap(&mut self.win_slot, &mut s.win_slot);
         swap(&mut self.win_locks, &mut s.win_locks);
+        swap(&mut self.loc_lock, &mut s.loc_lock);
         swap(&mut self.win_title, &mut s.win_title);
         swap(&mut self.window_menu_text, &mut s.window_menu_text);
         swap(&mut self.border_applied, &mut s.border_applied);
@@ -1246,6 +1249,7 @@ impl WinSlot {
             win_style: 0,
             win_slot: None,
             win_locks: Default::default(),
+            loc_lock: None,
             win_title: None,
             window_menu_text: Default::default(),
             border_applied: None,
@@ -1800,6 +1804,198 @@ impl App {
         let Some(snap) = self.snapshot_window_copy() else { return };
         self.pending_windows.push(NewWindow::Arrangement(snap, None));
         self.redraw();
+    }
+}
+
+/// How often locked windows look at the monitors where the OS does not say they changed (Unix).
+const LOCATION_LOOK: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl App {
+    /// The monitors as Lock Location reads them.
+    fn location_displays(g: &Gpu) -> Vec<crate::lock_location::Display> {
+        use crate::lock_location::{Display, Rect};
+        g.window
+            .available_monitors()
+            .map(|m| Display { key: m.name().unwrap_or_default(), rect: Rect::new(m.position().x, m.position().y, m.size().width, m.size().height) })
+            .collect()
+    }
+
+    fn location_rect(g: &Gpu) -> crate::lock_location::Rect {
+        let p = g.window.outer_position().unwrap_or_default();
+        let s = g.window.outer_size();
+        crate::lock_location::Rect::new(p.x, p.y, s.width, s.height)
+    }
+
+    fn location_mode(&self) -> crate::lock_location::Mode {
+        let Some(g) = self.gpu.as_ref() else { return crate::lock_location::Mode::None };
+        // A hotkey window's frame belongs to its slide in and out.
+        if self.hotkey.is_some() {
+            return crate::lock_location::Mode::None;
+        }
+        crate::lock_location::mode_for(self.win_style, g.window.is_maximized(), g.window.fullscreen().is_some())
+    }
+
+    /// Window > Lock Location can take a new lock here (the menu allows releasing one always).
+    pub(super) fn location_can_lock(&self) -> bool {
+        // A window that opens on the screen with the cursor has no place to pin.
+        let follows_cursor = self.tabs.first().and_then(|t| self.panes.get(&t.focused)).and_then(|p| self.store.get(&p.profile)).is_some_and(|p| p.int("Screen") == -2);
+        crate::lock_location::can_lock(self.location_mode(), follows_cursor)
+    }
+
+    /// Window > Lock Location: releases a lock, or pins the window to its display (and, for a
+    /// window whose frame the person chose, to its frame).
+    pub(super) fn toggle_location_lock(&mut self) {
+        self.menus_dirty = true;
+        if self.loc_lock.take().is_some() {
+            return;
+        }
+        if let Some(why) = crate::lock_location::refusal(crate::platform::window_place::session()) {
+            eprintln!("{why}");
+            self.banners.set("window", why);
+            return;
+        }
+        if !self.location_can_lock() {
+            return;
+        }
+        let whole = self.location_mode() == crate::lock_location::Mode::Frame;
+        let Some(g) = self.gpu.as_ref() else { return };
+        self.loc_lock = crate::lock_location::LockLocation::take(Self::location_rect(g), &Self::location_displays(g), whole);
+        if self.loc_lock.is_some() {
+            self.loc_poll = Some(Instant::now() + LOCATION_LOOK);
+        }
+    }
+
+    /// The frame, the monitors and the mode a lock acts on; None while something else owns the
+    /// frame (minimized, full screen, a hotkey window).
+    fn location_inputs(&self) -> Option<(crate::lock_location::Rect, Vec<crate::lock_location::Display>)> {
+        let g = self.gpu.as_ref()?;
+        if g.window.is_minimized() == Some(true) || self.location_mode() == crate::lock_location::Mode::None {
+            return None;
+        }
+        Some((Self::location_rect(g), Self::location_displays(g)))
+    }
+
+    /// The window moved or was resized. Only a window with a lock does any work here.
+    pub(super) fn location_frame_changed(&mut self) {
+        use crate::lock_location::Action;
+        if self.loc_lock.is_none() {
+            return;
+        }
+        let Some((frame, displays)) = self.location_inputs() else { return };
+        let Some(lock) = self.loc_lock.as_mut() else { return };
+        let was_awake = !lock.is_dormant();
+        let action = lock.on_frame(frame, &displays);
+        if let Action::Restore(r) = action {
+            // A move with the button down is the person dragging: that lets the lock go.
+            let moved_only = lock.rel.is_none_or(|k| (k.w, k.h) == (frame.w, frame.h));
+            if was_awake && moved_only && crate::platform::window_place::primary_button_down() && lock.on_user_drag() == crate::lock_location::Released {
+                self.loc_lock = None;
+                self.menus_dirty = true;
+                return;
+            }
+            self.location_restore(r);
+        }
+    }
+
+    /// Puts the window at `r`; a lock that holds only the display lets the style reshape it there.
+    fn location_restore(&mut self, r: crate::lock_location::Rect) {
+        let display_only = self.loc_lock.as_ref().is_some_and(|l| l.rel.is_none());
+        let Some(g) = self.gpu.as_ref() else { return };
+        let w = g.window.clone();
+        let same_size = Self::location_rect(g).w == r.w && Self::location_rect(g).h == r.h;
+        if display_only {
+            let maximized = w.is_maximized();
+            if maximized {
+                w.set_maximized(false);
+            }
+            w.set_outer_position(PhysicalPosition::new(r.x, r.y));
+            if maximized {
+                w.set_maximized(true);
+            }
+            let style = self.win_style;
+            if style != crate::frames::NORMAL {
+                self.apply_window_style(style, false);
+            }
+        } else if same_size {
+            w.set_outer_position(PhysicalPosition::new(r.x, r.y));
+        } else {
+            super::chrome_ui::set_outer_frame(&w, Rect { x: r.x as f32, y: r.y as f32, w: r.w as f32, h: r.h as f32 });
+        }
+    }
+
+    /// The displays changed (the undelayed message): every lock stops trusting frames now, before
+    /// anything acts on the change.
+    pub(super) fn location_displays_changed(&mut self) {
+        self.location_for_each_lock(|app| {
+            if let Some(l) = app.loc_lock.as_mut() {
+                l.on_displays_changed();
+            }
+        });
+        let delay = crate::placement::display_delay(self.globals.number("UpdateScreenParamsDelay").unwrap_or(1.0));
+        self.loc_due = Some(Instant::now() + delay);
+    }
+
+    /// The displays have settled: every lock puts its window back where it belongs.
+    pub(super) fn location_enforce_all(&mut self) {
+        self.location_for_each_lock(|app| {
+            let Some((frame, displays)) = app.location_inputs() else { return };
+            let Some(lock) = app.loc_lock.as_mut() else { return };
+            if let crate::lock_location::Action::Restore(r) = lock.on_settled(frame, &displays) {
+                app.location_restore(r);
+            }
+        });
+    }
+
+    /// Runs `f` with each window that holds a lock current.
+    fn location_for_each_lock(&mut self, mut f: impl FnMut(&mut App)) {
+        let back = self.current_window();
+        let ids: Vec<WindowId> = self.registry.order().into_iter().filter_map(|k| self.window_id_of_key(k)).collect();
+        for id in ids {
+            if self.enter(id) && self.loc_lock.is_some() {
+                f(self);
+            }
+        }
+        if let Some(b) = back {
+            self.enter(b);
+        }
+    }
+
+    /// Where the OS tells nothing of a monitor change (Unix), a window with a lock looks at the
+    /// monitors every few seconds, and only while one is held. The next time it needs to run.
+    pub(super) fn location_tick(&mut self) -> Option<Instant> {
+        let now = Instant::now();
+        if self.loc_due.is_some_and(|t| now >= t) {
+            self.loc_due = None;
+            self.location_enforce_all();
+        }
+        let any = self.loc_lock.is_some() || self.windows.parked().any(|(_, s)| s.loc_lock.is_some());
+        if !any {
+            self.loc_poll = None;
+        } else if !crate::platform::display::REPORTS_CHANGES {
+            let due = *self.loc_poll.get_or_insert(now + LOCATION_LOOK);
+            if now >= due {
+                self.loc_poll = Some(now + LOCATION_LOOK);
+                let displays = self.gpu.as_ref().map(Self::location_displays).or_else(|| self.windows.parked().find_map(|(_, s)| s.gpu.as_ref().map(Self::location_displays)));
+                let changed = displays.is_some_and(|d| self.loc_lock.iter().chain(self.windows.parked().filter_map(|(_, s)| s.loc_lock.as_ref())).any(|l| l.displays_differ(&d)));
+                if changed {
+                    self.location_displays_changed();
+                }
+            }
+        }
+        [self.loc_due, self.loc_poll.filter(|_| !crate::platform::display::REPORTS_CHANGES)].into_iter().flatten().min()
+    }
+
+    /// A window restored from an arrangement takes its lock back, dormant, and gets its first
+    /// enforcement once the window is on its display.
+    pub(super) fn restore_location_lock(&mut self, window: &crate::arrangement::Value) {
+        let Some(lock) = window.as_table().and_then(crate::lock_location::LockLocation::read) else { return };
+        if let Some(why) = crate::lock_location::refusal(crate::platform::window_place::session()) {
+            eprintln!("{why}");
+            return;
+        }
+        self.loc_lock = Some(lock);
+        self.loc_due = Some(Instant::now() + std::time::Duration::from_millis(250));
+        self.loc_poll = Some(Instant::now() + LOCATION_LOOK);
     }
 }
 

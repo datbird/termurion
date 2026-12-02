@@ -1034,6 +1034,8 @@ pub struct App {
     slots: crate::placement::Slots,
     /// The current window's Lock Size and Lock Layout, and its Edit Window Title text.
     win_locks: crate::winmodel::Locks,
+    /// The current window's Lock Location (per window, so it is in `swap_live`).
+    loc_lock: Option<crate::lock_location::LockLocation>,
     win_title: Option<String>,
     /// The current window's Window menu texts as last drawn: its title as the OS shows it
     /// without the label, and its title without the number (`caption_text`).
@@ -1703,6 +1705,8 @@ pub struct App {
     /// once the attempt was made, so a machine without one is asked only once.
     desktops: Option<crate::desktops::win::Manager>,
     desktops_tried: bool,
+    /// Restored windows put on another desktop this run, for the notice's revert.
+    spaces_moved: Vec<isize>,
     /// The missing-desktop notice was shown this run (iTerm2's `dispatch_once`).
     space_complained: bool,
     /// When following windows are next checked against the current desktop.
@@ -1713,6 +1717,10 @@ pub struct App {
     switch_logged: bool,
     /// When the windows refit after a display change (`UpdateScreenParamsDelay` after the last message).
     display_due: Option<Instant>,
+    /// Lock Location: when locked windows are put back after the displays settle, and the next
+    /// look at the monitors where the OS tells nothing (Unix).
+    loc_due: Option<Instant>,
+    loc_poll: Option<Instant>,
     /// The setting is confirmed (the warning answered); the warning shows only while it is not.
     ui_element_confirmed: bool,
     /// Termurion is acting as a UI element now (`presence::is_ui_element`).
@@ -2824,6 +2832,7 @@ pub fn run() {
         win_slot: None,
         slots: Default::default(),
         win_locks: Default::default(),
+        loc_lock: None,
         win_title: None,
         window_menu_text: Default::default(),
         border_applied: None,
@@ -3156,11 +3165,14 @@ pub fn run() {
         focus_lost: false,
         desktops: None,
         desktops_tried: false,
+        spaces_moved: Vec::new(),
         space_complained: false,
         desktop_due: None,
         switch_recheck: None,
         switch_logged: false,
         display_due: None,
+        loc_due: None,
+        loc_poll: None,
         ui_element_confirmed,
         ui_element_now: false,
         tray_on: false,
@@ -8700,7 +8712,9 @@ impl ApplicationHandler<UserEvent> for App {
         if self.display_due.is_some_and(|t| Instant::now() >= t) {
             self.display_due = None;
             self.refit_all_windows();
+            self.location_enforce_all();
         }
+        let location_due = self.location_tick();
         let desktop_due = self.desktop_tick();
         let ui_element = self.presence_tick();
         let tray_due = self.tray_tick(ui_element);
@@ -8748,7 +8762,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return event_loop.set_control_flow(flow);
             }
         }
-        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due];
+        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();
@@ -8798,6 +8812,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::PageSaveFile { pane, id, done } => return self.page_save_file_done(pane, id, done),
             UserEvent::PwmGate(gate, checked) => return self.pwm_gate_checked(gate, checked),
             UserEvent::DisplayChanged => {
+                self.location_displays_changed();
                 let delay = crate::placement::display_delay(self.globals.number("UpdateScreenParamsDelay").unwrap_or(1.0));
                 self.display_due = Some(Instant::now() + delay);
                 return;
@@ -9048,6 +9063,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CloseRequested => self.close_window(id, event_loop),
             // tmux keeps where Termurion's windows are (@origins).
             WindowEvent::Moved(_) => {
+                self.location_frame_changed();
                 self.refresh_display_hz();
                 self.tmux_save_all_windows();
                 // A move may start a drag's modal loop, where `about_to_wait` stops. Count this
@@ -9061,6 +9077,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Resized(size) => {
+                self.location_frame_changed();
                 self.refresh_display_hz();
                 // Off Windows a size request applies at once (`adopt_requested_size`), so a Resized
                 // queued from before it is stale: the window's size now is the one to lay out for,

@@ -866,6 +866,10 @@ impl App {
                 if *selector == "toggleCopyMode:" {
                     c.set_enabled(self.copy_mode_offered());
                 }
+                // Releasing a lock is always possible; taking one needs a place to pin (Wayland keeps its refusal).
+                if *selector == "toggleLocationLocked:" && crate::lock_location::refusal(crate::platform::window_place::session()).is_none() {
+                    c.set_enabled(self.loc_lock.is_some() || self.location_can_lock());
+                }
             }
         }
         for item in menus::shown_items().filter(|i| matches!(i.selector.as_str(), "toggleMultiLinePasteWarning:" | "promptToConvertTabsToSpacesWhenPasting:")) {
@@ -1050,6 +1054,7 @@ impl App {
             "toggleSizeLocked:" => self.toggle_lock(false),
             "toggleLockSplitPaneWidth:" => self.toggle_width_lock(),
             "toggleLayoutLocked:" => self.toggle_lock(true),
+            "toggleLocationLocked:" => self.toggle_location_lock(),
             "decreaseHeight:" => self.resize_window_by_cell(crate::winmodel::Resize::Height(-1)),
             "increaseHeight:" => self.resize_window_by_cell(crate::winmodel::Resize::Height(1)),
             "decreaseWidth:" => self.resize_window_by_cell(crate::winmodel::Resize::Width(-1)),

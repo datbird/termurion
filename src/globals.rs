@@ -144,7 +144,9 @@ pub fn default_path() -> PathBuf {
 /// person, on or off, ends its one-time question (`RemoteCommand+Mac.swift:36-38`,
 /// `object(forKey:) != nil`); "SUEnableAutomaticChecks" present is Sparkle's "answered"
 /// (`SUUpdater.m:199`).
-const KEPT_WHEN_DEFAULT: [&str; 3] = [crate::ai_settings::SAFETY_CHECK, crate::emu::DECRQCRA_ID, crate::update::AUTOMATIC_KEY];
+/// Restore windows to same desktops is read as "never chosen" for the one-time notice, so a choice
+/// of the default (on) is kept in the file too.
+const KEPT_WHEN_DEFAULT: [&str; 4] = [crate::ai_settings::SAFETY_CHECK, crate::emu::DECRQCRA_ID, crate::update::AUTOMATIC_KEY, crate::desktops::RESTORE_KEY];
 
 /// What iTerm2 reads for a key that is not set. The AI prompts' defaults live in their
 /// resource files, not the schema.

@@ -65,7 +65,7 @@ pub const DONE: &[&str] = &[
     "toggleMultiLinePasteWarning:|Warn Before Pasting One Line Ending in a Newline at Shell Prompt", "promptToConvertTabsToSpacesWhenPasting:", "mergeAllWindows:", "duplicateWindow:", "togglePinHotkeyWindow:",
     "disableBroadcasting:", "enableSendInputToAllTabs:", "enableSendInputToAllPanes:", "toggleBroadcastingToCurrentSession:",
     "toggleUseBackgroundPatternIndicator:", "toggleBroadcastSource:",
-    "toggleSizeLocked:", "toggleLayoutLocked:", "decreaseHeight:", "increaseHeight:", "decreaseWidth:", "increaseWidth:",
+    "toggleSizeLocked:", "toggleLayoutLocked:", "toggleLocationLocked:", "decreaseHeight:", "increaseHeight:", "decreaseWidth:", "increaseWidth:",
     "editWindowTitle:", "editTabTitle:", "arrangeHorizontally:", "undoCloseSession:",
     "saveWindowArrangement:", "saveCurrentWindowAsArrangement:", "importWindowArrangement:", "changeProfileInArrangement:",
     "showBookmarkWindow:", "installShellIntegration:", "installPythonRuntime:", "revealScriptsInFinder:", "newPythonScript:", "openREPL:", "importScript:", "exportScript:", "openDependencyEditor:", "openScriptConsole:", "showSuppressedAlerts:", "saveScrollPosition:", "addNamedMark:", "jumpToSavedScrollPosition:", "nextMark:",
@@ -225,6 +225,13 @@ pub fn status(item: &Item) -> Status {
     }
     if let Some(why) = app_hiding_reason(&item.selector) {
         return if HAS_APP_HIDING { Status::Done } else { Status::NotApplicable(why) };
+    }
+    // Wayland lets a program neither read nor set its window's place.
+    if item.selector == "toggleLocationLocked:" {
+        return match crate::lock_location::refusal(crate::platform::window_place::session()) {
+            Some(why) => Status::NotApplicable(why),
+            None => Status::Done,
+        };
     }
     if let Some((_, why)) = NOT_APPLICABLE.iter().find(|(entry, _)| names(entry, item)) {
         return Status::NotApplicable(why);

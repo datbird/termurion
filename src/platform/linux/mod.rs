@@ -10,4 +10,5 @@ pub mod screen_lock;
 pub mod secrets;
 pub mod tray;
 pub mod user_auth;
+pub mod window_place;
 pub mod workarea;

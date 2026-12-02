@@ -2227,6 +2227,11 @@ selector = "toggleLayoutLocked:"
 identifier = "Lock Layout"
 
 [[item]]
+path = ["Window", "Lock Location"]
+selector = "toggleLocationLocked:"
+identifier = "Lock Location"
+
+[[item]]
 path = ["Window", "Notify on Status Change"]
 selector = "toggleNotifyOnStatusChange:"
 identifier = "Notify on Status Change"

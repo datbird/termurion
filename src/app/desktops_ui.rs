@@ -31,6 +31,43 @@ impl App {
         let Some(target) = crate::desktops::restore_target(Some(saved), &m.list()) else { return };
         if let Err(e) = m.move_window(hwnd, target) {
             eprintln!("could not move the window to its saved desktop: {e}");
+            return;
+        }
+        let elsewhere = crate::desktops::landed_elsewhere(target, m.current());
+        if elsewhere {
+            self.spaces_notice(hwnd);
+        }
+    }
+
+    /// A restored window landed on another desktop: the first time for a person who never chose
+    /// this setting, say so (iTerm2 73b4492f1). The windows that moved are kept for the revert.
+    fn spaces_notice(&mut self, hwnd: isize) {
+        self.spaces_moved.push(hwnd);
+        let g = &self.globals;
+        let row = crate::desktops::restore_row_enabled(g.bool("OpenArrangementAtStartup"), g.bool("OpenNoWindowsAtStartup"));
+        let wanted = crate::desktops::notice_wanted(g.bool(crate::desktops::RESTORE_KEY), g.optional_bool(crate::desktops::RESTORE_KEY).is_some(), g.bool(crate::desktops::NOTICE_SHOWN_KEY), row);
+        if !wanted {
+            return;
+        }
+        self.globals.set(crate::desktops::NOTICE_SHOWN_KEY, Value::Boolean(true));
+        self.save_globals();
+        let ask = scripts_alerts::ask(crate::desktops::NOTICE_HEADING, crate::desktops::NOTICE_BODY, &[crate::desktops::NOTICE_KEEP, crate::desktops::NOTICE_REVERT], None, crate::warnings::Kind::Persistent, scripts_alerts::Then::SpacesRestored);
+        self.ask_scripts(ask);
+    }
+
+    /// Restore Windows to Current Space: the setting goes off, and each restored window that is on
+    /// another desktop comes to the one in front. A window that closed or moved meanwhile is skipped.
+    pub(super) fn spaces_notice_reverted(&mut self) {
+        self.globals.set(crate::desktops::RESTORE_KEY, Value::Boolean(false));
+        self.save_globals();
+        let moved = std::mem::take(&mut self.spaces_moved);
+        let Some(m) = self.desktops() else { return };
+        let Some(now) = m.current() else { return };
+        for hwnd in moved {
+            if m.window_desktop(hwnd).is_some_and(|d| d != now)
+                && let Err(e) = m.move_window(hwnd, now) {
+                    eprintln!("could not bring the window to this desktop: {e}");
+                }
         }
     }
 }

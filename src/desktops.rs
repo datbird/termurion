@@ -92,6 +92,26 @@ pub fn saved(window: &Value) -> Option<&str> {
     window.get(STATE_KEY)?.as_str()
 }
 
+/// The one-time notice (iTerm2 73b4492f1, `iTermSpacesRestorationNotice`): Restore windows to same
+/// desktops is on by default now, and the first launch that puts a restored window on another
+/// desktop says so. The text is iTerm2's; the setting is named as it is in this app's Settings.
+pub const NOTICE_SHOWN_KEY: &str = "NoSyncRestoreWindowsToSameSpacesNoticeShown";
+pub const NOTICE_HEADING: &str = "Windows Restored to Their Spaces";
+pub const NOTICE_BODY: &str = "Termurion now puts restored windows back on the Spaces they were on when it quit, so some of your windows are on other Spaces. You can change this later with \u{201C}Restore windows to same desktops\u{201D} in Settings > General > Startup.";
+pub const NOTICE_KEEP: &str = "Keep Windows on Their Spaces";
+pub const NOTICE_REVERT: &str = "Restore Windows to Current Space";
+
+/// Whether the notice is due: the setting is on only because it is the default (never chosen),
+/// the notice was never shown, and the windows come from restoration (not a startup arrangement).
+pub fn notice_wanted(restore_on: bool, chosen: bool, shown: bool, row_enabled: bool) -> bool {
+    restore_on && !chosen && !shown && row_enabled
+}
+
+/// A restored window landed on a desktop other than the one in front.
+pub fn landed_elsewhere(target: DesktopId, current: Option<DesktopId>) -> bool {
+    current.is_some_and(|c| c != target)
+}
+
 /// Where a profile's Space opens a new window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
@@ -219,6 +239,31 @@ mod tests {
         assert_eq!(restore_target(Some(&to_text(a)), &[b]), None);
         assert_eq!(restore_target(None, &[a, b]), None);
         assert_eq!(restore_target(Some("garbage"), &[a, b]), None);
+    }
+
+    /// iTerm2 73b4492f1: on by default, with a notice only for a person who never chose, once, for
+    /// a window that really landed on another desktop.
+    #[test]
+    fn the_notice_is_for_a_person_who_never_chose() {
+        assert!(notice_wanted(true, false, false, true));
+        assert!(!notice_wanted(true, true, false, true), "a chosen setting keeps its choice and says nothing");
+        assert!(!notice_wanted(false, false, false, true), "off needs no notice");
+        assert!(!notice_wanted(true, false, true, true), "once");
+        assert!(!notice_wanted(true, false, false, false), "a startup arrangement moves windows on purpose");
+        assert!(landed_elsewhere(2, Some(1)));
+        assert!(!landed_elsewhere(1, Some(1)));
+        assert!(!landed_elsewhere(1, None));
+        assert_eq!(NOTICE_HEADING, "Windows Restored to Their Spaces");
+        assert_eq!(NOTICE_KEEP, "Keep Windows on Their Spaces");
+        assert_eq!(NOTICE_REVERT, "Restore Windows to Current Space");
+        assert!(NOTICE_BODY.starts_with("Termurion now puts restored windows back on the Spaces they were on when it quit, so some of your windows are on other Spaces."));
+        let s = crate::schema::find_global(RESTORE_KEY).unwrap();
+        assert_eq!(s.default, Some(Value::Boolean(true)));
+        // Choosing the default is still a choice: the file keeps it.
+        let mut g = crate::globals::Globals::empty(std::path::Path::new("restore-notice-test.toml"));
+        assert_eq!(g.optional_bool(RESTORE_KEY), None);
+        g.set(RESTORE_KEY, Value::Boolean(true));
+        assert_eq!(g.optional_bool(RESTORE_KEY), Some(true));
     }
 
     #[test]

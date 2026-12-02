@@ -7,6 +7,10 @@ use super::unix::display as imp;
 #[cfg(windows)]
 use super::windows::display as imp;
 
+/// Whether the OS says when monitors change (Windows). Where it does not (Unix), a caller that
+/// must notice looks for itself, and only while it has something to protect.
+pub const REPORTS_CHANGES: bool = imp::REPORTS_CHANGES;
+
 /// What to call (from the UI thread) when the monitors or a work area changed. Set once.
 pub fn on_change(f: Box<dyn Fn() + Send + Sync>) {
     imp::on_change(f)

@@ -264,13 +264,13 @@ impl App {
     /// recording's pane is left out (iTerm2 never restores one); a tab or window with
     /// nothing else is left out whole (None).
     pub(super) fn snapshot_window(&self, contents: Contents) -> Option<Value> {
-        self.snapshot_tabs(contents, None, true, true)
+        self.snapshot_tabs(contents, None, true, true, true)
     }
 
     /// The window as Duplicate Window copies it: no session carries a workgroup descriptor, so the
     /// copy never adopts the original's instance (P9).
     pub(super) fn snapshot_window_copy(&self) -> Option<Value> {
-        self.snapshot_tabs(Contents::None, None, false, false)
+        self.snapshot_tabs(Contents::None, None, false, false, false)
     }
 
     /// A tmux tab: its panes are a tmux window's (`PTYTab isTmuxTab`).
@@ -311,8 +311,10 @@ impl App {
 
     /// The current window as an arrangement window table holding only the tabs `only` names
     /// (ids; None: every tab). With `no_tmux` its tmux tabs stay out (`PT:4654-4664`): their
-    /// state is on the tmux server, and a window of only tmux tabs gives None.
-    fn snapshot_tabs(&self, contents: Contents, only: Option<&[u64]>, workgroups: bool, no_tmux: bool) -> Option<Value> {
+    /// state is on the tmux server, and a window of only tmux tabs gives None. `this_window` is
+    /// false when the table describes tabs, not this window (Duplicate Window, a tab group): the
+    /// window's Lock Location stays out of it.
+    fn snapshot_tabs(&self, contents: Contents, only: Option<&[u64]>, workgroups: bool, no_tmux: bool, this_window: bool) -> Option<Value> {
         let kept: Vec<(usize, &Tab, crate::layout::Tree<PaneId>)> = self
             .tabs
             .iter()
@@ -328,12 +330,12 @@ impl App {
         let selected = kept.iter().position(|(i, _, _)| *i == self.active).unwrap_or(0);
         let tabs: Vec<Value> = kept.iter().enumerate().map(|(n, (_, t, tree))| self.tab_value(t, tree, contents, n == selected, workgroups)).collect();
         let first = kept[0].2.leaves().first().map(|p| **p);
-        Some(self.window_table(tabs, selected, first))
+        Some(self.window_table(tabs, selected, first, this_window))
     }
 
     /// The current window's table around `tabs`: its frame, style, title, locks and the rest.
     /// `first` is the pane whose profile gives the window's size units.
-    fn window_table(&self, tabs: Vec<Value>, selected: usize, first: Option<PaneId>) -> Value {
+    fn window_table(&self, tabs: Vec<Value>, selected: usize, first: Option<PaneId>, this_window: bool) -> Value {
         let (x, y, w, h) = self.gpu.as_ref().map_or((0.0, 0.0, 0.0, 0.0), |g| {
             let p = g.window.outer_position().unwrap_or_default();
             let s = g.window.outer_size();
@@ -362,6 +364,7 @@ impl App {
         let mut w = arrangement::window(facts, tabs);
         if let Some(t) = w.as_table_mut() {
             crate::toolbelt::write_arrangement(t, &self.toolbelt_arranged());
+            crate::lock_location::stamp(t, self.loc_lock.as_ref(), this_window);
         }
         if let (Some(h), Some(t)) = (&self.hotkey, w.as_table_mut()) {
             t.insert(arrangement::HOTKEY_WINDOW_KEY.into(), Value::Boolean(true));
@@ -380,7 +383,7 @@ impl App {
         let tabs = vec![self.tab_value(&tab, &tree, Contents::Archive, true, false)];
         let (cols, rows) = p.own_size();
         let (cols, rows) = (cols as u16, rows as u16);
-        let mut window = self.window_table(tabs, 0, Some(id));
+        let mut window = self.window_table(tabs, 0, Some(id), false);
         if let Some(t) = window.as_table_mut() {
             t.remove(arrangement::HOTKEY_GUID_KEY);
         }
@@ -477,7 +480,7 @@ impl App {
             SaveWhat::Window => self.snapshot_window(contents).into_iter().collect(),
             SaveWhat::Tabs(window, ids) => {
                 if self.enter(*window) {
-                    self.snapshot_tabs(contents, Some(ids), true, false).into_iter().collect()
+                    self.snapshot_tabs(contents, Some(ids), true, false, false).into_iter().collect()
                 } else {
                     Vec::new()
                 }
@@ -1024,6 +1027,7 @@ impl App {
             self.adopt_requested_size(want);
         }
         self.apply_resizable();
+        self.restore_location_lock(w);
         if launch {
             self.restore_desktop(w);
         }
