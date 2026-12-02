@@ -382,13 +382,30 @@ impl App {
         if js.len() > bf::EVAL_JS_MAX {
             return failed(bf::EVAL_JS_TOO_BIG);
         }
-        if !self.browser_views.contains_key(&pane) {
+        if !self.browser_views.get(&pane).is_some_and(|bv| bv.view.is_some()) {
             return failed(bf::EVAL_JS_NOT_BROWSER);
         }
         let token = self.builtin_token();
         let js = js.to_string();
         self.browser_page_origin(pane, Box::new(move |app, pane, r| app.eval_js_origin(token, pane, js, r)));
         HostOutcome::Started(token)
+    }
+
+    /// The name the script's connection shows in the Script Console, else "A script".
+    fn script_name_of(&self, token: u64) -> String {
+        let name = self
+            .script_tokens
+            .get(&token)
+            .and_then(|run| self.script_runs.get(run))
+            .and_then(|r| match &r.origin {
+                super::script_ui::Origin::Api { conn, .. } => Some(*conn),
+                _ => None,
+            })
+            .and_then(|conn| self.api_keys.get(&conn))
+            .and_then(|(key, _)| self.script_history.find(key))
+            .map(|e| e.name.chars().filter(|c| !c.is_control()).take(80).collect::<String>())
+            .filter(|n| !n.trim().is_empty());
+        name.unwrap_or_else(|| "A script".to_string())
     }
 
     fn eval_js_failed(&mut self, token: u64, why: &str) {
@@ -409,7 +426,8 @@ impl App {
             return self.eval_js_failed(token, why);
         };
         let run = EvalJs { pane, origin, js };
-        let spec = bf::eval_js_spec(&run.origin, "A script");
+        let name = self.script_name_of(token);
+        let spec = bf::eval_js_spec(&run.origin, &name);
         match self.warning_preempt(&spec) {
             // A remembered answer is the answer: OK runs it, anything else refuses.
             Preempt::Answer(i) => self.eval_js_decided(token, run, bf::eval_js_answer(true, i, false).run),
@@ -427,11 +445,17 @@ impl App {
             return self.eval_js_failed(token, bf::EVAL_JS_DENIED);
         }
         // The session may have closed while the prompt was up.
-        if !self.browser_views.contains_key(&run.pane) {
+        if !self.browser_views.get(&run.pane).is_some_and(|bv| bv.view.is_some()) {
             return self.eval_js_failed(token, bf::EVAL_JS_CLOSED);
         }
         let expression = bf::eval_js_expression(&run.origin, &run.js);
-        self.browser_page_script(run.pane, &expression, Box::new(move |app, _, r| app.api_rpc_done.push_back((token, r.map_err(Failure::plain)))));
+        self.browser_page_script(run.pane, &expression, Box::new(move |app, _, r| {
+            let out = match r {
+                Ok(answer) => bf::eval_js_outcome(&answer),
+                Err(e) => Err(super::browser_scripts_app::eval_js_error(&e)),
+            };
+            app.api_rpc_done.push_back((token, out.map_err(Failure::plain)));
+        }));
     }
 
     /// A shown prompt was answered with button `index`.
@@ -804,11 +828,12 @@ mod tests {
     fn browser_eval_js_runs_only_after_its_gates() {
         let call = body("builtin_eval_js");
         let at = |needle: &str| call.find(needle).unwrap_or_else(|| panic!("{needle}"));
-        assert!(at("eval_js_unavailable()") < at("EVAL_JS_MAX") && at("EVAL_JS_MAX") < at("browser_views.contains_key") && at("browser_views.contains_key") < at("browser_page_origin"));
+        assert!(at("eval_js_unavailable()") < at("EVAL_JS_MAX") && at("EVAL_JS_MAX") < at("bv.view.is_some()") && at("bv.view.is_some()") < at("browser_page_origin"), "a view that is gone fails the call now, before it waits");
         assert!(!call.contains("browser_page_script"), "no JavaScript before the origin and the person's say");
         let origin = body("eval_js_origin");
         assert!(origin.contains("script_tokens.contains_key(&token)") && origin.contains("bf::js_origin") && origin.contains("warning_preempt"));
         assert!(!origin.contains("browser_page_script"));
+        assert!(origin.contains("script_name_of(token)"), "the prompt names the script");
         let decided = body("eval_js_decided");
         assert!(decided.find("script_tokens.contains_key(&token)").unwrap() < decided.find("if !allowed").unwrap());
         assert!(decided.find("EVAL_JS_DENIED").unwrap() < decided.find("browser_page_script").unwrap());

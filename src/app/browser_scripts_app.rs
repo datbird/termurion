@@ -119,6 +119,16 @@ impl WorldState {
     }
 }
 
+/// The text a script sees for a failed `browser_eval_js` evaluation: the page going away or
+/// navigating has iTerm2's own words; anything else is an exception's first line.
+pub(super) fn eval_js_error(err: &str) -> String {
+    match failure_kind(err) {
+        "no view" => crate::builtin_fns::EVAL_JS_CLOSED.to_string(),
+        "navigated" => crate::builtin_fns::EVAL_JS_MOVED.to_string(),
+        _ => crate::builtin_fns::eval_js_exception(err.lines().next().unwrap_or_default()),
+    }
+}
+
 /// The kind of a failed script call, the only thing about it that is logged (never its text).
 pub(super) fn failure_kind(err: &str) -> &'static str {
     match err {

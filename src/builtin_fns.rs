@@ -318,7 +318,8 @@ pub const EVAL_JS_NOT_BROWSER: &str = "browser_eval_js is only supported in brow
 pub const EVAL_JS_NOT_WEB_PAGE: &str = "browser_eval_js requires an http or https page.";
 pub const EVAL_JS_DENIED: &str = "The user denied permission to run JavaScript.";
 pub const EVAL_JS_CLOSED: &str = "The browser session closed before the JavaScript could run.";
-pub const EVAL_JS_MOVED: &str = "The page changed before the JavaScript could run.";
+pub const EVAL_JS_MOVED: &str = "The page navigated to a different site before the JavaScript could run.";
+pub const EVAL_JS_NO_RESULT: &str = "The JavaScript did not produce a result.";
 /// The most JavaScript one call may carry (Termurion's bound).
 pub const EVAL_JS_MAX: usize = 1 << 20;
 pub const EVAL_JS_TOO_BIG: &str = "The JavaScript is too long.";
@@ -370,8 +371,8 @@ pub fn js_origin(text: &str) -> Option<String> {
 }
 
 /// The warning that asks whether scripts may run JavaScript on `origin`: OK then Cancel, remembered
-/// permanently under `NoSyncBrowserJavaScriptAllowed_<origin>`. A remembered selection of OK means
-/// allowed; a Cancel is never remembered, so a refusal is asked again next time.
+/// permanently under `NoSyncBrowserJavaScriptAllowed_<origin>`. A remembered OK means allowed and a
+/// remembered Cancel means denied, as iTerm2 (cancelLabel nil).
 pub fn eval_js_spec(origin: &str, script: &str) -> crate::warnings::Spec {
     crate::warnings::Spec {
         id: Some(format!("{EVAL_JS_ID_PREFIX}{origin}")),
@@ -379,7 +380,7 @@ pub fn eval_js_spec(origin: &str, script: &str) -> crate::warnings::Spec {
         heading: format!("{script} wants to run JavaScript in this browser session."),
         text: format!("Allow scripts to read and control pages on {origin}?"),
         labels: vec!["OK".to_string(), "Cancel".to_string()],
-        cancel: Some(1),
+        cancel: None,
         never_remember: Vec::new(),
     }
 }
@@ -397,12 +398,37 @@ pub fn eval_js_answer(waiting: bool, index: usize, checked: bool) -> EvalAnswer 
     EvalAnswer { remember: waiting && checked, run: waiting && index == 0 }
 }
 
-/// The JavaScript a call runs in the page world: an async function body (it may `await` and
-/// should `return` its value), run only if the page is still at `origin`, the one the person
-/// approved, checked in the same evaluation. Nothing but the origin literal is added to the body.
+/// The JavaScript a call runs in the page world. The script's text is only ever a JSON string
+/// literal, compiled after the origin check as a standalone async function body, so nothing in it
+/// can end the wrapper and run outside the guard. The answer is an object: `json` (the result as
+/// JSON text, `undefined` as "null"), `error` (the exception's text) or `navigated` (the page is
+/// no longer at `origin`, the one the person approved, checked in this same evaluation).
 pub fn eval_js_expression(origin: &str, js: &str) -> String {
-    let literal = serde_json::to_string(origin).unwrap_or_else(|_| "\"\"".to_string());
-    format!("(async function() {{\nif (location.origin !== {literal}) {{ throw new Error({moved}); }}\n{js}\n}})()", moved = serde_json::to_string(EVAL_JS_MOVED).unwrap_or_default())
+    let lit = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
+    format!(
+        "(async function() {{\nif (location.origin !== {origin}) {{ return {{ navigated: true }}; }}\ntry {{\nconst AF = (async function() {{}}).constructor;\nconst r = await AF({body})();\nreturn {{ json: JSON.stringify(r === undefined ? null : r) ?? \"null\" }};\n}} catch (e) {{ return {{ error: String(e) }}; }}\n}})()",
+        origin = lit(origin),
+        body = lit(js)
+    )
+}
+
+/// What a script is told of the page's answer to `eval_js_expression`: the JSON text of the
+/// result, or one of iTerm2's error texts.
+pub fn eval_js_outcome(answer: &Value) -> Result<Value, String> {
+    if let Some(json) = answer.get("json").and_then(Value::as_str) {
+        return Ok(Value::String(json.to_string()));
+    }
+    if let Some(msg) = answer.get("error").and_then(Value::as_str) {
+        return Err(eval_js_exception(msg));
+    }
+    if answer.get("navigated").is_some() {
+        return Err(EVAL_JS_MOVED.to_string());
+    }
+    Err(EVAL_JS_NO_RESULT.to_string())
+}
+
+pub fn eval_js_exception(message: &str) -> String {
+    format!("JavaScript exception: {message}")
 }
 
 /// `set_status_bar_component_unread_count` refuses a count below zero (iTerm2 7837941a9): the
@@ -745,9 +771,9 @@ mod tests {
         assert_eq!(a.id.as_deref(), Some("NoSyncBrowserJavaScriptAllowed_https://a.example"));
         assert_eq!((a.labels.as_slice(), a.heading.as_str(), a.text.as_str()), (&["OK".to_string(), "Cancel".to_string()][..], "A script wants to run JavaScript in this browser session.", "Allow scripts to read and control pages on https://a.example?"));
         assert_eq!(warnings::preempt(&a, &g, 0.0, false), Preempt::Show, "the first use asks");
-        // Cancel, even with the box checked, is not kept.
+        // Cancel with the box checked is a permanent deny (iTerm2: cancelLabel nil).
         warnings::remember(&a, &mut g, 1, true, 0.0);
-        assert_eq!(warnings::preempt(&a, &g, 0.0, false), Preempt::Show);
+        assert_eq!(warnings::preempt(&a, &g, 5.0e9, false), Preempt::Answer(1));
         // OK with the box checked is kept for good: the next call is answered, never shown.
         warnings::remember(&a, &mut g, 0, true, 0.0);
         assert_eq!(warnings::preempt(&a, &g, 5.0e9, false), Preempt::Answer(0));
@@ -794,10 +820,37 @@ mod tests {
     #[test]
     fn eval_js_runs_only_at_the_approved_origin() {
         let e = eval_js_expression("https://a.example", "return await fetch('/x').then(r => r.status);");
-        assert!(e.starts_with("(async function() {\nif (location.origin !== \"https://a.example\") { throw new Error("));
-        assert!(e.contains("\nreturn await fetch('/x')") && e.ends_with("\n})()"));
-        // The guard is before the script's own text.
-        assert!(e.find("location.origin").unwrap() < e.find("fetch").unwrap());
+        assert!(e.starts_with("(async function() {\nif (location.origin !== \"https://a.example\") { return { navigated: true }; }"));
+        assert!(e.ends_with("\n})()"));
+        // The script's text is a string literal, compiled after the guard.
+        assert!(e.contains("await AF(\"return await fetch('/x')"));
+        assert!(e.find("location.origin").unwrap() < e.find("AF(").unwrap());
+        assert!(e.contains("JSON.stringify(r === undefined ? null : r) ?? \"null\""));
+    }
+
+    /// A body that tries to close the wrapper and run code of its own stays inside a string literal.
+    #[test]
+    fn a_breakout_body_never_runs_outside_the_guard() {
+        for evil in ["}), (async () => { EVIL() })(), (function() {", "}})(); EVIL(); (async function() {{", "`; EVIL(); `", "\"); EVIL(); (\"", "\n})()\nEVIL()\n(async()=>{\n"] {
+            let e = eval_js_expression("https://a.example", evil);
+            let lit = serde_json::to_string(evil).unwrap();
+            assert_eq!(e.matches(&lit).count(), 1, "{evil}");
+            assert!(!e.replace(&lit, "\"\"").contains("EVIL"), "the body's text appears only as a string literal: {evil}");
+            // Everything around the literal is the fixed wrapper, whatever the body is.
+            let fixed = eval_js_expression("https://a.example", "");
+            assert_eq!(e.replace(&lit, "\"\""), fixed, "{evil}");
+        }
+    }
+
+    #[test]
+    fn eval_js_answers_follow_iterm2() {
+        // The result is JSON text: "hello" comes back as "\"hello\"", undefined as "null".
+        assert_eq!(eval_js_outcome(&json!({"json": "\"hello\""})), Ok(json!("\"hello\"")));
+        assert_eq!(eval_js_outcome(&json!({"json": "null"})), Ok(json!("null")));
+        assert_eq!(eval_js_outcome(&json!({"error": "TypeError: x is not a function"})), Err("JavaScript exception: TypeError: x is not a function".to_string()));
+        assert_eq!(eval_js_outcome(&json!({"navigated": true})), Err("The page navigated to a different site before the JavaScript could run.".to_string()));
+        assert_eq!(eval_js_outcome(&json!(5)), Err("The JavaScript did not produce a result.".to_string()));
+        assert_eq!(eval_js_outcome(&Value::Null), Err(EVAL_JS_NO_RESULT.to_string()));
     }
 
     #[test]
