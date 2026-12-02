@@ -148,6 +148,59 @@ pub fn evaluate_cmd(template: &str, lookup: &dyn Fn(&str) -> Option<String>, mat
     crate::semantic::build_cmd_line(&pieces).ok_or_else(|| crate::semantic::CMD_REFUSED.to_string())
 }
 
+/// One piece of a parameter that reads only the trigger's own match: text, `matches[N]`, `line`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LocalPart {
+    Text(String),
+    Match(usize),
+    Line,
+}
+
+/// A template made only of text, `\(matches[N])` and `\(line)`, parsed once (when the trigger
+/// loads) so a match fills it in with no parse and no scope lookup (iTerm2 3a97d1ca0). None
+/// for anything else, which goes the general way.
+pub fn local_parts(template: &str) -> Option<Vec<LocalPart>> {
+    if expr::unclosed_at(template).is_some() {
+        return None;
+    }
+    let raw = expr::template_pieces(template);
+    if !raw.iter().any(|(is_expr, _)| *is_expr) {
+        return None;
+    }
+    let mut out = Vec::new();
+    for (is_expr, text) in raw {
+        if !is_expr {
+            out.push(LocalPart::Text(text));
+            continue;
+        }
+        let body = text.trim();
+        if body == "line" {
+            out.push(LocalPart::Line);
+            continue;
+        }
+        let inner = body.strip_prefix("matches")?.trim_start().strip_prefix('[')?.strip_suffix(']')?.trim();
+        if inner.is_empty() || !inner.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        out.push(LocalPart::Match(inner.parse().ok()?));
+    }
+    Some(out)
+}
+
+/// The filled-in template. None when a match number is past the groups, so the general path
+/// reports it as it always did.
+pub fn fill_local(parts: &[LocalPart], matches: &[Option<&str>], row: i64) -> Option<String> {
+    let mut out = String::new();
+    for p in parts {
+        match p {
+            LocalPart::Text(t) => out.push_str(t),
+            LocalPart::Match(n) => out.push_str(matches.get(*n)?.unwrap_or("")),
+            LocalPart::Line => out.push_str(&row.to_string()),
+        }
+    }
+    Some(out)
+}
+
 /// Evaluates an interpolated string with the lax policy on (an undefined bare reference is
 /// empty) and function calls refused.
 pub fn evaluate(template: &str, lookup: &dyn Fn(&str) -> Option<String>, matches: &[Option<&str>]) -> Result<String, String> {

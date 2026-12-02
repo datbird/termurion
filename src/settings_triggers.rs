@@ -80,14 +80,15 @@ thread_local! {
     static CPU: std::cell::RefCell<Vec<Vec<f64>>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Where the profile's trigger `i` sits in a screen's list, which has no browser-action triggers
-/// (`triggers_of` drops them): the count of terminal triggers before it. None for a browser action.
+/// Where the profile's trigger `i` sits in the screen's timed triggers, which leave out browser
+/// actions (`triggers_of` drops them) and events (they never match a line): the count of line
+/// triggers before it. None for a browser action or an event.
 pub fn screen_index(list: &[Trigger], i: usize) -> Option<usize> {
     let t = list.get(i)?;
-    if triggers::is_browser_action(&t.action) {
+    if !triggers::evaluates(t) {
         return None;
     }
-    Some(list[..i].iter().filter(|t| !triggers::is_browser_action(&t.action)).count())
+    Some(list[..i].iter().filter(|t| triggers::evaluates(t)).count())
 }
 
 /// The times of the session Edit Session points at (empty: none).
@@ -490,7 +491,7 @@ pub fn pick_browser_action(t: &mut Trigger, class: &str, interpolated: bool, wor
     t.parameter = match info.class {
         "ReloadBrowserTrigger" => "60".into(),
         "InjectJavascriptContentTrigger" | "InjectJavascriptURLTrigger" => "console.log('Testing');".into(),
-        "iTerm2SharedARC.HyperlinkBrowserTrigger" => if interpolated { "https://\\(match0)" } else { "https://\\0" }.into(),
+        "iTerm2SharedARC.HyperlinkBrowserTrigger" => if interpolated { "https://\\(matches[0])" } else { "https://\\0" }.into(),
         "iTerm2SharedARC.HighlightBrowserTrigger" => browser_colors_param(Some(Rgb { r: 255, g: 255, b: 255 }), Some(Rgb { r: 255, g: 0, b: 0 })),
         "iTermEnterWorkgroupBrowserTrigger" => triggers::effective_workgroup("", workgroups).unwrap_or_default(),
         _ => String::new(),
@@ -1317,7 +1318,7 @@ mod tests {
         pick_browser_action(&mut t, "iTerm2SharedARC.HyperlinkBrowserTrigger", false, &[]);
         assert_eq!(t.parameter, "https://\\0");
         pick_browser_action(&mut t, "iTerm2SharedARC.HyperlinkBrowserTrigger", true, &[]);
-        assert_eq!(t.parameter, "https://\\(match0)");
+        assert_eq!(t.parameter, "https://\\(matches[0])");
         let mut c = trig("", "y", "iTerm2SharedARC.HighlightBrowserTrigger", "#ffffff;#ff0000");
         c.match_type = 2;
         c.extra.insert(CONTENT_REGEX_KEY.into(), "x".into());
@@ -1384,5 +1385,28 @@ mod tests {
         assert_eq!(names.len(), 1, "no temporary file stays: {names:?}");
         let sddl = crate::localfs::dacl_sddl(&file.parent().unwrap().unfollowed("t.it2triggers").unwrap()).unwrap();
         assert!(sddl.contains("D:P(A;;FA;;;"), "owner-only: {sddl}");
+    }
+
+    /// iTerm2 0c7dbe4b3: the interpolated default for Make Hyperlink names a variable that
+    /// exists (`matches`, not `match0`), so it fills in a working URL.
+    #[test]
+    fn make_hyperlink_default_is_a_working_url() {
+        let mut t = trig("", "", "iTerm2SharedARC.ReaderModeBrowserTrigger", "");
+        pick_browser_action(&mut t, "iTerm2SharedARC.HyperlinkBrowserTrigger", true, &[]);
+        assert_eq!(t.parameter, "https://\\(matches[0])");
+        let url = crate::interp::evaluate(&t.parameter, &|_| None, &[Some("example.com/x")]).unwrap();
+        assert_eq!(url, "https://example.com/x");
+        assert!(crate::triggers::hyperlink_url_ok(&url).is_some(), "a URL the hyperlink action accepts");
+        assert_eq!(crate::interp::evaluate(&"https://\\(match0)", &|_| None, &[Some("example.com/x")]).unwrap(), "https://", "the old default was empty");
+        assert_eq!(triggers::action_info("iTermHyperlinkTrigger").unwrap().placeholder, "https://\\0");
+    }
+
+    /// iTerm2 e5b20cc63: a trigger's place among the screen's timed ones skips events.
+    #[test]
+    fn cpu_samples_skip_event_triggers() {
+        let mut event = trig("e", "", "BellTrigger", "");
+        event.match_type = 113;
+        let list = vec![trig("a", "a", "BounceTrigger", "0"), event, trig("c", "c", "BounceTrigger", "0")];
+        assert_eq!((screen_index(&list, 0), screen_index(&list, 1), screen_index(&list, 2)), (Some(0), None, Some(1)));
     }
 }

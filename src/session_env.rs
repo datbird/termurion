@@ -534,4 +534,16 @@ mod tests {
         assert_eq!(term_var(&["ITERM_PROFILE=a".into()], false, "xterm").as_deref(), Some("TERM=xterm"));
         assert_eq!(term_var(&[], true, "xterm"), None);
     }
+
+    /// iTerm2 e1f5e2f3d: a value that starts with a combining mark (ITERM_PROFILE carries the
+    /// profile's name) still splits at the first `=`.
+    #[test]
+    fn environment_entries_split_on_the_first_equals() {
+        let mark = "\u{20e4}";
+        let entry = format!("ITERM_PROFILE={mark}name=more");
+        assert_eq!(merge(Vec::new(), &[entry.clone()]), vec![("ITERM_PROFILE".to_string(), format!("{mark}name=more"))]);
+        assert_eq!(entry_name(&entry), "ITERM_PROFILE");
+        assert_eq!(overlay(vec!["ITERM_PROFILE=old".into()], &[entry.clone()]), vec![entry.clone()], "replaced in place, not added twice");
+        assert_eq!(launch_last(vec!["ITERM_PROFILE=old".into(), "A=1".into()], &[entry.clone()]), vec!["A=1".to_string(), entry]);
+    }
 }

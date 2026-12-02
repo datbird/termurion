@@ -28,16 +28,26 @@ impl Trigger {
     pub fn from_table(t: &toml::Table) -> Trigger {
         let s = |k: &str| t.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         let b = |k: &str| t.get(k).and_then(|v| v.as_bool().or_else(|| v.as_integer().map(|i| i != 0))).unwrap_or(false);
+        let action = s("action");
+        // iTerm2 saves a menu choice as a number, and takes a hand-written number as its text.
+        // Only a string or a number counts (iTerm2 c788da7f3): a list, a table or a date is
+        // dropped, and Invoke Script Function runs only a string.
+        let number = |v: &toml::Value| match v {
+            toml::Value::Integer(n) => Some(n.to_string()),
+            toml::Value::Float(f) if f.fract() == 0.0 => Some((*f as i64).to_string()),
+            toml::Value::Float(f) => Some(f.to_string()),
+            toml::Value::Boolean(b) => Some(if *b { "1" } else { "0" }.to_string()),
+            _ => None,
+        };
+        let parameter = match t.get("parameter") {
+            Some(v) if action == "iTermRPCTrigger" && number(v).is_some() => String::new(),
+            Some(v) => number(v).unwrap_or_else(|| s("parameter")),
+            None => String::new(),
+        };
         Trigger {
             regex: s("regex"),
-            action: s("action"),
-            // iTerm2 saves a menu choice as a number.
-            parameter: match t.get("parameter") {
-                Some(toml::Value::Integer(n)) => n.to_string(),
-                Some(toml::Value::Float(f)) if f.fract() == 0.0 => (*f as i64).to_string(),
-                Some(toml::Value::Float(f)) => f.to_string(),
-                _ => s("parameter"),
-            },
+            action,
+            parameter,
             instant: b("partial"),
             enabled: !b("disabled"),
             name: s("name"),
@@ -297,6 +307,18 @@ pub fn allowed_events(class: &str) -> Vec<crate::trigger_events::EventKind> {
     use crate::trigger_events::EventKind;
     let live = action_info(class).is_some_and(|a| a.live_session_only);
     EventKind::ALL.iter().copied().filter(|e| !(live && *e == EventKind::SessionEnded)).collect()
+}
+
+/// An event match type (iTerm2's `iTermTriggerMatchTypeIsEvent`): fired by what happens, not by
+/// a line of output.
+pub fn is_event(match_type: i64) -> bool {
+    match_type >= 100
+}
+
+/// Whether the screen's line scan keeps this trigger, so the one whose time and stats Edit Session
+/// shows (`PTYTriggerEvaluator.evaluatesTrigger`): not a browser action, not an event.
+pub fn evaluates(t: &Trigger) -> bool {
+    !is_browser_action(&t.action) && !is_event(t.match_type)
 }
 
 /// Whether a trigger of this action may match this way (a stored one from an import may not).
@@ -1033,5 +1055,59 @@ mod tests {
         }
         assert_eq!(css_color("#ABCDEF"), Some("#ABCDEF".into()));
         assert_eq!(css_color("#ff0000\n"), None);
+    }
+
+    fn table(text: &str) -> toml::Table {
+        toml::from_str(text).unwrap()
+    }
+
+    /// iTerm2 e170f0674: a trigger with no regex, or a regex that is not text, loads as an empty
+    /// regex (a hand-written event trigger has no use for one).
+    #[test]
+    fn a_trigger_without_a_regex_loads() {
+        let none = Trigger::from_table(&table("action = \"BellTrigger\"\nmatchType = 105"));
+        assert_eq!((none.regex.as_str(), none.match_type), ("", 105));
+        let odd = Trigger::from_table(&table("action = \"BellTrigger\"\nregex = [1, 2]"));
+        assert_eq!(odd.regex, "");
+        let list = toml::Value::Array(vec![toml::Value::Table(table("action = \"BellTrigger\"")), toml::Value::Table(table("regex = \"x\""))]);
+        assert_eq!(parse_list(&list).len(), 2, "the write point keeps the one with an action");
+        assert_eq!(parse_list(&clean(&list)).len(), 1);
+        let mut s = crate::screen::Screen::new(20, 3);
+        s.set_triggers(parse_list(&list), Default::default());
+        s.feed(b"anything\r\n");
+    }
+
+    /// iTerm2 c788da7f3: only text and numbers are parameters. A list, a table or a date is
+    /// dropped, a number is used as its text, and Invoke Script Function runs only text.
+    #[test]
+    fn malformed_untrusted_parameters_are_ignored() {
+        let p = |action: &str, value: &str| Trigger::from_table(&table(&format!("action = \"{action}\"\nparameter = {value}"))).parameter;
+        assert_eq!(p("BounceTrigger", "[1, 2]"), "");
+        assert_eq!(p("MarkTrigger", "{ a = 1 }"), "");
+        assert_eq!(p("SendTextTrigger", "1979-05-27T07:32:00Z"), "");
+        assert_eq!(p("SendTextTrigger", "42"), "42", "a number where text is expected is used as text");
+        assert_eq!(p("SendTextTrigger", "1.5"), "1.5");
+        assert_eq!(p("SendTextTrigger", "\"hi\""), "hi");
+        assert_eq!(p("iTermRPCTrigger", "7"), "", "a number is not a function call");
+        assert_eq!(p("iTermRPCTrigger", "\"f()\""), "f()");
+        // Every action with every wrong type: no panic when output matches.
+        for info in CATALOG {
+            for bad in ["[1]", "{ a = 1 }", "[]", "true", "3"] {
+                let t = Trigger::from_table(&table(&format!("action = \"{}\"\nregex = \"go\"\nparameter = {bad}", info.class)));
+                let mut s = crate::screen::Screen::new(20, 3);
+                s.set_triggers(vec![t], crate::trigger_eval::TriggerPrefs { interpolated: true, ..Default::default() });
+                s.feed(b"go\r\n");
+            }
+        }
+    }
+
+    /// iTerm2 e5b20cc63: Edit Session pairs its stats with the triggers the screen keeps.
+    #[test]
+    fn event_triggers_are_not_evaluated_per_line() {
+        let line = Trigger::from_table(&table("action = \"BellTrigger\"\nregex = \"x\""));
+        let event = Trigger::from_table(&table("action = \"BellTrigger\"\nmatchType = 113"));
+        let browser = Trigger::from_table(&table("action = \"ReloadBrowserTrigger\"\nmatchType = 1"));
+        assert!(evaluates(&line) && !evaluates(&event) && !evaluates(&browser));
+        assert!(is_event(100) && !is_event(99));
     }
 }

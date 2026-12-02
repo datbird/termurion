@@ -4,6 +4,7 @@
 use std::time::{Instant, SystemTime};
 
 use crate::screen::Screen;
+use crate::trigger_eval::{Firing, MAX_HELD_FIRES};
 use crate::triggers;
 
 /// iTerm2's events, in match-type order from 100.
@@ -171,11 +172,41 @@ pub struct EventState {
 }
 
 impl Screen {
+    /// A session being set up cannot act on triggers yet (a split pane joins its tab, which
+    /// changes a variable, before the pane is ready): fires wait until `resume_firing`.
+    pub fn hold_firing(&mut self) {
+        if self.triggers.firing == Firing::Live {
+            self.triggers.firing = Firing::Held;
+        }
+    }
+
+    /// Delivers what was held, in order. After `stop_firing` it makes the session live again.
+    pub fn resume_firing(&mut self) {
+        let held = std::mem::take(&mut self.triggers.held);
+        if self.triggers.firing == Firing::Live {
+            return;
+        }
+        self.triggers.firing = Firing::Live;
+        for (trigger, captures) in held {
+            // A trigger the profile dropped since the fire is gone with it.
+            if let Some(i) = self.triggers.list.iter().position(|c| c.trigger == trigger) {
+                self.fire_trigger_with(i, &captures);
+            }
+        }
+    }
+
+    /// The session ended: held fires, timers and variable events stop (Session Ended triggers
+    /// have run first).
+    pub fn stop_firing(&mut self) {
+        self.triggers.firing = Firing::Stopped;
+        self.triggers.held.clear();
+    }
+
     /// Runs the triggers for an event. `captures` are `\0`, `\1`, and on.
     pub(crate) fn fire_event(&mut self, kind: EventKind, facts: &EventFacts, captures: &[String]) {
         // Output an action injects runs no triggers, and an event an action causes (a
         // variable it sets) goes only a few levels deep: a trigger cannot feed itself forever.
-        if self.triggers.busy || self.triggers.event_depth >= MAX_EVENT_DEPTH {
+        if self.triggers.busy || self.triggers.event_depth >= MAX_EVENT_DEPTH || self.triggers.firing == Firing::Stopped {
             return;
         }
         self.triggers.event_depth += 1;
@@ -204,6 +235,9 @@ impl Screen {
     /// and every quiet spell ends.
     pub(crate) fn events_on_output(&mut self) {
         self.last_output = Some(Instant::now());
+        if self.triggers.firing == Firing::Stopped {
+            return;
+        }
         let back: Vec<usize> = self
             .triggers
             .list
@@ -222,6 +256,9 @@ impl Screen {
 
     /// Idle (Silence) after each trigger's timeout without output, and Long-Running Command.
     pub fn check_event_timers(&mut self, now: Instant) {
+        if self.triggers.firing == Firing::Stopped {
+            return;
+        }
         let idle = [EventKind::Idle.match_type(), EventKind::ActivityAfterIdle.match_type()];
         let running = self.marks.last_command.and_then(|id| self.marks.records.get(&id).filter(|m| m.end.is_none()).map(|m| (id, m.command.clone(), m.start)));
         for i in 0..self.triggers.list.len() {
@@ -257,7 +294,7 @@ impl Screen {
     /// Whether any trigger waits on time (the window's timer checks back).
     pub fn has_timed_events(&self) -> bool {
         let timed = [EventKind::Idle.match_type(), EventKind::ActivityAfterIdle.match_type(), EventKind::LongRunningCommand.match_type()];
-        self.triggers.list.iter().any(|c| c.trigger.enabled && timed.contains(&c.trigger.match_type))
+        self.triggers.firing != Firing::Stopped && self.triggers.list.iter().any(|c| c.trigger.enabled && timed.contains(&c.trigger.match_type))
     }
 
     /// The window saw the foreground job change.
@@ -309,6 +346,16 @@ impl Screen {
     /// True to stop the rest.
     pub(crate) fn fire_trigger_with(&mut self, i: usize, captures: &[String]) -> bool {
         let Some(c) = self.triggers.list.get(i) else { return false };
+        match self.triggers.firing {
+            Firing::Live => {}
+            Firing::Held => {
+                if self.triggers.held.len() < MAX_HELD_FIRES {
+                    self.triggers.held.push((c.trigger.clone(), captures.to_vec()));
+                }
+                return false;
+            }
+            Firing::Stopped => return false,
+        }
         let param = c.trigger.parameter.clone();
         let groups: Vec<Option<&str>> = if captures.is_empty() { vec![Some("")] } else { captures.iter().map(|s| Some(s.as_str())).collect() };
         let value = if crate::trigger_eval::raw_parameter(&c.trigger.action) {
@@ -316,7 +363,15 @@ impl Screen {
         } else if self.triggers.prefs.interpolated && param.contains("\\(") {
             // A command line through the one builder: its values refused or quoted (B3).
             let var = |n: &str| self.trigger_var(n, 0);
-            let evaluated = if triggers::runs_command(&c.trigger.action) { crate::interp::evaluate_cmd(&param, &var, &groups, true) } else { crate::interp::evaluate(&param, &var, &groups) };
+            let runs = triggers::runs_command(&c.trigger.action);
+            let local = if runs { None } else { c.local.as_deref().and_then(|p| crate::interp::fill_local(p, &groups, 0)) };
+            let evaluated = if let Some(v) = local {
+                Ok(v)
+            } else if runs {
+                crate::interp::evaluate_cmd(&param, &var, &groups, true)
+            } else {
+                crate::interp::evaluate(&param, &var, &groups)
+            };
             match evaluated {
                 Ok(v) => v,
                 Err(e) => {
@@ -568,5 +623,62 @@ mod tests {
         assert!(alerts(&mut s).is_empty(), "no change, no event");
         s.set_job(None, vec![]);
         assert_eq!(alerts(&mut s), vec!["ended vim"]);
+    }
+
+    /// iTerm2 1e66fea95: a session still being set up holds its event triggers, delivers them
+    /// in order once it is ready, and after it ended nothing fires.
+    #[test]
+    fn event_triggers_wait_for_setup_and_stop_at_termination() {
+        let mut s = Screen::new(40, 4);
+        s.set_triggers(vec![event(EventKind::BellReceived, "bell", &[]), event(EventKind::DirectoryChanged, "dir \\0", &[])], TriggerPrefs::default());
+        s.hold_firing();
+        s.feed(b"\x1b]1337;CurrentDir=/a\x07\x07");
+        assert!(alerts(&mut s).is_empty(), "held");
+        s.resume_firing();
+        assert_eq!(alerts(&mut s), vec!["dir /a", "bell"], "in the order they came");
+        s.resume_firing();
+        assert!(alerts(&mut s).is_empty(), "delivered once");
+        // The queue is bounded.
+        s.hold_firing();
+        for _ in 0..(MAX_HELD_FIRES + 50) {
+            s.feed(b"\x07");
+        }
+        s.resume_firing();
+        assert_eq!(alerts(&mut s).len(), MAX_HELD_FIRES);
+        // Stopped: held fires are dropped, no event fires, no timer wakes the window.
+        let mut idle = event(EventKind::Idle, "idle", &[]);
+        idle.extra.insert("eventParams".into(), toml::Value::Table(toml::Table::from_iter([("timeout".to_string(), toml::Value::Integer(1))])));
+        s.set_triggers(vec![event(EventKind::BellReceived, "bell", &[]), idle], TriggerPrefs::default());
+        assert!(s.has_timed_events());
+        s.hold_firing();
+        s.feed(b"\x07");
+        s.stop_firing();
+        s.feed(b"\x07");
+        s.check_event_timers(Instant::now() + std::time::Duration::from_secs(60));
+        assert!(alerts(&mut s).is_empty(), "nothing fires after the session ended");
+        assert!(!s.has_timed_events(), "and no timer wakes the window");
+        // A session brought back to life fires again, and does not replay what it dropped.
+        s.resume_firing();
+        assert!(alerts(&mut s).is_empty());
+        s.feed(b"\x07");
+        assert_eq!(alerts(&mut s), vec!["bell"]);
+    }
+
+    /// The 3.7.8 note: a Variable Changed trigger on a tab variable also runs for a new split pane.
+    /// The pane joins its tab, and the variable changes, before the pane is ready; the fire waits
+    /// and then runs instead of being lost.
+    #[test]
+    fn variable_changed_on_a_tab_runs_for_a_new_split() {
+        let watch = [("variableName", toml::Value::String("user.tab".into()))];
+        let mut s = Screen::new(40, 4);
+        s.set_triggers(vec![event(EventKind::VariableChanged, "tab \\(matches[0]) is \\(matches[1])", &watch)], TriggerPrefs { interpolated: true, ..Default::default() });
+        s.hold_firing();
+        s.set_user_var("tab", "7".into());
+        s.set_user_var("other", "1".into());
+        assert!(alerts(&mut s).is_empty(), "the new pane is not ready");
+        s.resume_firing();
+        assert_eq!(alerts(&mut s), vec!["tab 7 is user.tab"]);
+        s.set_user_var("tab", "8".into());
+        assert_eq!(alerts(&mut s), vec!["tab 8 is user.tab"], "live again");
     }
 }

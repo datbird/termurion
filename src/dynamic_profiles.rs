@@ -421,6 +421,22 @@ fn has_long_string(v: &Json, depth: usize) -> bool {
     }
 }
 
+const KEYBOARD_MAP_KEY: &str = "Keyboard Map";
+
+/// JSON null means a value is absent: dropped everywhere in the profile, in arrays too.
+fn without_nulls(v: &Json) -> Option<Json> {
+    match v {
+        Json::Null => None,
+        Json::Array(a) => Some(Json::Array(a.iter().filter_map(without_nulls).collect())),
+        Json::Object(o) => Some(Json::Object(without_nulls_map(o))),
+        other => Some(other.clone()),
+    }
+}
+
+fn without_nulls_map(o: &Entry) -> Entry {
+    o.iter().filter_map(|(k, v)| Some((k.clone(), without_nulls(v)?))).collect()
+}
+
 /// A Guid is 1 to 128 characters of letters, digits and ". _ { } -" (it becomes the profile's
 /// identity, a file name in places and a session's Guid).
 fn valid_guid(g: &str) -> bool {
@@ -439,8 +455,10 @@ pub fn parse_file(path: &str, bytes: &[u8], saved_guids: &dyn Fn(&str) -> bool) 
         Ok(r) => r,
         Err(e) => return (None, vec![e]),
     };
-    let Some(Json::Array(list)) = root.get("Profiles") else {
-        return (None, vec![format!("Dynamic Profiles file {path} does not have a \u{201c}Profiles\u{201d} key at the root.")]);
+    let list = match root.get("Profiles") {
+        Some(Json::Array(list)) => list,
+        Some(_) => return (None, vec![format!("In Dynamic Profiles file {path}, the value of \u{201c}Profiles\u{201d} must be an array.")]),
+        None => return (None, vec![format!("Dynamic Profiles file {path} does not have a \u{201c}Profiles\u{201d} key at the root.")]),
     };
     if list.len() > MAX_PROFILES {
         return (None, vec![format!("Dynamic Profiles file {path} has more than {MAX_PROFILES} profiles.")]);
@@ -456,6 +474,16 @@ pub fn parse_file(path: &str, bytes: &[u8], saved_guids: &dyn Fn(&str) -> bool) 
     let mut errors = Vec::new();
     let mut kept = Vec::new();
     for entry in list {
+        // These files are written by hand or by scripts: no value's type is trusted (iTerm2 75e03729b).
+        let Some(entry) = entry.as_object() else {
+            errors.push(format!("In Dynamic Profiles file {path}, an entry in \u{201c}Profiles\u{201d} is not an object (i.e., a dictionary), so it was ignored."));
+            continue;
+        };
+        let mut entry = without_nulls_map(entry);
+        if entry.get(KEYBOARD_MAP_KEY).is_some_and(|k| !k.is_object()) {
+            errors.push(format!("In Dynamic Profiles file {path}, the \u{201c}Keyboard Map\u{201d} of a profile is not an object (i.e., a dictionary), so it was ignored."));
+            entry.remove(KEYBOARD_MAP_KEY);
+        }
         let Some(guid) = entry.get("Guid").and_then(Json::as_str) else {
             errors.push(format!("Dynamic profile is missing the Guid field in file {path}"));
             continue;
@@ -477,7 +505,6 @@ pub fn parse_file(path: &str, bytes: &[u8], saved_guids: &dyn Fn(&str) -> bool) 
             errors.push(format!("Dynamic profile with Guid {guid} conflicts with non-dynamic profile with same Guid"));
             continue;
         }
-        let mut entry = entry.as_object().cloned().unwrap_or_default();
         entry.insert("Name".into(), Json::String(name));
         kept.push(entry);
     }
@@ -504,6 +531,9 @@ pub fn raw_profiles(bytes: &[u8]) -> Option<(Vec<Json>, FileType)> {
 pub struct Loaded {
     pub profiles: Vec<(Entry, String)>,
     pub errors: Vec<(String, String)>,
+    /// Follow-up lines that only go to the log ("Ignoring dynamic profiles in ..."): the error
+    /// that caused them was already counted, so they never count toward the alert (iTerm2 464374ce7).
+    pub notes: Vec<(String, String)>,
 }
 
 pub use crate::dynamic_profiles_trust::{Opened, Stat};
@@ -586,6 +616,7 @@ pub fn load_gated(folder: &Path, list: &dyn Fn(&Path) -> Vec<String>, saved_guid
         let full = folder.join(name.replace('/', std::path::MAIN_SEPARATOR_STR));
         let text = full.display().to_string();
         let fail = |got: &mut Loaded, message: String| got.errors.push((text.clone(), message));
+        let note = |got: &mut Loaded| got.notes.push((text.clone(), ignoring_text(&text)));
         if name.split('/').count() > MAX_DEPTH {
             fail(&mut got, format!("Dynamic Profiles file {text} is skipped: it is more than {MAX_DEPTH} folders deep."));
             continue;
@@ -602,7 +633,7 @@ pub fn load_gated(folder: &Path, list: &dyn Fn(&Path) -> Vec<String>, saved_guid
             Ok(o) => o,
             Err(e) => {
                 fail(&mut got, format!("Could not read Dynamic Profile from file {text}: {e}"));
-                fail(&mut got, ignoring_text(&text));
+                note(&mut got);
                 continue;
             }
         };
@@ -619,12 +650,12 @@ pub fn load_gated(folder: &Path, list: &dyn Fn(&Path) -> Vec<String>, saved_guid
             (false, Ok(b)) => b,
             (true, _) => {
                 fail(&mut got, format!("Could not read Dynamic Profile from file {text}: not a file"));
-                fail(&mut got, ignoring_text(&text));
+                note(&mut got);
                 continue;
             }
             (false, Err(e)) => {
                 fail(&mut got, format!("Could not read Dynamic Profile from file {text}: {e}"));
-                fail(&mut got, ignoring_text(&text));
+                note(&mut got);
                 continue;
             }
         };
@@ -633,7 +664,7 @@ pub fn load_gated(folder: &Path, list: &dyn Fn(&Path) -> Vec<String>, saved_guid
             fail(&mut got, e);
         }
         let Some((entries, _)) = parsed else {
-            fail(&mut got, ignoring_text(&text));
+            note(&mut got);
             continue;
         };
         if got.profiles.len() + entries.len() > MAX_PROFILES {
@@ -930,7 +961,7 @@ mod tests {
         assert_eq!(got.profiles.len(), 1);
         assert_eq!(got.profiles[0].1, folder.join("sub").join("b.json").display().to_string());
         let ignoring = format!("Ignoring dynamic profiles in \u{201c}{}\u{201d} because of an error.", sub.display());
-        assert!(got.errors.iter().any(|(f, e)| e == &ignoring && f == &sub.display().to_string()), "{:?}", got.errors);
+        assert!(got.notes.iter().any(|(f, e)| e == &ignoring && f == &sub.display().to_string()), "{:?}", got.errors);
 
         let appdata = Path::new("C:\\Users\\me\\AppData\\Roaming");
         let home = Path::new("C:\\Users\\me");
@@ -1077,7 +1108,8 @@ mod tests {
         let got = load(&folder, &read, &list, &none_saved);
         let path = folder.join("bad.json").display().to_string();
         assert!(got.profiles.is_empty());
-        assert!(got.errors.iter().any(|(_, e)| e == &format!("Ignoring dynamic profiles in \u{201c}{path}\u{201d} because of an error.")));
+        assert!(got.notes.iter().any(|(_, e)| e == &format!("Ignoring dynamic profiles in \u{201c}{path}\u{201d} because of an error.")));
+        assert!(got.errors.iter().all(|(_, e)| !e.starts_with("Ignoring")), "the follow-up is only logged: {:?}", got.errors);
         let read = |_: &Path| Err("access denied".to_string());
         let got = load(&folder, &read, &list, &none_saved);
         assert!(got.errors.iter().any(|(_, e)| e == &format!("Could not read Dynamic Profile from file {path}: access denied")), "{:?}", got.errors);
@@ -1515,5 +1547,65 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// iTerm2 75e03729b: the types of a hand-written file are not trusted. A wrong-typed value is
+    /// dropped or reported, never a panic, and the rest of the file still loads.
+    #[test]
+    fn dynamic_profile_values_of_the_wrong_type_are_dropped() {
+        let parse = |v: serde_json::Value| parse_file("f.json", &serde_json::to_vec(&v).unwrap(), &none_saved);
+        let (got, errors) = parse(json!({"Profiles": "no"}));
+        assert!(got.is_none());
+        assert_eq!(errors, vec!["In Dynamic Profiles file f.json, the value of \u{201c}Profiles\u{201d} must be an array.".to_string()]);
+        let (_, errors) = parse(json!({"Profiles": null}));
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("must be an array"), "{errors:?}");
+        let (_, errors) = parse(json!({}));
+        assert!(errors[0].contains("does not have a"), "a missing key keeps its own text: {errors:?}");
+
+        let (got, errors) = parse(json!({"Profiles": [
+            5,
+            "x",
+            null,
+            {"Guid": "A", "Name": "a", "Keyboard Map": [1], "Columns": null, "Tags": ["t", null], "Nested": {"k": null, "j": 1}, "Dynamic Profile Parent Name": 7},
+            {"Guid": "B", "Name": "b", "Keyboard Map": {"0x61-0x100000": {"Action": 1}}},
+            {"Guid": null, "Name": "c"}
+        ]}));
+        let (entries, _) = got.expect("the file still loads");
+        assert_eq!(entries.iter().map(|e| e["Guid"].as_str().unwrap()).collect::<Vec<_>>(), vec!["A", "B"]);
+        let a = &entries[0];
+        assert!(!a.contains_key("Keyboard Map"), "a Keyboard Map that is not a dictionary is dropped");
+        assert!(!a.contains_key("Columns"), "null is absent");
+        assert_eq!(a["Tags"], json!(["t"]), "null is gone from lists too");
+        assert_eq!(a["Nested"], json!({"j": 1}));
+        assert!(entries[1].contains_key("Keyboard Map"), "a dictionary stays");
+        let not_object = "In Dynamic Profiles file f.json, an entry in \u{201c}Profiles\u{201d} is not an object (i.e., a dictionary), so it was ignored.";
+        assert_eq!(errors.iter().filter(|e| e.as_str() == not_object).count(), 3, "{errors:?}");
+        assert!(errors.iter().any(|e| e == "In Dynamic Profiles file f.json, the \u{201c}Keyboard Map\u{201d} of a profile is not an object (i.e., a dictionary), so it was ignored."), "{errors:?}");
+        assert!(errors.iter().any(|e| e == "Dynamic profile is missing the Guid field in file f.json"), "{errors:?}");
+        // A parent name or Guid that is not text names no parent: the default profile.
+        let parent = |child: &Entry| parent_of(child, &|_| true, &|_| Some("G".into()));
+        assert_eq!(parent(&entries[0]), Parent::Default);
+        let mut with = entries[1].clone();
+        with.insert(PARENT_GUID_KEY.into(), json!(["x"]));
+        assert_eq!(parent(&with), Parent::Default);
+    }
+
+    /// iTerm2 464374ce7: each bad file counts once. Its "Ignoring ..." line is only logged, so N bad
+    /// files give N - 1 additional errors in the alert, not 2N - 1.
+    #[test]
+    fn the_error_alert_counts_each_bad_file_once() {
+        let folder = PathBuf::from("C:\\dp");
+        let list = |_: &Path| names(&["a.json", "b.json", "c.json"]);
+        let read = |_: &Path| Ok(b"{".to_vec());
+        let got = load(&folder, &read, &list, &none_saved);
+        assert_eq!(got.errors.len(), 3, "{:?}", got.errors);
+        assert_eq!(got.notes.len(), 3, "each file's follow-up goes to the log");
+        let messages: Vec<String> = got.errors.iter().map(|(_, m)| m.clone()).collect();
+        assert!(alert_text(&messages).ends_with("2 additional errors may be seen in the log."), "{}", alert_text(&messages));
+        // Unreadable files and a file that is not a list take the same path.
+        let read = |p: &Path| if p.ends_with("a.json") { Err("denied".to_string()) } else { Ok(br#"{"Profiles": 3}"#.to_vec()) };
+        let got = load(&folder, &read, &list, &none_saved);
+        assert_eq!((got.errors.len(), got.notes.len()), (3, 3), "{:?}", got.errors);
     }
 }

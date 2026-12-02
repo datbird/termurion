@@ -1733,7 +1733,7 @@ impl Screen {
     }
 
     fn feed_timed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        if self.triggers.list.is_empty() || self.triggers.busy {
+        if !self.scans_lines() || self.triggers.busy {
             return self.feed_untimed(bytes);
         }
         // The time the output took against the time its triggers took (the slow-triggers offer).
@@ -1767,7 +1767,7 @@ impl Screen {
         // every line is checked before it scrolls away.
         let g = self.term.grid();
         let limit = ((g.max_scroll_limit() + g.screen_lines()) / 2).max(1);
-        if self.triggers.list.is_empty() || bytes.len() < limit {
+        if !self.scans_lines() || bytes.len() < limit {
             return self.feed_chunk(bytes);
         }
         let mut reply = Vec::new();

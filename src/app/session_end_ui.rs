@@ -157,6 +157,8 @@ impl App {
         }
         if let Some(p) = self.panes.get_mut(&id) {
             p.own_mut().fire_event(crate::trigger_events::EventKind::SessionEnded, &Default::default(), &[]);
+            // Nothing after Session Ended: no timers, no variable events (iTerm2 1e66fea95).
+            p.own_mut().stop_firing();
         }
         self.take_requests();
         let custom = self.globals.string("SessionEndMessageText");

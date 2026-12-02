@@ -221,11 +221,34 @@ pub struct Compiled {
     pub events: crate::trigger_events::EventState,
     /// How long each check of the regex took, in microseconds (`Trigger.performanceHistogram`).
     pub cpu: crate::perf_stats::Histogram,
+    /// The parameter as pieces when it reads only the match (`matches[N]`, `line`): parsed once
+    /// here so a match never parses it again (iTerm2 3a97d1ca0).
+    pub(crate) local: Option<Vec<crate::interp::LocalPart>>,
 }
+
+/// Whether event triggers may run. A session that is still being set up holds them and a
+/// session that ended stops them (iTerm2 1e66fea95).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Firing {
+    #[default]
+    Live,
+    Held,
+    Stopped,
+}
+
+/// Fires queued while firing is held, at most (a flood of events cannot grow the queue).
+pub(crate) const MAX_HELD_FIRES: usize = 100;
 
 #[derive(Clone, Debug, Default)]
 pub struct TriggerState {
     pub list: Vec<Compiled>,
+    /// Places in `list` of the triggers the line scan visits: the ones that match text. Event
+    /// triggers stay out, so output with only event triggers pays nothing per line
+    /// (iTerm2 e5b20cc63).
+    scan: Vec<usize>,
+    pub(crate) firing: Firing,
+    /// Fires that came while firing was held, in order.
+    pub(crate) held: Vec<(Trigger, Vec<String>)>,
     pub prefs: TriggerPrefs,
     /// The next row number to check (rows before it were checked or skipped).
     next: i64,
@@ -448,9 +471,11 @@ impl Screen {
                     Ok(re) => (Some(re), None),
                     Err(e) => (None, Some(e)),
                 };
-                Compiled { trigger, re, error, last_line: None, off_here: false, events: Default::default(), cpu: Default::default() }
+                let local = crate::interp::local_parts(&trigger.parameter);
+                Compiled { trigger, re, error, last_line: None, off_here: false, events: Default::default(), cpu: Default::default(), local }
             })
             .collect();
+        self.triggers.scan = self.triggers.list.iter().enumerate().filter(|(_, c)| c.re.is_some() && c.trigger.match_type == 0).map(|(i, _)| i).collect();
         self.triggers.prefs = prefs;
     }
 
@@ -518,11 +543,17 @@ impl Screen {
     /// Whether the timer must come back for idempotent mode: only where it can run (triggers in the
     /// list, and not otherwise in use), so a pane on its primary screen never wakes the loop for it.
     pub fn idempotent_wake(&self) -> bool {
-        self.triggers.prefs.idempotent_mode && !self.triggers.list.is_empty() && !self.triggers_active()
+        self.triggers.prefs.idempotent_mode && self.scans_lines() && !self.triggers_active()
+    }
+
+    /// Whether any trigger matches text. Event triggers do not, so a profile with only those
+    /// never builds a line's text or times a feed.
+    pub(crate) fn scans_lines(&self) -> bool {
+        !self.triggers.list.is_empty() && !self.triggers.scan.is_empty()
     }
 
     fn triggers_active(&self) -> bool {
-        !self.triggers.list.is_empty() && !self.triggers.busy && (!self.term.mode().contains(TermMode::ALT_SCREEN) || self.triggers.prefs.interactive)
+        self.scans_lines() && !self.triggers.busy && (!self.term.mode().contains(TermMode::ALT_SCREEN) || self.triggers.prefs.interactive)
     }
 
     /// After output: each logical line that ended since the last check, once.
@@ -733,7 +764,7 @@ impl Screen {
     /// every logical line on the screen is checked again for the actions that are safe to
     /// repeat, at most once per `IdempotentTriggerModeRateLimit`.
     pub fn check_idempotent_triggers(&mut self, now: Instant) {
-        let usable = !self.triggers.list.is_empty() && !self.triggers.busy;
+        let usable = self.scans_lines() && !self.triggers.busy;
         let digest = self.tick_digest();
         let prefs = self.triggers.prefs;
         if !usable || !idempotent_due(self.triggers_active(), prefs.idempotent_mode, digest != self.triggers.idem_digest, self.triggers.idem_last, now, prefs.idempotent_every) {
@@ -759,7 +790,7 @@ impl Screen {
 
     /// Instant triggers on the line being written, at most every 0.5 s.
     pub fn check_instant_triggers(&mut self, now: Instant) {
-        if !self.triggers_active() || !self.triggers.list.iter().any(|c| c.trigger.instant && c.trigger.enabled) {
+        if !self.triggers_active() || !self.triggers.scan.iter().any(|&i| self.triggers.list.get(i).is_some_and(|c| c.trigger.instant && c.trigger.enabled)) {
             return;
         }
         if self.triggers.last_instant.is_some_and(|t| now.saturating_duration_since(t) < INSTANT_EVERY) {
@@ -827,16 +858,17 @@ impl Screen {
     /// `PTYTriggerEvaluator.stats`: for each trigger its name and regex and how long checking it took.
     pub fn trigger_stats(&self) -> String {
         let mut table = crate::perf_stats::Tabular::time();
-        for c in &self.triggers.list {
+        for c in self.triggers.list.iter().filter(|c| triggers::evaluates(&c.trigger)) {
             let label = format!("Trigger \u{201c}{}\u{201d} with regex \u{201c}{}\u{201d}", c.trigger.name, c.trigger.regex);
             table.add_histogram(&c.cpu, 2, "\u{b5}s", &label);
         }
         table.text()
     }
 
-    /// Each trigger's kept check times in microseconds, in list order (the editor's histogram).
+    /// Each line trigger's kept check times in microseconds, in list order (the editor's
+    /// histogram); event triggers have none.
     pub fn trigger_cpu(&self) -> Vec<Vec<f64>> {
-        self.triggers.list.iter().map(|c| c.cpu.samples().to_vec()).collect()
+        self.triggers.list.iter().filter(|c| triggers::evaluates(&c.trigger)).map(|c| c.cpu.samples().to_vec()).collect()
     }
 
     /// The action title and parameter of trigger `i`, for the message about its parameter.
@@ -851,11 +883,12 @@ impl Screen {
         if !instant && !self.triggers.idem_pass {
             self.triggers.lines_checked += 1;
         }
-        for i in 0..self.triggers.list.len() {
+        for k in 0..self.triggers.scan.len() {
             if self.over_budget() {
                 break;
             }
-            let c = &self.triggers.list[i];
+            let i = self.triggers.scan[k];
+            let Some(c) = self.triggers.list.get(i) else { break };
             let t = &c.trigger;
             if self.triggers.idem_pass && !triggers::action_info(&t.action).is_some_and(|a| a.idempotent) {
                 continue;
@@ -902,7 +935,12 @@ impl Screen {
                 } else if self.triggers.prefs.interpolated && param.contains("\\(") {
                     // A command line through the one builder: its values refused or quoted (B3).
                     let var = |n: &str| self.trigger_var(n, row);
-                    let evaluated = if triggers::runs_command(&self.triggers.list[i].trigger.action) {
+                    let runs = triggers::runs_command(&self.triggers.list[i].trigger.action);
+                    // A parameter that reads only its own match needs no parse and no lookup.
+                    let local = if runs { None } else { self.triggers.list[i].local.as_deref().and_then(|p| crate::interp::fill_local(p, &groups, row)) };
+                    let evaluated = if let Some(v) = local {
+                        Ok(v)
+                    } else if runs {
                         crate::interp::evaluate_cmd(&param, &var, &groups, true)
                     } else {
                         crate::interp::evaluate(&param, &var, &groups)
@@ -1151,6 +1189,8 @@ impl Screen {
             "ScriptTrigger" => ask(self, TriggerRequest::RunCommand(value.to_string())),
             "iTermSetTitleTrigger" => ask(self, TriggerRequest::SetTitle(value.to_string())),
             "PasswordTrigger" => ask(self, TriggerRequest::OpenPasswordManager(value.to_string())),
+            // Nothing to call (a parameter that was not text is dropped on load).
+            "iTermRPCTrigger" if value.is_empty() => Flow::More,
             // Every match on the line invokes (`iTermRPCTrigger.m:78` returns YES).
             "iTermRPCTrigger" => {
                 let captures = groups.iter().map(|g| g.unwrap_or("").to_string()).collect();
@@ -2635,4 +2675,106 @@ mod tests {
         }
     }
 
+    fn hand_written(text: &str) -> Trigger {
+        Trigger::from_table(&toml::from_str(text).unwrap())
+    }
+
+    /// iTerm2 bf8b833e5: a trigger written by hand leaves out keys that a saved one carries.
+    /// Both sides are read the same way, so a reload finds it unchanged and keeps its state.
+    #[test]
+    fn hand_written_triggers_keep_state_across_reload() {
+        let text = "action = \"AlertTrigger\"\nregex = \"go\"\nparameter = \"x\"\npartial = true";
+        let mut s = Screen::new(40, 5);
+        s.set_triggers(vec![hand_written(text)], TriggerPrefs::default());
+        s.disable_trigger_here(0);
+        s.triggers.list[0].last_line = Some(3);
+        s.set_triggers(vec![hand_written(text)], TriggerPrefs::default());
+        assert!(s.triggers.list[0].off_here, "the reload kept Disable This Alert");
+        assert_eq!(s.triggers.list[0].last_line, Some(3), "and the line it fired on");
+        // The same trigger as the editor saves it.
+        let saved = Trigger::from_table(&hand_written(text).to_table());
+        s.set_triggers(vec![saved], TriggerPrefs::default());
+        assert!(s.triggers.list[0].off_here);
+        s.set_triggers(vec![hand_written("action = \"AlertTrigger\"\nregex = \"go\"\nparameter = \"y\"\npartial = true")], TriggerPrefs::default());
+        assert!(!s.triggers.list[0].off_here, "a changed trigger starts over");
+    }
+
+    /// iTerm2 3a97d1ca0: a parameter that reads only its own match is parsed when the trigger
+    /// loads and filled in with no lookup, so output never waits on the session. Anything else
+    /// is evaluated as before, and both give the same text.
+    #[test]
+    fn a_match_interpolation_does_not_stall_output() {
+        let local = |p: &str| crate::interp::local_parts(p).is_some();
+        assert!(local("https://\\(matches[1])") && local("\\(line) \\( matches [ 0 ] )") && local("a\\(matches[2])b\\(matches[0])"));
+        assert!(!local("plain") && !local("\\(session.path)") && !local("\\(matches[1] + 1)") && !local("\\(matches[-1])") && !local("\\(matches[1]") && !local("\\(user.x ?? matches[1])"));
+        let mut s = Screen::with_scrollback(60, 5, 2000);
+        let prefs = TriggerPrefs { interpolated: true, ..Default::default() };
+        s.set_triggers(vec![trig(r"id=(\w+)", "AlertTrigger", "open \\(matches[1]) at \\(line) from \\(matches[0])", false), trig(r"id=(\w+)", "AlertTrigger", "path \\(session.path) \\(matches[1])", false)], prefs);
+        assert!(s.triggers.list[0].local.is_some() && s.triggers.list[1].local.is_none());
+        s.shell.cwd = Some("/w".into());
+        s.triggers.budget = Some(Duration::from_secs(60));
+        let mut want = Vec::new();
+        for n in 0..60 {
+            s.feed(format!("id=n{n}\r\n").as_bytes());
+            want.push((format!("open n{n} at {n} from id=n{n}"), format!("path /w n{n}")));
+        }
+        let texts: Vec<String> = s.take_requests().into_iter().filter_map(|r| match r {
+            Request::Trigger(TriggerRequest::Alert { text, .. }) => Some(text),
+            _ => None,
+        }).collect();
+        let got: Vec<(String, String)> = texts.chunks(2).map(|c| (c[0].clone(), c[1].clone())).collect();
+        assert_eq!(got, want, "the template and the general path agree");
+        // A match number past the groups goes the general way, which says what it always said.
+        s.set_triggers(vec![trig("go", "AlertTrigger", "\\(matches[4])", false)], prefs);
+        s.feed(b"go\r\n");
+        assert_eq!(alerts(&mut s), 1);
+    }
+
+    /// iTerm2 e5b20cc63: event triggers are not part of the line scan, so output with only
+    /// those builds no line text, times nothing and counts no line.
+    #[test]
+    fn event_triggers_stay_out_of_the_line_scan() {
+        let mut ev = trig("", "AlertTrigger", "e", false);
+        ev.match_type = crate::trigger_events::EventKind::JobStarted.match_type();
+        let mut s = Screen::with_scrollback(40, 5, 100);
+        s.set_triggers(vec![ev.clone(), ev.clone()], TriggerPrefs::default());
+        assert!(!s.scans_lines());
+        s.feed("a line\r\n".repeat(50).as_bytes());
+        assert_eq!(s.triggers.lines_checked, 0);
+        assert_eq!(s.triggers.slow.trig_total, Duration::ZERO);
+        assert!(s.trigger_cpu().is_empty() && s.trigger_stats().lines().count() <= 2, "events have no stats");
+        // With a text trigger among them only that one is visited and timed.
+        s.set_triggers(vec![ev.clone(), trig("line", "AlertTrigger", "t", false), ev], TriggerPrefs::default());
+        assert!(s.scans_lines());
+        s.feed(b"a line\r\n");
+        assert_eq!(s.triggers.lines_checked, 1);
+        assert_eq!(alerts(&mut s), 1);
+        assert_eq!(s.trigger_cpu().len(), 1);
+        assert_eq!(s.triggers.list[0].cpu.samples().len() + s.triggers.list[2].cpu.samples().len(), 0, "event triggers are never timed");
+        assert_eq!(s.triggers.list[1].cpu.samples().len(), 1);
+        // A burst of lines with only event triggers is not offered a slow-triggers turn-off.
+        let mut s = Screen::with_scrollback(40, 5, 100);
+        let mut ev = trig("", "AlertTrigger", "e", false);
+        ev.match_type = crate::trigger_events::EventKind::JobEnded.match_type();
+        s.set_triggers(vec![ev], TriggerPrefs { interactive: true, ..Default::default() });
+        s.feed(b"\x1b[?1049h");
+        for _ in 0..200 {
+            s.feed(b"\x1b[H\x1b[2Jfull screen redraw\r\n");
+        }
+        assert!(!s.take_requests().iter().any(|r| matches!(r, Request::Trigger(TriggerRequest::SlowOffer { .. }))));
+    }
+
+    /// iTerm2 d6e2da153: Set Profile Setting asks the window for the change, from a line and from
+    /// an event alike, and never changes anything itself.
+    #[test]
+    fn set_profile_setting_trigger_fires() {
+        let mut s = one("go", "iTermSetProfileBooleanTrigger", "Silence Bell\u{1}1", b"go\r\n");
+        assert_eq!(requests(&mut s), vec![TriggerRequest::ProfileSetting { key: "Silence Bell".into(), on: true }]);
+        let mut t = trig("", "iTermSetProfileBooleanTrigger", "Silence Bell\u{1}0", false);
+        t.match_type = crate::trigger_events::EventKind::BellReceived.match_type();
+        let mut s = Screen::new(40, 5);
+        s.set_triggers(vec![t], TriggerPrefs::default());
+        s.feed(b"\x07");
+        assert_eq!(requests(&mut s), vec![TriggerRequest::ProfileSetting { key: "Silence Bell".into(), on: false }]);
+    }
 }

@@ -389,23 +389,28 @@ impl App {
             .collect();
         let mut errors = loaded.errors.clone();
         errors.extend(parent_errors.into_iter().map(|m| (String::new(), m)));
-        self.dynamic_report(&errors);
+        self.dynamic_report(&errors, &loaded.notes);
         if changes.add.is_empty() && changes.update.is_empty() && changes.remove.is_empty() {
             return;
         }
         self.dynamic_refresh(&changes);
     }
 
-    /// Logs every error, and asks once unless an alert for an earlier burst still waits.
-    fn dynamic_report(&mut self, errors: &[(String, String)]) {
-        if errors.is_empty() {
-            return;
-        }
-        for (_, message) in errors {
+    /// Logs every error and note. Each reload examines every file, so its errors replace those of
+    /// an earlier reload whose alert is not answered yet: they are the same problems found again
+    /// (iTerm2 464374ce7). One alert waits at most, with the newest text, and one that waits
+    /// when a later reload finds nothing wrong is dropped. Notes are log lines only.
+    fn dynamic_report(&mut self, errors: &[(String, String)], notes: &[(String, String)]) {
+        for (_, message) in errors.iter().chain(notes) {
             self.dynamic_log(message);
         }
-        if self.alert_waits(|t| matches!(t, Then::DynamicProfilesError(_))) {
-            self.dynamic_errors_pending += errors.len();
+        self.dynamic_errors_pending = errors.len();
+        let showing = self.scripts_alert.as_ref().is_some_and(|(_, a)| matches!(a.then, Then::DynamicProfilesError(_)));
+        if showing {
+            return;
+        }
+        self.scripts_alerts.retain(|a| !matches!(a.then, Then::DynamicProfilesError(_)));
+        if errors.is_empty() {
             return;
         }
         let reveal = Some(PathBuf::from(&errors[0].0)).filter(|p| !errors[0].0.is_empty() && crate::localfs::is_local_file(p));
@@ -552,7 +557,7 @@ mod tests {
     }
 
     fn loaded(entries: Vec<Entry>) -> Loaded {
-        Loaded { profiles: entries.into_iter().map(|e| (e, "f.json".to_string())).collect(), errors: Vec::new() }
+        Loaded { profiles: entries.into_iter().map(|e| (e, "f.json".to_string())).collect(), errors: Vec::new(), notes: Vec::new() }
     }
 
     fn guids(s: &Store) -> Vec<String> {

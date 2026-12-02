@@ -178,7 +178,7 @@ impl App {
             let rules = self.store.get(&p.profile).map(crate::smartsel::rules).unwrap_or_default();
             // Every rule of Normal precision or more, the longest match first where they overlap.
             let mut hits: Vec<(usize, std::ops::Range<usize>)> = Vec::new();
-            for rule in rules.iter().filter(|r| r.precision >= 1.0) {
+            for rule in rules.iter().filter(|r| r.precision >= 1.0 && !r.regex.is_empty()) {
                 let Ok(re) = fancy_regex::Regex::new(&crate::smartsel::to_rust_regex(&rule.regex)) else { continue };
                 for (i, l) in lines.iter().enumerate() {
                     hits.extend(re.find_iter(&l.text).flatten().map(|m| (i, m.range())));

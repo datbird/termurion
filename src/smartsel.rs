@@ -83,6 +83,10 @@ pub struct Found {
 pub fn select_at(text: &str, click: usize, rules: &[Rule]) -> Option<Found> {
     let mut best: Option<(f64, Found)> = None;
     for (i, rule) in rules.iter().enumerate() {
+        // A rule from a hand-written or dynamic profile may have no regex (iTerm2 b7821dea8).
+        if rule.regex.is_empty() {
+            continue;
+        }
         let Ok(re) = fancy_regex::Regex::new(&to_rust_regex(&rule.regex)) else { continue };
         for caps in re.captures_iter(text).flatten() {
             let Some(m) = caps.get(0) else { continue };
@@ -108,7 +112,7 @@ pub fn select_at(text: &str, click: usize, rules: &[Rule]) -> Option<Found> {
 pub fn rules_matching_text(text: &str, rules: &[Rule]) -> Vec<(usize, Vec<String>)> {
     let mut out = Vec::new();
     for (i, rule) in rules.iter().enumerate() {
-        if rule.actions.is_empty() {
+        if rule.actions.is_empty() || rule.regex.is_empty() {
             continue;
         }
         let Ok(re) = fancy_regex::Regex::new(&to_rust_regex(&rule.regex)) else { continue };
@@ -401,5 +405,19 @@ mod text_tests {
         let found = rules_matching_text("write to me@host.com or 42 or 7", &rules);
         assert_eq!(found, vec![(0, vec!["me@host.com".to_string(), "me".to_string(), "host".to_string()]), (4, vec!["42".to_string()])]);
         assert!(rules_matching_text("", &rules).is_empty());
+    }
+
+    /// iTerm2 b7821dea8: a rule from a hand-written or dynamic profile may have no regex. It is
+    /// skipped, never an empty pattern that matches everywhere.
+    #[test]
+    fn a_smart_selection_rule_without_a_regex_is_skipped() {
+        let value: toml::Value = toml::from_str(r#"r = [ { notes = "none", precision = "very_high", actions = [ { title = "Copy", action = "copy:", parameter = "\\0" } ] }, { regex = 5, actions = [ { title = "Copy", action = "copy:", parameter = "\\0" } ] }, { regex = "\\w+", precision = "normal", actions = [ { title = "Copy", action = "copy:", parameter = "\\0" } ] } ]"#).map(|t: toml::Table| t["r"].clone()).unwrap();
+        let rules = rules_from(&value);
+        assert_eq!(rules.len(), 3);
+        assert!(rules[0].regex.is_empty() && rules[1].regex.is_empty(), "a missing or non-text regex is empty");
+        let found = select_at("ab cd", 1, &rules).expect("the real rule still selects");
+        assert_eq!((found.rule, found.range), (2, 0..2));
+        assert_eq!(select_at("ab cd", 1, &rules[..2]), None);
+        assert_eq!(rules_matching_text("ab cd", &rules).iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![2]);
     }
 }

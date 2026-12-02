@@ -5104,6 +5104,8 @@ impl App {
     /// A started pane takes its profile's look, triggers, and input settings.
     /// A restarted pane (`relaunch`) keeps its Instant Replay recording and its scroll accumulators.
     fn install_pane(&mut self, id: PaneId, mut pane: Pane, p: &Profile, relaunch: bool) {
+        // Event triggers wait until the pane is whole (iTerm2 1e66fea95).
+        pane.own_mut().hold_firing();
         pane.restyle(Palette::from_profile(p, self.dark()), Look::from_profile(p));
         pane.set_bidi_rules(crate::bidi::Rules::from_globals(&self.globals));
         pane.set_copy_options(crate::seltext::Options::from_globals(&self.globals));
@@ -5141,6 +5143,9 @@ impl App {
             if let Some((guid, name)) = self.store.profiles.iter().find(|q| q.guid() == saved).map(|q| (q.guid(), q.name())) {
                 self.note_recent(&guid, &name);
             }
+        }
+        if let Some(p) = self.panes.get_mut(&id) {
+            p.own_mut().resume_firing();
         }
     }
 
