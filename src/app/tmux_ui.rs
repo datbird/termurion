@@ -318,6 +318,11 @@ impl App {
                         if let Some((title, text)) = t.handshake(ask, ok.then_some(text.as_str())) {
                             return self.tmux_abort(pane, &title, &text);
                         }
+                        // The version may now be known: the hook reads `%exit` in a reply by it.
+                        if let Some(optional) = self.tmux.get(&pane).map(|t| t.gw.end_guard_optional())
+                            && let Some(p) = self.panes.get_mut(&pane) {
+                                p.set_tmux_end_guard_optional(optional);
+                            }
                         if ask == tmux_handshake::Ask::ServerPid {
                             // iTerm2's didLoadServerPID: a server whose process is here is local.
                             // The process walk runs only when the rule needs it (never on Windows).

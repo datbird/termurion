@@ -30,9 +30,18 @@ pub struct Hook {
     /// The client behind this hook was ended by Termurion (a psmux detach): whatever it still
     /// writes is control-mode text, never output for the screen.
     sealed: bool,
+    /// The server is known to close a reply before `%exit` (tmux 1.9 and later): a `%exit`
+    /// inside a reply is its text. Unset until the version is known, and for tmux 1.8.
+    guard_closed: bool,
 }
 
 impl Hook {
+    /// Whether a `%exit` inside a `%begin` block may still end control mode (tmux 1.8 can omit
+    /// the end guard). Set once the server's version is known.
+    pub fn set_end_guard_optional(&mut self, optional: bool) {
+        self.guard_closed = !optional;
+    }
+
     /// A hook that joins a control-mode stream already running (session restoration).
     pub fn recovering() -> Hook {
         Hook { control: true, recovery: true, ..Default::default() }
@@ -175,8 +184,9 @@ impl Hook {
         }
         let parts: Vec<&str> = text.split(' ').collect();
         if let Some((id, number)) = &self.block {
-            // tmux 1.8 can print %exit inside a block: it still ends control mode.
-            if text.starts_with("%exit") {
+            // tmux 1.8 can print %exit inside a block: it still ends control mode. Later
+            // servers close the block first, so a %exit in it is capture-pane text.
+            if text.starts_with("%exit") && !self.guard_closed {
                 self.block = None;
                 return Some(Out::Exit(line));
             }
@@ -348,6 +358,21 @@ mod tests {
         assert!(h.block.is_some());
         h.feed(b"%end 5 7 1\n");
         assert!(h.block.is_none());
+    }
+
+    #[test]
+    fn exit_inside_a_reply_is_data_on_1_9_and_later() {
+        // capture-pane of a pane whose scrollback holds an earlier control-mode run.
+        let mut h = Hook::default();
+        h.set_end_guard_optional(false);
+        let out = h.feed(b"\x1bP1000p%begin 5 7 1\n%exit\n%end 5 7 1\n%exit\n");
+        assert_eq!(out, vec![Out::Enter, l("%begin 5 7 1"), l("%exit"), l("%end 5 7 1"), Out::Exit(b"%exit".to_vec())]);
+        // Back to optional (tmux 1.8): the exit inside the block ends it.
+        let mut h = Hook::default();
+        h.set_end_guard_optional(false);
+        h.set_end_guard_optional(true);
+        let out = h.feed(b"\x1bP1000p%begin 5 7 1\n%exit\n");
+        assert_eq!(out[2], Out::Exit(b"%exit".to_vec()));
     }
 
     #[test]

@@ -261,6 +261,10 @@ pub struct Screen {
     /// Output comes through ConPTY, whose own screen must match this one, so the terminal
     /// never moves the cursor on its own (no fresh line for a prompt).
     pub pty_backed: bool,
+    /// A tmux pane: the program's kitty keyboard requests are tmux's to answer, and tmux cannot
+    /// restore them after a detach, so they are not acted on (keys encode the same before and
+    /// after one).
+    pub tmux_pane: bool,
     /// The row number (`row_number`) of the restored-session banner bar and its text, filled to
     /// the width the pane had when it was fed. A narrowing cuts that row's fill (`cut_bar_tail`)
     /// while the row still shows that text; once written over it is forgotten.
@@ -883,6 +887,7 @@ impl Screen {
             shell: crate::marks::Shell::default(),
             place_prompt_first_column: true,
             pty_backed: false,
+            tmux_pane: false,
             restored_bar: None,
             clock: None,
             images: crate::images::Store::default(),
@@ -2068,6 +2073,9 @@ impl Screen {
     /// The kitty keyboard protocol flags programs currently enabled on this screen.
     pub fn app_kitty_flags(&self) -> u8 {
         use crate::keyproto as kp;
+        if self.tmux_pane {
+            return 0;
+        }
         let m = self.term.mode();
         let mut app = 0;
         for (bit, flag) in [
@@ -2089,7 +2097,8 @@ impl Screen {
         use crate::keyproto::KeyMode;
         use crate::keyproto::Keyboard;
         let app = self.app_kitty_flags();
-        let kitty = (app | self.keys.kitty_on) & !self.keys.kitty_off;
+        // Flags carried in by a restored arrangement count as off in a tmux pane too.
+        let kitty = if self.tmux_pane { 0 } else { (app | self.keys.kitty_on) & !self.keys.kitty_off };
         let mode = if self.keys.raw {
             KeyMode::Raw
         } else {
@@ -5084,6 +5093,30 @@ mod tests {
 
         let tickit = Screen::with_look(80, 24, Palette::default(), Look { csi_u: true, ..Look::default() });
         assert_eq!(tickit.keyboard().mode, KeyMode::CsiU);
+    }
+
+    /// tmux cannot restore a program's kitty keyboard state after a detach, so a tmux pane would
+    /// encode Shift+Enter one way before it and another after. Its flags stay off, however they
+    /// arrive.
+    #[test]
+    fn key_encoding_is_stable_across_a_detach() {
+        use crate::keyproto::KeyMode;
+        let mut s = Screen::new(80, 24);
+        s.tmux_pane = true;
+        let before = s.keyboard();
+        s.feed(b"\x1b[>4;2m\x1b[>31u");
+        assert_eq!(s.app_kitty_flags(), 0, "the pane's kitty requests are not acted on");
+        assert_eq!(s.keyboard().kitty, 0);
+        assert_eq!(s.keyboard().mode, KeyMode::Mok2, "modifyOtherKeys is still tmux's to restore");
+        // A restored arrangement carries flags in (or the menu set them): off all the same.
+        s.keys.kitty_on = crate::keyproto::DISAMBIGUATE;
+        assert_eq!(s.keyboard().kitty, 0);
+        assert_eq!(before.kitty, 0);
+        // A plain pane still honors them.
+        let mut plain = Screen::new(80, 24);
+        plain.feed(b"\x1b[>31u");
+        assert_eq!(plain.keyboard().kitty, 31);
+        assert!(crate::pane::Pane::tmux(5, 1, 3, 20, 4).screen().tmux_pane, "every tmux pane is marked");
     }
 
     #[test]

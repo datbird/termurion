@@ -999,8 +999,8 @@ pub struct App {
     /// was asked from and the tabs to close.
     pending_tab_closes: Vec<(WindowId, Vec<u64>)>,
     /// A divider drag in a tmux tab: window key, gateway, pane before the divider,
-    /// horizontal, start.
-    tmux_drag: Option<(u64, PaneId, u32, bool, f32)>,
+    /// horizontal, start, and the tmux panes before the divider.
+    tmux_drag: Option<(u64, PaneId, u32, bool, f32, Vec<u32>)>,
     /// Buried sessions (Session > Bury Session).
     buried: crate::bury::Burial,
     /// The tmux Dashboard and the gateway it shows.

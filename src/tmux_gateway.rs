@@ -103,6 +103,10 @@ pub struct Gateway {
     session: Option<(u32, String)>,
     /// psmux: a detach was asked for, and the app must end the client.
     left: bool,
+    /// tmux 1.8 can print `%exit` inside a reply without closing it. True until the version is
+    /// known and for tmux older than 1.9; later servers close the reply first, so a `%exit`
+    /// inside one is its text.
+    end_guard_optional: bool,
 }
 
 /// Whether `cmd` ends the attached session `session`: `kill-server`, or `kill-session` of it
@@ -130,7 +134,7 @@ pub fn kills_session(cmd: &str, session: Option<&(u32, String)>) -> bool {
 
 impl Gateway {
     pub fn new(newline: &str) -> Gateway {
-        Gateway { newline: newline.into(), queue: VecDeque::new(), current: None, out: Vec::new(), held: Vec::new(), can_write: false, accept_notes: false, initialized: false, detach_sent: false, disconnected: false, stray: String::new(), logging: false, tolerate_unrecognized: false, paused: false, stash: Vec::new(), v3_2: false, psmux: false, session: None, left: false }
+        Gateway { newline: newline.into(), queue: VecDeque::new(), current: None, out: Vec::new(), held: Vec::new(), can_write: false, accept_notes: false, initialized: false, detach_sent: false, disconnected: false, stray: String::new(), logging: false, tolerate_unrecognized: false, paused: false, stash: Vec::new(), v3_2: false, psmux: false, session: None, left: false, end_guard_optional: true }
     }
 
     /// Sends one command. With no tag its errors are tolerated (iTerm2 does the same).
@@ -274,6 +278,16 @@ impl Gateway {
         cmds().map(|c| c.sent + LAG).min()
     }
 
+    /// Whether the server may omit a reply's end guard before `%exit` (iTerm2's
+    /// tmuxServerMayOmitEndGuardBeforeExit).
+    pub fn set_end_guard_optional(&mut self, optional: bool) {
+        self.end_guard_optional = optional;
+    }
+
+    pub fn end_guard_optional(&self) -> bool {
+        self.end_guard_optional
+    }
+
     /// Holds tmux's lines until `resume`.
     pub fn pause(&mut self) {
         self.paused = true;
@@ -299,7 +313,7 @@ impl Gateway {
         }
         let is_exit = text == "%exit" || text.starts_with("%exit ");
         // tmux 1.8 can print %exit with no end guard: finish the reply first.
-        if self.current.is_some() && is_exit {
+        if self.current.is_some() && is_exit && self.end_guard_optional {
             self.finish(false, &mut ev);
         }
         if let Some(cur) = &mut self.current {
@@ -605,6 +619,24 @@ mod tests {
         assert!(g.disconnected());
         g.send("list-windows", None, Flags::default());
         assert!(g.take_writes().is_empty());
+    }
+
+    #[test]
+    fn exit_inside_a_reply_is_data_on_1_9_and_later() {
+        let mut g = started();
+        assert!(g.end_guard_optional(), "optional until the version is known");
+        g.set_end_guard_optional(false);
+        let ev = feed(&mut g, &["%begin 2 2 0", "%exit", "%end 2 2 0"]);
+        assert!(!ev.contains(&Event::Exit) && !ev.iter().any(|e| matches!(e, Event::Abort(_))), "{ev:?}");
+        assert_eq!(feed(&mut g, &["%exit"]), vec![Event::Exit], "outside a reply it still ends the connection");
+    }
+
+    #[test]
+    fn exit_ends_an_unclosed_reply_on_1_8() {
+        let mut g = started();
+        g.set_end_guard_optional(true);
+        let ev = feed(&mut g, &["%begin 2 2 0", "partial", "%exit"]);
+        assert!(ev.contains(&Event::Exit), "{ev:?}");
     }
 
     #[test]

@@ -67,6 +67,21 @@ pub fn pane_before(tree: &Tree<PaneId>, path: &[bool]) -> Option<PaneId> {
     }
 }
 
+/// Every pane before the divider at `path`, first to last: what a divider drag moves the edge of.
+pub fn panes_before(tree: &Tree<PaneId>, path: &[bool]) -> Vec<PaneId> {
+    let mut node = tree;
+    for step in path {
+        node = match node {
+            Tree::Split { a, b, .. } => if *step { b } else { a },
+            Tree::Leaf(_) => return Vec::new(),
+        };
+    }
+    match node {
+        Tree::Split { a, .. } => a.leaves().into_iter().copied().collect(),
+        Tree::Leaf(_) => Vec::new(),
+    }
+}
+
 /// A layout's shape with any leaf type (arrangements carry sessions in the leaves).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Tree<T> {

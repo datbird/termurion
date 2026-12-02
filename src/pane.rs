@@ -873,6 +873,7 @@ impl Pane {
     pub fn tmux(id: PaneId, gateway: PaneId, pane: u32, cols: u16, rows: u16) -> Pane {
         let mut p = Pane::with_io(id, Io::Tmux(TmuxIo::new(gateway, pane)), cols.max(1), rows.max(1));
         p.screen().pty_backed = false;
+        p.screen().tmux_pane = true;
         p.tmux_size = Some((cols, rows));
         p
     }
@@ -1551,6 +1552,11 @@ impl Pane {
     /// Ends tmux control mode here without an `%exit`.
     pub fn unhook_tmux(&mut self) {
         self.state().tmux_hook.unhook();
+    }
+
+    /// Whether a `%exit` inside a reply may still end control mode (tmux 1.8 only).
+    pub fn set_tmux_end_guard_optional(&mut self, optional: bool) {
+        self.state().tmux_hook.set_end_guard_optional(optional);
     }
 
     /// The client of this pane is being ended: its last control-mode text is dropped.

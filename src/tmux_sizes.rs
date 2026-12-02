@@ -29,6 +29,12 @@ pub fn short_list(version: f64) -> String {
     }
 }
 
+/// One window's row of the short list (iTerm2's refreshLayoutOfWindow): `display` of the same
+/// format, which `parse_short` reads.
+pub fn short_display(version: f64, window: u32) -> String {
+    short_list(version).replacen("list-windows -F", &format!("display -p -t @{window} -F"), 1)
+}
+
 /// iTerm2's setClientSize list: (command, errors tolerated).
 pub fn client_size_commands(session: u32, w: u32, h: u32, status_bar: bool, version: Option<f64>) -> Vec<(String, bool)> {
     let height = crate::tmux_windows::client_height(h, status_bar, version);
@@ -90,6 +96,66 @@ pub fn window_size_commands(sizes: &[(String, (u32, u32))], last: &mut HashMap<u
     out
 }
 
+/// iTerm2's TmuxResizeOscillationGuard: when a layout does not fit its tab we ask tmux for a
+/// size that does, and a layout that comes back could make us ask for the old size again, for
+/// ever. A window whose requested size flips back to the size before the last one within
+/// `INTERVAL` is refused after `MAX_FLIPS` flips, until the flipping stops for a while or
+/// something other than a layout change (a user resize, a zoom) resets it.
+#[derive(Default)]
+pub struct Oscillation {
+    /// Per window (-1 is the client size): the last two sizes asked for, when, and flips.
+    windows: HashMap<i64, History>,
+    retried: bool,
+}
+
+#[derive(Default)]
+struct History {
+    sizes: Vec<(u32, u32)>,
+    last: f64,
+    flips: u32,
+}
+
+/// Requests further apart than this (seconds) are not a ping-pong.
+pub const INTERVAL: f64 = 3.0;
+const MAX_FLIPS: u32 = 1;
+
+impl Oscillation {
+    /// Whether the size may be asked for because of a layout change. Call it only when the
+    /// request will be sent. `now` is in seconds.
+    pub fn allow(&mut self, window: i64, size: (u32, u32), now: f64) -> bool {
+        let h = self.windows.entry(window).or_default();
+        if now - h.last > INTERVAL {
+            *h = History::default();
+        }
+        let n = h.sizes.len();
+        if n >= 2 && h.sizes[n - 2] == size && h.sizes[n - 1] != size {
+            if h.flips >= MAX_FLIPS {
+                return false;
+            }
+            h.flips += 1;
+        }
+        h.sizes.push(size);
+        if h.sizes.len() > 2 {
+            h.sizes.remove(0);
+        }
+        h.last = now;
+        true
+    }
+
+    /// After a refusal: true once, so the caller fits again when the interval has passed. A
+    /// refused size may be the one that fits, and a loop that is still going must not retry
+    /// for ever, so only `reset` allows another.
+    pub fn retry_after_refusal(&mut self) -> bool {
+        !std::mem::replace(&mut self.retried, true)
+    }
+
+    /// The size changed for a reason other than a layout change.
+    pub fn reset(&mut self) {
+        self.windows.clear();
+        self.retried = false;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +171,35 @@ mod tests {
         assert_eq!(c[1], ("refresh-client -C 80,25".into(), true), "the 2.9 status bar fix");
         assert_eq!(c[2].0, "list-windows -F \"#{window_id} #{window_layout} #{window_flags} #{window_visible_layout} #{pane-border-status}\"");
         assert_eq!(short_list(2.1), "list-windows -F \"#{window_id} #{window_layout} #{window_flags}\"");
+    }
+
+    #[test]
+    fn the_oscillation_guard_refuses_a_ping_pong() {
+        let mut g = Oscillation::default();
+        let (narrow, wide) = ((193, 43), (196, 43));
+        assert!(g.allow(0, narrow, 0.0) && g.allow(0, wide, 0.01));
+        assert!(g.allow(0, narrow, 0.02), "one return to an earlier size is allowed");
+        assert!(!g.allow(0, wide, 0.03) && !g.allow(0, wide, 0.04));
+        assert!(g.allow(1, narrow, 0.0) && g.allow(1, wide, 0.0) && g.allow(1, narrow, 0.0), "windows are independent");
+        g.reset();
+        assert!(g.allow(0, wide, 0.05));
+        // Spaced out requests are not a ping-pong.
+        let mut g = Oscillation::default();
+        for (i, s) in [narrow, wide, narrow, wide, narrow].into_iter().enumerate() {
+            assert!(g.allow(0, s, i as f64 * 10.0));
+        }
+        for s in [100, 110, 120, 130] {
+            assert!(g.allow(2, (s, 40), 0.1));
+        }
+    }
+
+    #[test]
+    fn a_refusal_retries_once_until_reset() {
+        let mut g = Oscillation::default();
+        assert!(g.retry_after_refusal());
+        assert!(!g.retry_after_refusal());
+        g.reset();
+        assert!(g.retry_after_refusal());
     }
 
     #[test]

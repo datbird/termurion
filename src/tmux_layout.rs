@@ -208,6 +208,137 @@ pub fn drawn_area(area: crate::layout::Rect, natural: (f32, f32), extra: (f32, f
     (drawn, [right, below])
 }
 
+fn pane_set(n: &Node) -> std::collections::BTreeSet<u32> {
+    panes(n).into_iter().collect()
+}
+
+/// A node's size along `axis` made `delta` cells larger. A split along the axis shares the change
+/// among its children in proportion to their sizes (as the window previews it); a split across
+/// it gives every child the change. None when a pane would drop below one cell.
+fn resized(n: &Node, axis: Axis, delta: i32) -> Option<Node> {
+    let along = |n: &Node| if axis == Axis::Row { n.w() } else { n.h() } as i64;
+    let set = |n: &Node, size: i64| -> Node {
+        let size = size as u32;
+        match n.clone() {
+            Node::Leaf { w, h, x, y, pane } => if axis == Axis::Row { Node::Leaf { w: size, h, x, y, pane } } else { Node::Leaf { w, h: size, x, y, pane } },
+            Node::Split { axis: a, w, h, x, y, children } => if axis == Axis::Row { Node::Split { axis: a, w: size, h, x, y, children } } else { Node::Split { axis: a, w, h: size, x, y, children } },
+        }
+    };
+    let delta = delta as i64;
+    match n {
+        Node::Leaf { .. } => (along(n) + delta >= 1).then(|| set(n, along(n) + delta)),
+        Node::Split { axis: a, children, .. } if *a != axis => {
+            let kids = children.iter().map(|c| resized(c, axis, delta as i32)).collect::<Option<Vec<_>>>()?;
+            Some(set(&Node::Split { axis: *a, w: n.w(), h: n.h(), x: 0, y: 0, children: kids }, along(n) + delta))
+        }
+        Node::Split { axis: a, children, .. } => {
+            let cells: i64 = children.iter().map(along).sum();
+            let target = cells + delta;
+            if target < children.len() as i64 {
+                return None;
+            }
+            // Each child takes its share of the new total, the rounding left on the last.
+            let mut sizes: Vec<i64> = children.iter().map(|c| ((along(c) * target) / cells).max(1)).collect();
+            let rest = target - sizes.iter().sum::<i64>();
+            *sizes.last_mut()? += rest;
+            if sizes.iter().any(|s| *s < 1) {
+                return None;
+            }
+            let kids = children.iter().zip(&sizes).map(|(c, size)| resized(c, axis, (*size - along(c)) as i32)).collect::<Option<Vec<_>>>()?;
+            Some(set(&Node::Split { axis: *a, w: n.w(), h: n.h(), x: 0, y: 0, children: kids }, along(n) + delta))
+        }
+    }
+}
+
+/// `n` with every position computed from its sizes, from (`x`, `y`): tmux puts one cell between
+/// neighbors.
+fn placed(n: &Node, x: u32, y: u32) -> Node {
+    match n {
+        Node::Leaf { w, h, pane, .. } => Node::Leaf { w: *w, h: *h, x, y, pane: *pane },
+        Node::Split { axis, w, h, children, .. } => {
+            let (mut cx, mut cy) = (x, y);
+            let kids = children
+                .iter()
+                .map(|c| {
+                    let kid = placed(c, cx, cy);
+                    if *axis == Axis::Row { cx += c.w() + 1 } else { cy += c.h() + 1 }
+                    kid
+                })
+                .collect();
+            Node::Split { axis: *axis, w: *w, h: *h, x, y, children: kids }
+        }
+    }
+}
+
+/// tmux's text for a layout (without the checksum).
+fn layout_text(n: &Node) -> Option<String> {
+    Some(match n {
+        Node::Leaf { w, h, x, y, pane } => format!("{w}x{h},{x},{y},{}", (*pane)?),
+        Node::Split { children, .. } if children.len() == 1 => return layout_text(&children[0]),
+        Node::Split { axis, w, h, x, y, children } => {
+            let (open, close) = if *axis == Axis::Row { ('{', '}') } else { ('[', ']') };
+            let kids = children.iter().map(layout_text).collect::<Option<Vec<_>>>()?;
+            format!("{w}x{h},{x},{y}{open}{}{close}", kids.join(","))
+        }
+    })
+}
+
+/// The layout for `select-layout` after a divider moved `cells` (plus is right or down): the
+/// cell before it, whose panes are `before`, grows and the one after shrinks; nested splits
+/// beside the divider share the change as the window previewed it. Everything else keeps
+/// tmux's sizes. `root` is tmux's last layout, as it sent it. None when no divider has these
+/// panes before it, or a pane would vanish.
+pub fn move_divider(root: &Node, before: &[u32], cells: i32, axis: Axis) -> Option<String> {
+    let want: std::collections::BTreeSet<u32> = before.iter().copied().collect();
+    let moved = moved_in(root, &want, cells, axis)?;
+    let Node::Split { x, y, .. } = &moved else { return None };
+    layout_text(&placed(&moved, *x, *y)).map(|t| checksum(&t))
+}
+
+fn moved_in(n: &Node, want: &std::collections::BTreeSet<u32>, cells: i32, axis: Axis) -> Option<Node> {
+    let Node::Split { axis: a, w, h, x, y, children } = n else { return None };
+    if *a == axis {
+        for (i, pair) in children.windows(2).enumerate() {
+            if pane_set(&pair[0]) == *want {
+                let mut kids = children.clone();
+                kids[i] = resized(&kids[i], axis, cells)?;
+                kids[i + 1] = resized(&kids[i + 1], axis, -cells)?;
+                return Some(Node::Split { axis: *a, w: *w, h: *h, x: *x, y: *y, children: kids });
+            }
+        }
+    }
+    for (i, c) in children.iter().enumerate() {
+        if let Some(m) = moved_in(c, want, cells, axis) {
+            let mut kids = children.clone();
+            kids[i] = m;
+            return Some(Node::Split { axis: *a, w: *w, h: *h, x: *x, y: *y, children: kids });
+        }
+    }
+    None
+}
+
+/// A pane `resize-pane` can address to move the divider after the cell whose panes are
+/// `before`: tmux moves the nearest enclosing split of the same direction, so only a pane
+/// with no same-direction split between it and that divider will do.
+pub fn resize_target(root: &Node, before: &[u32], axis: Axis) -> Option<u32> {
+    let want: std::collections::BTreeSet<u32> = before.iter().copied().collect();
+    fn go(n: &Node, want: &std::collections::BTreeSet<u32>, axis: Axis) -> Option<u32> {
+        let Node::Split { axis: a, children, .. } = n else { return None };
+        if *a == axis {
+            for (i, pair) in children.windows(2).enumerate() {
+                if pane_set(&pair[0]) == *want {
+                    return match &children[i] {
+                        Node::Leaf { pane, .. } => *pane,
+                        Node::Split { children: inner, .. } => inner.iter().find_map(|c| if let Node::Leaf { pane, .. } = c { *pane } else { None }),
+                    };
+                }
+            }
+        }
+        children.iter().find_map(|c| go(c, want, axis))
+    }
+    go(root, &want, axis)
+}
+
 /// `csum,text` with tmux's checksum (for layouts sent back to tmux).
 pub fn checksum(text: &str) -> String {
     let mut csum: u16 = 0;
@@ -397,5 +528,66 @@ mod tests {
         // One dimension larger: only that strip.
         let (drawn, strips) = drawn_area(area, (1200.0, 400.0), (0.0, 0.0));
         assert_eq!((drawn.w, drawn.h, strips.iter().flatten().count()), (1000.0, 400.0, 1));
+    }
+
+    /// Three columns whose first holds a left/right pair over a pane.
+    const NESTED: &str = "d67e,80x24,0,0{36x24,0,0[36x12,0,0{17x12,0,0,1,18x12,18,0,2},36x11,0,13,3],21x24,37,0,4,21x24,59,0,5}";
+
+    fn moved_sizes(before: &[u32], cells: i32, axis: Axis) -> Option<(Vec<(u32, u32, u32)>, String)> {
+        let layout = move_divider(&parse(NESTED).unwrap(), before, cells, axis)?;
+        assert_eq!(checksum(&layout[5..]), layout, "tmux's checksum");
+        Some((sizes(&parse(&layout).expect("it parses")), layout))
+    }
+
+    #[test]
+    fn a_divider_drag_ends_where_it_showed() {
+        // The first divider: the nested pair beside it shares the change in proportion, and every
+        // other pane keeps tmux's size (resize-pane from pane 1 would move the inner divider).
+        let (s, layout) = moved_sizes(&[1, 2, 3], 4, Axis::Row).unwrap();
+        assert_eq!(s, vec![(1, 18, 12), (2, 21, 12), (3, 40, 11), (4, 17, 24), (5, 21, 24)]);
+        let n = parse(&layout).unwrap();
+        let Node::Split { children, .. } = &n else { panic!() };
+        assert_eq!((children[1].w(), children[2].w()), (17, 21));
+        assert!(layout.contains("17x24,41,0,4") && layout.contains("21x24,59,0,5"), "positions follow the sizes: {layout}");
+        // The second divider, moved left.
+        let (s, _) = moved_sizes(&[4], -3, Axis::Row).unwrap();
+        assert_eq!(s, vec![(1, 17, 12), (2, 18, 12), (3, 36, 11), (4, 18, 24), (5, 24, 24)]);
+        // A stack: the pair's divider is a row split, so the one between its rows moves.
+        let (s, _) = moved_sizes(&[1], 2, Axis::Row).unwrap();
+        assert_eq!(&s[..3], &[(1, 19, 12), (2, 16, 12), (3, 36, 11)]);
+        // A stack's own divider moves down: the pair's row grows, the pane under it shrinks.
+        let (s, _) = moved_sizes(&[1, 2], 3, Axis::Column).unwrap();
+        assert_eq!(&s[..3], &[(1, 17, 15), (2, 18, 15), (3, 36, 8)]);
+        // No cell has these panes before a divider, or a pane would vanish: no layout.
+        assert!(moved_sizes(&[3], 1, Axis::Row).is_none() && moved_sizes(&[2], 1, Axis::Row).is_none());
+        assert!(moved_sizes(&[4], 21, Axis::Row).is_none(), "the pane after would be gone");
+        assert!(moved_sizes(&[1, 2, 3], -36, Axis::Row).is_none());
+        // resize-pane can address a divider only from a pane with no same-direction split in between.
+        let root = parse(NESTED).unwrap();
+        assert_eq!(resize_target(&root, &[4], Axis::Row), Some(4));
+        assert_eq!(resize_target(&root, &[1, 2, 3], Axis::Row), Some(3), "not pane 1: tmux would move the pair's divider");
+        assert_eq!(resize_target(&root, &[1], Axis::Row), Some(1), "the pair's own divider");
+        // A lone pane has no divider.
+        assert!(move_divider(&parse("0000,80x24,0,0,5").unwrap(), &[5], 1, Axis::Row).is_none());
+    }
+
+    #[test]
+    fn each_pane_uses_its_own_right_gutter() {
+        use crate::layout::Rect;
+        let node = parse("0000,81x24,0,0{40x24,0,0,0,40x24,41,0,1}").unwrap();
+        let mut layout = Layout::new(1);
+        layout.split(1, Axis::Row, 2);
+        let area = Rect { x: 0.0, y: 0.0, w: 2000.0, h: 1000.0 };
+        let wide = |id: PaneId| if id == 2 { 30.0 } else { 0.0 };
+        // Only the right pane has a gutter (a panel, adjacent timestamps): its room alone is
+        // added, not the first pane's profile default.
+        let room = Room { cell: (10.0, 20.0), gap: 1.0, margins: (0.0, 0.0), titles: None, pane_room: &wide };
+        assert_eq!(pane_area(area, &node, &layout, &room).w, 810.0 + 30.0);
+        let zero = |_: PaneId| 0.0;
+        let none = Room { pane_room: &zero, ..room };
+        assert_eq!(pane_area(area, &node, &layout, &none).w, 810.0, "no gutter, none added");
+        let each = |id: PaneId| if id == 1 { 12.0 } else { 30.0 };
+        let both = Room { pane_room: &each, ..none };
+        assert_eq!(pane_area(area, &node, &layout, &both).w, 810.0 + 42.0, "each pane gives up its own");
     }
 }

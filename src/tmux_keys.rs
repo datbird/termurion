@@ -166,4 +166,25 @@ mod tests {
         assert_eq!(key_name_command(4, "C-x"), "send -t %4 'C-x'");
         assert_eq!(key_name_command(4, "C-'"), "send -t %4 \"C-'\"");
     }
+
+    /// Termurion never spelled Home and End as `CSI 1 ~` for tmux (iTerm2 did, for issue 3748, and
+    /// lost the modifiers): Control+Home goes to tmux as the same `CSI 1 ; 5 H` that tmux itself
+    /// sends and tmux-256color's kHOM5 names.
+    #[test]
+    fn home_and_end_keep_their_modifiers() {
+        use crate::keys::{Key, encode as bytes};
+        use crate::mouse::Mods;
+        let none = Mods { shift: false, alt: false, ctrl: false, cmd: false };
+        let ctrl = Mods { ctrl: true, ..none };
+        let shift = Mods { shift: true, ..none };
+        for (key, mods, want) in [(Key::Home, ctrl, "\x1b[1;5H"), (Key::End, ctrl, "\x1b[1;5F"), (Key::Home, shift, "\x1b[1;2H"), (Key::End, shift, "\x1b[1;2F"), (Key::Home, none, "\x1b[H"), (Key::End, none, "\x1b[F")] {
+            let b = bytes(&key, mods, false).unwrap();
+            assert_eq!(b, want.as_bytes());
+            // Through send-keys: ESC as a raw byte, the rest as keys, and the whole sequence in order.
+            let cmds = encode(&b, 3, Some(3.4), None).unwrap();
+            assert!(!cmds.is_empty() && cmds.iter().all(|c| c.starts_with("send ")), "{cmds:?}");
+        }
+        let cmds = encode(b"\x1b[1;5H", 3, Some(3.4), None).unwrap();
+        assert_eq!(cmds, ["send -H -t %3 1b", "send -t %3 0x5b", "send -lt %3 1", "send -t %3 0x3b", "send -lt %3 5H"]);
+    }
 }

@@ -101,9 +101,9 @@ impl App {
                             t.bury_pending = !t.auto_buried;
                         }
                 }
-                Action::Relayout { window, node, added, removed, kept, zoomed } => {
+                Action::Relayout { window, node, added, removed, kept, zoomed, zoom } => {
                     let first = kept.first().copied();
-                    self.tmux_relayout(gw, window, node, added, removed, kept, event_loop);
+                    self.tmux_relayout(gw, window, node, added, removed, kept, zoom, event_loop);
                     // tmux's zoom shows as Maximize Active Pane.
                     if let (Some(z), Some(id)) = (zoomed, first.and_then(|p| self.tmux.get(&gw).and_then(|t| t.panes.get(&p)).map(|(id, _)| *id))) {
                         self.with_tab_of(id, |t| t.zoomed = if z { Some(t.focused) } else { None });
@@ -912,7 +912,7 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn tmux_relayout(&mut self, gw: PaneId, window: u32, node: Node, added: Vec<PaneOpen>, removed: Vec<u32>, kept: Vec<u32>, event_loop: &ActiveEventLoop) {
+    fn tmux_relayout(&mut self, gw: PaneId, window: u32, node: Node, added: Vec<PaneOpen>, removed: Vec<u32>, kept: Vec<u32>, zoom: Option<(u32, u32, u32)>, event_loop: &ActiveEventLoop) {
         let termurion = |app: &App, p: u32| app.tmux.get(&gw).and_then(|t| t.panes.get(&p)).map(|(id, _)| *id).filter(|id| app.panes.contains_key(id));
         let gone: Vec<PaneId> = removed.iter().filter_map(|p| termurion(self, *p)).collect();
         // The tab is found through a pane it already shows, first in layout order.
@@ -921,8 +921,10 @@ impl App {
             self.tmux_pane(gw, window, p);
         }
         let ids: HashMap<u32, PaneId> = tmux_layout::panes(&node).into_iter().filter_map(|p| termurion(self, p).map(|id| (p, id))).collect();
-        // The kept panes take tmux's new sizes.
+        // The kept panes take tmux's new sizes. A zoomed pane keeps the window's size, not the
+        // hidden split's, so its grid is not cut to the split and grown again.
         for (p, w, h) in tmux_layout::sizes(&node) {
+            let (w, h) = zoom.filter(|(z, ..)| *z == p).map_or((w, h), |(_, zw, zh)| (zw, zh));
             if let Some(pane) = ids.get(&p).and_then(|id| self.panes.get_mut(id)) {
                 pane.set_tmux_size(w.clamp(1, u16::MAX as u32) as u16, h.clamp(1, u16::MAX as u32) as u16);
             }
@@ -1327,29 +1329,32 @@ impl App {
     pub(super) fn tmux_drag_start(&mut self, path: &[bool], axis: Axis) {
         self.tmux_drag_cancel();
         let Some(tab) = self.tabs.get(self.active) else { return };
-        let before = crate::layout::pane_before(&tab.layout.tree(), path);
+        let tree = tab.layout.tree();
+        let before = crate::layout::pane_before(&tree, path);
         let Some((gw, p, _)) = before.and_then(|id| self.tmux_of(id)) else { return };
+        // Every pane before the divider: the layout sent after the drag names the cell by them.
+        let before: Vec<u32> = crate::layout::panes_before(&tree, path).into_iter().filter_map(|id| self.tmux_of(id).map(|(_, p, _)| p)).collect();
         let Some(win) = self.windows.current() else { return };
         let pos = if axis == Axis::Row { self.cursor.0 } else { self.cursor.1 };
         if let Some(t) = self.tmux.get_mut(&gw) {
             t.gw.pause();
         }
-        self.tmux_drag = Some((win, gw, p, axis == Axis::Row, pos));
+        self.tmux_drag = Some((win, gw, p, axis == Axis::Row, pos, before));
     }
 
-    /// The drag ended in its window: one resize-pane for how far it moved, then tmux's
+    /// The drag ended in its window: one layout (or resize-pane) for how far it moved, then tmux's
     /// held lines.
     pub(super) fn tmux_drag_end(&mut self, event_loop: &ActiveEventLoop) {
-        let Some((win, gw, p, horizontal, start)) = self.tmux_drag.take() else { return };
+        let Some((win, gw, p, horizontal, start, before)) = self.tmux_drag.take() else { return };
         if self.windows.current() != Some(win) {
-            self.tmux_drag = Some((win, gw, p, horizontal, start));
+            self.tmux_drag = Some((win, gw, p, horizontal, start, before));
             return;
         }
         let (cw, ch) = self.focused_cell();
         let pos = if horizontal { self.cursor.0 } else { self.cursor.1 };
         let cells = ((pos - start) / if horizontal { cw } else { ch }).round() as i32;
         let Some(t) = self.tmux.get_mut(&gw) else { return };
-        t.ctl.resize_pane(p, cells, horizontal, &mut t.gw);
+        t.ctl.move_divider(p, &before, cells, horizontal, &mut t.gw);
         let events = t.gw.resume();
         self.tmux_flush(gw);
         self.tmux_events(gw, events, event_loop);
