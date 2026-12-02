@@ -37,6 +37,19 @@ pub fn line_span(screen: &Screen, row: usize, full_wrapped: bool, window: Option
     (Pos { row: (a - top) as usize, col: 0 }, Pos { row: (b - top) as usize, col: last })
 }
 
+/// Drops every pane's selected command; the panes that had one, whose open Find bar must look at
+/// the whole buffer again.
+pub(super) fn clear_selected_commands(panes: &mut std::collections::HashMap<PaneId, crate::pane::Pane>) -> Vec<PaneId> {
+    let mut was = Vec::new();
+    for (id, p) in panes.iter_mut() {
+        if p.selected_command.is_some() {
+            was.push(*id);
+        }
+        p.selected_command = None;
+    }
+    was
+}
+
 /// The columns between the tmux or vim pane dividers around a click (`window_at` over the rows
 /// near it); None where the row has no divider.
 pub fn click_window(screen: &Screen, row: usize, col: usize) -> Option<(usize, usize)> {
@@ -321,15 +334,8 @@ impl App {
     pub(super) fn command_click_tick(&mut self) -> Option<Instant> {
         // The key turned off (Settings): no command stays selected (`textViewReloadSelectedCommand`).
         if !self.globals.bool("ClickToSelectCommand") && self.panes.values().any(|p| p.selected_command.is_some()) {
-            let mut was = Vec::new();
-            for (id, p) in self.panes.iter_mut() {
-                if p.selected_command.is_some() {
-                    was.push(*id);
-                }
-                p.selected_command = None;
-            }
             // An open Find bar looks at the whole buffer again.
-            for id in was {
+            for id in clear_selected_commands(&mut self.panes) {
                 self.find_range_changed(id);
             }
             self.redraw();
@@ -384,14 +390,7 @@ impl App {
     pub(super) fn disable_command_selection(&mut self) {
         self.globals.set("ClickToSelectCommand", toml::Value::Boolean(false));
         self.save_globals();
-        let mut was = Vec::new();
-        for (id, p) in self.panes.iter_mut() {
-            if p.selected_command.is_some() {
-                was.push(*id);
-            }
-            p.selected_command = None;
-        }
-        for id in was {
+        for id in clear_selected_commands(&mut self.panes) {
             self.find_range_changed(id);
         }
         self.command_info = None;
@@ -1261,7 +1260,7 @@ mod tests {
         assert!(key_read < key_set && key_set < shown);
         assert_eq!(INFO_SHOWN_KEY, "NoSyncUserHasSelectedCommand");
         let off = &src[src.find("pub(super) fn disable_command_selection").unwrap()..src.find("pub(super) fn command_info_press").unwrap()];
-        assert!(off.contains("\"ClickToSelectCommand\"") && off.contains("p.selected_command = None") && off.contains("self.command_info = None"));
+        assert!(off.contains("\"ClickToSelectCommand\"") && off.contains("clear_selected_commands(&mut self.panes)") && off.contains("self.command_info = None"));
         assert!(include_str!("cmdbuttons_ui.rs").contains("cmdbuttons::DISABLE_SELECTION => self.disable_command_selection(),"));
         let press = &src[src.find("pub(super) fn command_info_press").unwrap()..src.find("pub(super) fn draw_command_info").unwrap()];
         assert!(press.contains("link.is_some_and(|r| r.contains(x, y))") && press.contains("self.command_info = None"));
@@ -1278,6 +1277,6 @@ mod tests {
     fn the_key_off_drops_the_selection() {
         let src = include_str!("selection_ui.rs");
         let tick = &src[src.find("pub(super) fn command_click_tick").unwrap()..src.find("pub(super) fn select_command_at").unwrap()];
-        assert!(tick.contains("!self.globals.bool(\"ClickToSelectCommand\")") && tick.contains("p.selected_command = None"));
+        assert!(tick.contains("!self.globals.bool(\"ClickToSelectCommand\")") && tick.contains("clear_selected_commands(&mut self.panes)"));
     }
 }

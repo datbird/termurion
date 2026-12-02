@@ -8,13 +8,13 @@ use unicode_width::UnicodeWidthChar;
 /// The summary line for a fold as text: the start of the first line, " …N lines… ", and the
 /// start of the last, fitted to `cols` characters (just "…" when even the middle does not fit).
 pub fn summary_text(first: &str, last: &str, n: usize, cols: usize) -> String {
-    let mid = format!(" \u{2026}{n} lines\u{2026} ");
+    let mid = marker(n, cols);
     let m = mid.chars().count();
-    if m >= cols {
-        return "\u{2026}".into();
+    if cols == 0 {
+        return String::new();
     }
-    let avail = cols - m;
-    let (f, l) = (first.trim_end(), last.trim_end());
+    let avail = cols.saturating_sub(m);
+    let (f, l) = (first.trim_end(), last.trim());
     let (fl, ll) = (f.chars().count(), l.chars().count());
     let (take_f, take_l) = if fl + ll <= avail { (fl, ll) } else {
         let half = avail / 2;
@@ -24,6 +24,12 @@ pub fn summary_text(first: &str, last: &str, n: usize, cols: usize) -> String {
     let head: String = f.chars().take(take_f).collect();
     let tail: String = l.chars().take(take_l).collect();
     format!("{head}{mid}{tail}").trim_end().to_string()
+}
+
+/// The count marker; a bare ellipsis when it and 10 more cells do not fit in `cols`.
+fn marker(n: usize, cols: usize) -> String {
+    let mid = format!(" \u{2026}{n} lines\u{2026} ");
+    if mid.chars().count() + 10 > cols { "\u{2026}".into() } else { mid }
 }
 
 /// A cell of the muted part of a summary (the count marker and the last line).
@@ -40,13 +46,12 @@ fn muted(c: char) -> Cell {
 /// but no line attribute carries over.
 pub fn summary(first: &Row<Cell>, last: &str, n: usize, cols: usize) -> Row<Cell> {
     let mut out: Row<Cell> = Row::new(cols);
-    let mid = format!(" \u{2026}{n} lines\u{2026} ");
+    let mid = marker(n, cols);
     let m = mid.chars().count();
-    if m >= cols {
-        out[Column(0)] = muted('\u{2026}');
+    if cols == 0 {
         return out;
     }
-    let avail = cols - m;
+    let avail = cols.saturating_sub(m);
     // The first line's characters, each with the cells it takes, trailing blanks off.
     let mut units: Vec<Vec<Cell>> = Vec::new();
     let mut c = 0;
@@ -65,7 +70,7 @@ pub fn summary(first: &Row<Cell>, last: &str, n: usize, cols: usize) -> Row<Cell
     while units.last().is_some_and(|u| u.len() == 1 && matches!(u[0].c, ' ' | '\0') && u[0].zerowidth().is_none() && u[0].bg == Cell::default().bg) {
         units.pop();
     }
-    let tail: Vec<(char, usize)> = last.trim_end().chars().filter_map(|ch| ch.width().filter(|w| *w > 0).map(|w| (ch, w))).collect();
+    let tail: Vec<(char, usize)> = last.trim().chars().filter_map(|ch| ch.width().filter(|w| *w > 0).map(|w| (ch, w))).collect();
     let (fl, ll) = (units.iter().map(Vec::len).sum::<usize>(), tail.iter().map(|t| t.1).sum::<usize>());
     let (take_f, take_l) = if fl + ll <= avail { (fl, ll) } else {
         let half = avail / 2;
@@ -123,7 +128,8 @@ mod tests {
         let s = summary_text(&"a".repeat(100), &"b".repeat(100), 3, 40);
         assert_eq!(s.chars().count(), 40);
         assert!(s.starts_with("aaaa") && s.contains(" …3 lines… ") && s.ends_with("bbb"), "{s}");
-        assert_eq!(summary_text("x", "y", 1000, 8), "…");
+        assert_eq!(summary_text("x", "y", 1000, 8), "x…y", "a narrow pane keeps a bare ellipsis");
+        assert_eq!(summary_text("a", "  b", 3, 80), "a …3 lines… b", "leading blanks of the last line go");
         assert_eq!(fold_all_caption("10:04:05", "cargo build --release --all", "ls", 90, 80), "10:04:05 cargo build --releas …90 lines… ls");
         assert_eq!(fold_all_caption("10:04:05", "ls", "ls", 9, 80), "10:04:05 ls …9 lines…");
     }
@@ -177,7 +183,9 @@ mod tests {
         assert_eq!(out.len(), 20);
         assert!(out[Column(0)].flags.contains(Flags::WIDE_CHAR) && out[Column(1)].flags.contains(Flags::WIDE_CHAR_SPACER));
         assert_eq!(out[Column(2)].c, 'x');
-        // Too narrow for the middle: just the ellipsis.
-        assert_eq!(text(&summary(&first, "end", 3000, 6)), "\u{2026}");
+        // Too narrow for the marker and 10 more cells: a bare ellipsis between the two lines.
+        assert_eq!(text(&summary(&first, "end", 3000, 6)), "\u{4e2d} x\u{2026}en");
+        assert_eq!(text(&summary(&row("ab", 20), "  cd", 3, 20)), "ab\u{2026}cd");
+        assert_eq!(text(&summary(&row("ab", 40), "  cd", 3, 40)), "ab \u{2026}3 lines\u{2026} cd", "leading blanks of the last line go");
     }
 }

@@ -1256,7 +1256,8 @@ impl Screen {
     }
 
     /// Whether the live selection covers nothing but blank default cells (iTerm2's nulls: no
-    /// character, no color, no image). A selection too big to read in one look counts as
+    /// character, no color, no image). Spaces a program typed on the default background count as
+    /// nulls too, because the grid cannot tell them apart. A selection too big to read in one look counts as
     /// holding something, so a resize never scans a whole scrollback.
     fn selection_holds_only_nulls(&self) -> bool {
         use alacritty_terminal::term::cell::Flags;
@@ -4978,7 +4979,8 @@ mod tests {
 
     #[test]
     fn fold_then_unfold_is_lossless() {
-        let mut s = Screen::with_scrollback(20, 6, 100);
+        // 30 columns: the marker needs 10 more cells than it takes, as in iTerm2.
+        let mut s = Screen::with_scrollback(30, 6, 100);
         s.feed(b"l0\r\nl1\r\nl2\r\nl3\r\n$ ");
         s.set_row_mark(1, 7);
         let id = s.fold(1, 3).unwrap();

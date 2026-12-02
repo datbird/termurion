@@ -1443,7 +1443,9 @@ mod tests {
         assert_eq!(f.results.matches.len(), 3);
     }
 
-    /// 3.7.8beta1: selecting a different command with Find open searches the new one.
+    /// 3.7.8beta1: selecting a different command with Find open searches the new one, and
+    /// turning command selection off (`disable_command_selection`, the settings tick) widens the
+    /// bar to the whole buffer again.
     #[test]
     fn a_new_selected_command_is_searched() {
         let mut p = commands_pane();
@@ -1454,13 +1456,19 @@ mod tests {
             search_pane(&mut p, &mut f, find::Mode::SmartCase, true, true);
             assert_eq!(f.results.matches.iter().map(|m| m.start.row).collect::<Vec<_>>(), [found]);
         }
-        // Both ways the key goes off, the bar goes back to the whole buffer.
-        let src = include_str!("selection_ui.rs");
-        assert!(src.matches("self.find_range_changed(id)").count() >= 3);
+        // The helper both paths call clears the selection and names the pane to search again.
+        let mut panes = std::collections::HashMap::from([(1, p)]);
+        assert_eq!(super::super::selection_ui::clear_selected_commands(&mut panes), [1]);
+        assert!(super::super::selection_ui::clear_selected_commands(&mut panes).is_empty(), "nothing left to clear");
+        let p = panes.get_mut(&1).unwrap();
+        assert_eq!(p.selected_command, None);
+        search_pane(p, &mut f, find::Mode::SmartCase, true, true);
+        assert_eq!(f.results.matches.iter().map(|m| m.start.row).collect::<Vec<_>>(), [1, 4, 8], "the whole buffer");
     }
 
     /// 1429bf528: a click that selects a command re-runs the search quietly: the view stays where
-    /// it is and no match is picked.
+    /// it is and no match is picked. A real click needs the whole App, so this drives what the
+    /// click ends in, `search_pane` with the quiet flag `find_range_changed` passes.
     #[test]
     fn clicking_a_command_with_find_open_does_not_scroll() {
         let mut p = crate::pane::Pane::recording(1, 30, 6);
@@ -1480,9 +1488,9 @@ mod tests {
         assert_eq!(f.results.matches.len(), 1);
         assert_eq!(f.results.current, None, "no match is current");
         assert_eq!(p.screen().term().grid().display_offset(), offset, "the view did not move");
-        // The click path asks for the quiet kind.
-        let body = include_str!("find_ui.rs").split("pub(super) fn find_range_changed").nth(1).unwrap().split("\n    }\n").next().unwrap();
-        assert!(body.contains("self.search_as(id, true, true)"));
+        // A loud search of the same pane does scroll to its match, so the quiet flag is what holds it.
+        search_pane(&mut p, &mut f, find::Mode::SmartCase, true, false);
+        assert!(f.results.current.is_some());
     }
 
     /// A Filter or Zoom view has no marks: its search is not restricted, and the bar says nothing.
