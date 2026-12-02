@@ -3349,7 +3349,6 @@ impl Screen {
         self.shell.host = None;
         self.shell.user = None;
         self.shell.host_local = None;
-        self.shell.host_verified = false;
         self.shell.osc7_window = false;
         self.shell.machine_id = None;
         self.marks.program_ended();

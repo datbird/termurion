@@ -554,6 +554,12 @@ pub(super) const ASSIGN_PROFILE: &str = "Assign Profile";
 pub(super) fn broken_profile_buttons(named: bool) -> &'static [&'static str] {
     if named { &[ASSIGN_PROFILE] } else { &[] }
 }
+/// Where a restored session came from when Assign Profile can save back to it: the arrangement's
+/// name and the session's GUID, both (iTerm2 3d86c8d51: saving under a nil name crashed it).
+pub(super) fn arrangement_source(name: Option<&str>, session: &Value) -> Option<(String, String)> {
+    name.zip(arrangement::session_guid(session)).map(|(n, g)| (n.to_string(), g))
+}
+
 pub(super) const SELECT_PROFILE: &str = "Select a profile to use for this session. Your selection will be saved back to the arrangement.";
 
 pub(super) fn bad_folder_text(arrangement: &str, folder: &str) -> String {
@@ -786,6 +792,11 @@ impl App {
                         p.keep_reference(&guid);
                     }
                     self.adopt_stable_id(id, &session, launch);
+                    // A session restored from an Undo Close keeps the file it came from: closed again, that
+                    // file is what Undo Close offers (iTerm2 4acdd013c).
+                    if archive && let Some(path) = arrangement::archive_source(&session) {
+                        self.archive_paths.insert(id, path);
+                    }
                     if let (Some(name), Some(p)) = (arrangement::adoptable_fx_pick(&session, launch), self.panes.get_mut(&id)) {
                         p.fx_pick = Some(name);
                         p.state().fx_dirty = true;
@@ -955,7 +966,7 @@ impl App {
     /// where it came from; a missing folder shows the unavailable banner in the pane
     /// (`PS:3612-3629`) or, for an ssh session, offers Repair (`PS:3561-3570`).
     fn arrangement_announcements(&mut self, pane: PaneId, session: &Value, choice: &ProfileChoice, name: Option<&str>, notice: FolderNotice, folder: &str) {
-        let from = name.zip(arrangement::session_guid(session)).map(|(n, g)| (n.to_string(), g));
+        let from = arrangement_source(name, session);
         if let Some(p) = self.panes.get_mut(&pane) {
             p.arrangement = from.clone();
         }
@@ -1372,13 +1383,12 @@ mod tests {
         with_guid.insert("Session GUID".into(), Value::String("g".into()));
         let with = Value::Table(with_guid);
         let without = Value::Table(toml::Table::new());
-        let offered = |name: Option<&str>, session: &Value| name.zip(arrangement::session_guid(session)).is_some();
-        assert!(offered(Some("Work"), &with));
-        assert!(!offered(None, &with), "a session restored without an arrangement name");
-        assert!(!offered(Some("Work"), &without), "a session with no GUID to find it by");
-        let me = include_str!("arrange_ui.rs");
-        assert!(me.contains("let from = name.zip(arrangement::session_guid(session)).map(|(n, g)| (n.to_string(), g));"));
-        assert!(me.contains("broken_profile_buttons(from.is_some())"));
+        assert_eq!(arrangement_source(Some("Work"), &with), Some(("Work".to_string(), "g".to_string())));
+        assert_eq!(arrangement_source(None, &with), None, "a session restored without an arrangement name");
+        assert_eq!(arrangement_source(Some("Work"), &without), None, "a session with no GUID to find it by");
+        // The announcement's buttons follow it.
+        assert_eq!(broken_profile_buttons(arrangement_source(Some("Work"), &with).is_some()), [ASSIGN_PROFILE]);
+        assert!(broken_profile_buttons(arrangement_source(None, &with).is_some()).is_empty());
     }
 
     /// The arrangement announcements' texts, buttons and ids (`NC:115-129`, `NC:266-298`,

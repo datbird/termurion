@@ -1184,10 +1184,10 @@ pub struct App {
     undo: crate::undo_close::Stack<undo_ui::Undone>,
     /// Closes whose shells ended after the timeout and whose sessions are in archives (Undo Close
     /// opens them from there), and the archive each closed pane wrote.
-    undo_archived: crate::undo_close::Archived<undo_ui::ArchivedUndo>,
+    undo_archived: crate::undo_close::Archived<crate::undo_close::ArchivedClose>,
     archive_paths: HashMap<PaneId, PathBuf>,
-    /// Each terminal session's Custom Command as its saved profile last said it (a profile that
-    /// becomes a browser leaves the open terminals with this).
+    /// Each session's Custom Command as its saved profile last said it (a profile that changes type
+    /// leaves the open sessions with this).
     pane_commands: HashMap<PaneId, String>,
     undo_capture: Option<undo_ui::Capture>,
     /// What the archive writers' threads report (13q Task 8), collected by `archive_tick`.
@@ -5122,6 +5122,8 @@ impl App {
         screen_follows_profile(&mut *pane.screen(), p);
         pane.screen().set_path_probe(self.path_probe());
         pane.profile = p.guid();
+        // Its command type when it was made: a saved profile that changes it later leaves this one.
+        self.pane_commands.insert(id, p.string(crate::session_profile::TYPE_KEY));
         pane.set_buffering(p.bool("Buffer Input by Default"));
         if !relaunch {
             // `IRMemory` is read once per session (`S:121-122`).
@@ -5230,11 +5232,10 @@ impl App {
     /// reported only at the next prompt; a nested shell has a folder of its own). Only a local pane
     /// has one (`pane_dir`).
     fn new_session_dir(&self, id: PaneId) -> Option<PathBuf> {
-        let pushed = self.pane_dir(id)?;
-        let polled = self.panes.get(&id).and_then(|p| p.shell_pid()).and_then(crate::jobwatch::foreground_shell_dir);
+        let polled = || self.panes.get(&id).and_then(|p| p.shell_pid()).and_then(crate::jobwatch::foreground_shell_dir);
         let resolved = |p: &std::path::Path| crate::localfs::judge(p).and_then(|j| crate::localfs::canonicalize(&j)).map(|j| j.into_path_buf());
         let same = |a: &std::path::Path, b: &std::path::Path| resolved(a).zip(resolved(b)).is_some_and(|(a, b)| a == b);
-        crate::start_dir::local_directory(Some(pushed), polled, &same)
+        crate::start_dir::session_dir(self.pane_dir(id), polled, &same)
     }
 
     /// The directory a profile starts a session in (`start_dir::resolve`). The custom text is
@@ -5254,8 +5255,9 @@ impl App {
     /// The focused session's directory, from shell integration, when it is on this machine
     /// (iTerm2 prefers the local directory for a new session).
     fn previous_dir(&self) -> Option<std::path::PathBuf> {
-        // Through the guard: a framing pane's reported folder is remote text (P10).
-        self.pane_dir(self.tabs.get(self.active)?.focused)
+        // Through the guard (`new_session_dir` asks `pane_dir`): a framing pane's reported folder is
+        // remote text (P10). The shell's own folder wins over a report that is behind it.
+        self.new_session_dir(self.tabs.get(self.active)?.focused)
     }
 
     /// The Settings window on one page.

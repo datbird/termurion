@@ -622,6 +622,16 @@ pub fn usable_saved_grid(saved: (usize, usize)) -> (usize, usize) {
     (saved.0.clamp(1, MAX_SAVED_GRID), saved.1.clamp(1, MAX_SAVED_GRID))
 }
 
+/// An archived session restored from an Undo Close: the archive file it came from, so closing it
+/// again reuses that file (iTerm2 4acdd013c).
+pub const ARCHIVE_SOURCE_KEY: &str = "Termurion Archive Source";
+
+/// The archive file a session names as its own: an absolute `.itermarchive` path.
+pub fn archive_source(session: &Value) -> Option<std::path::PathBuf> {
+    let p = std::path::PathBuf::from(session.get(ARCHIVE_SOURCE_KEY)?.as_str()?);
+    (p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("itermarchive"))).then_some(p)
+}
+
 /// Session restoration: the scroll region a running program had set (`{Top, Bottom}`, the bottom
 /// one past the last row), saved only while it is not the whole screen.
 pub const SCROLL_REGION_KEY: &str = "Termurion Scroll Region";

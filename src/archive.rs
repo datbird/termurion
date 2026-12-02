@@ -191,7 +191,8 @@ pub fn needs_question(marked: bool, windows: usize, archive: bool) -> bool {
 
 /// Whether closing a pane writes an Archive On Closure file (`PS:4057-4065`): not for a tmux
 /// integration pane (Undo Close can never restore one, so the archives would only pile up; iTerm2
-/// 5cbc7d7b1), an archive's own pane, a loaded recording or a kept-open pane. `tmux_client` is
+/// 5cbc7d7b1), an archive's own pane (it keeps the file it came from: `archive_paths` holds it for an
+/// Undo Close, `arrangement::ARCHIVE_SOURCE_KEY`), a loaded recording or a kept-open pane. `tmux_client` is
 /// what the pane was when it began to close, not what it is after tmux ended its session.
 pub fn archives_on_closure(tmux_client: bool, archived: bool, read_only: bool, hold_open: bool) -> bool {
     !(tmux_client || archived || read_only || hold_open)

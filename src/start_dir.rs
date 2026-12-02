@@ -239,23 +239,24 @@ pub fn previous_for(object: Object, focused_here: Option<PathBuf>, previous_wind
     }
 }
 
+/// A new session's folder from a pane: None when the pane has no local report (a remote pane, a
+/// browser: nothing is read of any process then), else `local_directory` of the report and the
+/// shell's own folder. `poll` runs once, here, and only for a pane that has a report.
+pub fn session_dir(pushed: Option<PathBuf>, poll: impl FnOnce() -> Option<PathBuf>, same_place: &dyn Fn(&Path, &Path) -> bool) -> Option<PathBuf> {
+    let pushed = pushed?;
+    Some(local_directory(pushed, poll(), same_place))
+}
+
 /// The folder a new local session starts in when the person's shell is in one (iTerm2 fa73c179a,
 /// 9c83fba6f): `pushed` is what shell integration reported at its last prompt, `polled` what the
 /// shell the person is typing into says now. The shell's own folder wins, because a `cd` typed
 /// ahead of a command (`cd foo; claude`) is reported only at the next prompt, and a nested shell has
-/// its own. A report that names the same place as the poll (a link, not the place it leads to)
+/// its own. A pane with no report has no local folder at all, so there is always a `pushed` here. A report that names the same place as the poll (a link, not the place it leads to)
 /// keeps its own spelling. `same_place` compares two folders as the file system resolves them.
-pub fn local_directory(pushed: Option<PathBuf>, polled: Option<PathBuf>, same_place: &dyn Fn(&Path, &Path) -> bool) -> Option<PathBuf> {
-    match (pushed, polled) {
-        (pushed, None) => pushed,
-        (None, polled) => polled,
-        (Some(pushed), Some(polled)) => {
-            if pushed == polled || same_place(&pushed, &polled) {
-                Some(pushed)
-            } else {
-                Some(polled)
-            }
-        }
+pub fn local_directory(pushed: PathBuf, polled: Option<PathBuf>, same_place: &dyn Fn(&Path, &Path) -> bool) -> PathBuf {
+    match polled {
+        Some(polled) if pushed != polled && !same_place(&pushed, &polled) => polled,
+        _ => pushed,
     }
 }
 
@@ -292,22 +293,55 @@ mod tests {
     /// decides, and the report's spelling stays when it is the same place.
     #[test]
     fn new_sessions_use_the_directory_after_a_typed_ahead_cd() {
-        let p = |s: &str| Some(PathBuf::from(s));
+        let p = |s: &str| PathBuf::from(s);
         let never = |_: &Path, _: &Path| false;
         // `cd foo; claude`: the last report says the old folder, the shell is in foo.
-        assert_eq!(local_directory(p("/work"), p("/work/foo"), &never), p("/work/foo"));
-        // Nothing to poll (no process, Windows): the report stands.
+        assert_eq!(local_directory(p("/work"), Some(p("/work/foo")), &never), p("/work/foo"));
+        // Nothing to poll (no process, Windows without a read): the report stands.
         assert_eq!(local_directory(p("/work"), None, &never), p("/work"));
-        // Nothing reported yet: the poll is all there is.
-        assert_eq!(local_directory(None, p("/work/foo"), &never), p("/work/foo"));
-        assert_eq!(local_directory(None, None, &never), None);
         // The report names the same place through a link: its spelling is kept.
         let same = |a: &Path, b: &Path| a == Path::new("/home/u/link") && b == Path::new("/srv/real");
-        assert_eq!(local_directory(p("/home/u/link"), p("/srv/real"), &same), p("/home/u/link"));
-        assert_eq!(local_directory(p("/work"), p("/work"), &never), p("/work"));
-        // A report from a host that only looks local (a remote fish sends OSC 7 without a host) is
-        // replaced by the local shell's folder whatever it says.
-        assert_eq!(local_directory(p("/remote/only"), p("/home/u"), &never), p("/home/u"));
+        assert_eq!(local_directory(p("/home/u/link"), Some(p("/srv/real")), &same), p("/home/u/link"));
+        assert_eq!(local_directory(p("/work"), Some(p("/work")), &never), p("/work"));
+        // A report from a host that only looks local is replaced by the local shell's folder.
+        assert_eq!(local_directory(p("/remote/only"), Some(p("/home/u")), &never), p("/home/u"));
+    }
+
+    /// The folder a new session starts in, with a real shell: `cd` into a folder and run a command in
+    /// one line, as typed ahead. Nothing reported it, the system says where the shell is, and a pane
+    /// without a report (remote) reads no process at all.
+    #[test]
+    fn a_typed_ahead_cd_reaches_the_new_session_through_the_process() {
+        if crate::platform::IS_WINDOWS {
+            return;
+        }
+        let td = crate::test_tmp::TempDir::new("typed-ahead");
+        let target = td.path().to_path_buf();
+        let mut child = std::process::Command::new("sh").args(["-c", "cd \"$1\" && exec sleep 30", "sh"]).arg(&target).spawn().expect("sh starts");
+        let pid = child.id();
+        let resolve = |p: &Path| crate::localfs::judge(p).and_then(|j| crate::localfs::canonicalize(&j)).map(|j| j.into_path_buf());
+        let same = |a: &Path, b: &Path| resolve(a).zip(resolve(b)).is_some_and(|(a, b)| a == b);
+        let old = PathBuf::from("/definitely/not/where/it/is");
+        let mut got = None;
+        for _ in 0..60 {
+            got = session_dir(Some(old.clone()), || crate::jobwatch::foreground_shell_dir(pid), &same);
+            if got.as_deref().is_some_and(|g| same(g, &target)) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let remote = session_dir(None, || panic!("a pane with no local report reads no process"), &same);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(got.as_deref().is_some_and(|g| same(g, &target)), "{got:?}");
+        assert_eq!(remote, None);
+        // Where it is wired: tabs and splits through `start_source`, windows through `previous_dir`.
+        let app = include_str!("app/mod.rs");
+        assert!(app.contains("scope.and_then(|id| self.new_session_dir(id))"));
+        let prev = &app[app.find("fn previous_dir(").unwrap()..];
+        assert!(prev[..prev.find("\n    }\n").unwrap()].contains("self.new_session_dir("), "a new window too");
+        let nd = &app[app.find("fn new_session_dir(").unwrap()..];
+        assert!(nd[..nd.find("\n    }\n").unwrap()].contains("crate::start_dir::session_dir("));
     }
 
     #[test]

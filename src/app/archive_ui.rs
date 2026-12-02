@@ -2,8 +2,8 @@
 //! On Closure, Restore Archive and the recent archives (`PSW:1676-1738`, `PTV:1006-1022`,
 //! `AMB:17-110`). The bytes are built on the UI thread; a short-lived worker writes them and
 //! nothing here probes, stats or creates a folder (a network folder included), except the default
-//! archive folder in Termurion's own data folder. A restored
-//! archive opens through the arrangement loader's gate (`open_arrangement_windows`, B10).
+//! archive folder in Termurion's own data folder. A restored archive opens through the arrangement
+//! loader's gate (`open_arrangement_windows`, B10).
 
 use super::*;
 use crate::archive as ar;
@@ -109,6 +109,14 @@ fn read_bounded(path: &std::path::Path, limit: u64) -> Result<Vec<u8>, String> {
     }
 }
 
+/// An archive file's window, read the way Restore Archive reads it: a bounded read, at most the
+/// counts a file may hold, no hotkey window, every session without a shell (the first window).
+pub(super) fn read_archive_window(path: &std::path::Path) -> Result<Value, String> {
+    let windows = read_bounded(path, ar::MAX_FILE_BYTES).and_then(|b| crate::arrangement::from_plist(&b)).and_then(|w| ar::count_refusal(&w).map_or(Ok(w), Err))?;
+    let window = windows.into_iter().find(|w| crate::arrangement::hotkey_guid(w).is_none()).ok_or("the archive holds no window")?;
+    Ok(if ar::is_archive(&window) { window } else { ar::archive_window(window, 80, 24) })
+}
+
 impl App {
     /// The recent archives, oldest first (`NoSyncRecentArchives`).
     fn recent_archives(&self) -> Vec<String> {
@@ -157,6 +165,8 @@ impl App {
         if !profile.bool("Archive On Closure") {
             return;
         }
+        // The file this close writes replaces whatever an earlier close of the pane left.
+        self.archive_paths.remove(&id);
         // A profile with archiving on and no folder saves to the default one (iTerm2 72c85bfd1).
         let typed = profile.string("Archive Directory");
         let folder = ar::folder_or_default(&typed);
@@ -227,6 +237,8 @@ impl App {
                     self.menus_dirty = true;
                 }
                 Err(e) => {
+                    // No file came of it: an Undo Close must not offer one.
+                    self.archive_paths.retain(|_, p| p.display().to_string() != path);
                     let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&path, &e), false);
                 }
             }

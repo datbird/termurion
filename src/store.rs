@@ -201,6 +201,23 @@ impl Store {
         new_guid
     }
 
+    /// A session on the saved profile `guid` whose command was `before` when it was made: when the
+    /// profile's type (terminal or browser) is not that type now, the session gets a private copy
+    /// that keeps `before` and follows the rest of the profile (iTerm2 0ab4c83f7). The copy's Guid;
+    /// None when the type is the same, or `guid` is already a copy (`SessionProfile::merge` keeps those).
+    pub fn keep_type(&mut self, guid: &str, before: &str) -> Option<String> {
+        if self.is_session(guid) {
+            return None;
+        }
+        let now = self.get(guid)?.string(crate::session_profile::TYPE_KEY);
+        if crate::browser::is_browser(&now) == crate::browser::is_browser(before) {
+            return None;
+        }
+        let copy = self.divorce(guid);
+        self.set_session(&copy, &[(crate::session_profile::TYPE_KEY.to_string(), Some(Value::String(before.to_string())))]);
+        Some(copy)
+    }
+
     /// Whether `guid` is a session's private copy.
     pub fn is_session(&self, guid: &str) -> bool {
         self.sessions.iter().any(|s| s.profile.guid() == guid)
@@ -306,6 +323,34 @@ mod tests {
         assert_eq!(st.shared_guid("copy"), shared, "new panes use the saved profile");
         assert_eq!(st.shared_guid(&shared), shared);
         assert_eq!(st.shared_guid("unknown"), "unknown");
+    }
+
+    /// A saved profile that changes type under an open session: the session keeps the command it
+    /// was made with, follows every other edit, and a session that did not change type is untouched.
+    #[test]
+    fn a_saved_profile_changing_type_leaves_its_open_sessions_alone() {
+        let td = TempDir::new("store-type");
+        let mut st = Store::fresh(&td.file("x.toml"));
+        let guid = st.profiles[0].guid();
+        st.profiles[0].set("Custom Command", Value::String("Yes".into()));
+        // Nothing changed: no copy.
+        assert_eq!(st.keep_type(&guid, "Yes"), None);
+        assert_eq!(st.keep_type(&guid, "No"), None, "terminal to terminal is no change of type");
+        // The profile turns into a browser while a session made as a terminal ("Yes") is open.
+        st.profiles[0].set("Custom Command", Value::String("Browser".into()));
+        let copy = st.keep_type(&guid, "Yes").expect("the open terminal gets its own copy");
+        assert_ne!(copy, guid);
+        assert_eq!(st.get(&copy).unwrap().string("Custom Command"), "Yes", "it keeps its command");
+        assert_eq!(st.keep_type(&copy, "Yes"), None, "a copy is not copied again");
+        // The rest of the shared profile still reaches the copy.
+        st.profiles[0].set("Blend", Value::Float(0.3));
+        st.merge_sessions();
+        assert_eq!(st.get(&copy).unwrap().string("Custom Command"), "Yes");
+        assert_eq!(st.get(&copy).unwrap().float("Blend"), 0.3);
+        // A browser session made from a profile that is a terminal now keeps "Browser".
+        st.profiles[0].set("Custom Command", Value::String("No".into()));
+        let browser = st.keep_type(&guid, "Browser").expect("the open browser gets its own copy");
+        assert_eq!(st.get(&browser).unwrap().string("Custom Command"), "Browser");
     }
 
     #[test]

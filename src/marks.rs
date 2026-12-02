@@ -147,11 +147,8 @@ pub struct Shell {
     pub host_local: Option<bool>,
     /// The OSC 7 `machineID` token of the report that named `host` (bounded, untrusted).
     pub machine_id: Option<String>,
-    /// Whether the host's locality was proven (a machine id token that this machine can judge)
-    /// rather than guessed from its name. Kept with `host_local`.
-    pub host_verified: bool,
-    /// Open from an OSC 7 that carried a verdict until the first command start, output start,
-    /// command end or typed input (iTerm2 673520779): a tokenless OSC 7 inside it is a third
+    /// Open from an OSC 7 that carried a verdict until the first command start, output start
+    /// or typed input (iTerm2 673520779): a tokenless OSC 7 inside it is a third
     /// party's hook reporting the same prompt, maybe with a stale `$HOST`, and is ignored.
     pub osc7_window: bool,
     pub shell: Option<String>,
@@ -1544,8 +1541,8 @@ impl Screen {
         let before = (self.shell.cwd.clone(), self.shell.host.clone(), self.shell.user.clone());
         let was_local = self.shell.host_local;
         let osc_was_location = matches!(osc, Osc::Location(_));
-        // 133;B, 133;C and 133;D end the same-prompt window of a verified OSC 7.
-        if matches!(osc, Osc::CommandStart | Osc::OutputStart | Osc::CommandEnd { .. }) {
+        // 133;B and 133;C end the same-prompt window of a verified OSC 7 (not 133;D: iTerm2 leaves it open).
+        if matches!(osc, Osc::CommandStart | Osc::OutputStart) {
             self.shell.osc7_window = false;
         }
         self.apply_osc(osc);
@@ -1564,7 +1561,6 @@ impl Screen {
                 crate::host_identity::is_local_session(Some(new), self.shell.machine_id.as_deref(), &self.host_policy.local_names, self.host_policy.ours.as_deref())
             };
             self.shell.host_local = Some(local);
-            self.shell.host_verified = self.locality_proven();
             let moved = before.1 != after.1 && host_changed(before.1.as_deref(), new, &self.host_policy.local_names);
             let left_on = if moved { self.reset_modes_on_host_change() } else { LeftOn::default() };
             self.requests.push(Request::HostChanged(left_on));
@@ -1582,7 +1578,6 @@ impl Screen {
         if after.1.is_some() && before.1 == after.1 && before.2 == after.2 && osc_was_location && self.locality_proven() {
             let local = crate::host_identity::is_local_session(after.1.as_deref(), self.shell.machine_id.as_deref(), &self.host_policy.local_names, self.host_policy.ours.as_deref());
             self.shell.host_local = Some(local);
-            self.shell.host_verified = true;
         }
         for (kind, old, new) in [(EventKind::DirectoryChanged, before.0, after.0), (EventKind::HostChanged, before.1, after.1), (EventKind::UserChanged, before.2, after.2)] {
             if let Some(v) = new.filter(|n| Some(n) != old.as_ref()) {
@@ -2801,7 +2796,7 @@ mod tests {
         };
         let mut s = fresh();
         s.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07");
-        assert_eq!((s.shell.host.as_deref(), s.shell.host_local, s.shell.host_verified), (Some("pc"), Some(true), true));
+        assert_eq!((s.shell.host.as_deref(), s.shell.host_local), (Some("pc"), Some(true)));
         // The hook's report in the same prompt names a host nobody here knows.
         s.feed(b"\x1b]7;file://stale-name/tmp/a\x07");
         assert_eq!((s.shell.host.as_deref(), s.shell.host_local, s.shell.cwd.as_deref()), (Some("pc"), Some(true), Some("/tmp/a")), "ignored");
@@ -2811,15 +2806,19 @@ mod tests {
         assert_eq!(s.shell.host.as_deref(), Some("pc"));
         // A report with a token of its own is never ignored.
         s.feed(b"\x1b]7;file://other/tmp/c?machineID=1:cd\x07");
-        assert_eq!((s.shell.host.as_deref(), s.shell.host_local, s.shell.host_verified), (Some("other"), Some(false), true), "proven to be another machine");
+        assert_eq!((s.shell.host.as_deref(), s.shell.host_local), (Some("other"), Some(false)), "proven to be another machine");
         // Each of these closes the window.
-        for (what, close) in [("133;B", &b"\x1b]133;B\x07"[..]), ("133;C", b"\x1b]133;C\x07"), ("133;D", b"\x1b]133;D;0\x07")] {
+        for (what, close) in [("133;B", &b"\x1b]133;B\x07"[..]), ("133;C", b"\x1b]133;C\x07")] {
             let mut s = fresh();
             s.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07");
             s.feed(close);
             s.feed(b"\x1b]7;file://remote/srv\x07");
-            assert_eq!((s.shell.host.as_deref(), s.shell.cwd.as_deref(), s.shell.host_local, s.shell.host_verified), (Some("remote"), Some("/srv"), Some(false), false), "after {what}");
+            assert_eq!((s.shell.host.as_deref(), s.shell.cwd.as_deref(), s.shell.host_local), (Some("remote"), Some("/srv"), Some(false)), "after {what}");
         }
+        // 133;D does not close it (iTerm2 closes on B, C and input only).
+        let mut ended = fresh();
+        ended.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07\x1b]133;D;0\x07\x1b]7;file://stale-name/tmp/a\x07");
+        assert_eq!(ended.shell.host.as_deref(), Some("pc"), "still inside the window after 133;D");
         let mut typed = fresh();
         typed.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07");
         typed.note_typed();
@@ -2828,12 +2827,12 @@ mod tests {
         // The same host with another verdict: the answer follows, though no host changed.
         let mut same = fresh();
         same.feed(b"\x1b]7;file://pc/x\x07");
-        assert_eq!((same.shell.host_local, same.shell.host_verified), (Some(true), false), "a name compare only");
+        assert_eq!(same.shell.host_local, Some(true), "a name compare only");
         same.feed(b"\x1b]7;file://pc/x?machineID=1:ab\x07");
-        assert_eq!((same.shell.host_local, same.shell.host_verified), (Some(true), true), "now proven");
+        assert_eq!(same.shell.host_local, Some(true), "now proven");
         same.note_typed();
         same.feed(b"\x1b]7;file://pc/x?machineID=1:cd\x07");
-        assert_eq!((same.shell.host_local, same.shell.host_verified), (Some(false), true), "proven to be another machine under the same name");
+        assert_eq!(same.shell.host_local, Some(false), "proven to be another machine under the same name");
         // The OSC 7 costs nothing per byte: the sequence is parsed once, here, and the window is two flags.
         let src = include_str!("marks.rs").split("#[cfg(test)]").next().unwrap();
         assert!(src.contains("self.shell.osc7_window = false;"), "closed where 133 is applied, not per byte");

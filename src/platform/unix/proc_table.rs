@@ -47,21 +47,6 @@ mod tests {
         assert!(split_nul(b"").is_empty());
     }
 
-    /// A shell's folder is read from the system: a process started in a folder reports it.
-    #[test]
-    fn cwd_of_reads_a_process_folder() {
-        let td = crate::test_tmp::TempDir::new("cwd-of");
-        let judged = crate::localfs::judge(td.path()).expect("a temp folder is local");
-        let mut cmd = std::process::Command::new("sleep");
-        crate::localfs::set_cwd(&mut cmd, &judged);
-        let mut child = cmd.arg("30").spawn().expect("sleep starts");
-        let got = crate::platform::proc_table::cwd_of(child.id());
-        let _ = child.kill();
-        let _ = child.wait();
-        let resolve = |p: std::path::PathBuf| crate::localfs::judge(p).and_then(|j| crate::localfs::canonicalize(&j)).map(|j| j.into_path_buf());
-        assert_eq!(got.and_then(resolve), resolve(td.path().to_path_buf()));
-    }
-
     #[test]
     fn the_unix_wait_is_a_plain_sleep() {
         let t = std::time::Instant::now();

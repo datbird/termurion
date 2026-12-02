@@ -69,6 +69,29 @@ pub fn reload_for<'a>(keys: impl IntoIterator<Item = &'a str>) -> Reload {
     if any { Reload::Colors } else { Reload::Everything }
 }
 
+/// What a colors-only reload does beyond the pane's own palette and cursor, by the keys written:
+/// tmux hears the foreground and background (and not a cursor color), its tab color hears the tab
+/// color, and every window's border follows the border color.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ColorFollowUps {
+    pub tmux_colors: bool,
+    pub tmux_tab_color: bool,
+    pub border: bool,
+}
+
+pub fn color_follow_ups<'a>(keys: impl IntoIterator<Item = &'a str>) -> ColorFollowUps {
+    let mut out = ColorFollowUps::default();
+    for k in keys {
+        match k.strip_suffix(" (Dark)").or_else(|| k.strip_suffix(" (Light)")).unwrap_or(k) {
+            "Foreground Color" | "Background Color" => out.tmux_colors = true,
+            "Tab Color" => out.tmux_tab_color = true,
+            "Active Pane Border Color" => out.border = true,
+            _ => {}
+        }
+    }
+    out
+}
+
 /// Keys that belong to the copy itself, never compared with the shared profile.
 fn own(key: &str) -> bool {
     key == GUID || key == ORIGINAL_GUID
@@ -239,6 +262,27 @@ mod tests {
         let colors = &ui[ui.find("fn refresh_pane_colors").unwrap()..];
         let colors = &colors[..colors.find("\n    }\n").unwrap()];
         assert!(!colors.contains("copy_modes") && !colors.contains("refresh_panes(") && !colors.contains("ensure_faces"), "{colors}");
+    }
+
+    /// A cursor color written by a program (tmux sends one on every pane switch) reloads the pane's
+    /// colors and tells nobody else; a background reaches tmux, a tab color its tab, a border color
+    /// every window.
+    #[test]
+    fn a_colors_reload_follows_only_what_the_keys_name() {
+        assert_eq!(color_follow_ups(["Cursor Color"]), ColorFollowUps::default());
+        assert_eq!(color_follow_ups(["Cursor Color (Dark)", "Ansi 3 Color"]), ColorFollowUps::default());
+        assert_eq!(color_follow_ups(["Background Color (Dark)"]), ColorFollowUps { tmux_colors: true, ..Default::default() });
+        assert_eq!(color_follow_ups(["Foreground Color"]), ColorFollowUps { tmux_colors: true, ..Default::default() });
+        assert_eq!(color_follow_ups(["Tab Color"]), ColorFollowUps { tmux_tab_color: true, ..Default::default() });
+        assert_eq!(color_follow_ups(["Active Pane Border Color (Light)", "Badge Color"]), ColorFollowUps { border: true, ..Default::default() });
+        // The reload runs these and nothing of the full reload: a Pane takes the palette and look
+        // from the profile it uses, and the screen's colors change at once.
+        let mut p = Profile::stock();
+        p.set("Use Separate Colors for Light and Dark Mode", Value::Boolean(false));
+        p.set("Cursor Color", crate::profile::color_value(crate::palette::rgb(1, 2, 3)));
+        let mut pane = crate::pane::Pane::recording(1, 20, 4);
+        pane.restyle(crate::palette::Palette::from_profile(&p, true), crate::screen::Look::from_profile(&p));
+        assert_eq!(pane.screen().palette.cursor, crate::palette::rgb(1, 2, 3));
     }
 
     /// A key missing from both profiles is no override: a color a program set and then reset

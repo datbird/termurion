@@ -737,7 +737,7 @@ mod tests {
     ];
 
     /// The guard calls a GATED function may make.
-    const GUARDS: &[&str] = &["remote_text(", "self.pane_dir("];
+    const GUARDS: &[&str] = &["remote_text(", "self.pane_dir(", "self.new_session_dir("];
 
     /// Calls that open or run something on this machine: Termurion's own sinks and every direct
     /// process start (`Command::new`, `ShellExecuteW`, `ShellExecuteExW`, `CreateProcessW`).

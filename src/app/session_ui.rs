@@ -68,15 +68,14 @@ impl App {
         if !report.is_empty() {
             self.write_dark_mode_report(pane, &report);
         }
-        let named = |base: &str| keys.iter().any(|&k| k.strip_suffix(" (Dark)").or_else(|| k.strip_suffix(" (Light)")).unwrap_or(k) == base);
-        // tmux learns the foreground and background; the cursor's color is not its business.
-        if named("Foreground Color") || named("Background Color") {
+        let work = crate::session_profile::color_follow_ups(keys.iter().copied());
+        if work.tmux_colors {
             self.tmux_resend_colors();
         }
-        if named("Tab Color") {
+        if work.tmux_tab_color {
             self.tmux_save_tab_colors();
         }
-        if named("Active Pane Border Color") {
+        if work.border {
             self.apply_border_everywhere();
         }
         self.redraw();
@@ -85,28 +84,29 @@ impl App {
     /// A session's type is fixed when it is created (iTerm2 0ab4c83f7). A saved profile that changed
     /// type under a session using it (Settings > General > Profile Type rewrites its Custom Command)
     /// would turn a terminal into a browser or the reverse while its view stays as it was, and open
-    /// sessions lost their tab and window names. Such a session gets its own copy of the profile
-    /// that keeps its command type and follows everything else. Copies already keep theirs
+    /// sessions lost their tab and window names. Such a session (its saved profile's type differs from
+    /// what it was) gets its own copy of the profile that keeps its command and follows the rest. Copies already keep theirs
     /// (`SessionProfile::merge`). Runs before the copies are merged.
     pub(super) fn keep_session_types(&mut self) {
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         for id in ids {
-            let browser = self.is_browser_pane(id);
             let Some(guid) = self.panes.get(&id).map(|p| p.profile.clone()) else { continue };
-            if self.store.is_session(&guid) {
-                continue;
-            }
             let Some(now) = self.store.get(&guid).map(|p| p.string(crate::session_profile::TYPE_KEY)) else { continue };
-            if crate::browser::is_browser(&now) == browser {
-                // What a terminal session's command was, for when its profile stops saying so.
-                if !browser {
+            // What the saved profile said the last time this pane saw it (its type when it was made).
+            let Some(before) = self.pane_commands.get(&id).cloned() else {
+                self.pane_commands.insert(id, now);
+                continue;
+            };
+            match self.store.keep_type(&guid, &before) {
+                Some(copy) => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        p.profile = copy;
+                    }
+                }
+                None => {
                     self.pane_commands.insert(id, now);
                 }
-                continue;
             }
-            let own = if browser { crate::browser::BROWSER_VALUE.to_string() } else { self.pane_commands.get(&id).cloned().unwrap_or_else(|| "No".to_string()) };
-            let Some(copy) = self.divorce(id) else { continue };
-            self.store.set_session(&copy, &[(crate::session_profile::TYPE_KEY.to_string(), Some(toml::Value::String(own)))]);
         }
         self.pane_commands.retain(|id, _| self.panes.contains_key(id));
     }

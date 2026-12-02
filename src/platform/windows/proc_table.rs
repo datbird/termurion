@@ -103,11 +103,45 @@ pub(super) fn open_with(pid: u32, access: u32) -> Option<Handle> {
     (!h.is_null()).then_some(Handle(h))
 }
 
-/// Windows keeps a process's folder in its own memory, which another process may not read without
-/// more rights than Termurion asks for; a new session there starts in the folder shell integration
-/// reported. Always None.
-pub fn cwd_of(_pid: u32) -> Option<std::path::PathBuf> {
-    None
+/// The folder process `pid` is in now, read from its process environment block (the current
+/// directory the process keeps in its own parameters). Termurion's own shells and what they run are
+/// the same user's at the same level, so the read is allowed; a process that is gone, off limits or a
+/// 32-bit one (another block layout) gives None. Read once per new session, never polled.
+pub fn cwd_of(pid: u32) -> Option<std::path::PathBuf> {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ.
+    let h = open_with(pid, 0x0400 | 0x0010)?;
+    let query = nt_query_info_process()?;
+    // PROCESS_BASIC_INFORMATION: exit status, the PEB's address, then four more machine words.
+    let mut info = [0usize; 6];
+    // SAFETY: the buffer is the size passed; the handle is open for the call.
+    let status = unsafe { query(h.0, 0, info.as_mut_ptr().cast(), std::mem::size_of_val(&info) as u32, std::ptr::null_mut()) };
+    if status != 0 || info[1] == 0 || !cfg!(target_pointer_width = "64") {
+        return None;
+    }
+    let read = |from: usize, into: *mut core::ffi::c_void, len: usize| -> bool {
+        let mut got = 0usize;
+        // SAFETY: `into` points at `len` writable bytes; the call fails safely on a bad source address.
+        unsafe { ReadProcessMemory(h.0, from as *const _, into, len, &mut got) != 0 && got == len }
+    };
+    // PEB.ProcessParameters is at 0x20, and RTL_USER_PROCESS_PARAMETERS.CurrentDirectory.DosPath
+    // (a UNICODE_STRING) at 0x38, on 64-bit Windows.
+    let mut params = 0usize;
+    if !read(info[1] + 0x20, (&mut params as *mut usize).cast(), 8) || params == 0 {
+        return None;
+    }
+    let mut dos = UnicodeString { length: 0, maximum_length: 0, buffer: std::ptr::null() };
+    if !read(params + 0x38, (&mut dos as *mut UnicodeString).cast(), std::mem::size_of::<UnicodeString>()) || dos.buffer.is_null() || dos.length == 0 || dos.length > 32_768 {
+        return None;
+    }
+    let mut text = vec![0u16; dos.length as usize / 2];
+    if !read(dos.buffer as usize, text.as_mut_ptr().cast(), dos.length as usize) {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&text);
+    // The block keeps a trailing separator ("C:\x\"); only a root ("C:\") keeps it.
+    let trimmed = if path.len() > 3 { path.trim_end_matches('\\') } else { path.as_str() };
+    Some(std::path::PathBuf::from(trimmed))
 }
 
 pub fn open(pid: u32) -> Option<Opened> {

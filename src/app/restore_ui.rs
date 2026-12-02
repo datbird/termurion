@@ -28,7 +28,8 @@ impl App {
             self.enter(b);
         }
         let host = self.host_welcome.as_ref().filter(|_| self.host.is_some()).map(|w| w.instance.clone());
-        self.write_state(&State { host, windows });
+        let undo_archives = self.undo_archived.to_values();
+        self.write_state(&State { host, windows, undo_archives });
         self.state_debounce.written(now);
     }
 
@@ -45,7 +46,8 @@ impl App {
     /// window saves as usual (m13v1 Task 7, B7).
     pub(super) fn write_empty_state(&mut self) {
         if !self.state_frozen {
-            self.write_state(&State { host: None, windows: Vec::new() });
+            let undo_archives = self.undo_archived.to_values();
+            self.write_state(&State { host: None, windows: Vec::new(), undo_archives });
         }
     }
 
@@ -149,6 +151,8 @@ impl App {
                 return None;
             }
         };
+        // Closes that can still come back from their archives, whatever the windows were.
+        self.undo_archived = crate::undo_close::Archived::from_values(&state.undo_archives);
         if state.windows.is_empty() {
             return None;
         }

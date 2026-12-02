@@ -74,6 +74,10 @@ pub fn exists_heading(file: &str) -> String {
 /// The longest file name taken; Windows allows 255 UTF-16 units and the folder needs room.
 const MAX_NAME: usize = 200;
 
+/// The longest file name in UTF-8 bytes: ext4 and APFS take 255 bytes, whatever the characters
+/// (iTerm2 800dcf986). Four-byte letters can pass `MAX_NAME` units and still pass this.
+const MAX_BYTES: usize = 255;
+
 /// What stands in for a name with nothing left in it.
 const FALLBACK_NAME: &str = "session.log";
 
@@ -93,6 +97,15 @@ pub fn safe_file_name(formatted: &str) -> String {
     if trimmed.trim_start_matches(' ').is_empty() {
         return FALLBACK_NAME.to_string();
     }
+    // A leading dot would hide the file (iTerm2 800dcf986).
+    let dotted;
+    let trimmed = match trimmed.strip_prefix('.') {
+        Some(rest) => {
+            dotted = format!("_{rest}");
+            dotted.as_str()
+        }
+        None => trimmed,
+    };
     let name = cut_name(trimmed);
     if crate::inert_files::is_device_name(&name) {
         return format!("_{name}");
@@ -122,7 +135,7 @@ fn units(s: &str) -> usize {
 /// ".cmd", ".ps1") is replaced by ".log", so a cut can never leave a runnable extension. The stem
 /// takes what room is left.
 fn cut_name(name: &str) -> String {
-    if units(name) <= MAX_NAME {
+    if units(name) <= MAX_NAME && name.len() <= MAX_BYTES {
         return name.to_string();
     }
     let ext = name.rfind('.').map(|at| &name[at..]).filter(|e| e.eq_ignore_ascii_case(".log"));
@@ -132,7 +145,7 @@ fn cut_name(name: &str) -> String {
     };
     let mut kept = String::new();
     for c in stem.chars() {
-        if units(&kept) + c.len_utf16() + ext.len() > MAX_NAME {
+        if units(&kept) + c.len_utf16() + ext.len() > MAX_NAME || kept.len() + c.len_utf8() + ext.len() > MAX_BYTES {
             break;
         }
         kept.push(c);
@@ -1161,13 +1174,14 @@ mod tests {
     fn file_names_cannot_escape_or_hit_devices() {
         let home = Path::new(r"C:\Users\u");
         // No separators survive, so a name never leaves the folder.
-        assert_eq!(safe_file_name("../../evil.log"), "..__..__evil.log");
-        assert_eq!(safe_file_name(r"..\..\evil.log"), ".._.._evil.log");
+        assert_eq!(safe_file_name("../../evil.log"), "_.__..__evil.log", "no leading dot, no separator");
+        assert_eq!(safe_file_name(r"..\..\evil.log"), "_._.._evil.log");
         // A name that is only dots is a traversal; it gets a stand-in.
         assert_eq!(safe_file_name(".."), "session.log");
         assert_eq!(safe_file_name("."), "session.log");
         assert_eq!(safe_file_name(""), "session.log");
         assert_eq!(safe_file_name("   "), "session.log");
+        assert_eq!(safe_file_name(".config"), "_config", "a leading dot would hide the file");
         // Reserved device names, with or without an extension, any case.
         assert_eq!(safe_file_name("CON"), "_CON");
         assert_eq!(safe_file_name("nul.log"), "_nul.log");
@@ -1762,4 +1776,16 @@ mod tests {
         h.cooked_text("a\tb", &Palette::default(), (&parts(), 0));
         assert!(!text(&html).contains('\t'), "{:?}", text(&html));
     }
-}
+}    /// An automatic log's name stays within the 255 bytes ext4 and APFS take, with long names of
+    /// wide letters and emoji, and keeps its ".log" (iTerm2 800dcf986).
+    #[test]
+    fn autolog_names_stay_within_255_bytes() {
+        for title in ["\u{4e2d}".repeat(190), "\u{1F600}".repeat(95), "a".repeat(400), format!("{}.bat", "\u{4e2d}".repeat(150))] {
+            let name = log_file_name(&title);
+            assert!(name.len() <= 255 && name.ends_with(".log"), "{} bytes: {name}", name.len());
+            assert!(!name.starts_with('.') && !name.contains(['/', '\\']));
+        }
+        assert_eq!(log_file_name(".hidden"), "_hidden.log");
+    }
+
+

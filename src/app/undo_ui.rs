@@ -25,12 +25,6 @@ impl Undone {
     }
 }
 
-/// A close whose shells ended after the undo timeout and whose sessions are in archive files:
-/// Undo Close opens them from there (iTerm2 4acdd013c).
-pub(super) struct ArchivedUndo {
-    pub paths: Vec<PathBuf>,
-}
-
 /// A close in progress: the panes it takes, collected by `close_pane`.
 pub(super) struct Capture {
     kind: Kind,
@@ -102,8 +96,10 @@ impl App {
         for gone in self.undo.expire(Instant::now()) {
             // A close whose sessions were all archived stays undoable from the archives.
             let ids: Vec<u64> = gone.panes().map(|p| p.id).collect();
-            if let Some(paths) = undo_close::archives_of(&ids, |id| self.archive_paths.get(&id).cloned()) {
-                self.undo_archived.push(ArchivedUndo { paths });
+            if let Some(close) = archived_close_of(&gone, |id| self.archive_paths.get(&id).cloned()) {
+                self.undo_archived.push(close);
+                // Saved with the windows, so it comes back at the next launch too.
+                self.mark_state_dirty();
             }
             for id in ids {
                 self.archive_paths.remove(&id);
@@ -147,6 +143,11 @@ impl App {
             if let (Some(paused), Some(budget)) = (pane.console_pause_flag(), pane.console_budget()) {
                 self.jobs.watch_console(pid, paused, budget);
             }
+        }
+        // Alive again: the archive written at its close is not what a later close offers (an archived
+        // pane keeps its file, which is the one it reuses).
+        if !pane.archived {
+            self.archive_paths.remove(&pane.id);
         }
         // An inline file's question keeps it paused, asked again if it went meanwhile.
         let waits = pane.own().inline_serial().is_some_and(|s| self.inline_question_waits(pane.id, s));
@@ -227,15 +228,39 @@ impl App {
 
 impl App {
     /// Shell > Undo Close when nothing alive waits: the newest close whose sessions were archived
-    /// comes back from its archive files, as sessions with no shell. It opens in a window of its
-    /// own, whatever tab it came from. Closing it again reuses its archive.
+    /// comes back from its archive files, as sessions with no shell, in one window with its tabs and
+    /// their splits as they were. Closing a restored session again reuses its archive file.
     fn undo_close_from_archives(&mut self) {
         let Some(entry) = self.undo_archived.pop() else { return };
-        // Each archive opens through Restore Archive's own gate: a bounded read, counted windows.
-        for path in entry.paths {
-            self.restore_archive(Some(path));
-        }
+        // Saved with the windows again: this entry is no longer kept.
+        self.mark_state_dirty();
+        let mut failed = None;
+        let window = entry.window(&mut |path| match super::archive_ui::read_archive_window(path) {
+            Ok(w) => Some(w),
+            Err(e) => {
+                failed = Some(format!("Could not restore {}: {e}", path.display()));
+                None
+            }
+        });
+        let Some(window) = window else {
+            self.banners.set("arrangement", failed.unwrap_or_else(|| "Could not restore the closed session".to_string()));
+            return self.redraw();
+        };
+        // Through the same gate Restore Archive uses (a downloaded file asks first).
+        let first = entry.paths().first().map(|p| (*p).clone()).unwrap_or_default();
+        self.open_arrangement_windows(&first, vec![window], "Restore Archive?");
     }
+}
+
+/// The archives of a close that just ran out of time: its tabs as they were, each pane with the
+/// archive file written when it closed, when every pane has one.
+fn archived_close_of(gone: &Undone, lookup: impl Fn(PaneId) -> Option<PathBuf>) -> Option<undo_close::ArchivedClose> {
+    let tabs = match gone {
+        Undone::Session { pane, .. } => vec![(crate::layout::Tree::Leaf(pane.id), true)],
+        Undone::Tab { tab, .. } => vec![(tab.layout.tree(), true)],
+        Undone::Window { tabs, .. } => tabs.iter().enumerate().map(|(i, t)| (t.layout.tree(), i == 0)).collect(),
+    };
+    undo_close::ArchivedClose::of(tabs, lookup)
 }
 
 /// The closed tabs with only the panes the close held (a pane that is not undoable, such as
@@ -269,6 +294,41 @@ mod tests {
         let window = Undone::Window { tabs: vec![tab], panes: vec![Pane::recording(4, 10, 4)] };
         let ids = |u: &Undone| u.panes().map(|p| p.id).collect::<Vec<_>>();
         assert_eq!((ids(&session), ids(&tabbed), ids(&window)), (vec![1], vec![2, 3], vec![4]));
+    }
+
+    /// When a close's time runs out: a session, a tab with splits and a window with two tabs all
+    /// keep their layout and the archive of each pane, and one pane without an archive makes the
+    /// whole close unrecoverable.
+    #[test]
+    fn an_expired_close_keeps_its_layout_and_archives() {
+        let archives = |id: PaneId| (id != 9).then(|| PathBuf::from(format!("/a/{id}.itermarchive")));
+        let session = Undone::Session { pane: Pane::recording(1, 10, 4), tab: 0, window: None };
+        let c = archived_close_of(&session, archives).expect("archived");
+        assert_eq!((c.tabs.len(), c.paths().len()), (1, 1));
+        let mut layout = Layout::new(2);
+        layout.split(2, Axis::Row, 3);
+        layout.split(3, Axis::Column, 4);
+        let tab = Tab::new(0, layout, 2);
+        let tabbed = Undone::Tab { tab: tab.clone(), panes: vec![Pane::recording(2, 10, 4), Pane::recording(3, 10, 4), Pane::recording(4, 10, 4)], index: 0, window: None };
+        let c = archived_close_of(&tabbed, archives).expect("archived");
+        assert_eq!((c.tabs.len(), c.paths().len()), (1, 3), "one tab, three panes, the splits kept: {c:?}");
+        assert!(matches!(c.tabs[0].tree, crate::layout::Tree::Split { .. }));
+        let window = Undone::Window { tabs: vec![tab, Tab::new(1, Layout::new(5), 5)], panes: vec![] };
+        let c = archived_close_of(&window, archives).expect("archived");
+        assert_eq!((c.tabs.len(), c.paths().len()), (2, 4));
+        assert!(c.tabs[0].selected && !c.tabs[1].selected);
+        // One pane with no archive: gone for good. A window with no tabs is no close.
+        let missing = Undone::Session { pane: Pane::recording(9, 10, 4), tab: 0, window: None };
+        assert!(archived_close_of(&missing, archives).is_none());
+        assert!(archived_close_of(&Undone::Window { tabs: Vec::new(), panes: vec![] }, archives).is_none());
+        // Wired: the entry is kept and saved when it expires, and undone through one window.
+        let ui = include_str!("undo_ui.rs");
+        let expire = &ui[ui.find("pub(super) fn expire_undo(").unwrap()..];
+        let expire = &expire[..expire.find("\n    }\n").unwrap()];
+        assert!(expire.contains("archived_close_of(") && expire.contains("undo_archived.push(") && expire.contains("mark_state_dirty()"));
+        let undo = &ui[ui.find("fn undo_close_from_archives(").unwrap()..];
+        let undo = &undo[..undo.find("\n    }\n").unwrap()];
+        assert!(undo.contains("entry.window(") && undo.contains("open_arrangement_windows(") && undo.contains("mark_state_dirty()"), "{undo}");
     }
 
     #[test]

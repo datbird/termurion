@@ -10,6 +10,9 @@ use toml::Value;
 /// The state file's format. A file with another version is not read.
 pub const VERSION: i64 = 1;
 
+/// The state's list of closes that Undo Close can still bring back from their archives.
+pub const UNDO_KEY: &str = "Undo Close Archives";
+
 /// Per session: the host session it ran in (`{Id, Pid, Offset}`), iTerm2's `Server Dict`; the
 /// host instance is the state's `Host Instance`.
 pub const HOST_KEY: &str = "Host Session";
@@ -25,6 +28,9 @@ pub struct State {
     /// The host process instance the sessions ran in, when they ran in one.
     pub host: Option<String>,
     pub windows: Vec<Value>,
+    /// The closes whose shells ended but whose sessions are in archive files, oldest first: Undo
+    /// Close still brings them back after a launch (iTerm2 4acdd013c keeps the 20 newest).
+    pub undo_archives: Vec<Value>,
 }
 
 pub fn encode(s: &State) -> Result<Vec<u8>, String> {
@@ -34,6 +40,9 @@ pub fn encode(s: &State) -> Result<Vec<u8>, String> {
         d.insert("Host Instance".into(), plist::Value::String(h.clone()));
     }
     d.insert("Windows".into(), plist::Value::Array(s.windows.iter().map(crate::arrangement::to_plist_value).collect()));
+    if !s.undo_archives.is_empty() {
+        d.insert(UNDO_KEY.into(), plist::Value::Array(s.undo_archives.iter().map(crate::arrangement::to_plist_value).collect()));
+    }
     let mut out = Vec::new();
     plist::Value::Dictionary(d).to_writer_binary(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
@@ -50,6 +59,7 @@ pub fn decode(bytes: &[u8]) -> Result<State, String> {
     Ok(State {
         host: d.get("Host Instance").and_then(|h| h.as_string()).map(str::to_string),
         windows: windows.iter().filter_map(crate::import::from_plist).collect(),
+        undo_archives: d.get(UNDO_KEY).and_then(|a| a.as_array()).map(|a| a.iter().filter_map(crate::import::from_plist).collect()).unwrap_or_default(),
     })
 }
 
@@ -525,7 +535,7 @@ mod tests {
         let saved = SavedGateway { name: "tdef".into(), id: 3, dcs_id: Some("5A1C-DCS".into()) };
         let mut gw = arrangement::session(80, 24, Default::default(), "g", None);
         arrangement::mark_tmux_gateway(&mut gw, &saved);
-        let state = |s: Value| super::State { host: None, windows: vec![Value::Table([("Session".to_string(), s)].into_iter().collect())] };
+        let state = |s: Value| super::State { host: None, undo_archives: Vec::new(), windows: vec![Value::Table([("Session".to_string(), s)].into_iter().collect())] };
         let back = super::decode(&super::encode(&state(gw.clone())).unwrap()).unwrap();
         assert_eq!(arrangement::tmux_gateway(&back.windows[0]["Session"]), Some(saved.clone()), "{back:?}");
         assert_eq!(gw.get("Is Tmux Gateway").and_then(|v| v.as_bool()), Some(true));
@@ -552,7 +562,7 @@ mod tests {
         let mut t = toml::Table::new();
         save_captured(&mut t, &saved);
         // Through the state file itself.
-        let state = State { host: None, windows: vec![Value::Table([("Session".to_string(), Value::Table(t.clone()))].into_iter().collect())] };
+        let state = State { host: None, undo_archives: Vec::new(), windows: vec![Value::Table([("Session".to_string(), Value::Table(t.clone()))].into_iter().collect())] };
         let back = decode(&encode(&state).unwrap()).unwrap();
         let loaded = load_captured(&back.windows[0]["Session"]);
         assert_eq!(loaded.len(), 1);
@@ -585,15 +595,27 @@ mod tests {
 
     #[test]
     fn state_round_trip() {
-        let s = State { host: Some("abc".into()), windows: vec![window("one"), window("two")] };
+        let s = State { host: Some("abc".into()), undo_archives: Vec::new(), windows: vec![window("one"), window("two")] };
         assert_eq!(decode(&encode(&s).unwrap()).unwrap(), s);
-        let none = State { host: None, windows: vec![] };
+        let none = State { host: None, undo_archives: Vec::new(), windows: vec![] };
         assert_eq!(decode(&encode(&none).unwrap()).unwrap(), none, "no windows is a state too");
+    }
+
+    /// The closes Undo Close can still bring back from their archives are saved with the windows,
+    /// and a state with none, or an older one, reads as before.
+    #[test]
+    fn undo_archives_are_saved_with_the_windows() {
+        let close = crate::undo_close::ArchivedClose::of(vec![(crate::layout::Tree::Leaf(1), true)], |_| Some(if crate::platform::IS_WINDOWS { "C:\\a\\1.itermarchive".into() } else { "/a/1.itermarchive".into() })).unwrap();
+        let s = State { host: None, windows: vec![], undo_archives: vec![close.to_value()] };
+        let back = decode(&encode(&s).unwrap()).unwrap();
+        assert_eq!(back.undo_archives.iter().filter_map(crate::undo_close::ArchivedClose::from_value).collect::<Vec<_>>(), vec![close]);
+        let none = decode(&encode(&State { host: None, windows: vec![], undo_archives: vec![] }).unwrap()).unwrap();
+        assert!(none.undo_archives.is_empty());
     }
 
     #[test]
     fn bad_state_is_refused() {
-        let good = encode(&State { host: None, windows: vec![window("w")] }).unwrap();
+        let good = encode(&State { host: None, undo_archives: Vec::new(), windows: vec![window("w")] }).unwrap();
         assert!(decode(&good[..good.len() / 2]).is_err(), "truncated");
         assert!(decode(b"not a plist").is_err());
         let mut d = plist::Dictionary::new();
@@ -677,7 +699,7 @@ mod tests {
         let mut t = toml::Table::new();
         save_bidi_state(&mut t, true, LineDir::Rtl);
         let v = Value::Table(t);
-        let state = State { host: None, windows: vec![Value::Table([("Session".into(), v)].into_iter().collect())] };
+        let state = State { host: None, undo_archives: Vec::new(), windows: vec![Value::Table([("Session".into(), v)].into_iter().collect())] };
         let back = decode(&encode(&state).unwrap()).unwrap();
         assert_eq!(load_bidi_state(&back.windows[0]["Session"]), (true, LineDir::Rtl));
 
