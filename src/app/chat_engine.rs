@@ -50,8 +50,9 @@ pub(super) struct Ctx<'a> {
     pub overrides: &'a mut Overrides,
     pub agents: &'a mut HashMap<String, Agent>,
     pub globals: &'a Globals,
-    /// The chat's model: `named(chat.model_name)`, else the configured one.
-    pub model_for: &'a dyn Fn(&Chat) -> Option<Model>,
+    /// The chat's model: the pinned one, else the configured one. Err is what the chat says
+    /// instead of sending: a pin that no longer resolves never goes to the default model.
+    pub model_for: &'a dyn Fn(&Chat) -> Result<Model, String>,
     /// A session guid to its live pane.
     pub pane_of: &'a dyn Fn(&str) -> Option<PaneId>,
     /// Whether the model may use a browser pane (not Dev Null, not a power or local page).
@@ -378,9 +379,12 @@ impl Engine {
                 cx.broker.typing(chat, true, Participant::Agent);
                 cx.broker.turn(chat, TurnEvent::Started);
             }
-        let Some(model) = (cx.model_for)(&row) else {
-            Self::agent_says(cx, chat, Content::Markdown(crate::ai_turn::NO_MODEL.to_string()));
-            return Self::end_turn(cx, chat);
+        let model = match (cx.model_for)(&row) {
+            Ok(model) => model,
+            Err(why) => {
+                Self::agent_says(cx, chat, Content::Markdown(why));
+                return Self::end_turn(cx, chat);
+            }
         };
         if let Some(a) = cx.agents.get_mut(chat) {
             a.model = Some(model.clone());
@@ -977,7 +981,7 @@ impl Engine {
     pub(super) fn files_start(cx: &mut Ctx, chat: &str, files: Vec<(String, Vec<u8>)>) -> Fx {
         Self::ensure_agent(cx, chat);
         let Some(row) = cx.store.chat(chat).ok().flatten() else { return Vec::new() };
-        let model = cx.agents.get(chat).and_then(|a| a.model.clone()).or_else(|| (cx.model_for)(&row));
+        let model = cx.agents.get(chat).and_then(|a| a.model.clone()).or_else(|| (cx.model_for)(&row).ok());
         let Some(model) = model else { return Self::files_end(cx, chat, false) };
         if let Some(a) = cx.agents.get_mut(chat) {
             a.model = Some(model);
@@ -1280,7 +1284,7 @@ mod tests {
 
         fn run<R>(&mut self, f: impl FnOnce(&mut Ctx) -> R) -> R {
             let (model, pinned) = (self.model.clone(), self.pinned.clone());
-            let model_for = move |c: &Chat| Some(if c.model_name.as_deref() == Some(pinned.name.as_str()) { pinned.clone() } else { model.clone() });
+            let model_for = move |c: &Chat| Ok(if c.model_name.as_deref() == Some(pinned.name.as_str()) { pinned.clone() } else { model.clone() });
             let live = self.live.clone();
             let pane_of = move |g: &str| g.parse::<PaneId>().ok().filter(|p| live.contains(p));
             let unoffered = self.unoffered.clone();

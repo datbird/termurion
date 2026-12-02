@@ -7,6 +7,7 @@
 use crate::ai_catalog::{Effort, Feature, Model, ServiceTier};
 use crate::ai_model::{display_name, has, supports_previous_response_id};
 use crate::ai_msg::{context_limit, truncate, Attachment, Body, CallId, FunctionCall, Message, Role};
+use crate::ai_keys;
 use crate::ai_policy::{self, KeyPolicy, SELF_HOSTED_PLACEHOLDER};
 use crate::ai_settings::{self as ai, Api, Vendor};
 use crate::ai_sse::{self, DONE};
@@ -24,6 +25,9 @@ pub const REVIEW_RESPONSE: &str = "This is a demonstration response from the Ter
 pub const MAX_TOOL_FAILURES: u32 = 6;
 
 pub const NO_MODEL: &str = "No AI model configured in settings.";
+/// A model set to use its own key, with none stored. The registration prompt asks for a vendor's
+/// key, which is not where this one lives, so the person is sent to the model editor instead.
+pub const MISSING_MODEL_KEY: &str = "This model is set to use its own API key, but none has been entered. Edit the model in Manage AI Models to enter one.";
 pub const NO_KEY: &str = "Could not obtain a valid API key registration for this model\u{2019}s provider.";
 pub const UNKNOWN_FUNCTION: &str = "There is no registered function by that name. Try again.";
 pub const TOKEN_LIMIT: &str = "AI token limit exceeded because the conversation reached its maximum length";
@@ -144,8 +148,10 @@ pub struct Parsed {
 
 /// A wire format: the request body and URL, and the parsers of its answers.
 pub trait Dialect: Send + Sync {
+    /// The model's URL, which may be a base URL such as `http://localhost:8000/v1`: the API's
+    /// endpoint path is added to one, and any other URL goes as typed.
     fn url(&self, b: &Build) -> String {
-        b.model.url.clone()
+        ai_policy::endpoint_for(&b.model.url, b.model.api)
     }
     fn body(&self, b: &Build) -> Result<Vec<u8>, String>;
     /// A whole answer; Ok(None) is iTerm2's "no response".
@@ -285,16 +291,23 @@ pub enum Key<'a> {
 }
 
 /// iTerm2's `registration` (`T:83-96`, `T:200-219`), shared by the turn and Test Connection: the
-/// review key wins over everything; then a model that must not receive the vendor key gets the
-/// placeholder; then the given key, when it is not blank. None asks for a key.
-pub fn registration<'a>(url: &str, api: Api, key: Option<&'a Secret>) -> Option<Key<'a>> {
+/// review key wins over everything; then a model that must not receive a stored key gets the
+/// placeholder; then the given key, when it is not blank. None asks for a key. A key only goes
+/// where `ai_policy::key_policy` sends one: Automatic to the vendor's own host, an explicit
+/// choice wherever the person chose.
+pub fn registration<'a>(model: &Model, key: Option<&'a Secret>) -> Option<Key<'a>> {
     if key.is_some_and(|k| k.expose() == REVIEW_KEY) {
         return Some(Key::Review);
     }
-    if ai_policy::key_policy(url, api) != KeyPolicy::VendorKey {
-        return Some(Key::Use(SELF_HOSTED_PLACEHOLDER));
+    match ai_policy::key_policy(&model.url, model.api, ai_keys::choice_of(model)) {
+        KeyPolicy::VendorKey | KeyPolicy::ModelKey => key.filter(|k| !k.expose().trim_start().is_empty()).map(|k| Key::Use(k.expose())),
+        KeyPolicy::OnDevice | KeyPolicy::LocalEndpoint | KeyPolicy::NoKeySelected | KeyPolicy::UnrecognizedHost => Some(Key::Use(SELF_HOSTED_PLACEHOLDER)),
     }
-    key.filter(|k| !k.expose().trim_start().is_empty()).map(|k| Key::Use(k.expose()))
+}
+
+/// Whether the model's key is the one stored for it alone, which no prompt can supply.
+pub fn uses_own_key(model: &Model) -> bool {
+    ai_policy::key_policy(&model.url, model.api, ai_keys::choice_of(model)) == KeyPolicy::ModelKey
 }
 
 pub struct Turn {
@@ -386,12 +399,19 @@ impl Turn {
         self.key = key.map(Secret::duplicate);
         let messages = std::mem::take(&mut self.messages);
         match self.key() {
+            None if uses_own_key(&self.model) => vec![Out::Failed(MISSING_MODEL_KEY.to_string())],
             None => {
                 self.state = State::AwaitingKey { messages };
-                vec![Out::NeedKey(self.model.vendor)]
+                vec![Out::NeedKey(ai_keys::key_vendor(&self.model))]
             }
             Some(_) => self.send(messages),
         }
+    }
+
+    /// The model's custom header values, which the wire log hides wherever a body, an error or a
+    /// URL echoes one (the header lines themselves are fingerprinted).
+    pub fn wire_header_values(&self) -> Vec<&str> {
+        self.model.custom_headers.iter().map(|(_, v)| v.as_str()).collect()
     }
 
     /// The key the turn's requests carry, for the wire log to hide; None for the self-hosted
@@ -420,7 +440,7 @@ impl Turn {
 
     /// The key this turn's requests use (`registration`).
     fn key(&self) -> Option<Key<'_>> {
-        registration(&self.model.url, self.model.api, self.key.as_ref())
+        registration(&self.model, self.key.as_ref())
     }
 
     /// `requestCompletion` (`T:648-704`).
@@ -438,7 +458,7 @@ impl Turn {
             return vec![Out::Failed(NO_MODEL.to_string())];
         };
         let volatile = (self.volatile)();
-        if ai_transport::parse_url(&self.model.url).is_err() {
+        if ai_transport::parse_url(&ai_policy::endpoint_for(&self.model.url, self.model.api)).is_err() {
             return vec![Out::Failed(invalid_provider_url(&self.legacy_url_pref))];
         }
         let built = {
@@ -500,8 +520,8 @@ impl Turn {
             HttpEvent::Chunk(_) => Vec::new(),
             HttpEvent::Done { body, error: Some(error) } if !error.is_empty() => {
                 // `T:545-552`, with the withheld-key advice for the model's endpoint.
-                let message = provider_error(display_name(&self.model), &error, error_reason(body.as_bytes()).as_deref());
-                let message = ai_policy::amended(&message, &error, &self.model.url, self.model.api, &self.model.custom_headers);
+                let message = provider_error(&display_name(&self.model), &error, error_reason(body.as_bytes()).as_deref());
+                let message = ai_policy::amended(&message, &error, &self.model.url, self.model.api, &self.model.custom_headers, ai_keys::choice_of(&self.model));
                 self.fail(message, true)
             }
             HttpEvent::Done { body, .. } if streaming => self.stream_end(&body),
@@ -581,7 +601,7 @@ impl Turn {
                         if matches!(st.message.body, Body::Text(_) | Body::Attachment(_)) {
                             drain(&mut st.message, &mut out, &mut self.streamed);
                         }
-                        out.extend(self.fail(provider_error(display_name(&self.model), &error, None), true));
+                        out.extend(self.fail(provider_error(&display_name(&self.model), &error, None), true));
                         return out;
                     }
                     if p.ignore {
@@ -1018,6 +1038,7 @@ impl Runner {
         if let Some((log, enabled)) = &self.log {
             let id = uuid::Uuid::new_v4().to_string().to_uppercase();
             let record = request_record(&id, &iso_stamp(now_millis()), request, self.turn.wire_key());
+            let record = crate::ai_wire_log::redact_values(&record, &self.turn.wire_header_values());
             log.lock().unwrap_or_else(|e| e.into_inner()).log(*enabled, &record);
             self.logged = Some((id, std::time::Instant::now()));
         }
@@ -1033,6 +1054,7 @@ impl Runner {
             HttpEvent::Chunk(text) => chunk_record(id, &stamp, text, self.turn.wire_key()),
             HttpEvent::Done { body, error } => response_record(id, &stamp, started.elapsed(), body, error.as_deref(), self.turn.wire_key()),
         };
+        let record = crate::ai_wire_log::redact_values(&record, &self.turn.wire_header_values());
         log.lock().unwrap_or_else(|e| e.into_inner()).log(*enabled, &record);
     }
 }
@@ -1071,6 +1093,7 @@ mod tests {
     use super::*;
     use crate::ai_model::fixture;
     use crate::ai_msg::{Status, TRUNCATED};
+    use crate::ai_settings::ManualKey;
     use crate::ai_transport::{transport_error, Proxy, Recorded, Reply};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1374,15 +1397,61 @@ mod tests {
     /// One rule for the turn and Test Connection (final review Minor 1).
     #[test]
     fn registration_follows_iterm2() {
-        let (public, private) = ("https://api.openai.com/v1/responses", "http://192.168.0.2:8080/v1/chat/completions");
+        let public = fixture("gpt", "https://api.openai.com/v1/responses", Api::Responses);
+        let private = fixture("m", "http://192.168.0.2:8080/v1/chat/completions", Api::ChatCompletions);
         let (sk, blank, review) = (key("sk-a"), key("  "), key(REVIEW_KEY));
-        assert_eq!(registration(public, Api::Responses, Some(&review)), Some(Key::Review));
-        assert_eq!(registration(private, Api::ChatCompletions, Some(&review)), Some(Key::Review), "the review key wins over the placeholder");
-        assert_eq!(registration(private, Api::ChatCompletions, Some(&sk)), Some(Key::Use(SELF_HOSTED_PLACEHOLDER)));
-        assert_eq!(registration(private, Api::ChatCompletions, None), Some(Key::Use(SELF_HOSTED_PLACEHOLDER)), "no prompt for a private host");
-        assert_eq!(registration(public, Api::Responses, Some(&sk)), Some(Key::Use("sk-a")));
-        assert_eq!(registration(public, Api::Responses, Some(&blank)), None);
-        assert_eq!(registration(public, Api::Responses, None), None);
+        assert_eq!(registration(&public, Some(&review)), Some(Key::Review));
+        assert_eq!(registration(&private, Some(&review)), Some(Key::Review), "the review key wins over the placeholder");
+        assert_eq!(registration(&private, Some(&sk)), Some(Key::Use(SELF_HOSTED_PLACEHOLDER)));
+        assert_eq!(registration(&private, None), Some(Key::Use(SELF_HOSTED_PLACEHOLDER)), "no prompt for a private host");
+        assert_eq!(registration(&public, Some(&sk)), Some(Key::Use("sk-a")));
+        assert_eq!(registration(&public, Some(&blank)), None);
+        assert_eq!(registration(&public, None), None);
+    }
+
+    /// Automatic sends a vendor's key only to that vendor's own host; a person's explicit choice
+    /// goes wherever they chose, and a model's own key asks no vendor for one.
+    #[test]
+    fn automatic_sends_a_key_only_to_its_own_host() {
+        let sk = key("sk-openai");
+        // OpenRouter speaks OpenAI's protocol, so the model is OpenAI's: but it gets no OpenAI key.
+        let mut gateway = fixture("gpt-4o", "https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions);
+        assert_eq!(gateway.vendor, Vendor::OpenAI);
+        assert_eq!(registration(&gateway, Some(&sk)), Some(Key::Use(SELF_HOSTED_PLACEHOLDER)));
+        assert_eq!(registration(&gateway, None), Some(Key::Use(SELF_HOSTED_PLACEHOLDER)), "and no prompt for one");
+        // The name picks the dialect, not the key's destination.
+        for name in ["anthropic/claude-sonnet-4", "meta-llama/llama-3.3-70b-instruct", "x-ai/grok-4.7"] {
+            let m = fixture(name, "https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions);
+            assert_eq!(registration(&m, Some(&sk)), Some(Key::Use(SELF_HOSTED_PLACEHOLDER)), "{name}");
+        }
+        // Azure's AI service hosts are OpenAI's own, and the key goes in the api-key header.
+        let azure = fixture("gpt", "https://x.openai.azure.us/openai/deployments/d/chat/completions", Api::ChatCompletions);
+        assert_eq!(registration(&azure, Some(&sk)), Some(Key::Use("sk-openai")));
+        let b = Build { model: &azure, key: "sk-openai", messages: &[], tools: &[], stream: false, hosted: &Hosted::default(), previous_response_id: None, should_think: None, effort: None, tier: None, volatile: None, frozen: None, wire: &Wire { token_limit: 1000, response_limit: 100, zdr: false, ollama_num_ctx: 0, ollama_keep_alive: String::new() } };
+        assert!(headers(&b).contains(&("api-key".to_string(), "sk-openai".to_string())));
+        let cloud_vm = fixture("gpt", "https://gw.eastus.cloudapp.azure.com/v1/chat/completions", Api::ChatCompletions);
+        assert_eq!(registration(&cloud_vm, Some(&sk)), Some(Key::Use(SELF_HOSTED_PLACEHOLDER)), "any Azure VM name is a third party");
+
+        // A chosen vendor's key goes even to a local endpoint and to a gateway.
+        gateway.credential = ManualKey::Vendor(Vendor::OpenAI);
+        assert_eq!(registration(&gateway, Some(&sk)), Some(Key::Use("sk-openai")));
+        assert_eq!(registration(&gateway, None), None, "the missing key is asked for");
+        let mut local = fixture("m", "http://localhost:1234/v1/chat/completions", Api::ChatCompletions);
+        local.credential = ManualKey::Vendor(Vendor::XAI);
+        assert_eq!(registration(&local, Some(&sk)), Some(Key::Use("sk-openai")));
+        assert_eq!(ai_keys::key_vendor(&local), Vendor::XAI, "and it is Grok's key that is asked for");
+
+        // None sends no key, anywhere.
+        let mut none = fixture("gpt", "https://api.openai.com/v1/responses", Api::Responses);
+        none.credential = ManualKey::None;
+        assert_eq!(registration(&none, Some(&sk)), Some(Key::Use(SELF_HOSTED_PLACEHOLDER)));
+
+        // A model's own key: never the vendor's, and no prompt can supply it.
+        let mut own = fixture("m", "https://gw.example/v1/chat/completions", Api::ChatCompletions);
+        own.credential = ManualKey::Own;
+        assert_eq!(registration(&own, Some(&key("sk-own"))), Some(Key::Use("sk-own")));
+        let (mut t, _) = turn_of(input(own, false));
+        assert_eq!(t.start(None), [failed(MISSING_MODEL_KEY)], "the editor is where its key goes");
     }
 
     #[test]
@@ -1438,12 +1507,12 @@ mod tests {
         assert_eq!(answered(anthropic(), false, Reply::status(404, br#"{"error":"model not found"}"#)), [failed("Error from Anthropic: HTTP request failed with status 404. model not found")]);
         assert_eq!(answered(anthropic(), false, Reply::status(400, br#"{"error":{"message":"m","code":1}}"#)), [failed("Error from Anthropic: HTTP request failed with status 400. m")]);
         assert_eq!(answered(anthropic(), false, Reply::status(500, b"oops")), [failed("Error from Anthropic: HTTP request failed with status 500.")]);
-        assert_eq!(answered(openai(), false, Reply::failed("The request timed out.")), [failed("Error from OpenAI: HTTP request failed with The request timed out.")]);
+        assert_eq!(answered(openai(), false, Reply::failed("The request timed out.")), [failed("Error from OpenAI: HTTP request failed: The request timed out.")]);
 
         // A private host that got no credential: iTerm2's advice; its name is unknown.
         let private = fixture("m", "http://192.168.1.5:8000/v1", Api::ChatCompletions);
-        let plain = "Error from Unknown Platform: HTTP request failed with status 401.";
-        let advised = ai_policy::amended(plain, &crate::ai_transport::status_error(401), &private.url, private.api, &[]);
+        let plain = "Error from 192.168.1.5: HTTP request failed with status 401.";
+        let advised = ai_policy::amended(plain, &crate::ai_transport::status_error(401), &private.url, private.api, &[], ai_keys::choice_of(&private));
         assert!(advised.starts_with(&format!("{plain}\n\n")) && advised.len() > plain.len() + 2, "{advised}");
         assert_eq!(answered(private.clone(), false, Reply::status(401, b"")), [failed(&advised)]);
         let indented = advised.split('\n').map(|l| format!("    {l}")).collect::<Vec<_>>().join("\n");
@@ -1452,7 +1521,7 @@ mod tests {
         assert_eq!(error_reason(br#"{"error":{"message":""}}"#).as_deref(), Some(""));
         assert_eq!(provider_error("X", "e", Some("")), "Error from X: e");
         assert_eq!(error_reason(b"[1]"), None);
-        assert_eq!(transport_error("x"), "HTTP request failed with x");
+        assert_eq!(transport_error("x"), "HTTP request failed: x");
     }
 
     #[test]

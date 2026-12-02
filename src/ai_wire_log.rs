@@ -11,9 +11,9 @@ use std::time::Duration;
 /// The `aiChatRawWireLogging` help (ruling 10: it says what the code does).
 pub const HELP: &str = "Log raw AI API requests and responses to disk.\nWrites every byte sent to and received from the AI vendor (request headers, body, streaming chunks, final response, errors, and timing) to %APPDATA%\\Termurion\\AIChatWire\\. One log file per app launch; rotate or delete it yourself when done. Every header value except known non-secret ones (such as Content-Type, Accept, User-Agent and anthropic-version), and keys that appear in URLs or bodies, are replaced by fingerprints (the first 8 and last 4 characters); prompt and response content is logged verbatim. Off by default; turn on only while reproducing an issue and delete the files when finished.";
 
-/// Credential headers whose value may start with a scheme ("Bearer") the log keeps
-/// (`WL:239-241`, plus Proxy-Authorization), lowercased.
-const SCHEME_HEADERS: [&str; 5] = ["authorization", "proxy-authorization", "x-api-key", "api-key", "x-goog-api-key"];
+/// The headers whose value may start with an auth scheme ("Bearer") the log keeps, lowercased.
+/// In any other header the words before the first space could be part of the secret.
+const SCHEME_HEADERS: [&str; 2] = ["authorization", "proxy-authorization"];
 
 /// The headers whose values are logged, known to carry no secret; every other header's value is
 /// fingerprinted, since a custom header is usually a credential (final review ruling; iTerm2
@@ -48,6 +48,38 @@ fn secret_patterns() -> &'static [fancy_regex::Regex; 2] {
     })
 }
 
+/// A key-like URL query parameter and its value (`key=`, `api_key=`, `token=`, ...): the value is
+/// hidden whatever its shape, so an error that echoes a URL never shows the key it carried.
+fn query_secret_pattern() -> &'static fancy_regex::Regex {
+    static PATTERN: OnceLock<fancy_regex::Regex> = OnceLock::new();
+    PATTERN.get_or_init(|| {
+        fancy_regex::Regex::new(r#"([?&](?i:key|api_key|apikey|api-key|access_token|access-token|token|auth|secret|client_secret|password|sig|signature)=)([^&#\s"'}]+)"#).expect("query pattern")
+    })
+}
+
+/// `text` with the value of every key-like query parameter fingerprinted.
+fn scrub_query(text: &str) -> String {
+    let re = query_secret_pattern();
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for caps in re.captures_iter(text) {
+        let Ok(caps) = caps else {
+            // A regex runtime error (backtrack limit) would leave the rest unscrubbed: omit it.
+            return format!("{out}[unscrubbed rest omitted]");
+        };
+        let (Some(whole), Some(value)) = (caps.get(0), caps.get(2)) else { continue };
+        // Already a fingerprint (an earlier pass hid it): never hide it twice.
+        if value.as_str().starts_with("[redacted") || text[value.end()..].starts_with(" [redacted ") {
+            continue;
+        }
+        out.push_str(&text[last..value.start()]);
+        out.push_str(&fingerprint(value.as_str()));
+        last = whole.end();
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// Enough of a secret to tell which key it was (`WL:292-304`): under 32 characters nothing, else
 /// the first 8 and last 4. Lengths count characters (Decision 14).
 pub fn fingerprint(secret: &str) -> String {
@@ -62,7 +94,9 @@ pub fn fingerprint(secret: &str) -> String {
 
 /// Every key-shaped token replaced by its fingerprint (`WL:278-290`).
 pub fn scrub(text: &str) -> String {
-    let mut result = text.to_string();
+    // The parameter values go first, so a Gemini key is fingerprinted whole here rather than by
+    // the `AIza` pattern.
+    let mut result = scrub_query(text);
     for re in secret_patterns() {
         let mut out = String::with_capacity(result.len());
         let mut last = 0;
@@ -99,6 +133,17 @@ pub fn redact_key(text: &str, key: Option<&str>) -> String {
     let mut out = text.to_string();
     for form in forms {
         out = out.replace(&form, &fingerprint(&form));
+    }
+    out
+}
+
+/// `text` with each of `values` (custom header values, which can echo into a body, an error or a
+/// URL) replaced by its fingerprint wherever it appears, as typed or percent-encoded. A value too
+/// short to be a secret (under 6 characters) is left, so a log stays readable.
+pub fn redact_values(text: &str, values: &[&str]) -> String {
+    let mut out = text.to_string();
+    for v in values.iter().filter(|v| v.trim().chars().count() >= 6) {
+        out = redact_key(&out, Some(v));
     }
     out
 }
@@ -484,5 +529,62 @@ mod tests {
         assert!(blocked.path().is_none(), "one attempt per launch");
         console(true, "wire log test");
         console(false, "never shown");
+    }
+
+    /// Nothing in a wire log shows a key or a custom header's value: not in a header line, not where
+    /// a body, an error or a URL echoes it, and not as a query parameter.
+    #[test]
+    fn custom_header_values_are_redacted_in_logs() {
+        let secret = "gateway-secret-0123456789";
+        let r = HttpRequest {
+            method: "POST",
+            url: format!("https://gw.test/v1/chat/completions?api_key={secret}&alt=sse"),
+            headers: vec![
+                ("Authorization".into(), format!("Bearer {secret}")),
+                ("X-Team-Token".into(), secret.into()),
+                ("x-api-key".into(), format!("sc {secret}")),
+                ("Content-Type".into(), "application/json".into()),
+            ],
+            body: b"{}".to_vec(),
+            stream: true,
+        };
+        let text = request_record("U", "T", &r, Some("sk-the-vendor-key-0123456789abcdef"));
+        assert!(!text.contains(secret), "{text}");
+        assert!(text.contains("Authorization: Bearer ") && text.contains("X-Team-Token: [redacted 25 chars]\n"), "{text}");
+        // Only an auth header keeps a scheme: in any other the words before the first space could be the secret.
+        assert!(text.contains("x-api-key: [redacted 28 chars]\n"), "{text}");
+        assert!(text.contains("alt=sse") && text.contains("Content-Type: application/json\n"), "harmless text stays: {text}");
+        // An echo in a body, an error or a stream chunk is hidden once the values are named (the
+        // Runner names the model's custom header values).
+        let echo = HttpRequest { body: format!("{{\"echo\":\"{secret}\"}}").into_bytes(), ..r.clone() };
+        let echoed = redact_values(&request_record("U", "T", &echo, None), &[secret]);
+        assert!(!echoed.contains(secret) && echoed.contains("\"echo\":\"[redacted 25 chars]\""), "{echoed}");
+        assert_eq!(redact_values("a b c", &["b"]), "a b c", "a value under six characters is left, so a log stays readable");
+        assert_eq!(redact_values("x", &[]), "x");
+        for record in [
+            chunk_record("U", "T", &format!("data: {secret}\n"), None),
+            response_record("U", "T", Duration::from_millis(1), &format!("echo {secret}"), Some(&format!("HTTP request failed: {secret}")), None),
+            failure_record("U", "T", Duration::from_millis(1), &format!("bad {secret}"), None),
+        ] {
+            assert!(redact_values(&record, &[secret]).find(secret).is_none());
+        }
+        // Key-like query parameters are hidden whatever their name's case and whatever the shape of
+        // their value, wherever a URL is echoed.
+        for (param, value) in [("key", "x1"), ("api_key", "abc def"), ("API-KEY", "k"), ("apikey", "k"), ("access_token", "tok123"), ("token", "t"), ("auth", "a"), ("secret", "s"), ("client_secret", "c"), ("password", "p"), ("sig", "s"), ("signature", "s")] {
+            let url = format!("https://h.test/x?a=1&{param}={value}&b=2");
+            let out = scrub(&format!("Could not reach {url} to list"));
+            let shown = value.split(' ').next().unwrap();
+            assert!(out.contains("&b=2") && out.contains(&format!("{param}=[redacted ")), "{param}: {out}");
+            assert!(!out.contains(&format!("{param}={shown}&")) && !out.contains(&format!("={shown} ")), "{param}: {out}");
+        }
+        // A parameter that only ends with such a name is not one, and a fingerprint is not hidden twice.
+        assert_eq!(scrub("https://h.test/x?monkey=1&keys=2&tokens=3"), "https://h.test/x?monkey=1&keys=2&tokens=3");
+        let once = scrub("https://h.test/x?key=12345");
+        assert_eq!(scrub(&once), once);
+        assert_eq!(once, "https://h.test/x?key=[redacted 5 chars]");
+        // A key in the URL of a request, a Gemini key or any other, is a fingerprint in its line.
+        let g = HttpRequest { method: "POST", url: "https://g.test/m:generateContent?key=AIzaNotARealKeyButLongEnough0123456789ab".into(), headers: vec![], body: Vec::new(), stream: false };
+        let line = request_record("U", "T", &g, None);
+        assert!(!line.contains("NotARealKey") && line.contains("key=AIzaNotA"), "{line}");
     }
 }

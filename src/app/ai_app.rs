@@ -256,6 +256,7 @@ impl App {
             return;
         }
         let configs = crate::ai_discovery::configs(&self.globals);
+        self.ai_discovery.set_proxy(crate::ai_transport::options_from(&self.globals).proxy);
         let changed = self.ai_discovery.tick(std::time::Instant::now(), &*self.ai_transport, &configs, self.notify.clone());
         if changed {
             self.ai_discovery.save();
@@ -299,6 +300,7 @@ impl App {
             return;
         }
         let configs = crate::ai_discovery::configs(&self.globals);
+        self.ai_discovery.set_proxy(crate::ai_transport::options_from(&self.globals).proxy);
         self.ai_discovery.wanted(std::time::Instant::now(), &*self.ai_transport, &configs, self.notify.clone());
     }
 
@@ -315,6 +317,7 @@ impl App {
         let Some(request) = self.settings.as_mut().and_then(|s| s.ai.pending.take()) else { return };
         match request {
             AiRequest::Discover { endpoint, headers, force } => {
+                self.ai_discovery.set_proxy(crate::ai_transport::options_from(&self.globals).proxy);
                 let t = self.ai_discovery.refresh(&endpoint, &headers, force, &*self.ai_transport, self.notify.clone());
                 self.ai_probe = Some(t);
             }
@@ -326,6 +329,15 @@ impl App {
                 let tester = crate::ai_test_conn::Tester::new(probe, wire, self.ai_transport.clone(), options, self.notify.clone());
                 if let Some(s) = self.settings.as_mut() {
                     s.ai.tester = Some(tester);
+                    s.request_redraw();
+                }
+            }
+            AiRequest::BuildLister(request) => {
+                // Over the proxy the AI requests use, and only now, on the person's click.
+                let proxy = crate::ai_transport::options_from(&self.globals).proxy;
+                let list = crate::ai_discovery::ModelList::start(&request, &proxy, &*self.ai_transport, self.notify.clone());
+                if let Some(s) = self.settings.as_mut() {
+                    s.ai.lister = Some(list);
                     s.request_redraw();
                 }
             }

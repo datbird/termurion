@@ -2,7 +2,7 @@
 //! `AITerm/AIModelCatalog.swift` does, with the default, recommended and economy models. Pure;
 //! Termurion never downloads a newer catalog (ruling 6).
 
-use crate::ai_settings::{Api, Vendor};
+use crate::ai_settings::{Api, ManualKey, Vendor};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::sync::OnceLock;
@@ -114,6 +114,12 @@ pub struct Model {
     /// Headers merged into every request to this model (`AM:220-225`), in order; empty for
     /// every catalog entry.
     pub custom_headers: Vec<(String, String)>,
+    /// Which key authorizes the model: always Automatic for a catalog model, the person's choice
+    /// for a manual one.
+    pub credential: ManualKey,
+    /// The manual configuration this model came from; names its own key when `credential` is
+    /// `Own`. None for a catalog or legacy model.
+    pub config_id: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -140,14 +146,21 @@ impl Catalog {
         self.models.iter().find(|m| m.name == name)
     }
 
-    /// The cheaper model for low-stakes work (`AM:269-301`): the model's own pointer, else its
-    /// catalog twin's by name. The result keeps the model's url and api, so a key configured for
-    /// a proxy never goes to the vendor's public host.
+    /// The cheaper model for low-stakes work (`AM:269-301`): only the model's own pointer picks
+    /// one, so a manual model sharing a catalog name never borrows that entry's economy model
+    /// (its gateway may serve only the model it was set up for). The result keeps the model's
+    /// transport and auth (url, api, vendor, headers, key choice and configuration id), so a key
+    /// configured for a proxy never goes to the vendor's public host and the cheaper request is
+    /// authorized the way the configured one is.
     pub fn economy_for(&self, model: &Model) -> Option<Model> {
-        let name = model.economy_model.clone().or_else(|| self.named(&model.name).and_then(|m| m.economy_model.clone()))?;
+        let name = model.economy_model.clone()?;
         let mut economy = self.named(&name)?.clone();
         economy.url = model.url.clone();
         economy.api = model.api;
+        economy.vendor = model.vendor;
+        economy.custom_headers = model.custom_headers.clone();
+        economy.credential = model.credential;
+        economy.config_id = model.config_id.clone();
         Some(economy)
     }
 }
@@ -205,6 +218,8 @@ impl ModelDto {
             service_tiers: self.service_tiers.iter().flatten().filter_map(|t| tier_case(t)).collect(),
             wire_model_name: None,
             custom_headers: Vec::new(),
+            credential: ManualKey::Automatic,
+            config_id: None,
         })
     }
 }
@@ -234,6 +249,7 @@ fn vendor_case(s: &str) -> Option<Vendor> {
         "llama" => Vendor::Llama,
         "anthropic" => Vendor::Anthropic,
         "apple" => Vendor::Apple,
+        "xAI" => Vendor::XAI,
         _ => return None,
     })
 }
@@ -345,32 +361,70 @@ mod tests {
     #[test]
     fn bundled_catalog_is_iterm2s() {
         use sha2::{Digest, Sha256};
-        assert_eq!(BUNDLED_JSON.len(), 18762);
+        assert_eq!(BUNDLED_JSON.len(), 30480);
         let digest: String = Sha256::digest(BUNDLED_JSON.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(digest, "6b0202d571b5696177a37619a794c7e8cca1e9d3ff59d05d04ce9963d914b0b3");
+        assert_eq!(digest, "c21ded50ab0c3d890dee31ef59593bc4277fdb59976600a344865270c4dfa520");
+    }
+
+    #[test]
+    fn the_catalog_is_version_7_and_lists_grok() {
+        let c = bundled();
+        assert_eq!(c.version, 7);
+        assert_eq!(c.models.len(), 62);
+        // The v7 additions are all there, and the recommended ones are the new flagships.
+        for name in ["gpt-6.2-astra", "gpt-6.2-sol", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "claude-fable-5-2", "grok-4.7", "grok-4.3"] {
+            assert!(c.named(name).is_some(), "{name}");
+        }
+        let name = |v: Vendor| c.recommended(v).map(|m| m.name.as_str());
+        assert_eq!(name(Vendor::OpenAI), Some("gpt-6.2-astra"));
+        assert_eq!(name(Vendor::Gemini), Some("gemini-4-neon"));
+        assert_eq!(name(Vendor::XAI), Some("grok-4.7"));
+        let grok: Vec<&str> = c.models.iter().filter(|m| m.vendor == Vendor::XAI).map(|m| m.name.as_str()).collect();
+        assert_eq!(grok, ["grok-4.7", "grok-4.3"]);
+        let big = c.named("grok-4.7").unwrap();
+        assert_eq!((big.api, big.url.as_str()), (Api::ChatCompletions, "https://api.x.ai/v1/chat/completions"));
+        assert_eq!((big.context_window_tokens, big.max_response_tokens), (500_000, 128_000));
+        assert_eq!(big.economy_model.as_deref(), Some("grok-4.3"));
+        assert_eq!(big.reasoning_efforts, [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh]);
+        let small = c.named("grok-4.3").unwrap();
+        assert_eq!((small.context_window_tokens, small.thinking_off_effort), (1_000_000, Effort::None));
+        assert_eq!(small.reasoning_efforts, [Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh]);
+        // The economy variant of a Grok model keeps the host it was given.
+        let proxied = Model { url: "https://us.api.x.ai/v1/chat/completions".into(), ..big.clone() };
+        assert_eq!(c.economy_for(&proxied).map(|m| (m.name, m.url)), Some(("grok-4.3".to_string(), "https://us.api.x.ai/v1/chat/completions".to_string())));
+        assert!(validate(BUNDLED_JSON).is_some());
     }
 
     #[test]
     fn catalog_decodes_like_iterm2() {
         use Feature::*;
         let c = bundled();
-        assert_eq!(c.version, 3);
-        assert_eq!(c.models.len(), 40);
+        assert_eq!(c.version, 7);
+        assert_eq!(c.models.len(), 62);
         let count = |v: Vendor| c.models.iter().filter(|m| m.vendor == v).count();
         assert_eq!(
-            [count(Vendor::OpenAI), count(Vendor::Gemini), count(Vendor::Anthropic), count(Vendor::DeepSeek), count(Vendor::Apple), count(Vendor::Llama)],
-            [20, 10, 7, 2, 1, 0]
+            [count(Vendor::OpenAI), count(Vendor::Gemini), count(Vendor::Anthropic), count(Vendor::DeepSeek), count(Vendor::Apple), count(Vendor::Llama), count(Vendor::XAI)],
+            [28, 15, 14, 2, 1, 0, 2]
         );
         let openai: Vec<&str> = c.models.iter().filter(|m| m.vendor == Vendor::OpenAI).map(|m| m.name.as_str()).collect();
         assert_eq!(
             openai,
             [
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6-astra",
+                "gpt-6.1-sol",
+                "gpt-6.1-terra",
+                "gpt-6-sol",
+                "gpt-6-luna",
                 "gpt-5.6-sol",
                 "gpt-5.6-terra",
                 "gpt-5.6-luna",
                 "gpt-5.5",
                 "gpt-5.5-pro",
                 "gpt-5.4",
+                "gpt-5.4-pro",
+                "gpt-5.4-mini",
                 "gpt-5.3-codex",
                 "gpt-5.2",
                 "gpt-5.2-pro",
@@ -383,13 +437,12 @@ mod tests {
                 "gpt-4o-mini",
                 "gpt-4.1-mini",
                 "o3",
-                "o3-pro",
-                "o4-mini"
+                "o3-pro"
             ]
         );
 
         let d = c.default_model();
-        assert_eq!(d.name, "gpt-5.6-sol");
+        assert_eq!(d.name, "gpt-6.2-astra");
         assert_eq!(d.vendor, Vendor::OpenAI);
         assert_eq!(d.api, Api::Responses);
         assert_eq!(d.url, "https://api.openai.com/v1/responses");
@@ -399,11 +452,11 @@ mod tests {
         assert!(d.supports_temperature);
         assert!(d.recommended);
         assert!(d.fixture_exempt);
-        assert_eq!(d.economy_model.as_deref(), Some("gpt-5.6-luna"));
+        assert_eq!(d.economy_model.as_deref(), Some("gpt-6-luna"));
         // thinkingOnEffort is absent: the default, Medium.
-        assert_eq!((d.thinking_off_effort, d.thinking_on_effort), (Effort::None, Effort::Medium));
-        assert_eq!(d.reasoning_efforts, [Effort::None, Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh]);
-        assert_eq!(d.service_tiers, [ServiceTier::Auto, ServiceTier::Default, ServiceTier::Priority, ServiceTier::Flex]);
+        assert_eq!((d.thinking_off_effort, d.thinking_on_effort), (Effort::Low, Effort::Medium));
+        assert_eq!(d.reasoning_efforts, [Effort::Low, Effort::Medium, Effort::High, Effort::Xhigh]);
+        assert_eq!(d.service_tiers, [ServiceTier::Auto, ServiceTier::Default, ServiceTier::Priority]);
 
         let pro = c.named("gpt-5.5-pro").unwrap();
         assert_eq!((pro.thinking_off_effort, pro.thinking_on_effort), (Effort::Medium, Effort::High));
@@ -442,10 +495,11 @@ mod tests {
     fn recommended_follows_iterm2() {
         let c = bundled();
         let name = |v: Vendor| c.recommended(v).map(|m| m.name.as_str());
-        assert_eq!(name(Vendor::OpenAI), Some("gpt-5.6-sol"));
-        assert_eq!(name(Vendor::Anthropic), Some("claude-opus-4-8"));
-        assert_eq!(name(Vendor::Gemini), Some("gemini-3.7-flash"));
-        assert_eq!(name(Vendor::DeepSeek), Some("deepseek-v4-flash"));
+        assert_eq!(name(Vendor::OpenAI), Some("gpt-6.2-astra"));
+        assert_eq!(name(Vendor::Anthropic), Some("claude-opus-5-5"));
+        assert_eq!(name(Vendor::Gemini), Some("gemini-4-neon"));
+        assert_eq!(name(Vendor::DeepSeek), Some("deepseek-flash"));
+        assert_eq!(name(Vendor::XAI), Some("grok-4.7"));
         assert_eq!(name(Vendor::Apple), Some("apple-on-device"));
         assert_eq!(name(Vendor::Llama), None);
 
@@ -463,20 +517,18 @@ mod tests {
     fn economy_keeps_the_transport() {
         let c = bundled();
         let haiku = c.economy_for(c.named("claude-opus-4-8").unwrap()).unwrap();
-        assert_eq!(haiku.name, "claude-haiku-4-5");
+        assert_eq!(haiku.name, "claude-haiku-5-5");
         assert_eq!(haiku.url, "https://api.anthropic.com/v1/messages");
         assert_eq!(haiku.api, Api::Anthropic);
-        assert_eq!((haiku.context_window_tokens, haiku.max_response_tokens), (200000, 64000));
 
         // A catalog model pointed at a proxy keeps the proxy.
         let mut proxied = c.named("gpt-5").unwrap().clone();
         proxied.url = "https://proxy.example/v1/chat".to_string();
         proxied.api = Api::ChatCompletions;
         let e = c.economy_for(&proxied).unwrap();
-        assert_eq!(e.name, "gpt-5-mini");
+        assert_eq!(e.name, "gpt-6-luna");
         assert_eq!(e.url, "https://proxy.example/v1/chat");
         assert_eq!(e.api, Api::ChatCompletions);
-        assert_eq!(e.context_window_tokens, 400000);
 
         // No pointer and no catalog twin.
         let mut other = c.named("gpt-5").unwrap().clone();
@@ -485,13 +537,44 @@ mod tests {
         assert_eq!(c.economy_for(&other), None);
         // The economy model has none of its own.
         assert_eq!(c.economy_for(c.named("gpt-5-mini").unwrap()), None);
-        // A manual model with a catalog name uses its twin's pointer.
+        // A manual model with a catalog name has no pointer of its own, so it gets none.
         let mut manual = c.named("gpt-5").unwrap().clone();
         manual.economy_model = None;
-        assert_eq!(c.economy_for(&manual).map(|m| m.name), Some("gpt-5-mini".to_string()));
+        assert_eq!(c.economy_for(&manual), None);
         // A pointer to a missing model gives none.
         manual.economy_model = Some("gone".to_string());
         assert_eq!(c.economy_for(&manual), None);
+
+        // The economy request is authorized as the configured model is.
+        let mut gateway = c.named("gpt-5").unwrap().clone();
+        gateway.url = "https://gw.example/v1/chat/completions".into();
+        gateway.vendor = Vendor::Anthropic;
+        gateway.custom_headers = vec![("X-Team".into(), "blue".into())];
+        gateway.credential = ManualKey::Own;
+        gateway.config_id = Some("ID-1".into());
+        let e = c.economy_for(&gateway).unwrap();
+        assert_eq!((e.vendor, e.custom_headers.len(), e.credential, e.config_id.as_deref()), (Vendor::Anthropic, 1, ManualKey::Own, Some("ID-1")));
+    }
+
+    #[test]
+    fn the_economy_model_keeps_the_manual_models_auth() {
+        let c = bundled();
+        // A manual model that carries a catalog model's pointer keeps its gateway, headers and key
+        // choice on the cheaper request, so the safety check is not answered 401.
+        let mut manual = c.named("claude-opus-4-8").unwrap().clone();
+        manual.url = "https://gw.example/anthropic/v1/messages".into();
+        manual.custom_headers = vec![("Authorization".into(), "Bearer gw".into())];
+        manual.credential = ManualKey::None;
+        manual.config_id = Some("CFG-1".into());
+        let e = c.economy_for(&manual).unwrap();
+        assert_eq!(e.name, "claude-haiku-5-5");
+        assert_eq!(e.url, "https://gw.example/anthropic/v1/messages");
+        assert_eq!(e.custom_headers, [("Authorization".to_string(), "Bearer gw".to_string())]);
+        assert_eq!((e.credential, e.config_id.as_deref()), (ManualKey::None, Some("CFG-1")));
+        // A model with no pointer of its own gets none, even with a catalog model's name.
+        let mut bare = manual.clone();
+        bare.economy_model = None;
+        assert_eq!(c.economy_for(&bare), None);
     }
 
     #[test]
@@ -499,6 +582,8 @@ mod tests {
         for m in &bundled().models {
             assert_eq!(m.wire_model_name, None, "{}", m.name);
             assert!(m.custom_headers.is_empty(), "{}", m.name);
+            // A catalog model sends its vendor's key to its vendor's host: Automatic, no own key.
+            assert_eq!((m.credential, m.config_id.as_deref()), (ManualKey::Automatic, None), "{}", m.name);
         }
     }
 
@@ -545,7 +630,7 @@ mod tests {
 
     #[test]
     fn validate_follows_iterm2() {
-        assert_eq!(validate(BUNDLED_JSON), Some(3));
+        assert_eq!(validate(BUNDLED_JSON), Some(7));
         let with_economy = |economy: &str| {
             let mut a = entry("a", "anthropic");
             a["economyModel"] = json!(economy);

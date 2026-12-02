@@ -7,7 +7,7 @@
 use crate::ai_catalog::{Catalog, Effort, Feature, Model, VectorStore};
 use crate::ai_models::{self, ManualModel, OLLAMA_ENDPOINT, OLLAMA_PENDING};
 use crate::ai_policy;
-use crate::ai_settings::{self as ai, Api, Vendor};
+use crate::ai_settings::{self as ai, Api, ManualKey, Vendor};
 use crate::globals::Globals;
 use std::collections::{BTreeSet, HashMap};
 
@@ -37,6 +37,8 @@ pub fn model(name: &str, url: &str, api: Api, vendor: Vendor, context: i64, resp
         service_tiers: Vec::new(),
         wire_model_name: None,
         custom_headers: Vec::new(),
+        credential: ManualKey::Automatic,
+        config_id: None,
     }
 }
 
@@ -66,8 +68,10 @@ pub fn from_manual(m: &ManualModel, catalog: &Catalog) -> Model {
     if m.configurable_thinking.unwrap_or_else(|| twin.is_some_and(|t| has(t, Feature::ConfigurableThinking))) {
         features.insert(Feature::ConfigurableThinking);
     }
-    let vendor = ai_models::manual_vendor(api, &m.url, &m.name);
-    let mut out = model(&m.name, &m.url, api, vendor, m.context_window_tokens, m.max_response_tokens, features);
+    // A URL typed without a scheme is taken as http (Fetch Models reads it the same way).
+    let url = ai_policy::complete_scheme(&m.url);
+    let vendor = ai_models::manual_vendor(api, &url, &m.name);
+    let mut out = model(&m.name, &url, api, vendor, m.context_window_tokens, m.max_response_tokens, features);
     out.vector_store = VectorStore::from_raw(m.vector_store).unwrap_or(VectorStore::Disabled);
     out.supports_temperature = m.supports_temperature.unwrap_or_else(|| twin.is_none_or(|t| t.supports_temperature));
     if let Some(t) = twin {
@@ -77,6 +81,8 @@ pub fn from_manual(m: &ManualModel, catalog: &Catalog) -> Model {
         out.thinking_on_effort = t.thinking_on_effort;
     }
     out.custom_headers = m.custom_headers.clone();
+    out.credential = m.credential;
+    out.config_id = Some(m.id.clone()).filter(|id| !id.is_empty());
     out
 }
 
@@ -101,6 +107,7 @@ pub fn legacy_model(g: &Globals) -> Option<Model> {
     }
     let name = g.string(ai::MODEL);
     let api = Api::from_raw(g.int(ai::API)).unwrap_or(Api::ChatCompletions);
+    let url = ai_policy::complete_scheme(&url);
     let vendor = ai_models::manual_vendor(api, &url, &name);
     let mut m = model(&name, &url, api, vendor, g.int(ai::TOKEN_LIMIT), g.int(ai::RESPONSE_TOKEN_LIMIT), features);
     m.vector_store = VectorStore::from_raw(g.int(ai::VECTOR_STORE)).unwrap_or(VectorStore::Disabled);
@@ -273,6 +280,56 @@ pub fn named(name: &str, g: &Globals, catalog: &Catalog, found: &Discovered) -> 
         .or_else(|| found.default_models().iter().find(|m| m.name == name).cloned())
 }
 
+/// Shown for a chat pinned to the Ollama placeholder when no Ollama model was found.
+pub const NO_OLLAMA_MODEL: &str = "No Ollama model was found. Start Ollama, or start a new chat with a different AI provider.";
+
+/// Shown for a chat pinned to an Ollama model that Ollama no longer lists.
+pub fn ollama_model_unavailable(name: &str) -> String {
+    format!("The Ollama model \u{201c}{name}\u{201d} is not available. Make sure Ollama is running and the model is installed, or choose a different model for this chat.")
+}
+
+/// Shown for a chat pinned to a model that is not configured any more (a manual model that was
+/// removed or renamed).
+pub fn model_not_configured(name: &str) -> String {
+    format!("The model \u{201c}{name}\u{201d} is no longer configured in Settings > General > AI. Add it again with the same name, or start a new chat with a different model.")
+}
+
+/// Catalog models that earlier catalogs listed and the current one does not; a chat pinned to one
+/// moves to its vendor's recommended model, as it did when the catalog dropped it.
+const RETIRED: [(&str, Vendor); 2] = [("o4-mini", Vendor::OpenAI), ("deepseek-v4-flash", Vendor::DeepSeek)];
+
+/// The model a chat pinned to `name` sends to. A pin never falls through to the default model:
+/// that may be a cloud vendor, and a chat on a local or self-hosted model must never have its
+/// messages sent there. The Ollama placeholder is the Ollama vendor's recommended model once one
+/// is discovered, else an error asking to start Ollama; a name that resolves to no model is an
+/// error, except a model the catalog retired, which moves to its vendor's recommended model. A
+/// chat stores only the model's name, so a name that resolves to nothing could be a removed manual
+/// model on any host: it fails, the safe side of the F-382 stamp iTerm2 keeps.
+pub fn resolve_pinned(name: &str, g: &Globals, catalog: &Catalog, found: &Discovered) -> Result<Model, String> {
+    if name == OLLAMA_PENDING {
+        return recommended(Vendor::Llama, g, catalog, found).filter(|m| m.name != OLLAMA_PENDING).ok_or_else(|| NO_OLLAMA_MODEL.to_string());
+    }
+    if let Some(m) = named(name, g, catalog, found) {
+        return Ok(m);
+    }
+    if let Some((_, vendor)) = RETIRED.iter().find(|(n, _)| *n == name) {
+        return recommended(*vendor, g, catalog, found).ok_or_else(|| model_not_configured(name));
+    }
+    if ai_models::vendor_for_model_name(name) == Some(Vendor::Llama) || name.contains(':') {
+        return Err(ollama_model_unavailable(name));
+    }
+    Err(model_not_configured(name))
+}
+
+/// The model of a chat (`pin` is the chat's stored model name): the pinned model, or the default
+/// when the chat has no pin. Err is what the chat says instead of sending anything.
+pub fn for_chat(pin: Option<&str>, g: &Globals, catalog: &Catalog, found: &Discovered) -> Result<Model, String> {
+    match pin.filter(|n| !n.is_empty()) {
+        Some(name) => resolve_pinned(name, g, catalog, found),
+        None => configured(g, catalog, found).ok_or_else(|| crate::ai_turn::NO_MODEL.to_string()),
+    }
+}
+
 /// The built-in Ollama vendor is the default for new chats (`MD:376-379`).
 pub fn ollama_vendor_is_default(g: &Globals) -> bool {
     g.bool(ai::USE_RECOMMENDED) && Vendor::from_raw(g.int(ai::VENDOR)) == Some(Vendor::Llama)
@@ -301,9 +358,9 @@ pub fn economy(g: &Globals, catalog: &Catalog, found: &Discovered) -> Option<Mod
 /// The provider's name in "Error from %@" (`P:72-104`). iTerm2 tests the host of the request
 /// URL; the Gemini `{{MODEL}}` substitution changes only the path, so the model URL's host is
 /// the same.
-pub fn display_name(m: &Model) -> &'static str {
+pub fn display_name(m: &Model) -> String {
     let url = m.url.as_str();
-    if ai_policy::host_is_openai(url) {
+    let name = if ai_policy::host_is_openai(url) {
         "OpenAI"
     } else if ai_policy::host_is_google(url) {
         "Google"
@@ -313,14 +370,18 @@ pub fn display_name(m: &Model) -> &'static str {
         "Deep Seek"
     } else if ai_policy::host_is_anthropic(url) {
         "Anthropic"
+    } else if ai_policy::host_is_xai(url) {
+        "Grok"
     } else if m.api == Api::Llama {
         // The native /api/chat dialect is named for the runner, whatever model it serves.
         "Ollama"
     } else if m.name.contains("llama") {
         "Llama"
     } else {
-        UNKNOWN_PLATFORM
-    }
+        // A self-hosted server or gateway: its host name says more than "Unknown Platform".
+        return ai_policy::host_of(&ai_policy::complete_scheme(url)).unwrap_or_else(|| UNKNOWN_PLATFORM.to_string());
+    };
+    name.to_string()
 }
 
 /// Whether the request body names the model (`P:106-116`): not for Azure, whose deployment is in
@@ -380,7 +441,9 @@ pub fn accepts(m: &Model, mime: &str) -> bool {
         if m.api == Api::Llama {
             has(m, Feature::Vision)
         } else {
-            anthropic || google || openai
+            // api.x.ai takes images in the same chat-completions parts; it rejects an inline PDF
+            // part, so PDFs stay off its list.
+            anthropic || google || openai || ai_policy::host_is_xai(url)
         }
     } else if mime.starts_with("audio/") {
         // OpenAI's input_audio block takes wav and mp3 only, and only on Chat Completions.
@@ -641,8 +704,8 @@ mod tests {
         let c = bundled();
         let none = Discovered::default();
         let name = |g: &Globals, f: &Discovered| name_of(configured(g, c, f));
-        assert_eq!(name(&empty(), &none).as_deref(), Some("gpt-5.6-sol"));
-        for (v, expected) in [(4, "claude-opus-4-8"), (0, "deepseek-v4-flash"), (1, "gemini-3.7-flash")] {
+        assert_eq!(name(&empty(), &none).as_deref(), Some("gpt-6.2-astra"));
+        for (v, expected) in [(4, "claude-opus-5-5"), (0, "deepseek-flash"), (1, "gemini-4-neon"), (6, "grok-4.7")] {
             let mut g = empty();
             g.set(ai::VENDOR, Value::Integer(v));
             assert_eq!(name(&g, &none).as_deref(), Some(expected), "vendor {v}");
@@ -795,12 +858,17 @@ mod tests {
         assert_eq!((b.name.as_str(), b.url.as_str()), ("b", "http://b/v1"));
 
         let g = manual_mode(r#"[{name="gpt-5.6-sol", url="https://proxy.test/v1/responses", api=2}]"#);
-        let e = economy(&g, c, &tags).unwrap();
-        assert_eq!((e.name.as_str(), e.url.as_str(), e.api), ("gpt-5.6-luna", "https://proxy.test/v1/responses", Api::Responses));
-        // A designated name that is gone falls back to the configured model's economy variant.
+        // A manual model has no economy pointer of its own, even when it shares a catalog model's
+        // name: its gateway may serve only the model it was set up for, so the caller stays on it.
+        assert_eq!(economy(&g, c, &tags), None);
+        // A designated name that is gone leaves the manual model on itself too.
         let mut g = g;
         g.set(ai::ECONOMY_MODEL, Value::String("gone".into()));
-        assert_eq!(name_of(economy(&g, c, &tags)).as_deref(), Some("gpt-5.6-luna"));
+        assert_eq!(economy(&g, c, &tags), None);
+
+        // The recommended (catalog) model's economy variant is the catalog's pointer.
+        let e = economy(&empty(), c, &tags).unwrap();
+        assert_eq!((e.name.as_str(), e.url.as_str(), e.api), ("gpt-6-luna", "https://api.openai.com/v1/responses", Api::Responses));
     }
 
     #[test]
@@ -813,7 +881,12 @@ mod tests {
             ("m", "https://API.Anthropic.com/v1/messages", Api::Anthropic, "Anthropic"),
             ("qwen3", OLLAMA_ENDPOINT, Api::Llama, "Ollama"),
             ("llama-3-8b", "http://localhost:1234/v1/chat/completions", Api::ChatCompletions, "Llama"),
-            ("qwen3", "http://localhost:1234/v1/chat/completions", Api::ChatCompletions, UNKNOWN_PLATFORM),
+            // A self-hosted server or gateway is named by its host.
+            ("qwen3", "http://localhost:1234/v1/chat/completions", Api::ChatCompletions, "localhost"),
+            ("m", "https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions, "openrouter.ai"),
+            ("grok-4.7", "https://api.x.ai/v1/chat/completions", Api::ChatCompletions, "Grok"),
+            ("grok-4.7", "https://us.api.x.ai/v1/chat/completions", Api::ChatCompletions, "Grok"),
+            ("m", "not a url", Api::ChatCompletions, UNKNOWN_PLATFORM),
         ];
         for (name, url, api, expected) in cases {
             assert_eq!(display_name(&fixture(name, url, api)), expected, "{url}");
@@ -904,5 +977,78 @@ mod tests {
         let local = fixture("m", "http://localhost:1234/v1/chat/completions", Api::ChatCompletions);
         assert!(!accepts(&local, "application/pdf"));
         assert!(!accepts(&local, "image/png"));
+    }
+
+    #[test]
+    fn xai_takes_images_but_not_pdfs() {
+        let grok = fixture("grok-4.7", "https://api.x.ai/v1/chat/completions", Api::ChatCompletions);
+        assert!(accepts(&grok, "image/png"));
+        // api.x.ai chat completions rejects an inline file part.
+        assert!(!accepts(&grok, "application/pdf"));
+        assert!(accepts(&grok, "text/plain"));
+        let regional = fixture("grok-4.3", "https://us.api.x.ai/v1/chat/completions", Api::ChatCompletions);
+        assert!(accepts(&regional, "image/png"));
+        let spoof = fixture("grok-4.7", "https://api.x.ai.evil.example/v1/chat/completions", Api::ChatCompletions);
+        assert!(!accepts(&spoof, "image/png"), "a look-alike host is no xAI");
+    }
+
+    #[test]
+    fn a_local_chat_never_falls_back_to_the_cloud() {
+        let c = bundled();
+        let g = empty();
+        let none = Discovered::default();
+        // The default is OpenAI's cloud; a chat pinned to the Ollama placeholder is never sent there.
+        assert_eq!(name_of(configured(&g, c, &none)).as_deref(), Some("gpt-6.2-astra"));
+        assert_eq!(for_chat(Some(OLLAMA_PENDING), &g, c, &none).unwrap_err(), NO_OLLAMA_MODEL);
+        assert_eq!(NO_OLLAMA_MODEL, "No Ollama model was found. Start Ollama, or start a new chat with a different AI provider.");
+        // Once Ollama lists a model, the placeholder is the vendor's recommended local model.
+        let tags = found(&["qwen3:8b", "llama3.3"]);
+        let m = for_chat(Some(OLLAMA_PENDING), &g, c, &tags).unwrap();
+        assert_eq!((m.name.as_str(), m.url.as_str(), m.vendor), ("llama3.3", OLLAMA_ENDPOINT, Vendor::Llama));
+        // A tag Ollama no longer lists, or a Llama-family name, fails the same way.
+        assert_eq!(for_chat(Some("qwen3:8b"), &g, c, &none).unwrap_err(), ollama_model_unavailable("qwen3:8b"));
+        assert_eq!(for_chat(Some("llama3.2"), &g, c, &tags).unwrap_err(), ollama_model_unavailable("llama3.2"));
+        assert_eq!(ollama_model_unavailable("m:1b"), "The Ollama model \u{201c}m:1b\u{201d} is not available. Make sure Ollama is running and the model is installed, or choose a different model for this chat.");
+        // A tag that is installed resolves to the local server.
+        assert_eq!(for_chat(Some("qwen3:8b"), &g, c, &tags).unwrap().url, OLLAMA_ENDPOINT);
+        // No pin is the default model; a pin that resolves is that model.
+        assert_eq!(for_chat(None, &g, c, &none).unwrap().name, "gpt-6.2-astra");
+        assert_eq!(for_chat(Some("claude-opus-5-5"), &g, c, &none).unwrap().vendor, Vendor::Anthropic);
+        assert_eq!(for_chat(None, &manual_mode("[]"), c, &none).unwrap_err(), crate::ai_turn::NO_MODEL);
+    }
+
+    #[test]
+    fn a_removed_manual_model_shows_an_error() {
+        let c = bundled();
+        let none = Discovered::default();
+        let with = globals_with(r#"[{name="local-gpt", url="http://127.0.0.1:8080/v1/chat/completions"}]"#);
+        let m = for_chat(Some("local-gpt"), &with, c, &none).unwrap();
+        assert_eq!(m.url, "http://127.0.0.1:8080/v1/chat/completions");
+        // Removed or renamed in Settings: the chat says so and sends nothing, not even to OpenAI,
+        // whose key the default model would use.
+        let without = globals_with("[]");
+        assert_eq!(for_chat(Some("local-gpt"), &without, c, &none).unwrap_err(), model_not_configured("local-gpt"));
+        assert_eq!(for_chat(Some("gpt-oss-20b"), &without, c, &none).unwrap_err(), model_not_configured("gpt-oss-20b"), "a name that only looks like OpenAI's");
+        assert_eq!(model_not_configured("m"), "The model \u{201c}m\u{201d} is no longer configured in Settings > General > AI. Add it again with the same name, or start a new chat with a different model.");
+        // A manual model proxying a catalog name is still found by it; the catalog without a manual
+        // entry resolves its own.
+        let proxied = globals_with(r#"[{name="gpt-5.6-sol", url="https://proxy.test/v1/responses", api=2}]"#);
+        assert_eq!(for_chat(Some("gpt-5.6-sol"), &proxied, c, &none).unwrap().url, "https://proxy.test/v1/responses");
+        assert_eq!(for_chat(Some("gpt-5.6-sol"), &without, c, &none).unwrap().url, "https://api.openai.com/v1/responses");
+        // A model the catalog dropped moves to its vendor's recommended model, as before.
+        assert_eq!(for_chat(Some("o4-mini"), &without, c, &none).unwrap().name, "gpt-6.2-astra");
+        assert_eq!(for_chat(Some("deepseek-v4-flash"), &without, c, &none).unwrap().name, "deepseek-flash");
+    }
+
+    #[test]
+    fn grok_names_and_hosts_classify_as_xai() {
+        use crate::ai_models::{manual_vendor, vendor_for_model_name};
+        assert_eq!(vendor_for_model_name("grok-4.7"), Some(Vendor::XAI));
+        assert_eq!(vendor_for_model_name("x-ai/Grok-4.3"), Some(Vendor::XAI));
+        assert_eq!(vendor_for_model_name("meta-llama/llama-3"), Some(Vendor::Llama));
+        assert_eq!(manual_vendor(Api::ChatCompletions, "https://api.x.ai/v1/chat/completions", "m"), Vendor::XAI);
+        assert_eq!(manual_vendor(Api::ChatCompletions, "https://eu.api.x.ai/v1/chat/completions", "m"), Vendor::XAI);
+        assert_eq!(manual_vendor(Api::ChatCompletions, "https://api.x.ai.evil.example/v1", "m"), Vendor::OpenAI);
+        assert_eq!(manual_vendor(Api::ChatCompletions, "https://openrouter.ai/api/v1/chat/completions", "grok-4.7"), Vendor::XAI);
     }
 }

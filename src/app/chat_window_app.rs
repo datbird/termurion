@@ -522,7 +522,7 @@ impl App {
         let locked = chat.and_then(|id| self.chat_db.as_ref()?.messages(id).ok()).is_some_and(|m| tb::provider_locked(&m));
         let g = &self.globals;
         let manual = crate::ai_model::manual_models(g, catalog, &found);
-        let model = row.as_ref().and_then(|c| c.model_name.as_deref()).and_then(|n| crate::ai_model::named(n, g, catalog, &found)).or_else(|| crate::ai_model::configured(g, catalog, &found));
+        let model = crate::ai_model::for_chat(row.as_ref().and_then(|c| c.model_name.as_deref()), g, catalog, &found).ok();
         let is_manual = model.as_ref().is_some_and(|m| manual.iter().any(|x| x.name == m.name));
 
         // `providerIsAvailable` (`CVC:722-749`): Ollama always; the others need models and a key.
@@ -1304,7 +1304,7 @@ impl App {
         let found = self.ai_found();
         let catalog = crate::ai_catalog::bundled();
         let name = self.chat_db.as_ref().and_then(|db| db.chat(chat).ok().flatten()).and_then(|c| c.model_name);
-        name.and_then(|n| crate::ai_model::named(&n, &self.globals, catalog, &found)).or_else(|| crate::ai_model::configured(&self.globals, catalog, &found))
+        crate::ai_model::for_chat(name.as_deref(), &self.globals, catalog, &found).ok()
     }
 
     /// Send (`sendButtonClicked`, `CVC:2269-2388`): the text and the pending files of a view's input
@@ -1383,7 +1383,7 @@ impl App {
         if !no.is_empty() {
             let names: Vec<String> = no.iter().map(|p| chat_input::file_name(p)).collect();
             let provider = model.as_ref().map(|m| crate::ai_model::display_name(m));
-            self.ask_ai(chat_input::rejected_alert(&names, provider));
+            self.ask_ai(chat_input::rejected_alert(&names, provider.as_deref()));
         }
         if let Some(d) = self.view_draft_mut(view) {
             chat_input::add_paths(&mut d.pending, &ok);
@@ -1581,7 +1581,9 @@ impl App {
         let Some(db) = self.chat_db.as_ref() else { return };
         let (Ok(Some(row)), Ok(log)) = (db.chat(chat), db.messages(chat)) else { return };
         let g = &self.globals;
-        let model = row.model_name.as_deref().and_then(|n| crate::ai_model::named(n, g, catalog, &found)).or_else(|| crate::ai_model::configured(g, catalog, &found));
+        // A chat pinned to a model that is gone is never titled by the default model, which would
+        // be sent the chat's content.
+        let model = crate::ai_model::for_chat(row.model_name.as_deref(), g, catalog, &found).ok();
         let Some(model) = model else { return };
         let Some((endpoint, messages)) = chat_list::title_request(g, &model, &log) else { return };
         // The proof that the gate is open right now, before anything is sent (ruling F15).

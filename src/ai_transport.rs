@@ -46,9 +46,10 @@ pub struct Options {
     pub proxy: Proxy,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Proxy {
     /// The system's proxy settings (WPAD, PAC and the Windows proxy).
+    #[default]
     System,
     /// `aiProxy`: a proxy for https requests only; plain http goes direct (`JF:149-160`).
     HttpsOnly { host: String, port: u16 },
@@ -181,9 +182,10 @@ pub fn status_error(code: u32) -> String {
     format!("HTTP request failed with status {code}.")
 }
 
-/// A transport failure (`JF:48-50`).
+/// A transport failure (`JF:48-50`). It reads "HTTP request failed: <reason>"; iTerm2 first wrote
+/// "failed with The request timed out.", a broken sentence (`JF` fix, QA F-247).
 pub fn transport_error(text: &str) -> String {
-    format!("HTTP request failed with {text}")
+    format!("HTTP request failed: {text}")
 }
 
 /// The largest body one call keeps; a longer answer ends the call with `TOO_LARGE` (final
@@ -590,19 +592,19 @@ mod tests {
         assert_eq!(events_for(201, &chunks(&[b"{}"]), true, None), [done("{}", Some("HTTP request failed with status 201."))]);
         assert_eq!(
             events_for(200, &chunks(&[b"data: a\n"]), true, Some("The request timed out.")),
-            [chunk("data: a\n"), done("data: a\n", Some("HTTP request failed with The request timed out."))]
+            [chunk("data: a\n"), done("data: a\n", Some("HTTP request failed: The request timed out."))]
         );
         // A chunk that ends inside a character: the character comes with the next chunk.
         assert_eq!(events_for(200, &chunks(&[b"caf\xc3", b"\xa9!"]), true, None), [chunk("caf"), chunk("\u{e9}!"), done("caf\u{e9}!", None)]);
         // A body that ends inside a character: the rest is streamed lossy before Done.
         assert_eq!(events_for(200, &chunks(&[b"a\xe2\x82"]), true, None), [chunk("a"), chunk("\u{FFFD}"), done("a\u{FFFD}", None)]);
-        assert_eq!(events_for(0, &[], true, Some("Could not connect to the server.")), [done("", Some("HTTP request failed with Could not connect to the server."))]);
+        assert_eq!(events_for(0, &[], true, Some("Could not connect to the server.")), [done("", Some("HTTP request failed: Could not connect to the server."))]);
     }
 
     #[test]
     fn a_body_over_the_limit_ends_the_call() {
         let limited = |status, stream| events_through(Delivery::limited(status, stream, 8), &chunks(&[b"data: ", b"ab", b"c"]), None);
-        let too_large = Some("HTTP request failed with resource exceeds maximum size");
+        let too_large = Some("HTTP request failed: resource exceeds maximum size");
         assert_eq!(limited(200, true), [chunk("data: "), chunk("ab"), done("data: ab", too_large)], "the read that passes the limit is dropped");
         assert_eq!(limited(200, false), [done("data: ab", too_large)]);
         assert_eq!(limited(500, true), [done("data: ab", too_large)], "an error body too");
@@ -657,7 +659,7 @@ mod tests {
     #[test]
     fn texts_follow_iterm2() {
         assert_eq!(status_error(401), "HTTP request failed with status 401.");
-        assert_eq!(transport_error("The request timed out."), "HTTP request failed with The request timed out.");
+        assert_eq!(transport_error("The request timed out."), "HTTP request failed: The request timed out.");
         assert_eq!(INVALID_URL, "Invalid URL");
     }
 

@@ -82,6 +82,8 @@ pub fn vendor_title(v: Vendor) -> &'static str {
         Vendor::DeepSeek => "DeepSeek",
         Vendor::Llama => "Llama (Local)",
         Vendor::Apple => "Apple",
+        // A brand name.
+        Vendor::XAI => "Grok",
     }
 }
 
@@ -269,6 +271,7 @@ mod tests {
         assert_eq!(provider_options(&[], None, false, &manual), vec![ProviderOption::Manual { name: "local-llm".into() }]);
         assert_eq!(vendor_title(Vendor::Llama), "Llama (Local)");
         assert_eq!(vendor_title(Vendor::Apple), "Apple");
+        assert_eq!(vendor_title(Vendor::XAI), "Grok");
         assert_eq!(vendor_title(Vendor::DeepSeek), "DeepSeek");
         assert_eq!(ProviderOption::Manual { name: "m".into() }.id(), Some("manual:m".to_string()));
         assert_eq!(vendor(Vendor::OpenAI).id(), Some("vendor:2".to_string()));

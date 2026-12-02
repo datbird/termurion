@@ -6,7 +6,9 @@
 //! shared legacy account, so there is no adoption step. Pure but for `CredStore`; every test
 //! uses a fake store and fake keys.
 
-use crate::ai_settings::Vendor;
+use crate::ai_catalog::Model;
+use crate::ai_policy::{self, KeyChoice};
+use crate::ai_settings::{ManualKey, Vendor};
 use crate::pwm::Secret;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -26,6 +28,8 @@ pub fn target(v: Vendor) -> String {
 pub fn account(v: Vendor) -> String {
     let name = match v {
         Vendor::Llama => "Llama",
+        // The account is "xAI", the company, where the title is the product's "Grok".
+        Vendor::XAI => "xAI",
         _ => v.provider_name(),
     };
     format!("{name} API Key for Termurion")
@@ -38,14 +42,67 @@ pub fn normalized(key: &str) -> Option<&str> {
     (!t.is_empty()).then_some(t)
 }
 
-/// Whether a key looks like the vendor's (`KC:322-339`).
+/// The prefixes of the vendors whose keys carry a recognizable one.
+const BRANDED_PREFIXES: [&str; 3] = ["sk-ant-", "AIza", "xai-"];
+
+/// Whether a key looks like the vendor's (`KC:322-339`). OpenAI and DeepSeek have no prefix of
+/// their own, so any key that is not visibly another vendor's passes: an `xai-` key is never
+/// taken for an OpenAI or DeepSeek key.
 pub fn key_matches(key: &str, v: Vendor) -> bool {
     let t = key.trim();
     match v {
         Vendor::Anthropic => t.starts_with("sk-ant-"),
         Vendor::Gemini => t.starts_with("AIza"),
-        Vendor::OpenAI | Vendor::DeepSeek => !t.starts_with("sk-ant-") && !t.starts_with("AIza"),
+        Vendor::XAI => t.starts_with("xai-"),
+        Vendor::OpenAI | Vendor::DeepSeek => !BRANDED_PREFIXES.iter().any(|p| t.starts_with(p)),
         Vendor::Llama | Vendor::Apple => true,
+    }
+}
+
+/// Whether `url` is the vendor's own API host, the only place Automatic sends that vendor's key:
+/// the exact host or a name under it (`us.api.x.ai`), never a look-alike that only contains it
+/// (`api.x.ai.evil.example`, `evilapi.x.ai`), and only over https. False for a vendor whose key is
+/// bound to no host (Ollama's, Apple's).
+pub fn own_host(vendor: Vendor, url: &str) -> bool {
+    ai_policy::own_host_binding(vendor, url) == Some(true)
+}
+
+/// The key choice of a model's requests: its manual choice, and the vendor Automatic asks.
+pub fn choice_of(m: &Model) -> KeyChoice {
+    KeyChoice { key: m.credential, vendor: m.vendor }
+}
+
+/// The vendor whose stored key authorizes `m`, which is also the one to prompt for.
+pub fn key_vendor(m: &Model) -> Vendor {
+    choice_of(m).key_vendor()
+}
+
+/// The credential target of a key stored for one manual model, under its configuration id.
+/// None for an id that is not a plain id (a hand-edited settings file), which has no key.
+pub fn model_target(id: &str) -> Option<String> {
+    let plain = !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    plain.then(|| format!("{TARGET_PREFIX}Model/{id}"))
+}
+
+/// The credential user name of a model's own key.
+pub fn model_account(id: &str) -> String {
+    format!("AI Model {id} API Key for Termurion")
+}
+
+/// Whether a key is known to be stored, known to be absent, or not yet known because nothing has
+/// read the store for it this session (`iTermAIKeyPresence`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Presence {
+    Unknown,
+    Absent,
+    Present,
+}
+
+fn presence_of(cached: Option<&Option<Secret>>) -> Presence {
+    match cached {
+        None => Presence::Unknown,
+        Some(None) => Presence::Absent,
+        Some(Some(_)) => Presence::Present,
     }
 }
 
@@ -62,6 +119,8 @@ pub trait KeyStore {
 #[derive(Default)]
 pub struct Keys {
     cache: HashMap<i64, Option<Secret>>,
+    /// Keys stored for one manual model, by configuration id, cached the same way.
+    models: HashMap<String, Option<Secret>>,
 }
 
 impl Keys {
@@ -91,6 +150,57 @@ impl Keys {
         self.get(v, store).is_some()
     }
 
+    /// What the cache knows of the vendor's key, and never more: it takes no store, so it cannot
+    /// read one. Settings asks this each time it draws, where a read of the credential store
+    /// would prompt (a denied read is not cached) every frame; the answer stays `Unknown` until a
+    /// chat, a Test Connection or the Manage AI API Keys dialog reads the key.
+    pub fn presence(&self, v: Vendor) -> Presence {
+        presence_of(self.cache.get(&v.raw()))
+    }
+
+    /// As `presence`, for a manual model's own key.
+    pub fn model_presence(&self, id: &str) -> Presence {
+        presence_of(self.models.get(id))
+    }
+
+    /// The key stored for one manual model, read once and cached like a vendor's.
+    pub fn model_get(&mut self, id: &str, store: &mut dyn KeyStore) -> Option<Secret> {
+        if let Some(cached) = self.models.get(id) {
+            return cached.as_ref().map(Secret::duplicate);
+        }
+        let target = model_target(id)?;
+        let stored = store.read(&target).ok()?.filter(|k| normalized(k.expose()).is_some());
+        let out = stored.as_ref().map(Secret::duplicate);
+        self.models.insert(id.to_string(), stored);
+        out
+    }
+
+    /// Stores a manual model's key, or deletes it when only whitespace is left or `key` is None
+    /// (a deleted model's key goes the same way). The cache takes the value first.
+    pub fn model_set(&mut self, id: &str, key: Option<&Secret>, store: &mut dyn KeyStore) -> Result<(), String> {
+        let Some(target) = model_target(id) else { return Err("This model's id cannot name a stored key.".to_string()) };
+        let value = key.and_then(|k| normalized(k.expose())).map(|k| Secret::new(k.to_string()));
+        match &value {
+            Some(k) => {
+                self.models.insert(id.to_string(), Some(k.duplicate()));
+                store.write(&target, &model_account(id), k)
+            }
+            None => {
+                self.models.insert(id.to_string(), None);
+                store.delete(&target)
+            }
+        }
+    }
+
+    /// The key a request for `m` carries, from the cache or the store: a manual model's own key,
+    /// else its key vendor's. It never prompts; the caller asks when this is None.
+    pub fn for_model(&mut self, m: &Model, store: &mut dyn KeyStore) -> Option<Secret> {
+        match m.credential {
+            ManualKey::Own => m.config_id.as_deref().and_then(|id| self.model_get(id, store)),
+            _ => self.get(key_vendor(m), store),
+        }
+    }
+
     /// Stores the trimmed key, or deletes it when only whitespace is left. The cache takes the
     /// new value first, so a failed write still answers the new key for the session
     /// (`KC:257-265`); the store's error is returned.
@@ -114,6 +224,11 @@ impl Keys {
 pub fn shared() -> &'static Mutex<Keys> {
     static SHARED: OnceLock<Mutex<Keys>> = OnceLock::new();
     SHARED.get_or_init(|| Mutex::new(Keys::default()))
+}
+
+/// The key a request for `m` carries, through the app's one cache and the system store.
+pub fn stored_for(m: &Model) -> Option<Secret> {
+    shared().lock().unwrap_or_else(|e| e.into_inner()).for_model(m, &mut *system_store())
 }
 
 /// Why the system's key store cannot be read for `v`, when it cannot (the Unsupported text where
@@ -231,6 +346,7 @@ mod tests {
             (Vendor::DeepSeek, "TermurionAI/DeepSeek"),
             (Vendor::Llama, "TermurionAI/Ollama"),
             (Vendor::Apple, "TermurionAI/Apple Intelligence"),
+            (Vendor::XAI, "TermurionAI/Grok"),
         ];
         for (v, t) in want {
             let got = target(v);
@@ -245,6 +361,7 @@ mod tests {
         assert_eq!(account(Vendor::DeepSeek), "DeepSeek API Key for Termurion");
         assert_eq!(account(Vendor::Llama), "Llama API Key for Termurion");
         assert_eq!(account(Vendor::Apple), "Apple Intelligence API Key for Termurion");
+        assert_eq!(account(Vendor::XAI), "xAI API Key for Termurion");
         assert!(!format!("{:?}", Secret::new("sk-ant-1".into())).contains("sk-ant-1"));
         assert_eq!(COMMENT, "Termurion AI API key");
     }
@@ -327,5 +444,131 @@ mod tests {
         assert!(key_matches("anything", Vendor::Llama));
         assert!(key_matches("anything", Vendor::Apple));
         assert!(key_matches("sk-1", Vendor::DeepSeek));
+        // An xai- key is Grok's, and never taken for an OpenAI or DeepSeek key.
+        assert!(key_matches(" xai-abc ", Vendor::XAI));
+        assert!(!key_matches("sk-1", Vendor::XAI) && !key_matches("AIza1", Vendor::XAI) && !key_matches("sk-ant-x", Vendor::XAI));
+        assert!(!key_matches("xai-abc", Vendor::OpenAI) && !key_matches("xai-abc", Vendor::DeepSeek));
+        assert!(!key_matches("xai-abc", Vendor::Anthropic) && !key_matches("xai-abc", Vendor::Gemini));
+        assert!(key_matches("anything", Vendor::Llama) && key_matches("xai-abc", Vendor::Apple));
+    }
+
+    #[test]
+    fn own_host_is_the_vendors_exact_host_or_a_name_under_it() {
+        let own = [
+            (Vendor::OpenAI, "https://api.openai.com/v1/responses"),
+            (Vendor::OpenAI, "https://myco.openai.azure.com/openai/deployments/x/chat/completions"),
+            (Vendor::OpenAI, "https://x.openai.azure.us/openai/deployments/d/chat/completions"),
+            (Vendor::OpenAI, "https://x.cognitiveservices.azure.cn/openai/deployments/d/chat/completions"),
+            (Vendor::OpenAI, "https://my-endpoint.eastus2.models.ai.azure.com/v1/chat/completions"),
+            (Vendor::Anthropic, "https://api.anthropic.com/v1/messages"),
+            (Vendor::Gemini, "https://generativelanguage.googleapis.com/v1beta/models/{{MODEL}}"),
+            (Vendor::DeepSeek, "https://api.deepseek.com/chat/completions"),
+            (Vendor::XAI, "https://api.x.ai/v1/chat/completions"),
+            (Vendor::XAI, "https://us.api.x.ai/v1/chat/completions"),
+            (Vendor::XAI, "https://API.X.AI./v1/chat/completions"),
+        ];
+        for (v, url) in own {
+            assert!(own_host(v, url), "{v:?} at {url}");
+            for other in Vendor::KEY_ORDER.into_iter().filter(|o| *o != v) {
+                assert!(!own_host(other, url), "{other:?} is not at {url}");
+            }
+        }
+        // Look-alikes: the name inside a longer host, behind userinfo, in a path or a fragment.
+        for url in [
+            "https://api.x.ai.evil.com/v1/chat/completions",
+            "https://evilapi.x.ai/v1/chat/completions",
+            "https://x.ai/v1",
+            "https://api.x.ai@evil.example/v1",
+            "https://evil.example/api.x.ai/v1",
+            "https://evil.example#@api.x.ai/",
+            "https://api.openai.com.evil.example/v1",
+            "https://notapi.openai.co/v1",
+            "https://evilanthropic.com/v1/messages",
+            "https://generativelanguage.googleapis.com.evil.example/v1beta",
+            "https://api.deepseek.com.evil.example/chat/completions",
+            "https://qagw.eastus.cloudapp.azure.com/v1",
+            "https://myco.openai.azure.com.evil.example/v1",
+        ] {
+            for v in Vendor::KEY_ORDER {
+                assert!(!own_host(v, url), "{v:?} at {url}");
+            }
+        }
+        // Plain http, no scheme, and a URL with no host are never a vendor's own.
+        for url in ["http://api.x.ai/v1", "api.x.ai/v1", "", "https:///v1", "https://api.x.ai\\@evil.example/"] {
+            assert!(!own_host(Vendor::XAI, url), "{url}");
+        }
+        // Ollama's and Apple's keys are bound to no host.
+        assert!(!own_host(Vendor::Llama, "http://localhost:11434/api/chat") && !own_host(Vendor::Apple, ""));
+    }
+
+    #[test]
+    fn a_models_own_key_is_stored_by_its_id() {
+        assert_eq!(model_target("0F3A-77_x").as_deref(), Some("TermurionAI/Model/0F3A-77_x"));
+        assert!(pwm_source::parse_target("TermurionAI/Model/ID").is_none(), "out of the password manager");
+        let long = "x".repeat(65);
+        for bad in ["", "a/b", "a b", "..", "a\\b", long.as_str()] {
+            assert_eq!(model_target(bad), None, "{bad:?}");
+        }
+        assert_eq!(model_account("ID-1"), "AI Model ID-1 API Key for Termurion");
+
+        let mut s = FakeStore::default();
+        let mut k = Keys::default();
+        assert_eq!(k.model_presence("ID-1"), Presence::Unknown);
+        k.model_set("ID-1", Some(&Secret::new("  own-key \n".into())), &mut s).unwrap();
+        assert_eq!(s.log, vec![("write", "TermurionAI/Model/ID-1".to_string(), "AI Model ID-1 API Key for Termurion".to_string())]);
+        assert!(is(&s.map.get("TermurionAI/Model/ID-1").map(Secret::duplicate), "own-key"), "trimmed");
+        assert_eq!(k.model_presence("ID-1"), Presence::Present);
+        assert!(is(&k.model_get("ID-1", &mut s), "own-key"));
+        assert_eq!(reads(&s), 0, "the cache answers");
+        // The vendor keys are a different cache: no vendor's key is a model's.
+        assert_eq!(k.presence(Vendor::OpenAI), Presence::Unknown);
+
+        // A fresh cache reads once; a key stored for another model is not this one's.
+        let mut k = Keys::default();
+        assert!(is(&k.model_get("ID-1", &mut s), "own-key"));
+        assert!(k.model_get("ID-1", &mut s).is_some());
+        assert_eq!(reads(&s), 1);
+        assert!(k.model_get("ID-2", &mut s).is_none());
+        assert_eq!(k.model_presence("ID-2"), Presence::Absent);
+
+        // Deleting, whitespace and None remove the key.
+        k.model_set("ID-1", Some(&Secret::new("   ".into())), &mut s).unwrap();
+        assert!(!s.map.contains_key("TermurionAI/Model/ID-1"));
+        assert_eq!(k.model_presence("ID-1"), Presence::Absent);
+        assert!(k.model_get("ID-1", &mut s).is_none());
+        k.model_set("ID-1", Some(&Secret::new("again".into())), &mut s).unwrap();
+        k.model_set("ID-1", None, &mut s).unwrap();
+        assert!(!s.map.contains_key("TermurionAI/Model/ID-1"));
+        // An id that cannot name a credential has no key, and cannot be stored.
+        assert!(k.model_set("a/b", Some(&Secret::new("k".into())), &mut s).is_err());
+        assert!(k.model_get("a/b", &mut s).is_none());
+        // A failed write still serves the key for the session, as a vendor's does.
+        let mut broken = FakeStore { write_error: Some("boom".into()), ..Default::default() };
+        let mut k = Keys::default();
+        assert_eq!(k.model_set("ID-3", Some(&Secret::new("k3".into())), &mut broken), Err("boom".to_string()));
+        assert!(is(&k.model_get("ID-3", &mut broken), "k3"));
+    }
+
+    #[test]
+    fn a_requests_key_follows_the_models_choice() {
+        use crate::ai_model::fixture;
+        use crate::ai_settings::Api;
+        let mut s = FakeStore::default();
+        s.map.insert("TermurionAI/OpenAI".into(), Secret::new("sk-openai".into()));
+        s.map.insert("TermurionAI/Grok".into(), Secret::new("xai-key".into()));
+        s.map.insert("TermurionAI/Model/ID-9".into(), Secret::new("own".into()));
+        let mut k = Keys::default();
+        let mut m = fixture("gpt-4o", "https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions);
+        // The vendor the model resolves to, unless the person chose another.
+        assert!(is(&k.for_model(&m, &mut s), "sk-openai"));
+        m.credential = ManualKey::Vendor(Vendor::XAI);
+        assert!(is(&k.for_model(&m, &mut s), "xai-key"));
+        assert_eq!(key_vendor(&m), Vendor::XAI);
+        m.credential = ManualKey::Own;
+        assert!(k.for_model(&m, &mut s).is_none(), "no id, no own key");
+        m.config_id = Some("ID-9".into());
+        assert!(is(&k.for_model(&m, &mut s), "own"));
+        assert_eq!(key_vendor(&m), Vendor::OpenAI, "an own key has no vendor to ask for");
+        assert_eq!(choice_of(&m), KeyChoice { key: ManualKey::Own, vendor: Vendor::OpenAI });
     }
 }

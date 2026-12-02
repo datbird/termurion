@@ -105,15 +105,18 @@ pub enum Vendor {
     Llama,
     Anthropic,
     Apple,
+    /// Grok. Appended last: the raw value is stored in settings (iTerm2 `iTermAIVendorXAI`).
+    XAI,
 }
 
 impl Vendor {
-    const ALL: [Vendor; 6] = [Vendor::DeepSeek, Vendor::Gemini, Vendor::OpenAI, Vendor::Llama, Vendor::Anthropic, Vendor::Apple];
+    const ALL: [Vendor; 7] = [Vendor::DeepSeek, Vendor::Gemini, Vendor::OpenAI, Vendor::Llama, Vendor::Anthropic, Vendor::Apple, Vendor::XAI];
 
     /// The default-model popup's providers (`G:2649-2661`); Apple Intelligence is never offered.
-    pub const POPUP_ORDER: [Vendor; 5] = [Vendor::OpenAI, Vendor::Anthropic, Vendor::Gemini, Vendor::DeepSeek, Vendor::Llama];
-    /// The key dialog's fields (`G:3547-3626`).
-    pub const KEY_ORDER: [Vendor; 4] = [Vendor::OpenAI, Vendor::Anthropic, Vendor::Gemini, Vendor::DeepSeek];
+    pub const POPUP_ORDER: [Vendor; 6] = [Vendor::OpenAI, Vendor::Anthropic, Vendor::Gemini, Vendor::DeepSeek, Vendor::XAI, Vendor::Llama];
+    /// The key dialog's fields (`G:3547-3626`), and the vendors a manual model can name the key
+    /// of (`AIModelCredential.selectableVendors`).
+    pub const KEY_ORDER: [Vendor; 5] = [Vendor::OpenAI, Vendor::Anthropic, Vendor::Gemini, Vendor::DeepSeek, Vendor::XAI];
 
     pub fn raw(self) -> i64 {
         self as i64
@@ -132,12 +135,52 @@ impl Vendor {
             Vendor::Llama => "Ollama",
             Vendor::Anthropic => "Anthropic",
             Vendor::Apple => "Apple Intelligence",
+            Vendor::XAI => "Grok",
         }
     }
 
     /// Whether a person can type an API key for the vendor (the key dialog's four fields).
     pub fn has_enterable_key(self) -> bool {
         Vendor::KEY_ORDER.contains(&self)
+    }
+}
+
+/// Which key a manual model sends (iTerm2's `AIModelCredential`). `Automatic` sends the stored key
+/// of the vendor the model resolves to, and only to that vendor's own host (`ai_keys::own_host`);
+/// `Vendor` sends that vendor's key to any host, a local one included, since the person chose it;
+/// `Own` is a key stored for this one model; `None` sends no key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ManualKey {
+    #[default]
+    Automatic,
+    Vendor(Vendor),
+    Own,
+    None,
+}
+
+impl ManualKey {
+    /// The stored text: "automatic", "vendor:<raw>", "model" or "none".
+    pub fn stored(self) -> String {
+        match self {
+            ManualKey::Automatic => "automatic".to_string(),
+            ManualKey::Vendor(v) => format!("vendor:{}", v.raw()),
+            ManualKey::Own => "model".to_string(),
+            ManualKey::None => "none".to_string(),
+        }
+    }
+
+    /// Anything not recognized (hand edited, or written by a newer build) reads as Automatic.
+    pub fn from_stored(text: &str) -> ManualKey {
+        match text {
+            "model" => ManualKey::Own,
+            "none" => ManualKey::None,
+            other => other
+                .strip_prefix("vendor:")
+                .and_then(|raw| raw.parse::<i64>().ok())
+                .and_then(Vendor::from_raw)
+                .filter(|v| Vendor::KEY_ORDER.contains(v))
+                .map_or(ManualKey::Automatic, ManualKey::Vendor),
+        }
     }
 }
 
@@ -221,19 +264,29 @@ mod tests {
         );
         assert_eq!(Api::EDITOR_ORDER, [Responses, ChatCompletions, Anthropic, Gemini, DeepSeek, Llama, Completions, EarlyO1]);
 
-        let vendors = [Vendor::DeepSeek, Vendor::Gemini, Vendor::OpenAI, Vendor::Llama, Vendor::Anthropic, Vendor::Apple];
+        let vendors = [Vendor::DeepSeek, Vendor::Gemini, Vendor::OpenAI, Vendor::Llama, Vendor::Anthropic, Vendor::Apple, Vendor::XAI];
         for (i, v) in vendors.iter().enumerate() {
             assert_eq!(v.raw(), i as i64, "{v:?}");
             assert_eq!(Vendor::from_raw(i as i64), Some(*v));
         }
-        assert_eq!(Vendor::from_raw(6), None);
+        assert_eq!(Vendor::from_raw(7), None);
         assert_eq!(Vendor::from_raw(-1), None);
         let names: Vec<&str> = vendors.iter().map(|v| v.provider_name()).collect();
-        assert_eq!(names, ["DeepSeek", "Gemini", "OpenAI", "Ollama", "Anthropic", "Apple Intelligence"]);
+        assert_eq!(names, ["DeepSeek", "Gemini", "OpenAI", "Ollama", "Anthropic", "Apple Intelligence", "Grok"]);
         let keyed: Vec<bool> = vendors.iter().map(|v| v.has_enterable_key()).collect();
-        assert_eq!(keyed, [true, true, true, false, true, false]);
-        assert_eq!(Vendor::POPUP_ORDER, [Vendor::OpenAI, Vendor::Anthropic, Vendor::Gemini, Vendor::DeepSeek, Vendor::Llama]);
-        assert_eq!(Vendor::KEY_ORDER, [Vendor::OpenAI, Vendor::Anthropic, Vendor::Gemini, Vendor::DeepSeek]);
+        assert_eq!(keyed, [true, true, true, false, true, false, true]);
+        assert_eq!(Vendor::POPUP_ORDER, [Vendor::OpenAI, Vendor::Anthropic, Vendor::Gemini, Vendor::DeepSeek, Vendor::XAI, Vendor::Llama]);
+        assert_eq!(Vendor::KEY_ORDER, [Vendor::OpenAI, Vendor::Anthropic, Vendor::Gemini, Vendor::DeepSeek, Vendor::XAI]);
+        assert_eq!(Vendor::XAI.raw(), 6, "appended: settings store this raw value");
+
+        // The stored key choice round-trips; anything else reads as Automatic.
+        for k in [ManualKey::Automatic, ManualKey::Own, ManualKey::None, ManualKey::Vendor(Vendor::XAI), ManualKey::Vendor(Vendor::OpenAI)] {
+            assert_eq!(ManualKey::from_stored(&k.stored()), k);
+        }
+        assert_eq!(ManualKey::Vendor(Vendor::XAI).stored(), "vendor:6");
+        for odd in ["", "x", "vendor:", "vendor:3", "vendor:5", "vendor:99", "vendor:-1", "Vendor:2"] {
+            assert_eq!(ManualKey::from_stored(odd), ManualKey::Automatic, "{odd}");
+        }
 
         for (p, raw) in [(Permission::Ask, 0), (Permission::Allow, 1), (Permission::Never, 2)] {
             assert_eq!(p.raw(), raw);

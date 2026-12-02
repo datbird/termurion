@@ -148,10 +148,13 @@ impl App {
     pub(super) fn ai_has_key(&mut self) -> bool {
         let found = self.ai_found();
         let catalog = crate::ai_catalog::bundled();
-        if let Some(m) = crate::ai_model::configured(&self.globals, catalog, &found)
-            && crate::ai_policy::key_policy(&m.url, m.api) != crate::ai_policy::KeyPolicy::VendorKey {
-                return true;
+        if let Some(m) = crate::ai_model::configured(&self.globals, catalog, &found) {
+            match crate::ai_policy::key_policy(&m.url, m.api, crate::ai_keys::choice_of(&m)) {
+                // The key the model names, the vendor's or its own, must be stored.
+                crate::ai_policy::KeyPolicy::VendorKey | crate::ai_policy::KeyPolicy::ModelKey => return crate::ai_keys::stored_for(&m).is_some(),
+                _ => return true,
             }
+        }
         let vendor = crate::ai_models::effective_vendor(&self.globals, catalog, &found);
         crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner()).is_set(vendor, &mut *crate::ai_keys::system_store())
     }
@@ -202,7 +205,7 @@ impl App {
         let id = self.ai_runs_next;
         let endpoint = chat_gate::endpoint_of(model);
         let open = self.ai_check_endpoint(Some(&endpoint), owner.silent());
-        let key = if open { crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner()).get(model.vendor, &mut *crate::ai_keys::system_store()) } else { None };
+        let key = if open { crate::ai_keys::stored_for(&model) } else { None };
         let options = crate::ai_transport::options_from(&self.globals);
         let runner = Runner::new(turn, self.ai_transport.clone(), options, self.notify.clone());
         let runner = runner.with_log(self.ai_wire_log.clone(), self.globals.bool("AiChatRawWireLogging"));

@@ -8,7 +8,7 @@
 
 use crate::ai_catalog::{Catalog, Feature, Model, VectorStore};
 use crate::ai_policy;
-use crate::ai_settings::{self as ai, Api, Vendor};
+use crate::ai_settings::{self as ai, Api, ManualKey, Vendor};
 use crate::globals::Globals;
 use toml::{Table, Value};
 
@@ -38,7 +38,9 @@ const CONFIGURABLE_THINKING: &str = "configurableThinking";
 const DYNAMIC_MODELS: &str = "dynamicModels";
 const DYNAMIC_SELECTED_MODEL: &str = "dynamicSelectedModel";
 const CUSTOM_HEADERS: &str = "customHeaders";
-const KNOWN_KEYS: [&str; 18] = [
+/// Which key authorizes the model: `ManualKey::stored`, "automatic" when never chosen.
+const CREDENTIAL: &str = "credential";
+const KNOWN_KEYS: [&str; 19] = [
     ID,
     NAME,
     URL,
@@ -57,6 +59,7 @@ const KNOWN_KEYS: [&str; 18] = [
     DYNAMIC_MODELS,
     DYNAMIC_SELECTED_MODEL,
     CUSTOM_HEADERS,
+    CREDENTIAL,
 ];
 
 /// iTerm2's token fallback for a manual model (`G:3776`, `LM:582`).
@@ -163,6 +166,11 @@ pub struct ManualModel {
     pub dynamic_models: bool,
     pub dynamic_selected_model: Option<String>,
     pub custom_headers: Vec<(String, String)>,
+    /// Which key the model sends. A configuration with none stored reads as Automatic, which
+    /// sends a vendor's key only to that vendor's own host.
+    pub credential: ManualKey,
+    /// The model whose own key a duplicate starts from (its original's id); never stored.
+    pub key_source: Option<String>,
     pub extra: Table,
 }
 
@@ -192,6 +200,8 @@ impl ManualModel {
             dynamic_models: flag(DYNAMIC_MODELS),
             dynamic_selected_model: t.get(DYNAMIC_SELECTED_MODEL).and_then(Value::as_str).map(str::to_string),
             custom_headers: headers_of(t.get(CUSTOM_HEADERS)),
+            credential: t.get(CREDENTIAL).and_then(Value::as_str).map_or(ManualKey::Automatic, ManualKey::from_stored),
+            key_source: None,
             extra: t.iter().filter(|(k, _)| !KNOWN_KEYS.contains(&k.as_str())).map(|(k, v)| (k.clone(), v.clone())).collect(),
         })
     }
@@ -225,6 +235,8 @@ impl ManualModel {
             put(DYNAMIC_SELECTED_MODEL, Value::String(s.clone()));
         }
         put(CUSTOM_HEADERS, headers_value(&self.custom_headers));
+        // Always stored, Automatic included, so what a configuration sends is never a guess.
+        put(CREDENTIAL, Value::String(self.credential.stored()));
         t
     }
 
@@ -276,6 +288,8 @@ fn legacy_model(g: &Globals) -> Option<ManualModel> {
         dynamic_models: false,
         dynamic_selected_model: None,
         custom_headers: Vec::new(),
+        credential: ManualKey::Automatic,
+        key_source: None,
         extra: Table::new(),
     })
 }
@@ -316,7 +330,7 @@ pub fn write(g: &mut Globals, models: &[ManualModel]) {
 /// A vendor guessed from a model name alone (`LM:639-653`).
 pub fn vendor_for_model_name(name: &str) -> Option<Vendor> {
     let lower = name.to_lowercase();
-    [("claude", Vendor::Anthropic), ("gemini", Vendor::Gemini), ("deepseek", Vendor::DeepSeek), ("llama", Vendor::Llama)]
+    [("claude", Vendor::Anthropic), ("gemini", Vendor::Gemini), ("deepseek", Vendor::DeepSeek), ("llama", Vendor::Llama), ("grok", Vendor::XAI)]
         .into_iter()
         .find(|(needle, _)| lower.contains(needle))
         .map(|(_, v)| v)
@@ -342,6 +356,8 @@ pub fn manual_vendor(api: Api, url: &str, name: &str) -> Vendor {
         Vendor::Gemini
     } else if ai_policy::host_is_deepseek(url) {
         Vendor::DeepSeek
+    } else if ai_policy::host_is_xai(url) {
+        Vendor::XAI
     } else {
         Vendor::OpenAI
     }
@@ -402,7 +418,7 @@ fn api_for_model(catalog: &Catalog, name: &str, fallback: i64) -> i64 {
     if let Some(m) = catalog.named(name) {
         return m.api.raw();
     }
-    let guess = [("gpt", Api::Responses), ("gemini", Api::Gemini), ("deepseek", Api::Completions), ("llama", Api::Completions), ("claude", Api::Anthropic)]
+    let guess = [("grok", Api::ChatCompletions), ("gpt", Api::Responses), ("gemini", Api::Gemini), ("deepseek", Api::Completions), ("llama", Api::Completions), ("claude", Api::Anthropic)]
         .into_iter()
         .find(|(needle, _)| name.contains(needle));
     guess.map_or(fallback, |(_, a)| a.raw())
@@ -589,6 +605,53 @@ pub const CONTEXT_POSITIVE: &str = "Context tokens must be greater than zero.";
 pub const RESPONSE_POSITIVE: &str = "Max response tokens must be greater than zero.";
 pub const NAMES_UNIQUE: &str = "Manual model names must be unique.";
 
+pub const API_KEY_LABEL: &str = "API key:";
+pub const OWN_KEY: &str = "This model\u{2019}s own key";
+pub const NO_API_KEY: &str = "None";
+pub const OWN_KEY_PLACEHOLDER: &str = "Key for this model";
+pub const MODEL_KEY_REQUIRED: &str = "Enter this model\u{2019}s API key, or choose a different API key option.";
+pub const AUTOMATIC_NO_KEY_LOCAL: &str = "Automatic (none for a local endpoint)";
+pub const AUTOMATIC_NO_KEY_UNRECOGNIZED_HOST: &str = "Automatic (none for this endpoint)";
+pub const AUTOMATIC_NO_KEY: &str = "Automatic (none)";
+
+/// An API key popup option for a provider's stored key.
+pub fn vendor_api_key(provider: &str) -> String {
+    format!("{provider} API key")
+}
+
+/// The Automatic option, saying which provider's key it resolves to.
+pub fn automatic_vendor_key(provider: &str) -> String {
+    format!("Automatic ({provider} API key)")
+}
+
+/// The URL field's placeholder, which follows the API: the base form that works for it.
+pub fn url_placeholder(api: Api) -> &'static str {
+    match api {
+        Api::Llama => "Endpoint or server URL, like http://localhost:11434",
+        Api::Gemini | Api::AppleIntelligence => "Endpoint URL",
+        _ => "Endpoint or base URL, like http://localhost:8000/v1",
+    }
+}
+
+/// Why the editor's header rows cannot be used, or None when they can (`AICustomHeaders.
+/// validationFailure`): a row with a blank name is ignored, as Save drops it. Save and Test
+/// Connection both ask, so a test cannot succeed while silently leaving out a header Save refuses.
+pub fn headers_failure(rows: &[(String, String)]) -> Option<String> {
+    for (name, value) in rows {
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if !ai_policy::header_name_valid(name) {
+            return Some(invalid_header_name(name));
+        }
+        if !ai_policy::header_value_valid(value) {
+            return Some(invalid_header_value(name));
+        }
+    }
+    None
+}
+
 pub fn invalid_header_name(name: &str) -> String {
     format!("Custom header name \u{201c}{name}\u{201d} is not valid. Use only RFC 7230 token characters (letters, digits, and any of !#$%&'*+-.^_`|~).")
 }
@@ -701,7 +764,8 @@ pub fn toggle_economy(g: &mut Globals, models: &[ManualModel], row: usize) {
 /// Duplicate's editor starts from a copy with a new id and the name "<name> copy"
 /// (`G:3826-3836`).
 pub fn duplicate_base(m: &ManualModel) -> ManualModel {
-    ManualModel { id: new_id(), name: format!("{} copy", m.name), ..m.clone() }
+    // The copy has a new id, so `key_source` names the original whose own key it starts from.
+    ManualModel { id: new_id(), name: format!("{} copy", m.name), key_source: Some(m.id.clone()).filter(|id| !id.is_empty()), ..m.clone() }
 }
 
 /// Add's editor starts from the stored model settings (`G:3673-3698`): the current model name
@@ -730,6 +794,8 @@ pub fn default_base(g: &Globals) -> ManualModel {
         dynamic_models: false,
         dynamic_selected_model: None,
         custom_headers: Vec::new(),
+        credential: ManualKey::Automatic,
+        key_source: None,
         extra: Table::new(),
     }
 }
@@ -809,6 +875,25 @@ pub const FEATURES: [(&str, &str); 6] = [
     ("Hosted code interpreter", HOSTED_CODE_INTERPRETER),
 ];
 
+/// A key being typed. It prints as nothing, so a form that is logged or compared in a failing
+/// test never shows it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct KeyText(pub String);
+
+impl std::fmt::Debug for KeyText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyText(..)")
+    }
+}
+
+impl KeyText {
+    /// The key as stored: trimmed, None when only whitespace is left.
+    pub fn trimmed(&self) -> Option<&str> {
+        let t = self.0.trim();
+        (!t.is_empty()).then_some(t)
+    }
+}
+
 /// The model editor's fields as the person sees them (`G:645-1000`). The API, vector store and
 /// preset are popup tags; the token counts are the text fields' strings.
 #[derive(Clone, Debug, PartialEq)]
@@ -831,6 +916,10 @@ pub struct EditorForm {
     pub temperature: bool,
     pub dynamic: bool,
     pub headers: Vec<(String, String)>,
+    /// The API key popup: which key the model sends.
+    pub credential: ManualKey,
+    /// The key typed for the model's own key; never stored in settings.
+    pub own_key: KeyText,
     /// Auto-discovery's Model popup: the discovered tag chosen, "" for every installed model.
     pub selected: String,
     /// The Model name and API the Discover box set aside, restored when it is turned off.
@@ -865,6 +954,8 @@ impl EditorForm {
             temperature: m.supports_temperature.unwrap_or_else(|| twin.is_none_or(|t| t.supports_temperature)),
             dynamic: m.dynamic_models,
             headers: m.custom_headers.clone(),
+            credential: m.credential,
+            own_key: KeyText::default(),
             selected: if m.dynamic_models { m.dynamic_selected_model.clone().unwrap_or_default() } else { String::new() },
             stash: None,
         }
@@ -912,6 +1003,11 @@ impl EditorForm {
         if !dynamic && response <= 0 {
             return Err(RESPONSE_POSITIVE.to_string());
         }
+        // Auto-discovery always infers its key, so its popup is off and its choice is not read.
+        let credential = if dynamic { ManualKey::Automatic } else { self.credential };
+        if credential == ManualKey::Own && self.own_key.trimmed().is_none() {
+            return Err(MODEL_KEY_REQUIRED.to_string());
+        }
         if taken(&name) {
             return Err(match (dynamic, self.selected.is_empty()) {
                 (false, _) => NAMES_UNIQUE,
@@ -953,6 +1049,8 @@ impl EditorForm {
             dynamic_models: dynamic,
             dynamic_selected_model: dynamic.then(|| self.selected.clone()),
             custom_headers: headers,
+            credential,
+            key_source: None,
             extra: Table::new(),
         })
     }
@@ -1022,6 +1120,17 @@ pub fn apply_catalog_preset(form: &mut EditorForm, m: &Model) {
     form.thinking = m.features.contains(&Feature::ConfigurableThinking);
     form.temperature = m.supports_temperature;
     form.dynamic = false;
+    // A catalog model lives on its vendor's own host, where Automatic sends that vendor's key.
+    reset_authorization(form, ManualKey::Automatic);
+}
+
+/// A preset points the model at a new endpoint, so the custom headers and key choice made for the
+/// old one must not follow it there: a local gateway's bearer token or another vendor's key would
+/// otherwise go to the preset's host after Save. They become no headers, `key`, and no key typed.
+pub fn reset_authorization(form: &mut EditorForm, key: ManualKey) {
+    form.headers.clear();
+    form.credential = key;
+    form.own_key = KeyText::default();
 }
 
 /// A provider preset fills the endpoint and capabilities and clears the model name, showing the
@@ -1043,6 +1152,9 @@ pub fn apply_provider_preset(form: &mut EditorForm, p: &ProviderPreset) {
     form.thinking = p.thinking;
     form.dynamic = p.dynamic;
     form.temperature = true;
+    // A gateway or a local server has no vendor's key of its own: None, so the person picks the
+    // key it takes. (Auto-discovery, which turns the popup off, still infers.)
+    reset_authorization(form, ManualKey::None);
 }
 
 /// Set once the legacy headers notice was shown.
@@ -1207,13 +1319,14 @@ mod tests {
             "vectorStore",
             "dynamicModels",
             "customHeaders",
+            "credential",
         ] {
             assert!(t.contains_key(key), "{key}");
         }
         for key in ["supportsTemperature", "configurableThinking", "dynamicSelectedModel"] {
             assert!(!t.contains_key(key), "{key} is written only when set");
         }
-        assert_eq!(t.len(), 15);
+        assert_eq!(t.len(), 16);
         assert_eq!(t["api"].as_integer(), Some(5));
         assert_eq!(t["streaming"].as_bool(), Some(true));
         assert_eq!(t["customHeaders"], value(r#"[{name="Authorization", value="Bearer x"}]"#));
@@ -1277,13 +1390,13 @@ mod tests {
         let mut g = empty();
         assert_eq!(
             default_endpoint(&g, cat, &Default::default()),
-            Some(Endpoint { vendor: Vendor::OpenAI, model: "gpt-5.6-sol".into(), url: "https://api.openai.com/v1/responses".into(), api: Api::Responses, custom_headers: vec![] })
+            Some(Endpoint { vendor: Vendor::OpenAI, model: "gpt-6.2-astra".into(), url: "https://api.openai.com/v1/responses".into(), api: Api::Responses, custom_headers: vec![] })
         );
         assert_eq!(effective_vendor(&g, cat, &Default::default()), Vendor::OpenAI);
 
         g.set(ai::VENDOR, Value::Integer(4));
         let e = default_endpoint(&g, cat, &Default::default()).unwrap();
-        assert_eq!((e.vendor, e.model.as_str(), e.url.as_str(), e.api), (Vendor::Anthropic, "claude-opus-4-8", "https://api.anthropic.com/v1/messages", Api::Anthropic));
+        assert_eq!((e.vendor, e.model.as_str(), e.url.as_str(), e.api), (Vendor::Anthropic, "claude-opus-5-5", "https://api.anthropic.com/v1/messages", Api::Anthropic));
         assert_eq!(effective_vendor(&g, cat, &Default::default()), Vendor::Anthropic);
 
         g.set(ai::VENDOR, Value::Integer(3));
@@ -1352,9 +1465,9 @@ mod tests {
         select_provider(&mut g, Vendor::Anthropic, cat);
         assert!(g.bool(ai::USE_RECOMMENDED));
         assert_eq!(g.int(ai::VENDOR), 4);
-        assert_eq!(g.string(ai::MODEL), "claude-opus-4-8");
+        assert_eq!(g.string(ai::MODEL), "claude-opus-5-5");
         assert_eq!(g.int(ai::API), 7);
-        assert_eq!((g.int(ai::TOKEN_LIMIT), g.int(ai::RESPONSE_TOKEN_LIMIT)), (200000, 128000));
+        assert_eq!((g.int(ai::TOKEN_LIMIT), g.int(ai::RESPONSE_TOKEN_LIMIT)), (1000000, 128000));
         assert_eq!(g.string(ai::URL), "https://api.anthropic.com/v1/messages");
         assert!(g.bool(ai::FEATURE_FUNCTION_CALLING) && g.bool(ai::FEATURE_STREAMING));
         assert!(!g.bool(ai::FEATURE_CODE_INTERPRETER) && !g.bool(ai::FEATURE_FILE_SEARCH) && !g.bool(ai::FEATURE_WEB_SEARCH));
@@ -1362,13 +1475,13 @@ mod tests {
 
         select_provider(&mut g, Vendor::OpenAI, cat);
         assert_eq!(g.int(ai::VENDOR), 2);
-        assert_eq!(g.string(ai::MODEL), "gpt-5.6-sol");
+        assert_eq!(g.string(ai::MODEL), "gpt-6.2-astra");
         assert_eq!(g.int(ai::API), 2);
         assert!(g.bool(ai::FEATURE_CODE_INTERPRETER) && g.bool(ai::FEATURE_FILE_SEARCH) && g.bool(ai::FEATURE_WEB_SEARCH));
 
         select_provider(&mut g, Vendor::Llama, cat);
         assert_eq!(g.int(ai::VENDOR), 3);
-        assert_eq!(g.string(ai::MODEL), "gpt-5.6-sol", "the Ollama placeholder is never stored");
+        assert_eq!(g.string(ai::MODEL), "gpt-6.2-astra", "the Ollama placeholder is never stored");
 
         let mut n = empty();
         n.set(ai::MODEL, Value::String("not-in-catalog".into()));
@@ -1557,7 +1670,7 @@ mod tests {
         select_manual(&mut g, &only[0]);
         assert_eq!(delete_row(&mut g, &mut only, 0, cat), None);
         assert!(g.bool(ai::USE_RECOMMENDED));
-        assert_eq!(g.string(ai::MODEL), "claude-opus-4-8", "select_provider(AIVendor) ran");
+        assert_eq!(g.string(ai::MODEL), "claude-opus-5-5", "select_provider(AIVendor) ran");
         assert!(read(&g).is_empty());
 
         // Toggle Default on the default row falls back to the provider.
@@ -1565,7 +1678,7 @@ mod tests {
         toggle_default(&mut g, &models, 0, cat);
         assert!(g.bool(ai::USE_RECOMMENDED));
         assert_eq!(default_manual_name(&g), None);
-        assert_eq!(g.string(ai::MODEL), "gpt-5.6-sol");
+        assert_eq!(g.string(ai::MODEL), "gpt-6.2-astra");
         // On the economy row it makes it the default and clears the economy name.
         let (mut g, models) = setup();
         g.set(ai::MANUAL_MODELS, Value::Array(Vec::new()));
@@ -1635,7 +1748,7 @@ mod tests {
 
         let cat = bundled();
         let presets = catalog_presets(cat);
-        assert_eq!(presets.len(), 39);
+        assert_eq!(presets.len(), 61);
         assert!(presets.iter().all(|m| m.vendor != Vendor::Apple));
 
         let mut form = EditorForm::from_model(&model("x", "u", 5), cat);
@@ -1646,7 +1759,7 @@ mod tests {
         let opus = cat.named("claude-opus-4-8").expect("claude-opus-4-8 is in the catalog");
         apply_catalog_preset(&mut form, opus);
         assert_eq!((form.name.as_str(), form.url.as_str(), form.api), ("claude-opus-4-8", "https://api.anthropic.com/v1/messages", 7));
-        assert_eq!((form.context.as_str(), form.response.as_str(), form.vector_store), ("200000", "128000", 0));
+        assert_eq!((form.context.as_str(), form.response.as_str(), form.vector_store), ("1000000", "128000", 0));
         assert!(form.function_calling && form.streaming);
         assert!(!form.vision && !form.web_search && !form.file_search && !form.code_interpreter);
         assert!(!form.thinking && !form.temperature && !form.dynamic);
@@ -1871,5 +1984,167 @@ mod tests {
         assert_eq!(TEMPERATURE_TIP, "Uncheck for models that reject a temperature parameter, such as Anthropic Opus 4.7 and later.");
         assert_eq!([HEADERS_LABEL, HEADER_COLUMN, VALUE_COLUMN], ["Custom headers:", "Header", "Value"]);
         assert_eq!([TEST_CONNECTION, CANCEL, SAVE, INVALID_TITLE], ["Test Connection", "Cancel", "Save", "Invalid Manual AI Model"]);
+    }
+
+    #[test]
+    fn grok_is_its_own_vendor() {
+        assert_eq!(Vendor::XAI.provider_name(), "Grok");
+        assert_eq!(Vendor::XAI.raw(), 6, "appended: settings store the raw value");
+        assert!(Vendor::XAI.has_enterable_key());
+        assert!(Vendor::POPUP_ORDER.contains(&Vendor::XAI) && Vendor::KEY_ORDER.contains(&Vendor::XAI));
+        // A name containing "grok" is Grok's, whatever else is in it; a host under api.x.ai is too.
+        for name in ["grok-4.7", "x-ai/Grok-4.3", "my-GROK-proxy"] {
+            assert_eq!(vendor_for_model_name(name), Some(Vendor::XAI), "{name}");
+            assert_eq!(manual_vendor(Api::ChatCompletions, "https://gw.example/v1/chat/completions", name), Vendor::XAI, "{name}");
+        }
+        for url in ["https://api.x.ai/v1/chat/completions", "https://us.api.x.ai/v1/chat/completions", "https://API.X.AI./v1/chat/completions"] {
+            assert_eq!(manual_vendor(Api::ChatCompletions, url, "m"), Vendor::XAI, "{url}");
+        }
+        // Not under api.x.ai: OpenAI's protocol at an unknown host, as every unrecognized host.
+        for url in ["https://x.ai/v1/chat/completions", "https://api.x.ai.evil.example/v1", "https://evilapi.x.ai/v1"] {
+            assert_eq!(manual_vendor(Api::ChatCompletions, url, "m"), Vendor::OpenAI, "{url}");
+        }
+        // An API names its vendor before any host does.
+        assert_eq!(manual_vendor(Api::Anthropic, "https://api.x.ai/v1/messages", "m"), Vendor::Anthropic);
+        // Grok models take chat completions, so a model of that name is guessed to.
+        assert_eq!(api_for_model(bundled(), "grok-9", Api::Responses.raw()), Api::ChatCompletions.raw());
+        assert_eq!(api_for_model(bundled(), "grok-4.7", Api::Responses.raw()), Api::ChatCompletions.raw());
+        // The default-model popup lists Grok before Ollama, with its recommended model.
+        let g = empty();
+        let (providers, _) = crate::settings_ai::model_items(&g, bundled(), &Default::default());
+        assert_eq!(providers.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>(), ["OpenAI", "Anthropic", "Gemini", "DeepSeek", "Grok", "Ollama"]);
+        let mut grok = empty();
+        select_provider(&mut grok, Vendor::XAI, bundled());
+        assert_eq!((grok.int(ai::VENDOR), grok.string(ai::MODEL).as_str(), grok.int(ai::API)), (6, "grok-4.7", Api::ChatCompletions.raw()));
+        assert_eq!(grok.string(ai::URL), "https://api.x.ai/v1/chat/completions");
+        assert_eq!(effective_vendor(&grok, bundled(), &Default::default()), Vendor::XAI);
+    }
+
+    #[test]
+    fn manual_key_choice_round_trips() {
+        let mut t = Table::new();
+        t.insert(NAME.into(), Value::String("m".into()));
+        t.insert(URL.into(), Value::String("https://gw.example/v1".into()));
+        // A configuration with no stored choice reads as Automatic, which is host-bound.
+        let m = ManualModel::from_table(&t).unwrap();
+        assert_eq!(m.credential, ManualKey::Automatic);
+        assert_eq!(m.to_table().get(CREDENTIAL).and_then(Value::as_str), Some("automatic"), "always stored, Automatic included");
+        for (stored, want) in [
+            ("automatic", ManualKey::Automatic),
+            ("model", ManualKey::Own),
+            ("none", ManualKey::None),
+            ("vendor:2", ManualKey::Vendor(Vendor::OpenAI)),
+            ("vendor:6", ManualKey::Vendor(Vendor::XAI)),
+            // Unknown, hand edited or from a newer build, and a vendor with no enterable key.
+            ("vendor:3", ManualKey::Automatic),
+            ("whatever", ManualKey::Automatic),
+        ] {
+            t.insert(CREDENTIAL.into(), Value::String(stored.into()));
+            assert_eq!(ManualModel::from_table(&t).unwrap().credential, want, "{stored}");
+        }
+        t.insert(CREDENTIAL.into(), Value::Integer(5));
+        assert_eq!(ManualModel::from_table(&t).unwrap().credential, ManualKey::Automatic, "not a string");
+        // The choice survives a round trip, and is part of the model a request sees.
+        let mut m = ManualModel::from_table(&t).unwrap();
+        m.credential = ManualKey::Vendor(Vendor::Anthropic);
+        m.id = "ID-7".into();
+        let back = ManualModel::from_table(&m.to_table()).unwrap();
+        assert_eq!(back.credential, ManualKey::Vendor(Vendor::Anthropic));
+        assert!(back.extra.is_empty(), "the choice is a known key");
+        let request = crate::ai_model::from_manual(&back, bundled());
+        assert_eq!((request.credential, request.config_id.as_deref()), (ManualKey::Vendor(Vendor::Anthropic), Some("ID-7")));
+        // The key typed for a duplicate's original is named by key_source, and is never stored.
+        let copy = duplicate_base(&back);
+        assert_eq!(copy.key_source.as_deref(), Some("ID-7"));
+        assert_ne!(copy.id, "ID-7");
+        assert!(!copy.to_table().contains_key("key_source") && !copy.to_table().contains_key("keySource"));
+    }
+
+    #[test]
+    fn the_api_key_choice_is_validated_and_labelled() {
+        let cat = bundled();
+        let base = default_base(&empty());
+        assert_eq!(base.credential, ManualKey::Automatic, "a new model is host-bound Automatic");
+        let free = |_: &str| false;
+        let good = || {
+            let mut f = EditorForm::from_model(&base, cat);
+            f.url = "https://gw.example/v1/chat/completions".into();
+            f.name = "my-model".into();
+            f
+        };
+        // Its own key needs one typed; whitespace is none.
+        let mut f = good();
+        f.credential = ManualKey::Own;
+        for typed in ["", "  \n"] {
+            f.own_key = KeyText(typed.into());
+            assert_eq!(f.validate(&base, &free).unwrap_err(), MODEL_KEY_REQUIRED);
+        }
+        f.own_key = KeyText(" sk-own ".into());
+        let m = f.validate(&base, &free).expect("valid");
+        assert_eq!(m.credential, ManualKey::Own);
+        assert!(!format!("{f:?}").contains("sk-own"), "the typed key never prints");
+        // Auto-discovery always infers its key, so a leftover choice is not stored.
+        let mut f = good();
+        f.credential = ManualKey::None;
+        f.set_dynamic(true);
+        f.url = "http://gpu.test:11434/api/chat".into();
+        assert_eq!(f.validate(&base, &free).expect("valid").credential, ManualKey::Automatic);
+        let mut f = good();
+        f.credential = ManualKey::Vendor(Vendor::XAI);
+        assert_eq!(f.validate(&base, &free).unwrap().credential, ManualKey::Vendor(Vendor::XAI));
+
+        // The labels and hints are iTerm2's.
+        assert_eq!(
+            [API_KEY_LABEL, OWN_KEY, NO_API_KEY, OWN_KEY_PLACEHOLDER, MODEL_KEY_REQUIRED],
+            ["API key:", "This model\u{2019}s own key", "None", "Key for this model", "Enter this model\u{2019}s API key, or choose a different API key option."]
+        );
+        assert_eq!(
+            [AUTOMATIC_NO_KEY_LOCAL, AUTOMATIC_NO_KEY_UNRECOGNIZED_HOST, AUTOMATIC_NO_KEY],
+            ["Automatic (none for a local endpoint)", "Automatic (none for this endpoint)", "Automatic (none)"]
+        );
+        assert_eq!(vendor_api_key("Grok"), "Grok API key");
+        assert_eq!(automatic_vendor_key("OpenAI"), "Automatic (OpenAI API key)");
+        assert_eq!(url_placeholder(Api::Llama), "Endpoint or server URL, like http://localhost:11434");
+        assert_eq!(url_placeholder(Api::Gemini), "Endpoint URL");
+        assert_eq!(url_placeholder(Api::AppleIntelligence), "Endpoint URL");
+        for api in [Api::ChatCompletions, Api::Responses, Api::Anthropic, Api::DeepSeek, Api::Completions, Api::EarlyO1] {
+            assert_eq!(url_placeholder(api), "Endpoint or base URL, like http://localhost:8000/v1", "{api:?}");
+        }
+    }
+
+    /// A preset points the model at a new endpoint: the headers and key choice made for the old
+    /// one must not follow it, or a local gateway's token and another vendor's key would go to the
+    /// preset's host after Save.
+    #[test]
+    fn a_preset_resets_headers_and_key_choice() {
+        let cat = bundled();
+        let dirty = || {
+            let mut f = EditorForm::from_model(&model("gw-model", "http://localhost:8080/v1/chat/completions", 1), cat);
+            f.headers = vec![("Authorization".into(), "Bearer gateway-token".into())];
+            f.credential = ManualKey::Vendor(Vendor::OpenAI);
+            f.own_key = KeyText("sk-the-old-endpoints-own".into());
+            f
+        };
+        // A catalog preset lives on its vendor's own host: no headers, Automatic, no key typed.
+        let mut f = dirty();
+        apply_catalog_preset(&mut f, cat.named("claude-opus-4-8").unwrap());
+        assert!(f.headers.is_empty());
+        assert_eq!(f.credential, ManualKey::Automatic);
+        assert_eq!(f.own_key, KeyText::default());
+        // A gateway preset has no vendor's key of its own: None, so the person picks the key it
+        // takes, and a None the person had made is never turned into the OpenAI key.
+        for preset in &PROVIDER_PRESETS {
+            let mut f = dirty();
+            apply_provider_preset(&mut f, preset);
+            assert!(f.headers.is_empty(), "{}", preset.name);
+            assert_eq!(f.credential, ManualKey::None, "{}", preset.name);
+            assert_eq!(f.own_key, KeyText::default(), "{}", preset.name);
+        }
+        // Saving after a preset sends nothing the old endpoint had.
+        let mut f = dirty();
+        apply_provider_preset(&mut f, &PROVIDER_PRESETS[3]);
+        f.name = "openai/gpt-4o".into();
+        let saved = f.validate(&default_base(&empty()), &|_: &str| false).expect("valid");
+        assert_eq!((saved.credential, saved.custom_headers.len()), (ManualKey::None, 0));
     }
 }

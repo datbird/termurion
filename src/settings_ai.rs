@@ -10,10 +10,10 @@ use crate::ai_gate;
 use crate::ai_model::{self, Discovered};
 use crate::ai_keys::{self, KeyStore, Keys};
 use crate::ai_models::{self as am, default_endpoint, manual_vendor, EditorForm, ManualModel};
-use crate::ai_policy::{self, KeyPolicy};
+use crate::ai_policy::{self, KeyChoice, KeyPolicy};
 use crate::ai_prompts::{self as ap, Prompt};
 use crate::ai_test_conn::{self as tc, Tester};
-use crate::ai_settings::{self as ai, Api, Vendor};
+use crate::ai_settings::{self as ai, Api, ManualKey, Vendor};
 use crate::globals::Globals;
 use crate::pwm::Secret;
 
@@ -40,6 +40,8 @@ pub enum AiRequest {
     Alert(ai_gate::Alert),
     /// Build the tester for this probe into `State::tester`.
     BuildTester(tc::Probe),
+    /// Start Fetch Models for an API with a `/models` listing into `State::lister`.
+    BuildLister(ad::ListRequest),
 }
 
 /// The Ollama probe sheet (`G:3055-3104`): the default in effect before Ollama was picked,
@@ -88,6 +90,8 @@ pub struct State {
     pub tester: Option<Tester>,
     /// The key prompt's answer for the running test (None: refused), taken by the next frame.
     pub test_key: Option<Option<Secret>>,
+    /// Fetch Models listing a server's models by `/models`; the editor's frames poll it.
+    pub lister: Option<ad::ModelList>,
 }
 
 impl State {
@@ -104,6 +108,7 @@ impl State {
         self.probing.is_some()
             || (!waits_for_key && (self.tester.is_some() || self.editor.as_ref().is_some_and(|e| e.testing)))
             || self.editor.as_ref().is_some_and(|e| e.fetching.is_some())
+            || self.lister.is_some()
     }
 }
 
@@ -152,8 +157,11 @@ struct Editor {
     alert: Option<(String, String, u64)>,
     /// The URL the auto-discovery Model popup was last built for; a change clears the choice.
     popup_url: Option<String>,
-    /// Test Connection runs: the button reads "Testing\u{2026}" and is disabled.
+    /// Test Connection runs: the button reads "Stop Test" and stops it.
     testing: bool,
+    /// Whether Fetch Models is the `/models` listing (its answer comes from `State::lister`),
+    /// not the Ollama refresh the App answers through `State::probe`.
+    listing: bool,
 }
 
 impl Editor {
@@ -173,12 +181,17 @@ impl Editor {
             alert: None,
             popup_url: None,
             testing: false,
+            listing: false,
         }
     }
 
     /// Fetch or Refresh Models' answer (`G:1355-1425`): Refresh reports the count or that the
     /// server was not reached; Fetch offers the names or says why there are none.
     fn take_answer(&mut self, o: Outcome, found: &Discovered, now: u64) {
+        // A `/models` listing is answered by `State::lister`, never by the Ollama refresh.
+        if self.listing {
+            return;
+        }
         let Some((dynamic, url, headers)) = self.fetching.take() else { return };
         let (title, text) = if dynamic {
             if o.failed {
@@ -241,20 +254,87 @@ pub fn manual_title(model: &str, provider: &str) -> String {
     format!("Manual: {model} \u{2014} {provider}")
 }
 
-/// The model editor's key hint (`G:975-1008`), from the form as a request would read it: a local
-/// endpoint never receives a key; a vendor with an enterable key authorizes with it; else none.
-pub fn editor_key_hint(form: &EditorForm) -> String {
-    let api = Api::from_raw_or_chat(form.api);
-    let url = form.url.trim();
-    if ai_policy::key_policy(url, api) == KeyPolicy::LocalEndpoint {
-        return SELF_HOSTED.to_string();
+pub const NO_KEY_SELECTED: &str = "No API key is sent. If the endpoint requires authentication, use a custom header.";
+pub const MODEL_KEY_MISSING: &str = "No API key has been entered for this model yet.";
+pub const MODEL_KEY: &str = "Authorizes with the API key entered for this model.";
+pub const UNRECOGNIZED_HOST: &str = "No API key is sent automatically, since this endpoint is not run by the model\u{2019}s provider. Choose the key it needs, or use a custom header.";
+
+/// The hint that says which key authorizes a model, shared by the main AI panel and the manual
+/// model editor so the two never describe the same model differently (`iTermAIKeyHint`). `vendor`
+/// is the vendor whose stored key would be used (the chosen one for `ManualKey::Vendor`, else the
+/// inferred one). `local` and `unrecognized` apply only to Automatic, the one choice that holds a
+/// key back from a local endpoint or from a host that is not the vendor's own. With
+/// `report_missing`, a key that has not been entered is called out using `key_set`.
+pub fn key_hint_text(kind: ManualKey, vendor: Vendor, local: bool, unrecognized: bool, report_missing: bool, key_set: bool) -> String {
+    match kind {
+        ManualKey::None => return NO_KEY_SELECTED.to_string(),
+        ManualKey::Own if report_missing && !key_set => return MODEL_KEY_MISSING.to_string(),
+        ManualKey::Own => return MODEL_KEY.to_string(),
+        ManualKey::Automatic if local => return SELF_HOSTED.to_string(),
+        ManualKey::Automatic if unrecognized => return UNRECOGNIZED_HOST.to_string(),
+        ManualKey::Automatic | ManualKey::Vendor(_) => {}
     }
-    let v = manual_vendor(api, url, &form.name);
-    if v.has_enterable_key() {
-        authorizes(v.provider_name())
+    if !vendor.has_enterable_key() {
+        // No key can be configured: self-hosted (Ollama) or Apple Intelligence.
+        return NO_KEY_USED.to_string();
+    }
+    if report_missing && !key_set {
+        return no_key_yet(vendor.provider_name());
+    }
+    authorizes(vendor.provider_name())
+}
+
+/// What Automatic does for an endpoint: the vendor it resolves to, and whether it sends nothing
+/// there because the endpoint is local or is not the vendor's own host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AutomaticKey {
+    pub vendor: Vendor,
+    pub local: bool,
+    pub unrecognized: bool,
+}
+
+/// The same rule a request applies (`ai_policy::key_policy`), for a form's URL, API and name.
+pub fn automatic_key(url: &str, api: Api, name: &str) -> AutomaticKey {
+    let url = ai_policy::complete_scheme(url.trim());
+    let vendor = manual_vendor(api, &url, name.trim());
+    let policy = ai_policy::key_policy(&url, api, KeyChoice::automatic(vendor));
+    AutomaticKey { vendor, local: policy == KeyPolicy::LocalEndpoint, unrecognized: policy == KeyPolicy::UnrecognizedHost }
+}
+
+/// The API key popup's Automatic title: it shows what Automatic resolves to, so a wrong guess is
+/// visible before the first request.
+pub fn automatic_title(a: AutomaticKey) -> String {
+    if a.local {
+        am::AUTOMATIC_NO_KEY_LOCAL.to_string()
+    } else if a.unrecognized {
+        am::AUTOMATIC_NO_KEY_UNRECOGNIZED_HOST.to_string()
+    } else if !a.vendor.has_enterable_key() {
+        am::AUTOMATIC_NO_KEY.to_string()
     } else {
-        NO_KEY_USED.to_string()
+        am::automatic_vendor_key(a.vendor.provider_name())
     }
+}
+
+/// The API key popup's title for a choice.
+pub fn credential_title(k: ManualKey, automatic: AutomaticKey) -> String {
+    match k {
+        ManualKey::Automatic => automatic_title(automatic),
+        ManualKey::Vendor(v) => am::vendor_api_key(v.provider_name()),
+        ManualKey::Own => am::OWN_KEY.to_string(),
+        ManualKey::None => am::NO_API_KEY.to_string(),
+    }
+}
+
+/// The model editor's key hint (`G:975-1008`), from the form as a request would read it. It never
+/// reports a missing key. Auto-discovery turns the popup off, where the key is always inferred.
+pub fn editor_key_hint(form: &EditorForm) -> String {
+    let a = automatic_key(&form.url, Api::from_raw_or_chat(form.api), &form.name);
+    let kind = if form.dynamic { ManualKey::Automatic } else { form.credential };
+    let vendor = match kind {
+        ManualKey::Vendor(v) => v,
+        _ => a.vendor,
+    };
+    key_hint_text(kind, vendor, a.local, a.unrecognized, false, true)
 }
 
 /// The preset popup's title for a tag (`G:696-717`): Custom, a catalog preset's name, or a
@@ -294,6 +374,7 @@ fn registration_facts(v: Vendor) -> [&'static str; 4] {
         Vendor::Anthropic => ["https://console.anthropic.com/login", "https://console.anthropic.com/settings/keys", "", "Claude"],
         Vendor::DeepSeek => ["https://chat.deepseek.com/sign_up", "https://platform.deepseek.com/api_keys", "", "Deep Seek"],
         Vendor::Gemini => ["https://aistudio.google.com/prompts/new_chat", "https://aistudio.google.com/app/api-keys", "", "Gemini"],
+        Vendor::XAI => ["https://console.x.ai/", "https://console.x.ai/team/default/api-keys", "", "Grok"],
         // Never shown for Apple Intelligence (no key); harmless placeholders keep the match whole.
         Vendor::Apple => ["https://support.apple.com/apple-intelligence", "https://support.apple.com/apple-intelligence", "", "Apple Intelligence"],
     }
@@ -454,10 +535,12 @@ pub fn pick_budget(g: &mut Globals, p: &OllamaPickers, i: usize) {
 }
 
 /// The line under the popup saying which key authorizes the shown model (`G:3306-3358`).
-/// None for the Ollama vendor, whose Regular and Budget pickers take the space; a manual model
-/// at a local endpoint never receives a key; otherwise the vendor's key, set or not, or no key
-/// at all.
-pub fn key_hint(g: &Globals, shown: &str, catalog: &Catalog, found: &Discovered, key_set: &dyn Fn(Vendor) -> bool) -> Option<String> {
+/// None for the Ollama vendor, whose Regular and Budget pickers take the space. Whether a key is
+/// set comes from the key cache alone (`Keys::presence`), never from the credential store:
+/// Settings draws this every frame, and a read of a store that has to prompt (a denied read is not
+/// cached) would prompt on each. Until a chat, a test or the Manage AI API Keys dialog reads the
+/// key, the hint names it without claiming it is missing.
+pub fn key_hint(g: &Globals, shown: &str, catalog: &Catalog, found: &Discovered, keys: &Keys) -> Option<String> {
     let manual = manual_named(g, shown, catalog, found);
     let vendor = match (shown.strip_prefix(PROVIDER_PREFIX), &manual) {
         (Some(raw), _) => raw.parse().ok().and_then(Vendor::from_raw),
@@ -468,14 +551,24 @@ pub fn key_hint(g: &Globals, shown: &str, catalog: &Catalog, found: &Discovered,
     if manual.is_none() && vendor == Some(Vendor::Llama) {
         return None;
     }
-    if manual.as_ref().is_some_and(|m| ai_policy::key_policy(&m.url, m.api) == KeyPolicy::LocalEndpoint) {
-        return Some(SELF_HOSTED.to_string());
-    }
-    Some(match vendor.filter(|v| v.has_enterable_key()) {
-        Some(v) if key_set(v) => authorizes(v.provider_name()),
-        Some(v) => no_key_yet(v.provider_name()),
-        None => NO_KEY_USED.to_string(),
-    })
+    let Some(vendor) = vendor else {
+        return Some(NO_KEY_USED.to_string());
+    };
+    let (kind, vendor, local, unrecognized, presence) = match &manual {
+        Some(m) => {
+            let a = automatic_key(&m.url, m.api, &m.name);
+            match m.credential {
+                ManualKey::Own => (m.credential, vendor, false, false, m.config_id.as_deref().map_or(ai_keys::Presence::Absent, |id| keys.model_presence(id))),
+                ManualKey::Vendor(v) => (m.credential, v, false, false, keys.presence(v)),
+                ManualKey::None => (m.credential, vendor, false, false, ai_keys::Presence::Present),
+                ManualKey::Automatic if a.local || a.unrecognized => (m.credential, vendor, a.local, a.unrecognized, ai_keys::Presence::Present),
+                ManualKey::Automatic => (m.credential, vendor, false, false, keys.presence(vendor)),
+            }
+        }
+        None => (ManualKey::Automatic, vendor, false, false, keys.presence(vendor)),
+    };
+    let report_missing = presence != ai_keys::Presence::Unknown;
+    Some(key_hint_text(kind, vendor, local, unrecognized, report_missing, presence == ai_keys::Presence::Present))
 }
 
 /// Which General controls take input (`G:3285-3297`).
@@ -509,21 +602,29 @@ pub fn requests_text(g: &Globals, catalog: &Catalog, found: &Discovered) -> Stri
 /// a "Missing Information" alert), then the consent gate for the probe's own endpoint: anything
 /// but Pass asks the App to show the gate's alert, and the test does not start (after Allow the
 /// person presses again, Decision 16); otherwise the App builds the tester.
-pub fn test_click(g: &Globals, form: &EditorForm, found: &Discovered) -> Result<AiRequest, (&'static str, &'static str)> {
+pub fn test_click(g: &Globals, form: &EditorForm, found: &Discovered) -> Result<AiRequest, (&'static str, String)> {
     let url = form.url.trim().to_string();
     let headers = form.named_headers();
     let cached = if form.dynamic { ad::names_at(found, &url, &headers).into_iter().next() } else { None };
     let chosen = if form.dynamic { form.selected.trim() } else { form.name.trim() };
     if let Some(text) = tc::missing(chosen, &url, form.dynamic, cached.as_deref()) {
-        return Err((tc::MISSING_TITLE, text));
+        return Err((tc::MISSING_TITLE, text.to_string()));
+    }
+    // The request leaves out a header that is not valid, so a test that succeeded without it
+    // would mislead: refused as Save refuses it (QA F-248).
+    if let Some(text) = am::headers_failure(&form.headers) {
+        return Err((am::INVALID_TITLE, text));
     }
     // A URL with no host sends nothing, so it needs no gate (whose refusal would name the
-    // default model): "The URL is not valid." at once, as iTerm2's test ends.
-    if crate::ai_policy::host_of(&url).is_none() {
-        return Err((tc::FAILED_TITLE, tc::BAD_URL));
+    // default model): "The URL is not valid." at once, as iTerm2's test ends. A scheme-less
+    // `host:port` is taken as http, as chat reads it.
+    if crate::ai_policy::host_of(&ai_policy::complete_scheme(&url)).is_none() {
+        return Err((tc::FAILED_TITLE, tc::BAD_URL.to_string()));
     }
     let name = if chosen.is_empty() { cached.unwrap_or_default() } else { chosen.to_string() };
-    let probe = tc::Probe { name, url, api: Api::from_raw_or_chat(form.api), function_calling: form.function_calling, supports_temperature: form.temperature, headers };
+    // Auto-discovery always infers its key.
+    let credential = if form.dynamic { ManualKey::Automatic } else { form.credential };
+    let probe = tc::Probe { name, url, api: Api::from_raw_or_chat(form.api), function_calling: form.function_calling, supports_temperature: form.temperature, headers, credential };
     Ok(match ai_gate::alert(&ai_gate::check_endpoint(g, Some(&tc::endpoint(&probe)))) {
         Some(alert) => AiRequest::Alert(alert),
         None => AiRequest::BuildTester(probe),
@@ -545,6 +646,13 @@ fn drive_test(st: &mut State, g: &Globals, now: u64) {
         st.test_key = None;
         return;
     };
+    // Stop Test: the editor's button ended the test (or the editor was closed, above); a tester
+    // the App built after that is dropped unsent.
+    if !e.testing {
+        st.tester = None;
+        st.test_key = None;
+        return;
+    }
     let outcome = if !t.started() {
         // One request for the App per frame: a start that needs a key waits for a free slot.
         if st.pending.is_some() {
@@ -558,7 +666,12 @@ fn drive_test(st: &mut State, g: &Globals, now: u64) {
             e.testing = false;
             return;
         };
-        let stored = keys().get(endpoint.vendor, &mut *ai_keys::system_store());
+        // The key a real request would carry: a model's own key is the one typed in the editor
+        // (it may not be saved yet), any other the stored key of the vendor it names.
+        let stored = match t.model().credential {
+            ManualKey::Own => e.form.own_key.trimmed().map(|k| Secret::new(k.to_string())),
+            _ => keys().for_model(t.model(), &mut *ai_keys::system_store()),
+        };
         let o = t.start(proof, stored.as_ref());
         if let Some(v) = t.needs_key() {
             st.pending = Some(AiRequest::AskKey(v, tc::endpoint(t.probe())));
@@ -774,9 +887,9 @@ fn general(ui: &mut egui::Ui, g: &mut Globals, st: &mut State) -> bool {
                 changed |= ollama_picker_rows(ui, g, &st.found, on.rest);
             } else {
                 let shown = shown_identifier(g, catalog, &st.found);
-                let store = std::cell::RefCell::new(ai_keys::system_store());
-                let key_set = |v: Vendor| keys().is_set(v, &mut **store.borrow_mut());
-                if let Some(hint) = key_hint(g, &shown, catalog, &st.found, &key_set) {
+                // The cache only: opening Settings reads no secret.
+                let hint = key_hint(g, &shown, catalog, &st.found, &keys());
+                if let Some(hint) = hint {
                     ui.add(egui::Label::new(egui::RichText::new(hint.as_str()).weak()).truncate()).on_hover_text(hint);
                 }
             }
@@ -833,6 +946,7 @@ fn general(ui: &mut egui::Ui, g: &mut Globals, st: &mut State) -> bool {
         st.pending = Some(request);
     }
     drive_test(st, g, now);
+    drive_list(st, now);
     if let Some(p) = &st.probing {
         let canceled = probe_modal(ui.ctx(), p.opened);
         let answer = if canceled { Some(Probe::Restore) } else { st.probe.take().map(|o| ad::probe_outcome(&o, false)) };
@@ -1079,10 +1193,23 @@ fn sheet_modal(ctx: &egui::Context, g: &mut Globals, sh: &mut Sheet, editor: &mu
     let now = ctx.cumulative_frame_nr();
     match act {
         Some(SheetAct::Add) => *editor = Some(Editor::new(am::default_base(g), None, catalog, now)),
-        Some(SheetAct::Edit(i)) if i < sh.models.len() => *editor = Some(Editor::new(sh.models[i].clone(), Some(i), catalog, now)),
-        Some(SheetAct::Duplicate(i)) if i < sh.models.len() => *editor = Some(Editor::new(am::duplicate_base(&sh.models[i]), None, catalog, now)),
+        Some(SheetAct::Edit(i)) if i < sh.models.len() => {
+            let mut e = Editor::new(sh.models[i].clone(), Some(i), catalog, now);
+            prefill_own_key(&mut e);
+            *editor = Some(e);
+        }
+        Some(SheetAct::Duplicate(i)) if i < sh.models.len() => {
+            let mut e = Editor::new(am::duplicate_base(&sh.models[i]), None, catalog, now);
+            prefill_own_key(&mut e);
+            *editor = Some(e);
+        }
         Some(SheetAct::Delete(i)) => {
+            let gone = sh.models.get(i).filter(|m| m.credential == ManualKey::Own).map(|m| m.id.clone());
             sh.selected = am::delete_row(g, &mut sh.models, i, catalog);
+            // A deleted model's own key goes with it.
+            if let Some(id) = gone {
+                let _ = keys().model_set(&id, None, &mut *ai_keys::system_store());
+            }
             changed = true;
         }
         Some(SheetAct::Default(i)) => {
@@ -1119,6 +1246,68 @@ fn editor_label(ui: &mut egui::Ui, text: &str) {
 
 /// The editor's field column width (`G:662-664`).
 const FIELD_WIDTH: f32 = 400.0;
+
+/// What Fetch Models sends for this form: the URL and headers, and the key a chat request would
+/// carry, with no prompt (a missing key is fine for the many servers whose listing is public).
+fn list_request(form: &EditorForm, url: &str, headers: &[(String, String)], api: Api) -> ad::ListRequest {
+    let full = ai_policy::complete_scheme(url);
+    let name = form.name.trim();
+    let mut m = ai_model::model(name, &full, api, manual_vendor(api, &full, name), 0, 0, std::collections::BTreeSet::new());
+    m.credential = form.credential;
+    let mut stored = |v: Vendor| keys().get(v, &mut *ai_keys::system_store()).map(|k| k.expose().to_string());
+    let key = ad::listing_key(&m, form.own_key.trimmed(), &mut stored);
+    ad::ListRequest { endpoint: url.to_string(), api, headers: headers.to_vec(), key }
+}
+
+/// Keeps the key a model uses by itself in the credential store under its id, never in settings:
+/// writes the typed key when the model uses its own, and removes a key the model stopped using. A
+/// failed delete of a key that was never there to remove does not stop a Save.
+fn save_own_key(m: &ManualModel, typed: &am::KeyText, was_own: bool) -> Result<(), String> {
+    if m.credential == ManualKey::Own {
+        let key = typed.trimmed().map(|k| Secret::new(k.to_string()));
+        return keys().model_set(&m.id, key.as_ref(), &mut *ai_keys::system_store()).map_err(|e| format!("The API key was not saved: {e}"));
+    }
+    if was_own {
+        let _ = keys().model_set(&m.id, None, &mut *ai_keys::system_store());
+    }
+    Ok(())
+}
+
+/// A model's own key typed into its editor, read from the store when the editor opens on a model
+/// that uses one (a duplicate starts from its original's key). Only an Edit or Duplicate the person
+/// asked for reads the store; opening Settings does not.
+fn prefill_own_key(e: &mut Editor) {
+    if e.base.credential != ManualKey::Own {
+        return;
+    }
+    let source = e.base.key_source.clone().or_else(|| Some(e.base.id.clone()).filter(|id| !id.is_empty()));
+    if let Some(id) = source {
+        let key = keys().model_get(&id, &mut *ai_keys::system_store());
+        e.form.own_key = am::KeyText(key.map(|k| k.expose().to_string()).unwrap_or_default());
+    }
+}
+
+/// Polls Fetch Models' `/models` request each frame (`G:1895-1914`): the names offer themselves
+/// for the Model field, a failure shows under "Could Not Fetch Models". Closing the editor drops
+/// the request, which stops it.
+fn drive_list(st: &mut State, now: u64) {
+    let Some(l) = st.lister.as_mut() else { return };
+    let Some(e) = st.editor.as_mut().filter(|e| e.fetching.is_some() && e.listing) else {
+        st.lister = None;
+        return;
+    };
+    let Some(answer) = l.poll() else { return };
+    st.lister = None;
+    e.fetching = None;
+    e.listing = false;
+    match answer {
+        Err(text) => e.alert = Some((ad::FETCH_FAILED_TITLE.to_string(), text, now)),
+        // Auto-discovery turned on while the fetch ran: its popup replaced the Model field, so a
+        // menu filling that hidden field would do nothing.
+        Ok(_) if e.form.dynamic => {}
+        Ok(names) => e.menu = Some(names),
+    }
+}
 
 /// The model editor (`G:645-1640`). None while open; Some(None) on Cancel; Some(Some(model))
 /// when Save passed its checks. Test Connection hands its request to the App (`test_click`).
@@ -1208,23 +1397,46 @@ fn editor_modal(ctx: &egui::Context, g: &Globals, e: &mut Editor, models: &[Manu
                 } else {
                     am::FETCH_MODELS
                 };
-                if ui.add_enabled(e.fetching.is_none(), egui::Button::new(fetch).min_size(egui::vec2(130.0, 0.0))).clicked() {
+                // It needs a lister for the API: Ollama's native one or the `/models` listing.
+                // Gemini has neither.
+                let api = Api::from_raw_or_chat(form.api);
+                let can_list = api == Api::Llama || ad::lists_models(api);
+                if ui.add_enabled(e.fetching.is_none() && can_list, egui::Button::new(fetch).min_size(egui::vec2(130.0, 0.0))).clicked() {
                     // `G:1347-1425`: the URL is required; the App asks the server, forced so a
-                    // background refresh cannot swallow this one.
+                    // background refresh cannot swallow this one. Only this click asks: nothing
+                    // lists models on a timer or at startup.
                     let url = form.url.trim().to_string();
                     if url.is_empty() {
                         e.alert = Some((ad::MISSING_URL_TITLE.to_string(), ad::MISSING_URL_BODY.to_string(), now));
                     } else {
                         let headers = form.named_headers();
-                        e.request = Some(AiRequest::Discover { endpoint: url.clone(), headers: headers.clone(), force: true });
-                        e.fetching = Some((form.dynamic, url, headers));
+                        if form.dynamic || api == Api::Llama {
+                            e.listing = false;
+                            e.request = Some(AiRequest::Discover { endpoint: url.clone(), headers: headers.clone(), force: true });
+                            e.fetching = Some((form.dynamic, url, headers));
+                        } else {
+                            // The listing sends the key and headers to this host, so it asks the
+                            // same consent Test Connection does; a closed gate asks and starts
+                            // nothing.
+                            let full = ai_policy::complete_scheme(&url);
+                            let name = form.name.trim().to_string();
+                            let endpoint = am::Endpoint { vendor: manual_vendor(api, &full, &name), model: name, url: full, api, custom_headers: headers.clone() };
+                            match ai_gate::alert(&ai_gate::check_endpoint(g, Some(&endpoint))) {
+                                Some(alert) => e.request = Some(AiRequest::Alert(alert)),
+                                None => {
+                                    e.listing = true;
+                                    e.request = Some(AiRequest::BuildLister(list_request(form, &url, &headers, api)));
+                                    e.fetching = Some((false, url, headers));
+                                }
+                            }
+                        }
                     }
                 }
             });
             ui.end_row();
 
             editor_label(ui, am::URL_LABEL);
-            crate::settings_keys::field(ui, egui::TextEdit::singleline(&mut form.url).desired_width(FIELD_WIDTH));
+            crate::settings_keys::field(ui, egui::TextEdit::singleline(&mut form.url).hint_text(am::url_placeholder(Api::from_raw_or_chat(form.api))).desired_width(FIELD_WIDTH));
             ui.end_row();
 
             editor_label(ui, am::API_LABEL);
@@ -1234,6 +1446,31 @@ fn editor_modal(ctx: &egui::Context, g: &Globals, e: &mut Editor, models: &[Manu
                         ui.selectable_value(&mut form.api, api.raw(), api.title());
                     }
                 });
+            });
+            ui.end_row();
+
+            // Which key to send. Automatic keeps the inference from the API, URL and model name,
+            // and sends a vendor's key only to that vendor's own host; the person can pick one
+            // explicitly, for a gateway whose model names mention another vendor.
+            editor_label(ui, am::API_KEY_LABEL);
+            ui.horizontal(|ui| {
+                let automatic = automatic_key(&form.url, Api::from_raw_or_chat(form.api), &form.name);
+                let shown = if form.dynamic { ManualKey::Automatic } else { form.credential };
+                ui.add_enabled_ui(!form.dynamic, |ui| {
+                    egui::ComboBox::from_id_salt("ai-model-key").selected_text(credential_title(shown, automatic)).show_ui(ui, |ui| {
+                        ui.selectable_value(&mut form.credential, ManualKey::Automatic, automatic_title(automatic));
+                        ui.separator();
+                        for v in Vendor::KEY_ORDER {
+                            ui.selectable_value(&mut form.credential, ManualKey::Vendor(v), am::vendor_api_key(v.provider_name()));
+                        }
+                        ui.separator();
+                        ui.selectable_value(&mut form.credential, ManualKey::Own, am::OWN_KEY);
+                        ui.selectable_value(&mut form.credential, ManualKey::None, am::NO_API_KEY);
+                    });
+                });
+                if shown == ManualKey::Own {
+                    crate::settings_keys::field(ui, egui::TextEdit::singleline(&mut form.own_key.0).password(true).hint_text(am::OWN_KEY_PLACEHOLDER).desired_width(FIELD_WIDTH - 220.0));
+                }
             });
             ui.end_row();
 
@@ -1314,13 +1551,19 @@ fn editor_modal(ctx: &egui::Context, g: &Globals, e: &mut Editor, models: &[Manu
         let (enter, escape) = modal_keys(ui, e.opened, &[]);
         ui.horizontal(|ui| {
             // `G:1497-1510`: disabled with a spinner while the test runs.
-            let title = if e.testing { tc::TESTING } else { am::TEST_CONNECTION };
-            if ui.add_enabled(!e.testing, egui::Button::new(title).min_size(egui::vec2(150.0, 30.0))).clicked() {
-                match test_click(g, &e.form, found) {
-                    Err((title, text)) => e.alert = Some((title.to_string(), text.to_string(), now)),
-                    Ok(request) => {
-                        e.testing = matches!(request, AiRequest::BuildTester(_));
-                        e.request = Some(request);
+            // A test against an unresponsive server lasts as long as the AI timeout, so while one
+            // runs the button stops it instead of going dead.
+            let title = if e.testing { tc::STOP_TEST } else { am::TEST_CONNECTION };
+            if ui.add(egui::Button::new(title).min_size(egui::vec2(150.0, 30.0))).clicked() {
+                if e.testing {
+                    e.testing = false;
+                } else {
+                    match test_click(g, &e.form, found) {
+                        Err((title, text)) => e.alert = Some((title.to_string(), text, now)),
+                        Ok(request) => {
+                            e.testing = matches!(request, AiRequest::BuildTester(_));
+                            e.request = Some(request);
+                        }
                     }
                 }
             }
@@ -1337,7 +1580,10 @@ fn editor_modal(ctx: &egui::Context, g: &Globals, e: &mut Editor, models: &[Manu
                 } else if save || (enter && !blocked) {
                     let taken = |name: &str| models.iter().enumerate().any(|(i, m)| Some(i) != e.editing && m.name == name);
                     match e.form.validate(&e.base, &taken) {
-                        Ok(m) => out = Some(Some(m)),
+                        Ok(m) => match save_own_key(&m, &e.form.own_key, e.base.credential == ManualKey::Own) {
+                            Ok(()) => out = Some(Some(m)),
+                            Err(msg) => e.failure = Some(msg),
+                        },
                         Err(msg) => e.failure = Some(msg),
                     }
                 }
@@ -1636,7 +1882,7 @@ mod tests {
         let mut g = with_models(&[manual("llama3", LLAMA3_URL, 5), manual("b", B_URL, 2), dynamic]);
         let none = Discovered::default();
         let (providers, manuals) = model_items(&g, cat, &none);
-        assert_eq!(providers, pairs(&[("provider:2", "OpenAI"), ("provider:4", "Anthropic"), ("provider:1", "Gemini"), ("provider:0", "DeepSeek"), ("provider:3", "Ollama")]));
+        assert_eq!(providers, pairs(&[("provider:2", "OpenAI"), ("provider:4", "Anthropic"), ("provider:1", "Gemini"), ("provider:0", "DeepSeek"), ("provider:6", "Grok"), ("provider:3", "Ollama")]));
         assert_eq!(manuals, pairs(&[("manual:llama3", "Manual: llama3 \u{2014} Ollama"), ("manual:b", "Manual: b \u{2014} OpenAI")]), "a dynamic entry lists nothing before discovery");
 
         assert_eq!(stored_identifier(&g), "provider:2");
@@ -1672,7 +1918,7 @@ mod tests {
         assert!(g.bool(crate::ai_settings::FEATURE_FUNCTION_CALLING) && g.bool(crate::ai_settings::FEATURE_STREAMING));
         let resolved = crate::ai_model::configured(&g, cat, &found).expect("a model");
         assert_eq!((resolved.name.as_str(), resolved.url.as_str()), ("qwen3", server));
-        assert_eq!(key_hint(&g, "manual:qwen3", cat, &found, &|_| false).as_deref(), Some("No API key is used."));
+        assert_eq!(key_hint(&g, "manual:qwen3", cat, &found, &Keys::default()).as_deref(), Some("No API key is used."));
         // Settings, the gate and the request name the same host for a dynamic default, even with
         // other usable entries ahead of it.
         assert_eq!(requests_text(&g, cat, &found), "Requests go to server.example (Ollama). Termurion asks before the first one.");
@@ -1792,6 +2038,7 @@ mod tests {
             function_calling: false,
             supports_temperature: true,
             headers: Vec::new(),
+            credential: ManualKey::Automatic,
         };
         let wire = crate::ai_turn::Wire { token_limit: 128000, response_limit: 8192, zdr: false, ollama_num_ctx: 0, ollama_keep_alive: "30m".into() };
         let options = Options { idle: std::time::Duration::from_secs(5), proxy: Proxy::Off };
@@ -1833,18 +2080,137 @@ mod tests {
         assert_eq!(shown_identifier(&g, cat, &Discovered::default()), "manual:llama3", "a matching default shows itself");
     }
 
+    /// A store that fails the test when read: nothing the settings window draws may reach it.
+    struct NoReads;
+
+    impl KeyStore for NoReads {
+        fn read(&mut self, target: &str) -> Result<Option<Secret>, String> {
+            panic!("opening Settings read the credential store ({target})")
+        }
+        fn write(&mut self, _: &str, _: &str, _: &Secret) -> Result<(), String> {
+            Ok(())
+        }
+        fn delete(&mut self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    /// A cache that knows these vendors have a key and these have none, with no store read.
+    fn warmed(set: &[Vendor], absent: &[Vendor]) -> Keys {
+        let mut k = Keys::default();
+        for v in set {
+            k.set(*v, &Secret::new("k".into()), &mut NoReads).unwrap();
+        }
+        for v in absent {
+            k.set(*v, &Secret::new(String::new()), &mut NoReads).unwrap();
+        }
+        k
+    }
+
     #[test]
     fn key_hint_follows_iterm2() {
         let cat = bundled();
+        let none = Discovered::default();
         let g = with_models(&[manual("llama3", LLAMA3_URL, 5), manual("b", B_URL, 2), manual("remote", "https://example.com/v1", 5)]);
-        let anthropic_set = |v: Vendor| v == Vendor::Anthropic;
-        let none_set = |_: Vendor| false;
-        assert_eq!(key_hint(&g, "provider:4", cat, &Discovered::default(), &anthropic_set).as_deref(), Some("Authorizes with your Anthropic API key."));
-        assert_eq!(key_hint(&g, "provider:4", cat, &Discovered::default(), &none_set).as_deref(), Some("No Anthropic API key is set yet."));
-        assert_eq!(key_hint(&g, "provider:3", cat, &Discovered::default(), &none_set), None, "12b puts the Regular and Budget pickers there");
-        assert_eq!(key_hint(&g, "manual:llama3", cat, &Discovered::default(), &none_set).as_deref(), Some("No API key is sent to a local endpoint. If it requires authentication, use a custom header."));
-        assert_eq!(key_hint(&g, "manual:b", cat, &Discovered::default(), &anthropic_set).as_deref(), Some("No OpenAI API key is set yet."));
-        assert_eq!(key_hint(&g, "manual:remote", cat, &Discovered::default(), &none_set).as_deref(), Some("No API key is used."));
+        let anthropic_set = warmed(&[Vendor::Anthropic], &[]);
+        let none_set = warmed(&[], &[Vendor::Anthropic, Vendor::OpenAI]);
+        assert_eq!(key_hint(&g, "provider:4", cat, &none, &anthropic_set).as_deref(), Some("Authorizes with your Anthropic API key."));
+        assert_eq!(key_hint(&g, "provider:4", cat, &none, &none_set).as_deref(), Some("No Anthropic API key is set yet."));
+        assert_eq!(key_hint(&g, "provider:6", cat, &none, &none_set).as_deref(), Some("Authorizes with your Grok API key."), "Grok's key is not read yet");
+        assert_eq!(key_hint(&g, "provider:6", cat, &none, &warmed(&[], &[Vendor::XAI])).as_deref(), Some("No Grok API key is set yet."));
+        assert_eq!(key_hint(&g, "provider:3", cat, &none, &none_set), None, "12b puts the Regular and Budget pickers there");
+        assert_eq!(key_hint(&g, "manual:llama3", cat, &none, &none_set).as_deref(), Some("No API key is sent to a local endpoint. If it requires authentication, use a custom header."));
+        // An OpenAI-protocol model at a host that is not OpenAI's gets no automatic key, so the hint says
+        // so rather than promising the OpenAI key.
+        assert_eq!(key_hint(&g, "manual:b", cat, &none, &anthropic_set).as_deref(), Some(UNRECOGNIZED_HOST));
+        assert_eq!(key_hint(&g, "manual:remote", cat, &none, &none_set).as_deref(), Some("No API key is used."));
+    }
+
+    /// Settings draws the key hint every frame, and a denied credential-store read is not cached, so
+    /// reading it there would prompt on each: the hint comes from the cache alone.
+    #[test]
+    fn opening_settings_reads_no_secret() {
+        let cat = bundled();
+        let none = Discovered::default();
+        let cold = Keys::default();
+        for v in Vendor::KEY_ORDER {
+            assert_eq!(cold.presence(v), ai_keys::Presence::Unknown, "{v:?}");
+        }
+        assert_eq!(cold.model_presence("any-id"), ai_keys::Presence::Unknown);
+        // A cold cache names the key without claiming it is missing, for every provider and model.
+        let mut own = manual("own", "https://gw.example/v1", 1);
+        own.credential = ManualKey::Own;
+        own.id = "ID-OWN".into();
+        let mut chosen = manual("chosen", "https://gw.example/v1", 1);
+        chosen.credential = ManualKey::Vendor(Vendor::XAI);
+        let mut gw = manual("gw", "https://gw.example/v1", 1);
+        gw.credential = ManualKey::Automatic;
+        let g = with_models(&[own, chosen, gw]);
+        for v in Vendor::KEY_ORDER {
+            let hint = key_hint(&g, &format!("provider:{}", v.raw()), cat, &none, &cold).expect("a hint");
+            assert_eq!(hint, authorizes(v.provider_name()), "{v:?}");
+        }
+        assert_eq!(key_hint(&g, "manual:own", cat, &none, &cold).as_deref(), Some(MODEL_KEY));
+        assert_eq!(key_hint(&g, "manual:chosen", cat, &none, &cold).as_deref(), Some("Authorizes with your Grok API key."));
+        assert_eq!(key_hint(&g, "manual:gw", cat, &none, &cold).as_deref(), Some(UNRECOGNIZED_HOST));
+        // Once a chat, a test or the keys dialog read the keys, the hint can say they are missing.
+        let mut warm = Keys::default();
+        warm.set(Vendor::XAI, &Secret::new(String::new()), &mut NoReads).unwrap();
+        warm.model_set("ID-OWN", None, &mut NoReads).unwrap();
+        assert_eq!(key_hint(&g, "manual:chosen", cat, &none, &warm).as_deref(), Some("No Grok API key is set yet."));
+        assert_eq!(key_hint(&g, "manual:own", cat, &none, &warm).as_deref(), Some(MODEL_KEY_MISSING));
+        warm.model_set("ID-OWN", Some(&Secret::new(" typed ".into())), &mut NoReads).unwrap();
+        assert_eq!(key_hint(&g, "manual:own", cat, &none, &warm).as_deref(), Some(MODEL_KEY));
+        // A failed read is not cached as "no key": the presence stays unknown.
+        struct Fails;
+        impl KeyStore for Fails {
+            fn read(&mut self, _: &str) -> Result<Option<Secret>, String> {
+                Err("denied".into())
+            }
+            fn write(&mut self, _: &str, _: &str, _: &Secret) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut k = Keys::default();
+        assert!(k.get(Vendor::OpenAI, &mut Fails).is_none());
+        assert!(k.model_get("ID-OWN", &mut Fails).is_none());
+        assert_eq!((k.presence(Vendor::OpenAI), k.model_presence("ID-OWN")), (ai_keys::Presence::Unknown, ai_keys::Presence::Unknown));
+    }
+
+    #[test]
+    fn the_key_hints_and_titles_are_iterm2s() {
+        assert_eq!(NO_KEY_SELECTED, "No API key is sent. If the endpoint requires authentication, use a custom header.");
+        assert_eq!(MODEL_KEY_MISSING, "No API key has been entered for this model yet.");
+        assert_eq!(MODEL_KEY, "Authorizes with the API key entered for this model.");
+        assert_eq!(UNRECOGNIZED_HOST, "No API key is sent automatically, since this endpoint is not run by the model\u{2019}s provider. Choose the key it needs, or use a custom header.");
+        let auto = |url: &str| automatic_key(url, Api::ChatCompletions, "m");
+        assert_eq!(automatic_title(auto("https://api.openai.com/v1/chat/completions")), "Automatic (OpenAI API key)");
+        assert_eq!(automatic_title(auto("https://us.api.x.ai/v1/chat/completions")), "Automatic (Grok API key)");
+        assert_eq!(automatic_title(auto("http://localhost:1234/v1/chat/completions")), "Automatic (none for a local endpoint)");
+        assert_eq!(automatic_title(auto("https://openrouter.ai/api/v1/chat/completions")), "Automatic (none for this endpoint)");
+        assert_eq!(automatic_title(automatic_key("https://ollama.example.com/api/chat", Api::Llama, "m")), "Automatic (none)");
+        let a = auto("https://api.openai.com/v1/chat/completions");
+        assert_eq!(credential_title(ManualKey::Vendor(Vendor::XAI), a), "Grok API key");
+        assert_eq!(credential_title(ManualKey::Own, a), "This model\u{2019}s own key");
+        assert_eq!(credential_title(ManualKey::None, a), "None");
+        // Every vendor, every choice, every host state: only Automatic holds a key back from a host.
+        for vendor in [Vendor::DeepSeek, Vendor::Gemini, Vendor::OpenAI, Vendor::Llama, Vendor::Anthropic, Vendor::Apple, Vendor::XAI] {
+            for (local, host) in [(false, false), (true, false), (false, true)] {
+                for kind in [ManualKey::Automatic, ManualKey::Vendor(Vendor::OpenAI), ManualKey::Own, ManualKey::None] {
+                    let hint = key_hint_text(kind, vendor, local, host, false, true);
+                    match kind {
+                        ManualKey::None => assert_eq!(hint, NO_KEY_SELECTED),
+                        ManualKey::Own => assert_eq!(hint, MODEL_KEY),
+                        ManualKey::Automatic if local => assert_eq!(hint, SELF_HOSTED),
+                        ManualKey::Automatic if host => assert_eq!(hint, UNRECOGNIZED_HOST),
+                        _ => assert!(hint == NO_KEY_USED || hint.starts_with("Authorizes with your "), "{hint}"),
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -1904,8 +2270,22 @@ mod tests {
         };
         assert_eq!(editor_key_hint(&form(" http://localhost:1234/v1/chat/completions", Api::ChatCompletions, "m")), SELF_HOSTED, "the URL is trimmed first");
         assert_eq!(editor_key_hint(&form("https://api.anthropic.com/v1/messages", Api::Anthropic, "m")), "Authorizes with your Anthropic API key.");
-        assert_eq!(editor_key_hint(&form("https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions, "gemini-pro")), "Authorizes with your Gemini API key.");
+        // A gateway gets no key under Automatic, whatever vendor the model's name suggests.
+        assert_eq!(editor_key_hint(&form("https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions, "gemini-pro")), UNRECOGNIZED_HOST);
         assert_eq!(editor_key_hint(&form("https://ollama.example.com/api/chat", Api::Llama, "m")), NO_KEY_USED);
+        assert_eq!(editor_key_hint(&form("https://api.x.ai/v1/chat/completions", Api::ChatCompletions, "grok-4.7")), "Authorizes with your Grok API key.");
+        // A choice the person made is described as made, on any host.
+        let mut f = form("https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions, "gemini-pro");
+        f.credential = ManualKey::Vendor(Vendor::Gemini);
+        assert_eq!(editor_key_hint(&f), "Authorizes with your Gemini API key.");
+        f.credential = ManualKey::Own;
+        assert_eq!(editor_key_hint(&f), MODEL_KEY);
+        f.credential = ManualKey::None;
+        assert_eq!(editor_key_hint(&f), NO_KEY_SELECTED);
+        // Auto-discovery turns the popup off: the key is always inferred.
+        f.set_dynamic(true);
+        f.url = "https://ollama.example.com/api/chat".into();
+        assert_eq!(editor_key_hint(&f), NO_KEY_USED);
     }
 
     #[test]
@@ -1991,6 +2371,7 @@ mod tests {
         assert_eq!(no_key_yet("OpenAI"), "No OpenAI API key is set yet.");
         assert_eq!(NO_KEY_USED, "No API key is used.");
         assert_eq!(SELF_HOSTED, "No API key is sent to a local endpoint. If it requires authentication, use a custom header.");
+        assert_eq!(key_placeholder("Grok"), "Grok API key");
         assert_eq!(manual_title("m", "Ollama"), "Manual: m \u{2014} Ollama");
         assert_eq!(PROVIDER_PREFIX, "provider:");
         assert_eq!(MANUAL_PREFIX, "manual:");
@@ -2044,7 +2425,7 @@ mod tests {
         let none = Discovered::default();
         let mut form = EditorForm::from_model(&manual("m", " http://localhost:1234/v1/chat/completions ", 1), cat);
         form.name = " ".into();
-        assert_eq!(test_click(&g, &form, &none), Err((tc::MISSING_TITLE, tc::MISSING_TEXT)));
+        assert_eq!(test_click(&g, &form, &none), Err((tc::MISSING_TITLE, tc::MISSING_TEXT.to_string())));
         form.name = "  qwen3 ".into();
         form.headers = pairs(&[("X-Team", "blue"), ("  ", "dropped")]);
         form.temperature = false;
@@ -2060,13 +2441,14 @@ mod tests {
             function_calling: true,
             supports_temperature: false,
             headers: pairs(&[("X-Team", "blue")]),
+            credential: ManualKey::Automatic,
         };
         assert_eq!(test_click(&g, &form, &none), Ok(AiRequest::BuildTester(probe)));
 
         // Auto-discovery: the popup's choice, else the first discovered tag.
         let url = "http://localhost:1234/v1/chat/completions";
         form.set_dynamic(true);
-        assert_eq!(test_click(&g, &form, &none), Err((tc::MISSING_TITLE, tc::MISSING_DISCOVERED)));
+        assert_eq!(test_click(&g, &form, &none), Err((tc::MISSING_TITLE, tc::MISSING_DISCOVERED.to_string())));
         let mut m = crate::ai_model::pending_ollama_model();
         m.name = "llama3.3".into();
         m.url = url.into();
@@ -2077,13 +2459,33 @@ mod tests {
         let Ok(AiRequest::BuildTester(p)) = test_click(&g, &form, &found) else { panic!("a test") };
         assert_eq!(p.name, "qwen3:8b");
         form.url = " ".into();
-        assert_eq!(test_click(&g, &form, &found), Err((tc::MISSING_TITLE, tc::MISSING_TEXT)));
+        assert_eq!(test_click(&g, &form, &found), Err((tc::MISSING_TITLE, tc::MISSING_TEXT.to_string())));
+
+        // A header Save would refuse is refused by the test too, not left out and reported as a pass.
+        form.set_dynamic(false);
+        form.url = "http://localhost:1234/v1/chat/completions".into();
+        form.headers = pairs(&[("Bad Name", "x")]);
+        assert_eq!(test_click(&g, &form, &none), Err((am::INVALID_TITLE, am::invalid_header_name("Bad Name"))));
+        form.headers = pairs(&[("X-Token", "a\nb")]);
+        assert_eq!(test_click(&g, &form, &none), Err((am::INVALID_TITLE, am::invalid_header_value("X-Token"))));
+        form.headers = pairs(&[("X-Team", "blue"), ("  ", "ignored")]);
+        assert!(matches!(test_click(&g, &form, &none), Ok(AiRequest::BuildTester(_))));
+        // The probe carries the key choice, except under auto-discovery, which always infers.
+        form.credential = ManualKey::Vendor(Vendor::XAI);
+        let Ok(AiRequest::BuildTester(p)) = test_click(&g, &form, &none) else { panic!("a test") };
+        assert_eq!(p.credential, ManualKey::Vendor(Vendor::XAI));
+        form.credential = ManualKey::None;
+        form.set_dynamic(true);
+        form.selected = "qwen3:8b".into();
+        let Ok(AiRequest::BuildTester(p)) = test_click(&g, &form, &none) else { panic!("a test") };
+        assert_eq!(p.credential, ManualKey::Automatic);
+        form.set_dynamic(false);
+        form.credential = ManualKey::Automatic;
 
         // A URL with no host fails at once with "The URL is not valid.", before any gate.
-        form.set_dynamic(false);
         for url in ["not a url", "http:///x"] {
             form.url = url.into();
-            assert_eq!(test_click(&g, &form, &none), Err((tc::FAILED_TITLE, tc::BAD_URL)), "{url}");
+            assert_eq!(test_click(&g, &form, &none), Err((tc::FAILED_TITLE, tc::BAD_URL.to_string())), "{url}");
         }
     }
 }

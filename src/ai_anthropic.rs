@@ -259,6 +259,15 @@ fn prompt_tokens(usage: &Value) -> Option<i64> {
 /// The reason of an error event that gives no message.
 const UNKNOWN_ERROR: &str = "Unknown error";
 
+/// Newer Claude models can decline at the API layer: `stop_reason` "refusal", no content, and the
+/// reason in `stop_details.explanation`. Without it the reply is blank, so it is shown as text.
+fn refusal_explanation(stop_reason: &Value, stop_details: &Value) -> Option<String> {
+    if stop_reason.as_str() != Some("refusal") {
+        return None;
+    }
+    stop_details["explanation"].as_str().filter(|e| !e.is_empty()).map(str::to_string)
+}
+
 impl Dialect for Anthropic {
     /// `AnthropicRequestBuilder.body()` (`AN:1077-1188`).
     fn body(&self, b: &Build) -> Result<Vec<u8>, String> {
@@ -326,6 +335,9 @@ impl Dialect for Anthropic {
                 _ => {}
             }
         }
+        if let Some(explanation) = refusal_explanation(&v["stop_reason"], &v["stop_details"]) {
+            bodies.push(Body::Text(explanation));
+        }
         let body = match bodies.len() {
             0 => Body::Text(content.iter().filter_map(|b| b["text"].as_str()).collect()),
             1 => bodies.remove(0),
@@ -358,7 +370,9 @@ impl Dialect for Anthropic {
             return Ok(Some(p));
         }
         let delta = &event["delta"];
-        let text = block["text"].as_str().or_else(|| delta["text"].as_str()).or_else(|| delta["partial_json"].as_str());
+        // A refusal arrives on message_delta, with no text.
+        let refusal = refusal_explanation(&delta["stop_reason"], &delta["stop_details"]);
+        let text = block["text"].as_str().or_else(|| delta["text"].as_str()).or_else(|| delta["partial_json"].as_str()).or(refusal.as_deref());
         if let Some(text) = text.filter(|t| !t.is_empty()) {
             p.messages.push(Message::text(Role::Assistant, text));
         }
@@ -744,5 +758,29 @@ mod tests {
         };
         assert_eq!(one(format!(r#"{{"id":"m","type":"message","role":"assistant","content":[{{"type":"text","text":"Hi"}}],{usage}}}"#)), (vec![Out::Choice("Hi".into())], Some(15)));
         assert_eq!(one(format!(r#"{{"id":"m","content":[{{"type":"text","text":"Let me"}},{tool_use}]}}"#)).0, [invoke()]);
+    }
+
+    /// A model that declines at the API layer says why, where it used to leave a blank reply.
+    #[test]
+    fn a_refusal_shows_its_explanation() {
+        let whole = br#"{"id":"m1","content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"I can't help with that."},"usage":{"input_tokens":3,"output_tokens":0}}"#;
+        let parsed = Anthropic.parse(whole).unwrap().unwrap();
+        assert_eq!(parsed.messages[0].content().as_deref(), Some("I can't help with that."));
+        // Only a refusal's explanation is shown: another stop reason, or an empty one, is not.
+        for body in [
+            &br#"{"id":"m","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","stop_details":{"explanation":"x"},"usage":{"input_tokens":1}}"#[..],
+            &br#"{"id":"m","content":[],"stop_reason":"refusal","stop_details":{"explanation":""},"usage":{"input_tokens":1}}"#[..],
+            &br#"{"id":"m","content":[],"stop_reason":"refusal","usage":{"input_tokens":1}}"#[..],
+        ] {
+            let text = Anthropic.parse(body).unwrap().unwrap().messages[0].content();
+            assert!(text.as_deref().is_none_or(|t| t != "x"), "{text:?}");
+        }
+        // The stream carries it on message_delta.
+        let event = r#"{"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":{"type":"refusal","explanation":"No."}},"usage":{"output_tokens":0}}"#;
+        let p = Anthropic.parse_event(event).unwrap().unwrap();
+        assert_eq!(p.messages.len(), 1);
+        assert_eq!(p.messages[0].content().as_deref(), Some("No."));
+        let other = r#"{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_details":{"explanation":"No."}},"usage":{"output_tokens":5}}"#;
+        assert!(Anthropic.parse_event(other).unwrap().unwrap().messages.is_empty());
     }
 }

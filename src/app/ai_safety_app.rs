@@ -225,7 +225,7 @@ impl super::App {
         }
         let Backend::Run(model, endpoint, proof) = chosen else { return CheckState::Done(Some(false)) };
         let entries = self.chat_db.as_ref().and_then(|db| db.messages(chat).ok()).map(|m| ai_classifier::project(&m)).unwrap_or_default();
-        let key = crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner()).get(model.vendor, &mut *crate::ai_keys::system_store());
+        let key = crate::ai_keys::stored_for(&model);
         let wire = Wire::from_globals(&self.globals);
         let options = crate::ai_transport::options_from(&self.globals);
         start_run(model, endpoint, proof, messages(&entries, line), wire, self.ai_transport.clone(), options, self.notify.clone(), key.as_ref())

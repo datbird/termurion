@@ -293,7 +293,7 @@ impl App {
         let Some(row) = self.chat_row(chat) else { return false };
         let found = self.ai_found();
         let catalog = crate::ai_catalog::bundled();
-        let model = row.model_name.as_deref().and_then(|n| crate::ai_model::named(n, &self.globals, catalog, &found)).or_else(|| crate::ai_model::configured(&self.globals, catalog, &found));
+        let model = crate::ai_model::for_chat(row.model_name.as_deref(), &self.globals, catalog, &found).ok();
         model.is_some_and(|m| gate_open(&self.globals, &endpoint_of(&m)))
     }
 
@@ -320,7 +320,7 @@ impl App {
             wire,
             legacy_url_pref: String::new(),
         });
-        let key = crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner()).get(model.vendor, &mut *crate::ai_keys::system_store());
+        let key = crate::ai_keys::stored_for(&model);
         let mut runner = Runner::new(turn, self.ai_transport.clone(), crate::ai_transport::options_from(&self.globals), self.notify.clone());
         let outs = runner.start(key.as_ref());
         Some((runner, endpoint, super::ai_safety_app::reply_of(&outs)))

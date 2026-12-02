@@ -7,6 +7,7 @@
 //! 12b-5, Review Focus 9).
 
 use crate::ai_catalog::{Feature, Model};
+use crate::ai_settings::{Api, Vendor};
 use crate::ai_model::{Discovered, Server, DEFAULT_CONTEXT};
 use crate::ai_models::{self, OLLAMA_ENDPOINT};
 use crate::ai_policy;
@@ -247,7 +248,7 @@ pub fn no_tags_url(endpoint: &str) -> String {
     format!("Could not derive an /api/tags URL from \u{201c}{endpoint}\u{201d}.")
 }
 pub fn unreachable(host: &str, error: &str) -> String {
-    format!("Could not reach Ollama at {host}: {error}")
+    format!("Could not reach the server at {host} to list its models: {error}")
 }
 /// iTerm2's text for a URLSession answer with no data, which WinHTTP never gives (a completed
 /// request always has a body, possibly empty); kept for the record, unused.
@@ -274,6 +275,207 @@ pub const FETCH_FAILED_TITLE: &str = "Could Not Fetch Models";
 pub const ALL_INSTALLED: &str = "All installed models";
 pub const MISSING_URL_TITLE: &str = "Missing URL";
 pub const MISSING_URL_BODY: &str = "Enter the server URL before fetching models.";
+
+// Fetch Models for every API but Ollama's native one and Gemini (`AIModelListDiscovery.swift`):
+// OpenAI- and Anthropic-compatible servers (vLLM, LM Studio, llama.cpp, LiteLLM, hosted
+// gateways) list their models at GET <base>/models as {"data":[{"id":...}]}. It runs when the
+// person presses the button, never on a timer or at startup, and gives up after `TIMEOUT`.
+
+/// Whether Fetch Models can list this API's models by `/models` (`supports(api:)`).
+pub fn lists_models(api: Api) -> bool {
+    matches!(api, Api::ChatCompletions | Api::Completions | Api::Responses | Api::EarlyO1 | Api::DeepSeek | Api::Anthropic)
+}
+
+/// A key as the request carries it, hidden from `Debug`. A request that names none sends none.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ListKey(pub String);
+
+impl std::fmt::Debug for ListKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ListKey(..)")
+    }
+}
+
+/// What the editor's Fetch Models asks for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ListRequest {
+    pub endpoint: String,
+    pub api: Api,
+    pub headers: Vec<(String, String)>,
+    pub key: Option<ListKey>,
+}
+
+/// The path of the listing for an endpoint path (`modelsPath`): a base URL is first completed to
+/// the endpoint chat would post to (the same rule, so the two agree) and a recognized suffix is
+/// swapped for `/models`. A path that already is the listing (pasted from a server's docs) is kept;
+/// any other path is taken as a base the listing lives under.
+fn models_path(raw: &str, api: Api) -> String {
+    let mut path = ai_policy::endpoint_path_for_base(raw, api).unwrap_or_else(|| raw.to_string());
+    while path.ends_with('/') {
+        path.pop();
+    }
+    if path.ends_with("/models") {
+        return path;
+    }
+    for suffix in ["/chat/completions", "/completions", "/messages", "/responses"] {
+        if let Some(base) = path.strip_suffix(suffix) {
+            return format!("{base}/models");
+        }
+    }
+    format!("{path}/models")
+}
+
+/// The listing URL beside an endpoint, or None for an endpoint with the model in its path (it
+/// names one model, not a server to list) and one that cannot be parsed. A scheme-less
+/// `host:port` is taken as http, as chat reads it. Anthropic pages its listing at 20 models, so
+/// its maximum page is asked for unless the URL sets a limit.
+pub fn models_url(endpoint: &str, api: Api) -> Option<String> {
+    if endpoint.contains("{{MODEL}}") || !lists_models(api) {
+        return None;
+    }
+    let url = ai_policy::complete_scheme(endpoint.trim());
+    ai_policy::url_parts(&url)?;
+    let (head, path, tail) = split_url(&url)?;
+    let mut out = format!("{head}{}{tail}", models_path(path, api));
+    if api == Api::Anthropic && !query_has(&out, "limit") {
+        let (before, fragment) = match out.find('#') {
+            Some(at) => (out[..at].to_string(), out[at..].to_string()),
+            None => (out.clone(), String::new()),
+        };
+        let join = if before.contains('?') { "&" } else { "?" };
+        out = format!("{before}{join}limit=1000{fragment}");
+    }
+    Some(out)
+}
+
+fn query_has(url: &str, name: &str) -> bool {
+    let no_fragment = url.split('#').next().unwrap_or("");
+    no_fragment.split_once('?').is_some_and(|(_, q)| q.split('&').any(|p| p.split('=').next() == Some(name)))
+}
+
+/// The URL for an error message, without userinfo (a password) or a query (which may carry a
+/// token), so neither reaches the screen or a screenshot attached to a bug report. Text that is not
+/// a URL comes back unchanged.
+pub fn display_url(url: &str) -> String {
+    let Some((head, path, _)) = split_url(url) else { return url.to_string() };
+    let (scheme, authority) = head.split_once("://").unwrap_or(("", head));
+    let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    if hostport.is_empty() {
+        return url.to_string();
+    }
+    format!("{scheme}://{hostport}{path}")
+}
+
+/// The GET request (`modelsRequest`): the key in the header the API carries its credential in,
+/// exactly as a chat request would, none when the configuration withholds it; Anthropic-compatible
+/// servers may need the version header on every request. Custom headers merge last, so a token
+/// the person set there wins. Err is the text of a URL that lists nothing.
+pub fn models_request(r: &ListRequest) -> Result<HttpRequest, String> {
+    let Some(url) = models_url(&r.endpoint, r.api) else {
+        return Err(bad_models_url(&display_url(&r.endpoint)));
+    };
+    let base = match &r.key {
+        Some(key) => ai_policy::auth_headers(&ai_policy::complete_scheme(&r.endpoint), r.api, &key.0),
+        None if r.api == Api::Anthropic => vec![("anthropic-version".to_string(), "2023-06-01".to_string())],
+        None => Vec::new(),
+    };
+    Ok(HttpRequest { method: "GET", url, headers: ai_policy::merged_headers(&base, &r.headers), body: Vec::new(), stream: false })
+}
+
+/// Model ids from a `/models` body, in server order; empty for a body that is not the expected
+/// shape, so the caller reports "no models" rather than failing on it. One malformed element does
+/// not fail the list.
+pub fn model_ids(body: &[u8]) -> Vec<String> {
+    let Ok(Value::Object(mut o)) = serde_json::from_slice::<Value>(body) else { return Vec::new() };
+    let Some(Value::Array(data)) = o.remove("data") else { return Vec::new() };
+    data.iter().filter_map(|m| m.get("id").and_then(Value::as_str)).filter(|id| !id.is_empty()).map(str::to_string).collect()
+}
+
+/// The key a chat request for this editor configuration would send, without prompting for one
+/// (Fetch Models never prompts: a missing key is fine for the many servers whose listing is
+/// public): None when the configuration withholds it (a local or unrecognized host, or "None"),
+/// when the model uses its own key and none is typed, or when no key is stored. `stored` reads the
+/// vendor's key and is asked only when a stored key is what would be sent; `typed` is the key
+/// typed for the model's own key, which may not be saved yet.
+pub fn listing_key(model: &Model, typed: Option<&str>, stored: &mut dyn FnMut(Vendor) -> Option<String>) -> Option<ListKey> {
+    let key = match ai_policy::key_policy(&model.url, model.api, crate::ai_keys::choice_of(model)) {
+        ai_policy::KeyPolicy::VendorKey => stored(crate::ai_keys::key_vendor(model)),
+        ai_policy::KeyPolicy::ModelKey => typed.map(str::to_string),
+        _ => None,
+    }?;
+    let key = key.trim();
+    (!key.is_empty() && key != crate::ai_turn::REVIEW_KEY).then(|| ListKey(key.to_string()))
+}
+
+pub fn bad_models_url(shown: &str) -> String {
+    format!("Could not work out where \u{201c}{shown}\u{201d} lists its models.")
+}
+
+pub fn models_unreachable(shown: &str, error: &str) -> String {
+    format!("Could not reach {shown} to list its models: {error}")
+}
+
+pub fn models_http_error(shown: &str, status: u32) -> String {
+    format!("{shown} returned HTTP status {status}. The server may not support listing models, or may need authentication.")
+}
+
+pub fn models_none(shown: &str) -> String {
+    format!("{shown} did not list any models.")
+}
+
+/// A Fetch Models request in flight.
+pub struct ModelList {
+    call: Option<Box<dyn Call>>,
+    shown: String,
+    /// An answer known before any request (a URL that lists nothing).
+    early: Option<Result<Vec<String>, String>>,
+}
+
+impl ModelList {
+    /// Sends the request, over the proxy the AI requests use and with `TIMEOUT` as its idle time.
+    pub fn start(r: &ListRequest, proxy: &Proxy, transport: &dyn Transport, notify: Notify) -> ModelList {
+        match models_request(r) {
+            Err(e) => ModelList { call: None, shown: String::new(), early: Some(Err(e)) },
+            Ok(request) => {
+                let shown = display_url(&request.url);
+                ModelList { call: Some(transport.start(request, options_with(proxy), notify)), shown, early: None }
+            }
+        }
+    }
+
+    /// The names (never empty), or the text to show; None while the request runs.
+    pub fn poll(&mut self) -> Option<Result<Vec<String>, String>> {
+        if let Some(answer) = self.early.take() {
+            return Some(answer);
+        }
+        let (body, error) = poll(self.call.as_mut()?.as_mut())?;
+        self.call = None;
+        if let Some(bare) = transport_failure(&error) {
+            return Some(Err(models_unreachable(&self.shown, &bare)));
+        }
+        // A status other than 200 arrives as an error text; any 2xx is an answer.
+        let status = error.as_deref().and_then(|e| e.strip_prefix("HTTP request failed with status ")).and_then(|r| r.strip_suffix('.')).and_then(|n| n.parse::<u32>().ok());
+        if let Some(status) = status.filter(|s| !(200..300).contains(s)) {
+            return Some(Err(models_http_error(&self.shown, status)));
+        }
+        let names = model_ids(body.as_bytes());
+        Some(if names.is_empty() { Err(models_none(&self.shown)) } else { Ok(names) })
+    }
+
+    /// Stops the request; its answer is never read.
+    pub fn cancel(&mut self) {
+        if let Some(mut call) = self.call.take() {
+            call.cancel();
+        }
+        self.early = None;
+    }
+}
+
+impl Drop for ModelList {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
 
 /// Names one refresh, so its caller can collect the outcome.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -314,6 +516,8 @@ struct Run {
     headers: Vec<(String, String)>,
     tickets: Vec<Ticket>,
     stage: Stage,
+    /// The options it started with, which its `/api/show` calls reuse.
+    options: Options,
 }
 
 /// What a finished run found: the models, or a failure with the names path's text.
@@ -335,11 +539,14 @@ pub struct Cache {
     configured: Option<BTreeSet<String>>,
     /// Buckets restored from the file, dropped at the first tick unless configured.
     restored: BTreeSet<String>,
+    /// The proxy discovery goes through: the AI proxy setting, as the App last read it.
+    proxy: Proxy,
 }
 
-/// The fixed options of every discovery request: the system proxy, never `aiProxy`.
-fn options() -> Options {
-    Options { idle: TIMEOUT, proxy: Proxy::System }
+/// The options of a discovery request: the idle timeout and the proxy the AI requests use (the
+/// `aiProxy` setting), so discovery works behind a required proxy as chat does (QA F-093).
+fn options_with(proxy: &Proxy) -> Options {
+    Options { idle: TIMEOUT, proxy: proxy.clone() }
 }
 
 /// A transport error's own text: iTerm2 shows URLSession's `localizedDescription` bare, and
@@ -365,7 +572,7 @@ fn poll(call: &mut dyn Call) -> Option<(String, Option<String>)> {
 }
 
 /// Starts `/api/show` calls for waiting models until `SHOW_WORKERS` are out.
-fn ask_more(endpoint: &str, headers: &[(String, String)], found: &[Found], waiting: &mut VecDeque<usize>, calls: &mut Vec<(usize, Box<dyn Call>)>, transport: &dyn Transport, notify: &Notify) {
+fn ask_more(endpoint: &str, headers: &[(String, String)], found: &[Found], waiting: &mut VecDeque<usize>, calls: &mut Vec<(usize, Box<dyn Call>)>, transport: &dyn Transport, options: &Options, notify: &Notify) {
     let Ok(url) = show_url(endpoint) else {
         waiting.clear();
         return;
@@ -374,7 +581,7 @@ fn ask_more(endpoint: &str, headers: &[(String, String)], found: &[Found], waiti
         let Some(i) = waiting.pop_front() else { return };
         let headers = ai_policy::merged_headers(&[("Content-Type".to_string(), "application/json".to_string())], headers);
         let body = serde_json::json!({ "model": found[i].name }).to_string().into_bytes();
-        calls.push((i, transport.start(HttpRequest { method: "POST", url: url.clone(), headers, body, stream: false }, options(), notify.clone())));
+        calls.push((i, transport.start(HttpRequest { method: "POST", url: url.clone(), headers, body, stream: false }, options.clone(), notify.clone())));
     }
 }
 
@@ -382,6 +589,11 @@ impl Cache {
     /// The cache seeded from the file at `path` (a missing or unreadable file seeds nothing);
     /// later `save`s write there (`OC:412-486`). Restored models answer at once and are due
     /// for a refresh.
+    /// Sets the proxy later requests go through: the AI proxy setting (`aiProxy`).
+    pub fn set_proxy(&mut self, proxy: Proxy) {
+        self.proxy = proxy;
+    }
+
     pub fn load(path: &Path) -> Cache {
         let mut c = Cache { path: Some(path.to_path_buf()), ..Cache::default() };
         let Ok(text) = std::fs::read(path) else { return c };
@@ -479,8 +691,9 @@ impl Cache {
             }
         };
         let request = HttpRequest { method: "GET", url, headers: ai_policy::merged_headers(&[], headers), body: Vec::new(), stream: false };
-        let call = transport.start(request, options(), notify);
-        self.running.insert(bucket, Run { endpoint: endpoint.to_string(), headers: headers.to_vec(), tickets, stage: Stage::Tags(call) });
+        let options = options_with(&self.proxy);
+        let call = transport.start(request, options.clone(), notify);
+        self.running.insert(bucket, Run { endpoint: endpoint.to_string(), headers: headers.to_vec(), tickets, stage: Stage::Tags(call), options });
     }
 
     /// Advances every running refresh and starts the configured servers that are due (the
@@ -569,7 +782,7 @@ impl Cache {
                                     Some(Ok(found))
                                 } else {
                                     let (mut waiting, mut calls) = (waiting, Vec::new());
-                                    ask_more(&run.endpoint, &run.headers, &found, &mut waiting, &mut calls, transport, notify);
+                                    ask_more(&run.endpoint, &run.headers, &found, &mut waiting, &mut calls, transport, &run.options, notify);
                                     run.stage = Stage::Show { found, waiting, calls };
                                     None
                                 }
@@ -595,7 +808,7 @@ impl Cache {
                         false
                     }
                 });
-                ask_more(&run.endpoint, &run.headers, found, waiting, calls, transport, notify);
+                ask_more(&run.endpoint, &run.headers, found, waiting, calls, transport, &run.options, notify);
                 calls.is_empty().then(|| Ok(std::mem::take(found)))
             }
         };
@@ -860,7 +1073,7 @@ mod tests {
 
         // Transport failures read as iTerm2's URLSession error, without the transport prefix.
         let (_, _, o) = refreshed(vec![Reply::failed("Could not connect to the server.")], OLLAMA_ENDPOINT, &[]);
-        assert_eq!(o, Outcome { count: 0, failed: true, error: Some("Could not reach Ollama at localhost: Could not connect to the server.".into()) });
+        assert_eq!(o, Outcome { count: 0, failed: true, error: Some("Could not reach the server at localhost to list its models: Could not connect to the server.".into()) });
         // The status is never checked: a 401 with a list is a success, a 404 page a failure.
         let (_, _, o) = refreshed(vec![Reply::status(401, EMPTY)], OLLAMA_ENDPOINT, &[]);
         assert_eq!(o, Outcome { count: 0, failed: false, error: None });
@@ -956,24 +1169,218 @@ mod tests {
         assert!(ms.iter().all(|m| m.context_window_tokens == 40960), "every answer applied to its model");
     }
 
+    /// Discovery used to bypass the AI proxy, so it failed behind a required one while chat worked:
+    /// it goes where the AI requests go now, for the background refresh and the `/api/show` calls.
     #[test]
-    fn discovery_ignores_ai_proxy() {
+    fn discovery_goes_through_the_ai_proxy() {
         let _td = TempDir::new("ai-discovery-tes");
         let mut g = Globals::empty(&_td.file("x.toml"));
         g.set("AiProxy", Value::String("proxy.test:8080".into()));
         let t: Table = r#"v = [{name="d", url="https://gpu.test/api/chat", dynamicModels=true}]"#.parse().unwrap();
         g.set(crate::ai_settings::MANUAL_MODELS, t["v"].clone());
-        assert!(matches!(options_from(&g).proxy, Proxy::HttpsOnly { .. }), "model requests would use it");
+        let proxy = options_from(&g).proxy;
+        assert_eq!(proxy, Proxy::HttpsOnly { host: "proxy.test".into(), port: 8080 });
         let rec = Recorded::new(vec![Reply::status(200, EMPTY), Reply::status(200, EMPTY)]);
         let mut c = Cache::default();
+        c.set_proxy(proxy.clone());
         let now = Instant::now();
         for _ in 0..3 {
             c.tick(now, &rec, &configs(&g), noop());
         }
         let reqs = rec.requests();
         assert_eq!(reqs.iter().map(|r| r.url.as_str()).collect::<Vec<_>>(), ["http://localhost:11434/api/tags", "https://gpu.test/api/tags"]);
-        assert!(rec.options().iter().all(|o| o.proxy == Proxy::System));
         assert_eq!(rec.options().len(), 2);
+        assert!(rec.options().iter().all(|o| *o == Options { idle: TIMEOUT, proxy: proxy.clone() }), "{:?}", rec.options());
+        // Without the setting nothing changes: the system's proxy.
+        let rec = Recorded::new(vec![Reply::status(200, TAGS_FULL)]);
+        let mut c = Cache::default();
+        let t = c.refresh(OLLAMA_ENDPOINT, &[], true, &rec, noop());
+        assert_eq!(run(&mut c, &rec, t).failed, false);
+        assert!(rec.options().iter().all(|o| o.proxy == Proxy::System));
+        // The /api/show calls go the same way.
+        let rec = Recorded::new(vec![Reply::status(200, TAGS), Reply::status(200, SHOW), Reply::status(200, SHOW)]);
+        let mut c = Cache::default();
+        c.set_proxy(proxy.clone());
+        let t = c.refresh(OLLAMA_ENDPOINT, &[], true, &rec, noop());
+        run(&mut c, &rec, t);
+        assert!(rec.requests().len() >= 2 && rec.options().iter().all(|o| o.proxy == proxy));
+    }
+
+    fn list(endpoint: &str, api: Api, key: Option<&str>, headers: &[(&str, &str)]) -> ListRequest {
+        ListRequest { endpoint: endpoint.into(), api, headers: pairs(headers), key: key.map(|k| ListKey(k.into())) }
+    }
+
+    fn url_of(endpoint: &str, api: Api) -> Option<String> {
+        models_url(endpoint, api)
+    }
+
+    #[test]
+    fn fetch_models_lists_openai_and_anthropic_compatible_servers() {
+        use Api::*;
+        // The listing is beside the endpoint chat posts to.
+        for (endpoint, api, want) in [
+            ("http://localhost:1234/v1/chat/completions", ChatCompletions, "http://localhost:1234/v1/models"),
+            ("http://10.20.20.100:8000/v1/messages", ChatCompletions, "http://10.20.20.100:8000/v1/models"),
+            ("http://localhost:8000/v1/completions", ChatCompletions, "http://localhost:8000/v1/models"),
+            ("https://api.openai.com/v1/responses", Responses, "https://api.openai.com/v1/models"),
+            ("http://10.20.20.100:8000/v1/", ChatCompletions, "http://10.20.20.100:8000/v1/models"),
+            ("http://10.20.20.100:8000/v1", ChatCompletions, "http://10.20.20.100:8000/v1/models"),
+            ("http://localhost:8000/v1/models", ChatCompletions, "http://localhost:8000/v1/models"),
+            ("http://localhost:8000/v1/models/", ChatCompletions, "http://localhost:8000/v1/models"),
+            ("http://localhost:8000", ChatCompletions, "http://localhost:8000/v1/models"),
+            ("http://localhost:8000/", ChatCompletions, "http://localhost:8000/v1/models"),
+            ("localhost:8000", ChatCompletions, "http://localhost:8000/v1/models"),
+            ("https://openrouter.ai/api/v1/chat/completions", ChatCompletions, "https://openrouter.ai/api/v1/models"),
+            ("https://api.z.ai/api/paas/v4/chat/completions", ChatCompletions, "https://api.z.ai/api/paas/v4/models"),
+            ("https://api.deepseek.com/chat/completions", DeepSeek, "https://api.deepseek.com/models"),
+            ("https://api.z.ai/api/anthropic", Anthropic, "https://api.z.ai/api/anthropic/v1/models?limit=1000"),
+            ("https://api.moonshot.ai/anthropic/", Anthropic, "https://api.moonshot.ai/anthropic/v1/models?limit=1000"),
+            ("https://host/anthropic", ChatCompletions, "https://host/anthropic/models"),
+            ("https://host/v1beta", ChatCompletions, "https://host/v1beta/models"),
+            ("https://generativelanguage.googleapis.com/v1beta/openai/", ChatCompletions, "https://generativelanguage.googleapis.com/v1beta/openai/models"),
+            ("http://user:pass@host:8000/v1/chat/completions", ChatCompletions, "http://user:pass@host:8000/v1/models"),
+            ("http://[::1]:8000/v1/chat/completions", ChatCompletions, "http://[::1]:8000/v1/models"),
+            ("https://host/v1/chat/completions?api-version=1", ChatCompletions, "https://host/v1/models?api-version=1"),
+            // Anthropic pages at 20, so its listing asks for the biggest page unless the URL set one.
+            ("https://api.anthropic.com/v1/messages", Anthropic, "https://api.anthropic.com/v1/models?limit=1000"),
+            ("https://gateway.example.com/v1/messages?tenant=a", Anthropic, "https://gateway.example.com/v1/models?tenant=a&limit=1000"),
+            ("https://gateway.example.com/v1/messages?limit=50", Anthropic, "https://gateway.example.com/v1/models?limit=50"),
+        ] {
+            assert_eq!(url_of(endpoint, api).as_deref(), Some(want), "{endpoint}");
+        }
+        assert_eq!(url_of("http://localhost:8000/v1/chat/completions", ChatCompletions).as_deref(), Some("http://localhost:8000/v1/models"), "OpenAI-style adds no limit");
+        // A model in the path names one model, not a server; and text that is no URL lists nothing.
+        for endpoint in ["https://host/openai/deployments/{{MODEL}}/chat/completions", "", "not a url"] {
+            assert_eq!(url_of(endpoint, ChatCompletions), None, "{endpoint:?}");
+        }
+        for api in [Llama, Gemini, AppleIntelligence] {
+            assert!(!lists_models(api), "{api:?}: Ollama has its own lister, Gemini and Apple none");
+            assert_eq!(url_of("http://localhost:8000/v1", api), None);
+        }
+        for api in [ChatCompletions, Completions, Responses, EarlyO1, DeepSeek, Anthropic] {
+            assert!(lists_models(api), "{api:?}");
+        }
+
+        // The ids, in server order; one bad element does not hide the rest.
+        assert_eq!(model_ids(br#"{"object":"list","data":[{"id":"b-model","object":"model"},{"id":"a-model","max_model_len":32768}]}"#), ["b-model", "a-model"]);
+        assert_eq!(model_ids(br#"{"data":[{"id":"good"},{"name":"no-id"},{"id":""},{"id":7},"x",{"id":"also-good"}]}"#), ["good", "also-good"]);
+        assert!(model_ids(br#"{"models":[]}"#).is_empty() && model_ids(b"<html>").is_empty() && model_ids(br#"{"data":"x"}"#).is_empty());
+
+        // The request: a key rides in the header a chat request puts it in; custom headers win.
+        let r = models_request(&list("https://openrouter.ai/api/v1/chat/completions", ChatCompletions, Some("sk-test"), &[("X-Extra", "1")])).unwrap();
+        assert_eq!((r.method, r.url.as_str(), r.stream, r.body.is_empty()), ("GET", "https://openrouter.ai/api/v1/models", false, true));
+        let header = |r: &HttpRequest, n: &str| r.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(n)).map(|(_, v)| v.clone());
+        assert_eq!(header(&r, "Authorization").as_deref(), Some("Bearer sk-test"));
+        assert_eq!(header(&r, "X-Extra").as_deref(), Some("1"));
+        let r = models_request(&list("https://api.anthropic.com/v1/messages", Anthropic, Some("sk-ant"), &[])).unwrap();
+        assert_eq!((header(&r, "x-api-key").as_deref(), header(&r, "anthropic-version").as_deref(), header(&r, "Authorization")), (Some("sk-ant"), Some("2023-06-01"), None));
+        let r = models_request(&list("https://gw.example/v1/", Anthropic, Some("sk-ant"), &[("x-api-key", "mine")])).unwrap();
+        assert_eq!(header(&r, "x-api-key").as_deref(), Some("mine"), "a token the person set wins");
+        // With no key only the custom headers go; Anthropic still names its version.
+        let r = models_request(&list("http://10.20.20.100:8000/v1/", Anthropic, None, &[("Authorization", "Bearer local")])).unwrap();
+        assert_eq!((header(&r, "Authorization").as_deref(), header(&r, "x-api-key"), header(&r, "anthropic-version").as_deref()), (Some("Bearer local"), None, Some("2023-06-01")));
+        let r = models_request(&list("http://localhost:8000/v1", ChatCompletions, None, &[])).unwrap();
+        assert!(r.headers.is_empty());
+        // A bad header is skipped, never sent.
+        let r = models_request(&list("http://localhost:8000/v1", ChatCompletions, None, &[("Bad Name", "x"), ("X-V", "a\nb"), ("X-Ok", "1")])).unwrap();
+        assert_eq!(r.headers, pairs(&[("X-Ok", "1")]));
+        assert_eq!(models_request(&list("not a url", ChatCompletions, None, &[])).unwrap_err(), "Could not work out where \u{201c}not a url\u{201d} lists its models.");
+
+        // Errors never show a password or a query token.
+        assert_eq!(display_url("http://user:secret@host:8000/v1/models?limit=1000&token=t"), "http://host:8000/v1/models");
+        assert_eq!(display_url("http://[::1]:8000/v1/models"), "http://[::1]:8000/v1/models");
+        assert_eq!(display_url("http://user:secret@127.0.0.1:8765/v1/models/{{MODEL}}:generate?token=abc"), "http://127.0.0.1:8765/v1/models/{{MODEL}}:generate");
+        assert_eq!(display_url("not a url"), "not a url");
+    }
+
+    /// The Fetch Models button's request end to end over a recorded transport, with iTerm2's errors.
+    #[test]
+    fn fetch_models_answers_and_errors_read_like_iterm2() {
+        let ask = |reply: Reply, req: &ListRequest| {
+            let rec = Recorded::new(vec![reply]);
+            let mut l = ModelList::start(req, &Proxy::System, &rec, noop());
+            (l.poll().expect("an answer"), rec)
+        };
+        let req = list("https://user:pw@gw.example/v1/chat/completions?token=t", Api::ChatCompletions, Some("sk-key"), &[]);
+        let (answer, rec) = ask(Reply::ok(&[br#"{"data":[{"id":"m1"},{"id":"m2"}]}"#]), &req);
+        assert_eq!(answer, Ok(vec!["m1".to_string(), "m2".to_string()]));
+        assert_eq!(rec.requests().len(), 1);
+        assert_eq!(rec.options(), [Options { idle: TIMEOUT, proxy: Proxy::System }], "ten seconds, then it gives up");
+        assert_eq!(TIMEOUT, Duration::from_secs(10));
+        // The shown URL has no userinfo and no query, so nothing secret reaches the screen.
+        let shown = "https://gw.example/v1/models";
+        assert_eq!(ask(Reply::status(401, b"{}"), &req).0, Err(format!("{shown} returned HTTP status 401. The server may not support listing models, or may need authentication.")));
+        assert_eq!(ask(Reply::status(500, b""), &req).0, Err(models_http_error(shown, 500)));
+        assert_eq!(ask(Reply::failed("The request timed out."), &req).0, Err(format!("Could not reach {shown} to list its models: The request timed out.")));
+        assert_eq!(ask(Reply::ok(&[br#"{"data":[]}"#]), &req).0, Err(format!("{shown} did not list any models.")));
+        assert_eq!(ask(Reply::ok(&[b"<html>"]), &req).0, Err(models_none(shown)));
+        // A 2xx other than 200 is an answer.
+        assert!(ask(Reply::status(201, br#"{"data":[{"id":"x"}]}"#), &req).0.is_ok());
+        for text in [ask(Reply::status(401, b"{}"), &req).0.unwrap_err(), ask(Reply::failed("boom"), &req).0.unwrap_err()] {
+            assert!(!text.contains("secret") && !text.contains("pw@") && !text.contains("token=") && !text.contains("sk-key"), "{text}");
+        }
+        // A URL that lists nothing is answered without a request.
+        let rec = Recorded::new(vec![]);
+        let mut l = ModelList::start(&list("", Api::ChatCompletions, None, &[]), &Proxy::System, &rec, noop());
+        assert_eq!(l.poll(), Some(Err("Could not work out where \u{201c}\u{201d} lists its models.".to_string())));
+        assert!(rec.requests().is_empty());
+        // Through the AI proxy, and a stopped request is cancelled and never answers.
+        let proxy = Proxy::HttpsOnly { host: "p.test".into(), port: 3128 };
+        let rec = Recorded::new(vec![Reply::ok(&[br#"{"data":[{"id":"m"}]}"#])]);
+        let mut l = ModelList::start(&req, &proxy, &rec, noop());
+        assert_eq!(rec.options()[0].proxy, proxy);
+        l.cancel();
+        assert_eq!((l.poll(), rec.cancels()), (None, 1));
+        let rec = Recorded::new(vec![Reply::ok(&[br#"{"data":[{"id":"m"}]}"#])]);
+        drop(ModelList::start(&req, &Proxy::System, &rec, noop()));
+        assert_eq!(rec.cancels(), 1, "closing the editor stops it");
+
+        // Which key a listing carries: the one a chat request would, never prompted for.
+        use crate::ai_settings::ManualKey;
+        let model = |url: &str, key: ManualKey| {
+            let mut m = crate::ai_model::fixture("gpt-4o", url, Api::ChatCompletions);
+            m.credential = key;
+            m
+        };
+        let asked = std::cell::RefCell::new(Vec::new());
+        let mut stored = |v: Vendor| {
+            asked.borrow_mut().push(v);
+            Some(format!(" stored-{} \n", v.raw()))
+        };
+        let own_host = model("https://api.openai.com/v1/chat/completions", ManualKey::Automatic);
+        assert_eq!(listing_key(&own_host, None, &mut stored), Some(ListKey("stored-2".into())), "trimmed");
+        // OpenRouter gets no OpenAI key; a local server none either; None sends none.
+        assert_eq!(listing_key(&model("https://openrouter.ai/api/v1/chat/completions", ManualKey::Automatic), None, &mut stored), None);
+        assert_eq!(listing_key(&model("http://localhost:1234/v1/chat/completions", ManualKey::Automatic), None, &mut stored), None);
+        assert_eq!(listing_key(&model("https://api.openai.com/v1/chat/completions", ManualKey::None), None, &mut stored), None);
+        assert_eq!(*asked.borrow(), [Vendor::OpenAI], "the store is read only when a stored key is what would be sent");
+        // A chosen vendor's key goes where the person chose; a model's own key is the typed one.
+        assert_eq!(listing_key(&model("https://openrouter.ai/api/v1/chat/completions", ManualKey::Vendor(Vendor::XAI)), None, &mut stored), Some(ListKey("stored-6".into())));
+        let own = model("https://gw.example/v1/chat/completions", ManualKey::Own);
+        assert_eq!(listing_key(&own, Some("typed"), &mut stored), Some(ListKey("typed".into())));
+        assert_eq!(listing_key(&own, None, &mut stored), None, "nothing typed: no key, and no prompt");
+        assert_eq!(listing_key(&own, Some("  "), &mut stored), None);
+        let review = model("https://api.openai.com/v1/chat/completions", ManualKey::Automatic);
+        assert_eq!(listing_key(&review, None, &mut |_| Some(crate::ai_turn::REVIEW_KEY.to_string())), None, "the App Review key contacts nothing");
+        assert!(!format!("{:?}", ListKey("sk-secret".into())).contains("sk-secret"));
+    }
+
+    /// Nothing lists models on a timer or at startup: the cache with nothing configured, and a
+    /// model list that was never started, send nothing.
+    #[test]
+    fn fetch_models_asks_only_when_pressed() {
+        let rec = Recorded::new(vec![Reply::status(200, TAGS)]);
+        let mut c = Cache::default();
+        for _ in 0..3 {
+            assert!(!c.tick(Instant::now(), &rec, &[], noop()));
+        }
+        assert!(rec.requests().is_empty());
+        let rec = Recorded::new(vec![Reply::ok(&[br#"{"data":[{"id":"m"}]}"#])]);
+        let mut l = ModelList::start(&list("http://localhost:8000/v1", Api::ChatCompletions, None, &[]), &Proxy::System, &rec, noop());
+        assert_eq!(rec.requests().len(), 1, "one request, when started");
+        assert!(l.poll().is_some());
+        assert_eq!(l.poll(), None, "and it answers once");
+        assert_eq!(rec.requests().len(), 1);
     }
 
     #[test]
@@ -1153,6 +1560,7 @@ mod tests {
         ] {
             assert_eq!(text, expected);
         }
-        assert_eq!(unreachable("h", "e"), "Could not reach Ollama at h: e");
+        // The server may or may not be Ollama, so the text names the server (QA F-093).
+        assert_eq!(unreachable("h", "e"), "Could not reach the server at h to list its models: e");
     }
 }

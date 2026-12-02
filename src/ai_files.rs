@@ -184,7 +184,13 @@ impl FileRunner {
         // api.openai.com always takes the vendor key.
         self.key = key.filter(|k| !k.expose().trim_start().is_empty()).map(Secret::duplicate);
         if self.key.is_none() {
-            return vec![FileOut::NeedKey(self.model.vendor)];
+            // A model set to send no key, or to use its own key with none stored, has no key to
+            // ask for here: the registration prompt takes a vendor's key.
+            return match ai_policy::key_policy(&self.model.url, self.model.api, crate::ai_keys::choice_of(&self.model)) {
+                ai_policy::KeyPolicy::NoKeySelected => vec![FileOut::Failed(NO_KEY.to_string())],
+                ai_policy::KeyPolicy::ModelKey => vec![FileOut::Failed(crate::ai_turn::MISSING_MODEL_KEY.to_string())],
+                _ => vec![FileOut::NeedKey(crate::ai_keys::key_vendor(&self.model))],
+            };
         }
         let (step, url, content_type, body) = sent;
         self.send(step, "POST", url, Some(content_type), body);
@@ -267,8 +273,8 @@ impl FileRunner {
     fn answer(&mut self, step: Step, url: &str, body: &str, error: Option<&str>, now: Instant) -> Option<FileOut> {
         if let Some(error) = error.filter(|e| !e.is_empty()) {
             // `providerError` (`T:360-388`) with the URL this request went to.
-            let message = provider_error(display_name(&self.model), error, error_reason(body.as_bytes()).as_deref());
-            return Some(FileOut::Failed(ai_policy::amended(&message, error, url, self.model.api, &self.model.custom_headers)));
+            let message = provider_error(&display_name(&self.model), error, error_reason(body.as_bytes()).as_deref());
+            return Some(FileOut::Failed(ai_policy::amended(&message, error, url, self.model.api, &self.model.custom_headers, crate::ai_keys::choice_of(&self.model))));
         }
         let result = match step {
             Step::Create => field(body, "id").map(FileOut::Created),

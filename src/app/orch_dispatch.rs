@@ -964,7 +964,7 @@ impl App {
         }
         let super::ai_safety_app::Backend::Run(model, endpoint, proof) = chosen else { return Run::Done(Verdict::RequireApproval(orch_gate::CHECK_FAILED.to_string())) };
         let entries = self.chat_db.as_ref().and_then(|db| db.messages(chat).ok()).map(|m| ai_classifier::project(&m)).unwrap_or_default();
-        let key = crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner()).get(model.vendor, &mut *crate::ai_keys::system_store());
+        let key = crate::ai_keys::stored_for(&model);
         let msgs = check_messages(&entries, proposed, &sentinel());
         run_start(model, endpoint, proof, msgs, Wire::from_globals(&self.globals), self.ai_transport.clone(), crate::ai_transport::options_from(&self.globals), self.notify.clone(), key.as_ref(), deny)
     }

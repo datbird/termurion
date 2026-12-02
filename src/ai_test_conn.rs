@@ -5,10 +5,11 @@
 //! `ai_transport::Transport`; the editor drives it (`settings_ai`).
 
 use crate::ai_catalog::{Feature, Model};
+use crate::ai_keys;
 use crate::ai_models::{manual_vendor, Endpoint};
 use crate::ai_msg::{Message, Role};
 use crate::ai_policy;
-use crate::ai_settings::{Api, Vendor};
+use crate::ai_settings::{Api, ManualKey, Vendor};
 use crate::ai_transport::{self, Call, HttpEvent, Notify, Options, Transport};
 use crate::ai_turn::{self, error_reason, Build, Hosted, Key, Wire, APPLE_UNAVAILABLE, REVIEW_KEY};
 use crate::chat_gate::Passed;
@@ -23,6 +24,10 @@ pub const MISSING_TITLE: &str = "Missing Information";
 pub const MISSING_TEXT: &str = "Enter a model name and URL before testing the connection.";
 pub const MISSING_DISCOVERED: &str = "Choose a model, or click Refresh Models first, so there is something to test with.";
 pub const TESTING: &str = "Testing\u{2026}";
+/// The test button's title while a test runs; pressing it stops the test.
+pub const STOP_TEST: &str = "Stop Test";
+/// A model set to use its own key, tested with no key typed.
+pub const MISSING_MODEL_KEY: &str = "Enter this model\u{2019}s API key before testing the connection.";
 pub const SUCCEEDED_TITLE: &str = "Connection Succeeded";
 pub const FAILED_TITLE: &str = "Connection Failed";
 
@@ -52,6 +57,9 @@ pub struct Probe {
     pub function_calling: bool,
     pub supports_temperature: bool,
     pub headers: Vec<(String, String)>,
+    /// The editor's API key popup. A key typed for `ManualKey::Own` reaches the test through
+    /// `Tester::start`, never through this struct.
+    pub credential: ManualKey,
 }
 
 /// Why the form cannot be tested yet (`G:1466-1495`), or None. In auto-discovery mode `name` is
@@ -72,7 +80,8 @@ pub fn missing(name: &str, url: &str, dynamic: bool, cached_first: Option<&str>)
 /// Where the probe goes, for the consent gate and the key prompt: the vendor 12a's manual
 /// classification gives, and the probe's name, URL, API and headers (`CT:40`).
 pub fn endpoint(p: &Probe) -> Endpoint {
-    Endpoint { vendor: manual_vendor(p.api, &p.url, &p.name), model: p.name.clone(), url: p.url.clone(), api: p.api, custom_headers: p.headers.clone() }
+    let url = ai_policy::complete_scheme(&p.url);
+    Endpoint { vendor: manual_vendor(p.api, &url, &p.name), model: p.name.clone(), url, api: p.api, custom_headers: p.headers.clone() }
 }
 
 /// The model the probe sends as (`CT:108-128`): 8192 context and 64 response tokens, function
@@ -80,9 +89,11 @@ pub fn endpoint(p: &Probe) -> Endpoint {
 /// box and headers.
 fn probe_model(p: &Probe) -> Model {
     let features = if p.function_calling { BTreeSet::from([Feature::FunctionCalling]) } else { BTreeSet::new() };
-    let mut m = crate::ai_model::model(&p.name, &p.url, p.api, manual_vendor(p.api, &p.url, &p.name), 8192, 64, features);
+    let url = ai_policy::complete_scheme(&p.url);
+    let mut m = crate::ai_model::model(&p.name, &url, p.api, manual_vendor(p.api, &url, &p.name), 8192, 64, features);
     m.supports_temperature = p.supports_temperature;
     m.custom_headers = p.headers.clone();
+    m.credential = p.credential;
     m
 }
 
@@ -117,6 +128,21 @@ impl Tester {
         &self.probe
     }
 
+    /// The model the probe sends as, which names the key it carries (`ai_keys::stored_for`).
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
+    /// Stops the test: the request in flight is cancelled and nothing more is reported. Cancelling
+    /// the editor stops it the same way (`Drop`).
+    pub fn stop(&mut self) -> Outcome {
+        if let State::Running(call) = &mut self.state {
+            call.cancel();
+        }
+        self.state = State::Done;
+        Outcome::Canceled
+    }
+
     /// Whether `start` ran.
     pub fn started(&self) -> bool {
         !matches!(self.state, State::Ready)
@@ -129,12 +155,17 @@ impl Tester {
         if self.started() {
             return None;
         }
-        // The turn's `registration`, on the probe's URL and API.
-        match ai_turn::registration(&self.probe.url, self.probe.api, stored) {
+        // The turn's `registration`, on the probe's model.
+        match ai_turn::registration(&self.model, stored) {
             Some(Key::Review) => self.send(REVIEW_KEY),
             Some(Key::Use(key)) => self.send(key),
+            // A model's own key is typed in the editor: no prompt can supply it.
+            None if ai_turn::uses_own_key(&self.model) => {
+                self.state = State::Done;
+                Some(Outcome::Failure(MISSING_MODEL_KEY.to_string()))
+            }
             None => {
-                self.state = State::NeedKey(self.model.vendor);
+                self.state = State::NeedKey(ai_keys::key_vendor(&self.model));
                 None
             }
         }
@@ -223,7 +254,7 @@ impl Tester {
             },
         };
         let p = &self.probe;
-        Outcome::Failure(ai_policy::amended(&failure, error, &p.url, p.api, &p.headers))
+        Outcome::Failure(ai_policy::amended(&failure, error, &self.model.url, p.api, &p.headers, ai_keys::choice_of(&self.model)))
     }
 }
 
@@ -261,6 +292,7 @@ mod tests {
             function_calling: true,
             supports_temperature: true,
             headers: vec![("X-Team".into(), "blue".into())],
+            credential: ManualKey::Automatic,
         }
     }
 
@@ -324,16 +356,14 @@ mod tests {
         let parse_error = crate::ai_chat::ChatCompletions.parse(garbage).expect_err("not JSON");
         assert_eq!(outcome(probe(LOCAL), None, Reply::ok(&[garbage])).0, Outcome::Failure(not_understood(&parse_error)));
         assert_eq!(outcome(probe(LOCAL), None, Reply::ok(&[br#"{"error":{"message":"no such model"}}"#])).0, Outcome::Failure("no such model".into()));
-        let advice = ai_policy::withheld_key_hint(LOCAL, Api::ChatCompletions, &[]).expect("advice for a private host");
+        let advice = ai_policy::withheld_key_hint(LOCAL, Api::ChatCompletions, &[], ai_policy::KeyChoice::automatic(Vendor::OpenAI)).expect("advice for a private host");
         let mut bare = probe(LOCAL);
         bare.headers.clear();
         assert_eq!(outcome(bare, None, Reply::status(401, br#"{"error":{"message":"unauthorized"}}"#)).0, Outcome::Failure(format!("unauthorized\n\n{advice}")));
-        assert_eq!(outcome(probe(LOCAL), None, Reply::failed("Could not connect to the server.")).0, Outcome::Failure("HTTP request failed with Could not connect to the server.".into()));
-        // A URL with no host gets the vendor key, so the key comes first (`CT:59-80`), then the
-        // URL check.
+        assert_eq!(outcome(probe(LOCAL), None, Reply::failed("Could not connect to the server.")).0, Outcome::Failure("HTTP request failed: Could not connect to the server.".into()));
+        // A URL with no host is no vendor's own, so no key is asked for before the URL check.
         let (mut t, rec) = tester(probe("not a url"), vec![]);
-        assert_eq!(t.start(Passed::for_test(), None), None);
-        assert_eq!(t.key_given(Passed::for_test(), Some(Secret::new("sk-a".into()))), Some(Outcome::Failure(BAD_URL.into())));
+        assert_eq!(t.start(Passed::for_test(), None), Some(Outcome::Failure(BAD_URL.into())));
         assert!(rec.requests().is_empty());
 
         // An OpenAI host with no stored key asks for one.
@@ -368,5 +398,63 @@ mod tests {
         let e = endpoint(&probe(LOCAL));
         assert_eq!((e.model.as_str(), e.url.as_str(), e.api, e.custom_headers.len()), ("qwen3", LOCAL, Api::ChatCompletions, 1));
         assert_eq!(e.vendor, manual_vendor(Api::ChatCompletions, LOCAL, "qwen3"));
+    }
+
+    #[test]
+    fn a_chosen_vendor_is_the_one_asked_for() {
+        // Test Connection's model is a manual one; its key choice rides on the probe.
+        let mut p = probe("https://gw.example/v1/chat/completions");
+        p.credential = ManualKey::Vendor(Vendor::XAI);
+        let (mut t, _) = tester(p, vec![Reply::ok(&[ANSWER])]);
+        assert_eq!(t.start(Passed::for_test(), None), None);
+        assert_eq!(t.needs_key(), Some(Vendor::XAI), "the vendor the person chose is the one asked for");
+    }
+
+    #[test]
+    fn test_connection_rejects_bad_headers_and_can_stop() {
+        // Save and Test refuse the same headers.
+        let rows = |n: &str, v: &str| vec![(n.to_string(), v.to_string())];
+        assert_eq!(crate::ai_models::headers_failure(&rows("X-Token", "abc")), None);
+        assert_eq!(crate::ai_models::headers_failure(&rows("  ", "v")), None, "a blank name is dropped on save");
+        assert_eq!(crate::ai_models::headers_failure(&rows("Bad Name", "x")), Some(crate::ai_models::invalid_header_name("Bad Name")));
+        assert_eq!(crate::ai_models::headers_failure(&rows("X-Token", "a\nb")), Some(crate::ai_models::invalid_header_value("X-Token")));
+        assert_eq!(crate::ai_models::invalid_header_name("Bad Name"), "Custom header name \u{201c}Bad Name\u{201d} is not valid. Use only RFC 7230 token characters (letters, digits, and any of !#$%&'*+-.^_`|~).");
+        assert_eq!(crate::ai_models::invalid_header_value("X-Token"), "The value for custom header \u{201c}X-Token\u{201d} must not contain newline or null characters.");
+
+        // A test that waits on a silent server stops when asked: no outcome is reported later.
+        let (mut t, rec) = tester(probe(LOCAL), vec![Reply::ok(&[ANSWER])]);
+        assert_eq!(t.start(Passed::for_test(), None), None, "the request is out");
+        assert_eq!(rec.requests().len(), 1);
+        assert_eq!(t.stop(), Outcome::Canceled);
+        assert_eq!(t.poll(), None, "nothing is reported after Stop Test");
+        assert_eq!(STOP_TEST, "Stop Test");
+
+        // A model set to its own key, with none typed, fails with the editor's text; no request.
+        let mut own = probe("https://gw.example/v1/chat/completions");
+        own.credential = ManualKey::Own;
+        let (mut t, rec) = tester(own.clone(), vec![]);
+        assert_eq!(t.start(Passed::for_test(), None), Some(Outcome::Failure(MISSING_MODEL_KEY.into())));
+        assert_eq!(MISSING_MODEL_KEY, "Enter this model\u{2019}s API key before testing the connection.");
+        assert!(rec.requests().is_empty());
+        // With the typed key, it is the one sent.
+        let (mut t, rec) = tester(own, vec![Reply::ok(&[ANSWER])]);
+        assert_eq!(t.start(Passed::for_test(), Some(&Secret::new("typed-key".into()))), None);
+        assert_eq!(t.poll(), Some(Outcome::Success(SUCCEEDED.into())));
+        assert_eq!(header(&rec.requests()[0], "Authorization"), Some("Bearer typed-key"));
+    }
+
+    #[test]
+    fn network_errors_read_http_request_failed() {
+        // "HTTP request failed: <reason>", not the broken "failed with <reason>".
+        let o = outcome(probe(LOCAL), None, Reply::failed("The request timed out.")).0;
+        assert_eq!(o, Outcome::Failure("HTTP request failed: The request timed out.".into()));
+        assert_eq!(ai_transport::status_error(401), "HTTP request failed with status 401.", "a status keeps its own wording");
+        // A self-hosted server is named by its host, not "Unknown Platform".
+        let m = crate::ai_model::fixture("my-model", "http://qagw:8081/v1/chat/completions", Api::ChatCompletions);
+        assert_eq!(crate::ai_model::display_name(&m), "qagw");
+        let known = crate::ai_model::fixture("gpt-4o", "https://api.openai.com/v1/chat/completions", Api::ChatCompletions);
+        assert_eq!(crate::ai_model::display_name(&known), "OpenAI");
+        assert_eq!(crate::ai_model::display_name(&crate::ai_model::fixture("qwen3", "http://localhost:11434/api/chat", Api::Llama)), "Ollama");
+        assert_eq!(crate::ai_model::display_name(&crate::ai_model::fixture("grok-4.7", "https://us.api.x.ai/v1/chat/completions", Api::ChatCompletions)), "Grok");
     }
 }

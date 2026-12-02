@@ -359,6 +359,13 @@ impl Dialect for ChatCompletions {
             }
         }
         body.insert("stream".into(), json!(b.stream));
+        // Only xAI's chat completions take reasoning_effort. A manual model that clones a catalog
+        // reasoning model's name inherits its effort list, so an effort can arrive for a gpt-5.x
+        // clone behind a gateway or an older Azure api-version, which may reject the field.
+        if b.model.vendor == crate::ai_settings::Vendor::XAI
+            && let Some(effort) = b.effort {
+                body.insert("reasoning_effort".into(), json!(effort.as_str()));
+            }
         splice_at_key(&to_bytes(body), "messages", systems(&messages), b.frozen)
     }
 

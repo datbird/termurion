@@ -14,7 +14,6 @@ use crate::ai_catalog::Model;
 use crate::ai_files::{FileOut, FileRunner, Job};
 use crate::ai_gate::{Alert, Then};
 use crate::ai_permissions::{self, Category, Key, Overrides, Permission};
-use crate::ai_settings::Vendor;
 use crate::ai_terminal::Outcome;
 use crate::ai_tools::Call;
 use crate::ai_transport::{Notify, Options, Transport};
@@ -594,7 +593,7 @@ impl App {
         // The panes are read by `pane_of` and written by the explanation processor (it places
         // hidden notes); the two never run at once.
         let panes = std::cell::RefCell::new(&mut self.panes);
-        let model_for = |c: &Chat| c.model_name.as_deref().and_then(|n| crate::ai_model::named(n, globals, catalog, &found)).or_else(|| crate::ai_model::configured(globals, catalog, &found));
+        let model_for = |c: &Chat| crate::ai_model::for_chat(c.model_name.as_deref(), globals, catalog, &found);
         let links_off = self.chat_links_off;
         let orch_system = |_: &Chat| crate::orch::system_message(globals);
         let orch_tools = |c: &Chat, ov: &Overrides| {
@@ -622,7 +621,7 @@ impl App {
                 verbose,
             })
         };
-        let mut new_files = move |m: &Model, job: Job| -> Box<dyn FileDriver> { Box::new(LiveFiles { runner: FileRunner::new(m.clone(), job, transport.clone(), options.clone(), notify.clone()), vendor: m.vendor }) };
+        let mut new_files = move |m: &Model, job: Job| -> Box<dyn FileDriver> { Box::new(LiveFiles { runner: FileRunner::new(m.clone(), job, transport.clone(), options.clone(), notify.clone()), model: m.clone() }) };
         let notes = &mut self.ai_annotations;
         let mut explain = |_: &str, m: Message, target: Option<&Message>, _: bool| -> Explained {
             super::ai_explain_app::process(m, target, &mut |r, u| super::ai_explain_app::marginal_in(&mut panes.borrow_mut(), notes, links_off, r, u))
@@ -898,7 +897,7 @@ struct LiveTurn {
 
 impl TurnDriver for LiveTurn {
     fn start(&mut self, input: TurnInput) -> Vec<Out> {
-        let key = crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner()).get(input.model.vendor, &mut *crate::ai_keys::system_store());
+        let key = crate::ai_keys::stored_for(&input.model);
         crate::ai_wire_log::console(self.verbose, &format!("chat turn started with {} ({} messages, {} tools)", input.model.name, input.messages.len(), input.tools.len()));
         let runner = Runner::new(Turn::new(input), self.transport.clone(), self.options.clone(), self.notify.clone());
         let runner = runner.with_log(self.log.0.clone(), self.log.1);
@@ -933,14 +932,14 @@ impl TurnDriver for LiveTurn {
 /// One vector-store job: 12b's `FileRunner`, with the vendor's stored key when none is given.
 struct LiveFiles {
     runner: FileRunner,
-    vendor: Vendor,
+    model: Model,
 }
 
 impl FileDriver for LiveFiles {
     fn start(&mut self, key: Option<&Secret>) -> Vec<FileOut> {
         let stored = match key {
             Some(_) => None,
-            None => crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner()).get(self.vendor, &mut *crate::ai_keys::system_store()),
+            None => crate::ai_keys::stored_for(&self.model),
         };
         self.runner.start(key.or(stored.as_ref()))
     }
