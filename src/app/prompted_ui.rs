@@ -243,7 +243,7 @@ impl App {
         } else {
             None
         };
-        if pressed.is_none() && bar.important {
+        if crate::infobar::key_outcome(Some(&bar), pressed) == crate::infobar::KeyOutcome::Pass {
             return false;
         }
         if let Some(b) = self.bars.get_mut(&pane) {

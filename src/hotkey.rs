@@ -310,6 +310,14 @@ pub fn create_warning(names: &[String]) -> (String, String, Vec<&'static str>) {
 
 /// Whether Termurion keeps running with `regular` terminal windows and `hotkey` hotkey windows
 /// (shown or hidden): a made hotkey window keeps it alive, as in iTerm2.
+/// The profile whose pin the Unpin link clears: the hotkey profile of the window the session is in,
+/// and only while it is pinned. A window that is no hotkey window has none, so the link changes
+/// nothing, and never some other profile's pin (`profileHotKeyForWindowController:` returns nil for
+/// no window, iTerm2 c3560d2f8).
+pub fn unpin_target(window_hotkey: Option<&str>, pinned: bool) -> Option<&str> {
+    window_hotkey.filter(|_| pinned)
+}
+
 pub fn keeps_running(regular: usize, hotkey: usize) -> bool {
     regular + hotkey > 0
 }
@@ -515,6 +523,49 @@ mod tests {
         assert_eq!(chord(&short(0x3F, 0, "x")).map(|c| c.key), Some(ChordKey::Char('x')), "an unknown key code falls to the character");
         assert_eq!(chord(&short(0, 0, "")), None, "nothing set");
         assert_eq!((scan_code(0x24), scan_code(0x4C)), (Some(0x1C), Some(0xE01C)), "Return and keypad Enter");
+    }
+
+    /// iTerm2 498eb0bf9: showing a Centered hotkey window centers it again and keeps a manual
+    /// resize, up to the screen's size; the other styles take their canonical frame.
+    #[test]
+    fn a_resized_centered_hotkey_window_keeps_its_size() {
+        use crate::frames::{self, Refit, CENTERED, CENTERED_NO_TITLE_BAR, COMPACT_CENTERED, TOP_PERCENT};
+        use crate::layout::Rect;
+        for centered in [CENTERED, COMPACT_CENTERED, CENTERED_NO_TITLE_BAR] {
+            assert_eq!(frames::refit(centered), Refit::Recenter, "{centered}");
+        }
+        assert_eq!(frames::refit(TOP_PERCENT), Refit::Fit, "an edge style is framed again");
+        let work = Rect { x: 0.0, y: 0.0, w: 1000.0, h: 700.0 };
+        let kept = frames::recenter(Rect { x: 5.0, y: 9.0, w: 600.0, h: 400.0 }, work);
+        assert_eq!((kept.w, kept.h), (600.0, 400.0), "the manual size stays");
+        assert_eq!((kept.x, kept.y), (200.0, 150.0), "centered");
+        let big = frames::recenter(Rect { x: -300.0, y: -50.0, w: 1600.0, h: 900.0 }, work);
+        assert_eq!(big, work, "a window larger than this screen is capped to it");
+        // Both places a hotkey window is framed (showing it, and a display change) go through it.
+        let hk = include_str!("app/hotkey_ui.rs");
+        let show = &hk[hk.find("pub(super) fn move_to_preferred_screen").unwrap()..hk.find("pub(super) fn reframe_hotkey_window").unwrap()];
+        assert!(show.contains("self.reframe_hotkey_window(style)") && !show.contains("apply_window_style"), "{show}");
+        assert!(include_str!("app/windows_ui.rs").contains("self.reframe_hotkey_window(style)"));
+    }
+
+    /// iTerm2 c3560d2f8: the pin's Unpin link unpins the window it is in. No window (nil) matches
+    /// no hotkey, so it never unpins an unrelated profile; an unpinned window has nothing to unpin.
+    #[test]
+    fn the_pin_indicator_unpins() {
+        assert_eq!(unpin_target(Some("quake"), true), Some("quake"));
+        assert_eq!(unpin_target(None, true), None, "no hotkey window: matches nothing");
+        assert_eq!(unpin_target(Some("quake"), false), None, "already unpinned");
+        let routes = crate::chat_routes::pin_routes("s1");
+        assert_eq!(routes.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["Unpin"]);
+        let url = crate::chat_routes::format(&routes[0].1);
+        assert_eq!(url, "iterm2:unpin-hotkey-window?s=s1");
+        assert_eq!(crate::chat_routes::parse(&format!("{url}&t=token")), Some(crate::chat_routes::Route::UnpinHotkeyWindow("s1".into())), "a token is ignored");
+        assert_eq!(crate::chat_routes::parse("iterm2:unpin-hotkey-window"), None, "no session");
+        assert_eq!(crate::scene::IndicatorKind::Pin.help_markdown(), "This Hotkey Window is pinned. [Unpin](iterm2:unpin-hotkey-window)");
+        assert_eq!(crate::scene::plain_markdown(crate::scene::IndicatorKind::Pin.help_markdown()), "This Hotkey Window is pinned. Unpin");
+        // The click on the pin opens that menu and the route runs the unpin.
+        assert!(include_str!("app/chat_session_app.rs").contains("IndicatorKind::Pin => chat_routes::pin_routes(&reference)"));
+        assert!(include_str!("app/chat_session_app.rs").contains("Route::UnpinHotkeyWindow(session) => self.unpin_hotkey_window(session)"));
     }
 
     #[test]

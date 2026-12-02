@@ -43,7 +43,7 @@ pub(super) fn open_warning(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared
     let labels: Vec<&str> = spec.labels.iter().map(String::as_str).collect();
     let heading = spec.shown_heading();
     let text = remembered.map_or_else(|| spec.text.clone(), |saved| warnings::remembered_text(&spec.text, saved));
-    ConfirmWindow::actions(event_loop, gpu, heading, &text, &labels, warnings::checkbox_label(spec), &warnings::shortcuts(&spec.labels), underline, remembered.is_some())
+    ConfirmWindow::actions(event_loop, gpu, heading, &text, &labels, warnings::checkbox_label(spec), &warnings::shortcuts_with(&spec.labels, warnings::has_text_field(spec)), underline, remembered.is_some())
 }
 
 impl App {
@@ -55,6 +55,32 @@ impl App {
             self.catalog_due_after_record();
         }
         preempt
+    }
+
+    /// An announcement whose answer is saved under `key`: true when it stays hidden (listed in
+    /// Suppressed Alerts as hidden); false when nothing is saved or "Always show alerts with
+    /// remembered selections" is on, and it shows (iTerm2 11462c19a).
+    pub(super) fn announcement_suppressed(&mut self, key: &str, title: &str) -> bool {
+        let hidden = self.suppressed.suppress_announcement(&self.globals, key, title, None, self.show_remembered, unix_now());
+        if hidden {
+            self.catalog_due_after_record();
+        }
+        hidden
+    }
+
+    /// An announcement whose saved answer is applied without asking, whatever the remembered
+    /// mode says (the answer cannot be applied later): listed with `response`.
+    pub(super) fn announcement_answered_by_saved(&mut self, key: &str, title: &str, response: &str) {
+        if self.suppressed.record_announcement(&self.globals, key, title, Some(response), true, unix_now()) {
+            self.catalog_due_after_record();
+        }
+    }
+
+    /// The person just answered an announcement with a choice saved under `key`: listed at once.
+    pub(super) fn announcement_chosen(&mut self, key: &str, title: &str, response: &str) {
+        if self.suppressed.record_announcement(&self.globals, key, title, Some(response), false, unix_now()) {
+            self.catalog_due_after_record();
+        }
     }
 
     /// As `scheduleFlush`: one catalog write per burst, due after the first record.

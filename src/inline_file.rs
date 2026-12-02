@@ -461,6 +461,31 @@ mod tests {
         assert_eq!(s.downloads.len(), 1);
     }
 
+    /// iTerm2 a705ad7ac: a file the person declines (or a terminal that is not trusted) never reaches
+    /// the screen as text. A whole OSC 1337 File= is consumed by the parser, so a big it2dl payload
+    /// is dropped with its terminator and the output after it draws normally. Already how
+    /// Termurion works; kept as the regression.
+    #[test]
+    fn a_declined_download_is_not_drawn() {
+        use base64::Engine;
+        let mut s = Screen::new(20, 6);
+        let payload = base64::engine::general_purpose::STANDARD.encode(vec![b'z'; 60_000]);
+        s.feed(format!("\x1b]1337;File=name=Yi50eHQ=;size=60000:{payload}\x07after").as_bytes());
+        // The app asks and the person says No: the download is dropped.
+        s.downloads.clear();
+        let row: String = (0..5).map(|c| s.term().grid()[Line(0)][Column(c)].c).collect();
+        assert_eq!(row, "after", "nothing of the payload was drawn");
+        let below: String = (0..20).map(|c| s.term().grid()[Line(1)][Column(c)].c).collect();
+        assert!(below.trim().is_empty(), "{below:?}");
+        // A declined inline file is the same: dropped, and what follows draws at once.
+        let file = format!("\x1b]1337;File=name=YS5wbmc=;size=68;inline=1:{}\x07", png_b64());
+        let mut s = Screen::new(20, 6);
+        s.feed(format!("{file}next").as_bytes());
+        s.inline_answered(false);
+        let row: String = (0..4).map(|c| s.term().grid()[Line(0)][Column(c)].c).collect();
+        assert_eq!(row, "next");
+    }
+
     /// The output held behind a waiting inline file is capped (a tmux pane cannot pause):
     /// past `limits.held` the file is dropped, as a No, and everything held is read; the next
     /// inline file is a new question with its own number.

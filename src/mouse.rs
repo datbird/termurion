@@ -688,7 +688,7 @@ mod tests {
         let cell = (8.0, 16.0);
         let hit = crate::scene::completion_rect(&rows, 0, None, (20.0, 40.0), bounds, cell).unwrap().0;
         let mut frame = crate::scene::Frame::default();
-        crate::scene::completion_list(&mut frame, &rows, 0, None, (20.0, 40.0), bounds, cell);
+        crate::scene::completion_list(&mut frame, &rows, 0, None, (20.0, 40.0), bounds, cell, false);
         assert!(frame.popups.iter().any(|q| q.rect == hit), "the first popup quad is the hit rect");
     }
 

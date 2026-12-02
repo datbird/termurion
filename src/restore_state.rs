@@ -251,6 +251,34 @@ pub fn load_progress(session: &Value) -> crate::progress::Progress {
     }
 }
 
+/// A program's Kitty drag-and-drop registration (iTerm2 8cdafc0e9): a program still running
+/// when Termurion restarts registered once at startup and will not again.
+pub const KITTY_DND_KEY: &str = "Kitty DnD Registration";
+
+/// Saves the registration; removes the key when the program registered for nothing.
+pub fn save_dnd(session: &mut toml::Table, r: Option<crate::kitty_dnd::Registration>) {
+    let Some(r) = r else {
+        session.remove(KITTY_DND_KEY);
+        return;
+    };
+    let mut t = toml::Table::new();
+    t.insert("accepting drops".into(), Value::Boolean(true));
+    if let Some(id) = r.id {
+        t.insert("multiplexer ID".into(), Value::Integer(i64::from(id)));
+    }
+    session.insert(KITTY_DND_KEY.into(), Value::Table(t));
+}
+
+/// The saved registration; anything absent or malformed is none.
+pub fn load_dnd(session: &Value) -> Option<crate::kitty_dnd::Registration> {
+    let t = session.get(KITTY_DND_KEY)?.as_table()?;
+    if t.get("accepting drops").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let id = t.get("multiplexer ID").and_then(Value::as_integer).and_then(|i| u32::try_from(i).ok());
+    Some(crate::kitty_dnd::Registration { id })
+}
+
 /// Saved session tab status (`SESSION_ARRANGEMENT_TAB_STATUS`, `iTermSessionTabStatus.arrangementDictionary`).
 pub const TAB_STATUS_KEY: &str = "Tab Status";
 

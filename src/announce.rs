@@ -54,6 +54,12 @@ pub fn worth_promoting(text: &str) -> bool {
     desired >= 10 && actual <= desired / 4
 }
 
+/// Whether the JSON offer shows (iTerm2 d661a610e): only while the selection offers the JSON
+/// replacement. A copy that cannot show it leaves the one-time offer for a later copy.
+pub fn promotion_shows(selection_offers_json: bool) -> bool {
+    selection_offers_json
+}
+
 // ---- offering to resume an agent conversation a restart ended (iTerm2 3b08436fa, issue 13171)
 
 use crate::layout::PaneId;
@@ -374,6 +380,20 @@ mod tests {
         assert_eq!(resize_announcement(ResizePermission::Allowed), None);
         assert_eq!(resize_announcement(ResizePermission::Denied), Some((RESIZE_ID, RESIZE_TEXT, RESIZE_SUPPRESS_KEY)));
         assert_eq!(resize_announcement(ResizePermission::DeniedInactive).map(|a| a.2), Some("NoSyncSuppressPromptToEnableUnfocusedResizing"));
+    }
+
+    /// iTerm2 d661a610e: a copy whose selection offers no JSON replacement (a box selection, text
+    /// that did not start at column 0, a selection that changed) leaves the one-time offer for
+    /// the next copy.
+    #[test]
+    fn the_json_promotion_is_used_only_when_shown() {
+        assert!(promotion_shows(true));
+        assert!(!promotion_shows(false));
+        let src = include_str!("app/announce_ui.rs");
+        let f = &src[src.find("fn json_promotion(").unwrap()..src.find("fn json_try_now(").unwrap()];
+        let checked = f.find("an::promotion_shows(offers)").expect("the offer asks first");
+        let used = f.find("self.globals.set(an::JSON_PROMOTED_KEY").expect("and then uses itself up");
+        assert!(checked < used && f.contains("replacement_kinds(pane)"), "{f}");
     }
 
     #[test]

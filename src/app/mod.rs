@@ -4379,6 +4379,13 @@ impl App {
         crate::tab_theme::forced_dark(self.tab_style()).unwrap_or_else(|| self.system_dark())
     }
 
+    /// Whether toasts and the session popups draw dark: the theme's look, and under Minimal the
+    /// focused session's background (iTerm2 49ad0c97e).
+    pub(super) fn popups_dark(&self) -> bool {
+        let session_dark = self.focused_id().and_then(|id| self.panes.get(&id)).is_none_or(|p| scene::filler_dark(p.screen().palette.bg));
+        crate::tab_theme::popups_dark(self.tab_style(), self.dark(), session_dark)
+    }
+
     /// The window's own winit theme (Windows' mode when nothing is forced), dark when unknown.
     pub(super) fn system_dark(&self) -> bool {
         self.gpu.as_ref().and_then(|g| g.window.theme()).is_none_or(|t| t == winit::window::Theme::Dark)
@@ -7755,7 +7762,7 @@ impl App {
         }
         self.draw_find_cursor(&mut frame, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell);
         if let Some((text, _)) = self.toast.as_ref().filter(|(_, until)| Instant::now() < *until) {
-            overlay_drawn.push((mouse::Overlay::Toast, scene::toast(&mut frame, text, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell)));
+            overlay_drawn.push((mouse::Overlay::Toast, scene::toast(&mut frame, text, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell, self.popups_dark())));
         }
         // The first-selection notice of a clicked command (13s Task 9), over the panes and the toast.
         overlay_drawn.extend(self.draw_command_info(&mut frame, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell).map(|r| (mouse::Overlay::CommandInfo, r)));

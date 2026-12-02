@@ -261,6 +261,24 @@ mod tests {
 
     const AT: Session = Session { bracketed: true, shell_integration: true, at_prompt: true, wait_default: true };
 
+    /// iTerm2 e29a787c3: "1\n2\n3\n4\n5\n" is five lines (a trailing line end starts none), and the
+    /// same text with its line feeds turned to carriage returns is five lines too, not one. Already
+    /// how `stats` counts; kept as the regression.
+    #[test]
+    fn advanced_paste_counts_cr_lines_and_no_extra_trailing_line() {
+        assert_eq!(stats("1\n2\n3\n4\n5\n"), "10 bytes in 5 lines.");
+        assert_eq!(stats("1\r2\r3\r4\r5\r"), "10 bytes in 5 lines.");
+        assert_eq!(stats("a\r\nb\r\n"), "6 bytes in 2 lines.");
+        assert_eq!(stats("a\n\nb"), "4 bytes in 3 lines.");
+        assert_eq!(stats(""), "0 bytes in 0 lines.");
+        assert_eq!(stats("abc"), "3 bytes in 1 line.");
+        // Through the form: converting line feeds to carriage returns keeps the count.
+        let d = Defaults::default();
+        let f = Form::new("1\n2\n3\n4\n5\n", &d, Session::default());
+        assert!(f.convert_newlines);
+        assert_eq!(stats(&f.preview("1\n2\n3\n4\n5\n")), "10 bytes in 5 lines.");
+    }
+
     #[test]
     fn advanced_paste_follows_iterm2() {
         let d = Defaults::default();

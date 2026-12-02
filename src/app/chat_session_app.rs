@@ -851,6 +851,8 @@ impl App {
         let routes = match kind {
             IndicatorKind::AiLinked => chat_routes::indicator_routes(true, false, &reference),
             IndicatorKind::AiStreaming => chat_routes::indicator_routes(false, true, &reference),
+            // The pin's popover links to Unpin.
+            IndicatorKind::Pin => chat_routes::pin_routes(&reference),
             _ => return false,
         };
         let Some(hwnd) = self.view() else { return true };
@@ -897,6 +899,7 @@ impl App {
                     self.stop_streaming(&chat);
                 }
             }
+            Route::UnpinHotkeyWindow(session) => self.unpin_hotkey_window(session),
             Route::RevealAnnotation { session, id } => self.reveal_ai_annotation(session, id, event_loop),
             Route::RevealLocation { session, start, end } => self.reveal_ai_location(session, *start, *end),
             Route::RevealMark { session, mark } => {

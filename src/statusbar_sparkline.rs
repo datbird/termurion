@@ -20,6 +20,13 @@ pub const SLIDE: Duration = Duration::from_secs(1);
 /// Mode's 1 fps has no Windows analog, per the Resume notes' decisions).
 pub const FRAME: Duration = Duration::from_millis(200);
 
+/// Whether the graphs slide between samples: the setting, and never in Low Power Mode, where the
+/// graph moves one step per sample instead. A frame-rate hint did not save energy there, so no
+/// frames are asked for at all (iTerm2 e4a99fc85).
+pub fn animating(setting: bool, low_power: bool) -> bool {
+    setting && !low_power
+}
+
 /// The content rect a graph's path is drawn in (`SPK:447-543`): inset 4 from each edge
 /// that has a text reserve, else 0; y 2.5; height `view_h - 5`.
 pub fn graph_rect(view_w: f32, view_h: f32, left_reserve: f32, right_reserve: f32) -> Rect {
@@ -188,6 +195,23 @@ mod tests {
 
         assert_eq!(ceiling(&[&[0.0, 0.0, 0.0]]), 1.0);
         assert_eq!(ceiling(&[&[0.2, 3.0]]), 3.0);
+    }
+
+    /// iTerm2 e4a99fc85: in Low Power Mode a graph steps once per sample, with no animation and no
+    /// frames between samples.
+    #[test]
+    fn sparklines_tick_once_a_second_in_low_power() {
+        assert!(animating(true, false));
+        assert!(!animating(true, true), "low power: no slide");
+        assert!(!animating(false, false) && !animating(false, true));
+        // Not animating, the path draws in place whenever the sample came.
+        assert_eq!(slide(Some(Duration::from_millis(100)), animating(true, true), 2.0), 0.0);
+        approx(slide(Some(Duration::from_millis(100)), animating(true, false), 2.0), 1.8);
+        // The app reads it in the three places that drive the slide.
+        let ui = include_str!("app/metrics_ui.rs");
+        assert_eq!(ui.matches("self.globals.bool(ANIMATE_KEY)").count(), 1, "every reader goes through animate_graphs");
+        assert!(ui.matches("self.animate_graphs()").count() >= 2 && ui.contains("fn animate_graphs"));
+        assert!(include_str!("power.rs").contains("cached_low_power_mode"));
     }
 
     #[test]

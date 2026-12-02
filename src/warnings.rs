@@ -209,6 +209,18 @@ pub fn checkbox_label(spec: &Spec) -> Option<&'static str> {
 /// "Cancel" (Escape) already have a key and get none. iTerm2 never marks a letter as
 /// taken, so two buttons can share one.
 pub fn shortcuts(labels: &[String]) -> Vec<Option<(usize, char)>> {
+    shortcuts_with(labels, false)
+}
+
+/// `shortcuts` as iTerm2 now assigns them: a letter already taken is skipped, so the next
+/// letter of the label is used (iTerm2 023d97c2a), and H, Q, W and M never are (Hide, Quit,
+/// Close and Minimize, 1a10eb1e3). With `text_field`, the accessory holds text to edit, so
+/// A, C, V, X and Z stay free for select all, copy, paste, cut and undo.
+pub fn shortcuts_with(labels: &[String], text_field: bool) -> Vec<Option<(usize, char)>> {
+    let mut taken: Vec<char> = vec!['h', 'q', 'w', 'm'];
+    if text_field {
+        taken.extend(['a', 'c', 'v', 'x', 'z']);
+    }
     labels
         .iter()
         .enumerate()
@@ -216,10 +228,22 @@ pub fn shortcuts(labels: &[String]) -> Vec<Option<(usize, char)>> {
             if i == 0 || label == "Cancel" {
                 return None;
             }
-            label.chars().enumerate().find(|(_, c)| c.is_ascii_alphabetic()).map(|(at, c)| (at, c.to_ascii_lowercase()))
+            let (at, c) = label.chars().enumerate().find(|(_, c)| c.is_ascii_alphabetic() && !taken.contains(&c.to_ascii_lowercase()))?;
+            let c = c.to_ascii_lowercase();
+            taken.push(c);
+            Some((at, c))
         })
         .collect()
 }
+
+/// Whether the warning's accessory holds a text field: the tab size of the paste-with-tabs
+/// question (its "Convert tabs to spaces" button names it).
+pub fn has_text_field(spec: &Spec) -> bool {
+    spec.labels.iter().any(|l| l == TABS_BUTTON)
+}
+
+/// The paste-with-tabs question's button that turns tabs into spaces.
+pub const TABS_BUTTON: &str = "Convert tabs to spaces";
 
 /// The text of a warning shown because "Always show alerts with remembered selections" is
 /// on (`iTermWarning.m:333-339`).
@@ -251,7 +275,18 @@ pub struct Entry {
     pub count: i64,
     /// The silence episode the count belongs to (`episode`).
     pub episode: Option<String>,
+    /// An announcement only: the setting holding the choice that hides it, and what it held
+    /// when it was hidden (iTerm2 11462c19a). Un-suppressing removes the setting.
+    pub key: Option<String>,
+    pub value: Option<Value>,
 }
+
+/// An announcement's catalog identifier: the prefix keeps it apart from a warning's.
+pub const ANNOUNCEMENT_PREFIX: &str = "Announcement:";
+/// The response shown for an announcement that is hidden and answers nothing.
+pub const NOT_SHOWN: &str = "Not Shown";
+/// An announcement's repeated hiding is counted once a second at most.
+const ANNOUNCEMENT_RECORD_EVERY: f64 = 1.0;
 
 /// The warnings answered automatically, by identifier (`iTermSuppressedAlerts`).
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -281,6 +316,8 @@ impl Catalog {
                     last,
                     count: t.get("count").and_then(Value::as_integer).unwrap_or(0),
                     episode: text("episode"),
+                    key: text("userDefaultsKey"),
+                    value: t.get("suppressingValue").cloned(),
                 };
                 Some((id.clone(), entry))
             })
@@ -304,6 +341,12 @@ impl Catalog {
             if let Some(ep) = &e.episode {
                 t.insert("episode".into(), Value::String(ep.clone()));
             }
+            if let Some(k) = &e.key {
+                t.insert("userDefaultsKey".into(), Value::String(k.clone()));
+            }
+            if let Some(v) = &e.value {
+                t.insert("suppressingValue".into(), v.clone());
+            }
             out.insert(id.clone(), Value::Table(t));
         }
         Value::Table(out)
@@ -326,13 +369,64 @@ impl Catalog {
             last: now,
             count: previous + 1,
             episode,
+            key: None,
+            value: None,
         };
         self.entries.insert(id.to_string(), entry);
     }
 
-    /// Drops entries whose silence has lapsed (`prune`, `SA:101-107`).
+    /// A warning's remembered answer, listed as soon as the person chose it, not counted as an
+    /// automatic answer (`recordRememberedSelection`, iTerm2 11462c19a).
+    pub fn record_choice(&mut self, spec: &Spec, label: &str, episode: Option<String>, now: f64) {
+        let Some(id) = spec.id.as_deref() else { return };
+        let before = self.entries.get(id).map(|e| e.count);
+        self.record(spec, label, episode, now);
+        if let Some(e) = self.entries.get_mut(id) {
+            e.count = before.unwrap_or(0);
+        }
+    }
+
+    /// An announcement hidden or answered by the choice saved under `key`. False when nothing is
+    /// saved there (it could not be un-suppressed), in which case nothing is recorded. An
+    /// automatic hiding continues the count while the choice is unchanged and is recorded at
+    /// most once a second, so a flood costs one lookup.
+    pub fn record_announcement(&mut self, s: &dyn Store, key: &str, title: &str, response: Option<&str>, automatic: bool, now: f64) -> bool {
+        let Some(value) = s.get(key) else { return false };
+        let id = format!("{ANNOUNCEMENT_PREFIX}{key}");
+        let same = self.entries.get(&id).filter(|e| e.value.as_ref() == Some(&value));
+        if automatic && same.is_some_and(|e| now - e.last < ANNOUNCEMENT_RECORD_EVERY && now >= e.last) {
+            return true;
+        }
+        let previous = same.map_or(0, |e| e.count);
+        let entry = Entry {
+            id: id.clone(),
+            title: title.to_string(),
+            heading: None,
+            label: response.map_or_else(|| NOT_SHOWN.to_string(), |r| r.replacen('_', "", 1)),
+            last: now,
+            count: previous + i64::from(automatic),
+            episode: None,
+            key: Some(key.to_string()),
+            value: Some(value),
+        };
+        self.entries.insert(id, entry);
+        true
+    }
+
+    /// Whether an announcement whose answer is saved under `key` stays hidden: false when
+    /// nothing is saved there or "Always show alerts with remembered selections" is on;
+    /// otherwise it is recorded as hidden (`shouldSuppressAnnouncement`).
+    pub fn suppress_announcement(&mut self, s: &dyn Store, key: &str, title: &str, response: Option<&str>, show_remembered: bool, now: f64) -> bool {
+        if show_remembered || s.get(key).is_none() {
+            return false;
+        }
+        self.record_announcement(s, key, title, response, true, now)
+    }
+
+    /// Drops entries whose silence has lapsed (`prune`, `SA:101-107`). An announcement stays
+    /// while its setting still holds what it held when it was hidden.
     pub fn prune(&mut self, s: &dyn Store, now: f64) {
-        self.entries.retain(|id, _| is_silenced(s, id, now));
+        self.entries.retain(|id, e| still_suppressed(s, id, e, now));
     }
 
     /// The silenced entries, newest first (`currentlySuppressedAlerts`, `SA:166-172`).
@@ -345,16 +439,37 @@ impl Catalog {
 
     /// Forgets one warning's answer so it is asked again (`unsuppressIdentifier:`, `SA:189-199`).
     pub fn unsuppress(&mut self, s: &mut dyn Store, id: &str) {
-        clear_saved(s, id);
-        self.entries.remove(id);
+        let entry = self.entries.remove(id);
+        clear_suppression(s, id, entry.as_ref());
     }
 
     /// Forgets every listed warning's answer (`unsuppressAll`, `SA:201-211`).
     pub fn unsuppress_all(&mut self, s: &mut dyn Store) {
-        for id in self.entries.keys() {
-            clear_saved(s, id);
+        for (id, e) in std::mem::take(&mut self.entries) {
+            clear_suppression(s, &id, Some(&e));
         }
-        self.entries.clear();
+    }
+}
+
+/// Whether an entry still hides what it listed: a warning while its silence lasts; an
+/// announcement while its setting holds the value it held then.
+fn still_suppressed(s: &dyn Store, id: &str, e: &Entry, now: f64) -> bool {
+    match &e.key {
+        Some(key) => matches!((s.get(key), &e.value), (Some(now_value), Some(then)) if now_value == *then),
+        None => is_silenced(s, id, now),
+    }
+}
+
+/// Removes whatever hides an entry. An announcement's setting is deleted only while it still
+/// holds the choice that hid it: a newer choice made elsewhere stays.
+fn clear_suppression(s: &mut dyn Store, id: &str, e: Option<&Entry>) {
+    match e.and_then(|e| e.key.as_deref().map(|k| (k, e))) {
+        Some((key, e)) => {
+            if matches!((s.get(key), &e.value), (Some(now_value), Some(then)) if now_value == *then) {
+                s.remove(key);
+            }
+        }
+        None => clear_saved(s, id),
     }
 }
 
@@ -603,6 +718,75 @@ mod tests {
         assert_eq!(of(&["OK", "\u{e9}t\u{e9}"]), [None, Some((1, 't'))]);
         assert_eq!(of(&["OK", "123"]), [None, None]);
         assert_eq!(of(&[]), Vec::<Option<(usize, char)>>::new());
+    }
+
+    /// iTerm2 023d97c2a and 1a10eb1e3: a taken letter is skipped, H Q W M are never used, and a text
+    /// field keeps A C V X Z for editing.
+    #[test]
+    fn alert_shortcuts_keep_editing_keys_and_skip_h_q_w_m() {
+        let of = |labels: &[&str], text: bool| shortcuts_with(&labels.iter().map(|l| l.to_string()).collect::<Vec<_>>(), text);
+        assert_eq!(of(&["OK", "Help"], false), [None, Some((1, 'e'))], "H is Hide");
+        assert_eq!(of(&["OK", "Hide", "Wipe"], false), [None, Some((1, 'i')), Some((2, 'p'))], "H and W skipped, then a letter another button holds");
+        assert_eq!(of(&["OK", "Apple", "Ant"], false), [None, Some((0, 'a')), Some((1, 'n'))], "two buttons never share one");
+        assert_eq!(of(&["OK", "Quit", "Minimize"], false), [None, Some((1, 'u')), Some((1, 'i'))]);
+        assert_eq!(of(&["OK", "Convert tabs to spaces", "Advanced..."], true), [None, Some((1, 'o')), Some((1, 'd'))], "C and A stay free for the field");
+        assert_eq!(of(&["OK", "Convert tabs to spaces", "Advanced..."], false), [None, Some((0, 'c')), Some((0, 'a'))]);
+        assert_eq!(of(&["OK", "Zoom", "Xray"], true), [None, Some((1, 'o')), Some((1, 'r'))]);
+        assert_eq!(of(&["OK", "Cancel"], true), [None, None]);
+        let tabs = Spec { labels: vec!["OK".into(), "Cancel".into(), TABS_BUTTON.into(), "Advanced...".into()], ..spec(Kind::Permanent, &[], None) };
+        assert!(has_text_field(&tabs) && !has_text_field(&spec(Kind::Permanent, &["OK", "Cancel"], Some(1))));
+    }
+
+    /// iTerm2 11462c19a: an announcement answered by a saved choice is listed with that choice,
+    /// un-suppressing removes the choice, and a changed choice drops the row.
+    #[test]
+    fn suppressed_alerts_lists_announcements_and_unsuppresses() {
+        let key = "NoSyncSuppressPromptToEnableResizing";
+        let mut s = MapStore::default();
+        let mut c = Catalog::default();
+        assert!(!c.suppress_announcement(&s, key, "Allow it?", None, false, NOW), "nothing saved: shown, not listed");
+        assert!(c.entries.is_empty());
+        s.set(key, Value::Boolean(true));
+        // The person just chose: listed at once, not counted.
+        assert!(c.record_announcement(&s, key, "Allow it?", Some("Don\u{2019}t Show This Again"), false, NOW));
+        let id = format!("{ANNOUNCEMENT_PREFIX}{key}");
+        assert_eq!(c.entries[&id].count, 0);
+        assert_eq!(c.entries[&id].label, "Don\u{2019}t Show This Again");
+        // Hidden later: counted once a second at most.
+        assert!(c.suppress_announcement(&s, key, "Allow it?", None, false, NOW + 5.0));
+        assert!(c.suppress_announcement(&s, key, "Allow it?", None, false, NOW + 5.2));
+        assert_eq!(c.entries[&id].count, 1, "a flood within a second counts once");
+        assert_eq!(c.entries[&id].label, NOT_SHOWN, "hidden, answering nothing");
+        assert!(c.suppress_announcement(&s, key, "Allow it?", None, false, NOW + 7.0));
+        assert_eq!(c.entries[&id].count, 2);
+        // "Always show alerts with remembered selections" shows it anyway.
+        assert!(!c.suppress_announcement(&s, key, "Allow it?", None, true, NOW + 9.0));
+        // It lists, survives the stored form, and un-suppressing clears the choice.
+        let current = c.current(&s, NOW + 9.0);
+        assert_eq!(current.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), [id.as_str()]);
+        let mut back = Catalog::from_value(Some(&c.to_value()));
+        assert_eq!(back.entries[&id].key.as_deref(), Some(key));
+        back.unsuppress(&mut s, &id);
+        assert_eq!(s.get(key), None, "the announcement shows again");
+        assert!(back.entries.is_empty());
+        // A choice changed elsewhere ends the row and is not deleted by an old un-suppress.
+        s.set(key, Value::Boolean(true));
+        assert!(c.record_announcement(&s, key, "Allow it?", None, true, NOW + 10.0));
+        s.set(key, Value::Boolean(false));
+        assert!(c.current(&s, NOW + 11.0).is_empty(), "the saved value changed");
+        s.set(key, Value::Boolean(true));
+        c.record_announcement(&s, key, "Allow it?", None, false, NOW + 12.0);
+        s.set(key, Value::Boolean(false));
+        c.unsuppress_all(&mut s);
+        assert_eq!(s.get(key), Some(Value::Boolean(false)), "a newer choice is never deleted");
+        // A warning's choice is listed the moment it is made, without counting.
+        let x = spec(Kind::Permanent, &["OK", "Cancel"], Some(1));
+        permanent(&mut s, 0);
+        c.record_choice(&x, "OK", episode(&s, "NoSyncX", NOW), NOW);
+        assert_eq!(c.entries["NoSyncX"].count, 0);
+        c.record(&x, "OK", episode(&s, "NoSyncX", NOW), NOW + 1.0);
+        c.record_choice(&x, "OK", episode(&s, "NoSyncX", NOW), NOW + 2.0);
+        assert_eq!(c.entries["NoSyncX"].count, 1, "an automatic count is kept");
     }
 
     #[test]

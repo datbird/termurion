@@ -1353,7 +1353,7 @@ impl SettingsWindow {
                     }
                     // iTerm2 shows a warning button whose click shows this text; Termurion shows the text.
                     if separate && crate::tab_theme::mode_warning(style, separate) {
-                        ui.colored_label(ui.visuals().warn_fg_color, crate::tab_theme::MODE_WARNING);
+                        ui.colored_label(ui.visuals().warn_fg_color, crate::tab_theme::mode_warning_text(style));
                     }
                 }
                 egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
@@ -1772,6 +1772,12 @@ impl SettingsWindow {
             self.host.request_redraw();
         }
         edit
+    }
+
+    /// Edit > Find with Settings in front: the search field takes the keyboard (iTerm2 88c2b73eb).
+    pub fn focus_search(&mut self) {
+        self.search.focus = true;
+        self.host.request_redraw();
     }
 
     /// Draw again: something the window shows changed outside it (discovered Ollama models, a
@@ -2512,6 +2518,18 @@ pub(crate) fn control_bare(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting
     control_inner(ui, profile, s, dark, false)
 }
 
+/// A popup's title for the saved value: its entry, else (for a text value that is in no entry, such
+/// as a Dynamic Profile naming a scheme that does not exist) the setting's default's entry instead of
+/// a blank popup (iTerm2 8d5538e58). A missing or non-text value, or a default that is no entry
+/// either, shows nothing.
+pub(crate) fn popup_title(choices: &[schema::Choice], saved: Option<&Value>, default: Option<&Value>) -> String {
+    let label_of = |v: &Value| choices.iter().find(|c| &c.value == v).map(|c| c.label.clone());
+    match saved {
+        Some(v) => label_of(v).or_else(|| if v.is_str() { default.and_then(label_of) } else { None }).unwrap_or_default(),
+        None => String::new(),
+    }
+}
+
 fn control_inner(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting, dark: bool, labels: bool) -> bool {
     let top = ui.cursor().top();
     let key = edit_key(profile, s, dark);
@@ -2649,7 +2667,7 @@ fn control_inner(ui: &mut egui::Ui, profile: &mut Profile, s: &Setting, dark: bo
                         ui.label(&s.label);
                     }
                     let now = current.clone();
-                    let shown = s.choices.iter().find(|c| Some(&c.value) == now.as_ref()).map_or("".to_string(), |c| c.label.clone());
+                    let shown = popup_title(&s.choices, now.as_ref(), reset_to.as_ref());
                     let r = egui::ComboBox::from_id_salt(&s.key).selected_text(shown).show_ui(ui, |ui| {
                         for c in &s.choices {
                             if ui.selectable_label(Some(&c.value) == now.as_ref(), &c.label).clicked() {
@@ -2804,6 +2822,24 @@ fn shows_ai_models_on(mode: Mode, page: Page, sub: crate::settings_ai::SubTab) -
 #[cfg(test)]
 mod tests {
     use crate::test_tmp::TempDir;
+
+    /// iTerm2 8d5538e58: a popup whose saved text value is in no entry shows the setting's default,
+    /// not a blank; a missing value stays as it was, and a default that is no entry either shows
+    /// nothing (the keyboard locale popup stays blank with no locale set).
+    #[test]
+    fn a_popup_with_an_unknown_saved_value_shows_the_default() {
+        use crate::schema::Choice;
+        use toml::Value::{Integer, String as Text};
+        let choices = vec![Choice { value: Text("a".into()), label: "Alpha".into() }, Choice { value: Text("b".into()), label: "Beta".into() }];
+        let t = |s: &str| Text(s.into());
+        assert_eq!(super::popup_title(&choices, Some(&t("b")), Some(&t("a"))), "Beta", "a known value shows its entry");
+        assert_eq!(super::popup_title(&choices, Some(&t("gone")), Some(&t("a"))), "Alpha", "an unknown value shows the default");
+        assert_eq!(super::popup_title(&choices, Some(&t("gone")), Some(&t("also gone"))), "", "no entry for either: no selection");
+        assert_eq!(super::popup_title(&choices, Some(&t("gone")), None), "");
+        assert_eq!(super::popup_title(&choices, None, Some(&t("a"))), "", "no value: the popup is left alone");
+        assert_eq!(super::popup_title(&choices, Some(&Integer(9)), Some(&t("a"))), "", "only a text value falls back");
+    }
+
     /// The Import from iTerm2 path for a settings plist: the picked file's profiles land in the
     /// store, its keys in the globals, and the AI migration flag is reset once for a plist only.
     #[test]

@@ -282,7 +282,7 @@ mod tests {
     use crate::warnings::Entry;
 
     fn entry(id: &str, heading: Option<&str>, title: &str, label: &str, last: f64) -> Entry {
-        Entry { id: id.into(), title: title.into(), heading: heading.map(str::to_string), label: label.into(), last, count: 1, episode: None }
+        Entry { id: id.into(), title: title.into(), heading: heading.map(str::to_string), label: label.into(), last, count: 1, episode: None, key: None, value: None }
     }
 
     #[test]

@@ -620,7 +620,7 @@ impl App {
                     w.require_read(0);
                 }
                 // The tabs question holds the tab size field.
-                if matches!(ask.then, Then::Paste(_)) && ask.spec.labels.iter().any(|l| l == "Convert tabs to spaces") {
+                if matches!(ask.then, Then::Paste(_)) && crate::warnings::has_text_field(&ask.spec) {
                     w.with_tab_size(self.globals.int("PasteTabToStringTabStopSize") as i32);
                 }
                 // Shown and in front once it has its size (a launch question sat behind the terminal).

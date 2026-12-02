@@ -131,7 +131,7 @@ impl App {
         // A framing session shows its remote's CPU (the session's own publisher); the local
         // sample times do not drive its slide.
         let remote = if kind == Kind::Cpu { self.panes.get(&pane).and_then(|p| p.remote_cpu()) } else { None };
-        let since = self.globals.bool(ANIMATE_KEY).then(|| own.map(|t| t.elapsed())).flatten().filter(|_| remote.is_none());
+        let since = self.animate_graphs().then(|| own.map(|t| t.elapsed())).flatten().filter(|_| remote.is_none());
         graph_of(kind, c, &self.meters, crate::platform::metrics::has_battery(), since, remote)
     }
 
@@ -192,11 +192,17 @@ impl App {
         any
     }
 
+    /// Whether the graphs slide: the setting, and not in Low Power Mode (`sp::animating`). The power
+    /// state is the one `tick_meters` sampled, at most once a second.
+    fn animate_graphs(&self) -> bool {
+        sp::animating(self.globals.bool(ANIMATE_KEY), self.power.cached_low_power_mode())
+    }
+
     /// The meters whose graphs are sliding now: with `animateGraphStatusBarComponents`, a
     /// meter whose own last sample is under a second old (one frame more, so the last frame
     /// draws in place).
     fn sliding(&self, now: Instant) -> Wanted {
-        if !self.globals.bool(ANIMATE_KEY) {
+        if !self.animate_graphs() {
             return Wanted::default();
         }
         let recent = |t: Option<Instant>| t.is_some_and(|t| now.saturating_duration_since(t) < sp::SLIDE + sp::FRAME);
@@ -210,6 +216,8 @@ impl App {
     /// rate). With no sliding graph on screen nothing asks for frames. When to come back.
     pub(super) fn tick_meters(&mut self, now: Instant) -> Option<Instant> {
         let wanted = self.wanted_meters();
+        // Sampled at most once a second, with the meters (no timer of its own).
+        self.power.low_power_mode(now, crate::power::sample);
         let exclude = self.globals.bool(EXCLUDE_TUNNELS_KEY);
         let changed = self.meters.tick(now, wanted, exclude, &mut self.samplers);
         let sliding = self.sliding(now);

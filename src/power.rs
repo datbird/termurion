@@ -41,6 +41,11 @@ impl Default for Poll {
 }
 
 impl Poll {
+    /// Low Power Mode as last sampled, without sampling (a reader that cannot take `&mut`).
+    pub fn cached_low_power_mode(&self) -> bool {
+        self.state.low_power_mode()
+    }
+
     /// Low Power Mode now; `sample` is called at most once per `POLL`.
     pub fn low_power_mode(&mut self, now: std::time::Instant, sample: impl FnOnce() -> Option<State>) -> bool {
         if self.next.is_none_or(|t| now >= t) {

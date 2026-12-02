@@ -285,7 +285,11 @@ impl App {
             }
         // The web items (`CMH:549-563`).
         if let Some(text) = &short {
-            c.locally_openable = self.link_locally_openable(text);
+            // The URL items show only when the selection makes a URL, as Open Selection as URL will (52f95bb02).
+            let prefs = self.url_prefs(id);
+            let url = crate::url_guess::url_for_selection(text, &prefs, true);
+            c.open_url = url.is_some();
+            c.locally_openable = self.link_locally_openable(url.as_deref().unwrap_or(text));
             if let Some(url) = crate::web_popover::quick_look_target(text) {
                 c.quick_look = true;
                 pend.quick_look = Some((url, self.pointer_screen()));

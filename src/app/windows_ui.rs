@@ -2213,7 +2213,7 @@ impl App {
                 // Staying on its screen, its screen may still have changed size.
                 let style = self.win_style;
                 if placement::reframe_hotkey(style, moved) {
-                    self.apply_window_style(style, false);
+                    self.reframe_hotkey_window(style);
                 }
             } else {
                 match frames::refit(self.win_style) {

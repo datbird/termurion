@@ -1163,6 +1163,63 @@ mod tests {
         assert!(open.contains("LocalPath::semantic(") && open.contains("open_with_shell("), "a Semantic History file opens as a judged LocalPath");
     }
 
+    /// Decodes `%XX` once, as an editor reading its URL's query value does.
+    fn decode_once(s: &str) -> String {
+        let b = s.as_bytes();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i] == b'%' {
+                out.push(u8::from_str_radix(&s[i + 1..i + 3], 16).unwrap());
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    /// iTerm2 709472649: an editor URL built from a file name encodes each value exactly once. A space
+    /// is %20 (not %2520), and `&`, `=`, `+`, `#` and `%` cannot split the query or be read twice. A
+    /// Semantic History "url" action fills its template through `percent_encode`, one pass per value.
+    #[test]
+    fn editor_urls_encode_values_once() {
+        let template = "txmt://open?url=file://\\1&line=\\2";
+        for path in ["/file with space/x.txt", "/file&/x.txt", "/dir/a#b.txt", "/dir/a?b.txt", "/dir/%41.txt", "/a=b+c/x.txt"] {
+            let url = fill(template, [path, "12", "", "", ""], percent_encode);
+            let query = url.strip_prefix("txmt://open?url=").unwrap();
+            let (value, line) = query.split_once("&line=").expect("the value did not split the query");
+            assert_eq!(line, "12", "{path}");
+            let encoded = value.strip_prefix("file://").unwrap();
+            assert!(!encoded.contains(['&', '#', '=', '+', ' ', '?']), "{path}: {encoded}");
+            assert_eq!(decode_once(value), format!("file://{path}"), "{path}: decoded once it is the raw path");
+        }
+        assert_eq!(fill(template, ["/file with space/x.txt", "", "", "", ""], percent_encode), "txmt://open?url=file://%2Ffile%20with%20space%2Fx.txt&line=");
+        assert_eq!(fill(template, ["/dir/%41.txt", "", "", "", ""], percent_encode), "txmt://open?url=file://%2Fdir%2F%2541.txt&line=", "a literal %41 is %2541, decoded once to %41");
+    }
+
+    /// iTerm2 762644229: MacVim wants an escaped file URL (the value decoded once is a well-formed
+    /// `file:///...`) and TextMate the raw path after `file://`. Termurion starts editors by program,
+    /// never through the mvim:// or txmt:// schemes by bundle identifier, so MacVim's form has no
+    /// code here; the TextMate form is what a "url" template gets: the raw path, encoded once.
+    #[test]
+    fn macvim_gets_an_escaped_file_url_and_textmate_the_raw_path() {
+        for path in ["/file with space/x.txt", "/dir/a#b.txt", "/dir/%41.txt"] {
+            let url = fill("txmt://open?url=file://\\1", [path, "", "", "", ""], percent_encode);
+            let value = url.strip_prefix("txmt://open?url=").unwrap();
+            assert_eq!(decode_once(value), format!("file://{path}"), "TextMate decodes once and strips file://: {path}");
+        }
+        // The editor program gets the path as one argument, whole, with no URL at all.
+        let t = Target::File { path: PathBuf::from("/file with space/x.txt"), line: Some(3), column: None };
+        let prefs = Prefs { action: "editor".into(), text: String::new(), editor: "/usr/bin/vim".into() };
+        let around = Around { prefix: "", suffix: "", cwd: "" };
+        match plan(&t, &prefs, &around, false) {
+            Some(Run::Spawn { program, args }) => assert_eq!((program, args), (PathBuf::from("/usr/bin/vim"), vec!["/file with space/x.txt".to_string()])),
+            other => panic!("{other:?}"),
+        }
+    }
+
     /// TWEAKS 6 review I4: the schemes Termurion owns (or does not offer) never reach the Windows handler.
     #[test]
     fn termurions_own_schemes_never_reach_the_windows_handler() {

@@ -416,6 +416,13 @@ struct ConfirmBody<'a> {
     guard_armed: bool,
 }
 
+/// Whether the tab size field takes the keyboard now: it is there, the window is not guarded (a guarded
+/// window holds no focused widget), and it has not yet (the first frame only, so a click elsewhere
+/// is not undone).
+pub fn focus_spaces_first(has_field: bool, guarded: bool, first_frame: bool) -> bool {
+    has_field && !guarded && first_frame
+}
+
 /// The alert's content: the text (scrolling past a height cap), the accessory, the checkbox and
 /// the buttons. Its frame and title row are `dialog_frame`'s.
 fn confirm_body(ui: &mut egui::Ui, b: ConfirmBody) -> ConfirmResult {
@@ -435,9 +442,17 @@ fn confirm_body(ui: &mut egui::Ui, b: ConfirmBody) -> ConfirmResult {
     }
     ui.add_space(6.0);
     if let Some(n) = spaces.as_mut() {
+        // The first frame puts the keyboard in the field, so a number typed at once reaches it (iTerm2
+        // 2f8072822: the alert never named it as its initial first responder).
+        let asked = ui.id().with("tab-size-focused");
+        let first = !ui.data(|d| d.get_temp::<bool>(asked)).unwrap_or(false);
         ui.horizontal(|ui| {
             ui.label(TAB_SIZE_LABEL);
-            ui.add(egui::DragValue::new(n).range(0..=100));
+            let field = ui.add(egui::DragValue::new(n).range(0..=100));
+            if focus_spaces_first(true, guard.is_some(), first) {
+                field.request_focus();
+                ui.data_mut(|d| d.insert_temp(asked, true));
+            }
         });
         ui.add_space(6.0);
     }
@@ -684,6 +699,25 @@ impl ConfirmWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// iTerm2 2f8072822: the paste-with-tabs alert puts the keyboard in its tab size field at once, so
+    /// typing a number without clicking the field first reaches it.
+    #[test]
+    fn the_tabs_prompt_focuses_the_spaces_field() {
+        assert!(focus_spaces_first(true, false, true));
+        assert!(!focus_spaces_first(false, false, true), "no field, nothing to focus");
+        assert!(!focus_spaces_first(true, true, true), "a guarded window holds no focus");
+        assert!(!focus_spaces_first(true, false, false), "only the first frame");
+        // Through the real drawing: a window with the field has the keyboard in it after one frame.
+        let ctx = egui::Context::default();
+        let (mut suppress, mut read, mut spaces) = (false, false, Some(4));
+        let (text, ok, cancel, actions, shortcuts, close) = ("Tabs".to_string(), "OK".to_string(), Some("Cancel".to_string()), Vec::<String>::new(), Vec::<Option<(usize, char)>>::new(), None);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            confirm_body(ui, ConfirmBody { text: &text, suppress: &mut suppress, checkbox: false, checkbox_label: ConfirmWindow::SUPPRESS, ok: &ok, cancel: &cancel, enter_cancels: false, actions: &actions, shortcuts: &shortcuts, underline: false, forget: false, close: &close, gated: None, read: &mut read, spaces: &mut spaces, guard: None, guard_armed: true });
+            assert!(ui.memory(|m| m.focused().is_some()), "the tab size field has the keyboard");
+        });
+        out.textures_delta.clear();
+    }
 
     #[test]
     fn a_guarded_window_waits_after_it_appears_and_after_it_regains_focus() {

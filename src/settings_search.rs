@@ -221,12 +221,35 @@ pub struct SearchState {
     pub selected: usize,
     /// A setting to reveal at the next frame, as a search result does (the horizontal scroll note's Settings button).
     pub pending: Option<String>,
+    /// Edit > Find asked for the field: it takes the keyboard at the next frame.
+    pub focus: bool,
+}
+
+/// What a find command does while Settings is the key window (iTerm2 88c2b73eb): Find... focuses the
+/// search field there, and the other find commands do nothing, where they would have opened the
+/// find bar of the terminal behind it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FindRoute {
+    /// Not Settings' to take: the terminal's find.
+    Terminal,
+    FocusSearch,
+    Nothing,
+}
+
+pub fn find_route(selector: &str, label: &str, settings_is_key: bool) -> FindRoute {
+    if !settings_is_key || !crate::browser_find::is_find_family(selector) || selector == "findGlobally:" {
+        return FindRoute::Terminal;
+    }
+    if selector == "performFindPanelAction:" && label == "Find..." { FindRoute::FocusSearch } else { FindRoute::Nothing }
 }
 
 /// Draws the field and, while it has focus with text in it, the results under it. The returned
 /// document is the one to reveal (the field is then cleared).
 pub fn field(ui: &mut egui::Ui, st: &mut SearchState) -> Option<&'static Doc> {
     let r = crate::settings_keys::field(ui, egui::TextEdit::singleline(&mut st.query).hint_text(HINT).desired_width(180.0));
+    if std::mem::take(&mut st.focus) {
+        r.request_focus();
+    }
     if r.changed() {
         st.selected = 0;
     }
@@ -301,6 +324,35 @@ mod tests {
         });
         out.textures_delta.clear();
         ctx.data(|d| d.get_temp::<u64>(egui::Id::new("settings-search-framed"))).is_some()
+    }
+
+    /// iTerm2 88c2b73eb: with Settings the key window, Find... focuses its search field and the other
+    /// find commands do nothing; any other window gets the terminal's find.
+    #[test]
+    fn find_in_settings_focuses_its_field() {
+        assert_eq!(find_route("performFindPanelAction:", "Find...", true), FindRoute::FocusSearch);
+        assert_eq!(find_route("performFindPanelAction:", "Find...", false), FindRoute::Terminal);
+        for other in ["findNext:", "findPrevious:", "clearFindString:", "jumpToSelection:"] {
+            assert_eq!(find_route(other, "", true), FindRoute::Nothing, "{other}");
+            assert_eq!(find_route(other, "", false), FindRoute::Terminal, "{other}");
+        }
+        assert_eq!(find_route("performFindPanelAction:", "Use Selection for Find", true), FindRoute::Nothing);
+        assert_eq!(find_route("findGlobally:", "", true), FindRoute::Terminal, "Find Globally is not a panel action");
+        assert_eq!(find_route("newTab:", "New Tab", true), FindRoute::Terminal);
+        // The request reaches the field: the next frame takes the keyboard, once.
+        let ctx = egui::Context::default();
+        let mut st = SearchState { focus: true, ..Default::default() };
+        let mut focused = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            field(ui, &mut st);
+            focused = ui.memory(|m| m.focused().is_some());
+        });
+        out.textures_delta.clear();
+        assert!(focused, "the search field has the keyboard");
+        assert!(!st.focus, "and the request is spent");
+        let menu = include_str!("app/menu.rs");
+        let run = &menu[menu.find("pub(super) fn run_command(").unwrap()..];
+        assert!(run.find("find_route(").unwrap() < run.find("key_window_close(").unwrap(), "Settings takes Find before any terminal command runs");
     }
 
     #[test]

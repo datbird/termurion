@@ -220,6 +220,17 @@ pub struct Controller {
     hovering: bool,
     last_move: Option<((i64, i64), (i64, i64))>,
     drop: Option<Drop>,
+    /// The MIME types the drag over the pane offers, repeated on every move as kitty does: Yazi
+    /// reads them from each move and bounces the drop without them (iTerm2 8cdafc0e9). Set at
+    /// entry even before the program registers; empty once the drag ends.
+    hover_mimes: Vec<String>,
+}
+
+/// What a program registered for (`t=a`): saved with the session so a program still running
+/// when Termurion restarts keeps accepting drags, since it registers once at startup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Registration {
+    pub id: Option<u32>,
 }
 
 /// A URL for a dropped path: `file:///C:/a%20b.txt`, `file://host/share/n.txt`.
@@ -320,6 +331,17 @@ impl Controller {
         self.accepting
     }
 
+    /// The registration to save, or None when the program registered for nothing.
+    pub fn registration(&self) -> Option<Registration> {
+        self.accepting.then_some(Registration { id: self.id })
+    }
+
+    /// Takes back a saved registration. Per-drag state stays empty: no drag survives a restart.
+    pub fn restore_registration(&mut self, r: Registration) {
+        self.accepting = true;
+        self.id = r.id;
+    }
+
     /// A drag is over the pane (set by `drag_entered`, cleared by an exit or a drop).
     pub fn hovering(&self) -> bool {
         self.hovering
@@ -352,6 +374,11 @@ impl Controller {
 
     /// A drag came over the pane: `t=m` with the cell, the pixel and the MIME types.
     pub fn drag_entered(&mut self, cell: (i64, i64), px: (i64, i64), mimes: &[String]) -> Vec<String> {
+        // Kept even while the program has not registered: it may do so with this drag still over
+        // the pane, and its moves then carry this drag's list, not an earlier one's.
+        if !self.hovering {
+            self.hover_mimes = mimes.iter().take(MAX_ECHO).cloned().collect();
+        }
         if !self.accepting || self.hovering {
             return Vec::new();
         }
@@ -369,16 +396,20 @@ impl Controller {
             return Vec::new();
         }
         self.last_move = Some((cell, px));
-        vec![self.position("m", cell, px, None)]
+        // The list rides on every move; with none known a move carries no payload.
+        let mimes = (!self.hover_mimes.is_empty()).then_some(self.hover_mimes.as_slice());
+        vec![self.position("m", cell, px, mimes)]
     }
 
     /// The drag is over and the program is not told (its screen lost trust since it was).
     pub fn forget_hover(&mut self) {
         self.hovering = false;
         self.last_move = None;
+        self.hover_mimes.clear();
     }
 
     pub fn drag_exited(&mut self) -> Vec<String> {
+        self.hover_mimes.clear();
         if !self.accepting {
             return Vec::new();
         }
@@ -396,6 +427,7 @@ impl Controller {
     /// bounded (`MAX_FILE_BYTES` each, `MAX_DROP_BYTES` in all): a request can reach only them.
     pub fn drop_at(&mut self, now: Instant, cell: (i64, i64), px: (i64, i64), mut files: Vec<PathBuf>, backing: Backing) -> Vec<String> {
         self.hovering = false;
+        self.hover_mimes.clear();
         if !self.accepting || files.is_empty() {
             return Vec::new();
         }
@@ -603,6 +635,55 @@ mod tests {
         assert!(c.inbound(&format!("t=a;{}", "x".repeat(64 * 1024))).is_empty());
     }
 
+    /// iTerm2 8cdafc0e9: every move repeats the drag's MIME list (a drop into Yazi bounced without it),
+    /// a drag that entered before the program registered reports its own list, an empty list is
+    /// omitted, and a program's registration survives a restart that takes it back.
+    #[test]
+    fn kitty_drops_into_yazi_and_survive_restore() {
+        let uri = vec!["text/uri-list".to_string()];
+        let text = vec!["text/plain".to_string()];
+        let mut c = registered();
+        c.drag_entered((1, 1), (5, 5), &uri);
+        let moved = c.drag_moved((2, 2), (6, 6));
+        assert_eq!(moved, vec!["\x1b]72;t=m:X=6:Y=6:o=1:x=2:y=2;text/uri-list\x1b\\".to_string()]);
+        assert!(c.drag_moved((3, 3), (7, 7))[0].ends_with(";text/uri-list\x1b\\"), "and on the next one");
+        // A drag over the pane before the program registered: its moves carry its own list, not
+        // one left over from an earlier drag that ended in a drop.
+        let mut c = registered();
+        c.drag_entered((1, 1), (5, 5), &uri);
+        dropped(&mut c, &["C:\\a.txt"]);
+        c.inbound("t=A");
+        c.drag_entered((2, 2), (6, 6), &text);
+        c.inbound("t=a;text/uri-list text/plain");
+        assert!(c.drag_moved((3, 3), (7, 7))[0].ends_with(";text/plain\x1b\\"));
+        // Ended, the list is gone: a move with none known carries no payload.
+        assert_eq!(c.drag_exited().len(), 1);
+        assert_eq!(c.drag_moved((3, 3), (7, 7)), vec!["\x1b]72;t=m:X=7:Y=7:o=1:x=3:y=3\x1b\\".to_string()]);
+        // The registration round trip, with the id the program registered under.
+        let mut c = Controller::default();
+        assert_eq!(c.registration(), None, "nothing registered, nothing saved");
+        c.inbound("t=a:i=7;text/uri-list");
+        let saved = c.registration().expect("registered");
+        assert_eq!(saved.id, Some(7));
+        let mut restored = Controller::default();
+        restored.restore_registration(saved);
+        assert!(restored.accepting());
+        let entered = restored.drag_entered((1, 1), (5, 5), &uri);
+        assert_eq!(entered, vec!["\x1b]72;t=m:X=5:Y=5:i=7:o=1:x=1:y=1;text/uri-list\x1b\\".to_string()], "routed with its id");
+        // Saved in the session's arrangement and read back; a missing key is no registration.
+        let mut table = toml::Table::new();
+        crate::restore_state::save_dnd(&mut table, Some(saved));
+        let back = crate::restore_state::load_dnd(&toml::Value::Table(table.clone()));
+        assert_eq!(back, Some(saved));
+        crate::restore_state::save_dnd(&mut table, None);
+        assert_eq!(crate::restore_state::load_dnd(&toml::Value::Table(table)), None);
+        // Only a program taken back is given its registration again; a new shell never registered.
+        let ar = include_str!("app/arrange_ui.rs");
+        assert!(ar.contains("reattached && let Some(r) = crate::restore_state::load_dnd(&session)"));
+        c.inbound("t=A");
+        assert_eq!(c.registration(), None, "unregistered: nothing to save");
+    }
+
     #[test]
     fn drops_follow_registration() {
         let mimes = vec!["text/uri-list".to_string()];
@@ -616,7 +697,8 @@ mod tests {
         let entered = c.drag_entered((3, 1), (30, 18), &mimes);
         assert_eq!(entered, vec!["\x1b]72;t=m:X=30:Y=18:o=1:x=3:y=1;text/uri-list\x1b\\".to_string()]);
         assert!(c.drag_moved((3, 1), (30, 18)).is_empty(), "the same position sends nothing");
-        assert_eq!(c.drag_moved((4, 1), (41, 18)), vec!["\x1b]72;t=m:X=41:Y=18:o=1:x=4:y=1\x1b\\".to_string()]);
+        // Yazi re-reads the list from every move (iTerm2 8cdafc0e9): it rides on each one.
+        assert_eq!(c.drag_moved((4, 1), (41, 18)), vec!["\x1b]72;t=m:X=41:Y=18:o=1:x=4:y=1;text/uri-list\x1b\\".to_string()]);
         assert_eq!(c.drag_exited(), vec!["\x1b]72;t=m:X=0:Y=0:o=0:x=-1:y=-1\x1b\\".to_string()], "the exit carries all five keys (KC:1365-1381)");
         assert!(c.drag_moved((4, 1), (41, 18)).len() == 1, "after an exit the next move reports again");
 

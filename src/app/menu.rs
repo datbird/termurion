@@ -978,6 +978,18 @@ impl App {
             return;
         }
         crate::dlog!("menu command {}", crate::dlog::name(&item.selector));
+        // Find in front of Settings is Settings' own (its search field), never the terminal behind it.
+        let settings_key = self.settings.as_ref().is_some_and(|w| Some(w.id()) == self.key_aux);
+        match crate::settings_search::find_route(&item.selector, item.label(), settings_key) {
+            crate::settings_search::FindRoute::Terminal => {}
+            crate::settings_search::FindRoute::FocusSearch => {
+                if let Some(w) = self.settings.as_mut() {
+                    w.focus_search();
+                }
+                return;
+            }
+            crate::settings_search::FindRoute::Nothing => return,
+        }
         // Cmd-W in Settings or another panel closes that window, never the terminal behind it.
         if let Some(id) = super::key_window_close(&item.selector, self.key_aux, crate::platform::keys::CMD_IS_A_KEY) {
             self.key_aux = None;

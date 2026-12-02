@@ -482,9 +482,23 @@ impl App {
         g.window.set_outer_position(winit::dpi::PhysicalPosition::new(work.x.round() as i32, work.y.round() as i32));
         let style = self.win_style;
         if style != crate::frames::NORMAL {
-            self.apply_window_style(style, false);
+            self.reframe_hotkey_window(style);
         }
         true
+    }
+
+    /// The hotkey window takes its style's frame on its screen. A Centered style only centers
+    /// again and keeps the size the person gave it, up to the screen's (iTerm2 498eb0bf9); every
+    /// other style takes its canonical frame.
+    pub(super) fn reframe_hotkey_window(&mut self, style: i64) {
+        use crate::frames::{self, Refit};
+        if frames::refit(style) != Refit::Recenter {
+            return self.apply_window_style(style, false);
+        }
+        let Some((work, _)) = self.monitor_rects() else { return };
+        let Some(g) = self.gpu.as_ref() else { return };
+        let w = g.window.clone();
+        super::chrome_ui::set_outer_frame(&w, frames::recenter(Self::outer_rect(g), work));
     }
 
     /// The hidden origin to slide from or to, or None to show and hide at once.
@@ -656,9 +670,28 @@ impl App {
     /// Window > Pin Hotkey Window and the Toggle Pin Hotkey Window key action: the profile's
     /// Pin setting (it is a profile setting, so every window of the profile follows).
     pub(super) fn toggle_pin_hotkey(&mut self, guid: &str) {
+        let Some(p) = self.store.get(guid) else { return };
+        // Pinned means it does not auto-hide: a window that hides now becomes pinned.
+        let becomes_pinned = p.bool("HotKey Window AutoHides");
+        self.set_pin_hotkey(guid, becomes_pinned);
+    }
+
+    /// The pin indicator's Unpin link (`unpinHotkeyWindowFromURL:`): the session's window, when it is
+    /// a pinned hotkey window, hides on losing focus again. Any other session changes nothing.
+    pub(super) fn unpin_hotkey_window(&mut self, reference: &str) {
+        // Only a pane of this window is in this window's hotkey.
+        let in_window = self.ref_pane(reference).is_some_and(|p| self.panes.contains_key(&p));
+        let hotkey = self.hotkey.as_ref().map(|h| h.guid.clone()).filter(|_| in_window);
+        if let Some(guid) = hotkey::unpin_target(hotkey.as_deref(), self.hotkey_pinned()) {
+            let guid = guid.to_string();
+            self.set_pin_hotkey(&guid, false);
+        }
+    }
+
+    /// Writes the profile's Pin setting and refreshes what shows it.
+    fn set_pin_hotkey(&mut self, guid: &str, pinned: bool) {
         let Some(p) = self.store.get_mut(guid) else { return };
-        let pinned = !p.bool("HotKey Window AutoHides");
-        p.set("HotKey Window AutoHides", toml::Value::Boolean(pinned));
+        p.set("HotKey Window AutoHides", toml::Value::Boolean(!pinned));
         if let Err(e) = self.save_store() {
             self.banners.set("settings", format!("Settings not saved: {e}"));
         }

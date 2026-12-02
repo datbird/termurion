@@ -604,6 +604,31 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// iTerm2 f29420ae4 (issue 5298) hardened the macOS x-man-page handler: a URL could name a file for
+    /// man to render, or an option (`-P touch x`) that man evaluates. Termurion has no such handler,
+    /// so the same URLs are refused on every road in: the command line, the Open URL path, and the
+    /// system's handler.
+    #[test]
+    fn x_man_page_runs_no_command_and_renders_no_file() {
+        let urls = ["x-man-page://-P%20touch%20x", "x-man-page:///etc/passwd", "x-man-page://1/ls", "x-man-page:///ls;type=a", "X-MAN-PAGE://-k/x"];
+        let s = crate::ssh_url::Settings {
+            integration: false,
+            scheme_path: "ssh".into(),
+            valid_user_chars: "_-+.".into(),
+            support_path: true,
+            ftp_path: "ftp".into(),
+            telnet_path: "telnet".into(),
+        };
+        for u in urls {
+            assert!(!crate::url_launch::url_ok(u), "{u}: not a scheme Termurion takes from outside");
+            assert_eq!(crate::url_open::change_for(u, &s), Ok(None), "{u}: no command, no profile change");
+            assert!(matches!(crate::semantic::guard_open(u, false), crate::semantic::Run::Blocked(_)), "{u}: never handed to the system");
+            let argv: Vec<std::ffi::OsString> = ["termurion.exe", "--url", u].iter().map(std::ffi::OsString::from).collect();
+            assert!(matches!(crate::url_launch::url_argument(&argv), crate::url_launch::UrlArg::Refused(_)), "{u}: refused on the command line");
+        }
+        assert!(crate::link_scheme::OWN.contains(&"x-man-page"), "owned, so no registered handler gets it either");
+    }
+
     /// handler_exe's text step, pure: a quoted answer is the path inside the quotes, an unquoted one with
     /// spaces is kept whole, and arguments never become part of (or are split off) the program.
     #[test]

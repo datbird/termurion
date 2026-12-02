@@ -190,6 +190,9 @@ pub struct Ctx {
     pub scp_enabled: bool,
     /// The selection is a URL that can open here: the two split items (`CMH:551-556`).
     pub locally_openable: bool,
+    /// The short selection makes a URL (a scheme-less link too): Open Selection as URL and the
+    /// split-pane items show only then (iTerm2 52f95bb02).
+    pub open_url: bool,
     pub quick_look: bool,
     /// Smart Selection actions for the selection: title and whether each can run.
     pub actions: Vec<(String, bool)>,
@@ -383,11 +386,13 @@ fn main_rows(m: &mut Vec<Row>, c: &Ctx) {
     // CMH:528-563.
     m.push(item("scp", &c.scp_title, c.scp_enabled));
     if c.short.is_some() {
-        m.push(item("openurl", "Open Selection as URL", sel));
-        if c.locally_openable {
-            m.push(item("openurlv", "Open URL in Vertical Split Pane", sel && !c.layout_locked));
-            m.push(item("openurlh", "Open URL in Horizontal Split Pane", sel && !c.layout_locked));
-            sep(m);
+        if c.open_url {
+            m.push(item("openurl", "Open Selection as URL", sel));
+            if c.locally_openable {
+                m.push(item("openurlv", "Open URL in Vertical Split Pane", sel && !c.layout_locked));
+                m.push(item("openurlh", "Open URL in Horizontal Split Pane", sel && !c.layout_locked));
+                sep(m);
+            }
         }
         if c.quick_look {
             m.push(item("quicklook", "Quick Look Link", sel));
@@ -724,12 +729,30 @@ mod tests {
         assert_eq!(lines(&plain()), want);
     }
 
+    /// iTerm2 52f95bb02: the URL items are offered only when the short selection makes a URL.
+    #[test]
+    fn open_selection_as_url_shows_only_for_a_url() {
+        let mut c = plain();
+        c.has_selection = true;
+        c.short = Some("hello world".into());
+        c.locally_openable = true;
+        c.quick_look = true;
+        let ids = |c: &Ctx| build(c).iter().filter_map(|r| if let Row::Item { id, .. } = r { Some(id.clone()) } else { None }).collect::<Vec<_>>();
+        let has = |c: &Ctx, name: &str| ids(c).iter().any(|i| i.ends_with(name));
+        assert!(!has(&c, "openurl") && !has(&c, "openurlv") && !has(&c, "openurlh"), "text that makes no URL has no Open Selection as URL");
+        assert!(has(&c, "searchweb") && has(&c, "quicklook"), "the rest of the web items stay");
+        c.short = Some("code.claude.com/docs".into());
+        c.open_url = true;
+        assert!(has(&c, "openurl") && has(&c, "openurlv") && has(&c, "openurlh"));
+    }
+
     /// A short selection of a word: the short-selection items (`CMH:535-562`), a locally openable URL's splits and Quick Look.
     #[test]
     fn a_selected_url_follows_iterm2() {
         let mut c = plain();
         c.has_selection = true;
         c.short = Some("http://example.com".into());
+        c.open_url = true;
         c.reasonable = true;
         c.locally_openable = true;
         c.quick_look = true;

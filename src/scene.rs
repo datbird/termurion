@@ -550,6 +550,8 @@ const FIND_BAR: Rgb = rgb(0x2b, 0x2b, 0x2b);
 const LABEL_BG: Rgb = rgb(0xff, 0xd7, 0x00);
 const NOTE: Rgb = rgb(0xff, 0xff, 0x00);
 const STAMP_BG: Rgb = rgb(0x20, 0x20, 0x20);
+/// The light toast's box.
+const POPUP_LIGHT_BG: Rgb = rgb(0xf2, 0xf2, 0xf2);
 /// The notice's link (a light blue that reads on the dark box).
 const COMMAND_INFO_LINK: Rgb = rgb(0x6c, 0xb6, 0xff);
 const NOTE_BG: Rgb = rgb(0xff, 0xf8, 0xc4);
@@ -3546,7 +3548,7 @@ impl IndicatorKind {
             IndicatorKind::Alert => "Will alert on next mark.",
             IndicatorKind::CopyMode => "In copy mode. See [documentation](https://github.com/datbird/termurion/blob/main/docs/help/copy-mode.md) for details.",
             IndicatorKind::DebugLogging => "Debug logging is enabled.",
-            IndicatorKind::Pin => "This Hotkey Window is pinned.",
+            IndicatorKind::Pin => "This Hotkey Window is pinned. [Unpin](iterm2:unpin-hotkey-window)",
             IndicatorKind::AiLinked => "AI Chats can view or control this session.\n * [Unlink from AI Chat](iterm2:unlink-session-chat)\n * [Reveal AI Chat](iterm2:reveal-chat-for-session)",
             IndicatorKind::AiStreaming => "Commands run in this session are automatically sent to an AI chat, along with their output. [Stop sending](iterm2:disable-streaming-session-chat)",
             IndicatorKind::ShowRemembered => "Showing alerts with remembered selections. Disable in Termurion > Suppressed Alerts.",
@@ -4469,12 +4471,12 @@ pub fn info_bar(frame: &mut Frame, bar: &crate::infobar::Bar, l: &crate::infobar
     cut_glyphs(frame, r);
     frame.quads.push(Quad { rect: r, color: rgba(NOTE_BG, 1.0) });
     let span = |text: String| Span { text, color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-    let text_end = l.buttons.first().map_or(l.close.x, |b| b.x);
-    let clip = Rect { w: (text_end - r.x).max(0.0), ..r };
+    // The text runs to the first button, or the whole first row when the buttons sit below it.
+    let clip = l.text;
     frame.rows.push(TextRow { x: r.x + cell.0, y: r.y + 4.0, spans: vec![span(bar.shown_text())].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE });
     for (i, b) in l.buttons.iter().enumerate() {
         frame.quads.push(Quad { rect: *b, color: rgba(BAR_BUTTON, 1.0) });
-        frame.rows.push(TextRow { x: b.x + cell.0, y: r.y + 4.0, spans: vec![span(bar.label(i))].into(), clip: *b, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: b.x + cell.0, y: b.y + 2.0, spans: vec![span(bar.label(i))].into(), clip: *b, scale: 1.0, face: crate::render::DEFAULT_FACE });
     }
     frame.rows.push(TextRow { x: l.close.x + cell.0 / 2.0, y: r.y + 4.0, spans: vec![span("x".into())].into(), clip: l.close, scale: 1.0, face: crate::render::DEFAULT_FACE });
     r
@@ -4836,14 +4838,16 @@ pub fn completion_rect(rows: &[String], selected: usize, footer: Option<&str>, a
 /// The completion list at the cursor (Autocomplete, Auto Command Completion): rows with
 /// the chosen one marked, and a footer. `at`: the cell below the cursor's top-left corner.
 /// Draws the list and returns the box it drew (None when there is nothing to show).
-pub fn completion_list(frame: &mut Frame, rows: &[String], selected: usize, footer: Option<&str>, at: (f32, f32), bounds: Rect, cell: (f32, f32)) -> Option<Rect> {
+/// `dark` is the theme's look (`tab_theme::popups_dark`): the dark box of the toast, or the light one.
+pub fn completion_list(frame: &mut Frame, rows: &[String], selected: usize, footer: Option<&str>, at: (f32, f32), bounds: Rect, cell: (f32, f32), dark: bool) -> Option<Rect> {
     let (r, first, shown) = completion_rect(rows, selected, footer, at, bounds, cell)?;
     let visible = &rows[first..first + shown];
     let (x, y) = (r.x, r.y);
     let w = r.w;
     cut_out(frame, r, cell.1);
-    frame.popups.push(Quad { rect: r, color: rgba(NOTE_BG, 1.0) });
-    let span = |text: String| Span { text, color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let (back, ink) = if dark { (STAMP_BG, TAB_TEXT) } else { (NOTE_BG, LABEL_TEXT) };
+    frame.popups.push(Quad { rect: r, color: rgba(back, 1.0) });
+    let span = |text: String| Span { text, color: ink, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
     for (i, text) in visible.iter().enumerate() {
         let ry = y + 2.0 + i as f32 * cell.1;
         if first + i == selected {
@@ -6148,13 +6152,15 @@ pub fn toast_rect(text: &str, area: Rect, cell: (f32, f32)) -> Rect {
     Rect { x: area.x + ((area.w - w) / 2.0).max(0.0), y: area.y + area.h - 3.0 * cell.1, w: w.min(area.w), h: cell.1 + 12.0 }
 }
 
-/// A short message in a dark box near the bottom center of `area`.
-pub fn toast(frame: &mut Frame, text: &str, area: Rect, cell: (f32, f32)) -> Rect {
+/// A short message in a box near the bottom center of `area`: dark, or light when the theme is
+/// (iTerm2 49ad0c97e; `dark` is `tab_theme::popups_dark`).
+pub fn toast(frame: &mut Frame, text: &str, area: Rect, cell: (f32, f32), dark: bool) -> Rect {
     let r = toast_rect(text, area, cell);
     // Text under the box is cut where the box starts, as under the find bar.
     cut_rows_from(frame, r, cell.1);
-    frame.quads.push(Quad { rect: r, color: rgba(STAMP_BG, 1.0) });
-    let span = Span { text: text.to_string(), color: TAB_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let (back, ink) = if dark { (STAMP_BG, TAB_TEXT) } else { (POPUP_LIGHT_BG, LABEL_TEXT) };
+    frame.quads.push(Quad { rect: r, color: rgba(back, 1.0) });
+    let span = Span { text: text.to_string(), color: ink, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
     frame.rows.push(TextRow { x: r.x + 2.0 * cell.0, y: r.y + 6.0, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
     r
 }
@@ -7301,7 +7307,7 @@ mod tests {
         let under = Rect { x: 0.0, y: 0.0, w: 400.0, h: 16.0 };
         f.rows.push(TextRow { x: 0.0, y: 0.0, spans: vec![span].into(), clip: under, scale: 1.0, face: crate::render::DEFAULT_FACE });
         let bounds = Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 };
-        completion_list(&mut f, &["one".into(), "two".into()], 0, None, (100.0, 0.0), bounds, (8.0, 16.0));
+        completion_list(&mut f, &["one".into(), "two".into()], 0, None, (100.0, 0.0), bounds, (8.0, 16.0), false);
         assert!(f.overlay.is_empty());
         let boxes: Vec<Rect> = f.popups.iter().map(|q| q.rect).collect();
         let b = boxes[0];
@@ -7357,7 +7363,7 @@ mod tests {
             let span = Span { text: format!("line {i}"), color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
             f.rows.push(TextRow { x: 0.0, y: i as f32 * 16.0, spans: vec![span].into(), clip: pane, scale: 1.0, face: crate::render::DEFAULT_FACE });
         }
-        completion_list(&mut f, &["one".into(), "two".into()], 0, None, (100.0, 64.0), pane, (8.0, 16.0));
+        completion_list(&mut f, &["one".into(), "two".into()], 0, None, (100.0, 64.0), pane, (8.0, 16.0), false);
         let b = f.popups[0].rect;
         assert!(f.quads.is_empty() && f.overlay.is_empty());
         for row in f.rows.iter().filter(|r| r.spans[0].text.starts_with("line")) {
@@ -9907,7 +9913,7 @@ mod tests {
             f
         };
         let mut f = fresh();
-        let r = toast(&mut f, "saved", RECT, CELL);
+        let r = toast(&mut f, "saved", RECT, CELL, true);
         assert!(!hits(&f, r), "toast {r:?}");
         let mut f = fresh();
         let r = banner(&mut f, "oops", RECT, CELL);
@@ -9943,7 +9949,7 @@ mod tests {
             f
         };
         let mut f = fresh();
-        let r = toast(&mut f, "saved", RECT, CELL);
+        let r = toast(&mut f, "saved", RECT, CELL, true);
         assert!(!hits(&f, r), "toast {r:?}");
         let mut f = fresh();
         let bar = FindBar { query: "abc", count: "2/5", mode: "Smart Case", error: false, notice: None, progress: None, selection: rgb(0, 0, 0) };
@@ -10691,7 +10697,7 @@ mod drawn_overlay_tests {
     #[test]
     fn toast_hit_rect_is_the_drawn_rect() {
         let mut f = Frame::default();
-        assert_eq!(toast(&mut f, "saved", AREA, CELL), toast_rect("saved", AREA, CELL));
+        assert_eq!(toast(&mut f, "saved", AREA, CELL, true), toast_rect("saved", AREA, CELL));
         assert_eq!(f.quads.last().unwrap().rect, toast_rect("saved", AREA, CELL), "and it is the quad painted");
     }
 
@@ -10719,10 +10725,10 @@ mod drawn_overlay_tests {
     fn completion_hit_rect_is_the_drawn_rect() {
         let rows = vec!["ls".to_string(), "lsof".to_string()];
         let mut f = Frame::default();
-        let drawn = completion_list(&mut f, &rows, 0, None, (10.0, 20.0), AREA, CELL);
+        let drawn = completion_list(&mut f, &rows, 0, None, (10.0, 20.0), AREA, CELL, false);
         assert_eq!(drawn, completion_rect(&rows, 0, None, (10.0, 20.0), AREA, CELL).map(|c| c.0));
         assert_eq!(f.popups.first().map(|q| q.rect), drawn, "the box painted");
-        assert_eq!(completion_list(&mut f, &[], 0, None, (0.0, 0.0), AREA, CELL), None, "nothing drawn, nothing held");
+        assert_eq!(completion_list(&mut f, &[], 0, None, (0.0, 0.0), AREA, CELL, false), None, "nothing drawn, nothing held");
     }
 
     #[test]

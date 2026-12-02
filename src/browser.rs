@@ -355,12 +355,13 @@ pub fn strongly_url_like(text: &str) -> bool {
     has_valid_scheme(t) || (is_valid_domain_or_ip(t) && t.contains('.'))
 }
 
-/// Query parameter percent escaping (`urlQueryAllowed`): letters, digits and `!$&'()*+,-./:;=?@_~`
-/// stay.
+/// A search term escaped as a query value: letters, digits and `!$'()*,-./:?@_~` stay. `+`, `&`,
+/// `=`, `#` and `;` are escaped: a server reads `+` as a space and the others split the query
+/// (`it_queryItemAllowedCharacterSet`, iTerm2 4d907f27d).
 fn percent_query(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"!$&'()*+,-./:;=?@_~".contains(&b) {
+        if b.is_ascii_alphanumeric() || b"!$'()*,-./:?@_~".contains(&b) {
             out.push(b as char);
         } else {
             out.push_str(&format!("%{b:02X}"));
@@ -2614,6 +2615,18 @@ mod tests {
         let arm = &src[src.find("item == \"searchweb\"").unwrap()..];
         let arm = &arm[..arm.find("item == \"copylink\"").unwrap()];
         assert!(arm.contains("pend.search") && !arm.contains("pend.selection"), "{arm}");
+    }
+
+    /// iTerm2 4d907f27d: "c++" reaches the server as c%2B%2B, not as "c  ", and the characters that
+    /// split a query stay inside the value; the rest of the template keeps its own encoding.
+    #[test]
+    fn search_the_web_encodes_plus() {
+        assert_eq!(search_url("https://example.com/search?q=%@", "c++"), "https://example.com/search?q=c%2B%2B");
+        assert_eq!(search_url("https://example.com/search?q=%@&x=1", "a&b=c d#e"), "https://example.com/search?q=a%26b%3Dc%20d%23e&x=1");
+        assert_eq!(search_url("https://example.com/search?a=b+c&q=%@&d=%2B", "1+1"), "https://example.com/search?a=b+c&q=1%2B1&d=%2B", "the template keeps its own encoding");
+        assert_eq!(search_url("https://example.com/?a=1&%@=2", "c++"), "https://example.com/?a=1&c%2B%2B=2", "a query name too");
+        assert_eq!(search_url("https://example.com/search?q=%@", "a;b"), "https://example.com/search?q=a%3Bb");
+        assert_eq!(search_url("https://example.com/search?q=%@", "rust lang?"), "https://example.com/search?q=rust%20lang?");
     }
 
     #[test]

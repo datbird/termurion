@@ -557,9 +557,24 @@ fn menu_items() -> Vec<(&'static str, String)> {
 }
 
 /// `pointer`: pointer bindings store "identifier\ntitle"; key bindings "title\nidentifier".
+/// The placeholders of the key binding editor's pickers until something is chosen (iTerm2 3d339d8f7).
+pub const SELECT_SETTING: &str = "Select Setting\u{2026}";
+pub const SELECT_MENU_ITEM: &str = "Select Menu Item\u{2026}";
+
+/// The Select Menu Item picker's title: the title chosen, else the placeholder.
+pub(crate) fn menu_picker_title(text: &str) -> String {
+    let title = text.split('\n').find(|p| !p.contains(" > ")).unwrap_or(text);
+    if title.is_empty() { SELECT_MENU_ITEM.to_string() } else { title.to_string() }
+}
+
+/// The Toggle Setting picker's title: the key chosen, else the placeholder.
+pub(crate) fn setting_picker_title(key: &str) -> String {
+    if key.is_empty() { SELECT_SETTING.to_string() } else { key.to_string() }
+}
+
 fn menu_combo(ui: &mut egui::Ui, salt: &str, text: &mut String, pointer: bool) -> bool {
     let mut changed = false;
-    let shown = text.split('\n').find(|p| !p.contains(" > ")).unwrap_or(text.as_str()).to_string();
+    let shown = menu_picker_title(text);
     egui::ComboBox::from_id_salt(salt).width(320.0).height(420.0).selected_text(shown).show_ui(ui, |ui| {
         for (title, id) in menu_items() {
             let value = if pointer { format!("{id}\n{title}") } else { format!("{title}\n{id}") };
@@ -587,7 +602,7 @@ fn setting_combo(ui: &mut egui::Ui, salt: &str, text: &mut String) -> bool {
     let mut changed = false;
     let now: Option<serde_json::Value> = serde_json::from_str(text).ok();
     let key = now.as_ref().and_then(|v| v.get("key")).and_then(|k| k.as_str()).unwrap_or("").to_string();
-    let shown = if key.is_empty() { "Select a setting".to_string() } else { key.clone() };
+    let shown = setting_picker_title(&key);
     egui::ComboBox::from_id_salt(salt).width(320.0).height(420.0).selected_text(shown).show_ui(ui, |ui| {
         for (k, is_profile, label) in toggle_choices() {
             let where_ = if is_profile { "Profile" } else { "Global" };
@@ -2243,6 +2258,22 @@ mod tests {
         crate::platform::native_words(text.as_ref()).into_owned()
     }
     use super::*;
+
+    /// iTerm2 3d339d8f7: the Toggle Setting and Select Menu Item pickers say so until one is chosen,
+    /// where they were blank, and show the choice after.
+    #[test]
+    fn pickers_show_select_setting_until_chosen() {
+        assert_eq!(SELECT_SETTING, "Select Setting\u{2026}");
+        assert_eq!(SELECT_MENU_ITEM, "Select Menu Item\u{2026}");
+        assert_eq!(setting_picker_title(""), SELECT_SETTING);
+        assert_eq!(setting_picker_title("SomeKey"), "SomeKey");
+        assert_eq!(menu_picker_title(""), SELECT_MENU_ITEM);
+        assert_eq!(menu_picker_title("Close\nFile > Close"), "Close", "a key binding's title");
+        assert_eq!(menu_picker_title("File > Close\nClose"), "Close", "a pointer binding's title");
+        // The pickers read the choice through these.
+        let src = include_str!("settings_keys.rs");
+        assert!(src.contains("let shown = menu_picker_title(text);") && src.contains("let shown = setting_picker_title(&key);"));
+    }
 
     /// 13y2 Task 9b (Review Focus 10): every Advanced row is iTerm2's capitalized defaults key, each
     /// renamed pair is old to capitalized(old) and lands on a schema row, no key repeats.

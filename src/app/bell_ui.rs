@@ -14,6 +14,11 @@ const OFFER_BAR: &str = "annoying-bell";
 const SUPPRESS_OFFER: &str = "NoSyncSuppressAnnyoingBellOffer";
 const SILENCE_AUTOMATICALLY: &str = "NoSyncSilenceAnnoyingBellAutomatically";
 
+/// The offer's text: the bell's own, or the output's when the profile silences the bell.
+fn offer_text(silence: bool) -> &'static str {
+    if silence { "The bell is ringing a lot. Want to suppress all output until things calm down?" } else { "The bell is ringing a lot. Silence it?" }
+}
+
 impl App {
     fn bell_prefs(&self, pane: PaneId) -> BellPrefs {
         let p = self.panes.get(&pane).and_then(|p| self.store.get(&p.profile));
@@ -94,8 +99,8 @@ impl App {
             self.flash_taskbar(true);
         }
         if ring.offer {
-            let text = if prefs.silence { "The bell is ringing a lot. Want to suppress all output until things calm down?" } else { "The bell is ringing a lot. Silence it?" };
-            if !self.ask(pane, OFFER_BAR, text, &["_Silence Bell Temporarily", "Suppress _All Output", "Don't Offer Again", "Silence Automatically"], false) {
+            let text = offer_text(prefs.silence);
+            if !self.ask(pane, OFFER_BAR, text,&["_Silence Bell Temporarily", "Suppress _All Output", "Don't Offer Again", "Silence Automatically"], false) {
                 self.bells.entry(pane).or_default().offer_not_shown();
             }
         }
@@ -113,14 +118,17 @@ impl App {
             Some("Silence Automatically") => Answer::Automatically,
             _ => Answer::Dismissed,
         };
+        let text = offer_text(self.bell_prefs(pane).silence);
         match answer {
             Answer::Never => {
                 self.globals.set(SUPPRESS_OFFER, toml::Value::Boolean(true));
                 self.save_globals();
+                self.announcement_chosen(SUPPRESS_OFFER, text, "Don't Offer Again");
             }
             Answer::Automatically => {
                 self.globals.set(SILENCE_AUTOMATICALLY, toml::Value::Boolean(true));
                 self.save_globals();
+                self.announcement_chosen(SILENCE_AUTOMATICALLY, text, "Silence Automatically");
             }
             Answer::SuppressOutput => {
                 if let Some(p) = self.panes.get_mut(&pane) {

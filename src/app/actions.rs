@@ -75,10 +75,40 @@ pub(super) fn menu_item_parts(text: &str, pointer: bool) -> (String, Option<Stri
     }
 }
 
-fn find_menu_item(text: &str, pointer: bool) -> Option<&'static menus::Item> {
+/// What a Select Menu Item binding names.
+pub(super) enum MenuTarget {
+    /// An item that may run.
+    Item(&'static menus::Item),
+    /// An item that exists but is disabled or hidden now: the binding does nothing.
+    Disabled,
+    /// Nothing by that identifier or title.
+    Missing,
+}
+
+/// The item a Select Menu Item binding runs. An identifier that names an item decides: a disabled or
+/// hidden item gives `Disabled`, and never falls back to the first item with the same title (such as
+/// a user Action named after it), which would fire the wrong one (iTerm2 355cb5ebf). Only a binding
+/// whose identifier names nothing (an old one) or has none looks up its title, and a title match
+/// that is disabled is `Disabled` too. `enabled` is the menu bar's rule.
+pub(super) fn resolve_menu_item(text: &str, pointer: bool, enabled: &dyn Fn(&menus::Item) -> bool) -> MenuTarget {
     let (title, id) = menu_item_parts(text, pointer);
-    id.and_then(|id| menus::by_id(&id))
-        .or_else(|| menus::shown_items().find(|i| !i.separator && !i.submenu && i.label() == title))
+    if let Some(id) = id.as_deref()
+        && menus::names(id)
+    {
+        return match menus::by_id(id) {
+            Some(item) if enabled(item) => MenuTarget::Item(item),
+            _ => MenuTarget::Disabled,
+        };
+    }
+    match menus::shown_items().find(|i| !i.separator && !i.submenu && i.label() == title) {
+        Some(item) if enabled(item) => MenuTarget::Item(item),
+        Some(_) => MenuTarget::Disabled,
+        None => MenuTarget::Missing,
+    }
+}
+
+fn find_menu_item(text: &str, pointer: bool) -> MenuTarget {
+    resolve_menu_item(text, pointer, &App::menu_enabled)
 }
 
 impl App {
@@ -326,8 +356,9 @@ impl App {
                 self.toggle_fullscreen();
             }
             25 => match find_menu_item(&b.text, false) {
-                Some(item) => self.run_command(item, event_loop),
-                None => self.banners.set("action", format!("No menu item {:?}.", b.text)),
+                MenuTarget::Item(item) => self.run_command(item, event_loop),
+                MenuTarget::Disabled => {}
+                MenuTarget::Missing => self.banners.set("action", format!("No menu item {:?}.", b.text)),
             },
             1 => self.step_window(true),
             3 => self.step_window(false),
@@ -544,7 +575,7 @@ impl App {
             "kNewVerticalSplitWithProfilePointerAction" => self.open_with_profile(&b.argument, Some(Axis::Row)),
             "kNewHorizontalSplitWithProfilePointerAction" => self.open_with_profile(&b.argument, Some(Axis::Column)),
             "kSelectMenuItemPointerAction" => {
-                if let Some(item) = find_menu_item(&b.argument, true) {
+                if let MenuTarget::Item(item) = find_menu_item(&b.argument, true) {
                     self.run_command(item, event_loop);
                 }
             }
@@ -559,6 +590,38 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// iTerm2 355cb5ebf: a Select Menu Item binding whose item is disabled (or hidden) does nothing; it
+    /// never fires another item with the same title, as an old binding with no identifier may.
+    #[test]
+    fn a_disabled_select_menu_item_fires_nothing() {
+        let leaves: Vec<&'static menus::Item> = menus::shown_items().filter(|i| !i.separator && !i.submenu).collect();
+        let a = leaves[0];
+        let text = format!("{}\n{}", a.label(), a.id());
+        assert!(matches!(resolve_menu_item(&text, false, &|_| true), MenuTarget::Item(i) if i.id() == a.id()), "enabled: it runs");
+        assert!(matches!(resolve_menu_item(&text, false, &|i| i.id() != a.id()), MenuTarget::Disabled), "disabled: nothing");
+        // Another item with the same title is not a fallback for a disabled one.
+        if let Some(twin) = leaves.iter().copied().find(|b| b.label() == a.label() && b.id() != a.id()) {
+            let only_twin = |i: &menus::Item| i.id() == twin.id();
+            assert!(matches!(resolve_menu_item(&text, false, &only_twin), MenuTarget::Disabled), "the twin {} must not fire", twin.id());
+        }
+        // An item the menu does not show here is disabled, not looked up by title.
+        if let Some(hidden) = menus::items().iter().find(|i| !i.separator && !i.submenu && menus::by_id(&i.id()).is_none()) {
+            let text = format!("{}\n{}", hidden.label(), hidden.id());
+            assert!(matches!(resolve_menu_item(&text, false, &|_| true), MenuTarget::Disabled), "hidden: {}", hidden.id());
+        }
+        // A pointer binding names the identifier first.
+        let pointer = format!("{}\n{}", a.id(), a.label());
+        assert!(matches!(resolve_menu_item(&pointer, true, &|i| i.id() != a.id()), MenuTarget::Disabled));
+        // An old binding whose identifier names nothing, or has none, still finds the title.
+        let old = format!("{}\nNo > Such > Item", a.label());
+        assert!(matches!(resolve_menu_item(&old, false, &|_| true), MenuTarget::Item(i) if i.label() == a.label()));
+        assert!(matches!(resolve_menu_item(a.label(), false, &|_| true), MenuTarget::Item(i) if i.label() == a.label()));
+        assert!(matches!(resolve_menu_item("No Such Item Anywhere", false, &|_| true), MenuTarget::Missing));
+        // Both ways in run through it, and nothing runs a disabled item or says it is missing.
+        let src = include_str!("actions.rs");
+        assert!(src.contains("MenuTarget::Disabled => {}") && src.contains("resolve_menu_item(text, pointer, &App::menu_enabled)"));
+    }
 
     #[test]
     fn option_click_moves_along_the_line() {

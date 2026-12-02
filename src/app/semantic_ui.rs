@@ -597,7 +597,7 @@ impl App {
     /// mail link (P10), and every scheme goes through `guard_open`.
     pub(super) fn open_selection_url(&mut self, id: PaneId, text: &str, style: crate::browser::Style) {
         let urls = self.url_prefs(id);
-        let Some(u) = semantic::url_like_in("", text, &urls) else { return };
+        let Some(u) = crate::url_guess::url_for_selection(text, &urls, true) else { return };
         if ssh_files::click_route(self.remote_text(id), Some(&u)) != ssh_files::ClickRoute::Local {
             return;
         }

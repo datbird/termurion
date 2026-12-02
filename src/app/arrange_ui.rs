@@ -192,6 +192,7 @@ impl App {
             crate::restore_state::save_progress(t, s.progress);
             crate::restore_state::save_tab_status(t, &s.tab_status);
             crate::restore_state::save_captured(t, &s.captured_state());
+            crate::restore_state::save_dnd(t, s.dnd.registration());
             // Only with contents: a saved arrangement or a duplicate is a new session, which must not
             // offer to resume a conversation another session is still running.
             crate::restore_state::save_agent_conversation(t, self.agent_resume.conversation(id), &s.shell.job_ancestors);
@@ -840,6 +841,10 @@ impl App {
                                 let generation = p.own().progress_gen;
                                 p.progress_gen_seen = generation;
                                 p.progress_timeout.report(Instant::now(), self.progress_timeout_secs);
+                            }
+                            // A program taken back registered for drops once, at startup: it keeps accepting them.
+                            if reattached && let Some(r) = crate::restore_state::load_dnd(&session) {
+                                p.own_mut().dnd.restore_registration(r);
                             }
                             if let Some(restored_status) = crate::restore_state::load_tab_status(&session) {
                                 let text = restored_status.status.clone();

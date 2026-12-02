@@ -169,6 +169,11 @@ impl App {
             let text = se::message_text(Message::TmuxDetached, &custom, &finished);
             self.end_message(id, &text, &divider);
             let close_after = self.globals.optional_bool("TmuxWindowsShouldCloseAfterDetach");
+            // The saved Always or Never answers the question: listed in Suppressed Alerts, and applied
+            // even in the remembered mode (it cannot be applied later).
+            if let (Some(always), false) = (close_after, action == EndAction::Close) {
+                self.announcement_answered_by_saved("TmuxWindowsShouldCloseAfterDetach", se::TMUX_CLOSE_QUESTION, if always { se::ALWAYS } else { se::NEVER });
+            }
             match se::after_tmux_detach(action, close_after) {
                 TmuxAfter::Close => self.close_pane(id, event_loop),
                 TmuxAfter::Keep => {}
@@ -306,6 +311,7 @@ impl App {
                 };
                 self.globals.set("TmuxWindowsShouldCloseAfterDetach", toml::Value::Boolean(always));
                 self.save_globals();
+                self.announcement_chosen("TmuxWindowsShouldCloseAfterDetach", se::TMUX_CLOSE_QUESTION, if always { se::ALWAYS } else { se::NEVER });
                 // Every session asking hears the answer (`NC:878-893`).
                 let asking = se::tmux_close_askers(&self.bars, pane);
                 for p in &asking {

@@ -16,12 +16,16 @@ pub enum Route {
     /// m:2182-2210`): the session's reference and the range as (x, absolute line) start and end,
     /// the end exclusive.
     RevealLocation { session: String, start: (usize, i64), end: (usize, i64) },
+    /// The pinned Hotkey Window indicator's Unpin link (`unpinHotkeyWindowFromURL:`, iTerm2
+    /// c3560d2f8): the session's reference.
+    UnpinHotkeyWindow(String),
 }
 
 const SCHEME: &str = "iterm2:";
 const UNLINK: &str = "unlink-session-chat";
 const REVEAL_CHAT: &str = "reveal-chat-for-session";
 const DISABLE: &str = "disable-streaming-session-chat";
+const UNPIN_HOTKEY: &str = "unpin-hotkey-window";
 const REVEAL_MARK: &str = "reveal-mark";
 const ANNOTATION: &str = "annotation";
 const LOCATION: &str = "/compound-location";
@@ -63,6 +67,7 @@ pub fn format(r: &Route) -> String {
         Route::UnlinkSessionChat(s) => format!("{SCHEME}{UNLINK}?s={}", encode(s)),
         Route::RevealChatForSession(s) => format!("{SCHEME}{REVEAL_CHAT}?s={}", encode(s)),
         Route::DisableStreaming(s) => format!("{SCHEME}{DISABLE}?s={}", encode(s)),
+        Route::UnpinHotkeyWindow(s) => format!("{SCHEME}{UNPIN_HOTKEY}?s={}", encode(s)),
         Route::RevealMark { session, mark } => format!("{SCHEME}{REVEAL_MARK}?s={}&m={}", encode(session), encode(mark)),
         Route::RevealAnnotation { session, id } => format!("{SCHEME}{ANNOTATION}?ann={}&s={}", encode(id), encode(session)),
         Route::RevealLocation { session, start, end } => format!("{SCHEME}{LOCATION}?session={}&sub={},{},{},{}", encode(session), start.0, start.1, end.0, end.1),
@@ -106,6 +111,7 @@ pub fn parse(url: &str) -> Option<Route> {
         UNLINK => Some(Route::UnlinkSessionChat(session)),
         REVEAL_CHAT => Some(Route::RevealChatForSession(session)),
         DISABLE => Some(Route::DisableStreaming(session)),
+        UNPIN_HOTKEY => Some(Route::UnpinHotkeyWindow(session)),
         REVEAL_MARK => {
             let mark = mark.filter(|m| !m.is_empty() && m.bytes().all(|b| b.is_ascii_digit()))?;
             Some(Route::RevealMark { session, mark })
@@ -135,6 +141,11 @@ pub fn indicator_routes(linked: bool, streaming: bool, session: &str) -> Vec<(St
         out.push(("Stop sending".to_string(), Route::DisableStreaming(session.to_string())));
     }
     out
+}
+
+/// The pinned Hotkey Window indicator's menu: the popover's one link.
+pub fn pin_routes(session: &str) -> Vec<(String, Route)> {
+    vec![("Unpin".to_string(), Route::UnpinHotkeyWindow(session.to_string()))]
 }
 
 /// What a terminal command cell's link may run: only a reveal-mark route (minor m10); any other

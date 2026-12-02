@@ -373,6 +373,11 @@ impl App {
         if let Some(f) = &file
             && write_snapshot(&snap, f, &crate::netpath::read_reparse).is_ok() {
                 self.prefs_saved = Some(snap);
+                // The window compares only when it is drawn: draw it again so the unsaved mark clears
+                // now, not at the next click (iTerm2 52a3e470a).
+                if let Some(w) = &self.settings {
+                    w.request_redraw();
+                }
                 return true;
             }
         let shown = file.map_or_else(|| self.prefs_location().1, |f| f.display().to_string());
@@ -851,6 +856,22 @@ mod tests {
         assert_eq!(buttons(&ask), ["Overwrite", "Discard Local Changes"]);
         assert_eq!(ask.then, Then::PrefsOverwrite);
         assert!(ask.spec.id.is_none());
+    }
+
+    /// iTerm2 52a3e470a: Save Now writes the folder's copy without changing any local setting, so the
+    /// Settings title's unsaved mark stayed until the window was reopened. The saved copy is now what
+    /// the local one is, and the window draws again at once to show it.
+    #[test]
+    fn save_now_clears_the_unsaved_indicator() {
+        let local = remote();
+        let stale = Snapshot { settings: [("FocusFollowsMouse".to_string(), Value::Boolean(false))].into_iter().collect(), ..remote() };
+        let shown = |saved: &Snapshot| rp::unsaved_shown(false, false, true, false, rp::SaveMode::Never, rp::differs(saved, &local));
+        assert!(shown(&stale), "the folder's copy differs: marked");
+        assert!(!shown(&local), "after Save Now the saved copy is the local one: not marked");
+        let src = include_str!("prefs_ui.rs");
+        let write = &src[src.find("fn prefs_write_settings(").unwrap()..src.find("fn prefs_remote_changed(").unwrap()];
+        let saved = write.find("self.prefs_saved = Some(snap);").expect("the saved copy is replaced");
+        assert!(write[saved..].contains("w.request_redraw()"), "and the window draws again: {write}");
     }
 
     #[test]

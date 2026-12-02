@@ -92,14 +92,39 @@ pub struct Layout {
     pub bar: Rect,
     pub buttons: Vec<Rect>,
     pub close: Rect,
+    /// Where the text may draw: the strip's left up to the first button (or the close box); the
+    /// whole first row when the buttons are on a row of their own.
+    pub text: Rect,
+    /// The buttons sit on a second row below the text.
+    pub stacked: bool,
+}
+
+/// The least room, in cells, the text keeps beside the buttons; narrower, the buttons go on a
+/// row beneath it (iTerm2's 160 points, `kMinimumTextWidthBesideButtons`).
+pub const MIN_TEXT_CELLS: f32 = 20.0;
+
+/// Whether the buttons wait for a row of their own at this width: the text would have less than
+/// `MIN_TEXT_CELLS` beside them.
+pub fn stacked(bar: &Bar, area_w: f32, cell_w: f32) -> bool {
+    if bar.buttons.is_empty() {
+        return false;
+    }
+    // What `layout` leaves: the text starts a cell in, the close box takes two cells, a cell
+    // sits before the buttons, and a cell between each.
+    let n = bar.buttons.len() as f32;
+    let widths: f32 = (0..bar.buttons.len()).map(|i| (bar.label(i).chars().count() as f32 + 2.0) * cell_w).sum();
+    area_w - widths - (n + 3.0) * cell_w < MIN_TEXT_CELLS * cell_w
 }
 
 pub fn layout(bar: &Bar, area: Rect, cell: (f32, f32)) -> Layout {
-    let h = cell.1 + 8.0;
+    let stacked = stacked(bar, area.w, cell.0);
+    let row = cell.1 + 8.0;
+    let h = if stacked { 2.0 * row } else { row };
     let strip = Rect { x: area.x, y: area.y, w: area.w, h };
-    let inner = Rect { x: 0.0, y: area.y + 2.0, w: 0.0, h: h - 4.0 };
+    let inner = Rect { x: 0.0, y: area.y + 2.0, w: 0.0, h: row - 4.0 };
     let close = Rect { x: area.x + area.w - 2.0 * cell.0, w: 2.0 * cell.0, ..inner };
-    let mut right = close.x - cell.0;
+    // Stacked, the buttons run along the second row from the right edge.
+    let (inner, mut right) = if stacked { (Rect { y: area.y + row + 2.0, ..inner }, area.x + area.w - cell.0) } else { (inner, close.x - cell.0) };
     let mut buttons: Vec<Rect> = bar
         .buttons
         .iter()
@@ -114,7 +139,29 @@ pub fn layout(bar: &Bar, area: Rect, cell: (f32, f32)) -> Layout {
         })
         .collect();
     buttons.reverse();
-    Layout { bar: strip, buttons, close }
+    let text_end = if stacked { close.x } else { buttons.first().map_or(close.x, |b| b.x) };
+    let text = Rect { w: (text_end - area.x).max(0.0), ..Rect { x: area.x, y: area.y, w: 0.0, h: row } };
+    Layout { bar: strip, buttons, close, text, stacked }
+}
+
+/// What a key press does to the pane's front bar: it goes to the pane (`Pass`), presses a button
+/// (`Press`), or dismisses a bar that is not important (`Dismiss`, the key is spent). Only the
+/// key that dismissed a bar is spent: the bar leaves the queue at once, so the keys typed after
+/// it, while it slides away or later, reach the session (iTerm2 1314b06b3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyOutcome {
+    Pass,
+    Press(usize),
+    Dismiss,
+}
+
+pub fn key_outcome(front: Option<&Bar>, shortcut: Option<usize>) -> KeyOutcome {
+    match (front, shortcut) {
+        (None, _) => KeyOutcome::Pass,
+        (Some(_), Some(i)) => KeyOutcome::Press(i),
+        (Some(bar), None) if bar.important => KeyOutcome::Pass,
+        (Some(_), None) => KeyOutcome::Dismiss,
+    }
 }
 
 /// What a click at (x, y) does: `Some(Some(i))` presses button i, `Some(None)` closes
@@ -201,6 +248,59 @@ mod tests {
         assert_eq!(hit(&b, AREA, CELL, 110.0, 60.0), None, "on the text");
         assert_eq!(hit(&b, AREA, CELL, 110.0, 200.0), None, "below the bar");
     }
+    /// iTerm2 3.7.7beta2: a bar too narrow to keep 160 points of text beside its buttons puts them on
+    /// a row beneath the text, and a hit on them still presses the right one.
+    #[test]
+    fn narrow_announcements_put_buttons_below() {
+        let b = bar("resize", &["_Allow Once", "_Open Settings"]);
+        let wide = layout(&b, AREA, CELL);
+        assert!(!wide.stacked && wide.bar.h == 24.0, "room for the text beside the buttons");
+        assert_eq!(wide.text.w, wide.buttons[0].x - AREA.x, "the text runs to the first button");
+        let narrow_area = Rect { w: 300.0, ..AREA };
+        let l = layout(&b, narrow_area, CELL);
+        assert!(l.stacked, "300 wide leaves the text under 20 cells");
+        assert_eq!(l.bar.h, 48.0, "two rows");
+        assert!(l.buttons.iter().all(|r| r.y >= narrow_area.y + 24.0 && r.y + r.h <= narrow_area.y + 48.0), "all on the second row");
+        assert!(l.buttons.iter().all(|r| r.x >= narrow_area.x && r.x + r.w <= narrow_area.x + narrow_area.w), "inside the bar");
+        assert!(l.buttons[0].x < l.buttons[1].x, "in order");
+        assert!(l.close.y + l.close.h <= narrow_area.y + 24.0, "the close box stays on the first row");
+        assert_eq!(l.text.w, l.close.x - narrow_area.x, "the text has the whole first row");
+        let mid = |r: Rect| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let (x, y) = mid(l.buttons[1]);
+        assert_eq!(hit(&b, narrow_area, CELL, x, y), Some(Some(1)));
+        // No buttons, nothing to stack; the break is exactly 20 cells of text.
+        assert!(!layout(&bar("x", &[]), Rect { w: 100.0, ..AREA }, CELL).stacked);
+        let one = bar("one", &["OK"]);
+        let edge = |w: f32| stacked(&one, w, 8.0);
+        // OK is four cells wide: its cells, four of margins, and 20 cells of text.
+        let room = 8.0 * 4.0 + 8.0 * 4.0 + 8.0 * 20.0;
+        assert!(edge(room - 1.0) && !edge(room), "20 cells of text beside the buttons decide");
+    }
+
+    /// iTerm2 1314b06b3: a bar a key dismisses is spent by that one key; the keys typed next, while
+    /// the bar would have slid away, reach the session.
+    #[test]
+    fn keys_typed_while_an_announcement_slides_away_are_kept() {
+        let mut bars = Bars::default();
+        bars.push(Bar { important: false, ..bar("clear", &[]) });
+        let mut sent = Vec::new();
+        for key in "echo LOSTTEST4".chars() {
+            match key_outcome(bars.front(), None) {
+                KeyOutcome::Dismiss => {
+                    bars.pop();
+                }
+                KeyOutcome::Pass => sent.push(key),
+                KeyOutcome::Press(_) => unreachable!("no shortcut was typed"),
+            }
+        }
+        assert_eq!(sent.iter().collect::<String>(), "cho LOSTTEST4", "only the key that dismissed it is spent");
+        // An important bar keeps the keyboard out of its way, and a shortcut presses its button.
+        let important = bar("asked", &["_Yes"]);
+        assert_eq!(key_outcome(Some(&important), None), KeyOutcome::Pass);
+        assert_eq!(key_outcome(Some(&important), important.shortcut('y')), KeyOutcome::Press(0));
+        assert_eq!(key_outcome(None, None), KeyOutcome::Pass);
+    }
+
     #[test]
     fn bars_cap_new_questions() {
         let mut bars = Bars::default();

@@ -255,6 +255,12 @@ pub fn by_id(id: &str) -> Option<&'static Item> {
     shown_items().find(|i| !i.separator && i.id() == id)
 }
 
+/// Whether an item of the main menu has this id on any OS, shown in this build or not: a binding
+/// that names one is not looked up by title when the item is disabled or hidden here.
+pub fn names(id: &str) -> bool {
+    items().iter().any(|i| !i.separator && i.id() == id)
+}
+
 /// The leaf item (not a separator, not a submenu) with this XIB identifier, first in
 /// menu order, as iTerm2 searches its main menu (`H:1526-1539`).
 pub fn by_identifier(id: &str) -> Option<&'static Item> {

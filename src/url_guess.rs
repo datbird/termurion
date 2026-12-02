@@ -89,11 +89,17 @@ fn without_enclosing(s: &str) -> &str {
 /// `rangeOfURLInString` (`NSS:1100-1142`): the URL inside `s`, with enclosing punctuation,
 /// one trailing mark and leading hyphens gone.
 pub fn range_of_url(s: &str, trailing: &str) -> Option<Range<usize>> {
+    range_of_url_in(s, trailing, true)
+}
+
+/// `range_of_url`; with `assume_scheme` off the first colon does not end a scheme, so
+/// `example.com:8080/path` is kept whole rather than cut to `com:8080/path` (iTerm2 52f95bb02).
+pub fn range_of_url_in(s: &str, trailing: &str, assume_scheme: bool) -> Option<Range<usize>> {
     let mut t = s.trim_matches(|c: char| c.is_whitespace());
     if t.is_empty() {
         return None;
     }
-    if let Some(colon) = t.find(':') {
+    if let Some(colon) = t.find(':').filter(|_| assume_scheme) {
         // The scheme starts after the last character before the colon that is not a
         // letter, digit or hyphen.
         if let Some((i, _)) = t[..colon].char_indices().rev().find(|(_, c)| !(c.is_alphanumeric() || *c == '-')) {
@@ -147,10 +153,10 @@ impl Default for UrlPrefs {
     }
 }
 
-/// One hostname label: letters, digits and inner hyphens.
+/// One hostname label: letters, digits (internationalized letters too, iTerm2 52f95bb02) and inner
+/// hyphens.
 fn label(l: &str) -> bool {
-    let b = l.as_bytes();
-    !b.is_empty() && b.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-') && b[0] != b'-' && b[b.len() - 1] != b'-'
+    !l.is_empty() && l.chars().all(|c| c.is_alphanumeric() || c == '-') && !l.starts_with('-') && !l.ends_with('-')
 }
 
 /// A hostname of two or more labels (`UAF:931`).
@@ -197,6 +203,59 @@ pub fn single_domain_word(s: &str) -> bool {
 fn colon_scheme(s: &str) -> Option<String> {
     let head = s.split_once(':')?.0;
     (head.chars().next().is_some_and(|c| c.is_ascii_alphabetic()) && head.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))).then(|| head.to_ascii_lowercase())
+}
+
+/// A port: one to five digits, not starting with 0.
+fn port(s: &str) -> bool {
+    (1..=5).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) && !s.starts_with('0')
+}
+
+/// `schemelessStringLooksLikeWebURL` (iTerm2 52f95bb02): URL-like text with no scheme whose host
+/// (before an optional port) is localhost, a dotted quad or a dotted hostname.
+fn schemeless_web_url(text: &str, p: &UrlPrefs) -> bool {
+    if text.contains("://") || !looks_like_url(text, p.require_slash, &p.chars) {
+        return false;
+    }
+    let host_and_port = text.split('/').next().unwrap_or(text);
+    let host = match host_and_port.split_once(':') {
+        Some((host, rest)) if !host.is_empty() && port(rest) => host,
+        Some(_) => return false,
+        None => host_and_port,
+    };
+    host.eq_ignore_ascii_case("localhost") || dotted_quad(host) || dotted_host(host)
+}
+
+/// The URL "Open Selection as URL" opens for the selected `text`, or None when it names none
+/// (iTerm2 52f95bb02, `urlForUserSuppliedString:guessingScheme:`). An explicit `scheme://` is
+/// used as is when something can open it. Otherwise text that looks like a web address (dotted
+/// host, IP or localhost, optional port and path) gets the default scheme, in preference to
+/// reading the text before a colon as a scheme, so `localhost:8080/foo` and
+/// `example.com/wiki/Category:Physics` work while `foo:bar` and relative paths do not become web
+/// URLs. `guess_scheme` off (a file that failed to open) never guesses.
+pub fn url_for_selection(text: &str, p: &UrlPrefs, guess_scheme: bool) -> Option<String> {
+    let range = range_of_url(text, &p.trailing)?;
+    let trimmed = &text[range];
+    // Path-shaped text is a path for the file route, never a web address.
+    let host_part = trimmed.split('/').next().unwrap_or(trimmed);
+    if crate::scripts::is_network_path(trimmed) || trimmed.starts_with(['\\', '/']) || host_part.contains('\\') {
+        return None;
+    }
+    let openable = |u: &str| colon_scheme(u).is_some_and(|c| GUESS_SCHEMES.contains(&c.as_str()));
+    if trimmed.contains("://") {
+        return openable(trimmed).then(|| trimmed.to_string());
+    }
+    if guess_scheme && !p.conservative
+        && let Some(whole) = range_of_url_in(text, &p.trailing, false).map(|r| &text[r])
+        && schemeless_web_url(whole, p)
+    {
+        let host = whole.split('/').next().unwrap_or(whole);
+        let host = host.split(':').next().unwrap_or(host);
+        let scheme = if single_domain_word(host) { "http" } else { p.default_scheme.as_str() };
+        if GUESS_SCHEMES.contains(&scheme.to_ascii_lowercase().as_str()) {
+            return Some(format!("{scheme}://{whole}"));
+        }
+    }
+    openable(trimmed).then(|| trimmed.to_string())
 }
 
 /// The URL to open at a click and its byte range in `before + after` (`UAF:605-627`, `:698-770`).
@@ -279,6 +338,42 @@ mod tests {
         assert_eq!(t("--flag.com").as_deref(), Some("flag.com"));
         assert_eq!(t("x-man-page://ls").as_deref(), Some("x-man-page://ls"));
         assert_eq!(t("   "), None);
+    }
+
+    /// iTerm2 52f95bb02 (issue 13092): Open Selection as URL works on a link with no scheme, and
+    /// is not offered for text that makes no URL.
+    #[test]
+    fn open_selection_as_url_takes_scheme_less_links_and_hides_otherwise() {
+        let d = UrlPrefs::default();
+        let u = |s: &str| url_for_selection(s, &d, true);
+        // The report: no scheme, so LaunchServices said -50.
+        assert_eq!(u("code.claude.com/docs/en/changelog").as_deref(), Some("https://code.claude.com/docs/en/changelog"));
+        assert_eq!(u("example.com/").as_deref(), Some("https://example.com/"));
+        assert_eq!(u("  (https://example.com/path)  ").as_deref(), Some("https://example.com/path"));
+        assert_eq!(u("(example.com/path)").as_deref(), Some("https://example.com/path"));
+        assert_eq!(u("example.com"), None, "a bare two-part host needs the slash, as a click does");
+        // localhost is the one single-word host that gets http; an address gets the default scheme.
+        assert_eq!(u("localhost/foo").as_deref(), Some("http://localhost/foo"));
+        assert_eq!(u("127.0.0.1:8080/x").as_deref(), Some("https://127.0.0.1:8080/x"));
+        // A port or a colon in the path is not a scheme.
+        assert_eq!(u("localhost:8080/foo").as_deref(), Some("http://localhost:8080/foo"));
+        assert_eq!(u("example.com:8080/path").as_deref(), Some("https://example.com:8080/path"));
+        assert_eq!(u("en.wikipedia.org/wiki/Category:Physics").as_deref(), Some("https://en.wikipedia.org/wiki/Category:Physics"));
+        assert_eq!(u("example.com/contact/mailto:alice").as_deref(), Some("https://example.com/contact/mailto:alice"));
+        assert_eq!(u("mailto:alice").as_deref(), Some("mailto:alice"));
+        assert_eq!(u("\u{4f8b}\u{5b50}.\u{6d4b}\u{8bd5}/path").as_deref(), Some("https://\u{4f8b}\u{5b50}.\u{6d4b}\u{8bd5}/path"), "an internationalized host");
+        // Nothing to open: the menu items are hidden.
+        for none in ["", "   ", "hello world", "/usr/local/bin", "foo:bar", "note:this", "C:\\temp", "sources/Foo.m", "a/b", "git@github.com:user/repo.git", "gemini://host/path"] {
+            assert_eq!(u(none), None, "{none:?}");
+        }
+        // The settings are honored, and a file that failed to open is never a website.
+        assert_eq!(url_for_selection("example.com/path", &UrlPrefs { default_scheme: "http".into(), ..UrlPrefs::default() }, true).as_deref(), Some("http://example.com/path"));
+        let conservative = UrlPrefs { conservative: true, ..UrlPrefs::default() };
+        assert_eq!(url_for_selection("code.claude.com/docs/en/changelog", &conservative, true), None);
+        assert_eq!(url_for_selection("https://example.com/path", &conservative, true).as_deref(), Some("https://example.com/path"));
+        assert_eq!(url_for_selection("src/main.c", &d, false), None);
+        assert_eq!(url_for_selection("localhost:8080/foo", &d, false), None);
+        assert_eq!(url_for_selection("https://example.com/path", &d, false).as_deref(), Some("https://example.com/path"));
     }
 
     #[test]

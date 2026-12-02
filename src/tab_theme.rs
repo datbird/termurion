@@ -87,13 +87,31 @@ pub fn compact_theme(style: TabStyle) -> bool {
     matches!(style, TabStyle::Minimal | TabStyle::Compact)
 }
 
-/// The text of the warning on Profiles > Colors (`ProfilesColorsPreferencesViewController.m:1036-1038`).
-pub const MODE_WARNING: &str = "Your current theme overrides the system light and dark mode setting, so color switching will not occur. You can change it in Settings > Appearance > General > Theme.";
+/// The warning on Profiles > Colors names the colors the theme leaves unused (iTerm2 81c766ce0,
+/// `showModeWarning:`): a light theme never uses the dark mode colors, any other forced theme never
+/// the light ones.
+pub const LIGHT_THEME_WARNING: &str = "Your theme always uses light mode, so the dark mode colors won\u{2019}t be used unless you change the theme. You can change it in Settings > Appearance > General > Theme.";
+pub const DARK_THEME_WARNING: &str = "Your theme always uses dark mode, so the light mode colors won\u{2019}t be used unless you change the theme. You can change it in Settings > Appearance > General > Theme.";
+
+pub fn mode_warning_text(style: TabStyle) -> &'static str {
+    match style {
+        TabStyle::Light | TabStyle::LightHighContrast => LIGHT_THEME_WARNING,
+        TabStyle::Dark | TabStyle::DarkHighContrast | TabStyle::Automatic | TabStyle::Minimal | TabStyle::Compact => DARK_THEME_WARNING,
+    }
+}
 
 /// Whether the Colors tab warns: a fixed theme, while the profile keeps separate light and dark
 /// colors (`:384-397`, `:373-380`).
 pub fn mode_warning(style: TabStyle, separate_colors: bool) -> bool {
     separate_colors && forced_dark(style).is_some()
+}
+
+/// Whether toasts and the session popups (autocomplete, command and paste history, directories)
+/// draw dark (iTerm2 49ad0c97e): they follow the theme, and under Minimal the current session's
+/// background, so a dark session gets no light panels next to it. `theme_dark` is the theme's own
+/// appearance (a forced one, else the system's).
+pub fn popups_dark(style: TabStyle, theme_dark: bool, session_bg_dark: bool) -> bool {
+    if style == TabStyle::Minimal { session_bg_dark } else { theme_dark }
 }
 
 /// Whether the mode a window follows changed since it was last applied: never on the first
@@ -659,6 +677,42 @@ mod tests {
         assert_eq!(window_theme(None), None);
     }
 
+    /// iTerm2 49ad0c97e: toasts and the session popups follow the theme, and under Minimal the
+    /// session's background.
+    #[test]
+    fn toasts_and_popups_follow_the_theme() {
+        use TabStyle::*;
+        assert!(popups_dark(Dark, true, false) && !popups_dark(Light, false, true));
+        assert!(popups_dark(Automatic, true, false) && !popups_dark(Automatic, false, true), "the system's look when the theme leaves it");
+        assert!(popups_dark(Minimal, false, true), "a dark session under Minimal gets dark panels, whatever the system says");
+        assert!(!popups_dark(Minimal, true, false), "and a light one light panels");
+        assert!(popups_dark(Compact, true, false), "only Minimal looks at the session");
+        // The drawing takes the look.
+        let mut f = crate::scene::Frame::default();
+        let area = crate::layout::Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 };
+        crate::scene::toast(&mut f, "saved", area, (8.0, 16.0), true);
+        let dark = f.quads.last().unwrap().color;
+        crate::scene::toast(&mut f, "saved", area, (8.0, 16.0), false);
+        let light = f.quads.last().unwrap().color;
+        assert_ne!(dark, light, "a light toast is not the dark box");
+        let src = include_str!("app/mod.rs");
+        assert!(src.contains("scene::toast(&mut frame, text, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell, self.popups_dark())"));
+        assert!(include_str!("app/completion_ui.rs").contains("self.popups_dark()"));
+    }
+
+    #[test]
+    fn the_theme_warning_names_unused_colors() {
+        use TabStyle::*;
+        assert_eq!(mode_warning_text(Light), LIGHT_THEME_WARNING);
+        assert_eq!(mode_warning_text(Dark), DARK_THEME_WARNING);
+        assert!(LIGHT_THEME_WARNING.contains("dark mode colors") && !LIGHT_THEME_WARNING.contains("light mode colors"));
+        assert!(DARK_THEME_WARNING.contains("light mode colors") && !DARK_THEME_WARNING.contains("dark mode colors"));
+        for t in [LIGHT_THEME_WARNING, DARK_THEME_WARNING] {
+            assert!(t.ends_with("You can change it in Settings > Appearance > General > Theme."));
+        }
+        assert!(include_str!("settings_ui.rs").contains("crate::tab_theme::mode_warning_text(style)"), "the Colors tab shows the text for the theme");
+    }
+
     #[test]
     fn mode_warning_follows_iterm2() {
         use TabStyle::*;
@@ -669,7 +723,12 @@ mod tests {
         assert!(!mode_warning(Minimal, true));
         assert!(!mode_warning(Compact, true));
         assert!(!mode_warning(Light, false));
-        assert_eq!(MODE_WARNING, "Your current theme overrides the system light and dark mode setting, so color switching will not occur. You can change it in Settings > Appearance > General > Theme.");
+        // iTerm2 81c766ce0 replaced the one text with these two, which say which colors go unused.
+        assert!(mode_warning_text(Light).starts_with("Your theme always uses light mode, so the dark mode colors"));
+        assert!(mode_warning_text(LightHighContrast).contains("the dark mode colors won\u{2019}t be used"));
+        for style in [Dark, DarkHighContrast, Automatic, Minimal, Compact] {
+            assert!(mode_warning_text(style).starts_with("Your theme always uses dark mode, so the light mode colors"), "{style:?}");
+        }
         assert!(compact_theme(Minimal) && compact_theme(Compact));
         for style in [Light, Dark, LightHighContrast, DarkHighContrast, Automatic] {
             assert!(!compact_theme(style));

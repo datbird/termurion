@@ -11,7 +11,8 @@ impl App {
     /// (unless "Don't Show This Again" was chosen); a later request replaces the one waiting.
     pub(super) fn ask_to_resize(&mut self, pane: PaneId, permission: ResizePermission, frame: (f64, f64, f64, f64)) {
         let Some((id, text, key)) = an::resize_announcement(permission) else { return };
-        if self.globals.bool(key) {
+        // Hidden by "Don't Show This Again": listed in Suppressed Alerts (unless it shows again there).
+        if self.globals.bool(key) && self.announcement_suppressed(key, text) {
             return;
         }
         self.resize_pending.insert(pane, frame);
@@ -35,9 +36,10 @@ impl App {
                         self.edit_profiles(event_loop, guid);
                     }
                     Some(b) if b == an::RESIZE_BUTTONS[2] => {
-                        let key = if id == an::RESIZE_ID { an::RESIZE_SUPPRESS_KEY } else { an::RESIZE_UNFOCUSED_SUPPRESS_KEY };
+                        let (key, text) = if id == an::RESIZE_ID { (an::RESIZE_SUPPRESS_KEY, an::RESIZE_TEXT) } else { (an::RESIZE_UNFOCUSED_SUPPRESS_KEY, an::RESIZE_UNFOCUSED_TEXT) };
                         self.globals.set(key, toml::Value::Boolean(true));
                         self.save_globals();
+                        self.announcement_chosen(key, text, an::RESIZE_BUTTONS[2]);
                     }
                     _ => {}
                 }
@@ -56,6 +58,12 @@ impl App {
     /// After a copy: the offer to pretty-print, once ever (`textViewShowJSONPromotion`).
     pub(super) fn json_promotion(&mut self, pane: PaneId, copied: &str) {
         if self.globals.bool(an::JSON_PROMOTED_KEY) || !an::worth_promoting(copied) {
+            return;
+        }
+        // Used up only when it shows, and it shows only while the selection offers the JSON
+        // replacement (a box selection or one that changed does not).
+        let offers = self.replacement_kinds(pane).iter().any(|k| matches!(k, crate::ctx_menu::Replace::Json));
+        if !an::promotion_shows(offers) {
             return;
         }
         self.globals.set(an::JSON_PROMOTED_KEY, toml::Value::Boolean(true));
