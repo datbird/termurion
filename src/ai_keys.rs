@@ -196,12 +196,12 @@ impl Keys {
     /// else its key vendor's. It never prompts; the caller asks when this is None.
     pub fn for_model(&mut self, m: &Model, store: &mut dyn KeyStore) -> Option<Secret> {
         // The policy decides first: the store is read only when a key will be sent. Where none
-        // is, a key already in the cache is still returned (the App Review key short-circuits a
-        // request whatever its host), but nothing is read for it.
+        // is, only the App Review key, if the cache holds it, is returned (it short-circuits a
+        // request whatever its host); no other key is ever handed to a request that sends none.
         match ai_policy::key_policy(&m.url, m.api, choice_of(m)) {
             ai_policy::KeyPolicy::ModelKey => m.config_id.as_deref().and_then(|id| self.model_get(id, store)),
             ai_policy::KeyPolicy::VendorKey => self.get(key_vendor(m), store),
-            _ => self.cache.get(&key_vendor(m).raw()).and_then(|k| k.as_ref().map(Secret::duplicate)),
+            _ => self.cache.get(&key_vendor(m).raw()).and_then(|k| k.as_ref()).filter(|k| k.expose() == crate::ai_turn::REVIEW_KEY).map(Secret::duplicate),
         }
     }
 
@@ -603,14 +603,101 @@ mod tests {
         let mut own_host = fixture("gpt-4o", "https://api.openai.com/v1/chat/completions", Api::ChatCompletions);
         assert!(is(&k.for_model(&own_host, &mut s), "sk-openai"));
         assert_eq!(reads(&s), 1);
-        // Cached now, so a model that sends none still sees it (the review key's short-circuit).
+        // Cached now, but a model that sends no key is not handed it: only the review key passes.
         own_host.url = "http://localhost:1234/v1/chat/completions".into();
-        assert!(is(&k.for_model(&own_host, &mut s), "sk-openai"));
+        assert!(k.for_model(&own_host, &mut s).is_none());
+        own_host.credential = ManualKey::None;
+        own_host.url = "https://api.openai.com/v1/chat/completions".into();
+        assert!(k.for_model(&own_host, &mut s).is_none(), "a model set to send no key never gets the cached OpenAI key");
+        let mut review = Keys::default();
+        review.set(Vendor::OpenAI, &Secret::new(crate::ai_turn::REVIEW_KEY.into()), &mut s).unwrap();
+        own_host.url = "http://localhost:1234/v1/chat/completions".into();
+        assert!(is(&review.for_model(&own_host, &mut s), crate::ai_turn::REVIEW_KEY));
         assert_eq!(reads(&s), 1);
         let mut own = fixture("m", "https://gw.example/v1", Api::ChatCompletions);
         own.credential = ManualKey::Own;
         own.config_id = Some("ID-5".into());
         assert!(k.for_model(&own, &mut s).is_none());
         assert_eq!(reads(&s), 2, "its own key is read: one will be sent");
+    }
+
+    /// The chat title is sent to the chat's model, so it carries that model's key: a gateway model on
+    /// its own key or on another vendor's key never gets the OpenAI key (F-092).
+    #[test]
+    fn the_title_request_reads_the_models_own_key() {
+        use crate::ai_model::fixture;
+        use crate::ai_settings::Api;
+        let mut s = FakeStore::default();
+        s.map.insert("TermurionAI/OpenAI".into(), Secret::new("sk-openai".into()));
+        s.map.insert("TermurionAI/Grok".into(), Secret::new("xai-key".into()));
+        s.map.insert("TermurionAI/Model/GW".into(), Secret::new("gateway-own".into()));
+        let mut k = Keys::default();
+        let mut gw = fixture("gpt-4o", "https://openrouter.ai/api/v1/chat/completions", Api::ChatCompletions);
+        gw.config_id = Some("GW".into());
+        gw.credential = ManualKey::Own;
+        assert!(is(&k.for_model(&gw, &mut s), "gateway-own"), "its own key, not the OpenAI key its name suggests");
+        gw.credential = ManualKey::Vendor(Vendor::XAI);
+        assert!(is(&k.for_model(&gw, &mut s), "xai-key"));
+        gw.credential = ManualKey::Automatic;
+        assert!(k.for_model(&gw, &mut s).is_none(), "Automatic sends the OpenAI key nowhere but OpenAI's host");
+        gw.credential = ManualKey::None;
+        assert!(k.for_model(&gw, &mut s).is_none());
+        // The title request itself (a turn on that model) carries only the key the policy gave it.
+        let own = {
+            let mut m = gw.clone();
+            m.credential = ManualKey::Own;
+            m
+        };
+        let key = k.for_model(&own, &mut s);
+        assert_eq!(crate::ai_turn::registration(&own, key.as_ref()), Some(crate::ai_turn::Key::Use("gateway-own")));
+    }
+
+    /// The class guard: a request's key is read through `Keys::for_model` (policy first), never by
+    /// asking the credential store for a vendor's key. Outside the lists, no source file touches the
+    /// store or the shared key cache; each listed file does so for the reason beside it, a fixed
+    /// number of times.
+    #[test]
+    fn no_request_reads_a_vendor_key_directly() {
+        // (file, lines that name the store or the cache outside tests, why)
+        const ALLOWED: [(&str, usize, &str); 5] = [
+            ("settings_ai.rs", 9, "the settings window: the key dialog and a model's own key (typed by the person), Test Connection and Fetch Models through for_model and listing_key, which decide by policy first"),
+            ("app/ai_app.rs", 2, "the key prompt writes the key the person typed"),
+            ("app/ai_runs.rs", 1, "a presence check for the default model's vendor when no model resolves; it sends nothing"),
+            ("app/chat_window_app.rs", 2, "the provider list asks whether a vendor has a key; it sends nothing"),
+            ("ai_keys.rs", 3, "the one place: stored_for, read_problem and system_store"),
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![src.clone()];
+        let mut wrong = Vec::new();
+        let mut seen = 0;
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                if p.extension().is_none_or(|x| x != "rs") {
+                    continue;
+                }
+                seen += 1;
+                let rel = p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+                let text = std::fs::read_to_string(&p).unwrap();
+                let live = text.split("#[cfg(test)]").next().unwrap_or("");
+                let n = live.lines().filter(|l| !l.trim_start().starts_with("//") && (l.contains("system_store()") || l.contains("keys::shared()"))).count();
+                match ALLOWED.iter().find(|(f, _, _)| *f == rel) {
+                    None if n > 0 => wrong.push(format!("{rel}: {n} direct key reads")),
+                    Some((_, want, _)) if n != *want => wrong.push(format!("{rel}: {n} direct key reads, the list says {want}")),
+                    _ => {}
+                }
+            }
+        }
+        assert!(seen > 400, "every source file is read ({seen})");
+        for (f, _, why) in ALLOWED {
+            assert!(src.join(f).exists() && !why.is_empty(), "{f}");
+        }
+        assert!(wrong.is_empty(), "read the key through ai_keys::stored_for(&model) or Keys::for_model:\n{}", wrong.join("\n"));
+        // And no live code asks the store for a vendor key by name outside those files.
+        assert!(!include_str!("app/chat_window_app.rs").split("#[cfg(test)]").next().unwrap().contains(".get(vendor,"));
     }
 }

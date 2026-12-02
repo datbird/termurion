@@ -182,7 +182,13 @@ impl FileRunner {
         }
         // iTerm2's `registration` (`T:200-219`): the given key when it is not blank. A model at
         // api.openai.com always takes the vendor key.
-        self.key = key.filter(|k| !k.expose().trim_start().is_empty()).map(Secret::duplicate);
+        // Only a key the policy sends is used: a model set to send none gets none, whatever the
+        // caller holds.
+        let sends = matches!(
+            ai_policy::key_policy(&self.model.url, self.model.api, crate::ai_keys::choice_of(&self.model)),
+            ai_policy::KeyPolicy::VendorKey | ai_policy::KeyPolicy::ModelKey
+        );
+        self.key = key.filter(|k| sends && !k.expose().trim_start().is_empty()).map(Secret::duplicate);
         if self.key.is_none() {
             // A model set to send no key, or to use its own key with none stored, has no key to
             // ask for here: the registration prompt takes a vendor's key.

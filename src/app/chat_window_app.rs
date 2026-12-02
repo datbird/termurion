@@ -621,7 +621,8 @@ impl App {
         let Some(name) = name else { return };
         // A new pick is a new pin: the stamp says where the chat may go if this model goes away.
         let found = self.ai_found();
-        let stamp = crate::ai_model::named(&name, &self.globals, crate::ai_catalog::bundled(), &found).map(|m| crate::ai_model::pin_stamp(&m));
+        let before = self.chat_db.as_ref().and_then(|db| db.chat(chat).ok().flatten());
+        let stamp = crate::ai_model::stamp_for_new_pin(&name, before.as_ref().and_then(|c| c.model_name.as_deref()), before.as_ref().and_then(|c| c.model_vendor.as_deref()), &self.globals, crate::ai_catalog::bundled(), &found);
         self.chat_update(chat, |c| {
             c.model_name = Some(name);
             c.model_vendor = stamp;
@@ -1596,7 +1597,8 @@ impl App {
         if crate::chat_gate::pass(g, &endpoint).is_none() {
             return;
         }
-        let vendor = model.vendor;
+        // The one policy-first read: the key of this model's own choice, and none where none is sent.
+        let key = crate::ai_keys::stored_for(&model);
         let input = crate::ai_turn::TurnInput {
             model,
             messages,
@@ -1613,7 +1615,6 @@ impl App {
             wire: crate::ai_turn::Wire::from_globals(g),
             legacy_url_pref: g.string(crate::ai_settings::URL),
         };
-        let key = crate::ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner()).get(vendor, &mut *crate::ai_keys::system_store());
         let mut runner = crate::ai_turn::Runner::new(crate::ai_turn::Turn::new(input), self.ai_transport.clone(), crate::ai_transport::options_from(g), self.notify.clone());
         let outs = runner.start(key.as_ref());
         match chat_list::title_outcome(&outs) {

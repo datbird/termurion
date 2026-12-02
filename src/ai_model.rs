@@ -313,8 +313,62 @@ pub const MANUAL_PIN: i64 = 1000;
 /// the vendor's raw value, `MANUAL_PIN` for a manual model off its vendor's own host, and Ollama
 /// for a manual Ollama model (`LLMMetadata.inferredVendor`).
 pub fn pin_stamp(m: &Model) -> String {
-    let v = if m.manual && m.api != Api::Llama && !crate::ai_keys::own_host(m.vendor, &m.url) { MANUAL_PIN } else { m.vendor.raw() };
+    let v = if m.manual && m.api != Api::Llama && !at_public_api_host(m) { MANUAL_PIN } else { m.vendor.raw() };
     v.to_string()
+}
+
+/// Whether the model is at its vendor's own public API host (api.openai.com, api.anthropic.com
+/// and so on), where a removed model may fall back within that vendor. Not Azure and not a
+/// gateway: those are third parties' (`publicAPIHostVendor`). Not the key rule, which accepts
+/// Azure's AI service hosts for OpenAI's key.
+fn at_public_api_host(m: &Model) -> bool {
+    match m.vendor {
+        Vendor::OpenAI => ai_policy::host_is_openai(&m.url),
+        Vendor::Anthropic => ai_policy::host_is_anthropic(&m.url),
+        Vendor::Gemini => ai_policy::host_is_google(&m.url),
+        Vendor::DeepSeek => ai_policy::host_is_deepseek(&m.url),
+        Vendor::XAI => ai_policy::host_is_xai(&m.url),
+        Vendor::Llama | Vendor::Apple => false,
+    }
+}
+
+/// The stamp a chat pinned to `name` earns as far as can be told now (`inferredVendor`): that of the
+/// model the name resolves to; else Ollama for the placeholder, a Llama-family name or an Ollama
+/// "model:tag" name (cloud models have no colon, so an unresolved one is a tag that is gone). None
+/// for a name that says nothing, which keeps the unstamped behavior.
+pub fn infer_stamp(name: &str, g: &Globals, catalog: &Catalog, found: &Discovered) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    if name != OLLAMA_PENDING
+        && let Some(m) = named(name, g, catalog, found) {
+            return Some(pin_stamp(&m));
+        }
+    (name == OLLAMA_PENDING || ai_models::vendor_for_model_name(name) == Some(Vendor::Llama) || name.contains(':')).then(|| Vendor::Llama.raw().to_string())
+}
+
+/// The stamp to store with a chat's new pin (`vendorForNewPin`). Re-pinning the same name keeps an
+/// Ollama stamp, so a local pin whose tag is gone, or whose name a cloud model now shares, stays
+/// local; likewise a manual stamp whose manual model is no longer configured. Otherwise the new
+/// name's stamp when it can be told (which picks up an edit to a manual model's URL). A name that
+/// resolves to nothing keeps the previous stamp when it is the same pin or the chat was local.
+pub fn stamp_for_new_pin(name: &str, previous_name: Option<&str>, previous: Option<&str>, g: &Globals, catalog: &Catalog, found: &Discovered) -> Option<String> {
+    let llama = Vendor::Llama.raw().to_string();
+    let manual = MANUAL_PIN.to_string();
+    let same = previous_name == Some(name);
+    if same && previous == Some(llama.as_str()) {
+        return Some(llama);
+    }
+    if same && previous == Some(manual.as_str()) && !manual_models(g, catalog, found).iter().any(|m| m.name == name) {
+        return Some(manual);
+    }
+    if let Some(stamp) = infer_stamp(name, g, catalog, found) {
+        return Some(stamp);
+    }
+    if named(name, g, catalog, found).is_some() {
+        return None;
+    }
+    (same || previous == Some(llama.as_str())).then(|| previous.map(str::to_string)).flatten()
 }
 
 /// The stamp a chat now earns: a chat stamped with nothing or with a cloud vendor moves to the
@@ -1134,5 +1188,43 @@ mod tests {
         assert_eq!(manual_vendor(Api::ChatCompletions, "https://eu.api.x.ai/v1/chat/completions", "m"), Vendor::XAI);
         assert_eq!(manual_vendor(Api::ChatCompletions, "https://api.x.ai.evil.example/v1", "m"), Vendor::OpenAI);
         assert_eq!(manual_vendor(Api::ChatCompletions, "https://openrouter.ai/api/v1/chat/completions", "grok-4.7"), Vendor::XAI);
+    }
+
+    #[test]
+    fn pins_are_stamped_by_where_the_model_is() {
+        let c = bundled();
+        let none = Discovered::default();
+        let stamp_of = |url: &str| {
+            let g = globals_with(&format!(r#"[{{name="m", url="{url}", api=2}}]"#));
+            pin_stamp(&named("m", &g, c, &none).unwrap())
+        };
+        let (openai, manual) = (Vendor::OpenAI.raw().to_string(), MANUAL_PIN.to_string());
+        assert_eq!(stamp_of("https://api.openai.com/v1/responses"), openai, "the vendor's public host");
+        assert_eq!(stamp_of("https://my-azure.openai.azure.com/openai/v1/responses"), manual, "Azure is a third party's host for a pin");
+        assert_eq!(stamp_of("https://openrouter.ai/api/v1/responses"), manual);
+        assert_eq!(stamp_of("http://127.0.0.1:8080/v1/responses"), manual);
+
+        // What a name says when nothing else does (the backfill).
+        let g = globals_with(r#"[{name="local-gpt", url="http://127.0.0.1:8080/v1/chat/completions"}]"#);
+        assert_eq!(infer_stamp("local-gpt", &g, c, &none), Some(manual.clone()));
+        assert_eq!(infer_stamp("claude-opus-5-5", &g, c, &none), Some(Vendor::Anthropic.raw().to_string()));
+        assert_eq!(infer_stamp(OLLAMA_PENDING, &g, c, &none), Some("3".to_string()));
+        assert_eq!(infer_stamp("qwen3:8b", &g, c, &none), Some("3".to_string()));
+        assert_eq!(infer_stamp("mystery", &g, c, &none), None);
+        assert_eq!(infer_stamp("", &g, c, &none), None);
+
+        // Re-picking: a manual stamp survives while its model is gone, an Ollama stamp survives a
+        // tag that is gone or a cloud model that took the name, a name that does not resolve keeps
+        // only a same-pin or local previous stamp.
+        let without = globals_with("[]");
+        let pick = |name: &str, prev_name: Option<&str>, prev: Option<&str>, g: &Globals| stamp_for_new_pin(name, prev_name, prev, g, c, &none);
+        assert_eq!(pick("gpt-5.6-sol", Some("gpt-5.6-sol"), Some(&manual), &without), Some(manual.clone()), "same name, manual model gone, a catalog model shares it");
+        assert_eq!(pick("gpt-5.6-sol", Some("gpt-5.6-sol"), Some("3"), &without), Some("3".to_string()));
+        assert_eq!(pick("gpt-5.6-sol", Some("other"), Some(&manual), &without), Some(openai.clone()), "a different pick is the catalog model's vendor");
+        let proxied = globals_with(r#"[{name="gpt-5.6-sol", url="https://proxy.test/v1/responses", api=2}]"#);
+        assert_eq!(pick("gpt-5.6-sol", Some("gpt-5.6-sol"), Some(&openai), &proxied), Some(manual.clone()), "an edit to the manual model's URL is picked up");
+        assert_eq!(pick("gone", Some("gone"), Some(&openai), &without), Some(openai.clone()), "the same unresolved pin keeps its stamp");
+        assert_eq!(pick("gone", Some("else"), Some(&openai), &without), None);
+        assert_eq!(pick("gone", Some("else"), Some("3"), &without), Some("3".to_string()), "a local chat stays local");
     }
 }

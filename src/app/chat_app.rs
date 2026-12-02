@@ -336,6 +336,7 @@ impl App {
                     }
                     load_overrides(&store, &mut self.ai_overrides);
                     self.chat_db = Some(store);
+                    self.backfill_model_vendors();
                     ensure_mint_sub(&mut self.chat_broker, &mut self.chat_mint_sub);
                 }
                 Err(_) => {
@@ -345,6 +346,17 @@ impl App {
             }
         }
         self.chat_db.as_mut()
+    }
+
+    /// Chats pinned before the vendor stamp existed have a model name and no stamp. One pass when
+    /// the database opens stamps them while their manual model is still configured, so a later
+    /// removal fails the chat instead of sending its history to a cloud (`backfillModelVendors`).
+    /// Once per open, bounded by the number of chats.
+    fn backfill_model_vendors(&mut self) {
+        let found = self.ai_found();
+        if let Some(db) = self.chat_db.as_mut() {
+            backfill_model_vendors_in(db, &self.globals, crate::ai_catalog::bundled(), &found);
+        }
     }
 
     /// A pane's reference in a chat (its own `session_guid`, unique across panes and launches),
@@ -893,6 +905,21 @@ const VERBOSE_KEY: &str = "AiChatVerboseConsoleLogging";
 
 /// A chat turn's requests: 12b's `Runner` over the App's transport, with the vendor's stored
 /// key read at the start.
+/// Stamps every chat that has a model name and no stamp where the name still says which vendor it
+/// is (`ai_model::infer_stamp`); a name that says nothing is left alone. Answers how many it
+/// stamped. A stamp already stored is never changed here.
+pub(super) fn backfill_model_vendors_in(store: &mut Store, g: &crate::globals::Globals, catalog: &crate::ai_catalog::Catalog, found: &crate::ai_model::Discovered) -> usize {
+    let Ok(chats) = store.chats() else { return 0 };
+    let mut stamped = 0;
+    for chat in chats.into_iter().filter(|c| c.model_vendor.is_none()) {
+        let Some(stamp) = chat.model_name.as_deref().and_then(|n| crate::ai_model::infer_stamp(n, g, catalog, found)) else { continue };
+        if store.update_chat(&Chat { model_vendor: Some(stamp), ..chat }).is_ok() {
+            stamped += 1;
+        }
+    }
+    stamped
+}
+
 struct LiveTurn {
     runner: Option<Runner>,
     transport: Arc<dyn Transport>,
@@ -1351,4 +1378,40 @@ mod tests {
         assert_eq!(broker.drain(sub), vec![]);
     }
 
+
+    /// One pass when the database opens: unstamped chats are stamped while their manual model is
+    /// still configured, so removing it later fails the chat; stamps already stored stay.
+    #[test]
+    fn the_backfill_stamps_unstamped_chats_once() {
+        use crate::ai_catalog::bundled;
+        let mut g = crate::globals::Globals::empty(std::path::Path::new("backfill-test.toml"));
+        let t: toml::Table = r#"v = [{name="local-gpt", url="http://127.0.0.1:8080/v1/chat/completions"}]"#.parse().unwrap();
+        g.set(crate::ai_settings::MANUAL_MODELS, t["v"].clone());
+        let mut store = Store::open_in_memory().unwrap();
+        let mut chat = |name: Option<&str>, stamp: Option<&str>| {
+            let mut c = Chat::new("t", 1.0);
+            c.model_name = name.map(str::to_string);
+            c.model_vendor = stamp.map(str::to_string);
+            store.add_chat(&c).unwrap();
+            c.id
+        };
+        let manual = chat(Some("local-gpt"), None);
+        let cloud = chat(Some("claude-opus-5-5"), None);
+        let unknown = chat(Some("mystery"), None);
+        let none = chat(None, None);
+        let kept = chat(Some("local-gpt"), Some("2"));
+        let found = crate::ai_model::Discovered::default();
+        assert_eq!(backfill_model_vendors_in(&mut store, &g, bundled(), &found), 2);
+        let stamp = |store: &Store, id: &str| store.chat(id).unwrap().unwrap().model_vendor;
+        assert_eq!(stamp(&store, &manual).as_deref(), Some("1000"));
+        assert_eq!(stamp(&store, &cloud).as_deref(), Some("4"));
+        assert_eq!((stamp(&store, &unknown), stamp(&store, &none)), (None, None));
+        assert_eq!(stamp(&store, &kept).as_deref(), Some("2"), "a stored stamp is never changed here");
+        // Once it ran, the manual model's removal fails the chat instead of moving it.
+        let removed = crate::globals::Globals::empty(std::path::Path::new("backfill-test2.toml"));
+        let row = store.chat(&manual).unwrap().unwrap();
+        assert!(crate::ai_model::for_chat(row.model_name.as_deref(), row.model_vendor.as_deref(), &removed, bundled(), &found).is_err());
+        // A second pass has nothing left to do.
+        assert_eq!(backfill_model_vendors_in(&mut store, &g, bundled(), &found), 0);
+    }
 }
