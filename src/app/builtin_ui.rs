@@ -454,8 +454,7 @@ impl App {
             })
             .and_then(|conn| self.api_keys.get(&conn))
             .and_then(|(key, _)| self.script_history.find(key))
-            .map(|e| e.name.chars().filter(|c| !c.is_control()).take(80).collect::<String>())
-            .filter(|n| !n.trim().is_empty());
+            .and_then(|e| bf::script_label(&e.name));
         name.unwrap_or_else(|| "A script".to_string())
     }
 
@@ -473,8 +472,7 @@ impl App {
             _ => None,
         };
         let Some(origin) = origin else {
-            let why = if r.as_ref().is_err_and(|e| e.as_str() == "no view") { bf::EVAL_JS_CLOSED } else { bf::EVAL_JS_NOT_WEB_PAGE };
-            return self.eval_js_failed(token, why);
+            return self.eval_js_failed(token, super::browser_scripts_app::origin_failure(r.as_ref().err().map(String::as_str)));
         };
         let run = EvalJs { pane, origin, js };
         let name = self.script_name_of(token);

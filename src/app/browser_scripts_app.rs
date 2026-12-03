@@ -120,13 +120,28 @@ impl WorldState {
 }
 
 /// The text a script sees for a failed `browser_eval_js` evaluation: the page going away or
-/// navigating has iTerm2's own words; anything else is an exception's first line.
+/// navigating has iTerm2's own words. The wrapper catches the script's own exceptions, so any
+/// other failure is Termurion's own plumbing (the isolated world, a DevTools call): its text
+/// is never handed to a script.
 pub(super) fn eval_js_error(err: &str) -> String {
     match failure_kind(err) {
         "no view" => crate::builtin_fns::EVAL_JS_CLOSED.to_string(),
         "navigated" => crate::builtin_fns::EVAL_JS_MOVED.to_string(),
-        _ => crate::builtin_fns::eval_js_exception(err.lines().next().unwrap_or_default()),
+        _ => crate::builtin_fns::EVAL_JS_NO_RESULT.to_string(),
     }
+}
+
+/// Why `browser_eval_js` could not learn the page's origin: the view closed (`err` is the
+/// DevTools call's "no view" or "view closed"), or the page is not one that can be scripted.
+pub(super) fn origin_failure(err: Option<&str>) -> &'static str {
+    if err.is_some_and(|e| failure_kind(e) == "no view") { crate::builtin_fns::EVAL_JS_CLOSED } else { crate::builtin_fns::EVAL_JS_NOT_WEB_PAGE }
+}
+
+/// The DevTools parameters of a script's evaluation. The CSP exception is stated, not left to
+/// the protocol's default: the wrapper compiles the script with the Function constructor, which
+/// a page's `script-src` without 'unsafe-eval' would block.
+pub(super) fn page_script_params(expression: &str) -> Value {
+    json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": false, "allowUnsafeEvalBlockedByCSP": true})
 }
 
 /// The kind of a failed script call, the only thing about it that is logged (never its text).
@@ -811,7 +826,7 @@ impl App {
     /// is JSON, `undefined` is null; neither the code nor the answer is ever logged, only the
     /// kind of a failure.
     pub(super) fn browser_page_script(&mut self, pane: PaneId, expression: &str, done: JsDone) {
-        let params = json!({"expression": expression, "awaitPromise": true, "returnByValue": true, "userGesture": false});
+        let params = page_script_params(expression);
         self.devtools_send(pane, None, "Runtime.evaluate", &params, Box::new(move |app, pane, r| {
             let r = r.and_then(|v| browser_world::evaluate_result(&v.to_string()));
             if let Err(e) = &r {
@@ -1091,6 +1106,38 @@ mod tests {
     fn prod() -> &'static str {
         let src = include_str!("browser_scripts_app.rs");
         &src[..src.find("#[cfg(test)]").unwrap()]
+    }
+
+    /// A script sees iTerm2's words for a closed or moved page, and never Termurion's own plumbing text.
+    #[test]
+    fn eval_js_failures_never_hand_internal_text_to_a_script() {
+        use crate::builtin_fns as bf;
+        assert_eq!(eval_js_error("no view"), bf::EVAL_JS_CLOSED);
+        assert_eq!(eval_js_error("view closed"), bf::EVAL_JS_CLOSED);
+        assert_eq!(eval_js_error("navigated"), bf::EVAL_JS_MOVED);
+        for internal in ["isolated world unavailable", "no context", "bad argument name", "Error: Cannot find context with specified id\n    at x"] {
+            assert_eq!(eval_js_error(internal), bf::EVAL_JS_NO_RESULT, "{internal}");
+        }
+    }
+
+    /// The origin lookup maps both of the DevTools layer's closed-view texts to "closed".
+    #[test]
+    fn a_closed_view_is_closed_whichever_text_says_so() {
+        use crate::builtin_fns as bf;
+        assert_eq!(origin_failure(Some("no view")), bf::EVAL_JS_CLOSED);
+        assert_eq!(origin_failure(Some("view closed")), bf::EVAL_JS_CLOSED);
+        assert_eq!(origin_failure(Some("exception")), bf::EVAL_JS_NOT_WEB_PAGE);
+        assert_eq!(origin_failure(None), bf::EVAL_JS_NOT_WEB_PAGE);
+    }
+
+    /// A page whose CSP lacks 'unsafe-eval' must still run the approved script: the evaluation
+    /// says so itself.
+    #[test]
+    fn a_script_evaluation_states_the_csp_exception() {
+        let p = page_script_params("1");
+        assert_eq!(p["allowUnsafeEvalBlockedByCSP"], true);
+        assert_eq!((p["awaitPromise"].as_bool(), p["returnByValue"].as_bool(), p["userGesture"].as_bool()), (Some(true), Some(true), Some(false)));
+        assert!(prod().contains("let params = page_script_params(expression);"), "browser_page_script uses it");
     }
 
     /// Q3 and B6: a failed call logs one line with its kind and nothing else: not the body, not an

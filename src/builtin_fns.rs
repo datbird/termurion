@@ -426,31 +426,40 @@ pub fn eval_js_answer(waiting: bool, index: usize, checked: bool) -> EvalAnswer 
 
 /// The JavaScript a call runs in the page world. The script's text is only ever a JSON string
 /// literal, compiled after the origin check as a standalone async function body, so nothing in it
-/// can end the wrapper and run outside the guard. The answer is an object: `json` (the result as
-/// JSON text, `undefined` as "null"), `error` (the exception's text) or `navigated` (the page is
-/// no longer at `origin`, the one the person approved, checked in this same evaluation).
+/// can end the wrapper and run outside the guard. The answer is a plain string, never an object:
+/// a page that navigated away could otherwise hand back a thenable or an object of its own making
+/// and pass for a success. "n" means the page is no longer at `origin` (the one the person
+/// approved, checked in this same evaluation), "j" plus the result as JSON text (`undefined` is
+/// "null"), "e" plus the exception's text.
 pub fn eval_js_expression(origin: &str, js: &str) -> String {
     let lit = |s: &str| serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string());
     format!(
-        "(async function() {{\nif (location.origin !== {origin}) {{ return {{ navigated: true }}; }}\ntry {{\nconst AF = (async function() {{}}).constructor;\nconst r = await AF({body})();\nreturn {{ json: JSON.stringify(r === undefined ? null : r) ?? \"null\" }};\n}} catch (e) {{ return {{ error: String(e) }}; }}\n}})()",
+        "(async function() {{\nif (location.origin !== {origin}) {{ return \"n\"; }}\ntry {{\nconst AF = (async function() {{}}).constructor;\nconst r = await AF({body})();\nreturn \"j\" + (JSON.stringify(r === undefined ? null : r) ?? \"null\");\n}} catch (e) {{ return \"e\" + String(e); }}\n}})()",
         origin = lit(origin),
         body = lit(js)
     )
 }
 
 /// What a script is told of the page's answer to `eval_js_expression`: the JSON text of the
-/// result, or one of iTerm2's error texts.
+/// result, or one of iTerm2's error texts. Anything but one of the three tagged strings is no
+/// result.
 pub fn eval_js_outcome(answer: &Value) -> Result<Value, String> {
-    if let Some(json) = answer.get("json").and_then(Value::as_str) {
-        return Ok(Value::String(json.to_string()));
+    let Some(text) = answer.as_str() else { return Err(EVAL_JS_NO_RESULT.to_string()) };
+    match text.split_at_checked(1) {
+        Some(("j", json)) => Ok(Value::String(json.to_string())),
+        Some(("e", msg)) => Err(eval_js_exception(msg)),
+        Some(("n", "")) => Err(EVAL_JS_MOVED.to_string()),
+        _ => Err(EVAL_JS_NO_RESULT.to_string()),
     }
-    if let Some(msg) = answer.get("error").and_then(Value::as_str) {
-        return Err(eval_js_exception(msg));
-    }
-    if answer.get("navigated").is_some() {
-        return Err(EVAL_JS_MOVED.to_string());
-    }
-    Err(EVAL_JS_NO_RESULT.to_string())
+}
+
+/// The script name a prompt shows: its characters minus control, format, line and paragraph
+/// separator ones (a name could otherwise reorder or hide the question's own text), at most 80,
+/// None when nothing visible is left.
+pub fn script_label(name: &str) -> Option<String> {
+    use unicode_general_category::{get_general_category as cat, GeneralCategory as G};
+    let kept: String = name.chars().filter(|&c| !matches!(cat(c), G::Control | G::Format | G::LineSeparator | G::ParagraphSeparator)).take(80).collect();
+    Some(kept).filter(|n| !n.trim().is_empty())
 }
 
 pub fn eval_js_exception(message: &str) -> String {
@@ -861,12 +870,14 @@ mod tests {
     #[test]
     fn eval_js_runs_only_at_the_approved_origin() {
         let e = eval_js_expression("https://a.example", "return await fetch('/x').then(r => r.status);");
-        assert!(e.starts_with("(async function() {\nif (location.origin !== \"https://a.example\") { return { navigated: true }; }"));
+        assert!(e.starts_with("(async function() {\nif (location.origin !== \"https://a.example\") { return \"n\"; }"));
         assert!(e.ends_with("\n})()"));
         // The script's text is a string literal, compiled after the guard.
         assert!(e.contains("await AF(\"return await fetch('/x')"));
         assert!(e.find("location.origin").unwrap() < e.find("AF(").unwrap());
         assert!(e.contains("JSON.stringify(r === undefined ? null : r) ?? \"null\""));
+        // Every way out hands back a string, never an object a page could forge.
+        assert!(!e.contains("return {") && !e.contains("return { "), "{e}");
     }
 
     /// A body that tries to close the wrapper and run code of its own stays inside a string literal.
@@ -886,12 +897,34 @@ mod tests {
     #[test]
     fn eval_js_answers_follow_iterm2() {
         // The result is JSON text: "hello" comes back as "\"hello\"", undefined as "null".
-        assert_eq!(eval_js_outcome(&json!({"json": "\"hello\""})), Ok(json!("\"hello\"")));
-        assert_eq!(eval_js_outcome(&json!({"json": "null"})), Ok(json!("null")));
-        assert_eq!(eval_js_outcome(&json!({"error": "TypeError: x is not a function"})), Err("JavaScript exception: TypeError: x is not a function".to_string()));
-        assert_eq!(eval_js_outcome(&json!({"navigated": true})), Err("The page navigated to a different site before the JavaScript could run.".to_string()));
+        assert_eq!(eval_js_outcome(&json!("j\"hello\"")), Ok(json!("\"hello\"")));
+        assert_eq!(eval_js_outcome(&json!("jnull")), Ok(json!("null")));
+        assert_eq!(eval_js_outcome(&json!("eTypeError: x is not a function")), Err("JavaScript exception: TypeError: x is not a function".to_string()));
+        assert_eq!(eval_js_outcome(&json!("n")), Err("The page navigated to a different site before the JavaScript could run.".to_string()));
         assert_eq!(eval_js_outcome(&json!(5)), Err("The JavaScript did not produce a result.".to_string()));
         assert_eq!(eval_js_outcome(&Value::Null), Err(EVAL_JS_NO_RESULT.to_string()));
+        assert_eq!(eval_js_outcome(&json!("")), Err(EVAL_JS_NO_RESULT.to_string()));
+        assert_eq!(eval_js_outcome(&json!("nope")), Err(EVAL_JS_NO_RESULT.to_string()), "only a bare n is the navigated answer");
+    }
+
+    /// A page that navigated away runs the wrapper's code no more, but it can still answer the
+    /// evaluation with anything (an object, a thenable). Only a tagged string counts.
+    #[test]
+    fn a_forged_object_answer_is_never_a_result() {
+        for forged in [json!({"json": "\"yes\""}), json!({"navigated": false}), json!({"then": 1}), json!({"error": "x"}), json!(["j1"]), json!(true)] {
+            assert_eq!(eval_js_outcome(&forged), Err(EVAL_JS_NO_RESULT.to_string()), "{forged}");
+        }
+    }
+
+    /// A script's name in the prompt: no control, format (bidi overrides and isolates, zero-width),
+    /// line or paragraph separator characters, so it cannot reorder or hide the text around it.
+    #[test]
+    fn a_script_name_loses_invisible_and_reordering_characters() {
+        let hostile = "Safe\u{202e}tpircs\u{2066}\u{200b}\u{200d}\u{feff}\u{2028}\u{2029}\u{7}\u{85}!";
+        assert_eq!(script_label(hostile).as_deref(), Some("Safetpircs!"));
+        assert_eq!(script_label("\u{202e}\u{200b} \u{2028}"), None, "a name of nothing visible is no name");
+        assert_eq!(script_label("Caf\u{e9} \u{4e2d}\u{6587}").as_deref(), Some("Caf\u{e9} \u{4e2d}\u{6587}"));
+        assert_eq!(script_label(&"x".repeat(200)).map(|n| n.chars().count()), Some(80));
     }
 
     #[test]
