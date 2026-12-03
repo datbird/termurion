@@ -248,7 +248,7 @@ section = "General"
 label = "\u2026even to views like Search or Composer"
 type = "bool"
 default = false
-help = "Focus follows the pointer onto views in a pane such as the find bar and the composer, and back onto the terminal. Off: focus moves only between panes, and entering a pane restores what had focus in it."
+help = "Focus follows the pointer onto pane subviews (the find bar and the composer), and back onto the terminal. Note, chat, Clippings, and status-bar search are separate windows or panels and are not pane subviews here. Off: focus moves only between panes, and entering a pane restores what had focus in it."
 
 [[setting]]
 key = "FocusOnRightOrMiddleClick"

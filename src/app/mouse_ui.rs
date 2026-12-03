@@ -166,15 +166,7 @@ impl App {
                 self.ffm.memory.remember(left, was);
             }
         }
-        let view = match t.view {
-            View::Nothing if focused == Some(id) => return,
-            View::Nothing => {
-                let view = crate::ffm::last_focus(self.ffm_current_view(id), self.ffm.memory.recall(id));
-                self.ffm.memory.forget(id);
-                view
-            }
-            v => v,
-        };
+        let Some(view) = crate::ffm::resolve_entry(t, focused, self.ffm_current_view(id), &mut self.ffm.memory) else { return };
         if focused != Some(id) {
             self.focus_stamped(id);
         }
@@ -1228,7 +1220,7 @@ mod tests {
     fn hovering_an_overlay_never_moves_focus() {
         let b = body(UI, "ffm_pane_focus");
         assert!(body(UI, "ffm_view_at").contains("overlay_drawn") && !body(UI, "ffm_view_at").contains("ui_rects()"), "the recorded rectangles, no list per move");
-        assert!(b.contains("crate::ffm::decide(") && !b.contains("focus_stamped"), "the pure decision");
+        assert!(b.contains("crate::ffm::decide(") && b.contains("self.ffm_go(go)") && !b.contains("focus_stamped"), "the pure decision");
         assert!(b.contains("ffm_composing()"), "the 13k seam");
         assert!(body(UI, "focus_pane_at_screen").contains("ffm_pane_focus(id, "));
     }

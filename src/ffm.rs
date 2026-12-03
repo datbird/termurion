@@ -96,6 +96,26 @@ pub fn last_focus(live: View, remembered: View) -> View {
     if live == View::Terminal || live == View::Nothing { remembered } else { live }
 }
 
+/// Resolves which view in `target.pane` should take focus on an FFM transition, clearing any
+/// stale remembered view for `target.pane` on every entry (including concrete-view entries so a
+/// later click-leave and overlay re-enter never recalls a stale composer focus). Returns `None`
+/// when `target.view == View::Nothing` over the already-focused pane.
+pub fn resolve_entry(target: Target, focused: Option<PaneId>, live: View, memory: &mut Memory) -> Option<View> {
+    let id = target.pane?;
+    match target.view {
+        View::Nothing if focused == Some(id) => None,
+        View::Nothing => {
+            let view = last_focus(live, memory.recall(id));
+            memory.forget(id);
+            Some(view)
+        }
+        v => {
+            memory.forget(id);
+            Some(v)
+        }
+    }
+}
+
 /// What focus follows mouse remembers between moves.
 #[derive(Debug, Default)]
 pub struct State {
@@ -171,10 +191,29 @@ mod tests {
         assert_eq!(last_focus(View::Find, m.recall(2)), View::Find);
         m.forget(2);
         assert_eq!(last_focus(View::Terminal, m.recall(2)), View::Terminal);
-        // The app asks the pane first.
+        // The app asks the pane first through `resolve_entry`.
         let ui = include_str!("app/mouse_ui.rs");
         let go = &ui[ui.find("fn ffm_go").unwrap()..];
-        assert!(go[..go.find("fn ffm_sheet_ended").unwrap()].contains("crate::ffm::last_focus(self.ffm_current_view(id)"));
+        assert!(go[..go.find("fn ffm_sheet_ended").unwrap()].contains("crate::ffm::resolve_entry(t, focused, self.ffm_current_view(id), &mut self.ffm.memory)"));
+    }
+
+    #[test]
+    fn terminal_reentry_forgets_remembered_composer_before_click_leave() {
+        let mut mem = Memory::default();
+        let mut prev = t(2, View::Composer);
+        // 1. FFM leaves pane 2 (composer had focus) to pane 1 -> remembers Composer for pane 2.
+        let go = decide(prev, t(1, View::Terminal), true, false, false).unwrap();
+        assert_eq!(go, t(1, View::Terminal));
+        mem.remember(2, View::Composer);
+        prev = t(1, View::Terminal);
+        // 2. FFM re-enters pane 2 over the terminal (concrete View::Terminal): memory must be
+        // forgotten so a later click-leave does not leave stale Composer memory behind.
+        let go = decide(prev, t(2, View::Terminal), true, false, false).unwrap();
+        assert_eq!(resolve_entry(go, Some(1), View::Terminal, &mut mem), Some(View::Terminal));
+        assert_eq!(mem.recall(2), View::Terminal);
+        // 3. Click-leave to pane 1 (no FFM leave), then FFM enters pane 2 over a non-focus overlay.
+        let go = decide(t(1, View::Terminal), t(2, View::Nothing), true, false, false).unwrap();
+        assert_eq!(resolve_entry(go, Some(1), View::Terminal, &mut mem), Some(View::Terminal));
     }
 
     #[test]
