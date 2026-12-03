@@ -8740,7 +8740,9 @@ impl ApplicationHandler<UserEvent> for App {
         let icon_due = self.icon_due();
         let browser_due = self.browser_tick();
         // OK in "Importing Settings and Data": Termurion quits and starts again.
-        if std::mem::take(&mut self.relaunch_due) {
+        // Never while a password import thread still writes to the store.
+        if self.relaunch_due && self.archive_may_restart() {
+            self.relaunch_due = false;
             self.relaunch(event_loop);
         }
         self.prefs_tick(event_loop);

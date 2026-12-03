@@ -25,6 +25,9 @@ const PAYLOAD_VERSION: u32 = 1;
 
 pub const EXPORT_HEADING: &str = "Export Passwords";
 pub const EXPORT_PROBLEM_HEADING: &str = "Problem Exporting Passwords";
+/// Import All found another passwords export or import running: its passwords wait for it.
+pub const QUEUED_HEADING: &str = "Import Passwords";
+pub const QUEUED_TEXT: &str = "Another passwords export or import is still running. The saved passwords from this import will be asked about when it finishes, and Termurion restarts after that.";
 pub const IMPORT_PROBLEM_HEADING: &str = "Problem Importing Passwords";
 pub const IMPORT_COMPLETE_HEADING: &str = "Passwords Imported";
 pub const NOTHING_TO_EXPORT: &str = "There are no saved passwords to export.";

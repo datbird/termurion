@@ -159,6 +159,11 @@ impl ArchiveJobs {
         }
     }
 
+    /// Whether a restart may happen now: no import thread is still writing to the store.
+    pub(in crate::app) fn may_restart(&self) -> bool {
+        self.importing.is_empty()
+    }
+
     /// The import thread of `flow` reported its end. True when that was the last one and a
     /// restart was held for it.
     fn import_finished(&mut self, flow: u64) -> bool {
@@ -246,7 +251,10 @@ impl App {
                 self.archive_import_file(&file, true);
             }
             // Another passwords flow is live: these wait for it, and the restart with them.
-            Some(file) => self.pwm.archive.queued = Some(file.path().to_path_buf()),
+            Some(file) => {
+                self.pwm.archive.queued = Some(file.path().to_path_buf());
+                self.archive_message(pa::QUEUED_HEADING, pa::QUEUED_TEXT);
+            }
             None => self.relaunch_due = true,
         }
     }
@@ -278,15 +286,20 @@ impl App {
         }
     }
 
+    /// Whether the app may restart now (no password import thread still writes).
+    pub(in crate::app) fn archive_may_restart(&self) -> bool {
+        self.pwm.archive.may_restart()
+    }
+
     /// A revocation or a screen lock: the flow in progress is dropped with the plaintext passwords
     /// and the proof it held, and any reply that is still coming finds no flow. Passwords that
     /// waited behind it are skipped (as a cancel does) and the restart goes ahead.
     pub(super) fn archive_abandon(&mut self) {
-        let skipped = self.pwm.archive.queued.take().is_some();
-        self.archive_end();
-        if skipped {
-            self.relaunch_due = true;
+        // The restart goes through `clear()`'s hold, so it waits for an import thread still writing.
+        if self.pwm.archive.queued.take().is_some() {
+            self.pwm.archive.relaunch = true;
         }
+        self.archive_end();
     }
 
     /// A conflict question of a flow that ended names an account and a user: it closes with the
@@ -481,6 +494,10 @@ impl App {
             // The end of an import thread, whether or not its flow still lives: a restart held for
             // it goes ahead once the last one is done.
             let held = matches!(msg, ArchiveMsg::Imported(_)) && self.pwm.archive.import_finished(flow);
+            // A restart already due may have waited only for this thread: wake the loop to take it.
+            if matches!(msg, ArchiveMsg::Imported(_)) && self.relaunch_due {
+                self.redraw();
+            }
             // A reply for a flow that ended is dropped, with what it carries.
             if self.pwm.archive.live(flow) {
                 self.archive_msg(msg);
@@ -657,6 +674,24 @@ mod tests {
         assert!(end.contains("self.archive_close_conflict_alerts()"), "a flow's end closes its questions");
     }
 
+    /// A restart is queued (an Import All's), a plain import thread is still writing, and the screen
+    /// locks: nothing restarts until that thread has reported.
+    #[test]
+    fn no_restart_while_an_import_thread_writes_after_a_lock() {
+        let mut jobs = ArchiveJobs::default();
+        assert!(jobs.begin(Purpose::Import));
+        let flow = jobs.flow;
+        jobs.importing.push(flow);
+        jobs.queued = Some(std::path::PathBuf::from("staged/passwords"));
+        // abandon: the queued passwords are skipped and the restart is wanted.
+        assert!(jobs.queued.take().is_some());
+        jobs.relaunch = true;
+        assert_eq!(jobs.end(), After::Nothing, "held while the thread writes");
+        assert!(!jobs.may_restart(), "the app's restart is blocked too");
+        assert!(jobs.import_finished(flow), "the thread's end releases it");
+        assert!(jobs.may_restart());
+    }
+
     /// N3: an Import All that finds another passwords flow running keeps its passwords for after
     /// that flow, rather than skipping them without a word.
     #[test]
@@ -673,9 +708,11 @@ mod tests {
         let src = include_str!("pwm_archive_app.rs");
         let prod = &src[..src.find("#[cfg(test)]\nmod tests").unwrap()];
         let import = &prod[prod.find("pub(in crate::app) fn archive_settings_import").unwrap()..prod.find("pub(in crate::app) fn archive_scopes_using_store").unwrap()];
-        assert!(import.contains("self.pwm.archive.queued = Some("), "queued, not dropped");
+        assert!(import.contains("self.pwm.archive.queued = Some(") && import.contains("pa::QUEUED_HEADING"), "queued and announced, not dropped");
         let abandon = &prod[prod.find("pub(super) fn archive_abandon").unwrap()..prod.find("fn archive_close_conflict_alerts").unwrap()];
-        assert!(abandon.contains("queued.take()") && abandon.contains("self.relaunch_due = true"), "a lock skips them and the restart goes ahead");
+        assert!(abandon.contains("queued.take()") && abandon.contains("self.pwm.archive.relaunch = true") && !abandon.contains("relaunch_due"), "a lock skips them and the restart goes through the hold");
+        let tick = include_str!("mod.rs");
+        assert!(tick.contains("self.relaunch_due && self.archive_may_restart()"), "the one place the app restarts waits for the import threads");
     }
 
     /// A reply for a flow that was abandoned (a screen lock, a revoked authentication) is dropped,

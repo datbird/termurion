@@ -422,8 +422,9 @@ pub fn hook_call_allowed(invocation: &str, owns: &dyn Fn(&str) -> bool) -> bool 
 
 /// Whether a hook connection may run `invocation` against the session `target` (None for any other
 /// target, which a hook never has). The text is parsed and judged first, and only an invocation
-/// that is allowed asks `owns_pane` anything, so a refused one reads nothing (the allow-all file
-/// among it).
+/// that is allowed asks `owns_pane` anything. An invocation refused by its functions or its
+/// shape reads nothing (the allow-all file among it); one that names a session and is refused
+/// on a later argument may already have asked once.
 pub fn hook_may_run(invocation: &str, target: Option<crate::layout::PaneId>, owns_pane: &dyn Fn(crate::layout::PaneId) -> bool) -> bool {
     let id_owned = |id: &str| id.parse::<crate::layout::PaneId>().ok().filter(|p| p.to_string() == id).is_some_and(owns_pane);
     hook_call_allowed(invocation, &id_owned) && target.is_some_and(owns_pane)
