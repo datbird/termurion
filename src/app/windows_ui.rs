@@ -1888,7 +1888,9 @@ impl App {
         let was_awake = !lock.is_dormant();
         let action = lock.on_frame(frame, &displays);
         if let Action::Restore(r) = action {
-            // A move with the button down is the person dragging: that lets the lock go.
+            // A move with the button down is the person dragging: that lets the lock go. Note
+            // that on Unix winit delivers only Moved + primary_button_down() without a separate
+            // title-bar drag hook, so any same-size move while button 1 is held releases here.
             let moved_only = lock.rel.is_none_or(|k| (k.w, k.h) == (frame.w, frame.h));
             if was_awake && moved_only && crate::platform::window_place::primary_button_down() && lock.on_user_drag() == crate::lock_location::Released {
                 self.loc_lock = None;

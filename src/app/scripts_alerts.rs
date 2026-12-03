@@ -857,6 +857,8 @@ impl App {
             Then::SpacesRestored => {
                 if index == 1 {
                     self.spaces_notice_reverted();
+                } else {
+                    self.spaces_moved.clear();
                 }
             }
             Then::ExcludeFromTaskbar => {

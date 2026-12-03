@@ -17,7 +17,8 @@ pub fn watch_changes() -> bool {
     true
 }
 
-/// What to call (from the UI thread) when the monitors or a work area changed. Set once.
+/// What to call when the monitors or a work area changed (may run on a listener thread on Unix,
+/// so the callback should be `Send + Sync` and wake the event loop). Set once.
 pub fn on_change(f: Box<dyn Fn() + Send + Sync>) {
     let _ = ON_CHANGE.set(f);
 }

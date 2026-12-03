@@ -1,6 +1,6 @@
-//! Windows-only extras: the display-change subclass and the DWM backdrop have no Unix meaning.
-//! winit raises no event for a monitor coming or going, so `watch_changes` listens (macOS screen
-//! parameters notification, X11 RandR); the compositor draws any blur.
+//! Unix display helpers: winit raises no event for a monitor coming or going, so `watch_changes`
+//! listens (macOS screen parameters notification, X11 RandR); the compositor draws any blur, and
+//! Windows' display subclass / sheet placement have no Unix counterpart.
 
 static ON_CHANGE: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>> = std::sync::OnceLock::new();
 

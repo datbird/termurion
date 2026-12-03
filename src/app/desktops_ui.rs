@@ -40,12 +40,16 @@ impl App {
     }
 
     /// A restored window landed on another desktop: the first time for a person who never chose
-    /// this setting, say so (iTerm2 73b4492f1). The windows that moved are kept for the revert.
+    /// this setting, say so (iTerm2 73b4492f1). Handles are recorded only while a notice is
+    /// wanted (or already open from an earlier window in the same restore batch).
     fn spaces_notice(&mut self, hwnd: isize) {
-        self.spaces_moved.push(hwnd);
         let g = &self.globals;
         let row = crate::desktops::restore_row_enabled(g.bool("OpenArrangementAtStartup"), g.bool("OpenNoWindowsAtStartup"));
         let wanted = crate::desktops::notice_wanted(g.bool(crate::desktops::RESTORE_KEY), g.optional_bool(crate::desktops::RESTORE_KEY).is_some(), g.bool(crate::desktops::NOTICE_SHOWN_KEY), row);
+        if !wanted && self.spaces_moved.is_empty() {
+            return;
+        }
+        self.spaces_moved.push(hwnd);
         if !wanted {
             return;
         }
@@ -184,5 +188,21 @@ impl App {
             }
         }
         self.desktop_due
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn spaces_moved_collects_handles_only_when_notice_wanted() {
+        let src = include_str!("desktops_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let f = &src[src.find("fn spaces_notice(").unwrap()..];
+        let f = &f[..f.find("\n    }\n").unwrap()];
+        let gate = f.find("if !wanted && self.spaces_moved.is_empty()").unwrap();
+        let push = f.find("self.spaces_moved.push(hwnd)").unwrap();
+        assert!(gate < push, "must check wanted before collecting handles");
+        let alerts = include_str!("scripts_alerts.rs");
+        let arm = &alerts[alerts.find("Then::SpacesRestored =>").unwrap()..];
+        assert!(arm[..arm.find("Then::ExcludeFromTaskbar").unwrap()].contains("self.spaces_moved.clear()"));
     }
 }

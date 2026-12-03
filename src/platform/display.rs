@@ -1,6 +1,6 @@
 //! Display changes and the window backdrop. Windows subclasses each window to hear monitor and
-//! work-area changes and asks DWM for the acrylic backdrop; on Unix winit reports display changes
-//! itself and the compositor owns blur, so these do nothing.
+//! work-area changes and asks DWM for the acrylic backdrop; on Unix `watch_changes` listens via
+//! macOS screen-parameters notifications or X11 RandR, and the compositor owns blur.
 
 #[cfg(unix)]
 use super::unix::display as imp;
@@ -15,7 +15,8 @@ pub fn watch_changes() -> bool {
     imp::watch_changes()
 }
 
-/// What to call (from the UI thread) when the monitors or a work area changed. Set once.
+/// What to call when the monitors or a work area changed (may fire from a background listener
+/// thread on X11, so the callback wakes the event loop). Set once.
 pub fn on_change(f: Box<dyn Fn() + Send + Sync>) {
     imp::on_change(f)
 }
