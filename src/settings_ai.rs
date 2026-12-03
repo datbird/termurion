@@ -715,12 +715,20 @@ fn keys() -> std::sync::MutexGuard<'static, Keys> {
     ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The settings window's right to read a stored key back into a field (`ai_keys::dialog_key` and
+/// `own_key`). The field is private, so no other module can make one.
+pub struct DialogSeat(());
+
+fn seat() -> DialogSeat {
+    DialogSeat(())
+}
+
 /// Opens the key dialog: each vendor's key is read once (a read that fails prefills blank).
 /// Store calls run on the UI thread. On Linux each is bounded to 5 s and, after one timeout, later
 /// calls fail at once until the service answers (platform::linux::secrets), so a hung service
 /// cannot stall this loop more than once.
 fn open_key_dialog(opened: u64) -> KeyDialog {
-    let initial: Vec<Secret> = Vendor::KEY_ORDER.iter().map(|v| ai_keys::dialog_key(*v).unwrap_or_else(|| Secret::new(String::new()))).collect();
+    let initial: Vec<Secret> = Vendor::KEY_ORDER.iter().map(|v| ai_keys::dialog_key(&seat(), *v).unwrap_or_else(|| Secret::new(String::new()))).collect();
     let now = initial.iter().map(Secret::duplicate).collect();
     KeyDialog { initial, now, focus: true, opened }
 }
@@ -1287,7 +1295,7 @@ fn prefill_own_key(e: &mut Editor) {
     }
     let source = e.base.key_source.clone().or_else(|| Some(e.base.id.clone()).filter(|id| !id.is_empty()));
     if let Some(id) = source {
-        let key = ai_keys::own_key(&id);
+        let key = ai_keys::own_key(&seat(), &id);
         e.form.own_key = am::KeyText(key.map(|k| k.expose().to_string()).unwrap_or_default());
     }
 }

@@ -250,14 +250,15 @@ pub fn read_problem(v: Vendor) -> Option<String> {
 }
 
 /// A vendor's key for the Manage AI API Keys dialog's field, which shows it back to the person
-/// who typed it. Never a request's key.
-pub fn dialog_key(v: Vendor) -> Option<Secret> {
+/// who typed it. Never a request's key. It asks for the settings window's `DialogSeat`, which
+/// only `settings_ai` can make, so no other code can read a raw key this way.
+pub fn dialog_key(_seat: &crate::settings_ai::DialogSeat, v: Vendor) -> Option<Secret> {
     cache().get(v, &mut *system_store())
 }
 
 /// A manual model's own key for its editor's field, read only when the person opens the editor
-/// on a model that uses one. Never a request's key.
-pub fn own_key(id: &str) -> Option<Secret> {
+/// on a model that uses one. Never a request's key. Same `DialogSeat` as `dialog_key`.
+pub fn own_key(_seat: &crate::settings_ai::DialogSeat, id: &str) -> Option<Secret> {
     cache().model_get(id, &mut *system_store())
 }
 
@@ -737,6 +738,41 @@ mod tests {
         }
         assert!(seen > 400, "every source file is read ({seen})");
         assert!(wrong.is_empty(), "read a request's key through ai_keys::stored_for(&model):\n{}", wrong.join("\n"));
+    }
+
+    /// `dialog_key` and `own_key` hand out a raw key, so they ask for the settings window's
+    /// `DialogSeat`, a type only `settings_ai` can make (its field is private). The text check
+    /// is the second net: nothing else calls them or names the seat's constructor.
+    #[test]
+    fn raw_dialog_key_reads_are_the_settings_windows_alone() {
+        let src = include_str!("ai_keys.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        assert!(prod.contains("pub fn dialog_key(_seat: &crate::settings_ai::DialogSeat,") && prod.contains("pub fn own_key(_seat: &crate::settings_ai::DialogSeat,"));
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut dirs = vec![root.clone()];
+        let mut wrong = Vec::new();
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                let rel = p.strip_prefix(&root).unwrap().to_string_lossy().replace('\\', "/");
+                if p.extension().is_none_or(|x| x != "rs") || rel == "ai_keys.rs" || rel == "settings_ai.rs" {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let live = text.split("#[cfg(test)]").next().unwrap_or("");
+                let hits = live.lines().filter(|l| !l.trim_start().starts_with("//")).filter(|l| l.contains("ai_keys::dialog_key(") || l.contains("ai_keys::own_key(") || l.contains("DialogSeat")).count();
+                if hits > 0 {
+                    wrong.push(format!("{rel}: {hits} lines"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "only settings_ai reads a raw key for a field:\n{}", wrong.join("\n"));
+        let ui = include_str!("settings_ai.rs");
+        assert!(ui.contains("pub struct DialogSeat(());"), "the seat's field is private to the settings window");
     }
 
     /// A failed read of a model's own key is no key, and is not remembered as one.
