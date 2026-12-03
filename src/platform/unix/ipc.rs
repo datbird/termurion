@@ -1711,7 +1711,11 @@ mod tests {
         assert!(own_peer().is_err());
         assert!(thread_peer().is_err());
         // The ssh secret socket is built now: a path under the runtime folder, or the folder's own error.
-        assert!(secret_pipe_name().is_ok_and(|p| p.ends_with("ssh-secret.sock")) || secret_pipe_name().is_err_and(|e| !e.is_empty()));
+        match secret_pipe_name() {
+            Ok(p) => assert!(p.ends_with("ssh-secret.sock"), "{p}"),
+            // No runtime folder here: its own error, never the "not available" text of an unbuilt server.
+            Err(e) => assert!(!e.contains("not available"), "{e}"),
+        }
         assert_eq!(url_pipe_name().is_err(), cfg!(target_os = "macos"), "Linux has its launch socket");
     }
 

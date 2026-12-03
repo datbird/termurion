@@ -156,7 +156,7 @@ impl App {
             Ok(h) => {
                 self.uia_hosts.insert(key, h);
             }
-            Err(e) => self.banners.set("access", format!("Screen reader support is off for this window: {e}")),
+            Err(e) => self.banners.set_standing("access", format!("Screen reader support is off for this window: {e}"), "the window system refused screen reader support for this window"),
         }
     }
 

@@ -20,7 +20,7 @@ pub(crate) struct PixelCase {
 pub(crate) const FACE: &str = "DejaVu Sans Mono";
 #[cfg(target_os = "macos")]
 pub(crate) const FACE: &str = "Menlo";
-#[cfg(windows)]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) const FACE: &str = "Cascadia Mono";
 const PX: f32 = 14.0;
 const FLOOD_FRAMES: usize = 300;
@@ -743,7 +743,7 @@ fn flood_frames(r: &Renderer, frames: usize, per_frame: usize) -> Vec<PixelCase>
 const FLOOD_ALLOCS_1_1_12: u64 = 867_442;
 #[cfg(target_os = "macos")]
 const FLOOD_ALLOCS_1_1_12: u64 = 877_659;
-#[cfg(windows)]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 const FLOOD_ALLOCS_1_1_12: u64 = 867_444;
 
 /// Task 16: a flood frame (every row new) prepares with at most half the allocations 1.1.12 made.

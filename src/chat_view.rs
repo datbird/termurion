@@ -999,9 +999,12 @@ mod tests {
         assert_eq!(attachment_path(root, "CHAT-1", "ci_1", "../x"), None);
     }
 
-    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn attachment_paths_stay_under_the_chat() {
+        // Windows drive paths: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = Path::new(r"C:\T");
         assert_eq!(attachment_path(root, "CHAT-1", "ci_1", "a.txt"), Some(PathBuf::from(r"C:\T\CHAT-1\ci_1\a.txt")));
         assert_eq!(safe_dir("..\\x"), "h72ace7a684ce2801");

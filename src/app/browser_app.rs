@@ -283,7 +283,7 @@ impl App {
                 Err(u) => u.to_string(),
                 Ok(()) => browser::UPSELL_TEXT.to_string(),
             };
-            self.banners.set("webview2", text);
+            self.banners.set_standing("webview2", text, "the runtime is looked for at start");
             return false;
         }
         let dev_null = p.bool("Dev Null Mode");
@@ -720,7 +720,7 @@ impl App {
                     if let Some(bv) = self.browser_views.get_mut(&pane) {
                         bv.stopped = true;
                     }
-                    self.banners.set("webview2-old", webhost::OLD_RUNTIME_TEXT);
+                    self.banners.set_standing("webview2-old", webhost::OLD_RUNTIME_TEXT, "the installed runtime stays old until it is updated outside the app");
                     return;
                 }
                 self.browser_view_failed(pane, webhost::PROCESS_RENDER_EXITED);

@@ -793,12 +793,12 @@ impl App {
             }
             NewWindow::Arrangement(w, name) => {
                 if let Err(e) = self.apply_arrangement_window(&w, name.as_deref(), false) {
-                    self.banners.set("arrangement", e);
+                    self.banners.set_clearing("arrangement", e);
                 }
             }
             NewWindow::Restored(w) => {
                 if let Err(e) = self.apply_arrangement_window(&w, None, true) {
-                    self.banners.set("arrangement", e);
+                    self.banners.set_clearing("arrangement", e);
                 }
             }
             NewWindow::Orphans(sessions) => self.adopt_orphans(&sessions),
@@ -817,7 +817,7 @@ impl App {
             }
             NewWindow::HotkeyRestored(guid, w) => {
                 if let Err(e) = self.apply_arrangement_window(&w, None, true) {
-                    self.banners.set("arrangement", e);
+                    self.banners.set_clearing("arrangement", e);
                 }
                 self.hotkey = Some(super::hotkey_ui::HotkeyWin::new(guid));
             }

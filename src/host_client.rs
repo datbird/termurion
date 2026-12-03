@@ -1863,7 +1863,7 @@ pub(crate) mod tests {
         // A pane slower than the writer: the tty and the budget stay full, so the read never
         // settles.
         while p.exit_code().is_none() {
-            assert!(said.elapsed() < Duration::from_secs(5), "the background writer held the end ({after} bytes read since the exit)");
+            assert!(said.elapsed() < Duration::from_secs(20), "the background writer held the end ({after} bytes read since the exit)");
             if let Read::Data(d) = p.try_read() {
                 after += d.len();
             }

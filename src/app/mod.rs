@@ -718,7 +718,7 @@ impl PtyWake {
 /// ran since the window's last paint (a title-bar drag's modal loop). Outside it the pacer paces
 /// the frames.
 fn redraw_parses(owed: bool, waited: bool) -> bool {
-    owed && !waited && cfg!(windows)
+    owed && !waited && crate::platform::IS_WINDOWS
 }
 
 /// A window paints at `waits` (`App::waits`): whether it parses first, and its last paint is now.
@@ -2562,12 +2562,12 @@ pub fn run() {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(PathBuf::from)).unwrap_or_default();
     let mut banners = Banners::default();
     if let Some(text) = pipe_problem {
-        banners.set("launch-pipe", text);
+        banners.set_standing("launch-pipe", text, "another program holds the pipe for as long as it runs");
     }
     let api = match crate::platform::pty::load_for_app(&exe_dir) {
         Ok((api, note)) => {
             if let Some(note) = note {
-                banners.set("conpty", note);
+                banners.set_standing("conpty", note, "the console host is chosen at start");
             }
             api
         }
@@ -2575,7 +2575,7 @@ pub fn run() {
     };
     let (utilities, utilities_banner) = crate::utilities::at_launch(&exe_dir);
     if let Some(text) = utilities_banner {
-        banners.set("utilities", text);
+        banners.set_standing("utilities", text, "the utilities folder is set up at start");
     }
 
     // An import staged by the last run is applied to the files before anything reads them.
@@ -2591,7 +2591,7 @@ pub fn run() {
             // and keep the edits already made there in an earlier session.
             let side = path.with_extension("toml.recovered");
             let store = Store::load(&side).unwrap_or_else(|_| Store::fresh(&side));
-            banners.set("settings", format!("Settings not loaded ({e}). Changes save to {}.", side.display()));
+            banners.set_standing("settings", format!("Settings not loaded ({e}). Changes save to {}.", side.display()), "settings that did not load stay unloaded until a restart");
             store
         }
     };
@@ -2600,7 +2600,7 @@ pub fn run() {
         Ok(g) => g,
         Err(e) => {
             let side = gpath.with_extension("toml.recovered");
-            banners.set("globals", format!("Settings not loaded ({e}). Changes save to {}.", side.display()));
+            banners.set_clearing("globals", format!("Settings not loaded ({e}). Changes save to {}.", side.display()));
             Globals::load(&side).unwrap_or_else(|_| Globals::empty(&side))
         }
     };
@@ -2612,7 +2612,7 @@ pub fn run() {
     // iTerm2 drops bindings whose profile is gone when it loads them (P11).
     if crate::url_schemes::prune_globals(&mut globals, &store)
         && let Err(e) = globals.save() {
-            banners.set("globals", format!("Could not save settings: {e}"));
+            banners.set_clearing("globals", format!("Could not save settings: {e}"));
         }
     // Termurion's own scheme registrations follow the exe when it moved (only schemes the person bound).
     crate::url_schemes::repair_at_start(&globals);
@@ -2635,29 +2635,29 @@ pub fn run() {
     let suppressed = crate::warnings::Catalog::from_value(globals.get(crate::warnings::CATALOG_KEY).as_ref());
     if prefs_saved.is_some() {
         if let Err(e) = globals.save() {
-            banners.set("globals", format!("Could not save settings: {e}"));
+            banners.set_clearing("globals", format!("Could not save settings: {e}"));
         }
         if let Err(e) = store.save() {
-            banners.set("save", format!("Could not save settings: {e}"));
+            banners.set_clearing("save", format!("Could not save settings: {e}"));
         }
     }
     // The legacy global AI headers move into each manual model once (`iTermMigrationHelper.m:458`).
     // After the custom settings folder or URL load, so headers arriving from there move too.
     if crate::ai_models::migrate_legacy_headers(&mut globals)
         && let Err(e) = globals.save() {
-            banners.set("globals", format!("Could not save settings: {e}"));
+            banners.set_clearing("globals", format!("Could not save settings: {e}"));
         }
     // The workgroups, with their one-time migrations; written back only when something changed.
     let (mut workgroup_model, workgroups_changed) = crate::workgroup::Model::load(&globals);
     if workgroups_changed {
         workgroup_model.save(&mut globals);
         if let Err(e) = globals.save() {
-            banners.set("globals", format!("Could not save settings: {e}"));
+            banners.set_clearing("globals", format!("Could not save settings: {e}"));
         }
     }
     if crate::status_tool::migrate_globals(&mut globals)
         && let Err(e) = globals.save() {
-            banners.set("globals", format!("Could not save settings: {e}"));
+            banners.set_clearing("globals", format!("Could not save settings: {e}"));
         }
     // The Script Console starts with the Automatic Profile Switching entry while its logging
     // is on (`SH:340-351`).
@@ -2681,7 +2681,7 @@ pub fn run() {
             Ok((c, w)) => (Some(c), Some(w)),
             Err(e) => {
                 second_copy = matches!(e, crate::host_client::HostError::Busy(_));
-                banners.set("host", format!("Shells run inside Termurion this time, so they end with it: {e}"));
+                banners.set_standing("host", format!("Shells run inside Termurion this time, so they end with it: {e}"), "the session host is chosen for this run");
                 (None, None)
             }
         }
@@ -4863,7 +4863,7 @@ impl App {
                     self.banners.clear("terminfo");
                     self.terminfo_dir = Some(dir);
                 }
-                Err(e) => self.banners.set("terminfo", format!("Could not write Termurion's terminfo files: {e}")),
+                Err(e) => self.banners.set_clearing("terminfo", format!("Could not write Termurion's terminfo files: {e}")),
             }
         }
         self.terminfo_dir.clone()
@@ -5017,12 +5017,12 @@ impl App {
             _ => self.profile_start_dir(&p),
         };
         match warning {
-            Some(w) => self.banners.set("directory", w),
+            Some(w) => self.banners.set_clearing("directory", w),
             None => self.banners.clear("directory"),
         }
         if self.host.as_ref().is_some_and(|h| h.is_lost()) {
             self.host = None;
-            self.banners.set("host", "The session host stopped. New shells run inside Termurion, so they end with it.");
+            self.banners.set_standing("host", "The session host stopped. New shells run inside Termurion, so they end with it.", "the session host is chosen for this run");
         }
         let (env, cookie) = self.session_env(id, &p, transport, &cmd);
         // Only the profile's own shell is injected; `cmd` stays the profile's line for the pane,
@@ -5101,7 +5101,7 @@ impl App {
         // A blank Command runs the shell, not ssh, so it gets no banner.
         let runs_ssh = profile::is_ssh(p) && !p.string("Command").trim().is_empty();
         match profile_banner(runs_ssh, crate::ssh_config::from_profile(p).ssh_integration, present) {
-            Some(text) => self.banners.set("ssh", text),
+            Some(text) => self.banners.set_clearing("ssh", text),
             None => self.banners.clear("ssh"),
         }
         let transport = if profile::ssh_integrated(p, it2ssh) { crate::ssh_transport::CHOSEN } else { crate::ssh_transport::Transport::Conpty };
@@ -5559,8 +5559,14 @@ impl App {
         self.save_due = None;
         self.tools_changed();
         match self.save_store() {
-            Ok(()) => self.banners.clear("save"),
-            Err(e) => self.banners.set("save", format!("Could not save settings: {e}")),
+            Ok(()) => {
+                self.banners.clear("save");
+                // A Browser profile was made: the bar telling to make one has nothing left to say.
+                if self.banners.has("browser-profile") && self.store.profiles.iter().any(|p| self.is_browser_profile(p)) {
+                    self.banners.clear("browser-profile");
+                }
+            }
+            Err(e) => self.banners.set_clearing("save", format!("Could not save settings: {e}")),
         }
         self.prefs_changed();
     }
@@ -5596,7 +5602,7 @@ impl App {
             && self.store.migrate_fonts(crate::platform::OS_NAME, &|f| g.win.renderer().has_family(f), profile::default_font())
             && let Err(e) = self.save_store()
         {
-            self.banners.set("save", format!("Could not save settings: {e}"));
+            self.banners.set_clearing("save", format!("Could not save settings: {e}"));
         }
         // Every frame asks, so the settings are read in place and the profile is copied only on a change.
         let p = self.store.default_profile();
@@ -5641,7 +5647,7 @@ impl App {
         if missing.is_empty() {
             self.banners.clear("font");
         } else {
-            self.banners.set("font", format!("Font not installed: {}. Text uses a fallback font.", missing.join(", ")));
+            self.banners.set_clearing("font", format!("Font not installed: {}. Text uses a fallback font.", missing.join(", ")));
         }
         self.ensure_faces();
     }
@@ -6362,7 +6368,7 @@ impl App {
     fn save_globals(&mut self) {
         match self.globals.save() {
             Ok(()) => self.banners.clear("globals"),
-            Err(e) => self.banners.set("globals", format!("Could not save settings: {e}")),
+            Err(e) => self.banners.set_clearing("globals", format!("Could not save settings: {e}")),
         }
         self.refresh_route();
         self.prefs_changed();
@@ -6698,6 +6704,14 @@ impl App {
         let pending_focus = self.unreported_focus_click.take();
         self.first_mouse_down = false;
         self.menu_peek.press();
+        // The error bar's close box first: a click on it takes every banner and a pane's own error
+        // (a one-shot ended by `input` below would leave nothing for it to close).
+        if button == MouseButton::Left {
+            let (x, y) = self.cursor;
+            if self.banner_press(x, y) {
+                return;
+            }
+        }
         // A click ends the one-shot banners already seen.
         if self.banners.input() {
             self.redraw();
@@ -6736,10 +6750,6 @@ impl App {
         // The side bar's drag handle, on its inner edge, before its rows (`RTV:1860-1895`).
         if button == MouseButton::Left && self.side_handle().is_some_and(|h| h.contains(x, y)) {
             self.drag = Drag::SideBar { start_x: x, start_width: self.side_bar_width() / self.scale() };
-            return;
-        }
-        // The error bar sits over the window's bottom: its close box first.
-        if button == MouseButton::Left && self.banner_press(x, y) {
             return;
         }
         if let Some(hit) = self.tab_bar_hit(x, y) {
@@ -8082,7 +8092,7 @@ impl App {
                         self.fade_failed = true;
                     }
                     if let Err(e) = gpu.win.remake_surface() {
-                        self.banners.set("gpu", format!("{why}: {e}"));
+                        self.banners.set_standing("gpu", format!("{why}: {e}"), "restart");
                     }
                     gpu.scene.invalidate();
                     gpu.redraw();
@@ -8092,7 +8102,7 @@ impl App {
                     if self.hotkey.as_ref().is_some_and(|h| h.fading()) {
                         self.fade_failed = true;
                     }
-                    self.banners.set("gpu", why);
+                    self.banners.set_standing("gpu", why, "restart");
                     return None;
                 }
             };
@@ -8112,7 +8122,7 @@ impl App {
                 if self.hotkey.as_ref().is_some_and(|h| h.fading()) {
                     self.fade_failed = true;
                 }
-                self.banners.set("gpu", e);
+                self.banners.set_standing("gpu", e, "restart");
             }
             // Only an open or changed bar invalidates; a static closed bar stays equal.
             if bar_draws {
@@ -8444,7 +8454,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let first = windows.remove(0);
                 match self.apply_arrangement_window(&first, name.as_deref(), launch) {
                     Ok(()) => arranged = !self.tabs.is_empty(),
-                    Err(e) => self.banners.set("arrangement", e),
+                    Err(e) => self.banners.set_clearing("arrangement", e),
                 }
                 if self.tabs.is_empty() {
                     self.new_tab(None);
@@ -8459,7 +8469,7 @@ impl ApplicationHandler<UserEvent> for App {
                         let (_, w) = hotkey_saved.remove(i);
                         match self.apply_arrangement_window(&w, None, true) {
                             Ok(()) => arranged = !self.tabs.is_empty(),
-                            Err(e) => self.banners.set("arrangement", e),
+                            Err(e) => self.banners.set_clearing("arrangement", e),
                         }
                     }
                     if self.tabs.is_empty() {
@@ -8952,6 +8962,11 @@ impl ApplicationHandler<UserEvent> for App {
             }
             if *f && terminal {
                 self.fx_scan = true;
+            }
+            // Back from System Settings: notifications turned on clears the bar that said they were off.
+            if *f && self.banners.has("notify") && crate::platform::notify::permission_granted() {
+                self.banners.clear("notify");
+                self.redraw();
             }
         }
         // Cmd-W or Cmd-Q that reaches a panel as a key (AppKit gave it to the window, not the menu):
@@ -10043,7 +10058,7 @@ mod tests {
         assert!(!gate.turn_ended(false, true));
         pty();
         assert_eq!(sends(&sent), 0);
-        assert!(redraw_parses(true, false) == cfg!(windows), "only Windows parses in a paint");
+        assert!(redraw_parses(true, false) == crate::platform::IS_WINDOWS, "only Windows parses in a paint");
         assert!(!redraw_parses(false, false), "nothing owed: a paint only draws");
         assert!(gate.turn_ended(true, false), "the drag ends with nothing owed: one more read");
         pty();
@@ -10067,15 +10082,15 @@ mod tests {
             assert!(!paint(waits), "an about_to_wait ran since the last paint: no slice");
         }
         // The drag's modal loop: paints and no `about_to_wait` between them.
-        assert!(paint(waits) == cfg!(windows), "no about_to_wait since the last paint: Windows slices");
-        assert!(paint(waits) == cfg!(windows), "the chain goes on while the drag lasts");
+        assert!(paint(waits) == crate::platform::IS_WINDOWS, "no about_to_wait since the last paint: Windows slices");
+        assert!(paint(waits) == crate::platform::IS_WINDOWS, "the chain goes on while the drag lasts");
         // The drag ends: the loop waits again, and the next paint only draws.
         waits += 1;
         assert!(!paint(waits));
         // Nothing owed: no paint parses, drag or not.
         let mut at = waits;
         assert!(!paint_parses(false, &mut at, waits));
-        if !cfg!(windows) {
+        if !crate::platform::IS_WINDOWS {
             for (mut at, w) in [(0, 0), (1, 1), (5, 5), (0, 9)] {
                 assert!(!paint_parses(true, &mut at, w), "macOS and Linux never parse in a paint");
             }
@@ -10860,43 +10875,19 @@ mod tests {
     }
 }
 
-/// How a banner goes away on its own. Every slot has one rule (`resolve_of`), so no banner is
-/// put up that only a restart or a hunt for the cause can clear; the close box on the bar
+/// How a banner goes away on its own. Each `set` call declares it, so no banner is put up that
+/// only a restart or a hunt for the cause can clear; the close box on the bar
 /// (`Banners::dismiss`) works on all of them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Resolve {
-    /// One action failed or reported: it goes on the next key or click after it was drawn.
+    /// One action failed or reported (`set`): it goes on the next key or click after it was drawn.
     Once,
-    /// A condition: the code that raised it calls `clear(slot)` when it no longer holds.
+    /// A condition (`set_clearing`): the code that raised it calls `clear(slot)` when it no longer
+    /// holds. A test finds that call for every such slot.
     Clears,
-    /// A condition nothing in this session can end (a missing runtime, settings that did not
-    /// load): it stays until the person closes it.
+    /// A condition nothing in this session can end (`set_standing`, with the reason): it stays
+    /// until the person closes it.
     Stands,
-}
-
-/// Slots whose raising code clears them (a test finds each `clear` call).
-const CLEARING: &[&str] = &[
-    "notes", "hotkeys", "arrangement", "adblock", "tray", "transfer", "terminfo", "state-size", "state", "ssh", "scripts",
-    "save-text", "save", "jobs-signal", "jobs", "install", "globals", "font", "downloads", "directory", "coprocess",
-    "browser-proxy", "notify",
-];
-
-/// Slots for conditions that last the whole session.
-const STANDING: &[&str] = &[
-    "settings", "launch-pipe", "conpty", "utilities", "gpu", "host", "webview2", "webview2-old", "access", "ai-keys",
-    "keyclaim", "keys", "browser", "pwm", "handoff", "state-bad", "orphan", "bonjour", "transparency",
-];
-
-/// The rule of a slot. A slot in neither list is a one-shot report, so a new banner is never
-/// without a way to go.
-fn resolve_of(slot: &str) -> Resolve {
-    if CLEARING.contains(&slot) {
-        Resolve::Clears
-    } else if STANDING.contains(&slot) {
-        Resolve::Stands
-    } else {
-        Resolve::Once
-    }
 }
 
 struct Banner {
@@ -10914,8 +10905,28 @@ struct Banners {
 }
 
 impl Banners {
+    fn put(&mut self, slot: &'static str, text: impl Into<String>, rule: Resolve) {
+        self.slots.insert(slot, Banner { text: text.into(), rule, drawn: std::cell::Cell::new(false) });
+    }
+
+    /// A one-shot report: goes on the next key or click once it was seen.
     fn set(&mut self, slot: &'static str, text: impl Into<String>) {
-        self.slots.insert(slot, Banner { text: text.into(), rule: resolve_of(slot), drawn: std::cell::Cell::new(false) });
+        self.put(slot, text, Resolve::Once);
+    }
+
+    /// A condition whose raiser calls `clear(slot)` when it is gone.
+    fn set_clearing(&mut self, slot: &'static str, text: impl Into<String>) {
+        self.put(slot, text, Resolve::Clears);
+    }
+
+    /// A condition for the whole session; `why` says why nothing here can end it.
+    fn set_standing(&mut self, slot: &'static str, text: impl Into<String>, why: &'static str) {
+        debug_assert!(!why.trim().is_empty(), "a standing banner says why it stands");
+        self.put(slot, text, Resolve::Stands);
+    }
+
+    fn has(&self, slot: &'static str) -> bool {
+        self.slots.contains_key(slot)
     }
 
     fn clear(&mut self, slot: &'static str) {
@@ -10936,7 +10947,7 @@ impl Banners {
     fn notify_result(&mut self, r: &Result<(), String>) {
         match r {
             Ok(()) => self.clear("notify"),
-            Err(e) => self.set("notify", format!("Could not show a notification: {e}")),
+            Err(e) => self.set_clearing("notify", format!("Could not show a notification: {e}")),
         }
     }
 
@@ -11004,13 +11015,81 @@ mod banner_tests {
         assert!(!b.dismiss(), "nothing left to close");
     }
 
-    /// A slot nobody listed still has a rule: it is a one-shot, so it goes on its own.
+    /// The production text of every source file (tests cut off), with its path under src/.
+    fn live_sources() -> Vec<(String, String)> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = Vec::new();
+        let mut dirs = vec![src.clone()];
+        while let Some(d) = dirs.pop() {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    dirs.push(p);
+                } else if p.extension().is_some_and(|x| x == "rs") {
+                    let text = std::fs::read_to_string(&p).unwrap();
+                    // mod.rs holds the Banners code after its first test module: cut at the banner tests.
+                    let marker = if p.ends_with("app/mod.rs") { "\n#[cfg(test)]\nmod banner_tests" } else { "\n#[cfg(test)]" };
+                    let live = text.split(marker).next().unwrap_or("").to_string();
+                    found.push((p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"), live));
+                }
+            }
+        }
+        found
+    }
+
+    /// Every banner declares how it goes at its `set` call. `set` is a one-shot; a condition
+    /// raised with `set_clearing(slot ..)` must have a production `banners.clear(slot)` somewhere
+    /// (the same literal or constant), or it would stay until the x; `set_standing` carries its
+    /// reason as an argument.
     #[test]
-    fn a_new_slot_always_resolves() {
-        assert_eq!(resolve_of("never-seen-before"), Resolve::Once);
-        assert_eq!(resolve_of("notify"), Resolve::Clears);
-        assert_eq!(resolve_of("settings"), Resolve::Stands);
-        assert!(CLEARING.iter().all(|s| !STANDING.contains(s)), "one rule per slot");
+    fn every_self_clearing_banner_has_a_clear_path() {
+        let files = live_sources();
+        let all: String = files.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n");
+        let call = regex::Regex::new(r#"(?:banners|self)\.set_clearing\(([A-Za-z_:"\-]+),"#).unwrap();
+        let mut slots = std::collections::BTreeSet::new();
+        for (_, t) in &files {
+            for c in call.captures_iter(t) {
+                slots.insert(c[1].to_string());
+            }
+        }
+        assert!(slots.len() >= 20, "the scan found the clearing slots ({})", slots.len());
+        let missing: Vec<&String> = slots.iter().filter(|a| !all.contains(&format!("banners.clear({a})")) && !all.contains(&format!("self.clear({a})"))).collect();
+        assert!(missing.is_empty(), "set_clearing without a clear: {missing:?}");
+        // The banners the review found stuck: each has its clear now.
+        for slot in ["\"browser-profile\"", "\"ai-keys\"", "\"notify\""] {
+            assert!(slots.contains(slot) && all.contains(&format!("clear({slot})")), "{slot}");
+        }
+        assert!(!all.contains("fn resolve_of"), "no rule by a slot's name");
+    }
+
+    /// A clearing banner clears, a standing one stays, a one-shot goes after it was seen.
+    #[test]
+    fn the_three_rules_behave() {
+        let mut b = Banners::default();
+        b.set_clearing("font", "f");
+        b.set_standing("settings", "s", "a restart");
+        b.set("action", "a");
+        b.draw_text();
+        assert!(b.input());
+        assert!(b.text().unwrap().contains("f") && b.text().unwrap().contains("s"));
+        b.clear("font");
+        assert_eq!(b.text().as_deref(), Some("s"));
+        assert!(b.dismiss());
+    }
+
+    /// Every notification the app shows goes through the one method that keeps the banner right:
+    /// no source file outside the platform layer calls the platform's `show_with` but that method.
+    #[test]
+    fn notifications_go_through_the_banner_keeping_method() {
+        let files = live_sources();
+        let calls: Vec<&str> = files.iter().filter(|(f, t)| !f.starts_with("platform/") && t.contains("notify::show_with(")).map(|(f, _)| f.as_str()).collect();
+        assert_eq!(calls, ["app/alerts_ui.rs"], "only show_notification calls the platform");
+        let alerts = &files.iter().find(|(f, _)| f == "app/alerts_ui.rs").unwrap().1;
+        assert!(alerts.contains("fn show_notification") && alerts.contains("self.banners.notify_result(&r)"));
+        assert!(!files.iter().any(|(_, t)| t.contains("banners.set(\"notify\"")), "no other way to raise it");
+        // Permission turned on clears the bar on the next focus (event, never polled).
+        let m = include_str!("mod.rs");
+        assert!(m.contains("self.banners.has(\"notify\") && crate::platform::notify::permission_granted()"));
     }
 
     /// A one-shot banner survives until a frame drew it, then goes on the next key or click;
@@ -11019,8 +11098,8 @@ mod banner_tests {
     fn a_one_shot_goes_on_the_next_input_after_it_was_seen() {
         let mut b = Banners::default();
         b.set("action", "Could not open the link");
-        b.set("settings", "Settings not loaded");
-        b.set("font", "Font not installed");
+        b.set_standing("settings", "Settings not loaded", "a restart");
+        b.set_clearing("font", "Font not installed");
         assert!(!b.input(), "not drawn yet: a key cannot take it unread");
         b.draw_text();
         assert!(b.input());
@@ -11041,18 +11120,6 @@ mod banner_tests {
         assert_eq!(b.text(), None);
     }
 
-    /// Every notification the app shows goes through the one method that keeps the banner right.
-    #[test]
-    fn notifications_go_through_the_banner_keeping_method() {
-        let own = |s: &'static str| s.split("\n#[cfg(test)]").next().unwrap();
-        let all = [
-            own(include_str!("copymode_ui.rs")), own(include_str!("toolbelt_more_ui.rs")), own(include_str!("alerts_ui.rs")), own(include_str!("marks_ui.rs")),
-            own(include_str!("triggers_ui.rs")), own(include_str!("dlog_ui.rs")), own(include_str!("scripts_app.rs")), own(include_str!("tmux_tabs_ui.rs")),
-        ];
-        assert_eq!(all.iter().map(|f| f.matches("notify::show_with(").count()).sum::<usize>(), 1, "only show_notification calls the platform");
-        assert!(all.iter().all(|f| !f.contains("banners.set(\"notify\"") || f.contains("fn show_notification")));
-    }
-
     /// The close box is checked before the tab bar and the rest, and the key and click paths
     /// end the one-shots.
     #[test]
@@ -11060,7 +11127,7 @@ mod banner_tests {
         let m = include_str!("mod.rs");
         let press = &m[m.find("fn mouse_press(").unwrap()..];
         assert!(press.find("self.banner_press(x, y)").unwrap() < press.find("self.tab_bar_hit(x, y)").unwrap());
-        assert!(press.find("self.banners.input()").unwrap() < press.find("self.banner_press(x, y)").unwrap());
+        assert!(press.find("self.banner_press(x, y)").unwrap() < press.find("self.banners.input()").unwrap(), "the box is checked before one-shots go");
         assert!(m.contains("self.banners.draw_text()"), "the frame marks what it drew");
         assert!(include_str!("menu.rs").contains("self.banners.input()"), "a chord ends them too");
     }

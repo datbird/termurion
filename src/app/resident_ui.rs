@@ -575,7 +575,7 @@ mod tests {
     #[test]
     fn notes_while_resident_reach_the_person() {
         let note = body(production(include_str!("launch_ui.rs")), "outside_note");
-        assert!(note.contains("if self.resident") && note.contains("crate::platform::notify::show_with(") && note.contains("self.banners.set(key, text)"));
+        assert!(note.contains("if self.resident") && note.contains("self.show_notification(") && note.contains("self.banners.set(key, text)"));
         let launch = production(include_str!("launch_ui.rs")).replace(note, "");
         assert!(!launch.contains("self.banners.set("), "launch_ui: every banner goes through outside_note");
         assert_eq!(launch.matches("self.outside_note(").count(), 3, "ignored, arrangement gone, profile gone");

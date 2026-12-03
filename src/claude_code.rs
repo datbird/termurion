@@ -1087,9 +1087,12 @@ mod tests {
         assert_eq!(settings_path(&home.join("cc")), home.join("cc").join("settings.json"));
     }
 
-    #[cfg(windows)] // test: Windows drive paths and backslashes
     #[test]
     fn config_dir_follows_windows() {
+        // Windows drive paths and backslashes: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let home = Path::new(r"C:\Users\u");
         assert_eq!(config_dir(None, home), PathBuf::from(r"C:\Users\u\.claude"));
         assert_eq!(config_dir(Some(""), home), PathBuf::from(r"C:\Users\u\.claude"));
@@ -1484,9 +1487,33 @@ mod tests {
 
     /// Fix round 1: the same folder is found by normalized path, never by raw text, so an install
     /// can never strip the hook it just wrote.
-    #[cfg(windows)] // test: Windows drive paths and backslashes
+    /// The same rule with this OS's own spellings: a trailing slash or a "." is the folder in use,
+    /// another folder is still stripped.
+    #[test]
+    fn the_same_folder_is_found_by_normalized_path_on_any_os() {
+        let dir = scratch("same-any");
+        let a = dir.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let current = settings_path(&a);
+        let sep = std::path::MAIN_SEPARATOR;
+        let text = a.to_string_lossy().into_owned();
+        for spelling in [text.clone(), format!("{text}{sep}"), format!("{text}{sep}.")] {
+            assert_eq!(old_folder_settings(&spelling, &current), None, "{spelling} is the folder in use");
+            assert!(same_path(Path::new(&spelling), &a), "{spelling}");
+        }
+        let b = dir.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        assert_eq!(old_folder_settings(&b.to_string_lossy(), &current), Some(settings_path(&b)));
+        assert!(!same_path(&a, &b));
+        assert!(!same_path(&dir.join("a2"), &a), "a longer name is not the same folder");
+    }
+
     #[test]
     fn the_same_folder_is_found_by_normalized_path() {
+        // Windows drive paths and backslashes: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let dir = scratch("same");
         let a = dir.join("a");
         std::fs::create_dir_all(&a).unwrap();

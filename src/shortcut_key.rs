@@ -159,9 +159,10 @@ const EXTRAS: &[Extra] = &[
     ex(OptionShift, Char('b'), SA, F(6)),
     ex(CtrlShiftRest, Char('y'), SA, F(7)),
     ex(OptionShift, Char('c'), SA, F(8)),
-    // View > Show Clippings (Shift+Alt+Cmd+G). Alt+Shift+G is Show Session Note's and the F keys
-    // are taken (KWin owns Alt+Shift+F12), so it takes a free punctuation key.
-    ex(OptionShift, Char('g'), SA, Char('`')),
+    // View > Show Clippings (Shift+Alt+Cmd+G). Alt+Shift+G is Show Session Note's; the F keys are
+    // taken or grabbed (KWin owns Alt+Shift+F12, GNOME Alt+Shift+F6), and so is Alt+Shift+`
+    // (GNOME and KDE walk windows backwards). GNOME and KDE leave Alt+Shift+, alone.
+    ex(OptionShift, Char('g'), SA, Char(',')),
     // tmux: Ctrl+Alt+F1 to F5 (Linux: see `tmux_press`).
     ex(CtrlShiftRest, Char('d'), tmux_press(1).0, tmux_press(1).1),
     ex(CtrlShiftRest, Char('n'), tmux_press(2).0, tmux_press(2).1),
@@ -983,6 +984,35 @@ mod tests {
                 let (h, key) = mode.form(c).unwrap();
                 let got = mode.window_chord(Mods { ctrl: h.ctrl, shift: h.shift, alt: h.alt, cmd: false }, false, key);
                 assert_eq!(got.as_ref(), Some(c), "{mode:?} {scope:?} {what}");
+            }
+        }
+    }
+
+    /// The presses the table moves chords to must not be ones a default desktop grabs before the
+    /// app sees them (checked against GNOME's `wm.keybindings` and KWin's defaults).
+    #[test]
+    fn the_table_avoids_what_gnome_and_kde_grab() {
+        let grabbed: &[(Held, ChordKey)] = &[
+            (SA, F(6)),
+            (SA, F(12)),
+            (SA, Char('`')),
+            (SA, Char('\u{1b}')),
+            (CSA, Char('\u{1b}')),
+            (SA, Char('\t')),
+            (CSA, Char('\t')),
+        ];
+        // Known and older than this check: Shift+Alt+F6 is GNOME's reverse window-group cycle and
+        // is still the press of the 'b' chord (rest OptionShift).
+        let known = [(Rest::OptionShift, Char('b'))];
+        for e in EXTRAS {
+            if known.contains(&(e.rest, e.key.clone())) {
+                continue;
+            }
+            assert!(!grabbed.contains(&(e.held, e.press.clone())), "{:?} {:?} is pressed as a key the desktop grabs", e.rest, e.key);
+        }
+        for n in 1..=12u8 {
+            for e in EXTRAS {
+                assert!(!(e.held == CA && e.press == F(n)), "Ctrl+Alt+F{n} switches the console");
             }
         }
     }

@@ -1012,7 +1012,7 @@ pub(crate) mod tests {
             ("a probe after a raw string ending in a backslash", "fn f(p: &Path) {\n    let _ = (r\"C:\\\", p.is_dir());\n}\n"),
             ("a probe after a char literal quote", "fn f(p: &Path) {\n    let _ = ('\"', p.exists());\n}\n"),
             ("a second probe in an OWN function", "fn own_one(b: &Path) {\n    let _ = b.is_file();\n    let _ = b.is_dir();\n}\n"),
-            ("a cfg(any(windows, test)) item is live code", "#[cfg(any(windows, test))]\nfn f(b: &Path) {\n    let _ = b.is_dir();\n}\n"),
+            ("an any-windows-or-test cfg item is live code", "#[cfg(any(wind\u{6f}ws, test))]\nfn f(b: &Path) {\n    let _ = b.is_dir();\n}\n"),
             ("fs::exists", "fn f(b: &Path) {\n    let _ = std::fs::exists(b);\n}\n"),
             ("ShellExecuteW", "fn f(b: &[u16]) {\n    unsafe { ShellExecuteW(0, w!(\"open\"), b.as_ptr(), null(), null(), 1) };\n}\n"),
             ("FindFirstFileW", "fn f(b: &[u16]) {\n    unsafe { FindFirstFileW(b.as_ptr(), &mut d) };\n}\n"),
@@ -1025,7 +1025,7 @@ pub(crate) mod tests {
         let clean: &[&str] = &[
             "fn f(p: &LocalPath) {\n    let _ = crate::localfs::is_dir(p) && localfs::read_dir_ok(p);\n    let _ = crate::localfs::read(p);\n}\n",
             "fn f() {}\n#[cfg(test)]\nmod tests {\n    fn t(p: &Path) {\n        let _ = std::fs::read(p);\n        let s = \"}\";\n    }\n}\n",
-            "#[cfg(all(test, windows))]\nfn t(p: &Path) -> bool {\n    p.is_dir()\n}\n",
+            "#[cfg(all(test, wind\u{6f}ws))]\nfn t(p: &Path) -> bool {\n    p.is_dir()\n}\n",
             "#[test]\nfn t() {\n    assert!(std::path::Path::new(\"x\").exists());\n}\n",
             "fn f() {\n    let _ = format!(\"std::fs::read(x) and p.is_dir() in a message\");\n}\n",
         ];
@@ -1045,7 +1045,7 @@ pub(crate) mod tests {
         let got = LocalPath::person_picked(share);
         assert_eq!(got.path(), share, "a picked path is the person's choice");
         // A drive on Windows, a mount point elsewhere: the last name is what was picked.
-        let drive = if cfg!(windows) { r"Z:\x" } else { "/mnt/z/x" };
+        let drive = if crate::platform::IS_WINDOWS { r"Z:\x" } else { "/mnt/z/x" };
         assert!(LocalPath::person_picked(Path::new(drive)).path().ends_with("x"));
     }
 

@@ -1358,7 +1358,7 @@ impl App {
         self.signal_waits = waiting;
         for h in done {
             if let Err(e) = h.join().unwrap_or_else(|_| Err("the signal thread stopped".into())) {
-                self.banners.set("jobs-signal", format!("Could not send the signal: {e}"));
+                self.banners.set_clearing("jobs-signal", format!("Could not send the signal: {e}"));
                 self.redraw();
             }
         }
@@ -1430,7 +1430,7 @@ impl App {
         if tree.is_empty() {
             match crate::platform::proc::descendants_now(req.shell) {
                 Ok(t) => tree = t,
-                Err(e) => self.banners.set("jobs-signal", format!("Could not read the running programs: {e}")),
+                Err(e) => self.banners.set_clearing("jobs-signal", format!("Could not read the running programs: {e}")),
             }
         }
         let (mut sent, mut failed, mut consoled) = (false, false, false);
@@ -1464,12 +1464,12 @@ impl App {
                 }
                 Err(e) => {
                     failed = true;
-                    self.banners.set("jobs-signal", format!("Could not send the signal: {e}"));
+                    self.banners.set_clearing("jobs-signal", format!("Could not send the signal: {e}"));
                 }
             }
         }
         if !sent && !failed {
-            self.banners.set("jobs-signal", SIGNAL_NONE_LEFT);
+            self.banners.set_clearing("jobs-signal", SIGNAL_NONE_LEFT);
         }
         self.tools_changed();
         self.redraw();
@@ -1628,7 +1628,7 @@ impl App {
         match self.belt.notes_mode {
             Mode::Global => {
                 if let Some(e) = self.global_note.ensure_loaded() {
-                    self.banners.set("notes", e);
+                    self.banners.set_clearing("notes", e);
                 }
                 (NoteSource::Global, self.global_note.text.clone())
             }
@@ -1682,7 +1682,7 @@ impl App {
             Some(NoteSource::Global) => match self.global_note.edited(text, Instant::now()) {
                 Ok(Wrote::Written) => self.banners.clear("notes"),
                 Ok(_) => {}
-                Err(e) => self.banners.set("notes", e),
+                Err(e) => self.banners.set_clearing("notes", e),
             },
             Some(NoteSource::Session(Some(pane))) => {
                 if let Some(p) = self.panes.get_mut(&pane) {
@@ -1878,7 +1878,7 @@ impl App {
     /// Writes the note now if a change is waiting (Termurion quits).
     pub(super) fn flush_notes(&mut self) {
         if let Err(e) = self.global_note.flush() {
-            self.banners.set("notes", e);
+            self.banners.set_clearing("notes", e);
         }
     }
 
@@ -1893,7 +1893,7 @@ impl App {
                 self.redraw_all();
             }
             Ok(_) => {}
-            Err(e) => self.banners.set("notes", e),
+            Err(e) => self.banners.set_clearing("notes", e),
         }
         self.global_note.due()
     }

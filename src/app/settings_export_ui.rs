@@ -596,8 +596,6 @@ mod tests {
         TempDir::new(&format!("export-test-{name}"))
     }
 
-    // Used by the Windows-only export tests.
-    #[allow(dead_code)]
     fn tar(args: &[&str]) -> String {
         let out = std::process::Command::new(crate::script_provision::RealRunner::system_tool("tar.exe").unwrap()).args(args).output().unwrap();
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -605,15 +603,17 @@ mod tests {
     }
 
     /// The local settings as `run()` would load them from `settings.toml`.
-    #[allow(dead_code)] // the Windows-only export tests use it
     fn user_defaults(app_support: &Path) -> Snapshot {
         let g = crate::globals::Globals::load(&app_support.join("settings.toml")).unwrap();
         Snapshot::from_local(g.values(), "", &[])
     }
 
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn export_writes_the_archive() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = temp("archive");
         let appdata = root.join("Termurion");
         std::fs::create_dir_all(appdata.join("Scripts")).unwrap();
@@ -648,9 +648,12 @@ mod tests {
 
     /// The saved passwords are an optional part (f66776ac9): sealed on their own, in the entity's
     /// folder under iTerm2's file name, and the folder is there, empty, when they are left out.
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn export_carries_the_sealed_passwords_only_when_given() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = temp("passwords");
         let appdata = root.join("Termurion");
         std::fs::create_dir_all(appdata.join("Scripts")).unwrap();
@@ -678,9 +681,12 @@ mod tests {
     /// An export carrying passwords stages with its passwords file in place, and that file opens
     /// with the passphrase into the entries that were exported (Import All asks for them before
     /// the restart). One without the folder's file imports nothing of the kind.
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn an_export_carrying_passwords_imports_them() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = temp("pw-import");
         let appdata = root.join("Termurion");
         std::fs::create_dir_all(appdata.join("Scripts")).unwrap();
@@ -738,9 +744,12 @@ mod tests {
     /// Beyond the plan: scripts at the root and in AutoLaunch become zips, a full environment's
     /// `setup.cfg` is a requirement, a basic script is noted, a hidden entry and a plain folder
     /// are skipped, and exclusions apply only at the top level.
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn export_carries_scripts_and_folders() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = temp("scripts");
         let appdata = root.join("Termurion");
         let scripts = appdata.join("Scripts");
@@ -780,9 +789,12 @@ mod tests {
 
     /// Task 9 review: an entry of the Scripts folder or an AutoLaunch folder that is not local
     /// (a link or junction to a network path) is never read: neither zipped nor counted.
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn export_skips_scripts_that_are_not_local() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = temp("links");
         let appdata = root.join("Termurion");
         let scripts = appdata.join("Scripts");
@@ -815,9 +827,12 @@ mod tests {
         assert_eq!(std::fs::read_to_string(x.join(r"python-runtimes\PythonRuntimes.json")).unwrap(), r#"{"requirements":[],"haveAnyBasicScripts":true}"#);
     }
 
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn finish_import_applies_once() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = temp("finish");
         let termurion = root.join("Termurion");
         std::fs::create_dir_all(&termurion).unwrap();
@@ -871,9 +886,12 @@ mod tests {
     /// (`ai_settings::guards_consent`); the local values stay.
     /// Carried pass I2: an imported state file is marked, so its restore starts no hidden member; an import
     /// without one writes no mark, and the mark is never exported.
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn finish_import_marks_an_imported_state() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = temp("finish-state");
         let termurion = root.join("Termurion");
         std::fs::create_dir_all(&termurion).unwrap();
@@ -893,9 +911,12 @@ mod tests {
         assert!(!termurion.join(se::STATE_IMPORTED).exists(), "no state, no mark");
     }
 
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn finish_import_keeps_the_ai_consent_switches() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         use crate::ai_settings as ai;
         let root = temp("ai");
         let termurion = root.join("Termurion");
@@ -955,9 +976,12 @@ mod tests {
     /// entry that Windows reads as a protected entry (a trailing dot or space beside the excluded
     /// name itself, an 8.3 short name, a case Windows folds) never replaces or enters it. Each
     /// alias is its own archive, so one cannot hide another's short name.
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn import_never_reaches_a_protected_entry_through_an_alias() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let verbatim = |p: &Path| PathBuf::from(format!(r"\\?\{}", p.display()));
         let short_name = crate::platform::shellfs::short_name;
         let root = temp("alias");
@@ -1072,9 +1096,12 @@ mod tests {
 
     /// Task 9 re-review r2, new minor 2: an existing entry of `%APPDATA%\Termurion` that is itself a
     /// link or junction is never written through: the import skips it.
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn import_never_writes_through_a_link_at_the_destination() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = temp("destlink");
         let (to, outside) = (root.join("Termurion"), root.join("Outside"));
         std::fs::create_dir_all(&to).unwrap();
@@ -1092,9 +1119,12 @@ mod tests {
         let _ = std::fs::remove_dir(to.join("notes"));
     }
 
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn import_refuses_links() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         // The Task 10 review's Important 1 (invariant 5): an export holding a link, a junction
         // or a hard-linked file is refused at staging, leaving nothing, and a staging folder
         // that gained one before the restart is removed unapplied.
@@ -1136,9 +1166,12 @@ mod tests {
     /// Beyond the plan: an export written by the real tar.exe imported into another Termurion folder
     /// (the first phase names the staging folder in the marker; the next start applies it),
     /// and a file that is not an archive fails with nothing left behind.
-    #[cfg(windows)] // test: the export is written by tar.exe
     #[test]
     fn import_round_trips_an_export() {
+        // the export is written by tar.exe: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let root = temp("round");
         let from = root.join("From");
         let scripts = from.join("Scripts");

@@ -93,7 +93,7 @@ impl App {
                     Ok(s) => self.handoff = Some(s),
                     Err(e) => {
                         crate::host_base::log(&format!("handoff: not registered: {e}"));
-                        self.banners.set("handoff", "Termurion could not take terminal hand-offs from Windows.".to_string());
+                        self.banners.set_standing("handoff", "Termurion could not take terminal hand-offs from Windows.".to_string(), "Windows keeps the hand-off registration for this run");
                     }
                 }
             }
@@ -191,7 +191,7 @@ impl App {
                         }
                     }
                     if !matches!(e, crate::url_launch::ListenError::Unsupported(_)) {
-                        self.banners.set("launch-pipe", "Another program holds Termurion's launch pipe, so files and links opened with Termurion cannot reach this window.".to_string());
+                        self.banners.set_standing("launch-pipe", "Another program holds Termurion's launch pipe, so files and links opened with Termurion cannot reach this window.".to_string(), "another program holds the pipe for as long as it runs");
                     }
                 }
             }

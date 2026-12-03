@@ -1548,7 +1548,7 @@ impl App {
             if busy {
                 w.busy.decr();
             }
-            self.banners.set("pwm", "The password manager could not start its worker thread.");
+            self.banners.set_standing("pwm", "The password manager could not start its worker thread.", "the worker thread did not start for this run");
         }
     }
 

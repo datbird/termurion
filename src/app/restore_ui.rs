@@ -126,7 +126,7 @@ impl App {
         crate::rlog!("saving the windows for the next launch: {}", if result.is_ok() { "saved" } else { "failed" });
         match result {
             Ok(()) => self.banners.clear("state"),
-            Err(e) => self.banners.set("state", format!("Could not save the windows for the next launch: {e}")),
+            Err(e) => self.banners.set_clearing("state", format!("Could not save the windows for the next launch: {e}")),
         }
     }
 
@@ -139,7 +139,7 @@ impl App {
             Ok(b) => b,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
             Err(e) => {
-                self.banners.set("state", format!("Could not read the saved windows: {e}"));
+                self.banners.set_clearing("state", format!("Could not read the saved windows: {e}"));
                 return None;
             }
         };
@@ -149,7 +149,7 @@ impl App {
                 let bad = path.with_file_name("state.bad");
                 let kept = std::fs::rename(&path, &bad).map_or_else(|r| format!(" (it could not be moved aside: {r})"), |_| format!(" The file is kept as {}.", bad.display()));
                 // Its own slot: a later successful save clears "state", not this.
-                self.banners.set("state-bad", format!("The saved windows could not be restored: {e}.{kept}"));
+                self.banners.set_standing("state-bad", format!("The saved windows could not be restored: {e}.{kept}"), "the saved windows are not read again in this run");
                 return None;
             }
         };
@@ -220,7 +220,7 @@ impl App {
         }
         for (name, text) in files {
             if let Err(e) = crate::dlog::save_private(&name, text.as_bytes()) {
-                self.banners.set("state-size", format!("Could not write {name}: {e}"));
+                self.banners.set_clearing("state-size", format!("Could not write {name}: {e}"));
                 return;
             }
         }
@@ -318,7 +318,7 @@ impl App {
         }
         self.active = 0;
         if !self.tabs.is_empty() {
-            self.banners.set("orphan", "This already-running session was restored but its contents were not saved.");
+            self.banners.set_standing("orphan", "This already-running session was restored but its contents were not saved.", "the session restored without its contents stays so");
         }
         self.relayout();
     }

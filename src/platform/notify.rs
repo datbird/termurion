@@ -42,6 +42,16 @@ pub fn still_shown(at: u64, now: u64) -> bool {
     at == now
 }
 
+/// Whether the system now lets Termurion show notifications (macOS asks UserNotifications and
+/// may wait up to a second, so call it on an event, never per frame). The other systems have no
+/// per-app permission to read: false there, and the next notification that shows clears the bar.
+pub fn permission_granted() -> bool {
+    #[cfg(target_os = "macos")]
+    return imp::permission_granted();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 /// Shows or hides the Dock icon (macOS only; the other systems have nothing to change).
 pub fn set_dock_icon(on: bool) {
     #[cfg(target_os = "macos")]

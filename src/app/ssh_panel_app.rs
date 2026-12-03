@@ -439,7 +439,7 @@ impl App {
         }
         let Some(b) = self.ssh_batches.remove(&batch) else { return };
         for (name, why) in &b.failed {
-            Self::ssh_notify(&local::download_failed(name), why);
+            self.ssh_notify(&local::download_failed(name), why);
         }
         // Two items of one name end in one place: shown once.
         let mut done: Vec<PathBuf> = Vec::new();

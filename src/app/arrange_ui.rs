@@ -527,7 +527,7 @@ impl App {
         let Some(path) = crate::localfs::save_file(rfd::FileDialog::new().set_title("Save Arrangement with Contents").set_file_name(format!("{name}.itermarrangement")).add_filter("Arrangement", &["itermarrangement", "iterm2arrangement"])) else { return };
         match arrangement::to_plist(&windows).and_then(|b| crate::localfs::write(&path, b).map_err(|e| e.to_string())) {
             Ok(()) => self.banners.clear("arrangement"),
-            Err(e) => self.banners.set("arrangement", format!("Could not save {}: {e}", path.path().display())),
+            Err(e) => self.banners.set_clearing("arrangement", format!("Could not save {}: {e}", path.path().display())),
         }
         self.redraw();
     }
@@ -1126,7 +1126,7 @@ impl App {
                             self.tabs.push(tab);
                             self.active = self.tabs.len() - 1;
                         }
-                        Err(e) => self.banners.set("arrangement", format!("Could not restore a tab: {e}")),
+                        Err(e) => self.banners.set_clearing("arrangement", format!("Could not restore a tab: {e}")),
                     }
                 }
             }
@@ -1215,7 +1215,7 @@ impl App {
         let windows = match file.and_then(|p| crate::localfs::read(&p)).map_err(|e| e.to_string()).and_then(|b| arrangement::from_plist(&b)) {
             Ok(w) => w,
             Err(e) => {
-                self.banners.set("arrangement", format!("Could not load {}: {e}", super::files_ui::shown_name(&path.display().to_string())));
+                self.banners.set_clearing("arrangement", format!("Could not load {}: {e}", super::files_ui::shown_name(&path.display().to_string())));
                 return self.redraw();
             }
         };

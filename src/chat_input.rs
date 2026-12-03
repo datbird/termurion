@@ -878,9 +878,8 @@ mod tests {
         PathBuf::from(s)
     }
 
-    #[cfg(windows)] // test: Windows drive paths
     #[test]
-    fn message_building_follows_iterm2() {
+    fn message_content_and_attachment_json_follow_iterm2() {
         assert_eq!(message_content("  hi  ", vec![], None), Some(Content::PlainText { text: "hi".into(), context: None }));
         assert_eq!(message_content("  ", vec![], None), None);
         let file = Subpart::Attachment(file_attachment("A", "a.txt", b"hi", "text/plain"));
@@ -894,6 +893,14 @@ mod tests {
             file_attachment("A", "a.txt", b"hi", "text/plain"),
             serde_json::json!({"inline":false,"id":"A","type":{"file":{"_0":{"name":"a.txt","content":"aGk=","mimeType":"text/plain"}}}})
         );
+    }
+
+    #[test]
+    fn message_building_follows_iterm2() {
+        // Windows drive paths: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
 
         // A folder: every regular file below it, relative names with Windows separators.
         let read = |f: &Path| -> Result<Vec<u8>, Reason> {
@@ -1009,9 +1016,12 @@ mod tests {
         split_by_model(&paths, &|_| false, &probing, &accepts);
     }
 
-    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn inserted_text_and_pending_lists_stay_tidy() {
+        // Windows drive paths: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         assert_eq!(append_text("", "C:\\a"), "C:\\a");
         assert_eq!(append_text("see", "C:\\a"), "see C:\\a");
         assert_eq!(append_text("see ", "C:\\a"), "see C:\\a");
@@ -1131,9 +1141,12 @@ mod tests {
         assert!(n.contains("f9.bin") && !n.contains("f10.bin") && n.ends_with("and 15 more."), "{n}");
     }
 
-    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn links_are_followed_only_inside_the_folder() {
+        // Windows drive paths: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         assert!(inside(Path::new("C:\\d"), Path::new("C:\\d\\sub\\x.txt")));
         assert!(inside(Path::new("C:\\D"), Path::new("c:\\d\\..\\d\\x")), "case and .. are resolved");
         assert!(!inside(Path::new("C:\\d"), Path::new("C:\\d\\..\\other\\x")));
@@ -1173,9 +1186,12 @@ mod tests {
     /// scenarios the old per-module walk had: the item or a folder above it a link to a share, a chain
     /// ending at one, a loop, a hop whose own folder is a link to a share; nothing below such a link
     /// is read.
-    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn a_dropped_item_that_links_to_a_network_path_is_never_touched() {
+        // Windows drive paths: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let links: std::collections::HashMap<&str, &str> = [
             ("C:\\drop\\share", "\\\\host\\share\\x"),
             ("C:\\drop\\hop", "C:\\drop\\share"),
@@ -1208,14 +1224,16 @@ mod tests {
         assert_eq!((ok, no), (vec![p("C:\\a.txt")], vec![p("C:\\drop\\share")]));
     }
 
-    #[allow(dead_code)] // the Windows-only folder test uses it
     fn io_err() -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")
     }
 
-    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn a_folder_names_everything_it_leaves_out() {
+        // Windows drive paths: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         // root: ok.txt, locked (cannot be opened), a bad entry, gone (its record cannot be read), pipe (neither
         // a file nor a folder); locked holds a hidden file nobody could see.
         let file = Kind { link: false, dir: false, file: true };

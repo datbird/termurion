@@ -256,6 +256,11 @@ fn status() -> Option<UNAuthorizationStatus> {
     }
 }
 
+/// Whether notifications are allowed now (authorized, provisional or ephemeral).
+pub fn permission_granted() -> bool {
+    matches!(status(), Some(UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Provisional | UNAuthorizationStatus::Ephemeral))
+}
+
 /// Shows a notification with `title` and `body`; `silent` plays no sound.
 pub fn show_with(title: &str, body: &str, silent: bool) -> Result<(), String> {
     if !has_bundle() {

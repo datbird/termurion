@@ -121,7 +121,7 @@ impl App {
     /// (no window shows) a notification, so it is neither lost nor stale when a window next opens.
     pub(super) fn outside_note(&mut self, key: &'static str, text: String) {
         if self.resident {
-            if let Err(e) = crate::platform::notify::show_with("Termurion", &text, true) {
+            if let Err(e) = self.show_notification("Termurion", &text, true) {
                 crate::host_base::log(&format!("{key}: {text} (no notification: {e})"));
             }
             return;

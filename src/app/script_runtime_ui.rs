@@ -309,7 +309,7 @@ impl App {
     /// (a build makes many file events; iTerm2 skips them), then it is scanned once.
     fn provision_busy(&mut self, busy: bool) {
         if busy {
-            self.banners.set("scripts", busy_banner(self.provision_after.values()));
+            self.banners.set_clearing("scripts", busy_banner(self.provision_after.values()));
         } else {
             self.banners.clear("scripts");
         }

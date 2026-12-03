@@ -51,7 +51,7 @@ impl App {
             Action::Idle => None,
             Action::WaitUntil(t) => Some(t),
             Action::GaveUp => {
-                self.banners.set("gpu", "The graphics device was lost and could not be recovered. Restart Termurion.");
+                self.banners.set_standing("gpu", "The graphics device was lost and could not be recovered. Restart Termurion.", "a lost graphics device needs a restart");
                 None
             }
             Action::Attempt { api } => {
@@ -60,7 +60,7 @@ impl App {
                     Action::WaitUntil(t) => Some(t),
                     Action::Attempt { .. } => Some(Instant::now()),
                     Action::GaveUp => {
-                        self.banners.set("gpu", "The graphics device was lost and could not be recovered. Restart Termurion.");
+                        self.banners.set_standing("gpu", "The graphics device was lost and could not be recovered. Restart Termurion.", "a lost graphics device needs a restart");
                         None
                     }
                     Action::Idle => None,

@@ -155,8 +155,9 @@ impl App {
             return self.ai_key_given(then, None);
         }
         // A store that cannot be read (no credential store here) is said once, not shown as "no key".
-        if let Some(why) = ai_keys::read_problem(vendor) {
-            self.banners.set("ai-keys", format!("Saved API keys cannot be read: {why}"));
+        match ai_keys::read_problem(vendor) {
+            Some(why) => self.banners.set_clearing("ai-keys", format!("Saved API keys cannot be read: {why}")),
+            None => self.banners.clear("ai-keys"),
         }
         self.ai_key_asks.push_back((vendor, then));
     }
@@ -206,8 +207,9 @@ impl App {
         if let Some(k) = &key {
             // The key is cached for the session and used now; a failed write (Unsupported where
             // there is no credential store) is shown, so the person knows it will not be kept.
-            if let Err(e) = ai_keys::save_vendor(vendor, k) {
-                self.banners.set("ai-keys", format!("The API key was not saved: {e}"));
+            match ai_keys::save_vendor(vendor, k) {
+                Ok(()) => self.banners.clear("ai-keys"),
+                Err(e) => self.banners.set_clearing("ai-keys", format!("The API key was not saved: {e}")),
             }
         }
         self.ai_key_given(then, key);

@@ -152,10 +152,10 @@ impl App {
                 self.banners.clear("hotkeys");
             }
             Err(_) if !asked => self.banners.clear("hotkeys"),
-            Err(e) => self.banners.set("hotkeys", format!("Hotkeys are unavailable: {e}")),
+            Err(e) => self.banners.set_clearing("hotkeys", format!("Hotkeys are unavailable: {e}")),
         }
         if too_many {
-            self.banners.set("hotkeys", "Too many profiles have a hotkey: the rest are not registered.");
+            self.banners.set_clearing("hotkeys", "Too many profiles have a hotkey: the rest are not registered.");
         }
         for s in [self.settings.as_mut(), self.profiles_win.as_mut()].into_iter().flatten() {
             s.hotkeys.errors = self.hotkey_errors.clone();

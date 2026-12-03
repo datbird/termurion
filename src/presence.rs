@@ -354,7 +354,7 @@ mod tests {
         let src = include_str!("app/presence_ui.rs");
         let tick = src.split("fn tray_tick").nth(1).unwrap().split("\n    }\n").next().unwrap();
         let early = tick.find("presence::tray_add_early(").expect("the early case is decided");
-        assert!(early < tick.find("tray_failures_after(").unwrap() && early < tick.find("self.banners.set(\"tray\"").unwrap(), "before any count or banner");
+        assert!(early < tick.find("tray_failures_after(").unwrap() && early < tick.find("self.banners.set_clearing(\"tray\"").unwrap(), "before any count or banner");
         let reset = tick.find("self.tray_failures = 0;").unwrap();
         assert!(tick[reset..].contains("self.banners.clear(\"tray\")"), "the stale banner goes when the icon is up");
     }

@@ -783,7 +783,7 @@ fn direct(host: &Shared, id: u64) {
     });
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 fn hand_over(_host: &Shared, _id: u64) -> Result<(), String> {
     Err("the pty is not handed over on Windows".to_string())
 }
@@ -1253,7 +1253,7 @@ pub(crate) mod tests {
         let line = "x".repeat(58);
         let windows = format!("cmd.exe /d /c \"(for /l %i in (1,1,100000) do @echo {line}) & exit 3\"");
         let cmdline = crate::platform::by_os(&windows, "/bin/sh -c 'head -c 6000000 /dev/zero | tr \"\\000\" x; exit 3'").to_string();
-        let transport = if cfg!(windows) { 2 } else { 0 };
+        let transport = if crate::platform::IS_WINDOWS { 2 } else { 0 };
         c.send(&Msg::LaunchWith { tag: 1, cmdline, cwd: String::new(), env: vec![], cols: 80, rows: 24, transport });
         let id = c.wait(|m| match m {
             Msg::Launched { id, pid, .. } => {
@@ -1265,7 +1265,7 @@ pub(crate) mod tests {
         });
         // cmd writes slower than a client that acks every ACK_EVERY takes, so on Windows the
         // client acks only once the window is full (the host is held then) and waits first.
-        let (step, pause) = if cfg!(windows) { (crate::host_proto::WINDOW, 100) } else { (ACK_EVERY, 20) };
+        let (step, pause) = if crate::platform::IS_WINDOWS { (crate::host_proto::WINDOW, 100) } else { (ACK_EVERY, 20) };
         let (mut end, mut acked, mut holds) = (0u64, 0u64, 0);
         let stop = Instant::now() + Duration::from_secs(60);
         loop {
@@ -1286,7 +1286,7 @@ pub(crate) mod tests {
                 acked = end;
             }
         }
-        if cfg!(windows) {
+        if crate::platform::IS_WINDOWS {
             assert!(holds >= 2, "the host was held only {holds} times");
         }
         c.send(&Msg::KillAll);

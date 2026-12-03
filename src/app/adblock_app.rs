@@ -227,7 +227,7 @@ impl App {
         if !adblock::list_url_ok(url) {
             self.adblock_report(Err(crate::browser_settings_page::INVALID_FILTER_URL.to_string()));
             crate::rlog!("adblock: the list address was refused");
-            self.banners.set("adblock", adblock::invalid_url_text(&crate::inert_files::display_text(url, 120, false)));
+            self.banners.set_clearing("adblock", adblock::invalid_url_text(&crate::inert_files::display_text(url, 120, false)));
             return;
         }
         crate::rlog!("adblock: downloading the list");
@@ -361,7 +361,7 @@ impl App {
         crate::rlog!("adblock: the update failed");
         let Some(last) = self.globals.raw(adblock::LAST_UPDATE_KEY).and_then(|v| v.as_integer()) else { return };
         if let Some(text) = adblock::stale_text((unix_now() - last).max(0) / 86_400) {
-            self.banners.set("adblock", text);
+            self.banners.set_clearing("adblock", text);
         }
     }
 
@@ -381,7 +381,7 @@ impl App {
         if proxy_changed {
             // One notice per change, naming the address (P15): an import or a script can set it too.
             match self.browser_proxy_label() {
-                Some(label) => self.banners.set("browser-proxy", format!("Browser proxy is on: {label}")),
+                Some(label) => self.banners.set_clearing("browser-proxy", format!("Browser proxy is on: {label}")),
                 None => self.banners.clear("browser-proxy"),
             }
         }

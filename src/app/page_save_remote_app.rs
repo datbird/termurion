@@ -165,7 +165,7 @@ impl App {
         self.page_save_seq += 1;
         let id = self.page_save_seq;
         self.page_save_remote.insert(pane, RemoteSave { id, conductor, to, stage_root, page_dir: page_dir.clone(), url: url.clone(), upload: None, job: None, shown: None });
-        self.banners.set(BANNER, "Saving the page...".to_string());
+        self.banners.set_clearing(BANNER, "Saving the page...".to_string());
         self.start_page_save(pane, page_dir, url, epoch);
         // The staging save did not start (an alert says why): nothing is left behind.
         if !self.page_saves.contains_key(&pane) {
@@ -267,7 +267,7 @@ impl App {
                             r.shown = Some(std::time::Instant::now());
                         }
                         let host = shown_name(&self.page_save_remote.get(&pane).map(|r| r.to.hostname.clone()).unwrap_or_default());
-                        self.banners.set(BANNER, format!("Saving the page to {host}: {done} of {total} files"));
+                        self.banners.set_clearing(BANNER, format!("Saving the page to {host}: {done} of {total} files"));
                         self.redraw();
                     }
                 }
@@ -277,7 +277,7 @@ impl App {
                     match result {
                         Ok(root) => {
                             let host = to.map(|t| t.user_at_host()).unwrap_or_default();
-                            Self::ssh_notify("Saved the page", &format!("{host}:{root}"));
+                            self.ssh_notify("Saved the page", &format!("{host}:{root}"));
                         }
                         Err(why) if why == psr::CANCELED => {}
                         Err(why) => self.page_save_alert(&page_saver::save_failed_text(&why)),

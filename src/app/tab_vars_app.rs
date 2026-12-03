@@ -408,6 +408,16 @@ mod tests {
         assert!(s.take_own_vars_moved());
         s.set_user_var("k", "v".into());
         assert!(!s.take_own_vars_moved(), "the same value again moves nothing");
+        // The input path: no variable changes, so nothing is marked (a typed key, a prompt mark,
+        // a command start and end with no record, the same directory again).
+        s.note_typed();
+        assert!(!s.take_own_vars_moved(), "a typed key moves nothing");
+        s.feed(b"\x1b]133;A\x07\x1b]133;B\x07\x1b]133;D;0\x07");
+        assert!(!s.take_own_vars_moved(), "prompt and command marks move nothing");
+        s.feed(b"\x1b]7;file://host/tmp/new\x07");
+        assert!(!s.take_own_vars_moved(), "the same directory again moves nothing");
+        s.feed(b"\x1b]7;file://host/tmp/other\x07");
+        assert!(s.take_own_vars_moved(), "another directory does");
         s.shell_mut().host = Some("h".into());
         assert!(s.take_own_vars_moved(), "a direct write through the setter");
         assert!(!s.take_own_vars_moved(), "the flag is taken once");

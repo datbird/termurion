@@ -96,7 +96,7 @@ impl App {
             let notify = self.notify.clone();
             match crate::bonjour::Browser::start(notify) {
                 Ok(b) => self.bonjour = Some(b),
-                Err(e) => self.banners.set("bonjour", format!("Bonjour: {e}")),
+                Err(e) => self.banners.set_standing("bonjour", format!("Bonjour: {e}"), "the service did not start for this run"),
             }
         } else {
             self.bonjour = None;

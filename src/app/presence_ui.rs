@@ -165,7 +165,7 @@ impl App {
             Ok(()) => crate::host_base::log(&format!("tray: {verb} ok")),
             Err(e) => {
                 crate::host_base::log(&format!("tray: {verb} failed ({e}), failures in a row {}", self.tray_failures));
-                self.banners.set("tray", e.clone());
+                self.banners.set_clearing("tray", e.clone());
             }
         }
         self.tray_due = presence::tray_retry_delay(self.tray_failures).map(|d| now + d);
@@ -233,7 +233,7 @@ impl App {
             crate::host_base::log(&format!("tray: {before} failures, retrying every 30 s while resident with no icon"));
         }
         crate::host_base::log(&format!("tray: add failed ({e}), failures in a row {}", self.tray_failures));
-        self.banners.set("tray", e);
+        self.banners.set_clearing("tray", e);
         self.tray_due = presence::tray_retry_delay(self.tray_failures).map(|d| Instant::now() + d);
     }
 

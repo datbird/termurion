@@ -37,7 +37,7 @@ impl App {
                 return;
             }
             Err(Refusal::Banner) => {
-                self.banners.set("coprocess", "A coprocess is already running in this session. Stop it first (Session > Stop Coprocess).");
+                self.banners.set_clearing("coprocess", "A coprocess is already running in this session. Stop it first (Session > Stop Coprocess).");
                 return self.redraw();
             }
         }
@@ -54,7 +54,7 @@ impl App {
                 self.globals.set(coprocess::MRU_KEY, toml::Value::Array(mru.into_iter().map(toml::Value::String).collect()));
                 self.save_globals();
             }
-            Err(e) => self.banners.set("coprocess", format!("Failed to launch coprocess. ({e})")),
+            Err(e) => self.banners.set_clearing("coprocess", format!("Failed to launch coprocess. ({e})")),
         }
         self.redraw();
     }
@@ -159,10 +159,10 @@ impl App {
                         match std::fs::write(&path, stderr) {
                             Ok(()) => {
                                 if let Err(e) = std::process::Command::new("notepad.exe").arg(&path).spawn() {
-                                    self.banners.set("coprocess", format!("Could not open {}: {e}", path.display()));
+                                    self.banners.set_clearing("coprocess", format!("Could not open {}: {e}", path.display()));
                                 }
                             }
-                            Err(e) => self.banners.set("coprocess", format!("Could not write {}: {e}", path.display())),
+                            Err(e) => self.banners.set_clearing("coprocess", format!("Could not write {}: {e}", path.display())),
                         }
                     }
                     Some("Ignore Errors from This Command") => {

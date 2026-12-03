@@ -147,7 +147,7 @@ impl App {
         let name = ar::save_name(&self.session_title(id));
         let Some(path) = rfd::FileDialog::new().set_title("Save Archive").set_file_name(name).add_filter("Archive", &[ar::EXTENSION]).save_file() else { return };
         if let Err(e) = self.save_archive_to(id, &path) {
-            self.banners.set("arrangement", ar::failed_text(&path.display().to_string(), &e));
+            self.banners.set_clearing("arrangement", ar::failed_text(&path.display().to_string(), &e));
         }
         self.redraw();
     }
@@ -173,7 +173,7 @@ impl App {
         if folder == ar::default_folder()
             && let Err(e) = ar::make_default_folder()
         {
-            let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&folder, &e), false);
+            let _ = self.show_notification(ar::FAILED_TITLE, &ar::failed_text(&folder, &e), false);
             return;
         }
         let name = ar::auto_file_name(&crate::session_log::now_parts().0, &self.session_title(id));
@@ -188,11 +188,11 @@ impl App {
             Err(_) => path,
         };
         if let Some(why) = ar::network_refusal(&folder, &path) {
-            let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&path.display().to_string(), &why), false);
+            let _ = self.show_notification(ar::FAILED_TITLE, &ar::failed_text(&path.display().to_string(), &why), false);
             return;
         }
         if !path.is_absolute() {
-            let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&path.display().to_string(), "the archive folder is not a full path"), false);
+            let _ = self.show_notification(ar::FAILED_TITLE, &ar::failed_text(&path.display().to_string(), "the archive folder is not a full path"), false);
             return;
         }
         match self.save_archive_to(id, &path) {
@@ -204,7 +204,7 @@ impl App {
                 }
             }
             Err(e) => {
-                let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&path.display().to_string(), &e), false);
+                let _ = self.show_notification(ar::FAILED_TITLE, &ar::failed_text(&path.display().to_string(), &e), false);
             }
         }
     }
@@ -239,7 +239,7 @@ impl App {
                 Err(e) => {
                     // No file came of it: an Undo Close must not offer one.
                     self.archive_paths.retain(|_, p| p.display().to_string() != path);
-                    let _ = crate::platform::notify::show_with(ar::FAILED_TITLE, &ar::failed_text(&path, &e), false);
+                    let _ = self.show_notification(ar::FAILED_TITLE, &ar::failed_text(&path, &e), false);
                 }
             }
         }
@@ -253,7 +253,7 @@ impl App {
         let windows = match read_bounded(&path, ar::MAX_FILE_BYTES).and_then(|b| crate::arrangement::from_plist(&b)).and_then(|w| ar::count_refusal(&w).map_or(Ok(w), Err)) {
             Ok(w) => w,
             Err(e) => {
-                self.banners.set("arrangement", format!("Could not restore {}: {e}", path.display()));
+                self.banners.set_clearing("arrangement", format!("Could not restore {}: {e}", path.display()));
                 return self.redraw();
             }
         };

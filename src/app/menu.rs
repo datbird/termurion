@@ -430,7 +430,7 @@ impl App {
             crate::platform::chrome::adopt_help_menu(help);
         }
         if let Err(e) = crate::platform::chrome::claim_key_equivalents(view, self.route_snapshot.clone()) {
-            self.banners.set("keyclaim", format!("Key mappings may lose to menu shortcuts: {e}"));
+            self.banners.set_standing("keyclaim", format!("Key mappings may lose to menu shortcuts: {e}"), "the system refused the key claim for this run");
         }
         // Tips beside highlighted items, after the delay `MenuTipDelay` sets (iTerm2 reads it per tip).
         crate::platform::chrome::install_menu_tips(view, crate::menu_tips::delay_of(self.globals.number("MenuTipDelay").unwrap_or(1.0)));
@@ -459,7 +459,7 @@ impl App {
         // Remap modifiers globally, before the hook sees its first key.
         crate::platform::keys::set_remap_global(self.globals.bool("RemapModifiersGlobally"));
         match crate::platform::keys::install(view, self.remap_tags.clone(), exempt) {
-            Err(e) => self.banners.set("keys", format!("Modifier remapping and system-wide hotkeys are unavailable: {e}")),
+            Err(e) => self.banners.set_standing("keys", format!("Modifier remapping and system-wide hotkeys are unavailable: {e}"), "the system refused the hook for this run"),
             Ok(()) if !self.hotkeys_registered => {
                 self.hotkeys_registered = true;
                 // The launch may not have made its hotkey window yet: then it is dealt with when it has.
@@ -1531,7 +1531,7 @@ impl App {
         };
         match crate::localfs::write(&pick.path, bytes) {
             Ok(()) => self.banners.clear("save-text"),
-            Err(e) => self.banners.set("save-text", format!("Could not save {}: {e}", pick.path.path().display())),
+            Err(e) => self.banners.set_clearing("save-text", format!("Could not save {}: {e}", pick.path.path().display())),
         }
     }
 
@@ -1869,7 +1869,7 @@ impl App {
                 Some(path)
             }
             Err(e) => {
-                self.banners.set("install", format!("Could not save {}: {e}", path.display()));
+                self.banners.set_clearing("install", format!("Could not save {}: {e}", path.display()));
                 None
             }
         }
@@ -1911,7 +1911,7 @@ impl App {
         let path = crate::shell_inject::script_path(&crate::platform::paths::config_base());
         let dir = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
         if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, PWSH_SCRIPT)) {
-            self.banners.set("install", format!("Could not save {}: {e}", path.display()));
+            self.banners.set_clearing("install", format!("Could not save {}: {e}", path.display()));
             return None;
         }
         Some(pwsh_install_command(&path))

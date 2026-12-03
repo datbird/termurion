@@ -2697,6 +2697,16 @@ impl Pane {
         self.write_pty(bytes);
     }
 
+    /// What a pty call said: a failure is the pane's red error, and the same pty working again
+    /// clears it.
+    fn pty_result(&mut self, r: Result<(), String>) {
+        match r {
+            Err(e) => self.error = Some(e),
+            Ok(()) if self.error.is_some() => self.error = None,
+            Ok(()) => {}
+        }
+    }
+
     /// The pty write itself. False when the pty refused it.
     fn write_pty(&mut self, bytes: &[u8]) -> bool {
         if self.exited.is_some() {
@@ -2752,10 +2762,9 @@ impl Pane {
                 live.resize(cols as usize, rows as usize);
             }
         }
-        if let Some(pty) = self.pty.as_ref().filter(|_| self.exited.is_none())
-            && let Err(e) = pty.resize(cols, rows) {
-                self.error = Some(e);
-            }
+        if let Some(r) = self.pty.as_ref().filter(|_| self.exited.is_none()).map(|pty| pty.resize(cols, rows)) {
+            self.pty_result(r);
+        }
         let mut st = self.state();
         let started = st.log_started;
         if let (Some(log), Some(started)) = (st.log.as_mut(), started) {
@@ -2783,10 +2792,9 @@ impl Pane {
         let start = crate::marks::clear_start(&lines, self.screen().current_prompt_line(), cursor);
         self.screen().clear_from(start);
         self.screen().clear_selection();
-        if let Some(pty) = self.pty.as_ref().filter(|_| self.exited.is_none())
-            && let Err(e) = pty.clear() {
-                self.error = Some(e);
-            }
+        if let Some(r) = self.pty.as_ref().filter(|_| self.exited.is_none()).map(|pty| pty.clear()) {
+            self.pty_result(r);
+        }
     }
 
     /// The Auto Composer's Ctrl+L (`clearForComposer`, `MS:2371-2417`): while a command is
@@ -2816,10 +2824,9 @@ impl Pane {
             s.clear_from(line);
             s.clear_selection();
         }
-        if let Some(pty) = &self.pty
-            && let Err(e) = pty.clear() {
-                self.error = Some(e);
-            }
+        if let Some(r) = self.pty.as_ref().map(|pty| pty.clear()) {
+            self.pty_result(r);
+        }
     }
 
     /// iTerm2's Clear Buffer: the screen and ConPTY both clear, keeping the cursor line.
@@ -2827,10 +2834,9 @@ impl Pane {
         self.end_view();
         self.screen().clear(false);
         // A dead console has nothing to clear (13q B8).
-        if let Some(pty) = self.pty.as_ref().filter(|_| self.exited.is_none())
-            && let Err(e) = pty.clear() {
-                self.error = Some(e);
-            }
+        if let Some(r) = self.pty.as_ref().filter(|_| self.exited.is_none()).map(|pty| pty.clear()) {
+            self.pty_result(r);
+        }
     }
 
     pub fn scroll(&mut self, scroll: Scroll) {
@@ -5350,7 +5356,7 @@ mod tests {
 
     #[test]
     fn coprocess_types_into_the_shell() {
-        if !cfg!(windows) {
+        if !crate::platform::IS_WINDOWS {
             return;
         }
         let mut p = start("cmd.exe");
@@ -5370,7 +5376,7 @@ mod tests {
 
     #[test]
     fn mute_hides_output_from_the_screen() {
-        if !cfg!(windows) {
+        if !crate::platform::IS_WINDOWS {
             return;
         }
         let mut p = start("cmd.exe");
@@ -6496,8 +6502,7 @@ mod tests {
         let out = p.decode_output(ascii);
         assert_eq!((out.as_ptr(), &out), (at, &copy));
         // Only Windows has code pages to decode with.
-        #[cfg(windows)]
-        {
+        if crate::platform::IS_WINDOWS {
             assert_eq!(p.decode_output(b"caf\xe9".to_vec()), "caf\u{e9}".as_bytes());
             // A byte held from the last read still comes out first.
             p.set_encoding(8);

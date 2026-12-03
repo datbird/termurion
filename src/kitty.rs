@@ -202,7 +202,7 @@ fn denied_path(path: &std::path::Path) -> bool {
 /// Whether `path` is the Windows config folder (`<SystemRoot>\System32\config`, where the SAM and
 /// SECURITY hives live) or inside it. Plain text compare, so it runs the same on every OS: slashes
 /// either way, a `\\?\` prefix, case and a trailing slash do not matter.
-#[cfg(any(windows, test))]
+#[allow(dead_code)] // used on Windows and by the tests
 fn in_windows_config(path: &str, system_root: &str) -> bool {
     let plain = |t: &str| t.replace('/', "\\").trim_start_matches("\\\\?\\").trim_end_matches('\\').to_lowercase();
     let folder = format!("{}\\system32\\config", plain(system_root));
@@ -211,12 +211,12 @@ fn in_windows_config(path: &str, system_root: &str) -> bool {
 }
 
 /// Whether any component of a Windows-style path is `.ssh` (iTerm2 refuses it on every OS).
-#[cfg(any(windows, test))]
+#[allow(dead_code)] // used on Windows and by the tests
 fn has_ssh_component(path: &str) -> bool {
     path.split(['/', '\\']).any(|c| c.eq_ignore_ascii_case(".ssh"))
 }
 
-#[cfg(windows)]
+#[cfg(not(unix))]
 fn denied_path(path: &std::path::Path) -> bool {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
     let text = path.to_string_lossy();
@@ -250,14 +250,9 @@ fn opened_path(f: &std::fs::File) -> Option<std::path::PathBuf> {
     Some(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&buf[..len])))
 }
 
-#[cfg(windows)]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn opened_path(f: &std::fs::File) -> Option<std::path::PathBuf> {
     crate::localfs::final_path(f)
-}
-
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn opened_path(_: &std::fs::File) -> Option<std::path::PathBuf> {
-    None
 }
 
 /// What an opened handle's own path must satisfy.
@@ -1016,7 +1011,7 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     #[test]
     fn windows_read_refuses_a_file_under_ssh() {
         let td = TempDir::new("kitty-ssh");

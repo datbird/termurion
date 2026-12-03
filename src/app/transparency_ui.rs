@@ -163,7 +163,7 @@ impl App {
     pub(super) fn warn_transparency_unavailable(&mut self, alphas: &[(PaneId, f32)]) {
         if self.transparency_unavailable && !self.transparency_banner && transparency::needs_alpha(&alphas.iter().map(|(_, a)| *a).collect::<Vec<_>>()) {
             self.transparency_banner = true;
-            self.banners.set("transparency", UNAVAILABLE);
+            self.banners.set_standing("transparency", UNAVAILABLE, "this system has no such effect");
         }
     }
 
@@ -274,7 +274,7 @@ impl App {
                     self.win_alpha_failed = true;
                     if !self.transparency_banner {
                         self.transparency_banner = true;
-                        self.banners.set("transparency", UNAVAILABLE);
+                        self.banners.set_standing("transparency", UNAVAILABLE, "this system has no such effect");
                     }
                 }
             }

@@ -318,8 +318,8 @@ impl Screen {
     pub fn set_job(&mut self, job: Option<crate::proctree::Job>, ancestors: Vec<String>) {
         let (job, ancestors) = cleaned_job(job, ancestors);
         let (started, ended) = job_events(&self.shell().job_ancestors, &ancestors);
-        self.shell_mut().job = job;
-        self.shell_mut().job_ancestors = ancestors;
+        self.set_shell_var(|s| &mut s.job, job);
+        self.set_shell_var(|s| &mut s.job_ancestors, ancestors);
         for (kind, names) in [(EventKind::JobStarted, started), (EventKind::JobEnded, ended)] {
             for n in names {
                 let facts = EventFacts { name: n.clone(), ..Default::default() };

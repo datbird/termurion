@@ -44,22 +44,21 @@ impl App {
             self.banners.set("action", text);
             return self.download_answer(pane, token, id, None);
         }
-        let fail = |why: &str| Self::ssh_notify(&crate::ssh_local::download_failed(&shown), why);
         let Some(dir) = self.downloads_folder() else {
-            fail(crate::ssh_local::NO_DOWNLOADS);
+            self.ssh_notify(&crate::ssh_local::download_failed(&shown), crate::ssh_local::NO_DOWNLOADS);
             return self.download_answer(pane, token, id, None);
         };
         let taken = |p: &std::path::Path| exists(p) || self.browser_downloads.values().any(|d| d.phase == bd::Phase::Running && d.path == p);
         let dest = match bd::destination(&dir, url, &taken) {
             Ok(d) => d,
             Err(why) => {
-                fail(why);
+                self.ssh_notify(&crate::ssh_local::download_failed(&shown), why);
                 return self.download_answer(pane, token, id, None);
             }
         };
         let temp = bd::temp_path(&dir, &uuid::Uuid::new_v4().simple().to_string());
         if !bd::download_path_ok(&dir, &temp) {
-            fail(crate::ssh_local::NOT_ALLOWED);
+            self.ssh_notify(&crate::ssh_local::download_failed(&shown), crate::ssh_local::NOT_ALLOWED);
             return self.download_answer(pane, token, id, None);
         }
         let name = dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
@@ -73,7 +72,7 @@ impl App {
     fn download_banner(&mut self, id: u64) {
         let Some(d) = self.browser_downloads.get(&id) else { return };
         let text = bd::progress_text(&crate::inert_files::display_text(&d.name, 200, false), &crate::inert_files::display_text(&bd::host_of(&d.url), 100, false), d.received, d.total);
-        self.banners.set(bd::BANNER_KEY, text);
+        self.banners.set_clearing(bd::BANNER_KEY, text);
         self.redraw();
     }
 
@@ -121,14 +120,14 @@ impl App {
                     e.path = path;
                     e.phase = bd::Phase::Finished;
                 }
-                Self::ssh_notify(&crate::ssh_local::download_finished(&final_name), "");
+                self.ssh_notify(&crate::ssh_local::download_finished(&final_name), "");
             }
             Err(why) => {
                 remove_temp(&d);
                 if let Some(e) = self.browser_downloads.get_mut(&id) {
                     e.phase = bd::Phase::Failed(why.clone());
                 }
-                Self::ssh_notify(&crate::ssh_local::download_failed(&shown), &why);
+                self.ssh_notify(&crate::ssh_local::download_failed(&shown), &why);
             }
         }
         self.download_banner_clear();

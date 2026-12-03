@@ -903,7 +903,23 @@ impl Screen {
         &self.shell
     }
 
-    /// The shell's reports for a write; the one flag write says a session variable may have moved.
+    /// A write to a field that is a session variable: the flag is set only when the value changes,
+    /// so a report that repeats what is there (the same directory at every prompt) marks nothing.
+    pub(crate) fn set_shell_var<T: PartialEq>(&mut self, field: impl FnOnce(&mut crate::marks::Shell) -> &mut T, value: T) {
+        let slot = field(&mut self.shell);
+        if *slot != value {
+            *slot = value;
+            self.own_vars_moved = true;
+        }
+    }
+
+    /// The same-prompt window of a verified OSC 7 is state, not a session variable: no flag.
+    pub(crate) fn set_osc7_window(&mut self, open: bool) {
+        self.shell.osc7_window = open;
+    }
+
+    /// The shell's reports for a write that is not one field's value (a record, a map); the one
+    /// flag write says a session variable may have moved, so look with `shell()` first.
     pub(crate) fn shell_mut(&mut self) -> &mut crate::marks::Shell {
         self.own_vars_moved = true;
         &mut self.shell
@@ -1809,7 +1825,7 @@ impl Screen {
     pub fn note_typed(&mut self) {
         self.term.echo_armed = true;
         // Whatever this starts (ssh, say) can make the next OSC 7 come from another machine.
-        self.shell_mut().osc7_window = false;
+        self.set_osc7_window(false);
     }
 
     /// What the menu bar reads from this screen and output can change. Cheap on purpose: it
@@ -3400,7 +3416,7 @@ impl Screen {
         self.shell_mut().host = None;
         self.shell_mut().user = None;
         self.shell_mut().host_local = None;
-        self.shell_mut().osc7_window = false;
+        self.set_osc7_window(false);
         self.shell_mut().machine_id = None;
         self.marks.program_ended();
         self.restart_scanner();
@@ -3529,6 +3545,16 @@ pub struct MenuFacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The field is private to this module, so code here could still write it directly. None
+    /// does: the only direct writes are the two setters that decide the flag themselves
+    /// (`set_shell_var`, `set_osc7_window`) and `shell_mut`.
+    #[test]
+    fn no_code_here_writes_the_shell_around_its_setters() {
+        let live = include_str!("screen.rs").split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let direct: Vec<&str> = live.lines().filter(|l| (l.contains("self.shell.") || l.contains("&mut self.shell")) && !l.trim_start().starts_with("//")).collect();
+        assert_eq!(direct.len(), 3, "{direct:#?}");
+    }
 
     /// `rule_width` before its ASCII shortcut: the tables alone.
     fn rule_width_tables(c: char, rule: &alacritty_terminal::term::WidthRule) -> Option<usize> {

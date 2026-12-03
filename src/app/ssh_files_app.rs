@@ -201,7 +201,7 @@ impl App {
         if l.shown == 0 || step > l.shown - 1 {
             l.shown = step + 1;
             let text = shown_name(&local::progress_text(l));
-            self.banners.set("transfer", text);
+            self.banners.set_clearing("transfer", text);
             self.redraw();
         }
     }
@@ -272,8 +272,16 @@ impl App {
     }
 
     /// A notification about a transfer; every remote string in it is cleaned first (P14).
-    pub(super) fn ssh_notify(title: &str, body: &str) {
-        let _ = crate::platform::notify::show_with(&shown_name(title), &shown_name(body), false);
+    pub(super) fn ssh_notify(&mut self, title: &str, body: &str) {
+        let _ = self.show_notification(&shown_name(title), &shown_name(body), false);
+    }
+
+    fn ssh_download_failed(&mut self, l: &Local, why: &str) {
+        self.ssh_notify(&local::download_failed(&l.short_name), why);
+    }
+
+    fn ssh_upload_failed(&mut self, name: &str, why: &str) {
+        self.ssh_notify(&local::upload_failed(name), why);
     }
 
     /// Win-click: downloads the remote file or folder `remote` of the pane's host into
@@ -283,14 +291,13 @@ impl App {
         let Some(id) = self.framing(pane).map(|c| c.identity()) else { return };
         let host = if id.hostname.is_empty() { id.host.clone() } else { id.hostname.clone() };
         let mut l = Local::new(Place::Downloads { temp: std::path::PathBuf::new(), dir: std::path::PathBuf::new() }, pane, remote, &host, id.username.as_deref());
-        let fail = |l: &Local, why: &str| Self::ssh_notify(&local::download_failed(&l.short_name), why);
         if let Some(why) = local::refused_name(&l.short_name) {
-            return fail(&l, why);
+            return self.ssh_download_failed(&l, why);
         }
-        let Some(dir) = self.downloads_folder() else { return fail(&l, local::NO_DOWNLOADS) };
+        let Some(dir) = self.downloads_folder() else { return self.ssh_download_failed(&l, local::NO_DOWNLOADS) };
         let temp = dir.join(local::temp_name(&uuid::Uuid::new_v4().to_string().to_uppercase()));
         if let Err(e) = crate::localfs::judge_io(&temp).and_then(|t| crate::localfs::open_custom(&t, |o| { o.write(true).create_new(true); })) {
-            return fail(&l, &e.to_string());
+            return self.ssh_download_failed(&l, &e.to_string());
         }
         l.place = Place::Downloads { temp, dir };
         let (job, actions) = self.ssh_transfers.download(pane, remote);
@@ -378,7 +385,7 @@ impl App {
         let (ok, refused): (Vec<String>, Vec<String>) = files.into_iter().partition(|f| ssh_files::upload_refused(f, None).is_none());
         for f in &refused {
             let name = std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            Self::ssh_notify(&local::upload_failed(&name), &ssh_files::upload_refused(f, None).unwrap_or_default());
+            self.ssh_notify(&local::upload_failed(&name), &ssh_files::upload_refused(f, None).unwrap_or_default());
         }
         if ok.is_empty() {
             return true;
@@ -410,48 +417,47 @@ impl App {
     pub(super) fn ssh_upload(&mut self, pane: PaneId, file: &std::path::Path, to: &ScpPath) {
         use std::io::Read;
         let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let fail = |why: &str| Self::ssh_notify(&local::upload_failed(&name), why);
         if let Some(why) = ssh_files::upload_refused(&file.to_string_lossy(), None) {
-            return fail(&why);
+            return self.ssh_upload_failed(&name, &why);
         }
         // The pane may have changed host or lost its conductor while the question showed.
         if !self.transfer_pane(pane, to) {
-            return fail(crate::ssh_files::FileError::ConnectionClosed.text());
+            return self.ssh_upload_failed(&name, crate::ssh_files::FileError::ConnectionClosed.text());
         }
         let Some(id) = self.framing(pane).map(|c| c.identity()) else { return };
         let host = if id.hostname.is_empty() { id.host.clone() } else { id.hostname.clone() };
         let (local_file, meta) = match crate::localfs::judge_io(file).and_then(|l| crate::localfs::lstat(&l).map(|m| (l, m))) {
             Ok(found) => found,
-            Err(e) => return fail(&e.to_string()),
+            Err(e) => return self.ssh_upload_failed(&name, &e.to_string()),
         };
         let too_big = || ssh_files::upload_refused("", Some(ssh_files::UPLOAD_MAX + 1)).unwrap_or_default();
         let (data, dest) = if meta.is_dir {
             match local::tree_over(file, ssh_files::UPLOAD_MAX) {
                 Ok(false) => {}
-                Ok(true) => return fail(&too_big()),
-                Err(e) => return fail(&e.to_string()),
+                Ok(true) => return self.ssh_upload_failed(&name, &too_big()),
+                Err(e) => return self.ssh_upload_failed(&name, &e.to_string()),
             }
             match crate::prompted::upload_archive(&[file.to_path_buf()]) {
                 Ok(a) if a.len() as u64 <= ssh_files::UPLOAD_MAX => (a, format!("{}.tgz", to.path)),
-                Ok(_) => return fail(&too_big()),
-                Err(e) => return fail(&e),
+                Ok(_) => return self.ssh_upload_failed(&name, &too_big()),
+                Err(e) => return self.ssh_upload_failed(&name, &e),
             }
         } else if meta.is_file {
             if let Some(why) = ssh_files::upload_refused("", Some(meta.len)) {
-                return fail(&why);
+                return self.ssh_upload_failed(&name, &why);
             }
             // Read whole, but never past the cap even if the file grew since the check.
             let mut data = Vec::new();
             let read = crate::localfs::open(&local_file).and_then(|f| f.take(ssh_files::UPLOAD_MAX + 1).read_to_end(&mut data));
             if let Err(e) = read {
-                return fail(&e.to_string());
+                return self.ssh_upload_failed(&name, &e.to_string());
             }
             if data.len() as u64 > ssh_files::UPLOAD_MAX {
-                return fail(&too_big());
+                return self.ssh_upload_failed(&name, &too_big());
             }
             (data, to.path.clone())
         } else {
-            return fail("Not a regular file");
+            return self.ssh_upload_failed(&name, "Not a regular file");
         };
         let mut l = Local::new(Place::Downloads { temp: std::path::PathBuf::new(), dir: std::path::PathBuf::new() }, pane, &dest, &host, id.username.as_deref());
         l.short_name = name.clone();
@@ -471,13 +477,13 @@ impl App {
             let l = self.ssh_locals.remove(&job).unwrap();
             match result {
                 Ok(_) => {
-                    Self::ssh_notify(&local::upload_finished(&l.short_name), "");
+                    self.ssh_notify(&local::upload_finished(&l.short_name), "");
                     self.transfer_job_ended(job, Ok(None));
                 }
                 Err(why) => {
                     // A transfer the person stopped is Cancelled, not a failure, and says nothing.
                     if !self.transfer_stopping(job) {
-                        Self::ssh_notify(&local::upload_failed(&l.short_name), &why);
+                        self.ssh_notify(&local::upload_failed(&l.short_name), &why);
                     }
                     self.transfer_job_ended(job, Err(why));
                 }
@@ -495,7 +501,7 @@ impl App {
                 // A Download Files item reports to its batch, which notifies once it is over.
                 match &l.place {
                     Place::Temp { batch, .. } => self.ssh_batch_item_ended(*batch, &l.short_name, Err(why)),
-                    Place::Downloads { .. } if !stopped => Self::ssh_notify(&local::download_failed(&l.short_name), &why),
+                    Place::Downloads { .. } if !stopped => self.ssh_notify(&local::download_failed(&l.short_name), &why),
                     Place::Downloads { .. } => {}
                 }
                 return;
@@ -572,12 +578,12 @@ impl App {
         };
         match local::finish(temp, &dest, &l.url()) {
             Ok(path) => {
-                Self::ssh_notify(&local::download_finished(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), "");
+                self.ssh_notify(&local::download_finished(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), "");
                 self.transfer_job_ended(job, Ok(Some(path)));
             }
             Err(why) => {
                 Self::ssh_note_unremoved(&why, temp);
-                Self::ssh_notify(&local::download_failed(&l.short_name), &why);
+                self.ssh_notify(&local::download_failed(&l.short_name), &why);
                 self.transfer_job_ended(job, Err(why));
             }
         }

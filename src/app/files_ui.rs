@@ -371,7 +371,7 @@ impl App {
             }
         }
         match banner {
-            Some(Some(note)) => self.banners.set("downloads", note),
+            Some(Some(note)) => self.banners.set_clearing("downloads", note),
             Some(None) => self.banners.clear("downloads"),
             None => {}
         }

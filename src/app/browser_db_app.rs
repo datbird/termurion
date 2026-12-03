@@ -38,7 +38,7 @@ impl App {
                     // The reason can name a path: the log gets only that it failed.
                     crate::rlog!("browser: the history database could not be opened");
                     self.browser_db_failed = true;
-                    self.banners.set("browser", "The browser's history and bookmarks could not be opened; they are kept in memory for this run.");
+                    self.banners.set_standing("browser", "The browser's history and bookmarks could not be opened; they are kept in memory for this run.", "the store opened in memory for this run");
                 }
             }
         }
@@ -221,7 +221,7 @@ impl App {
         let default = self.store.default_profile();
         let guid = if self.is_browser_profile(default) { Some(default.guid()) } else { self.store.profiles.iter().find(|p| self.is_browser_profile(p)).map(|p| p.guid()) };
         let Some(guid) = guid else {
-            self.banners.set("browser", "There is no Browser profile: make one in Settings > Profiles (Profile type).");
+            self.banners.set_clearing("browser-profile", "There is no Browser profile: make one in Settings > Profiles (Profile type).");
             return;
         };
         self.browser_url_override = Some(url);

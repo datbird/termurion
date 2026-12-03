@@ -1479,9 +1479,12 @@ mod tests {
     /// An automatic log's name always ends in .log, whoever set the template (Settings, an imported
     /// profile, an arrangement, an archive, a program's value): raw shell output is never written
     /// to a name Windows would run (13q final fix 5).
-    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn an_automatic_log_name_always_ends_in_dot_log() {
+        // Windows drive paths: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let home = Path::new(r"C:\Users\u");
         let look = lookup_for(&[("profileName", "Ops"), ("title", "evil.cmd")]);
         for (template, want) in [("x.bat", "x.bat.log"), ("\\(profileName).cmd", "Ops.cmd.log"), ("x.PS1", "x.PS1.log"), ("x", "x.log"), ("x.log", "x.log"), ("x.LOG", "x.LOG"), ("\\(title)", "evil_cmd.log"), ("x.bat.", "x.bat.log"), ("x.lnk ", "x.lnk.log")] {
@@ -1551,9 +1554,12 @@ mod tests {
         move |n: &str| pairs.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string())
     }
 
-    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn auto_log_path_follows_iterm2() {
+        // Windows drive paths: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let pairs = [("creationTimeString", "20260927_150405"), ("profileName", "Default"), ("termid", "w0t0p0.3"), ("iterm2.pid", "1234"), ("autoLogId", "42")];
         let look = lookup_for(&pairs);
         let home = Path::new(r"C:\Users\u");
@@ -1581,6 +1587,45 @@ mod tests {
         for (a, b, c) in [(false, true, true), (true, false, true), (true, true, false), (false, false, false)] {
             assert!(!skip_compact(a, b, c), "{a} {b} {c}");
         }
+    }
+
+    /// The suffix rule on Linux and macOS roots (the Windows spelling is above).
+    #[test]
+    fn an_automatic_log_name_always_ends_in_dot_log_on_unix_roots() {
+        if crate::platform::IS_WINDOWS {
+            return;
+        }
+        let home = Path::new("/home/u");
+        let look = lookup_for(&[("profileName", "Ops"), ("title", "evil.cmd")]);
+        for (template, want) in [("x.bat", "x.bat.log"), ("\\(profileName).cmd", "Ops.cmd.log"), ("x.PS1", "x.PS1.log"), ("x", "x.log"), ("x.log", "x.log"), ("x.LOG", "x.LOG"), ("\\(title)", "evil_cmd.log"), ("x.bat.", "x.bat.log"), ("x.lnk ", "x.lnk.log")] {
+            let path = auto_log_path("/logs", template, &look, home).unwrap();
+            assert_eq!(path, PathBuf::from("/logs").join(want), "{template:?}");
+        }
+        let long = format!("{}.bat", "a".repeat(300));
+        let name = auto_log_path("/logs", &long, &look, home).unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.ends_with(".log") && units(&name) <= MAX_NAME, "{name}");
+    }
+
+    /// A value a program sets is one path segment on Linux and macOS too: it can never move the
+    /// log folder (`../`), start at the root, or add an extension.
+    #[test]
+    fn program_set_values_are_one_path_segment_on_unix_roots() {
+        if crate::platform::IS_WINDOWS {
+            return;
+        }
+        let home = Path::new("/home/u");
+        for (value, segment) in [("../../x", "______x"), ("..\\..\\x", "______x"), ("C:\\Windows", "C__Windows"), ("/x", "_x"), (".hidden", "_hidden"), ("a/../b", "a____b"), ("../../.ssh", "_______ssh")] {
+            let pairs = [("session.name", value)];
+            let p = auto_log_path("/logs/\\(session.name)", "a.log", &lookup_for(&pairs), home).unwrap();
+            assert_eq!(p, PathBuf::from("/logs").join(segment).join("a.log"), "{value:?}");
+            assert!(p.starts_with("/logs") && p.parent().unwrap().parent().unwrap() == Path::new("/logs"), "{p:?} stays in the folder");
+        }
+        let pairs = [("session.name", "x.bat")];
+        let p = auto_log_path("/logs", "\\(session.name)", &lookup_for(&pairs), home).unwrap();
+        assert!(p.extension().is_none_or(|e| !e.eq_ignore_ascii_case("bat")), "{p:?}");
+        let pairs = [("termid", "w0t0p0.3"), ("profileName", "A/B")];
+        let p = auto_log_path("/logs", "\\(termid).\\(profileName).log", &lookup_for(&pairs), home).unwrap();
+        assert_eq!(p, PathBuf::from("/logs").join("w0t0p0.3.A_B.log"));
     }
 
     #[test]
@@ -1611,9 +1656,12 @@ mod tests {
 
     /// A value a program can set is one path segment: it can never move the folder or add an
     /// extension (13p B4's rule, applied to the write).
-    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn program_set_values_are_one_path_segment() {
+        // Windows drive paths: Windows only.
+        if !crate::platform::IS_WINDOWS {
+            return;
+        }
         let home = Path::new(r"C:\Users\u");
         for (value, segment) in [("..\\..\\x", "______x"), ("C:\\Windows", "C__Windows"), ("/x", "_x"), (".hidden", "_hidden"), ("a/../b", "a____b")] {
             let pairs = [("session.name", value)];

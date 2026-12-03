@@ -171,7 +171,7 @@ impl App {
         if errors.is_empty() {
             self.banners.clear(BANNER);
         } else {
-            self.banners.set(BANNER, format!("Effects: {}", errors.join("; ")));
+            self.banners.set_clearing(BANNER, format!("Effects: {}", errors.join("; ")));
         }
         gpu.redraw();
         // Detection skips panes while no effect runs; it starts again now.

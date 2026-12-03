@@ -2,12 +2,6 @@
 # A stale entry (no hit, or a pattern that matches nothing) fails the audit.
 
 
-# Tests that assert Windows path forms or Windows' tar.exe; the code they test is not Windows-only in what it does, but the paths they build are.
-src/session_log.rs:#[cfg(windows)] // test: Windows drive paths  # D:\ and C:\ paths read as one name on Unix
-src/claude_code.rs:#[cfg(windows)] // test: Windows drive paths and backslashes  # drive paths and backslash spellings are Windows facts
-src/chat_input.rs:#[cfg(windows)] // test: Windows drive paths  # drive paths and the Windows separator
-src/chat_view.rs:#[cfg(windows)] // test: Windows drive paths  # the Windows separator in the expected path
-src/app/settings_export_ui.rs:#[cfg(windows)] // test: the export is written by tar.exe  # the export archive is written by Windows' tar.exe; Unix reports it is not available yet
 
 # Test-only cfgs in app files: a Windows-only test or a Windows-only part of a test.
 src/app/adblock_app.rs:#[cfg(windows)] // test: the DACL  # the access list of a saved file is a Windows fact (SDDL)
