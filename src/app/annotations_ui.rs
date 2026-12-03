@@ -149,8 +149,17 @@ impl App {
             if let Some(g) = self.gpu.as_ref() {
                 match NoteWindow::open(event_loop, &g.shared(), "Session Note", &text, false) {
                     Ok(w) => self.note_win = Some((if take_keys { w } else { w.without_focus() }, pane, None)),
-                    Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
+                    Err(e) => {
+                        let mut st = self.session_notes.get(pane);
+                        st.visible = false;
+                        self.session_notes.set(pane, st);
+                        self.banners.set("window", format!("Could not open the window: {e}"));
+                    }
                 }
+            } else if !self.session_notes.reopen.contains(&pane) {
+                // Window surface is not built yet: queue reopen for the next loop turn so state
+                // (`visible: true, collapsed: false`) never disagrees with the missing window.
+                self.session_notes.reopen.push(pane);
             }
             if !take_keys && had_keys {
                 self.bring_forward();
@@ -308,5 +317,17 @@ impl App {
         }
         self.close_note_window();
         self.redraw();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn sync_session_note_queues_reopen_without_gpu_and_rolls_back_on_error() {
+        let src = include_str!("annotations_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let f = &src[src.find("fn sync_session_note(").unwrap()..];
+        let f = &f[..f.find("\n    ///").unwrap()];
+        assert!(f.contains("self.session_notes.reopen.push(pane)"));
+        assert!(f.contains("st.visible = false"));
     }
 }

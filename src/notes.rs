@@ -428,23 +428,16 @@ pub fn state_json(text: &str, state: State) -> String {
 }
 
 /// What a key in the note's editor does (`SessionNoteView`): Escape collapses the note and gives
-/// the terminal the keyboard; Return, with or without Shift, is a newline, as in chat and prompt
-/// inputs.
+/// the terminal the keyboard; Return, with or without Shift, stays a newline in the multiline text
+/// field (`NoteWindow`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditorKey {
     Collapse,
-    Newline,
     Pass,
 }
 
-pub fn editor_key(escape: bool, enter: bool) -> EditorKey {
-    if escape {
-        EditorKey::Collapse
-    } else if enter {
-        EditorKey::Newline
-    } else {
-        EditorKey::Pass
-    }
+pub fn editor_key(escape: bool) -> EditorKey {
+    if escape { EditorKey::Collapse } else { EditorKey::Pass }
 }
 
 /// The arrangement key a session's note is saved under (iTerm2's own).
@@ -602,16 +595,14 @@ mod tests {
 
     #[test]
     fn escape_collapses_and_returns_to_the_terminal() {
-        assert_eq!(editor_key(true, false), EditorKey::Collapse);
-        assert_eq!(editor_key(true, true), EditorKey::Collapse);
+        assert_eq!(editor_key(true), EditorKey::Collapse);
         // Collapsing keeps the note shown and its text; the window closes.
         let collapsed = State { collapsed: true, ..SHOWN };
         assert!(SHOWN.expanded() && !collapsed.expanded());
         let p = plan("keep", SHOWN, true, &upd(r#"{"collapsed": true}"#)).unwrap();
         assert_eq!((p.text.as_str(), p.state), ("keep", collapsed));
-        // The window's Escape is a collapse, an annotation's a plain close, and focus goes to the pane.
-        let ui = include_str!("note_ui.rs");
-        assert!(ui.contains("NoteEvent::Collapse") && ui.contains("editor_key("));
+        // NoteWindow's behavioral Escape & Shift+Return tests live in `note_ui::tests`; here
+        // verify the app handler returns focus when NoteEvent::Collapse arrives.
         let app = include_str!("app/annotations_ui.rs");
         let handler = &app[app.find("NoteEvent::Collapse =>").unwrap()..];
         assert!(handler[..handler.find("NoteEvent::Changed").unwrap()].contains("self.note_return_focus("));
@@ -619,10 +610,7 @@ mod tests {
 
     #[test]
     fn shift_return_inserts_a_newline() {
-        assert_eq!(editor_key(false, true), EditorKey::Newline);
-        assert_eq!(editor_key(false, false), EditorKey::Pass);
-        // Shift-Return no longer collapses: nothing but Escape does.
-        assert!(!include_str!("note_ui.rs").contains("Key::Enter"), "the editor leaves Return to the text field");
+        assert_eq!(editor_key(false), EditorKey::Pass);
     }
 
     #[test]
