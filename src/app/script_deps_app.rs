@@ -282,7 +282,7 @@ impl App {
             (Purpose::Upgraded, None) => return,
         };
         if let Err(e) = edited {
-            self.banners.set_clearing("scripts", e);
+            self.banners.set("scripts", e);
         }
         if shown {
             let at = self.script_deps_state.selected;
@@ -486,7 +486,7 @@ impl App {
             });
             if let Some(text) = written
                 && let Err(e) = std::fs::write(&path, text) {
-                    self.banners.set_clearing("scripts", format!("Could not write {}: {e}", path.display()));
+                    self.banners.set("scripts", format!("Could not write {}: {e}", path.display()));
                 }
         }
         self.deps_refresh(container);

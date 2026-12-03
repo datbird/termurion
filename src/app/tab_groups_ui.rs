@@ -518,7 +518,7 @@ impl App {
                     tab.group = None;
                     self.pending_windows.push(windows_ui::NewWindow::Tab(tab));
                 }
-                Err(e) => self.banners.set_clearing("arrangement", format!("Could not duplicate the tab: {e}")),
+                Err(e) => self.banners.set("arrangement", format!("Could not duplicate the tab: {e}")),
             }
             return self.redraw();
         }
@@ -565,7 +565,7 @@ impl App {
         let tab = match self.build_tab(&value, None, false, false) {
             Ok(t) => t,
             Err(e) => {
-                self.banners.set_clearing("arrangement", format!("Could not duplicate the tab: {e}"));
+                self.banners.set("arrangement", format!("Could not duplicate the tab: {e}"));
                 return None;
             }
         };

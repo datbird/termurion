@@ -788,7 +788,7 @@ impl App {
                 0 => self.import_path(path, true),
                 2 => {
                     if let Err(e) = super::scripts_app::recycle(&path) {
-                        self.banners.set_clearing("scripts", e);
+                        self.banners.set("scripts", e);
                     }
                 }
                 _ => {}

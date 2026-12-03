@@ -394,7 +394,7 @@ impl App {
     pub(super) fn reveal_path(&mut self, path: &Path) {
         let text = path.to_string_lossy();
         if let Err(e) = crate::platform::shell_open::reveal(&text) {
-            self.banners.set_clearing("scripts", format!("Could not show {text}: {e}"));
+            self.banners.set("scripts", format!("Could not show {text}: {e}"));
         }
     }
 
@@ -665,7 +665,7 @@ impl App {
             }
         };
         if let Err(e) = sn::write_files(&files) {
-            return self.banners.set_clearing("scripts", e);
+            return self.banners.set("scripts", e);
         }
         if let Some(scanner) = &self.scripts_scan {
             scanner.rescan();
@@ -1389,7 +1389,7 @@ impl App {
             Ok(None) => {}
             Ok(Some(location)) => {
                 if trash && let Err(e) = recycle(&source) {
-                    self.banners.set_clearing("scripts", e);
+                    self.banners.set("scripts", e);
                 }
                 let ask = ask(sa::IMPORTED_TITLE, "", &[ok, sa::LAUNCH], None, warnings::Kind::Persistent, Then::ImportDone(location));
                 self.ask_scripts(ask);

@@ -1912,8 +1912,9 @@ impl Screen {
                 if host.is_some() {
                     self.set_shell_var(|s| &mut s.machine_id, token);
                 }
-                let kept = host.or_else(|| self.shell().host.clone());
-                self.set_shell_var(|s| &mut s.host, kept);
+                if host.is_some() {
+                    self.set_shell_var(|s| &mut s.host, host);
+                }
                 if !path.is_empty() {
                     self.set_shell_var(|s| &mut s.cwd, Some(path));
                 }

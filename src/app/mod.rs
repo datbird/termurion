@@ -614,6 +614,9 @@ impl App {
         changed |= !exited_now.is_empty();
         self.menus_dirty |= !exited_now.is_empty();
         self.check_coprocesses();
+        if self.panes.values_mut().fold(false, |d, p| p.take_error_dirty() | d) {
+            self.redraw();
+        }
         if changed {
             // An exit shows in the tab bar: a held pane's end draws through the pacer too.
             for id in exited_now {
@@ -5560,13 +5563,21 @@ impl App {
         self.tools_changed();
         match self.save_store() {
             Ok(()) => {
+                let mut changed = self.banners.has("save");
                 self.banners.clear("save");
                 // A Browser profile was made: the bar telling to make one has nothing left to say.
                 if self.banners.has("browser-profile") && self.store.profiles.iter().any(|p| self.is_browser_profile(p)) {
                     self.banners.clear("browser-profile");
+                    changed = true;
+                }
+                if changed {
+                    self.redraw();
                 }
             }
-            Err(e) => self.banners.set_clearing("save", format!("Could not save settings: {e}")),
+            Err(e) => {
+                self.banners.set_clearing("save", format!("Could not save settings: {e}"));
+                self.redraw();
+            }
         }
         self.prefs_changed();
     }
@@ -8844,6 +8855,9 @@ impl ApplicationHandler<UserEvent> for App {
         let layout_due = self.gpu.as_ref().and_then(|g| g.layout).map(|p| p.at + STALE_RESIZE);
         let fx_due = self.tick_fx_profiles();
         let fx_frame_due = self.fx_frame_tick();
+        if self.panes.values_mut().fold(false, |d, p| p.take_error_dirty() | d) {
+            self.redraw();
+        }
         // Unread output: the next slice runs at once, not at the next event.
         if self.parse_owed {
             self.pump_panes(event_loop);
@@ -9978,6 +9992,110 @@ pub(crate) fn apply_row_switch(renderer: &mut Renderer, globals: &Globals) {
     renderer.set_row_instances(globals.bool("RedrawOnlyChangedRows"));
 }
 
+/// How a banner goes away on its own. Each `set` call declares it, so no banner is put up that
+/// only a restart or a hunt for the cause can clear; the close box on the bar
+/// (`Banners::dismiss`) works on all of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Resolve {
+    /// One action failed or reported (`set`): it goes on the next key or click after it was drawn.
+    Once,
+    /// A condition (`set_clearing`): the code that raised it calls `clear(slot)` when it no longer
+    /// holds. A test finds that call for every such slot.
+    Clears,
+    /// A condition nothing in this session can end (`set_standing`, with the reason): it stays
+    /// until the person closes it.
+    Stands,
+}
+
+struct Banner {
+    text: String,
+    rule: Resolve,
+    /// Set when a frame drew it, so a key or click before that cannot take it unread.
+    drawn: std::cell::Cell<bool>,
+}
+
+/// Messages in the banner, one slot per source, so one message cannot hide another
+/// and a fixed problem can clear its own slot.
+#[derive(Default)]
+struct Banners {
+    slots: std::collections::BTreeMap<&'static str, Banner>,
+}
+
+impl Banners {
+    fn put(&mut self, slot: &'static str, text: impl Into<String>, rule: Resolve) {
+        self.slots.insert(slot, Banner { text: text.into(), rule, drawn: std::cell::Cell::new(false) });
+    }
+
+    /// A one-shot report: goes on the next key or click once it was seen.
+    fn set(&mut self, slot: &'static str, text: impl Into<String>) {
+        self.put(slot, text, Resolve::Once);
+    }
+
+    /// A condition whose raiser calls `clear(slot)` when it is gone.
+    fn set_clearing(&mut self, slot: &'static str, text: impl Into<String>) {
+        self.put(slot, text, Resolve::Clears);
+    }
+
+    /// A condition for the whole session; `why` says why nothing here can end it.
+    fn set_standing(&mut self, slot: &'static str, text: impl Into<String>, why: &'static str) {
+        debug_assert!(!why.trim().is_empty(), "a standing banner says why it stands");
+        self.put(slot, text, Resolve::Stands);
+    }
+
+    fn has(&self, slot: &'static str) -> bool {
+        self.slots.contains_key(slot)
+    }
+
+    fn clear(&mut self, slot: &'static str) {
+        self.slots.remove(slot);
+    }
+
+    fn text(&self) -> Option<String> {
+        (!self.slots.is_empty()).then(|| self.slots.values().map(|b| b.text.as_str()).collect::<Vec<_>>().join("  |  "))
+    }
+
+    /// The text for the frame that draws it: marks every slot as seen.
+    fn draw_text(&self) -> Option<String> {
+        self.slots.values().for_each(|b| b.drawn.set(true));
+        self.text()
+    }
+
+    /// A notification attempt's result: the failure shows, a shown one clears it. True when
+    /// visibility or text changed.
+    fn notify_result(&mut self, r: &Result<(), String>) -> bool {
+        match r {
+            Ok(()) => {
+                let had = self.has("notify");
+                self.clear("notify");
+                had
+            }
+            Err(e) => {
+                let text = format!("Could not show a notification: {e}");
+                let changed = self.slots.get("notify").is_none_or(|b| b.text != text || b.rule != Resolve::Clears);
+                self.set_clearing("notify", text);
+                changed
+            }
+        }
+    }
+
+    /// The close box: every banner goes. True when there was one.
+    fn dismiss(&mut self) -> bool {
+        let any = !self.slots.is_empty();
+        self.slots.clear();
+        any
+    }
+
+    /// A key or click: the one-shot banners already seen go. True when one did.
+    fn input(&mut self) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let before = self.slots.len();
+        self.slots.retain(|_, b| !(b.rule == Resolve::Once && b.drawn.get()));
+        self.slots.len() != before
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10875,100 +10993,6 @@ mod tests {
     }
 }
 
-/// How a banner goes away on its own. Each `set` call declares it, so no banner is put up that
-/// only a restart or a hunt for the cause can clear; the close box on the bar
-/// (`Banners::dismiss`) works on all of them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Resolve {
-    /// One action failed or reported (`set`): it goes on the next key or click after it was drawn.
-    Once,
-    /// A condition (`set_clearing`): the code that raised it calls `clear(slot)` when it no longer
-    /// holds. A test finds that call for every such slot.
-    Clears,
-    /// A condition nothing in this session can end (`set_standing`, with the reason): it stays
-    /// until the person closes it.
-    Stands,
-}
-
-struct Banner {
-    text: String,
-    rule: Resolve,
-    /// Set when a frame drew it, so a key or click before that cannot take it unread.
-    drawn: std::cell::Cell<bool>,
-}
-
-/// Messages in the banner, one slot per source, so one message cannot hide another
-/// and a fixed problem can clear its own slot.
-#[derive(Default)]
-struct Banners {
-    slots: std::collections::BTreeMap<&'static str, Banner>,
-}
-
-impl Banners {
-    fn put(&mut self, slot: &'static str, text: impl Into<String>, rule: Resolve) {
-        self.slots.insert(slot, Banner { text: text.into(), rule, drawn: std::cell::Cell::new(false) });
-    }
-
-    /// A one-shot report: goes on the next key or click once it was seen.
-    fn set(&mut self, slot: &'static str, text: impl Into<String>) {
-        self.put(slot, text, Resolve::Once);
-    }
-
-    /// A condition whose raiser calls `clear(slot)` when it is gone.
-    fn set_clearing(&mut self, slot: &'static str, text: impl Into<String>) {
-        self.put(slot, text, Resolve::Clears);
-    }
-
-    /// A condition for the whole session; `why` says why nothing here can end it.
-    fn set_standing(&mut self, slot: &'static str, text: impl Into<String>, why: &'static str) {
-        debug_assert!(!why.trim().is_empty(), "a standing banner says why it stands");
-        self.put(slot, text, Resolve::Stands);
-    }
-
-    fn has(&self, slot: &'static str) -> bool {
-        self.slots.contains_key(slot)
-    }
-
-    fn clear(&mut self, slot: &'static str) {
-        self.slots.remove(slot);
-    }
-
-    fn text(&self) -> Option<String> {
-        (!self.slots.is_empty()).then(|| self.slots.values().map(|b| b.text.as_str()).collect::<Vec<_>>().join("  |  "))
-    }
-
-    /// The text for the frame that draws it: marks every slot as seen.
-    fn draw_text(&self) -> Option<String> {
-        self.slots.values().for_each(|b| b.drawn.set(true));
-        self.text()
-    }
-
-    /// A notification attempt's result: the failure shows, a shown one clears it.
-    fn notify_result(&mut self, r: &Result<(), String>) {
-        match r {
-            Ok(()) => self.clear("notify"),
-            Err(e) => self.set_clearing("notify", format!("Could not show a notification: {e}")),
-        }
-    }
-
-    /// The close box: every banner goes. True when there was one.
-    fn dismiss(&mut self) -> bool {
-        let any = !self.slots.is_empty();
-        self.slots.clear();
-        any
-    }
-
-    /// A key or click: the one-shot banners already seen go. True when one did.
-    fn input(&mut self) -> bool {
-        if self.slots.is_empty() {
-            return false;
-        }
-        let before = self.slots.len();
-        self.slots.retain(|_, b| !(b.rule == Resolve::Once && b.drawn.get()));
-        self.slots.len() != before
-    }
-}
-
 #[cfg(test)]
 mod banner_tests {
     use super::*;
@@ -11027,9 +11051,7 @@ mod banner_tests {
                     dirs.push(p);
                 } else if p.extension().is_some_and(|x| x == "rs") {
                     let text = std::fs::read_to_string(&p).unwrap();
-                    // mod.rs holds the Banners code after its first test module: cut at the banner tests.
-                    let marker = if p.ends_with("app/mod.rs") { "\n#[cfg(test)]\nmod banner_tests" } else { "\n#[cfg(test)]" };
-                    let live = text.split(marker).next().unwrap_or("").to_string();
+                    let live = text.split("\n#[cfg(test)]").next().unwrap_or("").to_string();
                     found.push((p.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"), live));
                 }
             }
@@ -11112,11 +11134,13 @@ mod banner_tests {
     #[test]
     fn the_notification_banner_clears_when_one_shows() {
         let mut b = Banners::default();
-        b.notify_result(&Err("Notifications are turned off for Termurion in System Settings".into()));
+        assert!(!b.notify_result(&Ok(())), "clearing an absent notify slot changes nothing");
+        assert!(b.notify_result(&Err("Notifications are turned off for Termurion in System Settings".into())));
+        assert!(!b.notify_result(&Err("Notifications are turned off for Termurion in System Settings".into())), "same error needs no extra redraw");
         assert!(b.text().unwrap().starts_with("Could not show a notification: Notifications are turned off"));
         b.draw_text();
         assert!(!b.input(), "a key does not clear it: the cause is still there");
-        b.notify_result(&Ok(()));
+        assert!(b.notify_result(&Ok(())));
         assert_eq!(b.text(), None);
     }
 

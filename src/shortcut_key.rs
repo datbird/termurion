@@ -150,13 +150,14 @@ const EXTRAS: &[Extra] = &[
     ex(OptionShift, Up, CS, F(8)),
     ex(OptionShift, Char('l'), CS, F(9)),
     ex(OptionShift, Char('p'), CS, F(10)),
-    // Session, broadcast, AI and windows: Shift+Alt+F1 to F9.
+    // Session, broadcast, AI and windows: Shift+Alt+F1 to F5, F7, F8 (F6 is GNOME's window-group
+    // cycle, so Bury Session uses Shift+Alt+').
     ex(OptionShift, Char('i'), SA, F(1)),
     ex(All, Char('i'), SA, F(2)),
     ex(OptionShift, Char('y'), SA, F(3)),
     ex(OptionShift, Char('.'), SA, F(4)),
     ex(OptionShift, Char('r'), SA, F(5)),
-    ex(OptionShift, Char('b'), SA, F(6)),
+    ex(OptionShift, Char('b'), SA, Char('\'')),
     ex(CtrlShiftRest, Char('y'), SA, F(7)),
     ex(OptionShift, Char('c'), SA, F(8)),
     // View > Show Clippings (Shift+Alt+Cmd+G). Alt+Shift+G is Show Session Note's; the F keys are
@@ -1001,18 +1002,14 @@ mod tests {
             (SA, Char('\t')),
             (CSA, Char('\t')),
         ];
-        // Known and older than this check: Shift+Alt+F6 is GNOME's reverse window-group cycle and
-        // is still the press of the 'b' chord (rest OptionShift).
-        let known = [(Rest::OptionShift, Char('b'))];
         for e in EXTRAS {
-            if known.contains(&(e.rest, e.key.clone())) {
-                continue;
-            }
             assert!(!grabbed.contains(&(e.held, e.press.clone())), "{:?} {:?} is pressed as a key the desktop grabs", e.rest, e.key);
         }
-        for n in 1..=12u8 {
-            for e in EXTRAS {
-                assert!(!(e.held == CA && e.press == F(n)), "Ctrl+Alt+F{n} switches the console");
+        if cfg!(target_os = "linux") {
+            for n in 1..=12u8 {
+                for e in EXTRAS {
+                    assert!(!(e.held == CA && e.press == F(n)), "Ctrl+Alt+F{n} switches the console");
+                }
             }
         }
     }

@@ -258,6 +258,9 @@ fn status() -> Option<UNAuthorizationStatus> {
 
 /// Whether notifications are allowed now (authorized, provisional or ephemeral).
 pub fn permission_granted() -> bool {
+    if !has_bundle() {
+        return false;
+    }
     matches!(status(), Some(UNAuthorizationStatus::Authorized | UNAuthorizationStatus::Provisional | UNAuthorizationStatus::Ephemeral))
 }
 
@@ -312,6 +315,12 @@ mod tests {
         let e = show_with("t", "b", false).unwrap_err();
         assert!(e.contains("Termurion.app"), "{e}");
         assert_eq!(shown_count(), 0);
+    }
+
+    #[test]
+    fn permission_granted_returns_false_outside_the_bundle() {
+        assert!(!has_bundle());
+        assert!(!permission_granted());
     }
 
     fn item(n: usize) -> Item {

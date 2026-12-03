@@ -159,10 +159,10 @@ impl App {
                         match std::fs::write(&path, stderr) {
                             Ok(()) => {
                                 if let Err(e) = std::process::Command::new("notepad.exe").arg(&path).spawn() {
-                                    self.banners.set_clearing("coprocess", format!("Could not open {}: {e}", path.display()));
+                                    self.banners.set("coprocess", format!("Could not open {}: {e}", path.display()));
                                 }
                             }
-                            Err(e) => self.banners.set_clearing("coprocess", format!("Could not write {}: {e}", path.display())),
+                            Err(e) => self.banners.set("coprocess", format!("Could not write {}: {e}", path.display())),
                         }
                     }
                     Some("Ignore Errors from This Command") => {

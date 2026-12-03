@@ -429,6 +429,7 @@ pub struct Pane {
     pty: Option<Io>,
     pub exited: Option<u32>,
     pub error: Option<String>,
+    error_dirty: bool,
     /// The Guid of the profile this pane runs.
     pub profile: String,
     /// The command line the pane started with (its profile's or an override), for the tab
@@ -1034,18 +1035,16 @@ impl Pane {
     /// A forced repaint: the pty one column wider, then back (a reattach whose output was
     /// cut short, or an adopted orphan).
     pub fn jiggle(&mut self) {
-        if self.exited.is_some() {
+        if self.exited.is_some() || self.pty.is_none() {
             return;
         }
         let (cols, rows) = self.screen_size();
         let (cols, rows) = (cols as u16, rows as u16);
-        if let Some(io) = &self.pty {
-            for (c, r) in crate::reattach::jiggle(cols, rows) {
-                #[cfg(test)]
-                self.resizes_for_test.push((c, r));
-                if let Err(e) = io.resize(c, r) {
-                    self.error = Some(e);
-                }
+        for (c, r) in crate::reattach::jiggle(cols, rows) {
+            #[cfg(test)]
+            self.resizes_for_test.push((c, r));
+            if let Some(r) = self.pty.as_ref().map(|io| io.resize(c, r)) {
+                self.pty_result(r);
             }
         }
     }
@@ -1136,7 +1135,7 @@ impl Pane {
     fn with(id: PaneId, pty: Option<Io>, cols: u16, rows: u16) -> Pane {
         let mut screen = Screen::new(cols as usize, rows as usize);
         screen.pty_backed = pty.is_some();
-        Pane { id, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: new_session_guid(), stable_id: crate::stable_id::generate(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(screen)), pty, exited: None, error: None, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::now(), created_at: Instant::now(), auto_log_id: new_auto_log_id(), hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() }
+        Pane { id, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: new_session_guid(), stable_id: crate::stable_id::generate(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(screen)), pty, exited: None, error: None, error_dirty: false, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::now(), created_at: Instant::now(), auto_log_id: new_auto_log_id(), hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() }
     }
 
     /// Feeds all waiting output into the screen. Returns true if anything changed.
@@ -2697,13 +2696,28 @@ impl Pane {
         self.write_pty(bytes);
     }
 
+    /// True when this pane's error bar appeared, changed, or cleared since the last check.
+    pub fn take_error_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.error_dirty)
+    }
+
     /// What a pty call said: a failure is the pane's red error, and the same pty working again
     /// clears it.
-    fn pty_result(&mut self, r: Result<(), String>) {
+    fn pty_result(&mut self, r: Result<(), String>) -> bool {
         match r {
-            Err(e) => self.error = Some(e),
-            Ok(()) if self.error.is_some() => self.error = None,
-            Ok(()) => {}
+            Err(e) => {
+                if self.error.as_deref() != Some(e.as_str()) {
+                    self.error = Some(e);
+                    self.error_dirty = true;
+                }
+                false
+            }
+            Ok(()) => {
+                if self.error.take().is_some() {
+                    self.error_dirty = true;
+                }
+                true
+            }
         }
     }
 
@@ -2715,15 +2729,7 @@ impl Pane {
         // Reports the parse thread made go first: they answer output read before these bytes.
         self.flush_thread_replies();
         if let Some(pty) = &self.pty {
-            match pty.write(bytes) {
-                Err(e) => {
-                    self.error = Some(e);
-                    return false;
-                }
-                // The session takes input again: its red bar has nothing left to say.
-                Ok(_) if self.error.is_some() => self.error = None,
-                Ok(_) => {}
-            }
+            return self.pty_result(pty.write(bytes));
         }
         true
     }
@@ -4598,7 +4604,7 @@ mod tests {
 
     #[test]
     fn gateway_panes_take_no_input() {
-        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(Screen::new(10, 4))), pty: None, exited: None, error: None, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
+        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(Screen::new(10, 4))), pty: None, exited: None, error: None, error_dirty: false, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
         p.buffer.on = true;
         p.input(b"a");
         p.gateway = true;
@@ -4611,7 +4617,7 @@ mod tests {
         // During a replay iTerm2's tab shows the task-less synthetic session, so nothing
         // the user sends reaches the live shell; the live session's own writes (a
         // trigger's Send Text) still do.
-        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(Screen::new(10, 4))), pty: None, exited: None, error: None, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
+        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(Screen::new(10, 4))), pty: None, exited: None, error: None, error_dirty: false, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
         p.buffer.on = true;
         p.input(b"a");
         p.replay = Some(replay::Replay { decoder: None, read_only: false });
@@ -4626,7 +4632,7 @@ mod tests {
     fn frozen_pane_keeps_its_copy() {
         let mut own = Screen::new(10, 4);
         own.feed(b"live");
-        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(own)), pty: None, exited: None, error: None, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
+        let mut p = Pane { id: 1, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: String::new(), stable_id: String::new(), cell: crate::screen_cell::ScreenCell::new(crate::screen_cell::ParseState::new(own)), pty: None, exited: None, error: None, error_dirty: false, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: Default::default(), motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::UNIX_EPOCH, created_at: Instant::now(), auto_log_id: 0, hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() };
         let mut snap = Screen::new(10, 4);
         snap.feed(b"frozen");
         p.freeze(snap);
@@ -4829,7 +4835,7 @@ mod tests {
     #[test]
     fn relaunch_takes_every_shell_field_from_the_fresh_pane() {
         fn classify(p: &Pane) {
-            let Pane { id: _, needs_forced_layout: _, activity: _, locked: _, pinned_width: _, session_guid: _, stable_id: _, cell: _, pty: _, exited: _, error: _, profile: _, command: _, session_note: _, buffer: _, frozen: _, coprocess: _, co_out: _, co_end: _, tmux_q: _, ssh_q: _, conductor: _, ssh_registry_out: _, ssh_answers: _, ssh_files_out: _, ssh_search_out: _, ssh_clock: _, ssh_held: _, pending_jumps: _, screen_filter: _, gateway: _, tmux_size: _, last_newline: _, composer: _, dvr: _, replay_at: _, held: _, held_until: _, replay: _, no_focus_reports: _, password_input: _, secure_input: _, cookie: _, inline_paused: _, frustration: _, wheel: _, arrangement: _, ssh: _, motion: _, last_user_input: _, ended: _, created: _, created_at: _, auto_log_id: _, hold_open: _, survivors: _, exit_seen: _, exit_unread: _, exit_pid: _,
+            let Pane { id: _, needs_forced_layout: _, activity: _, locked: _, pinned_width: _, session_guid: _, stable_id: _, cell: _, pty: _, exited: _, error: _, error_dirty: _, profile: _, command: _, session_note: _, buffer: _, frozen: _, coprocess: _, co_out: _, co_end: _, tmux_q: _, ssh_q: _, conductor: _, ssh_registry_out: _, ssh_answers: _, ssh_files_out: _, ssh_search_out: _, ssh_clock: _, ssh_held: _, pending_jumps: _, screen_filter: _, gateway: _, tmux_size: _, last_newline: _, composer: _, dvr: _, replay_at: _, held: _, held_until: _, replay: _, no_focus_reports: _, password_input: _, secure_input: _, cookie: _, inline_paused: _, frustration: _, wheel: _, arrangement: _, ssh: _, motion: _, last_user_input: _, ended: _, created: _, created_at: _, auto_log_id: _, hold_open: _, survivors: _, exit_seen: _, exit_unread: _, exit_pid: _,
                 // 13p, all from the fresh pane (the merge's classification): Initial Text's state (a
                 // restarted SSH shell types once after its own login, S2), the idle time (read
                 // again by apply_session_start, S4), the progress bar's animation (a restart
@@ -6532,5 +6538,23 @@ mod tests {
         p.own_mut().feed(b"\x1b[8l");
         assert!(p.own().bidi_explicit);
         assert_eq!(p.own_mut().feed(b"\x1b[8$p"), b"\x1b[8;2$y");
+    }
+
+    #[test]
+    fn pty_result_and_jiggle_track_error_dirty() {
+        let mut p = Pane::chunked_for_test(1, vec![]);
+        assert!(!p.pty_result(Err("broken".into())));
+        assert_eq!(p.error.as_deref(), Some("broken"));
+        assert!(p.take_error_dirty());
+        assert!(!p.take_error_dirty());
+        assert!(!p.pty_result(Err("broken".into())));
+        assert!(!p.take_error_dirty(), "same error needs no extra redraw");
+        p.jiggle();
+        assert_eq!(p.error, None, "jiggle clears a stale pane error on Ok");
+        assert!(p.take_error_dirty());
+        p.error = Some("write err".into());
+        assert!(p.write_pty(b"hi"));
+        assert_eq!(p.error, None);
+        assert!(p.take_error_dirty());
     }
 }

@@ -1914,6 +1914,10 @@ impl App {
             self.banners.set_clearing("install", format!("Could not save {}: {e}", path.display()));
             return None;
         }
+        if self.banners.has("install") {
+            self.banners.clear("install");
+            self.redraw();
+        }
         Some(pwsh_install_command(&path))
     }
 }

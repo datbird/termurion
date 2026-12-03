@@ -255,7 +255,7 @@ impl App {
             }
         });
         let Some(window) = window else {
-            self.banners.set_clearing("arrangement", failed.unwrap_or_else(|| "Could not restore the closed session".to_string()));
+            self.banners.set("arrangement", failed.unwrap_or_else(|| "Could not restore the closed session".to_string()));
             return self.redraw();
         };
         // Through the same gate Restore Archive uses (a downloaded file asks first).

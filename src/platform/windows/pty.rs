@@ -1340,7 +1340,18 @@ pub(crate) mod tests {
     fn a_flood_waits_at_the_budget() {
         let p = spawn(&shipped(), FLOOD, 80, 24).unwrap();
         wait_full(&p);
-        std::thread::sleep(Duration::from_millis(500));
+        // After PTY_BUDGET fills, cmd.exe can still fill the 1 MiB kernel OUT_PIPE before blocking.
+        let end = Instant::now() + secs(5);
+        let mut last = cpu(p.process);
+        loop {
+            std::thread::sleep(Duration::from_millis(200));
+            let now = cpu(p.process);
+            if now - last < Duration::from_millis(30) {
+                break;
+            }
+            last = now;
+            assert!(Instant::now() < end, "the flood did not block within 5 s");
+        }
         // The flood itself stops: were OpenConsole to buffer its output instead, cmd would
         // keep running and the memory would only move there.
         let before = cpu(p.process);

@@ -47,7 +47,9 @@ impl App {
     /// notification that shows clears it (permission turned on again, say).
     pub(super) fn show_notification(&mut self, title: &str, body: &str, silent: bool) -> Result<(), String> {
         let r = crate::platform::notify::show_with(title, body, silent);
-        self.banners.notify_result(&r);
+        if self.banners.notify_result(&r) {
+            self.redraw();
+        }
         r
     }
 

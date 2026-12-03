@@ -44,7 +44,11 @@ fn fetch_with_shell(shell: &str) -> Option<String> {
     cmd.args(shell_arguments(shell, RunMode::LoginInteractive, &fetch_script(&marker)));
     // No terminal: stdin is empty and the startup files' own output and complaints go nowhere.
     cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
-    cmd.process_group(0);
+    // SAFETY: `setsid` is async-signal-safe, creates a new session and process group (`pgid == pid`),
+    // and detaches the interactive shell from the parent's controlling terminal.
+    unsafe {
+        cmd.pre_exec(|| if libc::setsid() == -1 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+    }
     let mut child = super::unix::pty::spawn_gated(|| cmd.spawn()).ok()?;
     let mut out = child.stdout.take()?;
     // The output is read into a shared buffer as it arrives. A background program the startup
@@ -74,7 +78,7 @@ fn fetch_with_shell(shell: &str) -> Option<String> {
         }
     };
     if !finished {
-        // SAFETY: `pid` is the child's own process group (`process_group(0)`), and it has not been
+        // SAFETY: `pid` is the child's own process group (`setsid()`), and it has not been
         // reaped, so the id cannot belong to another process.
         unsafe { libc::kill(-pid, libc::SIGKILL) };
         let _ = child.kill();
