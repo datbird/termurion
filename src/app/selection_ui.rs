@@ -335,9 +335,7 @@ impl App {
         // The key turned off (Settings): no command stays selected (`textViewReloadSelectedCommand`).
         if !self.globals.bool("ClickToSelectCommand") && self.panes.values().any(|p| p.selected_command.is_some()) {
             // An open Find bar looks at the whole buffer again.
-            for id in clear_selected_commands(&mut self.panes) {
-                self.find_range_changed(id);
-            }
+            self.clear_all_selected_commands();
             self.redraw();
         }
         let (due, pane, row) = self.command_click?;
@@ -385,14 +383,19 @@ impl App {
         self.redraw();
     }
 
+    /// Clears every pane's selected command and updates any open Find bar over it.
+    pub(super) fn clear_all_selected_commands(&mut self) {
+        for id in clear_selected_commands(&mut self.panes) {
+            self.find_range_changed(id);
+        }
+    }
+
     /// "Click here to disable this feature.", and the Disable Command Selection menu item: the
     /// key goes off and no pane keeps a selected command (P16).
     pub(super) fn disable_command_selection(&mut self) {
         self.globals.set("ClickToSelectCommand", toml::Value::Boolean(false));
         self.save_globals();
-        for id in clear_selected_commands(&mut self.panes) {
-            self.find_range_changed(id);
-        }
+        self.clear_all_selected_commands();
         self.command_info = None;
         self.redraw();
     }
@@ -1259,8 +1262,10 @@ mod tests {
         let (key_read, key_set, shown) = (select.find("!self.globals.bool(INFO_SHOWN_KEY)").unwrap(), select.find("self.globals.set(INFO_SHOWN_KEY").unwrap(), select.find("self.command_info = Some(").unwrap());
         assert!(key_read < key_set && key_set < shown);
         assert_eq!(INFO_SHOWN_KEY, "NoSyncUserHasSelectedCommand");
+        let clear_fn = &src[src.find("pub(super) fn clear_all_selected_commands").unwrap()..src.find("pub(super) fn disable_command_selection").unwrap()];
+        assert!(clear_fn.contains("clear_selected_commands(&mut self.panes)") && clear_fn.contains("self.find_range_changed(id)"));
         let off = &src[src.find("pub(super) fn disable_command_selection").unwrap()..src.find("pub(super) fn command_info_press").unwrap()];
-        assert!(off.contains("\"ClickToSelectCommand\"") && off.contains("clear_selected_commands(&mut self.panes)") && off.contains("self.command_info = None"));
+        assert!(off.contains("\"ClickToSelectCommand\"") && off.contains("self.clear_all_selected_commands()") && off.contains("self.command_info = None"));
         assert!(include_str!("cmdbuttons_ui.rs").contains("cmdbuttons::DISABLE_SELECTION => self.disable_command_selection(),"));
         let press = &src[src.find("pub(super) fn command_info_press").unwrap()..src.find("pub(super) fn draw_command_info").unwrap()];
         assert!(press.contains("link.is_some_and(|r| r.contains(x, y))") && press.contains("self.command_info = None"));
@@ -1277,6 +1282,6 @@ mod tests {
     fn the_key_off_drops_the_selection() {
         let src = include_str!("selection_ui.rs");
         let tick = &src[src.find("pub(super) fn command_click_tick").unwrap()..src.find("pub(super) fn select_command_at").unwrap()];
-        assert!(tick.contains("!self.globals.bool(\"ClickToSelectCommand\")") && tick.contains("clear_selected_commands(&mut self.panes)"));
+        assert!(tick.contains("!self.globals.bool(\"ClickToSelectCommand\")") && tick.contains("self.clear_all_selected_commands()"));
     }
 }

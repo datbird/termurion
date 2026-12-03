@@ -1464,6 +1464,10 @@ mod tests {
         assert_eq!(p.selected_command, None);
         search_pane(p, &mut f, find::Mode::SmartCase, true, true);
         assert_eq!(f.results.matches.iter().map(|m| m.start.row).collect::<Vec<_>>(), [1, 4, 8], "the whole buffer");
+        // Both selection-clear paths go through the helper that re-runs find_range_changed.
+        let sel = include_str!("selection_ui.rs");
+        let helper = &sel[sel.find("fn clear_all_selected_commands").unwrap()..sel.find("fn disable_command_selection").unwrap()];
+        assert!(helper.find("clear_selected_commands(&mut self.panes)").unwrap() < helper.find("self.find_range_changed(id)").unwrap());
     }
 
     /// 1429bf528: a click that selects a command re-runs the search quietly: the view stays where

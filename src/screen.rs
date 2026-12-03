@@ -2506,7 +2506,7 @@ impl Screen {
         let caption = {
             let g = self.term.primary_grid();
             let last_text = (0..g.columns()).map(|c| g[Line(last)][Column(c)].c).collect::<String>();
-            crate::fold::summary(&g[Line(first)], last_text.trim_start(), (last - first + 1 - 2) as usize, g.columns())
+            crate::fold::summary(&g[Line(first)], &last_text, (last - first + 1 - 2) as usize, g.columns())
         };
         let Some(fold) = self.fold_with(first, last, FoldLine::Row(caption)) else { return false };
         let g = self.term.primary_grid_mut();
