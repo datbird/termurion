@@ -1216,9 +1216,9 @@ impl App {
                     continue;
                 }
                 let (title, body) = status_tool::notify_text(&self.session_label(*pane).0, text);
-                match crate::platform::notify::show_with(&title, &body, self.globals.bool("SilentUserNotifications")) {
+                match self.show_notification(&title, &body, self.globals.bool("SilentUserNotifications")) {
                     Ok(()) => self.notified_pane(*pane),
-                    Err(e) => self.banners.set("notify", format!("Could not show a notification: {e}")),
+                    Err(_) => {}
                 }
             }
         }

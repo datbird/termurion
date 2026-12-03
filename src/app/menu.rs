@@ -920,7 +920,9 @@ impl App {
         if self.composer_chord(chord) {
             return;
         }
-        self.banners.clear("action");
+        if self.banners.input() {
+            self.redraw();
+        }
         self.dispatch(crate::keyroute::press_from_chord(chord), None, None, Some(chord), event_loop);
     }
 

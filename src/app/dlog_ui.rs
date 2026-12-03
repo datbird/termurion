@@ -85,13 +85,13 @@ impl App {
             return;
         }
         self.debug_notice_shown = true;
-        match crate::platform::notify::show_with(dlog::AUTO_TITLE, dlog::AUTO_DETAIL, self.globals.bool("SilentUserNotifications")) {
+        match self.show_notification(dlog::AUTO_TITLE, dlog::AUTO_DETAIL, self.globals.bool("SilentUserNotifications")) {
             Ok(()) => {
                 self.last_notified_debug = Some(crate::platform::notify::shown_count());
                 self.last_notified = None;
                 self.last_notified_script = None;
             }
-            Err(e) => self.banners.set("notify", format!("Could not show a notification: {e}")),
+            Err(_) => {}
         }
         self.start_debug_logging();
     }

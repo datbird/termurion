@@ -43,6 +43,14 @@ impl App {
         (name, tab)
     }
 
+    /// The one way the app shows a notification: a failure puts the red bar up, and the next
+    /// notification that shows clears it (permission turned on again, say).
+    pub(super) fn show_notification(&mut self, title: &str, body: &str, silent: bool) -> Result<(), String> {
+        let r = crate::platform::notify::show_with(title, body, silent);
+        self.banners.notify_result(&r);
+        r
+    }
+
     /// Posts an alert when the profile and the user's view allow it.
     /// True when the balloon was shown.
     pub(super) fn post_alert(&mut self, pane: PaneId, kind: AlertKind) -> bool {
@@ -53,16 +61,13 @@ impl App {
         }
         let (name, tab) = self.session_label(pane);
         let (title, body) = alerts::text(&kind, &name, tab, self.globals.bool("SimpleNotifications"), &self.globals.string("SessionEndMessageText"));
-        let r = crate::platform::notify::show_with(&title, &body, self.globals.bool("SilentUserNotifications"));
+        let r = self.show_notification(&title, &body, self.globals.bool("SilentUserNotifications"));
         // An Err that tells the earlier show's failure still queued this one.
         let went = crate::platform::notify::went_out(&r);
         if went {
             self.notified_pane(pane);
             // The balloon holds one notification: a web one it replaces is told it closed.
             self.web_note_replaced();
-        }
-        if let Err(e) = r {
-            self.banners.set("notify", format!("Could not show a notification: {e}"));
         }
         went
     }
@@ -236,9 +241,9 @@ impl App {
 
     fn post_program_status_notice(&mut self, pane: PaneId, text: &str) {
         let (title, _) = crate::status_tool::notify_text(&self.session_label(pane).0, "");
-        match crate::platform::notify::show_with(&title, text, self.globals.bool("SilentUserNotifications")) {
+        match self.show_notification(&title, text, self.globals.bool("SilentUserNotifications")) {
             Ok(()) => self.notified_pane(pane),
-            Err(e) => self.banners.set("notify", format!("Could not show a notification: {e}")),
+            Err(_) => {}
         }
     }
 

@@ -353,13 +353,13 @@ impl App {
             self.script_history.add_log(id, &text, &stamp);
             let failed = self.script_history.find(id).filter(|e| sl::notifies(code, e.terminated_by_user)).map(|e| e.name.clone());
             if let Some(name) = failed {
-                match crate::platform::notify::show_with(sl::SCRIPT_FAILED, &sl::ended_unexpectedly(&name), self.globals.bool("SilentUserNotifications")) {
+                match self.show_notification(sl::SCRIPT_FAILED, &sl::ended_unexpectedly(&name), self.globals.bool("SilentUserNotifications")) {
                     Ok(()) => {
                         self.last_notified_script = Some(id.to_string());
                         self.last_notified = None;
                         self.last_notified_debug = None;
                     }
-                    Err(e) => self.banners.set("notify", format!("Could not show a notification: {e}")),
+                    Err(_) => {}
                 }
             }
         }

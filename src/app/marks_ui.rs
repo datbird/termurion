@@ -336,10 +336,7 @@ impl App {
                 }
             }
             _ => {
-                let result = crate::platform::notify::show_with("Mark Set", &format!("Session {title} had a mark set."), false);
-                if let Err(e) = result {
-                    self.banners.set("notify", format!("Notification failed: {e}"));
-                }
+                let _ = self.show_notification("Mark Set", &format!("Session {title} had a mark set."), false);
             }
         }
     }

@@ -531,7 +531,7 @@ mod tests {
         assert!(tick.contains("p.own().tab_status.status") && tick.contains("bell_badge::is_waiting") && tick.contains("self.status_changes(&changes)"));
         let more = include_str!("app/toolbelt_more_ui.rs");
         let changes = &more[more.find("fn status_changes").unwrap()..];
-        assert!(changes[..changes.find("\n    }\n").unwrap()].contains("should_notify") && changes.contains("notify::show_with"));
+        assert!(changes[..changes.find("\n    }\n").unwrap()].contains("should_notify") && changes.contains("show_notification("));
     }
 
     #[test]

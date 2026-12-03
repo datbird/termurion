@@ -6495,7 +6495,9 @@ impl App {
             return;
         }
         self.alt_infer_key(ev);
-        self.banners.clear("action");
+        if self.banners.input() {
+            self.redraw();
+        }
         if self.picker_key(ev) || self.inline_key(ev) || self.clip_key(ev) || self.shortcut_key(ev) || self.find_key(ev) || self.copy_mode_key(ev) || self.completion_key(ev) {
             return;
         }
@@ -6696,6 +6698,10 @@ impl App {
         let pending_focus = self.unreported_focus_click.take();
         self.first_mouse_down = false;
         self.menu_peek.press();
+        // A click ends the one-shot banners already seen.
+        if self.banners.input() {
+            self.redraw();
+        }
         // Any press ends a navigator click waiting out the double-click time: a second click
         // cancels it (`TV:7924-7933`).
         self.pathnav_due = None;
@@ -6730,6 +6736,10 @@ impl App {
         // The side bar's drag handle, on its inner edge, before its rows (`RTV:1860-1895`).
         if button == MouseButton::Left && self.side_handle().is_some_and(|h| h.contains(x, y)) {
             self.drag = Drag::SideBar { start_x: x, start_width: self.side_bar_width() / self.scale() };
+            return;
+        }
+        // The error bar sits over the window's bottom: its close box first.
+        if button == MouseButton::Left && self.banner_press(x, y) {
             return;
         }
         if let Some(hit) = self.tab_bar_hit(x, y) {
@@ -7818,7 +7828,7 @@ impl App {
         self.cmd_button_hits = cmd_button_hits;
         self.inline_hits = inline_hits;
         self.chat_indicator_hits = indicator_hits;
-        let error = self.banners.text().or_else(|| self.panes.values().find_map(|p| p.error.clone()));
+        let error = self.banners.draw_text().or_else(|| self.panes.values().find_map(|p| p.error.clone()));
         if let Some(text) = error {
             let (w, h) = self.gpu.as_ref().map_or((800.0, 600.0), |g| { let (w, h) = g.win.size(); (w as f32, h as f32) });
             overlay_drawn.push((mouse::Overlay::Banner, scene::banner(&mut frame, &text, Rect { x: 0.0, y: 0.0, w, h }, cell)));
@@ -10846,16 +10856,62 @@ mod tests {
     }
 }
 
+/// How a banner goes away on its own. Every slot has one rule (`resolve_of`), so no banner is
+/// put up that only a restart or a hunt for the cause can clear; the close box on the bar
+/// (`Banners::dismiss`) works on all of them.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Resolve {
+    /// One action failed or reported: it goes on the next key or click after it was drawn.
+    Once,
+    /// A condition: the code that raised it calls `clear(slot)` when it no longer holds.
+    Clears,
+    /// A condition nothing in this session can end (a missing runtime, settings that did not
+    /// load): it stays until the person closes it.
+    Stands,
+}
+
+/// Slots whose raising code clears them (a test finds each `clear` call).
+const CLEARING: &[&str] = &[
+    "notes", "hotkeys", "arrangement", "adblock", "tray", "transfer", "terminfo", "state-size", "state", "ssh", "scripts",
+    "save-text", "save", "jobs-signal", "jobs", "install", "globals", "font", "downloads", "directory", "coprocess",
+    "browser-proxy", "notify",
+];
+
+/// Slots for conditions that last the whole session.
+const STANDING: &[&str] = &[
+    "settings", "launch-pipe", "conpty", "utilities", "gpu", "host", "webview2", "webview2-old", "access", "ai-keys",
+    "keyclaim", "keys", "browser", "pwm", "handoff", "state-bad", "orphan", "bonjour", "transparency",
+];
+
+/// The rule of a slot. A slot in neither list is a one-shot report, so a new banner is never
+/// without a way to go.
+fn resolve_of(slot: &str) -> Resolve {
+    if CLEARING.contains(&slot) {
+        Resolve::Clears
+    } else if STANDING.contains(&slot) {
+        Resolve::Stands
+    } else {
+        Resolve::Once
+    }
+}
+
+struct Banner {
+    text: String,
+    rule: Resolve,
+    /// Set when a frame drew it, so a key or click before that cannot take it unread.
+    drawn: std::cell::Cell<bool>,
+}
+
 /// Messages in the banner, one slot per source, so one message cannot hide another
 /// and a fixed problem can clear its own slot.
 #[derive(Default)]
 struct Banners {
-    slots: std::collections::BTreeMap<&'static str, String>,
+    slots: std::collections::BTreeMap<&'static str, Banner>,
 }
 
 impl Banners {
     fn set(&mut self, slot: &'static str, text: impl Into<String>) {
-        self.slots.insert(slot, text.into());
+        self.slots.insert(slot, Banner { text: text.into(), rule: resolve_of(slot), drawn: std::cell::Cell::new(false) });
     }
 
     fn clear(&mut self, slot: &'static str) {
@@ -10863,7 +10919,38 @@ impl Banners {
     }
 
     fn text(&self) -> Option<String> {
-        (!self.slots.is_empty()).then(|| self.slots.values().cloned().collect::<Vec<_>>().join("  |  "))
+        (!self.slots.is_empty()).then(|| self.slots.values().map(|b| b.text.as_str()).collect::<Vec<_>>().join("  |  "))
+    }
+
+    /// The text for the frame that draws it: marks every slot as seen.
+    fn draw_text(&self) -> Option<String> {
+        self.slots.values().for_each(|b| b.drawn.set(true));
+        self.text()
+    }
+
+    /// A notification attempt's result: the failure shows, a shown one clears it.
+    fn notify_result(&mut self, r: &Result<(), String>) {
+        match r {
+            Ok(()) => self.clear("notify"),
+            Err(e) => self.set("notify", format!("Could not show a notification: {e}")),
+        }
+    }
+
+    /// The close box: every banner goes. True when there was one.
+    fn dismiss(&mut self) -> bool {
+        let any = !self.slots.is_empty();
+        self.slots.clear();
+        any
+    }
+
+    /// A key or click: the one-shot banners already seen go. True when one did.
+    fn input(&mut self) -> bool {
+        if self.slots.is_empty() {
+            return false;
+        }
+        let before = self.slots.len();
+        self.slots.retain(|_, b| !(b.rule == Resolve::Once && b.drawn.get()));
+        self.slots.len() != before
     }
 }
 
@@ -10899,6 +10986,79 @@ mod banner_tests {
         assert_eq!(bf.matches("c.end_frame()").count(), 1, "one end_frame per drawn pane");
         assert_eq!(bf.matches("c.due(Instant::now())").count(), 1);
         assert!(bf[hold..live].find("end_frame").is_none() && bf[hold..live].find("row_cache").is_none(), "the replay arm leaves the cache alone");
+    }
+
+    /// The close box takes every banner, whatever slot or rule it has.
+    #[test]
+    fn the_close_box_takes_every_banner() {
+        let mut b = Banners::default();
+        for slot in ["font", "settings", "action", "some-new-slot"] {
+            b.set(slot, "x");
+        }
+        assert!(b.dismiss());
+        assert_eq!(b.text(), None);
+        assert!(!b.dismiss(), "nothing left to close");
+    }
+
+    /// A slot nobody listed still has a rule: it is a one-shot, so it goes on its own.
+    #[test]
+    fn a_new_slot_always_resolves() {
+        assert_eq!(resolve_of("never-seen-before"), Resolve::Once);
+        assert_eq!(resolve_of("notify"), Resolve::Clears);
+        assert_eq!(resolve_of("settings"), Resolve::Stands);
+        assert!(CLEARING.iter().all(|s| !STANDING.contains(s)), "one rule per slot");
+    }
+
+    /// A one-shot banner survives until a frame drew it, then goes on the next key or click;
+    /// the other two kinds stay.
+    #[test]
+    fn a_one_shot_goes_on_the_next_input_after_it_was_seen() {
+        let mut b = Banners::default();
+        b.set("action", "Could not open the link");
+        b.set("settings", "Settings not loaded");
+        b.set("font", "Font not installed");
+        assert!(!b.input(), "not drawn yet: a key cannot take it unread");
+        b.draw_text();
+        assert!(b.input());
+        let t = b.text().unwrap();
+        assert!(!t.contains("Could not open") && t.contains("Settings not loaded") && t.contains("Font not installed"), "{t}");
+        assert!(!b.input(), "the standing and clearing ones stay");
+    }
+
+    /// The notification banner: a failed show puts it up, the next shown one clears it.
+    #[test]
+    fn the_notification_banner_clears_when_one_shows() {
+        let mut b = Banners::default();
+        b.notify_result(&Err("Notifications are turned off for Termurion in System Settings".into()));
+        assert!(b.text().unwrap().starts_with("Could not show a notification: Notifications are turned off"));
+        b.draw_text();
+        assert!(!b.input(), "a key does not clear it: the cause is still there");
+        b.notify_result(&Ok(()));
+        assert_eq!(b.text(), None);
+    }
+
+    /// Every notification the app shows goes through the one method that keeps the banner right.
+    #[test]
+    fn notifications_go_through_the_banner_keeping_method() {
+        let own = |s: &'static str| s.split("\n#[cfg(test)]").next().unwrap();
+        let all = [
+            own(include_str!("copymode_ui.rs")), own(include_str!("toolbelt_more_ui.rs")), own(include_str!("alerts_ui.rs")), own(include_str!("marks_ui.rs")),
+            own(include_str!("triggers_ui.rs")), own(include_str!("dlog_ui.rs")), own(include_str!("scripts_app.rs")), own(include_str!("tmux_tabs_ui.rs")),
+        ];
+        assert_eq!(all.iter().map(|f| f.matches("notify::show_with(").count()).sum::<usize>(), 1, "only show_notification calls the platform");
+        assert!(all.iter().all(|f| !f.contains("banners.set(\"notify\"") || f.contains("fn show_notification")));
+    }
+
+    /// The close box is checked before the tab bar and the rest, and the key and click paths
+    /// end the one-shots.
+    #[test]
+    fn the_close_box_and_one_shots_are_wired() {
+        let m = include_str!("mod.rs");
+        let press = &m[m.find("fn mouse_press(").unwrap()..];
+        assert!(press.find("self.banner_press(x, y)").unwrap() < press.find("self.tab_bar_hit(x, y)").unwrap());
+        assert!(press.find("self.banners.input()").unwrap() < press.find("self.banner_press(x, y)").unwrap());
+        assert!(m.contains("self.banners.draw_text()"), "the frame marks what it drew");
+        assert!(include_str!("menu.rs").contains("self.banners.input()"), "a chord ends them too");
     }
 
     #[test]

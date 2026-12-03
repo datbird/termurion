@@ -6210,11 +6210,17 @@ pub fn banner_rect(area: Rect, cell: (f32, f32)) -> Rect {
     Rect { x: area.x, y: area.y + area.h - cell.1 - 8.0, w: area.w, h: cell.1 + 8.0 }
 }
 
+/// The error bar's close box: two cells at the right edge of the first line, as the info bar's.
+pub fn banner_close(bar: Rect, cell: (f32, f32)) -> Rect {
+    Rect { x: bar.x + bar.w - 2.0 * cell.0, y: bar.y, w: 2.0 * cell.0, h: cell.1 + 8.0 }
+}
+
 /// The error bar's text cut into lines that fit `area`'s width in cells (at most six, the last
-/// ending in U+2026 when more is left), breaking at a space when the line has one.
+/// ending in U+2026 when more is left), breaking at a space when the line has one. The close
+/// box takes the right two cells.
 pub fn banner_lines(text: &str, area_w: f32, cell_w: f32) -> Vec<String> {
     const MAX_LINES: usize = 6;
-    let cols = ((area_w / cell_w.max(1.0)) as usize).saturating_sub(2).max(1);
+    let cols = ((area_w / cell_w.max(1.0)) as usize).saturating_sub(3).max(1);
     let mut rest: Vec<char> = text.chars().collect();
     let mut lines = Vec::new();
     while !rest.is_empty() {
@@ -6248,6 +6254,10 @@ pub fn banner(frame: &mut Frame, text: &str, area: Rect, cell: (f32, f32)) -> Re
         let span = Span { text: line, color: rgb(0xff, 0xff, 0xff), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
         frame.rows.push(TextRow { x: r.x + cell.0, y: r.y + 4.0 + i as f32 * cell.1, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
     }
+    // The close x, drawn as the info bar's.
+    let close = banner_close(r, cell);
+    let x = Span { text: "x".into(), color: rgb(0xff, 0xff, 0xff), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    frame.rows.push(TextRow { x: close.x + cell.0 / 2.0, y: r.y + 4.0, spans: vec![x].into(), clip: close, scale: 1.0, face: crate::render::DEFAULT_FACE });
     r
 }
 
@@ -10730,6 +10740,22 @@ mod drawn_overlay_tests {
         let mut f = Frame::default();
         assert_eq!(banner(&mut f, "oops", AREA, CELL), banner_rect(AREA, CELL));
         assert_eq!(f.quads.last().unwrap().rect, banner_rect(AREA, CELL));
+    }
+
+    /// The error bar has a close x on its first line, inside the bar and clear of the text.
+    #[test]
+    fn the_banner_has_a_close_box_clear_of_its_text() {
+        let mut f = Frame::default();
+        let r = banner(&mut f, &"word ".repeat(60), AREA, CELL);
+        let close = banner_close(r, CELL);
+        assert!(close.x + close.w == r.x + r.w && close.y == r.y && close.h == CELL.1 + 8.0 && close.w == 2.0 * CELL.0, "{close:?} in {r:?}");
+        assert!(close.contains(r.x + r.w - 1.0, r.y + 1.0) && !close.contains(r.x + 1.0, r.y + 1.0));
+        let x = f.rows.last().unwrap();
+        assert_eq!(x.spans[0].text, "x");
+        assert!(x.x >= close.x && x.x + CELL.0 <= close.x + close.w, "the x sits in its box");
+        for lines in banner_lines(&"word ".repeat(60), AREA.w, CELL.0) {
+            assert!((lines.chars().count() as f32 + 1.0) * CELL.0 <= close.x - r.x, "text stops before the box: {lines:?}");
+        }
     }
 
     #[test]

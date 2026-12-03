@@ -2704,11 +2704,17 @@ impl Pane {
         }
         // Reports the parse thread made go first: they answer output read before these bytes.
         self.flush_thread_replies();
-        if let Some(pty) = &self.pty
-            && let Err(e) = pty.write(bytes) {
-                self.error = Some(e);
-                return false;
+        if let Some(pty) = &self.pty {
+            match pty.write(bytes) {
+                Err(e) => {
+                    self.error = Some(e);
+                    return false;
+                }
+                // The session takes input again: its red bar has nothing left to say.
+                Ok(_) if self.error.is_some() => self.error = None,
+                Ok(_) => {}
             }
+        }
         true
     }
 

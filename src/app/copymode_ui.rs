@@ -65,13 +65,13 @@ impl App {
     /// manual (`setEnabledWithoutCleverness:`, `educateAboutCopyMode`, `iTermCopyModeHandler.m:187-194`).
     fn educate_about_copy_mode(&mut self) {
         if self.globals.raw(crate::copymode::USED_KEY).is_none() {
-            match crate::platform::notify::show_with(crate::copymode::NOTIFICATION_TITLE, crate::copymode::NOTIFICATION_DETAIL, self.globals.bool("SilentUserNotifications")) {
+            match self.show_notification(crate::copymode::NOTIFICATION_TITLE, crate::copymode::NOTIFICATION_DETAIL, self.globals.bool("SilentUserNotifications")) {
                 Ok(()) => {
                     self.last_notified_link = Some((crate::platform::notify::shown_count(), crate::links::HELP_COPY_MODE.to_string()));
                     self.last_notified = None;
                     self.last_notified_script = None;
                 }
-                Err(e) => self.banners.set("notify", format!("Could not show a notification: {e}")),
+                Err(_) => {}
             }
         }
         self.globals.set(crate::copymode::USED_KEY, toml::Value::Boolean(true));
