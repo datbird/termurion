@@ -965,5 +965,9 @@ mod tests {
         // A plain comparison registers.
         subscribe(&mut fns, 1, menu_with(reg("g", &[]), "G", "id.g", Some("More"), Some("user.flag == 1")));
         assert_eq!(context_rows(&fns.context_menu_items(), Some(&flag(json!(1)))), [Provider { submenu: Some("More".into()), title: "G".into(), id: "id.g".into() }]);
+        // Submenu titles normalize control characters before provider_rows groups them.
+        let items = [menu_with(reg("h", &[]), "H", "id.h", Some("Tools\nA"), None), menu_with(reg("i", &[]), "I", "id.i", Some("Tools A"), None)];
+        let grouped = crate::ctx_menu::provider_rows(&context_rows(&items, None));
+        assert!(matches!(&grouped[..], [crate::ctx_menu::Row::Sub { label, rows }] if label == "Tools A" && rows.len() == 2));
     }
 }

@@ -34,11 +34,17 @@ fn floating_panes() -> bool {
 }
 
 fn eval_javascript() -> bool {
-    crate::builtin_fns::find(crate::builtin_fns::On::Session, "iterm2.browser_eval_js(js)").is_some()
+    // Registered on all OSes: Windows runs WebView2, Unix returns the documented refusal.
+    crate::builtin_fns::find(crate::builtin_fns::On::Session, "iterm2.browser_eval_js(js)").is_some() && crate::commands::browser_refusal().is_none() == crate::platform::IS_WINDOWS
 }
 
 fn context_submenus() -> bool {
-    crate::script_fn::visible_when_check("user.flag == 1").is_ok() && crate::script_fn::visible_when_check("f()").is_err()
+    let grouped = crate::ctx_menu::provider_rows(&[
+        crate::ctx_menu::Provider { submenu: Some("Tools".into()), title: "A".into(), id: "1".into() },
+        crate::ctx_menu::Provider { submenu: Some("Tools".into()), title: "B".into(), id: "2".into() },
+    ]);
+    let sub_ok = matches!(&grouped[..], [crate::ctx_menu::Row::Sub { label, rows }] if label == "Tools" && rows.len() == 2);
+    sub_ok && crate::script_fn::visible_when_check("user.flag == 1").is_ok() && crate::script_fn::visible_when_check("f()").is_err()
 }
 
 /// Nested tab groups are Wave 2 (Task 45, and 1.21 besides).
