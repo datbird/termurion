@@ -5727,10 +5727,39 @@ mod probe {
         assert_eq!(text, raw.replace('\n', ""), "the source is text, whole");
         let values = p.page_string("JSON.stringify(Array.from(document.querySelectorAll('.source-code .attr-value')).map(e => e.textContent))").expect("values");
         let values: Vec<String> = serde_json::from_str(&values).expect("a list");
-        assert_eq!(values, ["\"a b\"", "'t'"], "plain-quoted values are wrapped, nothing else");
+        // makeUrlsClickable replaces href URLs with plain placeholders before highlighting, so href is wrapped too;
+        // hostile values with escaped `<` or `>` are skipped by the highlighter's `[^&]*?` guard.
+        assert_eq!(values, ["\"a b\"", "'t'", "\"/q?a=1&amp;b=2\""], "plain-quoted values are wrapped, nothing else");
         assert_eq!(p.page_string("document.querySelector('.source-code img, .source-code b, .source-code script') ? 'yes' : 'no'"), Ok("no".into()), "no element came out of the source");
         let href = p.page_string("document.querySelector('a.source-link').getAttribute('href')").expect("link");
         assert_eq!(href, "https://termurion.test/q?a=1&b=2", "the ampersand is intact");
+        p.finish();
+    }
+
+    /// Task 25 + Sweep A: approved `browser_eval_js` runs on a page whose CSP omits `'unsafe-eval'`
+    /// because DevTools `Runtime.evaluate` sets `allowUnsafeEvalBlockedByCSP: true`, while raw
+    /// evaluation without that flag is blocked by the page's CSP. Needs the console session.
+    #[test]
+    #[ignore]
+    fn browser_eval_js_runs_on_strict_csp_page() {
+        let html = "<!doctype html><html><head><meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'\"></head><body><p id=v>ok</p></body></html>".to_string();
+        let Some(mut p) = Probe::start(&[(PAGE, html)], Vec::new()) else { return };
+        p.load(PAGE);
+        p.settle(300);
+        let origin = "https://probe.termurion-probe.invalid";
+        let wrong_origin = crate::builtin_fns::eval_js_expression("https://other.invalid", "return 1;");
+        let raw_wrong = p.call_wait(None, "Runtime.evaluate", &serde_json::json!({"expression": wrong_origin, "awaitPromise": true, "returnByValue": true, "userGesture": false, "allowUnsafeEvalBlockedByCSP": true})).expect("devtools call wrong origin");
+        let val_wrong = crate::browser_world::evaluate_result(&raw_wrong.to_string()).expect("evaluate_result");
+        assert_eq!(crate::builtin_fns::eval_js_outcome(&val_wrong), Err(crate::builtin_fns::EVAL_JS_MOVED.to_string()), "origin guard refuses mismatched origin");
+        let expr = crate::builtin_fns::eval_js_expression(origin, "return document.getElementById('v').textContent + ':' + (40 + 2);");
+        let blocked = serde_json::json!({"expression": expr, "awaitPromise": true, "returnByValue": true, "userGesture": false, "allowUnsafeEvalBlockedByCSP": false});
+        let raw_blocked = p.call_wait(None, "Runtime.evaluate", &blocked).expect("devtools call without csp override");
+        let val_blocked = crate::browser_world::evaluate_result(&raw_blocked.to_string()).expect("evaluate_result");
+        assert!(crate::builtin_fns::eval_js_outcome(&val_blocked).is_err(), "strict CSP blocks Function without allowUnsafeEvalBlockedByCSP: {val_blocked}");
+        let allowed = serde_json::json!({"expression": expr, "awaitPromise": true, "returnByValue": true, "userGesture": false, "allowUnsafeEvalBlockedByCSP": true});
+        let raw_ok = p.call_wait(None, "Runtime.evaluate", &allowed).expect("devtools call with csp override");
+        let val_ok = crate::browser_world::evaluate_result(&raw_ok.to_string()).expect("evaluate_result");
+        assert_eq!(crate::builtin_fns::eval_js_outcome(&val_ok), Ok(serde_json::json!("\"ok:42\"")), "approved browser_eval_js runs under strict CSP");
         p.finish();
     }
 
