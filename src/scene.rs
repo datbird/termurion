@@ -3874,6 +3874,8 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
         let run_color = |r: &crate::tab_layout::Run| r.color.map_or(color, |[r, g, b]| crate::palette::rgb(r, g, b));
         for (run, w) in &text.runs {
             if run.underline {
+                // Tab titles have no font underline metrics, so place the stroke just below the
+                // centered title baseline (`0.8 * font_px`).
                 let under = (y + (title_h + font_px * 0.8) / 2.0).round();
                 frame.quads.push(Quad { rect: Rect { x: run_x, y: under, w: w * scale, h: 1.0 }, color: rgba(run_color(run), 1.0) });
             }

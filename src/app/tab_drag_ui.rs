@@ -761,3 +761,16 @@ impl App {
 pub(super) fn cursor_screen() -> Option<(i32, i32)> {
     crate::platform::window::cursor_pos()
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn drop_tab_recomputes_exceeded_before_own_bar_drop() {
+        let src = include_str!("tab_drag_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let drop = &src[src.find("fn drop_tab(").unwrap()..];
+        let drop = &drop[..drop.find("\n    }\n").unwrap()];
+        let recompute = drop.find("let exceeded = self.drag_exceeded(from, start, exceeded, (x, y));").unwrap();
+        let own = drop.find("let own = self.own_bar_drop(x, y, from, exceeded);").unwrap();
+        assert!(recompute < own);
+    }
+}
