@@ -188,6 +188,9 @@ impl App {
     /// Opens the restored note windows: the focused pane's note, else the last; the rest stay
     /// shown but collapsed, as there is one note window.
     pub(super) fn note_reopen(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_none() {
+            return;
+        }
         let ids: Vec<PaneId> = std::mem::take(&mut self.session_notes.reopen).into_iter().filter(|id| self.panes.contains_key(id)).collect();
         let focused = self.focused_id();
         let Some(pick) = ids.iter().copied().find(|id| Some(*id) == focused).or_else(|| ids.last().copied()) else { return };
@@ -329,5 +332,8 @@ mod tests {
         let f = &f[..f.find("\n    ///").unwrap()];
         assert!(f.contains("self.session_notes.reopen.push(pane)"));
         assert!(f.contains("st.visible = false"));
+        let reopen = &src[src.find("fn note_reopen(").unwrap()..];
+        let reopen = &reopen[..reopen.find("\n    }\n").unwrap()];
+        assert!(reopen.find("if self.gpu.is_none()").unwrap() < reopen.find("self.session_notes.reopen").unwrap());
     }
 }

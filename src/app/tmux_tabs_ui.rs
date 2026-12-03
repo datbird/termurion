@@ -274,10 +274,7 @@ impl App {
         self.tmux_forget_pids();
         if changes {
             self.tmux_settle_restored_groups(gw);
-            if has_relayout && !self.fit_bar_change() {
-                self.tmux_report_sizes(Some(gw));
-            }
-            self.relayout();
+            self.relayout_from(has_relayout.then_some(gw));
             self.tmux_save_affinities(gw);
             self.tmux_watch_status(gw);
         }
@@ -1812,6 +1809,9 @@ mod tests {
         assert!(with_tab.contains("self.pending_windows"), "zoom-refresh before window open reaches the pending tab");
         assert!(src.contains("t.collapsed_armed = true"), "arming is per gateway");
         assert!(src.contains("Action::Refused(text) => self.show_toast(&text)"));
-        assert!(src.contains("self.tmux_report_sizes(Some(gw))"));
+        let actions = &src[src.find("fn tmux_actions(").unwrap()..];
+        let actions = &actions[..actions.find("\n    ///").unwrap()];
+        assert!(actions.contains("self.relayout_from(has_relayout.then_some(gw))"));
+        assert!(!actions.contains("self.fit_bar_change()") && !actions.contains("self.tmux_report_sizes("));
     }
 }

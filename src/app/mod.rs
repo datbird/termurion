@@ -6104,6 +6104,10 @@ impl App {
     }
 
     fn relayout(&mut self) {
+        self.relayout_from(None);
+    }
+
+    fn relayout_from(&mut self, from_layout_gw: Option<PaneId>) {
         self.mark_state_dirty();
         if self.fit_bar_change() {
             // The Resized event lays the window out at its new size.
@@ -6127,7 +6131,7 @@ impl App {
             .map(|(id, rect)| (id, self.grid_size_for(id, rect), self.pane_cell(id)))
             .collect();
         self.pane_faces.mark_laid();
-        self.tmux_report_sizes(None);
+        self.tmux_report_sizes(from_layout_gw);
         let mut reframe = Vec::new();
         let mut resize_reports = Vec::new();
         for (id, (cols, rows), (cw, ch)) in sizes {
@@ -10739,7 +10743,7 @@ mod tests {
         assert_eq!(resize_report_px(24, 80, (10.0, 20.0)), (480, 800));
         assert_eq!(resize_report_px(12, 40, (20.5, 40.25)), (483, 820));
         let src = include_str!("mod.rs");
-        let body = &src[src.find("    fn relayout(&mut self) {").unwrap()..];
+        let body = &src[src.find("    fn relayout_from(&mut self, from_layout_gw: Option<PaneId>) {").unwrap()..];
         let body = &body[..body.find("\n    }\n").unwrap()];
         assert!(body.contains(".map(|(id, rect)| (id, self.grid_size_for(id, rect), self.pane_cell(id)))"), "sizes carry each pane's cell");
         assert!(body.contains("for (id, (cols, rows), (cw, ch)) in sizes {"));
