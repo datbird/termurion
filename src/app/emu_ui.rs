@@ -52,8 +52,9 @@ impl App {
     /// The answer to that bar: "Always Allow" stores false, "Always Deny" true (iTerm2 stores
     /// the key the same way); every pane takes the new rules. A closed bar stores nothing.
     pub(super) fn clear_history_answered(&mut self, button: &str) {
-        self.globals.set("PreventEscapeSequenceFromClearingHistory", toml::Value::Boolean(button.contains("Deny")));
+        self.globals.set(crate::emu::CLEAR_HISTORY_KEY, toml::Value::Boolean(button.contains("Deny")));
         self.save_globals();
+        self.announcement_chosen(crate::emu::CLEAR_HISTORY_KEY, crate::emu::CLEAR_HISTORY_TEXT, button);
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         for id in ids {
             self.apply_emu_rules(id);
@@ -73,6 +74,7 @@ impl App {
     pub(super) fn decrqcra_answered(&mut self, button: &str) {
         self.globals.set(crate::emu::DECRQCRA_ID, toml::Value::Boolean(button == "No"));
         self.save_globals();
+        self.announcement_chosen(crate::emu::DECRQCRA_ID, crate::emu::DECRQCRA_TEXT, button);
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         for id in ids {
             self.apply_emu_rules(id);

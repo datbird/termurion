@@ -10,14 +10,19 @@ use crate::about_ui::{AboutWindow, Choice};
 impl App {
     /// About Termurion: a second request brings the open window forward.
     pub(super) fn show_about(&mut self, event_loop: &ActiveEventLoop) {
+        let look = self.panel_theme();
         if let Some(w) = &self.about_window {
+            w.follow_theme(look);
             w.focus();
             return;
         }
         let gpu = self.gpu.as_ref().map(super::Gpu::shared).or_else(|| self.prefs_gpu.clone());
         match gpu {
             Some(shared) => match AboutWindow::open(event_loop, &shared) {
-                Ok(w) => self.about_window = Some(w),
+                Ok(w) => {
+                    w.follow_theme(look);
+                    self.about_window = Some(w);
+                }
                 Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
             },
             None => self.banners.set("window", "Could not open the window: no graphics device yet".to_string()),

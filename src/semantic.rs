@@ -1204,7 +1204,7 @@ mod tests {
     /// never through the mvim:// or txmt:// schemes by bundle identifier, so MacVim's form has no
     /// code here; the TextMate form is what a "url" template gets: the raw path, encoded once.
     #[test]
-    fn macvim_gets_an_escaped_file_url_and_textmate_the_raw_path() {
+    fn textmate_urls_get_the_raw_path_and_editors_the_whole_path() {
         for path in ["/file with space/x.txt", "/dir/a#b.txt", "/dir/%41.txt"] {
             let url = fill("txmt://open?url=file://\\1", [path, "", "", "", ""], percent_encode);
             let value = url.strip_prefix("txmt://open?url=").unwrap();

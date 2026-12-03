@@ -569,6 +569,11 @@ pub enum Request {
     AskClearHistory,
     /// DECRQCRA arrived while Disable DECRQCRA is unset: ask once whether to allow it.
     AskDecrqcra,
+    /// The saved Always Allow (true) or Always Deny (false) answered a CSI 3 J: listed in Suppressed
+    /// Alerts. One per batch of output.
+    SavedClearHistory(bool),
+    /// The saved Yes (true) or No (false) answered a DECRQCRA. One per batch of output.
+    SavedDecrqcra(bool),
     /// The next shell prompt drew (asked for by `Screen::prompt_wanted`).
     PromptShown,
     /// OSC 7 with a machine id arrived while Accept OSC 7 is off.
@@ -2107,8 +2112,14 @@ impl Screen {
             Held::Rep(_) if !self.rules.rep => None,
             Held::Rep(n) => Some(self.rep_cell(*n).unwrap_or_else(|| rebuild(held))),
             Held::ClearHistory => match crate::emu::clear_history_decision(self.rules.clear_history) {
-                Decision::Apply => Some(rebuild(held)),
-                Decision::Deny => None,
+                decision @ (Decision::Apply | Decision::Deny) => {
+                    // The saved answer is listed once per batch (the app limits it to a second).
+                    let allowed = decision == Decision::Apply;
+                    if !self.requests.iter().any(|r| matches!(r, Request::SavedClearHistory(_))) {
+                        self.requests.push(Request::SavedClearHistory(allowed));
+                    }
+                    if allowed { Some(rebuild(held)) } else { None }
+                }
                 Decision::Ask => {
                     // One question at a time: a flood of CSI 3 J queues one request.
                     if !self.requests.iter().any(|r| matches!(r, Request::AskClearHistory)) {
@@ -2120,6 +2131,11 @@ impl Screen {
             Held::Decrqcra(p) => {
                 // iTerm2: only at VT400 and up, only when trusted, then the key (`T:2109-2124`).
                 if self.level() >= 400 && self.trusted {
+                    if let Some(off) = self.rules.decrqcra_off
+                        && !self.requests.iter().any(|r| matches!(r, Request::SavedDecrqcra(_)))
+                    {
+                        self.requests.push(Request::SavedDecrqcra(!off));
+                    }
                     match self.rules.decrqcra_off {
                         Some(false) if self.decrqcra_sent >= DECRQCRA_PER_BATCH => {}
                         Some(false) => {
@@ -5969,6 +5985,32 @@ mod tests {
         assert_eq!(s.term.grid().cursor.point.line, Line(1));
     }
 
+    /// iTerm2 11462c19a: a saved answer to CSI 3 J or DECRQCRA is reported to the app once per batch of
+    /// output, however many sequences it holds, so Suppressed Alerts can list it.
+    #[test]
+    fn saved_answers_to_clear_history_and_decrqcra_are_reported_once_per_batch() {
+        use crate::emu::Rules;
+        for (saved, expect) in [(false, Request::SavedClearHistory(true)), (true, Request::SavedClearHistory(false))] {
+            let mut s = Screen::with_scrollback(10, 3, 100);
+            s.set_rules(Rules { clear_history: Some(saved), ..Default::default() });
+            s.feed(&b"\x1b[3J".repeat(1000));
+            let got: Vec<Request> = s.take_requests().into_iter().filter(|r| matches!(r, Request::SavedClearHistory(_))).collect();
+            assert_eq!(got, vec![expect]);
+        }
+        for (off, expect) in [(false, Request::SavedDecrqcra(true)), (true, Request::SavedDecrqcra(false))] {
+            let mut s = Screen::new(20, 3);
+            s.set_rules(Rules { decrqcra_off: Some(off), ..Default::default() });
+            s.set_level(500);
+            s.trusted = true;
+            s.feed(&b"\x1b[1;1;1;1;1;2*y".repeat(1000));
+            let got: Vec<Request> = s.take_requests().into_iter().filter(|r| matches!(r, Request::SavedDecrqcra(_))).collect();
+            assert_eq!(got, vec![expect]);
+        }
+        let mut s = Screen::new(20, 3);
+        s.feed(&b"\x1b[3J".repeat(3));
+        assert!(!s.take_requests().iter().any(|r| matches!(r, Request::SavedClearHistory(_))), "unset: it asks, it is not a saved answer");
+    }
+
     /// 13o Task 6 (Review Focus 5): DECRQCRA answers only when allowed, trusted and at VT400.
     #[test]
     fn decrqcra_is_gated() {
@@ -5990,10 +6032,10 @@ mod tests {
         assert_eq!(s.take_requests(), vec![Request::AskDecrqcra], "a flood asks once");
         let mut s = make(Some(true), 500, true);
         assert_eq!(s.feed(sequence), b"");
-        assert!(s.take_requests().is_empty());
+        assert_eq!(s.take_requests(), vec![Request::SavedDecrqcra(false)], "No is listed, nothing is asked");
         let mut s = make(Some(false), 500, true);
         assert_eq!(s.feed(sequence), b"\x1bP1!~00c3\x1b\\");
-        assert!(s.take_requests().is_empty());
+        assert_eq!(s.take_requests(), vec![Request::SavedDecrqcra(true)], "Yes is listed, nothing is asked");
         assert_eq!(s.feed(b"\x1b[7;1;1;1;1;1*y"), b"\x1bP7!~0061\x1b\\", "the id is echoed; one cell");
         assert_eq!(s.feed(b"\x1b[7;1;3;3;2;2*y"), b"\x1bP7!~0000\x1b\\", "a negative rectangle is checksum 0");
         let mut s = make(Some(false), 500, true);
@@ -6002,7 +6044,7 @@ mod tests {
         for (level, trusted) in [(300, true), (500, false), (300, false)] {
             let mut s = make(Some(false), level, trusted);
             assert_eq!(s.feed(sequence), b"", "level {level} trusted {trusted}");
-            assert!(s.take_requests().is_empty());
+            assert!(s.take_requests().is_empty(), "no saved answer applied at level {level} trusted {trusted}");
             let mut s = make(None, level, trusted);
             s.feed(sequence);
             assert!(s.take_requests().is_empty(), "never asks at level {level} trusted {trusted}");
@@ -6351,11 +6393,11 @@ mod tests {
         let mut s = filled(Rules { clear_history: Some(false), ..Default::default() });
         s.feed(b"\x1b[3J");
         assert_eq!(hist(&s), 0);
-        assert!(s.take_requests().is_empty());
+        assert_eq!(s.take_requests(), vec![Request::SavedClearHistory(true)], "the saved Always Allow is listed");
         let mut s = filled(Rules { clear_history: Some(true), ..Default::default() });
         s.feed(b"\x1b[3J\x1b[0003J");
         assert_eq!(hist(&s), 50);
-        assert!(s.take_requests().is_empty());
+        assert_eq!(s.take_requests(), vec![Request::SavedClearHistory(false)], "the saved Always Deny is listed once");
         // ED 2 is never held and never touches the history.
         let mut s = filled(Rules::default());
         s.feed(b"\x1b[2J");

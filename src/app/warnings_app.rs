@@ -111,9 +111,9 @@ impl App {
     /// A shown warning answered with button `index`, the checkbox `checked`: the answer is
     /// remembered when the button may be.
     pub(super) fn warning_answered(&mut self, spec: &Spec, index: usize, checked: bool) {
-        if checked && spec.id.is_some() && spec.kind != warnings::Kind::Persistent && spec.rememberable(index) {
-            warnings::remember(spec, &mut self.globals, index, true, unix_now());
+        if warnings::remember_and_list(spec, &mut self.globals, &mut self.suppressed, index, checked, unix_now()) {
             self.save_globals();
+            self.catalog_due_after_record();
         }
     }
 

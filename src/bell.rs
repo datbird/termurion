@@ -37,6 +37,11 @@ pub struct Ring {
     /// Counts on the taskbar badge: every bell that was not ignored, rate-limited ones too
     /// (`PTYSession.m:19083-19116`).
     pub badge: bool,
+    /// The saved "Silence Automatically" just silenced an annoying bell: set only on the sample that
+    /// starts the 60 s quiet spell, so at most once a minute, never per ring.
+    pub silenced_automatically: bool,
+    /// An annoying bell whose offer is saved off ("Don't Offer Again") was withheld; at most once a second.
+    pub offer_withheld: bool,
 }
 
 /// The answers to "The bell is ringing a lot. Silence it?".
@@ -151,11 +156,13 @@ pub struct Bell {
     ignore_until: Option<Instant>,
     declined_at: Option<Instant>,
     offer_open: bool,
+    withheld_at: Option<Instant>,
 }
 
 impl Bell {
     pub fn ring(&mut self, now: Instant, prefs: BellPrefs) -> Ring {
         let mut offer = false;
+        let (mut silenced_automatically, mut offer_withheld) = (false, false);
         let ignored = self.ignore_until.is_some_and(|t| now < t) || {
             // iTerm2's shouldIgnoreBell: sample the gaps; an annoying bell is offered once.
             if self.last_sample.is_some_and(|t| now < t + SAMPLE) {
@@ -172,8 +179,13 @@ impl Bell {
                 let annoying = self.average.is_some_and(|a| a < ANNOYING);
                 if annoying && prefs.auto_silence {
                     self.ignore_until = Some(now + QUIET_FOR);
+                    silenced_automatically = true;
                     true
                 } else {
+                    if annoying && !prefs.offer && self.withheld_at.is_none_or(|t| now.saturating_duration_since(t) >= Duration::from_secs(1)) {
+                        self.withheld_at = Some(now);
+                        offer_withheld = true;
+                    }
                     if annoying && prefs.offer && !self.offer_open && self.declined_at.is_none_or(|d| now.saturating_duration_since(d) > AFTER_DECLINE) {
                         self.offer_open = true;
                         offer = true;
@@ -183,13 +195,13 @@ impl Bell {
             }
         };
         if ignored {
-            return Ring { effects: None, offer, badge: false };
+            return Ring { effects: None, offer, badge: false, silenced_automatically, offer_withheld };
         }
         if self.last_shown.is_some_and(|t| now < t + prefs.limit) {
-            return Ring { effects: None, offer, badge: true };
+            return Ring { effects: None, offer, badge: true, silenced_automatically, offer_withheld };
         }
         self.last_shown = Some(now);
-        Ring { effects: Some(Effects { beep: !prefs.silence, icon: prefs.icon, flash: prefs.flash }), offer, badge: true }
+        Ring { effects: Some(Effects { beep: !prefs.silence, icon: prefs.icon, flash: prefs.flash }), offer, badge: true, silenced_automatically, offer_withheld }
     }
 
     /// The window could not show the offer (its bar row was full): it may come again.
@@ -240,6 +252,29 @@ mod tests {
     use std::time::{Duration, Instant};
 
     const ON: BellPrefs = BellPrefs { silence: false, icon: true, flash: false, offer: true, auto_silence: false, limit: DEFAULT_LIMIT };
+
+    /// iTerm2 11462c19a: the saved answers that hide the offer are flagged where the decision changes, not
+    /// per ring: 5,000 bells a millisecond apart flag the automatic silence once (it then ignores
+    /// bells for a minute) and a withheld offer about once a second.
+    #[test]
+    fn a_bell_flood_flags_the_saved_answers_rarely() {
+        let t0 = Instant::now();
+        let flood = |prefs: BellPrefs| {
+            let mut b = Bell::default();
+            let (mut silenced, mut withheld) = (0, 0);
+            for i in 0..5000u64 {
+                let r = b.ring(t0 + Duration::from_millis(i), prefs);
+                silenced += usize::from(r.silenced_automatically);
+                withheld += usize::from(r.offer_withheld);
+            }
+            (silenced, withheld)
+        };
+        assert_eq!(flood(BellPrefs { auto_silence: true, ..ON }), (1, 0), "once, then the quiet spell ignores every ring");
+        let (silenced, withheld) = flood(BellPrefs { offer: false, ..ON });
+        assert_eq!(silenced, 0);
+        assert!((1..=5).contains(&withheld), "at most once a second over five seconds: {withheld}");
+        assert_eq!(flood(ON), (0, 0), "an offer that may show is not a saved answer");
+    }
 
     /// `PTYTextView.m:4500-4509`: the centered indicator by default, the whole pane by choice;
     /// `iTermIndicatorsHelper.m:61-65`: the indicator fades linearly over 0.3 s.

@@ -114,6 +114,12 @@ pub fn popups_dark(style: TabStyle, theme_dark: bool, session_bg_dark: bool) -> 
     if style == TabStyle::Minimal { session_bg_dark } else { theme_dark }
 }
 
+/// The look of Instant Replay and About (iTerm2 49ad0c97e): Minimal takes the session's (`popups_dark`),
+/// any other theme its own forced mode, or the system's when it forces none.
+pub fn panel_look(style: TabStyle, popups_dark: bool) -> Option<bool> {
+    if style == TabStyle::Minimal { Some(popups_dark) } else { forced_dark(style) }
+}
+
 /// Whether the mode a window follows changed since it was last applied: never on the first
 /// apply (a new window has nothing to refresh).
 pub fn theme_changed(applied: Option<bool>, now: bool) -> bool {
@@ -687,6 +693,17 @@ mod tests {
         assert!(popups_dark(Minimal, false, true), "a dark session under Minimal gets dark panels, whatever the system says");
         assert!(!popups_dark(Minimal, true, false), "and a light one light panels");
         assert!(popups_dark(Compact, true, false), "only Minimal looks at the session");
+        // Instant Replay and About follow the same rule.
+        assert_eq!(panel_look(Minimal, true), Some(true));
+        assert_eq!(panel_look(Minimal, false), Some(false), "a light session under a dark system");
+        assert_eq!(panel_look(Light, true), Some(false), "a forced theme keeps its own");
+        assert_eq!(panel_look(Dark, false), Some(true));
+        assert_eq!(panel_look(Automatic, true), None, "the system's look");
+        assert_eq!(panel_look(Compact, false), None);
+        let app = include_str!("app/mod.rs");
+        assert!(app.contains("crate::tab_theme::panel_look(self.tab_style(), self.popups_dark())"));
+        assert!(include_str!("app/about_app.rs").matches("follow_theme(look)").count() == 2, "refreshed on each show and at open");
+        assert!(include_str!("app/replay_ui.rs").contains("self.panel_theme()") && include_str!("app/chrome_ui.rs").contains("w.follow_theme(self.panel_theme())"));
         // The drawing takes the look.
         let mut f = crate::scene::Frame::default();
         let area = crate::layout::Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 };

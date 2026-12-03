@@ -4379,6 +4379,12 @@ impl App {
         crate::tab_theme::forced_dark(self.tab_style()).unwrap_or_else(|| self.system_dark())
     }
 
+    /// The look of the long-lived panels (Instant Replay, About): the theme's forced one, and under
+    /// Minimal the focused session's background, as for toasts (iTerm2 49ad0c97e).
+    pub(super) fn panel_theme(&self) -> Option<bool> {
+        crate::tab_theme::panel_look(self.tab_style(), self.popups_dark())
+    }
+
     /// Whether toasts and the session popups draw dark: the theme's look, and under Minimal the
     /// focused session's background (iTerm2 49ad0c97e).
     pub(super) fn popups_dark(&self) -> bool {

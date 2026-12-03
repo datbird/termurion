@@ -99,6 +99,8 @@ pub fn clear_history_decision(prevent: Option<bool>) -> crate::prompted::Decisio
 
 /// Identifier of the DECRQCRA question (iTerm2's `DisableDECRQCRA` setting).
 pub const DECRQCRA_ID: &str = "DisableDECRQCRA";
+/// Where Always Allow or Always Deny of CSI 3 J is kept.
+pub const CLEAR_HISTORY_KEY: &str = "PreventEscapeSequenceFromClearingHistory";
 pub const DECRQCRA_TEXT: &str = "An app tried to read screen contents with DECRQCRA. Enable this feature?";
 
 /// The rectangle a DECRQCRA names, `params` being `Pid;Pp;Pt;Pl;Pb;Pr` (a missing or 0 value is

@@ -165,7 +165,7 @@ impl App {
             w.follow_theme(forced);
         }
         if let Some(w) = &self.replay_window {
-            w.follow_theme(forced);
+            w.follow_theme(self.panel_theme());
         }
         changed
     }

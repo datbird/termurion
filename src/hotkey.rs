@@ -308,8 +308,6 @@ pub fn create_warning(names: &[String]) -> (String, String, Vec<&'static str>) {
     ("Add Another Hotkey Window Profile?".into(), text, buttons)
 }
 
-/// Whether Termurion keeps running with `regular` terminal windows and `hotkey` hotkey windows
-/// (shown or hidden): a made hotkey window keeps it alive, as in iTerm2.
 /// The profile whose pin the Unpin link clears: the hotkey profile of the window the session is in,
 /// and only while it is pinned. A window that is no hotkey window has none, so the link changes
 /// nothing, and never some other profile's pin (`profileHotKeyForWindowController:` returns nil for
@@ -318,6 +316,8 @@ pub fn unpin_target(window_hotkey: Option<&str>, pinned: bool) -> Option<&str> {
     window_hotkey.filter(|_| pinned)
 }
 
+/// Whether Termurion keeps running with `regular` terminal windows and `hotkey` hotkey windows
+/// (shown or hidden): a made hotkey window keeps it alive, as in iTerm2.
 pub fn keeps_running(regular: usize, hotkey: usize) -> bool {
     regular + hotkey > 0
 }

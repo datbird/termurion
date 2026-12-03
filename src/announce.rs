@@ -54,10 +54,11 @@ pub fn worth_promoting(text: &str) -> bool {
     desired >= 10 && actual <= desired / 4
 }
 
-/// Whether the JSON offer shows (iTerm2 d661a610e): only while the selection offers the JSON
-/// replacement. A copy that cannot show it leaves the one-time offer for a later copy.
-pub fn promotion_shows(selection_offers_json: bool) -> bool {
-    selection_offers_json
+/// Whether the JSON offer shows for a copy (iTerm2 d661a610e): not yet made, the copy worth it, and the
+/// selection offering the JSON replacement (`offers_json`, asked last: it reads the selection). The offer
+/// is used up only when this is true; a copy that cannot show it leaves it for a later one.
+pub fn should_promote(already: bool, copied: &str, offers_json: impl FnOnce() -> bool) -> bool {
+    !already && worth_promoting(copied) && offers_json()
 }
 
 // ---- offering to resume an agent conversation a restart ended (iTerm2 3b08436fa, issue 13171)
@@ -384,16 +385,27 @@ mod tests {
 
     /// iTerm2 d661a610e: a copy whose selection offers no JSON replacement (a box selection, text
     /// that did not start at column 0, a selection that changed) leaves the one-time offer for
-    /// the next copy.
+    /// the next copy; one that does shows it, and only then is it used up.
     #[test]
     fn the_json_promotion_is_used_only_when_shown() {
-        assert!(promotion_shows(true));
-        assert!(!promotion_shows(false));
-        let src = include_str!("app/announce_ui.rs");
-        let f = &src[src.find("fn json_promotion(").unwrap()..src.find("fn json_try_now(").unwrap()];
-        let checked = f.find("an::promotion_shows(offers)").expect("the offer asks first");
-        let used = f.find("self.globals.set(an::JSON_PROMOTED_KEY").expect("and then uses itself up");
-        assert!(checked < used && f.contains("replacement_kinds(pane)"), "{f}");
+        let blob = format!("[{}]", (0..60).map(|i| format!("{{\"k\":{i}}}")).collect::<Vec<_>>().join(","));
+        let used_up = std::cell::Cell::new(false);
+        let copy = |text: &str, offers: bool| {
+            let shown = should_promote(used_up.get(), text, || offers);
+            used_up.set(used_up.get() || shown);
+            shown
+        };
+        assert!(!copy(&blob, false), "the selection offers no JSON replacement: not shown");
+        assert!(!used_up.get(), "so the offer is still there");
+        assert!(!copy("{\"a\":1}", true), "not hard to read: not shown, not used up");
+        assert!(!used_up.get());
+        assert!(copy(&blob, true), "shown");
+        assert!(used_up.get());
+        assert!(!copy(&blob, true), "once ever");
+        // The selection is read last, only for a copy that is worth offering.
+        let mut asked = false;
+        assert!(!should_promote(false, "short", || { asked = true; true }));
+        assert!(!asked);
     }
 
     #[test]

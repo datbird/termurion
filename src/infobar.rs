@@ -248,6 +248,7 @@ mod tests {
         assert_eq!(hit(&b, AREA, CELL, 110.0, 60.0), None, "on the text");
         assert_eq!(hit(&b, AREA, CELL, 110.0, 200.0), None, "below the bar");
     }
+
     /// iTerm2 3.7.7beta2: a bar too narrow to keep 160 points of text beside its buttons puts them on
     /// a row beneath the text, and a hit on them still presses the right one.
     #[test]

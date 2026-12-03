@@ -169,8 +169,8 @@ impl App {
             let text = se::message_text(Message::TmuxDetached, &custom, &finished);
             self.end_message(id, &text, &divider);
             let close_after = self.globals.optional_bool("TmuxWindowsShouldCloseAfterDetach");
-            // The saved Always or Never answers the question: listed in Suppressed Alerts, and applied
-            // even in the remembered mode (it cannot be applied later).
+            // The saved Always or Never answers the question: listed in Suppressed Alerts. The question
+            // is not shown again in the remembered mode; the saved choice applies either way.
             if let (Some(always), false) = (close_after, action == EndAction::Close) {
                 self.announcement_answered_by_saved("TmuxWindowsShouldCloseAfterDetach", se::TMUX_CLOSE_QUESTION, if always { se::ALWAYS } else { se::NEVER });
             }

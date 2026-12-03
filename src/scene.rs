@@ -4846,12 +4846,14 @@ pub fn completion_list(frame: &mut Frame, rows: &[String], selected: usize, foot
     let w = r.w;
     cut_out(frame, r, cell.1);
     let (back, ink) = if dark { (STAMP_BG, TAB_TEXT) } else { (NOTE_BG, LABEL_TEXT) };
+    // The chosen row keeps the ink readable: white under dark text, a lifted gray under light.
+    let chosen = if dark { TAB_ACTIVE } else { BAR_BUTTON };
     frame.popups.push(Quad { rect: r, color: rgba(back, 1.0) });
     let span = |text: String| Span { text, color: ink, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
     for (i, text) in visible.iter().enumerate() {
         let ry = y + 2.0 + i as f32 * cell.1;
         if first + i == selected {
-            frame.popups.push(Quad { rect: Rect { x, y: ry, w, h: cell.1 }, color: rgba(BAR_BUTTON, 1.0) });
+            frame.popups.push(Quad { rect: Rect { x, y: ry, w, h: cell.1 }, color: rgba(chosen, 1.0) });
         }
         frame.rows.push(TextRow { x: x + cell.0, y: ry, spans: vec![span(text.clone())].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
     }
@@ -9859,6 +9861,28 @@ mod tests {
         let mut g = f.clone();
         cut_out(&mut g, Rect { x: 0.0, y: 75.0, w: 50.0, h: 20.0 }, 20.0);
         assert_eq!(rows_at(&g, 60.0), before, "the row at y 60..70 ends above the popup: left whole");
+    }
+
+    /// iTerm2 49ad0c97e: in the dark look the chosen row's fill keeps the ink readable (it was white
+    /// under light gray text), and in the light look too.
+    #[test]
+    fn a_dark_completion_list_keeps_its_chosen_row_readable() {
+        // Relative luminance of a linear color, and the contrast ratio of two.
+        let lum = |c: [f32; 4]| f64::from(c[0]) * 0.2126 + f64::from(c[1]) * 0.7152 + f64::from(c[2]) * 0.0722;
+        let ratio = |a: [f32; 4], b: [f32; 4]| {
+            let (x, y) = (lum(a), lum(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        };
+        let area = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+        for dark in [true, false] {
+            let mut f = Frame::default();
+            let rows: Vec<String> = vec!["alpha".into(), "beta".into()];
+            let r = completion_list(&mut f, &rows, 1, None, (10.0, 20.0), area, (8.0, 16.0), dark).expect("drawn");
+            // The chosen row's fill is the popup quad inside the box, not the box itself.
+            let fill = f.popups.iter().find(|q| q.rect != r && q.rect.x >= r.x && q.rect.y > r.y).expect("a chosen row").color;
+            let ink = rgba(f.rows.iter().flat_map(|t| t.spans.iter()).find(|s| s.text == "beta").expect("the row's text").color, 1.0);
+            assert!(ratio(fill, ink) >= 4.5, "dark={dark}: {ink:?} on {fill:?} is {}", ratio(fill, ink));
+        }
     }
 
     /// 13m Task 7: a popup, a toast or a find bar over a pane's right edge lies over the

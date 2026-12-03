@@ -191,6 +191,8 @@ impl App {
             }
             Request::AskClearHistory => self.ask_clear_history(pane),
             Request::AskDecrqcra => self.ask_decrqcra(pane),
+            Request::SavedClearHistory(allowed) => self.announcement_answered_by_saved(crate::emu::CLEAR_HISTORY_KEY, crate::emu::CLEAR_HISTORY_TEXT, if allowed { crate::emu::ALWAYS_ALLOW } else { crate::emu::ALWAYS_DENY }),
+            Request::SavedDecrqcra(yes) => self.announcement_answered_by_saved(crate::emu::DECRQCRA_ID, crate::emu::DECRQCRA_TEXT, if yes { "Yes" } else { "No" }),
             Request::PromptShown => self.agent_resume_prompt(pane),
             Request::Print(job) => self.print_request(pane, job),
             Request::HistoryRebased { below, by, api_from } => {

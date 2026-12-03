@@ -57,13 +57,10 @@ impl App {
 
     /// After a copy: the offer to pretty-print, once ever (`textViewShowJSONPromotion`).
     pub(super) fn json_promotion(&mut self, pane: PaneId, copied: &str) {
-        if self.globals.bool(an::JSON_PROMOTED_KEY) || !an::worth_promoting(copied) {
-            return;
-        }
         // Used up only when it shows, and it shows only while the selection offers the JSON
         // replacement (a box selection or one that changed does not).
-        let offers = self.replacement_kinds(pane).iter().any(|k| matches!(k, crate::ctx_menu::Replace::Json));
-        if !an::promotion_shows(offers) {
+        let offers = || self.replacement_kinds(pane).iter().any(|k| matches!(k, crate::ctx_menu::Replace::Json));
+        if !an::should_promote(self.globals.bool(an::JSON_PROMOTED_KEY), copied, offers) {
             return;
         }
         self.globals.set(an::JSON_PROMOTED_KEY, toml::Value::Boolean(true));

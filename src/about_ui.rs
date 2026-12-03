@@ -98,6 +98,11 @@ impl AboutWindow {
         self.host.focus();
     }
 
+    /// Takes the look the app says (`App::panel_theme`), each time it is shown.
+    pub fn follow_theme(&self, forced: Option<bool>) {
+        self.host.follow_theme(forced);
+    }
+
     /// All the text lines, for Copy.
     pub fn text(&self) -> String {
         self.lines.join("\n")

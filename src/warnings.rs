@@ -180,6 +180,20 @@ pub fn remember(spec: &Spec, s: &mut dyn Store, index: usize, checked: bool, now
     s.set(&selection_key(id), Value::Integer(index as i64));
 }
 
+/// A shown warning answered with button `index`: the choice is remembered when the checkbox was
+/// `checked` and the button may be, and listed in `catalog` at once, without counting as an
+/// automatic answer (`iTermWarning.m` `recordRememberedSelection`, iTerm2 11462c19a). True when
+/// something was remembered.
+pub fn remember_and_list(spec: &Spec, s: &mut dyn Store, catalog: &mut Catalog, index: usize, checked: bool, now: f64) -> bool {
+    let Some(id) = spec.id.as_deref() else { return false };
+    if !checked || spec.kind == Kind::Persistent || !spec.rememberable(index) {
+        return false;
+    }
+    remember(spec, s, index, true, now);
+    catalog.record_choice(spec, &spec.labels[index], episode(s, id, now), now);
+    true
+}
+
 /// Forgets a remembered answer (`clearSavedSelectionForIdentifier:`, `iTermWarning.m:271-282`).
 pub fn clear_saved(s: &mut dyn Store, id: &str) {
     s.remove(id);
@@ -392,11 +406,14 @@ impl Catalog {
     /// most once a second, so a flood costs one lookup.
     pub fn record_announcement(&mut self, s: &dyn Store, key: &str, title: &str, response: Option<&str>, automatic: bool, now: f64) -> bool {
         let Some(value) = s.get(key) else { return false };
-        let id = format!("{ANNOUNCEMENT_PREFIX}{key}");
-        let same = self.entries.get(&id).filter(|e| e.value.as_ref() == Some(&value));
-        if automatic && same.is_some_and(|e| now - e.last < ANNOUNCEMENT_RECORD_EVERY && now >= e.last) {
+        // The same choice hid it a moment ago: a flood costs this lookup and no allocation.
+        if automatic
+            && self.entries.values().any(|e| e.key.as_deref() == Some(key) && e.value.as_ref() == Some(&value) && now >= e.last && now - e.last < ANNOUNCEMENT_RECORD_EVERY)
+        {
             return true;
         }
+        let id = format!("{ANNOUNCEMENT_PREFIX}{key}");
+        let same = self.entries.get(&id).filter(|e| e.value.as_ref() == Some(&value));
         let previous = same.map_or(0, |e| e.count);
         let entry = Entry {
             id: id.clone(),
@@ -787,6 +804,25 @@ mod tests {
         c.record(&x, "OK", episode(&s, "NoSyncX", NOW), NOW + 1.0);
         c.record_choice(&x, "OK", episode(&s, "NoSyncX", NOW), NOW + 2.0);
         assert_eq!(c.entries["NoSyncX"].count, 1, "an automatic count is kept");
+    }
+
+    /// iTerm2 11462c19a: a shown warning's remembered choice is listed the moment it is made (through the
+    /// path the app's `warning_answered` takes), without counting as an automatic answer.
+    #[test]
+    fn a_remembered_choice_is_listed_when_it_is_made() {
+        let x = spec(Kind::Permanent, &["OK", "Cancel"], Some(1));
+        let mut s = MapStore::default();
+        let mut c = Catalog::default();
+        assert!(!remember_and_list(&x, &mut s, &mut c, 0, false, NOW), "the box was not checked");
+        assert!(c.entries.is_empty() && s.get("NoSyncX").is_none());
+        assert!(!remember_and_list(&x, &mut s, &mut c, 1, true, NOW), "Cancel is never remembered");
+        assert!(remember_and_list(&x, &mut s, &mut c, 0, true, NOW));
+        assert_eq!(s.get("NoSyncX"), Some(Value::Boolean(true)));
+        let listed = c.current(&s, NOW);
+        assert_eq!((listed.len(), listed[0].label.as_str(), listed[0].count), (1, "OK", 0));
+        let persistent = Spec { kind: Kind::Persistent, ..x.clone() };
+        assert!(!remember_and_list(&persistent, &mut s, &mut c, 0, true, NOW), "a persistent warning is never remembered");
+        assert!(include_str!("app/warnings_app.rs").contains("warnings::remember_and_list(spec, &mut self.globals, &mut self.suppressed"));
     }
 
     #[test]
