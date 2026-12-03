@@ -937,7 +937,11 @@ mod tests {
         gw2.cookie = Some("GW2".into());
         let mut shell = Pane::tmux(3, 0, 0, 10, 4);
         shell.cookie = Some("SHELL".into());
-        panes.extend([(1, gw1), (2, gw2), (3, shell), (10, Pane::tmux(10, 1, 5, 10, 4)), (11, Pane::tmux(11, 2, 5, 10, 4)), (12, Pane::tmux(12, 99, 5, 10, 4))]);
+        // A plain pane that runs no tmux and has no cookie, and a gateway whose cookie is empty
+        // (a session started with cookies off) with a pane behind it.
+        let mut empty_gw = Pane::tmux(5, 0, 0, 10, 4);
+        empty_gw.cookie = Some(String::new());
+        panes.extend([(1, gw1), (2, gw2), (3, shell), (4, Pane::chunked_for_test(4, vec![])), (5, empty_gw), (10, Pane::tmux(10, 1, 5, 10, 4)), (11, Pane::tmux(11, 2, 5, 10, 4)), (12, Pane::tmux(12, 99, 5, 10, 4)), (13, Pane::tmux(13, 5, 5, 10, 4))]);
         let may = |pane, cookie: &str| may_report(owning_cookie(&panes, pane), Some(cookie));
         assert!(may(10, "GW1"), "the gateway's cookie reaches its tmux pane");
         assert!(!may(10, "GW2"), "another gateway's cookie does not");
@@ -946,8 +950,18 @@ mod tests {
         assert!(!may(12, "GW1") && !may(12, ""), "a pane whose gateway is gone has no owner");
         assert!(may(1, "GW1") && !may(1, "GW2"), "a session's own cookie, as before");
         assert!(!may(404, "GW1"));
+        // A plain pane with no cookie has no owner, and an empty gateway cookie owns nothing, however the request spells it.
+        assert!(owning_cookie(&panes, 4).is_none() && !may(4, "GW1") && !may(4, ""));
+        assert!(!may(5, "") && !may(13, "") && !may(13, "GW1"), "an empty cookie never matches, not even itself");
         // The allowlist still leaves every other function in another session refused.
         assert!(!hook_may_invoke(may(11, "GW1"), false, "iterm2.interpolate(string: \"x\")"));
+    }
+
+    /// The known limit of a gateway's cookie is in the help, where a person who meets it looks.
+    #[test]
+    fn the_tmux_cookie_limit_is_in_the_help() {
+        let help = include_str!("../docs/help/python-api-auth.md");
+        assert!(help.contains("a pane of a tmux session inherits the cookie from the shell that started the tmux server"), "the limit is written down");
     }
 
     /// A cookie-bound connection may ask which session shows a tmux pane, and nothing else beyond its own

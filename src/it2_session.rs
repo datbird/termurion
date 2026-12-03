@@ -893,6 +893,14 @@ mod tests {
         k.archive_all();
         assert!(!k.delete_id(&a), "an archived clipping is not deleted");
         assert_eq!(k.archive[0].len(), 2);
+        // A delete that arrives while an archive shows is not made behind it: the live list comes back.
+        let d = k.add_with_id(clip("d")).unwrap();
+        let e = k.add_with_id(clip("e")).unwrap();
+        k.view = Some(0);
+        assert!(!k.viewing_live());
+        assert!(k.delete_id(&d));
+        assert!(k.viewing_live() && k.view.is_none(), "the person sees the live list the clipping left");
+        assert_eq!(k.live.iter().map(|x| x.id.clone()).collect::<Vec<_>>(), vec![e]);
     }
 
     #[test]

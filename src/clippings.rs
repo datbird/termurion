@@ -108,10 +108,13 @@ impl Clippings {
     }
 
     /// Removes the live clipping with this ID (never an archived one). False when there is none.
+    /// The view goes back to the live list, as an add does, so the removal is seen and not made
+    /// behind an archive that is showing.
     pub fn delete_id(&mut self, id: &str) -> bool {
         match self.live.iter().position(|c| c.id == id) {
             Some(i) => {
                 self.live.remove(i);
+                self.view = None;
                 true
             }
             None => false,

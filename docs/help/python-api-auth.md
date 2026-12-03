@@ -25,6 +25,8 @@ Turning on the session cookie option asks you to confirm: "New sessions will con
 
 Any program you run in such a shell inherits the cookie, so it can use the API. Leave the option off if that worries you.
 
+One limit with tmux: a pane of a tmux session inherits the cookie from the shell that started the tmux server, not from the session you attach with. If you attach from one Termurion session to a server that another one started, `it2` commands in those panes present the other session's cookie and are refused. Start the tmux server from the session you will use, or run `tmux kill-server` and start it again from there.
+
 ## The allow-all option
 
 Settings > General > Python API > Authentication method for Python API has two choices:
