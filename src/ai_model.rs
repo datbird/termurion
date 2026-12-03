@@ -1227,4 +1227,15 @@ mod tests {
         assert_eq!(pick("gone", Some("else"), Some(&openai), &without), None);
         assert_eq!(pick("gone", Some("else"), Some("3"), &without), Some("3".to_string()), "a local chat stays local");
     }
+
+    #[test]
+    fn retired_models_tie_to_bundled_catalog_removals() {
+        let c = bundled();
+        let mut seen = std::collections::HashSet::new();
+        for (name, vendor) in RETIRED {
+            assert!(seen.insert(name), "duplicate retired entry {name}");
+            assert!(c.named(name).is_none(), "retired model {name} is in the bundled catalog again");
+            assert!(c.recommended(vendor).is_some(), "retired model {name}'s vendor {vendor:?} has no recommended replacement");
+        }
+    }
 }
