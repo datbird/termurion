@@ -2007,7 +2007,7 @@ impl App {
     pub(super) fn restore_location_lock(&mut self, window: &crate::arrangement::Value) {
         let Some(lock) = window.as_table().and_then(crate::lock_location::LockLocation::read) else { return };
         if let Some(why) = crate::lock_location::refusal(crate::platform::window_place::session()) {
-            eprintln!("{why}");
+            crate::rlog!("{}", why);
             return;
         }
         self.loc_lock = Some(lock);

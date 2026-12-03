@@ -9277,8 +9277,10 @@ impl ApplicationHandler<UserEvent> for App {
             // reaches a terminal pane (`mouse_move`), not over the chrome.
             WindowEvent::CursorEntered { .. } => self.ffm_entered = true,
             WindowEvent::CursorLeft { .. } => {
-                // The pointer left the window: no Help tooltip stays up.
+                // The pointer left the window: no Help tooltip stays up, and clear FFM pointer state
+                // so entering another window at the same local coordinates does not look still.
                 self.ffm_entered = false;
+                self.ffm_left_panes();
                 let composer = self.composer_hover.take().is_some();
                 let tab = self.tab_hover.take().is_some();
                 self.tab_tip = None;

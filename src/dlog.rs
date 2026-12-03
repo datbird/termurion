@@ -272,7 +272,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("app/view_source_app.rs", 2),
     ("app/web_popover_app.rs", 4),
     ("app/webhost_app.rs", 8),
-    ("app/windows_ui.rs", 3),
+    ("app/windows_ui.rs", 4),
     ("app/workgroup_app.rs", 3),
     ("app/workgroup_restore_app.rs", 3),
     // The bell sound fallbacks: fixed sentences, no value of the setting.

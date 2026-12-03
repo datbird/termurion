@@ -1121,6 +1121,17 @@ mod tests {
         assert!(w.contains("    ffm_entered: bool,"), "a WinSlot field");
     }
 
+    #[test]
+    fn cursor_left_clears_ffm_pointer_state() {
+        let arm = MOD.split("WindowEvent::CursorLeft").nth(1).unwrap().split("WindowEvent::CursorMoved").next().unwrap();
+        assert!(arm.contains("self.ffm_left_panes()"), "CursorLeft must clear ffm pointer state");
+        // Same local (x, y) in Window B after leaving Window A: with at cleared, still is false.
+        let prev = crate::ffm::Target::new(1, crate::ffm::View::Terminal);
+        let now = crate::ffm::Target::new(2, crate::ffm::View::Terminal);
+        assert_eq!(crate::ffm::decide(prev, now, false, false, false), Some(crate::ffm::Target::new(2, crate::ffm::View::Nothing)));
+        assert_eq!(crate::ffm::decide(prev, now, false, false, true), None, "stale at would skip FFM");
+    }
+
     /// Final review 2, 3, 5: the pane focus asks the pure decision with the live window's
     /// state; the wheel report divides a touchpad's lines once; the pointer shape is refreshed
     /// once per move; a preference change forgets every window's cached shape.

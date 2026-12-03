@@ -78,6 +78,29 @@ fn write_all_eintr<W: Write>(writer: &mut W, mut buf: &[u8]) -> std::io::Result<
     Ok(())
 }
 
+enum ExitCheck {
+    Running,
+    Exited,
+    Lost,
+}
+
+/// Checks child exit with WNOWAIT so the child remains a zombie and its PGID cannot be reused before killpg.
+fn child_exited(pid: libc::pid_t) -> ExitCheck {
+    loop {
+        // SAFETY: siginfo_t is zero-initialized and waitid writes to it on exit.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) };
+        if r == 0 {
+            return if info.si_signo != 0 { ExitCheck::Exited } else { ExitCheck::Running };
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return ExitCheck::Lost;
+    }
+}
+
 impl Coprocess {
     /// Starts `command` in `cwd`. `notify` wakes the window when output comes or it ends.
     pub fn start(command: &str, mute: bool, cwd: &std::path::Path, notify: Arc<dyn Fn() + Send + Sync>) -> Result<Coprocess, String> {
@@ -205,11 +228,8 @@ impl Coprocess {
             }
             Err(TryRecvError::Empty) => false,
             Err(TryRecvError::Disconnected) => {
-                if let Some(child) = self.child.as_mut()
-                    && matches!(child.try_wait(), Ok(Some(_)))
-                {
-                    self.child = None;
-                }
+                // Keep self.child unreaped until stop()/Drop so the PGID stays pinned if a grandchild
+                // still holds stderr open or outlives the shell leader.
                 let (lock, cv) = &*self.stderr_done;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 if !*guard {
@@ -229,38 +249,40 @@ impl Coprocess {
         self.input = None;
     }
 
+    fn pipes_closed(&self) -> bool {
+        self.stdout_done.load(Ordering::Acquire) && *self.stderr_done.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Ends the coprocess and every program in its process group, and reaps cleanly.
     pub fn stop(&mut self) {
         self.input = None;
         self.output = None;
         self.held = None;
         if let Some(mut child) = self.child.take() {
-            let already_exited = matches!(child.try_wait(), Ok(Some(_)));
-            if !already_exited {
+            let pid = self.pgid.unwrap_or_else(|| child.id() as libc::pid_t);
+            let done = || !matches!(child_exited(pid), ExitCheck::Running) && self.pipes_closed();
+            if let Some(pg) = self.pgid {
+                // SAFETY: `child` has not been reaped yet, so `pg` is still its process group.
+                unsafe { libc::kill(-pg, libc::SIGTERM) };
+            } else {
+                let _ = child.kill();
+            }
+            let deadline = Instant::now() + TERM_GRACE;
+            while Instant::now() < deadline {
+                if done() {
+                    break;
+                }
+                std::thread::sleep(TERM_POLL);
+            }
+            if !done() {
                 if let Some(pg) = self.pgid {
-                    // SAFETY: `child` has not been reaped yet, so `pg` is still its process group.
-                    unsafe { libc::kill(-pg, libc::SIGTERM) };
+                    // SAFETY: `child` has still not been reaped, so `pg` is pinned.
+                    unsafe { libc::kill(-pg, libc::SIGKILL) };
                 } else {
                     let _ = child.kill();
                 }
-                let deadline = Instant::now() + TERM_GRACE;
-                let mut reaped = false;
-                while Instant::now() < deadline {
-                    if matches!(child.try_wait(), Ok(Some(_))) {
-                        reaped = true;
-                        break;
-                    }
-                    std::thread::sleep(TERM_POLL);
-                }
-                if !reaped {
-                    if let Some(pg) = self.pgid {
-                        // SAFETY: `child` has still not been reaped, so `pg` is valid.
-                        unsafe { libc::kill(-pg, libc::SIGKILL) };
-                    }
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
             }
+            let _ = child.wait();
         }
         for handle in self.threads.drain(..) {
             let _ = handle.join();
@@ -303,6 +325,42 @@ mod tests {
         }
         // SAFETY: kill(pid, 0) only probes whether the pid exists.
         unsafe { libc::kill(p, 0) == 0 }
+    }
+
+    fn pg_alive(pgid: u32) -> bool {
+        let Ok(p) = libc::pid_t::try_from(pgid) else { return false };
+        if p <= 0 {
+            return false;
+        }
+        // SAFETY: kill(-pgid, 0) only probes whether any process remains in the group.
+        unsafe { libc::kill(-p, 0) == 0 }
+    }
+
+    #[test]
+    fn unix_coprocess_stop_kills_grandchild_holding_pipes() {
+        let td = TempDir::new("coproc-grandchild");
+
+        // Case 1: shell exits immediately while grandchild holds stdout and stderr open.
+        let mut co = Coprocess::start("(sleep 30 &)", false, td.path(), Arc::new(|| {})).unwrap();
+        let pg = co.pid();
+        std::thread::sleep(Duration::from_millis(150));
+        let start = Instant::now();
+        co.stop();
+        assert!(start.elapsed() < Duration::from_secs(2), "stop hung on grandchild: {:?}", start.elapsed());
+        assert!(!pg_alive(pg), "grandchild in process group {pg} still alive");
+
+        // Case 2: shell closes stdout so finished() becomes true while grandchild still holds stderr.
+        let mut co = Coprocess::start("(sleep 30 >/dev/null &)", false, td.path(), Arc::new(|| {})).unwrap();
+        let pg = co.pid();
+        let end = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < end && !co.finished() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(co.finished(), "stdout should finish once shell closes it");
+        let start = Instant::now();
+        drop(co);
+        assert!(start.elapsed() < Duration::from_secs(2), "drop hung on stderr-holding grandchild: {:?}", start.elapsed());
+        assert!(!pg_alive(pg), "stderr-holding grandchild in process group {pg} still alive");
     }
 
     #[test]
