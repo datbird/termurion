@@ -1,4 +1,36 @@
-# Unix test gaps after P3
+# Unix parity status and test gaps
+
+## Status after 1.1.16 (Wave 0 + Wave 1)
+
+Termurion 1.1.16 closes the Tier 2A Unix backends and four Tier 2B desktop integrations across macOS and Linux in `src/platform/unix/` and `src/bin/`:
+
+- **Python API IPC, `cc-status`, and `it2` (`platform::unix::ipc`, `src/bin/cc-status.rs`, `src/bin/it2.rs`):** Unix domain socket listener (`0700` dir, `0600` socket) plus loopback TCP peer UID/PID lookup via `SO_PEERCRED` on Linux and `LOCAL_PEERPID` + `getpeereid` on macOS. `cc-status` and standalone `it2` ship on Windows, macOS, and Linux.
+- **Local `git` runner (`platform::unix::gitrun::SystemGitRun`):** `localfs`-judged repository directory, safe binary resolution, detached process group, timeout kill, and output cap.
+- **CLI utilities and SSH origin secret (`src/bin/termurion-utils.rs`, `platform::unix::utilities`, `platform::unix::ssh_secret`):** `/dev/tty` raw-mode guard, symlink creation for `imgcat`, `it2ssh`, `it2dl`, `it2ul`, `it2check`, `it2copy`, `it2getvar`, `it2git`, `it2attention`, `it2profile`, `it2setcolor`, `it2tip`, and related tools, `ssh-secret.sock` (`0600`) peer-checked IPC, and bundle packaging in `scripts/mac-bundle` and `scripts/linux-appimage`.
+- **Password manager CLI runner and live folder watchers (`platform::unix::proc::ProcessRunner`, `platform::unix::watch`, `src/dynamic_profiles_trust.rs`):** `DynamicScanner` and `ScriptsScanner` enable live Dynamic Profiles and Scripts scanning on macOS and Linux (closing all 8 Dynamic Profiles test gaps).
+- **Coprocesses (`platform::unix::coproc`):** Pipe-backed child processes in their own process group with bounded buffers (closing both Coprocesses test gaps).
+- **Trash and Open for Edit (`platform::unix::shellfs`, `platform::unix::files`):** macOS `NSFileManager` / `NSWorkspace` and Linux XDG Trash / `xdg-open`.
+- **macOS `DisableAppNap` and HotKey Dock Click Action (`platform::unix::shell_extras`):** macOS uses `NSProcessInfo::beginActivityWithOptions` (`UserInitiatedAllowingIdleSystemSleep`) and enables `HotKey Window Dock Click Action` in Settings.
+- **Lock Location display observer (`platform::unix::display`, `platform::macos::display_watch`, `platform::linux::display_watch`):** Listens for screen parameter changes on macOS and RandR events on X11; Wayland reports `"Wayland sends no monitor change events to a client"`.
+- **Bell sound player fallback (`platform::unix::clock`):** Linux resolves `pw-play`, `paplay`, or `aplay` on `PATH` and reports `"Bell sound is not available on Linux yet: no pw-play, paplay or aplay was found."` when none exists.
+- **Shell `PATH` fetch (`platform::shell_path`):** Spawns login-shell `PATH` probes in a new session (`setsid()`) so process-group cleanup works reliably under PTYs.
+- **Remaining Unix platform exclusions:** Browser panes report `"Browser is not available on <OS> yet"` on macOS and Linux (WebView2 is Windows-only). Python `uv` script runtime provisioning, Printing, Spaces/Virtual Desktops, and Bonjour remain deferred.
+
+## Refreshed test gap summary (1.1.16)
+
+- **Windows (`scripts/xt test --lib`):** 0 failures.
+- **Linux refreshed baseline (103 expected failures, down from 155 at P3):**
+  - Windows path forms and launch rules in assertions (`C:\`, `\` separators, `cmd.exe`, `conhost`, drive-letter/UNC checks): **50** (28 path + launch-rule checks, 22 plain-name path checks).
+  - Windows-only tools (`scripts`, Python `uv` provisioning, `tar.exe`, NTFS streams, zip): **33** (28 Windows-path fixtures, 5 archive/stream/zip fixtures).
+  - Windows text encoding and Unicode normalization APIs: **10** (6 normalization tests, 4 Windows code-page tests).
+  - Windows registry stub refusals (`default_term`, `url_schemes`): **5**.
+  - Conductor / Files to Copy Windows-style path checks (`conductor`, `ssh_inject` `/tmp` fixtures refused on Unix): **4**.
+  - Loaded debug timing bound (`synthetic::tests::filtering_a_large_buffer_is_quick`, passes alone): **1**.
+- **macOS:** Matches the Linux baseline plus the 2 `pwsh` shell-integration tests (`pane::tests::the_pwsh_script_*`) when `pwsh` is absent on the build host.
+
+---
+
+# Historical Unix test gaps record (P3)
 
 P0 made the crate and all programs compile on Linux and macOS. P1 (the Unix core) added the pseudo terminal, the session host, job tracking, paths, the clipboard, opening URLs and files, tmux `-CC` and window restore, and moved the remaining Win32 code under `src/platform/`. P2 (macOS) added the Cmd shortcut key, the native menu bar, Quit and Dock handling, the ad hoc signed `Termurion.app`, system-wide hotkeys, notifications, the Keychain and Touch ID gate, quarantine and Finder aliases, and the iTerm2 settings import. P3 (Linux) added the in-window menu bar and pop-up menus, desktop notifications, the Secret Service and the account password gate, system-wide hotkeys on X11, downloads that keep their origin, and the AppImage. This file records what still fails and why.
 
