@@ -1324,9 +1324,6 @@ pub struct App {
     tab_colors: HashMap<PaneId, alacritty_terminal::vte::ansi::Rgb>,
     /// tmux windows opening in new Termurion windows: their saved origin and size, by tab.
     tmux_geometry: HashMap<u64, (Option<(i32, i32)>, Option<crate::tmux_persist::WinSize>)>,
-    /// Tab groups tmux saved as collapsed, to collapse once the attach's tabs are in, and whether they are.
-    tmux_collapsed: std::collections::BTreeSet<String>,
-    tmux_collapsed_armed: bool,
     /// Each Termurion window's last place and size while not minimized (by window key).
     tmux_last_geometry: HashMap<u64, ((i32, i32), Option<crate::tmux_persist::WinSize>)>,
     /// Background images by path (None for a file that does not load), and folder
@@ -3109,8 +3106,6 @@ pub fn run() {
         fireworks: HashMap::new(),
         tab_colors: HashMap::new(),
         tmux_geometry: HashMap::new(),
-        tmux_collapsed: Default::default(),
-        tmux_collapsed_armed: false,
         tmux_last_geometry: HashMap::new(),
         attention_due: None,
         steal_asked: None,
@@ -6132,7 +6127,7 @@ impl App {
             .map(|(id, rect)| (id, self.grid_size_for(id, rect), self.pane_cell(id)))
             .collect();
         self.pane_faces.mark_laid();
-        self.tmux_report_sizes();
+        self.tmux_report_sizes(None);
         let mut reframe = Vec::new();
         let mut resize_reports = Vec::new();
         for (id, (cols, rows), (cw, ch)) in sizes {

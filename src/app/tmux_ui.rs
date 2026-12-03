@@ -61,6 +61,9 @@ pub(super) struct TmuxGw {
     pub(super) writes_at: Option<Instant>,
     /// The client size was read before the restored gateway's tab existed: read it again.
     size_stale: bool,
+    /// Collapsed groups restored from `@tab_groups` that settle once this gateway's attach finishes.
+    pub(super) collapsed: std::collections::BTreeSet<String>,
+    pub(super) collapsed_armed: bool,
 }
 
 /// Tags for commands typed through C, above the controller's.
@@ -73,7 +76,7 @@ impl TmuxGw {
     pub(super) fn new(newline: &str, tolerate_unrecognized: bool, client: String, ctl: crate::tmux_controller::Controller, dcs_id: String) -> TmuxGw {
         let mut gw = Gateway::new(newline);
         gw.tolerate_unrecognized = tolerate_unrecognized;
-        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false }
+        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false, collapsed: Default::default(), collapsed_armed: false }
     }
 
     /// A restored gateway starts again (`PS:2109-2115`): the session it was attached to, then

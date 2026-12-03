@@ -160,6 +160,10 @@ impl Tracker {
         *self.awaiting.entry(window).or_default() += 1;
     }
 
+    pub fn is_awaiting(&self, window: u32) -> bool {
+        self.awaiting.contains_key(&window)
+    }
+
     pub fn stopped_awaiting(&mut self, window: u32) {
         if let Some(n) = self.awaiting.get_mut(&window) {
             *n -= 1;

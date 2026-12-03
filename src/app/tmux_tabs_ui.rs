@@ -27,6 +27,7 @@ impl App {
     pub(super) fn tmux_actions(&mut self, gw: PaneId, actions: Vec<Action>, event_loop: &ActiveEventLoop) -> bool {
         // Output and status lines change no pane or tab: no relayout for them.
         let changes = actions.iter().any(|a| !matches!(a, Action::Output(..) | Action::StatusLine { .. } | Action::NewWindowReply { .. } | Action::Abandoned(..) | Action::PanePid { .. } | Action::Refused(_)));
+        let has_relayout = actions.iter().any(|a| matches!(a, Action::Relayout { .. }));
         for a in actions {
             match a {
                 Action::Open { window, node, panes, place, background, initial } => self.tmux_open(gw, window, node, panes, place, background, initial),
@@ -82,28 +83,18 @@ impl App {
                     }
                     let title = self.tmux_title(&value);
                     if let Some(first) = self.tmux_window_panes(gw, window).first().copied() {
-                        // The tab may still wait to become a window.
-                        let mut pending = self.pending_windows.iter_mut().flat_map(|w| match w {
-                            windows_ui::NewWindow::Tab(t) | windows_ui::NewWindow::TornOff(t, _) => std::slice::from_mut(t),
-                            windows_ui::NewWindow::Tabs(ts) => ts.as_mut_slice(),
-                            _ => &mut [],
-                        });
-                        match pending.find(|t| t.layout.panes().contains(&first)) {
-                            Some(t) => t.title = Some(title),
-                            None => self.with_tab_of(first, |t| t.title = Some(title)),
-                        }
+                        self.with_tab_of(first, |t| t.title = Some(title));
                         super::tab::note_changed(first);
                     }
                 }
                 // AutoHideTmuxClientSession: once the attach's windows have opened (they may
                 // still wait to become windows), the gateway is buried.
                 Action::InitialWindowsOpened => {
-                    self.tmux_collapsed_armed = true;
-                    self.tmux_settle_restored_groups();
-                    if self.globals.bool("AutoHideTmuxClientSession")
-                        && let Some(t) = self.tmux.get_mut(&gw) {
-                            t.bury_pending = !t.auto_buried;
-                        }
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        t.collapsed_armed = true;
+                        t.bury_pending = self.globals.bool("AutoHideTmuxClientSession") && !t.auto_buried;
+                    }
+                    self.tmux_settle_restored_groups(gw);
                 }
                 Action::Relayout { window, node, added, removed, kept, zoomed, zoom } => {
                     let first = kept.first().copied();
@@ -282,7 +273,10 @@ impl App {
         }
         self.tmux_forget_pids();
         if changes {
-            self.tmux_settle_restored_groups();
+            self.tmux_settle_restored_groups(gw);
+            if has_relayout && !self.fit_bar_change() {
+                self.tmux_report_sizes(Some(gw));
+            }
             self.relayout();
             self.tmux_save_affinities(gw);
             self.tmux_watch_status(gw);
@@ -388,16 +382,22 @@ impl App {
         }
     }
 
-    /// Groups saved as collapsed stay collapsed once the attach has put its tabs in: a group
+    /// Groups saved as collapsed stay collapsed once `gw`'s attach has put its tabs in: a group
     /// holding the selected tab collapses by moving the selection out (when it is not the whole
     /// window, which cannot collapse).
-    pub(super) fn tmux_settle_restored_groups(&mut self) {
-        if !self.tmux_collapsed_armed {
-            return;
+    pub(super) fn tmux_settle_restored_groups(&mut self, gw: PaneId) {
+        let pending: Vec<String> = {
+            let Some(t) = self.tmux.get(&gw).filter(|t| t.collapsed_armed) else {
+                return;
+            };
+            t.collapsed.iter().filter(|id| !self.members(id).is_empty()).cloned().collect()
+        };
+        if let Some(t) = self.tmux.get_mut(&gw) {
+            for id in &pending {
+                t.collapsed.remove(id);
+            }
         }
-        let pending: Vec<String> = self.tmux_collapsed.iter().filter(|id| !self.members(id).is_empty()).cloned().collect();
         for id in pending {
-            self.tmux_collapsed.remove(&id);
             if self.members(&id).first().and_then(|i| self.tabs[*i].group.as_ref()).is_some_and(|g| !g.collapsed) {
                 self.collapse_group(&id);
             }
@@ -464,7 +464,7 @@ impl App {
             let _ = crate::platform::caption::request_inner_size(w, winit::dpi::LogicalSize::new((x as f64 - dw).max(100.0), (y as f64 - dh).max(100.0)));
         }
         // A hotkey window's place is its profile's, not where tmux last had a window.
-        if let Some(p) = origin.filter(|_| crate::tmux_windows::should_apply_saved_origin(false, 0, false, self.hotkey.is_some())) {
+        if let Some(p) = origin.filter(|_| crate::tmux_windows::should_apply_saved_origin(self.hotkey.is_some())) {
             let monitors: Vec<(i32, i32, i32, i32)> = w.available_monitors().map(|m| (m.position().x, m.position().y, m.size().width as i32, m.size().height as i32)).collect();
             let outer = w.outer_size();
             let (x, y) = crate::tmux_persist::visible_origin(p, (outer.width as i32, outer.height as i32), &monitors);
@@ -795,8 +795,20 @@ impl App {
         }
     }
 
-    /// Runs `f` on the tab that holds `pane`, in whichever window has it.
+    /// Runs `f` on the tab that holds `pane`, in whichever window has it (including tabs waiting
+    /// in `pending_windows` for their new window to open).
     fn with_tab_of(&mut self, pane: PaneId, f: impl FnOnce(&mut Tab)) {
+        for w in &mut self.pending_windows {
+            let tabs = match w {
+                windows_ui::NewWindow::Tab(t) | windows_ui::NewWindow::TornOff(t, _) => std::slice::from_mut(t),
+                windows_ui::NewWindow::Tabs(ts) => ts.as_mut_slice(),
+                _ => &mut [],
+            };
+            if let Some(t) = tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
+                f(t);
+                return;
+            }
+        }
         if self.enter_pane_window(pane)
             && let Some(t) = self.tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
                 f(t);
@@ -921,9 +933,12 @@ impl App {
         // The tab's saved group, unless it is one that lives in another window.
         if let Some(m) = restore.tab_group.as_ref().filter(|m| !self.group_lives_elsewhere(&m.id)) {
             // A collapsed group stays collapsed once the attach is in (see tmux_settle_restored_groups).
-            if m.collapsed && initial {
-                self.tmux_collapsed.insert(m.id.clone());
-                self.tmux_collapsed_armed = false;
+            if m.collapsed
+                && initial
+                && let Some(t) = self.tmux.get_mut(&gw)
+            {
+                t.collapsed.insert(m.id.clone());
+                t.collapsed_armed = false;
             }
             tab.group = Some(TabGroup { id: m.id.clone(), name: m.name.clone().unwrap_or_default(), color: m.color.map_or(crate::tab_groups::next_color(0), |(r, g, b)| crate::palette::rgb(r, g, b)), collapsed: m.collapsed && !initial });
         }
@@ -1068,8 +1083,9 @@ impl App {
     }
 
     /// After a layout of the current window: each tmux tab's size in cells (its whole area,
-    /// a divider counting as a cell as in tmux) goes to its session.
-    pub(super) fn tmux_report_sizes(&mut self) {
+    /// a divider counting as a cell as in tmux) goes to its session. `from_layout_gw` names
+    /// the gateway whose `Action::Relayout` triggered this pass.
+    pub(super) fn tmux_report_sizes(&mut self, from_layout_gw: Option<PaneId>) {
         if self.tmux.is_empty() {
             return;
         }
@@ -1104,12 +1120,8 @@ impl App {
         for gw in changed {
             let Some(g) = self.tmux.get_mut(&gw) else { continue };
             let sizes: Vec<(u32, (u32, u32))> = g.tab_sizes.iter().filter(|(w, _)| g.ctl.windows.contains_key(w)).map(|(w, s)| (*w, *s)).collect();
-            g.ctl.tabs_resized(&sizes, &mut g.gw);
+            g.ctl.tabs_resized(&sizes, from_layout_gw == Some(gw), &mut g.gw);
             self.tmux_flush(gw);
-        }
-        // The layout pass is over: a layout change before it no longer explains a later resize.
-        for g in self.tmux.values_mut() {
-            g.ctl.layout_pass_done();
         }
     }
 
@@ -1790,5 +1802,16 @@ mod tests {
         let answer = &ui[ui.find("fn tmux_close_answer(").unwrap()..];
         let answer = &answer[..answer.find("pub(super) fn tmux_finish_close").unwrap()];
         assert!(answer.contains("for (i, (gw, windows)) in scope.iter().enumerate()") && answer.contains("self.tmux_gateway_input(*gw, b\"\\x1b\", true)"));
+    }
+
+    #[test]
+    fn with_tab_of_reaches_pending_windows_and_collapsed_arm_is_per_gateway() {
+        let src = include_str!("tmux_tabs_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let with_tab = &src[src.find("fn with_tab_of(").unwrap()..];
+        let with_tab = &with_tab[..with_tab.find("\n    ///").unwrap()];
+        assert!(with_tab.contains("self.pending_windows"), "zoom-refresh before window open reaches the pending tab");
+        assert!(src.contains("t.collapsed_armed = true"), "arming is per gateway");
+        assert!(src.contains("Action::Refused(text) => self.show_toast(&text)"));
+        assert!(src.contains("self.tmux_report_sizes(Some(gw))"));
     }
 }

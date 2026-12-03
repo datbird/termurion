@@ -336,8 +336,6 @@ pub struct Controller {
     zoomed: BTreeSet<u32>,
     /// Refuses size requests that answer layout changes when they ping-pong.
     guard: crate::tmux_sizes::Oscillation,
-    /// A layout change came since the last size report: the next one answers it.
-    layout_driven: bool,
     /// The tab sizes last reported, and when the guard lets a refused fit try again.
     last_tabs: Vec<(u32, (u32, u32))>,
     retry_due: Option<f64>,
@@ -456,7 +454,6 @@ impl Controller {
             raw: HashMap::new(),
             zoomed: BTreeSet::new(),
             guard: Default::default(),
-            layout_driven: false,
             last_tabs: Vec::new(),
             retry_due: None,
             session_windows: HashMap::new(),
@@ -520,9 +517,10 @@ impl Controller {
     }
 
     /// The tmux tabs' sizes in cells (by tmux window) after Termurion laid them out: per
-    /// window on tmux 2.9 and later, else one client size, the smallest.
-    pub fn tabs_resized(&mut self, tabs: &[(u32, (u32, u32))], gw: &mut Gateway) {
-        let from_layout = std::mem::take(&mut self.layout_driven);
+    /// window on tmux 2.9 and later, else one client size, the smallest. `from_layout` is
+    /// decided by the caller's call path (true when answering an `Action::Relayout`, false for
+    /// a user or window resize).
+    pub fn tabs_resized(&mut self, tabs: &[(u32, (u32, u32))], from_layout: bool, gw: &mut Gateway) {
         self.fit(tabs, from_layout, gw);
     }
 
@@ -586,12 +584,6 @@ impl Controller {
             .collect();
         self.outstanding += 1;
         gw.send_list(list, false);
-    }
-
-    /// The app finished a layout pass and reported sizes (or had none to report): the layout
-    /// change that came before it is answered, so the next size report is not one.
-    pub fn layout_pass_done(&mut self) {
-        self.layout_driven = false;
     }
 
     /// A refused fit tries once more when the guard's interval has passed: the refused size may be
@@ -1437,7 +1429,8 @@ impl Controller {
         match req {
             Req::Ignore => {}
             Req::CurrentBeforeSelect { window, id } => {
-                // tmux sends no notification when the window is already current.
+                // tmux sends no notification when the window is already current. Note: a stale
+                // local window map can count an echo that never comes (same as upstream).
                 if ok && text.trim() != format!("@{window}") {
                     self.ignore_window_changes += 1;
                     self.expecting_echo.insert(id);
@@ -1668,15 +1661,16 @@ impl Controller {
                 self.sessions = text.lines().filter_map(|l| l.split_once(' ')).filter_map(|(id, name)| Some((id.strip_prefix('$')?.parse().ok()?, name.to_string()))).collect();
             }
             Req::ListWindows => {
+                if !ok {
+                    return Some(out);
+                }
                 self.attach_read = true;
                 let windows = tmux_windows::parse_windows(text, self.v(), self.tab_bug);
                 // Titles and groups of windows that no longer exist are forgotten (the next save
                 // writes the pruned set).
                 let existing: BTreeSet<u32> = windows.iter().map(|w| w.id).collect();
-                if ok {
-                    self.per_tab.retain(|w, _| existing.contains(w));
-                    self.tab_groups.retain(|w, _| existing.contains(w));
-                }
+                self.per_tab.retain(|w, _| existing.contains(w));
+                self.tab_groups.retain(|w, _| existing.contains(w));
                 for w in &windows {
                     if let Some(node) = tmux_layout::parse(&w.layout) {
                         self.dropped.learned(w.id, &tmux_layout::panes(&node));
@@ -2051,7 +2045,6 @@ impl Controller {
         let Some(node) = tmux_layout::parse(layout) else {
             return vec![Action::Abort(format!("Error parsing layout {layout}"))];
         };
-        self.layout_driven = true;
         self.dropped.learned(window, &tmux_layout::panes(&node));
         match zoomed {
             Some(true) => self.zoomed.insert(window),
@@ -2390,14 +2383,14 @@ mod tests {
     fn resizes_follow_the_size_mode() {
         let mut r = opened();
         r.sent();
-        r.ctl.tabs_resized(&[(0, (100, 30))], &mut r.gw);
+        r.ctl.tabs_resized(&[(0, (100, 30))], false, &mut r.gw);
         assert_eq!(r.sent(), "resize-window -x 100 -y 30 -t @0\r", "tmux 3.1: per window with resize-window");
         r.answer(Some(""));
-        r.ctl.tabs_resized(&[(0, (100, 30))], &mut r.gw);
+        r.ctl.tabs_resized(&[(0, (100, 30))], false, &mut r.gw);
         assert!(r.sent().is_empty(), "unchanged");
         // Fixed size (variable sizes off): one client size, then the relist relays out.
         r.ctl.prefs.variable_sizes = false;
-        r.ctl.tabs_resized(&[(0, (90, 20)), (5, (100, 25))], &mut r.gw);
+        r.ctl.tabs_resized(&[(0, (90, 20)), (5, (100, 25))], false, &mut r.gw);
         let sent = r.sent();
         assert!(sent.starts_with("set -t $0 @iterm2_size 90,20; refresh-client -C 90,20; list-windows -F "), "{sent}");
         r.answer(Some(""));
@@ -2832,7 +2825,7 @@ mod tests {
         r.ctl.select_pane(5, sel(5), &mut r.gw);
         let sent = r.sent();
         assert_eq!(sent.matches("select-pane").count(), 2, "{sent}");
-        // tmux was in @9, then @0 after the first select: both moves echo.
+        // tmux was in @9, then @0 after the first select: both moves echo (Rig answers in FIFO order).
         for reply in ["@9", "", "@0", ""] {
             r.answer(Some(reply));
         }
@@ -2880,6 +2873,20 @@ mod tests {
         r.sent();
         r.ctl.save_window_state(&groups, &mut r.gw);
         assert_eq!(r.sent(), "");
+        // A failed ListWindows never marks the attach list as read, and a failed DisplayOne still
+        // drops the window from awaiting_layout.
+        reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+        let list_tag = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::ListWindows)).map(|(t, _)| *t).unwrap();
+        r.ctl.reply(list_tag, false, "err", b"", &mut r.gw);
+        assert!(!r.ctl.attach_read);
+        r.sent();
+        r.ctl.save_window_state(&groups, &mut r.gw);
+        assert_eq!(r.sent(), "");
+        r.lines(&["%window-add @7"]);
+        assert!(r.ctl.dropped.is_awaiting(7));
+        let disp_tag = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::DisplayOne(7))).map(|(t, _)| *t).unwrap();
+        r.ctl.reply(disp_tag, false, "gone", b"", &mut r.gw);
+        assert!(!r.ctl.dropped.is_awaiting(7));
     }
 
     #[test]
@@ -3577,7 +3584,7 @@ mod tests {
         let mut sent = Vec::new();
         for w in [196, 193, 196, 193, 196] {
             r.lines(&[&format!("%layout-change @0 {TWO} {TWO} *")]);
-            r.ctl.tabs_resized(&[(0, (w, 43))], &mut r.gw);
+            r.ctl.tabs_resized(&[(0, (w, 43))], true, &mut r.gw);
             sent.push(r.sent());
             if !sent.last().unwrap().is_empty() {
                 r.answer(Some(""));
@@ -3587,7 +3594,7 @@ mod tests {
         assert_eq!(sent[3], "", "the third return is refused: {sent:?}");
         assert_eq!(sent[4], "");
         // A user resize (no layout change before it) is never refused.
-        r.ctl.tabs_resized(&[(0, (193, 43))], &mut r.gw);
+        r.ctl.tabs_resized(&[(0, (193, 43))], false, &mut r.gw);
         assert!(r.sent().starts_with("resize-window -x 193"));
     }
 
@@ -3595,10 +3602,11 @@ mod tests {
     fn a_user_resize_after_a_quiet_layout_change_is_never_refused() {
         let mut r = two_panes();
         // tmux echoes a layout after a user resize; the tab size did not change, so no report.
+        // An intervening layout change that adds panes defers its relayout while a user resize
+        // still passes false and is never refused.
         r.lines(&[&format!("%layout-change @0 {TWO} {TWO} *")]);
-        r.ctl.layout_pass_done();
         for w in [196, 193, 196, 193, 196, 193] {
-            r.ctl.tabs_resized(&[(0, (w, 43))], &mut r.gw);
+            r.ctl.tabs_resized(&[(0, (w, 43))], false, &mut r.gw);
             assert!(r.sent().contains(&format!("resize-window -x {w}")), "{w}");
             r.answer(Some(""));
         }
@@ -3610,7 +3618,7 @@ mod tests {
         let mut r = two_panes();
         for w in [196, 193, 196, 193] {
             r.lines(&[&format!("%layout-change @0 {TWO} {TWO} *")]);
-            r.ctl.tabs_resized(&[(0, (w, 43))], &mut r.gw);
+            r.ctl.tabs_resized(&[(0, (w, 43))], true, &mut r.gw);
             // A command nobody sent has no reply to answer.
             if !r.sent().is_empty() {
                 r.answer(Some(""));
@@ -3629,7 +3637,7 @@ mod tests {
         r.answer(Some(""));
         for w in [196, 193, 196, 193, 196, 193] {
             r.lines(&[&format!("%layout-change @0 {TWO} {TWO} *")]);
-            r.ctl.tabs_resized(&[(0, (w, 43))], &mut r.gw);
+            r.ctl.tabs_resized(&[(0, (w, 43))], true, &mut r.gw);
             // A command nobody sent has no reply to answer.
             if !r.sent().is_empty() {
                 r.answer(Some(""));
@@ -3671,10 +3679,14 @@ mod tests {
             r.ctl.reply(tag, true, "", b"", &mut r.gw);
         }
         sent += &r.sent();
-        // The attach asks for no size of a window: a split window stays what tmux has until the
-        // tab reports the size it measured.
+        // Before the tab measures its split layout, attach sends no per-window resize or pin;
+        // once the tab reports its layout size, refresh-client -C @0 goes out. (Split-window
+        // attach pinning on tmux 3.8 arrives with Wave 2 floating panes; until then
+        // open_windows_of_size sends the attaching client size up front.)
         assert!(!sent.contains("resize-window") && !sent.contains("refresh-client -C @"), "{sent}");
         assert_eq!(r.ctl.windows[&0], vec![0, 1]);
+        r.ctl.tabs_resized(&[(0, (78, 22))], false, &mut r.gw);
+        assert_eq!(r.sent(), "refresh-client -C @0:78x22\r");
     }
 
     #[test]

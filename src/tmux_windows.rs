@@ -42,10 +42,9 @@ pub fn select_follows_tmux<T: PartialEq>(selected: Option<T>, this: T) -> bool {
 
 /// Whether a tmux window's saved origin moves the Termurion window that holds it (iTerm2 7f9f24a1c).
 /// A hotkey window's place comes from its profile (the top of the screen, say), never from where
-/// tmux last had a window. `use_original`: tmux windows open as tabs in the attaching window;
-/// `initial_tabs`: how many tabs it had first.
-pub fn should_apply_saved_origin(use_original: bool, initial_tabs: usize, initial: bool, hotkey: bool) -> bool {
-    !hotkey && (!use_original || initial_tabs < 2 || !initial)
+/// tmux last had a window; Termurion applies saved origins only to new windows.
+pub fn should_apply_saved_origin(hotkey: bool) -> bool {
+    !hotkey
 }
 
 /// A session Termurion runs itself (a file's command, a web page) may join the current tab as a
@@ -521,16 +520,9 @@ mod tests {
     /// A hotkey window's place comes from its profile, never from a tmux window's saved origin.
     #[test]
     fn a_hotkey_window_does_not_move_to_a_tmux_position() {
-        for (use_original, tabs, initial) in [(true, 1, true), (false, 5, true), (true, 5, false), (true, 2, true)] {
-            assert!(!should_apply_saved_origin(use_original, tabs, initial, true));
-        }
-        // An ordinary window keeps iTerm2's rule: not when the attaching window has other tabs of
-        // its own and the windows open in it as tabs.
-        assert!(should_apply_saved_origin(false, 3, true, false));
-        assert!(should_apply_saved_origin(true, 1, true, false));
-        assert!(should_apply_saved_origin(true, 4, false, false));
-        assert!(!should_apply_saved_origin(true, 2, true, false));
+        assert!(!should_apply_saved_origin(true));
+        assert!(should_apply_saved_origin(false));
         let ui = include_str!("app/tmux_tabs_ui.rs");
-        assert!(ui.contains("should_apply_saved_origin(false, 0, false, self.hotkey.is_some())"));
+        assert!(ui.contains("should_apply_saved_origin(self.hotkey.is_some())"));
     }
 }

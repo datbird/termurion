@@ -379,6 +379,7 @@ mod tests {
         /// the controller the tab sizes.
         fn actions(&mut self, actions: Vec<Action>) {
             let mut resized = false;
+            let mut from_layout = false;
             for a in &actions {
                 match a {
                     Action::Open { window, panes, .. } => {
@@ -390,6 +391,7 @@ mod tests {
                     }
                     Action::Relayout { added, removed, .. } => {
                         resized = true;
+                        from_layout = true;
                         for p in added {
                             self.ctl.watch_pane(p.pane, true, &mut self.gw);
                         }
@@ -414,7 +416,7 @@ mod tests {
             self.actions.extend(actions);
             if resized {
                 let sizes: Vec<(u32, (u32, u32))> = self.sizes.iter().filter(|(w, _)| self.ctl.windows.contains_key(w)).map(|(w, s)| (*w, *s)).collect();
-                self.ctl.tabs_resized(&sizes, &mut self.gw);
+                self.ctl.tabs_resized(&sizes, from_layout, &mut self.gw);
             }
         }
 
@@ -756,7 +758,7 @@ mod tests {
         // Client resize to a new tab size.
         l.sizes.insert(w, (90, 26));
         let sizes: Vec<(u32, (u32, u32))> = l.sizes.iter().map(|(a, b)| (*a, *b)).collect();
-        l.ctl.tabs_resized(&sizes, &mut l.gw);
+        l.ctl.tabs_resized(&sizes, false, &mut l.gw);
         l.flush();
         l.settle(Duration::from_secs(1));
         let after = layout_of(&mut l);
