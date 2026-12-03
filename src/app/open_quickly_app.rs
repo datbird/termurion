@@ -289,8 +289,9 @@ impl App {
         }
 
         // Every menu command Termurion runs, then the Scripts menu's script items.
+        let browser_profiles = self.globals.bool("BrowserProfiles");
         s.menu_items = crate::menus::shown_items()
-            .filter(|i| !i.separator && !i.submenu && !i.selector.is_empty() && crate::commands::status(i) == crate::commands::Status::Done)
+            .filter(|i| !i.separator && !i.submenu && !i.selector.is_empty() && crate::commands::status(i) == crate::commands::Status::Done && (browser_profiles || i.path.first().map(String::as_str) != Some("Web")))
             .map(|i| (i.id(), crate::menus::shown_label(i.label()), i.path[..i.path.len().saturating_sub(1)].to_vec(), i.alternate))
             .collect();
         s.menu_items.extend(self.quickly_script_menu_items());
@@ -553,5 +554,18 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn web_menu_items_stay_hidden_when_browser_profiles_are_off() {
+        let oq = include_str!("open_quickly_app.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(oq.contains("let browser_profiles = self.globals.bool(\"BrowserProfiles\")"));
+        assert!(oq.contains("i.path.first().map(String::as_str) != Some(\"Web\")"));
+        let menu = include_str!("menu.rs").split("#[cfg(test)]").next().unwrap();
+        let run = &menu[menu.find("fn run_command(").unwrap()..];
+        assert!(run[..run.find("\n    }\n").unwrap()].contains("!self.globals.bool(\"BrowserProfiles\")"));
     }
 }

@@ -970,6 +970,9 @@ impl App {
 
     /// Runs one iTerm2 menu command. Commands owned by a later milestone do nothing.
     pub(super) fn run_command(&mut self, item: &'static Item, event_loop: &ActiveEventLoop) {
+        if item.path.first().map(String::as_str) == Some("Web") && !self.globals.bool("BrowserProfiles") {
+            return;
+        }
         if commands::status(item).unavailable() {
             // A missing piece of this OS (the browser engine, Lock Location under Wayland) says so, shown
             // and logged, so a key binding or the palette never fails in silence.

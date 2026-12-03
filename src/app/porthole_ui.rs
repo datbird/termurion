@@ -610,6 +610,13 @@ mod tests {
         assert!(marks.contains("for (pid, frame, inner, row) in self.porthole_frames("), "the row comes with the frame");
         // Asked only for a pane whose Find has a query.
         assert!(marks.contains("queries.keys().map("));
+        // porthole_frames itself scans only the visible rows (0..lines) and never walks the scrollback.
+        let frames = &src[src.find("fn porthole_frames(").unwrap()..];
+        let frames = &frames[..frames.find("\n    }\n").unwrap()];
+        for banned in ["porthole_rows(", "porthole_buffer_row(", "for r in top_line"] {
+            assert!(!frames.contains(banned), "porthole_frames calls {banned}");
+        }
+        assert!(frames.contains("s.portholes.is_empty()") && frames.contains("for r in 0..lines"), "bounded to visible lines");
     }
 
     #[test]
