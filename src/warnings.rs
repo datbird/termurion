@@ -406,17 +406,23 @@ impl Catalog {
     /// most once a second, so a flood costs one lookup.
     pub fn record_announcement(&mut self, s: &dyn Store, key: &str, title: &str, response: Option<&str>, automatic: bool, now: f64) -> bool {
         let Some(value) = s.get(key) else { return false };
-        // The same choice hid it a moment ago: a flood costs this lookup and no allocation.
-        if automatic
-            && self.entries.values().any(|e| e.key.as_deref() == Some(key) && e.value.as_ref() == Some(&value) && now >= e.last && now - e.last < ANNOUNCEMENT_RECORD_EVERY)
-        {
+        // One map lookup (no catalog scan, no allocation on the rate-limited flood path).
+        let mut buf = [0u8; 256];
+        let id: std::borrow::Cow<'_, str> = if ANNOUNCEMENT_PREFIX.len() + key.len() <= buf.len() {
+            let p = ANNOUNCEMENT_PREFIX.len();
+            buf[..p].copy_from_slice(ANNOUNCEMENT_PREFIX.as_bytes());
+            buf[p..p + key.len()].copy_from_slice(key.as_bytes());
+            std::borrow::Cow::Borrowed(std::str::from_utf8(&buf[..p + key.len()]).expect("prefix and key are UTF-8"))
+        } else {
+            std::borrow::Cow::Owned(format!("{ANNOUNCEMENT_PREFIX}{key}"))
+        };
+        let existing = self.entries.get(id.as_ref()).filter(|e| e.value.as_ref() == Some(&value));
+        if automatic && let Some(e) = existing && now >= e.last && now - e.last < ANNOUNCEMENT_RECORD_EVERY {
             return true;
         }
-        let id = format!("{ANNOUNCEMENT_PREFIX}{key}");
-        let same = self.entries.get(&id).filter(|e| e.value.as_ref() == Some(&value));
-        let previous = same.map_or(0, |e| e.count);
+        let previous = existing.map_or(0, |e| e.count);
         let entry = Entry {
-            id: id.clone(),
+            id: id.as_ref().to_string(),
             title: title.to_string(),
             heading: None,
             label: response.map_or_else(|| NOT_SHOWN.to_string(), |r| r.replacen('_', "", 1)),
@@ -426,7 +432,7 @@ impl Catalog {
             key: Some(key.to_string()),
             value: Some(value),
         };
-        self.entries.insert(id, entry);
+        self.entries.insert(id.into_owned(), entry);
         true
     }
 
@@ -804,6 +810,17 @@ mod tests {
         c.record(&x, "OK", episode(&s, "NoSyncX", NOW), NOW + 1.0);
         c.record_choice(&x, "OK", episode(&s, "NoSyncX", NOW), NOW + 2.0);
         assert_eq!(c.entries["NoSyncX"].count, 1, "an automatic count is kept");
+        // Long keys beyond the stack buffer still fall back and rate-limit cleanly, and
+        // record_announcement uses one map lookup (no `.values()` scan).
+        let long_key = format!("NoSync{}", "LongKey".repeat(50));
+        s.set(&long_key, Value::Boolean(true));
+        assert!(c.record_announcement(&s, &long_key, "Long?", None, true, NOW + 20.0));
+        assert!(c.record_announcement(&s, &long_key, "Long?", None, true, NOW + 20.2));
+        assert_eq!(c.entries[&format!("{ANNOUNCEMENT_PREFIX}{long_key}")].count, 1);
+        let src = include_str!("warnings.rs").split("#[cfg(test)]").next().unwrap();
+        let rec = &src[src.find("pub fn record_announcement(").unwrap()..];
+        let rec = &rec[..rec.find("\n    }\n").unwrap()];
+        assert!(rec.contains("self.entries.get(") && !rec.contains("self.entries.values()"));
     }
 
     /// iTerm2 11462c19a: a shown warning's remembered choice is listed the moment it is made (through the
