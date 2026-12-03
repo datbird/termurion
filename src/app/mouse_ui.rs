@@ -960,7 +960,8 @@ mod tests {
             let production = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
             assert!(!production.contains("self.inner("), "{src} insets a pane without its room");
         }
-        assert!(body(MOD, "relayout").contains("grid_size_for("), "each pane's pty is sized by its own room");
+        assert!(body(MOD, "relayout").contains("self.relayout_from(None)"), "relayout delegates through relayout_from");
+        assert!(body(MOD, "relayout_from").contains("grid_size_for("), "each pane's pty is sized by its own room");
         assert!(body(MOD, "spawn_pane").contains("pane_room_for("), "a new pane starts with its room");
         assert!(body(MOD, "size_window").contains("scroll_room()"), "a new window opens with its columns");
         assert!(include_str!("sizing_ui.rs").contains("scroll_room()"), "the edge snap counts the strip once");
