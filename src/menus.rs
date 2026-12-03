@@ -599,4 +599,14 @@ mod tests {
         assert!(reaches_termurion(&Chord { key: ChordKey::Char('k'), ..l }));
         assert!(reaches_termurion(&Chord { cmd: false, ..l }));
     }
+
+    #[test]
+    fn menu_keys_follow_gen_menus_lowercase_rule() {
+        for item in items() {
+            if item.key.chars().count() == 1 {
+                let c = item.key.chars().next().unwrap();
+                assert!(!c.is_ascii_uppercase(), "{} has uppercase key {:?}", item.id(), item.key);
+            }
+        }
+    }
 }

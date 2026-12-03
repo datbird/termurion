@@ -1209,7 +1209,7 @@ mods = ["cmd"]
 path = ["View", "Show Clippings"]
 selector = "toggleShowClippings:"
 identifier = "Show Clippings"
-key = "G"
+key = "g"
 mods = ["opt", "shift", "cmd"]
 
 [[item]]
