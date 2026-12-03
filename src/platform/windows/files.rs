@@ -30,14 +30,19 @@ pub fn create_private_dir_all(p: &LocalPath) -> io::Result<()> {
 /// planted file or link) is refused rather than reused, and the reparse point never followed.
 /// Another user's share of the folder gets no access, whatever the folder's own ACL says.
 pub fn create_owner_only(p: &Unfollowed) -> io::Result<File> {
+    let sid = crate::platform::windows::ipc::user_sid().map_err(io::Error::other)?;
+    create_with_sddl(p, &format!("O:{sid}D:P(A;;FA;;;{sid})"))
+}
+
+/// `CREATE_NEW` of the entry with the security descriptor `sddl` (reparse points never followed).
+fn create_with_sddl(p: &Unfollowed, sddl: &str) -> io::Result<File> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::Foundation::{GENERIC_WRITE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree};
     use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
     use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
     use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
-    let sid = crate::platform::windows::ipc::user_sid().map_err(io::Error::other)?;
-    let sddl: Vec<u16> = format!("O:{sid}D:P(A;;FA;;;{sid})").encode_utf16().chain(std::iter::once(0)).collect();
+    let sddl: Vec<u16> = sddl.encode_utf16().chain(std::iter::once(0)).collect();
     let name: Vec<u16> = p.path().as_os_str().encode_wide().chain(std::iter::once(0)).collect();
     // SAFETY: both strings are NUL-terminated and outlive the calls; the descriptor is freed once;
     // the handle is owned by the `File` made from it.
@@ -58,12 +63,16 @@ pub fn create_owner_only(p: &Unfollowed) -> io::Result<File> {
 }
 
 /// `create_new_like`: `CREATE_NEW` (an existing entry, a planted link included, is refused) and the
-/// reparse point never followed. The new file inherits its folder's access list, as the file it
-/// replaces did.
-pub fn create_new_like(p: &Unfollowed, _like: Option<&File>) -> io::Result<File> {
+/// reparse point never followed. The new file gets the access list (DACL) of the file it replaces,
+/// so a settings file locked to its owner stays locked; with no file to copy it inherits its
+/// folder's list. The owner is the creator, as for any new file.
+pub fn create_new_like(p: &Unfollowed, like: Option<&File>) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
-    OpenOptions::new().write(true).create_new(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p.path())
+    match like {
+        Some(f) => create_with_sddl(p, &dacl_sddl_of(f)?),
+        None => OpenOptions::new().write(true).create_new(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(p.path()),
+    }
 }
 
 /// Whether the open file is this user's own plain single-link file with the owner-only DACL
@@ -201,4 +210,35 @@ pub fn entry_is_hidden(m: &std::fs::Metadata) -> bool {
 /// as a `LocalPath` (round 5 item 4).
 pub fn shell_verb(verb: &str, p: &LocalPath, cwd: Option<&LocalPath>, background: bool) -> Result<(), String> {
     crate::platform::shell_open::shell_verb(verb, p.path(), cwd.map(|d| d.path()), background)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_tmp::TempDir;
+
+    /// The file that replaces another takes its access list: one made owner-only stays owner-only,
+    /// where the folder's inherited list would let others in.
+    #[test]
+    fn create_new_like_copies_the_source_access_list() {
+        let td = TempDir::new("newlike");
+        let local = crate::localfs::judge_io(td.path()).unwrap();
+        let first = local.unfollowed("first").unwrap();
+        drop(create_owner_only(&first).unwrap());
+        let like = open_unfollowed(&first, |o| {
+            o.read(true);
+        })
+        .unwrap();
+        let sid = crate::platform::windows::ipc::user_sid().unwrap();
+        let want = format!("D:P(A;;FA;;;{sid})");
+        assert_eq!(dacl_sddl_of(&like).unwrap(), want);
+        let second = local.unfollowed("second").unwrap();
+        drop(create_new_like(&second, Some(&like)).unwrap());
+        assert_eq!(dacl_sddl(&second).unwrap(), want, "the new file is as private as the one it replaces");
+        // With no file to copy, it inherits like any new file, and an existing entry is refused.
+        let third = local.unfollowed("third").unwrap();
+        drop(create_new_like(&third, None).unwrap());
+        assert_ne!(dacl_sddl(&third).unwrap(), want);
+        assert!(create_new_like(&second, Some(&like)).is_err());
+    }
 }

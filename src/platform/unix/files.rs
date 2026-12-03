@@ -49,12 +49,13 @@ pub fn create_owner_only(p: &Unfollowed) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(p.path())
 }
 
-/// `create_new_like`: `O_CREAT | O_EXCL | O_NOFOLLOW` at the mode of `like`, then `fchmod` to exactly it
-/// (the umask only ever narrows the mode a file is created with).
+/// `create_new_like`: `O_CREAT | O_EXCL | O_NOFOLLOW` at the permission bits of `like`, then `fchmod` to
+/// exactly them (the umask only ever narrows the mode a file is created with). Setuid, setgid and
+/// sticky are never copied: the new file is a settings file, not a program.
 pub fn create_new_like(p: &Unfollowed, like: Option<&File>) -> io::Result<File> {
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let mode = match like {
-        Some(f) => Some(f.metadata()?.permissions().mode() & 0o7777),
+        Some(f) => Some(f.metadata()?.permissions().mode() & 0o777),
         None => None,
     };
     let f = OpenOptions::new().write(true).create_new(true).mode(mode.unwrap_or(0o666)).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(p.path())?;
@@ -338,6 +339,24 @@ mod tests {
             assert!(!is_auto_mount(p), "{p}");
         }
         assert_eq!(crate::netpath::may_probe("/net/evil.example/x", &crate::netpath::Probe::default()), !mac);
+    }
+
+    /// The new file takes the permission bits of the file it replaces and nothing more: setuid,
+    /// setgid and sticky are not carried over.
+    #[test]
+    fn create_new_like_copies_permission_bits_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let td = TempDir::new("newlike");
+        let like_path = td.file("like");
+        std::fs::write(&like_path, "x").unwrap();
+        std::fs::set_permissions(&like_path, std::fs::Permissions::from_mode(0o6755)).unwrap();
+        let like = File::open(&like_path).unwrap();
+        assert_eq!(like.metadata().unwrap().permissions().mode() & 0o7777, 0o6755, "the source carries setuid and setgid");
+        let local = crate::localfs::judge_io(td.path()).unwrap();
+        let made = create_new_like(&local.unfollowed("made").unwrap(), Some(&like)).unwrap();
+        assert_eq!(made.metadata().unwrap().permissions().mode() & 0o7777, 0o755);
+        let plain = create_new_like(&local.unfollowed("plain").unwrap(), None).unwrap();
+        assert!(plain.metadata().unwrap().permissions().mode() & 0o7000 == 0);
     }
 
     /// Every Unix open of a file (Semantic History, the Transfers menu) goes through the open

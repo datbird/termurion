@@ -395,6 +395,12 @@ pub fn hook_may_invoke(owns_session: bool, app_target: bool, invocation: &str) -
 /// no business focusing, pasting, moving or reading the profile of anything.
 const HOOK_FUNCTIONS: [&str; 7] = ["set_status", "get_status", "get_background_task_count", "set_agent_conversation", "add_clipping", "archive_clippings", "delete_clipping"];
 
+/// Pure, read-only helpers a hook may call as well (`it2 session list --format` builds its text
+/// with them): they take values and answer a value, and touch no session, window or setting.
+/// `get_profile_property` reads a session and is not one of them. A test holds each to the
+/// catalog's functions with no side-effect placeholder.
+const HOOK_PURE_FUNCTIONS: [&str; 4] = ["count", "with_alpha", "urlEncode", "escape_html"];
+
 /// The arguments that name a session. A hook may name only a session its cookie owns.
 const SESSION_LABELS: [&str; 2] = ["session_id", "session"];
 
@@ -414,9 +420,42 @@ pub fn hook_call_allowed(invocation: &str, owns: &dyn Fn(&str) -> bool) -> bool 
     !calls.is_empty() && calls.iter().all(|c| hook_call_ok(c, owns))
 }
 
+/// Whether a hook connection may run `invocation` against the session `target` (None for any other
+/// target, which a hook never has). The text is parsed and judged first, and only an invocation
+/// that is allowed asks `owns_pane` anything, so a refused one reads nothing (the allow-all file
+/// among it).
+pub fn hook_may_run(invocation: &str, target: Option<crate::layout::PaneId>, owns_pane: &dyn Fn(crate::layout::PaneId) -> bool) -> bool {
+    let id_owned = |id: &str| id.parse::<crate::layout::PaneId>().ok().filter(|p| p.to_string() == id).is_some_and(owns_pane);
+    hook_call_allowed(invocation, &id_owned) && target.is_some_and(owns_pane)
+}
+
+/// A setting read at most once for one invocation (`hook_owns` reads the allow-all file last, and
+/// an invocation naming several sessions would otherwise read it for each).
+pub struct Once<'a> {
+    read: &'a dyn Fn() -> bool,
+    value: std::cell::Cell<Option<bool>>,
+}
+
+impl<'a> Once<'a> {
+    pub fn new(read: &'a dyn Fn() -> bool) -> Once<'a> {
+        Once { read, value: std::cell::Cell::new(None) }
+    }
+
+    pub fn get(&self) -> bool {
+        match self.value.get() {
+            Some(v) => v,
+            None => {
+                let v = (self.read)();
+                self.value.set(Some(v));
+                v
+            }
+        }
+    }
+}
+
 fn hook_call_ok(c: &crate::expr::Call, owns: &dyn Fn(&str) -> bool) -> bool {
     use crate::expr::{Arg, Expr};
-    let allowed = c.namespace.as_deref() == Some("iterm2") && (HOOK_FUNCTIONS.contains(&c.name.as_str()) || c.name == "interpolate");
+    let allowed = c.namespace.as_deref() == Some("iterm2") && (HOOK_FUNCTIONS.contains(&c.name.as_str()) || HOOK_PURE_FUNCTIONS.contains(&c.name.as_str()) || c.name == "interpolate");
     allowed
         && c.args.iter().all(|(label, arg)| {
             let Arg::Value(e) = arg else { return false };
@@ -1457,9 +1496,75 @@ mod tests {
         // The guard in the app: every call is judged by what the cookie owns, before anything runs, and a refusal stays.
         let code = include_str!("app/api_requests.rs").split("#[cfg(test)]").next().unwrap();
         let guard = &code[code.find("if let Some(presented) = self.api_hooks.get(&conn) {").unwrap()..code.find("let scope = match target {").unwrap()];
-        assert!(guard.contains("crate::cc_status::hook_call_allowed(inv, &|id| self.hook_owns_id(presented.as_deref(), id))"));
+        assert!(guard.contains("crate::cc_status::hook_may_run(inv,"));
         assert!(guard.contains("hook_may_invoke(own_session, matches!(target, Target::App)") && guard.contains("if !owns {"));
         assert_eq!(code.matches("crate::api_auth::allow_all_apps_now").count(), 1, "one reader of the setting");
+    }
+
+    /// `it2 session list --format` builds its text with pure helpers: a hook may call them, in its own
+    /// session, and nothing that reads or changes anything else.
+    #[test]
+    fn a_hook_may_call_the_pure_string_helpers() {
+        let owns = |id: &str| id == "7";
+        let ok = |t: &str| hook_call_allowed(t, &owns);
+        for yes in [
+            "iterm2.urlEncode(string: \"a b&c\")",
+            "iterm2.urlEncode(string: \"\\(session.name)\")",
+            "iterm2.escape_html(string: \"\\(session.name)\")",
+            "iterm2.count(array: [1, 2])",
+            "iterm2.with_alpha(color: \"#fff\", alpha: 0.5)",
+            "iterm2.interpolate(string: \"\\(iterm2.urlEncode(string: session.name))\")",
+        ] {
+            assert!(ok(yes), "{yes}");
+        }
+        for no in [
+            // A pure helper does not carry a second call out of the allowlist.
+            "iterm2.urlEncode(string: iterm2.focus(session_id: \"7\"))",
+            "iterm2.urlEncode(string: \"x\", session_id: \"9\")",
+            "iterm2.get_profile_property(key: \"Name\")",
+            "iterm2.urlEncode(string: &x)",
+        ] {
+            assert!(!ok(no), "{no}");
+        }
+        // Each is a catalog function with no side effect to turn off (no placeholder), and takes no session.
+        for name in HOOK_PURE_FUNCTIONS {
+            let b = crate::builtin_fns::catalog().iter().find(|b| b.name == name && b.on == crate::builtin_fns::On::Function).unwrap_or_else(|| panic!("{name}"));
+            assert!(b.placeholder.is_none() && b.defaults.is_empty(), "{name} must be pure and read-only");
+        }
+    }
+
+    /// The decision parses before it reads anything, and the allow-all file is read at most once per
+    /// invocation, however many sessions it names; a hook whose pane has a cookie never reads it.
+    #[test]
+    fn a_hook_invocation_parses_first_and_reads_the_allow_all_file_once() {
+        use std::cell::Cell;
+        let reads = Cell::new(0);
+        let read = || {
+            reads.set(reads.get() + 1);
+            true
+        };
+        let run = |inv: &str, target: Option<u64>, cookie_of: &dyn Fn(u64) -> Option<&'static str>| {
+            let once = Once::new(&read);
+            hook_may_run(inv, target, &|p| hook_owns(None, cookie_of(p), &|| once.get()))
+        };
+        let none = |_: u64| None;
+        // Refused by its text, however many sessions it names: nothing is read.
+        assert!(!run("iterm2.focus(session_id: \"7\")", Some(7), &none));
+        assert!(!run("not a call", Some(7), &none));
+        assert!(!run("iterm2.set_status(status: \"idle\"", Some(7), &none));
+        assert_eq!(reads.get(), 0, "an invocation that is refused reads nothing");
+        // Allowed, naming three sessions of its own and a target: one read.
+        let inv = "iterm2.set_status(session_id: \"7\", detail: \"\\(iterm2.get_status(session_id: \"7\"))\" + \"\\(iterm2.get_status(session_id: \"7\"))\")";
+        assert!(run(inv, Some(7), &none));
+        assert_eq!(reads.get(), 1, "one read for the whole invocation");
+        // A session with a cookie of its own decides without the file.
+        reads.set(0);
+        assert!(!run("iterm2.get_status()", Some(7), &|_| Some("c")), "no cookie presented, a cookie on the pane");
+        assert_eq!(reads.get(), 0);
+        // `Once` itself.
+        let once = Once::new(&read);
+        assert!(once.get() && once.get() && once.get());
+        assert_eq!(reads.get(), 1);
     }
 
     #[test]
