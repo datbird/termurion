@@ -1810,6 +1810,20 @@ item_index = 0
 
 [[control]]
 scope = "global"
+key = "FFM Including Subviews"
+label = "…even to views like Search or Composer"
+how = "title"
+outlet = "focusFollowsMouseIncludingSubviews"
+type = "kPreferenceInfoTypeCheckbox"
+source = "PointerPreferencesViewController.m:89"
+pane = "PointerPreferencesViewController"
+top = 309.0
+left = 346.0
+item = "General"
+item_index = 0
+
+[[control]]
+scope = "global"
 key = "FocusOnRightOrMiddleClick"
 label = "Focus window after right or middle click"
 how = "title"

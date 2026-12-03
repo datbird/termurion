@@ -1710,7 +1710,8 @@ mod tests {
         assert!(user_sid().is_err());
         assert!(own_peer().is_err());
         assert!(thread_peer().is_err());
-        assert!(secret_pipe_name().is_err());
+        // The ssh secret socket is built now: a path under the runtime folder, or the folder's own error.
+        assert!(secret_pipe_name().is_ok_and(|p| p.ends_with("ssh-secret.sock")) || secret_pipe_name().is_err_and(|e| !e.is_empty()));
         assert_eq!(url_pipe_name().is_err(), cfg!(target_os = "macos"), "Linux has its launch socket");
     }
 

@@ -7580,11 +7580,12 @@ impl App {
                     let hidden_at = s.cursor_hidden_at;
                     let hold = crate::flicker::holding(reduce, hidden_at, Instant::now());
                     let alt = s.alt_screen();
-                    let images_from = frame.images.len();
+                    let images_from = frame.mark(scene::List::Images);
                     match p.held.as_ref().filter(|h| hold && h.usable(rect, alt, face, cell, hidden_at)) {
                         Some(h) => {
                             h.replay(&mut frame);
-                            s.touch_drawn_kitty(&frame.images[images_from..]);
+                            let from = frame.at(images_from);
+                            s.touch_drawn_kitty(&frame.images[from..]);
                             if let Some(c) = cover {
                                 let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
                                 composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
@@ -7608,7 +7609,8 @@ impl App {
                                 if let Some(c) = row_cache.as_mut() {
                                     c.end_frame();
                                 }
-                                s.touch_drawn_kitty(&frame.images[images_from..]);
+                                let from = frame.at(images_from);
+                                s.touch_drawn_kitty(&frame.images[from..]);
                             }
                             if let Some(c) = cover {
                                 let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));

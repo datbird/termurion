@@ -1078,6 +1078,16 @@ mod tests {
         v["hooks"][event].as_array().into_iter().flatten().flat_map(|g| g["hooks"].as_array().into_iter().flatten()).filter_map(|e| e["command"].as_str().map(str::to_string)).collect()
     }
 
+    /// The same rule for any separator: no setting means the home's own folder.
+    #[test]
+    fn config_dir_defaults_to_the_homes_claude_folder() {
+        let home = Path::new("home").join("u");
+        assert_eq!(config_dir(None, &home), home.join(".claude"));
+        assert_eq!(config_dir(Some(""), &home), home.join(".claude"));
+        assert_eq!(settings_path(&home.join("cc")), home.join("cc").join("settings.json"));
+    }
+
+    #[cfg(windows)] // test: Windows drive paths and backslashes
     #[test]
     fn config_dir_follows_windows() {
         let home = Path::new(r"C:\Users\u");
@@ -1474,6 +1484,7 @@ mod tests {
 
     /// Fix round 1: the same folder is found by normalized path, never by raw text, so an install
     /// can never strip the hook it just wrote.
+    #[cfg(windows)] // test: Windows drive paths and backslashes
     #[test]
     fn the_same_folder_is_found_by_normalized_path() {
         let dir = scratch("same");

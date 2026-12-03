@@ -862,8 +862,9 @@ impl App {
         let (mut from_records, mut from_statuses) = (Vec::new(), Vec::new());
         for member in members {
             let Some(p) = self.panes.get(&member) else { continue };
-            let own = p.own();
+            // Before the screen is locked: the label reads the same screen.
             let name = prefix.then(|| self.session_label(member).0);
+            let own = p.own();
             let shown = own.program_status_display();
             let snoozed = self.belt.snoozed.get(&member) == Some(&own.tab_status_gen);
             if !shown.is_empty() {

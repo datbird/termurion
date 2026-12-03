@@ -989,6 +989,17 @@ mod tests {
         assert_eq!(attachment_name("com10.txt").as_deref(), Some("com10.txt"));
     }
 
+    /// The same rule for any separator: the attachment sits under the chat's folder.
+    #[test]
+    fn attachment_paths_join_under_the_chat() {
+        let root = Path::new("T");
+        assert_eq!(attachment_path(root, "CHAT-1", "ci_1", "a.txt"), Some(root.join("CHAT-1").join("ci_1").join("a.txt")));
+        let hostile = attachment_path(root, "../../y", "..", "a.txt").unwrap();
+        assert_eq!(hostile.parent().unwrap().parent().unwrap().parent().unwrap(), root);
+        assert_eq!(attachment_path(root, "CHAT-1", "ci_1", "../x"), None);
+    }
+
+    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn attachment_paths_stay_under_the_chat() {
         let root = Path::new(r"C:\T");

@@ -159,6 +159,9 @@ const EXTRAS: &[Extra] = &[
     ex(OptionShift, Char('b'), SA, F(6)),
     ex(CtrlShiftRest, Char('y'), SA, F(7)),
     ex(OptionShift, Char('c'), SA, F(8)),
+    // View > Show Clippings (Shift+Alt+Cmd+G). Alt+Shift+G is Show Session Note's and the F keys
+    // are taken (KWin owns Alt+Shift+F12), so it takes a free punctuation key.
+    ex(OptionShift, Char('g'), SA, Char('`')),
     // tmux: Ctrl+Alt+F1 to F5 (Linux: see `tmux_press`).
     ex(CtrlShiftRest, Char('d'), tmux_press(1).0, tmux_press(1).1),
     ex(CtrlShiftRest, Char('n'), tmux_press(2).0, tmux_press(2).1),

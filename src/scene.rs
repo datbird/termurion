@@ -2525,8 +2525,10 @@ pub fn draw_pane(
     face: u16,
     rows: Option<&mut RowCache>,
 ) {
-    let from = frame.images.len();
+    // A mark, not a length: a cut inside the draw settles rows that move this place.
+    let from = frame.mark(List::Images);
     pane_with(frame, screen, rect, cell, focused, look, draw, highlights, face, rows);
+    let from = frame.at(from);
     screen.touch_drawn_kitty(&frame.images[from..]);
 }
 
@@ -2692,8 +2694,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         }
         orders.iter().enumerate().filter(|(_, o)| o.is_some()).for_each(|(r, _)| mark(r));
     }
-    let rows_start = frame.rows.len();
-    let glyphs_start = frame.glyphs.len();
+    let (rows_mark, glyphs_mark) = (frame.mark(List::Rows), frame.mark(List::Glyphs));
     for row in 0..lines {
         // Every row is built near y 0 and moved to its place, so a reused row and a new one do
         // the same arithmetic.
@@ -2734,6 +2735,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         box_r.x += look.offset.0;
         box_r.y += look.offset.1;
         let row_y = rect.y + cursor_row as f32 * ch;
+        let (rows_start, glyphs_start) = (frame.at(rows_mark), frame.at(glyphs_mark));
         split_block_cursor_row(frame, rows_start, glyphs_start, rect, box_r, row_y, cw, cursor_text, look.alpha);
     }
 

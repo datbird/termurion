@@ -140,7 +140,7 @@ pub(super) fn drag_outcome(over_window: bool, over_bar: Option<(u64, usize)>, ov
 /// tab is unpinned) and never inside a group's run (`groups` is each tab's group id), where a
 /// collapsed group would hide it: it goes after the group.
 pub(super) fn new_tab_slot(groups: &[Option<&str>], pinned: &[bool], slot: usize) -> usize {
-    let slot = crate::tab_drag::clamp_to_zone(pinned.len(), slot.min(groups.len()), pinned);
+    let slot = crate::tab_drag::clamp_new_to_zone(slot.min(groups.len()), pinned);
     match slot.checked_sub(1).and_then(|b| groups.get(b).copied().flatten()) {
         Some(g) if groups.get(slot).copied().flatten() == Some(g) => groups[slot..].iter().position(|x| *x != Some(g)).map_or(groups.len(), |n| slot + n),
         _ => slot,

@@ -878,6 +878,7 @@ mod tests {
         PathBuf::from(s)
     }
 
+    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn message_building_follows_iterm2() {
         assert_eq!(message_content("  hi  ", vec![], None), Some(Content::PlainText { text: "hi".into(), context: None }));
@@ -1008,6 +1009,7 @@ mod tests {
         split_by_model(&paths, &|_| false, &probing, &accepts);
     }
 
+    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn inserted_text_and_pending_lists_stay_tidy() {
         assert_eq!(append_text("", "C:\\a"), "C:\\a");
@@ -1129,6 +1131,7 @@ mod tests {
         assert!(n.contains("f9.bin") && !n.contains("f10.bin") && n.ends_with("and 15 more."), "{n}");
     }
 
+    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn links_are_followed_only_inside_the_folder() {
         assert!(inside(Path::new("C:\\d"), Path::new("C:\\d\\sub\\x.txt")));
@@ -1170,6 +1173,7 @@ mod tests {
     /// scenarios the old per-module walk had: the item or a folder above it a link to a share, a chain
     /// ending at one, a loop, a hop whose own folder is a link to a share; nothing below such a link
     /// is read.
+    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn a_dropped_item_that_links_to_a_network_path_is_never_touched() {
         let links: std::collections::HashMap<&str, &str> = [
@@ -1204,10 +1208,12 @@ mod tests {
         assert_eq!((ok, no), (vec![p("C:\\a.txt")], vec![p("C:\\drop\\share")]));
     }
 
+    #[allow(dead_code)] // the Windows-only folder test uses it
     fn io_err() -> std::io::Error {
         std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")
     }
 
+    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn a_folder_names_everything_it_leaves_out() {
         // root: ok.txt, locked (cannot be opened), a bad entry, gone (its record cannot be read), pipe (neither

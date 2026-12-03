@@ -53,6 +53,13 @@ pub fn clamp_to_zone(from: usize, to: usize, pinned: &[bool]) -> usize {
     to.min(pinned.len().saturating_sub(1))
 }
 
+/// Where a tab that is not in the bar yet (a dropped pane's new tab) may go: not inside the
+/// pinned zone, and at most the end. `clamp_to_zone` is for a tab already in the bar, so it
+/// stops one short of the end.
+pub fn clamp_new_to_zone(to: usize, pinned: &[bool]) -> usize {
+    to.max(pinned.iter().filter(|p| **p).count()).min(pinned.len())
+}
+
 /// How far, in points, the pointer must move across a bar (up or down on a top bar, sideways on
 /// a side one) before a tab drag leaves it (`PSMTabDragAssistant dragThreshold`): a bar with
 /// another tab to reorder with gives a generous 40, so a sloppy reorder does not tear the tab
@@ -437,6 +444,10 @@ mod tests {
         assert_eq!(clamp_to_zone(1, 0, &[true, false, true, false, false]), 2, "unpinned stays out of the pinned zone");
         assert_eq!(clamp_to_zone(0, 3, &[true, true, true, false]), 2, "pinned stops after the other pinned tabs");
         assert_eq!(clamp_to_zone(0, 0, &[true, false]), 0);
+        // A new tab can take the end slot, which a tab already in the bar cannot.
+        assert_eq!(clamp_new_to_zone(9, &[false; 3]), 3);
+        assert_eq!(clamp_new_to_zone(0, &[true, false, false]), 1, "out of the pinned zone");
+        assert_eq!(clamp_new_to_zone(0, &[]), 0);
         assert_eq!(clamp_to_zone(0, 0, &[]), 0);
     }
 

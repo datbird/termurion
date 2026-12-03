@@ -885,7 +885,7 @@ mod tests {
         let mut call = WinHttp.start(post(format!("{base}/x"), true), off(Duration::from_secs(1)), no_notify());
         let events = collect(&mut call, Duration::from_secs(10));
         assert!(start.elapsed() < Duration::from_millis(2500), "{:?} {events:?}", start.elapsed());
-        assert_eq!(events, [chunk("data: 1\n\n"), HttpEvent::Done { body: "data: 1\n\n".into(), error: Some("HTTP request failed with The request timed out.".into()) }]);
+        assert_eq!(events, [chunk("data: 1\n\n"), HttpEvent::Done { body: "data: 1\n\n".into(), error: Some("HTTP request failed: The request timed out.".into()) }]);
     }
 
     /// A server that streams a chunk every 200 ms until the client goes away, then reports it.
@@ -1099,7 +1099,7 @@ mod tests {
         let mut call = WinHttp.start(post(format!("{base}/x"), true), off(Duration::from_millis(300)), no_notify());
         let events = collect(&mut call, Duration::from_secs(10));
         assert!(start.elapsed() < Duration::from_millis(1500), "{:?}", start.elapsed());
-        assert_eq!(events, [HttpEvent::Done { body: String::new(), error: Some("HTTP request failed with The request timed out.".into()) }]);
+        assert_eq!(events, [HttpEvent::Done { body: String::new(), error: Some("HTTP request failed: The request timed out.".into()) }]);
         let mut next = WinHttp.start(post(format!("{}/x", three_chunks()), true), off(Duration::from_secs(10)), no_notify());
         assert_eq!(collect(&mut next, Duration::from_secs(10)), whole_three());
         assert!(wait_finished(call.as_ref(), Duration::from_secs(5)), "the timed-out worker ended");
@@ -1221,7 +1221,7 @@ mod tests {
         let events = collect(&mut call, Duration::from_secs(20));
         assert!(start.elapsed() < Duration::from_millis(3500), "{:?}", start.elapsed());
         let Some(HttpEvent::Done { error, .. }) = events.last() else { panic!("{events:?}") };
-        assert_eq!(error.as_deref(), Some("HTTP request failed with The request timed out."));
+        assert_eq!(error.as_deref(), Some("HTTP request failed: The request timed out."));
 
         let base = serve(|mut s| {
             read_request(&mut s);

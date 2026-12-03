@@ -187,11 +187,8 @@ pub fn debug_output(_text: &str) {}
 mod tests {
     use super::*;
 
-    fn scratch(tag: &str) -> PathBuf {
-        let d = std::env::temp_dir().join(format!("tm-logstore-{}-{tag}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn scratch(tag: &str) -> crate::test_tmp::TempDir {
+        crate::test_tmp::TempDir::new(&format!("logstore-{tag}"))
     }
 
     #[test]

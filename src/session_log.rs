@@ -1479,6 +1479,7 @@ mod tests {
     /// An automatic log's name always ends in .log, whoever set the template (Settings, an imported
     /// profile, an arrangement, an archive, a program's value): raw shell output is never written
     /// to a name Windows would run (13q final fix 5).
+    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn an_automatic_log_name_always_ends_in_dot_log() {
         let home = Path::new(r"C:\Users\u");
@@ -1550,6 +1551,7 @@ mod tests {
         move |n: &str| pairs.iter().find(|(k, _)| *k == n).map(|(_, v)| v.to_string())
     }
 
+    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn auto_log_path_follows_iterm2() {
         let pairs = [("creationTimeString", "20260927_150405"), ("profileName", "Default"), ("termid", "w0t0p0.3"), ("iterm2.pid", "1234"), ("autoLogId", "42")];
@@ -1609,6 +1611,7 @@ mod tests {
 
     /// A value a program can set is one path segment: it can never move the folder or add an
     /// extension (13p B4's rule, applied to the write).
+    #[cfg(windows)] // test: Windows drive paths
     #[test]
     fn program_set_values_are_one_path_segment() {
         let home = Path::new(r"C:\Users\u");

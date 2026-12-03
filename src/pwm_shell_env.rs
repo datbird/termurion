@@ -51,9 +51,10 @@ pub fn shell_arguments(shell: &str, mode: RunMode, script: &str) -> Vec<String> 
 /// The script the shell runs. `/bin/sh` expands the exported PATH, so the result does not depend on
 /// the user's shell syntax (fish's own `echo $PATH` separates entries with spaces). The value sits
 /// between two unguessable markers, because an interactive shell's startup files may print
-/// anything of their own.
+/// anything of their own. The name is in braces: a marker of hex digits straight after `$PATH`
+/// would read as one longer, unset variable name.
 pub fn fetch_script(marker: &str) -> String {
-    format!(r#"/bin/sh -c 'printf "%s" "{marker}$PATH{marker}"'"#)
+    format!(r#"/bin/sh -c 'printf "%s" "{marker}${{PATH}}{marker}"'"#)
 }
 
 /// The PATH between the two markers in the shell's output; `None` when they are not both there or
@@ -254,7 +255,7 @@ mod tests {
         assert_eq!(merged_path(Some("")), merged_path(None));
         // Whatever the startup files print around the value is ignored.
         let script = fetch_script("MK1");
-        assert!(script.starts_with("/bin/sh -c ") && script.contains("MK1$PATHMK1"), "{script}");
+        assert!(script.starts_with("/bin/sh -c ") && script.contains("MK1${PATH}MK1"), "{script}");
         assert_eq!(parse_output("noise MK1/a:/b:/usr/binMK1 more", "MK1"), Some("/a:/b:/usr/bin".to_string()));
         assert_eq!(parse_output("MK1MK1", "MK1"), None);
         assert_eq!(parse_output("no markers", "MK1"), None);

@@ -1,6 +1,6 @@
 0	settings 0	1960x1440	ea242f174dae42c9
-1	settings 1	1960x1440	ee71736aeab54615
-2	settings 2	1960x1440	9240d0ced77cf119
+1	settings 1	1960x1440	eabae5e2bca3a637
+2	settings 2	1960x1440	48785e0a68ed52b5
 3	prompt 0	480x220	e416df1b0d5fda0d
 4	prompt 1	480x220	072fab5af9f9f7f6
 5	popover 0	480x270	9a326d00f720e75c
