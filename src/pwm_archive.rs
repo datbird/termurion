@@ -412,6 +412,13 @@ fn key_of(e: &ArchiveEntry) -> Key {
 /// anything; a later failure stops the import and is reported in the summary with the counts so
 /// far. `uses_store` are the scopes whose password manager is the system store.
 pub fn import_entries(_proof: Authorized, all: &[ArchiveEntry], uses_store: &[ArchiveScope], store: &mut dyn ArchiveStore, decide: &mut dyn FnMut(&ArchiveEntry) -> ConflictDecision) -> Result<Summary, ArchiveError> {
+    import_entries_until(_proof, all, uses_store, store, decide, &|| false)
+}
+
+/// `import_entries` that stops before touching the next entry once `stop` says so (the flow was
+/// abandoned: a screen lock or a revoked authentication). What was done stays, and the summary
+/// says cancelled.
+pub fn import_entries_until(_proof: Authorized, all: &[ArchiveEntry], uses_store: &[ArchiveScope], store: &mut dyn ArchiveStore, decide: &mut dyn FnMut(&ArchiveEntry) -> ConflictDecision, stop: &dyn Fn() -> bool) -> Result<Summary, ArchiveError> {
     let entries: Vec<&ArchiveEntry> = all.iter().filter(|e| uses_store.contains(&e.scope)).collect();
     let mut existing: std::collections::HashMap<Key, Account> = std::collections::HashMap::new();
     for scope in ArchiveScope::ALL.into_iter().filter(|s| entries.iter().any(|e| e.scope == *s)) {
@@ -424,6 +431,10 @@ pub fn import_entries(_proof: Authorized, all: &[ArchiveEntry], uses_store: &[Ar
     let mut added: std::collections::HashSet<Key> = std::collections::HashSet::new();
     let mut step = || -> Result<bool, String> {
         for entry in &entries {
+            if stop() {
+                summary.cancelled = true;
+                return Ok(false);
+            }
             let key = key_of(entry);
             if !existing.contains_key(&key) && added.contains(&key) {
                 // The file holds the same account twice. Treat the second like any other conflict.
@@ -635,6 +646,25 @@ mod tests {
         assert_eq!(err.text(), "The saved password for \u{201c}example.com\u{201d} with user name \u{201c}alice\u{201d} could not be read. boom");
         let bare = ArchiveError::ReadPassword { account_name: "a".into(), user_name: String::new(), reason: "r".into() };
         assert_eq!(bare.text(), "The saved password for \u{201c}a\u{201d} could not be read. r");
+    }
+
+    /// An abandoned flow (a lock) stops the import thread before its next entry: nothing more is
+    /// added after the stop, and what was done stays.
+    #[test]
+    fn an_abandoned_import_adds_nothing_more() {
+        use std::cell::Cell;
+        let mut store = Memory::default();
+        let file = [entry("a", "", "1", T), entry("b", "", "2", T), entry("c", "", "3", T)];
+        let seen = Cell::new(0);
+        // The stop flag goes up while the first entry is being added.
+        let stop = || {
+            seen.set(seen.get() + 1);
+            seen.get() > 1
+        };
+        let s = import_entries_until(proof(), &file, &[T], &mut store, &mut |_| ConflictDecision::Replace, &stop).unwrap();
+        assert!(s.cancelled && s.added == 1, "{s:?}");
+        assert!(store.accounts.contains_key(&(T, "a".to_string(), String::new())));
+        assert!(!store.accounts.contains_key(&(T, "b".to_string(), String::new())) && !store.accounts.contains_key(&(T, "c".to_string(), String::new())));
     }
 
     #[test]

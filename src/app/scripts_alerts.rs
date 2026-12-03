@@ -238,8 +238,9 @@ pub(super) enum Then {
     /// them with it; Don't Include (1) exports without; Cancel (2) exports nothing.
     ExportPasswords(std::path::PathBuf),
     /// "Password Already Saved" in a passwords import: Replace (0), Don't Replace (1), Always (2),
-    /// Never (3) or Cancel (4). Closing it cancels.
-    ArchiveConflict,
+    /// Never (3) or Cancel (4). Closing it cancels. Tagged with the flow it was asked for, so a
+    /// question left from an abandoned flow cannot answer a later one.
+    ArchiveConflict(u64),
     /// "Erase All Settings and Data": Export First (0), Skip Export (1) or Cancel (2).
     EraseExportFirst,
     /// "Erase Everything?" or "Dry-Run Erase?": Cancel (0) or the action (1).
@@ -517,7 +518,7 @@ impl App {
             // The finished download keeps both files.
             Then::SshKeepOrReplace { .. } => self.scripts_answered(then, 0),
             // A conflict that could not be asked cancels the import.
-            Then::ArchiveConflict => self.archive_conflict_answered(4),
+            Then::ArchiveConflict(flow) => self.archive_conflict_answered(flow, 4),
             Then::Paste(pane) => self.paste_answered(pane, None),
             Then::NonText(pane) => self.nontext_answered(pane, None),
             // The question could not open: a restored workgroup is not rebuilt unasked.
@@ -839,7 +840,7 @@ impl App {
                 }
             }
             Then::ExportPasswords(path) => self.export_passwords_answered(path, index),
-            Then::ArchiveConflict => self.archive_conflict_answered(index),
+            Then::ArchiveConflict(flow) => self.archive_conflict_answered(flow, index),
             Then::ImportConfirm(file) => {
                 if index == 0 {
                     self.import_confirmed(file);

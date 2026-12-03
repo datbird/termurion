@@ -123,8 +123,9 @@ fn wrong_master_password(message: &str) -> bool {
 }
 
 /// `bw`'s own message for a failed command: its stderr (where it writes errors), else its stdout
-/// in case a version prints them there (never for `list` and `get`, whose stdout is vault JSON, a
-/// password or a one-time code: a deliberate departure from iTerm2), else its exit status. Plain bounded text, with each secret
+/// in case a version prints them there (only for `unlock` and `status`: any other command's stdout
+/// is vault JSON, a password, a one-time code or the item just saved, a deliberate departure from
+/// iTerm2), else its exit status. Plain bounded text, with each secret
 /// the call carried replaced.
 fn cli_message(out: &Output, secrets: &[Secret], stdout_ok: bool) -> String {
     let (err, stdout) = (out.stderr.trim(), if stdout_ok { out.stdout.expose().trim() } else { "" });
@@ -139,6 +140,13 @@ fn cli_message(out: &Output, secrets: &[Secret], stdout_ok: bool) -> String {
         text = text.replace(secret.expose(), "[hidden]");
     }
     display_text(&text, MAX_MESSAGE, false)
+}
+
+/// Whether a failed command's stdout may stand in for an empty stderr. Only `unlock` and `status`,
+/// whose stdout holds no vault data. Every other command's stdout can: `create` and `edit` echo
+/// the item (password, TOTP seed, notes), `list` and `get` print vault data.
+fn stdout_may_speak(args: &[&str]) -> bool {
+    matches!(args.first(), Some(&("unlock" | "status")))
 }
 
 struct Bw<'a> {
@@ -185,7 +193,7 @@ impl<'a> Bw<'a> {
         r.timeout = Some(TIMEOUT);
         let out = self.runner.run(r).map_err(|_| Raw::NotRun)?;
         if out.code != 0 {
-            let message = cli_message(&out, &secrets, !matches!(args.first(), Some(&("list" | "get"))));
+            let message = cli_message(&out, &secrets, stdout_may_speak(args));
             return Err(Raw::Failed { reauth: session.is_some() && session_gone(&message), message });
         }
         Ok(out.stdout)
@@ -699,7 +707,7 @@ mod tests {
         f.push(1, r#"[{"id":"a1","login":{"password":"hunter2"}}]"#);
         let out = call(&mut f, "get-password", &format!(r#"{{"header":{{"mode":"terminal"}},"token":"{}","accountIdentifier":{{"accountID":"a1"}}}}"#, token("SK")));
         assert!(!out["error"].as_str().unwrap().contains("hunter2"), "{out}");
-        // Other commands may use stdout when stderr is empty.
+        // Only unlock and status may use stdout when stderr is empty.
         let mut f = Fake::default();
         f.push(0, r#"{"status":"locked"}"#);
         f.push(1, "Some version prints errors here.");
@@ -735,6 +743,24 @@ mod tests {
         let mut f = Fake::default();
         stderr(&mut f, 1, "Not enough permission.");
         assert_eq!(call(&mut f, "add-account", &add)["error"], "Failed to list folders: Not enough permission.");
+
+        // create and edit echo the item on stdout: that is never an error message.
+        let echoed = r#"{"id":"x","login":{"password":"pw-add","totp":"SEED"},"notes":"private"}"#;
+        let mut f = Fake::default();
+        f.push(0, "[]");
+        f.push(0, r#"{"id":"nf","name":"iTerm2"}"#);
+        f.push(1, echoed);
+        let out = call(&mut f, "add-account", &add);
+        assert_eq!(out["error"], "Failed to add account: exit status 1", "{out}");
+        let mut f = Fake::default();
+        f.push(0, "[]");
+        f.push(0, r#"{"id":"nf","name":"iTerm2"}"#);
+        f.push(1, "SEED private");
+        assert!(!call(&mut f, "add-account", &add)["error"].as_str().unwrap().contains("SEED"));
+        assert!(stdout_may_speak(&["unlock"]) && stdout_may_speak(&["status"]));
+        for cmd in ["create", "edit", "delete", "list", "get", "sync", "lock"] {
+            assert!(!stdout_may_speak(&[cmd, "item"]), "{cmd}");
+        }
 
         // Other commands name what failed and bw's message.
         let get = format!(r#"{{"header":{{"mode":"terminal"}},"token":"{}","accountIdentifier":{{"accountID":"a1"}}}}"#, token("SK"));
