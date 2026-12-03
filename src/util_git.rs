@@ -328,9 +328,9 @@ mod tests {
 
         let mut s = Screen::new(80, 24);
         s.feed(expected.as_bytes());
-        assert_eq!(s.shell.vars.get("gitBranch").map(String::as_str), Some("main"));
-        assert_eq!(s.shell.vars.get("gitDirty").map(String::as_str), Some("dirty"));
-        assert_eq!(s.shell.vars.get("gitLinesDeleted").map(String::as_str), Some("4"));
+        assert_eq!(s.shell().vars.get("gitBranch").map(String::as_str), Some("main"));
+        assert_eq!(s.shell().vars.get("gitDirty").map(String::as_str), Some("dirty"));
+        assert_eq!(s.shell().vars.get("gitLinesDeleted").map(String::as_str), Some("4"));
     }
 
     /// A repository whose config names an fsmonitor hook and a clean filter: it2git, run

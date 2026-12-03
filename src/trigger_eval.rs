@@ -872,16 +872,16 @@ impl Screen {
     /// A variable for interpolated parameters.
     pub(crate) fn trigger_var(&self, name: &str, row: i64) -> Option<String> {
         match name {
-            "session.hostname" => self.shell.host.clone(),
-            "session.username" => self.shell.user.clone(),
-            "session.path" => self.shell.cwd.clone(),
-            "session.jobName" => self.shell.job.as_ref().map(|j| j.name.clone()),
-            "session.processTitle" => self.shell.job.as_ref().map(|j| j.title.clone()),
-            "session.commandLine" => self.shell.job.as_ref().map(|j| j.cmdline.clone()),
-            "session.jobPid" => self.shell.job.as_ref().map(|j| j.pid.to_string()),
-            "session.foregroundJobAncestors" => Some(self.shell.job_ancestors.join("\n")),
+            "session.hostname" => self.shell().host.clone(),
+            "session.username" => self.shell().user.clone(),
+            "session.path" => self.shell().cwd.clone(),
+            "session.jobName" => self.shell().job.as_ref().map(|j| j.name.clone()),
+            "session.processTitle" => self.shell().job.as_ref().map(|j| j.title.clone()),
+            "session.commandLine" => self.shell().job.as_ref().map(|j| j.cmdline.clone()),
+            "session.jobPid" => self.shell().job.as_ref().map(|j| j.pid.to_string()),
+            "session.foregroundJobAncestors" => Some(self.shell().job_ancestors.join("\n")),
             "line" => Some(row.to_string()),
-            n => n.strip_prefix("user.").and_then(|u| self.shell.vars.get(u).cloned()).or_else(|| self.app_vars.get(n).cloned()),
+            n => n.strip_prefix("user.").and_then(|u| self.shell().vars.get(u).cloned()).or_else(|| self.app_vars.get(n).cloned()),
         }
     }
 
@@ -929,7 +929,7 @@ impl Screen {
             if self.triggers.idem_pass && !triggers::action_info(&t.action).is_some_and(|a| a.idempotent) {
                 continue;
             }
-            if !t.enabled || c.off_here || c.re.is_none() || t.match_type != 0 || !crate::trigger_events::job_gate(&t.job, &self.shell.job_ancestors) {
+            if !t.enabled || c.off_here || c.re.is_none() || t.match_type != 0 || !crate::trigger_events::job_gate(&t.job, &self.shell().job_ancestors) {
                 continue;
             }
             let multi = triggers::action_info(&t.action).is_some_and(|a| a.multi_fire);
@@ -1982,7 +1982,7 @@ mod tests {
             let text: String = (chunk * 100..chunk * 100 + 100).map(|i| format!("line {i}\r\n")).collect();
             s.feed(text.as_bytes());
         }
-        assert_eq!(s.shell.vars.get("last").map(String::as_str), Some("2999"));
+        assert_eq!(s.shell().vars.get("last").map(String::as_str), Some("2999"));
         assert_eq!(s.triggers.lines_checked, 3000);
         s.feed(b"line x\r\nline y\r\n");
         assert_eq!(s.triggers.lines_checked, 3002, "no line twice");
@@ -2213,9 +2213,9 @@ mod tests {
     #[test]
     fn report_directory_and_host() {
         let s = one(r"cd (\S+)", "SetDirectoryTrigger", "/tmp/\\1", b"cd x\r\n");
-        assert_eq!(s.shell.cwd.as_deref(), Some("/tmp/x"));
+        assert_eq!(s.shell().cwd.as_deref(), Some("/tmp/x"));
         let s = one("login", "SetHostnameTrigger", "bob@box", b"login\r\n");
-        assert_eq!((s.shell.user.as_deref(), s.shell.host.as_deref()), (Some("bob"), Some("box")));
+        assert_eq!((s.shell().user.as_deref(), s.shell().host.as_deref()), (Some("bob"), Some("box")));
     }
 
     #[test]
@@ -2308,7 +2308,7 @@ mod tests {
     fn interpolated_values_in_the_templates_quotes_stay_one_argument() {
         let mut s = Screen::with_scrollback(40, 6, 100);
         s.set_triggers(vec![trig(r"x (.+)", "ScriptTrigger", "git log \"\\(matches[1])\" \\(session.path) \"\\(session.path)\"", false)], TriggerPrefs { interpolated: true, ..TriggerPrefs::default() });
-        s.shell.cwd = Some("C:\\a b".into());
+        s.shell_mut().cwd = Some("C:\\a b".into());
         s.feed(b"x a --flag\r\n");
         let got = requests(&mut s);
         assert_eq!(got, vec![TriggerRequest::RunCommand("git log \"a --flag\" \"C:\\a b\" \"C:\\a b\"".into())]);
@@ -2321,9 +2321,9 @@ mod tests {
                 let mut s = Screen::with_scrollback(40, 6, 100);
                 s.set_triggers(vec![trig("go", action, param, false)], TriggerPrefs { interpolated: true, ..TriggerPrefs::default() });
                 if name == "cwd" {
-                    s.shell.cwd = Some(value.into());
+                    s.shell_mut().cwd = Some(value.into());
                 } else {
-                    s.shell.vars.insert(name.into(), value.into());
+                    s.shell_mut().vars.insert(name.into(), value.into());
                 }
                 s.feed(b"go\r\n");
                 let got = requests(&mut s);
@@ -2335,9 +2335,9 @@ mod tests {
     #[test]
     fn user_variable_names() {
         let s = one("x", "iTermSetUserVariableTrigger", "user.a\u{1}v", b"x\r\n");
-        assert_eq!(s.shell.vars.get("a").map(String::as_str), Some("v"));
+        assert_eq!(s.shell().vars.get("a").map(String::as_str), Some("v"));
         let s = one("x", "iTermSetUserVariableTrigger", "a.b\u{1}v", b"x\r\n");
-        assert!(s.shell.vars.is_empty(), "a dotted name is refused");
+        assert!(s.shell().vars.is_empty(), "a dotted name is refused");
     }
 
     #[test]
@@ -2392,7 +2392,7 @@ mod tests {
         let text: String = (0..3000).map(|i| format!("line {i}\r\n")).collect();
         s.feed(text.as_bytes());
         assert_eq!(s.triggers.lines_checked, 3000);
-        assert_eq!(s.shell.vars.get("last").map(String::as_str), Some("2999"));
+        assert_eq!(s.shell().vars.get("last").map(String::as_str), Some("2999"));
     }
 
     #[test]
@@ -2558,7 +2558,7 @@ mod tests {
         let stored = |param: &str, interpolated: bool, cwd: Option<&str>, out: &[u8]| {
             let mut s = Screen::new(40, 10);
             s.set_triggers(vec![trig(r"error: (.*)", "CaptureTrigger", param, false)], TriggerPrefs { interpolated, ..TriggerPrefs::default() });
-            s.shell.cwd = cwd.map(str::to_string);
+            s.shell_mut().cwd = cwd.map(str::to_string);
             s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\r\n\x1b]133;C\x07");
             s.feed(out);
             let commands: Vec<Option<String>> = s.last_command_mark().map(|m| m.captured.iter().map(|c| c.command.clone()).collect()).unwrap_or_default();
@@ -2752,7 +2752,7 @@ mod tests {
         let prefs = TriggerPrefs { interpolated: true, ..Default::default() };
         s.set_triggers(vec![trig(r"id=(\w+)", "AlertTrigger", "open \\(matches[1]) at \\(line) from \\(matches[0])", false), trig(r"id=(\w+)", "AlertTrigger", "path \\(session.path) \\(matches[1])", false)], prefs);
         assert!(s.triggers.list[0].local.is_some() && s.triggers.list[1].local.is_none());
-        s.shell.cwd = Some("/w".into());
+        s.shell_mut().cwd = Some("/w".into());
         s.triggers.budget = Some(Duration::from_secs(60));
         let mut want = Vec::new();
         for n in 0..60 {

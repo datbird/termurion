@@ -790,7 +790,7 @@ mod tests {
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07\x1b]1337;SendConductor=v=2\x07\x1b]1337;CurrentDir=/tm");
         s.feed(b"p\x07");
         assert!(rows(&s).iter().any(|r| r.trim_end() == crate::ssh_handshake::OUT_OF_DATE));
-        assert_eq!(s.shell.cwd.as_deref(), Some("/tmp"), "the OSC split around the banner survived");
+        assert_eq!(s.shell().cwd.as_deref(), Some("/tmp"), "the OSC split around the banner survived");
         assert!(s.requests.contains(&Request::SshWillBegin));
     }
 

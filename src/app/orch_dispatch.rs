@@ -511,7 +511,7 @@ impl App {
     pub(super) fn orch_screen_value(&self, pane: PaneId, lines: Option<i64>) -> Value {
         let Some(p) = self.panes.get(&pane) else { return json!({}) };
         let s = p.own();
-        let claude = s.shell.job.as_ref().is_some_and(|j| crate::proctree::same_job(&j.name, "claude")) || s.shell.job_ancestors.iter().any(|a| crate::proctree::same_job(a, "claude"));
+        let claude = s.shell().job.as_ref().is_some_and(|j| crate::proctree::same_job(&j.name, "claude")) || s.shell().job_ancestors.iter().any(|a| crate::proctree::same_job(a, "claude"));
         let kind = crate::ai_terminal::kind_of(claude.then_some("claude"), s.alt_screen());
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64());
         let changed = s.newest_visible_change().map(|t| now - f64::from(t)).filter(|age| *age >= 0.0).map(|age| format!("{} ago", crate::ai_terminal::compact_age(age)));
@@ -790,7 +790,7 @@ impl App {
         let Some(p) = self.panes.get(&pane) else { return done(ot::error_json(&OrchError::TargetGone(guid.to_string()))) };
         let (prompts, job, alt, typed) = {
             let s = p.own();
-            (s.prompts_seen(), s.shell.job.as_ref().map(|j| j.name.clone()), s.alt_screen(), if s.at_prompt() == Some(true) { s.typed_command() } else { None })
+            (s.prompts_seen(), s.shell().job.as_ref().map(|j| j.name.clone()), s.alt_screen(), if s.at_prompt() == Some(true) { s.typed_command() } else { None })
         };
         let prior = TypedState::of(&self.ai_staged.get(&pane).cloned().unwrap_or_default(), prompts);
         let screen_aware = alt || !crate::session_state::is_shell(job.as_deref());

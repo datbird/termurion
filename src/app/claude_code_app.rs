@@ -378,7 +378,7 @@ impl App {
             .filter(|(_, p)| p.exited.is_none() && p.conductor.is_none() && p.remote_job().is_none() && p.tmux_io().is_none())
             .filter(|(_, p)| {
                 let own = p.own();
-                crate::session_state::kind(&own.shell.job_ancestors, own.alt_screen()) == crate::session_state::Kind::ClaudeCode && !claude_is_one_off(&own.shell)
+                crate::session_state::kind(&own.shell().job_ancestors, own.alt_screen()) == crate::session_state::Kind::ClaudeCode && !claude_is_one_off(own.shell())
             })
             .map(|(id, _)| *id)
             .collect();

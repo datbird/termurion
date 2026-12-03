@@ -116,7 +116,7 @@ impl App {
             Ok(w) => w,
             Err(e) => return self.banners.set("window", format!("Could not open the window: {e}")),
         };
-        let cwd = self.panes.get(&conductor).and_then(|p| p.own().shell.cwd.clone()).and_then(|c| crate::ssh_jumps::clean_directory(&c));
+        let cwd = self.panes.get(&conductor).and_then(|p| p.own().shell().cwd.clone()).and_then(|c| crate::ssh_jumps::clean_directory(&c));
         let mut panel = Panel::folder_picker(identity.clone());
         let requests = panel.start(&|h| cwd.clone().or_else(|| self.panel_saved(h)), &|h| self.panel_home(h));
         self.ssh_panel = Some((window, panel));

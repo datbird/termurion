@@ -384,34 +384,38 @@ mod tests {
         note_own_change(1, focused.take_own_vars_moved(), || true);
         assert_eq!(take_notes().changed, vec![1], "the focused session's cd notes its tab");
         // The check that note runs: the tab now reads the focused session's new directory.
-        let path = focused.shell.cwd.clone().unwrap_or_default();
+        let path = focused.shell().cwd.clone().unwrap_or_default();
         deliver(&mut watcher, step(&mut seen, 3, vars(&[("tab.currentSession.path", path.as_str())])));
         assert_eq!(alerts(&mut watcher), vec![format!("cd {path}")]);
         assert!(path.ends_with("new"));
         set_watched(false);
     }
 
-    /// The class: every screen function that writes a session variable says so
-    /// (`note_own_vars`), so the focused session's change reaches `tab.currentSession.*`.
-    /// `apply_osc` is covered by `apply`, its one caller.
+    /// The class is the type: the shell's fields are private to `Screen`, and the one way to
+    /// write them (`shell_mut`) sets the flag, so a writer cannot skip it. A read sets nothing,
+    /// and a report that writes no shell field sets nothing.
     #[test]
-    fn every_session_variable_writer_notes_its_tab_for_a_trigger() {
-        let write = regex::Regex::new(r"shell\.[a-z_]+(\s*=[^=]|\.(insert|remove|push|clear|take|retain|extend|truncate|pop)\()").unwrap();
-        let fn_start = regex::Regex::new(r"\n\s*(?:pub(?:\([a-z]+\))? )?fn ").unwrap();
-        let mut writers = 0;
-        for (name, text) in [("screen.rs", include_str!("../screen.rs")), ("marks.rs", include_str!("../marks.rs")), ("trigger_events.rs", include_str!("../trigger_events.rs")), ("trigger_eval.rs", include_str!("../trigger_eval.rs"))] {
-            let code = text.split("\n#[cfg(test)]\nmod tests").next().unwrap();
-            for f in fn_start.split(code).skip(1) {
-                let fname = f.split('(').next().unwrap_or("");
-                if write.is_match(f) && fname != "apply_osc" {
-                    writers += 1;
-                    assert!(f.contains("note_own_vars()"), "{name}: {fname} writes a session variable without note_own_vars()");
-                }
-            }
-        }
-        assert!(writers >= 5, "the scan found the writers ({writers})");
-        assert!(include_str!("../marks.rs").contains("fn apply_osc("));
-        // The app's own writers note the tab directly.
+    fn a_shell_write_sets_the_flag_and_a_read_does_not() {
+        let mut s = crate::screen::Screen::new(20, 4);
+        assert!(!s.take_own_vars_moved());
+        let _ = (s.shell().cwd.clone(), s.shell().vars.len());
+        assert!(!s.take_own_vars_moved(), "a read moves nothing");
+        s.feed(b"\x1b]0;a title\x07");
+        assert!(!s.take_own_vars_moved(), "a report with no shell field moves nothing");
+        s.feed(b"\x1b]7;file://host/tmp/new\x07");
+        assert!(s.take_own_vars_moved(), "a directory report writes a shell field");
+        s.set_user_var("k", "v".into());
+        assert!(s.take_own_vars_moved());
+        s.set_user_var("k", "v".into());
+        assert!(!s.take_own_vars_moved(), "the same value again moves nothing");
+        s.shell_mut().host = Some("h".into());
+        assert!(s.take_own_vars_moved(), "a direct write through the setter");
+        assert!(!s.take_own_vars_moved(), "the flag is taken once");
+    }
+
+    /// The app's own writers note the tab directly.
+    #[test]
+    fn the_jobs_writers_note_their_tab() {
         let jobs = include_str!("jobs_ui.rs");
         assert!(jobs.split("#[cfg(test)]").next().unwrap().matches("note_changed(").count() >= 2, "jobs_ui: the job and its root");
     }

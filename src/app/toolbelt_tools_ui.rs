@@ -282,7 +282,7 @@ impl App {
     fn command_shown(&mut self, query: &str, april_first: bool) -> Vec<tt::CommandRow> {
         let Some(pane) = self.focused_id() else { return Vec::new() };
         let host = self.history_host_pub(pane);
-        let mine: HashSet<(String, u64)> = self.panes.get(&pane).map(|p| p.own().shell.history.iter().map(|r| (r.command.trim().to_string(), unix(r.start).to_bits())).collect()).unwrap_or_default();
+        let mine: HashSet<(String, u64)> = self.panes.get(&pane).map(|p| p.own().shell().history.iter().map(|r| (r.command.trim().to_string(), unix(r.start).to_bits())).collect()).unwrap_or_default();
         let uses = self.shell_history_pub().uses(&host);
         let rows = tt::command_rows(&uses, &|c: &str, t: f64| mine.contains(&(c.to_string(), t.to_bits())), april_first);
         let keep = tt::command_filter(&rows, query);
@@ -838,7 +838,7 @@ impl App {
             }
             Shown::Dirs(v, _) => {
                 let (Some(d), Some(pane)) = (v.get(first), pane) else { return };
-                let shell = self.panes.get(&pane).and_then(|p| p.own().shell.shell.clone());
+                let shell = self.panes.get(&pane).and_then(|p| p.own().shell().shell.clone());
                 let text = tt::dir_insert(&d.path, shell.as_deref(), alt, shift);
                 self.user_write(pane, text.as_bytes(), Write::SendText);
             }

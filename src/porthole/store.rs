@@ -128,7 +128,7 @@ impl Screen {
         self.next_porthole += 1;
         let id = self.next_porthole;
         let detected = detect::detect(&text, source.hint.as_deref(), source.filename.as_deref());
-        let mut p = Porthole { id, text, detected, filename: source.filename, base_dir: self.shell.cwd.clone(), wide: source.wide, rows: 0, saved: Vec::new(), sized: false };
+        let mut p = Porthole { id, text, detected, filename: source.filename, base_dir: self.shell().cwd.clone(), wide: source.wide, rows: 0, saved: Vec::new(), sized: false };
         // Never more rows than the buffer can hold above the range's end.
         let limit = (last + self.term.primary_grid().max_scroll_limit() as i32 + 1).max(1) as u32;
         p.rows = rows_for(&p).clamp(1, limit);

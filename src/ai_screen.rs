@@ -347,8 +347,8 @@ impl Screen {
             mark: id,
             command: record.command.clone(),
             directory: record.directory.clone(),
-            host: self.shell.host.clone(),
-            user: self.shell.user.clone(),
+            host: self.shell().host.clone(),
+            user: self.shell().user.clone(),
             output: self.captured_output(id),
         })
     }

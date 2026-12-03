@@ -554,7 +554,7 @@ impl App {
 
     /// `f` of the pane's own screen's shell state, read under its lock.
     pub(super) fn own_shell<T>(&self, pane: PaneId, f: impl FnOnce(&crate::marks::Shell) -> T) -> Option<T> {
-        self.panes.get(&pane).map(|p| f(&p.own().shell))
+        self.panes.get(&pane).map(|p| f(p.own().shell()))
     }
 
     /// A Composer field of the pane's bar: the layout's own (its own text, `Composer::field`)
@@ -768,7 +768,7 @@ impl App {
         if let Some(n) = what.strip_prefix("dir:") {
             // `cd <path>`, shell-escaped, with no newline.
             let Some(dir) = n.parse::<usize>().ok().and_then(|n| choices.get(n)) else { return true };
-            let shell = self.panes.get(&pane).and_then(|p| p.own().shell.shell.clone());
+            let shell = self.panes.get(&pane).and_then(|p| p.own().shell().shell.clone());
             let text = format!("cd {}", crate::shell_history::insertable_dir(dir, shell.as_deref()));
             self.user_write(pane, text.as_bytes(), Write::SendText);
             return true;

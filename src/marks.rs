@@ -1310,7 +1310,7 @@ impl Screen {
         if command.trim().is_empty() {
             return None;
         }
-        Some(crate::ai_screen::Finished { mark: id, command, directory: record.directory.clone(), host: self.shell.host.clone(), user: self.shell.user.clone(), output: Some(String::new()) })
+        Some(crate::ai_screen::Finished { mark: id, command, directory: record.directory.clone(), host: self.shell().host.clone(), user: self.shell().user.clone(), output: Some(String::new()) })
     }
 
     /// Captures to put back when the restored text arrives.
@@ -1438,7 +1438,7 @@ impl Screen {
             output_start: m.output_start.and_then(at),
             cursor,
             text,
-            directory: m.directory.clone().or_else(|| self.shell.cwd.clone()),
+            directory: m.directory.clone().or_else(|| self.shell().cwd.clone()),
             code: m.code,
         })
     }
@@ -1532,24 +1532,22 @@ impl Screen {
             }
             self.print_capture = None;
         }
-        // Any report may write a session variable (directory, host, user, SetUserVar, a command).
-        self.note_own_vars();
         // Reports waiting are applied before another sequence acts, so each sees the order the
         // program wrote them in.
         if !matches!(osc, Osc::ProgramStatus(_)) {
             self.flush_program_status();
         }
         use crate::trigger_events::{EventFacts, EventKind};
-        let before = (self.shell.cwd.clone(), self.shell.host.clone(), self.shell.user.clone());
-        let was_local = self.shell.host_local;
+        let before = (self.shell().cwd.clone(), self.shell().host.clone(), self.shell().user.clone());
+        let was_local = self.shell().host_local;
         let osc_was_location = matches!(osc, Osc::Location(_));
         // 133;B and 133;C end the same-prompt window of a verified OSC 7 (not 133;D: iTerm2 leaves it open).
         if matches!(osc, Osc::CommandStart | Osc::OutputStart) {
-            self.shell.osc7_window = false;
+            self.shell_mut().osc7_window = false;
         }
         self.apply_osc(osc);
         // Directory, host, and user changes are events for triggers.
-        let after = (self.shell.cwd.clone(), self.shell.host.clone(), self.shell.user.clone());
+        let after = (self.shell().cwd.clone(), self.shell().host.clone(), self.shell().user.clone());
         // Another account (the first one too) reaches the app (`VT100ScreenMutableState.m:4123-4137`),
         // with the modes a program on the previous host left on and which may be turned off
         // (`PS:17929-17940`).
@@ -1560,9 +1558,9 @@ impl Screen {
             let local = if before.1 == after.1 {
                 was_local.unwrap_or(false)
             } else {
-                crate::host_identity::is_local_session(Some(new), self.shell.machine_id.as_deref(), &self.host_policy.local_names, self.host_policy.ours.as_deref())
+                crate::host_identity::is_local_session(Some(new), self.shell().machine_id.as_deref(), &self.host_policy.local_names, self.host_policy.ours.as_deref())
             };
-            self.shell.host_local = Some(local);
+            self.shell_mut().host_local = Some(local);
             let moved = before.1 != after.1 && host_changed(before.1.as_deref(), new, &self.host_policy.local_names);
             let left_on = if moved { self.reset_modes_on_host_change() } else { LeftOn::default() };
             self.requests.push(Request::HostChanged(left_on));
@@ -1578,8 +1576,8 @@ impl Screen {
         // The same host with another verdict (a token arrived, or went): the answer follows it,
         // though no host changed (iTerm2 673520779).
         if after.1.is_some() && before.1 == after.1 && before.2 == after.2 && osc_was_location && self.locality_proven() {
-            let local = crate::host_identity::is_local_session(after.1.as_deref(), self.shell.machine_id.as_deref(), &self.host_policy.local_names, self.host_policy.ours.as_deref());
-            self.shell.host_local = Some(local);
+            let local = crate::host_identity::is_local_session(after.1.as_deref(), self.shell().machine_id.as_deref(), &self.host_policy.local_names, self.host_policy.ours.as_deref());
+            self.shell_mut().host_local = Some(local);
         }
         for (kind, old, new) in [(EventKind::DirectoryChanged, before.0, after.0), (EventKind::HostChanged, before.1, after.1), (EventKind::UserChanged, before.2, after.2)] {
             if let Some(v) = new.filter(|n| Some(n) != old.as_ref()) {
@@ -1591,7 +1589,7 @@ impl Screen {
     /// Whether the machine id token of the last report names this machine or another one for
     /// certain (a name compare can be wrong: a stale `$HOST`, a name nobody here knows).
     fn locality_proven(&self) -> bool {
-        crate::host_identity::locality(self.shell.machine_id.as_deref(), self.host_policy.ours.as_deref()) != crate::host_identity::Locality::Unknown
+        crate::host_identity::locality(self.shell().machine_id.as_deref(), self.host_policy.ours.as_deref()) != crate::host_identity::Locality::Unknown
     }
 
     /// `maybeResetTerminalStateOnHostChange` (`PS:17987-18008`), here in the output where the
@@ -1601,7 +1599,7 @@ impl Screen {
     fn reset_modes_on_host_change(&mut self) -> LeftOn {
         let policy = self.host_policy.clone();
         let mode = *self.term().mode();
-        let fish = self.shell.shell.as_deref() == Some("fish");
+        let fish = self.shell().shell.as_deref() == Some("fish");
         // Mouse reporting counts only where the pane may report the mouse; fish handles
         // paste bracketing itself. iTerm2's order: mouse, focus, paste.
         let modes = [
@@ -1715,8 +1713,8 @@ impl Screen {
                 self.composer_events.extend(events);
                 self.marks.in_command = true;
                 self.marks.command_start = self.marks.current.and_then(|c| self.anchor_here(c));
-                let (end, cwd) = (self.marks.command_start, self.shell.cwd.clone());
-                let (host, user) = (self.shell.host.clone(), self.shell.user.clone());
+                let (end, cwd) = (self.marks.command_start, self.shell().cwd.clone());
+                let (host, user) = (self.shell().host.clone(), self.shell().user.clone());
                 if let Some(m) = self.marks.current.and_then(|c| self.marks.records.get_mut(&c)) {
                     m.prompt_end = end;
                     m.directory = cwd;
@@ -1795,8 +1793,8 @@ impl Screen {
                     let command = (!text.is_empty()).then(|| text.clone());
                     self.api_events.push(crate::api_notify::ApiEvent::CommandStart { command, mark: Some(cur) });
                 }
-                let (cwd, host) = (self.shell.cwd.clone(), self.shell.host.clone());
-                self.shell.history.push(CommandRecord { command: text, cwd, host, start: now, end: None, code: None });
+                let (cwd, host) = (self.shell().cwd.clone(), self.shell().host.clone());
+                self.shell_mut().history.push(CommandRecord { command: text, cwd, host, start: now, end: None, code: None });
             }
             Osc::CommandEnd { code, aid } => {
                 let events = self.prompt_state.d();
@@ -1837,7 +1835,7 @@ impl Screen {
                     m.code = code;
                     m.end = Some(now);
                 }
-                if let Some(r) = self.shell.history.last_mut().filter(|r| r.end.is_none()) {
+                if let Some(r) = self.shell_mut().history.last_mut().filter(|r| r.end.is_none()) {
                     r.code = code;
                     r.end = Some(now);
                 }
@@ -1898,22 +1896,22 @@ impl Screen {
                     return;
                 }
                 if proven {
-                    self.shell.osc7_window = true;
-                } else if !from_integration && self.shell.osc7_window {
+                    self.shell_mut().osc7_window = true;
+                } else if !from_integration && self.shell().osc7_window {
                     // The prompt shell integration just reported with proof: its host and folder
                     // stand, and 133;A owns the prompt.
                     return;
                 }
-                if host.is_some() && (user.is_some() || host != self.shell.host) {
-                    self.shell.user = user;
+                if host.is_some() && (user.is_some() || host != self.shell().host) {
+                    self.shell_mut().user = user;
                 }
                 // The token belongs to the report that carried it: a report with a host replaces it.
                 if host.is_some() {
-                    self.shell.machine_id = token;
+                    self.shell_mut().machine_id = token;
                 }
-                self.shell.host = host.or(self.shell.host.take());
+                self.shell_mut().host = host.or(self.shell_mut().host.take());
                 if !path.is_empty() {
-                    self.shell.cwd = Some(path);
+                    self.shell_mut().cwd = Some(path);
                 }
                 // A shell without iTerm2's scripts may send only OSC 7; treat it as a prompt too.
                 if !machine {
@@ -1923,25 +1921,25 @@ impl Screen {
             Osc::Kv(key, value) => match key.as_str() {
                 "CurrentDir" if !value.is_empty() => {
                     self.saw_location_code = true;
-                    self.shell.cwd = Some(value)
+                    self.shell_mut().cwd = Some(value)
                 }
                 "RemoteHost" => {
                     self.saw_location_code = true;
                     let clean: String = value.chars().filter(|c| !c.is_control()).collect();
                     // No token comes with this report: an earlier host's must not decide for it.
-                    self.shell.machine_id = None;
+                    self.shell_mut().machine_id = None;
                     match clean.rsplit_once('@') {
                         Some((u, h)) => {
-                            self.shell.user = Some(crate::inert_files::display_text(u, crate::host_identity::MAX_HOST, false));
-                            self.shell.host = crate::host_identity::clean_host(h);
+                            self.shell_mut().user = Some(crate::inert_files::display_text(u, crate::host_identity::MAX_HOST, false));
+                            self.shell_mut().host = crate::host_identity::clean_host(h);
                         }
-                        None => self.shell.host = crate::host_identity::clean_host(&clean),
+                        None => self.shell_mut().host = crate::host_identity::clean_host(&clean),
                     }
                 }
                 "SetUserVar" => {
                     use base64::Engine;
                     let Some((name, b64)) = value.split_once('=') else {
-                        self.shell.vars.remove(&value);
+                        self.shell_mut().vars.remove(&value);
                         return;
                     };
                     if name.contains('.') {
@@ -1953,14 +1951,14 @@ impl Screen {
                 }
                 "ShellIntegrationVersion" => {
                     let mut parts = value.split(';');
-                    self.shell.version = parts.next().and_then(crate::shell_version::version_value);
+                    self.shell_mut().version = parts.next().and_then(crate::shell_version::version_value);
                     let shell = crate::shell_version::reported_shell(parts).map(str::to_string);
                     if let Some(sh) = &shell {
-                        self.shell.shell = Some(sh.clone());
+                        self.shell_mut().shell = Some(sh.clone());
                     }
                     // The app decides whether the scripts are out of date, with this report's
                     // shell (`VT100ScreenMutableState+TerminalDelegate.m:2814-2852`).
-                    self.requests.push(Request::ShellIntegrationReported { version: self.shell.version, shell });
+                    self.requests.push(Request::ShellIntegrationReported { version: self.shell().version, shell });
                 }
                 "Notification" => {
                     use base64::Engine;
@@ -2242,8 +2240,8 @@ mod tests {
         assert_eq!(marks[0].1.code, Some(2));
         assert!(marks[0].1.start.is_some() && marks[0].1.end.is_some());
         assert_eq!(color(&marks[0].1, true), MarkColor::Error);
-        assert_eq!(s.shell.history[0].command, "ls -l");
-        assert_eq!(s.shell.history[0].code, Some(2));
+        assert_eq!(s.shell().history[0].command, "ls -l");
+        assert_eq!(s.shell().history[0].code, Some(2));
     }
 
     #[test]
@@ -2768,19 +2766,19 @@ mod tests {
         s.host_policy.local_names = vec!["pc".to_string()].into();
         s.host_policy.ours = Some("ab".into());
         s.feed(b"\x1b]7;file://elsewhere/tmp?machineID=1:AB\x07");
-        assert_eq!(s.shell.host_local, Some(true), "our token wins over a foreign name");
-        assert_eq!(s.shell.machine_id.as_deref(), Some("1:AB"));
+        assert_eq!(s.shell().host_local, Some(true), "our token wins over a foreign name");
+        assert_eq!(s.shell().machine_id.as_deref(), Some("1:AB"));
         s.feed(b"\x1b]7;file://pc/tmp?machineID=1:\x07");
-        assert_eq!(s.shell.host_local, Some(false), "1: alone is remote even under a local name");
+        assert_eq!(s.shell().host_local, Some(false), "1: alone is remote even under a local name");
         s.feed(b"\x1b]7;file://pc2/tmp?machineID=0:\x07\x1b]7;file://pc/tmp?machineID=0:\x07");
-        assert_eq!(s.shell.host_local, Some(true), "0: falls back to the name");
+        assert_eq!(s.shell().host_local, Some(true), "0: falls back to the name");
         // RemoteHost carries no token: the old one must not decide for the new host.
         s.feed(b"\x1b]7;file://far/tmp?machineID=1:ab\x07\x1b]1337;RemoteHost=u@pc\x07");
-        assert_eq!(s.shell.machine_id, None);
-        assert_eq!(s.shell.host_local, Some(true));
+        assert_eq!(s.shell().machine_id, None);
+        assert_eq!(s.shell().host_local, Some(true));
         s.host_policy.ours = None;
         s.feed(b"\x1b]7;file://far2/tmp?machineID=1:ab\x07");
-        assert_eq!(s.shell.host_local, Some(false), "no identity of ours: names only");
+        assert_eq!(s.shell().host_local, Some(false), "no identity of ours: names only");
         let _ = hmac_sha256_hex(b"k", b"m");
     }
 
@@ -2798,46 +2796,46 @@ mod tests {
         };
         let mut s = fresh();
         s.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07");
-        assert_eq!((s.shell.host.as_deref(), s.shell.host_local), (Some("pc"), Some(true)));
+        assert_eq!((s.shell().host.as_deref(), s.shell().host_local), (Some("pc"), Some(true)));
         // The hook's report in the same prompt names a host nobody here knows.
         s.feed(b"\x1b]7;file://stale-name/tmp/a\x07");
-        assert_eq!((s.shell.host.as_deref(), s.shell.host_local, s.shell.cwd.as_deref()), (Some("pc"), Some(true), Some("/tmp/a")), "ignored");
-        assert_eq!(s.shell.machine_id.as_deref(), Some("1:ab"), "the proof stays");
+        assert_eq!((s.shell().host.as_deref(), s.shell().host_local, s.shell().cwd.as_deref()), (Some("pc"), Some(true), Some("/tmp/a")), "ignored");
+        assert_eq!(s.shell().machine_id.as_deref(), Some("1:ab"), "the proof stays");
         // A bare machineID= is still a third party's.
         s.feed(b"\x1b]7;file://stale-name/tmp/a?machineID=\x07");
-        assert_eq!(s.shell.host.as_deref(), Some("pc"));
+        assert_eq!(s.shell().host.as_deref(), Some("pc"));
         // A report with a token of its own is never ignored.
         s.feed(b"\x1b]7;file://other/tmp/c?machineID=1:cd\x07");
-        assert_eq!((s.shell.host.as_deref(), s.shell.host_local), (Some("other"), Some(false)), "proven to be another machine");
+        assert_eq!((s.shell().host.as_deref(), s.shell().host_local), (Some("other"), Some(false)), "proven to be another machine");
         // Each of these closes the window.
         for (what, close) in [("133;B", &b"\x1b]133;B\x07"[..]), ("133;C", b"\x1b]133;C\x07")] {
             let mut s = fresh();
             s.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07");
             s.feed(close);
             s.feed(b"\x1b]7;file://remote/srv\x07");
-            assert_eq!((s.shell.host.as_deref(), s.shell.cwd.as_deref(), s.shell.host_local), (Some("remote"), Some("/srv"), Some(false)), "after {what}");
+            assert_eq!((s.shell().host.as_deref(), s.shell().cwd.as_deref(), s.shell().host_local), (Some("remote"), Some("/srv"), Some(false)), "after {what}");
         }
         // 133;D does not close it (iTerm2 closes on B, C and input only).
         let mut ended = fresh();
         ended.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07\x1b]133;D;0\x07\x1b]7;file://stale-name/tmp/a\x07");
-        assert_eq!(ended.shell.host.as_deref(), Some("pc"), "still inside the window after 133;D");
+        assert_eq!(ended.shell().host.as_deref(), Some("pc"), "still inside the window after 133;D");
         let mut typed = fresh();
         typed.feed(b"\x1b]7;file://pc/tmp/a?machineID=1:ab\x07");
         typed.note_typed();
         typed.feed(b"\x1b]7;file://remote/srv\x07");
-        assert_eq!((typed.shell.host.as_deref(), typed.shell.host_local), (Some("remote"), Some(false)), "input closes the window: ssh was reached");
+        assert_eq!((typed.shell().host.as_deref(), typed.shell().host_local), (Some("remote"), Some(false)), "input closes the window: ssh was reached");
         // The same host with another verdict: the answer follows, though no host changed.
         let mut same = fresh();
         same.feed(b"\x1b]7;file://pc/x\x07");
-        assert_eq!(same.shell.host_local, Some(true), "a name compare only");
+        assert_eq!(same.shell().host_local, Some(true), "a name compare only");
         same.feed(b"\x1b]7;file://pc/x?machineID=1:ab\x07");
-        assert_eq!(same.shell.host_local, Some(true), "now proven");
+        assert_eq!(same.shell().host_local, Some(true), "now proven");
         same.note_typed();
         same.feed(b"\x1b]7;file://pc/x?machineID=1:cd\x07");
-        assert_eq!(same.shell.host_local, Some(false), "proven to be another machine under the same name");
+        assert_eq!(same.shell().host_local, Some(false), "proven to be another machine under the same name");
         // The OSC 7 costs nothing per byte: the sequence is parsed once, here, and the window is two flags.
         let src = include_str!("marks.rs").split("#[cfg(test)]").next().unwrap();
-        assert!(src.contains("self.shell.osc7_window = false;"), "closed where 133 is applied, not per byte");
+        assert!(src.contains("self.shell_mut().osc7_window = false;"), "closed where 133 is applied, not per byte");
     }
 
     /// B9: the offers use the same names as the host stack, and a fake replaces them.
@@ -2852,14 +2850,14 @@ mod tests {
     fn location_reports_set_the_directory_host_and_user() {
         let mut s = Screen::new(40, 10);
         s.feed(b"\x1b]7;file://rob@box/home/rob/my%20dir?machineID=1:\x07");
-        assert_eq!((s.shell.user.as_deref(), s.shell.host.as_deref(), s.shell.cwd.as_deref()), (Some("rob"), Some("box"), Some("/home/rob/my dir")));
+        assert_eq!((s.shell().user.as_deref(), s.shell().host.as_deref(), s.shell().cwd.as_deref()), (Some("rob"), Some("box"), Some("/home/rob/my dir")));
         assert!(s.marks_in_order().is_empty());
         s.feed(b"\x1b]1337;RemoteHost=a@b@c\x07\x1b]1337;SetUserVar=gitBranch=bWFpbg==\x07");
-        assert_eq!((s.shell.user.as_deref(), s.shell.host.as_deref()), (Some("a@b"), Some("c")));
-        assert_eq!(s.shell.vars["gitBranch"], "main");
+        assert_eq!((s.shell().user.as_deref(), s.shell().host.as_deref()), (Some("a@b"), Some("c")));
+        assert_eq!(s.shell().vars["gitBranch"], "main");
         s.feed(b"\x1b]1337;CurrentDir=C:\\Users\\rob\x07\x1b]1337;ShellIntegrationVersion=1;shell=pwsh\x07");
-        assert_eq!(s.shell.cwd.as_deref(), Some("C:\\Users\\rob"));
-        assert_eq!((s.shell.shell.as_deref(), s.shell.version), (Some("pwsh"), Some(1)));
+        assert_eq!(s.shell().cwd.as_deref(), Some("C:\\Users\\rob"));
+        assert_eq!((s.shell().shell.as_deref(), s.shell().version), (Some("pwsh"), Some(1)));
     }
 
     /// Each version report reaches the app with the shell it names, never an earlier
@@ -2873,7 +2871,7 @@ mod tests {
         assert_eq!(reported(&mut s), [r(Some(4), Some("bash"))]);
         s.feed(b"\x1b]1337;ShellIntegrationVersion=3\x07\x1b]1337;ShellIntegrationVersion=x;shell=zsh\x07");
         assert_eq!(reported(&mut s), [r(Some(3), None), r(None, Some("zsh"))]);
-        assert_eq!(s.shell.shell.as_deref(), Some("zsh"));
+        assert_eq!(s.shell().shell.as_deref(), Some("zsh"));
         s.feed(b"\x1b[?1049h\x1b]1337;ShellIntegrationVersion=5;shell=fish\x07");
         assert_eq!(reported(&mut s), [r(Some(5), Some("fish"))], "reported on the alternate screen too");
         s.feed(b"\x1b]1337;ShellIntegrationVersion=22beta;shell=sh;shell=bash\x07");
@@ -3598,17 +3596,17 @@ mod tests {
         s.host_policy.local_names = BOTH.get_or_init(|| vec!["pc".to_string(), "box".to_string()]).as_slice().into();
         s.feed(b"\x1b]1337;RemoteHost=root@box\x07");
         assert!(moved(&mut s).is_empty(), "user-only");
-        assert_eq!(s.shell.host_local, Some(false), "copied, not recomputed");
+        assert_eq!(s.shell().host_local, Some(false), "copied, not recomputed");
         // OSC 7 reports a host too; locality is as the seam answers when it is reported.
         s.feed(b"\x1b]7;file://pc/tmp\x07");
         assert_eq!(moved(&mut s), vec![Request::HostMoved { previous: rem("root", "box", false), current: Remote { user: None, host: "pc".into(), local: true }, mode: crate::keyproto::KeyMode::Standard, title: None }]);
         // Once reported, a later change of the answer changes nothing.
         s.host_policy.local_names = Default::default();
         s.feed(b"\x1b]1337;CurrentDir=/x\x07");
-        assert_eq!(s.shell.host_local, Some(true));
+        assert_eq!(s.shell().host_local, Some(true));
         s.feed(b"\x1b]1337;RemoteHost=root@pc\x07");
         assert!(moved(&mut s).is_empty());
-        assert_eq!(s.shell.host_local, Some(true));
+        assert_eq!(s.shell().host_local, Some(true));
     }
 
     /// Every host report that changes the account (user or host name), the first included,
@@ -3728,7 +3726,7 @@ mod tests {
     }
 
     fn last_command(s: &Screen) -> String {
-        s.shell.history.last().map(|r| r.command.clone()).unwrap_or_default()
+        s.shell().history.last().map(|r| r.command.clone()).unwrap_or_default()
     }
 
     #[test]

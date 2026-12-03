@@ -45,7 +45,8 @@ impl App {
 
     /// The silence key for the pane's current account; user and host are empty when unknown.
     fn shell_silence_key(&self, pane: PaneId) -> Option<String> {
-        let shell = &self.panes.get(&pane)?.own().shell;
+        let own = self.panes.get(&pane)?.own();
+        let shell = own.shell();
         Some(sv::silence_key(shell.user.as_deref().unwrap_or_default(), shell.host.as_deref().unwrap_or_default()))
     }
 

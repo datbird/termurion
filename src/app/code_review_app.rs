@@ -688,7 +688,7 @@ impl App {
     /// included), with the command shell integration says is running there (text and mark).
     fn foreground(&self, pane: PaneId) -> Option<cr::Foreground> {
         let s = self.panes.get(&pane)?.own();
-        let j = s.shell.job.as_ref()?;
+        let j = s.shell().job.as_ref()?;
         let running = s.command_running().then(|| s.last_command_mark().map(|m| (m.command.clone(), m.id))).flatten();
         Some(cr::Foreground { name: j.name.clone(), cmdline: j.cmdline.clone(), pid: j.pid, running })
     }

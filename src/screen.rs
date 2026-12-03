@@ -280,7 +280,9 @@ pub struct Screen {
     /// New prompt marks are line-style (Auto Composer on, or `AlwaysUseLineStyleMarks`); the
     /// app sets it (`S:18934`).
     pub line_style_marks: bool,
-    pub shell: crate::marks::Shell,
+    /// What the shell reports about itself. Private: a write goes through `shell_mut`, which
+    /// sets the vars-changed flag, so no writer can skip it.
+    shell: crate::marks::Shell,
     /// The profile's Place Prompt at First Column.
     pub place_prompt_first_column: bool,
     /// Output comes through ConPTY, whose own screen must match this one, so the terminal
@@ -889,10 +891,22 @@ impl Screen {
         }
     }
 
-    /// Every writer of a session variable calls this (one flag write; the app reads it per
-    /// output batch, only while a trigger watches a tab variable).
+    /// A session variable outside the shell's reports moved (the tab status, the size, the
+    /// screen mode): one flag write. The shell's own fields set it through `shell_mut`; the app
+    /// reads it per output batch, only while a trigger watches a tab variable.
     pub(crate) fn note_own_vars(&mut self) {
         self.own_vars_moved = true;
+    }
+
+    /// The shell's reports, read-only.
+    pub fn shell(&self) -> &crate::marks::Shell {
+        &self.shell
+    }
+
+    /// The shell's reports for a write; the one flag write says a session variable may have moved.
+    pub(crate) fn shell_mut(&mut self) -> &mut crate::marks::Shell {
+        self.own_vars_moved = true;
+        &mut self.shell
     }
 
     /// Whether a session variable may have changed since the last call.
@@ -1795,7 +1809,7 @@ impl Screen {
     pub fn note_typed(&mut self) {
         self.term.echo_armed = true;
         // Whatever this starts (ssh, say) can make the next OSC 7 come from another machine.
-        self.shell.osc7_window = false;
+        self.shell_mut().osc7_window = false;
     }
 
     /// What the menu bar reads from this screen and output can change. Cheap on purpose: it
@@ -1811,9 +1825,9 @@ impl Screen {
         }
         let mut place = std::collections::hash_map::DefaultHasher::new();
         self.title.hash(&mut place);
-        self.shell.cwd.hash(&mut place);
-        self.shell.host.hash(&mut place);
-        self.shell.user.hash(&mut place);
+        self.shell().cwd.hash(&mut place);
+        self.shell().host.hash(&mut place);
+        self.shell().user.hash(&mut place);
         MenuFacts {
             modes,
             keyboard: self.keyboard(),
@@ -3383,12 +3397,11 @@ impl Screen {
         self.pointer = None;
         self.color_sets.clear();
         self.key_labels = Default::default();
-        self.note_own_vars();
-        self.shell.host = None;
-        self.shell.user = None;
-        self.shell.host_local = None;
-        self.shell.osc7_window = false;
-        self.shell.machine_id = None;
+        self.shell_mut().host = None;
+        self.shell_mut().user = None;
+        self.shell_mut().host_local = None;
+        self.shell_mut().osc7_window = false;
+        self.shell_mut().machine_id = None;
         self.marks.program_ended();
         self.restart_scanner();
         // The reset reaches the parser itself (the answers to it are not wanted).
@@ -3411,15 +3424,14 @@ impl Screen {
     /// What an SSH conductor restores when it unhooks (iTerm2's savedState, Decision: the
     /// remote host and the working directory).
     pub fn ssh_saved(&self) -> crate::conductor::SavedState {
-        crate::conductor::SavedState { cwd: self.shell.cwd.clone(), host: self.shell.host.clone(), user: self.shell.user.clone() }
+        crate::conductor::SavedState { cwd: self.shell().cwd.clone(), host: self.shell().host.clone(), user: self.shell().user.clone() }
     }
 
     /// restoreSavedState (`PS:20183-20185`) for what `ssh_saved` kept.
     pub fn restore_ssh_saved(&mut self, s: &crate::conductor::SavedState) {
-        self.note_own_vars();
-        self.shell.cwd = s.cwd.clone();
-        self.shell.host = s.host.clone();
-        self.shell.user = s.user.clone();
+        self.shell_mut().cwd = s.cwd.clone();
+        self.shell_mut().host = s.host.clone();
+        self.shell_mut().user = s.user.clone();
     }
 
     pub fn mouse_modes(&self) -> Modes {
@@ -4977,16 +4989,16 @@ mod tests {
     #[test]
     fn ssh_saved_follows_iterm2() {
         let mut s = Screen::new(80, 24);
-        s.shell.cwd = Some("/home/me".into());
-        s.shell.host = Some("laptop".into());
-        s.shell.user = Some("me".into());
+        s.shell_mut().cwd = Some("/home/me".into());
+        s.shell_mut().host = Some("laptop".into());
+        s.shell_mut().user = Some("me".into());
         let saved = s.ssh_saved();
         assert_eq!(saved, crate::conductor::SavedState { cwd: Some("/home/me".into()), host: Some("laptop".into()), user: Some("me".into()) });
-        s.shell.cwd = Some("/srv".into());
-        s.shell.host = Some("far".into());
-        s.shell.user = None;
+        s.shell_mut().cwd = Some("/srv".into());
+        s.shell_mut().host = Some("far".into());
+        s.shell_mut().user = None;
         s.restore_ssh_saved(&saved);
-        assert_eq!((s.shell.cwd.as_deref(), s.shell.host.as_deref(), s.shell.user.as_deref()), (Some("/home/me"), Some("laptop"), Some("me")));
+        assert_eq!((s.shell().cwd.as_deref(), s.shell().host.as_deref(), s.shell().user.as_deref()), (Some("/home/me"), Some("laptop"), Some("me")));
     }
 
     #[test]
@@ -5891,10 +5903,10 @@ mod tests {
         let mut s = Screen::new(20, 3);
         s.set_rules(Rules { accept_osc7: false, ..Default::default() });
         s.feed(b"\x1b]7;file://h/tmp\x07");
-        assert_eq!(s.shell.cwd, None);
+        assert_eq!(s.shell().cwd, None);
         assert!(s.take_requests().is_empty(), "no machine id: no warning");
         s.feed(b"\x1b]7;file://h/tmp?machineID=ab\x07");
-        assert_eq!(s.shell.cwd, None);
+        assert_eq!(s.shell().cwd, None);
         let asked = |s: &mut Screen| s.take_requests().iter().filter(|r| matches!(r, Request::Osc7Disabled)).count();
         assert_eq!(asked(&mut s), 1);
         s.feed(b"\x1b]7;file://h/tmp?machineID=ab\x07");
@@ -5910,7 +5922,7 @@ mod tests {
         // On, OSC 7 sets the folder and never warns.
         let mut on = Screen::new(20, 3);
         on.feed(b"\x1b]7;file://h/tmp?machineID=ab\x07");
-        assert_eq!(on.shell.cwd.as_deref(), Some("/tmp"));
+        assert_eq!(on.shell().cwd.as_deref(), Some("/tmp"));
         assert_eq!(asked(&mut on), 0);
     }
 

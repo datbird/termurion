@@ -228,7 +228,7 @@ impl Screen {
             .list
             .iter()
             .enumerate()
-            .filter(|(_, c)| c.trigger.match_type == kind.match_type() && c.trigger.enabled && !c.off_here && job_gate(&c.trigger.job, &self.shell.job_ancestors))
+            .filter(|(_, c)| c.trigger.match_type == kind.match_type() && c.trigger.enabled && !c.off_here && job_gate(&c.trigger.job, &self.shell().job_ancestors))
             .filter(|(_, c)| passes(kind, c.trigger.extra.get("eventParams").and_then(|v| v.as_table()), facts))
             .map(|(i, _)| i)
             .collect();
@@ -317,10 +317,9 @@ impl Screen {
     /// `shell.job` sees a control or bidirectional character.
     pub fn set_job(&mut self, job: Option<crate::proctree::Job>, ancestors: Vec<String>) {
         let (job, ancestors) = cleaned_job(job, ancestors);
-        self.note_own_vars();
-        let (started, ended) = job_events(&self.shell.job_ancestors, &ancestors);
-        self.shell.job = job;
-        self.shell.job_ancestors = ancestors;
+        let (started, ended) = job_events(&self.shell().job_ancestors, &ancestors);
+        self.shell_mut().job = job;
+        self.shell_mut().job_ancestors = ancestors;
         for (kind, names) in [(EventKind::JobStarted, started), (EventKind::JobEnded, ended)] {
             for n in names {
                 let facts = EventFacts { name: n.clone(), ..Default::default() };
@@ -334,7 +333,7 @@ impl Screen {
     /// every pass).
     pub fn job_differs(&self, job: &Option<crate::proctree::Job>, ancestors: &[String]) -> bool {
         let (job, ancestors) = cleaned_job(job.clone(), ancestors.to_vec());
-        self.shell.job != job || self.shell.job_ancestors != ancestors
+        self.shell().job != job || self.shell().job_ancestors != ancestors
     }
 
     /// A tab variable's write, named by its session-scope path as iTerm2 names it (`tab.title`,
@@ -349,12 +348,10 @@ impl Screen {
 
     /// A user variable set (SetUserVar, a trigger): Variable Changed when its value changed.
     pub(crate) fn set_user_var(&mut self, name: &str, value: String) {
-        let changed = self.shell.vars.get(name) != Some(&value);
+        let changed = self.shell().vars.get(name) != Some(&value);
+        // An unchanged value moves nothing: the flag is not set for it.
         if changed {
-            self.note_own_vars();
-        }
-        self.shell.vars.insert(name.to_string(), value.clone());
-        if changed {
+            self.shell_mut().vars.insert(name.to_string(), value.clone());
             let full = format!("user.{name}");
             let facts = EventFacts { value: value.clone(), name: full.clone(), ..Default::default() };
             self.fire_event(EventKind::VariableChanged, &facts, &[value, full]);
@@ -557,7 +554,7 @@ mod tests {
         s.set_triggers(vec![t], TriggerPrefs::default());
         use base64::Engine;
         s.feed(format!("\x1b]1337;SetUserVar=n={}\x07", base64::engine::general_purpose::STANDARD.encode("a")).as_bytes());
-        assert!(s.shell.vars["n"].len() <= 4, "a bounded chain, not a stack overflow: {:?}", s.shell.vars["n"]);
+        assert!(s.shell().vars["n"].len() <= 4, "a bounded chain, not a stack overflow: {:?}", s.shell().vars["n"]);
         let mut b = Screen::new(40, 4);
         let mut t = event(EventKind::BellReceived, "\\a", &[]);
         t.action = "iTermInjectTrigger".into();
@@ -591,7 +588,7 @@ mod tests {
         let mut s = Screen::new(40, 4);
         let job = crate::proctree::Job { name: "vi\u{202e}m".into(), title: "v\u{7}im".into(), cmdline: format!("vim {}\u{200b}x", "a".repeat(250)), pid: 1 };
         s.set_job(Some(job), vec!["v\u{1b}im".into(), "cmd".into()]);
-        let j = s.shell.job.as_ref().unwrap();
+        let j = s.shell().job.as_ref().unwrap();
         assert_eq!((j.name.as_str(), j.title.as_str()), ("vim", "vim"));
         assert_eq!(j.cmdline.chars().count(), 255, "a command line is cleaned, not cut");
         assert_eq!(s.trigger_var("session.jobName", 0).as_deref(), Some("vim"));

@@ -503,7 +503,7 @@ impl App {
     pub(super) fn git_directory(&self, pane: PaneId) -> Option<String> {
         let p = self.panes.get(&pane)?;
         let tmux_cwd = || p.tmux_io().map(|io| io.info.borrow().cwd.clone());
-        let raw = p.own().shell.cwd.clone().or_else(tmux_cwd)?;
+        let raw = p.own().shell().cwd.clone().or_else(tmux_cwd)?;
         let path = shown_path(&raw);
         (!path.trim().is_empty()).then_some(path)
     }
@@ -536,7 +536,7 @@ impl App {
             let Some(p) = self.panes.get(&id) else { continue };
             let (last_command, local, enabled) = {
                 let own = p.own();
-                let shell = &own.shell;
+                let shell = own.shell();
                 let local = is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref());
                 (shell.history.last().map(|c| c.command.clone()), local, local || gs::remote_state(&shell.vars).is_some())
             };
@@ -624,7 +624,7 @@ impl App {
     /// the poller, a remote host's from its `user.git*` variables.
     pub(super) fn git_content(&self, pane: PaneId, _c: &Component) -> Content {
         let own = self.panes.get(&pane).map(|p| p.own());
-        let shell = own.as_ref().map(|o| &o.shell);
+        let shell = own.as_ref().map(|o| o.shell());
         let local = shell.is_none_or(|s| is_this_machine(s.host.as_deref(), s.machine_id.as_deref()));
         let gp = self.git.get(&pane);
         let enabled = gp.is_some_and(|g| g.poller.enabled);
@@ -659,7 +659,7 @@ impl App {
         if self.git_local(pane) {
             self.git.get(&pane).and_then(|g| g.poller.state.clone())
         } else {
-            self.panes.get(&pane).and_then(|p| gs::remote_state(&p.own().shell.vars))
+            self.panes.get(&pane).and_then(|p| gs::remote_state(&p.own().shell().vars))
         }
     }
 

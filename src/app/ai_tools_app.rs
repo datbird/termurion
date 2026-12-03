@@ -69,7 +69,7 @@ impl App {
         }
         f.shell = var("shell").unwrap_or_default();
         f.host = var("hostname");
-        f.local = super::statusbar_content::is_this_machine(s.shell.host.as_deref(), s.shell.machine_id.as_deref());
+        f.local = super::statusbar_content::is_this_machine(s.shell().host.as_deref(), s.shell().machine_id.as_deref());
         f.user = var("username");
         f.path = var("path").unwrap_or_default();
         match call {
@@ -78,7 +78,7 @@ impl App {
             Call::GetCommandOutput { id } => f.output = s.command_output(id.parse().ok()),
             Call::GetScreenContents { lines } => {
                 // iTerm2 asks whether claude is in the session's job chain (`GlobalJobMonitor`).
-                let claude = s.shell.job.as_ref().is_some_and(|j| crate::proctree::same_job(&j.name, "claude")) || s.shell.job_ancestors.iter().any(|a| crate::proctree::same_job(a, "claude"));
+                let claude = s.shell().job.as_ref().is_some_and(|j| crate::proctree::same_job(&j.name, "claude")) || s.shell().job_ancestors.iter().any(|a| crate::proctree::same_job(a, "claude"));
                 let alternate = s.term().mode().contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
                 let kind = ai_terminal::kind_of(claude.then_some("claude"), alternate);
                 let changed = s.newest_visible_change().map(|t| unix_now() - f64::from(t)).filter(|age| *age >= 0.0).map(|age| format!("{} ago", ai_terminal::compact_age(age)));

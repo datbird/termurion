@@ -231,7 +231,8 @@ impl App {
         if self.remote_text(id) || self.is_browser_pane(id) {
             return None;
         }
-        let shell = &self.panes.get(&id)?.own().shell;
+        let own = self.panes.get(&id)?.own();
+        let shell = own.shell();
         if !super::statusbar_content::is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref()) {
             return None;
         }
@@ -519,7 +520,8 @@ impl App {
 
     /// The pane's reported host and user, empty when it reports none.
     pub(super) fn host_user(&self, id: PaneId) -> Option<(String, String)> {
-        let shell = &self.panes.get(&id)?.own().shell;
+        let own = self.panes.get(&id)?.own();
+        let shell = own.shell();
         Some((shell.host.clone().unwrap_or_default(), shell.user.clone().unwrap_or_default()))
     }
 

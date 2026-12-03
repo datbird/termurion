@@ -214,13 +214,13 @@ impl App {
         let name = self.variables_with(pane, false).session.get("shell").cloned();
         let Some(p) = self.panes.get(&pane) else { return cc::WriteShell::unknown() };
         let s = p.own();
-        let launch = s.shell.job_root.clone().or_else(|| Some(crate::proctree::argv0_title(&p.command).to_string()).filter(|n| !n.is_empty()));
+        let launch = s.shell().job_root.clone().or_else(|| Some(crate::proctree::argv0_title(&p.command).to_string()).filter(|n| !n.is_empty()));
         let link = match (crate::conductor::level(p.conductor.as_deref()), p.conductor.as_deref()) {
             (0, _) | (_, None) => cc::Link::None,
             (2, Some(c)) => cc::Link::Framing { vouched: c.root_is_local() },
             _ => cc::Link::Unframed,
         };
-        cc::WriteShell { kind, name, launch, host_is_local, ancestors: s.shell.job_ancestors.clone(), link }
+        cc::WriteShell { kind, name, launch, host_is_local, ancestors: s.shell().job_ancestors.clone(), link }
     }
 
     /// The model called a function of run `id` (`CG:80-146`). Nothing at all happens for a call

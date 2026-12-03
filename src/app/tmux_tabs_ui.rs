@@ -166,7 +166,7 @@ impl App {
                     let Some(p) = self.panes.get_mut(&id) else { continue };
                     let (title, vars) = {
                         let own = p.own();
-                        (own.title().map(str::to_string), own.shell.vars.clone())
+                        (own.title().map(str::to_string), own.shell().vars.clone())
                     };
                     let osc4 = self.tmux.get(&gw).is_some_and(|t| t.ctl.answers_osc4());
                     let Some(p) = self.panes.get_mut(&id) else { continue };
@@ -180,7 +180,7 @@ impl App {
                     let Some(p) = self.panes.get_mut(&id) else { continue };
                     let (title_changed, now_vars) = {
                         let own = p.own();
-                        (own.title().map(str::to_string) != title, (own.shell.vars != vars).then(|| own.shell.vars.iter().map(|(k, v)| (format!("user.{k}"), v.clone())).collect()))
+                        (own.title().map(str::to_string) != title, (own.shell().vars != vars).then(|| own.shell().vars.iter().map(|(k, v)| (format!("user.{k}"), v.clone())).collect()))
                     };
                     let Some(t) = self.tmux.get_mut(&gw) else { continue };
                     // OSC 0, 1, or 2: the title and job are asked for again (before tmux 3.2).
@@ -849,7 +849,7 @@ impl App {
         // `@uservars`: the pane's user.* variables (iTerm2's setTmuxController).
         for (k, v) in &p.user_vars {
             if let Some(name) = k.strip_prefix("user.") {
-                pane.own_mut().shell.vars.insert(name.to_string(), v.clone());
+                pane.own_mut().shell_mut().vars.insert(name.to_string(), v.clone());
             }
         }
         self.scroll_ticks.insert(id, (self.globals.bool("ShowLocationsInScrollbar"), self.globals.bool("ShowMarksInScrollbar")));

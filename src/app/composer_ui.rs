@@ -1480,7 +1480,7 @@ impl App {
         let caret = c.edit.caret.min(text.len());
         let at_end = caret == text.len();
         let line = suggest::line_before_cursor(&text, caret).to_string();
-        let cwd = p.own().shell.cwd.as_deref().and_then(crate::profile::local_path);
+        let cwd = p.own().shell().cwd.as_deref().and_then(crate::profile::local_path);
         let host = self.history_host_pub(pane);
         let now = super::toolbelt_tools_ui::unix(std::time::SystemTime::now());
         let history = suggest::history(self.shell_history_pub(), &host, &line, suggest::HISTORY_MAX, now);
@@ -1531,7 +1531,7 @@ impl App {
         let Some(p) = self.panes.get(&pane) else { return };
         let c = &p.composer;
         let at_end = c.edit.caret >= c.text().len();
-        let shell = p.own().shell.shell.clone();
+        let shell = p.own().shell().shell.clone();
         if self.composers.get(&pane).and_then(|v| v.waiting.as_ref()).is_none_or(|f| f.generation != generation) {
             return;
         }
@@ -1726,7 +1726,7 @@ impl App {
         let Some(p) = self.panes.get(&pane) else { return };
         let (at_prompt, dir) = {
             let s = p.own();
-            (s.at_prompt(), s.shell.cwd.clone())
+            (s.at_prompt(), s.shell().cwd.clone())
         };
         if at_prompt != Some(true) {
             let host = self.history_host_pub(pane);
@@ -2416,7 +2416,7 @@ impl App {
             let pal = &screen.palette;
             command_syntax::colors(pal.bg, pal.fg, &pal.ansi)
         };
-        let cwd = p.own().shell.cwd.as_deref().and_then(crate::profile::local_path);
+        let cwd = p.own().shell().cwd.as_deref().and_then(crate::profile::local_path);
         let Some(v) = self.composers.get_mut(&pane) else { return };
         let pending = Cell::new(false);
         let checker = RefCell::new(&mut v.checker);

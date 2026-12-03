@@ -2294,7 +2294,7 @@ impl Pane {
     /// A conductor hooked: the directory the pane has now is not the remote's, so only a later
     /// change is told to the conductor.
     pub fn note_ssh_cwd(&mut self) {
-        let cwd = self.own().shell.cwd.clone();
+        let cwd = self.own().shell().cwd.clone();
         self.ssh.cwd_seen = cwd;
     }
 
@@ -2303,7 +2303,7 @@ impl Pane {
     /// reconnection. The remote chose the text, so a directory that is not one line is not
     /// kept. True when the directory changed.
     pub fn track_ssh_cwd(&mut self) -> bool {
-        let cwd = self.own().shell.cwd.clone();
+        let cwd = self.own().shell().cwd.clone();
         let Some(conductor) = self.conductor.as_mut() else { return false };
         if cwd == self.ssh.cwd_seen {
             return false;
@@ -5120,7 +5120,7 @@ mod tests {
         let mut p = start(&cmd);
         // The script is read and run before the first prompt; typing then runs one more.
         assert!(
-            pump_until(&mut p, |p| p.screen().shell.shell.as_deref() == Some("powershell")),
+            pump_until(&mut p, |p| p.screen().shell().shell.as_deref() == Some("powershell")),
             "{}",
             p.screen().all_text()
         );
@@ -5129,7 +5129,7 @@ mod tests {
         p.pump();
         let mut screen = p.screen();
         assert!(!screen.marks_in_order().is_empty(), "{}", screen.all_text());
-        assert_eq!(screen.shell.shell.as_deref(), Some("powershell"));
+        assert_eq!(screen.shell().shell.as_deref(), Some("powershell"));
     }
 
     #[test]
@@ -5146,11 +5146,11 @@ mod tests {
         assert_eq!(screen.marks_in_order().len(), 1, "{}", screen.all_text());
         drop(screen);
         assert!(
-            p.screen().shell.cwd.as_deref().is_some_and(|c| if crate::platform::IS_WINDOWS { c.contains(':') } else { c.starts_with('/') }),
+            p.screen().shell().cwd.as_deref().is_some_and(|c| if crate::platform::IS_WINDOWS { c.contains(':') } else { c.starts_with('/') }),
             "{:?}",
-            p.screen().shell.cwd,
+            p.screen().shell().cwd,
         );
-        assert_eq!(p.screen().shell.shell.as_deref(), Some(by_os("powershell", "pwsh")));
+        assert_eq!(p.screen().shell().shell.as_deref(), Some(by_os("powershell", "pwsh")));
     }
 
     #[test]

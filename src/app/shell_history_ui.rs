@@ -58,8 +58,8 @@ impl App {
         for (id, p) in &self.panes {
             let s = p.own();
             let fed = self.shell_fed.entry(*id).or_default();
-            let h = &s.shell.history;
-            let key = |host: Option<&str>| shell_history::host_key(s.shell.user.as_deref(), host.or(s.shell.host.as_deref()));
+            let h = &s.shell().history;
+            let key = |host: Option<&str>| shell_history::host_key(s.shell().user.as_deref(), host.or(s.shell().host.as_deref()));
             for r in h.iter().skip(fed.records) {
                 adds.push((key(r.host.as_deref()), None, r.command.clone(), r.cwd.clone(), unix(r.start)));
             }
@@ -74,8 +74,8 @@ impl App {
                 }
                 fed.coded += 1;
             }
-            if s.shell.cwd.is_some() && s.shell.cwd != fed.cwd {
-                fed.cwd = s.shell.cwd.clone();
+            if s.shell().cwd.is_some() && s.shell().cwd != fed.cwd {
+                fed.cwd = s.shell().cwd.clone();
                 dirs.push((key(None), fed.cwd.clone().unwrap_or_default()));
             }
         }
@@ -126,7 +126,7 @@ impl App {
     /// The focused session's host record key.
     fn history_host(&self, pane: PaneId) -> String {
         let s = self.panes.get(&pane).map(|p| p.own());
-        shell_history::host_key(s.as_ref().and_then(|s| s.shell.user.as_deref()), s.as_ref().and_then(|s| s.shell.host.as_deref()))
+        shell_history::host_key(s.as_ref().and_then(|s| s.shell().user.as_deref()), s.as_ref().and_then(|s| s.shell().host.as_deref()))
     }
 
     /// iTerm2's "About Shell Integration" before shell integration was ever used. True
@@ -159,7 +159,7 @@ impl App {
         let (now, powers) = (unix(std::time::SystemTime::now()), self.powers());
         let mut found = self.shell_history().commands(&host, prefix, now, powers);
         if session_only {
-            let ran: std::collections::HashSet<String> = self.panes.get(&pane).map(|p| p.own().shell.history.iter().map(|r| r.command.trim().to_string()).collect()).unwrap_or_default();
+            let ran: std::collections::HashSet<String> = self.panes.get(&pane).map(|p| p.own().shell().history.iter().map(|r| r.command.trim().to_string()).collect()).unwrap_or_default();
             found.retain(|(c, _)| ran.contains(c.trim()));
         }
         if chronological {
@@ -240,7 +240,7 @@ impl App {
             PopupFor::Dirs => {
                 let Some((shell, at_prompt)) = self.panes.get(&pane).map(|p| {
                     let s = p.own();
-                    (s.shell.shell.clone(), s.at_prompt())
+                    (s.shell().shell.clone(), s.at_prompt())
                 }) else { return };
                 if self.composer_shown(pane) {
                     let text = shell_history::insertable_dir(value, shell.as_deref());

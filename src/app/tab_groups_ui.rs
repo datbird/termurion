@@ -967,7 +967,8 @@ impl App {
                 if job.is_empty() { (Vec::new(), None) } else { (vec![candidates(&job, None, None)], Some(fallback_name(&job, None, None))) }
             }
             None => {
-                let shell = &p.own().shell;
+                let own = p.own();
+                let shell = own.shell();
                 match &shell.job {
                     Some(j) => {
                         let mut chain = vec![candidates(&j.name, Some(&j.title), Some(&j.cmdline))];

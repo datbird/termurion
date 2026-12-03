@@ -365,47 +365,47 @@ impl App {
         v.session.insert("columns", grid.columns().to_string());
         v.session.insert("rows", grid.screen_lines().to_string());
         v.session.insert("showingAlternateScreen", if s.term().mode().contains(TermMode::ALT_SCREEN) { "1" } else { "0" }.to_string());
-        if let Some(c) = &s.shell.cwd {
+        if let Some(c) = &s.shell().cwd {
             v.session.insert("path", c.clone());
         }
-        if let Some(h) = &s.shell.host {
+        if let Some(h) = &s.shell().host {
             v.session.insert("hostname", h.clone());
         }
         // Whether the session is on this computer (no reported host yet counts).
-        let local = super::statusbar_content::is_this_machine(s.shell.host.as_deref(), s.shell.machine_id.as_deref());
+        let local = super::statusbar_content::is_this_machine(s.shell().host.as_deref(), s.shell().machine_id.as_deref());
         v.session.insert("isLocalhost", if local { "1" } else { "0" }.to_string());
         // Ruling I-1: the one detector of the session's shell. The launch program is the
         // shell's own process once the window has seen it, else the pane's command line.
-        let launch = s.shell.job_root.clone().or_else(|| Some(crate::proctree::argv0_title(&p.command).to_string()).filter(|n| !n.is_empty()));
-        let local_shell = crate::ai_terminal::detected_shell(s.shell.shell.as_deref(), launch.as_deref(), local).unwrap_or_default();
+        let launch = s.shell().job_root.clone().or_else(|| Some(crate::proctree::argv0_title(&p.command).to_string()).filter(|n| !n.is_empty()));
+        let local_shell = crate::ai_terminal::detected_shell(s.shell().shell.as_deref(), launch.as_deref(), local).unwrap_or_default();
         // `PS:25624-25660`: the SSH level, and the home directory, shell and uname of the local
         // computer, none (level 1) or the remote's (level 2, made safe there).
         let local_home = crate::platform::paths::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
         for (name, value) in crate::conductor_framer::session_values(p.conductor.as_deref(), &local_home, &local_shell) {
             v.session.insert(name, value);
         }
-        if let Some(u) = &s.shell.user {
+        if let Some(u) = &s.shell().user {
             v.session.insert("username", u.clone());
         }
         if p.browser_io().is_some() {
             v.session.insert("jobName", crate::browser::BROWSER_VALUE.to_string());
         }
-        if let Some(j) = &s.shell.job {
+        if let Some(j) = &s.shell().job {
             v.session.insert("jobName", j.name.clone());
             v.session.insert("deepestJob", j.name.clone());
             v.session.insert("processTitle", j.title.clone());
             v.session.insert("commandLine", j.cmdline.clone());
             v.session.insert("jobPid", j.pid.to_string());
         }
-        v.session.insert("foregroundJobAncestors", s.shell.job_ancestors.join("\n"));
+        v.session.insert("foregroundJobAncestors", s.shell().job_ancestors.join("\n"));
         // A tmux pane: tmux's monitors (iTerm2's tmuxPaneTitle, jobName, and path).
         if let Some(io) = p.tmux_io() {
             let info = io.info.borrow();
             v.session.insert("tmuxPaneTitle", info.title.clone());
-            if !info.job.is_empty() && s.shell.job.is_none() {
+            if !info.job.is_empty() && s.shell().job.is_none() {
                 v.session.insert("jobName", info.job.clone());
             }
-            if !info.cwd.is_empty() && s.shell.cwd.is_none() {
+            if !info.cwd.is_empty() && s.shell().cwd.is_none() {
                 v.session.insert("path", info.cwd.clone());
             }
             // The tmux status bar's lines of the pane's window (iTermTmuxStatusBarMonitor).
@@ -417,7 +417,7 @@ impl App {
             v.session.insert("pid", pid.to_string());
             v.session.insert("effective_root_pid", pid.to_string());
         }
-        if let Some(c) = s.shell.history.last() {
+        if let Some(c) = s.shell().history.last() {
             v.session.insert("lastCommand", c.command.clone());
         }
         if let Some(sel) = selection.then(|| s.selection_text()).flatten() {
@@ -431,7 +431,7 @@ impl App {
         if let Some(status) = &s.tab_status.status {
             v.session.insert("status", status.clone());
         }
-        for (k, val) in &s.shell.vars {
+        for (k, val) in &s.shell().vars {
             v.user.insert(k.clone(), val.clone());
         }
         drop(s);

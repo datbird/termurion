@@ -154,7 +154,7 @@ impl App {
         }
         // OSC 7 reports "/C:/x"; the arrangement keeps a folder a shell can start in.
         let ssh_profile = self.store.get(&p.profile).is_some_and(crate::profile::is_ssh);
-        let cwd = saved_cwd(self.remote_text(id), ssh_profile, s.shell.cwd.as_deref());
+        let cwd = saved_cwd(self.remote_text(id), ssh_profile, s.shell().cwd.as_deref());
         let mut v = arrangement::session(grid.columns() as u16, grid.screen_lines() as u16, profile, &id.to_string(), cwd.as_deref());
         // The folder the shell first started in, which a restored pane's restart reuses (P9).
         if let (Some(start), Some(t)) = (arrangement::saved_start(p.start_dir.as_deref(), self.remote_text(id)), v.as_table_mut()) {
@@ -195,7 +195,7 @@ impl App {
             crate::restore_state::save_dnd(t, s.dnd.registration());
             // Only with contents: a saved arrangement or a duplicate is a new session, which must not
             // offer to resume a conversation another session is still running.
-            crate::restore_state::save_agent_conversation(t, self.agent_resume.conversation(id), &s.shell.job_ancestors);
+            crate::restore_state::save_agent_conversation(t, self.agent_resume.conversation(id), &s.shell().job_ancestors);
         }
         drop(s);
         if let (Some((key, text)), Some(t)) = (saved, v.as_table_mut()) {

@@ -1747,7 +1747,7 @@ mod tests {
 
         // The announcement counts only runs that are not one-off.
         let app = include_str!("app/claude_code_app.rs").split("#[cfg(test)]").next().unwrap();
-        assert!(app.contains("&& !claude_is_one_off(&own.shell)"));
+        assert!(app.contains("&& !claude_is_one_off(own.shell())"));
     }
 
     /// Settings.json and its backup are written through a random temp name made exclusively and never

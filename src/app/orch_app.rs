@@ -35,7 +35,7 @@ impl App {
                     status: s.status.clone(),
                     ancestors: if browser.is_some() { Vec::new() } else { s.ancestors.clone() },
                     alt_screen: s.alt_screen && browser.is_none(),
-                    job: screen.shell.job.as_ref().map(|j| j.name.clone()).filter(|_| browser.is_none()),
+                    job: screen.shell().job.as_ref().map(|j| j.name.clone()).filter(|_| browser.is_none()),
                     changed_secs_ago: changed,
                     provenance: self.orch_provenance.get(&s.pane).cloned(),
                 })

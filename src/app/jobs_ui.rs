@@ -22,8 +22,8 @@ impl App {
             // A framing session's job is on its remote, never ssh.exe.
             let remote = p.remote_job();
             let mut s = p.own_mut();
-            if now.root.is_some() && s.shell.job_root != now.root {
-                s.shell.job_root = now.root.clone();
+            if now.root.is_some() && s.shell().job_root != now.root {
+                s.shell_mut().job_root = now.root.clone();
                 // The shell the session reports follows its root.
                 super::tab::note_changed(id);
             }
@@ -79,11 +79,11 @@ impl App {
         let mut parts = TitleParts {
             explicit: s.title().map(str::to_string),
             profile: profile.map(|pr| pr.name()).unwrap_or_default(),
-            job: s.shell.job.as_ref().map(|j| j.title.clone()).unwrap_or_default(),
-            cmdline: s.shell.job.as_ref().map(|j| j.cmdline.clone()).unwrap_or_default(),
-            user: s.shell.user.clone().unwrap_or_default(),
-            host: s.shell.host.clone().unwrap_or_default(),
-            path: s.shell.cwd.clone().unwrap_or_default(),
+            job: s.shell().job.as_ref().map(|j| j.title.clone()).unwrap_or_default(),
+            cmdline: s.shell().job.as_ref().map(|j| j.cmdline.clone()).unwrap_or_default(),
+            user: s.shell().user.clone().unwrap_or_default(),
+            host: s.shell().host.clone().unwrap_or_default(),
+            path: s.shell().cwd.clone().unwrap_or_default(),
             home: crate::platform::paths::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default(),
             size: (grid.columns(), grid.screen_lines()),
             tmux_pane_title: String::new(),
@@ -93,7 +93,7 @@ impl App {
             let info = io.info.borrow();
             parts.tmux_pane_title = info.title.clone();
             // The process tree of a local server's pane names the job; tmux's name is the fallback.
-            if !info.job.is_empty() && s.shell.job.is_none() {
+            if !info.job.is_empty() && s.shell().job.is_none() {
                 parts.job = info.job.clone();
                 parts.cmdline = info.job.clone();
             }

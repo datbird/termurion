@@ -344,7 +344,8 @@ impl App {
     /// Termurion keeps no per-line host). `""` is the working directory itself. None when the pane
     /// reports no host, user or directory, or its host is this machine.
     pub(super) fn scp_path_for(&self, pane: PaneId, file: &str) -> Option<ScpPath> {
-        let shell = &self.panes.get(&pane)?.own().shell;
+        let own = self.panes.get(&pane)?.own();
+        let shell = own.shell();
         let local = shell.host.is_some() && super::statusbar_content::is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref());
         let cwd = shell.cwd.as_deref().and_then(crate::ssh_jumps::clean_directory);
         ssh_files::scp_path(file, cwd.as_deref(), shell.host.as_deref(), shell.user.as_deref(), local)
@@ -596,7 +597,7 @@ impl App {
     /// framing: the local listing runs (a framing pane with a drive-path folder gets none). The caller has set `waiting`.
     pub(super) fn ssh_composer_fetch(&mut self, pane: PaneId, generation: u64, line: &str, suffix: &str, name: &str, explicit: bool) -> bool {
         let Some(c) = self.framing(pane) else { return false };
-        let reported = self.panes.get(&pane).and_then(|p| p.own().shell.cwd.clone());
+        let reported = self.panes.get(&pane).and_then(|p| p.own().shell().cwd.clone());
         let cwd = match crate::ssh_suggest::framed_cwd(reported.as_deref()) {
             crate::ssh_suggest::FramedCwd::Unknown => None,
             crate::ssh_suggest::FramedCwd::Posix(d) => Some(d),

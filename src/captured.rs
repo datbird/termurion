@@ -183,7 +183,7 @@ mod tests {
         use crate::trigger_eval::TriggerPrefs;
         // The stored command already holds the variable's value, so the double-click has a command.
         let mut s = Screen::new(40, 8);
-        s.shell.cwd = Some("/srv/app".into());
+        s.shell_mut().cwd = Some("/srv/app".into());
         let trigger = crate::triggers::Trigger { regex: "error: (.+)".into(), action: "CaptureTrigger".into(), parameter: "grep \\(matches[1]) \\(session.path)".into(), instant: false, enabled: true, name: String::new(), job: String::new(), match_type: 0, extra: toml::Table::new() };
         s.set_triggers(vec![trigger], TriggerPrefs { interpolated: true, ..TriggerPrefs::default() });
         s.feed(b"\x1b]133;A\x07$ \x1b]133;B\x07make\r\n\x1b]133;C\x07error: boom\r\n");

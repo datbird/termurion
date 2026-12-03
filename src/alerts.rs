@@ -201,6 +201,6 @@ mod tests {
         let mut s = crate::screen::Screen::new(20, 4);
         s.feed(b"\x1b]9;9;\"C:\\Users\\me\"\x07\x1b]9;1;500\x07");
         assert!(!s.take_requests().iter().any(|r| matches!(r, crate::screen::Request::Notify { .. })));
-        assert_eq!(s.shell.cwd.as_deref(), Some("C:\\Users\\me"), "9;9 reports the folder");
+        assert_eq!(s.shell().cwd.as_deref(), Some("C:\\Users\\me"), "9;9 reports the folder");
     }
 }

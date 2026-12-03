@@ -174,7 +174,7 @@ impl App {
         let p = self.panes.get(&pane)?;
         let remote = self.remote_text(pane) || !self.own_shell(pane, |s| super::statusbar_content::is_this_machine(s.host.as_deref(), s.machine_id.as_deref())).unwrap_or(true);
         let launch = crate::pathnav::launch_program(&p.command);
-        crate::ai_terminal::detected_shell(p.own().shell.shell.as_deref(), launch, !remote).or_else(|| remote.then(|| "sh".to_string()))
+        crate::ai_terminal::detected_shell(p.own().shell().shell.as_deref(), launch, !remote).or_else(|| remote.then(|| "sh".to_string()))
     }
 
     /// Types `text` into the pane through the guard (B5): a control character or a very long

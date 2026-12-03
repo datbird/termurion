@@ -305,7 +305,7 @@ impl App {
         let p = self.panes.get(&pane)?;
         let (cwd, host, dirs, hosts, commands, users, user_vars, pid, last_command) = {
             let own = p.own();
-            let sh = &own.shell;
+            let sh = own.shell();
             let history = &sh.history[sh.history.len().saturating_sub(HISTORY_LIMIT)..];
             let cwd = sh.cwd.clone().unwrap_or_default();
             let host = sh.host.clone().unwrap_or_default();

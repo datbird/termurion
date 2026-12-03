@@ -330,7 +330,7 @@ impl App {
                 continue;
             }
             let Some(p) = self.panes.get_mut(&id) else { continue };
-            let host = p.own().shell.host.clone();
+            let host = p.own().shell().host.clone();
             p.ssh_clock_tick(now, host.as_deref());
             next = [next, p.clock_due()].into_iter().flatten().min();
             answers.extend(p.take_ssh_answers());

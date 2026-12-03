@@ -645,8 +645,8 @@ mod tests {
         };
         let vars: String = crate::util_git::git_values(&mut git).iter().map(|(n, v)| crate::util_git::set_user_var(n, v)).collect();
         feed(&mut s, &vars);
-        assert_eq!(s.shell.vars.get("gitBranch").map(String::as_str), Some("main"));
-        assert_eq!(s.shell.vars.get("gitDirty").map(String::as_str), Some("dirty"));
+        assert_eq!(s.shell().vars.get("gitBranch").map(String::as_str), Some("main"));
+        assert_eq!(s.shell().vars.get("gitDirty").map(String::as_str), Some("dirty"));
         assert_eq!(s.line_text(0).trim(), "", "nothing visible");
     }
 }
