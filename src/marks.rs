@@ -1070,11 +1070,18 @@ impl Screen {
         self.row_marks().into_iter().filter_map(|(_, id)| self.marks.records.get(&id).filter(|m| m.name.is_some()).map(|m| (id, m.name.clone()))).collect()
     }
 
+    /// Keeps records for rows still in the buffer, plus the running command's record while it
+    /// has not ended yet so its output tail remains readable after its prompt scrolls off.
+    fn retain_live_marks(&mut self, live: &std::collections::HashSet<u32>) {
+        let running = self.marks.running.then_some(self.marks.last_command).flatten();
+        self.marks.records.retain(|id, _| live.contains(id) || running == Some(*id));
+        self.prune_path_marks();
+    }
+
     /// Drops the records whose row is gone (after a clear).
     pub fn prune_marks(&mut self) {
         let live: std::collections::HashSet<u32> = self.row_marks().into_iter().map(|(_, id)| id).collect();
-        self.marks.records.retain(|id, _| live.contains(id));
-        self.prune_path_marks();
+        self.retain_live_marks(&live);
     }
 
     /// The prompt marks in the buffer as the offscreen command line's rules read them, oldest
@@ -1135,8 +1142,7 @@ impl Screen {
     pub fn marks_in_order(&mut self) -> Vec<(i32, Mark)> {
         let rows = self.row_marks();
         let live: std::collections::HashSet<u32> = rows.iter().map(|(_, id)| *id).collect();
-        self.marks.records.retain(|id, _| live.contains(id));
-        self.prune_path_marks();
+        self.retain_live_marks(&live);
         rows.into_iter().filter_map(|(l, id)| Some((l, self.marks.records.get(&id)?.clone()))).collect()
     }
 
@@ -1306,6 +1312,7 @@ impl Screen {
     pub fn aborted_command(&self) -> Option<crate::ai_screen::Finished> {
         let id = self.marks.current?;
         let record = self.marks.records.get(&id).filter(|m| m.kind == Kind::Prompt)?;
+        // Reads typed cells up to the cursor; if the tty echoed ^C before 133;D, it is included.
         let command = self.typed_command()?;
         if command.trim().is_empty() {
             return None;
@@ -1333,6 +1340,8 @@ impl Screen {
             if line < top || line > i64::from(cursor_line) || group.above < 0 {
                 continue;
             }
+            // Restored marks are Prompt-kind without command or output anchors: the saved grid
+            // text has no prompt coordinates, so the mark only anchors its captured entries.
             let id = self.new_mark(line as i32, Kind::Prompt);
             if let Some(m) = self.marks.records.get_mut(&id) {
                 m.captured = group.entries.into_iter().map(|c| crate::captured::Captured { abs_line: cursor_abs - c.abs_line, mark: id, ..c }).collect();

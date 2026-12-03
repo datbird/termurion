@@ -301,8 +301,10 @@ impl Screen {
         let start = line.and_then(|_| self.resolve(record.output_start?));
         let (first, from_col, lost) = match start {
             Some(p) => (p.line.0.max(top), p.column.0, 0),
-            // The start scrolled out: read from the top of the buffer and count what went (the
-            // rows scrolled off, less those history still holds).
+            // The start scrolled out: read from the top of the buffer at col 0 and count what went
+            // (the rows scrolled off, less those history still holds). Both `lost` after a reflow
+            // or pruned intermediate prompt and reading from col 0 across a wrapped prompt are
+            // approximate here.
             None => (top, 0, ((grid.scrolled_off() as i64 - grid.history_size() as i64) - abs_start).max(0) as usize),
         };
         let cursor = grid.cursor.point;
@@ -488,6 +490,22 @@ mod tests {
         assert!(kept > 0 && kept < 100, "{kept}");
         assert_eq!(omitted + kept, 100, "the kept and omitted lines add up to the whole output: {note}");
         assert!(out.ends_with("output 99"));
+    }
+
+    #[test]
+    fn running_command_survives_prune_after_prompt_scrolls_off() {
+        let mut s = Screen::with_scrollback(40, 5, 10);
+        run(&mut s, "seq 100");
+        for n in 0..100 {
+            s.feed(format!("output {n}\r\n").as_bytes());
+        }
+        let id = s.marks.last_command.unwrap();
+        // A prune or mark-list walk before 133;D arrives must keep the running command's record.
+        let _ = s.marks_in_order();
+        s.prune_marks();
+        s.feed(b"\x1b]133;D;0\x07");
+        let out = s.finished_command(Some(id)).unwrap().output.expect("the tail survives");
+        assert!(out.ends_with("output 99"), "{out}");
     }
 
     #[test]
