@@ -468,17 +468,14 @@ impl Gpu {
         self.scene.invalidate();
     }
 
-    /// Sets when the animation's next frame is due, and asks for it now when it already is.
-    /// `still`: the frame was left out, so the next one waits a frame gap (no spin under Full).
+    /// Sets when the animation's next frame is due. `still`: the frame was left out, so the next
+    /// one waits a frame gap (no spin under Full). Never calls `request_redraw()` synchronously
+    /// inside `RedrawRequested` (`WM_PAINT`): `App::fx_frame_tick` in `about_to_wait` requests any
+    /// already-due frame after the paint returns so the OS drains input and system messages.
     fn pace_fx(&mut self, now: Instant, focused: bool, pacing: crate::render_fx::Pacing, still: bool) {
         let Some(fx) = self.fx.as_mut() else { return };
         fx.due = if still { fx.next_after_still(now, focused, pacing) } else { fx.next_frame(now, focused, pacing) };
         self.win.follow_display(fx.due.map(|_| pacing.frame_gap()));
-        // On the display a due frame waits for the next refresh (`fx_frame_tick`).
-        if fx.due.is_some_and(|t| t <= Instant::now()) && self.win.display_period().is_none() {
-            fx.due = None;
-            self.redraw_fx();
-        }
     }
 
     /// Asks the window for a frame only the effects' animation wants: it may draw the kept one.

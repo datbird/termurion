@@ -345,4 +345,17 @@ mod tests {
             assert!(check.contains(input), "the still check reads {input}");
         }
     }
+
+    /// `Gpu::pace_fx` runs inside `RedrawRequested` (`WM_PAINT`); calling `redraw_fx()` there
+    /// queues `RDW_INTERNALPAINT` immediately after `DefWindowProcW` and can starve the Win32
+    /// message loop when slow frames run back-to-back. Due frames must wait for `fx_frame_tick`
+    /// in `about_to_wait`.
+    #[test]
+    fn pace_fx_never_requests_redraw_inside_paint() {
+        let src = include_str!("mod.rs");
+        let start = src.find("fn pace_fx(").unwrap();
+        let body = &src[start..start + src[start..].find("\n    }\n").unwrap()];
+        assert!(!body.contains("redraw_fx("), "pace_fx must not call redraw_fx inside paint");
+        assert!(!body.contains("request_redraw("), "pace_fx must not call request_redraw inside paint");
+    }
 }

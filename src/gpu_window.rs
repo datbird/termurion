@@ -996,4 +996,15 @@ pub(crate) mod tests {
             assert!(!src.contains(banned), "src/app/mod.rs still calls {banned}");
         }
     }
+
+    /// Vendored wgpu-hal must propagate WAIT_TIMEOUT from DX12 `SwapChain::wait` as
+    /// `SurfaceError::Timeout` so a stalled swapchain never falls through into blocking Present.
+    #[test]
+    fn dx12_acquire_texture_returns_timeout_on_wait_timeout() {
+        let src = include_str!("../crates/wgpu-hal/src/dx12/mod.rs");
+        let body = &src[src.find("unsafe fn acquire_texture(").unwrap()..];
+        let body = &body[..body.find("GetCurrentBackBufferIndex").unwrap()];
+        assert!(body.contains("if !unsafe { sc.wait(timeout) }?"), "acquire_texture must check sc.wait(timeout) bool");
+        assert!(body.contains("return Err(crate::SurfaceError::Timeout);"), "acquire_texture must return Timeout on false");
+    }
 }

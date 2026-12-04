@@ -6,8 +6,9 @@
 //! Threading: provider methods run on UI Automation's threads (free threaded) and read only
 //! the last `WindowSnapshot` the window thread published, an `Arc` replaced whole under a short
 //! mutex and never held across a COM call. Anything that changes Termurion (`Select`,
-//! `ScrollIntoView`) is handed to `send`, which posts it to the window thread. Events are raised
-//! from the window thread only. Every COM method body runs in `guard`: a panic inside an
+//! `ScrollIntoView`) is handed to `send`, which posts it to the window thread. Events are queued
+//! non-blockingly onto a dedicated MTA worker thread so a stalled UI Automation client never
+//! blocks the window thread. Every COM method body runs in `guard`: a panic inside an
 //! `extern "system"` method aborts the process, so it becomes `E_FAIL`. A pane that is no longer
 //! in the snapshot answers `UIA_E_ELEMENTNOTAVAILABLE`; ranges clamp to the current text.
 //! Counts and lengths a client passes are bounded (`FindText`, `Move*`, `GetText`).
@@ -22,11 +23,12 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows::core::{implement, AsImpl, Error, Interface, Ref, Result, BOOL, BSTR, HRESULT, IUnknown};
 use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, HWND, LPARAM, WPARAM};
-use windows::Win32::System::Com::SAFEARRAY;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, SAFEARRAY};
 use windows::Win32::System::Ole::{SafeArrayCreateVector, SafeArrayDestroy, SafeArrayPutElement};
 use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_I4, VT_R8, VT_UNKNOWN};
 use windows::Win32::UI::Accessibility::*;
@@ -45,6 +47,63 @@ const MAX_NEEDLE: usize = 1024;
 const FIND_BUDGET: usize = 20_000_000;
 /// The longest announcement handed to a client, in characters.
 const MAX_ANNOUNCE_CHARS: usize = 100_000;
+/// Bounded queue for off-UI-thread UIA event raises: a stalled client drops new events instead of
+/// hanging the window thread or growing memory.
+const MAX_PENDING_EVENTS: usize = 64;
+
+struct SendProvider(IRawElementProviderSimple);
+// SAFETY: `PaneProvider` is a free-threaded COM object backed by `Arc<Shared>`, whose methods
+// already run on UI Automation's free-threaded MTA pool.
+unsafe impl Send for SendProvider {}
+
+enum RaiseJob {
+    Event { closed: Arc<AtomicBool>, provider: SendProvider, event: access::Event },
+    Focus { closed: Arc<AtomicBool>, provider: SendProvider },
+}
+
+static RAISER: OnceLock<Option<SyncSender<RaiseJob>>> = OnceLock::new();
+
+fn raiser() -> Option<&'static SyncSender<RaiseJob>> {
+    RAISER
+        .get_or_init(|| {
+            let (tx, rx) = sync_channel::<RaiseJob>(MAX_PENDING_EVENTS);
+            std::thread::Builder::new().name("termurion-uia".into()).spawn(move || raise_worker(rx)).ok().map(|_| tx)
+        })
+        .as_ref()
+}
+
+fn raise_worker(rx: std::sync::mpsc::Receiver<RaiseJob>) {
+    // SAFETY: first COM initialization on this dedicated MTA worker thread.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    while let Ok(job) = rx.recv() {
+        let _ = catch_unwind(AssertUnwindSafe(|| match job {
+            RaiseJob::Event { closed, provider, event } => {
+                if closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let text = |s: &str| BSTR::from(s.chars().take(MAX_ANNOUNCE_CHARS).collect::<String>().as_str());
+                // SAFETY: raising events for a free-threaded provider this host made; no lock is held.
+                unsafe {
+                    let _ = match &event {
+                        access::Event::TextChanged => UiaRaiseAutomationEvent(&provider.0, UIA_Text_TextChangedEventId),
+                        access::Event::SelectionChanged => UiaRaiseAutomationEvent(&provider.0, UIA_Text_TextSelectionChangedEventId),
+                        access::Event::Announce(s) => UiaRaiseNotificationEvent(&provider.0, NotificationKind_Other, NotificationProcessing_ImportantAll, &text(s), &BSTR::from("TermurionOutput")),
+                        access::Event::AnnounceDeleted(s) => UiaRaiseNotificationEvent(&provider.0, NotificationKind_ItemRemoved, NotificationProcessing_ImportantAll, &text(s), &BSTR::from("TermurionDeleted")),
+                    };
+                }
+            }
+            RaiseJob::Focus { closed, provider } => {
+                if closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                // SAFETY: raising focus event for a free-threaded provider this host made; no lock is held.
+                unsafe {
+                    let _ = UiaRaiseAutomationEvent(&provider.0, UIA_AutomationFocusChangedEventId);
+                }
+            }
+        }));
+    }
+}
 
 /// Every COM method body runs in this: a panic becomes `E_FAIL`.
 pub(crate) fn guard<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
@@ -262,8 +321,9 @@ struct Shared {
     root: Mutex<Option<IRawElementProviderSimple>>,
     panes: Mutex<HashMap<u64, IRawElementProviderSimple>>,
     /// The window is closed: every object a client still holds answers
-    /// UIA_E_ELEMENTNOTAVAILABLE and the snapshot is gone.
-    closed: AtomicBool,
+    /// UIA_E_ELEMENTNOTAVAILABLE and the snapshot is gone. Shared with `termurion-uia` so queued
+    /// events for a closed window skip cleanly.
+    closed: Arc<AtomicBool>,
     /// The subclass is already removed (by WM_NCDESTROY): `Host::drop` must not touch the handle.
     unhooked: AtomicBool,
 }
@@ -869,7 +929,7 @@ impl Host {
     /// `send` is called on UI Automation's threads and must only post.
     #[allow(clippy::arc_with_non_send_sync)] // the Arc is shared with the window procedure on the owning thread (the refdata pointer), never sent across threads
     pub fn install(hwnd: isize, send: Box<dyn Fn(Request) + Send + Sync>) -> std::result::Result<Host, String> {
-        let shared = Arc::new(Shared { hwnd, snap: Mutex::new(Arc::default()), send, root: Mutex::new(None), panes: Mutex::new(HashMap::new()), closed: AtomicBool::new(false), unhooked: AtomicBool::new(false) });
+        let shared = Arc::new(Shared { hwnd, snap: Mutex::new(Arc::default()), send, root: Mutex::new(None), panes: Mutex::new(HashMap::new()), closed: Arc::new(AtomicBool::new(false)), unhooked: AtomicBool::new(false) });
         let root: IRawElementProviderSimple = RootProvider { shared: shared.clone() }.into();
         *lock(&shared.root) = Some(root);
         // SAFETY: hwnd is a live window of this thread; the refdata outlives the subclass (Drop removes it first).
@@ -914,36 +974,27 @@ impl Host {
         Some(self.shared.pane_provider(pane))
     }
 
-    /// Raises a tracker event for a pane; a no-op while no client listens.
+    /// Queues a tracker event for a pane onto the MTA worker thread; a no-op while no client
+    /// listens, and non-blocking (`try_send`) so a stalled UIA client never hangs the UI thread.
     pub fn raise(&self, pane: u64, e: &access::Event) {
         if !Self::listening() {
             return;
         }
         let Some(p) = self.deliverable(pane) else { return };
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            let text = |s: &str| BSTR::from(s.chars().take(MAX_ANNOUNCE_CHARS).collect::<String>().as_str());
-            // SAFETY: raising events for a provider this host made; no lock is held.
-            unsafe {
-                let _ = match e {
-                    access::Event::TextChanged => UiaRaiseAutomationEvent(&p, UIA_Text_TextChangedEventId),
-                    access::Event::SelectionChanged => UiaRaiseAutomationEvent(&p, UIA_Text_TextSelectionChangedEventId),
-                    access::Event::Announce(s) => UiaRaiseNotificationEvent(&p, NotificationKind_Other, NotificationProcessing_ImportantAll, &text(s), &BSTR::from("TermurionOutput")),
-                    access::Event::AnnounceDeleted(s) => UiaRaiseNotificationEvent(&p, NotificationKind_ItemRemoved, NotificationProcessing_ImportantAll, &text(s), &BSTR::from("TermurionDeleted")),
-                };
-            }
-        }));
+        if let Some(tx) = raiser() {
+            let _ = tx.try_send(RaiseJob::Event { closed: self.shared.closed.clone(), provider: SendProvider(p), event: e.clone() });
+        }
     }
 
-    /// The pane took keyboard focus.
+    /// Queues a keyboard focus change onto the MTA worker thread (non-blocking).
     pub fn raise_focus(&self, pane: u64) {
         if !Self::listening() {
             return;
         }
-        if let Some(p) = self.deliverable(pane) {
-            // SAFETY: as in `raise`.
-            let _ = catch_unwind(AssertUnwindSafe(|| unsafe {
-                let _ = UiaRaiseAutomationEvent(&p, UIA_AutomationFocusChangedEventId);
-            }));
+        if let Some(p) = self.deliverable(pane)
+            && let Some(tx) = raiser()
+        {
+            let _ = tx.try_send(RaiseJob::Focus { closed: self.shared.closed.clone(), provider: SendProvider(p) });
         }
     }
 
@@ -1386,5 +1437,19 @@ mod tests {
         let frag: IRawElementProviderFragment = root.cast().unwrap();
         // SAFETY: plain COM call.
         unsafe { frag.Navigate(NavigateDirection_FirstChild) }.err().map(|e| e.code().0 as u32)
+    }
+
+    /// UIA event raises run on the dedicated MTA worker thread via non-blocking `try_send`, never
+    /// synchronously on the UI thread where a stalled client can cause an `AppHangXProcB1` freeze.
+    #[test]
+    fn raise_methods_queue_nonblocking_off_ui_thread() {
+        let src = include_str!("uia_win.rs").split("#[cfg(test)]").next().unwrap();
+        for method in ["pub fn raise(", "pub fn raise_focus("] {
+            let start = src.find(method).unwrap();
+            let body = &src[start..start + src[start..].find("\n    }\n").unwrap()];
+            assert!(body.contains("try_send("), "{method} must enqueue with try_send");
+            assert!(!body.contains("UiaRaiseAutomationEvent"), "{method} must not call UiaRaiseAutomationEvent on the UI thread");
+            assert!(!body.contains("UiaRaiseNotificationEvent"), "{method} must not call UiaRaiseNotificationEvent on the UI thread");
+        }
     }
 }

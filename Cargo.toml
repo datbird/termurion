@@ -189,3 +189,5 @@ glyphon = { path = "crates/glyphon" }
 cosmic-text = { path = "crates/cosmic-text" }
 # winit with Retina custom cursors on macOS (crates/winit/TERMURION-PATCHES.md).
 winit = { path = "crates/winit" }
+# wgpu-hal with DX12 acquire_texture WAIT_TIMEOUT propagation (crates/wgpu-hal/TERMURION-PATCHES.md).
+wgpu-hal = { path = "crates/wgpu-hal" }

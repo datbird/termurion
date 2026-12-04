@@ -1,10 +1,10 @@
-# Termurion 1.1.17 scope and parity design
+# Termurion 1.1.18 scope and parity design
 
-Date: 2026-12-03. Status: scope and design saved; implementation held until owner says go. Base release: Termurion 1.1.16 (`4eaa332b`, upstream iTerm2 parity through `d47d14052`). Target platforms: Windows, macOS, and Linux.
+Date: 2026-12-03. Status: scope and design saved; implementation held until owner says go. Base release: Termurion 1.1.17 (Windows UI hang hotfix on top of 1.1.16 `4eaa332b`, upstream iTerm2 parity through `d47d14052`). Target platforms: Windows, macOS, and Linux.
 
 ## Intent
 
-Close every remaining functional, cross-OS, and upstream iTerm2 parity deficit in one structured, wave-based design for Termurion 1.1.17:
+Close every remaining functional, cross-OS, and upstream iTerm2 parity deficit in one structured, wave-based design for Termurion 1.1.18:
 
 1. Upstream Wave 2 Class B features (Tasks 35 to 60 from the 2026-11-24 parity plan plus the 3.7.10beta2 tab features, raising the Python API protocol from `"1.20"` to `"1.25"`).
 2. Post-`d47d14052` Window 3 upstream iTerm2 changes (`d47d14052..c9b64756b`) plus the minor leftovers from 1.1.16.
@@ -161,7 +161,7 @@ Three tracks depend on a real Unix HTTP/HTTPS backend (`uv` downloads in Track 3
 
 ## Track 4: Cross-OS Browser panes (macOS `WKWebView` + Linux `WebKitGTK`)
 
-This is the largest single track in 1.1.17 and is staged in three independent sub-phases so Windows never regresses while macOS and Linux come online.
+This is the largest single track in 1.1.18 and is staged in three independent sub-phases so Windows never regresses while macOS and Linux come online.
 
 ### Phase 4A: Semantic `WebView` bridge (engine-neutral refactor)
 
@@ -284,7 +284,7 @@ Each wave leaves `main` green and releasable across Windows, macOS, and Linux:
   - Track 5 (extended linear color pipeline, `render_metal` EDR/P3 `RGBA16Float`, `render_wgpu` DX12/Vulkan HDR `Rgba16Float`, glyphon HDR span multiplier, FX chain HDR targets, benchmarks).
 - **Wave G: Cross-OS Browser Panes (macOS `WKWebView` + Linux `WebKitGTK`)**
   - Track 4A (semantic `WebView` refactor + Windows WebView2 regression pass), Track 4B (macOS `WKWebView`), Track 4C (Linux `termurion-web-gtk` helper + Wayland/X11 integration), unlock cross-OS browser gates (also enabling Tasks 37 and 42 on macOS and Linux).
-- **Wave H: Final Parity Docs, Whole-Branch Flagship Review, 3-OS Suites & Benchmarks, Release 1.1.17**
+- **Wave H: Final Parity Docs, Whole-Branch Flagship Review, 3-OS Suites & Benchmarks, Release 1.1.18**
   - Refresh `docs/parity/00..03`, `docs/port/unix-test-gaps.md`, `docs/ROADMAP.md`, `docs/FIXES.md`.
   - Full automated suites on Windows, macOS, and Linux, live GUI/WebView/HDR/SSH/tmux checks, 3-OS `draw-bench` zero-regression verification, and 3-OS release + 4-host deployment.
 
@@ -294,7 +294,7 @@ Each wave leaves `main` green and releasable across Windows, macOS, and Linux:
 
 Confirmed by the owner before locking this design:
 
-1. **Full v1.1.17 scope:** Fold all five remaining parity tracks (Unix Tier 2B pack, macOS and Linux Browser panes, True HDR and P3 wide-gamut swap chain, bundled Password Manager adapters, and `-suite` + online AI model catalog updates) into v1.1.17 alongside Wave 2 Class B, 3.7.10beta2 tab features, Window 3 commits, and 1.1.16 leftovers.
+1. **Full v1.1.18 scope:** Fold all five remaining parity tracks (Unix Tier 2B pack, macOS and Linux Browser panes, True HDR and P3 wide-gamut swap chain, bundled Password Manager adapters, and `-suite` + online AI model catalog updates) into v1.1.18 alongside Wave 2 Class B, 3.7.10beta2 tab features, Window 3 commits, and 1.1.16 leftovers.
 2. **Schedule:** Save this scope and design document now, and hold implementation until the owner says go.
 3. **macOS Spaces:** Use public AppKit APIs only (`All Spaces` + active-space check; keep per-Space ID restore unsupported on macOS rather than linking private SkyLight/CGS symbols).
 4. **Online AI model catalog default URL:** Fetch from Termurion's GitHub manifest (`https://raw.githubusercontent.com/datbird/termurion/main/dist/downloads/ai/manifest.json`, matching `src/links.rs`), with per-host consent for custom HTTPS URLs.
