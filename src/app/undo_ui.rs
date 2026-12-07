@@ -12,14 +12,16 @@ pub(super) struct UndoneFloat {
     pub(super) float: crate::floating::Float,
     /// Panes that sat in front of this float at close time (back-to-front).
     pub(super) in_front: Vec<PaneId>,
+    /// Real pixel frame, saved pre-maximize frame, and container area at close time.
+    pub(super) spec: undo_close::FloatSpec,
 }
 
 /// A closed thing waiting in the undo stack.
 #[allow(clippy::large_enum_variant)] // built once and moved rarely; boxing the variant adds an indirection for no gain
 pub(super) enum Undone {
     Session { pane: Pane, tab: u64, window: Option<WindowId>, float: Option<UndoneFloat> },
-    Tab { tab: Tab, panes: Vec<Pane>, index: usize, window: Option<WindowId> },
-    Window { tabs: Vec<Tab>, panes: Vec<Pane> },
+    Tab { tab: Tab, panes: Vec<Pane>, index: usize, window: Option<WindowId>, float_specs: Vec<undo_close::FloatSpec> },
+    Window { tabs: Vec<Tab>, panes: Vec<Pane>, float_specs: Vec<undo_close::FloatSpec> },
 }
 
 impl Undone {
@@ -40,10 +42,15 @@ pub(super) struct Capture {
     window: Option<WindowId>,
     pub(super) panes: Vec<Pane>,
     floats: Vec<(PaneId, UndoneFloat)>,
+    float_specs: Vec<undo_close::FloatSpec>,
     timeout: Duration,
 }
 
 impl App {
+    fn float_spec(&self, t: &Tab, f: &crate::floating::Float) -> undo_close::FloatSpec {
+        float_spec_with_metrics(f, self.pane_area_for(t), self.float_metrics(t, f))
+    }
+
     /// Starts collecting what a person's close takes (nothing when the profile's timeout is 0).
     pub(super) fn begin_undo(&mut self, kind: Kind, panes: &[PaneId]) {
         let secs = panes.first().and_then(|id| self.panes.get(id)).and_then(|p| self.store.get(&p.profile)).map_or(5.0, |p| p.float("Session Close Undo Timeout"));
@@ -56,13 +63,21 @@ impl App {
         let tabs: Vec<(Tab, usize)> = self.tabs.iter().enumerate().filter(|(_, t)| t.any_pane(&|p| panes.contains(&p))).map(|(i, t)| (t.clone(), i)).collect();
         let tab_id = tabs.first().map_or(0, |(t, _)| t.id);
         let mut floats = Vec::new();
+        let mut float_specs = Vec::new();
         if kind == Kind::Session && panes.len() == 1 && let Some((t, _)) = tabs.first()
             && let Some(idx) = t.floats.list.iter().position(|f| f.pane == panes[0])
         {
             let in_front = t.floats.list[idx + 1..].iter().map(|f| f.pane).collect();
-            floats.push((panes[0], UndoneFloat { float: t.floats.list[idx].clone(), in_front }));
+            let f = &t.floats.list[idx];
+            floats.push((panes[0], UndoneFloat { float: f.clone(), in_front, spec: self.float_spec(t, f) }));
+        } else {
+            for (t, _) in &tabs {
+                for f in &t.floats.list {
+                    float_specs.push(self.float_spec(t, f));
+                }
+            }
         }
-        self.undo_capture = Some(Capture { kind, tabs, tab_id, window: self.current_window(), panes: Vec::new(), floats, timeout });
+        self.undo_capture = Some(Capture { kind, tabs, tab_id, window: self.current_window(), panes: Vec::new(), floats, float_specs, timeout });
     }
 
     /// Ends the collection and puts the closed thing on the stack.
@@ -74,25 +89,31 @@ impl App {
         let deadline = Instant::now() + c.timeout;
         let held: Vec<PaneId> = c.panes.iter().map(|p| p.id).collect();
         let floats = c.floats;
-        let c = Capture { tabs: keep_held(c.tabs, &held), floats: Vec::new(), ..c };
+        let float_specs = c.float_specs;
+        let c = Capture { tabs: keep_held(c.tabs, &held), floats: Vec::new(), float_specs: Vec::new(), ..c };
         let entry = match c.kind {
             Kind::Session => {
                 let mut panes = c.panes.into_iter();
                 let Some(pane) = panes.next() else { return };
                 let float = floats.into_iter().find(|(p, _)| *p == pane.id).map(|(_, uf)| uf);
                 // Nothing can follow the one pane; whatever did is dropped for good.
-                self.end_undone(Undone::Window { tabs: Vec::new(), panes: panes.collect() });
+                self.end_undone(Undone::Window { tabs: Vec::new(), panes: panes.collect(), float_specs: Vec::new() });
                 Undone::Session { pane, tab: c.tab_id, window: c.window, float }
             }
             Kind::Tab => {
                 let Some((tab, index)) = c.tabs.into_iter().next() else {
                     // No tab to come back to: the panes are gone for good.
-                    self.end_undone(Undone::Window { tabs: Vec::new(), panes: c.panes });
+                    self.end_undone(Undone::Window { tabs: Vec::new(), panes: c.panes, float_specs: Vec::new() });
                     return;
                 };
-                Undone::Tab { tab, panes: c.panes, index, window: c.window }
+                let float_specs = float_specs.into_iter().filter(|s| tab.floats.contains(s.pane)).collect();
+                Undone::Tab { tab, panes: c.panes, index, window: c.window, float_specs }
             }
-            Kind::Window => Undone::Window { tabs: c.tabs.into_iter().map(|(t, _)| t).collect(), panes: c.panes },
+            Kind::Window => {
+                let tabs: Vec<Tab> = c.tabs.into_iter().map(|(t, _)| t).collect();
+                let float_specs = float_specs.into_iter().filter(|s| tabs.iter().any(|t| t.floats.contains(s.pane))).collect();
+                Undone::Window { tabs, panes: c.panes, float_specs }
+            }
         };
         self.undo.push(entry, deadline);
     }
@@ -105,7 +126,7 @@ impl App {
         for p in &mut c.panes {
             p.stop_log();
         }
-        self.end_undone(Undone::Window { tabs: Vec::new(), panes: c.panes });
+        self.end_undone(Undone::Window { tabs: Vec::new(), panes: c.panes, float_specs: Vec::new() });
     }
 
     /// The shells of closes past their deadline end now.
@@ -236,7 +257,7 @@ impl App {
                     }
                 }
             }
-            Undone::Tab { tab, panes, index, window } => {
+            Undone::Tab { tab, panes, index, window, .. } => {
                 for p in panes {
                     self.put_back(p);
                 }
@@ -251,7 +272,7 @@ impl App {
                     self.pending_windows.push(windows_ui::NewWindow::Tabs(vec![tab]));
                 }
             }
-            Undone::Window { tabs, panes } => {
+            Undone::Window { tabs, panes, .. } => {
                 for p in panes {
                     self.put_back(p);
                 }
@@ -274,24 +295,40 @@ impl App {
         let Some(entry) = self.undo_archived.pop() else { return };
         // Saved with the windows again: this entry is no longer kept.
         self.mark_state_dirty();
-        // An archived float whose original tab is still alive comes back into that tab as a float (f354788c5).
-        if let Some(ft) = &entry.float_target
-            && let Some(tab_idx) = self.tabs.iter().position(|t| t.id == ft.tab_id)
-            && let Ok(w) = super::archive_ui::read_archive_window(&ft.float.path)
-            && let Some((_, mut session)) = undo_close::ArchivedClose::read_archived_session(&ft.float.path, &mut |_| Some(w.clone()))
-        {
-            crate::archive::mark_archived(&mut session);
-            if let Some(id) = self.restore_archived_float_into_tab(tab_idx, &ft.float, &ft.in_front, &session) {
-                self.tabs[tab_idx].set_focused(id);
-                self.select_tab(tab_idx);
-                if let Some(g) = self.gpu.as_mut() {
-                    g.scene.invalidate();
+        // An archived float whose original tab is still alive (in this or a parked window) comes
+        // back into that tab as a float (`f354788c5`).
+        if let Some(ft) = &entry.float_target {
+            let parked_win = (!self.tabs.iter().any(|t| t.id == ft.tab_id))
+                .then(|| {
+                    self.windows
+                        .parked()
+                        .find(|(_, s)| s.tabs.iter().any(|t| t.id == ft.tab_id))
+                        .and_then(|(_, s)| s.gpu.as_ref().map(|g| g.window.id()))
+                })
+                .flatten();
+            let has_tab = self.tabs.iter().any(|t| t.id == ft.tab_id) || parked_win.is_some();
+            if has_tab
+                && let Ok(w) = super::archive_ui::read_archive_window(&ft.float.path)
+                && let Some((_, mut session)) = undo_close::ArchivedClose::read_archived_session(&ft.float.path, &mut |_| Some(w.clone()))
+            {
+                if let Some(win_id) = parked_win {
+                    self.enter(win_id);
                 }
-                self.refresh_panes();
-                self.show_restored();
-                self.relayout();
-                self.redraw();
-                return;
+                if let Some(tab_idx) = self.tabs.iter().position(|t| t.id == ft.tab_id) {
+                    crate::archive::mark_archived(&mut session);
+                    if let Some(id) = self.restore_archived_float_into_tab(tab_idx, &ft.float, &ft.in_front, &session) {
+                        self.tabs[tab_idx].set_focused(id);
+                        self.select_tab(tab_idx);
+                        if let Some(g) = self.gpu.as_mut() {
+                            g.scene.invalidate();
+                        }
+                        self.refresh_panes();
+                        self.show_restored();
+                        self.relayout();
+                        self.redraw();
+                        return;
+                    }
+                }
             }
         }
         let mut failed = None;
@@ -318,25 +355,33 @@ fn live_archived(stack: &undo_close::Stack<Undone>, lookup: impl Fn(PaneId) -> O
     stack.iter().filter_map(|u| archived_close_of(u, &lookup)).collect()
 }
 
-fn float_spec_of(f: &crate::floating::Float, area: (f32, f32)) -> undo_close::FloatSpec {
-    let rect_of = |c: crate::floating::CellRect| crate::layout::Rect {
-        x: c.x,
-        y: c.y,
-        w: f32::from(c.cols) * 8.0,
-        h: f32::from(c.rows) * 16.0,
-    };
-    let (frame, saved_frame) = match f.maximized {
-        Some(saved) => (crate::layout::Rect { x: 0.0, y: 0.0, w: area.0, h: area.1 }, Some(rect_of(saved))),
-        None => (rect_of(f.frame), None),
-    };
+fn float_spec_with_metrics(f: &crate::floating::Float, area: Rect, metrics: crate::floating::Metrics) -> undo_close::FloatSpec {
+    if let Some(pr) = &f.pending_restore {
+        return undo_close::FloatSpec {
+            pane: f.pane,
+            frame: pr.frame,
+            container: pr.container,
+            saved_frame: pr.saved_frame,
+            desired_grid: f.desired_grid,
+            title_bar: f.title_bar,
+        };
+    }
+    let local = Rect { x: 0.0, y: 0.0, w: area.w, h: area.h };
+    let frame = f.rect(local, metrics);
+    let saved_frame = f.maximized.map(|s| metrics.rect_in(local, s, false));
     undo_close::FloatSpec {
         pane: f.pane,
         frame,
-        container: area,
+        container: (area.w, area.h),
         saved_frame,
         desired_grid: f.desired_grid,
         title_bar: f.title_bar,
     }
+}
+
+fn fallback_float_spec_of(f: &crate::floating::Float, area: (f32, f32)) -> undo_close::FloatSpec {
+    let metrics = crate::floating::Metrics { cell: (8.0, 16.0), chrome: (0.0, 0.0) };
+    float_spec_with_metrics(f, Rect { x: 0.0, y: 0.0, w: area.0, h: area.1 }, metrics)
 }
 
 /// The archives of a close that just ran out of time: its tabs as they were, each pane with the
@@ -344,21 +389,31 @@ fn float_spec_of(f: &crate::floating::Float, area: (f32, f32)) -> undo_close::Fl
 fn archived_close_of(gone: &Undone, lookup: impl Fn(PaneId) -> Option<PathBuf>) -> Option<undo_close::ArchivedClose> {
     match gone {
         Undone::Session { pane: _, tab, float: Some(uf), .. } => {
-            undo_close::ArchivedClose::of_float(*tab, uf.in_front.clone(), float_spec_of(&uf.float, (800.0, 600.0)), lookup)
+            undo_close::ArchivedClose::of_float(*tab, uf.in_front.clone(), uf.spec.clone(), lookup)
         }
         Undone::Session { pane, .. } => undo_close::ArchivedClose::of(vec![(crate::layout::Tree::Leaf(pane.id), true)], lookup),
-        Undone::Tab { tab, .. } => {
+        Undone::Tab { tab, float_specs, .. } => {
             let area = tab.last_float_area.unwrap_or((800.0, 600.0));
-            let floats = tab.floats.list.iter().map(|f| float_spec_of(f, area)).collect();
+            let floats = tab
+                .floats
+                .list
+                .iter()
+                .map(|f| float_specs.iter().find(|s| s.pane == f.pane).cloned().unwrap_or_else(|| fallback_float_spec_of(f, area)))
+                .collect();
             undo_close::ArchivedClose::of_tabs(vec![(tab.layout.tree(), true, floats, tab.floats.hidden)], lookup)
         }
-        Undone::Window { tabs, .. } => {
+        Undone::Window { tabs, float_specs, .. } => {
             let specs = tabs
                 .iter()
                 .enumerate()
                 .map(|(i, t)| {
                     let area = t.last_float_area.unwrap_or((800.0, 600.0));
-                    let floats = t.floats.list.iter().map(|f| float_spec_of(f, area)).collect();
+                    let floats = t
+                        .floats
+                        .list
+                        .iter()
+                        .map(|f| float_specs.iter().find(|s| s.pane == f.pane).cloned().unwrap_or_else(|| fallback_float_spec_of(f, area)))
+                        .collect();
                     (t.layout.tree(), i == 0, floats, t.floats.hidden)
                 })
                 .collect();
@@ -400,8 +455,8 @@ mod tests {
     fn stashed_panes_are_found() {
         let session = Undone::Session { pane: Pane::recording(1, 10, 4), tab: 0, window: None, float: None };
         let tab = Tab::new(0, Layout::from_tree(crate::layout::Tree::Leaf(2)), 2);
-        let tabbed = Undone::Tab { tab: tab.clone(), panes: vec![Pane::recording(2, 10, 4), Pane::recording(3, 10, 4)], index: 0, window: None };
-        let window = Undone::Window { tabs: vec![tab], panes: vec![Pane::recording(4, 10, 4)] };
+        let tabbed = Undone::Tab { tab: tab.clone(), panes: vec![Pane::recording(2, 10, 4), Pane::recording(3, 10, 4)], index: 0, window: None, float_specs: Vec::new() };
+        let window = Undone::Window { tabs: vec![tab], panes: vec![Pane::recording(4, 10, 4)], float_specs: Vec::new() };
         let ids = |u: &Undone| u.panes().map(|p| p.id).collect::<Vec<_>>();
         assert_eq!((ids(&session), ids(&tabbed), ids(&window)), (vec![1], vec![2, 3], vec![4]));
     }
@@ -419,18 +474,18 @@ mod tests {
         layout.split(2, Axis::Row, 3);
         layout.split(3, Axis::Column, 4);
         let tab = Tab::new(0, layout, 2);
-        let tabbed = Undone::Tab { tab: tab.clone(), panes: vec![Pane::recording(2, 10, 4), Pane::recording(3, 10, 4), Pane::recording(4, 10, 4)], index: 0, window: None };
+        let tabbed = Undone::Tab { tab: tab.clone(), panes: vec![Pane::recording(2, 10, 4), Pane::recording(3, 10, 4), Pane::recording(4, 10, 4)], index: 0, window: None, float_specs: Vec::new() };
         let c = archived_close_of(&tabbed, archives).expect("archived");
         assert_eq!((c.tabs.len(), c.paths().len()), (1, 3), "one tab, three panes, the splits kept: {c:?}");
         assert!(matches!(c.tabs[0].tree, crate::layout::Tree::Split { .. }));
-        let window = Undone::Window { tabs: vec![tab, Tab::new(1, Layout::new(5), 5)], panes: vec![] };
+        let window = Undone::Window { tabs: vec![tab, Tab::new(1, Layout::new(5), 5)], panes: vec![], float_specs: Vec::new() };
         let c = archived_close_of(&window, archives).expect("archived");
         assert_eq!((c.tabs.len(), c.paths().len()), (2, 4));
         assert!(c.tabs[0].selected && !c.tabs[1].selected);
         // One pane with no archive: gone for good. A window with no tabs is no close.
         let missing = Undone::Session { pane: Pane::recording(9, 10, 4), tab: 0, window: None, float: None };
         assert!(archived_close_of(&missing, archives).is_none());
-        assert!(archived_close_of(&Undone::Window { tabs: Vec::new(), panes: vec![] }, archives).is_none());
+        assert!(archived_close_of(&Undone::Window { tabs: Vec::new(), panes: vec![], float_specs: Vec::new() }, archives).is_none());
         // Wired: the entry is kept and saved when it expires, and undone through one window.
         let ui = include_str!("undo_ui.rs");
         let expire = &ui[ui.find("pub(super) fn expire_undo(").unwrap()..];
@@ -452,7 +507,7 @@ mod tests {
         layout.split(2, Axis::Row, 3);
         let mut stack = undo_close::Stack::default();
         let deadline = Instant::now() + Duration::from_secs(60);
-        stack.push(Undone::Tab { tab: Tab::new(0, layout, 2), panes: vec![Pane::recording(2, 10, 4), Pane::recording(3, 10, 4)], index: 0, window: None }, deadline);
+        stack.push(Undone::Tab { tab: Tab::new(0, layout, 2), panes: vec![Pane::recording(2, 10, 4), Pane::recording(3, 10, 4)], index: 0, window: None, float_specs: Vec::new() }, deadline);
         stack.push(Undone::Session { pane: Pane::recording(7, 10, 4), tab: 0, window: None, float: None }, deadline);
         let mut kept: undo_close::Archived<undo_close::ArchivedClose> = Default::default();
         for close in live_archived(&stack, archives) {
@@ -495,5 +550,65 @@ mod tests {
         assert_eq!(kept_float.len(), 1);
         assert_eq!(kept_float[0].0.layout.panes(), vec![11]);
         assert!(kept_float[0].0.floats.is_empty());
+    }
+
+    #[test]
+    fn archived_float_preserves_real_geometry_without_shrinking() {
+        use crate::floating::{CellRect, Float, Floats, Metrics, PendingRestore};
+        let m = Metrics { cell: (12.0, 24.0), chrome: (4.0, 32.0) };
+        let area = Rect { x: 20.0, y: 28.0, w: 1280.0, h: 900.0 };
+        let container = (area.w, area.h);
+        let archives = |id: PaneId| Some(PathBuf::from(if crate::platform::IS_WINDOWS { format!("C:\\a\\{id}.itermarchive") } else { format!("/a/{id}.itermarchive") }));
+
+        // 1) Normal float with non-8x16 cells and non-zero chrome preserves exact size and origin.
+        let orig = CellRect::new(50.0, 40.0, 40, 15);
+        let mut f = Float::new(11, orig);
+        let spec = float_spec_with_metrics(&f, area, m);
+        assert_eq!(spec.frame, Rect { x: 50.0, y: 40.0, w: 484.0, h: 392.0 });
+        assert_eq!(spec.container, container);
+        let undone = Undone::Session {
+            pane: Pane::recording(11, 40, 15),
+            tab: 42,
+            window: None,
+            float: Some(UndoneFloat { float: f.clone(), in_front: vec![12], spec }),
+        };
+        let closed = archived_close_of(&undone, archives).expect("archived float");
+        let ft = closed.float_target.as_ref().expect("target");
+        let mut restored = Floats::default();
+        let mut rf = Float::new(11, CellRect::new(ft.float.frame.x, ft.float.frame.y, 40, 15));
+        rf.pending_restore = Some(PendingRestore { frame: ft.float.frame, container: ft.float.container, saved_frame: ft.float.saved_frame, grid: Some((40, 15)) });
+        restored.push(rf);
+        restored.relayout(container, container, |_| m);
+        assert_eq!(restored.get(11).unwrap().frame, orig);
+
+        // 2) Maximized float keeps exact pre-maximize frame (including chrome) without shrinking on unmaximize.
+        let mut floats = Floats::default();
+        f.pane = 22;
+        floats.push(f);
+        assert_eq!(floats.maximize_toggle(22, container, m), Some(true));
+        let max_f = floats.get(22).unwrap().clone();
+        let max_spec = float_spec_with_metrics(&max_f, area, m);
+        assert_eq!(max_spec.saved_frame, Some(Rect { x: 50.0, y: 40.0, w: 484.0, h: 392.0 }));
+        let undone_max = Undone::Session {
+            pane: Pane::recording(22, 100, 30),
+            tab: 42,
+            window: None,
+            float: Some(UndoneFloat { float: max_f, in_front: vec![], spec: max_spec }),
+        };
+        let closed_max = archived_close_of(&undone_max, archives).expect("archived maximized float");
+        let ft_max = closed_max.float_target.as_ref().expect("target");
+        let mut restored_max = Floats::default();
+        let mut rf_max = Float::new(22, CellRect::new(0.0, 0.0, 100, 30));
+        rf_max.pending_restore = Some(PendingRestore { frame: ft_max.float.frame, container: ft_max.float.container, saved_frame: ft_max.float.saved_frame, grid: Some((100, 30)) });
+        restored_max.push(rf_max);
+        restored_max.relayout(container, container, |_| m);
+        assert_eq!(restored_max.maximize_toggle(22, container, m), Some(false));
+        assert_eq!(restored_max.get(22).unwrap().frame, orig, "unmaximized grid must not shrink");
+
+        // 3) Parked window lookup is wired into `undo_close_from_archives`.
+        let ui = include_str!("undo_ui.rs");
+        let undo = &ui[ui.find("fn undo_close_from_archives(").unwrap()..];
+        let undo = &undo[..undo.find("\n    }\n").unwrap()];
+        assert!(undo.contains("self.windows") && undo.contains(".parked()") && undo.contains("self.enter(win_id)"));
     }
 }

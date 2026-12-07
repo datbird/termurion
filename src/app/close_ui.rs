@@ -92,7 +92,7 @@ impl App {
             .filter_map(|id| self.tabs.iter().position(|t| t.id == *id))
             .map(|i| {
                 let tab = &self.tabs[i];
-                let panes = tab.layout.panes();
+                let panes = tab.all_panes();
                 let live = panes.iter().filter(|id| self.panes.get(id).is_some_and(|p| p.exited.is_none() || !p.live_survivors().is_empty())).count();
                 let has_reason = !self.close_reasons(&panes).is_empty() || self.workgroup_close_warning(&panes).is_some();
                 close_rules::TabJobs {

@@ -315,7 +315,7 @@ impl App {
             Some(tab) => self.visible(tab).into_iter().map(|(id, r)| (id, self.browser_web_rect(id, r))).collect(),
             None => Vec::new(),
         };
-        let mine: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.layout.panes()).collect();
+        let mine: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.all_panes()).collect();
         let focused = self.focused_pane_id();
         // Keyboard focus moves into a page only in the window that is in front (foreground root).
         let in_front = crate::platform::browser::foreground_root() == Some(hwnd);
@@ -422,7 +422,7 @@ impl App {
     /// The window of this app's current window was made again: this window's views move to the
     /// new handle before the old window is destroyed.
     pub(super) fn browser_views_remade(&mut self, new_hwnd: isize) {
-        let mine: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.layout.panes()).collect();
+        let mine: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.all_panes()).collect();
         for (pane, bv) in self.browser_views.iter_mut() {
             if mine.contains(pane) && bv.parent != new_hwnd {
                 if let Some(v) = &bv.view {

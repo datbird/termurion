@@ -292,13 +292,8 @@ impl ArchivedClose {
             .collect();
         let mut m = toml::Table::new();
         m.insert("Tabs".into(), toml::Value::Array(tabs));
-        if let Some(ft) = &self.float_target {
-            let mut fm = toml::Table::new();
-            fm.insert("TabId".into(), (ft.tab_id as i64).into());
-            fm.insert("InFront".into(), toml::Value::Array(ft.in_front.iter().map(|id| (*id as i64).into()).collect()));
-            fm.insert("Float".into(), float_value(&ft.float));
-            m.insert("FloatTarget".into(), toml::Value::Table(fm));
-        }
+        // `float_target` holds process-local numeric `Tab::id` and `PaneId` values; omit it from
+        // persisted state so a reload in a new process never targets an unrelated tab.
         toml::Value::Table(m)
     }
 
@@ -324,20 +319,8 @@ impl ArchivedClose {
                 Some(ArchivedTab { tree, selected: t.get("Selected").and_then(|b| b.as_bool()).unwrap_or(false), floats, floats_hidden })
             })
             .collect::<Option<Vec<_>>>()?;
-        let float_target = if let Some(ft) = v.get("FloatTarget") {
-            let tab_id = ft.get("TabId")?.as_integer()? as u64;
-            let in_front = ft
-                .get("InFront")
-                .and_then(|a| a.as_array())
-                .map(|a| a.iter().filter_map(|x| x.as_integer().map(|i| i as u64)).collect())
-                .unwrap_or_default();
-            let mut ft_panes = 0usize;
-            let float = float_from(ft.get("Float")?, &mut ft_panes)?;
-            Some(ArchivedFloatTarget { tab_id, in_front, float })
-        } else {
-            None
-        };
-        Some(ArchivedClose { tabs, float_target })
+        // Never restore process-local `float_target` across restarts even if present on disk.
+        Some(ArchivedClose { tabs, float_target: None })
     }
 
     /// Reads one archived session table from an archive window, stamping `ARCHIVE_SOURCE_KEY`.
@@ -694,7 +677,7 @@ mod tests {
         assert_eq!(floats.maximize_toggle(20, container, m), Some(false));
         assert_eq!(floats.get(20).unwrap().frame, CellRect::new(60.0, 60.0, 30, 12));
 
-        // 2) Archived close: round-trips float frame, saved_frame, desired_grid, and target tab/z-order.
+        // 2) Archived close: in-memory target tracks tab/z-order; persisted round-trip clears it for cross-restart safety.
         let lookup = |id: u64| Some(path(id));
         let fs = FloatSpec {
             pane: 20,
@@ -705,14 +688,17 @@ mod tests {
             title_bar: true,
         };
         let close = ArchivedClose::of_float(7, vec![10, 30], fs.clone(), lookup).expect("archived float");
-        assert_eq!(ArchivedClose::from_value(&close.to_value()), Some(close.clone()));
         let ft = close.float_target.as_ref().unwrap();
         assert_eq!((ft.tab_id, &ft.in_front), (7, &vec![10, 30]));
         assert_eq!(ft.float.saved_frame, fs.saved_frame);
         assert_eq!(ft.float.desired_grid, Some((40, 15)));
+        let reloaded = ArchivedClose::from_value(&close.to_value()).expect("reloaded");
+        assert!(reloaded.float_target.is_none(), "persisted float close drops process-local tab_id across restarts");
+        assert_eq!(reloaded.tabs, close.tabs);
 
-        // Also test full tab archived close with floating panes restores them into the arrangement window.
+        // Also test full tab archived close with floating panes round-trips and restores into arrangement window.
         let tab_close = ArchivedClose::of_tabs(vec![(crate::layout::Tree::Leaf(1), true, vec![fs], false)], lookup).unwrap();
+        assert_eq!(ArchivedClose::from_value(&tab_close.to_value()), Some(tab_close.clone()));
         let win = tab_close.window(&mut |p| Some(archive_file(p.file_stem().unwrap().to_str().unwrap().parse().unwrap()))).unwrap();
         let tab_val = &win.get("Tabs").unwrap().as_array().unwrap()[0];
         let (restored_floats, hidden) = crate::arrangement::tab_floats(tab_val);

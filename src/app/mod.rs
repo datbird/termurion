@@ -6393,6 +6393,9 @@ impl App {
                 // Native tab keeps a tiled pane: promote the frontmost float to fill the tab.
                 let promoted = tab.floats.list.pop().expect("non-empty floats");
                 tab.layout = Layout::new(promoted.pane);
+                if tab.zoomed == Some(id) {
+                    tab.zoomed = None;
+                }
                 if tab.focused() == id {
                     tab.set_focused(promoted.pane);
                 }

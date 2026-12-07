@@ -370,8 +370,9 @@ impl App {
         self.enter(back);
     }
 
-    /// The tab's bars.
-    pub(super) fn status_bars(&self, tab: &Tab) -> Vec<Bar> {
+    /// Tiled panes' status bars (or the tab's shared bar). `draw_status_bars` draws only these
+    /// because visible floating panes draw their per-pane status bars inside `finish_float_frame`.
+    fn tiled_status_bars(&self, tab: &Tab) -> Vec<Bar> {
         if let Some(pane) = self.shared_bar_pane(tab) {
             let rect = sbl::bar_rects(self.window_area(), self.status_bar_height(), self.status_bar_position()).0;
             return vec![Bar { pane, rect }];
@@ -379,7 +380,53 @@ impl App {
         if !self.per_pane_bars(tab) {
             return Vec::new();
         }
-        visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()).into_iter().filter_map(|(id, r)| self.pane_bar_split(tab, id, r).1.map(|rect| Bar { pane: id, rect })).collect()
+        visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap())
+            .into_iter()
+            .filter_map(|(id, r)| self.pane_bar_split(tab, id, r).1.map(|rect| Bar { pane: id, rect }))
+            .collect()
+    }
+
+    /// The tab's bars: visible floating panes front-to-back followed by tiled panes. Zero extra
+    /// work when `tab.floats.is_empty()`.
+    pub(super) fn status_bars(&self, tab: &Tab) -> Vec<Bar> {
+        let tiled = self.tiled_status_bars(tab);
+        if tab.floats.is_empty() || tab.floats.hidden || !self.per_pane_bars(tab) {
+            return tiled;
+        }
+        let area = self.pane_area_for(tab);
+        let mut out = Vec::with_capacity(tab.floats.list.len() + tiled.len());
+        for f in tab.floats.list.iter().rev() {
+            if self.panes.contains_key(&f.pane) {
+                let inner = self.float_inner_rect(self.float_rect(tab, f, area));
+                if let Some(rect) = self.pane_bar_split(tab, f.pane, inner).1 {
+                    out.push(Bar { pane: f.pane, rect });
+                }
+            }
+        }
+        out.extend(tiled);
+        out
+    }
+
+    /// Hit-tests the tab's status bars at `(x, y)`, checking visible floats front-to-back and
+    /// blocking any lower bar covered by a float before falling back to tiled bars.
+    fn status_bar_at(&self, tab: &Tab, x: f32, y: f32) -> Option<Bar> {
+        if !tab.floats.is_empty() && !tab.floats.hidden && self.per_pane_bars(tab) {
+            let area = self.pane_area_for(tab);
+            for f in tab.floats.list.iter().rev() {
+                if self.panes.contains_key(&f.pane) {
+                    let full = self.float_rect(tab, f, area);
+                    if full.contains(x, y) {
+                        let inner = self.float_inner_rect(full);
+                        return self
+                            .pane_bar_split(tab, f.pane, inner)
+                            .1
+                            .filter(|r| r.contains(x, y))
+                            .map(|rect| Bar { pane: f.pane, rect });
+                    }
+                }
+            }
+        }
+        self.tiled_status_bars(tab).into_iter().find(|b| b.rect.contains(x, y))
     }
 
     /// The session's profile layout (what edits change).
@@ -565,10 +612,10 @@ impl App {
         Placement { layout, shown, items, placed, width_pt }
     }
 
-    /// Draws the current tab's bars.
+    /// Draws the current tab's tiled bars (float status bars are drawn inside `finish_float_frame`).
     pub(super) fn draw_status_bars(&mut self, frame: &mut scene::Frame, cell: (f32, f32)) {
         let Some(tab) = self.tabs.get(self.active) else { return };
-        let bars = self.status_bars(tab);
+        let bars = self.tiled_status_bars(tab);
         self.paste_status_hits.clear();
         // A per-pane bar at the top sits in its pane's title bar (P23).
         let bare = self.per_pane_bars(tab) && self.status_bar_position() == Position::Top;
@@ -720,7 +767,7 @@ impl App {
     /// component's click, a right click opens the bar's menu.
     pub(super) fn status_press(&mut self, button: MouseButton, x: f32, y: f32, event_loop: &ActiveEventLoop) -> bool {
         let Some(tab) = self.tabs.get(self.active) else { return false };
-        let Some(bar) = self.status_bars(tab).into_iter().find(|b| b.rect.contains(x, y)) else { return false };
+        let Some(bar) = self.status_bar_at(tab, x, y) else { return false };
         if let Some(t) = self.tabs.get_mut(self.active) {
             t.set_focused(bar.pane);
         }
@@ -904,14 +951,14 @@ impl App {
     /// in-pane find bar is not drawn.
     pub(super) fn bar_find_host(&self, pane: PaneId) -> Option<Kind> {
         let f = self.finds.get(&pane).filter(|f| f.open)?;
-        let tab = self.tabs.iter().find(|t| t.layout.panes().contains(&pane))?;
+        let tab = self.tabs.iter().find(|t| t.has_pane(pane))?;
         self.status_bars(tab).iter().any(|b| b.pane == pane).then_some(if f.filter { Kind::FilterTool } else { Kind::SearchTool })
     }
 
     /// The pane's bar in the current window, laid out, with where its Composer field sits (a
     /// layout's own when `temporary` is false, else any).
     pub(super) fn composer_placed(&mut self, pane: PaneId, temporary: bool) -> Option<(Bar, sbl::Placed)> {
-        let tab = self.tabs.iter().find(|t| t.layout.panes().contains(&pane))?;
+        let tab = self.tabs.iter().find(|t| t.has_pane(pane))?;
         let bar = self.status_bars(tab).into_iter().find(|b| b.pane == pane)?;
         let p = self.place_bar(&bar);
         let pl = p.placed.iter().find(|pl| p.shown[pl.index].piece == Piece::Content(Kind::Composer) && (temporary || !p.shown[pl.index].temporary)).copied()?;
@@ -927,7 +974,7 @@ impl App {
     /// The pane whose bar's Composer field is under a point of the current tab, if any.
     pub(super) fn composer_field_under(&mut self, x: f32, y: f32) -> Option<PaneId> {
         let tab = self.tabs.get(self.active)?;
-        let bar = self.status_bars(tab).into_iter().find(|b| b.rect.contains(x, y))?;
+        let bar = self.status_bar_at(tab, x, y)?;
         let p = self.place_bar(&bar);
         let i = p.hit((x - bar.rect.x) / self.scale())?;
         (p.shown[i].piece == Piece::Content(Kind::Composer)).then_some(bar.pane)
@@ -959,7 +1006,7 @@ impl App {
 
     /// A bar shows for the pane, in any window (the tab it is in shows its bar).
     pub(super) fn bar_shown_for(&self, pane: PaneId) -> bool {
-        let has = |tab: &Tab| tab.layout.panes().contains(&pane) && self.status_bars(tab).iter().any(|b| b.pane == pane);
+        let has = |tab: &Tab| tab.has_pane(pane) && self.status_bars(tab).iter().any(|b| b.pane == pane);
         self.tabs.iter().any(has) || self.windows.parked().any(|(_, s)| s.tabs.iter().any(has))
     }
 
@@ -1592,5 +1639,20 @@ mod tests {
         let placement = Placement { layout: Layout::default(), shown: Vec::new(), items: vec![item], placed, width_pt: 200.0 };
         assert_eq!(placement.hit(10.0), Some(0));
         assert_eq!(placement.hit(150.0), None, "empty bar space, unlike bands, which would have hit the last item");
+    }
+
+    #[test]
+    fn float_status_bar_lookup_and_z_order_cover_visible_floats() {
+        let src = include_str!("statusbar_ui.rs");
+        let prod = &src[..src.find("#[cfg(test)]").unwrap()];
+        let draw = &prod[prod.find("pub(super) fn draw_status_bars(").unwrap()..prod.find("pub(super) fn draw_one_status_bar(").unwrap()];
+        assert!(draw.contains("self.tiled_status_bars(tab)"), "tiled renderer does not double-draw float bars");
+        for name in ["pub(super) fn bar_find_host(", "pub(super) fn composer_placed(", "pub(super) fn bar_shown_for("] {
+            let body = &prod[prod.find(name).unwrap()..];
+            let body = &body[..body.find("\n    }").unwrap()];
+            assert!(body.contains("has_pane(pane)") && !body.contains("layout.panes()"), "{name} must check floating panes too");
+        }
+        let hit = &prod[prod.find("fn status_bar_at(").unwrap()..prod.find("fn status_layout(").unwrap()];
+        assert!(hit.contains("tab.floats.list.iter().rev()") && hit.contains("if full.contains(x, y)"));
     }
 }
