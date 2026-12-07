@@ -245,8 +245,14 @@ unsafe fn reason(handle: Option<*mut c_void>, rc: c_int, pam: &Pam) -> String {
     if text.is_empty() { format!("PAM failed with code {rc}.") } else { format!("{text}.") }
 }
 
+pub const QUICK_LOOK_ALLOW_ALL_REASON: &str = "Termurion wants to allow Quick Look hover previews on all domains.";
+
 /// Never reached with a biometric: there is no gate but the password.
 pub fn hello(_owner: isize) -> Option<Answer> {
+    None
+}
+
+pub fn hello_with(_owner: isize, _reason: &str) -> Option<Answer> {
     None
 }
 
@@ -254,6 +260,10 @@ pub fn hello(_owner: isize) -> Option<Answer> {
 /// that cannot show that window gets a reason, never a silent grant.
 pub fn prompt(_owner: isize) -> Answer {
     Answer::Failed("the password prompt needs Termurion's own window, which was not open.".to_string())
+}
+
+pub fn prompt_with(owner: isize, _reason: &str) -> Answer {
+    prompt(owner)
 }
 
 #[cfg(test)]

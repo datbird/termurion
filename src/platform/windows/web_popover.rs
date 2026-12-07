@@ -44,6 +44,8 @@ pub struct WebPopover {
     /// The page's URL now (from the view's source events).
     current: Option<String>,
     opened: Instant,
+    close_rect: Option<egui::Rect>,
+    cursor_pt: Option<egui::Pos2>,
 }
 
 impl WebPopover {
@@ -66,7 +68,7 @@ impl WebPopover {
             host.window.set_visible(true);
         }
         let layout = layout(&kind, size);
-        Ok(WebPopover { host, kind, layout, view: None, view_id: 0, focused: false, doc: None, limiter: BridgeLimiter::default(), current: None, opened: Instant::now() })
+        Ok(WebPopover { host, kind, layout, view: None, view_id: 0, focused: false, doc: None, limiter: BridgeLimiter::default(), current: None, opened: Instant::now(), close_rect: None, cursor_pt: None })
     }
 
     pub fn id(&self) -> WindowId {
@@ -180,17 +182,28 @@ impl WebPopover {
                 return Act::Keep;
             }
             WindowEvent::Focused(_) => return if self.lost_foreground() { Act::Close } else { Act::Keep },
+            WindowEvent::CursorMoved { position, .. } => {
+                let s = self.host.window.scale_factor() as f32;
+                self.cursor_pt = Some(egui::pos2(position.x as f32 / s, position.y as f32 / s));
+            }
             WindowEvent::CursorEntered { .. } => {
                 self.host.event(e);
                 return Act::PointerEntered;
             }
             WindowEvent::CursorLeft { .. } => {
+                self.cursor_pt = None;
                 self.host.event(e);
                 return Act::PointerLeft;
             }
             WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. } => {
                 self.host.event(e);
-                return Act::Interacted;
+                let on_close = self.cursor_pt.is_some_and(|p| {
+                    self.close_rect.map_or_else(
+                        || matches!(self.kind, Kind::BrowserQuickLook { .. }) && p.x <= 40.0 && p.y <= BROWSER_BAR_HEIGHT as f32,
+                        |r| r.contains(p),
+                    )
+                });
+                return if on_close { Act::Keep } else { Act::Interacted };
             }
             WindowEvent::KeyboardInput { event: ke, .. } if ke.state == winit::event::ElementState::Pressed => {
                 if ke.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
@@ -220,6 +233,7 @@ impl WebPopover {
             }
             _ => None,
         };
+        let mut close_rect = self.close_rect;
         self.host.paint(|ui| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
                 if let (Some(b), Some(t)) = (layout.button, &title) {
@@ -231,7 +245,9 @@ impl WebPopover {
                     let bar_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(ui.available_width(), BROWSER_BAR_HEIGHT as f32));
                     ui.allocate_ui_with_layout(bar_rect.size(), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.add_space(crate::web_popover::BUTTON_MARGIN as f32);
-                        if ui.button("\u{00d7}").on_hover_text("Close preview").clicked() {
+                        let close_resp = ui.button("\u{00d7}").on_hover_text("Close preview");
+                        close_rect = Some(close_resp.rect);
+                        if close_resp.clicked() {
                             act = Act::Close;
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -256,6 +272,7 @@ impl WebPopover {
                 act = Act::Close;
             }
         });
+        self.close_rect = close_rect;
         act
     }
 }

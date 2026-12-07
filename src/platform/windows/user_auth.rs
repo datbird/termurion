@@ -12,6 +12,7 @@ use windows_sys::Win32::System::Com::CoTaskMemFree;
 
 pub const CAPTION: &str = "Termurion";
 pub const MESSAGE: &str = "Termurion wants to open the password manager.";
+pub const QUICK_LOOK_ALLOW_ALL_REASON: &str = "Termurion wants to allow Quick Look hover previews on all domains.";
 const ERROR_CANCELLED: u32 = 1223;
 const ERROR_LOGON_FAILURE: u32 = 1326;
 
@@ -86,6 +87,10 @@ fn wait<T: windows::core::RuntimeType + 'static>(op: &windows_future::IAsyncOper
 
 /// Windows Hello over `owner`; None when it is not available (or could not be asked).
 pub fn hello(owner: isize) -> Option<Answer> {
+    hello_with(owner, MESSAGE)
+}
+
+pub fn hello_with(owner: isize, message: &str) -> Option<Answer> {
     use windows::Security::Credentials::UI::{UserConsentVerificationResult, UserConsentVerifier, UserConsentVerifierAvailability};
     use windows::Win32::System::WinRT::IUserConsentVerifierInterop;
     let available = wait(&UserConsentVerifier::CheckAvailabilityAsync().ok()?)?;
@@ -94,13 +99,17 @@ pub fn hello(owner: isize) -> Option<Answer> {
     }
     let interop = windows::core::factory::<UserConsentVerifier, IUserConsentVerifierInterop>().ok()?;
     let hwnd = windows::Win32::Foundation::HWND(owner as _);
-    let op: windows_future::IAsyncOperation<UserConsentVerificationResult> = unsafe { interop.RequestVerificationForWindowAsync(hwnd, &windows::core::HSTRING::from(MESSAGE)) }.ok()?;
+    let op: windows_future::IAsyncOperation<UserConsentVerificationResult> = unsafe { interop.RequestVerificationForWindowAsync(hwnd, &windows::core::HSTRING::from(message)) }.ok()?;
     hello_answer(wait(&op)?.0)
 }
 
 pub fn prompt(owner: isize) -> Answer {
+    prompt_with(owner, MESSAGE)
+}
+
+pub fn prompt_with(owner: isize, message: &str) -> Answer {
     let caption = wide(CAPTION);
-    let message = wide(MESSAGE);
+    let message = wide(message);
     let info = CREDUI_INFOW {
         cbSize: std::mem::size_of::<CREDUI_INFOW>() as u32,
         hwndParent: owner as _,

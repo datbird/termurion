@@ -197,7 +197,7 @@ pub fn url_host(url: &str) -> Option<&str> {
         _ => url,
     };
     let rest = rest.strip_prefix("//")?;
-    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
+    let authority = &rest[..rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())];
     if authority.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return None;
     }
@@ -527,6 +527,8 @@ mod tests {
         assert_eq!(url_host("https://example.com/a b"), Some("example.com"));
         assert_eq!(url_host("https://example.com/a\u{a0}b"), Some("example.com"));
         assert_eq!(url_host("http://%65xample.com"), Some("%65xample.com"));
+        assert_eq!(url_host("http://127.0.0.1\\@example.com/"), Some("127.0.0.1"));
+        assert_eq!(url_host("https://evil.com\\@example.com/"), Some("evil.com"));
         assert_eq!(register_tool_status(&req(Some("My Tool"), Some("id"), Some("//example.com/x"))), Status::Ok);
         assert_eq!(register_tool_status(&req(Some("My Tool"), Some("id"), Some("https://example.com/a b"))), Status::Ok);
     }

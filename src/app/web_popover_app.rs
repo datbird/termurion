@@ -86,14 +86,14 @@ impl App {
     /// Look is the person's own pointer and stays; its parent is its own window, never this one.
     pub(super) fn popovers_remade(&mut self, _new_hwnd: isize) {
         if self.popover_in_current_window() {
-            self.web_popover = None;
+            self.close_web_popover();
         }
     }
 
     /// The window is closing: a popover anchored on it closes with it.
     pub(super) fn popovers_window_closing(&mut self, _hwnd: isize) {
         if self.popover_in_current_window() {
-            self.web_popover = None;
+            self.close_web_popover();
         }
     }
 
@@ -462,25 +462,39 @@ impl App {
         if self.ql_hover.mode() == HoverMode::Off && !self.ql_hover.is_open() {
             return;
         }
-        let target = self.ql_hover_target();
         let mods = self.pointer_mods();
         let window_active = self.focused && self.app_active;
         let has_deliberate = self.web_popover.is_some() && !self.quick_look_hover_opened;
+        if has_deliberate {
+            if self.ql_hover.next_deadline().is_some() {
+                self.ql_hover.pointer_moved(Instant::now(), None, mods.cmd, mods.alt, window_active, true, |_, _| {
+                    ImmediateLookup::NoLink { range: None }
+                });
+            }
+            return;
+        }
+        let hover_possible = match self.ql_hover.mode() {
+            HoverMode::Off => false,
+            HoverMode::Hover => window_active,
+            HoverMode::CommandHover => window_active && mods.cmd && !mods.alt,
+        };
+        if !hover_possible && !self.ql_hover.is_open() && self.ql_hover.next_deadline().is_none() && self.ql_hover.cue().is_none() {
+            return;
+        }
+        let cell_info = self.ql_hover_cell();
+        let target = cell_info.map(|(pane, cursor, _, cell)| (pane, cursor, cell));
+        let point = cell_info.map(|(_, _, pt, _)| pt);
         let before_cue = self.ql_hover.cue().cloned();
         let instant = Instant::now();
-        // Split borrow: look up OSC 8 hyperlink only if needed.
-        let lookup = |pane: PaneId, cursor: (f32, f32)| -> ImmediateLookup {
-            let Some(tab) = self.tabs.get(self.active) else { return ImmediateLookup::NoLink { range: None } };
-            let Some((_, rect)) = self.visible(tab).into_iter().find(|(id, _)| *id == pane) else {
-                return ImmediateLookup::NoLink { range: None };
-            };
-            let (col, row, _) = self.cell_at(pane, rect, cursor.0, cursor.1);
-            let point = self.grid_point(pane, col, row);
-            let Some(p) = self.panes.get(&pane) else { return ImmediateLookup::NoLink { range: None } };
+        let includes_plain = self.ql_hover.includes_plain_text_urls();
+        let panes = &self.panes;
+        self.ql_hover.pointer_moved(instant, target, mods.cmd, mods.alt, window_active, false, |pane, _| {
+            let Some(point) = point else { return ImmediateLookup::NoLink { range: None } };
+            let Some(p) = panes.get(&pane) else { return ImmediateLookup::NoLink { range: None } };
             let screen = p.screen();
             let grid = screen.term().grid();
             let Some(link) = grid[point].hyperlink() else {
-                return if self.ql_hover.includes_plain_text_urls() {
+                return if includes_plain {
                     ImmediateLookup::Unknown
                 } else {
                     ImmediateLookup::NoLink { range: None }
@@ -491,9 +505,7 @@ impl App {
                 Some(url) => ImmediateLookup::Link { url, range },
                 None => ImmediateLookup::NoLink { range: Some(range) },
             }
-        };
-        let imm = if let Some((p, pt, _)) = target { lookup(p, pt) } else { ImmediateLookup::NoLink { range: None } };
-        self.ql_hover.pointer_moved(instant, target, mods.cmd, mods.alt, window_active, has_deliberate, |_, _| imm);
+        });
         if self.ql_hover.cue() != before_cue.as_ref() {
             self.redraw();
         }
@@ -521,8 +533,9 @@ impl App {
         if in_popover {
             self.ql_hover.pointer_entered_preview();
         } else {
-            self.ql_hover.pointer_left_preview(Instant::now(), false);
-            self.ql_hover.deactivated();
+            if let Some(crate::quick_look_hover::HoverEvent::ClosePreview) = self.ql_hover.cursor_left(Instant::now()) {
+                self.close_web_popover();
+            }
             self.redraw();
         }
     }
@@ -541,7 +554,6 @@ impl App {
     }
 
     pub(super) fn ql_hover_tick(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant> {
-        use crate::quick_look_hover::{HoverEvent, OFFER_BAR_ID, NEVER_OFFER_KEY};
         if self.ql_hover.next_deadline().is_none() {
             return None;
         }
@@ -553,7 +565,6 @@ impl App {
         if self.ql_hover.cue() != before_cue.as_ref() {
             self.redraw();
         }
-        let _ = (OFFER_BAR_ID, NEVER_OFFER_KEY, HoverEvent::ClosePreview);
         self.ql_hover.next_deadline()
     }
 
@@ -593,7 +604,7 @@ impl App {
         }
     }
 
-    pub(super) fn ql_hover_target(&self) -> Option<(PaneId, (f32, f32), crate::quick_look_hover::HoverCell)> {
+    fn ql_hover_cell(&self) -> Option<(PaneId, (f32, f32), alacritty_terminal::index::Point, crate::quick_look_hover::HoverCell)> {
         if !matches!(self.drag, Drag::None) {
             return None;
         }
@@ -604,8 +615,12 @@ impl App {
         }
         let (col, row, _) = self.cell_at(pane, rect, x, y);
         let point = self.grid_point(pane, col, row);
-        let alt_screen = self.panes.get(&pane).is_some_and(|p| p.screen().alt_screen());
-        Some((pane, (x, y), crate::quick_look_hover::HoverCell { pane, line: point.line.0, col: point.column.0, alt_screen }))
+        let screen = self.panes.get(&pane)?.screen();
+        Some((pane, (x, y), point, hover_cell_for_screen(&screen, pane, point)))
+    }
+
+    pub(super) fn ql_hover_target(&self) -> Option<(PaneId, (f32, f32), crate::quick_look_hover::HoverCell)> {
+        self.ql_hover_cell().map(|(pane, cursor, _, cell)| (pane, cursor, cell))
     }
 
     fn ql_full_resolve(&self, pane: PaneId, cursor: (f32, f32)) -> (Option<String>, Option<crate::find::Match>) {
@@ -630,6 +645,16 @@ impl App {
             Some(url) => (Some(url), Some(cells)),
             None => (None, None),
         }
+    }
+}
+
+fn hover_cell_for_screen(screen: &crate::screen::Screen, pane: PaneId, point: alacritty_terminal::index::Point) -> crate::quick_look_hover::HoverCell {
+    let pos = super::find_ui::to_pos(screen, point);
+    crate::quick_look_hover::HoverCell {
+        pane,
+        line: pos.row as i32,
+        col: pos.col,
+        alt_screen: screen.alt_screen(),
     }
 }
 
@@ -774,6 +799,50 @@ mod tests {
 
     /// Every popover COM-facing step runs behind the host's unwind guard: this module makes no
     /// handler of its own.
+    #[test]
+    fn hover_cell_and_osc8_match_share_buffer_absolute_rows_with_scrollback() {
+        use alacritty_terminal::index::{Column, Line, Point};
+        use crate::quick_look_hover::{Allowlist, HoverEvent, HoverMode, HoverState, ImmediateLookup};
+        let mut s = crate::screen::Screen::new(40, 4);
+        s.feed(b"h1\r\nh2\r\nh3\r\nh4\r\n");
+        s.feed(b"go \x1b]8;;https://example.com/p\x07link\x1b]8;;\x07 end\r\nlast");
+        assert!(s.term().grid().history_size() > 0, "pane has scrollback");
+        // Viewport line 2 holds "go link end", where cols 3..=6 are the OSC 8 link.
+        let pt = Point::new(Line(2), Column(4));
+        let link = s.term().grid()[pt].hyperlink().expect("osc8 link at pt").clone();
+        let range = osc8_match(&s, pt, link.id());
+        let cell = hover_cell_for_screen(&s, 1, pt);
+        assert_eq!(cell.line as usize, range.start.row);
+        assert!(crate::quick_look_hover::match_contains(&range, cell.line, cell.col));
+
+        let mut st = HoverState::default();
+        st.configure(HoverMode::Hover, Duration::from_millis(50), Duration::from_millis(500), Allowlist::new(&["example.com"], false), false);
+        let t0 = Instant::now();
+        st.pointer_moved(t0, Some((1, (20.0, 20.0), cell)), false, false, true, false, |_, _| {
+            ImmediateLookup::Link { url: link.uri().to_string(), range }
+        });
+        assert!(st.cue().is_some(), "cue activates when scrollback > 0");
+        assert_eq!(st.tick(t0 + Duration::from_millis(50)), vec![HoverEvent::OpenPreview { pane: 1, url: "https://example.com/p".into(), point: (20.0, 20.0), range }]);
+        st.mark_preview_opened(1, "https://example.com/p".into(), range);
+
+        // Moving to another cell inside the same link does NOT arm auto-close.
+        let pt2 = Point::new(Line(2), Column(6));
+        let cell2 = hover_cell_for_screen(&s, 1, pt2);
+        st.pointer_moved(t0 + Duration::from_millis(60), Some((1, (24.0, 20.0), cell2)), false, false, true, false, |_, _| ImmediateLookup::NoLink { range: None });
+        assert_eq!(st.next_deadline(), None, "is_inside_open_link matches with scrollback");
+
+        // Scrolling content shifts the buffer-absolute row under the same viewport point, so content_shifted triggers replay.
+        s.feed(b"\r\nscrolled");
+        let cell_after_scroll = hover_cell_for_screen(&s, 1, pt);
+        assert_ne!(cell_after_scroll.line, cell.line);
+        assert!(st.content_shifted(Some(cell_after_scroll)), "open preview replays on scroll shift");
+        st.preview_closed();
+        st.pointer_moved(t0 + Duration::from_millis(110), Some((1, (20.0, 20.0), cell)), false, false, true, false, |_, _| {
+            ImmediateLookup::Link { url: link.uri().to_string(), range }
+        });
+        assert!(st.content_shifted(Some(cell_after_scroll)), "pending preview detects scroll shift");
+    }
+
     #[test]
     fn popovers_add_no_com_handlers() {
         let me = include_str!("web_popover_app.rs");

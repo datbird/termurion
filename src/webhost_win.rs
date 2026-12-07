@@ -1675,7 +1675,7 @@ fn configure(inner: &Rc<RefCell<Inner>>, core: &Core, bounds: (i32, i32, i32, i3
         s.SetAreHostObjectsAllowed(false).map_err(|x| e("host objects", x))?;
         s.SetIsWebMessageEnabled(setup.web_message).map_err(|x| e("web message", x))?;
         s.SetAreDevToolsEnabled(setup.devtools).map_err(|x| e("devtools", x))?;
-        if setup.suppress_interruptions.is_some() {
+        if setup.suppress_interruptions.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
             let _ = s.SetAreDefaultScriptDialogsEnabled(false);
         }
         // Autofill and password saving belong to 13x7.
@@ -1948,7 +1948,14 @@ fn starting_handler(inner: &Rc<RefCell<Inner>>, frame: bool) -> ICoreWebView2Nav
         let (Some(inner), Some(args)) = (weak.upgrade(), args) else { return Ok(()) };
         let uri = pwstr_out(|p| unsafe { args.Uri(p) }).unwrap_or_default();
         if frame {
-            if webhost::frame_nav_cancelled(&uri) {
+            let cancel_private = inner
+                .borrow()
+                .setup
+                .suppress_interruptions
+                .as_ref()
+                .is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+                && webhost::private_host(&uri);
+            if webhost::frame_nav_cancelled(&uri) || cancel_private {
                 let _ = unsafe { args.SetCancel(true) };
                 #[cfg(test)]
                 FRAME_CANCELS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);

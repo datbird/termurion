@@ -8,7 +8,7 @@ use super::linux::user_auth as imp;
 #[cfg(windows)]
 use super::windows::user_auth as imp;
 
-pub use imp::{hello, prompt};
+pub use imp::{QUICK_LOOK_ALLOW_ALL_REASON, hello, hello_with, prompt, prompt_with};
 #[cfg(target_os = "linux")]
 pub use imp::{account_name, check, ready};
 

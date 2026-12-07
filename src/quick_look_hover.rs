@@ -143,7 +143,7 @@ impl Allowlist {
         {
             return true;
         }
-        self.allows_all_domains && !Self::is_private_host(&host)
+        self.allows_all_domains && !Self::is_private_host(&host) && !crate::webhost::private_host(url)
     }
 
     /// Normalizes a user-entered allowlist item: trims, strips scheme, path/query/fragment,
@@ -160,7 +160,10 @@ impl Allowlist {
             s = rest;
         }
         if let Some(inner) = s.strip_prefix('[') {
-            if let Some((v6, _)) = inner.split_once(']') {
+            if let Some((v6, rest)) = inner.split_once(']')
+                && v6.contains(':')
+                && (rest.is_empty() || rest.starts_with(':'))
+            {
                 s = v6;
             }
         } else if s.matches(':').count() == 1
@@ -177,21 +180,41 @@ impl Allowlist {
         Self::normalized_host(s)
     }
 
-    /// Lowercases, strips brackets and trailing dots, rejects empty/whitespace/`*`/`/`/`@`, and
-    /// punycode-encodes non-ASCII labels.
+    /// Folds fullwidth/IDNA dot variants, lowercases, validates/canonicalizes IPv6 literals,
+    /// strips trailing dots, rejects empty/whitespace/unsafe chars, and punycode-encodes non-ASCII labels.
     pub fn normalized_host(raw: &str) -> Option<String> {
-        let mut host = raw.to_lowercase();
-        if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            host = inner.to_string();
+        let folded: String = raw
+            .chars()
+            .map(|c| match c {
+                '\u{3002}' | '\u{ff0e}' | '\u{ff61}' => '.',
+                '\u{ff01}'..='\u{ff5e}' => char::from_u32(c as u32 - 0xfee0).unwrap_or(c),
+                c => c,
+            })
+            .collect();
+        let mut host = folded.to_lowercase();
+        let has_open = host.starts_with('[');
+        let has_close = host.ends_with(']');
+        if has_open || has_close {
+            if !(has_open && has_close) {
+                return None;
+            }
+            let inner = &host[1..host.len() - 1];
+            let v6: std::net::Ipv6Addr = inner.parse().ok()?;
+            return Some(v6.to_string());
         }
         while host.ends_with('.') {
             host.pop();
         }
-        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || matches!(c, '*' | '/' | '@')) {
+        if host.is_empty()
+            || host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '*' | '/' | '\\' | '@' | '%' | '[' | ']'))
+        {
             return None;
         }
         if host.contains(':') {
-            return Some(host);
+            let v6: std::net::Ipv6Addr = host.parse().ok()?;
+            return Some(v6.to_string());
         }
         let mut labels = Vec::new();
         for label in host.split('.') {
@@ -539,7 +562,7 @@ impl HoverState {
     pub fn content_shifted(&mut self, current_cell: Option<HoverCell>) -> bool {
         self.forget_rejected_link();
         let has_pending_cue = self.cue.is_some() && !self.cue_belongs_to_open_preview();
-        if self.pending_point.is_none() && !has_pending_cue {
+        if self.pending_point.is_none() && !has_pending_cue && !self.is_open() {
             return false;
         }
         let Some(cell) = current_cell else {
@@ -553,6 +576,17 @@ impl HoverState {
         self.cancel_pending_open();
         self.clear_pending_cue();
         true
+    }
+
+    /// Called when the pointer leaves the terminal window outside the popover: cancels pending
+    /// hover/cue work and lets auto-close close any open preview after its delay.
+    pub fn cursor_left(&mut self, now: Instant) -> Option<HoverEvent> {
+        self.cancel_pending_open();
+        if !self.cue_belongs_to_open_preview() {
+            self.clear_cue();
+        }
+        self.pointer_left_preview(now, false);
+        None
     }
 
     pub fn deactivated(&mut self) -> Option<HoverEvent> {
@@ -804,9 +838,22 @@ mod tests {
             assert!(!al.allows("https://github.com.evil.com/a"), "{form}");
         }
         assert_eq!(Allowlist::normalized_entry("[::1]:8080").as_deref(), Some("::1"));
-        for bad in [".", "*.", "", "   ", "https://"] {
+        assert_eq!(Allowlist::normalized_entry("[0:0:0:0:0:0:0:1]:8080").as_deref(), Some("::1"));
+        for bad in [".", "*.", "", "   ", "https://", "[::1", "::1]", "foo:bar:baz", "[example.com]", "a\\b", "%65xample.com"] {
             assert_eq!(Allowlist::normalized_entry(bad), None, "{bad}");
+            assert_eq!(Allowlist::normalized_host(bad), None, "{bad}");
         }
+        // Backslash authority confusion cannot spoof allowlists.
+        let example = Allowlist::new(&["example.com"], false);
+        assert!(!example.allows("http://127.0.0.1\\@example.com/"));
+        assert!(!example.allows("http://169.254.169.254\\@example.com/"));
+        assert!(!example.allows("http://127.0.0.1\\foo.com"));
+        assert!(!example.allows("https://evil.com\\@example.com/"));
+        let foo = Allowlist::new(&["foo.com"], false);
+        assert!(!foo.allows("http://127.0.0.1\\foo.com"));
+        // Canonicalized IPv6 entries match expanded and compressed forms.
+        let v6 = Allowlist::new(&["[0:0:0:0:0:0:0:1]"], false);
+        assert!(v6.allows("http://[::1]/"));
         // IDN / punycode normalization matches ASCII punycode URLs.
         let idn = Allowlist::new(&["b\u{fc}cher.de"], false);
         assert!(idn.allows("https://xn--bcher-kva.de/"));
@@ -861,9 +908,21 @@ mod tests {
             "http://app.localhost/",
             "http://db.internal/",
             "http://nas.home.arpa/",
+            "http://127.0.0.1\\@example.com/",
+            "http://169.254.169.254\\@example.com/",
+            "http://127.0.0.1\\foo.com",
+            "http://\u{ff11}\u{ff12}\u{ff17}.0.0.\u{ff11}/",
+            "http://127.0.0.1\u{ff0e}/",
+            "http://printer.\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}/",
+            "http://app.\u{ff4c}\u{ff4f}\u{ff43}\u{ff41}\u{ff4c}\u{ff48}\u{ff4f}\u{ff53}\u{ff54}/",
         ] {
             assert!(!allow_all.allows(private), "should refuse under allow_all: {private}");
         }
+        let allow_all_plus_example = Allowlist::new(&["example.com"], true);
+        assert!(!allow_all_plus_example.allows("http://127.0.0.1\\@example.com/"));
+        assert!(!allow_all_plus_example.allows("http://169.254.169.254\\@example.com/"));
+        assert!(!allow_all_plus_example.allows("http://127.0.0.1\\foo.com"));
+        assert!(allow_all_plus_example.allows("https://example.com/ok"));
         // Explicit entry permits that private host, and only that host.
         let listed = Allowlist::new(&["192.168.1.1", "printer.local", "[::1]"], true);
         assert!(listed.allows("http://192.168.1.1/"));
@@ -929,6 +988,40 @@ mod tests {
         st.mark_preview_opened(1, "https://example.com/b".into(), range);
         st.pointer_moved(t1 + Duration::from_millis(200), Some((1, (10.0, 80.0), away_cell)), false, false, true, false, |_, _| ImmediateLookup::NoLink { range: None });
         assert_eq!(st.next_deadline(), None, "0 auto-close delay never schedules close");
+    }
+
+    #[test]
+    fn leaving_the_window_closes_the_hover_preview_after_the_delay() {
+        let mut st = HoverState::default();
+        st.configure(
+            HoverMode::Hover,
+            Duration::from_millis(100),
+            Duration::from_millis(1500),
+            Allowlist::new(&["example.com"], false),
+            false,
+        );
+        let t0 = Instant::now();
+        // Simulated buffer-absolute row with scrollback history (e.g. history_size = 50, viewport line = 1).
+        let abs_range = Match { start: Pos { row: 51, col: 2 }, end: Pos { row: 51, col: 10 } };
+        let abs_cell = HoverCell { pane: 1, line: 51, col: 4, alt_screen: false };
+
+        st.pointer_moved(t0, Some((1, (40.0, 20.0), abs_cell)), false, false, true, false, |_, _| {
+            ImmediateLookup::Link { url: "https://example.com/scrollback".into(), range: abs_range }
+        });
+        assert_eq!(st.tick(t0 + Duration::from_millis(100)).len(), 1);
+        st.mark_preview_opened(1, "https://example.com/scrollback".into(), abs_range);
+        assert!(st.is_open());
+
+        // Cursor leaves the terminal window outside the popover: must NOT abandon open_url or cancel auto-close.
+        let t_left = t0 + Duration::from_millis(200);
+        assert_eq!(st.cursor_left(t_left), None);
+        assert!(st.is_open(), "hover preview remains open until auto-close elapses");
+        assert_eq!(st.next_deadline(), Some(t_left + Duration::from_millis(1500)));
+
+        // Auto-close fires and closes the preview cleanly.
+        assert_eq!(st.tick(t_left + Duration::from_millis(1500)), vec![HoverEvent::ClosePreview]);
+        assert!(!st.is_open());
+        assert_eq!(st.next_deadline(), None);
     }
 
     #[test]

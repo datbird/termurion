@@ -2365,21 +2365,28 @@ pub fn profile_key_mappings(ui: &mut egui::Ui, p: &mut Profile, st: &mut KeysSta
     changed
 }
 
+fn quick_look_hover_choice_label(mode: crate::shortcut_key::ShortcutKey, val: i64) -> &'static str {
+    use crate::shortcut_key::ShortcutKey;
+    match val {
+        1 => "Hover",
+        2 => match mode {
+            ShortcutKey::CtrlShift => "Ctrl+Shift+Hover",
+            ShortcutKey::CtrlAlt => "Ctrl+Alt+Hover",
+            ShortcutKey::Command => "\u{2318} + Hover",
+        },
+        _ => "Off",
+    }
+}
+
 fn quick_look_hover_row(ui: &mut egui::Ui, g: &mut Globals, st: &mut KeysState, s: &Setting) -> bool {
     let mut changed = false;
-    let label_for = |val: i64| -> String {
-        match val {
-            1 => "Hover".to_string(),
-            2 => crate::shortcut_key::mode().show("Win + Hover"),
-            _ => "Off".to_string(),
-        }
-    };
+    let mode = crate::shortcut_key::mode();
     ui.horizontal_wrapped(|ui| {
         ui.label(&s.label);
         let now = g.int(&s.key);
-        let combo = egui::ComboBox::from_id_salt(&s.key).selected_text(label_for(now)).show_ui(ui, |ui| {
+        let combo = egui::ComboBox::from_id_salt(&s.key).selected_text(quick_look_hover_choice_label(mode, now)).show_ui(ui, |ui| {
             for val in [0i64, 1, 2] {
-                if ui.selectable_label(now == val, label_for(val)).clicked() {
+                if ui.selectable_label(now == val, quick_look_hover_choice_label(mode, val)).clicked() {
                     g.set(&s.key, Value::Integer(val));
                     changed = true;
                 }
@@ -5816,5 +5823,15 @@ mod tests {
         g.set(ALLOWLIST_KEY, Value::Array(vec![Value::String("github.com".into())]));
         assert_eq!(Allowlist::saved_domains(&g), vec!["github.com"]);
         assert!(!g.bool(ALLOWS_ALL_KEY));
+    }
+
+    #[test]
+    fn quick_look_hover_choice_labels_follow_shortcut_key_mode() {
+        use crate::shortcut_key::ShortcutKey;
+        assert_eq!(quick_look_hover_choice_label(ShortcutKey::CtrlShift, 0), "Off");
+        assert_eq!(quick_look_hover_choice_label(ShortcutKey::CtrlShift, 1), "Hover");
+        assert_eq!(quick_look_hover_choice_label(ShortcutKey::CtrlShift, 2), "Ctrl+Shift+Hover");
+        assert_eq!(quick_look_hover_choice_label(ShortcutKey::CtrlAlt, 2), "Ctrl+Alt+Hover");
+        assert_eq!(quick_look_hover_choice_label(ShortcutKey::Command, 2), "\u{2318} + Hover");
     }
 }

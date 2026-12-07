@@ -16,6 +16,7 @@ use super::super::OS_NAME;
 
 /// How long the prompt may stay open before it is given up.
 const WAIT: Duration = Duration::from_secs(300);
+pub const QUICK_LOOK_ALLOW_ALL_REASON: &str = "allow Quick Look hover previews on all domains";
 
 fn why(e: &NSError) -> String {
     e.localizedDescription().to_string()
@@ -33,8 +34,12 @@ fn answer_for(ok: bool, code: Option<isize>, reason: String) -> Answer {
 }
 
 /// Always answers (never None): macOS always has the system prompt.
-pub fn hello(_owner: isize) -> Option<Answer> {
-    let answer = evaluate("open the password manager", WAIT);
+pub fn hello(owner: isize) -> Option<Answer> {
+    hello_with(owner, "open the password manager")
+}
+
+pub fn hello_with(_owner: isize, reason: &str) -> Option<Answer> {
+    let answer = evaluate(reason, WAIT);
     // The prompt took the focus; the window about to open must come to the front, not open behind.
     if matches!(answer, Answer::Granted)
         && let Some(mtm) = objc2::MainThreadMarker::new()
@@ -78,6 +83,10 @@ fn evaluate(reason: &str, wait: Duration) -> Answer {
 /// Never reached on macOS: `hello` always answers.
 pub fn prompt(_owner: isize) -> Answer {
     Answer::Failed(format!("the password prompt is not available on {OS_NAME} yet."))
+}
+
+pub fn prompt_with(owner: isize, _reason: &str) -> Answer {
+    prompt(owner)
 }
 
 #[cfg(test)]

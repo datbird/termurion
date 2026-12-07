@@ -327,6 +327,7 @@ mod tests {
         for key in ["AlternateMouseScroll", "AlternateMouseScrollStringForUp", "AlternateMouseScrollStringForDown"] {
             assert!(refused(key), "{key}");
         }
+        assert!(refused(crate::quick_look_hover::ALLOWS_ALL_KEY));
     }
 
     use super::*;

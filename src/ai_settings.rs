@@ -320,7 +320,8 @@ mod tests {
 
     #[test]
     fn toggle_setting_never_reaches_ai_consent() {
-        for key in [ADMIN, ENABLE_AI, AI_COMPLETIONS, CONSENT, crate::ai_context::CONSENT_KEY] {
+        for key in [ADMIN, ENABLE_AI, AI_COMPLETIONS, CONSENT, crate::ai_context::CONSENT_KEY, crate::quick_look_hover::ALLOWS_ALL_KEY] {
+            assert!(guards_consent(key), "{key}");
             assert!(!toggle_allowed(key), "{key}");
         }
         for (key, _) in PERMISSIONS {

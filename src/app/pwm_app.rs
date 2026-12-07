@@ -178,6 +178,13 @@ impl GateThen {
             GateThen::QuickLookAllowAll => Scope::Terminal,
         }
     }
+
+    fn reason(&self) -> &'static str {
+        match self {
+            GateThen::QuickLookAllowAll => crate::platform::user_auth::QUICK_LOOK_ALLOW_ALL_REASON,
+            GateThen::Open(_) | GateThen::Save { .. } | GateThen::Archive(_) => "Termurion wants to open the password manager.",
+        }
+    }
 }
 
 /// The account-password gate while it waits for the person or for PAM (Linux).
@@ -815,7 +822,7 @@ impl App {
     fn open_gate_window(&mut self, event_loop: &ActiveEventLoop) {
         let Some(g) = self.pwm.gate.as_ref().filter(|g| g.window.is_none()) else { return };
         let opened = match self.gpu.as_ref() {
-            Some(gpu) => GateWindow::open(event_loop, &gpu.shared(), &g.user),
+            Some(gpu) => GateWindow::open_with(event_loop, &gpu.shared(), &g.user, g.then.reason()),
             None => Err("there is no window to ask in.".to_string()),
         };
         match opened {
@@ -965,7 +972,8 @@ impl App {
             return;
         }
         let owner = self.settings.as_ref().and_then(|s| s.hwnd()).or_else(|| self.hwnd()).unwrap_or(0);
-        let answer = crate::platform::user_auth::hello(owner).unwrap_or_else(|| crate::platform::user_auth::prompt(owner));
+        let reason = crate::platform::user_auth::QUICK_LOOK_ALLOW_ALL_REASON;
+        let answer = crate::platform::user_auth::hello_with(owner, reason).unwrap_or_else(|| crate::platform::user_auth::prompt_with(owner, reason));
         self.quick_look_allow_all_answered(answer);
     }
 

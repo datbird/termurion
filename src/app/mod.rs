@@ -9188,8 +9188,9 @@ impl ApplicationHandler<UserEvent> for App {
         if fx_page {
             self.fx_profiles_poll();
         }
-        let unsaved_notice = if matches!(event, WindowEvent::RedrawRequested) && self.settings.as_ref().is_some_and(|s| s.id() == id) { self.prefs_unsaved(false) } else { None };
-        let runtime_ok = self.web_runtime() != crate::webhost::Runtime::Missing;
+        let settings_redraw = matches!(event, WindowEvent::RedrawRequested) && self.settings.as_ref().is_some_and(|s| s.id() == id);
+        let unsaved_notice = if settings_redraw { self.prefs_unsaved(false) } else { None };
+        let runtime_ok = settings_redraw && self.web_runtime() != crate::webhost::Runtime::Missing;
         for profiles in [false, true] {
             let slot = if profiles { &mut self.profiles_win } else { &mut self.settings };
             if !slot.as_ref().is_some_and(|s| s.id() == id) {

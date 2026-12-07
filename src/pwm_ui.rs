@@ -836,6 +836,7 @@ pub enum GateResult {
 pub struct GateWindow {
     host: EguiHost,
     user: String,
+    reason: String,
     password: Secret,
     /// Shown under the field after a wrong answer.
     note: Option<String>,
@@ -877,9 +878,15 @@ struct GateUi {
 
 /// The gate's content (its frame and title row are `dialog_frame`'s): the prompt, the field, the
 /// note and OK and Cancel.
+#[cfg(test)]
 fn gate_body(ui: &mut egui::Ui, user: &str, password: &mut Secret, note: Option<&str>, checking: bool, focus: &mut bool, opened: &mut Option<u64>) -> GateUi {
+    gate_body_with(ui, user, "Termurion wants to open the password manager.", password, note, checking, focus, opened)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gate_body_with(ui: &mut egui::Ui, user: &str, reason: &str, password: &mut Secret, note: Option<&str>, checking: bool, focus: &mut bool, opened: &mut Option<u64>) -> GateUi {
     let mut out = GateUi::default();
-    ui.label(format!("Termurion wants to open the password manager. Enter the password for {user}."));
+    ui.label(format!("{reason} Enter the password for {user}."));
     ui.add_space(8.0);
     let id = egui::Id::new("pwm-gate-password");
     crate::secret_field::secret_field(ui, id, password, !checking, Some("Password"), GATE_FIELD, false);
@@ -904,10 +911,14 @@ fn gate_body(ui: &mut egui::Ui, user: &str, password: &mut Secret, note: Option<
 
 impl GateWindow {
     pub fn open(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, user: &str) -> Result<GateWindow, String> {
+        Self::open_with(event_loop, gpu, user, "Termurion wants to open the password manager.")
+    }
+
+    pub fn open_with(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, user: &str, reason: &str) -> Result<GateWindow, String> {
         let host = EguiHost::open_with(event_loop, gpu, gate_attributes())?;
         host.track_taskbar();
         let host = host.as_dialog("Termurion", f64::from(GATE_START_H));
-        Ok(GateWindow { host, user: user.to_string(), password: Secret::new(String::new()), note: None, checking: false, focus: true, opened: None })
+        Ok(GateWindow { host, user: user.to_string(), reason: reason.to_string(), password: Secret::new(String::new()), note: None, checking: false, focus: true, opened: None })
     }
 
     pub fn id(&self) -> WindowId {
@@ -934,9 +945,9 @@ impl GateWindow {
     }
 
     pub fn redraw(&mut self) -> GateResult {
-        let (user, password, note, checking, focus, opened) = (&self.user, &mut self.password, self.note.as_deref(), self.checking, &mut self.focus, &mut self.opened);
+        let (user, reason, password, note, checking, focus, opened) = (&self.user, self.reason.as_str(), &mut self.password, self.note.as_deref(), self.checking, &mut self.focus, &mut self.opened);
         let mut got = GateUi::default();
-        self.host.paint_dialog(|ui| got = gate_body(ui, user, password, note, checking, focus, opened));
+        self.host.paint_dialog(|ui| got = gate_body_with(ui, user, reason, password, note, checking, focus, opened));
         let (ok, cancel) = (got.ok, got.cancel);
         if cancel {
             GateResult::Cancel
