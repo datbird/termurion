@@ -6005,6 +6005,33 @@ default = false
 help = "Remembered so the one-time workgroup migration does not run again."
 
 [[setting]]
+key = "WorkgroupCodeReviewDefaultModel"
+tab = "Stored"
+section = "Workgroups"
+label = "Default code review model"
+type = "string"
+default = ""
+help = "The model a workgroup's code review sessions start with (set with the star beside the Code Review Model picker). Blank uses Claude's own default."
+
+[[setting]]
+key = "NoSyncWorkgroupCodeReviewModelRecents"
+tab = "Stored"
+section = "Workgroups"
+label = "Recently used code review models for workgroups."
+type = "list"
+default = []
+help = "The models typed in a workgroup's code review model selector, newest first (at most 16)."
+
+[[setting]]
+key = "NoSyncClaudeCodeReviewModelSelectorBackfilled"
+tab = "Stored"
+section = "Workgroups"
+label = "The Claude Code review peer was given the Code Review Model selector."
+type = "bool"
+default = false
+help = "Remembered so the one-time workgroup migration does not run again."
+
+[[setting]]
 key = "NoSyncSyncDataFilesWithCustomFolder"
 tab = "Stored"
 section = "General"

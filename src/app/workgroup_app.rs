@@ -48,8 +48,9 @@ pub(super) struct Instance {
     pub active: String,
     /// Splits and tabs, in the order they started.
     pub non_peers: Vec<(String, PaneId)>,
-    /// The workgroup-wide base ref (Task 6) and who started the entry (the orchestration snapshot, Task 10).
+    /// The workgroup-wide base ref (Task 6), code review model, and who started the entry (Task 10).
     pub git_base: String,
+    pub code_review_model: String,
     pub provenance: String,
     /// The leader's name before the root's display name replaced it.
     pub leader_title: Option<String>,
@@ -121,9 +122,12 @@ pub(super) struct Instances {
     recent: HashMap<PaneId, Instant>,
     /// Trigger requests to run after the pass (Task 8), each session and request once.
     trigger_due: Vec<(PaneId, TriggerWork)>,
-    /// The one open pulldown (changed files, recent bases) and the one base field with the keyboard.
+    /// The one open pulldown (changed files, recent bases, review models) and the active toolbar text fields.
     pub(super) menu: Option<super::workgroup_git_app::OpenMenu>,
     pub(super) base_edit: Option<super::workgroup_git_app::BaseEdit>,
+    pub(super) model_menu: Option<super::code_review_app::ModelMenu>,
+    pub(super) model_edit: Option<super::code_review_app::ModelEdit>,
+    pub(super) tip_hover: Option<String>,
     /// The Code Review prompt manager and name sheet (egui windows) and the open Prompts pulldown.
     pub(super) review: super::code_review_app::ReviewWindows,
     /// The anchors a restore brought back, until each is adopted (Task 9).
@@ -319,6 +323,7 @@ impl App {
             active: root.unique_identifier.clone(),
             non_peers: Vec::new(),
             git_base: "HEAD".into(),
+            code_review_model: crate::code_review::default_model_for_new_workgroups(&self.globals),
             provenance: how.provenance(&self.session_guid_of(pane)),
             leader_title: None,
             group_before: None,
@@ -1110,6 +1115,7 @@ mod tests {
             active: "MAIN".into(),
             non_peers: vec![("TAB".into(), leader + 2), ("DUP".into(), leader)],
             git_base: "HEAD".into(),
+            code_review_model: crate::code_review::DEFAULT_MODEL.into(),
             provenance: String::new(),
             leader_title: None,
             group_before: None,

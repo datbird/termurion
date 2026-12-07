@@ -6497,8 +6497,8 @@ impl App {
         if self.composer_key(ev) {
             return;
         }
-        // A workgroup's base field with the keyboard takes its keys, releases too.
-        if self.base_field_key(ev) {
+        // A workgroup's toolbar text field with the keyboard takes its keys, releases too.
+        if self.base_field_key(ev) || self.model_field_key(ev) {
             return;
         }
         // A review member's prompt field with the keyboard takes its keys, releases too.
@@ -6849,6 +6849,10 @@ impl App {
                 self.drag = Drag::Divider { path: d.path, axis: d.axis, parent: d.parent };
             }
             return;
+        }
+        // Pressing outside a workgroup toolbar ends any active model field edit and commits it.
+        if button == MouseButton::Left && self.workgroups.model_edit.is_some() && self.workgroup_toolbar_at(x, y).is_none() {
+            self.model_field_blur(false);
         }
         // A Diff member's waiting panel covers its terminal: every press on it is its own.
         if self.review_overlay_press(button, x, y) {
@@ -7247,6 +7251,13 @@ impl App {
         self.inline_move(x, y);
         self.update_hover();
         self.update_block_hover();
+        if !self.workgroups.is_empty() {
+            let tip = self.workgroup_toolbar_tip(x, y);
+            if tip != self.workgroups.tip_hover {
+                self.workgroups.tip_hover = tip;
+                self.redraw();
+            }
+        }
         // An overlay scrollbar widens under the pointer.
         let over_bar = self.scrollbar_at(x, y).map(|(id, _, _)| id);
         if over_bar != self.scroll_hover {
@@ -7876,6 +7887,13 @@ impl App {
             let (x, y) = self.cursor;
             if let Some(text) = scene::indicator_tip(&indicator_hits, x, y) {
                 tip_rect = Some(scene::tab_tooltip(&mut frame, text, (x, y + TIP_POINTER_PT * self.scale()), Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell));
+            }
+        }
+        // A workgroup toolbar item's hover text (Code Review Model combo box and star button).
+        if tip_rect.is_none() {
+            let (x, y) = self.cursor;
+            if let Some(text) = self.workgroup_toolbar_tip(x, y) {
+                tip_rect = Some(scene::tab_tooltip(&mut frame, &text, (x, y + TIP_POINTER_PT * self.scale()), Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell));
             }
         }
         if see_through {
@@ -9324,8 +9342,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.ffm_left_panes();
                 let composer = self.composer_hover.take().is_some();
                 let tab = self.tab_hover.take().is_some();
+                let wg_tip = self.workgroups.tip_hover.take().is_some();
                 self.tab_tip = None;
-                if composer || tab {
+                if composer || tab || wg_tip {
                     self.redraw();
                 }
             }

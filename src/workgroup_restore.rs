@@ -16,6 +16,7 @@ use crate::workgroup::{Mode, Source, Workgroup};
 pub const WORKGROUP_ID: &str = "workgroupID";
 pub const INSTANCE_ID: &str = "instanceID";
 pub const GIT_BASE: &str = "gitBase";
+pub const CODE_REVIEW_MODEL: &str = "codeReviewModel";
 pub const LEADER_ID: &str = "leaderID";
 pub const ANCHOR_ID: &str = "anchorID";
 pub const MEMBERS: &str = "members";
@@ -77,6 +78,7 @@ pub struct Descriptor {
     /// Empty when the file held none or one Termurion would not have minted.
     pub instance_id: String,
     pub git_base: String,
+    pub code_review_model: Option<String>,
     pub leader_id: String,
     pub anchor_id: String,
     pub members: Vec<Member>,
@@ -152,6 +154,9 @@ impl Descriptor {
         t.insert(WORKGROUP_ID.into(), Value::String(self.workgroup_id.clone()));
         t.insert(INSTANCE_ID.into(), Value::String(self.instance_id.clone()));
         t.insert(GIT_BASE.into(), Value::String(self.git_base.clone()));
+        if let Some(m) = &self.code_review_model {
+            t.insert(CODE_REVIEW_MODEL.into(), Value::String(m.clone()));
+        }
         t.insert(LEADER_ID.into(), Value::String(self.leader_id.clone()));
         t.insert(ANCHOR_ID.into(), Value::String(self.anchor_id.clone()));
         let members = self
@@ -201,6 +206,9 @@ impl Descriptor {
         let anchor_id = id_of(t, ANCHOR_ID)?;
         let instance_id = text_of(t, INSTANCE_ID).filter(|s| crate::workgroup_run::valid_instance_id(s)).unwrap_or_default().to_string();
         let git_base = text_of(t, GIT_BASE).filter(|b| crate::workgroup_git::base_ok(b)).unwrap_or(crate::workgroup_git::DEFAULT_BASE).to_string();
+        let code_review_model = text_of(t, CODE_REVIEW_MODEL)
+            .filter(|m| crate::code_review::model_ok(m))
+            .map(crate::code_review::normalize_model);
         let all = t.get(MEMBERS).and_then(Value::as_array);
         let mut members = Vec::new();
         for i in kept_members(t) {
@@ -227,6 +235,7 @@ impl Descriptor {
             workgroup_id,
             instance_id,
             git_base,
+            code_review_model,
             leader_id,
             anchor_id,
             members,
@@ -376,6 +385,7 @@ pub struct Adoption {
     pub active: String,
     pub leader: String,
     pub git_base: String,
+    pub code_review_model: Option<String>,
     /// The root, then its peers, in the order entering spawns them.
     pub peers: Vec<String>,
     /// Every peer but the shown one: kept alive in no layout, the leader among them when it is not shown.
@@ -431,7 +441,7 @@ pub fn adoption(d: &Descriptor, lookup: &dyn Fn(&str) -> Option<Workgroup>) -> R
         .filter(|c| workgroup.session(&c.config_id).is_some_and(|s| matches!(s.kind, crate::workgroup::Kind::Split(_) | crate::workgroup::Kind::Tab)))
         .cloned()
         .collect();
-    Ok(Adoption { active: d.anchor_id.clone(), leader: d.leader_id.clone(), git_base: d.git_base.clone(), peers, buried, restored, fresh, children, workgroup })
+    Ok(Adoption { active: d.anchor_id.clone(), leader: d.leader_id.clone(), git_base: d.git_base.clone(), code_review_model: d.code_review_model.clone(), peers, buried, restored, fresh, children, workgroup })
 }
 
 /// An anchor not in a window this long stops blocking Enter Workgroup (`pendingReconstructionTimeout`,
@@ -635,6 +645,7 @@ mod tests {
             workgroup_id: "builtin.claudeCode".into(),
             instance_id: "wg-0F1C2A3B-0000-4000-8000-000000000001".into(),
             git_base: "main".into(),
+            code_review_model: None,
             leader_id: "MAIN".into(),
             anchor_id: "DIFF".into(),
             members: vec![
@@ -1087,5 +1098,27 @@ mod tests {
         assert!(prod.contains("crate::workgroup::restored_toggles("), "toggles come back only on adopted members");
         assert!(include_str!("app/restore_ui.rs").contains("workgroup_restore::embedded"), "embedded members take the host-key plan");
         assert!(include_str!("app/workgroup_app.rs").contains("self.is_restoring_session(pane)"), "a trigger checks the restoring flag when it fires");
+    }
+
+    #[test]
+    fn the_record_keeps_model_and_base() {
+        assert_eq!(CODE_REVIEW_MODEL, "codeReviewModel");
+        let mut d = descriptor();
+        d.git_base = "develop".into();
+        d.code_review_model = Some("opus".into());
+        let val = d.to_value();
+        assert_eq!(val.as_table().unwrap()[CODE_REVIEW_MODEL].as_str(), Some("opus"));
+        assert_eq!(val.as_table().unwrap()[GIT_BASE].as_str(), Some("develop"));
+        let round = Descriptor::from_value(&val).unwrap();
+        assert_eq!(round.git_base, "develop");
+        assert_eq!(round.code_review_model.as_deref(), Some("opus"));
+        let adopt = adoption(&round, &|id| (id == "builtin.claudeCode").then(model)).unwrap();
+        assert_eq!(adopt.git_base, "develop");
+        assert_eq!(adopt.code_review_model.as_deref(), Some("opus"));
+
+        // Older descriptor without codeReviewModel still decodes cleanly with None.
+        let mut legacy = val.clone();
+        legacy.as_table_mut().unwrap().remove(CODE_REVIEW_MODEL);
+        assert_eq!(Descriptor::from_value(&legacy).unwrap().code_review_model, None);
     }
 }

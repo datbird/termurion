@@ -25,6 +25,7 @@ const KEY_DIFF_MODE: &str = "NoSyncClaudeCodeDiffModeBackfilled";
 const KEY_SYSTEM_PROMPT: &str = "NoSyncClaudeCodeReviewSystemPromptCommandBackfilled";
 const KEY_AUTO_SEND: &str = "NoSyncClaudeCodeAutoSendClippingsBackfilled";
 const KEY_AUTO_REQUEST: &str = "NoSyncClaudeCodeAutoRequestReviewBackfilled";
+const KEY_REVIEW_MODEL_SELECTOR: &str = "NoSyncClaudeCodeReviewModelSelectorBackfilled";
 
 /// The bounds (preflight B8, P2). A value over `MAX_BYTES` is not stored at all.
 pub const MAX_BYTES: usize = 1 << 20;
@@ -219,6 +220,7 @@ pub enum ToolbarItem {
     GitBaseSelector,
     AutoSendClippingsWhenIdle,
     AutoRequestReviewWhenIdle,
+    CodeReviewModelSelector,
     Usage { provider: UsageProvider, command: String, interval_seconds: f64 },
     /// Injected at runtime on non-peers; never user-added.
     Name,
@@ -237,6 +239,7 @@ impl ToolbarItem {
             ToolbarItem::GitBaseSelector => "gitBaseSelector",
             ToolbarItem::AutoSendClippingsWhenIdle => "autoSendClippingsWhenIdle",
             ToolbarItem::AutoRequestReviewWhenIdle => "autoRequestReviewWhenIdle",
+            ToolbarItem::CodeReviewModelSelector => "codeReviewModelSelector",
             ToolbarItem::Usage { .. } => "usage",
             ToolbarItem::Name => "name",
         }
@@ -454,6 +457,7 @@ fn parse_item(v: &Value) -> Result<ToolbarItem, String> {
         "gitBaseSelector" => ToolbarItem::GitBaseSelector,
         "autoSendClippingsWhenIdle" => ToolbarItem::AutoSendClippingsWhenIdle,
         "autoRequestReviewWhenIdle" => ToolbarItem::AutoRequestReviewWhenIdle,
+        "codeReviewModelSelector" => ToolbarItem::CodeReviewModelSelector,
         "usage" => {
             // An unknown provider degrades this one item, never the list (`WTI:200-222`).
             let _provider = opt_str(o, "provider")?;
@@ -665,7 +669,7 @@ pub fn bound_imported(raw: &str) -> String {
 /// The keys only the model writes: the list, the stored Imported mark and the five latches. No
 /// script, plist or API call writes them (13y1 trust ruling).
 pub fn is_workgroup_key(key: &str) -> bool {
-    [KEY, KEY_IMPORTED, KEY_SHORTCUTS, KEY_DIFF_MODE, KEY_SYSTEM_PROMPT, KEY_AUTO_SEND, KEY_AUTO_REQUEST].contains(&key)
+    [KEY, KEY_IMPORTED, KEY_SHORTCUTS, KEY_DIFF_MODE, KEY_SYSTEM_PROMPT, KEY_AUTO_SEND, KEY_AUTO_REQUEST, KEY_REVIEW_MODEL_SELECTOR].contains(&key)
 }
 
 /// Whether Toggle Setting may flip `key`: not a workgroup latch (a key binding could make a
@@ -756,8 +760,8 @@ pub mod presets {
         diff.mode = Mode::Diff;
         let mut review = blank_session(review_id, Some(&root_id), Kind::Peer);
         // Task 7 binds `\(iterm2.appBundlePath)/Contents/Resources` to Termurion's resources folder (Decision).
-        review.command = "claude \\(codeReviewPrompt) --append-system-prompt-file '\\(codeReviewSystemPromptFile)' --settings '\\(iterm2.appBundlePath)/Contents/Resources/code-review-settings.txt'".into();
-        review.toolbar_items = vec![ToolbarItem::ModeSwitcher, ToolbarItem::Reload(Some(NavigationShortcuts::reload_default())), ToolbarItem::AutoSendClippingsWhenIdle];
+        review.command = "claude \\(codeReviewModelFlag) \\(codeReviewPrompt) --append-system-prompt-file '\\(codeReviewSystemPromptFile)' --settings '\\(iterm2.appBundlePath)/Contents/Resources/code-review-settings.txt'".into();
+        review.toolbar_items = vec![ToolbarItem::ModeSwitcher, ToolbarItem::Reload(Some(NavigationShortcuts::reload_default())), ToolbarItem::CodeReviewModelSelector, ToolbarItem::AutoSendClippingsWhenIdle];
         review.display_name = "Code Review".into();
         review.mode = Mode::CodeReview;
         Workgroup { unique_identifier: workgroup_id, name: name.unwrap_or("Coding Agent + Diff + Code Review").to_string(), sessions: vec![main, diff, review] }
@@ -780,7 +784,7 @@ pub mod claude_code {
 
 // --- Migrations (`WM:98-322`) ---
 
-/// The five one-time migrations' latches (`iTermUserDefaults.m:50-54`).
+/// The six one-time migrations' latches (`iTermUserDefaults.m:50-55`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Latches {
     pub shortcuts: bool,
@@ -788,6 +792,7 @@ pub struct Latches {
     pub system_prompt: bool,
     pub auto_send: bool,
     pub auto_request: bool,
+    pub review_model_selector: bool,
 }
 
 impl Latches {
@@ -798,11 +803,19 @@ impl Latches {
             system_prompt: g.bool(KEY_SYSTEM_PROMPT),
             auto_send: g.bool(KEY_AUTO_SEND),
             auto_request: g.bool(KEY_AUTO_REQUEST),
+            review_model_selector: g.bool(KEY_REVIEW_MODEL_SELECTOR),
         }
     }
 
     fn write(&self, g: &mut Globals) {
-        for (key, on) in [(KEY_SHORTCUTS, self.shortcuts), (KEY_DIFF_MODE, self.diff_mode), (KEY_SYSTEM_PROMPT, self.system_prompt), (KEY_AUTO_SEND, self.auto_send), (KEY_AUTO_REQUEST, self.auto_request)] {
+        for (key, on) in [
+            (KEY_SHORTCUTS, self.shortcuts),
+            (KEY_DIFF_MODE, self.diff_mode),
+            (KEY_SYSTEM_PROMPT, self.system_prompt),
+            (KEY_AUTO_SEND, self.auto_send),
+            (KEY_AUTO_REQUEST, self.auto_request),
+            (KEY_REVIEW_MODEL_SELECTOR, self.review_model_selector),
+        ] {
             g.set(key, toml::Value::Boolean(on));
         }
     }
@@ -823,6 +836,24 @@ fn add_item_once(list: &mut [Workgroup], session: &str, item: ToolbarItem) -> bo
     for s in claude_session(list, session) {
         if !s.toolbar_items.iter().any(|i| i.kind() == item.kind()) {
             s.toolbar_items.push(item.clone());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn backfill_review_model_selector(list: &mut [Workgroup]) -> bool {
+    const STOCK_PREFIX: &str = "claude \\(codeReviewPrompt)";
+    const MIGRATED_PREFIX: &str = "claude \\(codeReviewModelFlag) \\(codeReviewPrompt)";
+    let mut changed = false;
+    for s in claude_session(list, claude_code::REVIEW) {
+        if s.command.starts_with(STOCK_PREFIX) && !s.command.contains("codeReviewModelFlag") && !s.command.contains("--model") {
+            s.command = format!("{MIGRATED_PREFIX}{}", &s.command[STOCK_PREFIX.len()..]);
+            changed = true;
+        }
+        if !s.toolbar_items.iter().any(|i| matches!(i, ToolbarItem::CodeReviewModelSelector)) {
+            let index = s.toolbar_items.iter().position(|i| matches!(i, ToolbarItem::Reload(_))).map_or(s.toolbar_items.len(), |i| i + 1);
+            s.toolbar_items.insert(index, ToolbarItem::CodeReviewModelSelector);
             changed = true;
         }
     }
@@ -875,6 +906,10 @@ fn migrate_data(list: &mut [Workgroup], latches: &mut Latches) -> bool {
                 changed = true;
             }
         }
+    }
+    if !latches.review_model_selector {
+        latches.review_model_selector = true;
+        changed |= backfill_review_model_selector(list);
     }
     if !latches.auto_send {
         latches.auto_send = true;
@@ -1097,7 +1132,7 @@ mod tests {
     const BACK: &str = "0xf702-0x340000-0x7b";
     const FORWARD: &str = "0xf703-0x340000-0x7c";
     const RELOAD: &str = "0x72-0x100000-0xf";
-    const REVIEW_CMD: &str = "claude \\(codeReviewPrompt) --append-system-prompt-file '\\(codeReviewSystemPromptFile)' --settings '\\(iterm2.appBundlePath)/Contents/Resources/code-review-settings.txt'";
+    const REVIEW_CMD: &str = "claude \\(codeReviewModelFlag) \\(codeReviewPrompt) --append-system-prompt-file '\\(codeReviewSystemPromptFile)' --settings '\\(iterm2.appBundlePath)/Contents/Resources/code-review-settings.txt'";
 
     fn globals() -> Globals {
         Globals::empty(std::path::Path::new("workgroup-test-settings.toml"))
@@ -1117,7 +1152,7 @@ mod tests {
                      {"kind": "navigation", "backShortcut": {"serialized": BACK}, "forwardShortcut": {"serialized": FORWARD}, "reloadShortcut": {"serialized": RELOAD}}],
                  "displayName": "Diff", "mode": "diff"},
                 {"uniqueIdentifier": "V", "parentID": "R", "kind": {"kind": "peer"}, "command": REVIEW_CMD, "perFileCommand": "", "urlString": "",
-                 "toolbarItems": [{"kind": "modeSwitcher"}, {"kind": "reload", "shortcut": {"serialized": RELOAD}}, {"kind": "autoSendClippingsWhenIdle"}],
+                 "toolbarItems": [{"kind": "modeSwitcher"}, {"kind": "reload", "shortcut": {"serialized": RELOAD}}, {"kind": "codeReviewModelSelector"}, {"kind": "autoSendClippingsWhenIdle"}],
                  "displayName": "Code Review", "mode": "codeReview"}
             ]
         }])
@@ -1240,7 +1275,7 @@ mod tests {
         assert_eq!(cc().sessions[1].command, "git difftool -y -x vimdiff \\(gitBase)");
         assert_eq!(cc().sessions[1].per_file_command, "git difftool -y -x vimdiff \\(gitBase) -- \\(file)");
         assert_eq!(cc().sessions[2].command, REVIEW_CMD);
-        assert_eq!(cc().sessions[2].toolbar_items, vec![ToolbarItem::ModeSwitcher, ToolbarItem::Reload(Some(NavigationShortcuts::reload_default())), ToolbarItem::AutoSendClippingsWhenIdle]);
+        assert_eq!(cc().sessions[2].toolbar_items, vec![ToolbarItem::ModeSwitcher, ToolbarItem::Reload(Some(NavigationShortcuts::reload_default())), ToolbarItem::CodeReviewModelSelector, ToolbarItem::AutoSendClippingsWhenIdle]);
         assert_eq!(cc().sessions[2].mode, Mode::CodeReview);
         // The default shortcuts are iTerm2's serialized form, and each parses back to itself.
         let d = NavigationShortcuts::defaults();
@@ -1275,12 +1310,12 @@ mod tests {
             s.parent_id = Some(claude_code::MAIN.into());
         }
         let mut list = vec![regular.clone()];
-        let mut latches = Latches { shortcuts: true, system_prompt: true, auto_send: true, auto_request: true, diff_mode: false };
+        let mut latches = Latches { shortcuts: true, system_prompt: true, auto_send: true, auto_request: true, diff_mode: false, review_model_selector: true };
         assert!(migrate(&mut list, &mut latches));
         assert_eq!(list[0].sessions[1].mode, Mode::Diff);
         assert!(latches.diff_mode);
         let mut again = vec![regular.clone()];
-        let mut l2 = Latches { diff_mode: true, shortcuts: true, system_prompt: true, auto_send: true, auto_request: true };
+        let mut l2 = Latches { diff_mode: true, shortcuts: true, system_prompt: true, auto_send: true, auto_request: true, review_model_selector: true };
         assert!(!migrate(&mut again, &mut l2));
         assert_eq!(again[0].sessions[1].mode, Mode::Regular);
         // The system prompt argument, templated or resolved and unquoted, in any workgroup.
@@ -1298,7 +1333,7 @@ mod tests {
         assert_eq!(list[0].sessions[1].command, fixed);
         assert_eq!(list[0].sessions[2].command, fixed);
         assert_eq!(list[0].sessions[3].command, other);
-        assert!(latches.shortcuts && latches.diff_mode && latches.system_prompt && latches.auto_send && latches.auto_request);
+        assert!(latches.shortcuts && latches.diff_mode && latches.system_prompt && latches.auto_send && latches.auto_request && latches.review_model_selector);
         // The review peer gains auto-send and the main session auto-request when absent, never twice.
         let mut stripped = regular.clone();
         stripped.sessions[0].toolbar_items = vec![ToolbarItem::ModeSwitcher, ToolbarItem::GitStatus];
@@ -1308,11 +1343,13 @@ mod tests {
         assert!(migrate(&mut list, &mut latches));
         assert_eq!(list[0].sessions[0].toolbar_items.last(), Some(&ToolbarItem::AutoRequestReviewWhenIdle));
         assert_eq!(list[0].sessions[2].toolbar_items.last(), Some(&ToolbarItem::AutoSendClippingsWhenIdle));
+        assert!(list[0].sessions[2].toolbar_items.contains(&ToolbarItem::CodeReviewModelSelector));
         let mut latches = Latches::default();
         assert!(!migrate(&mut list, &mut latches) || latches.shortcuts);
         let count = |items: &[ToolbarItem], k: &str| items.iter().filter(|i| i.kind() == k).count();
         assert_eq!(count(&list[0].sessions[0].toolbar_items, "autoRequestReviewWhenIdle"), 1);
         assert_eq!(count(&list[0].sessions[2].toolbar_items, "autoSendClippingsWhenIdle"), 1);
+        assert_eq!(count(&list[0].sessions[2].toolbar_items, "codeReviewModelSelector"), 1);
         // Navigation with no shortcuts and Reload(None) get the defaults; one shortcut set is left.
         let mut w = wg("nav", vec![session("r", None, Kind::Root), session("p", Some("r"), Kind::Peer)]);
         let one = NavigationShortcuts { back: Some(Shortcut { serialized: BACK.into() }), forward: None, reload: None };
@@ -1325,7 +1362,7 @@ mod tests {
         let mut empty: Vec<Workgroup> = vec![];
         let mut latches = Latches::default();
         assert!(migrate(&mut empty, &mut latches));
-        assert!(latches.shortcuts && latches.diff_mode && latches.system_prompt && latches.auto_send && latches.auto_request);
+        assert!(latches.shortcuts && latches.diff_mode && latches.system_prompt && latches.auto_send && latches.auto_request && latches.review_model_selector);
         assert!(!migrate(&mut empty, &mut latches));
     }
 
@@ -1340,7 +1377,7 @@ mod tests {
         m.save(&mut g);
         assert_eq!(g.string("Workgroups"), "");
         assert!(g.bool("NoSyncWorkgroupShortcutsBackfilled") && g.bool("NoSyncClaudeCodeDiffModeBackfilled") && g.bool("NoSyncClaudeCodeReviewSystemPromptCommandBackfilled"));
-        assert!(g.bool("NoSyncClaudeCodeAutoSendClippingsBackfilled") && g.bool("NoSyncClaudeCodeAutoRequestReviewBackfilled"));
+        assert!(g.bool("NoSyncClaudeCodeAutoSendClippingsBackfilled") && g.bool("NoSyncClaudeCodeAutoRequestReviewBackfilled") && g.bool("NoSyncClaudeCodeReviewModelSelectorBackfilled"));
         let (m2, changed) = Model::load(&g);
         assert!(!changed && m2.workgroups.is_empty());
         // add / replace / remove / get / set_all.
@@ -1712,7 +1749,7 @@ mod tests {
             assert_eq!((row.tab.as_str(), row.kind), ("Stored", crate::schema::Kind::String), "{key}");
             assert_eq!(row.default, Some(toml::Value::String(String::new())));
         }
-        for key in ["NoSyncWorkgroupShortcutsBackfilled", "NoSyncClaudeCodeDiffModeBackfilled", "NoSyncClaudeCodeReviewSystemPromptCommandBackfilled", "NoSyncClaudeCodeAutoSendClippingsBackfilled", "NoSyncClaudeCodeAutoRequestReviewBackfilled"] {
+        for key in ["NoSyncWorkgroupShortcutsBackfilled", "NoSyncClaudeCodeDiffModeBackfilled", "NoSyncClaudeCodeReviewSystemPromptCommandBackfilled", "NoSyncClaudeCodeAutoSendClippingsBackfilled", "NoSyncClaudeCodeAutoRequestReviewBackfilled", "NoSyncClaudeCodeReviewModelSelectorBackfilled"] {
             let row = crate::schema::find_global(key).expect(key);
             assert_eq!((row.tab.as_str(), row.kind), ("Stored", crate::schema::Kind::Bool), "{key}");
             assert_eq!(row.default, Some(toml::Value::Boolean(false)));
@@ -1772,12 +1809,56 @@ mod tests {
 
     #[test]
     fn toggle_setting_never_flips_a_workgroup_key() {
-        for k in [KEY, KEY_IMPORTED, KEY_SHORTCUTS, KEY_DIFF_MODE, KEY_SYSTEM_PROMPT, KEY_AUTO_SEND, KEY_AUTO_REQUEST] {
+        for k in [KEY, KEY_IMPORTED, KEY_SHORTCUTS, KEY_DIFF_MODE, KEY_SYSTEM_PROMPT, KEY_AUTO_SEND, KEY_AUTO_REQUEST, KEY_REVIEW_MODEL_SELECTOR] {
             assert!(!toggle_allowed(k), "{k}");
         }
         assert!(toggle_allowed("QuitWhenAllWindowsClosed"));
         // Both Toggle Setting sites ask: the action and the picker.
         assert!(include_str!("app/actions.rs").contains("crate::workgroup::toggle_allowed(&key)"));
         assert!(include_str!("settings_keys.rs").contains("crate::workgroup::toggle_allowed(&s.key)"));
+    }
+
+    #[test]
+    fn backfill_latch_inserts_model_selector_once() {
+        let legacy_cmd = "claude \\(codeReviewPrompt) --append-system-prompt-file '\\(codeReviewSystemPromptFile)' --settings '\\(iterm2.appBundlePath)/Contents/Resources/code-review-settings.txt'";
+        let mut legacy = claude_code::config();
+        legacy.sessions[2].command = legacy_cmd.into();
+        legacy.sessions[2].toolbar_items = vec![ToolbarItem::ModeSwitcher, ToolbarItem::Reload(None), ToolbarItem::AutoSendClippingsWhenIdle];
+
+        let mut list = vec![legacy.clone()];
+        let mut latches = Latches { shortcuts: true, diff_mode: true, system_prompt: true, auto_send: true, auto_request: true, review_model_selector: false };
+        assert!(migrate(&mut list, &mut latches));
+        assert!(latches.review_model_selector);
+        assert_eq!(
+            list[0].sessions[2].toolbar_items,
+            vec![ToolbarItem::ModeSwitcher, ToolbarItem::Reload(None), ToolbarItem::CodeReviewModelSelector, ToolbarItem::AutoSendClippingsWhenIdle]
+        );
+        assert_eq!(
+            list[0].sessions[2].command,
+            "claude \\(codeReviewModelFlag) \\(codeReviewPrompt) --append-system-prompt-file '\\(codeReviewSystemPromptFile)' --settings '\\(iterm2.appBundlePath)/Contents/Resources/code-review-settings.txt'"
+        );
+        // Idempotent once latched (and even if called directly again on migrated data).
+        assert!(!migrate(&mut list, &mut latches));
+        let mut unlatched = Latches { review_model_selector: false, ..latches };
+        assert!(migrate(&mut list, &mut unlatched), "latch sets even when workgroup is already migrated");
+        assert_eq!(list[0].sessions[2].toolbar_items.iter().filter(|i| matches!(i, ToolbarItem::CodeReviewModelSelector)).count(), 1);
+
+        // Without Reload, appends at end; custom command or explicit --model stays untouched.
+        let mut custom = legacy.clone();
+        custom.sessions[2].command = "my-reviewer \\(codeReviewPrompt)".into();
+        custom.sessions[2].toolbar_items = vec![ToolbarItem::ModeSwitcher];
+        let mut l_custom = vec![custom];
+        let mut lat = Latches { shortcuts: true, diff_mode: true, system_prompt: true, auto_send: true, auto_request: true, review_model_selector: false };
+        assert!(migrate(&mut l_custom, &mut lat));
+        assert_eq!(l_custom[0].sessions[2].command, "my-reviewer \\(codeReviewPrompt)");
+        assert_eq!(l_custom[0].sessions[2].toolbar_items, vec![ToolbarItem::ModeSwitcher, ToolbarItem::CodeReviewModelSelector]);
+
+        let mut with_flag = legacy.clone();
+        with_flag.sessions[2].command = format!("{legacy_cmd} --model sonnet");
+        let mut l_flag = vec![with_flag];
+        let mut lat2 = Latches { shortcuts: true, diff_mode: true, system_prompt: true, auto_send: true, auto_request: true, review_model_selector: false };
+        assert!(migrate(&mut l_flag, &mut lat2));
+        assert_eq!(l_flag[0].sessions[2].command, format!("{legacy_cmd} --model sonnet"));
+        assert!(l_flag[0].sessions[2].toolbar_items.contains(&ToolbarItem::CodeReviewModelSelector));
     }
 }

@@ -233,11 +233,12 @@ const RELOAD: &str = "Reload";
 const GIT_BASE: &str = "Git Base Selector";
 const AUTO_SEND: &str = "Auto-Send Clippings When Idle";
 const AUTO_REQUEST: &str = "Auto-Request Review When Idle";
+const CODE_REVIEW_MODEL: &str = "Code Review Model";
 const USAGE: &str = "AI Usage";
 const SPACER: &str = "Spacer";
 
-/// The picker's order (`WTR:28-64`).
-const REGISTRY: [&str; 10] = [GIT_STATUS, CHANGED_FILES, MODE_SWITCHER, NAVIGATION, RELOAD, GIT_BASE, AUTO_SEND, AUTO_REQUEST, USAGE, SPACER];
+/// The picker's order (`WTR:28-68`).
+const REGISTRY: [&str; 11] = [GIT_STATUS, CHANGED_FILES, MODE_SWITCHER, NAVIGATION, RELOAD, GIT_BASE, AUTO_SEND, AUTO_REQUEST, CODE_REVIEW_MODEL, USAGE, SPACER];
 
 fn base_name(item: &ToolbarItem) -> &'static str {
     match item {
@@ -249,6 +250,7 @@ fn base_name(item: &ToolbarItem) -> &'static str {
         ToolbarItem::GitBaseSelector => GIT_BASE,
         ToolbarItem::AutoSendClippingsWhenIdle => AUTO_SEND,
         ToolbarItem::AutoRequestReviewWhenIdle => AUTO_REQUEST,
+        ToolbarItem::CodeReviewModelSelector => CODE_REVIEW_MODEL,
         ToolbarItem::Usage { .. } => USAGE,
         ToolbarItem::Spacer { .. } => SPACER,
         ToolbarItem::Name => "Name",
@@ -283,7 +285,7 @@ pub fn offered_items(s: &SessionConfig) -> Vec<&'static str> {
         .filter(|n| match *n {
             MODE_SWITCHER => false,
             NAVIGATION | GIT_BASE => has_files,
-            AUTO_SEND => s.mode == Mode::CodeReview,
+            AUTO_SEND | CODE_REVIEW_MODEL => s.mode == Mode::CodeReview,
             AUTO_REQUEST => s.kind == Kind::Root,
             _ => true,
         })
@@ -301,6 +303,7 @@ pub fn default_item(name: &str) -> Option<ToolbarItem> {
         GIT_BASE => ToolbarItem::GitBaseSelector,
         AUTO_SEND => ToolbarItem::AutoSendClippingsWhenIdle,
         AUTO_REQUEST => ToolbarItem::AutoRequestReviewWhenIdle,
+        CODE_REVIEW_MODEL => ToolbarItem::CodeReviewModelSelector,
         USAGE => ToolbarItem::Usage { provider: UsageProvider::AnthropicClaudeCode, command: String::new(), interval_seconds: 60.0 },
         SPACER => ToolbarItem::Spacer { min_width: 4.0, max_width: 4.0 },
         _ => return None,
@@ -601,12 +604,15 @@ mod tests {
         // With a changed-file selector it also gets Navigation Buttons and Git Base Selector.
         peer.toolbar_items = vec![ToolbarItem::ChangedFileSelector];
         assert_eq!(offered_items(&peer), ["Git Status", "Changed File Selector", "Navigation Buttons", "Reload", "Git Base Selector", "AI Usage", "Spacer"]);
-        // Code Review peers get auto-send; only the root gets auto-request.
+        // Code Review peers get auto-send and code review model; only the root gets auto-request.
         let mut review = peer.clone();
         review.mode = Mode::CodeReview;
         assert!(offered_items(&review).contains(&"Auto-Send Clippings When Idle"));
+        assert!(offered_items(&review).contains(&"Code Review Model"));
         assert!(!offered_items(&peer).contains(&"Auto-Send Clippings When Idle"));
+        assert!(!offered_items(&peer).contains(&"Code Review Model"));
         assert!(!offered_items(&review).contains(&"Auto-Request Review When Idle"));
+        assert_eq!(default_item("Code Review Model"), Some(ToolbarItem::CodeReviewModelSelector));
         let root = w.session(claude_code::MAIN).unwrap();
         assert!(offered_items(root).contains(&"Auto-Request Review When Idle"));
         // Labels.

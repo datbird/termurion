@@ -61,6 +61,20 @@ pub(super) struct ReviewWindows {
 
 /// The id prefix of the pulldown's native menu.
 const MENU: &str = "review-prompt:";
+const MODEL_MENU: &str = "workgroup-model:";
+
+/// The model combo box with the keyboard.
+pub(super) struct ModelEdit {
+    pub instance: String,
+    pub pane: PaneId,
+    pub edit: TextEdit,
+}
+
+/// The open code review model dropdown.
+pub(super) struct ModelMenu {
+    pub instance: String,
+    pub rows: Vec<String>,
+}
 
 /// Which toggle of the toolbar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -539,13 +553,14 @@ impl App {
     /// the person's template, `claude.exe` only (a batch target is refused).
     fn review_command(&mut self, instance: &str, config: &str, template: &str, prompt: &str) -> Result<String, String> {
         let base = self.workgroups.get(instance).map(|i| i.git_base.clone()).unwrap_or_else(|| "HEAD".to_string());
+        let model = self.workgroups.get(instance).map(|i| i.code_review_model.clone()).unwrap_or_else(|| cr::default_model_for_new_workgroups(&self.globals));
         let key = crate::ai_prompts::Prompt::CodeReviewSystem.key();
         let stored = self.globals.string(key);
         let system = if stored.is_empty() { crate::ai_prompts::default_text(key).unwrap_or_default().to_string() } else { stored };
         let dir = review_tmp_dir().ok_or("Termurion could not find a local folder for the review's files, so the review did not start.")?;
         let file = self.write_review_file(instance, config, &dir, &system)?;
         let resources = write_review_settings(&dir)?;
-        let made = cr::review_argv(template, prompt, &file, &resources, &base)?;
+        let made = cr::review_argv(template, prompt, &file, &resources, &base, &model)?;
         if made.cut {
             self.banners.set("workgroup", "The prompt was longer than 16 KiB, so only its first 16 KiB was used.");
         }
@@ -656,6 +671,136 @@ impl App {
         self.banners.set("workgroup", text);
         self.mark_state_dirty();
         self.redraw();
+    }
+
+    // --- The model selector ---
+
+    /// Opens the dropdown of `"default"`, presets, and recently typed models.
+    pub(super) fn open_model_menu(&mut self, pane: PaneId, at: super::statusbar_content::MenuAt) {
+        use muda::{Menu, MenuItem};
+        let Some((instance, _)) = self.member_config(pane) else { return };
+        let list = cr::dropdown_models(&cr::model_recents_of(&self.globals));
+        let menu = Menu::new();
+        for (n, m) in list.iter().enumerate() {
+            let _ = menu.append(&MenuItem::with_id(format!("{MODEL_MENU}{n}"), crate::inert_files::display_text(m, 64, false).replace('&', "&&"), true, None));
+        }
+        self.workgroups.model_menu = Some(ModelMenu { instance, rows: list });
+        self.show_menu_at(menu, at);
+    }
+
+    /// Handles a pick from the code review model dropdown.
+    pub(super) fn workgroup_model_picked(&mut self, id: &str) -> bool {
+        let Some(rest) = id.strip_prefix(MODEL_MENU) else { return false };
+        let Some(menu) = self.workgroups.model_menu.take() else { return true };
+        let Some(n) = rest.parse::<usize>().ok() else { return true };
+        if let Some(model) = menu.rows.get(n) {
+            self.code_review_model_committed(&menu.instance, model);
+        }
+        true
+    }
+
+    /// Commits a model pick for `instance`: applies to the next review without restarting any running one.
+    pub(super) fn code_review_model_committed(&mut self, instance: &str, text: &str) {
+        if !cr::model_ok(text) {
+            self.banners.set("workgroup", "That model name is not usable (no control characters, at most 256 characters).");
+            return;
+        }
+        let model = cr::normalize_model(text);
+        let Some(inst) = self.workgroups.get_mut(instance) else { return };
+        if inst.code_review_model == model {
+            return;
+        }
+        inst.code_review_model = model.clone();
+        cr::record_model_recent(&mut self.globals, &model);
+        self.save_globals();
+        self.mark_state_dirty();
+        self.redraw();
+    }
+
+    /// Toggles `WorkgroupCodeReviewDefaultModel` via the star button, committing any pending edit first.
+    pub(super) fn toggle_default_code_review_model(&mut self, pane: PaneId) {
+        if self.workgroups.model_edit.is_some() {
+            self.model_field_blur(false);
+        }
+        let Some((instance, _)) = self.member_config(pane) else { return };
+        let Some(current) = self.workgroups.get(&instance).map(|i| i.code_review_model.clone()) else { return };
+        let saved_default = cr::default_model_for_new_workgroups(&self.globals);
+        if !cr::star_is_enabled(&current, &saved_default) {
+            return;
+        }
+        let next = if current == saved_default { cr::DEFAULT_MODEL } else { current.as_str() };
+        cr::set_default_model_for_new_workgroups(&mut self.globals, next);
+        self.save_globals();
+        self.redraw();
+    }
+
+    /// Gives the model combo box keyboard focus with its text selected.
+    pub(super) fn model_field_focus(&mut self, pane: PaneId) {
+        let Some((instance, _)) = self.member_config(pane) else { return };
+        let Some(model) = self.workgroups.get(&instance).map(|i| i.code_review_model.clone()) else { return };
+        if let Some(t) = self.tabs.get_mut(self.active) {
+            t.set_focused(pane);
+        }
+        let mut edit = TextEdit::default();
+        edit.load(&model);
+        edit.anchor = Some(0);
+        self.workgroups.model_edit = Some(ModelEdit { instance, pane, edit });
+        self.redraw();
+    }
+
+    /// Releases keyboard focus on the model combo box, committing unless `cancel`.
+    pub(super) fn model_field_blur(&mut self, cancel: bool) {
+        let Some(e) = self.workgroups.model_edit.take() else { return };
+        if !cancel {
+            self.code_review_model_committed(&e.instance, &e.edit.text);
+        }
+        self.redraw();
+    }
+
+    /// Handles keys while the model combo box has keyboard focus.
+    pub(super) fn model_field_key(&mut self, ev: &KeyEvent) -> bool {
+        use winit::keyboard::{Key as WKey, NamedKey};
+        let Some(e) = self.workgroups.model_edit.as_ref() else { return false };
+        if self.focused_id() != Some(e.pane) {
+            return false;
+        }
+        if ev.state != ElementState::Pressed || super::toolbelt_tools_ui::is_modifier(&ev.logical_key) {
+            return true;
+        }
+        let mods = self.mods;
+        let plain = !(mods.ctrl || mods.alt || mods.cmd);
+        match &ev.logical_key {
+            WKey::Named(NamedKey::Escape) if plain => {
+                self.model_field_blur(true);
+                return true;
+            }
+            WKey::Named(NamedKey::Enter | NamedKey::Tab) if plain => {
+                self.model_field_blur(false);
+                return true;
+            }
+            _ => {}
+        }
+        let Some((key, ctrl, alt)) = super::toolbelt_more_ui::edit_key(&ev.logical_key, ev.text.as_deref(), mods) else { return plain };
+        if matches!(key, EditKey::Enter | EditKey::Up | EditKey::Down | EditKey::PageUp | EditKey::PageDown) || !crate::text_edit::takes(ctrl, alt, mods.cmd, &key) {
+            return false;
+        }
+        let one = |t: &str| crate::inert_files::display_text(t, cr::MAX_MODEL_RECENT_LEN, false);
+        let key = match self.with_clipboard_text(key) {
+            EditKey::Paste(t) => EditKey::Paste(one(&t)),
+            EditKey::Text(t) => EditKey::Text(one(&t)),
+            k => k,
+        };
+        let cw = self.cell().0;
+        let shift = mods.shift;
+        let measure = move |t: &str| unicode_width::UnicodeWidthStr::width(t) as f32 * cw;
+        if let Some(e) = self.workgroups.model_edit.as_mut() {
+            let lines = crate::text_edit::wrap(&e.edit.text, 1.0e9, &measure);
+            if let crate::text_edit::EditOut::Copied(t) = e.edit.key(key, shift, &lines, &measure) {
+                self.set_clipboard_text(t);
+            }
+        }
+        self.redraw();
+        true
     }
 
     // --- The idle transitions ---

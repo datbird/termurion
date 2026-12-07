@@ -196,6 +196,7 @@ impl App {
                 workgroup_id: w.unique_identifier.clone(),
                 instance_id: inst.id.clone(),
                 git_base: inst.git_base.clone(),
+                code_review_model: Some(inst.code_review_model.clone()),
                 leader_id: w.root()?.unique_identifier.clone(),
                 anchor_id: anchor.clone(),
                 members,
@@ -452,6 +453,7 @@ impl App {
             active: plan.active.clone(),
             non_peers: Vec::new(),
             git_base: plan.git_base.clone(),
+            code_review_model: plan.code_review_model.clone().unwrap_or_else(|| crate::code_review::default_model_for_new_workgroups(&self.globals)),
             provenance: run::RESTORED_PROVENANCE.to_string(),
             leader_title: None,
             group_before: None,
@@ -757,7 +759,7 @@ mod tests {
 
     fn descriptor() -> wr::Descriptor {
         wr::Descriptor::from_value(
-            &wr::Descriptor { workgroup_id: "W".into(), instance_id: String::new(), git_base: "HEAD".into(), leader_id: "MAIN".into(), anchor_id: "MAIN".into(), members: Vec::new(), member_guids: vec!["B1".into()], non_peer_children: vec![wr::Child { config_id: "SPLIT".into(), guid: "C1".into() }], anchor_pending: false, approval: None }
+            &wr::Descriptor { workgroup_id: "W".into(), instance_id: String::new(), git_base: "HEAD".into(), code_review_model: None, leader_id: "MAIN".into(), anchor_id: "MAIN".into(), members: Vec::new(), member_guids: vec!["B1".into()], non_peer_children: vec![wr::Child { config_id: "SPLIT".into(), guid: "C1".into() }], anchor_pending: false, approval: None }
                 .to_value(),
         )
         .unwrap()

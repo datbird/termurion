@@ -1110,7 +1110,7 @@ impl App {
         if self.tab_menu_picked(id, event_loop) {
             return;
         }
-        if self.tray_picked(id) || self.view_tab_color_picked(id) || self.transfer_picked(id) || self.trigger_item_picked(id) || self.buried_picked(id) || self.script_picked(id) || self.workgroup_picked(id) || self.workgroup_file_picked(id) {
+        if self.tray_picked(id) || self.view_tab_color_picked(id) || self.transfer_picked(id) || self.trigger_item_picked(id) || self.buried_picked(id) || self.script_picked(id) || self.workgroup_picked(id) || self.workgroup_file_picked(id) || self.workgroup_model_picked(id) {
             return;
         }
         if self.review_menu_picked(id, event_loop) {

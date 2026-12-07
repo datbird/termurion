@@ -41,6 +41,9 @@ const GLYPH_CHEVRON: char = '\u{E70D}';
 /// The auto-send toggle (Send) and the auto-request toggle (Review), in Segoe Fluent Icons.
 const GLYPH_SEND: char = '\u{E724}';
 const GLYPH_REVIEW: char = '\u{E7C3}';
+/// Filled and outline stars for the code review model default button.
+const GLYPH_STAR_FILL: char = '\u{2605}';
+const GLYPH_STAR_OUTLINE: char = '\u{2606}';
 /// A usage row's text size against the terminal font, and a bar's height in points (`WUT`: 5).
 const USAGE_TEXT: f32 = 0.8;
 const BAR_H: f32 = 5.0;
@@ -91,6 +94,8 @@ enum View {
     Toggle { which: Toggle, on: bool, enabled: bool },
     /// The base field: its text (or the edit's), and the chevron's rectangle.
     Base { text: String, editing: bool, chevron: Rect },
+    /// The code review model combo box + star button.
+    Model { text: String, editing: bool, field: Rect, chevron: Rect, star: Rect, is_default: bool, star_enabled: bool },
 }
 
 struct Laid {
@@ -108,6 +113,9 @@ enum Click {
     Nav(Nav),
     BaseField,
     BaseChevron(Rect),
+    ModelField,
+    ModelChevron(Rect),
+    ModelStar,
     Nothing,
 }
 
@@ -149,6 +157,40 @@ fn outline(frame: &mut scene::Frame, r: Rect, color: Rgb, s: f32) {
     }
 }
 
+/// Shared combo-box field + selection/caret + dropdown chevron for `Base` and `Model`.
+#[allow(clippy::too_many_arguments)]
+fn draw_combo_field(
+    frame: &mut scene::Frame,
+    field: Rect,
+    chevron: Rect,
+    text: &str,
+    edit: Option<&crate::text_edit::TextEdit>,
+    fg: Rgb,
+    dim: Rgb,
+    line: Rgb,
+    selected: Rgb,
+    cw: f32,
+    ch: f32,
+    s: f32,
+) {
+    use scene::{Quad, Span, TextRow};
+    let span = |text: String, color: Rgb, icon: bool| Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect| TextRow { x, y, spans: spans.into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE };
+    outline(frame, field, if edit.is_some() { fg } else { line }, s);
+    let text_clip = Rect { w: (field.w - chevron.w).max(0.0), ..field };
+    let ty = field.y + (field.h - ch) / 2.0;
+    if let Some(e) = edit {
+        let caret_x = width_of(&text[..e.caret.min(text.len())], cw) * s;
+        if let Some(sel) = e.selection().filter(|sel| sel.end <= text.len()) {
+            let (a, b) = (width_of(&text[..sel.start], cw) * s, width_of(&text[..sel.end], cw) * s);
+            frame.quads.push(Quad { rect: Rect { x: field.x + 6.0 * s + a, y: ty, w: b - a, h: ch }, color: scene::rgba(selected, 1.0) });
+        }
+        frame.quads.push(Quad { rect: Rect { x: field.x + 6.0 * s + caret_x, y: ty, w: s.max(1.0), h: ch }, color: scene::rgba(fg, 1.0) });
+    }
+    frame.rows.push(row(field.x + 6.0 * s, ty, vec![span(text.to_string(), fg, false)], text_clip));
+    frame.rows.push(row(chevron.x + (chevron.w - cw) / 2.0, ty, vec![span(GLYPH_CHEVRON.to_string(), dim, true)], chevron));
+}
+
 impl App {
     /// Whether the pane wears a session toolbar: a shown member of a workgroup. A tmux pane is never a
     /// member (P6), and a hidden peer is in no layout, so none asks.
@@ -169,9 +211,9 @@ impl App {
         Some(Plan { items, name: wt::shown_text(&cfg.display_name) })
     }
 
-    /// The items this task draws; the rest are Tasks 6 and 7.
+    /// The items this task draws.
     fn drawn(item: &ToolbarItem) -> bool {
-        matches!(item, ToolbarItem::Name | ToolbarItem::ModeSwitcher | ToolbarItem::Reload(_) | ToolbarItem::Spacer { .. } | ToolbarItem::Usage { .. } | ToolbarItem::GitStatus | ToolbarItem::ChangedFileSelector | ToolbarItem::Navigation(_) | ToolbarItem::GitBaseSelector | ToolbarItem::AutoSendClippingsWhenIdle | ToolbarItem::AutoRequestReviewWhenIdle)
+        matches!(item, ToolbarItem::Name | ToolbarItem::ModeSwitcher | ToolbarItem::Reload(_) | ToolbarItem::Spacer { .. } | ToolbarItem::Usage { .. } | ToolbarItem::GitStatus | ToolbarItem::ChangedFileSelector | ToolbarItem::Navigation(_) | ToolbarItem::GitBaseSelector | ToolbarItem::AutoSendClippingsWhenIdle | ToolbarItem::AutoRequestReviewWhenIdle | ToolbarItem::CodeReviewModelSelector)
     }
 
     /// Whether member `config` of instance `inst` is busy (an agent working): the reported state.
@@ -261,6 +303,19 @@ impl App {
                     let text = if editing { self.workgroups.base_edit.as_ref().map(|e| e.edit.text.clone()).unwrap_or_default() } else { wt::shown_text(&inst.git_base) };
                     (((width_of(&text, cw) + 48.0).clamp(80.0, 400.0), None), View::Base { text, editing, chevron: ZERO })
                 }
+                ToolbarItem::CodeReviewModelSelector => {
+                    use crate::code_review as cr;
+                    let editing = self.workgroups.model_edit.as_ref().is_some_and(|e| e.pane == pane);
+                    let text = if editing { self.workgroups.model_edit.as_ref().map(|e| e.edit.text.clone()).unwrap_or_default() } else { wt::shown_text(&inst.code_review_model) };
+                    let dropdown = cr::dropdown_models(&cr::model_recents_of(&self.globals));
+                    let max_w = dropdown.iter().map(|m| width_of(m, cw)).fold(width_of(&text, cw), f32::max);
+                    let field_w = (max_w + 48.0).clamp(80.0, 400.0);
+                    let saved_default = cr::default_model_for_new_workgroups(&self.globals);
+                    let live = if editing { cr::normalize_model(&text) } else { inst.code_review_model.clone() };
+                    let is_default = inst.code_review_model == saved_default;
+                    let star_enabled = cr::star_is_enabled(&live, &saved_default);
+                    ((field_w + 4.0 + BUTTON_W, None), View::Model { text, editing, field: ZERO, chevron: ZERO, star: ZERO, is_default, star_enabled })
+                }
             };
             widths.push(w);
             views.push(view);
@@ -301,6 +356,16 @@ impl App {
                     View::Base { chevron, .. } => {
                         let w = (20.0 * s).min(rect.w);
                         *chevron = Rect { x: rect.x + rect.w - w, w, ..rect };
+                    }
+                    View::Model { field, chevron, star, .. } => {
+                        let star_w = (BUTTON_W * s).min(rect.w);
+                        let spacing = 4.0 * s;
+                        let field_w = (rect.w - star_w - spacing).max(0.0);
+                        *field = Rect { x: rect.x, w: field_w, ..rect };
+                        let chev_w = (20.0 * s).min(field_w);
+                        *chevron = Rect { x: field.x + field.w - chev_w, w: chev_w, ..*field };
+                        let sx = (field.x + field_w + spacing).min(rect.x + rect.w);
+                        *star = Rect { x: sx, w: (rect.x + rect.w - sx).max(0.0), ..rect };
                     }
                     _ => {}
                 }
@@ -388,20 +453,22 @@ impl App {
                         frame.rows.push(row(r.x + (r.w - cw) / 2.0, centered_y(r, ch), vec![span(glyph.to_string(), color, true)], r, 1.0));
                     }
                     View::Base { text, editing, chevron } => {
-                        outline(frame, r, if *editing { fg } else { line }, s);
-                        let field = Rect { w: (r.w - chevron.w).max(0.0), ..r };
-                        let ty = centered_y(r, ch);
-                        if *editing
-                            && let Some(e) = self.workgroups.base_edit.as_ref() {
-                                let caret_x = width_of(&text[..e.edit.caret.min(text.len())], cw) * s;
-                                if let Some(sel) = e.edit.selection().filter(|sel| sel.end <= text.len()) {
-                                    let (a, b) = (width_of(&text[..sel.start], cw) * s, width_of(&text[..sel.end], cw) * s);
-                                    frame.quads.push(Quad { rect: Rect { x: r.x + 6.0 * s + a, y: ty, w: b - a, h: ch }, color: scene::rgba(selected, 1.0) });
-                                }
-                                frame.quads.push(Quad { rect: Rect { x: r.x + 6.0 * s + caret_x, y: ty, w: s.max(1.0), h: ch }, color: scene::rgba(fg, 1.0) });
-                            }
-                        frame.rows.push(row(r.x + 6.0 * s, ty, vec![span(text.clone(), fg, false)], field, 1.0));
-                        frame.rows.push(row(chevron.x + (chevron.w - cw) / 2.0, ty, vec![span(GLYPH_CHEVRON.to_string(), dim, true)], *chevron, 1.0));
+                        let edit = editing.then(|| self.workgroups.base_edit.as_ref().map(|e| &e.edit)).flatten();
+                        draw_combo_field(frame, r, *chevron, text, edit, fg, dim, line, selected, cw, ch, s);
+                    }
+                    View::Model { text, editing, field, chevron, star, is_default, star_enabled } => {
+                        let edit = editing.then(|| self.workgroups.model_edit.as_ref().map(|e| &e.edit)).flatten();
+                        draw_combo_field(frame, *field, *chevron, text, edit, fg, dim, line, selected, cw, ch, s);
+                        let star_glyph = if *is_default { GLYPH_STAR_FILL } else { GLYPH_STAR_OUTLINE };
+                        let star_color = if !*star_enabled {
+                            rgb_mix(bg, fg, 0.3)
+                        } else if *is_default {
+                            scene::LIST_SELECTED
+                        } else {
+                            dim
+                        };
+                        let sw = width_of(&star_glyph.to_string(), cw);
+                        frame.rows.push(row(star.x + (star.w - sw) / 2.0, centered_y(*star, ch), vec![span(star_glyph.to_string(), star_color, false)], *star, 1.0));
                     }
                     View::Usage(key) => {
                         let report = usage.and_then(|u| u.get(key)).and_then(|u| u.report.as_ref());
@@ -467,10 +534,43 @@ impl App {
                     }
                 }
                 View::Base { chevron, .. } => if chevron.contains(x, y) { Click::BaseChevron(l.rect) } else { Click::BaseField },
+                View::Model { field, chevron, star, .. } => {
+                    if star.contains(x, y) {
+                        Click::ModelStar
+                    } else if chevron.contains(x, y) {
+                        Click::ModelChevron(field)
+                    } else if field.contains(x, y) {
+                        Click::ModelField
+                    } else {
+                        Click::Nothing
+                    }
+                }
                 View::Git(_) | View::Name(_) | View::Spacer => Click::Nothing,
             };
         }
         Click::Nothing
+    }
+
+    /// The tooltip under `(x, y)` on a member's session toolbar, if any.
+    pub(super) fn workgroup_toolbar_tip(&self, x: f32, y: f32) -> Option<String> {
+        if self.workgroups.is_empty() {
+            return None;
+        }
+        let pane = self.workgroup_toolbar_at(x, y)?;
+        let (_, strip) = self.toolbar_strips().into_iter().find(|(id, _)| *id == pane)?;
+        let inst = self.workgroup_of(pane)?;
+        for l in self.toolbar_laid(pane, strip, self.pane_cell(pane)) {
+            if let View::Model { field, star, .. } = l.view {
+                if star.contains(x, y) {
+                    let saved = crate::code_review::default_model_for_new_workgroups(&self.globals);
+                    return Some(crate::code_review::star_tooltip(&wt::shown_text(&inst.code_review_model), &saved));
+                }
+                if field.contains(x, y) {
+                    return Some(crate::code_review::MODEL_TOOLTIP.to_string());
+                }
+            }
+        }
+        None
     }
 
     /// A right press on a member's strip (`provideMenu`, `iTermSessionToolbarView.swift:925-942`): over the git
@@ -499,9 +599,12 @@ impl App {
             return false;
         }
         let click = self.toolbar_click(pane, x, y);
-        // A press anywhere but the base field ends its editing, and commits (`controlTextDidEndEditing`).
+        // A press anywhere but a field ends its editing, and commits (`controlTextDidEndEditing`).
         if !matches!(click, Click::BaseField) && self.workgroups.base_edit.is_some() {
             self.base_field_blur(false);
+        }
+        if !matches!(click, Click::ModelField) && self.workgroups.model_edit.is_some() {
+            self.model_field_blur(false);
         }
         let at = |r: Rect| super::statusbar_content::MenuAt { x: r.x, y: r.y + r.h, above: false };
         let member = self.member_config(pane);
@@ -514,6 +617,13 @@ impl App {
                     self.base_field_focus(pane);
                 }
             }
+            Click::ModelChevron(r) => self.open_model_menu(pane, at(r)),
+            Click::ModelField => {
+                if self.workgroups.model_edit.as_ref().is_none_or(|e| e.pane != pane) {
+                    self.model_field_focus(pane);
+                }
+            }
+            Click::ModelStar => self.toggle_default_code_review_model(pane),
             Click::Nav(action) => {
                 if let Some((instance, owner)) = member {
                     self.navigation(&instance, &owner, action);

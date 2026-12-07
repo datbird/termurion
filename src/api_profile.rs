@@ -316,7 +316,7 @@ mod tests {
     fn workgroup_settings_are_refused() {
         // A script must not write the workgroups (their commands run) or the marks and latches
         // that go with them (13y1 Task 1 fix round 1).
-        for key in ["Workgroups", "WorkgroupsImported", "NoSyncWorkgroupShortcutsBackfilled", "NoSyncClaudeCodeDiffModeBackfilled", "NoSyncClaudeCodeReviewSystemPromptCommandBackfilled", "NoSyncClaudeCodeAutoSendClippingsBackfilled", "NoSyncClaudeCodeAutoRequestReviewBackfilled"] {
+        for key in ["Workgroups", "WorkgroupsImported", "NoSyncWorkgroupShortcutsBackfilled", "NoSyncClaudeCodeDiffModeBackfilled", "NoSyncClaudeCodeReviewSystemPromptCommandBackfilled", "NoSyncClaudeCodeAutoSendClippingsBackfilled", "NoSyncClaudeCodeAutoRequestReviewBackfilled", "NoSyncClaudeCodeReviewModelSelectorBackfilled"] {
             assert!(refused(key), "{key}");
         }
     }

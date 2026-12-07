@@ -31,6 +31,115 @@ pub const DEFAULT_NAME: &str = "Default";
 pub const KEY: &str = "CodeReviewSavedPrompts";
 pub const LAST_KEY: &str = "NoSyncCodeReviewLastSelectedPromptUUID";
 
+/// Model picker constants and keys (`WorkgroupCodeReviewModelSelectorItem.swift`).
+pub const DEFAULT_MODEL: &str = "default";
+pub const MODEL_PRESETS: &[&str] = &["fable", "opus", "sonnet", "haiku"];
+pub const DEFAULT_MODEL_KEY: &str = "WorkgroupCodeReviewDefaultModel";
+pub const MODEL_RECENTS_KEY: &str = "NoSyncWorkgroupCodeReviewModelRecents";
+pub const MAX_MODEL_RECENTS: usize = 16;
+pub const MAX_MODEL_RECENT_LEN: usize = 200;
+pub const MAX_MODEL_LEN: usize = 256;
+pub const MODEL_TOOLTIP: &str = "Model for the next code review";
+pub const STAR_ACCESSIBILITY_LABEL: &str = "Default model for new workgroups";
+
+pub fn model_ok(model: &str) -> bool {
+    let t = model.trim();
+    !t.contains('\0') && !t.chars().any(char::is_control) && t.chars().count() <= MAX_MODEL_LEN
+}
+
+pub fn normalize_model(text: &str) -> String {
+    let t = text.trim();
+    if t.is_empty() { DEFAULT_MODEL.to_string() } else { t.to_string() }
+}
+
+/// Separate OS argv tokens for `\(codeReviewModelFlag)`: empty for `"default"` or blank,
+/// otherwise `["--model", trimmed]`.
+pub fn model_flag_args(model: &str) -> Vec<String> {
+    let t = model.trim();
+    if t.is_empty() || t == DEFAULT_MODEL {
+        Vec::new()
+    } else {
+        vec!["--model".to_string(), t.to_string()]
+    }
+}
+
+/// Persisted recents with `committed` moved to the front: skips `"default"`, presets, blanks,
+/// and entries over `MAX_MODEL_RECENT_LEN`.
+pub fn model_recents(saved: &[String], committed: &str, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = saved
+        .iter()
+        .filter(|s| !s.is_empty() && s.chars().count() <= MAX_MODEL_RECENT_LEN)
+        .cloned()
+        .collect();
+    let t = committed.trim();
+    if !t.is_empty() && t != DEFAULT_MODEL && !MODEL_PRESETS.contains(&t) && t.chars().count() <= MAX_MODEL_RECENT_LEN {
+        out.retain(|s| s != t);
+        out.insert(0, t.to_string());
+    }
+    out.truncate(max);
+    out
+}
+
+pub fn model_recents_of(g: &crate::globals::Globals) -> Vec<String> {
+    g.get(MODEL_RECENTS_KEY)
+        .and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()))
+        .unwrap_or_default()
+}
+
+pub fn record_model_recent(g: &mut crate::globals::Globals, committed: &str) {
+    let t = committed.trim();
+    if t.is_empty() || t == DEFAULT_MODEL || MODEL_PRESETS.contains(&t) || t.chars().count() > MAX_MODEL_RECENT_LEN {
+        return;
+    }
+    let saved = model_recents_of(g);
+    let next = model_recents(&saved, t, MAX_MODEL_RECENTS);
+    g.set(MODEL_RECENTS_KEY, toml::Value::Array(next.into_iter().map(toml::Value::String).collect()));
+}
+
+/// Dropdown entries: `"default"`, presets, then recents not in fixed entries.
+pub fn dropdown_models(saved: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(1 + MODEL_PRESETS.len() + saved.len());
+    out.push(DEFAULT_MODEL.to_string());
+    for p in MODEL_PRESETS {
+        out.push((*p).to_string());
+    }
+    for entry in model_recents(saved, "", MAX_MODEL_RECENTS) {
+        if entry != DEFAULT_MODEL && !MODEL_PRESETS.contains(&entry.as_str()) {
+            out.push(entry);
+        }
+    }
+    out
+}
+
+pub fn default_model_for_new_workgroups(g: &crate::globals::Globals) -> String {
+    let saved = g.string(DEFAULT_MODEL_KEY);
+    let trimmed = saved.trim();
+    if trimmed.is_empty() { DEFAULT_MODEL.to_string() } else { trimmed.to_string() }
+}
+
+pub fn set_default_model_for_new_workgroups(g: &mut crate::globals::Globals, model: &str) {
+    let t = model.trim();
+    if t.is_empty() || t == DEFAULT_MODEL {
+        g.unset(DEFAULT_MODEL_KEY);
+    } else {
+        g.set(DEFAULT_MODEL_KEY, toml::Value::String(t.to_string()));
+    }
+}
+
+pub fn star_is_enabled(live_current: &str, saved_default: &str) -> bool {
+    !(live_current == DEFAULT_MODEL && saved_default == DEFAULT_MODEL)
+}
+
+pub fn star_tooltip(committed: &str, saved_default: &str) -> String {
+    if committed != saved_default {
+        format!("Use \u{201c}{committed}\u{201d} for code reviews in new workgroups")
+    } else if saved_default == DEFAULT_MODEL {
+        "New workgroups use Claude\u{2019}s default model".to_string()
+    } else {
+        format!("New workgroups use \u{201c}{committed}\u{201d}. Click to use Claude\u{2019}s default model instead.")
+    }
+}
+
 /// P10: the write point's bounds.
 pub const MAX_PROMPTS: usize = 64;
 pub const MAX_NAME: usize = 128;
@@ -209,7 +318,7 @@ fn template_words(template: &str) -> Vec<String> {
 
 /// One word with its expressions put in, left to right in one pass (a value is never scanned again).
 /// Returns the text and whether the word began with the prompt.
-fn expand_word(word: &str, prompt: &str, system_prompt_file: &Path, resources: &Path, base: &str) -> Result<(String, bool), String> {
+fn expand_word(word: &str, prompt: &str, system_prompt_file: &Path, resources: &Path, base: &str, model: &str) -> Result<(String, bool), String> {
     const BUNDLE: &str = "iterm2.appBundlePath)/Contents/Resources";
     let mut out = String::new();
     let mut rest = word;
@@ -220,6 +329,12 @@ fn expand_word(word: &str, prompt: &str, system_prompt_file: &Path, resources: &
         if let Some(r) = after.strip_prefix("codeReviewPrompt)") {
             starts_with_prompt |= out.is_empty();
             out.push_str(prompt);
+            rest = r;
+        } else if let Some(r) = after.strip_prefix("codeReviewModelFlag)") {
+            if !model_ok(model) {
+                return Err("The model for this review is not a usable name, so nothing started.".to_string());
+            }
+            out.push_str(&model_flag_args(model).join(" "));
             rest = r;
         } else if let Some(r) = after.strip_prefix("codeReviewSystemPromptFile)") {
             out.push_str(&system_prompt_file.to_string_lossy());
@@ -251,7 +366,7 @@ fn expand_word(word: &str, prompt: &str, system_prompt_file: &Path, resources: &
 /// first, each value put inside its own word. The prompt is one argument (a prompt that starts with a dash
 /// gets a leading space so it can never be read as an option), the paths are exactly the paths. The program
 /// is the first word and is never an expression. An error is the banner text and nothing starts.
-pub fn review_argv(template: &str, prompt: &str, system_prompt_file: &Path, resources: &Path, base: &str) -> Result<ReviewArgv, String> {
+pub fn review_argv(template: &str, prompt: &str, system_prompt_file: &Path, resources: &Path, base: &str, model: &str) -> Result<ReviewArgv, String> {
     let words = template_words(template);
     let Some(program) = words.first() else { return Err("This member has no command to run.".to_string()) };
     if program.contains("\\(") {
@@ -260,7 +375,14 @@ pub fn review_argv(template: &str, prompt: &str, system_prompt_file: &Path, reso
     let (prompt, cut) = prepare_prompt(prompt)?;
     let mut argv = vec![program.clone()];
     for w in &words[1..] {
-        let (mut text, starts) = expand_word(w, &prompt, system_prompt_file, resources, base)?;
+        if w == "\\(codeReviewModelFlag)" {
+            if !model_ok(model) {
+                return Err("The model for this review is not a usable name, so nothing started.".to_string());
+            }
+            argv.extend(model_flag_args(model));
+            continue;
+        }
+        let (mut text, starts) = expand_word(w, &prompt, system_prompt_file, resources, base, model)?;
         if starts && text.starts_with('-') {
             text.insert(0, ' ');
         }
@@ -535,10 +657,10 @@ mod tests {
     use crate::workgroup::Mode;
     use std::path::Path;
 
-    const REVIEW: &str = "claude \\(codeReviewPrompt) --append-system-prompt-file '\\(codeReviewSystemPromptFile)' --settings '\\(iterm2.appBundlePath)/Contents/Resources/code-review-settings.txt'";
+    const REVIEW: &str = "claude \\(codeReviewModelFlag) \\(codeReviewPrompt) --append-system-prompt-file '\\(codeReviewSystemPromptFile)' --settings '\\(iterm2.appBundlePath)/Contents/Resources/code-review-settings.txt'";
 
     fn argv(prompt: &str) -> Result<ReviewArgv, String> {
-        review_argv(REVIEW, prompt, Path::new(r"C:\T\p.txt"), Path::new(r"C:\Termurion\resources"), "HEAD")
+        review_argv(REVIEW, prompt, Path::new(r"C:\T\p.txt"), Path::new(r"C:\Termurion\resources"), "HEAD", DEFAULT_MODEL)
     }
 
     /// Review Focus 6 (B5): the command is an argument vector, and the texts are iTerm2's.
@@ -589,15 +711,15 @@ mod tests {
         assert_eq!(argv(&long).unwrap().argv[1].chars().count(), MAX_PROMPT_CHARS);
         assert!(argv(&long).unwrap().cut);
         // A template with an expression this task does not run, or an expression as the program, is refused.
-        let bad = |t: &str| review_argv(t, "p", Path::new(r"C:\T\p.txt"), Path::new(r"C:\R"), "HEAD").is_err();
+        let bad = |t: &str| review_argv(t, "p", Path::new(r"C:\T\p.txt"), Path::new(r"C:\R"), "HEAD", DEFAULT_MODEL).is_err();
         assert!(bad("claude \\(other)"));
         assert!(bad("\\(codeReviewPrompt) x"));
         assert!(bad(""));
         // The prompt as a value inside a longer token stays inside it.
-        let r = review_argv("claude --prompt=\\(codeReviewPrompt) --gitbase \\(gitBase)", "--x y", Path::new(r"C:\T\p.txt"), Path::new(r"C:\R"), "main").unwrap();
+        let r = review_argv("claude --prompt=\\(codeReviewPrompt) --gitbase \\(gitBase)", "--x y", Path::new(r"C:\T\p.txt"), Path::new(r"C:\R"), "main", DEFAULT_MODEL).unwrap();
         assert_eq!(r.argv, ["claude", "--prompt=--x y", "--gitbase", "main"]);
         // A base that is an option is refused.
-        assert!(review_argv("claude \\(gitBase)", "p", Path::new(r"C:\T\p.txt"), Path::new(r"C:\R"), "--evil").is_err());
+        assert!(review_argv("claude \\(gitBase)", "p", Path::new(r"C:\T\p.txt"), Path::new(r"C:\R"), "--evil", DEFAULT_MODEL).is_err());
         // The whole line must fit CreateProcess.
         assert!(!line_fits(&"x".repeat(40_000)));
         assert!(line_fits("claude x"));
@@ -914,5 +1036,67 @@ mod tests {
         let two = vec![SavedPrompt { uuid: "A".into(), name: "A".into(), text: "ta".into() }, SavedPrompt { uuid: "B".into(), name: "B".into(), text: "tb".into() }];
         assert_eq!(crate::orch::prompt_vars(&two, Some("B")), [("default_code_review_prompt", "tb".to_string()), ("saved_prompt_names", "  - A\n  - B".to_string())]);
         assert_eq!(crate::orch::prompt_vars(&[], None), [("default_code_review_prompt", String::new()), ("saved_prompt_names", "(none saved)".to_string())]);
+    }
+
+    #[test]
+    fn the_picker_lists_upstreams_models() {
+        assert_eq!(DEFAULT_MODEL, "default");
+        assert_eq!(MODEL_PRESETS, ["fable", "opus", "sonnet", "haiku"]);
+        assert_eq!(MODEL_TOOLTIP, "Model for the next code review");
+        assert_eq!(
+            dropdown_models(&["claude-opus-4-6".into(), "opus".into(), "default".into(), "my-model".into()]),
+            ["default", "fable", "opus", "sonnet", "haiku", "claude-opus-4-6", "my-model"]
+        );
+        // Recents cap at 16 and 200 chars, exclude default and presets, dedupe newest first.
+        let long = "x".repeat(201);
+        assert_eq!(model_recents(&[], &long, MAX_MODEL_RECENTS), Vec::<String>::new());
+        assert_eq!(model_recents(&[], "opus", MAX_MODEL_RECENTS), Vec::<String>::new());
+        assert_eq!(model_recents(&[], "default", MAX_MODEL_RECENTS), Vec::<String>::new());
+        let many: Vec<String> = (0..20).map(|i| format!("m{i}")).collect();
+        let recents = model_recents(&many, "m19", MAX_MODEL_RECENTS);
+        assert_eq!(recents.len(), 16);
+        assert_eq!(recents[0], "m19");
+        // Star tooltips match WorkgroupCodeReviewModelSelectorItem.swift verbatim.
+        assert_eq!(star_tooltip("opus", "default"), "Use \u{201c}opus\u{201d} for code reviews in new workgroups");
+        assert_eq!(star_tooltip("default", "default"), "New workgroups use Claude\u{2019}s default model");
+        assert_eq!(star_tooltip("sonnet", "sonnet"), "New workgroups use \u{201c}sonnet\u{201d}. Click to use Claude\u{2019}s default model instead.");
+    }
+
+    #[test]
+    fn a_typed_model_is_used_next_review() {
+        assert_eq!(model_flag_args("default"), Vec::<String>::new());
+        assert_eq!(model_flag_args(""), Vec::<String>::new());
+        assert_eq!(model_flag_args("   "), Vec::<String>::new());
+        assert_eq!(model_flag_args("opus"), vec!["--model", "opus"]);
+        assert_eq!(model_flag_args(" a'b;c "), vec!["--model", "a'b;c"]);
+
+        let tmpl = "claude \\(codeReviewModelFlag) \\(codeReviewPrompt) --append-system-prompt-file '\\(codeReviewSystemPromptFile)' --settings '\\(iterm2.appBundlePath)/Contents/Resources/code-review-settings.txt'";
+        let def = review_argv(tmpl, "check tests", Path::new(r"C:\T\p.txt"), Path::new(r"C:\Termurion\resources"), "HEAD", "default").unwrap();
+        assert_eq!(def.argv, ["claude", "check tests", "--append-system-prompt-file", r"C:\T\p.txt", "--settings", r"C:\Termurion\resources\code-review-settings.txt"]);
+        let blank = review_argv(tmpl, "check tests", Path::new(r"C:\T\p.txt"), Path::new(r"C:\Termurion\resources"), "HEAD", "  ").unwrap();
+        assert_eq!(blank.argv, def.argv);
+
+        let chosen = review_argv(tmpl, "check tests", Path::new(r"C:\T\p.txt"), Path::new(r"C:\Termurion\resources"), "HEAD", " opus ").unwrap();
+        assert_eq!(chosen.argv, ["claude", "--model", "opus", "check tests", "--append-system-prompt-file", r"C:\T\p.txt", "--settings", r"C:\Termurion\resources\code-review-settings.txt"]);
+        assert!(review_argv(tmpl, "p", Path::new(r"C:\T\p.txt"), Path::new(r"C:\R"), "HEAD", "bad\0model").is_err());
+    }
+
+    #[test]
+    fn the_star_sets_the_default() {
+        let _td = TempDir::new("cr-default-model");
+        let mut g = crate::globals::Globals::empty(&_td.file("x.toml"));
+        assert_eq!(default_model_for_new_workgroups(&g), "default");
+        assert!(g.raw("WorkgroupCodeReviewDefaultModel").is_none());
+        assert!(!star_is_enabled("default", "default"));
+        assert!(star_is_enabled("opus", "default"));
+
+        set_default_model_for_new_workgroups(&mut g, "sonnet");
+        assert_eq!(g.string("WorkgroupCodeReviewDefaultModel"), "sonnet");
+        assert_eq!(default_model_for_new_workgroups(&g), "sonnet");
+        assert!(star_is_enabled("default", "sonnet"));
+
+        set_default_model_for_new_workgroups(&mut g, "default");
+        assert!(g.raw("WorkgroupCodeReviewDefaultModel").is_none(), "clearing back to default removes the stored key");
+        assert_eq!(default_model_for_new_workgroups(&g), "default");
     }
 }
