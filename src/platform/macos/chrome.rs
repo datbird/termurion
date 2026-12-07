@@ -165,6 +165,14 @@ pub fn restore_web_menu_conflicts(menu: &muda::Menu) {
     }
 }
 
+/// Drops saved conflict entries when a menu bar is destroyed while the Web menu was visible.
+pub fn forget_web_menu_conflicts(menu: &muda::Menu) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    WEB_CONFLICTS.with(|c| c.borrow_mut().remove(&(menu.ns_menu() as usize)));
+}
+
 /// Pops the menu up in the window's view. False for a dismissed menu, and also when there is no
 /// live view on the main thread (muda would panic on a view with no window).
 pub fn popup<M: muda::ContextMenu + ?Sized>(menu: &M, view: isize, position: Option<muda::dpi::Position>) -> bool {

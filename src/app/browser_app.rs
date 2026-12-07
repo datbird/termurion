@@ -673,6 +673,7 @@ impl App {
                     if let Some(t) = a.tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
                         t.set_focused(pane);
                     }
+                    a.refresh_route();
                     a.redraw();
                 });
             }

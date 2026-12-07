@@ -244,6 +244,16 @@ pub(super) struct MenuBar {
     pub(super) web_forward: Option<MenuItem>,
     pub(super) web_reload: Option<MenuItem>,
     pub(super) web_history: Option<MenuItem>,
+    /// Drops any saved macOS key-equivalent conflict list when this `MenuBar` is dropped.
+    web_conflicts_guard: WebConflictGuard,
+}
+
+struct WebConflictGuard(Menu);
+
+impl Drop for WebConflictGuard {
+    fn drop(&mut self) {
+        crate::platform::chrome::forget_web_menu_conflicts(&self.0);
+    }
 }
 
 fn next_bar_id() -> u64 {
@@ -280,6 +290,7 @@ impl MenuBar {
 
     #[cfg(all(test, not(target_os = "macos")))]
     pub(super) fn empty_for_test(menu: Menu, id: u64, web_menu: Option<Submenu>, session_pos: usize) -> Self {
+        let guard = WebConflictGuard(menu.clone());
         MenuBar {
             menu,
             id,
@@ -337,6 +348,7 @@ impl MenuBar {
             web_forward: None,
             web_reload: None,
             web_history: None,
+            web_conflicts_guard: guard,
         }
     }
 }
@@ -613,7 +625,8 @@ impl App {
             (s, fixed)
         });
         let id = next_bar_id();
-        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, ssh_disconnect, ssh_download_files, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history });
+        let web_conflicts_guard = WebConflictGuard(menu.clone());
+        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, ssh_disconnect, ssh_download_files, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history, web_conflicts_guard });
         self.runtime_menu_title();
         self.refresh_claude_menu();
         self.retitle_suppressed_menu();
@@ -970,28 +983,6 @@ impl App {
             }
         }
         let mode = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).map(|p| *p.screen().term().mode());
-        let browser_ok = crate::commands::browser_refusal().is_none() && self.globals.bool("BrowserProfiles");
-        let focused_io = browser_ok.then(|| self.focused_id().and_then(|id| self.panes.get(&id)).and_then(|p| p.browser_io())).flatten();
-        let is_browser = focused_io.is_some();
-        let can_back = focused_io.is_some_and(|io| io.can_back);
-        let can_forward = focused_io.is_some_and(|io| io.can_forward);
-        if let Some(bar) = &self.menu_bar {
-            if let Some(item) = &bar.web_open_location {
-                item.set_enabled(is_browser);
-            }
-            if let Some(item) = &bar.web_back {
-                item.set_enabled(can_back);
-            }
-            if let Some(item) = &bar.web_forward {
-                item.set_enabled(can_forward);
-            }
-            if let Some(item) = &bar.web_reload {
-                item.set_enabled(is_browser);
-            }
-            if let Some(item) = &bar.web_history {
-                item.set_enabled(is_browser);
-            }
-        }
         let Some(bar) = &self.menu_bar else { return };
         for (label, _, _, flag) in TOGGLES {
             if let Some(c) = bar.checks.get(label) {

@@ -80,6 +80,8 @@ pub fn prepare_web_menu_show(_menu: &muda::Menu, _web: &muda::Submenu) {}
 
 pub fn restore_web_menu_conflicts(_menu: &muda::Menu) {}
 
+pub fn forget_web_menu_conflicts(_menu: &muda::Menu) {}
+
 /// macOS only: the app shortcuts with no window open.
 pub fn claim_no_window_keys(_run: Box<dyn Fn(String) + Send + Sync>) {}
 

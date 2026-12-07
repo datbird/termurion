@@ -195,3 +195,8 @@ pub fn prepare_web_menu_show(menu: &muda::Menu, web: &muda::Submenu) {
 pub fn restore_web_menu_conflicts(menu: &muda::Menu) {
     imp::restore_web_menu_conflicts(menu)
 }
+
+/// Drops any saved Web-menu key-equivalent conflict state for `menu` when it goes away (macOS; no-op elsewhere).
+pub fn forget_web_menu_conflicts(menu: &muda::Menu) {
+    imp::forget_web_menu_conflicts(menu)
+}

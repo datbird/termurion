@@ -3718,6 +3718,7 @@ impl App {
         if changed {
             self.dead_key.clear();
             self.flash_tab_bar();
+            self.refresh_route();
         }
         self.scroll_active_tab_into_view();
     }
