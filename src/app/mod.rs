@@ -113,6 +113,7 @@ mod nontext_paste_ui;
 mod cmdbuttons_ui;
 mod session_end_ui;
 mod log_ui;
+mod tab_bar_order_ui;
 mod archive_ui;
 mod logout_ui;
 mod session_ui;
@@ -1178,6 +1179,8 @@ pub struct App {
     belt_keys: toolbelt_tools_ui::TakenKeys<PhysicalKey>,
     /// The keys whose press a focused composer took: their releases are its too.
     composer_keys: toolbelt_tools_ui::TakenKeys<PhysicalKey>,
+    /// The keys whose press the focused vertical `"Search Tabs"` field took: their releases are its too.
+    tab_search_keys: toolbelt_tools_ui::TakenKeys<PhysicalKey>,
     /// Each pane's composer view (drawing, highlighting, suggestions; app-wide, by pane), its
     /// worker thread, the windows it opens, and the last multi-caret copy's groups.
     composers: HashMap<PaneId, composer_ui::View>,
@@ -1735,6 +1738,10 @@ pub struct App {
     side_bar_preferred: f32,
     /// A side tab bar's scroll offset in points (`PSM _scrollOffset` on the y axis).
     side_bar_scroll: f32,
+    /// Per-window vertical tab bar search query, sort order, and 2-second pointer-hold state.
+    pub(super) tab_bar_order: crate::tab_bar_order::BarOrderState,
+    /// Whether the vertical tab bar's search field has keyboard focus.
+    pub(super) tab_search_focused: bool,
     /// The tab bar's flash in full screen (`tab_flash`).
     tab_flash: crate::tab_flash::Flash,
     /// The spinner step last drawn, None while no tab bar shows a spinner.
@@ -2997,6 +3004,7 @@ pub fn run() {
         tool_gen: 0,
         belt_keys: Default::default(),
         composer_keys: Default::default(),
+        tab_search_keys: Default::default(),
         composers: HashMap::new(),
         composer_worker,
         scripts_scan: None,
@@ -3277,6 +3285,8 @@ pub fn run() {
         tab_join: None,
         side_bar_preferred,
         side_bar_scroll: 0.0,
+        tab_bar_order: Default::default(),
+        tab_search_focused: false,
         tab_flash: crate::tab_flash::Flash::new(),
         spin_step: None,
         excursion_prevented: false,
@@ -3863,6 +3873,7 @@ impl App {
         if i >= self.tabs.len() {
             return;
         }
+        self.clear_search_if_tab_hidden(i);
         let changed = i != self.active;
         if !self.extending_multi {
             self.clear_multi_selection();
@@ -3991,7 +4002,8 @@ impl App {
     /// (`PSM clampScrollOffset`), in points.
     fn clamp_side_scroll(&mut self) {
         let Some(bar) = self.side_bar_rect() else { return };
-        self.side_bar_scroll = tab_layout::clamp_scroll(self.side_bar_scroll, self.tab_bar.content, bar.h / self.scale());
+        let viewport = (bar.h / self.scale() - self.tab_bar.top_band).max(0.0);
+        self.side_bar_scroll = tab_layout::clamp_scroll(self.side_bar_scroll, self.tab_bar.content, viewport);
     }
 
     /// A side bar's drag handle in pixels, window coordinates (`tab_position::drag_handle`,
@@ -4105,8 +4117,17 @@ impl App {
     /// points, a side bar down, measuring labels in the prose font.
     fn layout_tab_bar(&mut self, looks: &[scene::TabLook], area: Rect, offset: f32) -> tab_layout::Bar {
         let settings = self.tab_settings();
-        let inputs = self.tab_inputs(looks);
         let vertical = tab_position::vertical(self.tab_position());
+        if vertical && offset == 0.0 && (self.tab_bar_order.mode != crate::tab_bar_order::TabBarOrder::Manual || self.tab_bar_order.is_searching()) {
+            self.refresh_tab_bar_view(looks, true);
+        }
+        let base_inputs = self.tab_inputs(looks);
+        let inputs = if vertical && self.is_searching_tab_bar() {
+            self.tab_inputs_with_search(looks, base_inputs)
+        } else {
+            base_inputs
+        };
+        let top_band = if vertical { tab_layout::TOP_ACCESSORY_BAND_HEIGHT } else { 0.0 };
         let (scale, active, hovered) = (self.scale(), self.active, self.tab_hover.map(|(i, _)| i));
         let (has_gpu, font_px) = match self.gpu.as_ref() {
             Some(g) => (true, g.win.renderer().font_px()),
@@ -4116,10 +4137,16 @@ impl App {
             inputs,
             settings,
             vertical,
+            top_band,
             scale,
             active,
             hovered,
             multi_selected: Vec::new(),
+            search_query: String::new(),
+            order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+            display_order: Vec::new(),
+            tab_sections: Vec::new(),
+            sections: Vec::new(),
             area_w: area.w,
             area_h: area.h,
             offset,
@@ -4129,7 +4156,25 @@ impl App {
         };
         let mut cache = self.tab_bar_cache.take().unwrap_or_default();
         let bar = {
-            let multi = &self.multi_selected;
+            let probe = if vertical {
+                tab_layout::BarProbe {
+                    multi_selected: &self.multi_selected,
+                    search_query: &self.tab_bar_order.search_query,
+                    order_mode: self.tab_bar_order.mode,
+                    display_order: &self.tab_bar_order.cached_display_order,
+                    tab_sections: &self.tab_bar_order.cached_tab_sections,
+                    sections: &self.tab_bar_order.cached_section_inputs,
+                }
+            } else {
+                tab_layout::BarProbe {
+                    multi_selected: &self.multi_selected,
+                    search_query: "",
+                    order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+                    display_order: &[],
+                    tab_sections: &[],
+                    sections: &[],
+                }
+            };
             let renderer = self.gpu.as_mut().map(|g| std::cell::RefCell::new(g.win.renderer_mut()));
             // Points to pixels and back: a text of `pt` points is drawn at `pt * scale` pixels.
             let measure = |text: &str, pt: f32, bold: bool| match &renderer {
@@ -4140,7 +4185,7 @@ impl App {
                 }
                 None => text.chars().count() as f32 * pt * 0.5,
             };
-            cache.get_or_build_with_multi(key, multi, &measure)
+            cache.get_or_build_with_probe(key, probe, &measure)
         };
         self.tab_bar_cache = Some(cache);
         bar
@@ -4168,7 +4213,9 @@ impl App {
         self.tab_keep_selected = true;
         let Some((_, _, r)) = self.tab_bar.cells.iter().find(|(i, _, _)| *i == self.active) else { return };
         if let Some(bar) = self.side_bar_rect() {
-            self.side_bar_scroll = tab_layout::scroll_into_view(self.side_bar_scroll, r.y, r.h, bar.h / self.scale(), self.tab_bar.content);
+            let top_band = self.tab_bar.top_band;
+            let viewport = (bar.h / self.scale() - top_band).max(0.0);
+            self.side_bar_scroll = tab_layout::scroll_into_view(self.side_bar_scroll, (r.y - top_band).max(0.0), r.h, viewport, self.tab_bar.content);
             return;
         }
         self.tab_scroll = tab_layout::scroll_into_view(self.tab_scroll, r.x, r.w, self.tab_viewport(), self.tab_bar.content);
@@ -4294,13 +4341,27 @@ impl App {
             // The button draws pressed while its menu is open: the menu's modal loop draws
             // nothing, so the frame is drawn before it opens (`PSMOverflowPopUpButton mouseDown:`).
             MouseButton::Left if hit == Hit::Overflow => {
+                self.set_tab_search_focused(false);
                 self.tab_press = Some((hit, 1, alt, false, None));
                 self.render();
                 self.show_tab_overflow();
                 self.tab_press = None;
                 self.redraw();
             }
+            MouseButton::Left if hit == Hit::OrderButton => {
+                self.set_tab_search_focused(false);
+                self.render();
+                self.show_tab_bar_order_menu();
+                self.redraw();
+            }
+            MouseButton::Left if hit == Hit::SearchField => {
+                self.set_tab_search_focused(true);
+            }
+            MouseButton::Left if hit == Hit::SearchClear => {
+                self.clear_tab_bar_search(false);
+            }
             MouseButton::Left => {
+                self.set_tab_search_focused(false);
                 let shift = self.mods.shift;
                 let clicks = self.count_tab_click(hit);
                 self.tab_press = Some((hit, clicks, alt, shift, id));
@@ -4480,7 +4541,8 @@ impl App {
     fn side_bar_wheel(&mut self, delta: MouseScrollDelta) {
         let Some(bar) = self.side_bar_rect() else { return };
         let (scale, content) = (self.scale(), self.tab_bar.content);
-        if !self.side_bar_scrollable() || content <= bar.h / scale {
+        let viewport = (bar.h / scale - self.tab_bar.top_band).max(0.0);
+        if !self.side_bar_scrollable() || content <= viewport {
             return;
         }
         let row = self.tab_settings().height;
@@ -4488,7 +4550,7 @@ impl App {
             MouseScrollDelta::LineDelta(_, y) => y * row,
             MouseScrollDelta::PixelDelta(p) => p.y as f32 / scale,
         };
-        let to = tab_layout::clamp_scroll(self.side_bar_scroll - dy, content, bar.h / scale);
+        let to = tab_layout::clamp_scroll(self.side_bar_scroll - dy, content, viewport);
         if to != self.side_bar_scroll {
             self.side_bar_scroll = to;
             self.tab_keep_selected = false;
@@ -6080,6 +6142,9 @@ impl App {
             self.tabs.insert(at, Tab::titled(self.next_tab_id, Layout::new(id), id, title));
             self.next_tab_id += 1;
             self.active = at;
+            if self.is_searching_tab_bar() {
+                self.clear_tab_bar_search(false);
+            }
             self.clear_multi_selection();
             self.check_alpha_surfaces();
             self.relayout();
@@ -6283,11 +6348,19 @@ impl App {
                 }
             } else {
                 let was_active = t == self.active;
+                let replacement = self.close_replacement_display(t);
                 let gone = self.tabs.remove(t);
                 self.mru.forget(gone.id);
                 self.pane_seen.remove(&gone.id);
                 self.api_vars.forget(crate::api_vars::Scope::Tab, &gone.id.to_string());
-                self.active = crate::close_rules::active_after_close(self.active, t, self.tabs.len(), self.globals.bool("MoveLeftAfterClosingTab"));
+                if let Some((rep, clear_search)) = replacement {
+                    self.active = rep.min(self.tabs.len().saturating_sub(1));
+                    if clear_search {
+                        self.clear_tab_bar_search(false);
+                    }
+                } else {
+                    self.active = crate::close_rules::active_after_close(self.active, t, self.tabs.len(), self.globals.bool("MoveLeftAfterClosingTab"));
+                }
                 self.forget_multi_tab(gone.id, was_active || self.tabs.is_empty());
                 // The neighbor selected may be hidden in a collapsed group.
                 self.expand_selected_group();
@@ -6538,6 +6611,9 @@ impl App {
     }
 
     fn paste(&mut self) {
+        if self.tab_search_paste() {
+            return;
+        }
         // No text on the clipboard: files or an image get their question (`attemptNonTextPaste`).
         if let Some(id) = self.focused_id()
             && self.clipboard.as_mut().is_some_and(|cb| cb.get_text().is_err()) && self.nontext_paste(id) {
@@ -6568,9 +6644,13 @@ impl App {
                 self.step_pane(action == Action::NextPane);
             }
             Action::Focus(dir) => self.select_pane_dir(dir),
-            Action::NextTab if n > 0 => self.select_tab((self.active + 1) % n),
-            Action::PrevTab if n > 0 => self.select_tab((self.active + n - 1) % n),
-            Action::SelectTab(i) if i < n => self.select_tab(i),
+            Action::NextTab if n > 0 => self.step_tab(true),
+            Action::PrevTab if n > 0 => self.step_tab(false),
+            Action::SelectTab(i) if i < n => {
+                if let Some(&idx) = self.tab_indices_in_shortcut_order().get(i) {
+                    self.select_tab(idx);
+                }
+            }
             Action::Copy => {
                 if let Some(id) = self.tabs.get(self.active).map(|t| t.focused()) {
                     self.copy_selection(id);
@@ -6746,6 +6826,9 @@ impl App {
         if self.toolbelt_key(ev, event_loop) {
             return;
         }
+        if self.tab_bar_search_key(ev) {
+            return;
+        }
         // A composer with the keyboard takes its keys, releases too (Review Focus 5).
         if self.composer_key(ev) {
             return;
@@ -6882,8 +6965,9 @@ impl App {
                 }
             }
             Route::SelectTab(d) => {
-                let i = if d == 9 { self.tabs.len().saturating_sub(1) } else { d as usize - 1 };
-                if i < self.tabs.len() {
+                let order = self.tab_indices_in_shortcut_order();
+                let target = if d == 9 { order.last().copied() } else { order.get(d as usize - 1).copied() };
+                if let Some(i) = target {
                     self.select_tab(i);
                 }
             }
@@ -7044,6 +7128,12 @@ impl App {
         // bar and the status bar too).
         if !self.toolbelt_panel().is_some_and(|p| p.contains(x, y)) {
             self.belt.focus = None;
+        }
+        if self.side_bar_rect().is_some_and(|b| b.contains(x, y)) {
+            self.tab_bar_order.set_pointer_down(true, Instant::now());
+        }
+        if self.tab_search_focused && !matches!(self.tab_bar_hit(x, y), Some(tab_layout::Hit::SearchField | tab_layout::Hit::SearchClear)) {
+            self.set_tab_search_focused(false);
         }
         // A press on a shown composer is its own; anywhere else takes the keyboard from it.
         if self.composer_press(button, x, y) {
@@ -7371,6 +7461,9 @@ impl App {
     }
 
     fn mouse_release(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        if self.tab_bar_order.is_pointer_down() {
+            self.tab_bar_order.set_pointer_down(false, Instant::now());
+        }
         if self.tab_bar_release(button, event_loop) {
             return;
         }
@@ -7498,6 +7591,8 @@ impl App {
 
     fn mouse_move(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
+        let in_side_bar = self.side_bar_rect().is_some_and(|b| b.contains(x, y));
+        self.tab_bar_order.on_pointer_activity(in_side_bar, Instant::now());
         self.menu_peek_pointer(y);
         self.pane_move_hover(x, y);
         self.update_tab_hover();
@@ -7712,6 +7807,7 @@ impl App {
         }
         // The bars' clocks follow what programs reported, before the tab bar's looks read them.
         self.update_progress_anims(Instant::now());
+        self.sync_tab_bar_availability();
         if let Some(area) = self.tab_bar_rect() {
             let mut looks: Vec<scene::TabLook> = self.tabs.iter().map(|t| self.tab_look(t)).collect();
             if let Some(i) = held_close(self.tab_press)
@@ -7750,7 +7846,7 @@ impl App {
                 }
             }
             let pal = self.tab_palette();
-            let positioned = tab_layout::Bar { position: self.tab_position(), ..drawn.clone() };
+            let positioned = tab_layout::Bar { position: self.tab_position(), search_focused: self.tab_search_focused, ..drawn.clone() };
             let drawn = &positioned;
             if vertical {
                 let (_, chips) = scene::tab_bar_vertical(bar_frame, &looks, self.active, drawn, area, scale, scale / font_px, cell.1, key, overflow_down, &pal);
@@ -9204,6 +9300,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.ask_scripts(scripts_alerts::ask(crate::desktops::SPACES_WARNING_HEADING, crate::desktops::SPACES_WARNING, &["OK"], Some(crate::desktops::SPACES_WARNING_ID), crate::warnings::Kind::Permanent, scripts_alerts::Then::Nothing));
         }
         let tip_due = self.tick_tab_tip();
+        let tab_hold_due = self.tick_tab_bar_hold();
         let flash_due = self.tick_tab_flash();
         let tmux_due = [self.tick_tmux(), self.tmux_pause_tick(event_loop), self.tmux_dashboard_due()].into_iter().flatten().min();
         let cursor_due = self.tick_cursor();
@@ -9247,7 +9344,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return event_loop.set_control_flow(flow);
             }
         }
-        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();
@@ -9678,6 +9775,7 @@ impl ApplicationHandler<UserEvent> for App {
                 // so entering another window at the same local coordinates does not look still.
                 self.ffm_entered = false;
                 self.ffm_left_panes();
+                self.tab_bar_order.on_pointer_left();
                 let composer = self.composer_hover.take().is_some();
                 let tab = self.tab_hover.take().is_some();
                 let wg_tip = self.workgroups.tip_hover.take().is_some();
@@ -10332,6 +10430,7 @@ impl App {
             self.belt_keys.clear();
             self.replay_keys.clear();
             self.composer_keys.clear();
+            self.tab_search_keys.clear();
             // A half-typed composition is dropped, not committed.
             self.ime_cancel();
             self.dead_key.clear();
@@ -10968,6 +11067,7 @@ mod tests {
         ("self.belt_keys.clear", "clear_keys"),
         ("self.replay_keys.clear", "clear_keys"),
         ("self.composer_keys.clear", "clear_keys"),
+        ("self.tab_search_keys.clear", "clear_keys"),
         ("self.ime_cancel", "clear_keys"),
         ("self.dead_key.clear", "clear_keys"),
         ("self.unreported_focus_click", "clear_keys"),

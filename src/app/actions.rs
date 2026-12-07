@@ -163,13 +163,6 @@ impl App {
         }
     }
 
-    fn step_tab(&mut self, forward: bool) {
-        let n = self.tabs.len();
-        if n > 0 {
-            self.select_tab(if forward { (self.active + 1) % n } else { (self.active + n - 1) % n });
-        }
-    }
-
     fn swap_with(&mut self, other: Option<PaneId>) {
         if let (Some(f), Some(o)) = (self.tabs.get(self.active).map(|t| t.focused()), other)
             && self.tmux_swap(f, o) {

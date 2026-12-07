@@ -37,6 +37,42 @@ pub const ADD_BUTTON: f32 = 24.0;
 pub const COUNTER_RADIUS: f32 = 7.0;
 /// `kPSMMetalCounterMinWidth`.
 pub const COUNTER_MIN_WIDTH: f32 = 20.0;
+/// Top accessory band height in points on a vertical tab bar (`TabBarSearchController.bandHeight`).
+pub const TOP_ACCESSORY_BAND_HEIGHT: f32 = 32.0;
+pub const ACCESSORY_PAD_X: f32 = 6.0;
+pub const ACCESSORY_FIELD_H: f32 = 22.0;
+pub const ACCESSORY_ORDER_W: f32 = 22.0;
+pub const ACCESSORY_GAP: f32 = 4.0;
+pub const ACCESSORY_CLEAR_W: f32 = 16.0;
+
+/// Line height in points for a vertical section heading (`PSMTabBarControl.sectionHeadingLineHeight`).
+pub fn section_heading_line_height(font_pt: f32) -> f32 {
+    (font_pt * 1.2).ceil()
+}
+
+/// Row height in points for a vertical section heading (`PSMTabBarControl.sectionHeadingHeight`).
+pub fn section_heading_height(font_pt: f32) -> f32 {
+    section_heading_line_height(font_pt) + 10.0
+}
+
+/// Rectangles in points inside the vertical tab bar's top accessory band:
+/// `(band, search_field, clear_button, order_button)`. Returns `None` when `top_band <= 0.0`.
+pub fn accessory_rects(bar_width: f32, top_band: f32) -> Option<(Rect, Rect, Rect, Rect)> {
+    if top_band <= 0.0 || bar_width <= 0.0 {
+        return None;
+    }
+    let band = Rect { x: 0.0, y: 0.0, w: bar_width, h: top_band };
+    let h = ACCESSORY_FIELD_H.min(top_band);
+    let y = ((top_band - h) / 2.0).max(0.0);
+    let btn_w = ACCESSORY_ORDER_W.min((bar_width - 2.0 * ACCESSORY_PAD_X).max(0.0));
+    let order_btn = Rect { x: (bar_width - ACCESSORY_PAD_X - btn_w).max(ACCESSORY_PAD_X), y, w: btn_w, h };
+    let field_w = (order_btn.x - ACCESSORY_GAP - ACCESSORY_PAD_X).max(0.0);
+    let search_field = Rect { x: ACCESSORY_PAD_X, y, w: field_w, h };
+    let clear_w = ACCESSORY_CLEAR_W.min(field_w);
+    let clear_btn = Rect { x: (search_field.x + search_field.w - clear_w - 2.0).max(search_field.x), y, w: clear_w, h };
+    Some((band, search_field, clear_btn, order_btn))
+}
+
 /// Titles longer than this many characters are cut (`CT:24`).
 pub const TITLE_LIMIT: usize = 255;
 
@@ -544,12 +580,14 @@ pub struct Run {
     pub underline: bool,
     /// A `<font color=#rrggbb>` color; None draws in the label's own color.
     pub color: Option<[u8; 3]>,
+    /// True when this run matches the active tab bar search query (`PSMTabSearchHighlight`).
+    pub highlight: bool,
 }
 
 impl Run {
     /// Text with no style.
     pub fn plain(text: impl Into<String>) -> Run {
-        Run { text: text.into(), bold: false, italic: false, underline: false, color: None }
+        Run { text: text.into(), bold: false, italic: false, underline: false, color: None, highlight: false }
     }
 
     /// What decides whether two neighbors can merge: everything but the text.
@@ -653,7 +691,7 @@ pub fn html_runs(title: &str) -> Vec<Run> {
         let color = colors.iter().rev().find_map(|c| *c);
         match runs.last_mut() {
             Some(r) if r.look() == (style, color) => r.text.push_str(&text),
-            _ => runs.push(Run { text, bold: style[0], italic: style[1], underline: style[2], color }),
+            _ => runs.push(Run { text, bold: style[0], italic: style[1], underline: style[2], color, highlight: false }),
         }
     };
     let (mut cursor, mut i) = (0, 0);
@@ -935,6 +973,8 @@ pub struct CellText {
     /// apart from the title (`YS drawSubtitle:...`).
     pub subtitle_label: Rect,
     pub subtitle_truncate: bool,
+    /// Subtitle split into `(text, width_pt, highlight)` when search highlighting applies.
+    pub subtitle_runs: Vec<(String, f32, bool)>,
     pub counter: String,
     pub counter_width: f32,
     /// The letter icon's letter width at `scene::LETTER_PT`.
@@ -948,7 +988,23 @@ impl CellText {
     }
 }
 
-/// The laid-out bar, in points from the bar's left, the scroll offset applied.
+/// Laid-out section heading in a sorted vertical tab bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SectionHeading {
+    pub id: String,
+    pub name: String,
+    pub detail: Option<String>,
+    pub tool_tip: Option<String>,
+    pub rect: Rect,
+    /// Bottom edge in points of the last visible tab under this section (guide line end).
+    pub guide_bottom: f32,
+    /// Line height of the heading font in points.
+    pub line_height: f32,
+    /// Measured width in points of `detail + name` for placing the trailing rule.
+    pub text_width: f32,
+}
+
+/// Laid-out bar, in points from the bar's left, the scroll offset applied.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bar {
     /// The shown tabs: tab index, inside, and the tab's rectangle.
@@ -967,6 +1023,8 @@ pub struct Bar {
     pub content: f32,
     /// A tab's height; a side bar's is its whole height (a row is `Settings::height`).
     pub height: f32,
+    /// The bar's width in points.
+    pub width: f32,
     /// The label font's size.
     pub font: f32,
     /// The group chips: group id and rectangle, one before each run.
@@ -975,6 +1033,18 @@ pub struct Bar {
     pub chip_texts: Vec<ChipText>,
     /// A side bar: the tabs are rows and scroll down, not along.
     pub vertical: bool,
+    /// Top accessory band height in points on a vertical bar (0 when absent).
+    pub top_band: f32,
+    /// Active search query on a vertical bar.
+    pub search_query: String,
+    /// Measured width in points of `search_query` for caret placement.
+    pub search_text_width: f32,
+    /// Order mode on a vertical bar.
+    pub order_mode: crate::tab_bar_order::TabBarOrder,
+    /// Draw state, set by the app: whether the vertical search field has keyboard focus.
+    pub search_focused: bool,
+    /// Laid-out section headings in display order (Status / Directory).
+    pub section_headings: Vec<SectionHeading>,
     /// Draw state, set by the app on the bar it draws: the collapsed group a dragged tab would
     /// join if dropped now (`PSM collapsedTabGroupDropTargetIdentifier`), framed in the
     /// accent color.
@@ -1014,16 +1084,33 @@ pub struct Settings {
     pub minimal: bool,
 }
 
+/// Borrowed slices for zero-allocation `BarCache` probing.
+#[derive(Clone, Copy, Debug)]
+pub struct BarProbe<'a> {
+    pub multi_selected: &'a [u64],
+    pub search_query: &'a str,
+    pub order_mode: crate::tab_bar_order::TabBarOrder,
+    pub display_order: &'a [usize],
+    pub tab_sections: &'a [Option<usize>],
+    pub sections: &'a [crate::tab_bar_order::OrderSection],
+}
+
 /// Cache key for laid-out tab-bar geometry so steady terminal output reuses the built `Bar`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BarCacheKey {
     pub inputs: Vec<TabInput>,
     pub settings: Settings,
     pub vertical: bool,
+    pub top_band: f32,
     pub scale: f32,
     pub active: usize,
     pub hovered: Option<usize>,
     pub multi_selected: Vec<u64>,
+    pub search_query: String,
+    pub order_mode: crate::tab_bar_order::TabBarOrder,
+    pub display_order: Vec<usize>,
+    pub tab_sections: Vec<Option<usize>>,
+    pub sections: Vec<crate::tab_bar_order::OrderSection>,
     pub area_w: f32,
     pub area_h: f32,
     pub offset: f32,
@@ -1033,20 +1120,39 @@ pub struct BarCacheKey {
 }
 
 impl BarCacheKey {
-    fn matches_with_multi(&self, other: &Self, multi_selected: &[u64]) -> bool {
+    fn matches_with_probe(&self, other: &Self, p: &BarProbe<'_>) -> bool {
         self.inputs == other.inputs
             && self.settings == other.settings
             && self.vertical == other.vertical
+            && self.top_band == other.top_band
             && self.scale == other.scale
             && self.active == other.active
             && self.hovered == other.hovered
-            && self.multi_selected.as_slice() == multi_selected
+            && self.multi_selected.as_slice() == p.multi_selected
+            && self.search_query.as_str() == p.search_query
+            && self.order_mode == p.order_mode
+            && self.display_order.as_slice() == p.display_order
+            && self.tab_sections.as_slice() == p.tab_sections
+            && self.sections.as_slice() == p.sections
             && self.area_w == other.area_w
             && self.area_h == other.area_h
             && self.offset == other.offset
             && self.has_gpu == other.has_gpu
             && self.font_sig == other.font_sig
             && self.font_px == other.font_px
+    }
+
+    #[cfg(test)]
+    fn matches_with_multi(&self, other: &Self, multi_selected: &[u64]) -> bool {
+        let probe = BarProbe {
+            multi_selected,
+            search_query: other.search_query.as_str(),
+            order_mode: other.order_mode,
+            display_order: other.display_order.as_slice(),
+            tab_sections: other.tab_sections.as_slice(),
+            sections: other.sections.as_slice(),
+        };
+        self.matches_with_probe(other, &probe)
     }
 }
 
@@ -1064,28 +1170,62 @@ impl BarCache {
     }
 
     pub fn get_or_build(&mut self, key: BarCacheKey, measure: &dyn Fn(&str, f32, bool) -> f32) -> Bar {
-        self.get_or_build_inner(key, None, measure)
+        self.get_or_build_inner(key, None, None, measure)
     }
 
     /// Probes the cache using a borrowed `multi_selected` slice so hits avoid cloning the
     /// selection vector; only cache misses copy `multi_selected` into the stored key.
     pub fn get_or_build_with_multi(&mut self, key: BarCacheKey, multi_selected: &[u64], measure: &dyn Fn(&str, f32, bool) -> f32) -> Bar {
-        self.get_or_build_inner(key, Some(multi_selected), measure)
+        self.get_or_build_inner(key, Some(multi_selected), None, measure)
     }
 
-    fn get_or_build_inner(&mut self, mut key: BarCacheKey, multi_override: Option<&[u64]>, measure: &dyn Fn(&str, f32, bool) -> f32) -> Bar {
-        let multi = multi_override.unwrap_or(key.multi_selected.as_slice());
+    /// Probes the cache with borrowed slices/str so hits allocate zero bytes; misses clone into
+    /// the stored cache key.
+    pub fn get_or_build_with_probe(&mut self, key: BarCacheKey, probe: BarProbe<'_>, measure: &dyn Fn(&str, f32, bool) -> f32) -> Bar {
+        self.get_or_build_inner(key, None, Some(probe), measure)
+    }
+
+    fn get_or_build_inner(&mut self, mut key: BarCacheKey, multi_override: Option<&[u64]>, probe_override: Option<BarProbe<'_>>, measure: &dyn Fn(&str, f32, bool) -> f32) -> Bar {
         let slot = if key.offset == 0.0 { &mut self.unscrolled } else { &mut self.scrolled };
-        if let Some((cached_key, bar)) = slot.as_ref()
-            && cached_key.matches_with_multi(&key, multi)
-        {
-            return bar.clone();
+        if let Some((cached_key, bar)) = slot.as_ref() {
+            let hit = match probe_override {
+                Some(ref p) => cached_key.matches_with_probe(&key, p),
+                None => {
+                    let p = BarProbe {
+                        multi_selected: multi_override.unwrap_or(key.multi_selected.as_slice()),
+                        search_query: key.search_query.as_str(),
+                        order_mode: key.order_mode,
+                        display_order: key.display_order.as_slice(),
+                        tab_sections: key.tab_sections.as_slice(),
+                        sections: key.sections.as_slice(),
+                    };
+                    cached_key.matches_with_probe(&key, &p)
+                }
+            };
+            if hit {
+                return bar.clone();
+            }
         }
-        if let Some(m) = multi_override {
-            key.multi_selected = m.to_vec();
+        if let Some(p) = probe_override {
+            key.multi_selected = p.multi_selected.to_vec();
+            key.search_query = p.search_query.to_string();
+            key.order_mode = p.order_mode;
+            key.display_order = p.display_order.to_vec();
+            key.tab_sections = p.tab_sections.to_vec();
+            key.sections = p.sections.to_vec();
+        } else if let Some(multi) = multi_override {
+            key.multi_selected = multi.to_vec();
         }
         let bar = if key.vertical {
-            build_vertical(&key.inputs, key.area_w / key.scale, key.area_h / key.scale, key.offset, key.hovered, &key.settings, measure)
+            let opts = VerticalOptions {
+                top_band: key.top_band,
+                search_query: &key.search_query,
+                order_mode: key.order_mode,
+                display_order: &key.display_order,
+                tab_sections: &key.tab_sections,
+                sections: &key.sections,
+            };
+            build_vertical_with(&key.inputs, key.area_w / key.scale, key.area_h / key.scale, key.offset, key.hovered, &key.settings, &opts, measure)
         } else {
             build(&key.inputs, key.active, key.area_w / key.scale, key.offset, key.hovered, &key.settings, measure)
         };
@@ -1173,7 +1313,7 @@ pub(crate) fn cut_runs(runs: &[Run], truncated: &str, how: Truncation) -> Vec<Ru
     for (c, (st, color)) in chars {
         match out.last_mut() {
             Some(r) if r.look() == (st, color) => r.text.push(c),
-            _ => out.push(Run { text: c.to_string(), bold: st[0], italic: st[1], underline: st[2], color }),
+            _ => out.push(Run { text: c.to_string(), bold: st[0], italic: st[1], underline: st[2], color, highlight: false }),
         }
     }
     out
@@ -1239,10 +1379,104 @@ fn texts(tabs: &[TabInput], s: &Settings, measure: &dyn Fn(&str, f32, bool) -> f
     Texts { runs, plains, widths, counters, how }
 }
 
+fn split_runs_for_search(
+    runs: Vec<(Run, f32)>,
+    query: &str,
+    font: f32,
+    measure: &dyn Fn(&str, f32, bool) -> f32,
+) -> Vec<(Run, f32)> {
+    if query.trim().is_empty() || runs.is_empty() {
+        return runs;
+    }
+    let full: String = runs.iter().map(|(r, _)| r.text.as_str()).collect();
+    let spans = crate::tab_bar_order::match_spans(&full, query);
+    if spans.is_empty() {
+        return runs;
+    }
+    let mut out = Vec::with_capacity(runs.len() + spans.len() * 2);
+    let mut cursor = 0usize;
+    let mut span_idx = 0usize;
+    for (run, orig_w) in runs {
+        let run_start = cursor;
+        let run_end = run_start + run.text.len();
+        cursor = run_end;
+        if run.text.is_empty() {
+            continue;
+        }
+        let mut pos = run_start;
+        while span_idx < spans.len() && spans[span_idx].end <= pos {
+            span_idx += 1;
+        }
+        let mut split_any = false;
+        while span_idx < spans.len() && spans[span_idx].start < run_end {
+            let sp = &spans[span_idx];
+            if sp.start > pos {
+                let s = &run.text[pos - run_start..sp.start - run_start];
+                let w = measure(s, font, false);
+                out.push((Run { text: s.to_string(), highlight: false, ..run.clone() }, w));
+                pos = sp.start;
+                split_any = true;
+            }
+            let hl_end = sp.end.min(run_end);
+            if hl_end > pos {
+                let s = &run.text[pos - run_start..hl_end - run_start];
+                let w = measure(s, font, false);
+                out.push((Run { text: s.to_string(), highlight: true, ..run.clone() }, w));
+                pos = hl_end;
+                split_any = true;
+            }
+            if sp.end <= run_end {
+                span_idx += 1;
+            } else {
+                break;
+            }
+        }
+        if !split_any {
+            out.push((run, orig_w));
+        } else if pos < run_end {
+            let s = &run.text[pos - run_start..];
+            let w = measure(s, font, false);
+            out.push((Run { text: s.to_string(), highlight: false, ..run }, w));
+        }
+    }
+    out
+}
+
+fn split_subtitle_for_search(
+    subtitle: &str,
+    query: &str,
+    sub_font: f32,
+    measure: &dyn Fn(&str, f32, bool) -> f32,
+) -> Vec<(String, f32, bool)> {
+    if query.trim().is_empty() || subtitle.is_empty() {
+        return Vec::new();
+    }
+    let spans = crate::tab_bar_order::match_spans(subtitle, query);
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(spans.len() * 2 + 1);
+    let mut pos = 0usize;
+    for sp in spans {
+        if sp.start > pos {
+            let s = &subtitle[pos..sp.start];
+            out.push((s.to_string(), measure(s, sub_font, false), false));
+        }
+        let s = &subtitle[sp.start..sp.end];
+        out.push((s.to_string(), measure(s, sub_font, false), true));
+        pos = sp.end;
+    }
+    if pos < subtitle.len() {
+        let s = &subtitle[pos..];
+        out.push((s.to_string(), measure(s, sub_font, false), false));
+    }
+    out
+}
+
 /// Lays out the tab `i` in the cell `rect` (points, the bar's coordinates; the inside's y is
 /// from the cell's top) and adds it to `bar`.
 #[allow(clippy::too_many_arguments)]
-fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &Settings, x: &Texts, measure: &dyn Fn(&str, f32, bool) -> f32, first_char_pins: bool) {
+fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &Settings, x: &Texts, measure: &dyn Fn(&str, f32, bool) -> f32, first_char_pins: bool, search_query: &str) {
     let (font, sub_font, how) = (s.font, subtitle_size(s.font), x.how);
     let mut layout = cell(&CellInput {
         x: rect.x,
@@ -1266,6 +1500,7 @@ fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &S
     let title = if first_char { x.plains[i].clone() } else { truncate(&x.plains[i], layout.label.w, how, &|text| measure(text, font, false)) };
     let placed: Vec<(Run, f32)> =
         cut_runs(&x.runs[i], &title, how).into_iter().map(|r| { let w = measure(&r.text, font, false); (r, w) }).collect();
+    let placed = split_runs_for_search(placed, search_query, font, measure);
     // The subtitle is measured on its own in the title's label room (`YS drawSubtitle:`).
     let (full_x, full_w) = if layout.truncate {
         (layout.label.x - layout.reserved, layout.label.w + layout.reserved)
@@ -1287,6 +1522,11 @@ fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &S
     } else {
         (String::new(), 0.0, layout.label, false)
     };
+    let subtitle_runs = if sub_truncate || !subtitle.is_empty() {
+        split_subtitle_for_search(&subtitle, search_query, sub_font, measure)
+    } else {
+        Vec::new()
+    };
     let (counter, counter_w) = x.counters[i].clone().unwrap_or_default();
     bar.cells.push((i, layout, rect));
     bar.titles.push(title);
@@ -1296,6 +1536,7 @@ fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &S
         subtitle_width: sub_w,
         subtitle_label: sub_label,
         subtitle_truncate: sub_truncate,
+        subtitle_runs,
         counter,
         counter_width: counter_w,
         letter_width: if t.letter.is_empty() { 0.0 } else { measure(&t.letter, crate::scene::LETTER_PT, true) },
@@ -1506,7 +1747,7 @@ pub fn build(
         let pinned: Vec<bool> = tabs.iter().map(|t| t.pinned).collect();
         widths(&desired, &pinned, s.pinned_width, bar_width, &s.prefs, 2.0)
     };
-    let mut bar = Bar { content: laid.content, height: s.height, font: s.font, ..Bar::default() };
+    let mut bar = Bar { content: laid.content, height: s.height, width: bar_width, font: s.font, ..Bar::default() };
     let mut left = -offset;
     for (k, &w) in laid.widths.iter().enumerate() {
         match slots[k] {
@@ -1524,7 +1765,7 @@ pub fn build(
                 place_chip(&mut bar, tabs, first, parent, Rect { x: left, y: 0.0, w, h: s.height }, room, measure);
             }
             Slot::Tab(i) if tabs[i].hidden => {}
-            Slot::Tab(i) => place(&mut bar, i, Rect { x: left, y: 0.0, w, h: s.height }, &tabs[i], hovered == Some(i), s, &x, measure, true),
+            Slot::Tab(i) => place(&mut bar, i, Rect { x: left, y: 0.0, w, h: s.height }, &tabs[i], hovered == Some(i), s, &x, measure, true, ""),
         }
         left += w;
     }
@@ -1571,14 +1812,26 @@ fn drop_undrawn_chips(bar: &mut Bar) {
     bar.chip_texts.retain(|_| *k.next().unwrap_or(&true));
 }
 
+/// Options for vertical tab bar layout with top accessory band, search, and sort order.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VerticalOptions<'a> {
+    pub top_band: f32,
+    pub search_query: &'a str,
+    pub order_mode: crate::tab_bar_order::TabBarOrder,
+    pub display_order: &'a [usize],
+    pub tab_sections: &'a [Option<usize>],
+    pub sections: &'a [crate::tab_bar_order::OrderSection],
+}
+
+#[derive(Clone, Copy, Debug)]
+enum VerticalSlot {
+    Chip { tab: usize, parent: bool },
+    Section(usize),
+    Tab(usize),
+}
+
 /// Lays out a side bar (`PSM update:`, vertical orientation), `bar_width` by `bar_height`
-/// points, scrolled down by `offset`: a row `Settings::height` high per tab and per group chip
-/// (a chip is a one-row band, `PSM heightOfTabGroupChipCell:`), none for a hidden tab, each
-/// laid out as a horizontal tab is at the bar's width, the whole title kept on a pinned tab.
-/// With `ScrollableSideTabBar` every row is placed and the rows scroll; without it, the rows
-/// that fit keep their height and the rest go to the overflow menu, whose button takes the
-/// bottom row (`PSM:2105-2133`, `YS frameForOverflowButtonWithAddTabButton:`). A side bar has
-/// no "+" (`iTermTabBarControlView.m:283`).
+/// points, scrolled down by `offset`.
 pub fn build_vertical(
     tabs: &[TabInput],
     bar_width: f32,
@@ -1588,27 +1841,89 @@ pub fn build_vertical(
     s: &Settings,
     measure: &dyn Fn(&str, f32, bool) -> f32,
 ) -> Bar {
+    build_vertical_with(tabs, bar_width, bar_height, offset, hovered, s, &VerticalOptions::default(), measure)
+}
+
+/// Lays out a vertical tab bar with top accessory band, sort order, section headings, and search.
+#[allow(clippy::too_many_arguments)]
+pub fn build_vertical_with(
+    tabs: &[TabInput],
+    bar_width: f32,
+    bar_height: f32,
+    offset: f32,
+    hovered: Option<usize>,
+    s: &Settings,
+    opts: &VerticalOptions<'_>,
+    measure: &dyn Fn(&str, f32, bool) -> f32,
+) -> Bar {
     let x = texts(tabs, s, measure, false);
-    let slots = slots(tabs, s.minimal, measure);
+    let mut vslots: Vec<VerticalSlot> = Vec::new();
+    if opts.order_mode == crate::tab_bar_order::TabBarOrder::Manual {
+        for sl in slots(tabs, s.minimal, measure) {
+            match sl {
+                Slot::Chip { tab, parent, .. } => vslots.push(VerticalSlot::Chip { tab, parent }),
+                Slot::Tab(i) => vslots.push(VerticalSlot::Tab(i)),
+            }
+        }
+    } else {
+        let mut current_sec: Option<usize> = None;
+        let ordered_iter: Box<dyn Iterator<Item = usize>> = if opts.display_order.is_empty() {
+            Box::new(0..tabs.len())
+        } else {
+            Box::new(opts.display_order.iter().copied())
+        };
+        for i in ordered_iter {
+            if i >= tabs.len() {
+                continue;
+            }
+            if tabs[i].hidden {
+                vslots.push(VerticalSlot::Tab(i));
+                continue;
+            }
+            let sec = opts.tab_sections.get(i).copied().flatten();
+            if sec != current_sec {
+                current_sec = sec;
+                if let Some(s_idx) = sec {
+                    vslots.push(VerticalSlot::Section(s_idx));
+                }
+            }
+            vslots.push(VerticalSlot::Tab(i));
+        }
+    }
     let row = s.height;
-    let height = |sl: &Slot| match *sl {
-        Slot::Tab(i) if tabs[i].hidden => 0.0,
+    let heading_lh = section_heading_line_height(s.font);
+    let heading_h = heading_lh + 10.0;
+    let height = |sl: &VerticalSlot| match *sl {
+        VerticalSlot::Tab(i) if tabs[i].hidden => 0.0,
+        VerticalSlot::Section(_) => heading_h,
         _ => row,
     };
-    let mut bar = Bar { height: bar_height, font: s.font, vertical: true, ..Bar::default() };
-    // Each place's top, for a prefix of the places.
-    let mut tops: Vec<f32> = Vec::with_capacity(slots.len());
+    let top_band = opts.top_band.max(0.0);
+    let tabs_h = (bar_height - top_band).max(0.0);
+    let search_text_width = if opts.search_query.is_empty() { 0.0 } else { measure(opts.search_query, s.font, false) };
+    let mut bar = Bar {
+        height: bar_height,
+        width: bar_width,
+        font: s.font,
+        vertical: true,
+        top_band,
+        search_query: opts.search_query.to_string(),
+        search_text_width,
+        order_mode: opts.order_mode,
+        ..Bar::default()
+    };
+    let mut tops: Vec<f32> = Vec::with_capacity(vslots.len());
     if s.prefs.scrollable {
-        let total: f32 = slots.iter().map(height).sum();
-        bar.content = if total > bar_height { total } else { 0.0 };
-        let mut y = -offset;
-        for sl in &slots {
+        let total: f32 = vslots.iter().map(height).sum();
+        bar.content = if total > tabs_h { total } else { 0.0 };
+        let mut y = top_band - offset;
+        for sl in &vslots {
             tops.push(y);
             y += height(sl);
         }
     } else {
-        let mut y = 0.0;
-        for sl in &slots {
+        let mut y = top_band;
+        for sl in &vslots {
             let h = height(sl);
             if h == 0.0 {
                 tops.push(y);
@@ -1619,10 +1934,8 @@ pub fn build_vertical(
                 y += h;
                 continue;
             }
-            // Out of room: the last row that fits gives its place to the overflow button,
-            // past any hidden tabs before it.
             if !tops.is_empty() && bar_height - y < h {
-                while !tops.is_empty() && matches!(slots[tops.len() - 1], Slot::Tab(i) if tabs[i].hidden) {
+                while !tops.is_empty() && matches!(vslots[tops.len() - 1], VerticalSlot::Tab(i) if tabs[i].hidden) {
                     tops.pop();
                 }
                 tops.pop();
@@ -1631,10 +1944,11 @@ pub fn build_vertical(
         }
     }
     let name_room = bar_width - 1.0 - 2.0 * crate::scene::GROUP_NAME_PAD;
+    let indent = crate::tab_bar_order::SECTION_INDENT.min(bar_width);
     for (k, &top) in tops.iter().enumerate() {
-        let rect = Rect { x: 0.0, y: top, w: bar_width, h: row };
-        match slots[k] {
-            Slot::Chip { tab: first, parent, .. } => {
+        match vslots[k] {
+            VerticalSlot::Chip { tab: first, parent } => {
+                let rect = Rect { x: 0.0, y: top, w: bar_width, h: row };
                 let (collapsed, has_att) = if parent {
                     tabs[first].group.as_ref().and_then(|g| g.parent.as_ref()).map_or((false, false), |p| (p.collapsed, p.attention.is_some()))
                 } else {
@@ -1644,19 +1958,57 @@ pub fn build_vertical(
                 let att = if collapsed && has_att { crate::scene::GROUP_COLLAPSED_ATTENTION } else { 0.0 };
                 place_chip(&mut bar, tabs, first, parent, rect, name_room - chevron - att, measure);
             }
-            Slot::Tab(i) if tabs[i].hidden => {}
-            Slot::Tab(i) => place(&mut bar, i, rect, &tabs[i], hovered == Some(i), s, &x, measure, false),
+            VerticalSlot::Section(s_idx) => {
+                if let Some(sec) = opts.sections.get(s_idx) {
+                    let detail_w = sec.detail.as_deref().map_or(0.0, |d| measure(d, s.font, false));
+                    let name_w = measure(&sec.name, s.font, true);
+                    bar.section_headings.push(SectionHeading {
+                        id: sec.identifier.clone(),
+                        name: sec.name.clone(),
+                        detail: sec.detail.clone(),
+                        tool_tip: sec.tool_tip.clone(),
+                        rect: Rect { x: 0.0, y: top, w: bar_width, h: heading_h },
+                        guide_bottom: top,
+                        line_height: heading_lh,
+                        text_width: detail_w + name_w,
+                    });
+                }
+            }
+            VerticalSlot::Tab(i) if tabs[i].hidden => {}
+            VerticalSlot::Tab(i) => {
+                let in_section = opts.order_mode != crate::tab_bar_order::TabBarOrder::Manual
+                    && opts.tab_sections.get(i).copied().flatten().is_some();
+                let rect = if in_section {
+                    if let Some(sec) = bar.section_headings.last_mut() {
+                        sec.guide_bottom = top + row;
+                    }
+                    Rect { x: indent, y: top, w: (bar_width - indent).max(0.0), h: row }
+                } else {
+                    Rect { x: 0.0, y: top, w: bar_width, h: row }
+                };
+                place(&mut bar, i, rect, &tabs[i], hovered == Some(i), s, &x, measure, false, opts.search_query);
+            }
         }
     }
-    bar.hidden = slots[tops.len()..].iter().filter_map(|sl| match *sl {
-        Slot::Tab(i) if !tabs[i].hidden => Some(i),
+    bar.hidden = vslots[tops.len()..].iter().filter_map(|sl| match *sl {
+        VerticalSlot::Tab(i) if !tabs[i].hidden => Some(i),
         _ => None,
     }).collect();
     if !bar.hidden.is_empty() {
         bar.overflow = Some(Rect { x: 0.0, y: bar_height - row, w: bar_width, h: row });
     }
+    bar.section_headings.retain(|sec| sec.guide_bottom > sec.rect.y);
     drop_undrawn_chips(&mut bar);
     bar
+}
+
+/// Extent of the last cell, chip, or section heading taking up space along the bar's axis
+/// (`968515251`, skipping zero-size collapsed hidden tab members).
+pub fn content_extent(bar: &Bar) -> f32 {
+    let cells = bar.cells.iter().map(|(_, _, r)| if bar.vertical { r.y + r.h } else { r.x + r.w });
+    let chips = bar.chips.iter().map(|(_, r)| if bar.vertical { r.y + r.h } else { r.x + r.w });
+    let secs = bar.section_headings.iter().map(|s| if bar.vertical { s.rect.y + s.rect.h } else { s.rect.x + s.rect.w });
+    cells.chain(chips).chain(secs).fold(if bar.vertical { bar.top_band } else { 0.0 }, f32::max)
 }
 
 /// What a point on the bar is over (`PSM mouseDown:`).
@@ -1669,6 +2021,12 @@ pub enum Hit {
     Overflow,
     /// A group chip: an index into `Bar::chips`.
     Chip(usize),
+    /// Vertical tab bar search input field.
+    SearchField,
+    /// Clear button inside the vertical tab bar search field.
+    SearchClear,
+    /// Order button beside the vertical tab bar search field.
+    OrderButton,
     /// The bar with nothing on it.
     Bar,
 }
@@ -1685,6 +2043,20 @@ pub fn hit(bar: &Bar, offset: f32, x: f32, y: f32) -> Option<Hit> {
     if x < 0.0 || y < 0.0 || y >= bar.height {
         return None;
     }
+    if bar.vertical && bar.top_band > 0.0 && y < bar.top_band {
+        if let Some((_, search_field, clear_btn, order_btn)) = accessory_rects(bar.width, bar.top_band) {
+            if !bar.search_query.is_empty() && search_field.w >= 36.0 && clear_btn.contains(x, y) {
+                return Some(Hit::SearchClear);
+            }
+            if search_field.contains(x, y) {
+                return Some(Hit::SearchField);
+            }
+            if order_btn.contains(x, y) {
+                return Some(Hit::OrderButton);
+            }
+        }
+        return Some(Hit::Bar);
+    }
     // The buttons sit over the tabs scrolled under them.
     if bar.overflow.is_some_and(|r| r.contains(x, y)) {
         return Some(Hit::Overflow);
@@ -1697,7 +2069,13 @@ pub fn hit(bar: &Bar, offset: f32, x: f32, y: f32) -> Option<Hit> {
     if let Some(k) = bar.chips.iter().position(|(_, r)| r.contains(cx, cy)) {
         return Some(Hit::Chip(k));
     }
-    let Some((i, layout, cell)) = bar.cells.iter().find(|(_, _, r)| r.contains(cx, cy)) else {
+    let Some((i, layout, cell)) = bar.cells.iter().find(|(_, _, r)| {
+        if bar.vertical {
+            cy >= r.y && cy < r.y + r.h && cx >= 0.0 && cx < r.x + r.w
+        } else {
+            r.contains(cx, cy)
+        }
+    }) else {
         return Some(Hit::Bar);
     };
     // `closeButtonVisible`: the button is one only while drawn. Its y is from the tab's top.
@@ -2109,7 +2487,7 @@ mod tests {
     }
 
     fn run(text: &str, bold: bool, italic: bool, underline: bool) -> Run {
-        Run { text: text.into(), bold, italic, underline, color: None }
+        Run { text: text.into(), bold, italic, underline, color: None, highlight: false }
     }
 
     fn tinted(text: &str, color: [u8; 3]) -> Run {
@@ -2605,10 +2983,16 @@ mod tests {
             ],
             settings: defaults(),
             vertical: false,
+            top_band: 0.0,
             scale: 1.0,
             active,
             hovered,
             multi_selected,
+            search_query: String::new(),
+            order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+            display_order: Vec::new(),
+            tab_sections: Vec::new(),
+            sections: Vec::new(),
             area_w,
             area_h: 24.0,
             offset,
@@ -2697,5 +3081,123 @@ mod tests {
         assert!(f.quads.iter().any(|q| q.color == scene::rgba(c_p, 1.0) && q.rect.h == 2.0), "parent 2pt strip");
         assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.text == "1")), "collapsed count badge");
         assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.text == scene::MINIMAL_CHEVRON_GLYPH.to_string())), "collapsed chevron");
+    }
+
+    #[test]
+    fn collapsed_chip_at_end_of_vertical_bar_keeps_valid_extent() {
+        let s = defaults();
+        let g = |first: bool| Some(ChipInput {
+            id: "g".into(),
+            name: "Group".into(),
+            color: crate::palette::rgb(0, 122, 255),
+            collapsed: true,
+            count: 2,
+            first,
+            parent: None,
+            attention: None,
+        });
+        // Normal tab followed by collapsed group at the end of the vertical bar.
+        let tabs = [
+            input("first", 1),
+            TabInput { group: g(true), hidden: true, ..input("a", 2) },
+            TabInput { group: g(false), hidden: true, ..input("b", 3) },
+        ];
+        let bar = build_vertical(&tabs, 150.0, 200.0, 0.0, None, &s, &six_per_char);
+        assert_eq!(bar.cells.len(), 1);
+        assert_eq!(bar.chips, vec![("g".to_string(), Rect { x: 0.0, y: 24.0, w: 150.0, h: 24.0 })]);
+        // Extent must reach the end of the collapsed chip (48.0), not stop at the last non-hidden tab (24.0).
+        assert_eq!(content_extent(&bar), 48.0);
+        assert_eq!(hit(&bar, 0.0, 20.0, 36.0), Some(Hit::Chip(0)));
+    }
+
+    #[test]
+    fn bar_cache_invalidates_on_search_and_order_changes() {
+        use crate::tab_bar_order::{OrderSection, TabBarOrder};
+
+        let mut cache = BarCache::default();
+        let make_key = || BarCacheKey {
+            inputs: vec![input("alpha", 1), input("beta", 2)],
+            settings: defaults(),
+            vertical: true,
+            top_band: TOP_ACCESSORY_BAND_HEIGHT,
+            scale: 1.0,
+            active: 0,
+            hovered: None,
+            multi_selected: Vec::new(),
+            search_query: String::new(),
+            order_mode: TabBarOrder::Manual,
+            display_order: Vec::new(),
+            tab_sections: Vec::new(),
+            sections: Vec::new(),
+            area_w: 180.0,
+            area_h: 240.0,
+            offset: 0.0,
+            has_gpu: false,
+            font_sig: String::new(),
+            font_px: 0.0,
+        };
+        let measure = |t: &str, _pt: f32, _b: bool| t.chars().count() as f32 * 6.0;
+        let secs = [OrderSection {
+            identifier: "iTermTabBarOrderSection:status:0:wait".into(),
+            name: "Waiting".into(),
+            detail: None,
+            tool_tip: None,
+        }];
+        let order = [1usize, 0];
+        let tab_secs = [Some(0), Some(0)];
+
+        let p0 = BarProbe {
+            multi_selected: &[],
+            search_query: "",
+            order_mode: TabBarOrder::Manual,
+            display_order: &[],
+            tab_sections: &[],
+            sections: &[],
+        };
+        cache.get_or_build_with_probe(make_key(), p0, &measure);
+        assert_eq!(cache.builds(), 1);
+
+        // Zero-allocation probe on hit.
+        let key0 = make_key();
+        let (matched, allocs) = crate::render_fx::counting::count(|| {
+            cache.unscrolled.as_ref().unwrap().0.matches_with_probe(&key0, &p0)
+        });
+        assert!(matched);
+        assert_eq!(allocs, 0, "search/order BarCache probe must allocate zero bytes");
+
+        // Changing search query invalidates and highlights matched runs.
+        let p_search = BarProbe { search_query: "al", ..p0 };
+        let b_search = cache.get_or_build_with_probe(make_key(), p_search, &measure);
+        assert_eq!(cache.builds(), 2);
+        assert!(b_search.texts[0].runs.iter().any(|(r, _)| r.highlight && r.text == "al"));
+
+        // Probing again with the same borrowed query hits with 0 allocations.
+        let key1 = make_key();
+        let (matched2, allocs2) = crate::render_fx::counting::count(|| {
+            cache.unscrolled.as_ref().unwrap().0.matches_with_probe(&key1, &p_search)
+        });
+        assert!(matched2);
+        assert_eq!(allocs2, 0);
+
+        // Changing order mode / sections / display order invalidates and indents tabs by 12pt.
+        let p_sorted = BarProbe {
+            multi_selected: &[],
+            search_query: "al",
+            order_mode: TabBarOrder::Status,
+            display_order: &order,
+            tab_sections: &tab_secs,
+            sections: &secs,
+        };
+        let b_sorted = cache.get_or_build_with_probe(make_key(), p_sorted, &measure);
+        assert_eq!(cache.builds(), 3);
+        assert_eq!(b_sorted.section_headings.len(), 1);
+        assert_eq!(b_sorted.section_headings[0].rect.y, TOP_ACCESSORY_BAND_HEIGHT);
+        assert_eq!(b_sorted.cells[0].2.x, crate::tab_bar_order::SECTION_INDENT);
+        // Clicking the 12pt indent strip still hits the indented tab.
+        assert_eq!(hit(&b_sorted, 0.0, 4.0, b_sorted.cells[0].2.y + 4.0), Some(Hit::Tab(1)));
+        // Clicking inside the top accessory band hits SearchField / OrderButton, never tabs.
+        let (_, sf, _, ob) = accessory_rects(180.0, TOP_ACCESSORY_BAND_HEIGHT).unwrap();
+        assert_eq!(hit(&b_sorted, 0.0, sf.x + 4.0, sf.y + 4.0), Some(Hit::SearchField));
+        assert_eq!(hit(&b_sorted, 0.0, ob.x + 4.0, ob.y + 4.0), Some(Hit::OrderButton));
     }
 }

@@ -385,6 +385,9 @@ impl App {
         if let Some(t) = w.as_table_mut() {
             crate::toolbelt::write_arrangement(t, &self.toolbelt_arranged());
             crate::lock_location::stamp(t, self.loc_lock.as_ref(), this_window);
+            if this_window {
+                arrangement::write_tab_bar_order(t, self.tab_bar_order.mode);
+            }
         }
         if let (Some(h), Some(t)) = (&self.hotkey, w.as_table_mut()) {
             t.insert(arrangement::HOTKEY_WINDOW_KEY.into(), Value::Boolean(true));
@@ -1116,6 +1119,7 @@ impl App {
         // The state changed after `apply_window_style` ran the border rule.
         self.apply_border();
         self.restore_toolbelt(&crate::toolbelt::read_arrangement(w));
+        self.set_tab_bar_order(arrangement::read_tab_bar_order(w));
         self.relayout();
         Ok(())
     }

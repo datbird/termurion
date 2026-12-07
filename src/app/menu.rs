@@ -1129,7 +1129,7 @@ impl App {
         if self.snippet_or_action_picked(id, event_loop) || self.toolbelt_picked(id, event_loop) {
             return;
         }
-        if self.chat_list_picked(id, event_loop) || self.chat_menu_picked(id, event_loop) || self.cmd_button_picked(id, event_loop) || self.inline_menu_picked(id) || self.browser_menu_picked(id, event_loop) || self.find_mode_picked(id) || self.context_picked(id, event_loop) || self.named_mark_picked(id) || self.porthole_language_picked(id) || self.tab_overflow_picked(id) || self.color_picked(id) || self.status_bar_picked(id, event_loop) {
+        if self.tab_bar_order_picked(id) || self.chat_list_picked(id, event_loop) || self.chat_menu_picked(id, event_loop) || self.cmd_button_picked(id, event_loop) || self.inline_menu_picked(id) || self.browser_menu_picked(id, event_loop) || self.find_mode_picked(id) || self.context_picked(id, event_loop) || self.named_mark_picked(id) || self.porthole_language_picked(id) || self.tab_overflow_picked(id) || self.color_picked(id) || self.status_bar_picked(id, event_loop) {
             return;
         }
         if let Some(item) = menus::by_id(id) {
@@ -1592,12 +1592,8 @@ impl App {
                 self.menus_dirty = true;
             }
             "maximizePane:" => self.toggle_maximize(),
-            "nextTab:" | "previousTab:" => {
-                let n = self.tabs.len();
-                if n > 0 {
-                    self.select_tab(if item.selector == "nextTab:" { (self.active + 1) % n } else { (self.active + n - 1) % n });
-                }
-            }
+            "nextTab:" => self.step_tab(true),
+            "previousTab:" => self.step_tab(false),
             "moveTabLeft:" => self.move_active_tab(-1),
             "moveTabRight:" => self.move_active_tab(1),
             "nextTabGroup:" => self.select_tab_group(1),

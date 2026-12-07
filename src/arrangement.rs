@@ -450,6 +450,25 @@ pub fn choose_profile(session: &Value, saved: &[(String, String)]) -> ProfileCho
     ProfileChoice::Embedded(copy.clone())
 }
 
+pub const TAB_BAR_ORDER_KEY: &str = crate::tab_bar_order::ARRANGEMENT_KEY;
+
+/// Writes a window's tab bar sort order into its arrangement table (omitted for `Manual`).
+pub fn write_tab_bar_order(w: &mut Table, order: crate::tab_bar_order::TabBarOrder) {
+    if order != crate::tab_bar_order::TabBarOrder::Manual {
+        w.insert(TAB_BAR_ORDER_KEY.into(), Value::Integer(order.as_int()));
+    } else {
+        w.remove(TAB_BAR_ORDER_KEY);
+    }
+}
+
+/// Reads `"Tab Bar Order"` from a saved window arrangement table (`Manual` when absent or unknown).
+pub fn read_tab_bar_order(w: &Value) -> crate::tab_bar_order::TabBarOrder {
+    w.get(TAB_BAR_ORDER_KEY)
+        .and_then(|v| v.as_integer())
+        .and_then(crate::tab_bar_order::TabBarOrder::from_int)
+        .unwrap_or(crate::tab_bar_order::TabBarOrder::Manual)
+}
+
 /// Writes a pane's reference into its session table (session restoration only).
 pub fn save_reference(session: &mut Table, guid: &str) {
     session.insert(SESSION_REF_KEY.into(), Value::String(guid.into()));
@@ -1537,5 +1556,21 @@ mod tests {
         marked.insert(ADOPT_FX_KEY.into(), Value::String("Codex".into()));
         mark_adoptable(&mut marked);
         assert_eq!(adoptable_fx_pick(&Value::Table(marked), true), None);
+    }
+
+    #[test]
+    fn tab_bar_order_round_trips_in_arrangement() {
+        use crate::tab_bar_order::TabBarOrder;
+        let mut t = Table::new();
+        assert_eq!(read_tab_bar_order(&Value::Table(t.clone())), TabBarOrder::Manual);
+        write_tab_bar_order(&mut t, TabBarOrder::Status);
+        assert_eq!(t.get(TAB_BAR_ORDER_KEY).and_then(|v| v.as_integer()), Some(1));
+        assert_eq!(read_tab_bar_order(&Value::Table(t.clone())), TabBarOrder::Status);
+        write_tab_bar_order(&mut t, TabBarOrder::Directory);
+        assert_eq!(t.get(TAB_BAR_ORDER_KEY).and_then(|v| v.as_integer()), Some(2));
+        assert_eq!(read_tab_bar_order(&Value::Table(t.clone())), TabBarOrder::Directory);
+        write_tab_bar_order(&mut t, TabBarOrder::Manual);
+        assert!(!t.contains_key(TAB_BAR_ORDER_KEY));
+        assert_eq!(read_tab_bar_order(&Value::Table(t)), TabBarOrder::Manual);
     }
 }

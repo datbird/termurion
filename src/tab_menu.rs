@@ -57,6 +57,10 @@ pub struct TabCtx {
     pub layout_locked: bool,
     /// Snooze state for the tab (`Some` when at least one session in the tab has an active status).
     pub snooze: Option<SnoozeState>,
+    /// Vertical tab bar search filter is active (`PT isSearchingTabBar`).
+    pub searching: bool,
+    /// Vertical tab bar is ordered by Status or Directory (`PT tabBarIsSorted`).
+    pub sorted: bool,
 }
 
 /// Snooze menu state for a tab or Session Status row (`SnoozeMenu.swift`).
@@ -171,10 +175,10 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
     let unpinned_other = (0..c.pinned.len()).any(|i| i != c.index && !c.pinned[i]);
     let unpinned_after = (c.index + 1..c.pinned.len()).any(|i| !c.pinned[i]);
     if unpinned_other {
-        menu.push(item(id("close-others"), "Close Other Tabs", free));
+        menu.push(item(id("close-others"), "Close Other Tabs", free && !c.searching));
     }
     if unpinned_after {
-        menu.push(item(id("close-right"), if c.vertical { "Close Tabs Below" } else { "Close Tabs to the Right" }, free));
+        menu.push(item(id("close-right"), if c.vertical { "Close Tabs Below" } else { "Close Tabs to the Right" }, free && !c.searching && !c.sorted));
     }
     separate(&mut menu);
     let pinned = c.pinned.get(c.index).copied().unwrap_or(false);
@@ -182,7 +186,7 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
         menu.push(item(id("move-window"), "Move to New Window", free));
     }
     if !c.tmux {
-        menu.push(item(id("pin"), if pinned { "Unpin Tab" } else { "Pin Tab" }, true));
+        menu.push(item(id("pin"), if pinned { "Unpin Tab" } else { "Pin Tab" }, !c.searching && !c.sorted));
     }
     if let Some(s) = &c.snooze {
         menu.push(snooze_submenu(TAB_PREFIX, &c.tab.to_string(), s.snoozed, s.until.as_deref()));
@@ -255,40 +259,54 @@ pub fn group_menu(group: &str, collapsed: bool, whole_window: bool, vertical: bo
 /// A group chip's context menu with optional "Move Group Into" targets and "Move Group Out of
 /// Parent Group" (`PT:9427-9478`).
 pub fn group_menu_with_nesting(group: &str, collapsed: bool, whole_window: bool, vertical: bool, move_into_targets: &[(String, String)], has_parent: bool) -> Vec<Entry> {
+    group_menu_with_options(group, collapsed, whole_window, vertical, move_into_targets, has_parent, false)
+}
+
+/// Group chip context menu with search-mode disabling (`PT tabActionsDisabledDuringSearch`).
+pub fn group_menu_with_options(
+    group: &str,
+    collapsed: bool,
+    whole_window: bool,
+    vertical: bool,
+    move_into_targets: &[(String, String)],
+    has_parent: bool,
+    searching: bool,
+) -> Vec<Entry> {
     let id = |action: &str| format!("{GROUP_PREFIX}{action}:{group}");
     let on = |action: &str, label: &str| item(id(action), label, true);
+    let act = |action: &str, label: &str| item(id(action), label, !searching);
     let mut menu = vec![
         on("new-tab", "New Tab in Group"),
         Entry::Separator,
-        if collapsed { on("expand", "Expand Group") } else { item(id("collapse"), "Collapse Group", !whole_window) },
+        if collapsed { act("expand", "Expand Group") } else { item(id("collapse"), "Collapse Group", !whole_window && !searching) },
         Entry::Separator,
         on("rename", "Rename Group\u{2026}"),
         on("color", "Group Color"),
         Entry::Separator,
-        on("duplicate", "Duplicate Group"),
-        on("move-window", "Move Group to New Window"),
+        act("duplicate", "Duplicate Group"),
+        act("move-window", "Move Group to New Window"),
     ];
     if !move_into_targets.is_empty() {
         let entries = move_into_targets
             .iter()
             .map(|(pid, name)| {
                 let label = if name.is_empty() { "Unnamed Group".to_string() } else { name.clone() };
-                Entry::Item { id: format!("{GROUP_PREFIX}move-into:{group}:{pid}"), label, enabled: true, checked: None }
+                Entry::Item { id: format!("{GROUP_PREFIX}move-into:{group}:{pid}"), label, enabled: !searching, checked: None }
             })
             .collect();
         menu.push(Entry::Submenu { label: "Move Group Into".into(), entries });
     }
     if has_parent {
-        menu.push(on("move-out", "Move Group Out of Parent Group"));
+        menu.push(act("move-out", "Move Group Out of Parent Group"));
     }
     menu.extend([
-        on("save", "Save Group as Window Arrangement\u{2026}"),
+        act("save", "Save Group as Window Arrangement\u{2026}"),
         Entry::Separator,
-        on("ungroup", "Remove All Tabs from Group"),
+        act("ungroup", "Remove All Tabs from Group"),
         Entry::Separator,
-        on("close", "Close Group"),
-        on("close-others", "Close Other Tabs"),
-        on("close-right", if vertical { "Close Tabs Below" } else { "Close Tabs to the Right" }),
+        act("close", "Close Group"),
+        act("close-others", "Close Other Tabs"),
+        act("close-right", if vertical { "Close Tabs Below" } else { "Close Tabs to the Right" }),
     ]);
     menu
 }
@@ -334,6 +352,8 @@ mod tests {
             multi_selected: Vec::new(),
             layout_locked: false,
             snooze: None,
+            searching: false,
+            sorted: false,
         }
     }
 
@@ -615,5 +635,26 @@ mod tests {
         assert_eq!(snooze_action_duration("snooze-custom"), None);
         assert_eq!(parse("tab-menu:snooze-15m:7"), Some(("snooze-15m".into(), "7".into())));
         assert_eq!(parse("tab-menu:unsnooze:7"), Some(("unsnooze".into(), "7".into())));
+    }
+
+    #[test]
+    fn search_and_sort_disable_mutating_menu_items() {
+        let sorted = tab_menu(&TabCtx { sorted: true, vertical: true, ..ctx() });
+        assert!(matches!(find(&sorted, "Pin Tab"), Entry::Item { enabled: false, .. }));
+        assert!(matches!(find(&sorted, "Close Tabs Below"), Entry::Item { enabled: false, .. }));
+        assert!(matches!(find(&sorted, "Close Other Tabs"), Entry::Item { enabled: true, .. }));
+
+        let searching = tab_menu(&TabCtx { searching: true, vertical: true, ..ctx() });
+        assert!(matches!(find(&searching, "Pin Tab"), Entry::Item { enabled: false, .. }));
+        assert!(matches!(find(&searching, "Close Other Tabs"), Entry::Item { enabled: false, .. }));
+        assert!(matches!(find(&searching, "Close Tabs Below"), Entry::Item { enabled: false, .. }));
+        assert!(matches!(find(&searching, "Close Tab"), Entry::Item { enabled: true, .. }));
+
+        let gmenu = group_menu_with_options("g1", false, false, true, &[("p1".into(), "Parent".into())], true, true);
+        for disabled_label in ["Collapse Group", "Duplicate Group", "Move Group to New Window", "Close Group", "Close Other Tabs", "Close Tabs Below", "Remove All Tabs from Group", "Move Group Out of Parent Group"] {
+            assert!(matches!(find(&gmenu, disabled_label), Entry::Item { enabled: false, .. }), "{disabled_label}");
+        }
+        assert!(matches!(find(&gmenu, "New Tab in Group"), Entry::Item { enabled: true, .. }));
+        assert!(matches!(find(&gmenu, "Rename Group\u{2026}"), Entry::Item { enabled: true, .. }));
     }
 }

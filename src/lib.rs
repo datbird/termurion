@@ -82,6 +82,7 @@ pub mod hexcolor;
 pub mod pane_title;
 pub mod pane_move;
 pub mod tab_layout;
+pub mod tab_bar_order;
 pub mod tab_drag;
 pub mod tab_flash;
 pub mod tab_groups;

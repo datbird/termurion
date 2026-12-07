@@ -154,7 +154,7 @@ pub fn press_arm(hit: crate::tab_layout::Hit, reorder: bool, add_drags: bool) ->
         Hit::Tab(_) | Hit::Close(_) | Hit::Bar => Arm::Window,
         Hit::Chip(_) => Arm::Chip,
         Hit::Add if add_drags => Arm::AddButton,
-        Hit::Add | Hit::Overflow => Arm::None,
+        Hit::Add | Hit::Overflow | Hit::SearchField | Hit::SearchClear | Hit::OrderButton => Arm::None,
     }
 }
 

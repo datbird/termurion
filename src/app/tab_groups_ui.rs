@@ -107,6 +107,9 @@ impl App {
     /// member is a tmux tab, so the group never straddles the pinned boundary (`tab_groups::apply_pin`,
     /// `PTS:372-392`).
     pub(super) fn toggle_pin(&mut self, tab: u64) {
+        if self.is_searching_tab_bar() || self.tab_bar_is_sorted() {
+            return;
+        }
         let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
         if self.tmux_of(self.tabs[at].focused()).is_some() || !self.layout_allowed(LayoutOp::ReorderTab) {
             return;
@@ -158,6 +161,9 @@ impl App {
     /// `tab_groups::nested_single_tab_move` (or `single_tab_move` when unnested). Lock Layout refuses.
     pub(super) fn move_active_tab(&mut self, offset: i32) {
         if self.tabs.len() < 2 || !self.layout_allowed(LayoutOp::ReorderTab) {
+            return;
+        }
+        if self.move_active_tab_ordered_or_searching(offset) {
             return;
         }
         self.clear_multi_selection();
@@ -618,6 +624,9 @@ impl App {
     /// A click on a group's chip (`PT toggleTabGroupCollapsed:`, `PT:9621-9637`): a collapsed
     /// group expands, an expanded one collapses unless it is the whole window.
     pub(super) fn toggle_group_collapsed(&mut self, group: &str) {
+        if self.is_searching_tab_bar() || self.tab_bar_is_sorted() {
+            return;
+        }
         let Some(&first) = self.members(group).first() else { return };
         if self.tabs[first].group.as_ref().is_some_and(|g| g.is_collapsed(group)) {
             self.expand_group(group);
@@ -629,6 +638,9 @@ impl App {
     /// Select Next Tab Group (`offset` 1) or Select Previous Tab Group (-1)
     /// (`PT selectTabGroupByOffset:`, `PT:2930-2950`).
     pub(super) fn select_tab_group(&mut self, offset: i32) {
+        if self.tab_bar_is_sorted() {
+            return;
+        }
         if let Some(i) = tab_groups::select_by_offset_nested(&self.group_order(), &self.parent_order(), self.active, offset) {
             self.select_tab(i);
         }
@@ -910,6 +922,8 @@ impl App {
             multi_selected,
             layout_locked: self.win_locks.layout,
             snooze,
+            searching: self.is_searching_tab_bar(),
+            sorted: self.tab_bar_is_sorted(),
         };
         self.show_entries(&tab_menu::tab_menu(&ctx), "Tab menu");
     }
@@ -923,7 +937,7 @@ impl App {
         let vertical = tab_position::vertical(self.tab_position());
         let has_parent = self.tabs[first].group.as_ref().is_some_and(|g| g.id == group && g.parent.is_some());
         let targets = move_into_targets(&self.tabs, group);
-        self.show_entries(&tab_menu::group_menu_with_nesting(group, collapsed, whole, vertical, &targets, has_parent), "Tab group menu");
+        self.show_entries(&tab_menu::group_menu_with_options(group, collapsed, whole, vertical, &targets, has_parent, self.is_searching_tab_bar()), "Tab group menu");
     }
 
     /// A pick from the tab or group context menu runs it (`PT:8253-8500`, `PT:9427-9478`).

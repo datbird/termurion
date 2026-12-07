@@ -475,15 +475,17 @@ impl App {
         let html = self.globals.bool("HTMLTabTitles");
         let home = crate::platform::paths::home_dir();
 
-        // Preserve MRU order, appending any tab not yet tracked by `mru.order()`.
+        // Preserve MRU order, appending any tab not yet tracked by `mru.order()` in display order.
         let mut ordered: Vec<&Tab> = Vec::with_capacity(self.tabs.len());
         for &id in self.mru.order() {
             if let Some(t) = self.tabs.iter().find(|t| t.id == id) {
                 ordered.push(t);
             }
         }
-        for t in &self.tabs {
-            if !ordered.iter().any(|o| o.id == t.id) {
+        for i in self.tab_indices_in_shortcut_order() {
+            if let Some(t) = self.tabs.get(i)
+                && !ordered.iter().any(|o| o.id == t.id)
+            {
                 ordered.push(t);
             }
         }

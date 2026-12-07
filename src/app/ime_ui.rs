@@ -90,6 +90,9 @@ impl App {
     /// `to_terminal` writes a key (the view returns to the bottom, a Filter or Zoom view ends, a
     /// frozen or replaying pane takes nothing).
     fn ime_type(&mut self, id: PaneId, text: &str, event_loop: &ActiveEventLoop) {
+        if self.tab_search_type_text(text) {
+            return;
+        }
         let (composer, field) = self.composer_keys_owner();
         let (tool, belt) = self.ime_belt_owner();
         let owners = Owners {

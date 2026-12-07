@@ -34,7 +34,7 @@ pub(super) struct WinSlot {
     title_bars: Vec<(PaneId, crate::pane_title::Geometry)>,
     title_press: Option<super::pane_title_ui::TitlePress>,
     /// The tab bar as last laid out, in points, not scrolled (`build_frame`).
-    tab_bar: crate::tab_layout::Bar,
+    pub(super) tab_bar: crate::tab_layout::Bar,
     /// Cached tab-bar layout for this window.
     tab_bar_cache: Option<crate::tab_layout::BarCache>,
     /// The tab bar's scroll offset in points.
@@ -60,6 +60,10 @@ pub(super) struct WinSlot {
     side_bar_preferred: f32,
     /// A side tab bar's scroll offset in points.
     side_bar_scroll: f32,
+    /// Per-window vertical tab bar search query, sort order, and 2-second pointer-hold state.
+    pub(super) tab_bar_order: crate::tab_bar_order::BarOrderState,
+    /// Whether the vertical tab bar's search field has keyboard focus.
+    pub(super) tab_search_focused: bool,
     /// The tab bar's flash in full screen.
     pub(super) tab_flash: crate::tab_flash::Flash,
     /// The window kept its size when the tab bar showed, to stay on screen (`PT _excursionPrevented`).
@@ -210,6 +214,8 @@ impl WinSlot {
             dropdown_views: Default::default(),
             side_bar_preferred: crate::tab_position::DEFAULT_SIDE_WIDTH,
             side_bar_scroll: 0.0,
+            tab_bar_order: Default::default(),
+            tab_search_focused: false,
             tab_flash: crate::tab_flash::Flash::new(),
             excursion_prevented: false,
             bar_was_visible: false,
@@ -361,6 +367,8 @@ impl App {
         swap(&mut self.dropdown_views, &mut s.dropdown_views);
         swap(&mut self.side_bar_preferred, &mut s.side_bar_preferred);
         swap(&mut self.side_bar_scroll, &mut s.side_bar_scroll);
+        swap(&mut self.tab_bar_order, &mut s.tab_bar_order);
+        swap(&mut self.tab_search_focused, &mut s.tab_search_focused);
         swap(&mut self.tab_flash, &mut s.tab_flash);
         swap(&mut self.excursion_prevented, &mut s.excursion_prevented);
         swap(&mut self.bar_was_visible, &mut s.bar_was_visible);
@@ -1253,6 +1261,8 @@ impl WinSlot {
             dropdown_views: Default::default(),
             side_bar_preferred: crate::tab_position::DEFAULT_SIDE_WIDTH,
             side_bar_scroll: 0.0,
+            tab_bar_order: Default::default(),
+            tab_search_focused: false,
             tab_flash: crate::tab_flash::Flash::new(),
             excursion_prevented: false,
             bar_was_visible: false,
@@ -2686,6 +2696,23 @@ mod tests {
         for field in ["multi_selected", "multi_anchor", "extending_multi"] {
             assert!(win.contains(&format!("pub(super) {field}:")), "WinSlot must declare {field}");
             assert_eq!(win.matches(&format!("{field}: ")).count() >= 2, true, "WinSlot::new and new_empty must init {field}");
+            assert!(swap_fn.contains(&format!("swap(&mut self.{field}, &mut s.{field});")), "swap_live must swap {field}");
+        }
+    }
+
+    #[test]
+    fn tab_bar_order_is_in_swap_live() {
+        let slot = WinSlot::new_empty();
+        assert_eq!(slot.tab_bar_order.mode, crate::tab_bar_order::TabBarOrder::Manual);
+        assert!(slot.tab_bar_order.search_query.is_empty());
+        assert!(!slot.tab_search_focused);
+
+        let win = include_str!("windows_ui.rs");
+        let swap_fn = &win[win.find("pub(super) fn swap_live(").unwrap()..];
+        let swap_fn = &swap_fn[..swap_fn.find("\n    }\n").unwrap()];
+        for field in ["tab_bar_order", "tab_search_focused"] {
+            assert!(win.contains(&format!("pub(super) {field}:")), "WinSlot must declare {field}");
+            assert!(win.matches(&format!("{field}: ")).count() >= 2, "WinSlot::new and new_empty must init {field}");
             assert!(swap_fn.contains(&format!("swap(&mut self.{field}, &mut s.{field});")), "swap_live must swap {field}");
         }
     }

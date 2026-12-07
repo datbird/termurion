@@ -24,6 +24,15 @@ impl App {
     pub(super) fn tab_drag_press(&mut self, hit: tab_layout::Hit) {
         let start = self.cursor;
         self.tab_drop_marker = None;
+        if self.tab_bar_is_sorted() && matches!(hit, tab_layout::Hit::Tab(_) | tab_layout::Hit::Chip(_)) {
+            if self.tab_drag_moves_window(start) {
+                self.drag = Drag::Window { start };
+            }
+            return;
+        }
+        if self.is_searching_tab_bar() && matches!(hit, tab_layout::Hit::Chip(_)) {
+            return;
+        }
         let reorder = matches!(hit, tab_layout::Hit::Tab(_)) && self.layout_allowed_quiet(LayoutOp::ReorderTab);
         let add_drags = self.globals.bool("AllowDragOnAddTabButton") && self.new_tab_button_rect().is_some_and(|r| r.contains(start.0, start.1));
         match (tab_drag::press_arm(hit, reorder, add_drags), hit) {
@@ -255,6 +264,12 @@ impl App {
     fn window_bar_point(&self, screen: (i32, i32)) -> Option<(u64, f32, f32)> {
         let under = crate::platform::window::root_at(screen.0, screen.1)?;
         self.windows.parked().find_map(|(k, s)| {
+            if s.tab_bar.vertical && s.tab_bar_order.mode != crate::tab_bar_order::TabBarOrder::Manual {
+                return None;
+            }
+            if matches!(self.drag, Drag::Chip { .. }) && s.tab_bar.vertical && s.tab_bar_order.is_searching() {
+                return None;
+            }
             let hwnd = s.gpu.as_ref().and_then(|g| super::menu::hwnd_of(&g.window)).filter(|h| *h == under)?;
             let (bar, _, _) = s.tab_bar_drawn.as_ref()?;
             let (x, y) = crate::platform::window::screen_to_client(hwnd, screen.0, screen.1)?;
@@ -315,6 +330,9 @@ impl App {
     /// held, the pointer's place along the bar still gives the slot, so a crooked reorder neither
     /// tears the tab off nor drops it in another window's bar.
     fn own_bar_drop(&self, x: f32, y: f32, from: usize, exceeded: bool) -> Option<Drop> {
+        if self.tab_bar_is_sorted() || self.is_searching_tab_bar() {
+            return None;
+        }
         let bar = self.tab_bar_rect()?;
         let vertical = tab_position::vertical(self.tab_position());
         let (x, y) = if bar.contains(x, y) {
@@ -337,6 +355,9 @@ impl App {
     /// The slot and optional parent group the group `group` dragged by its chip drops at under
     /// (`x`, `y`) in this window's tab bar (`tab_drag::group_drop_slot_nested`); None off the bar.
     fn own_bar_group_drop(&self, group: &str, x: f32, y: f32) -> Option<(usize, Option<String>)> {
+        if self.tab_bar_is_sorted() || self.is_searching_tab_bar() {
+            return None;
+        }
         self.tab_bar_rect().filter(|b| b.contains(x, y))?;
         let (rects, vertical) = (self.bar_tab_rects(), tab_position::vertical(self.tab_position()));
         let slot = tab_drag::drop_index(&rects, x, y, vertical);
@@ -463,6 +484,7 @@ impl App {
         }
         // `dest` is a terminal window, so the tab always lands there.
         self.enter(dest);
+        self.clear_tab_bar_search(false);
         let dest_selected = self.tabs.get(self.active).map(|t| t.id);
         let join = join.and_then(|g| self.members(&g).first().map(|&at| (g, at)));
         let slot = join.as_ref().map_or(slot, |(_, at)| *at);

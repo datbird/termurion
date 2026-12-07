@@ -606,6 +606,7 @@ impl App {
         let field = c.is_some_and(|c| c.field_focused || (c.shown == Shown::Field && c.focused));
         field
             || self.belt.focus.is_some()
+            || self.tab_search_focused
             || self.typing_in_find().is_some()
             || self.copy_modes.contains_key(&pane)
             || self.completion.is_some()

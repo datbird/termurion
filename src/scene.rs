@@ -3904,17 +3904,27 @@ pub fn tab_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::
 /// row in pixels in `tabs` order (a zero-size rect for a tab with no row or a row wholly
 /// outside `area`) and each chip shown with its group id.
 #[allow(clippy::too_many_arguments)]
+fn vertical_tabs_area(bar: &crate::tab_layout::Bar, area: Rect, scale: f32) -> Rect {
+    if bar.vertical {
+        let top_px = (bar.top_band * scale).clamp(0.0, area.h);
+        Rect { x: area.x, y: area.y + top_px, w: area.w, h: (area.h - top_px).max(0.0) }
+    } else {
+        Rect { w: (crate::tab_layout::tab_area_width(bar, area.w / scale) * scale).min(area.w), ..area }
+    }
+}
+
 pub fn tab_bar_vertical(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab_layout::Bar, area: Rect, scale: f32, font_scale: f32, line: f32, key: bool, overflow_down: bool, pal: &crate::tab_theme::TabPalette) -> (Vec<Rect>, Vec<(Rect, String)>) {
     draw_bar(frame, tabs, active, bar, area, scale, font_scale, line, key, overflow_down, pal);
     let px = |r: Rect| Rect { x: area.x + r.x * scale, y: area.y + r.y * scale, w: r.w * scale, h: r.h * scale };
+    let tabs_area = vertical_tabs_area(bar, area, scale);
     let mut rects = vec![Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }; tabs.len()];
     for (i, _, r) in &bar.cells {
         let row = px(*r);
-        if let (Some(slot), Some(_)) = (rects.get_mut(*i), cut(row, area)) {
+        if let (Some(slot), Some(_)) = (rects.get_mut(*i), cut(row, tabs_area)) {
             *slot = row;
         }
     }
-    let chips = bar.chips.iter().filter_map(|(id, r)| cut(px(*r), area).map(|_| (px(*r), id.clone()))).collect();
+    let chips = bar.chips.iter().filter_map(|(id, r)| cut(px(*r), tabs_area).map(|_| (px(*r), id.clone()))).collect();
     (rects, chips)
 }
 
@@ -3926,10 +3936,15 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
     use crate::tab_theme::over;
     frame.quads.push(Quad { rect: area, color: rgba(pal.bar, 1.0) });
     let px = |r: Rect| Rect { x: area.x + r.x * scale, y: area.y + r.y * scale, w: r.w * scale, h: r.h * scale };
-    let tabs_area = if bar.vertical { area } else { Rect { w: (tab_layout::tab_area_width(bar, area.w / scale) * scale).min(area.w), ..area } };
-    // The bar's room beyond the last tab, in the margin fill.
-    let far = bar.cells.iter().map(|(_, _, r)| if bar.vertical { area.y + (r.y + r.h) * scale } else { area.x + (r.x + r.w) * scale }).fold(if bar.vertical { area.y } else { area.x }, f32::max);
-    let margin = if bar.vertical { Rect { y: far, h: area.y + area.h - far, ..area } } else { Rect { x: far, w: area.x + area.w - far, ..area } };
+    let tabs_area = vertical_tabs_area(bar, area, scale);
+    // The bar's room beyond the last tab, collapsed chip, or section heading, in the margin fill
+    // (iTerm2 968515251).
+    let start_far = if bar.vertical { tabs_area.y } else { area.x };
+    let cell_far = bar.cells.iter().map(|(_, _, r)| if bar.vertical { area.y + (r.y + r.h) * scale } else { area.x + (r.x + r.w) * scale });
+    let chip_far = bar.chips.iter().map(|(_, r)| if bar.vertical { area.y + (r.y + r.h) * scale } else { area.x + (r.x + r.w) * scale });
+    let heading_far = bar.section_headings.iter().map(|h| if bar.vertical { area.y + (h.rect.y + h.rect.h) * scale } else { area.x + (h.rect.x + h.rect.w) * scale });
+    let far = cell_far.chain(chip_far).chain(heading_far).fold(start_far, f32::max);
+    let margin = if bar.vertical { Rect { y: far, h: (area.y + area.h - far).max(0.0), ..area } } else { Rect { x: far, w: (area.x + area.w - far).max(0.0), ..area } };
     // Minimal's end inset with the selected tab in the overflow menu is the bar's color, the
     // selected tab's (`drawEndInset`, `MIN:437-451`); a side bar's is always the unselected one.
     let inset = if pal.minimal.is_some() && !bar.vertical && bar.hidden.contains(&active) { pal.selected } else { pal.margin };
@@ -4067,9 +4082,21 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
         let y = cell.y + ((cell.h - title_h) / 2.0).floor() + offset;
         let mut run_x = x;
         let font_px = bar.font * scale;
-        // A `<font color>` run draws in its own color.
-        let run_color = |r: &crate::tab_layout::Run| r.color.map_or(color, |[r, g, b]| crate::palette::rgb(r, g, b));
+        // A highlighted search span renders black text over sRGB (1, 0.9, 0.2); `<font color>`
+        // runs otherwise draw in their own color.
+        let run_color = |r: &crate::tab_layout::Run| {
+            if r.highlight {
+                crate::tab_bar_order::SEARCH_HIGHLIGHT_FG
+            } else {
+                r.color.map_or(color, |[r, g, b]| crate::palette::rgb(r, g, b))
+            }
+        };
         for (run, w) in &text.runs {
+            if run.highlight
+                && let Some(hr) = cut(Rect { x: run_x, y, w: w * scale, h: title_h }, clip)
+            {
+                frame.quads.push(Quad { rect: hr, color: crate::tab_bar_order::SEARCH_HIGHLIGHT_BG_SRGB });
+            }
             if run.underline {
                 // Tab titles have no font underline metrics, so place the stroke just below the
                 // centered title baseline (`0.8 * font_px`).
@@ -4087,25 +4114,84 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             let sw = text.subtitle_width * scale;
             let x = if text.subtitle_truncate { sl.x } else { sl.x + (sl.w - sw) / 2.0 };
             let y = cell.y + ((cell.h - sub_h) / 2.0).floor() + offset + title_h + SUBTITLE_OFFSET * scale;
-            frame.rows.push(TextRow { x, y, spans: vec![span(sub.clone(), tab.subtitle_color.unwrap_or(color), false, false, false)].into(), clip, scale: sub_scale, face: crate::render::DEFAULT_FACE });
+            let sub_color = tab.subtitle_color.unwrap_or(color);
+            if !text.subtitle_runs.is_empty() {
+                let mut sx = x;
+                for (_, w, hi) in &text.subtitle_runs {
+                    if *hi
+                        && let Some(hr) = cut(Rect { x: sx, y, w: w * scale, h: sub_h }, clip)
+                    {
+                        frame.quads.push(Quad { rect: hr, color: crate::tab_bar_order::SEARCH_HIGHLIGHT_BG_SRGB });
+                    }
+                    sx += w * scale;
+                }
+                let spans: Vec<Span> = text
+                    .subtitle_runs
+                    .iter()
+                    .map(|(part, _, hi)| {
+                        let col = if *hi { crate::tab_bar_order::SEARCH_HIGHLIGHT_FG } else { sub_color };
+                        span(part.clone(), col, false, false, false)
+                    })
+                    .collect();
+                frame.rows.push(TextRow { x, y, spans: spans.into(), clip, scale: sub_scale, face: crate::render::DEFAULT_FACE });
+            } else {
+                frame.rows.push(TextRow { x, y, spans: vec![span(sub.clone(), sub_color, false, false, false)].into(), clip, scale: sub_scale, face: crate::render::DEFAULT_FACE });
+            }
         }
     }
-    // Minimal: the bar's room before the first tab is drawn as an unselected tab, or as the selected
-    // one when the first tab is selected and the setting says so (`drawStartInset`, `MIN:439-453`).
+    // Minimal: the bar's room before the first item is drawn as an unselected tab, or as the
+    // selected one when the first tab is selected and the setting says so (`drawStartInset`,
+    // `MIN:439-453`). Also fill section heading rows and the 12pt indent strip beside indented
+    // tabs with the unselected tab fill (`PSMMinimalTabStyle.drawSectionBackgroundInRect`).
     if let Some(m) = &pal.minimal {
-        let first = bar.cells.iter().min_by(|a, b| (a.2.x + a.2.y).total_cmp(&(b.2.x + b.2.y)));
-        if let Some((i, _, r)) = first {
-            let gap = if bar.vertical { Rect { h: (px(*r).y - area.y).max(0.0), ..area } } else { Rect { w: (px(*r).x - area.x).max(0.0), ..area } };
-            if gap.w > 0.0 && gap.h > 0.0 {
-                let color = match selected_deco {
-                    Some((_, _, back, _)) if *i == active && m.left_inset_is_first_tab => back,
-                    _ => pal.margin.color,
+        let first_cell = bar.cells.iter().min_by(|a, b| (a.2.x + a.2.y).total_cmp(&(b.2.x + b.2.y)));
+        let first_heading_y = if bar.vertical { bar.section_headings.iter().map(|h| px(h.rect).y).reduce(f32::min) } else { None };
+        let start_y = tabs_area.y;
+        match (first_cell, first_heading_y) {
+            (Some((i, _, r)), hy) => {
+                let cell_pos = px(*r);
+                let heading_first = hy.is_some_and(|y| y < cell_pos.y);
+                let gap = if bar.vertical {
+                    let first_y = hy.map_or(cell_pos.y, |y| y.min(cell_pos.y));
+                    Rect { x: tabs_area.x, y: start_y, w: tabs_area.w, h: (first_y - start_y).max(0.0) }
+                } else {
+                    Rect { w: (cell_pos.x - area.x).max(0.0), ..area }
                 };
-                frame.quads.push(Quad { rect: gap, color: rgba(color, 1.0) });
+                if gap.w > 0.0 && gap.h > 0.0 {
+                    let color = match selected_deco {
+                        Some((_, _, back, _)) if !heading_first && *i == active && m.left_inset_is_first_tab => back,
+                        _ => pal.margin.color,
+                    };
+                    frame.quads.push(Quad { rect: gap, color: rgba(color, 1.0) });
+                }
+            }
+            (None, Some(y)) if bar.vertical => {
+                let gap = Rect { x: tabs_area.x, y: start_y, w: tabs_area.w, h: (y - start_y).max(0.0) };
+                if gap.w > 0.0 && gap.h > 0.0 {
+                    frame.quads.push(Quad { rect: gap, color: rgba(pal.margin.color, 1.0) });
+                }
+            }
+            _ => {}
+        }
+        if bar.vertical && !bar.section_headings.is_empty() {
+            for h in &bar.section_headings {
+                let hr = px(h.rect);
+                fill_quad(frame, hr, pal.unselected);
+            }
+            for (i, _, r) in &bar.cells {
+                if r.x > 0.0 {
+                    let cell = px(*r);
+                    let overlap = if tabs.get(*i).is_some_and(|t| t.color.is_some()) { 0.0 } else { 1.0 };
+                    let strip = Rect { x: area.x, y: cell.y, w: (cell.x - area.x + overlap).max(0.0), h: cell.h };
+                    fill_quad(frame, strip, pal.unselected);
+                }
             }
         }
     }
     group_runs(frame, active, bar, area, tabs_area, scale, font_scale, line, pal);
+    if bar.vertical && !bar.section_headings.is_empty() {
+        draw_section_headings(frame, tabs, active, bar, area, tabs_area, scale, font_scale, line, pal);
+    }
     // Tint non-active multi-selected tabs with 0.25 of the accent color (`drawMultiSelectionHighlights`).
     if bar.cells.iter().filter(|(i, _, _)| tabs.get(*i).is_some_and(|t| t.multi_selected)).count() >= 2 {
         let (ar, ag, ab) = crate::platform::window_style::accent_color().unwrap_or((0x00, 0x67, 0xC0));
@@ -4240,6 +4326,8 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
     // Minimal: the outline notch around the selected tab replaces the edge line (`MIN:600-875`).
     if let Some(m) = &pal.minimal {
         let first = bar.cells.iter().map(|(i, _, r)| (*i, r.x + r.y)).min_by(|a, b| a.1.total_cmp(&b.1)).map(|c| c.0);
+        let notch_bar = if bar.vertical { tabs_area } else { area };
+        let heading_first = bar.vertical && bar.section_headings.first().is_some_and(|h| bar.cells.first().is_none_or(|c| h.rect.y <= c.2.y));
         use crate::tab_position::TabPosition;
         if let Some((_, _, r)) = bar.cells.iter().find(|(i, _, _)| *i == active) {
             // One tab in all (`bar.cells.count`, which also counts the overflow menu and collapsed
@@ -4251,7 +4339,7 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
                 _ => false,
             };
             if !skip {
-                for r in minimal_notch(area, px(*r), bar.position, m.left_inset_is_first_tab, first == Some(active)) {
+                for r in minimal_notch(notch_bar, px(*r), bar.position, m.left_inset_is_first_tab, !heading_first && first == Some(active)) {
                     fill_quad(frame, r, m.outline);
                 }
             }
@@ -4267,7 +4355,7 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
                 Some(Rect { x: area.x + area.w - margin, w: margin, ..area })
             };
             if let Some(stand_in) = stand_in {
-                for r in minimal_notch_parts(area, stand_in, bar.position, m.left_inset_is_first_tab, false).0 {
+                for r in minimal_notch_parts(notch_bar, stand_in, bar.position, m.left_inset_is_first_tab, false).0 {
                     fill_quad(frame, r, m.outline);
                 }
             }
@@ -4308,6 +4396,170 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             frame.rows.push(TextRow { x, y, spans: vec![span(ch.to_string(), color, false, false, true)].into(), clip: clip_rect(rect, area), scale: s, face: crate::render::DEFAULT_FACE });
         }
     }
+    if bar.vertical && bar.top_band > 0.0 {
+        draw_top_accessory_band(frame, bar, area, scale, font_scale, line, pal);
+    }
+}
+
+/// Draws Status/Directory section headings, their trailing hairline rule, the 1pt guide line
+/// starting 2pt under the text at 12pt from the leading edge, and the 2pt OS-accent strip beside
+/// the selected tab (`PSMTabBarControl drawSectionHeadingsInRect:` / `drawSectionGuidesInRect:`).
+#[allow(clippy::too_many_arguments)]
+fn draw_section_headings(
+    frame: &mut Frame,
+    _tabs: &[TabLook],
+    active: usize,
+    bar: &crate::tab_layout::Bar,
+    area: Rect,
+    tabs_area: Rect,
+    scale: f32,
+    font_scale: f32,
+    line: f32,
+    pal: &crate::tab_theme::TabPalette,
+) {
+    let px = |r: Rect| Rect { x: area.x + r.x * scale, y: area.y + r.y * scale, w: r.w * scale, h: r.h * scale };
+    let text_base = crate::tab_theme::over(pal.bar, pal.text_unselected);
+            let name_color = blend(text_base, pal.bar, 0.2);
+            let dim_color = blend(text_base, pal.bar, 0.55);
+    let rule_color = rgba(text_base, 0.25);
+    let guide_color = rgba(text_base, 0.35);
+    let guide_offset = crate::tab_bar_order::SECTION_INDENT * scale;
+    let heading_scale = bar.font * font_scale;
+    let heading_h_px = line * heading_scale;
+    let span = |text: String, color: Rgb, bold: bool| Span {
+        text,
+        color,
+        bold,
+        italic: false,
+        alt_font: false,
+        icon: false,
+        prose: true,
+        badge: false,
+        toolbelt: false,
+        fake_bold: false,
+        ligatures: 0,
+        mask: 0,
+        font: 0,
+    };
+    let active_cell = bar.cells.iter().find(|(i, _, _)| *i == active).map(|(_, _, r)| *r);
+    let (ar, ag, ab) = crate::platform::window_style::accent_color().unwrap_or((0x00, 0x67, 0xC0));
+    let accent = rgba(rgb(ar, ag, ab), 1.0);
+    for h in &bar.section_headings {
+        let r = px(h.rect);
+        let text_x = r.x + guide_offset;
+        let mid_y = (r.y + r.h / 2.0).round();
+        if cut(r, tabs_area).is_some() {
+            let text_y = (mid_y - heading_h_px / 2.0).round();
+            let avail_w = (r.x + r.w - 10.0 * scale - text_x).max(0.0);
+            let clip = clip_rect(Rect { x: text_x, y: r.y, w: avail_w, h: r.h }, tabs_area);
+            if clip.w > 0.0 && clip.h > 0.0 {
+                let mut spans = Vec::new();
+                if let Some(detail) = h.detail.as_ref().filter(|d| !d.is_empty()) {
+                    spans.push(span(detail.clone(), dim_color, false));
+                }
+                spans.push(span(h.name.clone(), name_color, true));
+                frame.rows.push(TextRow { x: text_x, y: text_y, spans: spans.into(), clip, scale: heading_scale, face: crate::render::DEFAULT_FACE });
+            }
+            let rule_min_x = text_x + (h.text_width * scale).ceil().min(avail_w) + 8.0 * scale;
+            let rule_max_x = r.x + r.w - 10.0 * scale;
+            if rule_max_x - rule_min_x >= 8.0 * scale {
+                frame.quads.push(Quad { rect: Rect { x: rule_min_x, y: mid_y, w: rule_max_x - rule_min_x, h: 1.0 }, color: rule_color });
+            }
+        }
+        let guide_top = (mid_y + (h.line_height * scale) / 2.0 + 2.0 * scale).round();
+        let guide_bottom = area.y + h.guide_bottom * scale;
+        if guide_bottom > guide_top {
+            let gw = scale.round().max(1.0);
+            frame.quads.push(Quad { rect: Rect { x: text_x, y: guide_top, w: gw, h: guide_bottom - guide_top }, color: guide_color });
+            if let Some(sel) = active_cell
+                && sel.x > 0.0
+                && sel.y >= h.rect.y + h.rect.h - 0.5
+                && sel.y + sel.h <= h.guide_bottom + 0.5
+            {
+                let sc = px(sel);
+                let sw = (2.0 * scale).round().max(1.0);
+                frame.quads.push(Quad { rect: Rect { x: text_x, y: sc.y, w: sw, h: sc.h }, color: accent });
+            }
+        }
+    }
+}
+
+/// Draws the 32pt vertical tab bar top accessory band containing the `"Search Tabs"` field and the
+/// order button (`\u{E8CB}`).
+fn draw_top_accessory_band(frame: &mut Frame, bar: &crate::tab_layout::Bar, area: Rect, scale: f32, font_scale: f32, line: f32, pal: &crate::tab_theme::TabPalette) {
+    let Some((band, search_field, clear_btn, order_btn)) = crate::tab_layout::accessory_rects(bar.width, bar.top_band) else {
+        return;
+    };
+    let px = |r: Rect| Rect { x: area.x + r.x * scale, y: area.y + r.y * scale, w: r.w * scale, h: r.h * scale };
+    let band_px = px(band);
+    frame.quads.push(Quad { rect: band_px, color: rgba(pal.bar, 1.0) });
+    fill_quad(frame, band_px, pal.margin);
+    let divider_color = if pal.edge.alpha > 0.0 { rgba(pal.edge.color, pal.edge.alpha) } else { rgba(pal.text_unselected.color, 0.25) };
+    frame.quads.push(Quad { rect: Rect { x: band_px.x, y: band_px.y + band_px.h - 1.0, w: band_px.w, h: 1.0 }, color: divider_color });
+
+    let field_px = px(search_field);
+    let clear_px = px(clear_btn);
+    let order_px = px(order_btn);
+    let (ink, field_bg) = if pal.dark_controls { (TAB_TEXT, FIELD_BG_DARK) } else { (BELT_TEXT_LIGHT, rgb(0xff, 0xff, 0xff)) };
+    let dim_ink = crate::tab_theme::over(pal.bar, pal.text_unselected);
+    let placeholder_ink = blend(ink, field_bg, 0.45);
+    rounded_box(&mut frame.quads, field_px, 4.0 * scale, rgba(field_bg, 1.0));
+    let border = if bar.search_focused { rgba(LIST_SELECTED, 1.0) } else { rgba(DIVIDER, if pal.dark_controls { 1.0 } else { 0.4 }) };
+    frame_lines(&mut frame.quads, field_px, border);
+
+    let span = |text: String, color: Rgb, icon: bool| Span {
+        text,
+        color,
+        bold: false,
+        italic: false,
+        alt_font: false,
+        icon,
+        prose: !icon,
+        badge: false,
+        toolbelt: false,
+        fake_bold: false,
+        ligatures: 0,
+        mask: 0,
+        font: 0,
+    };
+    let icon_pt = 10.0;
+    let icon_s = icon_pt * font_scale;
+    let icon_em = icon_pt * scale;
+    let search_icon_x = field_px.x + 6.0 * scale;
+    let icon_y = field_px.y + ((field_px.h - line * icon_s) / 2.0).floor();
+    frame.rows.push(TextRow { x: search_icon_x, y: icon_y, spans: vec![span("\u{E721}".into(), dim_ink, true)].into(), clip: field_px, scale: icon_s, face: crate::render::DEFAULT_FACE });
+
+    let text_x = search_icon_x + icon_em + 4.0 * scale;
+    let right_limit = if !bar.search_query.is_empty() { clear_px.x - 2.0 * scale } else { field_px.x + field_px.w - 4.0 * scale };
+    let t_scale = bar.font * font_scale;
+    let t_h = line * t_scale;
+    let text_y = field_px.y + ((field_px.h - t_h) / 2.0).floor();
+    let text_clip = Rect { x: text_x, y: field_px.y + 1.0, w: (right_limit - text_x).max(0.0), h: (field_px.h - 2.0).max(0.0) };
+    if text_clip.w > 0.0 && text_clip.h > 0.0 {
+        if bar.search_query.is_empty() {
+            frame.rows.push(TextRow { x: text_x, y: text_y, spans: vec![span(crate::tab_bar_order::SEARCH_PLACEHOLDER.into(), placeholder_ink, false)].into(), clip: text_clip, scale: t_scale, face: crate::render::DEFAULT_FACE });
+        } else {
+            frame.rows.push(TextRow { x: text_x, y: text_y, spans: vec![span(bar.search_query.clone(), ink, false)].into(), clip: text_clip, scale: t_scale, face: crate::render::DEFAULT_FACE });
+        }
+        if bar.search_focused {
+            let caret_x = (text_x + bar.search_text_width * scale).min((right_limit - scale.max(1.0)).max(text_x));
+            frame.quads.push(Quad { rect: Rect { x: caret_x, y: text_y, w: scale.max(1.0), h: t_h.min(text_clip.h) }, color: rgba(ink, 1.0) });
+        }
+    }
+    if !bar.search_query.is_empty() {
+        let cx = clear_px.x + ((clear_px.w - icon_em) / 2.0).floor();
+        let cy = clear_px.y + ((clear_px.h - line * icon_s) / 2.0).floor();
+        frame.rows.push(TextRow { x: cx, y: cy, spans: vec![span("\u{E711}".into(), dim_ink, true)].into(), clip: clear_px, scale: icon_s, face: crate::render::DEFAULT_FACE });
+    }
+
+    let sorted = bar.order_mode != crate::tab_bar_order::TabBarOrder::Manual;
+    if sorted {
+        rounded_box(&mut frame.quads, order_px, 4.0 * scale, rgba(LIST_SELECTED, 0.22));
+    }
+    let ox = order_px.x + ((order_px.w - icon_em) / 2.0).floor();
+    let oy = order_px.y + ((order_px.h - line * icon_s) / 2.0).floor();
+    let order_color = if sorted { LIST_SELECTED } else { dim_ink };
+    frame.rows.push(TextRow { x: ox, y: oy, spans: vec![span("\u{E8CB}".into(), order_color, true)].into(), clip: order_px, scale: icon_s, face: crate::render::DEFAULT_FACE });
 }
 
 /// The 1-pixel lines of the Minimal outline notch (`MIN:600-875`) as disjoint rectangles: along
@@ -4350,12 +4602,13 @@ pub fn minimal_notch_parts(bar: Rect, selected: Rect, position: crate::tab_posit
         }
         Left | Right => {
             let edge = if position == Left { bar.x + bar.w - 1.0 } else { bar.x };
+            let (hx, hw) = if position == Left { (selected.x, (bar.x + bar.w - selected.x).max(0.0)) } else { (bar.x, (selected.x + selected.w - bar.x).max(0.0)) };
             if !(first_selected && left_inset_is_first_tab) {
                 add(&mut before, Rect { x: edge, y: bar.y, w: 1.0, h: selected.y - bar.y });
-                add(&mut before, Rect { x: bar.x, y: selected.y, w: bar.w, h: 1.0 });
+                add(&mut before, Rect { x: hx, y: selected.y, w: hw, h: 1.0 });
             }
             let below = selected.y + selected.h;
-            add(&mut after_parts, Rect { x: bar.x, y: below - 1.0, w: bar.w, h: 1.0 });
+            add(&mut after_parts, Rect { x: hx, y: below - 1.0, w: hw, h: 1.0 });
             add(&mut after_parts, Rect { x: edge, y: below, w: 1.0, h: bar.y + bar.h - below });
         }
     }
@@ -9790,6 +10043,56 @@ mod tests {
         assert_eq!(rects[0], row(0.0));
         assert_eq!((rects[1].h, rects[2].h), (0.0, 0.0), "in the overflow menu");
         assert!(f.rows.iter().any(|r| r.y >= 36.0 && r.spans.iter().any(|s| s.icon && s.text == TAB_OVERFLOW_GLYPH.to_string())), "the button");
+    }
+
+    #[test]
+    fn vertical_tab_bar_search_and_sections_render() {
+        use crate::tab_bar_order::{OrderSection, SEARCH_HIGHLIGHT_BG_SRGB, SEARCH_HIGHLIGHT_FG, SEARCH_PLACEHOLDER, TabBarOrder};
+        use crate::tab_layout::{self, TabInput, VerticalOptions};
+        let s = tab_layout::Settings::from_globals(&crate::globals::Globals::empty(std::path::Path::new("unused.toml")));
+        let six = |t: &str, _pt: f32, _bold: bool| t.chars().count() as f32 * 6.0;
+        let looks = vec![
+            TabLook { title: "alpha build".into(), number: 1, ..TabLook::default() },
+            TabLook { title: "beta test".into(), number: 2, ..TabLook::default() },
+        ];
+        let inputs: Vec<TabInput> = looks
+            .iter()
+            .map(|l| TabInput { title: l.title.clone(), subtitle: String::new(), icon: false, processing: false, number: l.number, pinned: false, group: None, hidden: false, graphic: false, letter: String::new() })
+            .collect();
+        let sections = vec![OrderSection { identifier: "__section_working".into(), name: "Working".into(), detail: None, tool_tip: None }];
+        let area = Rect { x: 0.0, y: 0.0, w: 260.0, h: 160.0 };
+
+        // Empty query shows placeholder and order button.
+        let empty_opts = VerticalOptions {
+            top_band: tab_layout::TOP_ACCESSORY_BAND_HEIGHT,
+            search_query: "",
+            order_mode: TabBarOrder::Manual,
+            display_order: &[0, 1],
+            tab_sections: &[],
+            sections: &[],
+        };
+        let bar = tab_layout::build_vertical_with(&inputs, 260.0, 160.0, 0.0, None, &s, &empty_opts, &six);
+        let mut f = Frame::default();
+        tab_bar_vertical(&mut f, &looks, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &legacy());
+        assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.text == SEARCH_PLACEHOLDER)));
+        assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.icon && sp.text == "\u{E8CB}")));
+
+        // Sorted with search highlights draws srgb(1, 0.9, 0.2) + black text + section heading + 12pt guide line.
+        let sorted_opts = VerticalOptions {
+            top_band: tab_layout::TOP_ACCESSORY_BAND_HEIGHT,
+            search_query: "build",
+            order_mode: TabBarOrder::Status,
+            display_order: &[0, 1],
+            tab_sections: &[Some(0), Some(0)],
+            sections: &sections,
+        };
+        let bar = tab_layout::build_vertical_with(&inputs, 260.0, 160.0, 0.0, None, &s, &sorted_opts, &six);
+        let mut f = Frame::default();
+        tab_bar_vertical(&mut f, &looks, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &legacy());
+        assert!(f.quads.iter().any(|q| q.color == SEARCH_HIGHLIGHT_BG_SRGB));
+        assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.text == "build" && sp.color == SEARCH_HIGHLIGHT_FG)));
+        assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.text == "Working")));
+        assert!(f.quads.iter().any(|q| q.rect.x == 12.0 && q.rect.w == 1.0 && q.rect.h > 0.0), "12pt guide line");
     }
 
     #[test]
