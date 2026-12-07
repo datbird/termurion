@@ -2287,8 +2287,8 @@ impl Pane {
                     Effect::It2Cancel { guid, connid } => {
                         self.ssh.it2_events.push(crate::ssh_session::It2Event::Cancel { guid, connid });
                     }
-                    Effect::It2GrantMinted(grant) => {
-                        self.ssh.it2_events.push(crate::ssh_session::It2Event::GrantMinted(grant));
+                    Effect::It2GrantMinted { guid, grant } => {
+                        self.ssh.it2_events.push(crate::ssh_session::It2Event::GrantMinted { guid, grant });
                     }
                     Effect::It2DismissPrompt { guid } => {
                         self.ssh.it2_events.push(crate::ssh_session::It2Event::DismissPrompt { guid });

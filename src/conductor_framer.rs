@@ -387,7 +387,7 @@ impl Conductor {
     /// (`CD:1837`, `CD:2871-2879`; a restored conductor has none). Then the conductor leaves
     /// the connected hosts and tells the pane (which posts the banner and unhooks it).
     pub fn quit(&mut self) {
-        self.teardown_it2(false);
+        self.teardown_it2(true);
         self.flow_may_be_on = false;
         self.flow_pending_retry = None;
         self.stop_flow_control();
@@ -416,7 +416,8 @@ impl Conductor {
     }
 
     pub fn it2_display_name(&self) -> String {
-        format!("ssh {}", self.identity().compact(&crate::ssh_args::local_user()))
+        let raw = format!("ssh {}", self.identity().compact(&crate::ssh_args::local_user()));
+        crate::inert_files::shown_name(&raw)
     }
 
     pub fn it2_proxy_active(&self) -> bool {
@@ -3032,6 +3033,59 @@ mod tests {
         c.flow_may_be_on = true;
         let back = Conductor::from_json(&c.json()).unwrap();
         assert!(back.flow_may_be_on);
+    }
+
+    #[test]
+    fn saved_json_preserves_non_transient_it2_proxy_fields() {
+        let mut c = framing();
+        c.it2_proxy = crate::conductor_it2::IT2ProxyState {
+            nonce: Some("0123456789abcdef0123456789abcdef".into()),
+            socket_path: Some("/home/u/.iterm2/it2/abcd.sock".into()),
+            py_path: Some("/home/u/.iterm2/it2.py".into()),
+            authorized: Some(true),
+            listen_succeeded: true,
+            auth_pending: true,
+        };
+        let back = Conductor::from_json(&c.json()).unwrap();
+        assert_eq!(back.it2_proxy.nonce, c.it2_proxy.nonce);
+        assert_eq!(back.it2_proxy.socket_path, c.it2_proxy.socket_path);
+        assert_eq!(back.it2_proxy.py_path, c.it2_proxy.py_path);
+        assert_eq!(back.it2_proxy.authorized, Some(true));
+        assert!(!back.it2_proxy.listen_succeeded, "transient field stays false until re-listening");
+        assert!(!back.it2_proxy.auth_pending, "transient field stays false on restore");
+
+        // Control characters in saved it2 fields are rejected as corrupt.
+        let mut bad: serde_json::Value = serde_json::from_str(&c.json()).unwrap();
+        bad["it2_socket_path"] = serde_json::Value::String("/tmp/\x07bad".into());
+        assert!(Conductor::from_json(&bad.to_string()).is_none());
+    }
+
+    #[test]
+    fn it2_display_name_strips_control_and_bidi_and_teardown_dismisses_prompt() {
+        let mut c = Conductor::new(
+            Setup {
+                sshargs: "user\n\u{202E}evil.example ".into(),
+                client_unique_id: "A".into(),
+                ..Setup::default()
+            },
+            None,
+            "P",
+        );
+        let disp = c.it2_display_name();
+        assert!(!disp.contains('\n') && !disp.contains('\u{202E}'), "{disp:?}");
+
+        c.framed_pid = Some(100);
+        c.it2_proxy.auth_pending = true;
+        c.quit();
+        let fx = c.take_effects();
+        assert!(fx.iter().any(|e| matches!(e, Effect::It2DismissPrompt { guid } if guid == &c.guid)), "{fx:?}");
+
+        let mut c2 = framing();
+        c2.it2_proxy.auth_pending = true;
+        c2.abandon();
+        let fx2 = c2.take_effects();
+        assert!(fx2.iter().any(|e| matches!(e, Effect::It2DismissPrompt { guid } if guid == &c2.guid)), "{fx2:?}");
+        assert!(!c2.it2_proxy.auth_pending);
     }
 
     #[test]

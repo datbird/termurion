@@ -51,26 +51,37 @@ pub struct BrowserEntry {
     pub allowed: bool,
 }
 
-/// Collects remembered browser scripting / URL load permissions from `Globals`.
+fn now_secs() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Collects remembered browser scripting / URL load permissions from `Globals` (`iTermWarning` format).
 pub fn browser_entries(g: &Globals) -> Vec<BrowserEntry> {
+    let now = now_secs();
     let mut out = Vec::new();
-    for (key, value) in g.values() {
-        let Some(allowed) = value.as_bool() else { continue };
-        if let Some(site) = key.strip_prefix(BROWSER_JS_PREFIX) {
-            out.push(BrowserEntry {
-                key: key.clone(),
-                site: site.to_string(),
-                kind: BrowserKind::RunJavaScript,
-                allowed,
-            });
-        } else if let Some(site) = key.strip_prefix(BROWSER_LOAD_PREFIX) {
-            out.push(BrowserEntry {
-                key: key.clone(),
-                site: site.to_string(),
-                kind: BrowserKind::LoadUrl,
-                allowed,
-            });
+    for (key, _) in g.values() {
+        if key.ends_with("_selection") || key.ends_with("_SilenceUntil") {
+            continue;
         }
+        let (kind, site) = if let Some(site) = key.strip_prefix(BROWSER_JS_PREFIX) {
+            (BrowserKind::RunJavaScript, site)
+        } else if let Some(site) = key.strip_prefix(BROWSER_LOAD_PREFIX) {
+            (BrowserKind::LoadUrl, site)
+        } else {
+            continue;
+        };
+        if !crate::warnings::is_silenced(g, key, now) {
+            continue;
+        }
+        let allowed = crate::warnings::saved_selection(g, key) == 0;
+        out.push(BrowserEntry {
+            key: key.clone(),
+            site: site.to_string(),
+            kind,
+            allowed,
+        });
     }
     out.sort_by(|a, b| a.site.cmp(&b.site).then_with(|| a.kind.label().cmp(b.kind.label())));
     out
@@ -82,11 +93,12 @@ pub fn save_browser_entry(g: &mut Globals, site: &str, kind: BrowserKind, allowe
         return;
     }
     let key = format!("{}{}", kind.prefix(), site);
-    g.set(&key, Value::Boolean(allowed));
+    g.set(&key, Value::Boolean(true));
+    g.set(&crate::warnings::selection_key(&key), Value::Integer(if allowed { 0 } else { 1 }));
 }
 
 pub fn remove_browser_entry(g: &mut Globals, key: &str) {
-    g.unset(key);
+    crate::warnings::clear_saved(g, key);
 }
 
 pub fn host_grants(g: &Globals) -> Vec<IT2HostGrant> {
@@ -162,11 +174,14 @@ pub fn show(ctx: &egui::Context, sh: &mut Sheet, g: &mut Globals) -> Outcome {
                                 ui.strong("Allowed");
                                 ui.end_row();
                                 for (i, e) in entries.iter().enumerate() {
-                                    if ui.selectable_label(sh.selected_browser == Some(i), &e.site).clicked() {
+                                    if ui.selectable_label(sh.selected_browser == Some(i), crate::inert_files::shown_name(&e.site)).clicked() {
                                         sh.selected_browser = Some(i);
                                     }
                                     ui.label(e.kind.label());
-                                    ui.label(if e.allowed { "Yes" } else { "No" });
+                                    if ui.button(if e.allowed { "Yes" } else { "No" }).clicked() {
+                                        save_browser_entry(g, &e.site, e.kind, !e.allowed);
+                                        out.changed = true;
+                                    }
                                     ui.end_row();
                                 }
                             });
@@ -213,7 +228,7 @@ pub fn show(ctx: &egui::Context, sh: &mut Sheet, g: &mut Globals) -> Outcome {
                                 ui.strong("Allowed Since");
                                 ui.end_row();
                                 for (i, gr) in grants.iter().enumerate() {
-                                    if ui.selectable_label(sh.selected_host == Some(i), &gr.host).clicked() {
+                                    if ui.selectable_label(sh.selected_host == Some(i), crate::inert_files::shown_name(&gr.host)).clicked() {
                                         sh.selected_host = Some(i);
                                     }
                                     ui.label(format_granted_timestamp(gr.granted));
@@ -269,5 +284,44 @@ mod tests {
         assert_eq!(hosts.len(), 1);
         assert_eq!(hosts[0].host, "web.example port 2222");
         assert_eq!(format_granted_timestamp(1_700_000_000.0), "2023-11-14 22:13 UTC");
+    }
+
+    #[test]
+    fn browser_entries_follow_iterm_warning_storage_and_toggle() {
+        let mut g = Globals::empty(std::path::Path::new("perm-warning.toml"));
+        // Denied in iTermWarning: base key is true (silenced) and `_selection` is 1 (Cancel).
+        let spec_js = crate::builtin_fns::eval_js_spec("https://denied.example", "script");
+        crate::warnings::remember(&spec_js, &mut g, 1, true, 100.0);
+        // Allowed in iTermWarning: base key is true and `_selection` is 0 (OK).
+        let spec_ok = crate::builtin_fns::eval_js_spec("https://ok.example", "script");
+        crate::warnings::remember(&spec_ok, &mut g, 0, true, 100.0);
+
+        let list = browser_entries(&g);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].site, "https://denied.example");
+        assert!(!list[0].allowed);
+        assert_eq!(list[1].site, "https://ok.example");
+        assert!(list[1].allowed);
+
+        // Toggling denied -> allowed keeps base key = true and sets `_selection` = 0.
+        save_browser_entry(&mut g, "https://denied.example", BrowserKind::RunJavaScript, true);
+        assert_eq!(g.get(&list[0].key), Some(Value::Boolean(true)));
+        assert_eq!(g.get(&crate::warnings::selection_key(&list[0].key)), Some(Value::Integer(0)));
+        assert!(browser_entries(&g)[0].allowed);
+
+        // Removal calls clear_saved (clears base key, `_selection`, and `_SilenceUntil`).
+        g.set(&crate::warnings::until_key(&list[0].key), Value::Float(9_999_999_999.0));
+        remove_browser_entry(&mut g, &list[0].key);
+        assert!(g.get(&list[0].key).is_none());
+        assert!(g.get(&crate::warnings::selection_key(&list[0].key)).is_none());
+        assert!(g.get(&crate::warnings::until_key(&list[0].key)).is_none());
+        assert_eq!(browser_entries(&g).len(), 1);
+    }
+
+    #[test]
+    fn host_grants_display_strips_control_and_bidi() {
+        let clean = crate::inert_files::shown_name("bad\nhost\u{202E}port 22");
+        assert!(!clean.contains('\n') && !clean.contains('\u{202E}'));
+        assert_eq!(clean, "badhostport 22");
     }
 }

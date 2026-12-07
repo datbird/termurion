@@ -106,6 +106,53 @@ fn collect_node_sessions(node: &crate::api_model::ApiNode, window_id: &str, tab_
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum VerifyStep {
+    Ignore,
+    RevokeAndContinue,
+    RekeyAndApprove { new_host_key: String },
+    NextOrFallback,
+}
+
+pub(super) fn grant_verify_step(
+    globals: &crate::globals::Globals,
+    conductor: Option<&crate::conductor::Conductor>,
+    grant: &IT2HostGrant,
+    content: &str,
+    status: i32,
+    for_revoke: bool,
+    local_user: &str,
+) -> VerifyStep {
+    if !for_revoke {
+        let Some(c) = conductor else {
+            return VerifyStep::Ignore;
+        };
+        if !c.it2_proxy.auth_pending || c.it2_proxy.authorized.is_some() {
+            return VerifyStep::Ignore;
+        }
+    }
+    let verified = status == 0 && verify_grant_file(content, grant);
+    if !verified {
+        return VerifyStep::NextOrFallback;
+    }
+    if for_revoke {
+        return VerifyStep::RevokeAndContinue;
+    }
+    if !it2_host_grants::grant_still_present(globals, grant) {
+        return VerifyStep::NextOrFallback;
+    }
+    let Some(c) = conductor else {
+        return VerifyStep::Ignore;
+    };
+    VerifyStep::RekeyAndApprove {
+        new_host_key: c.identity().string_identifier(local_user),
+    }
+}
+
+pub(super) fn should_persist_minted_grant(conductor: Option<&crate::conductor::Conductor>) -> bool {
+    conductor.is_some_and(|c| c.it2_proxy.authorized == Some(true))
+}
+
 impl App {
     pub(super) fn invoke_sync_for_it2(&mut self, session: Option<&str>, invocation: &str) -> Result<serde_json::Value, Failure> {
         use super::script_ui::{Origin, ScopeSpec};
@@ -173,27 +220,36 @@ impl App {
     pub(super) fn ssh_it2_drain(&mut self, pane: PaneId) {
         let events = self.panes.get_mut(&pane).map(|p| p.take_ssh_it2_events()).unwrap_or_default();
         for ev in events {
-            match ev {
-                It2Event::StartRun { guid, client_unique_id, display_name, req } => {
-                    self.it2_start_run(pane, &guid, &client_unique_id, &display_name, req);
+            self.ssh_it2_handle_event(pane, ev);
+        }
+    }
+
+    pub(super) fn ssh_it2_handle_event(&mut self, pane: PaneId, ev: It2Event) {
+        match ev {
+            It2Event::StartRun { guid, client_unique_id, display_name, req } => {
+                self.it2_start_run(pane, &guid, &client_unique_id, &display_name, req);
+            }
+            It2Event::Cancel { guid, connid } => {
+                if let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor_by_guid_mut(&guid)) {
+                    c.it2_waiters.retain(|w| w.connid != connid);
+                    c.it2_finish(&connid, 1);
                 }
-                It2Event::Cancel { guid, connid } => {
-                    if let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor_by_guid_mut(&guid)) {
-                        c.it2_waiters.retain(|w| w.connid != connid);
-                    }
-                }
-                It2Event::GrantMinted(grant) => {
+                self.ssh_apply(pane);
+            }
+            It2Event::GrantMinted { guid, grant } => {
+                let conductor = self.panes.get(&pane).and_then(|p| p.conductor_by_guid(&guid));
+                if should_persist_minted_grant(conductor) {
                     add_grant(&mut self.globals, grant);
                     self.save_globals();
                 }
-                It2Event::DismissPrompt { guid } => {
-                    self.it2_dismiss_prompt(&guid);
-                }
+            }
+            It2Event::DismissPrompt { guid } => {
+                self.it2_dismiss_prompt(&guid);
             }
         }
     }
 
-    fn it2_dismiss_prompt(&mut self, guid: &str) {
+    pub(super) fn it2_dismiss_prompt(&mut self, guid: &str) {
         let bar_id = bar_id_for(guid);
         let panes: Vec<PaneId> = self.bars.keys().copied().collect();
         for p in panes {
@@ -339,7 +395,7 @@ impl App {
             display_name: display_name.clone(),
             for_revoke,
         };
-        if !self.ssh_send(ssh_pane, FileSub::Fetch { path, chunk: None, unique_id: None }, false, waiter) {
+        if !self.ssh_send_to_guid(ssh_pane, guid, FileSub::Fetch { path, chunk: None, unique_id: None }, false, waiter) {
             if !for_revoke {
                 self.it2_fail_pending_auth(ssh_pane, guid);
             }
@@ -362,36 +418,38 @@ impl App {
         let Some(grant) = candidates.get(index) else {
             return;
         };
-        let verified = status == 0 && verify_grant_file(&content, grant);
-        if verified {
-            if for_revoke {
+        let local_user = crate::ssh_args::local_user();
+        let step = {
+            let conductor = self.panes.get(&ssh_pane).and_then(|p| p.conductor_by_guid(&guid));
+            grant_verify_step(&self.globals, conductor, grant, &content, status, for_revoke, &local_user)
+        };
+        match step {
+            VerifyStep::Ignore => {}
+            VerifyStep::RevokeAndContinue => {
                 remove_grant_host(&mut self.globals, &grant.host);
                 self.save_globals();
                 if index + 1 < candidates.len() {
                     self.it2_fetch_candidate_grant(ssh_pane, &guid, &home, candidates, index + 1, caller_tmux_pane, display_name, true);
                 }
-                return;
             }
-            let identity = self
-                .panes
-                .get(&ssh_pane)
-                .and_then(|p| p.conductor_by_guid(&guid))
-                .map(|c| c.identity());
-            if let Some(identity) = identity {
-                let key = identity.string_identifier(&crate::ssh_args::local_user());
-                rekey_grant(&mut self.globals, grant, &key);
+            VerifyStep::RekeyAndApprove { new_host_key } => {
+                rekey_grant(&mut self.globals, grant, &new_host_key);
                 self.save_globals();
                 self.it2_resolve_authorization(ssh_pane, &guid, true, true);
-                return;
             }
-        }
-        if index + 1 < candidates.len() {
-            self.it2_fetch_candidate_grant(ssh_pane, &guid, &home, candidates, index + 1, caller_tmux_pane, display_name, for_revoke);
-        } else if !for_revoke {
-            if status == -1 && !self.panes.get(&ssh_pane).is_some_and(|p| p.conductor_by_guid(&guid).is_some_and(|c| c.frames_keys())) {
-                self.it2_fail_pending_auth(ssh_pane, &guid);
-            } else {
-                self.it2_present_auth_prompt(ssh_pane, &guid, &display_name, caller_tmux_pane.as_deref());
+            VerifyStep::NextOrFallback => {
+                if index + 1 < candidates.len() {
+                    self.it2_fetch_candidate_grant(ssh_pane, &guid, &home, candidates, index + 1, caller_tmux_pane, display_name, for_revoke);
+                } else if !for_revoke {
+                    let conductor = self.panes.get(&ssh_pane).and_then(|p| p.conductor_by_guid(&guid));
+                    let still_pending = conductor.is_some_and(|c| c.it2_proxy.auth_pending && c.it2_proxy.authorized.is_none());
+                    let frames_keys = conductor.is_some_and(|c| c.frames_keys());
+                    if still_pending && status == -1 && !frames_keys {
+                        self.it2_fail_pending_auth(ssh_pane, &guid);
+                    } else if still_pending {
+                        self.it2_present_auth_prompt(ssh_pane, &guid, &display_name, caller_tmux_pane.as_deref());
+                    }
+                }
             }
         }
     }
@@ -420,7 +478,9 @@ impl App {
         let id = bar_id_for(guid);
         let text = prompt_text(display_name);
         let buttons = prompt_buttons();
-        self.ask(target, &id, &text, &buttons, true);
+        if !self.ask(target, &id, &text, &buttons, true) {
+            self.it2_fail_pending_auth(ssh_pane, guid);
+        }
     }
 
     pub(super) fn it2_auth_bar(&mut self, _pane: PaneId, id: &str, button: Option<&str>) -> bool {
@@ -570,5 +630,123 @@ impl App {
             }
         }
         self.refresh_ssh_menu();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::conductor::{Command, Conductor, Setup};
+    use crate::it2_host_grants::IT2GrantToken;
+
+    fn framing_conductor(sshargs: &str, parent: Option<Box<Conductor>>) -> Conductor {
+        let mut c = Conductor::new(Setup { sshargs: sshargs.into(), client_unique_id: "id".into(), ..Setup::default() }, parent, "P");
+        c.framed_pid = Some(100);
+        c
+    }
+
+    #[test]
+    fn verify_answered_guards_toctou_and_grant_revocation() {
+        let mut globals = crate::globals::Globals::empty(std::path::Path::new("it2-verify-toctou.toml"));
+        let token = IT2GrantToken::mint();
+        let grant = token.clone().into_grant("old-host", 10.0);
+        add_grant(&mut globals, grant.clone());
+        let file = format!("{}:{}\n", token.id, token.secret);
+
+        let mut c = framing_conductor("new.example ", None);
+        c.it2_proxy.auth_pending = true;
+        c.it2_proxy.authorized = None;
+
+        // Valid pending + present grant -> rekey and approve.
+        assert!(matches!(
+            grant_verify_step(&globals, Some(&c), &grant, &file, 0, false, "local"),
+            VerifyStep::RekeyAndApprove { .. }
+        ));
+
+        // Grant revoked while verify was in flight -> refuses RekeyAndApprove (no resurrection).
+        remove_grant_host(&mut globals, "old-host");
+        assert_eq!(
+            grant_verify_step(&globals, Some(&c), &grant, &file, 0, false, "local"),
+            VerifyStep::NextOrFallback
+        );
+
+        // Conductor already resolved (denied or approved) -> Ignore on both pass and failure (never prompts).
+        add_grant(&mut globals, grant.clone());
+        c.it2_proxy.authorized = Some(false);
+        assert_eq!(grant_verify_step(&globals, Some(&c), &grant, &file, 0, false, "local"), VerifyStep::Ignore);
+        assert_eq!(grant_verify_step(&globals, Some(&c), &grant, "bad", 1, false, "local"), VerifyStep::Ignore);
+
+        c.it2_proxy.authorized = None;
+        c.it2_proxy.auth_pending = false;
+        assert_eq!(grant_verify_step(&globals, Some(&c), &grant, "bad", 1, false, "local"), VerifyStep::Ignore);
+    }
+
+    #[test]
+    fn nested_hop_grant_fetch_targets_origin_conductor_not_innermost() {
+        let outer = framing_conductor("outer.example ", None);
+        let outer_guid = outer.guid.clone();
+        let inner = framing_conductor("inner.example ", Some(Box::new(outer)));
+
+        let mut pane = Pane::idle(1, 80, 24);
+        pane.conductor = Some(Box::new(inner));
+        let mut panes = HashMap::new();
+        panes.insert(1, pane);
+
+        let mut next_id = 1;
+        let mut waiters = HashMap::new();
+        let waiter = super::super::ssh_files_app::Waiter::It2GrantVerify {
+            guid: outer_guid.clone(),
+            home: "/home/u".into(),
+            candidates: Vec::new(),
+            index: 0,
+            caller_tmux_pane: None,
+            display_name: "ssh outer.example".into(),
+            for_revoke: false,
+        };
+        let sub = FileSub::Fetch { path: "/home/u/.iterm2/it2-grants/abcd".into(), chunk: None, unique_id: None };
+        assert!(super::super::ssh_files_app::send_file_to_guid(&mut panes, 1, &outer_guid, sub, false, waiter, &mut next_id, &mut waiters));
+        assert_eq!(waiters.len(), 1);
+
+        let p = panes.get(&1).unwrap();
+        let inner_c = p.conductor.as_deref().unwrap();
+        let outer_c = inner_c.parent.as_deref().unwrap();
+        assert!(inner_c.in_flight().is_none() && inner_c.pending().is_empty(), "innermost hop must NOT receive parent's grant fetch");
+        assert!(matches!(outer_c.in_flight(), Some(Command::FramerFile(FileSub::Fetch { path, .. })) if path.contains("it2-grants/abcd")));
+    }
+
+    #[test]
+    fn cancel_event_finishes_demux_slot_and_teardown_paths_exist() {
+        // Active demux slot gets finished & freed on Cancel.
+        let mut c = framing_conductor("host.example ", None);
+        c.it2_proxy.nonce = Some("0123456789abcdef".into());
+        let nonce = c.it2_proxy.nonce.clone().unwrap();
+        let req = crate::conductor_it2::ConductorIT2Demux::encode_frame(
+            crate::conductor_it2::FRAME_HELLO,
+            serde_json::json!({"v": 1, "nonce": nonce, "argv": ["session", "list"]}).to_string().as_bytes(),
+        ).unwrap();
+        c.handle_it2("conn1 open", 0);
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, req);
+        c.handle_it2(&format!("conn1 data {b64}"), 0);
+        let fx = c.take_effects();
+        assert!(fx.iter().any(|e| matches!(e, crate::conductor::Effect::It2StartRun { .. })));
+
+        // Cancel completes and closes the demux connection slot so it cannot leak.
+        c.it2_finish("conn1", 1);
+        let cancel_fx = c.take_effects();
+        assert!(cancel_fx.iter().any(|e| matches!(e, crate::conductor::Effect::Write(_))));
+        assert!(c.it2_demux.cancel_all().is_empty(), "demux slot must be removed by it2_finish");
+
+        // Delayed GrantMinted persists only while conductor stays authorized == Some(true).
+        assert!(!should_persist_minted_grant(None));
+        assert!(!should_persist_minted_grant(Some(&c)));
+        c.it2_proxy.authorized = Some(false);
+        assert!(!should_persist_minted_grant(Some(&c)));
+        c.it2_proxy.authorized = Some(true);
+        assert!(should_persist_minted_grant(Some(&c)));
+
+        // Verify ssh_app wires both tmux prompt dismissal on drop and it2 drain in tick_ssh.
+        let ssh_app_src = include_str!("ssh_app.rs");
+        assert!(ssh_app_src.contains("self.it2_dismiss_prompt(guid);"));
+        assert!(ssh_app_src.contains("p.take_ssh_it2_events()"));
     }
 }

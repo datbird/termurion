@@ -301,7 +301,11 @@ impl App {
     /// (removing an unknown guid is harmless). A pane kept for Undo Close keeps its entries
     /// until its Undo Close expires.
     pub(super) fn ssh_pane_dropped(&mut self, pane: &Pane) {
-        let changes = pane.ssh_guids().into_iter().map(crate::ssh_registry::Change::Remove).collect::<Vec<_>>();
+        let guids = pane.ssh_guids();
+        for guid in &guids {
+            self.it2_dismiss_prompt(guid);
+        }
+        let changes = guids.into_iter().map(crate::ssh_registry::Change::Remove).collect::<Vec<_>>();
         if self.ssh_registry.apply(changes) {
             self.ssh_hosts_changed();
         }
@@ -329,6 +333,7 @@ impl App {
         let mut published = Vec::new();
         let mut answers = Vec::new();
         let mut files = Vec::new();
+        let mut it2 = Vec::new();
         for (id, p) in self.panes.iter_mut().filter(|(_, p)| p.conductor.is_some()) {
             redraw |= p.tick_ssh(now);
             // The remote CPU values, once a second (F8: folded into this tick).
@@ -338,6 +343,7 @@ impl App {
             changes.append(&mut p.take_ssh_registry());
             answers.append(&mut p.take_ssh_answers());
             files.extend(p.take_ssh_files().into_iter().map(|f| (*id, f)));
+            it2.extend(p.take_ssh_it2_events().into_iter().map(|ev| (*id, ev)));
             next = [next, p.ssh_deadline(), p.procs_due()].into_iter().flatten().min();
         }
         if self.ssh_registry.apply(changes) {
@@ -362,6 +368,9 @@ impl App {
             self.ssh_file_done(pane, id, content, status);
         }
         self.ssh_files_settle();
+        for (pane, ev) in it2 {
+            self.ssh_it2_handle_event(pane, ev);
+        }
         // A new remote CPU value redraws only a window whose bar shows it.
         redraw |= published.into_iter().any(|id| self.shows_status_bar(id));
         // A process list that changed or a conductor that left (the pane's job is read again).

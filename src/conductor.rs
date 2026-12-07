@@ -485,8 +485,12 @@ pub enum Effect {
     },
     /// Remote `it2` connection closed or cancelled while active.
     It2Cancel { guid: String, connid: String },
-    /// Remote host grant file write succeeded on the remote host; persist `NoSyncIT2HostGrants`.
-    It2GrantMinted(crate::it2_host_grants::IT2HostGrant),
+    /// Remote host grant file write succeeded on the remote host; persist `NoSyncIT2HostGrants`
+    /// only if `guid`'s conductor still has `authorized == Some(true)`.
+    It2GrantMinted {
+        guid: String,
+        grant: crate::it2_host_grants::IT2HostGrant,
+    },
     /// Dismiss any pending on-screen authorization prompt for `guid` (fail-closed teardown/recovery).
     It2DismissPrompt { guid: String },
 }
@@ -1214,6 +1218,7 @@ impl Conductor {
         if self.abandoned {
             return;
         }
+        self.teardown_it2(true);
         self.abandoned = true;
         self.stop_flow_control();
         self.ground_self();
@@ -1925,7 +1930,7 @@ impl Conductor {
             }
             Handler::It2GrantWrite(grant) => {
                 if status == 0 {
-                    self.effects.push(Effect::It2GrantMinted(grant.clone()));
+                    self.effects.push(Effect::It2GrantMinted { guid: self.guid.clone(), grant: grant.clone() });
                 }
             }
         }
@@ -2014,6 +2019,14 @@ struct Saved {
     framer_version: Option<u8>,
     #[serde(default)]
     flow_may_be_on: bool,
+    #[serde(default)]
+    it2_nonce: Option<String>,
+    #[serde(default)]
+    it2_socket_path: Option<String>,
+    #[serde(default)]
+    it2_py_path: Option<String>,
+    #[serde(default)]
+    it2_authorized: Option<bool>,
     parent: Option<Box<Saved>>,
 }
 
@@ -2034,6 +2047,9 @@ impl Saved {
             && opt(&self.shell)
             && opt(&self.uname)
             && opt(&self.discovered_hostname)
+            && opt(&self.it2_nonce)
+            && opt(&self.it2_socket_path)
+            && opt(&self.it2_py_path)
             && self.framed_pid.is_none_or(|pid| pid > 0)
             && text(&p.host)
             && text(&p.hostname)
@@ -2072,6 +2088,14 @@ impl Saved {
         c.discovered_hostname = self.discovered_hostname;
         c.framer_version = self.framer_version;
         c.flow_may_be_on = self.flow_may_be_on;
+        c.it2_proxy = crate::conductor_it2::IT2ProxyState {
+            nonce: self.it2_nonce,
+            socket_path: self.it2_socket_path,
+            py_path: self.it2_py_path,
+            authorized: self.it2_authorized,
+            listen_succeeded: false,
+            auth_pending: false,
+        };
         // Not waiting to resynchronize: iTerm2 sets that only for a recovery (`CD:593`,
         // `CD:1791`), and `did_resynchronize` clears only the innermost.
         Some(c)
@@ -2094,6 +2118,10 @@ impl Conductor {
             discovered_hostname: self.discovered_hostname.clone(),
             framer_version: self.framer_version,
             flow_may_be_on: self.flow_may_be_on,
+            it2_nonce: self.it2_proxy.nonce.clone(),
+            it2_socket_path: self.it2_proxy.socket_path.clone(),
+            it2_py_path: self.it2_proxy.py_path.clone(),
+            it2_authorized: self.it2_proxy.authorized,
             parent: self.parent.as_ref().map(|p| Box::new(p.to_saved())),
         }
     }

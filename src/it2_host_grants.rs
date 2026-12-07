@@ -297,6 +297,10 @@ pub fn remove_grant_host(g: &mut Globals, host: &str) {
     save_to_globals(g, &list);
 }
 
+pub fn grant_still_present(g: &Globals, grant: &IT2HostGrant) -> bool {
+    load_from_globals(g).iter().any(|gr| gr.host == grant.host && gr.id == grant.id)
+}
+
 /// Button order for the remote-host `it2` authorization banner.
 pub const ALLOW_INDEX: usize = 0;
 pub const ALWAYS_ALLOW_INDEX: usize = 1;
@@ -311,7 +315,8 @@ pub fn prompt_buttons() -> [&'static str; 3] {
 }
 
 pub fn prompt_text(host_display: &str) -> String {
-    format!("Allow \"{host_display}\" to use the it2 command to control Termurion?")
+    let clean = crate::inert_files::shown_name(host_display);
+    format!("Allow \"{clean}\" to use the it2 command to control Termurion?")
 }
 
 /// Outcome of the user's answer to the remote `it2` authorization bar.
@@ -479,5 +484,13 @@ mod tests {
         assert_eq!(IT2AuthorizationOutcome::from_selection(Some(ALWAYS_ALLOW_INDEX)), IT2AuthorizationOutcome { granted: true, remember: true, always_for_host: true });
         assert_eq!(IT2AuthorizationOutcome::from_selection(Some(DENY_INDEX)), IT2AuthorizationOutcome { granted: false, remember: true, always_for_host: false });
         assert_eq!(IT2AuthorizationOutcome::from_selection(None), IT2AuthorizationOutcome { granted: false, remember: false, always_for_host: false });
+    }
+
+    #[test]
+    fn prompt_text_strips_control_and_bidi_characters() {
+        let dirty = "ssh user\nFake\u{202E}evil.example";
+        let shown = prompt_text(dirty);
+        assert!(!shown.contains('\n') && !shown.contains('\u{202E}'), "{shown:?}");
+        assert!(shown.contains("ssh userFakeevil.example"));
     }
 }

@@ -430,6 +430,11 @@ pub fn run_remote<A: It2Api + crate::cc_status::Api>(
         let p = context.environment.get("TMUX_PANE").filter(|s| !s.is_empty()).cloned();
         (t, p)
     };
+    let in_tmux = context.environment.get("TMUX").is_some_and(|s| !s.is_empty());
+    let remote_term = context.environment.get("TERM_SESSION_ID").map(String::as_str).filter(|s| !s.is_empty());
+    let origin_term = origin_session_id
+        .filter(|s| !s.is_empty())
+        .map(|s| if s.contains(':') { s.to_string() } else { format!("w0t0p0:{s}") });
     match hook_run(args) {
         HookRun::NotHook => {}
         HookRun::Bad => return 0,
@@ -444,20 +449,16 @@ pub fn run_remote<A: It2Api + crate::cc_status::Api>(
                 None
             };
             let term_owned = resolved_tmux.or_else(|| {
-                if context.environment.contains_key("TMUX") {
+                if in_tmux {
                     None
                 } else {
-                    context
-                        .environment
-                        .get("TERM_SESSION_ID")
-                        .cloned()
-                        .or_else(|| origin_session_id.map(|s| if s.contains(':') { s.to_string() } else { format!("w0t0p0:{s}") }))
+                    origin_term.clone().or_else(|| remote_term.map(str::to_string))
                 }
             });
             return handle_agent_hook(agent, term_owned.as_deref(), zellij, &stdin, api, err, &|| crate::cc_status::RunMode::Undetermined);
         }
     }
-    let mut cmd = match parse(args, origin_session_id) {
+    let mut cmd = match parse(args, origin_session_id.filter(|s| !s.is_empty())) {
         Ok(c) => c,
         Err(e) => {
             let _ = writeln!(err, "{e}");
@@ -480,8 +481,11 @@ pub fn run_remote<A: It2Api + crate::cc_status::Api>(
             Command::List { .. } => {}
         }
     }
-    let origin_term = origin_session_id.map(|s| if s.contains(':') { s.to_string() } else { format!("w0t0p0:{s}") });
-    let term = context.environment.get("TERM_SESSION_ID").map(String::as_str).or(origin_term.as_deref());
+    let term = if in_tmux && origin_term.is_none() {
+        None
+    } else {
+        origin_term.as_deref().or(remote_term)
+    };
     run_with_origin(&cmd, term, origin, api, out, err)
 }
 
@@ -1421,5 +1425,59 @@ mod tests {
         let code_a = run_remote(&args(&["session", "archive-clippings"]), "conn-A", None, &ctx, &mut api, &mut out_a, &mut err_a);
         assert_eq!((code_a, String::from_utf8_lossy(&err_a).as_ref()), (0, ""));
         assert!(api.calls.iter().any(|(s, c)| s.as_deref() == Some("99") && c == "iterm2.archive_clippings()"), "{:?}", api.calls);
+    }
+
+    #[test]
+    fn remote_env_empty_tmux_and_origin_precedence() {
+        // Empty TMUX does not suppress origin_session_id, and origin_session_id beats spoofed remote TERM_SESSION_ID.
+        let mut api = ok_null();
+        let mut ctx = crate::conductor_it2::IT2ClientContext::default();
+        ctx.environment.insert("TMUX".into(), String::new());
+        ctx.environment.insert("TERM_SESSION_ID".into(), "w0t0p0:999".into());
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_remote(
+            &args(&["session", "set-var", "user.k", "v"]),
+            "origin-1",
+            Some("42"),
+            &ctx,
+            &mut api,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(api.var_sets, vec![("42".into(), "user.k".into(), "\"v\"".into())]);
+
+        // On a tmux gateway (non-empty TMUX, origin_session_id == None), remote TERM_SESSION_ID is never a fallback.
+        let mut api_gw = ok_null();
+        let mut gw_ctx = crate::conductor_it2::IT2ClientContext::default();
+        gw_ctx.environment.insert("TMUX".into(), "/tmp/tmux-1000/default,42,0".into());
+        gw_ctx.environment.insert("TERM_SESSION_ID".into(), "w0t0p0:999".into());
+        let (mut out_gw, mut err_gw) = (Vec::new(), Vec::new());
+        let code_gw = run_remote(
+            &args(&["session", "set-var", "user.k", "v"]),
+            "origin-1",
+            None,
+            &gw_ctx,
+            &mut api_gw,
+            &mut out_gw,
+            &mut err_gw,
+        );
+        assert_eq!(code_gw, 1);
+        assert!(api_gw.var_sets.is_empty());
+
+        // Same gateway check for handle-agent-hook: empty TERM_SESSION_ID / non-empty TMUX must not resolve to 999.
+        let mut hook_api = ok_null();
+        let (mut out_h, mut err_h) = (Vec::new(), Vec::new());
+        let code_h = run_remote(
+            &args(&["handle-agent-hook", "--vendor", "claude", "--hook", "UserPromptSubmit"]),
+            "origin-1",
+            None,
+            &gw_ctx,
+            &mut hook_api,
+            &mut out_h,
+            &mut err_h,
+        );
+        assert_eq!(code_h, 0);
+        assert!(hook_api.calls.is_empty(), "gateway hook must not target spoofed TERM_SESSION_ID: {:?}", hook_api.calls);
     }
 }

@@ -18,7 +18,10 @@ pub enum It2Event {
         guid: String,
         connid: String,
     },
-    GrantMinted(crate::it2_host_grants::IT2HostGrant),
+    GrantMinted {
+        guid: String,
+        grant: crate::it2_host_grants::IT2HostGrant,
+    },
     DismissPrompt {
         guid: String,
     },

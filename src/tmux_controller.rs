@@ -1682,7 +1682,7 @@ impl Controller {
             }
             Req::ClientName => {
                 let me = text.trim();
-                if !me.is_empty() {
+                if ok && !me.is_empty() {
                     self.tmux_client_name = Some(me.to_string());
                     self.advertise_it2_client(gw);
                 }

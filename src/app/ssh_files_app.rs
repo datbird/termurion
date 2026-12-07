@@ -41,6 +41,26 @@ pub(super) enum Waiter {
     },
 }
 
+pub(super) fn send_file_to_guid(
+    panes: &mut HashMap<PaneId, Pane>,
+    pane: PaneId,
+    guid: &str,
+    sub: FileSub,
+    high: bool,
+    waiter: Waiter,
+    next_id: &mut u64,
+    waiters: &mut HashMap<(PaneId, u64), Waiter>,
+) -> bool {
+    let id = *next_id;
+    let Some(c) = panes.get_mut(&pane).and_then(|p| p.conductor_by_guid_mut(guid)).filter(|c| c.frames_keys()) else {
+        return false;
+    };
+    c.send(Command::FramerFile(sub), Handler::File { id, lines: Vec::new() }, high);
+    *next_id += 1;
+    waiters.insert((pane, id), waiter);
+    true
+}
+
 // Used by the transfer, panel, suggestion and search tasks that follow.
 #[allow(dead_code)]
 impl App {
@@ -65,6 +85,16 @@ impl App {
         self.ssh_next_file_id += 1;
         self.ssh_waiters.insert((pane, id), waiter);
         // The write goes out through the effect loop.
+        self.ssh_apply(pane);
+        true
+    }
+
+    /// Sends a file request to a specific framing conductor `guid` in `pane`'s hop chain,
+    /// rather than defaulting to the innermost hop.
+    pub(super) fn ssh_send_to_guid(&mut self, pane: PaneId, guid: &str, sub: FileSub, high: bool, waiter: Waiter) -> bool {
+        if !send_file_to_guid(&mut self.panes, pane, guid, sub, high, waiter, &mut self.ssh_next_file_id, &mut self.ssh_waiters) {
+            return false;
+        }
         self.ssh_apply(pane);
         true
     }
