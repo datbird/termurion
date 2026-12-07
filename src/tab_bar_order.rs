@@ -1073,6 +1073,7 @@ impl BarOrderState {
         self.cached_display_numbers.clear();
         self.cached_tab_sections.clear();
         self.cached_section_inputs.clear();
+        self.cached_search = None;
         true
     }
 
@@ -1089,6 +1090,10 @@ impl BarOrderState {
 
     pub fn reset_search_snapshot(&mut self) {
         self.search_text_snapshot.clear();
+        self.cached_search = None;
+        if !self.is_searching() && self.mode == TabBarOrder::Manual {
+            self.forget_applied();
+        }
     }
 
     pub fn forget_applied(&mut self) {

@@ -92,6 +92,9 @@ impl App {
     /// Called whenever `self.tab_bar_order.search_query` changes from typing, IME, or paste.
     pub(super) fn on_tab_bar_search_changed(&mut self) {
         self.tab_bar_order.reset_search_snapshot();
+        if !self.tab_bar_order.is_searching() && self.tab_bar_order.mode == TabBarOrder::Manual {
+            self.tab_bar_order.forget_applied();
+        }
         self.tab_keep_selected = true;
         self.tab_bar_cache = None;
         self.invalidate_tab_bar_scene();
@@ -418,14 +421,7 @@ impl App {
     }
 
     fn visible_flags_for_navigation(&self, searching: bool) -> Vec<bool> {
-        if !searching {
-            return vec![true; self.tabs.len()];
-        }
-        if let Some(cached) = self.tab_bar_order.cached_search.as_ref().filter(|s| s.matches.len() == self.tabs.len()) {
-            return cached.matches.clone();
-        }
-        let (_, search_tabs) = self.collect_live_search_inputs();
-        tab_bar_order::apply_search(&self.tab_bar_order.search_query, &search_tabs).matches
+        resolve_nav_visible_flags(&self.tab_bar_order, self.tabs.len(), searching, || self.collect_live_search_inputs().1)
     }
 
     /// Computes replacement tab index before removing the active tab `closing` during search/sort
@@ -649,6 +645,22 @@ impl App {
     }
 }
 
+fn resolve_nav_visible_flags(
+    state: &crate::tab_bar_order::BarOrderState,
+    tab_count: usize,
+    searching: bool,
+    collect: impl FnOnce() -> Vec<SearchTab>,
+) -> Vec<bool> {
+    if !searching {
+        return vec![true; tab_count];
+    }
+    if let Some(cached) = state.cached_search.as_ref().filter(|s| s.matches.len() == tab_count) {
+        return cached.matches.clone();
+    }
+    let search_tabs = collect();
+    tab_bar_order::apply_search(&state.search_query, &search_tabs).matches
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -682,5 +694,62 @@ mod tests {
         let fn_body = &fn_body[..fn_body.find("\n    }\n").unwrap()];
         assert!(fn_body.contains("self.tab_bar_order.cached_search.as_ref()"));
         assert!(!fn_body.contains("apply_search("), "must reuse cached_search instead of recomputing apply_search");
+    }
+
+    #[test]
+    fn visible_flags_reflect_edited_or_cleared_query_before_next_frame() {
+        use super::resolve_nav_visible_flags;
+        use crate::tab_bar_order::{BarOrderState, OrderTab, SearchTab, TabBarOrder};
+        use std::time::{Duration, Instant};
+
+        let mut state = BarOrderState::default();
+        state.search_query = "alpha".into();
+        let t0 = Instant::now();
+        let order_tabs = vec![
+            OrderTab { key: 1, pinned: false, status_priority: 0, snoozed: false, directory: None, group: None },
+            OrderTab { key: 2, pinned: false, status_priority: 0, snoozed: false, directory: None, group: None },
+        ];
+        let search_tabs = vec![
+            SearchTab { texts: vec!["alpha".into()], group_names: vec![], group_id: None, parent_group_id: None, hidden: false, parent_collapsed: false },
+            SearchTab { texts: vec!["beta".into()], group_names: vec![], group_id: None, parent_group_id: None, hidden: false, parent_collapsed: false },
+        ];
+        let live1 = vec![(1, "alpha".to_string(), String::new()), (2, "beta".to_string(), String::new())];
+        let _ = state.build_view(true, &order_tabs, &live1, &search_tabs, &[], None, t0, true);
+        assert_eq!(resolve_nav_visible_flags(&state, 2, state.is_searching(), || search_tabs.clone()), vec![true, false]);
+
+        // Pointer holds; then user edits search query before the next build_view frame runs.
+        assert!(!state.on_pointer_activity(true, t0));
+        let _ = state.build_view(
+            true,
+            &order_tabs,
+            &[(1, "gamma".to_string(), String::new()), (2, "beta".to_string(), String::new())],
+            &search_tabs,
+            &[],
+            None,
+            t0 + Duration::from_millis(200),
+            true,
+        );
+        assert!(state.is_holding_back());
+
+        // Typing "beta" invalidates cached_search immediately so Next Tab sees tab 2 before frame refresh.
+        state.search_query = "beta".into();
+        state.reset_search_snapshot();
+        assert!(state.cached_search.is_none());
+        assert_eq!(resolve_nav_visible_flags(&state, 2, state.is_searching(), || search_tabs.clone()), vec![false, true]);
+
+        // Backspacing query to empty in Manual mode clears cached_search and held_back cleanly.
+        state.search_query.clear();
+        state.reset_search_snapshot();
+        assert!(!state.is_searching());
+        assert!(!state.is_holding_back());
+        assert!(state.cached_search.is_none());
+        assert_eq!(resolve_nav_visible_flags(&state, 2, state.is_searching(), || panic!("must not collect when not searching")), vec![true, true]);
+
+        // set_mode also clears any stale cached_search before the next build_view.
+        state.search_query = "alpha".into();
+        let _ = state.build_view(true, &order_tabs, &live1, &search_tabs, &[], None, t0, true);
+        assert!(state.cached_search.is_some());
+        assert!(state.set_mode(TabBarOrder::Status));
+        assert!(state.cached_search.is_none());
     }
 }
