@@ -531,7 +531,7 @@ impl App {
     }
 
     /// A session's subtitle: its profile's Subtitle over the session's variables, as the badge.
-    fn subtitle_text(&self, pane: PaneId) -> String {
+    pub(super) fn subtitle_text(&self, pane: PaneId) -> String {
         let Some(p) = self.panes.get(&pane) else { return String::new() };
         let template = self.store.get(&p.profile).map(|pr| pr.string("Subtitle")).unwrap_or_default();
         let s = p.own();

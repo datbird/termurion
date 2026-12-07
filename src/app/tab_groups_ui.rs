@@ -59,10 +59,17 @@ impl App {
 
     /// Ids of tabs currently drawn in the bar (excluding collapsed and overflow tabs), in bar order.
     fn bar_order_tab_ids(&self) -> Vec<u64> {
+        let searching = self.is_searching_tab_bar();
+        let sorted = self.tab_bar_is_sorted();
         self.tab_bar
             .cells
             .iter()
-            .filter_map(|(i, _, _)| self.tabs.get(*i).filter(|t| !t.group.as_ref().is_some_and(|g| g.hidden())).map(|t| t.id))
+            .filter_map(|(i, _, _)| {
+                self.tabs
+                    .get(*i)
+                    .filter(|t| searching || sorted || !t.group.as_ref().is_some_and(|g| g.hidden()))
+                    .map(|t| t.id)
+            })
             .collect()
     }
 

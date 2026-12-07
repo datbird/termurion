@@ -4118,12 +4118,9 @@ impl App {
     fn layout_tab_bar(&mut self, looks: &[scene::TabLook], area: Rect, offset: f32) -> tab_layout::Bar {
         let settings = self.tab_settings();
         let vertical = tab_position::vertical(self.tab_position());
-        if vertical && offset == 0.0 && (self.tab_bar_order.mode != crate::tab_bar_order::TabBarOrder::Manual || self.tab_bar_order.is_searching()) {
-            self.refresh_tab_bar_view(looks, true);
-        }
         let base_inputs = self.tab_inputs(looks);
         let inputs = if vertical && self.is_searching_tab_bar() {
-            self.tab_inputs_with_search(looks, base_inputs)
+            self.tab_inputs_with_search(base_inputs)
         } else {
             base_inputs
         };
@@ -6348,7 +6345,7 @@ impl App {
                 }
             } else {
                 let was_active = t == self.active;
-                let replacement = self.close_replacement_display(t);
+                let replacement = if was_active { self.close_replacement_display(t) } else { None };
                 let gone = self.tabs.remove(t);
                 self.mru.forget(gone.id);
                 self.pane_seen.remove(&gone.id);
@@ -7461,8 +7458,10 @@ impl App {
     }
 
     fn mouse_release(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
-        if self.tab_bar_order.is_pointer_down() {
-            self.tab_bar_order.set_pointer_down(false, Instant::now());
+        if self.tab_bar_order.is_pointer_down() && self.tab_bar_order.set_pointer_down(false, Instant::now()) {
+            self.tab_bar_cache = None;
+            self.invalidate_tab_bar_scene();
+            self.redraw();
         }
         if self.tab_bar_release(button, event_loop) {
             return;
@@ -7592,7 +7591,11 @@ impl App {
     fn mouse_move(&mut self, x: f32, y: f32) {
         self.cursor = (x, y);
         let in_side_bar = self.side_bar_rect().is_some_and(|b| b.contains(x, y));
-        self.tab_bar_order.on_pointer_activity(in_side_bar, Instant::now());
+        if self.tab_bar_order.on_pointer_activity(in_side_bar, Instant::now()) {
+            self.tab_bar_cache = None;
+            self.invalidate_tab_bar_scene();
+            self.redraw();
+        }
         self.menu_peek_pointer(y);
         self.pane_move_hover(x, y);
         self.update_tab_hover();
@@ -7809,6 +7812,10 @@ impl App {
         self.update_progress_anims(Instant::now());
         self.sync_tab_bar_availability();
         if let Some(area) = self.tab_bar_rect() {
+            let vertical = tab_position::vertical(self.tab_position());
+            if vertical && (self.tab_bar_order.mode != crate::tab_bar_order::TabBarOrder::Manual || self.tab_bar_order.is_searching()) {
+                self.refresh_tab_bar_view_for_frame();
+            }
             let mut looks: Vec<scene::TabLook> = self.tabs.iter().map(|t| self.tab_look(t)).collect();
             if let Some(i) = held_close(self.tab_press)
                 && let Some(l) = looks.get_mut(i) {
@@ -9775,7 +9782,11 @@ impl ApplicationHandler<UserEvent> for App {
                 // so entering another window at the same local coordinates does not look still.
                 self.ffm_entered = false;
                 self.ffm_left_panes();
-                self.tab_bar_order.on_pointer_left();
+                if self.tab_bar_order.on_pointer_left() {
+                    self.tab_bar_cache = None;
+                    self.invalidate_tab_bar_scene();
+                    self.redraw();
+                }
                 let composer = self.composer_hover.take().is_some();
                 let tab = self.tab_hover.take().is_some();
                 let wg_tip = self.workgroups.tip_hover.take().is_some();

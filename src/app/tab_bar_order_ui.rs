@@ -5,12 +5,20 @@
 use super::*;
 use crate::tab_bar_order::{
     self, OrderResult, OrderTab, SearchTab, TabBarOrder, adjacent_visible_in_manual,
-    adjacent_visible_in_order, move_order_searching, move_order_sorted, replacement_index_in_manual,
-    replacement_index_in_order, tabs_in_display_order,
+    adjacent_visible_in_order, move_order_searching, move_order_sorted,
+    replacement_index_in_manual, replacement_index_in_order, tabs_in_display_order,
 };
+use std::sync::OnceLock;
 use winit::keyboard::{Key, NamedKey};
 
 const ORDER_MENU_PREFIX: &str = "tab-bar-order:";
+static CACHED_HOME_DIR: OnceLock<Option<String>> = OnceLock::new();
+
+fn cached_home_dir() -> Option<&'static str> {
+    CACHED_HOME_DIR
+        .get_or_init(|| crate::platform::paths::home_dir().and_then(|p| p.to_str().map(str::to_string)))
+        .as_deref()
+}
 
 impl App {
     /// True when the window currently has a vertical (left or right) tab bar available.
@@ -167,61 +175,78 @@ impl App {
         (tabs, pattern_names)
     }
 
-    /// Collects search metadata for each tab in the current window.
-    pub(super) fn tab_search_inputs(&self, looks: &[scene::TabLook]) -> Vec<SearchTab> {
+    /// Collects live plain `(tab_id, title, subtitle)` and `SearchTab` metadata once per frame
+    /// when search is active, avoiding `TabLook` reconstruction.
+    fn collect_live_search_inputs(&self) -> (Vec<(u64, String, String)>, Vec<SearchTab>) {
         let html = self.globals.bool("HTMLTabTitles");
-        self.tabs
-            .iter()
-            .enumerate()
-            .map(|(i, t)| {
-                let (title, subtitle) = looks.get(i).map_or((String::new(), String::new()), |l| {
-                    (tab_layout::plain_title(&l.title, html), l.subtitle.clone())
-                });
-                let mut texts = vec![title];
-                if !subtitle.is_empty() {
-                    texts.push(subtitle);
+        let show_on_tabs = self.globals.bool(crate::status_tool::SUBTITLE_KEY);
+        let patterns = if show_on_tabs { self.status_patterns() } else { Vec::new() };
+        let mut live_texts = Vec::with_capacity(self.tabs.len());
+        let mut search_tabs = Vec::with_capacity(self.tabs.len());
+        for t in &self.tabs {
+            let raw_title = crate::tab_layout::tab_title(
+                self.tmux_tab_label(t.focused()),
+                self.tab_title_text(t),
+                || self.session_title(t.focused()),
+            );
+            let title = tab_layout::plain_title(&raw_title, html);
+            let status = if show_on_tabs {
+                let panes = t.layout.panes();
+                self.resolved_tab_status_with(&panes, t.focused(), &patterns)
+                    .and_then(|s| s.status.filter(|st| !st.is_empty()))
+                    .map(|s| crate::status_tool::display_status(&s))
+            } else {
+                None
+            };
+            let subtitle = crate::tab_layout::subtitle_text(&self.subtitle_text(t.focused()), status.as_deref(), show_on_tabs);
+            let mut texts = vec![title.clone()];
+            if !subtitle.is_empty() {
+                texts.push(subtitle.clone());
+            }
+            let mut group_names = Vec::new();
+            if let Some(g) = t.group.as_ref().filter(|g| !g.id.is_empty()) {
+                if !g.name.is_empty() {
+                    group_names.push(g.name.clone());
                 }
-                let mut group_names = Vec::new();
-                if let Some(g) = t.group.as_ref().filter(|g| !g.id.is_empty()) {
-                    if !g.name.is_empty() {
-                        group_names.push(g.name.clone());
-                    }
-                    if let Some(p) = g.parent.as_ref().filter(|p| !p.name.is_empty()) {
-                        group_names.push(p.name.clone());
-                    }
+                if let Some(p) = g.parent.as_ref().filter(|p| !p.name.is_empty()) {
+                    group_names.push(p.name.clone());
                 }
-                SearchTab {
-                    texts,
-                    group_names,
-                    group_id: t.group.as_ref().filter(|g| !g.id.is_empty()).map(|g| g.id.clone()),
-                    parent_group_id: t.group.as_ref().and_then(|g| g.parent_id()).filter(|p| !p.is_empty()).map(str::to_string),
-                    hidden: t.group.as_ref().is_some_and(|g| g.hidden()),
-                    parent_collapsed: t.group.as_ref().and_then(|g| g.parent.as_ref()).is_some_and(|p| p.collapsed),
-                }
-            })
-            .collect()
+            }
+            live_texts.push((t.id, title, subtitle));
+            search_tabs.push(SearchTab {
+                texts,
+                group_names,
+                group_id: t.group.as_ref().filter(|g| !g.id.is_empty()).map(|g| g.id.clone()),
+                parent_group_id: t.group.as_ref().and_then(|g| g.parent_id()).filter(|p| !p.is_empty()).map(str::to_string),
+                hidden: t.group.as_ref().is_some_and(|g| g.hidden()),
+                parent_collapsed: t.group.as_ref().and_then(|g| g.parent.as_ref()).is_some_and(|p| p.collapsed),
+            });
+        }
+        (live_texts, search_tabs)
     }
 
-    /// Updates `self.tab_bar_order` snapshots for the vertical tab bar (when `vertical && store`).
-    pub(super) fn refresh_tab_bar_view(&mut self, looks: &[scene::TabLook], vertical: bool) {
-        if !vertical {
-            return;
-        }
+    /// Updates `self.tab_bar_order` snapshots before building `TabLook`s so `TabLook.number` and
+    /// `Bar` geometry stay in sync on the very first frame after `set_mode` or re-sorting.
+    pub(super) fn refresh_tab_bar_view_for_frame(&mut self) {
         let now = Instant::now();
-        let search_tabs = if self.tab_bar_order.is_searching() {
-            self.tab_search_inputs(looks)
+        let searching = self.tab_bar_order.is_searching();
+        let (live_texts, search_tabs) = if searching {
+            self.collect_live_search_inputs()
         } else {
-            self.tabs
-                .iter()
-                .map(|t| SearchTab {
-                    texts: Vec::new(),
-                    group_names: Vec::new(),
-                    group_id: t.group.as_ref().filter(|g| !g.id.is_empty()).map(|g| g.id.clone()),
-                    parent_group_id: t.group.as_ref().and_then(|g| g.parent_id()).filter(|p| !p.is_empty()).map(str::to_string),
-                    hidden: t.group.as_ref().is_some_and(|g| g.hidden()),
-                    parent_collapsed: t.group.as_ref().and_then(|g| g.parent.as_ref()).is_some_and(|p| p.collapsed),
-                })
-                .collect()
+            (
+                Vec::new(),
+                self.tabs
+                    .iter()
+                    .map(|t| SearchTab {
+                        texts: Vec::new(),
+                        group_names: Vec::new(),
+                        group_id: t.group.as_ref().filter(|g| !g.id.is_empty()).map(|g| g.id.clone()),
+                        parent_group_id: t.group.as_ref().and_then(|g| g.parent_id()).filter(|p| !p.is_empty()).map(str::to_string),
+                        hidden: t.group.as_ref().is_some_and(|g| g.hidden()),
+                        parent_collapsed: t.group.as_ref().and_then(|g| g.parent.as_ref()).is_some_and(|p| p.collapsed),
+                    })
+                    .collect(),
+            )
         };
         let by_dir = self.tab_bar_order.mode == TabBarOrder::Directory;
         let (order_tabs, pattern_names) = if self.tab_bar_order.mode == TabBarOrder::Manual {
@@ -242,44 +267,28 @@ impl App {
         } else {
             self.tab_order_inputs(by_dir)
         };
-        let html = self.globals.bool("HTMLTabTitles");
-        let live_texts: Vec<(u64, String, String)> = if self.tab_bar_order.is_searching() {
-            self.tabs
-                .iter()
-                .enumerate()
-                .map(|(i, t)| {
-                    let (title, subtitle) = looks.get(i).map_or((String::new(), String::new()), |l| {
-                        (tab_layout::plain_title(&l.title, html), l.subtitle.clone())
-                    });
-                    (t.id, title, subtitle)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let pattern_refs: Vec<&str> = pattern_names.iter().map(String::as_str).collect();
-        let home = crate::platform::paths::home_dir();
-        let home_str = home.as_deref().and_then(|p| p.to_str());
         let _ = self.tab_bar_order.build_view(
             true,
             &order_tabs,
             &live_texts,
             &search_tabs,
             &pattern_refs,
-            home_str,
+            cached_home_dir(),
             now,
             true,
         );
     }
 
-    /// Builds `TabInput` items adjusted for active vertical search (auto-expanding matched groups
-    /// and hiding non-matching tabs virtually without mutating `Tab.group`).
-    pub(super) fn tab_inputs_with_search(&self, looks: &[scene::TabLook], base: Vec<tab_layout::TabInput>) -> Vec<tab_layout::TabInput> {
-        if !self.is_searching_tab_bar() {
+    /// Applies the precomputed `tab_bar_order.cached_search` (respecting the 2-second pointer-hold
+    /// snapshot) to `TabInput` items without re-running `apply_search`.
+    pub(super) fn tab_inputs_with_search(&self, base: Vec<tab_layout::TabInput>) -> Vec<tab_layout::TabInput> {
+        let Some(search) = self.tab_bar_order.cached_search.as_ref() else {
+            return base;
+        };
+        if !search.is_searching || search.hidden.len() != base.len() {
             return base;
         }
-        let search_tabs = self.tab_search_inputs(looks);
-        let search = tab_bar_order::apply_search(&self.tab_bar_order.search_query, &search_tabs);
         let visible_ids: Vec<Option<&str>> = search
             .hidden
             .iter()
@@ -301,13 +310,13 @@ impl App {
         base.into_iter()
             .enumerate()
             .map(|(i, mut input)| {
-                let hidden = search.hidden.get(i).copied().unwrap_or(false);
+                let hidden = search.hidden[i];
                 input.hidden = hidden;
                 if hidden {
                     input.group = None;
                     return input;
                 }
-                let Some(gid) = visible_ids.get(i).copied().flatten() else {
+                let Some(gid) = visible_ids[i] else {
                     input.group = None;
                     return input;
                 };
@@ -365,10 +374,17 @@ impl App {
         tabs_in_display_order(&ids, self.tab_bar_order.applied_tab_ids())
     }
 
-    /// 1-based tab number shown in `TabLook.number` for the tab at `index`.
+    /// 1-based tab number shown in `TabLook.number` for the tab at `index` (`O(1)` using
+    /// `cached_display_numbers` from `refresh_tab_bar_view_for_frame`).
     pub(super) fn tab_display_number(&self, index: usize) -> usize {
         if !self.tab_bar_is_sorted() {
             return index + 1;
+        }
+        if self.tab_bar_order.cached_display_numbers.len() == self.tabs.len()
+            && let Some(&num) = self.tab_bar_order.cached_display_numbers.get(index)
+            && num > 0
+        {
+            return num;
         }
         self.tab_indices_in_shortcut_order()
             .iter()
@@ -405,13 +421,15 @@ impl App {
         if !searching {
             return vec![true; self.tabs.len()];
         }
-        let looks: Vec<scene::TabLook> = self.tabs.iter().map(|t| self.tab_look(t)).collect();
-        let search_tabs = self.tab_search_inputs(&looks);
+        if let Some(cached) = self.tab_bar_order.cached_search.as_ref().filter(|s| s.matches.len() == self.tabs.len()) {
+            return cached.matches.clone();
+        }
+        let (_, search_tabs) = self.collect_live_search_inputs();
         tab_bar_order::apply_search(&self.tab_bar_order.search_query, &search_tabs).matches
     }
 
-    /// Computes replacement tab index before removing tab `closing` during search/sort modes.
-    /// Returns `(replacement_post_remove_index, clear_search_needed)`.
+    /// Computes replacement tab index before removing the active tab `closing` during search/sort
+    /// modes. Returns `(replacement_post_remove_index, clear_search_needed)`.
     pub(super) fn close_replacement_display(&self, closing: usize) -> Option<(usize, bool)> {
         let searching = self.is_searching_tab_bar();
         let sorted = self.tab_bar_is_sorted();
@@ -452,9 +470,7 @@ impl App {
             let by_dir = self.tab_bar_order.mode == TabBarOrder::Directory;
             let (order_tabs, pattern_names) = self.tab_order_inputs(by_dir);
             let pattern_refs: Vec<&str> = pattern_names.iter().map(String::as_str).collect();
-            let home = crate::platform::paths::home_dir();
-            let home_str = home.as_deref().and_then(|p| p.to_str());
-            let result: OrderResult = tab_bar_order::apply_order(self.tab_bar_order.mode, &order_tabs, &pattern_refs, home_str);
+            let result: OrderResult = tab_bar_order::apply_order(self.tab_bar_order.mode, &order_tabs, &pattern_refs, cached_home_dir());
             move_order_sorted(&result, &visible, self.active, offset)
         } else {
             let group_keys: Vec<String> = self
@@ -630,5 +646,41 @@ impl App {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn closing_background_tab_preserves_active_tab_wiring() {
+        let mod_rs = include_str!("mod.rs");
+        let close_fn = &mod_rs[mod_rs.find("let was_active = t == self.active;").unwrap()..];
+        let close_fn = &close_fn[..close_fn.find("self.forget_multi_tab").unwrap()];
+        assert!(
+            close_fn.contains("let replacement = if was_active { self.close_replacement_display(t) } else { None };"),
+            "close_replacement_display must only run when the active tab closes"
+        );
+    }
+
+    #[test]
+    fn frame_refreshes_view_before_tab_numbers_and_pointer_release_invalidates() {
+        let mod_rs = include_str!("mod.rs");
+        let build = &mod_rs[mod_rs.find("if let Some(area) = self.tab_bar_rect() {").unwrap()..];
+        let refresh = build.find("self.refresh_tab_bar_view_for_frame();").unwrap();
+        let looks = build.find("self.tab_look(t)").unwrap();
+        assert!(refresh < looks, "frame must refresh view before building TabLooks so numbers are current");
+
+        assert!(mod_rs.contains("if self.tab_bar_order.is_pointer_down() && self.tab_bar_order.set_pointer_down(false, Instant::now())"));
+        assert!(mod_rs.contains("if self.tab_bar_order.on_pointer_activity(in_side_bar, Instant::now())"));
+        assert!(mod_rs.contains("if self.tab_bar_order.on_pointer_left()"));
+    }
+
+    #[test]
+    fn tab_inputs_with_search_reuses_held_cached_search() {
+        let src = include_str!("tab_bar_order_ui.rs");
+        let fn_body = &src[src.find("pub(super) fn tab_inputs_with_search(").unwrap()..];
+        let fn_body = &fn_body[..fn_body.find("\n    }\n").unwrap()];
+        assert!(fn_body.contains("self.tab_bar_order.cached_search.as_ref()"));
+        assert!(!fn_body.contains("apply_search("), "must reuse cached_search instead of recomputing apply_search");
     }
 }

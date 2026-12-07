@@ -969,6 +969,19 @@ pub fn tabs_in_display_order(live_tab_ids: &[u64], applied_tab_ids: &[u64]) -> V
     out
 }
 
+/// Maps each tab in `live_tab_ids` to its 1-based display number in `applied_tab_ids` order
+/// (computing all N numbers in a single O(N) pass).
+pub fn display_numbers(live_tab_ids: &[u64], applied_tab_ids: &[u64]) -> Vec<usize> {
+    let order = tabs_in_display_order(live_tab_ids, applied_tab_ids);
+    let mut out = vec![0usize; live_tab_ids.len()];
+    for (pos, &tab_idx) in order.iter().enumerate() {
+        if let Some(slot) = out.get_mut(tab_idx) {
+            *slot = pos + 1;
+        }
+    }
+    out
+}
+
 /// Resolved view of a vertical tab bar combining order, search filtering, and section headings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BarView {
@@ -1012,8 +1025,6 @@ impl OrderSummary {
 pub struct BarOrderState {
     pub mode: TabBarOrder,
     pub search_query: String,
-    pub search_focused: bool,
-    pub search_cursor: usize,
     snapshot: HashMap<u64, OrderTab>,
     search_text_snapshot: HashMap<u64, (String, String)>,
     applied_tab_ids: Vec<u64>,
@@ -1024,8 +1035,12 @@ pub struct BarOrderState {
     held_back: bool,
     /// Pre-built buffers reused across frames so `BarCache` probes allocate zero bytes.
     pub cached_display_order: Vec<usize>,
+    /// 1-based display number per manual tab index from the last `build_view(..., store = true)` pass.
+    pub cached_display_numbers: Vec<usize>,
     pub cached_tab_sections: Vec<Option<usize>>,
     pub cached_section_inputs: Vec<OrderSection>,
+    /// Held search filter result from the last `build_view(..., store = true)` pass.
+    pub cached_search: Option<SearchResult>,
 }
 
 impl BarOrderState {
@@ -1054,15 +1069,18 @@ impl BarOrderState {
         self.applied_summary = None;
         self.applied_tab_ids.clear();
         self.held_back = false;
+        self.cached_display_order.clear();
+        self.cached_display_numbers.clear();
+        self.cached_tab_sections.clear();
+        self.cached_section_inputs.clear();
         true
     }
 
     pub fn clear_search(&mut self) -> bool {
-        let had = !self.search_query.is_empty() || self.search_focused;
+        let had = !self.search_query.is_empty() || self.cached_search.is_some();
         self.search_query.clear();
-        self.search_cursor = 0;
-        self.search_focused = false;
         self.search_text_snapshot.clear();
+        self.cached_search = None;
         if self.mode == TabBarOrder::Manual {
             self.held_back = false;
         }
@@ -1080,8 +1098,10 @@ impl BarOrderState {
         self.search_text_snapshot.clear();
         self.held_back = false;
         self.cached_display_order.clear();
+        self.cached_display_numbers.clear();
         self.cached_tab_sections.clear();
         self.cached_section_inputs.clear();
+        self.cached_search = None;
     }
 
     /// True while the pointer is over the vertical bar and either a mouse button is down or
@@ -1365,8 +1385,27 @@ impl BarOrderState {
                 self.held_back = false;
             }
             self.cached_display_order.clone_from(&view.display_order);
+            self.cached_display_numbers.resize(live_tabs.len(), 0);
+            self.cached_display_numbers.fill(0);
+            for (pos, &tab_idx) in view.display_order.iter().enumerate() {
+                if let Some(slot) = self.cached_display_numbers.get_mut(tab_idx) {
+                    *slot = pos + 1;
+                }
+            }
             self.cached_tab_sections.clone_from(&view.tab_section);
             self.cached_section_inputs.clone_from(&view.sections);
+            self.cached_search = if view.is_searching {
+                Some(SearchResult {
+                    group_ids: view.group_ids.clone(),
+                    parent_group_ids: view.parent_group_ids.clone(),
+                    hidden: view.hidden.clone(),
+                    parent_collapsed: vec![false; live_tabs.len()],
+                    matches: view.matches.clone(),
+                    is_searching: true,
+                })
+            } else {
+                None
+            };
         }
         view
     }
@@ -1566,5 +1605,70 @@ mod tests {
         // A newly added tab (104) appends at the end in manual order.
         let with_new = [101, 102, 103, 104];
         assert_eq!(tabs_in_display_order(&with_new, state.applied_tab_ids()), vec![1, 0, 2, 3]);
+        assert_eq!(display_numbers(&with_new, state.applied_tab_ids()), vec![2, 1, 3, 4]);
+
+        // Returning to Manual clears stale cached_* vectors.
+        assert!(state.set_mode(TabBarOrder::Manual));
+        assert!(state.cached_display_order.is_empty());
+        assert!(state.cached_tab_sections.is_empty());
+        assert!(state.cached_section_inputs.is_empty());
+
+        // Switching order via set_mode + build_view updates applied_tab_ids and display_numbers on frame 1.
+        assert!(state.set_mode(TabBarOrder::Directory));
+        let dir_tabs = vec![
+            OrderTab { key: 101, pinned: false, status_priority: 0, snoozed: false, directory: Some("/tmp/z".into()), group: None },
+            OrderTab { key: 102, pinned: false, status_priority: 0, snoozed: false, directory: Some("/tmp/a".into()), group: None },
+            OrderTab { key: 103, pinned: false, status_priority: 0, snoozed: false, directory: Some("/tmp/m".into()), group: None },
+        ];
+        let search_empty = vec![
+            SearchTab { texts: vec![], group_names: vec![], group_id: None, parent_group_id: None, hidden: false, parent_collapsed: false };
+            3
+        ];
+        let _ = state.build_view(true, &dir_tabs, &[], &search_empty, &[], None, Instant::now(), true);
+        assert_eq!(state.applied_tab_ids(), &[102, 103, 101]);
+        assert_eq!(display_numbers(&live_ids, state.applied_tab_ids()), vec![3, 1, 2]);
+    }
+
+    #[test]
+    fn closing_background_tab_preserves_active_while_active_close_picks_visible_neighbor() {
+        let visible = [false, true, true, false];
+        let order = [1, 2, 0, 3];
+        // Active close picks the nearest visible neighbor in display order.
+        assert_eq!(replacement_index_in_order(&order, &visible, 1, false), Some(2));
+        // Background close preserves the active tab regardless of display order.
+        assert_eq!(crate::close_rules::active_after_close(2, 0, 3, false), 1);
+        assert_eq!(crate::close_rules::active_after_close(1, 3, 3, false), 1);
+    }
+
+    #[test]
+    fn search_pointer_hold_freezes_visibility_for_two_seconds() {
+        let mut state = BarOrderState::default();
+        state.search_query = "alpha".into();
+        let t0 = Instant::now();
+        let order_tabs = vec![order_tab(1, false, 0, false, None), order_tab(2, false, 0, false, None)];
+        let search_tabs = vec![
+            SearchTab { texts: vec!["alpha".into()], group_names: vec![], group_id: None, parent_group_id: None, hidden: false, parent_collapsed: false },
+            SearchTab { texts: vec!["beta".into()], group_names: vec![], group_id: None, parent_group_id: None, hidden: false, parent_collapsed: false },
+        ];
+        let live1 = vec![(1, "alpha".to_string(), String::new()), (2, "beta".to_string(), String::new())];
+        let v1 = state.build_view(true, &order_tabs, &live1, &search_tabs, &[], None, t0, true);
+        assert_eq!(v1.hidden, vec![false, true]);
+        assert_eq!(state.cached_search.as_ref().unwrap().hidden, vec![false, true]);
+
+        // Pointer enters the bar; tab 1's live title stops matching "alpha" while held.
+        assert!(!state.on_pointer_activity(true, t0));
+        let t1 = t0 + Duration::from_secs(1);
+        let live2 = vec![(1, "gamma".to_string(), String::new()), (2, "beta".to_string(), String::new())];
+        let v2 = state.build_view(true, &order_tabs, &live2, &search_tabs, &[], None, t1, true);
+        assert!(state.is_holding_back());
+        assert_eq!(v2.hidden, vec![false, true], "held search snapshot keeps tab 1 visible under pointer");
+        assert_eq!(state.cached_search.as_ref().unwrap().hidden, vec![false, true]);
+
+        // After 2 seconds of inactivity, tick_hold releases the hold and live text hides tab 1.
+        assert!(state.tick_hold(t0 + Duration::from_secs(2)));
+        let v3 = state.build_view(true, &order_tabs, &live2, &search_tabs, &[], None, t0 + Duration::from_secs(2), true);
+        assert!(!state.is_holding_back());
+        assert_eq!(v3.hidden, vec![true, true]);
+        assert_eq!(state.cached_search.as_ref().unwrap().hidden, vec![true, true]);
     }
 }

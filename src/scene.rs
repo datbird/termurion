@@ -4419,8 +4419,8 @@ fn draw_section_headings(
 ) {
     let px = |r: Rect| Rect { x: area.x + r.x * scale, y: area.y + r.y * scale, w: r.w * scale, h: r.h * scale };
     let text_base = crate::tab_theme::over(pal.bar, pal.text_unselected);
-            let name_color = blend(text_base, pal.bar, 0.2);
-            let dim_color = blend(text_base, pal.bar, 0.55);
+    let name_color = blend(text_base, pal.bar, 0.2);
+    let dim_color = blend(text_base, pal.bar, 0.55);
     let rule_color = rgba(text_base, 0.25);
     let guide_color = rgba(text_base, 0.35);
     let guide_offset = crate::tab_bar_order::SECTION_INDENT * scale;
