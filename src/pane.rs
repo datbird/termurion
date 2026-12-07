@@ -1139,7 +1139,8 @@ impl Pane {
         screen.pty_backed = pty.is_some();
         let parse = crate::screen_cell::ParseState::new(screen);
         let flow_ledger = parse.ssh_hook.ledger().clone();
-        Pane { id, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: new_session_guid(), stable_id: crate::stable_id::generate(), cell: crate::screen_cell::ScreenCell::new(parse), pty, exited: None, error: None, error_dirty: false, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, last_slice: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: crate::ssh_session::PaneSsh { flow_ledger, ..Default::default() }, motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::now(), created_at: Instant::now(), auto_log_id: new_auto_log_id(), hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() }
+        let recovery_refusals = parse.ssh_hook.refusals().clone();
+        Pane { id, needs_forced_layout: true, activity: 0, locked: false, selected_command: None, pinned_width: None, session_guid: new_session_guid(), stable_id: crate::stable_id::generate(), cell: crate::screen_cell::ScreenCell::new(parse), pty, exited: None, error: None, error_dirty: false, profile: String::new(), command: String::new(), session_note: String::new(), buffer: InputBuffer::default(), frozen: false, coprocess: None, co_out: Default::default(), co_end: None, tmux_q: Vec::new(), ssh_q: Vec::new(), conductor: None, ssh_registry_out: Vec::new(), ssh_answers: Vec::new(), ssh_files_out: Vec::new(), ssh_search_out: Vec::new(), ssh_clock: Default::default(), ssh_held: Vec::new(), pending_jumps: Vec::new(), gateway: false, tmux_size: None, screen_filter: None, last_newline: None, composer: composer::Composer::default(), dvr: dvr::Dvr::new(capacity_for(4)), replay_at: None, held: None, held_until: None, last_slice: None, replay: None, initial_text_due: false, initial_text_sent: false, idle_time: crate::activity::DEFAULT_IDLE, progress_anim: Default::default(), progress_timeout: Default::default(), progress_gen_seen: 0, #[cfg(test)] resizes_for_test: Vec::new(), no_focus_reports: 0, password_input: false, secure_input: false, cookie: None, inline_paused: false, frustration: Default::default(), wheel: crate::wheel::PaneWheel::new(0.1), arrangement: None, ssh: crate::ssh_session::PaneSsh { flow_ledger, recovery_refusals, ..Default::default() }, motion: Default::default(), last_user_input: None, ended: false, exec_failed: false, created: std::time::SystemTime::now(), created_at: Instant::now(), auto_log_id: new_auto_log_id(), hold_open: false, survivors: Vec::new(), exit_seen: None, exit_unread: None, exit_pid: None, start_dir: None, archived: false, held_idle: false, shell_gen: 0, workgroup: None, auto_send_clippings: false, auto_request_review: false, fx_signal: Default::default(), fx_memory: Default::default(), fx_rules: Default::default(), fx_pick: None, fx_checked: None, rows: Default::default() }
     }
 
     /// Feeds all waiting output into the screen. Returns true if anything changed.
@@ -1924,7 +1925,7 @@ impl Pane {
     /// as its parent and asks the framer to recover. A depth the conductors do not have (the
     /// shim would sit where the hook has no owner for it) is not started: nothing is written.
     pub fn begin_framer_recovery(&mut self, parent_depth: i32) {
-        if self.ssh.recovery_refusals.is_refused(parent_depth) {
+        if self.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).is_refused(parent_depth) {
             self.state().ssh_hook.end_recovery();
             return;
         }
@@ -1967,6 +1968,10 @@ impl Pane {
     /// without a login (the shim quit) leaves recovery mode for the hook. Only a shim in
     /// recovery reads a line.
     pub fn framer_recovery_line(&mut self, line: &str) -> bool {
+        self.framer_recovery_line_with_flow(line, false)
+    }
+
+    pub fn framer_recovery_line_with_flow(&mut self, line: &str, flow_control_available: bool) -> bool {
         use crate::conductor::State;
         let Some(shim) = self.conductor.as_mut().filter(|c| matches!(c.state(), State::Recovery(_))) else {
             self.state().ssh_hook.end_recovery();
@@ -1983,10 +1988,7 @@ impl Pane {
         self.ssh.chain.pop();
         let mut recovered = crate::conductor::Conductor::from_recovery(&finished, parent);
         recovered.setup.flow_ledger = Some(self.ssh.flow_ledger.clone());
-        recovered.setup.flow_control_available = recovered
-            .parent
-            .as_deref()
-            .is_some_and(|p| p.setup.flow_control_available);
+        recovered.setup.flow_control_available = flow_control_available;
         if let Some(id) = self.ssh.recovery_replaces.take() {
             recovered.setup.client_unique_id = id;
         }
@@ -2004,10 +2006,11 @@ impl Pane {
     fn adopt_recovered(&mut self, dcs_id: &str, tree: &crate::ssh_recovery::Tree) {
         let Some(c) = self.conductor.as_ref() else { return };
         let client_uid = c.setup.client_unique_id.clone();
-        let hop = crate::ssh_session::Hop { unique_id: client_uid.clone(), location: c.identity().compact(&crate::ssh_args::local_user()) };
+        let client_ids = c.client_ids();
+        let hop = crate::ssh_session::Hop { unique_id: client_uid, location: c.identity().compact(&crate::ssh_args::local_user()) };
         self.ssh.chain.push(hop);
         self.ssh_registry_out.push(crate::ssh_registry::Change::Add(c.guid.clone(), c.identity()));
-        self.state().ssh_hook.start_conductor_recovery_with_client(dcs_id, &client_uid, tree);
+        self.state().ssh_hook.start_conductor_recovery_with_clients(dcs_id, &client_ids, tree);
         if let Some(c) = self.conductor.as_mut() {
             c.did_resynchronize();
         }
@@ -2044,12 +2047,12 @@ impl Pane {
         }
         hops.reverse();
         adds.reverse();
-        let innermost_uid = restored.setup.client_unique_id.clone();
+        let client_ids = restored.client_ids();
         self.ssh.chain.hops = hops;
         self.ssh_registry_out.extend(adds);
         self.conductor = Some(Box::new(restored));
-        let mut hook = crate::ssh_hook::Hook::with_ledger(ledger);
-        hook.start_conductor_recovery_with_client(dcs_id, &innermost_uid, tree);
+        let mut hook = crate::ssh_hook::Hook::with_state(ledger, self.ssh.recovery_refusals.clone());
+        hook.start_conductor_recovery_with_clients(dcs_id, &client_ids, tree);
         self.state().ssh_hook = hook;
         if let Some(c) = self.conductor.as_mut() {
             c.did_resynchronize();
@@ -2082,11 +2085,9 @@ impl Pane {
             self.own_mut().append_banner(&crate::conductor_framer::disconnected_banner(&identity));
             if !client_id.is_empty() {
                 self.ssh.record_disconnected(client_id.clone());
-                self.ssh.recovery_refusals.refuse(parent_depth, &[client_id.clone()]);
-                self.state().ssh_hook.refuse_recovery(parent_depth, &[client_id]);
+                self.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).refuse(parent_depth, &[client_id]);
             } else {
-                self.ssh.recovery_refusals.refuse(parent_depth, &[]);
-                self.state().ssh_hook.refuse_recovery(parent_depth, &[]);
+                self.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).refuse(parent_depth, &[]);
             }
         }
         if !dcs_id.is_empty() {
@@ -2147,8 +2148,7 @@ impl Pane {
         for dcs in dcs_ids {
             self.ssh.record_let_go_dcs(dcs);
         }
-        self.ssh.recovery_refusals.refuse(parent_depth, &abandoned_ids);
-        self.state().ssh_hook.refuse_recovery(parent_depth, &abandoned_ids);
+        self.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).refuse(parent_depth, &abandoned_ids);
         for _ in 0..=at {
             self.ssh_unhook_conductor();
         }
@@ -6784,5 +6784,167 @@ mod tests {
         // END_WRITE routed through outer framer (`FramerSend` encoded with `\x03\n`).
         let sent = p.tmux_io().unwrap().take_input();
         assert!(!sent.is_empty(), "EndSSH of disconnected nested connection gets \\x03\\n");
+    }
+
+    #[test]
+    fn pane_tick_ssh_drives_flow_grants() {
+        use crate::conductor::{setup_for_hook, Conductor};
+        use crate::conductor_parser::Token;
+        use crate::ssh_hook::Out;
+        use crate::ssh_session::Hop;
+        let mut p = Pane::tmux(5, 1, 3, 80, 10);
+        p.tmux_io().unwrap().push_output(b"\x1bP2000pnone flow-tick-cid YQ== - Yg==\n");
+        p.pump();
+        let outs = p.take_ssh();
+        let Out::Ssh(Token::Init(init), 0) = &outs[0] else { panic!("{outs:?}") };
+        let mut setup = setup_for_hook(init, false, &[], &[], None, false, &crate::ssh_args::NoConfig);
+        setup.flow_control_available = true;
+        setup.flow_ledger = Some(p.ssh.flow_ledger.clone());
+        let mut c = Conductor::new(setup, None, "P");
+        c.framed_pid = Some(100);
+        p.ssh.chain.push(Hop { unique_id: init.unique_id.clone(), location: "h".into() });
+        p.conductor = Some(Box::new(c));
+        p.note_hook(true);
+
+        // Enter framing and activate v2 flow control.
+        p.conductor.as_mut().unwrap().frame();
+        p.apply_ssh_effects();
+        p.conductor.as_mut().unwrap().handle_end("1", "r", 0, 0);
+        p.apply_ssh_effects();
+        p.conductor.as_mut().unwrap().handle_line("2 monotonic", 0);
+        p.conductor.as_mut().unwrap().handle_end("2", "f", 0, 0);
+        p.apply_ssh_effects();
+        p.tmux_io().unwrap().take_input();
+
+        // Simulate buffered leader output arriving and executing, then drive Pane::tick_ssh across time.
+        p.ssh.flow_ledger.record_arrived(0, 0, 1000, 65_536, crate::conductor_framer::FLOW_FLAG_LIMITED, None);
+        p.ssh.flow_ledger.record_executed(0, 65_536);
+
+        let t0 = Instant::now();
+        p.tick_ssh(t0);
+        let d0 = p.ssh_deadline().expect("tick_ssh schedules flow tick deadline");
+        assert!(d0 > t0);
+
+        // Calling tick_ssh slightly later (before d0) must NOT push d0 out.
+        p.tick_ssh(t0 + Duration::from_millis(5));
+        assert_eq!(p.ssh_deadline(), Some(d0), "subsequent ticks preserve scheduled flow deadline");
+
+        // Advancing past d0 triggers flow_tick_at and emits the grant write on the PTY.
+        p.tick_ssh(d0 + Duration::from_millis(5));
+        let sent = p.tmux_io().unwrap().take_input();
+        let sent_text = String::from_utf8_lossy(&sent);
+        assert!(sent_text.contains("Z3JhbnQ="), "expected base64 'grant' in pty input, got {sent_text:?}");
+    }
+
+    #[test]
+    fn leader_side_channel_output_keeps_flow_balanced() {
+        use crate::conductor::{setup_for_hook, Conductor};
+        use crate::conductor_parser::Token;
+        use crate::ssh_hook::Out;
+        use crate::ssh_session::Hop;
+        let mut p = Pane::tmux(5, 1, 3, 80, 10);
+        p.tmux_io().unwrap().push_output(b"\x1bP2000pnone side-flow-cid YQ== - Yg==\n");
+        p.pump();
+        let outs = p.take_ssh();
+        let Out::Ssh(Token::Init(init), 0) = &outs[0] else { panic!("{outs:?}") };
+        let mut setup = setup_for_hook(init, false, &[], &[], None, false, &crate::ssh_args::NoConfig);
+        setup.flow_control_available = true;
+        setup.flow_ledger = Some(p.ssh.flow_ledger.clone());
+        let mut c = Conductor::new(setup, None, "P");
+        c.framed_pid = Some(100);
+        p.ssh.chain.push(Hop { unique_id: init.unique_id.clone(), location: "h".into() });
+        p.conductor = Some(Box::new(c));
+        p.note_hook(true);
+
+        p.conductor.as_mut().unwrap().frame();
+        p.conductor.as_mut().unwrap().handle_end("1", "r", 0, 0);
+        p.conductor.as_mut().unwrap().handle_line("2 monotonic", 0);
+        p.conductor.as_mut().unwrap().handle_end("2", "f", 0, 0);
+        p.apply_ssh_effects();
+        // Issue initial credit grant so Flow::Leader starts balanced once side-channel arrives.
+        p.tick_ssh(Instant::now() + Duration::from_secs(1));
+        p.tmux_io().unwrap().take_input();
+
+        // Feed channel 1 side-channel output with v2 flow stamp through hook + pump.
+        let mut side = crate::ssh_fixtures::osc134("%output s1 100 1 0 1000 1");
+        side.extend_from_slice(b"100 0 S host\n");
+        side.extend_from_slice(&crate::ssh_fixtures::osc134("%end s1"));
+        p.tmux_io().unwrap().push_output(&side);
+        p.pump();
+        for out in p.take_ssh() {
+            match out {
+                Out::Side { text, pid, channel, depth } => {
+                    if let Some(c) = p.conductor.as_mut() {
+                        c.handle_side(&text, pid, channel, depth);
+                    }
+                }
+                Out::FlowExecuted { depth, bytes } => {
+                    p.ssh.flow_ledger.record_executed(depth, bytes);
+                }
+                _ => {}
+            }
+        }
+        p.conductor.as_mut().unwrap().drain_flow_ledger();
+        let fc = p.conductor.as_ref().unwrap().flow_controller.as_ref().unwrap();
+        let now_after = crate::ssh_clock::monotonic(Instant::now()) + 10.0;
+        let snap = fc.snapshot(now_after);
+        assert!(snap.arrived > 0 && snap.arrived == snap.consumed, "side-channel output must be consumed cleanly: {snap:?}");
+        assert!(snap.flows.iter().any(|s| s.flow == crate::flow_control::Flow::Leader));
+        assert!(!fc.wants_ticks(now_after), "balanced leader side-channel must not spin flow ticks");
+    }
+
+    #[test]
+    fn multi_hop_restore_scopes_end_ssh_and_refusals() {
+        use crate::conductor::{setup_for_hook, Conductor};
+        use crate::conductor_parser::Token;
+        use crate::ssh_fixtures::osc135;
+        use crate::ssh_hook::Out;
+        use crate::ssh_recovery::Tree;
+        let init0 = crate::conductor_parser::Init {
+            sshargs: "a".into(),
+            unique_id: "cid-0".into(),
+            bool_args: "YQ==".into(),
+            token: "Yg==".into(),
+            dcs_id: "dcs-0".into(),
+        };
+        let mut outer = Conductor::new(setup_for_hook(&init0, false, &[], &[], None, false, &crate::ssh_args::NoConfig), None, "P");
+        outer.framed_pid = Some(100);
+        let init1 = crate::conductor_parser::Init {
+            sshargs: "b".into(),
+            unique_id: "cid-1".into(),
+            bool_args: "YQ==".into(),
+            token: "Yg==".into(),
+            dcs_id: "dcs-1".into(),
+        };
+        let mut inner = Conductor::new(setup_for_hook(&init1, false, &[], &[], None, false, &crate::ssh_args::NoConfig), Some(Box::new(outer)), "Q");
+        inner.framed_pid = Some(200);
+        let json = inner.json();
+
+        let sub_tree = Tree([(200, ("dcs-1".into(), Tree::default()))].into());
+        let tree = Tree([(100, ("dcs-0".into(), sub_tree))].into());
+
+        let mut p2 = Pane::tmux(6, 1, 3, 80, 10);
+        assert!(p2.restore_conductor_with_flow(&json, "dcs-restored", &tree, true));
+        assert!(p2.conductor.as_ref().unwrap().setup.flow_control_available);
+
+        // Inside inner (depth 1), an unhook/EndSSH with wrong cid is ignored.
+        let spoof = crate::ssh_fixtures::output("o1", 100, -1, 0, b"\x1b]1337;EndSSH=cid-wrong\x07");
+        p2.tmux_io().unwrap().push_output(&spoof);
+        p2.pump();
+        let outs = p2.take_ssh();
+        assert!(!outs.iter().any(|o| matches!(o, Out::Ssh(Token::Unhook(_), 1))), "depth-1 parser must not accept wrong EndSSH: {outs:?}");
+
+        // Refuse parent_depth 0, verify a mismatched ssh_init_fits(99) does NOT clear refusals.
+        p2.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).refuse(0, &[]);
+        assert!(!p2.ssh_init_fits(99));
+        assert!(p2.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).is_refused(0));
+
+        // Clean inner unhook with matching cid-1 unhooks depth 1 only.
+        let valid_end = crate::ssh_fixtures::output("o2", 100, -1, 0, b"\x1b]1337;EndSSH=cid-1\x07");
+        p2.tmux_io().unwrap().push_output(&valid_end);
+        p2.pump();
+        let outs2 = p2.take_ssh();
+        assert!(outs2.iter().any(|o| matches!(o, Out::Ssh(Token::Unhook(_), 1))), "matching cid-1 unhooks depth 1: {outs2:?}");
+        assert!(!osc135("unhook").is_empty());
     }
 }

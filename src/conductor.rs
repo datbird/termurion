@@ -17,8 +17,69 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use base64::Engine;
 
+const MAX_QUEUE_HIGH: usize = 16_384;
 const MAX_QUEUE_NORMAL: usize = 16_384;
 static NEXT_FLOW_OWNER: AtomicU64 = AtomicU64::new(1);
+
+/// O(1) priority command queue preserving FIFO within high-priority and normal-priority lanes.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct CommandQueue {
+    high: VecDeque<Context>,
+    normal: VecDeque<Context>,
+}
+
+impl CommandQueue {
+    pub(crate) fn push_back(&mut self, context: Context) -> bool {
+        if context.high_priority {
+            if self.high.len() >= MAX_QUEUE_HIGH {
+                return false;
+            }
+            self.high.push_back(context);
+        } else {
+            if self.normal.len() >= MAX_QUEUE_NORMAL {
+                return false;
+            }
+            self.normal.push_back(context);
+        }
+        true
+    }
+
+    pub(crate) fn first(&self) -> Option<&Context> {
+        self.high.front().or_else(|| self.normal.front())
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<Context> {
+        self.high.pop_front().or_else(|| self.normal.pop_front())
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &Context> {
+        self.high.iter().chain(self.normal.iter())
+    }
+
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut Context> {
+        self.high.iter_mut().chain(self.normal.iter_mut())
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.high.is_empty() && self.normal.is_empty()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.high.clear();
+        self.normal.clear();
+    }
+
+    pub(crate) fn retain(&mut self, mut pred: impl FnMut(&Context) -> bool) {
+        self.high.retain(&mut pred);
+        self.normal.retain(pred);
+    }
+
+    pub(crate) fn drain_all(&mut self) -> Vec<Context> {
+        let mut out: Vec<Context> = self.high.drain(..).collect();
+        out.extend(self.normal.drain(..));
+        out
+    }
+}
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -79,6 +140,11 @@ impl Command {
                     .collect()
             }
             Command::FramerRun(cmd) => vec!["run".to_string(), cmd.clone()],
+            Command::FramerSave(pairs) => {
+                std::iter::once("save".to_string())
+                    .chain(pairs.iter().map(|(k, v)| format!("{k}={v}")))
+                    .collect()
+            }
             _ => self.string_value().split('\n').map(String::from).collect(),
         }
     }
@@ -810,7 +876,7 @@ pub struct Conductor {
     failed: bool,
     pub(crate) effects: Vec<Effect>,
     pub(crate) state: State,
-    queue: Vec<Context>,
+    pub(crate) queue: CommandQueue,
     /// Set while a handler runs and while commands are written: `send` only enqueues, and
     /// the transition's own dequeue sends it next (`CD:384-391`, `CD:2964-2969`).
     transition: bool,
@@ -840,6 +906,7 @@ pub struct Conductor {
     pub(crate) flow_clock_fn: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
     pub(crate) flow_nested_override: Option<bool>,
     pub(crate) flow_next_tick: Option<Instant>,
+    pub(crate) flow_pending_retry: Option<u8>,
     pub(crate) abandoned: bool,
 }
 
@@ -900,7 +967,7 @@ impl Conductor {
             failed: false,
             effects: Vec::new(),
             state: State::Ground,
-            queue: Vec::new(),
+            queue: CommandQueue::default(),
             transition: false,
             last_activity: None,
             last_written: None,
@@ -923,6 +990,7 @@ impl Conductor {
             flow_clock_fn: None,
             flow_nested_override: None,
             flow_next_tick: None,
+            flow_pending_retry: None,
             abandoned: false,
         }
     }
@@ -1215,7 +1283,7 @@ impl Conductor {
             State::Executing(context, rest) => std::iter::once(context).chain(rest).collect(),
             State::Ground | State::Unhooked | State::Recovery(_) | State::Recovered => Vec::new(),
         };
-        written.into_iter().chain(&self.queue).map(|c| &c.command).collect()
+        written.into_iter().chain(self.queue.iter()).map(|c| &c.command).collect()
     }
 
     /// The bytes of keystrokes waiting in the queue (not yet written), for a coprocess's flow
@@ -1293,16 +1361,9 @@ impl Conductor {
             self.update(&context, Partial::Abort);
             return;
         }
-        if !high_priority {
-            let normal_count = self.queue.iter().filter(|c| !c.high_priority).count();
-            if normal_count >= MAX_QUEUE_NORMAL {
-                self.update(&context, Partial::Abort);
-                return;
-            }
-            self.queue.push(context);
-        } else {
-            let idx = self.queue.iter().position(|c| !c.high_priority).unwrap_or(self.queue.len());
-            self.queue.insert(idx, context);
+        if !self.queue.push_back(context.clone()) {
+            self.update(&context, Partial::Abort);
+            return;
         }
         if self.transition {
             return;
@@ -1321,7 +1382,7 @@ impl Conductor {
     /// recalled; whatever the remote answers to them meets the ground state.
     pub fn cancel_all(&mut self) {
         let mut canceled: Vec<Context> = self.written().cloned().collect();
-        canceled.append(&mut self.queue);
+        canceled.extend(self.queue.drain_all());
         self.state = State::Ground;
         self.in_transition(|c| {
             for context in canceled {
@@ -1377,13 +1438,15 @@ impl Conductor {
         let mut texts = Vec::new();
         while size < PIPELINE_BYTES {
             while self.queue.first().is_some_and(|c| c.canceled) {
-                dropped.push((self.queue.remove(0), Partial::Canceled));
+                if let Some(c) = self.queue.pop_front() {
+                    dropped.push((c, Partial::Canceled));
+                }
             }
             let Some(next) = self.queue.first() else { break };
             if !(from_ground && pipeline.is_empty()) && !next.command.supports_pipelining() {
                 break;
             }
-            let mut context = self.queue.remove(0);
+            let Some(mut context) = self.queue.pop_front() else { break };
             context.framed_at_write = self.framing();
             let text = encode(&context.command, &self.line_prefix);
             context.timeout = command_timeout(text.len());
@@ -1522,7 +1585,7 @@ impl Conductor {
             State::Executing(context, _) => vec![context],
             State::Ground | State::Unhooked | State::Recovery(_) | State::Recovered => Vec::new(),
         };
-        aborted.append(&mut self.queue);
+        aborted.extend(self.queue.drain_all());
         for context in aborted {
             self.update(&context, Partial::Abort);
         }
@@ -1543,13 +1606,22 @@ impl Conductor {
     /// `force_ground` without the parents: what `reset` needs (the parent has just sent its own
     /// reset, which grounding it again would drop with everything queued behind it).
     pub(crate) fn ground_self(&mut self) {
-        // A clock fetch or a file request that was written is still owed its answer (P5): it is
-        // told, though the other written commands are dropped unheard.
-        let mut aborted: Vec<Context> = self.written().filter(|c| matches!(c.handler, Handler::Ephemeral(..) | Handler::File { .. })).cloned().collect();
+        // A clock fetch, a file request, or flow negotiation that was written is still owed its
+        // abort cleanup (P5), though other written commands are dropped unheard.
+        let mut aborted: Vec<Context> = self
+            .written()
+            .filter(|c| {
+                matches!(
+                    c.handler,
+                    Handler::Ephemeral(..) | Handler::File { .. } | Handler::FlowOn { .. } | Handler::FlowGrant { .. }
+                )
+            })
+            .cloned()
+            .collect();
         if !self.unhooked() {
             self.state = State::Ground;
         }
-        aborted.extend(self.queue.iter().cloned());
+        aborted.extend(self.queue.drain_all());
         self.in_transition(|c| {
             for context in aborted {
                 c.update(&context, Partial::Abort);
@@ -1722,7 +1794,11 @@ impl Conductor {
                     self.effects.push(Effect::FileDone { id: *id, content: String::new(), status: -1 });
                 }
                 if let Handler::FlowOn { retries_left, .. } = &context.handler {
-                    self.flow_on_did_abort(*retries_left);
+                    if result == Partial::Canceled {
+                        self.flow_on_did_cancel();
+                    } else {
+                        self.flow_on_did_abort(*retries_left);
+                    }
                 }
                 if let Handler::FlowGrant { child_depth } = &context.handler {
                     self.effects.push(Effect::FlowGrantLost { depth: *child_depth });
@@ -1857,6 +1933,8 @@ struct Saved {
     uname: Option<String>,
     discovered_hostname: Option<String>,
     framer_version: Option<u8>,
+    #[serde(default)]
+    flow_may_be_on: bool,
     parent: Option<Box<Saved>>,
 }
 
@@ -1914,6 +1992,7 @@ impl Saved {
         c.uname = self.uname;
         c.discovered_hostname = self.discovered_hostname;
         c.framer_version = self.framer_version;
+        c.flow_may_be_on = self.flow_may_be_on;
         // Not waiting to resynchronize: iTerm2 sets that only for a recovery (`CD:593`,
         // `CD:1791`), and `did_resynchronize` clears only the innermost.
         Some(c)
@@ -1935,6 +2014,7 @@ impl Conductor {
             uname: self.uname.clone(),
             discovered_hostname: self.discovered_hostname.clone(),
             framer_version: self.framer_version,
+            flow_may_be_on: self.flow_may_be_on,
             parent: self.parent.as_ref().map(|p| Box::new(p.to_saved())),
         }
     }

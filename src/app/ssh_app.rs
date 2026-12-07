@@ -132,7 +132,8 @@ impl App {
                     self.redraw();
                 }
                 Out::Ssh(Token::RecoveryLine(line), _) => {
-                    let done = self.panes.get_mut(&pane).is_some_and(|p| p.framer_recovery_line(&line));
+                    let flow_available = self.globals.bool("SshFlowControl");
+                    let done = self.panes.get_mut(&pane).is_some_and(|p| p.framer_recovery_line_with_flow(&line, flow_available));
                     self.redraw();
                     if done {
                         // What the batch still holds was read before the hook followed the new
@@ -188,7 +189,7 @@ impl App {
         let flow_control_available = self.globals.bool("SshFlowControl");
         let notify = self.notify.clone();
         let Some(p) = self.panes.get_mut(&pane) else { return false };
-        if !p.ssh.recovery_refusals.should_accept_hook(depth - 1, Some(&init.unique_id)) {
+        if !p.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).should_accept_hook(depth - 1, Some(&init.unique_id)) {
             p.let_go_ssh_hook(depth);
             return false;
         }

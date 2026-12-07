@@ -108,8 +108,8 @@ pub struct PaneSsh {
     pub disconnected_ids: std::collections::VecDeque<String>,
     /// DCS IDs of connections already let go so late unhooks cannot unhook an outer conductor.
     pub let_go_dcs_ids: std::collections::VecDeque<String>,
-    /// Recovery/hook refusals after Disconnect/Abandon.
-    pub recovery_refusals: crate::flow_control::FramerRecoveryRefusals,
+    /// Recovery/hook refusals after Disconnect/Abandon (shared with `Hook::Tree`).
+    pub recovery_refusals: std::sync::Arc<std::sync::Mutex<crate::flow_control::FramerRecoveryRefusals>>,
 }
 
 impl Default for PaneSsh {
@@ -128,7 +128,7 @@ impl Default for PaneSsh {
             flow_ledger: std::sync::Arc::new(crate::flow_control::FlowLedger::new()),
             disconnected_ids: std::collections::VecDeque::new(),
             let_go_dcs_ids: std::collections::VecDeque::new(),
-            recovery_refusals: crate::flow_control::FramerRecoveryRefusals::default(),
+            recovery_refusals: std::sync::Arc::new(std::sync::Mutex::new(crate::flow_control::FramerRecoveryRefusals::default())),
         }
     }
 }

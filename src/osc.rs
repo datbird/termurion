@@ -1354,7 +1354,7 @@ mod tests {
             at += take;
             n += 1;
         }
-            println!("skip fired on {} of {n} chunks", s.skips);
+        println!("skip fired on {} of {n} chunks", s.skips);
         assert!(s.skips * 10 >= n * 7, "{} of {n}", s.skips);
     }
 

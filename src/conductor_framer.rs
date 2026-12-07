@@ -9,7 +9,7 @@ use crate::framer_script::framer_code;
 use crate::ssh_jumps::Reconnection;
 use std::time::{Duration, Instant};
 
-const FLOW_FLAG_LIMITED: i32 = 1;
+pub(crate) const FLOW_FLAG_LIMITED: i32 = 1;
 const FLOW_FLAG_EXEMPT: i32 = 2;
 const MAX_FLOW_ON_RETRIES: u8 = 3;
 const MAX_FLOW_ROUND_TRIPS: usize = 512;
@@ -343,6 +343,9 @@ impl Conductor {
     /// (`CD:1837`, `CD:2871-2879`; a restored conductor has none). Then the conductor leaves
     /// the connected hosts and tells the pane (which posts the banner and unhooks it).
     pub fn quit(&mut self) {
+        self.flow_may_be_on = false;
+        self.flow_pending_retry = None;
+        self.stop_flow_control();
         self.cancel_all();
         self.send(Command::Quit, Handler::FireAndForget, false);
         self.effects.push(Effect::Deregistered { guid: self.guid.clone() });
@@ -359,12 +362,17 @@ impl Conductor {
             return;
         }
         if Some(pid) == self.framed_pid {
+            self.flow_may_be_on = false;
+            self.stop_flow_control();
             if !self.has_command(&|c| *c == Command::Quit) {
                 self.send(Command::Quit, Handler::FireAndForget, false);
             }
-        } else if let Some(job) = self.background_jobs.remove(&pid) {
-            self.job_output = self.job_output.saturating_sub(job.output.len());
-            self.complete(&job.purpose, job.output.as_bytes(), rc);
+        } else {
+            self.flow_pane_did_end(pid);
+            if let Some(job) = self.background_jobs.remove(&pid) {
+                self.job_output = self.job_output.saturating_sub(job.output.len());
+                self.complete(&job.purpose, job.output.as_bytes(), rc);
+            }
         }
     }
 
@@ -704,12 +712,26 @@ impl Conductor {
                 self.send(Command::FramerRegister(pid), Handler::FireAndForget, false);
             }
         }
+        if let Some(retries_left) = self.flow_pending_retry.take() {
+            self.start_flow_control_with_retries(retries_left);
+        }
+    }
+
+    /// Outermost-first list of `client_unique_id` values down the chain (`Critical 3`).
+    pub fn client_ids(&self) -> Vec<String> {
+        let mut out = self.parent.as_deref().map(Conductor::client_ids).unwrap_or_default();
+        out.push(self.setup.client_unique_id.clone());
+        out
     }
 
     /// Starts flow control on the framer when `SshFlowControl` is enabled or a recovery/restart
     /// already left flow control running on the remote (`Conductor+Flow.swift:51-83`).
     pub fn start_flow_control_if_possible(&mut self) {
-        if self.abandoned || self.flow_on_pending {
+        self.start_flow_control_with_retries(MAX_FLOW_ON_RETRIES);
+    }
+
+    fn start_flow_control_with_retries(&mut self, retries_left: u8) {
+        if self.abandoned || self.failed() || self.unhooked() || self.flow_on_pending {
             return;
         }
         if !self.setup.flow_control_available && !self.flow_may_be_on {
@@ -734,7 +756,7 @@ impl Conductor {
         self.flow_off_reason = None;
         self.flow_waiting_on_parent = false;
         self.activate_flow_ledger_if_possible();
-        self.send_flow_on(Command::FramerFlowOn, 2, MAX_FLOW_ON_RETRIES);
+        self.send_flow_on(Command::FramerFlowOn, 2, retries_left);
     }
 
     fn send_flow_on(&mut self, command: Command, version: u8, retries_left: u8) {
@@ -743,18 +765,27 @@ impl Conductor {
         self.send(command, Handler::FlowOn { version, retries_left, lines: Vec::new() }, false);
     }
 
+    pub(crate) fn flow_on_did_cancel(&mut self) {
+        self.flow_on_pending = false;
+        self.flow_pending_retry = None;
+        self.stop_flow_control();
+        self.flow_off_reason = Some(FlowOffReason::Aborted);
+    }
+
     pub(crate) fn flow_on_did_abort(&mut self, retries_left: u8) {
         self.flow_on_pending = false;
         self.stop_flow_control();
-        if self.abandoned || retries_left == 0 {
+        if self.abandoned || self.failed() || self.unhooked() || retries_left == 0 {
+            self.flow_pending_retry = None;
             self.flow_off_reason = Some(FlowOffReason::Aborted);
             return;
         }
         self.flow_on_retries = self.flow_on_retries.saturating_add(1);
         self.flow_restarting_after_restore = true;
         if self.flow_on_retries <= MAX_FLOW_ON_RETRIES {
-            self.start_flow_control_if_possible();
+            self.flow_pending_retry = Some(retries_left - 1);
         } else {
+            self.flow_pending_retry = None;
             self.flow_off_reason = Some(FlowOffReason::Aborted);
         }
     }
@@ -787,6 +818,12 @@ impl Conductor {
     }
 
     pub fn resume_flow_control(&mut self, flow: &str) {
+        if let Some(parent) = self.parent.as_deref()
+            && (!parent.framing() || parent.depth() + 1 != self.depth())
+        {
+            self.flow_off_reason = Some(FlowOffReason::ParentDoesNotFrame);
+            return;
+        }
         let Some((version, clock)) = flow_version_and_clock(flow) else {
             return;
         };
@@ -1030,7 +1067,12 @@ impl Conductor {
     }
 
     pub fn flow_tick(&mut self) {
-        self.via_parent(Conductor::flow_tick);
+        self.flow_tick_at(Instant::now());
+    }
+
+    pub fn flow_tick_at(&mut self, now_inst: Instant) {
+        self.via_parent(|p| p.flow_tick_at(now_inst));
+        self.flow_next_tick = None;
         if self.abandoned || self.flow_controller.is_none() {
             return;
         }
@@ -1048,13 +1090,17 @@ impl Conductor {
             fc.tick(now, &mut cmds);
         }
         self.perform_flow_commands(cmds);
-        self.update_flow_tick_deadline(now);
+        let wants = self.flow_controller.as_mut().is_some_and(|fc| fc.wants_ticks(now));
+        if wants {
+            let interval = self.flow_controller.as_mut().map_or(0.025, |fc| fc.tick_interval(now));
+            self.flow_next_tick = Some(now_inst + Duration::from_secs_f64(interval.clamp(0.005, 1.0)));
+        }
     }
 
-    /// Runs `flow_tick` when `now >= deadline` (safe without locking `ScreenCell`).
+    /// Runs `flow_tick_at` when `now >= deadline` (safe without locking `ScreenCell`).
     pub fn tick_flow(&mut self, now: Instant) {
         if self.flow_deadline().is_some_and(|due| now >= due) {
-            self.flow_tick();
+            self.flow_tick_at(now);
         }
     }
 
@@ -1067,12 +1113,16 @@ impl Conductor {
         }
     }
 
+    /// Schedules an initial flow tick if needed without resetting an already-scheduled deadline
+    /// (`Critical 1`: preserves due timestamps across `drain_flow_ledger()` before `tick_flow`).
     fn update_flow_tick_deadline(&mut self, now: f64) {
-        self.flow_next_tick = self
-            .flow_controller
-            .as_mut()
-            .filter(|fc| fc.wants_ticks(now))
-            .map(|fc| Instant::now() + Duration::from_secs_f64(fc.tick_interval(now).clamp(0.005, 1.0)));
+        let wants = self.flow_controller.as_mut().is_some_and(|fc| fc.wants_ticks(now));
+        if !wants {
+            self.flow_next_tick = None;
+        } else if self.flow_next_tick.is_none() {
+            let interval = self.flow_controller.as_mut().map_or(0.025, |fc| fc.tick_interval(now));
+            self.flow_next_tick = Some(Instant::now() + Duration::from_secs_f64(interval.clamp(0.005, 1.0)));
+        }
     }
 
     fn perform_flow_commands(&mut self, cmds: Vec<FlowCommand>) {
@@ -1094,20 +1144,24 @@ impl Conductor {
                     if self.parent.is_some() {
                         let child_depth = self.depth();
                         let wire_bytes = format!("{line}\n").into_bytes();
+                        let mut lost = false;
                         self.via_parent(|parent| {
-                            if let Some(pid) = parent.framed_pid
-                                && !parent.unhooked()
-                                && !parent.abandoned
+                            if !parent.abandoned
+                                && parent.frames_keys()
+                                && let Some(pid) = parent.framed_pid
                             {
                                 parent.send(
                                     Command::FramerSend { data: wire_bytes, pid },
                                     Handler::FlowGrant { child_depth },
                                     true,
                                 );
-                            } else if !parent.abandoned {
-                                parent.send_keys_with_priority(&wire_bytes, true);
+                            } else {
+                                lost = true;
                             }
                         });
+                        if lost {
+                            self.effects.push(Effect::FlowGrantLost { depth: child_depth });
+                        }
                     } else {
                         self.write_with_priority(&line, true);
                     }
@@ -2732,5 +2786,82 @@ mod tests {
         assert!(c.flow_known_panes.contains(&555));
         c.did_resynchronize();
         assert!(c.flow_controller.is_some());
+    }
+
+    #[test]
+    fn flow_on_does_not_retry_on_quit_fail_unhook_or_cancel() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1.0_f64.to_bits()));
+        let ledger = std::sync::Arc::new(crate::flow_control::FlowLedger::new());
+        // Quit stops flow control and suppresses FramerFlowOn retry.
+        let mut c = flow_conductor(true, clock.clone(), ledger.clone(), None);
+        c.frame();
+        c.handle_end("1", "r", 0, 0);
+        assert_eq!(c.in_flight(), Some(&Command::FramerFlowOn));
+        c.quit();
+        assert!(!c.flow_on_pending && !c.flow_may_be_on && !c.has_command(&|cmd| *cmd == Command::FramerFlowOn));
+
+        // Unhook aborts without re-queuing.
+        let mut c = flow_conductor(true, clock.clone(), ledger.clone(), None);
+        c.frame();
+        c.handle_end("1", "r", 0, 0);
+        c.handle_unhook();
+        assert!(!c.flow_on_pending && !c.has_command(&|cmd| *cmd == Command::FramerFlowOn));
+
+        // Fail aborts without re-queuing or re-activating ledger.
+        let mut c = flow_conductor(true, clock.clone(), ledger.clone(), None);
+        c.frame();
+        c.handle_end("1", "r", 0, 0);
+        c.fail("boom");
+        assert!(!c.flow_on_pending && !ledger.is_active(0));
+        assert!(!c.has_command(&|cmd| *cmd == Command::FramerFlowOn));
+
+        // Reset via ground_self + reset_with schedules retry AFTER reset2 instead of leaking flow_on_pending.
+        let mut c = flow_conductor(true, clock.clone(), ledger.clone(), None);
+        c.framer_version = Some(2);
+        c.frame();
+        c.handle_end("1", "r", 0, 0);
+        assert_eq!(c.in_flight(), Some(&Command::FramerFlowOn));
+        c.reset_with("CODE");
+        assert!(c.has_command(&|cmd| *cmd == Command::FramerReset2("CODE".into())));
+        assert!(c.has_command(&|cmd| *cmd == Command::FramerFlowOn));
+    }
+
+    #[test]
+    fn nested_grant_emits_grant_lost_when_parent_unframed() {
+        let clock = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1.0_f64.to_bits()));
+        let ledger = std::sync::Arc::new(crate::flow_control::FlowLedger::new());
+        let mut parent = flow_conductor(true, clock.clone(), ledger.clone(), None);
+        parent.framed_pid = Some(100);
+        parent.framer_version = Some(2);
+        parent.resume_flow_control("2 monotonic");
+        let mut child = flow_conductor(true, clock.clone(), ledger.clone(), Some(Box::new(parent)));
+        child.resume_flow_control("2 monotonic");
+        child.take_effects();
+        // Parent unhooks (no longer frames_keys); child attempting to send a grant must emit FlowGrantLost,
+        // NOT write raw base64 grants into send_keys.
+        child.parent.as_mut().unwrap().handle_unhook();
+        child.perform_flow_commands(vec![crate::flow_control::FlowCommand::Grant {
+            flow: crate::flow_control::Flow::Leader,
+            bytes: 1024,
+        }]);
+        let fx = child.take_effects();
+        assert!(fx.iter().any(|e| matches!(e, Effect::FlowGrantLost { depth: 1 })), "{fx:?}");
+        assert!(!fx.iter().any(|e| matches!(e, Effect::Keys(_) | Effect::Write(_))), "{fx:?}");
+
+        // resume_flow_control is gated on parent framing when nested.
+        let mut unframed_parent = flow_conductor(true, clock.clone(), ledger.clone(), None);
+        unframed_parent.handle_unhook();
+        let mut child2 = flow_conductor(true, clock, ledger, Some(Box::new(unframed_parent)));
+        child2.resume_flow_control("2 monotonic");
+        assert!(child2.flow_controller.is_none());
+        assert_eq!(child2.flow_off_reason, Some(crate::flow_control::FlowOffReason::ParentDoesNotFrame));
+    }
+
+    #[test]
+    fn saved_json_preserves_flow_may_be_on() {
+        let mut c = framing();
+        c.flow_may_be_on = true;
+        let back = Conductor::from_json(&c.json()).unwrap();
+        assert!(back.flow_may_be_on);
     }
 }

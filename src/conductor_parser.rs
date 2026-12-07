@@ -445,7 +445,7 @@ impl Parser {
     }
 
     fn is_end_ssh(&self, id: &str) -> bool {
-        self.client_unique_id.as_deref().is_none_or(|c| c == id)
+        self.client_unique_id.as_deref() == Some(id)
     }
 
     /// Whether the init line has been read: a parser still reading it owns no conductor, so
@@ -999,5 +999,12 @@ mod tests {
             p.feed(b"\x1b]1337;EndSSH=cid\x07after"),
             Fed { tokens: vec![Token::Unhook("d0".into())], rest: Some(b"\x1b]1337;EndSSH=cid\x07after".to_vec()) }
         );
+        // Unseeded recovery parser must refuse arbitrary EndSSH in Ground, Body, and Output.
+        let mut unseeded = Parser::recovering("d0");
+        assert_eq!(unseeded.feed(b"\x1b]1337;EndSSH=anything\x07"), Fed::default());
+        assert_eq!(unseeded.feed(&osc134("begin cmd2")), Fed { tokens: vec![Token::Begin("cmd2".into())], rest: None });
+        let body_fed = unseeded.feed(b"\x1b]1337;EndSSH=anything\x07after");
+        assert!(body_fed.tokens.is_empty());
+        assert_eq!(body_fed.rest.as_deref(), Some(&b"\x1b]1337;EndSSH=anything\x07after"[..]));
     }
 }

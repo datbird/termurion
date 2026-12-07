@@ -368,7 +368,7 @@ impl FrameDelayBaseline {
         for (index, &lower_bound) in self.parameters.bucket_sizes.iter().enumerate() {
             let upper_bound = self.parameters.bucket_sizes.get(index + 1).map(|v| v.saturating_sub(1));
             let live: Vec<&BaselineHalf> = self.halves[index].iter().filter(|h| now - h.start < window).collect();
-            let readings = live.iter().map(|h| h.readings).sum();
+            let readings = live.iter().map(|h| h.readings).fold(0usize, usize::saturating_add);
             let mut least_delay: Option<f64> = None;
             let mut least_bytes: Option<usize> = None;
             for half in live {
@@ -963,7 +963,7 @@ impl FramerFlowController {
         }
         let bytes = bytes.min(MAX_SINGLE_FRAME_BYTES);
         if !self.flows.contains_key(&flow) {
-            if self.flows.len() >= MAX_FLOWS {
+            if matches!(flow, Flow::Pane(_)) || self.flows.len() >= MAX_FLOWS {
                 return;
             }
             let floor = self.floor(now);
@@ -1119,7 +1119,7 @@ impl FramerFlowController {
             let shift = corrected as i128 - old_granted as i128;
             for drain in &mut self.unanswered_drains {
                 if let Some(entry) = drain.get_mut(&flow) {
-                    let next = (*entry as i128 + shift).max(0) as u64;
+                    let next = (*entry as i128 + shift).clamp(0, u64::MAX as i128) as u64;
                     *entry = next;
                 }
             }
@@ -1643,6 +1643,9 @@ impl FlowLedger {
     }
 
     pub fn record_arrived(&self, depth: i32, flow_code: i32, send_ms: i64, bytes: usize, flags: i32, carrier_ms: Option<i64>) {
+        if !self.is_active(depth) {
+            return;
+        }
         let time = (self.clock)();
         self.record(depth, LedgerEvent::Arrived { time, flow_code, send_ms, bytes, flags, carrier_ms });
     }
@@ -1732,7 +1735,7 @@ impl FramerRecoveryRefusals {
         self.lowest_refused_parent_depth.is_some_and(|lowest| parent_depth >= lowest)
     }
 
-    pub fn should_accept_hook(&mut self, parent_depth: i32, client_unique_id: Option<&str>) -> bool {
+    pub fn can_accept_hook(&self, parent_depth: i32, client_unique_id: Option<&str>) -> bool {
         let Some(lowest) = self.lowest_refused_parent_depth else {
             return true;
         };
@@ -1742,6 +1745,13 @@ impl FramerRecoveryRefusals {
         if let Some(id) = client_unique_id
             && self.abandoned_set.contains(id)
         {
+            return false;
+        }
+        true
+    }
+
+    pub fn should_accept_hook(&mut self, parent_depth: i32, client_unique_id: Option<&str>) -> bool {
+        if !self.can_accept_hook(parent_depth, client_unique_id) {
             return false;
         }
         self.lowest_refused_parent_depth = None;
@@ -1824,5 +1834,19 @@ mod tests {
         assert!(!r.should_accept_hook(0, Some("u1")));
         assert!(r.should_accept_hook(0, Some("new")));
         assert!(!r.has_refusal());
+    }
+
+    #[test]
+    fn unregistered_channel_3_pid_flood_is_ignored() {
+        let mut cmds = Vec::new();
+        let mut fc = FramerFlowController::new(0.0, false, Parameters::default(), &mut cmds);
+        for pid in 1..=1000 {
+            fc.frame_did_arrive(0.1, Flow::Pane(pid), 100, 4096, true, false, None, &mut cmds);
+        }
+        let snap = fc.snapshot(0.1);
+        assert!(snap.flows.iter().all(|f| !matches!(f.flow, Flow::Pane(_))));
+        assert_eq!(snap.arrived, 0);
+        assert_eq!(snap.consumed, 0);
+        assert!(!fc.wants_ticks(10.0));
     }
 }

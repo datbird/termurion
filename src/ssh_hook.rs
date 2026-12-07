@@ -94,7 +94,7 @@ struct Tree {
     /// Arrival/execution timestamps shared with the pane's conductors (never locks ScreenCell).
     ledger: Arc<FlowLedger>,
     /// Connections abandoned with Disconnect whose late framer output must not trigger recovery.
-    refusals: Mutex<FramerRecoveryRefusals>,
+    refusals: Arc<Mutex<FramerRecoveryRefusals>>,
 }
 
 impl Default for Tree {
@@ -104,7 +104,7 @@ impl Default for Tree {
             serial: AtomicU64::new(0),
             recovery_ok: AtomicBool::new(false),
             ledger: Arc::new(FlowLedger::new()),
-            refusals: Mutex::new(FramerRecoveryRefusals::default()),
+            refusals: Arc::new(Mutex::new(FramerRecoveryRefusals::default())),
         }
     }
 }
@@ -251,17 +251,26 @@ impl Hook {
         Hook { ids: Some(next), ..Default::default() }
     }
 
-    /// A root hook sharing an externally constructed flow ledger.
-    pub fn with_ledger(ledger: Arc<FlowLedger>) -> Hook {
+    /// A root hook sharing externally constructed flow ledger and refusal state.
+    pub fn with_state(ledger: Arc<FlowLedger>, refusals: Arc<Mutex<FramerRecoveryRefusals>>) -> Hook {
         let mut tree = Tree::default();
         tree.ledger = ledger;
+        tree.refusals = refusals;
         let mut hook = Hook::default();
         hook.charge.tree = Arc::new(tree);
         hook
     }
 
+    pub fn with_ledger(ledger: Arc<FlowLedger>) -> Hook {
+        Self::with_state(ledger, Arc::new(Mutex::new(FramerRecoveryRefusals::default())))
+    }
+
     pub fn ledger(&self) -> &Arc<FlowLedger> {
         &self.charge.tree.ledger
+    }
+
+    pub fn refusals(&self) -> &Arc<Mutex<FramerRecoveryRefusals>> {
+        &self.charge.tree.refusals
     }
 
     /// Refuses recovery and stale hooks for an abandoned connection and anything nested under it.
@@ -277,13 +286,13 @@ impl Hook {
         self.charge.tree.refusals.lock().unwrap_or_else(|e| e.into_inner()).is_refused(self.depth - 1)
     }
 
-    fn should_accept_hook(&self, client_unique_id: &str) -> bool {
+    fn can_accept_hook(&self, client_unique_id: &str) -> bool {
         self.charge
             .tree
             .refusals
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .should_accept_hook(self.depth - 1, Some(client_unique_id))
+            .can_accept_hook(self.depth - 1, Some(client_unique_id))
     }
 
     /// A hook at `depth`: what a child of a hook at `depth - 1` is.
@@ -298,14 +307,21 @@ impl Hook {
     /// hook, in recovery mode, with a child for each pid the tree names.
     pub fn recovering(dcs_id: &str, tree: &RecoveryTree, depth: i32) -> Hook {
         let mut hook = Hook::with_depth(depth);
-        hook.recover(dcs_id, None, tree);
+        hook.recover(dcs_id, &[], tree);
         hook
     }
 
     /// Like `recovering`, also seeding `clientUniqueID` so abrupt-death EndSSH unhooks in Output.
     pub fn recovering_with_client(dcs_id: &str, client_unique_id: &str, tree: &RecoveryTree, depth: i32) -> Hook {
         let mut hook = Hook::with_depth(depth);
-        hook.recover(dcs_id, Some(client_unique_id), tree);
+        hook.recover(dcs_id, &[client_unique_id.to_string()], tree);
+        hook
+    }
+
+    /// Like `recovering`, seeding per-depth `clientUniqueID`s (outermost first).
+    pub fn recovering_with_clients(dcs_id: &str, client_ids: &[String], tree: &RecoveryTree, depth: i32) -> Hook {
+        let mut hook = Hook::with_depth(depth);
+        hook.recover(dcs_id, client_ids, tree);
         hook
     }
 
@@ -314,33 +330,40 @@ impl Hook {
     pub fn start_conductor_recovery(&mut self, dcs_id: &str, tree: &RecoveryTree) {
         self.recovery = Recovery::None;
         self.held.clear();
-        self.recover(dcs_id, None, tree);
+        self.recover(dcs_id, &[], tree);
     }
 
     /// `start_conductor_recovery`, also seeding `clientUniqueID`.
     pub fn start_conductor_recovery_with_client(&mut self, dcs_id: &str, client_unique_id: &str, tree: &RecoveryTree) {
+        self.start_conductor_recovery_with_clients(dcs_id, &[client_unique_id.to_string()], tree);
+    }
+
+    /// `start_conductor_recovery`, seeding per-depth `clientUniqueID`s (outermost first).
+    pub fn start_conductor_recovery_with_clients(&mut self, dcs_id: &str, client_ids: &[String], tree: &RecoveryTree) {
         self.recovery = Recovery::None;
         self.held.clear();
-        self.recover(dcs_id, Some(client_unique_id), tree);
+        self.recover(dcs_id, client_ids, tree);
     }
 
     /// reallyStartConductorRecoveryMode (`VP:497-518`). An empty tree does nothing; key 0 means
     /// this node needs no special parsing and the node under it takes its place; otherwise the
     /// node hooks in conductor recovery mode with a child hook per pid, each following its own
     /// subtree. A node past the depth cap or one whose depth another hook owns hooks nothing.
-    fn recover(&mut self, dcs_id: &str, client_unique_id: Option<&str>, tree: &RecoveryTree) {
+    fn recover(&mut self, dcs_id: &str, client_ids: &[String], tree: &RecoveryTree) {
         self.drop_children();
         if tree.0.is_empty() {
             return;
         }
+        let child_ids = client_ids.get(1..).unwrap_or_default();
         if let Some((child_id, child_tree)) = tree.0.get(&0) {
-            self.recover(child_id, None, child_tree);
+            self.recover(child_id, child_ids, child_tree);
             return;
         }
         if self.depth > MAX_DEPTH {
             return;
         }
         self.end_parser();
+        let client_unique_id = client_ids.first().map(String::as_str).filter(|s| !s.is_empty());
         self.parser = Some(match client_unique_id {
             Some(id) => Parser::recovering_with_client(dcs_id, id),
             None => Parser::recovering(dcs_id),
@@ -354,7 +377,7 @@ impl Hook {
                 break;
             }
             if let Some(child) = self.children.get_mut(pid) {
-                child.hook.recover(child_id, None, child_tree);
+                child.hook.recover(child_id, child_ids, child_tree);
             }
         }
     }
@@ -408,7 +431,7 @@ impl Hook {
             return 0;
         }
         let hooks = self.depth <= MAX_DEPTH;
-        let recovers = hooks && self.recovery_allowed();
+        let recovers = hooks && self.recovery_allowed() && !self.is_recovery_refused();
         let (start, osc) = find_triggers(data, hooks, recovers);
         if let Some(k) = [start, osc].into_iter().flatten().min() {
             return k;
@@ -562,7 +585,7 @@ impl Hook {
         if self.depth == 0 && channel == -1 {
             out.push(Out::Raw(data));
         }
-        if flow.is_some() && channel == -1 {
+        if flow.is_some() && channel != 3 {
             out.push(Out::FlowExecuted { depth: self.depth, bytes: len });
         }
         true
@@ -653,7 +676,7 @@ impl Hook {
                 };
                 let hooked_now = init_uid.is_some();
                 if let Some(uid) = init_uid
-                    && (!self.should_accept_hook(uid) || !self.claim())
+                    && ((self.may_own && !self.can_accept_hook(uid)) || !self.claim())
                 {
                     // Refused (abandoned connection or another hook at this depth already owns):
                     // hook nothing; what its parser read is lost with it.
@@ -944,7 +967,7 @@ mod tests {
                     };
                     let hooked_now = init_uid.is_some();
                     if let Some(uid) = init_uid
-                        && (!self.should_accept_hook(uid) || !self.claim())
+                        && ((self.may_own && !self.can_accept_hook(uid)) || !self.claim())
                     {
                         self.end_parser();
                         match fed.rest {
@@ -2086,5 +2109,49 @@ mod tests {
         assert!(!h.active());
         assert_eq!(h.feed(b"\x1bP2000pnone fresh-2 YQ== - Yg==\n"), vec![init("none", "fresh-2", "a", "b")]);
         assert!(h.active());
+    }
+
+    #[test]
+    fn side_channel_and_plain_until_respect_refusals() {
+        use crate::ssh_fixtures::{osc134, output};
+        let h = hook();
+        h.allow_recovery();
+        h.refuse_recovery(0, &["abandoned-child".into()]);
+        assert_eq!(h.plain_until(b"abc\x1b]134;:x"), 3, "parent depth -1 not refused");
+        // Root refused at -1: plain_until skips past OSC 134 trigger without stopping for recovery.
+        h.refuse_recovery(-1, &["abandoned-root".into()]);
+        assert_eq!(h.plain_until(&osc134("%output 1 2 -1 0")), osc134("%output 1 2 -1 0").len());
+
+        // Side-channel hook (channel 1, !may_own) must not clear refusals.
+        let mut h2 = hooked();
+        h2.refuse_recovery(0, &["abandoned-child".into()]);
+        h2.feed(&output("s", 7, 1, 0, b"\x1bP2000pnone fresh-side YQ== - Yg==\n"));
+        assert!(h2.refusals().lock().unwrap().has_refusal());
+    }
+
+    #[test]
+    fn multi_hop_recovery_seeds_client_unique_id_per_depth() {
+        use crate::ssh_fixtures::output;
+        let mut tree0 = RecoveryTree::default();
+        let mut tree1 = RecoveryTree::default();
+        let mut tree2 = RecoveryTree::default();
+        tree2.0.insert(300, ("D2".into(), RecoveryTree::default()));
+        // Insert a non-framing depth (pid = 0) between outer and inner framing hops.
+        tree1.0.insert(0, ("D1-nonframe".into(), tree2));
+        tree0.0.insert(100, ("D1-frame".into(), tree1));
+        let mut h = hook();
+        h.start_conductor_recovery_with_clients(
+            "D0",
+            &["cid-0".into(), "cid-1-nonframe".into(), "cid-2".into()],
+            &tree0,
+        );
+        // EndSSH for inner hop ignores skipped non-framing cid-1-nonframe; depth 1 expects cid-2.
+        let inner_wrong = output("o1", 100, -1, 0, b"\x1b]1337;EndSSH=cid-1-nonframe\x07");
+        let out_wrong = h.feed(&inner_wrong);
+        assert!(!out_wrong.iter().any(|o| matches!(o, Out::Ssh(Token::Unhook(_), 1))));
+        let inner_right = output("o2", 100, -1, 0, b"\x1b]1337;EndSSH=cid-2\x07after");
+        let out_right = h.feed(&inner_right);
+        assert!(out_right.iter().any(|o| matches!(o, Out::Ssh(Token::Unhook(id), 1) if id == "D1-nonframe")), "{out_right:?}");
+        assert!(h.active(), "outer depth-0 hook stays active when inner depth-1 unhooks");
     }
 }
