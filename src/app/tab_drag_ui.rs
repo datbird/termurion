@@ -732,8 +732,14 @@ impl App {
         if ks.is_empty() && chip.is_none() {
             return None;
         }
-        // The block moved: its extent along the bar, clamped to the tabs' room.
-        let rects: Vec<Rect> = ks.iter().map(|&k| bar.cells[k].2).chain(chip.map(|k| bar.chips[k].1)).collect();
+        // The block moved: its extent along the bar (including child sub-group chips), clamped to the tabs' room.
+        let dragged_gid = chip.and_then(|k| bar.chips.get(k).map(|(id, _)| id.as_str()));
+        let rects: Vec<Rect> = ks
+            .iter()
+            .map(|&k| bar.cells[k].2)
+            .chain(chip.map(|k| bar.chips[k].1))
+            .chain(bar.chips.iter().zip(&bar.chip_texts).filter(|(_, ct)| ct.parent_id.is_some() && ct.parent_id.as_deref() == dragged_gid).map(|((_, r), _)| *r))
+            .collect();
         let lo = rects.iter().map(|r| if bar.vertical { r.y } else { r.x }).fold(f32::MAX, f32::min);
         let hi = rects.iter().map(|r| if bar.vertical { r.y + r.h } else { r.x + r.w }).fold(f32::MIN, f32::max);
         let scale = self.scale();

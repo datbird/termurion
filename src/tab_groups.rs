@@ -847,17 +847,24 @@ pub fn reconcile(tab: &mut Option<TabGroup>, pinned: &mut bool, others: &[(Optio
             g.parent = None;
         }
         *pinned = member_pinned;
+    } else if let Some(par) = g.parent.as_ref()
+        && let Some(pdef) = others.iter().find_map(|(o, _)| o.and_then(|o| o.parent_def(&par.id)))
+    {
+        g.parent = Some(pdef);
     }
 }
 
 /// A tab carrying `current` joins the group `id` (None: leaves any group), with its pinned
 /// state `pinned`, among the window's other tabs `others`: it starts from its own definition
-/// when it already carries that id (a new group's name and color, set before it joins), else
-/// from a blank one, then `reconcile`s. Answers its group and pinned state.
+/// when it already carries that id (or from its carried parent definition when promoted from a
+/// lone sub-group to its parent), else from a blank one, then `reconcile`s.
 pub fn join(current: Option<&TabGroup>, id: Option<String>, pinned: bool, others: &[(Option<&TabGroup>, bool)]) -> (Option<TabGroup>, bool) {
     let mut group = id.map(|id| match current.filter(|g| g.id == id) {
         Some(g) => g.clone(),
-        None => TabGroup { id, name: String::new(), color: PALETTE[0], collapsed: false, parent: None },
+        None => match current.and_then(|g| g.parent_def(&id)) {
+            Some(par) => TabGroup { id: par.id, name: par.name, color: par.color, collapsed: par.collapsed, parent: None },
+            None => TabGroup { id, name: String::new(), color: PALETTE[0], collapsed: false, parent: None },
+        },
     });
     let mut pinned = pinned;
     reconcile(&mut group, &mut pinned, others);
@@ -1205,5 +1212,26 @@ mod tests {
         assert_eq!(choose_color(&[], Some(PALETTE[0]), 0), PALETTE[1]);
         // Unused colors win over cycling.
         assert_eq!(choose_color(&[PALETTE[0], PALETTE[1]], Some(PALETTE[0]), 0), PALETTE[2]);
+    }
+
+    #[test]
+    fn promoting_lone_subgroup_tab_to_parent_preserves_parent_metadata() {
+        let par = ParentGroup { id: "P".into(), name: "Work".into(), color: PALETTE[3], collapsed: true };
+        let sub = TabGroup { id: "S".into(), name: "Sub".into(), color: PALETTE[1], collapsed: false, parent: Some(par) };
+        let (promoted, _) = join(Some(&sub), Some("P".into()), false, &[]);
+        assert_eq!(promoted, Some(TabGroup { id: "P".into(), name: "Work".into(), color: PALETTE[3], collapsed: true, parent: None }));
+
+        // Sole-member sub-group reconciles its carried parent definition from another carrier of P.
+        let mut sole = Some(TabGroup {
+            id: "S".into(),
+            name: "Sub".into(),
+            color: PALETTE[1],
+            collapsed: false,
+            parent: Some(ParentGroup { id: "P".into(), name: "Stale".into(), color: PALETTE[0], collapsed: false }),
+        });
+        let p_carrier = TabGroup { id: "P".into(), name: "Updated".into(), color: PALETTE[4], collapsed: false, parent: None };
+        let mut pin = false;
+        reconcile(&mut sole, &mut pin, &[(Some(&p_carrier), false)]);
+        assert_eq!(sole.as_ref().and_then(|g| g.parent.as_ref()), Some(&ParentGroup { id: "P".into(), name: "Updated".into(), color: PALETTE[4], collapsed: false }));
     }
 }

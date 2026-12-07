@@ -109,24 +109,7 @@ impl App {
     /// Repairs nesting deeper than 1 level in this window (`tab_groups::nesting_depth_repairs`),
     /// returning true if any tab changed.
     pub(super) fn repair_nesting_depth(&mut self) -> bool {
-        let repairs = {
-            let groups = self.group_order();
-            let parents = self.parent_order();
-            tab_groups::nesting_depth_repairs(&groups, &parents)
-        };
-        if repairs.is_empty() {
-            return false;
-        }
-        for repair in repairs {
-            for t in &mut self.tabs {
-                if let Some(g) = t.group.as_mut().filter(|g| g.id == repair.group_id) {
-                    if repair.new_parent_id.is_none() {
-                        g.clear_parent();
-                    }
-                }
-            }
-        }
-        true
+        apply_depth_repairs(&mut self.tabs)
     }
 
     /// The tabs take iTerm2's canonical order (`tab_groups::canonical_order_nested`: pinned tabs
@@ -331,7 +314,8 @@ impl App {
         tab_groups::nesting_refusal(group, Some(parent), &groups, &parents).map(|r| r.reason().to_string())
     }
 
-    /// Moves `group` into `parent` (Some), or out to top-level (None).
+    /// Moves `group` into `parent` (Some), or out to top-level (None), reordering via
+    /// `tab_groups::nesting_order` so un-nested sub-groups sit after their former parent.
     pub(super) fn move_group_to_parent(&mut self, group: &str, parent: Option<&str>) {
         let new_parent = match parent {
             Some(pid) => {
@@ -343,6 +327,7 @@ impl App {
             }
             None => None,
         };
+        let old_parent = self.tabs.iter().find_map(|t| t.group.as_ref().filter(|g| g.id == group).and_then(|g| g.parent_id()).map(str::to_string));
         let mut changed = false;
         for t in &mut self.tabs {
             if let Some(g) = t.group.as_mut().filter(|g| g.id == group) {
@@ -351,6 +336,12 @@ impl App {
             }
         }
         if changed {
+            let order = {
+                let groups = self.group_order();
+                let parents = self.parent_order();
+                tab_groups::nesting_order(group, parent.or(old_parent.as_deref()), &groups, &parents)
+            };
+            self.apply_order(&order);
             self.group_changed();
         }
     }
@@ -756,13 +747,7 @@ impl App {
         let whole = self.is_whole_window_group(group);
         let vertical = tab_position::vertical(self.tab_position());
         let has_parent = self.tabs[first].group.as_ref().is_some_and(|g| g.id == group && g.parent.is_some());
-        let groups_vec = self.group_order();
-        let parents_vec = self.parent_order();
-        let targets: Vec<(String, String)> = tab_groups::groups_in_window(self.tabs.iter().map(|t| t.group.as_ref()))
-            .into_iter()
-            .filter(|g| g.parent.is_none() && tab_groups::nesting_refusal(group, Some(&g.id), &groups_vec, &parents_vec).is_none())
-            .map(|g| (g.id, g.name))
-            .collect();
+        let targets = move_into_targets(&self.tabs, group);
         self.show_entries(&tab_menu::group_menu_with_nesting(group, collapsed, whole, vertical, &targets, has_parent), "Tab group menu");
     }
 
@@ -1008,6 +993,40 @@ pub(super) fn settle_plan(groups: &[Option<&str>], pinned: &[bool], collapsed: &
 /// (Some(index)) in the same window when `DuplicatedTabsOpenAdjacentToOriginal` (`adjacent`)
 /// is on and the tab is not a tmux tab, else at the end (None); and the group it keeps: the
 /// original's in the same window, none in a new window.
+pub(super) fn apply_depth_repairs(tabs: &mut [Tab]) -> bool {
+    let repairs = {
+        let groups: Vec<Option<&str>> = tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str()).filter(|g| !g.is_empty())).collect();
+        let parents: Vec<Option<&str>> = tabs.iter().map(|t| t.group.as_ref().and_then(|g| g.parent_id())).collect();
+        tab_groups::nesting_depth_repairs(&groups, &parents)
+    };
+    if repairs.is_empty() {
+        return false;
+    }
+    for repair in repairs {
+        let new_parent = repair
+            .new_parent_id
+            .as_deref()
+            .and_then(|pid| tabs.iter().find_map(|t| t.group.as_ref().and_then(|g| g.parent_def(pid))));
+        for t in tabs.iter_mut() {
+            if let Some(g) = t.group.as_mut().filter(|g| g.id == repair.group_id) {
+                g.parent = new_parent.clone();
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn move_into_targets(tabs: &[Tab], group: &str) -> Vec<(String, String)> {
+    let groups_vec: Vec<Option<&str>> = tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str()).filter(|g| !g.is_empty())).collect();
+    let parents_vec: Vec<Option<&str>> = tabs.iter().map(|t| t.group.as_ref().and_then(|g| g.parent_id())).collect();
+    let current_parent = tabs.iter().find_map(|t| t.group.as_ref().filter(|g| g.id == group).and_then(|g| g.parent_id()));
+    tab_groups::groups_in_window(tabs.iter().map(|t| t.group.as_ref()))
+        .into_iter()
+        .filter(|g| g.parent.is_none() && Some(g.id.as_str()) != current_parent && tab_groups::nesting_refusal(group, Some(&g.id), &groups_vec, &parents_vec).is_none())
+        .map(|g| (g.id, g.name))
+        .collect()
+}
+
 pub(super) fn duplicate_placement(source: usize, tabs: usize, adjacent: bool, tmux: bool, same_window: bool, group: Option<&TabGroup>) -> (Option<usize>, Option<TabGroup>) {
     if !same_window {
         return (None, None);
@@ -1397,5 +1416,24 @@ mod tests {
         assert_eq!(duplicate_placement(1, 4, false, false, true, None), (None, None));
         assert_eq!(duplicate_placement(1, 4, true, true, true, None), (None, None), "tmux tabs append");
         assert_eq!(duplicate_placement(1, 4, true, false, false, Some(&g)), (None, None), "a new window drops the group");
+    }
+
+    #[test]
+    fn repair_nesting_depth_preserves_lone_parent() {
+        let par_a = tab_groups::ParentGroup { id: "A".into(), name: "Alpha".into(), color: tab_groups::PALETTE[2], collapsed: false };
+        let par_b = tab_groups::ParentGroup { id: "B".into(), name: "Beta".into(), color: tab_groups::PALETTE[1], collapsed: false };
+        let mut t1 = Tab::new(1, Layout::new(1), 1);
+        t1.group = Some(TabGroup { id: "B".into(), name: "Beta".into(), color: tab_groups::PALETTE[1], collapsed: false, parent: Some(par_a.clone()) });
+        let mut t2 = Tab::new(2, Layout::new(2), 2);
+        t2.group = Some(TabGroup { id: "C".into(), name: "Gamma".into(), color: tab_groups::PALETTE[3], collapsed: false, parent: Some(par_b) });
+        let mut tabs = vec![t1, t2];
+        assert!(apply_depth_repairs(&mut tabs));
+        assert_eq!(tabs[0].group.as_ref().and_then(|g| g.parent.as_ref()), Some(&par_a), "B stays under lone parent A");
+        assert_eq!(tabs[1].group.as_ref().and_then(|g| g.parent.as_ref()), Some(&par_a), "C moves up directly under A");
+        // Move Group Into excludes current parent A for sub-group B, and allows unrelated top-level D.
+        let mut t3 = Tab::new(3, Layout::new(3), 3);
+        t3.group = Some(TabGroup { id: "D".into(), name: "Delta".into(), color: tab_groups::PALETTE[4], collapsed: false, parent: None });
+        tabs.push(t3);
+        assert_eq!(move_into_targets(&tabs, "B"), vec![("D".into(), "Delta".into())]);
     }
 }
