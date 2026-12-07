@@ -360,6 +360,7 @@ pub mod metrics_win;
 pub mod git_run_win;
 
 pub mod pane;
+pub mod exec_permits;
 
 pub mod draw_list;
 pub mod render;

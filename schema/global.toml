@@ -3296,6 +3296,25 @@ type = "bool"
 default = true
 help = "Prefer integrated to discrete GPU"
 
+# Task 8 (1.1.18): Output-fairness concurrent execution slider + Automatic checkbox (General > Magic).
+[[setting]]
+key = "MaximumConcurrentTokenExecutions"
+tab = "General"
+section = "Magic"
+label = "Sessions processing output at once"
+type = "int"
+default = 0
+help = "Limits how many sessions process terminal output at the same time (0 means automatic). Termurion's dedicated parser thread processes output in weighted time slices."
+
+[[setting]]
+key = "MaximumConcurrentTokenExecutionsAutomatic"
+tab = "General"
+section = "Magic"
+label = "Automatic"
+type = "bool"
+default = true
+help = "Automatically chooses how many sessions process output at once based on the computer's core count. Termurion's dedicated parser thread processes output in weighted time slices."
+
 # 13t Task 9: Bonjour hosts as profiles.
 [[setting]]
 key = "EnableRendezvous"
@@ -6193,3 +6212,30 @@ label = "Don\u2019t offer to allow unlisted hover domains"
 type = "bool"
 default = false
 help = "Stops offering to add domains to the list of domains Quick Look previews on hover."
+
+[[setting]]
+key = "LimitSessionsProcessingOutput"
+tab = "Advanced"
+section = "Experimental Features"
+label = "Limit how many sessions process output at once, as set by \u201cSessions processing output at once\u201d in Settings > General > Magic?"
+type = "bool"
+default = true
+help = "Limit how many sessions process output at once, as set by \u201cSessions processing output at once\u201d in Settings > General > Magic?\nTurn this off if you suspect fairness scheduling of causing a problem, such as a session that stops updating. Termurion's dedicated parser thread processes output in weighted time slices."
+
+[[setting]]
+key = "VisibleSessionExecutionWeight"
+tab = "Advanced"
+section = "Experimental Features"
+label = "How many times as much processing time a visible session gets as a hidden one when more sessions have output to process than can run at once."
+type = "float"
+default = 4.0
+help = "How many times as much processing time a visible session gets as a hidden one when more sessions have output to process than can run at once.\nTermurion's dedicated parser thread processes output in weighted time slices."
+
+[[setting]]
+key = "TokenExecutionTimeSlice"
+tab = "Advanced"
+section = "Experimental Features"
+label = "Seconds a session processes output before letting a waiting session take a turn."
+type = "float"
+default = 0.005
+help = "Seconds a session processes output before letting a waiting session take a turn.\nTermurion's dedicated parser thread processes output in weighted time slices when multiple sessions have output to process."

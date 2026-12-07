@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use winit::event_loop::EventLoopProxy;
 
 use super::UserEvent;
+use crate::exec_permits::{FairnessConfig, StrideState};
 use crate::layout::PaneId;
 use crate::pane::{PARSE_SLICE, Pane, Pump};
 use crate::platform::pty::Read;
@@ -117,6 +118,10 @@ struct Adopted {
     stopped: bool,
     /// The source's `signal` (and its end) when a slice last caught up.
     signal: u64,
+    /// Whether the pane is currently in a visible tab of a non-minimized, visible window.
+    visible: bool,
+    /// Virtual run time for weighted stride scheduling when contended.
+    vtime: f64,
 }
 
 #[derive(Default)]
@@ -134,16 +139,54 @@ struct Queue {
     urgent: bool,
     /// The shortest time between two posts (`POST_GAP`; a test sets a long one).
     gap: Duration,
+    fairness: FairnessConfig,
+    stride: StrideState,
+    visible_panes: Vec<PaneId>,
     stop: bool,
     panic: Option<Box<dyn Any + Send>>,
     dead: bool,
 }
 
 impl Queue {
-    /// The next pane with output to parse, in turn: never the one being given back (`leave`)
-    /// nor one another thread waits for.
-    fn pick(&mut self, leave: u64) -> Option<usize> {
-        self.panes.iter().position(|a| a.owed && !a.stopped && a.id + 1 != leave && !a.cell.wanted())
+    /// The next pane with output to parse, in turn or by virtual time when contended: never
+    /// the one being given back (`leave`) nor one another thread waits for. Returns `(index, contended)`.
+    fn pick(&mut self, leave: u64) -> Option<(usize, bool)> {
+        self.stride.pick(
+            self.fairness.limit_enabled,
+            self.panes.iter().enumerate().map(|(i, a)| {
+                let active = a.owed && !a.stopped && a.id + 1 != leave;
+                let eligible = active && !a.cell.wanted();
+                (i, a.vtime, active, eligible)
+            }),
+        )
+    }
+
+    fn wake_pane(&mut self, id: PaneId) -> bool {
+        let floor = self.stride.floor();
+        let Some(a) = self.panes.iter_mut().find(|a| a.id == id) else { return false };
+        if !a.owed {
+            a.owed = true;
+            if !a.stopped && a.vtime < floor {
+                a.vtime = floor;
+            }
+        }
+        true
+    }
+
+    fn charge_slice(&mut self, id: PaneId, elapsed_ns: u64, fairness: &FairnessConfig) {
+        let Some(idx) = self.panes.iter().position(|a| a.id == id) else { return };
+        let visible = self.panes[idx].visible;
+        let mut vtime = self.panes[idx].vtime;
+        let still_active = self.panes[idx].owed && !self.panes[idx].stopped;
+        self.stride.charge(
+            &mut vtime,
+            visible,
+            elapsed_ns,
+            fairness,
+            still_active,
+            self.panes.iter().enumerate().filter(|(i, a)| *i != idx && a.owed && !a.stopped).map(|(_, a)| a.vtime),
+        );
+        self.panes[idx].vtime = vtime;
     }
 
     fn find(&mut self, id: PaneId) -> Option<&mut Adopted> {
@@ -238,8 +281,9 @@ impl Shared {
 
     fn wake(&self, id: PaneId) -> bool {
         let mut q = self.lock();
-        let Some(a) = q.find(id) else { return false };
-        a.owed = true;
+        if !q.wake_pane(id) {
+            return false;
+        }
         drop(q);
         self.work.notify_one();
         true
@@ -348,7 +392,9 @@ impl ParseThread {
         if q.dead {
             return false;
         }
-        q.panes.push_back(Adopted { id, cell, prep, owed: true, stopped: false, signal: 0 });
+        let visible = q.visible_panes.contains(&id);
+        let vtime = q.stride.new_vtime();
+        q.panes.push_back(Adopted { id, cell, prep, owed: true, stopped: false, signal: 0, visible, vtime });
         drop(q);
         self.shared.work.notify_one();
         true
@@ -366,6 +412,10 @@ impl ParseThread {
         let had = q.panes.iter().any(|a| a.id == id);
         q.panes.retain(|a| a.id != id);
         q.results.retain(|(r, _)| *r != id);
+        if q.fairness.limit_enabled {
+            let floor_min = q.panes.iter().filter(|a| a.owed && !a.stopped).map(|a| a.vtime).reduce(f64::min);
+            q.stride.raise_floor(floor_min);
+        }
         self.shared.leave.store(0, Ordering::Release);
         // Other panes' results may wait for a post the gap held back: they go now.
         let post = !q.results.is_empty() && !q.posted && !q.dead;
@@ -407,12 +457,32 @@ impl ParseThread {
     /// A stopped pane goes on (its requests have acted).
     pub fn resume(&self, id: PaneId) {
         let mut q = self.shared.lock();
+        let floor = q.stride.floor();
         if let Some(a) = q.find(id) {
+            let was_active = a.owed && !a.stopped;
             a.stopped = false;
             a.owed = true;
+            if !was_active && a.vtime < floor {
+                a.vtime = floor;
+            }
         }
         drop(q);
         self.shared.work.notify_one();
+    }
+
+    /// Updates which panes are currently visible (called only when the visible set changes).
+    pub fn set_visible_panes(&self, visible: &[PaneId]) {
+        let mut q = self.shared.lock();
+        q.visible_panes.clear();
+        q.visible_panes.extend_from_slice(visible);
+        for a in q.panes.iter_mut() {
+            a.visible = visible.contains(&a.id);
+        }
+    }
+
+    /// Updates the output-fairness settings (called only when settings change).
+    pub fn set_fairness(&self, fairness: FairnessConfig) {
+        self.shared.lock().fairness = fairness;
     }
 
     /// New settings for every pane, from its next slice.
@@ -524,16 +594,16 @@ impl Drop for ParseThread {
 /// The thread's loop: the owed panes in turn, one slice each, until stopped.
 fn run(s: &Shared) {
     loop {
-        let (id, cell, prep) = {
+        let (id, cell, prep, contended, fairness) = {
             let mut q = s.lock();
-            let k = loop {
+            let (k, contended) = loop {
                 if q.stop {
                     return;
                 }
                 q = post_if_due(s, q);
                 let held = s.pause.load(Ordering::Acquire) > 0;
-                if !held && let Some(k) = q.pick(s.leave.load(Ordering::Acquire)) {
-                    break k;
+                if !held && let Some(picked) = q.pick(s.leave.load(Ordering::Acquire)) {
+                    break picked;
                 }
                 #[cfg(test)]
                 {
@@ -553,15 +623,19 @@ fn run(s: &Shared) {
             // Last in the rotation from now on, so a flood in one pane cannot starve the others.
             let mut a = q.panes.remove(k).expect("picked");
             a.owed = false;
-            let job = (a.id, a.cell.clone(), a.prep);
+            let job = (a.id, a.cell.clone(), a.prep, contended, q.fairness);
             q.panes.push_back(a);
             q.busy = Some(job.0);
             job
         };
         // Held off, given back, or wanted by another thread: the slice ends after its chunk.
         let leaving = || s.pause.load(Ordering::Acquire) > 0 || s.leave.load(Ordering::Acquire) == id + 1 || cell.wanted();
-        let (r, stopped, signal) = slice(&mut cell.lock_for_parse(), &prep, Instant::now() + PARSE_SLICE, leaving);
+        let billed = contended && fairness.limit_enabled;
+        let now = Instant::now();
+        let slice_dur = if billed { fairness.time_slice } else { PARSE_SLICE };
+        let (r, stopped, signal) = slice(&mut cell.lock_for_parse(), &prep, now + slice_dur, leaving);
         drop(cell);
+        let elapsed_ns = if billed { now.elapsed().as_nanos() as u64 } else { 0 };
         #[cfg(test)]
         s.longest.fetch_max(LONGEST_HERE.with(|l| l.replace(0)), Ordering::Relaxed);
         let mut q = s.lock();
@@ -577,6 +651,9 @@ fn run(s: &Shared) {
                 Some((_, was)) => was.changed |= r.changed,
                 None => q.results.push((id, Pump { changed: r.changed, more: false })),
             }
+        }
+        if billed {
+            q.charge_slice(id, elapsed_ns, &fairness);
         }
         s.done.notify_all();
         // One post per batch: none while one waits, and at most one per `POST_GAP`.

@@ -312,6 +312,20 @@ impl Layout {
         go(&self.root, f)
     }
 
+    /// Visits every pane in layout order without allocating.
+    pub fn visit_panes(&self, f: &mut impl FnMut(PaneId)) {
+        fn go(n: &Node, f: &mut impl FnMut(PaneId)) {
+            match n {
+                Node::Leaf(id) => f(*id),
+                Node::Split { a, b, .. } => {
+                    go(a, f);
+                    go(b, f);
+                }
+            }
+        }
+        go(&self.root, f);
+    }
+
     pub fn panes(&self) -> Vec<PaneId> {
         self.rects(Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, 0.0).into_iter().map(|(id, _)| id).collect()
     }

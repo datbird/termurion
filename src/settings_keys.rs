@@ -1812,6 +1812,8 @@ pub fn row_enabled_with_ui_element(g: &Globals, key: &str, both_gpu_kinds: bool,
         "PreserveWindowSizeToKeepOnScreenWhenTabBarVisibilityChanges" => g.bool("PreserveWindowSizeWhenTabBarVisibilityChanges"),
         // No host to hand a pty over without session restoration.
         "ReadSessionOutputInApp" => g.bool("RunJobsInServers"),
+        "MaximumConcurrentTokenExecutions" => g.bool("LimitSessionsProcessingOutput") && g.int("MaximumConcurrentTokenExecutions") != 0,
+        "MaximumConcurrentTokenExecutionsAutomatic" => g.bool("LimitSessionsProcessingOutput"),
         _ => true,
     }
 }
@@ -2035,6 +2037,14 @@ fn schema_page_inner(ui: &mut egui::Ui, g: &mut Globals, tab: &str, ui_element_n
                     changed |= tmux_attach_rows(ui, g);
                     continue;
                 }
+                // Slider + "Automatic" checkbox for concurrent output processing (`GP:4013-4070`).
+                if s.key == "MaximumConcurrentTokenExecutions" {
+                    changed |= concurrent_token_executions_row(ui, g);
+                    continue;
+                }
+                if s.key == "MaximumConcurrentTokenExecutionsAutomatic" {
+                    continue;
+                }
                 let forced = s.key == crate::menu_bar_item::SHOW_KEY && menu_bar_item_forced(g, ui_element_now);
                 let enabled = row_enabled_with_ui_element(g, &s.key, crate::power::both_gpu_kinds_known(), ui_element_now);
                 let was_on = g.bool(&s.key);
@@ -2235,6 +2245,41 @@ fn custom_folder_rows(ui: &mut egui::Ui, g: &mut Globals, home: &std::path::Path
         });
     });
     action
+}
+
+/// General > Magic's "Sessions processing output at once:" slider + "Automatic" checkbox row.
+/// Stored value `0` means automatic (shown as `automatic_capacity(cores)` with the slider disabled).
+pub fn concurrent_token_executions_row(ui: &mut egui::Ui, g: &mut Globals) -> bool {
+    let cores = crate::exec_permits::host_cores();
+    let min_cap = crate::exec_permits::MINIMUM_CAPACITY as i64;
+    let max_cap = crate::exec_permits::maximum_capacity(cores) as i64;
+    let auto_cap = crate::exec_permits::automatic_capacity(cores) as i64;
+    let limit_enabled = g.bool("LimitSessionsProcessingOutput");
+    let configured = g.int("MaximumConcurrentTokenExecutions");
+    let mut is_auto = configured == 0;
+    let mut shown = if is_auto { auto_cap } else { crate::exec_permits::clamped_capacity(configured, cores) as i64 };
+    let mut changed = false;
+    let help = schema::find_global("MaximumConcurrentTokenExecutions").map_or("", |s| s.help.as_str());
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Sessions processing output at once:");
+        let slider = ui.add_enabled(limit_enabled && !is_auto, egui::Slider::new(&mut shown, min_cap..=max_cap).step_by(1.0));
+        if slider.changed() {
+            g.set("MaximumConcurrentTokenExecutions", Value::Integer(crate::exec_permits::clamped_capacity(shown, cores) as i64));
+            changed = true;
+        }
+        if indicate_non_default() && limit_enabled && !is_auto {
+            non_default_bar(ui, slider.rect, true);
+        }
+        let auto_box = ui.add_enabled(limit_enabled, egui::Checkbox::new(&mut is_auto, "Automatic"));
+        if auto_box.changed() {
+            let next = if is_auto { 0 } else { auto_cap };
+            g.set("MaximumConcurrentTokenExecutions", Value::Integer(next));
+            changed = true;
+        }
+    })
+    .response
+    .on_hover_text(help);
+    changed
 }
 
 impl PrefsAction {
@@ -5833,5 +5878,44 @@ mod tests {
         assert_eq!(quick_look_hover_choice_label(ShortcutKey::CtrlShift, 2), "Ctrl+Shift+Hover");
         assert_eq!(quick_look_hover_choice_label(ShortcutKey::CtrlAlt, 2), "Ctrl+Alt+Hover");
         assert_eq!(quick_look_hover_choice_label(ShortcutKey::Command, 2), "\u{2318} + Hover");
+    }
+
+    #[test]
+    fn output_fairness_settings_follow_upstream_schema_and_enable_rules() {
+        let mut g = Globals::empty(std::path::Path::new("fairness-test.toml"));
+        assert!(g.bool("LimitSessionsProcessingOutput"));
+        assert_eq!(g.number("VisibleSessionExecutionWeight"), Some(4.0));
+        assert_eq!(g.number("TokenExecutionTimeSlice"), Some(0.005));
+        assert_eq!(g.int("MaximumConcurrentTokenExecutions"), 0);
+        assert!(row_enabled(&g, "MaximumConcurrentTokenExecutionsAutomatic"));
+        assert!(!row_enabled(&g, "MaximumConcurrentTokenExecutions"));
+
+        g.set("MaximumConcurrentTokenExecutions", Value::Integer(3));
+        assert!(row_enabled(&g, "MaximumConcurrentTokenExecutions"));
+
+        g.set("LimitSessionsProcessingOutput", Value::Boolean(false));
+        assert!(!row_enabled(&g, "MaximumConcurrentTokenExecutions"));
+        assert!(!row_enabled(&g, "MaximumConcurrentTokenExecutionsAutomatic"));
+
+        for key in ["LimitSessionsProcessingOutput", "VisibleSessionExecutionWeight", "TokenExecutionTimeSlice"] {
+            let s = schema::find_global(key).unwrap_or_else(|| panic!("{key} missing"));
+            assert_eq!((s.tab.as_str(), s.section.as_str()), ("Advanced", "Experimental Features"), "{key}");
+        }
+        let cfg = crate::exec_permits::FairnessConfig::from_globals(&g);
+        assert!(!cfg.limit_enabled);
+        assert_eq!(cfg.visible_weight, 4.0);
+        assert_eq!(cfg.time_slice, std::time::Duration::from_millis(5));
+        assert_eq!(cfg.max_concurrent, 3);
+
+        // Verify the combined slider + "Automatic" row renders cleanly in egui.
+        let ctx = egui::Context::default();
+        let mut drawn = 0.0;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let before = ui.min_rect().height();
+            concurrent_token_executions_row(ui, &mut g);
+            drawn = ui.min_rect().height() - before;
+        });
+        out.textures_delta.clear();
+        assert!(drawn > 0.0, "concurrent_token_executions_row must draw");
     }
 }

@@ -156,6 +156,7 @@ pub fn lead(key: &str) -> &str {
         "PrefsCustomFolder" => "LoadPrefsFromCustomFolder",
         "HotkeyChar" | "HotkeyModifiers" | "HotkeyCode" => "Hotkey",
         "OpenQuicklyHotkeyChar" | "OpenQuicklyHotkeyModifiers" => "OpenQuicklyHotkeyCode",
+        "MaximumConcurrentTokenExecutionsAutomatic" => "MaximumConcurrentTokenExecutions",
         k if k.starts_with("HotKey ") => "Has Hotkey",
         k => k,
     }

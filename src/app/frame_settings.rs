@@ -34,6 +34,8 @@ pub(super) struct FrameSettings {
     pub always_line_marks: bool,
     /// `ParseWhileDrawing`: a frame lends the panes to a parse worker while it draws.
     pub parse_while_drawing: bool,
+    /// Weighted output-fairness settings for `parse_thread` and fallback slices.
+    pub fairness: crate::exec_permits::FairnessConfig,
 }
 
 impl FrameSettings {
@@ -69,6 +71,7 @@ impl FrameSettings {
             smart_logging: g.bool("SmartLoggingWithAutoComposer"),
             always_line_marks: g.bool("AlwaysUseLineStyleMarks"),
             parse_while_drawing: g.bool("ParseWhileDrawing"),
+            fairness: crate::exec_permits::FairnessConfig::from_globals(g),
         }
     }
 }

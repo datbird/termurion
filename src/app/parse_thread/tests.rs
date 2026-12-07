@@ -910,7 +910,7 @@ fn post_at_rules() {
     q.typed_at = Some(Instant::now() - TYPED_WINDOW - Duration::from_millis(10));
     assert!(q.post_at().unwrap() > Instant::now() + SOON);
     // A stopped pane with no adopted entry is not stopped; with one, it is.
-    q.panes.push_back(Adopted { id: 1, cell: ScreenCell::new(ParseState::new(crate::screen::Screen::new(8, 2))), prep: PREP, owed: false, stopped: true, signal: 0 });
+    q.panes.push_back(Adopted { id: 1, cell: ScreenCell::new(ParseState::new(crate::screen::Screen::new(8, 2))), prep: PREP, owed: false, stopped: true, signal: 0, visible: false, vtime: 0.0 });
     assert!(q.post_at().unwrap() <= Instant::now());
     // A changed signal (an exit) goes at once, inside the gap.
     q.panes[0].stopped = false;
@@ -1263,4 +1263,62 @@ fn first_output_is_never_lost() {
         drop(screen);
         panes.remove(&id);
     }
+}
+
+#[test]
+fn visible_pane_gets_weighted_fairness_over_hidden_flood() {
+    use std::sync::atomic::AtomicBool;
+
+    struct PacedFlood {
+        reads: Arc<AtomicUsize>,
+        running: Arc<AtomicBool>,
+    }
+
+    impl crate::screen_cell::OutputSource for PacedFlood {
+        fn try_read(&self) -> Read {
+            if !self.running.load(Ordering::Acquire) {
+                return Read::Empty;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            Read::Data(b"fairness flood line\r\n".to_vec())
+        }
+        fn output_settled(&self) -> bool {
+            true
+        }
+        fn rearm_notify(&self) {}
+        fn signal(&self) -> u64 {
+            0
+        }
+    }
+
+    let running = Arc::new(AtomicBool::new(true));
+    let reads_vis = Arc::new(AtomicUsize::new(0));
+    let reads_hid = Arc::new(AtomicUsize::new(0));
+
+    let make_cell = |reads: Arc<AtomicUsize>| {
+        let mut st = ParseState::new(crate::screen::Screen::new(80, 24));
+        st.source = Some(Box::new(PacedFlood { reads, running: running.clone() }));
+        ScreenCell::new(st)
+    };
+
+    let t = ParseThread::start_with(|| {});
+    t.set_visible_panes(&[1]);
+    t.adopt(1, make_cell(reads_vis.clone()), PREP);
+    t.adopt(2, make_cell(reads_hid.clone()), PREP);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while (reads_vis.load(Ordering::Relaxed) + reads_hid.load(Ordering::Relaxed)) < 600 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    running.store(false, Ordering::Release);
+    t.give_back(1);
+    t.give_back(2);
+    drop(t);
+
+    let vis = reads_vis.load(Ordering::Relaxed);
+    let hid = reads_hid.load(Ordering::Relaxed);
+    assert!(hid >= 10, "hidden pane must not starve (vis={vis}, hid={hid})");
+    assert!(vis >= hid * 2, "visible pane should get ~4x slices over hidden flood (vis={vis}, hid={hid})");
+    assert!(vis <= hid * 8, "hidden pane should still get its ~1/5 share (vis={vis}, hid={hid})");
 }

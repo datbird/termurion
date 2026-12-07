@@ -118,7 +118,7 @@ const EXEMPT: &[(&str, &[&str], &str)] = &[
     ("global", &["HotkeyCode", "HotkeyChar", "HotkeyModifiers", "OpenQuicklyHotkeyCode", "OpenQuicklyHotkeyChar", "OpenQuicklyHotkeyModifiers"], "drawn by the App Hotkey and Open Quickly Hotkey recorders, which are iTerm2's"),
     ("global", &["Selection Respects Soft Boundaries", "ShowSessionStatusInTabSubtitle", "LeftTabBarWidth", "Default Toolbelt Width", "AutoCommandHistory", "Print In Black And White"], "iTerm2 has no Settings control for this key (an Advanced setting, a menu item, a saved value, or a Termurion row); the label is Termurion's"),
     ("global", &["OpenNoWindowsAtStartup"], "an item of the Window restoration policy popup (Only Restore Hotkey Window), not a row of its own"),
-    ("global", &["WordSelectionMode", "CustomScriptsFolder", "PrefsCustomFolder"], "iTerm2's popup or text field has no label of its own; the row beside it carries the title"),
+    ("global", &["WordSelectionMode", "CustomScriptsFolder", "PrefsCustomFolder", "MaximumConcurrentTokenExecutions"], "iTerm2's popup, slider or text field has no label of its own; the row beside it carries the title"),
     ("global", &["MenuBarItemString"], "iTerm2's text field has no label of its own; it follows Show menu bar icon"),
     ("global", &["TmuxDashboardLimit", "OpenTmuxDashboardIfHiddenWindows"], "Termurion's tmux dashboard rows; iTerm2 has no such controls"),
     ("global", &["EffectsAnimation"], "Termurion's animated effects (render plugins); iTerm2 has no such control"),
@@ -318,6 +318,8 @@ const GLOBAL_ELSEWHERE: &[(&str, &str)] = &[
     ("OpenArrangementAtStartup", "settings_keys::restoration_row, the Window restoration policy popup"),
     ("OpenNoWindowsAtStartup", "settings_keys::restoration_row, an item of that popup"),
     ("PhonyAllowSendingClipboardContents", "settings_keys::clipboard_sending_row, a popup over two stored switches"),
+    ("MaximumConcurrentTokenExecutions", "settings_keys::concurrent_token_executions_row, slider beside its Automatic checkbox"),
+    ("MaximumConcurrentTokenExecutionsAutomatic", "settings_keys::concurrent_token_executions_row, Automatic checkbox"),
 ];
 
 fn headless_height(draw: &mut dyn FnMut(&mut egui::Ui)) -> f32 {
