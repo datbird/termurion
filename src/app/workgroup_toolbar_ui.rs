@@ -180,9 +180,10 @@ fn draw_combo_field(
     let text_clip = Rect { w: (field.w - chevron.w).max(0.0), ..field };
     let ty = field.y + (field.h - ch) / 2.0;
     if let Some(e) = edit {
-        let caret_x = width_of(&text[..e.caret.min(text.len())], cw) * s;
+        // `(cw, ch)` is already in physical pixels; only `6.0 * s` and `1.0 * s` scale from points.
+        let caret_x = width_of(&text[..e.caret.min(text.len())], cw);
         if let Some(sel) = e.selection().filter(|sel| sel.end <= text.len()) {
-            let (a, b) = (width_of(&text[..sel.start], cw) * s, width_of(&text[..sel.end], cw) * s);
+            let (a, b) = (width_of(&text[..sel.start], cw), width_of(&text[..sel.end], cw));
             frame.quads.push(Quad { rect: Rect { x: field.x + 6.0 * s + a, y: ty, w: b - a, h: ch }, color: scene::rgba(selected, 1.0) });
         }
         frame.quads.push(Quad { rect: Rect { x: field.x + 6.0 * s + caret_x, y: ty, w: s.max(1.0), h: ch }, color: scene::rgba(fg, 1.0) });
@@ -563,7 +564,7 @@ impl App {
             if let View::Model { field, star, .. } = l.view {
                 if star.contains(x, y) {
                     let saved = crate::code_review::default_model_for_new_workgroups(&self.globals);
-                    return Some(crate::code_review::star_tooltip(&wt::shown_text(&inst.code_review_model), &saved));
+                    return Some(crate::code_review::star_tooltip(&inst.code_review_model, &saved));
                 }
                 if field.contains(x, y) {
                     return Some(crate::code_review::MODEL_TOOLTIP.to_string());
@@ -571,6 +572,14 @@ impl App {
             }
         }
         None
+    }
+
+    /// Refreshes the cached toolbar tooltip when one is already showing (e.g. after a star click or teardown).
+    pub(super) fn refresh_workgroup_toolbar_tip(&mut self) {
+        if self.workgroups.tip_hover.is_some() {
+            let (x, y) = self.cursor;
+            self.workgroups.tip_hover = self.workgroup_toolbar_tip(x, y);
+        }
     }
 
     /// A right press on a member's strip (`provideMenu`, `iTermSessionToolbarView.swift:925-942`): over the git
@@ -604,6 +613,9 @@ impl App {
             self.base_field_blur(false);
         }
         if !matches!(click, Click::ModelField) && self.workgroups.model_edit.is_some() {
+            self.model_field_blur(false);
+        }
+        if matches!(click, Click::ModelField) && self.workgroups.model_edit.as_ref().is_some_and(|e| e.pane != pane) {
             self.model_field_blur(false);
         }
         let at = |r: Rect| super::statusbar_content::MenuAt { x: r.x, y: r.y + r.h, above: false };
@@ -643,6 +655,7 @@ impl App {
             Click::Usage(key) => self.usage_clicked(pane, &key),
             Click::Nothing => {}
         }
+        self.refresh_workgroup_toolbar_tip();
         self.refresh_route();
         self.redraw();
         true
@@ -1051,6 +1064,41 @@ mod tests {
         b.current_tab(&mut v, &mut |_| true);
         assert_eq!(b.targets(&v, split), vec![split, peer]);
         assert!(!b.receives(&v, leader), "the buried leader is out of the domain");
+    }
+
+    /// Caret and selection offsets in `draw_combo_field` do not double-scale physical `cw` by `scale`.
+    #[test]
+    fn combo_field_caret_and_selection_do_not_double_scale_at_hidpi() {
+        use crate::layout::Rect;
+        use crate::palette::Rgb;
+        use crate::scene;
+        let mut frame = scene::Frame::default();
+        let field = Rect { x: 100.0, y: 10.0, w: 300.0, h: 72.0 };
+        let chevron = Rect { x: 360.0, y: 10.0, w: 40.0, h: 72.0 };
+        let mut edit = crate::text_edit::TextEdit::default();
+        edit.load("sonnet");
+        edit.anchor = Some(1);
+        edit.caret = 4;
+        let (cw, ch, s) = (16.0, 32.0, 2.0);
+        let color = Rgb { r: 200, g: 200, b: 200 };
+        super::draw_combo_field(&mut frame, field, chevron, "sonnet", Some(&edit), color, color, color, color, cw, ch, s);
+        // 4 outline quads + selection quad + caret quad.
+        let sel = frame.quads[4].rect;
+        let caret = frame.quads[5].rect;
+        assert_eq!(sel.x, 100.0 + 6.0 * s + 1.0 * cw);
+        assert_eq!(sel.w, 3.0 * cw);
+        assert_eq!(caret.x, 100.0 + 6.0 * s + 4.0 * cw);
+        assert_eq!(frame.rows[0].x, 100.0 + 6.0 * s);
+    }
+
+    /// Steady-state frames in `build_frame` read cached `tip_hover` rather than re-running toolbar layout.
+    #[test]
+    fn build_frame_reads_cached_toolbar_tooltip() {
+        let live = MOD.split("\n#[cfg(test)]").next().unwrap();
+        let rest = &live[live.find("    fn build_frame(").unwrap()..];
+        let bf = &rest[..rest.find("\n    }\n").unwrap()];
+        assert!(bf.contains("self.workgroups.tip_hover.as_deref()"), "build_frame reads cached tip_hover");
+        assert!(!bf.contains("workgroup_toolbar_tip("), "build_frame must not run toolbar layout per frame");
     }
 
 }

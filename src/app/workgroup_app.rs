@@ -640,6 +640,15 @@ impl App {
     /// order. `skip` is the member whose close drove it.
     fn teardown_workgroup(&mut self, id: &str, skip: Option<PaneId>) {
         let Some(mut inst) = self.workgroups.map.remove(id) else { return };
+        if self.workgroups.model_edit.as_ref().is_some_and(|e| e.instance == id) {
+            self.workgroups.model_edit = None;
+        }
+        if self.workgroups.model_menu.as_ref().is_some_and(|m| m.instance == id) {
+            self.workgroups.model_menu = None;
+        }
+        if self.workgroups.tip_hover.is_some() {
+            self.refresh_workgroup_toolbar_tip();
+        }
         if inst.torn_down {
             return;
         }

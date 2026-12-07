@@ -711,9 +711,11 @@ impl App {
             return;
         }
         inst.code_review_model = model.clone();
-        cr::record_model_recent(&mut self.globals, &model);
-        self.save_globals();
+        if cr::record_model_recent(&mut self.globals, &model) {
+            self.save_globals();
+        }
         self.mark_state_dirty();
+        self.refresh_workgroup_toolbar_tip();
         self.redraw();
     }
 
@@ -731,11 +733,15 @@ impl App {
         let next = if current == saved_default { cr::DEFAULT_MODEL } else { current.as_str() };
         cr::set_default_model_for_new_workgroups(&mut self.globals, next);
         self.save_globals();
+        self.refresh_workgroup_toolbar_tip();
         self.redraw();
     }
 
     /// Gives the model combo box keyboard focus with its text selected.
     pub(super) fn model_field_focus(&mut self, pane: PaneId) {
+        if self.workgroups.model_edit.as_ref().is_some_and(|e| e.pane != pane) {
+            self.model_field_blur(false);
+        }
         let Some((instance, _)) = self.member_config(pane) else { return };
         let Some(model) = self.workgroups.get(&instance).map(|i| i.code_review_model.clone()) else { return };
         if let Some(t) = self.tabs.get_mut(self.active) {

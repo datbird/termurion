@@ -7257,6 +7257,8 @@ impl App {
                 self.workgroups.tip_hover = tip;
                 self.redraw();
             }
+        } else if self.workgroups.tip_hover.take().is_some() {
+            self.redraw();
         }
         // An overlay scrollbar widens under the pointer.
         let over_bar = self.scrollbar_at(x, y).map(|(id, _, _)| id);
@@ -7889,13 +7891,12 @@ impl App {
                 tip_rect = Some(scene::tab_tooltip(&mut frame, text, (x, y + TIP_POINTER_PT * self.scale()), Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell));
             }
         }
-        // A workgroup toolbar item's hover text (Code Review Model combo box and star button).
-        if tip_rect.is_none() {
-            let (x, y) = self.cursor;
-            if let Some(text) = self.workgroup_toolbar_tip(x, y) {
-                tip_rect = Some(scene::tab_tooltip(&mut frame, &text, (x, y + TIP_POINTER_PT * self.scale()), Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell));
+        // A workgroup toolbar item's hover text (Code Review Model combo box and star button), cached on mouse_move.
+        if tip_rect.is_none()
+            && let Some(text) = self.workgroups.tip_hover.as_deref() {
+                let (x, y) = self.cursor;
+                tip_rect = Some(scene::tab_tooltip(&mut frame, text, (x, y + TIP_POINTER_PT * self.scale()), Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell));
             }
-        }
         if see_through {
             let (ww, wh) = self.gpu.as_ref().map_or((800.0, 600.0), |g| { let (w, h) = g.win.size(); (w as f32, h as f32) });
             let chrome = rgba(palette_bg, 1.0);

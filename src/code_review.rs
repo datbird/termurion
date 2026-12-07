@@ -86,14 +86,18 @@ pub fn model_recents_of(g: &crate::globals::Globals) -> Vec<String> {
         .unwrap_or_default()
 }
 
-pub fn record_model_recent(g: &mut crate::globals::Globals, committed: &str) {
+pub fn record_model_recent(g: &mut crate::globals::Globals, committed: &str) -> bool {
     let t = committed.trim();
     if t.is_empty() || t == DEFAULT_MODEL || MODEL_PRESETS.contains(&t) || t.chars().count() > MAX_MODEL_RECENT_LEN {
-        return;
+        return false;
     }
     let saved = model_recents_of(g);
     let next = model_recents(&saved, t, MAX_MODEL_RECENTS);
+    if next == saved {
+        return false;
+    }
     g.set(MODEL_RECENTS_KEY, toml::Value::Array(next.into_iter().map(toml::Value::String).collect()));
+    true
 }
 
 /// Dropdown entries: `"default"`, presets, then recents not in fixed entries.
@@ -131,12 +135,13 @@ pub fn star_is_enabled(live_current: &str, saved_default: &str) -> bool {
 }
 
 pub fn star_tooltip(committed: &str, saved_default: &str) -> String {
+    let shown = crate::inert_files::display_text(committed, 64, false);
     if committed != saved_default {
-        format!("Use \u{201c}{committed}\u{201d} for code reviews in new workgroups")
+        format!("Use \u{201c}{shown}\u{201d} for code reviews in new workgroups")
     } else if saved_default == DEFAULT_MODEL {
         "New workgroups use Claude\u{2019}s default model".to_string()
     } else {
-        format!("New workgroups use \u{201c}{committed}\u{201d}. Click to use Claude\u{2019}s default model instead.")
+        format!("New workgroups use \u{201c}{shown}\u{201d}. Click to use Claude\u{2019}s default model instead.")
     }
 }
 
@@ -1056,10 +1061,13 @@ mod tests {
         let recents = model_recents(&many, "m19", MAX_MODEL_RECENTS);
         assert_eq!(recents.len(), 16);
         assert_eq!(recents[0], "m19");
-        // Star tooltips match WorkgroupCodeReviewModelSelectorItem.swift verbatim.
+        // Star tooltips match WorkgroupCodeReviewModelSelectorItem.swift verbatim, comparing untruncated names.
         assert_eq!(star_tooltip("opus", "default"), "Use \u{201c}opus\u{201d} for code reviews in new workgroups");
         assert_eq!(star_tooltip("default", "default"), "New workgroups use Claude\u{2019}s default model");
         assert_eq!(star_tooltip("sonnet", "sonnet"), "New workgroups use \u{201c}sonnet\u{201d}. Click to use Claude\u{2019}s default model instead.");
+        let long_model = "m".repeat(80);
+        let tip = star_tooltip(&long_model, &long_model);
+        assert!(tip.contains("Click to use Claude\u{2019}s default model instead.") && tip.contains(&"m".repeat(63)), "{tip}");
     }
 
     #[test]
