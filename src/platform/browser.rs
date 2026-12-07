@@ -87,6 +87,12 @@ pub struct ViewSetup {
     /// `Event::DownloadStarting` and held until `answer_download`. Off: a download is cancelled on
     /// the spot (a tool page, a popover or Quick Look starts none, and Edge's bubble never shows).
     pub downloads: bool,
+    /// Hover Quick Look before the user clicks inside the preview: main-frame navigations
+    /// (redirects included) are restricted to hosts this allowlist permits.
+    pub hover_allowlist: Option<crate::quick_look_hover::Allowlist>,
+    /// Hover Quick Look interruption suppression flag (`true` until the user clicks inside the
+    /// preview): suppresses JavaScript dialogs, popups, and off-allowlist navigations.
+    pub suppress_interruptions: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 /// The HTML popover's view: the bridge script, a message channel for it, no automatic windows, no
@@ -114,6 +120,38 @@ pub fn quick_look_setup(user_agent: &str) -> ViewSetup {
         in_private: true,
         guard_local_schemes: true,
         allowed_schemes: Some(vec!["http".to_string(), "https".to_string()]),
+        ..Default::default()
+    }
+}
+
+/// Browser-engine Quick Look opened deliberately (`QuickLookUsesBrowserEngine` on): shares the
+/// persistent browser login store (`in_private: false`, `Store::Browser`) and services popups.
+pub fn browser_quick_look_setup(user_agent: &str) -> ViewSetup {
+    ViewSetup {
+        user_agent: Some(user_agent.to_string()),
+        in_private: false,
+        guard_local_schemes: true,
+        new_windows: true,
+        allowed_schemes: Some(vec!["http".to_string(), "https".to_string()]),
+        ..Default::default()
+    }
+}
+
+/// Hover Quick Look: always InPrivate (never shares cookies or browser sign-ins), suppresses
+/// dialogs, popups, and off-allowlist navigations until the user clicks inside the preview.
+pub fn hover_quick_look_setup(
+    user_agent: &str,
+    allowlist: crate::quick_look_hover::Allowlist,
+    suppress_interruptions: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> ViewSetup {
+    ViewSetup {
+        user_agent: Some(user_agent.to_string()),
+        in_private: true,
+        guard_local_schemes: true,
+        new_windows: true,
+        allowed_schemes: Some(vec!["http".to_string(), "https".to_string()]),
+        hover_allowlist: Some(allowlist),
+        suppress_interruptions: Some(suppress_interruptions),
         ..Default::default()
     }
 }

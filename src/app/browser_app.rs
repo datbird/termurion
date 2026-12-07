@@ -1492,7 +1492,7 @@ impl App {
             browser::Typed::Navigate(u) => self.browser_navigate(pane, &u),
             browser::Typed::File(u) => {
                 let info = webhost::NavInfo { target: &u, source: None, user: true, redirect: false, by_termurion: false, by_model: false };
-                let policy = webhost::NavPolicy { guard_local_schemes: true, allowed_schemes: None, local_root: None };
+                let policy = webhost::NavPolicy { guard_local_schemes: true, allowed_schemes: None, local_root: None, ..Default::default() };
                 let judge = |p: &std::path::Path| crate::localfs::LocalPath::judge(p).is_some();
                 if webhost::nav_verdict(&info, &policy, &|t| webhost::file_url_local(t, &judge)) {
                     self.browser_navigate(pane, &u);
@@ -1779,7 +1779,7 @@ impl App {
 impl App {
     /// The remembered button of a warning identifier, read through 13b (`is_silenced`, then
     /// `saved_selection`); None while it is not silenced.
-    fn saved_choice(&self, id: &str) -> Option<i64> {
+    pub(super) fn saved_choice(&self, id: &str) -> Option<i64> {
         let now = super::warnings_app::unix_now();
         crate::warnings::is_silenced(&self.globals, id, now).then(|| crate::warnings::saved_selection(&self.globals, id) as i64)
     }

@@ -25,7 +25,7 @@ use webview2_com::{
     AcceleratorKeyPressedEventHandler, BasicAuthenticationRequestedEventHandler, BytesReceivedChangedEventHandler, DownloadStartingEventHandler, StateChangedEventHandler, CallDevToolsProtocolMethodCompletedHandler, ContentLoadingEventHandler, WebResourceResponseReceivedEventHandler, FrameChildFrameCreatedEventHandler, FrameCreatedEventHandler, FrameDestroyedEventHandler, FrameWebMessageReceivedEventHandler, CapturePreviewCompletedHandler, DevToolsProtocolEventReceivedEventHandler, CoreWebView2CustomSchemeRegistration, CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
     CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler, FocusChangedEventHandler, GetFaviconCompletedHandler, HistoryChangedEventHandler,
     LaunchingExternalUriSchemeEventHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler, PermissionRequestedEventHandler,
-    ProcessFailedEventHandler, ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
+    ProcessFailedEventHandler, ScriptDialogOpeningEventHandler, ServerCertificateErrorDetectedEventHandler, SourceChangedEventHandler, WebMessageReceivedEventHandler, WebResourceRequestedEventHandler, take_pwstr,
 };
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::core::{BOOL, Interface, PCWSTR, PWSTR};
@@ -839,6 +839,14 @@ impl WebView {
     pub fn focus(&self) {
         self.with(|c| {
             let _ = unsafe { c.ctrl.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) };
+        });
+    }
+
+    pub fn allow_script_dialogs(&self) {
+        self.with(|c| {
+            if let Ok(s) = unsafe { c.view.Settings() } {
+                let _ = unsafe { s.SetAreDefaultScriptDialogsEnabled(true) };
+            }
         });
     }
 
@@ -1667,6 +1675,9 @@ fn configure(inner: &Rc<RefCell<Inner>>, core: &Core, bounds: (i32, i32, i32, i3
         s.SetAreHostObjectsAllowed(false).map_err(|x| e("host objects", x))?;
         s.SetIsWebMessageEnabled(setup.web_message).map_err(|x| e("web message", x))?;
         s.SetAreDevToolsEnabled(setup.devtools).map_err(|x| e("devtools", x))?;
+        if setup.suppress_interruptions.is_some() {
+            let _ = s.SetAreDefaultScriptDialogsEnabled(false);
+        }
         // Autofill and password saving belong to 13x7.
         if let Ok(s4) = s.cast::<ICoreWebView2Settings4>() {
             let _ = s4.SetIsGeneralAutofillEnabled(false);
@@ -1718,6 +1729,15 @@ fn configure(inner: &Rc<RefCell<Inner>>, core: &Core, bounds: (i32, i32, i32, i3
     }
     if setup.guard_local_schemes {
         register_local_page_exit(inner, view, &mut token).map_err(|x| e("local page exit", x))?;
+    }
+    if let Some(suppress) = &setup.suppress_interruptions {
+        let flag = suppress.clone();
+        let dialog = ScriptDialogOpeningEventHandler::create(Box::new(move |_sender, _args| guard(|| {
+            // While a hover preview is unclicked, script dialogs are suppressed without showing.
+            let _ = flag.load(std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })));
+        unsafe { view.add_ScriptDialogOpening(&dialog, &mut token) }.map_err(|x| e("script dialog", x))?;
     }
     if setup.fail_cert_errors {
         register_cert_cancel(view, &mut token).map_err(|x| e(webhost::OLD_RUNTIME_WHAT, x))?;
@@ -1972,7 +1992,12 @@ fn starting_handler(inner: &Rc<RefCell<Inner>>, frame: bool) -> ICoreWebView2Nav
                 i.model_nav = model.then_some(nav);
             }
             let by_model = i.model_nav == Some(nav);
-            (webhost::NavPolicy { guard_local_schemes: i.setup.guard_local_schemes, allowed_schemes: i.setup.allowed_schemes.clone(), local_root: i.poster.gate.local_root() }, by_termurion, termurion_chain, by_model)
+            let hover_allowlist = if i.setup.suppress_interruptions.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst)) {
+                i.setup.hover_allowlist.clone()
+            } else {
+                None
+            };
+            (webhost::NavPolicy { guard_local_schemes: i.setup.guard_local_schemes, allowed_schemes: i.setup.allowed_schemes.clone(), local_root: i.poster.gate.local_root(), hover_allowlist }, by_termurion, termurion_chain, by_model)
         };
         // The one verdict (webhost::nav_verdict): scheme list, then the local-scheme guard.
         let source = sender.as_ref().and_then(source_of);
@@ -1985,7 +2010,8 @@ fn starting_handler(inner: &Rc<RefCell<Inner>>, frame: bool) -> ICoreWebView2Nav
             if let Ok(mut l) = VERDICT_REFUSALS.lock() {
                 l.push((uri.clone(), redirect));
             }
-            if webhost::refused_click(&info, allowed) {
+            let suppressed = inner.borrow().setup.suppress_interruptions.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+            if !suppressed && webhost::refused_click(&info, allowed) {
                 let i = inner.borrow();
                 i.poster.post(Event::Refused { view: i.id, url: webhost::cap_url(&uri).0, user });
             }
@@ -2189,7 +2215,10 @@ fn register_page_events(inner: &Rc<RefCell<Inner>>, view: &ICoreWebView2, token:
         let user = bool_out(|b| unsafe { args.IsUserInitiated(b) });
         let uri = pwstr_out(|p| unsafe { args.Uri(p) }).unwrap_or_default();
         let mut i = inner.borrow_mut();
-        if !i.setup.new_windows || !webhost::new_window_scheme_ok(&uri) {
+        if !i.setup.new_windows
+            || i.setup.suppress_interruptions.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst))
+            || !webhost::new_window_scheme_ok(&uri)
+        {
             return Ok(());
         }
         let pending = i.poster.gate.new_windows_pending();

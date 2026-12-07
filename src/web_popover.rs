@@ -16,6 +16,8 @@ use crate::webhost;
 
 /// Quick Look's content size, points (`WVW:44`).
 pub const QUICK_LOOK_SIZE: (f64, f64) = (800.0, 600.0);
+/// Browser Quick Look's top bar height, points (`iTermBrowserQuickLookViewController.barHeight`).
+pub const BROWSER_BAR_HEIGHT: f64 = 32.0;
 /// The button's margin from the left, the top and the page, points (`WVW:55-73`).
 pub const BUTTON_MARGIN: f64 = 8.0;
 /// The "Open in ..." button's height, points (a textured rounded push button; Decision).
@@ -33,13 +35,119 @@ pub const POPOVER_CSP: &str = "default-src 'none'; img-src data:; style-src 'uns
 /// it, and a STUN request is network traffic (review fix, Minor 1).
 pub const WEBRTC_OFF_JS: &str = "(function(){['RTCPeerConnection','webkitRTCPeerConnection','RTCDataChannel','RTCRtpSender'].forEach(function(n){try{Object.defineProperty(window,n,{value:undefined,configurable:false,writable:false});}catch(e){}});})();";
 
+/// Which engine renders deliberate web Quick Look (`iTermQuickLookEngineSelector`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickLookEngine {
+    Legacy,
+    Browser,
+}
+
+/// Picks the Quick Look engine: Browser only when `setting_enabled` and `browser_available`.
+/// Hover previews ignore this and always stay isolated (InPrivate).
+pub fn engine_selector(setting_enabled: bool, browser_available: bool) -> QuickLookEngine {
+    if setting_enabled && browser_available { QuickLookEngine::Browser } else { QuickLookEngine::Legacy }
+}
+
+/// Explanation under the Quick Look browser engine checkbox (`QuickLookSettings.*` / Unix staging).
+pub fn engine_row_note(browser_available: Result<(), String>, browser_profiles_on: bool, browser_engine_on: bool) -> Option<String> {
+    if let Err(msg) = browser_available {
+        return Some(msg);
+    }
+    if !browser_engine_on {
+        return None;
+    }
+    if !browser_profiles_on {
+        return Some("\u{201c}Enable browser-style profiles\u{201d} is off in Settings > Advanced; using the basic preview.".to_string());
+    }
+    None
+}
+
+/// Right-aligned bar buttons for `BrowserQuickLook` (`iTermBrowserQuickLookViewController.makeOpenButtons`).
+/// Returned in right-to-left layout order (the place links usually open first).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OpenButton {
+    OpenInWindow,
+    OpenInTab,
+    OpenInExternalBrowser(String),
+    OpenInTermurionBrowser,
+}
+
+impl OpenButton {
+    pub fn title(&self) -> &str {
+        match self {
+            OpenButton::OpenInWindow => "Open in Window",
+            OpenButton::OpenInTab => "Open in Tab",
+            OpenButton::OpenInExternalBrowser(title) => title,
+            OpenButton::OpenInTermurionBrowser => "Open in Termurion Browser",
+        }
+    }
+}
+
+pub fn open_buttons(
+    links_open_in_built_in_browser: bool,
+    external_browser_is_termurion: bool,
+    external_browser_name: Option<&str>,
+    browser_profiles_on: bool,
+    browser_available: bool,
+) -> Vec<OpenButton> {
+    let mut buttons = Vec::new();
+    let add_external = |out: &mut Vec<OpenButton>| {
+        if !external_browser_is_termurion {
+            out.push(OpenButton::OpenInExternalBrowser(open_in_title(external_browser_name)));
+        }
+    };
+    if links_open_in_built_in_browser {
+        buttons.push(OpenButton::OpenInWindow);
+        buttons.push(OpenButton::OpenInTab);
+        add_external(&mut buttons);
+        return buttons;
+    }
+    add_external(&mut buttons);
+    if browser_profiles_on && browser_available {
+        buttons.push(OpenButton::OpenInTermurionBrowser);
+    }
+    buttons
+}
+
 /// What a popover shows.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Kind {
     /// A script component's HTML (iTerm2's `loadHTMLString:baseURL:nil`), no button row.
     Html { html: String },
-    /// A page the person pointed at, with an "Open in <browser>" button above it.
+    /// A page the person pointed at (legacy engine), with an "Open in <browser>" button above it.
     QuickLook { url: String, browser: Option<String> },
+    /// Browser-engine Quick Look or Hover Quick Look, with the 32pt Close + URL + open-buttons bar.
+    BrowserQuickLook { url: String, hover: bool, buttons: Vec<OpenButton> },
+}
+
+/// Which WebView2 store a popover uses (`Store::Browser` shares sign-ins on deliberate
+/// browser-engine Quick Look; hover previews ALWAYS use `Store::Default` + `in_private: true`).
+pub fn popover_store(kind: &Kind) -> webhost::Store {
+    match kind {
+        Kind::BrowserQuickLook { hover: false, .. } => webhost::Store::Browser,
+        Kind::Html { .. } | Kind::QuickLook { .. } | Kind::BrowserQuickLook { hover: true, .. } => webhost::Store::Default,
+    }
+}
+
+/// Builds `(Store, ViewSetup)` for a popover kind (hover previews are always InPrivate).
+pub fn popover_store_and_setup(
+    kind: &Kind,
+    user_agent: &str,
+    allowlist: Option<crate::quick_look_hover::Allowlist>,
+    suppress_interruptions: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> (webhost::Store, crate::platform::browser::ViewSetup) {
+    let store = popover_store(kind);
+    let setup = match kind {
+        Kind::Html { .. } => crate::platform::browser::html_setup(),
+        Kind::QuickLook { .. } => crate::platform::browser::quick_look_setup(user_agent),
+        Kind::BrowserQuickLook { hover: false, .. } => crate::platform::browser::browser_quick_look_setup(user_agent),
+        Kind::BrowserQuickLook { hover: true, .. } => crate::platform::browser::hover_quick_look_setup(
+            user_agent,
+            allowlist.unwrap_or_default(),
+            suppress_interruptions.unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))),
+        ),
+    };
+    (store, setup)
 }
 
 /// What a popover event asks of the app.
@@ -48,6 +156,11 @@ pub enum Act {
     Keep,
     Close,
     OpenInBrowser,
+    OpenInTab,
+    OpenInWindow,
+    PointerEntered,
+    PointerLeft,
+    Interacted,
 }
 
 /// "Open in <name>", else "Open in Default Browser" (`WVW:53`, `:98`). The name comes from the
@@ -87,7 +200,7 @@ pub fn quick_look_offered(selected: &str, columns: usize) -> bool {
 pub fn content_size(kind: &Kind, requested: (f64, f64), work: Option<Rect>, scale: f64, max_px: f64) -> (f64, f64) {
     let asked = match kind {
         Kind::Html { .. } => requested,
-        Kind::QuickLook { .. } => QUICK_LOOK_SIZE,
+        Kind::QuickLook { .. } | Kind::BrowserQuickLook { .. } => QUICK_LOOK_SIZE,
     };
     crate::status_popover_ui::popover_size(asked, work, scale, max_px)
 }
@@ -108,6 +221,7 @@ pub fn layout(kind: &Kind, size: (f64, f64)) -> Layout {
             let button = Rect { x: BUTTON_MARGIN as f32, y: BUTTON_MARGIN as f32, w, h: BUTTON_HEIGHT as f32 };
             Layout { button: Some(button), web_top: f64::from(button.y + button.h) + BUTTON_MARGIN }
         }
+        Kind::BrowserQuickLook { .. } => Layout { button: None, web_top: BROWSER_BAR_HEIGHT },
     }
 }
 
@@ -367,5 +481,72 @@ mod tests {
         // What the view says now is judged again before it reaches the shell.
         assert_eq!(open_in_url(Some("file:///C:/Windows/system32/calc.exe"), "https://a.b/"), "https://a.b/");
         assert_eq!(open_in_url(Some("ms-msdt:id"), "https://a.b/"), "https://a.b/");
+    }
+
+    #[test]
+    fn hover_previews_never_send_cookies() {
+        let kind = Kind::BrowserQuickLook { url: "https://example.com".into(), hover: true, buttons: Vec::new() };
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let al = crate::quick_look_hover::Allowlist::new(&["example.com"], false);
+        let (store, setup) = popover_store_and_setup(&kind, "", Some(al), Some(flag));
+        assert_eq!(store, webhost::Store::Default, "hover never uses persistent Store::Browser");
+        assert!(setup.in_private, "hover previews always run InPrivate with a throwaway store");
+        assert!(setup.suppress_interruptions.is_some());
+        assert!(setup.hover_allowlist.is_some());
+        assert_eq!(setup.allowed_schemes, Some(vec!["http".to_string(), "https".to_string()]));
+    }
+
+    #[test]
+    fn engine_previews_share_sign_ins_except_on_hover() {
+        assert_eq!(engine_selector(false, true), QuickLookEngine::Legacy);
+        assert_eq!(engine_selector(true, false), QuickLookEngine::Legacy);
+        assert_eq!(engine_selector(true, true), QuickLookEngine::Browser);
+
+        let deliberate = Kind::BrowserQuickLook { url: "https://example.com".into(), hover: false, buttons: Vec::new() };
+        let (store, setup) = popover_store_and_setup(&deliberate, "", None, None);
+        assert_eq!(store, webhost::Store::Browser, "deliberate browser-engine Quick Look shares persistent browser store");
+        assert!(!setup.in_private);
+        assert!(setup.new_windows);
+
+        let hover = Kind::BrowserQuickLook { url: "https://example.com".into(), hover: true, buttons: Vec::new() };
+        let (hover_store, hover_setup) = popover_store_and_setup(&hover, "", None, None);
+        assert_eq!(hover_store, webhost::Store::Default);
+        assert!(hover_setup.in_private, "hover stays isolated even when browser engine is enabled");
+    }
+
+    #[test]
+    fn the_engine_row_reports_no_browser_on_unix() {
+        let avail = crate::platform::browser::available().map_err(|e| e.to_string());
+        if crate::platform::IS_WINDOWS {
+            assert!(avail.is_ok());
+            assert_eq!(engine_row_note(avail.clone(), true, true), None);
+            assert!(engine_row_note(avail, false, true).is_some_and(|n| n.contains("Enable browser-style profiles")));
+        } else {
+            let err = avail.clone().unwrap_err();
+            assert!(err.starts_with("Browser is not available on ") && err.ends_with(" yet"), "{err}");
+            assert_eq!(engine_row_note(avail, true, false), Some(err));
+        }
+    }
+
+    #[test]
+    fn open_buttons_follow_iterm2() {
+        // When links open in built-in browser: Open in Window, Open in Tab, Open in <browser>
+        let b1 = open_buttons(true, false, Some("Firefox"), true, true);
+        assert_eq!(
+            b1.iter().map(OpenButton::title).collect::<Vec<_>>(),
+            ["Open in Window", "Open in Tab", "Open in Firefox"]
+        );
+        // External browser omitted if Termurion is already the external browser.
+        let b2 = open_buttons(true, true, Some("Termurion"), true, true);
+        assert_eq!(b2.iter().map(OpenButton::title).collect::<Vec<_>>(), ["Open in Window", "Open in Tab"]);
+        // When links open in external browser, and built-in browser is available:
+        let b3 = open_buttons(false, false, Some("Safari"), true, true);
+        assert_eq!(
+            b3.iter().map(OpenButton::title).collect::<Vec<_>>(),
+            ["Open in Safari", "Open in Termurion Browser"]
+        );
+        // When built-in browser is off/unavailable:
+        let b4 = open_buttons(false, false, None, false, true);
+        assert_eq!(b4.iter().map(OpenButton::title).collect::<Vec<_>>(), ["Open in Default Browser"]);
     }
 }

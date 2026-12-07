@@ -109,6 +109,10 @@ const BOUNDS: &[(&str, Bound)] = &[
     ("BrowserProxyHost", Bound::Text { max: 253, ok: |c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':') }),
     ("BrowserProxyPort", Bound::Int { min: 1, max: 65535 }),
     ("AdblockListURL", Bound::Text { max: crate::browser::MAX_URL, ok: |c| !crate::inert_files::is_hidden(c) && !c.is_whitespace() }),
+    // Quick Look on hover: mode (0..=2) and non-negative delays.
+    ("QuickLookHoverMode", Bound::Int { min: 0, max: 2 }),
+    ("QuickLookHoverDelay", Bound::Number { min: 0.0, max: 60.0 }),
+    ("QuickLookHoverAutoCloseDelay", Bound::Number { min: 0.0, max: 60.0 }),
 ];
 
 /// `value` as `key`'s bound allows; None when it is out of bounds (the default applies).

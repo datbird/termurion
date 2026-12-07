@@ -157,6 +157,8 @@ pub(super) enum GateThen {
     Save { pane: PaneId, space: SpaceKey, credential: crate::browser_basic_auth::Credential },
     /// An export or import that asked to authenticate first.
     Archive(archive::ArchiveOp),
+    /// Quick Look > "Preview links to any domain on hover" OS auth gate.
+    QuickLookAllowAll,
 }
 
 impl GateThen {
@@ -173,6 +175,7 @@ impl GateThen {
             GateThen::Open(o) => o.scope,
             GateThen::Save { .. } => Scope::Browser,
             GateThen::Archive(op) => op.scope(),
+            GateThen::QuickLookAllowAll => Scope::Terminal,
         }
     }
 }
@@ -838,6 +841,11 @@ impl App {
             self.run_queued_saves();
             return;
         }
+        if let GateThen::QuickLookAllowAll = then {
+            self.quick_look_allow_all_answered(answer);
+            self.run_queued_saves();
+            return;
+        }
         self.gate_failed(then.scope(), answer);
         if let Some(n) = then.challenge() {
             self.basic_auth_picked(n, None);
@@ -920,9 +928,14 @@ impl App {
                     self.run_queued_saves();
                     return;
                 }
+                if let GateThen::QuickLookAllowAll = then {
+                    self.quick_look_allow_all_answered(answer);
+                    self.run_queued_saves();
+                    return;
+                }
                 let _ = self.pwm.apply_answer(then.scope(), answer);
                 match then {
-                    GateThen::Archive(_) => {}
+                    GateThen::Archive(_) | GateThen::QuickLookAllowAll => {}
                     GateThen::Open(o) => self.open_password_manager_with(PwmOpen { gated: true, ..o }),
                     GateThen::Save { pane, space, credential } => self.basic_auth_saved_now(pane, space, credential, true),
                 }
@@ -934,6 +947,45 @@ impl App {
     /// The authentication of one store (iTerm2 keeps `authenticated` per provider, `PDS:15`).
     pub(super) fn pwm_auth(&mut self, scope: Scope) -> &mut Auth {
         self.pwm.auth_mut(scope)
+    }
+
+    /// Gates enabling `QuickLookHoverAllowsAllDomains` behind OS user authentication (`user_auth`
+    /// on Windows/macOS, in-app `GateWindow` on Linux). Turning it off needs no prompt.
+    pub(super) fn quick_look_allow_all_requested(&mut self, wants_on: bool) {
+        if !wants_on {
+            self.globals.set(crate::quick_look_hover::ALLOWS_ALL_KEY, toml::Value::Boolean(false));
+            self.globals_changed(true);
+            if let Some(s) = &self.settings {
+                s.request_redraw();
+            }
+            return;
+        }
+        if crate::platform::user_auth::GATE_IN_APP {
+            self.begin_gate(GateThen::QuickLookAllowAll, None, false);
+            return;
+        }
+        let owner = self.settings.as_ref().and_then(|s| s.hwnd()).or_else(|| self.hwnd()).unwrap_or(0);
+        let answer = crate::platform::user_auth::hello(owner).unwrap_or_else(|| crate::platform::user_auth::prompt(owner));
+        self.quick_look_allow_all_answered(answer);
+    }
+
+    fn quick_look_allow_all_answered(&mut self, answer: crate::platform::user_auth::Answer) {
+        use crate::platform::user_auth::Answer;
+        match answer {
+            Answer::Granted => {
+                self.globals.set(crate::quick_look_hover::ALLOWS_ALL_KEY, toml::Value::Boolean(true));
+                self.globals_changed(true);
+            }
+            Answer::Canceled => {}
+            Answer::Failed(reason) => {
+                if alert_wanted(&Answer::Failed(reason.clone()), crate::platform::user_auth::SILENT_CANCEL) {
+                    self.pwm_warning(AUTH_FAILED_TITLE, &format!("Authentication failed because {reason}"));
+                }
+            }
+        }
+        if let Some(s) = &self.settings {
+            s.request_redraw();
+        }
     }
 
     fn pwm_warning(&mut self, heading: &str, text: &str) {

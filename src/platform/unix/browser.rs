@@ -256,6 +256,10 @@ impl WebView {
         match self.never {}
     }
 
+    pub fn allow_script_dialogs(&self) {
+        match self.never {}
+    }
+
     pub fn notification_report(&self, _token: u64, _r: NoteReport) {
         match self.never {}
     }
@@ -293,7 +297,7 @@ pub struct WebPopover {
 
 impl WebPopover {
     #[allow(clippy::too_many_arguments)]
-    pub fn open(_event_loop: &ActiveEventLoop, _gpu: &crate::gpu_shared::GpuShared, _kind: Kind, _size: (f64, f64), _at: (f64, f64), _work: Option<Rect>) -> Result<WebPopover, String> {
+    pub fn open(_event_loop: &ActiveEventLoop, _gpu: &crate::gpu_shared::GpuShared, _kind: Kind, _size: (f64, f64), _at: (f64, f64), _work: Option<Rect>, _focus: bool) -> Result<WebPopover, String> {
         Err(no())
     }
 
@@ -350,6 +354,14 @@ impl WebPopover {
     }
 
     pub fn open_in_target(&self) -> Option<String> {
+        match self.never {}
+    }
+
+    pub fn is_foreground(&self) -> bool {
+        match self.never {}
+    }
+
+    pub fn screen_rect(&self) -> Option<(i32, i32, i32, i32)> {
         match self.never {}
     }
 

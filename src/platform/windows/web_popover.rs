@@ -9,7 +9,7 @@ use winit::window::WindowId;
 
 use crate::egui_host::EguiHost;
 use crate::layout::Rect;
-use crate::web_popover::{Act, BridgeLimiter, Kind, Layout, closes_for_foreground, layout, open_in_title, open_in_url};
+use crate::web_popover::{Act, BROWSER_BAR_HEIGHT, BridgeLimiter, Kind, Layout, OpenButton, closes_for_foreground, layout, open_in_title, open_in_url};
 use crate::webhost::{self, ViewId};
 use crate::webhost_win::WebView;
 
@@ -48,16 +48,23 @@ pub struct WebPopover {
 
 impl WebPopover {
     /// Opens the window (its bottom centered on `at`, screen pixels, kept on `work`) at the final
-    /// content `size` points (`content_size`); the view comes with `attach`.
+    /// content `size` points (`content_size`); the view comes with `attach`. When `focus` is false
+    /// (hover previews), the window opens without taking focus from the terminal.
     #[allow(clippy::too_many_arguments)]
-    pub fn open(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, kind: Kind, size: (f64, f64), at: (f64, f64), work: Option<Rect>) -> Result<WebPopover, String> {
-        let attrs = crate::status_popover_ui::popover_attributes("Popover", size.0, size.1);
+    pub fn open(event_loop: &ActiveEventLoop, gpu: &crate::gpu_shared::GpuShared, kind: Kind, size: (f64, f64), at: (f64, f64), work: Option<Rect>, focus: bool) -> Result<WebPopover, String> {
+        let attrs = crate::status_popover_ui::popover_attributes("Popover", size.0, size.1).with_active(focus);
         let host = EguiHost::open_with(event_loop, gpu, attrs)?;
         let scale = host.window.scale_factor();
         let (x, y) = crate::status_popover_ui::place(at, size.0 * scale, size.1 * scale, work);
         host.window.set_outer_position(winit::dpi::PhysicalPosition::new(x, y));
-        host.window.set_visible(true);
-        host.focus();
+        if focus {
+            host.window.set_visible(true);
+            host.focus();
+        } else if let Some(h) = host.hwnd() {
+            crate::platform::window::show(h, crate::platform::window::Show::ShowNoActivate);
+        } else {
+            host.window.set_visible(true);
+        }
         let layout = layout(&kind, size);
         Ok(WebPopover { host, kind, layout, view: None, view_id: 0, focused: false, doc: None, limiter: BridgeLimiter::default(), current: None, opened: Instant::now() })
     }
@@ -111,6 +118,9 @@ impl WebPopover {
             d.saw_source(url);
         }
         self.current = Some(url.to_string());
+        if matches!(self.kind, Kind::BrowserQuickLook { .. }) {
+            self.host.request_redraw();
+        }
     }
 
     /// The document the view was told to load (an HTML popover).
@@ -134,9 +144,20 @@ impl WebPopover {
     /// What "Open in ..." opens now (Quick Look only).
     pub fn open_in_target(&self) -> Option<String> {
         match &self.kind {
-            Kind::QuickLook { url, .. } => Some(open_in_url(self.current.as_deref(), url)),
+            Kind::QuickLook { url, .. } | Kind::BrowserQuickLook { url, .. } => Some(open_in_url(self.current.as_deref(), url)),
             Kind::Html { .. } => None,
         }
+    }
+
+    pub fn is_foreground(&self) -> bool {
+        self.hwnd().is_some_and(|own| webhost_win_foreground() == Some(own))
+    }
+
+    /// Physical screen rectangle `(left, top, right, bottom)` of the popover window.
+    pub fn screen_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        let pos = self.host.window.outer_position().ok()?;
+        let size = self.host.window.outer_size();
+        Some((pos.x, pos.y, pos.x + size.width as i32, pos.y + size.height as i32))
     }
 
     /// The popover lost the foreground to another window.
@@ -159,6 +180,25 @@ impl WebPopover {
                 return Act::Keep;
             }
             WindowEvent::Focused(_) => return if self.lost_foreground() { Act::Close } else { Act::Keep },
+            WindowEvent::CursorEntered { .. } => {
+                self.host.event(e);
+                return Act::PointerEntered;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.host.event(e);
+                return Act::PointerLeft;
+            }
+            WindowEvent::MouseInput { state: winit::event::ElementState::Pressed, .. } => {
+                self.host.event(e);
+                return Act::Interacted;
+            }
+            WindowEvent::KeyboardInput { event: ke, .. } if ke.state == winit::event::ElementState::Pressed => {
+                if ke.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) {
+                    return Act::Close;
+                }
+                self.host.event(e);
+                return Act::Interacted;
+            }
             WindowEvent::RedrawRequested => return self.redraw(),
             _ => {}
         }
@@ -168,10 +208,17 @@ impl WebPopover {
 
     fn redraw(&mut self) -> Act {
         let mut act = Act::Keep;
-        let (layout, kind) = (self.layout, &self.kind);
+        let (layout, kind, current) = (self.layout, &self.kind, self.current.as_deref());
         let title = match kind {
             Kind::QuickLook { browser, .. } => Some(open_in_title(browser.as_deref())),
-            Kind::Html { .. } => None,
+            Kind::Html { .. } | Kind::BrowserQuickLook { .. } => None,
+        };
+        let browser_bar = match kind {
+            Kind::BrowserQuickLook { url, buttons, .. } => {
+                let shown = crate::inert_files::display_text(&open_in_url(current, url), 512, false);
+                Some((shown, buttons.clone()))
+            }
+            _ => None,
         };
         self.host.paint(|ui| {
             egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
@@ -180,6 +227,29 @@ impl WebPopover {
                     if ui.put(r, egui::Button::new(t.as_str())).clicked() {
                         act = Act::OpenInBrowser;
                     }
+                } else if let Some((shown_url, buttons)) = &browser_bar {
+                    let bar_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(ui.available_width(), BROWSER_BAR_HEIGHT as f32));
+                    ui.allocate_ui_with_layout(bar_rect.size(), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add_space(crate::web_popover::BUTTON_MARGIN as f32);
+                        if ui.button("\u{00d7}").on_hover_text("Close preview").clicked() {
+                            act = Act::Close;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(crate::web_popover::BUTTON_MARGIN as f32);
+                            for b in buttons {
+                                if ui.button(b.title()).clicked() {
+                                    act = match b {
+                                        OpenButton::OpenInWindow => Act::OpenInWindow,
+                                        OpenButton::OpenInTab | OpenButton::OpenInTermurionBrowser => Act::OpenInTab,
+                                        OpenButton::OpenInExternalBrowser(_) => Act::OpenInBrowser,
+                                    };
+                                }
+                            }
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                ui.add(egui::Label::new(egui::RichText::new(shown_url).small().color(ui.visuals().weak_text_color())).truncate());
+                            });
+                        });
+                    });
                 }
             });
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {

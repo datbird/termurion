@@ -396,6 +396,7 @@ pub mod note_ui;
 pub mod git_log_ui;
 pub mod status_popover_ui;
 pub mod web_popover;
+pub mod quick_look_hover;
 pub mod web_replay;
 pub mod web_replay_ui;
 pub mod cmdinfo_ui;

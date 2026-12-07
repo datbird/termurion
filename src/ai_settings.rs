@@ -231,7 +231,9 @@ pub fn allowed(g: &Globals) -> bool {
 /// Import All) refuse, so none of them can bypass consent. The link scheme Always and Never
 /// lists (`link_scheme::stays_local`) are consent too: no file may open a scheme unasked (TWEAKS 6 review I2).
 pub fn guards_consent(key: &str) -> bool {
-    [ADMIN, ENABLE_AI, AI_COMPLETIONS, CONSENT, crate::ai_context::CONSENT_KEY].contains(&key) || PERMISSIONS.iter().any(|(k, _)| *k == key) || crate::link_scheme::stays_local(key)
+    [ADMIN, ENABLE_AI, AI_COMPLETIONS, CONSENT, crate::ai_context::CONSENT_KEY, crate::quick_look_hover::ALLOWS_ALL_KEY].contains(&key)
+        || PERMISSIONS.iter().any(|(k, _)| *k == key)
+        || crate::link_scheme::stays_local(key)
 }
 
 /// Whether Toggle Setting may flip this key: the consent switches (`guards_consent`) are never

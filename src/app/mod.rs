@@ -2233,6 +2233,14 @@ pub struct App {
     image_popover: Option<(PaneId, crate::status_popover_ui::ImagePopover)>,
     /// The HTML popover or Quick Look open now (app-wide, one at a time) and the session whose scope its bridge runs in (13x Task 3).
     web_popover: Option<(Option<PaneId>, crate::platform::browser::WebPopover)>,
+    /// Hover Quick Look interruption suppression flag (`true` until the user clicks inside the preview).
+    quick_look_suppress: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// True when the active `web_popover` was opened by hovering a link rather than deliberately.
+    quick_look_hover_opened: bool,
+    /// App-wide hover state machine for Quick Look on hover (not in `swap_live`).
+    ql_hover: crate::quick_look_hover::HoverState,
+    /// Per-domain offer tracker for unlisted hover domains (once per domain, not in `swap_live`).
+    ql_hover_offers: crate::quick_look_hover::OfferTracker,
     /// The hovered link or toast above a browser page (13x2 Task 5): one small popup, app-wide.
     browser_tip: Option<crate::browser_tip::TipWindow>,
     /// The newest hover or toast waiting for the next `web_tick` (it needs the event loop).
@@ -2747,6 +2755,7 @@ pub fn run() {
         exempt_map: Arc::new(std::sync::RwLock::new(toml::Table::new())),
         frame_settings: frame_settings::cell(&globals),
         progress_timeout_secs: globals.number("ProgressReportTimeout").unwrap_or(crate::progress::Timeout::DEFAULT_SECS),
+        ql_hover: crate::quick_look_hover::HoverState::from_globals(&globals),
         globals,
         workgroup_model,
         workgroups: Default::default(),
@@ -3442,6 +3451,9 @@ pub fn run() {
         text_popover: None,
         image_popover: None,
         web_popover: None,
+        quick_look_suppress: None,
+        quick_look_hover_opened: false,
+        ql_hover_offers: Default::default(),
         browser_tip: None,
         browser_tip_next: None,
         browser_tip_life: Default::default(),
@@ -4949,7 +4961,10 @@ impl App {
             self.image_popover = None;
         }
         if self.web_popover.as_ref().is_some_and(|(p, _)| *p == Some(id)) {
-            self.web_popover = None;
+            self.close_web_popover();
+        }
+        if self.ql_hover.open_pane() == Some(id) || self.ql_hover.cue().is_some_and(|c| c.pane == id) {
+            self.ql_hover.preview_closed();
         }
         self.browser_tip_drop(id);
         self.marks_pane_gone(id);
@@ -5475,6 +5490,7 @@ impl App {
         self.scripts_folder_changed();
         // WebUserAgent or BrowserPluginPathHint may have changed.
         self.web_settings_changed();
+        self.ql_hover.configure_from_globals(&self.globals);
         // The Theme may have changed: every window follows the forced mode (or Windows' again).
         self.apply_theme_everywhere();
         // The border settings, or the Theme, may have changed.
@@ -6147,6 +6163,13 @@ impl App {
         }
         if !outputs.is_empty() {
             self.state_debounce.mark(now);
+            if self.ql_hover.is_open() || self.ql_hover.next_deadline().is_some() || self.ql_hover.cue().is_some() {
+                self.ql_hover.content_changed();
+                let cur = self.ql_hover_target().map(|(_, _, c)| c);
+                if self.ql_hover.content_shifted(cur) {
+                    self.ql_hover_pointer_moved();
+                }
+            }
         }
         self.run_automatic_profile_switching();
         self.take_downloads();
@@ -6786,6 +6809,7 @@ impl App {
     }
 
     fn mouse_press(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) {
+        self.ql_hover.mouse_down();
         // The subclass's flag is taken for every press (a click on the tab bar or a status bar
         // that activated the window must not leave it for the next terminal click), and the
         // last click's hold ends; the terminal part applies it after every UI hit test (B6).
@@ -7290,6 +7314,7 @@ impl App {
         self.clip_move(x, y);
         self.inline_move(x, y);
         self.update_hover();
+        self.ql_hover_pointer_moved();
         self.update_block_hover();
         if !self.workgroups.is_empty() {
             let tip = self.workgroup_toolbar_tip(x, y);
@@ -7404,6 +7429,7 @@ impl App {
     }
 
     fn wheel(&mut self, delta: MouseScrollDelta) {
+        self.ql_hover.scrolled();
         // A line of the wheel is a cell of the pane under the pointer.
         let (cw, ch) = self.pointer_pane_cell();
         let scale = self.scale() as f64;
@@ -7638,7 +7664,12 @@ impl App {
                     let labels: Vec<(crate::find::Pos, String)> = shortcuts.map(|s| s.items.iter().map(|(l, m, _)| (m.start, l.clone())).collect()).unwrap_or_default();
                     // Find highlights show only while the find bar is open.
                     let matches = if labeled.is_empty() { self.finds.get(&id).filter(|f| f.open).map(|f| f.results.matches.as_slice()).unwrap_or_default() } else { labeled.as_slice() };
-                    let hover = self.hover.filter(|(h, _)| *h == id).map(|(_, m)| m);
+                    let hover = self.hover.filter(|(h, _)| *h == id).map(|(_, m)| m).or_else(|| {
+                        self.ql_hover
+                            .cue()
+                            .filter(|c| c.pane == id && self.globals.bool("EnableUnderlineSemanticHistoryOnCmdHover"))
+                            .map(|c| c.range)
+                    });
                     let notes: Vec<(crate::find::Match, Option<String>)> = self.note_cells(id).into_iter().map(|(m, _, t)| (m, t)).collect();
                     let bg_alpha = if see_through { alphas.iter().find(|(a, _)| *a == id).map_or(1.0, |(_, a)| *a) } else { 1.0 };
                     let opaque_colors = see_through && self.store.get(&p.profile).is_some_and(|pr| pr.bool("Only The Default BG Color Uses Transparency"));
@@ -7848,6 +7879,11 @@ impl App {
                 if let Some((_, text)) = self.hover_preview.as_ref().filter(|(h, _)| *h == id) {
                     let link = Rect { x: rect.x, y: self.cursor.1 - cell.1, w: rect.w, h: 2.0 * cell.1 };
                     scene::url_preview(&mut frame, text, rect, link, cell);
+                } else if !self.quick_look_hover_opened
+                    && let Some(cue) = self.ql_hover.cue().filter(|c| c.pane == id)
+                {
+                    let link = Rect { x: rect.x, y: self.cursor.1 - cell.1, w: rect.w, h: 2.0 * cell.1 };
+                    scene::url_preview(&mut frame, &cue.url, rect, link, cell);
                 }
                 self.draw_inline_progress(&mut frame, id, rect);
                 let rows_from = frame.at(rows_from);
@@ -8825,6 +8861,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.tips_became_active();
         } else if !active && self.app_active {
             self.ffm_became_inactive();
+            self.ql_hover_deactivated();
         }
         self.locale_focus(self.app_active, active);
         self.locale_tick();
@@ -8983,6 +9020,7 @@ impl ApplicationHandler<UserEvent> for App {
         let open_due = self.open_tick(event_loop);
         let jump_due = self.jump_list_tick();
         let command_due = self.command_click_tick();
+        let ql_hover_due = self.ql_hover_tick(event_loop);
         // Update and Tip of the Day deadlines wake no resident Termurion (the 13v1 merge).
         let (update_wake, tip_of_day_wake) = (update_app::idle_due(self.update_due, self.resident), update_app::idle_due(self.tip_due, self.resident));
         let hold_wake = update_app::hold_due(self.launched_at, Instant::now(), self.terminal_presented, self.scripts_alerts.iter().any(|a| update_app::launch_ask(&a.then)));
@@ -9001,7 +9039,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return event_loop.set_control_flow(flow);
             }
         }
-        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();
@@ -9151,6 +9189,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.fx_profiles_poll();
         }
         let unsaved_notice = if matches!(event, WindowEvent::RedrawRequested) && self.settings.as_ref().is_some_and(|s| s.id() == id) { self.prefs_unsaved(false) } else { None };
+        let runtime_ok = self.web_runtime() != crate::webhost::Runtime::Missing;
         for profiles in [false, true] {
             let slot = if profiles { &mut self.profiles_win } else { &mut self.settings };
             if !slot.as_ref().is_some_and(|s| s.id() == id) {
@@ -9177,6 +9216,7 @@ impl ApplicationHandler<UserEvent> for App {
                     win.show_remembered = self.show_remembered;
                     win.window_exists = window_exists;
                     win.ui_element_now = self.ui_element_now;
+                    win.quick_look_runtime_ok = runtime_ok;
                     win.unsaved = unsaved_notice.filter(|_| win.edit_session.is_none());
                     // The installed fonts are listed once, for the Text tab's font menus.
                     if win.fonts.is_empty()
@@ -9218,6 +9258,8 @@ impl ApplicationHandler<UserEvent> for App {
                     let locale = slot.as_mut().and_then(|s| s.locale_pick.take());
                     // Edit Session's Copy Current Settings to Selected Profile, after its question.
                     let copy = slot.as_mut().and_then(|s| s.copy_request.take());
+                    // Pointer > Quick Look Configure's allow-all toggle needs OS auth when turned on.
+                    let ql_allow_all = slot.as_mut().and_then(|s| s.quick_look_allow_all.take());
                     // The dynamic profile warning's Mark as Rewritable and Reveal in Explorer.
                     let dynamic = slot.as_mut().and_then(|s| s.dynamic_request.take());
                     // "Edit Profiles\u{2026}" opens the Settings window, which needs the event loop.
@@ -9260,6 +9302,9 @@ impl ApplicationHandler<UserEvent> for App {
                         }
                     // Settings > General > AI's discovery requests (ruling R12ab-3).
                     self.drain_ai_requests(event_loop);
+                    if let Some(wants_on) = ql_allow_all {
+                        self.quick_look_allow_all_requested(wants_on);
+                    }
                 }
                 other => {
                     slot.as_mut().unwrap().event(&other);
@@ -9390,6 +9435,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
                 self.update_hover();
+                self.ql_hover_modifiers_changed();
                 // Cycle Tabs ends when the chord's modifiers come up.
                 if let Some(c) = self.mru_mods
                     && !((c.ctrl && self.mods.ctrl) || (c.alt && self.mods.alt) || (c.cmd && self.mods.cmd)) {
@@ -9410,6 +9456,9 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(id) = focused.filter(|_| event.state == ElementState::Pressed && !labels_ui::is_modifier_key(&event.logical_key)) {
                     self.frustration(id, |d| d.key());
                 }
+                if event.state == ElementState::Pressed && !labels_ui::is_modifier_key(&event.logical_key) {
+                    self.ql_hover.key_down();
+                }
             }
             // The pointer entered this window: focus follows mouse decides when it first
             // reaches a terminal pane (`mouse_move`), not over the chrome.
@@ -9426,6 +9475,7 @@ impl ApplicationHandler<UserEvent> for App {
                 if composer || tab || wg_tip {
                     self.redraw();
                 }
+                self.ql_hover_cursor_left();
             }
             WindowEvent::CursorMoved { position, .. } => self.mouse_move(position.x as f32, position.y as f32),
             WindowEvent::MouseInput { state: ElementState::Pressed, button, .. } => {
@@ -10021,6 +10071,7 @@ impl App {
         if !f && step == crate::webhost::FocusStep::Normal {
             // The app is no longer in front: no link tip stays over another program.
             self.browser_tip_clear_all();
+            self.ql_hover_deactivated();
         }
         self.apply_focus(step, f, id);
         // The window in front hands its menu bar to the screen (macOS keeps one bar; elsewhere a no-op).

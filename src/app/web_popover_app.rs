@@ -13,7 +13,7 @@ use crate::expr::{Failure, Value};
 use crate::script_eval::Timeout;
 use crate::platform::browser::{self as popover_host, WebPopover};
 use crate::web_popover::{self, Act, Kind};
-use crate::webhost::{self, Event, Runtime, Store, ViewId};
+use crate::webhost::{self, Event, Runtime, ViewId};
 use crate::platform::browser::WebView;
 
 /// How long a popover waits for its environment before it gives up.
@@ -100,16 +100,46 @@ impl App {
     /// Opens a popover (replacing any open one) of `kind` at `size` points with its bottom
     /// centered on `at` (screen pixels). `pane` is the session whose scope the bridge runs in.
     pub(super) fn open_web_popover(&mut self, pane: Option<PaneId>, kind: Kind, size: (f64, f64), at: (f64, f64), event_loop: &ActiveEventLoop) {
-        self.web_popover = None;
+        self.open_web_popover_with_focus(pane, kind, size, at, true, event_loop);
+    }
+
+    fn open_web_popover_with_focus(&mut self, pane: Option<PaneId>, kind: Kind, size: (f64, f64), at: (f64, f64), focus: bool, event_loop: &ActiveEventLoop) {
+        self.close_web_popover();
         self.text_popover = None;
         let work = self.monitor_rects().map(|(w, _)| w);
         let scale = f64::from(self.scale());
         let Some(g) = self.gpu.as_ref() else { return };
         let size = web_popover::content_size(&kind, size, work, scale, f64::from(g.win.max_texture_side()));
-        match WebPopover::open(event_loop, &g.shared(), kind, size, at, work) {
+        match WebPopover::open(event_loop, &g.shared(), kind, size, at, work, focus) {
             Ok(p) => self.web_popover = Some((pane, p)),
-            Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
+            Err(e) => {
+                self.quick_look_suppress = None;
+                self.quick_look_hover_opened = false;
+                self.banners.set("window", format!("Could not open the window: {e}"));
+            }
         }
+    }
+
+    pub(super) fn close_web_popover(&mut self) {
+        self.web_popover = None;
+        self.quick_look_suppress = None;
+        if std::mem::take(&mut self.quick_look_hover_opened) {
+            self.ql_hover.preview_closed();
+            self.redraw();
+        }
+    }
+
+    fn quick_look_open_buttons(&self) -> Vec<web_popover::OpenButton> {
+        let (allowed, _) = self.browser_gate();
+        let links_in_builtin = allowed && self.saved_choice(crate::browser::OPEN_LINKS_ID) == Some(1);
+        let ext_name = popover_host::default_browser_name();
+        web_popover::open_buttons(
+            links_in_builtin,
+            false,
+            ext_name.as_deref(),
+            self.globals.bool("BrowserProfiles"),
+            crate::platform::browser::available().is_ok() && self.web_runtime() != Runtime::Missing,
+        )
     }
 
     /// Quick Look of `url` (`ARC:976-994`) at `at` (screen pixels). Without the runtime, or for a
@@ -129,8 +159,49 @@ impl App {
             }
             return;
         }
-        let kind = Kind::QuickLook { url, browser: popover_host::default_browser_name() };
+        let kind = match web_popover::engine_selector(self.globals.bool(crate::quick_look_hover::USES_BROWSER_ENGINE_KEY), self.browser_gate().0) {
+            web_popover::QuickLookEngine::Legacy => Kind::QuickLook { url, browser: popover_host::default_browser_name() },
+            web_popover::QuickLookEngine::Browser => Kind::BrowserQuickLook { url, hover: false, buttons: self.quick_look_open_buttons() },
+        };
         self.open_web_popover(None, kind, web_popover::QUICK_LOOK_SIZE, at, event_loop);
+    }
+
+    /// Opens a hover-triggered Quick Look preview (always InPrivate, non-focus-stealing,
+    /// suppressed until clicked). Returns false if a deliberate preview is open or refused.
+    pub(super) fn quick_look_hover_open(&mut self, pane: PaneId, url: &str, at: (f64, f64), event_loop: &ActiveEventLoop) -> bool {
+        if self.web_runtime() == Runtime::Missing || !self.app_active {
+            return false;
+        }
+        if self.web_popover.is_some() && !self.quick_look_hover_opened {
+            return false;
+        }
+        let Some(url) = web_popover::quick_look_target(url) else { return false };
+        let allowlist = crate::quick_look_hover::Allowlist::from_globals(&self.globals);
+        if !allowlist.allows(&url) {
+            return false;
+        }
+        let suppress = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let kind = Kind::BrowserQuickLook { url, hover: true, buttons: self.quick_look_open_buttons() };
+        self.open_web_popover_with_focus(Some(pane), kind, web_popover::QUICK_LOOK_SIZE, at, false, event_loop);
+        if self.web_popover.is_some() {
+            self.quick_look_suppress = Some(suppress);
+            self.quick_look_hover_opened = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn quick_look_user_interacted(&mut self) {
+        if let Some(flag) = &self.quick_look_suppress {
+            flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some((_, p)) = &self.web_popover
+            && let Some(v) = p.view()
+        {
+            v.allow_script_dialogs();
+        }
+        self.ql_hover.preview_clicked();
     }
 
     /// The pointer in screen pixels.
@@ -144,7 +215,7 @@ impl App {
     pub(super) fn web_popover_tick(&mut self) {
         let Some((_, p)) = self.web_popover.as_mut() else { return };
         if p.lost_foreground() {
-            self.web_popover = None;
+            self.close_web_popover();
             return;
         }
         if p.has_view() {
@@ -153,7 +224,7 @@ impl App {
         if p.age() > VIEW_WAIT {
             crate::dlog!("webhost: a popover's web view did not start in time");
             self.banners.set("window", "The WebView2 Runtime did not start the popover.");
-            self.web_popover = None;
+            self.close_web_popover();
             return;
         }
         let Some(hwnd) = p.hwnd() else { return };
@@ -161,11 +232,18 @@ impl App {
         let bounds = webhost::physical_bounds(p.web_rect());
         let id = self.next_view_id();
         let sink = self.web_envs.sink();
+        let ua = self.globals.string("WebUserAgent");
         let setup = match &kind {
             Kind::Html { .. } => popover_host::html_setup(),
-            Kind::QuickLook { .. } => popover_host::quick_look_setup(&self.globals.string("WebUserAgent")),
+            Kind::QuickLook { .. } => popover_host::quick_look_setup(&ua),
+            Kind::BrowserQuickLook { hover: false, .. } => popover_host::browser_quick_look_setup(&ua),
+            Kind::BrowserQuickLook { hover: true, .. } => popover_host::hover_quick_look_setup(
+                &ua,
+                crate::quick_look_hover::Allowlist::from_globals(&self.globals),
+                self.quick_look_suppress.clone().unwrap_or_else(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true))),
+            ),
         };
-        let Some(env) = self.web_env(Store::Default) else { return };
+        let Some(env) = self.web_env(web_popover::popover_store(&kind)) else { return };
         let view = WebView::create(env, hwnd, id, bounds, setup, sink);
         // A script's HTML is served by the host's one function on Termurion's own origin, never loaded
         // with NavigateToString; Quick Look is the page the person pointed at.
@@ -177,11 +255,11 @@ impl App {
                     served = Some(doc);
                 }
                 Err(_) => {
-                    self.web_popover = None;
+                    self.close_web_popover();
                     return;
                 }
             },
-            Kind::QuickLook { url, .. } => view.navigate(url),
+            Kind::QuickLook { url, .. } | Kind::BrowserQuickLook { url, .. } => view.navigate(url),
         }
         if let Some((_, p)) = self.web_popover.as_mut() {
             p.attach(view, id);
@@ -194,14 +272,30 @@ impl App {
 
     /// Events of the popover's window. False for other windows.
     pub(super) fn web_popover_event(&mut self, window: WindowId, event: &WindowEvent) -> bool {
-        let Some((_, p)) = self.web_popover.as_mut().filter(|(_, p)| p.id() == window) else { return false };
-        match p.event(event) {
+        let Some((pane, p)) = self.web_popover.as_mut().filter(|(_, p)| p.id() == window) else { return false };
+        let pane = *pane;
+        let act = p.event(event);
+        let target = p.open_in_target();
+        let rect = p.screen_rect();
+        match act {
             Act::Keep => {}
-            Act::Close => self.web_popover = None,
+            Act::Close => self.close_web_popover(),
+            Act::PointerEntered => self.ql_hover.pointer_entered_preview(),
+            Act::PointerLeft => {
+                let still_inside = rect.is_some_and(|(l, t, r, b)| {
+                    super::mouse_ui::pointer_screen().is_some_and(|(px, py)| px >= l as f64 && px <= r as f64 && py >= t as f64 && py <= b as f64)
+                });
+                if still_inside {
+                    self.ql_hover.pointer_entered_preview();
+                } else {
+                    self.ql_hover.pointer_left_preview(Instant::now(), false);
+                }
+            }
+            Act::Interacted => self.quick_look_user_interacted(),
             Act::OpenInBrowser => {
                 // Judged again, by the one judge: what the view says now reaches the shell only as
                 // http or https (`guard_open`), and only for a person's click.
-                if let Some(target) = p.open_in_target().filter(|t| web_popover::quick_look_scheme_ok(t)) {
+                if let Some(target) = target.filter(|t| web_popover::quick_look_scheme_ok(t)) {
                     match external_uri_run(&target, true) {
                         ExternalRun::Open(t) => {
                             if let Err(e) = super::semantic_ui::shell_open(&t, false) {
@@ -213,6 +307,18 @@ impl App {
                     }
                 }
             }
+            Act::OpenInTab | Act::OpenInWindow => {
+                let style = if act == Act::OpenInWindow { crate::browser::Style::Window } else { crate::browser::Style::Tab };
+                if let Some(target) = target.and_then(|t| web_popover::quick_look_target(&t)) {
+                    if self.browser_gate().0 {
+                        self.open_url_in_browser(&target, style, pane);
+                    } else if let ExternalRun::Open(t) = external_uri_run(&target, true)
+                        && let Err(e) = super::semantic_ui::shell_open(&t, false)
+                    {
+                        self.banners.set("action", format!("Could not open {t}: {e}"));
+                    }
+                }
+            }
         }
         true
     }
@@ -221,7 +327,7 @@ impl App {
     fn web_popover_failed(&mut self) {
         crate::rlog!("webhost: a popover's web view failed");
         self.banners.set("window", "The popover's web view could not be shown.");
-        self.web_popover = None;
+        self.close_web_popover();
     }
 
     /// A popover view's event. True when the view is the popover's (the event is consumed).
@@ -243,29 +349,49 @@ impl App {
                 let n = e.len();
                 crate::dlog!("webhost: popover callback failed (error length {})", n);
             }
-            Event::Key { vk: 0x1B, .. } => self.web_popover = None,
+            Event::Key { vk: 0x1B, .. } => self.close_web_popover(),
             Event::Failed(..) => self.web_popover_failed(),
             // A process the runtime recovers on its own (a utility process) leaves the popover open.
             Event::ProcessFailed { kind, .. } if crate::webhost::failure_action(*kind) != crate::webhost::FailAction::Log => {
-                self.web_view_lost(Store::Default, *kind);
+                let store = web_popover::popover_store(p.kind());
+                self.web_view_lost(store, *kind);
                 self.web_popover_failed();
+            }
+            Event::Focus(_, true) => {
+                if p.is_foreground() {
+                    self.quick_look_user_interacted();
+                }
             }
             Event::Focus(_, false) => {
                 if p.lost_foreground() {
-                    self.web_popover = None;
+                    self.close_web_popover();
+                }
+            }
+            Event::NewWindow { url, .. } => {
+                let suppressed = self.quick_look_suppress.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+                if !suppressed
+                    && let Some(target) = web_popover::quick_look_target(url)
+                    && let Some(v) = p.view()
+                {
+                    v.navigate(&target);
                 }
             }
             // An external protocol, or a link the person clicked that the view refused: both are
             // opened only on a person's gesture and only through `guard_open`.
-            Event::ExternalUri { url, user, .. } | Event::Refused { url, user, .. } => match external_uri_run(url, *user) {
-                ExternalRun::Open(t) => {
-                    if let Err(e) = super::semantic_ui::shell_open(&t, false) {
-                        self.banners.set("action", format!("Could not open {t}: {e}"));
+            Event::ExternalUri { url, user, .. } | Event::Refused { url, user, .. } => {
+                let suppressed = self.quick_look_suppress.as_ref().is_some_and(|f| f.load(std::sync::atomic::Ordering::SeqCst));
+                if !suppressed {
+                    match external_uri_run(url, *user) {
+                        ExternalRun::Open(t) => {
+                            if let Err(e) = super::semantic_ui::shell_open(&t, false) {
+                                self.banners.set("action", format!("Could not open {t}: {e}"));
+                            }
+                        }
+                        ExternalRun::Notice(n) => self.banners.set("action", n),
+                        ExternalRun::Nothing => {}
                     }
                 }
-                ExternalRun::Notice(n) => self.banners.set("action", n),
-                ExternalRun::Nothing => {}
-            },
+            }
             _ => {}
         }
         true
@@ -309,6 +435,230 @@ impl App {
                 }
             }
         }
+    }
+
+    pub(super) fn quick_look_hover_bar(&mut self, _pane: PaneId, id: &str, button: Option<&str>) -> bool {
+        if id != crate::quick_look_hover::OFFER_BAR_ID {
+            return false;
+        }
+        match button {
+            Some(b) if b.starts_with("Allow ") => {
+                if let Some(domain) = b.strip_prefix("Allow ") {
+                    crate::quick_look_hover::Allowlist::save_domain(&mut self.globals, domain);
+                    self.globals_changed(true);
+                }
+            }
+            Some("Don\u{2019}t Ask Again") | Some("Don't Ask Again") => {
+                self.globals.set(crate::quick_look_hover::NEVER_OFFER_KEY, toml::Value::Boolean(true));
+                self.globals_changed(true);
+            }
+            _ => {}
+        }
+        true
+    }
+
+    pub(super) fn ql_hover_pointer_moved(&mut self) {
+        use crate::quick_look_hover::{HoverMode, ImmediateLookup};
+        if self.ql_hover.mode() == HoverMode::Off && !self.ql_hover.is_open() {
+            return;
+        }
+        let target = self.ql_hover_target();
+        let mods = self.pointer_mods();
+        let window_active = self.focused && self.app_active;
+        let has_deliberate = self.web_popover.is_some() && !self.quick_look_hover_opened;
+        let before_cue = self.ql_hover.cue().cloned();
+        let instant = Instant::now();
+        // Split borrow: look up OSC 8 hyperlink only if needed.
+        let lookup = |pane: PaneId, cursor: (f32, f32)| -> ImmediateLookup {
+            let Some(tab) = self.tabs.get(self.active) else { return ImmediateLookup::NoLink { range: None } };
+            let Some((_, rect)) = self.visible(tab).into_iter().find(|(id, _)| *id == pane) else {
+                return ImmediateLookup::NoLink { range: None };
+            };
+            let (col, row, _) = self.cell_at(pane, rect, cursor.0, cursor.1);
+            let point = self.grid_point(pane, col, row);
+            let Some(p) = self.panes.get(&pane) else { return ImmediateLookup::NoLink { range: None } };
+            let screen = p.screen();
+            let grid = screen.term().grid();
+            let Some(link) = grid[point].hyperlink() else {
+                return if self.ql_hover.includes_plain_text_urls() {
+                    ImmediateLookup::Unknown
+                } else {
+                    ImmediateLookup::NoLink { range: None }
+                };
+            };
+            let range = osc8_match(&screen, point, link.id());
+            match web_popover::quick_look_target(link.uri()) {
+                Some(url) => ImmediateLookup::Link { url, range },
+                None => ImmediateLookup::NoLink { range: Some(range) },
+            }
+        };
+        let imm = if let Some((p, pt, _)) = target { lookup(p, pt) } else { ImmediateLookup::NoLink { range: None } };
+        self.ql_hover.pointer_moved(instant, target, mods.cmd, mods.alt, window_active, has_deliberate, |_, _| imm);
+        if self.ql_hover.cue() != before_cue.as_ref() {
+            self.redraw();
+        }
+    }
+
+    pub(super) fn ql_hover_modifiers_changed(&mut self) {
+        use crate::quick_look_hover::HoverMode;
+        if self.ql_hover.mode() == HoverMode::Off && !self.ql_hover.is_open() {
+            return;
+        }
+        let mods = self.pointer_mods();
+        self.ql_hover.modifiers_changed(mods.cmd, mods.alt);
+        if self.ql_hover.mode() == HoverMode::CommandHover && mods.cmd && !mods.alt {
+            self.ql_hover_pointer_moved();
+        }
+    }
+
+    pub(super) fn ql_hover_cursor_left(&mut self) {
+        if !self.ql_hover.is_open() && self.ql_hover.next_deadline().is_none() && self.ql_hover.cue().is_none() {
+            return;
+        }
+        let in_popover = self.web_popover.as_ref().and_then(|(_, p)| p.screen_rect()).is_some_and(|(l, t, r, b)| {
+            super::mouse_ui::pointer_screen().is_some_and(|(px, py)| px >= l as f64 && px <= r as f64 && py >= t as f64 && py <= b as f64)
+        });
+        if in_popover {
+            self.ql_hover.pointer_entered_preview();
+        } else {
+            self.ql_hover.pointer_left_preview(Instant::now(), false);
+            self.ql_hover.deactivated();
+            self.redraw();
+        }
+    }
+
+    pub(super) fn ql_hover_deactivated(&mut self) {
+        let in_popover = self.web_popover.as_ref().is_some_and(|(_, p)| p.is_foreground());
+        if in_popover {
+            return;
+        }
+        let before = self.ql_hover.cue().is_some();
+        if let Some(crate::quick_look_hover::HoverEvent::ClosePreview) = self.ql_hover.deactivated() {
+            self.close_web_popover();
+        } else if before {
+            self.redraw();
+        }
+    }
+
+    pub(super) fn ql_hover_tick(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant> {
+        use crate::quick_look_hover::{HoverEvent, OFFER_BAR_ID, NEVER_OFFER_KEY};
+        if self.ql_hover.next_deadline().is_none() {
+            return None;
+        }
+        let before_cue = self.ql_hover.cue().cloned();
+        let events = self.ql_hover.tick(Instant::now());
+        for ev in events {
+            self.handle_ql_hover_event(ev, event_loop);
+        }
+        if self.ql_hover.cue() != before_cue.as_ref() {
+            self.redraw();
+        }
+        let _ = (OFFER_BAR_ID, NEVER_OFFER_KEY, HoverEvent::ClosePreview);
+        self.ql_hover.next_deadline()
+    }
+
+    fn handle_ql_hover_event(&mut self, ev: crate::quick_look_hover::HoverEvent, event_loop: &ActiveEventLoop) {
+        use crate::quick_look_hover::{HoverEvent, NEVER_OFFER_KEY, OFFER_BAR_ID};
+        match ev {
+            HoverEvent::NeedResolve { pane, point, for_cue, generation } => {
+                let (url, range) = self.ql_full_resolve(pane, point);
+                if let Some(next_ev) = self.ql_hover.finish_resolve(generation, pane, point, for_cue, url, range) {
+                    self.handle_ql_hover_event(next_ev, event_loop);
+                }
+            }
+            HoverEvent::OpenPreview { pane, url, point, range } => {
+                let origin = self.gpu.as_ref().and_then(|g| g.window.inner_position().ok()).unwrap_or_default();
+                let at = (f64::from(origin.x) + f64::from(point.0), f64::from(origin.y) + f64::from(point.1));
+                if self.quick_look_hover_open(pane, &url, at, event_loop) {
+                    self.ql_hover.mark_preview_opened(pane, url, range);
+                }
+            }
+            HoverEvent::ClosePreview => {
+                let in_popover = self.web_popover.as_ref().and_then(|(_, p)| p.screen_rect()).is_some_and(|(l, t, r, b)| {
+                    super::mouse_ui::pointer_screen().is_some_and(|(px, py)| px >= l as f64 && px <= r as f64 && py >= t as f64 && py <= b as f64)
+                });
+                if in_popover {
+                    self.ql_hover.pointer_entered_preview();
+                } else {
+                    self.close_web_popover();
+                }
+            }
+            HoverEvent::DeclinedLink { pane, url } => {
+                if let Some(domain) = self.ql_hover_offers.should_offer(&url, self.globals.bool(NEVER_OFFER_KEY)) {
+                    let msg = format!("Links to {domain} don\u{2019}t preview on hover because it isn\u{2019}t one of your allowed domains.");
+                    let allow = format!("Allow {domain}");
+                    self.ask(pane, OFFER_BAR_ID, &msg, &[&allow, "Don\u{2019}t Ask Again"], true);
+                }
+            }
+        }
+    }
+
+    pub(super) fn ql_hover_target(&self) -> Option<(PaneId, (f32, f32), crate::quick_look_hover::HoverCell)> {
+        if !matches!(self.drag, Drag::None) {
+            return None;
+        }
+        let (x, y) = self.cursor;
+        let (pane, rect) = self.pane_at(x, y)?;
+        if self.is_browser_pane(pane) {
+            return None;
+        }
+        let (col, row, _) = self.cell_at(pane, rect, x, y);
+        let point = self.grid_point(pane, col, row);
+        let alt_screen = self.panes.get(&pane).is_some_and(|p| p.screen().alt_screen());
+        Some((pane, (x, y), crate::quick_look_hover::HoverCell { pane, line: point.line.0, col: point.column.0, alt_screen }))
+    }
+
+    fn ql_full_resolve(&self, pane: PaneId, cursor: (f32, f32)) -> (Option<String>, Option<crate::find::Match>) {
+        let Some(tab) = self.tabs.get(self.active) else { return (None, None) };
+        let Some((_, rect)) = self.visible(tab).into_iter().find(|(id, _)| *id == pane) else {
+            return (None, None);
+        };
+        let (col, row, _) = self.cell_at(pane, rect, cursor.0, cursor.1);
+        let point = self.grid_point(pane, col, row);
+        let Some((_, target, cells)) = self.target_at(pane, point) else {
+            return (None, None);
+        };
+        let (is_osc8, raw) = match &target {
+            crate::semantic::Target::Link(u) => (true, u.as_str()),
+            crate::semantic::Target::Url(u) => (false, u.as_str()),
+            _ => return (None, None),
+        };
+        if !crate::quick_look_hover::should_hover_preview(is_osc8, self.ql_hover.includes_plain_text_urls()) {
+            return (None, None);
+        }
+        match web_popover::quick_look_target(raw) {
+            Some(url) => (Some(url), Some(cells)),
+            None => (None, None),
+        }
+    }
+}
+
+fn osc8_match(screen: &crate::screen::Screen, point: alacritty_terminal::index::Point, link_id: &str) -> crate::find::Match {
+    use alacritty_terminal::grid::Dimensions;
+    let grid = screen.term().grid();
+    let cols = grid.columns();
+    let at = super::find_ui::to_pos(screen, point);
+    let mut start_col = point.column.0;
+    while start_col > 0 {
+        let prev = alacritty_terminal::index::Point::new(point.line, alacritty_terminal::index::Column(start_col - 1));
+        if grid[prev].hyperlink().is_some_and(|h| h.id() == link_id) {
+            start_col -= 1;
+        } else {
+            break;
+        }
+    }
+    let mut end_col = point.column.0;
+    while end_col + 1 < cols {
+        let next = alacritty_terminal::index::Point::new(point.line, alacritty_terminal::index::Column(end_col + 1));
+        if grid[next].hyperlink().is_some_and(|h| h.id() == link_id) {
+            end_col += 1;
+        } else {
+            break;
+        }
+    }
+    crate::find::Match {
+        start: crate::find::Pos { row: at.row, col: start_col },
+        end: crate::find::Pos { row: at.row, col: end_col },
     }
 }
 

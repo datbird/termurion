@@ -548,6 +548,10 @@ pub struct SettingsWindow {
     pub window_exists: bool,
     /// Effective UI-element state from `App::presence_tick`, used to force `ShowMenuBarItem`.
     pub ui_element_now: bool,
+    /// Set by Pointer > Quick Look Configure sheet when user toggles "Preview links to any domain on hover".
+    pub quick_look_allow_all: Option<bool>,
+    /// Whether WebView2 runtime is available on Windows (set by `App` before redraw).
+    pub quick_look_runtime_ok: bool,
 }
 
 /// What the dynamic profile warning asks of the app (its buttons).
@@ -735,6 +739,8 @@ impl SettingsWindow {
             list_init: false,
             window_exists: true,
             ui_element_now: false,
+            quick_look_allow_all: None,
+            quick_look_runtime_ok: false,
         })
     }
 
@@ -774,6 +780,10 @@ impl SettingsWindow {
 
     pub fn id(&self) -> WindowId {
         self.host.id()
+    }
+
+    pub fn hwnd(&self) -> Option<isize> {
+        self.host.hwnd()
     }
 
     /// A binding editor is waiting for a key press.
@@ -844,6 +854,8 @@ impl SettingsWindow {
         let mode = self.mode;
         let mut page = self.page;
         let keys = &mut self.keys;
+        keys.quick_look_runtime_ok = self.quick_look_runtime_ok;
+        let quick_look_allow_all = &mut self.quick_look_allow_all;
         let aps_warning = &mut self.aps_warning;
         keys.leader = crate::keystroke::parse(&globals.string("Leader"));
         let profiles: Vec<(String, String)> = store.profiles.iter().map(|p| (p.guid(), p.name())).collect();
@@ -1124,6 +1136,9 @@ impl SettingsWindow {
                             }
                             _ => settings_keys::pointer_page(ui, globals, keys, &profiles),
                         };
+                        if let Some(wants_on) = keys.quick_look_allow_all_ask.take() {
+                            *quick_look_allow_all = Some(wants_on);
+                        }
                         if changed {
                             edit = Edit::GlobalsChanged;
                         }

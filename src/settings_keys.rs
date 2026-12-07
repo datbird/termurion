@@ -372,6 +372,63 @@ pub struct KeysState {
     pub ask: Option<SheetWarning>,
     /// A binding whose save waits for the override warning's OK.
     held: Option<HeldKey>,
+    /// Pointer > General > Configure... Quick Look sheet state.
+    pub quick_look_sheet: Option<QuickLookSheet>,
+    /// Set when the user toggles "Preview links to any domain on hover"; `App` gates `true` behind OS auth.
+    pub quick_look_allow_all_ask: Option<bool>,
+    /// Whether the WebView2 runtime is present (Windows); set by `App` before redraw.
+    pub quick_look_runtime_ok: bool,
+}
+
+/// Modal sheet opened by Settings > Pointer > Configure... (`iTermQuickLookSettingsWindowController`).
+#[derive(Clone, Debug)]
+pub struct QuickLookSheet {
+    hover_delay_text: String,
+    auto_close_text: String,
+    selected_domain: Option<usize>,
+    editing_domain: Option<(usize, String)>,
+    add_domain_prompt: Option<String>,
+    invalid_domain_error: Option<String>,
+}
+
+impl QuickLookSheet {
+    pub fn from_globals(g: &Globals) -> Self {
+        let hover = g.number(crate::quick_look_hover::DELAY_KEY).unwrap_or(crate::quick_look_hover::DEFAULT_HOVER_DELAY);
+        let auto_close = g.number(crate::quick_look_hover::AUTO_CLOSE_DELAY_KEY).unwrap_or(crate::quick_look_hover::DEFAULT_AUTO_CLOSE_DELAY);
+        Self {
+            hover_delay_text: format_seconds(hover),
+            auto_close_text: format_seconds(auto_close),
+            selected_domain: None,
+            editing_domain: None,
+            add_domain_prompt: None,
+            invalid_domain_error: None,
+        }
+    }
+}
+
+fn format_seconds(v: f64) -> String {
+    let s = format!("{v:.3}");
+    let trimmed = s.trim_end_matches('0').trim_end_matches('.');
+    if trimmed.is_empty() || trimmed == "-0" { "0".to_string() } else { trimmed.to_string() }
+}
+
+fn parse_seconds(text: &str) -> Option<f64> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<f64>().ok().or_else(|| trimmed.replace(',', ".").parse::<f64>().ok()).filter(|v| v.is_finite())
+}
+
+fn store_seconds(g: &mut Globals, key: &str, text: &mut String, default: f64) -> bool {
+    let mut changed = false;
+    if let Some(secs) = parse_seconds(text) {
+        g.set(key, Value::Float(secs.max(0.0)));
+        changed = true;
+    }
+    let stored = g.number(key).unwrap_or(default);
+    *text = format_seconds(stored);
+    changed
 }
 
 /// A saved binding held for a warning: the editor and the profile Guid it belongs to (None for
@@ -2193,7 +2250,11 @@ pub fn pointer_page(ui: &mut egui::Ui, g: &mut Globals, st: &mut KeysState, prof
     egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
         ui.strong("General");
         for s in globals_in("General").into_iter().filter(|s| s.tab == "Pointer") {
-            changed |= global_control(ui, g, s, true);
+            if s.key == crate::quick_look_hover::MODE_KEY {
+                changed |= quick_look_hover_row(ui, g, st, s);
+            } else {
+                changed |= global_control(ui, g, s, true);
+            }
         }
         ui.add_space(8.0);
         ui.strong("Selection");
@@ -2227,6 +2288,9 @@ pub fn pointer_page(ui: &mut egui::Ui, g: &mut Globals, st: &mut KeysState, prof
             changed = true;
         }
     });
+    if st.quick_look_sheet.is_some() {
+        changed |= quick_look_sheet_ui(ui.ctx(), g, st);
+    }
     if let Some(e) = st.pointer_editor.as_mut() {
         match pointer_editor(ui.ctx(), e, profiles) {
             Outcome::Open => {}
@@ -2297,6 +2361,288 @@ pub fn profile_key_mappings(ui: &mut egui::Ui, p: &mut Profile, st: &mut KeysSta
     }
     if changed {
         p.set("Keyboard Map", Value::Table(map));
+    }
+    changed
+}
+
+fn quick_look_hover_row(ui: &mut egui::Ui, g: &mut Globals, st: &mut KeysState, s: &Setting) -> bool {
+    let mut changed = false;
+    let label_for = |val: i64| -> String {
+        match val {
+            1 => "Hover".to_string(),
+            2 => crate::shortcut_key::mode().show("Win + Hover"),
+            _ => "Off".to_string(),
+        }
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(&s.label);
+        let now = g.int(&s.key);
+        let combo = egui::ComboBox::from_id_salt(&s.key).selected_text(label_for(now)).show_ui(ui, |ui| {
+            for val in [0i64, 1, 2] {
+                if ui.selectable_label(now == val, label_for(val)).clicked() {
+                    g.set(&s.key, Value::Integer(val));
+                    changed = true;
+                }
+            }
+        });
+        if indicate_non_default() && !global_is_default(g, s) {
+            non_default_bar(ui, combo.response.rect, ui.is_enabled());
+        }
+        if ui
+            .button("Configure\u{2026}")
+            .on_hover_text("Web Quick Look, hover timing, and the domains that may be previewed on hover.")
+            .clicked()
+        {
+            st.quick_look_sheet = Some(QuickLookSheet::from_globals(g));
+        }
+    });
+    changed
+}
+
+fn quick_look_sheet_ui(ctx: &egui::Context, g: &mut Globals, st: &mut KeysState) -> bool {
+    use crate::quick_look_hover::{
+        ALLOWLIST_KEY, ALLOWS_ALL_KEY, AUTO_CLOSE_DELAY_KEY, Allowlist, DEFAULT_AUTO_CLOSE_DELAY, DEFAULT_HOVER_DELAY, DELAY_KEY, PLAIN_TEXT_URLS_KEY,
+        USES_BROWSER_ENGINE_KEY,
+    };
+    let mut changed = false;
+    let mut close_sheet = false;
+    let Some(sheet) = st.quick_look_sheet.as_mut() else {
+        return false;
+    };
+    let browser_avail = crate::platform::browser::available().map_err(|e| e.to_string());
+    let avail_ok = browser_avail.is_ok();
+    let mut engine_on = g.bool(USES_BROWSER_ENGINE_KEY);
+    let browser_profiles = g.bool("BrowserProfiles");
+    let note = if let Some(msg) = crate::web_popover::engine_row_note(browser_avail, browser_profiles, engine_on) {
+        Some(msg)
+    } else if avail_ok && engine_on && browser_profiles && !st.quick_look_runtime_ok {
+        Some("Browser Plugin not installed; using the basic preview.".to_string())
+    } else {
+        None
+    };
+
+    egui::Window::new("Quick Look")
+        .collapsible(false)
+        .resizable(false)
+        .default_width(560.0)
+        .show(ctx, |ui| {
+            ui.set_width(540.0);
+            ui.add_enabled_ui(avail_ok, |ui| {
+                let r = ui
+                    .checkbox(&mut engine_on, "Use the Termurion browser engine for web previews")
+                    .on_hover_text("Requires the Termurion Browser Plugin. Previews you open with force press or the context menu then share sign-ins with the built-in browser, and sign-in pop-ups work. Previews opened by hovering never use your sign-ins.");
+                if r.changed() {
+                    g.set(USES_BROWSER_ENGINE_KEY, Value::Boolean(engine_on));
+                    changed = true;
+                }
+            });
+            if let Some(note_text) = &note {
+                ui.label(egui::RichText::new(note_text).small().color(ui.visuals().weak_text_color()));
+            }
+            ui.add_space(10.0);
+            ui.strong("Previews on Hover");
+            ui.add_space(4.0);
+
+            let auto_close = g.number(AUTO_CLOSE_DELAY_KEY).unwrap_or(DEFAULT_AUTO_CLOSE_DELAY);
+            let mut never_close = auto_close <= 0.0;
+            egui::Grid::new("quick-look-hover-timing").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+                ui.label("Open after resting on a link for:");
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut sheet.hover_delay_text).desired_width(60.0));
+                    if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                        changed |= store_seconds(g, DELAY_KEY, &mut sheet.hover_delay_text, DEFAULT_HOVER_DELAY);
+                    }
+                    ui.label("seconds");
+                });
+                ui.end_row();
+
+                ui.label("Close after the pointer leaves for:");
+                ui.horizontal(|ui| {
+                    ui.add_enabled_ui(!never_close, |ui| {
+                        let r = ui.add(egui::TextEdit::singleline(&mut sheet.auto_close_text).desired_width(60.0));
+                        if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                            changed |= store_seconds(g, AUTO_CLOSE_DELAY_KEY, &mut sheet.auto_close_text, DEFAULT_AUTO_CLOSE_DELAY);
+                        }
+                    });
+                    ui.label("seconds");
+                    if ui.checkbox(&mut never_close, "Never").changed() {
+                        let next = if never_close { 0.0 } else { DEFAULT_AUTO_CLOSE_DELAY };
+                        g.set(AUTO_CLOSE_DELAY_KEY, Value::Float(next));
+                        sheet.auto_close_text = format_seconds(next);
+                        changed = true;
+                    }
+                });
+                ui.end_row();
+            });
+
+            ui.add_space(6.0);
+            let mut plain_urls = g.bool(PLAIN_TEXT_URLS_KEY);
+            if ui
+                .checkbox(&mut plain_urls, "Also preview web addresses that aren\u{2019}t hyperlinks")
+                .on_hover_text("When off, hovering previews only hyperlinks that programs add to their output. Force press and the context menu preview any web address.")
+                .changed()
+            {
+                g.set(PLAIN_TEXT_URLS_KEY, Value::Boolean(plain_urls));
+                changed = true;
+            }
+
+            ui.add_space(10.0);
+            ui.add(egui::Label::new("Hovering previews only links to these domains and their subdomains. A hover preview never sends your cookies, and until you click into it, it can\u{2019}t leave these domains.").wrap());
+            ui.add_space(4.0);
+
+            let allows_all = g.bool(ALLOWS_ALL_KEY);
+            let mut domains = Allowlist::saved_domains(g);
+            let mut commit_edit: Option<(usize, String)> = None;
+            let mut cancel_edit = false;
+            ui.add_enabled_ui(!allows_all, |ui| {
+                ui.group(|ui| {
+                    ui.label(egui::RichText::new("Domain").strong());
+                    ui.separator();
+                    egui::ScrollArea::vertical().id_salt("ql-domains-scroll").max_height(140.0).min_scrolled_height(140.0).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        for (idx, domain) in domains.iter().enumerate() {
+                            if let Some((edit_idx, text)) = sheet.editing_domain.as_mut().filter(|(i, _)| *i == idx) {
+                                let r = ui.add(egui::TextEdit::singleline(text).desired_width(ui.available_width()));
+                                if r.lost_focus() || (r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
+                                    commit_edit = Some((*edit_idx, text.clone()));
+                                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                    cancel_edit = true;
+                                }
+                            } else {
+                                let selected = sheet.selected_domain == Some(idx);
+                                let row = ui.selectable_label(selected, domain);
+                                if row.clicked() {
+                                    sheet.selected_domain = Some(idx);
+                                }
+                                if row.double_clicked() {
+                                    sheet.editing_domain = Some((idx, domain.clone()));
+                                }
+                            }
+                        }
+                    });
+                });
+                if cancel_edit {
+                    sheet.editing_domain = None;
+                }
+                if let Some((idx, new_val)) = commit_edit {
+                    sheet.editing_domain = None;
+                    if idx < domains.len() {
+                        match Allowlist::normalized_entry(&new_val) {
+                            None => {
+                                sheet.invalid_domain_error = Some(format!("\u{201c}{new_val}\u{201d} is not a domain. Enter one like github.com."));
+                            }
+                            Some(norm) if norm == domains[idx] => {}
+                            Some(norm) => {
+                                if domains.contains(&norm) {
+                                    domains.remove(idx);
+                                    sheet.selected_domain = None;
+                                } else {
+                                    domains[idx] = norm;
+                                }
+                                g.set(ALLOWLIST_KEY, Value::Array(domains.iter().cloned().map(Value::String).collect()));
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("+").on_hover_text("Add").clicked() {
+                        sheet.add_domain_prompt = Some(String::new());
+                    }
+                    let has_sel = sheet.selected_domain.is_some_and(|i| i < domains.len());
+                    if ui.add_enabled(has_sel, egui::Button::new("-")).on_hover_text("Remove").clicked()
+                        && let Some(idx) = sheet.selected_domain.take()
+                        && idx < domains.len()
+                    {
+                        domains.remove(idx);
+                        g.set(ALLOWLIST_KEY, Value::Array(domains.iter().cloned().map(Value::String).collect()));
+                        changed = true;
+                    }
+                });
+            });
+
+            ui.add_space(8.0);
+            let mut allow_all_ui = allows_all;
+            if ui.checkbox(&mut allow_all_ui, "Preview links to any domain on hover").changed() {
+                // Turning this on requires OS authentication in App; never flip to true here.
+                st.quick_look_allow_all_ask = Some(allow_all_ui);
+            }
+            ui.add(egui::Label::new(egui::RichText::new("Any program that prints a link could then make Termurion load it when you rest the pointer on it. Turning this on needs an administrator password. Local network addresses must still be listed.").small().color(ui.visuals().weak_text_color())).wrap());
+
+            ui.add_space(10.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("Done").clicked() {
+                    changed |= store_seconds(g, DELAY_KEY, &mut sheet.hover_delay_text, DEFAULT_HOVER_DELAY);
+                    if g.number(AUTO_CLOSE_DELAY_KEY).unwrap_or(DEFAULT_AUTO_CLOSE_DELAY) > 0.0 {
+                        changed |= store_seconds(g, AUTO_CLOSE_DELAY_KEY, &mut sheet.auto_close_text, DEFAULT_AUTO_CLOSE_DELAY);
+                    }
+                    close_sheet = true;
+                }
+            });
+        });
+
+    if let Some(input) = sheet.add_domain_prompt.as_mut() {
+        let mut close_add = false;
+        let mut submit_add = false;
+        egui::Window::new("Preview a Domain on Hover")
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new("Enter a domain, such as github.com. Links to it and its subdomains will preview when you rest the pointer on them.").wrap());
+                ui.add_space(6.0);
+                let r = ui.add(egui::TextEdit::singleline(input).hint_text("github.com").desired_width(320.0));
+                if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit_add = true;
+                }
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Add").clicked() {
+                        submit_add = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        close_add = true;
+                    }
+                });
+            });
+        if submit_add {
+            let entered = sheet.add_domain_prompt.take().unwrap_or_default();
+            match Allowlist::normalized_entry(&entered) {
+                Some(domain) => {
+                    if Allowlist::save_domain(g, &domain) {
+                        let saved = Allowlist::saved_domains(g);
+                        sheet.selected_domain = saved.iter().position(|d| d == &domain);
+                        changed = true;
+                    }
+                }
+                None => {
+                    sheet.invalid_domain_error = Some(format!("\u{201c}{entered}\u{201d} is not a domain. Enter one like github.com."));
+                }
+            }
+        } else if close_add {
+            sheet.add_domain_prompt = None;
+        }
+    }
+
+    if let Some(err) = sheet.invalid_domain_error.clone() {
+        let mut clear_err = false;
+        egui::Window::new("Quick Look Domain")
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(err);
+                ui.add_space(6.0);
+                if ui.button("OK").clicked() {
+                    clear_err = true;
+                }
+            });
+        if clear_err {
+            sheet.invalid_domain_error = None;
+        }
+    }
+
+    if close_sheet {
+        st.quick_look_sheet = None;
     }
     changed
 }
@@ -5442,5 +5788,33 @@ mod tests {
             assert_eq!(row.help, nw(help), "{key}");
             assert!(!row.optional_bool(), "{key}");
         }
+    }
+
+    #[test]
+    fn quick_look_sheet_seconds_and_allowlist_follow_iterm2() {
+        use crate::quick_look_hover::{ALLOWLIST_KEY, ALLOWS_ALL_KEY, AUTO_CLOSE_DELAY_KEY, Allowlist, DELAY_KEY};
+        let mut g = Globals::empty(std::path::Path::new("ql-sheet-test.toml"));
+        g.set(DELAY_KEY, Value::Float(0.5));
+        g.set(AUTO_CLOSE_DELAY_KEY, Value::Float(2.0));
+        let mut sheet = QuickLookSheet::from_globals(&g);
+        assert_eq!(sheet.hover_delay_text, "0.5");
+        assert_eq!(sheet.auto_close_text, "2");
+
+        sheet.hover_delay_text = "1.25".into();
+        assert!(store_seconds(&mut g, DELAY_KEY, &mut sheet.hover_delay_text, 0.75));
+        assert_eq!(g.number(DELAY_KEY), Some(1.25));
+
+        sheet.hover_delay_text = "-4".into();
+        assert!(store_seconds(&mut g, DELAY_KEY, &mut sheet.hover_delay_text, 0.75));
+        assert_eq!(g.number(DELAY_KEY), Some(0.0));
+
+        sheet.hover_delay_text = "soon".into();
+        assert!(!store_seconds(&mut g, DELAY_KEY, &mut sheet.hover_delay_text, 0.75));
+        assert_eq!(g.number(DELAY_KEY), Some(0.0));
+        assert_eq!(sheet.hover_delay_text, "0");
+
+        g.set(ALLOWLIST_KEY, Value::Array(vec![Value::String("github.com".into())]));
+        assert_eq!(Allowlist::saved_domains(&g), vec!["github.com"]);
+        assert!(!g.bool(ALLOWS_ALL_KEY));
     }
 }

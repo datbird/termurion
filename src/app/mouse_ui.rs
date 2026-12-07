@@ -732,7 +732,7 @@ fn find_takes_keys(f: &mut super::find_ui::FindState) {
 }
 
 /// The pointer's screen point as floats.
-fn pointer_screen() -> Option<(f64, f64)> {
+pub(super) fn pointer_screen() -> Option<(f64, f64)> {
     tab_drag_ui::cursor_screen().map(|(x, y)| (x as f64, y as f64))
 }
 

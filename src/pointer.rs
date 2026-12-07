@@ -57,7 +57,7 @@ pub fn arg(action: &str) -> Arg {
 pub fn status(b: &PointerBinding) -> Status {
     match b.action.as_str() {
         "kOpenTargetInBackgroundPointerAction" => Status::Partial("Asks the app not to take the focus; a browser may still come to the front."),
-        "kQuickLookAction" => Status::Partial("Opens the target with its default app, since Windows has no Quick Look."),
+        "kQuickLookAction" => Status::Partial("Previews web links in Quick Look when available; other targets open with their default app."),
         _ => Status::Done,
     }
 }

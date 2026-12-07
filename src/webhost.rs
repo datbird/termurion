@@ -844,7 +844,7 @@ pub fn private_host(url: &str) -> bool {
     host_is_private(host)
 }
 
-fn host_is_private(host: &str) -> bool {
+pub(crate) fn host_is_private(host: &str) -> bool {
     if host.contains('%') {
         return true;
     }
@@ -870,7 +870,7 @@ fn host_is_private(host: &str) -> bool {
         Some(None) => return true,
         None => {}
     }
-    !name.contains('.') || name == "localhost" || [".localhost", ".local", ".home.arpa"].iter().any(|s| name.ends_with(s))
+    !name.contains('.') || name == "localhost" || [".localhost", ".local", ".internal", ".home.arpa"].iter().any(|s| name.ends_with(s))
 }
 
 /// The WHATWG IPv4 parser: None when `host` is a domain (its last label is not a number), Some(None)
@@ -1623,6 +1623,9 @@ pub struct NavPolicy {
     /// The tree the person opened a file page in (set by the app at the commit): a click on a listing
     /// may go only inside it (13x8 Task 9 review I1).
     pub local_root: Option<crate::browser_pages::PageRoot>,
+    /// Hover Quick Look before the user clicks into the preview: main-frame navigations (redirects
+    /// included) may only go to hosts this allowlist permits.
+    pub hover_allowlist: Option<crate::quick_look_hover::Allowlist>,
 }
 
 /// The whole decision of the one NavigationStarting handler: true lets the navigation go, false
@@ -1632,6 +1635,13 @@ pub fn nav_verdict(info: &NavInfo, policy: &NavPolicy, file_ok: &dyn Fn(&str) ->
     // A model's load and each redirect of it never reach this computer or the local network (13x AI
     // browser tools final review I3); a refused one is never parked.
     if info.by_model && private_host(info.target) {
+        return false;
+    }
+    if let Some(allowlist) = &policy.hover_allowlist
+        && !info.by_termurion
+        && info.target != "about:blank"
+        && !allowlist.allows(info.target)
+    {
         return false;
     }
     if let Some(list) = &policy.allowed_schemes
@@ -2745,7 +2755,7 @@ mod tests {
     fn nav_verdict_guard_cancels_local_navigations_from_a_page() {
         let from_page = |target| NavInfo { target, source: Some("https://example.test/"), user: false, redirect: false, by_termurion: false, by_model: false };
         let yes = |_: &str| true;
-        let guarded = NavPolicy { guard_local_schemes: true, allowed_schemes: None, local_root: None };
+        let guarded = NavPolicy { guard_local_schemes: true, allowed_schemes: None, local_root: None, ..Default::default() };
         let open = NavPolicy::default();
         for target in ["file:///C:/Windows/", "iterm2-file:///x", "iterm2-ssh:host"] {
             assert!(!nav_verdict(&from_page(target), &guarded, &yes), "{target} from a web page");
@@ -2759,7 +2769,7 @@ mod tests {
         let redirected = NavInfo { target: "file:///C:/x", source: None, user: false, redirect: true, by_termurion: true, by_model: false };
         assert!(!nav_verdict(&redirected, &guarded, &yes));
         // The scheme list cancels what it does not name, except Termurion's own load.
-        let only_https = NavPolicy { guard_local_schemes: true, allowed_schemes: Some(vec!["https".into()]), local_root: None };
+        let only_https = NavPolicy { guard_local_schemes: true, allowed_schemes: Some(vec!["https".into()]), local_root: None, ..Default::default() };
         assert!(!nav_verdict(&from_page("http://example.test/"), &only_https, &yes));
         let own = NavInfo { target: "http://termurion.test/", source: None, user: false, redirect: false, by_termurion: true, by_model: false };
         assert!(nav_verdict(&own, &only_https, &yes));
@@ -2866,7 +2876,7 @@ mod tests {
         assert!(n("iterm2-file:///C:/T/", "iterm2-file:///C:/T/b.txt", true, None), "no root: inside the listing's own folder");
         assert!(!n("iterm2-file:///C:/T/", "iterm2-file:///C:/", true, None));
         // The same through the handler's own entry point.
-        let policy = NavPolicy { guard_local_schemes: true, allowed_schemes: None, local_root: Some(root.clone()) };
+        let policy = NavPolicy { guard_local_schemes: true, allowed_schemes: None, local_root: Some(root.clone()), ..Default::default() };
         let info = |source, target| NavInfo { target, source: Some(source), user: true, redirect: false, by_termurion: false, by_model: false };
         assert!(nav_verdict(&info("iterm2-file:///C:/T/", "iterm2-file:///C:/T/x"), &policy, &|_| true));
         assert!(!nav_verdict(&info("iterm2-file:///C:/T/", "iterm2-file:///C:/"), &policy, &|_| true));

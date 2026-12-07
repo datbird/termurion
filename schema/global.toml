@@ -287,6 +287,16 @@ default = false
 help = "A right click goes to a mouse-reporting app instead of running its binding."
 
 [[setting]]
+key = "QuickLookHoverMode"
+tab = "Pointer"
+section = "General"
+label = "Preview links on hover:"
+type = "enum"
+default = 0
+choices = [ { value = 0, label = "Off" }, { value = 1, label = "Hover" }, { value = 2, label = "Win + Hover" } ]
+help = "Web Quick Look, hover timing, and the domains that may be previewed on hover."
+
+[[setting]]
 key = "PointerActions"
 tab = "Pointer"
 section = "Bindings"
@@ -6111,3 +6121,66 @@ label = "Pages a workgroup's browser showed for each agent conversation"
 type = "list"
 default = []
 help = "Remembered per conversation ID (newest 100 conversations) so resuming a conversation brings back the pages its agent showed."
+
+[[setting]]
+key = "QuickLookUsesBrowserEngine"
+tab = "Stored"
+section = "Pointer"
+label = "Use the Termurion browser engine for web previews"
+type = "bool"
+default = false
+help = "Requires the Termurion Browser Plugin. Previews you open with force press or the context menu then share sign-ins with the built-in browser, and sign-in pop-ups work. Previews opened by hovering never use your sign-ins."
+
+[[setting]]
+key = "QuickLookHoverDelay"
+tab = "Stored"
+section = "Pointer"
+label = "Open after resting on a link for:"
+type = "float"
+default = 0.75
+help = "Seconds the pointer must rest on a link before its preview opens."
+
+[[setting]]
+key = "QuickLookHoverAutoCloseDelay"
+tab = "Stored"
+section = "Pointer"
+label = "Close after the pointer leaves for:"
+type = "float"
+default = 1.5
+help = "Seconds after the pointer leaves a hover preview and its link before the preview closes (0 means never)."
+
+[[setting]]
+key = "QuickLookHoverDomainAllowlist"
+tab = "Stored"
+section = "Pointer"
+label = "Allowed domains for hover Quick Look"
+type = "list"
+default = []
+help = "Hovering previews only links to these domains and their subdomains."
+
+[[setting]]
+key = "QuickLookHoverIncludesPlainTextURLs"
+tab = "Stored"
+section = "Pointer"
+label = "Also preview web addresses that aren\u2019t hyperlinks"
+type = "bool"
+default = false
+help = "When off, hovering previews only hyperlinks that programs add to their output. Force press and the context menu preview any web address."
+
+[[setting]]
+key = "QuickLookHoverAllowsAllDomains"
+tab = "Stored"
+section = "Pointer"
+label = "Preview links to any domain on hover"
+type = "bool"
+default = false
+help = "Any program that prints a link could then make Termurion load it when you rest the pointer on it. Turning this on needs an administrator password. Local network addresses must still be listed."
+
+[[setting]]
+key = "NoSyncQuickLookHoverNeverOfferToAllowDomain"
+tab = "Stored"
+section = "Pointer"
+label = "Don\u2019t offer to allow unlisted hover domains"
+type = "bool"
+default = false
+help = "Stops offering to add domains to the list of domains Quick Look previews on hover."

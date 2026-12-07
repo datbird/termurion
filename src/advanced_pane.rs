@@ -375,6 +375,13 @@ mod tests {
             ("NoSyncRemoteDataFileSyncBaselineSignatures", "General", Kind::Dict, Some(toml::Value::Table(toml::Table::new()))),
             ("NoSyncRemoteDataFileSyncLastPushedLocal", "General", Kind::Dict, Some(toml::Value::Table(toml::Table::new()))),
             ("NoSyncRemoteDataFileSyncDiscardPending", "General", Kind::Dict, Some(toml::Value::Table(toml::Table::new()))),
+            ("QuickLookUsesBrowserEngine", "Pointer", Kind::Bool, bool(false)),
+            ("QuickLookHoverDelay", "Pointer", Kind::Float, Some(toml::Value::Float(0.75))),
+            ("QuickLookHoverAutoCloseDelay", "Pointer", Kind::Float, Some(toml::Value::Float(1.5))),
+            ("QuickLookHoverDomainAllowlist", "Pointer", Kind::List, Some(toml::Value::Array(Vec::new()))),
+            ("QuickLookHoverIncludesPlainTextURLs", "Pointer", Kind::Bool, bool(false)),
+            ("QuickLookHoverAllowsAllDomains", "Pointer", Kind::Bool, bool(false)),
+            ("NoSyncQuickLookHoverNeverOfferToAllowDomain", "Pointer", Kind::Bool, bool(false)),
         ];
         for (key, section, kind, default) in &expect {
             let s = schema::find_global(key).unwrap_or_else(|| panic!("{key}"));
