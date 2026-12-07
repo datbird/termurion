@@ -986,6 +986,54 @@ pub struct Settings {
     pub pinned_width: f32,
 }
 
+/// Cache key for laid-out tab-bar geometry so steady terminal output reuses the built `Bar`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BarCacheKey {
+    pub inputs: Vec<TabInput>,
+    pub settings: Settings,
+    pub vertical: bool,
+    pub scale: f32,
+    pub active: usize,
+    pub hovered: Option<usize>,
+    pub area_w: f32,
+    pub area_h: f32,
+    pub offset: f32,
+    pub has_gpu: bool,
+    pub font_sig: String,
+    pub font_px: f32,
+}
+
+/// Per-window tab-bar layout cache (keeps unscrolled `offset == 0.0` and scrolled slots).
+#[derive(Clone, Debug, Default)]
+pub struct BarCache {
+    unscrolled: Option<(BarCacheKey, Bar)>,
+    scrolled: Option<(BarCacheKey, Bar)>,
+    builds: usize,
+}
+
+impl BarCache {
+    pub fn builds(&self) -> usize {
+        self.builds
+    }
+
+    pub fn get_or_build(&mut self, key: BarCacheKey, measure: &dyn Fn(&str, f32, bool) -> f32) -> Bar {
+        let slot = if key.offset == 0.0 { &mut self.unscrolled } else { &mut self.scrolled };
+        if let Some((cached_key, bar)) = slot.as_ref()
+            && *cached_key == key
+        {
+            return bar.clone();
+        }
+        let bar = if key.vertical {
+            build_vertical(&key.inputs, key.area_w / key.scale, key.area_h / key.scale, key.offset, key.hovered, &key.settings, measure)
+        } else {
+            build(&key.inputs, key.active, key.area_w / key.scale, key.offset, key.hovered, &key.settings, measure)
+        };
+        self.builds += 1;
+        *slot = Some((key, bar.clone()));
+        bar
+    }
+}
+
 impl Settings {
     pub fn from_globals(g: &crate::globals::Globals) -> Settings {
         let num = |key: &str, default: f32| g.number(key).map_or(default, |v| v as f32);
@@ -2400,5 +2448,59 @@ mod tests {
         assert!(build(&tabs, 0, 600.0, 0.0, None, &shown, &six_per_char).cells[0].1.indicator.is_some());
         assert!(build(&tabs, 0, 600.0, 0.0, None, &hidden, &six_per_char).cells[0].1.indicator.is_none());
         assert!(build_vertical(&tabs, 150.0, 200.0, 0.0, None, &hidden, &six_per_char).cells[0].1.indicator.is_none());
+    }
+
+    #[test]
+    fn tab_bar_layout_cache_hits_when_inputs_unchanged() {
+        let mut cache = BarCache::default();
+        let make_key = |title: &str, subtitle: &str, active: usize, hovered: Option<usize>, area_w: f32, offset: f32| BarCacheKey {
+            inputs: vec![
+                TabInput { subtitle: subtitle.into(), ..input(title, 1) },
+                input("two", 2),
+            ],
+            settings: defaults(),
+            vertical: false,
+            scale: 1.0,
+            active,
+            hovered,
+            area_w,
+            area_h: 24.0,
+            offset,
+            has_gpu: false,
+            font_sig: String::new(),
+            font_px: 0.0,
+        };
+        let measure_calls = std::cell::Cell::new(0usize);
+        let run = |cache: &mut BarCache, key: BarCacheKey| {
+            cache.get_or_build(key, &|t, _pt, _b| {
+                measure_calls.set(measure_calls.get() + 1);
+                t.chars().count() as f32 * 6.0
+            })
+        };
+        let b1 = run(&mut cache, make_key("one", "idle", 0, None, 600.0, 0.0));
+        assert_eq!(cache.builds(), 1);
+        let calls_after_first = measure_calls.get();
+        let b2 = run(&mut cache, make_key("one", "idle", 0, None, 600.0, 0.0));
+        assert_eq!(b1, b2);
+        assert_eq!(cache.builds(), 1, "unchanged inputs must hit cache without rebuilding");
+        assert_eq!(measure_calls.get(), calls_after_first, "cache hit must not re-measure text");
+        // Any change to title, status/subtitle, active, hover, area, or offset invalidates and rebuilds.
+        run(&mut cache, make_key("renamed", "idle", 0, None, 600.0, 0.0));
+        assert_eq!(cache.builds(), 2, "title change must rebuild");
+        run(&mut cache, make_key("renamed", "busy", 0, None, 600.0, 0.0));
+        assert_eq!(cache.builds(), 3, "status/subtitle change must rebuild");
+        run(&mut cache, make_key("renamed", "busy", 1, None, 600.0, 0.0));
+        assert_eq!(cache.builds(), 4, "active tab change must rebuild");
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 600.0, 0.0));
+        assert_eq!(cache.builds(), 5, "hover change must rebuild");
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 700.0, 0.0));
+        assert_eq!(cache.builds(), 6, "area width change must rebuild");
+        // Scrolled offset uses the scrolled slot without evicting the unscrolled slot.
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 700.0, 24.0));
+        assert_eq!(cache.builds(), 7, "offset change must build scrolled slot");
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 700.0, 0.0));
+        assert_eq!(cache.builds(), 7, "unscrolled slot stays cached alongside scrolled slot");
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 700.0, 24.0));
+        assert_eq!(cache.builds(), 7, "scrolled slot hits on repeat");
     }
 }

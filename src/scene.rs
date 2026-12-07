@@ -443,10 +443,15 @@ fn decode_kitty_placeholder(c: &alacritty_terminal::term::cell::Cell, state: &mu
     Some((col, row, image_id, placement_id))
 }
 
-/// The cropped image quad for one `U+10EEEE` Kitty Unicode placeholder cell (`923838c76` +
-/// `5f1786330`): clips each cell's source rectangle to the virtual placement's `source` crop,
-/// shrinks `dest` in proportion, and skips cells falling entirely in letterbox padding.
-pub fn placeholder_quad(kitty: &crate::kitty::Kitty, cell_rect: Rect, image_id: u32, placement_id: u32, src_col: u32, src_row: u32) -> Option<ImageQuad> {
+/// The cropped image quad for a rectangular span `(span_w, span_h)` of `U+10EEEE` Kitty Unicode
+/// placeholder cells (`923838c76` + `5f1786330` + `37887e791`): scales the source cell size by
+/// `span` before clipping to the virtual placement's `source` crop, shrinks `dest` in proportion,
+/// and skips spans falling entirely in letterbox padding.
+pub fn placeholder_quad_span(kitty: &crate::kitty::Kitty, cell_rect: Rect, image_id: u32, placement_id: u32, src_col: u32, src_row: u32, span: (u32, u32)) -> Option<ImageQuad> {
+    let (span_w, span_h) = (span.0 as f32, span.1 as f32);
+    if span_w <= 0.0 || span_h <= 0.0 {
+        return None;
+    }
     let vp = kitty.virtual_placement(image_id, placement_id)?;
     let (img_w, img_h, pixels, uid) = kitty.image_entry(vp.image_id)?;
     let (p_cols, p_rows) = (vp.cols as f32, vp.rows as f32);
@@ -484,8 +489,8 @@ pub fn placeholder_quad(kitty: &crate::kitty::Kitty, cell_rect: Rect, image_id: 
     let adj_y = src_row as f32 * src_cell_h - v_pad * (src_cell_h / ch);
     let sr_x0 = sf_x + adj_x;
     let sr_y0 = sf_y + adj_y;
-    let sr_x1 = sr_x0 + src_cell_w;
-    let sr_y1 = sr_y0 + src_cell_h;
+    let sr_x1 = sr_x0 + span_w * src_cell_w;
+    let sr_y1 = sr_y0 + span_h * src_cell_h;
     let clip_x0 = sr_x0.max(sf_x);
     let clip_y0 = sr_y0.max(sf_y);
     let clip_x1 = sr_x1.min(sf_x + sf_w);
@@ -509,6 +514,13 @@ pub fn placeholder_quad(kitty: &crate::kitty::Kitty, cell_rect: Rect, image_id: 
         size: (img_w, img_h),
         repeat: false,
     })
+}
+
+/// The cropped image quad for one `U+10EEEE` Kitty Unicode placeholder cell (`923838c76` +
+/// `5f1786330`): clips each cell's source rectangle to the virtual placement's `source` crop,
+/// shrinks `dest` in proportion, and skips cells falling entirely in letterbox padding.
+pub fn placeholder_quad(kitty: &crate::kitty::Kitty, cell_rect: Rect, image_id: u32, placement_id: u32, src_col: u32, src_row: u32) -> Option<ImageQuad> {
+    placeholder_quad_span(kitty, cell_rect, image_id, placement_id, src_col, src_row, (1, 1))
 }
 
 /// The image pieces for one cell showing `tile` of `image` at `cell_rect`.
@@ -1850,6 +1862,17 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
     looks.clear();
     looks.reserve(cols);
     let mut ph_state = KittyPlaceholderState::default();
+    let mut ph_run: Option<(usize, u32, u32, u32, u32, (u32, u32), u32)> = None;
+    let flush_ph = |ph_run: &mut Option<(usize, u32, u32, u32, u32, (u32, u32), u32)>, images: &mut Vec<ImageQuad>| {
+        if let Some((dest_col, start_src_col, src_row, image_id, placement_id, _, span_w)) = ph_run.take()
+            && let Some(kitty) = cx.kitty
+        {
+            let r = Rect { x: rect.x + dest_col as f32 * cw, y: frac, w: cw, h: ch };
+            if let Some(q) = placeholder_quad_span(kitty, r, image_id, placement_id, start_src_col, src_row, (span_w, 1)) {
+                images.push(q);
+            }
+        }
+    };
     for col in 0..cols {
         let point = alacritty_terminal::index::Point::new(alacritty_terminal::index::Line(row as i32 - display_offset), alacritty_terminal::index::Column(col));
         let c = &cells[col];
@@ -1929,6 +1952,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             fg = if look.alpha < 1.0 { blend(fg, cursor_text, look.alpha) } else { cursor_text };
         }
         if let Some(t) = c.image() {
+            flush_ph(&mut ph_run, images);
             ph_state = KittyPlaceholderState::default();
             if let Some(img) = cx.images.and_then(|i| i.by_id.get(&t.image)) {
                 let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -1943,11 +1967,22 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             }
         } else if let Some((src_col, src_row, image_id, placement_id)) = decode_kitty_placeholder(c, &mut ph_state)
             && let Some(kitty) = cx.kitty
+            && let Some(vp) = kitty.virtual_placement(image_id, placement_id)
         {
-            let r = Rect { x: rect.x + col as f32 * cw, y: frac, w: cw, h: ch };
-            if let Some(q) = placeholder_quad(kitty, r, image_id, placement_id, src_col, src_row) {
-                images.push(q);
+            let vp_key = (vp.image_id, vp.placement_id);
+            if let Some(run) = ph_run.as_mut()
+                && run.5 == vp_key
+                && run.2 == src_row
+                && run.1 + run.6 == src_col
+                && run.0 + run.6 as usize == col
+            {
+                run.6 += 1;
+            } else {
+                flush_ph(&mut ph_run, images);
+                ph_run = Some((col, src_col, src_row, image_id, placement_id, vp_key, 1));
             }
+        } else {
+            flush_ph(&mut ph_run, images);
         }
         // Blinking text hides in the off phase when the profile allows it
         // (`iTermMetalPerFrameState.m:1691`); the background keeps drawing, and so do the
@@ -1994,6 +2029,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
             table: None,
         });
     }
+    flush_ph(&mut ph_run, images);
 
     // Right-to-left rows: the whole row of looks moves to its display order once, so the
     // backgrounds, text pieces, colors and selection all follow (P5). Mirrored characters draw
@@ -2695,6 +2731,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         orders.iter().enumerate().filter(|(_, o)| o.is_some()).for_each(|(r, _)| mark(r));
     }
     let (rows_mark, glyphs_mark) = (frame.mark(List::Rows), frame.mark(List::Glyphs));
+    let images_start = frame.images.len();
     for row in 0..lines {
         // Every row is built near y 0 and moved to its place, so a reused row and a new one do
         // the same arithmetic.
@@ -2907,10 +2944,50 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     if !focused && highlights.is_none() {
         frame.overlay.push(Quad { rect, color: rgba(palette.bg, DIM_ALPHA) });
     }
+    merge_vertical_image_quads(&mut frame.images, images_start);
     // Hand the looks buffer back, emptied, for the next frame.
     if let (Some(c), Some(buf)) = (cache, scratch) {
         c.scratch = buf.into_inner();
     }
+}
+
+/// Merges vertically contiguous aligned `ImageQuad`s emitted for a pane (`37887e791`).
+fn merge_vertical_image_quads(images: &mut Vec<ImageQuad>, start: usize) {
+    if images.len() <= start + 1 {
+        return;
+    }
+    let can_merge = |prev: &ImageQuad, next: &ImageQuad| -> bool {
+        !prev.repeat
+            && !next.repeat
+            && prev.key == next.key
+            && (prev.rect.x - next.rect.x).abs() <= 1e-4
+            && (prev.rect.w - next.rect.w).abs() <= 1e-4
+            && (prev.rect.y + prev.rect.h - next.rect.y).abs() <= 1e-4
+            && (prev.uv[0] - next.uv[0]).abs() <= 1e-5
+            && (prev.uv[2] - next.uv[2]).abs() <= 1e-5
+            && (prev.uv[3] - next.uv[1]).abs() <= 1e-5
+    };
+    let mut write = start;
+    for read in start..images.len() {
+        let mut merged = false;
+        for k in (start..write).rev() {
+            if can_merge(&images[k], &images[read]) {
+                let bottom = images[read].rect.y + images[read].rect.h;
+                let uv3 = images[read].uv[3];
+                images[k].rect.h = bottom - images[k].rect.y;
+                images[k].uv[3] = uv3;
+                merged = true;
+                break;
+            }
+        }
+        if !merged {
+            if write != read {
+                images.swap(write, read);
+            }
+            write += 1;
+        }
+    }
+    images.truncate(write);
 }
 
 /// Draws the tab bar across `area`. Returns each tab's rectangle, for clicks.
@@ -12516,17 +12593,17 @@ mod row_reuse_tests {
         }
         let ph = "\x1b[38;2;0;0;1m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\x1b[0m".as_bytes();
         let script: Vec<&[u8]> = vec![ph, b"", b""];
-        let xs = std::cell::RefCell::new(Vec::new());
+        let spans = std::cell::RefCell::new(Vec::new());
         both_ways(20, 4, &script, |s, _, i| {
             if i == 1 {
                 s.set_cell_px(10, 20);
                 s.kitty(format!("a=T,U=1,f=32,s=4,v=4,i=1,c=2,r=1;{}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &px)).as_bytes());
                 let mut f = Frame::default();
                 pane_with(&mut f, s, Rect { x: 0.0, y: 0.0, w: 200.0, h: 80.0 }, (10.0, 20.0), false, &CursorLook::shown(false), &Default::default(), None, crate::render::DEFAULT_FACE, None);
-                *xs.borrow_mut() = f.images.iter().map(|q| q.rect.x).collect();
+                *spans.borrow_mut() = f.images.iter().map(|q| (q.rect.x, q.rect.w)).collect();
             }
         });
-        assert_eq!(*xs.borrow(), vec![0.0, 10.0], "placeholder cells must draw at cols 0..1 once image info arrives");
+        assert_eq!(*spans.borrow(), vec![(0.0, 20.0)], "contiguous placeholder cells must batch across cols 0..1 once image info arrives");
 
         // An inline image Tile whose info is missing draws a brown placeholder, and refreshes to
         // the real image once image info arrives in `images.by_id`.
@@ -12544,6 +12621,35 @@ mod row_reuse_tests {
         pane_with(&mut f2, &s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, Some(&mut cache));
         assert_eq!(f2.images.len(), 1, "placeholder refreshes to real image once info arrives");
         assert!(!f2.quads.iter().any(|q| q.color == rgba(rgb(0x99, 0x66, 0x33), 1.0)), "brown placeholder is gone");
+    }
+
+    #[test]
+    fn contiguous_aligned_kitty_placeholders_batch_into_one_quad() {
+        let mut s = Screen::new(20, 6);
+        s.set_cell_px(10, 20);
+        // 30x40 image placed in a 3x2 grid (30x40 pixels at 10x20 per cell): exact fit, zero padding.
+        let px = vec![200u8; 30 * 40 * 4];
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &px);
+        let reply = s.kitty(format!("a=T,U=1,f=32,s=30,v=40,i=1,c=3,r=2;{b64}").as_bytes());
+        let _ = reply;
+        // Write 3x2 grid of contiguous aligned Kitty Unicode placeholders (rows 0..1, cols 0..2).
+        s.feed("\x1b[38;2;0;0;1m\u{10EEEE}\u{0305}\u{0305}\u{10EEEE}\u{0305}\u{030D}\u{10EEEE}\u{0305}\u{030E}\r\n\u{10EEEE}\u{030D}\u{0305}\u{10EEEE}\u{030D}\u{030D}\u{10EEEE}\u{030D}\u{030E}\x1b[0m".as_bytes());
+        let mut f = Frame::default();
+        let rect = Rect { x: 0.0, y: 0.0, w: 200.0, h: 120.0 };
+        let look = CursorLook::shown(false);
+        pane_with(&mut f, &s, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(f.images.len(), 1, "3x2 contiguous placeholder grid must batch into 1 quad, got {:?}", f.images.iter().map(|q| q.rect).collect::<Vec<_>>());
+        assert_eq!(f.images[0].rect, Rect { x: 0.0, y: 0.0, w: 30.0, h: 40.0 });
+        assert_eq!(f.images[0].uv, [0.0, 0.0, 1.0, 1.0]);
+
+        // A non-contiguous gap on row 0 (col 0, space at col 1, col 2) splits into separate quads.
+        let mut s_gap = Screen::new(20, 6);
+        s_gap.set_cell_px(10, 20);
+        s_gap.kitty(format!("a=T,U=1,f=32,s=30,v=40,i=1,c=3,r=2;{b64}").as_bytes());
+        s_gap.feed("\x1b[38;2;0;0;1m\u{10EEEE}\u{0305}\u{0305}\x1b[0m \x1b[38;2;0;0;1m\u{10EEEE}\u{0305}\u{030E}\r\n\u{10EEEE}\u{030D}\u{0305}\u{10EEEE}\u{030D}\u{030D}\u{10EEEE}\u{030D}\u{030E}\x1b[0m".as_bytes());
+        let mut f_gap = Frame::default();
+        pane_with(&mut f_gap, &s_gap, rect, (10.0, 20.0), false, &look, &Default::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(f_gap.images.len(), 3, "gap on row 0 must split row 0 into 2 quads plus 1 on row 1");
     }
 
     #[test]

@@ -35,6 +35,8 @@ pub(super) struct WinSlot {
     title_press: Option<super::pane_title_ui::TitlePress>,
     /// The tab bar as last laid out, in points, not scrolled (`build_frame`).
     tab_bar: crate::tab_layout::Bar,
+    /// Cached tab-bar layout for this window.
+    tab_bar_cache: Option<crate::tab_layout::BarCache>,
     /// The tab bar's scroll offset in points.
     tab_scroll: f32,
     /// The tab under the pointer, and whether the pointer is on its close button.
@@ -188,6 +190,7 @@ impl WinSlot {
             title_bars: Vec::new(),
             title_press: None,
             tab_bar: crate::tab_layout::Bar::default(),
+            tab_bar_cache: None,
             tab_scroll: 0.0,
             tab_hover: None,
             tab_keep_selected: true,
@@ -331,6 +334,7 @@ impl App {
         swap(&mut self.title_bars, &mut s.title_bars);
         swap(&mut self.title_press, &mut s.title_press);
         swap(&mut self.tab_bar, &mut s.tab_bar);
+        swap(&mut self.tab_bar_cache, &mut s.tab_bar_cache);
         swap(&mut self.tab_scroll, &mut s.tab_scroll);
         swap(&mut self.tab_hover, &mut s.tab_hover);
         swap(&mut self.tab_keep_selected, &mut s.tab_keep_selected);
@@ -1218,6 +1222,7 @@ impl WinSlot {
             title_bars: Vec::new(),
             title_press: None,
             tab_bar: crate::tab_layout::Bar::default(),
+            tab_bar_cache: None,
             tab_scroll: 0.0,
             tab_hover: None,
             tab_keep_selected: true,

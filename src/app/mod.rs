@@ -1578,6 +1578,8 @@ pub struct App {
     focused: bool,
     /// The tab bar as last laid out, in points, not scrolled (`build_frame`).
     tab_bar: tab_layout::Bar,
+    /// Cached tab-bar layout for the current window (per window: `swap_live`).
+    tab_bar_cache: Option<tab_layout::BarCache>,
     /// The tab bar's scroll offset in points.
     tab_scroll: f32,
     /// The tab under the pointer, and whether the pointer is on its close button.
@@ -3116,6 +3118,7 @@ pub fn run() {
         clicks: Clicks::default(),
         focused: true,
         tab_bar: tab_layout::Bar::default(),
+        tab_bar_cache: None,
         tab_scroll: 0.0,
         tab_hover: None,
         tab_keep_selected: true,
@@ -3908,25 +3911,44 @@ impl App {
     /// Lays out the tab bar in `area` (pixels): a horizontal bar scrolled along by `offset`
     /// points, a side bar down, measuring labels in the prose font.
     fn layout_tab_bar(&mut self, looks: &[scene::TabLook], area: Rect, offset: f32) -> tab_layout::Bar {
-        let s = self.tab_settings();
+        let settings = self.tab_settings();
         let inputs = self.tab_inputs(looks);
         let vertical = tab_position::vertical(self.tab_position());
         let (scale, active, hovered) = (self.scale(), self.active, self.tab_hover.map(|(i, _)| i));
-        let renderer = self.gpu.as_mut().map(|g| std::cell::RefCell::new(g.win.renderer_mut()));
-        // Points to pixels and back: a text of `pt` points is drawn at `pt * scale` pixels.
-        let measure = |text: &str, pt: f32, bold: bool| match &renderer {
-            Some(r) => {
-                let mut r = r.borrow_mut();
-                let row_scale = pt * scale / r.font_px().max(1.0);
-                r.prose_width(text, bold, row_scale) / scale
-            }
-            None => text.chars().count() as f32 * pt * 0.5,
+        let (has_gpu, font_px) = match self.gpu.as_ref() {
+            Some(g) => (true, g.win.renderer().font_px()),
+            None => (false, 0.0),
         };
-        if vertical {
-            tab_layout::build_vertical(&inputs, area.w / scale, area.h / scale, offset, hovered, &s, &measure)
-        } else {
-            tab_layout::build(&inputs, active, area.w / scale, offset, hovered, &s, &measure)
-        }
+        let key = tab_layout::BarCacheKey {
+            inputs,
+            settings,
+            vertical,
+            scale,
+            active,
+            hovered,
+            area_w: area.w,
+            area_h: area.h,
+            offset,
+            has_gpu,
+            font_sig: self.font_sig.clone(),
+            font_px,
+        };
+        let mut cache = self.tab_bar_cache.take().unwrap_or_default();
+        let bar = {
+            let renderer = self.gpu.as_mut().map(|g| std::cell::RefCell::new(g.win.renderer_mut()));
+            // Points to pixels and back: a text of `pt` points is drawn at `pt * scale` pixels.
+            let measure = |text: &str, pt: f32, bold: bool| match &renderer {
+                Some(r) => {
+                    let mut r = r.borrow_mut();
+                    let row_scale = pt * scale / r.font_px().max(1.0);
+                    r.prose_width(text, bold, row_scale) / scale
+                }
+                None => text.chars().count() as f32 * pt * 0.5,
+            };
+            cache.get_or_build(key, &measure)
+        };
+        self.tab_bar_cache = Some(cache);
+        bar
     }
 
     /// The part of the tab bar the tabs scroll in, in points: left of the right margin, where
@@ -7454,6 +7476,7 @@ impl App {
             }
         } else {
             self.tab_bar = tab_layout::Bar::default();
+            self.tab_bar_cache = None;
             self.tab_scroll = 0.0;
             self.side_chips.clear();
             self.tab_hover = None;
@@ -11009,6 +11032,11 @@ mod tests {
         assert_eq!(live_tab_hit(Some(Hit::Close(2)), 2), None);
         assert_eq!(live_tab_hit(Some(Hit::Add), 0), Some(Hit::Add));
         assert_eq!(live_tab_hit(None, 3), None);
+    }
+
+    #[test]
+    fn tab_bar_cache_is_in_swap_live() {
+        assert!(include_str!("windows_ui.rs").contains("swap(&mut self.tab_bar_cache, &mut s.tab_bar_cache)"));
     }
 }
 
