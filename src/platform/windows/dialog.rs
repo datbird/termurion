@@ -75,6 +75,7 @@ fn show_inner(owner: Option<isize>, title: &str, text: &str, style: u32, log: fn
 /// watcher finds it and raises it when it opens behind, and the paint guard holds winit's paint
 /// loop back while it is open. The disclosure dialog comes through here.
 pub fn run_modal<R>(owner: Option<isize>, title: &str, log: fn(&str), guard: bool, show: impl FnOnce() -> R) -> R {
+    let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
     let done = Arc::new(AtomicBool::new(false));
     if let Some(owner) = owner {
         let thread = unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() };
@@ -201,6 +202,7 @@ fn is_above(window: isize, other: isize) -> bool {
 /// Windows' color dialog, fully open, starting at `initial` with `swatches` (the first 16)
 /// as its custom colors. None on Cancel.
 pub fn choose_color(hwnd: isize, initial: Option<crate::palette::Rgb>, swatches: &[crate::palette::Rgb]) -> Result<Option<crate::palette::Rgb>, super::super::Unsupported> {
+    let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
     use windows_sys::Win32::UI::Controls::Dialogs::{CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW, ChooseColorW};
     let colorref = |c: &crate::palette::Rgb| c.r as u32 | (c.g as u32) << 8 | (c.b as u32) << 16;
     let mut custom = [0x00ff_ffffu32; 16];

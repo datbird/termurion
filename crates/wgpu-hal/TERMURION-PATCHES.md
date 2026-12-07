@@ -11,5 +11,19 @@ Each changed site carries a `// Termurion patch:` comment. Changes:
    `sc.wait(timeout)?` returns `false`, so `wgpu::Surface::get_current_texture` reports `Timeout`
    and the UI thread returns to the Win32 message loop instead of hanging cross-process on DWM.
 
-To update wgpu-hal, copy the new version here and apply this change again (or drop the patch once
-upstream fixes it).
+2. DX12 `Queue::present` avoids blocking DWM `Present(1, 0)` and resets on `WAS_STILL_DRAWING`.
+   In `src/dx12/mod.rs`, `Queue::present` adds `Dxgi::DXGI_PRESENT_DO_NOT_WAIT` to `flags` for
+   `PresentMode::Fifo` and `PresentMode::Mailbox` (never combined with `DXGI_PRESENT_ALLOW_TEARING`
+   on `Immediate`). When `Present` returns `Dxgi::DXGI_ERROR_WAS_STILL_DRAWING`, it sets
+   `SwapChain::needs_reconfigure = true` and returns `Err(crate::SurfaceError::Timeout)` instead of
+   `DeviceError::Lost`. On the next `Surface::acquire_texture`, before calling `sc.wait(timeout)`,
+   it resets `sc.needs_reconfigure` and returns `Err(crate::SurfaceError::Outdated)` so the
+   swapchain reconfigures and resets the DXGI frame-latency waitable semaphore cleanly.
+
+3. DX12 `Device::wait_for_present_queue_idle` uses a bounded timeout. In `src/dx12/device.rs`,
+   `WaitForSingleObject(event.0, INFINITE)` is replaced with `PRESENT_QUEUE_IDLE_TIMEOUT_MS = 2000`,
+   returning `Ok(())` on `WAIT_OBJECT_0` and `Err(crate::DeviceError::Lost)` with `log::error!`
+   on `WAIT_TIMEOUT`, `WAIT_ABANDONED`, `WAIT_FAILED`, or any unexpected wait status.
+
+To update wgpu-hal, copy the new version here and apply these changes again (or drop the patches once
+upstream fixes them).

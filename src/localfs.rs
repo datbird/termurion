@@ -170,17 +170,20 @@ pub fn judge_io(p: impl AsRef<Path>) -> io::Result<LocalPath> {
 /// argument, so a path from Explorer, the launch pipe or the command line cannot become one (round
 /// 5 item 5); those are judged. None when nothing was picked.
 pub fn pick_file(dialog: rfd::FileDialog) -> Option<LocalPath> {
+    let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
     dialog.pick_file().filter(|p| !p.as_os_str().is_empty()).map(|p| LocalPath::person_picked(&p))
 }
 
 /// The folder the person picks in this dialog at this moment (as `pick_file`). The caller still judges
 /// where it is (the extensions root refuses a network location).
 pub fn pick_folder(dialog: rfd::FileDialog) -> Option<LocalPath> {
+    let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
     dialog.pick_folder().filter(|p| !p.as_os_str().is_empty()).map(|p| LocalPath::person_picked(&p))
 }
 
 /// The files the person picks in this open dialog at this moment (as `pick_file`, several allowed).
 pub fn pick_files(dialog: rfd::FileDialog) -> Vec<LocalPath> {
+    let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
     dialog.pick_files().unwrap_or_default().into_iter().filter(|p| !p.as_os_str().is_empty()).map(|p| LocalPath::person_picked(&p)).collect()
 }
 
@@ -192,6 +195,7 @@ pub fn save_panel_file(p: std::path::PathBuf) -> Option<LocalPath> {
 
 /// The file the person names in this save dialog at this moment (as `pick_file`).
 pub fn save_file(dialog: rfd::FileDialog) -> Option<LocalPath> {
+    let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
     dialog.save_file().filter(|p| !p.as_os_str().is_empty()).map(|p| LocalPath::person_picked(&p))
 }
 

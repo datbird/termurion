@@ -7,15 +7,25 @@ use super::unix::shell_extras as imp;
 #[cfg(windows)]
 use super::windows::shell_extras as imp;
 
-/// Writes the Jump List (the Recent and Tasks categories); the names it had to leave out are returned.
-/// A test build never writes the real list.
-pub fn jump_list(m: &crate::jumplist::Model, exe: &std::path::Path) -> Result<Vec<Vec<String>>, String> {
-    imp::jump_list(m, exe)
+/// Registers the wake callback invoked after an asynchronous Jump List update finishes.
+pub fn set_jump_list_wake(cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    imp::set_jump_list_wake(cb)
 }
 
-/// Clears the recent destinations Windows keeps for this app (the Jump List's Recent category).
-pub fn jump_list_clear() -> Result<(), String> {
-    imp::jump_list_clear()
+/// Queues a Jump List rebuild on the background STA worker without blocking the UI thread.
+/// A test build never writes the real list.
+pub fn jump_list_enqueue(m: crate::jumplist::Model, exe: std::path::PathBuf) {
+    imp::jump_list_enqueue(m, exe)
+}
+
+/// Queues clearing the recent destinations Windows keeps for this app without blocking the UI thread.
+pub fn jump_list_enqueue_clear() {
+    imp::jump_list_enqueue_clear()
+}
+
+/// Drains any finished Jump List results without blocking.
+pub fn jump_list_take_results() -> Vec<Result<Vec<Vec<String>>, String>> {
+    imp::jump_list_take_results()
 }
 
 /// Puts `label` (the bell count; "" removes it) on the window's taskbar button.

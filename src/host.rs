@@ -538,7 +538,11 @@ fn serve(host: Shared, pipe: Arc<Pipe>, conn: u64, api: PtyApi, wake: mpsc::Send
             while let Some(m) = d.next() {
                 let Ok(m) = m else { break 'read };
                 if welcomed {
-                    clean |= matches!(m, Msg::Goodbye | Msg::KillAll);
+                    match &m {
+                        Msg::Goodbye | Msg::KillAll => clean = true,
+                        Msg::Launch { .. } | Msg::LaunchWith { .. } | Msg::Attach { .. } => clean = false,
+                        _ => {}
+                    }
                     handle(&host, m, &api, &wake);
                     continue;
                 }
@@ -2112,5 +2116,41 @@ pub(crate) mod tests {
         let line = format!("session {id} (pid {pid}): handover failed: {reason}");
         assert!(log.contains(&line), "no {line:?} in the host log");
         c.send(&Msg::KillAll);
+    }
+
+    #[test]
+    fn kill_all_followed_by_launch_resets_clean_flag_and_emits_client_gone() {
+        let (name, _host) = start_host(Duration::from_secs(2));
+        let c = Conn::open(&name);
+        c.hello();
+        // Resident tray state: user closes all sessions (`KillAll`), setting clean = true.
+        c.send(&Msg::KillAll);
+        // Later on the same connection, tray wakes and launches a new session.
+        let _id = c.launch(crate::platform::by_os("cmd.exe /d /q", "cat"));
+        // Abrupt disconnect without Goodbye must report clean: false with live: 1.
+        c.close();
+        let host = HOSTS.lock().unwrap().iter().find(|(n, _)| n == &name).and_then(|(_, h)| h.upgrade()).expect("the host runs");
+        let stop = Instant::now() + Duration::from_secs(5);
+        let gone = loop {
+            {
+                let h = host.lock().unwrap();
+                if h.client.is_none()
+                    && let Some(ev) = h.events.iter().rev().find_map(|(_, e)| match e {
+                        crate::host_watch::Event::ClientGone { clean, live } => Some((*clean, *live)),
+                        _ => None,
+                    })
+                {
+                    break ev;
+                }
+            }
+            assert!(Instant::now() < stop, "ClientGone event never arrived");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(gone, (false, 1), "Launch after KillAll must clear clean flag so client vanish triggers reopen");
+        // Clean up the live session so the test host exits cleanly.
+        let c2 = Conn::open(&name);
+        c2.hello();
+        c2.send(&Msg::KillAll);
+        c2.close();
     }
 }

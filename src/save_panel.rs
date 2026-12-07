@@ -106,6 +106,7 @@ mod dialog {
 
     /// Shows the dialog. `formats` is the types offered, the first the default. None when cancelled.
     pub fn pick(hwnd: Option<isize>, name: &str, formats: &[Format], timestamps: bool) -> Option<Picked> {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
             let dialog: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -148,6 +149,7 @@ pub fn pick(hwnd: Option<isize>, name: &str, formats: &[Format], timestamps: boo
 
 #[cfg(not(windows))]
 pub fn pick(_hwnd: Option<isize>, name: &str, _formats: &[Format], _timestamps: bool) -> Option<Picked> {
+    let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Modal);
     rfd::FileDialog::new().set_file_name(name).save_file().and_then(crate::localfs::save_panel_file).map(|path| Picked { path, timestamps: false, format: Format::Text })
 }
 

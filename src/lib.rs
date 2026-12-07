@@ -660,3 +660,4 @@ pub mod ai_engage_ui;
 pub mod transparency;
 pub mod presence;
 pub mod flicker;
+pub mod ui_watchdog;

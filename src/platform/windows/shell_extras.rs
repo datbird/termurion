@@ -1,26 +1,36 @@
 //! The Jump List (`jumplist_win`), the taskbar badge (`taskbar_win`) and DLL hardening (`dll`).
 
-/// The COM writer, except in a test build, which never writes the real Jump List.
-pub fn jump_list(m: &crate::jumplist::Model, exe: &std::path::Path) -> Result<Vec<Vec<String>>, String> {
+/// Registers the wake callback for asynchronous Jump List results (no-op in test builds).
+pub fn set_jump_list_wake(cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
     #[cfg(not(test))]
-    {
-        crate::jumplist_win::commit(m, exe)
-    }
+    crate::jumplist_win::set_wake(cb);
     #[cfg(test)]
-    {
-        let _ = (m, exe);
-        Ok(Vec::new())
-    }
+    let _ = cb;
 }
 
-pub fn jump_list_clear() -> Result<(), String> {
+/// Queues a non-blocking Jump List update onto the STA worker (no-op in test builds).
+pub fn jump_list_enqueue(m: crate::jumplist::Model, exe: std::path::PathBuf) {
+    #[cfg(not(test))]
+    crate::jumplist_win::enqueue_commit(m, exe);
+    #[cfg(test)]
+    let _ = (m, exe);
+}
+
+/// Queues a non-blocking Jump List clear onto the STA worker (no-op in test builds).
+pub fn jump_list_enqueue_clear() {
+    #[cfg(not(test))]
+    crate::jumplist_win::enqueue_clear();
+}
+
+/// Drains finished Jump List worker outcomes without blocking.
+pub fn jump_list_take_results() -> Vec<Result<Vec<Vec<String>>, String>> {
     #[cfg(not(test))]
     {
-        crate::jumplist_win::clear_recent_destinations()
+        crate::jumplist_win::take_results()
     }
     #[cfg(test)]
     {
-        Ok(())
+        Vec::new()
     }
 }
 

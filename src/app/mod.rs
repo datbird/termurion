@@ -339,6 +339,8 @@ pub enum UserEvent {
     PageSaveFile { pane: PaneId, id: u64, done: page_saver_app::FileDone },
     /// PAM's verdict (gate number, result) on the password typed at the password manager's gate (Linux).
     PwmGate(u64, Result<(), String>),
+    /// The Jump List STA worker finished a job and posted results to drain.
+    JumpListReady,
 }
 
 use tab::Tab;
@@ -497,6 +499,7 @@ impl App {
     /// One parse slice for all panes (`PARSE_SLICE` in total), then what follows new output.
     /// Panes take turns going first; unread output leaves `parse_owed` set for the next turn.
     fn pump_panes(&mut self, event_loop: &ActiveEventLoop) {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::PumpPanes);
         // Output counts as seen when the slice starts, as before the tail was its own function.
         let at = Instant::now();
         let deadline = at + crate::pane::PARSE_SLICE;
@@ -5316,6 +5319,7 @@ impl App {
     /// `restart_dir` is a restarted pane's original folder (P13): used while it is still a local
     /// folder, else the profile's rule without the focused pane.
     fn spawn_pane(&mut self, id: PaneId, rect: Rect, guid: Option<&str>, restart_dir: Option<&std::path::Path>) -> Result<(Pane, Profile), String> {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SpawnPane);
         // The new pane's grid comes from its own profile's face, measured now, less its room.
         let p = self.profile(guid);
         let cell = self.profile_cell(&p);
@@ -9012,10 +9016,16 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        crate::ui_watchdog::start();
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);
         self.fx_only.other();
         if self.gpu.is_some() {
             return;
         }
+        let jump_wake = self.proxy.clone();
+        crate::platform::shell_extras::set_jump_list_wake(Arc::new(move || {
+            let _ = jump_wake.lock().map(|p| p.send_event(UserEvent::JumpListReady));
+        }));
         let events = self.proxy.clone();
         crate::platform::app_events::install(Box::new(move |e| {
             let _ = events.lock().map(|p| p.send_event(UserEvent::System(e)));
@@ -9283,6 +9293,7 @@ impl ApplicationHandler<UserEvent> for App {
 
     /// Runs the cursor blink when the focused pane's profile asks for it.
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::AboutToWait);
         // Focus and join notes from this turn's events (a flag-free read when there are none).
         self.flush_tab_vars();
         // The next paint is outside a drag: it only draws.
@@ -9590,6 +9601,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);
         self.fx_only.other();
         match event {
             UserEvent::Hotkey(ids) => self.hotkey_pressed(&ids, event_loop),
@@ -9625,6 +9637,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::DebugLogSaved(result, announce) => return self.debug_log_saved(result, announce),
             UserEvent::PageSaveFile { pane, id, done } => return self.page_save_file_done(pane, id, done),
             UserEvent::PwmGate(gate, checked) => return self.pwm_gate_checked(gate, checked),
+            UserEvent::JumpListReady => return,
             UserEvent::DisplayChanged => {
                 self.location_displays_changed();
                 let delay = crate::placement::display_delay(self.globals.number("UpdateScreenParamsDelay").unwrap_or(1.0));
@@ -9664,6 +9677,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);
         // Anything the window hears is a reason for the full upkeep. A redraw is not, unless it
         // is another window's (a panel's own repaint request).
         if !matches!(event, WindowEvent::RedrawRequested) || self.gpu.as_ref().is_none_or(|g| g.window.id() != id) {
@@ -11147,7 +11161,8 @@ mod tests {
         assert_eq!(aux_chord("q", false, false, M::SUPER, false), None, "a release");
         assert_eq!(aux_chord("q", true, false, M::empty(), false), None, "plain q is typing");
         let own = include_str!("mod.rs");
-        let ev = &own[own.find("    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {").unwrap()..];
+        let ev = &own[own.find("    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);").unwrap()..];
         let ev = &ev[..ev.find("self.prompt_event(id, &event)").unwrap()];
         assert!(ev.contains("Some(AuxChord::Quit) => return self.quit(event_loop)"), "the panel path quits before any panel sees the key");
     }
@@ -11186,7 +11201,8 @@ mod tests {
         assert_eq!(aux_mods_on_focus(false, || M::SUPER), M::empty(), "nothing stale after a loss");
         assert_eq!(aux_chord("w", true, false, aux_mods_on_focus(true, || M::SUPER), false), Some(AuxChord::Close));
         let own = include_str!("mod.rs");
-        let ev = &own[own.find("    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {").unwrap()..];
+        let ev = &own[own.find("    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);").unwrap()..];
         let ev = &ev[..ev.find("self.prompt_event(id, &event)").unwrap()];
         assert!(ev.contains("self.aux_mods = aux_mods_on_focus(*f, crate::platform::keys::held_mods);"), "the focus gain reads them");
     }
@@ -11199,7 +11215,8 @@ mod tests {
         assert_eq!(aux_chord("q", true, false, M::SUPER, true), None, "Cmd-Q is recorded");
         assert_eq!(aux_chord("w", true, false, M::SUPER, true), None, "Cmd-W is recorded");
         let own = include_str!("mod.rs");
-        let ev = &own[own.find("    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {").unwrap()..];
+        let ev = &own[own.find("    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);").unwrap()..];
         let ev = &ev[..ev.find("self.prompt_event(id, &event)").unwrap()];
         assert!(ev.contains("aux_chord_of(k, self.aux_mods, self.recorder_listens(id))"), "the window's own recorder is asked");
         let rl = &own[own.find("fn recorder_listens(").unwrap()..];
@@ -11228,7 +11245,8 @@ mod tests {
         let check = run.find("super::key_window_close(&item.selector, self.key_aux").expect("run_command asks key_window_close");
         assert!(check < run.find("\"closeCurrentSession:\" =>").unwrap(), "before the terminal's Close");
         let own = include_str!("mod.rs");
-        let ev = &own[own.find("    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {").unwrap()..];
+        let ev = &own[own.find("    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);").unwrap()..];
         assert!(ev.find("key_aux_after(").unwrap() < ev.find("self.prompt_event(id, &event)").unwrap());
         // AppKit hands Cmd-W to a panel as a key, not to the menu: that key closes the panel too,
         // before the panel's own handler (a text field) sees it.

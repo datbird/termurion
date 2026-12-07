@@ -615,6 +615,10 @@ struct SwapChain {
     present_mode: wgt::PresentMode,
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
+    // Termurion patch: set when Present(DXGI_PRESENT_DO_NOT_WAIT) returns
+    // DXGI_ERROR_WAS_STILL_DRAWING so the next acquire_texture reconfigures
+    // the swapchain and resets the waitable semaphore cleanly.
+    needs_reconfigure: bool,
 }
 
 enum SurfaceTarget {
@@ -1702,6 +1706,7 @@ impl crate::Surface for Surface {
             present_mode: config.present_mode,
             format: config.format,
             size: config.extent,
+            needs_reconfigure: false,
         });
 
         Ok(())
@@ -1730,6 +1735,14 @@ impl crate::Surface for Surface {
     ) -> Result<crate::AcquiredSurfaceTexture<Api>, crate::SurfaceError> {
         let mut swapchain = self.swap_chain.write();
         let sc = swapchain.as_mut().unwrap();
+
+        // Termurion patch: a skipped Present(DXGI_PRESENT_DO_NOT_WAIT) did not consume
+        // a frame-latency waitable semaphore permit. Return Outdated before sc.wait()
+        // so the swapchain is reconfigured and the semaphore is reset cleanly.
+        if sc.needs_reconfigure {
+            sc.needs_reconfigure = false;
+            return Err(crate::SurfaceError::Outdated);
+        }
 
         match self.options.latency_waitable_object {
             wgt::Dx12UseFrameLatencyWaitableObject::None
@@ -1837,15 +1850,23 @@ impl crate::Queue for Queue {
         let (interval, flags) = match sc.present_mode {
             // We only allow immediate if ALLOW_TEARING is valid.
             wgt::PresentMode::Immediate => (0, Dxgi::DXGI_PRESENT_ALLOW_TEARING),
-            wgt::PresentMode::Mailbox => (0, Dxgi::DXGI_PRESENT::default()),
-            wgt::PresentMode::Fifo => (1, Dxgi::DXGI_PRESENT::default()),
+            // Termurion patch: pass DXGI_PRESENT_DO_NOT_WAIT on Mailbox/Fifo so DWM
+            // backpressure returns DXGI_ERROR_WAS_STILL_DRAWING instead of blocking the
+            // UI thread cross-process in Present.
+            wgt::PresentMode::Mailbox => (0, Dxgi::DXGI_PRESENT_DO_NOT_WAIT),
+            wgt::PresentMode::Fifo => (1, Dxgi::DXGI_PRESENT_DO_NOT_WAIT),
             m => unreachable!("Cannot make surface with present mode {m:?}"),
         };
 
         profiling::scope!("IDXGISwapchain3::Present");
-        unsafe { sc.raw.Present(interval, flags) }
-            .ok()
-            .into_device_result("Present")?;
+        // Termurion patch: treat DXGI_ERROR_WAS_STILL_DRAWING as a skipped frame
+        // (SurfaceError::Timeout) and flag needs_reconfigure instead of DeviceError::Lost.
+        let hr = unsafe { sc.raw.Present(interval, flags) };
+        if hr == Dxgi::DXGI_ERROR_WAS_STILL_DRAWING {
+            sc.needs_reconfigure = true;
+            return Err(crate::SurfaceError::Timeout);
+        }
+        hr.ok().into_device_result("Present")?;
 
         Ok(())
     }

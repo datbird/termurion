@@ -260,6 +260,10 @@ impl super::Device {
     //
     // Once this method completes, the surface is able to be resized or deleted.
     pub(super) unsafe fn wait_for_present_queue_idle(&self) -> Result<(), crate::DeviceError> {
+        // Termurion patch: bound the idle wait so a wedged present queue/DWM cannot
+        // hang the UI thread cross-process during resize or unconfigure.
+        const PRESENT_QUEUE_IDLE_TIMEOUT_MS: u32 = 2000;
+
         let cur_value = unsafe { self.idler.fence.GetCompletedValue() };
         if cur_value == !0 {
             return Err(crate::DeviceError::Lost);
@@ -272,8 +276,23 @@ impl super::Device {
             .into_device_result("Signal")?;
         let hr = unsafe { self.idler.fence.SetEventOnCompletion(value, event.0) };
         hr.into_device_result("Set event")?;
-        unsafe { Threading::WaitForSingleObject(event.0, Threading::INFINITE) };
-        Ok(())
+        match unsafe { Threading::WaitForSingleObject(event.0, PRESENT_QUEUE_IDLE_TIMEOUT_MS) } {
+            Foundation::WAIT_OBJECT_0 => Ok(()),
+            Foundation::WAIT_TIMEOUT => {
+                log::error!(
+                    "wait_for_present_queue_idle timed out after {PRESENT_QUEUE_IDLE_TIMEOUT_MS}ms"
+                );
+                Err(crate::DeviceError::Lost)
+            }
+            Foundation::WAIT_ABANDONED | Foundation::WAIT_FAILED => {
+                log::error!("wait_for_present_queue_idle failed");
+                Err(crate::DeviceError::Lost)
+            }
+            other => {
+                log::error!("wait_for_present_queue_idle unexpected wait status: 0x{other:x?}");
+                Err(crate::DeviceError::Lost)
+            }
+        }
     }
 
     /// When generating the vertex shader, the fragment stage must be passed if it exists!

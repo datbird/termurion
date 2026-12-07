@@ -1,12 +1,14 @@
 //! Windows-only extras: a Jump List, a taskbar badge and DLL search hardening have no Unix meaning,
 //! so each call succeeds without doing anything.
 
-pub fn jump_list(_m: &crate::jumplist::Model, _exe: &std::path::Path) -> Result<Vec<Vec<String>>, String> {
-    Ok(Vec::new())
-}
+pub fn set_jump_list_wake(_cb: std::sync::Arc<dyn Fn() + Send + Sync>) {}
 
-pub fn jump_list_clear() -> Result<(), String> {
-    Ok(())
+pub fn jump_list_enqueue(_m: crate::jumplist::Model, _exe: std::path::PathBuf) {}
+
+pub fn jump_list_enqueue_clear() {}
+
+pub fn jump_list_take_results() -> Vec<Result<Vec<Vec<String>>, String>> {
+    Vec::new()
 }
 
 pub fn taskbar_progress(_hwnd: isize, _label: &str) -> Result<(), String> {
@@ -54,7 +56,10 @@ mod tests {
 
     #[test]
     fn unix_shell_extras_are_noops() {
-        assert!(jump_list_clear().is_ok());
+        set_jump_list_wake(std::sync::Arc::new(|| {}));
+        jump_list_enqueue(crate::jumplist::Model { tasks: Vec::new(), categories: Vec::new() }, std::path::PathBuf::new());
+        jump_list_enqueue_clear();
+        assert!(jump_list_take_results().is_empty());
         assert!(taskbar_progress(1, "3").is_ok());
         assert!(dll_hardening().is_ok());
         taskbar_watch(1);

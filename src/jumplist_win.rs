@@ -1,10 +1,10 @@
 //! The Jump List committed through COM (m13v1 Task 6): `ICustomDestinationList` for Tasks and the
 //! custom categories, `IApplicationDestinations` for the "Remove Recent Profiles" clear. Each link
 //! is an `IShellLinkW` to Termurion's own exe with `jumplist::args_string`'s arguments and
-//! `PKEY_Title` set. Nothing here runs in a test: the app side hands `commit` to the pure
-//! `jumplist` code as an injected writer.
+//! `PKEY_Title` set. UI callers queue work onto a dedicated STA worker thread (`termurion-jumplist`)
+//! so shell COM RPCs never block the Win32 message loop; nothing here runs COM in a test build.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use windows::Win32::Storage::EnhancedStorage::PKEY_Title;
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
@@ -151,6 +151,169 @@ pub fn clear_recent_destinations() -> Result<(), String> {
     unsafe { all.RemoveAllDestinations() }.map_err(|e| format!("Jump List: {e}"))
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum NextJob {
+    Clear,
+    Commit(Model, PathBuf),
+}
+
+const MAX_RESULTS: usize = 16;
+
+/// Bounded O(1) queue between the UI thread and the `termurion-jumplist` STA worker.
+/// Pending commits coalesce to the newest model; a clear discards any earlier stale commit and
+/// always executes before any subsequent commit.
+#[derive(Default)]
+struct State {
+    pending_clear: bool,
+    pending_commit: Option<(Model, PathBuf)>,
+    results: Vec<Result<Vec<Vec<String>>, String>>,
+}
+
+impl State {
+    fn enqueue_clear(&mut self) {
+        self.pending_clear = true;
+        self.pending_commit = None;
+    }
+
+    fn enqueue_commit(&mut self, model: Model, exe: PathBuf) {
+        self.pending_commit = Some((model, exe));
+    }
+
+    fn take_next(&mut self) -> Option<NextJob> {
+        if self.pending_clear {
+            self.pending_clear = false;
+            return Some(NextJob::Clear);
+        }
+        self.pending_commit.take().map(|(m, exe)| NextJob::Commit(m, exe))
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn push_result(&mut self, res: Result<Vec<Vec<String>>, String>) {
+        if self.results.len() >= MAX_RESULTS {
+            let drop_n = self.results.len() + 1 - MAX_RESULTS;
+            self.results.drain(..drop_n);
+        }
+        self.results.push(res);
+    }
+
+    #[cfg_attr(test, allow(dead_code))]
+    fn take_results(&mut self) -> Vec<Result<Vec<Vec<String>>, String>> {
+        std::mem::take(&mut self.results)
+    }
+}
+
+#[cfg(not(test))]
+type WakeCb = std::sync::Arc<dyn Fn() + Send + Sync>;
+
+#[cfg(not(test))]
+static WAKE: std::sync::Mutex<Option<WakeCb>> = std::sync::Mutex::new(None);
+
+#[cfg(not(test))]
+struct Worker {
+    state: std::sync::Mutex<State>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(not(test))]
+static WORKER: std::sync::OnceLock<Option<std::sync::Arc<Worker>>> = std::sync::OnceLock::new();
+
+#[cfg(not(test))]
+fn worker() -> Option<&'static std::sync::Arc<Worker>> {
+    WORKER
+        .get_or_init(|| {
+            let shared = std::sync::Arc::new(Worker {
+                state: std::sync::Mutex::new(State::default()),
+                cv: std::sync::Condvar::new(),
+            });
+            let bg = std::sync::Arc::clone(&shared);
+            std::thread::Builder::new()
+                .name("termurion-jumplist".into())
+                .spawn(move || worker_loop(bg))
+                .ok()
+                .map(|_| shared)
+        })
+        .as_ref()
+}
+
+#[cfg(not(test))]
+fn worker_loop(shared: std::sync::Arc<Worker>) {
+    // One STA apartment kept alive for the worker thread's lifetime.
+    let _com = ComInit::new();
+    loop {
+        let job = {
+            let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            loop {
+                if let Some(job) = s.take_next() {
+                    break job;
+                }
+                s = shared.cv.wait(s).unwrap_or_else(|e| e.into_inner());
+            }
+        };
+        let res = match job {
+            NextJob::Clear => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(clear_recent_destinations)) {
+                Ok(Ok(())) => Ok(Vec::new()),
+                Ok(Err(e)) => Err(e),
+                Err(_) => Err("Jump List: clear panicked".to_string()),
+            },
+            NextJob::Commit(m, exe) => match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| commit(&m, &exe))) {
+                Ok(r) => r,
+                Err(_) => Err("Jump List: commit panicked".to_string()),
+            },
+        };
+        {
+            let mut s = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.push_result(res);
+        }
+        let cb = WAKE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
+/// Registers the UI wake callback invoked after a Jump List job finishes on the STA worker.
+pub fn set_wake(cb: std::sync::Arc<dyn Fn() + Send + Sync>) {
+    #[cfg(not(test))]
+    {
+        *WAKE.lock().unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+    #[cfg(test)]
+    {
+        let _ = cb;
+    }
+}
+
+/// Queues a non-blocking Jump List commit onto the STA worker thread, coalescing any older pending model.
+pub fn enqueue_commit(m: Model, exe: PathBuf) {
+    #[cfg(not(test))]
+    if let Some(w) = worker() {
+        w.state.lock().unwrap_or_else(|e| e.into_inner()).enqueue_commit(m, exe);
+        w.cv.notify_one();
+    }
+    #[cfg(test)]
+    {
+        let _ = (m, exe);
+    }
+}
+
+/// Queues a non-blocking `IApplicationDestinations::RemoveAllDestinations` clear onto the STA worker thread.
+pub fn enqueue_clear() {
+    #[cfg(not(test))]
+    if let Some(w) = worker() {
+        w.state.lock().unwrap_or_else(|e| e.into_inner()).enqueue_clear();
+        w.cv.notify_one();
+    }
+}
+
+/// Drains finished Jump List worker outcomes without blocking.
+pub fn take_results() -> Vec<Result<Vec<Vec<String>>, String>> {
+    #[cfg(not(test))]
+    if let Some(w) = WORKER.get().and_then(|o| o.as_ref()) {
+        return w.state.lock().unwrap_or_else(|e| e.into_inner()).take_results();
+    }
+    Vec::new()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -163,5 +326,38 @@ mod tests {
         let src = include_str!("jumplist_win.rs");
         let live = src.split("#[cfg(test)]\nmod tests").next().unwrap();
         assert!(live.contains("Err(e) if access_denied(e.code().0)") && live.contains("Err(e) => return Err(e),"));
+    }
+
+    #[test]
+    fn state_coalesces_commits_and_orders_clear_before_commit() {
+        let model_with = |title: &str| Model {
+            tasks: vec![Link { title: title.to_string(), args: vec!["--new-window".to_string()] }],
+            categories: Vec::new(),
+        };
+        let mut s = State::default();
+        assert_eq!(s.take_next(), None);
+
+        // Consecutive commits coalesce to the newest model.
+        s.enqueue_commit(model_with("first"), PathBuf::from("a.exe"));
+        s.enqueue_commit(model_with("second"), PathBuf::from("b.exe"));
+        assert_eq!(s.take_next(), Some(NextJob::Commit(model_with("second"), PathBuf::from("b.exe"))));
+        assert_eq!(s.take_next(), None);
+
+        // A clear discards an older queued commit and runs before any subsequent commit.
+        s.enqueue_commit(model_with("stale"), PathBuf::from("a.exe"));
+        s.enqueue_clear();
+        s.enqueue_commit(model_with("after-clear"), PathBuf::from("b.exe"));
+        assert_eq!(s.take_next(), Some(NextJob::Clear));
+        assert_eq!(s.take_next(), Some(NextJob::Commit(model_with("after-clear"), PathBuf::from("b.exe"))));
+        assert_eq!(s.take_next(), None);
+
+        // Results are bounded in O(1) memory and drained cleanly.
+        for i in 0..(MAX_RESULTS + 5) {
+            s.push_result(Err(format!("err-{i}")));
+        }
+        let drained = s.take_results();
+        assert_eq!(drained.len(), MAX_RESULTS);
+        assert_eq!(drained.first(), Some(&Err("err-5".to_string())));
+        assert!(s.take_results().is_empty());
     }
 }

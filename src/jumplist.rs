@@ -344,29 +344,46 @@ pub struct Sync {
 }
 
 impl Sync {
-    /// One pass: nothing when `due` is clear; a wake time while the gap since the last commit
-    /// holds the rebuild back; otherwise clears `due`, builds the model, drops every link a commit
-    /// saw removed and hands it to `write` (the injected COM writer), merging the removed items it
-    /// reports into the kept list (never replacing it). A failure is not retried until `due` is set again, and is reported once.
-    pub fn tick(&mut self, due: &mut bool, now: std::time::Instant, build: &dyn Fn() -> Model, write: &mut dyn FnMut(&Model) -> Result<Vec<Vec<String>>, String>) -> Tick {
+    /// Checks whether a rebuild is due and within `REBUILD_GAP`: returns `(Some(wake), None)` when
+    /// held back by the gap, `(None, Some(model))` when a build should run (clearing `due` and
+    /// recording `now`), or `(None, None)` when nothing is due.
+    pub fn next_due(&mut self, due: &mut bool, now: std::time::Instant, build: &dyn Fn() -> Model) -> (Option<std::time::Instant>, Option<Model>) {
         if !*due {
-            return Tick::default();
+            return (None, None);
         }
         if let Some(last) = self.last {
             let at = last + REBUILD_GAP;
             if now < at {
-                return Tick { wake: Some(at), ..Tick::default() };
+                return (Some(at), None);
             }
         }
         *due = false;
         self.last = Some(now);
-        match write(&without_removed(build(), &self.removed.list)) {
+        (None, Some(without_removed(build(), &self.removed.list)))
+    }
+
+    /// Applies a finished Jump List write or clear outcome: merges removed items into the kept list
+    /// and reports a failure once until the next success.
+    pub fn apply_result(&mut self, result: Result<Vec<Vec<String>>, String>) -> Tick {
+        match result {
             Ok(removed) => {
                 self.failed = false;
                 Tick { save_removed: self.removed.merge(removed), ..Tick::default() }
             }
             Err(e) => Tick { banner: (!std::mem::replace(&mut self.failed, true)).then_some(e), ..Tick::default() },
         }
+    }
+
+    /// One pass: nothing when `due` is clear; a wake time while the gap since the last commit
+    /// holds the rebuild back; otherwise clears `due`, builds the model, drops every link a commit
+    /// saw removed and hands it to `write` (the injected COM writer), merging the removed items it
+    /// reports into the kept list (never replacing it). A failure is not retried until `due` is set again, and is reported once.
+    pub fn tick(&mut self, due: &mut bool, now: std::time::Instant, build: &dyn Fn() -> Model, write: &mut dyn FnMut(&Model) -> Result<Vec<Vec<String>>, String>) -> Tick {
+        let (wake, model) = self.next_due(due, now, build);
+        let Some(model) = model else {
+            return Tick { wake, ..Tick::default() };
+        };
+        self.apply_result(write(&model))
     }
 }
 

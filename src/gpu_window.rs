@@ -202,6 +202,7 @@ impl WgpuWindow {
             desired_maximum_frame_latency: 2,
             color_space: wgpu::SurfaceColorSpace::Auto,
         };
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
         surface.configure(&on.device, &config);
         let mut renderer = Renderer::new(&on.device, &on.queue, format, font, px);
         renderer.set_view_formats(render_fx_gpu::view_formats_supported(&on.adapter));
@@ -285,6 +286,7 @@ impl WgpuWindow {
 
     fn configure(&self) {
         if let Some(s) = &self.surface {
+            let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
             s.configure(&self.on().device, &self.config);
         }
     }
@@ -307,7 +309,10 @@ impl WgpuWindow {
             self.acquire = Acquire { wait: wait_start.elapsed(), dropped: true };
             return Err(RenderError::Skip);
         };
-        let acquired = surface.get_current_texture();
+        let acquired = {
+            let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::RenderAcquire);
+            surface.get_current_texture()
+        };
         let dropped = matches!(acquired, wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded);
         self.acquire = Acquire { wait: wait_start.elapsed(), dropped };
         let texture = match acquired {
@@ -326,6 +331,7 @@ impl WgpuWindow {
     /// Draws `frame` into a drawable, lets `overlay` draw over it in the same command buffer and
     /// submit, and presents it.
     fn draw_into(&mut self, target: Target, frame: &Frame, fx: Option<FxFrame<'_>>, mut overlay: Option<OverlayDraw<'_>>) -> Result<Drawn, RenderError> {
+        let wd_draw = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::RenderDraw);
         let texture = target.texture();
         let (w, h) = (self.config.width, self.config.height);
         let fx = fx.filter(|_| self.chain.is_some());
@@ -400,9 +406,13 @@ impl WgpuWindow {
             ov.finish();
         }
         let draw = draw_start.map(|t| t.elapsed());
+        drop(wd_draw);
         let present_start = self.timing.then(Instant::now);
         match target {
-            Target::Surface(t) => self.on().queue.present(t),
+            Target::Surface(t) => {
+                let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::RenderPresent);
+                self.on().queue.present(t);
+            }
             #[cfg(test)]
             Target::Offscreen(_) => {}
         }
@@ -474,7 +484,9 @@ impl WgpuWindow {
         let view_formats = if target.is_some() && format.is_srgb() && render_fx_gpu::view_formats_supported(&on.adapter) { vec![format.remove_srgb_suffix()] } else { vec![] };
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_DST);
         self.config = wgpu::SurfaceConfiguration { usage, format, alpha_mode, view_formats, ..self.config.clone() };
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
         surface.configure(&on.device, &self.config);
+        drop(_wd);
         // The atlas, rows and spare lists start over with the backend (`Renderer::rebuild_gpu`).
         self.renderer.rebuild_gpu(&on.device, &on.queue, format);
         self.renderer.set_view_formats(render_fx_gpu::view_formats_supported(&on.adapter));
@@ -1006,5 +1018,42 @@ pub(crate) mod tests {
         let body = &body[..body.find("GetCurrentBackBufferIndex").unwrap()];
         assert!(body.contains("if !unsafe { sc.wait(timeout) }?"), "acquire_texture must check sc.wait(timeout) bool");
         assert!(body.contains("return Err(crate::SurfaceError::Timeout);"), "acquire_texture must return Timeout on false");
+    }
+
+    /// Vendored wgpu-hal must pass DXGI_PRESENT_DO_NOT_WAIT on Fifo/Mailbox, handle
+    /// DXGI_ERROR_WAS_STILL_DRAWING as Timeout (not DeviceError::Lost), and reconfigure on the
+    /// next acquire_texture so the waitable semaphore never leaks a permit.
+    #[test]
+    fn dx12_present_uses_do_not_wait_and_handles_was_still_drawing() {
+        let src = include_str!("../crates/wgpu-hal/src/dx12/mod.rs");
+        let present = &src[src.find("unsafe fn present(").unwrap()..];
+        let present = &present[..present.find("unsafe fn get_timestamp_period(").unwrap()];
+        assert!(present.contains("wgt::PresentMode::Immediate => (0, Dxgi::DXGI_PRESENT_ALLOW_TEARING)"), "Immediate must not combine DO_NOT_WAIT with ALLOW_TEARING");
+        assert!(present.contains("wgt::PresentMode::Mailbox => (0, Dxgi::DXGI_PRESENT_DO_NOT_WAIT)"), "Mailbox must use DXGI_PRESENT_DO_NOT_WAIT");
+        assert!(present.contains("wgt::PresentMode::Fifo => (1, Dxgi::DXGI_PRESENT_DO_NOT_WAIT)"), "Fifo must use DXGI_PRESENT_DO_NOT_WAIT");
+        assert!(present.contains("Dxgi::DXGI_ERROR_WAS_STILL_DRAWING"), "present must check DXGI_ERROR_WAS_STILL_DRAWING");
+        assert!(present.contains("sc.needs_reconfigure = true;"), "present must flag needs_reconfigure on WAS_STILL_DRAWING");
+        assert!(present.contains("return Err(crate::SurfaceError::Timeout);"), "present must return Timeout on WAS_STILL_DRAWING");
+
+        let acquire = &src[src.find("unsafe fn acquire_texture(").unwrap()..];
+        let acquire = &acquire[..acquire.find("GetCurrentBackBufferIndex").unwrap()];
+        let reconf_at = acquire.find("if sc.needs_reconfigure").expect("acquire_texture must check sc.needs_reconfigure");
+        let wait_at = acquire.find("sc.wait(timeout)").expect("acquire_texture calls sc.wait");
+        assert!(reconf_at < wait_at, "needs_reconfigure must run before sc.wait(timeout)");
+        assert!(acquire[reconf_at..wait_at].contains("sc.needs_reconfigure = false;") && acquire[reconf_at..wait_at].contains("return Err(crate::SurfaceError::Outdated);"));
+    }
+
+    /// Vendored wgpu-hal must bound wait_for_present_queue_idle so a wedged DWM/present queue
+    /// returns DeviceError::Lost instead of hanging the UI thread forever.
+    #[test]
+    fn dx12_wait_for_present_queue_idle_is_bounded() {
+        let src = include_str!("../crates/wgpu-hal/src/dx12/device.rs");
+        let body = &src[src.find("unsafe fn wait_for_present_queue_idle(").unwrap()..];
+        let body = &body[..body.find("\n    }").unwrap()];
+        assert!(body.contains("PRESENT_QUEUE_IDLE_TIMEOUT_MS"), "wait_for_present_queue_idle must define a bounded timeout");
+        assert!(!body.contains("INFINITE"), "wait_for_present_queue_idle must never wait INFINITE");
+        assert!(body.contains("Foundation::WAIT_OBJECT_0 => Ok(())"));
+        assert!(body.contains("Foundation::WAIT_TIMEOUT") && body.contains("Err(crate::DeviceError::Lost)"));
+        assert!(body.contains("Foundation::WAIT_ABANDONED | Foundation::WAIT_FAILED"));
     }
 }

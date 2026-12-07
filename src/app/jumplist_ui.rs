@@ -92,12 +92,12 @@ fn read_tab_file(path: &Path) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
-fn write_list(m: &jumplist::Model, exe: &Path) -> Result<Vec<Vec<String>>, String> {
-    crate::platform::shell_extras::jump_list(m, exe)
+fn enqueue_list(m: jumplist::Model, exe: PathBuf) {
+    crate::platform::shell_extras::jump_list_enqueue(m, exe);
 }
 
-fn clear_destinations() -> Result<(), String> {
-    crate::platform::shell_extras::jump_list_clear()
+fn enqueue_clear() {
+    crate::platform::shell_extras::jump_list_enqueue_clear();
 }
 
 impl App {
@@ -128,10 +128,24 @@ impl App {
         crate::profile_menu::open_all_guids(&tree, "").into_iter().filter_map(|g| rows.iter().find(|r| r.0 == g).map(|r| (r.0.clone(), r.1.clone()))).collect()
     }
 
-    /// Rebuilds the Jump List when it is due, at most once a second; answers when to look again.
+    /// Drains finished Jump List worker outcomes and rebuilds the Jump List when it is due,
+    /// at most once a second; answers when to look again.
     pub(super) fn jump_list_tick(&mut self) -> Option<Instant> {
         self.gpu.as_ref()?;
         self.recents_ready();
+        for res in crate::platform::shell_extras::jump_list_take_results() {
+            let tick = self.jump_sync.apply_result(res);
+            if let Some(e) = tick.banner {
+                self.banners.set(BANNER, e);
+                self.redraw();
+            }
+            if let (true, Some(dir)) = (tick.save_removed, recents_dir())
+                && let Err(e) = store_removed(&dir, &self.jump_sync.removed)
+            {
+                self.banners.set(BANNER, format!("Termurion could not save the removed Jump List items: {e}"));
+                self.redraw();
+            }
+        }
         let key = self.globals.bool(KEY);
         if self.jump_sync.key_seen.replace(key).is_some_and(|k| k != key) {
             self.jump_list_due = true;
@@ -149,17 +163,11 @@ impl App {
             self.jump_list_due = false;
             return None;
         };
-        let tick = self.jump_sync.tick(&mut self.jump_list_due, Instant::now(), &|| built.clone(), &mut |m| write_list(m, &exe));
-        if let Some(e) = tick.banner {
-            self.banners.set(BANNER, e);
-            self.redraw();
+        let (wake, model) = self.jump_sync.next_due(&mut self.jump_list_due, Instant::now(), &|| built.clone());
+        if let Some(model) = model {
+            enqueue_list(model, exe);
         }
-        if let (true, Some(dir)) = (tick.save_removed, recents_dir())
-            && let Err(e) = store_removed(&dir, &self.jump_sync.removed) {
-                self.banners.set(BANNER, format!("Termurion could not save the removed Jump List items: {e}"));
-                self.redraw();
-            }
-        tick.wake
+        wake
     }
 
     /// A session started with this saved profile (`SF:393-397`): with the key on it moves to the
@@ -192,10 +200,7 @@ impl App {
             let _ = store_recents(&dir, &self.recents);
             delete_orphans(&dir, &self.recents);
         }
-        if let Err(e) = clear_destinations() {
-            self.banners.set(BANNER, e);
-            self.redraw();
-        }
+        enqueue_clear();
         self.jump_list_due = true;
     }
 
@@ -271,5 +276,17 @@ mod judged_tests {
             assert!(b.contains("let _com = ComInit::new();"), "{f}: CoInitializeEx is balanced");
         }
         assert!(win.contains("CoUninitialize()"));
+    }
+
+    #[test]
+    fn ui_thread_never_calls_synchronous_jumplist_com() {
+        let me = include_str!("jumplist_ui.rs").split("\n#[cfg(test)]").next().unwrap();
+        for banned in ["jumplist_win::commit", "jumplist_win::clear_recent_destinations", "shell_extras::jump_list(", "shell_extras::jump_list_clear("] {
+            assert!(!me.contains(banned), "jumplist_ui.rs must not call {banned} synchronously on the UI thread");
+        }
+        let win = include_str!("../jumplist_win.rs");
+        let live_win = win.split("\n#[cfg(test)]").next().unwrap();
+        assert!(live_win.contains("\"termurion-jumplist\""), "jumplist_win must run COM on termurion-jumplist STA thread");
+        assert!(live_win.contains("pub fn enqueue_commit(") && live_win.contains("pub fn enqueue_clear(") && live_win.contains("pub fn take_results("));
     }
 }
