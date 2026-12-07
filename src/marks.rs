@@ -175,7 +175,7 @@ pub struct Marks {
     /// Between 133;B and 133;C.
     in_command: bool,
     /// True between a redrawing 133;A (while `in_command` was true) and its closing 133;B/C/D.
-    repainting: bool,
+    pub(crate) repainting: bool,
     /// After 133;C until the command ends or the next prompt starts: a command runs and its
     /// output started at `output_start`.
     running: bool,
@@ -389,6 +389,7 @@ impl Marks {
     pub(crate) fn program_ended(&mut self) {
         self.in_command = false;
         self.running = false;
+        self.repainting = false;
         // An ended or restarted pane's old prompt must not offer a cd into the new shell (S5).
         self.path_candidates.clear();
         self.path_marks.clear();

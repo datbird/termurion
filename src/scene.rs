@@ -4786,6 +4786,7 @@ pub fn status_bar(frame: &mut Frame, d: &StatusBarDraw, cell: (f32, f32)) {
 pub fn cut_out(frame: &mut Frame, r: Rect, line_h: f32) {
     // It changes what the frame holds: deferred rows go in first.
     frame.settle();
+    frame.mark_cut();
     let mut extra = Vec::new();
     let heights = &frame.face_heights;
     for row in frame.rows.iter_mut() {
@@ -4813,6 +4814,7 @@ pub fn cut_out(frame: &mut Frame, r: Rect, line_h: f32) {
 pub fn cut_rows_from(frame: &mut Frame, r: Rect, line_h: f32) {
     // It changes what the frame holds: deferred rows go in first.
     frame.settle();
+    frame.mark_cut();
     // The box itself cuts every stroke under it, rows with text or not (a row of underlined
     // spaces pushes no text row).
     cut_quads(frame, r);
@@ -4840,6 +4842,7 @@ pub fn cut_rows_from(frame: &mut Frame, r: Rect, line_h: f32) {
 pub fn cut_quads(frame: &mut Frame, r: Rect) {
     // It changes what the frame holds: deferred rows go in first.
     frame.settle();
+    frame.mark_cut();
     for quads in [&mut frame.underlines, &mut frame.strikes, &mut frame.scrollbars] {
         *quads = quads.drain(..).flat_map(|q| outside(q.rect, r).into_iter().map(move |rect| Quad { rect, ..q })).collect();
     }
@@ -4852,6 +4855,7 @@ pub fn cut_quads(frame: &mut Frame, r: Rect) {
 pub fn cut_glyphs(frame: &mut Frame, r: Rect) {
     // It changes what the frame holds: deferred rows go in first.
     frame.settle();
+    frame.mark_cut();
     trim_glyphs(&mut frame.glyphs, |_| Some(r));
 }
 
@@ -4889,6 +4893,7 @@ fn trim_glyphs(glyphs: &mut Vec<CellGlyph>, hole: impl Fn(&CellGlyph) -> Option<
 pub fn lay_over(frame: &mut Frame, layer: Frame, area: Rect, alpha: f32, under: Rgb, line_h: f32) {
     // It changes what the frame holds: deferred rows go in first.
     frame.settle();
+    frame.mark_cut();
     let alpha = alpha.clamp(0.0, 1.0);
     if alpha >= 0.5 {
         cut_out(frame, area, line_h);

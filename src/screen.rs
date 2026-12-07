@@ -3391,6 +3391,7 @@ impl Screen {
         // The ESC in it cancelled any sequence the program left open; the scanner follows (it
         // reads the program's bytes only, so it would still be inside that sequence).
         self.restart_scanner();
+        self.repaint_hold_at = None;
         // Key reporting goes back to the profile's: no program flags, no menu choices.
         self.term.clear_keyboard_modes();
         self.term.bidi_explicit = false;
@@ -3459,6 +3460,7 @@ impl Screen {
         };
         // DECSTBM homes the cursor, so it is put back: the text stays where it was.
         let _ = self.feed_raw(format!("{END_RESET}\x1b[{row};{col}H").as_bytes());
+        self.repaint_hold_at = None;
         // The parser has no mode 2031; the scanner's own flag goes off here.
         self.set_color_scheme_reports(false);
         self.restart_scanner();
@@ -8405,5 +8407,23 @@ mod tests {
         s.feed(b"\x1b[?25l\x1b[2K\r\x1b]133;A\x07> ");
         assert_eq!(s.repaint_hold_at, None);
         assert!(!s.prompt_repaint_holding(std::time::Instant::now()));
+    }
+
+    #[test]
+    fn soft_reset_and_program_ended_clear_prompt_repaint_state() {
+        let mut s = Screen::new(40, 4);
+        s.feed(b"\x1b]133;A\x07> \x1b]133;B\x07echo\x1b[?25l\x1b]133;A\x07> ");
+        assert!(s.marks.repainting);
+        assert!(s.repaint_hold_at.is_some());
+        s.soft_reset();
+        assert_eq!(s.repaint_hold_at, None);
+
+        s.feed(b"\x1b]133;A\x07> \x1b]133;B\x07echo\x1b[?25l\x1b]133;A\x07> ");
+        assert!(s.marks.repainting);
+        assert!(s.repaint_hold_at.is_some());
+        s.program_ended();
+        assert!(!s.marks.repainting);
+        assert!(!s.marks.entering_command());
+        assert_eq!(s.repaint_hold_at, None);
     }
 }

@@ -1995,6 +1995,8 @@ mod install_tests {
         assert_eq!(install_plan("C:\\Program Files\\Git\\bin\\bash.exe --login"), Plan::Curl);
         assert_eq!(install_plan("nu"), Plan::Curl);
         assert_eq!(install_plan("/opt/homebrew/bin/nu --interactive"), Plan::Curl);
+        assert_eq!(install_plan(r#""C:\Program Files\nu\bin\nu.exe" --login"#), Plan::Curl);
+        assert_eq!(install_plan("'/opt/my shell/xonsh'"), Plan::Curl);
         assert_eq!(install_plan("cmd.exe"), Plan::Unsupported);
     }
 }
@@ -2015,8 +2017,11 @@ pub(super) const INSTALL_UTILITIES_KEY: &str = "NoSyncInstallUtilities";
 
 pub(super) fn install_plan(cmdline: &str) -> Plan {
     let c = cmdline.to_lowercase();
-    let first = c.split_whitespace().next().unwrap_or("");
-    let stem = first.trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("");
+    let first = crate::posix_words::split(&c)
+        .ok()
+        .and_then(|v| v.into_iter().next())
+        .unwrap_or_else(|| c.split_whitespace().next().unwrap_or("").trim_matches(['"', '\'']).to_string());
+    let stem = first.rsplit(['\\', '/']).next().unwrap_or("");
     let stem = stem.strip_suffix(".exe").unwrap_or(stem);
     if c.contains("pwsh") || c.contains("powershell") {
         Plan::Pwsh

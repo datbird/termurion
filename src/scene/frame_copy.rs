@@ -283,6 +283,8 @@ pub struct Pending {
     /// Panes deferred so far, and what was put in before marked places.
     defers: u64,
     log: Vec<Insert>,
+    /// Whether any `cut_*` or `lay_over` trimmed/reordered vectors after pane drawing.
+    cut: bool,
 }
 
 impl Clone for Pending {
@@ -335,6 +337,15 @@ impl Frame {
     /// Whether every deferred pane has been built.
     pub fn settled(&self) -> bool {
         self.pending.waiting.is_empty()
+    }
+
+    /// Whether any `cut_*` or `lay_over` trimmed or reordered frame lists after pane drawing.
+    pub fn was_cut(&self) -> bool {
+        self.pending.cut
+    }
+
+    pub(crate) fn mark_cut(&mut self) {
+        self.pending.cut = true;
     }
 
     /// Builds every deferred pane's rows from its copy, in pane order, into its slot.

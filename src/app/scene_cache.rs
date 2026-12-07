@@ -3,7 +3,10 @@
 //! updating its cells. Anything else that asks the window to draw builds a new frame.
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static NEXT_BUILD_ID: AtomicU64 = AtomicU64::new(1);
 
 /// A kept frame is built again once it is this old, whatever asked. A change that asked for no
 /// frame of its own still shows within this time.
@@ -15,6 +18,8 @@ struct Kept<F> {
     size: (u32, u32),
     /// The cache's epoch when it was drawn (`invalidate`).
     epoch: u64,
+    /// Identifies the `build_frame` pass that produced `frame`.
+    build_id: u64,
 }
 
 pub(super) struct SceneCache<F> {
@@ -29,6 +34,8 @@ pub(super) struct SceneCache<F> {
     epoch: Cell<u64>,
     /// The last renderer setting epoch seen (`sync_look`).
     look: Cell<u64>,
+    /// Build identifier assigned at the start of the most recent `build_frame`.
+    last_build: Cell<u64>,
 }
 
 /// What `take` decides for a frame.
@@ -42,7 +49,7 @@ pub(super) enum Take<F> {
 
 impl<F> Default for SceneCache<F> {
     fn default() -> Self {
-        SceneCache { kept: None, changed: Cell::new(false), fx_asked: false, epoch: Cell::new(0), look: Cell::new(0) }
+        SceneCache { kept: None, changed: Cell::new(false), fx_asked: false, epoch: Cell::new(0), look: Cell::new(0), last_build: Cell::new(0) }
     }
 }
 
@@ -106,9 +113,21 @@ impl<F> SceneCache<F> {
         Take::Build { last: (changed && kept.size == size && kept.epoch == self.epoch.get()).then_some(kept.frame) }
     }
 
+    /// Allocates a globally unique id for the `build_frame` pass starting now.
+    pub(super) fn next_build(&self) -> u64 {
+        let id = NEXT_BUILD_ID.fetch_add(1, Ordering::Relaxed);
+        self.last_build.set(id);
+        id
+    }
+
+    /// Borrows the kept frame only when it came from `build_id` (0 never matches).
+    pub(super) fn kept_frame_for(&self, build_id: u64) -> Option<&F> {
+        (build_id != 0).then(|| self.kept.as_ref().filter(|k| k.build_id == build_id).map(|k| &k.frame)).flatten()
+    }
+
     /// Keeps the frame just drawn (`built` is when its scene was built, not when it was drawn).
     pub(super) fn keep(&mut self, frame: F, built: Instant, size: (u32, u32)) {
-        self.kept = Some(Kept { frame, built, size, epoch: self.epoch.get() });
+        self.kept = Some(Kept { frame, built, size, epoch: self.epoch.get(), build_id: self.last_build.get() });
     }
 }
 
@@ -357,5 +376,26 @@ mod tests {
         let body = &src[start..start + src[start..].find("\n    }\n").unwrap()];
         assert!(!body.contains("redraw_fx("), "pace_fx must not call redraw_fx inside paint");
         assert!(!body.contains("request_redraw("), "pace_fx must not call request_redraw inside paint");
+    }
+
+    #[test]
+    fn kept_frame_for_matches_only_its_build_id() {
+        let t0 = Instant::now();
+        let mut c = SceneCache::<u32>::default();
+        assert_eq!(c.kept_frame_for(0), None);
+        let id1 = c.next_build();
+        c.keep(11, t0, (800, 600));
+        assert_eq!(c.kept_frame_for(id1), Some(&11));
+        assert_eq!(c.kept_frame_for(0), None);
+        assert_eq!(c.kept_frame_for(id1 + 999), None);
+        // Advancing next_build for the next frame does not invalidate the still-kept id1 until take.
+        let id2 = c.next_build();
+        assert_eq!(c.kept_frame_for(id1), Some(&11));
+        c.changed();
+        let _ = c.take((800, 600), t0);
+        assert_eq!(c.kept_frame_for(id1), None);
+        c.keep(22, t0, (800, 600));
+        assert_eq!(c.kept_frame_for(id1), None);
+        assert_eq!(c.kept_frame_for(id2), Some(&22));
     }
 }

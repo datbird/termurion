@@ -5117,25 +5117,28 @@ impl App {
             return crate::shell_inject::inject(cmd, &script);
         }
         let allow_system_bash = crate::platform::OS_NAME != "macOS";
-        if !crate::shell_inject::unix_shell_supported(cmd, allow_system_bash) {
-            return None;
-        }
-        let dir = self.ensure_unix_shell_integration()?;
+        let dir_path = crate::shell_inject::unix_script_dir(&crate::platform::paths::config_base());
+        let dir = dir_path.to_str()?;
         let home = crate::platform::paths::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
         let combined = crate::shell_inject::inherited_and_session_env(env);
-        let (delta, rewritten) = crate::shell_inject::unix_inject(cmd, &dir, &home, &combined, allow_system_bash)?;
+        let (delta, rewritten) = crate::shell_inject::unix_inject(cmd, dir, &home, &combined, allow_system_bash)?;
+        self.ensure_unix_shell_integration(&dir_path)?;
         crate::shell_inject::apply_env_delta(env, &delta);
         rewritten
     }
 
-    fn ensure_unix_shell_integration(&mut self) -> Option<String> {
-        let dir_path = crate::shell_inject::unix_script_dir(&crate::platform::paths::config_base());
-        let dir = crate::localfs::LocalPath::judge(&dir_path)?;
-        if let Err(e) = crate::shell_inject::write_unix_scripts(&dir) {
-            self.banners.set_clearing("install", format!("Could not save {}: {e}", dir.path().display()));
-            return None;
+    fn ensure_unix_shell_integration(&mut self, dir_path: &std::path::Path) -> Option<()> {
+        let dir = crate::localfs::LocalPath::judge(dir_path)?;
+        match crate::shell_inject::write_unix_scripts(&dir) {
+            Ok(()) => {
+                self.banners.clear("install");
+                Some(())
+            }
+            Err(e) => {
+                self.banners.set_clearing("install", format!("Could not save {}: {e}", dir.path().display()));
+                None
+            }
         }
-        dir.path().to_str().map(str::to_string)
     }
 
     /// The command profile `p` starts and its transport. An SSH profile runs `it2ssh.exe` from
@@ -5676,6 +5679,7 @@ impl App {
         for p in self.panes.values_mut() {
             p.held = None;
             p.held_until = None;
+            p.last_slice = None;
         }
         if let Some(g) = self.gpu.as_ref() {
             normal.family = g.win.renderer().resolve_family(&normal.family);
@@ -7450,6 +7454,7 @@ impl App {
     }
 
     fn build_frame(&mut self) -> Frame {
+        let scene_build_id = self.gpu.as_ref().map_or(0, |g| g.scene.next_build());
         let mut attention: Option<Instant> = None;
         // Every pane's face is measured before the frame (`pane_cell` only reads).
         self.ensure_faces();
@@ -7559,7 +7564,11 @@ impl App {
         self.prepare_inline_chats();
         let mut porthole_hits = Vec::new();
         let mut overlay_drawn: Vec<(mouse::Overlay, Rect)> = Vec::new();
-        let mut held_updates: Vec<(PaneId, Option<crate::flicker::Held>, Option<Instant>)> = Vec::new();
+        enum HeldUpdate {
+            Replay { id: PaneId, entered: Option<crate::flicker::Held>, until: Option<Instant> },
+            Drawn { id: PaneId, held: Option<crate::flicker::Held>, slice: Option<crate::flicker::SliceBounds> },
+        }
+        let mut held_updates: Vec<HeldUpdate> = Vec::new();
         // The focused browser pane's find bar and its mode label, when drawn above the page.
         let mut browser_find_drawn: Option<(Rect, Rect, Option<scene::OldFind>)> = None;
         let bview = self.broadcast_view();
@@ -7671,23 +7680,31 @@ impl App {
                         }
                     }
                     let alt = s.alt_screen();
-                    let keep_held = crate::flicker::should_keep_held(reduce, hold_repaint, alt, s.marks.entering_command());
+                    let now = Instant::now();
+                    let repaint_at = s.prompt_repaint_holding(now).then_some(s.repaint_hold_at).flatten();
+                    let hold_at = crate::flicker::hold_start(reduce, s.cursor_hidden_at, hold_repaint && !alt, repaint_at, now);
                     // Parse While Drawing: the rows are built from a copy once the parse thread is
-                    // let go (`Frame::defer`). A composer, Reduce Flicker, prompt repaint hold, an
+                    // let go (`Frame::defer`). A composer, Reduce Flicker, an active prompt-repaint hold, an
                     // IME composition or a picture draws the pane now, after the deferred panes before it.
-                    let defer = self.parse_thread.is_some() && cover.is_none() && !keep_held && look.ime.is_none() && !scene::shows_images(&s);
+                    // While the cursor is visible at a prompt, `defer` stays enabled with zero slice clones.
+                    let defer = self.parse_thread.is_some() && cover.is_none() && crate::flicker::defer_allowed(reduce, hold_at) && look.ime.is_none() && !scene::shows_images(&s);
                     if !defer {
                         frame.settle();
                     }
                     let marks = crate::flicker::Marks::of(&frame);
                     let (overlay_from, underline_from, strike_from, glyph_from) = (frame.mark(scene::List::Overlay), frame.mark(scene::List::Underlines), frame.mark(scene::List::Strikes), frame.mark(scene::List::Glyphs));
+                    let images_from = frame.mark(scene::List::Images);
                     // Reduce Flicker or HoldScreenDuringPromptRepaint: while the cursor is hidden,
                     // the pane's last live picture stands in for the one it is drawing.
-                    let now = Instant::now();
-                    let repaint_at = s.prompt_repaint_holding(now).then_some(s.repaint_hold_at).flatten();
-                    let hold_at = crate::flicker::hold_start(reduce, s.cursor_hidden_at, hold_repaint && !alt, repaint_at, now);
-                    let images_from = frame.mark(scene::List::Images);
-                    match p.held.as_ref().filter(|h| hold_at.is_some() && h.usable(rect, alt, face, cell, hold_at)) {
+                    let mut held_existing = p.held.as_ref().filter(|h| hold_at.is_some() && h.usable(rect, alt, face, cell, hold_at));
+                    let entered = (held_existing.is_none() && !reduce && hold_at.is_some())
+                        .then(|| {
+                            p.last_slice
+                                .filter(|b| b.usable(rect, alt, face, cell, hold_at))
+                                .and_then(|b| self.gpu.as_ref()?.scene.kept_frame_for(b.build_id).and_then(|f| b.extract(f)))
+                        })
+                        .flatten();
+                    match held_existing.take().or(entered.as_ref()) {
                         Some(h) => {
                             h.replay(&mut frame);
                             let from = frame.at(images_from);
@@ -7696,7 +7713,8 @@ impl App {
                                 let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
                                 composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
                             }
-                            held_updates.push((id, None, hold_at.map(|t| t + crate::flicker::HOLD)));
+                            let until = hold_at.map(|t| t + crate::flicker::HOLD);
+                            held_updates.push(HeldUpdate::Replay { id, entered, until });
                         }
                         None => {
                             draw.fx_rules = Some(p.fx_rules.clone());
@@ -7722,10 +7740,13 @@ impl App {
                                 let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
                                 composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
                             }
-                            // Kept for the next hold; dropped when the switch is off (or not while
-                            // a prompt-repaint hold is active without Reduce Flicker).
-                            let held = (reduce || (keep_held && hold_at.is_none())).then(|| crate::flicker::Held::slice(&frame, &marks, now, rect, alt, face, cell));
-                            held_updates.push((id, held, None));
+                            // Only `Reduce Flicker` clones `Held::slice` per frame; `HoldScreenDuringPromptRepaint`
+                            // records `Copy` slice bounds so visible-cursor frames incur zero cloning.
+                            let end = crate::flicker::Marks::of(&frame);
+                            let held = reduce.then(|| crate::flicker::Held::slice(&frame, &marks, now, rect, alt, face, cell));
+                            let slice = crate::flicker::should_record_slice(reduce, hold_repaint, alt, s.marks.entering_command(), hold_at)
+                                .then(|| crate::flicker::SliceBounds { build_id: scene_build_id, since: now, rect, alt_screen: alt, face, cell, start: marks, end });
+                            held_updates.push(HeldUpdate::Drawn { id, held, slice });
                         }
                     }
                     drop(s);
@@ -7860,11 +7881,23 @@ impl App {
             let hits = self.paste_view_draw(&mut frame, tab);
             self.paste_hits = hits;
         }
-        for (id, held, until) in held_updates {
-            if let Some(p) = self.panes.get_mut(&id) {
-                match until {
-                    Some(t) => p.held_until = Some(t),
-                    None => (p.held, p.held_until) = (held, None),
+        for update in held_updates {
+            match update {
+                HeldUpdate::Replay { id, entered, until } => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        if let Some(h) = entered {
+                            p.held = Some(h);
+                        }
+                        match until {
+                            Some(t) => p.held_until = Some(t),
+                            None => (p.held, p.held_until) = (None, None),
+                        }
+                    }
+                }
+                HeldUpdate::Drawn { id, held, slice } => {
+                    if let Some(p) = self.panes.get_mut(&id) {
+                        (p.held, p.held_until, p.last_slice) = (held, None, slice);
+                    }
                 }
             }
         }
@@ -8053,18 +8086,22 @@ impl App {
             g.scene.sync_look(g.win.renderer().look_epoch());
         }
         // Read before `take` uses the kept frame up: does the screen show it exactly?
+        // Build before `take` when `!will_reuse` so `build_frame` can slice the previously kept
+        // frame once when entering a prompt-repaint hold without per-frame cloning.
         let shown = self.gpu.as_ref().is_some_and(|g| g.scene.shown());
+        let built_frame = (!will_reuse).then(|| {
+            let frame = self.build_frame();
+            if let Some(t) = scene_start {
+                self.draw_timers.stats[1].add(t.elapsed().as_secs_f64(), 1);
+            }
+            frame
+        });
         let taken = self.gpu.as_mut().map_or(scene_cache::Take::Build { last: None }, |g| g.scene.take(size, now));
         let same_scene = matches!(taken, scene_cache::Take::Reuse(..));
-        let (mut frame, built, last) = match taken {
-            scene_cache::Take::Reuse(frame, built) => (frame, built, None),
-            scene_cache::Take::Build { last } => {
-                let frame = self.build_frame();
-                if let Some(t) = scene_start {
-                    self.draw_timers.stats[1].add(t.elapsed().as_secs_f64(), 1);
-                }
-                (frame, now, last)
-            }
+        let (mut frame, built, last) = match (taken, built_frame) {
+            (scene_cache::Take::Reuse(frame, built), _) => (frame, built, None),
+            (scene_cache::Take::Build { last }, Some(frame)) => (frame, now, last),
+            (scene_cache::Take::Build { last }, None) => (self.build_frame(), now, last),
         };
         let mut title = None;
         if !will_reuse {
@@ -11126,6 +11163,62 @@ mod banner_tests {
         assert_eq!(bf.matches("c.end_frame()").count(), 1, "one end_frame per drawn pane");
         assert_eq!(bf.matches("c.due(Instant::now())").count(), 1);
         assert!(bf[hold..live].find("end_frame").is_none() && bf[hold..live].find("row_cache").is_none(), "the replay arm leaves the cache alone");
+    }
+
+    #[test]
+    fn visible_prompt_frames_keep_defer_enabled_and_avoid_held_slice_clones() {
+        let own = include_str!("mod.rs");
+        let own = &own[..own.find("\n#[cfg(test)]").unwrap()];
+        let bf = &own[own.find("    fn build_frame(&mut self) -> Frame {").unwrap()..];
+        assert!(bf.contains("crate::flicker::defer_allowed(reduce, hold_at)"), "defer depends only on reduce and hold_at");
+        assert!(bf.contains("reduce.then(|| crate::flicker::Held::slice("), "Held::slice clones only when Reduce Flicker is enabled");
+        assert!(bf.contains("crate::flicker::should_record_slice(reduce, hold_repaint,"), "visible prompt frames record only Copy SliceBounds");
+
+        let inj = &own[own.find("    fn injected_command(").unwrap()..];
+        let inj = &inj[..inj.find("\n    fn profile_command(").unwrap()];
+        let ui = inj.find("unix_inject(").expect("unix_inject");
+        let ensure = inj.find("self.ensure_unix_shell_integration(").expect("ensure_unix_shell_integration");
+        assert!(ui < ensure, "unix_inject runs before writing scripts so no-op invocations skip disk writes");
+        assert!(inj.contains("self.banners.clear(\"install\")"), "clears install banner on unix script write success");
+    }
+
+    #[test]
+    fn deferred_prompt_slice_replays_from_scene_cache_on_prompt_repaint() {
+        use crate::flicker::{Held, Marks, SliceBounds};
+        let mut cache = scene_cache::SceneCache::<Frame>::default();
+        let build_id = cache.next_build();
+        let mut screen = crate::screen::Screen::new(20, 4);
+        screen.feed(b"\x1b]133;A\x07> \x1b]133;B\x07echo ok");
+        assert!(screen.marks.entering_command());
+
+        let t0 = Instant::now();
+        let rect = Rect { x: 0.0, y: 0.0, w: 200.0, h: 80.0 };
+        let cell = (10.0, 20.0);
+        let look = crate::cursor_look::CursorLook::shown(true);
+        let draw = crate::scene::DrawPrefs::default();
+
+        // Visible-cursor prompt frame uses Frame::defer and records only Copy SliceBounds.
+        let mut frame = Frame::default();
+        let start = Marks::of(&frame);
+        let mut copy = Box::<crate::scene::PaneCopy>::default();
+        copy.take(&screen, rect, cell, true, &look, &draw, false, true);
+        frame.defer(crate::scene::Deferred::new(1, copy, None, rect, cell, true, look, draw, crate::render::DEFAULT_FACE));
+        let end = Marks::of(&frame);
+        let bounds = SliceBounds { build_id, since: t0, rect, alt_screen: false, face: crate::render::DEFAULT_FACE, cell, start, end };
+        frame.settle();
+        let expected_rows = frame.rows.clone();
+        assert!(!expected_rows.is_empty(), "deferred pane settled its prompt rows");
+        cache.keep(frame, t0, (200, 80));
+
+        // Next read brings DECRST 25 + erase during prompt repaint: enter hold from SceneCache.
+        screen.feed(b"\x1b[?25l\x1b[2K\r");
+        let hold_at = screen.repaint_hold_at;
+        assert!(bounds.usable(rect, false, crate::render::DEFAULT_FACE, cell, hold_at));
+        let prev = cache.kept_frame_for(bounds.build_id).expect("kept frame still present");
+        let extracted: Held = bounds.extract(prev).expect("extracts settled deferred prompt slice");
+        let mut next = Frame::default();
+        extracted.replay(&mut next);
+        assert_eq!(next.rows, expected_rows, "replayed prompt matches pre-repaint frame");
     }
 
     /// The close box takes every banner, whatever slot or rule it has.

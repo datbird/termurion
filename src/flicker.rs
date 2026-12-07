@@ -58,6 +58,57 @@ impl Marks {
 /// hidden window keeps a picture from its last visit, which must never be shown.
 pub const FRESH: Duration = Duration::from_secs(1);
 
+#[allow(clippy::too_many_arguments)]
+fn meta_usable(since: Instant, rect: Rect, alt_screen: bool, face: u16, cell: (f32, f32), cur_rect: Rect, cur_alt: bool, cur_face: u16, cur_cell: (f32, f32), hidden_at: Option<Instant>) -> bool {
+    rect == cur_rect && alt_screen == cur_alt && face == cur_face && cell == cur_cell && hidden_at.is_some_and(|t| t.saturating_duration_since(since) <= FRESH)
+}
+
+/// Lightweight `Copy` bounds of a pane's slice in the frame kept by `SceneCache`, recorded on
+/// visible-cursor `EnteringCommand` frames with zero vector allocations.
+#[derive(Clone, Copy, Debug)]
+pub struct SliceBounds {
+    pub build_id: u64,
+    pub since: Instant,
+    pub rect: Rect,
+    pub alt_screen: bool,
+    pub face: u16,
+    pub cell: (f32, f32),
+    pub start: Marks,
+    pub end: Marks,
+}
+
+impl SliceBounds {
+    pub fn usable(&self, rect: Rect, alt_screen: bool, face: u16, cell: (f32, f32), hold_at: Option<Instant>) -> bool {
+        meta_usable(self.since, self.rect, self.alt_screen, self.face, self.cell, rect, alt_screen, face, cell, hold_at)
+    }
+
+    /// Extracts the pane's `Held` snapshot from the settled `frame`, returning `None` if `frame`
+    /// was modified by `cut_*` / `lay_over` after drawing or if indices fall out of range.
+    pub fn extract(&self, frame: &scene::Frame) -> Option<Held> {
+        if frame.was_cut() {
+            return None;
+        }
+        let range = |from: scene::Mark, to: scene::Mark, len: usize| -> Option<std::ops::Range<usize>> {
+            let (s, e) = (frame.at(from), frame.at(to));
+            (s <= e && e <= len).then_some(s..e)
+        };
+        Some(Held {
+            since: self.since,
+            rect: self.rect,
+            alt_screen: self.alt_screen,
+            face: self.face,
+            cell: self.cell,
+            quads: frame.quads.get(range(self.start.quads, self.end.quads, frame.quads.len())?)?.to_vec(),
+            images: frame.images.get(range(self.start.images, self.end.images, frame.images.len())?)?.to_vec(),
+            rows: frame.rows.get(range(self.start.rows, self.end.rows, frame.rows.len())?)?.to_vec(),
+            overlay: frame.overlay.get(range(self.start.overlay, self.end.overlay, frame.overlay.len())?)?.to_vec(),
+            underlines: frame.underlines.get(range(self.start.underlines, self.end.underlines, frame.underlines.len())?)?.to_vec(),
+            strikes: frame.strikes.get(range(self.start.strikes, self.end.strikes, frame.strikes.len())?)?.to_vec(),
+            glyphs: frame.glyphs.get(range(self.start.glyphs, self.end.glyphs, frame.glyphs.len())?)?.to_vec(),
+        })
+    }
+}
+
 impl Held {
     /// The pane's slice of `frame`: everything drawn since `from`.
     pub fn slice(frame: &scene::Frame, from: &Marks, since: Instant, rect: Rect, alt_screen: bool, face: u16, cell: (f32, f32)) -> Held {
@@ -94,7 +145,7 @@ impl Held {
     /// Whether this picture may stand in for the pane now: drawn for this rect, screen, face and
     /// cell, and not older than `FRESH` before the cursor was hidden.
     pub fn usable(&self, rect: Rect, alt_screen: bool, face: u16, cell: (f32, f32), hidden_at: Option<Instant>) -> bool {
-        self.rect == rect && self.alt_screen == alt_screen && self.face == face && self.cell == cell && hidden_at.is_some_and(|t| t.saturating_duration_since(self.since) <= FRESH)
+        meta_usable(self.since, self.rect, self.alt_screen, self.face, self.cell, rect, alt_screen, face, cell, hidden_at)
     }
 }
 
@@ -104,11 +155,17 @@ pub fn holding(enabled: bool, hidden_at: Option<Instant>, now: Instant) -> bool 
     enabled && hidden_at.is_some_and(|t| now.saturating_duration_since(t) < HOLD)
 }
 
-/// Whether the pane keeps its `Held` snapshot (so a split read on prompt repaint or Reduce
-/// Flicker can replay it): `Reduce Flicker` always keeps it; `HoldScreenDuringPromptRepaint` keeps
-/// it only on the main screen while entering a command (zero cost during floods or alt screen).
-pub fn should_keep_held(reduce: bool, hold_repaint: bool, alt_screen: bool, entering_command: bool) -> bool {
-    reduce || (hold_repaint && !alt_screen && entering_command)
+/// Whether `ParseWhileDrawing` (`Frame::defer`) stays enabled for this pane: blocked only when
+/// `Reduce Flicker` is on or a hold is actively engaged (`hold_at.is_some()`), never while the
+/// cursor is visible at a prompt.
+pub fn defer_allowed(reduce: bool, hold_at: Option<Instant>) -> bool {
+    !reduce && hold_at.is_none()
+}
+
+/// Whether the pane records lightweight `Copy` `SliceBounds` on a live visible-cursor frame so
+/// `HoldScreenDuringPromptRepaint` can replay the pre-repaint picture if `DECRST 25` arrives.
+pub fn should_record_slice(reduce: bool, hold_repaint: bool, alt_screen: bool, entering_command: bool, hold_at: Option<Instant>) -> bool {
+    !reduce && hold_repaint && !alt_screen && entering_command && hold_at.is_none()
 }
 
 /// The active hold start instant at `now` (from `Reduce Flicker`, else `HoldScreenDuringPromptRepaint`).
@@ -207,15 +264,42 @@ mod tests {
     #[test]
     fn prompt_repaint_hold_decisions() {
         let t = Instant::now();
-        assert!(!should_keep_held(false, true, false, false), "outside EnteringCommand stays zero-cost");
-        assert!(!should_keep_held(false, true, true, true), "alt screen does not hold");
-        assert!(!should_keep_held(false, false, false, true), "setting off does not hold");
-        assert!(should_keep_held(false, true, false, true));
-        assert!(should_keep_held(true, false, true, false));
+        // `defer` stays enabled when HoldScreenDuringPromptRepaint is true and cursor is visible.
+        assert!(defer_allowed(false, None));
+        assert!(!defer_allowed(false, Some(t)));
+        assert!(!defer_allowed(true, None));
+
+        // Recording Copy SliceBounds replaces per-frame Held::slice cloning on visible-cursor prompts.
+        assert!(!should_record_slice(false, true, false, false, None), "outside EnteringCommand stays zero-cost");
+        assert!(!should_record_slice(false, true, true, true, None), "alt screen does not record");
+        assert!(!should_record_slice(false, false, false, true, None), "setting off does not record");
+        assert!(!should_record_slice(false, true, false, true, Some(t)), "already holding does not overwrite slice");
+        assert!(!should_record_slice(true, true, false, true, None), "Reduce Flicker uses Held::slice directly");
+        assert!(should_record_slice(false, true, false, true, None));
 
         assert_eq!(hold_start(false, Some(t), true, Some(t), t + Duration::from_millis(50)), Some(t));
         assert_eq!(hold_start(false, Some(t), true, Some(t), t + HOLD), None);
         assert_eq!(hold_start(false, Some(t), false, Some(t), t + Duration::from_millis(50)), None);
         assert_eq!(hold_start(true, Some(t), false, None, t + Duration::from_millis(50)), Some(t));
+    }
+
+    #[test]
+    fn slice_bounds_extracts_pane_slice_and_rejects_cut_frames() {
+        let g = |x: f32| scene::CellGlyph { c: '\u{2500}', rect: Rect { x, y: 0.0, w: 10.0, h: 20.0 }, color: crate::palette::rgb(1, 2, 3), face: 0, clip: rect(100.0) };
+        let mut frame = scene::Frame::default();
+        frame.glyphs.push(g(10.0));
+        let start = Marks::of(&frame);
+        frame.glyphs.push(g(20.0));
+        frame.glyphs.push(g(30.0));
+        let end = Marks::of(&frame);
+        frame.glyphs.push(g(40.0));
+        let t = Instant::now();
+        let bounds = SliceBounds { build_id: 7, since: t, rect: rect(100.0), alt_screen: false, face: 0, cell: (8.0, 16.0), start, end };
+        assert!(bounds.usable(rect(100.0), false, 0, (8.0, 16.0), Some(t + Duration::from_millis(20))));
+        let extracted = bounds.extract(&frame).expect("valid frame extracts pane slice");
+        assert_eq!(extracted.glyphs, vec![g(20.0), g(30.0)]);
+
+        frame.mark_cut();
+        assert!(bounds.extract(&frame).is_none(), "cut frame falls back cleanly");
     }
 }
