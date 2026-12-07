@@ -68,6 +68,8 @@ libc = "0.2"
 global-hotkey = "0.9.0"
 # Legacy code-page decoding and encoding on Unix (src/encoding.rs).
 encoding_rs = "0.8"
+# Shared HTTP/HTTPS client on Unix (src/platform/unix/http.rs): pure Rust TLS + OS root certs.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
 
 # Wayland sessions get the clipboard and the primary selection through the data-control protocol.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
