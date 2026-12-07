@@ -441,10 +441,26 @@ impl App {
         }
         // Values the API set win over SetUserVar's until the script sets them null.
         v.user.extend(user_strings(self.api_vars.user(crate::api_vars::Scope::Session, &pane.to_string())));
+        self.populate_app_variables(&mut v);
+        v
+    }
+
+    /// Populates the app-scope variables (`pid`, `localhostName`, `effectiveTheme`,
+    /// `workingSessionCount`, `waitingSessionCount`, and `user.*`), independent of open panes.
+    pub(super) fn populate_app_variables(&self, v: &mut prompted::Vars) {
+        let (working, waiting) = crate::menu_bar_item::count_states(self.panes.values().map(|p| crate::session_state::reported_state(&p.own().tab_status)));
         v.app.insert("pid", std::process::id().to_string());
         v.app.insert("localhostName", local_host_name().to_string());
         v.app.insert("effectiveTheme", if self.dark() { "dark" } else { "light" }.to_string());
+        v.app.insert(crate::menu_bar_item::WORKING_COUNT_KEY, working.to_string());
+        v.app.insert(crate::menu_bar_item::WAITING_COUNT_KEY, waiting.to_string());
         v.app_user = user_strings(self.api_vars.user(crate::api_vars::Scope::App, ""));
+    }
+
+    /// App-scope variables, populated even when zero panes are open.
+    pub(super) fn app_variables(&self) -> prompted::Vars {
+        let mut v = prompted::Vars::default();
+        self.populate_app_variables(&mut v);
         v
     }
 

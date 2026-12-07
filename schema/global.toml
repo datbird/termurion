@@ -3904,6 +3904,24 @@ default = false
 help = "Leaves the taskbar and Alt+Tab only while every open window is a hotkey window."
 
 [[setting]]
+key = "ShowMenuBarItem"
+tab = "Appearance"
+section = "General"
+label = "Show menu bar icon"
+type = "bool"
+default = false
+help = "Shows a Termurion icon in the menu bar, followed by the text below. It is always shown while Termurion is excluded from the taskbar so you can get back to Settings."
+
+[[setting]]
+key = "MenuBarItemString"
+tab = "Appearance"
+section = "General"
+label = "Menu bar icon:"
+type = "string"
+default = ""
+help = "Interpolated string to show in menu bar (global scope)"
+
+[[setting]]
 key = "HotkeyWindowsExcludedFromCycling"
 tab = "Advanced"
 section = "General"
@@ -3920,6 +3938,15 @@ label = "Add notification area icon when excluded from taskbar?"
 type = "bool"
 default = true
 help = "Add notification area icon when excluded from taskbar?\nWhen you turn on \u201cExclude from taskbar and Alt+Tab switcher\u201d a notification area icon is added so you can switch the setting back off. Disable this to remove the icon. Doing so makes it very hard to get to Settings. You must restart Termurion after changing this setting."
+
+[[setting]]
+key = "MenuBarItemDrawsBadge"
+tab = "Advanced"
+section = "General"
+label = "Draw the menu bar item text as a badge inside the icon?"
+type = "bool"
+default = false
+help = "Draw the menu bar item text as a badge inside the icon?\nWhen enabled, a one-character result (or a number, with + for 10 or more) is drawn inside the icon instead of next to it, keeping the item square. An empty result or 0 shows the plain icon."
 
 # Milestone 13j: Advanced > Mouse and the wheel's Experimental Features (a block of its own).
 

@@ -53,6 +53,18 @@ fn apply_look(window: &winit::window::Window, look: Look, seen: &mut Option<Look
     changed
 }
 
+/// Cached menu bar item evaluation state so unchanged ticks do zero work.
+#[derive(Default)]
+pub(super) struct MenuBarCache {
+    template: String,
+    draws_badge: bool,
+    status_stamp: u64,
+    app_vars_gen: u64,
+    dark: bool,
+    pushed: bool,
+    display: crate::menu_bar_item::Display,
+}
+
 impl App {
     /// Each loop pass: whether Termurion is a UI element now, and every window's look. Returns
     /// the UI element value (Task 9's notification area icon follows it).
@@ -60,7 +72,12 @@ impl App {
         let windows = self.registry.order().len();
         let hotkeys = self.hotkey_windows().len();
         let now = presence::is_ui_element(self.globals.bool(presence::UI_ELEMENT_KEY), self.globals.bool(presence::REQUIRES_HOTKEYS_KEY), windows, hotkeys);
-        self.ui_element_now = now;
+        if self.ui_element_now != now {
+            self.ui_element_now = now;
+            if let Some(s) = &self.settings {
+                s.request_redraw();
+            }
+        }
         let excluded = self.globals.bool(presence::EXCLUDED_FROM_CYCLING_KEY);
         let look_of = |hotkey: Option<bool>, style: i64| presence::with_accessory(presence::window_look(now, hotkey, excluded), style == crate::frames::ACCESSORY);
         let mut flipped = false;
@@ -117,14 +134,77 @@ impl App {
 /// The tray menu's own id for Bring All Windows to Front (the menu bar's item focuses only the
 /// current window).
 const TRAY_BRING_ALL_ID: &str = "tray-bring-all";
+const TRAY_MENU_BAR_ERROR_ID: &str = "tray-menu-bar-item-error";
 
 impl App {
+    /// Evaluates `MenuBarItemString` in global scope and pushes updates to the OS tray/status
+    /// item only when inputs or display state actually change (zero work on steady ticks).
+    fn menu_bar_tick(&mut self, want: bool) {
+        if !want || !self.tray_on {
+            if !want {
+                self.menu_bar_error = None;
+            }
+            self.menu_bar_cache.pushed = false;
+            return;
+        }
+        let template = self.globals.string(crate::menu_bar_item::STRING_KEY);
+        let draws_badge = self.globals.bool(crate::menu_bar_item::DRAWS_BADGE_KEY);
+        let interpolated = template.contains('\\');
+        let status_stamp = if interpolated {
+            let mut s = self.panes.len() as u64;
+            for (id, p) in &self.panes {
+                s ^= id.rotate_left(17) ^ p.own().tab_status_gen.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            }
+            s
+        } else {
+            0
+        };
+        let app_vars_gen = if interpolated { self.api_vars.app_gen() } else { 0 };
+        let dark = if interpolated { self.dark() } else { false };
+        let c = &self.menu_bar_cache;
+        if c.pushed
+            && c.template == template
+            && c.draws_badge == draws_badge
+            && (!interpolated || (c.status_stamp == status_stamp && c.app_vars_gen == app_vars_gen && c.dark == dark))
+        {
+            return;
+        }
+
+        let eval = if template.is_empty() {
+            Ok(String::new())
+        } else if !interpolated {
+            Ok(template.clone())
+        } else {
+            let vars = self.app_variables();
+            let mut app_values = crate::api_vars::scope_values(&vars, crate::api_vars::Scope::App);
+            crate::api_vars::typed_users(&self.api_vars, &vars, crate::api_vars::Scope::App, "", &mut app_values);
+            crate::menu_bar_item::evaluate(&template, &app_values)
+        };
+        self.menu_bar_error = eval.as_ref().err().map(|e| (template.clone(), e.clone()));
+        let display = crate::menu_bar_item::Display::from_eval(eval.as_deref().map_err(String::as_str), draws_badge);
+        let needs_push = display != self.menu_bar_cache.display
+            || (!self.menu_bar_cache.pushed && display != crate::menu_bar_item::Display::default());
+        if needs_push {
+            crate::platform::tray::set_display(&display);
+        }
+        self.menu_bar_cache = MenuBarCache {
+            template,
+            draws_badge,
+            status_stamp,
+            app_vars_gen,
+            dark,
+            pushed: true,
+            display,
+        };
+    }
+
     /// Follows `presence_tick`'s value: the notification area icon is added or removed on a change.
     /// A failed add is retried on a growing delay (`presence::tray_retry_delay`), woken through the
     /// pass's wake array, so a resident Termurion with no events still gets its icon once Explorer is
     /// up. Returns the next retry's due time. Every result is logged to host.log.
     pub(super) fn tray_tick(&mut self, ui_element_now: bool) -> Option<Instant> {
-        let want = crate::resident::icon_wanted(presence::tray_wanted(ui_element_now, self.globals.bool(presence::STATUS_BAR_ICON_KEY)), self.resident);
+        let show_menu_bar = self.globals.bool(crate::menu_bar_item::SHOW_KEY);
+        let want = crate::resident::icon_wanted(presence::tray_wanted(ui_element_now, self.globals.bool(presence::STATUS_BAR_ICON_KEY)) || show_menu_bar, self.resident);
         // A panel (Settings, updates) is a window too: it keeps the Dock icon and the menu bar.
         let panels = crate::egui_host::taskbar_windows().iter().any(|w| w.is_visible() != Some(false));
         crate::platform::notify::set_dock_icon(crate::resident::dock_icon_wanted(ui_element_now, self.resident, panels));
@@ -137,39 +217,43 @@ impl App {
             // A failure's banner is stale once the icon is up (review R4).
             self.banners.clear("tray");
         }
-        if !presence::tray_attempt_due(want, self.tray_on, self.tray_failures, self.tray_due, now) {
+        let next_due = if !presence::tray_attempt_due(want, self.tray_on, self.tray_failures, self.tray_due, now) {
             // Waiting for a retry's time, or nothing to do.
-            return if presence::tray_changes(want, self.tray_on) { self.tray_due } else { None };
-        }
-        // A failure leaves the state as it was, so the next try is the retry (Explorer not up yet).
-        let result = crate::platform::notify::set_resident(want);
-        // Before the panel's first answer (Linux, at login) an add is early, not failed: no count,
-        // no banner, and it is tried again shortly (review R4).
-        if presence::tray_add_early(want, result.is_ok(), crate::platform::notify::icon_state() == crate::resident::Icon::Unknown) {
-            crate::host_base::log("tray: add waits for the panel's first answer");
-            self.tray_due = Some(now + presence::TRAY_EARLY_RETRY);
-            return self.tray_due;
-        }
-        self.tray_on = presence::tray_settle(want, self.tray_on, result.is_ok());
-        let before = self.tray_failures;
-        // An add Linux started is counted when it ends (`tray_lost`, or the reset above).
-        let settled = result.is_err() || !want || crate::platform::notify::icon_state() == crate::resident::Icon::Up;
-        if settled {
-            self.tray_failures = presence::tray_failures_after(self.tray_failures, result.is_ok());
-        }
-        if presence::tray_enters_steady_retry(before, self.tray_failures) {
-            crate::host_base::log(&format!("tray: {before} failures, retrying every 30 s while resident with no icon"));
-        }
-        let verb = if want { "add" } else { "remove" };
-        match &result {
-            Ok(()) => crate::host_base::log(&format!("tray: {verb} ok")),
-            Err(e) => {
-                crate::host_base::log(&format!("tray: {verb} failed ({e}), failures in a row {}", self.tray_failures));
-                self.banners.set_clearing("tray", e.clone());
+            if presence::tray_changes(want, self.tray_on) { self.tray_due } else { None }
+        } else {
+            // A failure leaves the state as it was, so the next try is the retry (Explorer not up yet).
+            let result = crate::platform::notify::set_resident(want);
+            // Before the panel's first answer (Linux, at login) an add is early, not failed: no count,
+            // no banner, and it is tried again shortly (review R4).
+            if presence::tray_add_early(want, result.is_ok(), crate::platform::notify::icon_state() == crate::resident::Icon::Unknown) {
+                crate::host_base::log("tray: add waits for the panel's first answer");
+                self.tray_due = Some(now + presence::TRAY_EARLY_RETRY);
+                self.tray_due
+            } else {
+                self.tray_on = presence::tray_settle(want, self.tray_on, result.is_ok());
+                let before = self.tray_failures;
+                // An add Linux started is counted when it ends (`tray_lost`, or the reset above).
+                let settled = result.is_err() || !want || crate::platform::notify::icon_state() == crate::resident::Icon::Up;
+                if settled {
+                    self.tray_failures = presence::tray_failures_after(self.tray_failures, result.is_ok());
+                }
+                if presence::tray_enters_steady_retry(before, self.tray_failures) {
+                    crate::host_base::log(&format!("tray: {before} failures, retrying every 30 s while resident with no icon"));
+                }
+                let verb = if want { "add" } else { "remove" };
+                match &result {
+                    Ok(()) => crate::host_base::log(&format!("tray: {verb} ok")),
+                    Err(e) => {
+                        crate::host_base::log(&format!("tray: {verb} failed ({e}), failures in a row {}", self.tray_failures));
+                        self.banners.set_clearing("tray", e.clone());
+                    }
+                }
+                self.tray_due = presence::tray_retry_delay(self.tray_failures).map(|d| now + d);
+                self.tray_due
             }
-        }
-        self.tray_due = presence::tray_retry_delay(self.tray_failures).map(|d| now + d);
-        self.tray_due
+        };
+        self.menu_bar_tick(want);
+        next_due
     }
 
     /// Explorer restarted and dropped every icon: add it again from a clean count.
@@ -282,6 +366,10 @@ impl App {
         let at_icon = crate::platform::notify::MENU_AT_ICON;
         let Some(hwnd) = presence::tray_menu_anchor(at_icon, self.view(), crate::platform::notify::window_handle()) else { return };
         let menu = Menu::new();
+        if self.menu_bar_error.is_some() {
+            let _ = menu.append(&MenuItem::with_id(TRAY_MENU_BAR_ERROR_ID, crate::menu_bar_item::ERROR_MENU_ITEM, true, None));
+            let _ = menu.append(&PredefinedMenuItem::separator());
+        }
         // Every window first: one that left the taskbar and Alt+Tab (or was minimized) has no
         // other way back. A pick runs `window_list_picked`.
         let windows = super::menu::tray_window_items(&self.window_menu_entries(), self.last_window.map(super::windows_ui::key), self.globals.bool("IncludeShortcutInWindowsMenu"), self.globals.int("SwitchWindowModifier"));
@@ -334,6 +422,21 @@ impl App {
 
     /// A pick from the tray's own items. False for other ids.
     pub(super) fn tray_picked(&mut self, id: &str) -> bool {
+        if id == TRAY_MENU_BAR_ERROR_ID {
+            if let Some((template, error)) = self.menu_bar_error.clone() {
+                let body = crate::menu_bar_item::error_message(&template, &error);
+                let ask = scripts_alerts::ask(
+                    crate::menu_bar_item::ERROR_HEADING,
+                    &body,
+                    &[crate::api_auth::OK],
+                    None,
+                    crate::warnings::Kind::Persistent,
+                    scripts_alerts::Then::Acknowledged,
+                );
+                self.ask_scripts(ask);
+            }
+            return true;
+        }
         if let Some(n) = presence::tray_panel_pick(id) {
             if let Some(w) = crate::egui_host::taskbar_windows().into_iter().find(|w| u64::from(w.id()) == n) {
                 w.set_minimized(false);

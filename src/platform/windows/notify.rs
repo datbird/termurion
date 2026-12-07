@@ -4,14 +4,19 @@
 //! from.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use super::super::notify::{still_shown, Click};
 
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS,
+    DeleteDC, DeleteObject, DrawTextW, DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, Ellipse, FF_DONTCARE, FW_BOLD, GetStockObject, NULL_PEN, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
+};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Shell::{NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW, Shell_NotifyIconW};
-use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DefWindowProcW, CreateIcon, IDI_APPLICATION, LoadIconW, RegisterClassW, RegisterWindowMessageW, WM_APP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP};
+use windows_sys::Win32::UI::WindowsAndMessaging::{CreateIcon, CreateWindowExW, DefWindowProcW, DestroyIcon, HICON, IDI_APPLICATION, LoadIconW, RegisterClassW, RegisterWindowMessageW, WM_APP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_POPUP};
 
 const ICON_ID: u32 = 0x7A4D;
 /// The tray icon's callback message.
@@ -30,6 +35,9 @@ static ON_TRAY: OnceLock<Box<dyn Fn(bool) + Send + Sync>> = OnceLock::new();
 static ON_TASKBAR: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
 /// Termurion's icon, made once (an HICON handle).
 static ICON: AtomicIsize = AtomicIsize::new(0);
+/// Dynamic badged HICON currently installed (0 when using the base ICON).
+static DYNAMIC_ICON: AtomicIsize = AtomicIsize::new(0);
+static DISPLAY: Mutex<crate::menu_bar_item::Display> = Mutex::new(crate::menu_bar_item::Display { text: String::new(), badge: None, error: false });
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_RBUTTONUP: u32 = 0x0205;
@@ -45,7 +53,10 @@ fn click_of(low: u32) -> Option<bool> {
 }
 
 fn copy(dst: &mut [u16], s: &str) {
-    let wide: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
+    let mut wide: Vec<u16> = s.encode_utf16().take(dst.len() - 1).collect();
+    if wide.last().is_some_and(|u| (0xD800..=0xDBFF).contains(u)) {
+        wide.pop();
+    }
     dst[..wide.len()].copy_from_slice(&wide);
     dst[wide.len()] = 0;
 }
@@ -86,7 +97,7 @@ pub fn take_tray_token() -> Option<String> {
 
 /// Termurion's icon (the 32 px art from docs/assets/termurion, `presence::icon_rgba`), the generic application icon if
 /// Windows refuses to make it.
-fn icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
+fn icon() -> HICON {
     let h = ICON.load(Ordering::SeqCst);
     if h != 0 {
         return h as _;
@@ -103,6 +114,125 @@ fn icon() -> windows_sys::Win32::UI::WindowsAndMessaging::HICON {
     }
     ICON.store(made as isize, Ordering::SeqCst);
     made
+}
+
+/// Draws a 32x32 icon with an orange badge and `label` in white bold Segoe UI over Termurion's 32x32 art.
+fn draw_badge_icon(label: &str) -> Option<HICON> {
+    let (rgba, size) = crate::presence::icon_rgba(32);
+    if rgba.is_empty() || size == 0 {
+        return None;
+    }
+    let s = size as i32;
+    let wide: Vec<u16> = label.encode_utf16().collect();
+    // Draw the badge circle + glyph onto a clean 32bpp DIB so GDI alpha does not disturb the base icon.
+    let mut badge_px = vec![0u32; (size * size) as usize];
+    unsafe {
+        let dc = CreateCompatibleDC(std::ptr::null_mut());
+        if dc.is_null() {
+            return None;
+        }
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: s,
+            biHeight: -s,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let color = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, std::ptr::null_mut(), 0);
+        if color.is_null() || bits.is_null() {
+            DeleteDC(dc);
+            return None;
+        }
+        let old = SelectObject(dc, color);
+        let brush = CreateSolidBrush(0x0000_7CF5); // BGR: orange (#F57C00)
+        let old_brush = SelectObject(dc, brush);
+        let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        let left = (s * 5) / 16;
+        let top = (s * 5) / 16;
+        Ellipse(dc, left, top, s + 1, s + 1);
+        let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
+        let height = if wide.len() <= 1 { (s * 17) / 32 } else { (s * 13) / 32 };
+        let font = CreateFontW(-height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr());
+        let old_font = SelectObject(dc, font);
+        SetBkMode(dc, TRANSPARENT as i32);
+        SetTextColor(dc, 0x00FF_FFFF);
+        let mut rect = windows_sys::Win32::Foundation::RECT { left, top, right: s, bottom: s };
+        DrawTextW(dc, wide.as_ptr(), wide.len() as i32, &mut rect, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        let src = std::slice::from_raw_parts(bits as *const u32, (size * size) as usize);
+        for (dst, &px) in badge_px.iter_mut().zip(src.iter()) {
+            if px & 0x00FF_FFFF != 0 {
+                *dst = px | 0xFF00_0000;
+            }
+        }
+        SelectObject(dc, old_font);
+        SelectObject(dc, old_pen);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old);
+        DeleteObject(font);
+        DeleteObject(brush);
+        DeleteObject(color);
+        DeleteDC(dc);
+    }
+    let mut bgra = Vec::with_capacity((size * size * 4) as usize);
+    for (p, &ov) in rgba.chunks_exact(4).zip(badge_px.iter()) {
+        if ov != 0 {
+            bgra.extend_from_slice(&[(ov & 0xFF) as u8, ((ov >> 8) & 0xFF) as u8, ((ov >> 16) & 0xFF) as u8, 255]);
+        } else {
+            bgra.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+        }
+    }
+    let mask = vec![0u8; (size / 8 * size) as usize];
+    let made = unsafe { CreateIcon(std::ptr::null_mut(), s, s, 1, 32, mask.as_ptr(), bgra.as_ptr()) };
+    (!made.is_null()).then_some(made)
+}
+
+fn active_icon() -> HICON {
+    let d = DYNAMIC_ICON.load(Ordering::SeqCst);
+    if d != 0 { d as HICON } else { icon() }
+}
+
+fn destroy_dynamic_icon(handle: isize) {
+    if handle != 0 {
+        unsafe { DestroyIcon(handle as HICON) };
+    }
+}
+
+fn current_display() -> crate::menu_bar_item::Display {
+    DISPLAY.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn hicon_for_display(display: &crate::menu_bar_item::Display) -> isize {
+    if display.error {
+        return 0;
+    }
+    display.badge.as_deref().and_then(draw_badge_icon).map_or(0, |h| h as isize)
+}
+
+/// Updates the notification area icon's tooltip and optional badge icon via `NIM_MODIFY`,
+/// freeing any prior dynamic `HICON` with `DestroyIcon`.
+pub fn set_display(display: &crate::menu_bar_item::Display) {
+    *DISPLAY.lock().unwrap_or_else(|e| e.into_inner()) = display.clone();
+    let w = WINDOW.load(Ordering::SeqCst);
+    if w == 0 || !ADDED.load(Ordering::SeqCst) {
+        return;
+    }
+    let new_dyn = hicon_for_display(display);
+    let mut nid = base(w as HWND);
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    nid.hIcon = if new_dyn != 0 { new_dyn as HICON } else { icon() };
+    copy(&mut nid.szTip, &crate::menu_bar_item::tooltip(display));
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) } != 0 {
+        let old = DYNAMIC_ICON.swap(new_dyn, Ordering::SeqCst);
+        if old != new_dyn {
+            destroy_dynamic_icon(old);
+        }
+    } else {
+        destroy_dynamic_icon(new_dyn);
+    }
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -170,11 +300,13 @@ fn base(hwnd: HWND) -> NOTIFYICONDATAW {
 }
 
 fn add_resident(hwnd: HWND) -> Result<(), String> {
+    let display = current_display();
+    let new_dyn = hicon_for_display(&display);
     let mut nid = base(hwnd);
     nid.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
     nid.uCallbackMessage = CALLBACK;
-    nid.hIcon = icon();
-    copy(&mut nid.szTip, crate::presence::TRAY_TIP);
+    nid.hIcon = if new_dyn != 0 { new_dyn as HICON } else { icon() };
+    copy(&mut nid.szTip, &crate::menu_bar_item::tooltip(&display));
     // Shell_NotifyIconW does not set the last error: the log names each operation, the window and
     // the BOOL it returned. A failed add may still have added the icon (it can time out), so the
     // next try modifies first.
@@ -186,12 +318,17 @@ fn add_resident(hwnd: HWND) -> Result<(), String> {
         };
         let ok = unsafe { Shell_NotifyIconW(code, &nid) };
         if ok != 0 {
+            let old = DYNAMIC_ICON.swap(new_dyn, Ordering::SeqCst);
+            if old != new_dyn {
+                destroy_dynamic_icon(old);
+            }
             ADDED.store(true, Ordering::SeqCst);
             ADD_UNSURE.store(false, Ordering::SeqCst);
             return Ok(());
         }
         tried.push(format!("{name} returned {ok}"));
     }
+    destroy_dynamic_icon(new_dyn);
     ADDED.store(false, Ordering::SeqCst);
     ADD_UNSURE.store(true, Ordering::SeqCst);
     Err(format!("Windows did not add the notification area icon (hwnd {:#x}: {})", hwnd as usize, tried.join(", ")))
@@ -215,15 +352,16 @@ pub fn shown_count() -> u64 {
 /// Shows a notification with `title` and `body`; `silent` plays no sound.
 pub fn show_with(title: &str, body: &str, silent: bool) -> Result<(), String> {
     let hwnd = window()?;
+    let display = current_display();
     let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     nid.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     nid.hWnd = hwnd;
     nid.uID = ICON_ID;
     nid.uFlags = NIF_INFO | NIF_ICON | NIF_TIP | NIF_MESSAGE;
     nid.uCallbackMessage = CALLBACK;
-    nid.hIcon = icon();
+    nid.hIcon = active_icon();
     nid.dwInfoFlags = NIIF_INFO | if silent { NIIF_NOSOUND } else { 0 };
-    copy(&mut nid.szTip, "Termurion");
+    copy(&mut nid.szTip, &crate::menu_bar_item::tooltip(&display));
     copy(&mut nid.szInfoTitle, title);
     copy(&mut nid.szInfo, body);
     let op = if ADDED.swap(true, Ordering::SeqCst) { NIM_MODIFY } else { NIM_ADD };
@@ -262,7 +400,7 @@ pub fn show(_owner: isize, title: &str, body: &str) -> Result<(), String> {
     show_with(title, body, false)
 }
 
-/// Removes the tray icon, if one was added.
+/// Removes the tray icon, if one was added, and frees any dynamic badge icon.
 pub fn remove(_owner: isize) {
     let w = WINDOW.load(Ordering::SeqCst);
     if w != 0 && ADDED.swap(false, Ordering::SeqCst) {
@@ -272,6 +410,7 @@ pub fn remove(_owner: isize) {
         nid.uID = ICON_ID;
         unsafe { Shell_NotifyIconW(NIM_DELETE, &nid) };
     }
+    destroy_dynamic_icon(DYNAMIC_ICON.swap(0, Ordering::SeqCst));
 }
 
 #[cfg(test)]

@@ -1139,14 +1139,18 @@ pub fn clipboard_sending_row(ui: &mut egui::Ui, g: &mut Globals, s: &Setting) ->
 
 /// A control for one global setting (checkbox, menu, or text).
 pub fn global_control(ui: &mut egui::Ui, g: &mut Globals, s: &Setting, enabled: bool) -> bool {
+    global_control_with(ui, g, s, enabled, false)
+}
+
+fn global_control_with(ui: &mut egui::Ui, g: &mut Globals, s: &Setting, enabled: bool, forced_on: bool) -> bool {
     let top = ui.cursor().top();
     let mut changed = false;
     ui.add_enabled_ui(enabled && !s.macos_only, |ui| {
         let control = match s.kind {
             Kind::Bool => {
-                let mut b = checkbox_shows(g.bool(&s.key), s.inverted);
+                let mut b = forced_on || checkbox_shows(g.bool(&s.key), s.inverted);
                 let r = ui.checkbox(&mut b, &s.label);
-                if r.changed() {
+                if !forced_on && r.changed() {
                     g.set(&s.key, Value::Boolean(checkbox_shows(b, s.inverted)));
                     changed = true;
                 }
@@ -1252,6 +1256,23 @@ pub fn global_control(ui: &mut egui::Ui, g: &mut Globals, s: &Setting, enabled: 
                 }
                 Some(r.rect)
             }
+            Kind::String if s.key == crate::menu_bar_item::STRING_KEY => {
+                ui.horizontal_wrapped(|ui| {
+                    let mut text = g.string(&s.key);
+                    let r = ui.add(egui::TextEdit::singleline(&mut text).hint_text(crate::menu_bar_item::PLACEHOLDER).desired_width(280.0));
+                    if r.changed() && text != g.string(&s.key) {
+                        g.set(&s.key, Value::String(text));
+                        changed = true;
+                    }
+                    if let Some(d) = reset_value(&r, s.default.as_ref(), !global_is_default(g, s)) {
+                        g.set(&s.key, d);
+                        changed = true;
+                    }
+                    r.rect
+                })
+                .inner
+                .into()
+            }
             // Any other String row is a text field (the word rows and the keyboard locale have their own above).
             Kind::String => {
                 ui.horizontal_wrapped(|ui| {
@@ -1293,7 +1314,7 @@ pub fn global_control(ui: &mut egui::Ui, g: &mut Globals, s: &Setting, enabled: 
             // Lists, tables, colors and fonts have an editor of their own where iTerm2 has one.
             _ => None,
         };
-        if let Some(rect) = control.filter(|_| indicate_non_default() && !global_is_default(g, s)) {
+        if let Some(rect) = control.filter(|_| indicate_non_default() && !forced_on && !global_is_default(g, s)) {
             non_default_bar(ui, rect, ui.is_enabled());
         }
     })
@@ -1684,6 +1705,16 @@ pub fn limit_locale(s: &str) -> String {
 /// is on (`GP:2055-2057`), the custom scripts folder only while its checkbox is on
 /// (`GP:2152-2154`), the settings folder only while "Load settings from a custom folder or URL"
 /// is on (`GP:2210-2212`); every other row always.
+/// Whether the "Show menu bar icon" checkbox is forced on and disabled (`372f593e2`).
+pub fn menu_bar_item_forced(g: &Globals, ui_element_now: bool) -> bool {
+    crate::menu_bar_item::is_forced(
+        g.bool(crate::presence::UI_ELEMENT_KEY),
+        g.bool(crate::presence::REQUIRES_HOTKEYS_KEY),
+        ui_element_now,
+        g.bool(crate::presence::STATUS_BAR_ICON_KEY),
+    )
+}
+
 pub fn row_enabled(g: &Globals, key: &str) -> bool {
     row_enabled_with(g, key, crate::power::both_gpu_kinds_known())
 }
@@ -1691,6 +1722,13 @@ pub fn row_enabled(g: &Globals, key: &str) -> bool {
 /// `row_enabled` with the one fact the settings window cannot read: "Prefer integrated" is live
 /// only when both kinds of GPU exist (`iTermAdvancedGPUSettingsViewController.m:25-34`).
 pub fn row_enabled_with(g: &Globals, key: &str, both_gpu_kinds: bool) -> bool {
+    let ui_element_now = g.bool(crate::presence::UI_ELEMENT_KEY) && !g.bool(crate::presence::REQUIRES_HOTKEYS_KEY);
+    row_enabled_with_ui_element(g, key, both_gpu_kinds, ui_element_now)
+}
+
+/// `row_enabled_with` with the live `ui_element_now` state (ordinary windows may keep the app in
+/// the taskbar/Dock when `UIElementRequiresHotkeys` is on).
+pub fn row_enabled_with_ui_element(g: &Globals, key: &str, both_gpu_kinds: bool, ui_element_now: bool) -> bool {
     match key {
         "preferIntegratedGPU" => both_gpu_kinds,
         "API Authentication Method" => g.bool("EnableAPIServer"),
@@ -1708,6 +1746,8 @@ pub fn row_enabled_with(g: &Globals, key: &str, both_gpu_kinds: bool) -> bool {
         "RestoreWindowsToSameSpaces" => crate::desktops::restore_row_enabled(g.bool("OpenArrangementAtStartup"), g.bool("OpenNoWindowsAtStartup")),
         // Narrows the first (`APV:285-290`).
         crate::presence::REQUIRES_HOTKEYS_KEY => g.bool(crate::presence::UI_ELEMENT_KEY),
+        crate::menu_bar_item::SHOW_KEY => !menu_bar_item_forced(g, ui_element_now),
+        crate::menu_bar_item::STRING_KEY => menu_bar_item_forced(g, ui_element_now) || g.bool(crate::menu_bar_item::SHOW_KEY),
         // The amount and Only Text apply while either dimming switch is on (`PT:12402-12422`, `SV:1497-1508`).
         "DimOnlyText" | "SplitPaneDimmingAmount" => g.bool("DimInactiveSplitPanes") || g.bool("DimBackgroundWindows"),
         // The layout and the once-per-session switch apply only while a layout is forced (`KP:252-352`).
@@ -1873,9 +1913,19 @@ pub fn schema_page(ui: &mut egui::Ui, g: &mut Globals, tab: &str) -> (bool, Pref
     schema_page_with(ui, g, tab, &mut |_, _| false)
 }
 
+/// Settings > Appearance with the live `ui_element_now` state (for forcing `ShowMenuBarItem`).
+pub fn schema_page_appearance(ui: &mut egui::Ui, g: &mut Globals, ui_element_now: bool) -> (bool, PrefsAction) {
+    schema_page_inner(ui, g, "Appearance", ui_element_now, &mut |_, _| false)
+}
+
 /// `schema_page` with more drawn after its last section (General's AI section): `extra`
 /// gets the globals the scroll area already holds, and its answer joins the result.
 pub fn schema_page_with(ui: &mut egui::Ui, g: &mut Globals, tab: &str, extra: &mut dyn FnMut(&mut egui::Ui, &mut Globals) -> bool) -> (bool, PrefsAction) {
+    let ui_element_now = g.bool(crate::presence::UI_ELEMENT_KEY) && !g.bool(crate::presence::REQUIRES_HOTKEYS_KEY);
+    schema_page_inner(ui, g, tab, ui_element_now, extra)
+}
+
+fn schema_page_inner(ui: &mut egui::Ui, g: &mut Globals, tab: &str, ui_element_now: bool, extra: &mut dyn FnMut(&mut egui::Ui, &mut Globals) -> bool) -> (bool, PrefsAction) {
     let mut changed = false;
     let mut prefs = PrefsAction::None;
     let home = crate::platform::paths::home_dir().unwrap_or_default();
@@ -1928,9 +1978,10 @@ pub fn schema_page_with(ui: &mut egui::Ui, g: &mut Globals, tab: &str, extra: &m
                     changed |= tmux_attach_rows(ui, g);
                     continue;
                 }
-                let enabled = row_enabled(g, &s.key);
+                let forced = s.key == crate::menu_bar_item::SHOW_KEY && menu_bar_item_forced(g, ui_element_now);
+                let enabled = row_enabled_with_ui_element(g, &s.key, crate::power::both_gpu_kinds_known(), ui_element_now);
                 let was_on = g.bool(&s.key);
-                let c = global_control(ui, g, s, enabled);
+                let c = global_control_with(ui, g, s, enabled, forced);
                 changed |= c;
                 // Preferring the other kind of GPU takes a restart (`GP:2089`); the banner stays for the window.
                 if s.key == "preferIntegratedGPU" {

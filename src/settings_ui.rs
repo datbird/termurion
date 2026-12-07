@@ -546,6 +546,8 @@ pub struct SettingsWindow {
     /// Whether a terminal window is open; the app sets it before each redraw (it enables the
     /// Profiles window's split buttons).
     pub window_exists: bool,
+    /// Effective UI-element state from `App::presence_tick`, used to force `ShowMenuBarItem`.
+    pub ui_element_now: bool,
 }
 
 /// What the dynamic profile warning asks of the app (its buttons).
@@ -732,6 +734,7 @@ impl SettingsWindow {
             list: Default::default(),
             list_init: false,
             window_exists: true,
+            ui_element_now: false,
         })
     }
 
@@ -833,6 +836,7 @@ impl SettingsWindow {
             }
         }
         let window_exists = self.window_exists;
+        let ui_element_now = self.ui_element_now;
         let list = &mut self.list;
         let list_rows = crate::profile_list::rows(&store.profiles);
         // The monitors, for the Window tab's Screen popup.
@@ -1101,7 +1105,7 @@ impl SettingsWindow {
                                 (c, _) => c,
                             },
                             Page::Advanced => crate::settings_advanced_pane::page(ui, globals, advanced),
-                            Page::Appearance => settings_keys::schema_page(ui, globals, "Appearance").0,
+                            Page::Appearance => settings_keys::schema_page_appearance(ui, globals, ui_element_now).0,
                             Page::Arrangements => crate::settings_arrangements::page(ui, globals, &profile_tables, &store.default_guid, keys, arr),
                             Page::Shortcuts => {
                                 crate::color_presets::remember_names(globals);

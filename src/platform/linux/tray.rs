@@ -61,6 +61,8 @@ static TOKEN: Mutex<Option<String>> = Mutex::new(None);
 /// The exported menu and its revision; the condvar wakes an AboutToShow waiting for a rebuild.
 static MENU: Mutex<Exported> = Mutex::new(Exported { table: BTreeMap::new(), revision: 0, ids: Ids { by_key: None, next: 0 } });
 static MENU_CHANGED: Condvar = Condvar::new();
+/// Live menu bar item display state (text, badge, error).
+static DISPLAY: Mutex<crate::menu_bar_item::Display> = Mutex::new(crate::menu_bar_item::Display { text: String::new(), badge: None, error: false });
 
 fn lock<T: ?Sized>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -362,6 +364,47 @@ fn pixmaps() -> Vec<(i32, i32, Vec<u8>)> {
     .clone()
 }
 
+fn badged_pixmaps(label: &str) -> Vec<(i32, i32, Vec<u8>)> {
+    [16u32, 32, 48]
+        .into_iter()
+        .map(|s| {
+            let rgba = crate::menu_bar_item::badge_icon_rgba(s, label);
+            let side = if rgba.len() == (s * s * 4) as usize { s as i32 } else { 0 };
+            (side, side, argb_of(&rgba))
+        })
+        .filter(|(w, _, _)| *w > 0)
+        .collect()
+}
+
+/// Updates the StatusNotifierItem icon, tooltip, and XAyatanaLabel on changes.
+pub fn set_display(display: &crate::menu_bar_item::Display) {
+    let (icon_changed, tip_changed, label_changed) = {
+        let mut cur = lock(&DISPLAY);
+        let icon_changed = cur.badge != display.badge || cur.error != display.error;
+        let tip_changed = crate::menu_bar_item::tooltip(&cur) != crate::menu_bar_item::tooltip(display);
+        let label_changed = cur.text != display.text;
+        if !icon_changed && !tip_changed && !label_changed {
+            return;
+        }
+        *cur = display.clone();
+        (icon_changed, tip_changed, label_changed)
+    };
+    let Some(name) = lock(&ITEM).as_ref().and_then(|c| c.unique_name().map(|n| n.to_string())) else { return };
+    let text = display.text.clone();
+    let _ = std::thread::Builder::new().name("tray-display".into()).spawn(move || {
+        let Some(c) = lock(&ITEM).clone().filter(|c| c.unique_name().is_some_and(|n| n.as_str() == name)) else { return };
+        if icon_changed {
+            let _ = c.emit_signal(None::<()>, ITEM_PATH, "org.kde.StatusNotifierItem", "NewIcon", &());
+        }
+        if tip_changed {
+            let _ = c.emit_signal(None::<()>, ITEM_PATH, "org.kde.StatusNotifierItem", "NewToolTip", &());
+        }
+        if label_changed {
+            let _ = c.emit_signal(None::<()>, ITEM_PATH, "org.kde.StatusNotifierItem", "XAyatanaNewLabel", &(text.as_str(), text.as_str()));
+        }
+    });
+}
+
 struct Item;
 
 #[zbus::interface(name = "org.kde.StatusNotifierItem")]
@@ -396,6 +439,13 @@ impl Item {
     }
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
+        let d = lock(&DISPLAY);
+        if !d.error
+            && let Some(label) = d.badge.as_deref()
+        {
+            return badged_pixmaps(label);
+        }
+        drop(d);
         pixmaps()
     }
     #[zbus(property)]
@@ -420,7 +470,15 @@ impl Item {
     }
     #[zbus(property)]
     fn tool_tip(&self) -> (String, Vec<(i32, i32, Vec<u8>)>, String, String) {
-        (String::new(), Vec::new(), "Termurion".into(), String::new())
+        (String::new(), Vec::new(), crate::menu_bar_item::tooltip(&lock(&DISPLAY)), String::new())
+    }
+    #[zbus(property)]
+    fn x_ayatana_label(&self) -> String {
+        lock(&DISPLAY).text.clone()
+    }
+    #[zbus(property)]
+    fn x_ayatana_label_guide(&self) -> String {
+        lock(&DISPLAY).text.clone()
     }
     #[zbus(property)]
     fn item_is_menu(&self) -> bool {

@@ -182,6 +182,7 @@ pub mod clipboard_osc;
 pub mod commands;
 pub mod completion;
 pub mod menus;
+pub mod menu_bar_item;
 pub mod menu_peek;
 pub mod shortcut_key;
 pub mod import;

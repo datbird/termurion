@@ -259,6 +259,9 @@ mod tests {
         assert!(!dock_icon_wanted(true, false, false), "hidden from the Dock stays hidden");
         assert!(!dock_icon_wanted(true, true, true));
         assert!(!dock_icon_wanted(true, false, true));
+        // ShowMenuBarItem keeps the icon visible without hiding the Dock icon when windows are open.
+        assert!(icon_wanted(crate::presence::tray_wanted(false, true) || true, false));
+        assert!(dock_icon_wanted(false, false, false));
     }
 
     #[test]

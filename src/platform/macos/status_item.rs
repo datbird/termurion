@@ -10,16 +10,19 @@ use std::sync::{Arc, OnceLock};
 use block2::RcBlock;
 
 use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
+use objc2::runtime::{AnyObject, Bool};
 use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
-use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy, NSEventMask, NSImage, NSMenu, NSStatusBar, NSStatusItem};
-use objc2_foundation::{NSData, NSNotification, NSNotificationCenter, NSObject, NSSize, NSString};
+use objc2_app_kit::{
+    NSApplication, NSApplicationActivationPolicy, NSCellImagePosition, NSColor, NSCompositingOperation, NSEventMask, NSFont, NSFontAttributeName, NSFontWeightBold, NSForegroundColorAttributeName,
+    NSImage, NSMenu, NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSRectFillUsingOperation, NSStatusBar, NSStatusBarButton, NSStatusItem, NSStringDrawing, NSTextAlignment,
+};
+use objc2_foundation::{NSAttributedStringKey, NSData, NSDictionary, NSNotification, NSNotificationCenter, NSObject, NSPoint, NSRect, NSSize, NSString};
 
 type Click = Box<dyn Fn(bool) + Send + Sync>;
 static ON_CLICK: OnceLock<Click> = OnceLock::new();
 
-/// NSSquareStatusItemLength: as wide as the bar is tall.
-const SQUARE: f64 = -2.0;
+/// NSVariableStatusItemLength: adapts to icon alone or icon + text.
+const VARIABLE: f64 = -1.0;
 /// The picture is drawn at 36 px and shown at 18 points (sharp on Retina).
 const PIXELS: u32 = 36;
 const POINTS: f64 = 18.0;
@@ -49,10 +52,12 @@ fn fire(on: Option<&Click>) {
 struct Item {
     item: Retained<NSStatusItem>,
     _target: Retained<Target>,
+    base_image: Option<Retained<NSImage>>,
 }
 
 thread_local! {
     static ITEM: RefCell<Option<Item>> = const { RefCell::new(None) };
+    static DISPLAY: RefCell<crate::menu_bar_item::Display> = RefCell::new(crate::menu_bar_item::Display::default());
 }
 
 /// What a click on the item does.
@@ -73,6 +78,92 @@ fn picture() -> Option<Retained<NSImage>> {
     Some(image)
 }
 
+fn render_badge_image(label: &str, base: &NSImage) -> Retained<NSImage> {
+    let size = base.size();
+    let base_copy: Retained<NSImage> = Retained::from(base);
+    let text = NSString::from_str(label);
+    let block = RcBlock::new(move |rect: NSRect| -> Bool {
+        let color = NSColor::systemOrangeColor();
+        color.setFill();
+        NSRectFillUsingOperation(rect, NSCompositingOperation::SourceOver);
+        base_copy.drawInRect_fromRect_operation_fraction(
+            rect,
+            NSRect::new(NSPoint::new(0.0, 0.0), base_copy.size()),
+            NSCompositingOperation::DestinationIn,
+            1.0,
+        );
+        // Clear the center of the sun/ring mark and draw the badge glyph in orange.
+        let clear = NSRect::new(NSPoint::new(4.5, 3.5), NSSize::new(9.0, 11.0));
+        NSRectFillUsingOperation(clear, NSCompositingOperation::Clear);
+
+        let label_rect = NSRect::new(NSPoint::new(4.0, 2.5), NSSize::new(10.0, 13.0));
+        let para = NSMutableParagraphStyle::new();
+        para.setAlignment(NSTextAlignment::Center);
+        let font = unsafe { NSFont::monospacedDigitSystemFontOfSize_weight(10.5, NSFontWeightBold) };
+        let keys: [&NSAttributedStringKey; 3] = unsafe { [NSFontAttributeName, NSForegroundColorAttributeName, NSParagraphStyleAttributeName] };
+        let font_obj: &AnyObject = (&*font).as_ref();
+        let color_obj: &AnyObject = (&*color).as_ref();
+        let para_obj: &AnyObject = (&*para).as_ref();
+        let attrs = NSDictionary::from_slices(&keys, &[font_obj, color_obj, para_obj]);
+        unsafe {
+            let text_size = text.sizeWithAttributes(Some(&attrs));
+            let text_rect = NSRect::new(
+                NSPoint::new(label_rect.origin.x, label_rect.origin.y + (label_rect.size.height - text_size.height) / 2.0),
+                NSSize::new(label_rect.size.width, text_size.height),
+            );
+            text.drawInRect_withAttributes(text_rect, Some(&attrs));
+        }
+        Bool::YES
+    });
+    let img = NSImage::imageWithSize_flipped_drawingHandler(size, false, &block);
+    img.setTemplate(false);
+    img
+}
+
+fn apply_display(button: &NSStatusBarButton, base: Option<&NSImage>, display: &crate::menu_bar_item::Display) {
+    if display.error {
+        match base {
+            Some(img) => {
+                button.setImage(Some(img));
+                button.setTitle(&NSString::from_str(&display.text));
+            }
+            None => button.setTitle(&NSString::from_str(&format!("T {}", display.text))),
+        }
+    } else if let Some(label) = &display.badge {
+        button.setTitle(&NSString::from_str(""));
+        match base {
+            Some(img) => {
+                let badged = render_badge_image(label, img);
+                button.setImage(Some(&badged));
+            }
+            None => button.setTitle(&NSString::from_str(label)),
+        }
+    } else {
+        match base {
+            Some(img) => {
+                button.setImage(Some(img));
+                button.setTitle(&NSString::from_str(&display.text));
+            }
+            None => {
+                let fallback = if display.text.is_empty() { "T".to_string() } else { format!("T {}", display.text) };
+                button.setTitle(&NSString::from_str(&fallback));
+            }
+        }
+    }
+    button.setToolTip(Some(&NSString::from_str(&crate::menu_bar_item::tooltip(display))));
+}
+
+/// Updates the menu bar status item text, badge, and tooltip without recreating the item.
+pub fn set_display(display: &crate::menu_bar_item::Display) {
+    DISPLAY.with_borrow_mut(|d| *d = display.clone());
+    let Some(mtm) = MainThreadMarker::new() else { return };
+    ITEM.with_borrow(|slot| {
+        let Some(item) = slot.as_ref() else { return };
+        let Some(button) = item.item.button(mtm) else { return };
+        apply_display(&button, item.base_image.as_deref(), display);
+    });
+}
+
 /// Puts the item in the menu bar, or takes it out. Twice is safe.
 pub fn set(on: bool) -> Result<(), String> {
     let Some(mtm) = MainThreadMarker::new() else { return Err("The menu bar icon can only change on the main thread".into()) };
@@ -90,16 +181,15 @@ pub fn set(on: bool) -> Result<(), String> {
         if slot.is_some() {
             return Ok(());
         }
-        let item = NSStatusBar::systemStatusBar().statusItemWithLength(SQUARE);
+        let item = NSStatusBar::systemStatusBar().statusItemWithLength(VARIABLE);
         let Some(button) = item.button(mtm) else {
             NSStatusBar::systemStatusBar().removeStatusItem(&item);
             return Err("The menu bar gave Termurion no icon button".into());
         };
-        match picture() {
-            Some(image) => button.setImage(Some(&image)),
-            None => button.setTitle(&NSString::from_str("T")),
-        }
-        button.setToolTip(Some(&NSString::from_str(crate::presence::TRAY_TIP)));
+        button.setImagePosition(NSCellImagePosition::ImageLeading);
+        let base_image = picture();
+        let display = DISPLAY.with_borrow(|d| d.clone());
+        apply_display(&button, base_image.as_deref(), &display);
         let target: Retained<Target> = unsafe { msg_send![Target::alloc(mtm), init] };
         // SAFETY: the target lives as long as the item (both are kept in ITEM).
         unsafe {
@@ -108,7 +198,7 @@ pub fn set(on: bool) -> Result<(), String> {
         }
         // Open on the press, as menu bar items do, for either button.
         let _ = button.sendActionOn(NSEventMask::LeftMouseDown | NSEventMask::RightMouseDown);
-        *slot = Some(Item { item, _target: target });
+        *slot = Some(Item { item, _target: target, base_image });
         Ok(())
     })
 }

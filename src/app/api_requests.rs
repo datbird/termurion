@@ -1629,16 +1629,20 @@ impl Objects for ApiObjects<'_> {
 
     fn values(&self, scope: Scope, id: &str) -> Values {
         let app = self.app;
-        let pane = match scope {
-            Scope::Session => id.parse::<PaneId>().ok(),
-            Scope::Tab => id.parse::<u64>().ok().and_then(|t| {
-                let (tabs, _) = app.window_tabs(self.ids.tab_window(t)?)?;
-                tabs.iter().find(|x| x.id == t).map(|x| x.focused())
-            }),
-            Scope::Window => self.ids.window_key(id).and_then(|k| app.window_tabs(k)).and_then(|(tabs, a)| tabs.get(a)).map(|t| t.focused()),
-            Scope::App => app.panes.keys().next().copied(),
+        let vars = if scope == Scope::App {
+            app.app_variables()
+        } else {
+            let pane = match scope {
+                Scope::Session => id.parse::<PaneId>().ok(),
+                Scope::Tab => id.parse::<u64>().ok().and_then(|t| {
+                    let (tabs, _) = app.window_tabs(self.ids.tab_window(t)?)?;
+                    tabs.iter().find(|x| x.id == t).map(|x| x.focused())
+                }),
+                Scope::Window => self.ids.window_key(id).and_then(|k| app.window_tabs(k)).and_then(|(tabs, a)| tabs.get(a)).map(|t| t.focused()),
+                Scope::App => unreachable!(),
+            };
+            pane.map(|p| app.variables_with(p, self.selection)).unwrap_or_default()
         };
-        let vars = pane.map(|p| app.variables_with(p, self.selection)).unwrap_or_default();
         let mut out = api_vars::scope_values(&vars, scope);
         api_vars::typed_users(&app.api_vars, &vars, scope, id, &mut out);
         out

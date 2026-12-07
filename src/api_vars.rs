@@ -61,22 +61,33 @@ pub enum SetError {
 pub struct Store {
     user: BTreeMap<(Scope, String), Values>,
     seen: BTreeMap<(Scope, String), Values>,
+    app_gen: u64,
 }
 
 impl Store {
+    /// Generation counter bumped whenever a `Scope::App` user variable changes.
+    pub fn app_gen(&self) -> u64 {
+        self.app_gen
+    }
+
     /// Sets a user variable (`name` starts "user."); JSON null removes it.
     pub fn set_user(&mut self, scope: Scope, id: &str, name: &str, value: serde_json::Value) -> Result<(), SetError> {
         let Some(n) = name.strip_prefix("user.") else { return Err(SetError::NotUser) };
         let key = (scope, id.to_string());
         if value.is_null() {
             if let Some(m) = self.user.get_mut(&key) {
-                m.remove(n);
+                if m.remove(n).is_some() && scope == Scope::App {
+                    self.app_gen = self.app_gen.wrapping_add(1);
+                }
                 if m.is_empty() {
                     self.user.remove(&key);
                 }
             }
         } else {
-            self.user.entry(key).or_default().insert(n.to_string(), value);
+            let changed = self.user.entry(key).or_default().insert(n.to_string(), value.clone()) != Some(value);
+            if changed && scope == Scope::App {
+                self.app_gen = self.app_gen.wrapping_add(1);
+            }
         }
         Ok(())
     }
@@ -127,7 +138,7 @@ impl Store {
 }
 
 /// Names whose values are numbers in iTerm2's scopes.
-pub const NUMERIC: &[&str] = &["columns", "rows", "pid", "effective_root_pid", "jobPid", "number", "selectionLength", "showingAlternateScreen", "isLocalhost", "tmuxWindow", "sshIntegrationLevel"];
+pub const NUMERIC: &[&str] = &["columns", "rows", "pid", "effective_root_pid", "jobPid", "number", "selectionLength", "showingAlternateScreen", "isLocalhost", "tmuxWindow", "sshIntegrationLevel", "workingSessionCount", "waitingSessionCount"];
 
 /// A variable's text as iTerm2 types it: a number for the numeric names when it reads as
 /// one, a string otherwise.
@@ -809,5 +820,47 @@ mod tests {
         assert_eq!(typed("path", "12"), json!("12"));
         assert_eq!(typed("columns", "x"), json!("x"));
         assert_eq!(typed("tmuxWindow", "-1"), json!(-1));
+    }
+
+    #[test]
+    fn session_counts_follow_statuses() {
+        use crate::tabstatus::Status;
+        let st = |text: Option<&str>, dot: Option<&str>| Status {
+            status: text.map(str::to_string),
+            indicator: dot.map(str::to_string),
+            ..Default::default()
+        };
+        let statuses = [
+            st(Some("working"), None),
+            st(Some("background"), None),
+            st(Some("WORKING"), None),
+            st(Some("waiting"), None),
+            st(Some("Waiting"), Some("#ff0")),
+            // Indicator-only, idle, done, error, and free-form text do not count.
+            st(None, Some("#5f87ff")),
+            st(Some("idle"), None),
+            st(Some("done"), None),
+            st(Some("error"), None),
+            st(Some("compiling"), Some("#5f87ff")),
+            st(Some(" working "), None),
+        ];
+        let (working, waiting) = crate::menu_bar_item::session_counts(&statuses);
+        assert_eq!((working, waiting), (3, 2));
+
+        let mut v = crate::prompted::Vars::default();
+        v.app.insert("workingSessionCount", working.to_string());
+        v.app.insert("waitingSessionCount", waiting.to_string());
+        let app = scope_values(&v, Scope::App);
+        assert_eq!(app.get("workingSessionCount"), Some(&json!(3)), "JSON number, not string");
+        assert_eq!(app.get("waitingSessionCount"), Some(&json!(2)), "JSON number, not string");
+        let sess = scope_values(&v, Scope::Session);
+        assert_eq!(sess.get("iterm2.workingSessionCount"), Some(&json!(3)));
+        assert_eq!(sess.get("iterm2.waitingSessionCount"), Some(&json!(2)));
+
+        // App::app_variables and ApiObjects::values populate Scope::App even when 0 panes are open.
+        let prompted = include_str!("app/prompted_ui.rs");
+        assert!(prompted.contains("fn app_variables(") && prompted.contains("menu_bar_item::count_states("));
+        let api_req = include_str!("app/api_requests.rs");
+        assert!(api_req.contains("Scope::App") && api_req.contains("app.app_variables()"));
     }
 }

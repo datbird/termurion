@@ -71,6 +71,7 @@ pub mod shellfs;
 pub mod ssh_secret;
 pub mod sysinfo;
 pub mod tcp_owner;
+pub mod tray;
 pub mod trust;
 pub mod util_console;
 pub mod utilities;

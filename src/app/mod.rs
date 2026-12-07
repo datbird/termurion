@@ -1726,6 +1726,10 @@ pub struct App {
     /// Failed icon adds in a row, and when the next try is due (`presence::tray_retry_delay`).
     tray_failures: u32,
     tray_due: Option<Instant>,
+    /// Cached menu bar item inputs and last pushed display state (app-wide).
+    menu_bar_cache: presence_ui::MenuBarCache,
+    /// Last menu bar item evaluation error `(template, error)` for "Show Menu Bar Item Error...".
+    menu_bar_error: Option<(String, String)>,
     /// The font settings the renderer last loaded.
     font_sig: String,
     /// The faces of this window's panes (`fonts_ui::PaneFaces`; per window like the renderer).
@@ -3189,6 +3193,8 @@ pub fn run() {
         tray_on: false,
         tray_failures: 0,
         tray_due: None,
+        menu_bar_cache: Default::default(),
+        menu_bar_error: None,
         font_sig: String::new(),
         pane_faces: Default::default(),
         profiles_win: None,
@@ -9170,6 +9176,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let win = slot.as_mut().unwrap();
                     win.show_remembered = self.show_remembered;
                     win.window_exists = window_exists;
+                    win.ui_element_now = self.ui_element_now;
                     win.unsaved = unsaved_notice.filter(|_| win.edit_session.is_none());
                     // The installed fonts are listed once, for the Text tab's font menus.
                     if win.fonts.is_empty()
