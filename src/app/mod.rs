@@ -10786,6 +10786,7 @@ mod tests {
         ("self.dead_key.clear", "clear_keys"),
         ("self.unreported_focus_click", "clear_keys"),
         ("self.sent_keys.clear", "clear_keys"),
+        ("self.cancel_tab_switcher", "clear_keys"),
         ("self.focused", "flag"),
         ("self.apply_border", "flag"),
         ("self.jobs.set_fast", "flag"),

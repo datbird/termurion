@@ -401,21 +401,21 @@ impl App {
     /// A tab's title, subtitle (the status joined in), colors, icon, spinner, number, pin,
     /// group and its focused session's icon picture for the tab bar.
     pub(super) fn tab_look(&self, t: &Tab) -> scene::TabLook {
+        let (st, patterns) = self.resolved_tab_status(t);
+        self.tab_look_with(t, st.as_ref(), &patterns)
+    }
+
+    pub(super) fn tab_look_with(&self, t: &Tab, st: Option<&crate::tabstatus::Status>, patterns: &[crate::status_tool::Pattern]) -> scene::TabLook {
         // Edit Tab Title's (or the profile's) title evaluated; an empty one shows the session's.
         let title = crate::tab_layout::tab_title(self.tmux_tab_label(t.focused()), self.tab_title_text(t), || self.session_title(t.focused()));
         let panes = t.layout.panes();
-        // The focused pane's status when it has one, else the best by the user's priority
-        // patterns, the first on a tie (`PTYTab.m:7747-7801`).
-        // A pane has a status when it has text or an indicator (`hasActiveStatus`,
-        // `iTermSessionTabStatus.swift:178`), not a color or detail alone.
-        let (st, patterns) = self.resolved_tab_status(t);
         // The status text in its display form (`localizedStatusForDisplay`) joins the subtitle
         // line (`TAB:740-751`); when "Show status on tabs" is off, both the text and dot hide.
         let show_on_tabs = self.globals.bool(crate::status_tool::SUBTITLE_KEY);
-        let status = st.as_ref().and_then(|s| s.status.as_deref().filter(|t| !t.is_empty())).map(crate::status_tool::display_status);
+        let status = st.and_then(|s| s.status.as_deref().filter(|t| !t.is_empty())).map(crate::status_tool::display_status);
         let subtitle = crate::tab_layout::subtitle_text(&self.subtitle_text(t.focused()), status.as_deref(), show_on_tabs);
-        let subtitle_color = st.as_ref().filter(|_| show_on_tabs && status.is_some()).and_then(|s| s.display_text_color(&patterns));
-        let dot = st.as_ref().filter(|_| show_on_tabs).and_then(|s| s.display_dot_color(&patterns));
+        let subtitle_color = st.filter(|_| show_on_tabs && status.is_some()).and_then(|s| s.display_text_color(patterns));
+        let dot = st.filter(|_| show_on_tabs).and_then(|s| s.display_dot_color(patterns));
         // A program's (or tmux's saved) tab color, else the profile's.
         let color = self.pane_tab_color(t.focused());
         let dead = self.panes.get(&t.focused()).is_some_and(|p| p.exited.is_some());

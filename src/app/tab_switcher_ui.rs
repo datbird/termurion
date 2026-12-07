@@ -502,8 +502,8 @@ impl App {
                 } else {
                     plain
                 };
-                let look = self.tab_look(t);
                 let (st, patterns) = self.resolved_tab_status(t);
+                let look = self.tab_look_with(t, st.as_ref(), &patterns);
                 let show_on_tabs = self.globals.bool(crate::status_tool::SUBTITLE_KEY);
                 let status_text = st
                     .as_ref()
@@ -978,14 +978,18 @@ impl App {
             .panes
             .get(&tab.focused())
             .and_then(|p| self.store.get(&p.profile))
-            .and_then(|pr| pr.get("Keyboard Map"))
-            .and_then(|v| v.as_table().cloned())
+            .and_then(|pr| {
+                pr.values
+                    .get("Keyboard Map")
+                    .or_else(|| crate::schema::find("Keyboard Map").and_then(|s| s.default.as_ref()))
+            })
+            .and_then(|v| v.as_table())
         else {
             return false;
         };
         let agnostic = self.globals.bool("LanguageAgnosticKeyBindings");
         stroke
-            .find(&profile_map, agnostic)
+            .find(profile_map, agnostic)
             .and_then(|k| crate::keyaction::Binding::from_value(profile_map.get(k)?))
             .is_some_and(|b| !matches!(b.action, 22 | 24))
     }
