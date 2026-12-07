@@ -1,0 +1,520 @@
+//! The Control-Tab switcher model (`iTermTabSwitcher.swift`, `PTYTabView.m`):
+//! most-recently-used tab list, 120 ms show delay, modifier-release commit,
+//! "Last seen" formatting, tmux badges, and tab-bar-avoiding group placement.
+
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use crate::layout::Rect;
+use crate::mouse::Mods;
+use crate::palette::Rgb;
+
+/// Quickly tapping and releasing the cycle chord switches tabs without flashing the overlay.
+pub const SHOW_DELAY: Duration = Duration::from_millis(120);
+
+/// Geometry constants matching `iTermTabSwitcher.swift` `Metrics` (in logical points).
+pub const PREFERRED_PANEL_WIDTH: f32 = 560.0;
+pub const ROW_HEIGHT: f32 = 54.0;
+pub const MAX_VISIBLE_ROWS: usize = 8;
+pub const PANEL_INSET: f32 = 4.0;
+pub const PANEL_CORNER_RADIUS: f32 = 8.0;
+pub const ROW_CORNER_RADIUS: f32 = 6.0;
+pub const LEADING: f32 = 12.0;
+pub const TRAILING: f32 = 12.0;
+pub const ICON_SIZE: f32 = 28.0;
+pub const ICON_SPACING: f32 = 10.0;
+pub const COLUMN_SPACING: f32 = 12.0;
+pub const LINE_SPACING: f32 = 2.0;
+pub const TITLE_FONT_SIZE: f32 = 15.0;
+pub const SECONDARY_FONT_SIZE: f32 = 12.0;
+pub const BADGE_SIZE: f32 = 14.0;
+pub const BADGE_SPACING: f32 = 6.0;
+pub const COLOR_STRIPE_X: f32 = 4.0;
+pub const COLOR_STRIPE_WIDTH: f32 = 4.0;
+pub const COLOR_STRIPE_VERTICAL_INSET: f32 = 9.0;
+pub const SCROLL_STEP: f32 = 24.0;
+pub const SCREEN_MARGIN: f32 = 20.0;
+
+/// Global preference key (`Settings > Appearance > Tabs > Control-Tab Switcher`).
+pub const PREF_KEY: &str = "ShowTabSwitcherWhenCyclingTabs";
+
+/// Whether `mods` includes at least one modifier key (`PTYTabView.m:kAllModifiers`).
+/// Only bindings with a modifier keep the switcher open until modifier release.
+pub fn has_cycle_modifier(mods: Mods) -> bool {
+    mods.ctrl || mods.alt || mods.cmd || mods.shift
+}
+
+/// Whether any modifier from `cycle` is still held in `current`
+/// (`(modifierFlags & _cycleModifierFlags) != 0` in `PTYTabView.m`).
+pub fn modifiers_still_held(cycle: Mods, current: Mods) -> bool {
+    (cycle.ctrl && current.ctrl)
+        || (cycle.alt && current.alt)
+        || (cycle.cmd && current.cmd)
+        || (cycle.shift && current.shift)
+}
+
+/// Whether the switcher row shows a tmux client or control-mode gateway badge.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TmuxBadge {
+    None,
+    /// The tab shows a tmux window (`iTermTabSwitcherItem.TmuxRole.client`).
+    Client,
+    /// A session in the tab runs tmux in control mode (`iTermTabSwitcherItem.TmuxRole.gateway`).
+    Gateway,
+}
+
+impl TmuxBadge {
+    pub fn description(self) -> Option<&'static str> {
+        match self {
+            TmuxBadge::None => None,
+            TmuxBadge::Client => Some("tmux window"),
+            TmuxBadge::Gateway => Some("tmux gateway"),
+        }
+    }
+}
+
+/// Formats how long ago a tab was last selected (`iTermTabSwitcherItem.lastSeenDescription`),
+/// returning `None` for the currently active tab or a tab that was never previously active.
+pub fn last_seen_text(last_seen: Option<Instant>, now: Instant) -> Option<String> {
+    let seen = last_seen?;
+    let secs = now.saturating_duration_since(seen).as_secs();
+    if secs < 60 {
+        return Some("Last seen just now".to_string());
+    }
+    let total_mins = secs / 60;
+    let days = total_mins / (24 * 60);
+    let hours = (total_mins / 60) % 24;
+    let mins = total_mins % 60;
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    for (value, unit) in [(days, 'd'), (hours, 'h'), (mins, 'm')] {
+        if value > 0 {
+            parts.push(format!("{value}{unit}"));
+            if parts.len() == 2 {
+                break;
+            }
+        }
+    }
+    Some(format!("Last seen {} ago", parts.join(" ")))
+}
+
+/// Keeps only the first line, trimmed (`iTermTabSwitcherItem.singleLine`).
+pub fn single_line(s: &str) -> String {
+    s.lines().next().unwrap_or("").trim().to_string()
+}
+
+/// Abbreviates `home` prefix to `~` without touching the filesystem.
+pub fn abbreviate_home(path: &str, home: Option<&Path>) -> String {
+    let Some(h) = home.and_then(|p| p.to_str()).filter(|s| !s.is_empty()) else {
+        return path.to_string();
+    };
+    if path == h {
+        return "~".to_string();
+    }
+    if let Some(rest) = path.strip_prefix(h)
+        && (rest.starts_with('/') || rest.starts_with('\\'))
+    {
+        return format!("~{rest}");
+    }
+    path.to_string()
+}
+
+/// Snapshot of what the switcher displays for one tab.
+#[derive(Clone, Debug)]
+pub struct SwitcherItem {
+    pub tab_id: u64,
+    pub title: String,
+    pub icon: Option<crate::scene::TabImage>,
+    pub status_text: Option<String>,
+    pub status_color: Option<Rgb>,
+    pub detail: Option<String>,
+    pub directory: Option<String>,
+    pub hostname: Option<String>,
+    pub tab_color: Option<Rgb>,
+    pub state_icon: Option<crate::scene::TabIcon>,
+    pub dot_color: Option<Rgb>,
+    pub tmux_badge: TmuxBadge,
+    pub last_seen: Option<Instant>,
+}
+
+impl SwitcherItem {
+    /// Remote host and directory, matching `iTermTabSwitcherItem.location`.
+    pub fn location(&self) -> Option<String> {
+        match (self.hostname.as_deref(), self.directory.as_deref()) {
+            (Some(h), Some(d)) => Some(format!("{h}:{d}")),
+            (Some(h), None) => Some(h.to_string()),
+            (None, Some(d)) => Some(d.to_string()),
+            (None, None) => None,
+        }
+    }
+
+    /// Segments of the secondary line (`status · detail · location`), with optional per-segment color.
+    pub fn secondary_segments(&self) -> Vec<(String, Option<Rgb>)> {
+        let mut out: Vec<(String, Option<Rgb>)> = Vec::new();
+        let mut push = |text: String, color: Option<Rgb>| {
+            if !out.is_empty() {
+                out.push((" \u{00b7} ".to_string(), None));
+            }
+            out.push((text, color));
+        };
+        if let Some(status) = &self.status_text {
+            push(status.clone(), self.status_color);
+        }
+        if let Some(detail) = &self.detail {
+            push(detail.clone(), None);
+        }
+        if let Some(loc) = self.location() {
+            push(loc, None);
+        }
+        out
+    }
+}
+
+/// Active Control-Tab switcher session state.
+#[derive(Clone, Debug)]
+pub struct Switcher {
+    items: Vec<SwitcherItem>,
+    selected: usize,
+    cycle_mods: Mods,
+    opened_at: Instant,
+    visible: bool,
+}
+
+impl Switcher {
+    /// Starts a switcher session when `enabled`, `items.len() >= 2`, and `mods` has a modifier.
+    /// Steps once in `forward` direction from the currently active tab.
+    pub fn try_open(
+        enabled: bool,
+        items: Vec<SwitcherItem>,
+        active_tab: u64,
+        forward: bool,
+        mods: Mods,
+        now: Instant,
+    ) -> Option<Switcher> {
+        if !enabled || items.len() < 2 || !has_cycle_modifier(mods) {
+            return None;
+        }
+        let initial = items.iter().position(|it| it.tab_id == active_tab).unwrap_or(0);
+        let mut switcher = Switcher {
+            items,
+            selected: initial,
+            cycle_mods: mods,
+            opened_at: now,
+            visible: false,
+        };
+        switcher.step(forward);
+        Some(switcher)
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+
+    /// Deadline for the initial 120 ms delay before the overlay appears; `None` once visible.
+    pub fn show_deadline(&self) -> Option<Instant> {
+        (!self.visible).then_some(self.opened_at + SHOW_DELAY)
+    }
+
+    /// Advances the show-delay timer; returns `true` on the transition from hidden to visible.
+    pub fn tick(&mut self, now: Instant) -> bool {
+        if !self.visible && now >= self.opened_at + SHOW_DELAY {
+            self.visible = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn items(&self) -> &[SwitcherItem] {
+        &self.items
+    }
+
+    pub fn selected_index(&self) -> usize {
+        self.selected
+    }
+
+    pub fn highlighted(&self) -> Option<&SwitcherItem> {
+        self.items.get(self.selected)
+    }
+
+    pub fn highlighted_id(&self) -> Option<u64> {
+        self.highlighted().map(|it| it.tab_id)
+    }
+
+    pub fn cycle_mods(&self) -> Mods {
+        self.cycle_mods
+    }
+
+    /// Moves the highlight forward or backward by one row, wrapping at the ends.
+    pub fn step(&mut self, forward: bool) -> usize {
+        let n = self.items.len();
+        if n == 0 {
+            self.selected = 0;
+            return 0;
+        }
+        self.selected = if forward {
+            (self.selected + 1) % n
+        } else if self.selected == 0 {
+            n - 1
+        } else {
+            self.selected - 1
+        };
+        self.selected
+    }
+
+    /// Sets the highlight to `index` if in range; returns `true` if the index changed.
+    pub fn select_index(&mut self, index: usize) -> bool {
+        if index >= self.items.len() || index == self.selected {
+            return false;
+        }
+        self.selected = index;
+        true
+    }
+
+    pub fn modifiers_released(&self, current: Mods) -> bool {
+        !modifiers_still_held(self.cycle_mods, current)
+    }
+
+    /// Replaces the list while open (when a tab is added or closed). Keeps the highlighted tab
+    /// selected if still present, or clamps to the same slot. Returns `false` if fewer than 2 tabs
+    /// remain (the caller should cancel the switcher).
+    pub fn reload(&mut self, items: Vec<SwitcherItem>) -> bool {
+        if items.len() < 2 {
+            return false;
+        }
+        let prev = self.highlighted_id();
+        self.selected = prev
+            .and_then(|id| items.iter().position(|it| it.tab_id == id))
+            .unwrap_or_else(|| self.selected.min(items.len() - 1));
+        self.items = items;
+        true
+    }
+}
+
+/// Panel width in logical points on a screen work area `work_w` points wide.
+pub fn panel_width(work_w: f32) -> f32 {
+    PREFERRED_PANEL_WIDTH.min((work_w - 2.0 * SCREEN_MARGIN).max(200.0))
+}
+
+/// Panel height in logical points for `count` tabs.
+pub fn panel_height(count: usize) -> f32 {
+    let visible = count.clamp(1, MAX_VISIBLE_ROWS) as f32;
+    visible * ROW_HEIGHT + 2.0 * PANEL_INSET
+}
+
+/// Whether the screen has room for the preview panel beside the switcher list.
+pub fn shows_preview(work_w: f32, preview_space: f32) -> bool {
+    work_w - 2.0 * SCREEN_MARGIN >= PREFERRED_PANEL_WIDTH + preview_space
+}
+
+fn rects_intersect(a: Rect, b: Rect) -> bool {
+    a.w > 0.0
+        && a.h > 0.0
+        && b.w > 0.0
+        && b.h > 0.0
+        && a.x < b.x + b.w
+        && a.x + a.w > b.x
+        && a.y < b.y + b.h
+        && a.y + a.h > b.y
+}
+
+/// Places a group of `size` points centered in the portion of `anchor` not covered by `avoiding`,
+/// clamped inside `work` (with `SCREEN_MARGIN`), avoiding `avoiding` if possible.
+/// All coordinates are top-down logical points.
+pub fn group_origin(size: (f32, f32), anchor: Rect, avoiding: Rect, work: Rect) -> (f32, f32) {
+    let gap = SCREEN_MARGIN;
+    let clamp = |x: f32, y: f32| -> (f32, f32) {
+        if work.w <= 0.0 || work.h <= 0.0 {
+            return (x, y);
+        }
+        let min_x = work.x + gap;
+        let max_x = (work.x + work.w - gap - size.0).max(min_x);
+        let min_y = work.y + gap;
+        let max_y = (work.y + work.h - gap - size.1).max(min_y);
+        (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    };
+    let overlaps = |(x, y): (f32, f32)| -> bool {
+        rects_intersect(Rect { x, y, w: size.0, h: size.1 }, avoiding)
+    };
+
+    let mut region = anchor;
+    if rects_intersect(anchor, avoiding) {
+        let pieces = [
+            Rect { x: anchor.x, y: anchor.y, w: anchor.w, h: avoiding.y - anchor.y },
+            Rect { x: anchor.x, y: avoiding.y + avoiding.h, w: anchor.w, h: anchor.y + anchor.h - (avoiding.y + avoiding.h) },
+            Rect { x: anchor.x, y: anchor.y, w: avoiding.x - anchor.x, h: anchor.h },
+            Rect { x: avoiding.x + avoiding.w, y: anchor.y, w: anchor.x + anchor.w - (avoiding.x + avoiding.w), h: anchor.h },
+        ];
+        if let Some(biggest) = pieces
+            .into_iter()
+            .filter(|r| r.w > 0.0 && r.h > 0.0)
+            .max_by(|a, b| (a.w * a.h).total_cmp(&(b.w * b.h)))
+        {
+            region = biggest;
+        }
+    }
+    let centered = clamp(region.x + (region.w - size.0) / 2.0, region.y + (region.h - size.1) / 2.0);
+    if !overlaps(centered) {
+        return centered;
+    }
+    let candidates = [
+        clamp(centered.0, avoiding.y + avoiding.h + gap),
+        clamp(centered.0, avoiding.y - gap - size.1),
+        clamp(avoiding.x + avoiding.w + gap, centered.1),
+        clamp(avoiding.x - gap - size.0, centered.1),
+    ];
+    candidates.into_iter().find(|&pt| !overlaps(pt)).unwrap_or(centered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mru::Mru;
+
+    fn item(id: u64, title: &str, last_seen: Option<Instant>) -> SwitcherItem {
+        SwitcherItem {
+            tab_id: id,
+            title: title.to_string(),
+            icon: None,
+            status_text: None,
+            status_color: None,
+            detail: None,
+            directory: None,
+            hostname: None,
+            tab_color: None,
+            state_icon: None,
+            dot_color: None,
+            tmux_badge: TmuxBadge::None,
+            last_seen,
+        }
+    }
+
+    fn ctrl() -> Mods {
+        Mods { ctrl: true, ..Mods::default() }
+    }
+
+    fn mru_items(mru: &Mru, now: Instant, active: u64) -> Vec<SwitcherItem> {
+        mru.order()
+            .iter()
+            .map(|&id| item(id, &format!("Tab {id}"), (id != active).then_some(now)))
+            .collect()
+    }
+
+    #[test]
+    fn the_switcher_orders_most_recent_first() {
+        let mut mru = Mru::default();
+        for id in [10, 20, 30] {
+            mru.touch(id);
+        }
+        // 30 is active (most recent), then 20, then 10.
+        let now = Instant::now();
+        let items = mru_items(&mru, now, 30);
+        let sw = Switcher::try_open(true, items, 30, true, ctrl(), now).unwrap();
+        let ids: Vec<u64> = sw.items().iter().map(|it| it.tab_id).collect();
+        assert_eq!(ids, vec![30, 20, 10]);
+        assert_eq!(sw.highlighted_id(), Some(20));
+    }
+
+    #[test]
+    fn release_switches_to_the_highlight() {
+        let mut mru = Mru::default();
+        for id in [1, 2, 3] {
+            mru.touch(id);
+        }
+        let now = Instant::now();
+        let mut sw = Switcher::try_open(true, mru_items(&mru, now, 3), 3, true, ctrl(), now).unwrap();
+        sw.step(true);
+        assert_eq!(sw.highlighted_id(), Some(1));
+        assert!(!sw.modifiers_released(ctrl()));
+        assert!(sw.modifiers_released(Mods::default()));
+        assert_eq!(sw.highlighted_id(), Some(1));
+        mru.touch(1);
+        assert_eq!(mru.order(), &[1, 3, 2]);
+    }
+
+    #[test]
+    fn escape_cancels() {
+        let mut mru = Mru::default();
+        for id in [1, 2, 3] {
+            mru.touch(id);
+        }
+        let now = Instant::now();
+        let mut sw = Switcher::try_open(true, mru_items(&mru, now, 3), 3, true, ctrl(), now).unwrap();
+        sw.step(true);
+        assert_eq!(sw.highlighted_id(), Some(1));
+        // Cancelling drops the switcher without touching MRU, leaving tab 3 active and first.
+        drop(sw);
+        assert_eq!(mru.order(), &[3, 2, 1]);
+    }
+
+    #[test]
+    fn switcher_drops_a_closed_tab() {
+        let now = Instant::now();
+        let items = vec![item(3, "Three", None), item(2, "Two", Some(now)), item(1, "One", Some(now))];
+        let mut sw = Switcher::try_open(true, items.clone(), 3, true, ctrl(), now).unwrap();
+        // Highlighted is tab 2; step to tab 1, then close tab 2 -> highlight stays on tab 1.
+        sw.step(true);
+        assert_eq!(sw.highlighted_id(), Some(1));
+        assert!(sw.reload(vec![items[0].clone(), items[2].clone()]));
+        assert_eq!(sw.highlighted_id(), Some(1));
+        // Closing tab 1 leaves only tab 3 (< 2 tabs), so the switcher closes.
+        assert!(!sw.reload(vec![items[0].clone()]));
+    }
+
+    #[test]
+    fn only_bindings_with_a_modifier_show_it() {
+        let now = Instant::now();
+        let items = vec![item(1, "A", None), item(2, "B", Some(now))];
+        assert!(Switcher::try_open(true, items.clone(), 1, true, Mods::default(), now).is_none());
+        assert!(Switcher::try_open(false, items.clone(), 1, true, ctrl(), now).is_none());
+        assert!(Switcher::try_open(true, items[..1].to_vec(), 1, true, ctrl(), now).is_none());
+        assert!(Switcher::try_open(true, items, 1, true, Mods { shift: true, ..Mods::default() }, now).is_some());
+    }
+
+    #[test]
+    fn last_seen_text_follows_iterm2() {
+        let now = Instant::now();
+        assert_eq!(last_seen_text(None, now), None);
+        assert_eq!(last_seen_text(Some(now - Duration::from_secs(0)), now).as_deref(), Some("Last seen just now"));
+        assert_eq!(last_seen_text(Some(now - Duration::from_secs(59)), now).as_deref(), Some("Last seen just now"));
+        assert_eq!(last_seen_text(Some(now - Duration::from_secs(60)), now).as_deref(), Some("Last seen 1m ago"));
+        assert_eq!(last_seen_text(Some(now - Duration::from_secs(2 * 3600 + 5 * 60 + 40)), now).as_deref(), Some("Last seen 2h 5m ago"));
+        assert_eq!(last_seen_text(Some(now - Duration::from_secs(3 * 86400 + 4 * 3600 + 19 * 60)), now).as_deref(), Some("Last seen 3d 4h ago"));
+    }
+
+    #[test]
+    fn show_delay_avoids_flash_on_quick_tap() {
+        let t0 = Instant::now();
+        let items = vec![item(1, "A", None), item(2, "B", Some(t0))];
+        let mut sw = Switcher::try_open(true, items, 1, true, ctrl(), t0).unwrap();
+        assert!(!sw.is_visible());
+        assert_eq!(sw.show_deadline(), Some(t0 + Duration::from_millis(120)));
+        assert!(!sw.tick(t0 + Duration::from_millis(119)));
+        assert!(!sw.is_visible());
+        assert!(sw.tick(t0 + Duration::from_millis(120)));
+        assert!(sw.is_visible());
+        assert_eq!(sw.show_deadline(), None);
+        // Second tick does not re-trigger the show transition.
+        assert!(!sw.tick(t0 + Duration::from_millis(200)));
+    }
+
+    #[test]
+    fn ctrl_shift_backward_stays_open_while_ctrl_remains_held() {
+        let now = Instant::now();
+        let items = vec![item(1, "A", None), item(2, "B", Some(now)), item(3, "C", Some(now))];
+        let cs = Mods { ctrl: true, shift: true, ..Mods::default() };
+        let sw = Switcher::try_open(true, items, 1, false, cs, now).unwrap();
+        assert_eq!(sw.highlighted_id(), Some(3));
+        assert!(!sw.modifiers_released(ctrl()));
+        assert!(sw.modifiers_released(Mods::default()));
+    }
+
+    #[test]
+    fn group_origin_avoids_top_tab_bar() {
+        let work = Rect { x: 0.0, y: 0.0, w: 1440.0, h: 900.0 };
+        let anchor = Rect { x: 200.0, y: 100.0, w: 1000.0, h: 700.0 };
+        let tab_bar = Rect { x: 200.0, y: 100.0, w: 1000.0, h: 38.0 };
+        let size = (560.0, 224.0);
+        let (x, y) = group_origin(size, anchor, tab_bar, work);
+        assert!(y >= tab_bar.y + tab_bar.h, "placed below tab bar: y={y}");
+        assert!(!rects_intersect(Rect { x, y, w: size.0, h: size.1 }, tab_bar));
+    }
+}

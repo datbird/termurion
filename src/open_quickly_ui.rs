@@ -24,7 +24,7 @@ pub const ABOVE_WINDOW: f32 = 170.0;
 
 /// The preview: its width, inset, label block (title 18, gap 2, detail 14, gap 8), the
 /// image's height with no image, and its gap from the palette (`iTermSessionPreviewPanel.m`).
-const PREVIEW_W: f32 = 400.0;
+pub(crate) const PREVIEW_W: f32 = 400.0;
 const PREVIEW_INSET: f32 = 12.0;
 const PREVIEW_TITLE_H: f32 = 18.0;
 const PREVIEW_DETAIL_H: f32 = 14.0;
@@ -32,7 +32,7 @@ const PREVIEW_LABEL_GAP: f32 = 2.0;
 const PREVIEW_BELOW_LABELS: f32 = 8.0;
 const PREVIEW_LABELS: f32 = PREVIEW_TITLE_H + PREVIEW_LABEL_GAP + PREVIEW_DETAIL_H + PREVIEW_BELOW_LABELS;
 const PREVIEW_NO_IMAGE_H: f32 = 240.0;
-const PREVIEW_GAP: f32 = 8.0;
+pub(crate) const PREVIEW_GAP: f32 = 8.0;
 
 /// A key the palette acts on (`WC:601-676`, `iTermOpenQuicklyTextField.m`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,19 +87,24 @@ pub fn window_height(rows: usize, screen_h: f32) -> f32 {
     NON_TABLE + n as f32 * ROW_H + BELOW_ROWS
 }
 
-/// Where the preview goes, in points, for the palette at `parent` on a screen whose work area
-/// is `work`, with a snapshot `image` (width, height) or none (`windowFrameForParentFrame:`):
-/// 400 wide, 8 right of the palette, else 8 left of it, else against the work area's right
-/// edge; its top at the palette's top, kept on the work area; as tall as the labels and the
-/// image at 376 wide, from 200 to the work area's height less 24 (never under 300).
-pub fn preview_rect(parent: Rect, work: Rect, image: Option<(u32, u32)>) -> Rect {
+/// Height of the preview panel in logical points for `image` on a screen work area `work`.
+pub(crate) fn preview_height(work: Rect, image: Option<(u32, u32)>) -> f32 {
     let inner_w = PREVIEW_W - 2.0 * PREVIEW_INSET;
     let image_h = match image {
         Some((w, h)) if w > 0 => inner_w * (h as f32 / w as f32),
         _ => PREVIEW_NO_IMAGE_H,
     };
     let max_h = (work.h - 24.0).max(300.0);
-    let h = (PREVIEW_INSET + PREVIEW_LABELS + image_h + PREVIEW_INSET).max(200.0).min(max_h);
+    (PREVIEW_INSET + PREVIEW_LABELS + image_h + PREVIEW_INSET).max(200.0).min(max_h)
+}
+
+/// Where the preview goes, in points, for the palette at `parent` on a screen whose work area
+/// is `work`, with a snapshot `image` (width, height) or none (`windowFrameForParentFrame:`):
+/// 400 wide, 8 right of the palette, else 8 left of it, else against the work area's right
+/// edge; its top at the palette's top, kept on the work area; as tall as the labels and the
+/// image at 376 wide, from 200 to the work area's height less 24 (never under 300).
+pub fn preview_rect(parent: Rect, work: Rect, image: Option<(u32, u32)>) -> Rect {
+    let h = preview_height(work, image);
     let mut x = parent.x + parent.w + PREVIEW_GAP;
     if x + PREVIEW_W > work.x + work.w {
         let left = parent.x - PREVIEW_GAP - PREVIEW_W;
@@ -220,14 +225,14 @@ const NO_FOCUS_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
 const LOUPE: char = '\u{E721}';
 const CLOSE_GLYPH: char = '\u{E711}';
 
-fn icons() -> egui::FontFamily {
+pub(crate) fn icons() -> egui::FontFamily {
     egui::FontFamily::Name("icons".into())
 }
 
 /// The width a row's title and detail lines are laid out in (points).
 const TITLE_WIDTH: f32 = 412.0;
 
-fn bold() -> egui::FontFamily {
+pub(crate) fn bold() -> egui::FontFamily {
     egui::FontFamily::Name("bold".into())
 }
 

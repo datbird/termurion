@@ -68,7 +68,7 @@ pub(crate) fn draw_lines(win: &mut crate::gpu_window::WindowGpu, look: &LinesLoo
 /// How every picture of a pane (Make Screenshot's minimap and image, the API screenshot, the
 /// Open Quickly preview) is highlighted: nothing, and no dim. A picture shows the pane as the
 /// text view draws it, undimmed whatever the focus.
-fn picture_highlights() -> scene::Highlights<'static> {
+pub(super) fn picture_highlights() -> scene::Highlights<'static> {
     scene::Highlights { matches: &[], color: crate::palette::rgb(0, 0, 0), hover: None, link: crate::palette::rgb(0, 0, 0), labels: &[], notes: &[], dim: crate::dim::Dim::NONE, key_cursor: false, bg_alpha: 1.0, opaque_colors: false, text_blink_on: true, selections: &[], command_region: None, shade: None, outline: [crate::palette::rgb(0, 0, 0); 2] }
 }
 

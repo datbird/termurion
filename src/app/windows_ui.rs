@@ -122,6 +122,7 @@ pub(super) struct WinSlot {
     pub(super) look_seen: Option<crate::presence::Look>,
     mru: Mru,
     mru_mods: Option<Mods>,
+    pub(super) tab_switcher: Option<super::tab_switcher_ui::TabSwitcherUi>,
     laid_out: Option<crate::statusbar_layout::Room>,
     /// Set on a profile's hotkey window.
     pub(super) hotkey: Option<super::hotkey_ui::HotkeyWin>,
@@ -246,6 +247,7 @@ impl WinSlot {
             look_seen: None,
             mru: Mru::default(),
             mru_mods: None,
+            tab_switcher: None,
             laid_out: None,
             hotkey: None,
             broadcast: Default::default(),
@@ -309,6 +311,7 @@ impl App {
         let tab = self.tabs.remove(at);
         self.mru.forget(tab.id);
         leave_broadcast(&mut self.broadcast, &mut self.broadcast_tabs, &tab);
+        self.sync_tab_switcher();
         tab
     }
 
@@ -390,6 +393,7 @@ impl App {
         swap(&mut self.look_seen, &mut s.look_seen);
         swap(&mut self.mru, &mut s.mru);
         swap(&mut self.mru_mods, &mut s.mru_mods);
+        swap(&mut self.tab_switcher, &mut s.tab_switcher);
         swap(&mut self.laid_out, &mut s.laid_out);
         swap(&mut self.hotkey, &mut s.hotkey);
         swap(&mut self.broadcast, &mut s.broadcast);
@@ -1278,6 +1282,7 @@ impl WinSlot {
             look_seen: None,
             mru: Mru::default(),
             mru_mods: None,
+            tab_switcher: None,
             laid_out: None,
             hotkey: None,
             broadcast: Default::default(),

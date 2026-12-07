@@ -384,11 +384,18 @@ impl App {
             30 => self.step_pane(true),
             31 => self.step_pane(false),
             32 | 39 => {
-                if let Some(id) = self.mru.step(b.action == 32) {
+                let forward = b.action == 32;
+                if !self.try_begin_tab_switcher(forward)
+                    && let Some(id) = self.mru.step(forward)
+                {
                     if let Some(i) = self.tabs.iter().position(|t| t.id == id) {
                         self.select_tab(i);
                     }
-                    self.mru_mods = Some(self.mods);
+                    if crate::tab_switcher::has_cycle_modifier(self.mods) {
+                        self.mru_mods = Some(self.mods);
+                    } else {
+                        self.mru.commit();
+                    }
                 }
             }
             // Move Tab Left and Right, as the menu's.

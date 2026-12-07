@@ -208,6 +208,7 @@ mod toolbelt_tools_ui;
 mod toolbelt_more_ui;
 mod pane_nav_ui;
 mod open_quickly_app;
+mod tab_switcher_ui;
 mod presets_ui;
 mod profiles_open_ui;
 mod bindings_ui;
@@ -806,6 +807,8 @@ pub struct App {
     next_tab_id: u64,
     /// The modifiers of a Cycle Tabs chord; letting go of them ends the cycle.
     mru_mods: Option<Mods>,
+    /// Control-Tab switcher state and floating overlay windows (`swap_live`).
+    tab_switcher: Option<tab_switcher_ui::TabSwitcherUi>,
     alt_side: AltSide,
     /// Which Alt, Control and Win keys are down, left and right apart (kitty's Hyper, Meta and Super
     /// mapping), as the key readers see them: remapped in the app when Remap modifiers globally is off.
@@ -2764,6 +2767,7 @@ pub fn run() {
         mru: Mru::default(),
         next_tab_id: 1,
         mru_mods: None,
+        tab_switcher: None,
         alt_side: AltSide::Left,
         sides: crate::keyproto::Sides::default(),
         phys_mods: Mods::default(),
@@ -3736,7 +3740,16 @@ impl App {
             return;
         }
         let changed = i != self.active;
+        if self.tab_switcher_active() && !self.tab_switcher_removing_tab() {
+            self.cancel_tab_switcher_without_reselect();
+        }
+        if changed && let Some(prev) = self.tabs.get_mut(self.active) {
+            prev.last_selected = Some(Instant::now());
+        }
         self.active = i;
+        if !self.mru.cycling() && !self.tab_switcher_active() {
+            self.mru.touch(self.tabs[i].id);
+        }
         // A selected tab's sessions are no longer waiting (`tabWasSelected`).
         let sessions: Vec<String> = self.tabs[i].layout.panes().iter().map(|p| p.to_string()).collect();
         self.bell_badge.tab_selected(&sessions);
@@ -5894,6 +5907,9 @@ impl App {
             });
             // "New tabs open at end of tab bar": off puts it next to the current tab (`PT:12174`).
             let at = if self.globals.bool("AddNewTabAtEndOfTabs") || self.tabs.is_empty() { self.tabs.len() } else { (self.active + 1).min(self.tabs.len()) };
+            if let Some(prev) = self.tabs.get_mut(self.active) {
+                prev.last_selected = Some(Instant::now());
+            }
             self.tabs.insert(at, Tab::titled(self.next_tab_id, Layout::new(id), id, title));
             self.next_tab_id += 1;
             self.active = at;
@@ -6202,9 +6218,10 @@ impl App {
         self.sync_caption_label();
         self.layout_toolbelt();
         self.laid_out = Some(self.room());
-        if let Some(t) = self.tabs.get(self.active) {
+        if !self.tab_switcher_active() && let Some(t) = self.tabs.get(self.active) {
             self.mru.touch(t.id);
         }
+        self.sync_tab_switcher();
         self.stamp_focus();
         self.refresh_route();
         // Each pane's grid comes from its own cell: the faces are measured first.
@@ -6575,6 +6592,9 @@ impl App {
         // The API's key up and flags changed notifications.
         self.api_key_early(ev);
         if self.protocol_key_event(ev) || ev.state != ElementState::Pressed {
+            return;
+        }
+        if self.tab_switcher_key(ev, event_loop) {
             return;
         }
         // The shortcut key's own chord (Ctrl+Shift+D is Cmd+D; a moved chord is its table key).
@@ -8862,6 +8882,7 @@ impl ApplicationHandler<UserEvent> for App {
         } else if !active && self.app_active {
             self.ffm_became_inactive();
             self.ql_hover_deactivated();
+            self.cancel_tab_switcher();
         }
         self.locale_focus(self.app_active, active);
         self.locale_tick();
@@ -8894,6 +8915,7 @@ impl ApplicationHandler<UserEvent> for App {
         let notes_due = self.tick_notes();
         let jobs_due = self.tick_jobs_tool();
         let quickly_due = self.tick_quickly();
+        let tab_switcher_due = self.tick_tab_switcher(event_loop);
         let composer_due = self.tick_composer();
         self.record_replay_frames();
         let replay_due = self.replay_frame_due();
@@ -9039,7 +9061,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return event_loop.set_control_flow(flow);
             }
         }
-        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();
@@ -9178,7 +9200,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
-        if self.prompt_event(id, &event) || self.param_prompt_event(id, &event) || self.mark_confirm_event(id, &event) || self.coprocess_prompt_event(id, &event) || self.tmux_prompt_event(id, &event) || self.tmux_dashboard_event(id, &event, event_loop) || self.ssh_panel_event(id, &event) || self.chat_window_event(id, &event, event_loop) || self.cockpit_event(event_loop, id, &event) || self.cc_onboarding_event(id, &event) || self.chat_prompt_event(id, &event) || self.title_prompt_event(id, &event) || self.group_prompt_event(id, &event) || self.arrange_prompt_event(id, &event) || self.global_find_event(id, &event) || self.paste_history_event(id, &event) || self.list_popup_event(id, &event) || self.advanced_paste_event(id, &event) || self.note_event(id, &event) || self.add_clip_event(id, &event) || self.review_window_event(id, &event) || self.locale_event(id, &event) || self.shot_event(id, &event) || self.status_setup_event(id, &event) || self.git_log_event(id, &event) || self.status_popover_event(event_loop, id, &event) || self.jobs_window_event(id, &event) || self.composer_window_event(id, &event) || self.open_quickly_event(event_loop, id, &event) || self.replay_window_event(event_loop, id, &event) || self.recording_warning_event(id, &event) || self.pwm_window_event(id, &event) || self.pwm_confirm_event(id, &event) || self.pwm_gate_event(id, &event) || self.pwm_passphrase_event(id, &event) || self.api_alert_event(event_loop, id, &event) || self.script_alert_event(id, &event) || self.scripts_alert_event(id, &event) || self.bookmark_editor_event(id, &event) || self.update_window_event(id, &event) || self.about_window_event(id, &event) || self.tip_window_event(id, &event) || self.ai_alert_event(id, &event) || self.ai_key_event(id, &event) || self.autofill_card_event(id, &event) || self.basic_auth_window_event(id, &event) || self.ai_engage_event(id, &event) || self.script_picker_event(id, &event) || self.script_export_event(id, &event) || self.script_deps_event(id, &event, event_loop) || self.script_console_event(id, &event, event_loop) || self.script_inspector_event(id, &event) || self.script_dialog_event(id, &event) || self.browser_tip_event(id, &event) || self.web_popover_event(id, &event) || self.web_replay_event(id, &event) || self.text_popover_event(id, &event) || self.image_popover_event(id, &event) || self.suppressed_event(id, &event) || self.special_exceptions_event(id, &event) || self.trigger_import_event(id, &event) || self.cmdinfo_event(id, &event) || self.panels_event(event_loop, id, &event) {
+        if self.prompt_event(id, &event) || self.param_prompt_event(id, &event) || self.mark_confirm_event(id, &event) || self.coprocess_prompt_event(id, &event) || self.tmux_prompt_event(id, &event) || self.tmux_dashboard_event(id, &event, event_loop) || self.ssh_panel_event(id, &event) || self.chat_window_event(id, &event, event_loop) || self.cockpit_event(event_loop, id, &event) || self.cc_onboarding_event(id, &event) || self.chat_prompt_event(id, &event) || self.title_prompt_event(id, &event) || self.group_prompt_event(id, &event) || self.arrange_prompt_event(id, &event) || self.global_find_event(id, &event) || self.paste_history_event(id, &event) || self.list_popup_event(id, &event) || self.advanced_paste_event(id, &event) || self.note_event(id, &event) || self.add_clip_event(id, &event) || self.review_window_event(id, &event) || self.locale_event(id, &event) || self.shot_event(id, &event) || self.status_setup_event(id, &event) || self.git_log_event(id, &event) || self.status_popover_event(event_loop, id, &event) || self.jobs_window_event(id, &event) || self.composer_window_event(id, &event) || self.open_quickly_event(event_loop, id, &event) || self.tab_switcher_event(event_loop, id, &event) || self.replay_window_event(event_loop, id, &event) || self.recording_warning_event(id, &event) || self.pwm_window_event(id, &event) || self.pwm_confirm_event(id, &event) || self.pwm_gate_event(id, &event) || self.pwm_passphrase_event(id, &event) || self.api_alert_event(event_loop, id, &event) || self.script_alert_event(id, &event) || self.scripts_alert_event(id, &event) || self.bookmark_editor_event(id, &event) || self.update_window_event(id, &event) || self.about_window_event(id, &event) || self.tip_window_event(id, &event) || self.ai_alert_event(id, &event) || self.ai_key_event(id, &event) || self.autofill_card_event(id, &event) || self.basic_auth_window_event(id, &event) || self.ai_engage_event(id, &event) || self.script_picker_event(id, &event) || self.script_export_event(id, &event) || self.script_deps_event(id, &event, event_loop) || self.script_console_event(id, &event, event_loop) || self.script_inspector_event(id, &event) || self.script_dialog_event(id, &event) || self.browser_tip_event(id, &event) || self.web_popover_event(id, &event) || self.web_replay_event(id, &event) || self.text_popover_event(id, &event) || self.image_popover_event(id, &event) || self.suppressed_event(id, &event) || self.special_exceptions_event(id, &event) || self.trigger_import_event(id, &event) || self.cmdinfo_event(id, &event) || self.panels_event(event_loop, id, &event) {
             return;
         }
         let window_exists = self.current_window().is_some() && !self.resident;
@@ -9438,8 +9460,9 @@ impl ApplicationHandler<UserEvent> for App {
                 self.update_hover();
                 self.ql_hover_modifiers_changed();
                 // Cycle Tabs ends when the chord's modifiers come up.
+                self.tab_switcher_modifiers_changed();
                 if let Some(c) = self.mru_mods
-                    && !((c.ctrl && self.mods.ctrl) || (c.alt && self.mods.alt) || (c.cmd && self.mods.cmd)) {
+                    && !crate::tab_switcher::modifiers_still_held(c, self.mods) {
                         self.mru_mods = None;
                         self.mru.commit();
                     }
@@ -10129,6 +10152,7 @@ impl App {
             self.unreported_focus_click = None;
             // Keys held while the window loses focus send no release to Termurion.
             self.sent_keys.clear();
+            self.cancel_tab_switcher();
         }
         if let Some(flag) = a.flag {
             self.focused = flag;

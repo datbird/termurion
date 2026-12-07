@@ -3440,6 +3440,8 @@ pub struct TabLook {
     /// OSC 9;4 in the tab's cell (`TBC:305-356`): the tab's progress, its clock, the active
     /// pane's color scheme and whether the tab bar is dark. Set only when the cell shows one.
     pub progress: Option<ProgressLook>,
+    /// Highlighted in the Control-Tab switcher once the overlay is visible (`_previewedTabViewItem`).
+    pub previewed: bool,
 }
 
 /// What a progress bar draws from: the state, its animation clock, the color scheme's name, dark.
@@ -3784,7 +3786,7 @@ pub fn top_right_indicators(frame: &mut Frame, pane: Rect, glyphs: &[char], colo
 }
 
 /// Segoe Fluent Icons glyphs for the indicators.
-fn tab_icon_glyph(i: TabIcon) -> char {
+pub fn tab_icon_glyph(i: TabIcon) -> char {
     match i {
         TabIcon::Dead => '\u{E711}',
         TabIcon::Bell => '\u{EA8F}',
@@ -4179,6 +4181,24 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
                 for r in minimal_notch_parts(area, stand_in, bar.position, m.left_inset_is_first_tab, false).0 {
                     fill_quad(frame, r, m.outline);
                 }
+            }
+        }
+    }
+    // Highlighted tab outline while the Control-Tab switcher overlay is visible (`drawPreviewedTabOutline`).
+    if let Some((_, _, r)) = bar.cells.iter().find(|(i, _, _)| tabs.get(*i).is_some_and(|t| t.previewed)) {
+        let cell = px(*r);
+        let w = (2.0 * scale).round().max(1.0);
+        let (ar, ag, ab) = crate::platform::window_style::accent_color().unwrap_or((0x00, 0x67, 0xC0));
+        let accent = rgba(rgb(ar, ag, ab), 1.0);
+        let bands = [
+            Rect { x: cell.x, y: cell.y, w: cell.w, h: w },
+            Rect { x: cell.x, y: cell.y + cell.h - w, w: cell.w, h: w },
+            Rect { x: cell.x, y: cell.y + w, w, h: (cell.h - 2.0 * w).max(0.0) },
+            Rect { x: cell.x + cell.w - w, y: cell.y + w, w, h: (cell.h - 2.0 * w).max(0.0) },
+        ];
+        for band in bands {
+            if let Some(band) = cut(band, tabs_area) {
+                frame.quads.push(Quad { rect: band, color: accent });
             }
         }
     }

@@ -134,13 +134,15 @@ pub(in crate::app) struct Tab {
     /// A tmux tab's window layout as tmux last sent it: what the tab draws at when it is smaller
     /// than the area (the filler fills the rest, 13u Task 10).
     pub(super) tmux_node: Option<crate::tmux_layout::Node>,
+    /// When this tab was last the selected tab, for the Control-Tab switcher's "Last seen" text.
+    pub(super) last_selected: Option<std::time::Instant>,
 }
 
 impl Tab {
     /// A tab with no title, not pinned and in no group. Its session joined it.
     pub(super) fn new(id: u64, layout: Layout, focused: PaneId) -> Tab {
         note_joined(focused);
-        Tab { id, layout, focused, zoomed: None, title: None, pinned: false, group: None, tmux_node: None }
+        Tab { id, layout, focused, zoomed: None, title: None, pinned: false, group: None, tmux_node: None, last_selected: None }
     }
 
     /// The same, with Edit Tab Title's text.

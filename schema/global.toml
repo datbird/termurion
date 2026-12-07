@@ -683,6 +683,15 @@ default = false
 help = "The following tags are recognized: <u>, <i>, and <b>. You can also use &lt; and &amp;."
 
 [[setting]]
+key = "ShowTabSwitcherWhenCyclingTabs"
+tab = "Appearance"
+section = "Tabs"
+label = "Show a list of tabs with a preview while cycling through tabs"
+type = "bool"
+default = false
+help = "When Cycle Tabs Forward or Cycle Tabs Backward is bound to a key with a modifier, such as Control-Tab, holding the modifier shows the window\u2019s tabs, most recently used first, with a preview of the highlighted tab. Release the modifier to switch to it."
+
+[[setting]]
 key = "ShowPaneTitles"
 tab = "Appearance"
 section = "Panes"
