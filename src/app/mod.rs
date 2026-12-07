@@ -1547,6 +1547,10 @@ pub struct App {
     /// The power line (13l Task 3): app-wide, sampled when the output path asks, at most once a second.
     power: crate::power::Poll,
     last_status: HashMap<PaneId, Option<String>>,
+    /// App-wide snoozed panes (indefinite and timed deadlines).
+    pub(super) snoozes: crate::snooze::SnoozeStore,
+    /// `"Snooze For How Long?"` dialog and the pane targets it applies to.
+    pub(super) snooze_prompt: Option<(crate::snooze_prompt_ui::SnoozePromptWindow, Vec<PaneId>)>,
     /// The bells on sessions (Session Status', the Cockpit's): each armed session and its status
     /// when armed; the next different status shows the alert, then it disarms
     /// (`NotifyOnStatusChangeController`).
@@ -3175,6 +3179,8 @@ pub fn run() {
         last_keystroke: None,
         power: crate::power::Poll::default(),
         last_status: HashMap::new(),
+        snoozes: crate::snooze::SnoozeStore::default(),
+        snooze_prompt: None,
         status_watches: Default::default(),
         status_popover: None,
         status_popover_closed: None,
@@ -4049,6 +4055,9 @@ impl App {
                         let p_first = i == 0 || top_ids[i - 1] != Some(p.id.as_str());
                         let p_count = top_ids[i..].iter().take_while(|x| **x == Some(p.id.as_str())).count()
                             + top_ids[..i].iter().rev().take_while(|x| **x == Some(p.id.as_str())).count();
+                        let attention = (p_first && p.collapsed)
+                            .then(|| self.collapsed_group_attention(&p.id, looks))
+                            .flatten();
                         tab_layout::ParentChipInput {
                             id: p.id.clone(),
                             name: p.name.clone(),
@@ -4056,8 +4065,12 @@ impl App {
                             collapsed: p.collapsed,
                             count: p_count,
                             first: p_first,
+                            attention,
                         }
                     });
+                    let attention = (first && g.collapsed && !g.parent.as_ref().is_some_and(|p| p.collapsed))
+                        .then(|| self.collapsed_group_attention(&g.id, looks))
+                        .flatten();
                     tab_layout::ChipInput {
                         id: g.id.clone(),
                         name: g.name.clone(),
@@ -4066,6 +4079,7 @@ impl App {
                         count,
                         first,
                         parent,
+                        attention,
                     }
                 });
                 tab_layout::TabInput {
@@ -6195,6 +6209,9 @@ impl App {
         self.tmux_pane_closed(id);
         self.session_hotkey_pane_gone(id);
         self.aps.remove(&id);
+        if self.snoozes.unsnooze(id) {
+            self.tools_changed();
+        }
         self.focus_order.remove(&id);
         self.forget_scrollbar(id);
         self.give_back_pane(id);
@@ -9369,7 +9386,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
-        if self.prompt_event(id, &event) || self.param_prompt_event(id, &event) || self.mark_confirm_event(id, &event) || self.coprocess_prompt_event(id, &event) || self.tmux_prompt_event(id, &event) || self.tmux_dashboard_event(id, &event, event_loop) || self.ssh_panel_event(id, &event) || self.chat_window_event(id, &event, event_loop) || self.cockpit_event(event_loop, id, &event) || self.cc_onboarding_event(id, &event) || self.chat_prompt_event(id, &event) || self.title_prompt_event(id, &event) || self.group_prompt_event(id, &event) || self.arrange_prompt_event(id, &event) || self.global_find_event(id, &event) || self.paste_history_event(id, &event) || self.list_popup_event(id, &event) || self.advanced_paste_event(id, &event) || self.note_event(id, &event) || self.add_clip_event(id, &event) || self.review_window_event(id, &event) || self.locale_event(id, &event) || self.shot_event(id, &event) || self.status_setup_event(id, &event) || self.git_log_event(id, &event) || self.status_popover_event(event_loop, id, &event) || self.jobs_window_event(id, &event) || self.composer_window_event(id, &event) || self.open_quickly_event(event_loop, id, &event) || self.tab_switcher_event(event_loop, id, &event) || self.replay_window_event(event_loop, id, &event) || self.recording_warning_event(id, &event) || self.pwm_window_event(id, &event) || self.pwm_confirm_event(id, &event) || self.pwm_gate_event(id, &event) || self.pwm_passphrase_event(id, &event) || self.api_alert_event(event_loop, id, &event) || self.script_alert_event(id, &event) || self.scripts_alert_event(id, &event) || self.bookmark_editor_event(id, &event) || self.update_window_event(id, &event) || self.about_window_event(id, &event) || self.tip_window_event(id, &event) || self.ai_alert_event(id, &event) || self.ai_key_event(id, &event) || self.autofill_card_event(id, &event) || self.basic_auth_window_event(id, &event) || self.ai_engage_event(id, &event) || self.script_picker_event(id, &event) || self.script_export_event(id, &event) || self.script_deps_event(id, &event, event_loop) || self.script_console_event(id, &event, event_loop) || self.script_inspector_event(id, &event) || self.script_dialog_event(id, &event) || self.browser_tip_event(id, &event) || self.web_popover_event(id, &event) || self.web_replay_event(id, &event) || self.text_popover_event(id, &event) || self.image_popover_event(id, &event) || self.suppressed_event(id, &event) || self.special_exceptions_event(id, &event) || self.trigger_import_event(id, &event) || self.cmdinfo_event(id, &event) || self.panels_event(event_loop, id, &event) {
+        if self.prompt_event(id, &event) || self.param_prompt_event(id, &event) || self.mark_confirm_event(id, &event) || self.coprocess_prompt_event(id, &event) || self.tmux_prompt_event(id, &event) || self.tmux_dashboard_event(id, &event, event_loop) || self.ssh_panel_event(id, &event) || self.chat_window_event(id, &event, event_loop) || self.cockpit_event(event_loop, id, &event) || self.cc_onboarding_event(id, &event) || self.chat_prompt_event(id, &event) || self.title_prompt_event(id, &event) || self.group_prompt_event(id, &event) || self.snooze_prompt_event(id, &event) || self.arrange_prompt_event(id, &event) || self.global_find_event(id, &event) || self.paste_history_event(id, &event) || self.list_popup_event(id, &event) || self.advanced_paste_event(id, &event) || self.note_event(id, &event) || self.add_clip_event(id, &event) || self.review_window_event(id, &event) || self.locale_event(id, &event) || self.shot_event(id, &event) || self.status_setup_event(id, &event) || self.git_log_event(id, &event) || self.status_popover_event(event_loop, id, &event) || self.jobs_window_event(id, &event) || self.composer_window_event(id, &event) || self.open_quickly_event(event_loop, id, &event) || self.tab_switcher_event(event_loop, id, &event) || self.replay_window_event(event_loop, id, &event) || self.recording_warning_event(id, &event) || self.pwm_window_event(id, &event) || self.pwm_confirm_event(id, &event) || self.pwm_gate_event(id, &event) || self.pwm_passphrase_event(id, &event) || self.api_alert_event(event_loop, id, &event) || self.script_alert_event(id, &event) || self.scripts_alert_event(id, &event) || self.bookmark_editor_event(id, &event) || self.update_window_event(id, &event) || self.about_window_event(id, &event) || self.tip_window_event(id, &event) || self.ai_alert_event(id, &event) || self.ai_key_event(id, &event) || self.autofill_card_event(id, &event) || self.basic_auth_window_event(id, &event) || self.ai_engage_event(id, &event) || self.script_picker_event(id, &event) || self.script_export_event(id, &event) || self.script_deps_event(id, &event, event_loop) || self.script_console_event(id, &event, event_loop) || self.script_inspector_event(id, &event) || self.script_dialog_event(id, &event) || self.browser_tip_event(id, &event) || self.web_popover_event(id, &event) || self.web_replay_event(id, &event) || self.text_popover_event(id, &event) || self.image_popover_event(id, &event) || self.suppressed_event(id, &event) || self.special_exceptions_event(id, &event) || self.trigger_import_event(id, &event) || self.cmdinfo_event(id, &event) || self.panels_event(event_loop, id, &event) {
             return;
         }
         let window_exists = self.current_window().is_some() && !self.resident;

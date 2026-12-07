@@ -161,8 +161,8 @@ impl App {
         self.post_alert(pane, AlertKind::SessionEnded);
     }
 
-    /// Fires any expired `expires-on=progress-end` tab statuses and returns the earliest
-    /// remaining deadline.
+    /// Fires any expired `expires-on=progress-end` tab statuses, prunes snoozes whose status
+    /// changed, wakes expired timed snoozes, and returns the earliest remaining deadline.
     pub(super) fn tick_tab_status(&mut self) -> Option<Instant> {
         let now = Instant::now();
         let mut wake: Option<Instant> = None;
@@ -182,7 +182,20 @@ impl App {
         if !expired.is_empty() {
             self.tools_changed();
             for id in expired {
-                self.redraw_pane_window(id);
+                self.invalidate_and_redraw_pane_window(id);
+            }
+        }
+        if !self.snoozes.is_empty() {
+            self.prune_snoozes();
+            let woken = self.snoozes.wake_expired(now);
+            if !woken.is_empty() {
+                self.tools_changed();
+                for id in woken {
+                    self.invalidate_and_redraw_pane_window(id);
+                }
+            }
+            if let Some(d) = self.snoozes.next_deadline() {
+                wake = Some(wake.map_or(d, |w| w.min(d)));
             }
         }
         wake

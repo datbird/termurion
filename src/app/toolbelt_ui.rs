@@ -118,9 +118,6 @@ pub(super) struct Belt {
     pub(super) shown: HashMap<ToolId, (ShownKey, std::rc::Rc<Shown>)>,
     /// The arrangement's "Toolbelt" dictionary, kept as read and written back.
     pub(super) states: Option<toml::Table>,
-    /// Session Status' snoozed sessions, each with its `tab_status_gen` when snoozed: a
-    /// snooze holds until that session's status changes (`TS`, `snoozedSessionIDs`).
-    pub(super) snoozed: std::collections::BTreeMap<u64, u64>,
     /// Notes' mode (Global first, not saved, `TN:91-99`), its editor, the editor's scroll
     /// (pixels) and the note the editor holds now (a different one loads, clearing the undo).
     pub(super) notes_mode: crate::notes::Mode,

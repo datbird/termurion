@@ -893,6 +893,8 @@ impl App {
         let t = &self.tabs[index];
         let tab_groups = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.clone()).filter(|g| !g.is_empty())).collect();
         let multi_selected = self.multi_selected_tab_ids();
+        let snoozable = self.tab_snoozable_panes(t);
+        let snooze = self.snooze_state_for(&snoozable);
         let ctx = TabCtx {
             tab,
             labels,
@@ -907,6 +909,7 @@ impl App {
             tab_groups,
             multi_selected,
             layout_locked: self.win_locks.layout,
+            snooze,
         };
         self.show_entries(&tab_menu::tab_menu(&ctx), "Tab menu");
     }
@@ -972,6 +975,20 @@ impl App {
             }
             "move-window" if self.layout_allowed(LayoutOp::MoveTab) => self.move_tab_at_to_new_window(at),
             "pin" => self.toggle_pin(tab),
+            "snooze-until-change" | "snooze-15m" | "snooze-30m" | "snooze-1h" | "snooze-2h" | "snooze-4h" => {
+                if let Some(dur) = tab_menu::snooze_action_duration(action) {
+                    let targets = self.tab_snoozable_panes(&self.tabs[at]);
+                    self.snooze_panes(&targets, dur);
+                }
+            }
+            "snooze-custom" => {
+                let targets = self.tab_snoozable_panes(&self.tabs[at]);
+                self.open_snooze_prompt(event_loop, targets);
+            }
+            "unsnooze" => {
+                let targets = self.tab_snoozable_panes(&self.tabs[at]);
+                self.unsnooze_panes(&targets);
+            }
             "new-group" => self.add_tab_to_new_group(event_loop, tab),
             "new-group-multi" => {
                 let tabs = self.multi_selected_tab_ids();

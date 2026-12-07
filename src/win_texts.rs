@@ -59,6 +59,10 @@ mod tests {
             ("Pasting/PasteViewController.m:218", "Typing is queued while pasting. Click the keyboard to toggle queueing.", crate::paste_view::QUEUED_HINT),
             ("Pasting/iTermNonTextPasteHelper.swift", "Paste Failed", nontext_paste::FAILED_HEADING),
             ("Pasting/iTermNonTextPasteHelper.swift", "The copied file no longer exists.", nontext_paste::COPIED_FILE_MISSING),
+            ("ContextMenu/SnoozeDurationPrompt.swift:41", "Hours:", crate::snooze::CUSTOM_HOURS_LABEL),
+            ("ContextMenu/SnoozeDurationPrompt.swift:44", "Minutes:", crate::snooze::CUSTOM_MINUTES_LABEL),
+            ("ContextMenu/SnoozeDurationPrompt.swift:51", "Snooze For How Long?", crate::snooze::CUSTOM_PROMPT_TITLE),
+            ("ContextMenu/SnoozeDurationPrompt.swift:54", "The snooze also ends if the status changes first.", crate::snooze::CUSTOM_PROMPT_BODY),
         ]
     }
 

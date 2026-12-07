@@ -801,7 +801,7 @@ impl App {
                 let ordinal = crate::pane_title::ordinal_of(&ordered, visible) as usize;
                 rows.push(StatusRow {
                     pane: id,
-                    snoozed: self.belt.snoozed.get(&id) == Some(&generation),
+                    snoozed: self.snoozes.is_snoozed(id, generation),
                     priority: status_tool::priority(st.status.as_deref(), &patterns),
                     changed: generation,
                     name: self.session_label(id).0,
@@ -866,7 +866,7 @@ impl App {
             let name = prefix.then(|| self.session_label(member).0);
             let own = p.own();
             let shown = own.program_status_display();
-            let snoozed = self.belt.snoozed.get(&member) == Some(&own.tab_status_gen);
+            let snoozed = self.snoozes.is_snoozed(member, own.tab_status_gen);
             if !shown.is_empty() {
                 for d in &shown {
                     from_records.push(ChildRow {
@@ -957,30 +957,186 @@ impl App {
                 }
             }
         }
-        (self.active, self.focused_id(), &self.belt.snoozed, &self.status_watches, self.status_armed).hash(h);
+        (self.active, self.focused_id(), &self.status_watches, self.status_armed).hash(h);
+        self.snoozes.hash_into(h);
         (self.globals.int("SwitchTabModifier"), self.globals.int("SwitchPaneModifier")).hash(h);
         for p in self.status_patterns() {
             (p.pattern, p.notify, p.dot, p.text).hash(h);
         }
     }
 
-    /// A snooze lasts until its session's status changes: those that moved, or whose session
-    /// is gone, are dropped.
+    /// A snooze lasts until its session's status changes: those that moved, cleared, or whose
+    /// session is gone are dropped.
     pub(super) fn prune_snoozes(&mut self) {
-        let gens: HashMap<u64, u64> = self.belt.snoozed.keys().filter_map(|id| self.panes.get(id).map(|p| (*id, p.own().tab_status_gen))).collect();
-        self.belt.snoozed.retain(|id, generation| gens.get(id) == Some(generation));
+        let panes = &self.panes;
+        let removed = self.snoozes.prune(|id| panes.get(&id).filter(|p| p.own().tab_status.is_active()).map(|p| p.own().tab_status_gen));
+        if !removed.is_empty() {
+            self.tools_changed();
+            for id in removed {
+                self.invalidate_and_redraw_pane_window(id);
+            }
+        }
     }
 
-    /// Snooze or un-snooze a session (`TS:1187-1218`).
-    pub(super) fn toggle_snooze(&mut self, pane: PaneId) {
-        let Some(generation) = self.panes.get(&pane).map(|p| p.own().tab_status_gen) else { return };
-        if self.belt.snoozed.get(&pane) == Some(&generation) {
-            self.belt.snoozed.remove(&pane);
-        } else {
-            self.belt.snoozed.insert(pane, generation);
+    /// Invalidates the retained scene and asks the window holding `pane` (live or parked) to
+    /// redraw.
+    pub(super) fn invalidate_and_redraw_pane_window(&self, pane: PaneId) {
+        if self.tabs.iter().any(|t| t.layout.panes().contains(&pane)) {
+            if let Some(g) = &self.gpu {
+                g.scene.invalidate();
+                g.redraw();
+            }
+            return;
         }
-        self.tools_changed();
-        self.redraw();
+        for (_, slot) in self.windows.parked() {
+            if slot.tabs.iter().any(|t| t.layout.panes().contains(&pane))
+                && let Some(g) = &slot.gpu
+            {
+                g.scene.invalidate();
+                g.redraw();
+            }
+        }
+    }
+
+    /// The panes a Session Status row controls: a child row's own peer, or every member of the
+    /// merged workgroup when merging is on.
+    pub(super) fn status_row_targets(&self, pane: PaneId, is_child: bool) -> Vec<PaneId> {
+        if !is_child
+            && self.globals.bool(status_tool::MERGE_KEY)
+            && let Some(group) = self.workgroup_of(pane).map(|i| i.id.clone())
+        {
+            let mut m: Vec<PaneId> = self.panes.keys().copied().filter(|p| self.workgroup_of(*p).is_some_and(|i| i.id == group)).collect();
+            m.sort_unstable();
+            if !m.is_empty() {
+                return m;
+            }
+        }
+        vec![pane]
+    }
+
+    /// Snooze state for `panes` (None when none has an active status).
+    pub(super) fn snooze_state_for(&self, panes: &[PaneId]) -> Option<crate::tab_menu::SnoozeState> {
+        let active: Vec<PaneId> = panes
+            .iter()
+            .copied()
+            .filter(|id| self.panes.get(id).is_some_and(|p| p.own().tab_status.is_active()))
+            .collect();
+        if active.is_empty() {
+            return None;
+        }
+        let active_gen = |id: PaneId| self.panes.get(&id).filter(|p| p.own().tab_status.is_active()).map(|p| p.own().tab_status_gen);
+        let snoozed = self.snoozes.all_snoozed(&active, active_gen);
+        let until = snoozed
+            .then(|| self.snoozes.deadline_wall(&active, active_gen))
+            .flatten()
+            .map(|w| crate::snooze::format_snoozed_until(w, std::time::SystemTime::now()));
+        Some(crate::tab_menu::SnoozeState { snoozed, until })
+    }
+
+    /// Snoozes `panes` (indefinitely or for `duration`) and invalidates affected windows.
+    pub(super) fn snooze_panes(&mut self, panes: &[PaneId], duration: Option<Duration>) {
+        let now = Instant::now();
+        let wall_now = std::time::SystemTime::now();
+        let mut changed = Vec::new();
+        for &id in panes {
+            let Some(p) = self.panes.get(&id) else { continue };
+            let own = p.own();
+            if !own.tab_status.is_active() {
+                continue;
+            }
+            let did = match duration {
+                Some(dur) => self.snoozes.snooze_for(id, own.tab_status_gen, dur, now, wall_now),
+                None => self.snoozes.snooze(id, own.tab_status_gen),
+            };
+            if did {
+                changed.push(id);
+            }
+        }
+        if !changed.is_empty() {
+            self.tools_changed();
+            for id in changed {
+                self.invalidate_and_redraw_pane_window(id);
+            }
+        }
+    }
+
+    /// Un-snoozes `panes` and invalidates affected windows.
+    pub(super) fn unsnooze_panes(&mut self, panes: &[PaneId]) {
+        let mut changed = Vec::new();
+        for &id in panes {
+            if self.snoozes.unsnooze(id) {
+                changed.push(id);
+            }
+        }
+        if !changed.is_empty() {
+            self.tools_changed();
+            for id in changed {
+                self.invalidate_and_redraw_pane_window(id);
+            }
+        }
+    }
+
+    /// Snooze or un-snooze `panes` as a unit (`TS:1187-1218`).
+    pub(super) fn toggle_snooze_panes(&mut self, panes: &[PaneId]) {
+        if self.snooze_state_for(panes).is_some_and(|s| s.snoozed) {
+            self.unsnooze_panes(panes);
+        } else {
+            self.snooze_panes(panes, None);
+        }
+    }
+
+    /// Opens the `"Snooze For How Long?"` dialog for `targets`.
+    pub(super) fn open_snooze_prompt(&mut self, event_loop: &ActiveEventLoop, targets: Vec<PaneId>) {
+        if targets.is_empty() {
+            return;
+        }
+        if let Some((w, _)) = &self.snooze_prompt {
+            return w.focus();
+        }
+        let remembered = self.globals.int(crate::snooze::CUSTOM_DURATION_KEY);
+        let Some(g) = self.gpu.as_ref() else { return };
+        match crate::snooze_prompt_ui::SnoozePromptWindow::open(event_loop, &g.shared(), remembered) {
+            Ok(w) => self.snooze_prompt = Some((w, targets)),
+            Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
+        }
+    }
+
+    /// Handles an event for the `"Snooze For How Long?"` dialog.
+    pub(super) fn snooze_prompt_event(&mut self, window: winit::window::WindowId, event: &WindowEvent) -> bool {
+        use crate::snooze_prompt_ui::SnoozePromptResult;
+        let Some((w, _)) = self.snooze_prompt.as_mut() else { return false };
+        if w.id() != window {
+            return false;
+        }
+        match event {
+            WindowEvent::CloseRequested => self.snooze_prompt = None,
+            WindowEvent::RedrawRequested => match w.redraw() {
+                SnoozePromptResult::Open => {}
+                SnoozePromptResult::Cancel => self.snooze_prompt = None,
+                SnoozePromptResult::Ok(minutes) => {
+                    let Some((_, targets)) = self.snooze_prompt.take() else { return true };
+                    self.globals.set(crate::snooze::CUSTOM_DURATION_KEY, toml::Value::Integer(i64::from(minutes)));
+                    self.save_globals();
+                    self.snooze_panes(&targets, Some(Duration::from_secs(u64::from(minutes) * 60)));
+                }
+            },
+            other => {
+                w.event(other);
+            }
+        }
+        true
+    }
+
+    /// Targets for the currently selected Session Status row.
+    pub(super) fn status_selected_targets(&mut self) -> Vec<PaneId> {
+        let Some(row) = self.belt.tools.get(&ToolId::SessionStatus).and_then(|t| t.selection.rows.first().copied()) else {
+            return Vec::new();
+        };
+        let shown = self.tool_shown(ToolId::SessionStatus);
+        match &*shown {
+            Shown::Status(s) => s.items.get(row).map_or_else(Vec::new, |i| self.status_row_targets(i.row.pane, i.child)),
+            _ => Vec::new(),
+        }
     }
 
     /// The session selected in Session Status (the focused one, when it has a row).

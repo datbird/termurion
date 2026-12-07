@@ -382,6 +382,7 @@ mod tests {
             ("QuickLookHoverIncludesPlainTextURLs", "Pointer", Kind::Bool, bool(false)),
             ("QuickLookHoverAllowsAllDomains", "Pointer", Kind::Bool, bool(false)),
             ("NoSyncQuickLookHoverNeverOfferToAllowDomain", "Pointer", Kind::Bool, bool(false)),
+            ("NoSyncCustomSnoozeDurationMinutes", "Tabs", Kind::Int, int(90)),
         ];
         for (key, section, kind, default) in &expect {
             let s = schema::find_global(key).unwrap_or_else(|| panic!("{key}"));

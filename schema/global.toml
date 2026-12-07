@@ -6239,3 +6239,12 @@ label = "Seconds a session processes output before letting a waiting session tak
 type = "float"
 default = 0.005
 help = "Seconds a session processes output before letting a waiting session take a turn.\nTermurion's dedicated parser thread processes output in weighted time slices when multiple sessions have output to process."
+
+[[setting]]
+key = "NoSyncCustomSnoozeDurationMinutes"
+tab = "Stored"
+section = "Tabs"
+label = "Custom snooze duration (minutes)"
+type = "int"
+default = 90
+help = "The last custom snooze duration entered, offered next time."

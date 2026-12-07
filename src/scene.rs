@@ -3414,6 +3414,8 @@ pub struct TabLook {
     pub subtitle: String,
     pub subtitle_color: Option<Rgb>,
     pub dot: Option<Rgb>,
+    /// True when all active statuses in the tab are snoozed (renders dot as dimmed moon glyph).
+    pub snoozed: bool,
     pub color: Option<Rgb>,
     /// The one indicator a tab shows (when no status dot does).
     pub icon: Option<TabIcon>,
@@ -3510,6 +3512,10 @@ pub const GROUP_NAME_PAD: f32 = 10.0;
 pub const GROUP_B_AREA: f32 = 6.0;
 /// A collapsed chip's room for its chevron (`kPSMSquaredCollapsedChevron`).
 pub const GROUP_CHEVRON: f32 = 14.0;
+/// A collapsed chip's room for its attention icon (`kPSMSquaredCollapsedAttention`).
+pub const GROUP_COLLAPSED_ATTENTION: f32 = 20.0;
+/// Minimal collapsed chip's room for its attention icon.
+pub const MIN_GROUP_COLLAPSED_ATTENTION: f32 = 16.0;
 /// The group name's size in points: bold at the system font size (`YS squaredGroupNameFont`,
 /// `NSFont systemFontSize`).
 pub const GROUP_NAME_PT: f32 = 13.0;
@@ -3573,9 +3579,15 @@ fn minimal_badge_size(count: usize, measure: &dyn Fn(&str, f32, bool) -> f32) ->
 
 /// Minimal capsule chip width (`PSMMinimalTabStyle.m`).
 pub fn minimal_chip_width(name: &str, collapsed: bool, count: usize, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
+    minimal_chip_width_with_attention(name, collapsed, count, false, measure)
+}
+
+/// Minimal capsule chip width, reserving room for an attention icon when `has_attention`.
+pub fn minimal_chip_width_with_attention(name: &str, collapsed: bool, count: usize, has_attention: bool, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
     if collapsed {
         let (bw, _) = minimal_badge_size(count, measure);
-        let trailing = bw + MIN_GROUP_CHEVRON_GAP + MIN_GROUP_CHEVRON_WIDTH + MIN_GROUP_CHEVRON_TRAIL_PAD;
+        let att_room = if has_attention { MIN_GROUP_COLLAPSED_ATTENTION + MIN_GROUP_BADGE_GAP } else { 0.0 };
+        let trailing = att_room + bw + MIN_GROUP_CHEVRON_GAP + MIN_GROUP_CHEVRON_WIDTH + MIN_GROUP_CHEVRON_TRAIL_PAD;
         let capsule = if name.is_empty() {
             trailing + MIN_GROUP_CHEVRON_TRAIL_PAD
         } else {
@@ -3641,6 +3653,18 @@ pub enum TabIcon {
     NewOutput,
     Idle,
 }
+
+/// Collapsed group chip's most-urgent member attention icon (`iTermTabGroupAttention`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipAttention {
+    Status(Rgb),
+    Icon(TabIcon),
+}
+
+/// Moon glyph shown instead of the status dot when a tab is snoozed (`SFSymbol.moonZzz`).
+pub const SNOOZED_GLYPH: char = '\u{E708}';
+/// Opacity of the snoozed moon glyph (`color.withAlphaComponent(0.6)` in `iTermSessionTabStatus.snoozedImage`).
+pub const SNOOZED_ALPHA: f32 = 0.6;
 
 /// The indicator a tab shows: none when a status dot shows, else the first of dead, bell,
 /// new output, and idle.
@@ -3994,12 +4018,17 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             let em = TAB_GLYPH_PT * scale;
             glyph(frame, PIN_GLYPH, Rect { x: cell.x + tab_layout::CELL_MARGIN * scale, w: em, ..cell }, blend(back, color, alpha));
         }
-        // The status dot is the tab's icon (`tabStatusDotImage`), else the indicator glyph.
+        // The status dot is the tab's icon (`tabStatusDotImage`), or the dimmed moon when snoozed,
+        // else the indicator glyph.
         if let Some(ir) = c.icon.map(at) {
             if let Some(dot) = tab.dot {
-                let d = (TAB_DOT_PT * scale).round();
-                let rect = Rect { x: ir.x + ((ir.w - d) / 2.0).floor(), y: ir.y + ((ir.h - d) / 2.0).floor(), w: d, h: d };
-                frame.quads.push(Quad { rect, color: rgba(dot, 1.0) });
+                if tab.snoozed {
+                    glyph(frame, SNOOZED_GLYPH, ir, blend(back, dot, SNOOZED_ALPHA));
+                } else {
+                    let d = (TAB_DOT_PT * scale).round();
+                    let rect = Rect { x: ir.x + ((ir.w - d) / 2.0).floor(), y: ir.y + ((ir.h - d) / 2.0).floor(), w: d, h: d };
+                    frame.quads.push(Quad { rect, color: rgba(dot, 1.0) });
+                }
             } else if let Some(icon) = tab.icon {
                 glyph(frame, tab_icon_glyph(icon), ir, color);
             }
@@ -4572,7 +4601,8 @@ fn minimal_group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout:
         }
         let count_str = t.count.to_string();
         let badge_w = badge_h_pt.max((count_str.chars().count() as f32 * badge_pt * 0.65).ceil() + 8.0);
-        let trailing = badge_w + MIN_GROUP_CHEVRON_GAP + MIN_GROUP_CHEVRON_WIDTH + MIN_GROUP_CHEVRON_TRAIL_PAD;
+        let att_room = if t.attention.is_some() { MIN_GROUP_COLLAPSED_ATTENTION + MIN_GROUP_BADGE_GAP } else { 0.0 };
+        let trailing = att_room + badge_w + MIN_GROUP_CHEVRON_GAP + MIN_GROUP_CHEVRON_WIDTH + MIN_GROUP_CHEVRON_TRAIL_PAD;
         let leading_pad = if t.name.is_empty() { MIN_GROUP_CHEVRON_TRAIL_PAD } else { MIN_GROUP_CHIP_PAD };
         let name_part = if t.name.is_empty() { 0.0 } else { t.name_width + MIN_GROUP_BADGE_GAP };
         let cap = minimal_capsule_rect(*chip, leading_pad + name_part + trailing, bar.vertical, bar.position);
@@ -4586,12 +4616,20 @@ fn minimal_group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout:
         let cp = px(*chip);
         let chevron_x = cap.x + cap.w - MIN_GROUP_CHEVRON_TRAIL_PAD - MIN_GROUP_CHEVRON_WIDTH;
         let badge = Rect { x: chevron_x - MIN_GROUP_CHEVRON_GAP - badge_w, y: (cap.y + cap.h / 2.0 - badge_h_pt / 2.0).round(), w: badge_w, h: badge_h_pt };
-        if !t.name.is_empty() && badge.x > cap.x + leading_pad + MIN_GROUP_BADGE_GAP {
-            let name_clip = px(Rect { x: cap.x + leading_pad, y: cap.y, w: (badge.x - MIN_GROUP_BADGE_GAP - cap.x - leading_pad).max(0.0), h: cap.h });
+        let att_left = if t.attention.is_some() { badge.x - MIN_GROUP_BADGE_GAP - MIN_GROUP_COLLAPSED_ATTENTION } else { badge.x };
+        if !t.name.is_empty() && att_left > cap.x + leading_pad + MIN_GROUP_BADGE_GAP {
+            let name_clip = px(Rect { x: cap.x + leading_pad, y: cap.y, w: (att_left - MIN_GROUP_BADGE_GAP - cap.x - leading_pad).max(0.0), h: cap.h });
             let x = cap_px.x + leading_pad * scale;
             let y = cp.y + ((cp.h - name_h) / 2.0).floor();
             let span = Span { text: t.name.clone(), color: lcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
             frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(name_clip, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE });
+        }
+        if let Some(att) = t.attention
+            && att_left >= cap.x
+        {
+            let slot_cx = area.x + (att_left + MIN_GROUP_COLLAPSED_ATTENTION / 2.0) * scale;
+            let slot_cy = cap_px.y + cap_px.h / 2.0;
+            draw_chip_attention(frame, att, slot_cx, slot_cy, lcol, pal.bar, clip_rect(cap_px, tabs_area), scale, font_scale, line);
         }
         if badge.x >= cap.x {
             let bfill = blend(pal.bar, t.color, MIN_GROUP_BADGE_FILL);
@@ -4692,11 +4730,16 @@ fn group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, ar
             frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(sp, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE });
         }
         if t.collapsed && union.is_none() {
+            let cy = if bar.vertical { orig_b } else { b };
+            if let Some(att) = t.attention {
+                let slot_cx = b.x + b.w - (GROUP_NAME_PAD + GROUP_CHEVRON + GROUP_COLLAPSED_ATTENTION / 2.0) * scale;
+                let slot_cy = cy.y + cy.h / 2.0;
+                draw_chip_attention(frame, att, slot_cx, slot_cy, text, pal.bar, clip_rect(b, tabs_area), scale, font_scale, line);
+            }
             // The chevron, centered in its room at the block's end (`YS:1482-1494`).
             let s = GROUP_CHEVRON_PT * font_scale;
             let cx = b.x + b.w - (GROUP_NAME_PAD + GROUP_CHEVRON / 2.0) * scale;
             let x = (cx - GROUP_CHEVRON_PT * scale / 2.0).floor();
-            let cy = if bar.vertical { orig_b } else { b };
             let y = cy.y + ((cy.h - line * s) / 2.0).floor();
             let span = Span { text: GROUP_CHEVRON_GLYPH.to_string(), color: text, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
             frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(b, tabs_area), scale: s, face: crate::render::DEFAULT_FACE });
@@ -4708,6 +4751,29 @@ fn group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, ar
             let out = JOIN_FRAME_OUTSET * scale;
             let framed = Rect { x: b.x - out, y: b.y - out, w: b.w + 2.0 * out, h: b.h + 2.0 * out };
             frame_edges(frame, framed, (JOIN_FRAME * scale).round().max(1.0), LIST_SELECTED);
+        }
+    }
+}
+
+/// Draws a collapsed tab group chip's most-urgent member attention icon centered at `(cx, cy)`.
+#[allow(clippy::too_many_arguments)]
+fn draw_chip_attention(frame: &mut Frame, att: ChipAttention, cx: f32, cy: f32, glyph_color: Rgb, halo_color: Rgb, clip: Rect, scale: f32, font_scale: f32, line: f32) {
+    match att {
+        ChipAttention::Status(dot) => {
+            let d = (TAB_DOT_PT * scale).round();
+            let pad = scale.round().max(1.0);
+            let x = (cx - d / 2.0).floor();
+            let y = (cy - d / 2.0).floor();
+            frame.quads.push(Quad { rect: Rect { x: x - pad, y: y - pad, w: d + 2.0 * pad, h: d + 2.0 * pad }, color: rgba(halo_color, 1.0) });
+            frame.quads.push(Quad { rect: Rect { x, y, w: d, h: d }, color: rgba(dot, 1.0) });
+        }
+        ChipAttention::Icon(icon) => {
+            let s = TAB_GLYPH_PT * font_scale;
+            let em = TAB_GLYPH_PT * scale;
+            let x = (cx - em / 2.0).floor();
+            let y = (cy - (line * s) / 2.0).floor();
+            let span = Span { text: tab_icon_glyph(icon).to_string(), color: glyph_color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip, scale: s, face: crate::render::DEFAULT_FACE });
         }
     }
 }
@@ -9757,7 +9823,7 @@ mod tests {
                     processing: false,
                     number: l.number,
                     pinned: false,
-                    group: (i < 2).then(|| ChipInput { id: "g".into(), name: "g".into(), color: orange, collapsed, count: 2, first: i == 0, parent: None }),
+                    group: (i < 2).then(|| ChipInput { id: "g".into(), name: "g".into(), color: orange, collapsed, count: 2, first: i == 0, parent: None, attention: None }),
                     hidden: l.hidden,
                     graphic: false,
                     letter: String::new(),
@@ -9827,6 +9893,38 @@ mod tests {
         assert_eq!((rects[0], rects[1]), (zero, zero), "hidden tabs are zero-size");
         assert_eq!(rects[2].y, 24.0);
         assert_eq!(chips.len(), 1);
+    }
+
+    #[test]
+    fn snoozed_moon_and_collapsed_chip_attention_draw() {
+        use crate::tab_layout::{self, ChipInput, TabInput};
+        let six = |t: &str, _pt: f32, _bold: bool| t.chars().count() as f32 * 6.0;
+        let s = tab_layout::Settings::from_globals(&crate::globals::Globals::empty(std::path::Path::new("unused.toml")));
+        let pal = crate::tab_theme::palette(crate::tab_theme::TabStyle::Dark, &crate::tab_theme::Inputs { system_dark: true, system_high_contrast: false, focused: true, light_darkness: 0.0, dark_darkness: 0.0, high_visibility: false, session_bg: rgb(0, 0, 0), dimming: 0.0, minimal: crate::tab_theme::MinimalKnobs::default(), colored_outline: 0.5, colored_text_prominence: 0.5, tabs: 3 });
+        let orange = rgb(255, 140, 0);
+        let green = rgb(0, 220, 90);
+        let area = Rect { x: 0.0, y: 0.0, w: 600.0, h: 24.0 };
+
+        // Snoozed tab draws SNOOZED_GLYPH at 0.6 alpha instead of the status dot quad.
+        let looks = vec![
+            TabLook { title: "one".into(), dot: Some(green), snoozed: true, number: 1, ..TabLook::default() },
+            TabLook { title: "two".into(), group: Some(("g".into(), orange)), hidden: true, number: 2, ..TabLook::default() },
+            TabLook { title: "three".into(), group: Some(("g".into(), orange)), hidden: true, number: 3, ..TabLook::default() },
+        ];
+        let inputs = vec![
+            TabInput { title: "one".into(), subtitle: String::new(), icon: true, processing: false, number: 1, pinned: false, hidden: false, group: None, graphic: false, letter: String::new() },
+            TabInput { title: "two".into(), subtitle: String::new(), icon: false, processing: false, number: 2, pinned: false, hidden: true, group: Some(ChipInput { id: "g".into(), name: "g".into(), color: orange, collapsed: true, count: 2, first: true, parent: None, attention: Some(ChipAttention::Status(green)) }), graphic: false, letter: String::new() },
+            TabInput { title: "three".into(), subtitle: String::new(), icon: false, processing: false, number: 3, pinned: false, hidden: true, group: Some(ChipInput { id: "g".into(), name: "g".into(), color: orange, collapsed: true, count: 2, first: false, parent: None, attention: None }), graphic: false, letter: String::new() },
+        ];
+        let bar = tab_layout::build(&inputs, 0, 600.0, 0.0, None, &s, &six);
+        let mut f = Frame::default();
+        tab_bar(&mut f, &looks, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &pal);
+        let moon = f.rows.iter().find(|r| r.spans.iter().any(|sp| sp.icon && sp.text == SNOOZED_GLYPH.to_string())).expect("snoozed moon glyph");
+        let cell_bg = crate::tab_theme::over(pal.bar, pal.selected);
+        assert_eq!(moon.spans[0].color, blend(cell_bg, green, SNOOZED_ALPHA));
+        // Collapsed chip draws the status dot with its 1pt halo.
+        assert!(f.quads.iter().any(|q| q.color == rgba(green, 1.0) && q.rect.w == TAB_DOT_PT), "collapsed chip status dot");
+        assert!(f.quads.iter().any(|q| q.color == rgba(pal.bar, 1.0) && q.rect.w == TAB_DOT_PT + 2.0), "collapsed chip halo");
     }
 
     #[test]

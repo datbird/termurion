@@ -281,6 +281,26 @@ pub fn load_dnd(session: &Value) -> Option<crate::kitty_dnd::Registration> {
 
 /// Saved session tab status (`SESSION_ARRANGEMENT_TAB_STATUS`, `iTermSessionTabStatus.arrangementDictionary`).
 pub const TAB_STATUS_KEY: &str = "Tab Status";
+/// Saved session snooze (`SESSION_ARRANGEMENT_SNOOZE`, next to `"Tab Status"`).
+pub const SNOOZE_KEY: &str = "Snooze";
+
+/// Saves a session's snooze in iTerm2's arrangement dictionary form (`{}` or `{"Deadline": f64}`);
+/// removes `"Snooze"` when not snoozed.
+pub fn save_snooze(session: &mut toml::Table, snooze: Option<Value>) {
+    match snooze {
+        Some(v) => {
+            session.insert(SNOOZE_KEY.into(), v);
+        }
+        None => {
+            session.remove(SNOOZE_KEY);
+        }
+    }
+}
+
+/// Loads a saved `"Snooze"` dictionary value from a session arrangement, if present.
+pub fn load_snooze(session: &Value) -> Option<&Value> {
+    session.get(SNOOZE_KEY)
+}
 
 /// Saves an active tab status in iTerm2's arrangement dictionary form; omits inactive statuses
 /// and RAM-only bookkeeping (`background_tasks`, `expires_on`).
@@ -779,5 +799,63 @@ mod tests {
         // A folder a shell could read as something else is not typed.
         let tricky = AgentConversation::new("claude", id, Some("/w/$(id)"), None).unwrap();
         assert_eq!(tricky.command(None, Shell::Posix), format!("claude --resume {id}"));
+    }
+
+    #[test]
+    fn arrangement_round_trips_snooze_and_wakes_expired_deadlines() {
+        use std::time::{Duration, Instant, UNIX_EPOCH};
+        let mut store = crate::snooze::SnoozeStore::default();
+        let t0 = Instant::now();
+        let w0 = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        let st = crate::tabstatus::Status { status: Some("Waiting".into()), ..Default::default() };
+
+        // Save status + indefinite snooze.
+        let mut indef_session = toml::Table::new();
+        save_tab_status(&mut indef_session, &st);
+        store.snooze(1, 10);
+        save_snooze(&mut indef_session, store.arrangement_value(1, 10));
+        assert!(indef_session.contains_key(TAB_STATUS_KEY));
+        assert!(indef_session.contains_key(SNOOZE_KEY));
+
+        // Save status + timed snooze.
+        let mut timed_session = toml::Table::new();
+        save_tab_status(&mut timed_session, &st);
+        store.snooze_for(2, 20, Duration::from_secs(3600), t0, w0);
+        save_snooze(&mut timed_session, store.arrangement_value(2, 20));
+
+        // Save awake session: omits Snooze.
+        let mut awake_session = toml::Table::new();
+        save_tab_status(&mut awake_session, &st);
+        save_snooze(&mut awake_session, store.arrangement_value(3, 30));
+        assert!(!awake_session.contains_key(SNOOZE_KEY));
+
+        // Encode/decode through TOML state file.
+        let state = State {
+            host: None,
+            undo_archives: Vec::new(),
+            windows: vec![
+                Value::Table([("Indef".into(), Value::Table(indef_session)), ("Timed".into(), Value::Table(timed_session))].into_iter().collect()),
+            ],
+        };
+        let back = decode(&encode(&state).unwrap()).unwrap();
+        let win = &back.windows[0];
+
+        // Restore at w0 + 30m: both restore.
+        let mut restored = crate::snooze::SnoozeStore::default();
+        assert!(load_tab_status(&win["Indef"]).is_some());
+        let indef_val = load_snooze(&win["Indef"]).expect("indef snooze");
+        assert!(restored.restore_from_arrangement(1, 101, indef_val, t0 + Duration::from_secs(1800), w0 + Duration::from_secs(1800)));
+        assert!(restored.is_snoozed(1, 101));
+
+        let timed_val = load_snooze(&win["Timed"]).expect("timed snooze");
+        assert!(restored.restore_from_arrangement(2, 201, timed_val, t0 + Duration::from_secs(1800), w0 + Duration::from_secs(1800)));
+        assert!(restored.is_snoozed(2, 201));
+
+        // Restore after deadline passed while closed: timed wakes, indefinite stays snoozed.
+        let mut expired = crate::snooze::SnoozeStore::default();
+        assert!(!expired.restore_from_arrangement(2, 201, timed_val, t0 + Duration::from_secs(3600), w0 + Duration::from_secs(3600)));
+        assert!(!expired.is_snoozed(2, 201));
+        assert!(expired.restore_from_arrangement(1, 101, indef_val, t0 + Duration::from_secs(3600), w0 + Duration::from_secs(3600)));
+        assert!(expired.is_snoozed(1, 101));
     }
 }

@@ -888,6 +888,8 @@ pub struct ParentChipInput {
     pub count: usize,
     /// Whether this tab opens a run of the parent group.
     pub first: bool,
+    /// Collapsed parent group's attention icon (`snooze::most_urgent_attention`).
+    pub attention: Option<crate::scene::ChipAttention>,
 }
 
 /// A grouped tab's group, as its chip needs it (`PSM cellsByInsertingTabGroupChipsInto:`).
@@ -903,6 +905,8 @@ pub struct ChipInput {
     pub first: bool,
     /// Optional parent group (one level deep).
     pub parent: Option<ParentChipInput>,
+    /// Collapsed group's attention icon (`snooze::most_urgent_attention`).
+    pub attention: Option<crate::scene::ChipAttention>,
 }
 
 /// A group chip's text as drawn: its run of tabs (hidden members included), its label (the
@@ -918,6 +922,7 @@ pub struct ChipText {
     pub color: crate::palette::Rgb,
     pub count: usize,
     pub parent_id: Option<String>,
+    pub attention: Option<crate::scene::ChipAttention>,
 }
 
 /// A tab's texts as drawn, measured in points: the title's styled runs with their widths, the
@@ -1313,11 +1318,12 @@ fn chip_label(name: &str, collapsed: bool, count: usize) -> String {
     }
 }
 
-fn chip_slot_width(name: &str, collapsed: bool, count: usize, nested: bool, minimal: bool, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
+fn chip_slot_width(name: &str, collapsed: bool, count: usize, nested: bool, minimal: bool, has_attention: bool, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
     if minimal {
-        crate::scene::minimal_chip_width(name, collapsed, count, measure)
+        crate::scene::minimal_chip_width_with_attention(name, collapsed, count, has_attention, measure)
     } else {
-        crate::scene::squared_chip_width(measure(&chip_label(name, collapsed, count), crate::scene::GROUP_NAME_PT, true), collapsed, nested)
+        let att = if collapsed && has_attention { crate::scene::GROUP_COLLAPSED_ATTENTION } else { 0.0 };
+        crate::scene::squared_chip_width(measure(&chip_label(name, collapsed, count), crate::scene::GROUP_NAME_PT, true), collapsed, nested) + att
     }
 }
 
@@ -1328,11 +1334,11 @@ fn slots(tabs: &[TabInput], minimal: bool, measure: &dyn Fn(&str, f32, bool) -> 
     for (i, t) in tabs.iter().enumerate() {
         if let Some(g) = t.group.as_ref() {
             if let Some(p) = g.parent.as_ref().filter(|p| p.first) {
-                let width = chip_slot_width(&p.name, p.collapsed, p.count, false, minimal, measure);
+                let width = chip_slot_width(&p.name, p.collapsed, p.count, false, minimal, p.attention.is_some(), measure);
                 out.push(Slot::Chip { tab: i, parent: true, width });
             }
             if g.first && !g.parent.as_ref().is_some_and(|p| p.collapsed) {
-                let width = chip_slot_width(&g.name, g.collapsed, g.count, g.parent.is_some(), minimal, measure);
+                let width = chip_slot_width(&g.name, g.collapsed, g.count, g.parent.is_some(), minimal, g.attention.is_some(), measure);
                 out.push(Slot::Chip { tab: i, parent: false, width });
             }
         }
@@ -1380,11 +1386,11 @@ fn run_of(tabs: &[TabInput], first: usize, parent: bool) -> std::ops::Range<usiz
 /// Adds the chip before tab `first` at `rect`, its label cut to `room` points.
 fn place_chip(bar: &mut Bar, tabs: &[TabInput], first: usize, parent: bool, rect: Rect, room: f32, measure: &dyn Fn(&str, f32, bool) -> f32) {
     let Some(g) = tabs[first].group.as_ref() else { return };
-    let (id, name, color, collapsed, count, parent_id) = if parent {
+    let (id, name, color, collapsed, count, parent_id, attention) = if parent {
         let Some(p) = g.parent.as_ref() else { return };
-        (&p.id, &p.name, p.color, p.collapsed, p.count, None)
+        (&p.id, &p.name, p.color, p.collapsed, p.count, None, p.attention)
     } else {
-        (&g.id, &g.name, g.color, g.collapsed, g.count, g.parent.as_ref().map(|p| p.id.clone()))
+        (&g.id, &g.name, g.color, g.collapsed, g.count, g.parent.as_ref().map(|p| p.id.clone()), g.attention)
     };
     let pt = crate::scene::GROUP_NAME_PT;
     let label = truncate(&chip_label(name, collapsed, count), room.max(0.0), Truncation::Tail, &|t| measure(t, pt, true));
@@ -1401,6 +1407,7 @@ fn place_chip(bar: &mut Bar, tabs: &[TabInput], first: usize, parent: bool, rect
         color,
         count,
         parent_id,
+        attention: collapsed.then_some(attention).flatten(),
     });
 }
 
@@ -1506,13 +1513,14 @@ pub fn build(
             // The name block: the chip less the name's padding (`YS:1586-1591`); a collapsed
             // chip also keeps the chevron's room.
             Slot::Chip { tab: first, parent, .. } => {
-                let collapsed = if parent {
-                    tabs[first].group.as_ref().and_then(|g| g.parent.as_ref()).is_some_and(|p| p.collapsed)
+                let (collapsed, has_att) = if parent {
+                    tabs[first].group.as_ref().and_then(|g| g.parent.as_ref()).map_or((false, false), |p| (p.collapsed, p.attention.is_some()))
                 } else {
-                    tabs[first].group.as_ref().is_some_and(|g| g.collapsed)
+                    tabs[first].group.as_ref().map_or((false, false), |g| (g.collapsed, g.attention.is_some()))
                 };
                 let chevron = if collapsed { crate::scene::GROUP_CHEVRON } else { 0.0 };
-                let room = w - 2.0 * crate::scene::GROUP_NAME_PAD - chevron;
+                let att = if collapsed && has_att { crate::scene::GROUP_COLLAPSED_ATTENTION } else { 0.0 };
+                let room = w - 2.0 * crate::scene::GROUP_NAME_PAD - chevron - att;
                 place_chip(&mut bar, tabs, first, parent, Rect { x: left, y: 0.0, w, h: s.height }, room, measure);
             }
             Slot::Tab(i) if tabs[i].hidden => {}
@@ -1627,13 +1635,14 @@ pub fn build_vertical(
         let rect = Rect { x: 0.0, y: top, w: bar_width, h: row };
         match slots[k] {
             Slot::Chip { tab: first, parent, .. } => {
-                let collapsed = if parent {
-                    tabs[first].group.as_ref().and_then(|g| g.parent.as_ref()).is_some_and(|p| p.collapsed)
+                let (collapsed, has_att) = if parent {
+                    tabs[first].group.as_ref().and_then(|g| g.parent.as_ref()).map_or((false, false), |p| (p.collapsed, p.attention.is_some()))
                 } else {
-                    tabs[first].group.as_ref().is_some_and(|g| g.collapsed)
+                    tabs[first].group.as_ref().map_or((false, false), |g| (g.collapsed, g.attention.is_some()))
                 };
                 let chevron = if collapsed { crate::scene::GROUP_CHEVRON } else { 0.0 };
-                place_chip(&mut bar, tabs, first, parent, rect, name_room - chevron, measure);
+                let att = if collapsed && has_att { crate::scene::GROUP_COLLAPSED_ATTENTION } else { 0.0 };
+                place_chip(&mut bar, tabs, first, parent, rect, name_room - chevron - att, measure);
             }
             Slot::Tab(i) if tabs[i].hidden => {}
             Slot::Tab(i) => place(&mut bar, i, rect, &tabs[i], hovered == Some(i), s, &x, measure, false),
@@ -2255,7 +2264,7 @@ mod tests {
     #[test]
     fn build_places_group_chips() {
         let forty = |_: &str, _: f32, _: bool| 40.0;
-        let chip = |first: bool, collapsed: bool| Some(ChipInput { id: "g".into(), name: "g".into(), color: crate::palette::rgb(0, 122, 255), collapsed, count: 2, first, parent: None });
+        let chip = |first: bool, collapsed: bool| Some(ChipInput { id: "g".into(), name: "g".into(), color: crate::palette::rgb(0, 122, 255), collapsed, count: 2, first, parent: None, attention: None });
         let tabs = [TabInput { group: chip(true, false), ..input("a", 1) }, TabInput { group: chip(false, false), ..input("b", 2) }, input("c", 3)];
         let bar = build(&tabs, 0, 600.0, 0.0, None, &defaults(), &forty);
         assert_eq!(bar.chips.len(), 1);
@@ -2291,7 +2300,7 @@ mod tests {
         let forty = |_: &str, _: f32, _: bool| 40.0;
         let mut s = defaults();
         s.prefs.scrollable = false;
-        let chip = |first: bool| Some(ChipInput { id: "g".into(), name: "g".into(), color: crate::palette::rgb(0, 122, 255), collapsed: false, count: 2, first, parent: None });
+        let chip = |first: bool| Some(ChipInput { id: "g".into(), name: "g".into(), color: crate::palette::rgb(0, 122, 255), collapsed: false, count: 2, first, parent: None, attention: None });
         let tabs = [input("a", 1), TabInput { group: chip(true), ..input("b", 2) }, TabInput { group: chip(false), ..input("c", 3) }];
         // Rows a, chip, b fit in 80 points; c does not, so b gives its row to the overflow
         // button and the chip's whole run is in the menu: the chip is not drawn or hit.
@@ -2332,7 +2341,7 @@ mod tests {
         assert!(c.counter.is_some() && c.close_alpha == 1.0);
         assert_eq!(hit(&bar, 0.0, 6.0 + 8.0, r.y + 12.0), Some(Hit::Close(1)));
         // A group's chip is a row before its run; a collapsed group's tabs have none.
-        let g = |first: bool, collapsed: bool| Some(ChipInput { id: "g".into(), name: "g".into(), color: crate::palette::rgb(0, 122, 255), collapsed, count: 2, first, parent: None });
+        let g = |first: bool, collapsed: bool| Some(ChipInput { id: "g".into(), name: "g".into(), color: crate::palette::rgb(0, 122, 255), collapsed, count: 2, first, parent: None, attention: None });
         let grouped = [TabInput { group: g(true, false), ..input("a", 1) }, TabInput { group: g(false, false), ..input("b", 2) }, input("c", 3)];
         let bar = build_vertical(&grouped, 150.0, 200.0, 0.0, None, &base, &six_per_char);
         assert_eq!(bar.chips, vec![("g".to_string(), Rect { x: 0.0, y: 0.0, w: 150.0, h: 24.0 })]);
@@ -2662,11 +2671,11 @@ mod tests {
         use crate::tab_theme::{palette, Inputs, MinimalKnobs, TabStyle};
         let c_p = rgb(0, 122, 255);
         let c_s = rgb(52, 199, 89);
-        let parent = ParentChipInput { id: "P".into(), name: "Work".into(), color: c_p, collapsed: false, count: 2, first: true };
+        let parent = ParentChipInput { id: "P".into(), name: "Work".into(), color: c_p, collapsed: false, count: 2, first: true, attention: None };
         let tabs = [
-            TabInput { group: Some(ChipInput { id: "P".into(), name: "Work".into(), color: c_p, collapsed: false, count: 2, first: true, parent: None }), ..input("one", 1) },
+            TabInput { group: Some(ChipInput { id: "P".into(), name: "Work".into(), color: c_p, collapsed: false, count: 2, first: true, parent: None, attention: None }), ..input("one", 1) },
             TabInput {
-                group: Some(ChipInput { id: "S".into(), name: "Sub".into(), color: c_s, collapsed: true, count: 1, first: true, parent: Some(ParentChipInput { first: false, ..parent }) }),
+                group: Some(ChipInput { id: "S".into(), name: "Sub".into(), color: c_s, collapsed: true, count: 1, first: true, parent: Some(ParentChipInput { first: false, ..parent }), attention: None }),
                 hidden: true,
                 ..input("two", 2)
             },

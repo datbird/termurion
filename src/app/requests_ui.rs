@@ -386,16 +386,87 @@ impl App {
         }
     }
 
-    /// Active status of `t` (focused pane first, else highest priority across panes) and the
-    /// user's status priority patterns.
+    /// Active status of `t` (awake panes beat snoozed panes; focused pane first, else highest
+    /// priority across panes) and the user's status priority patterns.
     pub(super) fn resolved_tab_status(&self, t: &Tab) -> (Option<crate::tabstatus::Status>, Vec<crate::status_tool::Pattern>) {
         let panes = t.layout.panes();
-        let status_of = |id: &PaneId| self.panes.get(id).map(|p| p.own().tab_status.clone()).filter(|s| s.is_active());
         let patterns = self.status_patterns();
-        let st = status_of(&t.focused()).or_else(|| {
-            panes.iter().filter_map(status_of).enumerate().min_by_key(|(i, s)| (crate::status_tool::priority(s.status.as_deref(), &patterns), *i)).map(|(_, s)| s)
-        });
+        let st = self.resolved_tab_status_with(&panes, t.focused(), &patterns);
         (st, patterns)
+    }
+
+    fn resolved_tab_status_with(&self, panes: &[PaneId], focused: PaneId, patterns: &[crate::status_tool::Pattern]) -> Option<crate::tabstatus::Status> {
+        let entries: Vec<(PaneId, Option<crate::tabstatus::Status>, bool)> = panes
+            .iter()
+            .map(|&id| {
+                let (st, snoozed) = self.panes.get(&id).map_or((None, false), |p| {
+                    let own = p.own();
+                    let active = own.tab_status.is_active().then(|| own.tab_status.clone());
+                    let sn = active.is_some() && self.snoozes.is_snoozed(id, own.tab_status_gen);
+                    (active, sn)
+                });
+                (id, st, snoozed)
+            })
+            .collect();
+        let refs: Vec<(PaneId, Option<&crate::tabstatus::Status>, bool)> = entries.iter().map(|(id, st, sn)| (*id, st.as_ref(), *sn)).collect();
+        crate::snooze::resolve_tab_status(focused, &refs, |s| crate::status_tool::priority(s.status.as_deref(), patterns)).cloned()
+    }
+
+    /// Panes in `t` with an active status (eligible for snooze).
+    pub(super) fn tab_snoozable_panes(&self, t: &Tab) -> Vec<PaneId> {
+        t.layout
+            .panes()
+            .into_iter()
+            .filter(|id| self.panes.get(id).is_some_and(|p| p.own().tab_status.is_active()))
+            .collect()
+    }
+
+    /// True when `t` has at least one active status and every active status in `t` is snoozed.
+    pub(super) fn is_tab_snoozed(&self, t: &Tab) -> bool {
+        let panes = self.tab_snoozable_panes(t);
+        self.snoozes.all_snoozed(&panes, |id| self.panes.get(&id).filter(|p| p.own().tab_status.is_active()).map(|p| p.own().tab_status_gen))
+    }
+
+    /// Most urgent attention indicator among members of collapsed group `group_id`.
+    pub(super) fn collapsed_group_attention(&self, group_id: &str, looks: &[scene::TabLook]) -> Option<scene::ChipAttention> {
+        use crate::snooze::{AttentionCandidate, TabIconKind, most_urgent_attention_iter};
+        let mut patterns_cache: Option<Vec<crate::status_tool::Pattern>> = None;
+        let is_member = |t: &Tab| t.group.as_ref().is_some_and(|g| g.is_in(group_id));
+        let candidates = self.tabs.iter().enumerate().filter(|(_, t)| is_member(t)).map(|(i, t)| {
+            let look = &looks[i];
+            let panes = t.layout.panes();
+            let is_dead = self.panes.get(&t.focused()).is_some_and(|p| p.exited.is_some());
+            let ringing_bell = panes.iter().any(|id| self.bell_icons.contains(id));
+            let kind = if look.dot.is_some() {
+                if look.snoozed { TabIconKind::None } else { TabIconKind::Status }
+            } else {
+                match look.icon {
+                    Some(scene::TabIcon::Dead) => TabIconKind::Dead,
+                    Some(scene::TabIcon::Bell) => TabIconKind::Bell,
+                    Some(scene::TabIcon::NewOutput) => TabIconKind::NewOutput,
+                    Some(scene::TabIcon::Idle) => TabIconKind::Idle,
+                    None => TabIconKind::None,
+                }
+            };
+            let status_priority = if kind == TabIconKind::Status {
+                let patterns = patterns_cache.get_or_insert_with(|| self.status_patterns());
+                let st = self.resolved_tab_status_with(&panes, t.focused(), patterns);
+                crate::status_tool::priority(st.as_ref().and_then(|s| s.status.as_deref()), patterns)
+            } else {
+                0
+            };
+            AttentionCandidate { kind, status_priority, is_dead, ringing_bell }
+        });
+        let result = most_urgent_attention_iter(candidates)?;
+        let (member_idx, _) = self.tabs.iter().enumerate().filter(|(_, t)| is_member(t)).nth(result.index)?;
+        match result.kind {
+            TabIconKind::Status => looks[member_idx].dot.map(scene::ChipAttention::Status),
+            TabIconKind::Dead => Some(scene::ChipAttention::Icon(scene::TabIcon::Dead)),
+            TabIconKind::Bell => Some(scene::ChipAttention::Icon(scene::TabIcon::Bell)),
+            TabIconKind::NewOutput => Some(scene::ChipAttention::Icon(scene::TabIcon::NewOutput)),
+            TabIconKind::Idle => Some(scene::ChipAttention::Icon(scene::TabIcon::Idle)),
+            TabIconKind::None => None,
+        }
     }
 
     /// A tab's title, subtitle (the status joined in), colors, icon, spinner, number, pin,
@@ -416,6 +487,7 @@ impl App {
         let subtitle = crate::tab_layout::subtitle_text(&self.subtitle_text(t.focused()), status.as_deref(), show_on_tabs);
         let subtitle_color = st.filter(|_| show_on_tabs && status.is_some()).and_then(|s| s.display_text_color(patterns));
         let dot = st.filter(|_| show_on_tabs).and_then(|s| s.display_dot_color(patterns));
+        let snoozed = self.is_tab_snoozed(t);
         // A program's (or tmux's saved) tab color, else the profile's.
         let color = self.pane_tab_color(t.focused());
         let dead = self.panes.get(&t.focused()).is_some_and(|p| p.exited.is_some());
@@ -432,7 +504,7 @@ impl App {
         let ind = crate::progress::tab_indicator(hide, foreground, self.any_processing(&panes), penabled, pstate);
         let processing = ind == crate::progress::TabIndicator::Spinner;
         let paused_indicator = ind == crate::progress::TabIndicator::Pause;
-        scene::TabLook { title, subtitle, subtitle_color, dot, color, icon, processing, paused_indicator, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.hidden()), icon_image: self.tab_icon_for(t.focused()), progress: self.tab_progress_look(t), previewed: self.tab_switcher_previewed_tab() == Some(t.id), multi_selected: self.multi_selected.len() >= 2 && self.multi_selected.contains(&t.id) }
+        scene::TabLook { title, subtitle, subtitle_color, dot, snoozed, color, icon, processing, paused_indicator, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.hidden()), icon_image: self.tab_icon_for(t.focused()), progress: self.tab_progress_look(t), previewed: self.tab_switcher_previewed_tab() == Some(t.id), multi_selected: self.multi_selected.len() >= 2 && self.multi_selected.contains(&t.id) }
     }
 
     /// Colors every pane of the tab (None: no color), as iTerm2's Tab Color does for each

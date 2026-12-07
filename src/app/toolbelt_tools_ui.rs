@@ -592,13 +592,15 @@ impl App {
                             self.belt_tips.push((Rect { y: top, h: bottom - top, ..*r }, tip.clone()));
                         }
                     }
-                    let selected = self.status_selected();
-                    let snoozed = selected.is_some_and(|p| self.belt.snoozed.contains_key(&p));
-                    match selected {
-                        Some(_) if snoozed => lit.push(ToolButton::Snooze),
-                        Some(_) => {}
-                        None => disabled.push(ToolButton::Snooze),
+                    let targets = self.status_selected_targets();
+                    let snoozed = self.snooze_state_for(&targets).is_some_and(|s| s.snoozed);
+                    let has_sel = !targets.is_empty();
+                    match has_sel {
+                        true if snoozed => lit.push(ToolButton::Snooze),
+                        true => {}
+                        false => disabled.push(ToolButton::Snooze),
                     }
+                    let selected = self.status_selected();
                     let armed = self.status_bell_lit();
                     if armed {
                         lit.push(ToolButton::Bell);
@@ -606,7 +608,7 @@ impl App {
                     // Their hover text (`updateSnoozeButtonAppearance`, `updateNotifyButtonAppearance`).
                     for (b, r) in &l.buttons {
                         match b {
-                            ToolButton::Snooze => self.belt_tips.push((*r, crate::status_tool::snooze_tip(selected.is_some(), snoozed).to_string())),
+                            ToolButton::Snooze => self.belt_tips.push((*r, crate::status_tool::snooze_tip(has_sel, snoozed).to_string())),
                             ToolButton::Bell => self.belt_tips.push((*r, crate::status_tool::notify_tip(selected.is_some(), armed).to_string())),
                             _ => {}
                         }
@@ -937,8 +939,9 @@ impl App {
                 self.arm_status_watch(target);
             }
             (ToolId::SessionStatus, ToolButton::Snooze) => {
-                if let Some(pane) = self.status_selected() {
-                    self.toggle_snooze(pane);
+                let targets = self.status_selected_targets();
+                if !targets.is_empty() {
+                    self.toggle_snooze_panes(&targets);
                 }
             }
             (ToolId::SessionStatus, ToolButton::Help) => self.status_help(),
@@ -993,15 +996,14 @@ impl App {
             return self.job_row_menu(row);
         }
         let shown = self.tool_shown(tool);
-        // Session Status' Snooze, checked while snoozed (`TS:1187-1218`).
+        // Session Status' Snooze submenu, shared with the tab context menu (`SnoozeMenu.swift`).
         if let Shown::Status(st) = &*shown {
             let Some(item) = st.items.get(row) else { return };
-            let menu = muda::Menu::new();
-            if let Err(e) = menu.append(&muda::CheckMenuItem::with_id(format!("{CTX_ID}snooze:{}", item.row.pane), "Snooze", true, item.row.snoozed, None)) {
-                self.banners.set("menu", format!("Toolbelt menu: {e}"));
-            }
-            let (x, y) = self.cursor;
-            return self.show_menu_at(menu, MenuAt { x, y, above: false });
+            let targets = self.status_row_targets(item.row.pane, item.child);
+            let Some(state) = self.snooze_state_for(&targets) else { return };
+            let target = format!("{}:{}", item.row.pane, u8::from(item.child));
+            let entry = crate::tab_menu::snooze_submenu(CTX_ID, &target, state.snoozed, state.until.as_deref());
+            return self.show_entries(&[entry], "Toolbelt menu");
         }
         let items: Vec<(String, &str)> = match &*shown {
             Shown::Paste(v) if row < v.len() => vec![(format!("{CTX_ID}paste-copy:{row}"), "Copy"), (format!("{CTX_ID}paste-advanced:{row}"), "Open in Advanced Paste")],
@@ -1074,9 +1076,17 @@ impl App {
                     _ => {}
                 }
             }
-            "snooze" => {
-                if let Ok(pane) = arg.parse::<PaneId>() {
-                    self.toggle_snooze(pane);
+            "snooze-until-change" | "snooze-15m" | "snooze-30m" | "snooze-1h" | "snooze-2h" | "snooze-4h" | "snooze-custom" | "unsnooze" => {
+                let (pane_str, child_str) = arg.split_once(':').unwrap_or((arg, "0"));
+                if let Ok(pane) = pane_str.parse::<PaneId>() {
+                    let targets = self.status_row_targets(pane, child_str == "1");
+                    if what == "unsnooze" {
+                        self.unsnooze_panes(&targets);
+                    } else if what == "snooze-custom" {
+                        self.open_snooze_prompt(event_loop, targets);
+                    } else if let Some(dur) = crate::tab_menu::snooze_action_duration(what) {
+                        self.snooze_panes(&targets, dur);
+                    }
                 }
             }
             "star" => {

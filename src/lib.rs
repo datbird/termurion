@@ -72,6 +72,8 @@ pub mod smartsel;
 pub mod semantic;
 pub mod synthetic;
 pub mod tabstatus;
+pub mod snooze;
+pub mod snooze_prompt_ui;
 pub mod cc_onboarding_ui;
 pub mod cc_status;
 pub mod claude_code;

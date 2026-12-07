@@ -192,6 +192,8 @@ impl App {
             crate::restore_state::save_bidi_state(t, s.bidi_explicit, s.bidi_dir());
             crate::restore_state::save_progress(t, s.progress);
             crate::restore_state::save_tab_status(t, &s.tab_status);
+            let snooze = s.tab_status.is_active().then(|| self.snoozes.arrangement_value(id, s.tab_status_gen)).flatten();
+            crate::restore_state::save_snooze(t, snooze);
             crate::restore_state::save_captured(t, &s.captured_state());
             crate::restore_state::save_dnd(t, s.dnd.registration());
             // Only with contents: a saved arrangement or a duplicate is a new session, which must not
@@ -859,7 +861,11 @@ impl App {
                             if let Some(restored_status) = crate::restore_state::load_tab_status(&session) {
                                 let text = restored_status.status.clone();
                                 p.own_mut().restore_tab_status(restored_status);
+                                let gen_after = p.own().tab_status_gen;
                                 self.last_status.insert(id, text);
+                                if let Some(snooze) = crate::restore_state::load_snooze(&session) {
+                                    self.snoozes.restore_from_arrangement(id, gen_after, snooze, Instant::now(), std::time::SystemTime::now());
+                                }
                             }
                         }
                         if archive {

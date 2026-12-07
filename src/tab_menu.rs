@@ -55,6 +55,66 @@ pub struct TabCtx {
     pub multi_selected: Vec<u64>,
     /// Lock Layout is on for the window.
     pub layout_locked: bool,
+    /// Snooze state for the tab (`Some` when at least one session in the tab has an active status).
+    pub snooze: Option<SnoozeState>,
+}
+
+/// Snooze menu state for a tab or Session Status row (`SnoozeMenu.swift`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnoozeState {
+    pub snoozed: bool,
+    /// Formatted wall-clock deadline (`"3:45 PM"` or `"12/8/26, 3:45 PM"`) when timed.
+    pub until: Option<String>,
+}
+
+/// The fixed timed snooze presets (`SnoozeMenu.durations`).
+pub const SNOOZE_PRESETS: &[(&str, &str, u64)] = &[
+    ("snooze-15m", "For 15 Minutes", 15 * 60),
+    ("snooze-30m", "For 30 Minutes", 30 * 60),
+    ("snooze-1h", "For 1 Hour", 60 * 60),
+    ("snooze-2h", "For 2 Hours", 2 * 60 * 60),
+    ("snooze-4h", "For 4 Hours", 4 * 60 * 60),
+];
+
+/// Builds the `"Snooze"` submenu shared by the tab context menu and Session Status tool.
+pub fn snooze_submenu(prefix: &str, target: &str, snoozed: bool, until: Option<&str>) -> Entry {
+    let mk = |action: &str, label: String, enabled: bool, checked: Option<Check>| Entry::Item {
+        id: format!("{prefix}{action}:{target}"),
+        label,
+        enabled,
+        checked,
+    };
+    let mut entries = Vec::with_capacity(11);
+    entries.push(mk(
+        "snooze-until-change",
+        "Until Status Changes".into(),
+        true,
+        Some(if snoozed && until.is_none() { Check::On } else { Check::Off }),
+    ));
+    for &(action, label, _) in SNOOZE_PRESETS {
+        entries.push(mk(action, label.into(), true, None));
+    }
+    entries.push(mk("snooze-custom", "Custom\u{2026}".into(), true, None));
+    if snoozed {
+        entries.push(Entry::Separator);
+        if let Some(u) = until {
+            entries.push(mk("snooze-info", format!("Snoozed until {u}"), false, None));
+        }
+        entries.push(mk("unsnooze", "Un-snooze".into(), true, None));
+    }
+    Entry::Submenu { label: "Snooze".into(), entries }
+}
+
+/// Maps a snooze submenu action (`snooze-until-change`, `snooze-15m`, etc.) to `Some(None)` for
+/// indefinite or `Some(Some(duration))` for a preset duration; `None` for other actions.
+pub fn snooze_action_duration(action: &str) -> Option<Option<std::time::Duration>> {
+    if action == "snooze-until-change" {
+        return Some(None);
+    }
+    SNOOZE_PRESETS
+        .iter()
+        .find(|(a, _, _)| *a == action)
+        .map(|(_, _, secs)| Some(std::time::Duration::from_secs(*secs)))
 }
 
 pub const TAB_PREFIX: &str = "tab-menu:";
@@ -123,6 +183,9 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
     }
     if !c.tmux {
         menu.push(item(id("pin"), if pinned { "Unpin Tab" } else { "Pin Tab" }, true));
+    }
+    if let Some(s) = &c.snooze {
+        menu.push(snooze_submenu(TAB_PREFIX, &c.tab.to_string(), s.snoozed, s.until.as_deref()));
     }
     separate(&mut menu);
     let multi = c.multi_selected.len() >= 2 && c.multi_selected.contains(&c.tab);
@@ -270,6 +333,7 @@ mod tests {
             tab_groups: vec![None; 3],
             multi_selected: Vec::new(),
             layout_locked: false,
+            snooze: None,
         }
     }
 
@@ -499,5 +563,57 @@ mod tests {
         let l_out = labels(&tab_menu(&outside));
         assert!(l_out.contains(&"Add Tab to Group".to_string()));
         assert!(!l_out.contains(&"Add Tabs to Group".to_string()));
+    }
+
+    #[test]
+    fn snooze_submenu_items_match_iterm2() {
+        // Without an active status, Snooze is omitted.
+        assert!(!labels(&tab_menu(&ctx())).contains(&"Snooze".to_string()));
+
+        // Awake tab with active status: 7 items, Until Status Changes unchecked.
+        let awake = TabCtx { snooze: Some(SnoozeState { snoozed: false, until: None }), ..ctx() };
+        let menu = tab_menu(&awake);
+        let l = labels(&menu);
+        let pin_idx = l.iter().position(|x| x == "Pin Tab").unwrap();
+        assert_eq!(l[pin_idx + 1], "Snooze", "Snooze sits right after Pin Tab");
+        let Entry::Submenu { entries, .. } = find(&menu, "Snooze") else { panic!() };
+        assert_eq!(
+            labels(entries),
+            ["Until Status Changes", "For 15 Minutes", "For 30 Minutes", "For 1 Hour", "For 2 Hours", "For 4 Hours", "Custom\u{2026}"]
+        );
+        assert!(matches!(&entries[0], Entry::Item { checked: Some(Check::Off), .. }));
+
+        // Indefinitely snoozed: Until Status Changes checked, separator, Un-snooze.
+        let indef = TabCtx { snooze: Some(SnoozeState { snoozed: true, until: None }), ..ctx() };
+        let menu = tab_menu(&indef);
+        let Entry::Submenu { entries, .. } = find(&menu, "Snooze") else { panic!() };
+        assert_eq!(
+            labels(entries),
+            ["Until Status Changes", "For 15 Minutes", "For 30 Minutes", "For 1 Hour", "For 2 Hours", "For 4 Hours", "Custom\u{2026}", "-", "Un-snooze"]
+        );
+        assert!(matches!(&entries[0], Entry::Item { checked: Some(Check::On), .. }));
+
+        // Timed snooze: Until Status Changes unchecked, separator, disabled Snoozed until <time>, Un-snooze.
+        let timed = TabCtx { snooze: Some(SnoozeState { snoozed: true, until: Some("3:45 PM".into()) }), ..ctx() };
+        let menu = tab_menu(&timed);
+        let Entry::Submenu { entries, .. } = find(&menu, "Snooze") else { panic!() };
+        assert_eq!(
+            labels(entries),
+            ["Until Status Changes", "For 15 Minutes", "For 30 Minutes", "For 1 Hour", "For 2 Hours", "For 4 Hours", "Custom\u{2026}", "-", "Snoozed until 3:45 PM", "Un-snooze"]
+        );
+        assert!(matches!(&entries[0], Entry::Item { checked: Some(Check::Off), .. }));
+        assert!(matches!(&entries[8], Entry::Item { enabled: false, .. }));
+        assert!(matches!(&entries[9], Entry::Item { id, enabled: true, .. } if id == "tab-menu:unsnooze:1"));
+
+        // Action duration mapping and ID parsing.
+        assert_eq!(snooze_action_duration("snooze-until-change"), Some(None));
+        assert_eq!(snooze_action_duration("snooze-15m"), Some(Some(std::time::Duration::from_secs(900))));
+        assert_eq!(snooze_action_duration("snooze-30m"), Some(Some(std::time::Duration::from_secs(1800))));
+        assert_eq!(snooze_action_duration("snooze-1h"), Some(Some(std::time::Duration::from_secs(3600))));
+        assert_eq!(snooze_action_duration("snooze-2h"), Some(Some(std::time::Duration::from_secs(7200))));
+        assert_eq!(snooze_action_duration("snooze-4h"), Some(Some(std::time::Duration::from_secs(14400))));
+        assert_eq!(snooze_action_duration("snooze-custom"), None);
+        assert_eq!(parse("tab-menu:snooze-15m:7"), Some(("snooze-15m".into(), "7".into())));
+        assert_eq!(parse("tab-menu:unsnooze:7"), Some(("unsnooze".into(), "7".into())));
     }
 }
