@@ -60,6 +60,8 @@ enum Req {
     PerTab,
     /// The attach list's `@tab_groups`.
     TabGroups,
+    /// The attach list's `@tab_group_parents`.
+    TabGroupParents,
     /// `display -p '#{window_id}'` just before our select: if tmux is elsewhere, its echo is expected.
     CurrentBeforeSelect { window: u32, id: u64 },
     /// Our select-pane (it selects the pane's window too).
@@ -213,6 +215,8 @@ pub struct Restore {
     pub session_name: String,
     /// The tab's group, as saved in `@tab_groups`.
     pub tab_group: Option<crate::tmux_persist::GroupMember>,
+    /// The tab's parent group, as saved in `@tab_group_parents`.
+    pub tab_group_parent: Option<crate::tmux_persist::GroupMember>,
 }
 
 /// A tab of this session as the app has it, for saving its group.
@@ -220,6 +224,7 @@ pub struct Restore {
 pub struct LiveTab {
     pub window: u32,
     pub group: Option<crate::tmux_persist::GroupMember>,
+    pub parent: Option<crate::tmux_persist::GroupMember>,
 }
 
 /// One Termurion window, as saved: its name, its tmux windows (tab order), where it is, its
@@ -369,6 +374,9 @@ pub struct Controller {
     groups_loaded: bool,
     /// Each tmux window's tab group as last read or saved.
     tab_groups: std::collections::BTreeMap<u32, crate::tmux_persist::GroupMember>,
+    /// Each sub-group's parent group definition as last read or saved (`@tab_group_parents`).
+    tab_group_parents: std::collections::BTreeMap<String, crate::tmux_persist::GroupMember>,
+    had_tab_group_parents: bool,
     /// Windows tmux closed in this attach (their tabs may linger and must not be saved back).
     closed: BTreeSet<u32>,
     /// The attach's windows have all opened.
@@ -474,6 +482,8 @@ impl Controller {
             per_tab_loaded: false,
             groups_loaded: false,
             tab_groups: Default::default(),
+            tab_group_parents: Default::default(),
+            had_tab_group_parents: false,
             closed: BTreeSet::new(),
             initial_opened: false,
             killed_window: false,
@@ -1131,6 +1141,7 @@ impl Controller {
             hotkeys: panes.iter().filter_map(|p| Some((*p, self.hotkeys.get(p)?.clone()))).collect(),
             session_name: self.session.as_ref().map(|(_, n)| n.clone()).unwrap_or_default(),
             tab_group: self.tab_groups.get(&window).cloned(),
+            tab_group_parent: self.tab_groups.get(&window).and_then(|g| self.tab_group_parents.get(&g.id).cloned()),
         }
     }
 
@@ -1198,6 +1209,25 @@ impl Controller {
         self.tab_groups = groups;
         let cmd = crate::tmux_persist::option_command(s, "@tab_groups", &crate::tmux_persist::tab_groups_value(&self.tab_groups));
         self.save_option("@tab_groups", cmd, Flags::default(), gw);
+        let mut parents = self.tab_group_parents.clone();
+        for t in live.iter().filter(|t| !self.closed.contains(&t.window)) {
+            if let Some(g) = &t.group {
+                match &t.parent {
+                    Some(p) => {
+                        parents.insert(g.id.clone(), p.clone());
+                    }
+                    None => {
+                        parents.remove(&g.id);
+                    }
+                }
+            }
+        }
+        let parents = crate::tmux_persist::adopt_parent_definitions(&parents, &self.tab_groups);
+        self.tab_group_parents = crate::tmux_persist::prune_parents(&parents, &self.tab_groups);
+        if !self.tab_group_parents.is_empty() || self.had_tab_group_parents || self.last_saved.contains_key("@tab_group_parents") {
+            let pcmd = crate::tmux_persist::option_command(s, "@tab_group_parents", &crate::tmux_persist::tab_group_parents_value(&self.tab_group_parents));
+            self.save_option("@tab_group_parents", pcmd, Flags::default(), gw);
+        }
     }
 
     /// Sends a saved option's command unless it is the last one sent for it.
@@ -1366,6 +1396,8 @@ impl Controller {
         // which are not read yet.
         self.per_tab.clear();
         self.tab_groups.clear();
+        self.tab_group_parents.clear();
+        self.had_tab_group_parents = false;
         self.closed.clear();
         self.per_tab_loaded = false;
         self.groups_loaded = false;
@@ -1378,6 +1410,7 @@ impl Controller {
         self.dropped.reset();
         self.last_saved.remove("@per_tab_settings");
         self.last_saved.remove("@tab_groups");
+        self.last_saved.remove("@tab_group_parents");
         self.open_initial(gw);
         vec![Action::CloseAll]
     }
@@ -1408,8 +1441,8 @@ impl Controller {
         let Some((s, _)) = self.session.clone() else { return };
         let h = tmux_windows::client_height(h, self.status_bar, self.version);
         let format = tmux_windows::detailed_format(self.v());
-        let reqs = [Req::SessionGuid, Req::Ignore, Req::Hidden, Req::Buried, Req::Affinities, Req::PerWindow, Req::PerTab, Req::TabGroups, Req::Origins, Req::Hotkeys, Req::TabColors, Req::ListSessions, Req::ListWindows];
-        let strict = [0usize, 11, 12];
+        let reqs = [Req::SessionGuid, Req::Ignore, Req::Hidden, Req::Buried, Req::Affinities, Req::PerWindow, Req::PerTab, Req::TabGroups, Req::TabGroupParents, Req::Origins, Req::Hotkeys, Req::TabColors, Req::ListSessions, Req::ListWindows];
+        let strict = [0usize, 12, 13];
         let list = tmux_windows::open_list(s, w, h, &format)
             .into_iter()
             .zip(reqs)
@@ -1475,6 +1508,17 @@ impl Controller {
                     (!class.is_empty()).then(|| class.into_iter().collect::<Vec<_>>().join(","))
                 });
                 self.groups_loaded = true;
+            }
+            Req::TabGroupParents => {
+                let raw = crate::tmux_persist::parse_tab_group_parents(if ok { text } else { "" });
+                let aff = &self.affinities;
+                let adopted = crate::tmux_persist::adopt_parent_definitions(&raw, &self.tab_groups);
+                let pruned = crate::tmux_persist::prune_parents(&adopted, &self.tab_groups);
+                self.tab_group_parents = crate::tmux_persist::confine_parents(&pruned, &self.tab_groups, |w| {
+                    let class = aff.class_of(&w.to_string());
+                    (!class.is_empty()).then(|| class.into_iter().collect::<Vec<_>>().join(","))
+                });
+                self.had_tab_group_parents = !self.tab_group_parents.is_empty();
             }
             Req::Origins => self.origins = crate::tmux_persist::parse_origins(if ok { text } else { "" }),
             Req::TabColors => {
@@ -1671,6 +1715,7 @@ impl Controller {
                 let existing: BTreeSet<u32> = windows.iter().map(|w| w.id).collect();
                 self.per_tab.retain(|w, _| existing.contains(w));
                 self.tab_groups.retain(|w, _| existing.contains(w));
+                self.tab_group_parents = crate::tmux_persist::prune_parents(&self.tab_group_parents, &self.tab_groups);
                 for w in &windows {
                     if let Some(node) = tmux_layout::parse(&w.layout) {
                         self.dropped.learned(w.id, &tmux_layout::panes(&node));
@@ -2092,6 +2137,7 @@ impl Controller {
         self.per_tab.remove(&window);
         self.closed.insert(window);
         self.tab_groups.remove(&window);
+        self.tab_group_parents = crate::tmux_persist::prune_parents(&self.tab_group_parents, &self.tab_groups);
         self.zoomed.remove(&window);
         self.raw.remove(&window);
         self.unwatch_window(window, gw);
@@ -2232,7 +2278,7 @@ mod tests {
         r.answer(Some(""));
         let list = r.sent();
         assert!(list.starts_with("show -v -q -t $0 @iterm2_id; refresh-client -C 80,24; "), "{list}");
-        for _ in 0..12 {
+        for _ in 0..13 {
             assert!(r.answer(Some("")).is_empty());
         }
         assert!(r.answer(Some(ONE_PANE)).is_empty(), "captures come first");
@@ -2534,7 +2580,7 @@ mod tests {
         let mut r = Rig::with_version(v);
         r.lines(&["%session-changed $0 main"]);
         r.answer(Some(""));
-        for _ in 0..12 {
+        for _ in 0..13 {
             r.answer(Some(""));
         }
         r.answer(Some(ONE_PANE));
@@ -2582,7 +2628,7 @@ mod tests {
         r.answer(Some(""));
         let [buried, aff, pw, pt, groups, origins, colors] = options;
         let mut out = Vec::new();
-        for reply in ["", "", "", buried, aff, pw, pt, groups, origins, "", colors, ""] {
+        for reply in ["", "", "", buried, aff, pw, pt, groups, "", origins, "", colors, ""] {
             out.extend(r.answer(Some(reply)));
         }
         r.answer(Some(ONE_PANE));
@@ -2716,7 +2762,7 @@ mod tests {
         assert!(r.ctl.initial_opened, "the attach finished");
         r.ctl.save_tab_groups(&[], &mut r.gw);
         assert_eq!(group(&take(&mut r)).map(|m| m.keys().copied().collect::<Vec<_>>()), Some(vec![0]));
-        r.ctl.save_tab_groups(&[LiveTab { window: 0, group: Some(g("Renamed")) }], &mut r.gw);
+        r.ctl.save_tab_groups(&[LiveTab { window: 0, group: Some(g("Renamed")), parent: None }], &mut r.gw);
         assert_eq!(group(&take(&mut r)).map(|m| m[&0].name.clone()), Some(Some("Renamed".to_string())));
         // tmux closes the window: its title and group go, and a tab still going away cannot save
         // them back.
@@ -2726,7 +2772,7 @@ mod tests {
         take(&mut r);
         r.ctl.save_window_state(&state(vec![0], vec![(0, "new".into())]), &mut r.gw);
         assert_eq!(titles(&take(&mut r)).as_deref(), Some(""));
-        r.ctl.save_tab_groups(&[LiveTab { window: 0, group: Some(g("Renamed")) }], &mut r.gw);
+        r.ctl.save_tab_groups(&[LiveTab { window: 0, group: Some(g("Renamed")), parent: None }], &mut r.gw);
         assert_eq!(group(&take(&mut r)).map(|m| m.len()), Some(0));
         // It comes back with the same id (move-window): its changes are saved again.
         r.lines(&["%window-add @0"]);
@@ -2738,11 +2784,11 @@ mod tests {
         r.lines(&["%session-changed $2 other"]);
         r.answer(Some(""));
         r.ctl.save_window_state(&state(vec![], vec![(0, "old".into())]), &mut r.gw);
-        r.ctl.save_tab_groups(&[LiveTab { window: 0, group: Some(g("Old")) }], &mut r.gw);
+        r.ctl.save_tab_groups(&[LiveTab { window: 0, group: Some(g("Old")), parent: None }], &mut r.gw);
         let sent = r.sent();
         assert!(!sent.contains("set -t $2 @per_tab_settings") && !sent.contains("set -t $2 @tab_groups"), "{sent}");
         let mine = encode_option("1:t=bWluZQ==", "T_");
-        for reply in ["", "", "", "", "", "", mine.as_str(), "", "", "", "", ""] {
+        for reply in ["", "", "", "", "", "", mine.as_str(), "", "", "", "", "", ""] {
             r.answer(Some(reply));
         }
         // Its windows open (the list names @1), and only its own title is saved.
@@ -2791,7 +2837,7 @@ mod tests {
         assert_eq!(r.ctl.restore_of(0, &[0]).tab_group, Some(m("G", Some("Build"), Some((0, 128, 255)), true)));
         // Saving: unchanged sends nothing, a change is written, and it reads back.
         r.sent();
-        let live = |g: Option<GroupMember>| [LiveTab { window: 0, group: g }];
+        let live = |g: Option<GroupMember>| [LiveTab { window: 0, group: g, parent: None }];
         r.ctl.save_tab_groups(&live(Some(m("G", Some("Build"), Some((0, 128, 255)), true))), &mut r.gw);
         assert_eq!(r.sent(), format!("{}\r", crate::tmux_persist::option_command(0, "@tab_groups", &saved)), "the first save writes what is there");
         r.ctl.save_tab_groups(&live(Some(m("G", Some("Build"), Some((0, 128, 255)), true))), &mut r.gw);
@@ -2929,7 +2975,7 @@ mod tests {
         let mut r = Rig::new();
         r.lines(&["%session-changed $0 main"]);
         r.answer(Some(""));
-        for reply in ["", "", "", "", "", "", "", "", "", held.as_str(), "", ""] {
+        for reply in ["", "", "", "", "", "", "", "", "", "", held.as_str(), "", ""] {
             r.answer(Some(reply));
         }
         r.answer(Some(ONE_PANE));

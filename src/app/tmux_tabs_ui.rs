@@ -349,7 +349,11 @@ impl App {
             for t in tabs {
                 let Some((g, _, window)) = app.tmux_of(t.focused()) else { continue };
                 if g == gw {
-                    live.push(crate::tmux_controller::LiveTab { window, group: t.group.as_ref().filter(|g| !g.id.is_empty()).map(group_member) });
+                    live.push(crate::tmux_controller::LiveTab {
+                        window,
+                        group: t.group.as_ref().filter(|g| !g.id.is_empty()).map(group_member),
+                        parent: t.group.as_ref().filter(|g| !g.id.is_empty()).and_then(|g| g.parent.as_ref()).map(parent_member),
+                    });
                 }
             }
         };
@@ -363,10 +367,9 @@ impl App {
         self.tmux_flush(gw);
     }
 
-    /// Whether a tab group with this id already lives in another Termurion window (a group lives
-    /// in one window).
+    /// Whether a tab group (direct or parent) with this id already lives in another Termurion window.
     fn group_lives_elsewhere(&self, id: &str) -> bool {
-        self.windows.parked().any(|(_, slot)| slot.tabs.iter().any(|t| t.group.as_ref().is_some_and(|g| g.id == id)))
+        self.windows.parked().any(|(_, slot)| slot.tabs.iter().any(|t| t.group.as_ref().is_some_and(|g| g.is_in(id))))
     }
 
     /// A tab group changed (its members, name, color or collapsed state): each session's copy follows.
@@ -395,7 +398,7 @@ impl App {
             }
         }
         for id in pending {
-            if self.members(&id).first().and_then(|i| self.tabs[*i].group.as_ref()).is_some_and(|g| !g.collapsed) {
+            if self.members(&id).first().and_then(|i| self.tabs[*i].group.as_ref()).is_some_and(|g| !g.is_collapsed(&id)) {
                 self.collapse_group(&id);
             }
         }
@@ -927,9 +930,8 @@ impl App {
         let size = restore.settings.and_then(|s| s.size).filter(|_| self.globals.bool("RememberTmuxWindowSizes") && variable);
         let origin = restore.origin.filter(|_| !self.globals.bool("DisableTmuxWindowPositionRestoration"));
         let tab_index = restore.tab_index;
-        // The tab's saved group, unless it is one that lives in another window.
+        // The tab's saved group and parent, unless either already lives in another window.
         if let Some(m) = restore.tab_group.as_ref().filter(|m| !self.group_lives_elsewhere(&m.id)) {
-            // A collapsed group stays collapsed once the attach is in (see tmux_settle_restored_groups).
             if m.collapsed
                 && initial
                 && let Some(t) = self.tmux.get_mut(&gw)
@@ -937,7 +939,28 @@ impl App {
                 t.collapsed.insert(m.id.clone());
                 t.collapsed_armed = false;
             }
-            tab.group = Some(TabGroup { id: m.id.clone(), name: m.name.clone().unwrap_or_default(), color: m.color.map_or(crate::tab_groups::next_color(0), |(r, g, b)| crate::palette::rgb(r, g, b)), collapsed: m.collapsed && !initial });
+            let parent = restore.tab_group_parent.as_ref().filter(|p| !self.group_lives_elsewhere(&p.id)).map(|p| {
+                if p.collapsed
+                    && initial
+                    && let Some(t) = self.tmux.get_mut(&gw)
+                {
+                    t.collapsed.insert(p.id.clone());
+                    t.collapsed_armed = false;
+                }
+                crate::tab_groups::ParentGroup {
+                    id: p.id.clone(),
+                    name: p.name.clone().unwrap_or_default(),
+                    color: p.color.map_or(crate::tab_groups::next_color(0), |(r, g, b)| crate::palette::rgb(r, g, b)),
+                    collapsed: p.collapsed && !initial,
+                }
+            });
+            tab.group = Some(TabGroup {
+                id: m.id.clone(),
+                name: m.name.clone().unwrap_or_default(),
+                color: m.color.map_or(crate::tab_groups::next_color(0), |(r, g, b)| crate::palette::rgb(r, g, b)),
+                collapsed: m.collapsed && !initial,
+                parent,
+            });
         }
         let tab_id = tab.id;
         // A window hidden from a Termurion window that is still open goes back there, even
@@ -1705,6 +1728,10 @@ fn scope_by_session(tabs: impl Iterator<Item = (PaneId, u32)>, only: Option<Pane
 /// A tab's group as tmux keeps it (`@tab_groups`).
 fn group_member(g: &TabGroup) -> crate::tmux_persist::GroupMember {
     crate::tmux_persist::GroupMember { id: g.id.clone(), name: (!g.name.is_empty()).then(|| g.name.clone()), color: Some((g.color.r, g.color.g, g.color.b)), collapsed: g.collapsed }
+}
+
+fn parent_member(p: &crate::tab_groups::ParentGroup) -> crate::tmux_persist::GroupMember {
+    crate::tmux_persist::GroupMember { id: p.id.clone(), name: (!p.name.is_empty()).then(|| p.name.clone()), color: Some((p.color.r, p.color.g, p.color.b)), collapsed: p.collapsed }
 }
 
 #[cfg(test)]

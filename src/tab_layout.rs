@@ -877,16 +877,32 @@ pub struct TabInput {
     pub letter: String,
 }
 
+/// A parent group's chip inputs (`tab_layout::TabInput`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ParentChipInput {
+    pub id: String,
+    pub name: String,
+    pub color: crate::palette::Rgb,
+    pub collapsed: bool,
+    /// Total members in the parent's run (direct + sub-groups).
+    pub count: usize,
+    /// Whether this tab opens a run of the parent group.
+    pub first: bool,
+}
+
 /// A grouped tab's group, as its chip needs it (`PSM cellsByInsertingTabGroupChipsInto:`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChipInput {
     pub id: String,
     pub name: String,
+    pub color: crate::palette::Rgb,
     pub collapsed: bool,
     /// The members in the run (the collapsed chip's "Name  N").
     pub count: usize,
     /// The run's first tab: the chip goes before it.
     pub first: bool,
+    /// Optional parent group (one level deep).
+    pub parent: Option<ParentChipInput>,
 }
 
 /// A group chip's text as drawn: its run of tabs (hidden members included), its label (the
@@ -897,6 +913,11 @@ pub struct ChipText {
     pub label: String,
     pub label_width: f32,
     pub collapsed: bool,
+    pub name: String,
+    pub name_width: f32,
+    pub color: crate::palette::Rgb,
+    pub count: usize,
+    pub parent_id: Option<String>,
 }
 
 /// A tab's texts as drawn, measured in points: the title's styled runs with their widths, the
@@ -984,6 +1005,8 @@ pub struct Settings {
     pub height: f32,
     /// `PinnedTabWidth`: a pinned tab's width in points.
     pub pinned_width: f32,
+    /// Minimal style draws quiet capsules instead of squared group blocks.
+    pub minimal: bool,
 }
 
 /// Cache key for laid-out tab-bar geometry so steady terminal output reuses the built `Bar`.
@@ -1059,6 +1082,7 @@ impl Settings {
             modifier: modifier_string(g.int("SwitchTabModifier")),
             height: bar_height(num("DefaultTabBarHeight", 24.0)),
             pinned_width: num("PinnedTabWidth", crate::scene::PINNED_TAB_WIDTH),
+            minimal: false,
         }
     }
 }
@@ -1240,54 +1264,111 @@ fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &S
     });
 }
 
-/// One place in the bar: a group chip (the run's first tab, the chip's width) or a tab.
+/// One place in the bar: a group chip (the run's first tab, whether parent, the chip's width) or a tab.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Slot {
-    Chip(usize, f32),
+    Chip { tab: usize, parent: bool, width: f32 },
     Tab(usize),
 }
 
 /// The chip's label: the name, or "Name  N" collapsed (`YS collapsedLabelForName:count:`).
-fn chip_label(g: &ChipInput) -> String {
-    if g.collapsed {
-        crate::scene::collapsed_label(&g.name, g.count)
+fn chip_label(name: &str, collapsed: bool, count: usize) -> String {
+    if collapsed {
+        crate::scene::collapsed_label(name, count)
     } else {
-        g.name.clone()
+        name.to_string()
+    }
+}
+
+fn chip_slot_width(name: &str, collapsed: bool, count: usize, nested: bool, minimal: bool, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
+    if minimal {
+        crate::scene::minimal_chip_width(name, collapsed, count, measure)
+    } else {
+        crate::scene::squared_chip_width(measure(&chip_label(name, collapsed, count), crate::scene::GROUP_NAME_PT, true), collapsed, nested)
     }
 }
 
 /// The places in order: each tab, a chip before the first tab of each run
-/// (`PSM cellsByInsertingTabGroupChipsInto:`), the chip `scene::chip_width` wide.
-fn slots(tabs: &[TabInput], measure: &dyn Fn(&str, f32, bool) -> f32) -> Vec<Slot> {
+/// (`PSM cellsByInsertingTabGroupChipsInto:` / `PSMAppendChipsForPath`).
+fn slots(tabs: &[TabInput], minimal: bool, measure: &dyn Fn(&str, f32, bool) -> f32) -> Vec<Slot> {
     let mut out = Vec::with_capacity(tabs.len());
     for (i, t) in tabs.iter().enumerate() {
-        if let Some(g) = t.group.as_ref().filter(|g| g.first) {
-            let w = crate::scene::chip_width(measure(&chip_label(g), crate::scene::GROUP_NAME_PT, true), g.collapsed);
-            out.push(Slot::Chip(i, w));
+        if let Some(g) = t.group.as_ref() {
+            if let Some(p) = g.parent.as_ref().filter(|p| p.first) {
+                let width = chip_slot_width(&p.name, p.collapsed, p.count, false, minimal, measure);
+                out.push(Slot::Chip { tab: i, parent: true, width });
+            }
+            if g.first && !g.parent.as_ref().is_some_and(|p| p.collapsed) {
+                let width = chip_slot_width(&g.name, g.collapsed, g.count, g.parent.is_some(), minimal, measure);
+                out.push(Slot::Chip { tab: i, parent: false, width });
+            }
         }
         out.push(Slot::Tab(i));
     }
     out
 }
 
-/// The tabs of the run whose chip is before tab `first`: it and the following tabs of the same
-/// group up to the next run's chip.
-fn run_of(tabs: &[TabInput], first: usize) -> std::ops::Range<usize> {
-    let id = tabs[first].group.as_ref().map(|g| g.id.as_str());
+/// The tabs of the run whose chip is before tab `first`: for a parent chip, every direct and
+/// sub-group tab of that parent up to the next run; for a sub-group chip, only that sub-group;
+/// for a top-level chip, all tabs whose top-level group is it.
+fn run_of(tabs: &[TabInput], first: usize, parent: bool) -> std::ops::Range<usize> {
+    let Some(g) = tabs[first].group.as_ref() else { return first..first + 1 };
+    if parent {
+        let Some(p) = g.parent.as_ref() else { return first..first + 1 };
+        let pid = p.id.as_str();
+        let end = (first + 1..tabs.len())
+            .find(|&j| {
+                tabs[j].group.as_ref().is_none_or(|x| {
+                    x.parent.as_ref().is_some_and(|xp| xp.first)
+                        || x.parent.as_ref().map_or(x.id.as_str(), |xp| xp.id.as_str()) != pid
+                })
+            })
+            .unwrap_or(tabs.len());
+        return first..end;
+    }
+    if g.parent.is_some() {
+        let gid = g.id.as_str();
+        let end = (first + 1..tabs.len())
+            .find(|&j| tabs[j].group.as_ref().is_none_or(|x| x.first || x.parent.is_none() || x.id != gid))
+            .unwrap_or(tabs.len());
+        return first..end;
+    }
+    let gid = g.id.as_str();
     let end = (first + 1..tabs.len())
-        .find(|&j| tabs[j].group.as_ref().is_none_or(|g| g.first || Some(g.id.as_str()) != id))
+        .find(|&j| {
+            tabs[j].group.as_ref().is_none_or(|x| {
+                (x.parent.is_none() && x.first) || x.parent.as_ref().map_or(x.id.as_str(), |xp| xp.id.as_str()) != gid
+            })
+        })
         .unwrap_or(tabs.len());
     first..end
 }
 
 /// Adds the chip before tab `first` at `rect`, its label cut to `room` points.
-fn place_chip(bar: &mut Bar, tabs: &[TabInput], first: usize, rect: Rect, room: f32, measure: &dyn Fn(&str, f32, bool) -> f32) {
+fn place_chip(bar: &mut Bar, tabs: &[TabInput], first: usize, parent: bool, rect: Rect, room: f32, measure: &dyn Fn(&str, f32, bool) -> f32) {
     let Some(g) = tabs[first].group.as_ref() else { return };
+    let (id, name, color, collapsed, count, parent_id) = if parent {
+        let Some(p) = g.parent.as_ref() else { return };
+        (&p.id, &p.name, p.color, p.collapsed, p.count, None)
+    } else {
+        (&g.id, &g.name, g.color, g.collapsed, g.count, g.parent.as_ref().map(|p| p.id.clone()))
+    };
     let pt = crate::scene::GROUP_NAME_PT;
-    let label = truncate(&chip_label(g), room.max(0.0), Truncation::Tail, &|t| measure(t, pt, true));
+    let label = truncate(&chip_label(name, collapsed, count), room.max(0.0), Truncation::Tail, &|t| measure(t, pt, true));
     let label_width = measure(&label, pt, true);
-    bar.chips.push((g.id.clone(), rect));
-    bar.chip_texts.push(ChipText { run: run_of(tabs, first), label, label_width, collapsed: g.collapsed });
+    let name_width = if name.is_empty() { 0.0 } else { measure(name, crate::scene::MIN_GROUP_FONT_PT, true) };
+    bar.chips.push((id.clone(), rect));
+    bar.chip_texts.push(ChipText {
+        run: run_of(tabs, first, parent),
+        label,
+        label_width,
+        collapsed,
+        name: name.clone(),
+        name_width,
+        color,
+        count,
+        parent_id,
+    });
 }
 
 /// `PSM cellWidthsForHorizontalArrangementWithChipsWithOverflow:` and, on a bar that scrolls,
@@ -1297,14 +1378,14 @@ fn place_chip(bar: &mut Bar, tabs: &[TabInput], first: usize, rect: Rect, room: 
 /// slots; the rest overflow.
 fn chip_widths(slots: &[Slot], tabs: &[TabInput], desired: &[f32], bar_width: f32, p: &Prefs, pinned_width: f32) -> Widths {
     let fixed = |sl: &Slot| match *sl {
-        Slot::Chip(_, w) => Some(w),
+        Slot::Chip { width, .. } => Some(width),
         Slot::Tab(i) if tabs[i].hidden => Some(0.0),
         Slot::Tab(i) if tabs[i].pinned => Some(pinned_width),
         Slot::Tab(_) => None,
     };
     let desired_of = |sl: &Slot| match *sl {
         Slot::Tab(i) => desired[i],
-        Slot::Chip(_, w) => w,
+        Slot::Chip { width, .. } => width,
     };
     let available = |overflow: bool| bar_width - right_margin(overflow, p.add_button);
     if p.scrollable {
@@ -1377,7 +1458,7 @@ pub fn build(
     let desired: Vec<f32> = (0..n)
         .map(|i| desired_width(x.widths[i], tabs[i].icon, x.counters[i].as_ref().map(|c| counter_width(c.1)), !s.hide_activity && tabs[i].processing))
         .collect();
-    let slots = slots(tabs, measure);
+    let slots = slots(tabs, s.minimal, measure);
     let laid = if slots.len() > n {
         chip_widths(&slots, tabs, &desired, bar_width, &s.prefs, s.pinned_width)
     } else {
@@ -1391,10 +1472,15 @@ pub fn build(
         match slots[k] {
             // The name block: the chip less the name's padding (`YS:1586-1591`); a collapsed
             // chip also keeps the chevron's room.
-            Slot::Chip(first, _) => {
-                let chevron = if tabs[first].group.as_ref().is_some_and(|g| g.collapsed) { crate::scene::GROUP_CHEVRON } else { 0.0 };
+            Slot::Chip { tab: first, parent, .. } => {
+                let collapsed = if parent {
+                    tabs[first].group.as_ref().and_then(|g| g.parent.as_ref()).is_some_and(|p| p.collapsed)
+                } else {
+                    tabs[first].group.as_ref().is_some_and(|g| g.collapsed)
+                };
+                let chevron = if collapsed { crate::scene::GROUP_CHEVRON } else { 0.0 };
                 let room = w - 2.0 * crate::scene::GROUP_NAME_PAD - chevron;
-                place_chip(&mut bar, tabs, first, Rect { x: left, y: 0.0, w, h: s.height }, room, measure);
+                place_chip(&mut bar, tabs, first, parent, Rect { x: left, y: 0.0, w, h: s.height }, room, measure);
             }
             Slot::Tab(i) if tabs[i].hidden => {}
             Slot::Tab(i) => place(&mut bar, i, Rect { x: left, y: 0.0, w, h: s.height }, &tabs[i], hovered == Some(i), s, &x, measure, true),
@@ -1428,7 +1514,16 @@ pub fn build(
 /// whose tabs all went to the overflow menu is not drawn, so it is taken out of the bar and
 /// nothing hits it. A collapsed chip, which has no tabs to show, stays.
 fn drop_undrawn_chips(bar: &mut Bar) {
-    let keep: Vec<bool> = bar.chip_texts.iter().map(|t| t.collapsed || bar.cells.iter().any(|(i, _, _)| t.run.contains(i))).collect();
+    let keep: Vec<bool> = bar
+        .chips
+        .iter()
+        .zip(&bar.chip_texts)
+        .map(|((id, _), t)| {
+            t.collapsed
+                || bar.cells.iter().any(|(i, _, _)| t.run.contains(i))
+                || bar.chip_texts.iter().any(|sub| sub.parent_id.as_deref() == Some(id.as_str()) && t.run.contains(&sub.run.start))
+        })
+        .collect();
     let mut k = keep.iter();
     bar.chips.retain(|_| *k.next().unwrap_or(&true));
     let mut k = keep.iter();
@@ -1453,7 +1548,7 @@ pub fn build_vertical(
     measure: &dyn Fn(&str, f32, bool) -> f32,
 ) -> Bar {
     let x = texts(tabs, s, measure, false);
-    let slots = slots(tabs, measure);
+    let slots = slots(tabs, s.minimal, measure);
     let row = s.height;
     let height = |sl: &Slot| match *sl {
         Slot::Tab(i) if tabs[i].hidden => 0.0,
@@ -1498,9 +1593,14 @@ pub fn build_vertical(
     for (k, &top) in tops.iter().enumerate() {
         let rect = Rect { x: 0.0, y: top, w: bar_width, h: row };
         match slots[k] {
-            Slot::Chip(first, _) => {
-                let chevron = if tabs[first].group.as_ref().is_some_and(|g| g.collapsed) { crate::scene::GROUP_CHEVRON } else { 0.0 };
-                place_chip(&mut bar, tabs, first, rect, name_room - chevron, measure);
+            Slot::Chip { tab: first, parent, .. } => {
+                let collapsed = if parent {
+                    tabs[first].group.as_ref().and_then(|g| g.parent.as_ref()).is_some_and(|p| p.collapsed)
+                } else {
+                    tabs[first].group.as_ref().is_some_and(|g| g.collapsed)
+                };
+                let chevron = if collapsed { crate::scene::GROUP_CHEVRON } else { 0.0 };
+                place_chip(&mut bar, tabs, first, parent, rect, name_room - chevron, measure);
             }
             Slot::Tab(i) if tabs[i].hidden => {}
             Slot::Tab(i) => place(&mut bar, i, rect, &tabs[i], hovered == Some(i), s, &x, measure, false),
@@ -2119,7 +2219,7 @@ mod tests {
     #[test]
     fn build_places_group_chips() {
         let forty = |_: &str, _: f32, _: bool| 40.0;
-        let chip = |first: bool, collapsed: bool| Some(ChipInput { id: "g".into(), name: "g".into(), collapsed, count: 2, first });
+        let chip = |first: bool, collapsed: bool| Some(ChipInput { id: "g".into(), name: "g".into(), color: crate::palette::rgb(0, 122, 255), collapsed, count: 2, first, parent: None });
         let tabs = [TabInput { group: chip(true, false), ..input("a", 1) }, TabInput { group: chip(false, false), ..input("b", 2) }, input("c", 3)];
         let bar = build(&tabs, 0, 600.0, 0.0, None, &defaults(), &forty);
         assert_eq!(bar.chips.len(), 1);
@@ -2155,7 +2255,7 @@ mod tests {
         let forty = |_: &str, _: f32, _: bool| 40.0;
         let mut s = defaults();
         s.prefs.scrollable = false;
-        let chip = |first: bool| Some(ChipInput { id: "g".into(), name: "g".into(), collapsed: false, count: 2, first });
+        let chip = |first: bool| Some(ChipInput { id: "g".into(), name: "g".into(), color: crate::palette::rgb(0, 122, 255), collapsed: false, count: 2, first, parent: None });
         let tabs = [input("a", 1), TabInput { group: chip(true), ..input("b", 2) }, TabInput { group: chip(false), ..input("c", 3) }];
         // Rows a, chip, b fit in 80 points; c does not, so b gives its row to the overflow
         // button and the chip's whole run is in the menu: the chip is not drawn or hit.
@@ -2196,7 +2296,7 @@ mod tests {
         assert!(c.counter.is_some() && c.close_alpha == 1.0);
         assert_eq!(hit(&bar, 0.0, 6.0 + 8.0, r.y + 12.0), Some(Hit::Close(1)));
         // A group's chip is a row before its run; a collapsed group's tabs have none.
-        let g = |first: bool, collapsed: bool| Some(ChipInput { id: "g".into(), name: "g".into(), collapsed, count: 2, first });
+        let g = |first: bool, collapsed: bool| Some(ChipInput { id: "g".into(), name: "g".into(), color: crate::palette::rgb(0, 122, 255), collapsed, count: 2, first, parent: None });
         let grouped = [TabInput { group: g(true, false), ..input("a", 1) }, TabInput { group: g(false, false), ..input("b", 2) }, input("c", 3)];
         let bar = build_vertical(&grouped, 150.0, 200.0, 0.0, None, &base, &six_per_char);
         assert_eq!(bar.chips, vec![("g".to_string(), Rect { x: 0.0, y: 0.0, w: 150.0, h: 24.0 })]);
@@ -2502,5 +2602,40 @@ mod tests {
         assert_eq!(cache.builds(), 7, "unscrolled slot stays cached alongside scrolled slot");
         run(&mut cache, make_key("renamed", "busy", 1, Some(0), 700.0, 24.0));
         assert_eq!(cache.builds(), 7, "scrolled slot hits on repeat");
+    }
+
+    #[test]
+    fn minimal_chips_show_a_capsule_strip_and_count() {
+        use crate::palette::rgb;
+        use crate::scene::{self, Frame, TabLook};
+        use crate::tab_theme::{palette, Inputs, MinimalKnobs, TabStyle};
+        let c_p = rgb(0, 122, 255);
+        let c_s = rgb(52, 199, 89);
+        let parent = ParentChipInput { id: "P".into(), name: "Work".into(), color: c_p, collapsed: false, count: 2, first: true };
+        let tabs = [
+            TabInput { group: Some(ChipInput { id: "P".into(), name: "Work".into(), color: c_p, collapsed: false, count: 2, first: true, parent: None }), ..input("one", 1) },
+            TabInput {
+                group: Some(ChipInput { id: "S".into(), name: "Sub".into(), color: c_s, collapsed: true, count: 1, first: true, parent: Some(ParentChipInput { first: false, ..parent }) }),
+                hidden: true,
+                ..input("two", 2)
+            },
+        ];
+        let s = Settings { minimal: true, ..defaults() };
+        let bar = build(&tabs, 0, 600.0, 0.0, None, &s, &six_per_char);
+        // Both parent chip and collapsed sub-group chip are laid out; sub-group's tab is hidden.
+        assert_eq!(bar.chips.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), vec!["P", "S"]);
+        assert_eq!(bar.cells.len(), 1);
+        let inputs = Inputs { system_dark: false, system_high_contrast: false, focused: true, light_darkness: 0.07, dark_darkness: 0.5, high_visibility: true, session_bg: rgb(0, 0, 0), dimming: 0.0, minimal: MinimalKnobs::default(), colored_outline: 0.5, colored_text_prominence: 0.5, tabs: 2 };
+        let pal = palette(TabStyle::Minimal, &inputs);
+        let looks = [
+            TabLook { title: "one".into(), number: 1, group: Some(("Work".into(), c_p)), ..TabLook::default() },
+            TabLook { title: "two".into(), number: 2, group: Some(("Sub".into(), c_s)), hidden: true, ..TabLook::default() },
+        ];
+        let mut f = Frame::default();
+        scene::tab_bar(&mut f, &looks, 0, &bar, Rect { x: 0.0, y: 0.0, w: 600.0, h: 24.0 }, 1.0, 0.1, 20.0, true, false, &pal);
+        // Draws 2pt strip in parent's color, capsule fill, and collapsed count "1" with chevron.
+        assert!(f.quads.iter().any(|q| q.color == scene::rgba(c_p, 1.0) && q.rect.h == 2.0), "parent 2pt strip");
+        assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.text == "1")), "collapsed count badge");
+        assert!(f.rows.iter().any(|r| r.spans.iter().any(|sp| sp.text == scene::MINIMAL_CHEVRON_GLYPH.to_string())), "collapsed chevron");
     }
 }

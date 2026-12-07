@@ -632,7 +632,7 @@ mod tests {
             l.audit(&cmd);
         }
         // Session and window state options.
-        for (n, v) in [("@iterm2_size", "100,28"), ("@hidden", ""), ("@buried_indexes", ""), ("@affinities", "1"), ("@per_window_settings", ""), ("@per_tab_settings", ""), ("@tab_groups", ""), ("@origins", ""), ("@hotkeys", ""), ("@tab_colors", "")] {
+        for (n, v) in [("@iterm2_size", "100,28"), ("@hidden", ""), ("@buried_indexes", ""), ("@affinities", "1"), ("@per_window_settings", ""), ("@per_tab_settings", ""), ("@tab_groups", ""), ("@tab_group_parents", ""), ("@origins", ""), ("@hotkeys", ""), ("@tab_colors", "")] {
             l.audit(&crate::tmux_persist::option_command(s, n, v));
         }
         l.audit(&crate::tmux_persist::user_vars_command(pane, "abc"));

@@ -30,7 +30,7 @@ pub enum ApiNode {
 }
 
 /// A tab: its stable id, its split tree, its active session, its tmux window ("-1" outside
-/// tmux) and gateway client name, and the sessions a maximized pane hides.
+/// tmux) and gateway client name, the sessions a maximized pane hides, and optional tab group.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiTab {
     pub id: u64,
@@ -39,6 +39,7 @@ pub struct ApiTab {
     pub tmux_window: String,
     pub tmux_connection: Option<String>,
     pub minimized: Vec<ApiSession>,
+    pub group: Option<crate::tab_groups::TabGroup>,
 }
 
 /// A terminal window: its `pty-` id, outer frame, number (from 0, as ListSessions sends it),
@@ -175,14 +176,26 @@ pub fn list_sessions(m: &Model) -> pb::ListSessionsResponse {
             tabs: w
                 .tabs
                 .iter()
-                .map(|t| Tab {
-                    tab_id: Some(t.id.to_string()),
-                    root: Some(split_node(&t.root)),
-                    active_session_id: t.active.clone(),
-                    minimized_sessions: t.minimized.iter().map(brief_summary).collect(),
-                    tmux_window_id: Some(t.tmux_window.clone()),
-                    tmux_connection_id: t.tmux_connection.clone(),
-                    ..Default::default()
+                .map(|t| {
+                    let hex = |c: crate::palette::Rgb| format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b);
+                    let parent = t.group.as_ref().and_then(|g| g.parent.as_ref());
+                    Tab {
+                        tab_id: Some(t.id.to_string()),
+                        root: Some(split_node(&t.root)),
+                        active_session_id: t.active.clone(),
+                        minimized_sessions: t.minimized.iter().map(brief_summary).collect(),
+                        tmux_window_id: Some(t.tmux_window.clone()),
+                        tmux_connection_id: t.tmux_connection.clone(),
+                        tab_group_id: t.group.as_ref().map(|g| g.id.clone()),
+                        tab_group_name: t.group.as_ref().map(|g| g.name.clone()),
+                        tab_group_color: t.group.as_ref().map(|g| hex(g.color)),
+                        tab_group_collapsed: t.group.as_ref().map(|g| g.collapsed),
+                        tab_group_parent_id: parent.map(|p| p.id.clone()),
+                        tab_group_parent_name: parent.map(|p| p.name.clone()),
+                        tab_group_parent_color: parent.map(|p| hex(p.color)),
+                        tab_group_parent_collapsed: parent.map(|p| p.collapsed),
+                        ..Default::default()
+                    }
                 })
                 .collect(),
         })
@@ -303,6 +316,7 @@ fn shape(m: &Model) -> Model {
                         tmux_window: t.tmux_window.clone(),
                         tmux_connection: t.tmux_connection.clone(),
                         minimized: t.minimized.iter().map(bare).collect(),
+                        group: t.group.clone(),
                     })
                     .collect(),
                 domains: Vec::new(),
@@ -440,6 +454,7 @@ pub(crate) fn fixture() -> Model {
         tmux_window: "-1".into(),
         tmux_connection: None,
         minimized: Vec::new(),
+        group: None,
     };
     let tmux = ApiTab { tmux_window: "2".into(), tmux_connection: Some("gw".into()), ..tab(6, &Tree::Leaf(4), 4) };
     Model {

@@ -387,4 +387,35 @@ mod tests {
         let r = ratios(&wide, &split(Axis::Row, leaf(1), leaf(2)));
         assert!(r.iter().all(|(_, s)| *s > 0.0 && *s < 1.0));
     }
+
+    #[test]
+    fn api_reports_the_parent_fields() {
+        use crate::tab_groups::{ParentGroup, TabGroup, PALETTE};
+        let mut m = crate::api_model::fixture();
+        m.windows[0].tabs[0].group = Some(TabGroup {
+            id: "S-1".into(),
+            name: "Sub".into(),
+            color: PALETTE[1],
+            collapsed: false,
+            parent: Some(ParentGroup { id: "P-1".into(), name: "Parent".into(), color: PALETTE[0], collapsed: true }),
+        });
+        m.windows[0].tabs[1].group = Some(TabGroup {
+            id: "T-1".into(),
+            name: "Top".into(),
+            color: PALETTE[2],
+            collapsed: false,
+            parent: None,
+        });
+        let resp = crate::api_model::list_sessions(&m);
+        let t0 = &resp.windows[0].tabs[0];
+        assert_eq!(t0.tab_group_id.as_deref(), Some("S-1"));
+        assert_eq!(t0.tab_group_parent_id.as_deref(), Some("P-1"));
+        assert_eq!(t0.tab_group_parent_name.as_deref(), Some("Parent"));
+        assert_eq!(t0.tab_group_parent_color.as_deref(), Some("#007aff"));
+        assert_eq!(t0.tab_group_parent_collapsed, Some(true));
+        let t1 = &resp.windows[0].tabs[1];
+        assert_eq!((&t1.tab_group_parent_id, &t1.tab_group_parent_name, &t1.tab_group_parent_color, t1.tab_group_parent_collapsed), (&None, &None, &None, None));
+        assert!(crate::builtin_fns::find(crate::builtin_fns::On::Function, "iterm2.set_tab_group_parent(group_id,parent_group_id)").is_some());
+        assert_eq!(crate::api_proto::PROTOCOL_VERSION, "1.20");
+    }
 }

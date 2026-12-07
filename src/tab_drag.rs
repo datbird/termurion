@@ -285,14 +285,80 @@ pub fn group_drop_slot(groups: &[Option<&str>], dragged: &str, rects: &[Rect], s
     if along < mid { start } else { end }
 }
 
+/// Nested group drop resolution: a group dragged by its chip may drop inside an expanded
+/// top-level group (`can_nest`), never inside a sub-group or a collapsed group, and a parent
+/// group (`!can_nest`) snaps out of all other groups. Answers `(slot, new_parent)`.
+#[allow(clippy::too_many_arguments)]
+pub fn group_drop_slot_nested(
+    groups: &[Option<&str>],
+    parents: &[Option<&str>],
+    collapsed: &[bool],
+    dragged: &str,
+    can_nest: bool,
+    rects: &[Rect],
+    slot: usize,
+    x: f32,
+    y: f32,
+    vertical: bool,
+) -> (usize, Option<String>) {
+    let is_dragged = |i: usize| groups[i] == Some(dragged) || parents[i] == Some(dragged);
+    let top_of = |i: usize| parents.get(i).copied().flatten().or_else(|| groups.get(i).copied().flatten());
+    let snap_span = |s: usize, pred: &dyn Fn(usize) -> bool| -> usize {
+        let before = (0..s.min(groups.len())).rev().find(|&i| !is_dragged(i));
+        let after = (s..groups.len()).find(|&i| !is_dragged(i));
+        let (Some(b), Some(a)) = (before, after) else { return s };
+        let start = (0..=b).rev().take_while(|&i| pred(i) || is_dragged(i)).last().unwrap_or(b);
+        let start = (start..=b).find(|&i| pred(i)).unwrap_or(b);
+        let end = (a..groups.len()).take_while(|&i| pred(i) || is_dragged(i)).last().unwrap_or(a);
+        let end = (a..=end).rev().find(|&i| pred(i)).unwrap_or(a) + 1;
+        let shown: Vec<&Rect> = (start..end).filter(|&i| pred(i)).filter_map(|i| rects.get(i)).filter(|r| r.w > 0.0 && r.h > 0.0).collect();
+        let (Some(first), Some(last)) = (shown.first(), shown.last()) else { return s };
+        let (mid, along) = if vertical { ((first.y + last.y + last.h) / 2.0, y) } else { ((first.x + last.x + last.w) / 2.0, x) };
+        if along < mid { start } else { end }
+    };
+
+    let mut cur = slot;
+    let before = (0..cur.min(groups.len())).rev().find(|&i| !is_dragged(i));
+    let after = (cur..groups.len()).find(|&i| !is_dragged(i));
+    if let (Some(b), Some(a)) = (before, after)
+        && let (Some(gb), Some(ga)) = (groups[b], groups[a])
+        && gb == ga
+        && parents[b].is_some()
+        && gb != dragged
+    {
+        cur = snap_span(cur, &|i| groups[i] == Some(gb));
+    }
+
+    let before = (0..cur.min(groups.len())).rev().find(|&i| !is_dragged(i));
+    let after = (cur..groups.len()).find(|&i| !is_dragged(i));
+    let Some((b, a)) = before.zip(after) else { return (cur, None) };
+    let Some(top) = top_of(b).filter(|t| *t != dragged && top_of(a) == Some(*t)) else {
+        return (cur, None);
+    };
+    let top_collapsed = (0..groups.len()).any(|i| groups[i] == Some(top) && collapsed.get(i).copied().unwrap_or(false));
+    if can_nest && !top_collapsed {
+        return (cur, Some(top.to_string()));
+    }
+    let snapped = snap_span(cur, &|i| top_of(i) == Some(top));
+    (snapped, None)
+}
+
 /// `PT reorderGroupTabs:beforeTabViewItem:` (`PT:7725-7760`): the order (old indices) with
 /// the group's tabs taken out and put back together, in their order, just before the first
 /// other tab at or after `slot`, or at the end.
 pub fn group_order(groups: &[Option<&str>], dragged: &str, slot: usize) -> Vec<usize> {
-    let members: Vec<usize> = (0..groups.len()).filter(|&i| groups[i] == Some(dragged)).collect();
-    let anchor = (slot..groups.len()).find(|&i| groups[i] != Some(dragged));
+    let parents = vec![None; groups.len()];
+    group_order_nested(groups, &parents, dragged, slot)
+}
+
+/// Nested variant of `group_order`: moves both direct members of `dragged` and any sub-group
+/// tabs whose parent is `dragged`.
+pub fn group_order_nested(groups: &[Option<&str>], parents: &[Option<&str>], dragged: &str, slot: usize) -> Vec<usize> {
+    let is_dragged = |i: usize| groups[i] == Some(dragged) || parents[i] == Some(dragged);
+    let members: Vec<usize> = (0..groups.len()).filter(|&i| is_dragged(i)).collect();
+    let anchor = (slot..groups.len()).find(|&i| !is_dragged(i));
     let mut order = Vec::with_capacity(groups.len());
-    for i in (0..groups.len()).filter(|&i| groups[i] != Some(dragged)) {
+    for i in (0..groups.len()).filter(|&i| !is_dragged(i)) {
         if Some(i) == anchor {
             order.extend(&members);
         }
@@ -560,5 +626,38 @@ mod tests {
         assert_eq!(group_target(None, None, 3, true, true), Target::Nowhere, "a pinned group");
         assert_eq!(group_target(None, None, 3, false, false), Target::Nowhere);
         assert_eq!(group_target(None, None, 1, false, true), Target::Nowhere, "a window's last tab");
+    }
+
+    #[test]
+    fn dragging_a_group_into_a_group_nests_it() {
+        let p = Some("P");
+        let g = Some("G");
+        // [P, P, G]: dragging G between the two P tabs nests G inside P.
+        let groups = [p, p, g];
+        let parents = [None, None, None];
+        let collapsed = [false; 3];
+        let rects = [r(0.0, 0.0, 100.0, 24.0), r(100.0, 0.0, 100.0, 24.0), r(200.0, 0.0, 100.0, 24.0)];
+        let (slot, new_parent) = group_drop_slot_nested(&groups, &parents, &collapsed, "G", true, &rects, 1, 90.0, 5.0, false);
+        assert_eq!((slot, new_parent), (1, Some("P".into())));
+        // Dragging G out past P's run makes it top-level (new_parent = None).
+        let (slot, new_parent) = group_drop_slot_nested(&[p, g, p], &[None, p, None], &collapsed, "G", true, &rects, 3, 290.0, 5.0, false);
+        assert_eq!((slot, new_parent), (3, None));
+    }
+
+    #[test]
+    fn a_nested_group_cannot_take_a_group() {
+        let p = Some("P");
+        let s = Some("S");
+        let g = Some("G");
+        // [P, S(P), S(P), G]: dragging G into S's interior snaps out of S, landing inside P (before S or after S), never inside S.
+        let groups = [p, s, s, g];
+        let parents = [None, p, p, None];
+        let collapsed = [false; 4];
+        let rects = [r(0.0, 0.0, 100.0, 24.0), r(100.0, 0.0, 100.0, 24.0), r(200.0, 0.0, 100.0, 24.0), r(300.0, 0.0, 100.0, 24.0)];
+        let (slot, new_parent) = group_drop_slot_nested(&groups, &parents, &collapsed, "G", true, &rects, 2, 180.0, 5.0, false);
+        assert_eq!((slot, new_parent), (1, Some("P".into())), "snapped before S, still inside P");
+        // A group that itself has sub-groups (can_nest = false) cannot enter any other group.
+        let (slot, new_parent) = group_drop_slot_nested(&[p, p, g, s], &[None, None, None, g], &collapsed, "G", false, &rects, 1, 90.0, 5.0, false);
+        assert_eq!((slot, new_parent), (0, None));
     }
 }

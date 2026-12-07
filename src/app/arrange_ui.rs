@@ -105,8 +105,9 @@ pub(super) enum SaveWhat {
     /// The window used last.
     Window,
     /// Only these tabs (ids) of a window: Save Group as Window Arrangement
-    /// (`PT saveTabGroupAsWindowArrangement:`, `PT:9782-9796`).
-    Tabs(WindowId, Vec<u64>),
+    /// (`PT saveTabGroupAsWindowArrangement:`, `PT:9782-9796`); the bool strips parent keys
+    /// when saving a sub-group.
+    Tabs(WindowId, Vec<u64>, bool),
 }
 
 /// The working folder a saved arrangement keeps for a pane. A pane whose folder came from a
@@ -495,9 +496,18 @@ impl App {
         match what {
             SaveWhat::All => self.snapshot_all(contents, false),
             SaveWhat::Window => self.snapshot_window(contents).into_iter().collect(),
-            SaveWhat::Tabs(window, ids) => {
+            SaveWhat::Tabs(window, ids, strip_parent) => {
                 if self.enter(*window) {
-                    self.snapshot_tabs(contents, Some(ids), true, false, false).into_iter().collect()
+                    let mut snap = self.snapshot_tabs(contents, Some(ids), true, false, false);
+                    if *strip_parent
+                        && let Some(Value::Table(wt)) = &mut snap
+                        && let Some(Value::Array(tabs)) = wt.get_mut("Tabs")
+                    {
+                        for t in tabs.iter_mut() {
+                            *t = arrangement::arrangement_removing_parent(t);
+                        }
+                    }
+                    snap.into_iter().collect()
                 } else {
                     Vec::new()
                 }
@@ -1365,7 +1375,7 @@ mod tests {
 
     #[test]
     fn arrangement_keeps_pins_and_groups() {
-        let g = TabGroup { id: "G-1".into(), name: "Build".into(), color: tab_groups::PALETTE[1], collapsed: false };
+        let g = TabGroup { id: "G-1".into(), name: "Build".into(), color: tab_groups::PALETTE[1], collapsed: false, parent: None };
         let root = || Value::Table(Default::default());
         // Saved in the order grouped, plain, pinned (an order Termurion never keeps, as a file
         // from elsewhere may hold).

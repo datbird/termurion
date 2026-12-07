@@ -877,7 +877,7 @@ impl App {
             PickKind::Choose => {
                 let current = match &target {
                     ColorTarget::Tab(id) => self.tabs.iter().find(|t| t.id == *id).and_then(|t| self.tab_look(t).color),
-                    ColorTarget::Group(g) => self.tabs.iter().find_map(|t| t.group.as_ref().filter(|x| x.id == *g)).map(|x| x.color),
+                    ColorTarget::Group(g) => self.tabs.iter().find_map(|t| t.group.as_ref().and_then(|x| x.color_of(g))),
                 };
                 if let Some(h) = self.hwnd() {
                     match crate::platform::dialog::choose_color(h, current, &swatches) {
@@ -1605,6 +1605,11 @@ impl App {
             "addTabToNewGroupAction:" => {
                 if let Some(id) = self.tabs.get(self.active).map(|t| t.id) {
                     self.add_tab_to_new_group(event_loop, id);
+                }
+            }
+            "addTabToNewSubgroupAction:" => {
+                if let Some(id) = self.tabs.get(self.active).map(|t| t.id) {
+                    self.add_tab_to_new_subgroup(event_loop, id);
                 }
             }
             "removeTabFromGroupAction:" => {

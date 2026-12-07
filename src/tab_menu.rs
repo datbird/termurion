@@ -37,8 +37,10 @@ pub struct TabCtx {
     pub vertical: bool,
     /// The tab's group id.
     pub group: Option<String>,
-    /// The window's groups in order, as (id, name).
-    pub groups: Vec<(String, String)>,
+    /// True when `group` itself has a parent (already one level deep).
+    pub in_subgroup: bool,
+    /// The window's groups in order, as (id, name, is_subgroup).
+    pub groups: Vec<(String, String, bool)>,
     /// Lock Layout is on for the window.
     pub layout_locked: bool,
 }
@@ -114,13 +116,17 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
     let mut entries = vec![item(id("new-group"), "New Group\u{2026}", true)];
     if !c.groups.is_empty() {
         entries.push(Entry::Separator);
-        for (gid, name) in &c.groups {
-            let label = if name.is_empty() { UNTITLED } else { name.as_str() };
+        for (gid, name, is_subgroup) in &c.groups {
+            let base = if name.is_empty() { UNTITLED } else { name.as_str() };
+            let label = if *is_subgroup { format!("  {base}") } else { base.to_string() };
             let checked = Some(c.group.as_deref() == Some(gid.as_str()));
-            entries.push(Entry::Item { id: format!("{TAB_PREFIX}join:{}:{gid}", c.tab), label: label.to_string(), enabled: true, checked });
+            entries.push(Entry::Item { id: format!("{TAB_PREFIX}join:{}:{gid}", c.tab), label, enabled: true, checked });
         }
     }
     menu.push(Entry::Submenu { label: "Add Tab to Group".into(), entries });
+    if c.group.is_some() && !c.in_subgroup {
+        menu.push(item(id("new-subgroup"), "Move Tab to New Sub-group\u{2026}", true));
+    }
     if c.group.is_some() {
         menu.push(item(id("rename-group"), "Rename Group\u{2026}", true));
         menu.push(item(id("remove-group"), "Remove Tab from Group", true));
@@ -132,13 +138,17 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
     menu
 }
 
-/// A group chip's context menu (`PT:9427-9478`): every item enabled (`autoenablesItems` off)
-/// but Collapse Group for a group that is the whole window; Group Color right after Rename
-/// Group\u{2026}; "Below" for "to the Right" on a side bar.
+/// A group chip's context menu (`PT:9427-9478`), without nesting items.
 pub fn group_menu(group: &str, collapsed: bool, whole_window: bool, vertical: bool) -> Vec<Entry> {
+    group_menu_with_nesting(group, collapsed, whole_window, vertical, &[], false)
+}
+
+/// A group chip's context menu with optional "Move Group Into" targets and "Move Group Out of
+/// Parent Group" (`PT:9427-9478`).
+pub fn group_menu_with_nesting(group: &str, collapsed: bool, whole_window: bool, vertical: bool, move_into_targets: &[(String, String)], has_parent: bool) -> Vec<Entry> {
     let id = |action: &str| format!("{GROUP_PREFIX}{action}:{group}");
     let on = |action: &str, label: &str| item(id(action), label, true);
-    vec![
+    let mut menu = vec![
         on("new-tab", "New Tab in Group"),
         Entry::Separator,
         if collapsed { on("expand", "Expand Group") } else { item(id("collapse"), "Collapse Group", !whole_window) },
@@ -148,6 +158,21 @@ pub fn group_menu(group: &str, collapsed: bool, whole_window: bool, vertical: bo
         Entry::Separator,
         on("duplicate", "Duplicate Group"),
         on("move-window", "Move Group to New Window"),
+    ];
+    if !move_into_targets.is_empty() {
+        let entries = move_into_targets
+            .iter()
+            .map(|(pid, name)| {
+                let label = if name.is_empty() { "Unnamed Group".to_string() } else { name.clone() };
+                Entry::Item { id: format!("{GROUP_PREFIX}move-into:{group}:{pid}"), label, enabled: true, checked: None }
+            })
+            .collect();
+        menu.push(Entry::Submenu { label: "Move Group Into".into(), entries });
+    }
+    if has_parent {
+        menu.push(on("move-out", "Move Group Out of Parent Group"));
+    }
+    menu.extend([
         on("save", "Save Group as Window Arrangement\u{2026}"),
         Entry::Separator,
         on("ungroup", "Remove All Tabs from Group"),
@@ -155,7 +180,8 @@ pub fn group_menu(group: &str, collapsed: bool, whole_window: bool, vertical: bo
         on("close", "Close Group"),
         on("close-others", "Close Other Tabs"),
         on("close-right", if vertical { "Close Tabs Below" } else { "Close Tabs to the Right" }),
-    ]
+    ]);
+    menu
 }
 
 /// A tab or group menu id as (action, target): the target is everything after the action (a
@@ -193,6 +219,7 @@ mod tests {
             tmux: false,
             vertical: false,
             group: None,
+            in_subgroup: false,
             groups: Vec::new(),
             layout_locked: false,
         }
@@ -255,7 +282,7 @@ mod tests {
 
         // Grouped: the groups after New Group, checked for its own, "Untitled" for no name;
         // then Rename Group and Remove Tab from Group.
-        let grouped = TabCtx { group: Some("G1".into()), groups: vec![("G1".into(), "Build".into()), ("G2".into(), String::new())], ..ctx() };
+        let grouped = TabCtx { group: Some("G1".into()), groups: vec![("G1".into(), "Build".into(), false), ("G2".into(), String::new(), false)], ..ctx() };
         let menu = tab_menu(&grouped);
         let Entry::Submenu { entries, .. } = find(&menu, "Add Tab to Group") else { panic!() };
         assert_eq!(labels(entries), ["New Group\u{2026}", "-", "Build", "Untitled"]);
@@ -263,7 +290,7 @@ mod tests {
         assert!(matches!(&entries[3], Entry::Item { checked: Some(false), .. }));
         let l = labels(&menu);
         let at = l.iter().position(|x| x == "Add Tab to Group").unwrap();
-        assert_eq!(&l[at + 1..at + 3], ["Rename Group\u{2026}", "Remove Tab from Group"]);
+        assert_eq!(&l[at + 1..at + 4], ["Move Tab to New Sub-group\u{2026}", "Rename Group\u{2026}", "Remove Tab from Group"]);
 
         // Lock Layout disables what changes the tabs (Close Tab too, `PT:13836`).
         let menu = tab_menu(&TabCtx { layout_locked: true, ..ctx() });
@@ -322,5 +349,45 @@ mod tests {
         assert_eq!(labels(&group_menu("g", false, false, true)).last().unwrap(), "Close Tabs Below");
         assert_eq!(parse("tab-group-menu:collapse:g"), Some(("collapse".into(), "g".into())));
         assert_eq!(parse("tab-overflow:3"), None);
+    }
+
+    #[test]
+    fn the_menu_has_move_tab_to_new_subgroup() {
+        let top = TabCtx {
+            group: Some("P".into()),
+            in_subgroup: false,
+            groups: vec![("P".into(), "Work".into(), false), ("S".into(), "Sub".into(), true)],
+            ..ctx()
+        };
+        let l = labels(&tab_menu(&top));
+        let at = l.iter().position(|x| x == "Add Tab to Group").unwrap();
+        assert_eq!(l[at + 1], "Move Tab to New Sub-group\u{2026}");
+        let top_menu = tab_menu(&top);
+        let Entry::Submenu { entries, .. } = find(&top_menu, "Add Tab to Group") else { panic!() };
+        assert_eq!(labels(entries), ["New Group\u{2026}", "-", "Work", "  Sub"]);
+
+        // Already in a sub-group or ungrouped: no Move Tab to New Sub-group.
+        let sub = TabCtx { group: Some("S".into()), in_subgroup: true, ..top.clone() };
+        assert!(!labels(&tab_menu(&sub)).contains(&"Move Tab to New Sub-group\u{2026}".to_string()));
+        assert!(!labels(&tab_menu(&ctx())).contains(&"Move Tab to New Sub-group\u{2026}".to_string()));
+    }
+
+    #[test]
+    fn group_menu_moves_in_and_out() {
+        let targets = vec![("P".into(), "Work".into()), ("Q".into(), String::new())];
+        let menu = group_menu_with_nesting("S", false, false, false, &targets, true);
+        let l = labels(&menu);
+        let after = l.iter().position(|x| x == "Move Group to New Window").unwrap();
+        assert_eq!(l[after + 1], "Move Group Into");
+        assert_eq!(l[after + 2], "Move Group Out of Parent Group");
+        let Entry::Submenu { entries, .. } = find(&menu, "Move Group Into") else { panic!() };
+        assert_eq!(labels(entries), ["Work", "Unnamed Group"]);
+        assert_eq!(parse("tab-group-menu:move-into:S:P"), Some(("move-into".into(), "S:P".into())));
+        assert_eq!(parse("tab-group-menu:move-out:S"), Some(("move-out".into(), "S".into())));
+
+        // Top-level group with no targets: neither item appears.
+        let plain = group_menu_with_nesting("P", false, false, false, &[], false);
+        assert!(!labels(&plain).contains(&"Move Group Into".to_string()));
+        assert!(!labels(&plain).contains(&"Move Group Out of Parent Group".to_string()));
     }
 }

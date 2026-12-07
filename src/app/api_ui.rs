@@ -1120,6 +1120,7 @@ impl App {
             tmux_window: tmux.as_ref().map_or_else(|| "-1".to_string(), |(_, w)| w.to_string()),
             tmux_connection: tmux.map(|(client, _)| client),
             minimized,
+            group: tab.group.clone(),
         }
     }
 

@@ -18,6 +18,7 @@ pub fn open_list(session: u32, w: u32, h: u32, detailed_format: &str) -> Vec<Str
         format!("show -v -q -t ${s} @per_window_settings"),
         format!("show -v -q -t ${s} @per_tab_settings"),
         format!("show -v -q -t ${s} @tab_groups"),
+        format!("show -v -q -t ${s} @tab_group_parents"),
         format!("show -v -q -t ${s} @origins"),
         format!("show -v -q -t ${s} @hotkeys"),
         format!("show -v -q -t ${s} @tab_colors"),
@@ -395,9 +396,9 @@ mod tests {
         let l = open_list(3, 1, 30, &f);
         assert_eq!(l[0], "show -v -q -t $3 @iterm2_id");
         assert_eq!(l[1], "refresh-client -C 2,30", "at least 2x2");
-        assert_eq!(&l[2..11], ["show -v -q -t $3 @hidden", "show -v -q -t $3 @buried_indexes", "show -v -q -t $3 @affinities", "show -v -q -t $3 @per_window_settings", "show -v -q -t $3 @per_tab_settings", "show -v -q -t $3 @tab_groups", "show -v -q -t $3 @origins", "show -v -q -t $3 @hotkeys", "show -v -q -t $3 @tab_colors"]);
-        assert_eq!(l[11], "list-sessions -F \"#{session_id} #{session_name}\"");
-        assert_eq!(l[12], format!("list-windows -F {f}"));
+        assert_eq!(&l[2..12], ["show -v -q -t $3 @hidden", "show -v -q -t $3 @buried_indexes", "show -v -q -t $3 @affinities", "show -v -q -t $3 @per_window_settings", "show -v -q -t $3 @per_tab_settings", "show -v -q -t $3 @tab_groups", "show -v -q -t $3 @tab_group_parents", "show -v -q -t $3 @origins", "show -v -q -t $3 @hotkeys", "show -v -q -t $3 @tab_colors"]);
+        assert_eq!(l[12], "list-sessions -F \"#{session_id} #{session_name}\"");
+        assert_eq!(l[13], format!("list-windows -F {f}"));
         assert_eq!((client_height(24, true, Some(2.91)), client_height(24, true, Some(3.4)), client_height(24, false, Some(2.9))), (25, 24, 24));
     }
 

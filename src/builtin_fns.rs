@@ -53,7 +53,7 @@ const fn m(on: On, name: &'static str, args: &'static [(&'static str, Ty)], opti
 /// The ported built-ins (`BIF:164-183`, `PS:815`, `PTYTab.m:335`, and the objects'
 /// `objectMethodRegistry`). The session id default is `iTermVariableKeySessionID` ("id"),
 /// the tab id's `iTermVariableKeyTabID` ("id").
-static CATALOG: [Builtin; 35] = [
+static CATALOG: [Builtin; 36] = [
     f("add_clipping", &[("type", Ty::Str), ("title", Ty::Str), ("detail", Ty::Str)], &[], &[("session", "id")], Some("[add_clipping]")),
     f("archive_clippings", &[], &[], &[("session", "id")], Some("[archive_clippings]")),
     f("delete_clipping", &[("id", Ty::Str)], &[], &[("session", "id")], Some("[delete_clipping]")),
@@ -110,6 +110,7 @@ static CATALOG: [Builtin; 35] = [
     // The session showing a tmux pane (`SetStatusBuiltInFunction.swift`, app context). An empty
     // origin is this computer; it names no conductor, since Termurion has none.
     f("session_id_for_tmux_pane", &[("socket_path", Ty::Str), ("server_pid", Ty::Num), ("pane", Ty::Num), ("origin", Ty::Str)], &[], &[], None),
+    f("set_tab_group_parent", &[("group_id", Ty::Str), ("parent_group_id", Ty::Str)], &[], &[], Some("[set_tab_group_parent]")),
     f("set_workgroup_member_variable", &[("session_id", Ty::Str), ("name", Ty::Str), ("variable", Ty::Str), ("json_value", Ty::Str)], &[], &[], Some("[set_workgroup_member_variable]")),
     m(On::Session, "set_name", &[("name", Ty::Str)], &[], Some("[set_name]")),
     m(On::Session, "run_tmux_command", &[("command", Ty::Str)], &[], Some("[run_tmux_command]")),
@@ -771,6 +772,7 @@ mod tests {
             "move_session_beside",
             "interpolate",
             "session_id_for_tmux_pane",
+            "set_tab_group_parent",
             "set_workgroup_member_variable",
         ]
         .into_iter()
@@ -1002,7 +1004,7 @@ mod tests {
         let b = find(On::Session, "iterm2.get_time_offset()").expect("get_time_offset");
         assert!(b.args.is_empty() && b.placeholder.is_none() && b.defaults.is_empty());
         assert!(find(On::Function, "iterm2.get_time_offset()").is_none(), "a session method");
-        assert_eq!(catalog().len(), 35);
+        assert_eq!(catalog().len(), 36);
     }
 
     #[test]

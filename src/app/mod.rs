@@ -4004,7 +4004,7 @@ impl App {
         let rects = tab_position::rects_from_cells(&cells, cells.len(), (bar.x, bar.y), self.bar_offset(), self.scale(), self.tab_bar.vertical);
         let chips: Vec<(Rect, String, std::ops::Range<usize>, bool)> =
             self.tab_bar.chips.iter().zip(&self.tab_bar.chip_texts).zip(rects).map(|(((id, _), t), r)| (r, id.clone(), t.run.clone(), t.collapsed)).collect();
-        let hidden: Vec<bool> = self.tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.collapsed)).collect();
+        let hidden: Vec<bool> = self.tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.hidden())).collect();
         crate::tab_drag::pills(&chips, &hidden, dragged)
     }
 
@@ -4025,6 +4025,7 @@ impl App {
     /// hidden.
     fn tab_inputs(&self, looks: &[scene::TabLook]) -> Vec<tab_layout::TabInput> {
         let ids: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str()).filter(|g| !g.is_empty())).collect();
+        let top_ids: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().filter(|g| !g.id.is_empty()).map(|g| g.top_level_id())).collect();
         looks
             .iter()
             .enumerate()
@@ -4032,7 +4033,28 @@ impl App {
                 let group = self.tabs.get(i).and_then(|t| t.group.as_ref()).filter(|g| !g.id.is_empty()).map(|g| {
                     let first = i == 0 || ids[i - 1] != ids[i];
                     let count = ids[i..].iter().take_while(|x| **x == ids[i]).count() + ids[..i].iter().rev().take_while(|x| **x == ids[i]).count();
-                    tab_layout::ChipInput { id: g.id.clone(), name: g.name.clone(), collapsed: g.collapsed, count, first }
+                    let parent = g.parent.as_ref().map(|p| {
+                        let p_first = i == 0 || top_ids[i - 1] != Some(p.id.as_str());
+                        let p_count = top_ids[i..].iter().take_while(|x| **x == Some(p.id.as_str())).count()
+                            + top_ids[..i].iter().rev().take_while(|x| **x == Some(p.id.as_str())).count();
+                        tab_layout::ParentChipInput {
+                            id: p.id.clone(),
+                            name: p.name.clone(),
+                            color: p.color,
+                            collapsed: p.collapsed,
+                            count: p_count,
+                            first: p_first,
+                        }
+                    });
+                    tab_layout::ChipInput {
+                        id: g.id.clone(),
+                        name: g.name.clone(),
+                        color: g.color,
+                        collapsed: g.collapsed,
+                        count,
+                        first,
+                        parent,
+                    }
                 });
                 tab_layout::TabInput {
                     title: l.title.clone(),
@@ -4041,7 +4063,7 @@ impl App {
                     processing: l.processing || l.paused_indicator,
                     number: l.number,
                     pinned: l.pinned,
-                    hidden: group.as_ref().is_some_and(|g| g.collapsed),
+                    hidden: self.tabs.get(i).and_then(|t| t.group.as_ref()).is_some_and(|g| g.hidden()),
                     group,
                     graphic: l.icon_image.is_some(),
                     letter: match &l.icon_image {
@@ -4570,6 +4592,7 @@ impl App {
             s.font = crate::tab_theme::font_pt(self.resolved_style());
         }
         s.height = self.theme_bar_height(self.compact_window(), self.tab_position(), s.height);
+        s.minimal = self.tab_style() == crate::tab_theme::TabStyle::Minimal;
         s
     }
 

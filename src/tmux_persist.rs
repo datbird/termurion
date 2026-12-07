@@ -260,6 +260,7 @@ pub fn option_command(session: u32, name: &str, plain: &str) -> String {
         "@tab_colors" => ("t_", true),
         "@hotkeys" => ("h_", true),
         "@tab_groups" => ("g_", false),
+        "@tab_group_parents" => ("p_", false),
         _ => ("", false),
     };
     let text = if escape { escape_quotes(plain) } else { plain.to_string() };
@@ -370,6 +371,121 @@ pub fn confine_groups(members: &std::collections::BTreeMap<u32, GroupMember>, ke
                     out.remove(w);
                 }
             }
+        }
+    }
+    out
+}
+
+/// `@tab_group_parents` (plain): JSON mapping each sub-group id to its parent's definition
+/// (`{"<sub-group id>": {"id": "<parent id>", ...}}`). Empty when no group has a parent.
+pub fn tab_group_parents_value(parents: &std::collections::BTreeMap<String, GroupMember>) -> String {
+    use serde_json::Value;
+    use std::collections::BTreeMap;
+    if parents.is_empty() {
+        return String::new();
+    }
+    let mut root: BTreeMap<String, Value> = BTreeMap::new();
+    for (sub_id, p) in parents {
+        let mut g: BTreeMap<String, Value> = BTreeMap::new();
+        g.insert("id".into(), Value::String(p.id.clone()));
+        g.insert("collapsed".into(), Value::Bool(p.collapsed));
+        if let Some(n) = &p.name {
+            g.insert("name".into(), Value::String(n.clone()));
+        }
+        if let Some((r, gr, b)) = p.color {
+            g.insert("color".into(), Value::String(format!("#{r:02x}{gr:02x}{b:02x}")));
+        }
+        root.insert(sub_id.clone(), serde_json::to_value(g).unwrap_or(Value::Null));
+    }
+    serde_json::to_string(&root).unwrap_or_default()
+}
+
+/// `@tab_group_parents` back to `sub-group id -> parent GroupMember`. Malformed entries or
+/// self-referential ids are skipped.
+pub fn parse_tab_group_parents(value: &str) -> std::collections::BTreeMap<String, GroupMember> {
+    let text = crate::tmux_windows::decode_option(value, "p_");
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(&text) else { return out };
+    for (sub_id, v) in root {
+        let serde_json::Value::Object(def) = v else { continue };
+        let Some(pid) = def.get("id").and_then(|s| s.as_str()).filter(|pid| *pid != sub_id) else { continue };
+        out.insert(
+            sub_id,
+            GroupMember {
+                id: pid.to_string(),
+                name: def.get("name").and_then(|n| n.as_str()).map(str::to_string),
+                color: def.get("color").and_then(|c| c.as_str()).and_then(parse_hex_color),
+                collapsed: def.get("collapsed").and_then(|c| c.as_bool()).unwrap_or(false),
+            },
+        );
+    }
+    out
+}
+
+/// Keeps only parents of sub-groups referenced by `members` and drops any two-level nesting
+/// (`parentsByPruning:toGroupsOfMemberships:`, `iTermTmuxTabGroups.swift`).
+pub fn prune_parents(
+    parents: &std::collections::BTreeMap<String, GroupMember>,
+    members: &std::collections::BTreeMap<u32, GroupMember>,
+) -> std::collections::BTreeMap<String, GroupMember> {
+    let referenced: BTreeSet<&str> = members.values().map(|m| m.id.as_str()).collect();
+    parents
+        .iter()
+        .filter(|(sub_id, p)| referenced.contains(sub_id.as_str()) && !parents.contains_key(&p.id))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
+/// A parent with direct members also has a definition in `@tab_groups`, which is the authority
+/// (lowest window id wins).
+pub fn adopt_parent_definitions(
+    parents: &std::collections::BTreeMap<String, GroupMember>,
+    members: &std::collections::BTreeMap<u32, GroupMember>,
+) -> std::collections::BTreeMap<String, GroupMember> {
+    let mut defs: std::collections::BTreeMap<&str, &GroupMember> = std::collections::BTreeMap::new();
+    for m in members.values() {
+        defs.entry(m.id.as_str()).or_insert(m);
+    }
+    parents
+        .iter()
+        .map(|(sub_id, p)| (sub_id.clone(), defs.get(p.id.as_str()).copied().unwrap_or(p).clone()))
+        .collect()
+}
+
+/// Confines each parent group to a single Termurion window (direct members win; otherwise most
+/// sub-group members, tie-broken by lowest window id). Sub-groups in other windows lose their
+/// parent (`parentsByConfiningEachParentToOneWindow:`).
+pub fn confine_parents(
+    parents: &std::collections::BTreeMap<String, GroupMember>,
+    members: &std::collections::BTreeMap<u32, GroupMember>,
+    key: impl Fn(u32) -> Option<String>,
+) -> std::collections::BTreeMap<String, GroupMember> {
+    use std::collections::BTreeMap;
+    let mut direct_owners: BTreeMap<&str, String> = BTreeMap::new();
+    let mut placement: BTreeMap<&str, BTreeMap<String, Vec<u32>>> = BTreeMap::new();
+    for (w, m) in members {
+        let Some(k) = key(*w) else { continue };
+        if let Some(p) = parents.get(&m.id) {
+            placement.entry(p.id.as_str()).or_default().entry(k).or_default().push(*w);
+        } else {
+            direct_owners.insert(m.id.as_str(), k);
+        }
+    }
+    let mut owners = direct_owners;
+    for (pid, windows) in &placement {
+        if !owners.contains_key(pid)
+            && let Some((owner, _)) = windows.iter().max_by(|a, b| a.1.len().cmp(&b.1.len()).then_with(|| b.1.iter().min().cmp(&a.1.iter().min())))
+        {
+            owners.insert(pid, owner.clone());
+        }
+    }
+    let mut out = parents.clone();
+    for (w, m) in members {
+        if let (Some(p), Some(k)) = (parents.get(&m.id), key(*w))
+            && let Some(owner) = owners.get(p.id.as_str())
+            && k != *owner
+        {
+            out.remove(&m.id);
         }
     }
     out
@@ -595,5 +711,25 @@ mod tests {
         assert!(parse_hotkeys(&hexed("h_", &"x".repeat(5000))).is_empty(), "so is a hex value that decodes to over 4 KiB");
         assert!(parse_hotkeys(&format!("1=1,2,{},x", "a".repeat(65))).is_empty(), "text is capped per entry");
         assert!(parse_hotkeys("x=1,2,3,4 =1,2,3,4 5= 6=1,2,3").is_empty(), "malformed entries are skipped");
+    }
+
+    #[test]
+    fn tab_group_parents_round_trip_and_confine() {
+        use std::collections::BTreeMap;
+        let p = GroupMember { id: "P".into(), name: Some("Parent".into()), color: Some((0, 122, 255)), collapsed: false };
+        let s = GroupMember { id: "S".into(), name: Some("Sub".into()), color: Some((52, 199, 89)), collapsed: true };
+        let parents = BTreeMap::from([("S".into(), p.clone())]);
+        let enc = tab_group_parents_value(&parents);
+        let cmd = option_command(1, "@tab_group_parents", &enc);
+        let hex = cmd.split('"').nth(1).unwrap();
+        assert!(hex.starts_with("p_"));
+        assert_eq!(parse_tab_group_parents(hex), parents);
+
+        // Adopt definition from direct member and prune deeper nesting.
+        let p_newer = GroupMember { id: "P".into(), name: Some("NewName".into()), color: Some((255, 59, 48)), collapsed: true };
+        let members = BTreeMap::from([(1, p_newer.clone()), (2, s.clone())]);
+        assert_eq!(adopt_parent_definitions(&parents, &members)["S"], p_newer);
+        let two_deep = BTreeMap::from([("P".into(), GroupMember { id: "R".into(), name: None, color: None, collapsed: false }), ("S".into(), p)]);
+        assert!(!prune_parents(&two_deep, &members).contains_key("S"));
     }
 }

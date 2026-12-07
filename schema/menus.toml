@@ -2055,6 +2055,11 @@ selector = "addTabToNewGroupAction:"
 identifier = "Add Tab to New Group"
 
 [[item]]
+path = ["Window", "Tab", "Move Tab to New Sub-group..."]
+selector = "addTabToNewSubgroupAction:"
+identifier = "Move Tab to New Sub-group"
+
+[[item]]
 path = ["Window", "Tab", "Remove Tab from Group"]
 selector = "removeTabFromGroupAction:"
 identifier = "Remove Tab from Group"

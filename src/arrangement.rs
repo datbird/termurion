@@ -249,6 +249,10 @@ pub const GROUP_ID: &str = "Tab Group ID";
 pub const GROUP_NAME: &str = "Tab Group Name";
 pub const GROUP_COLOR: &str = "Tab Group Color";
 pub const GROUP_COLLAPSED: &str = "Tab Group Collapsed";
+pub const GROUP_PARENT_ID: &str = "Tab Group Parent ID";
+pub const GROUP_PARENT_NAME: &str = "Tab Group Parent Name";
+pub const GROUP_PARENT_COLOR: &str = "Tab Group Parent Color";
+pub const GROUP_PARENT_COLLAPSED: &str = "Tab Group Parent Collapsed";
 
 /// A tab table: its `Root`, whether it is the selected tab, its Edit Tab Title text, and
 /// whether it is pinned and its group (`TAB:3973-3984`).
@@ -265,8 +269,25 @@ pub fn tab(root: Value, active: bool, title: Option<&str>, pinned: bool, group: 
         t.insert(GROUP_NAME.into(), Value::String(g.name.clone()));
         t.insert(GROUP_COLOR.into(), color_dict(g.color));
         t.insert(GROUP_COLLAPSED.into(), Value::Boolean(g.collapsed));
+        if let Some(p) = &g.parent {
+            t.insert(GROUP_PARENT_ID.into(), Value::String(p.id.clone()));
+            t.insert(GROUP_PARENT_NAME.into(), Value::String(p.name.clone()));
+            t.insert(GROUP_PARENT_COLOR.into(), color_dict(p.color));
+            t.insert(GROUP_PARENT_COLLAPSED.into(), Value::Boolean(p.collapsed));
+        }
     }
     Value::Table(t)
+}
+
+/// Strips the four `Tab Group Parent *` keys from a tab arrangement table (used when saving a
+/// sub-group alone as a window arrangement).
+pub fn arrangement_removing_parent(v: &Value) -> Value {
+    let Some(t) = v.as_table() else { return v.clone() };
+    let mut out = t.clone();
+    for k in [GROUP_PARENT_ID, GROUP_PARENT_NAME, GROUP_PARENT_COLOR, GROUP_PARENT_COLLAPSED] {
+        out.remove(k);
+    }
+    Value::Table(out)
 }
 
 /// A tab table's pinned flag and group (`TAB:3631-3638`). A group with no name reads "" and
@@ -274,11 +295,20 @@ pub fn tab(root: Value, active: bool, title: Option<&str>, pinned: bool, group: 
 /// (`PT:9036-9038`); an empty id is no group.
 pub fn tab_pin_group(t: &Value) -> (bool, Option<crate::tab_groups::TabGroup>) {
     let pinned = t.get(PINNED).and_then(|v| v.as_bool()).unwrap_or(false);
-    let group = t.get(GROUP_ID).and_then(|v| v.as_str()).filter(|id| !id.is_empty()).map(|id| crate::tab_groups::TabGroup {
-        id: id.to_string(),
-        name: t.get(GROUP_NAME).and_then(|v| v.as_str()).unwrap_or("").to_string(),
-        color: t.get(GROUP_COLOR).and_then(color_of_dict).unwrap_or(crate::tab_groups::PALETTE[0]),
-        collapsed: t.get(GROUP_COLLAPSED).and_then(|v| v.as_bool()).unwrap_or(false),
+    let group = t.get(GROUP_ID).and_then(|v| v.as_str()).filter(|id| !id.is_empty()).map(|id| {
+        let parent = t.get(GROUP_PARENT_ID).and_then(|v| v.as_str()).filter(|pid| !pid.is_empty()).map(|pid| crate::tab_groups::ParentGroup {
+            id: pid.to_string(),
+            name: t.get(GROUP_PARENT_NAME).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            color: t.get(GROUP_PARENT_COLOR).and_then(color_of_dict).unwrap_or(crate::tab_groups::PALETTE[0]),
+            collapsed: t.get(GROUP_PARENT_COLLAPSED).and_then(|v| v.as_bool()).unwrap_or(false),
+        });
+        crate::tab_groups::TabGroup {
+            id: id.to_string(),
+            name: t.get(GROUP_NAME).and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            color: t.get(GROUP_COLOR).and_then(color_of_dict).unwrap_or(crate::tab_groups::PALETTE[0]),
+            collapsed: t.get(GROUP_COLLAPSED).and_then(|v| v.as_bool()).unwrap_or(false),
+            parent,
+        }
     });
     (pinned, group)
 }
@@ -1370,7 +1400,7 @@ mod tests {
     fn tab_keeps_pin_and_group() {
         use crate::tab_groups::{TabGroup, PALETTE};
         let root = || node(&Tree::Leaf(s("a")), 800.0, 600.0);
-        let g = TabGroup { id: "G-1".into(), name: "Build".into(), color: PALETTE[0], collapsed: true };
+        let g = TabGroup { id: "G-1".into(), name: "Build".into(), color: PALETTE[0], collapsed: true, parent: None };
         let t = tab(root(), true, None, true, Some(&g));
         assert_eq!(t.get(PINNED).and_then(|v| v.as_bool()), Some(true));
         assert_eq!(t.get(GROUP_ID).and_then(|v| v.as_str()), Some("G-1"));
@@ -1400,9 +1430,28 @@ mod tests {
         // iTerm2's `tabGroupsInWindow` fallback: no name reads "", no color systemBlueColor.
         let mut bare = Table::new();
         bare.insert(GROUP_ID.into(), Value::String("G-2".into()));
-        let want = TabGroup { id: "G-2".into(), name: String::new(), color: PALETTE[0], collapsed: false };
+        let want = TabGroup { id: "G-2".into(), name: String::new(), color: PALETTE[0], collapsed: false, parent: None };
         assert_eq!(tab_pin_group(&Value::Table(bare)), (false, Some(want)));
         assert_eq!(color_of_dict(&color_dict(crate::palette::rgb(0x50, 0xaf, 0xbc))), Some(crate::palette::rgb(0x50, 0xaf, 0xbc)));
+    }
+
+    #[test]
+    fn tab_keeps_parent_group_and_strips_on_demand() {
+        use crate::tab_groups::{ParentGroup, TabGroup, PALETTE};
+        let root = || node(&Tree::Leaf(s("a")), 800.0, 600.0);
+        let parent = ParentGroup { id: "P-1".into(), name: "Parent".into(), color: PALETTE[2], collapsed: true };
+        let g = TabGroup { id: "S-1".into(), name: "Sub".into(), color: PALETTE[1], collapsed: false, parent: Some(parent) };
+        let t = tab(root(), false, None, false, Some(&g));
+        assert_eq!(t.get(GROUP_PARENT_ID).and_then(|v| v.as_str()), Some("P-1"));
+        assert_eq!(t.get(GROUP_PARENT_NAME).and_then(|v| v.as_str()), Some("Parent"));
+        assert_eq!(t.get(GROUP_PARENT_COLLAPSED).and_then(|v| v.as_bool()), Some(true));
+        assert!(t.get(GROUP_PARENT_COLOR).is_some());
+        assert_eq!(tab_pin_group(&t), (false, Some(g)));
+        let stripped = arrangement_removing_parent(&t);
+        for k in [GROUP_PARENT_ID, GROUP_PARENT_NAME, GROUP_PARENT_COLOR, GROUP_PARENT_COLLAPSED] {
+            assert!(stripped.get(k).is_none(), "{k} should be stripped");
+        }
+        assert_eq!(tab_pin_group(&stripped).1.and_then(|g| g.parent), None);
     }
 
     #[test]

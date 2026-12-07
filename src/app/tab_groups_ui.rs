@@ -17,31 +17,39 @@ use std::path::Path;
 pub(super) enum GroupPrompt {
     /// Add Tab to New Group for the tab (id) of the window.
     New { window: WindowId, tab: u64 },
+    /// Move Tab to New Sub-group for the tab (id) of the window.
+    NewSubgroup { window: WindowId, tab: u64 },
     /// Rename Group for the group (id) of the window.
     Rename { window: WindowId, group: String },
 }
 
 impl App {
+    /// Invalidates the retained tab-bar GPU scene so group/parent changes redraw cleanly.
+    pub(super) fn invalidate_tab_bar_scene(&mut self) {
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.scene.invalidate();
+        }
+    }
+
     /// Pin Tab or Unpin Tab for the tab `tab` (its id). A tmux tab never pins. A grouped tab
-    /// pins or unpins its whole group, refused whole when any member is a tmux tab, so the
-    /// group never straddles the pinned boundary. Each tab whose state changes moves as a
-    /// lone tab does, to one past the last pinned tab, and the order settles after each move
-    /// (`tab_groups::apply_pin`, `PTS:372-392`).
+    /// pins or unpins its whole top-level group (including sub-groups), refused whole when any
+    /// member is a tmux tab, so the group never straddles the pinned boundary (`tab_groups::apply_pin`,
+    /// `PTS:372-392`).
     pub(super) fn toggle_pin(&mut self, tab: u64) {
         let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
         if self.tmux_of(self.tabs[at].focused()).is_some() || !self.layout_allowed(LayoutOp::ReorderTab) {
             return;
         }
         let pinned = !self.tabs[at].pinned;
-        let members: Vec<usize> = match self.tabs[at].group.as_ref().map(|g| g.id.clone()).filter(|g| !g.is_empty()) {
-            Some(gid) => (0..self.tabs.len()).filter(|&i| self.tabs[i].group.as_ref().is_some_and(|g| g.id == gid)).collect(),
+        let members: Vec<usize> = match self.tabs[at].group.as_ref().filter(|g| !g.id.is_empty()).map(|g| g.top_level_id().to_string()) {
+            Some(gid) => self.members(&gid),
             None => vec![at],
         };
         if members.iter().any(|&i| self.tmux_of(self.tabs[i].focused()).is_some()) {
             return;
         }
         let order = {
-            let groups: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str())).collect();
+            let groups: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.top_level_id())).collect();
             let flags: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
             tab_groups::apply_pin(&groups, &flags, &members, pinned)
         };
@@ -51,6 +59,7 @@ impl App {
         self.apply_order(&order);
         self.settle_tabs();
         self.tmux_reorder();
+        self.invalidate_tab_bar_scene();
         self.relayout();
         self.redraw();
     }
@@ -74,18 +83,18 @@ impl App {
     }
 
     /// Move Tab Left (`offset` -1) or Right (+1) for the selected tab, one step by
-    /// `tab_groups::single_tab_move`: inside a group it moves within, at a group's edge it
-    /// leaves the group in place, next to a group an ungrouped tab joins it in place, and
-    /// the ends wrap. The order then settles, which keeps the tab in its pinned or unpinned
-    /// zone (`PT applyTabOrder:`). Lock Layout refuses.
+    /// `tab_groups::nested_single_tab_move` (or `single_tab_move` when unnested). Lock Layout refuses.
     pub(super) fn move_active_tab(&mut self, offset: i32) {
         if self.tabs.len() < 2 || !self.layout_allowed(LayoutOp::ReorderTab) {
             return;
         }
         let step = {
-            let order: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str())).collect();
+            let groups: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str())).collect();
+            let parents: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().and_then(|g| g.parent_id())).collect();
+            let order: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.top_level_id())).collect();
             let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
-            tab_groups::single_tab_move(&order, &pinned, self.active, offset)
+            tab_groups::nested_single_tab_move(&groups, &parents, self.active, offset)
+                .unwrap_or_else(|| tab_groups::single_tab_move(&order, &pinned, self.active, offset))
         };
         if step.changes_membership {
             self.set_tab_group(self.active, step.new_group);
@@ -94,33 +103,53 @@ impl App {
         }
         self.settle_tabs();
         self.tmux_reorder();
+        self.invalidate_tab_bar_scene();
     }
 
-    /// The tabs take iTerm2's canonical order (`tab_groups::canonical_order`: pinned tabs
-    /// first, each group's members together), keeping the selected tab by id
-    /// (`PT enforceTabGroupContiguityInvariant`), then each group one collapsed state, never
-    /// the selected tab's (`tab_groups::normalized_collapsed`,
-    /// `PT normalizeTabGroupCollapsedState`). Every path that inserts or moves a tab ends
-    /// here. True when the order changed.
+    /// Repairs nesting deeper than 1 level in this window (`tab_groups::nesting_depth_repairs`),
+    /// returning true if any tab changed.
+    pub(super) fn repair_nesting_depth(&mut self) -> bool {
+        let repairs = {
+            let groups = self.group_order();
+            let parents = self.parent_order();
+            tab_groups::nesting_depth_repairs(&groups, &parents)
+        };
+        if repairs.is_empty() {
+            return false;
+        }
+        for repair in repairs {
+            for t in &mut self.tabs {
+                if let Some(g) = t.group.as_mut().filter(|g| g.id == repair.group_id) {
+                    if repair.new_parent_id.is_none() {
+                        g.clear_parent();
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// The tabs take iTerm2's canonical order (`tab_groups::canonical_order_nested`: pinned tabs
+    /// first, top-level groups together, sub-groups together inside parents), keeping the selected
+    /// tab by id, repairing >1 level nesting first, then normalizing definitions and collapsed states.
     pub(super) fn settle_tabs(&mut self) -> bool {
-        let (order, collapsed, active) = {
+        let repaired = self.repair_nesting_depth();
+        let order = {
+            let groups = self.group_order();
+            let parents = self.parent_order();
             let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
-            let flags: Vec<bool> = self.tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.collapsed)).collect();
-            settle_plan(&self.group_order(), &pinned, &flags, self.active)
+            tab_groups::canonical_order_nested(&groups, &parents, &pinned)
         };
         let moved = order.iter().enumerate().any(|(k, i)| k != *i);
         if moved {
             self.apply_order(&order);
         }
-        if !self.tabs.is_empty() {
-            self.active = active;
+        let mut groups: Vec<Option<TabGroup>> = self.tabs.iter().map(|t| t.group.clone()).collect();
+        tab_groups::normalize_tab_groups(&mut groups, self.active);
+        for (t, g) in self.tabs.iter_mut().zip(groups) {
+            t.group = g;
         }
-        for (t, c) in self.tabs.iter_mut().zip(collapsed) {
-            if let Some(g) = t.group.as_mut() {
-                g.collapsed = c;
-            }
-        }
-        moved
+        moved || repaired
     }
 
     /// The tabs take `order` (indices of the tabs as they are, each once), the selected tab
@@ -139,9 +168,20 @@ impl App {
         self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str()).filter(|g| !g.is_empty())).collect()
     }
 
-    /// The indices of the group's members, in tab order (`PT tabsInGroup:`).
+    /// Each tab's parent group id, in tab order (None when top-level or ungrouped).
+    pub(super) fn parent_order(&self) -> Vec<Option<&str>> {
+        self.tabs.iter().map(|t| t.group.as_ref().and_then(|g| g.parent_id())).collect()
+    }
+
+    /// The indices of every tab in `group` (direct members and any sub-groups whose parent is `group`).
     pub(super) fn members(&self, group: &str) -> Vec<usize> {
-        (0..self.tabs.len()).filter(|&i| self.tabs[i].group.as_ref().is_some_and(|g| g.id == group)).collect()
+        (0..self.tabs.len()).filter(|&i| self.tabs[i].group.as_ref().is_some_and(|g| g.is_in(group))).collect()
+    }
+
+    /// True if collapsing `group` would hide every tab in the window.
+    fn is_whole_window_group(&self, group: &str) -> bool {
+        let members = self.members(group);
+        !members.is_empty() && members.len() == self.tabs.len()
     }
 
     /// The ids of the tabs at `indices`.
@@ -157,22 +197,21 @@ impl App {
         }
         // Every membership change passes through here, so tmux's copy of the groups stays current.
         self.tmux_groups_changed();
+        self.invalidate_tab_bar_scene();
         self.relayout();
         self.redraw();
     }
 
-    /// The selected tab's group expands when it is collapsed, so the selected tab never hides
-    /// (`PT expandTabGroupIfSelectedTabIsCollapsed`).
+    /// The selected tab's group (and any collapsed parent) expands so it never hides.
     pub(super) fn expand_selected_group(&mut self) {
         if expand_selected(&mut self.tabs, self.active) {
+            self.invalidate_tab_bar_scene();
             self.relayout();
             self.redraw();
         }
     }
 
-    /// Add Tab to New Group... (`PT addTab:toNewGroupWithDefaultName:`, `PT:8953-8967`): the
-    /// name window, seeded with the tab's label; OK makes the tab the sole member of a new
-    /// group with the palette's next color, Cancel does nothing.
+    /// Add Tab to New Group... (`PT addTab:toNewGroupWithDefaultName:`, `PT:8953-8967`).
     pub(super) fn add_tab_to_new_group(&mut self, event_loop: &ActiveEventLoop, tab: u64) {
         let Some(t) = self.tabs.iter().find(|t| t.id == tab) else { return };
         let look = self.tab_look(t);
@@ -181,11 +220,19 @@ impl App {
         self.open_group_prompt(event_loop, tab_groups::NEW_GROUP_TITLE, &name, GroupPrompt::New { window, tab });
     }
 
-    /// Rename Group... (`PT renameTabGroupWithID:`, `PT:9742-9760`): the name window, seeded
-    /// with the group's name; OK names every member.
+    /// Move Tab to New Sub-group... for `tab` already in a top-level group.
+    pub(super) fn add_tab_to_new_subgroup(&mut self, event_loop: &ActiveEventLoop, tab: u64) {
+        let Some(t) = self.tabs.iter().find(|t| t.id == tab && t.group.as_ref().is_some_and(|g| g.parent.is_none())) else { return };
+        let look = self.tab_look(t);
+        let name = tab_groups::default_name(&requests_ui::tab_label(&look.title, &look.subtitle));
+        let Some(window) = self.current_window() else { return };
+        self.open_group_prompt(event_loop, tab_groups::NEW_SUBGROUP_TITLE, &name, GroupPrompt::NewSubgroup { window, tab });
+    }
+
+    /// Rename Group... (`PT renameTabGroupWithID:`, `PT:9742-9760`): works for direct or parent groups.
     pub(super) fn rename_group(&mut self, event_loop: &ActiveEventLoop, group: &str) {
         let Some(&first) = self.members(group).first() else { return };
-        let name = self.tabs[first].group.as_ref().map(|g| g.name.clone()).unwrap_or_default();
+        let name = self.tabs[first].group.as_ref().and_then(|g| g.name_of(group)).unwrap_or("").to_string();
         let Some(window) = self.current_window() else { return };
         self.open_group_prompt(event_loop, tab_groups::RENAME_GROUP_TITLE, &name, GroupPrompt::Rename { window, group: group.to_string() });
     }
@@ -223,16 +270,22 @@ impl App {
                                 self.make_group(tab, name);
                             }
                         }
+                        GroupPrompt::NewSubgroup { window, tab } => {
+                            if self.enter(window) {
+                                self.make_subgroup(tab, name);
+                            }
+                        }
                         GroupPrompt::Rename { window, group } => {
                             if self.enter(window) {
                                 for i in self.members(&group) {
                                     if let Some(g) = self.tabs[i].group.as_mut() {
-                                        g.name = name.clone();
+                                        g.set_name(&group, name.clone());
                                     }
                                 }
                                 // Saved with the session, like every other group change.
                                 self.mark_state_dirty();
                                 self.tmux_groups_changed();
+                                self.invalidate_tab_bar_scene();
                                 self.redraw();
                             }
                         }
@@ -246,14 +299,60 @@ impl App {
         true
     }
 
-    /// The tab `tab` becomes the sole member of a new group named `name`, colored by the
-    /// number of groups the window has (`tab_groups::next_color`).
+    /// The tab `tab` becomes the sole member of a new group named `name`, colored to avoid its
+    /// neighbors (`tab_groups::choose_color`).
     fn make_group(&mut self, tab: u64, name: String) {
         let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
-        let count = tab_groups::groups_in_window(self.tabs.iter().map(|t| t.group.as_ref())).len();
-        self.tabs[at].group = Some(TabGroup { id: tab_groups::fresh_id(), name, color: tab_groups::next_color(count), collapsed: false });
+        let groups = tab_groups::groups_in_window(self.tabs.iter().map(|t| t.group.as_ref()));
+        let in_use: Vec<crate::palette::Rgb> = groups.iter().map(|g| g.color).collect();
+        let color = tab_groups::choose_color(&in_use, None, groups.len());
+        self.tabs[at].group = Some(TabGroup { id: tab_groups::fresh_id(), name, color, collapsed: false, parent: None });
         self.set_tab_group(at, self.tabs[at].group.as_ref().map(|g| g.id.clone()));
         self.group_changed();
+    }
+
+    /// The tab `tab` (currently in a top-level group) becomes the sole member of a new sub-group
+    /// nested under its current group, colored to differ from its parent (`tab_groups::choose_color`).
+    fn make_subgroup(&mut self, tab: u64, name: String) {
+        let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
+        let Some(current) = self.tabs[at].group.clone().filter(|g| g.parent.is_none()) else { return };
+        let parent = tab_groups::ParentGroup { id: current.id, name: current.name, color: current.color, collapsed: false };
+        let groups = tab_groups::groups_in_window(self.tabs.iter().map(|t| t.group.as_ref()));
+        let in_use: Vec<crate::palette::Rgb> = groups.iter().map(|g| g.color).collect();
+        let color = tab_groups::choose_color(&in_use, Some(parent.color), groups.len());
+        self.tabs[at].group = Some(TabGroup { id: tab_groups::fresh_id(), name, color, collapsed: false, parent: Some(parent) });
+        self.group_changed();
+    }
+
+    /// Reason moving `group` into `parent` is disallowed in this window, or None when allowed.
+    pub(super) fn reason_group_cannot_move_to_parent(&self, group: &str, parent: &str) -> Option<String> {
+        let groups = self.group_order();
+        let parents = self.parent_order();
+        tab_groups::nesting_refusal(group, Some(parent), &groups, &parents).map(|r| r.reason().to_string())
+    }
+
+    /// Moves `group` into `parent` (Some), or out to top-level (None).
+    pub(super) fn move_group_to_parent(&mut self, group: &str, parent: Option<&str>) {
+        let new_parent = match parent {
+            Some(pid) => {
+                if self.reason_group_cannot_move_to_parent(group, pid).is_some() {
+                    return;
+                }
+                let Some(p) = self.tabs.iter().find_map(|t| t.group.as_ref().and_then(|g| g.parent_def(pid))) else { return };
+                Some(p)
+            }
+            None => None,
+        };
+        let mut changed = false;
+        for t in &mut self.tabs {
+            if let Some(g) = t.group.as_mut().filter(|g| g.id == group) {
+                g.parent = new_parent.clone();
+                changed = true;
+            }
+        }
+        if changed {
+            self.group_changed();
+        }
     }
 
     /// Add Tab to Group > a group (`PT addTabToExistingGroup:`, `PT:8969-8984`): the tab
@@ -267,62 +366,73 @@ impl App {
         self.group_changed();
     }
 
-    /// Remove Tab from Group (`PT removeTabFromGroup:label:`, `PT:9048-9061`): the tab leaves
-    /// its group and lands just after it.
+    /// Remove Tab from Group (`PT removeTabFromGroup:label:`, `PT:9048-9061`): a tab in a
+    /// sub-group moves up into its parent group; a tab in a top-level group leaves groups.
     pub(super) fn remove_tab_from_group(&mut self, tab: u64) {
         let Some(at) = self.tabs.iter().position(|t| t.id == tab) else { return };
-        if self.tabs[at].group.is_none() {
+        let Some(parent_id) = self.tabs[at].group.as_ref().map(|g| g.parent.as_ref().map(|p| p.id.clone())) else {
             return;
-        }
-        self.set_tab_group(at, None);
+        };
+        self.set_tab_group(at, parent_id);
         self.group_changed();
     }
 
-    /// Remove All Tabs from Group (`PT ungroupTabGroup:`, `PT:9762-9769`).
+    /// Remove All Tabs from Group (`PT ungroupTabGroup:`, `PT:9762-9769`): a sub-group's tabs
+    /// move up into its parent; a top-level group ungroups all direct and sub-group tabs.
     pub(super) fn ungroup(&mut self, group: &str) {
         let members = self.members(group);
-        if members.is_empty() {
-            return;
-        }
+        let Some(&first) = members.first() else { return };
+        let parent_id = self.tabs[first].group.as_ref().filter(|g| g.id == group).and_then(|g| g.parent.as_ref().map(|p| p.id.clone()));
         for i in members {
-            self.set_tab_group(i, None);
+            self.set_tab_group(i, parent_id.clone());
         }
         self.group_changed();
     }
 
-    /// Group Color (`PT setTabGroupColor:forGroupID:`, `PT:9511-9523`): every member.
+    /// Group Color (`PT setTabGroupColor:forGroupID:`, `PT:9511-9523`): every member (or parent).
     pub(super) fn set_group_color(&mut self, group: &str, color: crate::palette::Rgb) {
         for i in self.members(group) {
             if let Some(g) = self.tabs[i].group.as_mut() {
-                g.color = color;
+                g.set_color(group, color);
             }
         }
         self.mark_state_dirty();
         self.tmux_groups_changed();
+        self.invalidate_tab_bar_scene();
         self.redraw();
     }
 
     /// Collapse Group (`PT collapseTabGroup:animated:`, `PT:9538-9593`): selection first
-    /// leaves the group (`collapse_plan`), then every member hides in the bar but stays in the
-    /// window. Refused silently for a group that is the whole window.
+    /// leaves the group, then every member (or nested child of a parent) hides in the bar.
+    /// Refused silently for a group that is the whole window.
     pub(super) fn collapse_group(&mut self, group: &str) {
-        let plan = {
-            let flags: Vec<bool> = self.tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.collapsed)).collect();
-            collapse_plan(&self.group_order(), &flags, self.active, group)
-        };
-        let Some((select, expand)) = plan else { return };
-        if let Some(g) = expand {
-            self.expand_group(&g);
+        let members = self.members(group);
+        if members.is_empty() || members.len() == self.tabs.len() {
+            return;
         }
-        if let Some(i) = select {
-            self.select_tab(i);
+        if members.contains(&self.active) {
+            let outside = (1..self.tabs.len())
+                .flat_map(|d| [self.active + d, self.active.saturating_sub(d)])
+                .find(|&i| i < self.tabs.len() && !members.contains(&i) && !self.tabs[i].group.as_ref().is_some_and(|g| g.hidden()));
+            if let Some(i) = outside {
+                self.select_tab(i);
+            } else if let Some(i) = (1..self.tabs.len())
+                .flat_map(|d| [self.active + d, self.active.saturating_sub(d)])
+                .find(|&i| i < self.tabs.len() && !members.contains(&i))
+            {
+                self.select_tab(i);
+                self.expand_selected_group();
+            } else {
+                return;
+            }
         }
         for i in self.members(group) {
             if let Some(g) = self.tabs[i].group.as_mut() {
-                g.collapsed = true;
+                g.set_collapsed(group, true);
             }
         }
         self.tmux_groups_changed();
+        self.invalidate_tab_bar_scene();
         self.relayout();
         self.redraw();
     }
@@ -331,13 +441,16 @@ impl App {
     pub(super) fn expand_group(&mut self, group: &str) {
         let mut changed = false;
         for i in self.members(group) {
-            if let Some(g) = self.tabs[i].group.as_mut().filter(|g| g.collapsed) {
-                g.collapsed = false;
+            if let Some(g) = self.tabs[i].group.as_mut()
+                && g.is_collapsed(group)
+            {
+                g.set_collapsed(group, false);
                 changed = true;
             }
         }
         if changed {
             self.tmux_groups_changed();
+            self.invalidate_tab_bar_scene();
             self.relayout();
             self.redraw();
         }
@@ -347,9 +460,9 @@ impl App {
     /// group expands, an expanded one collapses unless it is the whole window.
     pub(super) fn toggle_group_collapsed(&mut self, group: &str) {
         let Some(&first) = self.members(group).first() else { return };
-        if self.tabs[first].group.as_ref().is_some_and(|g| g.collapsed) {
+        if self.tabs[first].group.as_ref().is_some_and(|g| g.is_collapsed(group)) {
             self.expand_group(group);
-        } else if !tab_groups::whole_window(&self.group_order(), group) {
+        } else if !self.is_whole_window_group(group) {
             self.collapse_group(group);
         }
     }
@@ -357,7 +470,7 @@ impl App {
     /// Select Next Tab Group (`offset` 1) or Select Previous Tab Group (-1)
     /// (`PT selectTabGroupByOffset:`, `PT:2930-2950`).
     pub(super) fn select_tab_group(&mut self, offset: i32) {
-        if let Some(i) = tab_groups::select_by_offset(&self.group_order(), self.active, offset) {
+        if let Some(i) = tab_groups::select_by_offset_nested(&self.group_order(), &self.parent_order(), self.active, offset) {
             self.select_tab(i);
         }
     }
@@ -369,9 +482,9 @@ impl App {
     }
 
     /// The group menu's Close Other Tabs (`PT closeTabsOutsideGroup:`, `PT:9853-9862`): every
-    /// tab outside the group but the pinned ones.
+    /// tab outside the group (including sub-groups when invoked on parent) except pinned ones.
     pub(super) fn close_tabs_outside_group(&mut self, group: &str) {
-        let outside: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].group.as_ref().is_none_or(|g| g.id != group) && !self.tabs[i].pinned).collect();
+        let outside: Vec<usize> = (0..self.tabs.len()).filter(|&i| self.tabs[i].group.as_ref().is_none_or(|g| !g.is_in(group)) && !self.tabs[i].pinned).collect();
         let ids = self.tab_ids(&outside);
         self.close_tabs(ids, CloseTabs::Outside);
     }
@@ -464,17 +577,27 @@ impl App {
         }
         // Lock Layout beeps here; `take_group` keeps the selection, or moves it to the nearest
         // tab outside the group.
-        let Some((moving, _)) = self.take_group(group) else { return };
+        let Some((mut moving, _)) = self.take_group(group) else { return };
+        if moving.first().and_then(|t| t.group.as_ref()).is_some_and(|g| g.id == group && g.parent.is_some()) {
+            for t in &mut moving {
+                if let Some(g) = t.group.as_mut() {
+                    g.clear_parent();
+                }
+            }
+        }
         self.pending_windows.push(windows_ui::NewWindow::Tabs(moving));
         self.group_changed();
     }
 
     /// Save Group as Window Arrangement... (`PT saveTabGroupAsWindowArrangement:`,
-    /// `PT:9782-9796`): the arrangement name window, saving only the members.
+    /// `PT:9782-9796`): the arrangement name window, saving only the members (stripping parent
+    /// when saving a sub-group).
     pub(super) fn save_group_arrangement(&mut self, event_loop: &ActiveEventLoop, group: &str) {
-        let ids = self.tab_ids(&self.members(group));
+        let members = self.members(group);
+        let is_sub = members.first().and_then(|&i| self.tabs[i].group.as_ref()).is_some_and(|g| g.id == group && g.parent.is_some());
+        let ids = self.tab_ids(&members);
         let Some(window) = self.current_window().filter(|_| !ids.is_empty()) else { return };
-        self.open_save_arrangement_for(event_loop, arrange_ui::SaveWhat::Tabs(window, ids));
+        self.open_save_arrangement_for(event_loop, arrange_ui::SaveWhat::Tabs(window, ids, is_sub));
     }
 
     /// New Tab in Group (`PT newTabInGroup:`, `PT:14346-14357`): a new tab of the default
@@ -528,24 +651,42 @@ impl App {
         self.group_changed();
     }
 
-    /// Duplicate Group (`PT duplicateTabGroup:`, `PT:9798-9843`): each member is duplicated in
-    /// this window, the copies unpinned and in a new group named "<name> copy" with the
-    /// group's color, expanded; the order then settles, the copies after the group. Lock
-    /// Layout refuses.
+    /// Duplicate Group (`PT duplicateTabGroup:`, `PT:9798-9843`): duplicates a group (and
+    /// any nested sub-groups with fresh IDs) or a sub-group (staying inside its parent).
     pub(super) fn duplicate_group(&mut self, group: &str) {
         let members = self.members(group);
         let Some(first) = members.first().and_then(|&i| self.tabs[i].group.clone()) else { return };
         if !self.layout_allowed(LayoutOp::AddTab) {
             return;
         }
-        let copy = TabGroup { id: tab_groups::fresh_id(), name: tab_groups::copy_name(&first.name), color: first.color, collapsed: false };
+        let copy_id = tab_groups::fresh_id();
+        let is_sub = first.id == group && first.parent.is_some();
+        let top_name = first.name_of(group).unwrap_or("").to_string();
+        let top_color = first.color_of(group).unwrap_or(first.color);
+        let copy_name = tab_groups::copy_name(&top_name);
+        let mut sub_ids: std::collections::HashMap<String, String> = std::collections::HashMap::new();
         let mut last = None;
         for id in self.tab_ids(&members) {
             let Some(at) = self.tabs.iter().position(|t| t.id == id) else { continue };
+            let Some(orig) = self.tabs[at].group.clone() else { continue };
             let Some(made) = self.duplicate_here(at) else { continue };
+            let new_group = if is_sub {
+                TabGroup { id: copy_id.clone(), name: copy_name.clone(), color: top_color, collapsed: false, parent: orig.parent.clone() }
+            } else if orig.id == group {
+                TabGroup { id: copy_id.clone(), name: copy_name.clone(), color: top_color, collapsed: false, parent: None }
+            } else {
+                let sid = sub_ids.entry(orig.id.clone()).or_insert_with(tab_groups::fresh_id).clone();
+                TabGroup {
+                    id: sid,
+                    name: orig.name,
+                    color: orig.color,
+                    collapsed: false,
+                    parent: Some(tab_groups::ParentGroup { id: copy_id.clone(), name: copy_name.clone(), color: top_color, collapsed: false }),
+                }
+            };
             if let Some(t) = self.tabs.iter_mut().find(|t| t.id == made) {
                 t.pinned = false;
-                t.group = Some(copy.clone());
+                t.group = Some(new_group);
             }
             last = Some(made);
         }
@@ -586,7 +727,10 @@ impl App {
         let html = self.globals.bool("HTMLTabTitles");
         // Each tab's title as plain text (a menu item has one line).
         let labels = self.tabs.iter().map(|t| tab_layout::plain_title(&tab_layout::limit_title(&self.tab_look(t).title), html)).collect();
-        let groups = tab_groups::groups_in_window(self.tabs.iter().map(|t| t.group.as_ref())).into_iter().map(|g| (g.id, g.name)).collect();
+        let groups = tab_groups::groups_in_window(self.tabs.iter().map(|t| t.group.as_ref()))
+            .into_iter()
+            .map(|g| (g.id, g.name, g.parent.is_some()))
+            .collect();
         let t = &self.tabs[index];
         let ctx = TabCtx {
             tab,
@@ -597,6 +741,7 @@ impl App {
             tmux: self.tmux_of(t.focused()).is_some(),
             vertical: tab_position::vertical(self.tab_position()),
             group: t.group.as_ref().map(|g| g.id.clone()).filter(|g| !g.is_empty()),
+            in_subgroup: t.group.as_ref().is_some_and(|g| g.parent.is_some()),
             groups,
             layout_locked: self.win_locks.layout,
         };
@@ -607,10 +752,18 @@ impl App {
     /// `tab-group-menu:` ids. Nothing for a group with no members.
     pub(super) fn show_group_menu(&mut self, group: &str) {
         let Some(&first) = self.members(group).first() else { return };
-        let collapsed = self.tabs[first].group.as_ref().is_some_and(|g| g.collapsed);
-        let whole = tab_groups::whole_window(&self.group_order(), group);
+        let collapsed = self.tabs[first].group.as_ref().is_some_and(|g| g.is_collapsed(group));
+        let whole = self.is_whole_window_group(group);
         let vertical = tab_position::vertical(self.tab_position());
-        self.show_entries(&tab_menu::group_menu(group, collapsed, whole, vertical), "Tab group menu");
+        let has_parent = self.tabs[first].group.as_ref().is_some_and(|g| g.id == group && g.parent.is_some());
+        let groups_vec = self.group_order();
+        let parents_vec = self.parent_order();
+        let targets: Vec<(String, String)> = tab_groups::groups_in_window(self.tabs.iter().map(|t| t.group.as_ref()))
+            .into_iter()
+            .filter(|g| g.parent.is_none() && tab_groups::nesting_refusal(group, Some(&g.id), &groups_vec, &parents_vec).is_none())
+            .map(|g| (g.id, g.name))
+            .collect();
+        self.show_entries(&tab_menu::group_menu_with_nesting(group, collapsed, whole, vertical, &targets, has_parent), "Tab group menu");
     }
 
     /// A pick from the tab or group context menu runs it (`PT:8253-8500`, `PT:9427-9478`).
@@ -663,6 +816,7 @@ impl App {
             "move-window" if self.layout_allowed(LayoutOp::MoveTab) => self.move_tab_at_to_new_window(at),
             "pin" => self.toggle_pin(tab),
             "new-group" => self.add_tab_to_new_group(event_loop, tab),
+            "new-subgroup" => self.add_tab_to_new_subgroup(event_loop, tab),
             "join" => {
                 if let Some(g) = group {
                     self.add_tab_to_group(tab, g);
@@ -677,7 +831,7 @@ impl App {
             // `PT saveTabAsWindowArrangement:`: the arrangement name window, saving this tab.
             "save" => {
                 if let Some(window) = self.current_window() {
-                    self.open_save_arrangement_for(event_loop, arrange_ui::SaveWhat::Tabs(window, vec![tab]));
+                    self.open_save_arrangement_for(event_loop, arrange_ui::SaveWhat::Tabs(window, vec![tab], false));
                 }
             }
             "color" => {
@@ -698,6 +852,12 @@ impl App {
             "color" => self.open_color_picker(menu::ColorTarget::Group(group.to_string()), tab_groups::PALETTE.to_vec()),
             "duplicate" => self.duplicate_group(group),
             "move-window" => self.move_group_to_new_window(group),
+            "move-into" => {
+                if let Some((g, parent)) = group.split_once(':') {
+                    self.move_group_to_parent(g, Some(parent));
+                }
+            }
+            "move-out" => self.move_group_to_parent(group, None),
             "save" => self.save_group_arrangement(event_loop, group),
             "ungroup" => self.ungroup(group),
             "close" => self.close_group(group),
@@ -813,11 +973,21 @@ pub(super) fn collapse_plan(order: &[Option<&str>], collapsed: &[bool], active: 
 /// changes the selected tab without settling ends here, as a selection does in iTerm2
 /// (`PT tabView:didSelectTabViewItem:`).
 pub(super) fn expand_selected(tabs: &mut [Tab], active: usize) -> bool {
-    let Some(group) = tabs.get(active).and_then(|t| t.group.as_ref()).filter(|g| g.collapsed).map(|g| g.id.clone()) else { return false };
-    for g in tabs.iter_mut().filter_map(|t| t.group.as_mut()).filter(|g| g.id == group) {
-        g.collapsed = false;
+    let Some(g) = tabs.get(active).and_then(|t| t.group.as_ref()).filter(|g| g.hidden()).cloned() else { return false };
+    let mut changed = false;
+    if g.collapsed {
+        for x in tabs.iter_mut().filter_map(|t| t.group.as_mut()).filter(|x| x.is_in(&g.id)) {
+            x.set_collapsed(&g.id, false);
+            changed = true;
+        }
     }
-    true
+    if let Some(p) = g.parent.as_ref().filter(|p| p.collapsed) {
+        for x in tabs.iter_mut().filter_map(|t| t.group.as_mut()).filter(|x| x.is_in(&p.id)) {
+            x.set_collapsed(&p.id, false);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// `App::settle_tabs`'s rule over a window's group ids, pinned and collapsed flags and
@@ -1153,7 +1323,7 @@ mod tests {
     fn a_selected_tab_never_hides() {
         let tab = |id: u64, group: Option<(&str, bool)>| {
             let mut t = Tab::new(id, Layout::new(id), id);
-            t.group = group.map(|(g, collapsed)| TabGroup { id: g.into(), name: "Build".into(), color: tab_groups::PALETTE[0], collapsed });
+            t.group = group.map(|(g, collapsed)| TabGroup { id: g.into(), name: "Build".into(), color: tab_groups::PALETTE[0], collapsed, parent: None });
             t
         };
         let collapsed = |tabs: &[Tab]| tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.collapsed)).collect::<Vec<_>>();
@@ -1222,7 +1392,7 @@ mod tests {
 
     #[test]
     fn duplicate_tab_follows_iterm2() {
-        let g = TabGroup { id: "g".into(), name: "Build".into(), color: tab_groups::PALETTE[2], collapsed: false };
+        let g = TabGroup { id: "g".into(), name: "Build".into(), color: tab_groups::PALETTE[2], collapsed: false, parent: None };
         assert_eq!(duplicate_placement(1, 4, true, false, true, Some(&g)), (Some(2), Some(g.clone())));
         assert_eq!(duplicate_placement(1, 4, false, false, true, None), (None, None));
         assert_eq!(duplicate_placement(1, 4, true, true, true, None), (None, None), "tmux tabs append");

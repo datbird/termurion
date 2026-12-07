@@ -40,7 +40,7 @@ pub const DONE: &[&str] = &[
     "closeCurrentSession:", "closeTerminalWindow:", "closeCurrentTab:", "copy:", "paste:|Paste",
     "startStopLogging:", "debugLogging:", "saveRetrospectiveDebugLogs:", "saveArchive:", "restoreArchive:", "detachTmux:", "forceDetachTmux:", "newTmuxWindow:", "newTmuxTab:", "newPsmuxSession:", "newWslTmuxSession:", "toggleTmuxPausePane:", "openDashboard:", "revealCockpit:", "bury:",
     "pasteSelection:", "selectAll:", "clearBuffer:", "clearScrollbackBuffer:", "toggleFullScreenMode:", "toggleFullScreenTabBar:", "toggleUseTransparency:", "toggleDisableTransparencyForActiveWindow:", "toggleLockSplitPaneWidth:",
-    "nextTabGroup:", "previousTabGroup:", "addTabToNewGroupAction:", "removeTabFromGroupAction:",
+    "nextTabGroup:", "previousTabGroup:", "addTabToNewGroupAction:", "addTabToNewSubgroupAction:", "removeTabFromGroupAction:",
     "copyPerformanceStats:", "gpuRendererAvailability:", "biggerFont:", "smallerFont:", "toggleSizeChangesAffectProfile:", "returnToDefaultSize:|Make Text Normal Size",
     "returnToDefaultSize:|Restore Text and Session Size", "maximizePane:",
     "editCurrentSession:", "reset:", "resetCharset:", "terminalStateReset:",
@@ -633,7 +633,7 @@ mod tests {
     #[test]
     fn tab_group_commands_work() {
         use crate::menus::{Chord, ChordKey};
-        for sel in ["nextTabGroup:", "previousTabGroup:", "addTabToNewGroupAction:", "removeTabFromGroupAction:"] {
+        for sel in ["nextTabGroup:", "previousTabGroup:", "addTabToNewGroupAction:", "addTabToNewSubgroupAction:", "removeTabFromGroupAction:"] {
             let item = items().iter().find(|i| i.selector == sel).unwrap_or_else(|| panic!("{sel}"));
             assert_eq!(status(item), Status::Done, "{sel}");
         }

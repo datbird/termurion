@@ -47,9 +47,9 @@ fn context_submenus() -> bool {
     sub_ok && crate::script_fn::visible_when_check("user.flag == 1").is_ok() && crate::script_fn::visible_when_check("f()").is_err()
 }
 
-/// Nested tab groups are Wave 2 (Task 45, and 1.21 besides).
+/// Nested tab groups are complete (Task 9 / upstream 1.24).
 fn nested_tab_groups() -> bool {
-    false
+    true
 }
 
 fn move_session_beside() -> bool {
@@ -225,7 +225,7 @@ mod tests {
         let last_complete = 19 + complete;
         assert!(minor(PROTOCOL_VERSION) <= last_complete, "{PROTOCOL_VERSION} runs ahead of 1.{last_complete}");
         // The rows each check what their text says.
-        assert!(session_note() && eval_javascript() && context_submenus() && move_session_beside());
-        assert!(!floating_panes() && !nested_tab_groups(), "wave 2 rows stay false until their tasks land");
+        assert!(session_note() && eval_javascript() && context_submenus() && move_session_beside() && nested_tab_groups());
+        assert!(!floating_panes(), "wave 2 rows stay false until their tasks land");
     }
 }

@@ -333,14 +333,23 @@ impl App {
         self.tabs.get(from).is_some_and(|t| tab_drag::exceeded(was, self.tabs.len() > 1, t.pinned, start, now, self.scale(), vertical))
     }
 
-    /// The slot the group `group` dragged by its chip drops at under the window point
-    /// (`x`, `y`) in this window's tab bar, never inside another group
-    /// (`tab_drag::group_drop_slot`); None off the bar.
-    fn own_bar_group_slot(&self, group: &str, x: f32, y: f32) -> Option<usize> {
+    /// The slot and optional parent group the group `group` dragged by its chip drops at under
+    /// (`x`, `y`) in this window's tab bar (`tab_drag::group_drop_slot_nested`); None off the bar.
+    fn own_bar_group_drop(&self, group: &str, x: f32, y: f32) -> Option<(usize, Option<String>)> {
         self.tab_bar_rect().filter(|b| b.contains(x, y))?;
         let (rects, vertical) = (self.bar_tab_rects(), tab_position::vertical(self.tab_position()));
         let slot = tab_drag::drop_index(&rects, x, y, vertical);
-        Some(tab_drag::group_drop_slot(&self.group_order(), group, &rects, slot, x, y, vertical))
+        let groups = self.group_order();
+        let parents = self.parent_order();
+        let collapsed: Vec<bool> = self.tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.collapsed)).collect();
+        let can_nest = !self.tabs.iter().any(|t| t.group.as_ref().and_then(|g| g.parent.as_ref()).is_some_and(|p| p.id == group));
+        Some(tab_drag::group_drop_slot_nested(&groups, &parents, &collapsed, group, can_nest, &rects, slot, x, y, vertical))
+    }
+
+    /// The slot the group `group` dragged by its chip drops at under the window point
+    /// (`x`, `y`) in this window's tab bar; None off the bar.
+    fn own_bar_group_slot(&self, group: &str, x: f32, y: f32) -> Option<usize> {
+        self.own_bar_group_drop(group, x, y).map(|(slot, _)| slot)
     }
 
     /// A tab dropped on a collapsed group's chip in its own bar joins that group where the tab
@@ -361,7 +370,7 @@ impl App {
     /// `tab_drag::keep_collapsed` for the tab `dropped` just joined to a group in this
     /// window: the index of the tab to select instead of it, if any.
     fn kept_collapsed(&self, dropped: u64, before: Option<u64>, restore: Option<u64>) -> Option<usize> {
-        let hidden_at = |i: usize| self.tabs[i].group.as_ref().is_some_and(|g| g.collapsed);
+        let hidden_at = |i: usize| self.tabs[i].group.as_ref().is_some_and(|g| g.hidden());
         let index = |id: u64| self.tabs.iter().position(|t| t.id == id);
         let dropped_hidden = index(dropped).is_some_and(hidden_at);
         let shown = |id: u64| index(id).is_some_and(|i| !hidden_at(i));
@@ -402,13 +411,14 @@ impl App {
     }
 
     /// The group of the tab just dropped at `at` follows from its neighbors
-    /// (`tab_groups::resolved_group`): strictly inside a group's run it joins that group and
-    /// takes its definition and pin state (`tab_groups::reconcile`); anywhere else it leaves
-    /// any group. Only the dropped tab changes.
+    /// (`tab_groups::resolved_group_nested`): strictly inside a group's run it joins the deepest
+    /// enclosing group (parent if between parent and sub-group, sub-group if inside a sub-group),
+    /// else leaves any group. Only the dropped tab changes.
     fn resolve_dropped_group(&mut self, at: usize) {
         let resolved = {
             let order: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str())).collect();
-            tab_groups::resolved_group(at, &order)
+            let parents: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().and_then(|g| g.parent_id())).collect();
+            tab_groups::resolved_group_nested(at, &order, &parents)
         };
         let Some(tab) = self.tabs.get(at) else { return };
         if resolved.as_deref() == tab.group.as_ref().map(|g| g.id.as_str()) {
@@ -521,12 +531,15 @@ impl App {
         let members = self.members(group);
         let Some(&first) = members.first() else { return };
         let (x, y) = self.cursor;
-        let own = self.own_bar_group_slot(group, x, y);
+        let own_drop = self.own_bar_group_drop(group, x, y);
         let screen = cursor_screen();
-        let other = if own.is_none() { screen.and_then(|p| self.window_bar_point(p)) } else { None };
+        let other = if own_drop.is_none() { screen.and_then(|p| self.window_bar_point(p)) } else { None };
         let first_pinned = self.tabs[first].pinned;
-        match tab_drag::group_target(own, other.map(|(k, _, _)| (k, 0)), self.tabs.len(), first_pinned, self.globals.bool("AllowDragOfTabIntoNewWindow")) {
-            Target::OwnBar(slot) => self.reorder_group(group, slot),
+        match tab_drag::group_target(own_drop.as_ref().map(|(s, _)| *s), other.map(|(k, _, _)| (k, 0)), self.tabs.len(), first_pinned, self.globals.bool("AllowDragOfTabIntoNewWindow")) {
+            Target::OwnBar(slot) => {
+                let new_parent = own_drop.and_then(|(_, p)| p);
+                self.reorder_group(group, slot, new_parent);
+            }
             Target::OtherWindow(window, _) => {
                 if let Some((_, px, py)) = other {
                     self.move_group_to_window(group, window, (px, py));
@@ -542,22 +555,32 @@ impl App {
     }
 
     /// The group's tabs move together to just before the first other tab at or after `slot`
-    /// (`PT reorderGroupTabs:beforeTabViewItem:`, `tab_drag::group_order`); membership and a
-    /// collapsed state stay, the selected tab stays selected, and the order settles. Lock
-    /// Layout refuses (`PT:7781`).
-    fn reorder_group(&mut self, group: &str, slot: usize) {
+    /// (`tab_drag::group_order_nested`), adopting `new_parent` (Some: nest inside parent; None:
+    /// become top-level), then the order settles. Lock Layout refuses (`PT:7781`).
+    fn reorder_group(&mut self, group: &str, slot: usize, new_parent: Option<String>) {
         if !self.layout_allowed_quiet(LayoutOp::ReorderTab) {
             return;
         }
-        let order = tab_drag::group_order(&self.group_order(), group, slot);
-        if order.iter().enumerate().all(|(k, i)| k == *i) {
+        let order = tab_drag::group_order_nested(&self.group_order(), &self.parent_order(), group, slot);
+        let parent_def = new_parent
+            .as_deref()
+            .and_then(|pid| self.tabs.iter().find_map(|t| t.group.as_ref().and_then(|g| g.parent_def(pid))));
+        let parent_changed = self.tabs.iter().any(|t| t.group.as_ref().is_some_and(|g| g.id == group && g.parent_id() != new_parent.as_deref()));
+        let order_changed = !order.iter().enumerate().all(|(k, i)| k == *i);
+        if !order_changed && !parent_changed {
             return;
         }
-        self.apply_order(&order);
-        self.settle_tabs();
-        self.tmux_reorder();
-        self.relayout();
-        self.redraw();
+        if order_changed {
+            self.apply_order(&order);
+        }
+        if parent_changed {
+            for t in &mut self.tabs {
+                if let Some(g) = t.group.as_mut().filter(|g| g.id == group) {
+                    g.parent = parent_def.clone();
+                }
+            }
+        }
+        self.group_changed();
     }
 
     /// Takes the group's tabs out of this window, in order, for a move elsewhere: the
@@ -569,7 +592,7 @@ impl App {
         if members.is_empty() || members.iter().any(|&i| self.holds_recording(&self.tabs[i])) || !self.layout_allowed_quiet(LayoutOp::MoveTab) {
             return None;
         }
-        let stay = if members.contains(&self.active) { tab_groups::nearest_outside(&self.group_order(), &[], group) } else { Some(self.active) };
+        let stay = if members.contains(&self.active) { tab_groups::nearest_outside_nested(&self.group_order(), &self.parent_order(), &[], group) } else { Some(self.active) };
         let stay = stay.and_then(|i| self.tabs.get(i)).map(|t| t.id);
         let mut moving = Vec::new();
         for id in self.tab_ids(&members) {
@@ -592,6 +615,7 @@ impl App {
         } else {
             self.settle_tabs();
             self.tmux_reorder();
+            self.invalidate_tab_bar_scene();
             self.relayout();
             self.redraw();
         }
@@ -599,17 +623,17 @@ impl App {
 
     /// A group dropped in another window's bar (`window`, its registry key) at the client
     /// point `at` (`PT moveTabGroup:toTerminal:atIndex:`, `PT:7826-7880`): its tabs go there
-    /// together, never inside another group, keeping the group. A collapsed group stays
-    /// collapsed and that window keeps its selection; an expanded one's last tab is selected.
-    /// The window comes to the front; this one closes when it has no tab left. A window under
-    /// Lock Layout takes no tab.
+    /// together, nesting into an expanded top-level group when dropped inside one (if this
+    /// group has no sub-groups of its own) or becoming top-level otherwise.
     fn move_group_to_window(&mut self, group: &str, window: u64, at: (f32, f32)) {
         let Some(dest) = self.window_id_of_key(window) else { return };
         if self.windows.parked().any(|(k, s)| *k == window && s.locks().forbids(LayoutOp::AddTab)) {
             return;
         }
-        let Some((moving, gateways)) = self.take_group(group) else { return };
-        let collapsed = moving.first().and_then(|t| t.group.as_ref()).is_some_and(|g| g.collapsed);
+        let Some((mut moving, gateways)) = self.take_group(group) else { return };
+        let collapsed = moving.first().and_then(|t| t.group.as_ref()).is_some_and(|g| g.is_collapsed(group));
+        let is_subgroup = moving.first().and_then(|t| t.group.as_ref()).is_some_and(|g| g.id == group && g.parent.is_some());
+        let can_nest = is_subgroup || !moving.iter().any(|t| t.group.as_ref().is_some_and(|g| g.parent.is_some()));
         let panes: Vec<PaneId> = moving.iter().flat_map(|t| t.layout.panes()).collect();
         self.browser_views_follow(&panes, dest);
         self.after_tabs_left();
@@ -617,7 +641,17 @@ impl App {
         let vertical = tab_position::vertical(self.tab_position());
         let rects = self.tab_bar_drawn.as_ref().map(|(_, r, _)| r.clone()).unwrap_or_default();
         let slot = tab_drag::drop_index(&rects, at.0, at.1, vertical);
-        let slot = tab_drag::group_drop_slot(&self.group_order(), group, &rects, slot, at.0, at.1, vertical).min(self.tabs.len());
+        let dest_collapsed: Vec<bool> = self.tabs.iter().map(|t| t.group.as_ref().is_some_and(|g| g.collapsed)).collect();
+        let (slot, new_parent) = tab_drag::group_drop_slot_nested(&self.group_order(), &self.parent_order(), &dest_collapsed, group, can_nest, &rects, slot, at.0, at.1, vertical);
+        let slot = slot.min(self.tabs.len());
+        let parent_def = new_parent
+            .as_deref()
+            .and_then(|pid| self.tabs.iter().find_map(|t| t.group.as_ref().and_then(|g| g.parent_def(pid))));
+        for t in &mut moving {
+            if let Some(g) = t.group.as_mut().filter(|g| g.id == group) {
+                g.parent = parent_def.clone();
+            }
+        }
         let kept = self.tabs.get(self.active).map(|t| t.id);
         let last = moving.last().map(|t| t.id);
         self.tabs.splice(slot..slot, moving);
@@ -625,6 +659,8 @@ impl App {
         self.active = selected.and_then(|a| self.tabs.iter().position(|t| t.id == a)).unwrap_or(0);
         self.settle_tabs();
         self.tmux_reorder();
+        self.tmux_groups_changed();
+        self.invalidate_tab_bar_scene();
         self.relayout();
         self.focus_terminal_window(dest);
         self.redraw();
@@ -635,30 +671,39 @@ impl App {
 
     /// A group dropped outside every tab bar (`PT tearOffTabGroup:atScreenPoint:`,
     /// `PT:7882-7926`): its tabs open together in a new window whose top-left corner is the
-    /// drop point `screen`, keeping the group, with its last tab selected (each tab inserted
-    /// is selected in turn, `PT:7898-7909`); this window closes when it has no tab left. A
-    /// failed open puts the tabs back.
+    /// drop point `screen`, with its last tab selected. A sub-group becomes top-level only
+    /// after the new window opens, so a failed open keeps its parent intact.
     fn tear_off_group(&mut self, group: &str, screen: (i32, i32), event_loop: &ActiveEventLoop) {
         let Some(source) = self.current_window() else { return };
         let Some((mut moving, gateways)) = self.take_group(group) else { return };
         if moving.is_empty() {
             return;
         }
+        let is_subgroup = moving.first().and_then(|t| t.group.as_ref()).is_some_and(|g| g.id == group && g.parent.is_some());
         let first = moving.remove(0);
         self.open_pending(event_loop, windows_ui::NewWindow::TornOff(first, screen));
         let Some(new) = self.current_window().filter(|w| *w != source) else {
-            // The first tab came back; the rest follow it, and the order settles.
+            // The first tab came back; the rest follow it, and the order settles with parent intact.
             self.tabs.extend(moving);
             if self.settle_tabs() {
                 self.tmux_reorder();
             }
+            self.invalidate_tab_bar_scene();
             self.relayout();
             return;
         };
         let last = moving.last().map(|t| t.id);
         self.tabs.extend(moving);
+        if is_subgroup {
+            for t in &mut self.tabs {
+                if let Some(g) = t.group.as_mut().filter(|g| g.id == group) {
+                    g.clear_parent();
+                }
+            }
+        }
         self.active = last.and_then(|id| self.tabs.iter().position(|t| t.id == id)).unwrap_or(0);
         self.settle_tabs();
+        self.invalidate_tab_bar_scene();
         self.relayout();
         self.redraw();
         if self.enter(source) {
@@ -731,11 +776,21 @@ impl App {
             out.texts.extend(text);
         }
         if let Some(k) = chip {
-            let r = &mut out.chips[k].1;
-            if bar.vertical {
-                r.y += d;
-            } else {
-                r.x += d;
+            let mut shift_chips = vec![k];
+            if let Some(gid) = out.chips.get(k).map(|(id, _)| id.clone()) {
+                for (idx, ct) in out.chip_texts.iter().enumerate() {
+                    if ct.parent_id.as_deref() == Some(gid.as_str()) && !shift_chips.contains(&idx) {
+                        shift_chips.push(idx);
+                    }
+                }
+            }
+            for idx in shift_chips {
+                let r = &mut out.chips[idx].1;
+                if bar.vertical {
+                    r.y += d;
+                } else {
+                    r.x += d;
+                }
             }
         }
         for i in moving {

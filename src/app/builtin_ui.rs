@@ -410,6 +410,35 @@ impl App {
                     Err(why) => failed(&why),
                 }
             }
+            "set_tab_group_parent" => {
+                let (Some(group_id), Some(parent_id)) = (str_arg(args, "group_id"), str_arg(args, "parent_group_id")) else {
+                    return failed("No such tab group");
+                };
+                if group_id.is_empty() {
+                    return failed("No such tab group");
+                }
+                let pane = self
+                    .tabs
+                    .iter()
+                    .chain(self.windows.parked().flat_map(|(_, s)| s.tabs.iter()))
+                    .find(|t| t.group.as_ref().is_some_and(|g| g.is_in(group_id)))
+                    .map(|t| t.focused());
+                let Some(pane) = pane else {
+                    return failed("No such tab group");
+                };
+                if !self.enter_pane_window(pane) {
+                    return failed("No such tab group");
+                }
+                if parent_id.is_empty() {
+                    self.move_group_to_parent(group_id, None);
+                } else {
+                    if let Some(why) = self.reason_group_cannot_move_to_parent(group_id, parent_id) {
+                        return failed(&why);
+                    }
+                    self.move_group_to_parent(group_id, Some(parent_id));
+                }
+                HostOutcome::Done(Value::Null)
+            }
             _ => HostOutcome::Done(Value::Null),
         }
     }

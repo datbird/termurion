@@ -3519,8 +3519,25 @@ const JOIN_FRAME_OUTSET: f32 = 1.0;
 /// Segoe Fluent Icons "ChevronDown": the collapsed chip's chevron, drawn at this size.
 const GROUP_CHEVRON_GLYPH: char = '\u{E70D}';
 const GROUP_CHEVRON_PT: f32 = 8.0;
-/// A group with no color draws in `systemBlueColor` (`YS:1454`).
-const GROUP_DEFAULT: Rgb = rgb(0, 122, 255);
+/// Minimal style group chip constants (`PSMMinimalTabStyle.m`).
+pub const MIN_GROUP_FONT_PT: f32 = 11.0;
+pub const MINIMAL_CHEVRON_GLYPH: char = '\u{E76C}';
+const MIN_GROUP_CHIP_MARGIN: f32 = 6.0;
+const MIN_GROUP_CHIP_PAD: f32 = 9.0;
+const MIN_GROUP_CHIP_HEIGHT: f32 = 22.0;
+const MIN_GROUP_DOT_SIZE: f32 = 10.0;
+const MIN_GROUP_BADGE_GAP: f32 = 6.0;
+const MIN_GROUP_CHEVRON_GAP: f32 = 5.0;
+const MIN_GROUP_CHEVRON_WIDTH: f32 = 5.0;
+const MIN_GROUP_CHEVRON_TRAIL_PAD: f32 = 8.0;
+const MIN_GROUP_STRIP_WIDTH: f32 = 2.0;
+const MIN_GROUP_STRIP_GAP: f32 = 1.0;
+const MIN_GROUP_CHIP_FILL: f32 = 0.22;
+const MIN_GROUP_BADGE_FILL: f32 = 0.40;
+const MIN_GROUP_LABEL_FRACTION: f32 = 0.45;
+const MIN_GROUP_WASH_ALPHA: f32 = 0.06;
+const MIN_GROUP_MIN_CONTRAST: f32 = 4.5;
+const SQUARED_SUBGROUP_INSET: f32 = 3.0;
 
 /// The collapsed chip's label (`YS collapsedLabelForName:count:`): "Name  N", or "N" when the
 /// group has no name.
@@ -3537,6 +3554,36 @@ pub fn collapsed_label(name: &str, count: usize) -> String {
 /// colored area, or collapsed the chevron's room.
 pub fn chip_width(name_w: f32, collapsed: bool) -> f32 {
     name_w.ceil() + GROUP_NAME_PAD * 2.0 + if collapsed { GROUP_CHEVRON } else { GROUP_B_AREA }
+}
+
+/// Squared chip width reserving the trailing 3pt inset on collapsed sub-group chips.
+pub fn squared_chip_width(name_w: f32, collapsed: bool, nested: bool) -> f32 {
+    chip_width(name_w, collapsed) + if collapsed && nested { SQUARED_SUBGROUP_INSET } else { 0.0 }
+}
+
+fn minimal_badge_size(count: usize, measure: &dyn Fn(&str, f32, bool) -> f32) -> (f32, f32) {
+    let pt = MIN_GROUP_FONT_PT - 1.0;
+    let h = (pt * 1.3).ceil() + 2.0;
+    let w = h.max(measure(&count.to_string(), pt, true).ceil() + 8.0);
+    (w, h)
+}
+
+/// Minimal capsule chip width (`PSMMinimalTabStyle.m`).
+pub fn minimal_chip_width(name: &str, collapsed: bool, count: usize, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
+    if collapsed {
+        let (bw, _) = minimal_badge_size(count, measure);
+        let trailing = bw + MIN_GROUP_CHEVRON_GAP + MIN_GROUP_CHEVRON_WIDTH + MIN_GROUP_CHEVRON_TRAIL_PAD;
+        let capsule = if name.is_empty() {
+            trailing + MIN_GROUP_CHEVRON_TRAIL_PAD
+        } else {
+            MIN_GROUP_CHIP_PAD + measure(name, MIN_GROUP_FONT_PT, true).ceil() + MIN_GROUP_BADGE_GAP + trailing
+        };
+        MIN_GROUP_CHIP_MARGIN * 2.0 + capsule
+    } else if name.is_empty() {
+        MIN_GROUP_CHIP_MARGIN * 2.0 + MIN_GROUP_DOT_SIZE
+    } else {
+        MIN_GROUP_CHIP_MARGIN * 2.0 + MIN_GROUP_CHIP_PAD * 2.0 + measure(name, MIN_GROUP_FONT_PT, true).ceil()
+    }
 }
 
 /// White or black text on `c` (`NSColor psmContrastingTextColor`, `NSColor+PSM.m:49-58`):
@@ -4026,7 +4073,7 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             }
         }
     }
-    group_runs(frame, tabs, bar, area, tabs_area, scale, font_scale, line);
+    group_runs(frame, active, bar, area, tabs_area, scale, font_scale, line, pal);
     // The tabs' quads (backgrounds, colors, dots, spinners, underlines, group runs) are cut like
     // their text.
     let mut k = first_quad;
@@ -4387,29 +4434,211 @@ pub fn caption_shortcut(frame: &mut Frame, text: &str, rect: Rect, width: f32, p
     caption_row(frame, text, x, rect, crate::tab_theme::over(pal.bar, pal.text_unselected), pal, font_scale, line);
 }
 
+fn squared_subgroup_box(mut b: Rect, vertical: bool) -> Rect {
+    if vertical {
+        b.x += SQUARED_SUBGROUP_INSET;
+        b.w = (b.w - 2.0 * SQUARED_SUBGROUP_INSET).max(0.0);
+        b.h = (b.h - SQUARED_SUBGROUP_INSET).max(0.0);
+    } else {
+        b.y += SQUARED_SUBGROUP_INSET;
+        b.h = (b.h - 2.0 * SQUARED_SUBGROUP_INSET).max(0.0);
+        b.w = (b.w - SQUARED_SUBGROUP_INSET).max(0.0);
+    }
+    b
+}
+
+fn srgb_luminance(c: Rgb) -> f32 {
+    let lin = |v: u8| {
+        let s = v as f32 / 255.0;
+        if s <= 0.03928 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+}
+
+fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
+    let (la, lb) = (srgb_luminance(a), srgb_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+fn minimal_label_color(group: Rgb, fill: Rgb, dark_controls: bool) -> Rgb {
+    let fg = if dark_controls { rgb(255, 255, 255) } else { rgb(0, 0, 0) };
+    let mut frac = MIN_GROUP_LABEL_FRACTION;
+    let mut label = blend(group, fg, frac);
+    while frac < 1.0 && contrast_ratio(label, fill) < MIN_GROUP_MIN_CONTRAST {
+        frac = (frac + 0.1).min(1.0);
+        label = blend(group, fg, frac);
+    }
+    label
+}
+
+fn minimal_capsule_rect(chip: Rect, width: f32, vertical: bool, pos: crate::tab_position::TabPosition) -> Rect {
+    let mut leading = MIN_GROUP_CHIP_MARGIN;
+    let mut trailing = MIN_GROUP_CHIP_MARGIN;
+    if vertical {
+        let strips = MIN_GROUP_STRIP_WIDTH * 2.0 + MIN_GROUP_STRIP_GAP;
+        if pos == crate::tab_position::TabPosition::Right {
+            trailing += strips;
+        } else {
+            leading += strips;
+        }
+    }
+    let avail = (chip.w - leading - trailing).max(0.0);
+    let h = MIN_GROUP_CHIP_HEIGHT.min((chip.h - 8.0).max(0.0));
+    Rect { x: (chip.x + leading).round(), y: (chip.y + chip.h / 2.0 - h / 2.0).round(), w: width.min(avail).round(), h: h.round() }
+}
+
+/// Minimal style group runs (`PSMMinimalTabStyle.m`): tinted capsules, 2pt membership strips,
+/// 0.06 alpha wash over unselected member tabs, and collapsed count + chevron badges.
+#[allow(clippy::too_many_arguments)]
+fn minimal_group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, area: Rect, tabs_area: Rect, scale: f32, font_scale: f32, line: f32, pal: &crate::tab_theme::TabPalette) {
+    let px = |r: Rect| Rect { x: area.x + r.x * scale, y: area.y + r.y * scale, w: r.w * scale, h: r.h * scale };
+    let name_scale = MIN_GROUP_FONT_PT * font_scale;
+    let name_h = line * name_scale;
+    let badge_pt = MIN_GROUP_FONT_PT - 1.0;
+    let badge_scale = badge_pt * font_scale;
+    let badge_h_pt = (badge_pt * 1.3).ceil() + 2.0;
+
+    for ((id, chip), t) in bar.chips.iter().zip(&bar.chip_texts) {
+        if t.collapsed {
+            continue;
+        }
+        let mut shown: Vec<Rect> = bar.cells.iter().filter(|(i, _, _)| t.run.contains(i)).map(|c| c.2).collect();
+        for (c_rect, ct) in bar.chips.iter().zip(&bar.chip_texts) {
+            if ct.parent_id.as_deref() == Some(id.as_str()) {
+                shown.push(c_rect.1);
+            }
+        }
+        let Some(tabs_rect) = shown.iter().copied().reduce(|a, b| {
+            let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+            Rect { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
+        }) else { continue };
+        for (i, _, r) in &bar.cells {
+            if t.run.contains(i) && *i != active {
+                frame.quads.push(Quad { rect: px(*r), color: rgba(t.color, MIN_GROUP_WASH_ALPHA) });
+            }
+        }
+        let extent = if bar.vertical {
+            Rect { x: tabs_rect.x, y: chip.y, w: tabs_rect.w, h: (tabs_rect.y + tabs_rect.h - chip.y).max(0.0) }
+        } else {
+            Rect { x: chip.x, y: tabs_rect.y, w: (tabs_rect.x + tabs_rect.w - chip.x).max(0.0), h: tabs_rect.h }
+        };
+        if t.name.is_empty() {
+            let cap = minimal_capsule_rect(*chip, MIN_GROUP_DOT_SIZE, bar.vertical, bar.position);
+            let d = MIN_GROUP_DOT_SIZE.min(cap.w.min(cap.h));
+            if d > 0.0 {
+                let dot = px(Rect { x: cap.x, y: cap.y + cap.h / 2.0 - d / 2.0, w: d, h: d });
+                rounded_box(&mut frame.quads, dot, dot.h / 2.0, rgba(t.color, 1.0));
+            }
+        } else {
+            let cap = minimal_capsule_rect(*chip, t.name_width + MIN_GROUP_CHIP_PAD * 2.0, bar.vertical, bar.position);
+            if cap.w > 0.0 && cap.h > 0.0 {
+                let cap_px = px(cap);
+                let fill = blend(pal.bar, t.color, MIN_GROUP_CHIP_FILL);
+                rounded_box(&mut frame.quads, cap_px, cap_px.h / 2.0, rgba(fill, 1.0));
+                let lcol = minimal_label_color(t.color, fill, pal.dark_controls);
+                let cp = px(*chip);
+                let x = cap_px.x + MIN_GROUP_CHIP_PAD * scale;
+                let y = cp.y + ((cp.h - name_h) / 2.0).floor();
+                let span = Span { text: t.name.clone(), color: lcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+                frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(cap_px, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE });
+            }
+        }
+        let depth = if t.parent_id.is_some() { MIN_GROUP_STRIP_WIDTH + MIN_GROUP_STRIP_GAP } else { 0.0 };
+        let strip = match bar.position {
+            crate::tab_position::TabPosition::Bottom => Rect { x: extent.x, y: extent.y + 1.0 + depth, w: extent.w, h: MIN_GROUP_STRIP_WIDTH },
+            crate::tab_position::TabPosition::Top => Rect { x: extent.x, y: extent.y + extent.h - 1.0 - depth - MIN_GROUP_STRIP_WIDTH, w: extent.w, h: MIN_GROUP_STRIP_WIDTH },
+            crate::tab_position::TabPosition::Right => Rect { x: extent.x + extent.w - depth - MIN_GROUP_STRIP_WIDTH, y: extent.y, w: MIN_GROUP_STRIP_WIDTH, h: extent.h },
+            crate::tab_position::TabPosition::Left => Rect { x: extent.x + depth, y: extent.y, w: MIN_GROUP_STRIP_WIDTH, h: extent.h },
+        };
+        frame.quads.push(Quad { rect: px(strip), color: rgba(t.color, 1.0) });
+    }
+
+    for ((id, chip), t) in bar.chips.iter().zip(&bar.chip_texts) {
+        if !t.collapsed {
+            continue;
+        }
+        let count_str = t.count.to_string();
+        let badge_w = badge_h_pt.max((count_str.chars().count() as f32 * badge_pt * 0.65).ceil() + 8.0);
+        let trailing = badge_w + MIN_GROUP_CHEVRON_GAP + MIN_GROUP_CHEVRON_WIDTH + MIN_GROUP_CHEVRON_TRAIL_PAD;
+        let leading_pad = if t.name.is_empty() { MIN_GROUP_CHEVRON_TRAIL_PAD } else { MIN_GROUP_CHIP_PAD };
+        let name_part = if t.name.is_empty() { 0.0 } else { t.name_width + MIN_GROUP_BADGE_GAP };
+        let cap = minimal_capsule_rect(*chip, leading_pad + name_part + trailing, bar.vertical, bar.position);
+        if cap.w <= 0.0 || cap.h <= 0.0 {
+            continue;
+        }
+        let cap_px = px(cap);
+        let fill = blend(pal.bar, t.color, MIN_GROUP_CHIP_FILL);
+        rounded_box(&mut frame.quads, cap_px, cap_px.h / 2.0, rgba(fill, 1.0));
+        let lcol = minimal_label_color(t.color, fill, pal.dark_controls);
+        let cp = px(*chip);
+        let chevron_x = cap.x + cap.w - MIN_GROUP_CHEVRON_TRAIL_PAD - MIN_GROUP_CHEVRON_WIDTH;
+        let badge = Rect { x: chevron_x - MIN_GROUP_CHEVRON_GAP - badge_w, y: (cap.y + cap.h / 2.0 - badge_h_pt / 2.0).round(), w: badge_w, h: badge_h_pt };
+        if !t.name.is_empty() && badge.x > cap.x + leading_pad + MIN_GROUP_BADGE_GAP {
+            let name_clip = px(Rect { x: cap.x + leading_pad, y: cap.y, w: (badge.x - MIN_GROUP_BADGE_GAP - cap.x - leading_pad).max(0.0), h: cap.h });
+            let x = cap_px.x + leading_pad * scale;
+            let y = cp.y + ((cp.h - name_h) / 2.0).floor();
+            let span = Span { text: t.name.clone(), color: lcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(name_clip, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE });
+        }
+        if badge.x >= cap.x {
+            let bfill = blend(pal.bar, t.color, MIN_GROUP_BADGE_FILL);
+            let bpx = px(badge);
+            rounded_box(&mut frame.quads, bpx, bpx.h / 2.0, rgba(bfill, 1.0));
+            let bcol = minimal_label_color(t.color, bfill, pal.dark_controls);
+            let tw = count_str.chars().count() as f32 * badge_pt * 0.65;
+            let bx = bpx.x + ((bpx.w - tw * scale) / 2.0).max(0.0).floor();
+            let by = bpx.y + ((bpx.h - line * badge_scale) / 2.0).floor();
+            let span = Span { text: count_str, color: bcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+            frame.rows.push(TextRow { x: bx, y: by, spans: vec![span].into(), clip: clip_rect(bpx, tabs_area), scale: badge_scale, face: crate::render::DEFAULT_FACE });
+        }
+        let s = GROUP_CHEVRON_PT * font_scale;
+        let cx = area.x + (chevron_x + MIN_GROUP_CHEVRON_WIDTH / 2.0) * scale;
+        let x = (cx - GROUP_CHEVRON_PT * scale / 2.0).floor();
+        let y = cap_px.y + ((cap_px.h - line * s) / 2.0).floor();
+        let span = Span { text: MINIMAL_CHEVRON_GLYPH.to_string(), color: lcol, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+        frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(cap_px, tabs_area), scale: s, face: crate::render::DEFAULT_FACE });
+        if bar.join.as_deref() == Some(id.as_str()) {
+            let out = JOIN_FRAME_OUTSET * scale;
+            let framed = Rect { x: cap_px.x - out, y: cap_px.y - out, w: cap_px.w + 2.0 * out, h: cap_px.h + 2.0 * out };
+            frame_edges(frame, framed, (JOIN_FRAME * scale).round().max(1.0), LIST_SELECTED);
+        }
+    }
+}
+
 /// The squared group run decoration of iTerm2's non-Tahoe styles (`YS:1348-1600`), over the
 /// tabs: for each chip whose run shows a tab, a solid block of the group color from the chip
 /// to the first tab with the name in bold in the contrasting color, and a 1-point outline in
 /// the group color around the chip and the run's tabs, outset 1 across the bar and cut to the
 /// bar, the trailing row (a side bar's column) left to the divider. A collapsed group's chip
-/// is the block alone with "Name  N" and a chevron. The quads are cut by the caller.
+/// is the block alone with "Name  N" and a chevron. Sub-groups are inset 3 points inside their
+/// parent's outline (`PSMSquaredSubgroupBox`). Minimal style delegates to `minimal_group_runs`.
+/// The quads are cut by the caller.
 #[allow(clippy::too_many_arguments)]
-fn group_runs(frame: &mut Frame, tabs: &[TabLook], bar: &crate::tab_layout::Bar, area: Rect, tabs_area: Rect, scale: f32, font_scale: f32, line: f32) {
+fn group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, area: Rect, tabs_area: Rect, scale: f32, font_scale: f32, line: f32, pal: &crate::tab_theme::TabPalette) {
+    if pal.minimal.is_some() {
+        minimal_group_runs(frame, active, bar, area, tabs_area, scale, font_scale, line, pal);
+        return;
+    }
     let px = |r: Rect| Rect { x: area.x + r.x * scale, y: area.y + r.y * scale, w: r.w * scale, h: r.h * scale };
     let bounds = Rect { x: 0.0, y: 0.0, w: area.w / scale, h: area.h / scale };
     let stroke = scale.round().max(1.0);
     let name_scale = GROUP_NAME_PT * font_scale;
     let name_h = line * name_scale;
     for ((id, chip), t) in bar.chips.iter().zip(&bar.chip_texts) {
-        let color = tabs.get(t.run.start).and_then(|l| l.group.as_ref()).map_or(GROUP_DEFAULT, |g| g.1);
+        let color = t.color;
         let text = contrasting(color);
-        // The run's tabs shown, in order.
-        let shown: Vec<Rect> = bar.cells.iter().filter(|(i, _, _)| t.run.contains(i)).map(|c| c.2).collect();
+        // The run's tabs (and nested sub-group chips) shown, in order.
+        let mut shown: Vec<Rect> = bar.cells.iter().filter(|(i, _, _)| t.run.contains(i)).map(|c| c.2).collect();
+        for (c_rect, ct) in bar.chips.iter().zip(&bar.chip_texts) {
+            if ct.parent_id.as_deref() == Some(id.as_str()) {
+                shown.push(c_rect.1);
+            }
+        }
         let union = shown.iter().copied().reduce(|a, b| {
             let (x, y) = (a.x.min(b.x), a.y.min(b.y));
             Rect { x, y, w: (a.x + a.w).max(b.x + b.w) - x, h: (a.y + a.h).max(b.y + b.h) - y }
         });
-        let (bx, solid) = match union {
+        let (bx, mut box_rect, solid) = match union {
             Some(tabs_rect) => {
                 let pill = if bar.vertical {
                     Rect { x: tabs_rect.x - GROUP_OUTSET, y: chip.y, w: tabs_rect.w + 2.0 * GROUP_OUTSET, h: tabs_rect.y + tabs_rect.h - chip.y }
@@ -4417,27 +4646,35 @@ fn group_runs(frame: &mut Frame, tabs: &[TabLook], bar: &crate::tab_layout::Bar,
                     Rect { x: chip.x, y: tabs_rect.y - GROUP_OUTSET, w: tabs_rect.x + tabs_rect.w - chip.x, h: tabs_rect.h + 2.0 * GROUP_OUTSET }
                 };
                 let Some(bx) = trail(cut(pill, bounds), bar.vertical) else { continue };
+                let box_rect = if t.parent_id.is_some() { squared_subgroup_box(bx, bar.vertical) } else { bx };
                 let first = shown.iter().copied().fold(shown[0], |a, b| if (bar.vertical && b.y < a.y) || (!bar.vertical && b.x < a.x) { b } else { a });
                 let solid = if bar.vertical {
-                    Rect { h: (first.y - bx.y).max(0.0), ..bx }
+                    Rect { h: (first.y - box_rect.y).max(0.0), ..box_rect }
                 } else {
-                    Rect { w: (first.x - bx.x).max(0.0), ..bx }
+                    Rect { w: (first.x - box_rect.x).max(0.0), ..box_rect }
                 };
-                (bx, solid)
+                (bx, box_rect, solid)
             }
             None if t.collapsed => {
                 let grown = if bar.vertical { *chip } else { Rect { y: chip.y - GROUP_OUTSET, h: chip.h + 2.0 * GROUP_OUTSET, ..*chip } };
                 let Some(bx) = trail(cut(grown, bounds), bar.vertical) else { continue };
-                (bx, bx)
+                let box_rect = if t.parent_id.is_some() { squared_subgroup_box(bx, bar.vertical) } else { bx };
+                (bx, box_rect, box_rect)
             }
             // Every tab of an expanded run is in the overflow menu: nothing to enclose.
             None => continue,
         };
-        let (b, sp) = (px(bx), px(solid));
+        if box_rect.w <= 0.0 || box_rect.h <= 0.0 {
+            continue;
+        }
+        // Keep sub-group solid rect bounded inside box_rect.
+        box_rect.w = box_rect.w.max(0.0);
+        let (orig_b, b, sp) = (px(bx), px(box_rect), px(solid));
         frame.quads.push(Quad { rect: sp, color: rgba(color, 1.0) });
         if !t.label.is_empty() {
             let x = sp.x + GROUP_NAME_PAD * scale;
-            let y = sp.y + ((sp.h - name_h) / 2.0).floor();
+            let cy = if bar.vertical && t.collapsed { orig_b } else { sp };
+            let y = cy.y + ((cy.h - name_h) / 2.0).floor();
             let span = Span { text: t.label.clone(), color: text, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
             frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(sp, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE });
         }
@@ -4446,7 +4683,8 @@ fn group_runs(frame: &mut Frame, tabs: &[TabLook], bar: &crate::tab_layout::Bar,
             let s = GROUP_CHEVRON_PT * font_scale;
             let cx = b.x + b.w - (GROUP_NAME_PAD + GROUP_CHEVRON / 2.0) * scale;
             let x = (cx - GROUP_CHEVRON_PT * scale / 2.0).floor();
-            let y = b.y + ((b.h - line * s) / 2.0).floor();
+            let cy = if bar.vertical { orig_b } else { b };
+            let y = cy.y + ((cy.h - line * s) / 2.0).floor();
             let span = Span { text: GROUP_CHEVRON_GLYPH.to_string(), color: text, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
             frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(b, tabs_area), scale: s, face: crate::render::DEFAULT_FACE });
         }
@@ -9506,7 +9744,7 @@ mod tests {
                     processing: false,
                     number: l.number,
                     pinned: false,
-                    group: (i < 2).then(|| ChipInput { id: "g".into(), name: "g".into(), collapsed, count: 2, first: i == 0 }),
+                    group: (i < 2).then(|| ChipInput { id: "g".into(), name: "g".into(), color: orange, collapsed, count: 2, first: i == 0, parent: None }),
                     hidden: l.hidden,
                     graphic: false,
                     letter: String::new(),

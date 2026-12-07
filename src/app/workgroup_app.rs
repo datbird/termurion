@@ -638,7 +638,7 @@ impl App {
             let entry_id = self.tabs[entry_tab].id;
             inst.group_before = Some(self.tabs[entry_tab].group.clone());
             let count = crate::tab_groups::groups_in_window(self.tabs.iter().map(|t| t.group.as_ref())).len();
-            let group = crate::tab_groups::TabGroup { id: crate::tab_groups::fresh_id(), name: crate::inert_files::display_text(crate::workgroup::display_name(&w), 128, false), color: crate::tab_groups::next_color(count), collapsed: false };
+            let group = crate::tab_groups::TabGroup { id: crate::tab_groups::fresh_id(), name: crate::inert_files::display_text(crate::workgroup::display_name(&w), 128, false), color: crate::tab_groups::next_color(count), collapsed: false, parent: None };
             for tab_id in std::iter::once(entry_id).chain(spawned_tabs) {
                 if let Some(at) = self.tabs.iter().position(|t| t.id == tab_id) {
                     self.tabs[at].group = Some(group.clone());
