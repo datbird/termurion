@@ -267,6 +267,7 @@ mod script_deps_app;
 mod builtin_ui;
 mod ssh_app;
 mod ssh_framer_app;
+mod ssh_it2_app;
 mod ssh_files_app;
 mod flow_monitor_ui;
 mod ssh_page_app;
@@ -1628,8 +1629,8 @@ pub struct App {
     /// per window: `swap_live`).
     tool_views: HashMap<String, crate::platform::browser::WebView>,
     tool_loaded: HashMap<String, tool_web_ui::Loaded>,
-    /// What Shell > ssh > Disconnect last showed in this window (per window: `swap_live`).
-    ssh_menu_shown: Option<Option<String>>,
+    /// What Shell > ssh > Disconnect & Remote host control last showed in this window (`swap_live`).
+    ssh_menu_shown: Option<(Option<String>, bool, bool)>,
     /// What Shell > ssh > Download Files last showed in this window, None until set (per window:
     /// `swap_live`, P21).
     download_files_shown: Option<bool>,
@@ -2014,6 +2015,7 @@ pub struct App {
     /// call token, and the run each started call's token belongs to.
     script_runs: BTreeMap<u64, script_ui::Run>,
     script_next: u64,
+    it2_sync_answers: HashMap<u64, Result<crate::expr::Value, crate::expr::Failure>>,
     /// Expression bindings per pane and bound key (`bindings_ui`); app-wide, so no `swap_live`.
     bindings: HashMap<(PaneId, String), bindings_ui::Bound>,
     /// Bonjour hosts as profiles (`bonjour_ui`): the browser while `EnableRendezvous` is on, the
@@ -3430,6 +3432,7 @@ pub fn run() {
         api_hooks: HashMap::new(),
         script_runs: BTreeMap::new(),
         script_next: 1,
+        it2_sync_answers: HashMap::new(),
         bindings: HashMap::new(),
         bonjour: None,
         bonjour_live: Vec::new(),
@@ -5723,6 +5726,11 @@ impl App {
             Edit::ExportAll => self.export_all(),
             Edit::ImportAll => self.import_all(),
             Edit::EraseAll => self.erase_all(),
+            Edit::RevokeIt2Grants(hosts) => {
+                for h in hosts {
+                    self.revoke_it2_host_grant(&h);
+                }
+            }
             Edit::Changed(_) | Edit::Imported(_) => {
                 // The profile list is drawn before an import's button stores anything: draw again.
                 for w in [self.settings.as_ref(), self.profiles_win.as_ref()].into_iter().flatten() {

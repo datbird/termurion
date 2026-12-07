@@ -1611,7 +1611,7 @@ impl Pane {
     /// Whether the pane's conductors asked for something not yet applied (keys a coprocess
     /// or a write handed to `send_keys`).
     pub fn ssh_effects_pending(&self) -> bool {
-        !self.ssh_files_out.is_empty() || !self.ssh_search_out.is_empty() || self.conductor.as_ref().is_some_and(|c| c.has_effects())
+        !self.ssh_files_out.is_empty() || !self.ssh_search_out.is_empty() || !self.ssh.it2_events.is_empty() || self.conductor.as_ref().is_some_and(|c| c.has_effects())
     }
 
     /// Output that waited behind a conductor token.
@@ -1940,9 +1940,16 @@ impl Pane {
             return;
         }
         self.own_mut().append_banner(crate::ssh_recovery::RECOVERING);
-        // The it2 state of the conductor being recovered rides the shim (`PS:20307-20336`,
-        // `adoptIT2RecoveryStateFrom:`); Termurion's is the inbox kept for 14e (ruling 3).
-        let it2 = self.conductor.as_ref().map(|c| c.it2_inbox.clone()).unwrap_or_default();
+        let (it2, retiring_proxy) = self
+            .conductor
+            .as_mut()
+            .map(|c| {
+                let inbox = c.it2_inbox.clone();
+                let proxy = c.it2_proxy.clone();
+                c.teardown_it2(true);
+                (inbox, proxy)
+            })
+            .unwrap_or_default();
         // A root-level recovery replaces every hop; the outermost one's id goes to the shim and
         // the recovered conductor, so it2ssh's EndSSH, which names it, still ends the session
         // whatever id the remote reports (final review I2, ruling).
@@ -1958,6 +1965,8 @@ impl Pane {
             shim.setup.client_unique_id = id.clone();
         }
         shim.it2_inbox = it2;
+        shim.it2_proxy = retiring_proxy;
+        shim.it2_proxy.auth_pending = false;
         shim.start_recovery();
         let location = self.ssh.chain.location().unwrap_or_default().to_string();
         self.ssh.chain.push(crate::ssh_session::Hop { unique_id: shim.setup.client_unique_id.clone(), location });
@@ -1990,7 +1999,14 @@ impl Pane {
             }
             return false;
         };
-        let (parent, it2) = self.conductor.take().map(|mut shim| (shim.parent.take(), std::mem::take(&mut shim.it2_inbox))).unwrap_or_default();
+        let (parent, it2, it2_proxy) = self
+            .conductor
+            .take()
+            .map(|mut shim| {
+                let proxy = std::mem::take(&mut shim.it2_proxy);
+                (shim.parent.take(), std::mem::take(&mut shim.it2_inbox), proxy)
+            })
+            .unwrap_or_default();
         self.ssh.chain.pop();
         let mut recovered = crate::conductor::Conductor::from_recovery(&finished, parent);
         recovered.setup.flow_ledger = Some(self.ssh.flow_ledger.clone());
@@ -2000,6 +2016,8 @@ impl Pane {
         }
         // The shim's it2 state goes on (`handleRecovery` reads it off the shim).
         recovered.it2_inbox = it2;
+        recovered.it2_proxy = it2_proxy;
+        recovered.it2_proxy.auth_pending = false;
         self.conductor = Some(Box::new(recovered));
         self.adopt_recovered(&finished.dcs_id, &finished.tree());
         self.own_mut().append_banner(crate::ssh_recovery::RECOVERED);
@@ -2263,6 +2281,18 @@ impl Pane {
                             c.try_start_waiting_flow_children();
                         }
                     }
+                    Effect::It2StartRun { guid, client_unique_id, display_name, req } => {
+                        self.ssh.it2_events.push(crate::ssh_session::It2Event::StartRun { guid, client_unique_id, display_name, req });
+                    }
+                    Effect::It2Cancel { guid, connid } => {
+                        self.ssh.it2_events.push(crate::ssh_session::It2Event::Cancel { guid, connid });
+                    }
+                    Effect::It2GrantMinted(grant) => {
+                        self.ssh.it2_events.push(crate::ssh_session::It2Event::GrantMinted(grant));
+                    }
+                    Effect::It2DismissPrompt { guid } => {
+                        self.ssh.it2_events.push(crate::ssh_session::It2Event::DismissPrompt { guid });
+                    }
                     // The rest of the batch came from the failed setup (keys for its remote,
                     // its writes) and goes with it: after the pop the route is Direct, so
                     // applying it would send those bytes to whatever runs now. Only the
@@ -2281,6 +2311,8 @@ impl Pane {
                                 Effect::TimeOffset { token: Some(t), result } => self.ssh_answers.push((t, result)),
                                 // A file request is answered even when its batch is dropped (P5).
                                 Effect::FileDone { id, content, status } => self.ssh_files_out.push((id, content, status)),
+                                Effect::It2Cancel { guid, connid } => self.ssh.it2_events.push(crate::ssh_session::It2Event::Cancel { guid, connid }),
+                                Effect::It2DismissPrompt { guid } => self.ssh.it2_events.push(crate::ssh_session::It2Event::DismissPrompt { guid }),
                                 _ => {}
                             }
                         }
@@ -2331,6 +2363,32 @@ impl Pane {
     /// The answers to script calls the conductors finished, taken.
     pub fn take_ssh_answers(&mut self) -> Vec<(u64, Result<crate::ssh_clock::Offset, String>)> {
         std::mem::take(&mut self.ssh_answers)
+    }
+
+    pub fn take_ssh_it2_events(&mut self) -> Vec<crate::ssh_session::It2Event> {
+        std::mem::take(&mut self.ssh.it2_events)
+    }
+
+    pub fn conductor_by_guid(&self, guid: &str) -> Option<&crate::conductor::Conductor> {
+        let mut c = self.conductor.as_deref();
+        while let Some(cur) = c {
+            if cur.guid == guid {
+                return Some(cur);
+            }
+            c = cur.parent.as_deref();
+        }
+        None
+    }
+
+    pub fn conductor_by_guid_mut(&mut self, guid: &str) -> Option<&mut crate::conductor::Conductor> {
+        let mut c = self.conductor.as_deref_mut();
+        while let Some(cur) = c {
+            if cur.guid == guid {
+                return Some(cur);
+            }
+            c = cur.parent.as_deref_mut();
+        }
+        None
     }
 
     /// Asks the pane's Clock what to do at `now` for its SSH level and host name (`CLK:52-99`)

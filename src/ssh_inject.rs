@@ -39,6 +39,16 @@ pub static FILES: [Embedded; 8] = [
 /// cannot be injected, so it stays out of `FILES` and the payload.
 pub static LOCAL_ONLY: [Embedded; 1] = [embedded!("iterm2_shell_integration.tcsh", "")];
 
+/// Embedded remote `it2` wrapper script (`resources/ssh/it2-remote`) installed at `~/.iterm2/bin/it2` (0755).
+pub static IT2_REMOTE_WRAPPER: &[u8] = include_bytes!("../resources/ssh/it2-remote");
+/// Embedded remote `it2.py` client (`resources/ssh/it2.py`, unmodified upstream) installed at `~/.iterm2/it2.<hash>.py`.
+pub static IT2_PY_BYTES: &[u8] = include_bytes!("../resources/ssh/it2.py");
+/// 16-hex-char SHA-256 prefix matching `it2-remote` and shell integration scripts.
+pub const IT2_PY_HASH: &str = "4f5d263fc6b8b1a2";
+pub const IT2_PY_FILENAME: &str = "it2.4f5d263fc6b8b1a2.py";
+pub const IT2_BASE: &str = "/$HOME/.iterm2";
+pub const IT2_BIN_DEST: &str = "/$HOME/.iterm2/bin";
+
 /// The local folder every embedded file is said to live in, as iTerm2's flat bundle
 /// Resources hold all seven side by side.
 const RESOURCES: &str = "termurion-resources";
@@ -255,11 +265,208 @@ fn bash(dir: &str, home: &str, env: &mut Vec<(String, String)>, argv: &mut Vec<S
     true
 }
 
-/// Where a payload's bytes come from: a local file or folder, or one of `FILES`.
+/// Whether `shell` can be injected given the login shell and version reported by `getshell`
+/// (`Conductor.shellSupportsInjection(_:loginShell:loginShellVersion:)`).
+pub fn shell_supports_injection_for_login(shell: &str, login_shell: &str, login_version: &str) -> bool {
+    let shell_last = last_component(shell);
+    if shell_last == "bash" {
+        if last_component(login_shell) == "bash" {
+            return shell_supports_injection("bash", login_version);
+        }
+        if login_version.contains("GNU bash") {
+            return shell_supports_injection("bash", login_version);
+        }
+        return !shell.starts_with("/bin/");
+    }
+    shell_supports_injection(shell_last, login_version)
+}
+
+/// How the remote session is launched (`Conductor.RemoteLaunchKind`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteLaunchKind {
+    Interactive,
+    CustomShell(String),
+    Command,
+}
+
+const SHELL_NAMES: [&str; 13] = ["sh", "bash", "zsh", "fish", "xonsh", "nu", "tcsh", "csh", "ksh", "mksh", "dash", "ash", "yash"];
+
+pub fn remote_launch_kind(command_args: &[String]) -> RemoteLaunchKind {
+    let Some(first) = command_args.first() else {
+        return RemoteLaunchKind::Interactive;
+    };
+    if SHELL_NAMES.contains(&last_component(first)) {
+        RemoteLaunchKind::CustomShell(first.clone())
+    } else {
+        RemoteLaunchKind::Command
+    }
+}
+
+/// What `getshell` sets up on the remote (`Conductor.RemoteSetup`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteSetup {
+    pub inject_shell_integration: bool,
+    pub upload_it2: bool,
+    pub activate_it2: bool,
+    pub put_it2_on_shell_path: bool,
+    pub put_it2_on_command_path: bool,
+}
+
+pub fn remote_setup(
+    launch_kind: &RemoteLaunchKind,
+    supports_injection: bool,
+    should_inject_shell_integration: bool,
+    have_home: bool,
+    custom_shell_interactive: bool,
+) -> RemoteSetup {
+    if !have_home {
+        return RemoteSetup {
+            inject_shell_integration: false,
+            upload_it2: false,
+            activate_it2: false,
+            put_it2_on_shell_path: false,
+            put_it2_on_command_path: false,
+        };
+    }
+    let inject = should_inject_shell_integration && *launch_kind != RemoteLaunchKind::Command && supports_injection;
+    RemoteSetup {
+        inject_shell_integration: inject,
+        upload_it2: should_inject_shell_integration,
+        activate_it2: true,
+        put_it2_on_shell_path: should_inject_shell_integration && *launch_kind == RemoteLaunchKind::Interactive && !inject,
+        put_it2_on_command_path: *launch_kind == RemoteLaunchKind::Command
+            || (*launch_kind != RemoteLaunchKind::Interactive && !(inject && custom_shell_interactive)),
+    }
+}
+
+pub fn custom_shell_is_interactive(arguments: &[String]) -> bool {
+    let mut expecting_file = false;
+    for arg in arguments {
+        if expecting_file {
+            return false;
+        }
+        if arg == "--" || arg == "-" {
+            expecting_file = true;
+            continue;
+        }
+        if arg.starts_with("--") {
+            continue;
+        }
+        if arg.starts_with('-') || arg.starts_with('+') {
+            let letters = &arg[1..];
+            if letters.contains('i') {
+                return true;
+            }
+            if letters.contains('c') {
+                return false;
+            }
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+pub fn remote_command_string(modified_command_args: Option<&[String]>, command_args: &[String]) -> Option<String> {
+    if let Some(modified) = modified_command_args {
+        if modified.is_empty() {
+            return None;
+        }
+        let quoted: Vec<String> = modified.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
+        return Some(quoted.join(" "));
+    }
+    if command_args.is_empty() {
+        None
+    } else {
+        Some(command_args.join(" "))
+    }
+}
+
+pub fn is_simple_command(command: &str) -> bool {
+    let first_word = command.split([' ', '\t']).next().unwrap_or("");
+    const RESERVED: [&str; 28] = [
+        "!", "time", "{", "}", "if", "then", "else", "elif", "fi", "while", "until", "for", "do", "done", "case", "esac",
+        "function", "begin", "end", "not", "and", "or", "switch", "foreach", "exec", "builtin", "command", "nohup",
+    ];
+    if first_word.is_empty() || RESERVED.contains(&first_word) || matches!(first_word, "env" | "sudo") || first_word.contains('=') {
+        return false;
+    }
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for c in command.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && matches!(c, ';' | '&' | '|' | '<' | '>' | '(' | ')' | '`' | '\n' | '\r') {
+            return false;
+        }
+        if !in_single && c == '$' {
+            return false;
+        }
+    }
+    !in_single && !in_double && !escaped
+}
+
+pub fn command_putting_it2_on_path(command: &str, login_shell: &str, exec_final: bool) -> String {
+    let final_cmd = if exec_final { format!("exec {command}") } else { command.to_string() };
+    match last_component(login_shell) {
+        "sh" | "bash" | "zsh" | "ksh" | "mksh" | "dash" | "ash" | "yash" => {
+            format!("PATH=\"$HOME/.iterm2/bin:$PATH\"; export PATH; {final_cmd}")
+        }
+        "csh" | "tcsh" => format!("setenv PATH \"${{HOME}}/.iterm2/bin:${{PATH}}\"; {final_cmd}"),
+        "fish" => format!("set -gx PATH \"$HOME/.iterm2/bin\" $PATH; {final_cmd}"),
+        _ => command.to_string(),
+    }
+}
+
+pub fn framer_login_command(command: Option<&str>, put_it2_on_path: bool, login_shell: Option<&str>, launch_kind: &RemoteLaunchKind) -> Option<String> {
+    let command = command?;
+    let Some(login_shell) = login_shell.filter(|s| !s.is_empty()) else {
+        return Some(command.to_string());
+    };
+    if !put_it2_on_path {
+        return Some(command.to_string());
+    }
+    let exec_final = matches!(launch_kind, RemoteLaunchKind::CustomShell(_)) && is_simple_command(command);
+    Some(command_putting_it2_on_path(command, login_shell, exec_final))
+}
+
+pub const FRAMER_EXEC_LOGIN_MARKER: &str = "--iterm2-exec-login";
+
+pub fn framer_login_args(modified_command_args: Option<&[String]>, command_args: &[String], command: Option<&str>) -> Vec<String> {
+    if command_args.is_empty()
+        && let Some(modified) = modified_command_args
+        && !modified.is_empty()
+    {
+        let mut out = Vec::with_capacity(modified.len() + 1);
+        out.push(FRAMER_EXEC_LOGIN_MARKER.to_string());
+        out.extend(modified.iter().cloned());
+        return out;
+    }
+    command.map(|c| vec![c.to_string()]).unwrap_or_default()
+}
+
+/// Where a payload's bytes come from: a local file or folder, one of `FILES`, or the remote `it2` files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Source {
     Disk(PathBuf),
     Embedded(usize),
+    It2Wrapper,
+    It2Py,
 }
 
 /// A file or folder to copy to the remote folder `destination` (a remote path that may
@@ -312,6 +519,14 @@ pub fn injection_payloads() -> Vec<Payload> {
         .collect()
 }
 
+/// Remote `~/.iterm2/bin/it2` (0755) and `~/.iterm2/it2.<hash>.py` (0644) payloads.
+pub fn it2_payloads() -> Vec<Payload> {
+    vec![
+        Payload { source: Source::It2Wrapper, destination: IT2_BIN_DEST.to_string() },
+        Payload { source: Source::It2Py, destination: IT2_BASE.to_string() },
+    ]
+}
+
 /// A path as URL.pathComponents: "/" first, then each non-empty piece. A Windows path
 /// `C:\Users\u\x` is `["/", "C:", "Users", "u", "x"]`.
 fn components(path: &str) -> Vec<String> {
@@ -322,6 +537,8 @@ fn source_components(source: &Source) -> Vec<String> {
     match source {
         Source::Disk(p) => components(&p.to_string_lossy()),
         Source::Embedded(i) => vec!["/".to_string(), RESOURCES.to_string(), FILES[*i].name.to_string()],
+        Source::It2Wrapper => vec!["/".to_string(), RESOURCES.to_string(), "it2-bin".to_string(), "it2".to_string()],
+        Source::It2Py => vec!["/".to_string(), RESOURCES.to_string(), "it2-py".to_string(), IT2_PY_FILENAME.to_string()],
     }
 }
 
@@ -439,9 +656,13 @@ pub fn group(payloads: &[Payload]) -> Vec<(TarJob, Vec<Source>)> {
     jobs
 }
 
-/// One archive entry with an explicit header: files 0o644, folders 0o755 (named with a
-/// trailing "/"), mtime 0, owner 0.
+/// One archive entry with an explicit header: files 0o644 (or `mode`), folders 0o755 (named
+/// with a trailing "/"), mtime 0, owner 0.
 fn put<W: std::io::Write>(tar: &mut tar::Builder<W>, name: &str, data: Option<&[u8]>) -> Result<(), String> {
+    put_with_mode(tar, name, data, 0o644)
+}
+
+fn put_with_mode<W: std::io::Write>(tar: &mut tar::Builder<W>, name: &str, data: Option<&[u8]>, mode: u32) -> Result<(), String> {
     let folder = data.is_none();
     let mut header = tar::Header::new_gnu();
     header.set_mtime(0);
@@ -450,7 +671,7 @@ fn put<W: std::io::Write>(tar: &mut tar::Builder<W>, name: &str, data: Option<&[
     let data = match data {
         Some(bytes) => {
             header.set_entry_type(tar::EntryType::Regular);
-            header.set_mode(0o644);
+            header.set_mode(mode);
             header.set_size(bytes.len() as u64);
             bytes
         }
@@ -615,6 +836,14 @@ fn tarball_within(sources: &[Source], job: &TarJob, mut budget: Budget) -> Resul
                 let file = FILES.get(*i).ok_or("no such bundled file")?;
                 budget.take(file.bytes.len() as u64, file.name)?;
                 put(&mut tar, name, Some(file.bytes))?;
+            }
+            Source::It2Wrapper => {
+                budget.take(IT2_REMOTE_WRAPPER.len() as u64, "it2")?;
+                put_with_mode(&mut tar, name, Some(IT2_REMOTE_WRAPPER), 0o755)?;
+            }
+            Source::It2Py => {
+                budget.take(IT2_PY_BYTES.len() as u64, IT2_PY_FILENAME)?;
+                put(&mut tar, name, Some(IT2_PY_BYTES))?;
             }
             Source::Disk(p) => {
                 // The one judge first (mapped and SUBST drives, links to shares on the way).
@@ -1035,5 +1264,69 @@ mod tests {
         assert_eq!(hex(embedded.bytes), "d0978ca262f59f2dafb02203eeb4a427b58d25bbf2adbbaa58414502d1d292e8");
         assert_eq!(embedded.bytes, on_disk.as_slice());
         assert_eq!(embedded.subdir, "");
+    }
+
+    #[test]
+    fn remote_it2_is_on_path_first() {
+        let zshenv = std::str::from_utf8(FILES.iter().find(|f| f.name == ".zshenv").unwrap().bytes).unwrap();
+        assert!(zshenv.contains("_iterm2_put_bin_first"));
+        assert!(zshenv.contains("${HOME}/.iterm2/bin"));
+        assert!(zshenv.contains("path=(\"$_it2_bin\""));
+
+        let bash_cmd = command_putting_it2_on_path("env", "/bin/bash", false);
+        assert!(bash_cmd.starts_with("PATH=\"$HOME/.iterm2/bin:$PATH\"; export PATH; "));
+        let tcsh_cmd = command_putting_it2_on_path("env", "/bin/tcsh", false);
+        assert!(tcsh_cmd.starts_with("setenv PATH \"${HOME}/.iterm2/bin:${PATH}\"; "));
+        let fish_cmd = command_putting_it2_on_path("env", "/usr/bin/fish", false);
+        assert!(fish_cmd.starts_with("set -gx PATH \"$HOME/.iterm2/bin\" $PATH; "));
+
+        let exec_cmd = framer_login_command(Some("zsh -i"), true, Some("/bin/bash"), &RemoteLaunchKind::CustomShell("zsh".into())).unwrap();
+        assert_eq!(exec_cmd, "PATH=\"$HOME/.iterm2/bin:$PATH\"; export PATH; exec zsh -i");
+        let list_cmd = framer_login_command(Some("bash; echo done"), true, Some("/bin/bash"), &RemoteLaunchKind::CustomShell("bash".into())).unwrap();
+        assert_eq!(list_cmd, "PATH=\"$HOME/.iterm2/bin:$PATH\"; export PATH; bash; echo done");
+
+        // An interactive injected shell leaves PATH ordering to the scripts; commands and
+        // non-interactive custom shells prepend ~/.iterm2/bin.
+        assert!(!remote_setup(&RemoteLaunchKind::CustomShell("zsh".into()), true, true, true, true).put_it2_on_command_path);
+        assert!(remote_setup(&RemoteLaunchKind::CustomShell("zsh".into()), true, true, true, false).put_it2_on_command_path);
+        assert!(remote_setup(&RemoteLaunchKind::Command, true, true, true, true).put_it2_on_command_path);
+    }
+
+    #[test]
+    fn tcsh_and_no_shell_integration_still_get_it2() {
+        // tcsh cannot inject shell integration, yet still uploads it2 and enables it2 socket/path.
+        let tcsh_setup = remote_setup(&RemoteLaunchKind::Interactive, false, true, true, true);
+        assert!(!tcsh_setup.inject_shell_integration);
+        assert!(tcsh_setup.upload_it2);
+        assert!(tcsh_setup.activate_it2);
+        assert!(tcsh_setup.put_it2_on_shell_path);
+        assert!(!tcsh_setup.put_it2_on_command_path);
+
+        // --no-shell-integration does not upload files, yet still activates IT2_SOCK/IT2_NONCE/IT2_PY.
+        let no_si = remote_setup(&RemoteLaunchKind::Interactive, true, false, true, true);
+        assert!(!no_si.inject_shell_integration);
+        assert!(!no_si.upload_it2);
+        assert!(no_si.activate_it2);
+        assert!(!no_si.put_it2_on_shell_path);
+
+        // Embedded it2 payloads match upstream SHA-256 and package mode 0755 wrapper + 0644 it2.py.
+        use sha2::{Digest, Sha256};
+        let py_sha: String = Sha256::digest(IT2_PY_BYTES).iter().map(|b| format!("{b:02x}")).collect();
+        assert!(py_sha.starts_with(IT2_PY_HASH));
+        let (packed, skipped) = tarballs(&it2_payloads());
+        assert!(skipped.is_empty(), "{skipped:?}");
+        assert_eq!(packed.len(), 2);
+        assert_eq!(packed[0].1, IT2_BIN_DEST);
+        assert_eq!(packed[1].1, IT2_BASE);
+        let wrapper_entries = untar(&packed[0].0);
+        assert_eq!(wrapper_entries.len(), 1);
+        assert_eq!(wrapper_entries[0].0, "it2");
+        assert_eq!(wrapper_entries[0].1, 0o755);
+        assert_eq!(wrapper_entries[0].2, IT2_REMOTE_WRAPPER);
+        let py_entries = untar(&packed[1].0);
+        assert_eq!(py_entries.len(), 1);
+        assert_eq!(py_entries[0].0, IT2_PY_FILENAME);
+        assert_eq!(py_entries[0].1, 0o644);
+        assert_eq!(py_entries[0].2, IT2_PY_BYTES);
     }
 }

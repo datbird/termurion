@@ -198,6 +198,8 @@ impl App {
         // The last gateway's release newlines would end this one's client.
         forget_release(&mut self.tmux_release, pane);
         let Some(p) = self.panes.get_mut(&pane) else { return };
+        let origin = p.conductor.as_ref().map(|c| c.setup.client_unique_id.clone());
+        let it2_record = p.conductor.as_ref().and_then(|c| c.it2_client_record_json());
         let saved_mok = p.own().modify_other_keys();
         p.gateway = true;
         for line in BANNER {
@@ -209,6 +211,8 @@ impl App {
         let mut ctl = crate::tmux_controller::Controller::new(tmux_handshake::FIRST_FREE_TAG);
         ctl.client = client;
         ctl.prefs = self.tmux_prefs(pane, client.1);
+        ctl.origin = origin;
+        ctl.it2_client_record = it2_record;
         crate::rlog!("tmux gateway started: pane {}", pane);
         let mut t = TmuxGw::new(newline, self.globals.bool("TolerateUnrecognizedTmuxCommands"), name, ctl, dcs_id);
         t.saved_mok = saved_mok;

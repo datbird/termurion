@@ -384,7 +384,21 @@ impl App {
                 let servers: Vec<crate::tmux_handshake::ServerView> = self
                     .tmux
                     .values()
-                    .map(|t| crate::tmux_handshake::ServerView { pid: t.hs.server_pid, socket: t.hs.socket_path.as_deref(), local: t.ctl.server_local, shown: u32::try_from(pane as i64).ok().and_then(|p| t.panes.get(&p)).map(|(pane, _)| *pane).filter(|p| self.panes.contains_key(p)) })
+                    .map(|t| {
+                        let shown = u32::try_from(pane as i64)
+                            .ok()
+                            .filter(|p| t.ctl.pane_is_in_known_layout(*p))
+                            .and_then(|p| t.panes.get(&p))
+                            .map(|(pane, _)| *pane)
+                            .filter(|p| self.panes.contains_key(p));
+                        crate::tmux_handshake::ServerView {
+                            pid: t.hs.server_pid,
+                            socket: t.hs.socket_path.as_deref(),
+                            local: t.ctl.server_local,
+                            origin: t.ctl.origin.as_deref(),
+                            shown,
+                        }
+                    })
                     .collect();
                 // Empty when no connected server answers, as iTerm2's.
                 let id = crate::tmux_handshake::locate_pane(&servers, path, pid as i64, pane as i64, origin);

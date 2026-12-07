@@ -776,6 +776,7 @@ impl App {
                             }
                         // iTerm2 detaches this connection when the other one stays.
                         if let Some(t) = self.tmux.get_mut(&gw) {
+                            t.ctl.withdraw_it2_client(&mut t.gw);
                             t.gw.detach();
                         }
                         self.tmux_flush(gw);
@@ -1514,6 +1515,7 @@ impl App {
             }
             self.tmux_print(gw, "Detaching...");
             if let Some(t) = self.tmux.get_mut(&gw) {
+                t.ctl.withdraw_it2_client(&mut t.gw);
                 t.gw.detach();
             }
             self.tmux_flush(gw);

@@ -5,6 +5,25 @@
 use crate::ssh_handshake::{bootstrap, end_banner, Handshake, CONDUCTOR_SH};
 use std::path::{Path, PathBuf};
 
+/// Events emitted by a pane's conductor for the app's remote `it2` subsystem.
+#[derive(Clone, Debug, PartialEq)]
+pub enum It2Event {
+    StartRun {
+        guid: String,
+        client_unique_id: String,
+        display_name: String,
+        req: crate::conductor_it2::IT2StartRequest,
+    },
+    Cancel {
+        guid: String,
+        connid: String,
+    },
+    GrantMinted(crate::it2_host_grants::IT2HostGrant),
+    DismissPrompt {
+        guid: String,
+    },
+}
+
 /// Whether the conductor hook exists: true since 14b (it was false in 14a, when no pane
 /// entered the connecting state and no conductor was typed).
 pub const CONDUCTOR_READY: bool = true;
@@ -110,6 +129,8 @@ pub struct PaneSsh {
     pub let_go_dcs_ids: std::collections::VecDeque<String>,
     /// Recovery/hook refusals after Disconnect/Abandon (shared with `Hook::Tree`).
     pub recovery_refusals: std::sync::Arc<std::sync::Mutex<crate::flow_control::FramerRecoveryRefusals>>,
+    /// Remote `it2` events emitted by `Pane::apply_ssh_effects` for the app to drain.
+    pub it2_events: Vec<It2Event>,
 }
 
 impl Default for PaneSsh {
@@ -129,6 +150,7 @@ impl Default for PaneSsh {
             disconnected_ids: std::collections::VecDeque::new(),
             let_go_dcs_ids: std::collections::VecDeque::new(),
             recovery_refusals: std::sync::Arc::new(std::sync::Mutex::new(crate::flow_control::FramerRecoveryRefusals::default())),
+            it2_events: Vec::new(),
         }
     }
 }

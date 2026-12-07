@@ -70,6 +70,8 @@ pub(super) enum Origin {
     Binding { pane: PaneId, key: String, nth: u64 },
     /// A popover page's `iterm2Invoke` (`WVW:211-215`): the view, the page's callback (empty when it gave none) and the invoked function's signature (a failure is logged to the connection that registered it, `BASE:433-436`).
     WebView { view: ViewId, callback: String, signature: String },
+    /// Remote `it2` synchronous in-process invocation.
+    RemoteIt2 { key: u64 },
 }
 
 /// Whether Initial Text must wait: an SSH profile's session with no conductor yet is still at
@@ -812,6 +814,9 @@ impl App {
                 if let (Some(bytes), Some(p)) = (initial_text_bytes(&r), self.panes.get_mut(pane)) {
                     p.input(&bytes);
                 }
+            }
+            Origin::RemoteIt2 { key } => {
+                self.it2_sync_answers.insert(*key, r);
             }
         }
     }

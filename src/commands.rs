@@ -87,7 +87,7 @@ pub const DONE: &[&str] = &[
     "setWindowStyle:|Bottom of Screen", "setWindowStyle:|Top of Screen", "setWindowStyle:|Left of Screen",
     "setWindowStyle:|Right of Screen", "toggleToolbeltVisibility:", "setDefaultToolbeltWidth:",
     "irPrev:", "clearInstantReplay:", "exportRecording:", "loadRecording:", "openAIChats:", "openAIChat:", "toggleShowInlineChat:", "performNaturalLanguageQuery:", "explainOutputWithAI:", "openPasswordManager:",
-    "sshDisconnect:", "downloadFiles:",
+    "sshDisconnect:", "downloadFiles:", "toggleRemoteHostCanControlIterm2:",
     "installClaudeCodeIntegration:", "reinstallClaudeCodeIntegration:", "uninstallClaudeCodeIntegration:",
     "exitWorkgroup:", "previousWorkgroupPeer:", "nextWorkgroupPeer:",
     "newFloatingPaneWithCurrentProfile:", "moveSessionToFloatingPane:",
@@ -107,10 +107,6 @@ const NOT_APPLICABLE: &[(&str, &str)] = &[
     (
         "installAlreadyDownloadedPythonRuntime:",
         "Disabled, as iTerm2 does under its default uv setting; Termurion always provisions Python through uv.",
-    ),
-    (
-        "toggleRemoteHostCanControlIterm2:",
-        "Milestone 11 did not port the it2 command tree, so there is nothing for a remote host to control.",
     ),
     (
         "debugCheckSettingsControlTruncation:",
@@ -517,8 +513,8 @@ mod tests {
         assert_eq!(status(find("downloadFiles:", "Download Files...")), Status::Done, "14d");
         assert_eq!(
             status(find("toggleRemoteHostCanControlIterm2:", "Remote host can control Termurion")),
-            Status::NotApplicable("Milestone 11 did not port the it2 command tree, so there is nothing for a remote host to control."),
-            "14e ruling 3: not applicable, no milestone"
+            Status::Done,
+            "1.1.18 Task 7"
         );
         assert_eq!(owner(find("toggleCopyMode:", "Copy Mode")), 5, "done in 5, and not moved with ssh");
         assert!(DISABLED_UNDER_UV.contains(&"installAlreadyDownloadedPythonRuntime:"));
@@ -621,7 +617,7 @@ mod tests {
 
     #[test]
     fn a_not_applicable_command_is_unavailable_and_owns_no_chord() {
-        let item = find("toggleRemoteHostCanControlIterm2:", "Remote host can control Termurion");
+        let item = find("toggleSecureInput:", "Secure Keyboard Entry");
         assert!(matches!(status(item), Status::NotApplicable(_)));
         assert!(status(item).unavailable());
         assert!(Status::Later(14).unavailable());

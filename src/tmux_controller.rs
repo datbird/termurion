@@ -372,6 +372,12 @@ pub struct Controller {
     /// The other clients (tmux 3.6 and later), made once per connection.
     tracker: Option<crate::tmux_clients::Tracker>,
     client_name_asked: bool,
+    /// SSH conductor `client_unique_id` owning this gateway (None for local tmux).
+    pub origin: Option<String>,
+    /// Tmux's `#{client_name}` for this client, once retrieved.
+    pub tmux_client_name: Option<String>,
+    /// JSON `{sock, nonce, py}` record advertised in `@it2_client_<hex>` when over SSH.
+    pub it2_client_record: Option<String>,
     /// get-clipboard and set-clipboard levels.
     clip_get: u8,
     clip_set: u8,
@@ -498,6 +504,9 @@ impl Controller {
             user_vars: HashMap::new(),
             tracker: None,
             client_name_asked: false,
+            origin: None,
+            tmux_client_name: None,
+            it2_client_record: None,
             clip_get: 0,
             clip_set: 0,
             per_window: HashMap::new(),
@@ -553,6 +562,42 @@ impl Controller {
     /// The window that shows `pane`.
     pub fn window_of(&self, pane: u32) -> Option<u32> {
         self.windows.iter().find(|(_, ps)| ps.contains(&pane)).map(|(w, _)| *w)
+    }
+
+    pub fn pane_is_in_known_layout(&self, pane: u32) -> bool {
+        self.window_of(pane).is_some()
+    }
+
+    pub fn it2_client_option_name(client_name: &str) -> String {
+        let hex: String = client_name.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        format!("@it2_client_{hex}")
+    }
+
+    pub fn command_advertising_it2_client(record_json: &str, client_name: &str) -> String {
+        let hex: String = record_json.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        format!("set -g {} \"c_{hex}\"", Self::it2_client_option_name(client_name))
+    }
+
+    pub fn command_withdrawing_it2_client(client_name: &str) -> String {
+        format!("set -gu {}", Self::it2_client_option_name(client_name))
+    }
+
+    pub fn advertise_it2_client(&self, gw: &mut Gateway) {
+        let (Some(record), Some(name)) = (self.it2_client_record.as_deref(), self.tmux_client_name.as_deref()) else {
+            return;
+        };
+        if !record.is_empty() && !name.is_empty() {
+            gw.send(&Self::command_advertising_it2_client(record, name), None, Flags { tolerate: true, ..Default::default() });
+        }
+    }
+
+    pub fn withdraw_it2_client(&self, gw: &mut Gateway) {
+        let Some(name) = self.tmux_client_name.as_deref() else {
+            return;
+        };
+        if !name.is_empty() && self.it2_client_record.is_some() {
+            gw.send(&Self::command_withdrawing_it2_client(name), None, Flags { tolerate: true, ..Default::default() });
+        }
     }
 
     /// The tmux tabs' sizes in cells (by tmux window) after Termurion laid them out: per
@@ -1577,7 +1622,7 @@ impl Controller {
             return;
         }
         // iTerm2's initializeClientTracker (once) and the clipboard monitors (each session).
-        if self.v() >= 3.6 && !self.client_name_asked {
+        if (self.v() >= 3.6 || self.it2_client_record.is_some()) && !self.client_name_asked {
             self.client_name_asked = true;
             let t = self.tag(Req::ClientName);
             gw.send("display-message -p '#{client_name}'", Some(t), Flags { tolerate: true, ..Default::default() });
@@ -1637,7 +1682,11 @@ impl Controller {
             }
             Req::ClientName => {
                 let me = text.trim();
-                if let (true, false, Some((s, _))) = (ok, me.is_empty(), self.session.clone()) {
+                if !me.is_empty() {
+                    self.tmux_client_name = Some(me.to_string());
+                    self.advertise_it2_client(gw);
+                }
+                if let (true, false, Some((s, _))) = (ok && self.v() >= 3.6, me.is_empty(), self.session.clone()) {
                     self.tracker = Some(crate::tmux_clients::Tracker::new(me, s));
                     self.list_clients(gw);
                 }
@@ -2161,6 +2210,9 @@ impl Controller {
             Note::PasteBufferChanged(name) => return vec![Action::PasteBuffer(name)],
             Note::ClientSessionChanged(_) => self.list_clients(gw),
             Note::ClientDetached(name) => {
+                if !name.is_empty() && self.it2_client_record.is_some() {
+                    gw.send(&Self::command_withdrawing_it2_client(&name), None, Flags { tolerate: true, ..Default::default() });
+                }
                 if let Some(t) = self.tracker.as_mut() {
                     t.detached(&name);
                 }

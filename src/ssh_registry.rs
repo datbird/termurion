@@ -46,6 +46,15 @@ impl Registry {
         out
     }
 
+    /// Conductors whose `identity.string_identifier(local_user) == host_identifier`.
+    pub fn guids_for_host_identifier(&self, host_identifier: &str, local_user: &str) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|(_, identity)| identity.string_identifier(local_user) == host_identifier)
+            .map(|(guid, _)| guid.clone())
+            .collect()
+    }
+
     /// Applies a pane's changes in order. True when there were any.
     pub fn apply(&mut self, changes: Vec<Change>) -> bool {
         let any = !changes.is_empty();

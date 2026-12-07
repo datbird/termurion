@@ -333,7 +333,7 @@ pub enum Failure {
 }
 
 impl Failure {
-    fn reason(&self) -> &str {
+    pub fn reason(&self) -> &str {
         match self {
             Failure::Function(r) | Failure::Transport(r) => r,
         }
@@ -371,7 +371,7 @@ fn say(err: &mut dyn std::io::Write, text: &str) {
 /// tmux pane, then the caller's own session. Ok(None) is a pane that did not resolve under
 /// `--quiet-if-unresolved`. Never falls back to another session: a pane that was asked for and not
 /// found fails rather than land on whatever is current.
-fn target(session: &Option<String>, tmux: &Tmux, term: Option<&str>, api: &mut dyn It2Api) -> Result<Option<String>, String> {
+fn target(session: &Option<String>, tmux: &Tmux, term: Option<&str>, origin: &str, api: &mut dyn It2Api) -> Result<Option<String>, String> {
     if let Some(s) = session.as_deref().filter(|s| !s.is_empty()) {
         if s == "all" {
             return Err("\u{201C}all\u{201D} is not a target for this command; it acts on one session. Name a session ID, or omit --session for the active one.".to_string());
@@ -382,7 +382,7 @@ fn target(session: &Option<String>, tmux: &Tmux, term: Option<&str>, api: &mut d
         Resolution::NotRequested => crate::cc_status::session_id(term).map(Some).ok_or_else(|| "no session: pass --session or run it inside a Termurion session".to_string()),
         Resolution::Malformed => Err(TMUX_MALFORMED.to_string()),
         Resolution::Address(a) => {
-            let call = format!("iterm2.session_id_for_tmux_pane(socket_path: {}, server_pid: {}, pane: {}, origin: \"\")", q(&a.socket_path), a.server_pid, a.pane);
+            let call = format!("iterm2.session_id_for_tmux_pane(socket_path: {}, server_pid: {}, pane: {}, origin: {})", q(&a.socket_path), a.server_pid, a.pane, q(origin));
             let missing = match api.invoke(None, &call) {
                 Ok(v) => match v.as_str().filter(|s| !s.is_empty()) {
                     Some(id) => return Ok(Some(id.to_string())),
@@ -397,10 +397,14 @@ fn target(session: &Option<String>, tmux: &Tmux, term: Option<&str>, api: &mut d
 
 /// Runs one command: 0, or 1 with one line on `err` (never a cookie).
 pub fn run(c: &Command, term_session_id: Option<&str>, api: &mut dyn It2Api, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> i32 {
+    run_with_origin(c, term_session_id, "", api, out, err)
+}
+
+pub fn run_with_origin(c: &Command, term_session_id: Option<&str>, origin: &str, api: &mut dyn It2Api, out: &mut dyn std::io::Write, err: &mut dyn std::io::Write) -> i32 {
     let result = match c {
         Command::List { json, format } => list(*json, format.as_deref(), term_session_id, api, out, err),
-        Command::Add { session, tmux, .. } | Command::Archive { session, tmux } | Command::Delete { session, tmux, .. } => clippings(c, session, tmux, term_session_id, api, out),
-        Command::SetVar { session, tmux, peer_name, variable, value } => set_var(session, tmux, peer_name.as_deref(), variable, value, term_session_id, api, out),
+        Command::Add { session, tmux, .. } | Command::Archive { session, tmux } | Command::Delete { session, tmux, .. } => clippings(c, session, tmux, term_session_id, origin, api, out),
+        Command::SetVar { session, tmux, peer_name, variable, value } => set_var(session, tmux, peer_name.as_deref(), variable, value, term_session_id, origin, api, out),
     };
     match result {
         Ok(()) => 0,
@@ -411,6 +415,76 @@ pub fn run(c: &Command, term_session_id: Option<&str>, api: &mut dyn It2Api, out
     }
 }
 
+/// Executes an `it2` invocation received from a remote host over SSH integration.
+pub fn run_remote<A: It2Api + crate::cc_status::Api>(
+    args: &[String],
+    origin: &str,
+    origin_session_id: Option<&str>,
+    context: &crate::conductor_it2::IT2ClientContext,
+    api: &mut A,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    let env_tmux = || {
+        let t = context.environment.get("TMUX").filter(|s| !s.is_empty()).cloned();
+        let p = context.environment.get("TMUX_PANE").filter(|s| !s.is_empty()).cloned();
+        (t, p)
+    };
+    match hook_run(args) {
+        HookRun::NotHook => {}
+        HookRun::Bad => return 0,
+        HookRun::Agent(agent) => {
+            let stdin = context.stdin.as_deref().map(|b| String::from_utf8_lossy(b).into_owned()).unwrap_or_default();
+            let zellij = context.environment.get("ZELLIJ").map(String::as_str);
+            let (t, p) = env_tmux();
+            let resolved_tmux = if t.is_some() && p.is_some() {
+                let tmux = Tmux { tmux: t, pane: p, quiet: true };
+                target(&None, &tmux, None, origin, api).ok().flatten()
+            } else {
+                None
+            };
+            let term_owned = resolved_tmux.or_else(|| {
+                if context.environment.contains_key("TMUX") {
+                    None
+                } else {
+                    context
+                        .environment
+                        .get("TERM_SESSION_ID")
+                        .cloned()
+                        .or_else(|| origin_session_id.map(|s| if s.contains(':') { s.to_string() } else { format!("w0t0p0:{s}") }))
+                }
+            });
+            return handle_agent_hook(agent, term_owned.as_deref(), zellij, &stdin, api, err, &|| crate::cc_status::RunMode::Undetermined);
+        }
+    }
+    let mut cmd = match parse(args, origin_session_id) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = writeln!(err, "{e}");
+            return 2;
+        }
+    };
+    // Supply remote TMUX/TMUX_PANE defaults when neither --session nor --tmux was passed.
+    let (t, p) = env_tmux();
+    if t.is_some() || p.is_some() {
+        match &mut cmd {
+            Command::Add { session, tmux, .. }
+            | Command::Archive { session, tmux }
+            | Command::Delete { session, tmux, .. }
+            | Command::SetVar { session, tmux, .. } => {
+                if session.is_none() && matches!(tmux.resolution(), Resolution::NotRequested) {
+                    tmux.tmux = t;
+                    tmux.pane = p;
+                }
+            }
+            Command::List { .. } => {}
+        }
+    }
+    let origin_term = origin_session_id.map(|s| if s.contains(':') { s.to_string() } else { format!("w0t0p0:{s}") });
+    let term = context.environment.get("TERM_SESSION_ID").map(String::as_str).or(origin_term.as_deref());
+    run_with_origin(&cmd, term, origin, api, out, err)
+}
+
 fn set_var(
     session: &Option<String>,
     tmux: &Tmux,
@@ -418,6 +492,7 @@ fn set_var(
     variable: &str,
     value: &str,
     term: Option<&str>,
+    origin: &str,
     api: &mut dyn It2Api,
     out: &mut dyn std::io::Write,
 ) -> Result<(), String> {
@@ -431,7 +506,7 @@ fn set_var(
         let session_id = if session.as_deref() == Some("all") {
             "all".to_string()
         } else {
-            let Some(id) = target(session, tmux, term, api)? else { return Ok(()) };
+            let Some(id) = target(session, tmux, term, origin, api)? else { return Ok(()) };
             id
         };
         api.set_variables(&session_id, &[(variable, &json_value(value))])?;
@@ -447,7 +522,7 @@ fn set_var(
     if session.as_deref() == Some("active") {
         return Err("With --peer-name, leave out --session to use the session it2 is running in. \u{201C}active\u{201D} is whichever session has focus, which may be in another workgroup.".to_string());
     }
-    let Some(session_id) = target(session, tmux, term, api)? else { return Ok(()) };
+    let Some(session_id) = target(session, tmux, term, origin, api)? else { return Ok(()) };
     if explicit {
         let allowed = match caller.as_deref() {
             Some(c) => c.eq_ignore_ascii_case(&session_id),
@@ -473,8 +548,8 @@ fn set_var(
     Ok(())
 }
 
-fn clippings(c: &Command, session: &Option<String>, tmux: &Tmux, term: Option<&str>, api: &mut dyn It2Api, out: &mut dyn std::io::Write) -> Result<(), String> {
-    let Some(session) = target(session, tmux, term, api)? else { return Ok(()) };
+fn clippings(c: &Command, session: &Option<String>, tmux: &Tmux, term: Option<&str>, origin: &str, api: &mut dyn It2Api, out: &mut dyn std::io::Write) -> Result<(), String> {
+    let Some(session) = target(session, tmux, term, origin, api)? else { return Ok(()) };
     let failure = match c {
         Command::Add { .. } => "Add clipping failed",
         Command::Archive { .. } => "Archive clippings failed",
@@ -1272,5 +1347,79 @@ mod tests {
         // Allows --session naming own session (case-insensitive).
         let own = cmd(&["session", "set-var", "--peer-name", "Browser", "--session=abc", "user.browserURL", "https://example.com/"]);
         assert_eq!(go(&own, Some("w0t0p0:ABC"), &mut peer_api).0, 0);
+    }
+
+    impl crate::cc_status::Api for Fake {
+        fn invoke(&mut self, session: &str, invocation: &str) -> Result<Value, String> {
+            It2Api::invoke(self, Some(session), invocation).map_err(|f| f.reason().to_string())
+        }
+    }
+
+    #[test]
+    fn remote_it2_without_a_session_acts_on_its_own() {
+        let mut api = ok_null();
+        let ctx = crate::conductor_it2::IT2ClientContext::default();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_remote(
+            &args(&["session", "set-var", "user.hello", "world"]),
+            "origin-1",
+            Some("42"),
+            &ctx,
+            &mut api,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!((code, String::from_utf8_lossy(&err).as_ref()), (0, ""));
+        assert_eq!(api.var_sets, vec![("42".into(), "user.hello".into(), "\"world\"".into())]);
+
+        // When no origin session is available (e.g. unplaced tmux gateway), fails without targeting anything.
+        let (mut out2, mut err2) = (Vec::new(), Vec::new());
+        let code2 = run_remote(
+            &args(&["session", "archive-clippings"]),
+            "origin-1",
+            None,
+            &ctx,
+            &mut api,
+            &mut out2,
+            &mut err2,
+        );
+        assert_eq!(code2, 1);
+        assert!(api.calls.is_empty());
+    }
+
+    #[test]
+    fn a_tmux_pane_this_connection_does_not_show_is_refused() {
+        use crate::tmux_handshake::{locate_pane, ServerView};
+        let servers = [
+            ServerView { pid: Some(42), socket: Some("/tmp/tmux-1000/default"), local: false, origin: Some("conn-A"), shown: Some(99) },
+            ServerView { pid: Some(42), socket: Some("/tmp/tmux-1000/default"), local: false, origin: Some("conn-B"), shown: None },
+        ];
+        let mut api = fake(move |_, inv| {
+            if inv.contains("session_id_for_tmux_pane") {
+                let marker = "origin: \"";
+                let start = inv.find(marker).unwrap() + marker.len();
+                let end = inv[start..].find('"').unwrap() + start;
+                let origin = &inv[start..end];
+                let id = locate_pane(&servers, "/tmp/tmux-1000/default", 42, 3, origin);
+                return Ok(Value::String(id.map(|p| p.to_string()).unwrap_or_default()));
+            }
+            Ok(Value::Null)
+        });
+        let mut ctx = crate::conductor_it2::IT2ClientContext::default();
+        ctx.environment.insert("TMUX".into(), "/tmp/tmux-1000/default,42,0".into());
+        ctx.environment.insert("TMUX_PANE".into(), "%3".into());
+
+        // Connection B does NOT show %3: refused cleanly, archive_clippings never fires.
+        let (mut out_b, mut err_b) = (Vec::new(), Vec::new());
+        let code_b = run_remote(&args(&["session", "archive-clippings"]), "conn-B", None, &ctx, &mut api, &mut out_b, &mut err_b);
+        assert_eq!(code_b, 1);
+        assert!(String::from_utf8_lossy(&err_b).contains("No session is showing that tmux pane"));
+        assert!(!api.calls.iter().any(|(_, c)| c.contains("archive_clippings")), "{:?}", api.calls);
+
+        // Connection A DOES show %3 -> session 99: succeeds.
+        let (mut out_a, mut err_a) = (Vec::new(), Vec::new());
+        let code_a = run_remote(&args(&["session", "archive-clippings"]), "conn-A", None, &ctx, &mut api, &mut out_a, &mut err_a);
+        assert_eq!((code_a, String::from_utf8_lossy(&err_a).as_ref()), (0, ""));
+        assert!(api.calls.iter().any(|(s, c)| s.as_deref() == Some("99") && c == "iterm2.archive_clippings()"), "{:?}", api.calls);
     }
 }

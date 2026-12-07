@@ -705,8 +705,10 @@ impl Hook {
                             }
                         }
                         Token::It2(payload) => {
-                            self.record_it2_arrival(&payload, carrier_ms);
-                            out.push(Out::Ssh(Token::It2(payload), self.depth));
+                            if self.owner.is_some() {
+                                self.record_it2_arrival(&payload, carrier_ms);
+                                out.push(Out::Ssh(Token::It2(payload), self.depth));
+                            }
                         }
                         Token::Terminate { pid, rc } => {
                             self.children.remove(&pid);
@@ -994,8 +996,10 @@ mod tests {
                                 }
                             }
                             Token::It2(payload) => {
-                                self.record_it2_arrival(&payload, None);
-                                out.push(Out::Ssh(Token::It2(payload), self.depth));
+                                if self.owner.is_some() {
+                                    self.record_it2_arrival(&payload, None);
+                                    out.push(Out::Ssh(Token::It2(payload), self.depth));
+                                }
                             }
                             Token::Terminate { pid, rc } => {
                                 self.children.remove(&pid);
@@ -2176,5 +2180,10 @@ mod tests {
 
         assert!(h.ledger().take_events(1).is_empty(), "side-channel hook must not record into active depth-1 ledger");
         assert!(!outs.iter().any(|o| matches!(o, Out::FlowExecuted { depth: 1, .. })), "side-channel must not emit FlowExecuted: {outs:?}");
+        assert!(!outs.iter().any(|o| matches!(o, Out::Ssh(Token::It2(_), _))), "side-channel must not inject %it2 into a live conductor: {outs:?}");
+
+        // Owning depth-0 hook DOES forward %it2.
+        let own_outs = h.feed(&osc134("%it2 c open"));
+        assert!(own_outs.iter().any(|o| matches!(o, Out::Ssh(Token::It2(p), 0) if p == "c open")), "{own_outs:?}");
     }
 }

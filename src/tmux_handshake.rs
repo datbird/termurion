@@ -157,22 +157,35 @@ pub fn serves_requested_server(pid: Option<u32>, socket: Option<&str>, req_pid: 
 }
 
 /// One connected tmux server as `locate_pane` sees it: its pid and socket path, whether it runs on this
-/// computer, and the session showing the asked pane (if its gateway has opened it).
+/// computer, the SSH conductor origin that owns the gateway (None for local), and the session showing
+/// the asked pane (if its gateway has opened it).
 pub struct ServerView<'a> {
     pub pid: Option<u32>,
     pub socket: Option<&'a str>,
     pub local: bool,
+    pub origin: Option<&'a str>,
     pub shown: Option<u64>,
 }
 
 /// `TmuxPaneLocator.session`: the session showing `pane` of the server an address names, or None when no
-/// connected server answers to it (the function then answers an empty string). Only a local server can
-/// answer an empty origin; Termurion has no conductor, so a named origin never matches.
+/// connected server answers to it (the function then answers an empty string).
+/// Local requests (`origin == ""`) match only local un-origined servers; remote requests match only
+/// gateways belonging to that exact SSH connection (`s.origin == Some(origin)`).
 pub fn locate_pane(servers: &[ServerView], socket_path: &str, server_pid: i64, pane: i64, origin: &str) -> Option<u64> {
-    if !address_in_range(socket_path, server_pid, pane) || !origin.is_empty() {
+    if !address_in_range(socket_path, server_pid, pane) {
         return None;
     }
-    servers.iter().filter(|s| s.local && serves_requested_server(s.pid, s.socket, server_pid, socket_path)).find_map(|s| s.shown)
+    servers
+        .iter()
+        .filter(|s| {
+            let origin_matches = if origin.is_empty() {
+                s.local && s.origin.is_none()
+            } else {
+                s.origin == Some(origin)
+            };
+            origin_matches && serves_requested_server(s.pid, s.socket, server_pid, socket_path)
+        })
+        .find_map(|s| s.shown)
 }
 
 /// The name of the foreground job under the gateway pane's shell `pid` (the tmux client, or ssh).
@@ -536,7 +549,8 @@ mod tests {
 
     #[test]
     fn a_pane_address_finds_its_session() {
-        let v = |pid, socket, local, shown| ServerView { pid, socket, local, shown };
+        let v = |pid, socket, local, shown| ServerView { pid, socket, local, origin: None, shown };
+        let vo = |pid, socket, origin, shown| ServerView { pid, socket, local: false, origin: Some(origin), shown };
         let servers = [v(Some(7), Some("/tmp/s/a"), true, None), v(Some(42), Some("/tmp/s/b"), true, Some(9)), v(Some(42), None, true, Some(10))];
         // The server's pid and socket path match: the session showing the pane.
         assert_eq!(locate_pane(&servers, "/tmp/s/b", 42, 3, ""), Some(9));
@@ -545,9 +559,14 @@ mod tests {
         assert_eq!(locate_pane(&servers, "/tmp/s/b", 43, 3, ""), None, "wrong pid");
         assert_eq!(locate_pane(&servers[..1], "/tmp/s/a", 7, 0, ""), None, "the server shows no such pane");
         assert_eq!(locate_pane(&[], "/tmp/s/a", 7, 0, ""), None);
-        // A server over ssh, a named origin, and an address out of range answer nothing.
+        // A server over ssh, an unmatched origin, and an address out of range answer nothing.
         assert_eq!(locate_pane(&[v(Some(42), Some("/tmp/s/b"), false, Some(9))], "/tmp/s/b", 42, 3, ""), None);
         assert_eq!(locate_pane(&servers, "/tmp/s/b", 42, 3, "conductor-1"), None);
+        // Matching SSH conductor origin resolves; another conductor's origin does not.
+        let remote = [vo(Some(42), Some("/tmp/s/b"), "conductor-1", Some(12))];
+        assert_eq!(locate_pane(&remote, "/tmp/s/b", 42, 3, "conductor-1"), Some(12));
+        assert_eq!(locate_pane(&remote, "/tmp/s/b", 42, 3, "conductor-2"), None);
+        assert_eq!(locate_pane(&remote, "/tmp/s/b", 42, 3, ""), None);
         assert_eq!(locate_pane(&servers, "", 42, 3, ""), None);
         assert_eq!(locate_pane(&servers, "/tmp/s/b", 0, 3, ""), None);
         assert_eq!(locate_pane(&servers, "/tmp/s/b", 42, -1, ""), None);

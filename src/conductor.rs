@@ -9,7 +9,7 @@ use crate::flow_control::{FlowLedger, FlowOffReason, FlowSnapshot, FramerFlowCon
 use crate::ssh_jumps::Reconnection;
 use crate::ssh_args::{HostnameFinder, Identity, ParsedArgs};
 use crate::ssh_recovery::{RecoveryInfo, Tree};
-use crate::ssh_inject::{expand_local_tilde, injection_payloads, last_component, modify_remote, shell_supports_injection, tarballs, tweak_destination, Payload, Source, INTEGRATION_SUBDIR};
+use crate::ssh_inject::{expand_local_tilde, injection_payloads, last_component, modify_remote, tarballs, tweak_destination, Payload, Source, INTEGRATION_SUBDIR};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -126,6 +126,9 @@ pub enum Command {
     FramerFlowOnVersion1,
     FramerDrain,
     FramerPing,
+    FramerIT2Listen(String),
+    FramerIT2Send { connid: String, data: Vec<u8> },
+    FramerIT2Close(String),
 }
 
 impl Command {
@@ -145,6 +148,9 @@ impl Command {
                     .chain(pairs.iter().map(|(k, v)| format!("{k}={v}")))
                     .collect()
             }
+            Command::FramerIT2Listen(path) => vec!["it2listen".to_string(), path.clone()],
+            Command::FramerIT2Send { connid, data } => vec!["it2send".to_string(), connid.clone(), b64(data)],
+            Command::FramerIT2Close(connid) => vec!["it2close".to_string(), connid.clone()],
             _ => self.string_value().split('\n').map(String::from).collect(),
         }
     }
@@ -185,6 +191,9 @@ impl Command {
             Command::FramerFlowOnVersion1 => "flow\non".into(),
             Command::FramerDrain => "drain".into(),
             Command::FramerPing => "ping".into(),
+            Command::FramerIT2Listen(path) => lines(&["it2listen", path]),
+            Command::FramerIT2Send { connid, data } => lines(&["it2send", connid, &b64(data)]),
+            Command::FramerIT2Close(connid) => lines(&["it2close", connid]),
         }
     }
 
@@ -222,15 +231,17 @@ impl Command {
             Command::FramerFlowOnVersion1 => "flow on".into(),
             Command::FramerDrain => "drain".into(),
             Command::FramerPing => "ping".into(),
+            Command::FramerIT2Listen(path) => format!("it2listen {path}"),
+            Command::FramerIT2Send { connid, data } => format!("it2send {connid} ({} bytes)", data.len()),
+            Command::FramerIT2Close(connid) => format!("it2close {connid}"),
         }
     }
 
     /// supportsPipelining (`CD:1375-1386`): several may be written before the first answers.
-    /// Among the file commands only a fetch pipelines (`CD:1375-1388`); iTerm2's
-    /// `framerIT2Send` is not built (ruling 3).
+    /// Among the file commands only a fetch pipelines (`CD:1375-1388`).
     pub fn supports_pipelining(&self) -> bool {
         match self {
-            Command::FramerSend { .. } => true,
+            Command::FramerSend { .. } | Command::FramerIT2Send { .. } => true,
             Command::FramerFile(sub) => sub.pipelines(),
             _ => false,
         }
@@ -240,7 +251,7 @@ impl Command {
     /// command that pipelines has a size; the others are `usize::MAX`.
     pub fn size(&self) -> usize {
         match self {
-            Command::FramerSend { .. } => self.string_value().chars().count() * 4 / 3,
+            Command::FramerSend { .. } | Command::FramerIT2Send { .. } => self.string_value().chars().count() * 4 / 3,
             Command::FramerFile(sub) if sub.pipelines() => self.string_value().chars().count() * 4 / 3,
             _ => usize::MAX,
         }
@@ -465,6 +476,19 @@ pub enum Effect {
     FlowGrantLost { depth: i32 },
     /// The conductor at `parent_depth` started flow control v2; nested children can proceed.
     FlowParentV2Ready { parent_depth: i32 },
+    /// Remote `it2` command arrived over `%it2`; the app checks policy/grants and executes it.
+    It2StartRun {
+        guid: String,
+        client_unique_id: String,
+        display_name: String,
+        req: crate::conductor_it2::IT2StartRequest,
+    },
+    /// Remote `it2` connection closed or cancelled while active.
+    It2Cancel { guid: String, connid: String },
+    /// Remote host grant file write succeeded on the remote host; persist `NoSyncIT2HostGrants`.
+    It2GrantMinted(crate::it2_host_grants::IT2HostGrant),
+    /// Dismiss any pending on-screen authorization prompt for `guid` (fail-closed teardown/recovery).
+    It2DismissPrompt { guid: String },
 }
 
 /// What an unhook restores (Decision: the remote host and the working directory).
@@ -535,6 +559,10 @@ pub enum Handler {
     FlowOn { version: u8, retries_left: u8, lines: Vec<String> },
     /// Relayed flow grant sent as a high-priority keystroke through a parent conductor.
     FlowGrant { child_depth: i32 },
+    /// Framer `it2listen` reply: exit status 0 enables `it2_proxy.listen_succeeded`.
+    IT2Listen,
+    /// Framer `runpy` writing `~/.iterm2/it2-grants/<id>`: exit status 0 persists the grant.
+    It2GrantWrite(crate::it2_host_grants::IT2HostGrant),
 }
 
 /// The most a pipeline holds before it stops taking commands (`CD:2986-3010`).
@@ -831,8 +859,16 @@ pub struct Conductor {
     /// Set by `exec_framer` (14c, `conductor_framer.rs`).
     pub(crate) framer_version: Option<u8>,
     /// The `%it2` frames this conductor owns, the newest 16, each cut at `IT2_ENTRY_MAX`.
-    /// Nothing reads them: the it2 proxy is n/a (ruling 3) and Termurion never sends `it2listen`.
     pub it2_inbox: Vec<String>,
+    /// Remote `it2` proxy state (socket, nonce, py path, authorization) and demultiplexer.
+    pub it2_proxy: crate::conductor_it2::IT2ProxyState,
+    pub(crate) it2_demux: crate::conductor_it2::ConductorIT2Demux,
+    pub(crate) pending_it2_home: Option<String>,
+    pub(crate) pending_it2_on_shell_path: bool,
+    pub(crate) put_it2_on_command_path: bool,
+    pub(crate) login_shell: Option<String>,
+    /// Requests queued on this conductor while host-grant verification or user authorization is pending.
+    pub it2_waiters: Vec<crate::conductor_it2::IT2StartRequest>,
     /// The remote's `uname` output, trimmed (`CD:1912-1917`).
     pub uname: Option<String>,
     /// The name `hostname -f` printed, trimmed (`CD:2198-2214`).
@@ -946,6 +982,13 @@ impl Conductor {
             python_ok: false,
             framer_version: None,
             it2_inbox: Vec::new(),
+            it2_proxy: crate::conductor_it2::IT2ProxyState::default(),
+            it2_demux: crate::conductor_it2::ConductorIT2Demux::default(),
+            pending_it2_home: None,
+            pending_it2_on_shell_path: false,
+            put_it2_on_command_path: false,
+            login_shell: None,
+            it2_waiters: Vec::new(),
             uname: None,
             discovered_hostname: None,
             background_jobs: BTreeMap::new(),
@@ -1022,21 +1065,29 @@ impl Conductor {
         self.send(Command::GetShell, Handler::GetShell(Vec::new()), false);
     }
 
-    /// The end of getshell's reply (`CD:2303-2369` without the it2 proxy, ruling 3).
+    /// The end of getshell's reply (`CD:2303-2369`).
     fn did_get_shell(&mut self, lines: &[String]) {
         let joined = lines.concat();
         let all: Vec<&str> = joined.split('\n').map(|p| p.trim_matches([' ', '\t'])).collect();
         let parts = &all[shell_line(&all)..];
         let command_args = self.setup.parsed.command_args.clone();
-        // A line that cannot be a shell leaves it unknown: nothing is injected.
-        let Some(shell) = command_args.first().cloned().or_else(|| plausible_shell(parts[0]).then(|| parts[0].to_string())) else {
+        let launch_kind = crate::ssh_inject::remote_launch_kind(&command_args);
+        let login_shell = parts[0];
+        let shell = match &launch_kind {
+            crate::ssh_inject::RemoteLaunchKind::CustomShell(s) => Some(s.clone()),
+            _ => plausible_shell(login_shell).then(|| login_shell.to_string()),
+        };
+        let Some(shell) = shell else {
             self.effects.push(Effect::StateChanged);
             self.did_finish_get_shell();
             return;
         };
         let home = parts.get(1).copied().unwrap_or("");
         let version = parts.get(2..).map(|v| v.join("\n")).unwrap_or_default();
-        if !shell.is_empty() && !home.is_empty() && self.setup.inject && shell_supports_injection(last_component(&shell), &version) {
+        let custom_interactive = crate::ssh_inject::custom_shell_is_interactive(command_args.get(1..).unwrap_or_default());
+        let supports = !shell.is_empty() && crate::ssh_inject::shell_supports_injection_for_login(&shell, login_shell, &version);
+        let rsetup = crate::ssh_inject::remote_setup(&launch_kind, supports, self.setup.inject, !home.is_empty(), custom_interactive);
+        if rsetup.inject_shell_integration {
             let dir = format!("{home}/{INTEGRATION_SUBDIR}");
             let argv = command_args.get(1..).unwrap_or_default();
             let (vars, mut args) = modify_remote(&dir, home, &self.setup.vars_to_send, &shell, argv);
@@ -1051,6 +1102,15 @@ impl Conductor {
             self.modified_command_args = Some(args);
             self.payloads.extend(injection_payloads());
         }
+        if rsetup.upload_it2 {
+            self.payloads.extend(crate::ssh_inject::it2_payloads());
+        }
+        if rsetup.activate_it2 {
+            self.pending_it2_home = Some(home.to_string());
+            self.pending_it2_on_shell_path = rsetup.put_it2_on_shell_path;
+        }
+        self.put_it2_on_command_path = rsetup.put_it2_on_command_path;
+        self.login_shell = Some(login_shell.to_string());
         self.shell = Some(shell);
         self.effects.push(Effect::StateChanged);
         self.did_finish_get_shell();
@@ -1092,16 +1152,16 @@ impl Conductor {
     }
 
     /// execLoginShell (`CD:2028-2038`): input stops queueing in the connecting pane, then an
-    /// empty injected argv or no command starts the login shell, else the command runs. A
-    /// non-empty injected argv is dropped (iTerm2 bug B7, kept).
+    /// empty injected argv or no command starts the login shell, else the command runs.
     pub fn exec_login_shell(&mut self) {
         self.effects.push(Effect::StopQueueingInput);
         let command_args = &self.setup.parsed.command_args;
         if self.modified_command_args.as_ref().is_some_and(Vec::is_empty) || command_args.is_empty() {
             self.send(Command::ExecLoginShell(Vec::new()), Handler::NonFramerLogin, false);
-        } else {
-            let command = command_args.join(" ");
+        } else if let Some(command) = crate::ssh_inject::remote_command_string(self.modified_command_args.as_deref(), command_args) {
             self.send(Command::Run(command), Handler::FailIfNonzero, false);
+        } else {
+            self.send(Command::ExecLoginShell(Vec::new()), Handler::NonFramerLogin, false);
         }
     }
 
@@ -1581,6 +1641,7 @@ impl Conductor {
     /// handleUnhook (`CD:2435-2466`): the in-flight and queued contexts are taken, the
     /// state is set, and only then their handlers hear `Abort`.
     pub fn handle_unhook(&mut self) {
+        self.teardown_it2(true);
         self.stop_flow_control();
         let mut aborted: Vec<Context> = match std::mem::replace(&mut self.state, State::Unhooked) {
             State::WillExecute(mut contexts) => vec![contexts.remove(0)],
@@ -1657,6 +1718,7 @@ impl Conductor {
         if self.abandoned {
             return;
         }
+        self.teardown_it2(true);
         self.stop_flow_control();
         self.failed = true;
         self.force_ground();
@@ -1805,6 +1867,9 @@ impl Conductor {
                 if let Handler::FlowGrant { child_depth } = &context.handler {
                     self.effects.push(Effect::FlowGrantLost { depth: *child_depth });
                 }
+                if matches!(context.handler, Handler::IT2Listen) {
+                    self.it2_proxy.listen_succeeded = false;
+                }
                 return false;
             }
         };
@@ -1854,6 +1919,15 @@ impl Conductor {
                 self.flow_on_did_reply(status, lines, *version, *retries_left);
             }
             Handler::FlowGrant { .. } => {}
+            Handler::IT2Listen => {
+                self.it2_proxy.listen_succeeded = status == 0;
+                self.effects.push(Effect::StateChanged);
+            }
+            Handler::It2GrantWrite(grant) => {
+                if status == 0 {
+                    self.effects.push(Effect::It2GrantMinted(grant.clone()));
+                }
+            }
         }
         false
     }
@@ -3020,12 +3094,15 @@ mod tests {
         reply(&mut c, &[], 0);
         goes_to_login(&mut c, "no line");
 
-        // A usable python launches the framer (14c Task 1), not the login shell.
+        // A usable python launches the framer (14c Task 1), not the login shell (after 3 IT2 setenv commands).
         let runpython = |c: &Conductor| c.in_flight() == Some(&Command::RunPython(crate::framer_script::framer_code(0)));
         for ok in ["Python 3.12.1", "Python 3.7"] {
             let mut c = at_python();
             reply(&mut c, &[ok], 0);
             assert!(c.python_ok, "{ok}");
+            for _ in 0..3 {
+                reply(&mut c, &[], 0);
+            }
             assert!(runpython(&c), "{ok}");
             assert!(!c.take_effects().contains(&Effect::StopQueueingInput), "{ok}");
         }
@@ -3105,15 +3182,17 @@ mod tests {
         let want_vars = pairs(&[("FOO", "bar"), ("ZDOTDIR", "/home/u/.iterm2/shell-integration"), ("ITERM_INJECT_SHELL_INTEGRATION", "1")]);
         assert_eq!(c.modified_vars.as_ref(), Some(&want_vars));
         assert_eq!(c.modified_command_args, Some(vec![]));
-        assert!(!format!("{:?}", c.modified_vars).contains("IT2_SOCK") && !format!("{:?}", c.modified_vars).contains("IT2_NONCE"), "no it2 proxy (ruling 3)");
+        assert!(!format!("{:?}", c.modified_vars).contains("IT2_SOCK") && !format!("{:?}", c.modified_vars).contains("IT2_NONCE"), "IT2_SOCK/IT2_NONCE are minted when framing starts");
         assert_eq!(
-            commands_sent(&mut c, 6),
+            commands_sent(&mut c, 8),
             [
                 "setenv FOO bar",
                 "setenv ZDOTDIR /home/u/.iterm2/shell-integration",
                 "setenv ITERM_INJECT_SHELL_INTEGRATION 1",
                 "write /$HOME/.iterm2/shell-integration",
                 "write /$HOME/.iterm2/shell-integration/fish/vendor_conf.d",
+                "write /$HOME/.iterm2/bin",
+                "write /$HOME/.iterm2",
                 "pythonversion",
                 "exec_login_shell",
             ]
@@ -3133,20 +3212,26 @@ mod tests {
         assert_eq!(c.shell.as_deref(), Some("/bin/bash"));
         assert_eq!(c.modified_command_args, Some(s(&["/bin/bash", "--posix", "-l"])));
 
-        // No injection: macOS bash, tcsh, no home, or injection off.
-        let cases = [
-            (base.clone(), "/bin/bash\n/Users/u\nGNU bash, version 3.2.57(1)-release (arm64-apple-darwin23)"),
-            (base.clone(), "/bin/tcsh\n/home/u\ntcsh 6.24"),
+        // No shell integration injection (macOS bash 3.2, tcsh), or no home, or injection off.
+        // With a home and inject=true, macOS bash 3.2 and tcsh still upload it2 payloads!
+        let cases_no_it2 = [
             (base.clone(), "/usr/bin/zsh\n\nzsh 5.9"),
             (Setup { inject: false, ..base.clone() }, "/usr/bin/zsh\n/home/u\nzsh 5.9"),
         ];
-        for (setup, text) in cases {
+        for (setup, text) in cases_no_it2 {
             let mut c = started(setup);
             reply(&mut c, &[text], 0);
             assert_eq!((&c.modified_vars, &c.modified_command_args), (&None, &None), "{text}");
             assert!(c.payloads.is_empty(), "{text}");
             let foo = Command::Setenv { key: "FOO".into(), value: "bar".into() };
             assert_eq!(c.take_effects(), [Effect::StateChanged, Effect::Write(sent(&foo))], "{text}");
+        }
+        for text in ["/bin/bash\n/Users/u\nGNU bash, version 3.2.57(1)-release (arm64-apple-darwin23)", "/bin/tcsh\n/home/u\ntcsh 6.24"] {
+            let mut c = started(base.clone());
+            reply(&mut c, &[text], 0);
+            assert_eq!((&c.modified_vars, &c.modified_command_args), (&None, &None), "{text}");
+            assert_eq!(c.payloads, crate::ssh_inject::it2_payloads(), "{text}");
+            assert!(c.pending_it2_on_shell_path, "{text}");
         }
 
         // nushell login shell and explicit `it2ssh host /opt/homebrew/bin/nu` both inject
@@ -3187,8 +3272,8 @@ mod tests {
         c.start();
         c.take_effects();
         reply(&mut c, &["/usr/bin/zsh\n/home/u\nzsh 5.9"], 0);
-        let order: Vec<String> = commands_sent(&mut c, 6).into_iter().filter(|w| w.starts_with("write ")).collect();
-        assert_eq!(order, ["write /$HOME", "write /$HOME/.iterm2/shell-integration", "write /$HOME/.iterm2/shell-integration/fish/vendor_conf.d"]);
+        let order: Vec<String> = commands_sent(&mut c, 8).into_iter().filter(|w| w.starts_with("write ")).collect();
+        assert_eq!(order, ["write /$HOME", "write /$HOME/.iterm2/shell-integration", "write /$HOME/.iterm2/shell-integration/fish/vendor_conf.d", "write /$HOME/.iterm2/bin", "write /$HOME/.iterm2"]);
     }
 
     struct Hosts;
@@ -3329,7 +3414,8 @@ mod tests {
 
         let env = env_pairs(&[("FOO", "bar")]);
         let hook = |init: &Init, parent: Option<Box<Conductor>>| {
-            let setup = setup_for_hook(init, true, &env, &s(&["FOO"]), Some("/tmp".into()), true, &crate::ssh_args::NoConfig);
+            // Replay of pre-it2 fixture recorded with inject=false against /bin/sh.
+            let setup = setup_for_hook(init, true, &env, &s(&["FOO"]), Some("/tmp".into()), false, &crate::ssh_args::NoConfig);
             let mut c = Conductor::new(setup, parent, RECORDER_PREFIX);
             c.add_path(&hello_path, "~/.t", &dir);
             c

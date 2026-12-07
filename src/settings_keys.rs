@@ -2069,6 +2069,9 @@ fn schema_page_inner(ui: &mut egui::Ui, g: &mut Globals, tab: &str, ui_element_n
                 }
             }
             framing.finish(ui);
+            if tab == "General" && section == "Magic" && ui.button(crate::settings_permissions::BUTTON_LABEL).clicked() {
+                prefs = PrefsAction::ManagePermissions;
+            }
             ui.add_space(8.0);
         }
         changed |= extra(ui, g);
@@ -2089,6 +2092,7 @@ pub enum PrefsAction {
     ExportAll,
     ImportAll,
     EraseAll,
+    ManagePermissions,
 }
 
 /// Where a window's egui memory keeps the last settings location checked and whether it was

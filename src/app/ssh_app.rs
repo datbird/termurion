@@ -254,6 +254,7 @@ impl App {
         self.ssh_answers_drain(pane);
         self.initial_text_after_login(pane);
         self.ssh_files_drain(pane);
+        self.ssh_it2_drain(pane);
         self.ssh_search_drain(pane);
         self.ssh_files_settle();
     }
@@ -292,6 +293,7 @@ impl App {
         }
         // A conductor that left the pane told its file requests; they are routed now.
         self.ssh_files_drain(pane);
+        self.ssh_it2_drain(pane);
         self.ssh_files_settle();
     }
 

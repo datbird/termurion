@@ -263,6 +263,44 @@ impl Identity {
             None => format!("{}:{}", self.hostname, self.port),
         }
     }
+
+    /// Stable host identifier used for host-level permissions (`SSHIdentity.stringIdentifier`).
+    pub fn string_identifier(&self, local_user: &str) -> String {
+        self.compact(local_user)
+    }
+
+    /// Whether `identifier` could have been `string_identifier` for this identity before
+    /// ssh config Include/Match/case-folding resolution (`SSHIdentity.mayHaveHadStringIdentifier`).
+    pub fn may_have_had_string_identifier(&self, identifier: &str, local_user: &str) -> bool {
+        const MARKER: &str = "\u{1}";
+        let users: [Option<String>; 2] = [self.username.clone(), None];
+        let ports: [u16; 2] = [self.port, 22];
+        for username in &users {
+            for &port in &ports {
+                let template = Identity {
+                    host: self.host.clone(),
+                    hostname: MARKER.to_string(),
+                    username: username.clone(),
+                    port,
+                }
+                .compact(local_user);
+                let Some((prefix, suffix)) = template.split_once(MARKER) else {
+                    continue;
+                };
+                if identifier.len() <= prefix.len() + suffix.len() {
+                    continue;
+                }
+                if !identifier.starts_with(prefix) || !identifier.ends_with(suffix) {
+                    continue;
+                }
+                let mid = &identifier[prefix.len()..identifier.len() - suffix.len()];
+                if mid.eq_ignore_ascii_case(&self.hostname) || mid.eq_ignore_ascii_case(&self.host) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// ParsedSSHArguments (`PSA:10-192`).

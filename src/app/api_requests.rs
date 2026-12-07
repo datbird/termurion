@@ -177,7 +177,7 @@ impl App {
 
     /// VariableRequest (`H:3106-3267`): the plan's sets go to the store, the only place a
     /// script writes variables (user variables alone, as iTerm2 allows).
-    fn api_variable(&mut self, r: &pb::VariableRequest) -> pb::VariableResponse {
+    pub(super) fn api_variable(&mut self, r: &pb::VariableRequest) -> pb::VariableResponse {
         // `selection` and `selectionLength` are session variables to the API too, capped by
         // maximumBytesToProvideToPythonAPI (`PS:12518-12529`).
         let session = matches!(r.scope, Some(pb::variable_request::Scope::SessionId(_)));

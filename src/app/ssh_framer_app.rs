@@ -150,18 +150,24 @@ impl App {
         self.ssh_apply(pane);
     }
 
-    /// Retitles Shell > ssh > Disconnect for the focused pane, applied only when it changed
-    /// (`TV:155-163`; the last shown value is per window, `WinSlot`). Called by `tick_ssh`.
+    /// Retitles Shell > ssh > Disconnect and syncs Remote host can control Termurion (`refresh_ssh_menu`).
     pub(super) fn refresh_ssh_menu(&mut self) {
         let name = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).and_then(|p| p.conductor.as_ref()).map(|c| c.identity().description());
-        if self.ssh_menu_shown.as_ref() == Some(&name) {
+        let (it2_active, it2_checked) = self.ssh_it2_menu_state();
+        let state = (name, it2_active, it2_checked);
+        if self.ssh_menu_shown.as_ref() == Some(&state) {
             return;
         }
-        let (text, enabled) = disconnect_title(name.as_deref());
-        let Some(item) = self.menu_bar.as_ref().and_then(|b| b.ssh_disconnect.as_ref()) else { return };
-        item.set_text(text.replace('&', "&&"));
-        item.set_enabled(enabled);
-        self.ssh_menu_shown = Some(name);
+        let (text, enabled) = disconnect_title(state.0.as_deref());
+        if let Some(item) = self.menu_bar.as_ref().and_then(|b| b.ssh_disconnect.as_ref()) {
+            item.set_text(text.replace('&', "&&"));
+            item.set_enabled(enabled);
+        }
+        if let Some(item) = self.menu_bar.as_ref().and_then(|b| b.ssh_remote_control.as_ref()) {
+            item.set_enabled(it2_active);
+            item.set_checked(it2_checked);
+        }
+        self.ssh_menu_shown = Some(state);
     }
 }
 

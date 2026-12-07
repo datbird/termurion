@@ -78,6 +78,12 @@ impl Bars {
     pub fn retain(&mut self, keep: impl FnMut(&Bar) -> bool) {
         self.queue.retain(keep);
     }
+
+    pub fn remove_by_id(&mut self, id: &str) -> bool {
+        let before = self.queue.len();
+        self.queue.retain(|b| b.id != id);
+        self.queue.len() != before
+    }
 }
 
 /// Whether held modifiers make a letter a bar shortcut: Alt alone. (AltGr arrives as

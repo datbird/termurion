@@ -84,6 +84,8 @@ pub enum Edit {
     ImportAll,
     /// General > Settings' Erase All Settings and Data button.
     EraseAll,
+    /// General > Magic > Manage Permissions revoked these always-allowed SSH hosts.
+    RevokeIt2Grants(Vec<String>),
     /// A color preset is being previewed (or the preview was put back): the panes redraw, and
     /// nothing is saved (B2).
     Preview,
@@ -468,6 +470,8 @@ pub struct SettingsWindow {
     pub locale_pick: Option<String>,
     /// Profiles > General's Configure SSH sheet.
     ssh_sheet: Option<crate::settings_ssh::Sheet>,
+    /// General > Magic's Manage Permissions sheet.
+    permissions_sheet: Option<crate::settings_permissions::Sheet>,
     /// A page to open in the browser (the Configure SSH help button); the app takes it after
     /// each frame.
     pub open_url: Option<String>,
@@ -713,6 +717,7 @@ impl SettingsWindow {
             configure_tab_content: None,
             locale_pick: None,
             ssh_sheet: None,
+            permissions_sheet: None,
             open_url: None,
             scheme_ask: None,
             special_exceptions: None,
@@ -888,6 +893,7 @@ impl SettingsWindow {
         let configure_tab_content = &mut self.configure_tab_content;
         let locale_pick = &mut self.locale_pick;
         let ssh_sheet = &mut self.ssh_sheet;
+        let permissions_sheet = &mut self.permissions_sheet;
         let open_url = &mut self.open_url;
         let scheme_ask = &mut self.scheme_ask;
         let special_exceptions = &mut self.special_exceptions;
@@ -1129,6 +1135,10 @@ impl SettingsWindow {
                                     edit = Edit::EraseAll;
                                     false
                                 }
+                                (_, settings_keys::PrefsAction::ManagePermissions) => {
+                                    *permissions_sheet = Some(Default::default());
+                                    false
+                                }
                                 (c, _) => c,
                             },
                             Page::Advanced => crate::settings_advanced_pane::page(ui, globals, advanced),
@@ -1156,6 +1166,17 @@ impl SettingsWindow {
                         }
                         if changed {
                             edit = Edit::GlobalsChanged;
+                        }
+                        if let Some(perm_sheet) = permissions_sheet.as_mut() {
+                            let out = crate::settings_permissions::show(ui.ctx(), perm_sheet, globals);
+                            if !out.revoked_hosts.is_empty() {
+                                edit = Edit::RevokeIt2Grants(out.revoked_hosts);
+                            } else if out.changed {
+                                edit = Edit::GlobalsChanged;
+                            }
+                            if out.close {
+                                *permissions_sheet = None;
+                            }
                         }
                     });
                     return;

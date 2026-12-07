@@ -29,6 +29,16 @@ pub(super) enum Waiter {
     SearchAck { id: String },
     /// A request of the remote Save Page As upload of browser pane `pane` (save `id`).
     SaveRemote { pane: PaneId, id: u64, step: super::page_save_remote_app::Step },
+    /// Verification of a stored always-allow `it2` host grant (`~/.iterm2/it2-grants/<id>`).
+    It2GrantVerify {
+        guid: String,
+        home: String,
+        candidates: Vec<crate::it2_host_grants::IT2HostGrant>,
+        index: usize,
+        caller_tmux_pane: Option<String>,
+        display_name: String,
+        for_revoke: bool,
+    },
 }
 
 // Used by the transfer, panel, suggestion and search tasks that follow.
@@ -95,6 +105,9 @@ impl App {
             Waiter::SearchStart { generation } => self.ssh_search_started(pane, generation, &content, status),
             Waiter::SearchAck { id } => self.ssh_search_acked(pane, &id),
             Waiter::SaveRemote { pane: view, id, step } => self.save_remote_replied(view, id, step, status),
+            Waiter::It2GrantVerify { guid, home, candidates, index, caller_tmux_pane, display_name, for_revoke } => {
+                self.it2_grant_verify_answered(pane, guid, home, candidates, index, caller_tmux_pane, display_name, for_revoke, content, status);
+            }
         }
     }
 

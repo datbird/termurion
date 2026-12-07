@@ -350,6 +350,8 @@ pub mod ssh_handshake;
 pub mod ssh_session;
 pub mod ssh_secret;
 pub mod ssh_config;
+pub mod it2_host_grants;
+pub mod conductor_it2;
 #[cfg(windows)]
 pub mod ssh_probe_win;
 #[cfg(windows)]
@@ -427,6 +429,7 @@ pub mod settings_fx_profiles;
 pub mod settings_shortcuts;
 pub mod settings_hotkey;
 pub mod settings_ssh;
+pub mod settings_permissions;
 pub mod restore_state;
 pub mod resident;
 pub mod pty_budget;

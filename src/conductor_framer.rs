@@ -191,10 +191,10 @@ impl Conductor {
     }
 
     /// doFraming (`CD:1901-1930`), the framer path after python is found (`CD:2130-2161`).
-    /// Every command is queued now and goes out after the previous one's reply. The it2
-    /// socket listen is n/a (ruling 3, Termurion never sends `it2listen`). The `save` pairs go in
-    /// a fixed order (iTerm2's dictionary order is arbitrary).
+    /// Every command is queued now and goes out after the previous one's reply. The `save`
+    /// pairs go in a fixed order (iTerm2's dictionary order is arbitrary).
     pub fn frame(&mut self) {
+        self.activate_pending_it2();
         self.exec_framer();
         self.start_flow_control_if_possible();
         let pairs = [
@@ -204,6 +204,9 @@ impl Conductor {
             ("clientUniqueID", self.setup.client_unique_id.clone()),
         ];
         self.send(Command::FramerSave(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()), Handler::FireAndForget, false);
+        if let Some(path) = self.it2_proxy.socket_path.clone() {
+            self.send(Command::FramerIT2Listen(path), Handler::IT2Listen, false);
+        }
         let uname = self.uname_command.clone();
         self.run_remote_command(&uname, Purpose::Uname);
         self.exfiltrate_useful_framer_info();
@@ -213,7 +216,19 @@ impl Conductor {
             self.send(Command::FramerEval(script), Handler::Jump(Vec::new()), false);
         } else {
             let cwd = self.setup.initial_directory.clone().unwrap_or_else(|| "$HOME".to_string());
-            let args = self.modified_command_args.clone().unwrap_or_else(|| self.setup.parsed.command_args.clone());
+            let launch_kind = crate::ssh_inject::remote_launch_kind(&self.setup.parsed.command_args);
+            let cmd = crate::ssh_inject::remote_command_string(self.modified_command_args.as_deref(), &self.setup.parsed.command_args);
+            let cmd = crate::ssh_inject::framer_login_command(
+                cmd.as_deref(),
+                self.put_it2_on_command_path && self.it2_proxy.nonce.is_some(),
+                self.login_shell.as_deref(),
+                &launch_kind,
+            );
+            let args = crate::ssh_inject::framer_login_args(
+                self.modified_command_args.as_deref(),
+                &self.setup.parsed.command_args,
+                cmd.as_deref(),
+            );
             self.send(Command::FramerLogin { cwd, args }, Handler::FramerLogin(Vec::new()), false);
         }
         if self.autopoll_enabled {
@@ -222,6 +237,35 @@ impl Conductor {
         // handleGetHostname: its pid line adds a Hostname job (`CD:2198-2214`).
         self.send(Command::FramerRun(DISCOVER_HOSTNAME.into()), Handler::RunRemote(Purpose::Hostname), false);
         self.effects.push(Effect::StateChanged);
+    }
+
+    fn activate_pending_it2(&mut self) {
+        let put_on_shell_path = std::mem::take(&mut self.pending_it2_on_shell_path);
+        let Some(home) = self.pending_it2_home.take() else {
+            return;
+        };
+        if home.is_empty() {
+            return;
+        }
+        let nonce = crate::conductor_it2::IT2ProxyState::random_hex(16);
+        let sock = crate::conductor_it2::IT2ProxyState::socket_path_for_home(&home);
+        let py_path = format!("{}/.iterm2/{}", home.trim_end_matches('/'), crate::ssh_inject::IT2_PY_FILENAME);
+        self.it2_proxy.nonce = Some(nonce.clone());
+        self.it2_proxy.socket_path = Some(sock.clone());
+        self.it2_proxy.py_path = Some(py_path.clone());
+
+        let mut vars = vec![
+            ("IT2_NONCE", nonce),
+            ("IT2_PY", py_path),
+            ("IT2_SOCK", sock),
+        ];
+        if put_on_shell_path {
+            vars.push(("IT2_PUT_BIN_ON_PATH", "1".to_string()));
+        }
+        vars.sort_by(|a, b| a.0.cmp(b.0));
+        for (key, value) in vars {
+            self.send(Command::Setenv { key: key.to_string(), value }, Handler::FailIfNonzero, false);
+        }
     }
 
     /// exfiltrateUsefulFramerInfo (`CD:1932-1940`): the remote's home and PATH.
@@ -343,6 +387,7 @@ impl Conductor {
     /// (`CD:1837`, `CD:2871-2879`; a restored conductor has none). Then the conductor leaves
     /// the connected hosts and tells the pane (which posts the banner and unhooks it).
     pub fn quit(&mut self) {
+        self.teardown_it2(false);
         self.flow_may_be_on = false;
         self.flow_pending_retry = None;
         self.stop_flow_control();
@@ -351,6 +396,94 @@ impl Conductor {
         self.effects.push(Effect::Deregistered { guid: self.guid.clone() });
         self.effects.push(Effect::Quit);
         self.effects.push(Effect::StateChanged);
+    }
+
+    pub(crate) fn teardown_it2(&mut self, fail_closed_prompt: bool) {
+        let actions = self.it2_demux.cancel_all();
+        for action in actions {
+            if let crate::conductor_it2::DemuxAction::Cancel(connid) = action {
+                self.effects.push(Effect::It2Cancel { guid: self.guid.clone(), connid });
+            }
+        }
+        let waiters = std::mem::take(&mut self.it2_waiters);
+        for req in waiters {
+            self.effects.push(Effect::It2Cancel { guid: self.guid.clone(), connid: req.connid });
+        }
+        if fail_closed_prompt && self.it2_proxy.auth_pending {
+            self.it2_proxy.auth_pending = false;
+            self.effects.push(Effect::It2DismissPrompt { guid: self.guid.clone() });
+        }
+    }
+
+    pub fn it2_display_name(&self) -> String {
+        format!("ssh {}", self.identity().compact(&crate::ssh_args::local_user()))
+    }
+
+    pub fn it2_proxy_active(&self) -> bool {
+        self.framing() && self.it2_proxy.nonce.is_some() && self.it2_proxy.listen_succeeded
+    }
+
+    pub fn it2_authorized_by_user(&self) -> bool {
+        self.it2_proxy.authorized == Some(true)
+    }
+
+    pub fn it2_client_record_json(&self) -> Option<String> {
+        self.it2_proxy.client_record_json()
+    }
+
+    pub fn adopt_it2_recovery_state(&mut self, other: &mut Conductor) {
+        self.it2_proxy = other.it2_proxy.clone();
+        self.it2_proxy.auth_pending = false;
+        other.teardown_it2(true);
+    }
+
+    pub fn it2_send_stdout(&mut self, connid: &str, text: &str) {
+        if let Some(action) = self.it2_demux.emit_raw(connid, crate::conductor_it2::FRAME_STDOUT, text.as_bytes()) {
+            self.apply_it2_demux_action(action);
+        }
+    }
+
+    pub fn it2_send_stderr(&mut self, connid: &str, text: &str) {
+        if let Some(action) = self.it2_demux.emit_raw(connid, crate::conductor_it2::FRAME_STDERR, text.as_bytes()) {
+            self.apply_it2_demux_action(action);
+        }
+    }
+
+    pub fn it2_finish(&mut self, connid: &str, code: i32) {
+        for action in self.it2_demux.finish(connid, code) {
+            self.apply_it2_demux_action(action);
+        }
+    }
+
+    pub fn mint_host_grant(&mut self, host: &str, granted_at: f64, replacing: Option<&str>) {
+        let token = crate::it2_host_grants::IT2GrantToken::mint();
+        let Ok(py) = token.remote_write_statements(replacing) else {
+            return;
+        };
+        let grant = token.into_grant(host, granted_at);
+        self.send(Command::FramerExecPythonStatements(py), Handler::It2GrantWrite(grant), false);
+    }
+
+    fn apply_it2_demux_action(&mut self, action: crate::conductor_it2::DemuxAction) {
+        match action {
+            crate::conductor_it2::DemuxAction::Send { connid, frame } => {
+                self.send(Command::FramerIT2Send { connid, data: frame }, Handler::FireAndForget, false);
+            }
+            crate::conductor_it2::DemuxAction::Close(connid) => {
+                self.send(Command::FramerIT2Close(connid), Handler::FireAndForget, false);
+            }
+            crate::conductor_it2::DemuxAction::Cancel(connid) => {
+                self.effects.push(Effect::It2Cancel { guid: self.guid.clone(), connid });
+            }
+            crate::conductor_it2::DemuxAction::StartRun(req) => {
+                self.effects.push(Effect::It2StartRun {
+                    guid: self.guid.clone(),
+                    client_unique_id: self.setup.client_unique_id.clone(),
+                    display_name: self.it2_display_name(),
+                    req,
+                });
+            }
+        }
     }
 
     /// handleTerminate (`CD:2544-2575`): a process of a deeper conductor is the parent's. The
@@ -432,9 +565,8 @@ impl Conductor {
         }
     }
 
-    /// handleIT2 (`CD:2593-2600`): a `%it2` frame is kept by the conductor that owns its
-    /// depth, the newest 16, each cut at 64 KiB (F30). It raises no prompt and writes nothing
-    /// (F29): no proxy reads it.
+    /// handleIT2 (`CD:2593-2600`): routes `%it2` frames to the owning depth, keeps the bounded
+    /// inbox snapshot, accounts flow-v2 bytes, and drives `ConductorIT2Demux`.
     pub fn handle_it2(&mut self, text: &str, depth: i32) {
         if self.abandoned {
             return;
@@ -461,6 +593,11 @@ impl Conductor {
                 let bytes = (b64.len() / 4).saturating_mul(3).saturating_sub(padding);
                 self.flow_it2_did_consume(bytes);
             }
+        }
+        let nonce = self.it2_proxy.nonce.clone();
+        let actions = self.it2_demux.handle(text, nonce.as_deref());
+        for action in actions {
+            self.apply_it2_demux_action(action);
         }
     }
 
@@ -674,6 +811,9 @@ impl Conductor {
         self.waiting_to_resync = false;
         self.force_ground();
         self.reset_transitively();
+        if let (Some(path), Some(_)) = (self.it2_proxy.socket_path.clone(), self.it2_proxy.nonce.as_ref()) {
+            self.send(Command::FramerIT2Listen(path), Handler::IT2Listen, false);
+        }
         self.exfiltrate_useful_framer_info();
         self.flow_recovery_did_finish();
         self.restart_flow_control_after_resynchronizing();
@@ -1231,6 +1371,10 @@ mod tests {
         assert_eq!(c.in_flight(), Some(&Command::PythonVersion));
         c.take_effects();
         feed(&mut c, &[Token::Begin("2.1".into()), Token::Line("Python 3.11.4".into()), end("2.1", 0, "r")]);
+        while matches!(c.in_flight(), Some(Command::Setenv { .. })) {
+            c.take_effects();
+            feed(&mut c, &[Token::Begin("env".into()), end("env", 0, "r")]);
+        }
         c
     }
 
@@ -1624,7 +1768,11 @@ mod tests {
         assert_eq!(c.in_flight(), Some(&Command::PythonVersion));
         c.take_effects();
         feed(&mut c, &[Token::Begin("2.1".into()), Token::Line("Python 3.11.4".into()), end("2.1", 0, "r")]);
-        assert_eq!(c.take_effects(), [Effect::StateChanged, Effect::Write(b"\x03PcnVucHl0aG9u\n\n".to_vec())], "frame ends with a state change");
+        while matches!(c.in_flight(), Some(Command::Setenv { .. })) {
+            c.take_effects();
+            feed(&mut c, &[Token::Begin("env".into()), end("env", 0, "r")]);
+        }
+        assert_eq!(c.take_effects(), [Effect::Write(b"\x03PcnVucHl0aG9u\n\n".to_vec())]);
         feed(&mut c, &[Token::Begin("3.1".into()), Token::Line("31337".into()), end("3.1", 0, "0")]);
         let fx = c.take_effects();
         (c, fx)
@@ -1650,7 +1798,9 @@ mod tests {
         assert!(c.autopoll_enabled);
         assert_eq!(fx, [Effect::Write((framer_code(0) + "\nEOF\n\n").into_bytes()), Effect::Write(framer_cmd(&["save", "dcsID=D0", "sshargs=-p 22 h", "boolArgs=46", "clientUniqueID=99"]))]);
         // Each command goes out only after the previous one's reply (none pipelines).
-        assert_eq!(answer(&mut c, &[], 0, "r"), [Effect::Write(framer_cmd(&["run", "uname -s"]))]);
+        let sock = c.it2_proxy.socket_path.clone().unwrap();
+        assert_eq!(answer(&mut c, &[], 0, "r"), [Effect::Write(framer_cmd(&["it2listen", &sock]))]);
+        assert_eq!(answer(&mut c, &[], 0, "r"), [Effect::StateChanged, Effect::Write(framer_cmd(&["run", "uname -s"]))]);
         assert_eq!(answer(&mut c, &["501"], 0, "r"), [Effect::Write(framer_cmd(&["run", "echo $HOME"]))]);
         assert_eq!(answer(&mut c, &["502"], 0, "r"), [Effect::Write(framer_cmd(&["getenv", "PATH"]))]);
         assert_eq!(c.background_pids(), [501, 502]);
@@ -1678,12 +1828,14 @@ mod tests {
 
         // A configured uname command is the one that runs.
         let (mut c, _) = launched(sequence_setup(), |c| c.uname_command = "uname -a".into());
-        assert_eq!(answer(&mut c, &[], 0, "r"), [Effect::Write(framer_cmd(&["run", "uname -a"]))]);
+        answer(&mut c, &[], 0, "r");
+        assert_eq!(answer(&mut c, &[], 0, "r"), [Effect::StateChanged, Effect::Write(framer_cmd(&["run", "uname -a"]))]);
     }
 
     /// The login command a conductor writes for `setup` (and 14b's modified arguments).
     fn login_written(setup: Setup, modified: Option<Vec<String>>) -> Vec<u8> {
         let (mut c, _) = launched(setup, |c| c.modified_command_args = modified);
+        answer(&mut c, &[], 0, "r");
         answer(&mut c, &[], 0, "r");
         answer(&mut c, &["1"], 0, "r");
         answer(&mut c, &["2"], 0, "r");
@@ -1699,11 +1851,11 @@ mod tests {
     fn the_login_names_its_directory_and_arguments() {
         let parsed = ParsedArgs { command_args: vec!["top".into(), "-d".into(), "1".into()], ..ParsedArgs::default() };
         let with = |dir: Option<&str>| Setup { initial_directory: dir.map(String::from), parsed: parsed.clone(), ..sequence_setup() };
-        assert_eq!(login_written(with(Some("/srv")), None), framer_cmd(&["login", "/srv", "top", "-d", "1"]));
-        assert_eq!(login_written(with(None), None), framer_cmd(&["login", "$HOME", "top", "-d", "1"]));
+        assert_eq!(login_written(with(Some("/srv")), None), framer_cmd(&["login", "/srv", "PATH=\"$HOME/.iterm2/bin:$PATH\"; export PATH; top -d 1"]));
+        assert_eq!(login_written(with(None), None), framer_cmd(&["login", "$HOME", "PATH=\"$HOME/.iterm2/bin:$PATH\"; export PATH; top -d 1"]));
         // 14b's modified arguments replace the parsed ones (`CD:1924-1925`).
         let modified = Some(vec!["-l".to_string()]);
-        assert_eq!(login_written(with(Some("/srv")), modified), framer_cmd(&["login", "/srv", "-l"]));
+        assert_eq!(login_written(with(Some("/srv")), modified), framer_cmd(&["login", "/srv", "PATH=\"$HOME/.iterm2/bin:$PATH\"; export PATH; '-l'"]));
         assert_eq!(login_written(sequence_setup(), Some(Vec::new())), framer_cmd(&["login", "$HOME"]));
     }
 
@@ -1711,7 +1863,9 @@ mod tests {
     fn login_failure_follows_iterm2() {
         let at_login = || {
             let (mut c, _) = launched(sequence_setup(), |_| {});
-            for lines in [&[][..], &["1"], &["2"], &["/bin"]] {
+            answer(&mut c, &[], 0, "r");
+            answer(&mut c, &[], 0, "r");
+            for lines in [&["1"][..], &["2"], &["/bin"]] {
                 answer(&mut c, lines, 0, "r");
             }
             assert_eq!(c.in_flight(), Some(&Command::FramerLogin { cwd: "$HOME".into(), args: Vec::new() }));
@@ -1742,7 +1896,9 @@ mod tests {
     fn remote_replies_are_bounded() {
         // A hostile login reply cannot grow the message without end.
         let (mut c, _) = launched(sequence_setup(), |_| {});
-        for lines in [&[][..], &["1"], &["2"], &["/bin"]] {
+        answer(&mut c, &[], 0, "r");
+        answer(&mut c, &[], 0, "r");
+        for lines in [&["1"][..], &["2"], &["/bin"]] {
             answer(&mut c, lines, 0, "r");
         }
         let piece = "x".repeat(64 * 1024);
@@ -1752,7 +1908,9 @@ mod tests {
         assert!(reason.len() <= super::REPLY_MAX, "{}", reason.len());
         // A getenv value is kept only when it is a sane size.
         let (mut c, _) = launched(sequence_setup(), |_| {});
-        for lines in [&[][..], &["1"], &["2"]] {
+        answer(&mut c, &[], 0, "r");
+        answer(&mut c, &[], 0, "r");
+        for lines in [&["1"][..], &["2"]] {
             answer(&mut c, lines, 0, "r");
         }
         answer(&mut c, &[piece.as_str(), piece.as_str()], 0, "r");
@@ -1760,7 +1918,9 @@ mod tests {
         // Only the first line is the value: an oversize first line gives nothing, never the
         // next line (`F:744-750` answers one line).
         let (mut c, _) = launched(sequence_setup(), |_| {});
-        for lines in [&[][..], &["1"], &["2"]] {
+        answer(&mut c, &[], 0, "r");
+        answer(&mut c, &[], 0, "r");
+        for lines in [&["1"][..], &["2"]] {
             answer(&mut c, lines, 0, "r");
         }
         answer(&mut c, &[piece.as_str(), "/bin"], 0, "r");
@@ -1770,7 +1930,9 @@ mod tests {
     #[test]
     fn the_login_reply_is_capped_at_64_lines() {
         let (mut c, _) = launched(sequence_setup(), |_| {});
-        for lines in [&[][..], &["1"], &["2"], &["/bin"]] {
+        answer(&mut c, &[], 0, "r");
+        answer(&mut c, &[], 0, "r");
+        for lines in [&["1"][..], &["2"], &["/bin"]] {
             answer(&mut c, lines, 0, "r");
         }
         // 64 short lines still fit; the 65th fails the step.
@@ -1779,7 +1941,9 @@ mod tests {
         let Some(Effect::Abort(reason)) = fx.last() else { panic!("{fx:?}") };
         assert!(!reason.contains("too long"), "{reason}");
         let (mut c, _) = launched(sequence_setup(), |_| {});
-        for lines in [&[][..], &["1"], &["2"], &["/bin"]] {
+        answer(&mut c, &[], 0, "r");
+        answer(&mut c, &[], 0, "r");
+        for lines in [&["1"][..], &["2"], &["/bin"]] {
             answer(&mut c, lines, 0, "r");
         }
         let lines: Vec<&str> = vec!["y"; 65];
@@ -1837,7 +2001,7 @@ mod tests {
     #[test]
     fn exec_framer_follows_iterm2() {
         let mut c = at_runpython();
-        assert_eq!(c.take_effects(), [Effect::StateChanged, Effect::Write(b"\x03PcnVucHl0aG9u\n\n".to_vec())]);
+        assert_eq!(c.take_effects(), [Effect::Write(b"\x03PcnVucHl0aG9u\n\n".to_vec())]);
         assert_eq!(c.framer_version(), Some(2));
         assert_eq!(c.in_flight(), Some(&Command::RunPython(framer_code(0))));
         feed(&mut c, &[Token::Begin("3.1".into()), Token::Line("31337".into()), end("3.1", 0, "0")]);
@@ -2188,9 +2352,14 @@ mod tests {
         }
         c.take_effects();
         feed(&mut c, &[Token::Begin("2.1".into()), Token::Line("Python 3.11.4".into()), end("2.1", 0, "r")]);
+        while matches!(c.in_flight(), Some(Command::Setenv { .. })) {
+            c.take_effects();
+            feed(&mut c, &[Token::Begin("env".into()), end("env", 0, "r")]);
+        }
         c.take_effects();
         feed(&mut c, &[Token::Begin("3.1".into()), Token::Line("31337".into()), end("3.1", 0, "0")]);
         c.take_effects();
+        answer(&mut c, &[], 0, "r");
         answer(&mut c, &[], 0, "r");
         answer(&mut c, &["501"], 0, "r");
         answer(&mut c, &["502"], 0, "r");
@@ -2863,5 +3032,34 @@ mod tests {
         c.flow_may_be_on = true;
         let back = Conductor::from_json(&c.json()).unwrap();
         assert!(back.flow_may_be_on);
+    }
+
+    #[test]
+    fn the_socket_dir_is_removed_at_the_end() {
+        let script = framer_code(0);
+        assert!(script.contains("IT2_TMP_SOCKET_ROOT"));
+        assert!(script.contains("IT2_SOCKET_TMPDIR"));
+        assert!(script.contains("0o700"));
+        assert!(script.contains("0o600"));
+        assert!(script.contains("_it2_is_tmp_socket_dir"));
+        assert!(script.contains("install_terminating_signal_handlers"));
+
+        // Exercise framer.py's actual socket cleanup when python3 is available on Unix.
+        #[cfg(unix)]
+        if let Ok(status) = std::process::Command::new("python3").arg("--version").output()
+            && status.status.success()
+        {
+            let td = crate::test_tmp::TempDir::new("framer-sock-cleanup");
+            let sock_dir = td.join(".it2-deadbeef");
+            let sock_path = sock_dir.join("1234567890abcdef.sock");
+            let py_test = format!(
+                "import os, sys\nns = {{}}\nexec(open({:?}).read().split('if __name__ == \"__main__\":')[0], ns)\nsock_path = {:?}\nsock_dir = os.path.dirname(sock_path)\nos.makedirs(sock_dir, mode=0o700, exist_ok=True)\nns['IT2_TMP_SOCKET_ROOT'] = {:?}\nns['IT2_SOCKET_TMPDIR'] = sock_dir\nns['IT2_SOCKET_PATH'] = sock_path\nwith open(sock_path, 'w') as f: f.write('')\nos.chmod(sock_path, 0o600)\nassert os.path.isdir(sock_dir)\nns['_it2_teardown_socket']()\nassert not os.path.exists(sock_path), 'socket should be removed'\nassert not os.path.exists(sock_dir), 'socket dir should be removed'\n",
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/ssh/framer.py"),
+                sock_path,
+                td.to_path_buf(),
+            );
+            let out = std::process::Command::new("python3").arg("-c").arg(&py_test).output().unwrap();
+            assert!(out.status.success(), "python3 framer cleanup test failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
     }
 }
