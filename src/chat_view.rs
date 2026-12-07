@@ -385,8 +385,8 @@ pub fn message_menu(editable: bool) -> Vec<&'static str> {
 /// "Code Interpreter" title, a status line and a file in `muted`. `palette.fg` is the text color.
 pub fn body_doc(body: &Body, palette: &crate::palette::Palette, muted: crate::palette::Rgb, dark: bool) -> Doc {
     use crate::porthole::{detect::Language, render::{self, Face, Run}};
-    let run = |text: &str, color: crate::palette::Rgb, face: Face, bold: bool| Run { text: text.to_string(), color, bold, italic: false, underline: false, face, link: None };
-    let block = |runs: Vec<Run>, code_bg: bool| Block { runs, scale: 1.0, indent: 0.0, code_bg, rule: false };
+    let run = |text: &str, color: crate::palette::Rgb, face: Face, bold: bool| Run { text: text.to_string(), color, bold, italic: false, underline: false, strike: false, face, link: None, image: None };
+    let block = |runs: Vec<Run>, code_bg: bool| Block { runs, code_bg, ..Block::default() };
     let mut blocks = Vec::new();
     match body {
         Body::Markdown(md) => blocks.extend(render::render(md, &Language::Markdown, palette, dark).blocks),

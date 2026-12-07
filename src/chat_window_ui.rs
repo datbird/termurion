@@ -1340,8 +1340,8 @@ fn markdown(ui: &mut egui::Ui, md: &str, row: &RowData, part: usize, ink: &Ink, 
 #[allow(clippy::too_many_arguments)]
 fn leaf(ui: &mut egui::Ui, text: &str, face: Face, ink: &Ink, row: &RowData, st: &mut ConvoState, icons: bool, out: &mut Vec<ChatEvent>) -> egui::Response {
     let segment = st.row.claim();
-    let run = crate::porthole::render::Run { text: text.to_string(), color: rgb(ink.text.r(), ink.text.g(), ink.text.b()), bold: false, italic: false, underline: false, face, link: None };
-    let block = Block { runs: vec![run], scale: 1.0, indent: 0.0, code_bg: false, rule: false };
+    let run = crate::porthole::render::Run { text: text.to_string(), color: rgb(ink.text.r(), ink.text.g(), ink.text.b()), bold: false, italic: false, underline: false, strike: false, face, link: None, image: None };
+    let block = Block { runs: vec![run], ..Block::default() };
     draw_block(ui, &block, 0, segment, ink, None, row, 0, st, icons, out)
 }
 
@@ -1449,6 +1449,9 @@ fn block_job(block: &Block, ink: &Ink, wrap: f32, marks: &[Mark], in_app: InApp)
         };
         let mut format = egui::TextFormat::simple(font, color);
         format.italics = run.italic;
+        if run.strike {
+            format.strikethrough = egui::Stroke::new(1.0, color);
+        }
         if link.is_some() {
             format.underline = egui::Stroke::new(1.0, color);
         }

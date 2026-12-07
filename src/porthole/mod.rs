@@ -11,39 +11,149 @@ pub enum LinkTarget {
     File(String),
 }
 
-/// A markdown link's target: web and mail links; `file://` URLs, drive paths, and paths
-/// relative to the porthole's folder, when they are written as a drive path. Other schemes are
-/// refused. This only sorts the text: a file target is opened only after `LocalPath::judge`
-/// (porthole_ui `open_link_target`), the one gate that refuses mapped drives and links to shares.
+/// A markdown link's target: web and mail links; `file://` URLs, local absolute paths,
+/// and paths relative to the porthole's folder. Other schemes are refused. This only sorts the
+/// text: a file target is opened only after `LocalPath::judge` (porthole_ui `open_link_target`),
+/// the one gate that refuses mapped drives and links to shares.
 pub fn link_target(link: &str, base_dir: Option<&str>) -> Option<LinkTarget> {
     let link = link.trim();
-    let windows = |p: &str| p.replace('/', "\\");
     if let Some(rest) = link.get(..7).filter(|p| p.eq_ignore_ascii_case("file://")).map(|_| &link[7..]) {
-        let path = windows(rest.trim_start_matches('/'));
-        return drive_path(&path).then_some(LinkTarget::File(path));
+        let local_part = if let Some(after_local) = rest.get(..9).filter(|p| p.eq_ignore_ascii_case("localhost")).map(|_| &rest[9..])
+            && after_local.starts_with('/')
+        {
+            after_local
+        } else if rest.starts_with('/') {
+            rest
+        } else {
+            return None;
+        };
+        let decoded = percent_decode(local_part);
+        let path = if crate::platform::IS_WINDOWS {
+            let trimmed = decoded.trim_start_matches('/').replace('/', "\\");
+            normalize_local(&trimmed, true)
+        } else {
+            normalize_local(&decoded, false)
+        };
+        return crate::platform::paths::local_path_ok(&path).then_some(LinkTarget::File(path));
     }
     if let Some((scheme, rest)) = link.split_once(':')
-        && scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c)) {
-            let ok = matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "ftp" | "mailto") && !rest.is_empty();
-            return ok.then(|| LinkTarget::Url(link.to_string()));
+        && scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
+    {
+        let ok = matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "ftp" | "mailto") && !rest.is_empty();
+        return ok.then(|| LinkTarget::Url(link.to_string()));
+    }
+    if let Some(sub) = link.strip_prefix("~/").or_else(|| link.strip_prefix("~\\"))
+        && let Some(home) = crate::platform::paths::home_dir()
+    {
+        let home_s = home.to_string_lossy();
+        if crate::platform::paths::local_path_ok(&home_s) {
+            let joined = if crate::platform::IS_WINDOWS {
+                normalize_local(&format!("{}\\{}", home_s.trim_end_matches(['\\', '/']), sub.replace('/', "\\")), true)
+            } else {
+                normalize_local(&format!("{}/{}", home_s.trim_end_matches('/'), sub), false)
+            };
+            return crate::platform::paths::local_path_ok(&joined).then_some(LinkTarget::File(joined));
         }
-    let path = windows(link);
-    if drive_path(&path) {
-        return Some(LinkTarget::File(path));
     }
-    if path.starts_with('\\') {
-        return None;
+    if crate::platform::IS_WINDOWS {
+        let path = link.replace('/', "\\");
+        if crate::platform::paths::local_path_ok(&path) {
+            let norm = normalize_local(&path, true);
+            return crate::platform::paths::local_path_ok(&norm).then_some(LinkTarget::File(norm));
+        }
+        if path.starts_with('\\') {
+            return None;
+        }
+        let base = base_dir.filter(|b| crate::platform::paths::local_path_ok(b))?;
+        let joined = normalize_local(&format!("{}\\{}", base.trim_end_matches(['\\', '/']), path), true);
+        crate::platform::paths::local_path_ok(&joined).then_some(LinkTarget::File(joined))
+    } else {
+        if crate::platform::paths::local_path_ok(link) {
+            let norm = normalize_local(link, false);
+            return crate::platform::paths::local_path_ok(&norm).then_some(LinkTarget::File(norm));
+        }
+        if link.starts_with('/') || link.starts_with('\\') {
+            return None;
+        }
+        let base = base_dir.filter(|b| crate::platform::paths::local_path_ok(b))?;
+        let joined = normalize_local(&format!("{}/{}", base.trim_end_matches('/'), link), false);
+        crate::platform::paths::local_path_ok(&joined).then_some(LinkTarget::File(joined))
     }
-    let base = base_dir.filter(|b| drive_path(b))?;
-    let joined = format!("{}\\{}", base.trim_end_matches(['\\', '/']), path);
-    drive_path(&joined).then_some(LinkTarget::File(joined))
 }
 
-/// A path written from a drive letter (`C:\...`, `c:/...`) that is no network spelling: the
-/// shape of a file link, not a judgement of where it leads.
-fn drive_path(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && !crate::scripts::is_network_path(path)
+pub(crate) fn percent_decode(s: &str) -> String {
+    if !s.contains('%') {
+        return s.to_string();
+    }
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub(crate) fn normalize_local(path: &str, windows: bool) -> String {
+    if windows {
+        let b = path.as_bytes();
+        if b.len() < 2 || !b[0].is_ascii_alphabetic() || b[1] != b':' {
+            return path.to_string();
+        }
+        let prefix = &path[..2];
+        let mut parts: Vec<&str> = Vec::new();
+        for comp in path[2..].split(['\\', '/']) {
+            match comp {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                c => parts.push(c),
+            }
+        }
+        if parts.is_empty() {
+            format!("{prefix}\\")
+        } else {
+            format!("{prefix}\\{}", parts.join("\\"))
+        }
+    } else {
+        if !path.starts_with('/') {
+            return path.to_string();
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for comp in path.split('/') {
+            match comp {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                c => parts.push(c),
+            }
+        }
+        if parts.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    }
 }
 
 /// What a link click does: open it, or, for a file Windows would run (a program, a
@@ -182,17 +292,35 @@ mod tests {
 
     #[test]
     fn links_resolve_and_ask() {
+        use crate::platform::by_os;
         assert_eq!(link_target("https://x.org/a", None), Some(LinkTarget::Url("https://x.org/a".into())));
         assert_eq!(link_target("mailto:a@b.c", None), Some(LinkTarget::Url("mailto:a@b.c".into())));
         assert_eq!(link_target("javascript:alert(1)", None), None, "other schemes are refused");
-        assert_eq!(link_target("notes.md", Some("C:\\docs")), Some(LinkTarget::File("C:\\docs\\notes.md".into())));
-        assert_eq!(link_target("sub/notes.md", Some("C:\\docs\\")), Some(LinkTarget::File("C:\\docs\\sub\\notes.md".into())));
-        assert_eq!(link_target("file:///C:/x/y.txt", None), Some(LinkTarget::File("C:\\x\\y.txt".into())));
+        assert_eq!(link_target("notes.md", Some(by_os("C:\\docs", "/docs"))), Some(LinkTarget::File(by_os("C:\\docs\\notes.md", "/docs/notes.md").into())));
+        assert_eq!(link_target("sub/notes.md", Some(by_os("C:\\docs\\", "/docs/"))), Some(LinkTarget::File(by_os("C:\\docs\\sub\\notes.md", "/docs/sub/notes.md").into())));
+        assert_eq!(link_target("../other.md", Some(by_os("C:\\docs\\sub", "/docs/sub"))), Some(LinkTarget::File(by_os("C:\\docs\\other.md", "/docs/other.md").into())));
+        assert_eq!(link_target(by_os("file:///C:/x/y.txt", "file:///x/y.txt"), None), Some(LinkTarget::File(by_os("C:\\x\\y.txt", "/x/y.txt").into())));
+        assert_eq!(link_target("file://server/share/x.txt", None), None, "remote file:// hosts are refused");
         assert_eq!(link_target("\\\\server\\share\\x", None), None, "network paths leak the NTLM hash");
-        assert_eq!(link_target("notes.md", Some("/home/me")), None, "a WSL folder is not a Windows path");
+        assert_eq!(link_target("//server/share/x", None), None, "UNC forward-slash paths are refused");
+        assert_eq!(link_target("notes.md", Some(by_os("/home/me", "C:\\docs"))), None, "foreign OS base_dir is refused");
         assert_eq!(link_target("notes.md", None), None);
         assert_eq!(link_prompt(&LinkTarget::Url("https://x.org".into())), ("Open URL https://x.org?".to_string(), "NoSyncOpenURLFromMarkdownLink"));
         assert_eq!(link_prompt(&LinkTarget::File("C:\\a".into())), ("Open file at C:\\a?".to_string(), "NoSyncOpenFileFromMarkdownLink"));
+    }
+
+    #[test]
+    fn relative_images_resolve_against_the_file() {
+        use crate::platform::by_os;
+        // Unix and Windows document base directories both resolve cleanly via store::base_dir_for_document,
+        // and link_target resolves relative image paths on the active OS.
+        let unix_base = store::base_dir_for_document("/Users/me", Some("docs/README.md"));
+        assert_eq!(unix_base, "/Users/me/docs");
+        let win_base = store::base_dir_for_document("C:\\Users\\me", Some("docs\\README.md"));
+        assert_eq!(win_base, "C:\\Users\\me\\docs");
+        let base = by_os(&win_base, &unix_base);
+        let want = by_os("C:\\Users\\me\\docs\\img\\pic.png", "/Users/me/docs/img/pic.png");
+        assert_eq!(link_target("img/pic.png", Some(base)), Some(LinkTarget::File(want.into())));
     }
 
     #[test]
@@ -226,8 +354,10 @@ mod tests {
 
     #[test]
     fn non_ascii_links_do_not_crash() {
-        assert_eq!(link_target("résumé.md", Some("C:\\d")), Some(LinkTarget::File("C:\\d\\résumé.md".into())));
-        assert_eq!(link_target("日本語.md", Some("C:\\d")), Some(LinkTarget::File("C:\\d\\日本語.md".into())));
+        use crate::platform::by_os;
+        let base = by_os("C:\\d", "/d");
+        assert_eq!(link_target("résumé.md", Some(base)), Some(LinkTarget::File(by_os("C:\\d\\résumé.md", "/d/résumé.md").into())));
+        assert_eq!(link_target("日本語.md", Some(base)), Some(LinkTarget::File(by_os("C:\\d\\日本語.md", "/d/日本語.md").into())));
         assert_eq!(link_target("fé", None), None);
     }
 

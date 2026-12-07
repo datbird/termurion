@@ -331,7 +331,14 @@ impl App {
         if let Some(p) = self.panes.get_mut(&pane) {
             p.screen().select_in_porthole(pid, pos, pos);
         }
+        let cell = self.pane_cell(pane);
         self.porthole_link = self.porthole_views.get(&(pane, pid)).and_then(|v| v.layout.link_at(pos)).map(|l| (pane, pid, l.to_string()));
+        self.porthole_image = self.porthole_views.get(&(pane, pid)).and_then(|v| {
+            let (img, ix, iy, iw, ih) = v.layout.image_span_at(pos)?;
+            let ox = frame.x + PORTHOLE_MARGIN - v.scroll_x;
+            let oy = frame.y + PORTHOLE_MARGIN + cell.1;
+            Some((pane, pid, img.clone(), Rect { x: ox + ix, y: oy + iy, w: iw, h: ih }))
+        });
         self.drag = Drag::Porthole { pane, id: pid, frame };
         self.redraw();
         true
@@ -346,17 +353,20 @@ impl App {
         self.redraw();
     }
 
-    /// The button came up: a click with no drag drops the empty selection, or opens a link.
-    pub(super) fn porthole_release(&mut self, pane: PaneId, pid: u32) {
+    /// The button came up: a click with no drag drops the empty selection, or opens a link or image popover.
+    pub(super) fn porthole_release(&mut self, pane: PaneId, pid: u32, event_loop: &ActiveEventLoop) {
         let link = self.porthole_link.take();
+        let image = self.porthole_image.take();
         let Some(p) = self.panes.get_mut(&pane) else { return };
         let empty = p.screen().porthole_selection.is_none_or(|(_, a, b)| a == b);
         if !empty {
             return self.redraw();
         }
         p.screen().clear_porthole_selection();
-        if let Some((_, _, l)) = link.filter(|(lp, lid, _)| *lp == pane && *lid == pid) {
-            let base = p.screen().portholes.get(&pid).and_then(|ph| ph.base_dir.clone());
+        let base = p.screen().portholes.get(&pid).and_then(|ph| ph.base_dir.clone());
+        if let Some((_, _, img, rect)) = image.filter(|(ip, iid, _, _)| *ip == pane && *iid == pid) {
+            self.open_porthole_image(pane, &img, base.as_deref(), rect, event_loop);
+        } else if let Some((_, _, l)) = link.filter(|(lp, lid, _)| *lp == pane && *lid == pid) {
             self.open_porthole_link(pane, &l, base.as_deref());
         }
         self.redraw();
@@ -452,6 +462,38 @@ impl App {
             }
         self.drop_porthole_selection(pane, pid);
         self.redraw();
+        true
+    }
+
+    /// Opens a transient egui image preview popover for a clicked local image placeholder.
+    fn open_porthole_image(&mut self, pane: PaneId, img: &render::ImageRef, base: Option<&str>, anchor_rect: Rect, event_loop: &ActiveEventLoop) {
+        let allow_local = !self.remote_text(pane);
+        let decoded = load_porthole_image(&img.source, base, allow_local);
+        let dark = self.panes.get(&pane).is_none_or(|p| p.screen().is_dark());
+        let back = self.current_window();
+        self.enter_pane_window(pane);
+        let work = self.monitor_rects().map(|(w, _)| w);
+        let scale = f64::from(self.scale());
+        self.image_popover = None;
+        if let Some(g) = self.gpu.as_ref() {
+            let origin = g.window.inner_position().unwrap_or_default();
+            let at = (origin.x as f64 + f64::from(anchor_rect.x + anchor_rect.w / 2.0), origin.y as f64 + f64::from(anchor_rect.y));
+            match crate::status_popover_ui::ImagePopover::open(event_loop, &g.shared(), decoded, &img.alt, at, work, scale, f64::from(g.win.max_texture_side()), dark) {
+                Ok(w) => self.image_popover = Some((pane, w)),
+                Err(e) => self.banners.set("window", format!("Could not open the image preview: {e}")),
+            }
+        }
+        if let Some(w) = back {
+            self.enter(w);
+        }
+    }
+
+    /// Events for the porthole image preview popover. False for other windows.
+    pub(super) fn image_popover_event(&mut self, window: winit::window::WindowId, event: &winit::event::WindowEvent) -> bool {
+        let Some((_, p)) = self.image_popover.as_mut().filter(|(_, p)| p.id() == window) else { return false };
+        if !p.event(event) {
+            self.image_popover = None;
+        }
         true
     }
 
@@ -592,6 +634,41 @@ impl App {
     }
 }
 
+/// Loads a local or `data:` Markdown image only when clicked (never called during layout).
+pub(super) fn load_porthole_image(source: &str, base_dir: Option<&str>, allow_local: bool) -> Result<crate::images::Decoded, String> {
+    use base64::Engine;
+    const MAX_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+    let unavailable = || format!("Couldn\u{2019}t show \u{201c}{source}\u{201d}. Only images in files on this computer can be shown, and web images are never downloaded.");
+    let trimmed = source.trim();
+    if trimmed.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")) {
+        let Some((header, payload)) = trimmed.split_once(',') else { return Err(unavailable()) };
+        if !header.to_ascii_lowercase().ends_with(";base64") || payload.len() > (MAX_IMAGE_BYTES as usize * 4 / 3 + 4) {
+            return Err(unavailable());
+        }
+        let compact: String = payload.chars().filter(|c| !c.is_whitespace()).collect();
+        let bytes = base64::engine::general_purpose::STANDARD.decode(&compact).map_err(|_| unavailable())?;
+        return crate::images::decode(&bytes).map_err(|_| unavailable());
+    }
+    if !allow_local {
+        return Err(unavailable());
+    }
+    let decoded = crate::porthole::percent_decode(trimmed);
+    let Some(crate::porthole::LinkTarget::File(path)) = crate::porthole::link_target(&decoded, base_dir) else {
+        return Err(unavailable());
+    };
+    let Some(local) = crate::localfs::LocalPath::judge(&path) else {
+        return Err(unavailable());
+    };
+    let Ok(st) = crate::localfs::stat(&local) else {
+        return Err(unavailable());
+    };
+    if st.is_dir || st.len > MAX_IMAGE_BYTES {
+        return Err(unavailable());
+    }
+    let bytes = crate::localfs::read(&local).map_err(|_| unavailable())?;
+    crate::images::decode(&bytes).map_err(|_| unavailable())
+}
+
 #[cfg(test)]
 mod tests {
     /// Perf rule: the frame's find marks take each porthole's row from the walk `porthole_frames` already
@@ -624,5 +701,34 @@ mod tests {
         assert_eq!(super::frame_top(-3, 5, 5, false), -3, "whole: where its rows start");
         assert_eq!(super::frame_top(-3, 2, 5, true), -6, "3 rows gone above: the frame starts 3 rows higher");
         assert_eq!(super::frame_top(-3, 2, 5, false), -3, "rows below the buffer top are never missing");
+    }
+
+    #[test]
+    fn image_popover_loader_gates_remote_and_local_paths() {
+        use base64::Engine;
+        let td = crate::test_tmp::TempDir::new("ph-img");
+        let dir = td.to_path_buf();
+        let img = image::RgbaImage::from_pixel(4, 3, image::Rgba([10, 20, 30, 255]));
+        let mut png = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let png_bytes = png.into_inner();
+        std::fs::write(dir.join("pic.png"), &png_bytes).unwrap();
+        let base = dir.to_string_lossy().to_string();
+
+        // Local session loads relative local image after localfs judgment.
+        let ok = super::load_porthole_image("pic.png", Some(&base), true).unwrap();
+        assert_eq!((ok.width, ok.height), (4, 3));
+
+        // Remote session refuses local filesystem images, even with valid base_dir.
+        assert!(super::load_porthole_image("pic.png", Some(&base), false).is_err());
+
+        // Remote URLs and UNC paths are never fetched or opened.
+        assert!(super::load_porthole_image("https://example.com/a.png", Some(&base), true).is_err());
+        assert!(super::load_porthole_image("\\\\server\\share\\a.png", Some(&base), true).is_err());
+
+        // Embedded data: URLs decode in memory even when local files are disallowed.
+        let data_url = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(&png_bytes));
+        let embedded = super::load_porthole_image(&data_url, None, false).unwrap();
+        assert_eq!((embedded.width, embedded.height), (4, 3));
     }
 }

@@ -125,10 +125,15 @@ pub(super) fn shown_name(name: &str) -> String {
     crate::inert_files::shown_name(name)
 }
 
+/// Only the last path component of `name` (imgcat sends an absolute path).
+fn display_basename(name: &str) -> &str {
+    name.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().filter(|s| !s.is_empty()).unwrap_or(name)
+}
+
 /// "Allow Terminal-Initiated Download?" (or Display, for an `inline` file) for the file `name`
 /// of `size` bytes: Yes or No (`screenConfirmDownloadAllowed:`, `PS:19781-19811`).
 pub(super) fn download_spec(name: &str, size: usize, inline: bool) -> crate::warnings::Spec {
-    let name = shown_name(name);
+    let name = shown_name(display_basename(name));
     let size = size_text(size);
     let (heading, text) = if inline {
         ("Allow Terminal-Initiated Display?", format!("The terminal has initiated display of a file named \u{201c}{name}\u{201d} of size {size}. Allow it?"))
@@ -141,7 +146,7 @@ pub(super) fn download_spec(name: &str, size: usize, inline: bool) -> crate::war
 /// "Allow Large File Download?" for the file `name`: Allow or Deny
 /// (`screenConfirmDownloadNamed:canExceedSize:`, `PS:19772-19785`).
 pub(super) fn big_download_spec(name: &str) -> crate::warnings::Spec {
-    let name = shown_name(name);
+    let name = shown_name(display_basename(name));
     let text = format!("The download \u{201c}{name}\u{201d} is larger than {}. Continue?", size_text(BIG_DOWNLOAD));
     yes_no_spec("NoSyncAllowBigDownload", "Allow Large File Download?", text, ["Allow", "Deny"])
 }
@@ -543,6 +548,10 @@ mod tests {
         assert!(needs_big_question(true, true, BIG_DOWNLOAD + 1));
         assert!(!needs_big_question(true, true, BIG_DOWNLOAD), "only larger than the limit");
         assert!(!needs_big_question(false, true, BIG_DOWNLOAD + 1), "a shown question already asked");
+        let s = download_spec("/very/long/path/to/a.png", 2048, true);
+        assert!(s.text.contains("\u{201c}a.png\u{201d}"), "{}", s.text);
+        let s = download_spec("C:\\docs\\sub\\a.png", 2048, false);
+        assert!(s.text.contains("\u{201c}a.png\u{201d}"), "{}", s.text);
         assert!(!needs_big_question(true, false, BIG_DOWNLOAD + 1), "No");
     }
 }

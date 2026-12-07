@@ -3219,26 +3219,65 @@ pub fn doc_lines(frame: &mut Frame, origin: (f32, f32), lines: &[crate::porthole
     }
     for l in lines {
         let y = oy + l.y;
+        if l.table_bg {
+            let tw = l.spans.last().map_or(0.0, |(sx, sw)| sx + sw).max(band.1 - (ox + l.x - band.0) - PORTHOLE_MARGIN);
+            if tw > 0.0
+                && let Some(r) = cut(Rect { x: ox + l.x, y, w: tw, h: l.h }, area)
+            {
+                frame.quads.push(Quad { rect: r, color: rgba(blend(back, fg, 0.08), 1.0) });
+            }
+        }
         if l.code_bg
             && let Some(r) = cut(Rect { x: band.0, y, w: band.1, h: l.h }, area) {
                 frame.quads.push(Quad { rect: r, color: rgba(blend(back, fg, 0.08), 1.0) });
             }
+        for d in 0..l.quote_depth {
+            let bx = ox + l.quote_x + d as f32 * l.quote_step + 2.0;
+            if let Some(r) = cut(Rect { x: bx, y, w: 3.0, h: l.h }, area) {
+                frame.quads.push(Quad { rect: r, color: rgba(fg, 0.3) });
+            }
+        }
         if l.rule
             && let Some(r) = cut(Rect { x: ox + l.x, y: y + l.h / 2.0, w: band.1 - PORTHOLE_MARGIN - l.x, h: 1.0 }, area) {
                 frame.quads.push(Quad { rect: r, color: rgba(fg, 0.5) });
             }
+        if l.table_rule {
+            let tw = l.spans.last().map_or(0.0, |(sx, sw)| sx + sw).max(band.1 - (ox + l.x - band.0) - PORTHOLE_MARGIN);
+            if tw > 0.0
+                && let Some(r) = cut(Rect { x: ox + l.x, y: y + l.h - 1.0, w: tw, h: 1.0 }, area)
+            {
+                frame.quads.push(Quad { rect: r, color: rgba(fg, 0.3) });
+            }
+        }
         for (run, (sx, sw)) in l.runs.iter().zip(&l.spans) {
+            if run.image.is_some()
+                && let Some(r) = cut(Rect { x: ox + l.x + sx, y: y + 1.0, w: *sw, h: (l.h - 2.0).max(1.0) }, area)
+            {
+                frame.quads.push(Quad { rect: r, color: rgba(blend(back, fg, 0.12), 1.0) });
+            }
             if run.underline
                 && let Some(r) = cut(Rect { x: ox + l.x + sx, y: y + l.h - 2.0, w: *sw, h: 1.0 }, area) {
                     frame.quads.push(Quad { rect: r, color: rgba(run.color, 1.0) });
                 }
+            if run.strike
+                && let Some(r) = cut(Rect { x: ox + l.x + sx, y: y + l.h * 0.52, w: *sw, h: 1.0 }, area)
+            {
+                frame.strikes.push(Quad { rect: r, color: rgba(run.color, 1.0) });
+            }
         }
-        let spans = l
-            .runs
-            .iter()
-            .map(|r| Span { text: r.text.clone(), color: r.color, bold: r.bold, italic: r.italic, alt_font: false, icon: false, prose: r.face == crate::porthole::render::Face::Prose, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 })
-            .collect();
-        frame.rows.push(TextRow { x: ox + l.x, y, spans, clip: area, scale: l.scale, face: crate::render::DEFAULT_FACE });
+        if l.positioned {
+            for (r, (sx, _)) in l.runs.iter().zip(&l.spans) {
+                let span = Span { text: r.text.clone(), color: r.color, bold: r.bold, italic: r.italic, alt_font: false, icon: false, prose: r.face == crate::porthole::render::Face::Prose, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+                frame.rows.push(TextRow { x: ox + l.x + sx, y, spans: vec![span].into(), clip: area, scale: l.scale, face: crate::render::DEFAULT_FACE });
+            }
+        } else {
+            let spans = l
+                .runs
+                .iter()
+                .map(|r| Span { text: r.text.clone(), color: r.color, bold: r.bold, italic: r.italic, alt_font: false, icon: false, prose: r.face == crate::porthole::render::Face::Prose, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 })
+                .collect();
+            frame.rows.push(TextRow { x: ox + l.x, y, spans, clip: area, scale: l.scale, face: crate::render::DEFAULT_FACE });
+        }
     }
 }
 
@@ -9283,8 +9322,8 @@ mod tests {
     fn porthole_chrome_and_clip() {
         use crate::porthole::render::{Face, Run, VisualLine};
         let (fg, bg) = (rgb(200, 200, 200), rgb(0, 0, 0));
-        let run = |t: &str, face| Run { text: t.into(), color: fg, bold: false, italic: false, underline: t == "link", face, link: None };
-        let line = |y: f32, runs: Vec<Run>, scale: f32| VisualLine { spans: runs.iter().enumerate().map(|(i, _)| (i as f32 * 40.0, 40.0)).collect(), runs, x: 10.0, y, h: 20.0 * scale, scale, code_bg: false, rule: false, block: 0 };
+        let run = |t: &str, face| Run { text: t.into(), color: fg, bold: false, italic: false, underline: t == "link", strike: false, face, link: None, image: None };
+        let line = |y: f32, runs: Vec<Run>, scale: f32| VisualLine { spans: runs.iter().enumerate().map(|(i, _)| (i as f32 * 40.0, 40.0)).collect(), runs, x: 10.0, y, h: 20.0 * scale, scale, code_bg: false, rule: false, block: 0, quote_depth: 0, quote_x: 0.0, quote_step: 16.0, table_bg: false, table_rule: false, positioned: false };
         let lines = vec![line(0.0, vec![run("Title", Face::Prose)], 2.0), line(40.0, vec![run("code", Face::Code), run("link", Face::Prose)], 1.0)];
         let rect = Rect { x: 0.0, y: -40.0, w: 200.0, h: 200.0 };
         let clip = Rect { x: 0.0, y: 0.0, w: 200.0, h: 100.0 };
@@ -9302,6 +9341,20 @@ mod tests {
         assert!(!code.spans[0].prose);
         assert!(f.quads.iter().any(|q| q.rect.h == 1.0 && q.rect.w == 40.0), "the link is underlined");
         assert!(c.close.x + c.close.w <= rect.x + rect.w - 2.0 && c.language.x + c.language.w <= c.close.x && c.wide.x + c.wide.w <= c.language.x, "close, then the language, then Wide, right to left");
+
+        // Blockquote bars, table header shading/rule, strikethrough, and image placeholder pills.
+        let mut qf = Frame::default();
+        let img_run = Run { image: Some(crate::porthole::render::ImageRef { source: "a.png".into(), alt: "a".into() }), ..run("[Image: a]", Face::Prose) };
+        let strike_run = Run { strike: true, ..run("del", Face::Prose) };
+        let qlines = vec![
+            VisualLine { quote_depth: 2, quote_x: 0.0, quote_step: 16.0, ..line(0.0, vec![strike_run], 1.0) },
+            VisualLine { table_bg: true, table_rule: true, positioned: true, spans: vec![(0.0, 40.0), (50.0, 40.0)], runs: vec![run("H1", Face::Prose), img_run], x: 10.0, y: 20.0, h: 20.0, scale: 1.0, code_bg: false, rule: false, block: 1, quote_depth: 0, quote_x: 0.0, quote_step: 16.0 },
+        ];
+        doc_lines(&mut qf, (0.0, 0.0), &qlines, &[], clip, (0.0, 200.0), bg, fg);
+        assert_eq!(qf.quads.iter().filter(|q| q.rect.w == 3.0 && q.rect.h == 20.0).count(), 2, "two nested blockquote bars");
+        assert!(!qf.strikes.is_empty(), "strikethrough emitted");
+        assert!(qf.quads.iter().any(|q| q.rect.y == 39.0 && q.rect.h == 1.0), "table header separator rule");
+        assert!(qf.rows.iter().filter(|r| r.y == 20.0).count() == 2, "positioned table cells emit per-cell TextRows");
     }
 
     #[test]

@@ -187,6 +187,7 @@ pub mod shortcut_key;
 pub mod import;
 pub mod store;
 pub mod print;
+pub mod md_render;
 pub mod porthole;
 pub mod triggers;
 pub mod expr;

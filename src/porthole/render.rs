@@ -4,13 +4,28 @@
 
 use std::sync::OnceLock;
 
-use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use syntect::easy::ScopeRangeIterator;
 use syntect::parsing::{ParseState, Scope, ScopeStack};
 use syntect::util::LinesWithEndings;
 
 use super::detect::{self, Language};
 use crate::palette::{rgb, Palette, Rgb};
+
+/// A local or embedded image referenced in Markdown: rendered as a fixed-size placeholder
+/// without touching disk, and loaded only when clicked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageRef {
+    pub source: String,
+    pub alt: String,
+}
+
+/// One row of a Markdown table: styled cells aligned and wrapped by `layout`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TableRow {
+    pub cells: Vec<Vec<Run>>,
+    pub header: bool,
+    pub table_id: usize,
+}
 
 /// Which font a run uses: the prose font (Segoe UI Variable) or the profile's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,17 +42,20 @@ pub struct Run {
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
+    pub strike: bool,
     pub face: Face,
     pub link: Option<String>,
+    pub image: Option<ImageRef>,
 }
 
 impl Run {
-    fn new(text: impl Into<String>, color: Rgb, face: Face) -> Run {
-        Run { text: text.into(), color, bold: false, italic: false, underline: false, face, link: None }
+    pub(crate) fn new(text: impl Into<String>, color: Rgb, face: Face) -> Run {
+        Run { text: text.into(), color, bold: false, italic: false, underline: false, strike: false, face, link: None, image: None }
     }
 
-    fn same_style(&self, o: &Run) -> bool {
-        (self.color, self.bold, self.italic, self.underline, self.face, &self.link) == (o.color, o.bold, o.italic, o.underline, o.face, &o.link)
+    pub(crate) fn same_style(&self, o: &Run) -> bool {
+        (self.color, self.bold, self.italic, self.underline, self.strike, self.face, &self.link, &self.image)
+            == (o.color, o.bold, o.italic, o.underline, o.strike, o.face, &o.link, &o.image)
     }
 }
 
@@ -53,11 +71,25 @@ pub struct Block {
     pub code_bg: bool,
     /// A horizontal rule across the width.
     pub rule: bool,
+    /// Enclosing blockquote nesting depth (0 outside quotes).
+    pub quote_depth: u8,
+    /// Cell column where the outermost enclosing blockquote starts.
+    pub quote_indent: f32,
+    /// Number of leading marker runs whose width forms the hanging indent for wrapped lines.
+    pub hang_runs: usize,
+    /// Structured cells for a Markdown table row.
+    pub table_row: Option<TableRow>,
+}
+
+impl Default for Block {
+    fn default() -> Block {
+        Block { runs: Vec::new(), scale: 1.0, indent: 0.0, code_bg: false, rule: false, quote_depth: 0, quote_indent: 0.0, hang_runs: 0, table_row: None }
+    }
 }
 
 impl Block {
-    fn new(indent: f32) -> Block {
-        Block { runs: Vec::new(), scale: 1.0, indent, code_bg: false, rule: false }
+    pub(crate) fn new(indent: f32) -> Block {
+        Block { indent, ..Block::default() }
     }
 }
 
@@ -82,14 +114,14 @@ pub fn render(text: &str, language: &Language, palette: &Palette, dark: bool) ->
 /// `render` with a highlight theme of its own.
 pub fn render_themed(text: &str, language: &Language, palette: &Palette, dark: bool, theme: &Theme) -> Doc {
     match language {
-        Language::Markdown => markdown(text, palette, theme),
+        Language::Markdown => crate::md_render::render_markdown(text, palette, theme),
         Language::Json => json(text, palette, dark),
         Language::Plain => Doc { blocks: plain_lines(text, palette.fg, 0.0, false) },
         Language::Code(name) => Doc { blocks: code_lines(text, name, palette, theme, 0.0, false) },
     }
 }
 
-fn plain_lines(text: &str, fg: Rgb, indent: f32, code_bg: bool) -> Vec<Block> {
+pub(crate) fn plain_lines(text: &str, fg: Rgb, indent: f32, code_bg: bool) -> Vec<Block> {
     text.lines()
         .map(|l| {
             let mut b = Block::new(indent);
@@ -288,7 +320,7 @@ pub fn load_theme(path: &str, palette: &Palette, dark: bool) -> (Theme, Option<S
 }
 
 /// Source lines highlighted with a syntect grammar; plain lines when it has none.
-fn code_lines(text: &str, syntax: &str, palette: &Palette, theme: &Theme, indent: f32, code_bg: bool) -> Vec<Block> {
+pub(crate) fn code_lines(text: &str, syntax: &str, palette: &Palette, theme: &Theme, indent: f32, code_bg: bool) -> Vec<Block> {
     let set = detect::syntaxes();
     let Some(syntax) = set.find_syntax_by_name(syntax) else { return plain_lines(text, palette.fg, indent, code_bg) };
     let mut state = ParseState::new(syntax);
@@ -325,7 +357,7 @@ fn code_lines(text: &str, syntax: &str, palette: &Palette, theme: &Theme, indent
     out
 }
 
-fn mix(bg: Rgb, fg: Rgb, t: f32) -> Rgb {
+pub(crate) fn mix(bg: Rgb, fg: Rgb, t: f32) -> Rgb {
     let m = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round() as u8;
     rgb(m(bg.r, fg.r), m(bg.g, fg.g), m(bg.b, fg.b))
 }
@@ -421,245 +453,6 @@ fn json_value(v: &serde_json::Value, indent: usize, key: Option<&str>, comma: bo
     }
 }
 
-const HEADING_SCALES: [f32; 6] = [2.0, 1.5, 1.3, 1.0, 0.8, 0.7];
-
-/// Markdown in the prose font, every style in the default foreground (iTerm2), code in the
-/// profile's font, fenced code highlighted by its info string.
-fn markdown(text: &str, palette: &Palette, theme: &Theme) -> Doc {
-    let fg = palette.fg;
-    let mut out: Vec<Block> = Vec::new();
-    let mut cur: Option<Block> = None;
-    let (mut italic, mut bold, mut quote) = (0u32, 0u32, 0u32);
-    let mut link: Option<String> = None;
-    let mut lists: Vec<Option<u64>> = Vec::new();
-    let mut item_open = false;
-    let mut code: Option<(String, String)> = None;
-    let mut table: Option<(Vec<Vec<String>>, usize)> = None;
-    let mut heading = false;
-    let indent = |quote: u32, lists: &Vec<Option<u64>>| (quote * 2) as f32 + (lists.len() as f32 * 2.0);
-    fn finish(out: &mut Vec<Block>, cur: &mut Option<Block>) {
-        if let Some(b) = cur.take() {
-            out.push(b);
-        }
-    }
-    fn spacer(out: &mut Vec<Block>) {
-        if out.last().is_some_and(|b| !b.runs.is_empty() || b.rule) {
-            out.push(Block::new(0.0));
-        }
-    }
-    let opts = Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
-    for event in Parser::new_ext(text.trim(), opts) {
-        let style = |t: &str, face: Face, italic: u32, bold: u32, link: &Option<String>| Run {
-            italic: italic > 0,
-            bold: bold > 0,
-            underline: link.is_some(),
-            link: link.clone(),
-            ..Run::new(t, fg, face)
-        };
-        match event {
-            Event::Start(Tag::Heading { level, .. }) => {
-                finish(&mut out, &mut cur);
-                let mut b = Block::new(indent(quote, &lists));
-                b.scale = HEADING_SCALES[heading_index(level)];
-                cur = Some(b);
-                heading = true;
-            }
-            Event::End(TagEnd::Heading(_)) => {
-                heading = false;
-                finish(&mut out, &mut cur);
-                spacer(&mut out);
-            }
-            Event::Start(Tag::Paragraph) => {
-                if item_open {
-                    item_open = false;
-                } else {
-                    finish(&mut out, &mut cur);
-                    cur = Some(Block::new(indent(quote, &lists)));
-                }
-            }
-            Event::End(TagEnd::Paragraph) => {
-                finish(&mut out, &mut cur);
-                if lists.is_empty() {
-                    spacer(&mut out);
-                }
-            }
-            Event::Start(Tag::BlockQuote(_)) => {
-                finish(&mut out, &mut cur);
-                quote += 1;
-                italic += 1;
-            }
-            Event::End(TagEnd::BlockQuote(_)) => {
-                finish(&mut out, &mut cur);
-                quote = quote.saturating_sub(1);
-                italic = italic.saturating_sub(1);
-                spacer(&mut out);
-            }
-            Event::Start(Tag::List(first)) => {
-                finish(&mut out, &mut cur);
-                lists.push(first);
-            }
-            Event::End(TagEnd::List(_)) => {
-                finish(&mut out, &mut cur);
-                lists.pop();
-                if lists.is_empty() {
-                    spacer(&mut out);
-                }
-            }
-            Event::Start(Tag::Item) => {
-                finish(&mut out, &mut cur);
-                let depth = lists.len().saturating_sub(1);
-                let mut b = Block::new((quote * 2) as f32 + depth as f32 * 2.0 + 1.0);
-                let marker = match lists.last_mut() {
-                    Some(Some(n)) => {
-                        let m = format!("{n}. ");
-                        *n += 1;
-                        m
-                    }
-                    _ => "\u{2022} ".to_string(),
-                };
-                b.runs.push(Run::new(marker, fg, Face::Prose));
-                cur = Some(b);
-                item_open = true;
-            }
-            Event::End(TagEnd::Item) => {
-                item_open = false;
-                finish(&mut out, &mut cur);
-            }
-            Event::TaskListMarker(done) => {
-                if let Some(b) = cur.as_mut() {
-                    b.runs.push(Run::new(if done { "[x] " } else { "[ ] " }, fg, Face::Code));
-                }
-            }
-            Event::Start(Tag::CodeBlock(kind)) => {
-                finish(&mut out, &mut cur);
-                let info = match kind {
-                    CodeBlockKind::Fenced(i) => i.split_whitespace().next().unwrap_or("").to_string(),
-                    CodeBlockKind::Indented => String::new(),
-                };
-                code = Some((info, String::new()));
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                if let Some((info, body)) = code.take() {
-                    let body = body.strip_suffix('\n').unwrap_or(&body);
-                    let lang = detect::for_type_hint(&info).and_then(|c| c.into_iter().next()).unwrap_or_else(|| detect::guess(body, &[]));
-                    let ind = indent(quote, &lists);
-                    let lines = match &lang {
-                        Language::Code(name) => code_lines(body, name, palette, theme, ind, true),
-                        _ => plain_lines(body, fg, ind, true),
-                    };
-                    out.extend(lines);
-                    spacer(&mut out);
-                }
-            }
-            Event::Start(Tag::Emphasis) => italic += 1,
-            Event::End(TagEnd::Emphasis) => italic = italic.saturating_sub(1),
-            Event::Start(Tag::Strong) => bold += 1,
-            Event::End(TagEnd::Strong) => bold = bold.saturating_sub(1),
-            Event::Start(Tag::Link { dest_url, .. }) => link = Some(dest_url.to_string()),
-            Event::End(TagEnd::Link) => link = None,
-            Event::Start(Tag::Table(_)) => {
-                finish(&mut out, &mut cur);
-                table = Some((Vec::new(), 0));
-            }
-            Event::Start(Tag::TableHead) | Event::Start(Tag::TableRow) => {
-                if let Some((rows, _)) = table.as_mut() {
-                    rows.push(Vec::new());
-                }
-            }
-            Event::End(TagEnd::TableHead) => {
-                if let Some((rows, head)) = table.as_mut() {
-                    *head = rows.len();
-                }
-            }
-            Event::Start(Tag::TableCell) => {
-                if let Some(row) = table.as_mut().and_then(|(rows, _)| rows.last_mut()) {
-                    row.push(String::new());
-                }
-            }
-            Event::End(TagEnd::Table) => {
-                if let Some((rows, head)) = table.take() {
-                    out.extend(table_lines(&rows, head, fg, indent(quote, &lists)));
-                    spacer(&mut out);
-                }
-            }
-            Event::Text(t) | Event::Html(t) | Event::InlineHtml(t) | Event::InlineMath(t) | Event::DisplayMath(t) => {
-                if let Some((_, body)) = code.as_mut() {
-                    body.push_str(&t);
-                } else if let Some(cell) = table.as_mut().and_then(|(rows, _)| rows.last_mut()).and_then(|r| r.last_mut()) {
-                    cell.push_str(&t);
-                } else {
-                    let b = cur.get_or_insert_with(|| Block::new(indent(quote, &lists)));
-                    b.runs.push(style(&t, Face::Prose, italic, bold + heading as u32, &link));
-                }
-            }
-            Event::Code(t) => {
-                if let Some(cell) = table.as_mut().and_then(|(rows, _)| rows.last_mut()).and_then(|r| r.last_mut()) {
-                    cell.push_str(&t);
-                } else {
-                    let b = cur.get_or_insert_with(|| Block::new(indent(quote, &lists)));
-                    b.runs.push(style(&t, Face::Code, italic, bold, &link));
-                }
-            }
-            Event::SoftBreak => {
-                if let Some(b) = cur.as_mut() {
-                    b.runs.push(style(" ", Face::Prose, italic, bold, &link));
-                }
-            }
-            Event::HardBreak => {
-                let ind = cur.as_ref().map_or(0.0, |b| b.indent);
-                finish(&mut out, &mut cur);
-                cur = Some(Block::new(ind));
-            }
-            Event::Rule => {
-                finish(&mut out, &mut cur);
-                out.push(Block { rule: true, ..Block::new(indent(quote, &lists)) });
-                spacer(&mut out);
-            }
-            _ => {}
-        }
-    }
-    finish(&mut out, &mut cur);
-    while out.last().is_some_and(|b| b.runs.is_empty() && !b.rule) {
-        out.pop();
-    }
-    Doc { blocks: out }
-}
-
-fn heading_index(level: HeadingLevel) -> usize {
-    match level {
-        HeadingLevel::H1 => 0,
-        HeadingLevel::H2 => 1,
-        HeadingLevel::H3 => 2,
-        HeadingLevel::H4 => 3,
-        HeadingLevel::H5 => 4,
-        HeadingLevel::H6 => 5,
-    }
-}
-
-/// A table as aligned rows in the profile's font: the header bold, a rule under it.
-fn table_lines(rows: &[Vec<String>], head: usize, fg: Rgb, indent: f32) -> Vec<Block> {
-    use unicode_width::UnicodeWidthStr;
-    let cols = rows.iter().map(Vec::len).max().unwrap_or(0);
-    let widths: Vec<usize> = (0..cols).map(|c| rows.iter().filter_map(|r| r.get(c)).map(|s| s.width()).max().unwrap_or(0)).collect();
-    let mut out = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let cells: Vec<String> = (0..cols).map(|c| {
-            let s = row.get(c).map_or("", String::as_str);
-            format!("{s}{}", " ".repeat(widths[c].saturating_sub(s.width())))
-        }).collect();
-        let mut b = Block::new(indent);
-        b.runs.push(Run { bold: i < head, ..Run::new(cells.join(" \u{2502} "), fg, Face::Code) });
-        out.push(b);
-        if i + 1 == head {
-            let mut r = Block::new(indent);
-            let line: Vec<String> = widths.iter().map(|w| "\u{2500}".repeat(*w)).collect();
-            r.runs.push(Run::new(line.join("\u{2500}\u{253c}\u{2500}"), fg, Face::Code));
-            out.push(r);
-        }
-    }
-    out
-}
-
 /// A laid-out line: its runs, where it starts, and its height.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VisualLine {
@@ -674,6 +467,13 @@ pub struct VisualLine {
     pub rule: bool,
     /// The document block it belongs to (a wrapped paragraph's lines share one).
     pub block: usize,
+    pub quote_depth: u8,
+    pub quote_x: f32,
+    pub quote_step: f32,
+    pub table_bg: bool,
+    pub table_rule: bool,
+    /// True when each run sits at `l.x + spans[i].0` (e.g. table cells) rather than packed left-to-right.
+    pub positioned: bool,
 }
 
 /// A place in a layout: a visual line and a character in it.
@@ -722,6 +522,26 @@ impl Layout {
         }
         let line = self.lines.partition_point(|l| l.y + l.h <= y);
         let l = self.lines.get(line)?;
+        if l.positioned {
+            let mut col = 0;
+            for (run, &(sx, sw)) in l.runs.iter().zip(&l.spans) {
+                let n = run.text.chars().count();
+                let left = l.x + sx;
+                if x < left + sw {
+                    let mut at = left;
+                    for (offset, c) in run.text.chars().enumerate() {
+                        let w = measure(&c.to_string(), run.face, l.scale);
+                        if x < at + w {
+                            return Some(Pos { line, col: col + offset });
+                        }
+                        at += w;
+                    }
+                    return Some(Pos { line, col: col + n });
+                }
+                col += n;
+            }
+            return Some(Pos { line, col });
+        }
         let mut at = l.x;
         let chars = self.chars(line);
         for (col, (c, run)) in chars.iter().enumerate() {
@@ -737,6 +557,18 @@ impl Layout {
     /// Where a position's character starts, from the text's left.
     pub fn x_of(&self, pos: Pos, measure: &dyn Fn(&str, Face, f32) -> f32) -> f32 {
         let Some(l) = self.lines.get(pos.line) else { return 0.0 };
+        if l.positioned {
+            let mut col = 0;
+            for (run, &(sx, _)) in l.runs.iter().zip(&l.spans) {
+                let n = run.text.chars().count();
+                if pos.col <= col + n {
+                    let prefix: String = run.text.chars().take(pos.col - col).collect();
+                    return l.x + sx + measure(&prefix, run.face, l.scale);
+                }
+                col += n;
+            }
+            return l.x + l.spans.last().map_or(0.0, |(sx, sw)| sx + sw);
+        }
         l.x + self.chars(pos.line).iter().take(pos.col).map(|(c, r)| measure(&c.to_string(), r.face, l.scale)).sum::<f32>()
     }
 
@@ -819,6 +651,20 @@ impl Layout {
         }
         None
     }
+
+    /// The image placeholder at `pos` with its layout rectangle `(x, y, w, h)` in text coordinates.
+    pub fn image_span_at(&self, pos: Pos) -> Option<(&ImageRef, f32, f32, f32, f32)> {
+        let l = self.lines.get(pos.line)?;
+        let mut col = 0;
+        for (run, &(sx, sw)) in l.runs.iter().zip(&l.spans) {
+            let n = run.text.chars().count();
+            if pos.col < col + n {
+                return run.image.as_ref().map(|img| (img, l.x + sx, l.y, sw, l.h));
+            }
+            col += n;
+        }
+        None
+    }
 }
 
 /// Pieces of a run's text that wrap as units: words with the spaces after them.
@@ -841,59 +687,196 @@ fn tokens(text: &str) -> Vec<&str> {
     out
 }
 
+/// Wraps `runs` to `first_avail`, with wrapped lines starting after `hang_w` within `rest_avail`.
+fn wrap_runs(runs: &[Run], scale: f32, first_avail: f32, rest_avail: f32, wide: bool, measure: &dyn Fn(&str, Face, f32) -> f32) -> Vec<(Vec<Run>, f32, bool)> {
+    let mut line: Vec<Run> = Vec::new();
+    let mut w = 0.0f32;
+    let mut lines: Vec<(Vec<Run>, f32, bool)> = Vec::new();
+    let mut is_first = true;
+    let add = |line: &mut Vec<Run>, run: &Run, text: &str| match line.last_mut() {
+        Some(last) if last.same_style(run) => last.text.push_str(text),
+        _ => line.push(Run { text: text.to_string(), ..run.clone() }),
+    };
+    for run in runs {
+        let pieces: Vec<&str> = if run.image.is_some() { vec![run.text.as_str()] } else { tokens(&run.text) };
+        for tok in pieces {
+            let tw = measure(tok, run.face, scale);
+            let fit = measure(tok.trim_end(), run.face, scale);
+            let avail = if is_first { first_avail } else { rest_avail };
+            if !wide && w > 0.0 && w + fit > avail {
+                lines.push((std::mem::take(&mut line), w, !is_first));
+                w = 0.0;
+                is_first = false;
+            }
+            let avail = if is_first { first_avail } else { rest_avail };
+            if !wide && fit > avail {
+                let mut piece = String::new();
+                for ch in tok.chars() {
+                    let mut next = piece.clone();
+                    next.push(ch);
+                    let cur_avail = if is_first { first_avail } else { rest_avail };
+                    if !piece.is_empty() && w + measure(&next, run.face, scale) > cur_avail {
+                        add(&mut line, run, &piece);
+                        lines.push((std::mem::take(&mut line), w + measure(&piece, run.face, scale), !is_first));
+                        w = 0.0;
+                        is_first = false;
+                        piece.clear();
+                    }
+                    piece.push(ch);
+                }
+                let pw = measure(&piece, run.face, scale);
+                add(&mut line, run, &piece);
+                w += pw;
+                continue;
+            }
+            add(&mut line, run, tok);
+            w += tw;
+        }
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push((line, w, !is_first));
+    }
+    lines
+}
+
+/// Sizes table columns to fit `avail` when `!wide`, keeping narrow columns intact and wrapping prose columns.
+fn fit_table_columns(nat_w: &[f32], avail: f32, cell_w: f32, cell_h: f32, pad: f32, wide: bool) -> Vec<f32> {
+    let cols = nat_w.len();
+    if cols == 0 {
+        return Vec::new();
+    }
+    let total: f32 = nat_w.iter().sum();
+    if wide || total <= avail {
+        return nat_w.to_vec();
+    }
+    let min_col = (4.0 * cell_w + 2.0 * pad).min(avail / cols as f32).max(cell_w);
+    let prose_cap = (cell_h * 18.0).max(avail / cols as f32);
+    let mut widths: Vec<f32> = nat_w.iter().map(|&w| w.max(min_col)).collect();
+    let fixed_sum: f32 = widths.iter().filter(|&&w| w <= prose_cap).sum();
+    let wide_sum: f32 = widths.iter().filter(|&&w| w > prose_cap).sum();
+    if wide_sum > 0.0 && avail > fixed_sum {
+        let budget = (avail - fixed_sum).max(min_col);
+        for w in &mut widths {
+            if *w > prose_cap {
+                *w = (*w * (budget / wide_sum)).max(min_col);
+            }
+        }
+    }
+    let cur_sum: f32 = widths.iter().sum();
+    if cur_sum > avail && cur_sum > 0.0 {
+        let scale = avail / cur_sum;
+        for w in &mut widths {
+            *w = (*w * scale).max(cell_w);
+        }
+    }
+    widths
+}
+
 /// Lays a document out `width` pixels wide (no wrapping when `wide`). `measure` gives a
 /// text's width in a face at a scale.
 pub fn layout(doc: &Doc, width: f32, cell_h: f32, measure: &dyn Fn(&str, Face, f32) -> f32, wide: bool) -> Layout {
     let cell_w = measure(" ", Face::Code, 1.0).max(1.0);
+    let quote_step = 2.0 * cell_w;
     let mut out = Layout::default();
     let mut y = 0.0;
-    for (block, b) in doc.blocks.iter().enumerate() {
-        let x = b.indent * cell_w;
-        let avail = (width - x).max(cell_w);
-        let h = cell_h * b.scale;
-        let mut line: Vec<Run> = Vec::new();
-        let mut w = 0.0f32;
-        let mut lines: Vec<(Vec<Run>, f32)> = Vec::new();
-        let add = |line: &mut Vec<Run>, run: &Run, text: &str| match line.last_mut() {
-            Some(last) if last.same_style(run) => last.text.push_str(text),
-            _ => line.push(Run { text: text.to_string(), ..run.clone() }),
-        };
-        for run in &b.runs {
-            for tok in tokens(&run.text) {
-                let tw = measure(tok, run.face, b.scale);
-                let fit = measure(tok.trim_end(), run.face, b.scale);
-                if !wide && w > 0.0 && w + fit > avail {
-                    lines.push((std::mem::take(&mut line), w));
-                    w = 0.0;
-                }
-                if !wide && fit > avail {
-                    // A word wider than the line breaks where it must.
-                    let mut piece = String::new();
-                    for ch in tok.chars() {
-                        let mut next = piece.clone();
-                        next.push(ch);
-                        if !piece.is_empty() && w + measure(&next, run.face, b.scale) > avail {
-                            add(&mut line, run, &piece);
-                            lines.push((std::mem::take(&mut line), w + measure(&piece, run.face, b.scale)));
-                            w = 0.0;
-                            piece.clear();
-                        }
-                        piece.push(ch);
-                    }
-                    let pw = measure(&piece, run.face, b.scale);
-                    add(&mut line, run, &piece);
-                    w += pw;
-                    continue;
-                }
-                add(&mut line, run, tok);
-                w += tw;
+    let mut block = 0usize;
+    while block < doc.blocks.len() {
+        let b = &doc.blocks[block];
+        if let Some(first_tr) = &b.table_row {
+            let tid = first_tr.table_id;
+            let start = block;
+            while block < doc.blocks.len() && doc.blocks[block].table_row.as_ref().is_some_and(|t| t.table_id == tid) {
+                block += 1;
             }
+            let x = b.indent * cell_w;
+            let quote_x = b.quote_indent * cell_w;
+            let avail = (width - x).max(cell_w);
+            let cols = doc.blocks[start..block].iter().filter_map(|r| r.table_row.as_ref()).map(|t| t.cells.len()).max().unwrap_or(0);
+            if cols == 0 {
+                continue;
+            }
+            let pad = (cell_h * 0.4).round().clamp(2.0, cell_w);
+            let mut nat_w = vec![0.0f32; cols];
+            for rb in &doc.blocks[start..block] {
+                if let Some(tr) = &rb.table_row {
+                    for (c, cell_runs) in tr.cells.iter().enumerate() {
+                        let cw: f32 = cell_runs.iter().map(|r| measure(&r.text, r.face, 1.0)).sum();
+                        nat_w[c] = nat_w[c].max(cw + 2.0 * pad);
+                    }
+                }
+            }
+            let col_w = fit_table_columns(&nat_w, avail, cell_w, cell_h, pad, wide);
+            let table_w: f32 = col_w.iter().sum();
+            let mut col_x = vec![0.0f32; cols];
+            for c in 1..cols {
+                col_x[c] = col_x[c - 1] + col_w[c - 1];
+            }
+            for (row_idx, rb) in doc.blocks[start..block].iter().enumerate() {
+                let b_idx = start + row_idx;
+                let Some(tr) = &rb.table_row else { continue };
+                let wrapped: Vec<Vec<(Vec<Run>, f32, bool)>> = (0..cols)
+                    .map(|c| {
+                        let inner = (col_w[c] - 2.0 * pad).max(cell_w);
+                        match tr.cells.get(c) {
+                            Some(runs) if !runs.is_empty() => wrap_runs(runs, 1.0, inner, inner, wide, measure),
+                            _ => vec![(Vec::new(), 0.0, false)],
+                        }
+                    })
+                    .collect();
+                let n_lines = wrapped.iter().map(Vec::len).max().unwrap_or(1).max(1);
+                let next_is_body = tr.header && doc.blocks[start..block].get(row_idx + 1).and_then(|n| n.table_row.as_ref()).is_some_and(|nt| !nt.header);
+                for li in 0..n_lines {
+                    let mut runs = Vec::new();
+                    let mut spans = Vec::new();
+                    for c in 0..cols {
+                        if let Some((c_runs, _, _)) = wrapped[c].get(li) {
+                            let mut cx = col_x[c] + pad;
+                            for r in c_runs {
+                                let rw = measure(&r.text, r.face, 1.0);
+                                runs.push(r.clone());
+                                spans.push((cx, rw));
+                                cx += rw;
+                            }
+                        }
+                    }
+                    out.width = out.width.max(x + table_w);
+                    out.lines.push(VisualLine {
+                        runs,
+                        spans,
+                        x,
+                        y,
+                        h: cell_h,
+                        scale: 1.0,
+                        code_bg: false,
+                        rule: false,
+                        block: b_idx,
+                        quote_depth: rb.quote_depth,
+                        quote_x,
+                        quote_step,
+                        table_bg: tr.header,
+                        table_rule: next_is_body && li + 1 == n_lines,
+                        positioned: true,
+                    });
+                    y += cell_h;
+                }
+            }
+            continue;
         }
-        if !line.is_empty() || lines.is_empty() {
-            lines.push((line, w));
-        }
-        for (runs, lw) in lines {
-            out.width = out.width.max(x + lw);
+        let x = b.indent * cell_w;
+        let quote_x = b.quote_indent * cell_w;
+        let first_avail = (width - x).max(cell_w);
+        let hang_w = if b.hang_runs > 0 && b.runs.len() >= b.hang_runs {
+            let hw: f32 = b.runs[..b.hang_runs].iter().map(|r| measure(&r.text, r.face, b.scale)).sum();
+            if hw < first_avail - cell_w { hw } else { 0.0 }
+        } else {
+            0.0
+        };
+        let rest_avail = (width - (x + hang_w)).max(cell_w);
+        let h = cell_h * b.scale;
+        let lines = wrap_runs(&b.runs, b.scale, first_avail, rest_avail, wide, measure);
+        for (runs, lw, hung) in lines {
+            let lx = x + if hung { hang_w } else { 0.0 };
+            out.width = out.width.max(lx + lw);
             let mut at = 0.0;
             let spans = runs
                 .iter()
@@ -903,9 +886,26 @@ pub fn layout(doc: &Doc, width: f32, cell_h: f32, measure: &dyn Fn(&str, Face, f
                     (at - w, w)
                 })
                 .collect();
-            out.lines.push(VisualLine { runs, spans, x, y, h, scale: b.scale, code_bg: b.code_bg, rule: b.rule, block });
+            out.lines.push(VisualLine {
+                runs,
+                spans,
+                x: lx,
+                y,
+                h,
+                scale: b.scale,
+                code_bg: b.code_bg,
+                rule: b.rule,
+                block,
+                quote_depth: b.quote_depth,
+                quote_x,
+                quote_step,
+                table_bg: false,
+                table_rule: false,
+                positioned: false,
+            });
             y += h;
         }
+        block += 1;
     }
     out.height = y;
     out

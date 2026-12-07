@@ -249,6 +249,22 @@ enum Viewer {
     It2cat,
 }
 
+/// Absolutizes a local argument against `cwd` for `imgcat`'s OSC 1337 `name=`.
+fn absolute_arg(cwd: &Path, arg: &str) -> String {
+    let joined = util_cli::join_local(cwd, arg);
+    let text = joined.to_string_lossy();
+    let plain = util_cli::local_form(&text);
+    if crate::platform::paths::local_path_ok(plain) {
+        return crate::porthole::normalize_local(plain, crate::platform::IS_WINDOWS);
+    }
+    if let Some(p) = crate::localfs::LocalPath::judge(&joined)
+        && let Some(real) = crate::localfs::canonicalize(&p)
+    {
+        return util_cli::local_form(&real.path().to_string_lossy()).to_string();
+    }
+    arg.to_string()
+}
+
 /// imgcat and it2cat's main: the same loop, with imgcat's sizing flags or it2cat's `-w`.
 fn view(tool: Viewer, args: &[String], io: &mut Io) -> i32 {
     let (prog, what, help) = match tool {
@@ -265,18 +281,18 @@ fn view(tool: Viewer, args: &[String], io: &mut Io) -> i32 {
     let (mut print_filename, mut legacy, mut is_url, mut shown) = (false, false, false, false);
     let (mut width, mut height, mut preserve, mut file_type) = (String::new(), String::new(), "", String::new());
     let mut mode = "regular";
-    let show = |io: &mut Io, name: &str, data: &[u8], print_filename: bool, width: &str, height: &str, preserve: &str, file_type: &str, legacy: bool, mode: &str| {
+    let show = |io: &mut Io, osc_name: &str, display_name: &str, data: &[u8], print_filename: bool, width: &str, height: &str, preserve: &str, file_type: &str, legacy: bool, mode: &str| {
         let bytes = match tool {
             Viewer::Imgcat => {
-                let img = Image { name: Some(name), data, width: Some(width), height: Some(height), preserve: Some(preserve), kind: Some(file_type), legacy };
+                let img = Image { name: Some(osc_name), data, width: Some(width), height: Some(height), preserve: Some(preserve), kind: Some(file_type), legacy };
                 image_bytes(term, &img)
             }
-            Viewer::It2cat => text_file(term, Some(name), data, Some(file_type), mode),
+            Viewer::It2cat => text_file(term, Some(osc_name), data, Some(file_type), mode),
         };
         put(io.out, &bytes);
         put(io.out, "\n");
         if print_filename {
-            put(io.out, &format!("{name}\n"));
+            put(io.out, &format!("{display_name}\n"));
         }
     };
     let mut i = 0;
@@ -356,7 +372,8 @@ fn view(tool: Viewer, args: &[String], io: &mut Io) -> i32 {
                     }
                 };
                 has_stdin = false;
-                show(io, a, &data, print_filename, &width, &height, preserve, &file_type, legacy, mode);
+                let osc_name = if imgcat && !is_url { absolute_arg(&io.cwd, a) } else { a.to_string() };
+                show(io, &osc_name, a, &data, print_filename, &width, &height, preserve, &file_type, legacy, mode);
                 shown = true;
             }
         }
@@ -365,7 +382,7 @@ fn view(tool: Viewer, args: &[String], io: &mut Io) -> i32 {
     if has_stdin {
         let mut data = Vec::new();
         let _ = io.input.read_to_end(&mut data);
-        show(io, "", &data, false, &width, &height, preserve, &file_type, legacy, mode);
+        show(io, "", "", &data, false, &width, &height, preserve, &file_type, legacy, mode);
         shown = true;
     }
     if !shown {
@@ -470,7 +487,10 @@ mod tests {
         h
     }
 
-    const A_PNG: &str = "\x1b]1337;MultipartFile=inline=1;size=7;name=YS5wbmc=\x07\x1b]1337;FilePart=UE5HREFUQQ==\x07\x1b]1337;FileEnd\x07\n";
+    fn a_png_seq(dir: &Path) -> String {
+        let name = b64(absolute_arg(dir, "a.png").as_bytes());
+        format!("\x1b]1337;MultipartFile=inline=1;size=7;name={name}\x07\x1b]1337;FilePart=UE5HREFUQQ==\x07\x1b]1337;FileEnd\x07\n")
+    }
 
     #[test]
     fn size_units_follow_the_script() {
@@ -484,27 +504,55 @@ mod tests {
     }
 
     #[test]
+    fn imgcat_sends_the_absolute_path() {
+        let (_td, dir) = fixture("imgcat-abs");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("pic.png"), b"PNGDATA").unwrap();
+        let rel = crate::platform::by_os("sub\\pic.png", "sub/pic.png");
+        let want_abs = absolute_arg(&dir, rel);
+        let want_b64 = b64(want_abs.as_bytes());
+
+        let mut h = harness(&dir);
+        assert_eq!(h.run("imgcat", &["-p", rel]), 0);
+        let out = text(&h.out);
+        assert!(out.contains(&format!(";name={want_b64}\x07")), "OSC name is absolute: {out:?}");
+        assert!(out.ends_with(&format!("\n{rel}\n")), "-p still prints argument as typed: {out:?}");
+
+        // URLs are still sent as typed.
+        let mut h = harness(&dir);
+        h.answers.push_back(Ok(Output { code: 0, stdout: b"PNGDATA".to_vec() }));
+        assert_eq!(h.run("imgcat", &["-p", "-u", "http://h/x.png"]), 0);
+        let out = text(&h.out);
+        assert!(out.contains(";name=aHR0cDovL2gveC5wbmc=\x07"), "URL stays as typed: {out:?}");
+        assert!(out.ends_with("\nhttp://h/x.png\n"));
+    }
+
+    #[test]
     fn imgcat_follows_the_script() {
         let (_td, dir) = fixture("imgcat");
+        let a_png = a_png_seq(&dir);
+        let a_name = b64(absolute_arg(&dir, "a.png").as_bytes());
+        let sub_name = b64(absolute_arg(&dir, "sub").as_bytes());
+
         let mut h = harness(&dir);
         assert_eq!(h.run("imgcat", &["a.png"]), 0);
-        assert_eq!(text(&h.out), A_PNG);
+        assert_eq!(text(&h.out), a_png);
         assert!(h.err.is_empty());
 
         let mut h = harness(&dir);
         assert_eq!(h.run("imgcat", &["-p", "-W", "10", "-r", "-t", ".png", "a.png"]), 0);
         assert_eq!(
             text(&h.out),
-            "\x1b]1337;MultipartFile=inline=1;size=7;name=YS5wbmc=;width=10;preserveAspectRatio=1;type=.png\x07\x1b]1337;FilePart=UE5HREFUQQ==\x07\x1b]1337;FileEnd\x07\na.png\n"
+            format!("\x1b]1337;MultipartFile=inline=1;size=7;name={a_name};width=10;preserveAspectRatio=1;type=.png\x07\x1b]1337;FilePart=UE5HREFUQQ==\x07\x1b]1337;FileEnd\x07\na.png\n")
         );
 
         let mut h = harness(&dir);
         assert_eq!(h.run("imgcat", &["-s", "a.png"]), 0);
-        assert!(text(&h.out).contains(";name=YS5wbmc=;preserveAspectRatio=0\x07"));
+        assert!(text(&h.out).contains(&format!(";name={a_name};preserveAspectRatio=0\x07")));
 
         let mut h = harness(&dir);
         assert_eq!(h.run("imgcat", &["-l", "a.png"]), 0);
-        assert_eq!(text(&h.out), "\x1b]1337;File=inline=1;size=7;name=YS5wbmc=:UE5HREFUQQ==\x07\n");
+        assert_eq!(text(&h.out), format!("\x1b]1337;File=inline=1;size=7;name={a_name}:UE5HREFUQQ==\x07\n"));
 
         std::fs::write(dir.join("big.bin"), [b'x'; 250]).unwrap();
         let mut h = harness(&dir);
@@ -517,7 +565,7 @@ mod tests {
         let mut h = with_term(&dir, "tmux-256color");
         assert_eq!(h.run("imgcat", &["a.png"]), 0);
         let wrapped = format!(
-            "{TMUX_OSC}1337;MultipartFile=inline=1;size=7;name=YS5wbmc={TMUX_ST}{TMUX_OSC}1337;FilePart=UE5HREFUQQ=={TMUX_ST}{TMUX_OSC}1337;FileEnd{TMUX_ST}\n"
+            "{TMUX_OSC}1337;MultipartFile=inline=1;size=7;name={a_name}{TMUX_ST}{TMUX_OSC}1337;FilePart=UE5HREFUQQ=={TMUX_ST}{TMUX_OSC}1337;FileEnd{TMUX_ST}\n"
         );
         assert_eq!(text(&h.out), wrapped);
 
@@ -528,7 +576,7 @@ mod tests {
         // Stdin is not read once a file was shown.
         let mut h = Harness { cwd: dir.clone(), stdin_tty: false, input: b"OTHER".to_vec(), ..Default::default() };
         assert_eq!(h.run("imgcat", &["a.png"]), 0);
-        assert_eq!(text(&h.out), A_PNG);
+        assert_eq!(text(&h.out), a_png);
 
         let mut h = harness(&dir);
         h.answers.push_back(Ok(Output { code: 0, stdout: b"PNGDATA".to_vec() }));
@@ -547,7 +595,7 @@ mod tests {
         assert_eq!(h.run("imgcat", &["-H", "5", "a.png"]), 0);
         assert_eq!(
             text(&h.out),
-            "\x1b]1337;MultipartFile=inline=1;size=7;name=YS5wbmc=;height=5\x07\x1b]1337;FilePart=UE5HREFUQQ==\x07\x1b]1337;FileEnd\x07\n"
+            format!("\x1b]1337;MultipartFile=inline=1;size=7;name={a_name};height=5\x07\x1b]1337;FilePart=UE5HREFUQQ==\x07\x1b]1337;FileEnd\x07\n")
         );
 
         // -f turns URL mode back off: the second name is a file, curl runs once.
@@ -555,19 +603,19 @@ mod tests {
         h.answers.push_back(Ok(Output { code: 0, stdout: b"PNGDATA".to_vec() }));
         assert_eq!(h.run("imgcat", &["-u", "http://h/x.png", "-f", "a.png"]), 0);
         assert_eq!(h.runs.len(), 1);
-        assert!(text(&h.out).ends_with(A_PNG), "{:?}", text(&h.out));
+        assert!(text(&h.out).ends_with(&a_png), "{:?}", text(&h.out));
 
         // -l under tmux: the one File= sequence, wrapped.
         let mut h = with_term(&dir, "tmux-256color");
         assert_eq!(h.run("imgcat", &["-l", "a.png"]), 0);
-        assert_eq!(text(&h.out), format!("{TMUX_OSC}1337;File=inline=1;size=7;name=YS5wbmc=:UE5HREFUQQ=={TMUX_ST}\n"));
+        assert_eq!(text(&h.out), format!("{TMUX_OSC}1337;File=inline=1;size=7;name={a_name}:UE5HREFUQQ=={TMUX_ST}\n"));
 
         // A folder reads as empty data with cat's complaint (the script's `$(cat dir | ...)`).
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         let mut h = harness(&dir);
         assert_eq!(h.run("imgcat", &["sub"]), 0);
         assert_eq!(text(&h.err), "cat: sub: Is a directory\n");
-        assert_eq!(text(&h.out), "\x1b]1337;MultipartFile=inline=1;size=0;name=c3Vi\x07\x1b]1337;FileEnd\x07\n");
+        assert_eq!(text(&h.out), format!("\x1b]1337;MultipartFile=inline=1;size=0;name={sub_name}\x07\x1b]1337;FileEnd\x07\n"));
     }
 
     #[test]

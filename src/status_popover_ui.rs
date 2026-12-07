@@ -486,6 +486,93 @@ impl TextPopover {
     }
 }
 
+/// A transient image preview popover opened when a local Markdown image placeholder is clicked.
+pub struct ImagePopover {
+    host: EguiHost,
+    image: Option<(u32, u32, std::sync::Arc<Vec<u8>>)>,
+    alt: String,
+    error: Option<String>,
+    texture: Option<egui::TextureHandle>,
+    focused: bool,
+}
+
+impl ImagePopover {
+    #[allow(clippy::too_many_arguments)]
+    pub fn open(
+        event_loop: &ActiveEventLoop,
+        gpu: &crate::gpu_shared::GpuShared,
+        content: Result<crate::images::Decoded, String>,
+        alt: &str,
+        at: (f64, f64),
+        work: Option<Rect>,
+        scale: f64,
+        max_px: f64,
+        dark: bool,
+    ) -> Result<ImagePopover, String> {
+        let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        let (raw_size, image, error) = match content {
+            Ok(d) if d.width > 0 && d.height > 0 && !d.frames.is_empty() => {
+                let lim_w = work.map_or(800.0, |r| (f64::from(r.w) / scale) * 0.8).min(800.0);
+                let lim_h = work.map_or(600.0, |r| (f64::from(r.h) / scale) * 0.8).min(600.0);
+                let s = (lim_w / f64::from(d.width)).min(lim_h / f64::from(d.height)).min(1.0);
+                let cw = (f64::from(d.width) * s).floor().max(1.0);
+                let ch = (f64::from(d.height) * s).floor().max(1.0);
+                let pad = 2.0 * f64::from(MARGIN);
+                ((cw + pad, ch + pad), Some((d.width, d.height, d.frames[0].rgba.clone())), None)
+            }
+            Ok(_) => ((340.0, 110.0), None, Some("Could not display image.".to_string())),
+            Err(e) => ((340.0, 110.0), None, Some(e)),
+        };
+        let (w, h) = popover_size(raw_size, work, scale, max_px);
+        let host = popover_window(event_loop, gpu, "Image", w, h, at, work)?;
+        host.ctx().set_visuals(if dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        Ok(ImagePopover { host, image, alt: alt.to_string(), error, texture: None, focused: false })
+    }
+
+    pub fn id(&self) -> WindowId {
+        self.host.id()
+    }
+
+    pub fn event(&mut self, event: &WindowEvent) -> bool {
+        if let Some(close) = closes(event, &mut self.focused, false) {
+            return !close;
+        }
+        if matches!(event, WindowEvent::RedrawRequested) {
+            return self.redraw();
+        }
+        self.host.event(event);
+        true
+    }
+
+    fn redraw(&mut self) -> bool {
+        let mut open = true;
+        let image = &self.image;
+        let alt = &self.alt;
+        let error = &self.error;
+        let texture = &mut self.texture;
+        self.host.paint(|ui| {
+            egui::CentralPanel::default().frame(egui::Frame::central_panel(ui.style()).inner_margin(MARGIN)).show(ui, |ui| {
+                if let Some((iw, ih, rgba)) = image {
+                    let tex = texture.get_or_insert_with(|| {
+                        let color_img = egui::ColorImage::from_rgba_unmultiplied([*iw as usize, *ih as usize], rgba);
+                        ui.ctx().load_texture("porthole-image", color_img, egui::TextureOptions::LINEAR)
+                    });
+                    let resp = ui.add(egui::Image::new(&*tex).fit_to_exact_size(ui.available_size()));
+                    if !alt.is_empty() {
+                        resp.on_hover_text(alt.as_str());
+                    }
+                } else if let Some(msg) = error {
+                    ui.add(egui::Label::new(msg.as_str()).wrap());
+                }
+            });
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                open = false;
+            }
+        });
+        open
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -36,6 +36,107 @@ pub struct Porthole {
     pub sized: bool,
 }
 
+/// Derives the directory relative Markdown links and images resolve against: when `filename`
+/// contains a path separator and names a local path (not a URL or network path), uses its
+/// parent directory (resolved against `prompt_dir` if relative); otherwise keeps `prompt_dir`.
+pub fn base_dir_for_document(prompt_dir: &str, filename: Option<&str>) -> String {
+    let Some(raw) = filename.map(str::trim).filter(|s| !s.is_empty()) else {
+        return prompt_dir.to_string();
+    };
+    if !raw.contains(['/', '\\']) {
+        return prompt_dir.to_string();
+    }
+    let name = if let Some(rest) = raw.get(..7).filter(|p| p.eq_ignore_ascii_case("file://")).map(|_| &raw[7..]) {
+        if let Some(after_local) = rest.get(..9).filter(|p| p.eq_ignore_ascii_case("localhost")).map(|_| &rest[9..])
+            && after_local.starts_with('/')
+        {
+            after_local
+        } else if rest.starts_with('/') {
+            rest
+        } else {
+            return prompt_dir.to_string();
+        }
+    } else if let Some((scheme, _)) = raw.split_once(':')
+        && scheme.len() > 1
+        && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+    {
+        return prompt_dir.to_string();
+    } else {
+        raw
+    };
+    // Strip leading '/' on `/C:/...` drive paths from file:// URLs.
+    let name = name.strip_prefix('/').filter(|r| is_drive_path(r)).unwrap_or(name);
+    if crate::prompted::network_path(name) || name.starts_with("\\\\") || name.starts_with("//") {
+        return prompt_dir.to_string();
+    }
+    let abs_drive = is_drive_path(name);
+    let abs_unix = !abs_drive && name.starts_with('/');
+    let (full, is_win) = if abs_drive {
+        (name.to_string(), true)
+    } else if abs_unix {
+        (name.to_string(), false)
+    } else {
+        let prompt = prompt_dir.trim();
+        if prompt.is_empty() || crate::prompted::network_path(prompt) {
+            return String::new();
+        }
+        let is_win = is_drive_path(prompt);
+        let sep = if is_win { '\\' } else { '/' };
+        (format!("{}{sep}{name}", prompt.trim_end_matches(['/', '\\'])), is_win)
+    };
+    parent_of_normalized(&full, is_win).unwrap_or_else(|| prompt_dir.to_string())
+}
+
+fn is_drive_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/')
+}
+
+fn parent_of_normalized(path: &str, is_win: bool) -> Option<String> {
+    if is_win {
+        if !is_drive_path(path) {
+            return None;
+        }
+        let prefix = &path[..2];
+        let mut parts: Vec<&str> = Vec::new();
+        for comp in path[2..].split(['/', '\\']) {
+            match comp {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                c => parts.push(c),
+            }
+        }
+        parts.pop();
+        if parts.is_empty() {
+            Some(format!("{prefix}\\"))
+        } else {
+            Some(format!("{prefix}\\{}", parts.join("\\")))
+        }
+    } else {
+        if !path.starts_with('/') {
+            return None;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        for comp in path.split('/') {
+            match comp {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                c => parts.push(c),
+            }
+        }
+        parts.pop();
+        if parts.is_empty() {
+            Some("/".to_string())
+        } else {
+            Some(format!("/{}", parts.join("/")))
+        }
+    }
+}
+
 /// Rows a laid-out document needs: its height, the margins, and the control strip.
 pub fn rows_needed(height: f32, cell_h: f32) -> u32 {
     ((height + 2.0 * crate::scene::PORTHOLE_MARGIN + cell_h) / cell_h.max(1.0)).ceil().max(1.0) as u32
@@ -128,7 +229,10 @@ impl Screen {
         self.next_porthole += 1;
         let id = self.next_porthole;
         let detected = detect::detect(&text, source.hint.as_deref(), source.filename.as_deref());
-        let mut p = Porthole { id, text, detected, filename: source.filename, base_dir: self.shell().cwd.clone(), wide: source.wide, rows: 0, saved: Vec::new(), sized: false };
+        let prompt_dir = self.shell().cwd.as_deref().unwrap_or("");
+        let resolved_base = base_dir_for_document(prompt_dir, source.filename.as_deref());
+        let base_dir = (!resolved_base.is_empty()).then_some(resolved_base);
+        let mut p = Porthole { id, text, detected, filename: source.filename, base_dir, wide: source.wide, rows: 0, saved: Vec::new(), sized: false };
         // Never more rows than the buffer can hold above the range's end.
         let limit = (last + self.term.primary_grid().max_scroll_limit() as i32 + 1).max(1) as u32;
         p.rows = rows_for(&p).clamp(1, limit);
@@ -356,5 +460,27 @@ mod tests {
         let id2 = s.render_range(0, 1, Source::default(), &two_rows).unwrap();
         let (p0, _) = s.porthole_rows(id2).unwrap();
         assert_eq!(s.render_range(p0, p0, Source::default(), &two_rows), None, "no porthole inside a porthole");
+    }
+
+    #[test]
+    fn relative_images_resolve_against_the_file() {
+        // Unix path forms
+        assert_eq!(base_dir_for_document("/Users/me", Some("qa-md/test.md")), "/Users/me/qa-md");
+        assert_eq!(base_dir_for_document("/Users/me/a", Some("../b/README.md")), "/Users/me/b");
+        assert_eq!(base_dir_for_document("/tmp", Some("/Users/me/docs/x.md")), "/Users/me/docs");
+        assert_eq!(base_dir_for_document("", Some("/Users/me/docs/x.md")), "/Users/me/docs");
+        assert_eq!(base_dir_for_document("/Users/me", Some("test.md")), "/Users/me");
+        assert_eq!(base_dir_for_document("/Users/me", None), "/Users/me");
+        assert_eq!(base_dir_for_document("", Some("qa-md/test.md")), "");
+        assert_eq!(base_dir_for_document("/Users/me", Some("https://x.org/a/b.md")), "/Users/me");
+
+        // Windows path forms
+        assert_eq!(base_dir_for_document("C:\\Users\\me", Some("docs\\README.md")), "C:\\Users\\me\\docs");
+        assert_eq!(base_dir_for_document("C:\\Users\\me\\a", Some("..\\b\\README.md")), "C:\\Users\\me\\b");
+        assert_eq!(base_dir_for_document("C:\\Users\\me\\a", Some("../b/README.md")), "C:\\Users\\me\\b");
+        assert_eq!(base_dir_for_document("C:\\tmp", Some("C:\\Users\\me\\docs\\x.md")), "C:\\Users\\me\\docs");
+        assert_eq!(base_dir_for_document("", Some("C:\\Users\\me\\docs\\x.md")), "C:\\Users\\me\\docs");
+        assert_eq!(base_dir_for_document("C:\\Users\\me", Some("README.md")), "C:\\Users\\me");
+        assert_eq!(base_dir_for_document("C:\\Users\\me", Some("\\\\server\\share\\x.md")), "C:\\Users\\me");
     }
 }
