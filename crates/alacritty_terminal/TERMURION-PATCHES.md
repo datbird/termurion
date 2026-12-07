@@ -293,4 +293,11 @@ test data) is left out. Changes:
     homing the cursor). `Term.scroll_region_sets` counts the regions a program set (DECSTBM that took
     effect), so a restored session can tell its saved region from one set since.
 
+50. `term/mod.rs`: Window 3 emulation fixes (iTerm2 `d7bb3e289`). `scroll_up` and `scroll_down` return
+    early when `lines == 0`. `insert_blank_lines` (IL) and `delete_lines` (DL) without L/R margins
+    move the cursor to column 0 and clear `input_needs_wrap` when they act (`lines > 0` and inside
+    the scroll region). `clear_screen` (`ClearMode::Below`, ED 0) leaves the cursor's row and its
+    last column untouched while `input_needs_wrap` is set, erasing only `(cursor.line + 1)..` when
+    below the cursor's row exists.
+
 To update alacritty_terminal, copy the new version here and apply these changes again.

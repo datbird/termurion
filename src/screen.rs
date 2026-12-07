@@ -8098,4 +8098,237 @@ mod tests {
         s.resize(20, 9);
         assert!(s.term().selection.is_some(), "text on its first line");
     }
+
+    #[test]
+    fn il_and_dl_move_cursor_to_left_margin_and_cancel_pending_wrap() {
+        let fill = |s: &mut Screen| {
+            for (i, ch) in ['a', 'b', 'c', 'd'].iter().enumerate() {
+                let row_str: String = std::iter::repeat(*ch).take(10).collect();
+                s.feed(format!("\x1b[{};1H{row_str}", i + 1).as_bytes());
+            }
+        };
+
+        // IL without L/R margins moves cursor to col 0 and cancels pending wrap.
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[2;5H\x1b[L");
+        assert_eq!(raw_row(&s, 0), "aaaaaaaaaa");
+        assert_eq!(raw_row(&s, 1), "          ");
+        assert_eq!(raw_row(&s, 2), "bbbbbbbbbb");
+        assert_eq!(raw_row(&s, 3), "cccccccccc");
+        assert_eq!(raw_row(&s, 4), "dddddddddd");
+        assert_eq!(s.term().grid().cursor.point.column, Column(0));
+        assert_eq!(s.term().grid().cursor.point.line, Line(1));
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+
+        // IL 0 acts as IL 1 and moves cursor to col 0.
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[2;5H\x1b[0L");
+        assert_eq!(raw_row(&s, 1), "          ");
+        assert_eq!(raw_row(&s, 2), "bbbbbbbbbb");
+        assert_eq!(s.term().grid().cursor.point.column, Column(0));
+        assert_eq!(s.term().grid().cursor.point.line, Line(1));
+
+        // IL with pending wrap cancels wrap so next char goes in col 0 of the blank line.
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[2;1Hbbbbbbbbbb");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"\x1b[L");
+        assert_eq!(s.term().grid().cursor.point.column, Column(0));
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 1), "Z         ");
+        assert_eq!(raw_row(&s, 2), "bbbbbbbbbb");
+
+        // IL in origin mode moves cursor to col 0; IL below region does nothing.
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[2;4r\x1b[?6h\x1b[1;5H\x1b[L");
+        assert_eq!(raw_row(&s, 1), "          ");
+        assert_eq!(raw_row(&s, 2), "bbbbbbbbbb");
+        assert_eq!(s.term().grid().cursor.point.column, Column(0));
+        assert_eq!(s.term().grid().cursor.point.line, Line(1));
+
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[1;3r\x1b[5;5H\x1b[L");
+        assert_eq!(raw_row(&s, 0), "aaaaaaaaaa");
+        assert_eq!(raw_row(&s, 1), "bbbbbbbbbb");
+        assert_eq!(s.term().grid().cursor.point.column, Column(4));
+        assert_eq!(s.term().grid().cursor.point.line, Line(4));
+
+        // IL with L/R margins moves cursor to left margin; right of right margin does nothing.
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[?69h\x1b[3;8s\x1b[2;5H\x1b[L");
+        assert_eq!(raw_row(&s, 1), "bb      bb");
+        assert_eq!(raw_row(&s, 2), "ccbbbbbbcc");
+        assert_eq!(s.term().grid().cursor.point.column, Column(2));
+        assert_eq!(s.term().grid().cursor.point.line, Line(1));
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+
+        // DL without L/R margins moves cursor to col 0 and cancels pending wrap.
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[2;5H\x1b[M");
+        assert_eq!(raw_row(&s, 0), "aaaaaaaaaa");
+        assert_eq!(raw_row(&s, 1), "cccccccccc");
+        assert_eq!(raw_row(&s, 2), "dddddddddd");
+        assert_eq!(raw_row(&s, 3), "          ");
+        assert_eq!(s.term().grid().cursor.point.column, Column(0));
+        assert_eq!(s.term().grid().cursor.point.line, Line(1));
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+
+        // DL 0 acts as DL 1 and moves cursor to col 0.
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[2;5H\x1b[0M");
+        assert_eq!(raw_row(&s, 1), "cccccccccc");
+        assert_eq!(s.term().grid().cursor.point.column, Column(0));
+
+        // DL with pending wrap cancels wrap so next char replaces col 0 of the moved-up line.
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[2;1Hbbbbbbbbbb");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"\x1b[M");
+        assert_eq!(s.term().grid().cursor.point.column, Column(0));
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 1), "Zccccccccc");
+        assert_eq!(raw_row(&s, 2), "dddddddddd");
+
+        // DL below region does nothing; DL with L/R margins moves to left margin.
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[1;3r\x1b[5;5H\x1b[M");
+        assert_eq!(raw_row(&s, 1), "bbbbbbbbbb");
+        assert_eq!(s.term().grid().cursor.point.column, Column(4));
+        assert_eq!(s.term().grid().cursor.point.line, Line(4));
+
+        let mut s = Screen::new(10, 6);
+        fill(&mut s);
+        s.feed(b"\x1b[?69h\x1b[3;8s\x1b[2;5H\x1b[M");
+        assert_eq!(raw_row(&s, 1), "bbccccccbb");
+        assert_eq!(raw_row(&s, 2), "ccddddddcc");
+        assert_eq!(s.term().grid().cursor.point.column, Column(2));
+        assert_eq!(s.term().grid().cursor.point.line, Line(1));
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+    }
+
+    #[test]
+    fn csi_0_s_and_csi_0_t_scroll_nothing() {
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Ha\x1b[2;1Hb\x1b[3;1Hc\x1b[1;1H");
+        s.feed(b"\x1b[0S");
+        assert_eq!(raw_row(&s, 0), "a         ");
+        assert_eq!(raw_row(&s, 1), "b         ");
+        assert_eq!(raw_row(&s, 2), "c         ");
+        assert_eq!(raw_row(&s, 3), "          ");
+        assert_eq!(s.term().grid().cursor.point.column, Column(0));
+        assert_eq!(s.term().grid().cursor.point.line, Line(0));
+
+        s.feed(b"\x1b[0T");
+        assert_eq!(raw_row(&s, 0), "a         ");
+        assert_eq!(raw_row(&s, 1), "b         ");
+        assert_eq!(raw_row(&s, 2), "c         ");
+        assert_eq!(raw_row(&s, 3), "          ");
+
+        // Omitted CSI S and CSI T scroll 1 line.
+        s.feed(b"\x1b[S");
+        assert_eq!(raw_row(&s, 0), "b         ");
+        assert_eq!(raw_row(&s, 1), "c         ");
+        assert_eq!(raw_row(&s, 2), "          ");
+
+        s.feed(b"\x1b[T");
+        assert_eq!(raw_row(&s, 0), "          ");
+        assert_eq!(raw_row(&s, 1), "b         ");
+        assert_eq!(raw_row(&s, 2), "c         ");
+    }
+
+    #[test]
+    fn ed_0_with_pending_wrap_erases_only_rows_below() {
+        // Pending wrap on row 0: CSI J erases rows below, keeps last column, keeps pending wrap.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[3;1Hxyz\x1b[1;1Habcdefghij");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"\x1b[J");
+        assert_eq!(raw_row(&s, 0), "abcdefghij");
+        assert_eq!(raw_row(&s, 2), "          ");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 0), "abcdefghij");
+        assert_eq!(raw_row(&s, 1), "Z         ");
+
+        // Explicit CSI 0 J with pending wrap behaves the same.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[3;1Hxyz\x1b[1;1Habcdefghij\x1b[0J");
+        assert_eq!(raw_row(&s, 0), "abcdefghij");
+        assert_eq!(raw_row(&s, 2), "          ");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+
+        // On the last row with pending wrap, ED 0 erases nothing and keeps pending wrap.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[1;1Hxyz\x1b[4;1Habcdefghij\x1b[J");
+        assert_eq!(raw_row(&s, 0), "xyz       ");
+        assert_eq!(raw_row(&s, 3), "abcdefghij");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"Z");
+        assert_eq!(raw_row(&s, 2), "abcdefghij");
+        assert_eq!(raw_row(&s, 3), "Z         ");
+
+        // Without pending wrap, ED 0 from last column erases that cell and rows below.
+        let mut s = Screen::new(10, 4);
+        s.feed(b"\x1b[3;1Hxyz\x1b[1;1Habcdefghij\x1b[1;10H");
+        assert!(!s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"\x1b[J");
+        assert_eq!(raw_row(&s, 0), "abcdefghi ");
+        assert_eq!(raw_row(&s, 2), "          ");
+    }
+
+    #[test]
+    fn el_and_cup_clamp_match_window3() {
+        // EL 0 preserves last column and pending wrap (GNU grep --color case).
+        let mut s = Screen::new(10, 3);
+        s.feed(b"       \x1b[01;31m\x1b[Kfoo\x1b[m\x1b[K");
+        assert_eq!(raw_row(&s, 0), "       foo");
+        assert!(s.term().grid().cursor.input_needs_wrap);
+        s.feed(b"\r\nbar");
+        assert_eq!(raw_row(&s, 0), "       foo");
+        assert_eq!(raw_row(&s, 1), "bar       ");
+
+        // EL 1 and EL 2 erase the whole row and keep pending wrap.
+        for seq in [b"\x1b[1K".as_slice(), b"\x1b[2K".as_slice()] {
+            let mut s = Screen::new(10, 3);
+            s.feed(b"abcdefghij");
+            s.feed(seq);
+            assert_eq!(raw_row(&s, 0), "          ");
+            assert!(s.term().grid().cursor.input_needs_wrap);
+            s.feed(b"Z");
+            assert_eq!(raw_row(&s, 1), "Z         ");
+        }
+
+        // CUP, HVP, CHA, HPA past the right edge clamp to last column and clear pending wrap.
+        for pos in [
+            b"\x1b[1;11H".as_slice(),
+            b"\x1b[1;999H".as_slice(),
+            b"\x1b[1;11f".as_slice(),
+            b"\x1b[1;1H\x1b[11G".as_slice(),
+            b"\x1b[1;1H\x1b[999G".as_slice(),
+            b"\x1b[1;1H\x1b[11`".as_slice(),
+        ] {
+            let mut s = Screen::new(10, 3);
+            s.feed(b"abcdefghij");
+            assert!(s.term().grid().cursor.input_needs_wrap);
+            s.feed(pos);
+            assert_eq!(s.term().grid().cursor.point.column, Column(9));
+            assert_eq!(s.term().grid().cursor.point.line, Line(0));
+            assert!(!s.term().grid().cursor.input_needs_wrap);
+            s.feed(b"ZY");
+            assert_eq!(raw_row(&s, 0), "abcdefghiZ");
+            assert_eq!(raw_row(&s, 1), "Y         ");
+        }
+    }
 }

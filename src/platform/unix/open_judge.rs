@@ -245,7 +245,7 @@ mod tests {
     }
 
     fn opened(path: &str) -> Run {
-        crate::semantic::open_local_result(path, false, &crate::netpath::Probe::default(), &|p| Path::new(p).exists())
+        crate::semantic::open_local_result(path, None, None, false, &crate::netpath::Probe::default(), &|p| Path::new(p).exists())
     }
 
     /// Another person's file in a folder anyone writes to is shown; your own, root's and files in
@@ -494,7 +494,7 @@ mod tests {
         assert_eq!(crate::semantic::file_url_path("file:///a%00b"), None);
         assert!(crate::browser_js::gate_refusal(&format!("file://{me}/etc/hosts")).is_none());
         assert!(crate::browser_js::gate_refusal("file://some-other-host.example/etc/hosts").is_some());
-        assert_eq!(crate::semantic::guard_open(&format!("file://{me}/etc/hosts"), false), Run::OpenLocal { path: "/etc/hosts".into(), has_code: false });
+        assert_eq!(crate::semantic::guard_open(&format!("file://{me}/etc/hosts"), false), Run::OpenLocal { path: "/etc/hosts".into(), line: None, column: None, has_code: false });
         assert!(!is_this_host("") && !is_this_host("some-other-host.example"));
     }
 }

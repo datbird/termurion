@@ -1607,6 +1607,14 @@ where
             _ => default,
         };
 
+        // Termurion patch 8: SU and SD preserve an explicit 0 while still defaulting omitted params to 1.
+        let explicit_or = |params: &Params, iter: &mut ParamsIter<'_>, default: usize| -> usize {
+            match iter.next() {
+                Some(&[n, ..]) if params.is_explicit(0) => n as usize,
+                _ => default,
+            }
+        };
+
         match (action, intermediates) {
             ('@', []) => handler.insert_blank(next_param_or(1) as usize),
             ('A', []) => handler.move_up(next_param_or(1) as usize),
@@ -1785,7 +1793,7 @@ where
 
                 handler.set_scrolling_region(top, bottom);
             },
-            ('S', []) => handler.scroll_up(next_param_or(1) as usize),
+            ('S', []) => handler.scroll_up(explicit_or(params, &mut params_iter, 1)),
             // Termurion patch 2: DECSLRM or SCOSC, the handler decides by DECLRMM.
             ('s', []) => {
                 let mut param = || params_iter.next().map(|p| p[0] as usize).filter(|&p| p != 0);
@@ -1793,7 +1801,7 @@ where
                 let right = param();
                 handler.set_left_right_margins(left, right);
             },
-            ('T', []) => handler.scroll_down(next_param_or(1) as usize),
+            ('T', []) => handler.scroll_down(explicit_or(params, &mut params_iter, 1)),
             ('t', []) => match next_param_or(1) as usize {
                 14 => handler.text_area_size_pixels(),
                 18 => handler.text_area_size_chars(),
@@ -2579,5 +2587,27 @@ mod tests {
         let rgb1 = Rgb { r: 0x12, g: 0x34, b: 0x56 };
         let rgb2 = Rgb { r: 0xFE, g: 0xDC, b: 0xBA };
         assert!((rgb1.contrast(rgb2) - 9.786_558_997_257_74).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn scroll_up_and_down_explicit_zero() {
+        #[derive(Default)]
+        struct ScrollHandler {
+            up: Vec<usize>,
+            down: Vec<usize>,
+        }
+        impl Handler for ScrollHandler {
+            fn scroll_up(&mut self, lines: usize) {
+                self.up.push(lines);
+            }
+            fn scroll_down(&mut self, lines: usize) {
+                self.down.push(lines);
+            }
+        }
+        let mut parser = Processor::<TestSyncHandler>::new();
+        let mut handler = ScrollHandler::default();
+        parser.advance(&mut handler, b"\x1b[S\x1b[0S\x1b[;S\x1b[3S\x1b[T\x1b[0T\x1b[;T\x1b[2T");
+        assert_eq!(handler.up, vec![1, 0, 1, 3]);
+        assert_eq!(handler.down, vec![1, 0, 1, 2]);
     }
 }

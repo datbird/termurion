@@ -2452,6 +2452,9 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn scroll_up(&mut self, lines: usize) {
+        if lines == 0 {
+            return;
+        }
         let origin = self.scroll_region.start;
         // Termurion patch 38: inside the left and right margins only.
         if self.lr_active() {
@@ -2462,6 +2465,9 @@ impl<T: EventListener> Handler for Term<T> {
 
     #[inline]
     fn scroll_down(&mut self, lines: usize) {
+        if lines == 0 {
+            return;
+        }
         let origin = self.scroll_region.start;
         // Termurion patch 38: inside the left and right margins only.
         if self.lr_active() {
@@ -2477,15 +2483,18 @@ impl<T: EventListener> Handler for Term<T> {
         let origin = self.grid.cursor.point.line;
         // Termurion patch 38: with margins, only inside them, and only between them.
         if self.lr_active() {
-            if self.cursor_in_lr() && self.scroll_region.contains(&origin) {
+            if lines > 0 && self.cursor_in_lr() && self.scroll_region.contains(&origin) {
                 self.scroll_lr(origin, lines, false);
                 self.grid.cursor.point.column = Column(self.lr_margin.0);
                 self.grid.cursor.input_needs_wrap = false;
             }
             return;
         }
-        if self.scroll_region.contains(&origin) {
+        // Termurion patch 50: IL moves cursor to column 0 and cancels pending wrap (iTerm2 d7bb3e289).
+        if lines > 0 && self.scroll_region.contains(&origin) {
             self.scroll_down_relative(origin, lines);
+            self.grid.cursor.point.column = Column(0);
+            self.grid.cursor.input_needs_wrap = false;
         }
     }
 
@@ -2505,8 +2514,11 @@ impl<T: EventListener> Handler for Term<T> {
             }
             return;
         }
+        // Termurion patch 50: DL moves cursor to column 0 and cancels pending wrap (iTerm2 d7bb3e289).
         if lines > 0 && self.scroll_region.contains(&origin) {
             self.scroll_up_relative(origin, lines);
+            self.grid.cursor.point.column = Column(0);
+            self.grid.cursor.input_needs_wrap = false;
         }
     }
 
@@ -2803,30 +2815,41 @@ impl<T: EventListener> Handler for Term<T> {
             },
             ansi::ClearMode::Below => {
                 let cursor = self.grid.cursor.point;
-                // Termurion patch: from the home cell of the alternate screen the screen is saved
-                // first (screen clears with CSI H CSI J; `VT100ScreenMutableState.m:1729`).
-                if cursor.line == 0
-                    && cursor.column == 0
-                    && self.save_screen_on_clear
-                    && self.alt_scrollback
-                    && self.mode.contains(TermMode::ALT_SCREEN)
-                {
-                    self.scroll_screen_into_history();
-                }
-                for cell in &mut self.grid[cursor.line][cursor.column..] {
-                    *cell = blank.clone();
-                }
-                // Termurion patch 36: a row erased whole is this screen's blank row.
-                if cursor.column.0 == 0 {
-                    self.grid[cursor.line].alt = false;
-                }
+                // Termurion patch 50: while a wrap is pending, ED 0 leaves the cursor's row
+                // alone (preserving its last column) and erases only the rows below (iTerm2 d7bb3e289).
+                if self.grid.cursor.input_needs_wrap {
+                    if (cursor.line.0 as usize) + 1 < screen_lines {
+                        self.grid.reset_region((cursor.line + 1)..);
+                        let range = (cursor.line + 1)..Line(screen_lines as i32);
+                        self.selection =
+                            self.selection.take().filter(|s| !s.intersects_range(range));
+                    }
+                } else {
+                    // Termurion patch: from the home cell of the alternate screen the screen is saved
+                    // first (screen clears with CSI H CSI J; `VT100ScreenMutableState.m:1729`).
+                    if cursor.line == 0
+                        && cursor.column == 0
+                        && self.save_screen_on_clear
+                        && self.alt_scrollback
+                        && self.mode.contains(TermMode::ALT_SCREEN)
+                    {
+                        self.scroll_screen_into_history();
+                    }
+                    for cell in &mut self.grid[cursor.line][cursor.column..] {
+                        *cell = blank.clone();
+                    }
+                    // Termurion patch 36: a row erased whole is this screen's blank row.
+                    if cursor.column.0 == 0 {
+                        self.grid[cursor.line].alt = false;
+                    }
 
-                if (cursor.line.0 as usize) < screen_lines - 1 {
-                    self.grid.reset_region((cursor.line + 1)..);
-                }
+                    if (cursor.line.0 as usize) < screen_lines - 1 {
+                        self.grid.reset_region((cursor.line + 1)..);
+                    }
 
-                let range = cursor.line..Line(screen_lines as i32);
-                self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+                    let range = cursor.line..Line(screen_lines as i32);
+                    self.selection = self.selection.take().filter(|s| !s.intersects_range(range));
+                }
             },
             ansi::ClearMode::All => {
                 self.erases += 1;

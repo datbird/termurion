@@ -58,6 +58,7 @@ pub struct Parser<const OSC_RAW_BUF_SIZE: usize = MAX_OSC_RAW> {
     intermediate_idx: usize,
     params: Params,
     param: u16,
+    param_explicit: bool,
     #[cfg(not(feature = "std"))]
     osc_raw: ArrayVec<u8, OSC_RAW_BUF_SIZE>,
     #[cfg(feature = "std")]
@@ -460,7 +461,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         if self.params.is_full() {
             self.ignoring = true;
         } else {
-            self.params.push(self.param);
+            self.params.push(self.param, self.param_explicit);
         }
         performer.csi_dispatch(self.params(), self.intermediates(), self.ignoring, byte as char);
 
@@ -472,7 +473,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         if self.params.is_full() {
             self.ignoring = true;
         } else {
-            self.params.push(self.param);
+            self.params.push(self.param, self.param_explicit);
         }
         performer.hook(self.params(), self.intermediates(), self.ignoring, byte as char);
         self.state = State::DcsPassthrough;
@@ -494,8 +495,9 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         if self.params.is_full() {
             self.ignoring = true;
         } else {
-            self.params.extend(self.param);
+            self.params.extend(self.param, self.param_explicit);
             self.param = 0;
+            self.param_explicit = false;
         }
     }
 
@@ -505,8 +507,9 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         if self.params.is_full() {
             self.ignoring = true;
         } else {
-            self.params.push(self.param);
+            self.params.push(self.param, self.param_explicit);
             self.param = 0;
+            self.param_explicit = false;
         }
     }
 
@@ -517,6 +520,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
             self.ignoring = true;
         } else {
             // Continue collecting bytes into param.
+            self.param_explicit = true;
             self.param = self.param.saturating_mul(10);
             self.param = self.param.saturating_add((byte - b'0') as u16);
         }
@@ -570,6 +574,7 @@ impl<const OSC_RAW_BUF_SIZE: usize> Parser<OSC_RAW_BUF_SIZE> {
         self.intermediate_idx = 0;
         self.ignoring = false;
         self.param = 0;
+        self.param_explicit = false;
 
         self.params.clear();
     }

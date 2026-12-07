@@ -429,7 +429,7 @@ impl App {
             Run::Blocked(why) => self.banners.set("action", why),
             Run::Reveal(path) => self.reveal_in_explorer(&path),
             Run::OpenScheme(url) => self.open_scheme_link(&url, background),
-            Run::OpenLocal { path, has_code } => self.open_local(id, path, has_code, background),
+            Run::OpenLocal { path, line, column, has_code } => self.open_local(id, path, line, column, has_code, background),
             Run::Spawn { program, args } => self.spawn_direct(&program, &args, cwd),
             Run::Window(command) => match event_loop {
                 Some(event_loop) => self.run_in_new_window(id, command, cwd, event_loop),

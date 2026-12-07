@@ -30,4 +30,9 @@ This is vte 0.15.0 from crates.io (Apache-2.0 OR MIT, see the LICENSE files), us
 7. `ansi.rs`: `Attr::{DualForeground, DualBackground, DualUnderlineColor}` for colon-only
    dual-mode light/dark SGR colors (`38:12`, `38:13`, `48:12`, `48:13`, `58:12`, `58:13`).
 
+8. `params.rs`, `lib.rs`, `ansi.rs`: `Params::is_explicit(index)` tracks whether a CSI parameter
+   received ASCII digits (`0` vs omitted). `CSI 0 S` (SU) and `CSI 0 T` (SD) pass `0` through to
+   the handler instead of turning `0` into `1`, while omitted (`CSI S`, `CSI ; S`, `CSI T`) still
+   default to `1` (iTerm2 `d7bb3e289`).
+
 To update vte, copy the new version here and apply these changes again.

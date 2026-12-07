@@ -23,6 +23,9 @@ pub struct Params {
 
     /// Total number of parameters and subparameters.
     len: usize,
+
+    /// Bitmask of parameter/subparameter slots that received at least one ASCII digit.
+    explicit: u32,
 }
 
 impl Params {
@@ -36,6 +39,12 @@ impl Params {
     #[inline]
     pub fn is_empty(&self) -> bool {
         self.len == 0
+    }
+
+    /// Returns `true` if the parameter slot at `index` had explicit digits (not omitted).
+    #[inline]
+    pub fn is_explicit(&self, index: usize) -> bool {
+        index < self.len && index < MAX_PARAMS && (self.explicit & (1u32 << index)) != 0
     }
 
     /// Returns an iterator over all parameters and subparameters.
@@ -55,22 +64,29 @@ impl Params {
     pub(crate) fn clear(&mut self) {
         self.current_subparams = 0;
         self.len = 0;
+        self.explicit = 0;
     }
 
     /// Add an additional parameter.
     #[inline]
-    pub(crate) fn push(&mut self, item: u16) {
+    pub(crate) fn push(&mut self, item: u16, explicit: bool) {
         self.subparams[self.len - self.current_subparams as usize] = self.current_subparams + 1;
         self.params[self.len] = item;
+        if explicit {
+            self.explicit |= 1u32 << self.len;
+        }
         self.current_subparams = 0;
         self.len += 1;
     }
 
     /// Add an additional subparameter to the current parameter.
     #[inline]
-    pub(crate) fn extend(&mut self, item: u16) {
+    pub(crate) fn extend(&mut self, item: u16, explicit: bool) {
         self.subparams[self.len - self.current_subparams as usize] = self.current_subparams + 1;
         self.params[self.len] = item;
+        if explicit {
+            self.explicit |= 1u32 << self.len;
+        }
         self.current_subparams += 1;
         self.len += 1;
     }

@@ -427,7 +427,7 @@ pub enum Run {
     Reveal(String),
     /// A local file the caller checks off the UI thread (`open_local_result`): the network-drive
     /// and ignored-folder rule, then its existence, then `file_open`. Nothing here touches the disk.
-    OpenLocal { path: String, has_code: bool },
+    OpenLocal { path: String, line: Option<u32>, column: Option<u32>, has_code: bool },
     /// A program started directly with arguments, never through a shell.
     Spawn { program: PathBuf, args: Vec<String> },
     /// A command line run in a new single-use window of the default profile.
@@ -830,8 +830,10 @@ pub fn guard_open(target: &str, has_code: bool) -> Run {
     match scheme(target).as_deref() {
         None => Run::Blocked("Termurion opens only http, https, mailto, and ftp links, not paths or other text.".into()),
         Some(s) if WEB.contains(&s) => Run::Open(encode_url_chars(target)),
-        Some("file") => match file_url_path(target) {
-            Some(p) if !crate::scripts::is_network_path(&p) => Run::OpenLocal { path: p, has_code },
+        Some("file") => match file_url_path_and_loc(target) {
+            Some((p, line, column)) if !crate::scripts::is_network_path(&p) => {
+                Run::OpenLocal { path: p, line, column, has_code }
+            }
             _ => Run::Blocked(format!("Termurion does not open network file links: {target}")),
         },
         // An ssh: link a bound handler would have opened never gets here; an unbound one is not
@@ -872,20 +874,27 @@ pub fn open_file_run(path: &str, cwd: Option<&Path>, _has_code: bool) -> Run {
         return Run::Blocked(format!("Termurion does not open network paths: {path}"));
     }
     // The drive, the ignored folders, the links and the file's existence are asked off the UI thread.
-    Run::OpenLocal { path: text, has_code: false }
+    Run::OpenLocal { path: text, line: None, column: None, has_code: false }
 }
 
 /// What `Run::OpenLocal` becomes: the one probe rule first (`netpath::may_probe`: a network path,
 /// a mapped drive or an ignored folder is never touched), then `exists`, then `file_open`. Runs
 /// on a worker, so a slow drive never freezes the window.
-pub fn open_local_result(path: &str, has_code: bool, probe: &crate::netpath::Probe, exists: &dyn Fn(&str) -> bool) -> Run {
+pub fn open_local_result(
+    path: &str,
+    line: Option<u32>,
+    column: Option<u32>,
+    has_code: bool,
+    probe: &crate::netpath::Probe,
+    exists: &dyn Fn(&str) -> bool,
+) -> Run {
     if !crate::netpath::may_probe(path, probe) {
         return Run::Blocked(format!("Termurion does not open network paths: {path}"));
     }
     if !exists(path) {
         return Run::Blocked("Termurion did not open this file: it does not exist.".into());
     }
-    file_open(path, None, None, has_code)
+    file_open(path, line, column, has_code)
 }
 
 /// A Smart Selection `openUrl:`: a link, through the same guard as every other.
@@ -902,9 +911,34 @@ pub(crate) fn runnable(path: &str) -> bool {
     crate::platform::shell_open::runnable(path)
 }
 
-/// A local file: link as this OS's path. None for a link to another machine.
-pub(crate) fn file_url_path(url: &str) -> Option<String> {
+/// Parses a `file:` URL fragment into `(line, column)` (`iTerm2 23fca5ebe`). Accepts plain
+/// (`10`, `10:5`, `10-20`) and GitHub/editor (`L10`, `L10:5`, `L10C5`, `L10C5-L20C3`) forms,
+/// ignoring any range end. Anything else (such as an HTML anchor) returns `None`.
+pub fn parse_file_fragment(fragment: &str) -> Option<(u32, Option<u32>)> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(r"^L?([0-9]+)(?:[:C]([0-9]+))?(?:-L?[0-9]+(?:[:C][0-9]+)?)?$")
+            .expect("file fragment pattern")
+    });
+    let caps = re.captures(fragment)?;
+    let line = caps.get(1)?.as_str().parse::<u32>().ok()?;
+    let col = match caps.get(2) {
+        Some(m) => Some(m.as_str().parse::<u32>().ok()?),
+        None => None,
+    };
+    Some((line, col))
+}
+
+/// Decodes a local `file:` URL into its OS path string and optional `(line, column)` from `#fragment`.
+fn file_url_path_and_loc(url: &str) -> Option<(String, Option<u32>, Option<u32>)> {
+    if scheme(url).as_deref() != Some("file") {
+        return None;
+    }
     let rest = &url[url.find(':')? + 1..];
+    let (rest, fragment) = match rest.split_once('#') {
+        Some((before, frag)) => (before, Some(frag)),
+        None => (rest, None),
+    };
     let rest = rest.strip_prefix("//").map_or(Some(rest), |r| {
         let (host, path) = r.split_at(r.find('/').unwrap_or(r.len()));
         (host.is_empty() || host.eq_ignore_ascii_case("localhost") || crate::platform::shell_open::is_this_host(host)).then_some(path)
@@ -923,7 +957,25 @@ pub(crate) fn file_url_path(url: &str) -> Option<String> {
         i += 1;
     }
     let path = crate::platform::shell_open::file_url_os_path(String::from_utf8_lossy(&out).to_string())?;
-    (!crate::scripts::is_network_path(&path)).then_some(path)
+    if crate::scripts::is_network_path(&path) {
+        return None;
+    }
+    let (line, col) = match fragment.and_then(parse_file_fragment) {
+        Some((l, c)) => (Some(l), c),
+        None => (None, None),
+    };
+    Some((path, line, col))
+}
+
+/// A local `file:` link as `(path, line, column)`, stripping `#fragment` before percent-decoding.
+pub fn file_url_parts(url: &str) -> Option<(PathBuf, Option<u32>, Option<u32>)> {
+    let (path, line, col) = file_url_path_and_loc(url)?;
+    Some((PathBuf::from(path), line, col))
+}
+
+/// A local file: link as this OS's path, with `#fragment` stripped. None for a link to another machine.
+pub(crate) fn file_url_path(url: &str) -> Option<String> {
+    file_url_path_and_loc(url).map(|(p, _, _)| p)
 }
 
 /// VS Code's `-g` argument: file:line:column.
@@ -1634,7 +1686,7 @@ mod tests {
         let co = Prefs { action: "coprocess".into(), text: "x".into(), editor: String::new() };
         assert_eq!(plan(&file, &co, &around, false), Some(Run::Coprocess("x".into())));
         assert_eq!(plan(&Target::Url("https://a/".into()), &co, &around, false), Some(Run::Open("https://a/".into())));
-        assert_eq!(plan(&Target::Link("file:///c:/x".into()), &best, &around, false), Some(Run::OpenLocal { path: crate::platform::by_os("c:\\x", "/c:/x").into(), has_code: false }));
+        assert_eq!(plan(&Target::Link("file:///c:/x".into()), &best, &around, false), Some(Run::OpenLocal { path: crate::platform::by_os("c:\\x", "/c:/x").into(), line: None, column: None, has_code: false }));
     }
 
     #[test]
@@ -1741,7 +1793,7 @@ mod tests {
         assert!(matches!(guard_open("ms-msdt:/id x", false), Run::Blocked(_)));
         assert!(matches!(guard_open("search-ms:query=x", false), Run::Blocked(_)));
         let settle = |r: Run| match r {
-            Run::OpenLocal { path, has_code } => open_local_result(&path, has_code, &crate::netpath::Probe::default(), &|_| true),
+            Run::OpenLocal { path, line, column, has_code } => open_local_result(&path, line, column, has_code, &crate::netpath::Probe::default(), &|_| true),
             other => other,
         };
         // A file: link is a path as this OS names it (Unix keeps the slashes).
@@ -1822,11 +1874,11 @@ mod tests {
             true
         };
         for p in ["Z:\\x\\a.txt", "z:/x/a.txt", "\\\\?\\Z:\\x\\a.txt", "D:\\slow\\a.txt"] {
-            assert!(matches!(open_local_result(p, false, &probe, &exists), Run::Blocked(_)), "{p}");
+            assert!(matches!(open_local_result(p, None, None, false, &probe, &exists), Run::Blocked(_)), "{p}");
         }
         assert_eq!(asked.get(), 0, "nothing was probed on a mapped drive or an ignored folder");
         let allowed = crate::netpath::Probe::from_settings("D:\\slow", true, std::sync::Arc::new(crate::netpath::MappedLetters(&['Z'])));
-        assert_eq!(open_local_result("Z:\\x\\a.txt", false, &allowed, &exists), Run::Open("Z:\\x\\a.txt".into()), "EnableSemanticHistoryOnNetworkMounts allows it");
+        assert_eq!(open_local_result("Z:\\x\\a.txt", None, None, false, &allowed, &exists), Run::Open("Z:\\x\\a.txt".into()), "EnableSemanticHistoryOnNetworkMounts allows it");
         assert_eq!(asked.get(), 1);
         // Planning touches no disk: a link and an openFile: give the marker and ask nothing.
         assert!(matches!(guard_open("file:///Z:/x/a.txt", false), Run::OpenLocal { .. }));
@@ -1848,16 +1900,16 @@ mod tests {
             assert!(matches!(open_file_run(text, Some(&d), true), Run::Blocked(_)), "{text}");
         }
         let full = d.join("a b.txt");
-        let local = |t: String| Run::OpenLocal { path: t, has_code: false };
+        let local = |t: String| Run::OpenLocal { path: t, line: None, column: None, has_code: false };
         assert_eq!(open_file_run(&full.to_string_lossy(), None, false), local(full.to_string_lossy().to_string()));
         assert_eq!(open_file_run("a b.txt", Some(&d), true), local(full.to_string_lossy().to_string()), "relative to the pane folder; never code -g");
         assert!(matches!(open_file_run("a b.txt", None, false), Run::Blocked(_)), "no folder to resolve against");
         let exe = d.join("run.exe");
         let probe = crate::netpath::Probe::default();
         let on_disk = |t: &str| Path::new(t).exists();
-        assert_eq!(open_local_result(&exe.to_string_lossy(), false, &probe, &on_disk), Run::Reveal(exe.to_string_lossy().to_string()));
-        assert_eq!(open_local_result(&full.to_string_lossy(), false, &probe, &on_disk), Run::Open(full.to_string_lossy().to_string()));
-        assert!(matches!(open_local_result(&d.join("missing.txt").to_string_lossy(), false, &probe, &on_disk), Run::Blocked(_)));
+        assert_eq!(open_local_result(&exe.to_string_lossy(), None, None, false, &probe, &on_disk), Run::Reveal(exe.to_string_lossy().to_string()));
+        assert_eq!(open_local_result(&full.to_string_lossy(), None, None, false, &probe, &on_disk), Run::Open(full.to_string_lossy().to_string()));
+        assert!(matches!(open_local_result(&d.join("missing.txt").to_string_lossy(), None, None, false, &probe, &on_disk), Run::Blocked(_)));
         assert!(matches!(open_file_run("a\u{1b}b.txt", Some(&d), false), Run::Blocked(_)));
         let pct = r"C:\t\a%CMDCMDLINE%&calc.exe";
         assert!(!matches!(open_file_run(pct, None, true), Run::Command(_) | Run::Open(_)));
@@ -1931,7 +1983,7 @@ mod tests {
         }
         // Every open-or-reveal decision of a file link follows it.
         let settle = |r: Run| match r {
-            Run::OpenLocal { path, has_code } => open_local_result(&path, has_code, &crate::netpath::Probe::default(), &|_| true),
+            Run::OpenLocal { path, line, column, has_code } => open_local_result(&path, line, column, has_code, &crate::netpath::Probe::default(), &|_| true),
             other => other,
         };
         assert_eq!(settle(guard_open("file:///C:/x/a.exe::$DATA", false)), Run::Reveal("C:\\x\\a.exe::$DATA".into()));
@@ -2248,8 +2300,62 @@ mod tests {
     fn only_send_and_coprocess_need_a_live_session() {
         assert!(needs_live_session(&Run::Send("x".into())));
         assert!(needs_live_session(&Run::Coprocess("x".into())));
-        for r in [Run::Open("https://a.b".into()), Run::Command("x".into()), Run::Blocked("x".into()), Run::Reveal("C:\\x".into()), Run::Window("x".into()), Run::OpenLocal { path: "C:\\x".into(), has_code: false }] {
+        for r in [Run::Open("https://a.b".into()), Run::Command("x".into()), Run::Blocked("x".into()), Run::Reveal("C:\\x".into()), Run::Window("x".into()), Run::OpenLocal { path: "C:\\x".into(), line: None, column: None, has_code: false }] {
             assert!(!needs_live_session(&r), "{r:?}");
         }
+    }
+
+    #[test]
+    fn file_url_fragments_parse_github_line_and_column() {
+        assert_eq!(parse_file_fragment("L10"), Some((10, None)));
+        assert_eq!(parse_file_fragment("L10-L20"), Some((10, None)));
+        assert_eq!(parse_file_fragment("L10-20"), Some((10, None)));
+        assert_eq!(parse_file_fragment("L10:5"), Some((10, Some(5))));
+        assert_eq!(parse_file_fragment("L10C5"), Some((10, Some(5))));
+        assert_eq!(parse_file_fragment("L10C5-L20C3"), Some((10, Some(5))));
+        assert_eq!(parse_file_fragment("10"), Some((10, None)));
+        assert_eq!(parse_file_fragment("10:5"), Some((10, Some(5))));
+        assert_eq!(parse_file_fragment("10-20"), Some((10, None)));
+        assert_eq!(parse_file_fragment("installation"), None);
+        assert_eq!(parse_file_fragment("Lists"), None);
+        assert_eq!(parse_file_fragment("10abc"), None);
+        assert_eq!(parse_file_fragment(""), None);
+        assert_eq!(parse_file_fragment("\u{0661}\u{0660}"), None);
+    }
+
+    #[test]
+    fn file_url_with_fragment_opens_local_file_at_line_and_column() {
+        let (_td, d) = dir("frag", &["foo.txt"]);
+        let full = d.join("foo.txt");
+        let full_str = full.to_string_lossy().to_string();
+        let url_base = if full_str.starts_with('/') {
+            format!("file://{full_str}")
+        } else {
+            format!("file:///{}", full_str.replace('\\', "/"))
+        };
+        let url = format!("{url_base}#L12:4");
+
+        assert_eq!(file_url_parts(&url), Some((full.clone(), Some(12), Some(4))));
+        assert_eq!(file_url_path(&url).as_deref(), Some(full_str.as_str()));
+
+        let planned = guard_open(&url, true);
+        assert_eq!(planned, Run::OpenLocal { path: full_str.clone(), line: Some(12), column: Some(4), has_code: true });
+
+        let probe = crate::netpath::Probe::default();
+        let on_disk = |p: &str| Path::new(p).exists();
+        let settled = match planned {
+            Run::OpenLocal { path, line, column, has_code } => open_local_result(&path, line, column, has_code, &probe, &on_disk),
+            other => other,
+        };
+        assert_eq!(settled, Run::Spawn { program: PathBuf::from("code"), args: vec!["-g".into(), format!("{full_str}:12:4")] });
+
+        // An HTML anchor fragment leaves line/column empty and opens the file without :anchor.
+        let anchor_url = format!("{url_base}#installation");
+        assert_eq!(file_url_parts(&anchor_url), Some((full, None, None)));
+        let anchor_run = match guard_open(&anchor_url, true) {
+            Run::OpenLocal { path, line, column, has_code } => open_local_result(&path, line, column, has_code, &probe, &on_disk),
+            other => other,
+        };
+        assert_eq!(anchor_run, Run::Open(full_str));
     }
 }

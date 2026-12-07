@@ -180,10 +180,10 @@ impl App {
     /// Opens a local file the click named (`Run::OpenLocal`): the probe rule and the existence test
     /// run on a worker, so a dead mapped drive never freezes the window, and the answer comes back
     /// as a run (or the reason it did not).
-    pub(super) fn open_local(&mut self, pane: PaneId, path: String, has_code: bool, background: bool) {
+    pub(super) fn open_local(&mut self, pane: PaneId, path: String, line: Option<u32>, column: Option<u32>, has_code: bool, background: bool) {
         let (probe, tx, notify) = (self.path_probe(), self.pathnav.tx.clone(), self.pathnav.notify.clone());
         let started = std::thread::Builder::new().name("open-local".into()).spawn(move || {
-            let run = crate::semantic::open_local_result(&path, has_code, &probe, &|p| crate::localfs::LocalPath::semantic(p, &probe).is_some_and(|p| crate::localfs::exists(&p)));
+            let run = crate::semantic::open_local_result(&path, line, column, has_code, &probe, &|p| crate::localfs::LocalPath::semantic(p, &probe).is_some_and(|p| crate::localfs::exists(&p)));
             if tx.send(Reply::Opened(pane, run, background)).is_ok() {
                 notify();
             }
