@@ -45,6 +45,14 @@ pub struct Init {
     pub dcs_id: String,
 }
 
+/// Flow-control timing attached to a `%output` frame (`FlowStamp` / `sshSendMilliseconds`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FlowStamp {
+    pub send_ms: i64,
+    pub flags: i32,
+    pub carrier_ms: Option<i64>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
     Init(Init),
@@ -53,15 +61,15 @@ pub enum Token {
     /// One reply payload (it may hold newlines).
     Line(String),
     End { id: String, status: u8, kind: String },
-    /// conductor.sh's `unhook`: what follows is output again.
-    Unhook,
+    /// conductor.sh's `unhook` (or implicit `EndSSH`): what follows is output again. Carries `dcs_id`.
+    Unhook(String),
     /// A protocol error (Termurion's): the parser unhooked, and the conductor fails with this
     /// text rather than waiting for a reply that cannot come.
     Error(String),
     /// Framed output (`SSH_OUTPUT`): the raw bytes of a `%output` block (`channel` -1 is the
     /// login shell's screen), the autopoll block's text plus "\nEOF\n" (`AUTOPOLL_PID`) or a
     /// `%notif` line whole (`NOTIF_PID`, channel 1).
-    Output { pid: i32, channel: i32, data: Vec<u8> },
+    Output { pid: i32, channel: i32, data: Vec<u8>, flow: Option<FlowStamp> },
     /// `%terminate <pid> <rc>`: a framer process ended.
     Terminate { pid: i32, rc: i32 },
     /// `%it2 ...`: the text after the word, never empty.
@@ -121,9 +129,22 @@ pub fn parse_end(text: &str) -> Option<(String, u8, String)> {
 pub enum Osc {
     /// The code and the payload after its first `:` ("" when it has none).
     Osc(u32, String),
+    /// Local it2ssh's `OSC 1337;EndSSH=<id>` (BEL or ST terminated), with offset of its ESC.
+    EndSsh { id: String, start: usize },
     NotOsc,
     /// The input ended inside a possible OSC: wait for more.
     Blocked,
+}
+
+fn end_ssh_result(code: u32, payload: &[u8], start: usize) -> Option<Osc> {
+    if code != 1337 {
+        return None;
+    }
+    let rest = payload.strip_prefix(b"EndSSH=")?;
+    if rest.len() > MAX_ID {
+        return None;
+    }
+    Some(Osc::EndSsh { id: String::from_utf8_lossy(rest).into_owned(), start })
 }
 
 /// Reads one `ESC ] <digits> ; <payload> ESC \` from the start of `bytes` (iTerm2's
@@ -186,15 +207,24 @@ fn scan_osc(bytes: &[u8], skip_garbage: bool, from: Scan) -> (Osc, usize, Scan) 
             S::Code(start) if c == b';' && number(&bytes[start..i - 1]).is_some() => {
                 S::Payload(number(&bytes[start..i - 1]).unwrap_or_default(), i)
             }
+            S::Payload(code, start) if c == 0x07 => {
+                if let Some(end) = end_ssh_result(code, &bytes[start..i - 1], checkpoint) {
+                    return (end, i, Scan::default());
+                }
+                S::Payload(code, start)
+            }
             S::Payload(code, start) if c == ESC => S::PayloadEsc(code, start),
             S::Payload(code, start) => {
-                // Nothing but ESC matters inside a payload.
-                i += bytes[i..].iter().position(|b| *b == ESC).unwrap_or(bytes.len() - i);
+                // Only ESC (ST) or BEL (EndSSH) matters inside a payload.
+                i += memchr::memchr2(ESC, 0x07, &bytes[i..]).unwrap_or(bytes.len() - i);
                 S::Payload(code, start)
             }
             S::PayloadEsc(code, start) if c == b'\\' => {
-                // Unrecognized parameters before the first colon are ignored, and the colon.
                 let payload = &bytes[start..i - 2];
+                if let Some(end) = end_ssh_result(code, payload, checkpoint) {
+                    return (end, i, Scan::default());
+                }
+                // Unrecognized parameters before the first colon are ignored, and the colon.
                 let text = match payload.iter().position(|b| *b == b':') {
                     Some(k) => String::from_utf8_lossy(&payload[k + 1..]).into_owned(),
                     None => String::new(),
@@ -275,6 +305,8 @@ struct Builder {
     identifier: String,
     pid: i32,
     channel: i32,
+    /// Optional `<send_ms> <flags>` from framer v2 with flow control on.
+    flow_send_ms: Option<(i64, i32)>,
     /// The whole payload of the header (a notification's data).
     text: String,
     /// The bytes between the header and the end.
@@ -282,24 +314,38 @@ struct Builder {
 }
 
 impl Builder {
-    /// The header's words: `%output <id> <pid> <channel> <depth>` (an Int32 pid, an Int8
-    /// channel, an integer depth), `%autopoll <id>` or `%notif ...`. None is malformed.
+    /// The header's words: `%output <id> <pid> <channel> <depth> [<send_ms> <flags>]` (an Int32
+    /// pid, an Int8 channel, an integer depth), `%autopoll <id>` or `%notif ...`. None is malformed.
     fn parse(payload: &str) -> Option<Builder> {
-        // At most five words matter; the rest of a long payload is never split.
-        let parts: Vec<&str> = payload.splitn(6, ' ').collect();
+        // At most eight words matter; the rest of a long payload is never split.
+        let parts: Vec<&str> = payload.splitn(8, ' ').collect();
+        let mut flow_send_ms = None;
         let (flavor, pid, channel) = match parts[0] {
             "%output" => {
                 if parts.len() < 5 {
                     return None;
                 }
                 parts[4].parse::<i64>().ok()?;
+                if parts.len() >= 7
+                    && let (Ok(send_ms), Ok(flags)) = (parts[5].parse::<i64>(), parts[6].parse::<i32>())
+                {
+                    flow_send_ms = Some((send_ms, flags));
+                }
                 (Flavor::Output, parts[2].parse::<i32>().ok()?, i32::from(parts[3].parse::<i8>().ok()?))
             }
             "%autopoll" if parts.len() >= 2 => (Flavor::Autopoll, AUTOPOLL_PID, 1),
             "%notif" if parts.len() >= 2 => (Flavor::Notif, NOTIF_PID, 1),
             _ => return None,
         };
-        Some(Builder { flavor, identifier: parts[1].to_string(), pid, channel, text: payload.to_string(), raw: Vec::new() })
+        Some(Builder {
+            flavor,
+            identifier: parts[1].to_string(),
+            pid,
+            channel,
+            flow_send_ms,
+            text: payload.to_string(),
+            raw: Vec::new(),
+        })
     }
 
     fn cap(&self) -> usize {
@@ -319,19 +365,23 @@ impl Builder {
         true
     }
 
-    fn token(self) -> Token {
+    fn token(self, carrier_ms: Option<i64>) -> Token {
         let data = match self.flavor {
             Flavor::Output => self.raw,
             // `String(data:encoding:) ?? ""`: text that is not UTF-8 is dropped whole.
             Flavor::Autopoll => (String::from_utf8(self.raw).unwrap_or_default() + "\nEOF\n").into_bytes(),
             Flavor::Notif => self.text.into_bytes(),
         };
-        Token::Output { pid: self.pid, channel: self.channel, data }
+        let flow = self.flow_send_ms.map(|(send_ms, flags)| FlowStamp { send_ms, flags, carrier_ms });
+        Token::Output { pid: self.pid, channel: self.channel, data, flow }
     }
 }
 
 pub struct Parser {
     dcs_id: String,
+    client_unique_id: Option<String>,
+    /// When this parser decodes nested conductor `%output`, the outer carrier frame's send time.
+    pub carrier_send_ms: Option<i64>,
     state: State,
     /// Input not parsed yet: an unfinished init line or OSC, at most MAX_HELD bytes.
     held: Vec<u8>,
@@ -358,7 +408,15 @@ enum Step {
 
 impl Parser {
     pub fn new(dcs_id: &str) -> Parser {
-        Parser { dcs_id: dcs_id.to_string(), state: State::Initial, held: Vec::new(), resume: Resume::Start, recovering: false }
+        Parser {
+            dcs_id: dcs_id.to_string(),
+            client_unique_id: None,
+            carrier_send_ms: None,
+            state: State::Initial,
+            held: Vec::new(),
+            resume: Resume::Start,
+            recovering: false,
+        }
     }
 
     /// A parser for a framer found mid-stream (`newRecoveryModeInstance`, `P:44-49`): in
@@ -367,9 +425,27 @@ impl Parser {
         Parser { state: State::Ground, recovering: true, ..Parser::new(dcs_id) }
     }
 
+    /// A recovery parser that also knows this connection's `clientUniqueID`.
+    pub fn recovering_with_client(dcs_id: &str, client_unique_id: &str) -> Parser {
+        Parser {
+            state: State::Ground,
+            recovering: true,
+            client_unique_id: Some(client_unique_id.to_string()),
+            ..Parser::new(dcs_id)
+        }
+    }
+
     /// A parser whose init line was already read.
     pub fn hooked(dcs_id: &str) -> Parser {
         Parser { state: State::Ground, ..Parser::new(dcs_id) }
+    }
+
+    pub fn set_client_unique_id(&mut self, id: String) {
+        self.client_unique_id = Some(id);
+    }
+
+    fn is_end_ssh(&self, id: &str) -> bool {
+        self.client_unique_id.as_deref().is_none_or(|c| c == id)
     }
 
     /// Whether the init line has been read: a parser still reading it owns no conductor, so
@@ -419,6 +495,7 @@ impl Parser {
                     i += k;
                     match std::str::from_utf8(line).ok().and_then(|s| parse_init(s, &self.dcs_id)) {
                         Some(init) => {
+                            self.client_unique_id = Some(init.unique_id.clone());
                             fed.tokens.push(Token::Init(init));
                             self.state = State::Ground;
                         }
@@ -431,12 +508,21 @@ impl Parser {
                         break;
                     }
                     let (osc, n, scan) = scan_osc(rest, true, osc_resume(std::mem::take(&mut resume)));
+                    if let Osc::EndSsh { ref id, start } = osc {
+                        if self.is_end_ssh(id) {
+                            fed.tokens.push(Token::Unhook(self.dcs_id.clone()));
+                            return self.unhook(fed, &rest[start..]);
+                        }
+                        i += n;
+                        continue;
+                    }
                     i += n;
                     let step = match osc {
                         Osc::Osc(134, payload) => self.framer_payload(&payload, &mut fed),
                         Osc::Osc(135, payload) => self.pre_framer_payload(&payload, &mut fed),
                         // Other OSCs are ignored.
                         Osc::Osc(..) => Step::Continue,
+                        Osc::EndSsh { .. } => Step::Continue,
                         // Garbage skipping never gives NotOsc.
                         Osc::Blocked | Osc::NotOsc => {
                             self.resume = Resume::Osc(scan.shifted(n));
@@ -467,6 +553,10 @@ impl Parser {
                                 None => fed.tokens.push(Token::Line(payload)),
                             }
                         }
+                        (Osc::EndSsh { id, start }, _, _) if self.is_end_ssh(&id) => {
+                            fed.tokens.push(Token::Unhook(self.dcs_id.clone()));
+                            return self.unhook(fed, &rest[start..]);
+                        }
                         (Osc::Blocked, n, scan) => {
                             self.resume = Resume::Osc(scan.shifted(n));
                             break;
@@ -483,11 +573,13 @@ impl Parser {
                     // an OSC or not, is data up to the next ESC (one byte when it is first).
                     enum Act {
                         End(usize),
+                        EndSsh(usize),
                         Wait(Scan),
                         Data(usize),
                     }
                     let act = match scan_osc(rest, false, osc_resume(std::mem::take(&mut resume))) {
                         (Osc::Osc(134, payload), n, _) if payload.strip_prefix("%end ") == Some(builder.identifier.as_str()) => Act::End(n),
+                        (Osc::EndSsh { id, start }, _, _) if self.client_unique_id.as_deref() == Some(id.as_str()) => Act::EndSsh(start),
                         (Osc::Blocked, n, scan) => Act::Wait(scan.shifted(n)),
                         _ => Act::Data(match rest.iter().position(|b| *b == ESC) {
                             Some(0) => 1,
@@ -499,8 +591,13 @@ impl Parser {
                         Act::End(n) => {
                             i += n;
                             if let State::Output(done) = std::mem::replace(&mut self.state, State::Ground) {
-                                fed.tokens.push(done.token());
+                                fed.tokens.push(done.token(self.carrier_send_ms));
                             }
+                        }
+                        Act::EndSsh(start) => {
+                            self.state = State::Ground;
+                            fed.tokens.push(Token::Unhook(self.dcs_id.clone()));
+                            return self.unhook(fed, &rest[start..]);
                         }
                         Act::Wait(scan) => {
                             self.resume = Resume::Osc(scan);
@@ -539,7 +636,7 @@ impl Parser {
             return self.begin(payload, fed);
         }
         if payload == "unhook" {
-            fed.tokens.push(Token::Unhook);
+            fed.tokens.push(Token::Unhook(self.dcs_id.clone()));
         }
         // Any other word unhooks silently (iTerm2 bug B5).
         Step::Unhook
@@ -605,7 +702,7 @@ impl Parser {
                 fed.tokens.push(Token::Error(OUTPUT_TOO_LONG.into()));
                 return Step::Unhook;
             }
-            fed.tokens.push(builder.token());
+            fed.tokens.push(builder.token(self.carrier_send_ms));
         } else {
             self.state = State::Output(builder);
         }
@@ -637,7 +734,7 @@ mod tests {
         assert_eq!(begin, Fed { tokens: vec![Token::Begin("1".into())], rest: None });
         assert_eq!(Parser::hooked("d").dcs_id(), "d");
         let unhook = Parser::hooked("d").feed(b"\x1b]135;:unhook\x1b\\$ ");
-        assert_eq!(unhook, Fed { tokens: vec![Token::Unhook], rest: Some(b"$ ".to_vec()) });
+        assert_eq!(unhook, Fed { tokens: vec![Token::Unhook("d".into())], rest: Some(b"$ ".to_vec()) });
         let init = Parser::new("d").feed(b"a b YQ== - Yg==\n");
         assert_eq!(init.rest, None);
         assert_eq!(
@@ -723,7 +820,7 @@ mod tests {
     }
 
     fn out(pid: i32, channel: i32, data: &[u8]) -> Token {
-        Token::Output { pid, channel, data: data.to_vec() }
+        Token::Output { pid, channel, data: data.to_vec(), flow: None }
     }
 
     #[test]
@@ -856,5 +953,51 @@ mod tests {
         assert_eq!(hooked().feed(&osc134(&long)).tokens, vec![Token::Error(OUTPUT_TOO_LONG.into())]);
         let long = format!("%it2 {}", "a".repeat(MAX_HELD + 1));
         assert_eq!(hooked().feed(&osc134(&long)).tokens, vec![Token::Error(OUTPUT_TOO_LONG.into())]);
+    }
+
+    #[test]
+    fn output_flow_fields_and_end_ssh_abrupt_unhook() {
+        let mut p = hooked();
+        p.carrier_send_ms = Some(900);
+        let mut frame = osc134("%output f1 10 -1 0 1234 3");
+        frame.extend_from_slice(b"hi");
+        frame.extend(osc134("%end f1"));
+        assert_eq!(
+            p.feed(&frame).tokens,
+            vec![Token::Output {
+                pid: 10,
+                channel: -1,
+                data: b"hi".to_vec(),
+                flow: Some(FlowStamp { send_ms: 1234, flags: 3, carrier_ms: Some(900) }),
+            }]
+        );
+        // EndSSH in Ground unhooks and preserves EndSSH for the local parser.
+        let mut p = Parser::new("d0");
+        p.feed(b"tok cid YQ== - Yg==\n");
+        let end_ssh = b"\x1b]1337;EndSSH=cid\x07local$ ";
+        assert_eq!(both(|| { let mut p = Parser::new("d0"); p.feed(b"tok cid YQ== - Yg==\n"); p }, end_ssh), Fed {
+            tokens: vec![Token::Unhook("d0".into())],
+            rest: Some(end_ssh.to_vec()),
+        });
+        // Foreign EndSSH is ignored in Ground and treated as data in Output.
+        assert_eq!(p.feed(b"\x1b]1337;EndSSH=other\x07"), Fed::default());
+        p.feed(&osc134("%output o1 5 -1 0"));
+        let mut mid = b"pre\x1b]1337;EndSSH=other\x07".to_vec();
+        mid.extend(osc134("%end o1"));
+        assert_eq!(p.feed(&mid).tokens, vec![out(5, -1, b"pre\x1b]1337;EndSSH=other\x07")]);
+        // Matching EndSSH inside Output unhooks cleanly without emitting partial Output.
+        p.feed(&osc134("%output o2 5 -1 0"));
+        assert_eq!(
+            p.feed(b"part\x1b]1337;EndSSH=cid\x07after"),
+            Fed { tokens: vec![Token::Unhook("d0".into())], rest: Some(b"\x1b]1337;EndSSH=cid\x07after".to_vec()) }
+        );
+        // Matching EndSSH in Body unhooks too.
+        let mut p = Parser::new("d0");
+        p.feed(b"tok cid YQ== - Yg==\n");
+        p.feed(&osc134("begin cmd1"));
+        assert_eq!(
+            p.feed(b"\x1b]1337;EndSSH=cid\x07after"),
+            Fed { tokens: vec![Token::Unhook("d0".into())], rest: Some(b"\x1b]1337;EndSSH=cid\x07after".to_vec()) }
+        );
     }
 }

@@ -217,12 +217,81 @@ fn dcs_limit(hook: &Hook) -> usize {
 }
 
 /// The payload of an OSC string being read.
+const FRAMER_HDRS: [&[u8]; 7] = [
+    b"134;:%output",
+    b"134;:%autopoll",
+    b"134;:%end",
+    b"134;:%notif",
+    b"134;:%terminate",
+    b"134;:%ping",
+    b"134;:%it2",
+];
+
 struct OscBuf {
     buf: Vec<u8>,
     keep: bool,
     cut: bool,
     len: usize,
     swallow: bool,
+    framer_hdr: [u8; 16],
+    framer_len: u8,
+    framer_done: bool,
+    framer_matched: bool,
+}
+
+impl OscBuf {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            keep: true,
+            cut: false,
+            len: 0,
+            swallow: false,
+            framer_hdr: [0; 16],
+            framer_len: 0,
+            framer_done: false,
+            framer_matched: false,
+        }
+    }
+
+    fn feed_framer(&mut self, b: u8) {
+        if self.framer_done || self.framer_matched {
+            return;
+        }
+        let len = self.framer_len as usize;
+        if b == b' ' {
+            if FRAMER_HDRS.iter().any(|h| *h == &self.framer_hdr[..len]) {
+                self.framer_matched = true;
+            } else {
+                self.framer_done = true;
+            }
+            return;
+        }
+        if len >= self.framer_hdr.len() {
+            self.framer_done = true;
+            return;
+        }
+        self.framer_hdr[len] = b;
+        self.framer_len += 1;
+        let next = &self.framer_hdr[..self.framer_len as usize];
+        if !FRAMER_HDRS.iter().any(|h| h.starts_with(next)) {
+            self.framer_done = true;
+        }
+    }
+
+    fn matches_framer_at_eol(&self) -> bool {
+        self.framer_matched
+            || (!self.framer_done
+                && FRAMER_HDRS.iter().any(|h| *h == &self.framer_hdr[..self.framer_len as usize]))
+    }
+}
+
+fn osc_stop(string: &Str) -> &'static [u8] {
+    if matches!(string, Str::Osc(o) if !o.framer_done) {
+        &[0x07, 0x18, 0x1a, 0x1b, b'\r', b'\n']
+    } else {
+        &[0x07, 0x18, 0x1a, 0x1b]
+    }
 }
 
 /// The string the parser is inside, if any.
@@ -405,7 +474,7 @@ impl Scanner {
                 && b == b'\\' {
                     out.push((d.began, i + 1, d.ev));
                 }
-            let before = self.parser.state();
+            let mut before = self.parser.state();
             // Runs the parser would only buffer or print are taken at once; the parser sees the
             // byte that ends them, so it never holds a string's text.
             let stop: &[u8] = match before {
@@ -438,7 +507,7 @@ impl Scanner {
                     }
                     &[]
                 }
-                VState::OscString => &[0x07, 0x18, 0x1a, 0x1b],
+                VState::OscString => osc_stop(&self.string),
                 VState::DcsPassthrough => &[0x18, 0x1a, 0x1b, 0x9c],
                 VState::SosPmApcString => &[0x18, 0x1a, 0x1b],
                 _ => &[],
@@ -450,6 +519,9 @@ impl Scanner {
                     i += n;
                     continue;
                 }
+            }
+            if before == VState::OscString && (b == b'\r' || b == b'\n') {
+                before = self.maybe_cancel_cut_framer(before, i, &mut out);
             }
             if b == 0x1b {
                 began = i;
@@ -495,7 +567,7 @@ impl Scanner {
             self.end_apc(b);
         }
         if after == VState::OscString && before != VState::OscString {
-            self.string = Str::Osc(OscBuf { buf: Vec::new(), keep: true, cut: false, len: 0, swallow: false });
+            self.string = Str::Osc(OscBuf::new());
             self.sbegan = began;
         }
         if let Some(hook) = tap.hook {
@@ -506,6 +578,20 @@ impl Scanner {
             self.string = if b == b'_' { Str::Apc { buf: Vec::new() } } else { Str::Sos };
             self.sbegan = began;
         }
+    }
+
+    fn maybe_cancel_cut_framer(&mut self, before: VState, i: usize, out: &mut Vec<(usize, usize, Osc)>) -> VState {
+        if let Str::Osc(o) = &mut self.string {
+            if o.matches_framer_at_eol() {
+                self.parser.advance(&mut self.tap, &[0x18]);
+                self.tap = Tap::default();
+                self.string = Str::None;
+                out.push((i, i, Osc::Held(crate::emu::Held::CancelString)));
+                return self.parser.state();
+            }
+            o.framer_done = true;
+        }
+        before
     }
 
     /// The parser ended an OSC string at the byte `b`.
@@ -569,6 +655,14 @@ impl Scanner {
                 let mut p = 0;
                 while p < run.len() {
                     if !o.keep {
+                        if !o.framer_done && !o.framer_matched {
+                            o.feed_framer(run[p]);
+                            if !o.framer_done && !o.framer_matched {
+                                o.len += 1;
+                                p += 1;
+                                continue;
+                            }
+                        }
                         // Not ours: skipped, but counted, so a string past the cap is cut (vte
                         // would buffer all of it).
                         let n = run.len() - p;
@@ -614,6 +708,7 @@ impl Scanner {
                         return;
                     }
                     o.len += 1;
+                    o.feed_framer(run[p]);
                     o.buf.push(run[p]);
                     if o.buf.len() > limit_for(&o.buf) || !could_be_wanted(&o.buf) {
                         o.keep = false;
@@ -754,7 +849,7 @@ mod tests {
                     && b == b'\\' {
                         out.push((d.began, i + 1, d.ev));
                     }
-                let before = self.parser.state();
+                let mut before = self.parser.state();
                 // Runs the parser would only buffer or print are taken at once; the parser sees the
                 // byte that ends them, so it never holds a string's text.
                 let stop: &[u8] = match before {
@@ -767,7 +862,7 @@ mod tests {
                         }
                         &[]
                     }
-                    VState::OscString => &[0x07, 0x18, 0x1a, 0x1b],
+                    VState::OscString => osc_stop(&self.string),
                     VState::DcsPassthrough => &[0x18, 0x1a, 0x1b, 0x9c],
                     VState::SosPmApcString => &[0x18, 0x1a, 0x1b],
                     _ => &[],
@@ -779,6 +874,9 @@ mod tests {
                         i += n;
                         continue;
                     }
+                }
+                if before == VState::OscString && (b == b'\r' || b == b'\n') {
+                    before = self.maybe_cancel_cut_framer(before, i, &mut out);
                 }
                 if b == 0x1b {
                     began = i;
@@ -1256,7 +1354,22 @@ mod tests {
             at += take;
             n += 1;
         }
-        println!("skip fired on {} of {n} chunks", s.skips);
+            println!("skip fired on {} of {n} chunks", s.skips);
         assert!(s.skips * 10 >= n * 7, "{} of {n}", s.skips);
+    }
+
+    #[test]
+    fn cut_off_framer_header_is_cancelled_at_newline() {
+        let mut s = Scanner::default();
+        let bytes = b"\x1b]134;:%output 100\r\nlocal$ ";
+        let ev = s.scan_spans(bytes);
+        let cancel_at = ev.iter().find_map(|(a, b, o)| (*o == Osc::Held(crate::emu::Held::CancelString)).then_some((*a, *b)));
+        assert_eq!(cancel_at, Some((18, 18)));
+        assert_eq!(s.pending, None);
+        // A non-framer OSC with a newline inside is not cancelled early.
+        let mut s2 = Scanner::default();
+        let ev2 = s2.scan_spans(b"\x1b]7;file://host/\npath\x07");
+        assert!(ev2.iter().any(|(_, _, o)| matches!(o, Osc::Location(_))));
+        assert!(!ev2.iter().any(|(_, _, o)| *o == Osc::Held(crate::emu::Held::CancelString)));
     }
 }

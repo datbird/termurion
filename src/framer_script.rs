@@ -20,9 +20,9 @@ mod tests {
     #[test]
     fn framer_script_is_iterm2s() {
         let hex: String = Sha256::digest(FRAMER.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        assert!(hex.starts_with("9a21df2274adf6f0"), "{hex}");
+        assert!(hex.starts_with("bf9e2400e438279b"), "{hex}");
         assert_eq!(FRAMER.matches(SUB).count(), 1);
-        assert_eq!(FRAMER.lines().nth(47), Some("#{SUB}"));
+        assert_eq!(FRAMER.lines().nth(49), Some("#{SUB}"));
     }
 
     #[test]

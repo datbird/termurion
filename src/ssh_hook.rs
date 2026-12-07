@@ -2,13 +2,14 @@
 //! (across reads) and hands everything after it to the conductor parser until it unhooks.
 //! Bytes before the start and after the unhook go to the screen.
 
-use crate::conductor_parser::{Parser, Token, AUTOPOLL_PID, NOTIF_PID};
+use crate::conductor_parser::{FlowStamp, Parser, Token, AUTOPOLL_PID, NOTIF_PID};
+use crate::flow_control::{FlowLedger, FramerRecoveryRefusals, IT2_FLOW};
 use crate::side_channel::Reducer;
 use crate::ssh_recovery::Tree as RecoveryTree;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub const START: &[u8] = b"\x1bP2000p";
 
@@ -34,6 +35,8 @@ pub enum Out {
     Side { text: String, pid: i32, channel: i32, depth: i32 },
     /// The raw bytes of a depth 0, channel -1 block, for the coprocess (`VP:405`).
     Raw(Vec<u8>),
+    /// Flow-controlled main output (`bytes` decoded) finished drawing on screen at `depth`.
+    FlowExecuted { depth: i32, bytes: usize },
 }
 
 /// How many remote processes the hooks at one depth follow at once (F13). A remote can name
@@ -81,7 +84,6 @@ struct Level {
 /// What a whole hook tree shares. Each depth has its own budget, so hooks at one depth never
 /// refuse a shallower one: a cat'd file deep in a nested session cannot end the session
 /// around it. The root is the only hook at depth 0, so its budget is its own.
-#[derive(Default)]
 struct Tree {
     levels: [Level; LEVELS],
     /// The last hook serial given out (the root is 1).
@@ -89,6 +91,22 @@ struct Tree {
     /// Whether the pane is or was an ssh session, so an OSC 134 outside a parser may begin an
     /// in-band recovery (F27). Shared by the whole tree: a child hook made later has it too.
     recovery_ok: AtomicBool,
+    /// Arrival/execution timestamps shared with the pane's conductors (never locks ScreenCell).
+    ledger: Arc<FlowLedger>,
+    /// Connections abandoned with Disconnect whose late framer output must not trigger recovery.
+    refusals: Mutex<FramerRecoveryRefusals>,
+}
+
+impl Default for Tree {
+    fn default() -> Self {
+        Self {
+            levels: std::array::from_fn(|_| Level::default()),
+            serial: AtomicU64::new(0),
+            recovery_ok: AtomicBool::new(false),
+            ledger: Arc::new(FlowLedger::new()),
+            refusals: Mutex::new(FramerRecoveryRefusals::default()),
+        }
+    }
 }
 
 impl Tree {
@@ -233,6 +251,41 @@ impl Hook {
         Hook { ids: Some(next), ..Default::default() }
     }
 
+    /// A root hook sharing an externally constructed flow ledger.
+    pub fn with_ledger(ledger: Arc<FlowLedger>) -> Hook {
+        let mut tree = Tree::default();
+        tree.ledger = ledger;
+        let mut hook = Hook::default();
+        hook.charge.tree = Arc::new(tree);
+        hook
+    }
+
+    pub fn ledger(&self) -> &Arc<FlowLedger> {
+        &self.charge.tree.ledger
+    }
+
+    /// Refuses recovery and stale hooks for an abandoned connection and anything nested under it.
+    pub fn refuse_recovery(&self, parent_depth: i32, abandoned_client_ids: &[String]) {
+        self.charge.tree.refusals.lock().unwrap_or_else(|e| e.into_inner()).refuse(parent_depth, abandoned_client_ids);
+    }
+
+    pub fn clear_recovery_refusals(&self) {
+        self.charge.tree.refusals.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
+    pub fn is_recovery_refused(&self) -> bool {
+        self.charge.tree.refusals.lock().unwrap_or_else(|e| e.into_inner()).is_refused(self.depth - 1)
+    }
+
+    fn should_accept_hook(&self, client_unique_id: &str) -> bool {
+        self.charge
+            .tree
+            .refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .should_accept_hook(self.depth - 1, Some(client_unique_id))
+    }
+
     /// A hook at `depth`: what a child of a hook at `depth - 1` is.
     pub fn with_depth(depth: i32) -> Hook {
         let mut hook = Hook::default();
@@ -245,7 +298,14 @@ impl Hook {
     /// hook, in recovery mode, with a child for each pid the tree names.
     pub fn recovering(dcs_id: &str, tree: &RecoveryTree, depth: i32) -> Hook {
         let mut hook = Hook::with_depth(depth);
-        hook.recover(dcs_id, tree);
+        hook.recover(dcs_id, None, tree);
+        hook
+    }
+
+    /// Like `recovering`, also seeding `clientUniqueID` so abrupt-death EndSSH unhooks in Output.
+    pub fn recovering_with_client(dcs_id: &str, client_unique_id: &str, tree: &RecoveryTree, depth: i32) -> Hook {
+        let mut hook = Hook::with_depth(depth);
+        hook.recover(dcs_id, Some(client_unique_id), tree);
         hook
     }
 
@@ -254,27 +314,37 @@ impl Hook {
     pub fn start_conductor_recovery(&mut self, dcs_id: &str, tree: &RecoveryTree) {
         self.recovery = Recovery::None;
         self.held.clear();
-        self.recover(dcs_id, tree);
+        self.recover(dcs_id, None, tree);
+    }
+
+    /// `start_conductor_recovery`, also seeding `clientUniqueID`.
+    pub fn start_conductor_recovery_with_client(&mut self, dcs_id: &str, client_unique_id: &str, tree: &RecoveryTree) {
+        self.recovery = Recovery::None;
+        self.held.clear();
+        self.recover(dcs_id, Some(client_unique_id), tree);
     }
 
     /// reallyStartConductorRecoveryMode (`VP:497-518`). An empty tree does nothing; key 0 means
     /// this node needs no special parsing and the node under it takes its place; otherwise the
     /// node hooks in conductor recovery mode with a child hook per pid, each following its own
     /// subtree. A node past the depth cap or one whose depth another hook owns hooks nothing.
-    fn recover(&mut self, dcs_id: &str, tree: &RecoveryTree) {
+    fn recover(&mut self, dcs_id: &str, client_unique_id: Option<&str>, tree: &RecoveryTree) {
         self.drop_children();
         if tree.0.is_empty() {
             return;
         }
         if let Some((child_id, child_tree)) = tree.0.get(&0) {
-            self.recover(child_id, child_tree);
+            self.recover(child_id, None, child_tree);
             return;
         }
         if self.depth > MAX_DEPTH {
             return;
         }
         self.end_parser();
-        self.parser = Some(Parser::recovering(dcs_id));
+        self.parser = Some(match client_unique_id {
+            Some(id) => Parser::recovering_with_client(dcs_id, id),
+            None => Parser::recovering(dcs_id),
+        });
         if !self.claim() {
             self.parser = None;
             return;
@@ -284,7 +354,7 @@ impl Hook {
                 break;
             }
             if let Some(child) = self.children.get_mut(pid) {
-                child.hook.recover(child_id, child_tree);
+                child.hook.recover(child_id, None, child_tree);
             }
         }
     }
@@ -430,13 +500,47 @@ impl Hook {
     /// A `%output` block (`VP:181-275`): its data goes to the child parser of its pid (made
     /// on first use, at depth + 1), and what the child finds goes up. False when this depth
     /// may make no more children.
-    fn output(&mut self, pid: i32, channel: i32, data: Vec<u8>, out: &mut Vec<Out>) -> bool {
+    fn record_it2_arrival(&self, payload: &str, carrier_ms: Option<i64>) {
+        if !self.charge.tree.ledger.is_active(self.depth) {
+            return;
+        }
+        let mut parts = payload.split(' ');
+        let Some(_conn_id) = parts.next() else { return };
+        let Some(kind) = parts.next() else { return };
+        if kind != "data" {
+            return;
+        }
+        let Some(b64) = parts.next() else { return };
+        let Some(send_ms) = parts.next().and_then(|s| s.parse::<i64>().ok()) else { return };
+        let Some(flags) = parts.next().and_then(|s| s.parse::<i32>().ok()) else { return };
+        if parts.next().is_some() || b64.len() % 4 != 0 {
+            return;
+        }
+        let padding = if b64.ends_with("==") {
+            2
+        } else if b64.ends_with('=') {
+            1
+        } else {
+            0
+        };
+        let bytes = (b64.len() / 4).saturating_mul(3).saturating_sub(padding);
+        self.charge.tree.ledger.record_arrived(self.depth, IT2_FLOW, send_ms, bytes, flags, carrier_ms);
+    }
+
+    fn output(&mut self, pid: i32, channel: i32, data: Vec<u8>, flow: Option<FlowStamp>, out: &mut Vec<Out>) -> bool {
+        if let Some(stamp) = flow
+            && self.charge.tree.ledger.is_active(self.depth)
+        {
+            let flow_code = if channel == 3 { pid } else { 0 };
+            self.charge.tree.ledger.record_arrived(self.depth, flow_code, stamp.send_ms, data.len(), stamp.flags, stamp.carrier_ms);
+        }
         if !self.make_child(pid, channel) {
             return false;
         }
         let Some(child) = self.children.get_mut(&pid) else { return true };
+        let carrier = if channel == -1 { flow.map(|s| s.send_ms) } else { None };
         let mut pieces = Vec::new();
-        for o in child.hook.feed(&data) {
+        for o in child.hook.feed_with_carrier(&data, carrier) {
             match o {
                 Out::Screen(bytes) if channel == -1 => screen(out, &bytes),
                 Out::Screen(bytes) => pieces.extend(child.reducer.feed(&bytes)),
@@ -453,9 +557,13 @@ impl Hook {
         if pid == AUTOPOLL_PID || pid == NOTIF_PID {
             self.children.remove(&pid);
         }
+        let len = data.len();
         // Only depth 0 keeps the block for the coprocess.
         if self.depth == 0 && channel == -1 {
             out.push(Out::Raw(data));
+        }
+        if flow.is_some() && channel == -1 {
+            out.push(Out::FlowExecuted { depth: self.depth, bytes: len });
         }
         true
     }
@@ -490,12 +598,27 @@ impl Hook {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<Out> {
-        if self.held.is_empty() {
-            return self.feed_data(Cow::Borrowed(bytes));
+        self.feed_with_carrier(bytes, None)
+    }
+
+    pub fn feed_with_carrier(&mut self, bytes: &[u8], carrier_ms: Option<i64>) -> Vec<Out> {
+        let prev = self.parser.as_ref().and_then(|p| p.carrier_send_ms);
+        if let Some(parser) = &mut self.parser
+            && carrier_ms.is_some()
+        {
+            parser.carrier_send_ms = carrier_ms;
         }
-        let mut data = std::mem::take(&mut self.held);
-        data.extend_from_slice(bytes);
-        self.feed_data(Cow::Owned(data))
+        let res = if self.held.is_empty() {
+            self.feed_data(Cow::Borrowed(bytes), carrier_ms)
+        } else {
+            let mut data = std::mem::take(&mut self.held);
+            data.extend_from_slice(bytes);
+            self.feed_data(Cow::Owned(data), carrier_ms)
+        };
+        if let Some(parser) = &mut self.parser {
+            parser.carrier_send_ms = prev;
+        }
+        res
     }
 
     /// `feed` for a read the caller hands over: plain output comes back as the same allocation,
@@ -507,23 +630,33 @@ impl Hook {
         } else {
             data.extend_from_slice(&bytes);
         }
-        self.feed_data(Cow::Owned(data))
+        self.feed_data(Cow::Owned(data), None)
     }
 
-    fn feed_data(&mut self, mut data: Cow<[u8]>) -> Vec<Out> {
+    fn feed_data(&mut self, mut data: Cow<[u8]>, carrier_ms: Option<i64>) -> Vec<Out> {
         // Where the unread bytes begin: the start and the recovery lines are skipped over, not
         // drained out of the front.
         let mut at = 0;
         let mut out = Vec::new();
         loop {
             if let Some(parser) = &mut self.parser {
+                if carrier_ms.is_some() {
+                    parser.carrier_send_ms = carrier_ms;
+                }
                 let past_init = parser.past_init();
                 let fed = parser.feed(&data[at..]);
                 let pending = if fed.rest.is_some() { 0 } else { parser.pending_bytes() };
-                let hooked_now = !past_init && fed.tokens.iter().any(|t| matches!(t, Token::Init(_)));
-                if hooked_now && !self.claim() {
-                    // Another hook at this depth owns its conductor: this one hooks nothing,
-                    // and what its parser read is lost with it.
+                let init_uid = if !past_init {
+                    fed.tokens.iter().find_map(|t| if let Token::Init(init) = t { Some(init.unique_id.as_str()) } else { None })
+                } else {
+                    None
+                };
+                let hooked_now = init_uid.is_some();
+                if let Some(uid) = init_uid
+                    && (!self.should_accept_hook(uid) || !self.claim())
+                {
+                    // Refused (abandoned connection or another hook at this depth already owns):
+                    // hook nothing; what its parser read is lost with it.
                     self.end_parser();
                     match fed.rest {
                         None => break,
@@ -537,15 +670,19 @@ impl Hook {
                 // never read its init line: it has no conductor, and the error would fail the
                 // pane's existing one (a cat'd file can hold a broken DCS 2000p).
                 let owned = past_init || hooked_now;
-                let silent = owned && fed.rest.is_some() && !matches!(fed.tokens.last(), Some(Token::Unhook | Token::Error(_)));
+                let silent = owned && fed.rest.is_some() && !matches!(fed.tokens.last(), Some(Token::Unhook(_) | Token::Error(_)));
                 let mut capped = false;
                 for token in fed.tokens {
                     match token {
-                        Token::Output { pid, channel, data } => {
-                            if !self.output(pid, channel, data, &mut out) {
+                        Token::Output { pid, channel, data, flow } => {
+                            if !self.output(pid, channel, data, flow, &mut out) {
                                 capped = true;
                                 break;
                             }
+                        }
+                        Token::It2(payload) => {
+                            self.record_it2_arrival(&payload, carrier_ms);
+                            out.push(Out::Ssh(Token::It2(payload), self.depth));
                         }
                         Token::Terminate { pid, rc } => {
                             self.children.remove(&pid);
@@ -554,9 +691,9 @@ impl Hook {
                             }
                             out.push(Out::Ssh(Token::Terminate { pid, rc }, self.depth));
                         }
-                        Token::Unhook => {
+                        Token::Unhook(id) => {
                             self.drop_children();
-                            out.push(Out::Ssh(Token::Unhook, self.depth));
+                            out.push(Out::Ssh(Token::Unhook(id), self.depth));
                         }
                         token => out.push(Out::Ssh(token, self.depth)),
                     }
@@ -596,7 +733,7 @@ impl Hook {
             }
             // Past the depth cap nothing hooks: the bytes are plain output.
             let hooks = self.depth <= MAX_DEPTH;
-            let recovers = hooks && self.recovery_allowed();
+            let recovers = hooks && self.recovery_allowed() && !self.is_recovery_refused();
             let (start, osc) = find_triggers(&data[at..], hooks, recovers);
             match (start, osc) {
                 (Some(k), osc) if osc.is_none_or(|j| k < j) => {
@@ -677,7 +814,7 @@ impl Batch {
     /// Whether `out` is dropped: a conductor token or side channel piece from a refused depth.
     pub fn drops(&self, out: &Out) -> bool {
         let depth = match out {
-            Out::Ssh(_, depth) | Out::Side { depth, .. } => *depth,
+            Out::Ssh(_, depth) | Out::Side { depth, .. } | Out::FlowExecuted { depth, .. } => *depth,
             Out::Screen(_) | Out::Raw(_) => return false,
         };
         self.refused.is_some_and(|r| depth >= r)
@@ -800,16 +937,41 @@ mod tests {
                     // A parser that unhooks with no word of its own gets one here (F28), unless it
                     // never read its init line: it has no conductor, and the error would fail the
                     // pane's existing one (a cat'd file can hold a broken DCS 2000p).
+                    let init_uid = if !past_init {
+                        fed.tokens.iter().find_map(|t| if let Token::Init(init) = t { Some(init.unique_id.as_str()) } else { None })
+                    } else {
+                        None
+                    };
+                    let hooked_now = init_uid.is_some();
+                    if let Some(uid) = init_uid
+                        && (!self.should_accept_hook(uid) || !self.claim())
+                    {
+                        self.end_parser();
+                        match fed.rest {
+                            None => break,
+                            Some(rest) => {
+                                data = rest;
+                                continue;
+                            }
+                        }
+                    }
+                    // A parser that unhooks with no word of its own gets one here (F28), unless it
+                    // never read its init line: it has no conductor, and the error would fail the
+                    // pane's existing one (a cat'd file can hold a broken DCS 2000p).
                     let owned = past_init || hooked_now;
-                    let silent = owned && fed.rest.is_some() && !matches!(fed.tokens.last(), Some(Token::Unhook | Token::Error(_)));
+                    let silent = owned && fed.rest.is_some() && !matches!(fed.tokens.last(), Some(Token::Unhook(_) | Token::Error(_)));
                     let mut capped = false;
                     for token in fed.tokens {
                         match token {
-                            Token::Output { pid, channel, data } => {
-                                if !self.output(pid, channel, data, &mut out) {
+                            Token::Output { pid, channel, data, flow } => {
+                                if !self.output(pid, channel, data, flow, &mut out) {
                                     capped = true;
                                     break;
                                 }
+                            }
+                            Token::It2(payload) => {
+                                self.record_it2_arrival(&payload, None);
+                                out.push(Out::Ssh(Token::It2(payload), self.depth));
                             }
                             Token::Terminate { pid, rc } => {
                                 self.children.remove(&pid);
@@ -818,9 +980,9 @@ mod tests {
                                 }
                                 out.push(Out::Ssh(Token::Terminate { pid, rc }, self.depth));
                             }
-                            Token::Unhook => {
+                            Token::Unhook(id) => {
                                 self.drop_children();
-                                out.push(Out::Ssh(Token::Unhook, self.depth));
+                                out.push(Out::Ssh(Token::Unhook(id), self.depth));
                             }
                             token => out.push(Out::Ssh(token, self.depth)),
                         }
@@ -860,7 +1022,7 @@ mod tests {
                 }
                 // Past the depth cap nothing hooks: the bytes are plain output.
                 let hooks = self.depth <= MAX_DEPTH;
-                let recovers = hooks && self.recovery_allowed();
+                let recovers = hooks && self.recovery_allowed() && !self.is_recovery_refused();
                 let start = if hooks { data.windows(START.len()).position(|w| w == START) } else { None };
                 let osc = if recovers { data.windows(OSC134.len()).position(|w| w == OSC134) } else { None };
                 match (start, osc) {
@@ -1002,7 +1164,7 @@ mod tests {
         assert_eq!(h.feed(b"ond\x1b"), vec![]);
         assert_eq!(h.feed(b"\\"), vec![line("first\nsecond")]);
         assert_eq!(h.feed(b"\x1b]135;:end 1 0 r\x1b\\\x1b]135;:unh"), vec![end("1", 0, "r")]);
-        assert_eq!(h.feed(b"ook\x1b\\\x1bP20"), vec![ssh(Token::Unhook)]);
+        assert_eq!(h.feed(b"ook\x1b\\\x1bP20"), vec![ssh(Token::Unhook("D".into()))]);
         assert_eq!(h.feed(b"0"), vec![]);
         assert_eq!(h.feed(b"1"), vec![s(b"\x1bP2001")], "after the unhook the finder runs again");
     }
@@ -1071,14 +1233,14 @@ mod tests {
     #[test]
     fn unhook_follows_iterm2() {
         let mut h = hooked();
-        assert_eq!(h.feed(b"\x1b]135;:unhook\x1b\\$ "), vec![ssh(Token::Unhook), s(b"$ ")]);
+        assert_eq!(h.feed(b"\x1b]135;:unhook\x1b\\$ "), vec![ssh(Token::Unhook("D".into())), s(b"$ ")]);
         assert!(!h.active());
         let mut h = hooked();
         assert_eq!(h.feed(b"\x1b]135;:what\x1b\\x"), vec![lost(), s(b"x")], "an unknown word unhooks");
         assert!(!h.active());
         let mut h = hooked();
         let out = h.feed(b"\x1b]135;:unhook\x1b\\x\x1bP2000pnone 1 YQ== - Yg==\n");
-        assert_eq!(out, vec![ssh(Token::Unhook), s(b"x"), init("none", "1", "a", "b")]);
+        assert_eq!(out, vec![ssh(Token::Unhook("D".into())), s(b"x"), init("none", "1", "a", "b")]);
         assert!(h.active());
         let mut h = in_body();
         h.unhook();
@@ -1175,7 +1337,7 @@ mod tests {
         for size in 1..8 {
             assert_eq!(trickle(&mut hook(), stream, size), whole, "chunks of {size}");
         }
-        assert_eq!(tokens(&whole).last(), Some(&&Token::Unhook));
+        assert_eq!(tokens(&whole).last(), Some(&&Token::Unhook("D".into())));
     }
 
     /// Feeds a recording in chunks, joining screen output across reads.
@@ -1244,7 +1406,7 @@ mod tests {
         assert!(getshell[0].ends_with("using_passwd: not found"), "{getshell:?}");
         assert_eq!(getshell[1..], ["/bin/sh", "/home/user", ""]);
         assert!(matches!(t[2], Token::Line(_)) && matches!(t[3], Token::End { .. }));
-        assert_eq!(t[t.len() - 1], &Token::Unhook);
+        assert_eq!(t[t.len() - 1], &Token::Unhook("D".into()));
         assert!(matches!(out.last(), Some(Out::Screen(b)) if String::from_utf8_lossy(b).contains("hi\r\n")));
         assert!(lines(&all[1]).iter().any(|l| l.starts_with("Python 3.6.9")));
         let t = tokens(&all[2]);
@@ -1283,7 +1445,7 @@ mod tests {
         // `a_bad_init_leaves_the_conductor_alone`).
         assert_eq!(hook().feed(b"\x1bP2000pbad\nls"), vec![s(b"\nls")]);
         // A real unhook, and a parser error that already says why, add nothing.
-        assert_eq!(hooked().feed(&[osc135("unhook"), b"$ ".to_vec()].concat()), vec![ssh(Token::Unhook), s(b"$ ")]);
+        assert_eq!(hooked().feed(&[osc135("unhook"), b"$ ".to_vec()].concat()), vec![ssh(Token::Unhook("D".into())), s(b"$ ")]);
         let long = "7".repeat(crate::conductor_parser::MAX_ID + 1);
         let out = hooked().feed(&osc134(&format!("begin {long}")));
         assert_eq!(out, vec![ssh(Token::Error(crate::conductor_parser::ID_TOO_LONG.into()))]);
@@ -1302,7 +1464,7 @@ mod tests {
         for bytes in bad {
             // After a level 1 conductor let go, and while a nested hook is being read.
             let mut h = hooked();
-            assert_eq!(h.feed(&osc135("unhook")), vec![ssh(Token::Unhook)]);
+            assert_eq!(h.feed(&osc135("unhook")), vec![ssh(Token::Unhook("D".into()))]);
             let out = h.feed(bytes);
             assert!(out.iter().all(|o| matches!(o, Out::Screen(_))), "{out:?}");
             assert!(!h.active());
@@ -1388,7 +1550,7 @@ mod tests {
         h.feed(&output("9", 1, -1, 0, b"a"));
         h.feed(&output("10", 2, 1, 0, b"b"));
         assert_eq!(h.child_pids(), [1, 2]);
-        assert_eq!(h.feed(&osc135("unhook")), vec![ssh(Token::Unhook)]);
+        assert_eq!(h.feed(&osc135("unhook")), vec![ssh(Token::Unhook("D".into()))]);
         assert_eq!(h.child_pids(), Vec::<i32>::new());
         let mut h = hooked();
         h.feed(&output("11", 3, -1, 0, b"a"));
@@ -1554,17 +1716,18 @@ mod tests {
     fn a_refused_depth_drops_the_rest_of_its_batch() {
         let mut b = Batch::default();
         let side = |depth| Out::Side { text: "x".into(), pid: 1, channel: 1, depth };
-        assert!(!b.drops(&Out::Ssh(Token::Unhook, 3)));
+        let uh = || Token::Unhook("D".into());
+        assert!(!b.drops(&Out::Ssh(uh(), 3)));
         b.hooked(1, true);
-        assert!(!b.drops(&Out::Ssh(Token::Unhook, 3)));
+        assert!(!b.drops(&Out::Ssh(uh(), 3)));
         b.hooked(2, false);
-        assert!(b.drops(&Out::Ssh(Token::Line("l".into()), 2)) && b.drops(&Out::Ssh(Token::Unhook, 3)) && b.drops(&side(2)));
+        assert!(b.drops(&Out::Ssh(Token::Line("l".into()), 2)) && b.drops(&Out::Ssh(uh(), 3)) && b.drops(&side(2)));
         assert!(!b.drops(&Out::Ssh(Token::Line("l".into()), 1)) && !b.drops(&side(1)), "shallower ones go on");
         assert!(!b.drops(&s(b"x")) && !b.drops(&raw(b"x")), "output is output");
         b.hooked(1, false);
-        assert!(b.drops(&Out::Ssh(Token::Unhook, 1)), "the shallowest refusal counts");
+        assert!(b.drops(&Out::Ssh(uh(), 1)), "the shallowest refusal counts");
         b.hooked(0, true);
-        assert!(!b.drops(&Out::Ssh(Token::Unhook, 1)), "a new conductor above: nothing of the refused follows");
+        assert!(!b.drops(&Out::Ssh(uh(), 1)), "a new conductor above: nothing of the refused follows");
     }
 
     /// The depth of every error in `outs`, in order.
@@ -1642,7 +1805,7 @@ mod tests {
         // Nor when it tries again.
         assert_eq!(depths(&h.feed(&output("c", 6, -1, 0, &init_and_reply()))), Vec::<i32>::new());
         // Once pid 5 unhooks, the depth is free.
-        assert_eq!(h.feed(&output("d", 5, -1, 0, &osc135("unhook"))), vec![Out::Ssh(Token::Unhook, 1), raw(&osc135("unhook"))]);
+        assert_eq!(h.feed(&output("d", 5, -1, 0, &osc135("unhook"))), vec![Out::Ssh(Token::Unhook("D".into()), 1), raw(&osc135("unhook"))]);
         assert_eq!(depths(&h.feed(&output("e", 6, -1, 0, &init_and_reply()))), [1, 1, 1, 1]);
         // A side channel's hook never takes a depth from the one that frames.
         let mut h = hooked();
@@ -1888,5 +2051,40 @@ mod tests {
         let mut h = hook();
         assert_eq!(h.feed_vec(b"abc\x1bP20".to_vec()), vec![s(b"abc")]);
         assert_eq!(h.feed_vec(b"zz".to_vec()), vec![s(b"\x1bP20zz")]);
+    }
+
+    #[test]
+    fn flow_ledger_and_refusals_work_in_hook() {
+        use crate::flow_control::LedgerEvent;
+        use crate::ssh_fixtures::osc134;
+        let mut h = hooked();
+        h.ledger().activate(0, 1);
+        let mut frame = osc134("%output f1 10 -1 0 500 1");
+        frame.extend_from_slice(b"hello");
+        frame.extend(osc134("%end f1"));
+        let out = h.feed(&frame);
+        assert_eq!(out, vec![s(b"hello"), raw(b"hello"), Out::FlowExecuted { depth: 0, bytes: 5 }]);
+        let events = h.ledger().take_events(0);
+        assert!(matches!(
+            &events[..],
+            [LedgerEvent::Arrived { flow_code: 0, send_ms: 500, bytes: 5, flags: 1, carrier_ms: None, .. }]
+        ));
+        h.feed(&osc134("%it2 1 data aGk= 600 2"));
+        let events = h.ledger().take_events(0);
+        assert!(matches!(
+            &events[..],
+            [LedgerEvent::Arrived { flow_code: -1, send_ms: 600, bytes: 2, flags: 2, .. }]
+        ));
+
+        // Refused recovery draws stale OSC 134 instead of emitting BeginFramerRecovery.
+        let mut h = hook();
+        h.allow_recovery();
+        h.refuse_recovery(-1, &["abandoned-1".into()]);
+        assert_eq!(h.feed(&osc134("%output x 1 -1 0")), vec![s(&osc134("%output x 1 -1 0"))]);
+        // Stale hook carrying abandoned clientUniqueID is refused; a fresh one lifts the refusal.
+        assert_eq!(h.feed(b"\x1bP2000pnone abandoned-1 YQ== - Yg==\n\x1b]134;:%output 1 2 -1 0\x1b\\"), vec![]);
+        assert!(!h.active());
+        assert_eq!(h.feed(b"\x1bP2000pnone fresh-2 YQ== - Yg==\n"), vec![init("none", "fresh-2", "a", "b")]);
+        assert!(h.active());
     }
 }

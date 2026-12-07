@@ -89,8 +89,8 @@ impl App {
             if batch.drops(&out) {
                 continue;
             }
-            // Screen bytes and raw bytes change no menu; a conductor token can.
-            self.menus_dirty |= !matches!(out, Out::Screen(_) | Out::Raw(_));
+            // Screen bytes, raw bytes, and flow execution markers change no menu; a conductor token can.
+            self.menus_dirty |= !matches!(out, Out::Screen(_) | Out::Raw(_) | Out::FlowExecuted { .. });
             match out {
                 Out::Screen(bytes) => {
                     if let Some(p) = self.panes.get_mut(&pane) {
@@ -100,6 +100,14 @@ impl App {
                 }
                 // Only for the coprocess tee, which `Pane::hook_output` did at once.
                 Out::Raw(_) => {}
+                Out::FlowExecuted { depth, bytes } => {
+                    if let Some(p) = self.panes.get_mut(&pane) {
+                        p.ssh.flow_ledger.record_executed(depth, bytes);
+                        if let Some(c) = p.conductor.as_mut() {
+                            c.drain_flow_ledger();
+                        }
+                    }
+                }
                 Out::Side { text, pid, channel, depth } => {
                     if let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor.as_mut()) {
                         c.handle_side(&text, pid, channel, depth);
@@ -133,10 +141,10 @@ impl App {
                         break;
                     }
                 }
-                // Beyond iTerm2 (`PS:20172-20177` has no depth): see `unhook_conductor_at`.
-                Out::Ssh(Token::Unhook, depth) => {
+                // Beyond iTerm2 (`PS:20172-20177` has no depth): see `unhook_conductor_with_id_at`.
+                Out::Ssh(Token::Unhook(id), depth) => {
                     if let Some(p) = self.panes.get_mut(&pane) {
-                        p.unhook_conductor_at(depth);
+                        p.unhook_conductor_with_id_at(&id, depth);
                     }
                 }
                 Out::Ssh(token, depth) => {
@@ -148,7 +156,7 @@ impl App {
                         Token::Line(line) => c.handle_line(&line, depth),
                         Token::End { id: cmd, status, kind } => c.handle_end(&cmd, &kind, status, depth),
                         // Routed above by its depth.
-                        Token::Unhook => {}
+                        Token::Unhook(_) => {}
                         // Routed above by its depth.
                         Token::Error(_) => {}
                         Token::Terminate { pid, rc } => c.handle_terminate(pid, rc, depth),
@@ -177,7 +185,15 @@ impl App {
             Some(p) => (crate::ssh_config::from_profile(p), p.bool("Load Shell Integration Automatically")),
             None => (Default::default(), false),
         };
+        let flow_control_available = self.globals.bool("SshFlowControl");
+        let notify = self.notify.clone();
         let Some(p) = self.panes.get_mut(&pane) else { return false };
+        if !p.ssh.recovery_refusals.should_accept_hook(depth - 1, Some(&init.unique_id)) {
+            p.let_go_ssh_hook(depth);
+            return false;
+        }
+        p.ssh.flow_ledger.set_waker(Some(std::sync::Arc::new(move || notify())));
+        let flow_ledger = p.ssh.flow_ledger.clone();
         p.own_mut().append_banner(&hook_banner(&init.sshargs));
         let saved = p.own().ssh_saved();
         // resetForSSH: before the conductor starts, so its replies are not held behind setup.
@@ -195,7 +211,9 @@ impl App {
         p.note_ssh_cwd();
         let env = p.own().exfiltrated(None);
         let finder = crate::ssh_args::SshConfigs::load(&ssh_config_paths());
-        let setup = setup_for_hook(&init, local, &env, &cfg.environment_variables_to_copy, directory, inject, &finder);
+        let mut setup = setup_for_hook(&init, local, &env, &cfg.environment_variables_to_copy, directory, inject, &finder);
+        setup.flow_control_available = flow_control_available;
+        setup.flow_ledger = Some(flow_ledger);
         let prefix = uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase();
         let mut c = Conductor::new(setup, p.conductor.take(), &prefix);
         c.saved = Some(saved);

@@ -4729,6 +4729,13 @@ mod tests {
                 "Command used to set the `uname` variable.\nThe main use of this is to use in the AI prompt so the language model knows the operating system.".into(),
             ),
             (
+                "SshFlowControl",
+                "SSH Integration",
+                Kind::Bool,
+                Value::Boolean(true),
+                "Pace output from remote hosts.\nWith SSH Integration, Termurion tells the remote host how much output to send, so a program that prints a lot cannot fill the connection\u{2019}s buffers, and Control-C takes effect at once instead of after the buffered output. Takes effect for new connections.".into(),
+            ),
+            (
                 "AiModernModelPrefixes",
                 "Experimental Features",
                 Kind::String,

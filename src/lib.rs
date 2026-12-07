@@ -505,6 +505,7 @@ pub mod about_ui;
 pub mod url_open;
 pub mod link_scheme;
 pub mod ssh_recovery;
+pub mod flow_control;
 pub mod ssh_registry;
 pub mod ssh_page;
 pub mod ssh_procs;

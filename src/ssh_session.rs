@@ -66,8 +66,10 @@ impl Chain {
     }
 }
 
+const MAX_DISCONNECTED_IDS: usize = 64;
+
 /// A pane's SSH integration state.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct PaneSsh {
     /// While connecting (iTerm2's `_connectingSSH`): the typed input and pastes the pane wrote
     /// meanwhile, for the conductor to send (`_queuedConnectingSSH`). Terminal reports and
@@ -100,6 +102,35 @@ pub struct PaneSsh {
     /// The id of the outermost hop a root-level recovery replaced, which the recovered
     /// conductor takes (final review I2: it2ssh's EndSSH names that id).
     pub recovery_replaces: Option<String>,
+    /// Arrival/execution timestamps shared with this pane's `Hook` tree (never locks `ScreenCell`).
+    pub flow_ledger: std::sync::Arc<crate::flow_control::FlowLedger>,
+    /// IDs of connections ended via Disconnect/Abort whose `EndSSH` still needs `\x03\n`.
+    pub disconnected_ids: std::collections::VecDeque<String>,
+    /// DCS IDs of connections already let go so late unhooks cannot unhook an outer conductor.
+    pub let_go_dcs_ids: std::collections::VecDeque<String>,
+    /// Recovery/hook refusals after Disconnect/Abandon.
+    pub recovery_refusals: crate::flow_control::FramerRecoveryRefusals,
+}
+
+impl Default for PaneSsh {
+    fn default() -> Self {
+        Self {
+            connecting: None,
+            chain: Chain::default(),
+            profile_ssh: false,
+            initial_text_waits: false,
+            initial_directory: None,
+            cwd_seen: None,
+            jobs_dirty: false,
+            procs_due: None,
+            was_ssh: false,
+            recovery_replaces: None,
+            flow_ledger: std::sync::Arc::new(crate::flow_control::FlowLedger::new()),
+            disconnected_ids: std::collections::VecDeque::new(),
+            let_go_dcs_ids: std::collections::VecDeque::new(),
+            recovery_refusals: crate::flow_control::FramerRecoveryRefusals::default(),
+        }
+    }
 }
 
 impl PaneSsh {
@@ -136,6 +167,44 @@ impl PaneSsh {
         match self.chain.end(unique_id) {
             0 => None,
             count => Some(end_banner(count, self.chain.location())),
+        }
+    }
+
+    pub fn record_disconnected(&mut self, id: String) {
+        if id.is_empty() || self.disconnected_ids.iter().any(|s| s == &id) {
+            return;
+        }
+        if self.disconnected_ids.len() >= MAX_DISCONNECTED_IDS {
+            self.disconnected_ids.pop_front();
+        }
+        self.disconnected_ids.push_back(id);
+    }
+
+    pub fn take_disconnected(&mut self, id: &str) -> bool {
+        if let Some(i) = self.disconnected_ids.iter().position(|s| s == id) {
+            self.disconnected_ids.remove(i);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn record_let_go_dcs(&mut self, dcs_id: String) {
+        if dcs_id.is_empty() || self.let_go_dcs_ids.iter().any(|s| s == &dcs_id) {
+            return;
+        }
+        if self.let_go_dcs_ids.len() >= MAX_DISCONNECTED_IDS {
+            self.let_go_dcs_ids.pop_front();
+        }
+        self.let_go_dcs_ids.push_back(dcs_id);
+    }
+
+    pub fn take_let_go_dcs(&mut self, dcs_id: &str) -> bool {
+        if let Some(i) = self.let_go_dcs_ids.iter().position(|s| s == dcs_id) {
+            self.let_go_dcs_ids.remove(i);
+            true
+        } else {
+            false
         }
     }
 }

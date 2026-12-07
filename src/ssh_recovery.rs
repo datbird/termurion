@@ -74,6 +74,20 @@ pub fn chain_tree(links: &[(Option<i32>, String)]) -> Tree {
 }
 
 /// What the recovery lines have said so far (`RecoveryInfo`, `CD:1438-1466`).
+const PANES_MAX: usize = 1024;
+
+/// Parses `"<version> <clock>"`, the reply to `flow on` and the value of `recovery: flow`.
+pub fn flow_version_and_clock(reply: &str) -> Option<(u8, String)> {
+    let trimmed = reply.trim();
+    let (ver, clock) = trimmed.split_once(' ')?;
+    let version = ver.parse::<u8>().ok()?;
+    let clock = clock.split_whitespace().next()?;
+    if !(1..=2).contains(&version) || clock.is_empty() || clock.len() > 64 {
+        return None;
+    }
+    Some((version, clock.to_string()))
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RecoveryInfo {
     pub login: Option<i32>,
@@ -82,6 +96,8 @@ pub struct RecoveryInfo {
     pub bool_args: Option<String>,
     pub client_unique_id: Option<String>,
     pub version: Option<i32>,
+    pub flow: Option<String>,
+    pub panes: Vec<i32>,
 }
 
 impl RecoveryInfo {
@@ -106,6 +122,11 @@ impl RecoveryInfo {
             "sshargs" => self.sshargs = Some(value.to_string()),
             "boolArgs" => self.bool_args = Some(value.to_string()),
             "clientUniqueID" => self.client_unique_id = Some(value.to_string()),
+            "flow" => self.flow = Some(value.to_string()),
+            "pane" => match value.parse::<i32>() {
+                Ok(pid) if pid > 0 && self.panes.len() < PANES_MAX => self.panes.push(pid),
+                _ => return false,
+            },
             _ => return false,
         }
         true
@@ -121,6 +142,8 @@ impl RecoveryInfo {
             bool_args: self.bool_args.clone()?,
             client_unique_id: self.client_unique_id.clone()?,
             version: self.version.unwrap_or(1),
+            flow: self.flow.clone(),
+            panes: self.panes.clone(),
             parentage,
         })
     }
@@ -135,6 +158,8 @@ pub struct Finished {
     pub bool_args: String,
     pub client_unique_id: String,
     pub version: i32,
+    pub flow: Option<String>,
+    pub panes: Vec<i32>,
     /// The framed pid (0: not framing) and dcs id of each conductor above, outermost first.
     pub parentage: Vec<(i32, String)>,
 }
@@ -174,7 +199,7 @@ mod tests {
         assert_eq!(json, r#"{"100":["D0",{"200":["D1",{}]}]}"#);
         assert_eq!(serde_json::from_str::<Tree>(&json).unwrap(), two);
         // A finished recovery's tree: its parentage then the login.
-        let f = Finished { login: 4242, dcs_id: "D0".into(), sshargs: String::new(), bool_args: String::new(), client_unique_id: String::new(), version: 2, parentage: vec![(100, "P".into())] };
+        let f = Finished { login: 4242, dcs_id: "D0".into(), sshargs: String::new(), bool_args: String::new(), client_unique_id: String::new(), version: 2, flow: None, panes: vec![], parentage: vec![(100, "P".into())] };
         assert_eq!(f.tree(), t(vec![(100, "P", t(vec![(4242, "D0", Tree::default())]))]));
         // A parent that does not frame is key 0.
         let g = Finished { parentage: vec![(0, "P".into())], ..f };
@@ -220,5 +245,27 @@ mod tests {
         assert!(info.finished(vec![]).is_none());
         assert_eq!(RECOVERING, "Recovering ssh connection\u{2026}");
         assert_eq!(RECOVERED, "ssh connection recovered!");
+    }
+
+    #[test]
+    fn recovery_flow_and_panes_are_parsed() {
+        let mut info = RecoveryInfo::default();
+        assert!(info.set("login", "10"));
+        assert!(info.set("dcsID", "D0"));
+        assert!(info.set("sshargs", ""));
+        assert!(info.set("boolArgs", ""));
+        assert!(info.set("clientUniqueID", "C0"));
+        assert!(info.set("flow", "2 monotonic"));
+        assert!(info.set("pane", "101"));
+        assert!(info.set("pane", "102"));
+        assert!(!info.set("pane", "0"));
+        assert!(!info.set("pane", "-5"));
+        let f = info.finished(vec![]).unwrap();
+        assert_eq!(f.flow.as_deref(), Some("2 monotonic"));
+        assert_eq!(f.panes, vec![101, 102]);
+        assert_eq!(flow_version_and_clock("2 monotonic"), Some((2, "monotonic".into())));
+        assert_eq!(flow_version_and_clock("1 wall"), Some((1, "wall".into())));
+        assert_eq!(flow_version_and_clock("3 bad"), None);
+        assert_eq!(flow_version_and_clock("2"), None);
     }
 }

@@ -87,14 +87,24 @@ pub fn recovery(login: i32, keys: &[(&str, &str)], others: &[i32]) -> Vec<u8> {
     out
 }
 
-/// What `conductor::encode` plus `write`'s newline send for a framer command: each line
-/// base64, joined with "\n", cut into 128-character chunks with `\` after all but the last,
-/// joined with "\n", then "\n\n" (`CD:2871-2879`, `String+iTerm.swift:508-523`).
+/// What `conductor::encode` plus `write`'s newline send for a framer command: each argument
+/// base64 (`"="` when empty), each cut into 128-character chunks with `\` after all but its
+/// last chunk, joined with "\n", then "\n\n" (`CD:3665-3682`, `959856a7d`).
 pub fn framer_cmd(lines: &[&str]) -> Vec<u8> {
-    let text = lines.iter().map(|l| b64(l.as_bytes())).collect::<Vec<_>>().join("\n");
-    let pieces: Vec<&str> = text.as_bytes().chunks(128).map(|c| std::str::from_utf8(c).unwrap_or_default()).collect();
-    let last = pieces.len().saturating_sub(1);
-    let chunks: Vec<String> = pieces.iter().enumerate().map(|(i, p)| if i < last { format!("{p}\\") } else { p.to_string() }).collect();
+    let mut chunks = Vec::new();
+    for line in lines {
+        let enc = b64(line.as_bytes());
+        let text = if enc.is_empty() { "=" } else { enc.as_str() };
+        let pieces: Vec<&str> = text.as_bytes().chunks(128).map(|c| std::str::from_utf8(c).unwrap_or_default()).collect();
+        let last = pieces.len().saturating_sub(1);
+        for (i, p) in pieces.iter().enumerate() {
+            if i < last {
+                chunks.push(format!("{p}\\"));
+            } else {
+                chunks.push((*p).to_string());
+            }
+        }
+    }
     (chunks.join("\n") + "\n\n").into_bytes()
 }
 
@@ -126,9 +136,10 @@ mod tests {
         let cmd = framer_cmd(&refs);
         assert_eq!(cmd, (encode(&long, "") + "\n").into_bytes());
         let text = String::from_utf8(cmd).unwrap();
-        // Three chunks; the first holds the newline between the two base64 lines.
+        // arg 0 is 1 chunk; arg 1 (268 base64 bytes) is 3 chunks with 2 trailing backslashes.
         assert_eq!(text.lines().filter(|l| !l.is_empty()).count(), 4);
         assert_eq!(text.lines().filter(|l| l.ends_with('\\')).count(), 2);
+        assert_eq!(framer_cmd(&["login", ""]), b"bG9naW4=\n=\n\n");
         // A pre-framer command: the prefix in front of each chunk.
         let cd = Command::Cd("/tmp".into());
         let lines: Vec<String> = cd.string_value().split('\n').map(String::from).collect();

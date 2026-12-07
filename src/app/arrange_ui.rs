@@ -1064,9 +1064,12 @@ impl App {
     /// its callers apply the saved keys after it returns).
     fn restore_ssh_conductor(&mut self, id: PaneId, session: &Value) {
         let saved = saved_conductor(session);
+        let flow_control_available = self.globals.bool("SshFlowControl");
+        let notify = self.notify.clone();
         let Some(p) = self.panes.get_mut(&id) else { return };
+        p.ssh.flow_ledger.set_waker(Some(std::sync::Arc::new(move || notify())));
         if let Some((json, dcs_id, tree)) = saved {
-            p.restore_conductor(&json, &dcs_id, &tree);
+            p.restore_conductor_with_flow(&json, &dcs_id, &tree, flow_control_available);
         }
         // After the restore, which replaces the hook: only a pane a vouched hook made an ssh
         // session saved the flag (F27).

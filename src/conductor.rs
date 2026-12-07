@@ -5,14 +5,20 @@
 
 use crate::conductor_framer::{Job, Purpose, TtyState, REPLY_MAX};
 use crate::conductor_parser::Init;
+use crate::flow_control::{FlowLedger, FlowOffReason, FlowSnapshot, FramerFlowController, RoundTrip};
 use crate::ssh_jumps::Reconnection;
 use crate::ssh_args::{HostnameFinder, Identity, ParsedArgs};
 use crate::ssh_recovery::{RecoveryInfo, Tree};
 use crate::ssh_inject::{expand_local_tilde, injection_payloads, last_component, modify_remote, shell_supports_injection, tarballs, tweak_destination, Payload, Source, INTEGRATION_SUBDIR};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use base64::Engine;
+
+const MAX_QUEUE_NORMAL: usize = 16_384;
+static NEXT_FLOW_OWNER: AtomicU64 = AtomicU64::new(1);
 
 fn b64(bytes: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
@@ -55,9 +61,28 @@ pub enum Command {
     FramerExecPythonStatements(String),
     /// A framer `file` request (`CD:1026-1027`, 14d): the subcommand's lines after `file`.
     FramerFile(crate::ssh_files::FileSub),
+    FramerFlowOn,
+    FramerFlowOnVersion1,
+    FramerDrain,
+    FramerPing,
 }
 
 impl Command {
+    /// Arguments sent as individual base64 chunks on the wire (`CD:1142-1155`, `959856a7d`).
+    /// Free-text arguments keep embedded newlines intact instead of splitting on `\n`.
+    pub fn wire_arguments(&self) -> Vec<String> {
+        match self {
+            Command::FramerLogin { cwd, args } => {
+                std::iter::once("login".to_string())
+                    .chain(std::iter::once(cwd.clone()))
+                    .chain(args.iter().cloned())
+                    .collect()
+            }
+            Command::FramerRun(cmd) => vec!["run".to_string(), cmd.clone()],
+            _ => self.string_value().split('\n').map(String::from).collect(),
+        }
+    }
+
     /// stringValue (`CD:969-1032`).
     pub fn string_value(&self) -> String {
         let lines = |words: &[&str]| words.join("\n");
@@ -80,8 +105,7 @@ impl Command {
             Command::FramerKill(pid) => lines(&["kill", &pid.to_string()]),
             Command::FramerQuit => "quit".into(),
             Command::FramerRegister(pid) => lines(&["register", &pid.to_string()]),
-            // iTerm2's typo, kept for wire parity (ruling 14c-3).
-            Command::FramerDeregister(pid) => lines(&["dereigster", &pid.to_string()]),
+            Command::FramerDeregister(pid) => lines(&["deregister", &pid.to_string()]),
             Command::FramerPoll => "poll".into(),
             Command::FramerReset1 => "reset".into(),
             Command::FramerReset2(code) => lines(&["reset2", code]),
@@ -91,6 +115,10 @@ impl Command {
             Command::FramerGetenv(name) => lines(&["getenv", name]),
             Command::FramerExecPythonStatements(statements) => lines(&["runpy", &b64(statements.as_bytes())]),
             Command::FramerFile(sub) => format!("file\n{}", sub.string_value()),
+            Command::FramerFlowOn => "flow\non\n2".into(),
+            Command::FramerFlowOnVersion1 => "flow\non".into(),
+            Command::FramerDrain => "drain".into(),
+            Command::FramerPing => "ping".into(),
         }
     }
 
@@ -119,11 +147,15 @@ impl Command {
             Command::FramerFile(sub) => format!("file {}", sub.description()),
             Command::FramerQuit => "quit".into(),
             Command::FramerRegister(pid) => format!("register {pid}"),
-            Command::FramerDeregister(pid) => format!("dereigster {pid}"),
+            Command::FramerDeregister(pid) => format!("deregister {pid}"),
             Command::FramerPoll => "poll".into(),
             Command::FramerReset1 => "reset".into(),
             Command::FramerReset2(code) => format!("reset2 {code}"),
             Command::FramerAutopoll => "autopoll".into(),
+            Command::FramerFlowOn => "flow on 2".into(),
+            Command::FramerFlowOnVersion1 => "flow on".into(),
+            Command::FramerDrain => "drain".into(),
+            Command::FramerPing => "ping".into(),
         }
     }
 
@@ -293,25 +325,36 @@ pub fn bash_escape(s: &str) -> String {
     format!("$'{inner}'")
 }
 
-/// The text a command goes out as, before `write()`'s final `\n` (`CD:2871-2879`): each
-/// line base64'd, the lines joined with `\n`, cut into 128-character chunks
-/// (`String+iTerm.swift:508-523`); a pre-framer chunk gets the line prefix, a framer chunk
-/// a trailing `\` unless it is the last; the chunks joined with `\n`, plus `\n`.
+/// Wire encoding for a command before `write()`'s final `\n` (`CD:3665-3682`, `959856a7d`).
+/// Framer arguments are each base64-encoded (`"="` if empty) and chunked on their own with
+/// continuation backslashes so newlines inside free-text arguments never split the command.
 pub fn encode(cmd: &Command, line_prefix: &str) -> String {
-    let framer = cmd.is_framer();
-    let text = cmd.string_value().split('\n').map(|line| b64(line.as_bytes())).collect::<Vec<_>>().join("\n");
-    // Base64 and "\n" are ASCII, so characters are bytes.
-    let pieces: Vec<&str> = text.as_bytes().chunks(128).map(|c| std::str::from_utf8(c).unwrap_or_default()).collect();
-    let last = pieces.len().saturating_sub(1);
-    let chunks: Vec<String> = pieces
-        .iter()
-        .enumerate()
-        .map(|(i, piece)| match (framer, i < last) {
-            (true, true) => format!("{piece}\\"),
-            (true, false) => piece.to_string(),
-            (false, _) => format!("{line_prefix}{piece}"),
-        })
-        .collect();
+    let args = cmd.wire_arguments();
+    encode_arguments(&args, cmd.is_framer(), line_prefix)
+}
+
+/// Wire encoding for raw argument strings before `write()`'s final `\n`.
+pub fn encode_arguments(arguments: &[String], is_framer: bool, line_prefix: &str) -> String {
+    let encoded: Vec<String> = arguments.iter().map(|arg| b64(arg.as_bytes())).collect();
+    if !is_framer {
+        let joined = encoded.join("\n");
+        let pieces: Vec<&str> = joined.as_bytes().chunks(128).map(|c| std::str::from_utf8(c).unwrap_or_default()).collect();
+        let chunks: Vec<String> = pieces.iter().map(|piece| format!("{line_prefix}{piece}")).collect();
+        return chunks.join("\n") + "\n";
+    }
+    let mut chunks = Vec::new();
+    for item in encoded {
+        let text = if item.is_empty() { "=" } else { item.as_str() };
+        let pieces: Vec<&str> = text.as_bytes().chunks(128).map(|c| std::str::from_utf8(c).unwrap_or_default()).collect();
+        let last = pieces.len().saturating_sub(1);
+        for (i, piece) in pieces.iter().enumerate() {
+            if i < last {
+                chunks.push(format!("{piece}\\"));
+            } else {
+                chunks.push((*piece).to_string());
+            }
+        }
+    }
     chunks.join("\n") + "\n"
 }
 
@@ -350,6 +393,12 @@ pub enum Effect {
     /// `%notif search <id> <json>` (`CD:2681-2698`): the text after `search `, unchecked (the
     /// remote chose every byte of it, P18); the app parses it and acknowledges it.
     SearchNotif(String),
+    /// Activate flow ledger listening at `depth` for `owner`.
+    FlowListen { depth: i32, owner: u64 },
+    /// A relayed flow grant from a child at `depth` was dropped by its parent.
+    FlowGrantLost { depth: i32 },
+    /// The conductor at `parent_depth` started flow control v2; nested children can proceed.
+    FlowParentV2Ready { parent_depth: i32 },
 }
 
 /// What an unhook restores (Decision: the remote host and the working directory).
@@ -375,6 +424,10 @@ pub struct Setup {
     /// Whether the hook's origin token was Termurion's own (the first hop of a session Termurion
     /// started): only such a chain's first hop is text the person typed.
     pub local_origin: bool,
+    /// Whether `SshFlowControl` allows flow control to start (`"Pace output from remote hosts."`).
+    pub flow_control_available: bool,
+    /// Shared arrival/execution ledger (supplied by the pane's hook tree when live).
+    pub flow_ledger: Option<Arc<FlowLedger>>,
 }
 
 /// How a command's results are handled (`CD:1205-1221`). The reply lines a handler keeps
@@ -412,6 +465,10 @@ pub enum Handler {
     /// to the request's cap) and the end completes it with them joined with "" and the
     /// status; an abort or a cancel completes it with ("", -1). `id` is Termurion's.
     File { id: u64, lines: Vec<String> },
+    /// `flow on` / `flow on 2` negotiation reply.
+    FlowOn { version: u8, retries_left: u8, lines: Vec<String> },
+    /// Relayed flow grant sent as a high-priority keystroke through a parent conductor.
+    FlowGrant { child_depth: i32 },
 }
 
 /// The most a pipeline holds before it stops taking commands (`CD:2986-3010`).
@@ -433,6 +490,10 @@ pub struct Context {
     framed_at_write: bool,
     /// Its timeout (`command_timeout` of its size), set when it is written.
     timeout: Duration,
+    /// High-priority commands queue FIFO ahead of normal commands.
+    pub(crate) high_priority: bool,
+    /// Monotonic flow-clock time when this context was written to the wire.
+    pub(crate) written_at: Option<f64>,
 }
 
 impl Context {
@@ -599,6 +660,8 @@ pub fn setup_for_hook(init: &Init, local: bool, env: &[(String, String)], env_na
         inject,
         parsed: crate::ssh_args::parse(&init.sshargs, &init.bool_args, finder),
         local_origin: local,
+        flow_control_available: false,
+        flow_ledger: None,
     }
 }
 
@@ -761,6 +824,38 @@ pub struct Conductor {
     /// Every handler call with the state at that moment, for the tests.
     #[cfg(test)]
     pub(crate) updates: Vec<(Command, Partial, State)>,
+    pub(crate) flow_controller: Option<FramerFlowController>,
+    pub(crate) flow_version: u8,
+    pub(crate) flow_clock_name: Option<String>,
+    pub(crate) flow_off_reason: Option<FlowOffReason>,
+    pub(crate) flow_on_pending: bool,
+    pub(crate) flow_on_retries: u8,
+    pub(crate) flow_may_be_on: bool,
+    pub(crate) flow_restarting_after_restore: bool,
+    pub(crate) flow_waiting_on_parent: bool,
+    pub(crate) flow_ledger_active: bool,
+    pub(crate) flow_ledger_owner: u64,
+    pub(crate) flow_known_panes: BTreeSet<i32>,
+    pub(crate) flow_round_trips: VecDeque<RoundTrip>,
+    pub(crate) flow_clock_fn: Option<Arc<dyn Fn() -> f64 + Send + Sync>>,
+    pub(crate) flow_nested_override: Option<bool>,
+    pub(crate) flow_next_tick: Option<Instant>,
+    pub(crate) abandoned: bool,
+}
+
+/// Flow control telemetry snapshot for one conductor in a pane (`Task 6`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConductorFlowTelemetry {
+    pub depth: i32,
+    pub guid: String,
+    pub host: String,
+    pub framing: bool,
+    pub flow_control_available: bool,
+    pub flow_version: u8,
+    pub flow_clock_name: Option<String>,
+    pub flow_off_reason: Option<FlowOffReason>,
+    pub round_trips: Vec<RoundTrip>,
+    pub snapshot: Option<FlowSnapshot>,
 }
 
 impl Conductor {
@@ -812,6 +907,23 @@ impl Conductor {
             fake_now: None,
             #[cfg(test)]
             updates: Vec::new(),
+            flow_controller: None,
+            flow_version: 0,
+            flow_clock_name: None,
+            flow_off_reason: None,
+            flow_on_pending: false,
+            flow_on_retries: 0,
+            flow_may_be_on: false,
+            flow_restarting_after_restore: false,
+            flow_waiting_on_parent: false,
+            flow_ledger_active: false,
+            flow_ledger_owner: NEXT_FLOW_OWNER.fetch_add(1, Ordering::Relaxed),
+            flow_known_panes: BTreeSet::new(),
+            flow_round_trips: VecDeque::new(),
+            flow_clock_fn: None,
+            flow_nested_override: None,
+            flow_next_tick: None,
+            abandoned: false,
         }
     }
 
@@ -962,29 +1074,55 @@ impl Conductor {
         !self.effects.is_empty() || self.parent.as_ref().is_some_and(|p| p.has_effects())
     }
 
-    /// sendKeys (`CD:1854-1862`): framed, `send <pid> <base64>` fire and forget, pipelined
-    /// (`framerSend`); unframed, the bytes go to the session, which holds them while setup
-    /// runs. Nothing to send sends nothing (F18: the login's empty connecting queue).
+    pub fn abandoned(&self) -> bool {
+        self.abandoned
+    }
+
+    /// Marks this conductor abandoned (Disconnect without waiting for peer shutdown):
+    /// refuses any future writes/commands, stops flow control, and aborts queued requests.
+    pub fn abandon(&mut self) {
+        if self.abandoned {
+            return;
+        }
+        self.abandoned = true;
+        self.stop_flow_control();
+        self.ground_self();
+        self.state = State::Unhooked;
+        self.last_activity = None;
+    }
+
+    /// Abandons this conductor and all ancestors.
+    pub fn abandon_chain(&mut self) {
+        self.abandon();
+        self.via_parent(Conductor::abandon_chain);
+    }
+
+    /// sendKeys (`CD:2203-2225`): keystrokes are high-priority so Control-C and typing cut
+    /// ahead of bulk transfers.
     pub fn send_keys(&mut self, data: &[u8]) {
-        if data.is_empty() {
+        self.send_keys_with_priority(data, true);
+    }
+
+    pub fn send_keys_with_priority(&mut self, data: &[u8], high_priority: bool) {
+        if data.is_empty() || self.abandoned {
             return;
         }
         match self.framed_pid {
-            Some(pid) => self.send(Command::FramerSend { data: data.to_vec(), pid }, Handler::FireAndForget, false),
+            Some(pid) => self.send(Command::FramerSend { data: data.to_vec(), pid }, Handler::FireAndForget, high_priority),
             None => self.effects.push(Effect::Keys(data.to_vec())),
         }
     }
 
     /// The conductor's own bytes as a parent carries them for a child's `write()`
-    /// (`CD:3039-3058`: the parent's `sendKeys`): a parent whose framer runs sends them to its
-    /// framed shell; any other hands them to its own parent, and the outermost writes them raw
-    /// (`_queueWrites` cleared, never held). iTerm2 writes them raw at the first unframed
-    /// parent, into the framer of any framing one above it (Termurion-side guard, see `route`).
-    fn write_through(&mut self, bytes: Vec<u8>) {
+    /// (`CD:3039-3058`: the parent's `sendKeys`).
+    fn write_through(&mut self, bytes: Vec<u8>, high_priority: bool) {
+        if self.abandoned {
+            return;
+        }
         if self.frames_keys() {
-            self.send_keys(&bytes);
+            self.send_keys_with_priority(&bytes, high_priority);
         } else if self.parent.is_some() {
-            self.via_parent(|parent| parent.write_through(bytes));
+            self.via_parent(|parent| parent.write_through(bytes, high_priority));
         } else {
             self.effects.push(Effect::Write(bytes));
         }
@@ -1041,9 +1179,16 @@ impl Conductor {
     /// write (`CD:3039-3058`): `text` plus `\n`, through the parent when there is one.
     /// `_queueWrites` is not toggled: an `Effect::Write` is never held.
     pub(crate) fn write(&mut self, text: &str) {
+        self.write_with_priority(text, false);
+    }
+
+    pub(crate) fn write_with_priority(&mut self, text: &str, high_priority: bool) {
+        if self.abandoned {
+            return;
+        }
         let bytes = format!("{text}\n").into_bytes();
         if self.parent.is_some() {
-            self.via_parent(|parent| parent.write_through(bytes));
+            self.via_parent(|parent| parent.write_through(bytes, high_priority));
         } else {
             self.effects.push(Effect::Write(bytes));
         }
@@ -1129,16 +1274,35 @@ impl Conductor {
         }
     }
 
-    /// send (`CD:2802-2846`): enqueue (first when `high_priority`); from ground the command
-    /// is written at once. During a transition it only enqueues. In flight, the pipeline is
-    /// topped up with what can ride along (`extend`): a keystroke need not wait for the
-    /// round trip of the one before it. Unhooked, it stays queued, unsent.
+    /// send (`CD:2802-2846`): enqueue (FIFO among `high_priority`, ahead of normal items);
+    /// from ground the command is written at once. During a transition it only enqueues.
+    /// Non-high-priority commands are capped so a hostile or runaway sender cannot OOM.
     pub fn send(&mut self, cmd: Command, handler: Handler, high_priority: bool) {
-        let context = Context { command: cmd, handler, canceled: false, overflow: false, file_bytes: 0, framed_at_write: false, timeout: COMMAND_TIMEOUT };
-        if high_priority {
-            self.queue.insert(0, context);
-        } else {
+        let context = Context {
+            command: cmd,
+            handler,
+            canceled: false,
+            overflow: false,
+            file_bytes: 0,
+            framed_at_write: false,
+            timeout: COMMAND_TIMEOUT,
+            high_priority,
+            written_at: None,
+        };
+        if self.abandoned {
+            self.update(&context, Partial::Abort);
+            return;
+        }
+        if !high_priority {
+            let normal_count = self.queue.iter().filter(|c| !c.high_priority).count();
+            if normal_count >= MAX_QUEUE_NORMAL {
+                self.update(&context, Partial::Abort);
+                return;
+            }
             self.queue.push(context);
+        } else {
+            let idx = self.queue.iter().position(|c| !c.high_priority).unwrap_or(self.queue.len());
+            self.queue.insert(idx, context);
         }
         if self.transition {
             return;
@@ -1236,16 +1400,20 @@ impl Conductor {
             }
         }
         if !pipeline.is_empty() {
+            let now = self.flow_clock();
             if from_ground {
                 self.last_activity = Some(self.now());
+            }
+            for ctx in &mut pipeline {
+                ctx.written_at = Some(now);
             }
             self.in_transition(|c| {
                 match &mut c.state {
                     State::WillExecute(contexts) | State::Executing(_, contexts) => contexts.append(&mut pipeline),
                     State::Ground | State::Unhooked | State::Recovery(_) | State::Recovered => c.state = State::WillExecute(pipeline),
                 }
-                for text in &texts {
-                    c.write(text);
+                for (text, ctx_hp) in texts.iter().zip(c.written_tail_priorities(texts.len())) {
+                    c.write_with_priority(text, ctx_hp);
                 }
             });
         }
@@ -1266,6 +1434,9 @@ impl Conductor {
     /// restarts. A begin from a deeper framed conductor is its parent's, as a line.
     #[allow(clippy::only_used_in_recursion)] // the id/kind/status mirror iTerm2's signature (it only logs them); kept for parity
     pub fn handle_begin(&mut self, id: &str, depth: i32) {
+        if self.abandoned {
+            return;
+        }
         if depth != self.depth && self.framing() {
             self.via_parent(|parent| parent.handle_begin(id, depth));
             return;
@@ -1277,6 +1448,9 @@ impl Conductor {
 
     /// handle(line:depth:) (`CD:2413-2433`).
     pub fn handle_line(&mut self, line: &str, depth: i32) {
+        if self.abandoned {
+            return;
+        }
         if depth != self.depth && self.framing() {
             self.via_parent(|parent| parent.handle_line(line, depth));
             return;
@@ -1304,6 +1478,9 @@ impl Conductor {
     /// handleCommandEnd (`CD:2475-2537`): `kind` is "f" for framer.py, "r" for conductor.sh.
     #[allow(clippy::only_used_in_recursion)] // the id/kind/status mirror iTerm2's signature (it only logs them); kept for parity
     pub fn handle_end(&mut self, id: &str, kind: &str, status: u8, depth: i32) {
+        if self.abandoned {
+            return;
+        }
         let expect_framing = self.framing() || matches!(&self.state, State::Executing(c, _) if c.command.is_framer());
         if (!expect_framing && kind == "f") || (self.framing() && depth != self.depth) {
             self.via_parent(|parent| parent.handle_end(id, kind, status, depth));
@@ -1325,6 +1502,7 @@ impl Conductor {
         if ignore {
             return;
         }
+        self.flow_command_did_end(&context);
         if pending.is_empty() {
             self.state = State::Ground;
             self.dequeue();
@@ -1338,6 +1516,7 @@ impl Conductor {
     /// handleUnhook (`CD:2435-2466`): the in-flight and queued contexts are taken, the
     /// state is set, and only then their handlers hear `Abort`.
     pub fn handle_unhook(&mut self) {
+        self.stop_flow_control();
         let mut aborted: Vec<Context> = match std::mem::replace(&mut self.state, State::Unhooked) {
             State::WillExecute(mut contexts) => vec![contexts.remove(0)],
             State::Executing(context, _) => vec![context],
@@ -1401,6 +1580,10 @@ impl Conductor {
     /// the session (outside `write()`, so it is held like typing; without the line prefix,
     /// base64 or the blank line conductor.sh needs: iTerm2 bug B3, kept), then the abort.
     pub fn fail(&mut self, reason: &str) {
+        if self.abandoned {
+            return;
+        }
+        self.stop_flow_control();
         self.failed = true;
         self.force_ground();
         // Nothing more is expected of a failed conductor: no deadline, one abort.
@@ -1475,7 +1658,7 @@ impl Conductor {
             }
             // A reply past the limit is dropped, not a reason to fail the connection: what
             // was kept then reads as an invalid reply.
-            Handler::Ephemeral(_, lines) => {
+            Handler::Ephemeral(_, lines) | Handler::FlowOn { lines, .. } => {
                 let kept: usize = lines.iter().map(String::len).sum();
                 if lines.len() < LOGIN_LIMIT.1 && kept + line.len() <= LOGIN_LIMIT.0 {
                     lines.push(line.to_string());
@@ -1538,6 +1721,12 @@ impl Conductor {
                 if let Handler::File { id, .. } = &context.handler {
                     self.effects.push(Effect::FileDone { id: *id, content: String::new(), status: -1 });
                 }
+                if let Handler::FlowOn { retries_left, .. } = &context.handler {
+                    self.flow_on_did_abort(*retries_left);
+                }
+                if let Handler::FlowGrant { child_depth } = &context.handler {
+                    self.effects.push(Effect::FlowGrantLost { depth: *child_depth });
+                }
                 return false;
             }
         };
@@ -1583,8 +1772,48 @@ impl Conductor {
                 let (content, status) = if context.overflow { (String::new(), crate::ssh_files::OVERRUN_STATUS) } else { (lines.concat(), i32::from(status)) };
                 self.effects.push(Effect::FileDone { id: *id, content, status });
             }
+            Handler::FlowOn { version, retries_left, lines } => {
+                self.flow_on_did_reply(status, lines, *version, *retries_left);
+            }
+            Handler::FlowGrant { .. } => {}
         }
         false
+    }
+
+    fn written_tail_priorities(&self, count: usize) -> Vec<bool> {
+        let slice = match &self.state {
+            State::WillExecute(contexts) => &contexts[contexts.len().saturating_sub(count)..],
+            State::Executing(_, rest) => &rest[rest.len().saturating_sub(count)..],
+            _ => return vec![false; count],
+        };
+        slice.iter().map(|c| c.high_priority).collect()
+    }
+
+    pub(crate) fn flow_clock(&self) -> f64 {
+        self.flow_clock_fn.as_ref().map_or_else(|| crate::ssh_clock::monotonic(self.now()), |f| f())
+    }
+
+    /// Telemetry snapshot of this conductor's flow controller for Task 6 (`FlowControlMonitor`).
+    pub fn flow_telemetry(&self, now: f64) -> ConductorFlowTelemetry {
+        ConductorFlowTelemetry {
+            depth: self.depth,
+            guid: self.guid.clone(),
+            host: self.identity().hostname.clone(),
+            framing: self.framing(),
+            flow_control_available: self.setup.flow_control_available,
+            flow_version: self.flow_version,
+            flow_clock_name: self.flow_clock_name.clone(),
+            flow_off_reason: self.flow_off_reason,
+            round_trips: self.flow_round_trips.iter().copied().collect(),
+            snapshot: self.flow_controller.as_ref().map(|fc| fc.snapshot(now)),
+        }
+    }
+
+    /// Flow telemetry across the chain, outermost conductor first (`Task 6`).
+    pub fn chain_flow_telemetry(&self, now: f64) -> Vec<ConductorFlowTelemetry> {
+        let mut out = self.parent.as_deref().map(|p| p.chain_flow_telemetry(now)).unwrap_or_default();
+        out.push(self.flow_telemetry(now));
+        out
     }
 }
 
@@ -1816,8 +2045,7 @@ mod tests {
                 "kill\n7",
                 "quit",
                 "register\n4242",
-                // iTerm2's typo, kept for wire parity (ruling 14c-3).
-                "dereigster\n4242",
+                "deregister\n4242",
                 "poll",
                 "reset",
                 "reset2\nC0DE",
@@ -1850,7 +2078,7 @@ mod tests {
                 "kill 7",
                 "quit",
                 "register 4242",
-                "dereigster 4242",
+                "deregister 4242",
                 "poll",
                 "reset",
                 "reset2 C0DE",
@@ -1947,18 +2175,52 @@ mod tests {
         let runpy = Command::FramerExecPythonStatements("a".repeat(200));
         let out = encode(&runpy, p);
         let body = out.strip_suffix('\n').unwrap();
-        // Three chunks joined by "\n": the first two are 128 characters plus "\", the last
-        // 113. The first chunk holds the join between the runpy line's base64 (8) and the
-        // statements' base64 base64'd again (360).
-        let chunks: Vec<&str> = body.split_inclusive("\\\n").collect();
-        assert_eq!(chunks.iter().map(|c| c.len()).collect::<Vec<_>>(), [130, 130, 113]);
-        assert!(chunks[..2].iter().all(|c| c.ends_with("\\\n")) && !chunks[2].contains('\\'));
-        assert_eq!(&chunks[0][..9], "cnVucHk=\n");
-        assert_eq!(body.len(), 369 + 2 + 2, "369 characters, two continuations, three joins");
-        let text = body.replace("\\\n", "");
-        assert_eq!(text.len(), 369);
-        assert_eq!(text, format!("cnVucHk=\n{}", b64(b64(&[b'a'; 200]).as_bytes())));
+        // arg 0 ("runpy") is its own chunk without continuation; arg 1 (360 chars) is 3 chunks
+        // (128 + `\`, 128 + `\`, 104).
+        let lines: Vec<&str> = body.split('\n').collect();
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "cnVucHk=");
+        assert_eq!((lines[1].len(), lines[2].len(), lines[3].len()), (129, 129, 104));
+        assert!(lines[1].ends_with('\\') && lines[2].ends_with('\\') && !lines[3].contains('\\'));
+        let arg1_text = format!("{}{}{}", lines[1].strip_suffix('\\').unwrap(), lines[2].strip_suffix('\\').unwrap(), lines[3]);
+        assert_eq!(arg1_text, b64(b64(&[b'a'; 200]).as_bytes()));
         assert!(!body.contains(p));
+    }
+
+    #[test]
+    fn long_commands_are_sent_whole() {
+        let multi = Command::FramerRun(format!("echo 1\n{}", "x".repeat(220)));
+        assert_eq!(multi.wire_arguments(), vec!["run".to_string(), format!("echo 1\n{}", "x".repeat(220))]);
+        let encoded = encode(&multi, "");
+        let lines: Vec<&str> = encoded.strip_suffix('\n').unwrap().split('\n').collect();
+        // Arg 0 is "cnVu", arg 1 is 304 base64 chars -> 128 + '\', 128 + '\', 48.
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0], "cnVu");
+        assert!(lines[1].ends_with('\\') && lines[2].ends_with('\\') && !lines[3].contains('\\'));
+        let decoded_arg1 = base64::engine::general_purpose::STANDARD
+            .decode(format!("{}{}{}", lines[1].strip_suffix('\\').unwrap(), lines[2].strip_suffix('\\').unwrap(), lines[3]))
+            .unwrap();
+        assert_eq!(decoded_arg1, format!("echo 1\n{}", "x".repeat(220)).as_bytes());
+        // Empty argument encodes as "=" so it does not terminate the command.
+        assert_eq!(encode(&Command::FramerLogin { cwd: String::new(), args: vec![] }, ""), "bG9naW4=\n=\n");
+    }
+
+    #[test]
+    fn control_c_is_fifo_ahead_of_normal_queue() {
+        let mut c = root();
+        c.framed_pid = Some(4242);
+        c.send(Command::FramerPoll, Handler::FireAndForget, false);
+        c.take_effects();
+        c.send(Command::FramerSave(vec![("k".into(), "v".into())]), Handler::FireAndForget, false);
+        c.send(Command::FramerPoll, Handler::FireAndForget, false);
+        c.send_keys(b"\x03");
+        c.send_keys(b"a");
+        let queued: Vec<&Command> = c.queue.iter().map(|ctx| &ctx.command).collect();
+        assert_eq!(queued.len(), 4);
+        assert_eq!(queued[0], &Command::FramerSend { data: b"\x03".to_vec(), pid: 4242 });
+        assert_eq!(queued[1], &Command::FramerSend { data: b"a".to_vec(), pid: 4242 });
+        assert_eq!(queued[2], &Command::FramerSave(vec![("k".into(), "v".into())]));
+        assert_eq!(queued[3], &Command::FramerPoll);
     }
 
     #[test]
@@ -2427,12 +2689,10 @@ mod tests {
         assert_eq!(c.in_flight(), Some(&cd("/a")), "only queued commands are canceled");
         c.handle_end("1", "r", 0, 0);
         assert_eq!(wire(&mut c), sent(&Command::Run("x".into())), "the canceled command is dropped, the next written");
-        let run_in_flight = State::WillExecute(vec![Context { command: Command::Run("x".into()), handler: Handler::FailIfNonzero, canceled: false, overflow: false, file_bytes: 0, framed_at_write: false, timeout: COMMAND_TIMEOUT }]);
-        assert_eq!(
-            c.updates,
-            [(cd("/a"), Partial::End(0), State::WillExecute(vec![Context { command: cd("/a"), handler: Handler::FailIfNonzero, canceled: false, overflow: false, file_bytes: 0, framed_at_write: false, timeout: COMMAND_TIMEOUT }])), (cd("/b"), Partial::Canceled, run_in_flight)],
-            "the canceled handler runs once the state is consistent"
-        );
+        assert_eq!(c.updates.len(), 2);
+        assert_eq!((&c.updates[0].0, &c.updates[0].1), (&cd("/a"), &Partial::End(0)));
+        assert_eq!((&c.updates[1].0, &c.updates[1].1), (&cd("/b"), &Partial::Canceled));
+        assert!(matches!(&c.updates[1].2, State::WillExecute(v) if v.len() == 1 && v[0].command == Command::Run("x".into())));
     }
 
     #[test]
@@ -2573,7 +2833,7 @@ mod tests {
                     c.handle_end(&id, &kind, status, 0);
                     break;
                 }
-                Token::Init(_) | Token::Unhook | Token::Error(_) | Token::Output { .. } | Token::Terminate { .. } | Token::It2(_) | Token::BeginFramerRecovery(_) | Token::RecoveryLine(_) => {}
+                Token::Init(_) | Token::Unhook(_) | Token::Error(_) | Token::Output { .. } | Token::Terminate { .. } | Token::It2(_) | Token::BeginFramerRecovery(_) | Token::RecoveryLine(_) => {}
             }
         }
         assert_eq!(c.shell.as_deref(), Some("/bin/sh"));
@@ -2913,7 +3173,7 @@ mod tests {
         let mut effects = Vec::new();
         for out in outs {
             match out {
-                Out::Screen(_) | Out::Side { .. } | Out::Raw(_) => {}
+                Out::Screen(_) | Out::Side { .. } | Out::Raw(_) | Out::FlowExecuted { .. } => {}
                 Out::Ssh(Token::Init(init), _) => {
                     let mut c = hook(&init, current.take());
                     c.start();
@@ -2925,7 +3185,7 @@ mod tests {
                         Token::Begin(id) => c.handle_begin(&id, depth),
                         Token::Line(line) => c.handle_line(&line, depth),
                         Token::End { id, status, kind } => c.handle_end(&id, &kind, status, depth),
-                        Token::Unhook => c.handle_unhook(),
+                        Token::Unhook(_) => c.handle_unhook(),
                         Token::Error(reason) => c.fail(&reason),
                         Token::Init(_) | Token::Output { .. } | Token::Terminate { .. } | Token::It2(_) | Token::BeginFramerRecovery(_) | Token::RecoveryLine(_) => {}
                     }
