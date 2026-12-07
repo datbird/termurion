@@ -24,11 +24,7 @@ const DRAIN: Duration = Duration::from_millis(100);
 
 /// Whether `path` is a local absolute Unix path suitable for git operations.
 pub fn local_path_ok(path: &str) -> bool {
-    path.starts_with('/')
-        && !path.contains('\0')
-        && !crate::prompted::network_path(path)
-        && !crate::platform::files::is_auto_mount(path)
-        && !crate::scripts::is_device_name(Path::new(path))
+    super::paths::local_path_ok(path)
 }
 
 /// Process-group git runner for Linux and macOS.

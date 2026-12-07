@@ -66,6 +66,8 @@ winresource = "0.1"
 libc = "0.2"
 # System-wide hotkeys: Carbon hot keys on macOS, an X11 key grab on Linux (src/platform/unix/global_keys.rs).
 global-hotkey = "0.9.0"
+# Legacy code-page decoding and encoding on Unix (src/encoding.rs).
+encoding_rs = "0.8"
 
 # Wayland sessions get the clipboard and the primary selection through the data-control protocol.
 [target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]

@@ -62,6 +62,11 @@ pub fn local_path(reported: &str) -> Option<PathBuf> {
     imp::local_path(reported)
 }
 
+/// Whether `path` is a local absolute path safe to probe or pass to git.
+pub fn local_path_ok(path: &str) -> bool {
+    imp::local_path_ok(path)
+}
+
 /// A directory a Windows program reported, as a Windows path ("/C:/x" or "C:\\x"), and nothing else.
 /// Where a remote host's folder must never be mistaken for one of this machine's: an ssh pane
 /// reports its own paths, so on Unix, where every absolute path is local, none of them is. None

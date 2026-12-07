@@ -127,14 +127,11 @@ pub fn set_profile_decision(prevent: Option<bool>) -> Decision {
     }
 }
 
-/// A path from a program that Termurion may touch: a local absolute path (`C:\...`). Network
-/// and device paths (`\\server\share`, `//host`, `/\host`, `\\?\`, `\??\UNC\`) are
-/// refused before any file is opened, since opening one sends the user's Windows
-/// credentials to that server. Only a drive letter start passes, so every `network_path`
-/// spelling fails here too.
+/// A path from a program that Termurion may touch: a local absolute path (`C:\...` on Windows,
+/// `/...` on Unix). Network and device paths (`\\server\share`, `//host`, `/\host`, `\\?\`,
+/// `\??\UNC\`, `/net`, `/Network`) are refused before any file is opened.
 pub fn local_path_ok(path: &str) -> bool {
-    let b = path.as_bytes();
-    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && !network_path(path)
+    crate::platform::paths::local_path_ok(path)
 }
 
 /// A path Windows would open on another computer or as a device: two leading separators
@@ -587,15 +584,27 @@ mod tests {
 
     #[test]
     fn network_paths_are_refused() {
-        assert!(local_path_ok("C:\\Users\\me\\bg.png"));
-        assert!(local_path_ok("d:/pics/x.jpg"));
+        if crate::platform::IS_WINDOWS {
+            assert!(local_path_ok("C:\\Users\\me\\bg.png"));
+            assert!(local_path_ok("d:/pics/x.jpg"));
+            assert!(!local_path_ok("\\rooted-no-drive.png"));
+            assert!(!local_path_ok("C:relative.png"));
+            assert!(!local_path_ok("/rooted"));
+            assert!(valid("Background Image Location", &serde_json::json!("C:\\x.png")).is_some());
+        } else {
+            assert!(local_path_ok("/home/me/bg.png"));
+            assert!(!local_path_ok("C:\\Users\\me\\bg.png"));
+            assert!(!local_path_ok("d:/pics/x.jpg"));
+            assert!(!local_path_ok("/tmp/NUL"));
+            assert!(!local_path_ok("/tmp/a\0b"));
+            assert!(valid("Background Image Location", &serde_json::json!("/home/me/x.png")).is_some());
+        }
         assert!(!local_path_ok("\\\\attacker.example\\s\\x.png"));
         assert!(!local_path_ok("//attacker.example/s/x.png"));
         assert!(!local_path_ok("\\\\?\\C:\\x.png"));
         assert!(!local_path_ok("\\\\.\\pipe\\x"));
         assert!(!local_path_ok("relative\\x.png"));
-        assert!(!local_path_ok("\\rooted-no-drive.png"));
-        assert!(!local_path_ok("C:relative.png"));
+        assert!(!local_path_ok("relative/x.png"));
         for p in ["/\\host\\s\\x", "\\/host/s/x", "\\??\\UNC\\host\\s", "\\\\?\\UNC\\host\\s", "\\\\.\\pipe\\x", "//host"] {
             assert!(!local_path_ok(p), "{p}");
             assert!(network_path(p), "{p}");
@@ -606,7 +615,6 @@ mod tests {
         let unc = serde_json::json!("\\\\attacker\\s\\x.png");
         assert_eq!(valid("Background Image Location", &unc), None);
         assert_eq!(valid("Background Image Folder Location", &unc), None);
-        assert!(valid("Background Image Location", &serde_json::json!("C:\\x.png")).is_some());
         assert!(crate::bgimage::load(std::path::Path::new("\\\\127.0.0.1\\nope\\x.png")).is_none());
     }
 
@@ -647,11 +655,12 @@ mod tests {
     /// A program (OSC 1337 SetProfileProperty) never sets a network start folder.
     #[test]
     fn a_program_cannot_set_a_network_start_folder() {
+        let ok_path = if crate::platform::IS_WINDOWS { "D:\\ok" } else { "/tmp/ok" };
         for key in crate::start_dir::PATH_KEYS {
             for bad in [" \\\\evil\\share", "//evil/s", "\"\\\\evil\\s\""] {
                 assert_eq!(valid(key, &serde_json::json!(bad)), None, "{key} {bad:?}");
             }
-            assert!(valid(key, &serde_json::json!("D:\\ok")).is_some(), "{key}");
+            assert!(valid(key, &serde_json::json!(ok_path)).is_some(), "{key}");
         }
     }
 

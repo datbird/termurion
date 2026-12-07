@@ -38,3 +38,9 @@ pub fn local_path(reported: &str) -> Option<std::path::PathBuf> {
     let b = s.as_bytes();
     (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':').then(|| std::path::PathBuf::from(s.replace('/', "\\")))
 }
+
+/// Whether `path` is a local absolute Windows drive path (`C:\...` or `C:/...`), not a network or device path.
+pub fn local_path_ok(path: &str) -> bool {
+    let b = path.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && !crate::prompted::network_path(path)
+}

@@ -71,6 +71,15 @@ pub fn local_path(reported: &str) -> Option<PathBuf> {
     reported.starts_with('/').then(|| PathBuf::from(reported))
 }
 
+/// Whether `path` is a local absolute Unix path safe to probe or pass to git.
+pub fn local_path_ok(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.contains('\0')
+        && !crate::prompted::network_path(path)
+        && !crate::platform::files::is_auto_mount(path)
+        && !crate::scripts::is_device_name(Path::new(path))
+}
+
 /// `$HOME` when it is an absolute path, else the effective user's `pw_dir`.
 pub fn home_dir() -> Option<PathBuf> {
     home_from(std::env::var_os("HOME"), passwd_field(|pw| pw.pw_dir))

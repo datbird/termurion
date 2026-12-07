@@ -415,24 +415,91 @@ impl CodePage for WinCodePage {
     }
 }
 
-/// Where the system has no code pages (the pure code builds elsewhere): UTF-8 as is.
+/// Unix conversions using `encoding_rs` plus direct ASCII and ISO-8859-1 handling.
 #[cfg(not(windows))]
-pub struct NoCodePage;
+mod unix {
+    use super::{CodePage, UTF16, utf16le_decode, utf16le_encode};
 
-#[cfg(not(windows))]
-impl CodePage for NoCodePage {
-    fn decode(&self, _cp: u32, bytes: &[u8]) -> String {
-        String::from_utf8_lossy(bytes).into_owned()
+    pub struct UnixCodePage;
+
+    fn encoding_for(cp: u32) -> Option<&'static encoding_rs::Encoding> {
+        Some(match cp {
+            28592 => encoding_rs::ISO_8859_2,
+            1250 => encoding_rs::WINDOWS_1250,
+            1251 => encoding_rs::WINDOWS_1251,
+            1252 => encoding_rs::WINDOWS_1252,
+            1253 => encoding_rs::WINDOWS_1253,
+            1254 => encoding_rs::WINDOWS_1254,
+            10000 => encoding_rs::MACINTOSH,
+            20932 => encoding_rs::EUC_JP,
+            932 => encoding_rs::SHIFT_JIS,
+            50220 => encoding_rs::ISO_2022_JP,
+            54936 => encoding_rs::GB18030,
+            950 => encoding_rs::BIG5,
+            51949 => encoding_rs::EUC_KR,
+            20866 => encoding_rs::KOI8_R,
+            _ => return None,
+        })
     }
 
-    fn encode(&self, _cp: u32, text: &str) -> Vec<u8> {
-        text.as_bytes().to_vec()
+    fn encode_without_entities(enc: &'static encoding_rs::Encoding, text: &str) -> Vec<u8> {
+        let mut encoder = enc.new_encoder();
+        let mut out = Vec::with_capacity(text.len());
+        let mut buf = [0u8; 1024];
+        let mut rest = text;
+        loop {
+            let (res, read, written) = encoder.encode_from_utf8_without_replacement(rest, &mut buf, true);
+            out.extend_from_slice(&buf[..written]);
+            rest = &rest[read..];
+            match res {
+                encoding_rs::EncoderResult::InputEmpty => break,
+                encoding_rs::EncoderResult::OutputFull => continue,
+                // Emits '?' instead of encoding_rs's default HTML numeric character references.
+                encoding_rs::EncoderResult::Unmappable(_) => out.push(b'?'),
+            }
+        }
+        out
     }
 
-    fn lead_byte(&self, _cp: u32, _b: u8) -> bool {
-        false
+    impl CodePage for UnixCodePage {
+        fn decode(&self, cp: u32, bytes: &[u8]) -> String {
+            match cp {
+                UTF16 => utf16le_decode(bytes),
+                20127 => bytes.iter().map(|&b| if b < 0x80 { b as char } else { '\u{fffd}' }).collect(),
+                // Preserve 0x80..=0x9F directly; encoding_rs::WINDOWS_1252 maps those to punctuation.
+                28591 => bytes.iter().map(|&b| b as char).collect(),
+                _ => match encoding_for(cp) {
+                    Some(enc) => enc.decode_without_bom_handling(bytes).0.into_owned(),
+                    None => String::from_utf8_lossy(bytes).into_owned(),
+                },
+            }
+        }
+
+        fn encode(&self, cp: u32, text: &str) -> Vec<u8> {
+            match cp {
+                UTF16 => utf16le_encode(text),
+                20127 => text.chars().map(|c| if c.is_ascii() { c as u8 } else { b'?' }).collect(),
+                28591 => text.chars().map(|c| if c as u32 <= 0xff { c as u8 } else { b'?' }).collect(),
+                _ => match encoding_for(cp) {
+                    Some(enc) => encode_without_entities(enc, text),
+                    None => text.as_bytes().to_vec(),
+                },
+            }
+        }
+
+        fn lead_byte(&self, cp: u32, b: u8) -> bool {
+            match cp {
+                932 => (0x81..=0x9f).contains(&b) || (0xe0..=0xfc).contains(&b),
+                950 | 51949 | 54936 => (0x81..=0xfe).contains(&b),
+                20932 => b == 0x8e || b == 0x8f || (0xa1..=0xfe).contains(&b),
+                _ => false,
+            }
+        }
     }
 }
+
+#[cfg(not(windows))]
+pub use unix::UnixCodePage;
 
 /// The conversions of this system.
 pub fn system() -> &'static dyn CodePage {
@@ -442,7 +509,7 @@ pub fn system() -> &'static dyn CodePage {
     }
     #[cfg(not(windows))]
     {
-        &NoCodePage
+        &UnixCodePage
     }
 }
 
@@ -500,8 +567,15 @@ fn normalize_system(text: &str, form: Form) -> Cow<'_, str> {
 }
 
 #[cfg(not(windows))]
-fn normalize_system(text: &str, _form: Form) -> Cow<'_, str> {
-    Cow::Borrowed(text)
+fn normalize_system(text: &str, form: Form) -> Cow<'_, str> {
+    use unicode_normalization::{UnicodeNormalization, is_nfc, is_nfd};
+    match form {
+        Form::None => Cow::Borrowed(text),
+        Form::Nfc if is_nfc(text) => Cow::Borrowed(text),
+        Form::Nfd if is_nfd(text) => Cow::Borrowed(text),
+        Form::Nfc => Cow::Owned(text.nfc().collect()),
+        Form::Nfd => Cow::Owned(text.nfd().collect()),
+    }
 }
 
 /// `normalize` in place.
@@ -731,5 +805,84 @@ mod tests {
         // Pages that take no flags still convert.
         assert_eq!(system().encode(65001, "\u{ff02}"), "\u{ff02}".as_bytes());
         assert_eq!(system().encode(54936, "\u{ff02}\u{4e2d}").len(), 4);
+    }
+
+    #[test]
+    fn unix_code_pages_round_trip_and_replace_unmappable_with_question_mark() {
+        let sys = system();
+        let samples: &[(i64, &str)] = &[
+            (1, "hello"),
+            (4, "hello \u{e9}"),
+            (5, "caf\u{e9}"),
+            (9, "za\u{17c}\u{f3}\u{142}\u{107}"),
+            (10, "caf\u{e9} \u{1f600}"),
+            (12, "caf\u{e9} \u{20ac}"),
+            (30, "caf\u{e9}"),
+            (3, "a\u{3042}\u{65e5}"),
+            (8, "a\u{3042}\u{65e5}"),
+            (21, "a\u{3042}b"),
+            (11, "\u{41f}\u{440}\u{438}"),
+            (13, "\u{3b1}\u{3b2}\u{3b3}"),
+            (14, "\u{11f}\u{15f}\u{e7}"),
+            (15, "za\u{17c}\u{f3}\u{142}\u{107}"),
+            (0x8000_0632, "\u{4e2d}\u{6587}\u{80}"),
+            (0x8000_0A03, "\u{4e2d}\u{6587}"),
+            (0x8000_0940, "\u{d55c}\u{ae00}"),
+            (0x8000_0A02, "\u{41f}\u{440}\u{438}"),
+        ];
+        assert_eq!(samples.len(), CHOICES.len());
+        for (ns, sample) in samples {
+            let cp = code_page(*ns);
+            if let Some(cp) = cp {
+                let encoded = encode_whole(cp, sample, sys);
+                assert_eq!(sys.decode(cp, &encoded), *sample, "round trip ns={ns} cp={cp}");
+            } else {
+                assert_eq!(*ns, UTF8);
+                assert_eq!(encode_whole(0, sample, sys), sample.as_bytes());
+            }
+        }
+        // Unmappable characters must emit '?', never HTML numeric entities (&#...;).
+        for cp in [20127, 28591, 28592, 1250, 1251, 1252, 1253, 1254, 10000, 20866, 932, 950, 20932, 50220, 51949] {
+            let encoded = sys.encode(cp, "a\u{e01}b");
+            assert_eq!(encoded, b"a?b", "cp={cp}");
+            assert!(!encoded.contains(&b'&') && !encoded.contains(&b';'), "cp={cp}: {encoded:?}");
+        }
+        // Unmappable after a shifted-in JIS run in ISO-2022-JP must shift back to ASCII before '?'.
+        let iso_mixed = sys.encode(50220, "\u{3042}\u{e01}b");
+        assert_eq!(sys.decode(50220, &iso_mixed), "\u{3042}?b");
+        // CP 28591 preserves C1 bytes 0x80..=0x9F directly as U+0080..=U+009F (not CP 1252).
+        let c1: Vec<u8> = (0x80..=0x9f).collect();
+        let decoded = sys.decode(28591, &c1);
+        let expected: String = (0x80u8..=0x9f).map(|b| b as char).collect();
+        assert_eq!(decoded, expected);
+        assert_eq!(sys.encode(28591, &expected), c1);
+        // Accurate lead_byte classification for multi-byte pages.
+        for b in [0x81, 0x9f, 0xe0, 0xfc] {
+            assert!(sys.lead_byte(932, b), "932 {b:#x}");
+        }
+        for b in [0x80, 0xa0, 0xfd, b'a'] {
+            assert!(!sys.lead_byte(932, b), "932 {b:#x}");
+        }
+        for cp in [950, 54936] {
+            assert!(sys.lead_byte(cp, 0x81) && sys.lead_byte(cp, 0xfe));
+            assert!(!sys.lead_byte(cp, 0x80) && !sys.lead_byte(cp, 0xff));
+        }
+        for b in [0x8e, 0x8f, 0xa1, 0xfe] {
+            assert!(sys.lead_byte(20932, b), "20932 {b:#x}");
+        }
+        for b in [0x80, 0x90, 0xa0] {
+            assert!(!sys.lead_byte(20932, b), "20932 {b:#x}");
+        }
+        assert!(sys.lead_byte(51949, 0xa1) && sys.lead_byte(51949, 0xfe));
+        assert!(!sys.lead_byte(51949, 0x80));
+        if !crate::platform::IS_WINDOWS {
+            assert!(!sys.lead_byte(20932, 0xff));
+            assert!(sys.lead_byte(51949, 0x81) && sys.lead_byte(51949, 0x8f));
+            assert!(!sys.lead_byte(51949, 0xff));
+            assert!(matches!(normalize("\u{e9}", Form::Nfc), Cow::Borrowed(_)));
+            assert!(matches!(normalize("e\u{301}", Form::Nfd), Cow::Borrowed(_)));
+            assert!(matches!(normalize("e\u{301}", Form::Nfc), Cow::Owned(ref s) if s == "\u{e9}"));
+            assert!(matches!(normalize("\u{e9}", Form::Nfd), Cow::Owned(ref s) if s == "e\u{301}"));
+        }
     }
 }

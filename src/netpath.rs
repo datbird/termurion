@@ -465,21 +465,24 @@ fn local_chain(path: &Path, r: &Rule, read_link: &dyn Fn(&Path) -> Option<PathBu
     }
     // 2. The letter's device map, before anything is asked of the drive itself.
     let p = without_long_prefix(&text);
-    let letter = p.as_bytes()[0] as char;
-    match letter_kind(r.drives.dos_device(letter)) {
-        Letter::Subst(target) => {
-            let rest = p[2..].trim_start_matches(['\\', '/']);
-            let base = target.trim_end_matches('\\');
-            let real = if rest.is_empty() { format!("{base}\\") } else { format!("{base}\\{rest}") };
-            return local_chain(Path::new(&real), r, read_link, budget, depth + 1);
-        }
-        Letter::Elsewhere | Letter::Missing => return false,
-        Letter::Network if !r.allow_network => return false,
-        Letter::Network => {}
-        // 3. The drive type, only for a local volume.
-        Letter::Volume => {
-            if !r.allow_network && !drive_local(r.drives.drive_type(letter)) {
-                return false;
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        let letter = b[0] as char;
+        match letter_kind(r.drives.dos_device(letter)) {
+            Letter::Subst(target) => {
+                let rest = p[2..].trim_start_matches(['\\', '/']);
+                let base = target.trim_end_matches('\\');
+                let real = if rest.is_empty() { format!("{base}\\") } else { format!("{base}\\{rest}") };
+                return local_chain(Path::new(&real), r, read_link, budget, depth + 1);
+            }
+            Letter::Elsewhere | Letter::Missing => return false,
+            Letter::Network if !r.allow_network => return false,
+            Letter::Network => {}
+            // 3. The drive type, only for a local volume.
+            Letter::Volume => {
+                if !r.allow_network && !drive_local(r.drives.drive_type(letter)) {
+                    return false;
+                }
             }
         }
     }
@@ -948,5 +951,23 @@ mod tests {
         assert!(read.to_string_lossy().to_lowercase().ends_with(&target.to_string_lossy().to_lowercase()[2..]), "{read:?}");
         assert!(judge(&link.join("f.txt"), &read_reparse, &RealDrives));
         std::fs::remove_dir(&link).unwrap();
+    }
+
+    #[test]
+    fn local_chain_skips_drive_lookup_for_unix_paths() {
+        struct PanicOnSlash;
+        impl Drives for PanicOnSlash {
+            fn dos_device(&self, letter: char) -> Option<String> {
+                assert_ne!(letter, '/', "dos_device called for '/'");
+                None
+            }
+            fn drive_type(&self, letter: char) -> u32 {
+                assert_ne!(letter, '/', "drive_type called for '/'");
+                0
+            }
+        }
+        let none = |_: &Path| None;
+        let got = judge(Path::new("/tmp/termurion-test"), &none, &PanicOnSlash);
+        assert_eq!(got, !crate::platform::IS_WINDOWS);
     }
 }
