@@ -34,7 +34,7 @@ pub fn link_target(link: &str, base_dir: Option<&str>) -> Option<LinkTarget> {
         } else {
             normalize_local(&decoded, false)
         };
-        return crate::platform::paths::local_path_ok(&path).then_some(LinkTarget::File(path));
+        return absolute_path_shape(&path).then_some(LinkTarget::File(path));
     }
     if let Some((scheme, rest)) = link.split_once(':')
         && scheme.len() > 1 && scheme.chars().all(|c| c.is_ascii_alphanumeric() || "+.-".contains(c))
@@ -46,38 +46,54 @@ pub fn link_target(link: &str, base_dir: Option<&str>) -> Option<LinkTarget> {
         && let Some(home) = crate::platform::paths::home_dir()
     {
         let home_s = home.to_string_lossy();
-        if crate::platform::paths::local_path_ok(&home_s) {
+        if absolute_path_shape(&home_s) {
             let joined = if crate::platform::IS_WINDOWS {
                 normalize_local(&format!("{}\\{}", home_s.trim_end_matches(['\\', '/']), sub.replace('/', "\\")), true)
             } else {
                 normalize_local(&format!("{}/{}", home_s.trim_end_matches('/'), sub), false)
             };
-            return crate::platform::paths::local_path_ok(&joined).then_some(LinkTarget::File(joined));
+            return absolute_path_shape(&joined).then_some(LinkTarget::File(joined));
         }
     }
     if crate::platform::IS_WINDOWS {
         let path = link.replace('/', "\\");
-        if crate::platform::paths::local_path_ok(&path) {
+        if absolute_path_shape(&path) {
             let norm = normalize_local(&path, true);
-            return crate::platform::paths::local_path_ok(&norm).then_some(LinkTarget::File(norm));
+            return absolute_path_shape(&norm).then_some(LinkTarget::File(norm));
         }
         if path.starts_with('\\') {
             return None;
         }
-        let base = base_dir.filter(|b| crate::platform::paths::local_path_ok(b))?;
+        let base = base_dir.filter(|b| absolute_path_shape(b))?;
         let joined = normalize_local(&format!("{}\\{}", base.trim_end_matches(['\\', '/']), path), true);
-        crate::platform::paths::local_path_ok(&joined).then_some(LinkTarget::File(joined))
+        absolute_path_shape(&joined).then_some(LinkTarget::File(joined))
     } else {
-        if crate::platform::paths::local_path_ok(link) {
+        if absolute_path_shape(link) {
             let norm = normalize_local(link, false);
-            return crate::platform::paths::local_path_ok(&norm).then_some(LinkTarget::File(norm));
+            return absolute_path_shape(&norm).then_some(LinkTarget::File(norm));
         }
         if link.starts_with('/') || link.starts_with('\\') {
             return None;
         }
-        let base = base_dir.filter(|b| crate::platform::paths::local_path_ok(b))?;
+        let base = base_dir.filter(|b| absolute_path_shape(b))?;
         let joined = normalize_local(&format!("{}/{}", base.trim_end_matches('/'), link), false);
-        crate::platform::paths::local_path_ok(&joined).then_some(LinkTarget::File(joined))
+        absolute_path_shape(&joined).then_some(LinkTarget::File(joined))
+    }
+}
+
+/// The syntactic shape of an absolute path on the active OS (drive letter on Windows, `/` on Unix)
+/// without a network or device prefix. This only sorts markdown link text; `LocalPath::judge` in
+/// `porthole_ui` is the security gate before any file is opened or read.
+fn absolute_path_shape(path: &str) -> bool {
+    if crate::platform::IS_WINDOWS {
+        let b = path.as_bytes();
+        b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && !crate::prompted::network_path(path)
+    } else {
+        path.starts_with('/')
+            && !path.contains('\0')
+            && !crate::prompted::network_path(path)
+            && !crate::platform::files::is_auto_mount(path)
+            && !crate::scripts::is_device_name(std::path::Path::new(path))
     }
 }
 

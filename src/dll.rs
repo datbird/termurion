@@ -133,6 +133,18 @@ mod tests {
         let flag = "LOAD_LIBRARY_SEARCH_".to_string() + "SYSTEM32";
         let winit = root.join("crates").join("winit").join("src").join("platform_impl").join("windows");
         let allowed = [root.join("src").join("dll.rs"), root.join("crates").join("alacritty_terminal").join("src").join("tty").join("windows").join("conpty.rs"), winit.join("util.rs"), winit.join("dark_mode.rs")];
+        // Vendored wgpu-hal 30.0.1 (patched only in dx12/mod.rs for WAIT_TIMEOUT) uses upstream
+        // libloading and opengl32.dll LoadLibraryA, restricted process-wide by harden_process().
+        let hal = root.join("crates").join("wgpu-hal").join("src");
+        let hal_libloading = [
+            hal.join("auxil").join("dxgi").join("time.rs"),
+            hal.join("auxil").join("renderdoc.rs"),
+            hal.join("dx12").join("dcomp.rs"),
+            hal.join("dx12").join("mod.rs"),
+            hal.join("dx12").join("shader_compilation.rs"),
+            hal.join("metal").join("surface.rs"),
+        ];
+        let hal_load_library_a = [hal.join("gles").join("wgl.rs")];
         let this = root.join("src").join("dll.rs");
         let mut bad = Vec::new();
         for f in files {
@@ -141,6 +153,12 @@ mod tests {
             let code: String = text.lines().filter(|l| !l.trim_start().starts_with("//")).collect::<Vec<_>>().join("\n");
             let code = if f == this { code.split("#[cfg(test)]").next().unwrap_or("").to_string() } else { code };
             for b in &bare {
+                if b == "libloading" && hal_libloading.contains(&f) {
+                    continue;
+                }
+                if b == "LoadLibraryA" && hal_load_library_a.contains(&f) {
+                    continue;
+                }
                 if code.contains(b.as_str()) {
                     bad.push(format!("{}: names {b}", f.display()));
                 }

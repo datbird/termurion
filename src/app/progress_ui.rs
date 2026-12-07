@@ -241,8 +241,11 @@ mod tests {
         let me = include_str!("progress_ui.rs").split("#[cfg(test)]").next().unwrap();
         assert!(me.contains("self.progress_frame = None;"), "a still bar lets the loop sleep");
         assert!(!me.contains("thread::spawn") && !me.contains("set_timer"), "no second timer");
-        assert!(include_str!("requests_ui.rs").contains("Request::Progress(_) => self.redraw_pane_window(pane),"));
-        assert!(include_str!("requests_ui.rs").contains("progress: self.tab_progress_look(t) }"));
+        let req = include_str!("requests_ui.rs");
+        assert!(req.contains("Request::Progress(_) => self.redraw_pane_window(pane),"));
+        let look_fn = &req[req.find("pub(super) fn tab_look_with(").unwrap()..];
+        let look_fn = &look_fn[..look_fn.find("\n    }\n").unwrap()];
+        assert!(look_fn.contains("progress: self.tab_progress_look(t)"));
         assert!(include_str!("frames_ui.rs").contains("|| self.progress_frame.is_some()"));
         assert!(me.contains("progress_timeout.expired(now)") && me.contains("expire_progress"));
         assert!(me.contains("progress_timeout.deadline") && m.contains("progress_timeout_changed"));

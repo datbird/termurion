@@ -573,9 +573,12 @@ mod tests {
         let ui = include_str!("tmux_ui.rs");
         assert!(ui.contains("Event::Gone => return self.tmux_disconnected(pane, true),"));
         let gone = body(ui, "    pub(super) fn tmux_disconnected(");
-        assert!(gone.contains("let psmux = known.is_some_and(|(p, k)| is_psmux(p, k, job.as_deref()));") && gone.contains("p.end_client()"));
-        assert!(gone.find("p.end_client()").unwrap() < gone.find("p.seal_tmux();").unwrap(), "what the ended client still writes is dropped");
-        assert!(gone.find("p.unhook_tmux();").unwrap() < gone.find("p.end_client()").unwrap(), "only when the hook is let go, never after tmux's own %exit");
+        assert!(gone.contains("let psmux = known.is_some_and(|(p, k)| is_psmux(p, k, job.as_deref()));") && gone.contains("restore_gateway_pane(p, unhook, psmux, saved_mok);"));
+        let restore = &ui[ui.find("fn restore_gateway_pane(").unwrap()..];
+        let restore = &restore[..restore.find("\n}\n").unwrap()];
+        assert!(restore.contains("if psmux {") && restore.contains("p.end_client()"));
+        assert!(restore.find("p.end_client()").unwrap() < restore.find("p.seal_tmux();").unwrap(), "what the ended client still writes is dropped");
+        assert!(restore.find("p.unhook_tmux();").unwrap() < restore.find("p.end_client()").unwrap(), "only when the hook is let go, never after tmux's own %exit");
         let flush = body(ui, "    pub(super) fn tmux_flush(");
         assert!(flush.contains("t.gw.take_left()") && flush.contains("self.tmux_disconnected(pane, true)"), "a psmux detach");
     }

@@ -424,7 +424,7 @@ impl App {
     /// True when `t` has at least one active status and every active status in `t` is snoozed.
     pub(super) fn is_tab_snoozed(&self, t: &Tab) -> bool {
         let panes = self.tab_snoozable_panes(t);
-        self.snoozes.all_snoozed(&panes, |id| self.panes.get(&id).filter(|p| p.own().tab_status.is_active()).map(|p| p.own().tab_status_gen))
+        self.snoozes.all_snoozed(&panes, |id| super::toolbelt_more_ui::pane_active_status_gen(&self.panes, id))
     }
 
     /// Most urgent attention indicator among members of collapsed group `group_id`.

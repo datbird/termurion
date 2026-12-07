@@ -878,11 +878,6 @@ struct GateUi {
 
 /// The gate's content (its frame and title row are `dialog_frame`'s): the prompt, the field, the
 /// note and OK and Cancel.
-#[cfg(test)]
-fn gate_body(ui: &mut egui::Ui, user: &str, password: &mut Secret, note: Option<&str>, checking: bool, focus: &mut bool, opened: &mut Option<u64>) -> GateUi {
-    gate_body_with(ui, user, "Termurion wants to open the password manager.", password, note, checking, focus, opened)
-}
-
 #[allow(clippy::too_many_arguments)]
 fn gate_body_with(ui: &mut egui::Ui, user: &str, reason: &str, password: &mut Secret, note: Option<&str>, checking: bool, focus: &mut bool, opened: &mut Option<u64>) -> GateUi {
     let mut out = GateUi::default();
@@ -1060,6 +1055,10 @@ impl PassphraseWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gate_body(ui: &mut egui::Ui, user: &str, password: &mut Secret, note: Option<&str>, checking: bool, focus: &mut bool, opened: &mut Option<u64>) -> GateUi {
+        gate_body_with(ui, user, "Termurion wants to open the password manager.", password, note, checking, focus, opened)
+    }
 
     /// Off Linux the gate is the fixed-size, close-only, system-framed window it was before Linux
     /// needed its own frame; on Linux it has no system frame.

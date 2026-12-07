@@ -538,6 +538,12 @@ fn alert(owner: Option<isize>, title: &str, text: &str) {
     crate::platform::dialog::message(owner, title, text, crate::platform::dialog::Kind::Info);
 }
 
+/// Active status generation for `id`, if its pane currently has an active status.
+pub(super) fn pane_active_status_gen(panes: &HashMap<PaneId, Pane>, id: PaneId) -> Option<u64> {
+    let p = panes.get(&id)?;
+    let s = p.own();
+    s.tab_status.is_active().then_some(s.tab_status_gen)
+}
 
 impl App {
     /// The priority patterns as stored (`status_tool::load_patterns`).
@@ -969,7 +975,7 @@ impl App {
     /// session is gone are dropped.
     pub(super) fn prune_snoozes(&mut self) {
         let panes = &self.panes;
-        let removed = self.snoozes.prune(|id| panes.get(&id).filter(|p| p.own().tab_status.is_active()).map(|p| p.own().tab_status_gen));
+        let removed = self.snoozes.prune(|id| pane_active_status_gen(panes, id));
         if !removed.is_empty() {
             self.tools_changed();
             for id in removed {
@@ -1024,7 +1030,7 @@ impl App {
         if active.is_empty() {
             return None;
         }
-        let active_gen = |id: PaneId| self.panes.get(&id).filter(|p| p.own().tab_status.is_active()).map(|p| p.own().tab_status_gen);
+        let active_gen = |id: PaneId| pane_active_status_gen(&self.panes, id);
         let snoozed = self.snoozes.all_snoozed(&active, active_gen);
         let until = snoozed
             .then(|| self.snoozes.deadline_wall(&active, active_gen))
