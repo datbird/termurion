@@ -2764,6 +2764,15 @@ default = true
 help = "Pace output from remote hosts.\nWith SSH Integration, Termurion tells the remote host how much output to send, so a program that prints a lot cannot fill the connection’s buffers, and Control-C takes effect at once instead of after the buffered output. Takes effect for new connections."
 
 [[setting]]
+key = "ShowSSHFlowControlMonitor"
+tab = "Advanced"
+section = "SSH Integration"
+label = "Show a window with SSH Integration’s flow control state."
+type = "bool"
+default = false
+help = "Show a window with SSH Integration’s flow control state.\nFor the current session’s connection and every connection nested in it: the credit outstanding, the measured delays and rates, and charts of the last minute. Closing the window turns this off."
+
+[[setting]]
 key = "SshSchemePath"
 tab = "Advanced"
 section = "Terminal"

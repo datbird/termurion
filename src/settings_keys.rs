@@ -4736,6 +4736,13 @@ mod tests {
                 "Pace output from remote hosts.\nWith SSH Integration, Termurion tells the remote host how much output to send, so a program that prints a lot cannot fill the connection\u{2019}s buffers, and Control-C takes effect at once instead of after the buffered output. Takes effect for new connections.".into(),
             ),
             (
+                "ShowSSHFlowControlMonitor",
+                "SSH Integration",
+                Kind::Bool,
+                Value::Boolean(false),
+                "Show a window with SSH Integration\u{2019}s flow control state.\nFor the current session\u{2019}s connection and every connection nested in it: the credit outstanding, the measured delays and rates, and charts of the last minute. Closing the window turns this off.".into(),
+            ),
+            (
                 "AiModernModelPrefixes",
                 "Experimental Features",
                 Kind::String,

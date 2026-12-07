@@ -669,6 +669,7 @@ pub fn begins_entry(rest: &[u8]) -> bool {
 
 /// The own screen takes output (never a view's); what it answers comes back.
 fn feed_own(st: &mut ParseState, bytes: &[u8]) -> Vec<u8> {
+    st.bytes_received = st.bytes_received.saturating_add(bytes.len() as u64);
     #[cfg(test)]
     if let Some(t) = st.tap.as_mut() {
         t.extend_from_slice(bytes);
@@ -752,6 +753,11 @@ impl Pane {
         self.state().ssh_hook.unhook();
         self.ssh_held.clear();
         self.ssh_registry_out.clear();
+    }
+
+    /// Total bytes fed to this pane's own screen (for `FlowControlMonitor`).
+    pub fn bytes_received(&self) -> u64 {
+        self.state().bytes_received
     }
 
     /// A restart in place (13q Task 4, `resetForRelaunch`, `PS:6734-6741`): `fresh` is a new
@@ -4950,7 +4956,7 @@ mod tests {
             let crate::screen_cell::ParseState { screen: _, live: _, encoding: _, decoder: _, throughput: _, tmux_hook: _, ssh_hook: _, echo_probe: _, suppress_output: _, got_output: _, fx_dirty: _, source: _,
                 // The parse thread's hand over (the fresh pane is not adopted yet), and the stuck
                 // mouse detector (the fresh shell has had no report): the fresh pane's.
-                carry: _, handed_back: _, replies: _, stuck: _, stuck_seen: _, tap: _,
+                carry: _, handed_back: _, replies: _, stuck: _, stuck_seen: _, bytes_received: _, tap: _,
                 // 13q Task 7: a restart starts its own log (the old one stopped at the exit).
                 log: _, log_started: _, log_compact: _ } = &*st;
         }

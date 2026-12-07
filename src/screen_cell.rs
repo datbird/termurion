@@ -81,6 +81,8 @@ pub struct ParseState {
     pub stuck: Option<crate::stuck_mouse::Detector>,
     /// What the detector found, for the app to offer.
     pub stuck_seen: Option<crate::stuck_mouse::Turd>,
+    /// Total bytes fed to the own screen (for `FlowControlMonitor`).
+    pub bytes_received: u64,
     /// Test only: every byte the screen was fed, in order.
     #[cfg(test)]
     pub tap: Option<Vec<u8>>,
@@ -88,7 +90,7 @@ pub struct ParseState {
 
 impl ParseState {
     pub fn new(screen: Screen) -> ParseState {
-        ParseState { screen, live: None, encoding: 0, decoder: None, log: None, log_started: None, log_compact: (false, false), throughput: Default::default(), tmux_hook: Default::default(), ssh_hook: Default::default(), echo_probe: None, suppress_output: false, got_output: false, fx_dirty: false, source: None, carry: Vec::new(), handed_back: false, replies: Vec::new(), stuck: None, stuck_seen: None, #[cfg(test)] tap: None }
+        ParseState { screen, live: None, encoding: 0, decoder: None, log: None, log_started: None, log_compact: (false, false), throughput: Default::default(), tmux_hook: Default::default(), ssh_hook: Default::default(), echo_probe: None, suppress_output: false, got_output: false, fx_dirty: false, source: None, carry: Vec::new(), handed_back: false, replies: Vec::new(), stuck: None, stuck_seen: None, bytes_received: 0, #[cfg(test)] tap: None }
     }
 
     /// The pane's own screen, never a view.

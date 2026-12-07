@@ -916,8 +916,10 @@ pub struct ConductorFlowTelemetry {
     pub depth: i32,
     pub guid: String,
     pub host: String,
+    pub name: String,
     pub framing: bool,
     pub flow_control_available: bool,
+    pub flow_on_pending: bool,
     pub flow_version: u8,
     pub flow_clock_name: Option<String>,
     pub flow_off_reason: Option<FlowOffReason>,
@@ -1871,12 +1873,15 @@ impl Conductor {
 
     /// Telemetry snapshot of this conductor's flow controller for Task 6 (`FlowControlMonitor`).
     pub fn flow_telemetry(&self, now: f64) -> ConductorFlowTelemetry {
+        let id = self.identity();
         ConductorFlowTelemetry {
             depth: self.depth,
             guid: self.guid.clone(),
-            host: self.identity().hostname.clone(),
+            host: id.hostname.clone(),
+            name: id.compact(&crate::ssh_args::local_user()),
             framing: self.framing(),
             flow_control_available: self.setup.flow_control_available,
+            flow_on_pending: self.flow_on_pending,
             flow_version: self.flow_version,
             flow_clock_name: self.flow_clock_name.clone(),
             flow_off_reason: self.flow_off_reason,
