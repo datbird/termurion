@@ -9,9 +9,8 @@ use std::time::{Duration, Instant};
 
 use crate::ai_policy::{header_name_valid, header_value_valid};
 use crate::ai_transport::{
-    invalid_url_events, parse_url, status_error, transport_error, Bounds, Call, Delivery,
-    HttpEvent, HttpRequest, Notify, Options, Proxy, Target, Transport, EVENT_QUEUE, MAX_BODY,
-    TOO_LARGE,
+    invalid_url_events, parse_url, transport_error, Bounds, Call, Delivery, HttpEvent,
+    HttpRequest, Notify, Options, Proxy, Target, Transport, EVENT_QUEUE, MAX_BODY, TOO_LARGE,
 };
 use crate::remote_prefs::CURL_TIMED_OUT;
 
@@ -132,12 +131,13 @@ impl Transport for UnixHttp {
                     tx,
                     notify,
                     idle: options.idle,
+                    proxy: options.proxy,
                     limit: bounds.limit,
                     deadline: bounds.total.map(|t| Instant::now() + t),
                 };
                 match std::thread::Builder::new()
                     .name("ai-http".into())
-                    .spawn(move || worker.run(&request, &target, &options))
+                    .spawn(move || worker.run(&request, &target))
                 {
                     Ok(thread) => Some(thread),
                     Err(e) => {
@@ -163,6 +163,10 @@ pub fn system() -> Arc<dyn Transport> {
 /// Loads `url` as text for remote preferences: returns the body on 2xx, `CURL_TIMED_OUT` (28)
 /// on timeout, or `(status_or_-1, error)` on HTTP/transport failure.
 pub fn fetch_text(url: &str, timeout: Option<f64>) -> super::super::http::Fetched {
+    fetch_text_limited(url, timeout, MAX_BODY)
+}
+
+fn fetch_text_limited(url: &str, timeout: Option<f64>, limit: usize) -> super::super::http::Fetched {
     let mut target = parse_url(url).map_err(|msg| (-1, msg))?;
     let total = timeout.and_then(|secs| {
         (secs > 0.0 && secs.is_finite())
@@ -205,19 +209,21 @@ pub fn fetch_text(url: &str, timeout: Option<f64>) -> super::super::http::Fetche
             target = resolve_redirect(&target, loc, true).map_err(|m| (-1, m))?;
             continue;
         }
+        // Check status before draining the body so slow or oversized 4xx/5xx responses do not
+        // mask HTTP status failures as timeouts or TOO_LARGE.
+        if !(200..=299).contains(&status) {
+            return Err((status as i32, format!("status {status}")));
+        }
         let mut reader = response
             .body_mut()
             .with_config()
-            .limit(MAX_BODY as u64)
+            .limit(limit as u64)
             .reader();
         let mut bytes = Vec::new();
         if let Err(e) = reader.read_to_end(&mut bytes) {
             return Err(fetch_ureq_error(&ureq::Error::from(e)));
         }
-        if (200..=299).contains(&status) {
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
-        }
-        return Err((status as i32, status_error(status)));
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
 }
 
@@ -236,6 +242,7 @@ struct Worker {
     tx: SyncSender<HttpEvent>,
     notify: Notify,
     idle: Duration,
+    proxy: Proxy,
     limit: usize,
     deadline: Option<Instant>,
 }
@@ -264,9 +271,9 @@ impl Worker {
         self.deadline.map(|d| d.saturating_duration_since(Instant::now()))
     }
 
-    fn run(self, request: &HttpRequest, target: &Target, options: &Options) {
+    fn run(self, request: &HttpRequest, target: &Target) {
         let mut delivery = Delivery::limited(0, request.stream, self.limit);
-        let result = self.exchange(request, target, options, &mut delivery);
+        let result = self.exchange(request, target, &mut delivery);
         if self.shared.is_cancelled() {
             return;
         }
@@ -284,7 +291,6 @@ impl Worker {
         &self,
         request: &HttpRequest,
         target: &Target,
-        options: &Options,
         delivery: &mut Delivery,
     ) -> Result<(), Fail> {
         let mut target = target.clone();
@@ -301,7 +307,7 @@ impl Worker {
                 Some(d) if d.is_zero() => return Err(Fail::Text(TIMEOUT_TEXT.to_string())),
                 other => other,
             };
-            let agent = build_agent(&options.proxy, target.secure, options.idle, remaining)
+            let agent = build_agent(&self.proxy, target.secure, self.idle, remaining)
                 .map_err(Fail::Text)?;
             if !self.shared.set_agent(agent.clone()) {
                 return Err(Fail::Stopped);
@@ -400,6 +406,13 @@ impl Worker {
     }
 }
 
+fn valid_proxy_host(host: &str) -> bool {
+    !host.is_empty()
+        && !host
+            .chars()
+            .any(|c| matches!(c, '/' | '?' | '#' | '@' | '\\') || c.is_whitespace() || c.is_control())
+}
+
 fn build_agent(
     proxy: &Proxy,
     target_secure: bool,
@@ -415,6 +428,9 @@ fn build_agent(
         Proxy::System => ureq::Proxy::try_from_env(),
         Proxy::HttpsOnly { host, port } => {
             if target_secure {
+                if !valid_proxy_host(host) {
+                    return Err("Invalid proxy host.".to_string());
+                }
                 let h = if host.contains(':') { format!("[{host}]") } else { host.clone() };
                 Some(ureq::Proxy::new(&format!("http://{h}:{port}")).map_err(|e| ureq_error_text(&e))?)
             } else {
@@ -1014,6 +1030,38 @@ mod tests {
         }
         assert!(body.is_empty());
 
+        // 302 after POST also converts to GET and drops body + Content-* headers.
+        let (seen_tx, seen_rx) = mpsc::channel();
+        let second = serve(move |mut s| {
+            seen_tx.send(read_request(&mut s)).unwrap();
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
+        });
+        let to = format!("{second}/final");
+        let first = serve(move |mut s| {
+            read_request(&mut s);
+            let _ = s.write_all(
+                format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+            );
+        });
+        let headers = vec![
+            ("Content-Type".into(), "application/json".into()),
+            ("Content-Encoding".into(), "gzip".into()),
+            ("Content-Language".into(), "en".into()),
+            ("Content-Location".into(), "/x".into()),
+            ("X-Key".into(), "k".into()),
+        ];
+        let request = HttpRequest { method: "POST", url: format!("{first}/x"), headers, body: br#"{"q":1}"#.to_vec(), stream: false };
+        let mut call = system().start(request, off(Duration::from_secs(10)), no_notify());
+        assert_eq!(collect(&mut call, Duration::from_secs(10)), [HttpEvent::Done { body: "ok".into(), error: None }]);
+        let (head, body) = seen_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(head.starts_with("GET /final HTTP/1.1\r\n"), "{head}");
+        let lower = head.to_ascii_lowercase();
+        assert!(lower.contains("\r\nx-key: k\r\n"), "{head}");
+        for dropped in ["content-type:", "content-encoding:", "content-language:", "content-location:"] {
+            assert!(!lower.contains(dropped), "{dropped} should be dropped: {head}");
+        }
+        assert!(body.is_empty());
+
         // More than MAX_REDIRECTS (10) fails with TOO_MANY_REDIRECTS.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1093,13 +1141,40 @@ mod tests {
         });
         assert_eq!(fetch_text(&format!("{base}/prefs.toml"), Some(5.0)), Ok("hello world".to_string()));
 
+        // Non-2xx returns status before reading a slow or oversized body.
         let base_err = serve(|mut s| {
             read_request(&mut s);
-            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\nnope");
+            let _ = s.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\nnope");
+            std::thread::sleep(Duration::from_secs(3));
         });
-        let (code, msg) = fetch_text(&format!("{base_err}/missing"), Some(5.0)).unwrap_err();
-        assert_ne!(code, CURL_TIMED_OUT);
-        assert!(msg.contains("404"), "{msg}");
+        let start = Instant::now();
+        let (code, msg) = fetch_text(&format!("{base_err}/missing"), Some(0.5)).unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(1), "status checked before body read");
+        assert_eq!(code, 404);
+        assert_eq!(msg, "status 404");
+
+        // fetch_text follows 302 redirects and refuses HTTPS->HTTP downgrades.
+        let second = serve(|mut s| {
+            read_request(&mut s);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nredirected");
+        });
+        let to = format!("{second}/prefs.toml");
+        let first = serve(move |mut s| {
+            read_request(&mut s);
+            let _ = s.write_all(
+                format!("HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes(),
+            );
+        });
+        assert_eq!(fetch_text(&format!("{first}/start"), Some(5.0)), Ok("redirected".to_string()));
+        let https_here = parse_url("https://api.test/a").unwrap();
+        assert_eq!(
+            resolve_redirect(&https_here, "http://other.test/b", true),
+            Err(redirect_refused("plain http"))
+        );
+        assert_eq!(
+            resolve_redirect(&https_here, "https://other.test/b", true),
+            Ok(parse_url("https://other.test/b").unwrap())
+        );
 
         let base_slow = serve(|mut s| {
             read_request(&mut s);
@@ -1112,5 +1187,81 @@ mod tests {
         let (code, _) = fetch_text("about:empty", Some(1.0)).unwrap_err();
         assert_ne!(code, CURL_TIMED_OUT);
         assert_eq!(MAX_BODY, 64 << 20);
+    }
+
+    fn gzip_bytes(data: &[u8]) -> Vec<u8> {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(data).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn unix_http_decompresses_gzip_and_stops_gzip_bomb() {
+        let plain = b"hello gzip world";
+        let gz = gzip_bytes(plain);
+        let gz_len = gz.len();
+        let gz_copy = gz.clone();
+        let base = serve(move |mut s| {
+            read_request(&mut s);
+            let _ = s.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {gz_len}\r\nConnection: close\r\n\r\n").as_bytes(),
+            );
+            let _ = s.write_all(&gz_copy);
+        });
+        let mut call = system().start(post(format!("{base}/gz"), true), off(Duration::from_secs(5)), no_notify());
+        assert_eq!(
+            collect(&mut call, Duration::from_secs(5)),
+            [chunk("hello gzip world"), HttpEvent::Done { body: "hello gzip world".into(), error: None }]
+        );
+
+        let gz_copy = gz.clone();
+        let base_fetch = serve(move |mut s| {
+            read_request(&mut s);
+            let _ = s.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {gz_len}\r\nConnection: close\r\n\r\n").as_bytes(),
+            );
+            let _ = s.write_all(&gz_copy);
+        });
+        assert_eq!(fetch_text(&format!("{base_fetch}/gz"), Some(5.0)), Ok("hello gzip world".to_string()));
+
+        // Gzip bomb: < 1 KiB compressed expands to 256 KiB; both UnixHttp and fetch_text stop at limit.
+        let bomb = gzip_bytes(&vec![b'a'; 256 * 1024]);
+        assert!(bomb.len() < 1024, "compressed bomb size {}", bomb.len());
+        let bomb_len = bomb.len();
+        let bomb_copy = bomb.clone();
+        let base_bomb = serve(move |mut s| {
+            read_request(&mut s);
+            let _ = s.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {bomb_len}\r\nConnection: close\r\n\r\n").as_bytes(),
+            );
+            let _ = s.write_all(&bomb_copy);
+        });
+        let bounds = Bounds { limit: 4096, total: None };
+        let mut call = system().start_bounded(post(format!("{base_bomb}/bomb"), true), off(Duration::from_secs(5)), bounds, no_notify());
+        let events = collect(&mut call, Duration::from_secs(10));
+        let Some(HttpEvent::Done { body, error }) = events.last() else { panic!("{events:?}") };
+        assert_eq!(error.as_deref(), Some(transport_error(TOO_LARGE).as_str()));
+        assert!(body.len() <= 4096, "{}", body.len());
+
+        let bomb_copy = bomb;
+        let base_fetch_bomb = serve(move |mut s| {
+            read_request(&mut s);
+            let _ = s.write_all(
+                format!("HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {bomb_len}\r\nConnection: close\r\n\r\n").as_bytes(),
+            );
+            let _ = s.write_all(&bomb_copy);
+        });
+        let (code, msg) = fetch_text_limited(&format!("{base_fetch_bomb}/bomb"), Some(5.0), 4096).unwrap_err();
+        assert_ne!(code, CURL_TIMED_OUT);
+        assert_eq!(msg, TOO_LARGE);
+
+        // Proxy::HttpsOnly rejects unsafe host strings for https targets.
+        for bad in ["", "evil.com/path", "user@proxy", "bad host", "proxy?x=1", "proxy#frag", "proxy\\x"] {
+            let p = Proxy::HttpsOnly { host: bad.into(), port: 8080 };
+            assert!(build_agent(&p, true, Duration::from_secs(1), None).is_err(), "{bad:?}");
+        }
+        let ok_p = Proxy::HttpsOnly { host: "proxy.test".into(), port: 8080 };
+        assert!(build_agent(&ok_p, true, Duration::from_secs(1), None).is_ok());
+        assert!(build_agent(&Proxy::HttpsOnly { host: "::1".into(), port: 8080 }, true, Duration::from_secs(1), None).is_ok());
     }
 }
