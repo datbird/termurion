@@ -29,19 +29,19 @@ pub(crate) struct CommandQueue {
 }
 
 impl CommandQueue {
-    pub(crate) fn push_back(&mut self, context: Context) -> bool {
+    pub(crate) fn push_back(&mut self, context: Context) -> Result<(), Context> {
         if context.high_priority {
             if self.high.len() >= MAX_QUEUE_HIGH {
-                return false;
+                return Err(context);
             }
             self.high.push_back(context);
         } else {
             if self.normal.len() >= MAX_QUEUE_NORMAL {
-                return false;
+                return Err(context);
             }
             self.normal.push_back(context);
         }
-        true
+        Ok(())
     }
 
     pub(crate) fn first(&self) -> Option<&Context> {
@@ -1361,7 +1361,7 @@ impl Conductor {
             self.update(&context, Partial::Abort);
             return;
         }
-        if !self.queue.push_back(context.clone()) {
+        if let Err(context) = self.queue.push_back(context) {
             self.update(&context, Partial::Abort);
             return;
         }

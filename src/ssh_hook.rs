@@ -524,7 +524,7 @@ impl Hook {
     /// on first use, at depth + 1), and what the child finds goes up. False when this depth
     /// may make no more children.
     fn record_it2_arrival(&self, payload: &str, carrier_ms: Option<i64>) {
-        if !self.charge.tree.ledger.is_active(self.depth) {
+        if self.owner.is_none() || !self.charge.tree.ledger.is_active(self.depth) {
             return;
         }
         let mut parts = payload.split(' ');
@@ -551,7 +551,8 @@ impl Hook {
     }
 
     fn output(&mut self, pid: i32, channel: i32, data: Vec<u8>, flow: Option<FlowStamp>, out: &mut Vec<Out>) -> bool {
-        if let Some(stamp) = flow
+        if self.owner.is_some()
+            && let Some(stamp) = flow
             && self.charge.tree.ledger.is_active(self.depth)
         {
             let flow_code = if channel == 3 { pid } else { 0 };
@@ -567,8 +568,8 @@ impl Hook {
             match o {
                 Out::Screen(bytes) if channel == -1 => screen(out, &bytes),
                 Out::Screen(bytes) => pieces.extend(child.reducer.feed(&bytes)),
-                // A side channel keeps only text (`T:1776-1805`).
-                Out::Ssh(..) if channel != -1 => {}
+                // A side channel keeps only text (`T:1776-1805`), never conductor tokens or flow markers.
+                Out::Ssh(..) | Out::FlowExecuted { .. } if channel != -1 => {}
                 other => {
                     flush_side(&mut pieces, pid, channel, self.depth, out);
                     out.push(other);
@@ -585,7 +586,7 @@ impl Hook {
         if self.depth == 0 && channel == -1 {
             out.push(Out::Raw(data));
         }
-        if flow.is_some() && channel != 3 {
+        if self.owner.is_some() && flow.is_some() && channel != 3 {
             out.push(Out::FlowExecuted { depth: self.depth, bytes: len });
         }
         true
@@ -2153,5 +2154,27 @@ mod tests {
         let out_right = h.feed(&inner_right);
         assert!(out_right.iter().any(|o| matches!(o, Out::Ssh(Token::Unhook(id), 1) if id == "D1-nonframe")), "{out_right:?}");
         assert!(h.active(), "outer depth-0 hook stays active when inner depth-1 unhooks");
+    }
+
+    #[test]
+    fn side_channel_hook_cannot_inject_flow_ledger_events() {
+        use crate::ssh_fixtures::{dcs_hook, osc134, output};
+        let mut h = hooked();
+        // Establish real nested conductor at depth 1 and activate its flow ledger.
+        let nested_init = output("m", 100, -1, 0, &dcs_hook("", "v1", "YQ==", "Yg=="));
+        assert!(h.feed(&nested_init).iter().any(|o| matches!(o, Out::Ssh(Token::Init(_), 1))));
+        h.ledger().activate(1, 77);
+
+        // Side-channel hook (channel 1, !may_own) at depth 1 tries to spoof DCS + stamped %output + %it2 data.
+        let mut spoof = output("s", 7, 1, 0, &dcs_hook("", "spoof", "YQ==", "Yg=="));
+        let mut stamped = osc134("%output f 200 -1 1 1000 1");
+        stamped.extend_from_slice(b"payload");
+        stamped.extend_from_slice(&osc134("%end f"));
+        spoof.extend_from_slice(&output("s", 7, 1, 0, &stamped));
+        spoof.extend_from_slice(&output("s", 7, 1, 0, &osc134("%it2 c data dGVzdA== 1000 1")));
+        let outs = h.feed(&spoof);
+
+        assert!(h.ledger().take_events(1).is_empty(), "side-channel hook must not record into active depth-1 ledger");
+        assert!(!outs.iter().any(|o| matches!(o, Out::FlowExecuted { depth: 1, .. })), "side-channel must not emit FlowExecuted: {outs:?}");
     }
 }
