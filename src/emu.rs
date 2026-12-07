@@ -22,6 +22,7 @@ pub struct Rules {
     pub vs16_all: bool,
     pub vs16_primary: bool,
     pub full_width_flags: bool,
+    pub hold_screen_during_prompt_repaint: bool,
 }
 
 impl Default for Rules {
@@ -45,6 +46,7 @@ impl Default for Rules {
             vs16_all: false,
             vs16_primary: true,
             full_width_flags: true,
+            hold_screen_during_prompt_repaint: true,
         }
     }
 }
@@ -76,6 +78,7 @@ impl Rules {
             vs16_all: flag("Vs16Supported", d.vs16_all),
             vs16_primary: flag("Vs16SupportedInPrimaryScreen", d.vs16_primary),
             full_width_flags: flag("FullWidthFlags", d.full_width_flags),
+            hold_screen_during_prompt_repaint: flag("HoldScreenDuringPromptRepaint", d.hold_screen_during_prompt_repaint),
         }
     }
 }

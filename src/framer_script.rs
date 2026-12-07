@@ -1,6 +1,6 @@
 //! iTerm2's framer.py, bundled unmodified, and the text that launches it (`CD:2044-2063`).
 
-/// framer.py as iTerm2 ships it (`OtherResources/framer.py` at `64791fc`, byte for byte).
+/// framer.py as iTerm2 ships it (`OtherResources/framer.py`, with nushell `get_env_var` from `b134abde9`).
 pub const FRAMER: &str = include_str!("../resources/ssh/framer.py");
 
 /// The one line of framer.py that iTerm2 replaces at launch (`F:48`).
@@ -20,7 +20,7 @@ mod tests {
     #[test]
     fn framer_script_is_iterm2s() {
         let hex: String = Sha256::digest(FRAMER.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
-        assert!(hex.starts_with("1261e224b5100e5d"), "{hex}");
+        assert!(hex.starts_with("9a21df2274adf6f0"), "{hex}");
         assert_eq!(FRAMER.matches(SUB).count(), 1);
         assert_eq!(FRAMER.lines().nth(47), Some("#{SUB}"));
     }

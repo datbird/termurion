@@ -2803,6 +2803,21 @@ mod tests {
             let foo = Command::Setenv { key: "FOO".into(), value: "bar".into() };
             assert_eq!(c.take_effects(), [Effect::StateChanged, Effect::Write(sent(&foo))], "{text}");
         }
+
+        // nushell login shell and explicit `it2ssh host /opt/homebrew/bin/nu` both inject
+        // NU_VENDOR_AUTOLOAD_DIR and upload the nu script.
+        let mut c = started(base.clone());
+        reply(&mut c, &["/opt/homebrew/bin/nu\n/home/u\n0.102.0"], 0);
+        assert_eq!(c.shell.as_deref(), Some("/opt/homebrew/bin/nu"));
+        assert_eq!(c.modified_vars.as_ref(), Some(&pairs(&[("FOO", "bar"), ("NU_VENDOR_AUTOLOAD_DIR", "/home/u/.iterm2/shell-integration")])));
+        assert_eq!(c.modified_command_args, Some(vec![]));
+        assert!(c.payloads.iter().any(|p| p.source == Source::Embedded(4)));
+
+        let mut c = started(with_command(base, &["/opt/homebrew/bin/nu"]));
+        reply(&mut c, &["/bin/zsh\n/home/u\nzsh 5.9"], 0);
+        assert_eq!(c.shell.as_deref(), Some("/opt/homebrew/bin/nu"));
+        assert_eq!(c.modified_vars.as_ref(), Some(&pairs(&[("FOO", "bar"), ("NU_VENDOR_AUTOLOAD_DIR", "/home/u/.iterm2/shell-integration")])));
+        assert_eq!(c.modified_command_args, Some(s(&["/opt/homebrew/bin/nu"])));
     }
 
     #[test]

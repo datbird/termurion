@@ -104,6 +104,24 @@ pub fn holding(enabled: bool, hidden_at: Option<Instant>, now: Instant) -> bool 
     enabled && hidden_at.is_some_and(|t| now.saturating_duration_since(t) < HOLD)
 }
 
+/// Whether the pane keeps its `Held` snapshot (so a split read on prompt repaint or Reduce
+/// Flicker can replay it): `Reduce Flicker` always keeps it; `HoldScreenDuringPromptRepaint` keeps
+/// it only on the main screen while entering a command (zero cost during floods or alt screen).
+pub fn should_keep_held(reduce: bool, hold_repaint: bool, alt_screen: bool, entering_command: bool) -> bool {
+    reduce || (hold_repaint && !alt_screen && entering_command)
+}
+
+/// The active hold start instant at `now` (from `Reduce Flicker`, else `HoldScreenDuringPromptRepaint`).
+pub fn hold_start(reduce: bool, hidden_at: Option<Instant>, hold_repaint: bool, repaint_hold_at: Option<Instant>, now: Instant) -> Option<Instant> {
+    if holding(reduce, hidden_at, now) {
+        hidden_at
+    } else if holding(hold_repaint, repaint_hold_at, now) {
+        repaint_hold_at
+    } else {
+        None
+    }
+}
+
 /// Ends the holds that are due at `now`; returns those panes, so each one's own window can be
 /// asked for a frame (a pane of a parked window is released too).
 pub fn release_holds<'a>(panes: impl Iterator<Item = (PaneId, &'a mut Option<Instant>)>, now: Instant) -> Vec<PaneId> {
@@ -184,5 +202,20 @@ mod tests {
         let mut next = scene::Frame::default();
         held.replay(&mut next);
         assert_eq!(next.glyphs, held.glyphs, "a hold shows the box glyphs again");
+    }
+
+    #[test]
+    fn prompt_repaint_hold_decisions() {
+        let t = Instant::now();
+        assert!(!should_keep_held(false, true, false, false), "outside EnteringCommand stays zero-cost");
+        assert!(!should_keep_held(false, true, true, true), "alt screen does not hold");
+        assert!(!should_keep_held(false, false, false, true), "setting off does not hold");
+        assert!(should_keep_held(false, true, false, true));
+        assert!(should_keep_held(true, false, true, false));
+
+        assert_eq!(hold_start(false, Some(t), true, Some(t), t + Duration::from_millis(50)), Some(t));
+        assert_eq!(hold_start(false, Some(t), true, Some(t), t + HOLD), None);
+        assert_eq!(hold_start(false, Some(t), false, Some(t), t + Duration::from_millis(50)), None);
+        assert_eq!(hold_start(true, Some(t), false, None, t + Duration::from_millis(50)), Some(t));
     }
 }

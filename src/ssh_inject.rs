@@ -23,12 +23,13 @@ macro_rules! embedded {
     };
 }
 
-/// iTerm2's files at `64791fc` (`SII:151-178`), in its listing order.
-pub static FILES: [Embedded; 7] = [
+/// iTerm2's bundled remote shell integration files (`SII:151-178`), in its listing order.
+pub static FILES: [Embedded; 8] = [
     embedded!("iterm2_shell_integration.bash", ""),
     embedded!("iterm2_shell_integration.zsh", ""),
     embedded!("iterm2_shell_integration.fish", ""),
     embedded!("iterm2_shell_integration.xonsh", ""),
+    embedded!("iterm2_shell_integration.nu", ""),
     embedded!("bash-si-loader", ""),
     embedded!(".zshenv", ""),
     embedded!("iterm2-shell-integration-loader.fish", "fish/vendor_conf.d"),
@@ -45,7 +46,7 @@ const RESOURCES: &str = "termurion-resources";
 /// shellSupportsInjection (`CD:2083-2098`), given the shell's last path component and the
 /// version lines getshell reported.
 pub fn shell_supports_injection(shell_last: &str, version: &str) -> bool {
-    if ["fish", "xonsh", "zsh"].contains(&last_component(shell_last)) {
+    if ["fish", "nu", "xonsh", "zsh"].contains(&last_component(shell_last)) {
         return true;
     }
     if shell_last == "bash" {
@@ -110,6 +111,10 @@ pub fn modify_remote(dir: &str, home: &str, env: &[(String, String)], shell: &st
                 _ => script,
             };
             set(&mut env, "XONSHRC", value);
+            (env, argv.to_vec())
+        }
+        "nu" => {
+            set(&mut env, "NU_VENDOR_AUTOLOAD_DIR", dir.to_string());
             (env, argv.to_vec())
         }
         "zsh" => {
@@ -672,6 +677,7 @@ mod tests {
             ("iterm2_shell_integration.zsh", 34216, "6553ad29b1e1a131"),
             ("iterm2_shell_integration.fish", 35254, "1f6cc684d21e5525"),
             ("iterm2_shell_integration.xonsh", 31939, "201ed5e7f2d6d592"),
+            ("iterm2_shell_integration.nu", 31910, "d0978ca262f59f2d"),
             ("bash-si-loader", 2336, "0c1cd7ae5949b091"),
             (".zshenv", 3064, "ee0267b2d8e8eb7e"),
             ("iterm2-shell-integration-loader.fish", 1528, "228a19f70f2928fd"),
@@ -697,14 +703,16 @@ mod tests {
             ("iterm2_shell_integration.fish", "1f6cc684d21e5525a6b1a43bcc26878155f4dcadf1e82a6d577219ae2c8491f4"),
             ("iterm2_shell_integration.tcsh", "9cd4d50c8f9c15751d2f34f13badcf440657a6c3c0c9c8231eb2e2998c2e567b"),
             ("iterm2_shell_integration.xonsh", "201ed5e7f2d6d592f80fd600313f8c4335bf25308dd9e2b1d978e3b23734f365"),
+            ("iterm2_shell_integration.nu", "d0978ca262f59f2dafb02203eeb4a427b58d25bbf2adbbaa58414502d1d292e8"),
         ];
         // The files in resources/, as the build sees them.
-        let on_disk: [(&str, &[u8]); 5] = [
+        let on_disk: [(&str, &[u8]); 6] = [
             ("iterm2_shell_integration.bash", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.bash")),
             ("iterm2_shell_integration.zsh", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.zsh")),
             ("iterm2_shell_integration.fish", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.fish")),
             ("iterm2_shell_integration.tcsh", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.tcsh")),
             ("iterm2_shell_integration.xonsh", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.xonsh")),
+            ("iterm2_shell_integration.nu", include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.nu")),
         ];
         let hex = |b: &[u8]| -> String { Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect() };
         for (name, sha) in want {
@@ -718,7 +726,7 @@ mod tests {
 
     #[test]
     fn supports_injection_follows_iterm2() {
-        for shell in ["fish", "xonsh", "zsh"] {
+        for shell in ["fish", "nu", "xonsh", "zsh"] {
             assert!(shell_supports_injection(shell, ""), "{shell}");
         }
         assert!(shell_supports_injection("bash", "GNU bash, version 5.2.15(1)-release (x86_64-pc-linux-gnu)"));
@@ -850,11 +858,11 @@ mod tests {
         let jobs = group(&injection_payloads());
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].0.destination, "/$HOME/.iterm2/shell-integration");
-        assert_eq!(jobs[0].0.entries(), FILES[..6].iter().map(|f| f.name.to_string()).collect::<Vec<_>>());
-        assert_eq!(jobs[0].1, (0..6).map(Source::Embedded).collect::<Vec<_>>());
+        assert_eq!(jobs[0].0.entries(), FILES[..7].iter().map(|f| f.name.to_string()).collect::<Vec<_>>());
+        assert_eq!(jobs[0].1, (0..7).map(Source::Embedded).collect::<Vec<_>>());
         assert_eq!(jobs[1].0.destination, "/$HOME/.iterm2/shell-integration/fish/vendor_conf.d");
         assert_eq!(jobs[1].0.entries(), s(&["iterm2-shell-integration-loader.fish"]));
-        assert_eq!(jobs[1].1, vec![Source::Embedded(6)]);
+        assert_eq!(jobs[1].1, vec![Source::Embedded(7)]);
 
         let jobs = group(&[disk(r"C:\Users\u\.vimrc", "/$HOME"), disk(r"C:\Users\u\.bashrc", "/$HOME")]);
         assert_eq!(jobs.len(), 1);
@@ -903,7 +911,7 @@ mod tests {
     fn tarball_follows_iterm2() {
         let jobs = group(&injection_payloads());
         let got = untar(&tarball(&jobs[0].1, &jobs[0].0).unwrap());
-        let want: Vec<(String, u32, Vec<u8>)> = FILES[..6].iter().map(|f| (f.name.to_string(), 0o644, f.bytes.to_vec())).collect();
+        let want: Vec<(String, u32, Vec<u8>)> = FILES[..7].iter().map(|f| (f.name.to_string(), 0o644, f.bytes.to_vec())).collect();
         assert_eq!(got, want);
 
         let _td = TempDir::new("ssh-inject");
@@ -1003,5 +1011,29 @@ mod tests {
         assert_eq!(resolve(r"C:\a\j\f"), Ok(r"C:\real\f".to_string()), "a junction's verbatim local target");
         assert_eq!(resolve(r"C:\a\up\f"), Ok(r"C:\b\f".to_string()), "a relative target");
         assert!(resolve(r"C:\loop").is_err(), "a loop ends");
+    }
+
+    #[test]
+    fn nu_is_a_known_shell_and_gets_its_script() {
+        assert!(shell_supports_injection("nu", ""));
+        assert!(shell_supports_injection("/opt/homebrew/bin/nu", ""));
+        let argv = s(&["-l"]);
+        let (env, args) = modify_remote(DIR, "/home/u", &pairs(&[("A", "b")]), "/opt/homebrew/bin/nu", &argv);
+        assert_eq!(env, pairs(&[("A", "b"), ("NU_VENDOR_AUTOLOAD_DIR", DIR)]));
+        assert_eq!(args, argv);
+        let (env, _) = modify_remote(DIR, "/home/u", &pairs(&[("NU_VENDOR_AUTOLOAD_DIR", "/old")]), "nu", &[]);
+        assert_eq!(get(&env, "NU_VENDOR_AUTOLOAD_DIR"), Some(DIR));
+    }
+
+    #[test]
+    fn the_embedded_nu_script_matches() {
+        use sha2::{Digest, Sha256};
+        let embedded = FILES.iter().find(|f| f.name == "iterm2_shell_integration.nu").expect("nu script must be embedded in FILES");
+        let on_disk = include_bytes!("../resources/ssh/shell_integration/iterm2_shell_integration.nu");
+        let hex = |b: &[u8]| -> String { Sha256::digest(b).iter().map(|x| format!("{x:02x}")).collect() };
+        assert_eq!(embedded.bytes.len(), 31910);
+        assert_eq!(hex(embedded.bytes), "d0978ca262f59f2dafb02203eeb4a427b58d25bbf2adbbaa58414502d1d292e8");
+        assert_eq!(embedded.bytes, on_disk.as_slice());
+        assert_eq!(embedded.subdir, "");
     }
 }

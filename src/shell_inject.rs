@@ -8,6 +8,127 @@
 
 use std::path::{Path, PathBuf};
 
+/// Where Termurion keeps local Unix shell integration scripts (`<config_base>/Termurion/shell_integration`
+/// or `termurion/shell_integration`).
+pub fn unix_script_dir(config_base: &Path) -> PathBuf {
+    config_base.join(crate::platform::paths::APP_FOLDER).join("shell_integration")
+}
+
+/// Writes the bundled Unix shell integration files into the `localfs`-judged directory `dir`,
+/// creating missing subdirectories (`fish/vendor_conf.d`) and refreshing any file whose bytes differ.
+pub fn write_unix_scripts(dir: &crate::localfs::LocalPath) -> std::io::Result<()> {
+    if !crate::localfs::is_dir(dir) {
+        crate::localfs::create_dir_all(dir)?;
+    }
+    for f in &crate::ssh_inject::FILES {
+        let target_dir = if f.subdir.is_empty() {
+            dir.clone()
+        } else {
+            let mut cur = dir.clone();
+            for comp in f.subdir.split('/').filter(|c| !c.is_empty()) {
+                cur = cur.child(comp).ok_or_else(crate::localfs::refused)?;
+                if !crate::localfs::is_dir(&cur) {
+                    crate::localfs::create_dir_all(&cur)?;
+                }
+            }
+            cur
+        };
+        let file = target_dir.child(f.name).ok_or_else(crate::localfs::refused)?;
+        if crate::localfs::read(&file).ok().as_deref() != Some(f.bytes) {
+            crate::localfs::write(&file, f.bytes)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether `cmdline` starts a local Unix shell that supports automatic injection (`nu`, `zsh`,
+/// `fish`, `xonsh`, or injectable `bash`; on macOS `/bin/bash` is un-injectable bash 3.2.57).
+pub fn unix_shell_supported(cmdline: &str, allow_system_bash: bool) -> bool {
+    let Ok(words) = crate::posix_words::split(cmdline) else { return false };
+    let Some(shell) = words.first() else { return false };
+    let lowered = crate::ssh_inject::last_component(shell).to_lowercase();
+    let name = lowered.strip_prefix('-').unwrap_or(&lowered);
+    match name {
+        "nu" | "zsh" | "fish" | "xonsh" => true,
+        "bash" => allow_system_bash || shell != "/bin/bash",
+        _ => false,
+    }
+}
+
+fn quote_posix(word: &str) -> String {
+    if word.is_empty() {
+        return "''".to_string();
+    }
+    if word.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'@' | b'%' | b'+' | b'=' | b':' | b',' | b'.' | b'/' | b'-')) {
+        return word.to_string();
+    }
+    format!("'{}'", word.replace('\'', "'\\''"))
+}
+
+/// Computes environment delta (`NAME=VALUE` and `-NAME` removals) and an optional rewritten
+/// command line for local Unix shell auto-injection (`nu` via `NU_VENDOR_AUTOLOAD_DIR`, plus
+/// `zsh`/`bash`/`fish`/`xonsh`). Returns `None` when the shell is unsupported or non-interactive.
+pub fn unix_inject(cmdline: &str, dir: &str, home: &str, env: &[(String, String)], allow_system_bash: bool) -> Option<(Vec<String>, Option<String>)> {
+    if !unix_shell_supported(cmdline, allow_system_bash) {
+        return None;
+    }
+    let words = crate::posix_words::split(cmdline).ok()?;
+    let (shell, argv) = (words.first()?, &words[1..]);
+    let (new_env, new_argv) = crate::ssh_inject::modify_remote(dir, home, env, shell, argv);
+    if new_env == env && new_argv == argv {
+        return None;
+    }
+    let mut delta = Vec::new();
+    for (k, _) in env {
+        if !new_env.iter().any(|(nk, _)| nk == k) {
+            delta.push(format!("-{k}"));
+        }
+    }
+    for (k, v) in &new_env {
+        if env.iter().find(|(ek, _)| ek == k).is_none_or(|(_, ev)| ev != v) {
+            delta.push(format!("{k}={v}"));
+        }
+    }
+    let rewritten = (new_argv != argv).then(|| {
+        std::iter::once(shell.as_str())
+            .chain(new_argv.iter().map(String::as_str))
+            .map(quote_posix)
+            .collect::<Vec<_>>()
+            .join(" ")
+    });
+    Some((delta, rewritten))
+}
+
+/// Builds the effective environment pairs (inherited process environment plus session overrides)
+/// so local Unix injection preserves existing `ZDOTDIR`, `XONSHRC`, `ENV`, or `HISTFILE`.
+pub fn inherited_and_session_env(session_env: &[String]) -> Vec<(String, String)> {
+    let mut pairs: Vec<(String, String)> = std::env::vars().collect();
+    for entry in session_env {
+        if let Some(gone) = entry.strip_prefix('-').filter(|n| !n.is_empty() && !n.contains('=')) {
+            pairs.retain(|(k, _)| k != gone);
+        } else if let Some((k, v)) = entry.split_once('=') {
+            match pairs.iter_mut().find(|(ek, _)| ek == k) {
+                Some(pair) => pair.1 = v.to_string(),
+                None => pairs.push((k.to_string(), v.to_string())),
+            }
+        }
+    }
+    pairs
+}
+
+/// Applies `delta` (`NAME=VALUE` or `-NAME`) onto the session's `env` entry list.
+pub fn apply_env_delta(session_env: &mut Vec<String>, delta: &[String]) {
+    for entry in delta {
+        if let Some(gone) = entry.strip_prefix('-').filter(|n| !n.is_empty() && !n.contains('=')) {
+            session_env.retain(|e| e.split_once('=').is_none_or(|(k, _)| k != gone) && e != entry);
+            session_env.push(entry.clone());
+        } else if let Some((k, _)) = entry.split_once('=') {
+            session_env.retain(|e| e.split_once('=').is_none_or(|(ek, _)| ek != k) && e.strip_prefix('-') != Some(k));
+            session_env.push(entry.clone());
+        }
+    }
+}
+
 /// A shell the injection supports.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Shell {
@@ -195,5 +316,41 @@ mod tests {
         assert_eq!(inject(r#"pwsh -WorkingDirectory "C:\my dir"#, p), None, "an unterminated quote");
         assert_eq!(inject(r#"pwsh -WorkingDirectory "C:\dir\""#, p), None, "an escaped quote ends the argument late");
         assert_eq!(inject(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoLogo"#, p).as_deref().map(|s| s.ends_with(" -NoExit -Command \"Invoke-Expression ([IO.File]::ReadAllText('C:\\A\\s.ps1'))\"")), Some(true));
+    }
+
+    #[test]
+    fn local_unix_auto_injection_sets_nu_vendor_autoload_dir() {
+        let _td = crate::test_tmp::TempDir::new("unix-inject");
+        let dir = unix_script_dir(_td.path());
+        let local = crate::localfs::LocalPath::judge(&dir).expect("temp dir is local");
+        write_unix_scripts(&local).expect("write scripts");
+        let nu_script = local.child("iterm2_shell_integration.nu").expect("nu script child");
+        assert!(crate::localfs::is_file(&nu_script));
+        let dir_str = local.path().to_str().unwrap();
+        let (delta, rewritten) = unix_inject("/opt/homebrew/bin/nu", dir_str, "/home/u", &[], false).expect("nu injects");
+        assert_eq!(rewritten, None);
+        assert_eq!(delta, vec![format!("NU_VENDOR_AUTOLOAD_DIR={dir_str}")]);
+    }
+
+    #[test]
+    fn local_unix_auto_injection_handles_posix_shells() {
+        let dir = "/tmp/termurion-si";
+        let (delta, rewritten) = unix_inject("/bin/zsh", dir, "/home/u", &[("ZDOTDIR".into(), "/home/u/.zsh".into())], false).expect("zsh injects");
+        assert_eq!(rewritten, None);
+        assert_eq!(delta, vec!["ZDOTDIR=/tmp/termurion-si", "IT2_ORIG_ZDOTDIR=/home/u/.zsh", "ITERM_INJECT_SHELL_INTEGRATION=1"]);
+
+        let (delta, rewritten) = unix_inject("/usr/bin/fish", dir, "/home/u", &[], false).expect("fish injects");
+        assert_eq!(rewritten, None);
+        assert_eq!(delta, vec!["XDG_DATA_DIRS=/tmp/termurion-si", "IT2_FISH_XDG_DATA_DIRS=/tmp/termurion-si"]);
+
+        let (delta, rewritten) = unix_inject("bash --norc", dir, "/home/u", &[], false).expect("bash injects");
+        assert_eq!(rewritten.as_deref(), Some("bash --posix"));
+        assert!(delta.contains(&"ENV=/tmp/termurion-si/bash-si-loader".to_string()));
+        assert!(delta.contains(&"IT2_BASH_INJECT=1 no-rc".to_string()));
+
+        assert_eq!(unix_inject("/bin/bash", dir, "/home/u", &[], false), None, "macOS system /bin/bash is skipped");
+        assert!(unix_inject("/bin/bash", dir, "/home/u", &[], true).is_some(), "Linux /bin/bash is injected");
+        assert_eq!(unix_inject("bash -c ls", dir, "/home/u", &[], true), None, "non-interactive bash is untouched");
+        assert_eq!(unix_inject("/bin/tcsh", dir, "/home/u", &[], true), None, "tcsh cannot be auto-injected");
     }
 }

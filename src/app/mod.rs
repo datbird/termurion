@@ -5052,10 +5052,10 @@ impl App {
             self.host = None;
             self.banners.set_standing("host", "The session host stopped. New shells run inside Termurion, so they end with it.", "the session host is chosen for this run");
         }
-        let (env, cookie) = self.session_env(id, &p, transport, &cmd);
+        let (mut env, cookie) = self.session_env(id, &p, transport, &cmd);
         // Only the profile's own shell is injected; `cmd` stays the profile's line for the pane,
         // its banner and its title (B6).
-        let injected = self.injected_command(&p, &cmd, transport);
+        let injected = self.injected_command(&p, &cmd, transport, &mut env);
         let launch = injected.as_deref().unwrap_or(&cmd);
         if let Some(h) = &self.host {
             h.set_direct(self.globals.bool("ReadSessionOutputInApp"));
@@ -5102,19 +5102,40 @@ impl App {
         }
     }
 
-    /// The command line with the PowerShell shell integration loaded, when the profile asks
-    /// ("Load Shell Integration Automatically"), the launch is the profile's own shell on
-    /// ConPTY (never a git, orchestrated, script or API command, never an SSH profile), the
-    /// shell is PowerShell and the script is written (`PS:3633-3653`). None leaves the line as
-    /// it is.
-    fn injected_command(&mut self, p: &Profile, cmd: &str, transport: crate::ssh_transport::Transport) -> Option<String> {
+    /// The command line and environment with shell integration loaded, when the profile asks
+    /// ("Load Shell Integration Automatically"), the launch is the profile's own shell on a
+    /// local transport (never a git, orchestrated, script or API command, never an SSH profile):
+    /// PowerShell on Windows (`PS:3633-3653`), and `nu`/`zsh`/`bash`/`fish`/`xonsh` on Unix.
+    fn injected_command(&mut self, p: &Profile, cmd: &str, transport: crate::ssh_transport::Transport, env: &mut Vec<String>) -> Option<String> {
         let own = self.start_command_override.is_none() && self.start_env_override.is_none();
         if !own || transport != crate::ssh_transport::Transport::Conpty || profile::is_ssh(p) || !p.bool("Load Shell Integration Automatically") {
             return None;
         }
-        crate::shell_inject::shell_of(cmd)?;
-        let script = self.ensure_pwsh_script()?;
-        crate::shell_inject::inject(cmd, &script)
+        if crate::platform::IS_WINDOWS {
+            crate::shell_inject::shell_of(cmd)?;
+            let script = self.ensure_pwsh_script()?;
+            return crate::shell_inject::inject(cmd, &script);
+        }
+        let allow_system_bash = crate::platform::OS_NAME != "macOS";
+        if !crate::shell_inject::unix_shell_supported(cmd, allow_system_bash) {
+            return None;
+        }
+        let dir = self.ensure_unix_shell_integration()?;
+        let home = crate::platform::paths::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
+        let combined = crate::shell_inject::inherited_and_session_env(env);
+        let (delta, rewritten) = crate::shell_inject::unix_inject(cmd, &dir, &home, &combined, allow_system_bash)?;
+        crate::shell_inject::apply_env_delta(env, &delta);
+        rewritten
+    }
+
+    fn ensure_unix_shell_integration(&mut self) -> Option<String> {
+        let dir_path = crate::shell_inject::unix_script_dir(&crate::platform::paths::config_base());
+        let dir = crate::localfs::LocalPath::judge(&dir_path)?;
+        if let Err(e) = crate::shell_inject::write_unix_scripts(&dir) {
+            self.banners.set_clearing("install", format!("Could not save {}: {e}", dir.path().display()));
+            return None;
+        }
+        dir.path().to_str().map(str::to_string)
     }
 
     /// The command profile `p` starts and its transport. An SSH profile runs `it2ssh.exe` from
@@ -7615,6 +7636,7 @@ impl App {
                     let cover = self.auto_composer_cover(id, rect);
                     let look = self.cursor_look_for(id, self.focused && id == tab.focused(), cover.is_none());
                     let reduce = self.store.get(&p.profile).is_some_and(|pr| pr.bool("Reduce Flicker"));
+                    let hold_repaint = self.globals.bool("HoldScreenDuringPromptRepaint");
                     // One lock for the whole row read: the helpers above take their own.
                     let mut s = p.screen();
                     if let Some(c) = row_cache.as_mut() {
@@ -7648,22 +7670,24 @@ impl App {
                             }
                         }
                     }
+                    let alt = s.alt_screen();
+                    let keep_held = crate::flicker::should_keep_held(reduce, hold_repaint, alt, s.marks.entering_command());
                     // Parse While Drawing: the rows are built from a copy once the parse thread is
-                    // let go (`Frame::defer`). A composer, Reduce Flicker, an IME composition or a
-                    // picture draws the pane now, after the deferred panes before it.
-                    let defer = self.parse_thread.is_some() && cover.is_none() && !reduce && look.ime.is_none() && !scene::shows_images(&s);
+                    // let go (`Frame::defer`). A composer, Reduce Flicker, prompt repaint hold, an
+                    // IME composition or a picture draws the pane now, after the deferred panes before it.
+                    let defer = self.parse_thread.is_some() && cover.is_none() && !keep_held && look.ime.is_none() && !scene::shows_images(&s);
                     if !defer {
                         frame.settle();
                     }
                     let marks = crate::flicker::Marks::of(&frame);
                     let (overlay_from, underline_from, strike_from, glyph_from) = (frame.mark(scene::List::Overlay), frame.mark(scene::List::Underlines), frame.mark(scene::List::Strikes), frame.mark(scene::List::Glyphs));
-                    // Reduce Flicker: while the program has the cursor hidden, the pane's last
-                    // live picture stands in for the one it is drawing.
-                    let hidden_at = s.cursor_hidden_at;
-                    let hold = crate::flicker::holding(reduce, hidden_at, Instant::now());
-                    let alt = s.alt_screen();
+                    // Reduce Flicker or HoldScreenDuringPromptRepaint: while the cursor is hidden,
+                    // the pane's last live picture stands in for the one it is drawing.
+                    let now = Instant::now();
+                    let repaint_at = s.prompt_repaint_holding(now).then_some(s.repaint_hold_at).flatten();
+                    let hold_at = crate::flicker::hold_start(reduce, s.cursor_hidden_at, hold_repaint && !alt, repaint_at, now);
                     let images_from = frame.mark(scene::List::Images);
-                    match p.held.as_ref().filter(|h| hold && h.usable(rect, alt, face, cell, hidden_at)) {
+                    match p.held.as_ref().filter(|h| hold_at.is_some() && h.usable(rect, alt, face, cell, hold_at)) {
                         Some(h) => {
                             h.replay(&mut frame);
                             let from = frame.at(images_from);
@@ -7672,7 +7696,7 @@ impl App {
                                 let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
                                 composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
                             }
-                            held_updates.push((id, None, hidden_at.map(|t| t + crate::flicker::HOLD)));
+                            held_updates.push((id, None, hold_at.map(|t| t + crate::flicker::HOLD)));
                         }
                         None => {
                             draw.fx_rules = Some(p.fx_rules.clone());
@@ -7698,8 +7722,9 @@ impl App {
                                 let (o, u, st, g) = (frame.at(overlay_from), frame.at(underline_from), frame.at(strike_from), frame.at(glyph_from));
                                 composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
                             }
-                            // Kept for the next hold; dropped when the switch is off.
-                            let held = reduce.then(|| crate::flicker::Held::slice(&frame, &marks, Instant::now(), rect, alt, face, cell));
+                            // Kept for the next hold; dropped when the switch is off (or not while
+                            // a prompt-repaint hold is active without Reduce Flicker).
+                            let held = (reduce || (keep_held && hold_at.is_none())).then(|| crate::flicker::Held::slice(&frame, &marks, now, rect, alt, face, cell));
                             held_updates.push((id, held, None));
                         }
                     }

@@ -1993,6 +1993,8 @@ mod install_tests {
         assert_eq!(install_plan("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"), Plan::Pwsh);
         assert_eq!(install_plan("wsl.exe -d Ubuntu"), Plan::Curl);
         assert_eq!(install_plan("C:\\Program Files\\Git\\bin\\bash.exe --login"), Plan::Curl);
+        assert_eq!(install_plan("nu"), Plan::Curl);
+        assert_eq!(install_plan("/opt/homebrew/bin/nu --interactive"), Plan::Curl);
         assert_eq!(install_plan("cmd.exe"), Plan::Unsupported);
     }
 }
@@ -2013,9 +2015,12 @@ pub(super) const INSTALL_UTILITIES_KEY: &str = "NoSyncInstallUtilities";
 
 pub(super) fn install_plan(cmdline: &str) -> Plan {
     let c = cmdline.to_lowercase();
+    let first = c.split_whitespace().next().unwrap_or("");
+    let stem = first.trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("");
+    let stem = stem.strip_suffix(".exe").unwrap_or(stem);
     if c.contains("pwsh") || c.contains("powershell") {
         Plan::Pwsh
-    } else if ["wsl", "bash", "zsh", "fish", "ssh"].iter().any(|s| c.contains(s)) {
+    } else if ["wsl", "bash", "zsh", "fish", "ssh"].iter().any(|s| c.contains(s)) || matches!(stem, "nu" | "xonsh" | "tcsh" | "csh") {
         Plan::Curl
     } else {
         Plan::Unsupported

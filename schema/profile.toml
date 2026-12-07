@@ -280,7 +280,7 @@ section = ""
 label = "Load shell integration automatically"
 type = "bool"
 default = false
-help = "Automatically injects the shell integration script at session start: for PowerShell here, and for the shells of an SSH integration session (zsh, fish and xonsh) on the remote host."
+help = "Automatically injects the shell integration script at session start: for PowerShell on Windows, and for bash, fish, nu, xonsh and zsh locally on Unix or over SSH integration."
 light_dark = false
 macos_only = false
 

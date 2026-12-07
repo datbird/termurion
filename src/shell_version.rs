@@ -4,7 +4,7 @@
 //! unless that account on that host was silenced.
 
 /// The latest script version by shell (`iTermLatestVersionByShell.h`).
-pub const LATEST: [(&str, i64); 5] = [("bash", 22), ("fish", 25), ("tcsh", 9), ("xonsh", 4), ("zsh", 19)];
+pub const LATEST: [(&str, i64); 6] = [("bash", 22), ("fish", 25), ("nu", 1), ("tcsh", 9), ("xonsh", 4), ("zsh", 19)];
 
 /// The oldest version that is not critically out of date, read while
 /// `NotifyOnlyForCriticalShellIntegrationUpdates` is on (its default).
@@ -122,7 +122,11 @@ mod tests {
             assert!(!outdated(Some(latest as u32), Some(shell), false), "{shell}");
         }
         assert!(!outdated(Some(1), Some("xonsh"), true), "xonsh has no critical entry");
-        assert_eq!(LATEST, [("bash", 22), ("fish", 25), ("tcsh", 9), ("xonsh", 4), ("zsh", 19)]);
+        assert!(!outdated(Some(1), Some("nu"), true), "nu has no critical entry");
+        assert!(outdated(Some(0), Some("nu"), false));
+        assert!(!outdated(Some(1), Some("nu"), false));
+        assert!(!outdated(Some(2), Some("nu"), false));
+        assert_eq!(LATEST, [("bash", 22), ("fish", 25), ("nu", 1), ("tcsh", 9), ("xonsh", 4), ("zsh", 19)]);
         assert_eq!(CRITICAL, [("tcsh", 2), ("bash", 5), ("zsh", 5), ("fish", 5)]);
         assert_eq!(silence_key("rob", "pc"), "SuppressShellIntegrationUpgradeAnnouncementForHost_rob@pc");
         assert_eq!(silence_key("", ""), "SuppressShellIntegrationUpgradeAnnouncementForHost_@");

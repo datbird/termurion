@@ -174,6 +174,8 @@ pub struct Marks {
     pub(crate) last_command: Option<u32>,
     /// Between 133;B and 133;C.
     in_command: bool,
+    /// True between a redrawing 133;A (while `in_command` was true) and its closing 133;B/C/D.
+    repainting: bool,
     /// After 133;C until the command ends or the next prompt starts: a command runs and its
     /// output started at `output_start`.
     running: bool,
@@ -213,6 +215,14 @@ pub struct Marks {
     path_for: Option<u32>,
     /// Folders in prompts a click opens the navigator on, anchored so reflow keeps them.
     pub path_marks: Vec<crate::pathnav::PathMark>,
+}
+
+impl Marks {
+    /// Whether the shell is currently entering a command (between 133;B and 133;C, including a
+    /// prompt redraw).
+    pub fn entering_command(&self) -> bool {
+        self.in_command || self.repainting
+    }
 }
 
 /// The one escape loop: %XX to bytes. Strict stops at a `%` without two hex digits after it;
@@ -1691,6 +1701,7 @@ impl Screen {
                 let events = self.prompt_state.a(aid.as_deref());
                 self.composer_events.extend(events);
                 let redraw = self.marks.in_command;
+                self.marks.repainting = redraw;
                 self.prompt_start(kind, aid, fresh_line);
                 // A prompt redrawn at its own start while a command is typed keeps the range
                 // (`MS:3719-3727`).
@@ -1718,6 +1729,7 @@ impl Screen {
                     }
                 }
                 self.marks.awaiting_b = false;
+                self.marks.repainting = false;
                 let events = self.prompt_state.b();
                 self.composer_events.extend(events);
                 self.marks.in_command = true;
@@ -1749,6 +1761,8 @@ impl Screen {
                 }
             }
             Osc::OutputStart => {
+                self.marks.repainting = false;
+                self.repaint_hold_at = None;
                 let events = self.prompt_state.c();
                 self.composer_events.extend(events);
                 if !std::mem::take(&mut self.marks.in_command) {
@@ -1806,6 +1820,8 @@ impl Screen {
                 self.shell_mut().history.push(CommandRecord { command: text, cwd, host, start: now, end: None, code: None });
             }
             Osc::CommandEnd { code, aid } => {
+                self.marks.repainting = false;
+                self.repaint_hold_at = None;
                 let events = self.prompt_state.d();
                 self.composer_events.extend(events);
                 self.marks.running = false;

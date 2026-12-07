@@ -266,6 +266,8 @@ pub struct Screen {
     bidi_cache: std::cell::RefCell<std::collections::HashMap<u64, BidiEntry>>,
     /// When the program hid the cursor (DECTCEM), until it shows it again (Reduce Flicker).
     pub cursor_hidden_at: Option<std::time::Instant>,
+    /// When DECRST 25 arrived during `EnteringCommand` on the main screen (`HoldScreenDuringPromptRepaint`).
+    pub repaint_hold_at: Option<std::time::Instant>,
     /// Where a hidden cursor landed after the last keystroke, in grid lines and columns: with
     /// two tmux panes of Claude Code, the pane being typed in (`scene::painted_cursor`).
     pub echo_at: Option<(i32, usize)>,
@@ -958,6 +960,7 @@ impl Screen {
             events,
             palette,
             cursor_hidden_at: None,
+            repaint_hold_at: None,
             echo_at: None,
             title: None,
             allow_title: true,
@@ -2663,8 +2666,16 @@ impl Screen {
         self.term.max_url_len = rules.max_url;
         self.term.save_screen_on_clear = rules.save_on_clear;
         self.term.tabs_wrap = rules.tabs_wrap;
+        if !rules.hold_screen_during_prompt_repaint {
+            self.repaint_hold_at = None;
+        }
         self.rules = rules;
         self.push_width_rule();
+    }
+
+    /// Whether a prompt-repaint hold is active at `now` (`HoldScreenDuringPromptRepaint`).
+    pub fn prompt_repaint_holding(&self, now: std::time::Instant) -> bool {
+        self.rules.hold_screen_during_prompt_repaint && !self.alt_screen() && crate::flicker::holding(true, self.repaint_hold_at, now)
     }
 
     /// The profile's Answerback String (iTerm2 sends it, in the session's encoding, for ENQ).
@@ -3033,10 +3044,20 @@ impl Screen {
             self.rebase_history_rows(below, by, api_from);
         }
         // DECTCEM: the time the cursor went away (the first, while it stays away).
-        match (self.term.mode().contains(TermMode::SHOW_CURSOR), self.cursor_hidden_at) {
+        let show_cursor = self.term.mode().contains(TermMode::SHOW_CURSOR);
+        let alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        let was_hidden = self.cursor_hidden_at.is_some();
+        match (show_cursor, self.cursor_hidden_at) {
             (true, Some(_)) => self.cursor_hidden_at = None,
             (false, None) => self.cursor_hidden_at = Some(std::time::Instant::now()),
             _ => {}
+        }
+        if show_cursor || alt || !self.rules.hold_screen_during_prompt_repaint {
+            if self.repaint_hold_at.is_some() {
+                self.repaint_hold_at = None;
+            }
+        } else if !was_hidden && self.marks.entering_command() {
+            self.repaint_hold_at = self.cursor_hidden_at;
         }
         // The first character printed after a keystroke is its echo, drawn in the pane being
         // typed in; a hidden cursor makes it the effects' anchor (`scene::painted_cursor`).
@@ -8330,5 +8351,59 @@ mod tests {
             assert_eq!(raw_row(&s, 0), "abcdefghiZ");
             assert_eq!(raw_row(&s, 1), "Y         ");
         }
+    }
+
+    #[test]
+    fn a_prompt_repaint_does_not_blink() {
+        let mut s = Screen::new(40, 4);
+        // Enter a prompt and reach EnteringCommand (133;A ... 133;B).
+        s.feed(b"\x1b]133;A\x07> \x1b]133;B\x07echo hi");
+        assert!(s.marks.entering_command());
+        assert!(!s.prompt_repaint_holding(std::time::Instant::now()));
+
+        // Split read 1: DECRST 25 + erase + OSC 133;A (command erased, cursor hidden).
+        s.feed(b"\x1b[?25l\x1b[2K\r\x1b]133;A\x07> ");
+        let t0 = s.repaint_hold_at.expect("prompt repaint hold armed");
+        assert!(s.prompt_repaint_holding(t0));
+        assert!(s.prompt_repaint_holding(t0 + std::time::Duration::from_millis(150)));
+        assert!(!s.prompt_repaint_holding(t0 + std::time::Duration::from_millis(200)), "200 ms deadline expires hold");
+
+        // Split read 2: 133;B + command + DECSET 25 releases hold immediately.
+        s.feed(b"\x1b]133;B\x07echo hi\x1b[?25h");
+        assert_eq!(s.repaint_hold_at, None);
+        assert!(!s.prompt_repaint_holding(std::time::Instant::now()));
+
+        // 133;C (running command) releases hold, and DECRST 25 outside EnteringCommand does not arm it.
+        s.feed(b"\x1b[?25l\x1b[2K\r\x1b]133;A\x07> ");
+        assert!(s.repaint_hold_at.is_some());
+        s.feed(b"\x1b]133;C\x07");
+        assert_eq!(s.repaint_hold_at, None);
+        assert!(!s.marks.entering_command());
+        s.feed(b"\x1b[?25h\x1b[?25l");
+        assert_eq!(s.repaint_hold_at, None, "outside EnteringCommand, DECRST 25 does not arm prompt-repaint hold");
+
+        // 133;D and alt-screen entry release hold too.
+        s.feed(b"\x1b[?25h\x1b]133;D;0\x07\x1b]133;A\x07> \x1b]133;B\x07");
+        s.feed(b"\x1b[?25l");
+        assert!(s.repaint_hold_at.is_some());
+        s.feed(b"\x1b]133;D;0\x07");
+        assert_eq!(s.repaint_hold_at, None);
+
+        s.feed(b"\x1b[?25h\x1b]133;A\x07> \x1b]133;B\x07\x1b[?25l");
+        assert!(s.repaint_hold_at.is_some());
+        s.feed(b"\x1b[?1049h");
+        assert_eq!(s.repaint_hold_at, None);
+        assert!(!s.prompt_repaint_holding(std::time::Instant::now()));
+    }
+
+    #[test]
+    fn the_hold_setting_off_draws_every_frame() {
+        let mut s = Screen::new(40, 4);
+        s.set_rules(crate::emu::Rules { hold_screen_during_prompt_repaint: false, ..Default::default() });
+        s.feed(b"\x1b]133;A\x07> \x1b]133;B\x07echo hi");
+        assert!(s.marks.entering_command());
+        s.feed(b"\x1b[?25l\x1b[2K\r\x1b]133;A\x07> ");
+        assert_eq!(s.repaint_hold_at, None);
+        assert!(!s.prompt_repaint_holding(std::time::Instant::now()));
     }
 }

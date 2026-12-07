@@ -4439,6 +4439,15 @@ default = true
 help = "Use multi-pass underline renderer?\nFixes underline gaps with ligature fonts. Requires restart."
 
 [[setting]]
+key = "HoldScreenDuringPromptRepaint"
+tab = "Advanced"
+section = "Drawing"
+label = "Keep showing the screen as it was while the shell redraws its prompt?"
+type = "bool"
+default = true
+help = "Keep showing the screen as it was while the shell redraws its prompt?\nSome line editors, such as nushell\u2019s, redraw the prompt and command line on every keystroke. When enabled, Termurion keeps drawing the screen as it was until the redraw finishes so the command doesn\u2019t blink."
+
+[[setting]]
 key = "ShowMetalFPSmeter"
 tab = "Advanced"
 section = "Drawing"

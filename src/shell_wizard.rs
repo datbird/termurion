@@ -43,14 +43,16 @@ pub const WAITING_TEXT: &str = "\u{23f3} Waiting for command to complete\u{2026}
 pub const SEND_AGAIN: &str = "Send Again";
 pub const STEP1_DISCOVER: &str = "1. Discover.";
 pub const CONTINUE_TO_DISCOVER: &str = "\u{27a1} Select \u{201c}Continue\u{201d} to discover.";
-pub const SHELL_NOT_SUPPORTED: &str = "\u{1f6d1} Your shell is not supported.\n\nOnly bash, fish, tcsh, xonsh, and zsh work with shell integration";
+pub const SHELL_NOT_SUPPORTED: &str = "\u{1f6d1} Your shell is not supported.\n\nOnly bash, fish, nu, tcsh, xonsh, and zsh work with shell integration";
 pub const STEP2_WRITE: &str = "Step 2. Write the shell integration script.";
 pub const CONTINUE_TO_WRITE: &str = "\u{27a1} Select \u{201c}Continue\u{201d} to write the shell integration script.";
+pub const WRITE_FAILED: &str = "\u{1f6d1} The shell integration script was not written. Check the terminal for errors, then select \u{201c}Continue\u{201d} to try again.";
 pub const WROTE: &str = "\u{2705} Wrote the shell integration script.";
 pub const STEP3_INSTALL: &str = "Step 3. Install Termurion utility scripts.";
 pub const CONTINUE_TO_INSTALL: &str = "\u{27a1} Select \u{201c}Continue\u{201d} to install Termurion utility scripts.";
 pub const INSTALLED: &str = "\u{2705} Installed Termurion utility scripts.";
 pub const XONSH_DONE: &str = "\u{2705} Xonsh auto-loads scripts from rc.d (no dotfile update needed).";
+pub const NU_DONE: &str = "\u{2705} nushell auto-loads scripts from its autoload directory (no dotfile update needed).";
 pub const CONTINUE_TO_UPDATE: &str = "\u{27a1} Select \u{201c}Continue\u{201d} to update your shell\u{2019}s dotfile.";
 pub const UPDATED: &str = "\u{2705} Updated your shell\u{2019}s dotfile.";
 pub const DONE_PROCEED: &str = "Done! Select \u{201c}Continue\u{201d} to proceed.";
@@ -65,6 +67,11 @@ pub fn xonsh_step(n: i32) -> String {
     format!("Step {n}. Xonsh auto-loads scripts from rc.d (no dotfile update needed).")
 }
 
+/// "Step %d. nushell auto-loads scripts from its autoload directory (no dotfile update needed)."
+pub fn nu_step(n: i32) -> String {
+    format!("Step {n}. nushell auto-loads scripts from its autoload directory (no dotfile update needed).")
+}
+
 /// "Step %d. Update your shell’s dotfile."
 pub fn update_step(n: i32) -> String {
     format!("Step {n}. Update your shell\u{2019}s dotfile.")
@@ -74,6 +81,7 @@ pub fn update_step(n: i32) -> String {
 pub enum Shell {
     Bash,
     Fish,
+    Nu,
     Tcsh,
     Xonsh,
     Zsh,
@@ -86,6 +94,7 @@ impl Shell {
         match self {
             Shell::Bash => "bash",
             Shell::Fish => "fish",
+            Shell::Nu => "nu",
             Shell::Tcsh => "tcsh",
             Shell::Xonsh => "xonsh",
             Shell::Zsh => "zsh",
@@ -97,12 +106,19 @@ impl Shell {
         match name {
             "bash" => Shell::Bash,
             "fish" => Shell::Fish,
+            "nu" => Shell::Nu,
             // macOS's /bin/csh is tcsh.
             "tcsh" | "csh" => Shell::Tcsh,
             "xonsh" => Shell::Xonsh,
             "zsh" => Shell::Zsh,
             _ => Shell::Unknown,
         }
+    }
+
+    /// `iTermShellIntegrationShellLoadsScriptAutomatically`: shells that auto-load from a directory
+    /// and leave dotfiles untouched.
+    pub fn loads_automatically(self) -> bool {
+        matches!(self, Shell::Xonsh | Shell::Nu)
     }
 }
 
@@ -149,8 +165,8 @@ const PS2: &str = "^>( |$)";
 
 /// `launchBashString`.
 pub fn launch_bash(shell: Shell) -> String {
-    if shell == Shell::Xonsh {
-        // Xonsh: bash -c sets the prompts, then runs an interactive bash.
+    if shell.loads_automatically() {
+        // Xonsh and nushell: bash -c sets the prompts, then runs an interactive bash.
         return "bash -c 'INPUTRC=/dev/null PS1=\">> \" PS2=\"> \" bash --noprofile --norc'\n".to_string();
     }
     "bash --noprofile --norc\nINPUTRC='/dev/null' bash --noprofile --norc\n PS1='>> '; PS2='> '\n".to_string()
@@ -158,13 +174,16 @@ pub fn launch_bash(shell: Shell) -> String {
 
 /// `exitBashString`.
 pub fn exit_bash(shell: Shell) -> &'static str {
-    if shell == Shell::Xonsh { "exit\n" } else { "exit\nexit\n" }
+    if shell.loads_automatically() { "exit\n" } else { "exit\nexit\n" }
 }
 
 /// `shellIntegrationPath`.
 pub fn script_path(shell: Shell, dotdir: &str) -> String {
     if shell == Shell::Xonsh {
         return "~/.config/xonsh/rc.d/iterm2.xsh".to_string();
+    }
+    if shell == Shell::Nu {
+        return "\"$IT2_NU_AUTOLOAD_DIR/iterm2_shell_integration.nu\"".to_string();
     }
     format!("{dotdir}/.iterm2_shell_integration.{}", shell.name())
 }
@@ -175,11 +194,12 @@ pub fn utility_names() -> Vec<&'static str> {
 }
 
 /// `scriptForCurrentShell`: the shell's script, and with utilities the aliases (or the PATH line
-/// for xonsh) that put them in reach.
+/// for xonsh and nushell) that put them in reach.
 pub fn script_text(shell: Shell, dotdir: &str, utilities: bool) -> Option<String> {
     let name = match shell {
         Shell::Bash => "iterm2_shell_integration.bash",
         Shell::Fish => "iterm2_shell_integration.fish",
+        Shell::Nu => "iterm2_shell_integration.nu",
         Shell::Tcsh => "iterm2_shell_integration.tcsh",
         Shell::Xonsh => "iterm2_shell_integration.xonsh",
         Shell::Zsh => "iterm2_shell_integration.zsh",
@@ -193,6 +213,10 @@ pub fn script_text(shell: Shell, dotdir: &str, utilities: bool) -> Option<String
     text.push('\n');
     if shell == Shell::Xonsh {
         text.push_str("$PATH.insert(0, $HOME + '/.iterm2')");
+        return Some(text);
+    }
+    if shell == Shell::Nu {
+        text.push_str("$env.PATH = ($env.PATH | prepend ($env.HOME | path join \".iterm2\"))");
         return Some(text);
     }
     // tcsh's alias takes a space where the other shells take an equals sign.
@@ -211,8 +235,12 @@ pub fn dotfile_command(shell: Shell, dotdir: &str) -> String {
 
 /// `discoverShell:` (the first command; zsh asks a second one for its dotfile folder).
 pub fn discover_steps() -> Vec<Step> {
-    vec![step("echo My shell is $SHELL\n", "^My shell is (.+)")]
+    vec![step("sh -c 'echo My shell is $SHELL'\n", "^My shell is (.+)")]
 }
+
+const NU_AUTOLOAD_DIR_COMMAND: &str = "IT2_NU_AUTOLOAD_DIR=$(\"$SHELL\" --no-config-file -c 'print ($nu.user-autoload-dirs? | default [($nu.data-dir | path join vendor autoload)] | first)'); mkdir -p \"$IT2_NU_AUTOLOAD_DIR\"; echo iTerm2-nu-autoload-dir-\"\"ready\n";
+const NU_AUTOLOAD_DIR_READY: &str = "^iTerm2-nu-autoload-dir-ready$";
+const NU_VERIFY_SCRIPT_REGEX: &str = "^iTerm2-nu-script-(written|missing)$";
 
 pub const ZSH_DOTDIR_COMMAND: &str = "echo My dotfiles go in ${ZDOTDIR:-$HOME}\n";
 pub const ZSH_DOTDIR_EXPECT: &str = "^My dotfiles go in (.*)";
@@ -225,14 +253,23 @@ fn cat_string(shell: Shell, text: &str, to: &str, steps: &mut Vec<Step>) {
     steps.push(step(exit_bash(shell), "> EOF"));
 }
 
-/// `catToScript:` — write the shell integration script.
+/// `catToScript:` (with `catToNuScript:` for nushell): write the shell integration script.
 pub fn script_steps(shell: Shell, dotdir: &str, utilities: bool) -> Option<Vec<Step>> {
     let text = script_text(shell, dotdir, utilities)?;
+    let path = script_path(shell, dotdir);
+    if shell == Shell::Nu {
+        let verify = format!("if test $? -eq 0 && test -s {path}; then chmod +x {path}; echo iTerm2-nu-script-\"\"written; else echo iTerm2-nu-script-\"\"missing; fi\n");
+        return Some(vec![
+            step(launch_bash(shell), PS1),
+            step(NU_AUTOLOAD_DIR_COMMAND, NU_AUTOLOAD_DIR_READY),
+            step(format!("cat <<'EOF' > {path}\n"), PS2),
+            step(format!("{text}\nEOF\n{verify}"), NU_VERIFY_SCRIPT_REGEX),
+        ]);
+    }
     let mut steps = vec![step(launch_bash(shell), ".")];
     if shell == Shell::Xonsh {
         steps.push(step("mkdir -p ~/.config/xonsh/rc.d\n", PS1));
     }
-    let path = script_path(shell, dotdir);
     cat_string(shell, &text, &path, &mut steps);
     steps.push(step(format!("chmod +x {path}\n"), PS1));
     steps.push(step(exit_bash(shell), PS1));
@@ -242,8 +279,9 @@ pub fn script_steps(shell: Shell, dotdir: &str, utilities: bool) -> Option<Vec<S
 /// `catToUtilities:` — unpack the utilities into `~/.iterm2`.
 pub fn utilities_steps(shell: Shell, dotdir: &str) -> Vec<Step> {
     let folder = format!("{dotdir}/.iterm2");
+    let first_expect = if shell == Shell::Nu { PS1 } else { "." };
     vec![
-        step(launch_bash(shell), "."),
+        step(launch_bash(shell), first_expect),
         step(format!("mkdir {folder}; echo ok\n"), "."),
         step(format!("cd {folder}; echo ok\n"), "^ok$"),
         step("base64 -d <<'EOF'| tar xfz -\n", "^ok$"),
@@ -268,8 +306,8 @@ pub fn dotfile_steps(shell: Shell, dotdir: &str) -> Option<Vec<Step>> {
             first.push("mkdir -p ~/.config/fish\n".to_string());
             "~/.config/fish/config.fish".to_string()
         }
-        // Xonsh loads from rc.d: nothing to amend. Unknown cannot be amended.
-        Shell::Xonsh | Shell::Unknown => return None,
+        // Xonsh and nushell autoload their scripts: nothing to amend. Unknown cannot be amended.
+        Shell::Xonsh | Shell::Nu | Shell::Unknown => return None,
     };
     Some(vec![
         step(first.concat(), PS1),
@@ -326,17 +364,23 @@ pub struct Wizard {
     run: Option<Run>,
     /// The curl page's error after an unsupported shell.
     unsupported: bool,
+    /// Set when writing the script failed verification (e.g. nushell heredoc verify).
+    write_failed: bool,
     preview: bool,
     pwsh_path: String,
 }
 
 impl Wizard {
     pub fn new(plan: Plan, utilities: bool, pwsh_path: &str) -> Wizard {
-        Wizard { page: Page::First, plan, utilities, shell: Shell::Unknown, dotdir: "~".into(), stage: -1, busy: false, run: None, unsupported: false, preview: false, pwsh_path: pwsh_path.to_string() }
+        Wizard { page: Page::First, plan, utilities, shell: Shell::Unknown, dotdir: "~".into(), stage: -1, busy: false, run: None, unsupported: false, write_failed: false, preview: false, pwsh_path: pwsh_path.to_string() }
     }
 
     pub fn busy(&self) -> bool {
         self.busy
+    }
+
+    pub fn write_failed(&self) -> bool {
+        self.write_failed
     }
 
     pub fn shell(&self) -> Shell {
@@ -365,6 +409,7 @@ impl Wizard {
         self.stage = -1;
         self.shell = Shell::Unknown;
         self.unsupported = false;
+        self.write_failed = false;
         acts
     }
 
@@ -375,6 +420,7 @@ impl Wizard {
 
     pub fn choose_offline(&mut self) {
         self.stage = 0;
+        self.write_failed = false;
         self.page = Page::Paste;
     }
 
@@ -384,7 +430,7 @@ impl Wizard {
         self.unsupported = false;
         self.busy = true;
         let command = format!("{}\n", curl_command(self.utilities));
-        self.run = Some(Run { kind: RunKind::Curl, steps: vec![step(command.clone(), r"(^Done\.$)|(^Your shell, .*, is not supported yet)")], at: 0, captures: Vec::new() });
+        self.run = Some(Run { kind: RunKind::Curl, steps: vec![step(command.clone(), r"(^Done\.$)|(^Your shell, (.*), is not supported yet)")], at: 0, captures: Vec::new() });
         vec![Act::SendText(command)]
     }
 
@@ -452,12 +498,14 @@ impl Wizard {
         self.cancel_run();
         self.page = Page::Finished;
         self.stage = 0;
+        self.write_failed = false;
         Vec::new()
     }
 
     fn start(&mut self, kind: RunKind, steps: Vec<Step>) -> Vec<Act> {
         let first = steps[0].text.clone();
         self.busy = true;
+        self.write_failed = false;
         self.run = Some(Run { kind, steps, at: 0, captures: Vec::new() });
         vec![Act::SendText(first)]
     }
@@ -467,6 +515,7 @@ impl Wizard {
         let last = if self.utilities { 4 } else { 3 };
         if self.stage < last {
             self.stage += 1;
+            self.write_failed = false;
         }
     }
 
@@ -477,6 +526,7 @@ impl Wizard {
         }
         let acts = self.stop();
         self.stage -= 1;
+        self.write_failed = false;
         acts
     }
 
@@ -485,7 +535,15 @@ impl Wizard {
         let join = |steps: Vec<Step>| steps.into_iter().map(|s| s.text).collect::<String>();
         match self.stage {
             0 => Some(join(discover_steps())),
-            1 => script_steps(self.shell, &self.dotdir, self.utilities).map(join).or_else(|| Some("# Error: your shell could not be determined or is unsupported.".to_string())),
+            1 => script_steps(self.shell, &self.dotdir, self.utilities)
+                .map(|steps| {
+                    let mut out = join(steps);
+                    if self.shell == Shell::Nu {
+                        out.push_str(exit_bash(Shell::Nu));
+                    }
+                    out
+                })
+                .or_else(|| Some("# Error: your shell could not be determined or is unsupported.".to_string())),
             2 if self.utilities => Some(join(utilities_steps(self.shell, &self.dotdir))),
             2 => Some(dotfile_steps(self.shell, &self.dotdir).map(join).unwrap_or_default()),
             3 if self.utilities => Some(dotfile_steps(self.shell, &self.dotdir).map(join).unwrap_or_default()),
@@ -518,20 +576,46 @@ impl Wizard {
         if run.at < run.steps.len() {
             return vec![Act::SendText(run.steps[run.at].text.clone())];
         }
-        let (kind, first) = (run.kind, run.captures.first().cloned().unwrap_or_default());
+        let kind = run.kind;
+        let first = run.captures.first().cloned().unwrap_or_default();
+        let cap1 = run.captures.get(1).cloned().unwrap_or_default();
+        let cap3 = run.captures.get(3).cloned().unwrap_or_default();
         self.run = None;
         self.busy = false;
         match kind {
-            RunKind::Discover => self.stage = 1,
-            RunKind::Script => self.stage = 2,
-            RunKind::Utilities => self.stage = 3,
+            RunKind::Discover => {
+                self.stage = 1;
+                self.write_failed = false;
+            }
+            RunKind::Script if self.shell == Shell::Nu => {
+                if cap1 == "written" {
+                    self.stage = 2;
+                    self.write_failed = false;
+                } else {
+                    self.write_failed = true;
+                }
+                return vec![Act::SendText(exit_bash(Shell::Nu).to_string())];
+            }
+            RunKind::Script => {
+                self.stage = 2;
+                self.write_failed = false;
+            }
+            RunKind::Utilities => {
+                self.stage = 3;
+                self.write_failed = false;
+            }
             RunKind::Dotfile { next } => {
                 self.stage = next;
+                self.write_failed = false;
                 // The last stage of the run just finished: the next Continue proceeds to the end.
             }
             RunKind::Curl => {
                 if first.starts_with("Your shell") {
-                    self.unsupported = true;
+                    if Shell::from_name(cap3.trim()) == Shell::Nu {
+                        self.choose_offline();
+                    } else {
+                        self.unsupported = true;
+                    }
                 } else {
                     self.page = Page::Finished;
                 }
@@ -562,7 +646,14 @@ impl Wizard {
         if stage < 1 {
             lines.push(STEP2_WRITE.to_string());
         } else if stage == 1 {
-            lines.push(if busy { WAITING_TEXT.to_string() } else { CONTINUE_TO_WRITE.to_string() });
+            let line = if busy {
+                WAITING_TEXT
+            } else if self.write_failed {
+                WRITE_FAILED
+            } else {
+                CONTINUE_TO_WRITE
+            };
+            lines.push(line.to_string());
             bold = Some(lines.len() - 1);
         } else {
             lines.push(WROTE.to_string());
@@ -584,6 +675,8 @@ impl Wizard {
         }
         if shell == Shell::Xonsh {
             lines.push(if stage < i { xonsh_step(i + 1) } else { XONSH_DONE.to_string() });
+        } else if shell == Shell::Nu {
+            lines.push(if stage < i { nu_step(i + 1) } else { NU_DONE.to_string() });
         } else if stage < i {
             lines.push(update_step(i + 1));
         } else if stage == i && !busy {
@@ -595,7 +688,7 @@ impl Wizard {
         } else {
             lines.push(UPDATED.to_string());
         }
-        let done = stage > i || (stage >= i && shell == Shell::Xonsh);
+        let done = stage > i || (stage >= i && shell.loads_automatically());
         if done {
             lines.push(String::new());
             bold = Some(lines.len());
@@ -613,7 +706,7 @@ impl Wizard {
     pub fn skip_enabled(&self) -> bool {
         let unavailable = self.stage == 1 && self.shell == Shell::Unknown;
         let i = if self.utilities { 3 } else { 2 };
-        let done = self.stage > i || (self.stage >= i && self.shell == Shell::Xonsh);
+        let done = self.stage > i || (self.stage >= i && self.shell.loads_automatically());
         !unavailable && !done && !self.busy
     }
 }
@@ -842,7 +935,7 @@ mod tests {
         assert_eq!(OFFLINE_CAPTION, "Guided manual installation. No download required.");
         assert_eq!(discovered("zsh"), "\u{2705} Discovered your shell: you use \u{201c}zsh\u{201d}.");
         assert_eq!(update_step(4), "Step 4. Update your shell\u{2019}s dotfile.");
-        assert!(SHELL_NOT_SUPPORTED.ends_with("Only bash, fish, tcsh, xonsh, and zsh work with shell integration"));
+        assert!(SHELL_NOT_SUPPORTED.ends_with("Only bash, fish, nu, tcsh, xonsh, and zsh work with shell integration"));
         for t in [FIRST_DESCRIPTION, SECOND_TEXT, UTILITIES_DESCRIPTION, FINISHED_TEXT] {
             assert!(!t.contains("iTerm2") && !t.contains("\u{2014}"), "{t}");
         }
@@ -893,10 +986,10 @@ mod tests {
         w.choose_offline();
         w.stage = 0;
         let acts = w.paste_continue();
-        assert_eq!(acts, vec![Act::SendText("echo My shell is $SHELL\n".to_string())]);
+        assert_eq!(acts, vec![Act::SendText("sh -c 'echo My shell is $SHELL'\n".to_string())]);
         assert!(w.busy());
         // A line that is not the answer changes nothing.
-        assert!(w.output(&lines(&["echo My shell is $SHELL"])).is_empty());
+        assert!(w.output(&lines(&["sh -c 'echo My shell is $SHELL'"])).is_empty());
         assert!(w.busy());
         let next = w.output(&lines(&["My shell is /bin/zsh"]));
         assert_eq!(next, vec![Act::SendText(ZSH_DOTDIR_COMMAND.to_string())], "zsh asks where its dotfiles go");
@@ -1005,5 +1098,75 @@ mod tests {
         w.page = Page::Paste;
         assert_eq!(typed(&w.paste_back()), vec!["\u{15}EOF\n)\nexit\nexit\n".to_string()]);
         assert_eq!(w.stage, 1);
+    }
+
+    #[test]
+    fn nu_wizard_falls_back_to_offline_installer() {
+        let mut w = Wizard::new(Plan::Unix, false, "");
+        w.choose_download();
+        let acts = w.download_continue();
+        assert_eq!(acts.len(), 1);
+        assert!(w.busy());
+        let reply = w.output(&lines(&["Your shell, nu, is not supported yet"]));
+        assert!(reply.is_empty());
+        assert_eq!(w.page, Page::Paste);
+        assert_eq!(w.stage, 0);
+        assert!(!w.busy());
+        assert!(!w.unsupported);
+    }
+
+    #[test]
+    fn nu_is_a_supported_wizard_shell_and_verifies_write() {
+        assert_eq!(Shell::from_name("nu"), Shell::Nu);
+        assert_eq!(Shell::Nu.name(), "nu");
+        assert!(Shell::Nu.loads_automatically());
+        assert_eq!(script_path(Shell::Nu, "~"), "\"$IT2_NU_AUTOLOAD_DIR/iterm2_shell_integration.nu\"");
+        assert!(dotfile_steps(Shell::Nu, "~").is_none());
+
+        let with = script_text(Shell::Nu, "~", true).expect("nu script with utilities");
+        assert!(with.ends_with("$env.PATH = ($env.PATH | prepend ($env.HOME | path join \".iterm2\"))"));
+
+        let mut w = Wizard::new(Plan::Unix, false, "");
+        w.choose_offline();
+        w.paste_continue();
+        assert!(w.output(&lines(&["My shell is /opt/homebrew/bin/nu"])).is_empty());
+        assert_eq!(w.shell(), Shell::Nu);
+        assert_eq!(w.stage, 1);
+
+        let preview = w.next_command().expect("nu stage 1 preview");
+        assert!(preview.contains("$IT2_NU_AUTOLOAD_DIR/iterm2_shell_integration.nu"));
+        assert!(preview.ends_with("exit\n"));
+
+        // Walk the staged catToNuScript steps and verify failure then success.
+        let acts = w.paste_continue();
+        assert_eq!(typed(&acts), vec![launch_bash(Shell::Nu)]);
+        let acts = w.output(&lines(&[">> "]));
+        assert_eq!(typed(&acts), vec![NU_AUTOLOAD_DIR_COMMAND.to_string()]);
+        let acts = w.output(&lines(&["iTerm2-nu-autoload-dir-ready"]));
+        assert_eq!(typed(&acts), vec!["cat <<'EOF' > \"$IT2_NU_AUTOLOAD_DIR/iterm2_shell_integration.nu\"\n".to_string()]);
+        let acts = w.output(&lines(&["> "]));
+        assert_eq!(acts.len(), 1);
+        let acts = w.output(&lines(&["iTerm2-nu-script-missing"]));
+        assert_eq!(typed(&acts), vec!["exit\n".to_string()]);
+        assert_eq!(w.stage, 1);
+        assert!(w.write_failed());
+        let (sl, _) = w.stage_lines();
+        assert!(sl.iter().any(|l| l == WRITE_FAILED), "{sl:?}");
+
+        // Retry and succeed.
+        w.paste_continue();
+        w.output(&lines(&[">> "]));
+        w.output(&lines(&["iTerm2-nu-autoload-dir-ready"]));
+        w.output(&lines(&["> "]));
+        let acts = w.output(&lines(&["iTerm2-nu-script-written"]));
+        assert_eq!(typed(&acts), vec!["exit\n".to_string()]);
+        assert_eq!(w.stage, 2);
+        assert!(!w.write_failed());
+        let (sl, _) = w.stage_lines();
+        assert!(sl.iter().any(|l| l == NU_DONE), "{sl:?}");
+        assert!(sl.iter().any(|l| l == DONE_PROCEED), "{sl:?}");
+        assert!(!w.skip_enabled());
+        w.paste_continue();
+        assert_eq!(w.page, Page::Finished);
     }
 }
