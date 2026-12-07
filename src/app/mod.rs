@@ -9016,9 +9016,9 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.fx_only.other();
         crate::ui_watchdog::start();
         let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);
-        self.fx_only.other();
         if self.gpu.is_some() {
             return;
         }
@@ -9601,8 +9601,8 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
-        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);
         self.fx_only.other();
+        let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::Event);
         match event {
             UserEvent::Hotkey(ids) => self.hotkey_pressed(&ids, event_loop),
             UserEvent::Uia(r) => self.uia_request(r),
