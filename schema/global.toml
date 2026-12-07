@@ -6066,3 +6066,12 @@ label = "Data files: discard pending"
 type = "dict"
 default = {}
 help = "Per settings folder, set when Lose Changes could not remove a local data file; the next launch tries again."
+
+[[setting]]
+key = "NoSyncWorkgroupBrowserMemory"
+tab = "Stored"
+section = "Workgroups"
+label = "Pages a workgroup's browser showed for each agent conversation"
+type = "list"
+default = []
+help = "Remembered per conversation ID (newest 100 conversations) so resuming a conversation brings back the pages its agent showed."

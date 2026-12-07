@@ -57,7 +57,7 @@ fn draw_tree(p: &egui::Painter, t: &Tree<Value>, r: egui::Rect, stroke: egui::St
 
 /// The page. `profiles` are (guid, name, values). True when the arrangements or the workgroups
 /// changed.
-pub fn page(ui: &mut egui::Ui, g: &mut Globals, profiles: &[(String, String, toml::Table)], keys: &mut crate::settings_keys::KeysState, st: &mut State) -> bool {
+pub fn page(ui: &mut egui::Ui, g: &mut Globals, profiles: &[(String, String, toml::Table)], default_guid: &str, keys: &mut crate::settings_keys::KeysState, st: &mut State) -> bool {
     ui.horizontal(|ui| {
         for (i, title) in tab_titles().iter().enumerate() {
             ui.selectable_value(&mut st.tab, i, *title);
@@ -67,6 +67,7 @@ pub fn page(ui: &mut egui::Ui, g: &mut Globals, profiles: &[(String, String, tom
     if st.tab == 1 {
         let list: Vec<(String, String)> = profiles.iter().map(|p| (p.0.clone(), p.1.clone())).collect();
         st.workgroups.browser = profiles.iter().filter(|p| p.2.get("Custom Command").and_then(|v| v.as_str()).is_some_and(crate::browser::is_browser)).map(|p| p.0.clone()).collect();
+        st.workgroups.default_browser = st.workgroups.browser.contains(default_guid);
         st.workgroups.dynamic = profiles.iter().filter(|p| p.2.get(crate::dynamic_profiles::DYNAMIC_KEY).and_then(|v| v.as_bool()).unwrap_or(false)).map(|p| p.0.clone()).collect();
         return crate::workgroup_editor_ui::page(ui, g, &list, keys, &mut st.workgroups);
     }

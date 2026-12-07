@@ -46,8 +46,12 @@ pub struct EditorState {
     drag: Option<usize>,
     /// Profiles whose command is the browser: their sessions show a URL row.
     pub browser: HashSet<String>,
+    /// Whether the default profile is a browser profile (for `profile_guid == None` or missing).
+    pub default_browser: bool,
     /// Dynamic Profiles: marked in the profile popup (a workgroup over several of them asks).
     pub dynamic: HashSet<String>,
+    /// Whether the "Let Other Sessions Show Pages Here..." help sheet is open for the selected session.
+    browser_nav_help: bool,
 }
 
 enum Cmd {
@@ -84,7 +88,7 @@ fn workgroup_title(w: &Workgroup) -> String {
 /// A single-line text field that keeps what is being typed while it has the focus, so a value the
 /// write point would refuse mid-typing (a half-typed address) does not fight the person. Returns
 /// the text when it changed.
-fn text_field(ui: &mut egui::Ui, st: &mut EditorState, key: &str, stored: &str, max: usize, hint: &str, mono: bool) -> Option<String> {
+fn text_field_response(ui: &mut egui::Ui, st: &mut EditorState, key: &str, stored: &str, max: usize, hint: &str, mono: bool) -> egui::Response {
     let id = ui.id().with(key);
     let focused = ui.memory(|m| m.has_focus(id));
     let buf = st.bufs.entry(key.to_string()).or_default();
@@ -95,8 +99,12 @@ fn text_field(ui: &mut egui::Ui, st: &mut EditorState, key: &str, stored: &str, 
     if mono {
         edit = edit.font(egui::TextStyle::Monospace);
     }
-    let r = ui.add(edit);
-    r.changed().then(|| buf.clone())
+    ui.add(edit)
+}
+
+fn text_field(ui: &mut egui::Ui, st: &mut EditorState, key: &str, stored: &str, max: usize, hint: &str, mono: bool) -> Option<String> {
+    let r = text_field_response(ui, st, key, stored, max, hint, mono);
+    r.changed().then(|| st.bufs.get(key).cloned().unwrap_or_default())
 }
 
 /// A number field that applies when it loses the focus (iTerm2 applies spacer and usage fields at
@@ -196,6 +204,7 @@ pub fn page(ui: &mut egui::Ui, g: &mut Globals, profiles: &[(String, String)], k
         ui.vertical(|ui| detail(ui, &model, profiles, keys, st, &mut cmd));
     });
     what_is_window(ui.ctx(), st);
+    browser_nav_window(ui.ctx(), &model, st, &mut cmd);
 
     let changed = apply(cmd, &mut model, g, st);
     st.model = Some(model);
@@ -203,6 +212,43 @@ pub fn page(ui: &mut egui::Ui, g: &mut Globals, profiles: &[(String, String)], k
         st.cache = key_of(g);
     }
     changed
+}
+
+fn resolved_is_browser(s: &SessionConfig, profiles: &[(String, String)], st: &EditorState) -> bool {
+    wg::resolved_profile_is_browser(s, |g| profiles.iter().any(|(guid, _)| guid == g).then(|| st.browser.contains(g)), st.default_browser)
+}
+
+fn browser_nav_window(ctx: &egui::Context, model: &Model, st: &mut EditorState, cmd: &mut Option<Cmd>) {
+    let mut open = st.browser_nav_help;
+    if !open {
+        return;
+    }
+    let Some(w) = st.selected.as_deref().and_then(|id| model.get(id)) else {
+        st.browser_nav_help = false;
+        return;
+    };
+    let Some(s) = st.session.as_deref().and_then(|id| w.session(id)) else {
+        st.browser_nav_help = false;
+        return;
+    };
+    let peer_name = if s.display_name.is_empty() { wg::DEFAULT_BROWSER_PEER_NAME } else { s.display_name.as_str() };
+    let var_path = wg::BrowserUrlBinding::sole_variable(&s.url_string).unwrap_or_else(|| wg::DEFAULT_BROWSER_VARIABLE_PATH.to_string());
+    let sample_cmd = wg::BrowserUrlBinding::navigation_command(peer_name, &var_path, "'<URL>'");
+    egui::Window::new("Show Pages from Other Sessions").open(&mut open).collapsible(false).resizable(false).default_width(420.0).show(ctx, |ui| {
+        ui.label("Set this browser\u{2019}s URL to a user variable, such as \\(user.browserURL). Any session in this workgroup can then open a page here by running:");
+        ui.add_space(4.0);
+        ui.monospace(&sample_cmd);
+        ui.add_space(4.0);
+        ui.weak("Only http and https URLs with a host are loaded this way. Leave the URL blank or unset to keep the current page.");
+        if s.url_string != wg::DEFAULT_BROWSER_URL_TEMPLATE {
+            ui.add_space(8.0);
+            if ui.button("Set URL to \\(user.browserURL)").clicked() {
+                let sid = s.unique_identifier.clone();
+                *cmd = Some(Cmd::Edit { wg: with_session(w, &sid, |x| x.url_string = wg::DEFAULT_BROWSER_URL_TEMPLATE.to_string()), action: ed::CHANGE_URL, coalesce: false });
+            }
+        }
+    });
+    st.browser_nav_help = open;
 }
 
 fn shortcut_cmd(w: &Workgroup, sid: &str, rec: Rec, new: Option<Shortcut>, item: Option<usize>) -> Cmd {
@@ -372,7 +418,7 @@ fn detail(ui: &mut egui::Ui, model: &Model, profiles: &[(String, String)], keys:
 
 fn session_detail(ui: &mut egui::Ui, w: &Workgroup, s: &SessionConfig, profiles: &[(String, String)], keys: &mut KeysState, st: &mut EditorState, cmd: &mut Option<Cmd>) {
     let sid = s.unique_identifier.clone();
-    let browser = s.profile_guid.as_ref().is_some_and(|g| st.browser.contains(g));
+    let browser = resolved_is_browser(s, profiles, st);
     let fields = ed::session_fields_in(w, s, browser);
     let edit = |wg: Workgroup, action: &'static str, coalesce: bool| Cmd::Edit { wg, action, coalesce };
     egui::Grid::new(format!("wg-session-{sid}")).num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
@@ -417,8 +463,18 @@ fn session_detail(ui: &mut egui::Ui, w: &Workgroup, s: &SessionConfig, profiles:
                 }
                 ed::Field::Url => {
                     ui.label("URL:");
-                    if let Some(t) = text_field(ui, st, &format!("{sid}:url"), &s.url_string, 2048, "", false) {
+                    let response = text_field_response(ui, st, &format!("{sid}:url"), &s.url_string, 2048, ed::URL_PLACEHOLDER, false);
+                    if response.changed()
+                        && let Some(t) = st.bufs.get(&format!("{sid}:url")).cloned()
+                    {
                         *cmd = Some(edit(with_session(w, &sid, |s| s.url_string = t), ed::CHANGE_URL, true));
+                    }
+                    response.on_hover_text(ed::URL_TOOLTIP);
+                }
+                ed::Field::BrowserNavigation => {
+                    ui.label("");
+                    if ui.button(ed::BROWSER_NAV_BUTTON).clicked() {
+                        st.browser_nav_help = true;
                     }
                 }
                 ed::Field::Name => {
@@ -853,5 +909,25 @@ mod tests {
         keys.hotkey_recorded = Some((HotkeySlot::Session, crate::keystroke::parse("0x72-0x100000-0xf").unwrap()));
         assert!(recorded_key(&mut keys, &mut st).is_none());
         assert!(keys.hotkey_recorded.is_some());
+    }
+
+    #[test]
+    fn default_profile_resolves_browser_fields_in_editor() {
+        let mut st = EditorState::default();
+        st.browser.insert("b-guid".into());
+        st.default_browser = true;
+        let profiles = vec![("b-guid".into(), "Web".into()), ("t-guid".into(), "Default".into())];
+        let mut w = Workgroup::new_empty("w");
+        w = ed::add_child(&w, &w.sessions[0].unique_identifier, "peer");
+        let peer = &w.sessions[1];
+        assert!(resolved_is_browser(peer, &profiles, &st), "profile_guid None resolves to default_browser");
+        let fields = ed::session_fields_in(&w, peer, resolved_is_browser(peer, &profiles, &st));
+        assert!(fields.contains(&ed::Field::Url) && fields.contains(&ed::Field::BrowserNavigation));
+        let mut term_peer = peer.clone();
+        term_peer.profile_guid = Some("t-guid".into());
+        assert!(!resolved_is_browser(&term_peer, &profiles, &st));
+        let mut deleted_peer = peer.clone();
+        deleted_peer.profile_guid = Some("deleted-guid".into());
+        assert!(resolved_is_browser(&deleted_peer, &profiles, &st), "missing GUID falls back to default");
     }
 }

@@ -35,6 +35,12 @@ pub(super) enum TriggerWork {
 /// Requests held at most (a trigger's text printed in a loop cannot grow the queue).
 const MAX_TRIGGER_QUEUE: usize = 16;
 
+/// Live bound browser member (`WorkgroupBrowserURLBinding`).
+pub(super) struct BoundBrowser {
+    pub member_id: String,
+    pub binding: crate::workgroup::BrowserUrlBinding,
+}
+
 /// One entered workgroup.
 pub(super) struct Instance {
     pub id: String,
@@ -68,6 +74,12 @@ pub(super) struct Instance {
     pub git: Option<super::workgroup_git_app::GitSide>,
     /// Code Review members' overlays, one-shot prompts and temp files (Task 7).
     pub review: super::code_review_app::ReviewSide,
+    /// Browser members whose URL is a user-variable template, keyed by pane.
+    pub browser_bindings: HashMap<PaneId, BoundBrowser>,
+    /// Variables set by `--peer-name` on members not yet spawned, keyed by config id.
+    pub pending_variables: HashMap<String, Vec<(String, serde_json::Value)>>,
+    /// Active agent conversation reported for the leader, if any.
+    pub leader_conversation_id: Option<String>,
 }
 
 impl Instance {
@@ -107,6 +119,204 @@ impl Instance {
         }
         out
     }
+
+    /// Distinct configured display names of live members, for error messages.
+    pub fn live_member_names(&self) -> Vec<String> {
+        let mut seen = std::collections::HashSet::new();
+        let mut out = Vec::new();
+        for (config_id, _) in self.member_panes() {
+            if let Some(name) = self.workgroup.session(&config_id).map(|c| &c.display_name).filter(|n| !n.is_empty())
+                && seen.insert(name.clone())
+            {
+                out.push(name.clone());
+            }
+        }
+        out
+    }
+
+    pub fn install_browser_binding(
+        &mut self,
+        pane: PaneId,
+        cfg: &SessionConfig,
+        is_browser_pane: bool,
+        api_vars: &mut crate::api_vars::Store,
+        globals: &mut crate::globals::Globals,
+        navigations: &mut Vec<(PaneId, String)>,
+    ) -> bool {
+        self.browser_bindings.remove(&pane);
+        let member_id = cfg.unique_identifier.clone();
+        if is_browser_pane
+            && let Some(binding) = crate::workgroup::BrowserUrlBinding::new(&cfg.url_string, &|p| lookup_user_var(api_vars, pane, p))
+        {
+            self.browser_bindings.insert(pane, BoundBrowser { member_id: member_id.clone(), binding });
+        }
+        let mut memory_changed = false;
+        let pending = self.pending_variables.remove(&member_id).unwrap_or_default();
+        let had_pending = !pending.is_empty();
+        if had_pending {
+            if let Some(b) = self.browser_bindings.get_mut(&pane) {
+                b.binding.set_restoring(true);
+            }
+            for (var, val) in pending {
+                let _ = api_vars.set_user(crate::api_vars::Scope::Session, &pane.to_string(), &var, val);
+            }
+            if let Some(b) = self.browser_bindings.get_mut(&pane) {
+                b.binding.set_restoring(false);
+            }
+            memory_changed |= self.notify_browser_var_changed(pane, is_browser_pane, api_vars, globals, navigations);
+        }
+        let needs_restore = self.browser_bindings.get(&pane).is_some_and(|b| !b.binding.has_page(&|p| lookup_user_var(api_vars, pane, p)));
+        if !had_pending && needs_restore
+            && let Some(conv) = self.leader_conversation_id.clone()
+            && let Some(values) = crate::workgroup::browser_memory_values(globals, &conv, &member_id)
+        {
+            memory_changed |= self.restore_browser_page(pane, &values, is_browser_pane, api_vars, globals, navigations);
+        }
+        memory_changed
+    }
+
+    pub fn notify_browser_var_changed(
+        &mut self,
+        pane: PaneId,
+        is_browser_pane: bool,
+        api_vars: &crate::api_vars::Store,
+        globals: &mut crate::globals::Globals,
+        navigations: &mut Vec<(PaneId, String)>,
+    ) -> bool {
+        if !is_browser_pane {
+            return false;
+        }
+        let Some(bound) = self.browser_bindings.get_mut(&pane) else { return false };
+        let Some(url) = bound.binding.candidate_navigation(&|p| lookup_user_var(api_vars, pane, p)) else {
+            return false;
+        };
+        navigations.push((pane, url.clone()));
+        bound.binding.mark_applied(url);
+        if let Some(conv) = &self.leader_conversation_id
+            && let Some(values) = bound.binding.values(&|p| lookup_user_var(api_vars, pane, p))
+        {
+            return crate::workgroup::record_browser_memory(globals, &values, conv, &bound.member_id);
+        }
+        false
+    }
+
+    pub fn restore_browser_page(
+        &mut self,
+        pane: PaneId,
+        values: &BTreeMap<String, String>,
+        is_browser_pane: bool,
+        api_vars: &mut crate::api_vars::Store,
+        globals: &mut crate::globals::Globals,
+        navigations: &mut Vec<(PaneId, String)>,
+    ) -> bool {
+        let paths = {
+            let Some(bound) = self.browser_bindings.get(&pane) else { return false };
+            let paths = bound.binding.variable_paths();
+            if !paths.iter().all(|p| values.contains_key(p)) || bound.binding.template().evaluate(|p| values.get(p).cloned()).is_none() {
+                return false;
+            }
+            paths
+        };
+        if let Some(bound) = self.browser_bindings.get_mut(&pane) {
+            bound.binding.set_restoring(true);
+        }
+        for path in paths {
+            if let Some(v) = values.get(&path) {
+                let _ = api_vars.set_user(crate::api_vars::Scope::Session, &pane.to_string(), &path, serde_json::Value::String(v.clone()));
+            }
+        }
+        if let Some(bound) = self.browser_bindings.get_mut(&pane) {
+            bound.binding.set_restoring(false);
+        }
+        self.notify_browser_var_changed(pane, is_browser_pane, api_vars, globals, navigations)
+    }
+
+    pub fn set_member_variable(
+        &mut self,
+        name: &str,
+        variable: &str,
+        value: serde_json::Value,
+        is_browser: &dyn Fn(PaneId) -> bool,
+        api_vars: &mut crate::api_vars::Store,
+        globals: &mut crate::globals::Globals,
+        navigations: &mut Vec<(PaneId, String)>,
+    ) -> (usize, usize, usize, Vec<PaneId>, bool) {
+        let want = name.to_lowercase();
+        let mut set = 0usize;
+        let mut failed = 0usize;
+        let mut pending = 0usize;
+        let mut changed_panes = Vec::new();
+        let mut memory_changed = false;
+
+        let live: Vec<PaneId> = self
+            .member_panes()
+            .into_iter()
+            .filter_map(|(config_id, pane)| {
+                let cfg = self.workgroup.session(&config_id)?;
+                (!cfg.display_name.is_empty() && cfg.display_name.to_lowercase() == want).then_some(pane)
+            })
+            .collect();
+        for pane in live {
+            if api_vars.set_user(crate::api_vars::Scope::Session, &pane.to_string(), variable, value.clone()).is_ok() {
+                set += 1;
+                changed_panes.push(pane);
+                memory_changed |= self.notify_browser_var_changed(pane, is_browser(pane), api_vars, globals, navigations);
+            } else {
+                failed += 1;
+            }
+        }
+
+        let root_id = self.workgroup.root().map(|r| r.unique_identifier.as_str()).unwrap_or("");
+        let pending_ids: Vec<String> = self
+            .workgroup
+            .sessions
+            .iter()
+            .filter(|cfg| {
+                cfg.unique_identifier != root_id
+                    && !cfg.display_name.is_empty()
+                    && cfg.display_name.to_lowercase() == want
+                    && !self.members_of(&cfg.unique_identifier)
+                    && self.peers.iter().any(|(id, slot)| id == &cfg.unique_identifier && slot.is_none())
+            })
+            .map(|cfg| cfg.unique_identifier.clone())
+            .collect();
+        for id in pending_ids {
+            let list = self.pending_variables.entry(id).or_default();
+            list.retain(|(n, _)| n != variable);
+            list.push((variable.to_string(), value.clone()));
+            pending += 1;
+        }
+        (set, failed, pending, changed_panes, memory_changed)
+    }
+
+    pub fn agent_conversation_did_start(
+        &mut self,
+        is_browser: &dyn Fn(PaneId) -> bool,
+        api_vars: &mut crate::api_vars::Store,
+        globals: &mut crate::globals::Globals,
+        navigations: &mut Vec<(PaneId, String)>,
+    ) -> bool {
+        let Some(conv) = self.leader_conversation_id.clone() else { return false };
+        let bound: Vec<(PaneId, String)> = self.browser_bindings.iter().map(|(p, b)| (*p, b.member_id.clone())).collect();
+        let mut memory_changed = false;
+        for (pane, member_id) in bound {
+            if let Some(values) = crate::workgroup::browser_memory_values(globals, &conv, &member_id) {
+                memory_changed |= self.restore_browser_page(pane, &values, is_browser(pane), api_vars, globals, navigations);
+            } else if let Some(values) = self.browser_bindings.get(&pane).and_then(|b| b.binding.values(&|p| lookup_user_var(api_vars, pane, p))) {
+                memory_changed |= crate::workgroup::record_browser_memory(globals, &values, &conv, &member_id);
+            }
+        }
+        memory_changed
+    }
+}
+
+fn lookup_user_var(store: &crate::api_vars::Store, pane: PaneId, path: &str) -> Option<String> {
+    let key = path.strip_prefix("user.")?;
+    store
+        .user(crate::api_vars::Scope::Session, &pane.to_string())
+        .get(key)
+        .filter(|v| !v.is_null())
+        .map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_string))
 }
 
 /// The live instances by id, and what the next tick closes.
@@ -132,6 +342,8 @@ pub(super) struct Instances {
     pub(super) review: super::code_review_app::ReviewWindows,
     /// The anchors a restore brought back, until each is adopted (Task 9).
     pub(super) restoring: super::workgroup_restore_app::Restoring,
+    /// Agent conversation reported per session before or during a workgroup.
+    conversations: HashMap<PaneId, String>,
 }
 
 impl Instances {
@@ -188,6 +400,14 @@ impl Instances {
             self.to_close.push(pane);
         }
     }
+
+    pub fn conversation_for(&self, pane: PaneId) -> Option<&str> {
+        self.conversations.get(&pane).map(String::as_str)
+    }
+
+    pub fn forget_pane(&mut self, pane: PaneId) {
+        self.conversations.remove(&pane);
+    }
 }
 
 /// What restarting a member starts.
@@ -204,6 +424,16 @@ enum Made {
     Skipped,
     /// Could not start: the entry is abandoned.
     Failed,
+}
+
+/// What starting a browser member does: on platforms with an embedded browser, starts it
+/// (failing entry if it cannot start); on platforms without one (`!platform::browser::available()`),
+/// falls back to a stand-in pane without returning `Made::Failed` for the workgroup.
+fn browser_member_outcome(available: Result<(), String>, start: impl FnOnce(Option<&str>) -> Option<PaneId>) -> Made {
+    match available {
+        Ok(()) => start(None).map_or(Made::Failed, Made::Pane),
+        Err(why) => start(Some(&why)).map_or(Made::Skipped, Made::Pane),
+    }
 }
 
 /// Where a member goes.
@@ -333,6 +563,9 @@ impl App {
             approved,
             git: super::workgroup_git_app::GitSide::for_workgroup(&w),
             review: Default::default(),
+            browser_bindings: HashMap::new(),
+            pending_variables: HashMap::new(),
+            leader_conversation_id: self.workgroups.conversation_for(pane).map(str::to_string),
         };
         // config id -> the pane that hosts its children
         let mut hosts: HashMap<String, PaneId> = HashMap::from([(root.unique_identifier.clone(), pane)]);
@@ -425,6 +658,7 @@ impl App {
         }
         crate::rlog!("workgroup entered: instance {} members {}", crate::dlog::name(&instance_id), inst.members().len());
         self.workgroups.add(inst);
+        self.install_workgroup_browser_bindings(&instance_id);
         self.menus_dirty = true;
         self.relayout();
         true
@@ -512,12 +746,11 @@ impl App {
         let started = if diff {
             self.start_idle_pane(rect, guid.as_deref())
         } else if command.is_none() && self.is_browser_profile(&profile) {
-            let id = self.next_id;
-            let ok = self.start_browser_pane(id, rect, &run::member_profile(&profile, &cfg.url_string));
-            if ok {
-                self.next_id += 1;
+            match self.spawn_browser_member(cfg, rect, guid.as_deref(), &profile) {
+                Made::Pane(id) => Some(id),
+                Made::Skipped => return Made::Skipped,
+                Made::Failed => return Made::Failed,
             }
-            ok.then_some(id)
         } else {
             self.start_tab = Some(t);
             let id = self.start_pane(rect, guid.as_deref());
@@ -565,6 +798,154 @@ impl App {
         match self.spawn_member(w, cfg, instance_id, leader, Place::Peer, 0, 0, approved) {
             Made::Pane(id) => Some(id),
             _ => None,
+        }
+    }
+
+    fn spawn_browser_member(&mut self, cfg: &SessionConfig, rect: Rect, guid: Option<&str>, profile: &Profile) -> Made {
+        let avail = crate::platform::browser::available().map_err(|u| u.to_string());
+        let mut stand_in_why = None;
+        let result = browser_member_outcome(avail, |why| match why {
+            None => {
+                let id = self.next_id;
+                let ok = self.start_browser_pane(id, rect, &run::member_profile(profile, &cfg.url_string));
+                if ok {
+                    self.next_id += 1;
+                }
+                ok.then_some(id)
+            }
+            Some(why) => {
+                stand_in_why = Some(why.to_string());
+                self.banners.set_standing("webview2", why.to_string(), "the runtime is looked for at start");
+                let stand_in = self.start_idle_pane(rect, guid);
+                if let Some(id) = stand_in
+                    && let Some(p) = self.panes.get_mut(&id)
+                {
+                    p.feed_output(format!("{why}\r\n").as_bytes());
+                }
+                stand_in
+            }
+        });
+        if stand_in_why.is_some() {
+            crate::rlog!("workgroup browser stand-in: member {} (unavailable on {})", crate::dlog::name(&cfg.unique_identifier), crate::platform::OS_NAME);
+        }
+        result
+    }
+
+    pub(super) fn install_workgroup_browser_bindings(&mut self, instance_id: &str) {
+        let Some(inst) = self.workgroups.get(instance_id) else { return };
+        let root_id = inst.workgroup.root().map(|r| r.unique_identifier.clone()).unwrap_or_default();
+        let members: Vec<(SessionConfig, PaneId, bool)> = inst
+            .member_panes()
+            .into_iter()
+            .filter(|(c, _)| *c != root_id)
+            .filter_map(|(c, pane)| {
+                let cfg = inst.workgroup.session(&c)?.clone();
+                let is_browser = self.is_browser_pane(pane) && self.browser_views.contains_key(&pane);
+                Some((cfg, pane, is_browser))
+            })
+            .collect();
+        let mut navigations = Vec::new();
+        let mut memory_changed = false;
+        if let Some(inst) = self.workgroups.get_mut(instance_id) {
+            for (cfg, pane, is_browser) in &members {
+                memory_changed |= inst.install_browser_binding(*pane, cfg, *is_browser, &mut self.api_vars, &mut self.globals, &mut navigations);
+            }
+        }
+        for (pane, url) in navigations {
+            self.browser_navigate(pane, &url);
+        }
+        if memory_changed {
+            self.save_globals();
+        }
+    }
+
+    pub(super) fn workgroup_browser_var_changed(&mut self, pane: PaneId) {
+        let Some(inst_id) = self.panes.get(&pane).and_then(|p| p.workgroup.clone()) else { return };
+        let is_browser = self.is_browser_pane(pane) && self.browser_views.contains_key(&pane);
+        let mut navigations = Vec::new();
+        let memory_changed = self
+            .workgroups
+            .get_mut(&inst_id)
+            .is_some_and(|inst| inst.notify_browser_var_changed(pane, is_browser, &self.api_vars, &mut self.globals, &mut navigations));
+        for (p, url) in navigations {
+            self.browser_navigate(p, &url);
+        }
+        if memory_changed {
+            self.save_globals();
+        }
+    }
+
+    pub(super) fn set_workgroup_member_variable(&mut self, pane: PaneId, name: &str, variable: &str, json_value: &str) -> Result<(usize, usize, usize), String> {
+        let Some(inst_id) = self.workgroup_of(pane).map(|i| i.id.clone()) else {
+            return Err(crate::builtin_fns::WORKGROUP_MEMBER_NOT_IN_WORKGROUP.to_string());
+        };
+        let value = crate::api_vars::set_value(json_value);
+        let browser_panes: std::collections::HashSet<PaneId> = self.browser_views.keys().copied().filter(|p| self.is_browser_pane(*p)).collect();
+        let mut navigations = Vec::new();
+        let (set, failed, pending, changed_panes, memory_changed, existing) = {
+            let Some(inst) = self.workgroups.get_mut(&inst_id) else {
+                return Err(crate::builtin_fns::WORKGROUP_MEMBER_NOT_IN_WORKGROUP.to_string());
+            };
+            let (set, failed, pending, changed_panes, memory_changed) = inst.set_member_variable(
+                name,
+                variable,
+                value,
+                &|p| browser_panes.contains(&p),
+                &mut self.api_vars,
+                &mut self.globals,
+                &mut navigations,
+            );
+            let existing = if set + failed + pending == 0 { inst.live_member_names() } else { Vec::new() };
+            (set, failed, pending, changed_panes, memory_changed, existing)
+        };
+        if set + failed + pending == 0 {
+            return Err(crate::builtin_fns::workgroup_member_no_match(name, &existing));
+        }
+        for p in changed_panes {
+            super::tab::note_changed(p);
+        }
+        for (p, url) in navigations {
+            self.browser_navigate(p, &url);
+        }
+        if memory_changed {
+            self.save_globals();
+        }
+        self.redraw();
+        self.redraw_all();
+        Ok((set, failed, pending))
+    }
+
+    pub(super) fn workgroup_agent_conversation_reported(&mut self, pane: PaneId, conversation_id: &str, ended: bool) {
+        if conversation_id.is_empty() {
+            return;
+        }
+        if ended {
+            if self.workgroups.conversations.get(&pane).map(String::as_str) == Some(conversation_id) {
+                self.workgroups.conversations.remove(&pane);
+            }
+            for inst in self.workgroups.values_mut() {
+                if inst.leader == pane && inst.leader_conversation_id.as_deref() == Some(conversation_id) {
+                    inst.leader_conversation_id = None;
+                }
+            }
+            return;
+        }
+        self.workgroups.conversations.insert(pane, conversation_id.to_string());
+        let leader_inst: Option<String> = self.workgroups.values().find(|i| i.leader == pane).map(|i| i.id.clone());
+        let Some(inst_id) = leader_inst else { return };
+        let browser_panes: std::collections::HashSet<PaneId> = self.browser_views.keys().copied().filter(|p| self.is_browser_pane(*p)).collect();
+        let mut navigations = Vec::new();
+        let memory_changed = if let Some(inst) = self.workgroups.get_mut(&inst_id) {
+            inst.leader_conversation_id = Some(conversation_id.to_string());
+            inst.agent_conversation_did_start(&|p| browser_panes.contains(&p), &mut self.api_vars, &mut self.globals, &mut navigations)
+        } else {
+            false
+        };
+        for (p, url) in navigations {
+            self.browser_navigate(p, &url);
+        }
+        if memory_changed {
+            self.save_globals();
         }
     }
 
@@ -1134,6 +1515,9 @@ mod tests {
             approved: run::Approved::of(&w, &|_| run::MemberProfile::default()),
             git: None,
             review: Default::default(),
+            browser_bindings: HashMap::new(),
+            pending_variables: HashMap::new(),
+            leader_conversation_id: None,
             workgroup: w,
         }
     }
@@ -1320,6 +1704,155 @@ mod tests {
             let item = crate::menus::items().iter().find(|i| i.selector == selector).expect(selector);
             assert_eq!((item.key.as_str(), item.mods.clone()), (key, vec!["opt".to_string(), "cmd".to_string()]));
             assert!(!crate::commands::status(item).unavailable(), "{selector} is built");
+        }
+    }
+
+    fn browser_wg() -> (Workgroup, String) {
+        let mut w = Workgroup::new_empty("Browser Group");
+        let root_id = w.sessions[0].unique_identifier.clone();
+        w.sessions[0].display_name = "Chat".into();
+        let peer_id = "PEER-B".to_string();
+        w.sessions.push(SessionConfig {
+            unique_identifier: peer_id.clone(),
+            parent_id: Some(root_id),
+            kind: crate::workgroup::Kind::Peer,
+            profile_guid: None,
+            command: String::new(),
+            per_file_command: String::new(),
+            url_string: "\\(user.browserURL)".into(),
+            toolbar_items: vec![crate::workgroup::ToolbarItem::ModeSwitcher],
+            display_name: "Browser".into(),
+            mode: Mode::Regular,
+            peer_switch_shortcut: None,
+        });
+        (w, peer_id)
+    }
+
+    fn browser_inst(w: Workgroup, leader: PaneId, peer_slot: Option<PaneId>) -> Instance {
+        let root_id = w.sessions[0].unique_identifier.clone();
+        let peer_id = w.sessions[1].unique_identifier.clone();
+        Instance {
+            id: "wg-browser-test".into(),
+            leader,
+            peers: vec![(root_id.clone(), Some(leader)), (peer_id, peer_slot)],
+            active: root_id,
+            non_peers: Vec::new(),
+            git_base: "HEAD".into(),
+            code_review_model: crate::code_review::DEFAULT_MODEL.into(),
+            provenance: String::new(),
+            leader_title: None,
+            group_before: None,
+            torn_down: false,
+            seq: 1,
+            usage: HashMap::new(),
+            approved: run::Approved::of(&w, &|_| run::MemberProfile::default()),
+            git: None,
+            review: Default::default(),
+            browser_bindings: HashMap::new(),
+            pending_variables: HashMap::new(),
+            leader_conversation_id: None,
+            workgroup: w,
+        }
+    }
+
+    #[test]
+    fn a_browser_url_with_a_variable_follows_it() {
+        let (w, _) = browser_wg();
+        let peer_cfg = w.sessions[1].clone();
+        let mut inst = browser_inst(w, 10, Some(11));
+        let mut api_vars = crate::api_vars::Store::default();
+        let mut globals = Globals::empty(std::path::Path::new("wg-browser-nav-test.toml"));
+        let mut navs = Vec::new();
+        inst.install_browser_binding(11, &peer_cfg, true, &mut api_vars, &mut globals, &mut navs);
+        assert!(navs.is_empty(), "initial unset variable navigates nowhere");
+
+        // Rejects non-http/https and missing host.
+        for bad in ["javascript:alert(1)", "file:///etc/passwd", "iterm2-about:history", "https://", "http:///path"] {
+            let (set, _, _, _, _) = inst.set_member_variable("Browser", "user.browserURL", serde_json::json!(bad), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+            assert_eq!(set, 1);
+            assert!(navs.is_empty(), "rejected {bad}");
+        }
+
+        // Valid URL navigates once, and repeating the same URL does not re-navigate.
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/one"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(navs, vec![(11, "https://example.com/one".to_string())]);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/one"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(navs.len(), 1, "same URL does not reload");
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/two"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(navs, vec![(11, "https://example.com/one".to_string()), (11, "https://example.com/two".to_string())]);
+    }
+
+    #[test]
+    fn an_unset_variable_loads_nothing() {
+        let (w, _) = browser_wg();
+        let peer_cfg = w.sessions[1].clone();
+        let mut inst = browser_inst(w, 10, Some(11));
+        let mut api_vars = crate::api_vars::Store::default();
+        let mut globals = Globals::empty(std::path::Path::new("wg-unset-test.toml"));
+        let mut navs = Vec::new();
+        inst.install_browser_binding(11, &peer_cfg, true, &mut api_vars, &mut globals, &mut navs);
+        assert!(navs.is_empty());
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!(""), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        assert!(navs.is_empty());
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::Value::Null, &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        assert!(navs.is_empty());
+        // Setting null after a valid page leaves the page alone rather than blanking it.
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::json!("https://example.com/kept"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        inst.set_member_variable("Browser", "user.browserURL", serde_json::Value::Null, &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!(navs, vec![(11, "https://example.com/kept".to_string())]);
+    }
+
+    #[test]
+    fn set_var_peer_name_reaches_the_peer() {
+        let (w, peer_id) = browser_wg();
+        let peer_cfg = w.sessions[1].clone();
+        // Unspawned peer queues pending variables, case-insensitive name lookup.
+        let mut inst = browser_inst(w, 10, None);
+        inst.leader_conversation_id = Some("conv-1".into());
+        let mut api_vars = crate::api_vars::Store::default();
+        let mut globals = Globals::empty(std::path::Path::new("wg-peer-test.toml"));
+        let mut navs = Vec::new();
+        let (set, failed, pending, _, _) = inst.set_member_variable("bRoWsEr", "user.browserURL", serde_json::json!("https://example.com/pending"), &|p| p == 11, &mut api_vars, &mut globals, &mut navs);
+        assert_eq!((set, failed, pending), (0, 0, 1));
+        assert!(navs.is_empty());
+        // Peer joins and receives pending variable, navigating and recording into conversation memory.
+        inst.peers[1].1 = Some(11);
+        let saved = inst.install_browser_binding(11, &peer_cfg, true, &mut api_vars, &mut globals, &mut navs);
+        assert!(saved);
+        assert_eq!(navs, vec![(11, "https://example.com/pending".to_string())]);
+        assert_eq!(crate::workgroup::browser_memory_values(&globals, "conv-1", &peer_id).unwrap()["user.browserURL"], "https://example.com/pending");
+
+        // Fresh instance resuming conv-1 brings back the remembered URL.
+        let (w2, _) = browser_wg();
+        let mut inst2 = browser_inst(w2, 20, Some(21));
+        inst2.leader_conversation_id = Some("conv-1".into());
+        let mut navs2 = Vec::new();
+        inst2.install_browser_binding(21, &peer_cfg, true, &mut api_vars, &mut globals, &mut navs2);
+        assert_eq!(navs2, vec![(21, "https://example.com/pending".to_string())]);
+    }
+
+    #[test]
+    fn unix_workgroup_browser_member_falls_back_without_aborting_group() {
+        let why_os = format!("Browser is not available on {} yet", crate::platform::OS_NAME);
+        let mut pane = crate::pane::Pane::idle(42, 80, 24);
+        let mut banner_shown = None;
+        let made = browser_member_outcome(Err(why_os.clone()), |why| {
+            let why = why.expect("unavailable reason");
+            banner_shown = Some(why.to_string());
+            pane.feed_output(format!("{why}\r\n").as_bytes());
+            Some(42)
+        });
+        assert!(matches!(made, Made::Pane(42)));
+        assert_eq!(banner_shown.as_deref(), Some(why_os.as_str()));
+        let text = pane.screen().line_text(0);
+        assert!(text.contains(&why_os), "stand-in pane reports reason: {text:?}");
+        // Even if stand-in fails to allocate, browser unavailability never returns Made::Failed for the group.
+        let skipped = browser_member_outcome(Err(why_os.clone()), |_| None);
+        assert!(matches!(skipped, Made::Skipped));
+        // On Unix, platform::browser::available() actually triggers the fallback path.
+        if !crate::platform::IS_WINDOWS {
+            let real_err = crate::platform::browser::available().unwrap_err().to_string();
+            assert_eq!(real_err, why_os);
         }
     }
 }

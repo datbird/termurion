@@ -393,7 +393,7 @@ pub fn hook_may_invoke(owns_session: bool, app_target: bool, invocation: &str) -
 /// The functions a hook connection may call: the status hook's own, and what `it2` uses (clippings
 /// for the code review agent, `interpolate` for `session list --format`). Nothing else: a hook has
 /// no business focusing, pasting, moving or reading the profile of anything.
-const HOOK_FUNCTIONS: [&str; 7] = ["set_status", "get_status", "get_background_task_count", "set_agent_conversation", "add_clipping", "archive_clippings", "delete_clipping"];
+const HOOK_FUNCTIONS: [&str; 8] = ["set_status", "get_status", "get_background_task_count", "set_agent_conversation", "add_clipping", "archive_clippings", "delete_clipping", "set_workgroup_member_variable"];
 
 /// Pure, read-only helpers a hook may call as well (`it2 session list --format` builds its text
 /// with them): they take values and answer a value, and touch no session, window or setting.

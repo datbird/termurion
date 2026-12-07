@@ -395,6 +395,21 @@ impl App {
                 _ => failed(bf::INTERPOLATE_MISSING_ARGUMENT),
             },
             "move_session" | "move_session_beside" => self.builtin_move_session(name, args),
+            "set_workgroup_member_variable" => {
+                let (Some(_session_id), Some(name), Some(variable), Some(json_value)) = (str_arg(args, "session_id"), str_arg(args, "name"), str_arg(args, "variable"), str_arg(args, "json_value")) else {
+                    return failed(bf::WORKGROUP_MEMBER_MISSING_ARGUMENT);
+                };
+                if !crate::workgroup::BrowserUrlBinding::is_user_variable_path(variable) {
+                    return failed(&bf::workgroup_member_illegal_name(variable));
+                }
+                let Ok(pane) = self.session_arg(args, "session_id", false) else {
+                    return failed(bf::WORKGROUP_MEMBER_NO_SUCH_SESSION);
+                };
+                match self.set_workgroup_member_variable(pane, name, variable, json_value) {
+                    Ok((set, failed_count, pending)) => HostOutcome::Done(json!({ "set": set, "failed": failed_count, "pending": pending })),
+                    Err(why) => failed(&why),
+                }
+            }
             _ => HostOutcome::Done(Value::Null),
         }
     }

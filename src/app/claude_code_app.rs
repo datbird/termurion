@@ -512,6 +512,7 @@ use crate::announce::{self as an, ResumeEffect};
 impl App {
     /// `iterm2.set_agent_conversation(...)` from the agent hook, in the session it came from.
     pub(super) fn agent_conversation_reported(&mut self, pane: PaneId, conversation_id: &str, ended: bool, quit: bool, agent: Option<&str>, directory: Option<&str>, transcript: Option<&str>) {
+        self.workgroup_agent_conversation_reported(pane, conversation_id, ended);
         let effects = if ended {
             self.agent_resume.conversation_did_end(pane, conversation_id, quit)
         } else if let Some(agent) = agent {

@@ -1102,7 +1102,7 @@ impl SettingsWindow {
                             },
                             Page::Advanced => crate::settings_advanced_pane::page(ui, globals, advanced),
                             Page::Appearance => settings_keys::schema_page(ui, globals, "Appearance").0,
-                            Page::Arrangements => crate::settings_arrangements::page(ui, globals, &profile_tables, keys, arr),
+                            Page::Arrangements => crate::settings_arrangements::page(ui, globals, &profile_tables, &store.default_guid, keys, arr),
                             Page::Shortcuts => {
                                 crate::color_presets::remember_names(globals);
                                 match crate::settings_shortcuts::page(ui, globals, snippets, shortcuts, &profiles) {

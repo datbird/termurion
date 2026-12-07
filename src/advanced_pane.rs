@@ -370,6 +370,7 @@ mod tests {
             ("WorkgroupCodeReviewDefaultModel", "Workgroups", Kind::String, text("")),
             ("NoSyncWorkgroupCodeReviewModelRecents", "Workgroups", Kind::List, Some(toml::Value::Array(Vec::new()))),
             ("NoSyncClaudeCodeReviewModelSelectorBackfilled", "Workgroups", Kind::Bool, bool(false)),
+            ("NoSyncWorkgroupBrowserMemory", "Workgroups", Kind::List, Some(toml::Value::Array(Vec::new()))),
             ("NoSyncSyncDataFilesWithCustomFolder", "General", Kind::Dict, Some(toml::Value::Table(toml::Table::new()))),
             ("NoSyncRemoteDataFileSyncBaselineSignatures", "General", Kind::Dict, Some(toml::Value::Table(toml::Table::new()))),
             ("NoSyncRemoteDataFileSyncLastPushedLocal", "General", Kind::Dict, Some(toml::Value::Table(toml::Table::new()))),

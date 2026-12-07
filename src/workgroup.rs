@@ -26,6 +26,11 @@ const KEY_SYSTEM_PROMPT: &str = "NoSyncClaudeCodeReviewSystemPromptCommandBackfi
 const KEY_AUTO_SEND: &str = "NoSyncClaudeCodeAutoSendClippingsBackfilled";
 const KEY_AUTO_REQUEST: &str = "NoSyncClaudeCodeAutoRequestReviewBackfilled";
 const KEY_REVIEW_MODEL_SELECTOR: &str = "NoSyncClaudeCodeReviewModelSelectorBackfilled";
+pub const BROWSER_MEMORY_KEY: &str = "NoSyncWorkgroupBrowserMemory";
+pub const BROWSER_MEMORY_CAPACITY: usize = 100;
+pub const DEFAULT_BROWSER_VARIABLE_PATH: &str = "user.browserURL";
+pub const DEFAULT_BROWSER_URL_TEMPLATE: &str = "\\(user.browserURL)";
+pub const DEFAULT_BROWSER_PEER_NAME: &str = "Browser";
 
 /// The bounds (preflight B8, P2). A value over `MAX_BYTES` is not stored at all.
 pub const MAX_BYTES: usize = 1 << 20;
@@ -566,7 +571,7 @@ fn sanitize_session(mut s: SessionConfig) -> Option<SessionConfig> {
         return None;
     }
     s.display_name = crate::inert_files::display_text(&s.display_name, MAX_NAME, false);
-    s.url_string = if s.url_string.chars().count() > MAX_URL { String::new() } else { crate::browser::arrangement_url(&s.url_string).unwrap_or_default() };
+    s.url_string = sanitize_url(&s.url_string);
     s.profile_guid = s.profile_guid.filter(|g| g.len() == 36 && uuid::Uuid::parse_str(g).is_ok());
     s.peer_switch_shortcut = shortcut_ok(s.peer_switch_shortcut);
     if let Kind::Split(split) = &mut s.kind {
@@ -1106,6 +1111,314 @@ impl Model {
     pub fn is_undecodable(&self) -> bool {
         self.kept_undecodable
     }
+}
+
+/// A piece of a workgroup browser URL template (`WorkgroupBrowserURLBinding.Template.Piece`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UrlPiece {
+    Literal(String),
+    Variable(String),
+}
+
+/// A parsed workgroup browser URL template (`WorkgroupBrowserURLBinding.Template`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UrlTemplate {
+    pub pieces: Vec<UrlPiece>,
+}
+
+impl UrlTemplate {
+    pub fn variable_paths(&self) -> Vec<String> {
+        self.pieces
+            .iter()
+            .filter_map(|p| match p {
+                UrlPiece::Variable(path) => Some(path.clone()),
+                UrlPiece::Literal(_) => None,
+            })
+            .collect()
+    }
+
+    /// Evaluates the template with `lookup`; None when any variable is unset or empty, or when the
+    /// result is not an acceptable http/https URL with a host.
+    pub fn evaluate(&self, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+        let mut out = String::new();
+        for piece in &self.pieces {
+            match piece {
+                UrlPiece::Literal(lit) => out.push_str(lit),
+                UrlPiece::Variable(path) => {
+                    let val = lookup(path)?;
+                    if val.is_empty() {
+                        return None;
+                    }
+                    out.push_str(&val);
+                }
+            }
+        }
+        BrowserUrlBinding::acceptable_url(&out)
+    }
+}
+
+/// Result of parsing a URL string (`WorkgroupBrowserURLBinding.Template.ParseResult`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TemplateParse {
+    Plain,
+    Template(UrlTemplate),
+    Invalid,
+}
+
+/// Lets a workgroup browser member follow user variables (`WorkgroupBrowserURLBinding.swift`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserUrlBinding {
+    template: UrlTemplate,
+    last_applied: Option<String>,
+    restoring: bool,
+}
+
+impl BrowserUrlBinding {
+    /// Whether `path` matches `^user\.[A-Za-z_][A-Za-z0-9_]*$`.
+    pub fn is_user_variable_path(path: &str) -> bool {
+        let Some(ident) = path.strip_prefix("user.") else { return false };
+        let mut chars = ident.chars();
+        let Some(first) = chars.next() else { return false };
+        (first.is_ascii_alphabetic() || first == '_') && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    pub fn is_template(s: &str) -> bool {
+        s.contains("\\(")
+    }
+
+    pub fn parse(s: &str) -> TemplateParse {
+        if !Self::is_template(s) {
+            return TemplateParse::Plain;
+        }
+        let mut pieces = Vec::new();
+        let mut pos = 0;
+        while let Some(rel) = s[pos..].find("\\(") {
+            if rel > 0 {
+                pieces.push(UrlPiece::Literal(s[pos..pos + rel].to_string()));
+            }
+            let after = pos + rel + 2;
+            let Some(close_rel) = s[after..].find(')') else {
+                return TemplateParse::Invalid;
+            };
+            let var = s[after..after + close_rel].trim();
+            if !Self::is_user_variable_path(var) {
+                return TemplateParse::Invalid;
+            }
+            pieces.push(UrlPiece::Variable(var.to_string()));
+            pos = after + close_rel + 1;
+        }
+        if pos < s.len() {
+            pieces.push(UrlPiece::Literal(s[pos..].to_string()));
+        }
+        TemplateParse::Template(UrlTemplate { pieces })
+    }
+
+    /// The variable `url_string` consists of when it is exactly one variable with nothing around it.
+    pub fn sole_variable(url_string: &str) -> Option<String> {
+        let TemplateParse::Template(t) = Self::parse(url_string) else { return None };
+        match t.pieces.as_slice() {
+            [UrlPiece::Variable(path)] => Some(path.clone()),
+            _ => None,
+        }
+    }
+
+    /// Accepts only `http` or `https` URLs with a non-empty host (`Template.acceptableURL`).
+    pub fn acceptable_url(s: &str) -> Option<String> {
+        let t = s.trim();
+        if t.is_empty()
+            || t.chars().count() > MAX_URL
+            || t.chars().any(crate::inert_files::is_hidden)
+            || t.chars().any(char::is_whitespace)
+            || t.contains('\\')
+        {
+            return None;
+        }
+        let (scheme, rest) = t.split_once("://")?;
+        if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+            return None;
+        }
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let authority = &rest[..end];
+        let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        let host = if let Some(v6) = host_port.strip_prefix('[') {
+            let (addr, tail) = v6.split_once(']')?;
+            if !(tail.is_empty() || tail.strip_prefix(':').is_some_and(|p| p.bytes().all(|b| b.is_ascii_digit()))) {
+                return None;
+            }
+            addr
+        } else {
+            let (h, port) = host_port.split_once(':').map_or((host_port, None), |(h, p)| (h, Some(p)));
+            if port.is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit())) {
+                return None;
+            }
+            h
+        };
+        if host.is_empty() {
+            return None;
+        }
+        Some(format!("{}://{rest}", scheme.to_ascii_lowercase()))
+    }
+
+    /// The URL a browser member starts at: `"about:blank"` when `url_string` is a valid template.
+    pub fn initial_url_string(url_string: &str) -> &str {
+        if matches!(Self::parse(url_string), TemplateParse::Template(_)) { "about:blank" } else { url_string }
+    }
+
+    /// `value` quoted for a POSIX shell when needed (`WorkgroupBrowserNavigation.shellQuoted`).
+    pub fn shell_quoted(value: &str) -> String {
+        let safe = !value.is_empty() && value.chars().all(|c| c.is_alphanumeric() || "-_.".contains(c));
+        if safe {
+            return value.to_string();
+        }
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+
+    /// The command another session runs to navigate this browser (`WorkgroupBrowserNavigation.command`).
+    pub fn navigation_command(peer_name: &str, var_path: &str, url: &str) -> String {
+        format!("it2 session set-var --peer-name {} {} {}", Self::shell_quoted(peer_name), var_path, url)
+    }
+
+    pub fn new(url_string: &str, lookup: &dyn Fn(&str) -> Option<String>) -> Option<Self> {
+        let TemplateParse::Template(template) = Self::parse(url_string) else { return None };
+        let last_applied = template.evaluate(lookup);
+        Some(BrowserUrlBinding { template, last_applied, restoring: false })
+    }
+
+    pub fn template(&self) -> &UrlTemplate {
+        &self.template
+    }
+
+    pub fn variable_paths(&self) -> Vec<String> {
+        self.template.variable_paths()
+    }
+
+    pub fn evaluate(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        self.template.evaluate(lookup)
+    }
+
+    pub fn has_page(&self, lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+        self.evaluate(lookup).is_some()
+    }
+
+    pub fn values(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Option<BTreeMap<String, String>> {
+        self.evaluate(lookup)?;
+        let mut out = BTreeMap::new();
+        for path in self.template.variable_paths() {
+            if let Some(v) = lookup(&path) {
+                out.insert(path, v);
+            }
+        }
+        Some(out)
+    }
+
+    /// Returns the URL to navigate to if not mid-batch, valid, and different from `last_applied`.
+    pub fn candidate_navigation(&self, lookup: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        if self.restoring {
+            return None;
+        }
+        let url = self.evaluate(lookup)?;
+        (self.last_applied.as_deref() != Some(url.as_str())).then_some(url)
+    }
+
+    pub fn mark_applied(&mut self, url: String) {
+        self.last_applied = Some(url);
+    }
+
+    pub fn set_restoring(&mut self, restoring: bool) {
+        self.restoring = restoring;
+    }
+}
+
+/// Whether `session` resolves to a browser profile: its own `profile_guid` when found,
+/// otherwise the default profile (`WorkgroupBrowserNavigation.swift:resolvedProfileIsBrowser`).
+pub fn resolved_profile_is_browser(session: &SessionConfig, profile_is_browser: impl Fn(&str) -> Option<bool>, default_is_browser: bool) -> bool {
+    session.profile_guid.as_deref().and_then(profile_is_browser).unwrap_or(default_is_browser)
+}
+
+fn sanitize_url(url: &str) -> String {
+    if url.chars().count() > MAX_URL || url.chars().any(crate::inert_files::is_hidden) {
+        return String::new();
+    }
+    match BrowserUrlBinding::parse(url) {
+        TemplateParse::Template(_) => url.to_string(),
+        TemplateParse::Plain | TemplateParse::Invalid => crate::browser::arrangement_url(url).unwrap_or_default(),
+    }
+}
+
+/// One remembered browser member state for an agent conversation (`WorkgroupBrowserMemory.Entry`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BrowserMemoryEntry {
+    pub conversation: String,
+    pub member: String,
+    pub values: BTreeMap<String, String>,
+}
+
+pub fn load_browser_memory(g: &Globals) -> Vec<BrowserMemoryEntry> {
+    let Some(val) = g.get(BROWSER_MEMORY_KEY) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.as_array() else {
+        return Vec::new();
+    };
+    arr.iter()
+        .filter_map(|item| {
+            let t = item.as_table()?;
+            let conversation = t.get("conversation")?.as_str()?.to_string();
+            let member = t.get("member")?.as_str()?.to_string();
+            let raw_values = t.get("values")?.as_table()?;
+            let mut values = BTreeMap::new();
+            for (k, v) in raw_values {
+                if let Some(s) = v.as_str() {
+                    values.insert(k.clone(), s.to_string());
+                }
+            }
+            Some(BrowserMemoryEntry { conversation, member, values })
+        })
+        .collect()
+}
+
+pub fn browser_memory_values(g: &Globals, conversation: &str, member: &str) -> Option<BTreeMap<String, String>> {
+    load_browser_memory(g)
+        .into_iter()
+        .rev()
+        .find(|e| e.conversation == conversation && e.member == member)
+        .map(|e| e.values)
+}
+
+pub fn record_browser_memory(g: &mut Globals, values: &BTreeMap<String, String>, conversation: &str, member: &str) -> bool {
+    if values.is_empty() || conversation.is_empty() || member.is_empty() {
+        return false;
+    }
+    let mut updated: Vec<BrowserMemoryEntry> = load_browser_memory(g)
+        .into_iter()
+        .filter(|e| !(e.conversation == conversation && e.member == member))
+        .collect();
+    updated.push(BrowserMemoryEntry {
+        conversation: conversation.to_string(),
+        member: member.to_string(),
+        values: values.clone(),
+    });
+    let mut keep = HashSet::new();
+    for entry in updated.iter().rev() {
+        if keep.len() >= BROWSER_MEMORY_CAPACITY && !keep.contains(&entry.conversation) {
+            continue;
+        }
+        keep.insert(entry.conversation.clone());
+    }
+    updated.retain(|e| keep.contains(&e.conversation));
+    let arr: Vec<toml::Value> = updated
+        .into_iter()
+        .map(|e| {
+            let mut tbl = toml::Table::new();
+            tbl.insert("conversation".into(), toml::Value::String(e.conversation));
+            tbl.insert("member".into(), toml::Value::String(e.member));
+            let vals: toml::Table = e.values.into_iter().map(|(k, v)| (k, toml::Value::String(v))).collect();
+            tbl.insert("values".into(), toml::Value::Table(vals));
+            toml::Value::Table(tbl)
+        })
+        .collect();
+    g.set(BROWSER_MEMORY_KEY, toml::Value::Array(arr));
+    true
 }
 
 #[cfg(test)]
@@ -1860,5 +2173,80 @@ mod tests {
         assert!(migrate(&mut l_flag, &mut lat2));
         assert_eq!(l_flag[0].sessions[2].command, format!("{legacy_cmd} --model sonnet"));
         assert!(l_flag[0].sessions[2].toolbar_items.contains(&ToolbarItem::CodeReviewModelSelector));
+    }
+
+    #[test]
+    fn browser_url_template_survives_sanitize_and_seeds_about_blank() {
+        let r = session("r", None, Kind::Root);
+        let mut p = session("p", Some("r"), Kind::Peer);
+        p.url_string = "\\(user.browserURL)".into();
+        let mut p2 = session("p2", Some("r"), Kind::Peer);
+        p2.url_string = "https://github.com/\\(user.org)/\\(user.repo)".into();
+        let mut bad = session("bad", Some("r"), Kind::Peer);
+        bad.url_string = "\\(session.path)".into();
+        let w = wg("w", vec![r.clone(), p, p2, bad]);
+        let got = decode(&encode(&[w])).unwrap().remove(0);
+        assert_eq!(got.sessions[1].url_string, "\\(user.browserURL)");
+        assert_eq!(got.sessions[2].url_string, "https://github.com/\\(user.org)/\\(user.repo)");
+        assert_eq!(got.sessions[3].url_string, "");
+        assert_eq!(BrowserUrlBinding::initial_url_string("\\(user.browserURL)"), "about:blank");
+        assert_eq!(BrowserUrlBinding::initial_url_string("https://example.com"), "https://example.com");
+        assert_eq!(BrowserUrlBinding::initial_url_string("\\(session.path)"), "\\(session.path)");
+    }
+
+    #[test]
+    fn browser_url_binding_rejects_invalid_templates_and_urls() {
+        for good in ["user.browserURL", "user._a1", "user.A_Z_0"] {
+            assert!(BrowserUrlBinding::is_user_variable_path(good), "{good}");
+        }
+        for bad in ["session.name", "user.", "user.1a", "user.a.b", "user.a-b", "browserURL", "user.a b"] {
+            assert!(!BrowserUrlBinding::is_user_variable_path(bad), "{bad}");
+        }
+        assert_eq!(BrowserUrlBinding::parse("https://example.com"), TemplateParse::Plain);
+        assert_eq!(BrowserUrlBinding::sole_variable("\\(user.browserURL)").as_deref(), Some("user.browserURL"));
+        assert_eq!(BrowserUrlBinding::sole_variable("\\( user.browserURL )").as_deref(), Some("user.browserURL"));
+        assert_eq!(BrowserUrlBinding::sole_variable("https://github.com/\\(user.path)"), None);
+        for bad_tpl in ["\\(session.path)", "\\(user.1bad)", "\\(user.a.b)", "\\(user.a", "\\(user.a) \\(session.id)"] {
+            assert_eq!(BrowserUrlBinding::parse(bad_tpl), TemplateParse::Invalid, "{bad_tpl}");
+        }
+        for bad_url in ["", "javascript:alert(1)", "file:///etc/passwd", "iterm2-about:history", "ftp://example.com", "https://", "http:///path", "http://:80", "http://user@", "https://bad host/a"] {
+            assert_eq!(BrowserUrlBinding::acceptable_url(bad_url), None, "{bad_url}");
+        }
+        for good_url in ["http://example.com", "https://example.com/a?b=1#c", "HTTPS://[::1]:8080/x", "  https://a.b/  "] {
+            assert!(BrowserUrlBinding::acceptable_url(good_url).is_some(), "{good_url}");
+        }
+    }
+
+    #[test]
+    fn browser_memory_caps_at_100_conversations() {
+        let mut g = globals();
+        for i in 0..105 {
+            let mut vals = BTreeMap::new();
+            vals.insert("user.browserURL".to_string(), format!("https://example.com/{i}"));
+            assert!(record_browser_memory(&mut g, &vals, &format!("conv-{i}"), "peer-1"));
+        }
+        assert_eq!(browser_memory_values(&g, "conv-0", "peer-1"), None);
+        assert_eq!(browser_memory_values(&g, "conv-4", "peer-1"), None);
+        assert_eq!(browser_memory_values(&g, "conv-5", "peer-1").unwrap()["user.browserURL"], "https://example.com/5");
+        assert_eq!(browser_memory_values(&g, "conv-104", "peer-1").unwrap()["user.browserURL"], "https://example.com/104");
+        assert_eq!(load_browser_memory(&g).len(), 100);
+    }
+
+    #[test]
+    fn resolved_profile_is_browser_falls_back_to_default() {
+        let mut s = session("p", Some("r"), Kind::Peer);
+        let lookup = |g: &str| match g {
+            "b" => Some(true),
+            "t" => Some(false),
+            _ => None,
+        };
+        assert!(resolved_profile_is_browser(&s, lookup, true));
+        assert!(!resolved_profile_is_browser(&s, lookup, false));
+        s.profile_guid = Some("b".into());
+        assert!(resolved_profile_is_browser(&s, lookup, false));
+        s.profile_guid = Some("t".into());
+        assert!(!resolved_profile_is_browser(&s, lookup, true));
+        s.profile_guid = Some("missing".into());
+        assert!(resolved_profile_is_browser(&s, lookup, true));
     }
 }

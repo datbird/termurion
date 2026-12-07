@@ -14,6 +14,9 @@ pub const NAME_PLACEHOLDER: &str = "Workgroup name";
 pub const UNTITLED_WORKGROUP: &str = "Untitled Workgroup";
 pub const ADD_PRESET: &str = "Add Preset";
 pub const NO_SESSION: &str = "No session selected.";
+pub const URL_PLACEHOLDER: &str = "https://example.com/ or \\(user.reviewURL)";
+pub const URL_TOOLTIP: &str = "The page a browser session opens. It may include user variables, like \\(user.reviewURL). The browser navigates whenever their values change, for example after \u{201C}it2 session set-var --peer-name Browser user.reviewURL https://example.com/\u{201D} runs in another member of this workgroup, where Browser is this session\u{2019}s name. Only http and https URLs are loaded this way.";
+pub const BROWSER_NAV_BUTTON: &str = "Let Other Sessions Show Pages Here\u{2026}";
 
 /// The undo action names (`WDV`, `WSDV`, `WEV`).
 pub const ADD_SESSION: &str = "Add Session";
@@ -331,6 +334,7 @@ pub enum Field {
     Command,
     FileCommand,
     Url,
+    BrowserNavigation,
     Name,
     Shortcut,
     Split,
@@ -354,6 +358,7 @@ fn fields(s: &SessionConfig, in_group: bool, browser: bool) -> Vec<Field> {
     }
     if !root && browser {
         out.push(Field::Url);
+        out.push(Field::BrowserNavigation);
     }
     out.push(Field::Name);
     if in_group {
@@ -645,9 +650,9 @@ mod tests {
         );
         let mut browser = tab.clone();
         browser.url_string = "https://example.com".into();
-        assert_eq!(f(&browser), vec![Field::Profile, Field::Url, Field::Name, Field::ToolbarItems]);
+        assert_eq!(f(&browser), vec![Field::Profile, Field::Url, Field::BrowserNavigation, Field::Name, Field::ToolbarItems]);
         assert_eq!(session_fields_in(&w, w.session(claude_code::MAIN).unwrap(), false), vec![Field::Name, Field::Shortcut, Field::ToolbarItems]);
-        assert_eq!(session_fields_in(&w, &tab, true), vec![Field::Profile, Field::Url, Field::Name, Field::ToolbarItems]);
+        assert_eq!(session_fields_in(&w, &tab, true), vec![Field::Profile, Field::Url, Field::BrowserNavigation, Field::Name, Field::ToolbarItems]);
     }
 
     #[test]

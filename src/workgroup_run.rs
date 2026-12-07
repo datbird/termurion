@@ -407,13 +407,17 @@ fn role(s: &SessionConfig) -> String {
 }
 
 /// A member profile: a copy with the member's URL as `Initial URL` when the profile is a Browser
-/// one and the URL is one a saved arrangement may keep (S1); anything else is the profile as is.
+/// one and the URL is a valid template (seeding `about:blank`, `WSC.initialURLString`) or one a
+/// saved arrangement may keep (S1); anything else is the profile as is.
 pub fn member_profile(profile: &Profile, url_string: &str) -> Profile {
     let mut p = profile.clone();
-    if crate::browser::is_browser(&p.string("Custom Command"))
-        && let Some(url) = (!url_string.is_empty()).then(|| crate::browser::arrangement_url(url_string)).flatten() {
+    if crate::browser::is_browser(&p.string("Custom Command")) {
+        if matches!(crate::workgroup::BrowserUrlBinding::parse(url_string), crate::workgroup::TemplateParse::Template(_)) {
+            p.set("Initial URL", toml::Value::String("about:blank".into()));
+        } else if let Some(url) = (!url_string.is_empty()).then(|| crate::browser::arrangement_url(url_string)).flatten() {
             p.set("Initial URL", toml::Value::String(url));
         }
+    }
     p
 }
 
@@ -879,11 +883,16 @@ mod tests {
         browser.set("Initial URL", toml::Value::String("https://own.example/".into()));
         assert_eq!(member_profile(&browser, "https://a.b").string("Initial URL"), "https://a.b");
         assert_eq!(member_profile(&browser, "").string("Initial URL"), "https://own.example/");
+        // A variable template starts blank rather than loading the profile's own initial URL or literal template text.
+        assert_eq!(member_profile(&browser, "\\(user.browserURL)").string("Initial URL"), "about:blank");
+        assert_eq!(member_profile(&browser, "https://github.com/\\(user.path)").string("Initial URL"), "about:blank");
         // S1: only a URL the arrangement rules keep; a refused one leaves the profile's own.
         assert_eq!(member_profile(&browser, "javascript:alert(1)").string("Initial URL"), "https://own.example/");
+        assert_eq!(member_profile(&browser, "\\(session.path)").string("Initial URL"), "https://own.example/");
         let mut term = Profile::new("t");
         term.set("Custom Command", toml::Value::String("No".into()));
         assert_eq!(member_profile(&term, "https://a.b"), term);
+        assert_eq!(member_profile(&term, "\\(user.browserURL)"), term);
     }
 
     #[test]

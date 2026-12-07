@@ -463,6 +463,9 @@ impl App {
             approved,
             git: super::workgroup_git_app::GitSide::for_workgroup(&w),
             review: Default::default(),
+            browser_bindings: HashMap::new(),
+            pending_variables: HashMap::new(),
+            leader_conversation_id: self.workgroups.conversation_for(leader).map(str::to_string),
         };
         // Splits and tabs the restore brought back as panes of their own, found by GUID in the anchor's
         // window; one that already belongs to a live instance is never taken (restored sessions keep their
@@ -530,6 +533,7 @@ impl App {
         }
         crate::rlog!("workgroup restored: instance {} members {}", crate::dlog::name(&id), inst.members().len());
         self.workgroups.add(inst);
+        self.install_workgroup_browser_bindings(&id);
         self.workgroups.restoring.release(&mut m);
         self.menus_dirty = true;
         self.redraw();

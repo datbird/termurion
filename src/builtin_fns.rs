@@ -53,7 +53,7 @@ const fn m(on: On, name: &'static str, args: &'static [(&'static str, Ty)], opti
 /// The ported built-ins (`BIF:164-183`, `PS:815`, `PTYTab.m:335`, and the objects'
 /// `objectMethodRegistry`). The session id default is `iTermVariableKeySessionID` ("id"),
 /// the tab id's `iTermVariableKeyTabID` ("id").
-static CATALOG: [Builtin; 34] = [
+static CATALOG: [Builtin; 35] = [
     f("add_clipping", &[("type", Ty::Str), ("title", Ty::Str), ("detail", Ty::Str)], &[], &[("session", "id")], Some("[add_clipping]")),
     f("archive_clippings", &[], &[], &[("session", "id")], Some("[archive_clippings]")),
     f("delete_clipping", &[("id", Ty::Str)], &[], &[("session", "id")], Some("[delete_clipping]")),
@@ -110,6 +110,7 @@ static CATALOG: [Builtin; 34] = [
     // The session showing a tmux pane (`SetStatusBuiltInFunction.swift`, app context). An empty
     // origin is this computer; it names no conductor, since Termurion has none.
     f("session_id_for_tmux_pane", &[("socket_path", Ty::Str), ("server_pid", Ty::Num), ("pane", Ty::Num), ("origin", Ty::Str)], &[], &[], None),
+    f("set_workgroup_member_variable", &[("session_id", Ty::Str), ("name", Ty::Str), ("variable", Ty::Str), ("json_value", Ty::Str)], &[], &[], Some("[set_workgroup_member_variable]")),
     m(On::Session, "set_name", &[("name", Ty::Str)], &[], Some("[set_name]")),
     m(On::Session, "run_tmux_command", &[("command", Ty::Str)], &[], Some("[run_tmux_command]")),
     m(On::Session, "set_status_bar_component_unread_count", &[("identifier", Ty::Str), ("count", Ty::Num)], &[], Some("[set_status_bar_component_unread_count]")),
@@ -629,6 +630,22 @@ pub fn parse_set_status(args: &BTreeMap<String, Value>) -> Result<ParsedSetStatu
     Ok(ParsedSetStatus { pairs, expires_on, fallback, background_tasks, progress, turn_open, required_turn_open, agent })
 }
 
+pub const WORKGROUP_MEMBER_MISSING_ARGUMENT: &str = "Missing required argument";
+pub const WORKGROUP_MEMBER_NO_SUCH_SESSION: &str = "No such session";
+pub const WORKGROUP_MEMBER_NOT_IN_WORKGROUP: &str = "This session isn\u{2019}t in a workgroup.";
+
+pub fn workgroup_member_illegal_name(name: &str) -> String {
+    format!("\u{201C}{name}\u{201D} can\u{2019}t be set. Only user variables named with letters, digits, and underscores, like user.browserURL, can.")
+}
+
+pub fn workgroup_member_no_match(name: &str, existing: &[String]) -> String {
+    if existing.is_empty() {
+        format!("This workgroup has no member named \u{201C}{name}\u{201D}.")
+    } else {
+        format!("This workgroup has no member named \u{201C}{name}\u{201D}. Its members are named: {}", existing.join(", "))
+    }
+}
+
 /// "Undeclared identifier ..." (`BIF:270-276`).
 pub fn undeclared(sig: &str) -> String {
     format!("Undeclared identifier {sig}")
@@ -754,6 +771,7 @@ mod tests {
             "move_session_beside",
             "interpolate",
             "session_id_for_tmux_pane",
+            "set_workgroup_member_variable",
         ]
         .into_iter()
         .map(|n| (On::Function, n))
@@ -984,7 +1002,17 @@ mod tests {
         let b = find(On::Session, "iterm2.get_time_offset()").expect("get_time_offset");
         assert!(b.args.is_empty() && b.placeholder.is_none() && b.defaults.is_empty());
         assert!(find(On::Function, "iterm2.get_time_offset()").is_none(), "a session method");
-        assert_eq!(catalog().len(), 34);
+        assert_eq!(catalog().len(), 35);
+    }
+
+    #[test]
+    fn catalog_has_set_workgroup_member_variable() {
+        let b = find(On::Function, "iterm2.set_workgroup_member_variable(json_value,name,session_id,variable)").expect("set_workgroup_member_variable");
+        assert_eq!(b.placeholder, Some("[set_workgroup_member_variable]"));
+        assert!(b.optional.is_empty() && b.defaults.is_empty());
+        assert!(find(On::Function, "iterm2.set_workgroup_member_variable(name,session_id,variable)").is_none());
+        assert_eq!(workgroup_member_no_match("Browser", &[]), "This workgroup has no member named \u{201C}Browser\u{201D}.");
+        assert_eq!(workgroup_member_no_match("Browser", &["Diff".into(), "Code Review".into()]), "This workgroup has no member named \u{201C}Browser\u{201D}. Its members are named: Diff, Code Review");
     }
 
     /// A script's run_tmux_command that tmux will never answer fails at once, and a session that is

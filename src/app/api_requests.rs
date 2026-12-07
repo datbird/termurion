@@ -196,6 +196,7 @@ impl App {
                 Scope::Session => {
                     if let Ok(pane) = id.parse::<PaneId>() {
                         super::tab::note_changed(pane);
+                        self.workgroup_browser_var_changed(pane);
                     }
                 }
                 _ => {}

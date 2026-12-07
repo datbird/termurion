@@ -4924,6 +4924,7 @@ impl App {
             }
         }
         self.workgroup_refused_logged.retain(|(p, _, _)| *p != id);
+        self.workgroups.forget_pane(id);
         if self.edit_follow_seen == Some(id) {
             self.edit_follow_seen = None;
         }

@@ -27,9 +27,10 @@ pub enum Command {
     Archive { session: Option<String>, tmux: Tmux },
     Delete { session: Option<String>, tmux: Tmux, id: String },
     List { json: bool, format: Option<String> },
+    SetVar { session: Option<String>, tmux: Tmux, peer_name: Option<String>, variable: String, value: String },
 }
 
-const USAGE: &str = "Usage: it2 session list [--json] [--format STRING]\n         (--format fills in only the session that runs it2; other sessions show blank)\n       it2 session add-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] TYPE TITLE DETAIL\n       it2 session archive-clippings [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved]\n       it2 session delete-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] ID";
+const USAGE: &str = "Usage: it2 session list [--json] [--format STRING]\n         (--format fills in only the session that runs it2; other sessions show blank)\n       it2 session add-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] TYPE TITLE DETAIL\n       it2 session archive-clippings [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved]\n       it2 session delete-clipping [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] ID\n       it2 session set-var [--session=ID] [--tmux=VALUE --tmux-pane=PANE] [--quiet-if-unresolved] [--peer-name=NAME] VAR VAL";
 
 /// `TmuxPaneOptions.malformedMessage`.
 const TMUX_MALFORMED: &str = "Could not parse the tmux pane address. --tmux should be the value of $TMUX (\u{201C}<socket path>,<server pid>,<session id>\u{201D}) and --tmux-pane the value of $TMUX_PANE (\u{201C}%0\u{201D}); both are required together.";
@@ -92,6 +93,9 @@ pub fn parse(args: &[String], _term_session_id: Option<&str>) -> Result<Command,
     let mut session = None;
     let mut tmux = Tmux::default();
     let (mut json, mut format) = (false, None);
+    let mut peer_name: Option<String> = None;
+    let mut peer_count = 0usize;
+    let (mut has_session_flag, mut has_tmux_flag) = (false, false);
     // Which option family was used, so a verb refuses the other's options.
     let (mut list_opts, mut clip_opts) = (false, false);
     let mut positional: Vec<String> = Vec::new();
@@ -115,18 +119,26 @@ pub fn parse(args: &[String], _term_session_id: Option<&str>) -> Result<Command,
         match name {
             "--session" | "-s" => {
                 session = Some(session_of(&value()?));
+                has_session_flag = true;
                 clip_opts = true;
             }
             "--tmux" => {
                 tmux.tmux = Some(value()?);
+                has_tmux_flag = true;
                 clip_opts = true;
             }
             "--tmux-pane" => {
                 tmux.pane = Some(value()?);
+                has_tmux_flag = true;
                 clip_opts = true;
             }
             "--quiet-if-unresolved" if inline.is_none() => {
                 tmux.quiet = true;
+                clip_opts = true;
+            }
+            "--peer-name" => {
+                peer_name = Some(value()?);
+                peer_count += 1;
                 clip_opts = true;
             }
             "--json" if inline.is_none() => {
@@ -142,7 +154,7 @@ pub fn parse(args: &[String], _term_session_id: Option<&str>) -> Result<Command,
     }
     match (verb, positional.as_slice()) {
         ("list", []) if !clip_opts => Ok(Command::List { json, format }),
-        ("add-clipping", [kind, title, detail]) if !list_opts => {
+        ("add-clipping", [kind, title, detail]) if !list_opts && peer_count == 0 => {
             if kind.chars().count() > MAX_TYPE {
                 return Err(format!("it2: the type is longer than {MAX_TYPE} characters"));
             }
@@ -155,13 +167,34 @@ pub fn parse(args: &[String], _term_session_id: Option<&str>) -> Result<Command,
             checked(&tmux)?;
             Ok(Command::Add { session, tmux, kind: kind.clone(), title: title.clone(), detail: detail.clone() })
         }
-        ("archive-clippings", []) if !list_opts => {
+        ("archive-clippings", []) if !list_opts && peer_count == 0 => {
             checked(&tmux)?;
             Ok(Command::Archive { session, tmux })
         }
-        ("delete-clipping", [id]) if !list_opts => {
+        ("delete-clipping", [id]) if !list_opts && peer_count == 0 => {
             checked(&tmux)?;
             Ok(Command::Delete { session, tmux, id: id.clone() })
+        }
+        ("set-var", [variable, value]) if !list_opts => {
+            if peer_count > 1 {
+                return Err("it2: --peer-name can be given only once.".to_string());
+            }
+            checked(&tmux)?;
+            if has_session_flag && has_tmux_flag {
+                return Err("it2: --session and --tmux cannot be used together.".to_string());
+            }
+            if !crate::workgroup::BrowserUrlBinding::is_user_variable_path(variable) {
+                return Err(format!("it2: {}", crate::builtin_fns::workgroup_member_illegal_name(variable)));
+            }
+            if peer_name.is_some() {
+                if session.as_deref() == Some("active") {
+                    return Err("it2: With --peer-name, leave out --session to use the session it2 is running in. \u{201C}active\u{201D} is whichever session has focus, which may be in another workgroup.".to_string());
+                }
+                if session.as_deref() == Some("all") {
+                    return Err("it2: \u{201C}all\u{201D} is not a target for this command; it acts on one session. Name a session ID, or omit --session for the active one.".to_string());
+                }
+            }
+            Ok(Command::SetVar { session, tmux, peer_name, variable: variable.clone(), value: value.clone() })
         }
         _ => Err(usage()),
     }
@@ -264,6 +297,22 @@ pub fn swifty_literal(body: &str) -> String {
     out
 }
 
+/// The API takes the value as JSON and ignores one that doesn't parse, so a plain word like a
+/// URL becomes a JSON string (`Session.SetVar.jsonValue`).
+pub fn json_value(value: &str) -> String {
+    if serde_json::from_str::<Value>(value).is_ok() { value.to_string() } else { q(value) }
+}
+
+pub fn set_var_invocation(session_id: &str, peer_name: &str, variable: &str, value: &str) -> String {
+    format!(
+        "iterm2.set_workgroup_member_variable(session_id: {}, name: {}, variable: {}, json_value: {})",
+        q(session_id),
+        q(peer_name),
+        q(variable),
+        q(&json_value(value)),
+    )
+}
+
 /// The invocation the app evaluates for a verb. Strings are JSON-quoted (as `jsonString` does).
 pub fn invocation(c: &Command) -> String {
     match c {
@@ -271,6 +320,8 @@ pub fn invocation(c: &Command) -> String {
         Command::Archive { .. } => "iterm2.archive_clippings()".to_string(),
         Command::Delete { id, .. } => format!("iterm2.delete_clipping(id: {})", q(id)),
         Command::List { format, .. } => format.as_deref().map(|f| format!("iterm2.interpolate(string: {})", swifty_literal(f))).unwrap_or_default(),
+        Command::SetVar { session, peer_name: Some(peer), variable, value, .. } => set_var_invocation(session.as_deref().unwrap_or(""), peer, variable, value),
+        Command::SetVar { .. } => String::new(),
     }
 }
 
@@ -308,6 +359,8 @@ pub trait It2Api {
     fn list_sessions(&mut self) -> Result<Vec<Listed>, String>;
     /// Each variable's JSON text, in order; None when unset.
     fn variables(&mut self, session: &str, names: &[&str]) -> Result<Vec<Option<String>>, String>;
+    /// Sets `(name, json_value)` pairs on `session`.
+    fn set_variables(&mut self, session: &str, sets: &[(&str, &str)]) -> Result<(), String>;
 }
 
 fn say(err: &mut dyn std::io::Write, text: &str) {
@@ -347,6 +400,7 @@ pub fn run(c: &Command, term_session_id: Option<&str>, api: &mut dyn It2Api, out
     let result = match c {
         Command::List { json, format } => list(*json, format.as_deref(), term_session_id, api, out, err),
         Command::Add { session, tmux, .. } | Command::Archive { session, tmux } | Command::Delete { session, tmux, .. } => clippings(c, session, tmux, term_session_id, api, out),
+        Command::SetVar { session, tmux, peer_name, variable, value } => set_var(session, tmux, peer_name.as_deref(), variable, value, term_session_id, api, out),
     };
     match result {
         Ok(()) => 0,
@@ -355,6 +409,68 @@ pub fn run(c: &Command, term_session_id: Option<&str>, api: &mut dyn It2Api, out
             1
         }
     }
+}
+
+fn set_var(
+    session: &Option<String>,
+    tmux: &Tmux,
+    peer_name: Option<&str>,
+    variable: &str,
+    value: &str,
+    term: Option<&str>,
+    api: &mut dyn It2Api,
+    out: &mut dyn std::io::Write,
+) -> Result<(), String> {
+    if !crate::workgroup::BrowserUrlBinding::is_user_variable_path(variable) {
+        return Err(crate::builtin_fns::workgroup_member_illegal_name(variable));
+    }
+    if session.as_deref().is_some_and(|s| !s.is_empty()) && !matches!(tmux.resolution(), Resolution::NotRequested) {
+        return Err("--session and --tmux cannot be used together.".to_string());
+    }
+    let Some(peer) = peer_name else {
+        let session_id = if session.as_deref() == Some("all") {
+            "all".to_string()
+        } else {
+            let Some(id) = target(session, tmux, term, api)? else { return Ok(()) };
+            id
+        };
+        api.set_variables(&session_id, &[(variable, &json_value(value))])?;
+        let _ = writeln!(out, "Set {variable} = {value}");
+        return Ok(());
+    };
+    let explicit = session.as_deref().is_some_and(|s| !s.is_empty()) || !matches!(tmux.resolution(), Resolution::NotRequested);
+    let caller = crate::cc_status::session_id(term);
+    let seems_in_session = term.is_some_and(|t| !t.is_empty());
+    if !explicit && caller.is_none() && seems_in_session {
+        return Err("it2 couldn\u{2019}t tell which session it is running in, so it can\u{2019}t find the workgroup member named by --peer-name.".to_string());
+    }
+    if session.as_deref() == Some("active") {
+        return Err("With --peer-name, leave out --session to use the session it2 is running in. \u{201C}active\u{201D} is whichever session has focus, which may be in another workgroup.".to_string());
+    }
+    let Some(session_id) = target(session, tmux, term, api)? else { return Ok(()) };
+    if explicit {
+        let allowed = match caller.as_deref() {
+            Some(c) => c.eq_ignore_ascii_case(&session_id),
+            None => !seems_in_session,
+        };
+        if !allowed {
+            return Err("With --peer-name, --session and --tmux can only name the session it2 is running in, since the peer is looked up in that session\u{2019}s workgroup.".to_string());
+        }
+    }
+    let inv = set_var_invocation(&session_id, peer, variable, value);
+    let result = api.invoke(Some(&session_id), &inv).map_err(|f| format!("Couldn\u{2019}t set {variable} on workgroup member {peer}: {}", f.reason()))?;
+    let count = |k: &str| result.get(k).and_then(Value::as_i64).unwrap_or(0);
+    let (set, failed, pending) = (count("set"), count("failed"), count("pending"));
+    if set > 0 {
+        let _ = writeln!(out, "Set {variable} = {value} on {set} workgroup member{} named {peer}", if set == 1 { "" } else { "s" });
+    }
+    if pending > 0 {
+        let _ = writeln!(out, "The workgroup member named {peer} hasn\u{2019}t started yet. It gets {variable} = {value} when it does.");
+    }
+    if failed > 0 {
+        return Err(format!("Couldn\u{2019}t set {variable} on {failed} workgroup member{} named {peer}", if failed == 1 { "" } else { "s" }));
+    }
+    Ok(())
 }
 
 fn clippings(c: &Command, session: &Option<String>, tmux: &Tmux, term: Option<&str>, api: &mut dyn It2Api, out: &mut dyn std::io::Write) -> Result<(), String> {
@@ -620,6 +736,29 @@ impl It2Api for Lazy {
         }
         Ok((0..names.len()).map(|i| r.values.get(i).cloned()).collect())
     }
+
+    fn set_variables(&mut self, session: &str, sets: &[(&str, &str)]) -> Result<(), String> {
+        use crate::api_proto::pb;
+        use pb::client_originated_message::Submessage as Req;
+        use pb::server_originated_message::Submessage as Resp;
+        let scope = if session == "all" {
+            pb::variable_request::Scope::SessionId("all".to_string())
+        } else {
+            pb::variable_request::Scope::SessionId(session.to_string())
+        };
+        let request = pb::VariableRequest {
+            set: sets.iter().map(|(n, v)| pb::variable_request::Set { name: Some(n.to_string()), value: Some(v.to_string()) }).collect(),
+            get: Vec::new(),
+            scope: Some(scope),
+        };
+        let Resp::VariableResponse(r) = self.client()?.round_trip(Req::VariableRequest(request))? else { return Err("No variable response".to_string()) };
+        if let Some(status) = r.status
+            && status != pb::variable_response::Status::Ok as i32
+        {
+            return Err(format!("Set variable failed with status {status}"));
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -693,6 +832,7 @@ mod tests {
         calls: Vec<(Option<String>, String)>,
         sessions: Vec<Listed>,
         vars: Vec<(String, String)>,
+        var_sets: Vec<(String, String, String)>,
         reply: Box<dyn FnMut(Option<&str>, &str) -> Result<Value, Failure>>,
     }
 
@@ -701,7 +841,7 @@ mod tests {
     }
 
     fn fake(reply: impl FnMut(Option<&str>, &str) -> Result<Value, Failure> + 'static) -> Fake {
-        Fake { calls: Vec::new(), sessions: Vec::new(), vars: Vec::new(), reply: Box::new(reply) }
+        Fake { calls: Vec::new(), sessions: Vec::new(), vars: Vec::new(), var_sets: Vec::new(), reply: Box::new(reply) }
     }
 
     fn ok_null() -> Fake {
@@ -722,6 +862,13 @@ mod tests {
             let i = self.sessions.iter().position(|s| s.id == session).ok_or("no such session")?;
             let (name, tty) = self.vars[i].clone();
             Ok(vec![Some(serde_json::to_string(&name).unwrap()), Some(serde_json::to_string(&tty).unwrap())])
+        }
+
+        fn set_variables(&mut self, session: &str, sets: &[(&str, &str)]) -> Result<(), String> {
+            for (n, v) in sets {
+                self.var_sets.push((session.to_string(), (*n).to_string(), (*v).to_string()));
+            }
+            Ok(())
         }
     }
 
@@ -1070,5 +1217,60 @@ mod tests {
         assert_eq!(h.with_io(&mut |io| it2(&args(&["session", "archive-clippings"]), io)), 1);
         assert!(include_str!("bin/it2.rs").contains("termurion::it2_session::real_main()"));
         assert!(include_str!("bin/cc-status.rs").contains("termurion::cc_status::real_main()"));
+    }
+
+    #[test]
+    fn set_var_peer_name_reaches_the_peer() {
+        assert_eq!(json_value("https://example.com/"), "\"https://example.com/\"");
+        assert_eq!(json_value("null"), "null");
+        assert_eq!(json_value("123"), "123");
+
+        // Rejects invalid variable names, duplicate --peer-name, and conflicting --session/--tmux.
+        for bad in [
+            &["session", "set-var", "--peer-name", "Browser", "session.name", "x"][..],
+            &["session", "set-var", "--peer-name", "Browser", "user.a.b", "x"],
+            &["session", "set-var", "--peer-name", "Browser", "user.1x", "x"],
+            &["session", "set-var", "--peer-name", "a", "--peer-name", "b", "user.x", "v"],
+            &["session", "set-var", "--peer-name", "Browser", "--session=4", "--tmux=/t/s,5,0", "--tmux-pane=%0", "user.x", "v"],
+            &["session", "set-var", "--peer-name", "Browser", "--session=active", "user.x", "v"],
+            &["session", "set-var", "--peer-name", "Browser", "--session=all", "user.x", "v"],
+        ] {
+            assert!(parse(&args(bad), None).is_err(), "{bad:?}");
+        }
+
+        // Plain set-var without --peer-name uses VariableRequest.
+        let mut api = ok_null();
+        let plain_cmd = cmd(&["session", "set-var", "user.browserURL", "https://example.com/"]);
+        let (code, out, err) = go(&plain_cmd, Some("w0t0p0:10"), &mut api);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out, "Set user.browserURL = https://example.com/\n");
+        assert_eq!(api.var_sets, vec![("10".into(), "user.browserURL".into(), "\"https://example.com/\"".into())]);
+
+        // --peer-name invokes iterm2.set_workgroup_member_variable on caller's session.
+        let mut peer_api = fake(|_, _| Ok(json!({ "set": 1, "failed": 0, "pending": 0 })));
+        let c = cmd(&["session", "set-var", "--peer-name", "browser", "user.browserURL", "https://example.com/"]);
+        let (code, out, err) = go(&c, Some("w0t0p0:10"), &mut peer_api);
+        assert_eq!((code, err.as_str()), (0, ""));
+        assert_eq!(out, "Set user.browserURL = https://example.com/ on 1 workgroup member named browser\n");
+        assert_eq!(
+            peer_api.calls,
+            vec![(Some("10".into()), "iterm2.set_workgroup_member_variable(session_id: \"10\", name: \"browser\", variable: \"user.browserURL\", json_value: \"\\\"https://example.com/\\\"\")".into())]
+        );
+
+        // Pending member output.
+        let mut pending_api = fake(|_, _| Ok(json!({ "set": 0, "failed": 0, "pending": 1 })));
+        let (code, out, _) = go(&c, Some("w0t0p0:10"), &mut pending_api);
+        assert_eq!(code, 0);
+        assert_eq!(out, "The workgroup member named browser hasn\u{2019}t started yet. It gets user.browserURL = https://example.com/ when it does.\n");
+
+        // Refuses naming another session when inside a session.
+        let other = cmd(&["session", "set-var", "--peer-name", "Browser", "--session=99", "user.browserURL", "https://example.com/"]);
+        let (code, _, err) = go(&other, Some("w0t0p0:10"), &mut peer_api);
+        assert_eq!(code, 1);
+        assert!(err.contains("only name the session it2 is running in"), "{err}");
+
+        // Allows --session naming own session (case-insensitive).
+        let own = cmd(&["session", "set-var", "--peer-name", "Browser", "--session=abc", "user.browserURL", "https://example.com/"]);
+        assert_eq!(go(&own, Some("w0t0p0:ABC"), &mut peer_api).0, 0);
     }
 }
