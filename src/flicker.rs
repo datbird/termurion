@@ -88,23 +88,20 @@ impl SliceBounds {
         if frame.was_cut() {
             return None;
         }
-        let range = |from: scene::Mark, to: scene::Mark, len: usize| -> Option<std::ops::Range<usize>> {
-            let (s, e) = (frame.at(from), frame.at(to));
-            (s <= e && e <= len).then_some(s..e)
-        };
+        let span = |from: scene::Mark, to: scene::Mark| frame.at(from)..frame.at(to);
         Some(Held {
             since: self.since,
             rect: self.rect,
             alt_screen: self.alt_screen,
             face: self.face,
             cell: self.cell,
-            quads: frame.quads.get(range(self.start.quads, self.end.quads, frame.quads.len())?)?.to_vec(),
-            images: frame.images.get(range(self.start.images, self.end.images, frame.images.len())?)?.to_vec(),
-            rows: frame.rows.get(range(self.start.rows, self.end.rows, frame.rows.len())?)?.to_vec(),
-            overlay: frame.overlay.get(range(self.start.overlay, self.end.overlay, frame.overlay.len())?)?.to_vec(),
-            underlines: frame.underlines.get(range(self.start.underlines, self.end.underlines, frame.underlines.len())?)?.to_vec(),
-            strikes: frame.strikes.get(range(self.start.strikes, self.end.strikes, frame.strikes.len())?)?.to_vec(),
-            glyphs: frame.glyphs.get(range(self.start.glyphs, self.end.glyphs, frame.glyphs.len())?)?.to_vec(),
+            quads: frame.quads.get(span(self.start.quads, self.end.quads))?.to_vec(),
+            images: frame.images.get(span(self.start.images, self.end.images))?.to_vec(),
+            rows: frame.rows.get(span(self.start.rows, self.end.rows))?.to_vec(),
+            overlay: frame.overlay.get(span(self.start.overlay, self.end.overlay))?.to_vec(),
+            underlines: frame.underlines.get(span(self.start.underlines, self.end.underlines))?.to_vec(),
+            strikes: frame.strikes.get(span(self.start.strikes, self.end.strikes))?.to_vec(),
+            glyphs: frame.glyphs.get(span(self.start.glyphs, self.end.glyphs))?.to_vec(),
         })
     }
 }

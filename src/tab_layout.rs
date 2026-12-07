@@ -2116,8 +2116,11 @@ mod tests {
         // A tmux tab's label wins over both.
         assert_eq!(tab_title(Some("tmux: a".into()), manual, || "zsh".into()), "tmux: a");
         // The bar's label comes from here, in one place.
-        let look = include_str!("app/requests_ui.rs");
-        let look = &look[look.find("fn tab_look(").unwrap()..];
+        let ui = include_str!("app/requests_ui.rs");
+        let wrapper = &ui[ui.find("fn tab_look(").unwrap()..];
+        let wrapper = &wrapper[..wrapper.find("\n    }\n").unwrap()];
+        assert!(wrapper.contains("self.tab_look_with("), "{wrapper}");
+        let look = &ui[ui.find("fn tab_look_with(").unwrap()..];
         let look = &look[..look.find("\n    }\n").unwrap()];
         assert!(look.contains("tab_layout::tab_title(self.tmux_tab_label(t.focused()), self.tab_title_text(t), || self.session_title(t.focused()))"), "{look}");
     }

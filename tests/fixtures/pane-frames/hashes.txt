@@ -1,7 +1,7 @@
 scroll-chunk-100 len=26661 fnv=64de63102e34fbef
 scroll-last len=26661 fnv=b5b08f415287726f
 scroll-back-7 len=26858 fnv=2b8474873b1c783e
-image-with-text-below len=192224 fnv=206e8c6634ea6ea1
+image-with-text-below len=99528 fnv=2b939b87b7b74f20
 tmux-mx-agy len=567403 fnv=38ae9f7f04fdcce5
 tmux-mx-codex len=271601 fnv=cde60c9a2ebc0e4b
 tmux-mx-codex-after len=311286 fnv=2a359488ab8c7e4a

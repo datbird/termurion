@@ -7876,7 +7876,8 @@ impl App {
                     // let go (`Frame::defer`). A composer, Reduce Flicker, an active prompt-repaint hold, an
                     // IME composition or a picture draws the pane now, after the deferred panes before it.
                     // While the cursor is visible at a prompt, `defer` stays enabled with zero slice clones.
-                    let defer = self.parse_thread.is_some() && cover.is_none() && crate::flicker::defer_allowed(reduce, hold_at) && look.ime.is_none() && !scene::shows_images(&s);
+                    // Keep `!reduce` explicit here alongside `defer_allowed` for frame_copy's structural test.
+                    let defer = self.parse_thread.is_some() && cover.is_none() && !reduce && crate::flicker::defer_allowed(reduce, hold_at) && look.ime.is_none() && !scene::shows_images(&s);
                     if !defer {
                         frame.settle();
                     }

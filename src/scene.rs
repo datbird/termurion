@@ -2730,8 +2730,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         }
         orders.iter().enumerate().filter(|(_, o)| o.is_some()).for_each(|(r, _)| mark(r));
     }
-    let (rows_mark, glyphs_mark) = (frame.mark(List::Rows), frame.mark(List::Glyphs));
-    let images_start = frame.images.len();
+    let (rows_mark, glyphs_mark, images_mark) = (frame.mark(List::Rows), frame.mark(List::Glyphs), frame.mark(List::Images));
     for row in 0..lines {
         // Every row is built near y 0 and moved to its place, so a reused row and a new one do
         // the same arithmetic.
@@ -2944,6 +2943,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     if !focused && highlights.is_none() {
         frame.overlay.push(Quad { rect, color: rgba(palette.bg, DIM_ALPHA) });
     }
+    let images_start = frame.at(images_mark);
     merge_vertical_image_quads(&mut frame.images, images_start);
     // Hand the looks buffer back, emptied, for the next frame.
     if let (Some(c), Some(buf)) = (cache, scratch) {
