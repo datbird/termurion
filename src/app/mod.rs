@@ -1992,6 +1992,10 @@ pub struct App {
     api_tmux_windows: HashMap<(PaneId, u32), (u64, crate::api_proto::pb::ClientOriginatedMessage)>,
     /// Tmux CreateWindow requests whose tab (gateway, tab id) waits to become a window.
     api_tmux_tabs: Vec<(PaneId, u64, (u64, crate::api_proto::pb::ClientOriginatedMessage))>,
+    /// Tmux `iterm2.create_floating_pane` calls waiting for `new-pane` reply, by gateway and tag.
+    api_tmux_float_reqs: HashMap<(PaneId, crate::tmux_gateway::Tag), u64>,
+    /// Tmux `iterm2.create_floating_pane` calls waiting for `%layout-change` to open `%pane`.
+    api_tmux_float_panes: HashMap<(PaneId, u32), Vec<u64>>,
     /// The functions scripts registered and the calls waiting for them.
     api_fns: crate::script_fn::Registry,
     /// Finished script calls (a result, a failure, a timeout, a closed connection) by the
@@ -3413,6 +3417,8 @@ pub fn run() {
         api_tmux_creates: HashMap::new(),
         api_tmux_windows: HashMap::new(),
         api_tmux_tabs: Vec::new(),
+        api_tmux_float_reqs: HashMap::new(),
+        api_tmux_float_panes: HashMap::new(),
         api_fns: Default::default(),
         api_rpc_done: VecDeque::new(),
         api_keys: HashMap::new(),
@@ -6376,24 +6382,41 @@ impl App {
         self.bookmark_editor_close_for(id);
         if let Some(t) = self.tabs.iter().position(|t| t.has_pane(id)) {
             let tab = &mut self.tabs[t];
-            if tab.floats.contains(id) {
+            let remove_tab = if tab.floats.contains(id) {
                 tab.floats.remove(id);
-                if tab.focused() == id {
-                    let next = tab
-                        .floats
-                        .list
-                        .last()
-                        .map(|f| f.pane)
-                        .unwrap_or_else(|| tab.layout.panes()[0]);
-                    tab.set_focused(next);
-                }
-                if let Some(g) = self.gpu.as_mut() {
-                    g.scene.invalidate();
+                if tab.tmux_floats_only() {
+                    if let Some(next_float) = tab.floats.list.last().map(|f| f.pane) {
+                        tab.layout = Layout::new(next_float);
+                        if tab.focused() == id {
+                            tab.set_focused(next_float);
+                        }
+                        if let Some(g) = self.gpu.as_mut() {
+                            g.scene.invalidate();
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    if tab.focused() == id {
+                        let next = tab
+                            .floats
+                            .list
+                            .last()
+                            .map(|f| f.pane)
+                            .unwrap_or_else(|| tab.layout.panes()[0]);
+                        tab.set_focused(next);
+                    }
+                    if let Some(g) = self.gpu.as_mut() {
+                        g.scene.invalidate();
+                    }
+                    false
                 }
             } else if tab.layout.remove(id) {
                 if tab.focused() == id {
                     tab.set_focused(tab.layout.panes()[0]);
                 }
+                false
             } else if !tab.floats.is_empty() {
                 // Native tab keeps a tiled pane: promote the frontmost float to fill the tab.
                 let promoted = tab.floats.list.pop().expect("non-empty floats");
@@ -6407,7 +6430,11 @@ impl App {
                 if let Some(g) = self.gpu.as_mut() {
                     g.scene.invalidate();
                 }
+                false
             } else {
+                true
+            };
+            if remove_tab {
                 let was_active = t == self.active;
                 let replacement = if was_active { self.close_replacement_display(t) } else { None };
                 let gone = self.tabs.remove(t);
@@ -6533,7 +6560,7 @@ impl App {
         self.refresh_route();
         // Each pane's grid comes from its own cell: the faces are measured first.
         self.ensure_faces();
-        let hidden_float_sizes = if self.tabs.iter().any(|t| !t.floats.is_empty()) {
+        let hidden_float_sizes = if self.tabs.iter().any(|t| !t.floats.is_empty() || !t.tmux_floats.is_empty()) {
             self.relayout_floats()
         } else {
             Vec::new()
@@ -6602,14 +6629,17 @@ impl App {
     fn pane_rect(&self, id: PaneId) -> Option<Rect> {
         let tab = self.tabs.get(self.active)?;
         if !tab.floats.is_empty() {
-            if tab.floats.hidden && tab.floats.contains(id) {
-                return None;
-            }
             if let Some(f) = tab.floats.get(id) {
+                if tab.floats.hidden || f.hidden_by_tmux {
+                    return None;
+                }
                 let full = self.float_rect(tab, f, self.pane_area_for(tab));
                 let inner = self.float_inner_rect(full);
                 return Some(self.gutter_split(id, self.pane_bar_split(tab, id, inner).0).0);
             }
+        }
+        if tab.tmux_floats_only() || tab.zoomed.is_some_and(|z| tab.floats.contains(z)) {
+            return None;
         }
         self.visible(tab).into_iter().find(|(p, _)| *p == id).map(|(_, r)| r)
     }
@@ -6619,7 +6649,7 @@ impl App {
         if self.floats_visible(tab) {
             let area = self.pane_area_for(tab);
             for f in tab.floats.list.iter().rev() {
-                if self.panes.contains_key(&f.pane) {
+                if !f.hidden_by_tmux && self.panes.contains_key(&f.pane) {
                     let full = self.float_rect(tab, f, area);
                     if full.contains(x, y) {
                         let inner = self.float_inner_rect(full);
@@ -6628,6 +6658,9 @@ impl App {
                     }
                 }
             }
+        }
+        if tab.tmux_floats_only() || tab.zoomed.is_some_and(|z| tab.floats.contains(z)) {
+            return None;
         }
         crate::layout::only_live(crate::layout::visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()), |id| self.panes.contains_key(&id))
             .into_iter()
@@ -7604,19 +7637,10 @@ impl App {
             Drag::Title { pane, .. } => {
                 self.title_drag_release(pane, event_loop);
             }
-            Drag::FloatMove { began: true, .. } => {
-                if let Some(g) = self.gpu.as_mut() {
-                    g.scene.invalidate();
-                }
+            Drag::FloatMove { pane, start, began: true, .. } | Drag::FloatResize { pane, start, .. } => {
+                self.float_drag_end(pane, start);
             }
             Drag::FloatMove { began: false, .. } => {}
-            Drag::FloatResize { .. } => {
-                if let Some(g) = self.gpu.as_mut() {
-                    g.scene.invalidate();
-                }
-                self.relayout();
-                self.refresh_pointer_shape();
-            }
             // The width becomes every new window's (iTerm2 writes it at each move, `RTV:2264-2277`).
             Drag::SideBar { .. } => {
                 self.globals.set("LeftTabBarWidth", toml::Value::Float(self.side_bar_preferred as f64));
@@ -8340,20 +8364,25 @@ impl App {
             }};
         }
         if let Some(tab) = self.tabs.get(self.active) {
-            let tiled: Vec<(PaneId, Rect)> = crate::layout::only_live(
-                crate::layout::visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()),
-                |id| self.panes.contains_key(&id),
-            )
-            .into_iter()
-            .map(|(id, r)| (id, self.gutter_split(id, self.pane_bar_split(tab, id, r).0).0))
-            .collect();
+            let skip_tiled = tab.tmux_floats_only() || tab.zoomed.is_some_and(|z| tab.floats.contains(z));
+            let tiled: Vec<(PaneId, Rect)> = if skip_tiled {
+                Vec::new()
+            } else {
+                crate::layout::only_live(
+                    crate::layout::visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()),
+                    |id| self.panes.contains_key(&id),
+                )
+                .into_iter()
+                .map(|(id, r)| (id, self.gutter_split(id, self.pane_bar_split(tab, id, r).0).0))
+                .collect()
+            };
             for &(id, rect) in &tiled {
                 draw_pane_into!(self.active, id, rect);
             }
             let tab = &self.tabs[self.active];
             self.draw_clippings(&mut frame, cell);
             inline_hits = self.draw_inline_chats(&mut frame, cell);
-            if tab.zoomed.is_none() {
+            if !skip_tiled && tab.zoomed.is_none() {
                 scene::dividers(&mut frame, &tab.layout.dividers(area, self.gap()), self.divider_color());
             }
             self.find_bar_rect = out.browser_find_drawn.map(|d| d.0);
@@ -8398,7 +8427,7 @@ impl App {
             let ordered = self.ordered_panes(&tab_snap);
             let distinct = pane_title_ui::distinct_tab_colors(ordered.iter().map(|&p| self.pane_tab_color(p)));
             for f in &tab_snap.floats.list {
-                if !self.panes.contains_key(&f.pane) {
+                if f.hidden_by_tmux || !self.panes.contains_key(&f.pane) {
                     continue;
                 }
                 let (full, _, rect) = self.float_layout_rects(&tab_snap, f, pane_area);

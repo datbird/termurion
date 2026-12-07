@@ -284,8 +284,12 @@ pub struct Float {
     pub frame: CellRect,
     /// Pre-maximize `CellRect` while maximized.
     pub maximized: Option<CellRect>,
-    /// Whether the title bar is shown (always true for native floats).
+    /// Whether the title bar is shown (false for borderless tmux floats).
     pub title_bar: bool,
+    /// Hidden by tmux while a tiled pane is zoomed (`isHiddenByTmux`).
+    pub hidden_by_tmux: bool,
+    /// Owned by tmux integration: tmux owns its content rect and size (never clamped locally).
+    pub tmux_owned: bool,
     /// Grid remembered when a small container forced shrinking.
     pub desired_grid: Option<(u16, u16)>,
     /// Origin remembered per axis when clamping pushed the float away from where it was placed.
@@ -303,6 +307,8 @@ impl Float {
             frame,
             maximized: None,
             title_bar: true,
+            hidden_by_tmux: false,
+            tmux_owned: false,
             desired_grid: None,
             desired_origin: (None, None),
             anchored: (false, false),
@@ -315,7 +321,47 @@ impl Float {
     }
 
     pub fn rect(&self, area: Rect, metrics: Metrics) -> Rect {
+        if self.tmux_owned && !self.is_maximized() {
+            let (w, h) = metrics.frame_size(self.frame.cols, self.frame.rows);
+            return Rect { x: area.x + self.frame.x, y: area.y + self.frame.y, w, h };
+        }
         metrics.rect_in(area, self.frame, self.is_maximized())
+    }
+}
+
+/// A tiled pane's tmux cell rect and where its first cell sits on screen (`TmuxFloatAnchor`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TmuxAnchor {
+    pub pane: u32,
+    pub col: i32,
+    pub row: i32,
+    pub cols: i32,
+    pub rows: i32,
+    pub origin: (f32, f32),
+    pub cell: (f32, f32),
+}
+
+impl TmuxAnchor {
+    pub fn contains(self, col: i32, row: i32) -> bool {
+        col >= self.col && col < self.col + self.cols && row >= self.row && row < self.row + self.rows
+    }
+
+    pub fn distance(self, col: i32, row: i32) -> i32 {
+        let dx = if col < self.col { self.col - col } else if col >= self.col + self.cols { col - (self.col + self.cols - 1) } else { 0 };
+        let dy = if row < self.row { self.row - row } else if row >= self.row + self.rows { row - (self.row + self.rows - 1) } else { 0 };
+        dx + dy
+    }
+}
+
+/// Where tmux cell `(col, row)` lands in container-relative pixels (`TmuxFloatingPanePlacement.point`).
+pub fn tmux_float_point(col: i32, row: i32, anchors: &[TmuxAnchor], fallback_origin: (f32, f32), fallback_cell: (f32, f32)) -> (f32, f32) {
+    let anchor = anchors
+        .iter()
+        .find(|a| a.contains(col, row))
+        .or_else(|| anchors.iter().min_by_key(|a| a.distance(col, row)));
+    match anchor {
+        Some(a) => (a.origin.0 + (col - a.col) as f32 * a.cell.0, a.origin.1 + (row - a.row) as f32 * a.cell.1),
+        None => (fallback_origin.0 + col as f32 * fallback_cell.0, fallback_origin.1 + row as f32 * fallback_cell.1),
     }
 }
 
@@ -395,14 +441,15 @@ impl Floats {
     }
 
     /// Next float to select (`nextFloatingSessionToSelect`): frontmost when a tiled pane is active,
-    /// else next in back-to-front order wrapping around; `None` if no other float exists.
+    /// else next visible float in back-to-front order wrapping around; `None` if no other exists.
     pub fn select_next(&self, current: PaneId) -> Option<PaneId> {
-        if self.list.is_empty() {
+        let visible: Vec<PaneId> = self.list.iter().filter(|f| !f.hidden_by_tmux).map(|f| f.pane).collect();
+        if visible.is_empty() {
             return None;
         }
-        let next = match self.list.iter().position(|f| f.pane == current) {
-            Some(i) => self.list[(i + 1) % self.list.len()].pane,
-            None => self.list.last()?.pane,
+        let next = match visible.iter().position(|p| *p == current) {
+            Some(i) => visible[(i + 1) % visible.len()],
+            None => *visible.last()?,
         };
         (next != current).then_some(next)
     }
@@ -498,6 +545,9 @@ impl Floats {
             return None;
         }
         for f in self.list.iter().rev() {
+            if f.hidden_by_tmux {
+                continue;
+            }
             let r = f.rect(area, metrics_of(f));
             if r.contains(x, y) {
                 return Some((f.pane, r));
@@ -512,6 +562,9 @@ impl Floats {
             return;
         }
         for f in &mut self.list {
+            if f.tmux_owned {
+                continue;
+            }
             let m = metrics_of(f);
             let max_g = m.maximum_grid(new_container.0, new_container.1);
             if let Some(pending) = f.pending_restore.take() {

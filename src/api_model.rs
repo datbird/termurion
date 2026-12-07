@@ -30,7 +30,8 @@ pub enum ApiNode {
 }
 
 /// A tab: its stable id, its split tree, its active session, its tmux window ("-1" outside
-/// tmux) and gateway client name, the sessions a maximized pane hides, and optional tab group.
+/// tmux) and gateway client name, the sessions a maximized pane hides, optional tab group, and
+/// floating panes with hidden flag.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApiTab {
     pub id: u64,
@@ -40,6 +41,8 @@ pub struct ApiTab {
     pub tmux_connection: Option<String>,
     pub minimized: Vec<ApiSession>,
     pub group: Option<crate::tab_groups::TabGroup>,
+    pub floating_panes: Vec<ApiSession>,
+    pub floating_panes_hidden: bool,
 }
 
 /// A terminal window: its `pty-` id, outer frame, number (from 0, as ListSessions sends it),
@@ -194,6 +197,8 @@ pub fn list_sessions(m: &Model) -> pb::ListSessionsResponse {
                         tab_group_parent_name: parent.map(|p| p.name.clone()),
                         tab_group_parent_color: parent.map(|p| hex(p.color)),
                         tab_group_parent_collapsed: parent.map(|p| p.collapsed),
+                        floating_panes: t.floating_panes.iter().map(|s| pb::FloatingPane { session: Some(summary(s)) }).collect(),
+                        floating_panes_hidden: (!t.floating_panes.is_empty()).then_some(t.floating_panes_hidden),
                         ..Default::default()
                     }
                 })
@@ -279,6 +284,7 @@ fn session_ids(m: &Model) -> Vec<String> {
     for t in m.windows.iter().flat_map(|w| &w.tabs) {
         walk(&t.root, &mut out);
         out.extend(t.minimized.iter().map(|s| s.id.clone()));
+        out.extend(t.floating_panes.iter().map(|s| s.id.clone()));
     }
     out.extend(m.buried.iter().map(|s| s.id.clone()));
     out
@@ -317,6 +323,8 @@ fn shape(m: &Model) -> Model {
                         tmux_connection: t.tmux_connection.clone(),
                         minimized: t.minimized.iter().map(bare).collect(),
                         group: t.group.clone(),
+                        floating_panes: t.floating_panes.iter().map(bare).collect(),
+                        floating_panes_hidden: t.floating_panes_hidden,
                     })
                     .collect(),
                 domains: Vec::new(),
@@ -455,6 +463,8 @@ pub(crate) fn fixture() -> Model {
         tmux_connection: None,
         minimized: Vec::new(),
         group: None,
+        floating_panes: Vec::new(),
+        floating_panes_hidden: false,
     };
     let tmux = ApiTab { tmux_window: "2".into(), tmux_connection: Some("gw".into()), ..tab(6, &Tree::Leaf(4), 4) };
     Model {
@@ -820,5 +830,25 @@ mod tests {
         }
         // Anything else is not the model's to answer.
         assert_eq!(answer(&pb::ClientOriginatedMessage { id: Some(1), submessage: None }, &m), None);
+    }
+
+    #[test]
+    fn api_lists_floats_and_hidden_state() {
+        let mut m = fixture();
+        let resp_empty = list_sessions(&m);
+        assert!(resp_empty.windows[0].tabs[0].floating_panes.is_empty());
+        assert_eq!(resp_empty.windows[0].tabs[0].floating_panes_hidden, None);
+
+        let f1 = ApiSession { id: "10".into(), frame: Some((20, 30, 300, 200)), grid: Some((40, 12)), title: "f10".into() };
+        m.windows[0].tabs[0].floating_panes = vec![f1.clone()];
+        m.windows[0].tabs[0].floating_panes_hidden = true;
+        let resp = list_sessions(&m);
+        let t = &resp.windows[0].tabs[0];
+        assert_eq!(t.floating_panes.len(), 1);
+        let fs = t.floating_panes[0].session.as_ref().unwrap();
+        assert_eq!(fs.unique_identifier.as_deref(), Some("10"));
+        assert_eq!(fs.frame.unwrap().origin.unwrap().x, Some(20));
+        assert_eq!(t.floating_panes_hidden, Some(true));
+        assert!(session_ids(&m).contains(&"10".to_string()));
     }
 }

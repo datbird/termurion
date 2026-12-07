@@ -53,9 +53,12 @@ impl App {
     pub(super) fn relayout_floats(&mut self) -> Vec<(PaneId, (u16, u16), (f32, f32))> {
         let mut hidden_sizes = Vec::new();
         for i in 0..self.tabs.len() {
-            if self.tabs[i].floats.is_empty() {
+            if self.tabs[i].floats.is_empty() && self.tabs[i].tmux_floats.is_empty() {
                 self.tabs[i].last_float_area = None;
                 continue;
+            }
+            if !self.tabs[i].tmux_floats.is_empty() {
+                self.place_tmux_floats_in(i);
             }
             let area = self.pane_area_for(&self.tabs[i]);
             let old = self.tabs[i].last_float_area.unwrap_or((area.w, area.h));
@@ -72,11 +75,91 @@ impl App {
             self.tabs[i].last_float_area = Some((area.w, area.h));
             if self.tabs[i].floats.hidden {
                 for f in &self.tabs[i].floats.list {
-                    hidden_sizes.push((f.pane, (f.frame.cols, f.frame.rows), self.pane_cell(f.pane)));
+                    if !f.tmux_owned {
+                        hidden_sizes.push((f.pane, (f.frame.cols, f.frame.rows), self.pane_cell(f.pane)));
+                    }
                 }
             }
         }
         hidden_sizes
+    }
+
+    pub(super) fn place_tmux_floats_in(&mut self, tab_idx: usize) {
+        let Some(tab) = self.tabs.get(tab_idx) else { return };
+        if tab.tmux_floats.is_empty() || tab.floats.is_empty() {
+            return;
+        }
+        let area = self.pane_area_for(tab);
+        let fallback_cell = self.pane_cell(tab.focused());
+        let anchors: Vec<crate::floating::TmuxAnchor> = if let Some(node) = tab.tmux_node.as_ref().filter(|n| !crate::tmux_layout::is_floats_only(n)) {
+            let tiled_rects = crate::layout::visible_rects(&tab.layout, None, area, self.gap());
+            let candidates: Vec<(PaneId, bool, u32)> = tab
+                .layout
+                .panes()
+                .into_iter()
+                .filter_map(|id| {
+                    let p = self.panes.get(&id)?;
+                    let (is_tmux, own_pane) = p.tmux_io().map(|io| (true, io.pane)).unwrap_or((false, 0));
+                    Some((id, is_tmux, own_pane))
+                })
+                .collect();
+            crate::tmux_layout::tiled_leaves(node)
+                .into_iter()
+                .filter_map(|(wp, x, y, w, h)| {
+                    let id = crate::tmux_windows::session_showing_tmux_pane(wp, &candidates, |c| {
+                        crate::tmux_windows::tmux_layout_pane(c.1, c.2, None)
+                    })?
+                    .0;
+                    let raw_rect = tiled_rects.iter().find(|(p, _)| *p == id)?.1;
+                    let rect = self.gutter_split(id, self.pane_bar_split(tab, id, raw_rect).0).0;
+                    let text = self.text_rect(id, rect);
+                    Some(crate::floating::TmuxAnchor {
+                        pane: wp,
+                        col: x,
+                        row: y,
+                        cols: w as i32,
+                        rows: h as i32,
+                        origin: (text.x - area.x, text.y - area.y),
+                        cell: self.pane_cell(id),
+                    })
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let drag_pane = match self.drag {
+            Drag::FloatMove { pane, .. } | Drag::FloatResize { pane, .. } => Some(pane),
+            _ => None,
+        };
+        let mut updates: Vec<(PaneId, crate::floating::CellRect)> = Vec::new();
+        let probe = Rect { x: 0.0, y: 0.0, w: 10_000.0, h: 10_000.0 };
+        for f in &tab.floats.list {
+            if !f.tmux_owned || drag_pane == Some(f.pane) {
+                continue;
+            }
+            let Some((_, wp, _)) = self.tmux_of(f.pane) else { continue };
+            let Some(fl) = tab.tmux_floats.iter().find(|fl| fl.pane == wp) else { continue };
+            let (cx, cy) = crate::floating::tmux_float_point(fl.x, fl.y, &anchors, (0.0, 0.0), fallback_cell);
+            let inner = self.float_inner_rect(probe);
+            let rect = self.gutter_split(f.pane, self.pane_bar_split(tab, f.pane, inner).0).0;
+            let text = self.text_rect(f.pane, rect);
+            updates.push((
+                f.pane,
+                crate::floating::CellRect {
+                    x: cx - text.x,
+                    y: cy - text.y,
+                    cols: fl.w.clamp(1, u16::MAX as u32) as u16,
+                    rows: fl.h.clamp(1, u16::MAX as u32) as u16,
+                },
+            ));
+        }
+        if let Some(tab) = self.tabs.get_mut(tab_idx) {
+            for (id, frame) in updates {
+                if let Some(f) = tab.floats.get_mut(id) {
+                    f.frame = frame;
+                }
+            }
+        }
     }
 
     /// Computes the `(full, inner, rect)` layout rectangles for a floating pane.
@@ -178,7 +261,7 @@ impl App {
         let area = self.pane_area_for(tab);
         let scale = self.scale();
         for f in tab.floats.list.iter().rev() {
-            if !self.panes.contains_key(&f.pane) {
+            if f.hidden_by_tmux || !self.panes.contains_key(&f.pane) {
                 continue;
             }
             let full = self.float_rect(tab, f, area);
@@ -200,9 +283,20 @@ impl App {
         None
     }
 
+    pub(super) fn tmux_allows_float_ops(&self, pane: PaneId) -> bool {
+        self.tmux_of(pane).is_some_and(|(gw, _, _)| self.tmux.get(&gw).is_some_and(|t| t.ctl.supports_floating_panes))
+    }
+
+    pub(super) fn tmux_tab_allows_float_ops(&self, tab: &Tab) -> bool {
+        tab.any_pane(&|p| self.tmux_allows_float_ops(p))
+    }
+
     /// Whether the user may move or resize float `pane` (`PTYTab floatingPaneCanMoveOrResize:`).
     pub(super) fn float_can_move_or_resize(&self, pane: PaneId) -> bool {
-        !self.pane_window_forbids(pane, crate::winmodel::LayoutOp::MovePane) && !self.pane_locked(pane) && !self.tmux.contains_key(&pane)
+        !self.pane_window_forbids(pane, crate::winmodel::LayoutOp::MovePane)
+            && !self.pane_locked(pane)
+            && !self.tmux.contains_key(&pane)
+            && (self.tmux_of(pane).is_none() || self.tmux_allows_float_ops(pane))
     }
 
     /// Whether the user may resize or escalate float `pane` (`PTYTab floatingPaneCanResize:`).
@@ -217,7 +311,15 @@ impl App {
             return false;
         }
         if let Some((fp, edges)) = self.float_resize_at(x, y) {
-            if let Some(tab) = self.tabs.get_mut(self.active)
+            let is_front = self.tabs.get(self.active).and_then(|t| t.floats.list.last()).is_some_and(|f| f.pane == fp);
+            if let Some((gw, wp, _)) = self.tmux_of(fp) {
+                if !is_front && self.tmux_allows_float_ops(fp) {
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        t.ctl.raise_floating_pane(wp, true, &mut t.gw);
+                    }
+                    self.tmux_flush(gw);
+                }
+            } else if let Some(tab) = self.tabs.get_mut(self.active)
                 && tab.floats.bring_to_front(fp)
             {
                 if let Some(g) = self.gpu.as_mut() {
@@ -235,14 +337,23 @@ impl App {
             }
             return true;
         }
-        if let Some((fp, _)) = self.float_at(x, y)
-            && let Some(tab) = self.tabs.get_mut(self.active)
-            && tab.floats.bring_to_front(fp)
-        {
-            if let Some(g) = self.gpu.as_mut() {
-                g.scene.invalidate();
+        if let Some((fp, _)) = self.float_at(x, y) {
+            let is_front = self.tabs.get(self.active).and_then(|t| t.floats.list.last()).is_some_and(|f| f.pane == fp);
+            if let Some((gw, wp, _)) = self.tmux_of(fp) {
+                if !is_front && self.tmux_allows_float_ops(fp) {
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        t.ctl.raise_floating_pane(wp, true, &mut t.gw);
+                    }
+                    self.tmux_flush(gw);
+                }
+            } else if let Some(tab) = self.tabs.get_mut(self.active)
+                && tab.floats.bring_to_front(fp)
+            {
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
+                }
+                self.redraw();
             }
-            self.redraw();
         }
         false
     }
@@ -264,7 +375,7 @@ impl App {
             return;
         }
         let area = self.pane_area_for(tab);
-        if (!area.contains(x, y) || self.mods.ctrl) && self.float_can_resize(pane) {
+        if (!area.contains(x, y) || self.mods.ctrl) && self.tmux_of(pane).is_none() && self.float_can_resize(pane) {
             self.escalate_float_drag(pane, from, start, x, y);
             return;
         }
@@ -336,39 +447,106 @@ impl App {
         }
     }
 
+    pub(super) fn float_drag_end(&mut self, pane: PaneId, start: crate::floating::CellRect) {
+        if let Some((gw, wp, _)) = self.tmux_of(pane) {
+            let end = self.tabs.iter().find_map(|t| t.floats.get(pane)).map(|f| f.frame);
+            if let Some(end) = end {
+                let (cw, ch) = self.pane_cell(pane);
+                let dx = ((end.x - start.x) / cw.max(1.0)).round() as i32;
+                let dy = ((end.y - start.y) / ch.max(1.0)).round() as i32;
+                let dw = end.cols as i32 - start.cols as i32;
+                let dh = end.rows as i32 - start.rows as i32;
+                if dx != 0 || dy != 0 || dw != 0 || dh != 0 {
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        t.ctl.resize_floating_pane(wp, dx, dy, dw, dh, &mut t.gw);
+                    }
+                    self.tmux_flush(gw);
+                } else if let Some(idx) = self.tabs.iter().position(|t| t.floats.contains(pane)) {
+                    self.place_tmux_floats_in(idx);
+                }
+            }
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        self.relayout();
+        self.refresh_pointer_shape();
+    }
+
+    pub(super) fn can_install_native_floating_pane(&self) -> bool {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return false;
+        };
+        let is_tmux = tab.is_tmux_tab() || tab.any_pane(&|p| self.tmux_of(p).is_some());
+        let allowed = !self.win_locks.forbids(crate::winmodel::LayoutOp::Split) && !self.in_instant_replay();
+        crate::tmux_windows::can_install_native_floating_pane(allowed, is_tmux)
+    }
+
     pub(super) fn can_create_floating_pane(&self) -> bool {
-        self.tabs.get(self.active).is_some()
-            && !self.win_locks.forbids(crate::winmodel::LayoutOp::Split)
-            && self.native_split_allowed()
-            && !self.in_instant_replay()
+        self.can_create_floating_pane_in(self.active)
+    }
+
+    pub(super) fn can_create_floating_pane_in(&self, tab_idx: usize) -> bool {
+        let Some(tab) = self.tabs.get(tab_idx) else {
+            return false;
+        };
+        if self.win_locks.forbids(crate::winmodel::LayoutOp::Split) || self.in_instant_replay() {
+            return false;
+        }
+        let is_tmux = tab.is_tmux_tab() || tab.any_pane(&|p| self.tmux_of(p).is_some());
+        !is_tmux || self.tmux_tab_allows_float_ops(tab)
+    }
+
+    pub(super) fn start_tmux_floating_pane_in(&mut self, tab_idx: usize) -> Option<(PaneId, crate::tmux_gateway::Tag)> {
+        let tab = self.tabs.get(tab_idx)?;
+        if !self.tmux_tab_allows_float_ops(tab) {
+            return None;
+        }
+        let target = tab.focused();
+        let (gw, wp, _) = self.tmux_of(target)?;
+        let tag = {
+            let t = self.tmux.get_mut(&gw)?;
+            t.ctl.new_floating_pane_near_pane(wp, &mut t.gw)
+        };
+        self.tmux_flush(gw);
+        Some((gw, tag))
     }
 
     pub(super) fn new_floating_pane(&mut self, guid: Option<&str>, by_person: bool) -> Option<PaneId> {
-        if !self.can_create_floating_pane() {
+        self.new_floating_pane_in(self.active, guid, by_person)
+    }
+
+    pub(super) fn new_floating_pane_in(&mut self, tab_idx: usize, guid: Option<&str>, by_person: bool) -> Option<PaneId> {
+        if !self.can_create_floating_pane_in(tab_idx) {
             find_ui::beep();
             return None;
         }
+        let is_tmux = self.tabs[tab_idx].is_tmux_tab() || self.tabs[tab_idx].any_pane(&|p| self.tmux_of(p).is_some());
+        if is_tmux {
+            self.start_tmux_floating_pane_in(tab_idx);
+            return None;
+        }
         self.pane_move_event(pane_move_ui::PickEvent::NewSession { by_person });
-        let target = self.tabs[self.active].focused();
-        let area = self.pane_area_for(&self.tabs[self.active]);
-        self.start_tab = Some(self.active);
+        let target = self.tabs[tab_idx].focused();
+        let area = self.pane_area_for(&self.tabs[tab_idx]);
+        self.start_tab = Some(tab_idx);
         (self.start_object, self.start_from) = (crate::start_dir::Object::Pane, Some(target));
         let started = self.start_pane(area, guid);
         (self.start_object, self.start_from) = (crate::start_dir::Object::Tab, None);
         self.start_tab = None;
         let id = started?;
-        let metrics = self.float_metrics_for(&self.tabs[self.active], id, true);
+        let metrics = self.float_metrics_for(&self.tabs[tab_idx], id, true);
         let frame = metrics.initial_placement(area.w, area.h);
         let (w_px, h_px) = metrics.frame_size(frame.cols, frame.rows);
         let mut float = Float::new(id, frame);
         float.anchored = crate::floating::anchored_edges(frame.x, frame.y, w_px, h_px, area.w, area.h);
-        self.tabs[self.active].floats.push(float);
+        self.tabs[tab_idx].floats.push(float);
         if super::pane_nav_ui::focus_new_split(
             self.globals.bool("FocusFollowsMouse"),
             self.globals.bool("FocusNewSplitPaneWithFocusFollowsMouse"),
             true,
         ) {
-            self.tabs[self.active].set_focused(id);
+            self.tabs[tab_idx].set_focused(id);
         }
         self.check_alpha_surfaces();
         if let Some(g) = self.gpu.as_mut() {
@@ -388,16 +566,27 @@ impl App {
         }
     }
 
-    pub(super) fn raise_active_float(&mut self, to_front: bool) {
-        let Some(tab) = self.tabs.get(self.active) else { return };
-        let pane = tab.focused();
-        if !tab.floats.contains(pane) || tab.tmux_node.is_some() || self.tmux.contains_key(&pane) {
-            return;
+    pub(super) fn raise_float(&mut self, pane: PaneId, to_front: bool) -> bool {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.floats.contains(pane)) else {
+            return false;
+        };
+        if let Some((gw, wp, _)) = self.tmux_of(pane) {
+            if !self.tmux_allows_float_ops(pane) {
+                return false;
+            }
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.ctl.raise_floating_pane(wp, to_front, &mut t.gw);
+            }
+            self.tmux_flush(gw);
+            return true;
+        }
+        if self.tmux.contains_key(&pane) {
+            return false;
         }
         let changed = if to_front {
-            self.tabs[self.active].floats.bring_to_front(pane)
+            self.tabs[tab_idx].floats.bring_to_front(pane)
         } else {
-            self.tabs[self.active].floats.send_to_back(pane)
+            self.tabs[tab_idx].floats.send_to_back(pane)
         };
         if changed {
             if let Some(g) = self.gpu.as_mut() {
@@ -406,6 +595,12 @@ impl App {
             self.refresh_route();
             self.redraw();
         }
+        true
+    }
+
+    pub(super) fn raise_active_float(&mut self, to_front: bool) {
+        let Some(pane) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
+        self.raise_float(pane, to_front);
     }
 
     pub(super) fn next_floating_pane(&self) -> Option<PaneId> {
@@ -415,9 +610,20 @@ impl App {
 
     pub(super) fn select_next_floating_pane(&mut self) {
         let Some(next) = self.next_floating_pane() else { return };
-        let Some(tab) = self.tabs.get_mut(self.active) else { return };
-        tab.floats.bring_to_front(next);
-        tab.set_focused(next);
+        if let Some((gw, wp, _)) = self.tmux_of(next) {
+            if self.tmux_allows_float_ops(next) {
+                if let Some(t) = self.tmux.get_mut(&gw) {
+                    t.ctl.raise_floating_pane(wp, true, &mut t.gw);
+                }
+                self.tmux_flush(gw);
+            }
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.set_focused(next);
+            }
+        } else if let Some(tab) = self.tabs.get_mut(self.active) {
+            tab.floats.bring_to_front(next);
+            tab.set_focused(next);
+        }
         if let Some(g) = self.gpu.as_mut() {
             g.scene.invalidate();
         }
@@ -430,24 +636,33 @@ impl App {
         let Some(tab) = self.tabs.iter().find(|t| t.floats.contains(pane)) else {
             return false;
         };
+        let is_tmux = tab.is_tmux_tab() || self.tmux_of(pane).is_some();
+        let tmux_ok = !is_tmux || (tab.zoomed.is_none() && self.tmux_allows_float_ops(pane));
         !self.win_locks.forbids(crate::winmodel::LayoutOp::MovePane)
             && !self.pane_locked(pane)
-            && tab.tmux_node.is_none()
             && !self.tmux.contains_key(&pane)
+            && tmux_ok
             && !self.in_instant_replay()
             && self.panes.get(&pane).is_none_or(|p| p.replay.is_none() && !p.dvr.read_only)
     }
 
-    pub(super) fn dock_floating_pane(&mut self, pane: PaneId) {
+    pub(super) fn dock_floating_pane(&mut self, pane: PaneId) -> bool {
         if !self.can_dock_floating_pane(pane) {
-            return;
+            return false;
+        }
+        if let Some((gw, wp, _)) = self.tmux_of(pane) {
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.ctl.tile_floating_pane(wp, &mut t.gw);
+            }
+            self.tmux_flush(gw);
+            return true;
         }
         let Some(tab_idx) = self.tabs.iter().position(|t| t.floats.contains(pane)) else {
-            return;
+            return false;
         };
         let tiled = self.tabs[tab_idx].layout.panes();
         let Some(target) = crate::layout::most_recent(&tiled, &|id| self.panes.get(&id).map_or(0, |p| p.activity)).or_else(|| tiled.first().copied()) else {
-            return;
+            return false;
         };
         let was_active = self.tabs[tab_idx].focused() == pane;
         self.tabs[tab_idx].floats.dock(pane);
@@ -470,6 +685,7 @@ impl App {
         self.refresh_route();
         self.relayout();
         self.redraw();
+        true
     }
 
     pub(super) fn dock_active_float(&mut self) {
@@ -479,15 +695,17 @@ impl App {
     }
 
     pub(super) fn can_float_tiled_pane(&self, pane: PaneId) -> bool {
-        let Some(tab) = self.tabs.iter().find(|t| t.layout.any_pane(&|p| p == pane)) else {
+        let Some(tab) = self.tabs.iter().find(|t| !t.tmux_floats_only() && t.layout.any_pane(&|p| p == pane)) else {
             return false;
         };
+        let is_tmux = tab.is_tmux_tab() || self.tmux_of(pane).is_some();
+        let tmux_ok = !is_tmux || (tab.zoomed.is_none() && self.tmux_allows_float_ops(pane));
         !self.win_locks.forbids(crate::winmodel::LayoutOp::MovePane)
             && !self.pane_locked(pane)
             && !self.is_workgroup_member(pane)
             && tab.layout.pane_count() >= 2
-            && tab.tmux_node.is_none()
             && !self.tmux.contains_key(&pane)
+            && tmux_ok
             && !self.in_instant_replay()
             && self.panes.get(&pane).is_none_or(|p| p.replay.is_none() && !p.dvr.read_only)
     }
@@ -496,9 +714,17 @@ impl App {
         if !self.can_float_tiled_pane(pane) {
             return;
         }
-        let Some(tab_idx) = self.tabs.iter().position(|t| t.layout.any_pane(&|p| p == pane)) else {
+        let Some(tab_idx) = self.tabs.iter().position(|t| !t.tmux_floats_only() && t.layout.any_pane(&|p| p == pane)) else {
             return;
         };
+        if let Some((gw, wp, _)) = self.tmux_of(pane) {
+            self.tabs[tab_idx].floats.hidden = false;
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.ctl.float_tiled_pane(wp, &mut t.gw);
+            }
+            self.tmux_flush(gw);
+            return;
+        }
         let was_active = self.tabs[tab_idx].focused() == pane;
         self.tabs[tab_idx].floats.hidden = false;
         self.tabs[tab_idx].zoomed = None;
@@ -563,6 +789,13 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let pane = tab.focused();
         if !tab.floats.contains(pane) || !self.float_can_move_or_resize(pane) {
+            return;
+        }
+        if let Some((gw, wp, _)) = self.tmux_of(pane) {
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.ctl.resize_floating_pane(wp, dcols, drows, 0, 0, &mut t.gw);
+            }
+            self.tmux_flush(gw);
             return;
         }
         let area = self.pane_area_for(tab);

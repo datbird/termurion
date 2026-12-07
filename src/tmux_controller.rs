@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::layout::Axis;
 use crate::tmux_gateway::{Flags, Gateway, Tag};
-use crate::tmux_layout::{self, Node};
+use crate::tmux_layout::{self, FloatingLeaf, Node};
 use crate::tmux_proto::Note;
 use crate::tmux_state;
 use crate::tmux_windows::{self, Affinities, OpenIn, Place, Window};
@@ -85,6 +85,8 @@ enum Req {
     /// `select-layout` for a moved divider in this window: if tmux refuses it, the layout is
     /// fetched again.
     MovedDivider(u32),
+    /// `new-pane -P -F '#{pane_id}' -t "%wp"`.
+    NewFloatingPane,
     Ignore,
 }
 
@@ -112,6 +114,8 @@ enum Key {
     Clipboard(bool),
     /// A window's `#{T:status-left}` or `#{T:status-right}` (the tmux status bar).
     Status(u32, Side),
+    /// `#{pane-border-lines}` on `"%*"` (tmux 3.8+ floating panes).
+    PaneBorderLines,
 }
 
 /// What happened in a tmux pane that may change what its monitors show (tmux before 3.2).
@@ -145,14 +149,14 @@ pub struct PaneOpen {
 pub enum Action {
     /// `background`: tmux made the window on its own and did not make it current (`new-window -d`),
     /// or the setting forces it: the tab opens behind the selected one. `initial`: part of the attach.
-    Open { window: Window, node: Node, panes: Vec<PaneOpen>, place: Place, background: bool, initial: bool },
+    Open { window: Window, node: Node, floats: Vec<FloatingLeaf>, visible_floats: Option<Vec<FloatingLeaf>>, panes: Vec<PaneOpen>, place: Place, background: bool, initial: bool },
     /// A new layout: `added` panes open, `removed` panes close, `kept` panes (in layout
     /// order) keep their screens and name the tab.
     /// `zoomed`: tmux's Z flag, when the notification or list carried flags.
     /// `zoom`: the zoomed pane and its size in cells (the window's) when tmux's visible layout
     /// names it. The window's own layout holds the hidden split sizes, and shrinking the pane's
     /// grid to those would drop a full-screen program's rows.
-    Relayout { window: u32, node: Node, added: Vec<PaneOpen>, removed: Vec<u32>, kept: Vec<u32>, zoomed: Option<bool>, zoom: Option<(u32, u32, u32)> },
+    Relayout { window: u32, node: Node, floats: Vec<FloatingLeaf>, visible_floats: Option<Vec<FloatingLeaf>>, added: Vec<PaneOpen>, removed: Vec<u32>, kept: Vec<u32>, zoomed: Option<bool>, zoom: Option<(u32, u32, u32)> },
     Close(u32),
     /// A window that closed before it finished opening (its display reply or captures were
     /// still out): it will never open, so a CreateWindow waiting on it is answered.
@@ -196,6 +200,10 @@ pub enum Action {
     PanePid { pane: u32, pid: u32 },
     /// The server refused a command the person asked for: a short message says why.
     Refused(String),
+    /// The reply to `new_floating_pane_near_pane` (tagged `tag`): `%pane` id, or None on error.
+    NewFloatingPaneReply { tag: Tag, pane: Option<u32> },
+    /// `#{pane-border-lines}` changed for `pane` in `window`.
+    PaneBorderChanged { window: u32, pane: u32, borderless: bool },
 }
 
 /// What Termurion saved about a tmux window's Termurion window and tab.
@@ -250,6 +258,8 @@ struct Captured {
 struct Opener {
     window: Window,
     node: Node,
+    floats: Vec<FloatingLeaf>,
+    visible_floats: Option<Vec<FloatingLeaf>>,
     /// Panes being captured (all of a new window, or the added ones of a layout change).
     panes: Vec<u32>,
     waiting: usize,
@@ -423,6 +433,19 @@ pub struct Controller {
     /// The server is a process on this machine (iTerm2's `serverIsLocal`): the panes' pids are
     /// read, so their jobs come from the process tree.
     pub server_local: bool,
+    /// tmux sent a JSON v2 layout (`refresh-client -f new-layouts`), so floating panes are supported.
+    pub supports_floating_panes: bool,
+    /// Panes whose `#{pane-border-lines}` is `none`: their floating panes omit title bars.
+    borderless_panes: BTreeSet<u32>,
+    /// Whether `#{pane-border-lines}` on `"%*"` has been subscribed to.
+    pane_border_lines_subscribed: bool,
+    /// Floating panes in each open window (updated alongside `nodes`).
+    window_floats: HashMap<u32, Vec<FloatingLeaf>>,
+    /// Attach-time client size deferred on tmux >= 3.8 + variable sizes until existing windows
+    /// are pinned to at least their current sizes (`4da67fc7b`).
+    deferred_client_size: Option<(u32, u32)>,
+    /// Whether `pin_window_sizes_then_set_deferred_client_size` grows split windows to client size.
+    deferred_grows_splits: bool,
 }
 
 impl Controller {
@@ -507,6 +530,12 @@ impl Controller {
             accelerated_due: Vec::new(),
             psmux: false,
             server_local: false,
+            supports_floating_panes: false,
+            borderless_panes: BTreeSet::new(),
+            pane_border_lines_subscribed: false,
+            window_floats: HashMap::new(),
+            deferred_client_size: None,
+            deferred_grows_splits: false,
         }
     }
 
@@ -643,7 +672,8 @@ impl Controller {
         let Some(window) = self.window_of(pane).filter(|_| cells != 0) else { return };
         let axis = if horizontal { Axis::Row } else { Axis::Column };
         let root = self.raw.get(&window);
-        let layout = root.filter(|_| self.outstanding == 0 && !self.zoomed.contains(&window)).and_then(|n| tmux_layout::move_divider(n, before, cells, axis));
+        let has_floats = self.window_floats.get(&window).is_some_and(|fs| !fs.is_empty());
+        let layout = root.filter(|_| !has_floats && self.outstanding == 0 && !self.zoomed.contains(&window)).and_then(|n| tmux_layout::move_divider(n, before, cells, axis));
         if let Some(layout) = layout {
             // The layout is quoted: unquoted, tmux takes its braces for a command block.
             let moved = self.tag(Req::MovedDivider(window));
@@ -904,7 +934,7 @@ impl Controller {
             self.next_opener += 1;
             let waiting = self.capture(id, window, &[p], false, false, gw);
             let w = Window { id: window, ..Default::default() };
-            self.openers.insert(id, Opener { window: w, node, panes: vec![p], waiting, captured: HashMap::new(), initial: false, anonymous: false, unpause: true, update: None });
+            self.openers.insert(id, Opener { window: w, node, floats: self.window_floats.get(&window).cloned().unwrap_or_default(), visible_floats: None, panes: vec![p], waiting, captured: HashMap::new(), initial: false, anonymous: false, unpause: true, update: None });
         }
     }
 
@@ -1374,9 +1404,137 @@ impl Controller {
             self.monitor = Some(crate::tmux_pause::Monitor::new(self.prefs.pause_age));
             gw.send(&crate::tmux_pause::enable_command(self.prefs.pause_age), None, Flags::default());
         }
+        gw.send("refresh-client -f new-layouts", None, Flags { tolerate: true, ..Default::default() });
         if std::mem::take(&mut self.want_open) {
             self.open_initial(gw);
         }
+    }
+
+    fn note_layout_format(&mut self, window: u32, layout: &str, gw: &mut Gateway) {
+        if !self.supports_floating_panes && tmux_layout::is_json_layout(layout) {
+            self.supports_floating_panes = true;
+            self.subscribe_pane_border_lines(gw);
+        }
+        if let Some(parsed) = tmux_layout::parse_full(layout) {
+            let panes = tmux_layout::all_panes_of(&parsed.root, &parsed.floats);
+            self.dropped.learned(window, &panes);
+        }
+    }
+
+    fn subscribe_pane_border_lines(&mut self, gw: &mut Gateway) {
+        if self.pane_border_lines_subscribed || self.v() < 3.2 {
+            return;
+        }
+        self.pane_border_lines_subscribed = true;
+        let id = crate::tmux_monitor::next_subscription_id();
+        self.subscriptions.insert(id.clone(), Key::PaneBorderLines);
+        let cmd = crate::tmux_monitor::subscribe_command(&id, "%*", "#{pane-border-lines}");
+        let t = self.tag(Req::Ignore);
+        gw.send(&cmd, Some(t), Flags { tolerate: true, ..Default::default() });
+    }
+
+    /// Whether `pane` has `pane-border-lines = none`, hiding its floating title bar.
+    pub fn pane_is_borderless(&self, pane: u32) -> bool {
+        self.borderless_panes.contains(&pane)
+    }
+
+    fn can_pin_window_sizes(&self) -> bool {
+        self.variable_sizes() && self.v() >= 3.8
+    }
+
+    fn pin_window_sizes_then_set_deferred_client_size(&mut self, windows: &[Window], gw: &mut Gateway) -> bool {
+        let Some((cw, ch)) = self.deferred_client_size.take() else {
+            return false;
+        };
+        let mut sizes: Vec<(String, (u32, u32))> = Vec::new();
+        let mut largest = (0u32, 0u32);
+        let mut any_grows = false;
+        for win in windows {
+            if win.w < 1 || win.h < 1 {
+                continue;
+            }
+            let tiled_panes = tmux_layout::parse_full(&win.layout).map(|p| tmux_layout::tiled_leaves(&p.root).len()).unwrap_or(0);
+            let has_splits = tiled_panes > 1;
+            let grow = self.deferred_grows_splits || !has_splits;
+            let pinned = if grow { (win.w.max(cw), win.h.max(ch)) } else { (win.w, win.h) };
+            if pinned != (win.w, win.h) {
+                any_grows = true;
+            }
+            largest.0 = largest.0.max(pinned.0);
+            largest.1 = largest.1.max(pinned.1);
+            sizes.push((win.id.to_string(), pinned));
+        }
+        let tolerate = Flags { tolerate: true, ..Default::default() };
+        let mut cmds: Vec<(String, Option<Tag>, Flags)> = Vec::new();
+        let v = self.v();
+        if !sizes.is_empty() {
+            cmds.push((format!("refresh-client -C {},{}", largest.0, largest.1), None, tolerate));
+            for cmd in crate::tmux_sizes::window_size_commands(&sizes, &mut self.window_sizes, v) {
+                cmds.push((cmd, None, tolerate));
+            }
+        }
+        cmds.push((format!("refresh-client -C {cw},{ch}"), None, tolerate));
+        gw.send_list(cmds, false);
+        any_grows
+    }
+
+    fn relative_flags(dx: i32, dy: i32, right: &str, left: &str, down: &str, up: &str) -> String {
+        let mut parts = Vec::new();
+        if dx != 0 {
+            parts.push(format!("-{} {}", if dx > 0 { right } else { left }, dx.unsigned_abs()));
+        }
+        if dy != 0 {
+            parts.push(format!("-{} {}", if dy > 0 { down } else { up }, dy.unsigned_abs()));
+        }
+        parts.join(" ")
+    }
+
+    /// Resizes and/or moves a tmux floating pane.
+    pub fn resize_floating_pane(&mut self, pane: u32, dx: i32, dy: i32, dw: i32, dh: i32, gw: &mut Gateway) {
+        let tolerate = Flags { tolerate: true, ..Default::default() };
+        let mut cmds = Vec::new();
+        if dx != 0 || dy != 0 {
+            let flags = Self::relative_flags(dx, dy, "R", "L", "D", "U");
+            cmds.push((format!("move-pane -t \"%{pane}\" {flags}"), None, tolerate));
+        }
+        let mut grow = Vec::new();
+        if dw != 0 {
+            grow.push(format!("-R {dw}"));
+        }
+        if dh != 0 {
+            grow.push(format!("-D {dh}"));
+        }
+        if !grow.is_empty() {
+            cmds.push((format!("resize-pane -t \"%{pane}\" {}", grow.join(" ")), None, tolerate));
+        }
+        if !cmds.is_empty() {
+            gw.send_list(cmds, false);
+        }
+    }
+
+    /// Creates a tmux floating pane near `pane`.
+    pub fn new_floating_pane_near_pane(&mut self, pane: u32, gw: &mut Gateway) -> Tag {
+        let t = self.tag(Req::NewFloatingPane);
+        gw.send(&format!("new-pane -P -F '#{{pane_id}}' -t \"%{pane}\""), Some(t), Flags { tolerate: true, ..Default::default() });
+        t
+    }
+
+    /// Docks a tmux floating pane into the tiled layout.
+    pub fn tile_floating_pane(&mut self, pane: u32, gw: &mut Gateway) {
+        let t = self.tag(Req::Refused("dock the floating pane"));
+        gw.send(&format!("join-pane -s \"%{pane}\" -t \"%{pane}\""), Some(t), Flags { tolerate: true, wants_error: true, ..Default::default() });
+    }
+
+    /// Floats a tiled pane.
+    pub fn float_tiled_pane(&mut self, pane: u32, gw: &mut Gateway) {
+        let t = self.tag(Req::Refused("float the pane"));
+        gw.send(&format!("break-pane -W -s \"%{pane}\""), Some(t), Flags { tolerate: true, wants_error: true, ..Default::default() });
+    }
+
+    /// Raises or lowers a tmux floating pane in z-order.
+    pub fn raise_floating_pane(&mut self, pane: u32, to_front: bool, gw: &mut Gateway) {
+        let z = if to_front { 0 } else { 9999 };
+        gw.send(&format!("move-pane -t \"%{pane}\" -z {z}"), None, Flags { tolerate: true, ..Default::default() });
     }
 
     /// iTerm2's sessionChangedTo: close everything, then open the new session's windows.
@@ -1390,6 +1548,9 @@ impl Controller {
         self.cwd_gates.clear();
         self.windows.clear();
         self.raw.clear();
+        self.window_floats.clear();
+        self.deferred_client_size = None;
+        self.deferred_grows_splits = false;
         self.zoomed.clear();
         self.openers.clear();
         // The old session's saved tab state must not be written into the new session's options,
@@ -1439,7 +1600,11 @@ impl Controller {
 
     fn open_windows_of_size(&mut self, w: u32, h: u32, gw: &mut Gateway) {
         let Some((s, _)) = self.session.clone() else { return };
-        let h = tmux_windows::client_height(h, self.status_bar, self.version);
+        let w = w.max(2);
+        let h = tmux_windows::client_height(h, self.status_bar, self.version).max(2);
+        let defer = self.can_pin_window_sizes();
+        self.deferred_client_size = defer.then_some((w, h));
+        self.deferred_grows_splits = self.prefs.open_in != OpenIn::TabsInAttachingWindow;
         let format = tmux_windows::detailed_format(self.v());
         let reqs = [Req::SessionGuid, Req::Ignore, Req::Hidden, Req::Buried, Req::Affinities, Req::PerWindow, Req::PerTab, Req::TabGroups, Req::TabGroupParents, Req::Origins, Req::Hotkeys, Req::TabColors, Req::ListSessions, Req::ListWindows];
         let strict = [0usize, 12, 13];
@@ -1447,6 +1612,7 @@ impl Controller {
             .into_iter()
             .zip(reqs)
             .enumerate()
+            .filter(|(i, _)| !(defer && *i == 1))
             .map(|(i, (cmd, req))| {
                 let t = self.tag(req);
                 (cmd, Some(t), Flags { tolerate: !strict.contains(&i), ..Default::default() })
@@ -1710,6 +1876,12 @@ impl Controller {
                 }
                 self.attach_read = true;
                 let windows = tmux_windows::parse_windows(text, self.v(), self.tab_bug);
+                if self.pin_window_sizes_then_set_deferred_client_size(&windows, gw) {
+                    let format = tmux_windows::detailed_format(self.v());
+                    let t = self.tag(Req::ListWindows);
+                    gw.send(&format!("list-windows -F {format}"), Some(t), Flags::default());
+                    return Some(out);
+                }
                 // Titles and groups of windows that no longer exist are forgotten (the next save
                 // writes the pruned set).
                 let existing: BTreeSet<u32> = windows.iter().map(|w| w.id).collect();
@@ -1717,9 +1889,7 @@ impl Controller {
                 self.tab_groups.retain(|w, _| existing.contains(w));
                 self.tab_group_parents = crate::tmux_persist::prune_parents(&self.tab_group_parents, &self.tab_groups);
                 for w in &windows {
-                    if let Some(node) = tmux_layout::parse(&w.layout) {
-                        self.dropped.learned(w.id, &tmux_layout::panes(&node));
-                    }
+                    self.note_layout_format(w.id, &w.layout, gw);
                 }
                 let initial = tmux_windows::initial(windows, &self.hidden, &mut self.affinities, self.prefs.open_in, self.prefs.limit);
                 if let Some((t, x)) = initial.notify {
@@ -1802,6 +1972,10 @@ impl Controller {
                     }
                 }
             }
+            Req::NewFloatingPane => {
+                let pane = ok.then(|| text.trim().strip_prefix('%').and_then(|s| s.parse::<u32>().ok())).flatten();
+                out.push(Action::NewFloatingPaneReply { tag, pane });
+            }
         }
         Some(out)
     }
@@ -1831,22 +2005,25 @@ impl Controller {
     }
 
     fn open_window(&mut self, window: Window, initial: bool, anonymous: bool, gw: &mut Gateway) -> Vec<Action> {
-        let Some(node) = tmux_layout::parse(&window.layout) else {
+        self.note_layout_format(window.id, &window.layout, gw);
+        let Some(parsed) = tmux_layout::parse_full(&window.layout) else {
             return vec![Action::Abort(format!("Error parsing layout {}", window.layout))];
         };
         if let Some(b) = &window.border_status {
             self.border.insert(window.id, b.clone());
         }
-        self.raw.insert(window.id, node.clone());
-        let node = self.adjusted(window.id, node);
-        let panes = tmux_layout::panes(&node);
+        self.raw.insert(window.id, parsed.root.clone());
+        let node = self.adjusted(window.id, parsed.root);
+        let floats = parsed.floats;
+        let visible_floats = window.visible_layout.as_deref().filter(|v| !v.is_empty()).and_then(tmux_layout::parse_full).map(|p| p.floats);
+        let panes = tmux_layout::all_panes_of(&node, &floats);
         let id = self.next_opener;
         self.next_opener += 1;
         // tmux 2.1 could not say which pane was zoomed, so the window is unzoomed; later ones
         // name it in the visible layout and the zoom is kept (see `keeps_zoom`).
         let unzoom = window.zoomed() && !self.keeps_zoom(&window);
         let waiting = self.capture(id, window.id, &panes, initial, unzoom, gw);
-        self.openers.insert(id, Opener { window, node, panes, waiting, captured: HashMap::new(), initial, anonymous, unpause: false, update: None });
+        self.openers.insert(id, Opener { window, node, floats, visible_floats, panes, waiting, captured: HashMap::new(), initial, anonymous, unpause: false, update: None });
         Vec::new()
     }
 
@@ -1867,8 +2044,9 @@ impl Controller {
     /// The pane tmux's visible layout shows alone, with its size: the zoomed one. None when tmux
     /// sent no visible layout (before 2.2, or empty from 3.8) or it shows more than one pane.
     fn zoom_of(&self, window: u32, visible: Option<&str>) -> Option<(u32, u32, u32)> {
-        let node = self.adjusted(window, tmux_layout::parse(visible?)?);
-        match tmux_layout::sizes(&node).as_slice() {
+        let parsed = tmux_layout::parse_full(visible?)?;
+        let node = self.adjusted(window, parsed.root);
+        match tmux_layout::all_sizes_of(&node, &parsed.floats).as_slice() {
             [(p, w, h)] => Some((*p, *w, *h)),
             _ => None,
         }
@@ -1884,7 +2062,7 @@ impl Controller {
 
     fn finish_opener(&mut self, mut o: Opener, gw: &mut Gateway) -> Action {
         let mut changed: Vec<(u32, BTreeMap<String, String>)> = Vec::new();
-        let sizes: HashMap<u32, (u32, u32)> = tmux_layout::sizes(&o.node).into_iter().map(|(p, w, h)| (p, (w, h))).collect();
+        let sizes: HashMap<u32, (u32, u32)> = tmux_layout::all_sizes_of(&o.node, &o.floats).into_iter().map(|(p, w, h)| (p, (w, h))).collect();
         let tab_bug = self.tab_bug;
         let panes: Vec<PaneOpen> = o
             .panes
@@ -1921,16 +2099,17 @@ impl Controller {
                 gw.send(&crate::tmux_persist::user_vars_command(p, &crate::tmux_persist::user_vars_value(&vars)), None, Flags { tolerate: true, ..Default::default() });
             }
         }
-        let all = tmux_layout::panes(&o.node);
+        let all = tmux_layout::all_panes_of(&o.node, &o.floats);
         if o.unpause {
             return Action::Unpaused(panes);
         }
         self.nodes.insert(o.window.id, o.node.clone());
+        self.window_floats.insert(o.window.id, o.floats.clone());
         match o.update {
             // The window's pane list changed when the layout came.
             Some((removed, kept, zoomed, zoom)) => {
                 let _ = all;
-                Action::Relayout { window: o.window.id, node: o.node, added: panes, removed, kept, zoomed, zoom }
+                Action::Relayout { window: o.window.id, node: o.node, floats: o.floats, visible_floats: o.visible_floats, added: panes, removed, kept, zoomed, zoom }
             }
             None => {
                 let open: Vec<u32> = self.windows.keys().copied().collect();
@@ -1939,7 +2118,7 @@ impl Controller {
                 // A window tmux made on its own opens behind the selected tab unless tmux made it
                 // the session's current one, so `new-window -d` does not take focus.
                 let background = !o.initial && o.anonymous && self.tmux_current != Some(o.window.id);
-                Action::Open { window: o.window, node: o.node, panes, place, background, initial: o.initial }
+                Action::Open { window: o.window, node: o.node, floats: o.floats, visible_floats: o.visible_floats, panes, place, background, initial: o.initial }
             }
         }
     }
@@ -1992,8 +2171,24 @@ impl Controller {
                     t.detached(&name);
                 }
             }
-            Note::SubscriptionChanged { name, value, .. } => {
+            Note::SubscriptionChanged { name, args, value } => {
                 let Some(key) = self.subscriptions.get(&name).copied() else { return Vec::new() };
+                if key == Key::PaneBorderLines {
+                    let window = args.get(2).and_then(|s| s.strip_prefix('@')).and_then(|s| s.parse::<u32>().ok());
+                    let pane = args.get(4).and_then(|s| s.strip_prefix('%')).and_then(|s| s.parse::<u32>().ok());
+                    if let (Some(window), Some(pane)) = (window, pane) {
+                        let borderless = value == "none";
+                        if borderless != self.borderless_panes.contains(&pane) {
+                            if borderless {
+                                self.borderless_panes.insert(pane);
+                            } else {
+                                self.borderless_panes.remove(&pane);
+                            }
+                            return vec![Action::PaneBorderChanged { window, pane, borderless }];
+                        }
+                    }
+                    return Vec::new();
+                }
                 self.status_not_ready(key, &value);
                 if let Some(v) = self.monitors.get_mut(&key).and_then(|m| m.changed(&value)) {
                     return self.monitor_value(key, v).into_iter().collect();
@@ -2072,11 +2267,8 @@ impl Controller {
 
     /// `notified`: it came as `%layout-change`, not from a list we asked for.
     fn layout_changed(&mut self, window: u32, layout: &str, zoomed: Option<bool>, visible: Option<&str>, notified: bool, gw: &mut Gateway) -> Vec<Action> {
+        self.note_layout_format(window, layout, gw);
         let Some(old) = self.windows.get(&window).cloned() else {
-            // A hidden window's layout still tells which panes tmux has made.
-            if let Some(node) = tmux_layout::parse(layout) {
-                self.dropped.learned(window, &tmux_layout::panes(&node));
-            }
             return Vec::new();
         };
         // Whenever tmux resizes a zoomed window, even to its own size, it unzooms it, says so, and
@@ -2087,18 +2279,19 @@ impl Controller {
             self.refresh_window(window, gw);
             return Vec::new();
         }
-        let Some(node) = tmux_layout::parse(layout) else {
+        let Some(parsed) = tmux_layout::parse_full(layout) else {
             return vec![Action::Abort(format!("Error parsing layout {layout}"))];
         };
-        self.dropped.learned(window, &tmux_layout::panes(&node));
         match zoomed {
             Some(true) => self.zoomed.insert(window),
             Some(false) => self.zoomed.remove(&window),
             None => false,
         };
-        self.raw.insert(window, node.clone());
-        let node = self.adjusted(window, node);
-        let now = tmux_layout::panes(&node);
+        self.raw.insert(window, parsed.root.clone());
+        let node = self.adjusted(window, parsed.root);
+        let floats = parsed.floats;
+        let visible_floats = visible.filter(|v| !v.is_empty()).and_then(tmux_layout::parse_full).map(|p| p.floats);
+        let now = tmux_layout::all_panes_of(&node, &floats);
         // `old` holds panes an earlier change is still capturing, so they are not added twice.
         let added: Vec<u32> = now.iter().copied().filter(|p| !old.contains(p)).collect();
         let removed: Vec<u32> = old.iter().copied().filter(|p| !now.contains(p)).collect();
@@ -2108,6 +2301,7 @@ impl Controller {
         }
         self.windows.insert(window, now.clone());
         self.nodes.insert(window, node.clone());
+        self.window_floats.insert(window, floats.clone());
         // tmux zooms its active pane, but the tab may not know which that is yet (right after
         // attaching to a zoomed window): follow tmux. It already has the pane selected.
         let zoom = if zoomed == Some(true) { self.zoom_of(window, visible) } else { None };
@@ -2116,14 +2310,14 @@ impl Controller {
             out.push(Action::SelectPane(window, p));
         }
         if added.is_empty() {
-            out.push(Action::Relayout { window, node, added: Vec::new(), removed, kept, zoomed, zoom });
+            out.push(Action::Relayout { window, node, floats, visible_floats, added: Vec::new(), removed, kept, zoomed, zoom });
             return out;
         }
         let id = self.next_opener;
         self.next_opener += 1;
         let waiting = self.capture(id, window, &added, false, false, gw);
         let w = Window { id: window, layout: layout.to_string(), ..Default::default() };
-        self.openers.insert(id, Opener { window: w, node, panes: added, waiting, captured: HashMap::new(), initial: false, anonymous: false, unpause: false, update: Some((removed, kept, zoomed, zoom)) });
+        self.openers.insert(id, Opener { window: w, node, floats, visible_floats, panes: added, waiting, captured: HashMap::new(), initial: false, anonymous: false, unpause: false, update: Some((removed, kept, zoomed, zoom)) });
         out
     }
 }
@@ -2140,6 +2334,7 @@ impl Controller {
         self.tab_group_parents = crate::tmux_persist::prune_parents(&self.tab_group_parents, &self.tab_groups);
         self.zoomed.remove(&window);
         self.raw.remove(&window);
+        self.window_floats.remove(&window);
         self.unwatch_window(window, gw);
         if self.windows.remove(&window).is_some() {
             return vec![Action::Close(window)];
@@ -2193,6 +2388,7 @@ impl Controller {
                 None
             }
             Key::Status(window, side) => Some(Action::StatusLine { window, side, value: crate::tmux_monitor::sanitize_status(&value) }),
+            Key::PaneBorderLines => None,
         }
     }
 }
@@ -2231,6 +2427,9 @@ mod tests {
                 // pause mode's refresh-client -fpause-after goes first.
                 r.answer(Some(""));
             }
+            // refresh-client -f new-layouts is tolerated on every server.
+            r.answer(Some(""));
+            r.sent();
             r
         }
 
@@ -2274,7 +2473,7 @@ mod tests {
         let mut r = Rig::new();
         let a = r.lines(&["%session-changed $0 main"]);
         assert_eq!(a, vec![Action::CloseAll]);
-        assert_eq!(r.sent(), "show -v -q -t $0 @iterm2_size\r");
+        assert_eq!(r.sent(), "refresh-client -f new-layouts\rshow -v -q -t $0 @iterm2_size\r");
         r.answer(Some(""));
         let list = r.sent();
         assert!(list.starts_with("show -v -q -t $0 @iterm2_id; refresh-client -C 80,24; "), "{list}");
@@ -3026,8 +3225,8 @@ mod tests {
         let mut r = Rig::with_version(3.6);
         r.lines(&["%session-changed $0 main"]);
         let sent = r.sent();
-        // Writes wait for %session-changed, so pause mode's command goes out with these.
-        assert!(sent.starts_with("refresh-client -fpause-after=120\rdisplay-message -p '#{client_name}'\r"), "{sent}");
+        // Writes wait for %session-changed, so pause mode and new-layouts go out with these.
+        assert!(sent.starts_with("refresh-client -fpause-after=120\rrefresh-client -f new-layouts\rdisplay-message -p '#{client_name}'\r"), "{sent}");
         assert!(sent.contains("#{T:set-clipboard}") && !sent.contains("get-clipboard"), "{sent}");
         assert!(sent.ends_with("show -v -q -t $0 @iterm2_size\r"), "{sent}");
         r.answer(Some("client-2"));
@@ -3425,7 +3624,7 @@ mod tests {
         gw.line(b"%session-changed $1 s");
         assert!(gw.take_writes().is_empty(), "no version yet");
         ctl.version_known(Some(3.4), false, false, &mut gw);
-        assert_eq!(gw.take_writes(), b"refresh-client -fpause-after=120\rshow -v -q -t $1 @iterm2_size\r", "pause mode first, as iTerm2's didGuessVersion");
+        assert_eq!(gw.take_writes(), b"refresh-client -fpause-after=120\rrefresh-client -f new-layouts\rshow -v -q -t $1 @iterm2_size\r", "pause mode and new-layouts first, as iTerm2's didGuessVersion");
     }
 
     /// Every server gets move-pane, swap-window and pane `@` options (psmux master has them; psmux
@@ -3695,9 +3894,8 @@ mod tests {
         assert!(r.ctl.guard.retry_after_refusal());
     }
 
-    /// tmux 3.8 sized each window for this client as the client size arrived (no pinning of
-    /// sizes first), so a window smaller than the profile, like the 80x24 `tmux -CC new` makes,
-    /// opens at the profile's size.
+    /// tmux 3.8 pins each window before setting the client size, growing single-pane windows
+    /// smaller than the client size to the profile size and relisting so the window opens larger.
     #[test]
     fn tmux_3_8_opens_at_the_profile_size() {
         let mut r = Rig::with_version(3.8);
@@ -3706,9 +3904,16 @@ mod tests {
         r.sent();
         reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
         let list = r.sent();
-        let (size, listing) = (list.find("refresh-client -C 120,40").expect("the client size goes out"), list.find("list-windows -F").expect("the listing"));
-        assert!(size < listing, "the client size comes before the listing, so windows take it: {list}");
-        assert!(!list.contains("resize-window") && !list.contains("@0:"), "no per-window pin: {list}");
+        assert!(!list.contains("refresh-client -C 120,40"), "client size waits until windows are pinned: {list}");
+        assert!(list.contains("list-windows -F"), "{list}");
+        reply_where(&mut r, |q| matches!(q, Req::ListWindows), ONE_PANE);
+        let pin = r.sent();
+        let (grow, client, relist) = (
+            pin.find("refresh-client -C @0:120x40").expect("pins and grows @0"),
+            pin.find("refresh-client -C 120,40\r").or_else(|| pin.find("refresh-client -C 120,40;")).expect("client size goes out last"),
+            pin.find("list-windows -F").expect("relists after growing @0"),
+        );
+        assert!(grow < client && client < relist, "grow before client size before relist: {pin}");
     }
 
     #[test]
@@ -3725,14 +3930,125 @@ mod tests {
             r.ctl.reply(tag, true, "", b"", &mut r.gw);
         }
         sent += &r.sent();
-        // Before the tab measures its split layout, attach sends no per-window resize or pin;
-        // once the tab reports its layout size, refresh-client -C @0 goes out. (Split-window
-        // attach pinning on tmux 3.8 arrives with Wave 2 floating panes; until then
-        // open_windows_of_size sends the attaching client size up front.)
-        assert!(!sent.contains("resize-window") && !sent.contains("refresh-client -C @"), "{sent}");
+        // Split windows are pinned at their existing 80x24 size before refresh-client -C 100,30.
+        let pin = sent.find("refresh-client -C @0:80x24").expect("split window pinned at 80x24");
+        let client = sent.find("refresh-client -C 100,30").expect("deferred client size");
+        assert!(pin < client, "pinned before client size: {sent}");
         assert_eq!(r.ctl.windows[&0], vec![0, 1]);
         r.ctl.tabs_resized(&[(0, (78, 22))], false, &mut r.gw);
         assert_eq!(r.sent(), "refresh-client -C @0:78x22\r");
+    }
+
+    #[test]
+    fn floats_keep_their_place_on_attach_past_column_80() {
+        let json_layout = r#"{"V":2,"L":{"t":"h","w":140,"h":40,"x":0,"y":0,"c":[{"t":"p","I":"%0","w":140,"h":40,"x":0,"y":0},{"t":"p","I":"%1","w":30,"h":10,"x":105,"y":12,"z":0}]}}"#;
+        let row = format!("main\t@0\tbash\t140\t40\t{json_layout}\t*\t1\t{json_layout}\toff");
+        let mut r = Rig::with_version(3.8);
+        r.ctl.client = (80, 24);
+        r.lines(&["%session-changed $0 main"]);
+        r.sent();
+        reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+        reply_where(&mut r, |q| matches!(q, Req::ListWindows), &row);
+        let sent = r.sent();
+        assert!(sent.contains("refresh-client -C 140,40"), "largest pinned size before pin: {sent}");
+        assert!(sent.contains("refresh-client -C @0:140x40"), "window pinned at 140x40: {sent}");
+        assert!(sent.contains("refresh-client -C 80,24"), "client size follows pins: {sent}");
+        assert!(r.ctl.supports_floating_panes);
+        assert!(sent.contains("#{pane-border-lines}"), "subscribed to pane-border-lines: {sent}");
+        // Drain capture requests to finish opening.
+        let mut open_action = None;
+        while let Some(tag) = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::Capture { .. })).map(|(t, _)| *t) {
+            for act in r.ctl.reply(tag, true, "", b"", &mut r.gw).unwrap_or_default() {
+                if matches!(act, Action::Open { .. }) {
+                    open_action = Some(act);
+                }
+            }
+        }
+        let Some(Action::Open { floats, .. }) = open_action else { panic!("expected Open") };
+        assert_eq!(floats.len(), 1);
+        assert_eq!(floats[0].x, 105);
+    }
+
+    #[test]
+    fn resizing_a_tmux_float_asks_tmux() {
+        let json_layout = r#"{"V":2,"L":{"t":"h","w":100,"h":40,"x":0,"y":0,"c":[{"t":"p","I":"%0","w":50,"h":40,"x":0,"y":0},{"t":"p","I":"%1","w":49,"h":40,"x":51,"y":0},{"t":"p","I":"%2","w":30,"h":10,"x":10,"y":5,"z":0}]}}"#;
+        let row = format!("main\t@0\tbash\t100\t40\t{json_layout}\t*\t1\t{json_layout}\toff");
+        let mut r = Rig::with_version(3.8);
+        r.ctl.client = (100, 40);
+        r.lines(&["%session-changed $0 main"]);
+        r.sent();
+        reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+        reply_where(&mut r, |q| matches!(q, Req::ListWindows), &row);
+        while let Some(tag) = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::Capture { .. })).map(|(t, _)| *t) {
+            r.ctl.reply(tag, true, "", b"", &mut r.gw);
+        }
+        r.sent();
+        r.ctl.resize_floating_pane(2, 3, -2, 4, -1, &mut r.gw);
+        assert_eq!(r.sent(), "move-pane -t \"%2\" -R 3 -U 2; resize-pane -t \"%2\" -R 4 -D -1\r");
+        // Divider drag on a window with floats falls back to resize-pane instead of select-layout.
+        r.ctl.move_divider(0, &[0], 5, true, &mut r.gw);
+        let div = r.sent();
+        assert!(div.starts_with("resize-pane -R -t \"%0\" 5;"), "no select-layout when floats exist: {div}");
+    }
+
+    #[test]
+    fn borderless_subscription_and_floats_only_window() {
+        let floats_only = r#"{"V":2,"L":{"t":"p","I":"%1","w":30,"h":10,"x":5,"y":2,"z":0}}"#;
+        let row = format!("main\t@0\tbash\t80\t24\t{floats_only}\t*\t1\t{floats_only}\toff");
+        let mut r = Rig::with_version(3.8);
+        r.ctl.client = (80, 24);
+        r.lines(&["%session-changed $0 main"]);
+        r.sent();
+        reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+        reply_where(&mut r, |q| matches!(q, Req::ListWindows), &row);
+        let sent = r.sent();
+        let sub_cmd = sent
+            .lines()
+            .flat_map(|l| l.split("; "))
+            .find(|c| c.contains("#{pane-border-lines}"))
+            .expect("subscribed to pane-border-lines");
+        let sub_id = sub_cmd.split('\'').nth(1).and_then(|s| s.split(':').next()).expect("sub id").to_string();
+
+        let mut open_action = None;
+        while let Some(tag) = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::Capture { .. })).map(|(t, _)| *t) {
+            for act in r.ctl.reply(tag, true, "", b"", &mut r.gw).unwrap_or_default() {
+                if matches!(act, Action::Open { .. }) {
+                    open_action = Some(act);
+                }
+            }
+        }
+        r.gw.accept_notifications();
+        let Some(Action::Open { node, floats, panes, .. }) = open_action else { panic!("expected Open") };
+        assert!(tmux_layout::is_floats_only(&node));
+        assert_eq!(floats.len(), 1);
+        assert_eq!(floats[0].pane, 1);
+        assert_eq!(panes.len(), 1);
+
+        let line = format!("%subscription-changed {sub_id} $0 @0 0 %1 : none");
+        let border = r.lines(&[&line]);
+        assert_eq!(border, vec![Action::PaneBorderChanged { window: 0, pane: 1, borderless: true }]);
+        assert!(r.ctl.pane_is_borderless(1));
+
+        let line = format!("%subscription-changed {sub_id} $0 @0 0 %1 : single");
+        let border = r.lines(&[&line]);
+        assert_eq!(border, vec![Action::PaneBorderChanged { window: 0, pane: 1, borderless: false }]);
+        assert!(!r.ctl.pane_is_borderless(1));
+
+        r.sent();
+        let tag = r.ctl.new_floating_pane_near_pane(1, &mut r.gw);
+        assert_eq!(r.sent(), "new-pane -P -F '#{pane_id}' -t \"%1\"\r");
+        let reply = r.ctl.reply(tag, true, "%2\n", b"%2\n", &mut r.gw).unwrap();
+        assert_eq!(reply, vec![Action::NewFloatingPaneReply { tag, pane: Some(2) }]);
+
+        r.ctl.tile_floating_pane(1, &mut r.gw);
+        r.ctl.float_tiled_pane(0, &mut r.gw);
+        r.ctl.raise_floating_pane(1, true, &mut r.gw);
+        r.ctl.raise_floating_pane(1, false, &mut r.gw);
+        let cmds = r.sent();
+        assert!(cmds.contains("join-pane -s \"%1\" -t \"%1\""));
+        assert!(cmds.contains("break-pane -W -s \"%0\""));
+        assert!(cmds.contains("move-pane -t \"%1\" -z 0"));
+        assert!(cmds.contains("move-pane -t \"%1\" -z 9999"));
     }
 
     #[test]

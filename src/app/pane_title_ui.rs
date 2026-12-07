@@ -159,9 +159,11 @@ impl App {
         let bview = self.broadcast_view();
         let alphas = if self.frame_alpha { self.pane_alphas(tab) } else { Vec::new() };
         let mut drawn = Vec::new();
-        for (id, rect) in visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()) {
-            if let Some(entry) = self.draw_one_title_bar(frame, tab, id, rect, cell, &panes, distinct, &alphas, &bview) {
-                drawn.push(entry);
+        if !tab.tmux_floats_only() && !tab.zoomed.is_some_and(|z| tab.floats.contains(z)) {
+            for (id, rect) in visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()) {
+                if let Some(entry) = self.draw_one_title_bar(frame, tab, id, rect, cell, &panes, distinct, &alphas, &bview) {
+                    drawn.push(entry);
+                }
             }
         }
         self.title_bars = drawn;
@@ -229,6 +231,9 @@ impl App {
         {
             let area = self.pane_area_for(tab);
             for f in tab.floats.list.iter().rev() {
+                if f.hidden_by_tmux {
+                    continue;
+                }
                 if self.float_rect(tab, f, area).contains(x, y) {
                     return self
                         .title_bars

@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 
 /// iTerm2's protocol version, sent as `X-iTerm2-Protocol-Version` on a successful upgrade
 /// (`W:520-547`).
-pub const PROTOCOL_VERSION: &str = "1.20";
+pub const PROTOCOL_VERSION: &str = "1.25";
 
 /// Each protocol version past 1.19 with a check that its feature is implemented, in order
 /// (iTerm2's own: 1.20 Session Note, 1.21 floating panes, 1.22 `browser_eval_js`, 1.23 context
@@ -28,9 +28,16 @@ fn session_note() -> bool {
     crate::api_props::session_prop("session_note", false).is_some() && crate::api_props::session_prop("session_note", true).is_some()
 }
 
-/// Floating panes are Wave 2 (Task 50).
+/// Floating panes built-in functions and `list_sessions_response::Tab` fields (Tasks 50-51).
 fn floating_panes() -> bool {
-    false
+    [
+        "iterm2.create_floating_pane(tab_id,profile)",
+        "iterm2.dock_floating_pane(session)",
+        "iterm2.set_floating_pane_frame(session,x,y,width,height)",
+        "iterm2.raise_floating_pane(session,to_front)",
+    ]
+    .into_iter()
+    .all(|sig| crate::builtin_fns::find(crate::builtin_fns::On::Function, sig).is_some())
 }
 
 fn eval_javascript() -> bool {
@@ -225,7 +232,7 @@ mod tests {
         let last_complete = 19 + complete;
         assert!(minor(PROTOCOL_VERSION) <= last_complete, "{PROTOCOL_VERSION} runs ahead of 1.{last_complete}");
         // The rows each check what their text says.
-        assert!(session_note() && eval_javascript() && context_submenus() && move_session_beside() && nested_tab_groups());
-        assert!(!floating_panes(), "wave 2 rows stay false until their tasks land");
+        assert!(session_note() && floating_panes() && eval_javascript() && context_submenus() && move_session_beside() && nested_tab_groups());
+        assert_eq!(PROTOCOL_VERSION, "1.25");
     }
 }

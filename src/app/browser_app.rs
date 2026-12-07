@@ -1909,7 +1909,7 @@ impl App {
                 self.split(if style == browser::Style::Vertical { Axis::Row } else { Axis::Column }, Some(&guid));
             }
             browser::Style::Floating => {
-                if self.tabs.is_empty() || !self.can_create_floating_pane() {
+                if self.tabs.is_empty() || !self.can_install_native_floating_pane() {
                     self.new_tab(Some(&guid));
                 } else {
                     self.new_floating_pane(Some(&guid), true);

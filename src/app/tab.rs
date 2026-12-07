@@ -140,6 +140,8 @@ pub(in crate::app) struct Tab {
     pub(super) floats: crate::floating::Floats,
     /// Last container size used to lay out floats (None when no floats exist).
     pub(super) last_float_area: Option<(f32, f32)>,
+    /// Floating pane leaves from tmux's JSON v2 layout (positioned by `place_tmux_floats`).
+    pub(super) tmux_floats: Vec<crate::tmux_layout::FloatingLeaf>,
 }
 
 impl Tab {
@@ -158,6 +160,7 @@ impl Tab {
             last_selected: None,
             floats: crate::floating::Floats::default(),
             last_float_area: None,
+            tmux_floats: Vec::new(),
         }
     }
 
@@ -181,8 +184,21 @@ impl Tab {
         }
     }
 
+    /// Whether this tab is a floats-only tmux tab (`tmux_node` holds no tiled panes).
+    pub(super) fn tmux_floats_only(&self) -> bool {
+        self.tmux_node.as_ref().is_some_and(crate::tmux_layout::is_floats_only)
+    }
+
+    /// Whether this tab belongs to tmux.
+    pub(super) fn is_tmux_tab(&self) -> bool {
+        self.tmux_node.is_some()
+    }
+
     /// Every pane in the tab: tiled panes first, then floating panes back-to-front.
     pub(super) fn all_panes(&self) -> Vec<PaneId> {
+        if self.tmux_floats_only() {
+            return self.floats.panes().collect();
+        }
         let mut panes = self.layout.panes();
         if !self.floats.is_empty() {
             panes.extend(self.floats.panes());
@@ -192,17 +208,21 @@ impl Tab {
 
     /// Total number of panes (tiled + floating).
     pub(super) fn pane_count(&self) -> usize {
-        self.layout.pane_count() + self.floats.list.len()
+        if self.tmux_floats_only() {
+            self.floats.list.len()
+        } else {
+            self.layout.pane_count() + self.floats.list.len()
+        }
     }
 
     /// Whether `pane` is in this tab (tiled or floating), without allocating.
     pub(super) fn has_pane(&self, pane: PaneId) -> bool {
-        self.layout.any_pane(&|p| p == pane) || self.floats.contains(pane)
+        (!self.tmux_floats_only() && self.layout.any_pane(&|p| p == pane)) || self.floats.contains(pane)
     }
 
     /// Whether any pane (tiled or floating) satisfies `f`, without allocating.
     pub(super) fn any_pane(&self, f: &dyn Fn(PaneId) -> bool) -> bool {
-        self.layout.any_pane(f) || self.floats.list.iter().any(|fl| f(fl.pane))
+        (!self.tmux_floats_only() && self.layout.any_pane(f)) || self.floats.list.iter().any(|fl| f(fl.pane))
     }
 
     /// Puts `new` beside `target` in the layout: the one way a session joins an existing tab.

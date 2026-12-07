@@ -1100,6 +1100,7 @@ impl App {
     /// pane.
     pub(super) fn api_tab(&self, tab: &super::Tab, titles: bool) -> api_model::ApiTab {
         use alacritty_terminal::grid::Dimensions;
+        let area = self.pane_area_for(tab);
         let rects: std::collections::HashMap<_, _> = self.visible(tab).into_iter().collect();
         let session = |p: crate::layout::PaneId| api_model::ApiSession {
             id: p.to_string(),
@@ -1111,16 +1112,45 @@ impl App {
             }),
             title: if titles { self.session_title(p) } else { String::new() },
         };
-        let (root, minimized) = api_model::node_of(&tab.layout.tree(), tab.zoomed, &session);
+        let (root, minimized) = if tab.tmux_floats_only() {
+            (api_model::ApiNode::Split { vertical: true, children: Vec::new() }, Vec::new())
+        } else {
+            api_model::node_of(&tab.layout.tree(), tab.zoomed, &session)
+        };
+        let floating_panes: Vec<api_model::ApiSession> = tab
+            .floats
+            .list
+            .iter()
+            .map(|f| {
+                let full = self.float_rect(tab, f, area);
+                api_model::ApiSession {
+                    id: f.pane.to_string(),
+                    frame: Some((
+                        (full.x - area.x).round() as i32,
+                        (full.y - area.y).round() as i32,
+                        full.w.round() as i32,
+                        full.h.round() as i32,
+                    )),
+                    grid: self.panes.get(&f.pane).map(|pane| {
+                        let own = pane.own();
+                        let g = own.term().grid();
+                        (g.columns() as i32, g.screen_lines() as i32)
+                    }),
+                    title: if titles { self.session_title(f.pane) } else { String::new() },
+                }
+            })
+            .collect();
         let tmux = self.tmux_of(tab.focused()).and_then(|(gateway, _, window)| Some((self.tmux.get(&gateway)?.client.clone(), window)));
         api_model::ApiTab {
             id: tab.id,
             root,
-            active: tab.layout.panes().contains(&tab.focused()).then(|| tab.focused().to_string()),
+            active: tab.has_pane(tab.focused()).then(|| tab.focused().to_string()),
             tmux_window: tmux.as_ref().map_or_else(|| "-1".to_string(), |(_, w)| w.to_string()),
             tmux_connection: tmux.map(|(client, _)| client),
             minimized,
             group: tab.group.clone(),
+            floating_panes,
+            floating_panes_hidden: tab.floats.hidden,
         }
     }
 

@@ -66,7 +66,7 @@ impl App {
         let mut windows = Vec::new();
         for k in self.registry.order() {
             let (Some(guid), Some((tabs, _))) = (self.registry.guid(k), self.window_tabs(k)) else { continue };
-            windows.push((k, guid.to_string(), tabs.iter().map(|t| (t.id, t.layout.panes())).collect()));
+            windows.push((k, guid.to_string(), tabs.iter().map(|t| (t.id, t.all_panes())).collect()));
         }
         let active = self
             .last_window
@@ -74,7 +74,7 @@ impl App {
             .filter(|k| windows.iter().any(|(w, _, _)| w == k))
             .and_then(|k| self.window_tabs(k))
             .and_then(|(tabs, a)| tabs.get(a))
-            .filter(|t| t.layout.panes().contains(&t.focused()))
+            .filter(|t| t.has_pane(t.focused()))
             .map(|t| t.focused());
         Snapshot {
             windows,
@@ -344,7 +344,7 @@ impl App {
                     }
         if plan.select_session
             && let Some(pane) = plan.pane.filter(|p| self.enter_pane_window(*p)) {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.has_pane(pane)) {
                     // A maximized tab stays maximized, on the new session.
                     if t.zoomed.is_some() {
                         t.zoomed = Some(pane);
@@ -626,6 +626,9 @@ impl App {
         }
         if !self.layout_allowed(LayoutOp::Split) {
             return if self.tmux_of(target).is_some() { SplitResult::Tmux } else { SplitResult::Refused };
+        }
+        if self.tabs.iter().any(|t| t.floats.contains(target)) {
+            return SplitResult::Refused;
         }
         if self.tmux_split(target, axis == Axis::Row) {
             return SplitResult::Tmux;
@@ -1175,7 +1178,7 @@ impl App {
             self.active = crate::close_rules::active_after_close(self.active, at, self.tabs.len(), self.globals.bool("MoveLeftAfterClosingTab"));
             if self.tabs.is_empty() {
                 // The moving tab's browser views follow it before this window goes (N1).
-                self.browser_views_follow(&moving.layout.panes(), dest_id);
+                self.browser_views_follow(&moving.all_panes(), dest_id);
                 self.drop_current_window();
                 touched.retain(|k| *k != src);
             } else if !touched.contains(&src) {
@@ -1516,7 +1519,7 @@ impl App {
                 super::windows_ui::NewWindow::Tabs(ts) => ts.as_slice(),
                 _ => &[],
             })
-            .map(|t| (t.id, t.layout.panes()))
+            .map(|t| (t.id, t.all_panes()))
             .collect();
         let closing = api_misc::tabs_holding(&tabs, panes);
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.api_tmux_tabs).into_iter().partition(|(g, t, _)| *g == gw && closing.contains(t));
@@ -1545,12 +1548,28 @@ impl App {
         for w in waiting {
             self.api_tmux_answer(w, pb::TmuxResponse::default());
         }
-        // A script's run_tmux_command waiting on it fails.
+        // A script's run_tmux_command or create_floating_pane waiting on it fails.
         let mut calls: Vec<_> = self.script_tmux.keys().filter(|(g, _)| *g == gw).copied().collect();
         calls.sort();
         for k in calls {
             if let Some(token) = self.script_tmux.remove(&k) {
                 self.api_rpc_done.push_back((token, Err(crate::expr::Failure::plain(crate::builtin_fns::TMUX_ERROR))));
+            }
+        }
+        let mut float_reqs: Vec<_> = self.api_tmux_float_reqs.keys().filter(|(g, _)| *g == gw).copied().collect();
+        float_reqs.sort();
+        for k in float_reqs {
+            if let Some(token) = self.api_tmux_float_reqs.remove(&k) {
+                self.api_rpc_done.push_back((token, Err(crate::expr::Failure::plain("Could not create floating pane"))));
+            }
+        }
+        let mut float_panes: Vec<_> = self.api_tmux_float_panes.keys().filter(|(g, _)| *g == gw).copied().collect();
+        float_panes.sort();
+        for k in float_panes {
+            if let Some(tokens) = self.api_tmux_float_panes.remove(&k) {
+                for token in tokens {
+                    self.api_rpc_done.push_back((token, Err(crate::expr::Failure::plain("Could not create floating pane"))));
+                }
             }
         }
     }

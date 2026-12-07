@@ -53,7 +53,7 @@ const fn m(on: On, name: &'static str, args: &'static [(&'static str, Ty)], opti
 /// The ported built-ins (`BIF:164-183`, `PS:815`, `PTYTab.m:335`, and the objects'
 /// `objectMethodRegistry`). The session id default is `iTermVariableKeySessionID` ("id"),
 /// the tab id's `iTermVariableKeyTabID` ("id").
-static CATALOG: [Builtin; 36] = [
+static CATALOG: [Builtin; 40] = [
     f("add_clipping", &[("type", Ty::Str), ("title", Ty::Str), ("detail", Ty::Str)], &[], &[("session", "id")], Some("[add_clipping]")),
     f("archive_clippings", &[], &[], &[("session", "id")], Some("[archive_clippings]")),
     f("delete_clipping", &[("id", Ty::Str)], &[], &[("session", "id")], Some("[delete_clipping]")),
@@ -112,6 +112,10 @@ static CATALOG: [Builtin; 36] = [
     f("session_id_for_tmux_pane", &[("socket_path", Ty::Str), ("server_pid", Ty::Num), ("pane", Ty::Num), ("origin", Ty::Str)], &[], &[], None),
     f("set_tab_group_parent", &[("group_id", Ty::Str), ("parent_group_id", Ty::Str)], &[], &[], Some("[set_tab_group_parent]")),
     f("set_workgroup_member_variable", &[("session_id", Ty::Str), ("name", Ty::Str), ("variable", Ty::Str), ("json_value", Ty::Str)], &[], &[], Some("[set_workgroup_member_variable]")),
+    f("create_floating_pane", &[("tab_id", Ty::Str), ("profile", Ty::Str)], &["profile"], &[], Some("[create_floating_pane]")),
+    f("dock_floating_pane", &[("session", Ty::Str)], &[], &[], Some("[dock_floating_pane]")),
+    f("set_floating_pane_frame", &[("session", Ty::Str), ("x", Ty::Num), ("y", Ty::Num), ("width", Ty::Num), ("height", Ty::Num)], &[], &[], Some("[set_floating_pane_frame]")),
+    f("raise_floating_pane", &[("session", Ty::Str), ("to_front", Ty::Num)], &["to_front"], &[], Some("[raise_floating_pane]")),
     m(On::Session, "set_name", &[("name", Ty::Str)], &[], Some("[set_name]")),
     m(On::Session, "run_tmux_command", &[("command", Ty::Str)], &[], Some("[run_tmux_command]")),
     m(On::Session, "set_status_bar_component_unread_count", &[("identifier", Ty::Str), ("count", Ty::Num)], &[], Some("[set_status_bar_component_unread_count]")),
@@ -775,6 +779,10 @@ mod tests {
             "session_id_for_tmux_pane",
             "set_tab_group_parent",
             "set_workgroup_member_variable",
+            "create_floating_pane",
+            "dock_floating_pane",
+            "set_floating_pane_frame",
+            "raise_floating_pane",
         ]
         .into_iter()
         .map(|n| (On::Function, n))
@@ -1005,7 +1013,7 @@ mod tests {
         let b = find(On::Session, "iterm2.get_time_offset()").expect("get_time_offset");
         assert!(b.args.is_empty() && b.placeholder.is_none() && b.defaults.is_empty());
         assert!(find(On::Function, "iterm2.get_time_offset()").is_none(), "a session method");
-        assert_eq!(catalog().len(), 36);
+        assert_eq!(catalog().len(), 40);
     }
 
     #[test]
@@ -1045,5 +1053,17 @@ mod tests {
         assert!(include_str!("app/mod.rs").contains("if self.tmux.contains_key(&id) {\n            self.api_tmux_gone(id);"), "the gateway's own pane closing");
         let run = include_str!("app/builtin_ui.rs");
         assert!(run.contains("bf::tmux_command_refusal(gw.is_some(), can_answer)"));
+    }
+
+    #[test]
+    fn floating_pane_builtins_in_catalog() {
+        let create_req = find(On::Function, "iterm2.create_floating_pane(tab_id)").expect("profile optional");
+        let create_full = find(On::Function, "iterm2.create_floating_pane(tab_id,profile)").expect("profile accepted");
+        assert_eq!(create_req.name, create_full.name);
+        assert!(find(On::Function, "iterm2.dock_floating_pane(session)").is_some());
+        assert!(find(On::Function, "iterm2.set_floating_pane_frame(session,x,y,width,height)").is_some());
+        assert!(find(On::Function, "iterm2.raise_floating_pane(session)").is_some());
+        assert!(find(On::Function, "iterm2.raise_floating_pane(session,to_front)").is_some());
+        assert!(type_check(create_full, &args(&[("tab_id", json!("1")), ("profile", json!("Default"))])).is_ok());
     }
 }

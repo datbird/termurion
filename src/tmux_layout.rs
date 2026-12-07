@@ -5,12 +5,42 @@
 
 use std::collections::HashMap;
 
+use serde_json::{Map, Value};
+
 use crate::layout::{Axis, Layout, PaneId, Tree};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Node {
     Leaf { w: u32, h: u32, x: u32, y: u32, pane: Option<u32> },
     Split { axis: Axis, w: u32, h: u32, x: u32, y: u32, children: Vec<Node> },
+}
+
+/// A floating pane leaf parsed from a tmux JSON v2 layout (`z = 0` is frontmost).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FloatingLeaf {
+    pub w: u32,
+    pub h: u32,
+    pub x: i32,
+    pub y: i32,
+    pub pane: u32,
+    pub z: u32,
+}
+
+/// A parsed tmux layout: the tiled tree and floating panes ordered back-to-front (`z` descending).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Parsed {
+    pub root: Node,
+    pub floats: Vec<FloatingLeaf>,
+}
+
+/// Whether `layout` is in tmux's JSON v2 format (`refresh-client -f new-layouts`) rather than v1.
+pub fn is_json_layout(layout: &str) -> bool {
+    layout.starts_with('{')
+}
+
+/// Whether `node` holds no tiled panes (a floats-only tmux window).
+pub fn is_floats_only(node: &Node) -> bool {
+    matches!(node, Node::Split { children, .. } if children.is_empty())
 }
 
 impl Node {
@@ -48,8 +78,12 @@ fn header(s: &str) -> Option<([u32; 4], usize)> {
     Some((nums, i))
 }
 
-/// The layout, or None for a short or malformed one (iTerm2's parsedLayoutFromString).
-pub fn parse(layout: &str) -> Option<Node> {
+/// The layout (both tiled tree and floating panes), or None for a short or malformed one
+/// (`TmuxLayoutParser parsedLayoutFromString:` + `TmuxJSONLayoutParser`).
+pub fn parse_full(layout: &str) -> Option<Parsed> {
+    if is_json_layout(layout) {
+        return parse_json_v2(layout);
+    }
     if layout.len() <= 5 || !layout.is_char_boundary(5) {
         return None;
     }
@@ -58,7 +92,115 @@ pub fn parse(layout: &str) -> Option<Node> {
         // The root is always a split: a do-nothing one around a lone pane.
         tree = Node::Split { axis: Axis::Row, w, h, x, y, children: vec![tree] };
     }
-    Some(coalesce(tree))
+    Some(Parsed { root: coalesce(tree), floats: Vec::new() })
+}
+
+/// The tiled layout tree, or None for a short or malformed layout.
+pub fn parse(layout: &str) -> Option<Node> {
+    parse_full(layout).map(|p| p.root)
+}
+
+fn json_int(v: Option<&Value>) -> Option<i64> {
+    let v = v?;
+    if v.is_boolean() {
+        return None;
+    }
+    v.as_i64().or_else(|| {
+        let f = v.as_f64()?;
+        (f.is_finite() && f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64).then_some(f as i64)
+    })
+}
+
+fn json_dim(cell: &Map<String, Value>, key: &str) -> Option<u32> {
+    let n = json_int(cell.get(key))?;
+    u32::try_from(n).ok()
+}
+
+fn json_offset(cell: &Map<String, Value>, key: &str) -> Option<i32> {
+    let n = json_int(cell.get(key))?;
+    i32::try_from(n).ok()
+}
+
+fn json_pane_id(cell: &Map<String, Value>) -> Option<u32> {
+    let id = cell.get("I")?.as_str()?;
+    let rest = id.strip_prefix('%')?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    rest.parse().ok()
+}
+
+fn json_node(cell: &Map<String, Value>, floats: &mut Vec<FloatingLeaf>) -> Result<Option<Node>, ()> {
+    let kind = cell.get("t").and_then(Value::as_str).ok_or(())?;
+    match kind {
+        "p" => {
+            let pane = json_pane_id(cell).ok_or(())?;
+            let w = json_dim(cell, "w").ok_or(())?;
+            let h = json_dim(cell, "h").ok_or(())?;
+            let x = json_offset(cell, "x").ok_or(())?;
+            let y = json_offset(cell, "y").ok_or(())?;
+            if let Some(zv) = cell.get("z").filter(|v| !v.is_null()) {
+                let z = json_int(Some(zv)).and_then(|n| u32::try_from(n).ok()).ok_or(())?;
+                floats.push(FloatingLeaf { w, h, x, y, pane, z });
+                return Ok(None);
+            }
+            Ok(Some(Node::Leaf { w, h, x: x.max(0) as u32, y: y.max(0) as u32, pane: Some(pane) }))
+        }
+        "h" | "v" => {
+            let cells = cell.get("c").and_then(Value::as_array).filter(|c| !c.is_empty()).ok_or(())?;
+            let mut children = Vec::new();
+            for c in cells {
+                let obj = c.as_object().ok_or(())?;
+                if let Some(child) = json_node(obj, floats)? {
+                    children.push(child);
+                }
+            }
+            match children.len() {
+                0 => Ok(None),
+                1 => Ok(Some(children.pop().expect("len 1"))),
+                _ => {
+                    let axis = if kind == "h" { Axis::Row } else { Axis::Column };
+                    let gap = (children.len() as u32).saturating_sub(1);
+                    let w = json_dim(cell, "w").unwrap_or_else(|| {
+                        if axis == Axis::Row { children.iter().map(Node::w).sum::<u32>() + gap } else { children.iter().map(Node::w).max().unwrap_or(0) }
+                    });
+                    let h = json_dim(cell, "h").unwrap_or_else(|| {
+                        if axis == Axis::Column { children.iter().map(Node::h).sum::<u32>() + gap } else { children.iter().map(Node::h).max().unwrap_or(0) }
+                    });
+                    let x = json_offset(cell, "x").map_or(0, |v| v.max(0) as u32);
+                    let y = json_offset(cell, "y").map_or(0, |v| v.max(0) as u32);
+                    Ok(Some(Node::Split { axis, w, h, x, y, children }))
+                }
+            }
+        }
+        _ => Err(()),
+    }
+}
+
+/// Parses tmux's JSON v2 layout (`{"V":2,"L":{...}}`), extracting floating panes sorted
+/// back-to-front (`z` descending).
+fn parse_json_v2(layout: &str) -> Option<Parsed> {
+    let top: Value = serde_json::from_str(layout).ok()?;
+    let obj = top.as_object()?;
+    if json_int(obj.get("V")) != Some(2) {
+        return None;
+    }
+    let root_cell = obj.get("L")?.as_object()?;
+    let mut floats = Vec::new();
+    let tiled = json_node(root_cell, &mut floats).ok()?;
+    let root_is_floating = root_cell.get("z").is_some_and(|v| !v.is_null());
+    let (root_w, root_h) = if !root_is_floating {
+        (json_dim(root_cell, "w")?, json_dim(root_cell, "h")?)
+    } else {
+        (0, 0)
+    };
+    let root = match tiled {
+        Some(Node::Split { axis, x, y, children, .. }) => Node::Split { axis, w: root_w, h: root_h, x, y, children },
+        other => Node::Split { axis: Axis::Row, w: root_w, h: root_h, x: 0, y: 0, children: other.into_iter().collect() },
+    };
+    // Back to front: highest z first, z = 0 (frontmost) last.
+    floats.sort_by(|a, b| b.z.cmp(&a.z));
+    Some(Parsed { root: coalesce(root), floats })
 }
 
 fn parse_node(s: &str) -> Option<Node> {
@@ -354,12 +496,39 @@ pub fn panes(node: &Node) -> Vec<u32> {
     sizes(node).into_iter().map(|(p, _, _)| p).collect()
 }
 
-/// Each pane's size in cells.
+/// Every pane in `node` and `floats` (tiled panes first, then floating panes back-to-front).
+pub fn all_panes_of(node: &Node, floats: &[FloatingLeaf]) -> Vec<u32> {
+    let mut out = panes(node);
+    out.extend(floats.iter().map(|f| f.pane));
+    out
+}
+
+/// Each tiled pane's size in cells.
 pub fn sizes(node: &Node) -> Vec<(u32, u32, u32)> {
     match node {
         Node::Leaf { w, h, pane, .. } => vec![(pane.unwrap_or(0), *w, *h)],
         Node::Split { children, .. } => children.iter().flat_map(sizes).collect(),
     }
+}
+
+/// Each pane's size in cells across both tiled and floating panes.
+pub fn all_sizes_of(node: &Node, floats: &[FloatingLeaf]) -> Vec<(u32, u32, u32)> {
+    let mut out = sizes(node);
+    out.extend(floats.iter().map(|f| (f.pane, f.w, f.h)));
+    out
+}
+
+/// All tiled leaves with their `(pane, col, row, cols, rows)` in tmux's coordinates.
+pub fn tiled_leaves(node: &Node) -> Vec<(u32, i32, i32, u32, u32)> {
+    fn walk(n: &Node, out: &mut Vec<(u32, i32, i32, u32, u32)>) {
+        match n {
+            Node::Leaf { w, h, x, y, pane } => out.push((pane.unwrap_or(0), *x as i32, *y as i32, *w, *h)),
+            Node::Split { children, .. } => children.iter().for_each(|c| walk(c, out)),
+        }
+    }
+    let mut out = Vec::new();
+    walk(node, &mut out);
+    out
 }
 
 /// Termurion's layout: each n-ary split nests to the right, and each ratio is the first
@@ -589,5 +758,63 @@ mod tests {
         let each = |id: PaneId| if id == 1 { 12.0 } else { 30.0 };
         let both = Room { pane_room: &each, ..none };
         assert_eq!(pane_area(area, &node, &layout, &both).w, 810.0 + 42.0, "each pane gives up its own");
+    }
+
+    #[test]
+    fn json_v2_layouts_parse_tiled_and_floating_panes() {
+        let json = r#"{"V":2,"L":{"t":"h","w":120,"h":40,"x":0,"y":0,"c":[{"t":"p","w":60,"h":40,"x":0,"y":0,"i":0,"I":"%0"},{"t":"p","w":59,"h":40,"x":61,"y":0,"i":1,"I":"%1"},{"t":"p","w":40,"h":12,"x":10,"y":5,"a":true,"i":2,"z":0,"I":"%2"},{"t":"p","w":30,"h":10,"x":-2,"y":3,"i":3,"z":2,"I":"%3"}]}}"#;
+        assert!(is_json_layout(json));
+        assert!(!is_json_layout(TWO_SPLITS));
+        let parsed = parse_full(json).expect("valid v2 layout");
+        assert_eq!(panes(&parsed.root), vec![0, 1]);
+        assert!(!is_floats_only(&parsed.root));
+        assert_eq!(
+            parsed.floats,
+            vec![
+                FloatingLeaf { w: 30, h: 10, x: -2, y: 3, pane: 3, z: 2 },
+                FloatingLeaf { w: 40, h: 12, x: 10, y: 5, pane: 2, z: 0 },
+            ],
+            "sorted back-to-front (highest z first, z=0 last)"
+        );
+        assert_eq!(all_panes_of(&parsed.root, &parsed.floats), vec![0, 1, 3, 2]);
+        assert_eq!(all_sizes_of(&parsed.root, &parsed.floats), vec![(0, 60, 40), (1, 59, 40), (3, 30, 10), (2, 40, 12)]);
+
+        // A container with one tiled child + one float unwraps to a root split around that one pane.
+        let one_tiled = r#"{"V":2,"L":{"t":"h","w":100,"h":30,"x":0,"y":0,"c":[{"t":"p","w":100,"h":30,"x":0,"y":0,"I":"%5"},{"t":"p","w":20,"h":8,"x":4,"y":2,"z":0,"I":"%6"}]}}"#;
+        let parsed_one = parse_full(one_tiled).unwrap();
+        assert_eq!(panes(&parsed_one.root), vec![5]);
+        assert_eq!(parsed_one.floats.len(), 1);
+        assert_eq!(parsed_one.floats[0].pane, 6);
+
+        // Floats-only container gives a root split with empty children and keeps window size.
+        let floats_only = r#"{"V":2,"L":{"t":"h","w":120,"h":40,"x":0,"y":0,"c":[{"t":"p","w":50,"h":15,"x":10,"y":5,"z":0,"I":"%4"}]}}"#;
+        let parsed_fo = parse_full(floats_only).unwrap();
+        assert!(is_floats_only(&parsed_fo.root));
+        assert_eq!((parsed_fo.root.w(), parsed_fo.root.h()), (120, 40));
+        assert_eq!(parsed_fo.floats, vec![FloatingLeaf { w: 50, h: 15, x: 10, y: 5, pane: 4, z: 0 }]);
+
+        // A floating root cell produces an empty tiled tree and 0x0 root dimensions.
+        let floating_root = r#"{"V":2,"L":{"t":"p","w":40,"h":12,"x":3,"y":2,"z":0,"I":"%8"}}"#;
+        let parsed_fr = parse_full(floating_root).unwrap();
+        assert!(is_floats_only(&parsed_fr.root));
+        assert_eq!((parsed_fr.root.w(), parsed_fr.root.h()), (0, 0));
+        assert_eq!(parsed_fr.floats, vec![FloatingLeaf { w: 40, h: 12, x: 3, y: 2, pane: 8, z: 0 }]);
+
+        // 0x0 cell is accepted without aborting.
+        let zero_cell = r#"{"V":2,"L":{"t":"p","w":0,"h":0,"x":0,"y":0,"I":"%0"}}"#;
+        assert!(parse_full(zero_cell).is_some());
+
+        // Malformed inputs return None.
+        for bad in [
+            r#"{"V":1,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"I":"%0"}}"#,
+            r#"{"V":true,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"I":"%0"}}"#,
+            r#"{"V":2,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"z":-1,"I":"%0"}}"#,
+            r#"{"V":2,"L":{"t":"p","w":80,"h":24,"x":0,"y":0,"I":"0"}}"#,
+            r#"{"V":2,"L":{"t":"h","w":80,"h":24,"x":0,"y":0,"c":[]}}"#,
+            r#"{"V":2,"L":{"t":"x","w":80,"h":24,"x":0,"y":0}}"#,
+            "{not json",
+        ] {
+            assert_eq!(parse_full(bad), None, "{bad}");
+        }
     }
 }

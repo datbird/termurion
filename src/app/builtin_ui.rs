@@ -439,8 +439,215 @@ impl App {
                 }
                 HostOutcome::Done(Value::Null)
             }
+            "create_floating_pane" => self.builtin_create_floating_pane(args),
+            "dock_floating_pane" => self.builtin_dock_floating_pane(args),
+            "set_floating_pane_frame" => self.builtin_set_floating_pane_frame(args),
+            "raise_floating_pane" => self.builtin_raise_floating_pane(args),
             _ => HostOutcome::Done(Value::Null),
         }
+    }
+
+    fn builtin_create_floating_pane(&mut self, args: &BTreeMap<String, Value>) -> HostOutcome {
+        let Some(tab_id_text) = args.get("tab_id").and_then(id_text) else {
+            return failed("No such tab");
+        };
+        let ids = self.api_ids();
+        let Some(tab_id) = ids.tab_by_id(&tab_id_text) else {
+            return failed("No such tab");
+        };
+        let Some(k) = ids.tab_window(tab_id) else {
+            return failed("No such tab");
+        };
+        let back = self.current_window();
+        if !self.window_id_of_key(k).is_some_and(|w| self.enter(w)) {
+            return failed("No such tab");
+        }
+        let restore = |app: &mut App| {
+            if let Some(b) = back {
+                app.enter(b);
+            }
+        };
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            restore(self);
+            return failed("No such tab");
+        };
+        if !self.can_create_floating_pane_in(tab_idx) {
+            restore(self);
+            return failed("Can't add a floating pane to this tab now");
+        }
+        let guid = if let Some(name) = str_arg(args, "profile") {
+            let Some(p) = self.store.profiles.iter().find(|p| p.name() == name) else {
+                restore(self);
+                return failed("No such profile");
+            };
+            p.guid()
+        } else {
+            self.store.default_guid.clone()
+        };
+        let is_tmux = self.tabs[tab_idx].is_tmux_tab() || self.tabs[tab_idx].any_pane(&|p| self.tmux_of(p).is_some());
+        if is_tmux {
+            let started = self.start_tmux_floating_pane_in(tab_idx);
+            restore(self);
+            let Some((gw, tag)) = started else {
+                return failed("Failed to create the floating pane");
+            };
+            let token = self.builtin_token();
+            self.api_tmux_float_reqs.insert((gw, tag), token);
+            return HostOutcome::Started(token);
+        }
+        let created = self.new_floating_pane_in(tab_idx, Some(&guid), false);
+        restore(self);
+        match created {
+            Some(id) => HostOutcome::Done(Value::String(id.to_string())),
+            None => failed("Failed to create the floating pane"),
+        }
+    }
+
+    pub(super) fn api_tmux_new_floating_pane_reply(&mut self, gw: PaneId, tag: crate::tmux_gateway::Tag, pane: Option<u32>) {
+        let Some(token) = self.api_tmux_float_reqs.remove(&(gw, tag)) else {
+            return;
+        };
+        let Some(wp) = pane else {
+            self.api_rpc_done.push_back((token, Err(Failure::plain("Failed to create the floating pane"))));
+            return;
+        };
+        if let Some(id) = self.tmux.get(&gw).and_then(|t| t.panes.get(&wp)).map(|(id, _)| *id).filter(|id| self.panes.contains_key(id)) {
+            self.api_rpc_done.push_back((token, Ok(Value::String(id.to_string()))));
+        } else {
+            self.api_tmux_float_panes.entry((gw, wp)).or_default().push(token);
+        }
+    }
+
+    pub(super) fn api_tmux_complete_floating_panes(&mut self, gw: PaneId, added: &[crate::tmux_controller::PaneOpen]) {
+        for p in added {
+            if let Some(tokens) = self.api_tmux_float_panes.remove(&(gw, p.pane)) {
+                let res = match self.tmux.get(&gw).and_then(|t| t.panes.get(&p.pane)).map(|(id, _)| *id).filter(|id| self.panes.contains_key(id)) {
+                    Some(id) => Ok(Value::String(id.to_string())),
+                    None => Err(Failure::plain("Failed to create the floating pane")),
+                };
+                for token in tokens {
+                    self.api_rpc_done.push_back((token, res.clone()));
+                }
+            }
+        }
+    }
+
+    fn builtin_dock_floating_pane(&mut self, args: &BTreeMap<String, Value>) -> HostOutcome {
+        let pane = match self.session_arg(args, "session", true) {
+            Ok(p) => p,
+            Err(why) => return failed(why),
+        };
+        let back = self.current_window();
+        if !self.enter_pane_window(pane) {
+            return failed(bf::NO_SUCH_SESSION);
+        }
+        let restore = |app: &mut App| {
+            if let Some(b) = back {
+                app.enter(b);
+            }
+        };
+        if !self.tabs.iter().any(|t| t.floats.contains(pane)) {
+            restore(self);
+            return failed("The session is not in a floating pane");
+        }
+        if !self.dock_floating_pane(pane) {
+            restore(self);
+            return failed("Can't dock this floating pane now");
+        }
+        restore(self);
+        HostOutcome::Done(Value::Null)
+    }
+
+    fn builtin_set_floating_pane_frame(&mut self, args: &BTreeMap<String, Value>) -> HostOutcome {
+        let pane = match self.session_arg(args, "session", true) {
+            Ok(p) => p,
+            Err(why) => return failed(why),
+        };
+        let (Some(x), Some(y), Some(width), Some(height)) = (num_arg(args, "x"), num_arg(args, "y"), num_arg(args, "width"), num_arg(args, "height")) else {
+            return failed("Invalid frame");
+        };
+        if ![x, y, width, height].iter().all(|v| v.is_finite()) {
+            return failed("Invalid frame");
+        }
+        let back = self.current_window();
+        if !self.enter_pane_window(pane) {
+            return failed(bf::NO_SUCH_SESSION);
+        }
+        let restore = |app: &mut App| {
+            if let Some(b) = back {
+                app.enter(b);
+            }
+        };
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.floats.contains(pane)) else {
+            restore(self);
+            return failed("The session is not in a floating pane");
+        };
+        if !self.float_can_resize(pane) {
+            restore(self);
+            return failed("Can't move or resize this floating pane now");
+        }
+        let area = self.pane_area_for(&self.tabs[tab_idx]);
+        let Some(metrics) = self.tabs[tab_idx].floats.get(pane).map(|f| self.float_metrics(&self.tabs[tab_idx], f)) else {
+            restore(self);
+            return failed("The session is not in a floating pane");
+        };
+        if let Some((gw, wp, _)) = self.tmux_of(pane) {
+            let f = self.tabs[tab_idx].floats.get(pane).unwrap().clone();
+            let current = self.float_rect(&self.tabs[tab_idx], &f, area);
+            let grid = metrics.grid_fitting(width.max(0.0) as f32, height.max(0.0) as f32);
+            let dx = ((x - (current.x - area.x) as f64) / (metrics.cell.0.max(1.0) as f64)).round() as i32;
+            let dy = ((y - (current.y - area.y) as f64) / (metrics.cell.1.max(1.0) as f64)).round() as i32;
+            let dw = grid.0.max(1) as i32 - f.frame.cols as i32;
+            let dh = grid.1.max(1) as i32 - f.frame.rows as i32;
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.ctl.resize_floating_pane(wp, dx, dy, dw, dh, &mut t.gw);
+            }
+            self.tmux_flush(gw);
+            restore(self);
+            return HostOutcome::Done(Value::Null);
+        }
+        let fit = metrics.grid_fitting(width.max(0.0) as f32, height.max(0.0) as f32);
+        let max_g = metrics.maximum_grid(area.w, area.h);
+        let (cols, rows) = crate::floating::Metrics::clamp_grid(fit.0, fit.1, (crate::floating::MIN_COLS, crate::floating::MIN_ROWS), max_g);
+        let (w_px, h_px) = metrics.frame_size(cols, rows);
+        let (cx, cy) = crate::floating::clamp_origin(x as f32, y as f32, w_px, h_px, area.w, area.h);
+        if let Some(f) = self.tabs[tab_idx].floats.get_mut(pane) {
+            f.maximized = None;
+            f.frame = crate::floating::CellRect::new(cx, cy, cols, rows);
+            f.anchored = crate::floating::anchored_edges(cx, cy, w_px, h_px, area.w, area.h);
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        self.refresh_route();
+        self.relayout();
+        self.redraw();
+        restore(self);
+        HostOutcome::Done(Value::Null)
+    }
+
+    fn builtin_raise_floating_pane(&mut self, args: &BTreeMap<String, Value>) -> HostOutcome {
+        let pane = match self.session_arg(args, "session", true) {
+            Ok(p) => p,
+            Err(why) => return failed(why),
+        };
+        let to_front = args.get("to_front").and_then(|v| v.as_bool().or_else(|| v.as_f64().map(|f| f != 0.0))).unwrap_or(true);
+        let back = self.current_window();
+        if !self.enter_pane_window(pane) {
+            return failed(bf::NO_SUCH_SESSION);
+        }
+        let restore = |app: &mut App| {
+            if let Some(b) = back {
+                app.enter(b);
+            }
+        };
+        if !self.tabs.iter().any(|t| t.floats.contains(pane)) {
+            restore(self);
+            return failed("The session is not in a floating pane");
+        }
+        self.raise_float(pane, to_front);
+        restore(self);
+        HostOutcome::Done(Value::Null)
     }
 
     /// `move_session` (`vertical`, `before`) and `move_session_beside` (`side`): the session goes
@@ -577,9 +784,13 @@ impl App {
         if !self.enter_pane_window(pane) {
             return;
         }
-        if let Some(i) = self.tabs.iter().position(|t| t.layout.panes().contains(&pane)) {
+        let is_tmux = self.tmux_of(pane).is_some();
+        if let Some(i) = self.tabs.iter().position(|t| t.has_pane(pane)) {
             self.select_tab(i);
             let t = &mut self.tabs[i];
+            if t.floats.contains(pane) && !is_tmux {
+                t.floats.bring_to_front(pane);
+            }
             // A maximized tab stays maximized, on this session.
             if t.zoomed.is_some() {
                 t.zoomed = Some(pane);

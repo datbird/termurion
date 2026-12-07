@@ -1003,7 +1003,8 @@ impl App {
         let can_new_float = self.can_create_floating_pane();
         let focused = self.focused_id();
         let active_is_float = self.tabs.get(self.active).is_some_and(|t| t.floats.contains(t.focused()));
-        let active_tmux = focused.is_some_and(|id| self.tmux.contains_key(&id)) || !self.native_split_allowed();
+        let active_tmux = focused.is_some_and(|id| self.tmux_of(id).is_some() || self.tmux.contains_key(&id)) || !self.native_split_allowed();
+        let tmux_allows_float = focused.is_some_and(|id| self.tmux_allows_float_ops(id));
         let can_float_tiled = focused.is_some_and(|id| self.can_float_tiled_pane(id));
         let can_dock = focused.is_some_and(|id| self.can_dock_floating_pane(id));
         let can_select_next = self.next_floating_pane().is_some();
@@ -1100,7 +1101,7 @@ impl App {
         if let Some(item) = &bar.float_items.move_to_float {
             item.set_enabled(can_float_tiled);
         }
-        let can_zorder = active_is_float && !active_tmux;
+        let can_zorder = active_is_float && (!active_tmux || tmux_allows_float);
         if let Some(item) = &bar.float_items.bring_to_front {
             item.set_enabled(can_zorder);
         }
@@ -1860,13 +1861,17 @@ impl App {
     /// Each shown pane's terminal rectangle (Clippings and the inline chat take the right of it).
     pub(super) fn visible(&self, tab: &Tab) -> Vec<(PaneId, Rect)> {
         let area = self.pane_area_for(tab);
-        let mut out: Vec<(PaneId, Rect)> = crate::layout::only_live(visible_rects(&tab.layout, tab.zoomed, area, self.gap()), |id| self.panes.contains_key(&id))
-            .into_iter()
-            .map(|(id, r)| (id, self.gutter_split(id, self.pane_bar_split(tab, id, r).0).0))
-            .collect();
+        let mut out: Vec<(PaneId, Rect)> = if tab.tmux_floats_only() || tab.zoomed.is_some_and(|z| tab.floats.contains(z)) {
+            Vec::new()
+        } else {
+            crate::layout::only_live(visible_rects(&tab.layout, tab.zoomed, area, self.gap()), |id| self.panes.contains_key(&id))
+                .into_iter()
+                .map(|(id, r)| (id, self.gutter_split(id, self.pane_bar_split(tab, id, r).0).0))
+                .collect()
+        };
         if self.floats_visible(tab) {
             for f in &tab.floats.list {
-                if self.panes.contains_key(&f.pane) {
+                if !f.hidden_by_tmux && self.panes.contains_key(&f.pane) {
                     let full = self.float_rect(tab, f, area);
                     let inner = self.float_inner_rect(full);
                     let rect = self.gutter_split(f.pane, self.pane_bar_split(tab, f.pane, inner).0).0;

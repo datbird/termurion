@@ -55,6 +55,34 @@ pub fn native_split_allowed(current_tab_is_tmux: bool) -> bool {
     !current_tab_is_tmux
 }
 
+/// Whether a session Termurion runs itself (a shell, command, or web page) may be installed into
+/// the current tab as a floating pane (`PseudoTerminal canInstallNativeFloatingPaneWhenFloatsAllowed:currentTabIsTmux:`,
+/// iTerm2 `eb7f13278`). A tmux tab's panes belong to tmux even when its server supports floats.
+pub fn can_install_native_floating_pane(floats_allowed: bool, current_tab_is_tmux: bool) -> bool {
+    floats_allowed && !current_tab_is_tmux
+}
+
+/// The tmux pane id a session stands for in a tmux layout: its own, or for a filtered pane's
+/// synthetic stand-in, its live session's pane (`PTYTab tmuxLayoutPaneForSession:`, iTerm2
+/// `5496b9a85`). `None` when not a tmux pane (a native session's uninitialized pane id reads as 0,
+/// which must never take tmux pane `%0`'s slot).
+pub fn tmux_layout_pane(is_tmux: bool, own_pane: u32, live: Option<(bool, u32)>) -> Option<u32> {
+    match live {
+        Some((live_tmux, live_pane)) => live_tmux.then_some(live_pane),
+        None => is_tmux.then_some(own_pane),
+    }
+}
+
+/// Finds the session in `sessions` that displays tmux pane `wp` (`PTYTab sessionShowingTmuxPane:amongSessions:`,
+/// iTerm2 `9dc7d14af`), matching via `tmux_layout_pane`.
+pub fn session_showing_tmux_pane<'a, T>(
+    wp: u32,
+    sessions: &'a [T],
+    pane_of: impl Fn(&T) -> Option<u32>,
+) -> Option<&'a T> {
+    sessions.iter().find(|s| pane_of(s) == Some(wp))
+}
+
 /// The height sent for the client: tmux 2.9 and 2.9a count the status bar inside it.
 pub fn client_height(h: u32, status_bar: bool, version: Option<f64>) -> u32 {
     let buggy = version.is_some_and(|v| v == 2.9 || v == 2.91);
@@ -525,5 +553,38 @@ mod tests {
         assert!(should_apply_saved_origin(false));
         let ui = include_str!("app/tmux_tabs_ui.rs");
         assert!(ui.contains("should_apply_saved_origin(self.hotkey.is_some())"));
+    }
+
+    #[test]
+    fn a_native_session_never_floats_in_a_tmux_tab() {
+        assert!(can_install_native_floating_pane(true, false));
+        assert!(!can_install_native_floating_pane(true, true), "tmux 3.8+ supports floats, but only tmux's own");
+        assert!(!can_install_native_floating_pane(false, true));
+        assert!(!can_install_native_floating_pane(false, false));
+
+        // A native session whose pane id defaults to 0 must never match tmux pane 0.
+        assert_eq!(tmux_layout_pane(false, 0, None), None);
+        assert_eq!(tmux_layout_pane(true, 0, None), Some(0));
+        // Native session listed before %0 is ignored; %0 still resolves to %0.
+        let sessions = [(10u64, false, 0u32, None), (11, true, 0, None), (12, true, 1, None)];
+        let found = session_showing_tmux_pane(0, &sessions, |s| tmux_layout_pane(s.1, s.2, s.3));
+        assert_eq!(found.map(|s| s.0), Some(11));
+        assert_eq!(session_showing_tmux_pane(0, &[sessions[0]], |s| tmux_layout_pane(s.1, s.2, s.3)), None);
+        // open_file_ui and browser_app refuse native floats in a tmux tab.
+        assert!(include_str!("app/open_file_ui.rs").contains("can_install_native_floating_pane()"));
+        assert!(include_str!("app/browser_app.rs").contains("can_install_native_floating_pane()"));
+    }
+
+    #[test]
+    fn a_float_over_pane_0_stays_put_with_a_filter() {
+        // Synthetic stand-in for tmux pane 1 (own pane id 0, live is (true, 1)) listed before real %0.
+        let pane0 = (100u64, true, 0u32, None);
+        let stand_in_for_1 = (101u64, false, 0u32, Some((true, 1u32)));
+        let stand_in_for_native = (102u64, false, 0u32, Some((false, 0u32)));
+        let tiled = [stand_in_for_native, stand_in_for_1, pane0];
+        let pane_of = |s: &(u64, bool, u32, Option<(bool, u32)>)| tmux_layout_pane(s.1, s.2, s.3);
+        assert_eq!(session_showing_tmux_pane(0, &tiled, pane_of).map(|s| s.0), Some(100));
+        assert_eq!(session_showing_tmux_pane(1, &tiled, pane_of).map(|s| s.0), Some(101));
+        assert_eq!(session_showing_tmux_pane(2, &tiled, pane_of), None);
     }
 }

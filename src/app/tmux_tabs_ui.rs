@@ -26,12 +26,27 @@ impl App {
     /// Applies the controller's actions for the gateway `gw`. False when tmux mode ended.
     pub(super) fn tmux_actions(&mut self, gw: PaneId, actions: Vec<Action>, event_loop: &ActiveEventLoop) -> bool {
         // Output and status lines change no pane or tab: no relayout for them.
-        let changes = actions.iter().any(|a| !matches!(a, Action::Output(..) | Action::StatusLine { .. } | Action::NewWindowReply { .. } | Action::Abandoned(..) | Action::PanePid { .. } | Action::Refused(_)));
+        let changes = actions.iter().any(|a| !matches!(a, Action::Output(..) | Action::StatusLine { .. } | Action::NewWindowReply { .. } | Action::NewFloatingPaneReply { .. } | Action::Abandoned(..) | Action::PanePid { .. } | Action::Refused(_)));
         let has_relayout = actions.iter().any(|a| matches!(a, Action::Relayout { .. }));
         for a in actions {
             match a {
-                Action::Open { window, node, panes, place, background, initial } => self.tmux_open(gw, window, node, panes, place, background, initial),
+                Action::Open { window, node, floats, visible_floats, panes, place, background, initial } => {
+                    self.tmux_open(gw, window, node, floats, visible_floats, panes, place, background, initial);
+                }
                 Action::NewWindowReply { tag, window } => self.api_tmux_new_window_reply(gw, tag, window),
+                Action::NewFloatingPaneReply { tag, pane } => self.api_tmux_new_floating_pane_reply(gw, tag, pane),
+                Action::PaneBorderChanged { pane, borderless, .. } => {
+                    if let Some(id) = self.tmux.get(&gw).and_then(|t| t.panes.get(&pane)).map(|(id, _)| *id) {
+                        self.with_tab_of(id, |t| {
+                            if let Some(f) = t.floats.get_mut(id) {
+                                f.title_bar = !borderless;
+                            }
+                        });
+                        if let Some(g) = self.gpu.as_mut() {
+                            g.scene.invalidate();
+                        }
+                    }
+                }
                 // %paste-buffer-changed: mirrored with TmuxSyncClipboard, else offered once.
                 Action::PasteBuffer(name) => {
                     if self.globals.bool("TmuxSyncClipboard") {
@@ -96,13 +111,8 @@ impl App {
                     }
                     self.tmux_settle_restored_groups(gw);
                 }
-                Action::Relayout { window, node, added, removed, kept, zoomed, zoom } => {
-                    let first = kept.first().copied();
-                    self.tmux_relayout(gw, window, node, added, removed, kept, zoom, event_loop);
-                    // tmux's zoom shows as Maximize Active Pane.
-                    if let (Some(z), Some(id)) = (zoomed, first.and_then(|p| self.tmux.get(&gw).and_then(|t| t.panes.get(&p)).map(|(id, _)| *id))) {
-                        self.with_tab_of(id, |t| t.zoomed = if z { Some(t.focused()) } else { None });
-                    }
+                Action::Relayout { window, node, floats, visible_floats, added, removed, kept, zoomed, zoom } => {
+                    self.tmux_relayout(gw, window, node, floats, visible_floats, added, removed, kept, zoomed, zoom, event_loop);
                 }
                 // Closed while still opening: a waiting CreateWindow gets no tab ("0").
                 Action::Abandoned(window) => self.api_tmux_window_opened(gw, window, None),
@@ -264,7 +274,7 @@ impl App {
                             // would go to that session, maybe on another host.
                             let selected = self.tabs.get(self.active).and_then(|t| self.tmux_of(t.focused())).map(|(g, _, _)| g);
                             if crate::tmux_windows::select_follows_tmux(selected, gw)
-                                && let Some(i) = self.tabs.iter().position(|t| t.layout.panes().contains(&first)) {
+                                && let Some(i) = self.tabs.iter().position(|t| t.has_pane(first)) {
                                     self.select_tab(i);
                                 }
                         }
@@ -542,7 +552,7 @@ impl App {
 
     /// Whether a session Termurion runs itself may join the current tab as a split pane: not a tmux tab.
     pub(super) fn native_split_allowed(&self) -> bool {
-        let tmux_tab = self.tabs.get(self.active).is_some_and(|t| t.layout.panes().iter().any(|p| self.tmux_of(*p).is_some()));
+        let tmux_tab = self.tabs.get(self.active).is_some_and(|t| t.any_pane(&|p| self.tmux_of(p).is_some()) || t.is_tmux_tab());
         crate::tmux_windows::native_split_allowed(tmux_tab)
     }
 
@@ -804,13 +814,13 @@ impl App {
                 windows_ui::NewWindow::Tabs(ts) => ts.as_mut_slice(),
                 _ => &mut [],
             };
-            if let Some(t) = tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
+            if let Some(t) = tabs.iter_mut().find(|t| t.has_pane(pane)) {
                 f(t);
                 return;
             }
         }
         if self.enter_pane_window(pane)
-            && let Some(t) = self.tabs.iter_mut().find(|t| t.layout.panes().contains(&pane)) {
+            && let Some(t) = self.tabs.iter_mut().find(|t| t.has_pane(pane)) {
                 f(t);
             }
     }
@@ -887,22 +897,48 @@ impl App {
         id
     }
 
-    fn tmux_open(&mut self, gw: PaneId, window: Window, node: Node, panes: Vec<PaneOpen>, place: Place, background: bool, initial: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn tmux_open(
+        &mut self,
+        gw: PaneId,
+        window: Window,
+        node: Node,
+        floats: Vec<crate::tmux_layout::FloatingLeaf>,
+        visible_floats: Option<Vec<crate::tmux_layout::FloatingLeaf>>,
+        panes: Vec<PaneOpen>,
+        place: Place,
+        background: bool,
+        initial: bool,
+    ) {
         let window_id = window.id;
+        let window_zoomed = window.zoomed();
         let mut ids = HashMap::new();
         for p in &panes {
             ids.insert(p.pane, self.tmux_pane(gw, window.id, p));
         }
-        let Some(layout) = tmux_layout::to_layout(&node, &ids) else {
-            // iTerm2's opener completes even so: a waiting CreateWindow gets no tab ("0").
-            return self.api_tmux_window_opened(gw, window_id, None);
-        };
         // The window opens on the pane tmux has active, else its first.
         let first = panes.iter().find(|p| p.active).or(panes.first()).map_or(0, |p| p.pane);
         let focused = ids.get(&first).copied().unwrap_or(0);
+        let floats_only = tmux_layout::is_floats_only(&node);
+        let layout = if floats_only {
+            if floats.is_empty() {
+                return self.api_tmux_window_opened(gw, window_id, None);
+            }
+            Layout::new(focused)
+        } else {
+            let Some(layout) = tmux_layout::to_layout(&node, &ids) else {
+                // iTerm2's opener completes even so: a waiting CreateWindow gets no tab ("0").
+                return self.api_tmux_window_opened(gw, window_id, None);
+            };
+            layout
+        };
         let mut tab = Tab::new(self.next_tab_id, layout, focused);
         tab.title = Some(self.tmux_title(&window.name));
         tab.tmux_node = Some(node.clone());
+        if window_zoomed {
+            tab.zoomed = Some(focused);
+        }
+        self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), window_zoomed);
         if let Some(t) = self.tmux.get_mut(&gw) {
             t.window_names.insert(window.id, window.name.clone());
         }
@@ -972,7 +1008,7 @@ impl App {
                 self.windows.parked().find(|(x, _)| **x == k).and_then(|(_, s)| s.tabs.first().map(|t| t.focused()))
             }
         });
-        let others_here = |app: &App| app.tabs.iter().flat_map(|t| t.layout.panes()).any(|id| app.panes.get(&id).and_then(|p| p.tmux_io()).is_some_and(|io| io.gateway != gw));
+        let others_here = |app: &App| app.tabs.iter().flat_map(|t| t.all_panes()).any(|id| app.panes.get(&id).and_then(|p| p.tmux_io()).is_some_and(|io| io.gateway != gw));
         let target = match place {
             Place::WithSibling(w) => self.tmux_window_panes(gw, w).into_iter().find(|id| !ids.values().any(|x| x == id)),
             Place::GatewayWindow => Some(gw),
@@ -1001,10 +1037,10 @@ impl App {
             }
             // The sibling's window is still waiting to open (every window of one attach
             // arrives in one read): the tab joins it there.
-            Some(anchor) if self.pending_windows.iter().any(|w| matches!(w, windows_ui::NewWindow::Tabs(ts) if ts.iter().any(|t| t.layout.panes().contains(&anchor)))) => {
+            Some(anchor) if self.pending_windows.iter().any(|w| matches!(w, windows_ui::NewWindow::Tabs(ts) if ts.iter().any(|t| t.has_pane(anchor)))) => {
                 for w in self.pending_windows.iter_mut() {
                     if let windows_ui::NewWindow::Tabs(ts) = w
-                        && ts.iter().any(|t| t.layout.panes().contains(&anchor)) {
+                        && ts.iter().any(|t| t.has_pane(anchor)) {
                             ts.push(tab);
                             break;
                         }
@@ -1027,8 +1063,58 @@ impl App {
         self.api_tmux_window_opened(gw, window_id, Some(tab_id));
     }
 
+    fn reconcile_tmux_floats(
+        &self,
+        gw: PaneId,
+        tab: &mut Tab,
+        floats: &[crate::tmux_layout::FloatingLeaf],
+        visible_floats: Option<&[crate::tmux_layout::FloatingLeaf]>,
+        zoomed: bool,
+    ) {
+        let mut next = Vec::with_capacity(floats.len());
+        for fl in floats {
+            let Some(id) = self.tmux.get(&gw).and_then(|t| t.panes.get(&fl.pane)).map(|(id, _)| *id) else {
+                continue;
+            };
+            let borderless = self.tmux.get(&gw).is_some_and(|t| t.ctl.pane_is_borderless(fl.pane));
+            let hidden_by_tmux = zoomed && visible_floats.is_some_and(|vis| !vis.iter().any(|v| v.pane == fl.pane));
+            let mut f = tab.floats.get(id).cloned().unwrap_or_else(|| {
+                crate::floating::Float::new(
+                    id,
+                    crate::floating::CellRect {
+                        x: 0.0,
+                        y: 0.0,
+                        cols: fl.w.clamp(1, u16::MAX as u32) as u16,
+                        rows: fl.h.clamp(1, u16::MAX as u32) as u16,
+                    },
+                )
+            });
+            f.tmux_owned = true;
+            f.title_bar = !borderless;
+            f.hidden_by_tmux = hidden_by_tmux;
+            f.frame.cols = fl.w.clamp(1, u16::MAX as u32) as u16;
+            f.frame.rows = fl.h.clamp(1, u16::MAX as u32) as u16;
+            next.push(f);
+        }
+        tab.tmux_floats = floats.to_vec();
+        tab.floats.list = next;
+    }
+
     #[allow(clippy::too_many_arguments)]
-    fn tmux_relayout(&mut self, gw: PaneId, window: u32, node: Node, added: Vec<PaneOpen>, removed: Vec<u32>, kept: Vec<u32>, zoom: Option<(u32, u32, u32)>, event_loop: &ActiveEventLoop) {
+    fn tmux_relayout(
+        &mut self,
+        gw: PaneId,
+        window: u32,
+        node: Node,
+        floats: Vec<crate::tmux_layout::FloatingLeaf>,
+        visible_floats: Option<Vec<crate::tmux_layout::FloatingLeaf>>,
+        added: Vec<PaneOpen>,
+        removed: Vec<u32>,
+        kept: Vec<u32>,
+        zoomed: Option<bool>,
+        zoom: Option<(u32, u32, u32)>,
+        event_loop: &ActiveEventLoop,
+    ) {
         let termurion = |app: &App, p: u32| app.tmux.get(&gw).and_then(|t| t.panes.get(&p)).map(|(id, _)| *id).filter(|id| app.panes.contains_key(id));
         let gone: Vec<PaneId> = removed.iter().filter_map(|p| termurion(self, *p)).collect();
         // The tab is found through a pane it already shows, first in layout order.
@@ -1036,34 +1122,75 @@ impl App {
         for p in &added {
             self.tmux_pane(gw, window, p);
         }
-        let ids: HashMap<u32, PaneId> = tmux_layout::panes(&node).into_iter().filter_map(|p| termurion(self, p).map(|id| (p, id))).collect();
+        let ids: HashMap<u32, PaneId> = tmux_layout::all_panes_of(&node, &floats).into_iter().filter_map(|p| termurion(self, p).map(|id| (p, id))).collect();
         // The kept panes take tmux's new sizes. A zoomed pane keeps the window's size, not the
         // hidden split's, so its grid is not cut to the split and grown again.
-        for (p, w, h) in tmux_layout::sizes(&node) {
+        for (p, w, h) in tmux_layout::all_sizes_of(&node, &floats) {
             let (w, h) = zoom.filter(|(z, ..)| *z == p).map_or((w, h), |(_, zw, zh)| (zw, zh));
             if let Some(pane) = ids.get(&p).and_then(|id| self.panes.get_mut(id)) {
                 pane.set_tmux_size(w.clamp(1, u16::MAX as u32) as u16, h.clamp(1, u16::MAX as u32) as u16);
             }
         }
-        if let Some(layout) = tmux_layout::to_layout(&node, &ids) {
+        let floats_only = tmux_layout::is_floats_only(&node);
+        let resolved_layout = if floats_only {
+            floats.first().and_then(|f| ids.get(&f.pane).copied()).map(Layout::new)
+        } else {
+            tmux_layout::to_layout(&node, &ids)
+        };
+        if let Some(layout) = resolved_layout {
+            let mut reconciled: Option<(PaneId, Tab)> = None;
+            let mut tmp = Tab::new(0, layout.clone(), 0);
+            tmp.tmux_node = Some(node.clone());
             match kept_ids.first().copied() {
-                Some(anchor) => self.with_tab_of(anchor, |t| {
-                    if !layout.panes().contains(&t.focused()) {
-                        t.set_focused(anchor);
-                    }
-                    t.layout = layout;
-                    t.tmux_node = Some(node.clone());
-                }),
+                Some(anchor) => {
+                    let mut was_zoomed = false;
+                    self.with_tab_of(anchor, |t| {
+                        was_zoomed = t.zoomed.is_some();
+                    });
+                    let z_flag = zoomed.unwrap_or(was_zoomed);
+                    self.reconcile_tmux_floats(gw, &mut tmp, &floats, visible_floats.as_deref(), z_flag);
+                    let next_floats = tmp.floats.list;
+                    let next_tmux_floats = tmp.tmux_floats;
+                    self.with_tab_of(anchor, |t| {
+                        t.layout = layout;
+                        t.tmux_node = Some(node.clone());
+                        t.tmux_floats = next_tmux_floats;
+                        t.floats.list = next_floats;
+                        if let Some(z) = zoomed {
+                            t.zoomed = if z {
+                                Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or_else(|| t.focused()))
+                            } else {
+                                None
+                            };
+                        }
+                        if !t.has_pane(t.focused()) {
+                            t.set_focused(anchor);
+                        }
+                    });
+                }
                 // Termurion shows none of this window's panes any more: it opens as a new tab.
                 None => {
-                    let focused = layout.panes()[0];
+                    let focused = if floats_only {
+                        layout.panes()[0]
+                    } else {
+                        layout.panes()[0]
+                    };
                     let mut tab = Tab::new(self.next_tab_id, layout, focused);
                     tab.tmux_node = Some(node.clone());
-                    self.next_tab_id += 1;
-                    self.pending_windows.push(windows_ui::NewWindow::Tabs(vec![tab]));
+                    let z_flag = zoomed.unwrap_or(false);
+                    if z_flag {
+                        tab.zoomed = Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or(focused));
+                    }
+                    self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), z_flag);
+                    reconciled = Some((focused, tab));
                 }
             }
+            if let Some((_, tab)) = reconciled {
+                self.next_tab_id += 1;
+                self.pending_windows.push(windows_ui::NewWindow::Tabs(vec![tab]));
+            }
         }
+        self.api_tmux_complete_floating_panes(gw, &added);
         self.tmux_forget(gw, &gone);
         for id in gone {
             self.close_pane(id, event_loop);
@@ -1080,7 +1207,9 @@ impl App {
 
     /// `pane_area_for` with the tab's content area already computed.
     fn pane_area_in(&self, tab: &Tab, area: Rect) -> Rect {
-        let Some(node) = tab.tmux_node.as_ref().filter(|_| tab.zoomed.is_none()) else { return area };
+        let Some(node) = tab.tmux_node.as_ref().filter(|n| tab.zoomed.is_none() && !tmux_layout::is_floats_only(n)) else {
+            return area;
+        };
         // The inverse of the size report: tmux's cells plus what the report took off.
         let room = tmux_layout::Room {
             cell: self.pane_cell(tab.focused()),
@@ -1095,7 +1224,7 @@ impl App {
     /// The strips of a tmux tab's area that its panes do not cover (the filler's): drawn every
     /// frame, so a tab that is not tmux returns at once and nothing is allocated.
     pub(super) fn tmux_filler(&self, tab: &Tab) -> [Option<Rect>; 2] {
-        if tab.tmux_node.is_none() || tab.zoomed.is_some() {
+        if tab.tmux_node.is_none() || tab.zoomed.is_some() || tab.tmux_floats_only() {
             return [None, None];
         }
         let area = self.content_area_for(tab);
@@ -1121,10 +1250,10 @@ impl App {
             .iter()
             .map(|t| {
                 let area = self.content_area_for(t);
-                let stack = if self.tab_shows_titles(t) { crate::layout::max_stack(&t.layout, Axis::Column) } else { 0 };
+                let stack = if !t.tmux_floats_only() && self.tab_shows_titles(t) { crate::layout::max_stack(&t.layout, Axis::Column) } else { 0 };
                 let (cw, ch) = self.pane_cell(t.focused());
                 // The panes of the widest row each give up their room (scrollbar, timestamp column).
-                let row_room = crate::layout::widest_row_room(&t.layout, &|id| self.pane_room(id));
+                let row_room = if t.tmux_floats_only() { 0.0 } else { crate::layout::widest_row_room(&t.layout, &|id| self.pane_room(id)) };
                 (t.focused(), (crate::margins::tmux_cols(area.w, cw, self.margins().0, row_room), tmux_rows(area.h, ch, self.margins().1, self.title_height(), stack)))
             })
             .collect();

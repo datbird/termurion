@@ -265,7 +265,7 @@ impl App {
                 true
             }
             (true, Style::FloatingPane) => {
-                if self.can_create_floating_pane() {
+                if self.can_install_native_floating_pane() {
                     self.new_floating_pane(Some(&copy), false).is_some()
                 } else {
                     self.add_tab(Some(&copy));

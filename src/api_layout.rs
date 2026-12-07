@@ -8,6 +8,12 @@ use crate::api_session::Snapshot;
 use crate::layout::{Axis, Tree};
 use pb::split_tree_node::split_tree_link::Child;
 
+/// Error returned by `ApplyLayout` when asked to move a session currently in a floating pane
+/// (`ApplyLayoutBuiltInFunction.swift`, iTerm2 `eb7f13278`).
+pub fn floating_session_error(session_id: &str) -> String {
+    format!("Session {session_id} is in a floating pane, which is not part of the split layout")
+}
+
 /// What a SavedArrangement request asks: save (every window, or the one named), restore (as
 /// new windows, or as tabs in the one named), or list the names.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -416,6 +422,7 @@ mod tests {
         let t1 = &resp.windows[0].tabs[1];
         assert_eq!((&t1.tab_group_parent_id, &t1.tab_group_parent_name, &t1.tab_group_parent_color, t1.tab_group_parent_collapsed), (&None, &None, &None, None));
         assert!(crate::builtin_fns::find(crate::builtin_fns::On::Function, "iterm2.set_tab_group_parent(group_id,parent_group_id)").is_some());
-        assert_eq!(crate::api_proto::PROTOCOL_VERSION, "1.20");
+        assert_eq!(crate::api_proto::PROTOCOL_VERSION, "1.25");
+        assert_eq!(floating_session_error("abc"), "Session abc is in a floating pane, which is not part of the split layout");
     }
 }
