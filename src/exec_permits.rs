@@ -13,8 +13,10 @@ use crate::globals::Globals;
 
 pub const MINIMUM_CAPACITY: usize = 2;
 pub const DEFAULT_VISIBLE_WEIGHT: f64 = 4.0;
+pub const MAX_VISIBLE_WEIGHT: f64 = 100.0;
 pub const DEFAULT_TIME_SLICE_SECS: f64 = 0.005;
 const MIN_TIME_SLICE_SECS: f64 = 0.0005;
+pub const MAX_TIME_SLICE_SECS: f64 = 1.0;
 
 /// Automatic concurrent-execution target for a host with `cores` logical CPUs (`max(2, min(4, cores / 4))`).
 pub fn automatic_capacity(cores: usize) -> usize {
@@ -70,13 +72,14 @@ impl Default for FairnessConfig {
 impl FairnessConfig {
     pub fn from_globals(g: &Globals) -> Self {
         let raw_weight = g.number("VisibleSessionExecutionWeight").unwrap_or(DEFAULT_VISIBLE_WEIGHT);
-        let visible_weight = if raw_weight.is_finite() { raw_weight.max(1.0) } else { DEFAULT_VISIBLE_WEIGHT };
+        let visible_weight = if raw_weight.is_finite() { raw_weight.clamp(1.0, MAX_VISIBLE_WEIGHT) } else { DEFAULT_VISIBLE_WEIGHT };
         let raw_slice = g.number("TokenExecutionTimeSlice").unwrap_or(DEFAULT_TIME_SLICE_SECS);
-        let slice_secs = if raw_slice.is_finite() { raw_slice.max(MIN_TIME_SLICE_SECS) } else { DEFAULT_TIME_SLICE_SECS };
+        let slice_secs = if raw_slice.is_finite() { raw_slice.clamp(MIN_TIME_SLICE_SECS, MAX_TIME_SLICE_SECS) } else { DEFAULT_TIME_SLICE_SECS };
+        let time_slice = Duration::try_from_secs_f64(slice_secs).unwrap_or_else(|_| Duration::from_secs_f64(DEFAULT_TIME_SLICE_SECS));
         Self {
             limit_enabled: g.bool("LimitSessionsProcessingOutput"),
             visible_weight,
-            time_slice: Duration::from_secs_f64(slice_secs),
+            time_slice,
             max_concurrent: g.int("MaximumConcurrentTokenExecutions"),
         }
     }
@@ -329,5 +332,44 @@ mod tests {
         assert_eq!(clamped_capacity(0, 8), MINIMUM_CAPACITY);
         assert_eq!(clamped_capacity(5, 8), 5);
         assert_eq!(clamped_capacity(12, 8), 8);
+    }
+
+    #[test]
+    fn fairness_config_clamps_extreme_and_non_finite_values() {
+        use toml::Value;
+        let mut g = Globals::empty(std::path::Path::new("fairness-bounds-test.toml"));
+
+        // Bounded at write point (`Globals::set` -> `BOUNDS`) and defensively in `FairnessConfig::from_globals`
+        // even when raw unvalidated values exist via `edit_raw`.
+        for bad_slice in [1e20_f64, 60.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN, -5.0, 0.0] {
+            g.set("TokenExecutionTimeSlice", Value::Float(bad_slice));
+            let cfg = FairnessConfig::from_globals(&g);
+            assert!(cfg.time_slice >= Duration::from_secs_f64(MIN_TIME_SLICE_SECS));
+            assert!(cfg.time_slice <= Duration::from_secs_f64(MAX_TIME_SLICE_SECS));
+
+            g.edit_raw(|t| {
+                t.insert("TokenExecutionTimeSlice".into(), Value::Float(bad_slice));
+            });
+            let cfg_raw = FairnessConfig::from_globals(&g);
+            assert!(cfg_raw.time_slice >= Duration::from_secs_f64(MIN_TIME_SLICE_SECS));
+            assert!(cfg_raw.time_slice <= Duration::from_secs_f64(MAX_TIME_SLICE_SECS));
+        }
+
+        for bad_weight in [1e20_f64, f64::INFINITY, f64::NAN, -2.0, 0.0] {
+            g.set("VisibleSessionExecutionWeight", Value::Float(bad_weight));
+            let cfg = FairnessConfig::from_globals(&g);
+            assert!((1.0..=MAX_VISIBLE_WEIGHT).contains(&cfg.visible_weight));
+
+            g.edit_raw(|t| {
+                t.insert("VisibleSessionExecutionWeight".into(), Value::Float(bad_weight));
+            });
+            let cfg_raw = FairnessConfig::from_globals(&g);
+            assert!((1.0..=MAX_VISIBLE_WEIGHT).contains(&cfg_raw.visible_weight));
+        }
+
+        g.set("MaximumConcurrentTokenExecutions", Value::Integer(-5));
+        assert_eq!(g.int("MaximumConcurrentTokenExecutions"), 0);
+        g.set("MaximumConcurrentTokenExecutions", Value::Integer(99_999));
+        assert_eq!(g.int("MaximumConcurrentTokenExecutions"), 1024);
     }
 }

@@ -113,6 +113,10 @@ const BOUNDS: &[(&str, Bound)] = &[
     ("QuickLookHoverMode", Bound::Int { min: 0, max: 2 }),
     ("QuickLookHoverDelay", Bound::Number { min: 0.0, max: 60.0 }),
     ("QuickLookHoverAutoCloseDelay", Bound::Number { min: 0.0, max: 60.0 }),
+    // Output fairness scheduling (1.1.18 Task 8).
+    ("TokenExecutionTimeSlice", Bound::Number { min: 0.0005, max: 1.0 }),
+    ("VisibleSessionExecutionWeight", Bound::Number { min: 1.0, max: 100.0 }),
+    ("MaximumConcurrentTokenExecutions", Bound::Int { min: 0, max: 1024 }),
 ];
 
 /// `value` as `key`'s bound allows; None when it is out of bounds (the default applies).

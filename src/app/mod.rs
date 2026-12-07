@@ -496,8 +496,6 @@ impl App {
         self.sync_output_policy();
         self.sync_host_policy();
         self.sync_parse_thread();
-        self.sync_thread_fairness();
-        self.sync_thread_visible();
         let prep = self.pump_prep();
         let fairness = self.fs().fairness;
         let (order, start) = self.pump_order();
@@ -506,34 +504,38 @@ impl App {
         if let Some(t) = &self.parse_thread {
             parse_thread::thread_turn(t, &mut self.panes, &mut parsed);
         }
-        let main_count = order.iter().filter(|id| !self.parse_thread.as_ref().is_some_and(|t| t.has(**id)) && self.panes.contains_key(id)).count();
-        if !fairness.limit_enabled || main_count <= 1 {
-            for (k, id) in order.iter().enumerate() {
-                if self.parse_thread.as_ref().is_some_and(|t| t.has(*id)) {
-                    continue;
-                }
-                let Some(p) = self.panes.get_mut(id) else { continue };
+        self.main_pump_panes.clear();
+        if let Some(t) = &self.parse_thread {
+            t.filter_unadopted(&order, &mut self.main_pump_panes);
+        } else {
+            for (k, &id) in order.iter().enumerate() {
+                self.main_pump_panes.push((k, id));
+            }
+        }
+        if !fairness.limit_enabled || self.main_pump_panes.len() <= 1 {
+            for i in 0..self.main_pump_panes.len() {
+                let (k, id) = self.main_pump_panes[i];
+                let Some(p) = self.panes.get_mut(&id) else { continue };
                 parse_thread::prep_for_pump(p, &prep);
                 // Parsing goes on while the window is hidden; only the redraws are held back there.
-                parsed.note(k, *id, p.pump_until(deadline));
+                parsed.note(k, id, p.pump_until(deadline));
             }
         } else {
-            let mut visible_ids = Vec::new();
-            self.visit_visible_panes(|id| visible_ids.push(id));
-            let weight_of = |id: PaneId| if visible_ids.contains(&id) { fairness.visible_weight } else { 1.0 };
-            let mut remaining_weight: f64 = order.iter().filter(|id| !self.parse_thread.as_ref().is_some_and(|t| t.has(**id)) && self.panes.contains_key(id)).map(|id| weight_of(*id)).sum();
-            for (k, id) in order.iter().enumerate() {
-                if self.parse_thread.as_ref().is_some_and(|t| t.has(*id)) {
-                    continue;
-                }
-                let Some(p) = self.panes.get_mut(id) else { continue };
+            if self.refresh_visible_cache() {
+                self.thread_visible_synced = false;
+            }
+            let weight_of = |id: PaneId| if self.thread_visible.contains(&id) { fairness.visible_weight } else { 1.0 };
+            let mut remaining_weight: f64 = self.main_pump_panes.iter().filter(|(_, id)| self.panes.contains_key(id)).map(|(_, id)| weight_of(*id)).sum();
+            for i in 0..self.main_pump_panes.len() {
+                let (k, id) = self.main_pump_panes[i];
+                let Some(p) = self.panes.get_mut(&id) else { continue };
                 parse_thread::prep_for_pump(p, &prep);
-                let w = weight_of(*id);
+                let w = weight_of(id);
                 let now = Instant::now();
                 let rem = deadline.saturating_duration_since(now);
                 let share = if remaining_weight > 0.0 { rem.mul_f64((w / remaining_weight).clamp(0.0, 1.0)) } else { rem };
                 remaining_weight = (remaining_weight - w).max(0.0);
-                parsed.note(k, *id, p.pump_until((now + share).min(deadline)));
+                parsed.note(k, id, p.pump_until((now + share).min(deadline)));
             }
         }
         self.pump_tail(parsed, event_loop);
@@ -566,14 +568,14 @@ impl App {
             self.parse_thread = Some(t);
             self.thread_prep = None;
             self.thread_fairness = None;
-            self.thread_visible.clear();
+            self.thread_visible_synced = false;
         } else if !on && self.parse_thread.is_some() {
             self.give_back_all();
             self.parse_waker.set(None);
             self.parse_thread = None;
             self.thread_prep = None;
             self.thread_fairness = None;
-            self.thread_visible.clear();
+            self.thread_visible_synced = false;
         }
     }
 
@@ -603,10 +605,9 @@ impl App {
         }
     }
 
-    /// Pushes the visible pane set to `parse_thread` only when it actually changes (zero
-    /// allocations and zero locks on steady frames).
-    fn sync_thread_visible(&mut self) {
-        let Some(t) = &self.parse_thread else { return };
+    /// Updates `self.thread_visible` in place when the visible pane set changed (zero allocations
+    /// on steady frames). Returns true when the cached set changed.
+    fn refresh_visible_cache(&mut self) -> bool {
         let mut idx = 0usize;
         let mut same = true;
         self.visit_visible_panes(|id| {
@@ -617,13 +618,28 @@ impl App {
             }
         });
         if same && idx == self.thread_visible.len() {
-            return;
+            return false;
         }
         let mut next = std::mem::take(&mut self.thread_visible);
         next.clear();
         self.visit_visible_panes(|id| next.push(id));
-        t.set_visible_panes(&next);
         self.thread_visible = next;
+        true
+    }
+
+    /// Pushes the visible pane set to `parse_thread` only when it actually changes or has not
+    /// been synced to the current thread (zero allocations and zero locks on steady frames).
+    fn sync_thread_visible(&mut self) {
+        if self.parse_thread.is_none() {
+            return;
+        }
+        let changed = self.refresh_visible_cache();
+        if (changed || !self.thread_visible_synced)
+            && let Some(t) = &self.parse_thread
+        {
+            t.set_visible_panes(&self.thread_visible);
+            self.thread_visible_synced = true;
+        }
     }
 
     /// The parse thread lets go of every pane, and each reads its own pty again (a quit, a
@@ -849,8 +865,12 @@ pub struct App {
     thread_prep: Option<parse_thread::PumpPrep>,
     /// The fairness settings the parse thread last took (`sync_thread_fairness`; app-wide).
     thread_fairness: Option<crate::exec_permits::FairnessConfig>,
-    /// Cached visible pane IDs last pushed to `parse_thread` (`sync_thread_visible`; app-wide).
+    /// Cached visible pane IDs (`refresh_visible_cache` / `sync_thread_visible`; app-wide).
     thread_visible: Vec<PaneId>,
+    /// Whether `thread_visible` has been pushed to the current `parse_thread` (`sync_thread_visible`; app-wide).
+    thread_visible_synced: bool,
+    /// Scratch buffer for unadopted panes in `pump_panes` (app-wide, reused across turns).
+    main_pump_panes: Vec<(usize, PaneId)>,
     /// The hold the RedrawRequested arm took before following up the thread's batch, handed to
     /// `render_frame`, which lets it go before the draw.
     frame_hold: Option<parse_thread::HoldOff>,
@@ -2833,6 +2853,8 @@ pub fn run() {
         thread_prep: None,
         thread_fairness: None,
         thread_visible: Vec::new(),
+        thread_visible_synced: false,
+        main_pump_panes: Vec::new(),
         frame_hold: None,
         drawing: None,
         // Above a new window's `painted_at`: its first paint only draws.

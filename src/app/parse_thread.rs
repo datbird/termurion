@@ -162,12 +162,12 @@ impl Queue {
     }
 
     fn wake_pane(&mut self, id: PaneId) -> bool {
-        let floor = self.stride.floor();
-        let Some(a) = self.panes.iter_mut().find(|a| a.id == id) else { return false };
+        let Some(idx) = self.panes.iter().position(|a| a.id == id) else { return false };
+        let a = &mut self.panes[idx];
         if !a.owed {
             a.owed = true;
-            if !a.stopped && a.vtime < floor {
-                a.vtime = floor;
+            if !a.stopped {
+                self.stride.wake(&mut a.vtime);
             }
         }
         true
@@ -413,7 +413,8 @@ impl ParseThread {
         q.panes.retain(|a| a.id != id);
         q.results.retain(|(r, _)| *r != id);
         if q.fairness.limit_enabled {
-            let floor_min = q.panes.iter().filter(|a| a.owed && !a.stopped).map(|a| a.vtime).reduce(f64::min);
+            let busy = q.busy;
+            let floor_min = q.panes.iter().filter(|a| (a.owed || busy == Some(a.id)) && !a.stopped).map(|a| a.vtime).reduce(f64::min);
             q.stride.raise_floor(floor_min);
         }
         self.shared.leave.store(0, Ordering::Release);
@@ -454,16 +455,29 @@ impl ParseThread {
         q.find(id).is_some_and(|a| !a.owed && !a.stopped && !busy)
     }
 
+    /// Appends `(index, id)` for every pane in `order` not currently adopted by this thread,
+    /// taking the queue lock once.
+    pub fn filter_unadopted(&self, order: &[PaneId], out: &mut Vec<(usize, PaneId)>) {
+        out.clear();
+        let q = self.shared.lock();
+        for (k, &id) in order.iter().enumerate() {
+            if !q.panes.iter().any(|a| a.id == id) {
+                out.push((k, id));
+            }
+        }
+    }
+
     /// A stopped pane goes on (its requests have acted).
     pub fn resume(&self, id: PaneId) {
         let mut q = self.shared.lock();
-        let floor = q.stride.floor();
-        if let Some(a) = q.find(id) {
+        if let Some(idx) = q.panes.iter().position(|a| a.id == id) {
+            let q = &mut *q;
+            let a = &mut q.panes[idx];
             let was_active = a.owed && !a.stopped;
             a.stopped = false;
             a.owed = true;
-            if !was_active && a.vtime < floor {
-                a.vtime = floor;
+            if !was_active {
+                q.stride.wake(&mut a.vtime);
             }
         }
         drop(q);
