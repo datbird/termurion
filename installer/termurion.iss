@@ -57,6 +57,9 @@ Source: "{#Rel}\termurion-git.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\termurion-utils.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\cc-status.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\it2.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Rel}\iterm2-keepassxc-adapter.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Rel}\iterm2-bitwarden-adapter.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Rel}\iterm2-keeper-adapter.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Rel}\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"

@@ -6,7 +6,7 @@
 $ErrorActionPreference = 'Stop'
 $src = Join-Path $env:USERPROFILE 'src\termurion\target\release'
 $dest = Join-Path $env:LOCALAPPDATA 'Programs\Termurion'
-$files = 'termurion.exe', 'termurion-host.exe', 'termurion-git.exe', 'termurion-utils.exe', 'cc-status.exe', 'conpty.dll', 'OpenConsole.exe'
+$files = 'termurion.exe', 'termurion-host.exe', 'termurion-git.exe', 'termurion-utils.exe', 'cc-status.exe', 'it2.exe', 'iterm2-keepassxc-adapter.exe', 'iterm2-bitwarden-adapter.exe', 'iterm2-keeper-adapter.exe', 'conpty.dll', 'OpenConsole.exe'
 
 # Test binaries (target\debug\deps\termurion-<hash>.exe) share the name but lock nothing here.
 $running = @(Get-Process -Name 'tandem*', 'termurion*' -ErrorAction SilentlyContinue | Where-Object { $_.Path -notlike '*\target\debug\deps\*' })

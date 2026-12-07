@@ -227,7 +227,7 @@ mod tests {
         assert!(names.len() >= 7, "{names:?}");
         for n in names {
             match n {
-                "termurion.exe" | "termurion-host.exe" | "termurion-git.exe" | "termurion-utils.exe" | "cc-status.exe" => {}
+                "termurion.exe" | "termurion-host.exe" | "termurion-git.exe" | "termurion-utils.exe" | "cc-status.exe" | "it2.exe" | "iterm2-keepassxc-adapter.exe" | "iterm2-bitwarden-adapter.exe" | "iterm2-keeper-adapter.exe" => {}
                 "conpty.dll" | "OpenConsole.exe" => assert!(text().contains("resources/conpty/NOTICE.md"), "{n}"),
                 other => panic!("{other} is installed with no notice: add it to the list or declare it Termurion's own"),
             }

@@ -353,13 +353,13 @@ impl AdapterError {
 
 // --- Locating a bundled adapter ---
 
-/// The executable Termurion looks for next to `termurion.exe` for each adapter-backed source; `None`
-/// for a source that is not an adapter.
+/// The executable Termurion looks for next to `termurion` (`termurion.exe` on Windows) for each
+/// adapter-backed source; `None` for a source that is not an adapter.
 pub fn adapter_file(kind: Kind) -> Option<&'static str> {
     match kind {
-        Kind::KeePassXC => Some("iterm2-keepassxc-adapter.exe"),
-        Kind::Bitwarden => Some("iterm2-bitwarden-adapter.exe"),
-        Kind::Keeper => Some("iterm2-keeper-adapter.exe"),
+        Kind::KeePassXC => Some(crate::platform::exe_name("iterm2-keepassxc-adapter.exe", "iterm2-keepassxc-adapter")),
+        Kind::Bitwarden => Some(crate::platform::exe_name("iterm2-bitwarden-adapter.exe", "iterm2-bitwarden-adapter")),
+        Kind::Keeper => Some(crate::platform::exe_name("iterm2-keeper-adapter.exe", "iterm2-keeper-adapter")),
         Kind::CredentialManager | Kind::OnePassword | Kind::LastPass => None,
     }
 }
@@ -1087,15 +1087,19 @@ mod tests {
 
     #[test]
     fn adapter_file_and_path_only_name_the_three_adapters() {
-        assert_eq!(adapter_file(Kind::KeePassXC), Some("iterm2-keepassxc-adapter.exe"));
-        assert_eq!(adapter_file(Kind::Bitwarden), Some("iterm2-bitwarden-adapter.exe"));
-        assert_eq!(adapter_file(Kind::Keeper), Some("iterm2-keeper-adapter.exe"));
+        let suf = crate::platform::EXE_SUFFIX;
+        let kx = format!("iterm2-keepassxc-adapter{suf}");
+        let bw = format!("iterm2-bitwarden-adapter{suf}");
+        let kp = format!("iterm2-keeper-adapter{suf}");
+        assert_eq!(adapter_file(Kind::KeePassXC), Some(kx.as_str()));
+        assert_eq!(adapter_file(Kind::Bitwarden), Some(bw.as_str()));
+        assert_eq!(adapter_file(Kind::Keeper), Some(kp.as_str()));
         assert_eq!(adapter_file(Kind::CredentialManager), None);
         assert_eq!(adapter_file(Kind::OnePassword), None);
         assert_eq!(adapter_file(Kind::LastPass), None);
 
-        let dir = Path::new(r"C:\Program Files\Termurion");
-        assert_eq!(adapter_path(Kind::Keeper, dir), Some(dir.join("iterm2-keeper-adapter.exe")));
+        let dir = Path::new(crate::platform::by_os(r"C:\Program Files\Termurion", "/opt/termurion"));
+        assert_eq!(adapter_path(Kind::Keeper, dir), Some(dir.join(&kp)));
         assert_eq!(adapter_path(Kind::OnePassword, dir), None);
     }
 

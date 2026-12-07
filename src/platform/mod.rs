@@ -90,6 +90,14 @@ pub const OS_NAME: &str = "Linux";
 /// True on Windows; for the odd value that only differs by OS (a test's expectation, a backend list).
 pub const IS_WINDOWS: bool = cfg!(windows);
 
+/// Executable filename suffix for the target OS (`".exe"` on Windows, `""` on Unix).
+pub const EXE_SUFFIX: &str = std::env::consts::EXE_SUFFIX;
+
+/// Picks the Windows or Unix executable filename at compile time.
+pub const fn exe_name(windows: &'static str, unix: &'static str) -> &'static str {
+    if IS_WINDOWS { windows } else { unix }
+}
+
 /// A test's value that differs by OS: the Windows string byte for byte, or the Unix one.
 #[cfg(test)]
 pub fn by_os<'a>(windows: &'a str, unix: &'a str) -> &'a str {

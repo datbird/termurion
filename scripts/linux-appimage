@@ -68,7 +68,7 @@ INNER
 app=target/linux/AppDir
 rm -rf "$app"
 mkdir -p "$app/usr/bin" "$app/usr/share/icons/hicolor/256x256/apps"
-for b in termurion termurion-host termurion-git termurion-utils cc-status it2; do
+for b in termurion termurion-host termurion-git termurion-utils cc-status it2 iterm2-keepassxc-adapter iterm2-bitwarden-adapter iterm2-keeper-adapter; do
   [ -x "$tgt/release/$b" ] || die "$b was not built"
   cp "$tgt/release/$b" "$app/usr/bin/"
 done
