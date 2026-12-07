@@ -8,12 +8,20 @@
 //!
 //! Citations: `PT` = `sources/TerminalView/PseudoTerminal.m` under `~/gitrepos/iterm2-ref`.
 
+/// A menu item's check state (`NSControlStateValue`: Off, On, or Mixed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Check {
+    Off,
+    On,
+    Mixed,
+}
+
 /// One entry of a context menu.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
-    /// A command: its menu id, its label, whether it can be picked, and its check mark (None
+    /// A command: its menu id, its label, whether it can be picked, and its check state (None
     /// for an item that has none).
-    Item { id: String, label: String, enabled: bool, checked: Option<bool> },
+    Item { id: String, label: String, enabled: bool, checked: Option<Check> },
     Submenu { label: String, entries: Vec<Entry> },
     Separator,
 }
@@ -41,6 +49,10 @@ pub struct TabCtx {
     pub in_subgroup: bool,
     /// The window's groups in order, as (id, name, is_subgroup).
     pub groups: Vec<(String, String, bool)>,
+    /// Each tab's group id, in tab order (parallel to `ids`).
+    pub tab_groups: Vec<Option<String>>,
+    /// Currently Shift-selected tab ids in bar order (empty unless >= 2 tabs are selected).
+    pub multi_selected: Vec<u64>,
     /// Lock Layout is on for the window.
     pub layout_locked: bool,
 }
@@ -113,23 +125,57 @@ pub fn tab_menu(c: &TabCtx) -> Vec<Entry> {
         menu.push(item(id("pin"), if pinned { "Unpin Tab" } else { "Pin Tab" }, true));
     }
     separate(&mut menu);
-    let mut entries = vec![item(id("new-group"), "New Group\u{2026}", true)];
-    if !c.groups.is_empty() {
-        entries.push(Entry::Separator);
-        for (gid, name, is_subgroup) in &c.groups {
-            let base = if name.is_empty() { UNTITLED } else { name.as_str() };
-            let label = if *is_subgroup { format!("  {base}") } else { base.to_string() };
-            let checked = Some(c.group.as_deref() == Some(gid.as_str()));
-            entries.push(Entry::Item { id: format!("{TAB_PREFIX}join:{}:{gid}", c.tab), label, enabled: true, checked });
+    let multi = c.multi_selected.len() >= 2 && c.multi_selected.contains(&c.tab);
+    if multi {
+        let selected_groups: Vec<Option<&str>> = c
+            .multi_selected
+            .iter()
+            .filter_map(|tab_id| c.ids.iter().position(|id| id == tab_id))
+            .map(|pos| c.tab_groups.get(pos).and_then(|g| g.as_deref()).filter(|g| !g.is_empty()))
+            .collect();
+        let mut entries = vec![item(id("new-group-multi"), "New Group\u{2026}", true)];
+        if !c.groups.is_empty() {
+            entries.push(Entry::Separator);
+            for (gid, name, is_subgroup) in &c.groups {
+                let base = if name.is_empty() { UNTITLED } else { name.as_str() };
+                let label = if *is_subgroup { format!("  {base}") } else { base.to_string() };
+                let members = selected_groups.iter().filter(|g| **g == Some(gid.as_str())).count();
+                let checked = Some(if !selected_groups.is_empty() && members == selected_groups.len() {
+                    Check::On
+                } else if members > 0 {
+                    Check::Mixed
+                } else {
+                    Check::Off
+                });
+                entries.push(Entry::Item { id: format!("{TAB_PREFIX}join-multi:{}:{gid}", c.tab), label, enabled: true, checked });
+            }
         }
-    }
-    menu.push(Entry::Submenu { label: "Add Tab to Group".into(), entries });
-    if c.group.is_some() && !c.in_subgroup {
-        menu.push(item(id("new-subgroup"), "Move Tab to New Sub-group\u{2026}", true));
-    }
-    if c.group.is_some() {
-        menu.push(item(id("rename-group"), "Rename Group\u{2026}", true));
-        menu.push(item(id("remove-group"), "Remove Tab from Group", true));
+        menu.push(Entry::Submenu { label: "Add Tabs to Group".into(), entries });
+        if c.group.is_some() {
+            menu.push(item(id("rename-group"), "Rename Group\u{2026}", true));
+        }
+        if selected_groups.iter().any(|g| g.is_some()) {
+            menu.push(item(id("remove-group-multi"), "Remove Tabs from Group", true));
+        }
+    } else {
+        let mut entries = vec![item(id("new-group"), "New Group\u{2026}", true)];
+        if !c.groups.is_empty() {
+            entries.push(Entry::Separator);
+            for (gid, name, is_subgroup) in &c.groups {
+                let base = if name.is_empty() { UNTITLED } else { name.as_str() };
+                let label = if *is_subgroup { format!("  {base}") } else { base.to_string() };
+                let checked = Some(if c.group.as_deref() == Some(gid.as_str()) { Check::On } else { Check::Off });
+                entries.push(Entry::Item { id: format!("{TAB_PREFIX}join:{}:{gid}", c.tab), label, enabled: true, checked });
+            }
+        }
+        menu.push(Entry::Submenu { label: "Add Tab to Group".into(), entries });
+        if c.group.is_some() && !c.in_subgroup {
+            menu.push(item(id("new-subgroup"), "Move Tab to New Sub-group\u{2026}", true));
+        }
+        if c.group.is_some() {
+            menu.push(item(id("rename-group"), "Rename Group\u{2026}", true));
+            menu.push(item(id("remove-group"), "Remove Tab from Group", true));
+        }
     }
     separate(&mut menu);
     menu.push(item(id("save"), "Save Tab as Window Arrangement", true));
@@ -221,6 +267,8 @@ mod tests {
             group: None,
             in_subgroup: false,
             groups: Vec::new(),
+            tab_groups: vec![None; 3],
+            multi_selected: Vec::new(),
             layout_locked: false,
         }
     }
@@ -286,8 +334,8 @@ mod tests {
         let menu = tab_menu(&grouped);
         let Entry::Submenu { entries, .. } = find(&menu, "Add Tab to Group") else { panic!() };
         assert_eq!(labels(entries), ["New Group\u{2026}", "-", "Build", "Untitled"]);
-        assert!(matches!(&entries[2], Entry::Item { checked: Some(true), id, .. } if id == "tab-menu:join:1:G1"));
-        assert!(matches!(&entries[3], Entry::Item { checked: Some(false), .. }));
+        assert!(matches!(&entries[2], Entry::Item { checked: Some(Check::On), id, .. } if id == "tab-menu:join:1:G1"));
+        assert!(matches!(&entries[3], Entry::Item { checked: Some(Check::Off), .. }));
         let l = labels(&menu);
         let at = l.iter().position(|x| x == "Add Tab to Group").unwrap();
         assert_eq!(&l[at + 1..at + 4], ["Move Tab to New Sub-group\u{2026}", "Rename Group\u{2026}", "Remove Tab from Group"]);
@@ -389,5 +437,67 @@ mod tests {
         let plain = group_menu_with_nesting("P", false, false, false, &[], false);
         assert!(!labels(&plain).contains(&"Move Group Into".to_string()));
         assert!(!labels(&plain).contains(&"Move Group Out of Parent Group".to_string()));
+    }
+
+    #[test]
+    fn multi_tab_context_menu_offers_add_and_remove_with_mixed_state() {
+        // Tabs: 1 (in P), 2 (in S, sub-group of P), 3 (ungrouped), 4 (in Q).
+        // Selected: [1, 2, 3]; right-clicked on 2 (in S).
+        let c = TabCtx {
+            tab: 2,
+            labels: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            ids: vec![1, 2, 3, 4],
+            index: 1,
+            pinned: vec![false; 4],
+            group: Some("S".into()),
+            in_subgroup: true,
+            groups: vec![("P".into(), "Parent".into(), false), ("S".into(), "Sub".into(), true), ("Q".into(), "AllIn".into(), false)],
+            multi_selected: vec![1, 2, 3],
+            tab_groups: vec![Some("P".into()), Some("S".into()), None, Some("Q".into())],
+            ..ctx()
+        };
+        let menu = tab_menu(&c);
+        let l = labels(&menu);
+        assert!(l.contains(&"Add Tabs to Group".to_string()));
+        assert!(!l.contains(&"Add Tab to Group".to_string()));
+        assert!(!l.contains(&"Move Tab to New Sub-group\u{2026}".to_string()));
+        assert!(l.contains(&"Rename Group\u{2026}".to_string()));
+        assert!(l.contains(&"Remove Tabs from Group".to_string()));
+
+        let Entry::Submenu { entries, .. } = find(&menu, "Add Tabs to Group") else { panic!() };
+        assert_eq!(labels(entries), ["New Group\u{2026}", "-", "Parent", "  Sub", "AllIn"]);
+        assert!(matches!(&entries[0], Entry::Item { id, .. } if id == "tab-menu:new-group-multi:2"));
+        // P has 1 of 3 selected -> Mixed; S has 1 of 3 -> Mixed; Q has 0 of 3 -> Off.
+        assert!(matches!(&entries[2], Entry::Item { checked: Some(Check::Mixed), id, .. } if id == "tab-menu:join-multi:2:P"));
+        assert!(matches!(&entries[3], Entry::Item { checked: Some(Check::Mixed), label, .. } if label == "  Sub"));
+        assert!(matches!(&entries[4], Entry::Item { checked: Some(Check::Off), .. }));
+
+        // When every selected tab is in the same group, that group's item is On.
+        let all_in_p = TabCtx {
+            multi_selected: vec![1, 2],
+            tab_groups: vec![Some("P".into()), Some("P".into()), None, Some("Q".into())],
+            ..c.clone()
+        };
+        let m_on = tab_menu(&all_in_p);
+        let Entry::Submenu { entries, .. } = find(&m_on, "Add Tabs to Group") else { panic!() };
+        assert!(matches!(&entries[2], Entry::Item { checked: Some(Check::On), .. }));
+
+        // When no selected tab is grouped, Remove Tabs from Group does not appear.
+        let none_grouped = TabCtx {
+            tab: 1,
+            index: 0,
+            group: None,
+            in_subgroup: false,
+            multi_selected: vec![1, 2],
+            tab_groups: vec![None, None, None, None],
+            ..c.clone()
+        };
+        assert!(!labels(&tab_menu(&none_grouped)).contains(&"Remove Tabs from Group".to_string()));
+
+        // Right-clicking outside the selection shows the single-tab menu.
+        let outside = TabCtx { tab: 4, index: 3, group: Some("Q".into()), in_subgroup: false, ..c };
+        let l_out = labels(&tab_menu(&outside));
+        assert!(l_out.contains(&"Add Tab to Group".to_string()));
+        assert!(!l_out.contains(&"Add Tabs to Group".to_string()));
     }
 }

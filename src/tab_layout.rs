@@ -1018,6 +1018,7 @@ pub struct BarCacheKey {
     pub scale: f32,
     pub active: usize,
     pub hovered: Option<usize>,
+    pub multi_selected: Vec<u64>,
     pub area_w: f32,
     pub area_h: f32,
     pub offset: f32,
@@ -2556,7 +2557,7 @@ mod tests {
     #[test]
     fn tab_bar_layout_cache_hits_when_inputs_unchanged() {
         let mut cache = BarCache::default();
-        let make_key = |title: &str, subtitle: &str, active: usize, hovered: Option<usize>, area_w: f32, offset: f32| BarCacheKey {
+        let make_key = |title: &str, subtitle: &str, active: usize, hovered: Option<usize>, multi_selected: Vec<u64>, area_w: f32, offset: f32| BarCacheKey {
             inputs: vec![
                 TabInput { subtitle: subtitle.into(), ..input(title, 1) },
                 input("two", 2),
@@ -2566,6 +2567,7 @@ mod tests {
             scale: 1.0,
             active,
             hovered,
+            multi_selected,
             area_w,
             area_h: 24.0,
             offset,
@@ -2580,31 +2582,33 @@ mod tests {
                 t.chars().count() as f32 * 6.0
             })
         };
-        let b1 = run(&mut cache, make_key("one", "idle", 0, None, 600.0, 0.0));
+        let b1 = run(&mut cache, make_key("one", "idle", 0, None, Vec::new(), 600.0, 0.0));
         assert_eq!(cache.builds(), 1);
         let calls_after_first = measure_calls.get();
-        let b2 = run(&mut cache, make_key("one", "idle", 0, None, 600.0, 0.0));
+        let b2 = run(&mut cache, make_key("one", "idle", 0, None, Vec::new(), 600.0, 0.0));
         assert_eq!(b1, b2);
         assert_eq!(cache.builds(), 1, "unchanged inputs must hit cache without rebuilding");
         assert_eq!(measure_calls.get(), calls_after_first, "cache hit must not re-measure text");
-        // Any change to title, status/subtitle, active, hover, area, or offset invalidates and rebuilds.
-        run(&mut cache, make_key("renamed", "idle", 0, None, 600.0, 0.0));
+        // Any change to title, status/subtitle, active, hover, multi_selected, area, or offset invalidates and rebuilds.
+        run(&mut cache, make_key("renamed", "idle", 0, None, Vec::new(), 600.0, 0.0));
         assert_eq!(cache.builds(), 2, "title change must rebuild");
-        run(&mut cache, make_key("renamed", "busy", 0, None, 600.0, 0.0));
+        run(&mut cache, make_key("renamed", "busy", 0, None, Vec::new(), 600.0, 0.0));
         assert_eq!(cache.builds(), 3, "status/subtitle change must rebuild");
-        run(&mut cache, make_key("renamed", "busy", 1, None, 600.0, 0.0));
+        run(&mut cache, make_key("renamed", "busy", 1, None, Vec::new(), 600.0, 0.0));
         assert_eq!(cache.builds(), 4, "active tab change must rebuild");
-        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 600.0, 0.0));
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), Vec::new(), 600.0, 0.0));
         assert_eq!(cache.builds(), 5, "hover change must rebuild");
-        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 700.0, 0.0));
-        assert_eq!(cache.builds(), 6, "area width change must rebuild");
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), vec![1, 2], 600.0, 0.0));
+        assert_eq!(cache.builds(), 6, "multi_selected change must rebuild");
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), vec![1, 2], 700.0, 0.0));
+        assert_eq!(cache.builds(), 7, "area width change must rebuild");
         // Scrolled offset uses the scrolled slot without evicting the unscrolled slot.
-        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 700.0, 24.0));
-        assert_eq!(cache.builds(), 7, "offset change must build scrolled slot");
-        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 700.0, 0.0));
-        assert_eq!(cache.builds(), 7, "unscrolled slot stays cached alongside scrolled slot");
-        run(&mut cache, make_key("renamed", "busy", 1, Some(0), 700.0, 24.0));
-        assert_eq!(cache.builds(), 7, "scrolled slot hits on repeat");
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), vec![1, 2], 700.0, 24.0));
+        assert_eq!(cache.builds(), 8, "offset change must build scrolled slot");
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), vec![1, 2], 700.0, 0.0));
+        assert_eq!(cache.builds(), 8, "unscrolled slot stays cached alongside scrolled slot");
+        run(&mut cache, make_key("renamed", "busy", 1, Some(0), vec![1, 2], 700.0, 24.0));
+        assert_eq!(cache.builds(), 8, "scrolled slot hits on repeat");
     }
 
     #[test]

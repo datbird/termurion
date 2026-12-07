@@ -3442,6 +3442,9 @@ pub struct TabLook {
     pub progress: Option<ProgressLook>,
     /// Highlighted in the Control-Tab switcher once the overlay is visible (`_previewedTabViewItem`).
     pub previewed: bool,
+    /// Part of a Shift-click multi-tab selection (`multiSelectedTabViewItems`); non-active tabs
+    /// receive a 0.25 accent tint (`drawMultiSelectionHighlights`).
+    pub multi_selected: bool,
 }
 
 /// What a progress bar draws from: the state, its animation clock, the color scheme's name, dark.
@@ -4074,8 +4077,18 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
         }
     }
     group_runs(frame, active, bar, area, tabs_area, scale, font_scale, line, pal);
-    // The tabs' quads (backgrounds, colors, dots, spinners, underlines, group runs) are cut like
-    // their text.
+    // Tint non-active multi-selected tabs with 0.25 of the accent color (`drawMultiSelectionHighlights`).
+    if bar.cells.iter().filter(|(i, _, _)| tabs.get(*i).is_some_and(|t| t.multi_selected)).count() >= 2 {
+        let (ar, ag, ab) = crate::platform::window_style::accent_color().unwrap_or((0x00, 0x67, 0xC0));
+        let tint = rgba(rgb(ar, ag, ab), 0.25);
+        for (i, _, r) in &bar.cells {
+            if *i != active && tabs.get(*i).is_some_and(|t| t.multi_selected) {
+                frame.quads.push(Quad { rect: px(*r), color: tint });
+            }
+        }
+    }
+    // The tabs' quads (backgrounds, colors, dots, spinners, underlines, group runs, multi-select
+    // tints) are cut like their text.
     let mut k = first_quad;
     while k < frame.quads.len() {
         match cut(frame.quads[k].rect, tabs_area) {
@@ -11469,6 +11482,46 @@ mod drawn_overlay_tests {
         }
         let right = f.overlay.iter().map(|q| q.rect.x + q.rect.w).fold(0.0, f32::max);
         assert!((right - (cell.x + cell.w / 2.0)).abs() < 0.01, "half the cell: {right} of {cell:?}");
+    }
+
+    #[test]
+    fn multi_selected_tabs_draw_accent_tint_only_on_non_active_tabs() {
+        use crate::tab_layout::{self, TabInput};
+        use crate::tab_theme::{Inputs, MinimalKnobs, TabStyle, palette};
+        let pal = palette(
+            TabStyle::Light,
+            &Inputs { system_dark: false, system_high_contrast: false, focused: true, light_darkness: 0.07, dark_darkness: 0.5, high_visibility: true, session_bg: rgb(0, 0, 0), dimming: 0.0, minimal: MinimalKnobs::default(), colored_outline: 0.5, colored_text_prominence: 0.5, tabs: 3 },
+        );
+        let base: Vec<TabLook> = (1..=3).map(|n| TabLook { title: format!("t{n}"), number: n, ..TabLook::default() }).collect();
+        let inputs: Vec<TabInput> = base
+            .iter()
+            .map(|l| TabInput { title: l.title.clone(), subtitle: String::new(), icon: false, processing: false, number: l.number, pinned: false, group: None, hidden: false, graphic: false, letter: String::new() })
+            .collect();
+        let s = tab_layout::Settings::from_globals(&crate::globals::Globals::empty(std::path::Path::new("unused.toml")));
+        let six = |t: &str, _pt: f32, _bold: bool| t.chars().count() as f32 * 6.0;
+        let bar = tab_layout::build(&inputs, 0, 400.0, 0.0, None, &s, &six);
+        let area = Rect { x: 0.0, y: 0.0, w: 400.0, h: 24.0 };
+        let (ar, ag, ab) = crate::platform::window_style::accent_color().unwrap_or((0x00, 0x67, 0xC0));
+        let tint = rgba(rgb(ar, ag, ab), 0.25);
+
+        // Fewer than 2 selected tabs -> no tint quads.
+        let mut one = base.clone();
+        one[1].multi_selected = true;
+        let mut f_one = Frame::default();
+        tab_bar(&mut f_one, &one, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &pal);
+        assert_eq!(f_one.quads.iter().filter(|q| q.color == tint).count(), 0);
+
+        // Tabs 0 (active) and 1, 2 (non-active) selected -> tint quads only for tabs 1 and 2.
+        let mut multi = base;
+        for l in &mut multi {
+            l.multi_selected = true;
+        }
+        let mut f_multi = Frame::default();
+        tab_bar(&mut f_multi, &multi, 0, &bar, area, 1.0, 0.1, 20.0, true, false, &pal);
+        let tinted_rects: Vec<Rect> = f_multi.quads.iter().filter(|q| q.color == tint).map(|q| q.rect).collect();
+        assert_eq!(tinted_rects.len(), 2);
+        assert_eq!(tinted_rects[0], bar.cells[1].2);
+        assert_eq!(tinted_rects[1], bar.cells[2].2);
     }
 
     #[test]

@@ -58,10 +58,12 @@ impl App {
                 tabref.zoomed = None;
             }
         } else {
+            let was_active = t == self.active;
             let gone = self.tabs.remove(t);
             self.mru.forget(gone.id);
             self.api_vars.forget(crate::api_vars::Scope::Tab, &gone.id.to_string());
             self.active = crate::close_rules::active_after_close(self.active, t, self.tabs.len(), self.globals.bool("MoveLeftAfterClosingTab"));
+            self.forget_multi_tab(gone.id, was_active || self.tabs.is_empty());
             // The neighbor selected may be hidden in a collapsed group.
             self.expand_selected_group();
         }

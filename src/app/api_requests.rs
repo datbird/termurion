@@ -1153,6 +1153,7 @@ impl App {
                     continue;
                 }
                 let Some(from) = self.tabs.iter().position(|t| t.id == tab) else { continue };
+                self.clear_multi_selection();
                 let active = self.tabs.get(self.active).map(|t| t.id);
                 let moving = self.tabs.remove(from);
                 self.tabs.insert(index.min(self.tabs.len()), moving);
@@ -1182,6 +1183,7 @@ impl App {
             }
             // `dest` is known to exist, so the tab always lands there.
             self.enter(dest_id);
+            self.clear_multi_selection();
             let to = index.min(self.tabs.len());
             self.tabs.insert(to, moving);
             self.active = to;

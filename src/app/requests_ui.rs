@@ -432,7 +432,7 @@ impl App {
         let ind = crate::progress::tab_indicator(hide, foreground, self.any_processing(&panes), penabled, pstate);
         let processing = ind == crate::progress::TabIndicator::Spinner;
         let paused_indicator = ind == crate::progress::TabIndicator::Pause;
-        scene::TabLook { title, subtitle, subtitle_color, dot, color, icon, processing, paused_indicator, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.hidden()), icon_image: self.tab_icon_for(t.focused()), progress: self.tab_progress_look(t), previewed: self.tab_switcher_previewed_tab() == Some(t.id) }
+        scene::TabLook { title, subtitle, subtitle_color, dot, color, icon, processing, paused_indicator, number: index.map_or(0, |i| i + 1), close_pressed: false, dragged: false, pinned: t.pinned, group: t.group.as_ref().map(|g| (g.name.clone(), g.color)), hidden: t.group.as_ref().is_some_and(|g| g.hidden()), icon_image: self.tab_icon_for(t.focused()), progress: self.tab_progress_look(t), previewed: self.tab_switcher_previewed_tab() == Some(t.id), multi_selected: self.multi_selected.len() >= 2 && self.multi_selected.contains(&t.id) }
     }
 
     /// Colors every pane of the tab (None: no color), as iTerm2's Tab Color does for each

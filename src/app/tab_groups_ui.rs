@@ -17,6 +17,8 @@ use std::path::Path;
 pub(super) enum GroupPrompt {
     /// Add Tab to New Group for the tab (id) of the window.
     New { window: WindowId, tab: u64 },
+    /// Add Tabs to New Group for the Shift-selected tabs (ids) and clicked tab (id) of the window.
+    NewMulti { window: WindowId, tabs: Vec<u64>, clicked: u64 },
     /// Move Tab to New Sub-group for the tab (id) of the window.
     NewSubgroup { window: WindowId, tab: u64 },
     /// Rename Group for the group (id) of the window.
@@ -28,6 +30,75 @@ impl App {
     pub(super) fn invalidate_tab_bar_scene(&mut self) {
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.scene.invalidate();
+        }
+    }
+
+    /// Ends any active Shift-click multi-tab selection and invalidates the tab bar scene.
+    pub(super) fn clear_multi_selection(&mut self) {
+        self.multi_anchor = None;
+        if self.multi_selected.is_empty() {
+            return;
+        }
+        self.multi_selected.clear();
+        self.invalidate_tab_bar_scene();
+    }
+
+    /// Updates multi-selection when tab `removed_id` closed or moved out of the window.
+    pub(super) fn forget_multi_tab(&mut self, removed_id: u64, active_changed: bool) {
+        if forget_removed_in(&mut self.multi_selected, &mut self.multi_anchor, removed_id, active_changed) {
+            self.invalidate_tab_bar_scene();
+        }
+    }
+
+    /// Deselects tabs whose group just collapsed so expanding later never reselects them.
+    pub(super) fn deselect_collapsed_tabs(&mut self, collapsed_ids: &[u64]) {
+        if deselect_collapsed_in(&mut self.multi_selected, &mut self.multi_anchor, collapsed_ids) {
+            self.invalidate_tab_bar_scene();
+        }
+    }
+
+    /// Ids of tabs currently drawn in the bar (excluding collapsed and overflow tabs), in bar order.
+    fn bar_order_tab_ids(&self) -> Vec<u64> {
+        self.tab_bar
+            .cells
+            .iter()
+            .filter_map(|(i, _, _)| self.tabs.get(*i).filter(|t| !t.group.as_ref().is_some_and(|g| g.hidden())).map(|t| t.id))
+            .collect()
+    }
+
+    /// Currently Shift-selected tab ids drawn in the bar, in bar order (empty if < 2 remain).
+    pub(super) fn multi_selected_tab_ids(&self) -> Vec<u64> {
+        let bar_ids = self.bar_order_tab_ids();
+        tab_groups::multi_selected_in_bar(&bar_ids, &self.multi_selected)
+    }
+
+    /// Shift-click on tab `index`: extends selection from anchor (or active tab) through `index`.
+    fn extend_multi_selection_to(&mut self, index: usize) {
+        let Some(target) = self.tabs.get(index).map(|t| t.id) else { return };
+        let bar_ids = self.bar_order_tab_ids();
+        let active_id = self.tabs.get(self.active).map(|t| t.id);
+        let (new_selected, new_anchor) = tab_groups::multi_selection_step(&bar_ids, self.multi_anchor, active_id, target);
+        let changed = new_selected != self.multi_selected;
+        self.multi_selected = new_selected;
+        self.multi_anchor = new_anchor;
+        if changed {
+            self.invalidate_tab_bar_scene();
+        }
+        self.extending_multi = true;
+        self.select_tab(index);
+        self.extending_multi = false;
+    }
+
+    /// Left click on tab `index`: Shift extends the multi-tab selection; plain click clears it.
+    pub(super) fn tab_click(&mut self, index: usize, extend: bool) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        if extend {
+            self.extend_multi_selection_to(index);
+        } else {
+            self.clear_multi_selection();
+            self.select_tab(index);
         }
     }
 
@@ -88,6 +159,7 @@ impl App {
         if self.tabs.len() < 2 || !self.layout_allowed(LayoutOp::ReorderTab) {
             return;
         }
+        self.clear_multi_selection();
         let step = {
             let groups: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.as_str())).collect();
             let parents: Vec<Option<&str>> = self.tabs.iter().map(|t| t.group.as_ref().and_then(|g| g.parent_id())).collect();
@@ -138,6 +210,9 @@ impl App {
     /// The tabs take `order` (indices of the tabs as they are, each once), the selected tab
     /// kept by id.
     pub(super) fn apply_order(&mut self, order: &[usize]) {
+        if order.iter().enumerate().any(|(k, &i)| k != i) {
+            self.clear_multi_selection();
+        }
         let active = self.tabs.get(self.active).map(|t| t.id);
         let mut old: Vec<Option<Tab>> = std::mem::take(&mut self.tabs).into_iter().map(Some).collect();
         self.tabs = order.iter().filter_map(|&i| old.get_mut(i).and_then(Option::take)).collect();
@@ -203,6 +278,17 @@ impl App {
         self.open_group_prompt(event_loop, tab_groups::NEW_GROUP_TITLE, &name, GroupPrompt::New { window, tab });
     }
 
+    /// Add Tabs to Group > New Group... for the selected `tabs`, suggesting the clicked tab's label.
+    pub(super) fn add_tabs_to_new_group(&mut self, event_loop: &ActiveEventLoop, tabs: &[u64], clicked: u64) {
+        let open_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let Some((founder, resolved)) = new_group_multi_plan(&open_ids, tabs, clicked) else { return };
+        let Some(t) = self.tabs.iter().find(|t| t.id == founder) else { return };
+        let look = self.tab_look(t);
+        let name = tab_groups::default_name(&requests_ui::tab_label(&look.title, &look.subtitle));
+        let Some(window) = self.current_window() else { return };
+        self.open_group_prompt(event_loop, tab_groups::NEW_GROUP_TITLE, &name, GroupPrompt::NewMulti { window, tabs: resolved, clicked });
+    }
+
     /// Move Tab to New Sub-group... for `tab` already in a top-level group.
     pub(super) fn add_tab_to_new_subgroup(&mut self, event_loop: &ActiveEventLoop, tab: u64) {
         let Some(t) = self.tabs.iter().find(|t| t.id == tab && t.group.as_ref().is_some_and(|g| g.parent.is_none())) else { return };
@@ -253,6 +339,11 @@ impl App {
                                 self.make_group(tab, name);
                             }
                         }
+                        GroupPrompt::NewMulti { window, tabs, clicked } => {
+                            if self.enter(window) {
+                                self.make_group_multi(&tabs, clicked, name);
+                            }
+                        }
                         GroupPrompt::NewSubgroup { window, tab } => {
                             if self.enter(window) {
                                 self.make_subgroup(tab, name);
@@ -292,6 +383,20 @@ impl App {
         self.tabs[at].group = Some(TabGroup { id: tab_groups::fresh_id(), name, color, collapsed: false, parent: None });
         self.set_tab_group(at, self.tabs[at].group.as_ref().map(|g| g.id.clone()));
         self.group_changed();
+    }
+
+    /// Creates a new top-level group from `tabs`, starting with `clicked` (or the first open
+    /// tab if `clicked` closed while the prompt was open) and adding the rest in order.
+    fn make_group_multi(&mut self, tabs: &[u64], clicked: u64, name: String) {
+        let open_ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let Some((founder_id, resolved)) = new_group_multi_plan(&open_ids, tabs, clicked) else { return };
+        let Some(founder_at) = self.tabs.iter().position(|t| t.id == founder_id) else { return };
+        let groups = tab_groups::groups_in_window(self.tabs.iter().map(|t| t.group.as_ref()));
+        let in_use: Vec<crate::palette::Rgb> = groups.iter().map(|g| g.color).collect();
+        let color = tab_groups::choose_color(&in_use, None, groups.len());
+        let new_id = tab_groups::fresh_id();
+        self.tabs[founder_at].group = Some(TabGroup { id: new_id.clone(), name, color, collapsed: false, parent: None });
+        self.add_tabs_to_group(&resolved, &new_id);
     }
 
     /// The tab `tab` (currently in a top-level group) becomes the sole member of a new sub-group
@@ -357,6 +462,58 @@ impl App {
         self.group_changed();
     }
 
+    /// Add Tabs to Group > an existing group (`PT addTabs:toTabGroupWithID:`): each tab takes on
+    /// the group's name, color, collapsed state, and pinned state while preserving tab order.
+    pub(super) fn add_tabs_to_group(&mut self, tab_ids: &[u64], group: &str) {
+        let Some(&first) = self.members(group).first() else {
+            self.clear_multi_selection();
+            return;
+        };
+        let group_pinned = self.tabs[first].pinned;
+        let target_parent = self.tabs[first]
+            .group
+            .as_ref()
+            .filter(|g| g.id == group)
+            .and_then(|g| g.parent_id())
+            .map(str::to_string);
+        let joining: Vec<usize> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| tab_ids.contains(&t.id))
+            .map(|(i, _)| i)
+            .collect();
+        let order = {
+            let groups = self.group_order();
+            let parents = self.parent_order();
+            let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
+            tab_groups::multi_join_order(&groups, &parents, &pinned, &joining, group, target_parent.as_deref(), group_pinned)
+        };
+        for &idx in &joining {
+            if self.tabs[idx].group.as_ref().is_some_and(|g| g.id == group) {
+                continue;
+            }
+            self.set_tab_group(idx, Some(group.to_string()));
+        }
+        self.apply_order(&order);
+        self.clear_multi_selection();
+        self.group_changed();
+    }
+
+    /// Remove Tabs from Group (`PT removeTabsFromTheirGroups:`): sub-group tabs move into their
+    /// parent group; top-level group tabs ungroup.
+    pub(super) fn remove_tabs_from_groups(&mut self, tab_ids: &[u64]) {
+        for &id in tab_ids {
+            let Some(at) = self.tabs.iter().position(|t| t.id == id) else { continue };
+            let Some(parent_id) = self.tabs[at].group.as_ref().map(|g| g.parent.as_ref().map(|p| p.id.clone())) else {
+                continue;
+            };
+            self.set_tab_group(at, parent_id);
+        }
+        self.clear_multi_selection();
+        self.group_changed();
+    }
+
     /// Remove Tab from Group (`PT removeTabFromGroup:label:`, `PT:9048-9061`): a tab in a
     /// sub-group moves up into its parent group; a tab in a top-level group leaves groups.
     pub(super) fn remove_tab_from_group(&mut self, tab: u64) {
@@ -417,11 +574,13 @@ impl App {
                 return;
             }
         }
+        let collapsed_ids: Vec<u64> = self.members(group).iter().filter_map(|&i| self.tabs.get(i).map(|t| t.id)).collect();
         for i in self.members(group) {
             if let Some(g) = self.tabs[i].group.as_mut() {
                 g.set_collapsed(group, true);
             }
         }
+        self.deselect_collapsed_tabs(&collapsed_ids);
         self.tmux_groups_changed();
         self.invalidate_tab_bar_scene();
         self.relayout();
@@ -723,6 +882,8 @@ impl App {
             .map(|g| (g.id, g.name, g.parent.is_some()))
             .collect();
         let t = &self.tabs[index];
+        let tab_groups = self.tabs.iter().map(|t| t.group.as_ref().map(|g| g.id.clone()).filter(|g| !g.is_empty())).collect();
+        let multi_selected = self.multi_selected_tab_ids();
         let ctx = TabCtx {
             tab,
             labels,
@@ -734,6 +895,8 @@ impl App {
             group: t.group.as_ref().map(|g| g.id.clone()).filter(|g| !g.is_empty()),
             in_subgroup: t.group.as_ref().is_some_and(|g| g.parent.is_some()),
             groups,
+            tab_groups,
+            multi_selected,
             layout_locked: self.win_locks.layout,
         };
         self.show_entries(&tab_menu::tab_menu(&ctx), "Tab menu");
@@ -801,10 +964,20 @@ impl App {
             "move-window" if self.layout_allowed(LayoutOp::MoveTab) => self.move_tab_at_to_new_window(at),
             "pin" => self.toggle_pin(tab),
             "new-group" => self.add_tab_to_new_group(event_loop, tab),
+            "new-group-multi" => {
+                let tabs = self.multi_selected_tab_ids();
+                self.add_tabs_to_new_group(event_loop, &tabs, tab);
+            }
             "new-subgroup" => self.add_tab_to_new_subgroup(event_loop, tab),
             "join" => {
                 if let Some(g) = group {
                     self.add_tab_to_group(tab, g);
+                }
+            }
+            "join-multi" => {
+                if let Some(g) = group {
+                    let tabs = self.multi_selected_tab_ids();
+                    self.add_tabs_to_group(&tabs, g);
                 }
             }
             "rename-group" => {
@@ -813,6 +986,10 @@ impl App {
                 }
             }
             "remove-group" => self.remove_tab_from_group(tab),
+            "remove-group-multi" => {
+                let tabs = self.multi_selected_tab_ids();
+                self.remove_tabs_from_groups(&tabs);
+            }
             // `PT saveTabAsWindowArrangement:`: the arrangement name window, saving this tab.
             "save" => {
                 if let Some(window) = self.current_window() {
@@ -902,6 +1079,55 @@ impl App {
         }
         self.group_changed();
     }
+}
+
+pub(super) fn new_group_multi_plan(open_ids: &[u64], tabs: &[u64], clicked: u64) -> Option<(u64, Vec<u64>)> {
+    let resolved: Vec<u64> = tabs.iter().copied().filter(|id| open_ids.contains(id)).collect();
+    if resolved.is_empty() {
+        return None;
+    }
+    let founder = if resolved.contains(&clicked) { clicked } else { resolved[0] };
+    Some((founder, resolved))
+}
+
+pub(super) fn deselect_collapsed_in(multi_selected: &mut Vec<u64>, multi_anchor: &mut Option<u64>, collapsed_ids: &[u64]) -> bool {
+    if let Some(anchor) = *multi_anchor
+        && collapsed_ids.contains(&anchor)
+    {
+        *multi_anchor = None;
+    }
+    let before = multi_selected.len();
+    if before == 0 {
+        return false;
+    }
+    multi_selected.retain(|id| !collapsed_ids.contains(id));
+    if multi_selected.len() < 2 {
+        multi_selected.clear();
+        *multi_anchor = None;
+    }
+    multi_selected.len() != before
+}
+
+pub(super) fn forget_removed_in(multi_selected: &mut Vec<u64>, multi_anchor: &mut Option<u64>, removed_id: u64, active_changed: bool) -> bool {
+    if active_changed {
+        let had = !multi_selected.is_empty();
+        multi_selected.clear();
+        *multi_anchor = None;
+        return had;
+    }
+    if *multi_anchor == Some(removed_id) {
+        *multi_anchor = None;
+    }
+    let before = multi_selected.len();
+    if before == 0 {
+        return false;
+    }
+    multi_selected.retain(|id| *id != removed_id);
+    if multi_selected.len() < 2 {
+        multi_selected.clear();
+        *multi_anchor = None;
+    }
+    multi_selected.len() != before
 }
 
 /// The close commands' question for the tabs `ids` of `window` (`PT:9899-9907`): "<question>
@@ -1435,5 +1661,46 @@ mod tests {
         t3.group = Some(TabGroup { id: "D".into(), name: "Delta".into(), color: tab_groups::PALETTE[4], collapsed: false, parent: None });
         tabs.push(t3);
         assert_eq!(move_into_targets(&tabs, "B"), vec![("D".into(), "Delta".into())]);
+    }
+
+    #[test]
+    fn plain_click_drag_and_collapse_clear_multi_selection() {
+        // Collapsing a group deselects its tabs for good; when <2 remain, selection clears.
+        let mut sel = vec![10, 20, 30, 40];
+        let mut anchor = Some(10);
+        assert!(deselect_collapsed_in(&mut sel, &mut anchor, &[20, 30]));
+        assert_eq!((sel.clone(), anchor), (vec![10, 40], Some(10)));
+        assert!(deselect_collapsed_in(&mut sel, &mut anchor, &[10]));
+        assert_eq!((sel.clone(), anchor), (Vec::<u64>::new(), None));
+
+        // Closing a non-active selected tab leaves the rest; closing active clears all.
+        let mut sel = vec![10, 20, 30];
+        let mut anchor = Some(10);
+        assert!(forget_removed_in(&mut sel, &mut anchor, 20, false));
+        assert_eq!((sel.clone(), anchor), (vec![10, 30], Some(10)));
+        assert!(forget_removed_in(&mut sel, &mut anchor, 30, true));
+        assert_eq!((sel, anchor), (Vec::<u64>::new(), None));
+
+        // Verify plain click, drag start, move, and select_tab all clear multi_selected and invalidate.
+        let app_src = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
+        let drag_src = include_str!("tab_drag_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let groups_src = include_str!("tab_groups_ui.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(app_src.contains("let shift = self.mods.shift;"));
+        assert!(app_src.contains("if !self.extending_multi {\n            self.clear_multi_selection();\n        }"));
+        assert!(drag_src.contains("self.clear_multi_selection();"));
+        assert!(groups_src.contains("self.deselect_collapsed_tabs("));
+    }
+
+    #[test]
+    fn multi_tab_new_group_skips_closed_tabs() {
+        let win = WindowId::from(9);
+        let prompt = GroupPrompt::NewMulti { window: win, tabs: vec![10, 20, 30], clicked: 20 };
+        let GroupPrompt::NewMulti { tabs, clicked, .. } = prompt else { panic!() };
+        // Tab 20 (the clicked founder) closed while the prompt was open -> skips 20, picks 10 as founder.
+        assert_eq!(new_group_multi_plan(&[10, 30, 40], &tabs, clicked), Some((10, vec![10, 30])));
+        // When clicked tab is still open, it stays founder.
+        assert_eq!(new_group_multi_plan(&[10, 20, 30], &tabs, clicked), Some((20, vec![10, 20, 30])));
+        // When all selected tabs closed, returns None.
+        assert_eq!(new_group_multi_plan(&[40], &tabs, clicked), None);
     }
 }

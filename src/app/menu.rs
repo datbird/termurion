@@ -1872,12 +1872,27 @@ fn context_row_item(row: &crate::ctx_menu::Row, results: &mut Vec<muda::Result<(
     }
 }
 
-/// A context menu entry as a muda item: a check item when it has a check mark, a submenu with
-/// its entries (their append results go to `results`), or a separator.
+/// The mixed state's dash (muda has no third check state): a 16 by 16 bar in the menu's ink.
+pub(super) fn dash_icon() -> Option<Icon> {
+    let mut px = vec![0u8; 16 * 16 * 4];
+    for y in 7..9 {
+        for x in 3..13 {
+            let i = (y * 16 + x) * 4;
+            px[i..i + 4].copy_from_slice(&[0x60, 0x60, 0x60, 0xff]);
+        }
+    }
+    Icon::from_rgba(px, 16, 16).ok()
+}
+
+/// A context menu entry as a muda item: a check item when it has a check mark (or a dash icon
+/// for mixed state), a submenu with its entries (their append results go to `results`), or a
+/// separator.
 fn entry_item(e: &crate::tab_menu::Entry, results: &mut Vec<muda::Result<()>>) -> Box<dyn IsMenuItem> {
-    use crate::tab_menu::Entry;
+    use crate::tab_menu::{Check, Entry};
     match e {
-        Entry::Item { id, label, enabled, checked: Some(on) } => Box::new(CheckMenuItem::with_id(id.as_str(), label.replace('&', "&&"), *enabled, *on, None)),
+        Entry::Item { id, label, enabled, checked: Some(Check::On) } => Box::new(CheckMenuItem::with_id(id.as_str(), label.replace('&', "&&"), *enabled, true, None)),
+        Entry::Item { id, label, enabled, checked: Some(Check::Off) } => Box::new(CheckMenuItem::with_id(id.as_str(), label.replace('&', "&&"), *enabled, false, None)),
+        Entry::Item { id, label, enabled, checked: Some(Check::Mixed) } => Box::new(IconMenuItem::with_id(id.as_str(), label.replace('&', "&&"), *enabled, dash_icon(), None)),
         Entry::Item { id, label, enabled, checked: None } => Box::new(MenuItem::with_id(id.as_str(), label.replace('&', "&&"), *enabled, None)),
         Entry::Submenu { label, entries } => {
             let sub = Submenu::new(label.replace('&', "&&"), true);

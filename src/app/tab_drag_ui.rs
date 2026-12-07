@@ -133,6 +133,7 @@ impl App {
             if let Drag::Tab { began, .. } | Drag::Chip { began, .. } = &mut self.drag {
                 *began = true;
             }
+            self.clear_multi_selection();
             self.hide_tab_tip();
         }
         // Leaving the bar by far enough stays left for the rest of the drag.
@@ -396,6 +397,7 @@ impl App {
     /// `tab_groups::resolved_group`, then `reconcile`) and the order settles
     /// (`PT tabsDidReorder`). The selected tab stays selected. Returns the tab's id.
     fn place_dropped_tab(&mut self, from: usize, to: usize) -> u64 {
+        self.clear_multi_selection();
         let pinned: Vec<bool> = self.tabs.iter().map(|t| t.pinned).collect();
         let to = tab_drag::clamp_to_zone(from, to.min(self.tabs.len() - 1), &pinned);
         let active = self.tabs.get(self.active).map(|t| t.id);

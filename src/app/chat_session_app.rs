@@ -792,7 +792,7 @@ impl App {
                         None => menu.append(&muda::MenuItem::with_id(id, text, *enabled, None)),
                         Some(Tri::On) => menu.append(&muda::CheckMenuItem::with_id(id, text, *enabled, true, None)),
                         Some(Tri::Off) => menu.append(&muda::CheckMenuItem::with_id(id, text, *enabled, false, None)),
-                        Some(Tri::Mixed) => menu.append(&muda::IconMenuItem::with_id(id, text, *enabled, dash_icon(), None)),
+                        Some(Tri::Mixed) => menu.append(&muda::IconMenuItem::with_id(id, text, *enabled, super::menu::dash_icon(), None)),
                     }
                 }
             });
@@ -932,18 +932,6 @@ impl App {
 
 /// The indicator menu's ids are `aichat:ind:<index>` into the routes it was built with.
 const INDICATOR_ID: &str = "aichat:ind:";
-
-/// The mixed state's dash (muda has no third check state): a 16 by 16 bar in the menu's ink.
-fn dash_icon() -> Option<muda::Icon> {
-    let mut px = vec![0u8; 16 * 16 * 4];
-    for y in 7..9 {
-        for x in 3..13 {
-            let i = (y * 16 + x) * 4;
-            px[i..i + 4].copy_from_slice(&[0x60, 0x60, 0x60, 0xff]);
-        }
-    }
-    muda::Icon::from_rgba(px, 16, 16).ok()
-}
 
 #[cfg(test)]
 mod tests {

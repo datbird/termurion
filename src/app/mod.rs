@@ -1698,8 +1698,14 @@ pub struct App {
     /// The selected tab's id and the tab count at the last layout: a change selects anew.
     tab_seen: Option<(u64, usize)>,
     /// The press on the tab bar: what it hit, its click count (0 for the middle button),
-    /// whether Alt was held, and the id of the tab it hit.
+    /// whether Alt was held, whether Shift was held, and the id of the tab it hit.
     tab_press: Option<TabPress>,
+    /// Shift-selected tab ids in bar order (empty unless >= 2 tabs are selected).
+    multi_selected: Vec<u64>,
+    /// Anchor tab id kept across consecutive Shift-clicks.
+    multi_anchor: Option<u64>,
+    /// True while Shift-click calls `select_tab` so `select_tab` preserves `multi_selected`.
+    extending_multi: bool,
     /// `SelectsTabsOnMouseDown` as it was when this window opened (iTerm2 copies it into each
     /// tab bar it makes, `iTermTabBarControlView.m:58`; a change affects new windows only).
     tab_selects_on_down: bool,
@@ -3254,6 +3260,9 @@ pub fn run() {
         tab_keep_selected: true,
         tab_seen: None,
         tab_press: None,
+        multi_selected: Vec::new(),
+        multi_anchor: None,
+        extending_multi: false,
         tab_selects_on_down,
         dropdown_views,
         min_tab_drag,
@@ -3849,6 +3858,9 @@ impl App {
             return;
         }
         let changed = i != self.active;
+        if !self.extending_multi {
+            self.clear_multi_selection();
+        }
         if self.tab_switcher_active() && !self.tab_switcher_removing_tab() {
             self.cancel_tab_switcher_without_reselect();
         }
@@ -4093,6 +4105,7 @@ impl App {
             scale,
             active,
             hovered,
+            multi_selected: self.multi_selected.clone(),
             area_w: area.w,
             area_h: area.h,
             offset,
@@ -4266,23 +4279,24 @@ impl App {
             // The button draws pressed while its menu is open: the menu's modal loop draws
             // nothing, so the frame is drawn before it opens (`PSMOverflowPopUpButton mouseDown:`).
             MouseButton::Left if hit == Hit::Overflow => {
-                self.tab_press = Some((hit, 1, alt, None));
+                self.tab_press = Some((hit, 1, alt, false, None));
                 self.render();
                 self.show_tab_overflow();
                 self.tab_press = None;
                 self.redraw();
             }
             MouseButton::Left => {
+                let shift = self.mods.shift;
                 let clicks = self.count_tab_click(hit);
-                self.tab_press = Some((hit, clicks, alt, id));
+                self.tab_press = Some((hit, clicks, alt, shift, id));
                 self.tab_drag_press(hit);
                 if let Hit::Tab(i) = hit
                     && tab_layout::press_selects(self.tab_selects_on_down, alt, clicks) {
-                        self.select_tab(i);
+                        self.tab_click(i, shift);
                     }
                 self.redraw();
             }
-            MouseButton::Middle => self.tab_press = Some((hit, 0, alt, id)),
+            MouseButton::Middle => self.tab_press = Some((hit, 0, alt, false, id)),
             MouseButton::Right => match hit {
                 Hit::Tab(_) | Hit::Close(_) => {
                     if let Some(tab) = id {
@@ -4315,7 +4329,7 @@ impl App {
     #[allow(clippy::collapsible_match)] // the arm names the case and carries the rationale; a match guard would fold both into the pattern line
     fn tab_bar_release(&mut self, button: MouseButton, event_loop: &ActiveEventLoop) -> bool {
         use tab_layout::{Hit, Release};
-        let Some((down, clicks, _, _)) = self.tab_press else { return false };
+        let Some((down, clicks, _, shift, _)) = self.tab_press else { return false };
         let middle = clicks == 0;
         let ours = match button {
             MouseButton::Left => !middle,
@@ -4367,7 +4381,13 @@ impl App {
         let n = self.tabs.len();
         match tab_drag::after_drag(began, clicked) {
             Release::Close(i) => self.close_tab_at(i, event_loop),
-            Release::Select(i) if live(i, n) => self.select_tab(i),
+            Release::Select(i) if live(i, n) => {
+                if clicks == 1 {
+                    self.tab_click(i, shift);
+                } else {
+                    self.select_tab(i);
+                }
+            }
             Release::EditTitle(i) if live(i, n) => {
                 self.select_tab(i);
                 self.open_title_prompt(event_loop, true);
@@ -6045,6 +6065,7 @@ impl App {
             self.tabs.insert(at, Tab::titled(self.next_tab_id, Layout::new(id), id, title));
             self.next_tab_id += 1;
             self.active = at;
+            self.clear_multi_selection();
             self.check_alpha_surfaces();
             self.relayout();
         }
@@ -6243,11 +6264,13 @@ impl App {
                     tab.set_focused(tab.layout.panes()[0]);
                 }
             } else {
+                let was_active = t == self.active;
                 let gone = self.tabs.remove(t);
                 self.mru.forget(gone.id);
                 self.pane_seen.remove(&gone.id);
                 self.api_vars.forget(crate::api_vars::Scope::Tab, &gone.id.to_string());
                 self.active = crate::close_rules::active_after_close(self.active, t, self.tabs.len(), self.globals.bool("MoveLeftAfterClosingTab"));
+                self.forget_multi_tab(gone.id, was_active || self.tabs.is_empty());
                 // The neighbor selected may be hidden in a collapsed group.
                 self.expand_selected_group();
             }
@@ -7695,7 +7718,19 @@ impl App {
             let join = self.tab_join.as_ref().filter(|(w, _)| Some(*w) == self.current_window()).map(|(_, g)| g.clone());
             let joining = join.map(|join| tab_layout::Bar { join: Some(join), ..drawn.clone() });
             let drawn = joining.as_ref().unwrap_or(drawn);
-            let (key, overflow_down) = (self.focused && self.app_active, matches!(self.tab_press, Some((tab_layout::Hit::Overflow, _, _, _))));
+            let (key, overflow_down) = (self.focused && self.app_active, matches!(self.tab_press, Some((tab_layout::Hit::Overflow, _, _, _, _))));
+            if !self.multi_selected.is_empty() {
+                let shown = drawn
+                    .cells
+                    .iter()
+                    .filter(|(i, _, _)| self.tabs.get(*i).is_some_and(|t| self.multi_selected.contains(&t.id)))
+                    .count();
+                if shown < 2 {
+                    for l in &mut looks {
+                        l.multi_selected = false;
+                    }
+                }
+            }
             let pal = self.tab_palette();
             let positioned = tab_layout::Bar { position: self.tab_position(), ..drawn.clone() };
             let drawn = &positioned;
@@ -10060,15 +10095,15 @@ fn live_tab_hit(hit: Option<tab_layout::Hit>, tabs: usize) -> Option<tab_layout:
 }
 
 /// A press on the tab bar: what it hit, its click count (0 for the middle button), whether Alt
-/// was held, and the id of the tab it hit (None off the tabs).
-pub(super) type TabPress = (tab_layout::Hit, u8, bool, Option<u64>);
+/// was held, whether Shift was held, and the id of the tab it hit (None off the tabs).
+pub(super) type TabPress = (tab_layout::Hit, u8, bool, bool, Option<u64>);
 
 /// The press was on a tab (or its close button) that `id_at` no longer finds at the pressed
 /// index: a tab before it closed, or the tabs moved. iTerm2 holds the cell itself, so its
 /// release can never act on another tab.
 fn press_on_moved_tab(press: Option<TabPress>, id_at: impl Fn(usize) -> Option<u64>) -> bool {
     match press {
-        Some((tab_layout::Hit::Tab(i) | tab_layout::Hit::Close(i), _, _, id)) => id_at(i) != id,
+        Some((tab_layout::Hit::Tab(i) | tab_layout::Hit::Close(i), _, _, _, id)) => id_at(i) != id,
         _ => false,
     }
 }
@@ -10077,7 +10112,7 @@ fn press_on_moved_tab(press: Option<TabPress>, id_at: impl Fn(usize) -> Option<u
 /// iTerm2 marks it pressed in `mouseDown:` only).
 fn held_close(press: Option<TabPress>) -> Option<usize> {
     match press {
-        Some((tab_layout::Hit::Close(i), clicks, _, _)) if clicks > 0 => Some(i),
+        Some((tab_layout::Hit::Close(i), clicks, _, _, _)) if clicks > 0 => Some(i),
         _ => None,
     }
 }
@@ -11282,10 +11317,10 @@ mod tests {
     fn only_a_left_press_holds_a_close_button() {
         use tab_layout::Hit;
         // iTerm2 sets `closeButtonPressed` in `mouseDown:` only, never for the middle button.
-        assert_eq!(held_close(Some((Hit::Close(2), 1, false, Some(7)))), Some(2));
-        assert_eq!(held_close(Some((Hit::Close(2), 2, true, Some(7)))), Some(2));
-        assert_eq!(held_close(Some((Hit::Close(2), 0, false, Some(7)))), None, "a middle press");
-        assert_eq!(held_close(Some((Hit::Tab(2), 1, false, Some(7)))), None);
+        assert_eq!(held_close(Some((Hit::Close(2), 1, false, false, Some(7)))), Some(2));
+        assert_eq!(held_close(Some((Hit::Close(2), 2, true, false, Some(7)))), Some(2));
+        assert_eq!(held_close(Some((Hit::Close(2), 0, false, false, Some(7)))), None, "a middle press");
+        assert_eq!(held_close(Some((Hit::Tab(2), 1, false, false, Some(7)))), None);
         assert_eq!(held_close(None), None);
     }
 
@@ -11295,16 +11330,16 @@ mod tests {
         let ids = [10u64, 11, 12];
         let at = |i: usize| ids.get(i).copied();
         // The pressed tab is still where it was pressed.
-        assert!(!press_on_moved_tab(Some((Hit::Close(1), 1, false, Some(11))), at));
-        assert!(!press_on_moved_tab(Some((Hit::Tab(2), 0, false, Some(12))), at));
+        assert!(!press_on_moved_tab(Some((Hit::Close(1), 1, false, false, Some(11))), at));
+        assert!(!press_on_moved_tab(Some((Hit::Tab(2), 0, false, false, Some(12))), at));
         // A tab before it closed: index 1 now holds another tab, which must not close.
-        assert!(press_on_moved_tab(Some((Hit::Close(1), 1, false, Some(10))), at));
-        assert!(press_on_moved_tab(Some((Hit::Tab(1), 0, false, Some(10))), at), "a middle press");
+        assert!(press_on_moved_tab(Some((Hit::Close(1), 1, false, false, Some(10))), at));
+        assert!(press_on_moved_tab(Some((Hit::Tab(1), 0, false, false, Some(10))), at), "a middle press");
         // The pressed tab itself is gone off the end.
-        assert!(press_on_moved_tab(Some((Hit::Tab(3), 1, false, Some(13))), at));
+        assert!(press_on_moved_tab(Some((Hit::Tab(3), 1, false, false, Some(13))), at));
         // Presses off the tabs keep no tab.
-        assert!(!press_on_moved_tab(Some((Hit::Add, 1, false, None)), at));
-        assert!(!press_on_moved_tab(Some((Hit::Bar, 2, false, None)), at));
+        assert!(!press_on_moved_tab(Some((Hit::Add, 1, false, false, None)), at));
+        assert!(!press_on_moved_tab(Some((Hit::Bar, 2, false, false, None)), at));
         assert!(!press_on_moved_tab(None, at));
     }
 

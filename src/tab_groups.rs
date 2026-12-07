@@ -878,6 +878,83 @@ pub fn inherited_group(selected: usize, group: Option<&str>, landed: usize) -> O
     group.filter(|g| !g.is_empty() && landed == selected + 1).map(str::to_string)
 }
 
+/// The range of tab ids from `anchor` through `target` inclusive in `bar_order` (only tabs
+/// drawn in the bar: collapsed and overflowed tabs are excluded). Empty if either tab is absent.
+pub fn multi_selection_range(bar_order: &[u64], anchor: u64, target: u64) -> Vec<u64> {
+    let Some(a) = bar_order.iter().position(|&id| id == anchor) else { return Vec::new() };
+    let Some(t) = bar_order.iter().position(|&id| id == target) else { return Vec::new() };
+    let (first, last) = if a <= t { (a, t) } else { (t, a) };
+    bar_order[first..=last].to_vec()
+}
+
+/// Shift-click selection update (`PSMTabBarControl extendTabMultiSelectionToCell:`): keeps
+/// `current_anchor` when it is still drawn in `bar_order`, else anchors at `active`. When fewer
+/// than two tabs fall in the range (e.g. Shift-clicking the active tab or anchor), returns an
+/// empty selection and clears the anchor.
+pub fn multi_selection_step(bar_order: &[u64], current_anchor: Option<u64>, active: Option<u64>, target: u64) -> (Vec<u64>, Option<u64>) {
+    let anchor = current_anchor
+        .filter(|a| bar_order.contains(a))
+        .or_else(|| active.filter(|a| bar_order.contains(a)));
+    let range = anchor.map(|a| multi_selection_range(bar_order, a, target)).unwrap_or_default();
+    if range.len() < 2 {
+        (Vec::new(), None)
+    } else {
+        (range, anchor)
+    }
+}
+
+/// Filters `selected` to tabs currently drawn in `bar_order`, preserving bar order. Empty unless
+/// at least two tabs remain (`PSMTabBarControl multiSelectedTabViewItems`).
+pub fn multi_selected_in_bar(bar_order: &[u64], selected: &[u64]) -> Vec<u64> {
+    if selected.len() < 2 {
+        return Vec::new();
+    }
+    let visible: Vec<u64> = bar_order.iter().copied().filter(|id| selected.contains(id)).collect();
+    if visible.len() < 2 { Vec::new() } else { visible }
+}
+
+/// Computes the tab order after `joining` (input indices in bar order) join `group_id`
+/// (with optional `target_parent`) and pin state `group_pinned`. Pinning walks left-to-right and
+/// unpinning walks right-to-left so tabs crossing the pinned boundary stay in their original
+/// relative order before `canonical_order_nested` compacts groups.
+pub fn multi_join_order(
+    groups: &[Option<&str>],
+    parents: &[Option<&str>],
+    pinned: &[bool],
+    joining: &[usize],
+    group_id: &str,
+    target_parent: Option<&str>,
+    group_pinned: bool,
+) -> Vec<usize> {
+    let n = groups.len();
+    debug_assert!(parents.len() == n && pinned.len() == n, "parallel arrays required");
+    let mut flags = pinned.to_vec();
+    let mut cur_groups = groups.to_vec();
+    let mut cur_parents = parents.to_vec();
+    let mut order: Vec<usize> = (0..n).collect();
+    let walk: Vec<usize> = if group_pinned { joining.to_vec() } else { joining.iter().rev().copied().collect() };
+    for m in walk {
+        if m >= n || cur_groups[m] == Some(group_id) {
+            continue;
+        }
+        cur_groups[m] = Some(group_id);
+        cur_parents[m] = target_parent;
+        if flags[m] != group_pinned {
+            flags[m] = group_pinned;
+            if let Some(at) = order.iter().position(|&i| i == m) {
+                let now: Vec<bool> = order.iter().map(|&i| flags[i]).collect();
+                let to = pin_target(&now, at).min(order.len().saturating_sub(1));
+                order.remove(at);
+                order.insert(to, m);
+            }
+        }
+    }
+    let g: Vec<Option<&str>> = order.iter().map(|&i| cur_groups[i]).collect();
+    let p: Vec<Option<&str>> = order.iter().map(|&i| cur_parents[i]).collect();
+    let f: Vec<bool> = order.iter().map(|&i| flags[i]).collect();
+    canonical_order_nested(&g, &p, &f).into_iter().map(|k| order[k]).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1233,5 +1310,61 @@ mod tests {
         let mut pin = false;
         reconcile(&mut sole, &mut pin, &[(Some(&p_carrier), false)]);
         assert_eq!(sole.as_ref().and_then(|g| g.parent.as_ref()), Some(&ParentGroup { id: "P".into(), name: "Updated".into(), color: PALETTE[4], collapsed: false }));
+    }
+
+    #[test]
+    fn shift_click_selects_range_in_bar_order() {
+        let bar = [10, 20, 30, 40, 50];
+        // Active=20, Shift-click 40 -> selects [20, 30, 40] in bar order, anchor=20.
+        let (sel, anchor) = multi_selection_step(&bar, None, Some(20), 40);
+        assert_eq!(sel, vec![20, 30, 40]);
+        assert_eq!(anchor, Some(20));
+
+        // Subsequent Shift-click to the left (10) keeps anchor 20 -> [10, 20] in bar order.
+        let (sel, anchor) = multi_selection_step(&bar, anchor, Some(40), 10);
+        assert_eq!(sel, vec![10, 20]);
+        assert_eq!(anchor, Some(20));
+
+        // Shift-clicking the anchor itself ends the selection.
+        let (sel, anchor) = multi_selection_step(&bar, anchor, Some(10), 20);
+        assert_eq!(sel, Vec::<u64>::new());
+        assert_eq!(anchor, None);
+
+        // Shift-clicking the active tab with no prior selection leaves selection empty.
+        let (sel, anchor) = multi_selection_step(&bar, None, Some(30), 30);
+        assert_eq!(sel, Vec::<u64>::new());
+        assert_eq!(anchor, None);
+    }
+
+    #[test]
+    fn overflow_and_collapsed_tabs_excluded_from_multi_selection() {
+        // Tabs 20 and 30 are collapsed/overflowed so bar_order only has [10, 40, 50].
+        let bar = [10, 40, 50];
+        assert_eq!(multi_selection_range(&bar, 10, 40), vec![10, 40]);
+        assert_eq!(multi_selection_range(&bar, 10, 20), Vec::<u64>::new());
+
+        // Selection drops hidden/overflowed tabs; when <2 drawn tabs remain, returns empty.
+        let selected = [10, 20, 40];
+        assert_eq!(multi_selected_in_bar(&bar, &selected), vec![10, 40]);
+        assert_eq!(multi_selected_in_bar(&[40, 50], &selected), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn multi_tab_add_to_group_preserves_order_and_pin_state() {
+        // Joining a pinned group pins tabs left-to-right and keeps their relative order.
+        let groups = [A, None, None, None];
+        let parents = [None; 4];
+        let pinned = [true, false, false, false];
+        assert_eq!(multi_join_order(&groups, &parents, &pinned, &[1, 2], "a", None, true), vec![0, 1, 2, 3]);
+
+        // Joining an unpinned group unpins tabs right-to-left and keeps their relative order.
+        let groups2 = [None, None, B, A, None];
+        let parents2 = [None; 5];
+        let pinned2 = [true, true, true, false, false];
+        assert_eq!(multi_join_order(&groups2, &parents2, &pinned2, &[0, 1], "a", None, false), vec![2, 0, 1, 3, 4]);
+
+        // Taking a sub-range out of an existing group keeps the remaining members together.
+        let groups3 = [B, B, B, B];
+        assert_eq!(multi_join_order(&groups3, &[None; 4], &[false; 4], &[1, 2], "a", None, false), vec![0, 3, 1, 2]);
     }
 }
