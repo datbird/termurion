@@ -226,6 +226,17 @@ path = ["Shell"]
 separator = true
 
 [[item]]
+path = ["Shell", "New Floating Pane with Current Profile"]
+selector = "newFloatingPaneWithCurrentProfile:"
+identifier = "New Floating Pane with Current Profile"
+key = "n"
+mods = ["opt", "cmd"]
+
+[[item]]
+path = ["Shell"]
+separator = true
+
+[[item]]
 path = ["Shell", "Duplicate Window"]
 selector = "duplicateWindow:"
 identifier = "Duplicate Window"
@@ -1500,6 +1511,11 @@ selector = "movePane:"
 identifier = "Move Session to Split Pane"
 
 [[item]]
+path = ["Session", "Move Session", "Move Session to Floating Pane"]
+selector = "moveSessionToFloatingPane:"
+identifier = "Move Session to Floating Pane"
+
+[[item]]
 path = ["Session"]
 separator = true
 
@@ -2170,6 +2186,60 @@ selector = "movePaneDividerRight:"
 identifier = "Resize Split Pane.Move Divider Right"
 key = ""
 mods = ["ctrl", "cmd"]
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes"]
+selector = ""
+submenu = true
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes", "Bring to Front"]
+selector = "bringFloatingPaneToFront:"
+identifier = "Floating Panes.Bring to Front"
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes", "Send to Back"]
+selector = "sendFloatingPaneToBack:"
+identifier = "Floating Panes.Send to Back"
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes", "Select Next Floating Pane"]
+selector = "selectNextFloatingPane:"
+identifier = "Floating Panes.Select Next Floating Pane"
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes", "Dock Floating Pane"]
+selector = "dockFloatingPane:"
+identifier = "Floating Panes.Dock Floating Pane"
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes", "Hide Floating Panes"]
+selector = "toggleFloatingPanesHidden:"
+identifier = "Floating Panes.Hide Floating Panes"
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes"]
+separator = true
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes", "Move Floating Pane Up"]
+selector = "moveFloatingPaneUp:"
+identifier = "Floating Panes.Move Floating Pane Up"
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes", "Move Floating Pane Down"]
+selector = "moveFloatingPaneDown:"
+identifier = "Floating Panes.Move Floating Pane Down"
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes", "Move Floating Pane Left"]
+selector = "moveFloatingPaneLeft:"
+identifier = "Floating Panes.Move Floating Pane Left"
+
+[[item]]
+path = ["Window", "Split Pane", "Floating Panes", "Move Floating Pane Right"]
+selector = "moveFloatingPaneRight:"
+identifier = "Floating Panes.Move Floating Pane Right"
 
 [[item]]
 path = ["Window", "Split Pane", "Lock Split Pane Width"]

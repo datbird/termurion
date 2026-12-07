@@ -309,7 +309,10 @@ impl App {
         c.alt = self.mods.alt;
         let may_move = !c.layout_locked && !locked;
         c.move_to_tab_ok = may_move && many;
-        c.move_to_window_ok = may_move && self.tabs.iter().map(|t| t.layout.panes().len()).sum::<usize>() > 1;
+        c.move_to_window_ok = may_move && self.tabs.iter().map(|t| t.pane_count()).sum::<usize>() > 1;
+        c.is_floating = self.tabs.iter().any(|t| t.floats.contains(id));
+        c.can_dock_floating = self.can_dock_floating_pane(id);
+        c.can_float_pane = self.can_float_tiled_pane(id);
         c.pasteable = self.clipboard_pasteable();
         c.has_coprocess = self.panes.get(&id).is_some_and(|p| p.coprocess_command().is_some());
         c.restartable = self.restartable(id);
@@ -337,7 +340,7 @@ impl App {
         let Some(item) = id.strip_prefix(CTX_ID) else { return false };
         let Some(pend) = self.ctx_pending.take() else { return true };
         let focused = self.tabs.get(self.active).map(|t| t.focused());
-        let in_tab = self.tabs.get(self.active).is_some_and(|t| t.layout.panes().contains(&pend.pane));
+        let in_tab = self.tabs.get(self.active).is_some_and(|t| t.has_pane(pend.pane));
         match ctx_pick(id, pend.pane, focused, in_tab) {
             CtxPick::Gone => {}
             CtxPick::Swap(pane) => self.start_pane_move(pane, false, event_loop),
@@ -355,7 +358,7 @@ impl App {
                 if let Some(item) = crate::menus::by_id(&id) {
                     self.run_command(item, event_loop);
                 }
-                let back = self.tabs.get(self.active).and_then(|t| restore_focus(restore, pend.pane, t.layout.panes().contains(&pend.pane), t.focused(), t.zoomed.is_some(), |p| t.layout.panes().contains(&p)));
+                let back = self.tabs.get(self.active).and_then(|t| restore_focus(restore, pend.pane, t.has_pane(pend.pane), t.focused(), t.zoomed.is_some(), |p| t.has_pane(p)));
                 if let (Some(pane), Some(t)) = (back, self.tabs.get_mut(self.active)) {
                     t.set_focused(pane);
                     self.refresh_route();
@@ -422,6 +425,7 @@ impl App {
             "openurl" => Some(crate::browser::Style::Tab),
             "openurlv" => Some(crate::browser::Style::Vertical),
             "openurlh" => Some(crate::browser::Style::Horizontal),
+            "openurlf" => Some(crate::browser::Style::Floating),
             _ => None,
         } {
             if let Some(text) = pend.selection {
@@ -668,7 +672,7 @@ mod tests {
         // Every own action the builder names is handled by a pick.
         let menu = include_str!("../ctx_menu.rs");
         let menu = &menu[..menu.find("#[cfg(test)]").unwrap()];
-        for action in ["cmdinfo", "removemark", "unfold", "fold", "scp", "openurl", "openurlv", "openurlh", "quicklook", "searchweb", "mail", "swappane", "copylink", "sendselection", "snippet", "reveal", "togglebroadcast", "lockpane", "lockall", "unlockall", "stopcoprocess", "tsbaseline", "tsdisable"] {
+        for action in ["cmdinfo", "removemark", "unfold", "fold", "scp", "openurl", "openurlv", "openurlh", "openurlf", "quicklook", "searchweb", "mail", "swappane", "copylink", "sendselection", "snippet", "reveal", "togglebroadcast", "lockpane", "lockall", "unlockall", "stopcoprocess", "tsbaseline", "tsdisable"] {
             assert!(menu.contains(&format!("\"{action}\"")) || menu.contains(&format!("\"{action}.")), "the menu builds {action}");
             if !["swappane"].contains(&action) {
                 assert!(pick.contains(&format!("\"{action}\"")) || src.contains(&format!("\"{action}\"")), "{action} has a pick");

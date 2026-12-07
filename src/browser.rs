@@ -1399,13 +1399,14 @@ pub enum Style {
     Window,
     Vertical,
     Horizontal,
+    Floating,
 }
 
-/// A split becomes a tab where the current tab cannot take a session of Termurion's own (a tmux
-/// tab; iTerm2 3932d4608).
+/// A split or float becomes a tab where the current tab cannot take a session of Termurion's own
+/// (a tmux tab; iTerm2 3932d4608).
 pub fn style_for(style: Style, split_allowed: bool) -> Style {
     match style {
-        Style::Vertical | Style::Horizontal if !split_allowed => Style::Tab,
+        Style::Vertical | Style::Horizontal | Style::Floating if !split_allowed => Style::Tab,
         other => other,
     }
 }
@@ -1481,7 +1482,7 @@ pub fn open_decision(url: &str, style: Style, upsell: bool, allowed: bool, runti
         return if runtime || saved_upsell == Some(1) { Open::System } else { Open::Upsell };
     }
     match style {
-        Style::Vertical | Style::Horizontal => Open::Local(style),
+        Style::Vertical | Style::Horizontal | Style::Floating => Open::Local(style),
         Style::Tab | Style::Window => match saved_open_links {
             Some(0) => Open::System,
             Some(1) => Open::Local(style),

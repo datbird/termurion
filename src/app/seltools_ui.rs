@@ -12,7 +12,7 @@ use crate::seltools::{self, End};
 
 /// Menu items with a check mark that milestone 4c adds, by selector.
 pub(super) const CHECKED: &[&str] =
-    &["toggleLocationLocked:", "browserToggleToolbar:", "toggleSelectionRespectsSoftBoundaries:", "toggleCopyMode:", "toggleShowTimestamps:", "toggleCursorGuide:", "showHideNotes:", "editSessionNote:", "toggleBufferInput:", "toggleEnableTriggersInInteractiveApps:", "toggleNotifyOnStatusChange:", "togglePinHotkeyWindow:", "disableBroadcasting:", "enableSendInputToAllTabs:", "enableSendInputToAllPanes:", "toggleUseBackgroundPatternIndicator:", "toggleBroadcastSource:", "toggleTmuxPausePane:", "toggleAutoCommandHistory:", "toggleShowClippings:", "toggleShowInlineChat:", "toggleToolbeltVisibility:", "toggleAutoComposer:", "toggleFullScreenTabBar:", "toggleUseTransparency:", "toggleDisableTransparencyForActiveWindow:", "toggleLockSplitPaneWidth:", "debugLogging:"];
+    &["toggleLocationLocked:", "browserToggleToolbar:", "toggleSelectionRespectsSoftBoundaries:", "toggleCopyMode:", "toggleShowTimestamps:", "toggleCursorGuide:", "showHideNotes:", "editSessionNote:", "toggleBufferInput:", "toggleEnableTriggersInInteractiveApps:", "toggleNotifyOnStatusChange:", "togglePinHotkeyWindow:", "disableBroadcasting:", "enableSendInputToAllTabs:", "enableSendInputToAllPanes:", "toggleUseBackgroundPatternIndicator:", "toggleBroadcastSource:", "toggleTmuxPausePane:", "toggleAutoCommandHistory:", "toggleShowClippings:", "toggleShowInlineChat:", "toggleToolbeltVisibility:", "toggleAutoComposer:", "toggleFullScreenTabBar:", "toggleUseTransparency:", "toggleDisableTransparencyForActiveWindow:", "toggleLockSplitPaneWidth:", "toggleFloatingPanesHidden:", "debugLogging:"];
 
 impl App {
     /// Edit > Copy with Styles: plain text, HTML, and RTF in the profile's font and colors.
@@ -90,6 +90,7 @@ impl App {
                 crate::transparency::checks(self.window_uses_transparency(), self.globals.bool(crate::transparency::DISABLE_KEY_WINDOW_KEY)).iter().any(|(s, on)| *s == selector && *on)
             }
             "toggleLockSplitPaneWidth:" => self.width_lock_checked(),
+            "toggleFloatingPanesHidden:" => self.tabs.get(self.active).is_some_and(|t| t.floats.hidden),
             "toggleFullScreenTabBar:" => self.globals.bool("ShowFullScreenTabBar"),
             "toggleCopyMode:" => self.focused_id().is_some_and(|id| self.copy_modes.contains_key(&id) || self.is_browser_copy_mode(id)),
             "toggleShowTimestamps:" => self.focused_id().is_some_and(|id| self.stamps_on(id)),

@@ -140,6 +140,7 @@ pub enum How {
     Window,
     SplitRight,
     SplitDown,
+    FloatingPane,
     /// The first profile in a new window and the rest as its tabs ("New Tabs in New Window").
     TabsInNewWindow,
     /// The first profile in a new window and the rest split into it (Alt on a split button); the
@@ -155,12 +156,13 @@ pub struct Buttons {
     pub new_window_title: &'static str,
     pub new_tabs_in_new_window: bool,
     pub splits: bool,
+    pub floating_pane: bool,
 }
 
 /// Which buttons are enabled for `selected` profiles; `window_exists` is whether a terminal window is open.
 pub fn profiles_buttons(selected: usize, window_exists: bool, any_prevents_tabs: bool) -> Buttons {
     if selected == 0 {
-        return Buttons { new_tab: false, new_window: false, new_window_title: "New Window", new_tabs_in_new_window: false, splits: false };
+        return Buttons { new_tab: false, new_window: false, new_window_title: "New Window", new_tabs_in_new_window: false, splits: false, floating_pane: false };
     }
     // New Tab stays enabled with no window: its shortcut is Enter (`PWC:372-374`).
     Buttons {
@@ -169,6 +171,7 @@ pub fn profiles_buttons(selected: usize, window_exists: bool, any_prevents_tabs:
         new_window_title: if selected > 1 { "New Windows" } else { "New Window" },
         new_tabs_in_new_window: selected > 1 && !any_prevents_tabs,
         splits: selected > 1 || window_exists,
+        floating_pane: window_exists,
     }
 }
 
@@ -343,6 +346,8 @@ pub enum Step {
     Window(String),
     /// A split of the current pane (side by side when the flag is true).
     Split(bool, String),
+    /// A floating pane in the current tab.
+    FloatingPane(String),
     /// A new window with the first profile, and the rest as its tabs or splits.
     NewWindow(String, Rest),
 }
@@ -371,6 +376,7 @@ pub fn open_plan(guids: &[String], how: How, window_exists: bool) -> Vec<Step> {
     match how {
         How::Tab => guids.iter().cloned().map(Step::Tab).collect(),
         How::Window => guids.iter().cloned().map(Step::Window).collect(),
+        How::FloatingPane => guids.iter().cloned().map(Step::FloatingPane).collect(),
         How::TabsInNewWindow => vec![in_new_window(Rest::Tabs(rest.to_vec()))],
         How::SplitsInNewWindow(side) => vec![in_new_window(Rest::Splits(side, rest.to_vec()))],
         How::SplitRight | How::SplitDown => {
@@ -549,6 +555,8 @@ pub struct SettingsWindow {
     /// Whether a terminal window is open; the app sets it before each redraw (it enables the
     /// Profiles window's split buttons).
     pub window_exists: bool,
+    /// Whether the current terminal window can create a floating pane (enables New Floating Pane).
+    pub can_create_float: bool,
     /// Effective UI-element state from `App::presence_tick`, used to force `ShowMenuBarItem`.
     pub ui_element_now: bool,
     /// Set by Pointer > Quick Look Configure sheet when user toggles "Preview links to any domain on hover".
@@ -742,6 +750,7 @@ impl SettingsWindow {
             list: Default::default(),
             list_init: false,
             window_exists: true,
+            can_create_float: true,
             ui_element_now: false,
             quick_look_allow_all: None,
             quick_look_runtime_ok: false,
@@ -850,6 +859,7 @@ impl SettingsWindow {
             }
         }
         let window_exists = self.window_exists;
+        let can_create_float = self.can_create_float;
         let ui_element_now = self.ui_element_now;
         let list = &mut self.list;
         let list_rows = crate::profile_list::rows(&store.profiles);
@@ -1202,6 +1212,9 @@ impl SettingsWindow {
                                     How::SplitDown
                                 });
                             }
+                        }
+                        if ui.add_enabled(b.floating_pane && can_create_float, egui::Button::new("New Floating Pane")).clicked() {
+                            edit = open(How::FloatingPane);
                         }
                         if ui.button("Edit Profiles\u{2026}").clicked() {
                             edit = Edit::EditProfiles(ordered.first().cloned());
@@ -3025,7 +3038,12 @@ mod tests {
         assert_eq!(open_plan(&abc, How::SplitsInNewWindow(true), true), vec![Step::NewWindow("a".into(), Rest::Splits(true, g(&["b", "c"])))]);
         assert_eq!(open_plan(&abc[..1], How::SplitsInNewWindow(true), true), vec![Step::Window("a".into())], "one profile is a plain window");
         assert_eq!(open_plan(&abc[..1], How::TabsInNewWindow, true), vec![Step::Window("a".into())]);
+        assert_eq!(open_plan(&abc[..2], How::FloatingPane, true), vec![Step::FloatingPane("a".into()), Step::FloatingPane("b".into())]);
         assert!(open_plan(&[], How::Tab, true).is_empty());
+        assert!(!profiles_buttons(0, true, false).floating_pane);
+        assert!(!profiles_buttons(1, false, false).floating_pane);
+        assert!(profiles_buttons(1, true, false).floating_pane);
+        assert!(closes_after(true, How::FloatingPane, Opener::ProfilesWindow));
     }
 
     #[test]

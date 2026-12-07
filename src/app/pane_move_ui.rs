@@ -1036,6 +1036,7 @@ impl App {
         if self.pane_move_refused(source) || self.pane_window_forbids(dest, crate::winmodel::LayoutOp::MovePane) {
             return Err(bf::MOVE_LOCKED);
         }
+        check_move_destination(self.is_float_anywhere(dest))?;
         if source == dest {
             return Ok(());
         }
@@ -1059,7 +1060,7 @@ impl App {
         Ok(())
     }
 
-    /// A tab that left: its MRU entry, broadcast setting and variables go.
+/// A tab that left: its MRU entry, broadcast setting and variables go.
     fn forget_tab(&mut self, id: u64) {
         self.mru.forget(id);
         self.broadcast_tabs.remove(&id);
@@ -1208,6 +1209,14 @@ impl App {
 
 /// One look (`SplitSelectionView drawSourceWithMessage:`): the fill at `ALPHA`, an outer border
 /// and one point in an inner one, and the message white over a black shadow, centered, its
+/// `MoveSession.DestinationIsFloating` (`MoveSessionBuiltInFunction.swift:67-72`).
+fn check_move_destination(dest_is_floating: bool) -> Result<(), &'static str> {
+    if dest_is_floating {
+        return Err(crate::builtin_fns::MOVE_DEST_FLOATING);
+    }
+    Ok(())
+}
+
 /// bottom a third of the way down. The text under the box is cut out.
 fn draw_look(frame: &mut scene::Frame, rect: Rect, [fill, border, inner]: [crate::palette::Rgb; 3], text: &str, cell: (f32, f32), scale: f32) {
     use crate::palette::rgb;
@@ -1498,5 +1507,22 @@ mod tests {
         });
         assert_eq!(cancel_title_drag(&mut drag2, &mut pick2, DragLost::FocusLost), Some(false));
         assert!(cache2.shown());
+    }
+
+    #[test]
+    fn move_session_to_floating_pane_refuses_a_float_target() {
+        use crate::floating::{CellRect, Float};
+        assert_eq!(crate::builtin_fns::MOVE_DEST_FLOATING, "Can\u{2019}t move a session into a floating pane");
+        assert_eq!(check_move_destination(true), Err(crate::builtin_fns::MOVE_DEST_FLOATING));
+        assert_eq!(check_move_destination(false), Ok(()));
+        // Moving a float onto a tiled pane docks it cleanly.
+        let mut tab = Tab::new(1, Layout::new(1), 1);
+        tab.floats.push(Float::new(2, CellRect::new(10.0, 10.0, 20, 8)));
+        let mut tabs = vec![tab];
+        assert_eq!(apply_drop(&mut tabs, 2, 1, pane_move::Drop::Split { axis: Axis::Row, before: false }), Applied::Moved { emptied_tab: None });
+        assert!(tabs[0].floats.is_empty());
+        assert_eq!(tabs[0].layout.panes(), vec![1, 2]);
+        let src = include_str!("pane_move_ui.rs");
+        assert!(src.contains("check_move_destination(self.is_float_anywhere(dest))?"));
     }
 }

@@ -77,6 +77,7 @@ pub fn classify(action: &str) -> PointerAct {
         | "kNewTabWithProfilePointerAction"
         | "kNewVerticalSplitWithProfilePointerAction"
         | "kNewHorizontalSplitWithProfilePointerAction"
+        | "kNewFloatingPaneWithProfilePointerAction"
         | "kSelectMenuItemPointerAction"
         | "kInvokeScriptFunction"
         | "kSelectNextPanePointerAction"

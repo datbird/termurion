@@ -52,6 +52,9 @@ impl App {
                 Step::Tab(g) => self.new_tab(Some(&g)),
                 Step::Window(g) => self.pending_windows.push(windows_ui::NewWindow::Profile(Some(g))),
                 Step::Split(side_by_side, g) => self.split(if side_by_side { Axis::Row } else { Axis::Column }, Some(&g)),
+                Step::FloatingPane(g) => {
+                    self.new_floating_pane(Some(&g), true);
+                }
                 Step::NewWindow(first, rest) => self.pending_windows.push(windows_ui::NewWindow::ProfilesIn(first, rest)),
             }
         }

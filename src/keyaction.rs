@@ -322,7 +322,7 @@ fn arg_of(code: i64) -> Arg {
         12 => Arg::Text,
         38 | 76 => Arg::VimText,
         25 => Arg::MenuItem,
-        26..=29 | 37 => Arg::Profile,
+        26..=29 | 37 | 77 => Arg::Profile,
         40 => Arg::ColorPreset,
         78 => Arg::Encoding,
         66 => Arg::Sequence,
@@ -358,7 +358,7 @@ pub fn groups() -> Vec<(&'static str, Vec<i64>)> {
     keymaps_groups().iter().map(|(g, items)| (g.as_str(), items.iter().map(|(c, _)| *c).collect())).collect()
 }
 
-/// Every action code, -1 to 76 and 78, with iTerm2's menu name (77 is not here yet).
+/// Every action code, -1 to 78, with iTerm2's menu name.
 pub fn actions() -> &'static [ActionInfo] {
     static LIST: OnceLock<Vec<ActionInfo>> = OnceLock::new();
     LIST.get_or_init(|| {
@@ -407,19 +407,32 @@ mod tests {
 
     #[test]
     fn every_action_code_has_a_name() {
-        assert_eq!(actions().len(), 79); // -1 through 76, and 78
+        assert_eq!(actions().len(), 80); // -1 through 78
         assert_eq!(info(32).unwrap().name, "Cycle Tabs Forward");
         assert_eq!(info(14).unwrap().name, "Unsupported Command");
         assert!(groups().iter().any(|(g, items)| *g == "Send Keystrokes" && items.contains(&12)));
     }
 
     #[test]
-    fn actions_list_runs_to_78() {
-        assert_eq!(actions().len(), 79);
-        assert!(info(77).is_none(), "77 waits for the floating pane action");
+    fn actions_list_runs_to_78_with_77() {
+        assert_eq!(actions().len(), 80);
+        let f = info(77).unwrap();
+        assert_eq!((f.name.as_str(), f.arg), ("New Floating Pane with Profile", Arg::Profile));
+        assert!(groups().iter().any(|(g, items)| *g == "Split" && items.contains(&77)));
         let a = info(78).unwrap();
         assert_eq!((a.name.as_str(), a.arg), ("Set Character Encoding\u{2026}", Arg::Encoding));
         assert!(groups().iter().any(|(g, items)| *g == "Profile" && items.contains(&78)));
+    }
+
+    #[test]
+    fn action_77_opens_a_float() {
+        assert_eq!(status(77), Status::Done);
+        assert_eq!(info(77).unwrap().arg, Arg::Profile);
+        let b = Binding::new(77, "prof-guid");
+        assert_eq!(Binding::from_value(&b.to_value()).unwrap(), b);
+        assert_eq!(crate::browser_keys::classify(&b), crate::browser_keys::KeyAct::Session);
+        let actions = include_str!("app/actions.rs");
+        assert!(actions.contains("77 => self.open_float_with_profile(&b.text)"), "action 77 opens a floating pane");
     }
 
     #[test]

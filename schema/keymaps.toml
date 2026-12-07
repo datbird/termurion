@@ -326,6 +326,7 @@ name = "Split"
 items = [
   [28, "Split Horizontally with Profile"],
   [29, "Split Vertically with Profile"],
+  [77, "New Floating Pane with Profile"],
 ]
 
 [[action_group]]

@@ -4134,7 +4134,7 @@ mod tests {
                 Kind::Int,
                 Value::Integer(-1),
                 "How should new instances be opened when triggered by scripts or external applications?".into(),
-                "\n-1: Use legacy settings (default)\n0: New Window\n1: New Tab\n2: Vertical Split Pane\n3: Horizontal Split Pane\nThis provides a unified setting for controlling external instance creation.".into(),
+                "\n-1: Use legacy settings (default)\n0: New Window\n1: New Tab\n2: Vertical Split Pane\n3: Horizontal Split Pane\n4: Floating Pane\nThis provides a unified setting for controlling external instance creation.".into(),
             ),
         ];
         for (key, section, kind, default, label, rest) in rows {

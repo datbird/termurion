@@ -221,6 +221,12 @@ pub struct Ctx {
     pub terminal_state: TerminalState,
     /// The FX Profile submenu rows (empty: no item).
     pub fx_profile: Vec<Row>,
+    /// This pane is a floating pane (`contextMenuSessionIsFloating:`).
+    pub is_floating: bool,
+    /// A floating pane that can dock into the tiled layout (`contextMenuCanDockFloatingPane:`).
+    pub can_dock_floating: bool,
+    /// A tiled pane that can lift into a floating pane (`contextMenuCanFloatPane:`).
+    pub can_float_pane: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -391,6 +397,7 @@ fn main_rows(m: &mut Vec<Row>, c: &Ctx) {
             if c.locally_openable {
                 m.push(item("openurlv", "Open URL in Vertical Split Pane", sel && !c.layout_locked));
                 m.push(item("openurlh", "Open URL in Horizontal Split Pane", sel && !c.layout_locked));
+                m.push(item("openurlf", "Open URL in Floating Pane", sel && !c.layout_locked));
                 sep(m);
             }
         }
@@ -416,17 +423,26 @@ fn main_rows(m: &mut Vec<Row>, c: &Ctx) {
         sep(m);
     }
     // CMH:583-594.
-    m.push(command("Shell > Split Vertically with Current Profile", "Split Pane Vertically", !c.layout_locked));
-    m.push(command("Shell > Split Horizontally with Current Profile", "Split Pane Horizontally", !c.layout_locked));
+    m.push(command("Shell > Split Vertically with Current Profile", "Split Pane Vertically", !c.layout_locked && !c.is_floating));
+    m.push(command("Shell > Split Horizontally with Current Profile", "Split Pane Horizontally", !c.layout_locked && !c.is_floating));
     sep(m);
     // CMH:596-607.
     let may_move = !c.pane_locked && !c.layout_locked;
     m.push(command("Session > Move Session > Move Session to Split Pane", "Move Session to Split Pane", may_move));
+    if c.can_float_pane {
+        m.push(command("Session > Move Session > Move Session to Floating Pane", "Move Session to Floating Pane", true));
+    }
     if c.tab_has_many {
         m.push(command("Session > Move Session > Move Session to Tab", "Move Session to Tab", c.move_to_tab_ok));
     }
     m.push(command("Session > Move Session > Move Session to Window", "Move Session to Window", c.move_to_window_ok));
     m.push(item("swappane", "Swap With Session\u{2026}", may_move));
+    if c.is_floating {
+        sep(m);
+        m.push(command("Window > Split Pane > Floating Panes > Dock Floating Pane", "Dock Floating Pane", c.can_dock_floating));
+        m.push(command("Window > Split Pane > Floating Panes > Bring to Front", "Bring to Front", true));
+        m.push(command("Window > Split Pane > Floating Panes > Send to Back", "Send to Back", true));
+    }
     sep(m);
     // CMH:612-640.
     m.push(command("Edit > Copy", "Copy", sel));
@@ -739,11 +755,11 @@ mod tests {
         c.quick_look = true;
         let ids = |c: &Ctx| build(c).iter().filter_map(|r| if let Row::Item { id, .. } = r { Some(id.clone()) } else { None }).collect::<Vec<_>>();
         let has = |c: &Ctx, name: &str| ids(c).iter().any(|i| i.ends_with(name));
-        assert!(!has(&c, "openurl") && !has(&c, "openurlv") && !has(&c, "openurlh"), "text that makes no URL has no Open Selection as URL");
+        assert!(!has(&c, "openurl") && !has(&c, "openurlv") && !has(&c, "openurlh") && !has(&c, "openurlf"), "text that makes no URL has no Open Selection as URL");
         assert!(has(&c, "searchweb") && has(&c, "quicklook"), "the rest of the web items stay");
         c.short = Some("code.claude.com/docs".into());
         c.open_url = true;
-        assert!(has(&c, "openurl") && has(&c, "openurlv") && has(&c, "openurlh"));
+        assert!(has(&c, "openurl") && has(&c, "openurlv") && has(&c, "openurlh") && has(&c, "openurlf"));
     }
 
     /// A short selection of a word: the short-selection items (`CMH:535-562`), a locally openable URL's splits and Quick Look.
@@ -762,7 +778,7 @@ mod tests {
         let from = got.iter().position(|l| l == "Copy Base64-Encoded").unwrap();
         // CMH:464-470: the base64 copy closes the helpers with a line (CMH:502-504), then the download item (CMH:548) and the web items (CMH:549-563).
         assert_eq!(
-            &got[from..from + 13],
+            &got[from..from + 14],
             [
                 "Copy Base64-Encoded",
                 "----",
@@ -770,6 +786,7 @@ mod tests {
                 "Open Selection as URL",
                 "Open URL in Vertical Split Pane",
                 "Open URL in Horizontal Split Pane",
+                "Open URL in Floating Pane",
                 "----",
                 "Quick Look Link",
                 "Search the Web for Selection",
@@ -785,6 +802,7 @@ mod tests {
         c.layout_locked = true;
         let locked = lines(&c);
         assert!(locked.contains(&"Open URL in Vertical Split Pane (disabled)".to_string()));
+        assert!(locked.contains(&"Open URL in Floating Pane (disabled)".to_string()));
         assert!(locked.contains(&"Split Pane Vertically (disabled)".to_string()) && locked.contains(&"Close (disabled)".to_string()));
         assert!(locked.contains(&"Swap With Session\u{2026} (disabled)".to_string()));
     }
@@ -957,14 +975,43 @@ mod tests {
         c.reasonable = true;
         c.tab_has_many = true;
         c.tmux_paused = Some(false);
+        c.is_floating = true;
+        c.can_dock_floating = true;
         c.replacements = vec![Replace::Json, Replace::Base64Decode, Replace::Base64Encode];
         let rows = build(&c);
         for id in cmds(&rows) {
             assert!(crate::menus::by_id(&id).is_some(), "{id}");
         }
+        c.is_floating = false;
+        c.can_float_pane = true;
+        for id in cmds(&build(&c)) {
+            assert!(crate::menus::by_id(&id).is_some(), "{id}");
+        }
         for l in outline(&rows) {
             assert!(!l.contains('\t') && !l.contains("..."), "{l}");
         }
+    }
+
+    #[test]
+    fn floating_pane_context_menu_follows_iterm2() {
+        let mut float_ctx = plain();
+        float_ctx.is_floating = true;
+        float_ctx.can_dock_floating = true;
+        let got = lines(&float_ctx);
+        assert!(got.contains(&"Split Pane Vertically (disabled)".to_string()));
+        assert!(got.contains(&"Split Pane Horizontally (disabled)".to_string()));
+        let at = got.iter().position(|l| l == "Swap With Session\u{2026}").unwrap();
+        assert_eq!(&got[at..at + 5], ["Swap With Session\u{2026}", "----", "Dock Floating Pane", "Bring to Front", "Send to Back"]);
+        assert!(!got.contains(&"Move Session to Floating Pane".to_string()));
+
+        float_ctx.can_dock_floating = false;
+        assert!(lines(&float_ctx).contains(&"Dock Floating Pane (disabled)".to_string()));
+
+        let mut tiled = plain();
+        tiled.can_float_pane = true;
+        let tiled_lines = lines(&tiled);
+        let at = tiled_lines.iter().position(|l| l == "Move Session to Split Pane").unwrap();
+        assert_eq!(&tiled_lines[at..at + 2], ["Move Session to Split Pane", "Move Session to Floating Pane"]);
     }
 
     #[test]

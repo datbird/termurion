@@ -9690,6 +9690,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         let window_exists = self.current_window().is_some() && !self.resident;
+        let can_create_float = self.can_create_floating_pane() && !self.resident;
         // The unsaved settings notice compares every setting: only for the Settings window's own redraw.
         // The FX Profiles page looks at the folder each frame it is drawn, so a hand edit shows.
         let fx_page = matches!(event, WindowEvent::RedrawRequested) && self.settings.as_ref().is_some_and(|s| s.id() == id && s.shows_fx_profiles());
@@ -9724,6 +9725,7 @@ impl ApplicationHandler<UserEvent> for App {
                     let win = slot.as_mut().unwrap();
                     win.show_remembered = self.show_remembered;
                     win.window_exists = window_exists;
+                    win.can_create_float = can_create_float;
                     win.ui_element_now = self.ui_element_now;
                     win.quick_look_runtime_ok = runtime_ok;
                     win.unsaved = unsaved_notice.filter(|_| win.edit_session.is_none());

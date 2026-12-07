@@ -299,6 +299,7 @@ pub const MOVE_INVALID_SESSION_ID: &str = "Invalid session ID";
 pub const MOVE_INCOMPATIBLE: &str = "Sessions are not compatible";
 pub const MOVE_NO_TAB: &str = "Session has no tab";
 pub const MOVE_LOCKED: &str = "Can't move locked session";
+pub const MOVE_DEST_FLOATING: &str = "Can\u{2019}t move a session into a floating pane";
 pub const MOVE_INVALID_SIDE: &str = "The side must be left, right, above, or below";
 
 /// Where `move_session` puts the moved session. For a horizontal split `before: true` puts it

@@ -199,6 +199,13 @@ impl App {
         }
     }
 
+    fn open_float_with_profile(&mut self, guid: &str) {
+        if self.store.get(guid).is_none() {
+            return self.banners.set("action", format!("No profile with Guid {guid}."));
+        }
+        self.new_floating_pane(Some(guid), true);
+    }
+
     pub(super) fn toggle_setting(&mut self, json: &str) {
         let Some((key, is_profile)) = toggle_target(json) else { return };
         // A hand-edited or imported binding never flips an AI consent switch.
@@ -374,6 +381,7 @@ impl App {
             }
             28 => self.open_with_profile(&b.text, Some(Axis::Column)),
             29 => self.open_with_profile(&b.text, Some(Axis::Row)),
+            77 => self.open_float_with_profile(&b.text),
             30 => self.step_pane(true),
             31 => self.step_pane(false),
             32 | 39 => {
@@ -578,6 +586,7 @@ impl App {
             "kNewTabWithProfilePointerAction" => self.open_with_profile(&b.argument, None),
             "kNewVerticalSplitWithProfilePointerAction" => self.open_with_profile(&b.argument, Some(Axis::Row)),
             "kNewHorizontalSplitWithProfilePointerAction" => self.open_with_profile(&b.argument, Some(Axis::Column)),
+            "kNewFloatingPaneWithProfilePointerAction" => self.open_float_with_profile(&b.argument),
             "kSelectMenuItemPointerAction" => {
                 if let MenuTarget::Item(item) = find_menu_item(&b.argument, true) {
                     self.run_command(item, event_loop);

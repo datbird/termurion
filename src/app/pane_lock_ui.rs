@@ -104,7 +104,7 @@ impl App {
 
     /// Lock All or Unlock All Panes in the tab of `pane` (`TAB:5589-5617`).
     pub(super) fn lock_all_in_tab(&mut self, pane: PaneId, lock: bool) {
-        let Some(ids) = self.tabs.iter().find(|t| t.layout.panes().contains(&pane)).map(|t| t.layout.panes()) else { return };
+        let Some(ids) = self.tabs.iter().find(|t| t.has_pane(pane)).map(|t| t.all_panes()) else { return };
         for id in ids {
             if let Some(p) = self.panes.get_mut(&id) {
                 p.locked = lock;
@@ -116,7 +116,7 @@ impl App {
     /// What the pane menu's lock items depend on for `pane` (`CMH:673-712`): whether its tab has several
     /// panes, whether it is locked, and whether all and any of its tab's panes are.
     pub(super) fn lock_facts_for(&self, pane: PaneId) -> (bool, bool, bool, bool) {
-        let ids = self.tabs.iter().find(|t| t.layout.panes().contains(&pane)).map(|t| t.layout.panes()).unwrap_or_else(|| vec![pane]);
+        let ids = self.tabs.iter().find(|t| t.has_pane(pane)).map(|t| t.all_panes()).unwrap_or_else(|| vec![pane]);
         let locks: Vec<bool> = ids.iter().map(|id| self.panes.get(id).is_some_and(|p| p.locked)).collect();
         (ids.len() > 1, self.panes.get(&pane).is_some_and(|p| p.locked), locks.iter().all(|l| *l), locks.iter().any(|l| *l))
     }

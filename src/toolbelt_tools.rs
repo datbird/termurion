@@ -481,14 +481,16 @@ pub enum ProfileOpen {
     Window,
     HorizontalSplit,
     VerticalSplit,
+    FloatingPane,
 }
 
 /// The bottom popup's entries in order (`ToolProfiles.m:65-76`).
-pub const PROFILE_OPENS: [(ProfileOpen, &str); 4] = [
+pub const PROFILE_OPENS: [(ProfileOpen, &str); 5] = [
     (ProfileOpen::Tab, "New Tab"),
     (ProfileOpen::Window, "New Window"),
     (ProfileOpen::HorizontalSplit, "New Horizontal Split"),
     (ProfileOpen::VerticalSplit, "New Vertical Split"),
+    (ProfileOpen::FloatingPane, "New Floating Pane"),
 ];
 
 pub fn profile_open(ctrl: bool, alt: bool, shift: bool) -> ProfileOpen {
@@ -887,7 +889,7 @@ mod tests {
         assert_eq!(profile_open(false, false, false), ProfileOpen::Tab);
 
         let titles: Vec<&str> = PROFILE_OPENS.iter().map(|(_, t)| *t).collect();
-        assert_eq!(titles, vec!["New Tab", "New Window", "New Horizontal Split", "New Vertical Split"]);
+        assert_eq!(titles, vec!["New Tab", "New Window", "New Horizontal Split", "New Vertical Split", "New Floating Pane"]);
 
         assert_eq!(ERASE_PASTE, ("Erase Paste History", "Paste history will be erased. Continue?"));
         assert_eq!(ERASE_COMMANDS, ("Erase Command History", "Command history for all hosts will be erased. Continue?"));

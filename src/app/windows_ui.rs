@@ -1643,8 +1643,43 @@ impl App {
             return;
         }
         let Some(t) = self.tabs.get_mut(self.active) else { return };
+        if t.floats.contains(pane) {
+            self.end_replays(&[pane]);
+            let Some(t) = self.tabs.get_mut(self.active) else { return };
+            t.floats.remove(pane);
+            let next = t.floats.list.last().map(|f| f.pane).unwrap_or_else(|| t.layout.panes()[0]);
+            t.set_focused(next);
+            let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
+            self.next_tab_id += 1;
+            self.pending_windows.push(NewWindow::Tab(tab));
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.refresh_route();
+            self.relayout();
+            self.redraw();
+            return;
+        }
         if t.layout.panes().len() < 2 {
-            return self.move_tab_to_new_window();
+            if t.floats.is_empty() {
+                return self.move_tab_to_new_window();
+            }
+            self.end_replays(&[pane]);
+            let Some(t) = self.tabs.get_mut(self.active) else { return };
+            let promoted = t.floats.list.pop().expect("non-empty floats");
+            t.layout = Layout::new(promoted.pane);
+            t.zoomed = None;
+            t.set_focused(promoted.pane);
+            let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
+            self.next_tab_id += 1;
+            self.pending_windows.push(NewWindow::Tab(tab));
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.refresh_route();
+            self.relayout();
+            self.redraw();
+            return;
         }
         self.end_replays(&[pane]);
         let Some(t) = self.tabs.get_mut(self.active) else { return };
@@ -1670,11 +1705,37 @@ impl App {
             return;
         }
         let Some(t) = self.tabs.get_mut(self.active) else { return };
-        if t.layout.panes().len() < 2 || !t.layout.remove(pane) {
+        if t.floats.contains(pane) {
+            t.floats.remove(pane);
+            let next = t.floats.list.last().map(|f| f.pane).unwrap_or_else(|| t.layout.panes()[0]);
+            t.set_focused(next);
+            let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
+            self.next_tab_id += 1;
+            self.tabs.push(tab);
+            self.active = self.tabs.len() - 1;
+            self.clear_multi_selection();
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.refresh_route();
+            self.relayout();
+            self.redraw();
             return;
         }
-        t.set_focused(t.layout.panes()[0]);
-        t.zoomed = None;
+        if t.layout.panes().len() < 2 {
+            if t.floats.is_empty() {
+                return;
+            }
+            let promoted = t.floats.list.pop().expect("non-empty floats");
+            t.layout = Layout::new(promoted.pane);
+            t.zoomed = None;
+            t.set_focused(promoted.pane);
+        } else if t.layout.remove(pane) {
+            t.set_focused(t.layout.panes()[0]);
+            t.zoomed = None;
+        } else {
+            return;
+        }
         let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
         self.next_tab_id += 1;
         self.tabs.push(tab);

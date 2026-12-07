@@ -145,6 +145,21 @@ impl WorkgroupsMenu {
     }
 }
 
+#[derive(Default)]
+pub(super) struct FloatMenuItems {
+    pub(super) new_float: Option<MenuItem>,
+    pub(super) move_to_float: Option<MenuItem>,
+    pub(super) bring_to_front: Option<MenuItem>,
+    pub(super) send_to_back: Option<MenuItem>,
+    pub(super) select_next: Option<MenuItem>,
+    pub(super) dock: Option<MenuItem>,
+    pub(super) move_up: Option<MenuItem>,
+    pub(super) move_down: Option<MenuItem>,
+    pub(super) move_left: Option<MenuItem>,
+    pub(super) move_right: Option<MenuItem>,
+    pub(super) splits: Vec<MenuItem>,
+}
+
 pub(super) struct MenuBar {
     /// The window's menu bar (hidden in full screen, `App::sync_menu_hidden`).
     pub(super) menu: Menu,
@@ -207,6 +222,7 @@ pub(super) struct MenuBar {
     /// iTerm2's rule (`move_session_enabled`; `sync_checks`).
     pub(super) move_to_window: Option<MenuItem>,
     pub(super) move_to_tab: Option<MenuItem>,
+    pub(super) float_items: FloatMenuItems,
     /// Shell > ssh > Disconnect, retitled and enabled for the focused session (`refresh_ssh_menu`).
     pub(super) ssh_disconnect: Option<MenuItem>,
     /// Shell > ssh > Download Files, enabled while any host is connected (`refresh_download_files_menu`, P21).
@@ -326,6 +342,7 @@ impl MenuBar {
             tip_item: None,
             move_to_window: None,
             move_to_tab: None,
+            float_items: FloatMenuItems::default(),
             ssh_disconnect: None,
             ssh_download_files: None,
             claude_items: None,
@@ -435,6 +452,7 @@ impl App {
         let mut tip_item = None;
         let mut move_to_window = None;
         let mut move_to_tab = None;
+        let mut float_items = FloatMenuItems::default();
         let mut ssh_disconnect = None;
         let mut ssh_download_files = None;
         let mut claude: [Option<MenuItem>; 3] = [None, None, None];
@@ -500,6 +518,20 @@ impl App {
                     }
                     if item.selector == "moveSessionToTab:" {
                         move_to_tab = Some(m.clone());
+                    }
+                    match item.selector.as_str() {
+                        "newFloatingPaneWithCurrentProfile:" => float_items.new_float = Some(m.clone()),
+                        "moveSessionToFloatingPane:" => float_items.move_to_float = Some(m.clone()),
+                        "bringFloatingPaneToFront:" => float_items.bring_to_front = Some(m.clone()),
+                        "sendFloatingPaneToBack:" => float_items.send_to_back = Some(m.clone()),
+                        "selectNextFloatingPane:" => float_items.select_next = Some(m.clone()),
+                        "dockFloatingPane:" => float_items.dock = Some(m.clone()),
+                        "moveFloatingPaneUp:" => float_items.move_up = Some(m.clone()),
+                        "moveFloatingPaneDown:" => float_items.move_down = Some(m.clone()),
+                        "moveFloatingPaneLeft:" => float_items.move_left = Some(m.clone()),
+                        "moveFloatingPaneRight:" => float_items.move_right = Some(m.clone()),
+                        "splitVertically:" | "splitHorizontally:" | "openSplitHorizontallySheet:" | "openSplitVerticallySheet:" => float_items.splits.push(m.clone()),
+                        _ => {}
                     }
                     if matches!(item.selector.as_str(), "previousWorkgroupPeer:" | "nextWorkgroupPeer:") {
                         peer_items.push(m.clone());
@@ -626,7 +658,7 @@ impl App {
         });
         let id = next_bar_id();
         let web_conflicts_guard = WebConflictGuard(menu.clone());
-        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, ssh_disconnect, ssh_download_files, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history, web_conflicts_guard });
+        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, float_items, ssh_disconnect, ssh_download_files, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history, web_conflicts_guard });
         self.runtime_menu_title();
         self.refresh_claude_menu();
         self.retitle_suppressed_menu();
@@ -968,6 +1000,15 @@ impl App {
         let tip_showing = self.tip_window.is_some();
         let cockpit_key = self.cockpit_is_key();
         self.sync_move_session_items();
+        let can_new_float = self.can_create_floating_pane();
+        let focused = self.focused_id();
+        let active_is_float = self.tabs.get(self.active).is_some_and(|t| t.floats.contains(t.focused()));
+        let active_tmux = focused.is_some_and(|id| self.tmux.contains_key(&id)) || !self.native_split_allowed();
+        let can_float_tiled = focused.is_some_and(|id| self.can_float_tiled_pane(id));
+        let can_dock = focused.is_some_and(|id| self.can_dock_floating_pane(id));
+        let can_select_next = self.next_floating_pane().is_some();
+        let can_move_float = active_is_float && focused.is_some_and(|id| self.float_can_move_or_resize(id));
+        let has_floats = self.tabs.get(self.active).is_some_and(|t| !t.floats.is_empty());
         for bar in self.menu_bars_mut() {
             if let Some(item) = &bar.engage_ai {
                 item.set_enabled(ai_allowed && !cockpit_key);
@@ -1053,10 +1094,38 @@ impl App {
             }
         }
         let Some(bar) = &self.menu_bar else { return };
+        if let Some(item) = &bar.float_items.new_float {
+            item.set_enabled(can_new_float);
+        }
+        if let Some(item) = &bar.float_items.move_to_float {
+            item.set_enabled(can_float_tiled);
+        }
+        let can_zorder = active_is_float && !active_tmux;
+        if let Some(item) = &bar.float_items.bring_to_front {
+            item.set_enabled(can_zorder);
+        }
+        if let Some(item) = &bar.float_items.send_to_back {
+            item.set_enabled(can_zorder);
+        }
+        if let Some(item) = &bar.float_items.select_next {
+            item.set_enabled(can_select_next);
+        }
+        if let Some(item) = &bar.float_items.dock {
+            item.set_enabled(can_dock);
+        }
+        for item in [&bar.float_items.move_up, &bar.float_items.move_down, &bar.float_items.move_left, &bar.float_items.move_right].into_iter().flatten() {
+            item.set_enabled(can_move_float);
+        }
+        for item in &bar.float_items.splits {
+            item.set_enabled(!active_is_float);
+        }
         for selector in super::seltools_ui::CHECKED {
             let Some(item) = menus::items().iter().find(|i| i.selector == *selector) else { continue };
             if let Some(c) = bar.checks.get(item.label()) {
                 c.set_checked(self.is_checked(selector));
+                if *selector == "toggleFloatingPanesHidden:" {
+                    c.set_enabled(has_floats);
+                }
                 // A web page's copy mode needs the isolated world (13x3 Task 8).
                 if *selector == "toggleCopyMode:" {
                     c.set_enabled(self.copy_mode_offered());
@@ -1269,6 +1338,16 @@ impl App {
             }
             "moveSessionToWindow:" if self.layout_allowed(crate::winmodel::LayoutOp::MovePane) => self.move_session_to_window(),
             "moveSessionToTab:" if self.layout_allowed(crate::winmodel::LayoutOp::MovePane) => self.move_session_to_tab(),
+            "moveSessionToFloatingPane:" => self.float_active_tiled_pane(),
+            "bringFloatingPaneToFront:" => self.raise_active_float(true),
+            "sendFloatingPaneToBack:" => self.raise_active_float(false),
+            "selectNextFloatingPane:" => self.select_next_floating_pane(),
+            "dockFloatingPane:" => self.dock_active_float(),
+            "toggleFloatingPanesHidden:" => self.toggle_floating_panes_hidden(),
+            "moveFloatingPaneUp:" => self.move_active_float(0, -1),
+            "moveFloatingPaneDown:" => self.move_active_float(0, 1),
+            "moveFloatingPaneLeft:" => self.move_active_float(-1, 0),
+            "moveFloatingPaneRight:" => self.move_active_float(1, 0),
             "mergeAllWindows:" if self.layout_allowed(crate::winmodel::LayoutOp::MoveTab) => self.merge_all_windows(),
             "moveTabToNewWindow:" | "moveSessionToWindow:" | "mergeAllWindows:" => {}
             "arrangeHorizontally:" => self.arrange_windows_horizontally(),
@@ -1404,6 +1483,7 @@ impl App {
             }
             "splitVertically:" => self.split_current(Axis::Row),
             "splitHorizontally:" => self.split_current(Axis::Column),
+            "newFloatingPaneWithCurrentProfile:" => self.new_floating_pane_with_current_profile(),
             "runCoprocess:" => self.open_coprocess_prompt(event_loop),
             "stopCoprocess:" => {
                 if let Some(id) = self.focused_id() {
@@ -2156,8 +2236,8 @@ pub(super) fn move_session_enabled(locked: bool, window_sessions: usize, tab_ses
 /// The two Move Session items of one window's bar, from that window's tabs.
 pub(super) fn set_move_session_items(bar: &MenuBar, tabs: &[super::Tab], active: usize, panes: &std::collections::HashMap<crate::layout::PaneId, crate::pane::Pane>) {
     let (to_window, to_tab) = tabs.get(active).map_or((false, false), |t| {
-        let window_sessions: usize = tabs.iter().map(|t| t.layout.panes().len()).sum();
-        move_session_enabled(panes.get(&t.focused()).is_some_and(|p| p.locked), window_sessions, t.layout.panes().len())
+        let window_sessions: usize = tabs.iter().map(|t| t.pane_count()).sum();
+        move_session_enabled(panes.get(&t.focused()).is_some_and(|p| p.locked), window_sessions, t.pane_count())
     });
     if let Some(item) = &bar.move_to_window {
         item.set_enabled(to_window);
@@ -2580,6 +2660,52 @@ mod tests {
         assert!(!bar.web_visible);
         assert_ne!(bar.id, showed_id);
         assert_eq!(titles(&bar), ["Termurion", "Shell", "Edit", "View", "Session", "Scripts", "Profiles", "Window", "Help"]);
+    }
+
+    #[test]
+    fn floating_menus_follow_iterm2() {
+        use crate::commands::{command_for_chord, status, Status};
+        use crate::menus::{by_id, by_identifier, items, Chord, ChordKey::Char};
+
+        let new_float = by_id("Shell > New Floating Pane with Current Profile").unwrap();
+        assert_eq!(new_float.selector, "newFloatingPaneWithCurrentProfile:");
+        assert_eq!(new_float.identifier, "New Floating Pane with Current Profile");
+        assert_eq!(status(new_float), Status::Done);
+        let chord = Chord { key: Char('n'), cmd: true, alt: true, shift: false, ctrl: false };
+        assert_eq!(new_float.chord(), Some(chord.clone()));
+        assert_eq!(command_for_chord(&chord).map(|i| i.selector.as_str()), Some("newFloatingPaneWithCurrentProfile:"));
+        assert_eq!(by_identifier("New Floating Pane with Current Profile").map(|i| i.selector.as_str()), Some("newFloatingPaneWithCurrentProfile:"));
+
+        let move_float = by_id("Session > Move Session > Move Session to Floating Pane").unwrap();
+        assert_eq!(move_float.selector, "moveSessionToFloatingPane:");
+        assert_eq!(move_float.identifier, "Move Session to Floating Pane");
+        assert_eq!(status(move_float), Status::Done);
+        assert_eq!(by_identifier("Move Session to Floating Pane").map(|i| i.selector.as_str()), Some("moveSessionToFloatingPane:"));
+
+        let expected = [
+            ("Bring to Front", "bringFloatingPaneToFront:", "Floating Panes.Bring to Front"),
+            ("Send to Back", "sendFloatingPaneToBack:", "Floating Panes.Send to Back"),
+            ("Select Next Floating Pane", "selectNextFloatingPane:", "Floating Panes.Select Next Floating Pane"),
+            ("Dock Floating Pane", "dockFloatingPane:", "Floating Panes.Dock Floating Pane"),
+            ("Hide Floating Panes", "toggleFloatingPanesHidden:", "Floating Panes.Hide Floating Panes"),
+            ("Move Floating Pane Up", "moveFloatingPaneUp:", "Floating Panes.Move Floating Pane Up"),
+            ("Move Floating Pane Down", "moveFloatingPaneDown:", "Floating Panes.Move Floating Pane Down"),
+            ("Move Floating Pane Left", "moveFloatingPaneLeft:", "Floating Panes.Move Floating Pane Left"),
+            ("Move Floating Pane Right", "moveFloatingPaneRight:", "Floating Panes.Move Floating Pane Right"),
+        ];
+        for (title, sel, ident) in expected {
+            let item = by_id(&format!("Window > Split Pane > Floating Panes > {title}")).unwrap_or_else(|| panic!("{title}"));
+            assert_eq!(item.selector, sel);
+            assert_eq!(item.identifier, ident);
+            assert_eq!(status(item), Status::Done);
+            assert_eq!(by_identifier(ident).map(|i| i.selector.as_str()), Some(sel));
+        }
+        let sub_items: Vec<_> = items()
+            .iter()
+            .filter(|i| i.path.as_slice() == ["Window", "Split Pane", "Floating Panes"])
+            .collect();
+        assert!(sub_items.iter().any(|i| i.separator), "Floating Panes submenu separates movement items");
+        assert!(crate::app::seltools_ui::CHECKED.contains(&"toggleFloatingPanesHidden:"));
     }
 }
 

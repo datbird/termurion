@@ -51,27 +51,30 @@ pub enum Style {
     Tab,
     VerticalSplit,
     HorizontalSplit,
+    FloatingPane,
 }
 
-/// `NewInstanceOpenStyle` when 0 to 3 (0 window, 1 tab, 2 vertical split, 3 horizontal split),
-/// else the legacy keys: a window, else a split (vertical when asked), else a tab (`AD:871-885`).
+/// `NewInstanceOpenStyle` when 0 to 4 (0 window, 1 tab, 2 vertical split, 3 horizontal split,
+/// 4 floating pane), else the legacy keys: a window, else a split (vertical when asked), else a
+/// tab (`AD:871-885`).
 pub fn style(new_instance: i64, in_new_windows: bool, in_splits: bool, vertical: bool) -> Style {
     match new_instance {
         0 => Style::Window,
         1 => Style::Tab,
         2 => Style::VerticalSplit,
         3 => Style::HorizontalSplit,
+        4 => Style::FloatingPane,
         _ if in_new_windows => Style::Window,
         _ if in_splits => if vertical { Style::VerticalSplit } else { Style::HorizontalSplit },
         _ => Style::Tab,
     }
 }
 
-/// A split style becomes a tab where the current tab cannot take a session of Termurion's own
-/// (a tmux tab, `tmux_windows::native_split_allowed`; iTerm2 3932d4608).
+/// A split or float style becomes a tab where the current tab cannot take a session of
+/// Termurion's own (a tmux tab, `tmux_windows::native_split_allowed`; iTerm2 3932d4608).
 pub fn style_for(style: Style, split_allowed: bool) -> Style {
     match style {
-        Style::VerticalSplit | Style::HorizontalSplit if !split_allowed => Style::Tab,
+        Style::VerticalSplit | Style::HorizontalSplit | Style::FloatingPane if !split_allowed => Style::Tab,
         other => other,
     }
 }
@@ -487,7 +490,8 @@ mod tests {
         assert_eq!(style(1, true, true, true), Style::Tab);
         assert_eq!(style(2, false, false, false), Style::VerticalSplit);
         assert_eq!(style(3, true, false, true), Style::HorizontalSplit);
-        assert_eq!(style(4, false, false, true), Style::Tab, "out of 0..=3 follows the legacy keys");
+        assert_eq!(style(4, false, false, true), Style::FloatingPane);
+        assert_eq!(style(5, false, false, true), Style::Tab, "out of 0..=4 follows the legacy keys");
         assert_eq!(style(-7, true, false, true), Style::Window);
         assert!(target_is_new_window(true));
         assert!(!target_is_new_window(false));
@@ -716,5 +720,17 @@ mod tests {
         // Both ways in ask.
         assert!(include_str!("app/open_file_ui.rs").contains("crate::open_file::style_for(launch.style, self.native_split_allowed())"));
         assert!(include_str!("app/browser_app.rs").contains("browser::style_for(style, self.native_split_allowed())"));
+    }
+
+    #[test]
+    fn new_instance_style_4_opens_a_float() {
+        assert_eq!(style(4, false, false, true), Style::FloatingPane);
+        assert_eq!(style(4, true, true, false), Style::FloatingPane);
+        assert_eq!(style_for(Style::FloatingPane, true), Style::FloatingPane);
+        assert_eq!(style_for(Style::FloatingPane, false), Style::Tab);
+        assert_eq!(crate::browser::style_for(crate::browser::Style::Floating, true), crate::browser::Style::Floating);
+        assert_eq!(crate::browser::style_for(crate::browser::Style::Floating, false), crate::browser::Style::Tab);
+        assert!(include_str!("app/open_file_ui.rs").contains("Style::FloatingPane"));
+        assert!(include_str!("app/browser_app.rs").contains("browser::Style::Floating"));
     }
 }

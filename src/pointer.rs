@@ -8,8 +8,8 @@ use crate::commands::Status;
 use crate::keyaction::Arg;
 pub use crate::mouse::Mods;
 
-/// The 32 pointer actions: iTerm2's constant, its menu name, and its argument.
-pub const ACTIONS: [(&str, &str, Arg); 32] = [
+/// The 33 pointer actions: iTerm2's constant, its menu name, and its argument.
+pub const ACTIONS: [(&str, &str, Arg); 33] = [
     ("kIgnoreAction", "Ignore", Arg::None),
     ("kInvokeScriptFunction", "Invoke Script Function...", Arg::Other),
     ("kPasteFromClipboardPointerAction", "Paste from Clipboard...", Arg::Other),
@@ -36,6 +36,7 @@ pub const ACTIONS: [(&str, &str, Arg); 32] = [
     ("kNewTabWithProfilePointerAction", "New Tab With Profile...", Arg::Profile),
     ("kNewVerticalSplitWithProfilePointerAction", "New Vertical Split With Profile...", Arg::Profile),
     ("kNewHorizontalSplitWithProfilePointerAction", "New Horizontal Split With Profile...", Arg::Profile),
+    ("kNewFloatingPaneWithProfilePointerAction", "New Floating Pane With Profile...", Arg::Profile),
     ("kQuickLookAction", "QuickLook", Arg::None),
     ("kSelectMenuItemPointerAction", "Select Menu Item", Arg::MenuItem),
     ("kCopyLinkAddressPointerAction", "Copy Link Address", Arg::None),
@@ -240,12 +241,16 @@ mod tests {
     #[test]
     fn pointer_actions_are_done() {
         use crate::commands::Status;
-        for a in ["kNextWindowPointerAction", "kPrevWindowPointerAction", "kNewWindowWithProfilePointerAction", "kMovePanePointerAction"] {
+        for a in ["kNextWindowPointerAction", "kPrevWindowPointerAction", "kNewWindowWithProfilePointerAction", "kMovePanePointerAction", "kNewFloatingPaneWithProfilePointerAction"] {
             assert_eq!(status(&PointerBinding::new(a, "")), Status::Done, "{a}");
         }
         for a in ["kQuickLookAction", "kOpenTargetInBackgroundPointerAction"] {
             assert!(matches!(status(&PointerBinding::new(a, "")), Status::Partial(_)), "{a}");
         }
+        assert_eq!(ACTIONS.len(), 33);
+        assert_eq!(name("kNewFloatingPaneWithProfilePointerAction"), "New Floating Pane With Profile...");
+        assert_eq!(arg("kNewFloatingPaneWithProfilePointerAction"), Arg::Profile);
+        assert_eq!(crate::browser_pointer::classify("kNewFloatingPaneWithProfilePointerAction"), crate::browser_pointer::PointerAct::Session);
     }
 
     fn defaults() -> toml::Table {
@@ -326,8 +331,8 @@ mod tests {
     }
 
     #[test]
-    fn thirty_two_actions_with_names() {
-        assert_eq!(ACTIONS.len(), 32);
+    fn thirty_three_actions_with_names() {
+        assert_eq!(ACTIONS.len(), 33);
         assert_eq!(name("kContextMenuPointerAction"), "Open Context Menu");
         assert_eq!(status(&PointerBinding::new("kOpenTargetPointerAction", "")), Status::Done);
         assert_eq!(status(&PointerBinding::new("kInvokeScriptFunction", "f()")), Status::Done, "11c");

@@ -1908,6 +1908,13 @@ impl App {
                     }
                 self.split(if style == browser::Style::Vertical { Axis::Row } else { Axis::Column }, Some(&guid));
             }
+            browser::Style::Floating => {
+                if self.tabs.is_empty() || !self.can_create_floating_pane() {
+                    self.new_tab(Some(&guid));
+                } else {
+                    self.new_floating_pane(Some(&guid), true);
+                }
+            }
         }
         // A window starts later and takes the override and the copy then; the others are done:
         // a copy no pane took (a refused split or tab) goes, and the override with it.

@@ -65,7 +65,7 @@ pub fn classify(b: &Binding) -> KeyAct {
     use KeyAct::*;
     match b.action {
         22 | 24 | -1 | 74 | 13 => Handled,
-        0 | 1 | 2 | 3 | 18..=21 | 23 | 25..=34 | 39 | 43 | 44 | 49..=58 | 60 | 61 | 62 | 64..=68 | 71 | 72 => Session,
+        0 | 1 | 2 | 3 | 18..=21 | 23 | 25..=34 | 39 | 43 | 44 | 49..=58 | 60 | 61 | 62 | 64..=68 | 71 | 72 | 77 => Session,
         73 => CopyMode(b.text.clone()),
         37 => SetProfile(b.text.clone()),
         4 => Scroll(self::Scroll::End),

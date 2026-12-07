@@ -90,6 +90,10 @@ pub const DONE: &[&str] = &[
     "sshDisconnect:", "downloadFiles:",
     "installClaudeCodeIntegration:", "reinstallClaudeCodeIntegration:", "uninstallClaudeCodeIntegration:",
     "exitWorkgroup:", "previousWorkgroupPeer:", "nextWorkgroupPeer:",
+    "newFloatingPaneWithCurrentProfile:", "moveSessionToFloatingPane:",
+    "bringFloatingPaneToFront:", "sendFloatingPaneToBack:", "selectNextFloatingPane:",
+    "dockFloatingPane:", "toggleFloatingPanesHidden:",
+    "moveFloatingPaneUp:", "moveFloatingPaneDown:", "moveFloatingPaneLeft:", "moveFloatingPaneRight:",
 ];
 
 

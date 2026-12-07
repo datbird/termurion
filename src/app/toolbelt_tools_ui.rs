@@ -866,6 +866,9 @@ impl App {
                 ProfileOpen::Window => self.pending_windows.push(windows_ui::NewWindow::Profile(Some(guid))),
                 ProfileOpen::HorizontalSplit => self.split(Axis::Column, Some(&guid)),
                 ProfileOpen::VerticalSplit => self.split(Axis::Row, Some(&guid)),
+                ProfileOpen::FloatingPane => {
+                    self.new_floating_pane(Some(&guid), true);
+                }
             }
         }
         self.belt.focus = None;

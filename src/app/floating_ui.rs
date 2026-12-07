@@ -335,4 +335,244 @@ impl App {
             _ => false,
         }
     }
+
+    pub(super) fn can_create_floating_pane(&self) -> bool {
+        self.tabs.get(self.active).is_some()
+            && !self.win_locks.forbids(crate::winmodel::LayoutOp::Split)
+            && self.native_split_allowed()
+            && !self.in_instant_replay()
+    }
+
+    pub(super) fn new_floating_pane(&mut self, guid: Option<&str>, by_person: bool) -> Option<PaneId> {
+        if !self.can_create_floating_pane() {
+            find_ui::beep();
+            return None;
+        }
+        self.pane_move_event(pane_move_ui::PickEvent::NewSession { by_person });
+        let target = self.tabs[self.active].focused();
+        let area = self.pane_area_for(&self.tabs[self.active]);
+        self.start_tab = Some(self.active);
+        (self.start_object, self.start_from) = (crate::start_dir::Object::Pane, Some(target));
+        let started = self.start_pane(area, guid);
+        (self.start_object, self.start_from) = (crate::start_dir::Object::Tab, None);
+        self.start_tab = None;
+        let id = started?;
+        let metrics = self.float_metrics_for(&self.tabs[self.active], id, true);
+        let frame = metrics.initial_placement(area.w, area.h);
+        let (w_px, h_px) = metrics.frame_size(frame.cols, frame.rows);
+        let mut float = Float::new(id, frame);
+        float.anchored = crate::floating::anchored_edges(frame.x, frame.y, w_px, h_px, area.w, area.h);
+        self.tabs[self.active].floats.push(float);
+        if super::pane_nav_ui::focus_new_split(
+            self.globals.bool("FocusFollowsMouse"),
+            self.globals.bool("FocusNewSplitPaneWithFocusFollowsMouse"),
+            true,
+        ) {
+            self.tabs[self.active].set_focused(id);
+        }
+        self.check_alpha_surfaces();
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        self.refresh_route();
+        self.relayout();
+        self.redraw();
+        Some(id)
+    }
+
+    pub(super) fn new_floating_pane_with_current_profile(&mut self) {
+        let guid = self.focused_id().and_then(|id| self.ssh_split_profile(id));
+        self.new_floating_pane(guid.as_deref(), true);
+        if let Some(g) = guid {
+            self.forget_session_profile(&g);
+        }
+    }
+
+    pub(super) fn raise_active_float(&mut self, to_front: bool) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let pane = tab.focused();
+        if !tab.floats.contains(pane) || tab.tmux_node.is_some() || self.tmux.contains_key(&pane) {
+            return;
+        }
+        let changed = if to_front {
+            self.tabs[self.active].floats.bring_to_front(pane)
+        } else {
+            self.tabs[self.active].floats.send_to_back(pane)
+        };
+        if changed {
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.refresh_route();
+            self.redraw();
+        }
+    }
+
+    pub(super) fn next_floating_pane(&self) -> Option<PaneId> {
+        let tab = self.tabs.get(self.active)?;
+        tab.floats.select_next(tab.focused())
+    }
+
+    pub(super) fn select_next_floating_pane(&mut self) {
+        let Some(next) = self.next_floating_pane() else { return };
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        tab.floats.bring_to_front(next);
+        tab.set_focused(next);
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        self.refresh_route();
+        self.relayout();
+        self.redraw();
+    }
+
+    pub(super) fn can_dock_floating_pane(&self, pane: PaneId) -> bool {
+        let Some(tab) = self.tabs.iter().find(|t| t.floats.contains(pane)) else {
+            return false;
+        };
+        !self.win_locks.forbids(crate::winmodel::LayoutOp::MovePane)
+            && !self.pane_locked(pane)
+            && tab.tmux_node.is_none()
+            && !self.tmux.contains_key(&pane)
+            && !self.in_instant_replay()
+            && self.panes.get(&pane).is_none_or(|p| p.replay.is_none() && !p.dvr.read_only)
+    }
+
+    pub(super) fn dock_floating_pane(&mut self, pane: PaneId) {
+        if !self.can_dock_floating_pane(pane) {
+            return;
+        }
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.floats.contains(pane)) else {
+            return;
+        };
+        let tiled = self.tabs[tab_idx].layout.panes();
+        let Some(target) = crate::layout::most_recent(&tiled, &|id| self.panes.get(&id).map_or(0, |p| p.activity)).or_else(|| tiled.first().copied()) else {
+            return;
+        };
+        let was_active = self.tabs[tab_idx].focused() == pane;
+        self.tabs[tab_idx].floats.dock(pane);
+        self.tabs[tab_idx].zoomed = None;
+        self.tabs[tab_idx].join(target, Axis::Row, pane);
+        let takes_focus = was_active
+            || super::pane_nav_ui::focus_new_split(
+                self.globals.bool("FocusFollowsMouse"),
+                self.globals.bool("FocusNewSplitPaneWithFocusFollowsMouse"),
+                true,
+            );
+        if takes_focus {
+            self.tabs[tab_idx].set_focused(pane);
+        }
+        self.check_alpha_surfaces();
+        self.apply_width_pins();
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        self.refresh_route();
+        self.relayout();
+        self.redraw();
+    }
+
+    pub(super) fn dock_active_float(&mut self) {
+        if let Some(pane) = self.focused_id() {
+            self.dock_floating_pane(pane);
+        }
+    }
+
+    pub(super) fn can_float_tiled_pane(&self, pane: PaneId) -> bool {
+        let Some(tab) = self.tabs.iter().find(|t| t.layout.any_pane(&|p| p == pane)) else {
+            return false;
+        };
+        !self.win_locks.forbids(crate::winmodel::LayoutOp::MovePane)
+            && !self.pane_locked(pane)
+            && !self.is_workgroup_member(pane)
+            && tab.layout.pane_count() >= 2
+            && tab.tmux_node.is_none()
+            && !self.tmux.contains_key(&pane)
+            && !self.in_instant_replay()
+            && self.panes.get(&pane).is_none_or(|p| p.replay.is_none() && !p.dvr.read_only)
+    }
+
+    pub(super) fn float_tiled_pane(&mut self, pane: PaneId) {
+        if !self.can_float_tiled_pane(pane) {
+            return;
+        }
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.layout.any_pane(&|p| p == pane)) else {
+            return;
+        };
+        let was_active = self.tabs[tab_idx].focused() == pane;
+        self.tabs[tab_idx].floats.hidden = false;
+        self.tabs[tab_idx].zoomed = None;
+        self.tabs[tab_idx].layout.remove(pane);
+        let area = self.pane_area_for(&self.tabs[tab_idx]);
+        let metrics = self.float_metrics_for(&self.tabs[tab_idx], pane, true);
+        let frame = metrics.initial_placement(area.w, area.h);
+        let (w_px, h_px) = metrics.frame_size(frame.cols, frame.rows);
+        let mut float = Float::new(pane, frame);
+        float.anchored = crate::floating::anchored_edges(frame.x, frame.y, w_px, h_px, area.w, area.h);
+        self.tabs[tab_idx].floats.push(float);
+        let takes_focus = was_active
+            || super::pane_nav_ui::focus_new_split(
+                self.globals.bool("FocusFollowsMouse"),
+                self.globals.bool("FocusNewSplitPaneWithFocusFollowsMouse"),
+                true,
+            );
+        if takes_focus {
+            self.tabs[tab_idx].set_focused(pane);
+        }
+        self.ffm_freeze();
+        self.check_alpha_surfaces();
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        self.refresh_route();
+        self.relayout();
+        self.redraw();
+    }
+
+    pub(super) fn float_active_tiled_pane(&mut self) {
+        if let Some(pane) = self.focused_id() {
+            self.float_tiled_pane(pane);
+        }
+    }
+
+    pub(super) fn toggle_floating_panes_hidden(&mut self) {
+        let Some(tab) = self.tabs.get_mut(self.active) else { return };
+        if tab.floats.is_empty() {
+            return;
+        }
+        let hiding = !tab.floats.hidden;
+        tab.floats.hidden = hiding;
+        let next = if hiding && tab.floats.contains(tab.focused()) {
+            let tiled = tab.layout.panes();
+            crate::layout::most_recent(&tiled, &|id| self.panes.get(&id).map_or(0, |p| p.activity)).or_else(|| tiled.first().copied())
+        } else {
+            None
+        };
+        if let Some(next) = next {
+            self.tabs[self.active].set_focused(next);
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        self.refresh_route();
+        self.relayout();
+        self.redraw();
+    }
+
+    pub(super) fn move_active_float(&mut self, dcols: i32, drows: i32) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let pane = tab.focused();
+        if !tab.floats.contains(pane) || !self.float_can_move_or_resize(pane) {
+            return;
+        }
+        let area = self.pane_area_for(tab);
+        let Some(metrics) = tab.floats.get(pane).map(|f| self.float_metrics(tab, f)) else { return };
+        if self.tabs[self.active].floats.move_by_cells(pane, dcols, drows, (area.w, area.h), metrics) {
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.refresh_route();
+            self.redraw();
+        }
+    }
 }
