@@ -225,8 +225,7 @@ impl App {
     /// The title bar and part under a point, in the active tab.
     pub(super) fn title_hit_at(&self, x: f32, y: f32) -> Option<(PaneId, pane_title::Hit)> {
         if let Some(tab) = self.tabs.get(self.active)
-            && !tab.floats.is_empty()
-            && !tab.floats.hidden
+            && self.floats_visible(tab)
         {
             let area = self.pane_area_for(tab);
             for f in tab.floats.list.iter().rev() {
@@ -265,7 +264,13 @@ impl App {
             Some(_) | None => {}
         }
         if arms_drag(hit, button_number(button), clicks) {
-            self.drag = Drag::Title { pane, from: (x, y) };
+            if let Some(start) = self.tabs.get(self.active).and_then(|t| t.floats.get(pane)).map(|f| f.frame) {
+                if self.float_can_move_or_resize(pane) {
+                    self.drag = Drag::FloatMove { pane, from: (x, y), start, began: false };
+                }
+            } else {
+                self.drag = Drag::Title { pane, from: (x, y) };
+            }
         }
         self.redraw();
         true

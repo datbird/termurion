@@ -398,6 +398,11 @@ enum Drag {
     /// A left press on a pane's title bar (`pane_title_ui`): the pane and where the press was
     /// (pixels). Moving far enough drags the pane (`pane_move_ui`).
     Title { pane: PaneId, from: (f32, f32) },
+    /// A left press on a floating pane's title bar (`floating_ui`): moves the float live within
+    /// its tab or escalates to a pane drag on leaving the tab or holding Control.
+    FloatMove { pane: PaneId, from: (f32, f32), start: crate::floating::CellRect, began: bool },
+    /// A left press on a floating pane's edge/corner resize band (`floating_ui`).
+    FloatResize { pane: PaneId, edges: crate::floating::Edges, from: (f32, f32), start: crate::floating::CellRect },
 }
 
 use crate::gpu_window::{FxFrame, RenderError, WindowGpu};
@@ -6611,7 +6616,7 @@ impl App {
 
     fn pane_at(&self, x: f32, y: f32) -> Option<(PaneId, Rect)> {
         let tab = self.tabs.get(self.active)?;
-        if !tab.floats.is_empty() && !tab.floats.hidden {
+        if self.floats_visible(tab) {
             let area = self.pane_area_for(tab);
             for f in tab.floats.list.iter().rev() {
                 if self.panes.contains_key(&f.pane) {
@@ -6904,8 +6909,11 @@ impl App {
         if self.ime_holds_key(ev) {
             return;
         }
-        // Esc ends a title bar drag (the drag session cancels, nothing moves).
-        if ev.state == ElementState::Pressed && ev.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) && self.title_drag_lost(pane_move_ui::DragLost::Escape) {
+        // Esc ends a title bar drag or float drag (the drag session cancels, nothing moves).
+        if ev.state == ElementState::Pressed
+            && ev.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape)
+            && (self.title_drag_lost(pane_move_ui::DragLost::Escape) || self.float_drag_lost(pane_move_ui::DragLost::Escape))
+        {
             return;
         }
         // Instant Replay takes its keys before anything else (`PS:12795-12802`).
@@ -7243,6 +7251,10 @@ impl App {
         }
         // While a pick is on, a left press is a drop or a cancel, title bars and bars included.
         if self.pane_move_press(button, x, y, event_loop) {
+            return;
+        }
+        // A click inside a visible float raises it to front; a press in its resize band starts resizing.
+        if self.float_raise_and_resize_press(button, x, y) {
             return;
         }
         if button == MouseButton::Left && self.paste_view_press(x, y) {
@@ -7592,6 +7604,18 @@ impl App {
             Drag::Title { pane, .. } => {
                 self.title_drag_release(pane, event_loop);
             }
+            Drag::FloatMove { .. } => {
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
+                }
+            }
+            Drag::FloatResize { .. } => {
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
+                }
+                self.relayout();
+                self.refresh_pointer_shape();
+            }
             // The width becomes every new window's (iTerm2 writes it at each move, `RTV:2264-2277`).
             Drag::SideBar { .. } => {
                 self.globals.set("LeftTabBarWidth", toml::Value::Float(self.side_bar_preferred as f64));
@@ -7721,9 +7745,13 @@ impl App {
             self.stamp_near = near;
             self.redraw();
         }
-        // A title bar drag whose release was lost (capture taken away) ends here.
-        if matches!(self.drag, Drag::Title { .. }) && self.title_drag_lost(pane_move_ui::DragLost::Moved { left_down: { let (swapped, l, r) = crate::platform::keys::mouse_buttons(); pane_move_ui::primary_down(swapped, l, r) } }) {
-            return;
+        // A title bar or float drag whose release was lost (capture taken away) ends here.
+        if matches!(self.drag, Drag::Title { .. } | Drag::FloatMove { .. } | Drag::FloatResize { .. }) {
+            let (swapped, l, r) = crate::platform::keys::mouse_buttons();
+            let lost = pane_move_ui::DragLost::Moved { left_down: pane_move_ui::primary_down(swapped, l, r) };
+            if self.title_drag_lost(lost) || self.float_drag_lost(lost) {
+                return;
+            }
         }
         match &self.drag {
             Drag::Porthole { pane, id, frame } => {
@@ -7743,6 +7771,14 @@ impl App {
             Drag::Title { pane, from } => {
                 let (pane, from) = (*pane, *from);
                 self.title_drag_move(pane, from, x, y);
+            }
+            Drag::FloatMove { pane, from, start, began } => {
+                let (pane, from, start, began) = (*pane, *from, *start, *began);
+                self.float_drag_move(pane, from, start, began, x, y);
+            }
+            Drag::FloatResize { pane, edges, from, start } => {
+                let (pane, edges, from, start) = (*pane, *edges, *from, *start);
+                self.float_drag_resize(pane, edges, from, start, x, y);
             }
             Drag::Scrollbar { pane, grab } => {
                 let (pane, grab) = (*pane, *grab);
@@ -8356,7 +8392,7 @@ impl App {
         self.draw_review_overlays(&mut frame, cell);
         self.draw_status_bars(&mut frame, cell);
         let mut float_holes = Vec::new();
-        if let Some(tab_snap) = self.tabs.get(self.active).filter(|t| !t.floats.is_empty() && !t.floats.hidden).cloned() {
+        if let Some(tab_snap) = self.tabs.get(self.active).filter(|t| self.floats_visible(t)).cloned() {
             let pane_area = self.pane_area_for(&tab_snap);
             let ordered = self.ordered_panes(&tab_snap);
             let distinct = pane_title_ui::distinct_tab_colors(ordered.iter().map(|&p| self.pane_tab_color(p)));
@@ -9465,6 +9501,7 @@ impl ApplicationHandler<UserEvent> for App {
             self.ask_scripts(scripts_alerts::ask(crate::desktops::SPACES_WARNING_HEADING, crate::desktops::SPACES_WARNING, &["OK"], Some(crate::desktops::SPACES_WARNING_ID), crate::warnings::Kind::Permanent, scripts_alerts::Then::Nothing));
         }
         let tip_due = self.tick_tab_tip();
+        let spring_due = self.tick_spring_load();
         let tab_hold_due = self.tick_tab_bar_hold();
         let flash_due = self.tick_tab_flash();
         let tmux_due = [self.tick_tmux(), self.tmux_pause_tick(event_loop), self.tmux_dashboard_due()].into_iter().flatten().min();
@@ -9509,7 +9546,7 @@ impl ApplicationHandler<UserEvent> for App {
                 return event_loop.set_control_flow(flow);
             }
         }
-        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
+        let other_dues = [fx_due, layout_due, egui_due, tray_due, workgroup_due, jump_due, bindings_due, cmdinfo_due, pathnav_due, command_due, ql_hover_due, open_due, ended_due, restart_due, self.save_due, self.prefs_save_due, find_due, spotlight, animation, sync, toast, scrollbars, self.attention_due, badge_due, rotation, upload, paste_due, triggers, activity, tab_status_due, idle_codes, undo_due, hotkey_due, tmux_due, ssh_due, status_bars, notes_due, jobs_due, quickly_due, tab_switcher_due, composer_due, replay_due, pwm_due, script_due, provision_due, console_due, import_due, panels_due, self.catalog_due, self.suppressed_retitle_due, update_wake, tip_of_day_wake, hold_wake, self.access_due, dynamic_due, icon_due, browser_due, tip_due, spring_due, tab_hold_due, flash_due, ai_due, chat_due, orch_due, chat_window_due, cockpit_due, desktop_due, self.display_due, location_due, sel_scroll_due, frame_due, flicker_due, progress_due, sleep_due, claude_due];
         // The fast pass (`fx_wake_pass`) reruns the effect frame, the GPU recovery and the cursor
         // itself, so the cached wake leaves them out.
         let other_wake = other_dues.into_iter().flatten().min();
@@ -9911,6 +9948,15 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw();
                 }
                 self.update_hover();
+                if let Drag::FloatMove { pane, from, start, began: true } = self.drag
+                    && self.mods.ctrl
+                    && self.float_can_resize(pane)
+                {
+                    let (cx, cy) = self.cursor;
+                    self.escalate_float_drag(pane, from, start, cx, cy);
+                } else if self.pane_move.as_ref().is_some_and(|pm| pm.drag) {
+                    self.update_drag_hover();
+                }
                 self.ql_hover_modifiers_changed();
                 // Cycle Tabs ends when the chord's modifiers come up.
                 self.tab_switcher_modifiers_changed();
@@ -10580,8 +10626,9 @@ impl App {
         // A divider drag loses its release when focus goes, and so do keys.
         if a.mouse_cancel {
             self.tmux_drag_cancel();
-            // A title bar drag ends with nothing moved.
+            // A title bar drag or float drag ends cleanly.
             self.title_drag_lost(pane_move_ui::DragLost::FocusLost);
+            self.float_drag_cancel();
             // A command click waiting out the double-click time does not outlive the focus (B7).
             self.command_click = None;
             // So does a press on the tab bar (a held close button lets go).
@@ -11232,6 +11279,7 @@ mod tests {
     const CLASSIFIED: &[(&str, &str)] = &[
         ("self.tmux_drag_cancel", "mouse_cancel"),
         ("self.title_drag_lost", "mouse_cancel"),
+        ("self.float_drag_cancel", "mouse_cancel"),
         ("self.command_click", "mouse_cancel"),
         ("self.tab_press.take", "mouse_cancel"),
         ("self.hide_tab_tip", "mouse_cancel"),

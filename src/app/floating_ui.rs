@@ -147,7 +147,192 @@ impl App {
         }
         let border_color = self.float_border_color(f.pane, f.pane == focused);
         scene::draw_float_chrome(&mut float_frame, full, outline_px, border_color, scale, f.pane == focused);
+        if matches!(self.drag, Drag::FloatResize { pane, .. } if pane == f.pane) {
+            scene::draw_float_size_readout(&mut float_frame, full, f.frame.cols, f.frame.rows, cell, scale, self.popups_dark());
+        }
         scene::lay_float_over(frame, float_frame, full, cell.1, scale);
         float_holes.push(full);
+    }
+
+    /// True while a pane drag is hiding floats temporarily so tiled panes underneath can be
+    /// targeted when Control is held.
+    pub(super) fn floats_hidden_for_drag(&self) -> bool {
+        self.pane_move.as_ref().is_some_and(|pm| pm.floats_hidden_for_drag)
+    }
+
+    /// Whether `tab`'s floating panes are currently visible. Zero work when `tab.floats.list` is empty.
+    pub(super) fn floats_visible(&self, tab: &Tab) -> bool {
+        !tab.floats.is_empty() && !tab.floats.hidden && !self.floats_hidden_for_drag()
+    }
+
+    /// Front-to-back hit test against visible floating panes in the active tab.
+    pub(super) fn float_at(&self, x: f32, y: f32) -> Option<(PaneId, Rect)> {
+        let tab = self.tabs.get(self.active).filter(|t| self.floats_visible(t))?;
+        let area = self.pane_area_for(tab);
+        tab.floats.hit_test(x, y, area, |f| self.float_metrics(tab, f))
+    }
+
+    /// Occlusion-aware resize-band hit test across visible floats in the active tab.
+    pub(super) fn float_resize_at(&self, x: f32, y: f32) -> Option<(PaneId, crate::floating::Edges)> {
+        let tab = self.tabs.get(self.active).filter(|t| self.floats_visible(t))?;
+        let area = self.pane_area_for(tab);
+        let scale = self.scale();
+        for f in tab.floats.list.iter().rev() {
+            if !self.panes.contains_key(&f.pane) {
+                continue;
+            }
+            let full = self.float_rect(tab, f, area);
+            if !f.is_maximized() {
+                let title_rect = if f.title_bar {
+                    self.pane_chrome(tab, f.pane, self.float_inner_rect(full)).title
+                } else {
+                    None
+                };
+                let edges = crate::floating::edges_at(full, area, title_rect, x, y, scale);
+                if !edges.is_empty() {
+                    return Some((f.pane, edges));
+                }
+            }
+            if full.contains(x, y) {
+                return None;
+            }
+        }
+        None
+    }
+
+    /// Whether the user may move or resize float `pane` (`PTYTab floatingPaneCanMoveOrResize:`).
+    pub(super) fn float_can_move_or_resize(&self, pane: PaneId) -> bool {
+        !self.pane_window_forbids(pane, crate::winmodel::LayoutOp::MovePane) && !self.pane_locked(pane) && !self.tmux.contains_key(&pane)
+    }
+
+    /// Whether the user may resize or escalate float `pane` (`PTYTab floatingPaneCanResize:`).
+    pub(super) fn float_can_resize(&self, pane: PaneId) -> bool {
+        self.float_can_move_or_resize(pane) && self.panes.get(&pane).is_some_and(|p| p.replay.is_none() && !p.dvr.read_only)
+    }
+
+    /// Raises any visible float hit at `(x, y)` to the front of z-order, and starts a resize
+    /// drag if the left press lands in a float's resize band (`ptyWindow:willDeliverMouseDown:`).
+    pub(super) fn float_raise_and_resize_press(&mut self, button: MouseButton, x: f32, y: f32) -> bool {
+        if self.tabs.get(self.active).is_none_or(|t| !self.floats_visible(t)) {
+            return false;
+        }
+        if let Some((fp, edges)) = self.float_resize_at(x, y) {
+            if let Some(tab) = self.tabs.get_mut(self.active)
+                && tab.floats.bring_to_front(fp)
+            {
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
+                }
+                self.redraw();
+            }
+            if button == MouseButton::Left
+                && self.float_can_resize(fp)
+                && let Some(start) = self.tabs.get(self.active).and_then(|t| t.floats.get(fp)).map(|f| f.frame)
+            {
+                self.drag = Drag::FloatResize { pane: fp, edges, from: (x, y), start };
+                self.refresh_pointer_shape();
+                self.redraw();
+            }
+            return true;
+        }
+        if let Some((fp, _)) = self.float_at(x, y)
+            && let Some(tab) = self.tabs.get_mut(self.active)
+            && tab.floats.bring_to_front(fp)
+        {
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.redraw();
+        }
+        false
+    }
+
+    /// Moves a floating pane by its title bar, escalating to a pane drag if the pointer leaves
+    /// the tab's pane area or Control is held (`iTermFloatingPaneView continueMove`).
+    pub(super) fn float_drag_move(&mut self, pane: PaneId, from: (f32, f32), start: crate::floating::CellRect, began: bool, x: f32, y: f32) {
+        if !began {
+            if !super::pane_move_ui::drag_began(from, (x, y), self.scale()) {
+                return;
+            }
+            if let Drag::FloatMove { began: ref mut flag, .. } = self.drag {
+                *flag = true;
+            }
+        }
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        if !tab.floats.contains(pane) {
+            self.drag = Drag::None;
+            return;
+        }
+        let area = self.pane_area_for(tab);
+        if (!area.contains(x, y) || self.mods.ctrl) && self.float_can_resize(pane) {
+            self.escalate_float_drag(pane, from, start, x, y);
+            return;
+        }
+        let Some(metrics) = self.tabs.get(self.active).and_then(|t| t.floats.get(pane).map(|f| self.float_metrics(t, f))) else { return };
+        if let Some(t) = self.tabs.get_mut(self.active)
+            && t.floats.move_from(pane, start, x - from.0, y - from.1, (area.w, area.h), metrics)
+        {
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.redraw();
+        }
+    }
+
+    /// Resizes a floating pane along `edges`, snapped to whole cells.
+    pub(super) fn float_drag_resize(&mut self, pane: PaneId, edges: crate::floating::Edges, from: (f32, f32), start: crate::floating::CellRect, x: f32, y: f32) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        if !tab.floats.contains(pane) {
+            self.drag = Drag::None;
+            return;
+        }
+        let area = self.pane_area_for(tab);
+        let Some(metrics) = tab.floats.get(pane).map(|f| self.float_metrics(tab, f)) else { return };
+        if let Some(t) = self.tabs.get_mut(self.active)
+            && t.floats.resize_from(pane, start, edges, x - from.0, y - from.1, (area.w, area.h), metrics)
+        {
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.relayout();
+            self.redraw();
+        }
+    }
+
+    /// Cancels an active float move or resize drag (called on focus loss and Escape).
+    pub(super) fn float_drag_cancel(&mut self) {
+        let was_resize = matches!(self.drag, Drag::FloatResize { .. });
+        if !was_resize && !matches!(self.drag, Drag::FloatMove { .. }) {
+            return;
+        }
+        self.drag = Drag::None;
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        if was_resize {
+            self.relayout();
+        }
+        self.refresh_pointer_shape();
+        self.redraw();
+    }
+
+    /// Ends a float move or resize drag when capture is lost or Escape is pressed.
+    pub(super) fn float_drag_lost(&mut self, event: super::pane_move_ui::DragLost) -> bool {
+        if !super::pane_move_ui::drag_lost(event) {
+            return false;
+        }
+        match self.drag {
+            Drag::FloatMove { pane, start, .. } | Drag::FloatResize { pane, start, .. } => {
+                if matches!(event, super::pane_move_ui::DragLost::Escape)
+                    && let Some(tab) = self.tabs.get_mut(self.active)
+                    && let Some(f) = tab.floats.get_mut(pane)
+                {
+                    f.frame = start;
+                }
+                self.float_drag_cancel();
+                true
+            }
+            _ => false,
+        }
     }
 }

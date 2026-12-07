@@ -374,6 +374,15 @@ impl App {
     fn pointer_over(&self) -> Result<crate::pointer_shape::Over, crate::pointer_shape::Shape> {
         use crate::pointer_shape::{Over, Shape};
         let (x, y) = self.cursor;
+        if let Drag::FloatResize { edges, .. } = &self.drag {
+            return Err(edges.shape());
+        }
+        if matches!(self.drag, Drag::None)
+            && self.pane_move.is_none()
+            && let Some((_, edges)) = self.float_resize_at(x, y)
+        {
+            return Err(edges.shape());
+        }
         if self.side_handle_hover || matches!(self.drag, Drag::SideBar { .. }) {
             return Err(Shape::ResizeH);
         }
@@ -422,6 +431,8 @@ impl App {
             Shape::Crosshair => Cursor::Icon(CursorIcon::Crosshair),
             Shape::ResizeH => Cursor::Icon(CursorIcon::EwResize),
             Shape::ResizeV => Cursor::Icon(CursorIcon::NsResize),
+            Shape::ResizeNwse => Cursor::Icon(CursorIcon::NwseResize),
+            Shape::ResizeNesw => Cursor::Icon(CursorIcon::NeswResize),
             Shape::NotAllowed => Cursor::Icon(CursorIcon::NotAllowed),
             Shape::ResizeUp => Cursor::Icon(CursorIcon::NResize),
             Shape::ResizeDown => Cursor::Icon(CursorIcon::SResize),
@@ -446,7 +457,7 @@ impl App {
         if tab.zoomed.is_some() {
             return None;
         }
-        if !tab.floats.is_empty() && !tab.floats.hidden {
+        if self.floats_visible(tab) {
             let pane_area = self.pane_area_for(tab);
             if tab.floats.list.iter().any(|f| self.float_rect(tab, f, pane_area).contains(x, y)) {
                 return None;

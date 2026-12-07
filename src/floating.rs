@@ -3,6 +3,7 @@
 //! `FloatingPaneLayout.swift`, `iTermFloatingPaneView.swift`, `PTYTab.m`).
 
 use crate::layout::{PaneId, Rect};
+use crate::pointer_shape::Shape;
 
 /// Minimum grid a float may take (`FloatingPaneGrid.minimum`).
 pub const MIN_COLS: u16 = 10;
@@ -136,6 +137,135 @@ pub fn clamp_origin(x: f32, y: f32, w: f32, h: f32, container_w: f32, container_
 pub fn anchored_edges(x: f32, y: f32, w: f32, h: f32, container_w: f32, container_h: f32) -> (bool, bool) {
     let tolerance = 0.5;
     ((x + w - container_w).abs() < tolerance, (y + h - container_h).abs() < tolerance)
+}
+
+/// Which edges of a floating pane an edge/corner drag resizes (`FloatingPaneEdges`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Edges {
+    pub left: bool,
+    pub right: bool,
+    pub top: bool,
+    pub bottom: bool,
+}
+
+impl Edges {
+    pub fn is_empty(self) -> bool {
+        !self.left && !self.right && !self.top && !self.bottom
+    }
+
+    pub fn shape(self) -> Shape {
+        if (self.left && self.top) || (self.right && self.bottom) {
+            Shape::ResizeNwse
+        } else if (self.right && self.top) || (self.left && self.bottom) {
+            Shape::ResizeNesw
+        } else if self.left || self.right {
+            Shape::ResizeH
+        } else if self.top || self.bottom {
+            Shape::ResizeV
+        } else {
+            Shape::Arrow
+        }
+    }
+}
+
+/// Which edges of `full` (visual coordinates inside `area`) the pointer `(x, y)` hits in the
+/// resize band (`iTermFloatingPaneView edges(at:)`). Flush edges pull the band inside `full` so
+/// it stays clear of the window's own resize area and the title bar.
+pub fn edges_at(full: Rect, area: Rect, title_rect: Option<Rect>, x: f32, y: f32, scale: f32) -> Edges {
+    let s = scale.max(1.0);
+    let band = RESIZE_BAND_PT * s;
+    let flush_inset = FLUSH_BAND_INSET_PT * s;
+    let flush_top_grab = FLUSH_TOP_GRAB_PT * s;
+    let corner = CORNER_LEN_PT * s;
+    let tol = 0.5 * s;
+
+    let flush_left = full.x <= area.x + tol;
+    let flush_right = full.x + full.w >= area.x + area.w - tol;
+    let flush_top = full.y <= area.y + tol;
+    let flush_bottom = full.y + full.h >= area.y + area.h - tol;
+
+    let mut b = Rect {
+        x: full.x - band,
+        y: full.y - band,
+        w: full.w + 2.0 * band,
+        h: full.h + 2.0 * band,
+    };
+    let pull_in = band + flush_inset;
+    if flush_left {
+        b.x += pull_in;
+        b.w -= pull_in;
+    }
+    if flush_right {
+        b.w -= pull_in;
+    }
+    if flush_bottom {
+        b.h -= pull_in;
+    }
+    if flush_top {
+        b.y += band;
+        b.h -= band;
+    }
+    if b.w <= 0.0 || b.h <= 0.0 || !b.contains(x, y) || b.inset(band).contains(x, y) {
+        return Edges::default();
+    }
+    if let Some(t) = title_rect {
+        let excluded = Rect {
+            x: t.x,
+            y: t.y + flush_top_grab,
+            w: t.w,
+            h: (t.h - flush_top_grab).max(0.0),
+        };
+        if excluded.contains(x, y) {
+            return Edges::default();
+        }
+    }
+    let in_left = x < b.x + band;
+    let in_right = x >= b.x + b.w - band;
+    let in_top = y < b.y + band;
+    let in_bottom = y >= b.y + b.h - band;
+    let near_left = x < b.x + corner;
+    let near_right = x >= b.x + b.w - corner;
+    let near_top = y < b.y + corner;
+    let near_bottom = y >= b.y + b.h - corner;
+
+    let left = in_left || (near_left && (in_top || in_bottom));
+    let right = !left && (in_right || (near_right && (in_top || in_bottom)));
+    let top = in_top || (near_top && (in_left || in_right));
+    let bottom = !top && (in_bottom || (near_bottom && (in_left || in_right)));
+    Edges { left, right, top, bottom }
+}
+
+/// Resizes `start` along `edges` by total pixel delta `(dx, dy)` from drag start, snapped to
+/// whole cells and clamped between `(MIN_COLS, MIN_ROWS)` and the container edges opposite the
+/// dragged edges (`FloatingPaneGeometry.resize`).
+pub fn resize_frame(start: CellRect, edges: Edges, dx: f32, dy: f32, container: (f32, f32), metrics: Metrics) -> CellRect {
+    let (start_w, start_h) = metrics.frame_size(start.cols, start.rows);
+    let start_max_x = start.x + start_w;
+    let start_max_y = start.y + start_h;
+    let mut desired_w = start_w;
+    let mut desired_h = start_h;
+    if edges.left {
+        desired_w -= dx;
+    } else if edges.right {
+        desired_w += dx;
+    }
+    if edges.top {
+        desired_h -= dy;
+    } else if edges.bottom {
+        desired_h += dy;
+    }
+    let room_w = if edges.left { start_max_x } else { container.0 - start.x };
+    let room_h = if edges.top { start_max_y } else { container.1 - start.y };
+    let max_fit = metrics.grid_fitting(room_w.max(0.0), room_h.max(0.0));
+    let fit = metrics.grid_fitting(desired_w.max(0.0), desired_h.max(0.0));
+    let clamped = Metrics::clamp_grid(fit.0, fit.1, (MIN_COLS, MIN_ROWS), max_fit);
+    let cols = if edges.left || edges.right { clamped.0 } else { start.cols };
+    let rows = if edges.top || edges.bottom { clamped.1 } else { start.rows };
+    let (w, h) = metrics.frame_size(cols, rows);
+    let raw_x = if edges.left { start_max_x - w } else { start.x };
+    let raw_y = if edges.top { start_max_y - h } else { start.y };
+    let (x, y) = clamp_origin(raw_x, raw_y, w, h, container.0, container.1);
+    CellRect::new(x, y, cols, rows)
 }
 
 /// Placement from a saved arrangement, applied once the tab has a nonzero container size.
@@ -301,6 +431,37 @@ impl Floats {
     /// Moves `pane` by `(dcols, drows)` cells (`moveFloatingPane:columns:rows:`).
     pub fn move_by_cells(&mut self, pane: PaneId, dcols: i32, drows: i32, container: (f32, f32), metrics: Metrics) -> bool {
         self.move_by(pane, dcols as f32 * metrics.cell_w(), drows as f32 * metrics.cell_h(), container, metrics)
+    }
+
+    /// Moves `pane` to `start` offset by `(dx, dy)` pixels, clamped to `container`, keeping its grid.
+    pub fn move_from(&mut self, pane: PaneId, start: CellRect, dx: f32, dy: f32, container: (f32, f32), metrics: Metrics) -> bool {
+        let Some(f) = self.get_mut(pane) else { return false };
+        if f.is_maximized() {
+            return false;
+        }
+        let (w, h) = metrics.frame_size(start.cols, start.rows);
+        let (x, y) = clamp_origin(start.x + dx, start.y + dy, w, h, container.0, container.1);
+        let changed = (f.frame.x - x).abs() > f32::EPSILON || (f.frame.y - y).abs() > f32::EPSILON;
+        f.frame = CellRect::new(x, y, start.cols, start.rows);
+        f.desired_origin = (None, None);
+        f.anchored = anchored_edges(x, y, w, h, container.0, container.1);
+        changed
+    }
+
+    /// Resizes `pane` from `start` along `edges` by `(dx, dy)` pixels, snapped to whole cells.
+    pub fn resize_from(&mut self, pane: PaneId, start: CellRect, edges: Edges, dx: f32, dy: f32, container: (f32, f32), metrics: Metrics) -> bool {
+        let Some(f) = self.get_mut(pane) else { return false };
+        if f.is_maximized() || edges.is_empty() {
+            return false;
+        }
+        let next = resize_frame(start, edges, dx, dy, container, metrics);
+        let changed = f.frame != next;
+        f.frame = next;
+        f.desired_grid = None;
+        f.desired_origin = (None, None);
+        let (w, h) = metrics.frame_size(next.cols, next.rows);
+        f.anchored = anchored_edges(next.x, next.y, w, h, container.0, container.1);
+        changed
     }
 
     /// Maximizes `pane` (filling `container` and sending it to back so other floats stay visible)
@@ -551,5 +712,89 @@ mod tests {
         assert_eq!(HIDE_TITLE_BAR, "Hide Title Bar");
         assert_eq!(SHOW_TITLE_BAR, "Show Title Bar");
         assert_eq!(hidden_indicator_help(3), "3 floating panes are hidden.");
+    }
+
+    #[test]
+    fn dragging_the_title_bar_moves() {
+        let m = metrics();
+        let container = (1000.0, 800.0);
+        let mut floats = Floats::default();
+        let start = CellRect::new(100.0, 80.0, 30, 10);
+        floats.push(Float::new(1, start));
+
+        // Moving shifts (x, y) while keeping the grid unchanged.
+        assert!(floats.move_from(1, start, 45.0, -30.0, container, m));
+        let f = floats.get(1).unwrap();
+        assert_eq!((f.frame.x, f.frame.y), (145.0, 50.0));
+        assert_eq!((f.frame.cols, f.frame.rows), (30, 10));
+
+        // Clamps to container edges without changing size.
+        let (w, h) = m.frame_size(30, 10);
+        assert!(floats.move_from(1, start, 2000.0, 2000.0, container, m));
+        let f = floats.get(1).unwrap();
+        assert_eq!((f.frame.x, f.frame.y), (1000.0 - w, 800.0 - h));
+        assert_eq!((f.frame.cols, f.frame.rows), (30, 10));
+
+        // Title bar area is excluded from resize edges even when flush with top-left.
+        let flush_full = Rect { x: 0.0, y: 0.0, w, h };
+        let title_rect = Some(Rect { x: 1.0, y: 1.0, w: w - 2.0, h: 22.0 });
+        assert_eq!(edges_at(flush_full, area(), title_rect, 10.0, 10.0, 1.0), Edges::default());
+        assert_eq!(edges_at(flush_full, area(), title_rect, 50.0, 1.0, 1.0), Edges { top: true, ..Default::default() }, "top 2pt sliver resizes top edge");
+
+        // Maximized float refuses move_from.
+        assert_eq!(floats.maximize_toggle(1, container, m), Some(true));
+        let max_frame = floats.get(1).unwrap().frame;
+        assert!(!floats.move_from(1, max_frame, 20.0, 20.0, container, m));
+    }
+
+    #[test]
+    fn dragging_an_edge_resizes() {
+        let m = metrics();
+        let container = (1000.0, 800.0);
+        let start = CellRect::new(200.0, 160.0, 30, 8);
+        let mut floats = Floats::default();
+        floats.push(Float::new(1, start));
+        let full = floats.get(1).unwrap().rect(area(), m);
+        let title_rect = Some(Rect { x: full.x + 1.0, y: full.y + 1.0, w: full.w - 2.0, h: 22.0 });
+
+        // 8-edge/corner hit zones & cursors.
+        let band = RESIZE_BAND_PT;
+        assert_eq!(edges_at(full, area(), title_rect, full.x - band / 2.0, full.y + full.h / 2.0, 1.0), Edges { left: true, ..Default::default() });
+        assert_eq!(edges_at(full, area(), title_rect, full.x + full.w + band / 2.0, full.y + full.h / 2.0, 1.0), Edges { right: true, ..Default::default() });
+        assert_eq!(edges_at(full, area(), title_rect, full.x + full.w / 2.0, full.y - band / 2.0, 1.0), Edges { top: true, ..Default::default() });
+        assert_eq!(edges_at(full, area(), title_rect, full.x + full.w / 2.0, full.y + full.h + band / 2.0, 1.0), Edges { bottom: true, ..Default::default() });
+        let tl = edges_at(full, area(), title_rect, full.x - band / 2.0, full.y - band / 2.0, 1.0);
+        assert_eq!(tl, Edges { left: true, top: true, ..Default::default() });
+        assert_eq!(tl.shape(), crate::pointer_shape::Shape::ResizeNwse);
+        let tr = edges_at(full, area(), title_rect, full.x + full.w + band / 2.0, full.y - band / 2.0, 1.0);
+        assert_eq!(tr, Edges { right: true, top: true, ..Default::default() });
+        assert_eq!(tr.shape(), crate::pointer_shape::Shape::ResizeNesw);
+        let bl = edges_at(full, area(), title_rect, full.x - band / 2.0, full.y + full.h + band / 2.0, 1.0);
+        assert_eq!(bl, Edges { left: true, bottom: true, ..Default::default() });
+        assert_eq!(bl.shape(), crate::pointer_shape::Shape::ResizeNesw);
+        let br = edges_at(full, area(), title_rect, full.x + full.w + band / 2.0, full.y + full.h + band / 2.0, 1.0);
+        assert_eq!(br, Edges { right: true, bottom: true, ..Default::default() });
+        assert_eq!(br.shape(), crate::pointer_shape::Shape::ResizeNwse);
+
+        // Right edge drag snaps to whole cells and keeps left edge fixed.
+        assert!(floats.resize_from(1, start, Edges { right: true, ..Default::default() }, 35.0, 0.0, container, m));
+        let f = floats.get(1).unwrap();
+        assert_eq!((f.frame.cols, f.frame.rows), (33, 8));
+        assert_eq!(f.frame.x, start.x);
+
+        // Top-left corner drag resizes both ways and keeps bottom-right fixed.
+        let (_, start_h) = m.frame_size(start.cols, start.rows);
+        let (start_w, _) = m.frame_size(start.cols, start.rows);
+        assert!(floats.resize_from(1, start, Edges { left: true, top: true, ..Default::default() }, -25.0, -45.0, container, m));
+        let f = floats.get(1).unwrap();
+        assert_eq!((f.frame.cols, f.frame.rows), (32, 10));
+        let (new_w, new_h) = m.frame_size(f.frame.cols, f.frame.rows);
+        assert_eq!(f.frame.x + new_w, start.x + start_w);
+        assert_eq!(f.frame.y + new_h, start.y + start_h);
+
+        // Shrinking past minimum clamps to MIN_COLS x MIN_ROWS.
+        assert!(floats.resize_from(1, start, Edges { right: true, bottom: true, ..Default::default() }, -900.0, -900.0, container, m));
+        let f = floats.get(1).unwrap();
+        assert_eq!((f.frame.cols, f.frame.rows), (MIN_COLS, MIN_ROWS));
     }
 }

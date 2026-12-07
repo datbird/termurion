@@ -5699,6 +5699,56 @@ pub fn draw_float_chrome(frame: &mut Frame, rect: Rect, outline_px: f32, border_
     }
 }
 
+/// Draws the centered `COLS×ROWS` size readout inside `rect` while edge-resizing a float.
+pub fn draw_float_size_readout(frame: &mut Frame, rect: Rect, cols: u16, rows: u16, cell: (f32, f32), scale: f32, dark: bool) {
+    let text = format!("{cols}\u{00d7}{rows}");
+    let s = scale.max(1.0);
+    let pad_x = 6.0 * s;
+    let pad_y = 2.0 * s;
+    let tw = text.chars().count() as f32 * cell.0;
+    let bw = tw + 2.0 * pad_x;
+    let bh = cell.1 + 2.0 * pad_y;
+    let bx = (rect.x + (rect.w - bw) / 2.0).round();
+    let by = (rect.y + (rect.h - bh) / 2.0).round();
+    let box_rect = Rect { x: bx, y: by, w: bw, h: bh };
+    let bg = if dark { rgb(30, 30, 34) } else { rgb(245, 245, 248) };
+    let fg = if dark { rgb(240, 240, 245) } else { rgb(24, 24, 28) };
+    let border = if dark { rgb(95, 95, 105) } else { rgb(175, 175, 185) };
+    cut_out(frame, box_rect, cell.1);
+    frame.popups.push(Quad { rect: box_rect, color: rgba(bg, 0.9) });
+    for side in [
+        Rect { h: s, ..box_rect },
+        Rect { y: box_rect.y + box_rect.h - s, h: s, ..box_rect },
+        Rect { w: s, ..box_rect },
+        Rect { x: box_rect.x + box_rect.w - s, w: s, ..box_rect },
+    ] {
+        frame.popups.push(Quad { rect: side, color: rgba(border, 0.9) });
+    }
+    let span = Span {
+        text,
+        color: fg,
+        bold: true,
+        italic: false,
+        alt_font: false,
+        icon: false,
+        prose: false,
+        badge: false,
+        toolbelt: false,
+        fake_bold: false,
+        ligatures: 0,
+        mask: 0,
+        font: 0,
+    };
+    frame.rows.push(TextRow {
+        x: bx + pad_x,
+        y: by + pad_y,
+        spans: vec![span].into(),
+        clip: box_rect,
+        scale: 1.0,
+        face: crate::render::DEFAULT_FACE,
+    });
+}
+
 /// Crops `images` so nothing inside `hole` draws, adjusting UV linearly for any kept pieces.
 fn cut_images(images: &mut Vec<ImageQuad>, hole: Rect) {
     let mut kept = Vec::with_capacity(images.len());

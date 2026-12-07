@@ -1784,7 +1784,7 @@ impl App {
             .into_iter()
             .map(|(id, r)| (id, self.gutter_split(id, self.pane_bar_split(tab, id, r).0).0))
             .collect();
-        if !tab.floats.is_empty() && !tab.floats.hidden {
+        if self.floats_visible(tab) {
             for f in &tab.floats.list {
                 if self.panes.contains_key(&f.pane) {
                     let full = self.float_rect(tab, f, area);

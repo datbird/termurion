@@ -70,7 +70,7 @@ impl App {
             .into_iter()
             .find(|(p, _)| *p == id)
             .map(|(_, r)| r)
-            .or_else(|| (!tab.floats.is_empty() && !tab.floats.hidden).then(|| tab.floats.get(id).map(|f| self.float_inner_rect(self.float_rect(tab, f, area)))).flatten())?;
+            .or_else(|| self.floats_visible(tab).then(|| tab.floats.get(id).map(|f| self.float_inner_rect(self.float_rect(tab, f, area)))).flatten())?;
         let strip = self.pane_chrome(tab, id, full).browser_bar?;
         // As wide as the web view: never over the Clippings or inline-chat panel beside it.
         Some(self.gutter_split(id, strip).0)

@@ -390,7 +390,7 @@ impl App {
     /// work when `tab.floats.is_empty()`.
     pub(super) fn status_bars(&self, tab: &Tab) -> Vec<Bar> {
         let tiled = self.tiled_status_bars(tab);
-        if tab.floats.is_empty() || tab.floats.hidden || !self.per_pane_bars(tab) {
+        if !self.floats_visible(tab) || !self.per_pane_bars(tab) {
             return tiled;
         }
         let area = self.pane_area_for(tab);
@@ -410,7 +410,7 @@ impl App {
     /// Hit-tests the tab's status bars at `(x, y)`, checking visible floats front-to-back and
     /// blocking any lower bar covered by a float before falling back to tiled bars.
     fn status_bar_at(&self, tab: &Tab, x: f32, y: f32) -> Option<Bar> {
-        if !tab.floats.is_empty() && !tab.floats.hidden && self.per_pane_bars(tab) {
+        if self.floats_visible(tab) && self.per_pane_bars(tab) {
             let area = self.pane_area_for(tab);
             for f in tab.floats.list.iter().rev() {
                 if self.panes.contains_key(&f.pane) {

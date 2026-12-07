@@ -8,7 +8,7 @@ use crate::pane_move::{self, Half};
 
 /// The pick mode (P24: app-wide, never in `swap_live`). The hover is a pane and its half; the
 /// pane's window is found by `pane_window` at each use (P10), never kept.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct PaneMove {
     /// The session being moved or swapped.
     pub(super) source: PaneId,
@@ -18,7 +18,13 @@ pub(super) struct PaneMove {
     pub(super) hover: Option<(PaneId, Half)>,
     /// A title bar drag (Task 8) rather than the pick: it drops on the release, not a press.
     pub(super) drag: bool,
+    /// True while Control is held during a drag so floats hide and tiled panes underneath can dock.
+    pub(super) floats_hidden_for_drag: bool,
+    /// Tab cell the pointer is resting over during a drag (`PSMTabBarSpringLoadingDelay`).
+    pub(super) spring_hover: Option<(WindowId, usize, Instant)>,
 }
+
+const SPRING_LOAD_DELAY: std::time::Duration = std::time::Duration::from_millis(600);
 
 /// What `apply_drop` did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,9 +184,13 @@ pub(super) fn primary_down(swapped: bool, left: bool, right: bool) -> bool {
     if swapped { right } else { left }
 }
 
-/// `from` takes `to`'s id in the tab's layout, focus and zoom.
+/// `from` takes `to`'s id in the tab's layout or floats, focus and zoom.
 fn replace_pane(tab: &mut Tab, from: PaneId, to: PaneId) {
-    tab.layout = Layout::from_tree(tab.layout.tree().map(&mut |p| if p == from { to } else { p }));
+    if let Some(f) = tab.floats.get_mut(from) {
+        f.pane = to;
+    } else {
+        tab.layout = Layout::from_tree(tab.layout.tree().map(&mut |p| if p == from { to } else { p }));
+    }
     if tab.focused() == from {
         tab.set_focused(to);
     }
@@ -197,20 +207,38 @@ pub(super) enum Detached {
     Emptied(usize, Tab),
 }
 
-/// Takes `source` out of its tab: the tab's focus goes to its first pane and its zoom ends
-/// (`move_session_to_tab`); a tab left empty leaves the list.
+/// Takes `source` out of its tab: a float leaves `tab.floats`; a tiled pane leaves `tab.layout`
+/// (promoting the frontmost float if it was the last tiled pane), else the emptied tab leaves the
+/// list.
 pub(super) fn detach(tabs: &mut Vec<Tab>, source: PaneId) -> Detached {
-    let Some(at) = tabs.iter().position(|t| t.layout.panes().contains(&source)) else { return Detached::Refused };
-    if tabs[at].layout.panes().len() < 2 {
-        return Detached::Emptied(at, tabs.remove(at));
+    let Some(at) = tabs.iter().position(|t| t.has_pane(source)) else { return Detached::Refused };
+    if tabs[at].floats.contains(source) {
+        tabs[at].floats.remove(source);
+        if tabs[at].focused() == source {
+            let next = tabs[at].floats.list.last().map(|f| f.pane).unwrap_or_else(|| tabs[at].layout.panes()[0]);
+            tabs[at].set_focused(next);
+        }
+        return Detached::Kept;
     }
-    let tab = &mut tabs[at];
-    if !tab.layout.remove(source) {
-        return Detached::Refused;
+    if tabs[at].layout.panes().len() >= 2 {
+        let tab = &mut tabs[at];
+        if !tab.layout.remove(source) {
+            return Detached::Refused;
+        }
+        tab.set_focused(tab.layout.panes()[0]);
+        tab.zoomed = None;
+        return Detached::Kept;
     }
-    tab.set_focused(tab.layout.panes()[0]);
-    tab.zoomed = None;
-    Detached::Kept
+    if !tabs[at].floats.is_empty() {
+        // Native tab keeps a tiled pane: promote the frontmost float to fill the tab.
+        let tab = &mut tabs[at];
+        let promoted = tab.floats.list.pop().expect("non-empty floats");
+        tab.layout = Layout::new(promoted.pane);
+        tab.zoomed = None;
+        tab.set_focused(promoted.pane);
+        return Detached::Kept;
+    }
+    Detached::Emptied(at, tabs.remove(at))
 }
 
 /// Splits `target` of `tab` with `source` (West and North put it first) and focuses it.
@@ -228,21 +256,56 @@ fn attach(tab: &mut Tab, source: PaneId, target: PaneId, axis: Axis, before: boo
 
 /// One window's tabs after a drop of `source` on `target` (`MovePaneController.m:222-306`):
 /// a move splits the target's tab and focuses the moved pane, closing the tab it emptied; a
-/// swap exchanges the two panes' places, in two tabs when they are in two.
+/// swap exchanges the two panes' places, in two tabs when they are in two, including floats.
 pub(super) fn apply_drop(tabs: &mut Vec<Tab>, source: PaneId, target: PaneId, plan: pane_move::Drop) -> Applied {
     if source == target {
         return Applied::Refused;
     }
-    let find = |tabs: &[Tab], p: PaneId| tabs.iter().position(|t| t.layout.panes().contains(&p));
+    let find = |tabs: &[Tab], p: PaneId| tabs.iter().position(|t| t.has_pane(p));
     let (Some(ts), Some(tt)) = (find(tabs, source), find(tabs, target)) else { return Applied::Refused };
     match plan {
         pane_move::Drop::Cancel => Applied::Refused,
         pane_move::Drop::Swap if ts == tt => {
-            if tabs[ts].layout.swap(source, target) {
-                Applied::Swapped
-            } else {
-                Applied::Refused
-            }
+            let tab = &mut tabs[ts];
+            let s_float = tab.floats.contains(source);
+            let t_float = tab.floats.contains(target);
+            let ok = match (s_float, t_float) {
+                (false, false) => tab.layout.swap(source, target),
+                (true, true) => {
+                    if let (Some(i), Some(j)) = (tab.floats.list.iter().position(|f| f.pane == source), tab.floats.list.iter().position(|f| f.pane == target)) {
+                        tab.floats.list[i].pane = target;
+                        tab.floats.list[j].pane = source;
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (true, false) => {
+                    if let Some(f) = tab.floats.get_mut(source) {
+                        f.pane = target;
+                        tab.layout = Layout::from_tree(tab.layout.tree().map(&mut |p| if p == target { source } else { p }));
+                        if tab.zoomed == Some(target) {
+                            tab.zoomed = Some(source);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (false, true) => {
+                    if let Some(f) = tab.floats.get_mut(target) {
+                        f.pane = source;
+                        tab.layout = Layout::from_tree(tab.layout.tree().map(&mut |p| if p == source { target } else { p }));
+                        if tab.zoomed == Some(source) {
+                            tab.zoomed = Some(target);
+                        }
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if ok { Applied::Swapped } else { Applied::Refused }
         }
         pane_move::Drop::Swap => {
             replace_pane(&mut tabs[ts], source, target);
@@ -278,14 +341,17 @@ impl App {
             return;
         }
         self.close_all_replays(event_loop);
-        self.pane_move = Some(PaneMove { source: pane, swap: !move_, hover: None, drag: false });
+        self.pane_move = Some(PaneMove { source: pane, swap: !move_, hover: None, drag: false, floats_hidden_for_drag: false, spring_hover: None });
         self.redraw();
         self.redraw_all();
     }
 
     /// The pick ends in every window.
     pub(super) fn end_pane_move(&mut self) {
-        if self.pane_move.take().is_some() {
+        if let Some(pm) = self.pane_move.take() {
+            if pm.floats_hidden_for_drag {
+                self.invalidate_float_windows();
+            }
             self.redraw();
             self.redraw_all();
         }
@@ -325,9 +391,72 @@ impl App {
         self.workgroup_of(pane).is_some() && self.pane_window_id(pane).is_none()
     }
 
+    /// Whether `pane` is a floating pane in any tab of the current or parked windows.
+    pub(super) fn is_float_anywhere(&self, pane: PaneId) -> bool {
+        self.tabs.iter().any(|t| t.floats.contains(pane)) || self.windows.parked().any(|(_, s)| s.tabs.iter().any(|t| t.floats.contains(pane)))
+    }
+
+    /// Whether `pane` belongs to a workgroup (`Pane::workgroup.is_some()`).
+    pub(super) fn is_workgroup_member(&self, pane: PaneId) -> bool {
+        self.panes.get(&pane).is_some_and(|p| p.workgroup.is_some())
+    }
+
+    /// Invalidates the kept scene on every window whose active tab has visible floats.
+    pub(super) fn invalidate_float_windows(&self) {
+        if self.tabs.get(self.active).is_some_and(|t| !t.floats.is_empty() && !t.floats.hidden)
+            && let Some(g) = self.gpu.as_ref()
+        {
+            g.scene.invalidate();
+        }
+        for (_, slot) in self.windows.parked() {
+            if slot.active_tab().is_some_and(|t| !t.floats.is_empty() && !t.floats.hidden)
+                && let Some(g) = slot.gpu.as_ref()
+            {
+                g.scene.invalidate();
+            }
+        }
+    }
+
+    /// Keeps temporary drag-hiding of floats in sync with Control during a pane drag.
+    pub(super) fn sync_drag_float_visibility(&mut self) {
+        let want = self.pane_move.as_ref().is_some_and(|pm| pane_move::should_hide_floats_for_drag(pm.drag, self.mods.ctrl));
+        let was = self.pane_move.as_ref().is_some_and(|pm| pm.floats_hidden_for_drag);
+        if want != was {
+            if let Some(pm) = self.pane_move.as_mut() {
+                pm.floats_hidden_for_drag = want;
+            }
+            self.invalidate_float_windows();
+            self.redraw();
+            self.redraw_all();
+        }
+    }
+
+    /// Selects a tab when a pane drag rests over its cell for `SPRING_LOAD_DELAY`.
+    pub(super) fn tick_spring_load(&mut self) -> Option<Instant> {
+        let (win, tab_idx, since) = self.pane_move.as_ref().and_then(|pm| pm.spring_hover)?;
+        let due = since + SPRING_LOAD_DELAY;
+        if Instant::now() < due {
+            return Some(due);
+        }
+        if let Some(pm) = self.pane_move.as_mut() {
+            pm.spring_hover = None;
+        }
+        self.in_window(win, |a| {
+            if tab_idx < a.tabs.len() && a.active != tab_idx {
+                a.select_tab(tab_idx);
+                if let Some(g) = a.gpu.as_mut() {
+                    g.scene.invalidate();
+                }
+                a.redraw();
+            }
+        });
+        self.update_drag_hover();
+        None
+    }
+
     /// The panes of `tabs` showing a live Instant Replay.
     fn live_replays(&self, tabs: &[Tab]) -> Vec<PaneId> {
-        tabs.iter().flat_map(|t| t.layout.panes()).filter(|id| self.panes.get(id).is_some_and(|p| p.replay.is_some() && !p.dvr.read_only)).collect()
+        tabs.iter().flat_map(|t| t.all_panes()).filter(|id| self.panes.get(id).is_some_and(|p| p.replay.is_some() && !p.dvr.read_only)).collect()
     }
 
     /// Every window's Instant Replay closes (B5); the window the call started in is current again.
@@ -349,11 +478,33 @@ impl App {
         }
     }
 
-    /// The current window's shown panes with their whole rectangles, title bars included (the
-    /// overlay covers the whole session view).
-    fn pick_rects(&self) -> Vec<(PaneId, Rect)> {
+    /// The current window's shown panes (visible floats front-to-back, then tiled panes) with
+    /// their whole rectangles, title bars included (the overlay covers the whole session view).
+    fn pick_targets(&self) -> Vec<pane_move::PickTarget> {
         let Some(tab) = self.tabs.get(self.active) else { return Vec::new() };
-        visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap())
+        let area = self.pane_area_for(tab);
+        let mut out = Vec::new();
+        if self.floats_visible(tab) {
+            for f in tab.floats.list.iter().rev() {
+                if self.panes.contains_key(&f.pane) {
+                    out.push(pane_move::PickTarget {
+                        pane: f.pane,
+                        rect: self.float_rect(tab, f, area),
+                        floating: true,
+                        workgroup: self.is_workgroup_member(f.pane),
+                    });
+                }
+            }
+        }
+        for (id, rect) in crate::layout::only_live(visible_rects(&tab.layout, tab.zoomed, area, self.gap()), |id| self.panes.contains_key(&id)) {
+            out.push(pane_move::PickTarget {
+                pane: id,
+                rect,
+                floating: false,
+                workgroup: self.is_workgroup_member(id),
+            });
+        }
+        out
     }
 
     /// A press while the pick is on. Left presses are all taken: on a pane it drops with the
@@ -363,22 +514,28 @@ impl App {
         if button != MouseButton::Left || pm.drag {
             return false;
         }
-        let Some((pane, rect)) = self.pick_rects().into_iter().find(|(_, r)| r.contains(x, y)) else { return true };
-        if cancel_on(PickEvent::Click(pane), pm.source) {
+        let targets = self.pick_targets();
+        let Some(hit) = targets.iter().find(|t| t.rect.contains(x, y)) else { return true };
+        if cancel_on(PickEvent::Click(hit.pane), pm.source) {
             self.end_pane_move();
             return true;
         }
-        let shown = pm.hover.filter(|(p, _)| *p == pane).map(|(_, h)| h);
-        let half = shown.unwrap_or_else(|| pane_move::half_at(Half::None, pm.swap, rect.w, rect.h, x - rect.x, y - rect.y, self.scale()));
-        self.drop_pane(pane, half, event_loop);
+        if !pm.swap && hit.floating {
+            return true;
+        }
+        let shown = pm.hover.filter(|(p, _)| *p == hit.pane).map(|(_, h)| h);
+        let half = shown.unwrap_or_else(|| pane_move::half_at(Half::None, pm.swap, hit.rect.w, hit.rect.h, x - hit.rect.x, y - hit.rect.y, self.scale()));
+        self.drop_pane(hit.pane, half, event_loop);
         true
     }
 
     /// The target pane under the window point and the half it shows, in the current window. A
-    /// target in a Lock Layout window shows none (P5); the source is no target.
+    /// target in a Lock Layout window shows none (P5); the source is no target; floats occlude
+    /// tiled panes beneath them (`f74767055`).
     fn hover_at(&self, source: PaneId, swap: bool, old: Option<(PaneId, Half)>, x: f32, y: f32) -> Option<(PaneId, Half)> {
-        let (p, r) = self.pick_rects().into_iter().find(|(_, r)| r.contains(x, y))?;
-        if p == source || self.pane_window_forbids(p, crate::winmodel::LayoutOp::MovePane) {
+        let targets = self.pick_targets();
+        let (p, r) = pane_move::pick_target_at(&targets, source, self.is_float_anywhere(source), self.is_workgroup_member(source), swap, x, y)?;
+        if self.pane_window_forbids(p, crate::winmodel::LayoutOp::MovePane) {
             return None;
         }
         let current = old.filter(|(hp, _)| *hp == p).map_or(Half::None, |(_, h)| h);
@@ -430,6 +587,73 @@ impl App {
         crate::platform::window::screen_to_client(hwnd, screen.0, screen.1).map(|(x, y)| (id, (x as f32, y as f32)))
     }
 
+    /// Escalates a live float move to an app-wide pane drag (when the pointer leaves the tab's
+    /// pane area or Control is held). Restores the float's pre-drag frame first.
+    pub(super) fn escalate_float_drag(&mut self, pane: PaneId, from: (f32, f32), start: crate::floating::CellRect, x: f32, y: f32) {
+        if let Some(tab) = self.tabs.get_mut(self.active)
+            && let Some(f) = tab.floats.get_mut(pane)
+            && f.frame != start
+        {
+            f.frame = start;
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+        }
+        self.drag = Drag::Title { pane, from };
+        self.end_pane_move();
+        self.pane_move = Some(PaneMove {
+            source: pane,
+            swap: false,
+            hover: None,
+            drag: true,
+            floats_hidden_for_drag: false,
+            spring_hover: None,
+        });
+        self.sync_drag_float_visibility();
+        self.redraw_all();
+        self.title_drag_move(pane, from, x, y);
+    }
+
+    /// Recomputes drag hover, spring-loaded tab hover, and Control-drag float hiding.
+    pub(super) fn update_drag_hover(&mut self) {
+        self.sync_drag_float_visibility();
+        let Some((pane, old, prev_spring)) = self.pane_move.as_ref().filter(|pm| pm.drag).map(|pm| (pm.source, pm.hover, pm.spring_hover)) else {
+            return;
+        };
+        let at = self.terminal_window_at_cursor();
+        let bar_tab = at.and_then(|(w, (cx, cy))| {
+            self.in_window(w, |a| match a.tab_bar_hit(cx, cy) {
+                Some(tab_layout::Hit::Tab(i) | tab_layout::Hit::Close(i)) if a.active != i => Some((w, i)),
+                _ => None,
+            })
+            .flatten()
+        });
+        let next_spring = bar_tab.map(|(w, i)| match prev_spring {
+            Some((pw, pi, since)) if pw == w && pi == i => (pw, pi, since),
+            _ => (w, i, Instant::now()),
+        });
+        if let Some(pm) = self.pane_move.as_mut() {
+            pm.spring_hover = next_spring;
+        }
+        let over_bar = at.and_then(|(w, (cx, cy))| self.in_window(w, |a| a.tab_bar_rect().is_some_and(|b| b.contains(cx, cy)))).unwrap_or(false);
+        let new = if over_bar {
+            None
+        } else if let Some((w, (cx, cy))) = at {
+            let dragging_float = self.is_float_anywhere(pane);
+            let source_wg = self.is_workgroup_member(pane);
+            let over_float = self.in_window(w, |a| a.float_at(cx, cy).is_some()).unwrap_or(false);
+            if pane_move::drop_places_float(true, true, source_wg, over_float, dragging_float, self.mods.ctrl) {
+                None
+            } else {
+                self.in_window(w, |a| a.hover_at(pane, false, old, cx, cy)).flatten()
+            }
+        } else {
+            None
+        };
+        self.set_hover(new);
+        self.redraw();
+    }
+
     /// A press on a title bar's pane moved: the drag begins at the threshold (a lone pane moves
     /// the window instead, P6), then the hover follows the pointer over any Termurion window.
     pub(super) fn title_drag_move(&mut self, pane: PaneId, from: (f32, f32), x: f32, y: f32) {
@@ -438,7 +662,7 @@ impl App {
             if !drag_began(from, (x, y), self.scale()) || !title_drag_allowed(self.globals.bool("RequireOptionToDragSplitPaneTitleBar"), self.mods.alt) {
                 return;
             }
-            let lone = self.tabs.iter().find(|t| t.layout.panes().contains(&pane)).is_none_or(|t| t.layout.panes().len() < 2);
+            let lone = self.tabs.iter().find(|t| t.has_pane(pane)).is_none_or(|t| t.pane_count() < 2);
             if lone {
                 // Windows moves the window live (iTerm2 moves it by the drop offset).
                 return self.begin_window_drag();
@@ -450,34 +674,81 @@ impl App {
                 find_ui::beep();
                 return;
             }
-            self.pane_move = Some(PaneMove { source: pane, swap: false, hover: None, drag: true });
+            self.pane_move = Some(PaneMove {
+                source: pane,
+                swap: false,
+                hover: None,
+                drag: true,
+                floats_hidden_for_drag: false,
+                spring_hover: None,
+            });
             self.redraw_all();
         }
-        let old = self.pane_move.as_ref().and_then(|pm| pm.hover);
-        let new = self.terminal_window_at_cursor().and_then(|(w, (cx, cy))| self.in_window(w, |a| a.hover_at(pane, false, old, cx, cy)).flatten());
-        self.set_hover(new);
-        self.redraw();
+        self.update_drag_hover();
     }
 
-    /// The title bar drag's release (`drag_outcome`): a drop on a half, a new tab at a bar's
-    /// slot, a new window at the cursor; every outcome ends the drag. True when a drag was on.
+    /// The title bar drag's release (`drag_outcome`): a drop on a half, a float transfer onto a
+    /// tab cell or float placement in a tab, a new tab at a bar's slot, a new window at the cursor;
+    /// every outcome ends the drag. True when a drag was on.
     pub(super) fn title_drag_release(&mut self, pane: PaneId, event_loop: &ActiveEventLoop) -> bool {
         let Some(pm) = self.pane_move.clone().filter(|pm| pm.drag && pm.source == pane) else { return false };
         let screen = tab_drag_ui::cursor_screen();
         let here = self.current_window();
         let at = self.terminal_window_at_cursor();
+        let dragging_float = self.is_float_anywhere(pane);
+        let source_wg = self.is_workgroup_member(pane);
+        let ctrl = self.mods.ctrl;
+        if let Some((w, (cx, cy))) = at {
+            let over_bar = if Some(w) == here { self.own_bar_slot(cx, cy) } else { screen.and_then(|s| self.window_bar_hit(s)) };
+            let over_bar_tab = self.in_window(w, |a| match a.tab_bar_hit(cx, cy) {
+                Some(tab_layout::Hit::Tab(i) | tab_layout::Hit::Close(i)) => a.windows.current().map(|k| (k, i)),
+                _ => None,
+            })
+            .flatten();
+            if over_bar.is_some() || over_bar_tab.is_some() {
+                let source_tab = self.tabs.iter().position(|t| t.has_pane(pane));
+                match pane_move::tab_bar_float_drop(dragging_float, ctrl, Some(w) == here, source_tab, over_bar_tab, over_bar) {
+                    pane_move::TabBarFloatAction::TransferToTab { window_key, tab } => {
+                        if let Some(window) = self.window_id_of_key(window_key) {
+                            self.transfer_float_to_tab(pane, window, tab);
+                        }
+                    }
+                    pane_move::TabBarFloatAction::NewTab { window_key, slot } => {
+                        if let Some(window) = self.window_id_of_key(window_key) {
+                            self.move_session_to_new_tab(pane, window, slot, event_loop);
+                        }
+                    }
+                    pane_move::TabBarFloatAction::Nothing => {}
+                }
+                self.end_pane_move();
+                self.redraw();
+                return true;
+            }
+            let in_pane_area = self.in_window(w, |a| a.tabs.get(a.active).is_some_and(|t| a.pane_area_for(t).contains(cx, cy))).unwrap_or(false);
+            let over_float = self.in_window(w, |a| a.float_at(cx, cy).is_some()).unwrap_or(false);
+            if in_pane_area && pane_move::drop_places_float(true, true, source_wg, over_float, dragging_float, ctrl) {
+                self.drop_floating_pane_in_tab(pane, w, (cx, cy));
+                self.end_pane_move();
+                self.redraw();
+                return true;
+            }
+        }
         let (mut over_pane, mut over_bar) = (None, None);
         if let Some((w, (cx, cy))) = at {
             let swap = pm.swap;
             over_pane = self.in_window(w, |a| {
-                let (p, r) = a.pick_rects().into_iter().find(|(_, r)| r.contains(cx, cy))?;
-                if p == pane {
-                    return Some((p, Half::None));
+                let targets = a.pick_targets();
+                let hit = targets.iter().find(|t| t.rect.contains(cx, cy))?;
+                if hit.pane == pane {
+                    return Some((hit.pane, Half::None));
                 }
-                // No half shown still drops, below (the pick's rule).
-                let shown = pm.hover.filter(|(hp, _)| *hp == p).map(|(_, h)| h);
-                Some((p, shown.unwrap_or_else(|| pane_move::half_at(Half::None, swap, r.w, r.h, cx - r.x, cy - r.y, a.scale()))))
-            }).flatten();
+                if !swap && hit.floating {
+                    return None;
+                }
+                let shown = pm.hover.filter(|(hp, _)| *hp == hit.pane).map(|(_, h)| h);
+                Some((hit.pane, shown.unwrap_or_else(|| pane_move::half_at(Half::None, swap, hit.rect.w, hit.rect.h, cx - hit.rect.x, cy - hit.rect.y, a.scale()))))
+            })
+            .flatten();
             over_bar = if Some(w) == here { self.own_bar_slot(cx, cy) } else { screen.and_then(|s| self.window_bar_hit(s)) };
         }
         match drag_outcome(at.is_some(), over_bar, over_pane, pane) {
@@ -501,6 +772,176 @@ impl App {
             DragOutcome::Nothing => {}
         }
         self.end_pane_move();
+        self.redraw();
+        true
+    }
+
+    /// Transfers floating pane `pane` to `dest_tab_idx` of `dest_window` as a float.
+    pub(super) fn transfer_float_to_tab(&mut self, pane: PaneId, dest_window: WindowId, dest_tab_idx: usize) -> bool {
+        if self.pane_move_refused(pane) || self.is_workgroup_member(pane) || self.tmux_of(pane).is_some() {
+            find_ui::beep();
+            return false;
+        }
+        let Some(source_window) = self.current_window() else { return false };
+        let Some(source_tab_idx) = self.tabs.iter().position(|t| t.floats.contains(pane)) else { return false };
+        if source_window == dest_window && source_tab_idx == dest_tab_idx {
+            return false;
+        }
+        let allowed = self
+            .in_window(dest_window, |a| {
+                !a.win_locks.forbids(crate::winmodel::LayoutOp::MovePane)
+                    && a.tabs.get(dest_tab_idx).is_some_and(|t| t.tmux_node.is_none())
+            })
+            .unwrap_or(false);
+        if !allowed {
+            find_ui::beep();
+            return false;
+        }
+        let Some(float) = self.tabs[source_tab_idx].floats.remove(pane) else { return false };
+        if self.tabs[source_tab_idx].focused() == pane {
+            let next = self.tabs[source_tab_idx].floats.list.last().map(|f| f.pane).unwrap_or_else(|| self.tabs[source_tab_idx].layout.panes()[0]);
+            self.tabs[source_tab_idx].set_focused(next);
+        }
+        if source_window != dest_window {
+            self.end_replays(&[pane]);
+            self.broadcast.forget(&[pane]);
+            self.browser_views_follow(&[pane], dest_window);
+            self.relayout();
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.redraw();
+            if !self.enter(dest_window) {
+                return false;
+            }
+        }
+        let idx = dest_tab_idx.min(self.tabs.len().saturating_sub(1));
+        self.select_tab(idx);
+        if let Some(tab) = self.tabs.get_mut(idx) {
+            tab.floats.push(float);
+            tab.set_focused(pane);
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        self.relayout();
+        if source_window != dest_window {
+            self.focus_terminal_window(dest_window);
+        }
+        self.redraw();
+        true
+    }
+
+    /// Places `pane` as a floating pane in the active tab of `dest_window` at client point `(cx, cy)`.
+    pub(super) fn drop_floating_pane_in_tab(&mut self, pane: PaneId, dest_window: WindowId, (cx, cy): (f32, f32)) -> bool {
+        if self.pane_move_refused(pane) || !pane_move::may_become_float(self.is_workgroup_member(pane)) || self.tmux_of(pane).is_some() {
+            find_ui::beep();
+            return false;
+        }
+        let Some(source_window) = self.current_window() else { return false };
+        let Some(source_tab_idx) = self.tabs.iter().position(|t| t.has_pane(pane)) else { return false };
+        let was_floating = self.tabs[source_tab_idx].floats.contains(pane);
+        let same_tab = source_window == dest_window && source_tab_idx == self.active;
+        if same_tab && !was_floating {
+            return false;
+        }
+        let allowed = self
+            .in_window(dest_window, |a| {
+                !a.win_locks.forbids(crate::winmodel::LayoutOp::MovePane)
+                    && a.tabs.get(a.active).is_some_and(|t| t.tmux_node.is_none())
+            })
+            .unwrap_or(false);
+        if !allowed {
+            find_ui::beep();
+            return false;
+        }
+        if same_tab {
+            let tab = &self.tabs[self.active];
+            let area = self.pane_area_for(tab);
+            let Some(f) = tab.floats.get(pane) else { return false };
+            let (cols, rows) = (f.frame.cols, f.frame.rows);
+            let metrics = self.float_metrics(tab, f);
+            let (w_px, h_px) = metrics.frame_size(cols, rows);
+            let (fx, fy) = crate::floating::clamp_origin((cx - area.x).max(0.0), (cy - area.y).max(0.0), w_px, h_px, area.w, area.h);
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                if let Some(fl) = tab.floats.get_mut(pane) {
+                    fl.frame = crate::floating::CellRect::new(fx, fy, cols, rows);
+                    fl.desired_origin = (None, None);
+                    fl.anchored = crate::floating::anchored_edges(fx, fy, w_px, h_px, area.w, area.h);
+                }
+                tab.floats.bring_to_front(pane);
+                tab.set_focused(pane);
+            }
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.relayout();
+            self.redraw();
+            return true;
+        }
+        let (cols, rows) = if was_floating {
+            let f = self.tabs[source_tab_idx].floats.get(pane).unwrap();
+            f.maximized.map_or((f.frame.cols, f.frame.rows), |m| (m.cols, m.rows))
+        } else if let Some(p) = self.panes.get(&pane) {
+            let screen = p.screen();
+            let term = screen.term();
+            (term.columns() as u16, term.screen_lines() as u16)
+        } else {
+            (crate::floating::MIN_COLS, crate::floating::MIN_ROWS)
+        };
+        let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
+        let selected = self.tabs.get(self.active).map(|t| t.id);
+        match detach(&mut self.tabs, pane) {
+            Detached::Refused => return false,
+            Detached::Kept => {}
+            Detached::Emptied(_, tab) => self.forget_tab(tab.id),
+        }
+        for id in ids {
+            if !self.tabs.iter().any(|t| t.id == id) {
+                self.forget_tab(id);
+            }
+        }
+        if source_window != dest_window {
+            self.end_replays(&[pane]);
+            self.broadcast.forget(&[pane]);
+            self.browser_views_follow(&[pane], dest_window);
+            if self.tabs.is_empty() {
+                self.drop_current_window();
+            } else {
+                self.active = selected.and_then(|s| self.tabs.iter().position(|t| t.id == s)).unwrap_or(self.active).min(self.tabs.len() - 1);
+                self.relayout();
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
+                }
+                self.redraw();
+            }
+            if !self.enter(dest_window) {
+                return false;
+            }
+        } else {
+            self.end_replays(&[pane]);
+            self.active = selected.and_then(|s| self.tabs.iter().position(|t| t.id == s)).unwrap_or(self.active).min(self.tabs.len().saturating_sub(1));
+        }
+        let Some(dest_tab) = self.tabs.get(self.active) else { return false };
+        let area = self.pane_area_for(dest_tab);
+        let metrics = self.float_metrics_for(dest_tab, pane, true);
+        let max_g = metrics.maximum_grid(area.w, area.h);
+        let (cols, rows) = crate::floating::Metrics::clamp_grid(cols, rows, (crate::floating::MIN_COLS, crate::floating::MIN_ROWS), max_g);
+        let (w_px, h_px) = metrics.frame_size(cols, rows);
+        let (fx, fy) = crate::floating::clamp_origin((cx - area.x).max(0.0), (cy - area.y).max(0.0), w_px, h_px, area.w, area.h);
+        let mut float = crate::floating::Float::new(pane, crate::floating::CellRect::new(fx, fy, cols, rows));
+        float.anchored = crate::floating::anchored_edges(fx, fy, w_px, h_px, area.w, area.h);
+        if let Some(dest_tab) = self.tabs.get_mut(self.active) {
+            dest_tab.floats.push(float);
+            dest_tab.set_focused(pane);
+        }
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
+        self.relayout();
+        if source_window != dest_window {
+            self.focus_terminal_window(dest_window);
+        }
         self.redraw();
         true
     }
@@ -543,8 +984,10 @@ impl App {
         if !pane_move::compatible(gateway(source), gateway(target)) || self.tmux.contains_key(&target) {
             return false;
         }
-        // Lock Layout of both windows (P5).
-        if self.pane_move_refused(source) || self.pane_window_forbids(target, crate::winmodel::LayoutOp::MovePane) || (matches!(plan, pane_move::Drop::Swap) && self.member_refuses_move(target)) {
+        // Lock Layout of both windows (P5), and refuse swaps that would make a workgroup member float (`ace14a181`).
+        let swap_refused = matches!(plan, pane_move::Drop::Swap)
+            && (self.member_refuses_move(target) || !pane_move::swap_allowed(self.is_float_anywhere(source), self.is_workgroup_member(source), self.is_float_anywhere(target), self.is_workgroup_member(target)));
+        if self.pane_move_refused(source) || self.pane_window_forbids(target, crate::winmodel::LayoutOp::MovePane) || swap_refused {
             find_ui::beep();
             return false;
         }
@@ -589,7 +1032,7 @@ impl App {
             });
         }
         let person_pick = self.pane_move.take();
-        self.pane_move = Some(PaneMove { source, swap: false, hover: None, drag: false });
+        self.pane_move = Some(PaneMove { source, swap: false, hover: None, drag: false, floats_hidden_for_drag: false, spring_hover: None });
         if sid == tid {
             self.enter(sid);
         }
@@ -610,10 +1053,7 @@ impl App {
     /// Both panes are in the current window.
     fn move_in_window(&mut self, source: PaneId, target: PaneId, plan: pane_move::Drop) -> bool {
         let ids: Vec<u64> = self.tabs.iter().map(|t| t.id).collect();
-        let same_tab = self.tabs.iter().any(|t| {
-            let panes = t.layout.panes();
-            panes.contains(&source) && panes.contains(&target)
-        });
+        let same_tab = self.tabs.iter().any(|t| t.has_pane(source) && t.has_pane(target));
         if !same_tab {
             self.end_replays(&[source, target]);
         }
@@ -627,10 +1067,14 @@ impl App {
             }
         }
         if matches!(applied, Applied::Moved { .. })
-            && let Some(at) = self.tabs.iter().position(|t| t.layout.panes().contains(&source)) {
-                self.active = at;
-            }
+            && let Some(at) = self.tabs.iter().position(|t| t.has_pane(source))
+        {
+            self.active = at;
+        }
         self.active = self.active.min(self.tabs.len().saturating_sub(1));
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
         self.refresh_route();
         self.relayout();
         self.redraw();
@@ -653,8 +1097,11 @@ impl App {
         let selected = self.tabs.get(self.active).map(|t| t.id);
         match plan {
             pane_move::Drop::Swap => {
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.layout.panes().contains(&source)) {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.has_pane(source)) {
                     replace_pane(t, source, target);
+                }
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
                 }
                 self.relayout();
                 self.redraw();
@@ -663,8 +1110,11 @@ impl App {
                 }
                 self.end_replays(&[target]);
                 self.broadcast.forget(&left.target_window);
-                if let Some(t) = self.tabs.iter_mut().find(|t| t.layout.panes().contains(&target)) {
+                if let Some(t) = self.tabs.iter_mut().find(|t| t.has_pane(target)) {
                     replace_pane(t, target, source);
+                }
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
                 }
                 self.refresh_route();
                 self.relayout();
@@ -683,10 +1133,13 @@ impl App {
                     self.drop_current_window();
                 } else {
                     self.active = selected.and_then(|s| self.tabs.iter().position(|t| t.id == s)).unwrap_or(self.active).min(self.tabs.len() - 1);
+                    if let Some(g) = self.gpu.as_mut() {
+                        g.scene.invalidate();
+                    }
                     self.relayout();
                     self.redraw();
                 }
-                let joined = self.enter(tid) && self.tabs.iter().position(|t| t.layout.panes().contains(&target)).is_some_and(|at| {
+                let joined = self.enter(tid) && self.tabs.iter().position(|t| t.has_pane(target)).is_some_and(|at| {
                     let ok = attach(&mut self.tabs[at], source, target, axis, before);
                     if ok {
                         self.active = at;
@@ -699,6 +1152,9 @@ impl App {
                     self.next_tab_id += 1;
                     self.tabs.push(tab);
                     self.active = self.tabs.len() - 1;
+                }
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
                 }
                 self.refresh_route();
                 self.relayout();
@@ -716,15 +1172,16 @@ impl App {
         let Some(pm) = &self.pane_move else { return Vec::new() };
         let colors = pane_move::colors(&|key| self.globals.string(key));
         let scale = self.scale();
-        let mut covered = Vec::new();
-        for (id, rect) in self.pick_rects() {
-            covered.push(rect);
-            if id == pm.source {
+        let targets = self.pick_targets();
+        let mut covered = Vec::with_capacity(targets.len());
+        for t in targets.iter().rev() {
+            covered.push(t.rect);
+            if t.pane == pm.source {
                 let text = if pm.swap { pane_move::SOURCE_SWAP } else { pane_move::SOURCE_MOVE };
-                draw_look(frame, rect, [colors.source_fill, colors.source_border, colors.source_inner], text, cell, scale);
-            } else if let Some((_, half)) = pm.hover.filter(|(p, _)| *p == id) {
+                draw_look(frame, t.rect, [colors.source_fill, colors.source_border, colors.source_inner], text, cell, scale);
+            } else if let Some((_, half)) = pm.hover.filter(|(p, _)| *p == t.pane) {
                 let text = if pm.swap { pane_move::TARGET_SWAP } else { pane_move::TARGET_MOVE };
-                if let Some(r) = pane_move::half_rect(rect, half) {
+                if let Some(r) = pane_move::half_rect(t.rect, half) {
                     draw_look(frame, r, [colors.target_fill, colors.target_border, colors.target_inner], text, cell, scale);
                 }
             }
@@ -802,12 +1259,12 @@ mod tests {
         assert!(drag_lost(DragLost::Moved { left_down: false }), "capture lost: a move with the button up");
         assert!(!drag_lost(DragLost::Moved { left_down: true }));
         let mut drag = Drag::Title { pane: 1, from: (0.0, 0.0) };
-        let mut pick = Some(PaneMove { source: 1, swap: false, hover: Some((2, Half::East)), drag: true });
+        let mut pick = Some(PaneMove { source: 1, swap: false, hover: Some((2, Half::East)), drag: true, floats_hidden_for_drag: false, spring_hover: None });
         assert!(end_title_drag(&mut drag, &mut pick));
         assert!(matches!(drag, Drag::None) && pick.is_none(), "no drag and no overlay left");
         // A pick (not a drag) is not ended by it, and an idle state reports nothing.
         let mut idle = Drag::None;
-        let mut pick = Some(PaneMove { source: 1, swap: false, hover: None, drag: false });
+        let mut pick = Some(PaneMove { source: 1, swap: false, hover: None, drag: false, floats_hidden_for_drag: false, spring_hover: None });
         assert!(!end_title_drag(&mut idle, &mut pick));
         assert!(pick.is_some(), "a click-pick stays");
         // A drag that never got past the threshold has only the Drag.
@@ -944,5 +1401,42 @@ mod tests {
         assert!(!cancel_on(PickEvent::NewSession { by_person: false }, 4), "a script's or the API's session does not (P15)");
         assert!(cancel_on(PickEvent::Ended(4), 4), "the source ending cancels");
         assert!(!cancel_on(PickEvent::Ended(5), 4), "another pane ending does not");
+    }
+
+    #[test]
+    fn docking_a_float_by_drop_keeps_focus_when_other_floats_exist() {
+        use crate::floating::{CellRect, Float};
+        let mut layout = Layout::new(1);
+        layout.split(1, Axis::Row, 2);
+        let mut tab = Tab::new(10, layout, 1);
+        tab.floats.push(Float::new(3, CellRect::new(10.0, 10.0, 20, 8)));
+        tab.floats.push(Float::new(4, CellRect::new(40.0, 40.0, 20, 8)));
+        tab.set_focused(4);
+        let mut tabs = vec![tab];
+
+        let got = apply_drop(&mut tabs, 4, 2, Plan::Split { axis: Axis::Row, before: false });
+        assert_eq!(got, Applied::Moved { emptied_tab: None });
+        assert_eq!(tabs[0].layout.panes(), vec![1, 2, 4]);
+        assert_eq!(tabs[0].floats.panes().collect::<Vec<_>>(), vec![3]);
+        assert_eq!(tabs[0].focused(), 4, "docked float keeps focus instead of losing it to remaining float 3");
+    }
+
+    #[test]
+    fn detaching_last_tiled_pane_promotes_front_float_and_swapping_with_float_works() {
+        use crate::floating::{CellRect, Float};
+        let mut tab = Tab::new(10, Layout::new(1), 1);
+        tab.floats.push(Float::new(2, CellRect::new(10.0, 10.0, 20, 8)));
+        tab.floats.push(Float::new(3, CellRect::new(40.0, 40.0, 20, 8)));
+        let mut tabs = vec![tab];
+
+        assert!(matches!(detach(&mut tabs, 1), Detached::Kept));
+        assert_eq!(tabs[0].layout.panes(), vec![3], "frontmost float 3 promoted to tiled");
+        assert_eq!(tabs[0].floats.panes().collect::<Vec<_>>(), vec![2]);
+        assert_eq!(tabs[0].focused(), 3);
+
+        // Swap tiled pane 3 with float 2 in the same tab.
+        assert_eq!(apply_drop(&mut tabs, 3, 2, Plan::Swap), Applied::Swapped);
+        assert_eq!(tabs[0].layout.panes(), vec![2]);
+        assert_eq!(tabs[0].floats.panes().collect::<Vec<_>>(), vec![3]);
     }
 }

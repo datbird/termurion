@@ -14,6 +14,9 @@ pub enum Shape {
     ResizeH,
     /// Vertical resize: the divider of a stacked split.
     ResizeV,
+    /// Diagonal resize (top-left/bottom-right and top-right/bottom-left corners of a float).
+    ResizeNwse,
+    ResizeNesw,
     /// OSC 22 only: not allowed, resize toward one edge, an open hand, zoom in and out.
     NotAllowed,
     ResizeUp,

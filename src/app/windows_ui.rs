@@ -1694,8 +1694,8 @@ impl App {
     pub(super) fn move_session_to_new_tab(&mut self, pane: PaneId, window: WindowId, index: usize, event_loop: &ActiveEventLoop) {
         let _ = event_loop;
         let Some(source) = self.current_window() else { return };
-        let Some(from) = self.tabs.iter().position(|t| t.layout.panes().contains(&pane)) else { return };
-        if self.pane_locked(pane) || self.member_refuses_move(pane) || self.tabs[from].layout.panes().len() < 2 || self.panes.get(&pane).is_some_and(|p| p.dvr.read_only) {
+        let Some(from) = self.tabs.iter().position(|t| t.has_pane(pane)) else { return };
+        if self.pane_locked(pane) || self.member_refuses_move(pane) || self.tabs[from].pane_count() < 2 || self.panes.get(&pane).is_some_and(|p| p.dvr.read_only) {
             return;
         }
         if window != source && self.windows.parked().any(|(_, s)| s.gpu.as_ref().is_some_and(|g| g.window.id() == window) && s.locks().forbids(crate::winmodel::LayoutOp::AddTab)) {
@@ -1720,6 +1720,9 @@ impl App {
         }
         self.end_replays(&[pane]);
         let super::pane_move_ui::Detached::Kept = super::pane_move_ui::detach(&mut self.tabs, pane) else { return };
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
         self.broadcast.forget(&super::pane_move_ui::tab_drop_left(pane, window == source));
         let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
         self.next_tab_id += 1;
@@ -1757,8 +1760,8 @@ impl App {
     /// point (`MovePaneController.m:136-140`).
     pub(super) fn move_session_to_window_at(&mut self, pane: PaneId, origin: (i32, i32), event_loop: &ActiveEventLoop) {
         let Some(source) = self.current_window() else { return };
-        let Some(from) = self.tabs.iter().position(|t| t.layout.panes().contains(&pane)) else { return };
-        if self.pane_locked(pane) || self.member_refuses_move(pane) || self.tabs[from].layout.panes().len() < 2 || self.panes.get(&pane).is_some_and(|p| p.dvr.read_only) {
+        let Some(from) = self.tabs.iter().position(|t| t.has_pane(pane)) else { return };
+        if self.pane_locked(pane) || self.member_refuses_move(pane) || self.tabs[from].pane_count() < 2 || self.panes.get(&pane).is_some_and(|p| p.dvr.read_only) {
             return;
         }
         if self.tmux_break(pane, false, Some(origin), None) {
@@ -1766,6 +1769,9 @@ impl App {
         }
         self.end_replays(&[pane]);
         let super::pane_move_ui::Detached::Kept = super::pane_move_ui::detach(&mut self.tabs, pane) else { return };
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
         self.broadcast.forget(&[pane]);
         let tab = Tab::new(self.next_tab_id, Layout::new(pane), pane);
         self.next_tab_id += 1;
