@@ -1027,6 +1027,24 @@ pub struct BarCacheKey {
     pub font_px: f32,
 }
 
+impl BarCacheKey {
+    fn matches_with_multi(&self, other: &Self, multi_selected: &[u64]) -> bool {
+        self.inputs == other.inputs
+            && self.settings == other.settings
+            && self.vertical == other.vertical
+            && self.scale == other.scale
+            && self.active == other.active
+            && self.hovered == other.hovered
+            && self.multi_selected.as_slice() == multi_selected
+            && self.area_w == other.area_w
+            && self.area_h == other.area_h
+            && self.offset == other.offset
+            && self.has_gpu == other.has_gpu
+            && self.font_sig == other.font_sig
+            && self.font_px == other.font_px
+    }
+}
+
 /// Per-window tab-bar layout cache (keeps unscrolled `offset == 0.0` and scrolled slots).
 #[derive(Clone, Debug, Default)]
 pub struct BarCache {
@@ -1041,11 +1059,25 @@ impl BarCache {
     }
 
     pub fn get_or_build(&mut self, key: BarCacheKey, measure: &dyn Fn(&str, f32, bool) -> f32) -> Bar {
+        self.get_or_build_inner(key, None, measure)
+    }
+
+    /// Probes the cache using a borrowed `multi_selected` slice so hits avoid cloning the
+    /// selection vector; only cache misses copy `multi_selected` into the stored key.
+    pub fn get_or_build_with_multi(&mut self, key: BarCacheKey, multi_selected: &[u64], measure: &dyn Fn(&str, f32, bool) -> f32) -> Bar {
+        self.get_or_build_inner(key, Some(multi_selected), measure)
+    }
+
+    fn get_or_build_inner(&mut self, mut key: BarCacheKey, multi_override: Option<&[u64]>, measure: &dyn Fn(&str, f32, bool) -> f32) -> Bar {
+        let multi = multi_override.unwrap_or(key.multi_selected.as_slice());
         let slot = if key.offset == 0.0 { &mut self.unscrolled } else { &mut self.scrolled };
         if let Some((cached_key, bar)) = slot.as_ref()
-            && *cached_key == key
+            && cached_key.matches_with_multi(&key, multi)
         {
             return bar.clone();
+        }
+        if let Some(m) = multi_override {
+            key.multi_selected = m.to_vec();
         }
         let bar = if key.vertical {
             build_vertical(&key.inputs, key.area_w / key.scale, key.area_h / key.scale, key.offset, key.hovered, &key.settings, measure)
@@ -2609,6 +2641,18 @@ mod tests {
         assert_eq!(cache.builds(), 8, "unscrolled slot stays cached alongside scrolled slot");
         run(&mut cache, make_key("renamed", "busy", 1, Some(0), vec![1, 2], 700.0, 24.0));
         assert_eq!(cache.builds(), 8, "scrolled slot hits on repeat");
+
+        // Probe with empty key.multi_selected and borrowed slice &[1, 2]: zero allocations for key
+        // comparison and zero rebuilds on hit.
+        let probe = make_key("renamed", "busy", 1, Some(0), Vec::new(), 700.0, 0.0);
+        let multi = [1u64, 2];
+        let (matched, allocs) = crate::render_fx::counting::count(|| cache.unscrolled.as_ref().unwrap().0.matches_with_multi(&probe, &multi));
+        assert!(matched);
+        assert_eq!(allocs, 0, "multi_selected cache probe must allocate zero bytes");
+        cache.get_or_build_with_multi(probe.clone(), &multi, &|t, _pt, _b| t.chars().count() as f32 * 6.0);
+        assert_eq!(cache.builds(), 8, "get_or_build_with_multi hits on unchanged selection");
+        cache.get_or_build_with_multi(probe, &[1, 3], &|t, _pt, _b| t.chars().count() as f32 * 6.0);
+        assert_eq!(cache.builds(), 9, "get_or_build_with_multi rebuilds when selection changes");
     }
 
     #[test]

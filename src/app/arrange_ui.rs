@@ -1140,6 +1140,7 @@ impl App {
                     }
                 }
             }
+            self.clear_multi_selection();
             self.settle_tabs();
             self.relayout();
             // Nothing restored (every tab failed): the window rests again.

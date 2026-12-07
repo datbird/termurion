@@ -1651,6 +1651,7 @@ impl App {
         self.next_tab_id += 1;
         self.tabs.push(tab);
         self.active = self.tabs.len() - 1;
+        self.clear_multi_selection();
         self.relayout();
         self.redraw();
     }
@@ -1815,6 +1816,7 @@ impl App {
             }
             drop(slot);
         }
+        self.clear_multi_selection();
         // Merged pinned tabs go to the front, and groups stay together.
         if self.settle_tabs() {
             self.tmux_reorder();

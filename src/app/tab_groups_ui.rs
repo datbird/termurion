@@ -127,6 +127,7 @@ impl App {
         for &i in &members {
             self.tabs[i].pinned = pinned;
         }
+        self.clear_multi_selection();
         self.apply_order(&order);
         self.settle_tabs();
         self.tmux_reorder();
@@ -503,15 +504,23 @@ impl App {
     /// Remove Tabs from Group (`PT removeTabsFromTheirGroups:`): sub-group tabs move into their
     /// parent group; top-level group tabs ungroup.
     pub(super) fn remove_tabs_from_groups(&mut self, tab_ids: &[u64]) {
+        if tab_ids.is_empty() {
+            self.clear_multi_selection();
+            return;
+        }
+        let mut changed = false;
         for &id in tab_ids {
             let Some(at) = self.tabs.iter().position(|t| t.id == id) else { continue };
             let Some(parent_id) = self.tabs[at].group.as_ref().map(|g| g.parent.as_ref().map(|p| p.id.clone())) else {
                 continue;
             };
             self.set_tab_group(at, parent_id);
+            changed = true;
         }
         self.clear_multi_selection();
-        self.group_changed();
+        if changed {
+            self.group_changed();
+        }
     }
 
     /// Remove Tab from Group (`PT removeTabFromGroup:label:`, `PT:9048-9061`): a tab in a
@@ -1685,10 +1694,20 @@ mod tests {
         let app_src = include_str!("mod.rs").split("#[cfg(test)]").next().unwrap();
         let drag_src = include_str!("tab_drag_ui.rs").split("#[cfg(test)]").next().unwrap();
         let groups_src = include_str!("tab_groups_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let bury_src = include_str!("bury_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let undo_src = include_str!("undo_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let win_src = include_str!("windows_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let tmux_src = include_str!("tmux_tabs_ui.rs").split("#[cfg(test)]").next().unwrap();
         assert!(app_src.contains("let shift = self.mods.shift;"));
         assert!(app_src.contains("if !self.extending_multi {\n            self.clear_multi_selection();\n        }"));
         assert!(drag_src.contains("self.clear_multi_selection();"));
         assert!(groups_src.contains("self.deselect_collapsed_tabs("));
+        assert!(groups_src.matches("self.clear_multi_selection();").count() >= 5, "toggle_pin, move_active_tab, apply_order, add_tabs_to_group, remove_tabs_from_groups");
+        assert!(bury_src.matches("self.clear_multi_selection();").count() >= 2, "disinter NewTab and disinter_here");
+        assert!(undo_src.matches("self.clear_multi_selection();").count() >= 2, "undo_close Session and Tab");
+        assert!(win_src.matches("self.clear_multi_selection();").count() >= 2, "move_session_to_tab and merge_all_windows");
+        assert!(tmux_src.contains("self.clear_multi_selection();"), "tmux_open into current window");
+        assert!(groups_src.contains("if tab_ids.is_empty() {\n            self.clear_multi_selection();\n            return;\n        }"), "empty remove_tabs_from_groups exits without group_changed");
     }
 
     #[test]

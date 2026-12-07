@@ -206,6 +206,7 @@ impl App {
                         self.tabs.push(Tab::new(self.next_tab_id, Layout::new(id), id));
                         self.next_tab_id += 1;
                         self.active = self.tabs.len() - 1;
+                        self.clear_multi_selection();
                     }
                 }
             }
@@ -217,6 +218,7 @@ impl App {
                     let at = index.min(self.tabs.len());
                     self.tabs.insert(at, tab);
                     self.active = at;
+                    self.clear_multi_selection();
                     // Pinned tabs first and groups together, around a tab come back.
                     self.settle_tabs();
                 } else {

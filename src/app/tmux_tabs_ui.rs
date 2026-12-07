@@ -994,6 +994,7 @@ impl App {
                 } else if at <= self.active {
                     self.active += 1;
                 }
+                self.clear_multi_selection();
                 // A tmux tab never pins: it goes after any pinned tabs.
                 self.settle_tabs();
                 self.relayout();

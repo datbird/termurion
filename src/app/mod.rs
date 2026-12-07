@@ -4105,7 +4105,7 @@ impl App {
             scale,
             active,
             hovered,
-            multi_selected: self.multi_selected.clone(),
+            multi_selected: Vec::new(),
             area_w: area.w,
             area_h: area.h,
             offset,
@@ -4115,6 +4115,7 @@ impl App {
         };
         let mut cache = self.tab_bar_cache.take().unwrap_or_default();
         let bar = {
+            let multi = &self.multi_selected;
             let renderer = self.gpu.as_mut().map(|g| std::cell::RefCell::new(g.win.renderer_mut()));
             // Points to pixels and back: a text of `pt` points is drawn at `pt * scale` pixels.
             let measure = |text: &str, pt: f32, bold: bool| match &renderer {
@@ -4125,7 +4126,7 @@ impl App {
                 }
                 None => text.chars().count() as f32 * pt * 0.5,
             };
-            cache.get_or_build(key, &measure)
+            cache.get_or_build_with_multi(key, multi, &measure)
         };
         self.tab_bar_cache = Some(cache);
         bar
