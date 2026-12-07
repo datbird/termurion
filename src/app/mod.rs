@@ -7604,11 +7604,12 @@ impl App {
             Drag::Title { pane, .. } => {
                 self.title_drag_release(pane, event_loop);
             }
-            Drag::FloatMove { .. } => {
+            Drag::FloatMove { began: true, .. } => {
                 if let Some(g) = self.gpu.as_mut() {
                     g.scene.invalidate();
                 }
             }
+            Drag::FloatMove { began: false, .. } => {}
             Drag::FloatResize { .. } => {
                 if let Some(g) = self.gpu.as_mut() {
                     g.scene.invalidate();

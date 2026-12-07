@@ -182,7 +182,7 @@ impl App {
                 continue;
             }
             let full = self.float_rect(tab, f, area);
-            if !f.is_maximized() {
+            if !f.is_maximized() && self.float_can_resize(f.pane) {
                 let title_rect = if f.title_bar {
                     self.pane_chrome(tab, f.pane, self.float_inner_rect(full)).title
                 } else {

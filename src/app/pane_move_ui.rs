@@ -98,6 +98,16 @@ pub(super) fn end_title_drag(drag: &mut Drag, pick: &mut Option<PaneMove>) -> bo
     was_drag || was_pick
 }
 
+/// Ends an active title-bar drag on `event`. Returns `Some(was_hidden)` when a drag ended,
+/// where `was_hidden` is true if Control-drag had temporarily hidden floats.
+fn cancel_title_drag(drag: &mut Drag, pick: &mut Option<PaneMove>, event: DragLost) -> Option<bool> {
+    if !drag_lost(event) {
+        return None;
+    }
+    let was_hidden = pick.as_ref().is_some_and(|m| m.floats_hidden_for_drag);
+    end_title_drag(drag, pick).then_some(was_hidden)
+}
+
 /// A title bar drag begins once the pointer is this many points from the press
 /// (`SessionTitleView mouseDragged:`; the system's drag distance, scaled).
 pub(super) const DRAG_THRESHOLD: f32 = 4.0;
@@ -360,8 +370,11 @@ impl App {
     /// A title bar drag whose release will not come (`drag_lost`): the drag and every overlay
     /// go and nothing moves. True when a drag was on.
     pub(super) fn title_drag_lost(&mut self, event: DragLost) -> bool {
-        if !drag_lost(event) || !end_title_drag(&mut self.drag, &mut self.pane_move) {
+        let Some(was_hidden) = cancel_title_drag(&mut self.drag, &mut self.pane_move, event) else {
             return false;
+        };
+        if was_hidden {
+            self.invalidate_float_windows();
         }
         self.redraw();
         self.redraw_all();
@@ -816,11 +829,12 @@ impl App {
             }
         }
         let idx = dest_tab_idx.min(self.tabs.len().saturating_sub(1));
-        self.select_tab(idx);
         if let Some(tab) = self.tabs.get_mut(idx) {
             tab.floats.push(float);
             tab.set_focused(pane);
         }
+        self.select_tab(idx);
+        self.refresh_route();
         if let Some(g) = self.gpu.as_mut() {
             g.scene.invalidate();
         }
@@ -872,6 +886,7 @@ impl App {
                 tab.floats.bring_to_front(pane);
                 tab.set_focused(pane);
             }
+            self.refresh_route();
             if let Some(g) = self.gpu.as_mut() {
                 g.scene.invalidate();
             }
@@ -935,6 +950,7 @@ impl App {
             dest_tab.floats.push(float);
             dest_tab.set_focused(pane);
         }
+        self.refresh_route();
         if let Some(g) = self.gpu.as_mut() {
             g.scene.invalidate();
         }
@@ -1438,5 +1454,49 @@ mod tests {
         assert_eq!(apply_drop(&mut tabs, 3, 2, Plan::Swap), Applied::Swapped);
         assert_eq!(tabs[0].layout.panes(), vec![2]);
         assert_eq!(tabs[0].floats.panes().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn title_drag_lost_invalidates_when_floats_were_hidden_for_drag() {
+        let now = Instant::now();
+        let mut cache = crate::app::scene_cache::SceneCache::<u32>::default();
+        cache.keep(1, now, (800, 600));
+        assert!(cache.shown());
+
+        let mut drag = Drag::Title { pane: 1, from: (0.0, 0.0) };
+        let mut pick = Some(PaneMove {
+            source: 1,
+            swap: false,
+            hover: None,
+            drag: true,
+            floats_hidden_for_drag: true,
+            spring_hover: None,
+        });
+        let was_hidden = cancel_title_drag(&mut drag, &mut pick, DragLost::Escape);
+        assert_eq!(was_hidden, Some(true));
+        if was_hidden == Some(true) {
+            cache.invalidate();
+        }
+        assert!(matches!(drag, Drag::None) && pick.is_none());
+        assert!(!cache.shown(), "cancelling a Control-drag must invalidate the kept scene");
+
+        let tl = include_str!("pane_move_ui.rs");
+        let tl_body = &tl[tl.find("pub(super) fn title_drag_lost(").unwrap()..tl.find("pub(super) fn pane_move_event(").unwrap()];
+        assert!(tl_body.contains("cancel_title_drag(") && tl_body.contains("self.invalidate_float_windows()"));
+
+        // When floats were not hidden for drag, cancelling reports false and leaves the kept scene intact.
+        let mut cache2 = crate::app::scene_cache::SceneCache::<u32>::default();
+        cache2.keep(2, now, (800, 600));
+        let mut drag2 = Drag::Title { pane: 1, from: (0.0, 0.0) };
+        let mut pick2 = Some(PaneMove {
+            source: 1,
+            swap: false,
+            hover: None,
+            drag: true,
+            floats_hidden_for_drag: false,
+            spring_hover: None,
+        });
+        assert_eq!(cancel_title_drag(&mut drag2, &mut pick2, DragLost::FocusLost), Some(false));
+        assert!(cache2.shown());
     }
 }
