@@ -185,3 +185,13 @@ pub fn forget_key_equivalents(view: isize) {
 pub fn install_menu_tips(view: isize, delay: std::time::Duration) {
     imp::install_menu_tips(view, delay)
 }
+
+/// Clears conflicting key equivalents on non-Web menu items before inserting the Web submenu (macOS; no-op elsewhere).
+pub fn prepare_web_menu_show(menu: &muda::Menu, web: &muda::Submenu) {
+    imp::prepare_web_menu_show(menu, web)
+}
+
+/// Restores conflicting key equivalents cleared when the Web submenu was shown (macOS; no-op elsewhere).
+pub fn restore_web_menu_conflicts(menu: &muda::Menu) {
+    imp::restore_web_menu_conflicts(menu)
+}

@@ -296,4 +296,23 @@ mod tests {
         assert!(!ui.needs_redraw(size, 1.0, true, None), "hidden bar stays clean");
         assert!(ui.needs_redraw(size, 1.0, true, Some(1)), "showing bar rebuilds");
     }
+
+    #[test]
+    fn web_menu_toggle_invalidates_bar_cache() {
+        let menu = Menu::new();
+        for name in ["Termurion", "Shell", "Edit", "View", "Session", "Help"] {
+            menu.append(&muda::Submenu::new(name, true)).unwrap();
+        }
+        let mut bar = super::super::menu::MenuBar::empty_for_test(menu, 1, Some(muda::Submenu::new("Web", true)), 5);
+        let mut ui = BarUi::default();
+        let size = (800, 600);
+        ui.cached_key = Some(BarKey { size, scale_bits: 1.0f32.to_bits(), dark: true, hover: None, bar_id: bar.id });
+        assert!(!ui.needs_redraw(size, 1.0, true, Some(bar.id)));
+
+        bar.set_web_visible(true);
+        assert!(ui.needs_redraw(size, 1.0, true, Some(bar.id)), "showing Web bumps bar.id and invalidates BarUi cache");
+        ui.cached_key = Some(BarKey { size, scale_bits: 1.0f32.to_bits(), dark: true, hover: None, bar_id: bar.id });
+        bar.set_web_visible(false);
+        assert!(ui.needs_redraw(size, 1.0, true, Some(bar.id)), "hiding Web bumps bar.id and invalidates BarUi cache");
+    }
 }

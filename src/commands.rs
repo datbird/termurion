@@ -191,10 +191,23 @@ const EXTRA_CHORDS: [(Chord, &str); 1] =
 /// (alternates last). None when every item with the chord belongs to a later milestone,
 /// so the keyboard hook leaves the chord to Windows.
 pub fn command_for_chord(chord: &Chord) -> Option<&'static Item> {
+    command_for_chord_in(chord, false)
+}
+
+/// The command a chord runs in a terminal (`is_browser == false`) or browser (`is_browser == true`)
+/// session. Available `"Web"` items take precedence only while a browser session has focus;
+/// otherwise `"Web"` items are skipped so terminal shortcuts stay untouched.
+pub fn command_for_chord_in(chord: &Chord, is_browser: bool) -> Option<&'static Item> {
     if let Some((_, id)) = EXTRA_CHORDS.iter().find(|(c, _)| c == chord) {
         return menus::by_id(id);
     }
-    menus::items_for(chord).into_iter().find(|i| !status(i).unavailable())
+    let items = menus::items_for(chord);
+    if is_browser
+        && let Some(web) = items.iter().copied().find(|i| i.is_web() && !status(i).unavailable())
+    {
+        return Some(web);
+    }
+    items.into_iter().find(|i| !i.is_web() && !status(i).unavailable())
 }
 
 /// The commands with a Cmd chord that still work with no window open (iTerm2 leaves them
@@ -241,7 +254,10 @@ pub fn status(item: &Item) -> Status {
         };
     }
     // The embedded browser is WebView2: elsewhere its menu says so, with the one text every missing piece uses.
-    if item.selector == "browserToggleToolbar:" {
+    if matches!(
+        item.selector.as_str(),
+        "browserOpenLocation:" | "browserBack:" | "browserForward:" | "browserReload:" | "browserHistory:" | "browserToggleToolbar:"
+    ) {
         return match browser_refusal() {
             Some(why) => Status::NotApplicable(why),
             None => Status::Done,
@@ -537,6 +553,51 @@ mod tests {
             assert_eq!(browser_refusal(), Some(why.as_str()));
             assert!(matches!(status(item), Status::NotApplicable(w) if w == why), "{:?}", status(item));
             assert!(status(item).unavailable(), "the item is disabled");
+        }
+    }
+
+    #[test]
+    fn web_chords_win_only_on_browser_panes() {
+        use crate::menus::ChordKey::Char;
+        let cases = [
+            ('l', "browserOpenLocation:", "clearToStartOfSelection:"),
+            ('[', "browserBack:", "previousPane:"),
+            (']', "browserForward:", "nextPane:"),
+            ('r', "browserReload:", "reset:"),
+            ('y', "browserHistory:", "performNaturalLanguageQuery:"),
+        ];
+        let browser_ok = crate::platform::browser::available().is_ok();
+        for (ch, web_sel, term_sel) in cases {
+            let c = win(Char(ch), false);
+            assert_eq!(command_for_chord(&c).map(|i| i.selector.as_str()), Some(term_sel), "non-browser default for {ch}");
+            assert_eq!(command_for_chord_in(&c, false).map(|i| i.selector.as_str()), Some(term_sel), "terminal pane for {ch}");
+            let want_browser = if browser_ok { web_sel } else { term_sel };
+            assert_eq!(command_for_chord_in(&c, true).map(|i| i.selector.as_str()), Some(want_browser), "browser pane for {ch}");
+        }
+    }
+
+    #[test]
+    fn all_six_web_commands_report_browser_status() {
+        let sels = [
+            "browserOpenLocation:",
+            "browserBack:",
+            "browserForward:",
+            "browserReload:",
+            "browserHistory:",
+            "browserToggleToolbar:",
+        ];
+        for sel in sels {
+            let item = items().iter().find(|i| i.selector == sel).unwrap_or_else(|| panic!("{sel} missing"));
+            if crate::platform::browser::available().is_ok() {
+                assert_eq!(status(item), Status::Done, "{sel}");
+                assert!(!status(item).unavailable(), "{sel}");
+                assert_eq!(browser_refusal(), None);
+            } else {
+                let why = format!("Browser is not available on {} yet", crate::platform::OS_NAME);
+                assert_eq!(browser_refusal(), Some(why.as_str()));
+                assert!(matches!(status(item), Status::NotApplicable(w) if w == why), "{sel}: {:?}", status(item));
+                assert!(status(item).unavailable(), "{sel} is disabled");
+            }
         }
     }
 

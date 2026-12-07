@@ -124,6 +124,11 @@ impl Item {
         self.path.join(" > ")
     }
 
+    /// True when this item belongs to the dynamic top-level Web menu.
+    pub fn is_web(&self) -> bool {
+        self.path.first().map(String::as_str) == Some("Web")
+    }
+
     /// The chord iTerm2's xib gives this item, shared or not.
     fn xib_chord(&self) -> Option<Chord> {
         let has = |m: &str| self.mods.iter().any(|x| x == m);
@@ -141,16 +146,19 @@ impl Item {
 }
 
 /// The items that lose a chord to an earlier item of the same chord (alternates count last, as
-/// AppKit and `items_for` order them), by id.
+/// AppKit and `items_for` order them), by id. Web menu items are deduplicated separately so they
+/// do not displace terminal shortcuts (or lose to them) when shown only for browser sessions.
 fn losers() -> &'static std::collections::HashSet<String> {
     static LOSERS: OnceLock<std::collections::HashSet<String>> = OnceLock::new();
     LOSERS.get_or_init(|| {
         let commands = shown_items().filter(|i| !i.separator && !i.submenu && !i.selector.is_empty());
         let (normal, alternates): (Vec<_>, Vec<_>) = commands.partition(|i| !i.alternate);
-        let mut seen = Vec::new();
+        let mut seen_other = Vec::new();
+        let mut seen_web = Vec::new();
         let mut out = std::collections::HashSet::new();
         for i in normal.into_iter().chain(alternates) {
             let Some(c) = i.xib_chord() else { continue };
+            let seen = if i.is_web() { &mut seen_web } else { &mut seen_other };
             if seen.contains(&c) {
                 out.insert(i.id());
             } else {
@@ -294,7 +302,7 @@ pub fn command_for(chord: &Chord) -> Option<&'static Item> {
     TABLE
         .get_or_init(|| {
             let mut t = HashMap::new();
-            let commands = shown_items().filter(|i| !i.separator && !i.submenu && !i.selector.is_empty());
+            let commands = shown_items().filter(|i| !i.separator && !i.submenu && !i.selector.is_empty() && !i.is_web());
             let (normal, alternates): (Vec<_>, Vec<_>) = commands.partition(|i| !i.alternate);
             for i in normal.into_iter().chain(alternates) {
                 if let Some(c) = i.chord() {
@@ -365,8 +373,35 @@ mod tests {
         let with: Vec<(&Item, Chord)> = shown_items().filter(|i| !i.separator && !i.submenu && !i.selector.is_empty()).filter_map(|i| i.chord().map(|c| (i, c))).collect();
         for (n, (a, c)) in with.iter().enumerate() {
             for (b, d) in &with[n + 1..] {
-                assert!(c != d, "{} and {} share {}", a.id(), b.id(), chord_label(c));
+                if a.is_web() == b.is_web() {
+                    assert!(c != d, "{} and {} share {}", a.id(), b.id(), chord_label(c));
+                }
             }
+        }
+    }
+
+    #[test]
+    fn web_chords_do_not_displace_terminal_menu_shortcuts() {
+        let by = |sel: &str| shown_items().find(|i| i.selector == sel).unwrap_or_else(|| panic!("{sel}"));
+        for (sel, key) in [
+            ("clearToStartOfSelection:", 'l'),
+            ("previousPane:", '['),
+            ("nextPane:", ']'),
+            ("reset:", 'r'),
+            ("performNaturalLanguageQuery:", 'y'),
+        ] {
+            let want = win(ChordKey::Char(key));
+            assert_eq!(by(sel).chord(), Some(want), "{sel} keeps its chord on terminal panes");
+        }
+        for (sel, key) in [
+            ("browserOpenLocation:", 'l'),
+            ("browserBack:", '['),
+            ("browserForward:", ']'),
+            ("browserReload:", 'r'),
+            ("browserHistory:", 'y'),
+        ] {
+            let want = win(ChordKey::Char(key));
+            assert_eq!(by(sel).chord(), Some(want), "{sel} keeps its Web chord");
         }
     }
 

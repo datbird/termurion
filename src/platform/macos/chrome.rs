@@ -2,16 +2,27 @@
 //! bar becomes the app's (`bar_focused`). Window border, corners and the theme guard have no
 //! meaning here and come from the shared Unix no-ops.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use muda::ContextMenu;
 use objc2::MainThreadMarker;
-use objc2_app_kit::NSView;
+use objc2::rc::Retained;
+use objc2_app_kit::{NSEventModifierFlags, NSMenu, NSMenuItem, NSView};
+use objc2_foundation::NSString;
 
 use crate::platform::Unsupported;
 
 pub use super::super::unix::chrome::{Lift, guard_theme, install_menu_tips, invisible_top_bottom, set_border, set_corners, shift_down, theme_reset_handled};
+
+type SavedConflict = (Retained<NSMenuItem>, Retained<NSString>, NSEventModifierFlags);
+
+thread_local! {
+    /// Non-Web menu item key equivalents temporarily cleared while the Web menu is shown, keyed by `Menu::ns_menu() as usize`.
+    static WEB_CONFLICTS: RefCell<HashMap<usize, Vec<SavedConflict>>> = RefCell::new(HashMap::new());
+}
 
 /// The bar is the screen's, not a strip in the window.
 pub const IN_WINDOW_BAR: bool = false;
@@ -56,6 +67,9 @@ pub fn replace_menu_bar(earlier: Option<muda::Menu>, menu: &muda::Menu, _view: i
     if MainThreadMarker::new().is_none() {
         return Err(OFF_MAIN.to_string());
     }
+    if let Some(m) = &earlier {
+        WEB_CONFLICTS.with(|c| c.borrow_mut().remove(&(m.ns_menu() as usize)));
+    }
     menu.init_for_nsapp();
     CURRENT.store(menu.ns_menu() as usize, Ordering::Relaxed);
     drop(earlier);
@@ -94,6 +108,61 @@ pub fn claim_no_window_keys(run: Box<dyn Fn(String) + Send + Sync>) {
 
 pub fn forget_key_equivalents(view: isize) {
     super::key_claim::forget(view)
+}
+
+fn scan_web_conflicts(menu: &NSMenu, web_keys: &[(String, NSEventModifierFlags)], out: &mut Vec<SavedConflict>) {
+    let empty = NSString::from_str("");
+    for item in menu.itemArray() {
+        let key = item.keyEquivalent();
+        let mods = item.keyEquivalentModifierMask();
+        let key_str = key.to_string();
+        if !key_str.is_empty() && web_keys.iter().any(|(wk, wm)| *wk == key_str && *wm == mods) {
+            out.push((item.clone(), key, mods));
+            item.setKeyEquivalent(&empty);
+            item.setKeyEquivalentModifierMask(NSEventModifierFlags::empty());
+        }
+        if let Some(sub) = item.submenu() {
+            scan_web_conflicts(&sub, web_keys, out);
+        }
+    }
+}
+
+/// Clears conflicting key equivalents on non-Web items before inserting the Web menu (`MainMenuMangler.swift:246-289`).
+pub fn prepare_web_menu_show(menu: &muda::Menu, web: &muda::Submenu) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    // SAFETY: `web` and `menu` are live muda menus created on the main thread.
+    let web_ns: &NSMenu = unsafe { &*(web.ns_menu() as *const NSMenu) };
+    let mut web_keys = Vec::new();
+    for item in web_ns.itemArray() {
+        let key = item.keyEquivalent().to_string();
+        if !key.is_empty() {
+            web_keys.push((key, item.keyEquivalentModifierMask()));
+        }
+    }
+    if web_keys.is_empty() {
+        return;
+    }
+    let menu_ns: &NSMenu = unsafe { &*(menu.ns_menu() as *const NSMenu) };
+    let mut conflicts = Vec::new();
+    scan_web_conflicts(menu_ns, &web_keys, &mut conflicts);
+    if !conflicts.is_empty() {
+        WEB_CONFLICTS.with(|c| c.borrow_mut().insert(menu.ns_menu() as usize, conflicts));
+    }
+}
+
+/// Restores non-Web key equivalents cleared while the Web menu was visible (`MainMenuMangler.swift:304-309`).
+pub fn restore_web_menu_conflicts(menu: &muda::Menu) {
+    if MainThreadMarker::new().is_none() {
+        return;
+    }
+    if let Some(conflicts) = WEB_CONFLICTS.with(|c| c.borrow_mut().remove(&(menu.ns_menu() as usize))) {
+        for (item, key, mods) in conflicts {
+            item.setKeyEquivalent(&key);
+            item.setKeyEquivalentModifierMask(mods);
+        }
+    }
 }
 
 /// Pops the menu up in the window's view. False for a dismissed menu, and also when there is no

@@ -53,12 +53,19 @@ TERMURION_ADDITIONS = {
 
 # Whole menus that iTerm2's XIB keeps outside the main menu (its MainMenuMangler adds the Web menu
 # after Session while a browser session has focus), emitted right after the named top-level menu:
-# (title, identifier, items). An item is (title, selector, identifier) or None for a separator. Only
-# what Termurion has built is listed: Open Location, Back, Forward, Reload Page and History stay
-# out until they are menu items here, and so is the separator iTerm2 puts before Show Toolbar (a lone
-# item gets none).
+# (title, identifier, items). An item is (title, selector, identifier, key, mods) or None for a separator.
 TERMURION_MENUS_AFTER = {
-    "Session": [("Web", "Web", [("Show Toolbar", "browserToggleToolbar:", "")])],
+    "Session": [("Web", "Web", [
+        ("Open Location...", "browserOpenLocation:", "Open Location\u2026", "l", ["cmd"]),
+        None,
+        ("Back", "browserBack:", "Back", "[", ["cmd"]),
+        ("Forward", "browserForward:", "Forward", "]", ["cmd"]),
+        None,
+        ("Reload Page", "browserReload:", "Reload Page", "r", ["cmd"]),
+        ("History", "browserHistory:", "History", "y", ["cmd"]),
+        None,
+        ("Show Toolbar", "browserToggleToolbar:", "Show Toolbar", "", []),
+    ])],
 }
 
 
@@ -71,10 +78,14 @@ def add_menus_after(title):
                 out.append(f"path = [{q(name)}]")
                 out.append("separator = true")
             else:
-                out.append(f"path = [{q(name)}, {q(entry[0])}]")
-                out.append(f"selector = {q(entry[1])}")
-                if entry[2]:
-                    out.append(f"identifier = {qa(entry[2])}")
+                label, sel, item_ident, key, mods = entry
+                out.append(f"path = [{q(name)}, {q(label)}]")
+                out.append(f"selector = {q(sel)}")
+                if item_ident:
+                    out.append(f"identifier = {qa(item_ident)}")
+                if key:
+                    out.append(f"key = {q(key)}")
+                    out.append(f"mods = [{', '.join(q(m) for m in mods)}]")
             out.append("")
 
 

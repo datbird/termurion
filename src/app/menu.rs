@@ -234,6 +234,111 @@ pub(super) struct MenuBar {
     pub(super) tab_color_swatches: Vec<crate::palette::Rgb>,
     pub(super) trigger_items: Vec<(usize, String, bool)>,
     pub(super) transfer_rows: [Vec<crate::transfers::Row>; 2],
+    /// The Web submenu (`MainMenuMangler`): built once and inserted right after Session while a
+    /// browser session is focused and `BrowserProfiles` is on.
+    pub(super) web_menu: Option<Submenu>,
+    pub(super) web_visible: bool,
+    pub(super) session_pos: usize,
+    pub(super) web_open_location: Option<MenuItem>,
+    pub(super) web_back: Option<MenuItem>,
+    pub(super) web_forward: Option<MenuItem>,
+    pub(super) web_reload: Option<MenuItem>,
+    pub(super) web_history: Option<MenuItem>,
+}
+
+fn next_bar_id() -> u64 {
+    static NEXT_BAR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT_BAR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(super) fn want_web_menu(browser_profiles: bool, browser_available: bool, focused_is_browser: bool) -> bool {
+    browser_profiles && browser_available && focused_is_browser
+}
+
+impl MenuBar {
+    /// Inserts or removes the Web submenu right after Session, bumping `id` so Linux `BarUi`
+    /// redraws its cached strip and updating macOS conflicting key equivalents.
+    pub(super) fn set_web_visible(&mut self, visible: bool) {
+        if self.web_visible == visible {
+            return;
+        }
+        let Some(web) = &self.web_menu else {
+            self.web_visible = false;
+            return;
+        };
+        if visible {
+            crate::platform::chrome::prepare_web_menu_show(&self.menu, web);
+            let at = self.session_pos.min(self.menu.items().len());
+            let _ = self.menu.insert(web, at);
+        } else {
+            let _ = self.menu.remove(web);
+            crate::platform::chrome::restore_web_menu_conflicts(&self.menu);
+        }
+        self.web_visible = visible;
+        self.id = next_bar_id();
+    }
+
+    #[cfg(all(test, not(target_os = "macos")))]
+    pub(super) fn empty_for_test(menu: Menu, id: u64, web_menu: Option<Submenu>, session_pos: usize) -> Self {
+        MenuBar {
+            menu,
+            id,
+            checks: HashMap::new(),
+            named: None,
+            named_items: Vec::new(),
+            named_browser: Vec::new(),
+            named_key: (None, vec![(0, None)]),
+            profiles: None,
+            profile_items: Vec::new(),
+            profile_cache: Default::default(),
+            restore: None,
+            restore_tabs: None,
+            archives: None,
+            archive_items: Vec::new(),
+            arrangement_items: Vec::new(),
+            arrangements_filled: false,
+            buried: None,
+            buried_items: Vec::new(),
+            workgroups: None,
+            peer_items: Vec::new(),
+            snippets: None,
+            snippet_items: None,
+            actions: None,
+            action_items: Vec::new(),
+            toolbelt: None,
+            toolbelt_checks: Vec::new(),
+            install_runtime: None,
+            engage_ai: None,
+            sessionless_items: Vec::new(),
+            make_default: None,
+            explain_ai: None,
+            tip_item: None,
+            move_to_window: None,
+            move_to_tab: None,
+            ssh_disconnect: None,
+            ssh_download_files: None,
+            claude_items: None,
+            suppressed: None,
+            scripts: None,
+            script_entries: Vec::new(),
+            window_list: None,
+            window_items: Vec::new(),
+            transfer_menus: [None, None],
+            triggers: None,
+            tab_color: None,
+            tab_color_swatches: Vec::new(),
+            trigger_items: Vec::new(),
+            transfer_rows: [Vec::new(), Vec::new()],
+            web_menu,
+            web_visible: false,
+            session_pos,
+            web_open_location: None,
+            web_back: None,
+            web_forward: None,
+            web_reload: None,
+            web_history: None,
+        }
+    }
 }
 
 /// Menu ids of the Profiles menu's profile entries.
@@ -322,11 +427,14 @@ impl App {
         let mut ssh_download_files = None;
         let mut claude: [Option<MenuItem>; 3] = [None, None, None];
         let mut suppressed = None;
+        let mut web_menu = None;
+        let mut session_pos = 0usize;
+        let mut web_open_location = None;
+        let mut web_back = None;
+        let mut web_forward = None;
+        let mut web_reload = None;
+        let mut web_history = None;
         for item in menus::shown_items() {
-            // Browser-style profiles off: the Web menu is not there (iTerm2's MainMenuMangler removes it).
-            if item.path.first().is_some_and(|p| p == "Web") && !self.globals.bool("BrowserProfiles") {
-                continue;
-            }
             // With the recents off at launch the item is removed (`AD:1340-1342`).
             if item.selector == "removeRecentProfilesFromDockMenu:" && !self.globals.bool(super::jumplist_ui::KEY) {
                 continue;
@@ -339,6 +447,11 @@ impl App {
             } else if item.submenu {
                 let s = Submenu::new(item.label().replace('&', "&&"), true);
                 subs.insert(item.path.clone(), s.clone());
+                // Build the Web submenu without inserting it into the bar; `sync_web_menu` inserts it after Session for browser panes.
+                if item.path == ["Web"] {
+                    web_menu = Some(s);
+                    continue;
+                }
                 (&item.path[..item.path.len() - 1], Box::new(s))
             } else {
                 // Disconnect is enabled by `refresh_ssh_menu`, for a session that has a conductor.
@@ -391,11 +504,23 @@ impl App {
                     if item.selector == "showSuppressedAlerts:" {
                         suppressed = Some(m.clone());
                     }
+                    match item.selector.as_str() {
+                        "browserOpenLocation:" => web_open_location = Some(m.clone()),
+                        "browserBack:" => web_back = Some(m.clone()),
+                        "browserForward:" => web_forward = Some(m.clone()),
+                        "browserReload:" => web_reload = Some(m.clone()),
+                        "browserHistory:" => web_history = Some(m.clone()),
+                        _ => {}
+                    }
                     (parent, Box::new(m))
                 }
             };
             let appended = if parent.is_empty() {
-                menu.append(entry.as_ref())
+                let r = menu.append(entry.as_ref());
+                if item.submenu && item.path == ["Session"] {
+                    session_pos = menu.items().len();
+                }
+                r
             } else if let Some(s) = subs.get(parent) {
                 s.append(entry.as_ref())
             } else {
@@ -487,9 +612,8 @@ impl App {
             let fixed = s.items().len();
             (s, fixed)
         });
-        static NEXT_BAR_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let id = NEXT_BAR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, ssh_disconnect, ssh_download_files, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()] });
+        let id = next_bar_id();
+        self.menu_bar = Some(MenuBar { menu, id, checks, named, named_items: Vec::new(), named_browser: Vec::new(), named_key: (None, vec![(0, None)]), profiles, profile_items: Vec::new(), profile_cache: Default::default(), restore: subs.get(&["Window", "Arrangements", "Restore Window Arrangement"].map(str::to_string)[..]).cloned(), restore_tabs: subs.get(&["Window", "Arrangements", "Restore Window Arrangement as Tabs"].map(str::to_string)[..]).cloned(), arrangement_items: Vec::new(), arrangements_filled: false, archives: subs.get(&["Shell", "Archives"].map(str::to_string)[..]).cloned(), archive_items: Vec::new(), buried: subs.get(&["Session", "Buried Sessions"].map(str::to_string)[..]).cloned(), buried_items: vec![(String::from("-"), String::new())], workgroups: subs.get(&["Shell", "Workgroups"].map(str::to_string)[..]).cloned().map(WorkgroupsMenu::new), peer_items, snippets: subs.get(&["Edit", "Snippets"].map(str::to_string)[..]).cloned(), snippet_items: None, actions: subs.get(&["Edit", "Actions"].map(str::to_string)[..]).cloned(), action_items: vec![(String::from("-"), String::from("-"))], toolbelt, toolbelt_checks, install_runtime, engage_ai, sessionless_items, make_default, explain_ai, tip_item, move_to_window, move_to_tab, ssh_disconnect, ssh_download_files, claude_items: match claude { [Some(a), Some(b), Some(c)] => Some([a, b, c]), _ => None }, suppressed, scripts, script_entries: Vec::new(), window_list, window_items: Vec::new(), tab_color, tab_color_swatches: Vec::new(), triggers: subs.get(&["Session", "Triggers"].map(str::to_string)[..]).cloned().map(|s| { let fixed = s.items().len(); (s, fixed) }), trigger_items: Vec::new(), transfer_menus: [None, None], transfer_rows: [Vec::new(), Vec::new()], web_menu, web_visible: false, session_pos, web_open_location, web_back, web_forward, web_reload, web_history });
         self.runtime_menu_title();
         self.refresh_claude_menu();
         self.retitle_suppressed_menu();
@@ -794,6 +918,26 @@ impl App {
         !commands::status(item).unavailable() && !commands::DISABLED_IN_SESSION.contains(&sel) && !commands::DISABLED_UNDER_UV.contains(&sel)
     }
 
+    pub(super) fn focused_is_browser(&self) -> bool {
+        self.focused_id().is_some_and(|id| self.is_browser_pane(id))
+    }
+
+    /// Shows or hides the Web menu for the focused session (`MainMenuMangler`). Does nothing
+    /// when visibility already matches so hot paths pay one bool comparison.
+    pub(super) fn sync_web_menu(&mut self) {
+        let want = want_web_menu(
+            self.globals.bool("BrowserProfiles"),
+            crate::commands::browser_refusal().is_none(),
+            self.focused_is_browser(),
+        );
+        let Some(bar) = self.menu_bar.as_mut() else { return };
+        if bar.web_visible == want {
+            return;
+        }
+        bar.set_web_visible(want);
+        self.redraw();
+    }
+
     /// Check marks follow the focused pane's terminal modes. The key they were synced under is
     /// kept, so `after_output` can tell when output moved something.
     pub(super) fn sync_checks(&mut self) {
@@ -802,6 +946,7 @@ impl App {
     }
 
     fn sync_check_marks(&mut self) {
+        self.sync_web_menu();
         // Engage AI follows the administrator's switch in every window's bar (`PTA:169-171`).
         let ai_allowed = self.globals.bool(crate::ai_settings::ADMIN);
         // Explain Output follows the focused pane's selection and command marks, not the gate.
@@ -825,6 +970,28 @@ impl App {
             }
         }
         let mode = self.tabs.get(self.active).and_then(|t| self.panes.get(&t.focused())).map(|p| *p.screen().term().mode());
+        let browser_ok = crate::commands::browser_refusal().is_none() && self.globals.bool("BrowserProfiles");
+        let focused_io = browser_ok.then(|| self.focused_id().and_then(|id| self.panes.get(&id)).and_then(|p| p.browser_io())).flatten();
+        let is_browser = focused_io.is_some();
+        let can_back = focused_io.is_some_and(|io| io.can_back);
+        let can_forward = focused_io.is_some_and(|io| io.can_forward);
+        if let Some(bar) = &self.menu_bar {
+            if let Some(item) = &bar.web_open_location {
+                item.set_enabled(is_browser);
+            }
+            if let Some(item) = &bar.web_back {
+                item.set_enabled(can_back);
+            }
+            if let Some(item) = &bar.web_forward {
+                item.set_enabled(can_forward);
+            }
+            if let Some(item) = &bar.web_reload {
+                item.set_enabled(is_browser);
+            }
+            if let Some(item) = &bar.web_history {
+                item.set_enabled(is_browser);
+            }
+        }
         let Some(bar) = &self.menu_bar else { return };
         for (label, _, _, flag) in TOGGLES {
             if let Some(c) = bar.checks.get(label) {
@@ -872,6 +1039,28 @@ impl App {
         self.refresh_triggers_menu();
         self.refresh_tab_color_menu();
         self.menus_dirty = false;
+        let browser_ok = crate::commands::browser_refusal().is_none() && self.globals.bool("BrowserProfiles");
+        let focused_io = browser_ok.then(|| self.focused_id().and_then(|id| self.panes.get(&id)).and_then(|p| p.browser_io())).flatten();
+        let is_browser = focused_io.is_some();
+        let can_back = focused_io.is_some_and(|io| io.can_back);
+        let can_forward = focused_io.is_some_and(|io| io.can_forward);
+        if let Some(bar) = &self.menu_bar {
+            if let Some(item) = &bar.web_open_location {
+                item.set_enabled(is_browser);
+            }
+            if let Some(item) = &bar.web_back {
+                item.set_enabled(can_back);
+            }
+            if let Some(item) = &bar.web_forward {
+                item.set_enabled(can_forward);
+            }
+            if let Some(item) = &bar.web_reload {
+                item.set_enabled(is_browser);
+            }
+            if let Some(item) = &bar.web_history {
+                item.set_enabled(is_browser);
+            }
+        }
         let Some(bar) = &self.menu_bar else { return };
         for selector in super::seltools_ui::CHECKED {
             let Some(item) = menus::items().iter().find(|i| i.selector == *selector) else { continue };
@@ -970,7 +1159,7 @@ impl App {
 
     /// Runs one iTerm2 menu command. Commands owned by a later milestone do nothing.
     pub(super) fn run_command(&mut self, item: &'static Item, event_loop: &ActiveEventLoop) {
-        if item.path.first().map(String::as_str) == Some("Web") && !self.globals.bool("BrowserProfiles") {
+        if item.path.first().is_some_and(|p| p == "Web") && !self.globals.bool("BrowserProfiles") {
             return;
         }
         if commands::status(item).unavailable() {
@@ -2308,6 +2497,57 @@ mod tests {
         assert_eq!(list, [(3, format!("a \u{2014} {}", key(1)), true), (7, format!("b \u{2014} {}", key(2)), false)]);
         let list = super::window_list(&entries, Some(7), false, 6);
         assert_eq!(list, [(3, "a".to_string(), false), (7, "b".to_string(), true)]);
+    }
+
+    #[test]
+    fn web_menu_visibility_predicate() {
+        assert!(!super::want_web_menu(false, false, false));
+        assert!(!super::want_web_menu(false, true, true));
+        assert!(!super::want_web_menu(true, false, true));
+        assert!(!super::want_web_menu(true, true, false));
+        assert!(super::want_web_menu(true, true, true));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))] // test: muda menus are the main thread's on macOS
+    fn web_menu_visibility_follows_focused_session() {
+        use muda::{Menu, Submenu};
+        let menu = Menu::new();
+        for name in ["Termurion", "Shell", "Edit", "View", "Session"] {
+            menu.append(&Submenu::new(name, true)).unwrap();
+        }
+        let session_pos = menu.items().len();
+        for name in ["Scripts", "Profiles", "Window", "Help"] {
+            menu.append(&Submenu::new(name, true)).unwrap();
+        }
+        let web = Submenu::new("Web", true);
+        let mut bar = super::MenuBar::empty_for_test(menu, 10, Some(web), session_pos);
+        let titles = |b: &super::MenuBar| -> Vec<String> {
+            b.menu.items().into_iter().filter_map(|k| k.as_submenu().map(|s| s.text())).collect()
+        };
+        assert_eq!(titles(&bar), ["Termurion", "Shell", "Edit", "View", "Session", "Scripts", "Profiles", "Window", "Help"]);
+        assert!(!bar.web_visible);
+
+        // No-op when already hidden does not bump id.
+        bar.set_web_visible(false);
+        assert_eq!(bar.id, 10);
+
+        // Focusing a browser pane inserts Web directly after Session and bumps id.
+        bar.set_web_visible(true);
+        assert!(bar.web_visible);
+        assert_ne!(bar.id, 10);
+        let showed_id = bar.id;
+        assert_eq!(titles(&bar), ["Termurion", "Shell", "Edit", "View", "Session", "Web", "Scripts", "Profiles", "Window", "Help"]);
+
+        // No-op when already visible does not bump id.
+        bar.set_web_visible(true);
+        assert_eq!(bar.id, showed_id);
+
+        // Focusing a terminal pane removes Web and bumps id again.
+        bar.set_web_visible(false);
+        assert!(!bar.web_visible);
+        assert_ne!(bar.id, showed_id);
+        assert_eq!(titles(&bar), ["Termurion", "Shell", "Edit", "View", "Session", "Scripts", "Profiles", "Window", "Help"]);
     }
 }
 

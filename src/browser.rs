@@ -1858,7 +1858,7 @@ mod tests {
         let show = at(&["Web", "Show Toolbar"]);
         let item = &crate::menus::items()[show];
         assert_eq!(item.selector, "browserToggleToolbar:");
-        assert!(!crate::menus::items()[show - 1].separator, "alone in its menu: no separator before it until the items iTerm2 puts above it exist");
+        assert!(crate::menus::items()[show - 1].separator, "separator before Show Toolbar as in MainMenu.xib");
         assert!(include_str!("app/menu.rs").contains("p == \"Web\") && !self.globals.bool(\"BrowserProfiles\")"), "no Web menu without browser-style profiles");
         assert!(crate::menus::items()[at(&["Web"])].submenu);
         assert!(crate::menus::items()[at(&["Session"])..at(&["Web"])].iter().all(|i| i.path[0] == "Session"), "the Web menu follows Session (MainMenuMangler)");

@@ -145,6 +145,8 @@ pub struct Snapshot {
     pub peer_keys: HashSet<String>,
     /// The forms of the person's own mappings with no Cmd in them (a literal Ctrl+Shift+X).
     literal: HashSet<String>,
+    /// True when the focused session is a browser pane with `BrowserProfiles` on.
+    pub browser: bool,
 }
 
 impl Snapshot {
@@ -164,7 +166,7 @@ impl Snapshot {
                 }
             }
         }
-        Snapshot { keys, leader: ctx.leader.clone(), leader_on: ctx.leader_on, switch: [ctx.switch_window, ctx.switch_pane, ctx.switch_tab], composer: false, profile_shortcuts: Vec::new(), peer_digits: false, peer_keys: HashSet::new(), literal }
+        Snapshot { keys, leader: ctx.leader.clone(), leader_on: ctx.leader_on, switch: [ctx.switch_window, ctx.switch_pane, ctx.switch_tab], composer: false, profile_shortcuts: Vec::new(), peer_digits: false, peer_keys: HashSet::new(), literal, browser: false }
     }
 
     /// Whether the person wrote a mapping for exactly these keys as pressed (Ctrl+Shift+X, no Cmd).
@@ -193,7 +195,7 @@ pub fn chord_bound(s: &Snapshot, chord: &Chord) -> bool {
     if (s.peer_digits && crate::workgroup_peers::chord_digit(chord).is_some()) || s.peer_keys.contains(&a) || s.peer_keys.contains(&b) {
         return true;
     }
-    let menu = crate::commands::command_for_chord(chord).is_some();
+    let menu = crate::commands::command_for_chord_in(chord, s.browser).is_some();
     // 13t: a profile shortcut claims Cmd+Ctrl+<key> and counts as a menu command.
     let profile = profile_chord(chord).is_some_and(|(k, _)| s.profile_shortcuts.contains(&k));
     s.keys.contains(&a) || s.keys.contains(&b) || menu || profile

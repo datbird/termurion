@@ -6343,6 +6343,7 @@ impl App {
         snapshot.profile_shortcuts = keyroute::claimed_shortcuts(self.store.profiles.iter().map(|p| crate::profile_menu::stored_key(&p.string("Shortcut"))));
         (snapshot.peer_digits, snapshot.peer_keys) = self.peer_route_keys();
         snapshot.peer_keys.extend(self.toolbar_route_keys());
+        snapshot.browser = self.focused_is_browser() && self.globals.bool("BrowserProfiles");
         *self.route_snapshot.write().unwrap() = snapshot;
         let exempt: toml::Table = self
             .globals
@@ -6356,6 +6357,7 @@ impl App {
         // follows the active session.
         self.follow_edit_session();
         self.browser_gates_refresh();
+        self.sync_web_menu();
     }
 
     /// Saves a custom scripts folder typed in the open Settings window and not yet applied,
@@ -6620,14 +6622,28 @@ impl App {
                     // A menu chord, then a profile's Ctrl+Win shortcut (`keyroute::terminal_chord`);
                     // neither sends bytes to the session, so neither clears a selection (S10).
                     let shortcuts = self.route_snapshot.read().unwrap().profile_shortcuts.clone();
+                    let is_browser = self.focused_is_browser() && self.globals.bool("BrowserProfiles");
                     match keyroute::terminal_chord(&shortcuts, c) {
-                        keyroute::ChordAction::Menu(item) => self.run_command(item, event_loop),
+                        keyroute::ChordAction::Menu(item) => {
+                            let item = if is_browser {
+                                crate::commands::command_for_chord_in(c, true).unwrap_or(item)
+                            } else {
+                                item
+                            };
+                            self.run_command(item, event_loop);
+                        }
                         keyroute::ChordAction::Profile { key, window } => {
                             if let Some(guid) = self.profile_for_shortcut(key) {
                                 self.open_profile(&guid, window);
                             }
                         }
-                        keyroute::ChordAction::Nothing => {}
+                        keyroute::ChordAction::Nothing => {
+                            if is_browser
+                                && let Some(item) = crate::commands::command_for_chord_in(c, true)
+                            {
+                                self.run_command(item, event_loop);
+                            }
+                        }
                     }
                 } else if let Some((key, base)) = typed {
                     self.to_terminal(&key, base.as_ref(), fallback, event_loop);

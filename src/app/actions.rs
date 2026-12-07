@@ -450,7 +450,8 @@ impl App {
                 }
             }
             74 => {
-                if let Some(item) = chord.and_then(crate::commands::command_for_chord) {
+                let browser = self.focused_is_browser() && self.globals.bool("BrowserProfiles");
+                if let Some(item) = chord.and_then(|c| crate::commands::command_for_chord_in(c, browser)) {
                     self.run_command(item, event_loop);
                 }
             }

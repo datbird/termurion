@@ -1720,8 +1720,56 @@ identifier = "Web"
 submenu = true
 
 [[item]]
+path = ["Web", "Open Location..."]
+selector = "browserOpenLocation:"
+identifier = "Open Location\u2026"
+key = "l"
+mods = ["cmd"]
+
+[[item]]
+path = ["Web"]
+separator = true
+
+[[item]]
+path = ["Web", "Back"]
+selector = "browserBack:"
+identifier = "Back"
+key = "["
+mods = ["cmd"]
+
+[[item]]
+path = ["Web", "Forward"]
+selector = "browserForward:"
+identifier = "Forward"
+key = "]"
+mods = ["cmd"]
+
+[[item]]
+path = ["Web"]
+separator = true
+
+[[item]]
+path = ["Web", "Reload Page"]
+selector = "browserReload:"
+identifier = "Reload Page"
+key = "r"
+mods = ["cmd"]
+
+[[item]]
+path = ["Web", "History"]
+selector = "browserHistory:"
+identifier = "History"
+key = "y"
+mods = ["cmd"]
+
+[[item]]
+path = ["Web"]
+separator = true
+
+[[item]]
 path = ["Web", "Show Toolbar"]
 selector = "browserToggleToolbar:"
+identifier = "Show Toolbar"
 
 [[item]]
 path = ["Scripts"]

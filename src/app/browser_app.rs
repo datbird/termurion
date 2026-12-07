@@ -652,9 +652,14 @@ impl App {
                 }
             }
             Event::History { back, forward, .. } => {
-                if let Some(io) = self.panes.get_mut(&pane).and_then(|p| p.browser_io_mut()) {
+                let changed = self.panes.get_mut(&pane).and_then(|p| p.browser_io_mut()).is_some_and(|io| {
+                    let c = io.can_back != *back || io.can_forward != *forward;
                     io.can_back = *back;
                     io.can_forward = *forward;
+                    c
+                });
+                if changed && self.focused_id() == Some(pane) {
+                    self.sync_checks();
                 }
             }
             // The page let go of the keyboard: another window may now be in front of a window that
@@ -1131,7 +1136,7 @@ impl App {
     }
 
     /// What a toolbar button does.
-    fn browser_button(&mut self, pane: PaneId, b: Button, menu_at: (f32, f32)) {
+    pub(super) fn browser_button(&mut self, pane: PaneId, b: Button, menu_at: (f32, f32)) {
         // The world is being set up: there is no page to go back from or reload (review I2).
         if matches!(b, Button::Back | Button::Forward | Button::Reload | Button::Stop) && self.browser_views.get(&pane).is_some_and(|bv| bv.world.setup.is_some()) {
             return;
@@ -1708,6 +1713,19 @@ impl App {
         let Some(pane) = self.focused_id().filter(|p| self.is_browser_pane(*p)) else { return false };
         let keys = self.browser_views.get(&pane).is_some_and(|b| b.bar.keys);
         match selector {
+            "browserOpenLocation:" => self.focus_url_bar(pane),
+            "browserBack:" => {
+                if self.panes.get(&pane).and_then(|p| p.browser_io()).is_some_and(|io| io.can_back) {
+                    self.browser_button(pane, Button::Back, (0.0, 0.0));
+                }
+            }
+            "browserForward:" => {
+                if self.panes.get(&pane).and_then(|p| p.browser_io()).is_some_and(|io| io.can_forward) {
+                    self.browser_button(pane, Button::Forward, (0.0, 0.0));
+                }
+            }
+            "browserReload:" => self.browser_button(pane, Button::Reload, (0.0, 0.0)),
+            "browserHistory:" => self.browser_navigate(pane, "iterm2-about:history"),
             "biggerFont:" => self.browser_zoom(pane, 1),
             "smallerFont:" => self.browser_zoom(pane, -1),
             "returnToDefaultSize:" => self.browser_zoom(pane, 0),

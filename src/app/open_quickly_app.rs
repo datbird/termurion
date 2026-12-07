@@ -290,8 +290,9 @@ impl App {
 
         // Every menu command Termurion runs, then the Scripts menu's script items.
         let browser_profiles = self.globals.bool("BrowserProfiles");
+        let show_web = browser_profiles && current.is_some_and(|p| self.is_browser_pane(p));
         s.menu_items = crate::menus::shown_items()
-            .filter(|i| !i.separator && !i.submenu && !i.selector.is_empty() && crate::commands::status(i) == crate::commands::Status::Done && (browser_profiles || i.path.first().map(String::as_str) != Some("Web")))
+            .filter(|i| !i.separator && !i.submenu && !i.selector.is_empty() && crate::commands::status(i) == crate::commands::Status::Done && (show_web || i.path.first().map(String::as_str) != Some("Web")))
             .map(|i| (i.id(), crate::menus::shown_label(i.label()), i.path[..i.path.len().saturating_sub(1)].to_vec(), i.alternate))
             .collect();
         s.menu_items.extend(self.quickly_script_menu_items());
