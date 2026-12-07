@@ -696,11 +696,17 @@ mod tests {
         let mut v = crate::prompted::Vars::default();
         let empty = scope_values(&v, Scope::Session);
         assert_eq!(gets(&["status".to_string()], &empty), vec!["null".to_string()]);
+        assert_eq!(gets(&["statusColor".to_string(), "statusDetail".to_string()], &empty), vec!["null", "null"]);
         v.session.insert("status", "working".into());
+        v.session.insert("statusColor", "#ff8000".into());
+        v.session.insert("statusDetail", "Reading files".into());
         let with_status = scope_values(&v, Scope::Session);
         assert_eq!(gets(&["status".to_string()], &with_status), vec!["\"working\"".to_string()]);
+        assert_eq!(gets(&["statusColor".to_string(), "statusDetail".to_string()], &with_status), vec!["\"#ff8000\"", "\"Reading files\""]);
         let prompted = include_str!("app/prompted_ui.rs");
         assert!(prompted.contains("v.session.insert(\"status\""), "session_variables exposes status");
+        assert!(prompted.contains("v.session.insert(\"statusColor\""), "session_variables exposes statusColor");
+        assert!(prompted.contains("v.session.insert(\"statusDetail\""), "session_variables exposes statusDetail");
     }
 
     fn nreq(scope: Scope, id: Option<&str>, name: &str, subscribe: Option<bool>) -> pb::NotificationRequest {

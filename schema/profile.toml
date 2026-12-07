@@ -1976,6 +1976,17 @@ light_dark = false
 macos_only = false
 
 [[setting]]
+key = "Show Rich Tab Content"
+tab = "Window"
+section = "Title"
+label = "Show rich tab content"
+type = "bool"
+default = false
+help = "Show rich tab content in windows created with this profile."
+light_dark = false
+macos_only = false
+
+[[setting]]
 key = "Render Plugins"
 tab = "Window"
 mode = "terminal"
@@ -3484,5 +3495,41 @@ label = "Active browser extension IDs"
 type = "list"
 default = []
 help = "List of active browser extension IDs. Not shown on the page."
+light_dark = false
+macos_only = false
+
+[[setting]]
+key = "Tab Content Layout"
+tab = ""
+section = ""
+label = "Tab content layout"
+type = "list"
+default = []
+default_note = "No literal default in defaultValueMap (NSNull); absent means the default 4-line layout."
+help = "Lines of rich tab content, in order, with their sizes."
+light_dark = false
+macos_only = false
+
+[[setting]]
+key = "Tab Content Maximum Lines"
+tab = ""
+section = ""
+label = "Tab content maximum lines"
+type = "int"
+default = 0
+min = 0
+max = 50
+help = "Most lines of rich tab content a tab shows (0 for no limit)."
+light_dark = false
+macos_only = false
+
+[[setting]]
+key = "Tab Content Lines"
+tab = ""
+section = ""
+label = "Tab content lines"
+type = "dict"
+default = {}
+help = "Per-line overrides of rich tab content."
 light_dark = false
 macos_only = false

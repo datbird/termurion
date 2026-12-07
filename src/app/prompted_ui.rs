@@ -430,11 +430,23 @@ impl App {
         }
         if let Some(status) = &s.tab_status.status {
             v.session.insert("status", status.clone());
+            if !status.is_empty()
+                && let Some(rgb) = s.tab_status.status_color.as_deref().and_then(crate::tabstatus::xterm_color)
+            {
+                v.session.insert("statusColor", format!("#{:02x}{:02x}{:02x}", rgb.r, rgb.g, rgb.b));
+            }
+        }
+        if let Some(detail) = &s.tab_status.detail {
+            v.session.insert("statusDetail", detail.clone());
         }
         for (k, val) in &s.shell().vars {
             v.user.insert(k.clone(), val.clone());
         }
         drop(s);
+        let badge = self.badge_text(pane);
+        if !badge.is_empty() {
+            v.session.insert("badge", badge);
+        }
         // iTerm2's gitBase on a workgroup's leader (13y1), from the live instance.
         if let Some(base) = self.workgroups.git_base_of_leader(pane) {
             v.session.insert("gitBase", base.to_string());

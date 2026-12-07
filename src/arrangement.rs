@@ -451,6 +451,15 @@ pub fn choose_profile(session: &Value, saved: &[(String, String)]) -> ProfileCho
 }
 
 pub const TAB_BAR_ORDER_KEY: &str = crate::tab_bar_order::ARRANGEMENT_KEY;
+pub const RICH_TAB_CONTENT_PROFILE_GUID_KEY: &str = crate::tab_content::FOLLOWED_PROFILE_GUID_KEY;
+
+pub fn write_rich_tab_content(w: &mut Table, snap: &crate::tab_content::TabContentProfileSnapshot) {
+    snap.write_to_table(w);
+}
+
+pub fn read_rich_tab_content(w: &Value) -> Option<crate::tab_content::TabContentProfileSnapshot> {
+    w.as_table().and_then(crate::tab_content::TabContentProfileSnapshot::from_arrangement)
+}
 
 /// Writes a window's tab bar sort order into its arrangement table (omitted for `Manual`).
 pub fn write_tab_bar_order(w: &mut Table, order: crate::tab_bar_order::TabBarOrder) {
@@ -1572,5 +1581,19 @@ mod tests {
         write_tab_bar_order(&mut t, TabBarOrder::Manual);
         assert!(!t.contains_key(TAB_BAR_ORDER_KEY));
         assert_eq!(read_tab_bar_order(&Value::Table(t)), TabBarOrder::Manual);
+    }
+
+    #[test]
+    fn rich_tab_content_round_trips_in_arrangement() {
+        let mut p = crate::profile::Profile::new("Dev");
+        p.set("Guid", Value::String("GUID-DEV".into()));
+        p.set(crate::tab_content::KEY_SHOW_RICH_TAB_CONTENT, Value::Boolean(true));
+        p.set(crate::tab_content::KEY_TAB_CONTENT_MAXIMUM_LINES, Value::Integer(2));
+        let snap = crate::tab_content::TabContentProfileSnapshot::from_profile(&p, Some("GUID-DEV".into()));
+        let mut t = Table::new();
+        write_rich_tab_content(&mut t, &snap);
+        assert_eq!(t.get(RICH_TAB_CONTENT_PROFILE_GUID_KEY).and_then(|v| v.as_str()), Some("GUID-DEV"));
+        let read = read_rich_tab_content(&Value::Table(t)).expect("snapshot");
+        assert_eq!(read, snap);
     }
 }

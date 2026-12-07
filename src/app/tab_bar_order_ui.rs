@@ -186,7 +186,7 @@ impl App {
         let patterns = if show_on_tabs { self.status_patterns() } else { Vec::new() };
         let mut live_texts = Vec::with_capacity(self.tabs.len());
         let mut search_tabs = Vec::with_capacity(self.tabs.len());
-        for t in &self.tabs {
+        for (idx, t) in self.tabs.iter().enumerate() {
             let raw_title = crate::tab_layout::tab_title(
                 self.tmux_tab_label(t.focused()),
                 self.tab_title_text(t),
@@ -205,6 +205,16 @@ impl App {
             let mut texts = vec![title.clone()];
             if !subtitle.is_empty() {
                 texts.push(subtitle.clone());
+            }
+            if self.tab_content_config.enabled
+                && let Some(lines) = self.rich_tab_lines.get(idx)
+            {
+                for line in lines {
+                    let text = line.visible_text();
+                    if !text.trim().is_empty() {
+                        texts.push(text);
+                    }
+                }
             }
             let mut group_names = Vec::new();
             if let Some(g) = t.group.as_ref().filter(|g| !g.id.is_empty()) {

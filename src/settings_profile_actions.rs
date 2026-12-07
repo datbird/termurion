@@ -46,6 +46,15 @@ pub fn keys_for(category: &str, source_separate: bool) -> Vec<String> {
             keys.push(s.key.clone());
         }
     }
+    if category == "Window" {
+        for k in [
+            crate::tab_content::KEY_TAB_CONTENT_LAYOUT,
+            crate::tab_content::KEY_TAB_CONTENT_MAXIMUM_LINES,
+            crate::tab_content::KEY_TAB_CONTENT_LINES,
+        ] {
+            keys.push(k.to_string());
+        }
+    }
     keys
 }
 

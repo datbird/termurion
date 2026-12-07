@@ -396,8 +396,18 @@ pub struct CellLayout {
 
 /// Lays out one tab's inside.
 pub fn cell(input: &CellInput) -> CellLayout {
+    cell_with_accessory_y(input, None)
+}
+
+/// Lays out one tab's inside, optionally aligning accessories (`close`, `graphic`, `icon`,
+/// `indicator`, `counter`) around `accessory_mid_y` (the first rich line's center, relative to
+/// the cell's top) instead of the cell's vertical center.
+pub fn cell_with_accessory_y(input: &CellInput, accessory_mid_y: Option<f32>) -> CellLayout {
     let (x, w, h) = (input.x, input.width, input.height);
-    let centered = |size: f32| ((h - size) / 2.0).floor();
+    let centered = |size: f32| match accessory_mid_y {
+        Some(mid) => (mid - size / 2.0).floor(),
+        None => ((h - size) / 2.0).floor(),
+    };
     let mut label_x = x + CELL_MARGIN;
     let mut reserved = 0.0;
     let mut close = None;
@@ -419,11 +429,19 @@ pub fn cell(input: &CellInput) -> CellLayout {
         }
     }
     // `YS:932-941`: the icon picture 6 points in, centered, 16 square; a horizontal label keeps
-    // clear of it when truncated, a side bar's label starts after it.
-    let graphic = input.graphic.then(|| Rect { x: x + CELL_MARGIN, y: (h - ICON_WIDTH) / 2.0, w: ICON_WIDTH, h: ICON_WIDTH });
+    // clear of it when truncated, a side bar's label starts after it. In a vertical bar, a pinned
+    // tab shows its pin first and its graphic right after (`01aad9fa5`).
+    let graphic_x = if input.vertical && input.pinned { label_x } else { x + CELL_MARGIN };
+    let graphic_y = match accessory_mid_y {
+        Some(mid) => (mid - ICON_WIDTH / 2.0).floor(),
+        None => (h - ICON_WIDTH) / 2.0,
+    };
+    let graphic = input.graphic.then(|| Rect { x: graphic_x, y: graphic_y, w: ICON_WIDTH, h: ICON_WIDTH });
     if graphic.is_some() {
         let width = ICON_WIDTH + CELL_PADDING + 2.0;
-        if input.vertical {
+        if input.vertical && input.pinned {
+            label_x = graphic_x + width;
+        } else if input.vertical {
             label_x = label_x.max(x + width + CELL_PADDING);
         } else {
             reserved = f32::max(reserved, width);
@@ -1004,6 +1022,25 @@ pub struct SectionHeading {
     pub text_width: f32,
 }
 
+/// One laid-out visual row inside a rich tab content line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedRichRow {
+    pub rect: Rect,
+    pub runs: Vec<(Run, f32)>,
+}
+
+/// One laid-out rich tab content line inside a tab cell or collapsed Yosemite chip.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlacedRichLine {
+    pub scale: f32,
+    pub bold: bool,
+    pub italic: bool,
+    pub color: Option<[u8; 3]>,
+    pub dark_color: Option<[u8; 3]>,
+    pub secondary: bool,
+    pub rows: Vec<PlacedRichRow>,
+}
+
 /// Laid-out bar, in points from the bar's left, the scroll offset applied.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Bar {
@@ -1015,6 +1052,8 @@ pub struct Bar {
     pub subtitles: Vec<String>,
     /// Per cell, the texts measured.
     pub texts: Vec<CellText>,
+    /// Per cell, laid-out rich tab content lines (empty when rich content is off).
+    pub rich_cells: Vec<Vec<PlacedRichLine>>,
     /// Tabs in the overflow menu.
     pub hidden: Vec<usize>,
     pub add: Option<Rect>,
@@ -1031,6 +1070,10 @@ pub struct Bar {
     pub chips: Vec<(String, Rect)>,
     /// Per chip, its text.
     pub chip_texts: Vec<ChipText>,
+    /// Per chip, laid-out rich content lines on collapsed Yosemite-family chips.
+    pub rich_chips: Vec<Vec<PlacedRichLine>>,
+    /// Per chip, name band height in points when `rich_chips[k]` is non-empty.
+    pub chip_name_bands: Vec<f32>,
     /// A side bar: the tabs are rows and scroll down, not along.
     pub vertical: bool,
     /// Top accessory band height in points on a vertical bar (0 when absent).
@@ -1052,6 +1095,10 @@ pub struct Bar {
     /// Draw state, set by the app: the edge the bar sits on, so the line between the bar and
     /// the content is drawn on the content's side.
     pub position: crate::tab_position::TabPosition,
+    /// Normal header height in points when rich tab content is active (0.0 when off).
+    pub rich_header_height: f32,
+    /// Font line height factor (`line_height_px / font_px`).
+    pub line_factor: f32,
 }
 
 /// The tab bar's settings (`RTV:1984-1990`, `PT:10112-10124`).
@@ -1093,6 +1140,25 @@ pub struct BarProbe<'a> {
     pub display_order: &'a [usize],
     pub tab_sections: &'a [Option<usize>],
     pub sections: &'a [crate::tab_bar_order::OrderSection],
+    pub tab_rich_lines: &'a [Vec<crate::tab_content::RichLine>],
+    pub chip_rich_lines: &'a [(String, Vec<crate::tab_content::RichLine>)],
+    pub rich_header_height: f32,
+    pub line_factor: f32,
+}
+
+impl BarProbe<'static> {
+    pub const EMPTY: Self = Self {
+        multi_selected: &[],
+        search_query: "",
+        order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+        display_order: &[],
+        tab_sections: &[],
+        sections: &[],
+        tab_rich_lines: &[],
+        chip_rich_lines: &[],
+        rich_header_height: 0.0,
+        line_factor: crate::tab_content::DEFAULT_LINE_FACTOR,
+    };
 }
 
 /// Cache key for laid-out tab-bar geometry so steady terminal output reuses the built `Bar`.
@@ -1111,6 +1177,10 @@ pub struct BarCacheKey {
     pub display_order: Vec<usize>,
     pub tab_sections: Vec<Option<usize>>,
     pub sections: Vec<crate::tab_bar_order::OrderSection>,
+    pub tab_rich_lines: Vec<Vec<crate::tab_content::RichLine>>,
+    pub chip_rich_lines: Vec<(String, Vec<crate::tab_content::RichLine>)>,
+    pub rich_header_height: f32,
+    pub line_factor: f32,
     pub area_w: f32,
     pub area_h: f32,
     pub offset: f32,
@@ -1134,6 +1204,10 @@ impl BarCacheKey {
             && self.display_order.as_slice() == p.display_order
             && self.tab_sections.as_slice() == p.tab_sections
             && self.sections.as_slice() == p.sections
+            && self.tab_rich_lines.as_slice() == p.tab_rich_lines
+            && self.chip_rich_lines.as_slice() == p.chip_rich_lines
+            && self.rich_header_height == p.rich_header_height
+            && self.line_factor == p.line_factor
             && self.area_w == other.area_w
             && self.area_h == other.area_h
             && self.offset == other.offset
@@ -1151,6 +1225,10 @@ impl BarCacheKey {
             display_order: other.display_order.as_slice(),
             tab_sections: other.tab_sections.as_slice(),
             sections: other.sections.as_slice(),
+            tab_rich_lines: other.tab_rich_lines.as_slice(),
+            chip_rich_lines: other.chip_rich_lines.as_slice(),
+            rich_header_height: other.rich_header_height,
+            line_factor: other.line_factor,
         };
         self.matches_with_probe(other, &probe)
     }
@@ -1198,6 +1276,10 @@ impl BarCache {
                         display_order: key.display_order.as_slice(),
                         tab_sections: key.tab_sections.as_slice(),
                         sections: key.sections.as_slice(),
+                        tab_rich_lines: key.tab_rich_lines.as_slice(),
+                        chip_rich_lines: key.chip_rich_lines.as_slice(),
+                        rich_header_height: key.rich_header_height,
+                        line_factor: key.line_factor,
                     };
                     cached_key.matches_with_probe(&key, &p)
                 }
@@ -1213,9 +1295,19 @@ impl BarCache {
             key.display_order = p.display_order.to_vec();
             key.tab_sections = p.tab_sections.to_vec();
             key.sections = p.sections.to_vec();
+            key.tab_rich_lines = p.tab_rich_lines.to_vec();
+            key.chip_rich_lines = p.chip_rich_lines.to_vec();
+            key.rich_header_height = p.rich_header_height;
+            key.line_factor = p.line_factor;
         } else if let Some(multi) = multi_override {
             key.multi_selected = multi.to_vec();
         }
+        let rich = RichOptions {
+            tab_lines: &key.tab_rich_lines,
+            chip_lines: &key.chip_rich_lines,
+            header_height: key.rich_header_height,
+            line_factor: if key.line_factor > 0.0 { key.line_factor } else { crate::tab_content::DEFAULT_LINE_FACTOR },
+        };
         let bar = if key.vertical {
             let opts = VerticalOptions {
                 top_band: key.top_band,
@@ -1225,9 +1317,9 @@ impl BarCache {
                 tab_sections: &key.tab_sections,
                 sections: &key.sections,
             };
-            build_vertical_with(&key.inputs, key.area_w / key.scale, key.area_h / key.scale, key.offset, key.hovered, &key.settings, &opts, measure)
+            build_vertical_with_rich(&key.inputs, key.area_w / key.scale, key.area_h / key.scale, key.offset, key.hovered, &key.settings, &opts, &rich, measure)
         } else {
-            build(&key.inputs, key.active, key.area_w / key.scale, key.offset, key.hovered, &key.settings, measure)
+            build_with_rich(&key.inputs, key.active, key.area_w / key.scale, key.offset, key.hovered, &key.settings, &rich, measure)
         };
         self.builds += 1;
         *slot = Some((key, bar.clone()));
@@ -1473,27 +1565,231 @@ fn split_subtitle_for_search(
     out
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RichOptions<'a> {
+    pub tab_lines: &'a [Vec<crate::tab_content::RichLine>],
+    pub chip_lines: &'a [(String, Vec<crate::tab_content::RichLine>)],
+    pub header_height: f32,
+    pub line_factor: f32,
+}
+
+impl<'a> RichOptions<'a> {
+    fn line_factor(&self) -> f32 {
+        if self.line_factor > 0.0 { self.line_factor } else { crate::tab_content::DEFAULT_LINE_FACTOR }
+    }
+
+    fn tab_lines_for(&self, i: usize) -> &'a [crate::tab_content::RichLine] {
+        self.tab_lines.get(i).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    fn chip_lines_for(&self, id: &str) -> &'a [crate::tab_content::RichLine] {
+        self.chip_lines
+            .iter()
+            .find(|(cid, _)| cid == id)
+            .map(|(_, lines)| lines.as_slice())
+            .unwrap_or(&[])
+    }
+}
+
+fn cut_runs_middle(runs: &[Run], truncated: &str) -> Vec<Run> {
+    if truncated.is_empty() {
+        return Vec::new();
+    }
+    type Look = ([bool; 3], Option<[u8; 3]>);
+    let styled: Vec<(char, Look)> = runs.iter().flat_map(|r| r.text.chars().map(move |c| (c, r.look()))).collect();
+    let plain: String = styled.iter().map(|(c, _)| c).collect();
+    if plain == truncated {
+        return runs.to_vec();
+    }
+    let Some(dot_idx) = truncated.chars().position(|c| c == '\u{2026}') else {
+        return cut_runs(runs, truncated, Truncation::Tail);
+    };
+    let total_t = truncated.chars().count();
+    let suffix_len = total_t.saturating_sub(dot_idx + 1);
+    let prefix_len = dot_idx.min(styled.len());
+    let suffix_start = styled.len().saturating_sub(suffix_len);
+    let mut chars: Vec<(char, Look)> = Vec::with_capacity(total_t);
+    chars.extend_from_slice(&styled[..prefix_len]);
+    let dot_look = chars
+        .last()
+        .or_else(|| styled.get(suffix_start))
+        .map_or(([false; 3], None), |s| s.1);
+    chars.push(('\u{2026}', dot_look));
+    chars.extend_from_slice(&styled[suffix_start..]);
+    let mut out: Vec<Run> = Vec::new();
+    for (c, (st, color)) in chars {
+        match out.last_mut() {
+            Some(r) if r.look() == (st, color) => r.text.push(c),
+            _ => out.push(Run { text: c.to_string(), bold: st[0], italic: st[1], underline: st[2], color, highlight: false }),
+        }
+    }
+    out
+}
+
+fn slice_runs_for_rows(runs: &[Run], wrapped_rows: &[String], fallback_bold: bool, fallback_italic: bool) -> Vec<Vec<Run>> {
+    type Look = ([bool; 3], Option<[u8; 3]>);
+    let styled: Vec<(char, Look)> = runs.iter().flat_map(|r| r.text.chars().map(move |c| (c, r.look()))).collect();
+    let mut cursor = 0usize;
+    let default_look: Look = ([fallback_bold, fallback_italic, false], None);
+    wrapped_rows
+        .iter()
+        .map(|row| {
+            let mut out: Vec<Run> = Vec::new();
+            for ch in row.chars() {
+                let look = if ch == '\u{2026}' && styled.get(cursor).is_some_and(|(sc, _)| *sc != ch) {
+                    styled.get(cursor.saturating_sub(1)).map_or(default_look, |s| s.1)
+                } else {
+                    while cursor < styled.len() && styled[cursor].0 != ch && styled[cursor].0.is_whitespace() && ch.is_whitespace() {
+                        cursor += 1;
+                    }
+                    if let Some(pos) = styled[cursor..].iter().position(|(sc, _)| *sc == ch) {
+                        cursor += pos + 1;
+                        styled[cursor - 1].1
+                    } else {
+                        styled.get(cursor.saturating_sub(1)).map_or(default_look, |s| s.1)
+                    }
+                };
+                match out.last_mut() {
+                    Some(r) if r.look() == look => r.text.push(ch),
+                    _ => out.push(Run {
+                        text: ch.to_string(),
+                        bold: look.0[0],
+                        italic: look.0[1],
+                        underline: look.0[2],
+                        color: look.1,
+                        highlight: false,
+                    }),
+                }
+            }
+            out
+        })
+        .collect()
+}
+
+fn place_rich_lines(
+    lines: &[crate::tab_content::RichLine],
+    rect: Rect,
+    base_font: f32,
+    line_factor: f32,
+    search_query: &str,
+    measure: &dyn Fn(&str, f32, bool) -> f32,
+) -> Vec<PlacedRichLine> {
+    let rects = crate::tab_content::layout_lines(lines, rect, base_font, line_factor);
+    lines
+        .iter()
+        .zip(rects)
+        .map(|(line, maybe_r)| {
+            let Some(r) = maybe_r else {
+                return PlacedRichLine {
+                    scale: line.scale,
+                    bold: line.bold,
+                    italic: line.italic,
+                    color: line.color,
+                    dark_color: line.dark_color,
+                    secondary: line.secondary,
+                    rows: Vec::new(),
+                };
+            };
+            let pt = crate::tab_content::line_font_size(base_font, line.scale);
+            let styled = line.styled_runs(&line.text);
+            let plain: String = styled.iter().map(|run| run.text.as_str()).collect();
+            let single_h = crate::tab_content::single_line_height(line.scale, base_font, line_factor);
+            let row_runs_list: Vec<(Rect, Vec<Run>)> = if line.maximum_lines <= 1 {
+                let trunc = crate::tab_content::truncate_line(&plain, r.w, line.truncation, &|t| measure(t, pt, line.bold));
+                let cut = match line.truncation {
+                    crate::tab_content::Truncation::End => cut_runs(&styled, &trunc, Truncation::Tail),
+                    crate::tab_content::Truncation::Start => cut_runs(&styled, &trunc, Truncation::Head),
+                    crate::tab_content::Truncation::Middle => cut_runs_middle(&styled, &trunc),
+                };
+                vec![(r, cut)]
+            } else {
+                let fit_rows = ((r.h / single_h).round() as usize).max(1);
+                let wrapped = crate::tab_content::wrap_plain_rows(&plain, r.w, fit_rows, &|t| measure(t, pt, line.bold));
+                let sliced = slice_runs_for_rows(&styled, &wrapped, line.bold, line.italic);
+                sliced
+                    .into_iter()
+                    .enumerate()
+                    .map(|(row_idx, runs)| {
+                        (Rect { x: r.x, y: r.y + row_idx as f32 * single_h, w: r.w, h: single_h }, runs)
+                    })
+                    .collect()
+            };
+            let rows = row_runs_list
+                .into_iter()
+                .map(|(row_rect, runs)| {
+                    let measured: Vec<(Run, f32)> = runs
+                        .into_iter()
+                        .map(|run| {
+                            let w = measure(&run.text, pt, run.bold);
+                            (run, w)
+                        })
+                        .collect();
+                    let highlighted = split_runs_for_search(measured, search_query, pt, measure);
+                    PlacedRichRow { rect: row_rect, runs: highlighted }
+                })
+                .collect();
+            PlacedRichLine {
+                scale: line.scale,
+                bold: line.bold,
+                italic: line.italic,
+                color: line.color,
+                dark_color: line.dark_color,
+                secondary: line.secondary,
+                rows,
+            }
+        })
+        .collect()
+}
+
 /// Lays out the tab `i` in the cell `rect` (points, the bar's coordinates; the inside's y is
 /// from the cell's top) and adds it to `bar`.
 #[allow(clippy::too_many_arguments)]
-fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &Settings, x: &Texts, measure: &dyn Fn(&str, f32, bool) -> f32, first_char_pins: bool, search_query: &str) {
+fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &Settings, x: &Texts, rich_lines: &[crate::tab_content::RichLine], line_factor: f32, measure: &dyn Fn(&str, f32, bool) -> f32, first_char_pins: bool, search_query: &str) {
     let (font, sub_font, how) = (s.font, subtitle_size(s.font), x.how);
-    let mut layout = cell(&CellInput {
-        x: rect.x,
-        width: rect.w,
-        height: rect.h,
-        close_buttons: s.close_buttons,
-        close_always: s.close_always,
-        hovered,
-        counter: x.counters[i].as_ref().map(|c| counter_width(c.1)),
-        icon: t.icon,
-        indicator: !s.hide_activity && t.processing,
-        title_width: x.widths[i],
-        min_label: s.min_label,
-        pinned: t.pinned,
-        graphic: t.graphic,
-        vertical: bar.vertical,
+    let compact_pinned = t.pinned && !bar.vertical;
+    let use_rich = !compact_pinned && !rich_lines.is_empty();
+    let accessory_mid_y = use_rich.then(|| {
+        crate::tab_content::first_line_mid_y(rich_lines, Rect { x: 0.0, y: 0.0, w: rect.w, h: rect.h }, font, line_factor)
     });
+    let mut layout = cell_with_accessory_y(
+        &CellInput {
+            x: rect.x,
+            width: rect.w,
+            height: rect.h,
+            close_buttons: s.close_buttons,
+            close_always: s.close_always,
+            hovered,
+            counter: x.counters[i].as_ref().map(|c| counter_width(c.1)),
+            icon: t.icon,
+            indicator: !s.hide_activity && t.processing,
+            title_width: if use_rich {
+                crate::tab_content::preferred_width(rich_lines, font, measure)
+            } else {
+                x.widths[i]
+            },
+            min_label: s.min_label,
+            pinned: t.pinned,
+            graphic: t.graphic,
+            vertical: bar.vertical,
+        },
+        accessory_mid_y,
+    );
+    if use_rich {
+        let shift = if layout.truncate { 0.0 } else { layout.reserved };
+        let rich_rect = Rect {
+            x: layout.label.x + shift,
+            y: 0.0,
+            w: (layout.label.w - shift).max(0.0),
+            h: rect.h,
+        };
+        let placed_rich = place_rich_lines(rich_lines, rich_rect, font, line_factor, search_query, measure);
+        while bar.rich_cells.len() < bar.cells.len() {
+            bar.rich_cells.push(Vec::new());
+        }
+        bar.rich_cells.push(placed_rich);
+    } else if !bar.rich_cells.is_empty() {
+        bar.rich_cells.push(Vec::new());
+    }
     // A horizontal pinned tab's character is drawn whole and left-aligned (`YS:1018-1027`).
     let first_char = t.pinned && first_char_pins;
     layout.truncate |= first_char;
@@ -1507,8 +1803,9 @@ fn place(bar: &mut Bar, i: usize, rect: Rect, t: &TabInput, hovered: bool, s: &S
     } else {
         (layout.label.x, layout.label.w)
     };
-    // `YS:1044`: no subtitle on a pinned tab.
-    let (subtitle, sub_w, sub_label, sub_truncate) = if !t.pinned && shows_subtitle(rect.h, &t.subtitle) {
+    // `YS:1044`: no subtitle on a horizontal pinned tab; a vertical pinned tab keeps it (`01aad9fa5`).
+    let compact_pinned = t.pinned && !bar.vertical;
+    let (subtitle, sub_w, sub_label, sub_truncate) = if !compact_pinned && shows_subtitle(rect.h, &t.subtitle) {
         let whole = measure(&t.subtitle, sub_font, false);
         let cut = bar.vertical || (full_w - whole) / 2.0 < layout.reserved;
         let label = if cut {
@@ -1559,27 +1856,34 @@ fn chip_label(name: &str, collapsed: bool, count: usize) -> String {
     }
 }
 
-fn chip_slot_width(name: &str, collapsed: bool, count: usize, nested: bool, minimal: bool, has_attention: bool, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
+fn chip_slot_width(name: &str, collapsed: bool, count: usize, nested: bool, minimal: bool, has_attention: bool, chip_lines: &[crate::tab_content::RichLine], font: f32, measure: &dyn Fn(&str, f32, bool) -> f32) -> f32 {
     if minimal {
         crate::scene::minimal_chip_width_with_attention(name, collapsed, count, has_attention, measure)
     } else {
         let att = if collapsed && has_attention { crate::scene::GROUP_COLLAPSED_ATTENTION } else { 0.0 };
-        crate::scene::squared_chip_width(measure(&chip_label(name, collapsed, count), crate::scene::GROUP_NAME_PT, true), collapsed, nested) + att
+        let base = crate::scene::squared_chip_width(measure(&chip_label(name, collapsed, count), crate::scene::GROUP_NAME_PT, true), collapsed, nested) + att;
+        if collapsed && !chip_lines.is_empty() {
+            base.max(2.0 * crate::scene::GROUP_NAME_PAD + crate::tab_content::preferred_width(chip_lines, font, measure))
+        } else {
+            base
+        }
     }
 }
 
 /// The places in order: each tab, a chip before the first tab of each run
 /// (`PSM cellsByInsertingTabGroupChipsInto:` / `PSMAppendChipsForPath`).
-fn slots(tabs: &[TabInput], minimal: bool, measure: &dyn Fn(&str, f32, bool) -> f32) -> Vec<Slot> {
+fn slots(tabs: &[TabInput], minimal: bool, rich: &RichOptions<'_>, font: f32, measure: &dyn Fn(&str, f32, bool) -> f32) -> Vec<Slot> {
     let mut out = Vec::with_capacity(tabs.len());
     for (i, t) in tabs.iter().enumerate() {
         if let Some(g) = t.group.as_ref() {
             if let Some(p) = g.parent.as_ref().filter(|p| p.first) {
-                let width = chip_slot_width(&p.name, p.collapsed, p.count, false, minimal, p.attention.is_some(), measure);
+                let lines = rich.chip_lines_for(&p.id);
+                let width = chip_slot_width(&p.name, p.collapsed, p.count, false, minimal, p.attention.is_some(), lines, font, measure);
                 out.push(Slot::Chip { tab: i, parent: true, width });
             }
             if g.first && !g.parent.as_ref().is_some_and(|p| p.collapsed) {
-                let width = chip_slot_width(&g.name, g.collapsed, g.count, g.parent.is_some(), minimal, g.attention.is_some(), measure);
+                let lines = rich.chip_lines_for(&g.id);
+                let width = chip_slot_width(&g.name, g.collapsed, g.count, g.parent.is_some(), minimal, g.attention.is_some(), lines, font, measure);
                 out.push(Slot::Chip { tab: i, parent: false, width });
             }
         }
@@ -1625,7 +1929,8 @@ fn run_of(tabs: &[TabInput], first: usize, parent: bool) -> std::ops::Range<usiz
 }
 
 /// Adds the chip before tab `first` at `rect`, its label cut to `room` points.
-fn place_chip(bar: &mut Bar, tabs: &[TabInput], first: usize, parent: bool, rect: Rect, room: f32, measure: &dyn Fn(&str, f32, bool) -> f32) {
+#[allow(clippy::too_many_arguments)]
+fn place_chip(bar: &mut Bar, tabs: &[TabInput], first: usize, parent: bool, rect: Rect, room: f32, minimal: bool, rich: &RichOptions<'_>, measure: &dyn Fn(&str, f32, bool) -> f32) {
     let Some(g) = tabs[first].group.as_ref() else { return };
     let (id, name, color, collapsed, count, parent_id, attention) = if parent {
         let Some(p) = g.parent.as_ref() else { return };
@@ -1637,6 +1942,41 @@ fn place_chip(bar: &mut Bar, tabs: &[TabInput], first: usize, parent: bool, rect
     let label = truncate(&chip_label(name, collapsed, count), room.max(0.0), Truncation::Tail, &|t| measure(t, pt, true));
     let label_width = measure(&label, pt, true);
     let name_width = if name.is_empty() { 0.0 } else { measure(name, crate::scene::MIN_GROUP_FONT_PT, true) };
+    let chip_lines = rich.chip_lines_for(id);
+    if !minimal && collapsed && !chip_lines.is_empty() {
+        let lf = rich.line_factor();
+        let text_h = (pt * lf).ceil();
+        let preferred = if bar.vertical && rich.header_height > 0.0 {
+            rich.header_height
+        } else {
+            text_h + 2.0 * crate::tab_content::COLLAPSED_NAME_BAND_PAD
+        };
+        let band_h = crate::tab_content::name_band_height(
+            preferred,
+            text_h,
+            rect.h,
+            chip_lines,
+            bar.font,
+            lf,
+            crate::tab_content::COLLAPSED_NAME_BAND_PAD,
+        );
+        let lines_rect = Rect {
+            x: rect.x + crate::scene::GROUP_NAME_PAD,
+            y: band_h,
+            w: (rect.w - 2.0 * crate::scene::GROUP_NAME_PAD).max(0.0),
+            h: (rect.h - band_h - crate::tab_content::COLLAPSED_NAME_BAND_PAD).max(0.0),
+        };
+        let placed = place_rich_lines(chip_lines, lines_rect, bar.font, lf, "", measure);
+        while bar.rich_chips.len() < bar.chips.len() {
+            bar.rich_chips.push(Vec::new());
+            bar.chip_name_bands.push(0.0);
+        }
+        bar.rich_chips.push(placed);
+        bar.chip_name_bands.push(band_h);
+    } else if !bar.rich_chips.is_empty() {
+        bar.rich_chips.push(Vec::new());
+        bar.chip_name_bands.push(0.0);
+    }
     bar.chips.push((id.clone(), rect));
     bar.chip_texts.push(ChipText {
         run: run_of(tabs, first, parent),
@@ -1727,19 +2067,41 @@ fn chip_widths(slots: &[Slot], tabs: &[TabInput], desired: &[f32], bar_width: f3
 /// group's tabs; a tab hidden in a collapsed group has no cell.
 pub fn build(
     tabs: &[TabInput],
-    _active: usize,
+    active: usize,
     bar_width: f32,
     offset: f32,
     hovered: Option<usize>,
     s: &Settings,
     measure: &dyn Fn(&str, f32, bool) -> f32,
 ) -> Bar {
+    build_with_rich(tabs, active, bar_width, offset, hovered, s, &RichOptions::default(), measure)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_with_rich(
+    tabs: &[TabInput],
+    _active: usize,
+    bar_width: f32,
+    offset: f32,
+    hovered: Option<usize>,
+    s: &Settings,
+    rich: &RichOptions<'_>,
+    measure: &dyn Fn(&str, f32, bool) -> f32,
+) -> Bar {
     let n = tabs.len();
     let x = texts(tabs, s, measure, true);
     let desired: Vec<f32> = (0..n)
-        .map(|i| desired_width(x.widths[i], tabs[i].icon, x.counters[i].as_ref().map(|c| counter_width(c.1)), !s.hide_activity && tabs[i].processing))
+        .map(|i| {
+            let lines = rich.tab_lines_for(i);
+            let title_w = if !tabs[i].pinned && !lines.is_empty() {
+                crate::tab_content::preferred_width(lines, s.font, measure)
+            } else {
+                x.widths[i]
+            };
+            desired_width(title_w, tabs[i].icon, x.counters[i].as_ref().map(|c| counter_width(c.1)), !s.hide_activity && tabs[i].processing)
+        })
         .collect();
-    let slots = slots(tabs, s.minimal, measure);
+    let slots = slots(tabs, s.minimal, rich, s.font, measure);
     let laid = if slots.len() > n {
         chip_widths(&slots, tabs, &desired, bar_width, &s.prefs, s.pinned_width)
     } else {
@@ -1747,7 +2109,16 @@ pub fn build(
         let pinned: Vec<bool> = tabs.iter().map(|t| t.pinned).collect();
         widths(&desired, &pinned, s.pinned_width, bar_width, &s.prefs, 2.0)
     };
-    let mut bar = Bar { content: laid.content, height: s.height, width: bar_width, font: s.font, ..Bar::default() };
+    let lf = rich.line_factor();
+    let mut bar = Bar {
+        content: laid.content,
+        height: s.height,
+        width: bar_width,
+        font: s.font,
+        rich_header_height: rich.header_height,
+        line_factor: lf,
+        ..Bar::default()
+    };
     let mut left = -offset;
     for (k, &w) in laid.widths.iter().enumerate() {
         match slots[k] {
@@ -1762,10 +2133,10 @@ pub fn build(
                 let chevron = if collapsed { crate::scene::GROUP_CHEVRON } else { 0.0 };
                 let att = if collapsed && has_att { crate::scene::GROUP_COLLAPSED_ATTENTION } else { 0.0 };
                 let room = w - 2.0 * crate::scene::GROUP_NAME_PAD - chevron - att;
-                place_chip(&mut bar, tabs, first, parent, Rect { x: left, y: 0.0, w, h: s.height }, room, measure);
+                place_chip(&mut bar, tabs, first, parent, Rect { x: left, y: 0.0, w, h: s.height }, room, s.minimal, rich, measure);
             }
             Slot::Tab(i) if tabs[i].hidden => {}
-            Slot::Tab(i) => place(&mut bar, i, Rect { x: left, y: 0.0, w, h: s.height }, &tabs[i], hovered == Some(i), s, &x, measure, true, ""),
+            Slot::Tab(i) => place(&mut bar, i, Rect { x: left, y: 0.0, w, h: s.height }, &tabs[i], hovered == Some(i), s, &x, rich.tab_lines_for(i), lf, measure, true, ""),
         }
         left += w;
     }
@@ -1810,6 +2181,12 @@ fn drop_undrawn_chips(bar: &mut Bar) {
     bar.chips.retain(|_| *k.next().unwrap_or(&true));
     let mut k = keep.iter();
     bar.chip_texts.retain(|_| *k.next().unwrap_or(&true));
+    if !bar.rich_chips.is_empty() {
+        let mut k = keep.iter();
+        bar.rich_chips.retain(|_| *k.next().unwrap_or(&true));
+        let mut k = keep.iter();
+        bar.chip_name_bands.retain(|_| *k.next().unwrap_or(&true));
+    }
 }
 
 /// Options for vertical tab bar layout with top accessory band, search, and sort order.
@@ -1856,10 +2233,25 @@ pub fn build_vertical_with(
     opts: &VerticalOptions<'_>,
     measure: &dyn Fn(&str, f32, bool) -> f32,
 ) -> Bar {
+    build_vertical_with_rich(tabs, bar_width, bar_height, offset, hovered, s, opts, &RichOptions::default(), measure)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_vertical_with_rich(
+    tabs: &[TabInput],
+    bar_width: f32,
+    bar_height: f32,
+    offset: f32,
+    hovered: Option<usize>,
+    s: &Settings,
+    opts: &VerticalOptions<'_>,
+    rich: &RichOptions<'_>,
+    measure: &dyn Fn(&str, f32, bool) -> f32,
+) -> Bar {
     let x = texts(tabs, s, measure, false);
     let mut vslots: Vec<VerticalSlot> = Vec::new();
     if opts.order_mode == crate::tab_bar_order::TabBarOrder::Manual {
-        for sl in slots(tabs, s.minimal, measure) {
+        for sl in slots(tabs, s.minimal, rich, s.font, measure) {
             match sl {
                 Slot::Chip { tab, parent, .. } => vslots.push(VerticalSlot::Chip { tab, parent }),
                 Slot::Tab(i) => vslots.push(VerticalSlot::Tab(i)),
@@ -1891,12 +2283,35 @@ pub fn build_vertical_with(
         }
     }
     let row = s.height;
+    let lf = rich.line_factor();
     let heading_lh = section_heading_line_height(s.font);
     let heading_h = heading_lh + 10.0;
+    let chip_height = |first: usize, parent: bool| -> f32 {
+        let header_h = if rich.header_height > 0.0 { rich.header_height } else { row };
+        let (id, collapsed) = if parent {
+            tabs[first]
+                .group
+                .as_ref()
+                .and_then(|g| g.parent.as_ref())
+                .map_or(("", false), |p| (p.id.as_str(), p.collapsed))
+        } else {
+            tabs[first].group.as_ref().map_or(("", false), |g| (g.id.as_str(), g.collapsed))
+        };
+        if !collapsed || s.minimal {
+            return header_h;
+        }
+        let chip_lines = rich.chip_lines_for(id);
+        if chip_lines.is_empty() {
+            return header_h;
+        }
+        let content_h = crate::tab_content::content_height(chip_lines, s.font, lf);
+        row.max((header_h + content_h + crate::tab_content::COLLAPSED_NAME_BAND_PAD).ceil())
+    };
     let height = |sl: &VerticalSlot| match *sl {
         VerticalSlot::Tab(i) if tabs[i].hidden => 0.0,
         VerticalSlot::Section(_) => heading_h,
-        _ => row,
+        VerticalSlot::Chip { tab: first, parent } => chip_height(first, parent),
+        VerticalSlot::Tab(_) => row,
     };
     let top_band = opts.top_band.max(0.0);
     let tabs_h = (bar_height - top_band).max(0.0);
@@ -1910,6 +2325,8 @@ pub fn build_vertical_with(
         search_query: opts.search_query.to_string(),
         search_text_width,
         order_mode: opts.order_mode,
+        rich_header_height: rich.header_height,
+        line_factor: lf,
         ..Bar::default()
     };
     let mut tops: Vec<f32> = Vec::with_capacity(vslots.len());
@@ -1934,11 +2351,13 @@ pub fn build_vertical_with(
                 y += h;
                 continue;
             }
-            if !tops.is_empty() && bar_height - y < h {
+            while !tops.is_empty() && bar_height - y < row {
                 while !tops.is_empty() && matches!(vslots[tops.len() - 1], VerticalSlot::Tab(i) if tabs[i].hidden) {
                     tops.pop();
                 }
-                tops.pop();
+                if let Some(popped_top) = tops.pop() {
+                    y = popped_top;
+                }
             }
             break;
         }
@@ -1948,7 +2367,8 @@ pub fn build_vertical_with(
     for (k, &top) in tops.iter().enumerate() {
         match vslots[k] {
             VerticalSlot::Chip { tab: first, parent } => {
-                let rect = Rect { x: 0.0, y: top, w: bar_width, h: row };
+                let h = height(&vslots[k]);
+                let rect = Rect { x: 0.0, y: top, w: bar_width, h };
                 let (collapsed, has_att) = if parent {
                     tabs[first].group.as_ref().and_then(|g| g.parent.as_ref()).map_or((false, false), |p| (p.collapsed, p.attention.is_some()))
                 } else {
@@ -1956,7 +2376,7 @@ pub fn build_vertical_with(
                 };
                 let chevron = if collapsed { crate::scene::GROUP_CHEVRON } else { 0.0 };
                 let att = if collapsed && has_att { crate::scene::GROUP_COLLAPSED_ATTENTION } else { 0.0 };
-                place_chip(&mut bar, tabs, first, parent, rect, name_room - chevron - att, measure);
+                place_chip(&mut bar, tabs, first, parent, rect, name_room - chevron - att, s.minimal, rich, measure);
             }
             VerticalSlot::Section(s_idx) => {
                 if let Some(sec) = opts.sections.get(s_idx) {
@@ -1986,7 +2406,7 @@ pub fn build_vertical_with(
                 } else {
                     Rect { x: 0.0, y: top, w: bar_width, h: row }
                 };
-                place(&mut bar, i, rect, &tabs[i], hovered == Some(i), s, &x, measure, false, opts.search_query);
+                place(&mut bar, i, rect, &tabs[i], hovered == Some(i), s, &x, rich.tab_lines_for(i), lf, measure, false, opts.search_query);
             }
         }
     }
@@ -2993,6 +3413,10 @@ mod tests {
             display_order: Vec::new(),
             tab_sections: Vec::new(),
             sections: Vec::new(),
+            tab_rich_lines: Vec::new(),
+            chip_rich_lines: Vec::new(),
+            rich_header_height: 0.0,
+            line_factor: crate::tab_content::DEFAULT_LINE_FACTOR,
             area_w,
             area_h: 24.0,
             offset,
@@ -3129,6 +3553,10 @@ mod tests {
             display_order: Vec::new(),
             tab_sections: Vec::new(),
             sections: Vec::new(),
+            tab_rich_lines: Vec::new(),
+            chip_rich_lines: Vec::new(),
+            rich_header_height: 0.0,
+            line_factor: crate::tab_content::DEFAULT_LINE_FACTOR,
             area_w: 180.0,
             area_h: 240.0,
             offset: 0.0,
@@ -3153,6 +3581,7 @@ mod tests {
             display_order: &[],
             tab_sections: &[],
             sections: &[],
+            ..BarProbe::EMPTY
         };
         cache.get_or_build_with_probe(make_key(), p0, &measure);
         assert_eq!(cache.builds(), 1);
@@ -3187,6 +3616,7 @@ mod tests {
             display_order: &order,
             tab_sections: &tab_secs,
             sections: &secs,
+            ..BarProbe::EMPTY
         };
         let b_sorted = cache.get_or_build_with_probe(make_key(), p_sorted, &measure);
         assert_eq!(cache.builds(), 3);
@@ -3199,5 +3629,99 @@ mod tests {
         let (_, sf, _, ob) = accessory_rects(180.0, TOP_ACCESSORY_BAND_HEIGHT).unwrap();
         assert_eq!(hit(&b_sorted, 0.0, sf.x + 4.0, sf.y + 4.0), Some(Hit::SearchField));
         assert_eq!(hit(&b_sorted, 0.0, ob.x + 4.0, ob.y + 4.0), Some(Hit::OrderButton));
+    }
+
+    #[test]
+    fn vertical_pinned_tab_keeps_title_visible() {
+        let tabs = [
+            TabInput { pinned: true, graphic: true, subtitle: "sub".into(), ..input("pinned-tab", 1) },
+            input("regular", 2),
+        ];
+        let tall = Settings { height: 32.0, ..defaults() };
+        let vbar = build_vertical(&tabs, 180.0, 200.0, 0.0, None, &tall, &six_per_char);
+        assert_eq!(vbar.titles[0], "pinned-tab");
+        assert_eq!(vbar.subtitles[0], "sub");
+        // Pin at left margin, graphic after pin, label after graphic.
+        let g = vbar.cells[0].1.graphic.expect("graphic rect");
+        assert_eq!(g.x, CELL_MARGIN + CLOSE_SIZE + CELL_PADDING);
+        assert!(vbar.cells[0].1.label.x >= g.x + ICON_WIDTH);
+        // Horizontal pinned tab stays compact.
+        let hbar = build(&tabs, 0, 400.0, 0.0, None, &tall, &six_per_char);
+        assert_eq!(hbar.titles[0], "p");
+        assert!(hbar.subtitles[0].is_empty());
+    }
+
+    #[test]
+    fn bar_cache_invalidates_on_rich_content_changes() {
+        use crate::tab_content::{RichLine, Truncation};
+
+        let mut cache = BarCache::default();
+        let make_key = || BarCacheKey {
+            inputs: vec![input("alpha", 1), input("beta", 2)],
+            settings: Settings { height: 52.0, ..defaults() },
+            vertical: true,
+            top_band: 0.0,
+            scale: 1.0,
+            active: 0,
+            hovered: None,
+            multi_selected: Vec::new(),
+            search_query: String::new(),
+            order_mode: crate::tab_bar_order::TabBarOrder::Manual,
+            display_order: Vec::new(),
+            tab_sections: Vec::new(),
+            sections: Vec::new(),
+            tab_rich_lines: Vec::new(),
+            chip_rich_lines: Vec::new(),
+            rich_header_height: 0.0,
+            line_factor: crate::tab_content::DEFAULT_LINE_FACTOR,
+            area_w: 180.0,
+            area_h: 240.0,
+            offset: 0.0,
+            has_gpu: false,
+            font_sig: String::new(),
+            font_px: 0.0,
+        };
+        let mk_line = |text: &str| RichLine {
+            text: text.into(),
+            scale: 1.0,
+            bold: false,
+            italic: false,
+            color: None,
+            dark_color: None,
+            secondary: false,
+            truncation: Truncation::End,
+            collapses_when_empty: false,
+            maximum_lines: 1,
+            html: false,
+            spacing_after: 0.0,
+            uses_markup_colors: true,
+        };
+        let lines_a = vec![vec![mk_line("one")], vec![mk_line("two")]];
+        let lines_b = vec![vec![mk_line("one-edited")], vec![mk_line("two")]];
+        let p_a = BarProbe {
+            tab_rich_lines: &lines_a,
+            rich_header_height: 24.0,
+            ..BarProbe::EMPTY
+        };
+        let p_b = BarProbe {
+            tab_rich_lines: &lines_b,
+            rich_header_height: 24.0,
+            ..BarProbe::EMPTY
+        };
+        let measure = |t: &str, _pt: f32, _b: bool| t.chars().count() as f32 * 6.0;
+        let bar_a = cache.get_or_build_with_probe(make_key(), p_a, &measure);
+        assert_eq!(cache.builds(), 1);
+        assert_eq!(bar_a.rich_cells[0][0].rows[0].runs[0].0.text, "one");
+
+        let key_hit = make_key();
+        let (matched, allocs) = crate::render_fx::counting::count(|| {
+            cache.unscrolled.as_ref().unwrap().0.matches_with_probe(&key_hit, &p_a)
+        });
+        assert!(matched);
+        assert_eq!(allocs, 0, "rich content BarCache hit must allocate zero bytes");
+
+        let bar_b = cache.get_or_build_with_probe(make_key(), p_b, &measure);
+        assert_eq!(cache.builds(), 2, "rich line edit must invalidate BarCache");
+        assert_eq!(bar_b.rich_cells[0][0].rows[0].runs[0].0.text, "one-edited");
     }
 }

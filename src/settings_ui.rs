@@ -454,6 +454,9 @@ pub struct SettingsWindow {
     /// Profiles > Session's "Configure Status Bar" was pressed for this profile Guid: the
     /// status bar setup window opens for it (the app takes it after each frame).
     pub configure_status_bar: Option<String>,
+    /// Profiles > Window's "Rich Tab Content..." was pressed for this profile Guid: the
+    /// rich tab content editor opens for it (the app takes it after each frame).
+    pub configure_tab_content: Option<String>,
     /// Profiles > Terminal's "Change Locale\u{2026}" was pressed for this profile Guid: the locale
     /// picker opens for it (the app takes it after each frame).
     pub locale_pick: Option<String>,
@@ -699,6 +702,7 @@ impl SettingsWindow {
             shortcuts: Default::default(),
             hotkeys: Default::default(),
             configure_status_bar: None,
+            configure_tab_content: None,
             locale_pick: None,
             ssh_sheet: None,
             open_url: None,
@@ -871,6 +875,7 @@ impl SettingsWindow {
         settings_keys::set_indicate_non_default(globals.bool("NoSyncHideDefaultValuedSettings"));
         let hk = &mut self.hotkeys;
         let configure_status_bar = &mut self.configure_status_bar;
+        let configure_tab_content = &mut self.configure_tab_content;
         let locale_pick = &mut self.locale_pick;
         let ssh_sheet = &mut self.ssh_sheet;
         let open_url = &mut self.open_url;
@@ -1516,6 +1521,21 @@ impl SettingsWindow {
                                 if ui.add_enabled(on, egui::Button::new("Configure Status Bar")).on_hover_text(&s.help).clicked() {
                                     *configure_status_bar = Some(selected.clone());
                                 }
+                                continue;
+                            }
+                            if s.key == crate::tab_content::KEY_SHOW_RICH_TAB_CONTENT {
+                                let top = ui.cursor().top();
+                                let mut on = profile.bool(&s.key);
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut on, &s.label).on_hover_text(&s.help).changed() {
+                                        profile.set(&s.key, Value::Boolean(on));
+                                        edit = Edit::Changed(selected.clone());
+                                    }
+                                    if ui.add_enabled(on, egui::Button::new("Rich Tab Content\u{2026}")).clicked() {
+                                        *configure_tab_content = Some(selected.clone());
+                                    }
+                                });
+                                crate::settings_search::flash_if_marked(ui, &s.key, top);
                                 continue;
                             }
                             // The locale's status line under the mode (`PTM:397-445`) and the Change

@@ -1484,6 +1484,8 @@ pub struct App {
     status_menu: Option<statusbar_ui::StatusMenu>,
     /// The status bar setup window (one at a time, like iTerm2's sheet).
     status_setup: Option<statusbar_ui::StatusSetup>,
+    /// Live Rich Tab Content editor window (`TabContentEditorWindowController`).
+    tab_content_setup: Option<requests_ui::TabContentSetup>,
     /// The next whole second a status bar Clock redraws at.
     status_clock_due: Option<Instant>,
     /// The status bar graphs' meters and their Windows samplers (app-wide: every window's
@@ -1696,6 +1698,11 @@ pub struct App {
     tab_bar: tab_layout::Bar,
     /// Cached tab-bar layout for the current window (per window: `swap_live`).
     tab_bar_cache: Option<tab_layout::BarCache>,
+    /// Per-window followed profile + deleted-profile snapshot for rich tab content.
+    tab_content_profile: crate::tab_content::TabContentProfileSnapshot,
+    tab_content_config: crate::tab_content::TabContentConfig,
+    rich_tab_lines: Vec<Vec<crate::tab_content::RichLine>>,
+    rich_chip_lines: Vec<(String, Vec<crate::tab_content::RichLine>)>,
     /// The tab bar's scroll offset in points.
     tab_scroll: f32,
     /// The tab under the pointer, and whether the pointer is on its close button.
@@ -3149,6 +3156,7 @@ pub fn run() {
         porthole_languages: None,
         status_menu: None,
         status_setup: None,
+        tab_content_setup: None,
         status_clock_due: None,
         meters: crate::statusbar_metrics::Meters::new(),
         samplers: crate::platform::metrics::SystemSamplers,
@@ -3269,6 +3277,10 @@ pub fn run() {
         focused: true,
         tab_bar: tab_layout::Bar::default(),
         tab_bar_cache: None,
+        tab_content_profile: Default::default(),
+        tab_content_config: Default::default(),
+        rich_tab_lines: Vec::new(),
+        rich_chip_lines: Vec::new(),
         tab_scroll: 0.0,
         tab_hover: None,
         tab_keep_selected: true,
@@ -4130,6 +4142,8 @@ impl App {
             Some(g) => (true, g.win.renderer().font_px()),
             None => (false, 0.0),
         };
+        let rich_header_height = self.rich_tab_header_height();
+        let line_factor = crate::tab_content::DEFAULT_LINE_FACTOR;
         let key = tab_layout::BarCacheKey {
             inputs,
             settings,
@@ -4144,6 +4158,10 @@ impl App {
             display_order: Vec::new(),
             tab_sections: Vec::new(),
             sections: Vec::new(),
+            tab_rich_lines: Vec::new(),
+            chip_rich_lines: Vec::new(),
+            rich_header_height: 0.0,
+            line_factor,
             area_w: area.w,
             area_h: area.h,
             offset,
@@ -4161,6 +4179,10 @@ impl App {
                     display_order: &self.tab_bar_order.cached_display_order,
                     tab_sections: &self.tab_bar_order.cached_tab_sections,
                     sections: &self.tab_bar_order.cached_section_inputs,
+                    tab_rich_lines: &self.rich_tab_lines,
+                    chip_rich_lines: &self.rich_chip_lines,
+                    rich_header_height,
+                    line_factor,
                 }
             } else {
                 tab_layout::BarProbe {
@@ -4170,6 +4192,10 @@ impl App {
                     display_order: &[],
                     tab_sections: &[],
                     sections: &[],
+                    tab_rich_lines: &self.rich_tab_lines,
+                    chip_rich_lines: &self.rich_chip_lines,
+                    rich_header_height,
+                    line_factor,
                 }
             };
             let renderer = self.gpu.as_mut().map(|g| std::cell::RefCell::new(g.win.renderer_mut()));
@@ -4687,6 +4713,10 @@ impl App {
         }
         s.height = self.theme_bar_height(self.compact_window(), self.tab_position(), s.height);
         s.minimal = self.tab_style() == crate::tab_theme::TabStyle::Minimal;
+        if self.tab_content_config.enabled {
+            let min_h = self.tab_content_config.minimum_tab_height(s.font, crate::tab_content::DEFAULT_LINE_FACTOR);
+            s.height = s.height.max(min_h);
+        }
         s
     }
 
@@ -5692,6 +5722,7 @@ impl App {
                 // Saving waits for a pause in editing, so a color drag does not write the file every frame.
                 self.save_due = Some(Instant::now() + SAVE_DELAY);
                 self.refresh_panes();
+                self.reload_tab_content_configurations();
                 self.apply_fonts();
                 // A hotkey may have changed, and the Snippets Filter.
                 self.register_hotkeys();
@@ -7812,6 +7843,7 @@ impl App {
         self.update_progress_anims(Instant::now());
         self.sync_tab_bar_availability();
         if let Some(area) = self.tab_bar_rect() {
+            self.prepare_rich_tab_lines();
             let vertical = tab_position::vertical(self.tab_position());
             if vertical && (self.tab_bar_order.mode != crate::tab_bar_order::TabBarOrder::Manual || self.tab_bar_order.is_searching()) {
                 self.refresh_tab_bar_view_for_frame();
@@ -8974,6 +9006,8 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if !arranged {
             self.apply_custom_window_title(startup_hotkey.as_deref());
+            self.init_tab_content_profile(startup_hotkey.as_deref());
+            self.adopt_tab_content_profile_from_first_session_if_needed();
         }
         for (guid, w) in hotkey_saved {
             self.pending_windows.push(windows_ui::NewWindow::HotkeyRestored(guid, w));
@@ -9490,7 +9524,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
         }
-        if self.prompt_event(id, &event) || self.param_prompt_event(id, &event) || self.mark_confirm_event(id, &event) || self.coprocess_prompt_event(id, &event) || self.tmux_prompt_event(id, &event) || self.tmux_dashboard_event(id, &event, event_loop) || self.ssh_panel_event(id, &event) || self.chat_window_event(id, &event, event_loop) || self.cockpit_event(event_loop, id, &event) || self.cc_onboarding_event(id, &event) || self.chat_prompt_event(id, &event) || self.title_prompt_event(id, &event) || self.group_prompt_event(id, &event) || self.snooze_prompt_event(id, &event) || self.arrange_prompt_event(id, &event) || self.global_find_event(id, &event) || self.paste_history_event(id, &event) || self.list_popup_event(id, &event) || self.advanced_paste_event(id, &event) || self.note_event(id, &event) || self.add_clip_event(id, &event) || self.review_window_event(id, &event) || self.locale_event(id, &event) || self.shot_event(id, &event) || self.status_setup_event(id, &event) || self.git_log_event(id, &event) || self.status_popover_event(event_loop, id, &event) || self.jobs_window_event(id, &event) || self.composer_window_event(id, &event) || self.open_quickly_event(event_loop, id, &event) || self.tab_switcher_event(event_loop, id, &event) || self.replay_window_event(event_loop, id, &event) || self.recording_warning_event(id, &event) || self.pwm_window_event(id, &event) || self.pwm_confirm_event(id, &event) || self.pwm_gate_event(id, &event) || self.pwm_passphrase_event(id, &event) || self.api_alert_event(event_loop, id, &event) || self.script_alert_event(id, &event) || self.scripts_alert_event(id, &event) || self.bookmark_editor_event(id, &event) || self.update_window_event(id, &event) || self.about_window_event(id, &event) || self.tip_window_event(id, &event) || self.ai_alert_event(id, &event) || self.ai_key_event(id, &event) || self.autofill_card_event(id, &event) || self.basic_auth_window_event(id, &event) || self.ai_engage_event(id, &event) || self.script_picker_event(id, &event) || self.script_export_event(id, &event) || self.script_deps_event(id, &event, event_loop) || self.script_console_event(id, &event, event_loop) || self.script_inspector_event(id, &event) || self.script_dialog_event(id, &event) || self.browser_tip_event(id, &event) || self.web_popover_event(id, &event) || self.web_replay_event(id, &event) || self.text_popover_event(id, &event) || self.image_popover_event(id, &event) || self.suppressed_event(id, &event) || self.special_exceptions_event(id, &event) || self.trigger_import_event(id, &event) || self.cmdinfo_event(id, &event) || self.panels_event(event_loop, id, &event) {
+        if self.prompt_event(id, &event) || self.param_prompt_event(id, &event) || self.mark_confirm_event(id, &event) || self.coprocess_prompt_event(id, &event) || self.tmux_prompt_event(id, &event) || self.tmux_dashboard_event(id, &event, event_loop) || self.ssh_panel_event(id, &event) || self.chat_window_event(id, &event, event_loop) || self.cockpit_event(event_loop, id, &event) || self.cc_onboarding_event(id, &event) || self.chat_prompt_event(id, &event) || self.title_prompt_event(id, &event) || self.group_prompt_event(id, &event) || self.snooze_prompt_event(id, &event) || self.arrange_prompt_event(id, &event) || self.global_find_event(id, &event) || self.paste_history_event(id, &event) || self.list_popup_event(id, &event) || self.advanced_paste_event(id, &event) || self.note_event(id, &event) || self.add_clip_event(id, &event) || self.review_window_event(id, &event) || self.locale_event(id, &event) || self.shot_event(id, &event) || self.status_setup_event(id, &event) || self.tab_content_setup_event(id, &event) || self.git_log_event(id, &event) || self.status_popover_event(event_loop, id, &event) || self.jobs_window_event(id, &event) || self.composer_window_event(id, &event) || self.open_quickly_event(event_loop, id, &event) || self.tab_switcher_event(event_loop, id, &event) || self.replay_window_event(event_loop, id, &event) || self.recording_warning_event(id, &event) || self.pwm_window_event(id, &event) || self.pwm_confirm_event(id, &event) || self.pwm_gate_event(id, &event) || self.pwm_passphrase_event(id, &event) || self.api_alert_event(event_loop, id, &event) || self.script_alert_event(id, &event) || self.scripts_alert_event(id, &event) || self.bookmark_editor_event(id, &event) || self.update_window_event(id, &event) || self.about_window_event(id, &event) || self.tip_window_event(id, &event) || self.ai_alert_event(id, &event) || self.ai_key_event(id, &event) || self.autofill_card_event(id, &event) || self.basic_auth_window_event(id, &event) || self.ai_engage_event(id, &event) || self.script_picker_event(id, &event) || self.script_export_event(id, &event) || self.script_deps_event(id, &event, event_loop) || self.script_console_event(id, &event, event_loop) || self.script_inspector_event(id, &event) || self.script_dialog_event(id, &event) || self.browser_tip_event(id, &event) || self.web_popover_event(id, &event) || self.web_replay_event(id, &event) || self.text_popover_event(id, &event) || self.image_popover_event(id, &event) || self.suppressed_event(id, &event) || self.special_exceptions_event(id, &event) || self.trigger_import_event(id, &event) || self.cmdinfo_event(id, &event) || self.panels_event(event_loop, id, &event) {
             return;
         }
         let window_exists = self.current_window().is_some() && !self.resident;
@@ -9559,6 +9593,8 @@ impl ApplicationHandler<UserEvent> for App {
                     let answered = std::mem::take(&mut win.answered);
                     // Profiles > Session's "Configure Status Bar" opens the setup window.
                     let setup = slot.as_mut().and_then(|s| s.configure_status_bar.take());
+                    // Profiles > Window's "Rich Tab Content..." opens its live editor window.
+                    let rich_tab_setup = slot.as_mut().and_then(|s| s.configure_tab_content.take());
                     // Configure SSH's help button opens its page in the browser.
                     let url = slot.as_mut().and_then(|s| s.open_url.take());
                     // An exported color preset is shown in Explorer.
@@ -9588,6 +9624,9 @@ impl ApplicationHandler<UserEvent> for App {
                     self.settings_warnings_answered(answered);
                     if let Some(guid) = setup {
                         self.open_status_setup(statusbar_ui::SetupTarget::Shared(guid), None, false, event_loop);
+                    }
+                    if let Some(guid) = rich_tab_setup {
+                        self.open_tab_content_setup(guid, event_loop);
                     }
                     if let Some(a) = scheme_ask {
                         self.ask_scheme(a);

@@ -387,6 +387,7 @@ impl App {
             crate::lock_location::stamp(t, self.loc_lock.as_ref(), this_window);
             if this_window {
                 arrangement::write_tab_bar_order(t, self.tab_bar_order.mode);
+                arrangement::write_rich_tab_content(t, &self.tab_content_profile);
             }
         }
         if let (Some(h), Some(t)) = (&self.hotkey, w.as_table_mut()) {
@@ -1120,6 +1121,17 @@ impl App {
         self.apply_border();
         self.restore_toolbelt(&crate::toolbelt::read_arrangement(w));
         self.set_tab_bar_order(arrangement::read_tab_bar_order(w));
+        if let Some(mut snap) = arrangement::read_rich_tab_content(w) {
+            snap.reload_from_store(&self.store);
+            self.tab_content_config = snap.to_config();
+            self.tab_content_profile = snap;
+        } else {
+            self.adopt_tab_content_profile_from_first_session_if_needed();
+        }
+        self.tab_bar_cache = None;
+        if let Some(g) = self.gpu.as_mut() {
+            g.scene.invalidate();
+        }
         self.relayout();
         Ok(())
     }

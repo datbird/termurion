@@ -4027,11 +4027,26 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             }
             glyph(frame, TAB_CLOSE_GLYPH, close, blend(back, color, alpha));
         }
-        // The pin at the cell's left margin, not under an icon (`YS:915-930`).
-        if tab.pinned && tab.icon_image.is_none() {
+        // The pin at the cell's left margin, not under an icon on a horizontal bar (`YS:915-930`);
+        // in a vertical bar, a pinned tab keeps its pin before any graphic (`01aad9fa5`).
+        if tab.pinned && (bar.vertical || tab.icon_image.is_none()) {
             let alpha = if key { PIN_ALPHA.0 } else { PIN_ALPHA.1 };
             let em = TAB_GLYPH_PT * scale;
-            glyph(frame, PIN_GLYPH, Rect { x: cell.x + tab_layout::CELL_MARGIN * scale, w: em, ..cell }, blend(back, color, alpha));
+            let pin_rect = if let Some(rich) = bar.rich_cells.get(k).filter(|l| !l.is_empty()) {
+                let mid = c
+                    .graphic
+                    .map(|g| cell.y + (g.y + g.h / 2.0) * scale)
+                    .or_else(|| c.icon.map(|ic| cell.y + (ic.y + ic.h / 2.0) * scale))
+                    .unwrap_or_else(|| {
+                        let lf = if bar.line_factor > 0.0 { bar.line_factor } else { crate::tab_content::DEFAULT_LINE_FACTOR };
+                        let h = crate::tab_content::single_line_height(rich[0].scale, bar.font, lf);
+                        cell.y + (crate::tab_content::VERTICAL_PADDING + h / 2.0) * scale
+                    });
+                Rect { x: cell.x + tab_layout::CELL_MARGIN * scale, y: mid - em / 2.0, w: em, h: em }
+            } else {
+                Rect { x: cell.x + tab_layout::CELL_MARGIN * scale, w: em, ..cell }
+            };
+            glyph(frame, PIN_GLYPH, pin_rect, blend(back, color, alpha));
         }
         // The status dot is the tab's icon (`tabStatusDotImage`), or the dimmed moon when snoozed,
         // else the indicator glyph.
@@ -4063,8 +4078,8 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             }
         }
         let Some(text) = bar.texts.get(k) else { continue };
-        // `YS:1000`: a pinned tab with an icon shows no title.
-        if tab.pinned && tab.icon_image.is_some() {
+        // `YS:1000`: a compact horizontal pinned tab with an icon shows no title; vertical keeps it (`01aad9fa5`).
+        if !bar.vertical && tab.pinned && tab.icon_image.is_some() {
             continue;
         }
         // The number, centered in its box (`YS drawInteriorWithTabCell:...`).
@@ -4072,6 +4087,29 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             let x = cr.x + ((cr.w - text.counter_width * scale) / 2.0).floor();
             let y = cr.y + ((cr.h - title_h) / 2.0).floor();
             frame.rows.push(TextRow { x, y, spans: vec![span(text.counter.clone(), color, false, false, false)].into(), clip, scale: title_scale, face: crate::render::DEFAULT_FACE });
+        }
+        if let Some(rich) = bar.rich_cells.get(k).filter(|lines| !lines.is_empty()) {
+            let dark_for_line = if colored.is_some() {
+                crate::tab_theme::hsp(back) < 128.0
+            } else {
+                pal.dark_controls
+            };
+            draw_placed_rich_lines(
+                frame,
+                rich,
+                bar.font,
+                area,
+                cell.y,
+                clip,
+                scale,
+                font_scale,
+                line,
+                color,
+                blend(back, color, 0.7),
+                dark_for_line,
+                true,
+            );
+            continue;
         }
         let subtitle = bar.subtitles.get(k).filter(|s| !s.is_empty());
         let offset = if subtitle.is_some() { TITLE_OFFSET_WITH_SUBTITLE * scale } else { 0.0 };
@@ -4928,9 +4966,10 @@ fn group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, ar
     let stroke = scale.round().max(1.0);
     let name_scale = GROUP_NAME_PT * font_scale;
     let name_h = line * name_scale;
-    for ((id, chip), t) in bar.chips.iter().zip(&bar.chip_texts) {
+    for (chip_idx, ((id, chip), t)) in bar.chips.iter().zip(&bar.chip_texts).enumerate() {
         let color = t.color;
         let text = contrasting(color);
+        let chip_rich = bar.rich_chips.get(chip_idx).filter(|l| !l.is_empty());
         // The run's tabs (and nested sub-group chips) shown, in order.
         let mut shown: Vec<Rect> = bar.cells.iter().filter(|(i, _, _)| t.run.contains(i)).map(|c| c.2).collect();
         for (c_rect, ct) in bar.chips.iter().zip(&bar.chip_texts) {
@@ -4975,15 +5014,21 @@ fn group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, ar
         box_rect.w = box_rect.w.max(0.0);
         let (orig_b, b, sp) = (px(bx), px(box_rect), px(solid));
         frame.quads.push(Quad { rect: sp, color: rgba(color, 1.0) });
+        let band_box = if t.collapsed && union.is_none() && chip_rich.is_some() {
+            let band_h = bar.chip_name_bands.get(chip_idx).copied().unwrap_or(chip.h);
+            Some(Rect { h: (band_h * scale).min(b.h), ..b })
+        } else {
+            None
+        };
         if !t.label.is_empty() {
             let x = sp.x + GROUP_NAME_PAD * scale;
-            let cy = if bar.vertical && t.collapsed { orig_b } else { sp };
+            let cy = band_box.unwrap_or_else(|| if bar.vertical && t.collapsed { orig_b } else { sp });
             let y = cy.y + ((cy.h - name_h) / 2.0).floor();
             let span = Span { text: t.label.clone(), color: text, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
             frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(sp, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE });
         }
         if t.collapsed && union.is_none() {
-            let cy = if bar.vertical { orig_b } else { b };
+            let cy = band_box.unwrap_or_else(|| if bar.vertical { orig_b } else { b });
             if let Some(att) = t.attention {
                 let slot_cx = b.x + b.w - (GROUP_NAME_PAD + GROUP_CHEVRON + GROUP_COLLAPSED_ATTENTION / 2.0) * scale;
                 let slot_cy = cy.y + cy.h / 2.0;
@@ -4996,6 +5041,24 @@ fn group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, ar
             let y = cy.y + ((cy.h - line * s) / 2.0).floor();
             let span = Span { text: GROUP_CHEVRON_GLYPH.to_string(), color: text, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
             frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(b, tabs_area), scale: s, face: crate::render::DEFAULT_FACE });
+            if let Some(rich) = chip_rich {
+                let chip_clip = clip_rect(b, tabs_area);
+                draw_placed_rich_lines(
+                    frame,
+                    rich,
+                    bar.font,
+                    area,
+                    b.y,
+                    chip_clip,
+                    scale,
+                    font_scale,
+                    line,
+                    text,
+                    blend(color, text, 0.7),
+                    false,
+                    false,
+                );
+            }
         }
         // The squared outline.
         frame_edges(frame, b, stroke, color);
@@ -5004,6 +5067,92 @@ fn group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, ar
             let out = JOIN_FRAME_OUTSET * scale;
             let framed = Rect { x: b.x - out, y: b.y - out, w: b.w + 2.0 * out, h: b.h + 2.0 * out };
             frame_edges(frame, framed, (JOIN_FRAME * scale).round().max(1.0), LIST_SELECTED);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_placed_rich_lines(
+    frame: &mut Frame,
+    lines: &[crate::tab_layout::PlacedRichLine],
+    base_font: f32,
+    area: Rect,
+    cell_y: f32,
+    clip: Rect,
+    scale: f32,
+    font_scale: f32,
+    line_factor: f32,
+    text_color: Rgb,
+    secondary_color: Rgb,
+    dark_for_line: bool,
+    allow_custom_color: bool,
+) {
+    if clip.w <= 0.0 || clip.h <= 0.0 {
+        return;
+    }
+    for rl in lines {
+        if rl.rows.is_empty() {
+            continue;
+        }
+        let line_pt = crate::tab_content::line_font_size(base_font, rl.scale);
+        let row_scale = line_pt * font_scale;
+        let row_h_px = line_factor * row_scale;
+        let font_px = line_pt * scale;
+        let line_color = if allow_custom_color {
+            let custom = if dark_for_line { rl.dark_color.or(rl.color) } else { rl.color };
+            custom.map_or(if rl.secondary { secondary_color } else { text_color }, |[r, g, b]| rgb(r, g, b))
+        } else if rl.secondary {
+            secondary_color
+        } else {
+            text_color
+        };
+        let run_color = |r: &crate::tab_layout::Run| {
+            if r.highlight {
+                crate::tab_bar_order::SEARCH_HIGHLIGHT_FG
+            } else if allow_custom_color {
+                r.color.map_or(line_color, |[r, g, b]| rgb(r, g, b))
+            } else {
+                line_color
+            }
+        };
+        for row in &rl.rows {
+            let x = area.x + row.rect.x * scale;
+            let y = cell_y + row.rect.y * scale + ((row.rect.h * scale - row_h_px) / 2.0).floor();
+            let mut run_x = x;
+            for (run, w) in &row.runs {
+                if run.highlight
+                    && let Some(hr) = cut(Rect { x: run_x, y, w: w * scale, h: row_h_px }, clip)
+                {
+                    frame.quads.push(Quad { rect: hr, color: crate::tab_bar_order::SEARCH_HIGHLIGHT_BG_SRGB });
+                }
+                if run.underline {
+                    let under = (y + (row_h_px + font_px * 0.8) / 2.0).round();
+                    frame.quads.push(Quad { rect: Rect { x: run_x, y: under, w: w * scale, h: 1.0 }, color: rgba(run_color(run), 1.0) });
+                }
+                run_x += w * scale;
+            }
+            let spans: Vec<Span> = row
+                .runs
+                .iter()
+                .map(|(r, _)| Span {
+                    text: r.text.clone(),
+                    color: run_color(r),
+                    bold: r.bold,
+                    italic: r.italic,
+                    alt_font: false,
+                    icon: false,
+                    prose: true,
+                    badge: false,
+                    toolbelt: false,
+                    fake_bold: false,
+                    ligatures: 0,
+                    mask: 0,
+                    font: 0,
+                })
+                .collect();
+            if !spans.is_empty() {
+                frame.rows.push(TextRow { x, y, spans: spans.into(), clip, scale: row_scale, face: crate::render::DEFAULT_FACE });
+            }
         }
     }
 }

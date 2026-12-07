@@ -36,7 +36,7 @@ pub(super) struct WinSlot {
     /// The tab bar as last laid out, in points, not scrolled (`build_frame`).
     pub(super) tab_bar: crate::tab_layout::Bar,
     /// Cached tab-bar layout for this window.
-    tab_bar_cache: Option<crate::tab_layout::BarCache>,
+    pub(super) tab_bar_cache: Option<crate::tab_layout::BarCache>,
     /// The tab bar's scroll offset in points.
     tab_scroll: f32,
     /// The tab under the pointer, and whether the pointer is on its close button.
@@ -167,6 +167,11 @@ pub(super) struct WinSlot {
     /// The FPS meter's average and frame count for this window (13l).
     pub(super) fps: crate::perf_stats::MovingAverage,
     pub(super) frame_number: u64,
+    /// Per-window followed profile + deleted-profile snapshot for rich tab content.
+    pub(super) tab_content_profile: crate::tab_content::TabContentProfileSnapshot,
+    pub(super) tab_content_config: crate::tab_content::TabContentConfig,
+    pub(super) rich_tab_lines: Vec<Vec<crate::tab_content::RichLine>>,
+    pub(super) rich_chip_lines: Vec<(String, Vec<crate::tab_content::RichLine>)>,
 }
 
 impl WinSlot {
@@ -285,6 +290,10 @@ impl WinSlot {
             pacer: Default::default(),
             fps: crate::perf_stats::MovingAverage::new(crate::perf_stats::FPS_ALPHA),
             frame_number: 0,
+            tab_content_profile: Default::default(),
+            tab_content_config: Default::default(),
+            rich_tab_lines: Vec::new(),
+            rich_chip_lines: Vec::new(),
         }
     }
 }
@@ -438,6 +447,10 @@ impl App {
         swap(&mut self.pacer, &mut s.pacer);
         swap(&mut self.fps, &mut s.fps);
         swap(&mut self.frame_number, &mut s.frame_number);
+        swap(&mut self.tab_content_profile, &mut s.tab_content_profile);
+        swap(&mut self.tab_content_config, &mut s.tab_content_config);
+        swap(&mut self.rich_tab_lines, &mut s.rich_tab_lines);
+        swap(&mut self.rich_chip_lines, &mut s.rich_chip_lines);
     }
 
     /// The terminal window whose password manager is `id`, when it is parked.
@@ -858,6 +871,7 @@ impl App {
         // window keeps its own.
         if !arranged {
             self.apply_custom_window_title(first_guid.as_deref());
+            self.init_tab_content_profile(first_guid.as_deref());
         }
         self.menus_once_per_window();
         // An arrangement's window has its own frame, style, and locks. A hotkey window's
@@ -1332,6 +1346,10 @@ impl WinSlot {
             pacer: Default::default(),
             fps: crate::perf_stats::MovingAverage::new(crate::perf_stats::FPS_ALPHA),
             frame_number: 0,
+            tab_content_profile: Default::default(),
+            tab_content_config: Default::default(),
+            rich_tab_lines: Vec::new(),
+            rich_chip_lines: Vec::new(),
         }
     }
 }
@@ -2711,6 +2729,35 @@ mod tests {
         let swap_fn = &win[win.find("pub(super) fn swap_live(").unwrap()..];
         let swap_fn = &swap_fn[..swap_fn.find("\n    }\n").unwrap()];
         for field in ["tab_bar_order", "tab_search_focused"] {
+            assert!(win.contains(&format!("pub(super) {field}:")), "WinSlot must declare {field}");
+            assert!(win.matches(&format!("{field}: ")).count() >= 2, "WinSlot::new and new_empty must init {field}");
+            assert!(swap_fn.contains(&format!("swap(&mut self.{field}, &mut s.{field});")), "swap_live must swap {field}");
+        }
+    }
+
+    #[test]
+    fn rich_tab_content_is_in_swap_live_and_survives_deleted_profile() {
+        let slot = WinSlot::new_empty();
+        assert!(!slot.tab_content_config.enabled);
+        assert!(slot.tab_content_profile.followed_guid.is_none());
+
+        let mut store = crate::store::Store::fresh(std::path::Path::new("unused.toml"));
+        let mut prof = crate::profile::Profile::new("TempRich");
+        prof.set("Guid", toml::Value::String("temp-rich-guid".into()));
+        prof.set(crate::tab_content::KEY_SHOW_RICH_TAB_CONTENT, toml::Value::Boolean(true));
+        store.profiles.push(prof.clone());
+        let mut snap = crate::tab_content::TabContentProfileSnapshot::from_profile(&prof, Some("temp-rich-guid".into()));
+        assert!(snap.show);
+        // Deleting the profile keeps the captured snapshot intact on reload.
+        store.profiles.retain(|p| p.guid() != "temp-rich-guid");
+        assert!(!snap.reload_from_store(&store));
+        assert!(snap.show);
+        assert!(snap.to_config().enabled);
+
+        let win = include_str!("windows_ui.rs");
+        let swap_fn = &win[win.find("pub(super) fn swap_live(").unwrap()..];
+        let swap_fn = &swap_fn[..swap_fn.find("\n    }\n").unwrap()];
+        for field in ["tab_content_profile", "tab_content_config", "rich_tab_lines", "rich_chip_lines"] {
             assert!(win.contains(&format!("pub(super) {field}:")), "WinSlot must declare {field}");
             assert!(win.matches(&format!("{field}: ")).count() >= 2, "WinSlot::new and new_empty must init {field}");
             assert!(swap_fn.contains(&format!("swap(&mut self.{field}, &mut s.{field});")), "swap_live must swap {field}");

@@ -583,6 +583,198 @@ impl App {
         }
         next
     }
+
+    /// Initializes the window's followed rich tab content profile (`init_tab_content_profile`).
+    pub(super) fn init_tab_content_profile(&mut self, guid: Option<&str>) {
+        let profile = guid.and_then(|g| self.store.get(g)).unwrap_or_else(|| self.store.default_profile());
+        let followed = crate::tab_content::TabContentProfileSnapshot::followable_guid(profile, &|id| self.store.get(id).is_some());
+        self.tab_content_profile = crate::tab_content::TabContentProfileSnapshot::from_profile(profile, followed);
+        self.tab_content_config = self.tab_content_profile.to_config();
+        self.tab_bar_cache = None;
+    }
+
+    /// Adopts the first tab's focused session profile when restoring an older arrangement
+    /// without `"Rich Tab Content Profile GUID"`.
+    pub(super) fn adopt_tab_content_profile_from_first_session_if_needed(&mut self) {
+        if self.tab_content_profile.followed_guid.is_some() {
+            return;
+        }
+        let guid = self.tabs.first().and_then(|t| self.panes.get(&t.focused())).map(|p| p.profile.clone());
+        if let Some(g) = guid {
+            self.init_tab_content_profile(Some(&g));
+        }
+    }
+
+    /// Reloads rich tab content configurations across the active and parked windows, leaving
+    /// deleted profiles on their preserved snapshot and invalidating the kept scene on change.
+    pub(super) fn reload_tab_content_configurations(&mut self) {
+        if self.tab_content_profile.reload_from_store(&self.store) {
+            self.tab_content_config = self.tab_content_profile.to_config();
+            self.tab_bar_cache = None;
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+        }
+        for (_, s) in self.windows.parked_mut() {
+            if s.tab_content_profile.reload_from_store(&self.store) {
+                s.tab_content_config = s.tab_content_profile.to_config();
+                s.tab_bar_cache = None;
+                if let Some(g) = s.gpu.as_mut() {
+                    g.scene.invalidate();
+                }
+            }
+        }
+    }
+
+    /// Returns the non-expanded theme tab bar height used as header height for group chips.
+    pub(super) fn rich_tab_header_height(&self) -> f32 {
+        if !self.tab_content_config.enabled {
+            return 0.0;
+        }
+        self.theme_bar_height(self.compact_window(), self.tab_position(), self.fs().tab_layout.height)
+    }
+
+    /// Evaluates rich tab lines and collapsed group chip summaries for the current frame.
+    pub(super) fn prepare_rich_tab_lines(&mut self) {
+        if !self.tab_content_config.enabled {
+            self.rich_tab_lines.clear();
+            self.rich_chip_lines.clear();
+            return;
+        }
+        let minimal = self.tab_style() == crate::tab_theme::TabStyle::Minimal;
+        let show_group = crate::tab_content::group_shows_rich_content(&self.tab_content_config, minimal);
+        let limited = self.tab_content_config.limited_layout();
+        let mut evaluated_tabs: Vec<Vec<crate::tab_content::EvaluatedLine>> = Vec::with_capacity(self.tabs.len());
+        self.rich_tab_lines.clear();
+        for t in &self.tabs {
+            let pane = t.focused();
+            let mut vars = self.variables_with(pane, false);
+            if let Some(title) = vars.tab.get("title").cloned() {
+                vars.session.insert("title", title);
+            }
+            let eval = self.tab_content_config.evaluate_lines(&|name| {
+                crate::prompted::variable(name, &vars).or_else(|| name.strip_prefix("session.").and_then(|n| crate::prompted::variable(n, &vars)))
+            });
+            self.rich_tab_lines.push(eval.iter().map(|l| l.rich_line()).collect());
+            evaluated_tabs.push(eval);
+        }
+        self.rich_chip_lines.clear();
+        if !show_group {
+            return;
+        }
+        let patterns = self.status_patterns();
+        let priority = |status: &str| crate::status_tool::priority(Some(status), &patterns) as i64;
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for t in &self.tabs {
+            let Some(g) = t.group.as_ref().filter(|g| !g.id.is_empty()) else {
+                continue;
+            };
+            if let Some(p) = g.parent.as_ref().filter(|p| p.collapsed)
+                && seen.insert(p.id.clone())
+            {
+                let members: Vec<&[crate::tab_content::EvaluatedLine]> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| x.group.as_ref().and_then(|xg| xg.parent.as_ref()).is_some_and(|xp| xp.id == p.id))
+                    .map(|(idx, _)| evaluated_tabs[idx].as_slice())
+                    .collect();
+                let combined = crate::tab_content::combine_group_lines(&limited, &members, &priority);
+                self.rich_chip_lines.push((p.id.clone(), combined));
+            }
+            if g.collapsed
+                && !g.parent.as_ref().is_some_and(|p| p.collapsed)
+                && seen.insert(g.id.clone())
+            {
+                let members: Vec<&[crate::tab_content::EvaluatedLine]> = self
+                    .tabs
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, x)| x.group.as_ref().is_some_and(|xg| xg.id == g.id))
+                    .map(|(idx, _)| evaluated_tabs[idx].as_slice())
+                    .collect();
+                let combined = crate::tab_content::combine_group_lines(&limited, &members, &priority);
+                self.rich_chip_lines.push((g.id.clone(), combined));
+            }
+        }
+    }
+
+    fn apply_tab_content_pairs(&mut self, guid: &str, pairs: &[(&'static str, Option<toml::Value>)]) {
+        let Some(profile) = self.store.get_mut(guid) else { return };
+        for (k, v) in pairs {
+            match v {
+                Some(val) => profile.set(k, val.clone()),
+                None => {
+                    profile.values.remove(*k);
+                }
+            }
+        }
+        self.apply_edit(crate::settings_ui::Edit::Changed(guid.to_string()));
+        self.redraw_all();
+    }
+
+    /// Opens the live Rich Tab Content editor for `guid` (brings an already-open editor for the
+    /// same profile to the front).
+    pub(super) fn open_tab_content_setup(&mut self, guid: String, event_loop: &ActiveEventLoop) {
+        if let Some(s) = self.tab_content_setup.as_ref() {
+            if s.guid == guid {
+                s.win.focus();
+                return;
+            }
+            self.tab_content_setup = None;
+        }
+        let Some(profile) = self.store.get(&guid) else { return };
+        let snap = crate::tab_content::TabContentProfileSnapshot::from_profile(profile, Some(guid.clone()));
+        let cfg = snap.to_config();
+        let model = crate::tab_content_ui::TabContentEditorModel::from_config(&cfg);
+        let snapshot = crate::tab_content_ui::TabContentEditSnapshot::capture(profile, &model);
+        let name = profile.name();
+        let Some(g) = self.gpu.as_ref() else { return };
+        match crate::tab_content_ui::TabContentEditorWindow::open(event_loop, &g.shared(), &name, &cfg, self.dark()) {
+            Ok(win) => self.tab_content_setup = Some(TabContentSetup { win, guid, snapshot }),
+            Err(e) => self.banners.set("window", format!("Could not open the window: {e}")),
+        }
+    }
+
+    /// Handles window events for the live Rich Tab Content editor (live apply on edit, keep on OK,
+    /// revert on Cancel/close).
+    pub(super) fn tab_content_setup_event(&mut self, window: WindowId, event: &WindowEvent) -> bool {
+        let Some(s) = self.tab_content_setup.as_mut() else { return false };
+        if s.win.id() != window {
+            return false;
+        }
+        let what = match event {
+            WindowEvent::CloseRequested => crate::tab_content_ui::EditorEvent::Cancel,
+            WindowEvent::RedrawRequested => s.win.redraw(),
+            other => {
+                s.win.event(other);
+                crate::tab_content_ui::EditorEvent::None
+            }
+        };
+        match what {
+            crate::tab_content_ui::EditorEvent::None => {}
+            crate::tab_content_ui::EditorEvent::Changed => {
+                let guid = s.guid.clone();
+                let pairs = s.snapshot.desired(&s.win.model);
+                self.apply_tab_content_pairs(&guid, &pairs);
+            }
+            crate::tab_content_ui::EditorEvent::Ok => self.tab_content_setup = None,
+            crate::tab_content_ui::EditorEvent::Cancel => {
+                if let Some(s) = self.tab_content_setup.take() {
+                    let revert = s.snapshot.revert();
+                    self.apply_tab_content_pairs(&s.guid, &revert);
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Live Rich Tab Content editor window plus its target profile GUID and initial key snapshot.
+pub(super) struct TabContentSetup {
+    pub(super) win: crate::tab_content_ui::TabContentEditorWindow,
+    pub(super) guid: String,
+    pub(super) snapshot: crate::tab_content_ui::TabContentEditSnapshot,
 }
 
 /// The space a frame in points is placed in: the monitors and primary monitor as one list, how many
