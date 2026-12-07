@@ -125,6 +125,45 @@ pub struct State {
     pub memory: Memory,
     /// A pane the pointer entered while a dialog kept focus from following it.
     pub blocked: Option<PaneId>,
+    /// Pointer location where FFM froze after a layout or non-mouse focus change.
+    pub frozen_at: Option<(f32, f32)>,
+    /// True after `freeze` until post-layout `rebaseline` settles `prev`.
+    pub needs_rebaseline: bool,
+}
+
+impl State {
+    /// Freezes FFM at `at` until the pointer moves elsewhere, queueing a post-layout rebaseline.
+    pub fn freeze(&mut self, at: Option<(f32, f32)>) {
+        self.frozen_at = at;
+        self.needs_rebaseline = true;
+    }
+
+    /// Rebaselines `prev` and `at` after layout settles if the pointer is still frozen at `at`.
+    pub fn rebaseline(&mut self, target: Target, at: Option<(f32, f32)>) {
+        self.needs_rebaseline = false;
+        if self.frozen_at == at {
+            self.prev = target;
+            self.at = at;
+        }
+    }
+
+    /// Returns true while the pointer remains at `frozen_at`, updating `prev` and `at` without moving focus.
+    pub fn check_frozen(&mut self, at: (f32, f32), now: Target) -> bool {
+        if self.frozen_at == Some(at) {
+            self.prev = now;
+            self.at = Some(at);
+            true
+        } else {
+            self.frozen_at = None;
+            self.needs_rebaseline = false;
+            false
+        }
+    }
+
+    /// True if FFM is currently frozen at `at`.
+    pub fn is_frozen_at(&self, at: (f32, f32)) -> bool {
+        self.frozen_at == Some(at)
+    }
 }
 
 /// A dialog ended: the pane the pointer entered meanwhile gets focus if the pointer is still in
@@ -256,5 +295,56 @@ mod tests {
         let s = crate::schema::find_global(SUBVIEWS_KEY).expect("the row exists");
         assert_eq!((s.tab.as_str(), s.label.as_str()), ("Pointer", "\u{2026}even to views like Search or Composer"));
         assert_eq!(s.default, Some(toml::Value::Boolean(false)));
+    }
+
+    fn simulate_move(s: &mut State, at: (f32, f32), now: Target, include_views: bool, dragging: bool) -> Option<Target> {
+        if s.check_frozen(at, now) {
+            return None;
+        }
+        let (prev, still) = (s.prev, s.at == Some(at));
+        s.at = Some(at);
+        if !dragging {
+            s.prev = now;
+        }
+        decide(prev, now, include_views, dragging, still)
+    }
+
+    #[test]
+    fn frozen_ffm_ignores_layout_shift_until_pointer_moves() {
+        let pt = (120.0, 80.0);
+        let mut s = State { prev: t(1, View::Terminal), at: Some(pt), ..Default::default() };
+        s.freeze(Some(pt));
+        assert!(s.needs_rebaseline);
+        assert!(s.is_frozen_at(pt));
+
+        // Layout shifts so pane 2 is now under `pt`; rebaseline updates `prev` without losing the freeze.
+        let new_target = t(2, View::Terminal);
+        s.rebaseline(new_target, Some(pt));
+        assert!(!s.needs_rebaseline);
+        assert_eq!(s.prev, new_target);
+        assert!(s.is_frozen_at(pt));
+
+        // A mouse move at the same resting `pt` stays ignored.
+        assert_eq!(simulate_move(&mut s, pt, new_target, true, false), None);
+        assert!(s.is_frozen_at(pt));
+
+        // Moving to a new point within `new_target` unfreezes without bouncing focus.
+        let pt2 = (125.0, 80.0);
+        assert_eq!(simulate_move(&mut s, pt2, new_target, true, false), None);
+        assert!(!s.is_frozen_at(pt));
+        assert_eq!(s.frozen_at, None);
+
+        // Once unfrozen, focus follows normally onto a subview or another pane.
+        let pt3 = (125.0, 30.0);
+        assert_eq!(simulate_move(&mut s, pt3, t(2, View::Find), true, false), Some(t(2, View::Find)));
+        let pt4 = (400.0, 80.0);
+        assert_eq!(simulate_move(&mut s, pt4, t(3, View::Terminal), true, false), Some(t(3, View::Terminal)));
+
+        // A stale rebaseline after the pointer already moved clears `needs_rebaseline` without overwriting `prev`.
+        s.freeze(Some(pt4));
+        assert_eq!(simulate_move(&mut s, (410.0, 80.0), t(3, View::Terminal), false, false), None);
+        s.rebaseline(t(1, View::Terminal), Some(pt4));
+        assert!(!s.needs_rebaseline);
+        assert_eq!(s.prev, t(3, View::Terminal));
     }
 }

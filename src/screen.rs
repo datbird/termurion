@@ -2285,6 +2285,16 @@ impl Screen {
         };
     }
 
+    /// Current xterm `modifyOtherKeys` level (`0`, `1`, or `2`).
+    pub fn modify_other_keys(&self) -> u8 {
+        self.term.modify_other_keys
+    }
+
+    /// Sets `modifyOtherKeys` directly without altering `csi_u` or `raw`.
+    pub fn set_modify_other_keys_level(&mut self, level: u8) {
+        self.term.modify_other_keys = level;
+    }
+
     /// When a synchronized update that has not ended must be drawn anyway.
     pub fn sync_deadline(&self) -> Option<std::time::Instant> {
         self.parser.sync_timeout().sync_timeout()

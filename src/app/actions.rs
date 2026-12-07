@@ -152,6 +152,7 @@ impl App {
         if let (Some(id), Some(t)) = (next, self.tabs.get_mut(self.active)) {
             t.set_focused(id);
             t.zoomed = None;
+            self.ffm_freeze();
         }
     }
 
@@ -176,6 +177,7 @@ impl App {
             }
         if let (Some(t), Some(o)) = (self.tabs.get_mut(self.active), other) {
             t.layout.swap(t.focused(), o);
+            self.ffm_freeze();
         }
     }
 
@@ -190,6 +192,7 @@ impl App {
         if let Some(t) = self.tabs.get_mut(self.active) {
             let f = t.focused();
             t.layout.grow(f, axis, if grow { step } else { -step });
+            self.ffm_freeze();
         }
     }
 

@@ -98,6 +98,9 @@ impl App {
         let include = self.globals.bool(crate::ffm::SUBVIEWS_KEY);
         let view = if include { self.ffm_view_at(at.0, at.1) } else { crate::ffm::View::Nothing };
         let now = crate::ffm::Target::new(id, view);
+        if self.ffm.check_frozen(at, now) {
+            return;
+        }
         let (prev, still, dragging) = (self.ffm.prev, self.ffm.at == Some(at), self.pointer_down.is_some());
         self.ffm.at = Some(at);
         if !dragging {
@@ -112,6 +115,35 @@ impl App {
         self.ffm_go(go);
     }
 
+    /// Freezes focus follows mouse at the pointer's current location until it moves.
+    pub(super) fn ffm_freeze(&mut self) {
+        if !self.globals.bool("FocusFollowsMouse") {
+            return;
+        }
+        self.ffm.freeze(self.ffm.at);
+    }
+
+    /// Updates the FFM baseline after layout settles if a freeze requested one.
+    pub(super) fn ffm_rebaseline_if_needed(&mut self) {
+        if !self.ffm.needs_rebaseline {
+            return;
+        }
+        let at = self.ffm.frozen_at;
+        let target = at.map_or_else(crate::ffm::Target::default, |(x, y)| {
+            if let Some((id, _)) = self.pane_at(x, y) {
+                let view = if self.globals.bool(crate::ffm::SUBVIEWS_KEY) {
+                    self.ffm_view_at(x, y)
+                } else {
+                    crate::ffm::View::Nothing
+                };
+                crate::ffm::Target::new(id, view)
+            } else {
+                crate::ffm::Target::default()
+            }
+        });
+        self.ffm.rebaseline(target, at);
+    }
+
     /// The pointer is over something that is not a pane. Coming back to a pane that is not the
     /// focused one counts as entering it; coming back to the focused one does not.
     pub(super) fn ffm_left_panes(&mut self) {
@@ -120,6 +152,8 @@ impl App {
         }
         self.ffm.blocked = None;
         self.ffm.at = None;
+        self.ffm.frozen_at = None;
+        self.ffm.needs_rebaseline = false;
         if self.ffm.prev.pane.is_some_and(|p| Some(p) != self.focused_id()) {
             self.ffm.prev = crate::ffm::Target::default();
         }
@@ -1357,6 +1391,81 @@ mod tests {
         assert!(body(UI, "divider_at").contains("divider_grab("));
         // 13i: the grab zone sits around a divider as wide as SplitPaneDividerWidth.
         assert!(body(UI, "divider_at").contains("self.gap()"), "divider_at reads 13i's gap()");
+    }
+
+    #[test]
+    fn frozen_ffm_ignores_layout_shift_until_pointer_moves() {
+        let pt = (100.0, 100.0);
+        let mut state = crate::ffm::State {
+            prev: crate::ffm::Target::new(1, crate::ffm::View::Terminal),
+            at: Some(pt),
+            ..Default::default()
+        };
+        state.freeze(Some(pt));
+        assert!(state.is_frozen_at(pt));
+        assert!(state.needs_rebaseline);
+
+        // Layout shift puts pane 2 under `pt`; rebaseline settles `prev`.
+        let new_target = crate::ffm::Target::new(2, crate::ffm::View::Terminal);
+        state.rebaseline(new_target, Some(pt));
+        assert!(!state.needs_rebaseline);
+        assert!(state.check_frozen(pt, new_target), "same resting point must stay frozen");
+
+        // Moving to a new point in another pane unfreezes and follows normally.
+        let pt2 = (300.0, 100.0);
+        let other = crate::ffm::Target::new(3, crate::ffm::View::Terminal);
+        assert!(!state.check_frozen(pt2, other));
+        assert_eq!(crate::ffm::decide(state.prev, other, false, false, false), Some(crate::ffm::Target::new(3, crate::ffm::View::Nothing)));
+
+        // App wiring: ffm_pane_focus checks freeze before decide; relayout_from freezes and rebaselines.
+        let focus_fn = body(UI, "ffm_pane_focus");
+        let check = focus_fn.find("self.ffm.check_frozen(").expect("check_frozen in ffm_pane_focus");
+        let decide = focus_fn.find("crate::ffm::decide(").expect("decide in ffm_pane_focus");
+        assert!(check < decide);
+        let relayout = body(MOD, "relayout_from");
+        let freeze_at = relayout.find("self.ffm_freeze()").expect("relayout_from freezes");
+        let rebaseline_at = relayout.find("self.ffm_rebaseline_if_needed()").expect("relayout_from rebaselines");
+        assert!(freeze_at < rebaseline_at);
+        let wait = body(MOD, "about_to_wait");
+        assert!(wait.contains("self.ffm_rebaseline_if_needed()"));
+        let rebaseline_fn = body(UI, "ffm_rebaseline_if_needed");
+        assert!(rebaseline_fn.trim_start().contains("if !self.ffm.needs_rebaseline {\n            return;\n        }"));
+    }
+
+    #[test]
+    fn non_mouse_focus_change_freezes_at_resting_pointer() {
+        let pt = (80.0, 120.0);
+        let mut tab = crate::app::Tab::new(1, crate::layout::Layout::new(1), 1);
+        assert!(tab.join(1, crate::layout::Axis::Row, 2));
+        let mut state = crate::ffm::State {
+            prev: crate::ffm::Target::new(1, crate::ffm::View::Terminal),
+            at: Some(pt),
+            ..Default::default()
+        };
+
+        // Keyboard switch moves focus to pane 2 while the pointer rests over pane 1.
+        tab.set_focused(2);
+        state.freeze(state.at);
+        let under_pointer = crate::ffm::Target::new(1, crate::ffm::View::Terminal);
+        state.rebaseline(under_pointer, Some(pt));
+        assert!(state.check_frozen(pt, under_pointer), "resting pointer must not bounce focus back to pane 1");
+        assert_eq!(tab.focused(), 2);
+
+        // Moving inside pane 1 clears freeze without stealing focus back from pane 2.
+        let pt2 = (84.0, 120.0);
+        assert!(!state.check_frozen(pt2, under_pointer));
+        assert_eq!(crate::ffm::decide(state.prev, under_pointer, false, false, false), None);
+        assert_eq!(tab.focused(), 2);
+
+        // Moving onto pane 2 (or another pane) follows focus normally.
+        let onto_two = crate::ffm::Target::new(2, crate::ffm::View::Terminal);
+        assert_eq!(crate::ffm::decide(state.prev, onto_two, false, false, false), Some(crate::ffm::Target::new(2, crate::ffm::View::Nothing)));
+
+        // App wiring: non-mouse focus and tab switch sites freeze FFM, while ffm_go does not.
+        assert!(body(MOD, "select_tab").contains("self.ffm_freeze()"));
+        assert!(body(include_str!("actions.rs"), "select_pane_dir").contains("self.ffm_freeze()"));
+        assert!(body(include_str!("pane_nav_ui.rs"), "focus_quietly").contains("self.ffm_freeze()"));
+        assert!(!body(UI, "ffm_go").contains("self.ffm_freeze()"));
     }
 
 /// Focus follows mouse: the find field's caret.

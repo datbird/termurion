@@ -1191,6 +1191,7 @@ impl App {
             self.select_tab(t);
             self.tabs[t].set_focused(id);
             self.tabs[t].zoomed = None;
+            self.ffm_freeze();
         }
     }
 

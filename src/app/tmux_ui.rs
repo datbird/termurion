@@ -64,6 +64,8 @@ pub(super) struct TmuxGw {
     /// Collapsed groups restored from `@tab_groups` that settle once this gateway's attach finishes.
     pub(super) collapsed: std::collections::BTreeSet<String>,
     pub(super) collapsed_armed: bool,
+    /// Pre-attach `modifyOtherKeys` level on the gateway pane, restored on detach.
+    pub(super) saved_mok: u8,
 }
 
 /// Tags for commands typed through C, above the controller's.
@@ -76,7 +78,7 @@ impl TmuxGw {
     pub(super) fn new(newline: &str, tolerate_unrecognized: bool, client: String, ctl: crate::tmux_controller::Controller, dcs_id: String) -> TmuxGw {
         let mut gw = Gateway::new(newline);
         gw.tolerate_unrecognized = tolerate_unrecognized;
-        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false, collapsed: Default::default(), collapsed_armed: false }
+        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false, collapsed: Default::default(), collapsed_armed: false, saved_mok: 0 }
     }
 
     /// A restored gateway starts again (`PS:2109-2115`): the session it was attached to, then
@@ -196,6 +198,7 @@ impl App {
         // The last gateway's release newlines would end this one's client.
         forget_release(&mut self.tmux_release, pane);
         let Some(p) = self.panes.get_mut(&pane) else { return };
+        let saved_mok = p.own().modify_other_keys();
         p.gateway = true;
         for line in BANNER {
             p.own_mut().print_message(line);
@@ -207,7 +210,8 @@ impl App {
         ctl.client = client;
         ctl.prefs = self.tmux_prefs(pane, client.1);
         crate::rlog!("tmux gateway started: pane {}", pane);
-        let t = TmuxGw::new(newline, self.globals.bool("TolerateUnrecognizedTmuxCommands"), name, ctl, dcs_id);
+        let mut t = TmuxGw::new(newline, self.globals.bool("TolerateUnrecognizedTmuxCommands"), name, ctl, dcs_id);
+        t.saved_mok = saved_mok;
         self.tmux.insert(pane, t);
     }
 
@@ -443,22 +447,16 @@ impl App {
             self.disinter(pane);
         }
         crate::rlog!("tmux gateway ended: pane {}", pane);
-        if let Some(late) = self.tmux.remove(&pane).and_then(|mut t| t.late_writes()) {
+        let removed = self.tmux.remove(&pane);
+        let saved_mok = removed.as_ref().map_or(0, |t| t.saved_mok);
+        if let Some(late) = removed.and_then(|mut t| t.late_writes()) {
             self.tmux_late.push((pane, late.0, late.1));
         }
         self.tmux_status.retain(|(g, _), _| *g != pane);
         self.tmux_end_panes(pane);
         self.tmux_forget_pids();
         if let Some(p) = self.panes.get_mut(&pane) {
-            p.own_mut().print_message("Detached");
-            p.gateway = false;
-            if unhook {
-                p.unhook_tmux();
-                if psmux {
-                    p.end_client();
-                    p.seal_tmux();
-                }
-            }
+            restore_gateway_pane(p, unhook, psmux, saved_mok);
         }
         self.bars.entry(pane).or_default().retain(|b| b.id != SLOW_BAR && b.id != HUNG_BAR);
         self.tmux_drop_double_bars(pane);
@@ -783,6 +781,20 @@ fn due_late(late: &mut Vec<(PaneId, Instant, Vec<u8>)>, now: Instant) -> Vec<(Pa
     due.into_iter().map(|(pane, _, bytes)| (pane, bytes)).collect()
 }
 
+/// Detaches a gateway pane back to an ordinary shell pane, restoring its pre-attach `modifyOtherKeys` level.
+fn restore_gateway_pane(p: &mut Pane, unhook: bool, psmux: bool, saved_mok: u8) {
+    p.own_mut().print_message("Detached");
+    p.gateway = false;
+    if unhook {
+        p.unhook_tmux();
+        if psmux {
+            p.end_client();
+            p.seal_tmux();
+        }
+    }
+    p.own_mut().set_modify_other_keys_level(saved_mok);
+}
+
 /// An alert with OK (iTerm2's NSAlert with one button).
 fn alert(owner: Option<isize>, title: &str, text: &str) {
     crate::platform::dialog::message(owner, title, text, crate::platform::dialog::Kind::Warning);
@@ -1031,6 +1043,37 @@ mod tests {
         assert!(!t.writes_due(t0 + RESTORE_WRITE_DELAY));
         assert!(t.gw.take_writes().is_empty());
         assert_eq!(t.late_writes(), None);
+    }
+
+    #[test]
+    fn tmux_detach_restores_gateway_modify_other_keys() {
+        for (initial, during) in [(0u8, b"\x1b[>4;2m".as_slice()), (2u8, b"\x1b[>4;0m".as_slice())] {
+            let mut p = Pane::recording(1, 80, 24);
+            p.own_mut().set_modify_other_keys_level(initial);
+            assert_eq!(p.own().modify_other_keys(), initial);
+
+            // Start tmux -CC gateway, saving pre-attach modifyOtherKeys level.
+            let saved_mok = p.own().modify_other_keys();
+            p.gateway = true;
+            let mut t = TmuxGw::new("\r", false, "client".into(), Controller::new(tmux_handshake::FIRST_FREE_TAG), "DCS-1".into());
+            t.saved_mok = saved_mok;
+
+            // Mutate the gateway's modifyOtherKeys during the session.
+            p.own_mut().feed(during);
+            assert_ne!(p.own().modify_other_keys(), initial);
+
+            // Detach restores the gateway pane's pre-attach modifyOtherKeys level.
+            restore_gateway_pane(&mut p, true, false, t.saved_mok);
+            assert!(!p.gateway);
+            assert_eq!(p.own().modify_other_keys(), initial);
+        }
+
+        let src = include_str!("tmux_ui.rs");
+        let prod = src.split("\n#[cfg(test)]").next().unwrap();
+        let start = prod.split("    fn tmux_start(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(start.contains("saved_mok") && start.contains("modify_other_keys()"));
+        let disc = prod.split("    pub(super) fn tmux_disconnected(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(disc.contains("restore_gateway_pane(") && disc.contains("saved_mok"));
     }
 }
 

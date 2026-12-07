@@ -154,6 +154,7 @@ impl App {
         let id = t.id;
         self.pane_seen.insert(id, pane);
         self.refresh_route();
+        self.ffm_freeze();
     }
 }
 

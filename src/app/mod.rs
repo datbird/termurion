@@ -3716,6 +3716,7 @@ impl App {
         self.bell_badge.tab_selected(&sessions);
         self.expand_selected_group();
         if changed {
+            self.ffm_freeze();
             self.dead_key.clear();
             self.flash_tab_bar();
             self.refresh_route();
@@ -6106,6 +6107,7 @@ impl App {
     }
 
     fn relayout_from(&mut self, from_layout_gw: Option<PaneId>) {
+        self.ffm_freeze();
         self.mark_state_dirty();
         if self.fit_bar_change() {
             // The Resized event lays the window out at its new size.
@@ -6160,6 +6162,7 @@ impl App {
         for id in reframe {
             self.refit_frame(id);
         }
+        self.ffm_rebaseline_if_needed();
         self.redraw();
     }
 
@@ -8715,6 +8718,7 @@ impl ApplicationHandler<UserEvent> for App {
         // Again after 13j's edge (S9): a pane focused by aggressive focus follows mouse stamps in
         // this pass, and the inferrer's focus check runs inside it (P20).
         self.sync_pane_activity();
+        self.ffm_rebaseline_if_needed();
         let hotkey_due = self.tick_hotkeys();
         let find_due = self.run_due_searches();
         let spotlight = self.tick_find_cursor();

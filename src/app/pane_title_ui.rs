@@ -271,6 +271,7 @@ impl App {
             self.tmux_zoom(focused);
         } else if let Some(t) = self.tabs.get_mut(self.active) {
             t.zoomed = if t.zoomed.is_some() { None } else { Some(t.focused()) };
+            self.ffm_freeze();
         }
     }
 
