@@ -1688,7 +1688,7 @@ impl Screen {
                 self.marks.right_open = None;
                 self.marks.extra_open = false;
                 self.marks.awaiting_b = true;
-                let events = self.prompt_state.a();
+                let events = self.prompt_state.a(aid.as_deref());
                 self.composer_events.extend(events);
                 let redraw = self.marks.in_command;
                 self.prompt_start(kind, aid, fresh_line);
@@ -3223,6 +3223,16 @@ mod tests {
         assert!(s.take_composer_events().is_empty());
         assert!(s.prompt_state.eligible);
         assert!(s.prompt_state.entering());
+
+        // Redrawing a prompt with the same aid while entering sets redrawn: true; a new aid does not.
+        let mut s = Screen::new(40, 10);
+        s.prompt_state.enabled = true;
+        s.feed(b"\x1b]133;A;aid=p1\x07$ \x1b]133;B\x07");
+        assert!(matches!(s.take_composer_events().as_slice(), [Event::Reveal { redrawn: false, .. }]));
+        s.feed(b"\r\n\x1b]133;A;aid=p1\x07$ \x1b]133;B\x07");
+        assert!(matches!(s.take_composer_events().as_slice(), [Event::Dismiss, Event::Reveal { redrawn: true, .. }]));
+        s.feed(b"\r\n\x1b]133;A;aid=p2\x07$ \x1b]133;B\x07");
+        assert!(matches!(s.take_composer_events().as_slice(), [Event::Dismiss, Event::Reveal { redrawn: false, .. }]));
     }
     #[test]
     fn accruing_through_long_output_does_bounded_work() {

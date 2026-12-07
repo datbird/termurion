@@ -53,8 +53,12 @@ impl WakeState {
     fn new() -> (Arc<WakeState>, Option<OwnedFd>) {
         match make_wake_pipe() {
             Ok((rx, tx)) => (Arc::new(WakeState { inner: Mutex::new(WakeInner::default()), cv: Condvar::new(), wake_tx: Some(tx) }), Some(rx)),
-            Err(_) => (Arc::new(WakeState { inner: Mutex::new(WakeInner::default()), cv: Condvar::new(), wake_tx: None }), None),
+            Err(_) => (WakeState::inactive(), None),
         }
+    }
+
+    fn inactive() -> Arc<WakeState> {
+        Arc::new(WakeState { inner: Mutex::new(WakeInner::default()), cv: Condvar::new(), wake_tx: None })
     }
 
     fn poke(&self) {
@@ -274,9 +278,9 @@ mod imp {
     const ANCESTOR_MASK: u32 = libc::IN_CREATE | libc::IN_MOVED_TO | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_DONT_FOLLOW | libc::IN_ONLYDIR;
 
     pub(super) struct Backend {
-        inotify: OwnedFd,
+        pub(super) inotify: OwnedFd,
         wake_rx: OwnedFd,
-        watches: HashMap<PathBuf, (i32, u32)>,
+        pub(super) watches: HashMap<PathBuf, (i32, u32)>,
     }
 
     impl Backend {
@@ -368,6 +372,11 @@ mod imp {
                     // SAFETY: offset + ev_size <= n, and read_unaligned handles any alignment.
                     let ev: libc::inotify_event = unsafe { std::ptr::read_unaligned(buf.0.as_ptr().add(offset).cast()) };
                     if (ev.mask & (libc::IN_IGNORED | libc::IN_DELETE_SELF | libc::IN_MOVE_SELF)) != 0 {
+                        if (ev.mask & libc::IN_MOVE_SELF) != 0 && (ev.mask & libc::IN_IGNORED) == 0 {
+                            // IN_MOVE_SELF leaves the kernel watch active, so remove it explicitly.
+                            // SAFETY: inotify fd and wd are valid.
+                            unsafe { libc::inotify_rm_watch(self.inotify.as_raw_fd(), ev.wd) };
+                        }
                         self.watches.retain(|_, (wd, _)| *wd != ev.wd);
                     }
                     let step = ev_size.saturating_add(ev.len as usize);
@@ -806,7 +815,6 @@ impl DynamicScanner {
     /// A folder refused by `system_local` asks once and starts no worker thread.
     pub fn start(folder: PathBuf, latency: Duration, notify: Notify) -> DynamicScanner {
         let reload = Arc::new(AtomicBool::new(false));
-        let (wake, wake_rx) = WakeState::new();
         #[cfg(test)]
         let (snapshots, waits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         if !crate::dynamic_profiles::system_local(&folder) {
@@ -815,7 +823,7 @@ impl DynamicScanner {
             return DynamicScanner {
                 folder,
                 reload,
-                wake,
+                wake: WakeState::inactive(),
                 #[cfg(test)]
                 snapshots,
                 #[cfg(test)]
@@ -823,6 +831,7 @@ impl DynamicScanner {
                 worker: None,
             };
         }
+        let (wake, wake_rx) = WakeState::new();
         register(&wake);
         let (f, r, w) = (folder.clone(), reload.clone(), wake.clone());
         #[cfg(test)]
@@ -968,17 +977,15 @@ impl ScriptsScanner {
 
     fn start_with(folder: PathBuf, notify: Notify, read_link: &dyn Fn(&Path) -> Option<PathBuf>) -> ScriptsScanner {
         let (event_tx, events) = mpsc::channel();
-        let (wake, wake_rx) = WakeState::new();
-        let force_slow = Arc::new(AtomicBool::new(false));
         #[cfg(test)]
-        let (snapshots, waits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let (force_slow, snapshots, waits) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
         if !scripts::ancestors_stay_local(&folder, read_link) {
             let _ = event_tx.send(ScanEvent::Done(ScanResult::default()));
             notify();
             return ScriptsScanner {
                 folder,
                 events,
-                wake,
+                wake: WakeState::inactive(),
                 held: false,
                 active: false,
                 #[cfg(test)]
@@ -990,6 +997,7 @@ impl ScriptsScanner {
                 worker: None,
             };
         }
+        let (wake, wake_rx) = WakeState::new();
         if let Some(judged) = LocalPath::judge(&folder) {
             let _ = localfs::create_dir_all(&judged);
         }
@@ -1568,5 +1576,45 @@ mod tests {
         let worker = s.worker.take().unwrap();
         drop(s);
         assert!(worker_finished_within(worker, Duration::from_millis(500)), "ScriptsScanner did not stop promptly on drop");
+    }
+
+    #[test]
+    fn non_local_folder_opens_no_wake_pipe() {
+        let _guard = WATCH_TEST_GATE.read().unwrap();
+        let mut dp = DynamicScanner::start(PathBuf::from("//host/share/dp"), Duration::from_millis(50), Arc::new(|| {}));
+        assert!(dp.worker.take().is_none());
+        assert!(dp.wake.wake_tx.is_none());
+
+        let net_tmp = TempDir::new("unix-sc-nopipe");
+        let net_dir = net_tmp.0.join("Scripts");
+        let above = net_tmp.0.clone();
+        let read_link = move |p: &Path| (p == above).then(|| PathBuf::from("//h/share"));
+        let mut sc = ScriptsScanner::start_with(net_dir, Arc::new(|| {}), &read_link);
+        assert!(sc.worker.take().is_none());
+        assert!(sc.wake.wake_tx.is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn move_self_removes_kernel_inotify_watch() {
+        let _guard = WATCH_TEST_GATE.read().unwrap();
+        let tmp = TempDir::new("unix-inotify-move-self");
+        let watched = tmp.0.join("watched");
+        let moved = tmp.0.join("moved");
+        std::fs::create_dir(&watched).unwrap();
+        let (rx, _tx) = make_wake_pipe().unwrap();
+        let mut backend = imp::Backend::new(rx).unwrap();
+        let out = backend.sync(&watched, 64, 2, false, false);
+        assert!(out.target_exists);
+        let old_wd = backend.watches.get(&watched).expect("watch registered").0;
+
+        std::fs::rename(&watched, &moved).unwrap();
+        assert!(backend.drain_events());
+        assert!(!backend.watches.values().any(|(wd, _)| *wd == old_wd));
+        // SAFETY: inotify fd is valid; verifying the kernel already removed old_wd (EINVAL).
+        assert_eq!(unsafe { libc::inotify_rm_watch(backend.inotify.as_raw_fd(), old_wd) }, -1);
+        assert_eq!(std::io::Error::last_os_error().raw_os_error(), Some(libc::EINVAL));
+        std::fs::write(moved.join("leak.txt"), "x").unwrap();
+        assert!(!backend.drain_events());
     }
 }

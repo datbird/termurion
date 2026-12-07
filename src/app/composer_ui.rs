@@ -640,7 +640,7 @@ impl App {
     pub(super) fn composer_events(&mut self, pane: PaneId, events: Vec<Event>) {
         for ev in events {
             match ev {
-                Event::Reveal { rows, text } => {
+                Event::Reveal { rows, text, redrawn } => {
                     if !self.globals.bool(AUTO_KEY) || self.have_auto_composer(pane) {
                         continue;
                     }
@@ -657,7 +657,7 @@ impl App {
                             // here it takes the keyboard when the terminal, dropdown or a
                             // field had it, as the dropdown does (Copy Mode keeps it).
                             let field_had = p.composer.field_focused || (p.composer.shown == Shown::Field && p.composer.focused);
-                            p.composer.reveal_in_status_bar(permanent);
+                            p.composer.reveal_in_status_bar(permanent, redrawn);
                             if (had_keys || field_had) && !copy {
                                 self.composer_field_take(pane, permanent);
                             }
@@ -666,16 +666,7 @@ impl App {
                         composer::RevealAt::Dropdown => {}
                     }
                     let (bg, fg, _) = p.screen_colors();
-                    let c = &mut p.composer;
-                    // `reset` (`CM:559-565`), then `isAutoComposer`, the reveal and `setPrefix:`.
-                    c.set_prefix(None);
-                    c.set_string("", true);
-                    c.saved = None;
-                    c.auto = true;
-                    c.shown = Shown::Dropdown;
-                    c.hidden = copy;
-                    c.set_prefix(Some(composer::auto_prefix(rows, text, fg, bg)));
-                    c.shell_provided = false;
+                    p.composer.reveal_auto_dropdown(composer::auto_prefix(rows, text, fg, bg), copy, redrawn);
                     self.composer_opened(pane);
                     if had_keys && !copy {
                         self.composer_take_keys(pane);
@@ -2727,5 +2718,84 @@ mod tests {
             assert!(body(name).contains("composer_ai_cancel(pane)"), "{name}");
         }
         assert!(src.matches("self.composer_ai_cancel(pane);").count() >= 7, "caret move and press cancel too");
+    }
+
+    #[test]
+    fn redrawn_prompt_with_same_aid_preserves_saved_text() {
+        use crate::palette::rgb;
+        use crate::prompt_state::{Event, PromptState};
+        let (fg, bg) = (rgb(255, 255, 255), rgb(0, 0, 0));
+        let prompt = vec!["$ ".to_string()];
+        let drive = |p: &mut PromptState, aid: Option<&str>| -> Vec<Event> {
+            let mut ev = p.a(aid);
+            ev.extend(p.b());
+            ev.extend(p.captured(Vec::new(), prompt.clone()));
+            ev
+        };
+
+        // Dropdown mode: same aid preserves typed text across dismiss + reveal; new aid or None clears it.
+        for (aid2, expect_kept) in [(Some("p1"), "echo hi"), (Some("p2"), ""), (None, "")] {
+            let mut ps = PromptState::default();
+            ps.enabled = true;
+            let mut c = composer::Composer::default();
+            for ev in drive(&mut ps, Some("p1")) {
+                if let Event::Reveal { rows, text, redrawn } = ev {
+                    c.reveal_auto_dropdown(composer::auto_prefix(rows, text, fg, bg), false, redrawn);
+                }
+            }
+            c.set_string("echo hi", true);
+            for ev in drive(&mut ps, aid2) {
+                match ev {
+                    Event::Dismiss => {
+                        c.dismiss();
+                    }
+                    Event::Reveal { rows, text, redrawn } => {
+                        c.reveal_auto_dropdown(composer::auto_prefix(rows, text, fg, bg), false, redrawn);
+                    }
+                    Event::Append(_) => {}
+                }
+            }
+            assert_eq!(c.contents(), expect_kept, "dropdown aid2={aid2:?}");
+            assert_eq!(c.saved, None);
+        }
+
+        // Status-bar mode (temporary field): same aid keeps typed text across dismiss + reveal; new aid or None clears it.
+        for (aid2, expect_kept) in [(Some("p1"), "echo hi"), (Some("p2"), ""), (None, "")] {
+            let mut ps = PromptState::default();
+            ps.enabled = true;
+            let mut c = composer::Composer::default();
+            for ev in drive(&mut ps, Some("p1")) {
+                if let Event::Reveal { redrawn, .. } = ev {
+                    c.reveal_in_status_bar(false, redrawn);
+                }
+            }
+            c.set_string("echo hi", true);
+            for ev in drive(&mut ps, aid2) {
+                match ev {
+                    Event::Dismiss => {
+                        c.dismiss();
+                    }
+                    Event::Reveal { redrawn, .. } => {
+                        c.reveal_in_status_bar(false, redrawn);
+                    }
+                    Event::Append(_) => {}
+                }
+            }
+            assert_eq!(c.contents(), expect_kept, "status-bar temporary aid2={aid2:?}");
+            assert_eq!(c.saved, None);
+        }
+
+        // Status-bar mode (permanent field): redrawn preserves saved; non-redrawn clears saved.
+        let mut c = composer::Composer::default();
+        c.saved = Some("draft".to_string());
+        c.reveal_in_status_bar(true, true);
+        assert_eq!(c.saved.as_deref(), Some("draft"));
+        c.reveal_in_status_bar(true, false);
+        assert_eq!(c.saved, None);
+
+        // Ensure composer_events wires redrawn into both reveal branches.
+        let src = include_str!("composer_ui.rs");
+        assert!(src.contains("p.composer.reveal_in_status_bar(permanent, redrawn);"));
+        assert!(src.contains("reveal_auto_dropdown(composer::auto_prefix(rows, text, fg, bg), copy, redrawn);"));
     }
 }

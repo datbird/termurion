@@ -271,7 +271,7 @@ pub fn action_description(t: &Table) -> String {
     match action {
         "BellTrigger" => "Ring Bell".into(),
         "AlertTrigger" => quoted("Show alert"),
-        "AnnotateTrigger" => quoted("Annotate as as"),
+        "AnnotateTrigger" => quoted("Annotate as"),
         "BounceTrigger" => format!("Bounce taskbar button {}", if p.trim() == "1" { "once" } else { "until focused" }),
         "iTermHyperlinkTrigger" => quoted("Make Hyperlink with URL"),
         "iTermRPCTrigger" => quoted("Invoke Script Function"),
@@ -583,6 +583,7 @@ mod tests {
     fn descriptions_follow_the_trigger_classes() {
         let d = |j: serde_json::Value| action_description(&table(j));
         assert_eq!(d(json!({"action": "BellTrigger"})), "Ring Bell");
+        assert_eq!(d(json!({"action": "AnnotateTrigger", "parameter": "hi"})), "Annotate as \u{201c}hi\u{201d}");
         assert_eq!(d(json!({"action": "BounceTrigger", "parameter": "0"})), "Bounce taskbar button until focused");
         assert_eq!(d(json!({"action": "BounceTrigger", "parameter": "1"})), "Bounce taskbar button once");
         assert_eq!(d(json!({"action": "HighlightTrigger", "parameter": "{#ff0000,}"})), "Highlight text #ff0000 over (no color)");

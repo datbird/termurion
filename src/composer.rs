@@ -451,25 +451,42 @@ impl Composer {
 
     /// A prompt's reveal into the status bar (`screenRevealComposerWithPrompt:`,
     /// `PS:15650-15663`, then `revealAutoComposerWithPrompt:`, `PS:8017-8035`): `reset`
-    /// (`CM:559-565`) clears the dropdown's text and the saved text, but with no dropdown
-    /// there is only the saved text to lose, so a temporary field that shows keeps what was
-    /// typed in it; `isAutoComposer` becomes true; `setPrefix:` reaches no dropdown and only
-    /// clears `haveShellProvidedText`. Without a visible layout field and with no temporary
-    /// one showing, a new temporary field opens with `_saved ?: @""`, which is empty after the
-    /// reset (`showComposerInStatusBar:`, `CM:192-215`).
-    pub fn reveal_in_status_bar(&mut self, component_visible: bool) {
-        self.saved = None;
+    /// (`CM:559-565`) clears the dropdown's text and the saved text, unless `keeping_saved`
+    /// is true (`resetKeepingSavedText`, `iTerm2 1e8de9559` for a redrawn prompt). A temporary
+    /// field that already shows keeps what was typed in it; `isAutoComposer` becomes true;
+    /// `setPrefix:` reaches no dropdown and only clears `haveShellProvidedText`. Without a
+    /// visible layout field and with no temporary one showing, a new temporary field opens
+    /// with `_saved ?: @""`.
+    pub fn reveal_in_status_bar(&mut self, component_visible: bool, keeping_saved: bool) {
+        if !keeping_saved {
+            self.saved = None;
+        }
         self.auto = true;
         self.shell_provided = false;
         if self.shown == Shown::Field {
             return;
         }
         self.prefix = None;
-        self.set_string("", true);
+        let kept = if keeping_saved && !component_visible { self.saved.take().unwrap_or_default() } else { String::new() };
+        self.set_string(&kept, true);
         if !component_visible {
             self.shown = Shown::Field;
             self.temporary = true;
         }
+    }
+
+    /// A prompt's reveal into the dropdown (`reset`/`resetKeepingSavedText`, `CM:559-565`, then
+    /// `isAutoComposer`, reveal and `setPrefix:`): clears unsent text unless `keeping_saved` is
+    /// true (a redrawn prompt while editing), restoring the text saved at dismiss.
+    pub fn reveal_auto_dropdown(&mut self, prefix: Prompt, hidden: bool, keeping_saved: bool) {
+        self.set_prefix(None);
+        let kept = if keeping_saved { self.saved.take().unwrap_or_default() } else { self.saved = None; String::new() };
+        self.set_string(&kept, true);
+        self.auto = true;
+        self.shown = Shown::Dropdown;
+        self.hidden = hidden;
+        self.set_prefix(Some(prefix));
+        self.shell_provided = false;
     }
 
     /// `showWithCommand:` (key action 64, `CM:123-139`) after `setStringValue:`
@@ -1815,7 +1832,7 @@ mod tests {
         c.set_string("typed", true);
         c.saved = Some("old".to_string());
         c.shell_provided = true;
-        c.reveal_in_status_bar(false);
+        c.reveal_in_status_bar(false, false);
         assert_eq!((c.shown, c.temporary, c.contents().as_str()), (Shown::Field, true, "typed"));
         assert_eq!(c.saved, None);
         assert!(c.auto && !c.shell_provided);
@@ -1823,17 +1840,31 @@ mod tests {
         // Nothing shows: a new, empty temporary field (the saved text is reset first).
         let mut c = Composer::default();
         c.saved = Some("draft".to_string());
-        c.reveal_in_status_bar(false);
+        c.reveal_in_status_bar(false, false);
         assert_eq!((c.shown, c.temporary, c.contents().as_str()), (Shown::Field, true, ""));
+        assert_eq!(c.saved, None);
+
+        // With keeping_saved (redrawn prompt): the new temporary field opens seeded from saved.
+        let mut c = Composer::default();
+        c.saved = Some("draft".to_string());
+        c.reveal_in_status_bar(false, true);
+        assert_eq!((c.shown, c.temporary, c.contents().as_str()), (Shown::Field, true, "draft"));
         assert_eq!(c.saved, None);
 
         // A visible layout field: nothing new shows and its own text is untouched.
         let mut c = Composer::default();
         c.field.load("mine");
         c.saved = Some("draft".to_string());
-        c.reveal_in_status_bar(true);
+        c.reveal_in_status_bar(true, false);
         assert_eq!(c.shown, Shown::Hidden);
         assert_eq!(c.field.text, "mine");
         assert_eq!(c.saved, None);
+
+        // With keeping_saved and a visible layout field: saved stays intact.
+        c.saved = Some("draft".to_string());
+        c.reveal_in_status_bar(true, true);
+        assert_eq!(c.shown, Shown::Hidden);
+        assert_eq!(c.field.text, "mine");
+        assert_eq!(c.saved.as_deref(), Some("draft"));
     }
 }

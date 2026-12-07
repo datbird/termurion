@@ -32,7 +32,7 @@ pub enum State {
 /// What the app must do for the Auto Composer (the delegate calls, `MS:8409-8445`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
-    Reveal { rows: Vec<styled_copy::Row>, text: Vec<String> },
+    Reveal { rows: Vec<styled_copy::Row>, text: Vec<String>, redrawn: bool },
     Dismiss,
     Append(String),
 }
@@ -53,13 +53,17 @@ pub struct PromptState {
     pub eligible: bool,
     /// The captured prompt's look, for `again`.
     rows: Vec<styled_copy::Row>,
+    /// The `aid` parameter from the most recent OSC 133;A mark.
+    prompt_start_aid: Option<String>,
+    /// True while receiving a prompt that repeats the active prompt's `aid` while entering.
+    redrawing_prompt: bool,
 }
 
 impl PromptState {
     /// `revealComposer` through the delegate (`MS:8409-8420`).
-    fn reveal(&mut self, rows: Vec<styled_copy::Row>, text: Vec<String>) -> Vec<Event> {
+    fn reveal(&mut self, rows: Vec<styled_copy::Row>, text: Vec<String>, redrawn: bool) -> Vec<Event> {
         self.eligible = true;
-        if self.enabled { vec![Event::Reveal { rows, text }] } else { Vec::new() }
+        if self.enabled { vec![Event::Reveal { rows, text, redrawn }] } else { Vec::new() }
     }
 
     fn dismiss(&self) -> Vec<Event> {
@@ -69,6 +73,7 @@ impl PromptState {
     /// `setAllowed:` (`PSM:189-204`): the soft alternate screen turns the machine off, and
     /// leaving it puts the machine back at ground whatever it was.
     pub fn set_allowed(&mut self, on: bool) -> Vec<Event> {
+        self.redrawing_prompt = false;
         if on {
             self.state = State::Ground;
             return Vec::new();
@@ -78,15 +83,19 @@ impl PromptState {
     }
 
     /// OSC 133;A (`PSM:291-305`). Accruing goes on without a dismiss (kept).
-    pub fn a(&mut self) -> Vec<Event> {
+    pub fn a(&mut self, aid: Option<&str>) -> Vec<Event> {
+        let previous_aid = self.prompt_start_aid.take();
+        self.prompt_start_aid = aid.map(str::to_owned);
         match self.state {
             State::Disabled | State::ReceivingPrompt => Vec::new(),
             State::Entering { .. } => {
                 self.state = State::ReceivingPrompt;
+                self.redrawing_prompt = aid.is_some() && aid == previous_aid.as_deref();
                 self.dismiss()
             }
             State::Ground | State::EchoingBack | State::Executing | State::Accruing { .. } => {
                 self.state = State::ReceivingPrompt;
+                self.redrawing_prompt = false;
                 Vec::new()
             }
         }
@@ -99,10 +108,12 @@ impl PromptState {
             State::Disabled | State::ReceivingPrompt => Vec::new(),
             State::Entering { .. } => {
                 self.state = State::Ground;
+                self.redrawing_prompt = false;
                 self.dismiss()
             }
             State::Ground | State::EchoingBack | State::Executing | State::Accruing { .. } => {
                 self.state = State::Ground;
+                self.redrawing_prompt = false;
                 Vec::new()
             }
         }
@@ -114,9 +125,10 @@ impl PromptState {
         if self.state == State::Disabled {
             return Vec::new();
         }
+        let redrawn = std::mem::take(&mut self.redrawing_prompt);
         self.rows = rows.clone();
         self.state = State::Entering { prompt: text.clone() };
-        self.reveal(rows, text)
+        self.reveal(rows, text, redrawn)
     }
 
     /// OSC 133;C (`PSM:355-370`).
@@ -125,14 +137,17 @@ impl PromptState {
             State::Disabled => Vec::new(),
             State::Ground | State::ReceivingPrompt | State::Executing => {
                 self.state = State::Ground;
+                self.redrawing_prompt = false;
                 Vec::new()
             }
             State::Entering { .. } => {
                 self.state = State::Ground;
+                self.redrawing_prompt = false;
                 self.dismiss()
             }
             State::EchoingBack | State::Accruing { .. } => {
                 self.state = State::Executing;
+                self.redrawing_prompt = false;
                 self.dismiss()
             }
         }
@@ -144,10 +159,12 @@ impl PromptState {
             State::Disabled => Vec::new(),
             State::Entering { .. } => {
                 self.state = State::Ground;
+                self.redrawing_prompt = false;
                 self.dismiss()
             }
             _ => {
                 self.state = State::Ground;
+                self.redrawing_prompt = false;
                 Vec::new()
             }
         }
@@ -157,6 +174,7 @@ impl PromptState {
     pub fn will_send(&mut self) {
         if matches!(self.state, State::Entering { .. }) {
             self.state = State::EchoingBack;
+            self.redrawing_prompt = false;
         }
     }
 
@@ -186,6 +204,7 @@ impl PromptState {
             return Vec::new();
         }
         self.state = State::Accruing { so_far: so_far + part, prompt, cursor };
+        self.redrawing_prompt = false;
         if part.is_empty() { Vec::new() } else { vec![Event::Append(part.to_string())] }
     }
 
@@ -195,7 +214,7 @@ impl PromptState {
             return Vec::new();
         }
         match &self.state {
-            State::Entering { prompt } | State::Accruing { prompt, .. } => vec![Event::Reveal { rows: self.rows.clone(), text: prompt.clone() }],
+            State::Entering { prompt } | State::Accruing { prompt, .. } => vec![Event::Reveal { rows: self.rows.clone(), text: prompt.clone(), redrawn: false }],
             _ => vec![Event::Dismiss],
         }
     }
@@ -362,7 +381,7 @@ mod tests {
 
     fn entering(p: &mut PromptState) {
         p.state = State::Ground;
-        p.a();
+        p.a(None);
         p.captured(Vec::new(), vec!["$ ".into()]);
     }
 
@@ -371,12 +390,12 @@ mod tests {
         let prompt = vec!["$ ".to_string()];
         let mut p = on();
         assert_eq!(p.state, State::Ground);
-        assert!(p.a().is_empty());
+        assert!(p.a(None).is_empty());
         assert_eq!(p.state, State::ReceivingPrompt);
         // B waits for the capture.
         assert!(p.b().is_empty());
         assert_eq!(p.state, State::ReceivingPrompt);
-        assert_eq!(p.captured(Vec::new(), prompt.clone()), vec![Event::Reveal { rows: Vec::new(), text: prompt.clone() }]);
+        assert_eq!(p.captured(Vec::new(), prompt.clone()), vec![Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: false }]);
         assert_eq!(p.state, State::Entering { prompt: prompt.clone() });
         assert!(p.entering());
         // The first part is trimmed of leading whitespace.
@@ -455,11 +474,11 @@ mod tests {
         assert_eq!(q.state, State::Ground);
         // A while Entering dismisses; while Accruing it does not (kept).
         entering(&mut q);
-        assert_eq!(q.a(), vec![Event::Dismiss]);
+        assert_eq!(q.a(None), vec![Event::Dismiss]);
         assert_eq!(q.state, State::ReceivingPrompt);
         entering(&mut q);
         q.output("ls", (1, 4));
-        assert!(q.a().is_empty());
+        assert!(q.a(None).is_empty());
         assert_eq!(q.state, State::ReceivingPrompt);
         // A capture outside ReceivingPrompt (a trigger) still reveals.
         q.state = State::Executing;
@@ -469,7 +488,7 @@ mod tests {
         // set_allowed(false): Disabled with Dismiss; nothing moves it but set_allowed(true).
         assert_eq!(q.set_allowed(false), vec![Event::Dismiss]);
         assert_eq!(q.state, State::Disabled);
-        for ev in [q.a(), q.b(), q.captured(Vec::new(), prompt.clone()), q.c(), q.d(), q.output("x", (9, 9))] {
+        for ev in [q.a(None), q.b(), q.captured(Vec::new(), prompt.clone()), q.c(), q.d(), q.output("x", (9, 9))] {
             assert!(ev.is_empty());
             assert_eq!(q.state, State::Disabled);
         }
@@ -479,7 +498,7 @@ mod tests {
         // With the setting off: a reveal is not delivered, only marks the session eligible;
         // Dismiss and Append are not delivered and echoed text is not followed.
         let mut off = PromptState::default();
-        off.a();
+        off.a(None);
         assert!(!off.eligible);
         assert!(off.captured(Vec::new(), prompt.clone()).is_empty());
         assert!(off.eligible);
@@ -496,11 +515,11 @@ mod tests {
         // otherwise.
         let mut q = on();
         let rows = vec![styled_copy::Row { runs: Vec::new(), hard_end: true }];
-        q.a();
+        q.a(None);
         q.captured(rows.clone(), prompt.clone());
-        assert_eq!(q.again(), vec![Event::Reveal { rows: rows.clone(), text: prompt.clone() }]);
+        assert_eq!(q.again(), vec![Event::Reveal { rows: rows.clone(), text: prompt.clone(), redrawn: false }]);
         q.output("ls", (1, 4));
-        assert_eq!(q.again(), vec![Event::Reveal { rows: rows.clone(), text: prompt.clone() }]);
+        assert_eq!(q.again(), vec![Event::Reveal { rows: rows.clone(), text: prompt.clone(), redrawn: false }]);
         q.c();
         assert_eq!(q.again(), vec![Event::Dismiss]);
         q.state = State::Ground;
@@ -572,10 +591,72 @@ mod tests {
         // Turned on while entering: reveals with the captured prompt.
         let mut q = PromptState::default();
         entering(&mut q);
-        assert_eq!(q.set_enabled(true), vec![Event::Reveal { rows: Vec::new(), text: vec!["$ ".into()] }]);
+        assert_eq!(q.set_enabled(true), vec![Event::Reveal { rows: Vec::new(), text: vec!["$ ".into()], redrawn: false }]);
         assert!(q.eligible);
         // Turned off: nothing is delivered (a shown Auto Composer stays up, kept).
         assert!(q.set_enabled(false).is_empty());
         assert!(q.eligible);
+    }
+
+    #[test]
+    fn redrawn_prompt_with_same_aid_preserves_saved_text() {
+        let prompt = vec!["$ ".to_string()];
+        let draw = |p: &mut PromptState, aid: Option<&str>| {
+            let mut ev = p.a(aid);
+            ev.extend(p.b());
+            ev.extend(p.captured(Vec::new(), prompt.clone()));
+            ev
+        };
+
+        // Same aid while entering: Dismiss then Reveal with redrawn: true.
+        let mut p = on();
+        assert_eq!(draw(&mut p, Some("p1")), vec![Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: false }]);
+        assert_eq!(draw(&mut p, Some("p1")), vec![Event::Dismiss, Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: true }]);
+
+        // Different aid: Dismiss then Reveal with redrawn: false.
+        let mut p = on();
+        draw(&mut p, Some("p1"));
+        assert_eq!(draw(&mut p, Some("p2")), vec![Event::Dismiss, Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: false }]);
+
+        // Missing aid (None): Dismiss then Reveal with redrawn: false.
+        let mut p = on();
+        draw(&mut p, None);
+        assert_eq!(draw(&mut p, None), vec![Event::Dismiss, Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: false }]);
+
+        // After a sent command (or interrupt or D mark), the next prompt is new even if aid repeats.
+        let mut p = on();
+        draw(&mut p, Some("p1"));
+        p.will_send();
+        p.c();
+        p.d();
+        assert_eq!(draw(&mut p, Some("p1")), vec![Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: false }]);
+
+        let mut p = on();
+        draw(&mut p, Some("p1"));
+        p.c();
+        p.d();
+        assert_eq!(draw(&mut p, Some("p1")), vec![Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: false }]);
+
+        let mut p = on();
+        draw(&mut p, Some("p1"));
+        p.d();
+        assert_eq!(draw(&mut p, Some("p1")), vec![Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: false }]);
+
+        // A redraw followed by a sent command still treats the next prompt as new.
+        let mut p = on();
+        draw(&mut p, Some("p1"));
+        assert_eq!(draw(&mut p, Some("p1")), vec![Event::Dismiss, Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: true }]);
+        p.will_send();
+        p.c();
+        p.d();
+        assert_eq!(draw(&mut p, Some("p1")), vec![Event::Reveal { rows: Vec::new(), text: prompt.clone(), redrawn: false }]);
+
+        // set_allowed(false) clears redrawing_prompt.
+        let mut p = on();
+        draw(&mut p, Some("p1"));
+        assert_eq!(p.a(Some("p1")), vec![Event::Dismiss]);
+        assert_eq!(p.set_allowed(false), vec![Event::Dismiss]);
+        assert!(p.set_allowed(true).is_empty());
+        assert_eq!(p.captured(Vec::new(), prompt.clone()), vec![Event::Reveal { rows: Vec::new(), text: prompt, redrawn: false }]);
     }
 }
