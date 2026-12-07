@@ -134,7 +134,7 @@ impl App {
         let mut updates: Vec<(PaneId, crate::floating::CellRect)> = Vec::new();
         let probe = Rect { x: 0.0, y: 0.0, w: 10_000.0, h: 10_000.0 };
         for f in &tab.floats.list {
-            if !f.tmux_owned || drag_pane == Some(f.pane) {
+            if !f.tmux_owned || drag_pane == Some(f.pane) || tab.zoomed == Some(f.pane) {
                 continue;
             }
             let Some((_, wp, _)) = self.tmux_of(f.pane) else { continue };

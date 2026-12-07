@@ -127,7 +127,7 @@ impl App {
         }
         let back = self.current_window();
         let out = match (b.on, receiver) {
-            (On::Function, _) => self.builtin_function(b.name, &args),
+            (On::Function, _) => self.builtin_function(b.name, &args, sync),
             (On::Session, Some((_, pane))) => self.session_method(b.name, pane, &args),
             (On::Tab, Some((_, tab))) => self.tab_method(b.name, tab, &args),
             (On::Window, Some((_, key))) => self.window_method(key, &args),
@@ -174,7 +174,7 @@ impl App {
         s.parse::<u64>().ok().filter(|p| p.to_string() == s).filter(|p| ids.pane_tab(*p).is_some() || (!shown && ids.buried(*p))).ok_or(bf::NO_SUCH_SESSION)
     }
 
-    fn builtin_function(&mut self, name: &str, args: &BTreeMap<String, Value>) -> HostOutcome {
+    fn builtin_function(&mut self, name: &str, args: &BTreeMap<String, Value>, sync: bool) -> HostOutcome {
         match name {
             "count" => done(bf::count(args.get("array"))),
             "urlEncode" => done(bf::url_encode(args.get("string"))),
@@ -439,7 +439,7 @@ impl App {
                 }
                 HostOutcome::Done(Value::Null)
             }
-            "create_floating_pane" => self.builtin_create_floating_pane(args),
+            "create_floating_pane" => self.builtin_create_floating_pane(args, sync),
             "dock_floating_pane" => self.builtin_dock_floating_pane(args),
             "set_floating_pane_frame" => self.builtin_set_floating_pane_frame(args),
             "raise_floating_pane" => self.builtin_raise_floating_pane(args),
@@ -447,20 +447,20 @@ impl App {
         }
     }
 
-    fn builtin_create_floating_pane(&mut self, args: &BTreeMap<String, Value>) -> HostOutcome {
+    fn builtin_create_floating_pane(&mut self, args: &BTreeMap<String, Value>, sync: bool) -> HostOutcome {
         let Some(tab_id_text) = args.get("tab_id").and_then(id_text) else {
-            return failed("No such tab");
+            return failed(crate::floating::ERR_NO_SUCH_TAB);
         };
         let ids = self.api_ids();
         let Some(tab_id) = ids.tab_by_id(&tab_id_text) else {
-            return failed("No such tab");
+            return failed(crate::floating::ERR_NO_SUCH_TAB);
         };
         let Some(k) = ids.tab_window(tab_id) else {
-            return failed("No such tab");
+            return failed(crate::floating::ERR_NO_SUCH_TAB);
         };
         let back = self.current_window();
         if !self.window_id_of_key(k).is_some_and(|w| self.enter(w)) {
-            return failed("No such tab");
+            return failed(crate::floating::ERR_NO_SUCH_TAB);
         }
         let restore = |app: &mut App| {
             if let Some(b) = back {
@@ -469,16 +469,16 @@ impl App {
         };
         let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
             restore(self);
-            return failed("No such tab");
+            return failed(crate::floating::ERR_NO_SUCH_TAB);
         };
         if !self.can_create_floating_pane_in(tab_idx) {
             restore(self);
-            return failed("Can't add a floating pane to this tab now");
+            return failed(crate::floating::ERR_CANNOT_CREATE);
         }
         let guid = if let Some(name) = str_arg(args, "profile") {
             let Some(p) = self.store.profiles.iter().find(|p| p.name() == name) else {
                 restore(self);
-                return failed("No such profile");
+                return failed(crate::floating::ERR_NO_SUCH_PROFILE);
             };
             p.guid()
         } else {
@@ -486,10 +486,15 @@ impl App {
         };
         let is_tmux = self.tabs[tab_idx].is_tmux_tab() || self.tabs[tab_idx].any_pane(&|p| self.tmux_of(p).is_some());
         if is_tmux {
+            // Synchronous calls cannot wait on tmux, so answer null without acting.
+            if sync {
+                restore(self);
+                return HostOutcome::Done(Value::Null);
+            }
             let started = self.start_tmux_floating_pane_in(tab_idx);
             restore(self);
             let Some((gw, tag)) = started else {
-                return failed("Failed to create the floating pane");
+                return failed(crate::floating::ERR_CREATE_FAILED);
             };
             let token = self.builtin_token();
             self.api_tmux_float_reqs.insert((gw, tag), token);
@@ -499,7 +504,7 @@ impl App {
         restore(self);
         match created {
             Some(id) => HostOutcome::Done(Value::String(id.to_string())),
-            None => failed("Failed to create the floating pane"),
+            None => failed(crate::floating::ERR_CREATE_FAILED),
         }
     }
 
@@ -508,7 +513,7 @@ impl App {
             return;
         };
         let Some(wp) = pane else {
-            self.api_rpc_done.push_back((token, Err(Failure::plain("Failed to create the floating pane"))));
+            self.api_rpc_done.push_back((token, Err(Failure::plain(crate::floating::ERR_CREATE_FAILED))));
             return;
         };
         if let Some(id) = self.tmux.get(&gw).and_then(|t| t.panes.get(&wp)).map(|(id, _)| *id).filter(|id| self.panes.contains_key(id)) {
@@ -523,7 +528,7 @@ impl App {
             if let Some(tokens) = self.api_tmux_float_panes.remove(&(gw, p.pane)) {
                 let res = match self.tmux.get(&gw).and_then(|t| t.panes.get(&p.pane)).map(|(id, _)| *id).filter(|id| self.panes.contains_key(id)) {
                     Some(id) => Ok(Value::String(id.to_string())),
-                    None => Err(Failure::plain("Failed to create the floating pane")),
+                    None => Err(Failure::plain(crate::floating::ERR_CREATE_FAILED)),
                 };
                 for token in tokens {
                     self.api_rpc_done.push_back((token, res.clone()));
@@ -548,11 +553,11 @@ impl App {
         };
         if !self.tabs.iter().any(|t| t.floats.contains(pane)) {
             restore(self);
-            return failed("The session is not in a floating pane");
+            return failed(crate::floating::ERR_NOT_A_FLOAT);
         }
         if !self.dock_floating_pane(pane) {
             restore(self);
-            return failed("Can't dock this floating pane now");
+            return failed(crate::floating::ERR_CANNOT_DOCK);
         }
         restore(self);
         HostOutcome::Done(Value::Null)
@@ -564,10 +569,10 @@ impl App {
             Err(why) => return failed(why),
         };
         let (Some(x), Some(y), Some(width), Some(height)) = (num_arg(args, "x"), num_arg(args, "y"), num_arg(args, "width"), num_arg(args, "height")) else {
-            return failed("Invalid frame");
+            return failed(crate::floating::ERR_INVALID_FRAME);
         };
         if ![x, y, width, height].iter().all(|v| v.is_finite()) {
-            return failed("Invalid frame");
+            return failed(crate::floating::ERR_INVALID_FRAME);
         }
         let back = self.current_window();
         if !self.enter_pane_window(pane) {
@@ -580,16 +585,16 @@ impl App {
         };
         let Some(tab_idx) = self.tabs.iter().position(|t| t.floats.contains(pane)) else {
             restore(self);
-            return failed("The session is not in a floating pane");
+            return failed(crate::floating::ERR_NOT_A_FLOAT);
         };
         if !self.float_can_resize(pane) {
             restore(self);
-            return failed("Can't move or resize this floating pane now");
+            return failed(crate::floating::ERR_CANNOT_RESIZE);
         }
         let area = self.pane_area_for(&self.tabs[tab_idx]);
         let Some(metrics) = self.tabs[tab_idx].floats.get(pane).map(|f| self.float_metrics(&self.tabs[tab_idx], f)) else {
             restore(self);
-            return failed("The session is not in a floating pane");
+            return failed(crate::floating::ERR_NOT_A_FLOAT);
         };
         if let Some((gw, wp, _)) = self.tmux_of(pane) {
             let f = self.tabs[tab_idx].floats.get(pane).unwrap().clone();
@@ -606,15 +611,11 @@ impl App {
             restore(self);
             return HostOutcome::Done(Value::Null);
         }
-        let fit = metrics.grid_fitting(width.max(0.0) as f32, height.max(0.0) as f32);
-        let max_g = metrics.maximum_grid(area.w, area.h);
-        let (cols, rows) = crate::floating::Metrics::clamp_grid(fit.0, fit.1, (crate::floating::MIN_COLS, crate::floating::MIN_ROWS), max_g);
-        let (w_px, h_px) = metrics.frame_size(cols, rows);
-        let (cx, cy) = crate::floating::clamp_origin(x as f32, y as f32, w_px, h_px, area.w, area.h);
+        let (frame, anchored) = fit_native_float_frame(x, y, width, height, (area.w, area.h), metrics);
         if let Some(f) = self.tabs[tab_idx].floats.get_mut(pane) {
             f.maximized = None;
-            f.frame = crate::floating::CellRect::new(cx, cy, cols, rows);
-            f.anchored = crate::floating::anchored_edges(cx, cy, w_px, h_px, area.w, area.h);
+            f.frame = frame;
+            f.anchored = anchored;
         }
         if let Some(g) = self.gpu.as_mut() {
             g.scene.invalidate();
@@ -643,10 +644,13 @@ impl App {
         };
         if !self.tabs.iter().any(|t| t.floats.contains(pane)) {
             restore(self);
-            return failed("The session is not in a floating pane");
+            return failed(crate::floating::ERR_NOT_A_FLOAT);
         }
-        self.raise_float(pane, to_front);
+        let ok = self.raise_float(pane, to_front);
         restore(self);
+        if !ok {
+            return failed(crate::floating::ERR_CANNOT_RESIZE);
+        }
         HostOutcome::Done(Value::Null)
     }
 
@@ -1116,6 +1120,17 @@ fn dialog_token(d: &Dialog) -> u64 {
     }
 }
 
+/// Snaps `(x, y, width, height)` to whole cells and clamps inside `container`.
+fn fit_native_float_frame(x: f64, y: f64, width: f64, height: f64, container: (f32, f32), metrics: crate::floating::Metrics) -> (crate::floating::CellRect, (bool, bool)) {
+    let fit = metrics.grid_fitting(width.max(0.0) as f32, height.max(0.0) as f32);
+    let max_g = metrics.maximum_grid(container.0, container.1);
+    let (cols, rows) = crate::floating::Metrics::clamp_grid(fit.0, fit.1, (crate::floating::MIN_COLS, crate::floating::MIN_ROWS), max_g);
+    let (w_px, h_px) = metrics.frame_size(cols, rows);
+    let (cx, cy) = crate::floating::clamp_origin(x as f32, y as f32, w_px, h_px, container.0, container.1);
+    let anchored = crate::floating::anchored_edges(cx, cy, w_px, h_px, container.0, container.1);
+    (crate::floating::CellRect::new(cx, cy, cols, rows), anchored)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1173,7 +1188,18 @@ mod tests {
         let mv = body("builtin_move_tab");
         assert!(mv.contains("let Some(tab) = ids.tab_by_id(&id) else { return failed(bf::NO_SUCH_TAB) }"));
         let src = include_str!("builtin_ui.rs");
-        assert_eq!(src[..src.find("#[cfg(test)]").unwrap()].matches("bf::unread_count_error(n)").count(), 2, "the function and the session method");
+        assert_eq!(src[..src.find("/// Snaps `(x, y, width, height)` to whole cells and clamps inside `container`.
+fn fit_native_float_frame(x: f64, y: f64, width: f64, height: f64, container: (f32, f32), metrics: crate::floating::Metrics) -> (crate::floating::CellRect, (bool, bool)) {
+    let fit = metrics.grid_fitting(width.max(0.0) as f32, height.max(0.0) as f32);
+    let max_g = metrics.maximum_grid(container.0, container.1);
+    let (cols, rows) = crate::floating::Metrics::clamp_grid(fit.0, fit.1, (crate::floating::MIN_COLS, crate::floating::MIN_ROWS), max_g);
+    let (w_px, h_px) = metrics.frame_size(cols, rows);
+    let (cx, cy) = crate::floating::clamp_origin(x as f32, y as f32, w_px, h_px, container.0, container.1);
+    let anchored = crate::floating::anchored_edges(cx, cy, w_px, h_px, container.0, container.1);
+    (crate::floating::CellRect::new(cx, cy, cols, rows), anchored)
+}
+
+#[cfg(test)]").unwrap()].matches("bf::unread_count_error(n)").count(), 2, "the function and the session method");
     }
 
     #[test]
@@ -1230,5 +1256,50 @@ mod tests {
         assert_eq!(id_text(&json!(5)), Some("5".to_string()));
         assert_eq!(id_text(&json!("5")), Some("5".to_string()));
         assert_eq!(id_text(&json!([])), None);
+    }
+
+    #[test]
+    fn floating_pane_builtins_round_trip() {
+        use crate::floating::{ERR_CANNOT_CREATE, ERR_CANNOT_DOCK, ERR_CANNOT_RESIZE, ERR_CREATE_FAILED, ERR_INVALID_FRAME, ERR_NOT_A_FLOAT, ERR_NO_SUCH_PROFILE, ERR_NO_SUCH_TAB, Float, Floats, Metrics};
+        // Catalog signatures and type checking for all 4 built-ins.
+        let create = bf::find(On::Function, "iterm2.create_floating_pane(tab_id,profile)").unwrap();
+        let dock = bf::find(On::Function, "iterm2.dock_floating_pane(session)").unwrap();
+        let set_frame = bf::find(On::Function, "iterm2.set_floating_pane_frame(session,x,y,width,height)").unwrap();
+        let raise = bf::find(On::Function, "iterm2.raise_floating_pane(session,to_front)").unwrap();
+        assert!(bf::type_check(create, &[("tab_id".into(), json!("1"))].into()).is_ok());
+        assert!(bf::type_check(dock, &[("session".into(), json!("1"))].into()).is_ok());
+        assert!(bf::type_check(set_frame, &[("session".into(), json!("1")), ("x".into(), json!(10)), ("y".into(), json!(20)), ("width".into(), json!(400)), ("height".into(), json!(240))].into()).is_ok());
+        assert!(bf::type_check(raise, &[("session".into(), json!("1"))].into()).is_ok());
+
+        // Frame fitting snaps to whole cells and clamps inside the container, including negative coordinates.
+        let m = Metrics { cell: (10.0, 20.0), chrome: (2.0, 24.0) };
+        let (frame, anchored) = fit_native_float_frame(-50.0, 30.0, 325.0, 225.0, (800.0, 600.0), m);
+        assert_eq!((frame.x, frame.y), (0.0, 30.0));
+        assert_eq!((frame.cols, frame.rows), (32, 10));
+        assert_eq!(anchored, (false, false));
+        let (rframe, ranchored) = fit_native_float_frame(700.0, 30.0, 322.0, 224.0, (800.0, 600.0), m);
+        assert_eq!(rframe.x, 800.0 - 322.0);
+        assert_eq!(ranchored, (true, false));
+
+        // Z-order and dock operations update Floats cleanly.
+        let mut floats = Floats::default();
+        floats.push(Float::new(1, frame));
+        floats.push(Float::new(2, frame));
+        assert!(floats.send_to_back(2));
+        assert_eq!(floats.panes().collect::<Vec<_>>(), vec![2, 1]);
+        assert!(floats.bring_to_front(2));
+        assert_eq!(floats.panes().collect::<Vec<_>>(), vec![1, 2]);
+        assert!(floats.dock(1).is_some());
+        assert!(!floats.contains(1));
+
+        // Sync tmux create guard, raise bool propagation, and canonical ERR_* messages stay wired.
+        let create_body = body("builtin_create_floating_pane");
+        assert!(create_body.contains("if sync {\n                restore(self);\n                return HostOutcome::Done(Value::Null);\n            }"));
+        for err in [ERR_NO_SUCH_TAB, ERR_CANNOT_CREATE, ERR_NO_SUCH_PROFILE, ERR_CREATE_FAILED, ERR_NOT_A_FLOAT, ERR_CANNOT_DOCK, ERR_INVALID_FRAME, ERR_CANNOT_RESIZE] {
+            let _ = err;
+        }
+        let raise_body = body("builtin_raise_floating_pane");
+        assert!(raise_body.contains("if !ok {\n            return failed(crate::floating::ERR_CANNOT_RESIZE);"));
+        assert!(create_body.contains("crate::floating::ERR_NO_SUCH_TAB"), "uses ERR_NO_SUCH_TAB");
     }
 }

@@ -1497,15 +1497,9 @@ impl Controller {
             let flags = Self::relative_flags(dx, dy, "R", "L", "D", "U");
             cmds.push((format!("move-pane -t \"%{pane}\" {flags}"), None, tolerate));
         }
-        let mut grow = Vec::new();
-        if dw != 0 {
-            grow.push(format!("-R {dw}"));
-        }
-        if dh != 0 {
-            grow.push(format!("-D {dh}"));
-        }
-        if !grow.is_empty() {
-            cmds.push((format!("resize-pane -t \"%{pane}\" {}", grow.join(" ")), None, tolerate));
+        if dw != 0 || dh != 0 {
+            let flags = Self::relative_flags(dw, dh, "R", "L", "D", "U");
+            cmds.push((format!("resize-pane -t \"%{pane}\" {flags}"), None, tolerate));
         }
         if !cmds.is_empty() {
             gw.send_list(cmds, false);
@@ -3984,7 +3978,9 @@ mod tests {
         }
         r.sent();
         r.ctl.resize_floating_pane(2, 3, -2, 4, -1, &mut r.gw);
-        assert_eq!(r.sent(), "move-pane -t \"%2\" -R 3 -U 2; resize-pane -t \"%2\" -R 4 -D -1\r");
+        assert_eq!(r.sent(), "move-pane -t \"%2\" -R 3 -U 2; resize-pane -t \"%2\" -R 4 -U 1\r");
+        r.ctl.resize_floating_pane(2, -1, 2, -3, 5, &mut r.gw);
+        assert_eq!(r.sent(), "move-pane -t \"%2\" -L 1 -D 2; resize-pane -t \"%2\" -L 3 -D 5\r");
         // Divider drag on a window with floats falls back to resize-pane instead of select-layout.
         r.ctl.move_divider(0, &[0], 5, true, &mut r.gw);
         let div = r.sent();
@@ -4049,6 +4045,31 @@ mod tests {
         assert!(cmds.contains("break-pane -W -s \"%0\""));
         assert!(cmds.contains("move-pane -t \"%1\" -z 0"));
         assert!(cmds.contains("move-pane -t \"%1\" -z 9999"));
+    }
+
+    #[test]
+    fn zoomed_tmux_float_reports_zoom_size() {
+        let unzoomed = r#"{"V":2,"L":{"t":"h","w":100,"h":40,"x":0,"y":0,"c":[{"t":"p","I":"%0","w":100,"h":40,"x":0,"y":0},{"t":"p","I":"%1","w":30,"h":10,"x":10,"y":5,"z":0}]}}"#;
+        let zoomed_vis = r#"{"V":2,"L":{"t":"p","I":"%1","w":100,"h":40,"x":0,"y":0,"z":0}}"#;
+        let row = format!("main\t@0\tbash\t100\t40\t{unzoomed}\t*\t1\t{unzoomed}\toff");
+        let mut r = Rig::with_version(3.8);
+        r.ctl.client = (100, 40);
+        r.lines(&["%session-changed $0 main"]);
+        r.sent();
+        reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+        reply_where(&mut r, |q| matches!(q, Req::ListWindows), &row);
+        while let Some(tag) = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::Capture { .. })).map(|(t, _)| *t) {
+            r.ctl.reply(tag, true, "", b"", &mut r.gw);
+        }
+        r.gw.accept_notifications();
+        let line = format!("%layout-change @0 {unzoomed} {zoomed_vis} *Z");
+        let actions = r.lines(&[&line]);
+        let relayout = actions.iter().find(|a| matches!(a, Action::Relayout { .. })).expect("Relayout");
+        let Action::Relayout { floats, visible_floats, zoomed, zoom, .. } = relayout else { unreachable!() };
+        assert_eq!(*zoomed, Some(true));
+        assert_eq!(*zoom, Some((1, 100, 40)));
+        assert_eq!(floats.len(), 1);
+        assert_eq!(visible_floats.as_ref().map(|v| v.iter().map(|f| f.pane).collect::<Vec<_>>()), Some(vec![1]));
     }
 
     #[test]

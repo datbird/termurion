@@ -471,7 +471,7 @@ impl App {
             return Some(crate::tmux_windows::gateway_title(&prefix, &base, &t.client));
         }
         self.panes.get(&pane).and_then(|p| p.tmux_io())?;
-        self.tabs.iter().chain(self.windows.parked().flat_map(|(_, s)| s.tabs.iter())).find(|t| t.layout.panes().contains(&pane)).and_then(|t| t.title.clone())
+        self.tabs.iter().chain(self.windows.parked().flat_map(|(_, s)| s.tabs.iter())).find(|t| t.has_pane(pane)).and_then(|t| t.title.clone())
     }
 
     /// The client name of the tmux session that shows `pane`.

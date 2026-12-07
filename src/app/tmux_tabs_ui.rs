@@ -448,7 +448,7 @@ impl App {
     /// the pane's own window.
     pub(super) fn tmux_break(&mut self, pane: PaneId, to_tab: bool, at: Option<(i32, i32)>, beside: Option<u32>) -> bool {
         let Some((gw, p, window)) = self.tmux_of(pane) else { return false };
-        if self.tabs.iter().find(|t| t.layout.panes().contains(&pane)).is_none_or(|t| t.layout.panes().len() < 2) {
+        if self.tabs.iter().find(|t| t.has_pane(pane)).is_none_or(|t| t.pane_count() < 2) {
             return false;
         }
         // A new window opens a little right of and below this one (iTerm2's +10, -10).
@@ -595,7 +595,7 @@ impl App {
         for (gw, actions, whole) in std::mem::take(&mut self.tmux_pending_close) {
             self.tmux_actions(gw, actions, event_loop);
             if whole {
-                let panes: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.layout.panes()).collect();
+                let panes: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.all_panes()).collect();
                 self.begin_undo(crate::undo_close::Kind::Window, &panes);
                 for p in panes {
                     self.close_pane(p, event_loop);
@@ -936,9 +936,14 @@ impl App {
         tab.title = Some(self.tmux_title(&window.name));
         tab.tmux_node = Some(node.clone());
         if window_zoomed {
-            tab.zoomed = Some(focused);
+            let zoomed_id = match visible_floats.as_deref() {
+                Some([vf]) => ids.get(&vf.pane).copied().unwrap_or(focused),
+                _ => focused,
+            };
+            tab.zoomed = Some(zoomed_id);
         }
-        self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), window_zoomed);
+        let zoomed_pane = tab.zoomed;
+        self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), zoomed_pane);
         if let Some(t) = self.tmux.get_mut(&gw) {
             t.window_names.insert(window.id, window.name.clone());
         }
@@ -1069,7 +1074,7 @@ impl App {
         tab: &mut Tab,
         floats: &[crate::tmux_layout::FloatingLeaf],
         visible_floats: Option<&[crate::tmux_layout::FloatingLeaf]>,
-        zoomed: bool,
+        zoomed_pane: Option<PaneId>,
     ) {
         let mut next = Vec::with_capacity(floats.len());
         for fl in floats {
@@ -1077,7 +1082,8 @@ impl App {
                 continue;
             };
             let borderless = self.tmux.get(&gw).is_some_and(|t| t.ctl.pane_is_borderless(fl.pane));
-            let hidden_by_tmux = zoomed && visible_floats.is_some_and(|vis| !vis.iter().any(|v| v.pane == fl.pane));
+            let is_zoomed_float = zoomed_pane == Some(id);
+            let hidden_by_tmux = zoomed_pane.is_some() && visible_floats.is_some_and(|vis| !vis.iter().any(|v| v.pane == fl.pane));
             let mut f = tab.floats.get(id).cloned().unwrap_or_else(|| {
                 crate::floating::Float::new(
                     id,
@@ -1092,6 +1098,7 @@ impl App {
             f.tmux_owned = true;
             f.title_bar = !borderless;
             f.hidden_by_tmux = hidden_by_tmux;
+            f.maximized = is_zoomed_float.then_some(f.frame);
             f.frame.cols = fl.w.clamp(1, u16::MAX as u32) as u16;
             f.frame.rows = fl.h.clamp(1, u16::MAX as u32) as u16;
             next.push(f);
@@ -1143,12 +1150,18 @@ impl App {
             tmp.tmux_node = Some(node.clone());
             match kept_ids.first().copied() {
                 Some(anchor) => {
-                    let mut was_zoomed = false;
+                    let mut next_zoomed = None;
+                    let mut had_floats = Vec::new();
                     self.with_tab_of(anchor, |t| {
-                        was_zoomed = t.zoomed.is_some();
+                        next_zoomed = match zoomed {
+                            Some(true) => Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or_else(|| t.focused())),
+                            Some(false) => None,
+                            None => t.zoomed,
+                        };
+                        had_floats = t.floats.list.clone();
                     });
-                    let z_flag = zoomed.unwrap_or(was_zoomed);
-                    self.reconcile_tmux_floats(gw, &mut tmp, &floats, visible_floats.as_deref(), z_flag);
+                    tmp.floats.list = had_floats;
+                    self.reconcile_tmux_floats(gw, &mut tmp, &floats, visible_floats.as_deref(), next_zoomed);
                     let next_floats = tmp.floats.list;
                     let next_tmux_floats = tmp.tmux_floats;
                     self.with_tab_of(anchor, |t| {
@@ -1156,13 +1169,7 @@ impl App {
                         t.tmux_node = Some(node.clone());
                         t.tmux_floats = next_tmux_floats;
                         t.floats.list = next_floats;
-                        if let Some(z) = zoomed {
-                            t.zoomed = if z {
-                                Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or_else(|| t.focused()))
-                            } else {
-                                None
-                            };
-                        }
+                        t.zoomed = next_zoomed;
                         if !t.has_pane(t.focused()) {
                             t.set_focused(anchor);
                         }
@@ -1170,18 +1177,14 @@ impl App {
                 }
                 // Termurion shows none of this window's panes any more: it opens as a new tab.
                 None => {
-                    let focused = if floats_only {
-                        layout.panes()[0]
-                    } else {
-                        layout.panes()[0]
-                    };
+                    let focused = layout.panes()[0];
                     let mut tab = Tab::new(self.next_tab_id, layout, focused);
                     tab.tmux_node = Some(node.clone());
-                    let z_flag = zoomed.unwrap_or(false);
-                    if z_flag {
+                    if zoomed == Some(true) {
                         tab.zoomed = Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or(focused));
                     }
-                    self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), z_flag);
+                    let zoomed_pane = tab.zoomed;
+                    self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), zoomed_pane);
                     reconciled = Some((focused, tab));
                 }
             }
@@ -1527,7 +1530,7 @@ impl App {
         }
         match (index, window) {
             (0, _) => {
-                let from = self.tabs.iter().position(|t| t.layout.panes().contains(&anchor)).unwrap_or(self.active);
+                let from = self.tabs.iter().position(|t| t.has_pane(anchor)).unwrap_or(self.active);
                 let beside = if let LocalTab::Beside(id) = local { self.tabs.iter().position(|t| t.id == id) } else { None };
                 let at = (!window).then(|| tmux_tab_index(local, from, beside)).flatten();
                 self.tmux_new_in(anchor, window, at);
@@ -1537,7 +1540,7 @@ impl App {
                 self.redraw();
             }
             (_, false) => {
-                let from = self.tabs.iter().position(|t| t.layout.panes().contains(&anchor)).unwrap_or(self.active);
+                let from = self.tabs.iter().position(|t| t.has_pane(anchor)).unwrap_or(self.active);
                 match local {
                     LocalTab::End => self.new_tab_local(from),
                     LocalTab::After => self.new_tab_after(from),

@@ -850,4 +850,16 @@ mod tests {
         let f = floats.get(1).unwrap();
         assert_eq!((f.frame.cols, f.frame.rows), (MIN_COLS, MIN_ROWS));
     }
+
+    #[test]
+    fn zoomed_tmux_float_fills_area() {
+        let mut f = Float::new(1, CellRect::new(-40.0, 20.0, 30, 10));
+        f.tmux_owned = true;
+        let m = metrics();
+        let container = Rect { x: 12.0, y: 24.0, w: 800.0, h: 600.0 };
+        let unzoomed = f.rect(container, m);
+        assert_eq!((unzoomed.x, unzoomed.y), (-28.0, 44.0));
+        f.maximized = Some(f.frame);
+        assert_eq!(f.rect(container, m), container);
+    }
 }
