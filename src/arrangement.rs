@@ -279,6 +279,101 @@ pub fn tab(root: Value, active: bool, title: Option<&str>, pinned: bool, group: 
     Value::Table(t)
 }
 
+pub fn write_tab_floats(tab: &mut Value, floats: Vec<Value>, hidden: bool) {
+    if floats.is_empty() {
+        return;
+    }
+    if let Some(t) = tab.as_table_mut() {
+        t.insert(FLOATING_PANES_KEY.into(), Value::Array(floats));
+        t.insert(FLOATING_PANES_HIDDEN_KEY.into(), Value::Boolean(hidden));
+    }
+}
+
+pub const FLOATING_PANES_KEY: &str = "Floating Panes";
+pub const FLOATING_PANES_HIDDEN_KEY: &str = "Floating Panes Hidden";
+pub const FLOAT_FRAME_KEY: &str = "Frame";
+pub const FLOAT_CONTAINER_SIZE_KEY: &str = "Container Size";
+pub const FLOAT_DESIRED_GRID_KEY: &str = "Desired Grid Size";
+pub const FLOAT_SAVED_FRAME_KEY: &str = "Saved Frame";
+pub const FLOAT_NODE_KEY: &str = "Node";
+
+/// One floating pane record inside a tab arrangement (`TAB_ARRANGEMENT_FLOATING_PANES`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FloatRecord {
+    pub frame: crate::layout::Rect,
+    pub container: (f32, f32),
+    pub desired_grid: Option<(u16, u16)>,
+    pub saved_frame: Option<crate::layout::Rect>,
+    pub session: Value,
+    pub active: bool,
+    pub title_bar: bool,
+}
+
+fn rect_of(v: &Value) -> Option<crate::layout::Rect> {
+    let x = num(v.get("x"))? as f32;
+    let y = num(v.get("y"))? as f32;
+    let w = num(v.get("width"))? as f32;
+    let h = num(v.get("height"))? as f32;
+    (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite()).then_some(crate::layout::Rect { x, y, w: w.max(0.0), h: h.max(0.0) })
+}
+
+fn desired_grid_of(v: &Value) -> Option<(u16, u16)> {
+    let cols = v.get("columns").and_then(|x| x.as_integer()).filter(|i| *i >= 1).map(|i| i.min(MAX_SAVED_GRID as i64) as u16)?;
+    let rows = v.get("rows").and_then(|x| x.as_integer()).filter(|i| *i >= 1).map(|i| i.min(MAX_SAVED_GRID as i64) as u16)?;
+    Some((cols, rows))
+}
+
+/// Encodes one floating pane record for `TAB_ARRANGEMENT_FLOATING_PANES`.
+pub fn float_record(r: &FloatRecord) -> Value {
+    let mut t = Table::new();
+    t.insert(FLOAT_FRAME_KEY.into(), frame(r.frame.x as f64, r.frame.y as f64, r.frame.w as f64, r.frame.h as f64));
+    t.insert(FLOAT_CONTAINER_SIZE_KEY.into(), frame(0.0, 0.0, r.container.0 as f64, r.container.1 as f64));
+    if let Some((cols, rows)) = r.desired_grid {
+        let mut g = Table::new();
+        g.insert("columns".into(), Value::Integer(cols as i64));
+        g.insert("rows".into(), Value::Integer(rows as i64));
+        t.insert(FLOAT_DESIRED_GRID_KEY.into(), Value::Table(g));
+    }
+    if let Some(s) = r.saved_frame {
+        t.insert(FLOAT_SAVED_FRAME_KEY.into(), frame(s.x as f64, s.y as f64, s.w as f64, s.h as f64));
+    }
+    if !r.title_bar {
+        t.insert("Title Bar".into(), Value::Boolean(false));
+    }
+    let node = node_with_active(&Tree::Leaf(r.session.clone()), r.frame.w as f64, r.frame.h as f64, r.active.then_some(0));
+    t.insert(FLOAT_NODE_KEY.into(), node);
+    Value::Table(t)
+}
+
+/// Decodes floating pane records and the hidden flag from a tab arrangement table.
+pub fn tab_floats(tab: &Value) -> (Vec<FloatRecord>, bool) {
+    let hidden = tab.get(FLOATING_PANES_HIDDEN_KEY).and_then(|v| v.as_bool()).unwrap_or(false);
+    let Some(records) = tab.get(FLOATING_PANES_KEY).and_then(|v| v.as_array()) else {
+        return (Vec::new(), false);
+    };
+    let mut out = Vec::new();
+    for rec in records.iter().take(MAX_PANES) {
+        let Some(node) = rec.get(FLOAT_NODE_KEY) else { continue };
+        if node.get("View Type").and_then(|v| v.as_str()) != Some("SessionView") {
+            continue;
+        }
+        let Some(session) = node.get("Session").cloned() else { continue };
+        let frame = rec.get(FLOAT_FRAME_KEY).and_then(rect_of).unwrap_or(crate::layout::Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 });
+        let container = rec.get(FLOAT_CONTAINER_SIZE_KEY).and_then(rect_of).map_or((0.0, 0.0), |r| (r.w, r.h));
+        let desired_grid = rec.get(FLOAT_DESIRED_GRID_KEY).and_then(desired_grid_of);
+        let saved_frame = rec.get(FLOAT_SAVED_FRAME_KEY).and_then(rect_of).filter(|r| r.w > 0.0 && r.h > 0.0);
+        let active = node.get("Is Active").and_then(|v| v.as_bool()).unwrap_or(false);
+        let title_bar = rec.get("Title Bar").and_then(|v| v.as_bool()).unwrap_or(true);
+        out.push(FloatRecord { frame, container, desired_grid, saved_frame, session, active, title_bar });
+    }
+    (out, hidden)
+}
+
+/// A float record matching `guid` in `tab`, if any.
+pub fn float_record_for_guid(tab: &Value, guid: &str) -> Option<FloatRecord> {
+    tab_floats(tab).0.into_iter().find(|r| session_guid(&r.session).as_deref() == Some(guid))
+}
+
 /// Strips the four `Tab Group Parent *` keys from a tab arrangement table (used when saving a
 /// sub-group alone as a window arrangement).
 pub fn arrangement_removing_parent(v: &Value) -> Value {
@@ -567,8 +662,17 @@ fn each_session(windows: &mut [Value], f: &mut dyn FnMut(&mut Table)) {
     for w in windows {
         if let Some(Value::Array(tabs)) = w.as_table_mut().and_then(|t| t.get_mut("Tabs")) {
             for tab in tabs {
-                if let Some(root) = tab.as_table_mut().and_then(|t| t.get_mut("Root")) {
-                    walk(root, f);
+                if let Some(t) = tab.as_table_mut() {
+                    if let Some(root) = t.get_mut("Root") {
+                        walk(root, f);
+                    }
+                    if let Some(Value::Array(floats)) = t.get_mut(FLOATING_PANES_KEY) {
+                        for rec in floats {
+                            if let Some(node) = rec.as_table_mut().and_then(|rt| rt.get_mut(FLOAT_NODE_KEY)) {
+                                walk(node, f);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -801,46 +905,54 @@ pub fn from_plist(bytes: &[u8]) -> Result<Vec<Value>, String> {
 /// How the trust question names the profile of a session with no Bookmark table.
 const DEFAULT_PROFILE_NAME: &str = "Default profile";
 
+fn trust_session_lines(s: &Value, lines: &mut Vec<String>) {
+    // Pending Jumps reach a remote `eval`: every hop is named, also for a session
+    // with no Bookmark table, which restores with the default profile and takes its
+    // hops when that profile is an SSH one (final review I3).
+    let pname = profile_of(s).map_or_else(|| DEFAULT_PROFILE_NAME.to_string(), |(_, name, _)| name);
+    for hop in s.get(crate::ssh_jumps::PENDING_JUMPS_KEY).map(crate::ssh_jumps::jumps_from).unwrap_or_default() {
+        lines.push(format!("Profile \u{201c}{pname}\u{201d} connects through: {}", hop.sshargs.trim_end()));
+    }
+    let Some((_, pname, prof)) = profile_of(s) else { return };
+    let get = |k: &str| prof.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if get("Custom Command") == "Yes" && !get("Command").is_empty() {
+        lines.push(format!("Profile \u{201c}{pname}\u{201d} runs: {}", get("Command")));
+    }
+    if !get("Initial Text").is_empty() {
+        lines.push(format!("Profile \u{201c}{pname}\u{201d} types: {}", get("Initial Text")));
+    }
+    let mut shown = prof.clone();
+    if !without_network_folders(&mut shown).is_empty() {
+        lines.push(format!("Profile \u{201c}{pname}\u{201d} names a network path (a folder, icon, image or ssh file); Termurion ignores it."));
+    }
+    // Where the profile would write raw shell output and a saved archive (an unset
+    // folder is the home folder).
+    let on = |k: &str| prof.get(k).is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_str().is_some_and(|t| t == "Yes")));
+    let folder = |k: &str| Some(get(k)).filter(|f| !f.is_empty()).unwrap_or_else(|| "your home folder".to_string());
+    if on("Automatically Log") {
+        let name = Some(get("Log Filename Format")).filter(|f| !f.is_empty()).unwrap_or_else(|| "the automatic log name".to_string());
+        lines.push(format!("Profile \u{201c}{pname}\u{201d} writes a log of the session to: {} (named {name}, always ending in .log).", folder("Log Directory")));
+    }
+    if on("Archive On Closure") {
+        lines.push(format!("Profile \u{201c}{pname}\u{201d} archives the session when it closes, to: {}.", folder("Archive Directory")));
+    }
+    if prof.get("Triggers").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
+        lines.push(format!("Profile \u{201c}{pname}\u{201d} has triggers."));
+    }
+}
+
 /// The question before opening a downloaded arrangement file: what its profiles would run.
 pub fn trust_text(name: &str, windows: &[Value]) -> String {
     let mut lines = vec![format!("Open the arrangement \u{201c}{name}\u{201d}?"), String::new()];
     for w in windows {
         for t in w.get("Tabs").and_then(|t| t.as_array()).into_iter().flatten() {
-            let Some(tree) = t.get("Root").and_then(|r| tree_of(r).ok()) else { continue };
-            for s in tree.leaves() {
-                // Pending Jumps reach a remote `eval`: every hop is named, also for a session
-                // with no Bookmark table, which restores with the default profile and takes its
-                // hops when that profile is an SSH one (final review I3).
-                let pname = profile_of(s).map_or_else(|| DEFAULT_PROFILE_NAME.to_string(), |(_, name, _)| name);
-                for hop in s.get(crate::ssh_jumps::PENDING_JUMPS_KEY).map(crate::ssh_jumps::jumps_from).unwrap_or_default() {
-                    lines.push(format!("Profile \u{201c}{pname}\u{201d} connects through: {}", hop.sshargs.trim_end()));
+            if let Some(tree) = t.get("Root").and_then(|r| tree_of(r).ok()) {
+                for s in tree.leaves() {
+                    trust_session_lines(s, &mut lines);
                 }
-                let Some((_, pname, prof)) = profile_of(s) else { continue };
-                let get = |k: &str| prof.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
-                if get("Custom Command") == "Yes" && !get("Command").is_empty() {
-                    lines.push(format!("Profile \u{201c}{pname}\u{201d} runs: {}", get("Command")));
-                }
-                if !get("Initial Text").is_empty() {
-                    lines.push(format!("Profile \u{201c}{pname}\u{201d} types: {}", get("Initial Text")));
-                }
-                let mut shown = prof.clone();
-                if !without_network_folders(&mut shown).is_empty() {
-                    lines.push(format!("Profile \u{201c}{pname}\u{201d} names a network path (a folder, icon, image or ssh file); Termurion ignores it."));
-                }
-                // Where the profile would write raw shell output and a saved archive (an unset
-                // folder is the home folder).
-                let on = |k: &str| prof.get(k).is_some_and(|v| v.as_bool().unwrap_or_else(|| v.as_str().is_some_and(|t| t == "Yes")));
-                let folder = |k: &str| Some(get(k)).filter(|f| !f.is_empty()).unwrap_or_else(|| "your home folder".to_string());
-                if on("Automatically Log") {
-                    let name = Some(get("Log Filename Format")).filter(|f| !f.is_empty()).unwrap_or_else(|| "the automatic log name".to_string());
-                    lines.push(format!("Profile \u{201c}{pname}\u{201d} writes a log of the session to: {} (named {name}, always ending in .log).", folder("Log Directory")));
-                }
-                if on("Archive On Closure") {
-                    lines.push(format!("Profile \u{201c}{pname}\u{201d} archives the session when it closes, to: {}.", folder("Archive Directory")));
-                }
-                if prof.get("Triggers").and_then(|v| v.as_array()).is_some_and(|a| !a.is_empty()) {
-                    lines.push(format!("Profile \u{201c}{pname}\u{201d} has triggers."));
-                }
+            }
+            for f in tab_floats(t).0 {
+                trust_session_lines(&f.session, &mut lines);
             }
         }
     }
@@ -1595,5 +1707,63 @@ mod tests {
         assert_eq!(t.get(RICH_TAB_CONTENT_PROFILE_GUID_KEY).and_then(|v| v.as_str()), Some("GUID-DEV"));
         let read = read_rich_tab_content(&Value::Table(t)).expect("snapshot");
         assert_eq!(read, snap);
+    }
+
+    #[test]
+    fn arrangements_save_and_restore_floats() {
+        use crate::layout::Rect;
+        let tiled = session(80, 24, Table::new(), "tiled-1", None);
+        let root = node(&Tree::Leaf(tiled), 1000.0, 800.0);
+        // Without floats: no float keys written.
+        let plain = tab(root.clone(), true, None, false, None);
+        assert!(plain.get(FLOATING_PANES_KEY).is_none());
+        assert!(plain.get(FLOATING_PANES_HIDDEN_KEY).is_none());
+        assert_eq!(tab_floats(&plain), (Vec::new(), false));
+
+        // With two floats (one normal, one maximized with Saved Frame & Desired Grid):
+        let f1 = FloatRecord {
+            frame: Rect { x: 40.0, y: 50.0, w: 320.0, h: 220.0 },
+            container: (1000.0, 800.0),
+            desired_grid: Some((40, 12)),
+            saved_frame: None,
+            session: session(30, 10, Table::new(), "float-1", None),
+            active: false,
+            title_bar: true,
+        };
+        let f2 = FloatRecord {
+            frame: Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 },
+            container: (1000.0, 800.0),
+            desired_grid: None,
+            saved_frame: Some(Rect { x: 120.0, y: 80.0, w: 400.0, h: 300.0 }),
+            session: session(97, 37, Table::new(), "float-2", None),
+            active: true,
+            title_bar: true,
+        };
+        let mut with_floats = plain;
+        write_tab_floats(&mut with_floats, vec![float_record(&f1), float_record(&f2)], true);
+        let (decoded, hidden) = tab_floats(&with_floats);
+        assert!(hidden);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].frame, f1.frame);
+        assert_eq!(decoded[0].container, f1.container);
+        assert_eq!(decoded[0].desired_grid, Some((40, 12)));
+        assert_eq!(decoded[0].saved_frame, None);
+        assert!(!decoded[0].active);
+        assert_eq!(session_guid(&decoded[0].session).as_deref(), Some("float-1"));
+        assert_eq!(decoded[1].saved_frame, Some(Rect { x: 120.0, y: 80.0, w: 400.0, h: 300.0 }));
+        assert!(decoded[1].active);
+        assert_eq!(session_guid(&decoded[1].session).as_deref(), Some("float-2"));
+        assert!(float_record_for_guid(&with_floats, "float-2").is_some());
+
+        // `replace_profile` and `trust_text` also reach floating sessions.
+        let mut prof = Table::new();
+        prof.insert("Name".into(), Value::String("Swapped".into()));
+        prof.insert("Command".into(), Value::String("zsh".into()));
+        prof.insert("Custom Command".into(), Value::String("Yes".into()));
+        let mut w = Table::new();
+        w.insert("Tabs".into(), Value::Array(vec![with_floats]));
+        let updated = replace_profile(&[Value::Table(w)], "float-1", &prof);
+        let txt = trust_text("test", &updated);
+        assert!(txt.contains("Swapped") && txt.contains("zsh"), "trust_text inspects floating sessions: {txt}");
     }
 }

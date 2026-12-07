@@ -111,9 +111,9 @@ impl App {
     /// session alone in its tab closes as its tab (iTerm2).
     pub(super) fn confirm_close(&self, what: Closing) -> bool {
         use crate::close_rules::{self, Kind};
-        let tab_of = |id: PaneId| self.tabs.iter().position(|t| t.layout.panes().contains(&id));
+        let tab_of = |id: PaneId| self.tabs.iter().position(|t| t.has_pane(id));
         let what = match what {
-            Closing::Session(id) if tab_of(id).is_some_and(|i| self.tabs[i].layout.panes().len() == 1) => Closing::Tab(tab_of(id).unwrap_or(0)),
+            Closing::Session(id) if tab_of(id).is_some_and(|i| self.tabs[i].pane_count() == 1) => Closing::Tab(tab_of(id).unwrap_or(0)),
             w => w,
         };
         // A pinned tab always asks, and a window names each of its pinned tabs
@@ -122,10 +122,10 @@ impl App {
             Closing::Session(id) => (Kind::Session, close_prompt::session_title(&self.session_title(id)), vec![id], Vec::new()),
             Closing::Tab(i) => {
                 let pinned = if self.tabs.get(i).is_some_and(|t| t.pinned) { vec![close_prompt::pinned_reason(i + 1)] } else { Vec::new() };
-                (Kind::Tab, close_prompt::tab_title(i + 1), self.tabs.get(i).map(|t| t.layout.panes()).unwrap_or_default(), pinned)
+                (Kind::Tab, close_prompt::tab_title(i + 1), self.tabs.get(i).map(|t| t.all_panes()).unwrap_or_default(), pinned)
             }
             Closing::Window => {
-                (Kind::Window, close_prompt::window_title(self.window_number() + 1), self.tabs.iter().flat_map(|t| t.layout.panes()).collect(), pinned_reasons(&self.tabs))
+                (Kind::Window, close_prompt::window_title(self.window_number() + 1), self.tabs.iter().flat_map(|t| t.all_panes()).collect(), pinned_reasons(&self.tabs))
             }
             Closing::App => {
                 let reasons = self.quit_reasons_now();

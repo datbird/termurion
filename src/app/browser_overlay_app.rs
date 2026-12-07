@@ -65,7 +65,12 @@ impl App {
     /// The toolbar strip of browser pane `id`, cut once from the pane's FULL rectangle (`visible()`
     /// returns what is left below it, so `pane_chrome` must never be run on that).
     pub(super) fn browser_strip(&self, tab: &Tab, id: PaneId) -> Option<Rect> {
-        let (_, full) = crate::layout::visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()).into_iter().find(|(p, _)| *p == id)?;
+        let area = self.pane_area_for(tab);
+        let full = crate::layout::visible_rects(&tab.layout, tab.zoomed, area, self.gap())
+            .into_iter()
+            .find(|(p, _)| *p == id)
+            .map(|(_, r)| r)
+            .or_else(|| (!tab.floats.is_empty() && !tab.floats.hidden).then(|| tab.floats.get(id).map(|f| self.float_inner_rect(self.float_rect(tab, f, area)))).flatten())?;
         let strip = self.pane_chrome(tab, id, full).browser_bar?;
         // As wide as the web view: never over the Clippings or inline-chat panel beside it.
         Some(self.gutter_split(id, strip).0)

@@ -309,15 +309,39 @@ impl App {
     fn tab_value(&self, t: &Tab, tree: &crate::layout::Tree<PaneId>, contents: Contents, selected: bool, workgroups: bool) -> Value {
         let area = self.content_area();
         let active = tree.leaves().iter().position(|p| **p == t.focused());
-        let tree = tree.clone().map(&mut |id| {
+        let session_for = |id: PaneId| {
             let mut v = self.session_value(id, contents);
-            if let (true, Some(d), Some(t)) = (workgroups, self.workgroup_descriptor(id, contents), v.as_table_mut()) {
-                t.insert(arrangement::WORKGROUP_KEY.into(), d);
+            if let (true, Some(d), Some(tbl)) = (workgroups, self.workgroup_descriptor(id, contents), v.as_table_mut()) {
+                tbl.insert(arrangement::WORKGROUP_KEY.into(), d);
             }
             v
-        });
+        };
+        let tree = tree.clone().map(&mut |id| session_for(id));
         // "Title Override" is the format, unevaluated (`PTYTab.m:3916`).
-        arrangement::tab(arrangement::node_with_active(&tree, area.w as f64, area.h as f64, active), selected, t.title.as_deref(), t.pinned, t.group.as_ref())
+        let mut tab_val = arrangement::tab(arrangement::node_with_active(&tree, area.w as f64, area.h as f64, active), selected, t.title.as_deref(), t.pinned, t.group.as_ref());
+        if !t.floats.is_empty() {
+            let pane_area = self.pane_area_for(t);
+            let mut float_records = Vec::new();
+            for f in &t.floats.list {
+                if self.panes.get(&f.pane).is_some_and(|p| p.dvr.read_only) {
+                    continue;
+                }
+                let metrics = self.float_metrics(t, f);
+                let frame = f.rect(pane_area, metrics);
+                let saved_frame = f.maximized.map(|s| metrics.rect_in(pane_area, s, false));
+                float_records.push(arrangement::float_record(&arrangement::FloatRecord {
+                    frame,
+                    container: (pane_area.w, pane_area.h),
+                    desired_grid: f.desired_grid,
+                    saved_frame,
+                    session: session_for(f.pane),
+                    active: f.pane == t.focused(),
+                    title_bar: f.title_bar,
+                }));
+            }
+            arrangement::write_tab_floats(&mut tab_val, float_records, t.floats.hidden);
+        }
+        tab_val
     }
 
     /// The tab at `at` as an arrangement tab table without its contents, as Duplicate Tab
@@ -703,6 +727,56 @@ impl App {
         Some(id)
     }
 
+    fn rollback_started_panes(&mut self, started: Vec<PaneId>) {
+        for id in started {
+            self.clips.remove(&id);
+            self.inline_drop(id);
+            self.focus_order.remove(&id);
+            self.bars.remove(&id);
+            self.forget_scrollbar(id);
+            self.give_back_pane(id);
+            if let Some(p) = self.panes.remove(&id) {
+                if let Some(pid) = p.shell_pid().or(p.exit_pid()) {
+                    self.jobs.forget(pid);
+                }
+                self.ssh_pane_dropped(&p);
+                self.forget_cookie(&p);
+                self.forget_session_profile(&p.profile);
+                self.pane_gone(id);
+            }
+        }
+    }
+
+    /// Restores an archived float back into an existing tab at its saved placement & z-order (`f354788c5`).
+    pub(super) fn restore_archived_float_into_tab(
+        &mut self,
+        tab_idx: usize,
+        af: &crate::undo_close::ArchivedFloat,
+        in_front: &[PaneId],
+        session: &Value,
+    ) -> Option<PaneId> {
+        let synthetic_tab = arrangement::tab(arrangement::node(&crate::layout::Tree::Leaf(session.clone()), 800.0, 600.0), false, None, false, None);
+        let tmp_tab = self.build_tab(&synthetic_tab, None, false, true).ok()?;
+        let id = tmp_tab.focused();
+        let grid = arrangement::saved_grid(session).map(|(c, r)| (c as u16, r as u16));
+        let mut float = crate::floating::Float::new(
+            id,
+            crate::floating::CellRect::new(af.frame.x, af.frame.y, grid.map_or(crate::floating::MIN_COLS, |g| g.0), grid.map_or(crate::floating::MIN_ROWS, |g| g.1)),
+        );
+        float.title_bar = af.title_bar;
+        float.desired_grid = af.desired_grid;
+        float.pending_restore = Some(crate::floating::PendingRestore {
+            frame: af.frame,
+            container: af.container,
+            saved_frame: af.saved_frame,
+            grid,
+        });
+        if let Some(t) = self.tabs.get_mut(tab_idx) {
+            t.floats.insert_preserving_order(float, in_front);
+        }
+        Some(id)
+    }
+
     /// Builds one tab of an arrangement in the current window: a pane per session. `name`
     /// is the saved arrangement's (None for window restoration, a file, Duplicate Window or
     /// Duplicate Tab). `launch` is true only for the launch's own restoration of the saved
@@ -710,97 +784,101 @@ impl App {
     /// restored session archive (13q Task 8): its panes have no shell, they hold the saved text
     /// under the "Archive Restored" banner.
     pub(super) fn build_tab(&mut self, t: &Value, name: Option<&str>, launch: bool, archive: bool) -> Result<Tab, String> {
-        let root = t.get("Root").ok_or("a tab in the arrangement has no panes")?;
-        let tree = arrangement::tree_of(root)?;
-        let profiles = self.profile_list();
-        let area = self.content_area();
-        let mut started: Vec<PaneId> = Vec::new();
-        let mut failed = None;
-        let ids = tree.map(&mut |session| {
-            if failed.is_some() {
-                return 0;
-            }
-            // A session saved from an archived pane is one too, whatever the window says.
-            let archive = archive || crate::archive::session_archived(&session);
-            let choice = arrangement::choose_profile(&session, &profiles);
-            // A missing profile restores from the arrangement's own copy, even a broken one
-            // (`PS:2019-2025`); only the saved profile is shared.
-            let guid = match &choice {
-                ProfileChoice::Saved(g) => Some(g.clone()),
-                ProfileChoice::Embedded(copy) => Some(self.arrangement_copy(copy)),
-                ProfileChoice::Broken => arrangement::profile_of(&session).map(|(_, _, copy)| copy.clone()).map(|copy| self.arrangement_copy(&copy)),
-                ProfileChoice::Default => None,
-            };
-            let copied = guid.clone().filter(|_| !matches!(choice, ProfileChoice::Saved(_)));
-            // A local launch whose folder is missing starts in home (`iTermSessionFactory.m:340-358`).
-            let ssh = crate::profile::is_ssh(&self.profile(guid.as_deref()));
-            let folder = session.get("Working Directory").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-            // An archive starts no shell, so its folder is never checked.
-            let notice = if archive { FolderNotice::Nothing } else { folder_notice(Launch { launched: true, named: name.is_some(), ssh }, &folder, &|p| crate::localfs::is_local_dir(p)) };
-            self.start_dir_override = Some(match notice {
-                FolderNotice::Unavailable => arrangement::Folder::Forced(crate::profile::home().to_string_lossy().into_owned()),
-                _ => arrangement::folder_for(&session, ssh),
-            });
-            let mut launched = true;
-            let mut reattached = false;
-            // Where a new shell starts, for the command that resumes an agent conversation.
-            let launch_dir = match &self.start_dir_override {
-                Some(arrangement::Folder::Forced(d)) => Some(d.clone()),
-                _ => None,
-            };
-            self.restoring_session = true;
-            // Off Windows the shell starts at the grid it was saved at (ConPTY keeps its own rules).
-            // `saved_grid` holds it to 1250 columns and rows.
-            self.restore_grid = arrangement::saved_grid(&session).filter(|_| !crate::platform::IS_WINDOWS).map(|(c, r)| (c as u16, r as u16));
-            // A browser pane comes back at its saved URL, judged again (an arrangement file is another party's).
-            self.browser_url_override = super::browser_app::restored_url(&session);
-            // A workgroup's shown member saved its descriptor (Task 9). A restored Code Review or Diff
-            // member with no program to take back is an idle session, never a stray shell.
-            let attach = super::restore_ui::attach_key(&session);
-            let descriptor = if archive { None } else { self.restored_descriptor(&session, launch, name.is_some()) };
-            // A session saved held idle (13y2 final review I1) starts nothing at any restore.
-            let held = !archive && arrangement::held_idle(&session);
-            let inhibit = self.restore_inhibits(descriptor.as_ref()).held(held);
-            let inhibited = inhibit.with(attach.is_some()) && !archive;
-            // A gateway whose job came back is one again, after its text (`PS:2109-2115`).
-            let mut gateway_back = None;
-            let id = if archive {
-                launched = false;
-                self.archived_pane(area, guid.as_deref())
-            } else {
-                match attach {
-                Some((host_id, pid, since)) => match self.attach_pane(area, guid.as_deref(), host_id, pid, since, super::restore_ui::saved_cookie(&session)) {
-                    Ok(id) => {
+        macro_rules! restore_tab_session {
+            ($session:expr, $area:expr, $profiles:expr, $name:expr, $launch:expr, $archive:expr, $started:expr) => {{
+                let session = $session;
+                let area = $area;
+                let profiles = $profiles;
+                let name = $name;
+                let launch = $launch;
+                let archive = $archive;
+                let started = $started;
+                (|| -> Result<PaneId, String> {
+                    // A session saved from an archived pane is one too, whatever the window says.
+                    let archive = archive || crate::archive::session_archived(&session);
+                    let choice = arrangement::choose_profile(&session, profiles);
+                    // A missing profile restores from the arrangement's own copy, even a broken one
+                    // (`PS:2019-2025`); only the saved profile is shared.
+                    let guid = match &choice {
+                        ProfileChoice::Saved(g) => Some(g.clone()),
+                        ProfileChoice::Embedded(copy) => Some(self.arrangement_copy(copy)),
+                        ProfileChoice::Broken => arrangement::profile_of(&session).map(|(_, _, copy)| copy.clone()).map(|copy| self.arrangement_copy(&copy)),
+                        ProfileChoice::Default => None,
+                    };
+                    let copied = guid.clone().filter(|_| !matches!(choice, ProfileChoice::Saved(_)));
+                    // A local launch whose folder is missing starts in home (`iTermSessionFactory.m:340-358`).
+                    let ssh = crate::profile::is_ssh(&self.profile(guid.as_deref()));
+                    let folder = session.get("Working Directory").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+                    // An archive starts no shell, so its folder is never checked.
+                    let notice = if archive { FolderNotice::Nothing } else { folder_notice(Launch { launched: true, named: name.is_some(), ssh }, &folder, &|p| crate::localfs::is_local_dir(p)) };
+                    self.start_dir_override = Some(match notice {
+                        FolderNotice::Unavailable => arrangement::Folder::Forced(crate::profile::home().to_string_lossy().into_owned()),
+                        _ => arrangement::folder_for(&session, ssh),
+                    });
+                    let mut launched = true;
+                    let mut reattached = false;
+                    // Where a new shell starts, for the command that resumes an agent conversation.
+                    let launch_dir = match &self.start_dir_override {
+                        Some(arrangement::Folder::Forced(d)) => Some(d.clone()),
+                        _ => None,
+                    };
+                    self.restoring_session = true;
+                    // Off Windows the shell starts at the grid it was saved at (ConPTY keeps its own rules).
+                    // `saved_grid` holds it to 1250 columns and rows.
+                    self.restore_grid = arrangement::saved_grid(&session).filter(|_| !crate::platform::IS_WINDOWS).map(|(c, r)| (c as u16, r as u16));
+                    // A browser pane comes back at its saved URL, judged again (an arrangement file is another party's).
+                    self.browser_url_override = super::browser_app::restored_url(&session);
+                    // A workgroup's shown member saved its descriptor (Task 9). A restored Code Review or Diff
+                    // member with no program to take back is an idle session, never a stray shell.
+                    let attach = super::restore_ui::attach_key(&session);
+                    let descriptor = if archive { None } else { self.restored_descriptor(&session, launch, name.is_some()) };
+                    // A session saved held idle (13y2 final review I1) starts nothing at any restore.
+                    let held = !archive && arrangement::held_idle(&session);
+                    let inhibit = self.restore_inhibits(descriptor.as_ref()).held(held);
+                    let inhibited = inhibit.with(attach.is_some()) && !archive;
+                    // A gateway whose job came back is one again, after its text (`PS:2109-2115`).
+                    let mut gateway_back = None;
+                    let id = if archive {
                         launched = false;
-                        reattached = true;
-                        gateway_back = arrangement::tmux_gateway(&session);
-                        Some(id)
-                    }
-                    Err(e) => {
-                        // No program came back after all: a Code Review or Diff session is idle.
-                        if inhibit.with(false) {
-                            self.banners.set("reattach", format!("A running shell could not be taken back ({e})."));
-                            launched = false;
-                            self.start_held_idle_pane(area, guid.as_deref())
-                        } else {
-                            self.banners.set("reattach", format!("A running shell could not be taken back ({e}); a new shell started in its place."));
-                            self.start_pane(area, guid.as_deref())
+                        self.archived_pane(area, guid.as_deref())
+                    } else {
+                        match attach {
+                            Some((host_id, pid, since)) => match self.attach_pane(area, guid.as_deref(), host_id, pid, since, super::restore_ui::saved_cookie(&session)) {
+                                Ok(id) => {
+                                    launched = false;
+                                    reattached = true;
+                                    gateway_back = arrangement::tmux_gateway(&session);
+                                    Some(id)
+                                }
+                                Err(e) => {
+                                    // No program came back after all: a Code Review or Diff session is idle.
+                                    if inhibit.with(false) {
+                                        self.banners.set("reattach", format!("A running shell could not be taken back ({e})."));
+                                        launched = false;
+                                        self.start_held_idle_pane(area, guid.as_deref())
+                                    } else {
+                                        self.banners.set("reattach", format!("A running shell could not be taken back ({e}); a new shell started in its place."));
+                                        self.start_pane(area, guid.as_deref())
+                                    }
+                                }
+                            },
+                            None if inhibited => {
+                                launched = false;
+                                self.start_held_idle_pane(area, guid.as_deref())
+                            }
+                            None => self.start_pane(area, guid.as_deref()),
                         }
-                    }
-                },
-                None if inhibited => {
-                    launched = false;
-                    self.start_held_idle_pane(area, guid.as_deref())
-                }
-                None => self.start_pane(area, guid.as_deref()),
-                }
-            };
-            self.restoring_session = false;
-            self.restore_grid = None;
-            self.start_dir_override = None;
-            self.browser_url_override = None;
-            match id {
-                Some(id) => {
+                    };
+                    self.restoring_session = false;
+                    self.restore_grid = None;
+                    self.start_dir_override = None;
+                    self.browser_url_override = None;
+                    let Some(id) = id else {
+                        if let Some(g) = copied {
+                            self.forget_session_profile(&g);
+                        }
+                        return Err(self.banners.text().unwrap_or_else(|| "a session could not start".to_string()));
+                    };
                     self.browser_target_restored(id, &session);
                     // Launch-time restoration: the pane takes the reference it saved, unless a
                     // live pane already holds it (PTYSession.m:2403-2420).
@@ -912,35 +990,30 @@ impl App {
                     let notice = if launched { notice } else { FolderNotice::Nothing };
                     self.arrangement_announcements(id, &session, &choice, name, notice, &folder);
                     started.push(id);
-                    id
-                }
-                None => {
-                    if let Some(g) = copied {
-                        self.forget_session_profile(&g);
-                    }
-                    failed = Some(self.banners.text().unwrap_or_else(|| "a session could not start".to_string()));
+                    Ok(id)
+                })()
+            }};
+        }
+        let root = t.get("Root").ok_or("a tab in the arrangement has no panes")?;
+        let tree = arrangement::tree_of(root)?;
+        let profiles = self.profile_list();
+        let area = self.content_area();
+        let mut started: Vec<PaneId> = Vec::new();
+        let mut failed = None;
+        let ids = tree.map(&mut |session| {
+            if failed.is_some() {
+                return 0;
+            }
+            match restore_tab_session!(session, area, &profiles, name, launch, archive, &mut started) {
+                Ok(id) => id,
+                Err(e) => {
+                    failed = Some(e);
                     0
                 }
             }
         });
         if let Some(e) = failed {
-            for id in started {
-                self.clips.remove(&id);
-                self.inline_drop(id);
-                self.focus_order.remove(&id);
-                self.bars.remove(&id);
-                self.forget_scrollbar(id);
-                self.give_back_pane(id);
-                if let Some(p) = self.panes.remove(&id) {
-                    if let Some(pid) = p.shell_pid().or(p.exit_pid()) {
-                        self.jobs.forget(pid);
-                    }
-                    self.ssh_pane_dropped(&p);
-                    self.forget_cookie(&p);
-                    self.forget_session_profile(&p.profile);
-                    self.pane_gone(id);
-                }
-            }
+            self.rollback_started_panes(started);
             return Err(e);
         }
         let layout = Layout::from_tree(ids);
@@ -949,6 +1022,39 @@ impl App {
         let mut tab = Tab::new(self.next_tab_id, layout, focused);
         tab.title = t.get("Title Override").and_then(|v| v.as_str()).map(str::to_string);
         (tab.pinned, tab.group) = arrangement::tab_pin_group(t);
+        let (float_records, floats_hidden) = arrangement::tab_floats(t);
+        let mut active_float = None;
+        for rec in float_records {
+            let grid = arrangement::saved_grid(&rec.session).map(|(c, r)| (c as u16, r as u16));
+            match restore_tab_session!(rec.session, area, &profiles, name, launch, archive, &mut started) {
+                Ok(id) => {
+                    let mut float = crate::floating::Float::new(
+                        id,
+                        crate::floating::CellRect::new(rec.frame.x, rec.frame.y, grid.map_or(crate::floating::MIN_COLS, |g| g.0), grid.map_or(crate::floating::MIN_ROWS, |g| g.1)),
+                    );
+                    float.title_bar = rec.title_bar;
+                    float.desired_grid = rec.desired_grid;
+                    float.pending_restore = Some(crate::floating::PendingRestore {
+                        frame: rec.frame,
+                        container: rec.container,
+                        saved_frame: rec.saved_frame,
+                        grid,
+                    });
+                    tab.floats.list.push(float);
+                    if rec.active {
+                        active_float = Some(id);
+                    }
+                }
+                Err(e) => {
+                    self.rollback_started_panes(started);
+                    return Err(e);
+                }
+            }
+        }
+        tab.floats.hidden = floats_hidden;
+        if !floats_hidden && let Some(id) = active_float {
+            tab.set_focused(id);
+        }
         self.next_tab_id += 1;
         Ok(tab)
     }

@@ -83,9 +83,13 @@ impl App {
     pub(super) fn ordered_panes(&self, tab: &Tab) -> Vec<PaneId> {
         if order_source(self.globals.bool("NavigatePanesInReadingOrder")) == "reading" {
             let side_by_side = matches!(tab.layout.tree(), Tree::Split { axis: Axis::Row, .. });
-            pane_order::reading_order(&tab.layout.rects(self.pane_area_for(tab), self.gap()), side_by_side, self.scale())
+            let mut order = pane_order::reading_order(&tab.layout.rects(self.pane_area_for(tab), self.gap()), side_by_side, self.scale());
+            if !tab.floats.is_empty() {
+                order.extend(tab.floats.panes());
+            }
+            order
         } else {
-            pane_order::activity_order(&tab.layout.panes(), &|id| self.panes.get(&id).map_or(0, |p| p.activity))
+            pane_order::activity_order(&tab.all_panes(), &|id| self.panes.get(&id).map_or(0, |p| p.activity))
         }
     }
 
@@ -184,6 +188,9 @@ impl App {
     /// The active pane's border, in the overlay (no text) over the pane's content and its dim
     /// quad, around the terminal area `rect` (below a title bar, above a bottom status bar).
     pub(super) fn draw_active_border(&self, frame: &mut scene::Frame, tab: &Tab, id: PaneId, rect: Rect) {
+        if !tab.floats.is_empty() && tab.floats.contains(id) {
+            return;
+        }
         let Some(profile) = self.panes.get(&id).and_then(|p| self.store.get(&p.profile)) else { return };
         let dark = self.dark();
         if !shows_border(profile.bool_for("Use Active Pane Border", dark), id == tab.focused()) {

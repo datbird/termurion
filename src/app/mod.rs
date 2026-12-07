@@ -128,6 +128,7 @@ mod menu;
 mod porthole_ui;
 mod prompted_ui;
 mod tab;
+mod floating_ui;
 mod tab_vars_app;
 mod triggers_ui;
 mod trigger_file_ui;
@@ -6368,11 +6369,35 @@ impl App {
             self.add_clip_win = None;
         }
         self.bookmark_editor_close_for(id);
-        if let Some(t) = self.tabs.iter().position(|t| t.layout.panes().contains(&id)) {
+        if let Some(t) = self.tabs.iter().position(|t| t.has_pane(id)) {
             let tab = &mut self.tabs[t];
-            if tab.layout.remove(id) {
+            if tab.floats.contains(id) {
+                tab.floats.remove(id);
+                if tab.focused() == id {
+                    let next = tab
+                        .floats
+                        .list
+                        .last()
+                        .map(|f| f.pane)
+                        .unwrap_or_else(|| tab.layout.panes()[0]);
+                    tab.set_focused(next);
+                }
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
+                }
+            } else if tab.layout.remove(id) {
                 if tab.focused() == id {
                     tab.set_focused(tab.layout.panes()[0]);
+                }
+            } else if !tab.floats.is_empty() {
+                // Native tab keeps a tiled pane: promote the frontmost float to fill the tab.
+                let promoted = tab.floats.list.pop().expect("non-empty floats");
+                tab.layout = Layout::new(promoted.pane);
+                if tab.focused() == id {
+                    tab.set_focused(promoted.pane);
+                }
+                if let Some(g) = self.gpu.as_mut() {
+                    g.scene.invalidate();
                 }
             } else {
                 let was_active = t == self.active;
@@ -6500,12 +6525,20 @@ impl App {
         self.refresh_route();
         // Each pane's grid comes from its own cell: the faces are measured first.
         self.ensure_faces();
-        let sizes: Vec<(PaneId, (u16, u16), (f32, f32))> = self
+        let hidden_float_sizes = if self.tabs.iter().any(|t| !t.floats.is_empty()) {
+            self.relayout_floats()
+        } else {
+            Vec::new()
+        };
+        let mut sizes: Vec<(PaneId, (u16, u16), (f32, f32))> = self
             .tabs
             .iter()
             .flat_map(|t| self.visible(t))
             .map(|(id, rect)| (id, self.grid_size_for(id, rect), self.pane_cell(id)))
             .collect();
+        if !hidden_float_sizes.is_empty() {
+            sizes.extend(hidden_float_sizes);
+        }
         self.pane_faces.mark_laid();
         self.tmux_report_sizes(from_layout_gw);
         let mut reframe = Vec::new();
@@ -6560,12 +6593,38 @@ impl App {
 
     fn pane_rect(&self, id: PaneId) -> Option<Rect> {
         let tab = self.tabs.get(self.active)?;
+        if !tab.floats.is_empty() {
+            if tab.floats.hidden && tab.floats.contains(id) {
+                return None;
+            }
+            if let Some(f) = tab.floats.get(id) {
+                let full = self.float_rect(tab, f, self.pane_area_for(tab));
+                let inner = self.float_inner_rect(full);
+                return Some(self.gutter_split(id, self.pane_bar_split(tab, id, inner).0).0);
+            }
+        }
         self.visible(tab).into_iter().find(|(p, _)| *p == id).map(|(_, r)| r)
     }
 
     fn pane_at(&self, x: f32, y: f32) -> Option<(PaneId, Rect)> {
         let tab = self.tabs.get(self.active)?;
-        self.visible(tab).into_iter().find(|(_, r)| r.contains(x, y))
+        if !tab.floats.is_empty() && !tab.floats.hidden {
+            let area = self.pane_area_for(tab);
+            for f in tab.floats.list.iter().rev() {
+                if self.panes.contains_key(&f.pane) {
+                    let full = self.float_rect(tab, f, area);
+                    if full.contains(x, y) {
+                        let inner = self.float_inner_rect(full);
+                        let rect = self.gutter_split(f.pane, self.pane_bar_split(tab, f.pane, inner).0).0;
+                        return rect.contains(x, y).then_some((f.pane, rect));
+                    }
+                }
+            }
+        }
+        crate::layout::only_live(crate::layout::visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()), |id| self.panes.contains_key(&id))
+            .into_iter()
+            .map(|(id, r)| (id, self.gutter_split(id, self.pane_bar_split(tab, id, r).0).0))
+            .find(|(_, r)| r.contains(x, y))
     }
 
     /// The cell under (x, y) in pane `rect`, and which half of the cell it is in.
@@ -7809,7 +7868,6 @@ impl App {
 
     fn build_frame(&mut self) -> Frame {
         let scene_build_id = self.gpu.as_ref().map_or(0, |g| g.scene.next_build());
-        let mut attention: Option<Instant> = None;
         // Every pane's face is measured before the frame (`pane_cell` only reads).
         self.ensure_faces();
         let cell = self.cell();
@@ -7921,32 +7979,37 @@ impl App {
                 }
             }
         }
-        let mut block_buttons = Vec::new();
-        let mut fps_rect: Option<Rect> = None;
-        let mut picker_hits = Vec::new();
-        let mut cmd_button_hits = Vec::new();
+        let mut out = PaneDrawOut {
+            block_buttons: Vec::new(),
+            fps_rect: None,
+            picker_hits: Vec::new(),
+            cmd_button_hits: Vec::new(),
+            band_jobs: Vec::new(),
+            indicator_hits: Vec::new(),
+            porthole_hits: Vec::new(),
+            overlay_drawn: Vec::new(),
+            held_updates: Vec::new(),
+            browser_find_drawn: None,
+            attention: None,
+        };
         let mut offscreen_hits: Vec<(PaneId, Rect, i32)> = Vec::new();
-        let mut band_jobs: Vec<(PaneId, Rect, (f32, f32))> = Vec::new();
-        let mut indicator_hits = Vec::new();
         let mut inline_hits = Vec::new();
         self.prepare_portholes();
         self.prepare_cursors();
         self.prepare_badges();
         self.prepare_offscreen();
         self.prepare_inline_chats();
-        let mut porthole_hits = Vec::new();
-        let mut overlay_drawn: Vec<(mouse::Overlay, Rect)> = Vec::new();
-        enum HeldUpdate {
-            Replay { id: PaneId, entered: Option<crate::flicker::Held>, until: Option<Instant> },
-            Drawn { id: PaneId, held: Option<crate::flicker::Held>, slice: Option<crate::flicker::SliceBounds> },
-        }
-        let mut held_updates: Vec<HeldUpdate> = Vec::new();
-        // The focused browser pane's find bar and its mode label, when drawn above the page.
-        let mut browser_find_drawn: Option<(Rect, Rect, Option<scene::OldFind>)> = None;
         let bview = self.broadcast_view();
         let stripes = self.globals.bool("Use background pattern indicator").then(|| self.stripe_tile());
-        if let Some(tab) = self.tabs.get(self.active) {
-            for (id, rect) in self.visible(tab) {
+        macro_rules! draw_pane_into {
+            ($tab_index:expr, $id:expr, $rect:expr) => {{
+                let tab_index = $tab_index;
+                let id = $id;
+                let rect = $rect;
+                let bview = &bview;
+                let stripes = stripes.as_ref();
+            for _ in 0..1 {
+                let tab = &self.tabs[tab_index];
                 // A browser pane's view covers its rectangle: only its background is Termurion's.
                 if self.is_browser_pane(id) {
                     if let Some(p) = self.panes.get(&id) {
@@ -7954,10 +8017,10 @@ impl App {
                     }
                     if let Some(bar) = self.browser_strip(tab, id) {
                         self.draw_browser_bar(&mut frame, id, bar, rect, self.cell());
-                        picker_hits.extend(self.draw_browser_picker(&mut frame, id, bar, self.cell()));
+                        out.picker_hits.extend(self.draw_browser_picker(&mut frame, id, bar, self.cell()));
                     }
                     // An announcement bar covers the top of the page (the web view gives way below it).
-                    overlay_drawn.extend(self.draw_info_bar(&mut frame, id, rect, self.pane_cell(id)).map(|r| (mouse::Overlay::InfoBar, r)));
+                    out.overlay_drawn.extend(self.draw_info_bar(&mut frame, id, rect, self.pane_cell(id)).map(|r| (mouse::Overlay::InfoBar, r)));
                     // The find bar sits in its own row above the page, below the announcement bar: the
                     // one rectangle `browser_split` also gives the web view (13x3 B1).
                     if let (Some(row), Some(f)) = (self.browser_split(id, rect).0, self.finds.get(&id)) {
@@ -7975,7 +8038,7 @@ impl App {
                             (scene::find_bar(&mut frame, &bar, row, self.pane_cell(id)), None)
                         };
                         if id == tab.focused() {
-                            browser_find_drawn = frame.quads.get(frame.at(first_quad)).map(|q| (q.rect, mode_rect, old));
+                            out.browser_find_drawn = frame.quads.get(frame.at(first_quad)).map(|q| (q.rect, mode_rect, old));
                         }
                     }
                     continue;
@@ -7985,8 +8048,8 @@ impl App {
                 let cell = self.pane_cell(id);
                 let face = self.pane_faces.face(id).unwrap_or(crate::render::DEFAULT_FACE);
                 let mut draw = self.draw_prefs_for(face);
-                let receives = self.broadcast.receives(&bview, id);
-                let sends = self.broadcast.sends(&bview, id);
+                let receives = self.broadcast.receives(bview, id);
+                let sends = self.broadcast.sends(bview, id);
                 if let Some(b) = backgrounds.iter().find(|b| b.pane == id) {
                     scene::background(&mut frame, b.rect, &b.pieces, &b.image, b.bg, b.blend);
                 }
@@ -8013,7 +8076,7 @@ impl App {
                     let notes: Vec<(crate::find::Match, Option<String>)> = self.note_cells(id).into_iter().map(|(m, _, t)| (m, t)).collect();
                     let bg_alpha = if see_through { alphas.iter().find(|(a, _)| *a == id).map_or(1.0, |(_, a)| *a) } else { 1.0 };
                     let opaque_colors = see_through && self.store.get(&p.profile).is_some_and(|pr| pr.bool("Only The Default BG Color Uses Transparency"));
-                    let dim = self.pane_dim(tab, id, &bview);
+                    let dim = self.pane_dim(tab, id, bview);
                     let key_cursor = self.focused && id == tab.focused() && p.at_password_prompt();
                     let shade_alpha = self.globals.number("AlphaForDeselectedCommandShade").map_or(0.25, |a| (a as f32).clamp(0.0, 1.0));
                     let (inner, outer, stamp) = (self.text_rect(id, rect), self.text_outer(id, rect), self.stamp_column(id, rect));
@@ -8092,7 +8155,7 @@ impl App {
                                 composer_ui::skip_covered(&mut frame.overlay, o, &mut frame.underlines, u, &mut frame.strikes, st, &mut frame.glyphs, g, c);
                             }
                             let until = hold_at.map(|t| t + crate::flicker::HOLD);
-                            held_updates.push(HeldUpdate::Replay { id, entered, until });
+                            out.held_updates.push(HeldUpdate::Replay { id, entered, until });
                         }
                         None => {
                             draw.fx_rules = Some(p.fx_rules.clone());
@@ -8124,7 +8187,7 @@ impl App {
                             let held = reduce.then(|| crate::flicker::Held::slice(&frame, &marks, now, rect, alt, face, cell));
                             let slice = crate::flicker::should_record_slice(reduce, hold_repaint, alt, s.marks.entering_command(), hold_at)
                                 .then(|| crate::flicker::SliceBounds { build_id: scene_build_id, since: now, rect, alt_screen: alt, face, cell, start: marks, end });
-                            held_updates.push(HeldUpdate::Drawn { id, held, slice });
+                            out.held_updates.push(HeldUpdate::Drawn { id, held, slice });
                         }
                     }
                     drop(s);
@@ -8134,13 +8197,15 @@ impl App {
                     }
                     self.draw_active_border(&mut frame, tab, id, rect);
                     // Broadcast stripes: over the cell backgrounds, under the text.
-                    if let (Some((n, px)), true) = (&stripes, receives) {
+                    if let (Some((n, px)), true) = (stripes, receives) {
                         let r = self.text_rect(id, rect);
                         frame.images.push(scene::ImageQuad { rect: r, uv: [0.0, 0.0, r.w / *n as f32, r.h / *n as f32], key: (0x5354_5249, *n as usize), pixels: px.clone(), size: (*n, *n), repeat: true });
                     }
                     // The offscreen command line is drawn last, below (`band_jobs`).
-                    band_jobs.push((id, rect, cell));
-                    porthole_hits.extend(self.draw_portholes(&mut frame, id, rect, cell));
+                    if tab.floats.is_empty() || !tab.floats.contains(id) {
+                        out.band_jobs.push((id, rect, cell));
+                    }
+                    out.porthole_hits.extend(self.draw_portholes(&mut frame, id, rect, cell));
                 }
                 if let (Some(rc), Some(p)) = (row_cache, self.panes.get_mut(&id)) {
                     p.rows = rc;
@@ -8158,12 +8223,12 @@ impl App {
                 if self.panes.get(&id).is_some_and(|p| p.buffer.on) {
                     scene::buffering_sign(&mut frame, self.text_rect(id, rect), cell);
                 }
-                indicator_hits.extend(self.draw_coprocess_indicator(&mut frame, id, self.text_rect(id, rect), cell, (sends, receives)));
-                picker_hits.extend(self.draw_session_picker(&mut frame, id, self.text_rect(id, rect), cell));
-                cmd_button_hits.extend(self.draw_command_buttons(&mut frame, id, self.text_rect(id, rect), cell));
-                overlay_drawn.extend(self.draw_info_bar(&mut frame, id, rect, cell).map(|r| (mouse::Overlay::InfoBar, r)));
+                out.indicator_hits.extend(self.draw_coprocess_indicator(&mut frame, id, self.text_rect(id, rect), cell, (sends, receives)));
+                out.picker_hits.extend(self.draw_session_picker(&mut frame, id, self.text_rect(id, rect), cell));
+                out.cmd_button_hits.extend(self.draw_command_buttons(&mut frame, id, self.text_rect(id, rect), cell));
+                out.overlay_drawn.extend(self.draw_info_bar(&mut frame, id, rect, cell).map(|r| (mouse::Overlay::InfoBar, r)));
                 if let Some(t) = self.draw_attention(&mut frame, id, self.text_rect(id, rect), cell) {
-                    attention = Some(attention.map_or(t, |a: Instant| a.min(t)));
+                    out.attention = Some(out.attention.map_or(t, |a: Instant| a.min(t)));
                 }
                 let show = self.panes.get(&id).and_then(|p| self.store.get(&p.profile)).is_none_or(|p| p.bool("Show Mark Indicators"));
                 if let Some(p) = self.panes.get(&id) {
@@ -8205,16 +8270,16 @@ impl App {
                         scene::prompt_range_outlines(&mut frame, &scene::prompt_span_rects(&spans, inner, cell, cols, g.screen_lines()));
                     }
                     drop(s);
-                    block_buttons.extend(self.draw_blocks(&mut frame, id, rect, cell));
+                    out.block_buttons.extend(self.draw_blocks(&mut frame, id, rect, cell));
                     self.draw_inline_buttons(&mut frame, id, rect, cell);
                 }
                 // The composer over the pane, then the completion list last, so everything under
                 // them is cut out.
-                overlay_drawn.extend(self.draw_composer(&mut frame, id, rect, cell));
-                overlay_drawn.extend(self.draw_completion(&mut frame, id, rect, cell).map(|r| (mouse::Overlay::Completion, r)));
+                out.overlay_drawn.extend(self.draw_composer(&mut frame, id, rect, cell));
+                out.overlay_drawn.extend(self.draw_completion(&mut frame, id, rect, cell).map(|r| (mouse::Overlay::Completion, r)));
                 if id == tab.focused()
                     && let Some(text) = self.fps_overlay() {
-                        fps_rect = scene::fps_meter(&mut frame, &text, self.text_rect(id, rect), cell);
+                        out.fps_rect = scene::fps_meter(&mut frame, &text, self.text_rect(id, rect), cell);
                     }
                 // The hover URL keeps off the pointer's row, where the link is.
                 if let Some((_, text)) = self.hover_preview.as_ref().filter(|(h, _)| *h == id) {
@@ -8232,17 +8297,31 @@ impl App {
                     row.face = face;
                 }
             }
+            }};
+        }
+        if let Some(tab) = self.tabs.get(self.active) {
+            let tiled: Vec<(PaneId, Rect)> = crate::layout::only_live(
+                crate::layout::visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()),
+                |id| self.panes.contains_key(&id),
+            )
+            .into_iter()
+            .map(|(id, r)| (id, self.gutter_split(id, self.pane_bar_split(tab, id, r).0).0))
+            .collect();
+            for &(id, rect) in &tiled {
+                draw_pane_into!(self.active, id, rect);
+            }
+            let tab = &self.tabs[self.active];
             self.draw_clippings(&mut frame, cell);
             inline_hits = self.draw_inline_chats(&mut frame, cell);
             if tab.zoomed.is_none() {
                 scene::dividers(&mut frame, &tab.layout.dividers(area, self.gap()), self.divider_color());
             }
-            self.find_bar_rect = browser_find_drawn.map(|d| d.0);
-            self.find_mode_rect = browser_find_drawn.map(|d| d.1);
-            self.find_old_buttons = browser_find_drawn.and_then(|d| d.2);
+            self.find_bar_rect = out.browser_find_drawn.map(|d| d.0);
+            self.find_mode_rect = out.browser_find_drawn.map(|d| d.1);
+            self.find_old_buttons = out.browser_find_drawn.and_then(|d| d.2);
             // A pane whose status bar shows its find (a Search or Filter Tool) has no find bar; a
             // browser pane's was drawn above its page.
-            let bar_pane = self.visible(tab).into_iter().find(|(id, _)| *id == tab.focused()).filter(|_| self.bar_find_host(tab.focused()).is_none() && !self.is_browser_pane(tab.focused()));
+            let bar_pane = tiled.iter().find(|(id, _)| *id == tab.focused()).copied().filter(|_| self.bar_find_host(tab.focused()).is_none() && !self.is_browser_pane(tab.focused()));
             if let (Some((_, rect)), Some(f)) = (bar_pane, self.finds.get(&tab.focused()).filter(|f| f.open)) {
                 let count = if f.filter { "Filter".to_string() } else { f.results.label(self.globals.bool("SwapFindNextPrevious")) };
                 let mode = self.find_mode();
@@ -8264,7 +8343,38 @@ impl App {
             let hits = self.paste_view_draw(&mut frame, tab);
             self.paste_hits = hits;
         }
-        for update in held_updates {
+        if let Some(r) = self.tab_bar_rect().filter(|_| flash_over) {
+            scene::lay_over(&mut frame, bar_layer, r, self.tab_flash.alpha(Instant::now()), palette_bg, cell.1);
+        }
+        self.draw_toolbelt(&mut frame, cell);
+        self.draw_title_bars(&mut frame, cell);
+        self.draw_workgroup_toolbars(&mut frame, cell);
+        self.draw_diff_overlays(&mut frame, cell);
+        self.draw_review_overlays(&mut frame, cell);
+        self.draw_status_bars(&mut frame, cell);
+        let mut float_holes = Vec::new();
+        if let Some(tab_snap) = self.tabs.get(self.active).filter(|t| !t.floats.is_empty() && !t.floats.hidden).cloned() {
+            let pane_area = self.pane_area_for(&tab_snap);
+            let ordered = self.ordered_panes(&tab_snap);
+            let distinct = pane_title_ui::distinct_tab_colors(ordered.iter().map(|&p| self.pane_tab_color(p)));
+            for f in &tab_snap.floats.list {
+                if !self.panes.contains_key(&f.pane) {
+                    continue;
+                }
+                let (full, _, rect) = self.float_layout_rects(&tab_snap, f, pane_area);
+                let mut float_frame = Frame { clear: [0.0; 4], gap_underlines: frame.gap_underlines, ..Default::default() };
+                if !see_through
+                    && let Some(bg) = self.panes.get(&f.pane).map(|p| p.screen().palette.bg)
+                {
+                    float_frame.quads.push(scene::Quad { rect: full, color: rgba(bg, 1.0) });
+                }
+                std::mem::swap(&mut frame, &mut float_frame);
+                draw_pane_into!(self.active, f.pane, rect);
+                std::mem::swap(&mut frame, &mut float_frame);
+                self.finish_float_frame(&mut frame, float_frame, self.active, f, pane_area, cell, &alphas, &ordered, distinct, &bview, &mut float_holes);
+            }
+        }
+        for update in out.held_updates {
             match update {
                 HeldUpdate::Replay { id, entered, until } => {
                     if let Some(p) = self.panes.get_mut(&id) {
@@ -8284,17 +8394,8 @@ impl App {
                 }
             }
         }
-        if let Some(r) = self.tab_bar_rect().filter(|_| flash_over) {
-            scene::lay_over(&mut frame, bar_layer, r, self.tab_flash.alpha(Instant::now()), palette_bg, cell.1);
-        }
-        self.draw_toolbelt(&mut frame, cell);
-        self.draw_title_bars(&mut frame, cell);
-        self.draw_workgroup_toolbars(&mut frame, cell);
-        self.draw_diff_overlays(&mut frame, cell);
-        self.draw_review_overlays(&mut frame, cell);
-        self.draw_status_bars(&mut frame, cell);
         // After the bars, so the overlay cuts their text out (P22).
-        overlay_drawn.extend(self.draw_pane_move(&mut frame, cell).into_iter().map(|r| (mouse::Overlay::PaneMove, r)));
+        out.overlay_drawn.extend(self.draw_pane_move(&mut frame, cell).into_iter().map(|r| (mouse::Overlay::PaneMove, r)));
         let (ww, wh) = self.gpu.as_ref().map_or((800.0, 600.0), |g| { let (w, h) = g.win.size(); (w as f32, h as f32) });
         let mut tip_rect: Option<Rect> = None;
         let line = self.division_height();
@@ -8303,10 +8404,10 @@ impl App {
         }
         self.draw_find_cursor(&mut frame, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell);
         if let Some((text, _)) = self.toast.as_ref().filter(|(_, until)| Instant::now() < *until) {
-            overlay_drawn.push((mouse::Overlay::Toast, scene::toast(&mut frame, text, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell, self.popups_dark())));
+            out.overlay_drawn.push((mouse::Overlay::Toast, scene::toast(&mut frame, text, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell, self.popups_dark())));
         }
         // The first-selection notice of a clicked command (13s Task 9), over the panes and the toast.
-        overlay_drawn.extend(self.draw_command_info(&mut frame, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell).map(|r| (mouse::Overlay::CommandInfo, r)));
+        out.overlay_drawn.extend(self.draw_command_info(&mut frame, Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell).map(|r| (mouse::Overlay::CommandInfo, r)));
         // The tab tooltip over everything but the banner, under the pointer (a pointer's
         // height below it).
         if let Some(text) = self.tab_tip_shown().and_then(|i| self.tab_tip_text(i)) {
@@ -8337,7 +8438,7 @@ impl App {
         // A pinned hotkey window's pin shows its hover text (the tab tip wins while it shows).
         if tip_rect.is_none() {
             let (x, y) = self.cursor;
-            if let Some(text) = scene::indicator_tip(&indicator_hits, x, y) {
+            if let Some(text) = scene::indicator_tip(&out.indicator_hits, x, y) {
                 tip_rect = Some(scene::tab_tooltip(&mut frame, text, (x, y + TIP_POINTER_PT * self.scale()), Rect { x: 0.0, y: 0.0, w: ww, h: wh }, cell));
             }
         }
@@ -8352,23 +8453,23 @@ impl App {
             let chrome = rgba(palette_bg, 1.0);
             frame.prepend_quads(crate::transparency::backdrop(Rect { x: 0.0, y: 0.0, w: ww, h: wh }, area, chrome, &[]));
         }
-        self.attention_due = attention;
-        self.block_buttons = block_buttons;
-        self.porthole_hits = porthole_hits;
-        self.picker_hits = picker_hits;
-        self.cmd_button_hits = cmd_button_hits;
+        self.attention_due = out.attention;
+        self.block_buttons = out.block_buttons;
+        self.porthole_hits = out.porthole_hits;
+        self.picker_hits = out.picker_hits;
+        self.cmd_button_hits = out.cmd_button_hits;
         self.inline_hits = inline_hits;
-        self.chat_indicator_hits = indicator_hits;
+        self.chat_indicator_hits = out.indicator_hits;
         let error = self.banners.draw_text().or_else(|| self.panes.values().find_map(|p| p.error.clone()));
         if let Some(text) = error {
             let (w, h) = self.gpu.as_ref().map_or((800.0, 600.0), |g| { let (w, h) = g.win.size(); (w as f32, h as f32) });
-            overlay_drawn.push((mouse::Overlay::Banner, scene::banner(&mut frame, &text, Rect { x: 0.0, y: 0.0, w, h }, cell)));
+            out.overlay_drawn.push((mouse::Overlay::Banner, scene::banner(&mut frame, &text, Rect { x: 0.0, y: 0.0, w, h }, cell)));
         }
         // The offscreen command lines, last: over the pane's rows and strokes (they are cut out)
         // but around every Termurion surface drawn over a pane's top, which the one overlay list
         // names (`ui_rects`): info bars, the composer and completion, portholes, pills,
         // pickers, indicators, the find bar, the toast and the banner (Task 6 review 2).
-        let mut holes: Vec<Rect> = overlay_drawn.iter().map(|(_, r)| *r).collect();
+        let mut holes: Vec<Rect> = out.overlay_drawn.iter().map(|(_, r)| *r).collect();
         holes.extend(self.porthole_hits.iter().map(|h| h.3));
         holes.extend(self.block_buttons.iter().map(|b| b.0));
         holes.extend(self.picker_hits.iter().map(|h| h.1));
@@ -8377,14 +8478,15 @@ impl App {
         holes.extend(self.find_bar_rect.into_iter().chain(self.find_mode_rect));
         // The tab tooltip, the fps meter, the clippings panels and preview and the inline chat
         // panels are drawn over a pane too (Task 6 review, r1).
-        holes.extend(tip_rect.into_iter().chain(fps_rect));
+        holes.extend(tip_rect.into_iter().chain(out.fps_rect));
         holes.extend(self.clip_holes());
         holes.extend(self.inline_hits.iter().filter_map(|h| if let inline_chat_ui::PanelHit::Body(_, r) = h { Some(*r) } else { None }));
-        for (id, rect, cell) in band_jobs {
+        holes.extend(float_holes);
+        for (id, rect, cell) in out.band_jobs {
             offscreen_hits.extend(self.draw_offscreen(&mut frame, id, rect, cell, &holes).into_iter().map(|(r, line)| (id, r, line)));
         }
         self.offscreen_hits = offscreen_hits;
-        self.overlay_drawn = overlay_drawn;
+        self.overlay_drawn = out.overlay_drawn;
         frame
     }
 
@@ -8708,6 +8810,25 @@ fn launch_events(proxy: Arc<Mutex<EventLoopProxy<UserEvent>>>) -> Box<dyn Fn(cra
             })
         });
     })
+}
+
+enum HeldUpdate {
+    Replay { id: PaneId, entered: Option<crate::flicker::Held>, until: Option<Instant> },
+    Drawn { id: PaneId, held: Option<crate::flicker::Held>, slice: Option<crate::flicker::SliceBounds> },
+}
+
+pub(super) struct PaneDrawOut {
+    block_buttons: Vec<blocks_ui::BlockButton>,
+    fps_rect: Option<Rect>,
+    picker_hits: Vec<(PaneId, Rect)>,
+    cmd_button_hits: Vec<(PaneId, Rect, crate::cmdbuttons::Button)>,
+    band_jobs: Vec<(PaneId, Rect, (f32, f32))>,
+    indicator_hits: Vec<(PaneId, Rect, scene::IndicatorKind)>,
+    porthole_hits: Vec<porthole_ui::PortholeHit>,
+    overlay_drawn: Vec<(mouse::Overlay, Rect)>,
+    held_updates: Vec<HeldUpdate>,
+    browser_find_drawn: Option<(Rect, Rect, Option<scene::OldFind>)>,
+    attention: Option<Instant>,
 }
 
 /// What decides whether a frame draws (`skip_gpu`).

@@ -522,26 +522,26 @@ impl App {
 
     /// The id of the window that shows `pane`, the current one or a parked one.
     pub(super) fn pane_window_id(&self, pane: PaneId) -> Option<WindowId> {
-        if self.tabs.iter().any(|t| t.layout.panes().contains(&pane)) {
+        if self.tabs.iter().any(|t| t.has_pane(pane)) {
             return self.current_window();
         }
-        self.windows.parked().find(|(_, s)| s.tabs.iter().any(|t| t.layout.panes().contains(&pane))).and_then(|(_, s)| s.gpu.as_ref().map(|g| g.window.id()))
+        self.windows.parked().find(|(_, s)| s.tabs.iter().any(|t| t.has_pane(pane))).and_then(|(_, s)| s.gpu.as_ref().map(|g| g.window.id()))
     }
 
     /// Lock Layout of the window that shows `pane` forbids `op` (false for a pane no window shows).
     pub(super) fn pane_window_forbids(&self, pane: PaneId, op: crate::winmodel::LayoutOp) -> bool {
-        if self.tabs.iter().any(|t| t.layout.panes().contains(&pane)) {
+        if self.tabs.iter().any(|t| t.has_pane(pane)) {
             return self.win_locks.forbids(op);
         }
-        self.windows.parked().find(|(_, s)| s.tabs.iter().any(|t| t.layout.panes().contains(&pane))).is_some_and(|(_, s)| s.win_locks.forbids(op))
+        self.windows.parked().find(|(_, s)| s.tabs.iter().any(|t| t.has_pane(pane))).is_some_and(|(_, s)| s.win_locks.forbids(op))
     }
 
     /// Makes the window that shows `pane` current. False when no window shows it.
     pub(super) fn enter_pane_window(&mut self, pane: PaneId) -> bool {
-        if self.tabs.iter().any(|t| t.layout.panes().contains(&pane)) {
+        if self.tabs.iter().any(|t| t.has_pane(pane)) {
             return true;
         }
-        let found = self.windows.parked().find(|(_, s)| s.tabs.iter().any(|t| t.layout.panes().contains(&pane))).map(|(k, _)| *k);
+        let found = self.windows.parked().find(|(_, s)| s.tabs.iter().any(|t| t.has_pane(pane))).map(|(k, _)| *k);
         let Some(k) = found else { return false };
         let id = self.windows.parked().find(|(kk, _)| **kk == k).and_then(|(_, s)| s.gpu.as_ref().map(|g| g.window.id()));
         id.is_some_and(|id| self.enter(id))
@@ -1076,7 +1076,7 @@ impl App {
     pub(super) fn close_window_now(&mut self, event_loop: &ActiveEventLoop) {
         let focused = self.focused_id();
         self.replay_event(crate::replay::ReplayEvent::WindowClosed, focused, event_loop);
-        let panes: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.layout.panes()).collect();
+        let panes: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.all_panes()).collect();
         self.begin_undo(crate::undo_close::Kind::Window, &panes);
         for p in panes {
             self.close_pane(p, event_loop);
@@ -1098,7 +1098,7 @@ impl App {
     /// Closes the current window's tab `index` and its sessions as one undoable close, asking
     /// nothing.
     pub(super) fn close_tab_now(&mut self, index: usize, event_loop: &ActiveEventLoop) {
-        let Some(panes) = self.tabs.get(index).map(|t| t.layout.panes()) else { return };
+        let Some(panes) = self.tabs.get(index).map(|t| t.all_panes()) else { return };
         self.begin_undo(crate::undo_close::Kind::Tab, &panes);
         for id in panes {
             self.close_pane(id, event_loop);
@@ -1111,7 +1111,7 @@ impl App {
         if self.tmux_kill_pane(id) {
             return;
         }
-        let panes = self.tabs.iter().find(|t| t.layout.panes().contains(&id)).map(|t| t.layout.panes()).unwrap_or_default();
+        let panes = self.tabs.iter().find(|t| t.has_pane(id)).map(|t| t.all_panes()).unwrap_or_default();
         let kind = if panes.len() > 1 { crate::undo_close::Kind::Session } else { crate::undo_close::Kind::Tab };
         self.begin_undo(kind, if kind == crate::undo_close::Kind::Session { std::slice::from_ref(&id) } else { &panes });
         self.close_pane(id, event_loop);

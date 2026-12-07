@@ -1779,7 +1779,22 @@ impl App {
     /// The rectangles the active tab shows (only the zoomed pane when one is zoomed).
     /// Each shown pane's terminal rectangle (Clippings and the inline chat take the right of it).
     pub(super) fn visible(&self, tab: &Tab) -> Vec<(PaneId, Rect)> {
-        crate::layout::only_live(visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()), |id| self.panes.contains_key(&id)).into_iter().map(|(id, r)| (id, self.gutter_split(id, self.pane_bar_split(tab, id, r).0).0)).collect()
+        let area = self.pane_area_for(tab);
+        let mut out: Vec<(PaneId, Rect)> = crate::layout::only_live(visible_rects(&tab.layout, tab.zoomed, area, self.gap()), |id| self.panes.contains_key(&id))
+            .into_iter()
+            .map(|(id, r)| (id, self.gutter_split(id, self.pane_bar_split(tab, id, r).0).0))
+            .collect();
+        if !tab.floats.is_empty() && !tab.floats.hidden {
+            for f in &tab.floats.list {
+                if self.panes.contains_key(&f.pane) {
+                    let full = self.float_rect(tab, f, area);
+                    let inner = self.float_inner_rect(full);
+                    let rect = self.gutter_split(f.pane, self.pane_bar_split(tab, f.pane, inner).0).0;
+                    out.push((f.pane, rect));
+                }
+            }
+        }
+        out
     }
 }
 

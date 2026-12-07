@@ -43,11 +43,33 @@ pub fn timeout(secs: f64) -> Option<Duration> {
 /// 4acdd013c keeps the 20 most recent).
 pub const MAX_ARCHIVED: usize = 20;
 
-/// One tab of a close that was archived: its layout with each pane's archive file.
+/// One floating pane in an archived close: its archive file and saved geometry/state.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArchivedFloat {
+    pub path: PathBuf,
+    pub frame: crate::layout::Rect,
+    pub container: (f32, f32),
+    pub saved_frame: Option<crate::layout::Rect>,
+    pub desired_grid: Option<(u16, u16)>,
+    pub title_bar: bool,
+}
+
+/// One tab of a close that was archived: its tiled layout with each pane's archive file, plus
+/// any floating panes it held.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArchivedTab {
     pub tree: crate::layout::Tree<PathBuf>,
     pub selected: bool,
+    pub floats: Vec<ArchivedFloat>,
+    pub floats_hidden: bool,
+}
+
+/// Metadata for a lone closed float that expired so it can return to its tab if still open.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ArchivedFloatTarget {
+    pub tab_id: u64,
+    pub in_front: Vec<u64>,
+    pub float: ArchivedFloat,
 }
 
 /// A close whose sessions are all in archive files: the tabs it had, each laid out as it was
@@ -55,6 +77,7 @@ pub struct ArchivedTab {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ArchivedClose {
     pub tabs: Vec<ArchivedTab>,
+    pub float_target: Option<ArchivedFloatTarget>,
 }
 
 /// The splits and panes a saved layout may hold (as an arrangement's).
@@ -109,13 +132,91 @@ fn tree_from(v: &toml::Value, depth: usize, panes: &mut usize) -> Option<crate::
     Some(Tree::Split { axis, ratio, a: Box::new(a), b: Box::new(b) })
 }
 
+fn rect_value(r: crate::layout::Rect) -> toml::Value {
+    let mut m = toml::Table::new();
+    m.insert("X".into(), f64::from(r.x).into());
+    m.insert("Y".into(), f64::from(r.y).into());
+    m.insert("W".into(), f64::from(r.w).into());
+    m.insert("H".into(), f64::from(r.h).into());
+    toml::Value::Table(m)
+}
+
+fn rect_from(v: &toml::Value) -> Option<crate::layout::Rect> {
+    let x = v.get("X")?.as_float()? as f32;
+    let y = v.get("Y")?.as_float()? as f32;
+    let w = v.get("W")?.as_float()? as f32;
+    let h = v.get("H")?.as_float()? as f32;
+    (x.is_finite() && y.is_finite() && w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0)
+        .then_some(crate::layout::Rect { x, y, w, h })
+}
+
+fn float_value(f: &ArchivedFloat) -> toml::Value {
+    let mut m = toml::Table::new();
+    m.insert("Path".into(), f.path.to_string_lossy().into_owned().into());
+    m.insert("Frame".into(), rect_value(f.frame));
+    m.insert("ContainerW".into(), f64::from(f.container.0).into());
+    m.insert("ContainerH".into(), f64::from(f.container.1).into());
+    if let Some(s) = f.saved_frame {
+        m.insert("SavedFrame".into(), rect_value(s));
+    }
+    if let Some((c, r)) = f.desired_grid {
+        m.insert("DesiredCols".into(), i64::from(c).into());
+        m.insert("DesiredRows".into(), i64::from(r).into());
+    }
+    if !f.title_bar {
+        m.insert("TitleBar".into(), false.into());
+    }
+    toml::Value::Table(m)
+}
+
+fn float_from(v: &toml::Value, panes: &mut usize) -> Option<ArchivedFloat> {
+    *panes += 1;
+    if *panes > MAX_PANES {
+        return None;
+    }
+    let path = PathBuf::from(v.get("Path")?.as_str()?);
+    if !archive_path_ok(&path) {
+        return None;
+    }
+    let frame = rect_from(v.get("Frame")?)?;
+    let cw = v.get("ContainerW").and_then(|x| x.as_float()).unwrap_or(0.0) as f32;
+    let ch = v.get("ContainerH").and_then(|x| x.as_float()).unwrap_or(0.0) as f32;
+    let saved_frame = v.get("SavedFrame").and_then(rect_from);
+    let desired_grid = match (v.get("DesiredCols").and_then(|x| x.as_integer()), v.get("DesiredRows").and_then(|x| x.as_integer())) {
+        (Some(c), Some(r)) if c >= 1 && r >= 1 => Some((c.min(1250) as u16, r.min(1250) as u16)),
+        _ => None,
+    };
+    let title_bar = v.get("TitleBar").and_then(|x| x.as_bool()).unwrap_or(true);
+    Some(ArchivedFloat { path, frame, container: (cw, ch), saved_frame, desired_grid, title_bar })
+}
+
+/// Input specification for one floating pane in `ArchivedClose::of_tabs`.
+#[derive(Clone, Debug)]
+pub struct FloatSpec {
+    pub pane: u64,
+    pub frame: crate::layout::Rect,
+    pub container: (f32, f32),
+    pub saved_frame: Option<crate::layout::Rect>,
+    pub desired_grid: Option<(u16, u16)>,
+    pub title_bar: bool,
+}
+
 impl ArchivedClose {
     /// The close made of these tabs' layouts (selected flag with each), when every pane has an
     /// archive: a close with any pane that was not archived (its profile does not archive, or
     /// the write was refused) cannot come back from archives and is gone for good.
     pub fn of(tabs: Vec<(crate::layout::Tree<u64>, bool)>, lookup: impl Fn(u64) -> Option<PathBuf>) -> Option<ArchivedClose> {
+        let specs = tabs.into_iter().map(|(tree, selected)| (tree, selected, Vec::new(), false)).collect();
+        Self::of_tabs(specs, lookup)
+    }
+
+    /// Like `of`, also capturing each tab's floating panes (`(tree, selected, floats, floats_hidden)`).
+    pub fn of_tabs(
+        tabs: Vec<(crate::layout::Tree<u64>, bool, Vec<FloatSpec>, bool)>,
+        lookup: impl Fn(u64) -> Option<PathBuf>,
+    ) -> Option<ArchivedClose> {
         let mut out = Vec::new();
-        for (tree, selected) in tabs {
+        for (tree, selected, float_specs, floats_hidden) in tabs {
             let mut missing = false;
             let tree = tree.map(&mut |id| lookup(id).unwrap_or_else(|| {
                 missing = true;
@@ -124,14 +225,51 @@ impl ArchivedClose {
             if missing {
                 return None;
             }
-            out.push(ArchivedTab { tree, selected });
+            let mut floats = Vec::with_capacity(float_specs.len());
+            for fs in float_specs {
+                let Some(path) = lookup(fs.pane) else { return None };
+                floats.push(ArchivedFloat {
+                    path,
+                    frame: fs.frame,
+                    container: fs.container,
+                    saved_frame: fs.saved_frame,
+                    desired_grid: fs.desired_grid,
+                    title_bar: fs.title_bar,
+                });
+            }
+            out.push(ArchivedTab { tree, selected, floats, floats_hidden });
         }
-        (!out.is_empty()).then_some(ArchivedClose { tabs: out })
+        (!out.is_empty()).then_some(ArchivedClose { tabs: out, float_target: None })
+    }
+
+    /// Creates an archived close for a lone closed float that still remembers its target tab & z-order.
+    pub fn of_float(tab_id: u64, in_front: Vec<u64>, fs: FloatSpec, lookup: impl Fn(u64) -> Option<PathBuf>) -> Option<ArchivedClose> {
+        let path = lookup(fs.pane)?;
+        let af = ArchivedFloat {
+            path: path.clone(),
+            frame: fs.frame,
+            container: fs.container,
+            saved_frame: fs.saved_frame,
+            desired_grid: fs.desired_grid,
+            title_bar: fs.title_bar,
+        };
+        Some(ArchivedClose {
+            tabs: vec![ArchivedTab {
+                tree: crate::layout::Tree::Leaf(path),
+                selected: true,
+                floats: Vec::new(),
+                floats_hidden: false,
+            }],
+            float_target: Some(ArchivedFloatTarget { tab_id, in_front, float: af }),
+        })
     }
 
     /// Every archive the close holds, in layout order.
     pub fn paths(&self) -> Vec<&PathBuf> {
-        self.tabs.iter().flat_map(|t| t.tree.leaves()).collect()
+        self.tabs
+            .iter()
+            .flat_map(|t| t.tree.leaves().into_iter().chain(t.floats.iter().map(|f| &f.path)))
+            .collect()
     }
 
     /// The form saved in the window state.
@@ -143,11 +281,24 @@ impl ArchivedClose {
                 let mut m = toml::Table::new();
                 m.insert("Layout".into(), tree_value(&t.tree));
                 m.insert("Selected".into(), t.selected.into());
+                if !t.floats.is_empty() {
+                    m.insert("Floats".into(), toml::Value::Array(t.floats.iter().map(float_value).collect()));
+                }
+                if t.floats_hidden {
+                    m.insert("FloatsHidden".into(), true.into());
+                }
                 toml::Value::Table(m)
             })
             .collect();
         let mut m = toml::Table::new();
         m.insert("Tabs".into(), toml::Value::Array(tabs));
+        if let Some(ft) = &self.float_target {
+            let mut fm = toml::Table::new();
+            fm.insert("TabId".into(), (ft.tab_id as i64).into());
+            fm.insert("InFront".into(), toml::Value::Array(ft.in_front.iter().map(|id| (*id as i64).into()).collect()));
+            fm.insert("Float".into(), float_value(&ft.float));
+            m.insert("FloatTarget".into(), toml::Value::Table(fm));
+        }
         toml::Value::Table(m)
     }
 
@@ -158,14 +309,46 @@ impl ArchivedClose {
         if tabs.is_empty() || tabs.len() > MAX_PANES {
             return None;
         }
+        let mut panes = 0usize;
         let tabs = tabs
             .iter()
             .map(|t| {
-                let tree = tree_from(t.get("Layout")?, 0, &mut 0)?;
-                Some(ArchivedTab { tree, selected: t.get("Selected").and_then(|b| b.as_bool()).unwrap_or(false) })
+                let tree = tree_from(t.get("Layout")?, 0, &mut panes)?;
+                let mut floats = Vec::new();
+                if let Some(arr) = t.get("Floats").and_then(|x| x.as_array()) {
+                    for fv in arr {
+                        floats.push(float_from(fv, &mut panes)?);
+                    }
+                }
+                let floats_hidden = t.get("FloatsHidden").and_then(|b| b.as_bool()).unwrap_or(false);
+                Some(ArchivedTab { tree, selected: t.get("Selected").and_then(|b| b.as_bool()).unwrap_or(false), floats, floats_hidden })
             })
             .collect::<Option<Vec<_>>>()?;
-        Some(ArchivedClose { tabs })
+        let float_target = if let Some(ft) = v.get("FloatTarget") {
+            let tab_id = ft.get("TabId")?.as_integer()? as u64;
+            let in_front = ft
+                .get("InFront")
+                .and_then(|a| a.as_array())
+                .map(|a| a.iter().filter_map(|x| x.as_integer().map(|i| i as u64)).collect())
+                .unwrap_or_default();
+            let mut ft_panes = 0usize;
+            let float = float_from(ft.get("Float")?, &mut ft_panes)?;
+            Some(ArchivedFloatTarget { tab_id, in_front, float })
+        } else {
+            None
+        };
+        Some(ArchivedClose { tabs, float_target })
+    }
+
+    /// Reads one archived session table from an archive window, stamping `ARCHIVE_SOURCE_KEY`.
+    pub fn read_archived_session(path: &Path, read: &mut dyn FnMut(&Path) -> Option<toml::Value>) -> Option<(toml::Value, toml::Value)> {
+        let window = read(path)?;
+        let root = window.get("Tabs")?.as_array()?.first()?.get("Root")?.clone();
+        let mut session = crate::arrangement::tree_of(&root).ok()?.leaves().first().map(|s| (*s).clone())?;
+        if let Some(t) = session.as_table_mut() {
+            t.insert(crate::arrangement::ARCHIVE_SOURCE_KEY.into(), path.to_string_lossy().into_owned().into());
+        }
+        Some((window, session))
     }
 
     /// The arrangement window the close comes back as: one window of its tabs, each laid out as it
@@ -178,21 +361,33 @@ impl ArchivedClose {
         let mut selected = 0;
         for tab in &self.tabs {
             let tree = tab.tree.clone().map(&mut |path| {
-                let window = read(&path)?;
-                let root = window.get("Tabs")?.as_array()?.first()?.get("Root")?.clone();
-                let mut session = crate::arrangement::tree_of(&root).ok()?.leaves().first().map(|s| (*s).clone())?;
-                if let Some(t) = session.as_table_mut() {
-                    t.insert(crate::arrangement::ARCHIVE_SOURCE_KEY.into(), path.to_string_lossy().into_owned().into());
-                }
+                let (window, session) = Self::read_archived_session(&path, read)?;
                 template.get_or_insert(window);
                 Some(session)
             });
             let Some(tree) = tree.retain(&mut |s| s.is_some()) else { continue };
             let tree = tree.map(&mut |s| s.unwrap_or_else(|| toml::Value::Table(Default::default())));
+            let mut float_records = Vec::new();
+            for af in &tab.floats {
+                if let Some((window, session)) = Self::read_archived_session(&af.path, read) {
+                    template.get_or_insert(window);
+                    float_records.push(crate::arrangement::float_record(&crate::arrangement::FloatRecord {
+                        frame: af.frame,
+                        container: af.container,
+                        desired_grid: af.desired_grid,
+                        saved_frame: af.saved_frame,
+                        session,
+                        active: false,
+                        title_bar: af.title_bar,
+                    }));
+                }
+            }
             if tab.selected {
                 selected = tabs.len();
             }
-            tabs.push(crate::arrangement::tab(crate::arrangement::node(&tree, 800.0, 600.0), tab.selected, None, false, None));
+            let mut tab_val = crate::arrangement::tab(crate::arrangement::node(&tree, 800.0, 600.0), tab.selected, None, false, None);
+            crate::arrangement::write_tab_floats(&mut tab_val, float_records, tab.floats_hidden);
+            tabs.push(tab_val);
         }
         let mut window = template?;
         let t = window.as_table_mut()?;
@@ -470,5 +665,60 @@ mod tests {
         s.push("x", t0 + Duration::from_secs(60));
         assert_eq!(s.clear(), vec!["x"], "quitting ends every waiting shell");
         assert!(s.is_empty());
+    }
+
+    #[test]
+    fn undo_close_restores_place_and_maximize() {
+        use crate::floating::{CellRect, Float, Floats, Metrics};
+        use crate::layout::Rect;
+        let m = Metrics { cell: (10.0, 20.0), chrome: (22.0, 42.0) };
+        let container = (1000.0, 800.0);
+
+        // 1) Live stack: closing a middle or maximized float restores its place in z-order and saved pre-maximize frame.
+        let mut floats = Floats::default();
+        floats.push(Float::new(10, CellRect::new(20.0, 20.0, 20, 8)));
+        floats.push(Float::new(20, CellRect::new(60.0, 60.0, 30, 12)));
+        floats.push(Float::new(30, CellRect::new(120.0, 120.0, 25, 10)));
+        assert_eq!(floats.maximize_toggle(20, container, m), Some(true));
+        // Maximizing sent 20 to the back: [20, 10, 30].
+        assert_eq!(floats.panes().collect::<Vec<_>>(), vec![20, 10, 30]);
+        let idx = floats.list.iter().position(|f| f.pane == 20).unwrap();
+        let in_front: Vec<u64> = floats.list[idx + 1..].iter().map(|f| f.pane).collect();
+        let closed = floats.remove(20).unwrap();
+        assert_eq!(floats.panes().collect::<Vec<_>>(), vec![10, 30]);
+
+        // Restoring with insert_preserving_order puts 20 back behind 10 and 30, still maximized with saved frame.
+        floats.insert_preserving_order(closed, &in_front);
+        assert_eq!(floats.panes().collect::<Vec<_>>(), vec![20, 10, 30]);
+        assert!(floats.get(20).unwrap().is_maximized());
+        assert_eq!(floats.maximize_toggle(20, container, m), Some(false));
+        assert_eq!(floats.get(20).unwrap().frame, CellRect::new(60.0, 60.0, 30, 12));
+
+        // 2) Archived close: round-trips float frame, saved_frame, desired_grid, and target tab/z-order.
+        let lookup = |id: u64| Some(path(id));
+        let fs = FloatSpec {
+            pane: 20,
+            frame: Rect { x: 0.0, y: 0.0, w: 1000.0, h: 800.0 },
+            container,
+            saved_frame: Some(Rect { x: 60.0, y: 60.0, w: 322.0, h: 282.0 }),
+            desired_grid: Some((40, 15)),
+            title_bar: true,
+        };
+        let close = ArchivedClose::of_float(7, vec![10, 30], fs.clone(), lookup).expect("archived float");
+        assert_eq!(ArchivedClose::from_value(&close.to_value()), Some(close.clone()));
+        let ft = close.float_target.as_ref().unwrap();
+        assert_eq!((ft.tab_id, &ft.in_front), (7, &vec![10, 30]));
+        assert_eq!(ft.float.saved_frame, fs.saved_frame);
+        assert_eq!(ft.float.desired_grid, Some((40, 15)));
+
+        // Also test full tab archived close with floating panes restores them into the arrangement window.
+        let tab_close = ArchivedClose::of_tabs(vec![(crate::layout::Tree::Leaf(1), true, vec![fs], false)], lookup).unwrap();
+        let win = tab_close.window(&mut |p| Some(archive_file(p.file_stem().unwrap().to_str().unwrap().parse().unwrap()))).unwrap();
+        let tab_val = &win.get("Tabs").unwrap().as_array().unwrap()[0];
+        let (restored_floats, hidden) = crate::arrangement::tab_floats(tab_val);
+        assert!(!hidden);
+        assert_eq!(restored_floats.len(), 1);
+        assert_eq!(restored_floats[0].saved_frame, Some(Rect { x: 60.0, y: 60.0, w: 322.0, h: 282.0 }));
+        assert_eq!(restored_floats[0].desired_grid, Some((40, 15)));
     }
 }

@@ -5659,6 +5659,131 @@ pub fn lay_over(frame: &mut Frame, layer: Frame, area: Rect, alpha: f32, under: 
     }));
 }
 
+/// Draws a floating pane's 1pt outline border and corner resize handles into `frame` (inside `rect`).
+pub fn draw_float_chrome(frame: &mut Frame, rect: Rect, outline_px: f32, border_color: Rgb, scale: f32, active: bool) {
+    let t = outline_px.max(1.0);
+    let c = rgba(border_color, 1.0);
+    // 1pt outline around `rect`.
+    for edge in [
+        Rect { x: rect.x, y: rect.y, w: rect.w, h: t },
+        Rect { x: rect.x, y: rect.y + (rect.h - t).max(0.0), w: rect.w, h: t },
+        Rect { x: rect.x, y: rect.y, w: t, h: rect.h },
+        Rect { x: rect.x + (rect.w - t).max(0.0), y: rect.y, w: t, h: rect.h },
+    ] {
+        if edge.w > 0.0 && edge.h > 0.0 {
+            frame.overlay.push(Quad { rect: edge, color: c });
+        }
+    }
+    // Corner resize handles on the outline.
+    if rect.w >= 16.0 && rect.h >= 16.0 {
+        let grip = (6.0 * scale).round().clamp(3.0, (rect.w * 0.25).min(rect.h * 0.25));
+        let thick = (t * if active { 2.0 } else { 1.5 }).round().max(t);
+        let handle_color = rgba(border_color, if active { 0.9 } else { 0.55 });
+        let corners = [
+            // Top-left
+            Rect { x: rect.x, y: rect.y, w: grip, h: thick },
+            Rect { x: rect.x, y: rect.y, w: thick, h: grip },
+            // Top-right
+            Rect { x: rect.x + rect.w - grip, y: rect.y, w: grip, h: thick },
+            Rect { x: rect.x + rect.w - thick, y: rect.y, w: thick, h: grip },
+            // Bottom-left
+            Rect { x: rect.x, y: rect.y + rect.h - thick, w: grip, h: thick },
+            Rect { x: rect.x, y: rect.y + rect.h - grip, w: thick, h: grip },
+            // Bottom-right
+            Rect { x: rect.x + rect.w - grip, y: rect.y + rect.h - thick, w: grip, h: thick },
+            Rect { x: rect.x + rect.w - thick, y: rect.y + rect.h - grip, w: thick, h: grip },
+        ];
+        for r in corners {
+            frame.overlay.push(Quad { rect: r, color: handle_color });
+        }
+    }
+}
+
+/// Crops `images` so nothing inside `hole` draws, adjusting UV linearly for any kept pieces.
+fn cut_images(images: &mut Vec<ImageQuad>, hole: Rect) {
+    let mut kept = Vec::with_capacity(images.len());
+    for img in images.drain(..) {
+        let parts = outside(img.rect, hole);
+        if parts.len() == 1 && parts[0] == img.rect {
+            kept.push(img);
+            continue;
+        }
+        let [u0, v0, u1, v1] = img.uv;
+        let rw = img.rect.w.max(1e-6);
+        let rh = img.rect.h.max(1e-6);
+        for p in parts {
+            let uv = [
+                u0 + (p.x - img.rect.x) / rw * (u1 - u0),
+                v0 + (p.y - img.rect.y) / rh * (v1 - v0),
+                u0 + (p.x + p.w - img.rect.x) / rw * (u1 - u0),
+                v0 + (p.y + p.h - img.rect.y) / rh * (v1 - v0),
+            ];
+            kept.push(ImageQuad { rect: p, uv, key: img.key, pixels: img.pixels.clone(), size: img.size, repeat: img.repeat });
+        }
+    }
+    *images = kept;
+}
+
+/// Trims a quad list to parts outside `hole`.
+fn cut_quad_list(quads: &mut Vec<Quad>, hole: Rect) {
+    let mut kept = Vec::with_capacity(quads.len());
+    for q in quads.drain(..) {
+        for rect in outside(q.rect, hole) {
+            kept.push(Quad { rect, ..q });
+        }
+    }
+    *quads = kept;
+}
+
+/// Composites a floating pane's `layer` (background, text, title bar, border, handles) over `frame`
+/// inside `area`, cutting all tiled/lower-float content beneath `area` and adding a drop shadow
+/// around `area` (`FloatingPaneOutlineView` shadow). Never called when no visible floats exist.
+pub fn lay_float_over(frame: &mut Frame, mut layer: Frame, area: Rect, line_h: f32, scale: f32) {
+    frame.settle();
+    layer.settle();
+    frame.mark_cut();
+    cut_out(frame, area, line_h);
+    cut_quad_list(&mut frame.overlay, area);
+    cut_quad_list(&mut frame.popups, area);
+    cut_quad_list(&mut frame.quads, area);
+    cut_images(&mut frame.images, area);
+    cut_images(&mut frame.backgrounds, area);
+
+    // Drop shadow strictly outside `area`, in `overlay` so it shades tiled panes & text underneath.
+    let dy = crate::floating::SHADOW_OFFSET_Y_PT * scale;
+    let radius = crate::floating::SHADOW_RADIUS_PT * scale;
+    for step in 0..3 {
+        let spread = (step + 1) as f32 * (radius / 3.0);
+        let shadow_rect = Rect {
+            x: area.x - spread,
+            y: area.y - spread * 0.5 + dy,
+            w: area.w + 2.0 * spread,
+            h: area.h + 1.5 * spread,
+        };
+        let alpha = crate::floating::SHADOW_ALPHA * (1.0 - step as f32 / 3.0) * 0.35;
+        let color = [0.0, 0.0, 0.0, alpha];
+        for r in outside(shadow_rect, area) {
+            frame.overlay.push(Quad { rect: r, color });
+        }
+    }
+
+    frame.backgrounds.extend(layer.backgrounds);
+    frame.quads.extend(layer.quads);
+    frame.images.extend(layer.images);
+    frame.popups.extend(layer.popups);
+    frame.rows.extend(layer.rows);
+    frame.glyphs.extend(layer.glyphs);
+    frame.underlines.extend(layer.underlines);
+    frame.strikes.extend(layer.strikes);
+    frame.scrollbars.extend(layer.scrollbars);
+    frame.overlay.extend(layer.overlay);
+    for fh in layer.face_heights {
+        if !frame.face_heights.contains(&fh) {
+            frame.face_heights.push(fh);
+        }
+    }
+}
+
 /// The parts of `r` outside `hole`: `r` itself when they do not meet, else up to four
 /// pieces (above, below, then left and right of `hole` within its height); none when `hole`
 /// covers `r`.
@@ -11514,6 +11639,36 @@ mod tests {
         doc_lines(&mut parts, (rect.x + PORTHOLE_MARGIN, rect.y + PORTHOLE_MARGIN + 16.0), &lines, &marks, inner, (inner.x, inner.w), back, chrome.fg);
         assert_eq!(parts.quads, whole.quads);
         assert_eq!(parts.rows, whole.rows);
+    }
+
+    #[test]
+    fn a_float_draws_over_splits() {
+        let mut base = Frame::default();
+        let tiled_area = Rect { x: 0.0, y: 0.0, w: 800.0, h: 600.0 };
+        // Two tiled panes with a divider across x=400 and text spanning the divider.
+        base.quads.push(Quad { rect: Rect { x: 0.0, y: 0.0, w: 399.0, h: 600.0 }, color: rgba(rgb(20, 20, 24), 1.0) });
+        base.quads.push(Quad { rect: Rect { x: 401.0, y: 0.0, w: 399.0, h: 600.0 }, color: rgba(rgb(20, 20, 24), 1.0) });
+        dividers(&mut base, &[Divider { rect: Rect { x: 399.0, y: 0.0, w: 2.0, h: 600.0 }, path: vec![], axis: crate::layout::Axis::Row, parent: tiled_area }], rgb(80, 80, 90));
+        let sp = |t: &str| super::Span { text: t.into(), color: rgb(220, 220, 220), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+        base.rows.push(TextRow { x: 350.0, y: 120.0, spans: vec![sp("tiled text")].into(), clip: Rect { x: 350.0, y: 120.0, w: 120.0, h: 20.0 }, scale: 1.0, face: 0 });
+
+        // Float covers [200..600, 100..400], straddling the divider and tiled text.
+        let float_rect = Rect { x: 200.0, y: 100.0, w: 400.0, h: 300.0 };
+        let mut float_layer = Frame::default();
+        float_layer.quads.push(Quad { rect: float_rect, color: rgba(rgb(30, 32, 40), 1.0) });
+        float_layer.rows.push(TextRow { x: 210.0, y: 130.0, spans: vec![sp("float text")].into(), clip: float_rect, scale: 1.0, face: 0 });
+        draw_float_chrome(&mut float_layer, float_rect, 1.0, rgb(100, 150, 255), 1.0, true);
+
+        lay_float_over(&mut base, float_layer, float_rect, 20.0, 1.0);
+
+        // Tiled text inside float_rect is completely cut out; float text is present.
+        assert!(base.rows.iter().all(|r| r.spans.iter().all(|s| s.text != "tiled text") || r.clip.w == 0.0), "tiled row covered by float is clipped away");
+        assert!(base.rows.iter().any(|r| r.spans.iter().any(|s| s.text == "float text")), "float row is drawn");
+        // Divider quads inside float_rect are cut out, leaving only segments above/below float_rect.
+        assert!(base.overlay.iter().all(|q| q.rect.x != 399.0 || q.rect.y + q.rect.h <= float_rect.y || q.rect.y >= float_rect.y + float_rect.h), "divider does not bleed through float");
+        // Border and shadow quads exist.
+        assert!(base.overlay.iter().any(|q| q.color == rgba(rgb(100, 150, 255), 1.0)), "active float border drawn");
+        assert!(base.overlay.iter().any(|q| q.color[0] == 0.0 && q.color[3] > 0.0 && (q.rect.y >= float_rect.y + float_rect.h || q.rect.x + q.rect.w <= float_rect.x || q.rect.x >= float_rect.x + float_rect.w)), "drop shadow drawn outside float");
     }
 }
 

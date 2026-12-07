@@ -300,6 +300,7 @@ pub mod wheel;
 pub mod keyproto;
 pub mod reports;
 pub mod layout;
+pub mod floating;
 pub mod lock_location;
 pub mod list_popup_ui;
 pub mod palette;

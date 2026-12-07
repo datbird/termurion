@@ -442,10 +442,17 @@ impl App {
     pub(super) fn divider_at(&self, x: f32, y: f32) -> Option<crate::layout::Divider> {
         let area = self.content_area();
         let grab = 3.0 * self.scale();
-        if self.tabs.get(self.active)?.zoomed.is_some() {
+        let tab = self.tabs.get(self.active)?;
+        if tab.zoomed.is_some() {
             return None;
         }
-        self.tabs.get(self.active)?.layout.dividers(area, self.gap()).into_iter().find(|d| mouse::divider_grab(d.rect, grab).contains(x, y))
+        if !tab.floats.is_empty() && !tab.floats.hidden {
+            let pane_area = self.pane_area_for(tab);
+            if tab.floats.list.iter().any(|f| self.float_rect(tab, f, pane_area).contains(x, y)) {
+                return None;
+            }
+        }
+        tab.layout.dividers(area, self.gap()).into_iter().find(|d| mouse::divider_grab(d.rect, grab).contains(x, y))
     }
 
     /// A button a program drew on a line of its output (Termurion acts on it, not the program).

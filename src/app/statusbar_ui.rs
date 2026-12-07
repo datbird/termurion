@@ -570,11 +570,18 @@ impl App {
         let Some(tab) = self.tabs.get(self.active) else { return };
         let bars = self.status_bars(tab);
         self.paste_status_hits.clear();
+        // A per-pane bar at the top sits in its pane's title bar (P23).
+        let bare = self.per_pane_bars(tab) && self.status_bar_position() == Position::Top;
+        for bar in bars {
+            self.draw_one_status_bar(frame, bar, bare, cell);
+        }
+    }
+
+    /// Draws one status bar into `frame`.
+    pub(super) fn draw_one_status_bar(&mut self, frame: &mut scene::Frame, bar: Bar, bare: bool, cell: (f32, f32)) {
         let position = self.status_bar_position();
         let scale = self.scale();
-        // A per-pane bar at the top sits in its pane's title bar (P23).
-        let bare = self.per_pane_bars(tab) && position == Position::Top;
-        for bar in bars {
+        {
             let p = self.place_bar(&bar);
             // Whether the git component has a place on this bar (`tick_git`'s bump when it
             // comes onto the screen).

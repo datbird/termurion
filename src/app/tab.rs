@@ -136,13 +136,29 @@ pub(in crate::app) struct Tab {
     pub(super) tmux_node: Option<crate::tmux_layout::Node>,
     /// When this tab was last the selected tab, for the Control-Tab switcher's "Last seen" text.
     pub(super) last_selected: Option<std::time::Instant>,
+    /// Floating panes above the tiled layout (empty for normal tabs).
+    pub(super) floats: crate::floating::Floats,
+    /// Last container size used to lay out floats (None when no floats exist).
+    pub(super) last_float_area: Option<(f32, f32)>,
 }
 
 impl Tab {
     /// A tab with no title, not pinned and in no group. Its session joined it.
     pub(super) fn new(id: u64, layout: Layout, focused: PaneId) -> Tab {
         note_joined(focused);
-        Tab { id, layout, focused, zoomed: None, title: None, pinned: false, group: None, tmux_node: None, last_selected: None }
+        Tab {
+            id,
+            layout,
+            focused,
+            zoomed: None,
+            title: None,
+            pinned: false,
+            group: None,
+            tmux_node: None,
+            last_selected: None,
+            floats: crate::floating::Floats::default(),
+            last_float_area: None,
+        }
     }
 
     /// The same, with Edit Tab Title's text.
@@ -154,12 +170,39 @@ impl Tab {
         self.focused
     }
 
-    /// The one way the focused session changes.
+    /// The one way the focused session changes. Focus entering a hidden float unhides floats.
     pub(super) fn set_focused(&mut self, pane: PaneId) {
+        if self.floats.hidden && self.floats.contains(pane) {
+            self.floats.hidden = false;
+        }
         if self.focused != pane {
             self.focused = pane;
             note_moved(pane);
         }
+    }
+
+    /// Every pane in the tab: tiled panes first, then floating panes back-to-front.
+    pub(super) fn all_panes(&self) -> Vec<PaneId> {
+        let mut panes = self.layout.panes();
+        if !self.floats.is_empty() {
+            panes.extend(self.floats.panes());
+        }
+        panes
+    }
+
+    /// Total number of panes (tiled + floating).
+    pub(super) fn pane_count(&self) -> usize {
+        self.layout.pane_count() + self.floats.list.len()
+    }
+
+    /// Whether `pane` is in this tab (tiled or floating), without allocating.
+    pub(super) fn has_pane(&self, pane: PaneId) -> bool {
+        self.layout.any_pane(&|p| p == pane) || self.floats.contains(pane)
+    }
+
+    /// Whether any pane (tiled or floating) satisfies `f`, without allocating.
+    pub(super) fn any_pane(&self, f: &dyn Fn(PaneId) -> bool) -> bool {
+        self.layout.any_pane(f) || self.floats.list.iter().any(|fl| f(fl.pane))
     }
 
     /// Puts `new` beside `target` in the layout: the one way a session joins an existing tab.

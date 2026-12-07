@@ -112,8 +112,7 @@ impl App {
         }
         let want = self.tabs.get(self.active).is_some_and(|tab| {
             let sessions: Vec<transparency::BlurInput> = tab
-                .layout
-                .panes()
+                .all_panes()
                 .into_iter()
                 .filter_map(|id| self.panes.get(&id).and_then(|p| self.store.get(&p.profile)))
                 .map(|p| transparency::BlurInput { transparency: p.float("Transparency"), blur: p.bool("Blur"), radius: p.get("Blur Radius").map(|_| p.float("Blur Radius")) })

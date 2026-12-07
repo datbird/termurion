@@ -155,58 +155,91 @@ impl App {
         }
         // S1: the shortcut ordinals follow the order Alt+digit picks by (`pane_by_number`).
         let panes = self.ordered_panes(tab);
-        let tag = self.globals.int("SwitchPaneModifier");
-        let (style, resolved) = (self.tab_style(), self.resolved_style());
-        let legibility = self.globals.number("MinimalTextLegibilityAdjustment").map_or(1.0, |v| v as f32);
-        let (custom_bg, custom_text) = (self.globals.string("PaneTitleBarBackgroundColor"), self.globals.string("PaneTitleBarTextColor"));
         let distinct = distinct_tab_colors(panes.iter().map(|&p| self.pane_tab_color(p)));
         let bview = self.broadcast_view();
-        let dim_inactive = self.globals.bool("DimInactiveSplitPanes");
-        let html = self.globals.bool("HTMLTabTitles");
-        // A see-through frame (`build_frame` set `frame_alpha`) gives each pane its 13g alpha, as
-        // the pane's own background takes it; an opaque window draws every bar opaque.
         let alphas = if self.frame_alpha { self.pane_alphas(tab) } else { Vec::new() };
         let mut drawn = Vec::new();
         for (id, rect) in visible_rects(&tab.layout, tab.zoomed, self.pane_area_for(tab), self.gap()) {
-            let chrome = self.pane_chrome(tab, id, rect);
-            let (Some(title), Some(p)) = (chrome.title, self.panes.get(&id)) else { continue };
-            // A status bar in the title bar replaces the label (`STV:190-194`) and may color it.
-            let bar_in_title = chrome.bar.is_some_and(|b| title.contains(b.x, b.y));
-            let bar_bg = bar_in_title.then(|| self.bar_layout(id).0.advanced.background_color.as_ref().and_then(statusbar_ui::color_of).map(|(c, _)| c)).flatten();
-            let focused_pane = id == tab.focused();
-            let dim = self.pane_dim(tab, id, &bview);
-            let parts = pane_title::Parts {
-                style,
-                resolved,
-                dimmed: !focused_pane,
-                dim_amount: dim.amount,
-                dim_only_text: dim.only_text,
-                dim_inactive,
-                window_focused: self.focused,
-                session_bg: p.screen().palette.bg,
-                tab_color: self.pane_tab_color(id),
-                distinct_tab_colors: distinct,
-                custom_bg: &custom_bg,
-                custom_text: &custom_text,
-                bar_bg,
-                legibility,
-                locked: p.locked,
-                transparency_alpha: alphas.iter().find(|(a, _)| *a == id).map_or(1.0, |(_, a)| *a),
-            };
-            // P11: the Minimal theme's background alpha (`transparencyAlpha`, `iTermTheme.m:322-353`)
-            // comes from `look` via `transparency_alpha` above; text, menu and line stay pre-blended.
-            let look = pane_title::look(&parts);
-            let ordinal = pane_title::ordinal_of(&panes, id);
-            let text = pane_title::title_text(&self.session_title(id), ordinal, tag);
-            let geometry = pane_title::geometry(title, self.scale(), parts.locked);
-            scene::pane_title_bar(frame, &scene::TitleBar { geometry, look, text: &text, show_label: !bar_in_title, html }, cell);
-            drawn.push((id, geometry));
+            if let Some(entry) = self.draw_one_title_bar(frame, tab, id, rect, cell, &panes, distinct, &alphas, &bview) {
+                drawn.push(entry);
+            }
         }
         self.title_bars = drawn;
     }
 
+    /// Draws one pane's title bar (tiled or floating) and returns its hit geometry.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_one_title_bar(
+        &self,
+        frame: &mut scene::Frame,
+        tab: &Tab,
+        id: PaneId,
+        rect: Rect,
+        cell: (f32, f32),
+        panes: &[PaneId],
+        distinct: bool,
+        alphas: &[(PaneId, f32)],
+        bview: &crate::broadcast::View,
+    ) -> Option<(PaneId, pane_title::Geometry)> {
+        let chrome = self.pane_chrome(tab, id, rect);
+        let (title, p) = (chrome.title?, self.panes.get(&id)?);
+        let tag = self.globals.int("SwitchPaneModifier");
+        let (style, resolved) = (self.tab_style(), self.resolved_style());
+        let legibility = self.globals.number("MinimalTextLegibilityAdjustment").map_or(1.0, |v| v as f32);
+        let (custom_bg, custom_text) = (self.globals.string("PaneTitleBarBackgroundColor"), self.globals.string("PaneTitleBarTextColor"));
+        let dim_inactive = self.globals.bool("DimInactiveSplitPanes");
+        let html = self.globals.bool("HTMLTabTitles");
+        // A status bar in the title bar replaces the label (`STV:190-194`) and may color it.
+        let bar_in_title = chrome.bar.is_some_and(|b| title.contains(b.x, b.y));
+        let bar_bg = bar_in_title.then(|| self.bar_layout(id).0.advanced.background_color.as_ref().and_then(statusbar_ui::color_of).map(|(c, _)| c)).flatten();
+        let focused_pane = id == tab.focused();
+        let dim = self.pane_dim(tab, id, bview);
+        let parts = pane_title::Parts {
+            style,
+            resolved,
+            dimmed: !focused_pane,
+            dim_amount: dim.amount,
+            dim_only_text: dim.only_text,
+            dim_inactive,
+            window_focused: self.focused,
+            session_bg: p.screen().palette.bg,
+            tab_color: self.pane_tab_color(id),
+            distinct_tab_colors: distinct,
+            custom_bg: &custom_bg,
+            custom_text: &custom_text,
+            bar_bg,
+            legibility,
+            locked: p.locked,
+            transparency_alpha: alphas.iter().find(|(a, _)| *a == id).map_or(1.0, |(_, a)| *a),
+        };
+        // P11: the Minimal theme's background alpha (`transparencyAlpha`, `iTermTheme.m:322-353`)
+        // comes from `look` via `transparency_alpha` above; text, menu and line stay pre-blended.
+        let look = pane_title::look(&parts);
+        let ordinal = pane_title::ordinal_of(panes, id);
+        let text = pane_title::title_text(&self.session_title(id), ordinal, tag);
+        let geometry = pane_title::geometry(title, self.scale(), parts.locked);
+        scene::pane_title_bar(frame, &scene::TitleBar { geometry, look, text: &text, show_label: !bar_in_title, html }, cell);
+        Some((id, geometry))
+    }
+
     /// The title bar and part under a point, in the active tab.
     pub(super) fn title_hit_at(&self, x: f32, y: f32) -> Option<(PaneId, pane_title::Hit)> {
+        if let Some(tab) = self.tabs.get(self.active)
+            && !tab.floats.is_empty()
+            && !tab.floats.hidden
+        {
+            let area = self.pane_area_for(tab);
+            for f in tab.floats.list.iter().rev() {
+                if self.float_rect(tab, f, area).contains(x, y) {
+                    return self
+                        .title_bars
+                        .iter()
+                        .rev()
+                        .find(|(id, _)| *id == f.pane)
+                        .and_then(|(id, g)| pane_title::hit(g, x, y).map(|h| (*id, h)));
+                }
+            }
+        }
         self.title_bars.iter().find_map(|(id, g)| pane_title::hit(g, x, y).map(|h| (*id, h)))
     }
 
@@ -264,11 +297,26 @@ impl App {
         true
     }
 
-    /// `maximizePane:` for the focused pane: a tmux pane zooms through tmux, any other toggles.
+    /// `maximizePane:` for the focused pane: a tmux pane zooms through tmux, a floating pane
+    /// toggles float maximize, and any tiled pane toggles `tab.zoomed`.
     pub(super) fn toggle_maximize(&mut self) {
         let Some(focused) = self.tabs.get(self.active).map(|t| t.focused()) else { return };
         if self.tmux_of(focused).is_some() {
             self.tmux_zoom(focused);
+            return;
+        }
+        let is_float = self.tabs.get(self.active).is_some_and(|t| t.floats.contains(focused));
+        if is_float {
+            let area = self.pane_area_for(&self.tabs[self.active]);
+            let metrics = self.tabs[self.active].floats.get(focused).map(|f| self.float_metrics(&self.tabs[self.active], f));
+            if let (Some(metrics), Some(t)) = (metrics, self.tabs.get_mut(self.active)) {
+                t.floats.maximize_toggle(focused, (area.w, area.h), metrics);
+            }
+            if let Some(g) = self.gpu.as_mut() {
+                g.scene.invalidate();
+            }
+            self.ffm_freeze();
+            self.relayout();
         } else if let Some(t) = self.tabs.get_mut(self.active) {
             t.zoomed = if t.zoomed.is_some() { None } else { Some(t.focused()) };
             self.ffm_freeze();
@@ -278,7 +326,12 @@ impl App {
     /// A pane's rectangle cut into title bar, status bar and terminal.
     pub(super) fn pane_chrome(&self, tab: &Tab, id: PaneId, rect: Rect) -> Chrome {
         let bar = (self.per_pane_bars(tab) && self.shows_status_bar(id)).then(|| (self.status_bar_height(), self.status_bar_position()));
-        let c = chrome(rect, self.title_height(), self.tab_shows_titles(tab), bar, self.scale());
+        let show_title = if tab.floats.is_empty() {
+            self.tab_shows_titles(tab)
+        } else {
+            tab.floats.get(id).map_or_else(|| self.tab_shows_titles(tab), |f| f.title_bar)
+        };
+        let c = chrome(rect, self.title_height(), show_title, bar, self.scale());
         let scale = self.scale();
         let toolbar = self.workgroup_toolbar_member(id).then_some(crate::workgroup_toolbar::TOOLBAR_H * scale);
         // A hidden toolbar (Web > Show Toolbar) leaves its strip to the page.

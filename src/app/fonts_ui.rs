@@ -253,7 +253,7 @@ impl App {
         let built: Vec<(PaneId, Option<RawFont>, FaceKey)> = self
             .tabs
             .iter()
-            .flat_map(|t| t.layout.panes())
+            .flat_map(|t| t.all_panes())
             .filter_map(|id| {
                 let pane = self.panes.get(&id)?;
                 let p = self.store.get(&pane.profile).unwrap_or_else(|| self.store.default_profile());
@@ -309,7 +309,7 @@ impl App {
     }
 
     fn tab_focused_cell(&self, pane: PaneId) -> Option<(f32, f32)> {
-        let tab = self.tabs.iter().find(|t| t.layout.panes().contains(&pane))?;
+        let tab = self.tabs.iter().find(|t| t.has_pane(pane))?;
         self.pane_faces.cell(tab.focused())
     }
 
@@ -335,7 +335,7 @@ impl App {
     /// (their sizes are tmux's, so the window's panes share one text size).
     pub(super) fn sessions_to_adjust(&self) -> Vec<PaneId> {
         let Some(tab) = self.tabs.get(self.active) else { return Vec::new() };
-        let all: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.layout.panes()).collect();
+        let all: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.all_panes()).collect();
         let view = self.broadcast_view();
         let mut targets = adjust_targets(tab.focused(), &all, self.globals.bool("FontChangeAffectsBroadcastingSessions"), &|p| self.broadcast.receives(&view, p));
         widen_to_tmux_windows(&mut targets, &all, &|p| self.tmux_of(p).map(|(gateway, _, window)| (gateway, window)));
