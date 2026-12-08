@@ -952,6 +952,11 @@ pub fn api_socket_path() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Server-side Unix domain socket bind path (always `None` on Windows).
+pub fn api_server_socket_path() -> Option<std::path::PathBuf> {
+    None
+}
+
 /// Environment variables injected into child shells and scripts when a suite is active on Windows.
 pub fn suite_api_env(api_port: Option<u16>) -> Vec<(&'static str, String)> {
     if crate::suite::active().is_none() {

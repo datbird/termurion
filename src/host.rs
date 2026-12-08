@@ -458,6 +458,7 @@ fn reopen_app(exe: &std::path::Path) -> Result<(), String> {
     let mut cmd = std::process::Command::new(exe);
     cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     if let Some(suite) = crate::suite::active() {
+        cmd.args(["-suite", &suite]);
         cmd.env(crate::suite::ENV_VAR, suite);
     }
     if let Some(home) = crate::platform::paths::home_dir() {

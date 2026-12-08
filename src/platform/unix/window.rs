@@ -312,3 +312,6 @@ pub fn set_suite_badge(handle: isize, badge: Option<&str>) {
 pub fn set_suite_badge(handle: isize, badge: Option<&str>) {
     crate::platform::linux::window::set_suite_badge(handle, badge);
 }
+
+/// No per-handle taskbar state on Unix.
+pub fn forget_suite_badge(_handle: isize) {}

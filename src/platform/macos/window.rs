@@ -15,6 +15,7 @@ use objc2_foundation::{NSAttributedStringKey, NSDictionary, NSPoint, NSRect, NSS
 
 thread_local! {
     static ORIGINAL_ICON: RefCell<Option<Retained<NSImage>>> = const { RefCell::new(None) };
+    static SUITE_ICON_CACHE: RefCell<Option<(String, Retained<NSImage>)>> = const { RefCell::new(None) };
 }
 
 fn render_suite_icon(base: &NSImage, label: &str) -> Retained<NSImage> {
@@ -100,7 +101,17 @@ pub fn set_suite_badge(_handle: isize, badge: Option<&str>) {
     };
     let clean = badge.map(crate::suite::badge_label).filter(|s| !s.is_empty());
     let next = match clean.as_deref() {
-        Some(label) => render_suite_icon(&base, label),
+        Some(label) => SUITE_ICON_CACHE.with(|cache| {
+            let mut slot = cache.borrow_mut();
+            if let Some((cached_label, cached_img)) = slot.as_ref()
+                && cached_label == label
+            {
+                return cached_img.clone();
+            }
+            let rendered = render_suite_icon(&base, label);
+            *slot = Some((label.to_string(), rendered.clone()));
+            rendered
+        }),
         None => base,
     };
     unsafe {

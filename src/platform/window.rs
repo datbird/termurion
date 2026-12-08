@@ -139,6 +139,11 @@ pub fn set_suite_badge(handle: isize, badge: Option<&str>) {
     imp::set_suite_badge(handle, badge)
 }
 
+/// Drops any per-window suite badge tracking when a window closes.
+pub fn forget_suite_badge(handle: isize) {
+    imp::forget_suite_badge(handle)
+}
+
 /// The window is snapped to a half or a quarter of the screen (`IsWindowArranged`, Windows 10 and later).
 pub fn is_arranged(hwnd: isize) -> bool {
     imp::is_arranged(hwnd)

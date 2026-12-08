@@ -745,17 +745,45 @@ pub fn connect_owned(name: &str, wait: Duration) -> Result<Option<Pipe>, Connect
     }
 }
 
-/// The host's socket: `host.sock` (or `host-suite-<name>.sock`) in the runtime folder.
+const MAX_SUITE_SOCKET_STEM: usize = "ssh-secret".len();
+
+fn sun_path_max() -> usize {
+    // SAFETY: zeroed sockaddr_un read solely for sun_path capacity.
+    let sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sa.sun_path.len()
+}
+
+/// Deterministic suite socket suffix for `dir`: `-suite-<name>` when `<dir>/ssh-secret-suite-<name>.sock`
+/// fits strictly inside `sun_path_limit`, else `-s-<16hex>` from SHA-256(`name`).
+pub fn suite_socket_tag(dir: &Path, name: &str, sun_path_limit: usize) -> String {
+    use sha2::Digest;
+    let needed = dir.as_os_str().as_bytes().len() + 1 + MAX_SUITE_SOCKET_STEM + 7 + name.len() + 5;
+    if needed < sun_path_limit {
+        format!("-suite-{name}")
+    } else {
+        let hash = sha2::Sha256::digest(name.as_bytes());
+        let hex: String = hash.iter().take(8).map(|b| format!("{b:02x}")).collect();
+        format!("-s-{hex}")
+    }
+}
+
+fn suite_socket_path(dir: &Path, stem: &str) -> PathBuf {
+    let filename = match crate::suite::active() {
+        Some(name) => format!("{stem}{}.sock", suite_socket_tag(dir, &name, sun_path_max())),
+        None => format!("{stem}.sock"),
+    };
+    dir.join(filename)
+}
+
+/// The host's socket: `host.sock` (or suite-suffixed) in the runtime folder.
 pub fn host_pipe_name() -> Result<String, String> {
-    let suffix = crate::suite::pipe_suffix();
-    let path = runtime_dir()?.join(format!("host{suffix}.sock"));
+    let path = suite_socket_path(&runtime_dir()?, "host");
     path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
 }
 
-/// The SSH origin secret socket: `ssh-secret.sock` (or `ssh-secret-suite-<name>.sock`) in the runtime folder.
+/// The SSH origin secret socket: `ssh-secret.sock` (or suite-suffixed) in the runtime folder.
 pub fn secret_pipe_name() -> Result<String, String> {
-    let suffix = crate::suite::pipe_suffix();
-    let path = runtime_dir()?.join(format!("ssh-secret{suffix}.sock"));
+    let path = suite_socket_path(&runtime_dir()?, "ssh-secret");
     path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
 }
 
@@ -763,8 +791,7 @@ pub fn secret_pipe_name() -> Result<String, String> {
 pub fn url_pipe_name() -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
-        let suffix = crate::suite::pipe_suffix();
-        let path = runtime_dir()?.join(format!("launch{suffix}.sock"));
+        let path = suite_socket_path(&runtime_dir()?, "launch");
         path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
     }
     #[cfg(not(target_os = "linux"))]
@@ -872,28 +899,22 @@ pub fn read_noauth_file(path: &str) -> Option<NoauthFile> {
     Some(NoauthFile { kind, size, owner_is_user: true, contents })
 }
 
-/// Resolves the private Unix domain socket path for the Python API.
-pub fn api_socket_path() -> Option<PathBuf> {
-    let override_path = std::env::var_os("ITERM2_SOCKET_PATH").filter(|v| !v.is_empty()).map(PathBuf::from);
-    if let Some(p) = override_path.as_deref()
-        && p.is_absolute()
-    {
-        return Some(p.to_path_buf());
-    }
-    let suffix = crate::suite::pipe_suffix();
-    if !suffix.is_empty() {
+/// Resolves the private Unix domain socket path that the API server binds (always ignores
+/// `ITERM2_SOCKET_PATH`).
+pub fn api_server_socket_path() -> Option<PathBuf> {
+    if crate::suite::active().is_some() {
         let dir = runtime_dir().ok().unwrap_or_else(|| {
             let tmp = std::env::var_os("TMPDIR").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/tmp"));
             tmp.join(format!("termurion-{}", euid()))
         });
-        return Some(dir.join(format!("api{suffix}.sock")));
+        return Some(suite_socket_path(&dir, "api"));
     }
     let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let xdg_data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     let home = super::paths::home_dir();
     let tmp = std::env::var_os("TMPDIR").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/tmp"));
     Some(api_socket_path_from(
-        override_path.as_deref(),
+        None,
         xdg_runtime.as_deref(),
         xdg_data.as_deref(),
         home.as_deref(),
@@ -902,12 +923,23 @@ pub fn api_socket_path() -> Option<PathBuf> {
     ))
 }
 
+/// Resolves the private Unix domain socket path for Python API clients (honors `ITERM2_SOCKET_PATH`).
+pub fn api_socket_path() -> Option<PathBuf> {
+    let override_path = std::env::var_os("ITERM2_SOCKET_PATH").filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(p) = override_path.as_deref()
+        && p.is_absolute()
+    {
+        return Some(p.to_path_buf());
+    }
+    api_server_socket_path()
+}
+
 /// Environment variables injected into child shells and scripts when a suite is active on Unix.
 pub fn suite_api_env(_api_port: Option<u16>) -> Vec<(&'static str, String)> {
     if crate::suite::active().is_none() {
         return Vec::new();
     }
-    match api_socket_path() {
+    match api_server_socket_path() {
         Some(p) => vec![("ITERM2_SOCKET_PATH", p.to_string_lossy().into_owned())],
         None => Vec::new(),
     }
@@ -1924,7 +1956,33 @@ mod tests {
             assert_eq!(Path::new(&url_pipe_name().unwrap()), dir.join("launch-suite-alpha.sock"));
         }
         assert_eq!(api_socket_path(), Some(dir.join("api-suite-alpha.sock")));
+        assert_eq!(api_server_socket_path(), Some(dir.join("api-suite-alpha.sock")));
         let env = suite_api_env(Some(12345));
         assert_eq!(env, vec![("ITERM2_SOCKET_PATH", dir.join("api-suite-alpha.sock").to_string_lossy().into_owned())]);
+    }
+
+    #[test]
+    fn long_suite_name_stays_within_macos_sun_path_and_is_deterministic() {
+        // 65-byte typical macOS $TMPDIR/termurion-501 directory + 64-char suite name.
+        let mac_dir = Path::new("/var/folders/xx/0123456789abcdef0123456789abcdef0/T/termurion-501");
+        assert_eq!(mac_dir.as_os_str().as_bytes().len(), 65);
+        let long_suite = "a".repeat(crate::suite::MAX_NAME);
+        let tag1 = suite_socket_tag(mac_dir, &long_suite, 104);
+        let tag2 = suite_socket_tag(mac_dir, &long_suite, 104);
+        assert_eq!(tag1, tag2);
+        assert!(tag1.starts_with("-s-") && tag1.len() == 19, "{tag1}");
+        for stem in ["ssh-secret", "host", "launch", "api"] {
+            let path = mac_dir.join(format!("{stem}{tag1}.sock"));
+            assert!(path.as_os_str().as_bytes().len() < 104, "{}: len {}", path.display(), path.as_os_str().as_bytes().len());
+        }
+        // Server path helper ignore override while client helper accepts override.
+        assert_eq!(
+            api_socket_path_from(Some(Path::new("/tmp/custom.sock")), Some(mac_dir), None, None, mac_dir, 501),
+            PathBuf::from("/tmp/custom.sock")
+        );
+        assert_ne!(
+            api_socket_path_from(None, Some(mac_dir), None, None, mac_dir, 501),
+            PathBuf::from("/tmp/custom.sock")
+        );
     }
 }

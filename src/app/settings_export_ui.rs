@@ -334,7 +334,13 @@ pub(super) fn wait_for_pid(pid: u32) {
 /// Starts Termurion again (the current executable) telling it to wait for this process to end.
 pub(super) fn start_relaunched() -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    std::process::Command::new(exe).env(WAIT_PID_VAR, std::process::id().to_string()).spawn().map(|_| ()).map_err(|e| e.to_string())
+    let mut cmd = std::process::Command::new(exe);
+    cmd.env(WAIT_PID_VAR, std::process::id().to_string());
+    if let Some(suite) = crate::suite::active() {
+        cmd.args(["-suite", &suite]);
+        cmd.env(crate::suite::ENV_VAR, suite);
+    }
+    cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// Every entry of `dir`, hidden ones included; empty when it does not exist.

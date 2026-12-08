@@ -1190,6 +1190,14 @@ impl App {
 
     /// A window closed: its number and id go, and so do its API variables.
     pub(super) fn forget_window(&mut self, k: u64) {
+        let closing_hwnd = if self.windows.current() == Some(k) {
+            self.hwnd()
+        } else {
+            self.windows.parked().find(|(pk, _)| **pk == k).and_then(|(_, s)| s.gpu.as_ref()).and_then(|g| super::menu::hwnd_of(&g.window))
+        };
+        if let Some(h) = closing_hwnd {
+            crate::platform::window::forget_suite_badge(h);
+        }
         if let Some(g) = self.registry.guid(k) {
             self.api_vars.forget(crate::api_vars::Scope::Window, g);
         }

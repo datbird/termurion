@@ -2566,8 +2566,10 @@ pub fn run() {
         Err(()) => return message_box(crate::launch::USAGE),
     };
     // An AppImage run (Linux) takes its path out of the environment, still before any thread,
-    // and installs its desktop entry so the dock has an icon.
-    crate::platform::install_app_entry();
+    // and installs its desktop entry so the dock has an icon (default instance only).
+    if crate::suite::active().is_none() {
+        crate::platform::install_app_entry();
+    }
     // An ssh: URL from a protocol handler (m14e): a running Termurion of this user takes it and this
     // process ends; a refused command line opens nothing. Before any window or thread exists.
     let mut pending_urls_at_start = Vec::new();

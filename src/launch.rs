@@ -151,6 +151,10 @@ pub fn split_suite(args: &[String]) -> Result<(Option<String>, Vec<String>), Str
             }
             continue;
         }
+        if arg == "--" {
+            rest.extend_from_slice(&args[i + 1..]);
+            break;
+        }
         if is_embedding(arg) || arg.starts_with('-') {
             rest.push(arg.clone());
             i += 1;
@@ -630,6 +634,15 @@ mod tests {
         assert_eq!(
             parse_cli(&args(&["-suite", "dev", "--suite=dev"]), &cwd),
             Ok((Some("dev".into()), Request::Reopen))
+        );
+        // `--` stops suite flag extraction and passes remaining arguments positionally.
+        assert_eq!(
+            parse_cli(&args(&["--", "-suite", "foo"]), &cwd),
+            Ok((None, Request::Open { paths: vec![cwd.join("-suite"), cwd.join("foo")] }))
+        );
+        assert_eq!(
+            parse_cli(&args(&["-suite", "dev", "--", "-suite", "foo"]), &cwd),
+            Ok((Some("dev".into()), Request::Open { paths: vec![cwd.join("-suite"), cwd.join("foo")] }))
         );
         // Arrangement named -suite is kept as the arrangement name.
         assert_eq!(

@@ -331,7 +331,7 @@ impl Server {
     /// same one), and on Unix also on the private Unix domain socket when `port != 0`. A missing
     /// IPv6 stack leaves V4 alone; a port in use on either is an error.
     pub fn start(port: u16, peer: PeerCheck, cookie: CookieCheck, wake: Notify) -> Result<Server, String> {
-        let unix = if port != 0 { crate::platform::ipc::api_socket_path() } else { None };
+        let unix = if port != 0 { crate::platform::ipc::api_server_socket_path() } else { None };
         Self::start_with_unix(port, unix, peer, cookie, wake)
     }
 
@@ -352,7 +352,7 @@ impl Server {
         if crate::suite::active().is_none() {
             return Self::start(crate::api_http::PORT, peer, cookie, wake);
         }
-        let unix = crate::platform::ipc::api_socket_path();
+        let unix = crate::platform::ipc::api_server_socket_path();
         let mut server = Self::start_with_unix(0, unix, peer, cookie, wake)?;
         let path = write_port_file(&crate::platform::paths::local_dir(), server.port())?;
         server.port_file = Some(path);
@@ -517,6 +517,19 @@ fn write_port_file(dir: &Path, port: u16) -> Result<PathBuf, String> {
     Ok(target.path().to_path_buf())
 }
 
+fn port_file_matches(file: &crate::localfs::Unfollowed, expected_port: u16) -> bool {
+    let Ok(f) = crate::localfs::open_unfollowed(file, |o| {
+        o.read(true);
+    }) else {
+        return false;
+    };
+    if !crate::localfs::file_stat(&f).is_ok_and(|st| st.is_file && !st.is_reparse && st.len <= 64) {
+        return false;
+    }
+    let mut text = String::new();
+    f.take(65).read_to_string(&mut text).is_ok() && crate::suite::parse_port_str(&text) == Some(expected_port)
+}
+
 impl Drop for Server {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
@@ -530,6 +543,7 @@ impl Drop for Server {
             && let Some(parent) = path.parent().and_then(crate::localfs::LocalPath::judge)
             && let Some(name) = path.file_name()
             && let Some(unfollowed) = parent.unfollowed(name)
+            && port_file_matches(&unfollowed, self.port)
         {
             let _ = crate::localfs::remove_unfollowed(&unfollowed);
         }
@@ -1936,5 +1950,20 @@ mod tests {
         assert_eq!(crate::api_client::resolve_suite_port().unwrap(), bound);
         s.stop();
         assert!(!port_path.exists(), "stop removes suite api-port file");
+    }
+
+    #[test]
+    fn dropping_old_server_preserves_newer_port_file() {
+        let _g = crate::suite::SuiteGuard::new(Some("api-srv-race"));
+        let dir = crate::platform::paths::local_dir();
+        let port_path = dir.join(crate::suite::API_PORT_FILE);
+        let s1 = Server::start_suite_aware(allow(), Arc::new(|_: &str| false), Arc::new(|| {})).unwrap();
+        let p1 = s1.port();
+        let newer_port = p1.saturating_add(1).max(1);
+        write_port_file(&dir, newer_port).unwrap();
+        s1.stop();
+        assert!(port_path.exists(), "old server drop must not delete newer api-port file");
+        assert_eq!(std::fs::read_to_string(&port_path).unwrap(), format!("{newer_port}\n"));
+        let _ = std::fs::remove_file(&port_path);
     }
 }

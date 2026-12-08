@@ -20,10 +20,7 @@ pub const MAX_NAME: usize = 64;
 /// Maximum badge label length rendered onto the Dock / taskbar / title badge.
 pub const MAX_BADGE_LEN: usize = 16;
 
-static ACTIVE: RwLock<Option<String>> = RwLock::new(None);
-
-#[cfg(test)]
-static SUPPRESS_ENV: RwLock<bool> = RwLock::new(false);
+static ACTIVE: RwLock<Option<Option<String>>> = RwLock::new(None);
 
 /// Returns `true` when `name` is a safe suite identifier: 1..=64 ASCII bytes from
 /// `[A-Za-z0-9._-]`, never `"."`, `".."`, or containing `".."`.
@@ -35,7 +32,8 @@ pub fn validate(name: &str) -> bool {
         && name.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
-/// Sets the process-wide active suite (or clears it with `None`). Refuses invalid suite names.
+/// Sets the explicit CLI suite choice (`Some(name)` for `-suite <name>`, `None` for bare GUI launch
+/// that ignores inherited `TERMURION_SUITE`). Refuses invalid suite names.
 pub fn set_active(name: Option<String>) -> Result<(), String> {
     if let Some(ref s) = name
         && !validate(s)
@@ -43,8 +41,26 @@ pub fn set_active(name: Option<String>) -> Result<(), String> {
         return Err(format!("Invalid suite name: {s}"));
     }
     let mut guard = ACTIVE.write().unwrap_or_else(std::sync::PoisonError::into_inner);
-    *guard = name;
+    *guard = Some(name);
     Ok(())
+}
+
+/// Clears the explicit CLI state back to `None` so callers fall back to `TERMURION_SUITE`.
+#[cfg(test)]
+pub fn clear_explicit() {
+    let mut guard = ACTIVE.write().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *guard = None;
+}
+
+/// Pure resolution from an explicit three-state CLI selection and an optional environment value.
+/// `None` = unset (CLI tools inherit `TERMURION_SUITE`); `Some(None)` = bare GUI (ignores env);
+/// `Some(Some(name))` = explicit `-suite <name>`.
+pub fn active_from(explicit: &Option<Option<String>>, env_val: Option<&str>) -> Option<String> {
+    match explicit {
+        Some(Some(name)) => validate(name).then(|| name.clone()),
+        Some(None) => None,
+        None => env_val.filter(|s| validate(s)).map(str::to_string),
+    }
 }
 
 /// Pure resolution from an explicit CLI setting and an optional environment value.
@@ -56,17 +72,11 @@ pub fn resolve_active(explicit: Option<&str>, env_val: Option<&str>) -> Option<S
 }
 
 /// Returns the active suite name from the explicit CLI selection, or falls back to a validated
-/// `TERMURION_SUITE` environment variable.
+/// `TERMURION_SUITE` environment variable when unset (`it2`, `cc-status`, `termurion-host`).
 pub fn active() -> Option<String> {
     let explicit = ACTIVE.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-    if explicit.is_some() {
-        return explicit.filter(|s| validate(s));
-    }
-    #[cfg(test)]
-    if *SUPPRESS_ENV.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
-        return None;
-    }
-    std::env::var(ENV_VAR).ok().filter(|s| validate(s))
+    let env_val = std::env::var(ENV_VAR).ok();
+    active_from(&explicit, env_val.as_deref())
 }
 
 /// Returns `""` when no suite is active, or `"-suite-<name>"` when a suite is active.
@@ -111,8 +121,7 @@ pub fn parse_port_str(s: &str) -> Option<u16> {
 #[cfg(test)]
 pub struct SuiteGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
-    prev: Option<String>,
-    prev_suppress: bool,
+    prev: Option<Option<String>>,
 }
 
 #[cfg(test)]
@@ -123,17 +132,21 @@ impl SuiteGuard {
     pub fn new(name: Option<&str>) -> Self {
         let lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = ACTIVE.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
-        let prev_suppress = *SUPPRESS_ENV.read().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *SUPPRESS_ENV.write().unwrap_or_else(std::sync::PoisonError::into_inner) = name.is_none();
         set_active(name.map(str::to_string)).expect("test suite name must be valid");
-        Self { _lock: lock, prev, prev_suppress }
+        Self { _lock: lock, prev }
+    }
+
+    pub fn unset() -> Self {
+        let lock = TEST_MUTEX.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let prev = ACTIVE.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+        clear_explicit();
+        Self { _lock: lock, prev }
     }
 }
 
 #[cfg(test)]
 impl Drop for SuiteGuard {
     fn drop(&mut self) {
-        *SUPPRESS_ENV.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.prev_suppress;
         *ACTIVE.write().unwrap_or_else(std::sync::PoisonError::into_inner) = self.prev.take();
     }
 }
@@ -199,6 +212,23 @@ mod tests {
         assert_eq!(resolve_active(None, Some("../bad")), None);
         assert_eq!(resolve_active(None, Some("")), None);
         assert_eq!(resolve_active(None, None), None);
+    }
+
+    #[test]
+    fn bare_gui_ignores_inherited_suite_while_unset_cli_inherits() {
+        let _g = SuiteGuard::unset();
+        // CLI tools never call set_active, so ACTIVE stays None and TERMURION_SUITE is inherited.
+        assert_eq!(active_from(&None, Some("env-suite")), Some("env-suite".into()));
+        assert_eq!(active_from(&None, Some("../bad")), None);
+        // Bare GUI calls set_active(None) -> Some(None), suppressing inherited TERMURION_SUITE.
+        set_active(None).unwrap();
+        let state = ACTIVE.read().unwrap().clone();
+        assert_eq!(state, Some(None));
+        assert_eq!(active_from(&state, Some("env-suite")), None);
+        // Explicit -suite selects that suite regardless of inherited TERMURION_SUITE.
+        set_active(Some("cli-suite".into())).unwrap();
+        let state = ACTIVE.read().unwrap().clone();
+        assert_eq!(active_from(&state, Some("env-suite")), Some("cli-suite".into()));
     }
 
     #[test]

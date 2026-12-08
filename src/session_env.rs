@@ -111,7 +111,14 @@ pub fn vars(f: &Facts) -> Vec<String> {
 
 /// Variables never inherited: only a cookie Termurion minted for the session reaches it, never
 /// one from Termurion's own environment (Termurion started from a Termurion shell) or a host's.
-pub const NEVER_INHERITED: [&str; 2] = ["ITERM2_COOKIE", "ITERM2_KEY"];
+pub const NEVER_INHERITED: [&str; 6] = [
+    "ITERM2_COOKIE",
+    "ITERM2_KEY",
+    "TERMURION_SUITE",
+    "TERMURION_API_PORT",
+    "ITERM2_PORT",
+    "ITERM2_SOCKET_PATH",
+];
 
 /// The session's variables with `extra`'s `NAME=value` entries over them (the REPL's cookie
 /// and key): a name already there (compared ignoring case) is replaced where it is, so no
@@ -402,9 +409,21 @@ mod tests {
 
     #[test]
     fn inherited_cookies_never_pass() {
-        let base = pairs(&[("iterm2_cookie", "stale"), ("ITERM2_KEY", "k"), ("Path", "a")]);
-        assert_eq!(merge(base.clone(), &["X=1".into()]), pairs(&[("Path", "a"), ("X", "1")]), "no cookie of Termurion's: none at all");
-        assert_eq!(merge(base, &["ITERM2_COOKIE=mine".into()]), pairs(&[("ITERM2_COOKIE", "mine"), ("Path", "a")]), "only the cookie minted for the session");
+        let base = pairs(&[
+            ("iterm2_cookie", "stale"),
+            ("ITERM2_KEY", "k"),
+            ("TERMURION_SUITE", "old-suite"),
+            ("TERMURION_API_PORT", "4444"),
+            ("ITERM2_PORT", "4444"),
+            ("ITERM2_SOCKET_PATH", "/tmp/stale.sock"),
+            ("Path", "a"),
+        ]);
+        assert_eq!(merge(base.clone(), &["X=1".into()]), pairs(&[("Path", "a"), ("X", "1")]), "no cookie or suite vars of parent Termurion: none at all");
+        assert_eq!(
+            merge(base, &["ITERM2_COOKIE=mine".into(), "TERMURION_SUITE=mine".into()]),
+            pairs(&[("ITERM2_COOKIE", "mine"), ("Path", "a"), ("TERMURION_SUITE", "mine")]),
+            "only values minted for the current session survive"
+        );
         assert_eq!(merge(Vec::new(), &[]), Vec::<(String, String)>::new());
     }
 

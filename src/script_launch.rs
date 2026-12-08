@@ -141,15 +141,27 @@ if (_port.isdigit() and 1 <= int(_port) <= 65535) or _sock:
         pass
 ";
 
-/// Writes `<local_dir>/py-shim/sitecustomize.py` through `localfs` when missing or stale and
-/// returns the `py-shim` directory path.
+/// Writes `<local_dir>/py-shim/sitecustomize.py` through `localfs` without following links
+/// when missing or stale and returns the `py-shim` directory path.
 pub fn ensure_py_shim(local_dir: &Path) -> std::io::Result<PathBuf> {
+    use std::io::{Read, Write};
     let dir = crate::localfs::judge_io(local_dir.join("py-shim"))?;
     crate::localfs::create_dir_all(&dir)?;
-    let file = dir.child("sitecustomize.py").ok_or_else(crate::localfs::refused)?;
-    if crate::localfs::read_to_string(&file).ok().as_deref() != Some(SITECUSTOMIZE_PY) {
-        crate::localfs::write(&file, SITECUSTOMIZE_PY)?;
+    let target = dir.unfollowed("sitecustomize.py").ok_or_else(crate::localfs::refused)?;
+    if let Ok(file) = crate::localfs::open_unfollowed(&target, |o| {
+        o.read(true);
+    }) && crate::localfs::file_stat(&file).is_ok_and(|st| st.is_file && !st.is_reparse && st.len <= 4096)
+    {
+        let mut existing = String::new();
+        if file.take(4097).read_to_string(&mut existing).is_ok() && existing == SITECUSTOMIZE_PY {
+            return Ok(dir.into_path_buf());
+        }
     }
+    let _ = crate::localfs::remove_unfollowed(&target);
+    let mut file = crate::localfs::open_unfollowed(&target, |o| {
+        o.write(true).create_new(true);
+    })?;
+    file.write_all(SITECUSTOMIZE_PY.as_bytes())?;
     Ok(dir.into_path_buf())
 }
 
@@ -185,6 +197,12 @@ pub fn launch_env_with_suite(
     shim_dir: Option<&Path>,
 ) -> Vec<(String, String)> {
     let mut out = launch_env(base, cookie, key, venv, certifi_exists);
+    out.retain(|(k, _)| {
+        !matches!(
+            k.to_ascii_uppercase().as_str(),
+            "TERMURION_SUITE" | "TERMURION_API_PORT" | "ITERM2_PORT" | "ITERM2_SOCKET_PATH"
+        )
+    });
     let Some(name) = suite.filter(|s| crate::suite::validate(s)) else {
         return out;
     };
@@ -497,5 +515,24 @@ mod tests {
         assert_eq!(get(&unix_env, "TERMURION_SUITE").as_deref(), Some("dev"));
         assert_eq!(get(&unix_env, "ITERM2_SOCKET_PATH").as_deref(), Some("/tmp/termurion/api-suite-dev.sock"));
         assert_eq!(get(&unix_env, "ITERM2_PORT"), None);
+
+        // Stale inherited suite/socket/port variables are stripped when running without a suite
+        // or without an API server.
+        let stale = vec![
+            ("TERMURION_SUITE".into(), "stale".into()),
+            ("TERMURION_API_PORT".into(), "4444".into()),
+            ("ITERM2_PORT".into(), "4444".into()),
+            ("ITERM2_SOCKET_PATH".into(), "/tmp/stale.sock".into()),
+        ];
+        let default_env = launch_env_with_suite(stale.clone(), "c", "k", None, false, None, None, None, None);
+        assert_eq!(get(&default_env, "TERMURION_SUITE"), None);
+        assert_eq!(get(&default_env, "TERMURION_API_PORT"), None);
+        assert_eq!(get(&default_env, "ITERM2_PORT"), None);
+        assert_eq!(get(&default_env, "ITERM2_SOCKET_PATH"), None);
+        let no_server_env = launch_env_with_suite(stale, "c", "k", None, false, Some("dev"), None, None, None);
+        assert_eq!(get(&no_server_env, "TERMURION_SUITE").as_deref(), Some("dev"));
+        assert_eq!(get(&no_server_env, "TERMURION_API_PORT"), None);
+        assert_eq!(get(&no_server_env, "ITERM2_PORT"), None);
+        assert_eq!(get(&no_server_env, "ITERM2_SOCKET_PATH"), None);
     }
 }

@@ -21,7 +21,7 @@ use windows::core::PCWSTR;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, Ellipse, FF_DONTCARE, FW_BOLD, GetStockObject, NULL_PEN,
-    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, ANTIALIASED_QUALITY, DEFAULT_PITCH,
+    DT_CENTER, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DrawTextW, OUT_DEFAULT_PRECIS, RoundRect, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, ANTIALIASED_QUALITY, DEFAULT_PITCH,
 };
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC, SND_FILENAME, SND_NODEFAULT, SND_NOSTOP};
 use windows_sys::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegEnumKeyExW, RegOpenKeyExW};
@@ -34,8 +34,10 @@ const SUBCLASS_ID: usize = 0x7462_6267;
 const SIZE: i32 = 16;
 
 enum Job {
-    /// The label of a window's button ("" removes the overlay).
+    /// The label of a window's button ("" removes the bell overlay).
     Set(isize, String),
+    /// The `-suite` badge label for a window (`None` removes the suite overlay).
+    SetSuite(isize, Option<String>),
     /// The button was (re)created: put the overlay on again.
     Reapply(isize),
     /// The window is gone.
@@ -63,63 +65,83 @@ fn worker(rx: std::sync::mpsc::Receiver<Job>) {
     let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
     let list: Option<ITaskbarList3> = com_ok.then(|| unsafe { CoCreateInstance::<_, ITaskbarList3>(&TaskbarList, None, CLSCTX_INPROC_SERVER).ok() }).flatten().filter(|l| unsafe { l.HrInit() }.is_ok());
     let mut labels: HashMap<isize, String> = HashMap::new();
+    let mut suite_badges: HashMap<isize, String> = HashMap::new();
     while let Ok(job) = rx.recv() {
         // A panic ends this job only.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
             Job::Set(h, label) => {
-                if label.is_empty() { labels.remove(&h) } else { labels.insert(h, label.clone()) };
+                if label.is_empty() { labels.remove(&h); } else { labels.insert(h, label); }
                 if let Some(l) = &list {
-                    apply(l, h, &label);
+                    apply_for(l, h, &labels, &suite_badges);
+                }
+            }
+            Job::SetSuite(h, badge) => {
+                match badge {
+                    Some(b) if !b.is_empty() => { suite_badges.insert(h, b); }
+                    _ => { suite_badges.remove(&h); }
+                }
+                if let Some(l) = &list {
+                    apply_for(l, h, &labels, &suite_badges);
                 }
             }
             Job::Reapply(h) => {
-                if let (Some(l), Some(label)) = (&list, labels.get(&h)) {
-                    apply(l, h, label);
+                if let Some(l) = &list
+                    && (labels.contains_key(&h) || suite_badges.contains_key(&h))
+                {
+                    apply_for(l, h, &labels, &suite_badges);
                 }
             }
             Job::Forget(h) => {
                 labels.remove(&h);
+                suite_badges.remove(&h);
             }
             Job::ClearAll(done) => {
                 if let Some(l) = &list {
-                    for h in labels.keys() {
-                        let _ = unsafe { l.SetOverlayIcon(WinHwnd(*h as *mut _), WinIcon::default(), PCWSTR::null()) };
+                    let all: HashSet<isize> = labels.keys().chain(suite_badges.keys()).copied().collect();
+                    for h in all {
+                        let _ = unsafe { l.SetOverlayIcon(WinHwnd(h as *mut _), WinIcon::default(), PCWSTR::null()) };
                     }
                 }
                 labels.clear();
+                suite_badges.clear();
                 let _ = done.send(());
             }
         }));
     }
 }
 
-fn apply(list: &ITaskbarList3, hwnd: isize, label: &str) {
+fn apply_for(list: &ITaskbarList3, hwnd: isize, labels: &HashMap<isize, String>, suite_badges: &HashMap<isize, String>) {
     let h = WinHwnd(hwnd as *mut _);
-    let text = bell_badge::icon_text(label);
-    if text.is_empty() {
-        if let Some(badge) = crate::platform::windows::window::suite_badge_of(hwnd) {
-            crate::platform::windows::window::apply_suite_overlay_on(list, hwnd, Some(&badge));
+    if let Some(label) = labels.get(&hwnd) {
+        let text = bell_badge::icon_text(label);
+        if !text.is_empty() {
+            if let Some(icon) = draw_icon(&text) {
+                let description: Vec<u16> = format!("{} bells", text.trim_end_matches('+')).encode_utf16().chain(Some(0)).collect();
+                // SAFETY: the icon and the description outlive the call; the icon is destroyed after it.
+                let _ = unsafe { list.SetOverlayIcon(h, WinIcon(icon as *mut _), PCWSTR::from_raw(description.as_ptr())) };
+                unsafe { DestroyIcon(icon) };
+            }
             return;
         }
-        // SAFETY: a window of this process; no icon removes the overlay.
-        let _ = unsafe { list.SetOverlayIcon(h, WinIcon::default(), PCWSTR::null()) };
+    }
+    if let Some(suite) = suite_badges.get(&hwnd) {
+        if let Some(icon) = draw_suite_icon(suite) {
+            let description: Vec<u16> = format!("suite {suite}").encode_utf16().chain(Some(0)).collect();
+            // SAFETY: the icon and description outlive SetOverlayIcon; Explorer copies HICON.
+            let _ = unsafe { list.SetOverlayIcon(h, WinIcon(icon as *mut _), PCWSTR::from_raw(description.as_ptr())) };
+            unsafe { DestroyIcon(icon) };
+        }
         return;
     }
-    let Some(icon) = draw_icon(&text) else { return };
-    let description: Vec<u16> = format!("{} bells", text.trim_end_matches('+')).encode_utf16().chain(Some(0)).collect();
-    // SAFETY: the icon and the description outlive the call; the icon is destroyed after it.
-    let _ = unsafe { list.SetOverlayIcon(h, WinIcon(icon as *mut _), PCWSTR::from_raw(description.as_ptr())) };
-    unsafe { DestroyIcon(icon) };
+    // SAFETY: a window of this process; no icon removes the overlay.
+    let _ = unsafe { list.SetOverlayIcon(h, WinIcon::default(), PCWSTR::null()) };
 }
 
-/// A 16 by 16 icon: a red disc with the text in white bold.
-fn draw_icon(text: &str) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::HICON> {
+fn draw_badge_icon(text: &str, bg_bgr: u32, round_rect: bool, height: i32) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::HICON> {
     let wide: Vec<u16> = text.encode_utf16().collect();
-    let height = match wide.len() {
-        1 => 13,
-        2 => 11,
-        _ => 8,
-    };
+    if wide.is_empty() {
+        return None;
+    }
     // SAFETY: plain GDI on objects made here and released here.
     unsafe {
         let dc = CreateCompatibleDC(std::ptr::null_mut());
@@ -135,10 +157,14 @@ fn draw_icon(text: &str) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::
             return None;
         }
         let old = SelectObject(dc, color);
-        let brush = CreateSolidBrush(0x0000_00D0); // BGR: a red
+        let brush = CreateSolidBrush(bg_bgr);
         let old_brush = SelectObject(dc, brush);
         let old_pen = SelectObject(dc, GetStockObject(NULL_PEN));
-        Ellipse(dc, 0, 0, SIZE + 1, SIZE + 1);
+        if round_rect {
+            RoundRect(dc, 0, 0, SIZE + 1, SIZE + 1, 5, 5);
+        } else {
+            Ellipse(dc, 0, 0, SIZE + 1, SIZE + 1);
+        }
         let face: Vec<u16> = "Segoe UI\0".encode_utf16().collect();
         let font = CreateFontW(-height, 0, 0, 0, FW_BOLD as i32, 0, 0, 0, DEFAULT_CHARSET as u32, OUT_DEFAULT_PRECIS as u32, CLIP_DEFAULT_PRECIS as u32, ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr());
         let old_font = SelectObject(dc, font);
@@ -172,10 +198,45 @@ fn draw_icon(text: &str) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::
     }
 }
 
+/// A 16 by 16 icon: a red disc with the bell text in white bold.
+fn draw_icon(text: &str) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::HICON> {
+    let height = match text.chars().count() {
+        1 => 13,
+        2 => 11,
+        _ => 8,
+    };
+    draw_badge_icon(text, 0x0000_00D0, false, height)
+}
+
+/// A 16 by 16 icon: a slate-blue rounded pill with up to two suite initials in white bold.
+fn draw_suite_icon(label: &str) -> Option<windows_sys::Win32::UI::WindowsAndMessaging::HICON> {
+    let short: String = label.chars().take(2).collect();
+    let height = if short.chars().count() <= 1 { 12 } else { 10 };
+    draw_badge_icon(&short, 0x00A0_5020, true, height)
+}
+
 /// Puts `label` (the bell count; "" removes it) on the window's taskbar button. Queued: it
 /// never waits for the shell.
 pub fn set_badge(hwnd: isize, label: &str) -> Result<(), String> {
     std::panic::catch_unwind(|| send(Job::Set(hwnd, label.chars().take(8).collect()))).unwrap_or_else(|_| Err("panic".into()))
+}
+
+/// Queues or clears the `-suite` taskbar overlay icon for `hwnd` on the STA worker.
+pub fn set_suite_badge(hwnd: isize, badge: Option<&str>) -> Result<(), String> {
+    std::panic::catch_unwind(|| {
+        let clean = badge.map(crate::suite::badge_label).filter(|s| !s.is_empty());
+        send(Job::SetSuite(hwnd, clean))
+    })
+    .unwrap_or_else(|_| Err("panic".into()))
+}
+
+/// Drops stored bell and suite badge state for a closing window without starting a worker.
+pub fn forget_window(hwnd: isize) {
+    let _ = std::panic::catch_unwind(|| {
+        if JOBS.get().is_some() {
+            let _ = send(Job::Forget(hwnd));
+        }
+    });
 }
 
 fn created_message() -> u32 {
@@ -316,7 +377,11 @@ mod tests {
         // No window: the icon is drawn (GDI), the job queues and nothing panics.
         assert!(super::draw_icon("7").is_some());
         assert!(super::draw_icon("99+").is_some());
+        assert!(super::draw_suite_icon("dev").is_some());
         assert!(super::set_badge(0, "3").is_ok());
+        assert!(super::set_suite_badge(0, Some("dev")).is_ok());
+        assert!(super::set_suite_badge(0, None).is_ok());
+        super::forget_window(0);
         assert!(super::set_badge(0, "").is_ok());
         super::clear_all();
     }
