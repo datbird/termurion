@@ -118,7 +118,8 @@ pub struct GlyphToRender {
     pub uv: [u16; 2],
     /// RGBA, 8 bits each (`cosmic_text::Color`).
     pub color: u32,
-    /// The `ContentType` (0 color, 1 mask), then 1 when the color converts to linear.
+    /// The `ContentType` (0 color, 1 mask) with `GLYPH_HDR` in bit 15 (patch 11), then 1 when the
+    /// color converts to linear.
     pub content_type_with_srgb: [u16; 2],
     /// The quad's depth for a depth test; always 0 here (no caller draws with depth).
     pub depth: f32,
@@ -133,6 +134,19 @@ pub fn glyph_bytes(instances: &[GlyphToRender]) -> &[u8] {
     // Sound: `repr(C)`, no padding, and u8 has no alignment.
     unsafe { std::slice::from_raw_parts(instances.as_ptr() as *const u8, std::mem::size_of_val(instances)) }
 }
+
+/// Termurion patch 11: bit 15 of `GlyphToRender::content_type_with_srgb[0]`. A mask glyph with
+/// it is eligible for its row's HDR boost; color glyphs never get it.
+pub const GLYPH_HDR: u16 = 0x8000;
+/// Termurion patch 11: `LayoutGlyph::metadata` bit a caller sets (`Attrs::metadata`) to ask for
+/// `GLYPH_HDR` on the glyph's instance.
+pub const GLYPH_META_HDR: usize = 1;
+/// Termurion patch 11: `RowArea::flags` bit 0. The row's glyph colors are Display P3 encoded, so
+/// the shader decodes them to linear sRGB (outside 0 to 1 for wide colors) before the boost.
+pub const ROW_P3_ENCODED: u32 = 1;
+/// Termurion patch 11: `Params` flags bit 0. The target is read as Display P3, so every glyph's
+/// final linear color goes through the linear sRGB to linear Display P3 matrix.
+pub const PARAMS_OUTPUT_P3: u32 = 1;
 
 /// The screen resolution to use when rendering text.
 #[repr(C)]

@@ -98,6 +98,7 @@ impl TextRenderer {
                         scale_factor: text_area.scale,
                         color,
                         cache_key,
+                        hdr: false,
                     },
                     bounds,
                     |_system, rasterize_custom_glyph| -> Option<GetGlyphImageResult> {
@@ -166,6 +167,7 @@ impl TextRenderer {
                             color,
                             cache_key: GlyphonCacheKey::Text(physical_glyph.cache_key),
                             scale_factor: text_area.scale,
+                            hdr: false,
                         },
                         bounds,
                         |system, _rasterize_custom_glyph| {
@@ -212,6 +214,8 @@ pub(crate) struct GlyphMetadata {
     pub(crate) scale_factor: f32,
     pub(crate) color: Color,
     pub(crate) cache_key: GlyphonCacheKey,
+    /// Termurion patch 11: mark a mask glyph `GLYPH_HDR`.
+    pub(crate) hdr: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -445,7 +449,8 @@ where
         uv: [atlas_x, atlas_y],
         color: metadata.color.0,
         content_type_with_srgb: [
-            content_type as u16,
+            // Termurion patch 11: only a mask glyph takes part in the boost.
+            content_type as u16 | if metadata.hdr && content_type == ContentType::Mask { crate::GLYPH_HDR } else { 0 },
             match system.atlas.color_mode {
                 ColorMode::Accurate => TextColorConversion::ConvertToLinear,
                 ColorMode::Web => TextColorConversion::None,

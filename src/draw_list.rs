@@ -112,7 +112,8 @@ impl Default for DrawList {
 pub struct DrawList {
     pub clear: [f32; 4],
     pub size: (u32, u32),
-    /// The quad and image shaders' screen size (width, height, 0, 0).
+    /// The quad and image shaders' screen uniform: width, height, then `quad_flags` (0 draws as
+    /// before), then unused.
     pub quad_uniform: [f32; 4],
     pub backdrop: Vec<ImageDraw>,
     /// Vertex ranges in the `Under`, `Pops` and `Over` buffers; an empty one draws nothing.
@@ -124,6 +125,13 @@ pub struct DrawList {
     pub over: Range<u32>,
     /// The fade (0 to 1) the whole target is scaled by, drawn with the six `Cover` vertices.
     pub fade: Option<f32>,
+}
+
+/// The flags word of `DrawList::quad_uniform` (a whole number in a float): `output_p3` reads the
+/// target as Display P3 (quads and images convert their linear color), `encoded` says quad
+/// colors are extended sRGB encoded, as a float target's frames carry them, not linear.
+pub fn quad_flags(output_p3: bool, encoded: bool) -> f32 {
+    (output_p3 as u32 | (encoded as u32) << 1) as f32
 }
 
 const CHUNK: usize = 4096;

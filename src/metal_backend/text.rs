@@ -115,6 +115,9 @@ pub(super) struct MetalText {
     table: Buffer,
     /// Buffers and textures made after the first ones (tests).
     pub made: u64,
+    /// Glyphon's `Params` words 2 and 3 (patch 11): the display's headroom and `PARAMS_OUTPUT_P3`.
+    headroom: f32,
+    output_p3: bool,
 }
 
 fn private_buffer(device: &ProtocolObject<dyn MTLDevice>, size: u64) -> Result<Buffer, String> {
@@ -169,7 +172,17 @@ impl MetalText {
             ids: private_buffer(device, copy_size(start.capacity as u64 * ROW_ID_SIZE))?,
             table: private_buffer(device, start.table_rows as u64 * ROW_UNIFORM_SIZE)?,
             made: 0,
+            headroom: 1.0,
+            output_p3: false,
         })
+    }
+
+    /// Sets what the next frames' `Params` carry; the defaults draw as before. The Wide surface
+    /// work calls it.
+    #[allow(dead_code)]
+    pub fn set_hdr(&mut self, headroom: f32, output_p3: bool) {
+        self.headroom = if headroom.is_finite() { headroom.max(1.0) } else { 1.0 };
+        self.output_p3 = output_p3;
     }
 
     fn format(&self, kind: ContentType) -> MTLPixelFormat {
@@ -329,8 +342,8 @@ impl MetalText {
         enc.setFrontFacingWinding(MTLWinding::CounterClockwise);
         enc.setCullMode(MTLCullMode::None);
         enc.setTriangleFillMode(MTLTriangleFillMode::Fill);
-        // glyphon's `Params`: the resolution and padding.
-        let params: [u32; 4] = [w, h, 0, 0];
+        // glyphon's `Params`: the resolution, the headroom and the flags.
+        let params: [u32; 4] = [w, h, self.headroom.to_bits(), if self.output_p3 { glyphon::PARAMS_OUTPUT_P3 } else { 0 }];
         // SAFETY: the slots are the ones the shaders were translated with (`ATLAS`, `UNIFORM`).
         unsafe {
             enc.setVertexTexture_atIndex(Some(&self.color), 0);

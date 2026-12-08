@@ -478,3 +478,113 @@ impl WgpuDraw {
         Ok(ran_after)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::draw_list::quad_flags;
+    use crate::hdr::ext_encode;
+    use std::sync::Arc;
+
+    const W: u32 = 32;
+
+    fn half(h: u16) -> f32 {
+        let e = ((h >> 10) & 0x1f) as i32;
+        let m = (h & 0x3ff) as f32;
+        let v = if e == 0 { m * 2f32.powi(-24) } else { (1.0 + m / 1024.0) * 2f32.powi(e - 15) };
+        if h >> 15 == 1 { -v } else { v }
+    }
+
+    /// Draws `list` into a cleared `Rgba16Float` target and returns its center texel.
+    fn center(list: &DrawList, up: &Uploads) -> [f32; 4] {
+        let (device, queue) = crate::render::test_gpu::shared();
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let atlas = TextAtlas::new(device.limits().max_texture_dimension_2d);
+        let rows = RowRenderer::new(&atlas);
+        let mut draw = WgpuDraw::new(&device, format, &atlas, &rows);
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: W, height: W, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&Default::default());
+        draw.run(&device, &queue, list, up, &view, None).unwrap();
+        let out = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (W * W * 8) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo { texture: &target, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+            wgpu::TexelCopyBufferInfo { buffer: &out, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(W * 8), rows_per_image: Some(W) } },
+            wgpu::Extent3d { width: W, height: W, depth_or_array_layers: 1 },
+        );
+        queue.submit(Some(enc.finish()));
+        out.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let bytes = out.slice(..).get_mapped_range().unwrap().to_vec();
+        let at = ((W / 2 * W + W / 2) * 8) as usize;
+        [0, 2, 4, 6].map(|i| half(u16::from_le_bytes([bytes[at + i], bytes[at + i + 1]])))
+    }
+
+    /// A list with one quad covering the target in `color`.
+    fn quad_list(color: [f32; 4], flags: f32) -> (DrawList, Uploads) {
+        let mut v: Vec<f32> = Vec::new();
+        let n = W as f32;
+        for (x, y) in [(0.0, 0.0), (n, 0.0), (0.0, n), (0.0, n), (n, 0.0), (n, n)] {
+            v.extend_from_slice(&[x, y]);
+            v.extend_from_slice(&color);
+        }
+        let mut up = Uploads::default();
+        Shadow::new(QuadBuf::Under).write(bytemuck::cast_slice(&v), &mut up);
+        let list = DrawList { size: (W, W), quad_uniform: [n, n, flags, 0.0], under: 0..6, ..Default::default() };
+        (list, up)
+    }
+
+    fn near(got: [f32; 4], want: [f32; 3], tol: f32) {
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() <= tol), "got {got:?}, want {want:?}");
+    }
+
+    #[test]
+    fn quad_above_one_stays_above_one_on_float_target() {
+        let e = ext_encode(4.0);
+        let (list, up) = quad_list([e, e, e, 1.0], quad_flags(false, true));
+        near(center(&list, &up), [4.0; 3], 0.02);
+        // A negative (wide gamut) component survives the decode too.
+        let (list, up) = quad_list([ext_encode(2.0), ext_encode(-0.25), ext_encode(0.5), 1.0], quad_flags(false, true));
+        near(center(&list, &up), [2.0, -0.25, 0.5], 0.02);
+    }
+
+    #[test]
+    fn quad_flags_zero_draws_the_stored_color() {
+        let (list, up) = quad_list([0.25, 0.5, 2.0, 1.0], 0.0);
+        near(center(&list, &up), [0.25, 0.5, 2.0], 0.01);
+    }
+
+    #[test]
+    fn quad_output_p3_converts_linear_srgb_to_p3() {
+        let (list, up) = quad_list([1.0, 0.0, 0.0, 1.0], quad_flags(true, false));
+        near(center(&list, &up), [0.822462, 0.0331942, 0.0170827], 0.005);
+        // A gray stays gray: every row sums to 1.
+        let (list, up) = quad_list([0.5, 0.5, 0.5, 1.0], quad_flags(true, false));
+        near(center(&list, &up), [0.5; 3], 0.005);
+    }
+
+    #[test]
+    fn image_output_p3_converts_like_quads() {
+        let n = W as f32;
+        let mut v: Vec<f32> = Vec::new();
+        for (x, y, u, w) in [(0.0, 0.0, 0.0, 0.0), (n, 0.0, 1.0, 0.0), (0.0, n, 0.0, 1.0), (0.0, n, 0.0, 1.0), (n, 0.0, 1.0, 0.0), (n, n, 1.0, 1.0)] {
+            v.extend_from_slice(&[x, y, u, w]);
+        }
+        let mut up = Uploads::default();
+        Shadow::new(QuadBuf::Picture).write(bytemuck::cast_slice(&v), &mut up);
+        let picture = ImageDraw { key: (1, 0), repeat: false, size: (1, 1), pixels: Arc::new(vec![255, 0, 0, 255]), vertices: 0..6 };
+        let mut list = DrawList { size: (W, W), quad_uniform: [n, n, quad_flags(true, false), 0.0], picture: vec![picture.clone()], ..Default::default() };
+        near(center(&list, &up), [0.822462, 0.0331942, 0.0170827], 0.005);
+        list.quad_uniform[2] = 0.0;
+        near(center(&list, &up), [1.0, 0.0, 0.0], 0.005);
+    }
+}

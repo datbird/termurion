@@ -5,10 +5,13 @@ use wgpu::{BindGroup, Buffer, BufferDescriptor, BufferUsages, Device, Queue};
 /// The viewport uniform (`Params` in both shaders). Termurion patch 9: moved here from the crate
 /// root, which no longer names a GPU type.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Params {
     pub(crate) screen_resolution: Resolution,
-    pub(crate) _pad: [u32; 2],
+    /// Termurion patch 11: the display's peak over SDR white; the boost never passes it.
+    pub(crate) headroom: f32,
+    /// Termurion patch 11: `PARAMS_OUTPUT_P3`.
+    pub(crate) flags: u32,
 }
 
 /// Controls the visible area of all text for a given renderer. Any text outside of the visible
@@ -32,7 +35,8 @@ impl Viewport {
                 width: 0,
                 height: 0,
             },
-            _pad: [0, 0],
+            headroom: 1.0,
+            flags: 0,
         };
 
         let params_buffer = device.create_buffer(&BufferDescriptor {
@@ -55,14 +59,26 @@ impl Viewport {
     pub fn update(&mut self, queue: &Queue, resolution: Resolution) {
         if self.params.screen_resolution != resolution {
             self.params.screen_resolution = resolution;
-
-            queue.write_buffer(&self.params_buffer, 0, unsafe {
-                slice::from_raw_parts(
-                    &self.params as *const Params as *const u8,
-                    mem::size_of::<Params>(),
-                )
-            });
+            self.write(queue);
         }
+    }
+
+    /// Termurion patch 11: sets what the HDR boost may reach and whether the target is read as
+    /// Display P3. A viewport starts at headroom 1.0 and sRGB, which draw as before.
+    pub fn update_hdr(&mut self, queue: &Queue, headroom: f32, output_p3: bool) {
+        let headroom = if headroom.is_finite() { headroom.max(1.0) } else { 1.0 };
+        let flags = if output_p3 { crate::PARAMS_OUTPUT_P3 } else { 0 };
+        if self.params.headroom != headroom || self.params.flags != flags {
+            self.params.headroom = headroom;
+            self.params.flags = flags;
+            self.write(queue);
+        }
+    }
+
+    fn write(&self, queue: &Queue) {
+        queue.write_buffer(&self.params_buffer, 0, unsafe {
+            slice::from_raw_parts(&self.params as *const Params as *const u8, mem::size_of::<Params>())
+        });
     }
 
     /// Returns the current resolution of the `Viewport`.

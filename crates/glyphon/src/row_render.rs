@@ -33,6 +33,11 @@ pub struct RowArea<'a> {
     pub bounds: TextBounds,
     /// The color of glyphs that carry none.
     pub default_color: Color,
+    /// Termurion patch 11: the brightness multiplier of the row's `GLYPH_HDR` glyphs (1.0 is
+    /// none). A change rewrites the row's table entry only, never its instances.
+    pub gain: f32,
+    /// Termurion patch 11: `ROW_P3_ENCODED`, as the row table's flags.
+    pub flags: u32,
 }
 
 /// Termurion patch 6: the size of `RowUniform` in `row_shader.wgsl`.
@@ -110,13 +115,20 @@ impl RowDraws {
     }
 }
 
-/// `RowUniform` in `row_shader.wgsl`.
+/// `RowUniform` in `row_shader.wgsl`. Termurion patch 11: the old padding is `gain` and `flags`.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct RowUniform {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct RowUniform {
     offset: [i32; 2],
-    _pad: [i32; 2],
+    gain: f32,
+    flags: u32,
     clip: [i32; 4],
+}
+
+impl Default for RowUniform {
+    fn default() -> Self {
+        RowUniform { offset: [0; 2], gain: 1.0, flags: 0, clip: [0; 4] }
+    }
 }
 
 const _: () = assert!(mem::size_of::<RowUniform>() as u64 == ROW_UNIFORM_SIZE);
@@ -397,9 +409,12 @@ impl RowRenderer {
             let key = row_key(row);
 
             let frame = self.frame;
+            // A gain that is not a number would never compare equal and rewrite every frame.
+            let gain = if row.gain.is_finite() { row.gain } else { 1.0 };
             let uniform = |dy: i32| RowUniform {
                 offset: [0, dy],
-                _pad: [0, 0],
+                gain,
+                flags: row.flags,
                 clip,
             };
             // Termurion patch 8: an entry holds one table entry per frame, so an entry already
@@ -597,6 +612,7 @@ fn prepare_row(
             let physical = glyph.physical((row.left, row.top), 1.0);
             let color = glyph.color_opt.unwrap_or(row.default_color);
             let cache_key = GlyphonCacheKey::Text(physical.cache_key);
+            let hdr = glyph.metadata & crate::GLYPH_META_HDR != 0;
 
             if let Some(instance) = prepare_glyph(
                 system,
@@ -607,6 +623,7 @@ fn prepare_row(
                     color,
                     cache_key,
                     scale_factor: 1.0,
+                    hdr,
                 },
                 GlyphBounds::UNBOUNDED,
                 |system, _| text_glyph_image(system, physical.cache_key),

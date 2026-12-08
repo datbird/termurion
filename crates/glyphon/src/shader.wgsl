@@ -13,11 +13,15 @@ struct VertexOutput {
     @location(0) color: vec4<f32>,
     @location(1) uv: vec2<f32>,
     @location(2) @interpolate(flat) content_type: u32,
+    // Termurion patch 11: 1 when a color glyph's linear color must go to Display P3 in fs_main.
+    @location(3) @interpolate(flat) out_p3: u32,
 };
 
 struct Params {
     screen_resolution: vec2<u32>,
-    _pad: vec2<u32>,
+    // Termurion patch 11: the display's peak over SDR white, and bit 0 = the target is Display P3.
+    headroom: f32,
+    flags: u32,
 };
 
 @group(0) @binding(0)
@@ -38,6 +42,39 @@ fn srgb_to_linear(c: f32) -> f32 {
     } else {
         return pow((c + 0.055) / 1.055, 2.4);
     }
+}
+
+// Termurion patch 11: the rows of `import::p3_to_srgb` (linear Display P3 to linear sRGB) and
+// of `import::srgb_to_p3` (the inverse).
+fn p3_to_srgb(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        1.2249401 * c.x - 0.2249404 * c.y,
+        -0.0420569 * c.x + 1.0420571 * c.y,
+        -0.0196376 * c.x - 0.0786361 * c.y + 1.0982735 * c.z,
+    );
+}
+
+fn srgb_to_p3(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        0.822462 * c.x + 0.177538 * c.y,
+        0.0331942 * c.x + 0.9668057 * c.y,
+        0.0170827 * c.x + 0.0723975 * c.y + 0.91052 * c.z,
+    );
+}
+
+// The twin of `hdr::boost`: scales linear color by gain, but never past headroom at the
+// brightest channel, so the hue holds. Negative components count as 0.
+fn boost(rgb: vec3<f32>, gain: f32, headroom: f32) -> vec3<f32> {
+    if !(gain > 1.0) {
+        return rgb;
+    }
+    let c = max(rgb, vec3<f32>(0.0));
+    let peak = max(c.x, max(c.y, c.z));
+    var g = gain;
+    if peak > 0.0 {
+        g = min(gain, max(max(headroom, 1.0) / peak, 1.0));
+    }
+    return c * g;
 }
 
 @vertex
@@ -69,7 +106,8 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
 
     vert_output.position.y *= -1.0;
 
-    let content_type = in_vert.content_type_with_srgb & 0xffffu;
+    // Termurion patch 11: bit 15 of the low half marks a mask glyph for the boost.
+    let content_type = in_vert.content_type_with_srgb & 0x7fffu;
     let srgb = (in_vert.content_type_with_srgb & 0xffff0000u) >> 16u;
 
     switch srgb {
@@ -90,6 +128,22 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
             );
         }
         default: {}
+    }
+
+    // Termurion patch 11: P3 decode, boost and P3 encode, in linear light only (the Web color
+    // mode leaves colors alone). With nothing set, no color changes.
+    vert_output.out_p3 = 0u;
+    if srgb == 1u {
+        let to_p3 = (params.flags & 1u) != 0u;
+        if content_type == 1u {
+            var rgb = vert_output.color.rgb;
+            if to_p3 {
+                rgb = srgb_to_p3(rgb);
+            }
+            vert_output.color = vec4<f32>(rgb, vert_output.color.a);
+        } else if to_p3 {
+            vert_output.out_p3 = 1u;
+        }
     }
 
     var dim: vec2<u32> = vec2(0u);
@@ -116,7 +170,11 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
 fn fs_main(in_frag: VertexOutput) -> @location(0) vec4<f32> {
     switch in_frag.content_type {
         case 0u: {
-            return textureSampleLevel(color_atlas_texture, atlas_sampler, in_frag.uv, 0.0);
+            let texel = textureSampleLevel(color_atlas_texture, atlas_sampler, in_frag.uv, 0.0);
+            if in_frag.out_p3 != 0u {
+                return vec4<f32>(srgb_to_p3(texel.rgb), texel.a);
+            }
+            return texel;
         }
         case 1u: {
             return vec4<f32>(in_frag.color.rgb, in_frag.color.a * textureSampleLevel(mask_atlas_texture, atlas_sampler, in_frag.uv, 0.0).x);

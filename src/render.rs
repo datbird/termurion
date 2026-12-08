@@ -1974,7 +1974,7 @@ impl Renderer {
         let shaped = self.buffers.iter().zip(rows.iter().copied());
         // A row's scale is already in its buffer's metrics, so every area draws at scale 1.
         let areas = shaped.clone().map(|((buffer, ..), r)| TextArea { buffer, left: r.x, top: r.y, scale: 1.0, bounds: clip(r), default_color: white, custom_glyphs: &[] });
-        let row_areas = shaped.map(|((buffer, .., serial), r)| RowArea { serial: *serial, buffer, left: r.x, top: r.y, bounds: clip(r), default_color: white });
+        let row_areas = shaped.map(|((buffer, .., serial), r)| RowArea { serial: *serial, buffer, left: r.x, top: r.y, bounds: clip(r), default_color: white, gain: 1.0, flags: 0 });
         // Box and block glyphs: one more `TextArea` per clip rectangle, an empty buffer carrying the
         // glyphs as custom glyphs (rasterized by `boxdraw` on request, cached by id and size).
         let blank = &self.blank;
