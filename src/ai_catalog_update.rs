@@ -1,6 +1,6 @@
-//! Online AI model catalog updates: strict HTTPS URL resolution, per-host consent gating for
-//! custom catalog hosts, zero-phone-home scheduling, and bounded non-blocking fetch over
-//! `ai_transport::Transport`.
+//! Online AI model catalog updates: strict HTTPS URL resolution, per-URL consent gating for
+//! custom catalog URLs (including non-default paths on multi-tenant hosts), zero-phone-home
+//! scheduling, and bounded non-blocking fetch over `ai_transport::Transport`.
 
 use crate::ai_catalog::{Catalog, MAX_CATALOG_BYTES, UPDATE_INTERVAL_SECS};
 use crate::ai_settings::{allowed, CATALOG_URL, LAST_CATALOG_UPDATE, MODEL_UPDATES};
@@ -10,8 +10,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// The default catalog host (`crate::links::AI_MANIFEST`).
+/// The default catalog host and exact path (`crate::links::AI_MANIFEST`).
 pub const DEFAULT_CATALOG_HOST: &str = "raw.githubusercontent.com";
+pub const DEFAULT_CATALOG_PATH: &str = "/datbird/termurion/main/dist/downloads/ai/manifest.json";
 /// Maximum accepted catalog URL length.
 pub const MAX_URL_LEN: usize = 2048;
 /// Maximum total and idle time for a catalog download.
@@ -19,7 +20,9 @@ pub const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Resolves `configured` (falling back to `links::AI_MANIFEST` when `None` or blank) and
 /// strictly validates that it is an HTTPS URL with no userinfo, control chars, or invalid port.
-/// Returns `(resolved_url, normalized_host, is_custom_host)`.
+/// Returns `(canonical_url, normalized_host, is_custom)` where `is_custom` is `false` ONLY for
+/// the exact canonical default manifest URL (`https://raw.githubusercontent.com/datbird/termurion/main/dist/downloads/ai/manifest.json`
+/// on default port 443 with no query or fragment).
 pub fn resolve_catalog_url(configured: Option<&str>) -> Result<(String, String, bool), String> {
     let raw = configured.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(crate::links::AI_MANIFEST);
     if raw.len() > MAX_URL_LEN {
@@ -43,12 +46,16 @@ pub fn resolve_catalog_url(configured: Option<&str>) -> Result<(String, String, 
     if !target.secure {
         return Err("Catalog URL must use https://.".to_string());
     }
-    let is_custom = !parts.host.eq_ignore_ascii_case(DEFAULT_CATALOG_HOST);
-    Ok((raw.to_string(), parts.host, is_custom))
+    let canonical = crate::ai_gate::canonical_catalog_url(raw).ok_or_else(|| "Catalog URL is not a valid https:// URL.".to_string())?;
+    let is_exact_default = target.host == DEFAULT_CATALOG_HOST
+        && target.port == 443
+        && target.path == DEFAULT_CATALOG_PATH
+        && parts.rest == DEFAULT_CATALOG_PATH;
+    Ok((canonical, target.host, !is_exact_default))
 }
 
 /// Result of checking whether a manual "Update Now" click may start immediately or must ask
-/// one-time consent for a custom catalog host.
+/// one-time consent for a custom catalog URL.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ManualTarget {
     Fetch { url: String, host: String, is_custom: bool },
@@ -60,9 +67,9 @@ pub fn manual_check(g: &Globals) -> Result<ManualTarget, String> {
     if !allowed(g) {
         return Err("Turn on AI features in Settings before checking for updates.".to_string());
     }
-    let configured = g.string(CATALOG_URL);
-    let (url, host, is_custom) = resolve_catalog_url(Some(&configured))?;
-    if is_custom && !crate::ai_gate::catalog_consented(g, &host) {
+    let configured = g.values().get(CATALOG_URL).and_then(|v| v.as_str());
+    let (url, host, is_custom) = resolve_catalog_url(configured)?;
+    if is_custom && !crate::ai_gate::catalog_consented(g, &url) {
         return Ok(ManualTarget::NeedsConsent { url, host });
     }
     Ok(ManualTarget::Fetch { url, host, is_custom })
@@ -70,7 +77,7 @@ pub fn manual_check(g: &Globals) -> Result<ManualTarget, String> {
 
 /// Returns `Some((url, host, is_custom))` when an automatic 24-hour background update check is
 /// allowed and due; returns `None` when disabled, recently updated, invalid, or targeting an
-/// unconsented custom host.
+/// unconsented custom URL.
 pub fn periodic_due(g: &Globals, now_secs: u64) -> Option<(String, String, bool)> {
     if !allowed(g) || !g.bool(MODEL_UPDATES) {
         return None;
@@ -81,11 +88,11 @@ pub fn periodic_due(g: &Globals, now_secs: u64) -> Option<(String, String, bool)
             return None;
         }
     }
-    let configured = g.string(CATALOG_URL);
-    let Ok((url, host, is_custom)) = resolve_catalog_url(Some(&configured)) else {
+    let configured = g.values().get(CATALOG_URL).and_then(|v| v.as_str());
+    let Ok((url, host, is_custom)) = resolve_catalog_url(configured) else {
         return None;
     };
-    if is_custom && !crate::ai_gate::catalog_consented(g, &host) {
+    if is_custom && !crate::ai_gate::catalog_consented(g, &url) {
         return None;
     }
     Some((url, host, is_custom))
@@ -121,6 +128,17 @@ struct InFlight {
     call: Box<dyn Call>,
     manual: bool,
     prev_version: i64,
+    url: String,
+    is_custom: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PeriodicGate {
+    allowed: bool,
+    updates_on: bool,
+    last_ts: Option<i64>,
+    consent_count: usize,
+    url: String,
 }
 
 /// App-wide coordinator for non-blocking HTTPS catalog updates.
@@ -128,7 +146,8 @@ struct InFlight {
 pub struct Updater {
     in_flight: Option<InFlight>,
     next_periodic_at: Option<Instant>,
-    last_config: Option<(bool, bool, String)>,
+    cached_gate: Option<PeriodicGate>,
+    cached_blocked: bool,
 }
 
 impl Updater {
@@ -140,10 +159,26 @@ impl Updater {
         self.next_periodic_at
     }
 
-    /// Allows the next periodic check to evaluate immediately (after enabling auto-updates or
-    /// changing the catalog URL).
+    pub fn in_flight_manual(&self) -> Option<bool> {
+        self.in_flight.as_ref().map(|f| f.manual)
+    }
+
+    pub fn in_flight_custom_url(&self) -> Option<&str> {
+        self.in_flight.as_ref().filter(|f| f.is_custom).map(|f| f.url.as_str())
+    }
+
+    /// Cancels and drops any in-flight request immediately.
+    pub fn cancel(&mut self) {
+        if let Some(mut flight) = self.in_flight.take() {
+            flight.call.cancel();
+        }
+    }
+
+    /// Resets cached periodic check state so the next pass re-evaluates settings and consent.
     pub fn reset_periodic(&mut self) {
         self.next_periodic_at = None;
+        self.cached_gate = None;
+        self.cached_blocked = false;
     }
 
     /// Starts a bounded HTTPS GET for `url` on `transport`.
@@ -155,33 +190,97 @@ impl Updater {
                 Ok(())
             };
         }
-        let (resolved, _, _) = resolve_catalog_url(Some(url))?;
+        let (resolved, _, is_custom) = resolve_catalog_url(Some(url))?;
         if options.idle.is_zero() || options.idle > FETCH_TIMEOUT {
             options.idle = FETCH_TIMEOUT;
         }
-        let req = HttpRequest { method: "GET", url: resolved, headers: Vec::new(), body: Vec::new(), stream: false };
+        let req = HttpRequest { method: "GET", url: resolved.clone(), headers: Vec::new(), body: Vec::new(), stream: false };
         let bounds = Bounds { limit: MAX_CATALOG_BYTES, total: Some(FETCH_TIMEOUT) };
         let call = transport.start_bounded(req, options, bounds, notify);
         let prev_version = crate::ai_catalog::catalog().version;
-        self.in_flight = Some(InFlight { call, manual, prev_version });
+        self.in_flight = Some(InFlight { call, manual, prev_version, url: resolved, is_custom });
         Ok(())
     }
 
-    /// Triggers at most one background check per 24 hours when enabled, due, and consented.
-    pub fn maybe_start_periodic(&mut self, g: &Globals, transport: &dyn Transport, options: Options, notify: Notify, now_unix: u64, now_mono: Instant) -> bool {
-        let cfg = (allowed(g), g.bool(MODEL_UPDATES), g.string(CATALOG_URL));
-        if self.last_config.as_ref() != Some(&cfg) {
-            self.last_config = Some(cfg);
+    /// Zero-allocation fast-path periodic scheduler: triggers at most once every 24 hours when
+    /// enabled, due, and consented, and sets an exact `next_due()` wakeup when < 24h remain.
+    pub fn maybe_start_periodic(
+        &mut self,
+        g: &Globals,
+        transport: &dyn Transport,
+        make_options: impl FnOnce() -> Options,
+        make_notify: impl FnOnce() -> Notify,
+        now_unix: u64,
+        now_mono: Instant,
+    ) -> bool {
+        if self.in_flight.is_some() {
+            return false;
+        }
+        let is_allowed = allowed(g);
+        let updates_on = g.bool(MODEL_UPDATES);
+        if !is_allowed || !updates_on {
+            self.next_periodic_at = None;
+            return false;
+        }
+        let url_str = g.values().get(CATALOG_URL).and_then(|v| v.as_str()).unwrap_or("");
+        let last_ts = g.values().get(LAST_CATALOG_UPDATE).and_then(|v| v.as_integer());
+        let consent_count = crate::ai_gate::catalog_consent_count(g);
+        let unchanged = self.cached_gate.as_ref().is_some_and(|gate| {
+            gate.allowed == is_allowed
+                && gate.updates_on == updates_on
+                && gate.last_ts == last_ts
+                && gate.consent_count == consent_count
+                && gate.url == url_str
+        });
+        if unchanged {
+            if self.cached_blocked {
+                return false;
+            }
+            if self.next_periodic_at.is_some_and(|t| now_mono < t) {
+                return false;
+            }
+        } else {
+            self.cached_gate = Some(PeriodicGate {
+                allowed: is_allowed,
+                updates_on,
+                last_ts,
+                consent_count,
+                url: url_str.to_string(),
+            });
+            self.cached_blocked = false;
             self.next_periodic_at = None;
         }
-        if self.in_flight.is_some() || self.next_periodic_at.is_some_and(|t| now_mono < t) {
-            return false;
+        if let Some(ts) = last_ts.filter(|&t| t >= 0) {
+            let ts = ts as u64;
+            if now_unix >= ts {
+                let elapsed = now_unix - ts;
+                if elapsed < UPDATE_INTERVAL_SECS {
+                    self.next_periodic_at = Some(now_mono + Duration::from_secs(UPDATE_INTERVAL_SECS - elapsed));
+                    return false;
+                }
+            }
         }
-        let Some((url, _, _)) = periodic_due(g, now_unix) else {
+        let Ok((resolved, _, is_custom)) = resolve_catalog_url(Some(url_str)) else {
+            self.cached_blocked = true;
+            self.next_periodic_at = None;
             return false;
         };
+        if is_custom && !crate::ai_gate::catalog_consented(g, &resolved) {
+            self.cached_blocked = true;
+            self.next_periodic_at = None;
+            return false;
+        }
+        self.cached_blocked = false;
         self.next_periodic_at = Some(now_mono + Duration::from_secs(UPDATE_INTERVAL_SECS));
-        self.start_fetch(transport, options, notify, &url, false).is_ok()
+        self.start_fetch(transport, make_options(), make_notify(), &resolved, false).is_ok()
+    }
+
+    /// Polls any in-flight fetch and resolves `data_dir` only when `HttpEvent::Done` arrives.
+    pub fn poll_ready(&mut self, now_unix: u64, data_dir: impl FnOnce() -> std::path::PathBuf) -> Option<UpdateOutcome> {
+        self.poll_with(now_unix, |body| {
+            let dir = data_dir();
+            crate::ai_catalog::install_update(&dir, body)
+        })
     }
 
     /// Polls any in-flight fetch and installs a validated update into `data_dir`.
@@ -246,8 +345,20 @@ mod tests {
         assert_eq!(host3, DEFAULT_CATALOG_HOST);
         assert!(!custom3);
 
+        // Multi-tenant raw.githubusercontent.com paths, query, fragment, or non-443 port MUST require custom consent.
+        for custom_default_host in [
+            "https://raw.githubusercontent.com/attacker/repo/main/manifest.json",
+            "https://raw.githubusercontent.com/datbird/termurion/main/dist/downloads/ai/manifest.json?v=1",
+            "https://raw.githubusercontent.com/datbird/termurion/main/dist/downloads/ai/manifest.json#frag",
+            "https://raw.githubusercontent.com:8443/datbird/termurion/main/dist/downloads/ai/manifest.json",
+        ] {
+            let (_, h, is_custom) = resolve_catalog_url(Some(custom_default_host)).unwrap();
+            assert_eq!(h, DEFAULT_CATALOG_HOST);
+            assert!(is_custom, "{custom_default_host} must be custom");
+        }
+
         let (c_url, c_host, c_flag) = resolve_catalog_url(Some(" https://Models.Example.com/ai.json ")).unwrap();
-        assert_eq!(c_url, "https://Models.Example.com/ai.json");
+        assert_eq!(c_url, "https://models.example.com/ai.json");
         assert_eq!(c_host, "models.example.com");
         assert!(c_flag);
 
@@ -260,6 +371,9 @@ mod tests {
             "https://user@example.com/manifest.json",
             "https://example.com/man\nifest.json",
             "https://example.com:99999/manifest.json",
+            "https://example.com:0/manifest.json",
+            "https://./manifest.json",
+            "https://.../manifest.json",
             "not-a-url",
             &format!("https://example.com/{}", "a".repeat(MAX_URL_LEN)),
         ] {
@@ -290,6 +404,24 @@ mod tests {
         g.set(LAST_CATALOG_UPDATE, Value::Integer((now - UPDATE_INTERVAL_SECS) as i64));
         assert!(periodic_due(&g, now).is_some());
 
+        // Another repo on raw.githubusercontent.com MUST require consent and never authorize sibling repos.
+        let attacker = "https://raw.githubusercontent.com/attacker/repo/main/manifest.json";
+        g.set(CATALOG_URL, Value::String(attacker.into()));
+        assert_eq!(periodic_due(&g, now), None);
+        assert_eq!(
+            manual_check(&g),
+            Ok(ManualTarget::NeedsConsent { url: attacker.into(), host: DEFAULT_CATALOG_HOST.into() })
+        );
+        crate::ai_gate::grant_catalog(&mut g, attacker);
+        assert!(periodic_due(&g, now).is_some());
+        let sibling = "https://raw.githubusercontent.com/other/repo/main/manifest.json";
+        g.set(CATALOG_URL, Value::String(sibling.into()));
+        assert_eq!(periodic_due(&g, now), None, "consent for one path on raw.githubusercontent.com must not authorize another");
+        assert_eq!(
+            manual_check(&g),
+            Ok(ManualTarget::NeedsConsent { url: sibling.into(), host: DEFAULT_CATALOG_HOST.into() })
+        );
+
         // Custom host without consent -> periodic MUST skip silently, manual MUST ask consent.
         g.set(CATALOG_URL, Value::String("https://custom.example.org/manifest.json".into()));
         assert_eq!(periodic_due(&g, now), None);
@@ -299,7 +431,7 @@ mod tests {
         );
 
         // After explicit consent -> both manual and periodic allow fetch.
-        crate::ai_gate::grant_catalog(&mut g, "custom.example.org");
+        crate::ai_gate::grant_catalog(&mut g, "https://custom.example.org/manifest.json");
         assert!(periodic_due(&g, now).is_some());
         assert_eq!(
             manual_check(&g),
@@ -334,6 +466,7 @@ mod tests {
             Reply::ok(&[b"{not valid json"]),
             Reply::ok(&[vec![b'x'; MAX_CATALOG_BYTES + 10].as_slice()]),
             Reply::status(404, b"not found"),
+            Reply::ok(&[v8.as_bytes()]),
         ]);
         let notify: Notify = Arc::new(|| {});
         let mut updater = Updater::default();
@@ -374,10 +507,24 @@ mod tests {
         let out = updater.poll_with(1_700_000_003, |_| unreachable!()).expect("done");
         assert!(out.result.unwrap_err().contains("404"));
 
-        // 5. Periodic check refuses to start when AIModelUpdatesEnabled is false.
-        let g = enabled_globals();
+        // 5. Cancel stops an in-flight call immediately and clears busy state.
+        updater.start_fetch(&rec, test_options(), notify.clone(), crate::links::AI_MANIFEST, false).unwrap();
+        assert!(updater.is_busy());
+        assert_eq!(updater.in_flight_manual(), Some(false));
+        updater.cancel();
+        assert!(!updater.is_busy());
+        assert_eq!(rec.cancels(), 1);
+
+        // 6. Periodic check refuses to start when AIModelUpdatesEnabled is false, and schedules exact remaining 24h wake when < 24h elapsed.
+        let mut g = enabled_globals();
         let t0 = Instant::now();
-        assert!(!updater.maybe_start_periodic(&g, &rec, test_options(), notify.clone(), 1_700_000_010, t0));
+        assert!(!updater.maybe_start_periodic(&g, &rec, test_options, || notify.clone(), 1_700_000_010, t0));
+        assert_eq!(updater.next_due(), None);
+
+        g.set(MODEL_UPDATES, Value::Boolean(true));
+        g.set(LAST_CATALOG_UPDATE, Value::Integer(1_700_000_000));
+        assert!(!updater.maybe_start_periodic(&g, &rec, test_options, || notify.clone(), 1_700_000_100, t0));
+        assert_eq!(updater.next_due(), Some(t0 + Duration::from_secs(UPDATE_INTERVAL_SECS - 100)));
     }
 
     #[test]

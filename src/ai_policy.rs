@@ -44,10 +44,11 @@ pub fn url_parts(url: &str) -> Option<UrlParts<'_>> {
         let colon = hostport.find(':').unwrap_or(hostport.len());
         hostport.split_at(colon)
     };
+    let host = normalized(host);
     if host.is_empty() {
         return None;
     }
-    Some(UrlParts { scheme, host: normalized(host), after_host, rest })
+    Some(UrlParts { scheme, host, after_host, rest })
 }
 
 /// The host of a URL as Foundation's `URL.host` reads it, normalized (see `url_parts`).
@@ -517,6 +518,8 @@ mod tests {
         assert_eq!(host_of("localhost:11434"), None);
         assert_eq!(host_of(""), None);
         assert_eq!(host_of("https:///path"), None);
+        assert_eq!(host_of("https://./manifest.json"), None);
+        assert_eq!(host_of("https://.../v1"), None);
         // Foundation's URL(string:) rejects these, so they name no host (the gate's NoEndpoint).
         assert_eq!(host_of("http://evil.example\\@localhost/v1/chat/completions"), None);
         assert_eq!(host_of("http://evil.example\\localhost/"), None);

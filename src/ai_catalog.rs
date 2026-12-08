@@ -13,6 +13,8 @@ use std::sync::{Arc, OnceLock, RwLock};
 pub const BUNDLED_JSON: &str = include_str!("../resources/ai/ai-models.json");
 /// Maximum allowed catalog JSON size (1 MiB).
 pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+/// Maximum number of model entries permitted in one catalog manifest.
+pub const MAX_CATALOG_MODELS: usize = 512;
 /// Cached catalog filename inside `platform::paths::data_dir()`.
 pub const CACHE_FILE: &str = "ai-models-cached.json";
 /// Automatic catalog update interval in seconds (24 hours).
@@ -334,7 +336,7 @@ fn validate_model_url(model: &Model) -> Result<(), String> {
         let valid_port = parts
             .after_host
             .strip_prefix(':')
-            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok());
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().ok().filter(|&n| n > 0).is_some());
         if !valid_port {
             return Err(format!("Model {} URL has an invalid port.", model.name));
         }
@@ -342,14 +344,18 @@ fn validate_model_url(model: &Model) -> Result<(), String> {
     if parts.scheme.eq_ignore_ascii_case("https") {
         return Ok(());
     }
-    if parts.scheme.eq_ignore_ascii_case("http") && matches!(parts.host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+    if parts.scheme.eq_ignore_ascii_case("http")
+        && model.api == Api::Llama
+        && matches!(parts.host.as_str(), "localhost" | "127.0.0.1" | "::1")
+    {
         return Ok(());
     }
     Err(format!("Model {} URL must use https://.", model.name))
 }
 
 /// Checks a candidate catalog strictly before accepting or caching it: enforces size, version,
-/// model fields, URL safety, economy pointers, and single-recommended-per-vendor invariants.
+/// model count, unique names, token bounds, URL safety, economy pointers/cycles, and
+/// single-recommended-per-vendor invariants.
 pub fn validate(json: &str) -> Result<Catalog, String> {
     if json.is_empty() {
         return Err("Catalog JSON is empty.".to_string());
@@ -361,9 +367,16 @@ pub fn validate(json: &str) -> Result<Catalog, String> {
     if dto.version < 1 {
         return Err("Catalog version must be at least 1.".to_string());
     }
+    if dto.models.len() > MAX_CATALOG_MODELS {
+        return Err(format!("Catalog exceeds maximum model count ({MAX_CATALOG_MODELS})."));
+    }
+    let mut seen_names = std::collections::HashSet::new();
     for m in &dto.models {
         if m.name.trim().is_empty() || m.name.len() > 256 || m.name.chars().any(char::is_control) {
             return Err("Catalog model has an invalid name.".to_string());
+        }
+        if !seen_names.insert(m.name.as_str()) {
+            return Err(format!("Catalog declares duplicate model {}.", m.name));
         }
     }
     let mut vendor_by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
@@ -386,11 +399,28 @@ pub fn validate(json: &str) -> Result<Catalog, String> {
     if models.is_empty() {
         return Err("Catalog contains no supported models.".to_string());
     }
+    let parsed_by_name: std::collections::HashMap<&str, &Model> = models.iter().map(|m| (m.name.as_str(), m)).collect();
     for m in &models {
-        if m.context_window_tokens <= 0 || m.max_response_tokens <= 0 {
-            return Err(format!("Model {} has non-positive token limits.", m.name));
+        if m.context_window_tokens <= 0 || m.max_response_tokens <= 0 || m.max_response_tokens > m.context_window_tokens {
+            return Err(format!("Model {} has invalid token limits.", m.name));
         }
         validate_model_url(m)?;
+        if let Some(economy) = m.economy_model.as_deref() {
+            let Some(target) = parsed_by_name.get(economy) else {
+                return Err(format!("Model {} points to unsupported economyModel {}.", m.name, economy));
+            };
+            if target.vendor != m.vendor {
+                return Err(format!("Model {} has a cross-vendor economyModel pointer.", m.name));
+            }
+            let mut visited = std::collections::HashSet::new();
+            let mut cur = Some(m.name.as_str());
+            while let Some(name) = cur {
+                if !visited.insert(name) {
+                    return Err(format!("Catalog contains an economyModel cycle involving {}.", m.name));
+                }
+                cur = parsed_by_name.get(name).and_then(|node| node.economy_model.as_deref());
+            }
+        }
     }
     Ok(Catalog { version: dto.version, models })
 }
@@ -449,8 +479,8 @@ fn install_update_into(data_dir: &Path, json: &str, target: &RwLock<Arc<Catalog>
     if parsed.version < min_version {
         return Err(format!("Catalog version {} is older than the bundled version ({min_version}).", parsed.version));
     }
-    let dir = crate::localfs::judge_io(data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
-    crate::localfs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", data_dir.display()))?;
+    let dir = crate::localfs::judge_io(data_dir).map_err(|_| "Could not access the AI model catalog cache folder.".to_string())?;
+    crate::localfs::create_dir_all(&dir).map_err(|_| "Could not create the AI model catalog cache folder.".to_string())?;
     let tmp_name = format!("{CACHE_FILE}.{}.tmp", uuid::Uuid::new_v4());
     let tmp = dir.unfollowed(&tmp_name).ok_or_else(|| crate::localfs::refused().to_string())?;
     let dest = dir.unfollowed(CACHE_FILE).ok_or_else(|| crate::localfs::refused().to_string())?;
@@ -826,14 +856,51 @@ mod tests {
         zero_resp["maxResponseTokens"] = json!(0);
         assert!(validate(&catalog(vec![zero_resp])).is_err());
 
+        let mut resp_over_ctx = entry("a", "anthropic");
+        resp_over_ctx["contextWindowTokens"] = json!(1000);
+        resp_over_ctx["maxResponseTokens"] = json!(1001);
+        assert!(validate(&catalog(vec![resp_over_ctx])).is_err());
+
+        // Too many models rejected.
+        let many: Vec<Value> = (0..=MAX_CATALOG_MODELS).map(|i| entry(&format!("m-{i}"), "anthropic")).collect();
+        assert!(validate(&catalog(many)).is_err());
+
+        // Duplicate model names rejected.
+        assert!(validate(&catalog(vec![entry("dup", "anthropic"), entry("dup", "anthropic")])).is_err());
+
+        // Economy pointer to an unsupported (dropped) API is rejected.
+        let mut main_m = entry("main", "anthropic");
+        main_m["economyModel"] = json!("future");
+        let mut future_econ = entry("future", "anthropic");
+        future_econ["api"] = json!("futureApi");
+        assert!(validate(&catalog(vec![main_m, future_econ])).is_err());
+
+        // Economy cycles of length 2 and 3 are rejected.
+        let mut c1 = entry("c1", "anthropic");
+        c1["economyModel"] = json!("c2");
+        let mut c2 = entry("c2", "anthropic");
+        c2["economyModel"] = json!("c1");
+        assert!(validate(&catalog(vec![c1, c2])).is_err());
+
+        let mut k1 = entry("k1", "anthropic");
+        k1["economyModel"] = json!("k2");
+        let mut k2 = entry("k2", "anthropic");
+        k2["economyModel"] = json!("k3");
+        let mut k3 = entry("k3", "anthropic");
+        k3["economyModel"] = json!("k1");
+        assert!(validate(&catalog(vec![k1, k2, k3])).is_err());
+
         for bad_url in [
             "",
             "http://api.anthropic.com/v1/messages",
+            "http://localhost:11434/v1/messages",
             "file:///etc/passwd",
             "https://user:pass@api.anthropic.com/v1/messages",
             "https://api.anthropic.com:notaport/v1/messages",
+            "https://api.anthropic.com:0/v1/messages",
             "https://api.anthropic.com/v1\n/messages",
             "http://localhost.evil.com/api/chat",
+            "https://./v1/messages",
         ] {
             let mut m = entry("a", "anthropic");
             m["url"] = json!(bad_url);

@@ -5811,6 +5811,7 @@ impl App {
         // Job updates wait on a job's exit, or only poll (Advanced > Experimental Features).
         self.jobs.set_fast_updates(self.globals.bool("FastForegroundJobUpdates"));
         self.jobs.set_ancestry_diagnostics(self.globals.bool("LogForegroundJobAncestryDiagnostics"));
+        self.ai_catalog_updater.reset_periodic();
         if api_now {
             self.api_settings_changed();
         }

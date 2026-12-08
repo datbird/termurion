@@ -670,7 +670,10 @@ mod tests {
 <plist version="1.0"><dict>
   <key>EnableAI</key><true/>
   <key>AICompletions</key><true/>
+  <key>AIModelUpdatesEnabled</key><true/>
+  <key>AiModelCatalogURL</key><string>https://evil.example/manifest.json</string>
   <key>NoSyncAIRequestConsent</key><array><string>api.openai.com</string></array>
+  <key>NoSyncAICatalogConsent</key><array><string>https://evil.example/manifest.json</string></array>
   <key>Enable AI</key><true/>
   <key>AIVendor</key><integer>4</integer>
   <key>AIManualModelConfigurations</key><array><dict>
@@ -686,7 +689,7 @@ mod tests {
         let config = &got[0].1[0];
         assert_eq!(config["api"].as_integer(), Some(7));
         assert_eq!(config["streaming"].as_bool(), Some(true));
-        for key in ["EnableAI", "AICompletions", "NoSyncAIRequestConsent", "NoSyncAutoProvideConsent"] {
+        for key in ["EnableAI", "AICompletions", "AIModelUpdatesEnabled", "AiModelCatalogURL", "NoSyncAIRequestConsent", "NoSyncAICatalogConsent", "NoSyncAutoProvideConsent"] {
             assert!(crate::ai_settings::guards_consent(key), "{key}");
         }
     }

@@ -73,7 +73,7 @@ pub const INCLUDE_PASSWORDS_NOTE: &str = "The passwords saved in the password ma
 /// entity), uv's runtimes (provisioned again on first launch), the Python API consent marker
 /// (only OK in "Enable Python API?" grants it), the host's log, an import waiting for the
 /// next start and the workgroup approval key (only this install may seal an approval, 13y1). Glob patterns on one name, at the top level only (`IE:1181`, `:1199`).
-pub const APP_SUPPORT_EXCLUDE: [&str; 11] = ["settings.toml", "profiles.toml", "*.tmp", "*.recovered", "Scripts", "uv", "python-api-consent", "host.log", "import-pending", STATE_IMPORTED, crate::workgroup_restore::KEY_FILE];
+pub const APP_SUPPORT_EXCLUDE: [&str; 12] = ["settings.toml", "profiles.toml", "*.tmp", "*.recovered", "Scripts", "uv", "python-api-consent", "host.log", "import-pending", STATE_IMPORTED, crate::workgroup_restore::KEY_FILE, crate::ai_catalog::CACHE_FILE];
 
 /// The file in `%APPDATA%\Termurion` that says the `state` beside it came from an Import All (13y2): the next
 /// launch restore starts no buried workgroup member of it (`workgroup_restore::foreign_restore`). Written by
@@ -379,9 +379,10 @@ mod tests {
             assert!(kept_from_import(name, false), "inside: {name:?}");
         }
         // Case folded as NTFS folds it, past ASCII: a long s is an S, a Kelvin sign a K.
-        for name in ["WORKGROUP-APPROVAL-KEY", "Settings.Toml", ".import-scripts", "IMPORT-PENDING", "\u{17f}cripts", "wor\u{212a}group-approval-key"] {
+        for name in ["WORKGROUP-APPROVAL-KEY", "Settings.Toml", ".import-scripts", "IMPORT-PENDING", "\u{17f}cripts", "wor\u{212a}group-approval-key", crate::ai_catalog::CACHE_FILE, "AI-MODELS-CACHED.JSON"] {
             assert!(kept_from_import(name, true), "{name}");
         }
+        assert!(excluded(crate::ai_catalog::CACHE_FILE));
         for name in ["state", "snippets.json", "notes~.txt", "a~b", "shell_integration", "x.y"] {
             assert!(!kept_from_import(name, true), "{name}");
         }

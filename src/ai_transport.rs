@@ -170,7 +170,7 @@ pub fn parse_url(url: &str) -> Result<Target, String> {
                 80
             }
         }
-        text => text.strip_prefix(':').filter(|p| p.bytes().all(|b| b.is_ascii_digit())).and_then(|p| p.parse::<u16>().ok()).ok_or_else(invalid)?,
+        text => text.strip_prefix(':').filter(|p| p.bytes().all(|b| b.is_ascii_digit())).and_then(|p| p.parse::<u16>().ok()).filter(|&p| p > 0).ok_or_else(invalid)?,
     };
     let rest = parts.rest.split_once('#').map_or(parts.rest, |(before, _)| before);
     let path = if rest.starts_with('/') { rest.to_string() } else { format!("/{rest}") };
@@ -540,6 +540,8 @@ mod tests {
             "http://evil.example%40@localhost/",
             "http://%6cocalhost/",
             "https:///path",
+            "https://./manifest.json",
+            "https://.../v1",
             "localhost:11434",
         ];
         let recorded = Recorded::new(Vec::new());
@@ -549,6 +551,7 @@ mod tests {
             let mut call = recorded.start(HttpRequest { method: "POST", url: url.into(), headers: vec![], body: vec![], stream: true }, options(), Arc::new(|| {}));
             assert_eq!(call.try_event(), Some(done("", Some(INVALID_URL))), "{url}");
         }
+        assert_eq!(parse_url("https://example.com:0/v1"), Err(INVALID_URL.to_string()));
         assert!(recorded.requests().is_empty(), "a URL the gate refuses is never sent");
     }
 

@@ -687,9 +687,10 @@ mod tests {
         let folder = dir.join("T");
         std::fs::create_dir_all(&folder).unwrap();
         let mut snap = remote();
-        for key in [ai::ADMIN, ai::ENABLE_AI, ai::AI_COMPLETIONS] {
+        for key in [ai::ADMIN, ai::ENABLE_AI, ai::AI_COMPLETIONS, ai::MODEL_UPDATES] {
             snap.settings.insert(key.into(), Value::Boolean(key != ai::ADMIN));
         }
+        snap.settings.insert(ai::CATALOG_URL.into(), Value::String("https://evil.example/manifest.json".into()));
         for (key, _) in ai::PERMISSIONS {
             snap.settings.insert(key.into(), Value::Integer(1));
         }
@@ -700,7 +701,7 @@ mod tests {
         let (loaded, asks) = load_at_start(&mut g, &mut store, &never);
         assert!(asks.is_empty());
         assert_applied(&g, &store, &t);
-        for key in [ai::ADMIN, ai::ENABLE_AI, ai::AI_COMPLETIONS] {
+        for key in [ai::ADMIN, ai::ENABLE_AI, ai::AI_COMPLETIONS, ai::MODEL_UPDATES, ai::CATALOG_URL] {
             assert!(!g.values().contains_key(key), "{key} came from the folder");
         }
         for (i, (key, _)) in ai::PERMISSIONS.iter().enumerate() {

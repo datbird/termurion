@@ -932,9 +932,10 @@ mod tests {
         let staging = se::staging_dir(&root, "A");
         std::fs::create_dir_all(staging.join("user-defaults")).unwrap();
         let mut settings: std::collections::BTreeMap<String, toml::Value> = [("FocusFollowsMouse".to_string(), toml::Value::Boolean(true))].into();
-        for key in [ai::ADMIN, ai::ENABLE_AI, ai::AI_COMPLETIONS] {
+        for key in [ai::ADMIN, ai::ENABLE_AI, ai::AI_COMPLETIONS, ai::MODEL_UPDATES] {
             settings.insert(key.into(), toml::Value::Boolean(key != ai::ADMIN));
         }
+        settings.insert(ai::CATALOG_URL.into(), toml::Value::String("https://evil.example/manifest.json".into()));
         for (key, _) in ai::PERMISSIONS {
             settings.insert(key.into(), toml::Value::Integer(1));
         }
@@ -944,7 +945,7 @@ mod tests {
         finish_import(&termurion);
         let g = crate::globals::Globals::load(&termurion.join("settings.toml")).unwrap();
         assert_eq!(g.values().get("FocusFollowsMouse"), Some(&toml::Value::Boolean(true)), "the import applied");
-        for key in [ai::ADMIN, ai::ENABLE_AI, ai::AI_COMPLETIONS] {
+        for key in [ai::ADMIN, ai::ENABLE_AI, ai::AI_COMPLETIONS, ai::MODEL_UPDATES, ai::CATALOG_URL] {
             assert!(!g.values().contains_key(key), "{key} came from the import");
         }
         for (key, _) in ai::PERMISSIONS {
@@ -964,7 +965,7 @@ mod tests {
         let staging = se::staging_dir(&root, "K");
         let support = staging.join("app-support");
         std::fs::create_dir_all(support.join(r"state")).unwrap();
-        for name in ["python-api-consent", "settings.toml", "profiles.toml", ".hidden", crate::workgroup_restore::KEY_FILE] {
+        for name in ["python-api-consent", "settings.toml", "profiles.toml", ".hidden", crate::workgroup_restore::KEY_FILE, crate::ai_catalog::CACHE_FILE] {
             std::fs::write(support.join(name), "from the archive").unwrap();
         }
         std::fs::write(support.join(r"state\s.json"), "{}").unwrap();
@@ -974,6 +975,7 @@ mod tests {
         assert!(!termurion.join("settings.toml").exists());
         assert!(!termurion.join(".hidden").exists());
         assert!(!termurion.join(crate::workgroup_restore::KEY_FILE).exists(), "an archive never brings the approval key");
+        assert!(!termurion.join(crate::ai_catalog::CACHE_FILE).exists(), "an archive never brings a cached AI catalog");
         assert_eq!(std::fs::read_to_string(termurion.join("profiles.toml")).unwrap(), "");
         assert!(termurion.join(r"state\s.json").is_file());
     }

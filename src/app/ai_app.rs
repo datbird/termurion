@@ -280,50 +280,85 @@ impl App {
         }
     }
 
-    /// Advances online AI model catalog updates: polls any in-flight download and runs a
-    /// periodic 24-hour background check only when `AIModelUpdatesEnabled` is true (and consented).
+    /// Advances online AI model catalog updates: zero-allocation fast path when idle and disabled,
+    /// cancels any in-flight fetch if AI is turned off or custom URL consent was revoked, polls
+    /// finished downloads, and runs a periodic 24-hour background check when enabled and consented.
     pub(crate) fn ai_catalog_tick(&mut self) {
-        let data_dir = crate::platform::paths::data_dir();
-        let now_unix = super::warnings_app::unix_now().max(0.0) as u64;
-        if let Some(outcome) = self.ai_catalog_updater.poll(&data_dir, now_unix) {
-            match outcome.result {
-                Ok(info) => {
-                    self.globals.set(crate::ai_settings::LAST_CATALOG_UPDATE, toml::Value::Integer(info.updated_at as i64));
-                    self.save_globals();
-                    self.chat_toolbar_dirty = true;
-                    self.chat_window_refresh();
-                    self.redraw_all();
-                    if let Some(s) = self.settings.as_mut() {
-                        s.ai.catalog_updating = false;
-                        let msg = if info.version > info.prev_version {
-                            format!("Updated catalog to version {}", info.version)
-                        } else {
-                            format!("Catalog is up to date (version {})", info.version)
-                        };
-                        s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Updated(msg));
-                        s.request_redraw();
-                    }
+        let busy = self.ai_catalog_updater.is_busy();
+        let allowed = crate::ai_settings::allowed(&self.globals);
+        let updates_on = self.globals.bool(crate::ai_settings::MODEL_UPDATES);
+        if !busy && (!allowed || !updates_on) {
+            return;
+        }
+        if busy {
+            let cancel = !allowed
+                || (self.ai_catalog_updater.in_flight_manual() == Some(false) && !updates_on)
+                || self
+                    .ai_catalog_updater
+                    .in_flight_custom_url()
+                    .is_some_and(|u| !crate::ai_gate::catalog_consented(&self.globals, u));
+            if cancel {
+                self.ai_catalog_updater.cancel();
+                if let Some(s) = self.settings.as_mut()
+                    && s.ai.catalog_updating
+                {
+                    s.ai.catalog_updating = false;
+                    s.request_redraw();
                 }
-                Err(err) => {
-                    if outcome.manual
-                        && let Some(s) = self.settings.as_mut()
-                    {
-                        s.ai.catalog_updating = false;
-                        s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Error(err));
-                        s.request_redraw();
+                return;
+            }
+            let now_unix = super::warnings_app::unix_now().max(0.0) as u64;
+            if let Some(outcome) = self.ai_catalog_updater.poll_ready(now_unix, crate::platform::paths::data_dir) {
+                match outcome.result {
+                    Ok(info) => {
+                        self.globals.set(crate::ai_settings::LAST_CATALOG_UPDATE, toml::Value::Integer(info.updated_at as i64));
+                        self.save_globals();
+                        self.chat_toolbar_dirty = true;
+                        self.chat_window_refresh();
+                        self.redraw_all();
+                        if let Some(s) = self.settings.as_mut() {
+                            s.ai.catalog_updating = false;
+                            let msg = if info.version > info.prev_version {
+                                format!("Updated catalog to version {}", info.version)
+                            } else {
+                                format!("Catalog is up to date (version {})", info.version)
+                            };
+                            s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Updated(msg));
+                            s.request_redraw();
+                        }
+                    }
+                    Err(err) => {
+                        if outcome.manual
+                            && let Some(s) = self.settings.as_mut()
+                        {
+                            s.ai.catalog_updating = false;
+                            s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Error(err));
+                            s.request_redraw();
+                        }
                     }
                 }
             }
         }
-        let options = crate::ai_transport::options_from(&self.globals);
-        let _ = self.ai_catalog_updater.maybe_start_periodic(
-            &self.globals,
-            &*self.ai_transport,
-            options,
-            self.notify.clone(),
-            now_unix,
-            std::time::Instant::now(),
-        );
+        if !self.ai_catalog_updater.is_busy() && allowed && updates_on {
+            let now_unix = super::warnings_app::unix_now().max(0.0) as u64;
+            let globals = &self.globals;
+            let notify = &self.notify;
+            let _ = self.ai_catalog_updater.maybe_start_periodic(
+                globals,
+                &*self.ai_transport,
+                || crate::ai_transport::options_from(globals),
+                || notify.clone(),
+                now_unix,
+                std::time::Instant::now(),
+            );
+        }
+        if let Some(s) = self.settings.as_mut() {
+            let now_busy = self.ai_catalog_updater.is_busy();
+            if s.ai.catalog_updating != now_busy {
+                s.ai.catalog_updating = now_busy;
+                s.request_redraw();
+            }
+        }
     }
 
     /// When the next periodic catalog update check is due (None when disabled).
@@ -401,13 +436,42 @@ impl App {
             // Ruling R12ab-2: the gate and the prompt are for the probe's own endpoint.
             AiRequest::AskKey(vendor, endpoint) => self.ask_ai_key(vendor, Some(&endpoint), KeyThen::TestConnection),
             AiRequest::UpdateCatalog { url } => {
-                let options = crate::ai_transport::options_from(&self.globals);
-                if let Err(err) = self.ai_catalog_updater.start_fetch(&*self.ai_transport, options, self.notify.clone(), &url, true)
-                    && let Some(s) = self.settings.as_mut()
-                {
-                    s.ai.catalog_updating = false;
-                    s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Error(err));
-                    s.request_redraw();
+                // Re-verify URL and consent against live Globals at dispatch time (TOCTOU guard).
+                let start_url = match crate::ai_catalog_update::manual_check(&self.globals) {
+                    Ok(crate::ai_catalog_update::ManualTarget::Fetch { url: current, .. }) if current == url => Some(current),
+                    Ok(crate::ai_catalog_update::ManualTarget::NeedsConsent { url: current, host }) => {
+                        if let Some(s) = self.settings.as_mut() {
+                            s.ai.catalog_updating = false;
+                            s.ai.catalog_consent_prompt = Some(crate::settings_ai::CatalogConsentPrompt { url: current, host });
+                            s.request_redraw();
+                        }
+                        None
+                    }
+                    Ok(_) => {
+                        if let Some(s) = self.settings.as_mut() {
+                            s.ai.catalog_updating = false;
+                            s.request_redraw();
+                        }
+                        None
+                    }
+                    Err(err) => {
+                        if let Some(s) = self.settings.as_mut() {
+                            s.ai.catalog_updating = false;
+                            s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Error(err));
+                            s.request_redraw();
+                        }
+                        None
+                    }
+                };
+                if let Some(verified_url) = start_url {
+                    let options = crate::ai_transport::options_from(&self.globals);
+                    if let Err(err) = self.ai_catalog_updater.start_fetch(&*self.ai_transport, options, self.notify.clone(), &verified_url, true)
+                        && let Some(s) = self.settings.as_mut()
+                    {
+                        s.ai.catalog_updating = false;
+                        s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Error(err));
+                        s.request_redraw();
+                    }
                 }
             }
         }

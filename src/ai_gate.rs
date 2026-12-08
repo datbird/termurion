@@ -77,10 +77,51 @@ pub fn consented(g: &Globals, host: &str) -> bool {
     !host.is_empty() && hosts(g).contains(&host)
 }
 
-/// Whether the person allowed catalog fetches from custom `host`.
-pub fn catalog_consented(g: &Globals, host: &str) -> bool {
-    let host = normalized(host);
-    !host.is_empty() && hosts_for(g, CATALOG_CONSENT).contains(&host)
+/// Canonical HTTPS URL for custom-catalog consent keys: `https://<normalized_host>[:port]<path_and_query>`
+/// with default `:443` and `#fragment` stripped. None when not a valid `https://` URL or when
+/// userinfo / control chars are present.
+pub fn canonical_catalog_url(raw: &str) -> Option<String> {
+    let raw = raw.trim();
+    if raw.is_empty() || raw.len() > 2048 || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let (_, after_scheme) = raw.split_once("://")?;
+    let authority_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    if after_scheme[..authority_end].contains('@') {
+        return None;
+    }
+    let parts = crate::ai_policy::url_parts(raw)?;
+    if !parts.scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let target = crate::ai_transport::parse_url(raw).ok()?;
+    if !target.secure {
+        return None;
+    }
+    let host = if target.host.contains(':') { format!("[{}]", target.host) } else { target.host };
+    if target.port == 443 {
+        Some(format!("https://{host}{}", target.path))
+    } else {
+        Some(format!("https://{host}:{}{}", target.port, target.path))
+    }
+}
+
+/// Whether the person allowed catalog fetches from custom `url` (keyed by canonical URL so
+/// approving one path on a multi-tenant host never authorizes other paths on that host).
+pub fn catalog_consented(g: &Globals, url: &str) -> bool {
+    let Some(key) = canonical_catalog_url(url) else { return false };
+    match g.values().get(CATALOG_CONSENT) {
+        Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str()).filter_map(canonical_catalog_url).any(|entry| entry == key),
+        _ => false,
+    }
+}
+
+/// Number of entries in `CATALOG_CONSENT` (cheap cache-key helper).
+pub fn catalog_consent_count(g: &Globals) -> usize {
+    match g.values().get(CATALOG_CONSENT) {
+        Some(Value::Array(a)) => a.len(),
+        _ => 0,
+    }
 }
 
 /// Remembers `host` under `key`, once.
@@ -103,14 +144,26 @@ pub fn grant(g: &mut Globals, host: &str) {
     grant_for(g, CONSENT, host);
 }
 
-/// Remembers that the person allowed catalog fetches from custom `host`, once.
-pub fn grant_catalog(g: &mut Globals, host: &str) {
-    grant_for(g, CATALOG_CONSENT, host);
+/// Remembers that the person allowed catalog fetches from exact custom `url`, once.
+pub fn grant_catalog(g: &mut Globals, url: &str) {
+    let Some(key) = canonical_catalog_url(url) else { return };
+    let mut list = Vec::new();
+    if let Some(Value::Array(a)) = g.values().get(CATALOG_CONSENT) {
+        for entry in a.iter().filter_map(|v| v.as_str()).filter_map(canonical_catalog_url) {
+            if !list.contains(&entry) {
+                list.push(entry);
+            }
+        }
+    }
+    if !list.contains(&key) {
+        list.push(key);
+    }
+    g.set(CATALOG_CONSENT, Value::Array(list.into_iter().map(Value::String).collect()));
 }
 
-/// Whether any AI provider host or custom catalog host is currently allowed.
+/// Whether any AI provider host or custom catalog URL is currently allowed.
 pub fn any_consented(g: &Globals) -> bool {
-    !hosts_for(g, CONSENT).is_empty() || !hosts_for(g, CATALOG_CONSENT).is_empty()
+    !hosts_for(g, CONSENT).is_empty() || catalog_consent_count(g) > 0
 }
 
 /// Settings' "Forget Allowed Hosts": every host asks again.
@@ -322,15 +375,16 @@ mod tests {
         grant(&mut g, "localhost");
         assert_eq!(check(&g, cat, &Discovered::default()), needs("OpenAI", "api.openai.com"), "other hosts never let the endpoint's pass");
 
-        // Catalog consent is separate from AI chat consent and cleared by forget_all.
+        // Catalog consent is separate from AI chat consent, keyed by canonical URL, and cleared by forget_all.
         let mut g = open();
         assert!(!any_consented(&g));
-        grant_catalog(&mut g, "Models.Example.com.");
-        assert!(catalog_consented(&g, "models.example.com"));
+        grant_catalog(&mut g, "https://Models.Example.com./ai.json");
+        assert!(catalog_consented(&g, "https://models.example.com/ai.json"));
+        assert!(!catalog_consented(&g, "https://models.example.com/other.json"), "consent is scoped to exact canonical URL");
         assert!(!consented(&g, "models.example.com"), "catalog approval never authorizes AI chat requests");
         assert!(any_consented(&g));
         forget_all(&mut g);
-        assert!(!catalog_consented(&g, "models.example.com"));
+        assert!(!catalog_consented(&g, "https://models.example.com/ai.json"));
         assert!(!any_consented(&g));
     }
 

@@ -1022,16 +1022,20 @@ fn general(ui: &mut egui::Ui, g: &mut Globals, st: &mut State) -> bool {
                 let still_matches = on.rest
                     && matches!(
                         crate::ai_catalog_update::manual_check(g),
-                        Ok(crate::ai_catalog_update::ManualTarget::NeedsConsent { ref host, .. }) if *host == prompt.host
+                        Ok(crate::ai_catalog_update::ManualTarget::NeedsConsent { ref url, ref host })
+                            if *url == prompt.url && *host == prompt.host
                     );
                 if !still_matches {
                     st.catalog_consent_prompt = None;
                 } else {
                     ui.add_space(4.0);
-                    ui.label(format!("Custom catalog host {} is not yet approved. Allow Termurion to download AI model catalog updates from {}?", prompt.host, prompt.host));
+                    ui.add(egui::Label::new(format!(
+                        "Custom catalog URL {} is not yet approved. Allow Termurion to download AI model catalog updates from this URL?",
+                        prompt.url
+                    )).wrap());
                     ui.horizontal(|ui| {
-                        if ui.button(format!("Approve host {} and update", prompt.host)).clicked() {
-                            crate::ai_gate::grant_catalog(g, &prompt.host);
+                        if ui.button(format!("Approve {} and update", prompt.host)).clicked() {
+                            crate::ai_gate::grant_catalog(g, &prompt.url);
                             changed = true;
                             st.catalog_consent_prompt = None;
                             st.catalog_updating = true;
@@ -2693,7 +2697,7 @@ mod tests {
         assert!(st.pending.is_none());
         assert!(!st.busy());
 
-        // Render with the consent prompt open, then grant consent and verify busy() tracks updating.
+        // Render with the consent prompt open, then verify changing path clears prompt (TOCTOU guard).
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
             ..Default::default()
@@ -2704,8 +2708,18 @@ mod tests {
         out.textures_delta.clear();
         assert!(st.catalog_consent_prompt.is_some());
 
-        crate::ai_gate::grant_catalog(&mut g, "custom.catalog.example");
-        st.catalog_consent_prompt = None;
+        g.set(ai::CATALOG_URL, Value::String("https://custom.catalog.example/other.json".into()));
+        let input2 = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
+            ..Default::default()
+        };
+        let mut out2 = ctx.run_ui(input2, |ui| {
+            section(ui, &mut g, &mut st);
+        });
+        out2.textures_delta.clear();
+        assert!(st.catalog_consent_prompt.is_none(), "changing URL path must invalidate stale consent prompt");
+
+        crate::ai_gate::grant_catalog(&mut g, "https://custom.catalog.example/other.json");
         st.catalog_updating = true;
         assert!(st.busy());
     }

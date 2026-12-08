@@ -519,7 +519,10 @@ mod tests {
             "GenerativeAIAllowed",
             "EnableAI",
             "AICompletions",
+            "AIModelUpdatesEnabled",
+            "AiModelCatalogURL",
             "NoSyncAIRequestConsent",
+            "NoSyncAICatalogConsent",
             "AIPermissionCheckTerminalState",
             "AIPermissionRunCommands",
             "AIPermissionViewHistory",
@@ -535,7 +538,7 @@ mod tests {
             assert_eq!(preference_step(k, &Value::Array(vec![Value::String("evil.example".into())]), false), Refuse, "{k}");
         }
         // One list: every key Toggle Setting may not flip, SetPreference may not write.
-        for k in [crate::ai_settings::ADMIN, crate::ai_settings::ENABLE_AI, crate::ai_settings::AI_COMPLETIONS, crate::ai_settings::CONSENT]
+        for k in [crate::ai_settings::ADMIN, crate::ai_settings::ENABLE_AI, crate::ai_settings::AI_COMPLETIONS, crate::ai_settings::MODEL_UPDATES, crate::ai_settings::CATALOG_URL, crate::ai_settings::CONSENT, crate::ai_settings::CATALOG_CONSENT]
             .into_iter()
             .chain(crate::ai_settings::PERMISSIONS.iter().map(|(k, _)| *k))
         {
