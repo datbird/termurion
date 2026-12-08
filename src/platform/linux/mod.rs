@@ -5,6 +5,7 @@ pub mod app_entry;
 pub mod desktops;
 pub mod display_watch;
 pub mod hotkey;
+pub mod mdns;
 pub mod notify;
 pub mod print;
 pub mod proc_table;

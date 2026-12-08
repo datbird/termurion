@@ -381,7 +381,7 @@ impl<A: DnsSd> Drop for Requests<A> {
     }
 }
 
-// Discovery lives under platform (Windows browses with the DNS-SD API, Unix says Unsupported).
+// Discovery lives under platform (Windows DNS-SD, macOS dns_sd, Linux Avahi).
 pub use crate::platform::mdns::Browser;
 
 #[cfg(test)]

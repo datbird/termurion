@@ -9,6 +9,7 @@ pub mod hotkey;
 pub mod iterm2_prefs;
 pub mod keychain;
 pub mod key_claim;
+pub mod mdns;
 pub mod notify;
 pub mod print;
 pub mod proc_table;
