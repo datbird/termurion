@@ -9,6 +9,7 @@ pub mod iterm2_prefs;
 pub mod keychain;
 pub mod key_claim;
 pub mod notify;
+pub mod print;
 pub mod proc_table;
 pub mod quarantine;
 pub mod screen_lock;

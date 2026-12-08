@@ -1,4 +1,4 @@
-//! Shell > Print and Page Setup. Windows draws the page with GDI; Unix has no printing yet.
+//! Shell > Print and Page Setup. Windows draws with GDI; macOS uses AppKit; Linux writes PDF 1.4.
 
 #[cfg(unix)]
 use super::unix::print as imp;

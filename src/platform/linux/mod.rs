@@ -5,6 +5,7 @@ pub mod app_entry;
 pub mod display_watch;
 pub mod hotkey;
 pub mod notify;
+pub mod print;
 pub mod proc_table;
 pub mod quarantine;
 pub mod screen_lock;
