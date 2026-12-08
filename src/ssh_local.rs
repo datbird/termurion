@@ -225,12 +225,19 @@ pub fn finish_with(temp: &Path, final_path: &Path, host_url: &str, mark: &dyn Fn
         let gone = localfs::remove_file(&local).is_ok() || !localfs::exists(&local);
         return Err(if gone { FAILED_TO_QUARANTINE } else { NOT_REMOVED }.to_string());
     }
-    let to = localfs::judge_io(final_path).map_err(|e| e.to_string())?;
+    let to = match localfs::judge_io(final_path) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = localfs::remove_file(&local);
+            return Err(e.to_string());
+        }
+    };
     match localfs::rename(&local, &to) {
         Ok(()) => Ok(final_path.to_path_buf()),
         Err(e) => {
             let _ = localfs::remove_file(&local);
-            Err(format!("The download finished but couldn\u{2019}t be saved as \u{201c}{}\u{201d}: {e}", final_path.display()))
+            let shown = crate::inert_files::shown_name(&final_path.to_string_lossy());
+            Err(format!("The download finished but couldn\u{2019}t be saved as \u{201c}{shown}\u{201d}: {e}"))
         }
     }
 }
@@ -256,7 +263,13 @@ pub fn finish_no_replace(temp: &Path, final_path: &Path, host_url: &str, mark: &
         let gone = localfs::remove_file(&local).is_ok() || !localfs::exists(&local);
         return Err(failed(if gone { FAILED_TO_QUARANTINE } else { NOT_REMOVED }.to_string()));
     }
-    let to = localfs::judge_io(final_path).map_err(|e| failed(e.to_string()))?;
+    let to = match localfs::judge_io(final_path) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = localfs::remove_file(&local);
+            return Err(failed(e.to_string()));
+        }
+    };
     match localfs::rename_no_replace(&local, &to) {
         Ok(()) => Ok(final_path.to_path_buf()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(NoReplace::Taken),

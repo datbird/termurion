@@ -117,6 +117,8 @@ pub const MAX_INCLUDED_FILES: usize = 128;
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum directory entries inspected in a single wildcard glob segment.
 const MAX_GLOB_ENTRIES: usize = 4096;
+/// Maximum total filesystem entries/directories visited across a single recursive `Include` glob.
+const MAX_GLOB_VISITED: usize = 4096;
 /// Maximum length of a single pattern in `match_pattern_list` (OpenSSH 1023-byte buffer).
 const MAX_MATCH_PATTERN_LEN: usize = 1022;
 
@@ -200,7 +202,7 @@ impl SshConfigs {
     pub fn load_files(files: Vec<ConfigFile>, local: LocalSystem) -> SshConfigs {
         let mut sources = Vec::new();
         for f in files {
-            if let Some(text) = read_judged_config(&f.path, false) {
+            if let Some(text) = read_judged_config(&f.path) {
                 sources.push(ConfigSource { path: Some(f.path), is_user_config: f.is_user_config, text });
             }
         }
@@ -257,13 +259,13 @@ impl HostnameFinder for SshConfigs {
     }
 }
 
-fn read_judged_config(path: &Path, check_include_perms: bool) -> Option<String> {
+fn read_judged_config(path: &Path) -> Option<String> {
     let lp = crate::localfs::LocalPath::judge(path)?;
     let canon = crate::localfs::canonicalize(&lp)?;
-    let file = crate::localfs::open(&canon).ok()?;
-    if check_include_perms && !crate::localfs::is_safe_ssh_include(&file) {
+    if !crate::localfs::lstat(&canon).is_ok_and(|s| s.is_file && !s.is_reparse) {
         return None;
     }
+    let file = crate::localfs::open(&canon).ok()?;
     let mut bytes = Vec::new();
     file.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes).ok()?;
     if bytes.len() as u64 > MAX_CONFIG_BYTES {
@@ -503,57 +505,69 @@ fn eval_match_line(value: &str, state: &mut ResolveState, log: &mut Vec<String>)
     if tokens.is_empty() {
         return false;
     }
-    // Expand `crit=val` into `[crit, val]` so both `Match host=b` and `Match host b` parse uniformly.
-    let mut flat = Vec::with_capacity(tokens.len());
-    for tok in tokens {
-        if let Some((k, v)) = tok.split_once('=') {
-            flat.push(k.to_string());
-            if !v.is_empty() {
-                flat.push(v.to_string());
-            }
-        } else {
-            flat.push(tok);
-        }
-    }
 
     let mut idx = 0;
     let mut active = true;
     let mut saw_all = false;
     let mut criteria_count = 0usize;
+    let mut first_crit: Option<String> = None;
     let mut saw_exec = false;
 
-    while idx < flat.len() {
-        let raw_crit = &flat[idx];
+    while idx < tokens.len() {
+        let raw_tok = &tokens[idx];
         idx += 1;
+        // Split on `=` only for the criterion token (`Match host=b`), leaving arguments intact.
+        let (raw_crit, inline_arg) = match raw_tok.split_once('=') {
+            Some((k, v)) => (k, (!v.is_empty()).then_some(v.to_string())),
+            None => (raw_tok.as_str(), None),
+        };
         let (negated, crit_name) = match raw_crit.strip_prefix('!') {
             Some(c) => (true, c.to_ascii_lowercase()),
             None => (false, raw_crit.to_ascii_lowercase()),
         };
+        if first_crit.is_none() {
+            first_crit = Some(crit_name.clone());
+        }
         criteria_count += 1;
+        let next_arg = |idx: &mut usize| -> Option<String> {
+            if let Some(v) = inline_arg.clone() {
+                return Some(v);
+            }
+            if tokens.get(*idx).is_some_and(|t| t == "=") {
+                *idx += 1;
+            }
+            let val = tokens.get(*idx)?.clone();
+            *idx += 1;
+            Some(val)
+        };
         match crit_name.as_str() {
             "exec" => {
                 // STRICT SECURITY REFUSAL: Match exec (and !exec, and any compound Match containing exec)
                 // NEVER runs any external command and ALWAYS evaluates to non-matching.
                 saw_exec = true;
                 active = false;
-                if idx < flat.len() {
-                    idx += 1;
-                }
+                let _ = next_arg(&mut idx);
             }
             "all" => {
+                if inline_arg.is_some() {
+                    return false;
+                }
                 saw_all = true;
                 if negated {
                     active = false;
                 }
             }
             "canonical" => {
+                if inline_arg.is_some() {
+                    return false;
+                }
                 let matched = state.canonicalizing ^ negated;
                 if !matched {
                     active = false;
                 }
             }
             "final" => {
-                if negated {
+                if negated || inline_arg.is_some() {
                     return false;
                 }
                 state.needs_final_pass = true;
@@ -562,20 +576,19 @@ fn eval_match_line(value: &str, state: &mut ResolveState, log: &mut Vec<String>)
                 }
             }
             "host" | "originalhost" | "user" | "localuser" | "tagged" | "command" | "sessiontype" => {
-                let Some(arg) = flat.get(idx) else {
+                let Some(arg) = next_arg(&mut idx) else {
                     return false;
                 };
-                idx += 1;
                 let matched = match crit_name.as_str() {
-                    "host" => matches_list(state.effective_hostname(), arg, true) == ListMatch::Positive,
-                    "originalhost" => matches_list(&state.original_host, arg, true) == ListMatch::Positive,
-                    "user" => matches_list(state.effective_user(), arg, false) == ListMatch::Positive,
-                    "localuser" => matches_list(&state.local.local_user, arg, false) == ListMatch::Positive,
-                    "tagged" => matches_list(state.tag.as_deref().unwrap_or(""), arg, false) == ListMatch::Positive,
-                    "command" => matches_list(state.remote_command.as_deref().unwrap_or(""), arg, false) == ListMatch::Positive,
+                    "host" => matches_list(state.effective_hostname(), &arg, true) == ListMatch::Positive,
+                    "originalhost" => matches_list(&state.original_host, &arg, true) == ListMatch::Positive,
+                    "user" => matches_list(state.effective_user(), &arg, false) == ListMatch::Positive,
+                    "localuser" => matches_list(&state.local.local_user, &arg, false) == ListMatch::Positive,
+                    "tagged" => matches_list(state.tag.as_deref().unwrap_or(""), &arg, false) == ListMatch::Positive,
+                    "command" => matches_list(state.remote_command.as_deref().unwrap_or(""), &arg, false) == ListMatch::Positive,
                     "sessiontype" => {
                         let st = if state.remote_command.as_deref().is_some_and(|c| !c.is_empty()) { "exec" } else { "shell" };
-                        matches_list(st, arg, false) == ListMatch::Positive
+                        matches_list(st, &arg, false) == ListMatch::Positive
                     }
                     _ => false,
                 };
@@ -593,16 +606,21 @@ fn eval_match_line(value: &str, state: &mut ResolveState, log: &mut Vec<String>)
         return false;
     }
     if saw_all && criteria_count > 1 {
-        // `Match all` cannot be combined with other criteria (except `final all`, if criteria_count == 2 with final).
-        let is_final_all = criteria_count == 2 && flat.first().is_some_and(|t| t.eq_ignore_ascii_case("final"));
-        if !is_final_all {
+        // `Match all` may only follow `final` or `canonical` (`ssh_config(5)`).
+        let is_pass_all = criteria_count == 2
+            && first_crit.as_deref().is_some_and(|c| c == "final" || c == "canonical");
+        if !is_pass_all {
             return false;
         }
     }
     active
 }
 
-fn expand_dollar_and_percent(input: &str, state: &ResolveState, allow_dollar: bool, allow_percent: bool) -> Result<String, String> {
+fn has_unsafe_include_token_chars(val: &str) -> bool {
+    val.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?'))
+}
+
+fn expand_dollar_and_percent(input: &str, state: &ResolveState, allow_dollar: bool, allow_percent: bool, for_include: bool) -> Result<String, String> {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -629,9 +647,18 @@ fn expand_dollar_and_percent(input: &str, state: &ResolveState, allow_dollar: bo
             };
             match tok {
                 '%' => out.push('%'),
-                'h' => out.push_str(state.effective_hostname()),
-                'n' => out.push_str(&state.original_host),
-                'r' => out.push_str(state.effective_user()),
+                'h' | 'n' | 'r' => {
+                    let val = match tok {
+                        'h' => state.effective_hostname(),
+                        'n' => &state.original_host,
+                        'r' => state.effective_user(),
+                        _ => unreachable!(),
+                    };
+                    if for_include && has_unsafe_include_token_chars(val) {
+                        return Err(format!("bad include path: unsafe character in %{tok} expansion"));
+                    }
+                    out.push_str(val);
+                }
                 'u' => out.push_str(&state.local.local_user),
                 'p' => out.push_str(&state.effective_port().to_string()),
                 'l' => out.push_str(&state.local.local_hostname),
@@ -657,9 +684,19 @@ fn has_glob_meta(s: &str) -> bool {
     s.contains('*') || s.contains('?')
 }
 
-/// Expands `pattern` strictly through `localfs` (never touching network shares or unjudged links).
-fn localfs_glob(pattern: &Path) -> Vec<crate::localfs::LocalPath> {
+struct GlobBudget {
+    max_matches: usize,
+    visited: usize,
+    hit_match_cap: bool,
+}
+
+/// Expands `pattern` strictly through `localfs` (never touching network shares or unjudged links),
+/// bounded by both remaining include-file budget and total visited entries.
+fn localfs_glob(pattern: &Path, budget: &mut GlobBudget) -> Vec<crate::localfs::LocalPath> {
     use std::path::Component;
+    if budget.max_matches == 0 {
+        return Vec::new();
+    }
     let mut prefix = PathBuf::new();
     let mut rest: Vec<String> = Vec::new();
     let mut seen_meta = false;
@@ -697,22 +734,37 @@ fn localfs_glob(pattern: &Path) -> Vec<crate::localfs::LocalPath> {
         return Vec::new();
     };
     let mut out = Vec::new();
-    glob_walk(base, &rest, 0, &mut out);
+    glob_walk(base, &rest, 0, budget, &mut out);
     out
 }
 
-fn glob_walk(dir: crate::localfs::LocalPath, segs: &[String], depth: usize, out: &mut Vec<crate::localfs::LocalPath>) {
-    if depth >= segs.len() || depth >= 32 {
+fn glob_walk(
+    dir: crate::localfs::LocalPath,
+    segs: &[String],
+    depth: usize,
+    budget: &mut GlobBudget,
+    out: &mut Vec<crate::localfs::LocalPath>,
+) {
+    if depth >= segs.len() || depth >= 32 || budget.visited >= MAX_GLOB_VISITED {
         return;
     }
+    if out.len() >= budget.max_matches {
+        budget.hit_match_cap = true;
+        return;
+    }
+    budget.visited += 1;
     let seg = &segs[depth];
     let is_last = depth + 1 == segs.len();
     if !has_glob_meta(seg) {
         let Some(child) = dir.child(seg) else { return };
         if is_last {
+            if out.len() >= budget.max_matches {
+                budget.hit_match_cap = true;
+                return;
+            }
             out.push(child);
         } else if crate::localfs::is_dir(&child) {
-            glob_walk(child, segs, depth + 1, out);
+            glob_walk(child, segs, depth + 1, budget, out);
         }
         return;
     }
@@ -723,6 +775,10 @@ fn glob_walk(dir: crate::localfs::LocalPath, segs: &[String], depth: usize, out:
     let pat_chars: Vec<char> = seg.chars().collect();
     let match_dot = seg.starts_with('.');
     for e in entries {
+        if budget.visited >= MAX_GLOB_VISITED {
+            return;
+        }
+        budget.visited += 1;
         let name = e.name.to_string_lossy();
         if !match_dot && name.starts_with('.') {
             continue;
@@ -733,9 +789,16 @@ fn glob_walk(dir: crate::localfs::LocalPath, segs: &[String], depth: usize, out:
         }
         let Some(local) = e.local() else { continue };
         if is_last {
+            if out.len() >= budget.max_matches {
+                budget.hit_match_cap = true;
+                return;
+            }
             out.push(local);
         } else if crate::localfs::is_dir(&local) {
-            glob_walk(local, segs, depth + 1, out);
+            glob_walk(local, segs, depth + 1, budget, out);
+            if budget.hit_match_cap || budget.visited >= MAX_GLOB_VISITED {
+                return;
+            }
         }
     }
 }
@@ -748,7 +811,15 @@ fn process_include(
     active_stack: &mut Vec<PathBuf>,
     log: &mut Vec<String>,
 ) {
-    let expanded = match expand_dollar_and_percent(pattern_raw, state, true, true) {
+    if depth >= MAX_INCLUDE_DEPTH {
+        log.push("too many nested includes".to_string());
+        return;
+    }
+    if state.included_count >= MAX_INCLUDED_FILES {
+        log.push("too many included ssh_config files".to_string());
+        return;
+    }
+    let expanded = match expand_dollar_and_percent(pattern_raw, state, true, true, true) {
         Ok(s) => s,
         Err(e) => {
             log.push(e);
@@ -794,14 +865,15 @@ fn process_include(
         return;
     }
 
-    let matches = localfs_glob(&full_path);
+    let mut budget = GlobBudget {
+        max_matches: MAX_INCLUDED_FILES - state.included_count,
+        visited: 0,
+        hit_match_cap: false,
+    };
+    let matches = localfs_glob(&full_path, &mut budget);
     for lp in matches {
         if state.included_count >= MAX_INCLUDED_FILES {
             log.push("too many included ssh_config files".to_string());
-            return;
-        }
-        if depth >= MAX_INCLUDE_DEPTH {
-            log.push("too many nested includes".to_string());
             return;
         }
         let Some(canon) = crate::localfs::canonicalize(&lp) else {
@@ -815,6 +887,9 @@ fn process_include(
         }
         if active_stack.iter().any(|p| p == canon.path()) {
             log.push("too many nested includes".to_string());
+            continue;
+        }
+        if !crate::localfs::lstat(&canon).is_ok_and(|s| s.is_file && !s.is_reparse) {
             continue;
         }
         let Ok(file) = crate::localfs::open(&canon) else {
@@ -835,6 +910,9 @@ fn process_include(
         eval_lines(&text, is_user_config, depth + 1, state, active_stack, log);
         active_stack.pop();
         state.applies = saved_applies;
+    }
+    if budget.hit_match_cap {
+        log.push("too many included ssh_config files".to_string());
     }
 }
 
@@ -900,7 +978,7 @@ fn eval_lines(
                 let Some(raw) = args.first().filter(|v| !v.is_empty()) else {
                     continue;
                 };
-                if let Ok(expanded) = expand_dollar_and_percent(raw, state, false, true)
+                if let Ok(expanded) = expand_dollar_and_percent(raw, state, false, true, false)
                     && !expanded.is_empty()
                 {
                     // ssh lowercases hostnames unless it is an IPv6 address (contains ':').
@@ -937,7 +1015,7 @@ fn eval_lines(
                     } else {
                         raw.clone()
                     };
-                    if let Ok(expanded) = expand_dollar_and_percent(&with_tilde, state, false, true)
+                    if let Ok(expanded) = expand_dollar_and_percent(&with_tilde, state, false, true, false)
                         && !state.resolved.identity_files.contains(&expanded)
                     {
                         state.resolved.identity_files.push(expanded);
@@ -1063,25 +1141,27 @@ impl Identity {
         let ports: [u16; 2] = [self.port, 22];
         for username in &users {
             for &port in &ports {
-                let template = Identity {
-                    host: self.host.clone(),
-                    hostname: MARKER.to_string(),
-                    username: username.clone(),
-                    port,
-                }
-                .compact(local_user);
-                let Some((prefix, suffix)) = template.split_once(MARKER) else {
-                    continue;
-                };
-                if identifier.len() <= prefix.len() + suffix.len() {
-                    continue;
-                }
-                if !identifier.starts_with(prefix) || !identifier.ends_with(suffix) {
-                    continue;
-                }
-                let mid = &identifier[prefix.len()..identifier.len() - suffix.len()];
-                if mid.eq_ignore_ascii_case(&self.hostname) || mid.eq_ignore_ascii_case(&self.host) {
-                    return true;
+                for &compact_local in &[local_user, ""] {
+                    let template = Identity {
+                        host: self.host.clone(),
+                        hostname: MARKER.to_string(),
+                        username: username.clone(),
+                        port,
+                    }
+                    .compact(compact_local);
+                    let Some((prefix, suffix)) = template.split_once(MARKER) else {
+                        continue;
+                    };
+                    if identifier.len() <= prefix.len() + suffix.len() {
+                        continue;
+                    }
+                    if !identifier.starts_with(prefix) || !identifier.ends_with(suffix) {
+                        continue;
+                    }
+                    let mid = &identifier[prefix.len()..identifier.len() - suffix.len()];
+                    if mid.eq_ignore_ascii_case(&self.hostname) || mid.eq_ignore_ascii_case(&self.host) {
+                        return true;
+                    }
                 }
             }
         }
@@ -1111,7 +1191,7 @@ impl Identity {
 /// ParsedSSHArguments (`PSA:10-192`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ParsedArgs {
-    /// The destination as given (for an ssh:// URL, the whole URL, surprise 8).
+    /// The destination host as given (with any `user@` prefix and `ssh://` scheme/port stripped).
     pub host: String,
     pub hostname: String,
     pub username: Option<String>,
@@ -1596,9 +1676,23 @@ mod tests {
         assert_eq!(r.identity_files, vec!["/k/pass1", "/k/orig", "/k/pass2"]);
 
         write_cfg(&user_cfg, "Match user a*,!ab\n  Port 9999\nMatch all\n  Port 2200\n");
-        let cfg = SshConfigs::load_files(vec![ConfigFile { path: user_cfg, is_user_config: true }], local);
+        let cfg = SshConfigs::load_files(vec![ConfigFile { path: user_cfg.clone(), is_user_config: true }], local.clone());
         assert_eq!(cfg.resolve_with_log("web", Some("alice"), None, None).0.port, Some(9999));
         assert_eq!(cfg.resolve_with_log("web", Some("ab"), None, None).0.port, Some(2200));
+
+        // Spaced `Match host = b`, `=` inside argument values (`Match command foo=bar`), and `Match canonical all`.
+        write_cfg(
+            &user_cfg,
+            "CanonicalizeHostname yes\n\
+             Host web\n  HostName web.example.com\n\
+             Match host = web.example.com command foo=bar\n  Port 2277\n\
+             Match canonical all\n  User canonall\n",
+        );
+        let cfg = SshConfigs::load_files(vec![ConfigFile { path: user_cfg, is_user_config: true }], local);
+        let (r_eq, _) = cfg.resolve_with_log("web", None, None, Some("foo=bar"));
+        assert_eq!((r_eq.port, r_eq.user.as_deref()), (Some(2277), Some("canonall")));
+        let (r_miss, _) = cfg.resolve_with_log("web", None, None, Some("foo=baz"));
+        assert_eq!((r_miss.port, r_miss.user.as_deref()), (None, Some("canonall")));
     }
 
     #[test]
@@ -1667,10 +1761,33 @@ mod tests {
             write_cfg(&home.join(format!(".ssh/d{i}.conf")), &next);
         }
         write_cfg(&user_cfg, "Include d0.conf\n");
-        let cfg = SshConfigs::load_files(vec![ConfigFile { path: user_cfg, is_user_config: true }], local);
+        let cfg = SshConfigs::load_files(vec![ConfigFile { path: user_cfg.clone(), is_user_config: true }], local.clone());
         let (r, msgs) = cfg.resolve_with_log("deep", None, None, None);
         assert_eq!(r.user, None, "depth > MAX_INCLUDE_DEPTH must be refused");
         assert!(msgs.iter().any(|m| m.contains("too many nested includes")), "{msgs:?}");
+
+        // Hostile %h, %n, %r expansions with path separators or glob wildcards are rejected in Include.
+        write_cfg(&home.join(".ssh/sub/trap.conf"), "Host *\n  User trapped\n");
+        write_cfg(&user_cfg, "Include hosts/%n.conf\nInclude hosts/%h.conf\nInclude hosts/%r.conf\n");
+        let cfg = SshConfigs::load_files(vec![ConfigFile { path: user_cfg.clone(), is_user_config: true }], local.clone());
+        for bad_host in ["../sub/trap", "a\\b", "c:d", "a*b", "a?b"] {
+            let (r_bad, msgs_bad) = cfg.resolve_with_log(bad_host, Some("gooduser"), None, None);
+            assert_eq!(r_bad.user, None, "unsafe host token {bad_host} must be rejected");
+            assert!(msgs_bad.iter().any(|m| m.contains("bad include path")), "{bad_host}: {msgs_bad:?}");
+        }
+        let (r_bad_u, msgs_u) = cfg.resolve_with_log("goodhost", Some("../*"), None, None);
+        assert_eq!(r_bad_u.user, None);
+        assert!(msgs_u.iter().any(|m| m.contains("bad include path")), "{msgs_u:?}");
+
+        // Recursive glob traversal is bounded by MAX_INCLUDED_FILES (128).
+        for i in 0..=140 {
+            write_cfg(&home.join(format!(".ssh/many/d{i:03}/leaf.conf")), &format!("Host target{i}\n  Port {}\n", 3000 + i));
+        }
+        write_cfg(&user_cfg, "Include many/*/leaf.conf\n");
+        let cfg = SshConfigs::load_files(vec![ConfigFile { path: user_cfg, is_user_config: true }], local);
+        let (r_cap, msgs_cap) = cfg.resolve_with_log("target135", None, None, None);
+        assert_eq!(r_cap.port, None, "files past MAX_INCLUDED_FILES must not be included");
+        assert!(msgs_cap.iter().any(|m| m.contains("too many included ssh_config files")), "{msgs_cap:?}");
     }
 
     #[test]
@@ -1695,5 +1812,10 @@ mod tests {
         // Config User applies when neither `-l` nor `user@` is given.
         let e = parse("prod", BOOLS, &cfg);
         assert_eq!((e.host.as_str(), e.hostname.as_str(), e.username.as_deref(), e.port), ("prod", "prod.internal", Some("cfguser"), 2222));
+
+        // Pre-fix `localuser@host` grants match resolved identity even when user == local_user.
+        let id_local = Identity { host: "devbox".into(), hostname: "devbox.internal".into(), username: Some("local".into()), port: 2222 };
+        assert!(id_local.may_have_had_string_identifier("local@devbox", "local"));
+        assert!(id_local.may_have_had_string_identifier("local@devbox.internal port 2222", "local"));
     }
 }

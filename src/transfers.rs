@@ -270,11 +270,13 @@ impl Transfer {
 /// A terminal download (`TerminalFile.m`): named by its local path once there is one,
 /// else the suggested filename, else "Unnamed file" (`610a5b4ad`).
 pub fn terminal_download(sent_name: Option<&str>, local_path: Option<PathBuf>) -> Transfer {
+    let clean = |s: &str| crate::inert_files::shown_name(s);
     let name = local_path
         .as_ref()
         .and_then(|p| p.file_name())
-        .map(|n| n.to_string_lossy().into_owned())
-        .or_else(|| sent_name.filter(|s| !s.is_empty()).map(str::to_string))
+        .map(|n| clean(&n.to_string_lossy()))
+        .filter(|n| !n.is_empty())
+        .or_else(|| sent_name.map(clean).filter(|s| !s.is_empty()))
         .unwrap_or_else(|| UNNAMED_FILE.to_string());
     let destination = local_path.as_ref().map(|p| p.display().to_string());
     Transfer {
@@ -685,5 +687,11 @@ mod tests {
         let f_t = ts.get(folder).unwrap();
         assert_eq!(f_t.message(), MSG_FINISHED_INCOMPLETE);
         assert!(f_t.info().contains("Status: Finished. \u{201c}secret\u{201d} couldn\u{2019}t be read and was left out."));
+
+        // Bidi/control characters in sent_name or local_path filename are sanitized; pure-control names fall back to Unnamed file.
+        let dirty = terminal_download(Some("evil\u{202e}txt\n\x1b[31m"), None);
+        assert!(!dirty.short_name.contains('\u{202e}') && !dirty.short_name.contains('\n') && !dirty.short_name.contains('\x1b'));
+        let only_ctrl = terminal_download(Some("\x07\u{202e}\n"), None);
+        assert_eq!(only_ctrl.short_name, UNNAMED_FILE);
     }
 }

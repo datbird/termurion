@@ -241,9 +241,9 @@ impl Transfers {
         (id, out)
     }
 
-    /// Alt-drop: `data` goes to `dest` over the conductor (`FT:348-418`): a hidden temp is
-    /// created, appended in 1024-byte chunks, a free name is probed with `stat` and the temp
-    /// moves there. Any failure removes the temp. No slot: uploads are not queued.
+    /// Alt-drop: `data` goes to `dest` over the conductor (`FT:348-418`, `120de33b4`): a hidden
+    /// temp is created, appended in `UPLOAD_CHUNK` (16 KiB) chunks, a free name is probed with
+    /// `stat`, and the temp moves there. Any failure removes the temp. No slot: uploads are not queued.
     pub fn upload(&mut self, pane: PaneId, dest: &str, data: Vec<u8>, uuid: &str) -> (JobId, Vec<Action>) {
         let id = self.next_job;
         self.next_job += 1;
@@ -652,6 +652,9 @@ impl Transfers {
                 return Flow::End(Ok(if j.zip.is_some() { Outcome::ZipOfFolder } else { Outcome::File }));
             }
             self.issue_stream(id, j, &mut c, out);
+        }
+        if c.exhausted && c.pending.is_empty() {
+            return Flow::End(Ok(if j.zip.is_some() { Outcome::ZipOfFolder } else { Outcome::File }));
         }
         j.state = State::Stream(c);
         Flow::Keep
@@ -1405,6 +1408,24 @@ mod tests {
         assert_eq!(err2, crate::ssh_local::FAILED_TO_QUARANTINE);
         assert!(!temp2.exists(), "temp file must be removed when quarantine fails");
         assert!(!ok_dest.exists());
+
+        // finish_with / finish_no_replace also remove temp when judge_io(final_path) fails, and sanitize final_path in error text.
+        let temp3 = td.join(crate::ssh_local::temp_name("TEST3"));
+        std::fs::write(&temp3, b"partial").unwrap();
+        assert!(crate::ssh_local::finish_with(&temp3, std::path::Path::new("relative.bin"), "ssh://h/f", &|_, _| Ok(())).is_err());
+        assert!(!temp3.exists(), "temp file must be removed when final_path fails judge_io");
+
+        let temp4 = td.join(crate::ssh_local::temp_name("TEST4"));
+        std::fs::write(&temp4, b"partial").unwrap();
+        assert!(matches!(crate::ssh_local::finish_no_replace(&temp4, std::path::Path::new("relative.bin"), "ssh://h/f", &|_, _| Ok(())), Err(crate::ssh_local::NoReplace::Failed(_))));
+        assert!(!temp4.exists(), "temp file must be removed by finish_no_replace when final_path fails judge_io");
+
+        let temp5 = td.join(crate::ssh_local::temp_name("TEST5"));
+        std::fs::write(&temp5, b"partial").unwrap();
+        let dirty_dest = td.join("nonexistent_dir").join("evil\u{202e}txt\n");
+        let err5 = crate::ssh_local::finish_with(&temp5, &dirty_dest, "ssh://h/evil", &|_, _| Ok(())).unwrap_err();
+        assert!(!err5.contains('\u{202e}') && !err5.contains('\n'), "{err5:?}");
+        assert!(!temp5.exists());
     }
 
     #[test]

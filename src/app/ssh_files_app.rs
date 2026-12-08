@@ -602,7 +602,13 @@ impl App {
     fn ssh_land_file(&mut self, job: u64) {
         let Some(l) = self.ssh_locals.remove(&job) else { return };
         let Place::Temp { temp, dest, batch } = &l.place else { return };
-        let result = super::ssh_panel_app::clear_earlier(dest).map_err(|e| e.to_string()).and_then(|()| local::finish(temp, dest, &l.url()));
+        let result = match super::ssh_panel_app::clear_earlier(dest) {
+            Ok(()) => local::finish(temp, dest, &l.url()),
+            Err(e) => {
+                let _ = crate::localfs::judge_io(temp).and_then(|t| crate::localfs::remove_file(&t));
+                Err(e.to_string())
+            }
+        };
         if let Err(why) = &result {
             Self::ssh_note_unremoved(why, temp);
         }
