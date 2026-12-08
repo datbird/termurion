@@ -1,32 +1,9 @@
-//! Virtual desktops are the Windows shell's; on Unix there is no manager, which the app reads as
-//! "the session has no desktop shell" and turns the desktop features off.
+//! Unix virtual desktops / Spaces dispatch: EWMH on X11 (explicit refusal on Wayland) on
+//! Linux, public AppKit (`isOnActiveSpace` and `CanJoinAllSpaces`) on macOS.
 
-use crate::desktops::DesktopId;
+#[cfg(target_os = "macos")]
+use super::super::macos::desktops as imp;
+#[cfg(not(target_os = "macos"))]
+use super::super::linux::desktops as imp;
 
-pub struct Manager;
-
-impl Manager {
-    pub fn new() -> Option<Manager> {
-        None
-    }
-
-    pub fn window_desktop(&self, _hwnd: isize) -> Option<DesktopId> {
-        None
-    }
-
-    pub fn on_current(&self, _hwnd: isize) -> Option<bool> {
-        None
-    }
-
-    pub fn move_window(&self, _hwnd: isize, _id: DesktopId) -> Result<(), String> {
-        Err(crate::platform::Unsupported { feature: "Virtual desktops", plural: true }.to_string())
-    }
-
-    pub fn list(&self) -> Vec<DesktopId> {
-        Vec::new()
-    }
-
-    pub fn current(&self) -> Option<DesktopId> {
-        None
-    }
-}
+pub use imp::Manager;

@@ -18,6 +18,16 @@ impl App {
         self.desktops.as_ref()
     }
 
+    /// Cross-OS window handle for virtual desktops / Spaces: HWND on Windows,
+    /// X11 window ID on Linux, NSView on macOS.
+    pub(super) fn desktop_handle(&self) -> Option<isize> {
+        self.hwnd().or_else(|| self.view())
+    }
+
+    pub(super) fn window_desktop_handle(window: &winit::window::Window) -> Option<isize> {
+        super::menu::hwnd_of(window).or_else(|| crate::platform::window::view_of(window))
+    }
+
     /// Restore windows to same desktops: a window restored at launch moves to the desktop its
     /// saved table names, when the setting is on and that desktop still exists. A failure is a
     /// log line only.
@@ -26,16 +36,19 @@ impl App {
             return;
         }
         let Some(saved) = crate::desktops::saved(saved_window) else { return };
-        let Some(hwnd) = self.hwnd() else { return };
+        let Some(handle) = self.desktop_handle() else { return };
         let Some(m) = self.desktops() else { return };
+        if !m.supports_per_space_restore() {
+            return;
+        }
         let Some(target) = crate::desktops::restore_target(Some(saved), &m.list()) else { return };
-        if let Err(e) = m.move_window(hwnd, target) {
+        if let Err(e) = m.move_window(handle, target) {
             eprintln!("could not move the window to its saved desktop: {e}");
             return;
         }
         let elsewhere = crate::desktops::landed_elsewhere(target, m.current());
         if elsewhere {
-            self.spaces_notice(hwnd);
+            self.spaces_notice(handle);
         }
     }
 
@@ -91,8 +104,19 @@ impl App {
         match space_target(space, &list) {
             Target::Current => {}
             Target::All => {
-                self.win_follow_desktop = true;
-                self.follow_now();
+                let uses_native = self.desktops.as_ref().is_some_and(|m| m.uses_native_all_spaces());
+                let supports_restore = self.desktops.as_ref().is_some_and(|m| m.supports_per_space_restore());
+                if uses_native || !supports_restore {
+                    if let Some(handle) = self.desktop_handle()
+                        && let Some(m) = self.desktops.as_ref()
+                        && let Err(e) = m.pin_all_spaces(handle, true)
+                    {
+                        eprintln!("could not pin window to all spaces: {e}");
+                    }
+                } else {
+                    self.win_follow_desktop = true;
+                    self.follow_now();
+                }
             }
             Target::Desktop(id) => {
                 // iTerm2 switches spaces only for windows the session launcher opens; a hotkey
@@ -100,8 +124,8 @@ impl App {
                 if self.hotkey.is_some() {
                     return;
                 }
-                let Some(hwnd) = self.hwnd() else { return };
-                let moved = self.desktops.as_ref().is_some_and(|m| match m.move_window(hwnd, id) {
+                let Some(handle) = self.desktop_handle() else { return };
+                let moved = self.desktops.as_ref().is_some_and(|m| match m.move_window(handle, id) {
                     Ok(()) => true,
                     Err(e) => {
                         eprintln!("could not move the new window to desktop {space}: {e}");
@@ -112,10 +136,19 @@ impl App {
                     if let Some(w) = self.current_window() {
                         self.focus_terminal_window(w);
                     }
-                    self.switch_recheck = Some((hwnd, space, Instant::now() + crate::desktops::SWITCH_RECHECK));
+                    self.switch_recheck = Some((handle, space, Instant::now() + crate::desktops::SWITCH_RECHECK));
                 }
             }
             Target::Missing(n) => {
+                if !self.desktops.as_ref().is_some_and(|m| m.supports_per_space_restore()) {
+                    if !std::mem::replace(&mut self.space_complained, true)
+                        && let Some(m) = self.desktops.as_ref()
+                        && let Err(e) = m.move_window(self.desktop_handle().unwrap_or(0), crate::desktops::from_x11_index(n as u32))
+                    {
+                        eprintln!("could not move the new window to space {n}: {e}");
+                    }
+                    return;
+                }
                 if !std::mem::replace(&mut self.space_complained, true) {
                     let _ = self.show_notification(&crate::desktops::cant_switch(n), crate::desktops::CANT_SWITCH_FIX, false);
                 }
@@ -125,9 +158,9 @@ impl App {
 
     /// Moves the current window to the current desktop when it is on another (no activation).
     pub(super) fn follow_now(&mut self) {
-        let Some(hwnd) = self.hwnd() else { return };
+        let Some(handle) = self.desktop_handle() else { return };
         let Some(m) = self.desktops() else { return };
-        Self::follow(m, hwnd);
+        Self::follow(m, handle);
     }
 
     fn follow(m: &crate::desktops::win::Manager, hwnd: isize) {
@@ -166,11 +199,11 @@ impl App {
         let visible = |g: &Gpu| g.window.is_visible() != Some(false);
         let mut hwnds: Vec<isize> = Vec::new();
         if self.win_follow_desktop {
-            hwnds.extend(self.gpu.as_ref().filter(|g| visible(g)).and_then(|g| super::menu::hwnd_of(&g.window)));
+            hwnds.extend(self.gpu.as_ref().filter(|g| visible(g)).and_then(|g| Self::window_desktop_handle(&g.window)));
         }
         for (_, s) in self.windows.parked() {
             if s.win_follow_desktop {
-                hwnds.extend(s.gpu.as_ref().filter(|g| visible(g)).and_then(|g| super::menu::hwnd_of(&g.window)));
+                hwnds.extend(s.gpu.as_ref().filter(|g| visible(g)).and_then(|g| Self::window_desktop_handle(&g.window)));
             }
         }
         if hwnds.is_empty() {
@@ -204,5 +237,19 @@ mod tests {
         let alerts = include_str!("scripts_alerts.rs");
         let arm = &alerts[alerts.find("Then::SpacesRestored =>").unwrap()..];
         assert!(arm[..arm.find("Then::ExcludeFromTaskbar").unwrap()].contains("self.spaces_moved.clear()"));
+    }
+
+    #[test]
+    fn desktop_callers_use_cross_os_handle_and_respect_capabilities() {
+        let src = include_str!("desktops_ui.rs").split("#[cfg(test)]").next().unwrap();
+        assert!(src.contains("fn desktop_handle("));
+        assert!(src.contains("self.hwnd().or_else(|| self.view())"));
+        assert_eq!(src.matches("self.hwnd()").count(), 1, "desktops_ui callers must use self.desktop_handle(), not self.hwnd()");
+        assert!(!src.contains("super::menu::hwnd_of(&g.window)"), "follow_tick must use window_desktop_handle");
+        assert!(src.contains("m.supports_per_space_restore()"));
+        assert!(src.contains("m.uses_native_all_spaces()"));
+        assert!(src.contains("m.pin_all_spaces(handle, true)"));
+        let arrange = include_str!("arrange_ui.rs");
+        assert!(arrange.contains("self.desktop_handle()"));
     }
 }

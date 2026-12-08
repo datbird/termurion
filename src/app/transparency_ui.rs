@@ -305,7 +305,8 @@ impl App {
         let size: PhysicalSize<u32> = if restore_frame { PhysicalSize::new((pr - pl).max(1) as u32, (pb - pt).max(1) as u32) } else { old.inner_size() };
         // The old window's desktop (None for a cloaked hotkey window or a session without a shell): the
         // new window is created on the current desktop and moved there before it shows.
-        let old_desktop = old_hwnd.and_then(|h| self.desktops().and_then(|m| m.window_desktop(h)));
+        let old_desktop = Self::window_desktop_handle(&old)
+            .and_then(|h| self.desktops().filter(|m| m.supports_per_space_restore()).and_then(|m| m.window_desktop(h)));
         let hotkey_shown = self.hotkey.as_ref().map(|h| h.shown);
         let look = crate::presence::with_accessory(crate::presence::window_look(self.ui_element_now, hotkey_shown, self.globals.bool(crate::presence::EXCLUDED_FROM_CYCLING_KEY)), self.win_style == crate::frames::ACCESSORY);
         let mut attrs = crate::platform::window::attributes()
@@ -377,8 +378,9 @@ impl App {
             window.set_maximized(true);
         }
         // Before the window shows, so it never appears on the wrong desktop (P18b: our own window).
-        if let (Some(id), Some(h)) = (old_desktop, menu::hwnd_of(&window))
+        if let (Some(id), Some(h)) = (old_desktop, Self::window_desktop_handle(&window))
             && let Some(m) = self.desktops()
+                && m.supports_per_space_restore()
                 && let Err(e) = m.move_window(h, id) {
                     eprintln!("transparency: could not move the new window to its desktop: {e}");
                 }

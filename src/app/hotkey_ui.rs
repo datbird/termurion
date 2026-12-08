@@ -330,18 +330,34 @@ impl App {
         let prefs = self.store.get(&guid).map(Prefs::from_profile);
         let floats = prefs.as_ref().is_some_and(|p| p.floats);
         let animates = prefs.as_ref().is_some_and(|p| p.animates);
+        let follows_space = self.store.get(&guid).is_some_and(|p| crate::desktops::follows(p.int("Space")));
+        let native_all = self.desktops().is_some_and(|m| m.uses_native_all_spaces());
         // Placed while cloaked, so nothing flashes at the old place.
         crate::platform::hotkey::cloak(hwnd, true);
-        // macOS: it opens on the Space the person is on.
-        crate::platform::hotkey::join_active_space(hwnd);
+        if native_all {
+            if let Some(m) = self.desktops()
+                && let Err(e) = m.pin_all_spaces(hwnd, follows_space)
+            {
+                eprintln!("could not update hotkey window space pinning: {e}");
+            }
+            if !follows_space {
+                crate::platform::hotkey::join_active_space(hwnd);
+            }
+            self.win_follow_desktop = false;
+        } else {
+            // Opens on the Space the person is on before showing.
+            crate::platform::hotkey::join_active_space(hwnd);
+        }
         let Some(g) = &self.gpu else { return };
         g.show_window(true);
         g.minimize_window(false);
-        // A hotkey window shows on the desktop the person is on (iTerm2 opens it in the active
-        // space; its Space only matters for All Desktops). It keeps following only while the
-        // profile's Space is All Desktops; the saved state does not carry the flag.
-        self.win_follow_desktop = self.store.get(&guid).is_some_and(|p| crate::desktops::follows(p.int("Space")));
-        self.follow_now();
+        if !native_all {
+            // A hotkey window shows on the desktop the person is on (iTerm2 opens it in the active
+            // space; its Space only matters for All Desktops). It keeps following only while the
+            // profile's Space is All Desktops; the saved state does not carry the flag.
+            self.win_follow_desktop = follows_space;
+            self.follow_now();
+        }
         let Some(g) = &self.gpu else { return };
         g.window.set_window_level(if floats { winit::window::WindowLevel::AlwaysOnTop } else { winit::window::WindowLevel::Normal });
         // The profile's Screen: the window shows on that monitor, in its style's frame there.

@@ -446,7 +446,13 @@ impl App {
         let mut out = Vec::new();
         for id in ids {
             if self.enter(id) {
-                let desktop = if state && self.globals.bool(crate::desktops::RESTORE_KEY) { self.hwnd().and_then(|h| self.desktops().and_then(|m| m.window_desktop(h))) } else { None };
+                let desktop = if state && self.globals.bool(crate::desktops::RESTORE_KEY) {
+                    self.desktop_handle().and_then(|h| {
+                        self.desktops().filter(|m| m.supports_per_space_restore()).and_then(|m| m.window_desktop(h))
+                    })
+                } else {
+                    None
+                };
                 if let Some(mut w) = self.snapshot_window(contents) {
                     crate::desktops::stamp(&mut w, desktop);
                     out.push(w);

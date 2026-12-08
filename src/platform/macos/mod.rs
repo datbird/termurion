@@ -3,6 +3,7 @@
 pub mod alias;
 pub mod app_events;
 pub mod chrome;
+pub mod desktops;
 pub mod display_watch;
 pub mod hotkey;
 pub mod iterm2_prefs;

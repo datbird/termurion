@@ -3,8 +3,26 @@
 
 use toml::Value;
 
-/// A desktop's id: the GUID's canonical value (Data1 in the top 32 bits).
+/// A desktop's id: the GUID's canonical value (Data1 in the top 32 bits) on Windows, or an
+/// encoded X11 desktop index (`from_x11_index`).
 pub type DesktopId = u128;
+
+/// High 96-bit non-zero prefix for X11 desktop index encoding inside `DesktopId`.
+/// Distinct from zero and standard Windows GUIDs so saved-state tables carry both cleanly.
+pub const X11_DESKTOP_PREFIX: u128 = 0x5831_315F_4445_534B_544F_5000_0000_0000;
+
+/// Encodes a zero-based X11 `_NET_CURRENT_DESKTOP` / `_NET_WM_DESKTOP` index into a `DesktopId`.
+pub fn from_x11_index(idx: u32) -> DesktopId {
+    X11_DESKTOP_PREFIX | u128::from(idx)
+}
+
+/// Extracts the zero-based X11 desktop index from a `DesktopId` created by `from_x11_index`.
+pub fn to_x11_index(id: DesktopId) -> Option<u32> {
+    (id & !0xFFFF_FFFFu128 == X11_DESKTOP_PREFIX).then_some(id as u32)
+}
+
+pub const WAYLAND_UNAVAILABLE: &str = "Virtual desktop placement is not available on Wayland";
+pub const MACOS_PER_SPACE_UNAVAILABLE: &str = "Moving a window to a specific Space is not available on macOS with public AppKit APIs; All Spaces pinning is supported.";
 
 /// The saved-state key a window table carries (never an arrangement).
 pub const STATE_KEY: &str = "Termurion Virtual Desktop";
@@ -165,7 +183,7 @@ pub fn switch_failed(on_current: Option<bool>) -> bool {
     on_current == Some(false)
 }
 
-// The manager lives under platform (the Windows shell's; Unix has none).
+// The manager lives under platform (Windows COM/registry, Linux EWMH/Wayland, macOS AppKit).
 pub use crate::platform::desktops as win;
 
 #[cfg(test)]
@@ -307,5 +325,25 @@ mod tests {
         assert!(space_applies(true, -1));
         assert!(!space_applies(true, 3));
         assert!(!space_applies(false, 0));
+    }
+
+    #[test]
+    fn x11_desktop_ids_round_trip_and_do_not_collide_with_guids() {
+        for idx in [0u32, 1, 7, 63, u32::MAX] {
+            let id = from_x11_index(idx);
+            assert_ne!(id, 0);
+            assert_eq!(to_x11_index(id), Some(idx));
+            let text = to_text(id);
+            let parsed = from_text(&text).expect("X11 desktop id parses as DesktopId text");
+            assert_eq!(parsed, id);
+            assert_eq!(to_x11_index(parsed), Some(idx));
+            assert_eq!(restore_target(Some(&text), &[from_x11_index(0), id]), Some(id));
+        }
+        let guid = from_guid_bytes(&GUID);
+        assert_eq!(to_x11_index(guid), None);
+        assert_eq!(to_x11_index(0), None);
+        assert_eq!(to_x11_index(u128::MAX), None);
+        assert_eq!(WAYLAND_UNAVAILABLE, "Virtual desktop placement is not available on Wayland");
+        assert!(MACOS_PER_SPACE_UNAVAILABLE.contains("All Spaces pinning is supported"));
     }
 }

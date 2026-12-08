@@ -95,4 +95,17 @@ impl Manager {
         let fg = unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
         if fg.is_null() { None } else { self.window_desktop(fg as isize) }
     }
+
+    /// Windows keeps an "All Desktops" window on the active desktop via `follow_tick` polling.
+    pub fn pin_all_spaces(&self, _handle: isize, _pinned: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn supports_per_space_restore(&self) -> bool {
+        true
+    }
+
+    pub fn uses_native_all_spaces(&self) -> bool {
+        false
+    }
 }
