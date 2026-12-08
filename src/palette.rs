@@ -225,6 +225,26 @@ mod tests {
     }
 
     #[test]
+    fn p3_encoding_follows_the_light_dark_variant_and_srgb_is_unchanged() {
+        let col = |c: (f64, f64, f64)| {
+            let mut t = toml::Table::new();
+            for (k, v) in [("r", c.0), ("g", c.1), ("b", c.2), ("a", 1.0)] {
+                t.insert(k.into(), toml::Value::Float(v));
+            }
+            toml::Value::Table(t)
+        };
+        let mut p = crate::profile::Profile::default();
+        p.set("Use Separate Colors for Light and Dark Mode", toml::Value::Boolean(true));
+        p.set("Ansi 1 Color (Dark)", col(crate::import::p3_to_srgb_extended(1.0, 0.5, 0.0)));
+        p.set("Ansi 1 Color (Light)", col((0.2, 0.4, 0.6)));
+        let dark = Palette::from_profile_encoded(&p, true, Encoding::DisplayP3);
+        assert_eq!(dark.ansi[1], rgb(255, 128, 0));
+        // An in-gamut sRGB color is untouched by the default encoding.
+        assert_eq!(Palette::from_profile(&p, false).ansi[1], rgb(51, 102, 153));
+        assert_eq!(Palette::from_profile_encoded(&p, false, Encoding::Srgb), Palette::from_profile(&p, false));
+    }
+
+    #[test]
     fn named_red_is_itermish() {
         assert_eq!(Palette::default().color(Color::Named(NamedColor::Red)), rgb(0xb4, 0x3c, 0x2a));
     }

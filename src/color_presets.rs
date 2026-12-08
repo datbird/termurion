@@ -452,14 +452,27 @@ pub fn current(profile: &Profile, editing_dark: bool) -> Preset {
 
 /// A profile color (sRGB floats) as a preset color.
 fn profile_color(v: &Value) -> Option<PresetColor> {
-    let mut c = color_from_value(v)?;
+    let mut c = color_from_value(&clamped_color(v))?;
     c.a = Some(c.a.unwrap_or(1.0));
     c.space = Some("sRGB".into());
     Some(c)
 }
 
+/// A stored profile color with r, g and b clipped to 0..=1. Profiles keep out-of-gamut P3 colors
+/// as extended sRGB; a preset is plain sRGB, and `make_color` only accepts that range.
+fn clamped_color(v: &Value) -> Value {
+    let Some(t) = v.as_table() else { return v.clone() };
+    let mut t = t.clone();
+    for k in ["r", "g", "b"] {
+        if let Some(f) = t.get(k).and_then(number).filter(|f| f.is_finite()) {
+            t.insert(k.into(), Value::Float(f.clamp(0.0, 1.0)));
+        }
+    }
+    Value::Table(t)
+}
+
 fn same_color(a: &Value, b: &Value) -> bool {
-    match (color_from_value(a), color_from_value(b)) {
+    match (color_from_value(&clamped_color(a)), color_from_value(&clamped_color(b))) {
         (Some(x), Some(y)) => {
             let close = |p: f64, q: f64| (p - q).abs() < 1e-6;
             close(x.r, y.r) && close(x.g, y.g) && close(x.b, y.b) && close(x.a.unwrap_or(1.0), y.a.unwrap_or(1.0))
@@ -891,6 +904,19 @@ mod tests {
         assert_eq!(read_itermcolors(b"not a plist"), None);
         assert_eq!(name_from_file(Path::new(r"C:\x\My Theme.itermcolors")), "My Theme");
         assert_eq!(name_from_file(Path::new("/x/Solar.v2.itermcolors")), "Solar.v2");
+    }
+
+    #[test]
+    fn current_keeps_an_out_of_gamut_p3_color_clipped_to_srgb() {
+        let mut profile = Profile::new("t");
+        profile.set("Use Separate Colors for Light and Dark Mode", Value::Boolean(false));
+        let ext = crate::import::color_table(|k| Some(if k == "Red Component" { 1.0 } else { 0.0 }), Some("P3")).unwrap();
+        profile.set("Foreground Color", ext.clone());
+        let got = current(&profile, true);
+        let c = &got["Foreground Color"];
+        assert_eq!((c.r, c.g, c.b), (1.0, 0.0, 0.0));
+        // The same color still compares equal to itself and to its clipped form.
+        assert!(same_color(&ext, &value_of(c)));
     }
 
     #[test]

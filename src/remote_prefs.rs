@@ -568,6 +568,15 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn out_of_gamut_colors_export_as_extended_srgb() {
+        // Deliberate: iTerm2's sRGB color dictionaries accept components outside 0..=1.
+        let ext = crate::import::color_table(|k| Some(if k == "Red Component" { 1.0 } else { 0.0 }), Some("P3")).unwrap();
+        let d = to_iterm2(&ext);
+        let red = d.as_dictionary().unwrap().get("Red Component").and_then(plist::Value::as_real).unwrap();
+        assert!(red > 1.0);
+    }
     use std::cell::Cell;
 
     fn map(pairs: &[(&str, Value)]) -> BTreeMap<String, Value> {

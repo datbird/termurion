@@ -327,7 +327,18 @@ pub fn color_from(value: &serde_json::Value, key: &str) -> Result<toml::Value, S
         "Blue Component" => Some(c[2]),
         _ => Some(alpha),
     };
-    crate::import::color_table(get, p3.then_some("P3")).ok_or_else(String::new)
+    // Bound colors are stored as plain clipped sRGB (not the importer's extended values), so
+    // every reader sees 0..=1.
+    let space = p3.then_some("P3");
+    let mut table = crate::import::color_table(get, space).ok_or_else(String::new)?;
+    if let Some(t) = table.as_table_mut().filter(|_| p3) {
+        for k in ["r", "g", "b"] {
+            if let Some(f) = t.get(k).and_then(toml::Value::as_float) {
+                t.insert(k.into(), toml::Value::Float((f.clamp(0.0, 1.0) * 1e6).round() / 1e6));
+            }
+        }
+    }
+    Ok(table)
 }
 
 /// A bound key's value as a checkbox (`PP:547-561`): a number is true unless 0; a string is
@@ -473,8 +484,11 @@ mod tests {
         // P3 goes through the importer's table: P3 red is outside sRGB.
         let p3 = color_from(&json!("p3#ff0000"), "Foreground Color").unwrap();
         let expect = crate::import::color_table(|k| Some(if k == "Red Component" { 1.0 } else { 0.0 }), Some("P3")).unwrap();
-        assert_eq!(f(&p3, "r"), f(&expect, "r"));
-        assert_eq!(f(&p3, "g"), f(&expect, "g"));
+        assert_eq!(f(&p3, "r"), f(&expect, "r").clamp(0.0, 1.0));
+        assert_eq!(f(&p3, "g"), f(&expect, "g").clamp(0.0, 1.0));
+        // Stored clipped: 0..=1 for every reader, matching the SDR conversion.
+        let (sr, sg, sb) = crate::import::p3_to_srgb(1.0, 0.0, 0.0);
+        assert_eq!((f(&p3, "r"), f(&p3, "g"), f(&p3, "b")), (sr, sg, sb));
         // Alpha is kept only for the badge and cursor guide, and their mode keys.
         let alpha = |key: &str| f(&color_from(&json!("#ff884480"), key).unwrap(), "a");
         assert_eq!(alpha("Foreground Color"), 1.0);
