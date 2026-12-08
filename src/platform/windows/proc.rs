@@ -169,8 +169,11 @@ pub fn start_detached(exe: &std::path::Path) -> Result<(), String> {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     let spawn = |flags: u32| {
-        std::process::Command::new(exe)
-            .creation_flags(flags)
+        let mut cmd = std::process::Command::new(exe);
+        if let Some(suite) = crate::suite::active() {
+            cmd.env(crate::suite::ENV_VAR, suite);
+        }
+        cmd.creation_flags(flags)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())

@@ -764,6 +764,7 @@ impl App {
             self.taskbar_watch(h);
             crate::platform::logout::watch(h);
         }
+        self.apply_suite_badge();
         // iTerm2 reads it once per tab bar it makes: a change affects new windows only.
         self.tab_selects_on_down = self.globals.bool("SelectsTabsOnMouseDown");
         self.dropdown_views.open(self.globals.bool("UseOldStyleDropDownViews"));

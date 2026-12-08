@@ -242,10 +242,15 @@ pub fn inject(cmdline: &str, script: &Path) -> Option<String> {
     Some(format!("{} -NoExit -Command \"Invoke-Expression ([IO.File]::ReadAllText('{quoted}'))\"", cmdline.trim_end()))
 }
 
+/// Where Termurion keeps the script inside `app_dir`.
+pub fn script_path_in(app_dir: &Path) -> PathBuf {
+    app_dir.join("shell_integration").join("termurion_shell_integration.ps1")
+}
+
 /// Where Termurion keeps the script: `<appdata>\Termurion\shell_integration\
 /// termurion_shell_integration.ps1`, the install menu's path.
 pub fn script_path(appdata: &Path) -> PathBuf {
-    appdata.join(crate::platform::paths::APP_FOLDER).join("shell_integration").join("termurion_shell_integration.ps1")
+    script_path_in(&appdata.join(crate::platform::paths::APP_FOLDER))
 }
 
 #[cfg(test)]

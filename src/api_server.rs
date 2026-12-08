@@ -88,6 +88,8 @@ const ACCEPT_LOG_EVERY: Duration = Duration::from_secs(60);
 
 pub struct Server {
     addrs: Vec<SocketAddr>,
+    port: u16,
+    port_file: Option<PathBuf>,
     unix: Option<PathBuf>,
     events: Option<Receiver<Event>>,
     shared: Arc<Shared>,
@@ -343,8 +345,26 @@ impl Server {
         serve_all(tcp, unix, peer, cookie, wake)
     }
 
+    /// Starts the API server using suite isolation when `-suite` is active (ephemeral TCP port
+    /// recorded in `<local_dir()>/api-port`, plus the suite Unix socket on Unix), or the default
+    /// port `1912` otherwise.
+    pub fn start_suite_aware(peer: PeerCheck, cookie: CookieCheck, wake: Notify) -> Result<Server, String> {
+        if crate::suite::active().is_none() {
+            return Self::start(crate::api_http::PORT, peer, cookie, wake);
+        }
+        let unix = crate::platform::ipc::api_socket_path();
+        let mut server = Self::start_with_unix(0, unix, peer, cookie, wake)?;
+        let path = write_port_file(&crate::platform::paths::local_dir(), server.port())?;
+        server.port_file = Some(path);
+        Ok(server)
+    }
+
     pub fn addrs(&self) -> Vec<SocketAddr> {
         self.addrs.clone()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
     }
 
     pub fn unix_path(&self) -> Option<&Path> {
@@ -482,7 +502,19 @@ fn serve_all(listeners: Vec<TcpListener>, unix: Option<ApiUnixListener>, peer: P
         let (shared, tx) = (shared.clone(), tx.clone());
         accepts.push(std::thread::spawn(move || accept_loop_unix(u, shared, tx)));
     }
-    Ok(Server { addrs, unix: unix_path, events: Some(rx), shared, accepts })
+    let port = addrs.first().map_or(0, SocketAddr::port);
+    Ok(Server { addrs, port, port_file: None, unix: unix_path, events: Some(rx), shared, accepts })
+}
+
+fn write_port_file(dir: &Path, port: u16) -> Result<PathBuf, String> {
+    let judged_dir = crate::localfs::judge_io(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    crate::localfs::create_dir_all(&judged_dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let target = judged_dir.unfollowed(crate::suite::API_PORT_FILE).ok_or_else(|| crate::localfs::refused().to_string())?;
+    let _ = crate::localfs::remove_unfollowed(&target);
+    let path_str = target.path().to_str().ok_or_else(|| format!("{} is not text", target.path().display()))?;
+    let mut f = crate::platform::ipc::create_new_for_write(path_str, true)?;
+    writeln!(f, "{port}").map_err(|e| format!("{}: {e}", target.path().display()))?;
+    Ok(target.path().to_path_buf())
 }
 
 impl Drop for Server {
@@ -493,6 +525,13 @@ impl Drop for Server {
         // The listeners close as their loops end, so new connects are refused from here on.
         for h in self.accepts.drain(..) {
             let _ = h.join();
+        }
+        if let Some(path) = self.port_file.take()
+            && let Some(parent) = path.parent().and_then(crate::localfs::LocalPath::judge)
+            && let Some(name) = path.file_name()
+            && let Some(unfollowed) = parent.unfollowed(name)
+        {
+            let _ = crate::localfs::remove_unfollowed(&unfollowed);
         }
         let mailboxes: Vec<Arc<Mailbox>> = self.shared.conns.lock().unwrap().values().map(|c| c.mailbox.clone()).collect();
         for m in mailboxes {
@@ -1881,5 +1920,21 @@ mod tests {
         // Working again starts the next failure over at 100 ms.
         s.accepted();
         assert_eq!(s.failed(exhausted()), Next::Wait(Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn suite_server_binds_ephemeral_port_and_cleans_port_file() {
+        let _g = crate::suite::SuiteGuard::new(Some("api-srv-test"));
+        let dir = crate::platform::paths::local_dir();
+        let port_path = dir.join(crate::suite::API_PORT_FILE);
+        let s = Server::start_suite_aware(allow(), Arc::new(|_: &str| false), Arc::new(|| {})).unwrap();
+        let bound = s.port();
+        assert!(bound > 0);
+        assert_ne!(bound, crate::api_http::PORT);
+        let recorded = std::fs::read_to_string(&port_path).unwrap();
+        assert_eq!(recorded, format!("{bound}\n"));
+        assert_eq!(crate::api_client::resolve_suite_port().unwrap(), bound);
+        s.stop();
+        assert!(!port_path.exists(), "stop removes suite api-port file");
     }
 }

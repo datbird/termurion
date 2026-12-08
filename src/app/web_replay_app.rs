@@ -286,7 +286,7 @@ fn save_movie(frames: &[(Duration, Vec<u8>)], size: (u32, u32)) -> Result<std::p
         return Err("there is nothing to save, or the movie is too large".to_string());
     }
     let base = crate::platform::browser::local_appdata().ok_or("the local data folder is not known")?;
-    let folder = web_replay::replay_folder(&base);
+    let folder = crate::suite::app_dir(&base).join("Replay");
     crate::platform::browser::prepare_folder(&folder)?;
     let dir = crate::localfs::LocalPath::judge(&folder).ok_or("the Replay folder is on a share or behind a link")?;
     let name = format!("Termurion Instant Replay {}.avi", uuid::Uuid::new_v4().simple());

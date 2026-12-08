@@ -396,8 +396,7 @@ impl App {
     /// and the icon tables again.
     fn data_files_reload(&mut self) {
         self.snippets = super::snippets_ui::load_snippets();
-        let appdata = crate::platform::paths::config_base();
-        self.global_note = crate::notes::GlobalNote::new(super::toolbelt_more_ui::notes_path(&appdata));
+        self.global_note = crate::notes::GlobalNote::new(super::toolbelt_more_ui::suite_notes_path());
         self.tools_changed();
         self.reload_tab_icon_maps();
         self.redraw();

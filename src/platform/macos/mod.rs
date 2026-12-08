@@ -19,4 +19,5 @@ pub mod screens;
 pub mod sound;
 pub mod status_item;
 pub mod user_auth;
+pub mod window;
 pub mod window_place;

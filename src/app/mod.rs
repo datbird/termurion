@@ -1903,6 +1903,8 @@ pub struct App {
     api_server: Option<crate::api_server::Server>,
     /// The cookies handed to sessions, shared with the server's cookie check.
     api_jar: Arc<Mutex<crate::api_auth::Jar>>,
+    /// Last suite badge applied via `platform::window::set_suite_badge` (app-wide, not in `swap_live`).
+    suite_badge_seen: Option<Option<String>>,
     /// The origin secrets handed to it2ssh (app-wide, not in `swap_live`), shared with the
     /// secret pipe's thread; 14b's conductor hook checks them.
     pub(super) ssh_secrets: std::sync::Arc<std::sync::Mutex<crate::ssh_secret::Secrets>>,
@@ -2551,13 +2553,27 @@ pub fn run() {
         // the API server) exists, so nothing reads the environment meanwhile.
         unsafe { std::env::remove_var(name) };
     }
+    // Extract `-suite <name>` before anything resolves storage paths, logs, URL pipes, or windows.
+    let raw_args: Result<Vec<String>, ()> = std::env::args_os().skip(1).map(|a| a.into_string().map_err(|_| ())).collect();
+    let rest_args = match raw_args.as_deref().map(crate::launch::split_suite) {
+        Ok(Ok((suite_name, rest))) => {
+            if let Err(why) = crate::suite::set_active(suite_name) {
+                return message_box(&why);
+            }
+            rest
+        }
+        Ok(Err(usage)) => return message_box(&usage),
+        Err(()) => return message_box(crate::launch::USAGE),
+    };
     // An AppImage run (Linux) takes its path out of the environment, still before any thread,
     // and installs its desktop entry so the dock has an icon.
     crate::platform::install_app_entry();
     // An ssh: URL from a protocol handler (m14e): a running Termurion of this user takes it and this
     // process ends; a refused command line opens nothing. Before any window or thread exists.
     let mut pending_urls_at_start = Vec::new();
-    match crate::url_launch::url_argument(&std::env::args_os().collect::<Vec<_>>()) {
+    let mut url_args = vec![std::env::args_os().next().unwrap_or_default()];
+    url_args.extend(rest_args.iter().map(std::ffi::OsString::from));
+    match crate::url_launch::url_argument(&url_args) {
         crate::url_launch::UrlArg::None => {}
         crate::url_launch::UrlArg::Refused(why) => return crate::host_base::log(&format!("url: refused {why}")),
         // Only when no Termurion of this user runs does this one start (fix r1): a busy or failed
@@ -2584,10 +2600,7 @@ pub fn run() {
     // runs the request after its first window.
     let mut launch_queue = Vec::new();
     let mut embedding = false;
-    let request = match std::env::args_os().skip(1).map(|a| a.into_string()).collect::<Result<Vec<String>, _>>() {
-        Ok(args) => crate::launch::parse(&args, &std::env::current_dir().unwrap_or_default()),
-        Err(_) => Err(crate::launch::USAGE.to_string()),
-    };
+    let request = crate::launch::parse(&rest_args, &std::env::current_dir().unwrap_or_default());
     match request {
         Err(usage) => return message_box(&usage),
         // Handled above (its hand-over and its queue are the URL's own).
@@ -3226,7 +3239,7 @@ pub fn run() {
         pane_seen: HashMap::new(),
         focus_seq: 0,
         status_prompt: None,
-        global_note: crate::notes::GlobalNote::new(toolbelt_more_ui::notes_path(&crate::platform::paths::config_base())),
+        global_note: crate::notes::GlobalNote::new(toolbelt_more_ui::suite_notes_path()),
         job_watches: Vec::new(),
         jobs_wanted: HashMap::new(),
         jobs_wanting: Default::default(),
@@ -3387,6 +3400,7 @@ pub fn run() {
         cursor_alpha: None,
         api_server: None,
         api_jar: Default::default(),
+        suite_badge_seen: None,
         ssh_secrets: Default::default(),
         ssh_registry: Default::default(),
         ssh_page_jobs: HashMap::new(),
@@ -5137,6 +5151,14 @@ impl App {
             ssh_transport: transport,
         };
         let mut env = crate::session_env::overlay(crate::session_env::vars(&facts), &extra);
+        if let Some(suite) = crate::suite::active() {
+            let mut suite_vars = vec![format!("{}={suite}", crate::suite::ENV_VAR)];
+            let port = self.api_server.as_ref().map(|s| s.port());
+            for (k, v) in crate::platform::ipc::suite_api_env(port) {
+                suite_vars.push(format!("{k}={v}"));
+            }
+            env = crate::session_env::overlay(env, &suite_vars);
+        }
         // TERM is the profile's Terminal Type, only when nothing else names it (`PS:3253-3255`).
         // Decided before the POSIX variables (which never name TERM) so a WSL session's
         // `WSLENV` can list it (P17); the entry still goes last.
@@ -5438,7 +5460,7 @@ impl App {
             return crate::shell_inject::inject(cmd, &script);
         }
         let allow_system_bash = crate::platform::OS_NAME != "macOS";
-        let dir_path = crate::shell_inject::unix_script_dir(&crate::platform::paths::config_base());
+        let dir_path = crate::platform::paths::config_dir().join("shell_integration");
         let dir = dir_path.to_str()?;
         let home = crate::platform::paths::home_dir().map(|h| h.to_string_lossy().into_owned()).unwrap_or_default();
         let combined = crate::shell_inject::inherited_and_session_env(env);
@@ -5824,10 +5846,37 @@ impl App {
         self.sync_blur();
         self.refresh_scroll_style();
         self.presence_globals_changed();
+        self.sync_suite_badge();
         self.bonjour_sync();
         self.progress_timeout_changed(Instant::now());
         self.flow_monitor_follow_theme();
         self.redraw();
+    }
+
+    fn suite_badge_text(&self) -> Option<String> {
+        let suite = crate::suite::active()?;
+        self.globals.bool("ShowSuiteNameInDockIcon").then(|| crate::suite::badge_label(&suite)).filter(|s| !s.is_empty())
+    }
+
+    pub(super) fn apply_suite_badge(&mut self) {
+        let badge = self.suite_badge_text();
+        let hwnds: Vec<isize> = self.hwnd().into_iter().chain(self.windows.parked().filter_map(|(_, s)| s.gpu.as_ref().and_then(|g| menu::hwnd_of(&g.window)))).collect();
+        if hwnds.is_empty() {
+            crate::platform::window::set_suite_badge(0, badge.as_deref());
+        } else {
+            for h in hwnds {
+                crate::platform::window::set_suite_badge(h, badge.as_deref());
+            }
+        }
+        self.suite_badge_seen = Some(badge);
+    }
+
+    pub(super) fn sync_suite_badge(&mut self) {
+        let next = self.suite_badge_text();
+        if self.suite_badge_seen.as_ref() == Some(&next) {
+            return;
+        }
+        self.apply_suite_badge();
     }
 
     /// Starts watching and scanning the Scripts folder the settings name (`FM:236-252`).
@@ -5851,7 +5900,11 @@ impl App {
     pub(super) fn scripts_folder(&self) -> PathBuf {
         let appdata = crate::platform::paths::config_base();
         let home = crate::platform::paths::home_dir().unwrap_or_default();
-        crate::scripts::scripts_folder(self.globals.bool("UseCustomScriptsFolder"), &self.globals.string("CustomScriptsFolder"), &appdata, &home, &crate::scripts::RealFs)
+        let resolved = crate::scripts::scripts_folder(self.globals.bool("UseCustomScriptsFolder"), &self.globals.string("CustomScriptsFolder"), &appdata, &home, &crate::scripts::RealFs);
+        if crate::suite::active().is_some() && !self.globals.bool("UseCustomScriptsFolder") && resolved == crate::scripts::default_folder(&appdata) {
+            return crate::platform::paths::config_dir().join(crate::scripts::SCRIPTS_DIR);
+        }
+        resolved
     }
 
     /// iTerm2's `scriptsFolderDidChange:` (`M:172-178`): either scripts folder setting changed
@@ -9139,6 +9192,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.taskbar_watch(h);
                     crate::platform::logout::watch(h);
                 }
+                self.apply_suite_badge();
                 self.refresh_caption_frame();
                 self.apply_corners();
                 // The settings folder's questions and failures from the launch.

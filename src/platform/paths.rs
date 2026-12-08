@@ -29,7 +29,7 @@ pub fn config_base() -> PathBuf {
 
 /// The folder settings, profiles and saved windows live in.
 pub fn config_dir() -> PathBuf {
-    config_base().join(APP_FOLDER)
+    crate::suite::apply_dir(config_base().join(APP_FOLDER))
 }
 
 /// The base for the person's own data files: `%APPDATA%` on Windows, `~/Library/Application Support` on
@@ -38,11 +38,16 @@ pub fn data_base() -> PathBuf {
     imp::data_base()
 }
 
+/// The folder the person's own data files live in.
+pub fn data_dir() -> PathBuf {
+    crate::suite::apply_dir(data_base().join(APP_FOLDER))
+}
+
 /// The folder session archives go to when a profile archives on closure and names no folder:
 /// `%APPDATA%\Termurion\Archives`, `~/Library/Application Support/Termurion/Archives`, or
 /// `$XDG_DATA_HOME/termurion/Archives` (iTerm2 72c85bfd1).
 pub fn archives_dir() -> PathBuf {
-    data_base().join(APP_FOLDER).join("Archives")
+    data_dir().join("Archives")
 }
 
 /// The machine-local base: `%LOCALAPPDATA%`, `~/Library/Caches`, or `$XDG_STATE_HOME` (absolute) else
@@ -53,7 +58,7 @@ pub fn local_base() -> PathBuf {
 
 /// The machine-local data folder (logs, caches, dumps).
 pub fn local_dir() -> PathBuf {
-    local_base().join(APP_FOLDER)
+    crate::suite::apply_dir(local_base().join(APP_FOLDER))
 }
 
 /// A directory a shell reported, as a local path: a Windows drive path (or its OSC 7 form) on
@@ -136,10 +141,30 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn config_folders_follow_each_os() {
+        let _g = crate::suite::SuiteGuard::new(None);
         let appdata = PathBuf::from(std::env::var_os("APPDATA").unwrap());
         assert_eq!(config_dir(), appdata.join("Termurion"));
         let local = PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap());
         assert_eq!(local_dir(), local.join("Termurion"));
+    }
+
+    #[test]
+    fn suite_roots_config_data_archives_and_local_dirs() {
+        let _g = crate::suite::SuiteGuard::new(None);
+        let base_cfg = config_dir();
+        let base_data = data_dir();
+        let base_arch = archives_dir();
+        let base_local = local_dir();
+        assert_eq!(base_cfg, config_base().join(APP_FOLDER));
+        assert_eq!(base_data, data_base().join(APP_FOLDER));
+        assert_eq!(base_arch, base_data.join("Archives"));
+        assert_eq!(base_local, local_base().join(APP_FOLDER));
+
+        crate::suite::set_active(Some("qa-1".into())).unwrap();
+        assert_eq!(config_dir(), base_cfg.join("suites").join("qa-1"));
+        assert_eq!(data_dir(), base_data.join("suites").join("qa-1"));
+        assert_eq!(archives_dir(), base_data.join("suites").join("qa-1").join("Archives"));
+        assert_eq!(local_dir(), base_local.join("suites").join("qa-1"));
     }
 
     #[cfg(unix)]

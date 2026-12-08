@@ -70,7 +70,7 @@ impl App {
             self.banners.set("window", "Could not open the contact card: no local application data folder.".to_string());
             return;
         };
-        let mut card = browser_autofill::load_card(&browser_autofill::card_path(&base));
+        let mut card = browser_autofill::load_card(&browser_autofill::card_path_in(&crate::suite::app_dir(&base)));
         let opened = CardWindow::open(event_loop, &g.shared(), card.clone());
         card.wipe();
         match opened {
@@ -99,7 +99,7 @@ impl App {
         match answer {
             Some(CardResult::Saved(mut card)) => {
                 let saved = match crate::platform::browser::local_appdata() {
-                    Some(base) => browser_autofill::save_card(&browser_autofill::card_path(&base), &card),
+                    Some(base) => browser_autofill::save_card(&browser_autofill::card_path_in(&crate::suite::app_dir(&base)), &card),
                     None => Err("no local application data folder".to_string()),
                 };
                 card.wipe();
@@ -156,7 +156,7 @@ impl App {
             return;
         }
         let Some(base) = crate::platform::browser::local_appdata() else { return };
-        let mut card = browser_autofill::load_card(&browser_autofill::card_path(&base));
+        let mut card = browser_autofill::load_card(&browser_autofill::card_path_in(&crate::suite::app_dir(&base)));
         if card.is_empty() {
             card.wipe();
             let ask_editor = match self.browser_views.get_mut(&pane) {
@@ -195,11 +195,12 @@ impl App {
             return;
         }
         let Some(base) = crate::platform::browser::local_appdata() else { return };
+        let card_file = browser_autofill::card_path_in(&crate::suite::app_dir(&base));
         for (pane, w) in waiting {
             if !self.autofill_bound(pane, &w.origin, w.epoch) || self.autofill_ask_open(pane) {
                 continue;
             }
-            let card = browser_autofill::load_card(&browser_autofill::card_path(&base));
+            let card = browser_autofill::load_card(&card_file);
             self.autofill_ask(pane, w.origin, w.epoch, &w.fields, card);
         }
     }

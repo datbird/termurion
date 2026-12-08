@@ -83,7 +83,7 @@ fn worker(rx: std::sync::mpsc::Receiver<Job>) {
             Job::ClearAll(done) => {
                 if let Some(l) = &list {
                     for h in labels.keys() {
-                        apply(l, *h, "");
+                        let _ = unsafe { l.SetOverlayIcon(WinHwnd(*h as *mut _), WinIcon::default(), PCWSTR::null()) };
                     }
                 }
                 labels.clear();
@@ -97,6 +97,10 @@ fn apply(list: &ITaskbarList3, hwnd: isize, label: &str) {
     let h = WinHwnd(hwnd as *mut _);
     let text = bell_badge::icon_text(label);
     if text.is_empty() {
+        if let Some(badge) = crate::platform::windows::window::suite_badge_of(hwnd) {
+            crate::platform::windows::window::apply_suite_overlay_on(list, hwnd, Some(&badge));
+            return;
+        }
         // SAFETY: a window of this process; no icon removes the overlay.
         let _ = unsafe { list.SetOverlayIcon(h, WinIcon::default(), PCWSTR::null()) };
         return;

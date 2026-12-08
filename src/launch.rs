@@ -94,12 +94,91 @@ fn valid(r: &Request) -> bool {
     }
 }
 
+/// Extracts `-suite <name>`, `--suite <name>`, `--suite=<name>`, and `-suite=<name>` anywhere
+/// before positional arguments (or as the sole flag). Fails fast with usage text on a missing
+/// value, an invalid suite name, or conflicting suite flags.
+pub fn split_suite(args: &[String]) -> Result<(Option<String>, Vec<String>), String> {
+    let mut suite: Option<String> = None;
+    let mut rest: Vec<String> = Vec::with_capacity(args.len());
+    let mut i = 0;
+    let mut take_suite = |name: &str| -> Result<(), String> {
+        if !crate::suite::validate(name) {
+            return Err(format!("Invalid suite name {name:?}.\n{USAGE}"));
+        }
+        if let Some(prev) = &suite
+            && prev != name
+        {
+            return Err(format!("Conflicting suite names {prev:?} and {name:?}.\n{USAGE}"));
+        }
+        suite = Some(name.to_string());
+        Ok(())
+    };
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "-suite" || arg == "--suite" {
+            let Some(name) = args.get(i + 1) else {
+                return Err(format!("Missing suite name after {arg}.\n{USAGE}"));
+            };
+            take_suite(name)?;
+            i += 2;
+            continue;
+        }
+        if let Some(name) = arg.strip_prefix("--suite=").or_else(|| arg.strip_prefix("-suite=")) {
+            take_suite(name)?;
+            i += 1;
+            continue;
+        }
+        if arg == "--url" || arg == "--arrangement" {
+            rest.push(arg.clone());
+            if let Some(val) = args.get(i + 1) {
+                rest.push(val.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if arg == "--new-window" || arg == "--new-tab" {
+            rest.push(arg.clone());
+            if let Some(next) = args.get(i + 1)
+                && !next.starts_with('-')
+                && guid_ok(next)
+            {
+                rest.push(next.clone());
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if is_embedding(arg) || arg.starts_with('-') {
+            rest.push(arg.clone());
+            i += 1;
+            continue;
+        }
+        rest.extend_from_slice(&args[i..]);
+        break;
+    }
+    Ok((suite, rest))
+}
+
+/// Parses the arguments after argv0 into `(suite_name, request)`.
+pub fn parse_cli(args: &[String], cwd: &Path) -> Result<(Option<String>, Request), String> {
+    let (suite, rest) = split_suite(args)?;
+    let req = parse_request(&rest, cwd)?;
+    Ok((suite, req))
+}
+
 /// The request for the arguments after argv0. `--url` is exactly `url_launch::url_argument`'s one
 /// rule; `-Embedding` or `/Embedding` (any case) only as the sole argument, or twice (P24; COM appends
 /// it to the registered command); anything that
 /// is not a flag is a path, joined to `cwd` when relative. Explorer's `"D:\"` reaches the argv
 /// parser as `D:"`: that one shape is repaired, any other quote refuses.
 pub fn parse(args: &[String], cwd: &Path) -> Result<Request, String> {
+    parse_cli(args, cwd).map(|(_, req)| req)
+}
+
+fn parse_request(args: &[String], cwd: &Path) -> Result<Request, String> {
     let usage = || Err(USAGE.to_string());
     let Some(first) = args.first() else { return Ok(Request::Reopen) };
     if first == "--arrangement" {
@@ -521,6 +600,57 @@ mod tests {
         let code = &src[..src.find("#[cfg(test)]").unwrap()];
         for word in [concat!("Command", "::new"), concat!("Shell", "Execute"), concat!("Create", "Process"), concat!("cmd", ".exe")] {
             assert!(!code.contains(word), "{word}");
+        }
+    }
+
+    #[test]
+    fn parse_cli_extracts_and_validates_suite() {
+        let cwd = std::env::temp_dir();
+        assert_eq!(parse_cli(&args(&["-suite", "dev"]), &cwd), Ok((Some("dev".into()), Request::Reopen)));
+        assert_eq!(parse_cli(&args(&["--suite", "dev"]), &cwd), Ok((Some("dev".into()), Request::Reopen)));
+        assert_eq!(parse_cli(&args(&["--suite=dev"]), &cwd), Ok((Some("dev".into()), Request::Reopen)));
+        assert_eq!(parse_cli(&args(&["-suite=dev"]), &cwd), Ok((Some("dev".into()), Request::Reopen)));
+        assert_eq!(
+            parse_cli(&args(&["-suite", "dev", "--new-window"]), &cwd),
+            Ok((Some("dev".into()), Request::NewWindow { guid: None }))
+        );
+        assert_eq!(
+            parse_cli(&args(&["--new-tab", "G1", "--suite=dev"]), &cwd),
+            Ok((Some("dev".into()), Request::NewTab { guid: Some("G1".into()) }))
+        );
+        assert_eq!(
+            parse_cli(&args(&["--url", "ssh://h", "-suite", "dev"]), &cwd),
+            Ok((Some("dev".into()), Request::Url { url: "ssh://h".into() }))
+        );
+        assert_eq!(
+            parse_cli(&args(&["-suite", "dev", "a.ps1"]), &cwd),
+            Ok((Some("dev".into()), Request::Open { paths: vec![cwd.join("a.ps1")] }))
+        );
+        // Same suite repeated is accepted.
+        assert_eq!(
+            parse_cli(&args(&["-suite", "dev", "--suite=dev"]), &cwd),
+            Ok((Some("dev".into()), Request::Reopen))
+        );
+        // Arrangement named -suite is kept as the arrangement name.
+        assert_eq!(
+            parse_cli(&args(&["--arrangement", "-suite"]), &cwd),
+            Ok((None, Request::Arrangement { name: "-suite".into() }))
+        );
+        // Missing, invalid, or conflicting suite names fail fast with usage text.
+        for bad in [
+            &["-suite"][..],
+            &["--suite"],
+            &["-suite="],
+            &["--suite="],
+            &["-suite", "../bad"],
+            &["--suite=a/b"],
+            &["-suite", ".."],
+            &["-suite", "."],
+            &["-suite", "a", "-suite", "b"],
+            &["--suite=a", "--suite=b"],
+        ] {
+            let err = parse_cli(&args(bad), &cwd).unwrap_err();
+            assert!(err.contains(USAGE), "{bad:?}: {err}");
         }
     }
 }

@@ -9,6 +9,7 @@
 #![allow(clippy::field_reassign_with_default)]
 
 pub mod platform;
+pub mod suite;
 pub mod fx_detect;
 pub mod fx_profile;
 pub mod fx_store;

@@ -119,6 +119,40 @@ pub fn main_path(kind: &Kind) -> PathBuf {
     }
 }
 
+/// Minimal `sitecustomize.py` shim prepended to `PYTHONPATH` when launching Python scripts in a
+/// `-suite` instance so stock `iterm2` connects to `ITERM2_PORT` / `ITERM2_SOCKET_PATH`.
+pub const SITECUSTOMIZE_PY: &str = "\
+import os
+
+_port = os.environ.get(\"ITERM2_PORT\", \"\").strip()
+_sock = os.environ.get(\"ITERM2_SOCKET_PATH\", \"\").strip()
+if (_port.isdigit() and 1 <= int(_port) <= 65535) or _sock:
+    try:
+        import iterm2.connection as _conn
+        if _port.isdigit() and 1 <= int(_port) <= 65535:
+            _p = int(_port)
+            if hasattr(_conn, \"LOCALHOST_PORT\"):
+                _conn.LOCALHOST_PORT = _p
+            if hasattr(_conn, \"_uri\"):
+                _conn._uri = lambda _p=_p: f\"ws://localhost:{_p}\"
+        if _sock and hasattr(_conn, \"Connection\"):
+            _conn.Connection._unix_domain_socket_path = lambda self, _s=_sock: _s
+    except Exception:
+        pass
+";
+
+/// Writes `<local_dir>/py-shim/sitecustomize.py` through `localfs` when missing or stale and
+/// returns the `py-shim` directory path.
+pub fn ensure_py_shim(local_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = crate::localfs::judge_io(local_dir.join("py-shim"))?;
+    crate::localfs::create_dir_all(&dir)?;
+    let file = dir.child("sitecustomize.py").ok_or_else(crate::localfs::refused)?;
+    if crate::localfs::read_to_string(&file).ok().as_deref() != Some(SITECUSTOMIZE_PY) {
+        crate::localfs::write(&file, SITECUSTOMIZE_PY)?;
+    }
+    Ok(dir.into_path_buf())
+}
+
 /// A script's environment (`L:855-920`, and the wrapper's `PYTHONUNBUFFERED`): `base` (Termurion's
 /// own) without `PYTHONPATH` and a stale `IT2_SUITE` (names ignoring case, as Windows
 /// does), plus the cookie, the key, unbuffered UTF-8 output and the venv's certifi roots when
@@ -128,6 +162,44 @@ pub fn launch_env(base: Vec<(String, String)>, cookie: &str, key: &str, venv: Op
     let mut extra = vec![("ITERM2_COOKIE", cookie.to_string()), ("ITERM2_KEY", key.to_string()), ("PYTHONUNBUFFERED", "1".to_string()), ("PYTHONIOENCODING", "utf-8".to_string())];
     if let (Some(v), true) = (venv, certifi_exists) {
         extra.push(("SSL_CERT_FILE", crate::script_runtime::certifi_path(v).to_string_lossy().into_owned()));
+    }
+    for (k, v) in extra {
+        out.retain(|(o, _)| !o.eq_ignore_ascii_case(k));
+        out.push((k.to_string(), v));
+    }
+    out
+}
+
+/// Like `launch_env`, plus `-suite` API discovery environment variables and `PYTHONPATH` shim when
+/// running inside a `-suite` instance.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_env_with_suite(
+    base: Vec<(String, String)>,
+    cookie: &str,
+    key: &str,
+    venv: Option<&Path>,
+    certifi_exists: bool,
+    suite: Option<&str>,
+    api_socket: Option<&Path>,
+    api_port: Option<u16>,
+    shim_dir: Option<&Path>,
+) -> Vec<(String, String)> {
+    let mut out = launch_env(base, cookie, key, venv, certifi_exists);
+    let Some(name) = suite.filter(|s| crate::suite::validate(s)) else {
+        return out;
+    };
+    let mut extra: Vec<(&'static str, String)> = vec![(crate::suite::ENV_VAR, name.to_string())];
+    if let Some(sock) = api_socket {
+        extra.push(("ITERM2_SOCKET_PATH", sock.to_string_lossy().into_owned()));
+        if let Some(shim) = shim_dir {
+            extra.push(("PYTHONPATH", shim.to_string_lossy().into_owned()));
+        }
+    } else if let Some(port) = api_port.filter(|&p| p > 0) {
+        extra.push((crate::suite::API_PORT_ENV, port.to_string()));
+        extra.push(("ITERM2_PORT", port.to_string()));
+        if let Some(shim) = shim_dir {
+            extra.push(("PYTHONPATH", shim.to_string_lossy().into_owned()));
+        }
     }
     for (k, v) in extra {
         out.retain(|(o, _)| !o.eq_ignore_ascii_case(k));
@@ -398,5 +470,32 @@ mod tests {
         assert_eq!(d.push(&[0x92, b'x']), "\u{2192}x");
         assert_eq!(d.push(&[0xFF]), "\u{FFFD}");
         assert_eq!(d.push(b"a\xFFb"), "a\u{FFFD}b");
+    }
+
+    #[test]
+    fn suite_launch_env_and_py_shim_follow_os() {
+        let td = crate::test_tmp::TempDir::new("py-shim");
+        let shim = ensure_py_shim(td.path()).unwrap();
+        let shim_file = shim.join("sitecustomize.py");
+        assert!(shim_file.is_file());
+        let py = std::fs::read_to_string(&shim_file).unwrap();
+        assert!(py.contains("ITERM2_PORT") && py.contains("iterm2.connection"));
+
+        let get = |env: &[(String, String)], k: &str| env.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
+        let base = vec![("Path".into(), "C:\\W".into())];
+        // Windows-style TCP suite injection.
+        let win_env = launch_env_with_suite(base.clone(), "c", "k", None, false, Some("dev"), None, Some(54321), Some(&shim));
+        assert_eq!(get(&win_env, "TERMURION_SUITE").as_deref(), Some("dev"));
+        assert_eq!(get(&win_env, "TERMURION_API_PORT").as_deref(), Some("54321"));
+        assert_eq!(get(&win_env, "ITERM2_PORT").as_deref(), Some("54321"));
+        assert_eq!(get(&win_env, "PYTHONPATH").as_deref(), Some(shim.to_string_lossy().as_ref()));
+        assert_eq!(get(&win_env, "ITERM2_SOCKET_PATH"), None);
+
+        // Unix-style socket suite injection.
+        let sock = Path::new("/tmp/termurion/api-suite-dev.sock");
+        let unix_env = launch_env_with_suite(base, "c", "k", None, false, Some("dev"), Some(sock), None, Some(&shim));
+        assert_eq!(get(&unix_env, "TERMURION_SUITE").as_deref(), Some("dev"));
+        assert_eq!(get(&unix_env, "ITERM2_SOCKET_PATH").as_deref(), Some("/tmp/termurion/api-suite-dev.sock"));
+        assert_eq!(get(&unix_env, "ITERM2_PORT"), None);
     }
 }

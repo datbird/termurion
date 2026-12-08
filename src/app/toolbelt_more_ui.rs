@@ -252,6 +252,11 @@ pub(super) fn notes_path(appdata: &Path) -> PathBuf {
     appdata.join(crate::platform::paths::APP_FOLDER).join(notes::FILE_NAME)
 }
 
+/// The global note's file in the active config directory (suite-isolated when `-suite` is set).
+pub(super) fn suite_notes_path() -> PathBuf {
+    crate::platform::paths::config_dir().join(notes::FILE_NAME)
+}
+
 /// Jobs' signal popup is as wide as the widest signal name needs (`SignalPicker sizeToFit`).
 pub(super) const SIGNAL_POPUP_W: f32 = 70.0;
 /// Jobs refreshes once a second while it shows (`JT:379-396`), and the termination watches

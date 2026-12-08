@@ -2176,7 +2176,8 @@ impl App {
     /// `-Command` reads it), at every session start. A `%APPDATA%` that is a network path is
     /// never touched (None, nothing is injected); a write error sets the "install" banner.
     pub(super) fn ensure_pwsh_script(&mut self) -> Option<std::path::PathBuf> {
-        let path = crate::shell_inject::script_path(&crate::session_env::appdata_local()?);
+        let appdata = crate::session_env::appdata_local()?;
+        let path = crate::shell_inject::script_path_in(&crate::suite::app_dir(&appdata));
         if std::fs::read(&path).is_ok_and(|b| b == PWSH_SCRIPT.as_bytes()) {
             return Some(path);
         }
@@ -2217,7 +2218,7 @@ impl App {
             Plan::Pwsh => crate::shell_wizard::Plan::Pwsh,
         };
         let utilities = self.globals.get(INSTALL_UTILITIES_KEY).and_then(|v| v.as_bool()).unwrap_or(true);
-        let path = crate::shell_inject::script_path(&crate::platform::paths::config_base());
+        let path = crate::shell_inject::script_path_in(&crate::platform::paths::config_dir());
         let view = crate::shell_wizard::WizardView::new(plan, utilities, &path.display().to_string());
         self.open_panel(event_loop, crate::panel_ui::Kind::ShellIntegration, Some(pane), Box::new(view));
     }
@@ -2225,7 +2226,7 @@ impl App {
     /// The PowerShell plan's work (the installer's Continue): saves Termurion's script and answers the
     /// command that loads it from `$PROFILE`.
     pub(super) fn write_pwsh_script(&mut self) -> Option<String> {
-        let path = crate::shell_inject::script_path(&crate::platform::paths::config_base());
+        let path = crate::shell_inject::script_path_in(&crate::platform::paths::config_dir());
         let dir = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
         if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, PWSH_SCRIPT)) {
             self.banners.set_clearing("install", format!("Could not save {}: {e}", path.display()));

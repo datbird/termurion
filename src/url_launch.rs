@@ -659,8 +659,16 @@ mod sock {
 
         #[test]
         fn the_socket_name_is_in_the_private_runtime_folder() {
+            let _g = crate::suite::SuiteGuard::new(None);
             let name = ipc::url_pipe_name().unwrap();
             assert!(name.ends_with("/launch.sock"), "{name}");
+        }
+
+        #[test]
+        fn suite_launch_socket_is_isolated() {
+            let _g = crate::suite::SuiteGuard::new(Some("isolated"));
+            let name = ipc::url_pipe_name().unwrap();
+            assert!(name.ends_with("/launch-suite-isolated.sock"), "{name}");
         }
 
         /// A second start hands every kind over with its token; the token reaches the app first.

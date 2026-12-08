@@ -7,7 +7,7 @@ use super::windows::ipc as imp;
 
 pub use imp::{
     ApiStream, ApiUnixListener, ConnectError, Listener, Pipe, api_socket_path, connect, connect_api_unix, connect_owned, elevated, host_pipe_name, own_peer,
-    secret_pipe_name, thread_peer, url_pipe_name, user_sid,
+    secret_pipe_name, suite_api_env, thread_peer, url_pipe_name, user_sid,
 };
 
 /// Classification of a Unix API socket connection failure.

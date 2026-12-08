@@ -24,10 +24,14 @@ pub fn prepare_os_title(window: &Window) {
 /// out (it would show as a box). Which font that is, `title_glyphs` works out once per run.
 #[cfg(not(target_os = "macos"))]
 pub fn os_title(title: &str) -> std::borrow::Cow<'_, str> {
-    if title.is_ascii() {
-        return std::borrow::Cow::Borrowed(title);
+    let badged = match crate::platform::linux::window::active_badge() {
+        Some(b) => std::borrow::Cow::Owned(crate::platform::linux::window::apply_title_badge(title, Some(&b))),
+        None => std::borrow::Cow::Borrowed(title),
+    };
+    if badged.is_ascii() {
+        return badged;
     }
-    std::borrow::Cow::Owned(crate::wintitle::drawable_title(title, title_glyphs::covered))
+    std::borrow::Cow::Owned(crate::wintitle::drawable_title(&badged, title_glyphs::covered))
 }
 
 /// What the title bar can draw. On a Wayland desktop without server-side decorations (GNOME)
@@ -295,4 +299,16 @@ pub fn flash(_hwnd: isize, _how: Flash) {}
 
 pub fn is_arranged(_hwnd: isize) -> bool {
     false
+}
+
+/// Applies or clears the suite Dock/title badge on Unix (`ShowSuiteNameInDockIcon`).
+#[cfg(target_os = "macos")]
+pub fn set_suite_badge(handle: isize, badge: Option<&str>) {
+    crate::platform::macos::window::set_suite_badge(handle, badge);
+}
+
+/// Applies or clears the suite title badge on Linux (`ShowSuiteNameInDockIcon`).
+#[cfg(not(target_os = "macos"))]
+pub fn set_suite_badge(handle: isize, badge: Option<&str>) {
+    crate::platform::linux::window::set_suite_badge(handle, badge);
 }

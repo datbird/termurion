@@ -342,8 +342,12 @@ pub const CARD_LABELS: [(&str, &str); 12] = [
 ];
 
 /// Where the card lives under the machine-local application data folder.
+pub fn card_path_in(app_dir: &std::path::Path) -> std::path::PathBuf {
+    app_dir.join(CARD_FILE)
+}
+
 pub fn card_path(local_appdata: &std::path::Path) -> std::path::PathBuf {
-    local_appdata.join(crate::platform::paths::APP_FOLDER).join(CARD_FILE)
+    card_path_in(&local_appdata.join(crate::platform::paths::APP_FOLDER))
 }
 
 impl Card {

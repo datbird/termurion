@@ -72,10 +72,9 @@ fn repeats(pending: &[&After], after: &After) -> bool {
     path(after).is_some_and(|p| pending.iter().any(|a| path(a).as_ref() == Some(&p)))
 }
 
-/// Termurion's uv folder, `%APPDATA%\Termurion\uv`.
+/// Termurion's uv folder, `<config_dir>\uv`.
 pub(super) fn uv_dir() -> PathBuf {
-    let appdata = crate::platform::paths::config_base();
-    rt::uv_dir(&appdata)
+    crate::platform::paths::config_dir().join("uv")
 }
 
 /// The processor uv is downloaded for.

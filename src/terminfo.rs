@@ -69,7 +69,7 @@ pub fn ensure(appdata: &std::path::Path) -> std::io::Result<std::path::PathBuf> 
     if crate::session_env::is_unc(&appdata.to_string_lossy()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the roaming folder is a network path"));
     }
-    let dir = appdata.join(crate::platform::paths::APP_FOLDER).join("terminfo");
+    let dir = crate::suite::app_dir(appdata).join("terminfo");
     for (path, bytes) in FILES {
         let file = dir.join(path);
         if std::fs::read(&file).is_ok_and(|have| have == *bytes) {

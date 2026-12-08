@@ -32,6 +32,34 @@ pub struct Client {
     next_id: i64,
 }
 
+/// Resolves the suite TCP API port from `env_port` (`TERMURION_API_PORT`) first, or reads
+/// `<local_dir>/api-port` through `localfs` (refusing symlinks and reparse points). Never falls
+/// back to the default port `1912`.
+pub fn resolve_suite_port_in(local_dir: &std::path::Path, env_port: Option<u16>) -> Result<u16, String> {
+    use std::io::Read;
+    if let Some(p) = env_port.filter(|&p| p > 0) {
+        return Ok(p);
+    }
+    let dir = crate::localfs::LocalPath::judge(local_dir).ok_or_else(|| "the suite API port folder is not local".to_string())?;
+    let unfollowed = dir.unfollowed(crate::suite::API_PORT_FILE).ok_or_else(|| "the suite API port path is invalid".to_string())?;
+    let file = crate::localfs::open_unfollowed(&unfollowed, |o| {
+        o.read(true);
+    })
+    .map_err(|e| format!("could not read suite API port: {e}"))?;
+    let st = crate::localfs::file_stat(&file).map_err(|e| format!("could not stat suite API port: {e}"))?;
+    if !st.is_file || st.is_reparse || st.len > 64 {
+        return Err("suite API port file is not a plain file".to_string());
+    }
+    let mut text = String::new();
+    file.take(65).read_to_string(&mut text).map_err(|e| format!("could not read suite API port: {e}"))?;
+    crate::suite::parse_port_str(&text).ok_or_else(|| "suite API port file is invalid".to_string())
+}
+
+/// Resolves the active suite's TCP API port from `TERMURION_API_PORT` or `<local_dir()>/api-port`.
+pub fn resolve_suite_port() -> Result<u16, String> {
+    resolve_suite_port_in(&crate::platform::paths::local_dir(), crate::suite::env_port())
+}
+
 impl Client {
     /// Connects over the platform's private Unix socket when available, falling back to 127.0.0.1
     /// then [::1] on the API port only when the Unix socket is absent or refused (`ENOENT` /
@@ -39,9 +67,27 @@ impl Client {
     /// refusal or timeout returns immediately without falling back.
     pub fn connect(cookie: Option<&str>, key: Option<&str>, advisory: &str, timeout: std::time::Duration) -> Result<Client, String> {
         use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+        let unix = crate::platform::ipc::api_socket_path();
+        if crate::suite::active().is_some() {
+            let deadline = std::time::Instant::now() + timeout;
+            if let Some(sock) = unix.as_deref() {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() {
+                    return Err("timed out".to_string());
+                }
+                match crate::platform::ipc::connect_api_unix(sock, left) {
+                    Ok(stream) => return Self::handshake_with_deadline(stream, "ws://localhost/", cookie, key, advisory, timeout, deadline),
+                    Err(crate::platform::ipc::UnixConnectError::Absent(_)) => {}
+                    Err(crate::platform::ipc::UnixConnectError::Failed(e)) => return Err(e),
+                }
+            }
+            let port = resolve_suite_port()?;
+            let addrs = [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))];
+            return Self::connect_with(None, &addrs, cookie, key, advisory, deadline.saturating_duration_since(std::time::Instant::now()).max(std::time::Duration::from_millis(1)));
+        }
         let port = crate::api_http::PORT;
         let addrs = [SocketAddr::from((Ipv4Addr::LOCALHOST, port)), SocketAddr::from((Ipv6Addr::LOCALHOST, port))];
-        Self::connect_with(crate::platform::ipc::api_socket_path().as_deref(), &addrs, cookie, key, advisory, timeout)
+        Self::connect_with(unix.as_deref(), &addrs, cookie, key, advisory, timeout)
     }
 
     pub fn connect_with(
@@ -349,5 +395,30 @@ mod tests {
 
         unix_server.stop();
         tcp_fallback.stop();
+    }
+
+    #[test]
+    fn resolve_suite_port_reads_file_prefers_env_and_refuses_missing_or_links() {
+        let td = crate::test_tmp::TempDir::new("suite-port");
+        let port_path = td.path().join(crate::suite::API_PORT_FILE);
+        // Never falls back to 1912 when missing.
+        assert!(resolve_suite_port_in(td.path(), None).is_err());
+        // Env port wins when valid.
+        assert_eq!(resolve_suite_port_in(td.path(), Some(45678)).unwrap(), 45678);
+        // Reads plain file when env is absent.
+        std::fs::write(&port_path, "51234\n").unwrap();
+        assert_eq!(resolve_suite_port_in(td.path(), None).unwrap(), 51234);
+        // Refuses invalid port content.
+        std::fs::write(&port_path, "0\n").unwrap();
+        assert!(resolve_suite_port_in(td.path(), None).is_err());
+        // Refuses symlinks on Unix.
+        #[cfg(unix)]
+        {
+            let real = td.path().join("real-port");
+            std::fs::write(&real, "51235\n").unwrap();
+            let _ = std::fs::remove_file(&port_path);
+            std::os::unix::fs::symlink(&real, &port_path).unwrap();
+            assert!(resolve_suite_port_in(td.path(), None).is_err());
+        }
     }
 }

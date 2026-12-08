@@ -745,15 +745,17 @@ pub fn connect_owned(name: &str, wait: Duration) -> Result<Option<Pipe>, Connect
     }
 }
 
-/// The host's socket: `host.sock` in the runtime folder.
+/// The host's socket: `host.sock` (or `host-suite-<name>.sock`) in the runtime folder.
 pub fn host_pipe_name() -> Result<String, String> {
-    let path = runtime_dir()?.join("host.sock");
+    let suffix = crate::suite::pipe_suffix();
+    let path = runtime_dir()?.join(format!("host{suffix}.sock"));
     path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
 }
 
-/// The SSH origin secret socket: `ssh-secret.sock` in the runtime folder.
+/// The SSH origin secret socket: `ssh-secret.sock` (or `ssh-secret-suite-<name>.sock`) in the runtime folder.
 pub fn secret_pipe_name() -> Result<String, String> {
-    let path = runtime_dir()?.join("ssh-secret.sock");
+    let suffix = crate::suite::pipe_suffix();
+    let path = runtime_dir()?.join(format!("ssh-secret{suffix}.sock"));
     path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
 }
 
@@ -761,7 +763,8 @@ pub fn secret_pipe_name() -> Result<String, String> {
 pub fn url_pipe_name() -> Result<String, String> {
     #[cfg(target_os = "linux")]
     {
-        let path = runtime_dir()?.join("launch.sock");
+        let suffix = crate::suite::pipe_suffix();
+        let path = runtime_dir()?.join(format!("launch{suffix}.sock"));
         path.to_str().map(str::to_string).ok_or_else(|| format!("{} is not text", path.display()))
     }
     #[cfg(not(target_os = "linux"))]
@@ -872,6 +875,19 @@ pub fn read_noauth_file(path: &str) -> Option<NoauthFile> {
 /// Resolves the private Unix domain socket path for the Python API.
 pub fn api_socket_path() -> Option<PathBuf> {
     let override_path = std::env::var_os("ITERM2_SOCKET_PATH").filter(|v| !v.is_empty()).map(PathBuf::from);
+    if let Some(p) = override_path.as_deref()
+        && p.is_absolute()
+    {
+        return Some(p.to_path_buf());
+    }
+    let suffix = crate::suite::pipe_suffix();
+    if !suffix.is_empty() {
+        let dir = runtime_dir().ok().unwrap_or_else(|| {
+            let tmp = std::env::var_os("TMPDIR").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| PathBuf::from("/tmp"));
+            tmp.join(format!("termurion-{}", euid()))
+        });
+        return Some(dir.join(format!("api{suffix}.sock")));
+    }
     let xdg_runtime = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let xdg_data = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     let home = super::paths::home_dir();
@@ -884,6 +900,17 @@ pub fn api_socket_path() -> Option<PathBuf> {
         &tmp,
         euid(),
     ))
+}
+
+/// Environment variables injected into child shells and scripts when a suite is active on Unix.
+pub fn suite_api_env(_api_port: Option<u16>) -> Vec<(&'static str, String)> {
+    if crate::suite::active().is_none() {
+        return Vec::new();
+    }
+    match api_socket_path() {
+        Some(p) => vec![("ITERM2_SOCKET_PATH", p.to_string_lossy().into_owned())],
+        None => Vec::new(),
+    }
 }
 
 /// Pure path selection for `api_socket_path`.
@@ -1706,6 +1733,7 @@ mod tests {
 
     #[test]
     fn the_unbuilt_servers_stay_unsupported() {
+        let _g = crate::suite::SuiteGuard::new(None);
         assert!(elevated().is_err());
         assert!(user_sid().is_err());
         assert!(own_peer().is_err());
@@ -1790,6 +1818,7 @@ mod tests {
 
     #[test]
     fn the_host_socket_lives_in_the_runtime_folder() {
+        let _g = crate::suite::SuiteGuard::new(None);
         let name = host_pipe_name().unwrap();
         assert_eq!(Path::new(&name), runtime_dir().unwrap().join("host.sock"));
     }
@@ -1875,6 +1904,7 @@ mod tests {
 
     #[test]
     fn secret_pipe_name_lives_in_private_runtime_dir() {
+        let _g = crate::suite::SuiteGuard::new(None);
         let name = secret_pipe_name().expect("secret_pipe_name");
         let p = Path::new(&name);
         assert_eq!(p.file_name().and_then(|s| s.to_str()), Some("ssh-secret.sock"));
@@ -1882,5 +1912,19 @@ mod tests {
         assert_eq!(parent, runtime_dir().unwrap());
         let mode = std::fs::symlink_metadata(parent).unwrap().mode() & 0o777;
         assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn suite_sockets_are_isolated_in_runtime_dir() {
+        let _g = crate::suite::SuiteGuard::new(Some("alpha"));
+        let dir = runtime_dir().unwrap();
+        assert_eq!(Path::new(&host_pipe_name().unwrap()), dir.join("host-suite-alpha.sock"));
+        assert_eq!(Path::new(&secret_pipe_name().unwrap()), dir.join("ssh-secret-suite-alpha.sock"));
+        if cfg!(target_os = "linux") {
+            assert_eq!(Path::new(&url_pipe_name().unwrap()), dir.join("launch-suite-alpha.sock"));
+        }
+        assert_eq!(api_socket_path(), Some(dir.join("api-suite-alpha.sock")));
+        let env = suite_api_env(Some(12345));
+        assert_eq!(env, vec![("ITERM2_SOCKET_PATH", dir.join("api-suite-alpha.sock").to_string_lossy().into_owned())]);
     }
 }

@@ -356,6 +356,7 @@ impl App {
             self.taskbar_watch(h);
             crate::platform::logout::watch(h);
         }
+        self.apply_suite_badge();
         self.refresh_caption_frame();
         self.apply_corners();
         self.font_sig = String::new();

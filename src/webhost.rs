@@ -131,20 +131,35 @@ impl Store {
     }
 }
 
-/// `<LOCALAPPDATA>\Termurion\WebView2\<Default|Browser|DevNull>`. `BrowserDevNull`'s name is the base
-/// the per-run folders live beside; the folder an environment really uses is `dev_null_folder`.
-pub fn data_folder(local_appdata: &Path, store: Store) -> PathBuf {
+/// `<app_dir>\WebView2\<Default|Browser|DevNull>`.
+pub fn data_folder_in(app_dir: &Path, store: Store) -> PathBuf {
     let name = match store {
         Store::Default => "Default",
         Store::Browser => "Browser",
         Store::BrowserDevNull => "DevNull",
     };
-    local_appdata.join(crate::platform::paths::APP_FOLDER).join("WebView2").join(name)
+    app_dir.join("WebView2").join(name)
+}
+
+/// `<LOCALAPPDATA>\Termurion\WebView2\<Default|Browser|DevNull>`. `BrowserDevNull`'s name is the base
+/// the per-run folders live beside; the folder an environment really uses is `dev_null_folder`.
+pub fn data_folder(local_appdata: &Path, store: Store) -> PathBuf {
+    data_folder_in(&local_appdata.join(crate::platform::paths::APP_FOLDER), store)
+}
+
+/// `<app_dir>\WebView2\Tmp`.
+pub fn tmp_folder_in(app_dir: &Path) -> PathBuf {
+    app_dir.join("WebView2").join("Tmp")
 }
 
 /// The folder every per-run Dev Null folder lives in.
 pub fn tmp_folder(local_appdata: &Path) -> PathBuf {
-    local_appdata.join(crate::platform::paths::APP_FOLDER).join("WebView2").join("Tmp")
+    tmp_folder_in(&local_appdata.join(crate::platform::paths::APP_FOLDER))
+}
+
+/// `Tmp\DevNull-<pid>-<hex8>` inside `app_dir`.
+pub fn dev_null_folder_in(app_dir: &Path, pid: u32, nonce: u32) -> PathBuf {
+    tmp_folder_in(app_dir).join(format!("DevNull-{pid}-{nonce:08x}"))
 }
 
 /// `Tmp\DevNull-<pid>-<hex8>` (preflight P4): fresh for each run, so nothing a Dev Null view stored

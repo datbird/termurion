@@ -134,6 +134,11 @@ pub fn flash(hwnd: isize, how: Flash) {
     imp::flash(hwnd, how)
 }
 
+/// Applies or clears the Dock/taskbar/title suite badge (`ShowSuiteNameInDockIcon`).
+pub fn set_suite_badge(handle: isize, badge: Option<&str>) {
+    imp::set_suite_badge(handle, badge)
+}
+
 /// The window is snapped to a half or a quarter of the screen (`IsWindowArranged`, Windows 10 and later).
 pub fn is_arranged(hwnd: isize) -> bool {
     imp::is_arranged(hwnd)

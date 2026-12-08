@@ -251,8 +251,8 @@ mod tests {
         assert!(has(2, "Live Dynamic Profiles folder"));
         let suite = find(&all[1].1, "-suite isolated instances", None);
         assert_eq!(suite.len(), 1, "one -suite row, not two");
-        assert_eq!(suite[0].status, "missing");
-        assert!(suite[0].note.contains("ruling"));
+        assert_eq!(suite[0].status, "have");
+        assert!(suite[0].note.contains("src/suite.rs"));
     }
 
     #[test]

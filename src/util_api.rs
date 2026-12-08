@@ -121,7 +121,32 @@ fn launch(args: &[String], io: &mut Io, own_dir: &Path, is_file: &dyn Fn(&Path) 
     let program = argv.remove(0);
     argv.push(script.to_string_lossy().into_owned());
     argv.extend(args.iter().cloned());
-    let cmd = Cmd { program, args: argv, cwd: None, stdin: None, inherit: true, quiet: false, env: Vec::new(), merge_stderr: false };
+    let mut env: Vec<(String, Option<String>)> = Vec::new();
+    if let Some(suite) = crate::suite::active() {
+        env.push((crate::suite::ENV_VAR.to_string(), Some(suite)));
+        if let Some(sock) = crate::platform::ipc::api_socket_path() {
+            env.push(("ITERM2_SOCKET_PATH".to_string(), Some(sock.to_string_lossy().into_owned())));
+            if let Ok(shim) = crate::script_launch::ensure_py_shim(&crate::platform::paths::local_dir()) {
+                let joined = match (io.env)("PYTHONPATH").filter(|p| !p.is_empty()) {
+                    Some(existing) => format!("{}:{existing}", shim.display()),
+                    None => shim.to_string_lossy().into_owned(),
+                };
+                env.push(("PYTHONPATH".to_string(), Some(joined)));
+            }
+        } else if let Ok(port) = crate::api_client::resolve_suite_port() {
+            env.push((crate::suite::API_PORT_ENV.to_string(), Some(port.to_string())));
+            env.push(("ITERM2_PORT".to_string(), Some(port.to_string())));
+            if let Ok(shim) = crate::script_launch::ensure_py_shim(&crate::platform::paths::local_dir()) {
+                let sep = if crate::platform::IS_WINDOWS { ';' } else { ':' };
+                let joined = match (io.env)("PYTHONPATH").filter(|p| !p.is_empty()) {
+                    Some(existing) => format!("{}{sep}{existing}", shim.display()),
+                    None => shim.to_string_lossy().into_owned(),
+                };
+                env.push(("PYTHONPATH".to_string(), Some(joined)));
+            }
+        }
+    }
+    let cmd = Cmd { program, args: argv, cwd: None, stdin: None, inherit: true, quiet: false, env, merge_stderr: false };
     match (io.run)(&cmd) {
         Ok(done) => done.code,
         Err(e) => {
@@ -159,6 +184,7 @@ mod tests {
 
     #[test]
     fn python_follows_os() {
+        let _g = crate::suite::SuiteGuard::new(None);
         if crate::platform::IS_WINDOWS {
             let path = r"C:\Users\u\AppData\Local\Microsoft\WindowsApps;C:\Py312;C:\Windows";
             let files = [r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python.exe", r"C:\Py312\python.exe", r"C:\Windows\py.exe"];

@@ -265,6 +265,7 @@ mod tests {
     /// turned on, and is used by profiles that already archive with none; a typed folder stays.
     #[test]
     fn an_empty_archive_folder_gets_the_default() {
+        let _g = crate::suite::SuiteGuard::new(None);
         let default = default_folder();
         let path = std::path::PathBuf::from(&default);
         assert!(path.is_absolute(), "{default}");

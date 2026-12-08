@@ -286,15 +286,16 @@ fn process_alive(pid: u32) -> bool {
 /// until the next launch's sweep.
 pub fn cleanup_files() {
     let Some(base) = local_appdata() else { return };
+    let app_dir = crate::suite::app_dir(&base);
     // Saved Instant Replay movies are page pictures: they do not outlive the run that made them (P16).
-    if let Some(dir) = crate::localfs::LocalPath::judge(crate::web_replay::replay_folder(&base))
+    if let Some(dir) = crate::localfs::LocalPath::judge(app_dir.join("Replay"))
         && let Ok(entries) = crate::localfs::entries(&dir) {
             for e in entries.iter().filter(|e| !e.stat.is_dir) {
                 // A link is removed as a link, never followed.
                 let _ = e.unlink();
             }
         }
-    let tmp = webhost::tmp_folder(&base);
+    let tmp = webhost::tmp_folder_in(&app_dir);
     let Some(dir) = crate::localfs::LocalPath::judge(&tmp) else { return };
     let Ok(entries) = crate::localfs::entries(&dir) else { return };
     let names: Vec<String> = entries.iter().filter(|e| e.stat.is_dir).filter_map(|e| e.name.to_str().map(String::from)).collect();

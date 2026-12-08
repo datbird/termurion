@@ -176,6 +176,9 @@ pub fn start_detached(exe: &std::path::Path) -> Result<(), String> {
     use std::process::{Command, Stdio};
     let mut cmd = Command::new(exe);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    if let Some(suite) = crate::suite::active() {
+        cmd.env(crate::suite::ENV_VAR, suite);
+    }
     // It lives on after Termurion: never keep the folder Termurion started in (a removable mount) busy.
     cmd.current_dir("/");
     // SAFETY: setsid is async-signal-safe and touches nothing of ours.

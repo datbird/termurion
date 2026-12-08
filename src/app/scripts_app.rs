@@ -251,7 +251,15 @@ impl App {
         self.script_history.add_log(&key, &sl::console_line(&python, &main, &req.args), &stamp);
         let base = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
         let certifi = venv.as_deref().is_some_and(|v| rt::certifi_path(v).is_file());
-        let env = sl::launch_env(base, &cookie, &key, venv.as_deref(), certifi);
+        let suite = crate::suite::active();
+        let api_socket = suite.as_ref().and_then(|_| crate::platform::ipc::api_socket_path());
+        let api_port = suite.as_ref().and_then(|_| self.api_server.as_ref().map(crate::api_server::Server::port)).filter(|&p| p > 0);
+        let shim_dir = if suite.is_some() && (api_socket.is_some() || api_port.is_some()) {
+            sl::ensure_py_shim(&crate::platform::paths::local_dir()).ok()
+        } else {
+            None
+        };
+        let env = sl::launch_env_with_suite(base, &cookie, &key, venv.as_deref(), certifi, suite.as_deref(), api_socket.as_deref(), api_port, shim_dir.as_deref());
         let mut args = vec![main.to_string_lossy().into_owned()];
         args.extend(req.args.iter().cloned());
         match ScriptProcess::start(&python, &args, &env, None, self.notify.clone()) {

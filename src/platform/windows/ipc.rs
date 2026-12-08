@@ -295,25 +295,29 @@ pub fn own_token_facts() -> Result<crate::api_peer::Token, String> {
     }
 }
 
-/// `\\.\pipe\termurion-host-<user SID>`.
+/// `\\.\pipe\termurion-host-<user SID>` (plus `-admin` when elevated, and `-suite-<name>` when active).
 pub fn host_pipe_name() -> Result<String, String> {
     // An elevated Termurion has its own host: normal and elevated shells never mix.
-    Ok(format!(r"\\.\pipe\termurion-host-{}{}", user_sid()?, if elevated()? { "-admin" } else { "" }))
+    let suffix = crate::suite::pipe_suffix();
+    Ok(format!(r"\\.\pipe\termurion-host-{}{}{}", user_sid()?, if elevated()? { "-admin" } else { "" }, suffix))
 }
 
-/// `\\.\pipe\termurion-ssh-secrets-<user SID>`, plus `-admin` when elevated: the origin secrets
-/// it2ssh fetches.
+/// `\\.\pipe\termurion-ssh-secrets-<user SID>`, plus `-admin` when elevated and `-suite-<name>`
+/// when active: the origin secrets it2ssh fetches.
 pub fn secret_pipe_name() -> Result<String, String> {
     // As the host pipe: an elevated Termurion's secrets are its own.
-    Ok(format!(r"\\.\pipe\termurion-ssh-secrets-{}{}", user_sid()?, if elevated()? { "-admin" } else { "" }))
+    let suffix = crate::suite::pipe_suffix();
+    Ok(format!(r"\\.\pipe\termurion-ssh-secrets-{}{}{}", user_sid()?, if elevated()? { "-admin" } else { "" }, suffix))
 }
 
-/// `\\.\pipe\termurion-url-<user SID>`, plus `-admin` when elevated: the pipe a second `termurion.exe
-/// --url` hands an ssh: URL to (m14e). It is also the one channel for every other request of a
-/// second `termurion.exe` (`launch::Request`, m13v1): there is no second app pipe.
+/// `\\.\pipe\termurion-url-<user SID>`, plus `-admin` when elevated and `-suite-<name>` when
+/// active: the pipe a second `termurion.exe --url` hands an ssh: URL to (m14e). It is also the
+/// one channel for every other request of a second `termurion.exe` (`launch::Request`, m13v1):
+/// there is no second app pipe.
 pub fn url_pipe_name() -> Result<String, String> {
     // As the host pipe: an elevated Termurion's URLs are its own, never a normal one's.
-    Ok(format!(r"\\.\pipe\termurion-url-{}{}", user_sid()?, if elevated()? { "-admin" } else { "" }))
+    let suffix = crate::suite::pipe_suffix();
+    Ok(format!(r"\\.\pipe\termurion-url-{}{}{}", user_sid()?, if elevated()? { "-admin" } else { "" }, suffix))
 }
 
 /// The security descriptor of every pipe instance: a DACL that lets only `sid` in, and a
@@ -716,6 +720,7 @@ pub(crate) mod tests {
 
     #[test]
     fn url_pipe_name_follows_the_host_pipe() {
+        let _g = crate::suite::SuiteGuard::new(None);
         let sid = user_sid().unwrap();
         let admin = elevated().unwrap();
         assert_eq!(url_pipe_name().unwrap(), format!(r"\\.\pipe\termurion-url-{sid}{}", if admin { "-admin" } else { "" }));
@@ -734,12 +739,14 @@ pub(crate) mod tests {
 
     #[test]
     fn pipe_names_follow_elevation() {
+        let _g = crate::suite::SuiteGuard::new(None);
         let admin = elevated().unwrap();
         assert_eq!(host_pipe_name().unwrap().ends_with("-admin"), admin, "an elevated Termurion never shares a host with a normal one");
     }
 
     #[test]
     fn the_host_runs_as_us() {
+        let _g = crate::suite::SuiteGuard::new(None);
         assert!(user_sid().unwrap().starts_with("S-1-5-"));
         assert!(host_pipe_name().unwrap().starts_with(r"\\.\pipe\termurion-host-S-1-5-"));
         let (_server, client) = pair();
@@ -748,6 +755,7 @@ pub(crate) mod tests {
 
     #[test]
     fn secret_pipe_name_follows_the_host_pipe() {
+        let _g = crate::suite::SuiteGuard::new(None);
         let name = secret_pipe_name().unwrap();
         assert!(name.starts_with(r"\\.\pipe\termurion-ssh-secrets-S-1-"));
         let sid = user_sid().unwrap();
@@ -755,6 +763,16 @@ pub(crate) mod tests {
         let bare = name.strip_suffix("-admin").filter(|_| admin).unwrap_or(&name);
         assert!(bare.ends_with(&sid), "the name ends with the user SID");
         assert_eq!(name, format!(r"\\.\pipe\termurion-ssh-secrets-{sid}{}", if admin { "-admin" } else { "" }));
+    }
+
+    #[test]
+    fn suite_pipe_names_include_suite_suffix() {
+        let _g = crate::suite::SuiteGuard::new(Some("alpha"));
+        let sid = user_sid().unwrap();
+        let admin = if elevated().unwrap() { "-admin" } else { "" };
+        assert_eq!(host_pipe_name().unwrap(), format!(r"\\.\pipe\termurion-host-{sid}{admin}-suite-alpha"));
+        assert_eq!(secret_pipe_name().unwrap(), format!(r"\\.\pipe\termurion-ssh-secrets-{sid}{admin}-suite-alpha"));
+        assert_eq!(url_pipe_name().unwrap(), format!(r"\\.\pipe\termurion-url-{sid}{admin}-suite-alpha"));
     }
 
     /// Every pipe carries a mandatory label: medium with no-read-up when not elevated (a
@@ -932,6 +950,17 @@ pub fn read_noauth_file(path: &str) -> Option<NoauthFile> {
 /// Windows uses loopback TCP for the Python API, so there is no Unix domain socket path.
 pub fn api_socket_path() -> Option<std::path::PathBuf> {
     None
+}
+
+/// Environment variables injected into child shells and scripts when a suite is active on Windows.
+pub fn suite_api_env(api_port: Option<u16>) -> Vec<(&'static str, String)> {
+    if crate::suite::active().is_none() {
+        return Vec::new();
+    }
+    match api_port.filter(|&p| p > 0) {
+        Some(p) => vec![(crate::suite::API_PORT_ENV, p.to_string())],
+        None => Vec::new(),
+    }
 }
 
 /// A connected Python API stream (loopback TCP on Windows).

@@ -202,9 +202,10 @@ impl App {
     /// The user data folder an environment of `store` uses.
     fn web_folder(&mut self, store: Store) -> Option<PathBuf> {
         let base = browser_host::local_appdata()?;
+        let app_dir = crate::suite::app_dir(&base);
         Some(match store {
-            Store::BrowserDevNull => self.web_envs.dev_null.get_or_insert_with(|| webhost::dev_null_folder(&base, std::process::id(), uuid::Uuid::new_v4().as_u128() as u32)).clone(),
-            other => webhost::data_folder(&base, other),
+            Store::BrowserDevNull => self.web_envs.dev_null.get_or_insert_with(|| webhost::dev_null_folder_in(&app_dir, std::process::id(), uuid::Uuid::new_v4().as_u128() as u32)).clone(),
+            other => webhost::data_folder_in(&app_dir, other),
         })
     }
 

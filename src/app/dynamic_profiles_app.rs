@@ -314,7 +314,12 @@ impl App {
         }
         let appdata = crate::platform::paths::config_base();
         let home = crate::platform::paths::home_dir().unwrap_or_default();
-        let folder = dp::folder(&self.globals.string("DynamicProfilesPath"), &appdata, &home);
+        let custom = self.globals.string("DynamicProfilesPath");
+        let folder = if custom.trim().is_empty() {
+            crate::platform::paths::config_dir().join("DynamicProfiles")
+        } else {
+            dp::folder(&custom, &appdata, &home)
+        };
         // Never made on a network path; the reload then reports it.
         if let Some(judged) = crate::localfs::judge(&folder) {
             let _ = crate::localfs::create_dir_all(&judged);
