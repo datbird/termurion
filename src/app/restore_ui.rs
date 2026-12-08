@@ -308,6 +308,7 @@ impl App {
             match self.attach_pane(area, None, *host_id, *pid, 0, None) {
                 Ok(id) => {
                     if let Some(p) = self.panes.get_mut(&id) {
+                        p.mark_adopted_as_orphan();
                         p.jiggle();
                     }
                     self.tabs.push(Tab::new(self.next_tab_id, Layout::new(id), id));

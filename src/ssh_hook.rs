@@ -1417,7 +1417,7 @@ mod tests {
                 token: "none".into(),
                 unique_id: "12345".into(),
                 bool_args: "46AaCfGgKkMNnqsTtVvXxYy".into(),
-                sshargs: "example.com ".into(),
+                sshargs: "example.com".into(),
                 dcs_id: "D".into(),
             })
         );
@@ -1494,8 +1494,8 @@ mod tests {
     /// nothing to fail (iTerm2 only logs a rejected init line).
     #[test]
     fn a_bad_init_leaves_the_conductor_alone() {
-        let bad: [&[u8]; 3] = [b"\x1bP2000pbad\nls", b"\x1bP2000p\xff\xfe - Yg==\nls", b"\x1bP2000pnone 1 Y*== - Yg==\nls"];
-        for bytes in bad {
+        let silent_bad: [&[u8]; 2] = [b"\x1bP2000pbad\nls", b"\x1bP2000p\xff\xfe - Yg==\nls"];
+        for bytes in silent_bad {
             // After a level 1 conductor let go, and while a nested hook is being read.
             let mut h = hooked();
             assert_eq!(h.feed(&osc135("unhook")), vec![ssh(Token::Unhook("D".into()))]);
@@ -1512,6 +1512,13 @@ mod tests {
             let out = trickle(&mut h, bytes, 1);
             assert!(out.iter().all(|o| matches!(o, Out::Screen(_))), "{out:?}");
         }
+        // Valid-shape hook with undecodable args emits InitFailed without failing any parent (`e6e13ee0b`).
+        let bad_args = b"\x1bP2000pnone 1 Y*== - Yg==\nls";
+        let mut h = hook();
+        let out = h.feed(bad_args);
+        assert!(out.iter().any(|o| matches!(o, Out::Ssh(Token::InitFailed { unique_id, .. }, 0) if unique_id == "1")));
+        assert!(out.iter().all(|o| !matches!(o, Out::Ssh(Token::Error(_), _))));
+        assert!(!h.active());
         // A parser that got past its init line still says so.
         let mut h = hooked();
         assert_eq!(h.feed(b"\x1b]135;:what\x1b\\"), vec![lost()]);

@@ -1064,16 +1064,24 @@ impl App {
     /// its callers apply the saved keys after it returns).
     fn restore_ssh_conductor(&mut self, id: PaneId, session: &Value) {
         let saved = saved_conductor(session);
+        let had_saved_conductor = saved.is_some();
         let flow_control_available = self.globals.bool("SshFlowControl");
         let notify = self.notify.clone();
         let Some(p) = self.panes.get_mut(&id) else { return };
         p.ssh.flow_ledger.set_waker(Some(std::sync::Arc::new(move || notify())));
+        let has_ssh = p.has_live_ssh_client();
         if let Some((json, dcs_id, tree)) = saved {
-            p.restore_conductor_with_flow(&json, &dcs_id, &tree, flow_control_available);
+            if has_ssh {
+                p.restore_conductor_with_flow(&json, &dcs_id, &tree, flow_control_available);
+            } else {
+                // The job survived but its ssh exited while closed (`23090b7cd`): refuse
+                // recovery and do not type reset2 into the surviving local shell.
+                p.refuse_restored_conductor_whose_ssh_ended(&json);
+            }
         }
         // After the restore, which replaces the hook: only a pane a vouched hook made an ssh
-        // session saved the flag (F27).
-        if saved_ssh_session(session) {
+        // session saved the flag (F27), and only when a saved conductor's ssh did not already end.
+        if saved_ssh_session(session) && (!had_saved_conductor || has_ssh) {
             p.note_ssh_session();
         }
         self.ssh_registry_drain(id);

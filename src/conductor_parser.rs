@@ -56,6 +56,10 @@ pub struct FlowStamp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Token {
     Init(Init),
+    /// A hook init line whose parameters (`bool_args` or `sshargs`) failed to decode: the
+    /// remote conductor is still waiting for a line prefix + `quit`, so the session must end it
+    /// cleanly and explain why (`e6e13ee0b`).
+    InitFailed { token: String, unique_id: String, dcs_id: String },
     /// A command's reply began: its id.
     Begin(String),
     /// One reply payload (it may hold newlines).
@@ -81,34 +85,61 @@ pub enum Token {
     RecoveryLine(String),
 }
 
-/// Checks the init line; the parser's id is appended as the last word first, as iTerm2 builds
-/// `<line> <dcsID>`. None where iTerm2 logs and returns.
-pub fn parse_init(line: &str, dcs_id: &str) -> Option<Init> {
+/// Outcome of parsing a hook's init line (`<line> <dcs_id>`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InitParse {
+    Ok(Init),
+    BadArgs { token: String, unique_id: String, dcs_id: String },
+    Ignore,
+}
+
+/// Checks the init line with byte-level shell-quoting decode for `sshargs` (`e6e13ee0b`).
+pub fn parse_init_status(line: &str, dcs_id: &str) -> InitParse {
     let param = format!("{line} {dcs_id}");
     let mut parts: Vec<&str> = param.split(' ').collect();
     if parts.len() < 5 {
-        return None;
+        return InitParse::Ignore;
     }
     let (token, unique_id, bool_args) = (parts[0], parts[1], parts[2]);
     // Unknown words before the separator are skipped.
-    let mut i = 3 + parts[3..].iter().position(|w| *w == "-")?;
-    i += 1;
+    let Some(sep) = parts[3..].iter().position(|w| *w == "-") else { return InitParse::Ignore };
+    let i = 3 + sep + 1;
     if i >= parts.len() {
-        return None;
+        return InitParse::Ignore;
     }
-    let id = parts.pop()?;
+    let Some(id) = parts.pop() else { return InitParse::Ignore };
     let sshargs = parts[i..].join(" ");
-    let decode = |s: &str| {
+    let decode_bool = |s: &str| {
         let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
         String::from_utf8(bytes).ok()
     };
-    Some(Init {
-        token: token.to_string(),
-        unique_id: unique_id.to_string(),
-        bool_args: decode(bool_args)?,
-        sshargs: decode(&sshargs)?,
-        dcs_id: id.to_string(),
-    })
+    let decode_args = |s: &str| {
+        let bytes = base64::engine::general_purpose::STANDARD.decode(s).ok()?;
+        crate::ssh_args::normalized_arguments(&bytes)
+    };
+    match (decode_bool(bool_args), decode_args(&sshargs)) {
+        (Some(bool_args), Some(sshargs)) => InitParse::Ok(Init {
+            token: token.to_string(),
+            unique_id: unique_id.to_string(),
+            bool_args,
+            sshargs,
+            dcs_id: id.to_string(),
+        }),
+        _ => InitParse::BadArgs {
+            token: token.to_string(),
+            unique_id: unique_id.to_string(),
+            dcs_id: id.to_string(),
+        },
+    }
+}
+
+/// Checks the init line; the parser's id is appended as the last word first, as iTerm2 builds
+/// `<line> <dcsID>`. None where iTerm2 logs and returns.
+pub fn parse_init(line: &str, dcs_id: &str) -> Option<Init> {
+    match parse_init_status(line, dcs_id) {
+        InitParse::Ok(init) => Some(init),
+        InitParse::BadArgs { .. } | InitParse::Ignore => None,
+    }
 }
 
 /// SSH_END's text `<id> <status> <type> ...` (VT100Terminal): the status is the leading
@@ -493,14 +524,18 @@ impl Parser {
                     // The newline is left for ground, which drops it.
                     let line = &rest[..k];
                     i += k;
-                    match std::str::from_utf8(line).ok().and_then(|s| parse_init(s, &self.dcs_id)) {
-                        Some(init) => {
+                    match std::str::from_utf8(line).ok().map(|s| parse_init_status(s, &self.dcs_id)) {
+                        Some(InitParse::Ok(init)) => {
                             self.client_unique_id = Some(init.unique_id.clone());
                             fed.tokens.push(Token::Init(init));
                             self.state = State::Ground;
                         }
+                        Some(InitParse::BadArgs { token, unique_id, dcs_id }) => {
+                            fed.tokens.push(Token::InitFailed { token, unique_id, dcs_id });
+                            return self.unhook(fed, &data[i..]);
+                        }
                         // Termurion unhooks on a rejected line too (iTerm2 stays hooked, bug B4).
-                        None => return self.unhook(fed, &data[i..]),
+                        Some(InitParse::Ignore) | None => return self.unhook(fed, &data[i..]),
                     }
                 }
                 State::Ground => {
@@ -1006,5 +1041,15 @@ mod tests {
         let body_fed = unseeded.feed(b"\x1b]1337;EndSSH=anything\x07after");
         assert!(body_fed.tokens.is_empty());
         assert_eq!(body_fed.rest.as_deref(), Some(&b"\x1b]1337;EndSSH=anything\x07after"[..]));
+
+        // Non-UTF-8 bash 3.2 printf %q payload succeeds while invalid UTF-8 / bad base64 emits InitFailed.
+        let mut p = Parser::new("dcs1");
+        let fed = p.feed(b"none 12345 Ym9vbA== - MTkyLjE2OC42NC4zIHByaW50ZiAlc1x8ICQnw1wyMzRuw68g8FwyMzdcMjMwXDIwMCcg\n");
+        let Token::Init(init) = &fed.tokens[0] else { panic!("{fed:?}") };
+        assert_eq!(crate::ssh_args::shell_words(&init.sshargs), ["192.168.64.3", "printf", "%s|", "\u{dc}n\u{ef} \u{1f600}"]);
+        assert_eq!(
+            Parser::new("dcs1").feed(b"none 12345 Ym9vbA== - %%%\n").tokens,
+            vec![Token::InitFailed { token: "none".into(), unique_id: "12345".into(), dcs_id: "dcs1".into() }]
+        );
     }
 }

@@ -27,6 +27,7 @@ pub struct Handshake {
     pub unique_id: String,
     pub encoded_ba: String,
     pub ssh_args: String,
+    pub inject_shell_integration: bool,
 }
 
 impl std::fmt::Debug for Handshake {
@@ -36,6 +37,7 @@ impl std::fmt::Debug for Handshake {
             .field("unique_id", &self.unique_id)
             .field("encoded_ba", &self.encoded_ba)
             .field("ssh_args", &self.ssh_args)
+            .field("inject_shell_integration", &self.inject_shell_integration)
             .finish()
     }
 }
@@ -63,7 +65,9 @@ pub fn parse_it2ssh(value: &str) -> Option<Vec<String>> {
 /// flags there is nothing to clear.
 pub fn send_conductor(value: &str, flags: Option<Vec<String>>) -> SendConductor {
     let Some(flags) = flags else { return SendConductor::Ignore };
-    let v = key_values(value, ';').get("v").map(|v| integer_value(v));
+    let kv = key_values(value, ';');
+    let v = kv.get("v").map(|v| integer_value(v));
+    let inject = kv.get("si").is_none_or(|si| si != "0");
     match v {
         None => SendConductor::Banner(OUT_OF_DATE),
         Some(v) if v < 3 => SendConductor::Banner(OUT_OF_DATE),
@@ -74,6 +78,7 @@ pub fn send_conductor(value: &str, flags: Option<Vec<String>>) -> SendConductor 
                 unique_id: unique_id.clone(),
                 encoded_ba: encoded_ba.clone(),
                 ssh_args: ssh_args.clone(),
+                inject_shell_integration: inject,
             }),
             _ => SendConductor::Ignore,
         },
@@ -144,7 +149,7 @@ mod tests {
     }
 
     fn h(token: &str, unique_id: &str, encoded_ba: &str, ssh_args: &str) -> Handshake {
-        Handshake { token: token.into(), unique_id: unique_id.into(), encoded_ba: encoded_ba.into(), ssh_args: ssh_args.into() }
+        Handshake { token: token.into(), unique_id: unique_id.into(), encoded_ba: encoded_ba.into(), ssh_args: ssh_args.into(), inject_shell_integration: true }
     }
 
     #[test]

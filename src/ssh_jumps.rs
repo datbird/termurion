@@ -329,8 +329,8 @@ mod tests {
     fn jump_script_follows_iterm2() {
         assert_eq!(jump_script("BODY\n", "-p 22 h"), "#!/usr/bin/env bash\nrm $SELF\nunset SELF\nit2ssh_wrapper() {\nBODY\n\n}\nit2ssh_wrapper -p 22 h ");
         assert!(IT2SSH.starts_with("#!"));
-        assert_eq!(IT2SSH.lines().count(), 193);
-        assert_eq!(IT2SSH.matches('\n').count(), 193, "the file ends with a newline, as wc -l counts");
+        assert_eq!(IT2SSH.lines().count(), 286);
+        assert_eq!(IT2SSH.matches('\n').count(), 286, "the file ends with a newline, as wc -l counts");
     }
 
     #[test]

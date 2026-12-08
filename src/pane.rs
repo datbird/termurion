@@ -1814,6 +1814,7 @@ impl Pane {
     /// exists: `writeTaskNoBroadcast`, so framed when it2ssh runs in a framed shell (`PS:4280-4285`),
     /// never typed into framer.py's stdin.
     pub fn ssh_send_conductor(&mut self, h: &crate::ssh_handshake::Handshake) {
+        self.ssh.record_inject(&h.unique_id, h.inject_shell_integration);
         if let Some(bytes) = crate::ssh_session::conductor_bytes(h, crate::ssh_session::CONDUCTOR_READY) {
             self.reply(&bytes);
         }
@@ -1948,6 +1949,111 @@ impl Pane {
         true
     }
 
+    /// Marks this pane as an adopted orphan whose SSH Integration state was never saved (`2190c6531`).
+    pub fn mark_adopted_as_orphan(&mut self) {
+        self.ssh.adopted_as_orphan_without_ssh_check = true;
+    }
+
+    /// Whether a live `ssh` or `it2ssh` process is currently running under this pane's shell.
+    pub fn has_live_ssh_client(&self) -> bool {
+        self.shell_pid().is_some_and(crate::platform::proc::has_ssh_client)
+    }
+
+    /// Tears down a hook whose `it2ssh` parameters could not be decoded (`e6e13ee0b`): asks the
+    /// waiting `conductor.sh` to quit without starting, clears pending jumps if outermost, shows
+    /// the unreadable-arguments banner, and releases the hook.
+    pub fn fail_init_hook(&mut self, unique_id: &str, dcs_id: &str, depth: i32, prefix: &str) {
+        let can_accept = self
+            .ssh
+            .recovery_refusals
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .should_accept_hook(depth - 1, (!unique_id.is_empty()).then_some(unique_id));
+        if !can_accept {
+            self.let_go_ssh_hook(depth);
+            return;
+        }
+        if !self.ssh_init_fits(depth) {
+            return;
+        }
+        let outermost = self.conductor.is_none();
+        if outermost {
+            self.pending_jumps.clear();
+        }
+        let mut c = crate::conductor::Conductor::new(
+            crate::conductor::Setup {
+                dcs_id: dcs_id.to_string(),
+                client_unique_id: unique_id.to_string(),
+                ..Default::default()
+            },
+            self.conductor.take(),
+            prefix,
+        );
+        c.quit_without_starting();
+        self.ssh.chain.push(crate::ssh_session::Hop {
+            unique_id: unique_id.to_string(),
+            location: String::new(),
+        });
+        self.conductor = Some(Box::new(c));
+        self.apply_ssh_effects();
+
+        let (parent_depth, parent_framing) = self
+            .conductor
+            .as_deref()
+            .and_then(|c| c.parent.as_deref())
+            .map_or((-1, false), |p| (p.depth(), p.framing()));
+        self.own_mut().append_banner(crate::conductor::SSH_ARGUMENTS_UNREADABLE);
+        if !unique_id.is_empty() {
+            self.ssh.record_disconnected(unique_id.to_string());
+            self.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).refuse(parent_depth, &[unique_id.to_string()]);
+        } else {
+            self.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).refuse(parent_depth, &[]);
+        }
+        if !dcs_id.is_empty() {
+            self.ssh.record_let_go_dcs(dcs_id.to_string());
+        }
+        self.ssh_unhook_conductor();
+        if !parent_framing {
+            self.state().ssh_hook.unhook();
+        } else {
+            self.state().ssh_hook.let_go_owner(depth);
+        }
+        self.take_ssh_held();
+    }
+
+    /// Forgets the restored SSH Integration state when the reattached job no longer runs an `ssh`
+    /// client, and refuses framer recovery at every depth until a new connection hooks (`23090b7cd`).
+    pub fn forget_restored_conductor_whose_ssh_ended(&mut self) {
+        let client_ids = self.conductor.as_ref().map(|c| c.client_ids()).unwrap_or_default();
+        self.state().ssh_hook.forbid_recovery();
+        self.state().ssh_hook.unhook();
+        while let Some(c) = self.conductor.as_deref() {
+            let dcs_id = c.setup.dcs_id.clone();
+            let uid = c.setup.client_unique_id.clone();
+            if !dcs_id.is_empty() {
+                self.ssh.record_let_go_dcs(dcs_id);
+            }
+            if !uid.is_empty() {
+                self.ssh.record_disconnected(uid);
+            }
+            self.ssh_unhook_conductor();
+        }
+        self.ssh.was_ssh = false;
+        self.ssh_held.clear();
+        self.refuse_framer_recovery_for_ended_ssh(&client_ids);
+    }
+
+    /// Refuses framer recovery for a saved conductor whose `ssh` process ended before reattach.
+    pub fn refuse_restored_conductor_whose_ssh_ended(&mut self, saved_json: &str) {
+        let client_ids = crate::conductor::Conductor::from_json(saved_json).map(|c| c.client_ids()).unwrap_or_default();
+        self.refuse_framer_recovery_for_ended_ssh(&client_ids);
+    }
+
+    fn refuse_framer_recovery_for_ended_ssh(&mut self, client_ids: &[String]) {
+        self.state().ssh_hook.forbid_recovery();
+        self.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).refuse(-1, client_ids);
+    }
+
     /// screenEndSSH (`PS:20253-20275`) for the pane: the hops end through the innermost one
     /// with `unique_id`, then one conductor per ended hop is popped, innermost first, so the
     /// outermost popped one's saved state is what remains. The count comes before the end,
@@ -1983,6 +2089,11 @@ impl Pane {
                 self.ssh_held.clear();
             }
             self.reply(crate::ssh_session::END_WRITE);
+        } else {
+            // No connection of ours started this it2ssh (e.g., ssh failed before connecting),
+            // yet it2ssh still waits for an answer (`21bc38e28`). Send only a bare ^C, never a
+            // newline that could execute a command.
+            self.reply(b"\x03");
         }
         banner
     }
@@ -2029,6 +2140,14 @@ impl Pane {
         }
         if parent_depth >= 0 && crate::conductor::child_depth(self.conductor.as_deref()) != parent_depth + 1 {
             self.state().ssh_hook.end_recovery();
+            return;
+        }
+        let adopted_orphan = std::mem::take(&mut self.ssh.adopted_as_orphan_without_ssh_check);
+        if adopted_orphan && self.conductor.is_none() && !self.has_live_ssh_client() {
+            // An adopted orphan job with no live ssh client has unread framer output from a dead
+            // connection; refuse recovery so cmVjb3Zlcg== is never typed into its shell (`2190c6531`).
+            self.state().ssh_hook.end_recovery();
+            self.refuse_framer_recovery_for_ended_ssh(&[]);
             return;
         }
         self.own_mut().append_banner(crate::ssh_recovery::RECOVERING);
@@ -4084,7 +4203,8 @@ mod tests {
         p.ssh.chain.push(Hop { unique_id: "a".into(), location: "a.example".into() });
         assert!(!p.apply_ssh_effects());
         assert!(p.tmux_io().unwrap().take_input().starts_with(b"\x03U\n"), "the prefix, then getshell");
-        assert_eq!(p.conductor.as_ref().unwrap().queue_writes(), !nested);
+        // An unframed unhooked parent never vetoes child writes (`caabf13d0`).
+        assert!(p.conductor.as_ref().unwrap().queue_writes());
         p
     }
 
@@ -4096,6 +4216,7 @@ mod tests {
         let mut c = p.conductor.as_deref_mut();
         while let Some(x) = c {
             x.setup.parsed.hostname = format!("{}.example", x.setup.client_unique_id);
+            x.has_ended = false;
             guids.insert(0, x.guid.clone());
             x.set_framed_pid(Some(10));
             c = x.parent.as_deref_mut();
@@ -4475,13 +4596,13 @@ mod tests {
         assert_eq!(p.tmux_io().unwrap().take_input(), b"\x03\n");
         assert!(p.ssh_held.is_empty());
 
-        // An id no hop has: nothing ends (`PS:20255-20259`), so they stay held.
+        // An id no hop has: nothing ends, and bare ^C is sent (held during setup, `21bc38e28`).
         let mut p = hooked_setup(std::time::Instant::now(), false);
         p.ssh.stop_queueing();
         p.write_session(b"ls\r");
         assert_eq!(p.end_ssh("zzz"), None);
         assert!(p.tmux_io().unwrap().take_input().is_empty());
-        assert_eq!(p.ssh_held, b"ls\r");
+        assert_eq!(p.ssh_held, b"ls\r\x03");
     }
 
     #[test]
@@ -5922,7 +6043,7 @@ mod tests {
         // writeTaskNoBroadcast does (`PS:20298-20300`, `PS:4280-4285`), never into its stdin.
         let mut p = framing_root();
         wire(&mut p);
-        let h = crate::ssh_handshake::Handshake { token: "a".into(), unique_id: "b".into(), encoded_ba: "c".into(), ssh_args: "d".into() };
+        let h = crate::ssh_handshake::Handshake { token: "a".into(), unique_id: "b".into(), encoded_ba: "c".into(), ssh_args: "d".into(), inject_shell_integration: true };
         p.ssh_send_conductor(&h);
         let bytes = crate::ssh_session::conductor_bytes(&h, true).unwrap();
         assert_eq!(wire(&mut p), sent_to(100, &bytes));
@@ -7138,5 +7259,120 @@ mod tests {
         let outs2 = p2.take_ssh();
         assert!(outs2.iter().any(|o| matches!(o, Out::Ssh(Token::Unhook(_), 1))), "matching cid-1 unhooks depth 1: {outs2:?}");
         assert!(!osc135("unhook").is_empty());
+    }
+
+    #[test]
+    fn the_unreadable_arguments_banner_follows_iterm2() {
+        use crate::ssh_fixtures::dcs_hook;
+        let mut p = Pane::tmux(10, 1, 3, 180, 10);
+        p.pending_jumps.push(crate::ssh_jumps::Reconnection {
+            sshargs: "jump.example".into(),
+            initial_directory: None,
+            boolargs: String::new(),
+        });
+        let raw = dcs_hook("none", "cid-bad", "Ym9vbA==", "%%%");
+        p.tmux_io().unwrap().push_output(&raw);
+        p.pump();
+        let outs = p.take_ssh();
+        let dcs_id = match outs.first() {
+            Some(crate::ssh_hook::Out::Ssh(
+                crate::conductor_parser::Token::InitFailed { token, unique_id, dcs_id },
+                0,
+            )) => {
+                assert_eq!((token.as_str(), unique_id.as_str()), ("none", "cid-bad"));
+                dcs_id.clone()
+            }
+            _ => panic!("expected InitFailed: {outs:?}"),
+        };
+        p.fail_init_hook("cid-bad", &dcs_id, 0, "PFX");
+        assert!(p.conductor.is_none());
+        assert!(p.pending_jumps.is_empty(), "outermost failure clears remaining jumps");
+        let sent = p.tmux_io().unwrap().take_input();
+        let sent_text = String::from_utf8_lossy(&sent);
+        assert!(sent_text.contains("\u{3}PFX\n") && sent_text.contains("cXVpdA==\n"), "quit sent to conductor.sh: {sent_text:?}");
+        let screen = p.screen().all_text();
+        assert!(screen.contains(crate::conductor::SSH_ARGUMENTS_UNREADABLE), "{screen}");
+        assert!(crate::conductor::SSH_ARGUMENTS_UNREADABLE.contains("Termurion"));
+    }
+
+    #[test]
+    fn a_bare_control_c_answers_an_endssh_with_no_connection() {
+        // Standalone pane with no connection: bare ^C only, never a newline (`21bc38e28`).
+        let mut p = Pane::tmux(11, 1, 3, 80, 10);
+        assert_eq!(p.end_ssh("999"), None);
+        assert!(p.conductor.is_none());
+        assert_eq!(p.tmux_io().unwrap().take_input(), b"\x03");
+
+        // Nested it2ssh whose ssh never connected inside a framing root keeps root live.
+        let mut root_p = framed_root();
+        assert_eq!(root_p.end_ssh("999"), None);
+        assert!(root_p.conductor.is_some());
+        let wire_bytes = wire(&mut root_p);
+        assert_eq!(wire_bytes, sent_to(100, b"\x03"));
+    }
+
+    #[test]
+    fn disconnect_works_before_the_framer_starts() {
+        let mut p = hooked_setup(std::time::Instant::now(), false);
+        let c = p.conductor.as_mut().unwrap();
+        assert!(!c.framing());
+        assert!(c.can_quit(), "Disconnect is allowed during pre-framer setup (270ca41c4)");
+        c.quit();
+        let fx = p.apply_ssh_effects();
+        assert!(fx, "quit triggers state cleanup");
+        assert!(p.conductor.is_none());
+        let written = p.tmux_io().unwrap().take_input();
+        assert!(String::from_utf8_lossy(&written).contains("cXVpdA==\n"), "pre-framer quit written");
+
+        // After handle_unhook (login shell without framer) or after restore without framer,
+        // can_quit is false and quit sends nothing (`e0f077e36`).
+        let mut unframed = hooked_setup(std::time::Instant::now(), false);
+        unframed.conductor.as_mut().unwrap().handle_unhook();
+        assert!(!unframed.conductor.as_ref().unwrap().can_quit());
+        let _ = unframed.tmux_io().unwrap().take_input();
+        unframed.conductor.as_mut().unwrap().quit();
+        unframed.apply_ssh_effects();
+        assert!(unframed.tmux_io().unwrap().take_input().is_empty());
+    }
+
+    #[test]
+    fn restored_shells_get_no_framer_commands() {
+        use crate::conductor::{Conductor, Setup};
+        // Restoring saved conductor JSON without framing (`F-950`) sends no reset/framer commands
+        // and cannot quit with pre-framer quit.
+        let mut orig = Conductor::new(Setup { client_unique_id: "c1".into(), dcs_id: "dcs1".into(), sshargs: "h".into(), ..Default::default() }, None, "P");
+        orig.handle_unhook();
+        let restored = Conductor::from_json(&orig.json()).unwrap();
+        assert!(!restored.framing() && !restored.can_quit());
+        let mut p = Pane::tmux(12, 1, 3, 80, 10);
+        let tree = crate::ssh_recovery::Tree([(0, ("dcs1".into(), crate::ssh_recovery::Tree::default()))].into());
+        assert!(p.restore_conductor(&orig.json(), "dcs1", &tree));
+        assert!(p.tmux_io().unwrap().take_input().is_empty(), "restored unframed conductor writes zero framer commands");
+        p.conductor.as_mut().unwrap().quit();
+        p.apply_ssh_effects();
+        assert!(p.tmux_io().unwrap().take_input().is_empty(), "quit on restored unframed conductor writes nothing");
+    }
+
+    #[test]
+    fn a_restored_connection_whose_ssh_ended_is_not_recovered() {
+        use crate::ssh_fixtures::osc134;
+        // Reattached pane whose saved ssh ended (`23090b7cd`): unread framer output must not recover.
+        let mut p = framed_root();
+        p.note_ssh_session();
+        p.forget_restored_conductor_whose_ssh_ended();
+        assert!(p.conductor.is_none());
+        let _ = p.tmux_io().unwrap().take_input();
+        p.tmux_io().unwrap().push_output(&osc134("%output autopoll 9001 -1 0"));
+        p.pump();
+        assert!(p.take_ssh().is_empty(), "refused recovery draws instead of recovering");
+        assert!(p.conductor.is_none());
+        assert!(p.tmux_io().unwrap().take_input().is_empty(), "never types cmVjb3Zlcg==");
+
+        // Adopted orphan job with no live ssh client (`2190c6531`): first recovery attempt refuses.
+        let mut orphan = Pane::tmux(13, 1, 3, 80, 10);
+        orphan.mark_adopted_as_orphan();
+        orphan.begin_framer_recovery(-1);
+        assert!(orphan.conductor.is_none());
+        assert!(orphan.tmux_io().unwrap().take_input().is_empty(), "orphan without ssh never starts recovery");
     }
 }

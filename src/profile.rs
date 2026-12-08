@@ -495,11 +495,17 @@ pub fn command_line(p: &Profile, default_shell: &str, it2ssh: Option<&std::path:
     match p.string("Custom Command").as_str() {
         "Yes" | "Custom Shell" if !p.string("Command").trim().is_empty() => p.string("Command"),
         "SSH" if !p.string("Command").trim().is_empty() => {
-            let program = match it2ssh.filter(|_| ssh_integrated(p, it2ssh)) {
+            let integrated = ssh_integrated(p, it2ssh);
+            let program = match it2ssh.filter(|_| integrated) {
                 Some(exe) => format!("\"{}\"", exe.display()),
                 None => "ssh".to_string(),
             };
-            format!("{program} {}", p.string("Command")).trim().to_string()
+            let no_si = if integrated && !p.bool("Load Shell Integration Automatically") {
+                "--no-shell-integration "
+            } else {
+                ""
+            };
+            format!("{program} {no_si}{}", p.string("Command")).trim().to_string()
         }
         _ => default_shell.to_string(),
     }
@@ -694,6 +700,9 @@ mod tests {
         p.set("Custom Command", s("SSH"));
         p.set("Command", s("user@host -p 2222"));
         assert!(is_ssh(&p));
+        // "Load Shell Integration Automatically" defaults to false: SSH profile passes --no-shell-integration.
+        assert_eq!(command_line(&p, "pwsh.exe", Some(u)), "\"C:\\T\\utilities\\it2ssh.exe\" --no-shell-integration user@host -p 2222");
+        p.set("Load Shell Integration Automatically", toml::Value::Boolean(true));
         assert_eq!(command_line(&p, "pwsh.exe", Some(u)), "\"C:\\T\\utilities\\it2ssh.exe\" user@host -p 2222");
         assert!(ssh_integrated(&p, Some(u)));
         assert!(!ssh_integrated(&p, None));

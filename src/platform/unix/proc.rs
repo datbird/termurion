@@ -98,6 +98,11 @@ pub fn descendants_now(shell: u32) -> Result<Vec<Proc>, String> {
     Ok(proctree::descendants(&procs, shell).into_iter().cloned().collect())
 }
 
+/// Whether a live `ssh` or `it2ssh` client runs at or under `pid`.
+pub fn has_ssh_client(pid: u32) -> bool {
+    crate::jobwatch::has_ssh_client(pid)
+}
+
 /// Whether the process `pid` still runs and is the one started at `created` (a reused pid is
 /// another process).
 pub fn process_alive(pid: u32, created: u64) -> bool {

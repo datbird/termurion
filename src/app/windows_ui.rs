@@ -149,7 +149,7 @@ pub(super) struct WinSlot {
     tool_loaded: HashMap<String, super::tool_web_ui::Loaded>,
     /// What Shell > ssh > Disconnect last showed: the focused session's identity, None for none
     /// (the outer None: not shown yet). Per window, since each window has its own menu bar.
-    ssh_menu_shown: Option<(Option<String>, bool, bool)>,
+    ssh_menu_shown: Option<(Option<String>, bool, bool, bool)>,
     /// What Shell > ssh > Download Files last showed in this window (P21).
     download_files_shown: Option<bool>,
     /// Whether this window showed blinking text at its last `tick_cursor`.

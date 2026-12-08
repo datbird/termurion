@@ -24,6 +24,9 @@ pub const TRANSPORT_VAR: &str = "TERMURION_SSH_TRANSPORT";
 pub const NEEDS_PROFILE: &str =
     "it2ssh: SSH integration needs a session from a Termurion SSH profile (Settings > Profiles > General > Command type: SSH); running plain ssh.";
 
+pub const MISPLACED_NO_SI: &str =
+    "it2ssh: --no-shell-integration must be the first argument, before any ssh options and the host.";
+
 /// bash 5.2's `printf "%q " "$@"` in a UTF-8 locale (`lib/sh/shquote.c`): each word quoted
 /// and followed by one space.
 pub fn requote(args: &[String]) -> String {
@@ -110,9 +113,25 @@ pub struct Parsed {
 /// Kept quirks: `--` is matched as an option (its own case is dead), and an option's whole
 /// text after its dash is looked for in `boolean` as a literal substring, so `--`, `-vvv` and
 /// `-tt` take the next word as their value.
+/// Whether an option word (like `-t`, `-tv`, or `-p`) leaves its value to the next word:
+/// getopt reads letters until one that takes a value, which takes the rest of the word, or the
+/// next word if nothing is left (`IS:115-126`).
+fn option_wants_next_word(word: &str, boolean: &str) -> bool {
+    let mut chars = word.chars();
+    let Some('-') = chars.next() else { return false };
+    for ch in chars {
+        if !boolean.contains(ch) {
+            return word.ends_with(ch);
+        }
+    }
+    false
+}
+
+/// it2ssh's arguments sorted as its loop sorts them (`IS:128-187`).
 pub fn parse(args: &[String], boolean: &str, force_tty: bool) -> Result<Parsed, String> {
     let mut p = Parsed { user_args: Vec::new(), host: String::new(), command: Vec::new() };
     let (mut args_allowed, mut expect_value, mut has_t) = (true, false, false);
+    let (mut saw_ddash, mut post_host_options, mut post_host_value) = (false, true, false);
     for a in args {
         if expect_value {
             p.user_args.push(a.clone());
@@ -121,11 +140,31 @@ pub fn parse(args: &[String], boolean: &str, force_tty: bool) -> Result<Parsed, 
             if p.host.is_empty() {
                 p.host = a.clone();
             } else {
+                if !saw_ddash && post_host_options {
+                    if post_host_value {
+                        post_host_value = false;
+                    } else if a == "--" {
+                        post_host_options = false;
+                    } else if a == "--no-shell-integration" {
+                        return Err(MISPLACED_NO_SI.to_string());
+                    } else if a.starts_with('-') && a.len() > 1 {
+                        if option_wants_next_word(a, boolean) {
+                            post_host_value = true;
+                        }
+                    } else {
+                        post_host_options = false;
+                    }
+                }
                 p.command.push(a.clone());
             }
         } else {
             match a.as_str() {
                 "-N" | "-n" | "-f" | "-G" => return Err(not_interactive(a)),
+                "--" => {
+                    args_allowed = false;
+                    saw_ddash = true;
+                }
+                "--no-shell-integration" => return Err(MISPLACED_NO_SI.to_string()),
                 "-t" => {
                     has_t = true;
                     p.user_args.push(a.clone());
@@ -169,11 +208,16 @@ pub fn osc(term: Option<&str>, body: &str) -> String {
     }
 }
 
-/// The three handshake OSCs the remote prints (`IS:134-147`).
+/// The three handshake OSCs the remote prints (`IS:201-214`).
 pub fn intro(env_b64: &str, token: &str, unique_id: &str, encoded_ba: &str, ssh_args_b64: &str, term: Option<&str>) -> String {
+    intro_with_params(env_b64, token, unique_id, encoded_ba, ssh_args_b64, term, "v=3")
+}
+
+/// The three handshake OSCs with explicit `SendConductor=` parameters (such as `"v=3;si=0"`).
+pub fn intro_with_params(env_b64: &str, token: &str, unique_id: &str, encoded_ba: &str, ssh_args_b64: &str, term: Option<&str>, send_conductor_params: &str) -> String {
     osc(term, &format!("1337;Env=report=all:{env_b64}"))
         + &osc(term, &format!("1337;it2ssh={token} {unique_id} {encoded_ba} {ssh_args_b64}"))
-        + &osc(term, "1337;SendConductor=v=3")
+        + &osc(term, &format!("1337;SendConductor={send_conductor_params}"))
 }
 
 /// The remote command (`IS:154-159`): echo off, print a space and `intro`, skip to the
@@ -203,9 +247,13 @@ pub fn unique_id(a: u32, b: u32) -> String {
     format!("{a}{b}")
 }
 
-/// ssh's usage as it2ssh prints it (`IS:7`): the first `usage: ssh` of each line renamed.
+/// ssh's usage as it2ssh prints it (`IS:9`, `IS:76`): the first `usage: ssh` of each line renamed.
 pub fn usage_text(ssh_usage: &str) -> String {
-    ssh_usage.split_inclusive('\n').map(|line| line.replacen("usage: ssh", "usage: it2ssh", 1)).collect()
+    usage_text_as(ssh_usage, "usage: it2ssh")
+}
+
+fn usage_text_as(ssh_usage: &str, replacement: &str) -> String {
+    ssh_usage.split_inclusive('\n').map(|line| line.replacen("usage: ssh", replacement, 1)).collect()
 }
 
 /// A line that ends the wait after EndSSH (`IS:188-191`): empty, or the one byte `^C`, once
@@ -247,51 +295,70 @@ fn ssh_usage(ssh: &str, io: &mut Io) -> Result<(i32, String), String> {
     (io.run)(&c).map(|o| (o.code, String::from_utf8_lossy(&o.stdout).into_owned()))
 }
 
+fn run_usage(io: &mut Io, replacement: &str) -> i32 {
+    match ssh_usage(DEFAULT_SSH, io) {
+        Ok((_, text)) => {
+            let _ = io.err.write_all(usage_text_as(&text, replacement).as_bytes());
+            let _ = io.err.flush();
+            1
+        }
+        Err(e) => {
+            say(io.err, &format!("it2ssh: ssh: {e}"));
+            127
+        }
+    }
+}
+
 fn run_with(args: &[String], io: &mut Io) -> i32 {
     let env_ssh = (io.env)("SSH").filter(|s| !s.is_empty());
     let ssh = env_ssh.as_deref().unwrap_or(DEFAULT_SSH).to_string();
-    // `IS:6-9`: plain `ssh`, not `$SSH`; under pipefail ssh's own failure is the code.
+    // `IS:8-11`: plain `ssh`, not `$SSH`; always exits 1 when usage is shown.
     if args.is_empty() {
-        return match ssh_usage(DEFAULT_SSH, io) {
-            Ok((code, text)) => {
-                let _ = io.err.write_all(usage_text(&text).as_bytes());
-                let _ = io.err.flush();
-                if code != 0 { code } else { 1 }
-            }
-            Err(e) => {
-                say(io.err, &format!("it2ssh: ssh: {e}"));
-                127
-            }
-        };
+        return run_usage(io, "usage: it2ssh");
     }
+    let (send_conductor_params, rest) = if args.first().map(String::as_str) == Some("--no-shell-integration") {
+        let rest = &args[1..];
+        if rest.is_empty() {
+            return run_usage(io, "usage: it2ssh [--no-shell-integration]");
+        }
+        ("v=3;si=0", rest)
+    } else {
+        ("v=3", args)
+    };
     let chosen = crate::ssh_transport::label(crate::ssh_transport::CHOSEN);
     if (io.env)(TRANSPORT_VAR).as_deref() != Some(chosen) {
         say(io.err, NEEDS_PROFILE);
-        return plain_ssh(&ssh, args, io);
+        return plain_ssh(&ssh, rest, io);
     }
     let token = (io.secret)().unwrap_or_else(|| NO_TOKEN.to_string());
-    let ssh_args_b64 = b64(requote(args).as_bytes());
+    let ssh_args_b64 = b64(requote(rest).as_bytes());
     let (a, b) = ((io.random)(), (io.random)());
     let uid = unique_id(a, b);
-    let boolean = ssh_usage(&ssh, io).map(|(_, text)| boolean_args(&text)).unwrap_or_default();
-    let parsed = match parse(args, &boolean, !io.stdin_tty) {
+    let boolean = format!("{}12", ssh_usage(&ssh, io).map(|(_, text)| boolean_args(&text)).unwrap_or_default());
+    let parsed = match parse(rest, &boolean, !io.stdin_tty) {
         Ok(p) => p,
         Err(m) => {
-            say(io.out, &m);
+            let w: &mut dyn Write = if m == MISPLACED_NO_SI { io.err } else { io.out };
+            say(w, &m);
             return 1;
         }
     };
     let term = util_cli::term(io);
     let term = term.as_deref();
     let env = b64(env_listing(&(io.env_all)()).as_bytes());
-    let intro = intro(&env, &token, &uid, &b64(boolean.as_bytes()), &ssh_args_b64, term);
+    let intro = intro_with_params(&env, &token, &uid, &b64(boolean.as_bytes()), &ssh_args_b64, term, send_conductor_params);
     let argv = ssh_argv(&parsed, &sanitized(&intro));
     let c = Cmd { program: ssh, args: argv, cwd: None, stdin: None, inherit: true, quiet: false, env: Vec::new(), merge_stderr: false };
-    if let Err(e) = (io.run)(&c) {
-        say(io.err, &format!("it2ssh: {e}"));
-    }
-    // `IS:175-193`: echo and signals off, EndSSH, then wait for Termurion's `^C` line or a blank
-    // one, so a conductor typed after ssh died never reaches the local shell.
+    let ssh_status = match (io.run)(&c) {
+        Ok(o) => o.code,
+        Err(e) => {
+            say(io.err, &format!("it2ssh: {e}"));
+            127
+        }
+    };
+    // `IS:243-286`: echo and signals off, EndSSH, then wait for Termurion's `^C` or a blank
+    // line, so a conductor typed after ssh died never reaches the local shell. A bare `^C`
+    // (when no connection existed) finishes without waiting for a newline (`min 0 time 1`).
     let console = io.tty.is_console();
     if console {
         io.tty.set_mode(Mode::Raw);
@@ -311,6 +378,12 @@ fn run_with(args: &[String], io: &mut Io) -> i32 {
         };
         match byte {
             None => break,
+            Some(0x03) => {
+                if console {
+                    let _ = io.tty.read(Some(std::time::Duration::from_millis(100)));
+                }
+                break;
+            }
             Some(b'\n' | b'\r') => {
                 if line_ends_wait(&line) {
                     break;
@@ -321,7 +394,7 @@ fn run_with(args: &[String], io: &mut Io) -> i32 {
         }
     }
     io.tty.restore();
-    0
+    ssh_status
 }
 
 #[cfg(test)]
@@ -379,10 +452,16 @@ mod tests {
 
     #[test]
     fn parse_follows_iterm2() {
-        let p = |a: &[&str]| parse(&strings(a), B, false);
+        let all_b = format!("{B}12");
+        let p = |a: &[&str]| parse(&strings(a), &all_b, false);
         assert_eq!(p(&["-p", "2222", "user@host"]), Ok(parsed(&["-p", "2222", "-t"], "user@host", &[])));
         assert_eq!(p(&["-t", "-o", "ServerAliveInterval=30", "host", "ls", "-l"]), Ok(parsed(&["-t", "-o", "ServerAliveInterval=30"], "host", &["ls", "-l"])));
-        assert_eq!(p(&["--", "host"]), Ok(parsed(&["--", "host", "-t"], "", &[])));
+        assert_eq!(p(&["--", "host"]), Ok(parsed(&["-t"], "host", &[])));
+        assert_eq!(p(&["--", "host", "--no-shell-integration"]), Ok(parsed(&["-t"], "host", &["--no-shell-integration"])));
+        assert_eq!(p(&["host", "echo", "--no-shell-integration"]), Ok(parsed(&["-t"], "host", &["echo", "--no-shell-integration"])));
+        assert_eq!(p(&["host", "-t", "echo", "--no-shell-integration"]), Ok(parsed(&["-t"], "host", &["-t", "echo", "--no-shell-integration"])));
+        assert_eq!(p(&["host", "-p", "--no-shell-integration"]), Ok(parsed(&["-t"], "host", &["-p", "--no-shell-integration"])));
+        assert_eq!(p(&["host", "-2", "echo", "--no-shell-integration"]), Ok(parsed(&["-t"], "host", &["-2", "echo", "--no-shell-integration"])));
         assert_eq!(p(&["-vvv", "host"]), Ok(parsed(&["-vvv", "host", "-t"], "", &[])));
         assert_eq!(p(&["-tt", "host"]), Ok(parsed(&["-tt", "host", "-t"], "", &[])));
         assert_eq!(p(&["-v", "host"]), Ok(parsed(&["-v", "-t"], "host", &[])));
@@ -465,8 +544,8 @@ mod tests {
     fn argv_for(h: &Harness, args: &[&str], token: &str, force_tty: bool) -> Vec<String> {
         let vars: Vec<(String, String)> = h.env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
         let term = h.env.get("TERM").map(String::as_str);
-        let i = intro(&b64(env_listing(&vars).as_bytes()), token, "1234512345", "NDZBYUNmR2dLa01ObnFzVHRWdlh4WXk=", &b64(requote(&strings(args)).as_bytes()), term);
-        ssh_argv(&parse(&strings(args), B, force_tty).unwrap(), &sanitized(&i))
+        let i = intro(&b64(env_listing(&vars).as_bytes()), token, "1234512345", &b64(format!("{B}12").as_bytes()), &b64(requote(&strings(args)).as_bytes()), term);
+        ssh_argv(&parse(&strings(args), &format!("{B}12"), force_tty).unwrap(), &sanitized(&i))
     }
 
     #[test]
@@ -481,7 +560,8 @@ mod tests {
         assert_eq!(h.runs.len(), 2);
         assert_eq!(h.runs[0], cmd(r"C:\ssh\ssh.exe", vec![], false, true));
         assert_eq!(h.runs[1], cmd(r"C:\ssh\ssh.exe", argv_for(&h, &["-p", "2222", "user@host"], "none", false), true, false));
-        assert!(h.runs[1].args.iter().any(|a| a.contains("it2ssh=none 1234512345 NDZBYUNmR2dLa01ObnFzVHRWdlh4WXk= LXAgMjIyMiB1c2VyQGhvc3Qg\x07")));
+        let ba = b64(format!("{B}12").as_bytes());
+        assert!(h.runs[1].args.iter().any(|a| a.contains(&format!("it2ssh=none 1234512345 {ba} LXAgMjIyMiB1c2VyQGhvc3Qg\x07"))));
         assert_eq!(h.out, b"\x1b]1337;EndSSH=1234512345\x07");
         assert!(h.err.is_empty(), "{:?}", String::from_utf8_lossy(&h.err));
         assert_eq!(h.tty.modes, [Mode::Raw]);
@@ -545,9 +625,9 @@ mod tests {
     #[test]
     fn it2ssh_errors_follow_iterm2() {
         let chosen = label(CHOSEN);
-        // No arguments: plain ssh's usage, renamed, on standard error; ssh's code.
+        // No arguments: plain ssh's usage, renamed, on standard error; always exits 1 (`IS:8-11`).
         let mut h = ready_harness(&[("SSH", r"C:\ssh\ssh.exe"), (TRANSPORT_VAR, chosen)]);
-        assert_eq!(h.with_io(&mut |io| run_with(&[], io)), 255);
+        assert_eq!(h.with_io(&mut |io| run_with(&[], io)), 1);
         assert_eq!(h.runs, [cmd("ssh", vec![], false, true)]);
         assert_eq!(String::from_utf8_lossy(&h.err), usage_text(WIN_USAGE));
         assert!(String::from_utf8_lossy(&h.err).starts_with("usage: it2ssh [-46"));
@@ -565,10 +645,10 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&h.out), format!("{}\n", not_interactive("-N")));
         assert_eq!(h.runs, [cmd("ssh", vec![], false, true)]);
 
-        // ssh cannot start: the error, then EndSSH and the wait as always.
+        // ssh cannot start: the error, then EndSSH and the wait as always, returning 127.
         let mut h = ready_harness(&[(TRANSPORT_VAR, chosen)]);
         h.answers = [Ok(Output { code: 255, stdout: WIN_USAGE.as_bytes().to_vec() }), Err("not found".into())].into();
-        assert_eq!(h.with_io(&mut |io| run_with(&strings(&["h"]), io)), 0);
+        assert_eq!(h.with_io(&mut |io| run_with(&strings(&["h"]), io)), 127);
         assert_eq!(String::from_utf8_lossy(&h.err), "it2ssh: not found\n");
         assert_eq!(h.out, b"\x1b]1337;EndSSH=1234512345\x07");
         assert!(h.tty.replies.is_empty(), "the wait read to its end");
@@ -579,5 +659,47 @@ mod tests {
         h.answers = [Err("x".into()), Ok(Output { code: 0, stdout: vec![] })].into();
         assert_eq!(h.with_io(&mut |io| run_with(&strings(&["-v", "h"]), io)), 0);
         assert_eq!(&h.runs[1].args[..3], strings(&["-v", "h", "-t"]).as_slice());
+    }
+
+    #[test]
+    fn it2ssh_exits_with_ssh_status() {
+        let chosen = label(CHOSEN);
+        // ssh's exit status propagates through EndSSH (bare ^C and ^C\n alike).
+        for (code, replies) in [(255, vec![Some(3)]), (42, vec![Some(3), Some(10)]), (0, vec![Some(10)])] {
+            let mut h = ready_harness(&[(TRANSPORT_VAR, chosen)]);
+            h.answers = [Ok(Output { code: 255, stdout: WIN_USAGE.as_bytes().to_vec() }), Ok(Output { code, stdout: vec![] })].into();
+            h.tty.replies = replies.into();
+            assert_eq!(h.with_io(&mut |io| run_with(&strings(&["h"]), io)), code);
+            assert!(h.tty.replies.is_empty(), "bare ^C consumes optional trailing newline or finishes cleanly");
+            assert!(h.tty.restored);
+        }
+        // --no-shell-integration alone shows usage naming [--no-shell-integration] and exits 1.
+        let mut h = ready_harness(&[(TRANSPORT_VAR, chosen)]);
+        assert_eq!(h.with_io(&mut |io| run_with(&strings(&["--no-shell-integration"]), io)), 1);
+        assert!(String::from_utf8_lossy(&h.err).starts_with("usage: it2ssh [--no-shell-integration]"));
+        // --no-shell-integration first sends SendConductor=v=3;si=0 and is never passed to ssh.
+        let mut h = ready_harness(&[("SSH", r"C:\ssh\ssh.exe"), (TRANSPORT_VAR, chosen)]);
+        assert_eq!(h.with_io(&mut |io| run_with(&strings(&["--no-shell-integration", "-p", "2222", "user@host"]), io)), 0);
+        assert!(!h.runs[1].args.iter().any(|a| a == "--no-shell-integration"));
+        assert!(h.runs[1].args.iter().any(|a| a.contains("SendConductor=v=3;si=0\x07")));
+    }
+
+    #[test]
+    fn it2ssh_refuses_misplaced_no_shell_integration() {
+        let chosen = label(CHOSEN);
+        for args in [
+            vec!["host", "--no-shell-integration"],
+            vec!["-p", "2222", "--no-shell-integration", "host"],
+            vec!["host", "-t", "--no-shell-integration"],
+            vec!["-p", "22", "host", "-t", "--no-shell-integration"],
+            vec!["host", "-p", "22", "--no-shell-integration"],
+            vec!["host", "-tv", "--no-shell-integration"],
+            vec!["host", "-2", "--no-shell-integration"],
+        ] {
+            let mut h = ready_harness(&[(TRANSPORT_VAR, chosen)]);
+            assert_eq!(h.with_io(&mut |io| run_with(&strings(&args), io)), 1, "{args:?}");
+            assert!(String::from_utf8_lossy(&h.err).contains("--no-shell-integration must be the first argument"), "{args:?}");
+            assert_eq!(h.runs.len(), 1, "{args:?} must never invoke ssh");
+        }
     }
 }

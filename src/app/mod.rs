@@ -1630,7 +1630,7 @@ pub struct App {
     tool_views: HashMap<String, crate::platform::browser::WebView>,
     tool_loaded: HashMap<String, tool_web_ui::Loaded>,
     /// What Shell > ssh > Disconnect & Remote host control last showed in this window (`swap_live`).
-    ssh_menu_shown: Option<(Option<String>, bool, bool)>,
+    ssh_menu_shown: Option<(Option<String>, bool, bool, bool)>,
     /// What Shell > ssh > Download Files last showed in this window, None until set (per window:
     /// `swap_live`, P21).
     download_files_shown: Option<bool>,

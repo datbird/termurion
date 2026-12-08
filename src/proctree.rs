@@ -189,6 +189,51 @@ pub fn descendants(procs: &[Proc], root: u32) -> Vec<&Proc> {
     walk(procs, root).into_iter().skip(1).map(|(p, _)| p).collect()
 }
 
+/// Depth cap of `SSHClientProcessLocator`: shell -> subshell/it2ssh -> wrapper -> ssh.
+const SSH_LOCATOR_MAX_DEPTH: usize = 6;
+
+fn ssh_word_matches(word: &str, first: bool) -> bool {
+    let base = strip_exe(word.rsplit(['\\', '/']).next().unwrap_or(word));
+    (first && base.eq_ignore_ascii_case("ssh")) || base.eq_ignore_ascii_case("it2ssh")
+}
+
+fn is_ssh_client(p: &Proc) -> bool {
+    let name = strip_exe(&p.name);
+    if name.eq_ignore_ascii_case("ssh") || name.eq_ignore_ascii_case("it2ssh") {
+        return true;
+    }
+    let Some(line) = p.cmdline.as_deref() else { return false };
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in line.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    words.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        words.push(cur);
+    }
+    words.iter().enumerate().any(|(idx, w)| ssh_word_matches(w, idx == 0))
+}
+
+/// Whether an `ssh` or `it2ssh` process runs at or under `root` within `SSH_LOCATOR_MAX_DEPTH`
+/// (`SSHClientProcessLocator.swift`, `23090b7cd`, `2190c6531`).
+pub fn has_ssh_client(procs: &[Proc], root: u32) -> bool {
+    if root == 0 {
+        return false;
+    }
+    walk(procs, root).into_iter().filter(|(_, d)| *d <= SSH_LOCATOR_MAX_DEPTH).any(|(p, _)| is_ssh_client(p))
+}
+
 /// What the window knows about one shell's job.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ShellJob {

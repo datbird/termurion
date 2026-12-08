@@ -824,9 +824,14 @@ pub fn setup_for_hook(init: &Init, local: bool, env: &[(String, String)], env_na
     }
 }
 
-/// The banner a hook appends (`TD:3860`), cut to `MAX_SHOWN` (the remote sends the args).
+/// Banner shown when `it2ssh`'s hook arguments cannot be decoded (`6fc99cb40`, `e6e13ee0b`).
+pub const SSH_ARGUMENTS_UNREADABLE: &str =
+    "SSH integration couldn\u{2019}t start because Termurion couldn\u{2019}t read the arguments given to it2ssh. Use ssh to connect without SSH integration.";
+
+/// The banner a hook appends (`TD:3860`, `e6e13ee0b`), with control chars escaped and cut to
+/// `MAX_SHOWN`.
 pub fn hook_banner(sshargs: &str) -> String {
-    shown(&format!("ssh {sshargs}"))
+    shown(&format!("ssh {}", crate::ssh_args::display_string(sshargs)))
 }
 
 /// The most characters of a remote-sized text (the hook banner, a failure reason naming the
@@ -1013,6 +1018,8 @@ pub struct Conductor {
     pub(crate) flow_next_tick: Option<Instant>,
     pub(crate) flow_pending_retry: Option<u8>,
     pub(crate) abandoned: bool,
+    pub(crate) has_ended: bool,
+    pub(crate) restored: bool,
 }
 
 /// Flow control telemetry snapshot for one conductor in a pane (`Task 6`).
@@ -1108,6 +1115,8 @@ impl Conductor {
             flow_next_tick: None,
             flow_pending_retry: None,
             abandoned: false,
+            has_ended: false,
+            restored: false,
         }
     }
 
@@ -1445,11 +1454,18 @@ impl Conductor {
         }
     }
 
-    /// queueWrites (`CD:656-670`): the session holds its writes while this is true. Only
-    /// `write()` clears iTerm2's own flag, and Termurion's writes are never held, so the flag
-    /// is the state; a conductor under an unhooked parent never holds writes.
+    /// Whether Disconnect can end this connection (`e0f077e36`): a framing conductor always
+    /// can; an unframed one only during pre-framer `conductor.sh` setup (not after unhook/end,
+    /// and not after state restoration).
+    pub fn can_quit(&self) -> bool {
+        self.framing() || (!self.has_ended && !self.restored)
+    }
+
+    /// queueWrites (`CD:656-670`, `caabf13d0`): the session holds its writes while this is true,
+    /// transitive only through a framing parent. A parent without a framer passes writes straight
+    /// through once unhooked, so it has no say.
     pub fn queue_writes(&self) -> bool {
-        !self.unhooked() && self.parent.as_ref().is_none_or(|p| p.queue_writes())
+        !self.unhooked() && self.parent.as_deref().filter(|p| p.framing()).is_none_or(|p| p.queue_writes())
     }
 
     /// handlesKeystrokes (`CD:700-703`): route writes through `send_keys`.
@@ -1491,7 +1507,7 @@ impl Conductor {
             high_priority,
             written_at: None,
         };
-        if self.abandoned {
+        if self.abandoned || (self.has_ended && !matches!(context.command, Command::Quit | Command::FramerQuit)) {
             self.update(&context, Partial::Abort);
             return;
         }
@@ -1714,6 +1730,8 @@ impl Conductor {
     /// handleUnhook (`CD:2435-2466`): the in-flight and queued contexts are taken, the
     /// state is set, and only then their handlers hear `Abort`.
     pub fn handle_unhook(&mut self) {
+        self.has_ended = true;
+        self.flow_may_be_on = false;
         self.teardown_it2(true);
         self.stop_flow_control();
         let mut aborted: Vec<Context> = match std::mem::replace(&mut self.state, State::Unhooked) {
@@ -1796,6 +1814,8 @@ impl Conductor {
         if self.abandoned {
             return;
         }
+        self.has_ended = true;
+        self.flow_may_be_on = false;
         self.teardown_it2(true);
         self.stop_flow_control();
         self.failed = true;
@@ -2116,6 +2136,10 @@ const SAVED_ID_MAX: usize = 256;
 /// values, the modified variables or the Files to Copy (F26: they may be secrets, and a
 /// restored conductor is past setup), nor the state and queue (iTerm2 writes ground and an
 /// empty queue, `CD:212-213`); the depth and guid are made again.
+fn default_inject() -> bool {
+    true
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Saved {
     sshargs: String,
@@ -2123,6 +2147,8 @@ struct Saved {
     dcs_id: String,
     client_unique_id: String,
     initial_directory: Option<String>,
+    #[serde(default = "default_inject")]
+    inject: bool,
     parsed: ParsedArgs,
     // Never `local_origin`: a state file can be edited, so a restored conductor is unvouched
     // (ruling) and builds no local command. An old file's field is ignored.
@@ -2190,10 +2216,12 @@ impl Saved {
             dcs_id: self.dcs_id,
             client_unique_id: self.client_unique_id,
             initial_directory: self.initial_directory,
+            inject: self.inject,
             parsed: self.parsed,
             ..Setup::default()
         };
         let mut c = Conductor::new(setup, parent, "");
+        c.restored = true;
         // Its remote code predates the prefix, so it has none (`CD:484-496`).
         c.line_prefix = String::new();
         c.framed_pid = self.framed_pid;
@@ -2225,6 +2253,7 @@ impl Conductor {
             dcs_id: self.setup.dcs_id.clone(),
             client_unique_id: self.setup.client_unique_id.clone(),
             initial_directory: self.setup.initial_directory.clone(),
+            inject: self.setup.inject,
             parsed: self.setup.parsed.clone(),
             framed_pid: self.framed_pid,
             home_directory: self.home_directory.clone(),
@@ -2710,10 +2739,17 @@ mod tests {
         assert_eq!(route(Some(&c)), Route::Conductor(0), "framing with writes queued");
         c.handle_unhook();
         assert_eq!(route(Some(&c)), Route::Direct, "unhooked");
+        // Unframed unhooked parent passes writes through, so child still holds typing (`caabf13d0`).
         let mut parent = root();
         parent.handle_unhook();
         let child = Conductor::new(setup("B"), Some(Box::new(parent)), "V");
-        assert_eq!(route(Some(&child)), Route::Direct, "a child setting up under an unhooked parent");
+        assert_eq!(route(Some(&child)), Route::Held, "child under unframed unhooked parent holds");
+        // Framing unhooked parent stops child writes (`caabf13d0`).
+        let mut parent = root();
+        parent.framed_pid = Some(9);
+        parent.handle_unhook();
+        let child = Conductor::new(setup("B"), Some(Box::new(parent)), "V");
+        assert_eq!(route(Some(&child)), Route::Direct, "child setting up under framing unhooked parent");
     }
 
     #[test]
@@ -2728,13 +2764,17 @@ mod tests {
         assert_eq!(route(Some(&level1)), Route::Held, "a child setting up is held for its unhook");
         level1.handle_unhook();
         assert_eq!(route(Some(&level1)), Route::Conductor(1), "a level 1 child under a framer");
-        // Under it, an unframed child of the unhooked level 1 hop: two out.
+        // Under framing(), an unframed unhooked level1 passes writes through so deeper holds while
+        // setting up (`caabf13d0`). When level1 itself frames and unhooked, deeper routes outward.
         let mut deeper = Conductor::new(setup("C"), Some(Box::new(level1)), "W");
-        // Setting up under an unhooked parent is not held (iTerm2's queueWrites), so it goes
-        // where the unhooked parent's writes go: the framer two out.
-        assert_eq!(route(Some(&deeper)), Route::Conductor(2));
+        assert_eq!(route(Some(&deeper)), Route::Held);
         deeper.handle_unhook();
         assert_eq!(route(Some(&deeper)), Route::Conductor(2));
+        let mut framed_l1 = Conductor::new(setup("B"), Some(Box::new(framing())), "V");
+        framed_l1.framed_pid = Some(2);
+        framed_l1.handle_unhook();
+        let deeper_under_framed = Conductor::new(setup("C"), Some(Box::new(framed_l1)), "W");
+        assert_eq!(route(Some(&deeper_under_framed)), Route::Conductor(2));
         // A framer that ended (unhooked) is skipped; with none left, Direct.
         let mut ended = framing();
         ended.handle_unhook();
@@ -2818,11 +2858,22 @@ mod tests {
         assert!(c.queue_writes());
         assert!(!c.handles_keystrokes(), "unframed");
 
+        // A non-framing unhooked parent passes writes straight through, so a framing child
+        // still handles keystrokes (`caabf13d0`).
+        let mut nonframing_parent = root();
+        nonframing_parent.handle_unhook();
+        let mut child_under_nonframing = Conductor::new(setup("C"), Some(Box::new(nonframing_parent)), "V");
+        child_under_nonframing.framed_pid = Some(8);
+        assert!(child_under_nonframing.queue_writes());
+        assert!(child_under_nonframing.handles_keystrokes(), "non-framing unhooked parent never vetoes child framing");
+
+        // A framing unhooked parent still vetoes queueing for a child (`caabf13d0`).
         let mut parent = root();
+        parent.framed_pid = Some(9);
         parent.handle_unhook();
         let child = Conductor::new(setup("C"), Some(Box::new(parent)), "V");
         assert!(!child.unhooked());
-        assert!(!child.queue_writes(), "transitive: the parent is unhooked (CD:656-670)");
+        assert!(!child.queue_writes(), "transitive through a framing parent");
 
         let mut framed = root();
         framed.framed_pid = Some(7);
@@ -2831,10 +2882,11 @@ mod tests {
         assert!(!framed.handles_keystrokes());
 
         let mut parent = root();
+        parent.framed_pid = Some(9);
         parent.handle_unhook();
         let mut child = Conductor::new(setup("C"), Some(Box::new(parent)), "V");
         child.framed_pid = Some(8);
-        assert!(!child.handles_keystrokes(), "the parent's unhook stops the child's queueing");
+        assert!(!child.handles_keystrokes(), "a framing parent's unhook stops the child's queueing");
     }
 
     #[test]
@@ -2865,6 +2917,7 @@ mod tests {
         let mut grandparent = root();
         grandparent.send(cd("/g"), Handler::FailIfNonzero, false);
         let mut parent = Conductor::new(setup("P"), Some(Box::new(grandparent)), "W");
+        parent.framed_pid = Some(9);
         parent.handle_unhook();
         let mut c = Conductor::new(setup("C"), Some(Box::new(parent)), "V");
         c.send(cd("/a"), Handler::FailIfNonzero, false);
@@ -3135,7 +3188,7 @@ mod tests {
                     c.handle_end(&id, &kind, status, 0);
                     break;
                 }
-                Token::Init(_) | Token::Unhook(_) | Token::Error(_) | Token::Output { .. } | Token::Terminate { .. } | Token::It2(_) | Token::BeginFramerRecovery(_) | Token::RecoveryLine(_) => {}
+                Token::Init(_) | Token::InitFailed { .. } | Token::Unhook(_) | Token::Error(_) | Token::Output { .. } | Token::Terminate { .. } | Token::It2(_) | Token::BeginFramerRecovery(_) | Token::RecoveryLine(_) => {}
             }
         }
         assert_eq!(c.shell.as_deref(), Some("/bin/sh"));
@@ -3258,11 +3311,12 @@ mod tests {
         reply(&mut c, &["Python 3.9", "junk"], 0);
         assert!(c.python_ok);
 
-        // An abort goes to the login shell too; unhooked, it stays queued.
+        // Once unhooked (`has_ended = true`), aborting CheckForPython queues nothing (`e3639138b`).
         let mut c = at_python();
         c.handle_unhook();
         assert_eq!(c.take_effects(), [Effect::StopQueueingInput]);
-        assert_eq!(c.queue.iter().map(|q| q.command.clone()).collect::<Vec<_>>(), std::slice::from_ref(&login));
+        assert!(c.queue.is_empty());
+        let _ = login;
     }
 
     #[test]
@@ -3500,7 +3554,7 @@ mod tests {
                         Token::End { id, status, kind } => c.handle_end(&id, &kind, status, depth),
                         Token::Unhook(_) => c.handle_unhook(),
                         Token::Error(reason) => c.fail(&reason),
-                        Token::Init(_) | Token::Output { .. } | Token::Terminate { .. } | Token::It2(_) | Token::BeginFramerRecovery(_) | Token::RecoveryLine(_) => {}
+                        Token::Init(_) | Token::InitFailed { .. } | Token::Output { .. } | Token::Terminate { .. } | Token::It2(_) | Token::BeginFramerRecovery(_) | Token::RecoveryLine(_) => {}
                     }
                 }
             }
@@ -3679,12 +3733,12 @@ mod tests {
         assert_eq!(level(Some(&first)), 1);
         assert!(!first.queue_writes());
 
-        // it2ssh typed at its prompt.
+        // it2ssh typed at an unframed unhooked parent's prompt holds its own typing (`caabf13d0`).
         let mut second = Conductor::new(setup("B"), Some(Box::new(first)), "V");
         assert_eq!(second.depth(), 0, "an unframed parent: the same depth");
-        assert!(!second.queue_writes(), "an unhooked parent never holds typing");
+        assert!(second.queue_writes(), "unframed parent passes writes through so child holds");
         second.start();
-        assert!(!second.queue_writes());
+        assert!(second.queue_writes());
         assert_eq!(
             second.effects,
             [Effect::Write(b"\x03V\n".to_vec()), Effect::Write(sent_with(&Command::GetShell, "\u{3}V"))],
@@ -3692,6 +3746,13 @@ mod tests {
         );
         assert!(second.parent.as_ref().unwrap().effects.is_empty());
         assert_eq!(level(Some(&second)), 1);
+
+        // When the parent had a framer and unhooked, child queueing is vetoed (`caabf13d0`).
+        let mut framed_first = started(setup("A"));
+        framed_first.framed_pid = Some(9);
+        framed_first.handle_unhook();
+        let nested = Conductor::new(setup("B"), Some(Box::new(framed_first)), "V");
+        assert!(!nested.queue_writes());
     }
 
     /// A conductor with its clock at `t`: the next call reads `t` as now.
@@ -3781,6 +3842,7 @@ mod tests {
         unhooked.handle_unhook();
         assert_eq!(unhooked.deadline(), None);
         let mut parent = started(setup("P"));
+        parent.framed_pid = Some(9);
         parent.handle_unhook();
         let mut child = Conductor::new(setup("C"), Some(Box::new(parent)), "V");
         at(&mut child, t0).start();

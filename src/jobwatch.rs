@@ -441,6 +441,17 @@ impl JobWatch {
     }
 }
 
+/// Whether `root` or any descendant within depth 6 is a live `ssh` or `it2ssh` client.
+pub fn has_ssh_client(root: u32) -> bool {
+    if root == 0 {
+        return false;
+    }
+    let Ok((_, trees)) = snapshot_trees(&[root], &[root], &mut Cache::default()) else {
+        return false;
+    };
+    trees.get(&root).is_some_and(|procs| proctree::has_ssh_client(procs, root))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

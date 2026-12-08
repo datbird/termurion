@@ -102,6 +102,11 @@ pub fn descendants_now(shell: u32) -> Result<Vec<Proc>, String> {
     Ok(proctree::descendants(&procs, shell).into_iter().cloned().collect())
 }
 
+/// Whether a live `ssh` or `it2ssh` client runs at or under `pid`.
+pub fn has_ssh_client(pid: u32) -> bool {
+    crate::jobwatch::has_ssh_client(pid)
+}
+
 /// The processes still alive under a shell that already exited (its children and theirs, found
 /// by the parent id they kept), with creation times: what a `start /b` left attached to the
 /// console. Console hosts are not programs and are left out.

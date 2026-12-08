@@ -750,8 +750,11 @@ mod tests {
         s.feed(b"\x1b]1337;it2ssh=a b c d\x07");
         assert_eq!(s.take_requests(), vec![Request::SshWillBegin]);
         s.feed(b"\x1b]1337;SendConductor=v=3\x07");
-        let h = Handshake { token: "a".into(), unique_id: "b".into(), encoded_ba: "c".into(), ssh_args: "d".into() };
+        let h = Handshake { token: "a".into(), unique_id: "b".into(), encoded_ba: "c".into(), ssh_args: "d".into(), inject_shell_integration: true };
         assert_eq!(s.take_requests(), vec![Request::SshSendConductor(h)]);
+        s.feed(b"\x1b]1337;it2ssh=a b2 c d\x07\x1b]1337;SendConductor=v=3;si=0\x07");
+        let h_no_si = Handshake { token: "a".into(), unique_id: "b2".into(), encoded_ba: "c".into(), ssh_args: "d".into(), inject_shell_integration: false };
+        assert_eq!(s.take_requests(), vec![Request::SshWillBegin, Request::SshSendConductor(h_no_si)]);
         s.feed(b"\x1b]1337;SendConductor=v=3\x07");
         assert!(s.take_requests().is_empty(), "the flags were taken");
         s.feed(b"\x1b]1337;it2ssh=a b c\x07");

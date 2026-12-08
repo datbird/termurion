@@ -128,6 +128,15 @@ impl App {
                     let made = self.ssh_hooked(pane, init, depth);
                     batch.hooked(depth, made);
                 }
+                Out::Ssh(Token::InitFailed { unique_id, dcs_id, .. }, depth) => {
+                    let prefix = uuid::Uuid::new_v4().hyphenated().to_string().to_uppercase();
+                    if let Some(p) = self.panes.get_mut(&pane) {
+                        p.fail_init_hook(&unique_id, &dcs_id, depth, &prefix);
+                    }
+                    self.ssh_registry_drain(pane);
+                    self.redraw();
+                    batch.hooked(depth, false);
+                }
                 // By the depth of the parser that lost its output (a conductor that is gone
                 // leaves it dropped), not always the innermost conductor.
                 Out::Ssh(Token::Error(reason), depth) => {
@@ -175,7 +184,7 @@ impl App {
                         Token::It2(text) => c.handle_it2(&text, depth),
                         // The hook turns output into `Out::Side` and `Out::Raw`, and routes the
                         // recovery tokens above.
-                        Token::Init(_) | Token::Output { .. } | Token::BeginFramerRecovery(_) | Token::RecoveryLine(_) => {}
+                        Token::Init(_) | Token::InitFailed { .. } | Token::Output { .. } | Token::BeginFramerRecovery(_) | Token::RecoveryLine(_) => {}
                     }
                 }
             }
@@ -193,13 +202,14 @@ impl App {
         if !self.panes.get_mut(&pane).is_some_and(|p| p.ssh_init_fits(depth)) {
             return false;
         }
-        let (cfg, inject) = match self.profile_of(pane) {
-            Some(p) => (crate::ssh_config::from_profile(p), p.bool("Load Shell Integration Automatically")),
-            None => (Default::default(), false),
+        let cfg = match self.profile_of(pane) {
+            Some(p) => crate::ssh_config::from_profile(p),
+            None => Default::default(),
         };
         let flow_control_available = self.globals.bool("SshFlowControl");
         let notify = self.notify.clone();
         let Some(p) = self.panes.get_mut(&pane) else { return false };
+        let inject = p.ssh.take_inject(&init.unique_id);
         if !p.ssh.recovery_refusals.lock().unwrap_or_else(|e| e.into_inner()).should_accept_hook(depth - 1, Some(&init.unique_id)) {
             p.let_go_ssh_hook(depth);
             return false;

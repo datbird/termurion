@@ -82,6 +82,235 @@ pub fn shell_words(s: &str) -> Vec<String> {
     out
 }
 
+/// Decodes `it2ssh`'s `printf %q` output at the byte level and normalizes it into UTF-8
+/// shell-quoted words (`SSHHookArguments.normalizedArguments`, `e6e13ee0b`). Returns `None` if
+/// shell quoting is malformed or any decoded word is invalid UTF-8 (or contains NUL).
+pub fn normalized_arguments(bytes: &[u8]) -> Option<String> {
+    let words = ShellQuotedWordDecoder::new(bytes).decode()?;
+    let mut strings = Vec::with_capacity(words.len());
+    for word in words {
+        if word.contains(&0) {
+            return None;
+        }
+        strings.push(String::from_utf8(word).ok()?);
+    }
+    Some(quote_normalized_words(&strings))
+}
+
+/// Formats normalized arguments for display in a banner: control characters under U+0100 become
+/// `\xXX` (`SSHHookArguments.displayString`, `e6e13ee0b`).
+pub fn display_string(normalized: &str) -> String {
+    let mut result = String::with_capacity(normalized.len());
+    for ch in normalized.chars() {
+        let code = ch as u32;
+        if ch.is_control() && code < 0x100 {
+            result.push_str(&format!("\\x{code:02X}"));
+        } else {
+            result.push(ch);
+        }
+    }
+    result
+}
+
+/// Requotes validated UTF-8 words so `shell_words` and `bash` split them back identically.
+pub fn quote_normalized_words(words: &[String]) -> String {
+    words.iter().map(|w| quote_normalized_word(w)).collect::<Vec<_>>().join(" ")
+}
+
+fn quote_normalized_word(word: &str) -> String {
+    if word.is_empty() {
+        return "''".to_string();
+    }
+    let mut out = String::with_capacity(word.len());
+    for ch in word.chars() {
+        if ch == '\n' {
+            out.push_str("'\n'");
+            continue;
+        }
+        if needs_normalized_escaping(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn needs_normalized_escaping(ch: char) -> bool {
+    if ch.is_ascii() {
+        return !(ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.' | '/' | ':' | '=' | '@' | ',' | '+' | '%'));
+    }
+    ch.is_whitespace() || ch.is_control()
+}
+
+struct ShellQuotedWordDecoder<'a> {
+    bytes: &'a [u8],
+    i: usize,
+}
+
+impl<'a> ShellQuotedWordDecoder<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, i: 0 }
+    }
+
+    fn decode(&mut self) -> Option<Vec<Vec<u8>>> {
+        let mut words = Vec::new();
+        let mut current = Vec::new();
+        let mut in_word = false;
+        while self.i < self.bytes.len() {
+            let c = self.bytes[self.i];
+            if matches!(c, b' ' | b'\t' | b'\n') {
+                if in_word {
+                    words.push(std::mem::take(&mut current));
+                    in_word = false;
+                }
+                self.i += 1;
+                continue;
+            }
+            if c == b'\\' && self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'\n' {
+                self.i += 2;
+                continue;
+            }
+            in_word = true;
+            match c {
+                b'\\' => {
+                    if self.i + 1 < self.bytes.len() {
+                        current.push(self.bytes[self.i + 1]);
+                        self.i += 2;
+                    } else {
+                        current.push(c);
+                        self.i += 1;
+                    }
+                }
+                b'\'' => {
+                    let rel = self.bytes[self.i + 1..].iter().position(|&b| b == b'\'')?;
+                    let end = self.i + 1 + rel;
+                    current.extend_from_slice(&self.bytes[self.i + 1..end]);
+                    self.i = end + 1;
+                }
+                b'"' => {
+                    self.i += 1;
+                    if !self.decode_double_quoted(&mut current) {
+                        return None;
+                    }
+                }
+                b'$' if self.i + 1 < self.bytes.len() && self.bytes[self.i + 1] == b'\'' => {
+                    self.i += 2;
+                    if !self.decode_ansic(&mut current) {
+                        return None;
+                    }
+                }
+                _ => {
+                    current.push(c);
+                    self.i += 1;
+                }
+            }
+        }
+        if in_word {
+            words.push(current);
+        }
+        Some(words)
+    }
+
+    fn decode_double_quoted(&mut self, current: &mut Vec<u8>) -> bool {
+        while self.i < self.bytes.len() {
+            let c = self.bytes[self.i];
+            if c == b'"' {
+                self.i += 1;
+                return true;
+            }
+            if c == b'\\'
+                && self.i + 1 < self.bytes.len()
+                && matches!(self.bytes[self.i + 1], b'$' | b'`' | b'"' | b'\\' | b'\n')
+            {
+                if self.bytes[self.i + 1] != b'\n' {
+                    current.push(self.bytes[self.i + 1]);
+                }
+                self.i += 2;
+                continue;
+            }
+            current.push(c);
+            self.i += 1;
+        }
+        false
+    }
+
+    fn decode_ansic(&mut self, current: &mut Vec<u8>) -> bool {
+        while self.i < self.bytes.len() {
+            let c = self.bytes[self.i];
+            if c == b'\'' {
+                self.i += 1;
+                return true;
+            }
+            if c != b'\\' || self.i + 1 >= self.bytes.len() {
+                current.push(c);
+                self.i += 1;
+                continue;
+            }
+            let e = self.bytes[self.i + 1];
+            self.i += 2;
+            match e {
+                b'a' => current.push(0x07),
+                b'b' => current.push(0x08),
+                b'e' | b'E' => current.push(0x1b),
+                b'f' => current.push(0x0c),
+                b'n' => current.push(0x0a),
+                b'r' => current.push(0x0d),
+                b't' => current.push(0x09),
+                b'v' => current.push(0x0b),
+                b'\\' | b'\'' | b'"' | b'?' => current.push(e),
+                b'0'..=b'7' => {
+                    let mut value = u32::from(e - b'0');
+                    let mut digits = 1;
+                    while digits < 3 && self.i < self.bytes.len() && (b'0'..=b'7').contains(&self.bytes[self.i]) {
+                        value = value * 8 + u32::from(self.bytes[self.i] - b'0');
+                        self.i += 1;
+                        digits += 1;
+                    }
+                    current.push((value & 0xff) as u8);
+                }
+                b'x' => {
+                    if let Some(value) = self.scan_hex(2) {
+                        current.push(value as u8);
+                    } else {
+                        current.extend_from_slice(&[b'\\', e]);
+                    }
+                }
+                b'u' | b'U' => {
+                    let max_digits = if e == b'u' { 4 } else { 8 };
+                    if let Some(ch) = self.scan_hex(max_digits).and_then(char::from_u32) {
+                        let mut buf = [0u8; 4];
+                        current.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+                    } else {
+                        current.extend_from_slice(&[b'\\', e]);
+                    }
+                }
+                b'c' => {
+                    if self.i < self.bytes.len() {
+                        current.push(self.bytes[self.i] & 0x1f);
+                        self.i += 1;
+                    } else {
+                        current.extend_from_slice(&[b'\\', e]);
+                    }
+                }
+                _ => current.extend_from_slice(&[b'\\', e]),
+            }
+        }
+        false
+    }
+
+    fn scan_hex(&mut self, max_digits: usize) -> Option<u32> {
+        let mut value = 0u32;
+        let mut digits = 0;
+        while digits < max_digits && self.i < self.bytes.len() {
+            let Some(digit) = (self.bytes[self.i] as char).to_digit(16) else { break };
+            value = value * 16 + digit;
+            self.i += 1;
+            digits += 1;
+        }
+        (digits > 0).then_some(value)
+    }
+}
+
 /// Resolved fields from `ssh_config` (`SSHHostConfig` / `SSHDestination`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedHost {
@@ -1817,5 +2046,46 @@ mod tests {
         let id_local = Identity { host: "devbox".into(), hostname: "devbox.internal".into(), username: Some("local".into()), port: 2222 };
         assert!(id_local.may_have_had_string_identifier("local@devbox", "local"));
         assert!(id_local.may_have_had_string_identifier("local@devbox.internal port 2222", "local"));
+    }
+
+    #[test]
+    fn non_ascii_arguments_pass_exactly() {
+        use base64::Engine;
+        // QA F-608: payload from bash 3.2 `printf '%q '` on `192.168.64.3 printf '%s|' '\u{dc}n\u{ef} \u{1f600}'`:
+        // raw UTF-8 lead bytes mixed with octal continuation escapes, which is not itself UTF-8.
+        let payload = base64::engine::general_purpose::STANDARD.decode("MTkyLjE2OC42NC4zIHByaW50ZiAlc1x8ICQnw1wyMzRuw68g8FwyMzdcMjMwXDIwMCcg").unwrap();
+        assert!(std::str::from_utf8(&payload).is_err());
+        let normalized = normalized_arguments(&payload).expect("decodes bash 3.2 payload");
+        assert_eq!(shell_words(&normalized), ["192.168.64.3", "printf", "%s|", "\u{dc}n\u{ef} \u{1f600}"]);
+        let parsed = parse(&normalized, BOOLS, &NoConfig);
+        assert_eq!(parsed.host, "192.168.64.3");
+        assert_eq!(parsed.command_args.join(" "), "printf %s| \u{dc}n\u{ef} \u{1f600}");
+
+        // C-locale all-octal ANSI-C quoting and emoji raw lead byte + octal continuations.
+        let all_octal = br"host echo $'\303\234n\303\257 \360\237\230\200' ";
+        assert_eq!(shell_words(&normalized_arguments(all_octal).unwrap()), ["host", "echo", "\u{dc}n\u{ef} \u{1f600}"]);
+        let mut raw_lead = b"host echo $'".to_vec();
+        raw_lead.push(0xf0);
+        raw_lead.extend_from_slice(br"\237\230\200'");
+        assert_eq!(shell_words(&normalized_arguments(&raw_lead).unwrap()), ["host", "echo", "\u{1f600}"]);
+
+        // ASCII quoting forms and special characters round-trip through shell_words.
+        let ascii = br#"host printf a\ b x\'y $'tab\tx' "dq \"z\"" 'sq' '' "#;
+        assert_eq!(shell_words(&normalized_arguments(ascii).unwrap()), ["host", "printf", "a b", "x'y", "tab\tx", "dq \"z\"", "sq", ""]);
+        let words: Vec<String> = ["host", "~", "a\\nb", "tab\tnew\nline", "$HOME", "\"q\"", "'", "\\", "n", "\u{00a0}nbsp"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(shell_words(&quote_normalized_words(&words)), words);
+
+        // Display string turns control characters into \xXX.
+        let ctrl_norm = quote_normalized_words(&["host", "echo", "\u{1b}[31m", "a\nb", "\u{dc}"].map(str::to_string));
+        assert_eq!(display_string(&ctrl_norm), "host echo \\\\x1B\\[31m a'\\x0A'b \u{dc}");
+
+        // Invalid UTF-8 and unterminated quotes are rejected.
+        assert_eq!(normalized_arguments(br"host echo $'caf\351' "), None);
+        assert_eq!(normalized_arguments(b"host echo 'abc "), None);
+        assert_eq!(normalized_arguments(b"host echo $'abc "), None);
+        assert_eq!(normalized_arguments(b"host echo \"abc "), None);
     }
 }

@@ -296,11 +296,17 @@ impl Conductor {
         self.send(Command::FramerGetenv("PATH".into()), Handler::Getenv("PATH".into(), None), false);
     }
 
-    /// jumpScript (`CD:1754-1770`): the script for `my_jump`, which it uses up. The hop's
-    /// arguments are text an earlier hop reported and the script runs on that same host.
+    /// jumpScript (`CD:1754-1770`, `2062`): the script for `my_jump`, which it uses up, passing
+    /// `--no-shell-integration` when this hop was started without shell integration.
     fn jump_script(&mut self) -> String {
         let jump = self.my_jump.take();
-        crate::ssh_jumps::jump_script(crate::ssh_jumps::IT2SSH, jump.as_ref().map_or("", |j| j.sshargs.as_str()))
+        let raw = jump.as_ref().map_or("", |j| j.sshargs.as_str());
+        let sshargs = if self.setup.inject {
+            raw.to_string()
+        } else {
+            format!("--no-shell-integration {raw}")
+        };
+        crate::ssh_jumps::jump_script(crate::ssh_jumps::IT2SSH, &sshargs)
     }
 
     /// jumpWithEval (`CD:1772-1774`): a host without a usable Python evals the script through
@@ -422,18 +428,35 @@ impl Conductor {
     }
 
     /// quit (`CD:1822-1843`), Shell > ssh > Disconnect: queued and in-flight work is canceled,
-    /// the state is ground, and the PRE-framer `quit` is sent, so it carries the line prefix
-    /// (`CD:1837`, `CD:2871-2879`; a restored conductor has none). Then the conductor leaves
-    /// the connected hosts and tells the pane (which posts the banner and unhooks it).
+    /// quit (`CD:1810-1820`, `2154-2172`): cancels all requests and sends `quit` unless an
+    /// unframed conductor has already ended or was restored without a framer (`e0f077e36`).
     pub fn quit(&mut self) {
+        let can_send_quit = self.can_quit();
+        self.has_ended = true;
         self.teardown_it2(true);
         self.flow_may_be_on = false;
         self.flow_pending_retry = None;
         self.stop_flow_control();
         self.cancel_all();
-        self.send(Command::Quit, Handler::FireAndForget, false);
+        if self.framing() || can_send_quit {
+            self.send(Command::Quit, Handler::FireAndForget, false);
+        }
         self.effects.push(Effect::Deregistered { guid: self.guid.clone() });
         self.effects.push(Effect::Quit);
+        self.effects.push(Effect::StateChanged);
+    }
+
+    /// Tells `conductor.sh` to exit cleanly when hook parameters could not be understood
+    /// (`e6e13ee0b`): writes the line prefix and pre-framer `quit` without starting setup.
+    pub fn quit_without_starting(&mut self) {
+        self.has_ended = true;
+        self.flow_may_be_on = false;
+        if !self.line_prefix.is_empty() {
+            let prefix = self.line_prefix.clone();
+            self.write(&prefix);
+        }
+        self.send(Command::Quit, Handler::FireAndForget, false);
+        self.effects.push(Effect::Deregistered { guid: self.guid.clone() });
         self.effects.push(Effect::StateChanged);
     }
 
@@ -535,8 +558,10 @@ impl Conductor {
             return;
         }
         if Some(pid) == self.framed_pid {
+            self.has_ended = true;
             self.flow_may_be_on = false;
             self.stop_flow_control();
+            self.cancel_enqueued(&|_| true);
             if !self.has_command(&|c| *c == Command::Quit) {
                 self.send(Command::Quit, Handler::FireAndForget, false);
             }
@@ -1073,6 +1098,9 @@ impl Conductor {
         self.waiting_to_resync = false;
         self.force_ground();
         self.reset_transitively();
+        if self.restored && !self.framing() {
+            return;
+        }
         if let (Some(path), Some(_)) = (self.it2_proxy.socket_path.clone(), self.it2_proxy.nonce.as_ref()) {
             self.send(Command::FramerIT2Listen(path), Handler::IT2Listen, false);
         }
@@ -1102,6 +1130,9 @@ impl Conductor {
     /// again. The process list is made here if it was not (it registers the pid itself).
     pub fn reset_with(&mut self, code: &str) {
         self.ground_self();
+        if self.restored && !self.framing() {
+            return;
+        }
         if self.framer_version == Some(2) {
             self.send(Command::FramerReset2(code.to_string()), Handler::Reset { code: code.to_string(), lines: Vec::new() }, false);
         } else {
@@ -2663,11 +2694,16 @@ mod tests {
         // The framing sequence queues the jump at once and uses the jump up.
         let (mut c, _) = jumping_to_login(vec![a.clone(), b.clone()]);
         assert_eq!(c.my_jump, None);
-        // The framing path: the eval of the jump script replaces the login.
-        let script = base64::engine::general_purpose::STANDARD.encode(jump_script(IT2SSH, "-p 1 a"));
+        // The framing path: the eval of the jump script replaces the login (`sequence_setup().inject`
+        // is false so `--no-shell-integration` is prepended).
+        let script = base64::engine::general_purpose::STANDARD.encode(jump_script(IT2SSH, "--no-shell-integration -p 1 a"));
         let fx = answer(&mut c, &["/usr/bin:/bin"], 0, "r");
         assert_eq!(fx, [Effect::Write(framer_cmd(&["eval", &script]))]);
         assert_eq!(c.subsequent_jumps, std::slice::from_ref(&b), "the rest wait for the next hop");
+        // With shell integration enabled, jump_script passes the hop args directly.
+        let mut with_si = Conductor::new(Setup { inject: true, ..sequence_setup() }, None, "Y");
+        with_si.my_jump = Some(a.clone());
+        assert_eq!(with_si.jump_script(), jump_script(IT2SSH, "-p 1 a"));
         // Its reply finalizes framing exactly as a login's.
         let fx = answer(&mut c, &["4300"], 0, "f");
         assert!(c.framing());
@@ -2698,7 +2734,7 @@ mod tests {
         }
         c.take_effects();
         feed(&mut c, &[Token::Begin("2.1".into()), Token::Line("Python 3.6.9".into()), end("2.1", 0, "r")]);
-        let eval = format!("eval {}", base64::engine::general_purpose::STANDARD.encode(jump_script(IT2SSH, "-p 1 a")));
+        let eval = format!("eval {}", base64::engine::general_purpose::STANDARD.encode(jump_script(IT2SSH, "--no-shell-integration -p 1 a")));
         assert_eq!(c.take_effects(), [Effect::Write(pre_cmd("\u{3}P", &[&eval]))]);
         assert_eq!(c.my_jump, None);
         assert!(!c.python_ok);

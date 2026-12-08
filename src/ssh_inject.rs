@@ -266,17 +266,18 @@ fn bash(dir: &str, home: &str, env: &mut Vec<(String, String)>, argv: &mut Vec<S
 }
 
 /// Whether `shell` can be injected given the login shell and version reported by `getshell`
-/// (`Conductor.shellSupportsInjection(_:loginShell:loginShellVersion:)`).
+/// (`Conductor.shellSupportsInjection(_:loginShell:loginShellVersion:)`, `a18224fc9`). The
+/// version describes the login shell, so it only says which bash `shell` is when the login shell
+/// is that bash; otherwise `bash` or `/bin/bash` on a macOS host is taken to be macOS's 3.2.
 pub fn shell_supports_injection_for_login(shell: &str, login_shell: &str, login_version: &str) -> bool {
     let shell_last = last_component(shell);
     if shell_last == "bash" {
-        if last_component(login_shell) == "bash" {
+        let version_is_this_shells = last_component(login_shell) == "bash" && (shell == login_shell || !shell.contains('/'));
+        if version_is_this_shells {
             return shell_supports_injection("bash", login_version);
         }
-        if login_version.contains("GNU bash") {
-            return shell_supports_injection("bash", login_version);
-        }
-        return !shell.starts_with("/bin/");
+        let macos = login_version.contains("apple-darwin");
+        return !(macos && (shell == "bash" || shell == "/bin/bash"));
     }
     shell_supports_injection(shell_last, login_version)
 }
@@ -1328,5 +1329,89 @@ mod tests {
         assert_eq!(py_entries[0].0, IT2_PY_FILENAME);
         assert_eq!(py_entries[0].1, 0o644);
         assert_eq!(py_entries[0].2, IT2_PY_BYTES);
+    }
+
+    #[test]
+    fn a_shell_named_as_the_command_is_execed() {
+        assert_eq!(remote_launch_kind(&[]), RemoteLaunchKind::Interactive);
+        for shell in ["zsh", "/usr/bin/zsh", "bash", "/bin/bash", "fish", "nu", "xonsh", "tcsh"] {
+            assert_eq!(remote_launch_kind(&s(&[shell])), RemoteLaunchKind::CustomShell(shell.to_string()), "{shell}");
+        }
+        assert_eq!(remote_launch_kind(&s(&["ls", "-la"])), RemoteLaunchKind::Command);
+
+        let kind = remote_launch_kind(&s(&["zsh"]));
+        assert_eq!(
+            framer_login_command(Some("'/bin/zsh'"), true, Some("/bin/bash"), &kind).as_deref(),
+            Some("PATH=\"$HOME/.iterm2/bin:$PATH\"; export PATH; exec '/bin/zsh'")
+        );
+        assert_eq!(
+            framer_login_command(Some("'bash'"), true, Some("/bin/tcsh"), &RemoteLaunchKind::CustomShell("bash".into())).as_deref(),
+            Some("setenv PATH \"${HOME}/.iterm2/bin:${PATH}\"; exec 'bash'")
+        );
+        assert_eq!(
+            framer_login_command(Some("'bash'"), true, Some("/usr/bin/fish"), &RemoteLaunchKind::CustomShell("bash".into())).as_deref(),
+            Some("set -gx PATH \"$HOME/.iterm2/bin\" $PATH; exec 'bash'")
+        );
+        assert_eq!(
+            framer_login_command(Some("zsh -i"), false, Some("/bin/bash"), &kind).as_deref(),
+            Some("zsh -i")
+        );
+        // Compound commands do not get `exec`.
+        assert_eq!(
+            framer_login_command(Some("zsh; echo hi"), true, Some("/bin/bash"), &kind).as_deref(),
+            Some("PATH=\"$HOME/.iterm2/bin:$PATH\"; export PATH; zsh; echo hi")
+        );
+        assert!(custom_shell_is_interactive(&s(&["-i"])));
+        assert!(!custom_shell_is_interactive(&s(&["-c", "echo hi"])));
+    }
+
+    #[test]
+    fn remote_bash_is_a_login_shell() {
+        // Interactive injected bash execs itself directly via --iterm2-exec-login so ~/.profile
+        // runs in the interactive shell (`33a498421`), and framer.py handles the marker.
+        let modified = s(&["/bin/bash", "--posix"]);
+        assert_eq!(
+            framer_login_args(Some(&modified), &[], Some("'/bin/bash' '--posix'")),
+            s(&[FRAMER_EXEC_LOGIN_MARKER, "/bin/bash", "--posix"])
+        );
+        assert_eq!(
+            framer_login_args(Some(&s(&["/bin/bash", "--posix", "-l"])), &s(&["/bin/bash", "-l"]), Some("'/bin/bash' '--posix' '-l'")),
+            s(&["'/bin/bash' '--posix' '-l'"])
+        );
+        assert!(crate::framer_script::FRAMER.contains("EXEC_LOGIN_MARKER = \"--iterm2-exec-login\""));
+        assert!(crate::framer_script::FRAMER.contains("argv = [\"-\" + os.path.basename(shell)] + args[2:]"));
+
+        // Login-shell version only counts for bash when the login shell itself is that bash (`a18224fc9`).
+        let mac_bash = "GNU bash, version 3.2.57(1)-release (arm64-apple-darwin24)";
+        let mac_zsh = "zsh 5.9 (arm64-apple-darwin24.0)";
+        let linux_zsh = "zsh 5.9 (x86_64-debian-linux-gnu)";
+        assert!(!shell_supports_injection_for_login("bash", "/bin/zsh", mac_zsh));
+        assert!(!shell_supports_injection_for_login("/bin/bash", "/bin/tcsh", "tcsh 6.24.10 (unknown-apple-darwin)"));
+        assert!(shell_supports_injection_for_login("/opt/homebrew/bin/bash", "/bin/zsh", mac_zsh));
+        assert!(!shell_supports_injection_for_login("bash", "/bin/bash", mac_bash));
+        assert!(shell_supports_injection_for_login("bash", "/usr/local/bin/bash", "GNU bash, version 5.2.37(1)-release (aarch64-apple-darwin24)"));
+        assert!(shell_supports_injection_for_login("/bin/bash", "/bin/zsh", linux_zsh));
+    }
+
+    #[test]
+    fn the_bundled_it2ssh_wins_over_a_stale_copy() {
+        // Every shell-integration script with aliases drops a stale `~/.iterm2/it2ssh` alias when
+        // the bundled `utilities/it2ssh` is first on PATH (`6a0a188a9`).
+        for (name, hook_fn) in [
+            ("iterm2_shell_integration.bash", "__iterm2_drop_stale_it2ssh_alias"),
+            ("iterm2_shell_integration.zsh", "iterm2_drop_stale_it2ssh_alias"),
+            ("iterm2_shell_integration.fish", "__iterm2_drop_stale_it2ssh_alias"),
+            ("iterm2_shell_integration.tcsh", "_iterm2_drop_stale_it2ssh_alias"),
+        ] {
+            let entry = FILES.iter().chain(LOCAL_ONLY.iter()).find(|f| f.name == name).expect(name);
+            let text = std::str::from_utf8(entry.bytes).unwrap();
+            assert!(text.contains(hook_fn), "{name} missing {hook_fn}");
+            assert!(text.contains("utilities/it2ssh"), "{name} missing utilities/it2ssh check");
+        }
+        // Utilities refresh treats any differing length or mtime as stale so bundled copies win.
+        let fresh = crate::utilities::Stamp { len: 100, modified: 2 };
+        let stale = crate::utilities::Stamp { len: 90, modified: 1 };
+        assert!(crate::utilities::stale(fresh, Some(stale)));
+        assert!(!crate::utilities::stale(fresh, Some(fresh)));
     }
 }

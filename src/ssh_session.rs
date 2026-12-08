@@ -164,6 +164,10 @@ pub struct PaneSsh {
     pub claude_events: Vec<RemoteClaudeEvent>,
     /// Remote framer `pane` lifecycle events emitted by this pane's conductor.
     pub framer_pane_events: Vec<FramerPaneEvent>,
+    /// Per-connection shell-integration injection flag sent by `SendConductor=v=3(;si=0)`.
+    pub inject_by_unique_id: std::collections::VecDeque<(String, bool)>,
+    /// Set when the pane was adopted as an orphan job whose SSH state was never saved (`2190c6531`).
+    pub adopted_as_orphan_without_ssh_check: bool,
 }
 
 impl Default for PaneSsh {
@@ -187,6 +191,8 @@ impl Default for PaneSsh {
             remote_git_events: Vec::new(),
             claude_events: Vec::new(),
             framer_pane_events: Vec::new(),
+            inject_by_unique_id: std::collections::VecDeque::new(),
+            adopted_as_orphan_without_ssh_check: false,
         }
     }
 }
@@ -265,6 +271,27 @@ impl PaneSsh {
             false
         }
     }
+
+    pub fn record_inject(&mut self, unique_id: &str, inject: bool) {
+        if unique_id.is_empty() {
+            return;
+        }
+        if let Some(i) = self.inject_by_unique_id.iter().position(|(id, _)| id == unique_id) {
+            self.inject_by_unique_id.remove(i);
+        }
+        if self.inject_by_unique_id.len() >= MAX_DISCONNECTED_IDS {
+            self.inject_by_unique_id.pop_front();
+        }
+        self.inject_by_unique_id.push_back((unique_id.to_string(), inject));
+    }
+
+    pub fn take_inject(&mut self, unique_id: &str) -> bool {
+        if let Some(i) = self.inject_by_unique_id.iter().position(|(id, _)| id == unique_id) {
+            self.inject_by_unique_id.remove(i).map_or(true, |(_, inject)| inject)
+        } else {
+            true
+        }
+    }
 }
 
 /// The pane banner of an SSH profile with SSH Integration on when `it2ssh` is missing.
@@ -333,7 +360,7 @@ mod tests {
 
     #[test]
     fn handshake_waits_for_the_conductor_hook() {
-        let h = Handshake { token: "none".into(), unique_id: "1".into(), encoded_ba: "QQ==".into(), ssh_args: "aA==".into() };
+        let h = Handshake { token: "none".into(), unique_id: "1".into(), encoded_ba: "QQ==".into(), ssh_args: "aA==".into(), inject_shell_integration: true };
         let mut s = PaneSsh::default();
         s.begin(false);
         assert_eq!(s.connecting, None);
