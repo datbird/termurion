@@ -12,6 +12,12 @@ pub fn verify_archive(bytes: &[u8]) -> Result<crate::sigarchive::Verified, Strin
 
 /// `2.5.4.3` (id-at-commonName) encoded as DER OID value bytes.
 const OID_COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
+/// `2.5.29.37` (id-ce-extKeyUsage) encoded as DER OID value bytes.
+const OID_EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+/// `1.3.6.1.5.5.7.3.3` (id-kp-codeSigning).
+const OID_CODE_SIGNING: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03];
+/// `2.5.29.37.0` (anyExtendedKeyUsage).
+const OID_ANY_EKU: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
 
 /// Reads one DER TLV (`(tag, value, rest)`), rejecting high-tag-number forms, indefinite lengths,
 /// non-minimal length encodings, and out-of-bounds slices.
@@ -163,6 +169,155 @@ fn issuer_cn(cert_der: &[u8]) -> Option<String> {
     common_name_in_name(issuer)
 }
 
+/// Extracts the X.509 v3 `[3] EXPLICIT Extensions` SEQUENCE body, or `Some(None)` if absent.
+fn parse_tbs_extensions(cert_der: &[u8]) -> Option<Option<&[u8]>> {
+    let (0x30, cert_val, rest) = read_tlv(cert_der)? else {
+        return None;
+    };
+    if !rest.is_empty() {
+        return None;
+    }
+    let (0x30, mut tbs, _) = read_tlv(cert_val)? else {
+        return None;
+    };
+    if tbs.first().copied() == Some(0xa0) {
+        let (_, _, next) = read_tlv(tbs)?;
+        tbs = next;
+    }
+    // serialNumber (INTEGER), signature (AlgorithmIdentifier), issuer, validity, subject, SPKI
+    let (0x02, _, tbs) = read_tlv(tbs)? else {
+        return None;
+    };
+    let (0x30, _, tbs) = read_tlv(tbs)? else {
+        return None;
+    };
+    let (0x30, _, tbs) = read_tlv(tbs)? else {
+        return None;
+    };
+    let (0x30, _, tbs) = read_tlv(tbs)? else {
+        return None;
+    };
+    let (0x30, _, tbs) = read_tlv(tbs)? else {
+        return None;
+    };
+    let (0x30, _, mut tbs) = read_tlv(tbs)? else {
+        return None;
+    };
+    if tbs.first().copied() == Some(0x81) {
+        let (_, _, next) = read_tlv(tbs)?;
+        tbs = next;
+    }
+    if tbs.first().copied() == Some(0x82) {
+        let (_, _, next) = read_tlv(tbs)?;
+        tbs = next;
+    }
+    if tbs.is_empty() {
+        return Some(None);
+    }
+    let (0xa3, exts_wrap, tail) = read_tlv(tbs)? else {
+        return None;
+    };
+    if !tail.is_empty() {
+        return None;
+    }
+    let (0x30, exts_seq, wrap_tail) = read_tlv(exts_wrap)? else {
+        return None;
+    };
+    if !wrap_tail.is_empty() {
+        return None;
+    }
+    Some(Some(exts_seq))
+}
+
+/// Validates X.509 v3 Extended Key Usage (`OID 2.5.29.37`): allows absent EKU, `id-kp-codeSigning`,
+/// or `anyExtendedKeyUsage`; rejects certificates restricted to unrelated EKUs (e.g. `serverAuth`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn validate_cert_eku(cert_der: &[u8]) -> Result<(), SigError> {
+    let exts_opt = parse_tbs_extensions(cert_der).ok_or(SigError::MalformedCertificate)?;
+    let Some(mut exts) = exts_opt else {
+        return Ok(());
+    };
+    let mut seen_eku = false;
+    while !exts.is_empty() {
+        let (0x30, ext, next) = read_tlv(exts).ok_or(SigError::MalformedCertificate)? else {
+            return Err(SigError::MalformedCertificate);
+        };
+        exts = next;
+        let (0x06, oid, mut rest) = read_tlv(ext).ok_or(SigError::MalformedCertificate)? else {
+            return Err(SigError::MalformedCertificate);
+        };
+        if rest.first().copied() == Some(0x01) {
+            let (_, bval, next_r) = read_tlv(rest).ok_or(SigError::MalformedCertificate)?;
+            if bval.len() != 1 {
+                return Err(SigError::MalformedCertificate);
+            }
+            rest = next_r;
+        }
+        let (0x04, val, tail) = read_tlv(rest).ok_or(SigError::MalformedCertificate)? else {
+            return Err(SigError::MalformedCertificate);
+        };
+        if !tail.is_empty() {
+            return Err(SigError::MalformedCertificate);
+        }
+        if oid == OID_EXT_KEY_USAGE {
+            if seen_eku {
+                return Err(SigError::MalformedCertificate);
+            }
+            seen_eku = true;
+            let (0x30, mut seq, eku_tail) = read_tlv(val).ok_or(SigError::MalformedCertificate)? else {
+                return Err(SigError::MalformedCertificate);
+            };
+            if !eku_tail.is_empty() || seq.is_empty() {
+                return Err(SigError::MalformedCertificate);
+            }
+            let mut allowed = false;
+            while !seq.is_empty() {
+                let (0x06, kp_oid, next_kp) = read_tlv(seq).ok_or(SigError::MalformedCertificate)? else {
+                    return Err(SigError::MalformedCertificate);
+                };
+                if kp_oid.is_empty() {
+                    return Err(SigError::MalformedCertificate);
+                }
+                if kp_oid == OID_CODE_SIGNING || kp_oid == OID_ANY_EKU {
+                    allowed = true;
+                }
+                seq = next_kp;
+            }
+            if !allowed {
+                return Err(SigError::TrustFailed);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses PKCS#1 `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`
+/// and checks `2048..=8192` bits, rejecting negative or non-minimal ASN.1 integers.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn is_rsa_at_least_2048(pkcs1_der: &[u8]) -> bool {
+    let Some((0x30, seq, rest)) = read_tlv(pkcs1_der) else {
+        return false;
+    };
+    if !rest.is_empty() {
+        return false;
+    }
+    let Some((0x02, modulus, rest)) = read_tlv(seq) else {
+        return false;
+    };
+    let Some((0x02, exponent, tail)) = read_tlv(rest) else {
+        return false;
+    };
+    if !tail.is_empty() || exponent.is_empty() || modulus.is_empty() || modulus[0] >= 0x80 {
+        return false;
+    }
+    let mag = modulus.strip_prefix(&[0]).unwrap_or(modulus);
+    if mag.is_empty() || mag[0] == 0 {
+        return false;
+    }
+    let bits = (mag.len() - 1) * 8 + (8 - mag[0].leading_zeros() as usize);
+    (2048..=8192).contains(&bits)
+}
+
 struct OsVerifier {
     #[cfg(test)]
     trust_anchors: Option<Vec<Vec<u8>>>,
@@ -201,29 +356,6 @@ mod imp {
     use security_framework::policy::SecPolicy;
     use security_framework::trust::SecTrust;
 
-    /// Parses PKCS#1 `RSAPublicKey ::= SEQUENCE { modulus INTEGER, publicExponent INTEGER }`
-    /// returned by `SecKeyCopyExternalRepresentation` for RSA keys and checks `modulus >= 2048` bits.
-    fn is_rsa_at_least_2048(pkcs1_der: &[u8]) -> bool {
-        let Some((0x30, seq, rest)) = read_tlv(pkcs1_der) else {
-            return false;
-        };
-        if !rest.is_empty() {
-            return false;
-        }
-        let Some((0x02, modulus, rest)) = read_tlv(seq) else {
-            return false;
-        };
-        let Some((0x02, exponent, tail)) = read_tlv(rest) else {
-            return false;
-        };
-        if !tail.is_empty() || exponent.is_empty() {
-            return false;
-        }
-        let mag = if modulus.first() == Some(&0) { &modulus[1..] } else { modulus };
-        // RSA-2048 modulus is 256 bytes (>= 2048 bits) and upper-bounded (<= 1024 bytes / 8192 bits).
-        (256..=1024).contains(&mag.len()) && mag[0] >= 0x80
-    }
-
     pub(super) fn verify_chain_and_sig(
         anchors: Option<&[Vec<u8>]>,
         certs: &[Vec<u8>],
@@ -255,6 +387,9 @@ mod imp {
             trust.set_trust_anchor_certificates_only(true).map_err(|_| SigError::TrustFailed)?;
         }
         trust.evaluate_with_error().map_err(|_| SigError::TrustFailed)?;
+        for der in certs {
+            validate_cert_eku(der)?;
+        }
 
         if signature.len() < 256 {
             return Err(SigError::SignatureDoesNotMatchPayload);
@@ -283,10 +418,8 @@ mod imp {
         RequiredEkuNotFoundContext, ALL_VERIFICATION_ALGS,
     };
 
-    /// `1.3.6.1.5.5.7.3.3` (id-kp-codeSigning).
-    const OID_CODE_SIGNING: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x03];
-    /// `2.5.29.37.0` (anyExtendedKeyUsage).
-    const OID_ANY_EKU: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
+    /// `1.3.6.1.5.5.7.3.3` (id-kp-codeSigning) and `2.5.29.37.0` (anyExtendedKeyUsage)
+    /// are defined at module scope (`OID_CODE_SIGNING`, `OID_ANY_EKU`).
 
     /// Accepts certificates with no EKU extension, `id-kp-codeSigning`, or `anyExtendedKeyUsage`;
     /// rejects certificates restricted to unrelated EKUs (such as TLS `serverAuth` alone).
@@ -322,15 +455,17 @@ mod imp {
         signature: &[u8],
     ) -> Result<Option<String>, SigError> {
         let (first, rest) = certs.split_first().ok_or(SigError::NoCertificate)?;
-        for der in certs {
-            if der.first() != Some(&0x30) {
-                return Err(SigError::MalformedCertificate);
-            }
-            let cder = CertificateDer::from(der.as_slice());
-            EndEntityCert::try_from(&cder).map_err(|_| SigError::MalformedCertificate)?;
+        if first.first() != Some(&0x30) {
+            return Err(SigError::MalformedCertificate);
         }
         let leaf_der = CertificateDer::from(first.as_slice());
         let leaf = EndEntityCert::try_from(&leaf_der).map_err(|_| SigError::MalformedCertificate)?;
+        for der in rest {
+            match read_tlv(der) {
+                Some((0x30, _, tail)) if tail.is_empty() => {}
+                _ => return Err(SigError::MalformedCertificate),
+            }
+        }
 
         let trust_anchors: Vec<TrustAnchor<'static>> = match anchors {
             Some(ders) => {
@@ -470,15 +605,49 @@ mod tests {
         let ec_archive = build_its(&[EC_DER], EC_SIG);
         assert!(sigarchive::verify_its(&ec_archive, &trusting).is_err());
 
-        // 7. ServerAuth-only EKU leaf certificate -> rejected on Linux (`CodeSigningOrBasicEku`).
-        #[cfg(not(target_os = "macos"))]
-        {
-            let srv_archive = build_its(&[SRV_DER], SRV_SIG);
-            assert_eq!(sigarchive::verify_its(&srv_archive, &trusting).unwrap_err(), SigError::TrustFailed);
-        }
+        // 7. ServerAuth-only EKU leaf certificate -> rejected on both macOS and Linux.
+        let srv_archive = build_its(&[SRV_DER], SRV_SIG);
+        assert_eq!(sigarchive::verify_its(&srv_archive, &trusting).unwrap_err(), SigError::TrustFailed);
+        assert_eq!(validate_cert_eku(CA_DER), Ok(()));
+        assert_eq!(validate_cert_eku(LEAF_DER), Ok(()));
+        assert_eq!(validate_cert_eku(SRV_DER), Err(SigError::TrustFailed));
 
         // 8. Missing certificate -> NoCertificate / error.
         assert_eq!(trusting.verify_bytes(&[], b"x", &[0u8; 32], LEAF_SIG).unwrap_err(), SigError::NoCertificate);
+
+        // 9. RSA modulus bit-length edge cases (negative, non-minimal, < 2048 bits, >= 2048 bits).
+        let pkcs1_with_mod = |m: &[u8]| -> Vec<u8> {
+            let mut inner = vec![0x02];
+            if m.len() < 128 {
+                inner.push(m.len() as u8);
+            } else {
+                inner.push(0x82);
+                inner.extend_from_slice(&(m.len() as u16).to_be_bytes());
+            }
+            inner.extend_from_slice(m);
+            inner.extend_from_slice(&[0x02, 0x03, 0x01, 0x00, 0x01]);
+            let mut outer = vec![0x30];
+            if inner.len() < 128 {
+                outer.push(inner.len() as u8);
+            } else {
+                outer.push(0x82);
+                outer.extend_from_slice(&(inner.len() as u16).to_be_bytes());
+            }
+            outer.extend_from_slice(&inner);
+            outer
+        };
+        let mut mod256 = vec![0u8; 257];
+        mod256[1] = 0x80; // exact 2048-bit positive ASN.1 int with leading 0x00 sign byte
+        assert!(is_rsa_at_least_2048(&pkcs1_with_mod(&mod256)));
+        let mut mod2047 = vec![0u8; 256];
+        mod2047[0] = 0x7f; // 2047 bits
+        assert!(!is_rsa_at_least_2048(&pkcs1_with_mod(&mod2047)));
+        let mut neg256 = vec![0u8; 256];
+        neg256[0] = 0x80; // negative ASN.1 integer (missing leading 0x00)
+        assert!(!is_rsa_at_least_2048(&pkcs1_with_mod(&neg256)));
+        let mut nonmin = vec![0u8; 258];
+        nonmin[2] = 0x80; // two leading zeros -> non-minimal
+        assert!(!is_rsa_at_least_2048(&pkcs1_with_mod(&nonmin)));
     }
 }
 

@@ -2313,6 +2313,7 @@ pub struct App {
     /// The jobs of scripts that ended by themselves while something they started still runs;
     /// dropped when that ends (closing a job ends what is in it, so Termurion's quit ends them).
     script_jobs_left: Vec<crate::platform::proc::KillJob>,
+    script_jobs_checked: Option<Instant>,
     script_after_enable: Vec<crate::script_launch::Request>,
     /// Open Python REPL: the interpreter waiting for "Enable Python API?", and the one whose
     /// window opens on the next loop pass (which has the event loop).
@@ -3595,6 +3596,7 @@ pub fn run() {
         ai_wire_log: Arc::new(Mutex::new(crate::ai_wire_log::WireLog::new())),
         script_procs: HashMap::new(),
         script_jobs_left: Vec::new(),
+        script_jobs_checked: None,
         script_after_enable: Vec::new(),
         repl_after_enable: None,
         repl_pending: None,

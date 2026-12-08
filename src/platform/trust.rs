@@ -1,5 +1,5 @@
-//! Checking the signature of a signed script archive (`.its`): Windows' own chain and signature check
-//! (WinVerifyTrust); Unix has none yet.
+//! Checking the signature of a signed script archive (`.its`): WinVerifyTrust on Windows,
+//! Security.framework on macOS, and `rustls-webpki` + `rustls-native-certs` on Linux.
 
 #[cfg(unix)]
 use super::unix::trust as imp;

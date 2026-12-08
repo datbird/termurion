@@ -308,8 +308,13 @@ impl App {
     /// gets the exit text and, unless the person terminated it, a notification
     /// (`L:960-1012`), then stops. Redraws only when something changed.
     pub(super) fn scripts_tick(&mut self) {
-        // What ended scripts left running is let go once it has ended too.
-        self.script_jobs_left.retain(|j| j.active_processes() > 0);
+        // What ended scripts left running is let go once it has ended too (throttled to <= 1 Hz).
+        if !self.script_jobs_left.is_empty()
+            && self.script_jobs_checked.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(1))
+        {
+            self.script_jobs_checked = Some(std::time::Instant::now());
+            self.script_jobs_left.retain(|j| j.active_processes() > 0);
+        }
         if self.script_procs.is_empty() {
             return;
         }
@@ -860,37 +865,109 @@ fn export_kind(path: &Path) -> Option<bool> {
     (crate::localfs::is_local_dir(path) && crate::localfs::local_exists(&path.join(sa::SETUP_CFG)) && runtime && crate::localfs::local_exists(&path.join(&name).join(format!("{name}.py")))).then_some(true)
 }
 
-/// Writes a stored zip archive on Linux (where GNU tar has no `--format zip`) using `localfs`.
+fn safe_export_component(name: &str) -> Result<(), String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') || name.contains('\0') || name.chars().any(char::is_control) {
+        return Err("invalid export name".to_string());
+    }
+    Ok(())
+}
+
+/// Writes a stored zip archive on Linux (where GNU tar has no `--format zip`) using `localfs`
+/// without following symlinks, bounded by depth, entry count, and `crate::extract::MAX_ARCHIVE`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn write_export_zip_linux(zip: &Path, parent: &Path, name: &str) -> Result<(), String> {
-    use std::io::Write;
+    use std::io::{Read, Write};
+    const MAX_EXPORT_ENTRIES: usize = 4096;
+    const MAX_EXPORT_DEPTH: usize = 64;
+
+    fn push_entry(entries: &mut Vec<(String, Option<Vec<u8>>)>, ename: String, data: Option<Vec<u8>>) -> Result<(), String> {
+        if entries.len() >= MAX_EXPORT_ENTRIES {
+            return Err("too many entries".to_string());
+        }
+        entries.push((ename, data));
+        Ok(())
+    }
+
+    fn read_unfollowed_capped(dir: &crate::localfs::LocalPath, file_name: &str, remaining: &mut u64) -> Result<Vec<u8>, String> {
+        let u = dir.unfollowed(file_name).ok_or_else(|| crate::localfs::refused().to_string())?;
+        let f = crate::localfs::open_unfollowed(&u, |o| {
+            o.read(true);
+        })
+        .map_err(|e| e.to_string())?;
+        let mut data = Vec::new();
+        f.take(*remaining + 1).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if data.len() as u64 > *remaining {
+            return Err("export exceeds size limit".to_string());
+        }
+        *remaining -= data.len() as u64;
+        Ok(data)
+    }
+
+    fn collect(
+        dir: &crate::localfs::LocalPath,
+        prefix: &str,
+        depth: usize,
+        remaining: &mut u64,
+        out: &mut Vec<(String, Option<Vec<u8>>)>,
+    ) -> Result<(), String> {
+        if depth >= MAX_EXPORT_DEPTH {
+            return Err("export directory tree too deep".to_string());
+        }
+        push_entry(out, format!("{prefix}/"), None)?;
+        let mut kids = crate::localfs::list_dir(dir, MAX_EXPORT_ENTRIES + 1).map_err(|e| e.to_string())?;
+        if kids.len() > MAX_EXPORT_ENTRIES {
+            return Err("too many entries".to_string());
+        }
+        kids.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, _) in kids {
+            safe_export_component(&k)?;
+            let child = dir.child(&k).ok_or_else(|| crate::localfs::refused().to_string())?;
+            let st = crate::localfs::lstat(&child).map_err(|e| e.to_string())?;
+            if st.is_reparse {
+                return Err("refusing symlink in export".to_string());
+            }
+            let rel = format!("{prefix}/{k}");
+            if st.is_dir {
+                collect(&child, &rel, depth + 1, remaining, out)?;
+            } else if st.is_file {
+                let data = read_unfollowed_capped(dir, &k, remaining)?;
+                push_entry(out, rel, Some(data))?;
+            }
+        }
+        Ok(())
+    }
+
+    safe_export_component(name)?;
     let parent_lp = crate::localfs::judge_io(parent).map_err(|e| e.to_string())?;
     let base = parent_lp.child(name).ok_or_else(|| crate::localfs::refused().to_string())?;
-    let mut entries: Vec<(String, Option<Vec<u8>>)> = Vec::new();
-    entries.push((format!("{name}/"), None));
-    let cfg = base.child(sa::SETUP_CFG).ok_or_else(|| crate::localfs::refused().to_string())?;
-    if crate::localfs::is_file(&cfg) {
-        let data = crate::localfs::read(&cfg).map_err(|e| e.to_string())?;
-        entries.push((format!("{name}/{}", sa::SETUP_CFG), Some(data)));
+    let base_st = crate::localfs::lstat(&base).map_err(|e| e.to_string())?;
+    if !base_st.is_dir || base_st.is_reparse {
+        return Err("invalid export directory".to_string());
     }
-    let inner = base.child(name).ok_or_else(|| crate::localfs::refused().to_string())?;
-    if crate::localfs::is_dir(&inner) {
-        fn collect(dir: &crate::localfs::LocalPath, prefix: &str, out: &mut Vec<(String, Option<Vec<u8>>)>) -> Result<(), String> {
-            out.push((format!("{prefix}/"), None));
-            let mut kids = crate::localfs::list_dir(dir, 4096).map_err(|e| e.to_string())?;
-            kids.sort_by(|a, b| a.0.cmp(&b.0));
-            for (k, is_dir) in kids {
-                let child = dir.child(&k).ok_or_else(|| crate::localfs::refused().to_string())?;
-                let rel = format!("{prefix}/{k}");
-                if is_dir {
-                    collect(&child, &rel, out)?;
-                } else if crate::localfs::is_file(&child) {
-                    let data = crate::localfs::read(&child).map_err(|e| e.to_string())?;
-                    out.push((rel, Some(data)));
-                }
-            }
-            Ok(())
+    let mut remaining = crate::extract::MAX_ARCHIVE;
+    let mut entries: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    push_entry(&mut entries, format!("{name}/"), None)?;
+
+    if let Some(cfg) = base.child(sa::SETUP_CFG)
+        && let Ok(st) = crate::localfs::lstat(&cfg)
+    {
+        if st.is_reparse {
+            return Err("refusing symlink in export".to_string());
         }
-        collect(&inner, &format!("{name}/{name}"), &mut entries)?;
+        if st.is_file {
+            let data = read_unfollowed_capped(&base, sa::SETUP_CFG, &mut remaining)?;
+            push_entry(&mut entries, format!("{name}/{}", sa::SETUP_CFG), Some(data))?;
+        }
+    }
+    if let Some(inner) = base.child(name)
+        && let Ok(st) = crate::localfs::lstat(&inner)
+    {
+        if st.is_reparse {
+            return Err("refusing symlink in export".to_string());
+        }
+        if st.is_dir {
+            collect(&inner, &format!("{name}/{name}"), 0, &mut remaining, &mut entries)?;
+        }
     }
 
     let mut out = Vec::new();
@@ -938,9 +1015,13 @@ fn write_export_zip_linux(zip: &Path, parent: &Path, name: &str) -> Result<(), S
     out.extend(cd_offset.to_le_bytes());
     out.extend(0u16.to_le_bytes());
 
-    let zip_lp = crate::localfs::judge_io(zip).map_err(|e| e.to_string())?;
-    let mut f = crate::localfs::open_custom(&zip_lp, |o| {
-        o.write(true).create(true).truncate(true);
+    let zip_parent_path = zip.parent().ok_or_else(|| crate::localfs::refused().to_string())?;
+    let zip_name = zip.file_name().ok_or_else(|| crate::localfs::refused().to_string())?;
+    let zip_parent_lp = crate::localfs::judge_io(zip_parent_path).map_err(|e| e.to_string())?;
+    let zip_dest = zip_parent_lp.unfollowed(zip_name).ok_or_else(|| crate::localfs::refused().to_string())?;
+    let _ = crate::localfs::remove_unfollowed(&zip_dest);
+    let mut f = crate::localfs::open_unfollowed(&zip_dest, |o| {
+        o.write(true).create_new(true);
     })
     .map_err(|e| e.to_string())?;
     f.write_all(&out).map_err(|e| e.to_string())
@@ -1881,6 +1962,20 @@ mod tests {
         // An archive that is not a zip.
         std::fs::write(root.join("bad.zip"), "not a zip").unwrap();
         assert!(extract_archive(&root.join("bad.zip"), &root.join("out3")).unwrap_err().starts_with("Could not unzip archive: "));
+
+        // Linux zip export rejects bad names and symlinks.
+        #[cfg(target_os = "linux")]
+        {
+            for bad_name in ["", ".", "..", "../evil", "a/b"] {
+                assert!(write_export_zip_linux(&desktop.join("bad.zip"), &scripts, bad_name).is_err());
+            }
+            let sym_parent = root.join("sym_scripts");
+            std::fs::create_dir_all(sym_parent.join("Tool/Tool")).unwrap();
+            let secret = root.join("secret.txt");
+            std::fs::write(&secret, "top-secret").unwrap();
+            std::os::unix::fs::symlink(&secret, sym_parent.join("Tool/Tool/leak.py")).unwrap();
+            assert!(write_export_zip_linux(&desktop.join("leak.zip"), &sym_parent, "Tool").is_err());
+        }
     }
 
     #[test]

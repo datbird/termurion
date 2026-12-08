@@ -83,12 +83,9 @@ fn open_extract_target(base: &LocalPath, name: &str, is_dir: bool) -> Result<Loc
     Ok(item)
 }
 
-fn extract_tgz_stream<R: Read>(reader: R, to: &Path) -> Result<(), String> {
+fn walk_tgz_stream<R: Read>(reader: R, write_to: Option<&LocalPath>) -> Result<(), String> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
-
-    let base = localfs::judge_io(to).map_err(|e| format!("{}: {e}", to.display()))?;
-    localfs::create_dir_all(&base).map_err(|e| format!("Could not create {}: {e}", to.display()))?;
 
     let bad = || "The archive is not safe to extract: it is not a gzip tar or it is damaged.".to_string();
     let mut archive = tar::Archive::new(flate2::read::MultiGzDecoder::new(reader));
@@ -171,7 +168,17 @@ fn extract_tgz_stream<R: Read>(reader: R, to: &Path) -> Result<(), String> {
         }
         total = total.checked_add(size).filter(|&t| t <= MAX_EXTRACT_BYTES).ok_or_else(|| "The archive is not safe to extract: it would expand to too much data.".to_string())?;
 
-        let target = open_extract_target(&base, text, is_dir)?;
+        let Some(base) = write_to else {
+            if !is_dir {
+                let wrote = std::io::copy(&mut (&mut entry).take(size + 1), &mut std::io::sink()).map_err(|_| bad())?;
+                if wrote != size {
+                    return Err("The archive is not safe to extract: an entry holds less data than it claims.".to_string());
+                }
+            }
+            continue;
+        };
+
+        let target = open_extract_target(base, text, is_dir)?;
         if is_dir {
             continue;
         }
@@ -197,6 +204,15 @@ fn extract_tgz_stream<R: Read>(reader: R, to: &Path) -> Result<(), String> {
         return Err("The archive is not safe to extract: a header describes an entry that never comes.".to_string());
     }
     Ok(())
+}
+
+fn extract_tgz_stream<R: Read + Seek>(mut reader: R, to: &Path) -> Result<(), String> {
+    let base = localfs::judge_io(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    reader.seek(SeekFrom::Start(0)).map_err(|e| format!("{}: {e}", to.display()))?;
+    walk_tgz_stream(BufReader::new(&mut reader), None)?;
+    reader.seek(SeekFrom::Start(0)).map_err(|e| format!("{}: {e}", to.display()))?;
+    localfs::create_dir_all(&base).map_err(|e| format!("Could not create {}: {e}", to.display()))?;
+    walk_tgz_stream(BufReader::new(reader), Some(&base))
 }
 
 impl RealRunner {
@@ -361,7 +377,7 @@ impl Runner for RealRunner {
         let n = file.read(&mut magic).map_err(|e| format!("Could not read {}: {e}", archive.display()))?;
         file.seek(SeekFrom::Start(0)).map_err(|e| format!("Could not read {}: {e}", archive.display()))?;
         if n >= 2 && magic[0] == 0x1f && magic[1] == 0x8b {
-            extract_tgz_stream(BufReader::new(file), to)
+            extract_tgz_stream(file, to)
         } else if n >= 4 && (magic == [0x50, 0x4b, 0x03, 0x04] || magic == [0x50, 0x4b, 0x05, 0x06]) {
             let len = localfs::file_stat(&file).map_err(|e| format!("Could not read {}: {e}", archive.display()))?.len;
             if len > MAX_EXTRACT_BYTES {
@@ -643,6 +659,18 @@ mod tests {
             let dest = td.join(&format!("out_{label}"));
             assert!(r.extract(&p, &dest).is_err(), "{label}");
         }
+
+        // Atomic dry-run: a valid first entry followed by a symlink leaves zero files in dest.
+        let mixed = make_tgz(&[
+            ("uv-pkg/", b'5', b"", "", 0o755),
+            ("uv-pkg/good.txt", b'0', b"ok", "", 0o644),
+            ("uv-pkg/evil_link", b'2', b"", "/etc/passwd", 0o777),
+        ]);
+        let mixed_tgz = td.file("mixed.tar.gz");
+        std::fs::write(&mixed_tgz, &mixed).unwrap();
+        let atomic_dest = td.join("atomic_out");
+        assert!(r.extract(&mixed_tgz, &atomic_dest).is_err());
+        assert!(!atomic_dest.exists());
 
         // Remove on a symlink does not delete the target.
         let target_file = td.file("kept.txt");

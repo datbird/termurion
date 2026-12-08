@@ -1,6 +1,5 @@
 //! Running the programs that provision Python environments for scripts: the runner, the job that ends
-//! everything a program started, the System32 folder, and the worker. The order of the steps stays
-//! in `script_provision`; Unix runs none of it yet and says so.
+//! everything a program started, the system directory, and the background worker on Windows and Unix.
 
 #[cfg(unix)]
 use super::unix::provision as imp;

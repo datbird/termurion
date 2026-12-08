@@ -217,7 +217,7 @@ const SCRIPT_LOST: u32 = u32::MAX;
 const SCRIPT_QUEUED_CHUNKS: usize = 16;
 const SCRIPT_CHUNK: usize = 8192;
 const KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
-const KILL_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+const KILL_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
 enum ScriptMsg {
     Output(Vec<u8>),
@@ -275,8 +275,8 @@ impl KillJob {
 
     /// Checks whether the leader exited without reaping it (keeps PGID pinned).
     pub(crate) fn try_wait_leader(&self) -> Option<u32> {
-        let has_child = self.inner.child.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        if !has_child {
+        let guard = self.inner.child.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.is_none() {
             return Some(SCRIPT_LOST);
         }
         match wait_leader_nowait(self.inner.pgid, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) {
@@ -293,8 +293,32 @@ impl KillJob {
         child.wait().ok()
     }
 
-    fn leader_alive(&self) -> bool {
-        matches!(wait_leader_nowait(self.inner.pgid, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT), LeaderWait::Running)
+    /// Checks whether any process in the job's PGID is still alive while holding `guard`.
+    /// When `scan_on_running` is false and the leader itself is running, returns 1 immediately
+    /// without scanning the full process table.
+    fn group_active_locked(&self, guard: &Option<std::process::Child>, scan_on_running: bool) -> u32 {
+        if guard.is_none() {
+            return 0;
+        }
+        let pg = self.inner.pgid;
+        let leader_running = matches!(wait_leader_nowait(pg, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT), LeaderWait::Running);
+        if leader_running && !scan_on_running {
+            return 1;
+        }
+        let Ok(all) = rows() else { return u32::MAX };
+        let mut count = 0u32;
+        for r in all {
+            if !leader_running && r.pid == pg as u32 {
+                continue;
+            }
+            let Ok(pid) = libc::pid_t::try_from(r.pid) else { continue };
+            // SAFETY: `guard` holds the unreaped leader `Child`, so `pg` cannot be reused;
+            // `getpgid` only reads process group metadata for `pid`.
+            if unsafe { libc::getpgid(pid) } == pg {
+                count = count.saturating_add(1);
+            }
+        }
+        count
     }
 
     /// Ends every process in the job's process group (`SIGTERM`, brief grace, then `SIGKILL`).
@@ -304,68 +328,56 @@ impl KillJob {
 
     /// Ends every process in the job's process group (`SIGTERM`, brief grace, then `SIGKILL`).
     pub(crate) fn terminate_with(&self, _code: u32) {
-        let has_child = self.inner.child.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        if !has_child {
-            return;
-        }
-        if !self.leader_alive() && self.active_processes() == 0 {
-            return;
-        }
         let pg = self.inner.pgid;
-        // SAFETY: `child` is still unreaped in `self.inner.child`, so `pg` cannot be reused.
-        unsafe { libc::kill(-pg, libc::SIGTERM) };
+        {
+            let guard = self.inner.child.lock().unwrap_or_else(|e| e.into_inner());
+            if self.group_active_locked(&guard, true) == 0 {
+                return;
+            }
+            // SAFETY: `guard` holds the unreaped leader `Child`, so `pg` cannot be reused.
+            unsafe { libc::kill(-pg, libc::SIGTERM) };
+        }
         let deadline = std::time::Instant::now() + KILL_GRACE;
         while std::time::Instant::now() < deadline {
-            if !self.leader_alive() && self.active_processes() == 0 {
-                return;
+            {
+                let guard = self.inner.child.lock().unwrap_or_else(|e| e.into_inner());
+                if self.group_active_locked(&guard, false) == 0 {
+                    return;
+                }
             }
             std::thread::sleep(KILL_POLL);
         }
-        // SAFETY: `child` is still unreaped in `self.inner.child`, so `pg` cannot be reused.
-        unsafe { libc::kill(-pg, libc::SIGKILL) };
+        {
+            let guard = self.inner.child.lock().unwrap_or_else(|e| e.into_inner());
+            if self.group_active_locked(&guard, false) == 0 {
+                return;
+            }
+            // SAFETY: `guard` holds the unreaped leader `Child`, so `pg` cannot be reused.
+            unsafe { libc::kill(-pg, libc::SIGKILL) };
+        }
         let post = std::time::Instant::now() + std::time::Duration::from_millis(50);
         while std::time::Instant::now() < post {
-            if !self.leader_alive() && self.active_processes() == 0 {
-                break;
+            {
+                let guard = self.inner.child.lock().unwrap_or_else(|e| e.into_inner());
+                if self.group_active_locked(&guard, false) == 0 {
+                    break;
+                }
             }
-            std::thread::sleep(std::time::Duration::from_millis(2));
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }
 
     /// How many live processes belong to this process group; `u32::MAX` if the process table
     /// cannot be read.
     pub(crate) fn active_processes(&self) -> u32 {
-        let has_child = self.inner.child.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        if !has_child {
-            return 0;
-        }
-        let Ok(all) = rows() else { return u32::MAX };
-        let pg = self.inner.pgid;
-        let leader_done = !self.leader_alive();
-        let mut count = 0u32;
-        for r in all {
-            if leader_done && r.pid == pg as u32 {
-                continue;
-            }
-            let Ok(pid) = libc::pid_t::try_from(r.pid) else { continue };
-            // SAFETY: `getpgid` only reads process group metadata for `pid`.
-            if unsafe { libc::getpgid(pid) } == pg {
-                count = count.saturating_add(1);
-            }
-        }
-        count
+        let guard = self.inner.child.lock().unwrap_or_else(|e| e.into_inner());
+        self.group_active_locked(&guard, true)
     }
 }
 
 impl Drop for KillJob {
     fn drop(&mut self) {
-        let has_child = self.inner.child.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        if !has_child {
-            return;
-        }
-        if self.leader_alive() || self.active_processes() > 0 {
-            self.terminate();
-        }
+        self.terminate();
         let _ = self.wait_reap();
     }
 }
@@ -374,11 +386,13 @@ impl Drop for KillJob {
 /// and process-group teardown via `KillJob`.
 pub struct ScriptProcess {
     pid: u32,
-    job: KillJob,
+    job: Option<KillJob>,
     rx: std::sync::mpsc::Receiver<ScriptMsg>,
     stash: std::collections::VecDeque<Vec<u8>>,
     exit: Option<u32>,
     woken: Arc<AtomicBool>,
+    stopped: Arc<AtomicBool>,
+    reader: Option<JoinHandle<()>>,
     notify: crate::platform::pty::Notify,
     pub decoder: crate::script_launch::Decoder,
     pub cookie: String,
@@ -419,14 +433,20 @@ impl ScriptProcess {
         let job = KillJob::from_child(pgid, child);
         let (tx, rx) = std::sync::mpsc::sync_channel(SCRIPT_QUEUED_CHUNKS);
         let woken = Arc::new(AtomicBool::new(false));
-        let (reader_woken, reader_notify) = (woken.clone(), notify.clone());
-        std::thread::spawn(move || {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let (reader_woken, reader_stopped, reader_notify) = (woken.clone(), stopped.clone(), notify.clone());
+        let reader_handle = std::thread::spawn(move || {
             let mut buf = vec![0u8; SCRIPT_CHUNK];
+            let mut send_err = false;
             loop {
+                if reader_stopped.load(Ordering::Acquire) {
+                    break;
+                }
                 match reader.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
                         if tx.send(ScriptMsg::Output(buf[..n].to_vec())).is_err() {
+                            send_err = true;
                             break;
                         }
                         if !reader_woken.swap(true, Ordering::AcqRel) {
@@ -437,20 +457,26 @@ impl ScriptProcess {
                     Err(_) => break,
                 }
             }
-            let code = match wait_leader_nowait(pgid, libc::WEXITED | libc::WNOWAIT) {
-                LeaderWait::Exited(c) => c,
-                LeaderWait::Running | LeaderWait::Lost => SCRIPT_LOST,
+            let code = if send_err || reader_stopped.load(Ordering::Acquire) {
+                SCRIPT_LOST
+            } else {
+                match wait_leader_nowait(pgid, libc::WEXITED | libc::WNOWAIT) {
+                    LeaderWait::Exited(c) => c,
+                    LeaderWait::Running | LeaderWait::Lost => SCRIPT_LOST,
+                }
             };
             let _ = tx.send(ScriptMsg::Exit(code));
             reader_notify();
         });
         Ok(ScriptProcess {
             pid,
-            job,
+            job: Some(job),
             rx,
             stash: std::collections::VecDeque::new(),
             exit: None,
             woken,
+            stopped,
+            reader: Some(reader_handle),
             notify,
             decoder: Default::default(),
             cookie: String::new(),
@@ -502,15 +528,39 @@ impl ScriptProcess {
     }
 
     pub fn terminate(&mut self) {
-        self.job.terminate_with(KILLED_CODE);
+        if let Some(job) = &self.job {
+            job.terminate_with(KILLED_CODE);
+        }
     }
 
     pub fn active_processes(&self) -> u32 {
-        self.job.active_processes()
+        self.job.as_ref().map_or(0, KillJob::active_processes)
     }
 
-    pub(crate) fn into_job(self) -> KillJob {
-        self.job
+    pub(crate) fn into_job(mut self) -> KillJob {
+        self.stopped.store(true, Ordering::Release);
+        let (_, dummy_rx) = std::sync::mpsc::sync_channel(0);
+        drop(std::mem::replace(&mut self.rx, dummy_rx));
+        if self.exit.is_some()
+            && let Some(h) = self.reader.take()
+        {
+            let _ = h.join();
+        }
+        self.job.take().expect("KillJob present until into_job or drop")
+    }
+}
+
+impl Drop for ScriptProcess {
+    fn drop(&mut self) {
+        let Some(job) = self.job.take() else { return };
+        self.stopped.store(true, Ordering::Release);
+        let (_, dummy_rx) = std::sync::mpsc::sync_channel(0);
+        drop(std::mem::replace(&mut self.rx, dummy_rx));
+        job.terminate();
+        if let Some(h) = self.reader.take() {
+            let _ = h.join();
+        }
+        drop(job);
     }
 }
 
@@ -854,7 +904,41 @@ mod tests {
         assert_eq!((out.as_str(), code), ("yes", Some(0)));
 
         // Hostile network cwd is refused by localfs judge.
-        let err = ScriptProcess::start(std::path::Path::new("/bin/sh"), &["-c".into(), "pwd".into()], &[], Some(std::path::Path::new("//attacker/share")), quiet).err().unwrap();
+        let err = ScriptProcess::start(std::path::Path::new("/bin/sh"), &["-c".into(), "pwd".into()], &[], Some(std::path::Path::new("//attacker/share")), quiet.clone()).err().unwrap();
         assert!(err.contains("network"), "{err}");
+
+        // Dropping ScriptProcess mid-stream with a full queue terminates the process group, joins
+        // the reader without deadlocking, and reaps the leader.
+        let flood = ScriptProcess::start(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), "while true; do printf '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\n'; done".into()],
+            &[],
+            None,
+            quiet.clone(),
+        )
+        .unwrap();
+        let flood_pid = flood.pid() as libc::pid_t;
+        std::thread::sleep(Duration::from_millis(80));
+        let drop_started = Instant::now();
+        drop(flood);
+        assert!(drop_started.elapsed() < Duration::from_secs(2));
+        // Leader was reaped so kill(pid, 0) fails with ESRCH.
+        let alive = unsafe { libc::kill(flood_pid, 0) };
+        assert_eq!(alive, -1);
+
+        // into_job keeps a detached child alive after leader exit and ends it when KillJob drops.
+        let mut p = ScriptProcess::start(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), "sleep 30 >/dev/null 2>&1 &".into()],
+            &[],
+            None,
+            quiet,
+        )
+        .unwrap();
+        let (_, code) = run_script_out(&mut p, Duration::from_secs(5));
+        assert_eq!(code, Some(0));
+        let job = p.into_job();
+        assert!(job.active_processes() >= 1);
+        drop(job);
     }
 }

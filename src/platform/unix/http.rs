@@ -227,10 +227,25 @@ fn fetch_text_limited(url: &str, timeout: Option<f64>, limit: usize) -> super::s
     }
 }
 
+struct DownloadCancelGuard<'a, 'scope> {
+    done: &'a AtomicBool,
+    handle: Option<std::thread::ScopedJoinHandle<'scope, ()>>,
+}
+
+impl Drop for DownloadCancelGuard<'_, '_> {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Release);
+        if let Some(h) = self.handle.take() {
+            h.thread().unpark();
+            let _ = h.join();
+        }
+    }
+}
+
 /// Streams an HTTPS URL directly to a `localfs`-judged file with a `max_bytes` cap,
 /// following HTTPS-to-HTTPS redirects up to `MAX_REDIRECTS` (never forwarding auth headers or
-/// downgrading to plain HTTP), checking `cancel` periodically, and removing any partial file on
-/// error or cancel.
+/// downgrading to plain HTTP), waking blocked I/O promptly via `agent.shutdown()` when `cancel`
+/// is set, and removing any partial file on error or cancel.
 pub fn download_https_to_file(
     url: &str,
     to: &std::path::Path,
@@ -263,7 +278,24 @@ pub fn download_https_to_file(
     })
     .map_err(|e| format!("Could not create {}: {e}", to.display()))?;
 
-    let res = (|| -> Result<(), String> {
+    let done = AtomicBool::new(false);
+    let shared = Arc::new(Shared::new());
+    let res = std::thread::scope(|s| {
+        let _watcher = cancel.map(|flag| {
+            let watcher_shared = shared.clone();
+            let done_ref = &done;
+            let h = s.spawn(move || {
+                while !done_ref.load(Ordering::Acquire) {
+                    if flag.load(Ordering::Acquire) {
+                        watcher_shared.cancel();
+                        break;
+                    }
+                    std::thread::park_timeout(Duration::from_millis(25));
+                }
+            });
+            DownloadCancelGuard { done: &done, handle: Some(h) }
+        });
+
         let deadline = Instant::now().checked_add(timeout);
         let mut redirects = 0;
         loop {
@@ -281,14 +313,28 @@ pub fn download_https_to_file(
                 None => None,
             };
             let agent = build_agent(&Proxy::System, true, remaining.unwrap_or(Duration::ZERO), remaining)?;
-            let mut response = run_request(&agent, "GET", &target_url(&target), &[], &[]).map_err(|f| match f {
-                Ok(e) => ureq_error_text(&e),
-                Err(msg) => msg,
-            })?;
+            if !shared.set_agent(agent.clone()) {
+                return Err("Canceled".to_string());
+            }
+            let req_res = run_request(&agent, "GET", &target_url(&target), &[], &[]);
+            let mut response = match req_res {
+                Ok(r) => r,
+                Err(f) => {
+                    shared.clear_agent();
+                    if canceled() {
+                        return Err("Canceled".to_string());
+                    }
+                    return Err(match f {
+                        Ok(e) => ureq_error_text(&e),
+                        Err(msg) => msg,
+                    });
+                }
+            };
             let status = u32::from(response.status().as_u16());
             if matches!(status, 301 | 302 | 303 | 307 | 308)
                 && let Some(loc_val) = response.headers().get(ureq::http::header::LOCATION)
             {
+                shared.clear_agent();
                 if redirects == MAX_REDIRECTS {
                     return Err(TOO_MANY_REDIRECTS.to_string());
                 }
@@ -304,6 +350,7 @@ pub fn download_https_to_file(
                 continue;
             }
             if !(200..=299).contains(&status) {
+                shared.clear_agent();
                 return Err(format!("Download failed with HTTP status {status}."));
             }
             if let Some(len) = response
@@ -313,6 +360,7 @@ pub fn download_https_to_file(
                 .and_then(|s| s.trim().parse::<u64>().ok())
                 && len > max_bytes
             {
+                shared.clear_agent();
                 return Err(TOO_LARGE.to_string());
             }
             let mut reader = response.body_mut().as_reader();
@@ -320,28 +368,40 @@ pub fn download_https_to_file(
             let mut written: u64 = 0;
             loop {
                 if canceled() {
+                    shared.clear_agent();
                     return Err("Canceled".to_string());
                 }
                 if deadline.is_some_and(|d| Instant::now() >= d) {
+                    shared.clear_agent();
                     return Err(TIMEOUT_TEXT.to_string());
                 }
                 let n = match reader.read(&mut buf) {
                     Ok(0) => {
+                        shared.clear_agent();
                         out.flush().map_err(|e| format!("Could not write {}: {e}", to.display()))?;
                         return Ok(());
                     }
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(ureq_error_text(&ureq::Error::from(e))),
+                    Err(e) => {
+                        shared.clear_agent();
+                        if canceled() {
+                            return Err("Canceled".to_string());
+                        }
+                        return Err(ureq_error_text(&ureq::Error::from(e)));
+                    }
                 };
                 written = written
                     .checked_add(n as u64)
                     .filter(|&w| w <= max_bytes)
-                    .ok_or_else(|| TOO_LARGE.to_string())?;
+                    .ok_or_else(|| {
+                        shared.clear_agent();
+                        TOO_LARGE.to_string()
+                    })?;
                 out.write_all(&buf[..n]).map_err(|e| format!("Could not write {}: {e}", to.display()))?;
             }
         }
-    })();
+    });
 
     drop(out);
     if res.is_err() {
@@ -1413,5 +1473,28 @@ mod tests {
         assert!(cdn.secure && cdn.host == "objects.githubusercontent.com");
         assert!(resolve_redirect(&gh, "http://objects.githubusercontent.com/uv.tar.gz", true).is_err());
         assert!(resolve_redirect(&gh, "file:///etc/passwd", true).is_err());
+
+        // Cancel interrupts a stalled TLS handshake promptly without waiting for timeout.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((sock, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(5));
+                drop(sock);
+            }
+        });
+        let flag = Arc::new(AtomicBool::new(false));
+        let flag2 = flag.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(120));
+            flag2.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let stalled_dest = td.join("stalled.bin");
+        let err = download_https_to_file(&format!("https://127.0.0.1:{port}/uv.tar.gz"), &stalled_dest, Some(&flag), Duration::from_secs(10), 1024).unwrap_err();
+        assert_eq!(err, "Canceled");
+        assert!(started.elapsed() < Duration::from_secs(2), "cancel took {:?}", started.elapsed());
+        assert!(!stalled_dest.exists());
+        let _ = srv.join();
     }
 }
