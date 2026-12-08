@@ -451,11 +451,11 @@ impl App {
     /// Takes the store's answers, opens a prompt that is wanted, answers the coordinators dropped
     /// without a reset and ends the lookups that took too long. Returns when the next lookup expires.
     pub(super) fn basic_auth_tick(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant> {
-        for (pane, view, token) in std::mem::take(&mut *DROPPED.lock().unwrap()) {
+        super::pwm_app::drain(&DROPPED, |(pane, view, token)| {
             if let Some(v) = self.browser_views.get(&pane).filter(|b| b.id == view).and_then(|b| b.view.as_ref()) {
                 v.answer_basic_auth(token, None);
             }
-        }
+        });
         for r in self.pwm.take_store_replies() {
             let (pane, acts) = match r {
                 StoreReply::Looked { pane, id, found } => (pane, self.basic_auth.get_mut(&pane).map(|a| a.looked(id, found))),

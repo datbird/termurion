@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use crate::lock_check::{CheckedGuard, CheckedMutex};
 use crate::host_proto::{ACK_EVERY, DIRECT_VERSION, Decoder, FLOW_VERSION, Live, MIN_VERSION, Msg, VERSION, encode};
 use crate::platform::pty::{Notify, Read};
 use crate::ssh_transport::Transport;
@@ -103,7 +104,8 @@ struct Incoming {
     lent: bool,
 }
 
-type Slot = Arc<Mutex<Incoming>>;
+/// Held while it wakes the pane (`wake`), so it is checked: `lock_order::HOST_SLOT`.
+type Slot = Arc<CheckedMutex<Incoming>>;
 
 struct Inner {
     pipe: Arc<Pipe>,
@@ -158,6 +160,12 @@ impl Inner {
         let f = encode(m);
         self.queued.fetch_add(f.len(), Ordering::Relaxed);
         self.out.send(f).map_err(|_| "the session host went away".to_string())
+    }
+
+    /// Every session's slot, copied out: the map is unlocked before any slot is taken, and a wake
+    /// may reach code that looks a session up.
+    fn slots(&self) -> Vec<Slot> {
+        self.sessions.lock().unwrap().values().cloned().collect()
     }
 
     fn slot(&self, id: u64) -> Option<Slot> {
@@ -229,7 +237,7 @@ fn read_loop(inner: Arc<Inner>, welcome: mpsc::Sender<Result<Welcome, HostError>
     // Every handed over pty is let go at once: the host reads it again (or takes it down with
     // it), and must never share it with a reader here.
     let mut dropped = Vec::new();
-    for slot in inner.sessions.lock().unwrap().values() {
+    for slot in inner.slots() {
         let mut s = slot.lock().unwrap();
         s.lost = true;
         dropped.push(std::mem::take(&mut s.source));
@@ -364,7 +372,7 @@ fn dispatch(inner: &Inner, m: Msg, welcome: &mut Option<mpsc::Sender<Result<Welc
             let waiting = inner.launches.lock().unwrap().remove(&tag);
             match waiting {
                 Some((tx, notify)) => {
-                    inner.sessions.lock().unwrap().insert(id, Arc::new(Mutex::new(Incoming { notify: Some(notify), ..Default::default() })));
+                    inner.sessions.lock().unwrap().insert(id, Arc::new(CheckedMutex::new(crate::lock_order::HOST_SLOT, Incoming { notify: Some(notify), ..Default::default() })));
                     let _ = tx.send(Ok((id, pid)));
                 }
                 // Nobody waits for it any more (the launch timed out): no shell runs unseen.
@@ -575,7 +583,7 @@ impl Client {
     }
 
     fn attach_within(&self, id: u64, pid: u32, since: u64, notify: Notify, wait: Duration) -> Result<(HostedPty, u64, bool), String> {
-        let slot: Slot = Arc::new(Mutex::new(Incoming { notify: Some(notify), end: since, taken: since, acked: since, ..Default::default() }));
+        let slot: Slot = Arc::new(CheckedMutex::new(crate::lock_order::HOST_SLOT, Incoming { notify: Some(notify), end: since, taken: since, acked: since, ..Default::default() }));
         self.inner.sessions.lock().unwrap().insert(id, slot.clone());
         let (tx, rx) = mpsc::channel();
         self.inner.attaches.lock().unwrap().insert(id, tx);
@@ -613,7 +621,7 @@ impl Client {
             *last = Some(ms);
             // The host starts its readings over: what it said before no longer holds (it
             // also says so for each session that was on, and an older host would not).
-            for slot in self.inner.sessions.lock().unwrap().values() {
+            for slot in self.inner.slots() {
                 let mut s = slot.lock().unwrap();
                 if s.password_input {
                     s.password_input = false;
@@ -937,7 +945,7 @@ fn exit_of(s: &Incoming) -> Option<u32> {
 
 /// One read of a session's output: the relayed queue first, then the direct read. Every
 /// `ACK_EVERY` bytes taken tells a version 6 host, so it sends more.
-fn read_slot(inner: &Inner, id: u64, mut s: std::sync::MutexGuard<'_, Incoming>) -> Read {
+fn read_slot(inner: &Inner, id: u64, mut s: CheckedGuard<'_, Incoming>) -> Read {
     match s.queue.pop_front() {
         Some((d, counted)) => {
             s.taken += counted;
@@ -1095,6 +1103,44 @@ pub(crate) mod tests {
     use super::*;
     use crate::host::tests::{Conn, start_host};
     use std::time::Instant;
+
+    /// A slot is held while it wakes its pane; a wake that took the slot again panics with the
+    /// lock's name in tests instead of hanging the host's reader.
+    #[test]
+    #[should_panic(expected = "the lock host_client slot is taken twice on one thread")]
+    fn the_slot_lock_is_checked() {
+        let slot: Slot = Arc::new(CheckedMutex::new(crate::lock_order::HOST_SLOT, Incoming::default()));
+        let s2 = slot.clone();
+        slot.lock().unwrap().notify = Some(Arc::new(move || drop(s2.lock())));
+        let s = slot.lock().unwrap();
+        wake(&s);
+    }
+
+    /// A wake that looks a session up (the app's notify may) while the prompts are cleared: the
+    /// session map is unlocked before any slot is woken. It hung when the loop held the map.
+    #[test]
+    fn a_cleared_prompt_wakes_with_the_sessions_unlocked() {
+        let (name, _host) = start_host(Duration::from_secs(1));
+        let (client, _) = connect(&name);
+        let inner: Arc<std::sync::OnceLock<std::sync::Weak<Inner>>> = Arc::default();
+        let looked = Arc::new(AtomicUsize::new(0));
+        let (i2, l2) = (inner.clone(), looked.clone());
+        let notify: Notify = Arc::new(move || {
+            if let Some(i) = i2.get().and_then(std::sync::Weak::upgrade) {
+                let _ = i.sessions.lock().unwrap().len();
+                l2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        let pty = client.launch_reaped(crate::platform::by_os("cmd.exe /d /k", "env PS1=> ENV= /bin/sh -i"), None, &[], 80, 24, notify).unwrap();
+        client.watch_prompts(Some(0.2));
+        let _ = inner.set(Arc::downgrade(&client.inner));
+        pty.slot.lock().unwrap().password_input = true;
+        let before = looked.load(Ordering::SeqCst);
+        client.watch_prompts(Some(0.5));
+        assert!(!pty.password_input(), "the change cleared the prompt");
+        assert!(looked.load(Ordering::SeqCst) > before, "the wake looked the session up");
+        client.kill_all();
+    }
 
     fn quiet() -> Notify {
         Arc::new(|| {})

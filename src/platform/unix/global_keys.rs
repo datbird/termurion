@@ -140,7 +140,7 @@ fn unusable(_code: Code, _mods: Modifiers) -> Option<String> {
 
 /// Hotkey id (the crate's hash of the chord) to the app's ids for it.
 static IDS: Mutex<Option<HashMap<u32, Vec<u32>>>> = Mutex::new(None);
-static SINK: Mutex<Option<Sink>> = Mutex::new(None);
+static SINK: Mutex<Option<std::sync::Arc<dyn Fn(Vec<u32>) + Send + Sync>>> = Mutex::new(None);
 /// Set while the shortcut recorder listens: nothing is registered then, so it gets the keys.
 static PAUSED: Mutex<bool> = Mutex::new(false);
 
@@ -343,21 +343,45 @@ pub fn recording() -> bool {
 
 /// Hands presses to `sink` as the ids their chord was registered under.
 pub fn set_hotkey_sink(sink: Sink) {
-    *locked(&SINK) = Some(sink);
+    *locked(&SINK) = Some(std::sync::Arc::from(sink));
     GlobalHotKeyEvent::set_event_handler(Some(|e: GlobalHotKeyEvent| {
         if e.state() != HotKeyState::Pressed {
             return;
         }
         let ids = locked(&IDS).as_ref().and_then(|m| m.get(&e.id()).cloned());
-        if let (Some(ids), Some(sink)) = (ids, locked(&SINK).as_ref()) {
-            sink(ids);
+        if let Some(ids) = ids {
+            deliver(&SINK, ids);
         }
     }));
+}
+
+/// Hands `ids` to the sink in `slot` with the lock released: a sink may set a new sink.
+fn deliver(slot: &Mutex<Option<std::sync::Arc<dyn Fn(Vec<u32>) + Send + Sync>>>, ids: Vec<u32>) {
+    let sink = locked(slot).clone();
+    if let Some(sink) = sink {
+        sink(ids);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A sink that sets a new sink runs with the slot unlocked. It hung when the lock was held
+    /// over the call.
+    #[test]
+    fn a_hotkey_sink_runs_with_its_slot_unlocked() {
+        static SLOT: Mutex<Option<std::sync::Arc<dyn Fn(Vec<u32>) + Send + Sync>>> = Mutex::new(None);
+        let got = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let g2 = got.clone();
+        *locked(&SLOT) = Some(std::sync::Arc::new(move |ids: Vec<u32>| {
+            g2.lock().unwrap().extend(ids);
+            *locked(&SLOT) = None;
+        }));
+        deliver(&SLOT, vec![7]);
+        assert_eq!(*got.lock().unwrap(), [7]);
+        assert!(locked(&SLOT).is_none());
+    }
 
     #[allow(deprecated)]
     #[test]

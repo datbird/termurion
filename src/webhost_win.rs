@@ -98,7 +98,8 @@ fn with_extensions(c: &Core, f: impl FnOnce(Vec<(String, String, bool, ICoreWebV
                 all.push((id.chars().take(webhost::MAX_EXTENSION_TEXT).collect(), crate::inert_files::display_text(&name, webhost::MAX_EXTENSION_TEXT, false), on, e));
             }
         }
-        if let Some(f) = f.borrow_mut().take() {
+        let f = f.borrow_mut().take();
+        if let Some(f) = f {
             f(all);
         }
         Ok(())

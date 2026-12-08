@@ -11,7 +11,8 @@ use crate::ai_policy::{self, KeyChoice};
 use crate::ai_settings::Vendor;
 use crate::pwm::Secret;
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
+use crate::lock_check::{CheckedGuard, CheckedMutex};
+use std::sync::OnceLock;
 
 /// The Credential Manager target prefix of every AI key.
 pub const TARGET_PREFIX: &str = "TermurionAI/";
@@ -227,9 +228,10 @@ impl Keys {
 
 /// The app's one key cache (12b's providers and the settings window share it). Its public
 /// methods answer presence or take the store as an argument; the raw reads are private.
-pub fn shared() -> &'static Mutex<Keys> {
-    static SHARED: OnceLock<Mutex<Keys>> = OnceLock::new();
-    SHARED.get_or_init(|| Mutex::new(Keys::default()))
+pub fn shared() -> &'static CheckedMutex<Keys> {
+    // Held while the system's store is asked, so it is checked: `lock_order::AI_KEYS`.
+    static SHARED: OnceLock<CheckedMutex<Keys>> = OnceLock::new();
+    SHARED.get_or_init(|| CheckedMutex::new(crate::lock_order::AI_KEYS, Keys::default()))
 }
 
 /// The key a request for `m` carries, through the app's one cache and the system store.
@@ -272,7 +274,7 @@ pub fn save_own_key(id: &str, key: Option<&Secret>) -> Result<(), String> {
     cache().model_set(id, key, &mut *system_store())
 }
 
-fn cache() -> std::sync::MutexGuard<'static, Keys> {
+fn cache() -> CheckedGuard<'static, Keys> {
     shared().lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -315,6 +317,15 @@ mod tests {
     use crate::ai_settings::ManualKey;
     use crate::pwm_source;
     use std::collections::VecDeque;
+
+    /// The cache is held while the system's store is asked; a store that read the cache again
+    /// panics with the lock's name in tests instead of hanging.
+    #[test]
+    #[should_panic(expected = "the lock ai_keys cache is taken twice on one thread")]
+    fn the_key_cache_lock_is_checked() {
+        let _a = cache();
+        let _b = cache();
+    }
 
     /// A map of target to key, a log of (op, target, user) that never holds key text, and
     /// scripted answers that win over the map.

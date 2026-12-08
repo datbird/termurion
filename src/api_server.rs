@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use crate::lock_check::CheckedMutex;
 
 use tungstenite::protocol::Role;
 use tungstenite::{Message, WebSocket};
@@ -191,9 +192,9 @@ struct Control {
 /// stop) and what its reader waits on (room in the queue, its handed-over room to write being
 /// used, the end). Each side has its own condition variable and is woken only when the other
 /// changed something it looks at, so two waiting sides never wake each other in a loop.
-#[derive(Default)]
 struct Mailbox {
-    mail: Mutex<Mail>,
+    /// Held while a wait's closure runs, so it is checked: `lock_order::API_MAIL`.
+    mail: CheckedMutex<Mail>,
     to_conn: Condvar,
     to_reader: Condvar,
     /// Times a wait woke (tests).
@@ -246,6 +247,12 @@ impl Mail {
     }
 }
 
+impl Default for Mailbox {
+    fn default() -> Mailbox {
+        Mailbox { mail: CheckedMutex::new(crate::lock_order::API_MAIL, Mail::default()), to_conn: Condvar::new(), to_reader: Condvar::new(), wakeups: AtomicUsize::new(0) }
+    }
+}
+
 impl Mailbox {
     /// The connection thread waits until `f` yields, `until` passes (None) or forever.
     fn wait_conn<T>(&self, until: Option<Instant>, f: impl FnMut(&mut Mail) -> Option<T>) -> Option<T> {
@@ -270,13 +277,13 @@ impl Mailbox {
                 return got;
             }
             m = match until {
-                None => mine.wait(m).unwrap(),
+                None => m.wait(mine).unwrap(),
                 Some(t) => {
                     let now = Instant::now();
                     if now >= t {
                         return None;
                     }
-                    mine.wait_timeout(m, t - now).unwrap().0
+                    m.wait_timeout(mine, t - now).unwrap().0
                 }
             };
             self.wakeups.fetch_add(1, Ordering::Relaxed);
@@ -1074,6 +1081,15 @@ mod tests {
     use crate::platform::net::bind_exclusive;
     use std::net::TcpStream;
     use tungstenite::client::IntoClientRequest;
+
+    /// A wait's closure runs under the mail lock; one that took it again panics with the lock's
+    /// name in tests instead of hanging the connection.
+    #[test]
+    #[should_panic(expected = "the lock api_server mail is taken twice on one thread")]
+    fn the_mail_lock_is_checked() {
+        let m = Mailbox::default();
+        m.wait_conn(None, |_| Some(m.mail.lock().unwrap().eof));
+    }
 
     fn allow() -> PeerCheck {
         Arc::new(|_, _| Ok(4242))

@@ -260,20 +260,27 @@ pub use sock::{Serving, hand_request_on, hand_to_running, listen, probe_running,
 #[cfg(windows)]
 pub use pipe::{Serving, hand_request_checked, hand_request_on, hand_to_running, hand_to_running_on, listen, listen_on, probe_on, probe_running, serve_on};
 
-type TokenSink = Box<dyn Fn(String) + Send>;
+type TokenSink = std::sync::Arc<dyn Fn(String) + Send + Sync>;
 static ACTIVATION: std::sync::Mutex<Option<TokenSink>> = std::sync::Mutex::new(None);
 
 /// What the app does with the activation token a second start sent with its request (Linux):
 /// called just before that request is handed on, on the same thread. Elsewhere nothing calls it.
-pub fn on_activation(f: Box<dyn Fn(String) + Send>) {
-    *ACTIVATION.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+pub fn on_activation(f: Box<dyn Fn(String) + Send + Sync>) {
+    *ACTIVATION.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::sync::Arc::from(f));
+}
+
+/// Hands `token` to the sink in `slot` with the lock released: a sink may set a new sink.
+#[cfg(any(target_os = "linux", test))]
+fn tell_sink(slot: &std::sync::Mutex<Option<TokenSink>>, token: String) {
+    let sink = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(f) = sink {
+        f(token);
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn tell_activation(token: String) {
-    if let Some(f) = ACTIVATION.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-        f(token);
-    }
+    tell_sink(&ACTIVATION, token);
 }
 
 /// macOS has no single-instance link pipe: the system's reopen event wakes the running app, so nothing runs to hand to, and nothing can be served.
@@ -545,16 +552,22 @@ mod sock {
         seen: std::collections::VecDeque<String>,
     }
 
+    /// Held while the app's sink runs (one request at a time), so it is checked:
+    /// `lock_order::LAUNCH_SERVED`.
+    fn served(notify: Box<dyn Fn(crate::launch::Request) + Send>) -> Notify {
+        std::sync::Arc::new(crate::lock_check::CheckedMutex::new(crate::lock_order::LAUNCH_SERVED, Served { notify, seen: Default::default() }))
+    }
+
     /// Request ids remembered; a retry comes within seconds, long before 64 other starts.
     pub const SEEN_IDS: usize = 64;
 
-    type Notify = std::sync::Arc<std::sync::Mutex<Served>>;
+    type Notify = std::sync::Arc<crate::lock_check::CheckedMutex<Served>>;
 
     pub fn serve_on(name: &str, wait: Duration, notify: Box<dyn Fn(crate::launch::Request) + Send>) -> Result<Serving, String> {
         let mut listener = ipc::Listener::bind(name).map_err(|e| e.replace("session host", "Termurion"))?;
         let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stopping = stop.clone();
-        let notify: Notify = std::sync::Arc::new(std::sync::Mutex::new(Served { notify, seen: Default::default() }));
+        let notify = served(notify);
         let thread = std::thread::Builder::new()
             .name("launch-socket".into())
             .spawn(move || {
@@ -646,6 +659,14 @@ mod sock {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
         use std::sync::mpsc;
+
+        #[test]
+        #[should_panic(expected = "the lock url_launch served is taken twice on one thread")]
+        fn the_served_lock_is_checked() {
+            let n = served(Box::new(|_| {}));
+            let _a = n.lock();
+            let _b = n.lock();
+        }
 
         /// A private scratch folder for the sockets (never the real runtime folder), removed after.
         fn dir() -> crate::test_tmp::TempDir {
@@ -1102,6 +1123,22 @@ mod pipe {
 mod tests {
     use super::*;
 
+    /// A token sink that sets a new sink (the app reinstalls its handlers) runs with the slot
+    /// unlocked. It hung when the lock was held over the call.
+    #[test]
+    fn a_token_sink_runs_with_its_slot_unlocked() {
+        static SLOT: std::sync::Mutex<Option<TokenSink>> = std::sync::Mutex::new(None);
+        let got = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let g2 = got.clone();
+        *SLOT.lock().unwrap() = Some(std::sync::Arc::new(move |t: String| {
+            g2.lock().unwrap().push(t);
+            *SLOT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }));
+        tell_sink(&SLOT, "tok".into());
+        assert_eq!(*got.lock().unwrap(), ["tok"]);
+        assert!(SLOT.lock().unwrap().is_none());
+    }
+
     #[test]
     fn listen_errors_keep_their_text() {
         assert_eq!(ListenError::Failed("x".into()).to_string(), "x");
@@ -1473,3 +1510,4 @@ mod tests {
         }
     }
 }
+

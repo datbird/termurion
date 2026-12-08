@@ -7,7 +7,8 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use crate::lock_check::CheckedMutex;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
@@ -50,7 +51,8 @@ impl Shared {
 }
 
 /// Every running watch, so the one process teardown can stop them all (`stop_all`).
-static RUNNING: Mutex<Vec<Arc<Shared>>> = Mutex::new(Vec::new());
+// Held while `stop_running` asks which to stop, so it is checked: `lock_order::PROFILE_WATCHES`.
+static RUNNING: CheckedMutex<Vec<Arc<Shared>>> = CheckedMutex::new(crate::lock_order::PROFILE_WATCHES, Vec::new());
 
 /// Stops every watch: the one process teardown (`teardown_process`) calls it. Safe to call twice.
 pub fn stop_all() {
@@ -58,12 +60,13 @@ pub fn stop_all() {
 }
 
 fn stop_running(which: &dyn Fn(&Arc<Shared>) -> bool) {
-    let mut gone = Vec::new();
-    if let Ok(mut r) = RUNNING.lock() {
+    // Read through a poison: a panic elsewhere must not leave the teardown stopping nothing.
+    let gone = {
+        let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
         let (stop, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *r).into_iter().partition(|s| which(s));
         *r = keep;
-        gone = stop;
-    }
+        stop
+    };
     for s in gone {
         s.stop();
     }
@@ -88,9 +91,7 @@ impl Scanner {
             notify();
             return Scanner { folder, shared, worker: None };
         }
-        if let Ok(mut r) = RUNNING.lock() {
-            r.push(shared.clone());
-        }
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(shared.clone());
         let (f, sh) = (folder.clone(), shared.clone());
         let worker = std::thread::spawn(move || run(f, latency, notify, sh));
         Scanner { folder, shared, worker: Some(worker) }
@@ -109,9 +110,7 @@ impl Scanner {
 impl Drop for Scanner {
     fn drop(&mut self) {
         self.shared.stop();
-        if let Ok(mut r) = RUNNING.lock() {
-            r.retain(|s| !Arc::ptr_eq(s, &self.shared));
-        }
+        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| !Arc::ptr_eq(s, &self.shared));
     }
 }
 
@@ -179,6 +178,16 @@ mod tests {
     use crate::test_tmp::TempDir;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    /// `stop_running` asks `which` under the list's lock; a `which` that took it again panics with
+    /// the lock's name in tests instead of hanging the teardown. The poison it leaves is read
+    /// through, so the other tests' watches go on.
+    #[test]
+    #[should_panic(expected = "the lock dynamic_profiles running is taken twice on one thread")]
+    fn the_watch_list_lock_is_checked() {
+        let _a = RUNNING.lock();
+        let _b = RUNNING.lock();
+    }
 
     fn wait_for_reload(s: &Scanner, within: Duration) -> bool {
         let until = Instant::now() + within;

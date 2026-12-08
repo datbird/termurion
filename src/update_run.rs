@@ -37,7 +37,14 @@ static CANCELS: AtomicU64 = AtomicU64::new(0);
 /// Ends the running request, if any: Cancel, and the process teardown. Twice is safe.
 pub fn cancel_running() {
     CANCELS.fetch_add(1, Ordering::SeqCst);
-    if let Some(ender) = RUNNING.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+    end_running(&RUNNING);
+}
+
+/// Ends the ender in `slot` with the lock released: ending runs the OS's code, and the watch of the
+/// run takes the lock to unregister it.
+fn end_running(slot: &Mutex<Option<Arc<dyn Ender>>>) {
+    let ender = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    if let Some(ender) = ender {
         ender.end();
     }
 }
@@ -463,5 +470,27 @@ mod tests {
     fn quitting_ends_a_running_check() {
         let teardown = include_str!("app/mod.rs").split("fn teardown_process").nth(1).and_then(|r| r.split("\n}").next()).unwrap();
         assert!(teardown.contains("update_fetch::cancel_running"), "quitting ends a running check");
+    }
+
+    /// An ender that clears the slot as it ends (the watch unregisters the run meanwhile) runs with
+    /// the slot unlocked. It hung when the lock was held over `end`.
+    #[test]
+    fn ending_the_run_leaves_its_slot_unlocked() {
+        struct Clears(&'static Mutex<Option<Arc<dyn Ender>>>, AtomicUsize);
+        impl Ender for Clears {
+            fn exited(&self, _: &mut Child) -> std::io::Result<bool> {
+                Ok(true)
+            }
+            fn end(&self) {
+                self.1.fetch_add(1, Ordering::SeqCst);
+                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
+        }
+        static SLOT: Mutex<Option<Arc<dyn Ender>>> = Mutex::new(None);
+        let e = Arc::new(Clears(&SLOT, AtomicUsize::new(0)));
+        *SLOT.lock().unwrap() = Some(e.clone() as Arc<dyn Ender>);
+        end_running(&SLOT);
+        assert_eq!(e.1.load(Ordering::SeqCst), 1);
+        assert!(SLOT.lock().unwrap().is_none());
     }
 }

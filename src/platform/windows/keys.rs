@@ -6,6 +6,8 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use crate::lock_check::{CheckedGuard, CheckedMutex};
+
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, MAPVK_VK_TO_CHAR,
@@ -52,13 +54,15 @@ pub fn caps_lock_is_locked(was_locked: bool, pressed: bool, repeat: bool) -> boo
     unsafe { (GetKeyState(VK_CAPITAL as i32) & 1) != 0 }
 }
 
+/// `remap` holds the remapper and the exempt key while it asks `exempt` (the app's closure), so both
+/// are checked: `lock_order::KEYS_REMAPPER`, then `KEYS_EXEMPTING`.
 struct Hook {
-    remapper: Mutex<Remapper>,
+    remapper: CheckedMutex<Remapper>,
     tags: Arc<RwLock<Tags>>,
     /// True when a key with these physical modifiers is bound to Do Not Remap Modifiers.
     exempt: Box<dyn Fn(u16, Mods) -> bool + Send + Sync>,
     /// The key whose press went through with its physical modifiers.
-    exempting: Mutex<Option<u16>>,
+    exempting: CheckedMutex<Option<u16>>,
 }
 
 static HOOK: OnceLock<Hook> = OnceLock::new();
@@ -194,7 +198,7 @@ pub fn set_remap_global(on: bool) {
         return;
     }
     if let Some(h) = HOOK.get() {
-        let keys = locked(&h.remapper).flush();
+        let keys = checked(&h.remapper).flush();
         inject(&keys);
     }
 }
@@ -225,6 +229,11 @@ fn locked<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// `locked` for the hook's checked locks.
+fn checked<T>(m: &CheckedMutex<T>) -> CheckedGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// The Remap Modifiers settings, read through a poison (a panic while the settings side held the
 /// write lock leaves the last whole value in place).
 fn read_tags(t: &RwLock<Tags>) -> Tags {
@@ -237,7 +246,7 @@ fn remap(h: &Hook, kb: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     let fg = unsafe { GetForegroundWindow() } as isize;
     let focused = termurion_has_keyboard(fg) || fg == SETTINGS.load(Ordering::Relaxed);
     let tags = read_tags(&h.tags);
-    let mut r = locked(&h.remapper);
+    let mut r = checked(&h.remapper);
     if let crate::remap::Verdict::Replace(keys) = r.on_key(vk, kb.scanCode, down, focused, &tags, REMAP_GLOBAL.load(Ordering::Relaxed)) {
         inject(&keys);
         return true;
@@ -245,7 +254,7 @@ fn remap(h: &Hook, kb: &KBDLLHOOKSTRUCT, down: bool) -> bool {
     if is_modifier(vk) {
         return false;
     }
-    let mut exempting = locked(&h.exempting);
+    let mut exempting = checked(&h.exempting);
     if down && r.active() && (*exempting == Some(vk) || (h.exempt)(vk, r.physical_mods())) {
         *exempting = Some(vk);
         inject(&r.exempt_down(vk));
@@ -307,7 +316,7 @@ fn guarded(body: impl FnOnce() -> LRESULT, recover: impl FnOnce() -> LRESULT) ->
 /// anyway: this runs after a panic).
 fn release_remapped() {
     if let Some(h) = HOOK.get() {
-        let keys = locked(&h.remapper).flush();
+        let keys = checked(&h.remapper).flush();
         inject(&keys);
     }
 }
@@ -348,7 +357,7 @@ pub fn install(
             w.push(hwnd);
         }
     }
-    let hook = Hook { remapper: Mutex::new(Remapper::default()), tags, exempt, exempting: Mutex::new(None) };
+    let hook = Hook { remapper: CheckedMutex::new(crate::lock_order::KEYS_REMAPPER, Remapper::default()), tags, exempt, exempting: CheckedMutex::new(crate::lock_order::KEYS_EXEMPTING, None) };
     if HOOK.set(hook).is_err() {
         return Ok(());
     }
@@ -806,6 +815,24 @@ mod tests {
         assert!(m.is_poisoned());
     }
 
+    fn poison_checked<T>(m: &CheckedMutex<T>) {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _g = checked(m);
+            panic!("poison it");
+        }));
+        assert!(m.is_poisoned());
+    }
+
+    /// `exempt` asking the hook's own state again (a remap inside a remap) panics with the lock's
+    /// name in tests instead of freezing every keystroke on the machine.
+    #[test]
+    #[should_panic(expected = "the lock keys remapper is taken twice on one thread")]
+    fn the_remapper_lock_is_checked() {
+        let h = Hook { remapper: CheckedMutex::new(crate::lock_order::KEYS_REMAPPER, Remapper::default()), tags: Arc::new(RwLock::new(Tags::identity())), exempt: Box::new(|_, _| false), exempting: CheckedMutex::new(crate::lock_order::KEYS_EXEMPTING, None) };
+        let _a = checked(&h.remapper);
+        let _b = checked(&h.remapper);
+    }
+
     fn kb(vk: u32) -> KBDLLHOOKSTRUCT {
         KBDLLHOOKSTRUCT { vkCode: vk, scanCode: 0x1E, flags: 0, time: 0, dwExtraInfo: 0 }
     }
@@ -851,13 +878,13 @@ mod tests {
         }));
         assert!(tags.is_poisoned());
         let h = Hook {
-            remapper: Mutex::new(Remapper::default()),
+            remapper: CheckedMutex::new(crate::lock_order::KEYS_REMAPPER, Remapper::default()),
             tags,
             exempt: Box::new(|_, _| false),
-            exempting: Mutex::new(None),
+            exempting: CheckedMutex::new(crate::lock_order::KEYS_EXEMPTING, None),
         };
-        poison(&h.remapper);
-        poison(&h.exempting);
+        poison_checked(&h.remapper);
+        poison_checked(&h.exempting);
         // Identity tags and a plain letter: nothing is replaced, so nothing is injected.
         assert!(!remap(&h, &kb(0x41), true));
         assert!(!remap(&h, &kb(0x41), false));
@@ -872,7 +899,7 @@ mod tests {
         for bad in [".lock().unwrap()", ".read().unwrap()", ".write().unwrap()", ".lock().ok()", ".lock().map(", ".read().map", "if let Ok(mut w) = ", ".lock().is_ok_and"] {
             assert!(!code.contains(bad), "keys.rs takes a lock with {bad}");
         }
-        assert_eq!(code.matches(".lock()").count(), 1, "only `locked` calls lock()");
+        assert_eq!(code.matches(".lock()").count(), 2, "only `locked` and `checked` call lock()");
         assert_eq!(code.matches(".read()").count(), 1, "only `read_tags` calls read()");
         // Each message-loop arm runs inside catch_unwind, and the thread's hook is removed when
         // the thread ends for any reason.

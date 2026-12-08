@@ -1690,9 +1690,12 @@ impl FlowLedger {
             state.wake_pending = true;
             wake
         };
-        if should_wake && let Ok(guard) = self.waker.lock()
-            && let Some(waker) = guard.as_ref()
-        {
+        if !should_wake {
+            return;
+        }
+        // Called with the lock free: a wake may set or clear the waker.
+        let waker = self.waker.lock().ok().and_then(|g| g.clone());
+        if let Some(waker) = waker {
             waker();
         }
     }
@@ -1766,6 +1769,25 @@ impl FramerRecoveryRefusals {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A waker that clears the ledger's waker (the hook is let go from inside a wake) runs with the
+    /// waker's lock free. It hung when the lock was held over the call.
+    #[test]
+    fn a_waker_runs_with_its_lock_free() {
+        let ledger = Arc::new(FlowLedger::new());
+        let weak = Arc::downgrade(&ledger);
+        let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let w2 = woke.clone();
+        ledger.set_waker(Some(Arc::new(move || {
+            w2.fetch_add(1, Ordering::SeqCst);
+            if let Some(l) = weak.upgrade() {
+                l.set_waker(None);
+            }
+        })));
+        ledger.activate(1, 7);
+        ledger.record_executed(1, 10);
+        assert_eq!(woke.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn baseline_corrects_for_frame_size_and_clamps_slope() {

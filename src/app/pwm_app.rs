@@ -291,6 +291,16 @@ pub(super) struct PickerResult {
 /// Challenges of pickers that closed without a choice, ended on the next pass.
 static ORPHANED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
 
+/// Hands each item queued in `list` to `each`, with the list unlocked: `each` may queue more (a
+/// picker window it drops queues its challenge). A `for` over the locked list kept the lock for the
+/// whole loop.
+pub(super) fn drain<T>(list: &Mutex<Vec<T>>, mut each: impl FnMut(T)) {
+    let items = std::mem::take(&mut *list.lock().unwrap_or_else(|e| e.into_inner()));
+    for x in items {
+        each(x);
+    }
+}
+
 /// The challenge a picker still owes an answer, once: taking it leaves the target a plain session.
 fn take_challenge(target: &mut PwmTarget) -> Option<u64> {
     match std::mem::take(target) {
@@ -1178,9 +1188,7 @@ impl App {
         // Dropping the window answers any prompt it showed with Cancel, and a picker's challenge with
         // nothing (its `Drop` queues it; this ends it now).
         drop(w);
-        for n in std::mem::take(&mut *ORPHANED.lock().unwrap()) {
-            self.basic_auth_picked(n, None);
-        }
+        drain(&ORPHANED, |n| self.basic_auth_picked(n, None));
     }
 
     /// The current window gained the focus: holds left by a closed manager on its sessions end
@@ -1710,9 +1718,7 @@ impl App {
             }
         let replies: Vec<Reply> = [&self.pwm.worker, &self.pwm.browser_worker].into_iter().flatten().flat_map(|w| w.rx.try_iter()).collect();
         // Pickers that closed without a choice end their challenges.
-        for n in std::mem::take(&mut *ORPHANED.lock().unwrap()) {
-            self.basic_auth_picked(n, None);
-        }
+        drain(&ORPHANED, |n| self.basic_auth_picked(n, None));
         for r in replies {
             self.pwm_reply(r);
         }
@@ -3084,6 +3090,21 @@ fn alert_wanted(answer: &crate::platform::user_auth::Answer, silent_cancel: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picker's challenge handed on can drop another picker window, which queues its own
+    /// challenge on the same list: the list is unlocked while each is handed on, and the new one
+    /// waits for the next pass. It hung when the loop held the lock.
+    #[test]
+    fn a_challenge_handed_on_may_queue_another() {
+        let list = Mutex::new(vec![1u64, 2]);
+        let mut seen = Vec::new();
+        drain(&list, |n| {
+            seen.push(n);
+            list.lock().unwrap().push(n + 10);
+        });
+        assert_eq!(seen, [1, 2]);
+        assert_eq!(*list.lock().unwrap(), [11, 12], "queued for the next pass");
+    }
 
     #[test]
     fn a_restored_pane_counts_only_its_live_holds() {

@@ -49,7 +49,7 @@ const NOT_PANES: [(&str, &str); 24] = [
     ("src/webhost_win.rs", "setup"),
 ];
 
-pub(super) struct File {
+pub(crate) struct File {
     pub path: PathBuf,
     /// The path from `src`, as `NOT_PANES` names it.
     pub name: String,
@@ -72,12 +72,12 @@ impl File {
         self.name.starts_with("src/app/")
     }
 
-    fn line_of(&self, at: usize) -> usize {
+    pub(crate) fn line_of(&self, at: usize) -> usize {
         self.code[..at].matches('\n').count() + 1
     }
 }
 
-fn make(path: PathBuf, name: String, text: &str) -> File {
+pub(crate) fn make(path: PathBuf, name: String, text: &str) -> File {
     let code = blank(text);
     let prod_end = code.find("#[cfg(test)]\nmod ").unwrap_or(code.len());
     let mut f = File { path, name, code, prod_end, states: HashSet::new(), pane_vars: HashSet::new() };
@@ -116,7 +116,7 @@ pub(super) fn files() -> Vec<File> {
         .collect()
 }
 
-pub(super) fn blank(text: &str) -> String {
+pub(crate) fn blank(text: &str) -> String {
     let b: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -194,7 +194,7 @@ pub(super) fn blank(text: &str) -> String {
     out
 }
 
-fn is_ident(c: u8) -> bool {
+pub(crate) fn is_ident(c: u8) -> bool {
     c.is_ascii_alphanumeric() || c == b'_'
 }
 
@@ -219,7 +219,7 @@ fn open_of(b: &[u8], close: usize) -> usize {
 }
 
 /// The start of the receiver chain that ends at `end` (`self.panes.get(&id)?`, `p`, `a[0]`).
-fn chain_start(b: &[u8], mut i: usize) -> usize {
+pub(crate) fn chain_start(b: &[u8], mut i: usize) -> usize {
     loop {
         loop {
             match i.checked_sub(1).map(|k| b[k]) {
@@ -271,7 +271,7 @@ fn calls(code: &str, from: usize, to: usize) -> Vec<(Option<String>, String, usi
 }
 
 /// The receiver's own name: its last path segment, with trailing calls, indexes and `?` dropped.
-fn last_name(recv: &str) -> &str {
+pub(crate) fn last_name(recv: &str) -> &str {
     let b = recv.as_bytes();
     let mut end = b.len();
     while end > 0 && matches!(b[end - 1], b'?' | b')' | b']') {
@@ -300,9 +300,60 @@ fn last_name(recv: &str) -> &str {
     r.rfind('.').map_or(r, |i| &r[i + 1..])
 }
 
+/// A function's signature in the production code (from `fn` to the body's `{`, or the `;` of a
+/// declaration): its line, its name, and whether it is indented (a method or a nested fn).
+pub(crate) struct Sig {
+    pub line: usize,
+    pub name: String,
+    /// What follows the parameter list: the return type and any where clause.
+    pub ret: String,
+    pub indented: bool,
+}
+
+/// Every signature in the production code of `file`, however rustfmt wrapped it.
+pub(crate) fn signatures(file: &File) -> Vec<Sig> {
+    let code = &file.code[..file.prod_end];
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    for (at, _) in code.match_indices("fn ") {
+        if at > 0 && is_ident(b[at - 1]) {
+            continue;
+        }
+        let name: String = code[at + 3..].trim_start().bytes().take_while(|c| is_ident(*c)).map(char::from).collect();
+        if name.is_empty() {
+            continue;
+        }
+        let mut depth = 0i32;
+        let mut end = code.len();
+        for (i, &c) in b.iter().enumerate().skip(at) {
+            match c {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth -= 1,
+                b'{' | b';' if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let text = &code[at..end];
+        // The parameters close at the first `)` back at depth 0 (generics hold no parentheses).
+        let mut d = 0i32;
+        let close = text.bytes().position(|c| match c {
+            b'(' => { d += 1; false }
+            b')' => { d -= 1; d == 0 }
+            _ => false,
+        });
+        let ret = close.map_or(String::new(), |c| text[c + 1..].to_string());
+        let line_start = code[..at].rfind('\n').map_or(0, |i| i + 1);
+        out.push(Sig { line: file.line_of(at), name, ret, indented: at > line_start && b[line_start] == b' ' });
+    }
+    out
+}
+
 /// One lock call: its receiver (spaces dropped), the receiver's own name, the call, and where.
 #[derive(Clone)]
-pub(super) struct Lock {
+pub(crate) struct Lock {
     pub recv: String,
     pub last: String,
     pub call: &'static str,
@@ -403,7 +454,7 @@ fn is_pane_recv(file: &File, recv: &str) -> bool {
 }
 
 /// Where the statement (or block tail, closure body or match arm) holding `at` starts.
-fn stmt_start(b: &[u8], at: usize) -> usize {
+pub(crate) fn stmt_start(b: &[u8], at: usize) -> usize {
     let mut depth = 0;
     let mut i = at;
     while i > 0 {
@@ -616,20 +667,25 @@ fn in_let_operand(head: &str) -> bool {
 }
 
 /// A held lock: its pane (None: any), where it lives, and how it is held.
-struct Held {
-    recv: Option<String>,
-    at: usize,
-    from: usize,
-    end: usize,
-    how: &'static str,
+pub(crate) struct Held {
+    pub recv: Option<String>,
+    pub at: usize,
+    pub from: usize,
+    pub end: usize,
+    pub how: &'static str,
 }
 
 /// Every pane lock of the production code of `file`, with where it lives.
 fn held(file: &File) -> Vec<Held> {
+    held_of(file, pane_locks(file, 0, file.prod_end))
+}
+
+/// Where each of `locks` (taken in the production code of `file`) lives.
+pub(crate) fn held_of(file: &File, locks: Vec<Lock>) -> Vec<Held> {
     let code = &file.code[..file.prod_end];
     let b = code.as_bytes();
     let mut out = Vec::new();
-    for l in pane_locks(file, 0, code.len()) {
+    for l in locks {
         let start = stmt_start(b, l.start);
         let head = code[start..l.start].trim_start();
         if let Some(g) = let_guard(file, &l) {

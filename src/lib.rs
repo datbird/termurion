@@ -304,6 +304,8 @@ pub mod reports;
 pub mod layout;
 pub mod floating;
 pub mod lock_location;
+pub mod lock_check;
+pub mod lock_order;
 pub mod list_popup_ui;
 pub mod palette;
 pub mod contrast;

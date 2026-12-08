@@ -297,7 +297,7 @@ impl DerefMut for ScreenRef<'_> {
 }
 
 #[cfg(test)]
-mod guard_scan;
+pub(crate) mod guard_scan;
 
 #[cfg(test)]
 mod tests {
@@ -378,25 +378,34 @@ mod tests {
     }
 
     /// Every free function in `src` that returns a pane's guard is a scan producer, so a wrapper
-    /// (`access_screen`) cannot hide a lock from the scans above.
+    /// (`access_screen`) cannot hide a lock from the scans above. The whole signature is read, so a
+    /// rustfmt-wrapped one is seen too.
     #[test]
     fn every_guard_returning_function_is_a_producer() {
         let mut bad = Vec::new();
         for f in guard_scan::files() {
-            for (n, line) in f.code[..f.prod_end].lines().enumerate() {
-                let t = line.trim_start();
-                if !t.contains("fn ") || !(t.contains("-> ") && (t.contains("ScreenRef") || t.contains("ParseGuard"))) {
+            for sig in guard_scan::signatures(&f) {
+                if !(sig.ret.contains("ScreenRef") || sig.ret.contains("ParseGuard")) {
                     continue;
                 }
-                let name: String = t.split("fn ").nth(1).unwrap().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
                 // Methods of `Pane` (`own`, `screen`, ...) are the scan's own lock calls.
-                let method = line.starts_with(' ') && f.name == "src/pane.rs";
-                if !method && !guard_scan::PRODUCERS.contains(&name.as_str()) {
-                    bad.push(format!("{}:{}: {name} returns a guard but is not in guard_scan::PRODUCERS", f.name, n + 1));
+                let method = sig.indented && f.name == "src/pane.rs";
+                if !method && !guard_scan::PRODUCERS.contains(&sig.name.as_str()) {
+                    bad.push(format!("{}:{}: {} returns a guard but is not in guard_scan::PRODUCERS", f.name, sig.line, sig.name));
                 }
             }
         }
         assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// The signature read spans lines: a wrapped producer is still found.
+    #[test]
+    fn a_wrapped_signature_is_read_whole() {
+        let f = guard_scan::make("src/app/w.rs".into(), "src/app/w.rs".into(), "pub(super) fn wrapped(\n    p: &Pane,\n) -> crate::screen_cell::ScreenRef<'_> {\n    p.own()\n}\n");
+        let sigs = guard_scan::signatures(&f);
+        assert_eq!(sigs.len(), 1);
+        assert_eq!((sigs[0].line, sigs[0].name.as_str()), (1, "wrapped"));
+        assert_eq!(sigs[0].ret.trim(), "-> crate::screen_cell::ScreenRef<'_>");
     }
 
     /// The lock calls in a piece of source (the frame build's own pieces: every one is a pane).

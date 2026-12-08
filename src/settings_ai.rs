@@ -752,7 +752,7 @@ pub fn changed_fields(initial: &[Secret], now: &[Secret]) -> Vec<usize> {
 }
 
 /// The app's key cache, whatever a panicking holder left in it.
-fn keys() -> std::sync::MutexGuard<'static, Keys> {
+fn keys() -> crate::lock_check::CheckedGuard<'static, Keys> {
     ai_keys::shared().lock().unwrap_or_else(|e| e.into_inner())
 }
 

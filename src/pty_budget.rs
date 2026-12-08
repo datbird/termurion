@@ -4,6 +4,8 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+
+use crate::lock_check::{CheckedGuard, CheckedMutex};
 use std::time::Duration;
 
 /// What this thread gave back (test only: the pool is shared by every test, so only the
@@ -74,16 +76,17 @@ pub const PTY_RESUME: usize = 512 << 10;
 
 pub struct Budget {
     /// Bytes queued and not yet taken, and closed (the pty is gone: never wait again).
-    state: Mutex<(usize, bool)>,
+    /// Held while `wait_for_room` asks `give_up`, so it is checked: `lock_order::PTY_BUDGET`.
+    state: CheckedMutex<(usize, bool)>,
     room: Condvar,
 }
 
 impl Budget {
     pub fn new() -> Arc<Budget> {
-        Arc::new(Budget { state: Mutex::new((0, false)), room: Condvar::new() })
+        Arc::new(Budget { state: CheckedMutex::new(crate::lock_order::PTY_BUDGET, (0, false)), room: Condvar::new() })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, (usize, bool)> {
+    fn lock(&self) -> CheckedGuard<'_, (usize, bool)> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -115,7 +118,7 @@ impl Budget {
             if give_up() {
                 return;
             }
-            g = self.room.wait_timeout(g, every).unwrap_or_else(|e| e.into_inner()).0;
+            g = g.wait_timeout(&self.room, every).unwrap_or_else(|e| e.into_inner()).0;
         }
     }
 
@@ -141,6 +144,16 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::Instant;
+
+    /// `wait_for_room` holds the budget while it asks `give_up`; a `give_up` that took it again
+    /// panics with the lock's name in tests instead of hanging the reader.
+    #[test]
+    #[should_panic(expected = "the lock pty_budget state is taken twice on one thread")]
+    fn the_budget_lock_is_checked() {
+        let b = Budget::new();
+        b.add(PTY_BUDGET);
+        b.wait_for_room(Duration::from_millis(1), || b.queued() == 0);
+    }
 
     const CHUNK: usize = 64 * 1024;
 
