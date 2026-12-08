@@ -558,6 +558,17 @@ mod tests {
     }
 
     #[test]
+    fn encoded_quad_with_alpha_blends_the_decoded_color() {
+        // Straight color, a = 0.5, over cleared black: 4.0 * 0.5, the alpha blend applying alpha once.
+        let e = ext_encode(4.0);
+        let (list, up) = quad_list([e, e, e, 0.5], quad_flags(false, true));
+        near(center(&list, &up), [2.0; 3], 0.02);
+        // The same color through the linear path (no encoded bit) gives the same blend rule.
+        let (list, up) = quad_list([4.0, 4.0, 4.0, 0.5], 0.0);
+        near(center(&list, &up), [2.0; 3], 0.02);
+    }
+
+    #[test]
     fn quad_flags_zero_draws_the_stored_color() {
         let (list, up) = quad_list([0.25, 0.5, 2.0, 1.0], 0.0);
         near(center(&list, &up), [0.25, 0.5, 2.0], 0.01);

@@ -129,7 +129,10 @@ pub struct DrawList {
 
 /// The flags word of `DrawList::quad_uniform` (a whole number in a float): `output_p3` reads the
 /// target as Display P3 (quads and images convert their linear color), `encoded` says quad
-/// colors are extended sRGB encoded, as a float target's frames carry them, not linear.
+/// colors are extended sRGB encoded, not linear. The vertex rgb is the quad's own color, not
+/// multiplied by alpha: the pipeline's alpha blend does that after the shader, so the shader
+/// decodes rgb as it is. For callers that hold gamma-encoded extended colors; linear frames
+/// leave it off.
 pub fn quad_flags(output_p3: bool, encoded: bool) -> f32 {
     (output_p3 as u32 | (encoded as u32) << 1) as f32
 }
