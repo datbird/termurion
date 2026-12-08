@@ -1969,11 +1969,7 @@ impl Pane {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .should_accept_hook(depth - 1, (!unique_id.is_empty()).then_some(unique_id));
-        if !can_accept {
-            self.let_go_ssh_hook(depth);
-            return;
-        }
-        if !self.ssh_init_fits(depth) {
+        if !can_accept || crate::conductor::child_depth(self.conductor.as_deref()) != depth {
             return;
         }
         let outermost = self.conductor.is_none();
@@ -1997,11 +1993,11 @@ impl Pane {
         self.conductor = Some(Box::new(c));
         self.apply_ssh_effects();
 
-        let (parent_depth, parent_framing) = self
+        let parent_depth = self
             .conductor
             .as_deref()
             .and_then(|c| c.parent.as_deref())
-            .map_or((-1, false), |p| (p.depth(), p.framing()));
+            .map_or(-1, |p| p.depth());
         self.own_mut().append_banner(crate::conductor::SSH_ARGUMENTS_UNREADABLE);
         if !unique_id.is_empty() {
             self.ssh.record_disconnected(unique_id.to_string());
@@ -2013,12 +2009,10 @@ impl Pane {
             self.ssh.record_let_go_dcs(dcs_id.to_string());
         }
         self.ssh_unhook_conductor();
-        if !parent_framing {
-            self.state().ssh_hook.unhook();
-        } else {
-            self.state().ssh_hook.let_go_owner(depth);
-        }
+        // `Parser::feed` / `Hook::feed_data` already ended the failed parser without claiming
+        // ownership, so do not unhook or let go any newly started parser in the same read batch.
         self.take_ssh_held();
+        self.ssh.stop_queueing();
     }
 
     /// Forgets the restored SSH Integration state when the reattached job no longer runs an `ssh`
@@ -7265,6 +7259,8 @@ mod tests {
     fn the_unreadable_arguments_banner_follows_iterm2() {
         use crate::ssh_fixtures::dcs_hook;
         let mut p = Pane::tmux(10, 1, 3, 180, 10);
+        p.ssh.begin(true);
+        assert!(p.ssh.queue(b"ls\r"));
         p.pending_jumps.push(crate::ssh_jumps::Reconnection {
             sshargs: "jump.example".into(),
             initial_directory: None,
@@ -7287,12 +7283,32 @@ mod tests {
         p.fail_init_hook("cid-bad", &dcs_id, 0, "PFX");
         assert!(p.conductor.is_none());
         assert!(p.pending_jumps.is_empty(), "outermost failure clears remaining jumps");
+        assert!(!p.ssh.queue(b"after"), "failed init hook must stop queueing keystrokes");
         let sent = p.tmux_io().unwrap().take_input();
         let sent_text = String::from_utf8_lossy(&sent);
         assert!(sent_text.contains("\u{3}PFX\n") && sent_text.contains("cXVpdA==\n"), "quit sent to conductor.sh: {sent_text:?}");
         let screen = p.screen().all_text();
         assert!(screen.contains(crate::conductor::SSH_ARGUMENTS_UNREADABLE), "{screen}");
         assert!(crate::conductor::SSH_ARGUMENTS_UNREADABLE.contains("Termurion"));
+
+        // An unreadable-arguments hook followed by a valid hook in the same read batch must leave
+        // the newly started parser hooked.
+        let mut p2 = Pane::tmux(12, 1, 3, 180, 10);
+        let mut combined = dcs_hook("none", "cid-bad2", "Ym9vbA==", "%%%");
+        combined.extend_from_slice(&dcs_hook("tok2", "cid-good", "Ym9vbA==", "aG9zdA=="));
+        p2.tmux_io().unwrap().push_output(&combined);
+        p2.pump();
+        let outs2 = p2.take_ssh();
+        assert!(
+            matches!(outs2.first(), Some(crate::ssh_hook::Out::Ssh(crate::conductor_parser::Token::InitFailed { .. }, 0))),
+            "{outs2:?}"
+        );
+        assert!(
+            outs2.iter().any(|o| matches!(o, crate::ssh_hook::Out::Ssh(crate::conductor_parser::Token::Init(init), 0) if init.unique_id == "cid-good")),
+            "{outs2:?}"
+        );
+        p2.fail_init_hook("cid-bad2", "dcs-bad2", 0, "PFX2");
+        assert!(p2.state().ssh_hook.active(), "fail_init_hook must not unhook a newly started root parser");
     }
 
     #[test]

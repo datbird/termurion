@@ -135,7 +135,6 @@ impl App {
                     }
                     self.ssh_registry_drain(pane);
                     self.redraw();
-                    batch.hooked(depth, false);
                 }
                 // By the depth of the parser that lost its output (a conductor that is gone
                 // leaves it dropped), not always the innermost conductor.
