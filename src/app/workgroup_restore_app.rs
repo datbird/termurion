@@ -466,6 +466,8 @@ impl App {
             browser_bindings: HashMap::new(),
             pending_variables: HashMap::new(),
             leader_conversation_id: self.workgroups.conversation_for(leader).map(str::to_string),
+            tmux_gateway: None,
+            tmux_ended_elsewhere: false,
         };
         // Splits and tabs the restore brought back as panes of their own, found by GUID in the anchor's
         // window; one that already belongs to a live instance is never taken (restored sessions keep their

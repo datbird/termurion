@@ -87,6 +87,12 @@ enum Req {
     MovedDivider(u32),
     /// `new-pane -P -F '#{pane_id}' -t "%wp"`.
     NewFloatingPane,
+    /// Workgroup state queries (`WgShow`, `WgPanes`, `WgWindows`) and member creation / removal.
+    WgShow,
+    WgPanes,
+    WgWindows,
+    WgRemovePanes { instance_id: String, leader_pane_id: Option<u32> },
+    WgMemberCreated { instance_id: String, config_id: String, tag: Option<crate::tmux_persist::WgPaneTag> },
     Ignore,
 }
 
@@ -116,6 +122,8 @@ enum Key {
     Status(u32, Side),
     /// `#{pane-border-lines}` on `"%*"` (tmux 3.8+ floating panes).
     PaneBorderLines,
+    /// `#{@iterm2_wg}` on `"%*"` (tmux 3.2+ server-stored workgroups).
+    WorkgroupTag,
 }
 
 /// What happened in a tmux pane that may change what its monitors show (tmux before 3.2).
@@ -204,6 +212,10 @@ pub enum Action {
     NewFloatingPaneReply { tag: Tag, pane: Option<u32> },
     /// `#{pane-border-lines}` changed for `pane` in `window`.
     PaneBorderChanged { window: u32, pane: u32, borderless: bool },
+    /// Workgroups derived from server options, panes, and parked windows (`TmuxWorkgroupState.derive`).
+    WorkgroupsDerived(crate::tmux_persist::WgDerivation),
+    /// A workgroup member pane was created on the tmux server (`new-window` / `split-window`).
+    WorkgroupMemberPaneCreated { instance_id: String, config_id: String, pane: u32 },
 }
 
 /// What Termurion saved about a tmux window's Termurion window and tab.
@@ -452,6 +464,15 @@ pub struct Controller {
     deferred_client_size: Option<(u32, u32)>,
     /// Whether `pin_window_sizes_then_set_deferred_client_size` grows split windows to client size.
     deferred_grows_splits: bool,
+    /// Windows holding parked workgroup peers (`@iterm2_wg_parked`).
+    parked_windows: BTreeSet<u32>,
+    /// Whether `#{@iterm2_wg}` subscription has been installed for this session.
+    wg_subscribed: bool,
+    wg_refreshing: bool,
+    wg_refresh_again: bool,
+    wg_pending_show: Option<String>,
+    wg_pending_panes: Option<String>,
+    wg_pending_windows: Option<String>,
 }
 
 impl Controller {
@@ -545,6 +566,13 @@ impl Controller {
             window_floats: HashMap::new(),
             deferred_client_size: None,
             deferred_grows_splits: false,
+            parked_windows: BTreeSet::new(),
+            wg_subscribed: false,
+            wg_refreshing: false,
+            wg_refresh_again: false,
+            wg_pending_show: None,
+            wg_pending_panes: None,
+            wg_pending_windows: None,
         }
     }
 
@@ -557,6 +585,154 @@ impl Controller {
 
     fn v(&self) -> f64 {
         self.version.unwrap_or(0.0)
+    }
+
+    /// Whether the server supports format subscriptions and server-stored workgroups (tmux 3.2+).
+    pub fn supports_subscriptions(&self) -> bool {
+        !self.psmux && crate::workgroup::tmux_version_allows_workgroup(self.version)
+    }
+
+    pub fn is_parked_window(&self, window: u32) -> bool {
+        self.parked_windows.contains(&window)
+    }
+
+    /// Starts watching `@iterm2_wg` on the tmux server and reads any existing workgroups.
+    pub fn start_workgroup_attacher(&mut self, gw: &mut Gateway) {
+        if !self.supports_subscriptions() {
+            return;
+        }
+        if !self.wg_subscribed {
+            self.wg_subscribed = true;
+            let id = crate::tmux_monitor::next_subscription_id();
+            self.subscriptions.insert(id.clone(), Key::WorkgroupTag);
+            let cmd = crate::tmux_monitor::subscribe_command(&id, "%*", &format!("#{{{}}}", crate::tmux_persist::WG_PANE_OPTION));
+            let t = self.tag(Req::Ignore);
+            gw.send(&cmd, Some(t), Flags { tolerate: true, ..Default::default() });
+        }
+        self.refresh_workgroups(gw);
+    }
+
+    pub fn refresh_workgroups(&mut self, gw: &mut Gateway) {
+        if !self.supports_subscriptions() {
+            return;
+        }
+        let Some((s, _)) = self.session else { return };
+        if self.wg_refreshing {
+            self.wg_refresh_again = true;
+            return;
+        }
+        self.wg_refreshing = true;
+        self.wg_pending_show = None;
+        self.wg_pending_panes = None;
+        self.wg_pending_windows = None;
+        let queries = crate::tmux_persist::wg_adoption_queries(s);
+        let reqs = [Req::WgShow, Req::WgPanes, Req::WgWindows];
+        let tolerate = Flags { tolerate: true, ..Default::default() };
+        let list = queries
+            .into_iter()
+            .zip(reqs)
+            .map(|(cmd, req)| (cmd, Some(self.tag(req)), tolerate))
+            .collect();
+        gw.send_list(list, false);
+    }
+
+    /// Publishes an entered workgroup's instance record and leader tag atomically to tmux.
+    pub fn publish_workgroup(
+        &mut self,
+        instance_id: &str,
+        leader_pane_id: u32,
+        record: &crate::tmux_persist::WgInstanceRecord,
+        gw: &mut Gateway,
+    ) {
+        let Some((s, _)) = self.session else { return };
+        if !self.supports_subscriptions() {
+            return;
+        }
+        let cmds = crate::tmux_persist::wg_publish_commands(s, instance_id, leader_pane_id, record);
+        let list = cmds.into_iter().map(|c| (c, None, Flags { tolerate: true, ..Default::default() })).collect();
+        gw.send_list(list, false);
+    }
+
+    /// Spawns a tmux workgroup split/tab/parked-peer member on the tmux server.
+    pub fn spawn_workgroup_cmds(
+        &mut self,
+        instance_id: &str,
+        config_id: &str,
+        cmds: Vec<String>,
+        tag_on_create: Option<crate::tmux_persist::WgPaneTag>,
+        gw: &mut Gateway,
+    ) {
+        if cmds.is_empty() {
+            return;
+        }
+        let tolerate = Flags { tolerate: true, ..Default::default() };
+        let t = self.tag(Req::WgMemberCreated {
+            instance_id: instance_id.to_string(),
+            config_id: config_id.to_string(),
+            tag: tag_on_create,
+        });
+        let list = cmds
+            .into_iter()
+            .enumerate()
+            .map(|(i, c)| (c, (i == 0).then_some(t), tolerate))
+            .collect();
+        gw.send_list(list, false);
+    }
+
+    /// Removes a workgroup from the tmux server: untags leader, unsets record, kills member panes.
+    pub fn remove_workgroup_from_server(&mut self, instance_id: &str, leader_pane_id: Option<u32>, gw: &mut Gateway) {
+        let Some((s, _)) = self.session else { return };
+        if !gw.accepts() {
+            return;
+        }
+        let tolerate = Flags { tolerate: true, ..Default::default() };
+        let end_cmds = crate::tmux_persist::wg_end_instance_commands(s, instance_id, leader_pane_id);
+        let list = end_cmds.into_iter().map(|c| (c, None, tolerate)).collect();
+        gw.send_list(list, false);
+        let t = self.tag(Req::WgRemovePanes { instance_id: instance_id.to_string(), leader_pane_id });
+        gw.send(
+            &format!("list-panes -s -t ${s} -F '#{{pane_id}} #{{{}}}'", crate::tmux_persist::WG_PANE_OPTION),
+            Some(t),
+            tolerate,
+        );
+    }
+
+    pub fn clean_up_workgroup_orphans(&mut self, kill_pane_ids: &[u32], untag_pane_ids: &[u32], gw: &mut Gateway) {
+        let tolerate = Flags { tolerate: true, ..Default::default() };
+        for &pid in kill_pane_ids {
+            gw.send(&crate::tmux_persist::wg_kill_pane_command(pid), None, tolerate);
+        }
+        for &pid in untag_pane_ids {
+            let list = crate::tmux_persist::wg_release_pane_commands(pid).into_iter().map(|c| (c, None, tolerate)).collect();
+            gw.send_list(list, false);
+        }
+    }
+
+    fn finish_wg_refresh(&mut self, gw: &mut Gateway) -> Option<Action> {
+        let (Some(show), Some(panes_s), Some(windows_s)) = (
+            self.wg_pending_show.as_deref(),
+            self.wg_pending_panes.as_deref(),
+            self.wg_pending_windows.as_deref(),
+        ) else {
+            return None;
+        };
+        let options = crate::tmux_persist::parse_wg_instance_options(show);
+        let panes = crate::tmux_persist::parse_wg_panes(panes_s);
+        let windows = crate::tmux_persist::parse_wg_windows(windows_s);
+        for w in &windows {
+            if w.parked_tag.as_deref().is_some_and(crate::tmux_persist::is_parked_window_tag) {
+                self.parked_windows.insert(w.window_id);
+            }
+        }
+        let derivation = crate::tmux_persist::derive_wg_state(&panes, &windows, &options);
+        self.wg_pending_show = None;
+        self.wg_pending_panes = None;
+        self.wg_pending_windows = None;
+        self.wg_refreshing = false;
+        if std::mem::take(&mut self.wg_refresh_again) {
+            self.refresh_workgroups(gw);
+        }
+        Some(Action::WorkgroupsDerived(derivation))
     }
 
     /// The window that shows `pane`.
@@ -1611,6 +1787,13 @@ impl Controller {
         self.last_saved.remove("@per_tab_settings");
         self.last_saved.remove("@tab_groups");
         self.last_saved.remove("@tab_group_parents");
+        self.parked_windows.clear();
+        self.wg_subscribed = false;
+        self.wg_refreshing = false;
+        self.wg_refresh_again = false;
+        self.wg_pending_show = None;
+        self.wg_pending_panes = None;
+        self.wg_pending_windows = None;
         self.open_initial(gw);
         vec![Action::CloseAll]
     }
@@ -1934,7 +2117,15 @@ impl Controller {
                 for w in &windows {
                     self.note_layout_format(w.id, &w.layout, gw);
                 }
-                let initial = tmux_windows::initial(windows, &self.hidden, &mut self.affinities, self.prefs.open_in, self.prefs.limit);
+                let mut open_candidates = Vec::with_capacity(windows.len());
+                for w in windows {
+                    if w.parked_tag.as_deref().is_some_and(crate::tmux_persist::is_parked_window_tag) {
+                        self.parked_windows.insert(w.id);
+                    } else {
+                        open_candidates.push(w);
+                    }
+                }
+                let initial = tmux_windows::initial(open_candidates, &self.hidden, &mut self.affinities, self.prefs.open_in, self.prefs.limit);
                 if let Some((t, x)) = initial.notify {
                     out.push(Action::Notify(t, x));
                     out.push(Action::Attached { too_many: !initial.hide.is_empty(), hidden: initial.hide.is_empty() });
@@ -1943,6 +2134,7 @@ impl Controller {
                     gw.accept_notifications();
                     self.initial_opened = true;
                     out.push(Action::InitialWindowsOpened);
+                    self.start_workgroup_attacher(gw);
                 }
                 self.initial_pending = initial.open.len();
                 // Too many: they are saved hidden, so the next attach says so.
@@ -1959,7 +2151,10 @@ impl Controller {
             Req::DisplayOne(window) => {
                 if let Some(w) = tmux_windows::parse_windows(text, self.v(), self.tab_bug).into_iter().next() {
                     self.note_current_from_display(&w);
-                    if !self.windows.contains_key(&w.id) && !self.openers.values().any(|o| o.window.id == w.id) {
+                    if w.parked_tag.as_deref().is_some_and(crate::tmux_persist::is_parked_window_tag) {
+                        self.parked_windows.insert(w.id);
+                        self.refresh_workgroups(gw);
+                    } else if !self.windows.contains_key(&w.id) && !self.openers.values().any(|o| o.window.id == w.id) {
                         let anonymous = !self.intentional.remove(&w.id);
                         out.extend(self.open_window(w, false, anonymous, gw));
                     }
@@ -2011,6 +2206,7 @@ impl Controller {
                         if self.initial_pending == 0 {
                             self.initial_opened = true;
                             out.push(Action::InitialWindowsOpened);
+                            self.start_workgroup_attacher(gw);
                         }
                     }
                 }
@@ -2018,6 +2214,52 @@ impl Controller {
             Req::NewFloatingPane => {
                 let pane = ok.then(|| text.trim().strip_prefix('%').and_then(|s| s.parse::<u32>().ok())).flatten();
                 out.push(Action::NewFloatingPaneReply { tag, pane });
+            }
+            Req::WgShow => {
+                self.wg_pending_show = Some(if ok { text.to_string() } else { String::new() });
+                if let Some(act) = self.finish_wg_refresh(gw) {
+                    out.push(act);
+                }
+            }
+            Req::WgPanes => {
+                self.wg_pending_panes = Some(if ok { text.to_string() } else { String::new() });
+                if let Some(act) = self.finish_wg_refresh(gw) {
+                    out.push(act);
+                }
+            }
+            Req::WgWindows => {
+                self.wg_pending_windows = Some(if ok { text.to_string() } else { String::new() });
+                if let Some(act) = self.finish_wg_refresh(gw) {
+                    out.push(act);
+                }
+            }
+            Req::WgRemovePanes { instance_id, leader_pane_id } => {
+                if ok {
+                    let tolerate = Flags { tolerate: true, ..Default::default() };
+                    for line in text.lines().take(crate::tmux_persist::MAX_WG_LINES) {
+                        let Some((pane_s, tag_s)) = line.split_once(' ') else { continue };
+                        let Some(pid) = pane_s.trim().strip_prefix('%').and_then(|d| d.parse::<u32>().ok()) else { continue };
+                        if Some(pid) == leader_pane_id {
+                            continue;
+                        }
+                        if crate::tmux_persist::WgPaneTag::decode(tag_s.trim()).is_some_and(|t| t.instance_id == instance_id) {
+                            gw.send(&crate::tmux_persist::wg_kill_pane_command(pid), None, tolerate);
+                        }
+                    }
+                }
+            }
+            Req::WgMemberCreated { instance_id, config_id, tag } => {
+                if ok && let Some(pane) = text.trim().strip_prefix('%').and_then(|s| s.parse::<u32>().ok()) {
+                    if let Some(tag) = tag {
+                        let tolerate = Flags { tolerate: true, ..Default::default() };
+                        let list = crate::tmux_persist::wg_tag_pane_commands(pane, &tag)
+                            .into_iter()
+                            .map(|c| (c, None, tolerate))
+                            .collect();
+                        gw.send_list(list, false);
+                    }
+                    out.push(Action::WorkgroupMemberPaneCreated { instance_id, config_id, pane });
+                }
             }
         }
         Some(out)
@@ -2219,6 +2461,10 @@ impl Controller {
             }
             Note::SubscriptionChanged { name, args, value } => {
                 let Some(key) = self.subscriptions.get(&name).copied() else { return Vec::new() };
+                if key == Key::WorkgroupTag {
+                    self.refresh_workgroups(gw);
+                    return Vec::new();
+                }
                 if key == Key::PaneBorderLines {
                     let window = args.get(2).and_then(|s| s.strip_prefix('@')).and_then(|s| s.parse::<u32>().ok());
                     let pane = args.get(4).and_then(|s| s.strip_prefix('%')).and_then(|s| s.parse::<u32>().ok());
@@ -2381,6 +2627,7 @@ impl Controller {
         self.zoomed.remove(&window);
         self.raw.remove(&window);
         self.window_floats.remove(&window);
+        self.parked_windows.remove(&window);
         self.unwatch_window(window, gw);
         if self.windows.remove(&window).is_some() {
             return vec![Action::Close(window)];
@@ -2434,7 +2681,7 @@ impl Controller {
                 None
             }
             Key::Status(window, side) => Some(Action::StatusLine { window, side, value: crate::tmux_monitor::sanitize_status(&value) }),
-            Key::PaneBorderLines => None,
+            Key::PaneBorderLines | Key::WorkgroupTag => None,
         }
     }
 }
@@ -2834,6 +3081,11 @@ mod tests {
         assert!(caps.contains("refresh-client -A '%0:continue'"), "pause mode adds continue: {caps}");
         for _ in 0..6 {
             r.answer(Some(""));
+        }
+        if v >= 3.2 {
+            for _ in 0..4 {
+                r.answer(Some(""));
+            }
         }
         r.sent();
         r
@@ -4169,5 +4421,145 @@ mod tests {
         let mut r = opened();
         r.gw.detach();
         assert!(r.ctl.exit_expected(&r.gw), "a detach went out");
+    }
+
+    #[test]
+    fn attach_picks_it_up() {
+        let w = crate::workgroup::presets::coding_agent_plus_diff();
+        let skel = crate::workgroup::TmuxSkeleton::from_workgroup(&w).unwrap();
+        let rec = crate::tmux_persist::WgInstanceRecord {
+            version: crate::tmux_persist::WG_VERSION,
+            workgroup_id: w.unique_identifier.clone(),
+            git_base: "main".into(),
+            skeleton: skel,
+            code_review_model: None,
+            unknown_fields: Default::default(),
+        };
+        let inst_id = "wg-11111111-1111-1111-1111-111111111111";
+        let opt = crate::tmux_persist::wg_instance_option_name(inst_id);
+        let leader_tag = crate::tmux_persist::WgPaneTag { instance_id: inst_id.into(), position: 0, waiting: false }.encode();
+        let peer_tag = crate::tmux_persist::WgPaneTag { instance_id: inst_id.into(), position: 1, waiting: true }.encode();
+        let parked_tag = crate::tmux_persist::WgParkedTag { instance_id: inst_id.into() }.encode();
+
+        let row_open = format!("main\t@0\tbash\t80\t24\tb25d,80x24,0,0,0\t*\t1\tb25d,80x24,0,0,0\toff\t");
+        let row_parked = format!("main\t@1\tpeer\t80\t24\tb25d,80x24,0,0,1\t\t0\tb25d,80x24,0,0,1\toff\t{parked_tag}");
+
+        let mut r = Rig::with_version(3.2);
+        r.lines(&["%session-changed $0 main"]);
+        r.sent();
+        reply_where(&mut r, |q| matches!(q, Req::ShowSize), "");
+        reply_where(&mut r, |q| matches!(q, Req::ListWindows), &format!("{row_open}\n{row_parked}"));
+        while let Some(tag) = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::Capture { .. })).map(|(t, _)| *t) {
+            r.ctl.reply(tag, true, "", b"", &mut r.gw);
+        }
+        // Only @0 opens as a tab; @1 is parked and stays hidden.
+        assert!(r.ctl.windows.contains_key(&0));
+        assert!(!r.ctl.windows.contains_key(&1));
+        assert!(r.ctl.is_parked_window(1));
+
+        let sent = r.sent();
+        assert!(sent.contains("show -q -t $0"), "{sent}");
+        assert!(sent.contains(crate::tmux_persist::WG_PANE_OPTION), "{sent}");
+        assert!(sent.contains(crate::tmux_persist::WG_PARKED_OPTION), "{sent}");
+
+        reply_where(&mut r, |q| matches!(q, Req::WgShow), &format!("{opt} {}", rec.encode()));
+        reply_where(&mut r, |q| matches!(q, Req::WgPanes), &format!("%0 @0 80x24 {leader_tag}\n%1 @1 80x24 {peer_tag}"));
+        let actions = reply_where(&mut r, |q| matches!(q, Req::WgWindows), &format!("@0 \n@1 {parked_tag}"));
+        let derived = actions.iter().find_map(|a| match a {
+            Action::WorkgroupsDerived(d) => Some(d),
+            _ => None,
+        }).expect("WorkgroupsDerived emitted");
+
+        let steps = crate::tmux_persist::plan_wg_adoption(derived, &[w.clone()], &Default::default());
+        assert_eq!(steps.len(), 1);
+        match &steps[0] {
+            crate::tmux_persist::WgAdoptionStep::Adopt(a) => {
+                assert_eq!(a.instance_id, inst_id);
+                assert_eq!(a.leader_pane_id, 0);
+                assert_eq!(a.git_base, "main");
+                assert_eq!(a.peer_pane_ids.get(&w.sessions[1].unique_identifier), Some(&1));
+                assert_eq!(a.active_config_id, w.sessions[0].unique_identifier);
+            }
+            other => panic!("expected Adopt, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn shell_integration_loads_inside_tmux() {
+        for f in crate::ssh_inject::FILES.iter().chain(crate::ssh_inject::LOCAL_ONLY.iter()) {
+            if f.name.starts_with("iterm2_shell_integration.") {
+                let text = std::str::from_utf8(f.bytes).expect("utf8");
+                assert!(text.contains("ITERM_ENABLE_SHELL_INTEGRATION_WITH_TMUX"), "{}", f.name);
+                assert!(text.contains("screen-256color"), "{}", f.name);
+                if matches!(f.name, "iterm2_shell_integration.bash" | "iterm2_shell_integration.zsh") {
+                    assert!(text.contains(r#"printf "\033]1337;SetUserVar=%s=%s\007""#), "{} writes SetUserVar whole", f.name);
+                }
+            }
+        }
+        let script = crate::tmux_persist::wg_member_script("", Some("/tmp/my dir"), "wg-1");
+        assert_eq!(script, "export ITERM_WORKGROUP_ID='wg-1'; cd '/tmp/my dir' 2>/dev/null; exec \"${SHELL:-/bin/sh}\" -l");
+        let cmd = crate::tmux_persist::wg_encoded_command(&script);
+        assert!(cmd.starts_with("/bin/sh -c 'eval \"$(printf \""));
+
+        if !crate::platform::IS_WINDOWS {
+            let td = crate::test_tmp::TempDir::new("tmux-si");
+            let bash_si = crate::ssh_inject::FILES.iter().find(|f| f.name == "iterm2_shell_integration.bash").unwrap().bytes;
+            let script_path = td.path().join("si.bash");
+            let judged = crate::localfs::LocalPath::judge(&script_path).expect("temp script local");
+            crate::localfs::write(&judged, bash_si).expect("write si.bash");
+
+            let run_bash = |envs: &[(&str, &str)]| -> Option<bool> {
+                let mut cmd = std::process::Command::new("/bin/bash");
+                cmd.args(["--norc", "--noprofile", "+m", "-i", "-c", "source \"$1\"; echo \"LOADED=[$ITERM_SHELL_INTEGRATION_INSTALLED]\"", "x"])
+                    .arg(&script_path)
+                    .stdin(std::process::Stdio::null())
+                    .env_clear()
+                    .env("HOME", td.path())
+                    .env("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+                    .env("LANG", "en_US.UTF-8");
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    // SAFETY: setsid is async-signal-safe and detaches the test shell from the runner's tty.
+                    unsafe {
+                        cmd.pre_exec(|| if libc::setsid() < 0 { Err(std::io::Error::last_os_error()) } else { Ok(()) });
+                    }
+                }
+                for (k, v) in envs {
+                    cmd.env(k, v);
+                }
+                let out = match cmd.output() {
+                    Ok(o) => o,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(e) => panic!("bash failed: {e}"),
+                };
+                Some(String::from_utf8_lossy(&out.stdout).contains("LOADED=[Yes]"))
+            };
+
+            if let Some(loaded) = run_bash(&[("TERM", "tmux-256color"), ("TMUX", "/tmp/tmux-501/default,123,0"), ("TERM_PROGRAM", "tmux")]) {
+                assert!(loaded, "in a tmux pane");
+                assert_eq!(run_bash(&[("TERM", "tmux-256color")]), Some(true), "ssh from tmux pane");
+                assert_eq!(run_bash(&[("TERM", "screen"), ("TMUX", "/tmp/tmux-501/default,123,0"), ("TERM_PROGRAM", "tmux")]), Some(true), "tmux with screen TERM");
+                assert_eq!(run_bash(&[("TERM", "screen-256color")]), Some(true), "screen-256color");
+                assert_eq!(run_bash(&[("TERM", "screen"), ("STY", "123.ttys001.host")]), Some(false), "GNU screen skipped");
+                assert_eq!(run_bash(&[("TERM", "screen"), ("ITERM_ENABLE_SHELL_INTEGRATION_WITH_TMUX", "1")]), Some(true), "forced in screen");
+                assert_eq!(run_bash(&[("TERM", "linux"), ("TMUX", "/tmp/tmux-501/default,123,0")]), Some(false), "linux skipped");
+                assert_eq!(run_bash(&[("TERM", "dumb"), ("TMUX", "/tmp/tmux-501/default,123,0")]), Some(false), "dumb skipped");
+            }
+        }
+    }
+
+    #[test]
+    fn supports_subscriptions_rejects_psmux() {
+        let mut gw = Gateway::new("\r");
+        gw.enable_writes();
+        let mut ctl = Controller::new(100);
+        ctl.psmux = true;
+        ctl.version_known(Some(3.4), false, false, &mut gw);
+        gw.take_writes();
+        assert!(!ctl.supports_subscriptions());
+        ctl.start_workgroup_attacher(&mut gw);
+        ctl.refresh_workgroups(&mut gw);
+        assert_eq!(String::from_utf8_lossy(&gw.take_writes()), "");
     }
 }

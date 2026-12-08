@@ -36,6 +36,18 @@ pub enum Refusal {
     Unusable,
     /// The session is a non-leader member of this instance: only a leader switches workgroups.
     NonLeader(String),
+    /// A tmux Integration session whose tmux server is older than 3.2 (`06ceda8db`).
+    TmuxTooOld,
+}
+
+impl Refusal {
+    /// Why the user cannot enter a workgroup, for refusals worth explaining (`06ceda8db`).
+    pub fn explanation(&self) -> Option<&'static str> {
+        match self {
+            Refusal::TmuxTooOld => Some(wg::TMUX_TOO_OLD_TEXT),
+            Refusal::Restoring | Refusal::Unusable | Refusal::NonLeader(_) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -49,6 +61,14 @@ pub enum Disposition {
 /// What entering would do (`WC:enterDisposition`, in its order). `current` is (instance id, its
 /// workgroup id, this session is its leader).
 pub fn disposition(workgroup: Option<&Workgroup>, current: Option<(&str, &str, bool)>, restoring: bool) -> Disposition {
+    disposition_tmux(workgroup, current, restoring, false)
+}
+
+/// `disposition` including the tmux `< 3.2` check (`06ceda8db`).
+pub fn disposition_tmux(workgroup: Option<&Workgroup>, current: Option<(&str, &str, bool)>, restoring: bool, tmux_too_old: bool) -> Disposition {
+    if tmux_too_old {
+        return Disposition::Refused(Refusal::TmuxTooOld);
+    }
     let id = workgroup.map(|w| w.unique_identifier.as_str());
     if let Some((instance, of, leader)) = current {
         if Some(of) == id {
@@ -527,11 +547,15 @@ pub const MENU_ID: &str = "workgroup:";
 /// current session or in any workgroup, the current workgroup's checked. `current` is the focused
 /// session's instance.
 pub fn menu_entries(list: &[Workgroup], current: Option<(&str, &str, bool)>, has_session: bool, restoring: bool) -> Vec<MenuEntry> {
+    menu_entries_with_tmux(list, current, has_session, restoring, false)
+}
+
+pub fn menu_entries_with_tmux(list: &[Workgroup], current: Option<(&str, &str, bool)>, has_session: bool, restoring: bool, tmux_too_old: bool) -> Vec<MenuEntry> {
     list.iter()
         .map(|w| {
             let shown = display_text(&w.name, 128, false);
             let label = if shown.is_empty() { "Untitled".to_string() } else { shown };
-            let d = disposition(Some(w), current, restoring);
+            let d = disposition_tmux(Some(w), current, restoring, tmux_too_old);
             MenuEntry { id: format!("{MENU_ID}{}", w.unique_identifier), label: label.replace('&', "&&"), enabled: has_session && can_enter_from_ui(current.is_some(), &d), checked: current.is_some_and(|(_, of, _)| of == w.unique_identifier) }
         })
         .collect()

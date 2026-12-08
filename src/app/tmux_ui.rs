@@ -24,6 +24,17 @@ pub(super) const SLOW_BAR: &str = "tmux-slow";
 pub(super) const HUNG_BAR: &str = "tmux-hung";
 const HUNG_KEY: &str = "NoSyncTmuxHung";
 
+/// Pending workgroup split/tab spawn waiting for its parent member's tmux pane ID.
+pub(super) struct PendingTmuxMember {
+    pub(super) instance_id: String,
+    pub(super) config_id: String,
+    pub(super) parent_config_id: String,
+    pub(super) position: usize,
+    pub(super) waiting: bool,
+    pub(super) split: Option<crate::workgroup::SplitSettings>,
+    pub(super) script: String,
+}
+
 /// One gateway: its protocol state and what the session asked of it.
 pub(super) struct TmuxGw {
     pub(super) gw: Gateway,
@@ -66,6 +77,16 @@ pub(super) struct TmuxGw {
     pub(super) collapsed_armed: bool,
     /// Pre-attach `modifyOtherKeys` level on the gateway pane, restored on detach.
     pub(super) saved_mok: u8,
+    /// Workgroup instances declined in Choose dialog on this connection.
+    pub(super) wg_declined: std::collections::HashSet<String>,
+    /// Workgroup instances ended by this client (kept until gone from server snapshot).
+    pub(super) wg_ended_here: std::collections::HashSet<String>,
+    /// Whether the unmatched-workgroup notice was already shown on this connection.
+    pub(super) wg_told_unmatched: bool,
+    /// Leader and member tmux pane IDs whose workgroup adoption is waiting for their Termurion pane to open.
+    pub(super) wg_pending_adopt_panes: std::collections::HashSet<u32>,
+    /// Workgroup splits/tabs waiting on their parent member's tmux pane ID.
+    pub(super) wg_pending_children: Vec<PendingTmuxMember>,
 }
 
 /// Tags for commands typed through C, above the controller's.
@@ -78,7 +99,7 @@ impl TmuxGw {
     pub(super) fn new(newline: &str, tolerate_unrecognized: bool, client: String, ctl: crate::tmux_controller::Controller, dcs_id: String) -> TmuxGw {
         let mut gw = Gateway::new(newline);
         gw.tolerate_unrecognized = tolerate_unrecognized;
-        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false, collapsed: Default::default(), collapsed_armed: false, saved_mok: 0 }
+        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false, collapsed: Default::default(), collapsed_armed: false, saved_mok: 0, wg_declined: Default::default(), wg_ended_here: Default::default(), wg_told_unmatched: false, wg_pending_adopt_panes: Default::default(), wg_pending_children: Vec::new() }
     }
 
     /// A restored gateway starts again (`PS:2109-2115`): the session it was attached to, then

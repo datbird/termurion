@@ -26,7 +26,7 @@ impl App {
     /// Applies the controller's actions for the gateway `gw`. False when tmux mode ended.
     pub(super) fn tmux_actions(&mut self, gw: PaneId, actions: Vec<Action>, event_loop: &ActiveEventLoop) -> bool {
         // Output and status lines change no pane or tab: no relayout for them.
-        let changes = actions.iter().any(|a| !matches!(a, Action::Output(..) | Action::StatusLine { .. } | Action::NewWindowReply { .. } | Action::NewFloatingPaneReply { .. } | Action::Abandoned(..) | Action::PanePid { .. } | Action::Refused(_)));
+        let changes = actions.iter().any(|a| !matches!(a, Action::Output(..) | Action::StatusLine { .. } | Action::NewWindowReply { .. } | Action::NewFloatingPaneReply { .. } | Action::Abandoned(..) | Action::PanePid { .. } | Action::Refused(_) | Action::WorkgroupsDerived(_) | Action::WorkgroupMemberPaneCreated { .. }));
         let has_relayout = actions.iter().any(|a| matches!(a, Action::Relayout { .. }));
         for a in actions {
             match a {
@@ -46,6 +46,19 @@ impl App {
                             g.scene.invalidate();
                         }
                     }
+                }
+                Action::WorkgroupsDerived(derivation) => {
+                    self.adopt_tmux_workgroups(gw, derivation);
+                }
+                Action::WorkgroupMemberPaneCreated { instance_id, config_id, pane } => {
+                    self.spawn_pending_tmux_children(gw, &instance_id, &config_id, pane);
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        if !t.panes.contains_key(&pane) {
+                            t.wg_pending_adopt_panes.insert(pane);
+                        }
+                        t.ctl.refresh_workgroups(&mut t.gw);
+                    }
+                    self.tmux_flush(gw);
                 }
                 // %paste-buffer-changed: mirrored with TmuxSyncClipboard, else offered once.
                 Action::PasteBuffer(name) => {
@@ -893,6 +906,9 @@ impl App {
             t.ctl.watch_pane(p.pane, job, &mut t.gw);
             // tmux answers OSC 10 and 11 in the pane from these (3.4 and later).
             t.ctl.color_reports(p.pane, (pal.fg.r, pal.fg.g, pal.fg.b), (pal.bg.r, pal.bg.g, pal.bg.b), sixteen, &mut t.gw);
+            if t.wg_pending_adopt_panes.remove(&p.pane) {
+                t.ctl.refresh_workgroups(&mut t.gw);
+            }
         }
         self.tmux_flush(gw);
         id

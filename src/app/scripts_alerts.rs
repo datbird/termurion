@@ -133,6 +133,7 @@ pub(super) fn on_close(then: &Then, fallback: usize) -> Answer {
         Then::Download(..) | Then::BigDownload(..) | Then::Inline { .. } | Then::BigInline(..) | Then::PrefsCopyNow | Then::PrefsOverwrite | Then::SessionHotkey { .. } => Answer::Button(1),
         // Closing the desktops notice keeps the windows where they are, as its first button does.
         Then::SpacesRestored => Answer::Button(0),
+        Then::ChooseTmuxWorkgroup { candidates, .. } => Answer::Button(candidates.len()),
         _ => Answer::Button(fallback),
     }
 }
@@ -398,6 +399,8 @@ pub(super) enum Then {
     /// A restored workgroup that is not the person's own, or whose commands changed since they were
     /// answered for (Task 9): `token` names the waiting restore.
     RestoreWorkgroup { token: u64, workgroup: Box<crate::workgroup::Workgroup>, approved: crate::workgroup_run::Approved },
+    /// "Choose a Workgroup" when an attaching tmux session matches multiple local workgroups.
+    ChooseTmuxWorkgroup { gw: crate::layout::PaneId, instance: Box<crate::tmux_persist::WgInstance>, candidates: Vec<crate::workgroup::Workgroup>, session_name: String },
     /// The AI Usage item's report alert (13y1 Task 5): Cancel (0, the default), Report Bug (1) copies
     /// the report and opens the issue form.
     UsageReport { title: String, text: String },
@@ -931,6 +934,9 @@ impl App {
                 }
             }
             Then::RestoreWorkgroup { token, workgroup, approved } => self.restore_answered(token, *workgroup, approved, index == crate::workgroup_run::ASK_ENTER),
+            Then::ChooseTmuxWorkgroup { gw, instance, candidates, session_name } => {
+                self.choose_tmux_workgroup_answered(gw, *instance, &candidates, &session_name, index);
+            }
         }
     }
 }

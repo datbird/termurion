@@ -88,6 +88,10 @@ pub(super) struct Instance {
     pub pending_variables: HashMap<String, Vec<(String, serde_json::Value)>>,
     /// Active agent conversation reported for the leader, if any.
     pub leader_conversation_id: Option<String>,
+    /// Gateway owning this instance when its leader is a tmux Integration pane.
+    pub tmux_gateway: Option<PaneId>,
+    /// True when another tmux client ended this instance on the server.
+    pub tmux_ended_elsewhere: bool,
 }
 
 impl Instance {
@@ -462,6 +466,15 @@ impl App {
         self.workgroup_of(pane).map(|i| (i.id.clone(), i.workgroup.unique_identifier.clone(), i.leader == pane))
     }
 
+    /// Whether `pane` is a tmux Integration pane whose server is older than tmux 3.2 (or psmux).
+    pub(super) fn is_tmux_too_old(&self, pane: PaneId) -> bool {
+        let Some(p) = self.panes.get(&pane) else { return false };
+        if let Some(io) = p.tmux_io() {
+            return !self.tmux.get(&io.gateway).is_some_and(|t| t.ctl.supports_subscriptions());
+        }
+        false
+    }
+
     /// Enters the workgroup `id` on `pane` (`WC:enter`). An import or a trigger asks first, and the
     /// answer enters; true means the session is in the workgroup now.
     pub(super) fn enter_workgroup(&mut self, id: &str, pane: PaneId, how: Mechanism) -> bool {
@@ -471,15 +484,28 @@ impl App {
         };
         let source = self.workgroup_model.source_of(id);
         let facts = self.workgroup_facts(pane);
-        let d = run::disposition(Some(&w), facts.as_ref().map(|(i, g, l)| (i.as_str(), g.as_str(), *l)), self.is_restoring_anchor(pane));
+        let tmux_too_old = self.is_tmux_too_old(pane);
+        let d = run::disposition_tmux(Some(&w), facts.as_ref().map(|(i, g, l)| (i.as_str(), g.as_str(), *l)), self.is_restoring_anchor(pane), tmux_too_old);
         match d {
             run::Disposition::AlreadyEntered => return true,
             run::Disposition::Refused(r) => {
-                self.banners.set("workgroup", match r {
+                let text = match r {
                     run::Refusal::Restoring => "This session is being restored into a workgroup.".to_string(),
                     run::Refusal::Unusable => "That workgroup has no main session.".to_string(),
                     run::Refusal::NonLeader(_) => "Exit the workgroup from its main session before entering another.".to_string(),
-                });
+                    run::Refusal::TmuxTooOld => crate::workgroup::TMUX_TOO_OLD_TEXT.to_string(),
+                };
+                self.banners.set("workgroup", text.clone());
+                if matches!(r, run::Refusal::TmuxTooOld) && matches!(how, Mechanism::Menu | Mechanism::Onboarding) {
+                    self.ask_scripts(scripts_alerts::ask(
+                        crate::workgroup::CANNOT_ENTER_HEADING,
+                        &text,
+                        &["OK"],
+                        None,
+                        crate::warnings::Kind::Persistent,
+                        scripts_alerts::Then::Nothing,
+                    ));
+                }
                 return false;
             }
             run::Disposition::Proceed { .. } => {}
@@ -534,7 +560,7 @@ impl App {
             }
         };
         let facts = self.workgroup_facts(pane);
-        let d = run::disposition(Some(&w), facts.as_ref().map(|(i, g, l)| (i.as_str(), g.as_str(), *l)), false);
+        let d = run::disposition_tmux(Some(&w), facts.as_ref().map(|(i, g, l)| (i.as_str(), g.as_str(), *l)), false, self.is_tmux_too_old(pane));
         let exit_first = match d {
             run::Disposition::AlreadyEntered => return true,
             run::Disposition::Refused(_) => return false,
@@ -552,6 +578,7 @@ impl App {
         }
         let Some(root) = w.root().cloned() else { return false };
         let Some(entry_tab) = self.tabs.iter().position(|t| t.layout.panes().contains(&pane)) else { return false };
+        let tmux_leader = self.tmux_of(pane);
         let instance_id = run::mint_instance_id();
         let mut inst = Instance {
             id: instance_id.clone(),
@@ -574,7 +601,44 @@ impl App {
             browser_bindings: HashMap::new(),
             pending_variables: HashMap::new(),
             leader_conversation_id: self.workgroups.conversation_for(pane).map(str::to_string),
+            tmux_gateway: tmux_leader.map(|(gw, ..)| gw),
+            tmux_ended_elsewhere: false,
         };
+        if let Some((gw, leader_tpane, _)) = tmux_leader {
+            let Some(skeleton) = crate::workgroup::TmuxSkeleton::from_workgroup(&w) else {
+                self.banners.set("workgroup", "This workgroup cannot be saved on the tmux server.");
+                return false;
+            };
+            let Some(planned_spawns) = self.plan_tmux_workgroup_spawns(gw, leader_tpane, &w, &instance_id, &inst.approved) else {
+                return false;
+            };
+            let record = crate::tmux_persist::WgInstanceRecord {
+                version: crate::tmux_persist::WG_VERSION,
+                workgroup_id: w.unique_identifier.clone(),
+                git_base: inst.git_base.clone(),
+                skeleton,
+                code_review_model: Some(inst.code_review_model.clone()),
+                unknown_fields: Default::default(),
+            };
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.ctl.publish_workgroup(&instance_id, leader_tpane, &record, &mut t.gw);
+            }
+            for step in run::spawn_plan(&w) {
+                if let SpawnStep::Peer { config } = &step {
+                    inst.peers.push((config.clone(), None));
+                }
+            }
+            self.dispatch_tmux_workgroup_spawns(gw, leader_tpane, &w, &instance_id, planned_spawns);
+            self.tmux_flush(gw);
+            if let Some(p) = self.panes.get_mut(&pane) {
+                p.workgroup = Some(instance_id.clone());
+            }
+            crate::rlog!("workgroup entered: instance {} members {}", crate::dlog::name(&instance_id), inst.members().len());
+            self.workgroups.add(inst);
+            self.menus_dirty = true;
+            self.relayout();
+            return true;
+        }
         // config id -> the pane that hosts its children
         let mut hosts: HashMap<String, PaneId> = HashMap::from([(root.unique_identifier.clone(), pane)]);
         let mut spawned_tabs: Vec<u64> = Vec::new();
@@ -682,8 +746,10 @@ impl App {
     /// up): a closed session, tmux, a replay or archive, a locked layout, the cap.
     fn standing_refusal(&self, pane: PaneId) -> Option<String> {
         let Some(p) = self.panes.get(&pane) else { return Some("That session has closed.".into()) };
-        if p.tmux_io().is_some() || self.tmux_of(pane).is_some() {
-            return Some("A tmux session cannot be the main session of a workgroup.".into());
+        if let Some(io) = p.tmux_io()
+            && !self.tmux.get(&io.gateway).is_some_and(|t| t.ctl.supports_subscriptions())
+        {
+            return Some(crate::workgroup::TMUX_TOO_OLD_TEXT.into());
         }
         if self.in_instant_replay() || p.archived || p.dvr.read_only {
             return Some("A workgroup cannot start in a replay or an archive.".into());
@@ -1107,6 +1173,13 @@ impl App {
         }
     }
 
+    /// Plans a tmux member's command without requiring remote binaries to exist on local `PATH`.
+    /// Still enforces `command_plan`, `refuse_git`, and batch checks.
+    pub(super) fn plan_command_tmux(&self, template: &str, git_base: &str) -> Result<Option<String>, String> {
+        let path = std::env::var_os("PATH");
+        plan_command_tmux_with(template, git_base, &|p| crate::semantic::resolve_on_path(p, path.as_deref()))
+    }
+
     /// The command line a member's `template` starts with `git_base` for `\(gitBase)`: None is the
     /// profile's own shell. An error is the banner text and nothing starts (B4: values are arguments).
     pub(super) fn plan_command(&self, template: &str, git_base: &str) -> Result<Option<String>, String> {
@@ -1221,9 +1294,21 @@ impl App {
                 m.workgroup = None;
             }
         }
-        for p in ending {
-            if (p != inst.leader || leader_closes) && Some(p) != skip && !self.workgroups.to_close.contains(&p) {
-                self.workgroups.to_close.push(p);
+        if let Some(gw) = inst.tmux_gateway {
+            if !inst.tmux_ended_elsewhere {
+                let leader_tpane = self.panes.get(&inst.leader).and_then(|p| p.tmux_io()).map(|io| io.pane);
+                if let Some(t) = self.tmux.get_mut(&gw) {
+                    t.wg_ended_here.insert(id.to_string());
+                    t.wg_pending_children.retain(|c| c.instance_id != id);
+                    t.ctl.remove_workgroup_from_server(id, leader_tpane, &mut t.gw);
+                }
+                self.tmux_flush(gw);
+            }
+        } else {
+            for p in ending {
+                if (p != inst.leader || leader_closes) && Some(p) != skip && !self.workgroups.to_close.contains(&p) {
+                    self.workgroups.to_close.push(p);
+                }
             }
         }
         // The leader's own name, and the entry tab's own group.
@@ -1273,7 +1358,7 @@ impl App {
         let list: Vec<(String, String)> = self.workgroup_model.workgroups.iter().map(|w| (w.unique_identifier.clone(), w.name.clone())).collect();
         let id = crate::triggers::effective_workgroup(param, &list)?;
         let in_group = self.workgroup_of(pane).is_some();
-        let d = run::disposition(self.workgroup_model.get(&id), None, self.is_restoring_anchor(pane));
+        let d = run::disposition_tmux(self.workgroup_model.get(&id), None, self.is_restoring_anchor(pane), self.is_tmux_too_old(pane));
         if !run::can_enter_from_ui(in_group, &d) {
             // iTerm2 is silent for a terminal trigger in a session already in a workgroup; logging every pass would write a line per tick.
             if in_group && what == "enterWorkgroupTrigger" {
@@ -1520,7 +1605,8 @@ impl App {
     pub(super) fn refresh_workgroups_menu(&mut self) {
         let focused = self.tabs.get(self.active).map(|t| t.focused()).filter(|p| self.panes.contains_key(p));
         let facts = focused.and_then(|p| self.workgroup_facts(p));
-        let entries = run::menu_entries(&self.workgroup_model.workgroups, facts.as_ref().map(|(i, g, l)| (i.as_str(), g.as_str(), *l)), focused.is_some(), false);
+        let tmux_too_old = focused.is_some_and(|p| self.is_tmux_too_old(p));
+        let entries = run::menu_entries_with_tmux(&self.workgroup_model.workgroups, facts.as_ref().map(|(i, g, l)| (i.as_str(), g.as_str(), *l)), focused.is_some(), false, tmux_too_old);
         let in_workgroup = facts.is_some();
         let peers_on = self.peer_menu_enabled(focused);
         let Some(bar) = &mut self.menu_bar else { return };
@@ -1561,6 +1647,280 @@ impl App {
             self.enter_workgroup(wid, pane, Mechanism::Menu);
         }
         true
+    }
+
+    /// Planned tmux member launch ready to dispatch once its parent tmux pane is known.
+    fn plan_tmux_workgroup_spawns(
+        &mut self,
+        gw: PaneId,
+        leader_tpane: u32,
+        w: &Workgroup,
+        instance_id: &str,
+        approved: &run::Approved,
+    ) -> Option<Vec<PlannedTmuxSpawn>> {
+        let dir = self
+            .panes
+            .iter()
+            .find(|(_, p)| p.tmux_io().is_some_and(|io| io.gateway == gw && io.pane == leader_tpane))
+            .and_then(|(id, _)| self.git_directory(*id));
+        match plan_tmux_spawns_inner(w, instance_id, dir.as_deref(), approved, &|cmd| self.plan_command_tmux(cmd, "HEAD")) {
+            Ok(planned) => planned,
+            Err(why) => {
+                self.banners.set("workgroup", why);
+                None
+            }
+        }
+    }
+
+    fn dispatch_tmux_workgroup_spawns(
+        &mut self,
+        gw: PaneId,
+        leader_tpane: u32,
+        w: &Workgroup,
+        instance_id: &str,
+        planned: Vec<PlannedTmuxSpawn>,
+    ) {
+        let root_id = w.root().map(|r| r.unique_identifier.clone()).unwrap_or_default();
+        let slot_size = self
+            .tmux
+            .get(&gw)
+            .and_then(|t| t.panes.get(&leader_tpane).and_then(|(id, _)| self.panes.get(id)).map(|p| p.own_size()))
+            .map(|(c, r)| (c as u32, r as u32))
+            .unwrap_or((80, 24));
+        if let Some(t) = self.tmux.get_mut(&gw) {
+            dispatch_tmux_spawns_to(t, leader_tpane, &root_id, slot_size, instance_id, planned);
+        }
+    }
+
+    /// Spawns child splits/tabs waiting on `parent_config_id` once tmux reports `parent_tpane`.
+    pub(super) fn spawn_pending_tmux_children(
+        &mut self,
+        gw: PaneId,
+        instance_id: &str,
+        parent_config_id: &str,
+        parent_tpane: u32,
+    ) {
+        let live = self.workgroups.map.contains_key(instance_id);
+        if let Some(t) = self.tmux.get_mut(&gw) {
+            spawn_pending_tmux_children_in(t, instance_id, parent_config_id, parent_tpane, live);
+        }
+    }
+
+    /// Applies server-derived workgroups on `gw` (`TmuxWorkgroupAttacher.perform`).
+    pub(super) fn adopt_tmux_workgroups(&mut self, gw: PaneId, derivation: crate::tmux_persist::WgDerivation) {
+        let present: std::collections::HashSet<String> = derivation
+            .instances
+            .iter()
+            .map(|i| i.instance_id.clone())
+            .chain(derivation.undecodable_instance_ids.iter().cloned())
+            .collect();
+        let mut adopted_here: std::collections::BTreeSet<String> = self
+            .workgroups
+            .values()
+            .filter(|i| i.tmux_gateway == Some(gw))
+            .map(|i| i.id.clone())
+            .collect();
+        if let Some(t) = self.tmux.get_mut(&gw) {
+            t.wg_ended_here.retain(|id| present.contains(id));
+            adopted_here.extend(t.wg_ended_here.iter().cloned());
+        }
+        let steps = crate::tmux_persist::plan_wg_adoption(&derivation, &self.workgroup_model.workgroups, &adopted_here);
+        let mut unmatched = Vec::new();
+        for step in steps {
+            match step {
+                crate::tmux_persist::WgAdoptionStep::Adopt(adoption) => {
+                    self.adopt_tmux_workgroup_instance(gw, adoption);
+                }
+                crate::tmux_persist::WgAdoptionStep::Choose { instance, candidates } => {
+                    self.choose_tmux_workgroup(gw, instance, candidates);
+                }
+                crate::tmux_persist::WgAdoptionStep::Unmatched(id) => {
+                    unmatched.push(id);
+                }
+                crate::tmux_persist::WgAdoptionStep::RemoveFromServer(id) => {
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        t.wg_ended_here.insert(id.clone());
+                        t.ctl.remove_workgroup_from_server(&id, None, &mut t.gw);
+                    }
+                    self.tmux_flush(gw);
+                }
+                crate::tmux_persist::WgAdoptionStep::Forget(id) => {
+                    if let Some(inst) = self.workgroups.map.get_mut(&id) {
+                        inst.tmux_ended_elsewhere = true;
+                    }
+                    self.teardown_workgroup(&id, None);
+                }
+                crate::tmux_persist::WgAdoptionStep::CleanUpOrphans { kill_pane_ids, untag_pane_ids } => {
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        t.ctl.clean_up_workgroup_orphans(&kill_pane_ids, &untag_pane_ids, &mut t.gw);
+                    }
+                    self.tmux_flush(gw);
+                }
+            }
+        }
+        if !unmatched.is_empty()
+            && self.tmux.get(&gw).is_some_and(|t| !t.wg_told_unmatched)
+        {
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.wg_told_unmatched = true;
+            }
+            let session_name = self
+                .tmux
+                .get(&gw)
+                .and_then(|t| t.ctl.session.as_ref().map(|(_, n)| crate::inert_files::shown_name(n)))
+                .unwrap_or_default();
+            self.banners.set(
+                "workgroup",
+                format!("No local workgroup matches the workgroup in tmux session \u{201c}{session_name}\u{201d}."),
+            );
+        }
+        // Refresh membership for already-adopted tmux workgroups whose panes arrived late.
+        for inst_state in &derivation.instances {
+            let Some(wg) = self.workgroups.get(&inst_state.instance_id).filter(|i| i.tmux_gateway == Some(gw)).map(|i| i.workgroup.clone()) else {
+                continue;
+            };
+            if let Some(crate::tmux_persist::WgAdoptionStep::Adopt(adoption)) = crate::tmux_persist::wg_adopt_step(inst_state, &wg)
+                && let Some(t) = self.tmux.get_mut(&gw)
+                && let Some(inst) = self.workgroups.map.get_mut(&inst_state.instance_id)
+            {
+                apply_late_tmux_adoption(t, inst, &mut self.panes, &adoption);
+            }
+        }
+    }
+
+    fn adopt_tmux_workgroup_instance(&mut self, gw: PaneId, adoption: crate::tmux_persist::WgAdoption) {
+        if let Some(t) = self.tmux.get_mut(&gw) {
+            record_missing_adopt_panes(t, &adoption);
+        }
+        let Some(leader) = self.tmux.get(&gw).and_then(|t| t.panes.get(&adoption.leader_pane_id)).map(|(id, _)| *id) else {
+            return;
+        };
+        if self.workgroup_of(leader).is_some() {
+            return;
+        }
+        let w = adoption.workgroup;
+        let root_id = w.root().map(|r| r.unique_identifier.clone()).unwrap_or_default();
+        let profiles = |g: Option<&str>| self.member_profile_of(g);
+        let approved = run::Approved::of(&w, &profiles);
+        let mut peers = vec![(root_id.clone(), Some(leader))];
+        for step in run::spawn_plan(&w) {
+            if let SpawnStep::Peer { config } = step {
+                let pid = adoption.peer_pane_ids.get(&config).and_then(|tp| self.tmux.get(&gw).and_then(|t| t.panes.get(tp)).map(|(id, _)| *id));
+                peers.push((config, pid));
+            }
+        }
+        let mut non_peers = Vec::new();
+        for (cid, tp) in &adoption.member_pane_ids {
+            if let Some(pid) = self.tmux.get(&gw).and_then(|t| t.panes.get(tp)).map(|(id, _)| *id) {
+                non_peers.push((cid.clone(), pid));
+            }
+        }
+        let session_name = self
+            .tmux
+            .get(&gw)
+            .and_then(|t| t.ctl.session.as_ref().map(|(_, n)| crate::inert_files::shown_name(n)))
+            .unwrap_or_default();
+        let git_base = if run::base_ok(&adoption.git_base) { adoption.git_base } else { "HEAD".into() };
+        let code_review_model = adoption
+            .code_review_model
+            .filter(|m| !m.is_empty() && !m.chars().any(char::is_control))
+            .unwrap_or_else(|| crate::code_review::default_model_for_new_workgroups(&self.globals));
+        let inst = Instance {
+            id: adoption.instance_id.clone(),
+            workgroup: w.clone(),
+            leader,
+            peers,
+            active: if adoption.active_config_id.is_empty() { root_id } else { adoption.active_config_id },
+            non_peers,
+            git_base,
+            code_review_model,
+            provenance: format!("Adopted from tmux session {session_name} when Termurion attached to it."),
+            leader_title: None,
+            group_before: None,
+            torn_down: false,
+            seq: 0,
+            usage: HashMap::new(),
+            approved,
+            git: super::workgroup_git_app::GitSide::for_workgroup(&w),
+            review: Default::default(),
+            browser_bindings: HashMap::new(),
+            pending_variables: HashMap::new(),
+            leader_conversation_id: self.workgroups.conversation_for(leader).map(str::to_string),
+            tmux_gateway: Some(gw),
+            tmux_ended_elsewhere: false,
+        };
+        for p in inst.members() {
+            if let Some(pane) = self.panes.get_mut(&p) {
+                pane.workgroup = Some(adoption.instance_id.clone());
+            }
+        }
+        crate::rlog!("workgroup entered: instance {} members {}", crate::dlog::name(&adoption.instance_id), inst.members().len());
+        self.workgroups.add(inst);
+        self.menus_dirty = true;
+    }
+
+    fn choose_tmux_workgroup(&mut self, gw: PaneId, instance: crate::tmux_persist::WgInstance, candidates: Vec<Workgroup>) {
+        if self.tmux.get(&gw).is_some_and(|t| t.wg_declined.contains(&instance.instance_id)) {
+            return;
+        }
+        if choose_tmux_workgroup_waits(
+            self.scripts_alert.as_ref().map(|(_, a)| a),
+            &self.scripts_alerts,
+            gw,
+            &instance.instance_id,
+        ) {
+            return;
+        }
+        let Some(&leader_tpane) = instance.pane_for_position.get(&0) else { return };
+        if self.tmux.get(&gw).and_then(|t| t.panes.get(&leader_tpane)).is_none() {
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                for &tp in instance.pane_for_position.values() {
+                    if !t.panes.contains_key(&tp) {
+                        t.wg_pending_adopt_panes.insert(tp);
+                    }
+                }
+            }
+            return;
+        }
+        let offered: Vec<Workgroup> = candidates.into_iter().take(6).collect();
+        let session_name = self
+            .tmux
+            .get(&gw)
+            .and_then(|t| t.ctl.session.as_ref().map(|(_, n)| crate::inert_files::shown_name(n)))
+            .unwrap_or_default();
+        let body = format!(
+            "tmux session \u{201c}{session_name}\u{201d} has a workgroup that more than one of your workgroups match. Which one should it use?"
+        );
+        let mut labels: Vec<String> = offered.iter().map(|w| crate::inert_files::shown_name(&w.name)).collect();
+        labels.push("Leave as Ordinary Panes".to_string());
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        let then = scripts_alerts::Then::ChooseTmuxWorkgroup {
+            gw,
+            instance: Box::new(instance),
+            candidates: offered,
+            session_name,
+        };
+        let ask = scripts_alerts::ask("Choose a Workgroup", &body, &label_refs, None, crate::warnings::Kind::Persistent, then);
+        self.ask_scripts(ask);
+    }
+
+    pub(super) fn choose_tmux_workgroup_answered(
+        &mut self,
+        gw: PaneId,
+        instance: crate::tmux_persist::WgInstance,
+        candidates: &[Workgroup],
+        _session_name: &str,
+        index: usize,
+    ) {
+        if let Some(chosen) = candidates.get(index)
+            && let Some(crate::tmux_persist::WgAdoptionStep::Adopt(adoption)) = crate::tmux_persist::wg_adopt_step(&instance, chosen)
+        {
+            self.adopt_tmux_workgroup_instance(gw, adoption);
+            return;
+        }
+        if let Some(t) = self.tmux.get_mut(&gw) {
+            t.wg_declined.insert(instance.instance_id);
+        }
     }
 }
 
@@ -1637,6 +1997,228 @@ impl App {
     }
 }
 
+struct PlannedTmuxSpawn {
+    config_id: String,
+    parent_id: Option<String>,
+    position: usize,
+    waiting: bool,
+    split: Option<crate::workgroup::SplitSettings>,
+    script: String,
+}
+
+fn plan_command_tmux_with(
+    template: &str,
+    git_base: &str,
+    resolve: &dyn Fn(&std::path::Path) -> Option<std::path::PathBuf>,
+) -> Result<Option<String>, String> {
+    run::member_line(run::command_plan(template, git_base)?, &|p| {
+        Some(resolve(p).unwrap_or_else(|| p.to_path_buf()))
+    })
+}
+
+fn plan_tmux_spawns_inner(
+    w: &Workgroup,
+    instance_id: &str,
+    dir: Option<&str>,
+    approved: &run::Approved,
+    plan_cmd: &dyn Fn(&str) -> Result<Option<String>, String>,
+) -> Result<Option<Vec<PlannedTmuxSpawn>>, String> {
+    let Some(pos_ids) = crate::workgroup::TmuxSkeleton::config_ids_by_position(w) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for step in run::spawn_plan(w) {
+        let (config_id, parent_id, split) = match step {
+            SpawnStep::Peer { config } => (config, None, None),
+            SpawnStep::Split { config, parent, vertical, before, fraction } => {
+                let settings = crate::workgroup::SplitSettings {
+                    orientation: if vertical { crate::workgroup::Orientation::Vertical } else { crate::workgroup::Orientation::Horizontal },
+                    side: if before { crate::workgroup::Side::LeadingOrTop } else { crate::workgroup::Side::TrailingOrBottom },
+                    location: fraction,
+                };
+                (config, Some(parent), Some(settings))
+            }
+            SpawnStep::Tab { config, parent } => (config, Some(parent), None),
+        };
+        let Some(cfg) = w.session(&config_id) else { continue };
+        if !approved.allows(&cfg.command) {
+            continue;
+        }
+        let Some(position) = pos_ids.iter().position(|id| id == &config_id) else { continue };
+        let waiting = crate::workgroup::TmuxSkeleton::starts_waiting(cfg.mode);
+        let cmd = if waiting {
+            crate::tmux_persist::WG_WAITING_SCRIPT.to_string()
+        } else {
+            plan_cmd(&cfg.command)?.unwrap_or_default()
+        };
+        let script = crate::tmux_persist::wg_member_script(&cmd, dir, instance_id);
+        out.push(PlannedTmuxSpawn { config_id, parent_id, position, waiting, split, script });
+    }
+    Ok(Some(out))
+}
+
+fn dispatch_tmux_spawns_to(
+    t: &mut super::tmux_ui::TmuxGw,
+    leader_tpane: u32,
+    root_id: &str,
+    slot_size: (u32, u32),
+    instance_id: &str,
+    planned: Vec<PlannedTmuxSpawn>,
+) {
+    let Some((session_id, _)) = t.ctl.session else { return };
+    let leader_win = t.panes.get(&leader_tpane).map(|(_, win)| *win);
+    for item in planned {
+        let tag = crate::tmux_persist::WgPaneTag {
+            instance_id: instance_id.to_string(),
+            position: item.position,
+            waiting: item.waiting,
+        };
+        match item.parent_id {
+            None => {
+                let cmds = crate::tmux_persist::wg_create_parked_peer_commands(
+                    session_id,
+                    instance_id,
+                    item.position,
+                    slot_size.0,
+                    slot_size.1,
+                    &item.script,
+                    item.waiting,
+                );
+                t.ctl.spawn_workgroup_cmds(instance_id, &item.config_id, cmds, None, &mut t.gw);
+            }
+            Some(ref parent) if parent == root_id => {
+                if let Some(settings) = item.split {
+                    let cmds = crate::tmux_persist::wg_split_window_commands(
+                        leader_tpane,
+                        leader_win,
+                        &settings,
+                        &item.script,
+                        &tag,
+                    );
+                    let tag_on_create = leader_win.is_none().then_some(tag);
+                    t.ctl.spawn_workgroup_cmds(instance_id, &item.config_id, cmds, tag_on_create, &mut t.gw);
+                } else {
+                    let cmds = crate::tmux_persist::wg_new_window_commands(session_id, &item.script, &tag);
+                    t.ctl.spawn_workgroup_cmds(instance_id, &item.config_id, cmds, None, &mut t.gw);
+                }
+            }
+            Some(parent_config_id) => {
+                t.wg_pending_children.push(super::tmux_ui::PendingTmuxMember {
+                    instance_id: instance_id.to_string(),
+                    config_id: item.config_id,
+                    parent_config_id,
+                    position: item.position,
+                    waiting: item.waiting,
+                    split: item.split,
+                    script: item.script,
+                });
+            }
+        }
+    }
+}
+
+fn spawn_pending_tmux_children_in(
+    t: &mut super::tmux_ui::TmuxGw,
+    instance_id: &str,
+    parent_config_id: &str,
+    parent_tpane: u32,
+    live: bool,
+) {
+    if !live {
+        t.wg_pending_children.retain(|c| c.instance_id != instance_id);
+        return;
+    }
+    let mut ready = Vec::new();
+    let mut rest = Vec::new();
+    for item in std::mem::take(&mut t.wg_pending_children) {
+        if item.instance_id == instance_id && item.parent_config_id == parent_config_id {
+            ready.push(item);
+        } else {
+            rest.push(item);
+        }
+    }
+    t.wg_pending_children = rest;
+    let Some((session_id, _)) = t.ctl.session else { return };
+    let parent_win = t.panes.get(&parent_tpane).map(|(_, win)| *win);
+    for item in ready {
+        let tag = crate::tmux_persist::WgPaneTag {
+            instance_id: instance_id.to_string(),
+            position: item.position,
+            waiting: item.waiting,
+        };
+        if let Some(settings) = item.split {
+            let cmds = crate::tmux_persist::wg_split_window_commands(
+                parent_tpane,
+                parent_win,
+                &settings,
+                &item.script,
+                &tag,
+            );
+            let tag_on_create = parent_win.is_none().then_some(tag);
+            t.ctl.spawn_workgroup_cmds(instance_id, &item.config_id, cmds, tag_on_create, &mut t.gw);
+        } else {
+            let cmds = crate::tmux_persist::wg_new_window_commands(session_id, &item.script, &tag);
+            t.ctl.spawn_workgroup_cmds(instance_id, &item.config_id, cmds, None, &mut t.gw);
+        }
+    }
+}
+
+fn record_missing_adopt_panes(t: &mut super::tmux_ui::TmuxGw, adoption: &crate::tmux_persist::WgAdoption) {
+    for tpane in std::iter::once(adoption.leader_pane_id)
+        .chain(adoption.peer_pane_ids.values().copied())
+        .chain(adoption.member_pane_ids.iter().map(|(_, tp)| *tp))
+    {
+        if !t.panes.contains_key(&tpane) {
+            t.wg_pending_adopt_panes.insert(tpane);
+        }
+    }
+}
+
+fn apply_late_tmux_adoption(
+    t: &mut super::tmux_ui::TmuxGw,
+    inst: &mut Instance,
+    panes: &mut HashMap<PaneId, Pane>,
+    adoption: &crate::tmux_persist::WgAdoption,
+) {
+    for (cid, tpane) in &adoption.member_pane_ids {
+        if let Some(&(pid, _)) = t.panes.get(tpane) {
+            if !inst.non_peers.iter().any(|(_, p)| *p == pid) {
+                inst.non_peers.push((cid.clone(), pid));
+            }
+            if let Some(p) = panes.get_mut(&pid) {
+                p.workgroup = Some(inst.id.clone());
+            }
+        } else {
+            t.wg_pending_adopt_panes.insert(*tpane);
+        }
+    }
+    for (cid, tpane) in &adoption.peer_pane_ids {
+        if let Some(&(pid, _)) = t.panes.get(tpane) {
+            if let Some((_, slot)) = inst.peers.iter_mut().find(|(c, _)| c == cid) {
+                *slot = Some(pid);
+            }
+            if let Some(p) = panes.get_mut(&pid) {
+                p.workgroup = Some(inst.id.clone());
+            }
+        } else {
+            t.wg_pending_adopt_panes.insert(*tpane);
+        }
+    }
+}
+
+fn choose_tmux_workgroup_waits(
+    showing: Option<&scripts_alerts::Ask>,
+    queued: &std::collections::VecDeque<scripts_alerts::Ask>,
+    gw: PaneId,
+    instance_id: &str,
+) -> bool {
+    scripts_alerts::waits(showing, queued, |t| matches!(
+        t,
+        scripts_alerts::Then::ChooseTmuxWorkgroup { gw: qgw, instance: qinst, .. }
+            if *qgw == gw && qinst.instance_id == instance_id
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1676,6 +2258,8 @@ mod tests {
             browser_bindings: HashMap::new(),
             pending_variables: HashMap::new(),
             leader_conversation_id: None,
+            tmux_gateway: None,
+            tmux_ended_elsewhere: false,
             workgroup: w,
         }
     }
@@ -1909,6 +2493,8 @@ mod tests {
             browser_bindings: HashMap::new(),
             pending_variables: HashMap::new(),
             leader_conversation_id: None,
+            tmux_gateway: None,
+            tmux_ended_elsewhere: false,
             workgroup: w,
         }
     }
@@ -2023,5 +2609,234 @@ mod tests {
         let restart_fn = &src[src.find("pub(super) fn try_restart_remote_workgroup_member(").unwrap()..];
         let restart_fn = &restart_fn[..restart_fn.find("\n    }").unwrap()];
         assert!(restart_fn.contains("PeerLaunchRoute::FramerPane") && restart_fn.contains("PeerLaunchRoute::SshJumps"));
+    }
+
+    fn mk_session(id: &str, parent_id: Option<&str>, kind: crate::workgroup::Kind) -> crate::workgroup::SessionConfig {
+        crate::workgroup::SessionConfig {
+            unique_identifier: id.into(),
+            parent_id: parent_id.map(str::to_string),
+            kind,
+            profile_guid: None,
+            command: String::new(),
+            per_file_command: String::new(),
+            url_string: String::new(),
+            toolbar_items: Vec::new(),
+            display_name: String::new(),
+            mode: crate::workgroup::Mode::Regular,
+            peer_switch_shortcut: None,
+        }
+    }
+
+    #[test]
+    fn tmux_member_commands_report_errors_route_splits_and_skip_local_path() {
+        use crate::workgroup::{Kind, Orientation, Side, SplitSettings, Workgroup};
+
+        // 1. Remote binary missing from local PATH still plans safely; git & bad expressions error.
+        let plan_remote = |tpl: &str| {
+            super::plan_command_tmux_with(tpl, "main", &|p| {
+                let s = p.to_string_lossy();
+                (s == "git").then(|| std::path::PathBuf::from("/usr/bin/git"))
+            })
+        };
+        assert_eq!(plan_remote("remote-tool --base \\(gitBase)").unwrap().as_deref(), Some("remote-tool --base main"));
+        assert!(plan_remote("git diff \\(gitBase)").is_err());
+        assert!(plan_remote("remote-tool \\(badExpr)").is_err());
+
+        let plain_profile = |_: Option<&str>| run::MemberProfile::default();
+        let default_split = || SplitSettings { orientation: Orientation::Vertical, side: Side::TrailingOrBottom, location: 0.5 };
+        let mut s_bad = mk_session("S1", Some("R"), Kind::Split(default_split()));
+        s_bad.command = "git log".into();
+        let wg_bad = Workgroup {
+            unique_identifier: "wg-bad".into(),
+            name: "Bad".into(),
+            sessions: vec![
+                mk_session("R", None, Kind::Root),
+                s_bad,
+            ],
+        };
+        let approved_bad = run::Approved::of(&wg_bad, &plain_profile);
+        let err = super::plan_tmux_spawns_inner(&wg_bad, "wg-inst-1", Some("/tmp/repo"), &approved_bad, &|cmd| plan_remote(cmd));
+        assert!(err.is_err(), "command errors must be reported, not swallowed");
+
+        // 2. Nested split routes to its parent split once tmux creates S1's pane, and scripts export ITERM_WORKGROUP_ID.
+        let mut s1 = mk_session(
+            "S1",
+            Some("R"),
+            Kind::Split(SplitSettings { orientation: Orientation::Vertical, side: Side::TrailingOrBottom, location: 0.5 }),
+        );
+        s1.command = "remote-a --base \\(gitBase)".into();
+        let mut s2 = mk_session(
+            "S2",
+            Some("S1"),
+            Kind::Split(SplitSettings { orientation: Orientation::Horizontal, side: Side::LeadingOrTop, location: 0.25 }),
+        );
+        s2.command = "remote-b".into();
+        let wg_nested = Workgroup {
+            unique_identifier: "wg-nest".into(),
+            name: "Nested".into(),
+            sessions: vec![
+                mk_session("R", None, Kind::Root),
+                s1,
+                s2,
+            ],
+        };
+        let approved_ok = run::Approved::of(&wg_nested, &plain_profile);
+        let planned = super::plan_tmux_spawns_inner(&wg_nested, "wg-inst-9", Some("/tmp/dir"), &approved_ok, &|cmd| plan_remote(cmd))
+            .expect("ok")
+            .expect("plan");
+        assert!(planned.iter().all(|p| p.script.contains("export ITERM_WORKGROUP_ID='wg-inst-9'")));
+
+        let mut ctl = crate::tmux_controller::Controller::new(100);
+        let mut gw_init = crate::tmux_gateway::Gateway::new("\r");
+        ctl.version_known(Some(3.4), false, false, &mut gw_init);
+        ctl.session = Some((0, "main".into()));
+        let mut t = crate::app::tmux_ui::TmuxGw::new("\r", true, "c".into(), ctl, "d".into());
+        t.gw.enable_writes();
+        t.panes.insert(10, (100, 3)); // leader %10 in window @3
+        t.gw.take_writes();
+
+        super::dispatch_tmux_spawns_to(&mut t, 10, "R", (80, 24), "wg-inst-9", planned);
+        let first_out = String::from_utf8_lossy(&t.gw.take_writes()).to_string();
+        assert!(first_out.contains("split-window -P -F '#{pane_id}' -h -l 50% -t %10 "), "{first_out}");
+        assert!(first_out.contains("set -p -t @3 @iterm2_wg "), "{first_out}");
+        assert!(first_out.contains("select-pane -t %10"), "{first_out}");
+        assert!(!first_out.contains("-l 25%"), "nested S2 waits for S1 pane id: {first_out}");
+        assert_eq!(t.wg_pending_children.len(), 1);
+        assert_eq!(t.wg_pending_children[0].parent_config_id, "S1");
+
+        // Once tmux replies %42 for S1, S2 dispatches targeting %42 (NOT %10!).
+        super::spawn_pending_tmux_children_in(&mut t, "wg-inst-9", "S1", 42, true);
+        let child_out = String::from_utf8_lossy(&t.gw.take_writes()).to_string();
+        assert!(child_out.contains("split-window -P -F '#{pane_id}' -v -b -l 25% -t %42 "), "{child_out}");
+        assert!(child_out.contains("select-pane -t %42"), "{child_out}");
+        assert!(t.wg_pending_children.is_empty());
+    }
+
+    #[test]
+    fn late_tmux_member_and_peer_panes_link_after_opening() {
+        use crate::workgroup::{Kind, Orientation, Side, SplitSettings, Workgroup};
+        let wg = Workgroup {
+            unique_identifier: "wg-late".into(),
+            name: "Late".into(),
+            sessions: vec![
+                mk_session("R", None, Kind::Root),
+                mk_session("P1", Some("R"), Kind::Peer),
+                mk_session(
+                    "S1",
+                    Some("R"),
+                    Kind::Split(SplitSettings { orientation: Orientation::Vertical, side: Side::TrailingOrBottom, location: 0.5 }),
+                ),
+            ],
+        };
+        let mut t = crate::app::tmux_ui::TmuxGw::new(
+            "\r",
+            true,
+            "c".into(),
+            crate::tmux_controller::Controller::new(100),
+            "d".into(),
+        );
+        t.panes.insert(1, (101, 0)); // only leader %1 is open initially
+        let adoption = crate::tmux_persist::WgAdoption {
+            instance_id: "wg-inst-late".into(),
+            workgroup: wg.clone(),
+            git_base: "HEAD".into(),
+            leader_pane_id: 1,
+            member_pane_ids: [("S1".into(), 5)].into_iter().collect(),
+            peer_pane_ids: [("P1".into(), 6)].into_iter().collect(),
+            active_config_id: "R".into(),
+            nested_active_config_ids: Default::default(),
+            code_review_model: None,
+        };
+        super::record_missing_adopt_panes(&mut t, &adoption);
+        assert!(t.wg_pending_adopt_panes.contains(&5), "missing split pane tracked");
+        assert!(t.wg_pending_adopt_panes.contains(&6), "missing peer pane tracked");
+
+        let mut panes = HashMap::new();
+        panes.insert(101, crate::pane::Pane::idle(101, 80, 24));
+        panes.insert(105, crate::pane::Pane::idle(105, 80, 24));
+        panes.insert(106, crate::pane::Pane::idle(106, 80, 24));
+        let mut inst = Instance {
+            id: "wg-inst-late".into(),
+            workgroup: wg,
+            leader: 101,
+            peers: vec![("R".into(), Some(101)), ("P1".into(), None)],
+            active: "R".into(),
+            non_peers: Vec::new(),
+            git_base: "HEAD".into(),
+            code_review_model: String::new(),
+            provenance: String::new(),
+            leader_title: None,
+            group_before: None,
+            torn_down: false,
+            seq: 1,
+            usage: HashMap::new(),
+            approved: run::Approved::of(&Workgroup::new_empty("Late"), &|_| run::MemberProfile::default()),
+            git: None,
+            review: Default::default(),
+            browser_bindings: HashMap::new(),
+            pending_variables: HashMap::new(),
+            leader_conversation_id: None,
+            tmux_gateway: Some(1),
+            tmux_ended_elsewhere: false,
+        };
+
+        // Simulate tmux_pane registering %5 and %6 and removing them from wg_pending_adopt_panes.
+        t.panes.insert(5, (105, 0));
+        t.panes.insert(6, (106, 1));
+        assert!(t.wg_pending_adopt_panes.remove(&5));
+        assert!(t.wg_pending_adopt_panes.remove(&6));
+        super::apply_late_tmux_adoption(&mut t, &mut inst, &mut panes, &adoption);
+
+        assert_eq!(inst.non_peers, vec![("S1".into(), 105)]);
+        assert_eq!(inst.pane_of("P1"), Some(106));
+        assert_eq!(panes[&105].workgroup.as_deref(), Some("wg-inst-late"));
+        assert_eq!(panes[&106].workgroup.as_deref(), Some("wg-inst-late"));
+        assert!(t.wg_pending_adopt_panes.is_empty());
+    }
+
+    #[test]
+    fn choose_tmux_workgroup_does_not_stack_duplicate_dialogs() {
+        let mk_ask = |gw: PaneId, inst_id: &str| {
+            let inst = crate::tmux_persist::WgInstance {
+                instance_id: inst_id.into(),
+                record: crate::tmux_persist::WgInstanceRecord {
+                    version: 1,
+                    workgroup_id: "wg".into(),
+                    git_base: "HEAD".into(),
+                    skeleton: crate::workgroup::TmuxSkeleton::from_workgroup(&Workgroup::new_empty("WG")).unwrap(),
+                    code_review_model: None,
+                    unknown_fields: Default::default(),
+                },
+                pane_for_position: [(0, 1)].into_iter().collect(),
+                size_for_position: Default::default(),
+                peer_groups: Default::default(),
+                waiting_positions: Default::default(),
+                missing_positions: Default::default(),
+                parked_window_ids: Default::default(),
+                problems: Vec::new(),
+            };
+            super::scripts_alerts::ask(
+                "Choose a Workgroup",
+                "body",
+                &["A", "Leave as Ordinary Panes"],
+                None,
+                crate::warnings::Kind::Persistent,
+                super::scripts_alerts::Then::ChooseTmuxWorkgroup {
+                    gw,
+                    instance: Box::new(inst),
+                    candidates: Vec::new(),
+                    session_name: "main".into(),
+                },
+            )
+        };
+
+        let mut queued = std::collections::VecDeque::new();
+        assert!(!super::choose_tmux_workgroup_waits(None, &queued, 10, "inst-1"));
+        queued.push_back(mk_ask(10, "inst-1"));
+        assert!(super::choose_tmux_workgroup_waits(None, &queued, 10, "inst-1"), "already queued");
+        assert!(!super::choose_tmux_workgroup_waits(None, &queued, 10, "inst-2"), "different instance still asks");
+        assert!(!super::choose_tmux_workgroup_waits(None, &queued, 20, "inst-1"), "different gateway still asks");
+        let showing = mk_ask(10, "inst-1");
+        assert!(super::choose_tmux_workgroup_waits(Some(&showing), &std::collections::VecDeque::new(), 10, "inst-1"), "already showing");
     }
 }

@@ -98,6 +98,9 @@ pub fn detailed_format(version: f64) -> String {
     if version >= 2.4 {
         parts.push("#{pane-border-status}");
     }
+    if version >= 3.2 {
+        parts.push("#{@iterm2_wg_parked}");
+    }
     format!("\"{}\"", parts.join("\t"))
 }
 
@@ -113,6 +116,7 @@ pub struct Window {
     pub active: bool,
     pub visible_layout: Option<String>,
     pub border_status: Option<String>,
+    pub parked_tag: Option<String>,
 }
 
 impl Window {
@@ -158,6 +162,7 @@ pub fn parse_windows(reply: &str, version: f64, tab_bug: bool) -> Vec<Window> {
                 active: f[7] == "1",
                 visible_layout: (fields > 8).then(|| f[8].to_string()),
                 border_status: (fields > 9).then(|| f[9].to_string()),
+                parked_tag: f.get(10).filter(|s| !s.is_empty()).map(|s| s.to_string()),
             })
         })
         .collect()
@@ -418,9 +423,10 @@ mod tests {
     #[test]
     fn open_list_follows_iterm2() {
         let f = detailed_format(3.4);
-        assert_eq!(f, "\"#{session_name}\t#{window_id}\t#{window_name}\t#{window_width}\t#{window_height}\t#{window_layout}\t#{window_flags}\t#{?window_active,1,0}\t#{window_visible_layout}\t#{pane-border-status}\"");
+        assert_eq!(f, "\"#{session_name}\t#{window_id}\t#{window_name}\t#{window_width}\t#{window_height}\t#{window_layout}\t#{window_flags}\t#{?window_active,1,0}\t#{window_visible_layout}\t#{pane-border-status}\t#{@iterm2_wg_parked}\"");
         assert!(!detailed_format(2.1).contains("visible_layout"));
         assert!(detailed_format(2.3).contains("visible_layout") && !detailed_format(2.3).contains("border"));
+        assert!(!detailed_format(3.1).contains("@iterm2_wg_parked"));
         let l = open_list(3, 1, 30, &f);
         assert_eq!(l[0], "show -v -q -t $3 @iterm2_id");
         assert_eq!(l[1], "refresh-client -C 2,30", "at least 2x2");

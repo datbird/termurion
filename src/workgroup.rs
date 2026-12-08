@@ -1113,6 +1113,252 @@ impl Model {
     }
 }
 
+// --- tmux Integration workgroup skeleton & version gate (`TmuxWorkgroupState`, `06ceda8db`) ---
+
+pub const TMUX_MIN_VERSION: f64 = 3.2;
+pub const CANNOT_ENTER_HEADING: &str = "Can\u{2019}t Enter Workgroup";
+pub const TMUX_TOO_OLD_TEXT: &str = "Workgroups in a tmux Integration session need tmux 3.2 or later. Update tmux, or enter the workgroup in a session that isn\u{2019}t using tmux Integration.";
+
+/// Workgroups in a tmux Integration tab keep their state on the tmux server and require tmux 3.2+.
+pub fn tmux_version_allows_workgroup(version: Option<f64>) -> bool {
+    version.is_some_and(|v| v >= TMUX_MIN_VERSION)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TmuxKind {
+    Root,
+    Peer,
+    Split,
+    Tab,
+}
+
+impl From<&Kind> for TmuxKind {
+    fn from(k: &Kind) -> Self {
+        match k {
+            Kind::Root => TmuxKind::Root,
+            Kind::Peer => TmuxKind::Peer,
+            Kind::Split(_) => TmuxKind::Split,
+            Kind::Tab => TmuxKind::Tab,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TmuxMode {
+    #[serde(rename = "regular")]
+    Regular,
+    #[serde(rename = "codeReview")]
+    CodeReview,
+    #[serde(rename = "diff")]
+    Diff,
+}
+
+impl From<Mode> for TmuxMode {
+    fn from(m: Mode) -> Self {
+        match m {
+            Mode::Regular => TmuxMode::Regular,
+            Mode::CodeReview => TmuxMode::CodeReview,
+            Mode::Diff => TmuxMode::Diff,
+        }
+    }
+}
+
+impl From<TmuxMode> for Mode {
+    fn from(m: TmuxMode) -> Self {
+        match m {
+            TmuxMode::Regular => Mode::Regular,
+            TmuxMode::CodeReview => Mode::CodeReview,
+            TmuxMode::Diff => Mode::Diff,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TmuxNode {
+    #[serde(rename = "k")]
+    pub kind: TmuxKind,
+    #[serde(rename = "m")]
+    pub mode: TmuxMode,
+    #[serde(rename = "c", default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<TmuxNode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TmuxPeerGroupShape {
+    pub host: usize,
+    pub members: Vec<usize>,
+}
+
+/// A workgroup's shape stored on the tmux server (`TmuxWorkgroupState.Skeleton`).
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(transparent)]
+pub struct TmuxSkeleton {
+    root: TmuxNode,
+}
+
+impl<'de> serde::Deserialize<'de> for TmuxSkeleton {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let root = TmuxNode::deserialize(deserializer)?;
+        TmuxSkeleton::new(root).ok_or_else(|| serde::de::Error::custom("Invalid workgroup skeleton"))
+    }
+}
+
+impl TmuxSkeleton {
+    pub const MAX_DEPTH: usize = 16;
+    pub const MAX_NODE_COUNT: usize = 128;
+
+    pub fn new(root: TmuxNode) -> Option<Self> {
+        let s = TmuxSkeleton { root };
+        s.is_valid().then_some(s)
+    }
+
+    pub fn root(&self) -> &TmuxNode {
+        &self.root
+    }
+
+    pub fn from_workgroup(w: &Workgroup) -> Option<Self> {
+        let (root, _) = Self::walk(w)?;
+        Self::new(root)
+    }
+
+    pub fn config_ids_by_position(w: &Workgroup) -> Option<Vec<String>> {
+        let (root, ids) = Self::walk(w)?;
+        Self::new(root)?;
+        Some(ids)
+    }
+
+    pub fn nodes(&self) -> Vec<&TmuxNode> {
+        fn visit<'a>(n: &'a TmuxNode, out: &mut Vec<&'a TmuxNode>) {
+            out.push(n);
+            for c in &n.children {
+                visit(c, out);
+            }
+        }
+        let mut out = Vec::new();
+        visit(&self.root, &mut out);
+        out
+    }
+
+    pub fn peer_groups(&self) -> Vec<TmuxPeerGroupShape> {
+        fn visit(n: &TmuxNode, next: &mut usize, out: &mut Vec<TmuxPeerGroupShape>) {
+            let pos = *next;
+            *next += 1;
+            let mut peers = Vec::new();
+            for c in &n.children {
+                if c.kind == TmuxKind::Peer {
+                    peers.push(*next);
+                }
+                visit(c, next, out);
+            }
+            if !peers.is_empty() {
+                let mut members = Vec::with_capacity(1 + peers.len());
+                members.push(pos);
+                members.extend(peers);
+                out.push(TmuxPeerGroupShape { host: pos, members });
+            }
+        }
+        let mut out = Vec::new();
+        let mut next = 0;
+        visit(&self.root, &mut next, &mut out);
+        out.sort_by_key(|g| g.host);
+        out
+    }
+
+    pub fn starts_waiting(mode: Mode) -> bool {
+        matches!(mode, Mode::CodeReview | Mode::Diff)
+    }
+
+    fn is_valid(&self) -> bool {
+        fn valid(n: &TmuxNode, depth: usize, is_top: bool, count: &mut usize) -> bool {
+            *count += 1;
+            if depth > TmuxSkeleton::MAX_DEPTH
+                || *count > TmuxSkeleton::MAX_NODE_COUNT
+                || (n.kind == TmuxKind::Root) != is_top
+                || (n.kind == TmuxKind::Peer && n.children.iter().any(|c| c.kind == TmuxKind::Peer))
+            {
+                return false;
+            }
+            n.children.iter().all(|c| valid(c, depth + 1, false, count))
+        }
+        let mut count = 0;
+        valid(&self.root, 1, true, &mut count)
+    }
+
+    fn walk(w: &Workgroup) -> Option<(TmuxNode, Vec<String>)> {
+        let sessions = &w.sessions;
+        if sessions.len() > Self::MAX_NODE_COUNT {
+            return None;
+        }
+        let unique: HashSet<&str> = sessions.iter().map(|s| s.unique_identifier.as_str()).collect();
+        if unique.len() != sessions.len() {
+            return None;
+        }
+        let tops: Vec<&SessionConfig> = sessions.iter().filter(|s| s.parent_id.is_none()).collect();
+        let [top] = tops.as_slice() else {
+            return None;
+        };
+        let mut by_parent: BTreeMap<&str, Vec<&SessionConfig>> = BTreeMap::new();
+        for s in sessions {
+            if let Some(pid) = s.parent_id.as_deref() {
+                by_parent.entry(pid).or_default().push(s);
+            }
+        }
+        fn build(
+            cfg: &SessionConfig,
+            depth: usize,
+            by_parent: &BTreeMap<&str, Vec<&SessionConfig>>,
+            ids: &mut Vec<String>,
+        ) -> Option<TmuxNode> {
+            if depth > TmuxSkeleton::MAX_DEPTH {
+                return None;
+            }
+            ids.push(cfg.unique_identifier.clone());
+            let mut children = Vec::new();
+            if let Some(kids) = by_parent.get(cfg.unique_identifier.as_str()) {
+                for k in kids {
+                    children.push(build(k, depth + 1, by_parent, ids)?);
+                }
+            }
+            Some(TmuxNode { kind: TmuxKind::from(&cfg.kind), mode: TmuxMode::from(cfg.mode), children })
+        }
+        let mut ids = Vec::new();
+        let root = build(top, 1, &by_parent, &mut ids)?;
+        (ids.len() == sessions.len()).then_some((root, ids))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum TmuxMatch {
+    Unique(Workgroup),
+    Ambiguous(Vec<Workgroup>),
+    NoMatch,
+}
+
+/// Matching a tmux server-stored skeleton against local workgroups (`TmuxWorkgroupState.match`).
+pub struct TmuxWorkgroup;
+
+impl TmuxWorkgroup {
+    pub fn match_skeleton(skeleton: &TmuxSkeleton, hint_workgroup_id: &str, workgroups: &[Workgroup]) -> TmuxMatch {
+        let candidates: Vec<Workgroup> = workgroups
+            .iter()
+            .filter(|w| TmuxSkeleton::from_workgroup(w).as_ref() == Some(skeleton))
+            .cloned()
+            .collect();
+        if candidates.len() == 1 {
+            return TmuxMatch::Unique(candidates.into_iter().next().unwrap());
+        }
+        if let Some(same) = candidates.iter().find(|w| w.unique_identifier == hint_workgroup_id) {
+            return TmuxMatch::Unique(same.clone());
+        }
+        if candidates.is_empty() {
+            TmuxMatch::NoMatch
+        } else {
+            TmuxMatch::Ambiguous(candidates)
+        }
+    }
+}
+
 /// A piece of a workgroup browser URL template (`WorkgroupBrowserURLBinding.Template.Piece`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UrlPiece {
@@ -2248,5 +2494,39 @@ mod tests {
         assert!(!resolved_profile_is_browser(&s, lookup, true));
         s.profile_guid = Some("missing".into());
         assert!(resolved_profile_is_browser(&s, lookup, true));
+    }
+
+    #[test]
+    fn older_than_3_2_is_refused_with_iterm2s_text() {
+        assert_eq!(CANNOT_ENTER_HEADING, "Can\u{2019}t Enter Workgroup");
+        assert_eq!(
+            TMUX_TOO_OLD_TEXT,
+            "Workgroups in a tmux Integration session need tmux 3.2 or later. Update tmux, or enter the workgroup in a session that isn\u{2019}t using tmux Integration."
+        );
+        assert!(!tmux_version_allows_workgroup(None));
+        assert!(!tmux_version_allows_workgroup(Some(3.1)));
+        assert!(tmux_version_allows_workgroup(Some(3.2)));
+        assert!(tmux_version_allows_workgroup(Some(3.4)));
+
+        let w = presets::coding_agent_plus_diff();
+        assert_eq!(
+            crate::workgroup_run::disposition_tmux(Some(&w), None, false, true),
+            crate::workgroup_run::Disposition::Refused(crate::workgroup_run::Refusal::TmuxTooOld)
+        );
+        assert_eq!(crate::workgroup_run::Refusal::TmuxTooOld.explanation(), Some(TMUX_TOO_OLD_TEXT));
+        assert!(!crate::workgroup_run::can_enter_from_ui(false, &crate::workgroup_run::Disposition::Refused(crate::workgroup_run::Refusal::TmuxTooOld)));
+
+        let entries = crate::workgroup_run::menu_entries_with_tmux(&[w.clone()], None, true, false, true);
+        assert_eq!(entries.len(), 1);
+        assert!(!entries[0].enabled, "Workgroups menu disables entries when tmux < 3.2");
+
+        assert_eq!(
+            crate::workgroup_run::disposition_tmux(Some(&w), None, false, false),
+            crate::workgroup_run::Disposition::Proceed { exit_first: None }
+        );
+
+        let skel = TmuxSkeleton::from_workgroup(&w).expect("valid skeleton");
+        assert_eq!(skel.nodes().len(), w.sessions.len());
+        assert_eq!(TmuxWorkgroup::match_skeleton(&skel, &w.unique_identifier, &[w.clone()]), TmuxMatch::Unique(w));
     }
 }
