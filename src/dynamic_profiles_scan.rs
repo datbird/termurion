@@ -60,13 +60,17 @@ pub fn stop_all() {
 }
 
 fn stop_running(which: &dyn Fn(&Arc<Shared>) -> bool) {
-    // Read through a poison: a panic elsewhere must not leave the teardown stopping nothing.
-    let gone = {
-        let mut r = RUNNING.lock().unwrap_or_else(|e| e.into_inner());
+    stop_in(&RUNNING, which);
+}
+
+/// `stop_running` on a given list (tests use their own).
+fn stop_in(list: &CheckedMutex<Vec<Arc<Shared>>>, which: &dyn Fn(&Arc<Shared>) -> bool) {
+    let mut gone = Vec::new();
+    if let Ok(mut r) = list.lock() {
         let (stop, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *r).into_iter().partition(|s| which(s));
         *r = keep;
-        stop
-    };
+        gone = stop;
+    }
     for s in gone {
         s.stop();
     }
@@ -91,7 +95,9 @@ impl Scanner {
             notify();
             return Scanner { folder, shared, worker: None };
         }
-        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).push(shared.clone());
+        if let Ok(mut r) = RUNNING.lock() {
+            r.push(shared.clone());
+        }
         let (f, sh) = (folder.clone(), shared.clone());
         let worker = std::thread::spawn(move || run(f, latency, notify, sh));
         Scanner { folder, shared, worker: Some(worker) }
@@ -110,7 +116,9 @@ impl Scanner {
 impl Drop for Scanner {
     fn drop(&mut self) {
         self.shared.stop();
-        RUNNING.lock().unwrap_or_else(|e| e.into_inner()).retain(|s| !Arc::ptr_eq(s, &self.shared));
+        if let Ok(mut r) = RUNNING.lock() {
+            r.retain(|s| !Arc::ptr_eq(s, &self.shared));
+        }
     }
 }
 
@@ -180,13 +188,15 @@ mod tests {
     use std::time::{Duration, Instant};
 
     /// `stop_running` asks `which` under the list's lock; a `which` that took it again panics with
-    /// the lock's name in tests instead of hanging the teardown. The poison it leaves is read
-    /// through, so the other tests' watches go on.
+    /// the lock's name in tests instead of hanging the teardown. A list of its own, so the
+    /// process's list is never poisoned.
     #[test]
     #[should_panic(expected = "the lock dynamic_profiles running is taken twice on one thread")]
     fn the_watch_list_lock_is_checked() {
-        let _a = RUNNING.lock();
-        let _b = RUNNING.lock();
+        let list = CheckedMutex::new(crate::lock_order::PROFILE_WATCHES, Vec::new());
+        let wake = Wake(unsafe { CreateEventW(std::ptr::null(), 0, 0, std::ptr::null()) });
+        list.lock().unwrap().push(Arc::new(Shared { reload: AtomicBool::new(false), stop: AtomicBool::new(false), wake }));
+        stop_in(&list, &|_| list.lock().is_ok());
     }
 
     fn wait_for_reload(s: &Scanner, within: Duration) -> bool {

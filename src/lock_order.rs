@@ -7,7 +7,8 @@
 //! out first (`let list = std::mem::take(&mut *m.lock()); for x in list`).
 //!
 //! Locks that must call out while held are `lock_check::CheckedMutex`: in debug and test builds a
-//! second take on one thread panics with the lock's name, and so does a take out of `ORDER`.
+//! second take on one thread panics with the lock's name, and so does a take out of `ORDER` or a
+//! take of a second lock of the same name (two slots, two mailboxes) on one thread.
 //!
 //! Where two locks nest, the outer one comes first in `ORDER`. The pairs that nest today:
 //!
@@ -57,6 +58,8 @@ pub const KEYS_EXEMPT_MAP: &str = "keys exempt map";
 pub const PTY_BUDGET: &str = "pty_budget state";
 /// Windows: the consoles another thread is waiting to attach to.
 pub const CONSOLE_WANTED: &str = "pty console wanted";
+/// The update check's running curl, held across its end.
+pub const UPDATE_RUNNING: &str = "update_run running";
 /// The running Dynamic Profiles watches.
 pub const PROFILE_WATCHES: &str = "dynamic_profiles running";
 /// `parse_thread`: the thread a pane's notify reaches while it is adopted.
@@ -65,7 +68,7 @@ pub const PARSE_WAKER: &str = "parse_thread waker";
 pub const PARSE_QUEUE: &str = "parse_thread queue";
 
 /// Every named lock, outer first: a thread holding one may take only those after it.
-pub const ORDER: [&str; 16] = [
+pub const ORDER: [&str; 17] = [
     HOST_WATCHING,
     HOST_SLOT,
     HOST_SESSIONS,
@@ -80,6 +83,7 @@ pub const ORDER: [&str; 16] = [
     PTY_BUDGET,
     CONSOLE_WANTED,
     PROFILE_WATCHES,
+    UPDATE_RUNNING,
     PARSE_WAKER,
     PARSE_QUEUE,
 ];

@@ -9,6 +9,7 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::lock_check::CheckedMutex;
 use crate::platform::pty::Notify;
 use crate::update::{self, Fetch, Fetched};
 
@@ -31,7 +32,7 @@ pub(crate) trait Ender: Send + Sync {
 
 /// The running curl's ender, so quitting or cancelling can end it, and the cancel count a request
 /// started under (a cancel between the two ends the request).
-static RUNNING: Mutex<Option<Arc<dyn Ender>>> = Mutex::new(None);
+static RUNNING: CheckedMutex<Option<Arc<dyn Ender>>> = CheckedMutex::new(crate::lock_order::UPDATE_RUNNING, None);
 static CANCELS: AtomicU64 = AtomicU64::new(0);
 
 /// Ends the running request, if any: Cancel, and the process teardown. Twice is safe.
@@ -40,11 +41,11 @@ pub fn cancel_running() {
     end_running(&RUNNING);
 }
 
-/// Ends the ender in `slot` with the lock released: ending runs the OS's code, and the watch of the
-/// run takes the lock to unregister it.
-fn end_running(slot: &Mutex<Option<Arc<dyn Ender>>>) {
-    let ender = slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Some(ender) = ender {
+/// Ends the ender in `slot`. The lock spans `end`: `finish` unregisters under it before it reaps
+/// curl, so an end never signals a group id that is free again (checked: an `end` that took the
+/// lock panics in tests).
+fn end_running(slot: &CheckedMutex<Option<Arc<dyn Ender>>>) {
+    if let Some(ender) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         ender.end();
     }
 }
@@ -472,25 +473,66 @@ mod tests {
         assert!(teardown.contains("update_fetch::cancel_running"), "quitting ends a running check");
     }
 
-    /// An ender that clears the slot as it ends (the watch unregisters the run meanwhile) runs with
-    /// the slot unlocked. It hung when the lock was held over `end`.
+    /// An ender that counts its ends and takes a while, so a cancel can be caught inside it.
+    struct Slow {
+        ends: AtomicUsize,
+        inside: AtomicBool,
+        done: AtomicBool,
+    }
+
+    impl Ender for Slow {
+        fn exited(&self, _: &mut Child) -> std::io::Result<bool> {
+            Ok(true)
+        }
+        fn end(&self) {
+            self.ends.fetch_add(1, Ordering::SeqCst);
+            self.inside.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(150));
+            self.done.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn slow() -> Arc<Slow> {
+        Arc::new(Slow { ends: AtomicUsize::new(0), inside: AtomicBool::new(false), done: AtomicBool::new(false) })
+    }
+
+    /// A cancel holds the run until its `end` returns: `finish` unregisters (and then reaps) only
+    /// after it, so an end never reaches a group id that is free again. A cancel after the
+    /// unregister ends nothing.
     #[test]
-    fn ending_the_run_leaves_its_slot_unlocked() {
-        struct Clears(&'static Mutex<Option<Arc<dyn Ender>>>, AtomicUsize);
-        impl Ender for Clears {
+    fn a_cancel_after_the_unregister_never_ends() {
+        let slot = Arc::new(CheckedMutex::new(crate::lock_order::UPDATE_RUNNING, None::<Arc<dyn Ender>>));
+        let e = slow();
+        *slot.lock().unwrap() = Some(e.clone() as Arc<dyn Ender>);
+        let (s2, e2) = (slot.clone(), e.clone());
+        let cancel = std::thread::spawn(move || end_running(&s2));
+        while !e2.inside.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // `finish` unregisters: it waits for the end in flight.
+        *slot.lock().unwrap() = None;
+        assert!(e.done.load(Ordering::SeqCst), "the run was unregistered while its end was still running");
+        cancel.join().unwrap();
+        end_running(&slot);
+        assert_eq!(e.ends.load(Ordering::SeqCst), 1, "a cancel after the unregister ended nothing");
+    }
+
+    /// An `end` that took the run's lock (it is held across `end`) panics in tests instead of
+    /// hanging the cancel.
+    #[test]
+    #[should_panic(expected = "the lock update_run running is taken twice on one thread")]
+    fn an_end_that_takes_the_run_lock_panics() {
+        struct Takes(Arc<CheckedMutex<Option<Arc<dyn Ender>>>>);
+        impl Ender for Takes {
             fn exited(&self, _: &mut Child) -> std::io::Result<bool> {
                 Ok(true)
             }
             fn end(&self) {
-                self.1.fetch_add(1, Ordering::SeqCst);
-                *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                drop(self.0.lock());
             }
         }
-        static SLOT: Mutex<Option<Arc<dyn Ender>>> = Mutex::new(None);
-        let e = Arc::new(Clears(&SLOT, AtomicUsize::new(0)));
-        *SLOT.lock().unwrap() = Some(e.clone() as Arc<dyn Ender>);
-        end_running(&SLOT);
-        assert_eq!(e.1.load(Ordering::SeqCst), 1);
-        assert!(SLOT.lock().unwrap().is_none());
+        let slot = Arc::new(CheckedMutex::new(crate::lock_order::UPDATE_RUNNING, None::<Arc<dyn Ender>>));
+        *slot.lock().unwrap() = Some(Arc::new(Takes(slot.clone())) as Arc<dyn Ender>);
+        end_running(&slot);
     }
 }

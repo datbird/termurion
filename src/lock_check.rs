@@ -138,6 +138,10 @@ mod held {
                 drop(h);
                 panic!("the lock {name} is taken twice on one thread: drop the first guard before taking the second");
             }
+            if h.iter().any(|(_, n)| *n == name) {
+                drop(h);
+                panic!("the lock {name} is taken while another {name} is held: two of one kind never nest");
+            }
             let after = h.iter().find(|(_, n)| rank(n).zip(rank(name)).is_some_and(|(a, b)| a > b)).map(|(_, n)| *n);
             if let Some(outer) = after {
                 drop(h);
@@ -177,6 +181,15 @@ mod tests {
         let slot = CheckedMutex::new(crate::lock_order::HOST_SLOT, ());
         let _m = mail.lock().unwrap();
         let _s = slot.lock().unwrap();
+    }
+
+    #[test]
+    #[should_panic(expected = "the lock host_client slot is taken while another host_client slot is held")]
+    fn two_locks_of_one_kind_never_nest() {
+        let a = CheckedMutex::new(crate::lock_order::HOST_SLOT, ());
+        let b = CheckedMutex::new(crate::lock_order::HOST_SLOT, ());
+        let _a = a.lock().unwrap();
+        let _b = b.lock().unwrap();
     }
 
     #[test]

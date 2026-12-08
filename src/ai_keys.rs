@@ -319,12 +319,27 @@ mod tests {
     use std::collections::VecDeque;
 
     /// The cache is held while the system's store is asked; a store that read the cache again
-    /// panics with the lock's name in tests instead of hanging.
+    /// panics with the lock's name in tests instead of hanging. A cache of its own, so the app's
+    /// shared one is never poisoned.
     #[test]
     #[should_panic(expected = "the lock ai_keys cache is taken twice on one thread")]
     fn the_key_cache_lock_is_checked() {
-        let _a = cache();
-        let _b = cache();
+        struct ReadsTheCache<'a>(&'a CheckedMutex<Keys>);
+        impl KeyStore for ReadsTheCache<'_> {
+            fn read(&mut self, _: &str) -> Result<Option<Secret>, String> {
+                drop(self.0.lock());
+                Ok(None)
+            }
+            fn write(&mut self, _: &str, _: &str, _: &Secret) -> Result<(), String> {
+                Ok(())
+            }
+            fn delete(&mut self, _: &str) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let keys = CheckedMutex::new(crate::lock_order::AI_KEYS, Keys::default());
+        let mut store = ReadsTheCache(&keys);
+        keys.lock().unwrap().is_set(Vendor::OpenAI, &mut store);
     }
 
     /// A map of target to key, a log of (op, target, user) that never holds key text, and
