@@ -203,6 +203,9 @@ define_class!(
             NSRectFill(dirty_rect);
 
             let Some(mtm) = MainThreadMarker::new() else { return };
+            if dirty_rect.size.height <= 0.0 || dirty_rect.size.width <= 0.0 {
+                return;
+            }
             let ivars = self.ivars();
             let cache = ivars.cache.borrow().clone();
             if cache.layout.pages.is_empty() {
@@ -230,12 +233,12 @@ define_class!(
 
             for (page_idx, range) in cache.layout.pages.iter().enumerate() {
                 let page_y = page_idx as f64 * cache.page_h;
-                if page_y + cache.page_h < dirty_top || page_y > dirty_bottom {
+                if page_y + cache.page_h <= dirty_top || page_y >= dirty_bottom {
                     continue;
                 }
                 for (line_idx, row) in ivars.rows[range.clone()].iter().enumerate() {
                     let y = page_y + line_idx as f64 * row_h;
-                    if y + row_h < dirty_top || y > dirty_bottom {
+                    if y + row_h <= dirty_top || y >= dirty_bottom {
                         continue;
                     }
                     let mut col = 0usize;
@@ -443,10 +446,12 @@ pub fn print(_owner: isize, setup: &mut Setup, title: &str, rows: &mut [Row], bl
         panel.addAccessoryController(&accessory);
     }
     let printed = op.runOperation();
-    setup.sync_from_ns(&op.printInfo());
-    *black_and_white = bw.get();
-    if printed && *black_and_white {
-        crate::print::black_and_white(rows);
+    if printed {
+        setup.sync_from_ns(&op.printInfo());
+        *black_and_white = bw.get();
+        if *black_and_white {
+            crate::print::black_and_white(rows);
+        }
     }
     Ok(printed)
 }

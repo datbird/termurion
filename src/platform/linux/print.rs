@@ -31,6 +31,7 @@ const PORTAL_REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
 const LP_PATHS: [&str; 2] = ["/usr/bin/lp", "/bin/lp"];
 const LP_TIMEOUT: Duration = Duration::from_secs(30);
 const BUS_CALL_TIMEOUT: Duration = Duration::from_secs(5);
+const PORTAL_WAIT_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_TITLE_LEN: usize = 128;
 
 static HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -61,28 +62,42 @@ impl Default for Setup {
     }
 }
 
+fn finite_pos(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v > 0.0 { v } else { fallback }
+}
+
+fn finite_nonneg(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() && v >= 0.0 { v } else { fallback }
+}
+
 impl Setup {
     /// Page `(width, height)` in points after applying `landscape`.
     pub fn effective_size(&self) -> (f32, f32) {
-        let w = self.width_pt.max(1.0);
-        let h = self.height_pt.max(1.0);
+        let w = finite_pos(self.width_pt, LETTER_WIDTH_PT).max(1.0);
+        let h = finite_pos(self.height_pt, LETTER_HEIGHT_PT).max(1.0);
         if self.landscape { (h, w) } else { (w, h) }
     }
 
     /// Printable `(width, height)` in points after subtracting margins.
     pub fn printable_size(&self) -> (f32, f32) {
         let (w, h) = self.effective_size();
-        ((w - self.left.max(0.0) - self.right.max(0.0)).max(1.0), (h - self.top.max(0.0) - self.bottom.max(0.0)).max(1.0))
+        let left = finite_nonneg(self.left, DEFAULT_MARGIN_PT);
+        let right = finite_nonneg(self.right, DEFAULT_MARGIN_PT);
+        let top = finite_nonneg(self.top, DEFAULT_MARGIN_PT);
+        let bottom = finite_nonneg(self.bottom, DEFAULT_MARGIN_PT);
+        ((w - left - right).max(1.0), (h - top - bottom).max(1.0))
     }
 
     fn to_portal_page_setup(&self) -> HashMap<&'static str, Value<'static>> {
         let mut m = HashMap::new();
-        m.insert("Width", Value::from(f64::from(self.width_pt) / PT_PER_MM));
-        m.insert("Height", Value::from(f64::from(self.height_pt) / PT_PER_MM));
-        m.insert("MarginLeft", Value::from(f64::from(self.left) / PT_PER_MM));
-        m.insert("MarginRight", Value::from(f64::from(self.right) / PT_PER_MM));
-        m.insert("MarginTop", Value::from(f64::from(self.top) / PT_PER_MM));
-        m.insert("MarginBottom", Value::from(f64::from(self.bottom) / PT_PER_MM));
+        let w = finite_pos(self.width_pt, LETTER_WIDTH_PT);
+        let h = finite_pos(self.height_pt, LETTER_HEIGHT_PT);
+        m.insert("Width", Value::from(f64::from(w) / PT_PER_MM));
+        m.insert("Height", Value::from(f64::from(h) / PT_PER_MM));
+        m.insert("MarginLeft", Value::from(f64::from(finite_nonneg(self.left, DEFAULT_MARGIN_PT)) / PT_PER_MM));
+        m.insert("MarginRight", Value::from(f64::from(finite_nonneg(self.right, DEFAULT_MARGIN_PT)) / PT_PER_MM));
+        m.insert("MarginTop", Value::from(f64::from(finite_nonneg(self.top, DEFAULT_MARGIN_PT)) / PT_PER_MM));
+        m.insert("MarginBottom", Value::from(f64::from(finite_nonneg(self.bottom, DEFAULT_MARGIN_PT)) / PT_PER_MM));
         m.insert("Orientation", Value::from(if self.landscape { "landscape" } else { "portrait" }));
         m
     }
@@ -90,11 +105,11 @@ impl Setup {
     fn update_from_portal(&mut self, map: &HashMap<String, OwnedValue>) {
         let read_mm = |key: &str| -> Option<f32> {
             let v = map.get(key)?;
-            f64::try_from(v).ok().filter(|n| n.is_finite() && *n > 0.0).map(|mm| (mm * PT_PER_MM) as f32)
+            f64::try_from(v).ok().map(|mm| (mm * PT_PER_MM) as f32).filter(|pt| pt.is_finite() && *pt > 0.0)
         };
         let read_margin_mm = |key: &str| -> Option<f32> {
             let v = map.get(key)?;
-            f64::try_from(v).ok().filter(|n| n.is_finite() && *n >= 0.0).map(|mm| (mm * PT_PER_MM) as f32)
+            f64::try_from(v).ok().map(|mm| (mm * PT_PER_MM) as f32).filter(|pt| pt.is_finite() && *pt >= 0.0)
         };
         if let Some(orient) = map.get("Orientation").and_then(|v| <&str>::try_from(v).ok()) {
             self.landscape = orient.contains("landscape");
@@ -200,14 +215,14 @@ fn rgb_components(c: alacritty_terminal::vte::ansi::Rgb) -> (f32, f32, f32) {
 pub fn render_pdf(title: &str, rows: &[Row], cols: usize, size_pt: f32, setup: &Setup) -> Vec<u8> {
     let (page_w, page_h) = setup.effective_size();
     let avail = setup.printable_size();
-    let base_pt = size_pt.max(1.0);
+    let base_pt = finite_pos(size_pt, 12.0).max(1.0);
     let base_cell = (0.6 * base_pt, 1.2 * base_pt);
     let layout = crate::print::layout(rows.len(), cols.max(1), base_cell, avail);
     let font_size = (base_pt * layout.scale).max(0.5);
     let cell_w = 0.6 * font_size;
     let row_h = 1.2 * font_size;
-    let left_margin = setup.left.max(0.0);
-    let top_margin = setup.top.max(0.0);
+    let left_margin = finite_nonneg(setup.left, DEFAULT_MARGIN_PT);
+    let top_margin = finite_nonneg(setup.top, DEFAULT_MARGIN_PT);
 
     let pages: Vec<std::ops::Range<usize>> = if layout.pages.is_empty() { vec![0..0] } else { layout.pages };
     let num_pages = pages.len();
@@ -326,13 +341,13 @@ pub fn sanitize_title(title: &str) -> String {
         .chars()
         .filter(|c| !c.is_control())
         .collect::<String>()
-        .trim()
-        .trim_start_matches('-')
-        .trim()
+        .trim_start_matches(|c: char| c == '-' || c.is_whitespace())
+        .trim_end()
         .chars()
         .take(MAX_TITLE_LEN)
         .collect();
-    if cleaned.is_empty() { "Termurion".to_string() } else { cleaned }
+    let cleaned = cleaned.trim_end();
+    if cleaned.is_empty() { "Termurion".to_string() } else { cleaned.to_string() }
 }
 
 /// Builds the argument vector for `/usr/bin/lp`.
@@ -429,34 +444,143 @@ fn portal_session() -> Option<(Connection, String)> {
     Some((conn, owner))
 }
 
-fn subscribe_portal_response(conn: &Connection, owner: &str) -> zbus::Result<MessageIterator> {
-    let rule = MatchRule::builder()
+fn predicted_request_path(unique_name: &str, handle_token: &str) -> String {
+    let sender = unique_name.trim_start_matches(':').replace('.', "_");
+    format!("/org/freedesktop/portal/desktop/request/{sender}/{handle_token}")
+}
+
+fn is_portal_lost(msg: &zbus::Message, expected_owner: &str) -> bool {
+    let hdr = msg.header();
+    if hdr.message_type() != Type::Signal
+        || hdr.sender().map(|s| s.as_str()) != Some("org.freedesktop.DBus")
+        || hdr.interface().map(|i| i.as_str()) != Some("org.freedesktop.DBus")
+        || hdr.member().map(|m| m.as_str()) != Some("NameOwnerChanged")
+    {
+        return false;
+    }
+    let Ok((name, _, new_owner)) = msg.body().deserialize::<(String, String, String)>() else {
+        return false;
+    };
+    name == PORTAL_BUS && (new_owner.is_empty() || new_owner != expected_owner)
+}
+
+struct PortalWatcher {
+    iter: MessageIterator,
+    resp_rule: MatchRule<'static>,
+    lost_rule: MatchRule<'static>,
+}
+
+fn subscribe_portal_signals(conn: &Connection, owner: &str, handle_token: &str) -> zbus::Result<PortalWatcher> {
+    let dbus = zbus::blocking::fdo::DBusProxy::new(conn)?;
+    let mut resp_builder = MatchRule::builder()
         .msg_type(Type::Signal)
         .sender(owner.to_string())?
         .interface(PORTAL_REQUEST_IFACE)?
-        .member("Response")?
+        .member("Response")?;
+    if let Some(unique) = conn.unique_name() {
+        let predicted = predicted_request_path(unique.as_str(), handle_token);
+        resp_builder = resp_builder.path(predicted)?;
+    }
+    let resp_rule = resp_builder.build();
+    let lost_rule = MatchRule::builder()
+        .msg_type(Type::Signal)
+        .sender("org.freedesktop.DBus")?
+        .interface("org.freedesktop.DBus")?
+        .member("NameOwnerChanged")?
+        .add_arg(PORTAL_BUS)?
         .build();
-    MessageIterator::for_match_rule(rule, conn, Some(16))
+    dbus.add_match_rule(resp_rule.clone())?;
+    dbus.add_match_rule(lost_rule.clone())?;
+    let iter = MessageIterator::from(conn.clone());
+    Ok(PortalWatcher { iter, resp_rule, lost_rule })
 }
 
-fn wait_portal_response(iter: &mut MessageIterator, request_path: &OwnedObjectPath) -> Result<(u32, HashMap<String, OwnedValue>), String> {
-    for msg in iter {
-        let msg = msg.map_err(|e| format!("D-Bus portal signal error: {e}"))?;
-        let hdr = msg.header();
-        if hdr.path().is_some_and(|p| p.as_str() == request_path.as_str()) {
-            let (code, results) = msg
-                .body()
-                .deserialize::<(u32, HashMap<String, OwnedValue>)>()
-                .map_err(|e| format!("Invalid portal response payload: {e}"))?;
-            return Ok((code, results));
+fn cleanup_portal_rules(conn: &Connection, resp_rule: MatchRule<'static>, lost_rule: MatchRule<'static>) {
+    if let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(conn) {
+        let _ = dbus.remove_match_rule(resp_rule);
+        let _ = dbus.remove_match_rule(lost_rule);
+    }
+}
+
+fn wait_portal_response(
+    conn: &Connection,
+    owner: &str,
+    watcher: PortalWatcher,
+    request_path: &OwnedObjectPath,
+    timeout: Duration,
+) -> Result<(u32, HashMap<String, OwnedValue>), String> {
+    if let Ok(dbus) = zbus::blocking::fdo::DBusProxy::new(conn) {
+        if let Ok(bus_name) = zbus::names::BusName::try_from(PORTAL_BUS) {
+            let current = dbus.get_name_owner(bus_name).ok().map(|o| o.to_string());
+            if current.as_deref() != Some(owner) {
+                drop(watcher.iter);
+                cleanup_portal_rules(conn, watcher.resp_rule, watcher.lost_rule);
+                return Err("XDG Print Portal disconnected before responding".to_string());
+            }
         }
     }
-    Err("XDG Print Portal connection closed before responding".to_string())
+
+    let PortalWatcher { iter, resp_rule, lost_rule } = watcher;
+    let owner_owned = owner.to_string();
+    let req_str = request_path.as_str().to_string();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::Builder::new()
+        .name("portal-print-wait".into())
+        .spawn(move || {
+            for msg in iter {
+                let msg = match msg {
+                    Ok(m) => m,
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("D-Bus portal signal error: {e}")));
+                        return;
+                    }
+                };
+                if is_portal_lost(&msg, &owner_owned) {
+                    let _ = tx.send(Err("XDG Print Portal exited before responding".to_string()));
+                    return;
+                }
+                let hdr = msg.header();
+                if hdr.message_type() == Type::Signal
+                    && hdr.sender().is_some_and(|s| s.as_str() == owner_owned)
+                    && hdr.interface().is_some_and(|i| i.as_str() == PORTAL_REQUEST_IFACE)
+                    && hdr.member().is_some_and(|m| m.as_str() == "Response")
+                    && hdr.path().is_some_and(|p| p.as_str() == req_str)
+                {
+                    let parsed = msg
+                        .body()
+                        .deserialize::<(u32, HashMap<String, OwnedValue>)>()
+                        .map_err(|e| format!("Invalid portal response payload: {e}"));
+                    let _ = tx.send(parsed);
+                    return;
+                }
+            }
+            let _ = tx.send(Err("XDG Print Portal connection closed before responding".to_string()));
+        })
+        .map_err(|e| format!("Failed to start portal wait thread: {e}"))?;
+
+    match rx.recv_timeout(timeout) {
+        Ok(res) => {
+            cleanup_portal_rules(conn, resp_rule, lost_rule);
+            let _ = handle.join();
+            res
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = conn.call_method(Some(PORTAL_BUS), request_path.as_str(), Some(PORTAL_REQUEST_IFACE), "Close", &());
+            let _ = conn.clone().graceful_shutdown();
+            let _ = handle.join();
+            Err("XDG Print Portal timed out waiting for response".to_string())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = conn.clone().graceful_shutdown();
+            let _ = handle.join();
+            Err("XDG Print Portal listener stopped before responding".to_string())
+        }
+    }
 }
 
 fn portal_prepare_print(conn: &Connection, owner: &str, title: &str, setup: &mut Setup) -> Result<Option<u32>, PortalOutcome> {
-    let mut iter = subscribe_portal_response(conn, owner).map_err(|_| PortalOutcome::Unavailable)?;
     let token = next_handle_token();
+    let watcher = subscribe_portal_signals(conn, owner, &token).map_err(|_| PortalOutcome::Unavailable)?;
     let settings: HashMap<&str, Value<'_>> = HashMap::new();
     let page_setup = setup.to_portal_page_setup();
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
@@ -465,15 +589,30 @@ fn portal_prepare_print(conn: &Connection, owner: &str, title: &str, setup: &mut
 
     let reply = match conn.call_method(Some(PORTAL_BUS), PORTAL_PATH, Some(PORTAL_PRINT_IFACE), "PreparePrint", &("", title, settings, page_setup, options)) {
         Ok(r) => r,
-        Err(e) if is_portal_missing_error(&e) => return Err(PortalOutcome::Unavailable),
-        Err(e) => return Err(PortalOutcome::Failed(format!("XDG Print Portal PreparePrint failed: {e}"))),
+        Err(e) if is_portal_missing_error(&e) => {
+            let PortalWatcher { iter, resp_rule, lost_rule } = watcher;
+            drop(iter);
+            cleanup_portal_rules(conn, resp_rule, lost_rule);
+            return Err(PortalOutcome::Unavailable);
+        }
+        Err(e) => {
+            let PortalWatcher { iter, resp_rule, lost_rule } = watcher;
+            drop(iter);
+            cleanup_portal_rules(conn, resp_rule, lost_rule);
+            return Err(PortalOutcome::Failed(format!("XDG Print Portal PreparePrint failed: {e}")));
+        }
     };
-    let req_path: OwnedObjectPath = reply
-        .body()
-        .deserialize()
-        .map_err(|e| PortalOutcome::Failed(format!("Invalid PreparePrint response path: {e}")))?;
+    let req_path: OwnedObjectPath = match reply.body().deserialize() {
+        Ok(p) => p,
+        Err(e) => {
+            let PortalWatcher { iter, resp_rule, lost_rule } = watcher;
+            drop(iter);
+            cleanup_portal_rules(conn, resp_rule, lost_rule);
+            return Err(PortalOutcome::Failed(format!("Invalid PreparePrint response path: {e}")));
+        }
+    };
 
-    let (code, results) = wait_portal_response(&mut iter, &req_path).map_err(PortalOutcome::Failed)?;
+    let (code, results) = wait_portal_response(conn, owner, watcher, &req_path, PORTAL_WAIT_TIMEOUT).map_err(PortalOutcome::Failed)?;
     match code {
         0 => {
             if let Some(ps_val) = results.get("page-setup") {
@@ -498,11 +637,11 @@ fn try_portal_print(title: &str, setup: &mut Setup, pdf_file: std::fs::File) -> 
         Err(outcome) => return outcome,
     };
 
-    let mut iter = match subscribe_portal_response(&conn, &owner) {
-        Ok(i) => i,
+    let handle_token = next_handle_token();
+    let watcher = match subscribe_portal_signals(&conn, &owner, &handle_token) {
+        Ok(w) => w,
         Err(e) => return PortalOutcome::Failed(format!("XDG Print Portal subscribe failed: {e}")),
     };
-    let handle_token = next_handle_token();
     let mut options: HashMap<&str, Value<'_>> = HashMap::new();
     options.insert("handle_token", Value::from(handle_token.as_str()));
     options.insert("modal", Value::from(true));
@@ -512,14 +651,29 @@ fn try_portal_print(title: &str, setup: &mut Setup, pdf_file: std::fs::File) -> 
     let fd = OwnedFd::from(std::os::fd::OwnedFd::from(pdf_file));
     let reply = match conn.call_method(Some(PORTAL_BUS), PORTAL_PATH, Some(PORTAL_PRINT_IFACE), "Print", &("", title, fd, options)) {
         Ok(r) => r,
-        Err(e) if is_portal_missing_error(&e) => return PortalOutcome::Unavailable,
-        Err(e) => return PortalOutcome::Failed(format!("XDG Print Portal Print failed: {e}")),
+        Err(e) if is_portal_missing_error(&e) => {
+            let PortalWatcher { iter, resp_rule, lost_rule } = watcher;
+            drop(iter);
+            cleanup_portal_rules(&conn, resp_rule, lost_rule);
+            return PortalOutcome::Unavailable;
+        }
+        Err(e) => {
+            let PortalWatcher { iter, resp_rule, lost_rule } = watcher;
+            drop(iter);
+            cleanup_portal_rules(&conn, resp_rule, lost_rule);
+            return PortalOutcome::Failed(format!("XDG Print Portal Print failed: {e}"));
+        }
     };
     let req_path: OwnedObjectPath = match reply.body().deserialize() {
         Ok(p) => p,
-        Err(e) => return PortalOutcome::Failed(format!("Invalid Print response path: {e}")),
+        Err(e) => {
+            let PortalWatcher { iter, resp_rule, lost_rule } = watcher;
+            drop(iter);
+            cleanup_portal_rules(&conn, resp_rule, lost_rule);
+            return PortalOutcome::Failed(format!("Invalid Print response path: {e}"));
+        }
     };
-    match wait_portal_response(&mut iter, &req_path) {
+    match wait_portal_response(&conn, &owner, watcher, &req_path, PORTAL_WAIT_TIMEOUT) {
         Ok((0, _)) => PortalOutcome::Printed,
         Ok((1, _)) => PortalOutcome::Cancelled,
         Ok((other, _)) => PortalOutcome::Failed(format!("XDG Print Portal Print returned error code {other}")),
@@ -711,6 +865,8 @@ mod tests {
     fn lp_title_sanitization_and_args() {
         assert_eq!(sanitize_title("\x1b[31m--bad\n\rtitle\x00"), "[31m--badtitle");
         assert_eq!(sanitize_title("---evil"), "evil");
+        assert_eq!(sanitize_title("- --evil"), "evil");
+        assert_eq!(sanitize_title("  - --  foo  "), "foo");
         assert_eq!(sanitize_title("\n\r---"), "Termurion");
         let long = "a".repeat(200);
         assert_eq!(sanitize_title(&long).len(), MAX_TITLE_LEN);
@@ -718,6 +874,43 @@ mod tests {
         let args = lp_args("-oEvil\n", true, Path::new("/tmp/-file.pdf"));
         let strs: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(strs, vec!["-t", "oEvil", "-o", "orientation-requested=4", "--", "/tmp/-file.pdf"]);
+    }
+
+    #[test]
+    fn portal_predicted_request_path_and_non_finite_bounds() {
+        assert_eq!(
+            predicted_request_path(":1.42", "termurion_print_9_1"),
+            "/org/freedesktop/portal/desktop/request/1_42/termurion_print_9_1"
+        );
+        assert_eq!(
+            predicted_request_path(":1.2.3", "tok"),
+            "/org/freedesktop/portal/desktop/request/1_2_3/tok"
+        );
+
+        let mut s = Setup {
+            width_pt: f32::NAN,
+            height_pt: f32::INFINITY,
+            landscape: false,
+            left: f32::NEG_INFINITY,
+            right: f32::NAN,
+            top: f32::INFINITY,
+            bottom: -10.0,
+        };
+        assert_eq!(s.effective_size(), (LETTER_WIDTH_PT, LETTER_HEIGHT_PT));
+        assert_eq!(s.printable_size(), (540.0, 720.0));
+
+        let mut map = HashMap::new();
+        map.insert("Width".to_string(), OwnedValue::try_from(Value::from(1e300_f64)).unwrap());
+        map.insert("Height".to_string(), OwnedValue::try_from(Value::from(f64::NAN)).unwrap());
+        map.insert("MarginLeft".to_string(), OwnedValue::try_from(Value::from(1e300_f64)).unwrap());
+        s.update_from_portal(&map);
+        assert!(s.effective_size().0.is_finite() && s.effective_size().1.is_finite());
+
+        let rows = vec![make_row("hi", Rgb { r: 0, g: 0, b: 0 }, Rgb { r: 255, g: 255, b: 255 }, false, false, false)];
+        let bytes = render_pdf("NonFinite", &rows, 80, f32::NAN, &s);
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.starts_with("%PDF-1.4\n"));
+        assert!(!text.contains("NaN") && !text.contains("inf"));
     }
 
     #[test]

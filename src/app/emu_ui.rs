@@ -154,7 +154,7 @@ impl App {
     fn print_job(&mut self, pane: PaneId, job: &crate::screen::PrintJob) {
         // The pane's own window parents the dialog, whichever window is current.
         self.enter_pane_window(pane);
-        let Some(hwnd) = self.hwnd() else { return };
+        let Some(owner) = self.hwnd().or_else(|| self.view()) else { return };
         let Some(p) = self.panes.get(&pane) else { return };
         let screen = p.screen();
         let mut rows = match job {
@@ -167,7 +167,7 @@ impl App {
         let font = self.profile_of(pane).map(|pr| pr.font("Normal Font")).unwrap_or(crate::profile::FontSpec { family: "Cascadia Mono".into(), size_pt: 12.0, features: Default::default() });
         let stored = self.globals.bool("Print In Black And White");
         let mut bw = stored;
-        if let Err(e) = crate::platform::print::print(hwnd as _, &mut self.print_setup, &title, &mut rows, &mut bw, cols, &font.family, font.size_pt) {
+        if let Err(e) = crate::platform::print::print(owner as _, &mut self.print_setup, &title, &mut rows, &mut bw, cols, &font.family, font.size_pt) {
             self.banners.set("print", format!("Printing failed: {e}"));
         }
         if bw != stored {
@@ -332,6 +332,24 @@ mod print_tests {
         let f = own.find("fn print_job").unwrap();
         let body = &own[f..];
         assert!(body.find("self.enter_pane_window(pane)").expect("enters the pane's window") < body.find("self.hwnd()").unwrap());
+    }
+
+    /// Unix `hwnd()` is None, so every print and page-setup entry point falls back to `self.view()`.
+    #[test]
+    fn print_callers_fall_back_to_view_for_unix() {
+        let emu = include_str!("emu_ui.rs");
+        let pj = &emu[emu.find("fn print_job").unwrap()..];
+        let pj = &pj[..pj.find("\n    }\n").unwrap()];
+        assert!(pj.contains("self.hwnd().or_else(|| self.view())"), "print_job must not gate on hwnd alone");
+
+        let sel = include_str!("seltools_ui.rs");
+        let p = &sel[sel.find("pub(super) fn print(").unwrap()..];
+        let p = &p[..p.find("\n    }\n").unwrap()];
+        assert!(p.contains("self.hwnd().or_else(|| self.view())"), "App::print must not gate on hwnd alone");
+
+        let rpl = &sel[sel.find("\"runPageLayout:\"").unwrap()..];
+        let rpl = &rpl[..rpl.find("\"copyWithControlSequences:\"").unwrap()];
+        assert!(rpl.contains("self.hwnd().or_else(|| self.view())"), "runPageLayout must not gate on hwnd alone");
     }
 }
 

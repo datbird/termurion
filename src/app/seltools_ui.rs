@@ -46,7 +46,7 @@ impl App {
 
     /// Shell > Print > Screen, Selection, or Buffer.
     pub(super) fn print(&mut self, id: PaneId, what: crate::print::What) {
-        let Some(hwnd) = self.hwnd() else { return };
+        let Some(owner) = self.hwnd().or_else(|| self.view()) else { return };
         let Some(p) = self.panes.get(&id) else { return };
         // The user selects in the screen on show: a Filter or Zoom view while one is up.
         let screen = p.screen();
@@ -62,7 +62,7 @@ impl App {
         // "Black and white" is a box on the print dialog's own page (the print accessory).
         let stored = self.globals.bool("Print In Black And White");
         let mut bw = stored;
-        if let Err(e) = crate::platform::print::print(hwnd as _, &mut self.print_setup, &title, &mut rows, &mut bw, cols, &font.family, font.size_pt) {
+        if let Err(e) = crate::platform::print::print(owner as _, &mut self.print_setup, &title, &mut rows, &mut bw, cols, &font.family, font.size_pt) {
             self.banners.set("print", format!("Printing failed: {e}"));
         }
         if bw != stored {
@@ -141,8 +141,8 @@ impl App {
             "copyWithStyles:" if self.composer_blocks_styled_copy() => {}
             "copyWithStyles:" => self.copy_with_styles(id),
             "runPageLayout:" => {
-                if let Some(hwnd) = self.hwnd() {
-                    crate::platform::print::page_setup(hwnd as _, &mut self.print_setup);
+                if let Some(owner) = self.hwnd().or_else(|| self.view()) {
+                    crate::platform::print::page_setup(owner as _, &mut self.print_setup);
                 }
             }
             "copyWithControlSequences:" if self.composer_blocks_styled_copy() => {}
