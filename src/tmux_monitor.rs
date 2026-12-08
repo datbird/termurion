@@ -73,10 +73,11 @@ impl Monitor {
         Some(poll_command(&self.target, &self.format))
     }
 
-    /// A poll's reply (None: an error). A new value comes back.
+    /// A poll's reply (None: an error). Clears `outstanding` even on error (`de6d8f5ce`) so
+    /// subsequent `update_once` polls are not suppressed; returns a new value when changed.
     pub fn fetched(&mut self, reply: Option<&str>) -> Option<String> {
-        let value = reply?;
         self.outstanding = false;
+        let value = reply?;
         self.set(value)
     }
 
@@ -222,11 +223,12 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_poll_stops_the_monitor() {
+    fn a_failed_poll_clears_outstanding() {
         let (mut m, _) = Monitor::new("%1", "#{pane_current_command}", false, Some(1.0));
         assert_eq!(m.fetched(None), None);
-        assert_eq!(m.update_once(), None);
-        assert_eq!(m.tick(100.0), None, "never again");
+        assert!(m.update_once().is_some(), "a failed poll must not suppress future update_once (de6d8f5ce)");
+        assert_eq!(m.fetched(None), None);
+        assert!(m.tick(100.0).is_some(), "timer ticks resume after a failed poll");
         let (mut t, _) = Monitor::new("%1", "#{pane_current_command}", false, Some(1.0));
         t.fetched(Some("bash"));
         assert!(t.tick(0.5).is_some(), "the first tick polls");

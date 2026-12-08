@@ -704,12 +704,56 @@ impl WorkgroupRemoteHost {
     }
 }
 
-/// Leader transport kind (`WorkgroupPeerStartingDirectory`).
+/// Leader session kind for choosing where outside peers start (`WorkgroupPeerStartingDirectory.LeaderKind`, `4178cc858`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LeaderKind {
-    Local,
-    Ssh,
-    Tmux,
+    /// A shell on this computer (including one running plain ssh).
+    LocalShell,
+    /// A session reached through SSH Integration (including tmux panes on that host).
+    SshIntegration,
+    /// A tmux integration pane whose server runs on this computer.
+    TmuxLocalServer,
+    /// A tmux integration pane whose server is on another machine, or not yet known to be local.
+    TmuxOtherServer,
+}
+
+/// Where a session that a workgroup opens beside its leader starts (`WorkgroupPeerStartingDirectory`, `4178cc858`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkgroupPeerStartingDirectory {
+    /// On this computer, in the leader's current directory.
+    LeadersCurrentDirectory,
+    /// On the leader's remote host, in the leader's directory there.
+    LeadersDirectoryOnHost,
+    /// On this computer, in the user's home directory.
+    HomeDirectory,
+}
+
+impl WorkgroupPeerStartingDirectory {
+    /// Classifies the leader. SSH Integration comes first: a tmux integration pane reached
+    /// through it is on the host too.
+    pub fn leader_kind(has_remote_host: bool, is_tmux_client: bool, tmux_server_known_to_be_local: bool) -> LeaderKind {
+        if has_remote_host {
+            return LeaderKind::SshIntegration;
+        }
+        if is_tmux_client {
+            return if tmux_server_known_to_be_local { LeaderKind::TmuxLocalServer } else { LeaderKind::TmuxOtherServer };
+        }
+        LeaderKind::LocalShell
+    }
+
+    pub fn for_leader(kind: LeaderKind) -> Self {
+        Self::from(kind)
+    }
+}
+
+impl From<LeaderKind> for WorkgroupPeerStartingDirectory {
+    fn from(kind: LeaderKind) -> Self {
+        match kind {
+            LeaderKind::LocalShell | LeaderKind::TmuxLocalServer => Self::LeadersCurrentDirectory,
+            LeaderKind::SshIntegration => Self::LeadersDirectoryOnHost,
+            LeaderKind::TmuxOtherServer => Self::HomeDirectory,
+        }
+    }
 }
 
 /// How a workgroup peer starts when its leader lives locally or on a remote SSH host.
@@ -1275,5 +1319,31 @@ mod tests {
             choose_peer_route(Some((pane_id, "guid-1".into())), Some(&remote), true, Some("/srv/repo"), "git diff"),
             PeerLaunchRoute::SshJumps(_)
         ));
+    }
+
+    /// Port of `WorkgroupPeerStartingDirectoryTests.swift` (`4178cc858`).
+    #[test]
+    fn peers_start_where_the_leader_kind_says() {
+        let kind = WorkgroupPeerStartingDirectory::leader_kind;
+
+        // Classification.
+        assert_eq!(kind(false, false, false), LeaderKind::LocalShell);
+        // Server locality only matters for a tmux client.
+        assert_eq!(kind(false, false, true), LeaderKind::LocalShell);
+        assert_eq!(kind(true, false, false), LeaderKind::SshIntegration);
+        // A tmux integration pane reached through SSH Integration is on the host, whatever the
+        // server's locality says.
+        assert_eq!(kind(true, true, false), LeaderKind::SshIntegration);
+        assert_eq!(kind(true, true, true), LeaderKind::SshIntegration);
+        assert_eq!(kind(false, true, true), LeaderKind::TmuxLocalServer);
+        // Covers both a server known to be remote and one whose locality isn't known yet.
+        assert_eq!(kind(false, true, false), LeaderKind::TmuxOtherServer);
+
+        // Starting directory choice by kind.
+        assert_eq!(WorkgroupPeerStartingDirectory::for_leader(LeaderKind::LocalShell), WorkgroupPeerStartingDirectory::LeadersCurrentDirectory);
+        assert_eq!(WorkgroupPeerStartingDirectory::for_leader(LeaderKind::TmuxLocalServer), WorkgroupPeerStartingDirectory::LeadersCurrentDirectory);
+        assert_eq!(WorkgroupPeerStartingDirectory::for_leader(LeaderKind::SshIntegration), WorkgroupPeerStartingDirectory::LeadersDirectoryOnHost);
+        // A path on another machine must never be used as a local directory.
+        assert_eq!(WorkgroupPeerStartingDirectory::for_leader(LeaderKind::TmuxOtherServer), WorkgroupPeerStartingDirectory::HomeDirectory);
     }
 }

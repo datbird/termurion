@@ -89,6 +89,9 @@ impl App {
             if let Some(pid) = p.exit_pid() {
                 self.jobs.forget(pid);
             }
+            if let Some(pid) = self.tmux_pids.remove(&id) {
+                self.jobs.forget(pid);
+            }
             if p.end_ready(now) {
                 // Set first: the end is reported once, whatever happens below.
                 p.ended = true;
@@ -126,6 +129,9 @@ impl App {
         // The pid is reusable from now on: the watcher forgets it (B7; the survivors were
         // surveyed when the exit was seen).
         if let Some(pid) = p.exit_pid() {
+            self.jobs.forget(pid);
+        }
+        if let Some(pid) = self.tmux_pids.remove(&id) {
             self.jobs.forget(pid);
         }
         p.inline_paused_off();

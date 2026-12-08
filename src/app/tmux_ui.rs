@@ -367,11 +367,18 @@ impl App {
                                 p.set_tmux_end_guard_optional(optional);
                             }
                         if ask == tmux_handshake::Ask::ServerPid {
-                            // iTerm2's didLoadServerPID: a server whose process is here is local.
-                            // The process walk runs only when the rule needs it (never on Windows).
+                            // iTerm2's didLoadServerPID: a server whose process is here is local,
+                            // including over a vouched local SSH Integration connection (e.g.
+                            // it2ssh 127.0.0.1, 5e01d4fae).
                             let shell = self.panes.get(&pane).and_then(|p| p.shell_pid());
+                            let local_ssh = self
+                                .panes
+                                .get(&pane)
+                                .and_then(|p| p.conductor.as_deref())
+                                .and_then(|c| c.innermost_framing())
+                                .is_some_and(|c| c.setup.local_origin);
                             let Some(t) = self.tmux.get_mut(&pane) else { return };
-                            let local = t.hs.server_local(&tmux_handshake::process_name, &|| tmux_handshake::client_job(shell));
+                            let local = t.hs.server_local_with(local_ssh, &tmux_handshake::process_name, &|| tmux_handshake::client_job(shell));
                             t.ctl.set_server_local(local, &mut t.gw);
                         }
                         if ask == tmux_handshake::Ask::SetTitles {
@@ -465,6 +472,7 @@ impl App {
             return;
         }
         self.api_tmux_gone(pane);
+        self.it2_dismiss_pending_for_pane(pane);
         // psmux's client does not leave by itself when its gateway lets go: it is ended here.
         // A restored gateway learns psmux from its first reply, so before that the job tells.
         let known = self.tmux.get(&pane).map(|t| (t.gw.psmux, t.hs.known));

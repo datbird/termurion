@@ -120,13 +120,24 @@ impl App {
                 }
                 // A local server's pane process: the job watcher reads its tree.
                 Action::PanePid { pane, pid } => {
+                    if pid == 0 || !self.tmux.get(&gw).is_some_and(|t| t.ctl.server_local) {
+                        continue;
+                    }
                     let Some(id) = self.tmux.get(&gw).and_then(|t| t.panes.get(&pane)).map(|(id, _)| *id) else { continue };
+                    if !self.panes.get(&id).is_some_and(|p| p.exited.is_none() && p.tmux_io().is_some_and(|io| !io.has_ended())) {
+                        continue;
+                    }
                     if let Some(io) = self.panes.get(&id).and_then(|p| p.tmux_io()) {
                         io.local_pid.set(Some(pid));
                         if let Some(old) = self.tmux_pids.insert(id, pid).filter(|old| *old != pid) {
                             self.jobs.forget(old);
                         }
                         self.jobs.watch(pid);
+                    }
+                    if self.focused_id() == Some(id) && self.belt.visible && self.tool_area(crate::toolbelt::ToolId::Jobs).is_some() {
+                        self.jobs_want(true);
+                        self.tools_changed();
+                        self.redraw();
                     }
                 }
                 Action::PaneInfo { pane, what, value } => {
@@ -1881,9 +1892,14 @@ impl App {
     /// be a stranger's next).
     pub(super) fn tmux_forget_pids(&mut self) {
         let gone: Vec<(PaneId, u32)> = self.tmux_pids.iter().filter(|(id, pid)| self.panes.get(id).and_then(|p| p.tmux_local_pid()) != Some(**pid)).map(|(id, pid)| (*id, *pid)).collect();
+        let any = !gone.is_empty();
         for (id, pid) in gone {
             self.tmux_pids.remove(&id);
             self.jobs.forget(pid);
+        }
+        if any && self.belt.visible && self.tool_area(crate::toolbelt::ToolId::Jobs).is_some() {
+            self.jobs_want(true);
+            self.tools_changed();
         }
     }
 

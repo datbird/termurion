@@ -819,7 +819,14 @@ impl App {
         self.start_command_override = command.clone();
         (self.start_object, self.start_from) = (crate::start_dir::Object::Pane, Some(leader));
         let started = if diff {
-            self.start_idle_pane(rect, guid.as_deref())
+            let id = self.start_idle_pane(rect, guid.as_deref());
+            if let Some(pid) = id
+                && let Some(dir) = self.workgroup_peer_start_path(leader, false)
+                && let Some(p) = self.panes.get_mut(&pid)
+            {
+                p.start_dir = Some(dir);
+            }
+            id
         } else if command.is_none() && self.is_browser_profile(&profile) {
             match self.spawn_browser_member(cfg, rect, guid.as_deref(), &profile) {
                 Made::Pane(id) => Some(id),
@@ -832,9 +839,11 @@ impl App {
                 RemotePeerLaunch::SshJumps { ssh_guid, jumps } => {
                     self.start_command_override = None;
                     self.start_jumps_override = Some(jumps);
+                    self.start_dir_override = self.workgroup_peer_start_folder(leader, true);
                     self.start_tab = Some(t);
                     let id = self.start_pane(rect, Some(&ssh_guid));
                     self.start_tab = None;
+                    self.start_dir_override = None;
                     if self.start_jumps_override.take().is_some() {
                         self.forget_session_profile(&ssh_guid);
                     }
@@ -842,9 +851,11 @@ impl App {
                 }
             }
         } else {
+            self.start_dir_override = self.workgroup_peer_start_folder(leader, false);
             self.start_tab = Some(t);
             let id = self.start_pane(rect, guid.as_deref());
             self.start_tab = None;
+            self.start_dir_override = None;
             id
         };
         (self.start_object, self.start_from) = (crate::start_dir::Object::Tab, None);
@@ -876,6 +887,60 @@ impl App {
             }
         }
         Made::Pane(id)
+    }
+
+    /// Classifies `leader` for `WorkgroupPeerStartingDirectory` (`4178cc858`).
+    pub(super) fn workgroup_leader_kind(&self, leader: PaneId, runs_on_remote_host: bool) -> run::LeaderKind {
+        let gw = self.panes.get(&leader).and_then(|p| p.tmux_io()).map(|io| io.gateway);
+        let is_tmux_client = gw.is_some();
+        let tmux_server_known_to_be_local = gw
+            .and_then(|g| self.tmux.get(&g))
+            .is_some_and(|t| t.hs.server_pid.is_some() && t.ctl.server_local);
+        run::WorkgroupPeerStartingDirectory::leader_kind(runs_on_remote_host, is_tmux_client, tmux_server_known_to_be_local)
+    }
+
+    fn workgroup_leader_local_dir(&self, leader: PaneId, kind: run::LeaderKind) -> Option<PathBuf> {
+        let probe = |d: &std::path::Path| crate::start_dir::probe_ok(d, &|p| crate::localfs::is_local_dir(p));
+        match kind {
+            run::LeaderKind::LocalShell => {
+                let pushed = self.pane_dir(leader);
+                let polled = || self.panes.get(&leader).and_then(|p| p.shell_pid()).and_then(crate::jobwatch::foreground_shell_dir);
+                let resolved = |p: &std::path::Path| crate::localfs::judge(p).and_then(|j| crate::localfs::canonicalize(&j)).map(|j| j.into_path_buf());
+                let same = |a: &std::path::Path, b: &std::path::Path| resolved(a).zip(resolved(b)).is_some_and(|(a, b)| a == b);
+                crate::start_dir::workgroup_local_dir(pushed, polled, &same, &probe)
+            }
+            run::LeaderKind::TmuxLocalServer => {
+                let tmux_cwd = self
+                    .panes
+                    .get(&leader)
+                    .and_then(|p| p.tmux_io())
+                    .map(|io| io.info.borrow().cwd.clone())
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(|s| crate::profile::local_path(&s));
+                tmux_cwd.filter(|d| probe(d)).or_else(|| self.pane_dir(leader).filter(|d| probe(d)))
+            }
+            run::LeaderKind::SshIntegration | run::LeaderKind::TmuxOtherServer => None,
+        }
+    }
+
+    fn workgroup_peer_start_path(&self, leader: PaneId, runs_on_remote_host: bool) -> Option<PathBuf> {
+        let kind = self.workgroup_leader_kind(leader, runs_on_remote_host);
+        let choice = run::WorkgroupPeerStartingDirectory::for_leader(kind);
+        let home = crate::profile::home();
+        let probe = |d: &std::path::Path| crate::start_dir::probe_ok(d, &|p| crate::localfs::is_local_dir(p));
+        crate::start_dir::workgroup_peer_dir(choice, || self.workgroup_leader_local_dir(leader, kind), &home, &probe)
+    }
+
+    fn workgroup_peer_start_folder(&self, leader: PaneId, runs_on_remote_host: bool) -> Option<crate::arrangement::Folder> {
+        let kind = self.workgroup_leader_kind(leader, runs_on_remote_host);
+        match run::WorkgroupPeerStartingDirectory::for_leader(kind) {
+            run::WorkgroupPeerStartingDirectory::LeadersDirectoryOnHost => None,
+            run::WorkgroupPeerStartingDirectory::HomeDirectory => Some(crate::arrangement::Folder::Home),
+            run::WorkgroupPeerStartingDirectory::LeadersCurrentDirectory => Some(match self.workgroup_peer_start_path(leader, false) {
+                Some(d) => crate::arrangement::Folder::Forced(d.to_string_lossy().into_owned()),
+                None => crate::arrangement::Folder::Home,
+            }),
+        }
     }
 
     fn next_framer_pane_token() -> u64 {
@@ -3032,5 +3097,17 @@ mod tests {
         assert!(!tmux_arm.contains("i.active = id.to_string()"), "tmux switch must not overwrite inst.active before %layout-change confirms");
         let late_arm = src.split("Refresh membership for already-adopted").nth(1).unwrap().split("fn adopt_tmux_workgroup_instance").next().unwrap();
         assert!(late_arm.contains("self.menus_dirty = true;"));
+    }
+
+    #[test]
+    fn workgroup_peer_starting_directory_is_wired_by_leader_kind() {
+        let src = include_str!("workgroup_app.rs").split("#[cfg(test)]").next().unwrap();
+        let spawn_fn = &src[src.find("fn spawn_member(").unwrap()..src.find("pub(super) fn workgroup_leader_kind(").unwrap()];
+        assert!(spawn_fn.contains("workgroup_peer_start_folder(leader, false)"));
+        assert!(spawn_fn.contains("workgroup_peer_start_folder(leader, true)"));
+        assert!(spawn_fn.contains("workgroup_peer_start_path(leader, false)"));
+        assert!(src.contains("crate::arrangement::Folder::Home"));
+        let mod_rs = include_str!("mod.rs");
+        assert!(mod_rs.contains("Some(crate::arrangement::Folder::Home) => (profile::home(), None)"));
     }
 }

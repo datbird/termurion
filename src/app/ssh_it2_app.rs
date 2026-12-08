@@ -268,24 +268,54 @@ impl App {
         Some(ssh_pane.to_string())
     }
 
-    fn it2_prompt_target_pane(&self, ssh_pane: PaneId, caller_tmux_pane: Option<&str>) -> PaneId {
+    /// Where an `it2` authorization prompt should appear for `ssh_pane`.
+    /// Returns `None` when `ssh_pane` is a tmux gateway and `caller_tmux_pane` names a pane in
+    /// another tmux session on the same server (no learned layout of this client holds it,
+    /// `e9786b8bd`), so the request is refused at once without remembering a decision.
+    fn it2_prompt_target_pane(&self, ssh_pane: PaneId, caller_tmux_pane: Option<&str>) -> Option<PaneId> {
         let Some(raw) = caller_tmux_pane else {
-            return ssh_pane;
+            return Some(ssh_pane);
         };
         let Some(num) = raw.strip_prefix('%').and_then(|s| s.parse::<u32>().ok()) else {
-            return ssh_pane;
+            return Some(ssh_pane);
         };
         let Some(t) = self.tmux.get(&ssh_pane) else {
-            return ssh_pane;
+            return Some(ssh_pane);
         };
         if !t.ctl.pane_is_in_known_layout(num) {
-            return ssh_pane;
+            return None;
         }
-        t.panes
-            .get(&num)
-            .map(|(pane_id, _)| *pane_id)
-            .filter(|p| self.panes.contains_key(p))
-            .unwrap_or(ssh_pane)
+        Some(
+            t.panes
+                .get(&num)
+                .map(|(pane_id, _)| *pane_id)
+                .filter(|p| self.panes.contains_key(p))
+                .unwrap_or(ssh_pane),
+        )
+    }
+
+    /// Dismisses and fails any pending `it2` authorization prompts on `ssh_pane` when its tmux
+    /// client detaches (`e9786b8bd`), so later calls on the connection are not stuck behind them.
+    pub(super) fn it2_dismiss_pending_for_pane(&mut self, ssh_pane: PaneId) {
+        let guids: Vec<String> = self
+            .panes
+            .get(&ssh_pane)
+            .map(|p| {
+                let mut out = Vec::new();
+                let mut cur = p.conductor.as_deref();
+                while let Some(c) = cur {
+                    if c.it2_proxy.auth_pending {
+                        out.push(c.guid.clone());
+                    }
+                    cur = c.parent.as_deref();
+                }
+                out
+            })
+            .unwrap_or_default();
+        for guid in guids {
+            self.it2_dismiss_prompt(&guid);
+            self.it2_fail_pending_auth(ssh_pane, &guid);
+        }
     }
 
     fn it2_start_run(&mut self, ssh_pane: PaneId, guid: &str, client_unique_id: &str, display_name: &str, req: IT2StartRequest) {
@@ -474,7 +504,10 @@ impl App {
         if !self.panes.get(&ssh_pane).is_some_and(|p| p.conductor_by_guid(guid).is_some()) {
             return;
         }
-        let target = self.it2_prompt_target_pane(ssh_pane, caller_tmux_pane);
+        let Some(target) = self.it2_prompt_target_pane(ssh_pane, caller_tmux_pane) else {
+            self.it2_fail_pending_auth(ssh_pane, guid);
+            return;
+        };
         let id = bar_id_for(guid);
         let text = prompt_text(display_name);
         let buttons = prompt_buttons();
@@ -744,9 +777,12 @@ mod tests {
         c.it2_proxy.authorized = Some(true);
         assert!(should_persist_minted_grant(Some(&c)));
 
-        // Verify ssh_app wires both tmux prompt dismissal on drop and it2 drain in tick_ssh.
+        // Verify ssh_app wires both tmux prompt dismissal on drop and it2 drain in tick_ssh,
+        // and tmux_ui dismisses pending it2 prompts on detach (`e9786b8bd`).
         let ssh_app_src = include_str!("ssh_app.rs");
         assert!(ssh_app_src.contains("self.it2_dismiss_prompt(guid);"));
         assert!(ssh_app_src.contains("p.take_ssh_it2_events()"));
+        let tmux_ui_src = include_str!("tmux_ui.rs");
+        assert!(tmux_ui_src.contains("self.it2_dismiss_pending_for_pane(pane);"));
     }
 }

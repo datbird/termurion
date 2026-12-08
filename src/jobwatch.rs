@@ -352,7 +352,9 @@ impl JobWatch {
     }
 
     pub fn watch(&self, shell: u32) {
-        self.lock().roots.insert(shell);
+        if shell != 0 {
+            self.lock().roots.insert(shell);
+        }
     }
 
     pub fn forget(&self, shell: u32) {
@@ -370,6 +372,9 @@ impl JobWatch {
     /// The Jobs tool shows (or stops showing) this shell's tree: the watcher keeps the whole
     /// tree, command lines included, from its snapshots.
     pub fn set_tree_wanted(&self, shell: u32, on: bool) {
+        if shell == 0 {
+            return;
+        }
         let mut s = self.lock();
         if on {
             s.trees_wanted.insert(shell);
@@ -574,5 +579,44 @@ mod tests {
         let mine2 = second.iter().find(|p| p.pid == me).expect("our own process on second look");
         assert_eq!(mine2.created, mine.created);
         assert_eq!(mine2.gui, mine.gui);
+    }
+
+    /// `951bb2f5c`: Toolbelt Jobs follows its session's root pid and provider (here local
+    /// `JobWatch` root + tree tracking), ignoring pid 0, doing nothing when unchanged, and
+    /// switching cleanly when the root updates or ends.
+    #[test]
+    fn jobs_follows_the_root_pid_and_provider() {
+        let w = JobWatch { shared: Arc::new(Mutex::new(Shared { fast_updates: true, ..Default::default() })) };
+        w.watch(0);
+        w.set_tree_wanted(0, true);
+        assert!(w.lock().roots.is_empty(), "pid 0 is never watched");
+        assert!(w.lock().trees_wanted.is_empty(), "pid 0 never wants a tree");
+
+        w.watch(100);
+        w.set_tree_wanted(100, true);
+        assert!(w.lock().roots.contains(&100));
+        assert!(w.lock().trees_wanted.contains(&100));
+        let gen0 = w.tree_gen();
+
+        // Setting the same tree want again leaves the generation untouched.
+        w.set_tree_wanted(100, true);
+        assert_eq!(w.tree_gen(), gen0);
+
+        // Switch root pid (e.g. a local tmux pane whose pid arrived or changed).
+        w.set_tree_wanted(100, false);
+        w.forget(100);
+        w.watch(200);
+        w.set_tree_wanted(200, true);
+        assert!(!w.lock().roots.contains(&100));
+        assert!(!w.lock().trees_wanted.contains(&100));
+        assert!(w.lock().roots.contains(&200));
+        assert!(w.lock().trees_wanted.contains(&200));
+
+        // Subtree-only snapshot collects our own process tree without scanning unrelated pids.
+        let me = std::process::id();
+        let mut cache = Cache::default();
+        let (procs, trees) = snapshot_trees(&[me], &[me], &mut cache).unwrap();
+        assert!(procs.iter().any(|p| p.pid == me));
+        assert!(trees.get(&me).is_some_and(|t| t.iter().any(|p| p.pid == me)));
     }
 }

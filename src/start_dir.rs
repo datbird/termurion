@@ -247,6 +247,42 @@ pub fn session_dir(pushed: Option<PathBuf>, poll: impl FnOnce() -> Option<PathBu
     Some(local_directory(pushed, poll(), same_place))
 }
 
+/// The folder a new local session in a workgroup starts in when the leader is a local shell
+/// (`de6d8f5ce`): compares shell integration's `pushed` path against `poll()` (which wins on a
+/// typed-ahead `cd`), falls back to `poll()` directly when no shell integration report exists
+/// (or when plain `ssh` pushed a remote host), and verifies the chosen path passes `probe`.
+pub fn workgroup_local_dir(
+    pushed: Option<PathBuf>,
+    poll: impl FnOnce() -> Option<PathBuf>,
+    same_place: &dyn Fn(&Path, &Path) -> bool,
+    probe: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    let dir = match pushed {
+        Some(p) => local_directory(p, poll(), same_place),
+        None => poll()?,
+    };
+    probe(&dir).then_some(dir)
+}
+
+/// Resolves the local starting directory for a workgroup peer opened beside a leader
+/// (`WorkgroupPeerStartingDirectory`, `4178cc858`, and the 3.7.8beta2 rule).
+/// Returns `None` for `LeadersDirectoryOnHost` (the remote host launch supplies its own directory),
+/// `Some(home)` for `HomeDirectory` (without consulting `local_leader_dir` or probing any remote
+/// path), and `Some(dir)` (falling back to `home`) for `LeadersCurrentDirectory`.
+pub fn workgroup_peer_dir(
+    choice: crate::workgroup_run::WorkgroupPeerStartingDirectory,
+    local_leader_dir: impl FnOnce() -> Option<PathBuf>,
+    home: &Path,
+    probe: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    use crate::workgroup_run::WorkgroupPeerStartingDirectory as Dir;
+    match choice {
+        Dir::LeadersDirectoryOnHost => None,
+        Dir::HomeDirectory => Some(home.to_path_buf()),
+        Dir::LeadersCurrentDirectory => Some(local_leader_dir().filter(|d| probe(d)).unwrap_or_else(|| home.to_path_buf())),
+    }
+}
+
 /// The folder a new local session starts in when the person's shell is in one (iTerm2 fa73c179a,
 /// 9c83fba6f): `pushed` is what shell integration reported at its last prompt, `polled` what the
 /// shell the person is typing into says now. The shell's own folder wins, because a `cd` typed
@@ -621,5 +657,55 @@ mod tests {
         assert!(!scrub_value(crate::ssh_config::KEY, &mut ok));
         assert_eq!(ok.as_table().unwrap()["pathToSSH"].as_str(), Some("C:\\Windows\\System32\\OpenSSH\\ssh.exe"));
         assert!(SCRUBBED_KEYS.contains(&crate::ssh_config::KEY));
+    }
+
+    /// `4178cc858` + 3.7.8beta2: outside peers of a remote (or unknown) tmux leader always start
+    /// in the user's home directory without probing the leader's path; local shells and local
+    /// tmux servers use their current directory (polling typed-ahead `cd`s, `de6d8f5ce`), and
+    /// SSH Integration defers to the remote host.
+    #[test]
+    fn a_remote_tmux_leaders_outside_peers_start_at_home() {
+        use crate::workgroup_run::{LeaderKind, WorkgroupPeerStartingDirectory};
+        let home = PathBuf::from("/Users/me");
+        let never_same = |_: &Path, _: &Path| false;
+
+        // Remote or unknown tmux server: never asks local_leader_dir or probes any path.
+        let choice = WorkgroupPeerStartingDirectory::for_leader(LeaderKind::TmuxOtherServer);
+        let got = workgroup_peer_dir(
+            choice,
+            || panic!("remote tmux leader must never look up a local directory"),
+            &home,
+            &|_| panic!("remote tmux leader must never probe a path"),
+        );
+        assert_eq!(got, Some(home.clone()));
+
+        // SSH Integration: remote launch picks the directory on the host.
+        let ssh_choice = WorkgroupPeerStartingDirectory::for_leader(LeaderKind::SshIntegration);
+        assert_eq!(workgroup_peer_dir(ssh_choice, || panic!("ssh host decides"), &home, &|_| true), None);
+
+        // Local tmux server: uses tmux's pane_current_path when probed ok, else falls back to home.
+        let local_tmux = WorkgroupPeerStartingDirectory::for_leader(LeaderKind::TmuxLocalServer);
+        assert_eq!(
+            workgroup_peer_dir(local_tmux, || Some(PathBuf::from("/local/repo")), &home, &|p| p == Path::new("/local/repo")),
+            Some(PathBuf::from("/local/repo"))
+        );
+        assert_eq!(
+            workgroup_peer_dir(local_tmux, || Some(PathBuf::from("/gone")), &home, &|_| false),
+            Some(home.clone())
+        );
+
+        // Local shell: fresh foreground poll wins over stale pushed path (`de6d8f5ce`), and works
+        // even when pushed is None (no shell integration / plain ssh).
+        let local_shell = WorkgroupPeerStartingDirectory::for_leader(LeaderKind::LocalShell);
+        let resolved_local = workgroup_peer_dir(
+            local_shell,
+            || workgroup_local_dir(Some(PathBuf::from("/before")), || Some(PathBuf::from("/after")), &never_same, &|_| true),
+            &home,
+            &|_| true,
+        );
+        assert_eq!(resolved_local, Some(PathBuf::from("/after")));
+
+        let no_push = workgroup_local_dir(None, || Some(PathBuf::from("/ssh-origin")), &never_same, &|p| p == Path::new("/ssh-origin"));
+        assert_eq!(no_push, Some(PathBuf::from("/ssh-origin")));
     }
 }

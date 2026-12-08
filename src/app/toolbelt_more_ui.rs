@@ -1429,9 +1429,10 @@ impl App {
 impl App {
     // ---- Jobs (`JT`, `ToolJobs.m`) ----
 
-    /// The shell Jobs is rooted at: the focused session's (`ToolJobs.m:101-104`).
+    /// The shell Jobs is rooted at: the focused session's, or its local tmux pane's process
+    /// (`ToolJobs.m:101-104`, iTerm2 `5e01d4fae`).
     fn jobs_shell(&self) -> Option<u32> {
-        self.focused_id().and_then(|id| self.panes.get(&id)).and_then(|p| p.shell_pid())
+        self.focused_id().and_then(|id| self.panes.get(&id)).and_then(|p| p.shell_pid().or_else(|| p.tmux_local_pid()))
     }
 
     /// What Jobs shows: the watcher's last tree of the focused session's shell.
@@ -1487,6 +1488,11 @@ impl App {
         if self.jobs_wanted.len() != before {
             self.sync_tree_wants();
         }
+        // Re-check the focused pane's root pid before refreshing (`951bb2f5c`): a local tmux
+        // pane can receive its pid after Toolbelt Jobs was drawn, and setting an unchanged pid
+        // does nothing.
+        let showing = self.belt.visible && self.tool_area(ToolId::Jobs).is_some();
+        self.jobs_want(showing);
         let generation = self.jobs.tree_gen();
         if generation != self.jobs_tree_seen {
             self.jobs_tree_seen = generation;

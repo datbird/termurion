@@ -203,19 +203,25 @@ impl Handshake {
     /// The server is local (see `server_is_local`); `name_of` reads a local process's file name and
     /// `client_job` the name of the gateway pane's foreground job.
     pub fn server_local(&self, name_of: &dyn Fn(u32) -> Option<String>, client_job: &dyn Fn() -> Option<String>) -> bool {
-        self.server_local_on(crate::platform::IS_WINDOWS, name_of, client_job)
+        self.server_local_with(false, name_of, client_job)
+    }
+
+    /// `server_local` when `local_ssh` reports whether the gateway session is a vouched local
+    /// SSH Integration connection (e.g. `it2ssh 127.0.0.1`, `5e01d4fae`).
+    pub fn server_local_with(&self, local_ssh: bool, name_of: &dyn Fn(u32) -> Option<String>, client_job: &dyn Fn() -> Option<String>) -> bool {
+        self.server_local_on(crate::platform::IS_WINDOWS, local_ssh, name_of, client_job)
     }
 
     /// `server_local` for a named OS. On Unix the pid alone is not proof (a remote server's pid can
-    /// match a local tmux), so the pane's own client must be a local tmux too: over ssh it is ssh.
-    /// Windows keeps its rule.
-    fn server_local_on(&self, windows: bool, name_of: &dyn Fn(u32) -> Option<String>, client_job: &dyn Fn() -> Option<String>) -> bool {
+    /// match a local tmux), so the pane's own client must be a local tmux too (or a vouched local
+    /// SSH Integration hop): over plain ssh it is ssh. Windows keeps its rule.
+    fn server_local_on(&self, windows: bool, local_ssh: bool, name_of: &dyn Fn(u32) -> Option<String>, client_job: &dyn Fn() -> Option<String>) -> bool {
         let name = self.server_pid.and_then(name_of);
         let native = self.psmux || !windows;
         if !server_is_local(native, self.server_pid, name.as_deref()) {
             return false;
         }
-        windows || self.psmux || client_job().as_deref().is_some_and(|j| server_is_local(true, Some(1), Some(j)))
+        windows || self.psmux || local_ssh || client_job().as_deref().is_some_and(|j| server_is_local(true, Some(1), Some(j)))
     }
 
     /// The kick-off, in iTerm2's order; the phony command must be first.
@@ -532,17 +538,19 @@ mod tests {
         assert!(!h.psmux);
         let tmux = |_: u32| Some("tmux".to_string());
         // Unix: the pid names a local tmux and the pane's job is a local tmux client.
-        assert!(h.server_local_on(false, &tmux, &|| Some("tmux".into())));
-        assert!(!h.server_local_on(false, &|_| Some("bash".into()), &|| Some("tmux".into())));
-        // Over ssh the pane's job is ssh, even when the remote pid names a local tmux.
-        assert!(!h.server_local_on(false, &tmux, &|| Some("ssh".into())), "a remote server whose pid matches a local tmux");
-        assert!(!h.server_local_on(false, &tmux, &|| None), "no job known");
+        assert!(h.server_local_on(false, false, &tmux, &|| Some("tmux".into())));
+        assert!(!h.server_local_on(false, false, &|_| Some("bash".into()), &|| Some("tmux".into())));
+        // Over plain ssh the pane's job is ssh, even when the remote pid names a local tmux;
+        // a vouched local SSH Integration connection (it2ssh 127.0.0.1) is local.
+        assert!(!h.server_local_on(false, false, &tmux, &|| Some("ssh".into())), "a remote server whose pid matches a local tmux");
+        assert!(h.server_local_on(false, true, &tmux, &|| Some("ssh".into())), "it2ssh 127.0.0.1 with local tmux server");
+        assert!(!h.server_local_on(false, false, &tmux, &|| None), "no job known");
         // Windows keeps the psmux rule: a non-psmux server is never local, the job is not asked.
-        assert!(!h.server_local_on(true, &tmux, &|| Some("tmux".into())));
+        assert!(!h.server_local_on(true, false, &tmux, &|| Some("tmux".into())));
         let mut ps = Handshake::default();
         ps.reply(Ask::Phony, Some(""), &mut g);
         ps.reply(Ask::ServerPid, Some("42"), &mut g);
-        assert!(ps.server_local_on(true, &|_| Some("psmux.exe".into()), &|| None));
+        assert!(ps.server_local_on(true, false, &|_| Some("psmux.exe".into()), &|| None));
         assert!(server_is_local(true, Some(42), Some("/usr/bin/tmux (deleted)")), "a replaced binary still reads as tmux");
         assert!(process_name(std::process::id()).is_some_and(|n| !n.contains(['/', '\\'])), "the file name, from the platform");
     }

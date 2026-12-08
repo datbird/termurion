@@ -1114,7 +1114,7 @@ impl Pane {
         if io.has_ended() {
             return None;
         }
-        io.local_pid.get()
+        io.local_pid.get().filter(|&pid| pid != 0)
     }
 
     pub fn tmux_io(&self) -> Option<&TmuxIo> {

@@ -5347,6 +5347,7 @@ impl App {
         };
         // A restored arrangement names each session's folder.
         let (cwd, warning) = match &self.start_dir_override {
+            Some(crate::arrangement::Folder::Home) => (profile::home(), None),
             Some(crate::arrangement::Folder::Forced(d)) if crate::start_dir::probe_ok(std::path::Path::new(d), &|d| crate::localfs::is_local_dir(d)) => (PathBuf::from(d), None),
             // A git command's window runs only in its folder, never the profile's.
             Some(crate::arrangement::Folder::Forced(d)) if self.start_command_override.is_some() => {
@@ -6354,6 +6355,9 @@ impl App {
             // Its file requests will never be answered: they fail now, and its waiters go.
             self.ssh_files_pane_gone(id);
             if let Some(pid) = p.shell_pid().or(p.exit_pid()) {
+                self.jobs.forget(pid);
+            }
+            if let Some(pid) = self.tmux_pids.remove(&id) {
                 self.jobs.forget(pid);
             }
             // A close the person made keeps a running shell for Undo Close.

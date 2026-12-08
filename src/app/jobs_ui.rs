@@ -181,4 +181,42 @@ mod tests {
         let (j, a) = pane_job(local(), None);
         assert_eq!((j, a), (Some(job("ssh", 5)), vec!["ssh".to_string()]), "no remote list keeps the local one");
     }
+
+    /// `5e01d4fae` + `951bb2f5c`: Toolbelt Jobs and Session Jobs both show a local tmux server's
+    /// pane processes via `tmux_local_pid()` (including over a vouched local SSH Integration
+    /// connection such as `it2ssh 127.0.0.1`), register/forget `self.jobs` on arrival/exit, and
+    /// never treat a remote tmux server's `pane_pid` as a local PID.
+    #[test]
+    fn jobs_shows_a_local_tmux_servers_pane_processes() {
+        let local_tmux = crate::pane::Pane::tmux(10, 1, 0, 80, 24);
+        assert_eq!(local_tmux.shell_pid(), None);
+        assert_eq!(local_tmux.tmux_local_pid(), None);
+        local_tmux.tmux_io().unwrap().local_pid.set(Some(0));
+        assert_eq!(local_tmux.tmux_local_pid(), None, "pid 0 is never a local process");
+        local_tmux.tmux_io().unwrap().local_pid.set(Some(4242));
+        assert_eq!(local_tmux.tmux_local_pid(), Some(4242));
+        local_tmux.tmux_io().unwrap().end();
+        assert_eq!(local_tmux.tmux_local_pid(), None, "ended pane drops its local pid");
+
+        let tb_raw = include_str!("toolbelt_more_ui.rs").replace("\r\n", "\n");
+        let tb = tb_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let jobs_shell = tb.split("fn jobs_shell(&self)").nth(1).unwrap().split("\n    }").next().unwrap();
+        assert!(jobs_shell.contains("tmux_local_pid()"), "Toolbelt Jobs must read tmux_local_pid(): {jobs_shell}");
+        let tick_jobs = tb.split("pub(super) fn tick_jobs_tool(").nth(1).unwrap().split("\n    }").next().unwrap();
+        assert!(tick_jobs.contains("self.jobs_want("), "tick_jobs_tool follows root pid updates: {tick_jobs}");
+
+        let tabs_raw = include_str!("tmux_tabs_ui.rs").replace("\r\n", "\n");
+        let tabs = tabs_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        let pane_pid = tabs.split("Action::PanePid { pane, pid } => {").nth(1).unwrap().split("Action::PaneInfo").next().unwrap();
+        assert!(pane_pid.contains("t.ctl.server_local"), "must verify tmux gateway is local before watching");
+        assert!(pane_pid.contains("self.jobs.watch(pid)"));
+        assert!(pane_pid.contains("self.jobs_want(true)"));
+
+        let tmux_ui_raw = include_str!("tmux_ui.rs").replace("\r\n", "\n");
+        let tmux_ui = tmux_ui_raw.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+        assert!(tmux_ui.contains("server_local_with(local_ssh"), "local SSH Integration tmux servers recognize local processes");
+
+        let mod_rs = include_str!("mod.rs");
+        assert!(mod_rs.contains("self.tmux_pids.remove(&id)"), "closing a pane forgets its tmux pid immediately");
+    }
 }

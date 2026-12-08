@@ -350,6 +350,8 @@ pub struct Controller {
     /// capture finishes.
     focus_after: HashMap<u32, u32>,
     next_opener: u64,
+    /// Every pane seen in a window layout learned so far, hidden windows included (`e9786b8bd`).
+    panes_in_layouts: BTreeSet<u32>,
     /// Open windows and their panes, first to last.
     pub windows: BTreeMap<u32, Vec<u32>>,
     /// Border status per window ("top", "bottom", "off").
@@ -521,6 +523,7 @@ impl Controller {
             openers: BTreeMap::new(),
             focus_after: HashMap::new(),
             next_opener: 0,
+            panes_in_layouts: BTreeSet::new(),
             windows: BTreeMap::new(),
             border: HashMap::new(),
             session_guid: None,
@@ -852,7 +855,7 @@ impl Controller {
     }
 
     pub fn pane_is_in_known_layout(&self, pane: u32) -> bool {
-        self.window_of(pane).is_some()
+        self.panes_in_layouts.contains(&pane) || self.has_open_pane(pane)
     }
 
     pub fn it2_client_option_name(client_name: &str) -> String {
@@ -1764,6 +1767,7 @@ impl Controller {
         }
         if let Some(parsed) = tmux_layout::parse_full(layout) {
             let panes = tmux_layout::all_panes_of(&parsed.root, &parsed.floats);
+            self.panes_in_layouts.extend(panes.iter().copied());
             self.dropped.learned(window, &panes);
         }
     }
@@ -4950,5 +4954,13 @@ mod tests {
         assert!(sent.contains("swap-pane -d -t %10"), "parked leader brought out on retry: {sent}");
         assert!(sent.contains("kill-pane -t %11"), "{sent}");
         assert!(!sent.contains("kill-pane -t %10"), "{sent}");
+    }
+
+    #[test]
+    fn pane_is_in_known_layout_includes_hidden_windows_and_rejects_other_sessions() {
+        let mut r = Rig::with_version(3.4);
+        r.ctl.note_layout_format(10, "a1b2,80x24,0,0,5", &mut r.gw);
+        assert!(r.ctl.pane_is_in_known_layout(5), "pane in a learned (even hidden) window layout belongs to this client");
+        assert!(!r.ctl.pane_is_in_known_layout(99), "pane of another session on the same server is not in any learned layout");
     }
 }

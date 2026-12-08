@@ -710,6 +710,8 @@ pub fn replace_profile(windows: &[Value], session_guid: &str, profile: &Table) -
 pub enum Folder {
     /// Contents came with it: this folder, whatever the profile says.
     Forced(String),
+    /// Start in the user's home directory, without probing `start_source`.
+    Home,
     /// The profile's working-directory rule decides, with this as the previous folder.
     Previous(String),
     None,
