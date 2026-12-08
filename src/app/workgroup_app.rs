@@ -751,6 +751,8 @@ impl App {
                 Made::Skipped => return Made::Skipped,
                 Made::Failed => return Made::Failed,
             }
+        } else if let Some(remote_id) = self.try_spawn_remote_peer(rect, guid.as_deref(), leader, instance_id, command.as_deref()) {
+            Some(remote_id)
         } else {
             self.start_tab = Some(t);
             let id = self.start_pane(rect, guid.as_deref());
@@ -786,6 +788,40 @@ impl App {
             }
         }
         Made::Pane(id)
+    }
+
+    /// When `leader` runs on a remote SSH framing conductor, starts the peer on that host over
+    /// `PANE_CHANNEL` (`framer.py` `pane`), preserving the leader's directory and workgroup env.
+    fn try_spawn_remote_peer(&mut self, rect: Rect, guid: Option<&str>, leader: PaneId, instance_id: &str, command: Option<&str>) -> Option<PaneId> {
+        static NEXT_FRAMER_PANE_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let cmd_str = command.unwrap_or("");
+        let (host_pane, c_guid, resyncing, dir, remote_host) = {
+            let lp = self.panes.get(&leader)?;
+            let c = lp.conductor.as_deref()?.innermost_framing()?;
+            let dir = self.git_directory(leader).or_else(|| c.current_directory.clone());
+            let rh = run::WorkgroupRemoteHost::from_conductor(c, dir.clone());
+            (leader, c.guid.clone(), c.waiting_to_resync, dir, rh)
+        };
+        let route = run::choose_peer_route(Some((host_pane, c_guid)), remote_host.as_ref(), resyncing, dir.as_deref(), cmd_str);
+        let run::PeerLaunchRoute::FramerPane { host_pane, conductor_guid, cwd, command } = route else {
+            return None;
+        };
+        let p = self.profile(guid);
+        let cell = self.profile_cell(&p);
+        let id = self.next_id;
+        let (cols, rows) = self.grid_size_in(rect, cell, self.pane_room_for(id, &p));
+        let token = NEXT_FRAMER_PANE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let pane = Pane::framer_pane(id, host_pane, conductor_guid.clone(), token, cols, rows);
+        self.install_pane(id, pane, &p, false);
+        self.next_id += 1;
+        let env = vec![
+            ("ITERM_WORKGROUP_ID".to_string(), instance_id.to_string()),
+            ("TERM_SESSION_ID".to_string(), format!("w0t0p{}:{}", id, conductor_guid)),
+        ];
+        if let Some(c) = self.panes.get_mut(&host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(&conductor_guid)) {
+            c.start_framer_pane(token, rows.max(1), cols.max(1), cwd, command, env);
+        }
+        Some(id)
     }
 
     /// Starts a Diff or Code Review peer that was waiting when the window was saved, as entering starts

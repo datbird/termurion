@@ -21,7 +21,11 @@ pub const NAME_MAX: usize = 64;
 pub struct Row {
     pub pid: i32,
     pub ppid: i32,
+    pub pgid: Option<i32>,
     pub fg: bool,
+    /// True unless `framer.py` appended `!` (`OFF_TERMINAL_MARKER`) to `stat`, meaning its stdio
+    /// is redirected off the pane's terminal (e.g. `caffeinate` or an MCP helper).
+    pub stdio_on_terminal: bool,
     pub start: Option<i64>,
     /// The command with controls, bidi and line-break characters made spaces, capped at
     /// `COMMAND_MAX` characters.
@@ -60,13 +64,20 @@ fn digits(text: &str) -> bool {
 }
 
 impl Row {
-    /// PSRow.init (`PIP:35-94`): pid, ppid, stat, an lstart of five words (letters, letters,
-    /// digits, hh:mm:ss, digits), then the command. `fg` is a "+" in the stat. An lstart that
-    /// does not read as a date leaves `start` empty; a line of another shape is no row.
+    /// PSRow.init (`PIP:35-94`): pid, ppid, optional pgid, stat, an lstart of five words (letters,
+    /// letters, digits, hh:mm:ss, digits), then the command. `fg` is a "+" in the stat;
+    /// `stdio_on_terminal` is false when `stat` carries `!`. An lstart that does not read as a
+    /// date leaves `start` empty; a line of another shape is no row.
     pub fn parse(line: &str) -> Option<Row> {
         let (pid, rest) = word(line);
         let (ppid, rest) = word(rest);
-        let (stat, rest) = word(rest);
+        let (third, rest) = word(rest);
+        let (pgid, stat, rest) = if digits(third) || third.strip_prefix('-').is_some_and(digits) {
+            let (stat, rest) = word(rest);
+            (third.parse().ok(), stat, rest)
+        } else {
+            (None, third, rest)
+        };
         let (dow, rest) = word(rest);
         let (month, rest) = word(rest);
         let (dom, rest) = word(rest);
@@ -79,7 +90,15 @@ impl Row {
             return None;
         }
         let start = lstart_seconds(&format!("{dow} {month} {dom} {time} {year}"));
-        Some(Row { pid: pid.parse().ok()?, ppid: ppid.parse().ok()?, fg: stat.contains('+'), start, command: clean(rest, COMMAND_MAX) })
+        Some(Row {
+            pid: pid.parse().ok()?,
+            ppid: ppid.parse().ok()?,
+            pgid,
+            fg: stat.contains('+'),
+            stdio_on_terminal: !stat.contains('!'),
+            start,
+            command: clean(rest, COMMAND_MAX),
+        })
     }
 
     /// nameOfProcess (`PIP:326-335`): the last path component of the command's first shell
@@ -225,12 +244,11 @@ impl Provider {
     }
 
     /// The rows as `proctree` processes (F23: pids are the positive ones). With `all` false
-    /// only the root and the foreground rows stay (Decision): the job is the deepest
-    /// foreground program, and a background command is never it.
-    fn procs_of(&self, all: bool) -> Vec<Proc> {
+    /// only the roots (`root` + tracked pane pids) and foreground rows stay.
+    fn procs_of_mode(&self, all: bool, only_on_terminal: bool) -> Vec<Proc> {
         self.rows
             .values()
-            .filter(|r| all || r.fg || r.pid == self.root)
+            .filter(|r| all || r.fg || r.pid == self.root || self.tracked.contains(&r.pid))
             .filter_map(|r| {
                 Some(Proc {
                     pid: u32::try_from(r.pid).ok()?,
@@ -238,11 +256,15 @@ impl Provider {
                     name: r.name().unwrap_or_default(),
                     created: r.start.map_or(0, |t| t.max(0) as u64),
                     gui: false,
-                    background: false,
+                    background: if only_on_terminal { !r.fg || !r.stdio_on_terminal } else { !r.fg },
                     cmdline: Some(r.command.clone()),
                 })
             })
             .collect()
+    }
+
+    fn procs_of(&self, all: bool) -> Vec<Proc> {
+        self.procs_of_mode(all, false)
     }
 
     /// The root and the foreground rows below it, for the job.
@@ -250,16 +272,36 @@ impl Provider {
         self.procs_of(false)
     }
 
-    /// The job of the shell `pid` and the names between it and the shell (lowercased, the
-    /// ancestors of `proctree`); the job's name is the remote's own spelling (F23).
-    pub fn job(&self, pid: i32) -> (Option<Job>, Vec<String>) {
-        let Ok(root) = u32::try_from(pid) else { return (None, Vec::new()) };
-        let procs = self.procs();
-        let job = crate::proctree::display_job(&procs, root).map(|j| match self.rows.get(&(j.pid as i32)).and_then(Row::name) {
+    fn with_remote_name(&self, j: Job) -> Job {
+        match self.rows.get(&(j.pid as i32)).and_then(Row::name) {
             Some(name) => Job { name, ..j },
             None => j,
-        });
-        (job, crate::proctree::ancestors(&procs, root))
+        }
+    }
+
+    /// The raw deepest foreground job under `pid` (including processes off the terminal).
+    pub fn deepest_foreground_job(&self, pid: i32) -> Option<Job> {
+        let root = u32::try_from(pid).ok()?;
+        let procs = self.procs_of_mode(false, false);
+        crate::proctree::display_job(&procs, root).map(|j| self.with_remote_name(j))
+    }
+
+    /// The job of the shell `pid` and the names between it and the shell (lowercased, the
+    /// ancestors of `proctree`); the job's name is the remote's own spelling (F23).
+    /// Prefers the deepest foreground job with `stdio_on_terminal`, falling back to the raw
+    /// deepest foreground job if no descendant is attached to the terminal.
+    pub fn job(&self, pid: i32) -> (Option<Job>, Vec<String>) {
+        let Ok(root) = u32::try_from(pid) else { return (None, Vec::new()) };
+        let procs_term = self.procs_of_mode(false, true);
+        let term_job = crate::proctree::display_job(&procs_term, root);
+        let procs_raw = self.procs_of_mode(false, false);
+        let raw_job = crate::proctree::display_job(&procs_raw, root);
+        let use_term = term_job.as_ref().is_some_and(|j| j.pid != root) || raw_job.as_ref().is_none_or(|j| j.pid == root);
+        if use_term {
+            (term_job.map(|j| self.with_remote_name(j)), crate::proctree::ancestors(&procs_term, root))
+        } else {
+            (raw_job.map(|j| self.with_remote_name(j)), crate::proctree::ancestors(&procs_raw, root))
+        }
     }
 
     /// Every program under the shell `pid` (not the shell), as the remote spells it: what the
@@ -458,5 +500,50 @@ mod tests {
         assert_eq!(p.cpu(), Some(1.0));
         p.handle("$begin cpu\n=-5\n");
         assert_eq!(p.cpu(), Some(0.0));
+    }
+
+    #[test]
+    fn a_remote_job_is_the_terminals_foreground_job() {
+        // New framer format includes pgid before stat and `!` for foreground helpers off the terminal.
+        let mut p = Provider::new(100);
+        p.track(100);
+        p.track(300);
+        p.handle(&format!(
+            "$begin ps\n\
+             +100 1 100 Ss {T0} -zsh\n\
+             +101 100 101 S+ Mon Sep 27 10:00:01 2026 claude\n\
+             +102 101 101 S+! Mon Sep 27 10:00:02 2026 caffeinate -i -t 300\n\
+             +300 200 300 Ss Mon Sep 27 10:00:02 2026 -zsh\n\
+             +301 300 301 S+ Mon Sep 27 10:00:03 2026 claude\n\
+             +302 301 301 S+! Mon Sep 27 10:00:04 2026 node /usr/lib/mcp.js\n"
+        ));
+        assert_eq!(p.rows()[&101].pgid, Some(101));
+        assert!(p.rows()[&101].stdio_on_terminal);
+        assert!(!p.rows()[&102].stdio_on_terminal);
+
+        // Display job skips off-terminal foreground helpers and names `claude`.
+        let (job, ancestors) = p.job(100);
+        assert_eq!(job.as_ref().map(|j| j.pid), Some(101));
+        assert_eq!(job.as_ref().map(|j| j.name.as_str()), Some("claude"));
+        assert_eq!(ancestors, ["claude"]);
+        // Raw deepest foreground job still sees `caffeinate`.
+        assert_eq!(p.deepest_foreground_job(100).map(|j| j.pid), Some(102));
+
+        // Remote tmux / tracked pane pid gets its own subtree's terminal foreground job too.
+        let (pane_job, pane_ancestors) = p.job(300);
+        assert_eq!(pane_job.as_ref().map(|j| j.pid), Some(301));
+        assert_eq!(pane_job.as_ref().map(|j| j.name.as_str()), Some("claude"));
+        assert_eq!(pane_ancestors, ["claude"]);
+
+        // If no descendant foreground job is on the terminal, fall back to the raw deepest foreground job.
+        let mut fallback = Provider::new(500);
+        fallback.handle(&format!(
+            "$begin ps\n\
+             +500 1 500 Ss {T0} -zsh\n\
+             +501 500 501 S+! Mon Sep 27 10:00:01 2026 batch-worker\n"
+        ));
+        let (fb_job, fb_ancestors) = fallback.job(500);
+        assert_eq!(fb_job.as_ref().map(|j| j.pid), Some(501));
+        assert_eq!(fb_ancestors, ["batch-worker"]);
     }
 }

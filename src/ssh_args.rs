@@ -301,6 +301,25 @@ impl Identity {
         }
         false
     }
+
+    /// Whether this SSH identity matches a reported session `(host, user)` (with optional
+    /// `discovered_hostname` learned from `hostname -f` on the conductor).
+    pub fn matches(&self, host: Option<&str>, user: Option<&str>, discovered_hostname: Option<&str>) -> bool {
+        if let (Some(u1), Some(u2)) = (&self.username, user)
+            && !u2.is_empty()
+            && u1 != u2
+        {
+            return false;
+        }
+        match host {
+            Some(h) if !h.is_empty() => {
+                h.eq_ignore_ascii_case(&self.hostname)
+                    || h.eq_ignore_ascii_case(&self.host)
+                    || discovered_hostname.is_some_and(|d| !d.is_empty() && h.eq_ignore_ascii_case(d))
+            }
+            _ => true,
+        }
+    }
 }
 
 /// ParsedSSHArguments (`PSA:10-192`).
@@ -322,6 +341,11 @@ impl ParsedArgs {
     pub fn identity(&self) -> Identity {
         Identity { host: self.host.clone(), hostname: self.hostname.clone(), username: self.username.clone(), port: self.port }
     }
+}
+
+/// Single-quotes `s` for a POSIX shell (`'` escaped cleanly).
+pub fn quote_posix(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// `%XX` decoded, as URL.user gives it; None when an escape is malformed.

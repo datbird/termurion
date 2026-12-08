@@ -14,7 +14,7 @@ use super::*;
 use crate::git_state::{self as gs, Fetched, GitPoller, PollGate};
 use crate::workgroup::{Mode, ToolbarItem};
 use crate::text_edit::EditKey;
-use crate::workgroup_git::{self as wgit, Selector};
+use crate::workgroup_git::{self as wgit, Selector, WorkgroupGitPollInputs, WorkgroupGitPollPolicy, WorkgroupGitStateFreshness};
 use std::collections::BTreeMap;
 
 /// A Diff member's deferred launch (`pendingDiffLaunch`): `queued` is the reload variant, whose
@@ -27,6 +27,10 @@ pub(super) struct Pending {
 /// The git side of one instance.
 pub(super) struct GitSide {
     pub poller: GitPoller,
+    /// Single-flight freshness state for deferred diff launches (`44d968681`).
+    pub freshness: WorkgroupGitStateFreshness,
+    /// In-flight numbered polls keyed by `cache_key(path, base, true)` -> poll number.
+    pub in_flight_polls: BTreeMap<String, u64>,
     /// The changed-file selector of each member that has the item, by config id.
     pub selectors: BTreeMap<String, Selector>,
     /// The Diff members waiting to launch, by config id.
@@ -47,7 +51,15 @@ impl GitSide {
             let mut poller = GitPoller::new(wgit::CADENCE.as_secs_f64(), Instant::now());
             poller.set_enabled(true);
             let selectors = w.sessions.iter().filter(|s| s.toolbar_items.contains(&ToolbarItem::ChangedFileSelector)).map(|s| (s.unique_identifier.clone(), Selector::default())).collect();
-            GitSide { poller, selectors, pending: BTreeMap::new(), fresh: false, launch: None }
+            GitSide {
+                poller,
+                freshness: WorkgroupGitStateFreshness::default(),
+                in_flight_polls: BTreeMap::new(),
+                selectors,
+                pending: BTreeMap::new(),
+                fresh: false,
+                launch: None,
+            }
         })
     }
 
@@ -123,10 +135,165 @@ impl App {
         Some(id)
     }
 
-    /// The directory the poller watches: the leader's current folder (Windows form), local only.
+    /// The directory the poller watches and whether it is local vs. backed by a remote conductor.
+    fn workgroup_dir_and_worker(&self, leader: PaneId) -> (Option<String>, Option<(PaneId, String)>) {
+        let Some(local) = self.own_shell(leader, |shell| is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref())) else {
+            return (None, None);
+        };
+        if local {
+            (self.git_directory(leader), None)
+        } else {
+            match self.remote_host_conductor_id(leader) {
+                Some(rc) => (self.git_directory(leader), Some(rc)),
+                None => (None, None),
+            }
+        }
+    }
+
+    /// The directory the poller watches: the leader's current folder, local only.
     fn workgroup_dir(&self, leader: PaneId) -> Option<String> {
         let local = self.own_shell(leader, |shell| is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref()))?;
         local.then(|| self.git_directory(leader)).flatten()
+    }
+
+    /// Context string identifying `(dir, base, worker)` for `WorkgroupGitStateFreshness`.
+    fn workgroup_git_context(dir: Option<&str>, base: Option<&str>, remote: Option<&(PaneId, String)>) -> String {
+        format!("{}\x01{}\x01{}", dir.unwrap_or(""), base.unwrap_or(""), remote.as_ref().map(|(_, g)| g.as_str()).unwrap_or("local"))
+    }
+
+    /// Inputs controlling whether an instance's workgroup git poller should run now (`44d968681`).
+    fn workgroup_poll_inputs(&self, inst: &super::workgroup_app::Instance, git: &GitSide, now: Instant) -> WorkgroupGitPollInputs {
+        let has_visible_member = inst.members().into_iter().any(|p| self.member_visible(p));
+        let awaiting_changes = !git.pending.is_empty();
+        let has_in_flight_poll = git.poller.has_poll_in_flight(now);
+        let leader = inst.leader;
+        let last_user_input = self.panes.get(&leader).and_then(|p| p.last_newline);
+        let last_output = self.activity.get(&leader).and_then(|a| a.last_output());
+        WorkgroupGitPollInputs {
+            has_visible_member,
+            awaiting_changes,
+            has_in_flight_poll,
+            now,
+            last_poll: git.poller.last_poll,
+            last_user_input,
+            last_output,
+        }
+    }
+
+    /// Dispatches a single-flight workgroup git poll to either the local worker or the remote conductor.
+    fn start_workgroup_poll(
+        &mut self,
+        instance: &str,
+        path: String,
+        base: Option<String>,
+        remote: Option<(PaneId, String)>,
+        invalidate: Option<String>,
+        now: Instant,
+    ) {
+        let (search, timeout) = (self.git_search_path(), self.git_timeout());
+        if let Some(inv) = invalidate {
+            if let Some((host_pane, guid)) = &remote {
+                if let Some(c) = self.panes.get_mut(host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid)) {
+                    c.invalidate_remote_git(&inv);
+                }
+            } else {
+                self.git_worker.invalidate(&inv);
+            }
+        }
+        let key = gs::cache_key(&path, base.as_deref(), true);
+        let poll_number = {
+            let Some(git) = self.workgroups.get_mut(instance).and_then(|i| i.git.as_mut()) else { return };
+            if git.poller.has_poll_in_flight(now) {
+                git.poller.note_poll_needed_when_done();
+                return;
+            }
+            let num = git.poller.begin_in_flight_poll(now);
+            git.poller.last_poll = Some(now);
+            git.in_flight_polls.insert(key.clone(), num);
+            num
+        };
+        if let Some((host_pane, guid)) = remote {
+            let req = gs::RemoteGitRequest {
+                path: path.clone(),
+                base,
+                include_diff_stats: true,
+                timeout_secs: timeout.as_secs().max(1),
+            };
+            let immediate = self
+                .panes
+                .get_mut(&host_pane)
+                .and_then(|p| p.conductor.as_deref_mut())
+                .and_then(|c| c.find_by_guid_mut(&guid))
+                .and_then(|c| c.request_remote_git(req));
+            if let Some(fetched) = immediate {
+                self.deliver_workgroup_poll(instance, &key, &path, Some(poll_number), fetched, None, now);
+            }
+        } else {
+            self.git_worker.request_workgroup(path, base, search, timeout);
+        }
+    }
+
+    fn deliver_workgroup_poll(
+        &mut self,
+        id: &str,
+        key: &str,
+        path: &str,
+        poll_number: Option<u64>,
+        fetched: Fetched,
+        launch: Option<gs::Launch>,
+        now: Instant,
+    ) -> bool {
+        let Some(inst) = self.workgroups.get(id) else { return false };
+        let base = Self::base_of(inst);
+        let (_, remote) = self.workgroup_dir_and_worker(inst.leader);
+        let ctx = Self::workgroup_git_context(Some(path), base.as_deref(), remote.as_ref());
+        let dir_matches = inst.git.as_ref().is_some_and(|g| g.poller.directory.as_deref() == Some(path));
+        if !dir_matches || gs::cache_key(path, base.as_deref(), true) != key {
+            return false;
+        }
+        let Some(git) = self.workgroups.get_mut(id).and_then(|i| i.git.as_mut()) else { return false };
+        let num = poll_number.or_else(|| git.in_flight_polls.remove(key)).unwrap_or(git.poller.started_poll_count);
+        git.in_flight_polls.remove(key);
+        let before = (git.poller.state.clone(), git.fresh);
+        if let Some(l) = launch {
+            git.launch = Some((path.to_string(), l));
+        }
+        let timed_out = fetched.timed_out;
+        let (matched, repoll) = git.poller.did_poll_numbered(path, num, fetched);
+        let mut changed = false;
+        if matched {
+            git.fresh = !timed_out;
+            let list: Vec<gs::FileStatus> = git.statuses().to_vec();
+            for s in git.selectors.values_mut() {
+                s.set(&list);
+            }
+            let delivery_count = git.poller.delivery_count;
+            let delivered_num = git.poller.delivered_poll_number.unwrap_or(num);
+            git.freshness.poller_did_update(delivery_count, delivered_num, timed_out, &ctx, now);
+            changed = before != (git.poller.state.clone(), git.fresh);
+        }
+        self.fire_deferred(id);
+        if repoll {
+            self.start_workgroup_poll(id, path.to_string(), base, remote, None, now);
+        }
+        changed
+    }
+
+    /// Requests fresh state for `instance` so stale pre-request results cannot launch Diff (`44d968681`).
+    fn request_fresh_workgroup_git(&mut self, instance: &str, invalidate: bool) {
+        let now = Instant::now();
+        let Some(inst) = self.workgroups.get(instance) else { return };
+        let (dir, remote) = self.workgroup_dir_and_worker(inst.leader);
+        let base = Self::base_of(inst);
+        let ctx = Self::workgroup_git_context(dir.as_deref(), base.as_deref(), remote.as_ref());
+        let Some(git) = self.workgroups.get_mut(instance).and_then(|i| i.git.as_mut()) else { return };
+        git.fresh = false;
+        let started = git.poller.started_poll_count;
+        git.freshness.fresh_state_requested(started, &ctx);
+        if let Some(path) = dir {
+            let inv = invalidate.then(|| path.clone());
+            self.start_workgroup_poll(instance, path, base, remote, inv, now);
+        }
     }
 
     /// The base the poller is asked for: None is HEAD.
@@ -134,35 +301,47 @@ impl App {
         (inst.git_base != wgit::DEFAULT_BASE && wgit::base_ok(&inst.git_base)).then(|| inst.git_base.clone())
     }
 
-    /// The poller of each instance (`WI:942`): the leader's folder, every 2 seconds, with the files and
-    /// the stats, against the instance's base. Deferred Diff launches fire from here. When to come back.
+    /// The poller of each instance (`WI:942`, throttled by `WorkgroupGitPollPolicy`): polls
+    /// only when a member is visible and either user input was recent, a Diff launch is waiting,
+    /// or 30s passed since active output. When to come back.
     pub(super) fn workgroup_git_tick(&mut self) -> Option<Instant> {
         if self.workgroups.is_empty() {
             return None;
         }
         let now = Instant::now();
-        let (search, timeout) = (self.git_search_path(), self.git_timeout());
         let gate = PollGate { visible: true, last_newline: Some(now), last_activity: None };
         let ids: Vec<String> = self.workgroups.values().filter(|i| i.git.is_some()).map(|i| i.id.clone()).collect();
         let mut due: Option<Instant> = None;
         for id in ids {
             let Some(inst) = self.workgroups.get(&id) else { continue };
-            let dir = self.workgroup_dir(inst.leader);
+            let (dir, remote) = self.workgroup_dir_and_worker(inst.leader);
             let base = Self::base_of(inst);
-            let Some(git) = self.workgroups.get_mut(&id).and_then(|i| i.git.as_mut()) else { continue };
-            let first = git.poller.last_poll.is_none();
-            let mut polls = vec![git.poller.set_directory(dir, &gate, now)];
-            if first {
-                polls.push(git.poller.bump(&gate, now));
+            let Some(git) = inst.git.as_ref() else { continue };
+            let inputs = self.workgroup_poll_inputs(inst, git, now);
+            let dir_changed = git.poller.directory != dir;
+            let Some(git_mut) = self.workgroups.get_mut(&id).and_then(|i| i.git.as_mut()) else { continue };
+            let mut inv = None;
+            if dir_changed {
+                let polls = git_mut.poller.set_directory(dir.clone(), &gate, now);
+                inv = polls.invalidate;
+                git_mut.in_flight_polls.clear();
             }
-            polls.push(git.poller.tick(&gate, now));
-            due = [due, git.poller.next_due()].into_iter().flatten().min();
-            for p in polls {
-                if let Some(path) = p.invalidate {
-                    self.git_worker.invalidate(&path);
+            let should_run = (dir_changed || WorkgroupGitPollPolicy::should_poll(&inputs)) && dir.is_some();
+            if should_run && let Some(path) = dir {
+                self.start_workgroup_poll(&id, path, base, remote, inv, now);
+            } else if let Some(inv_path) = inv {
+                if let Some((host_pane, guid)) = &remote {
+                    if let Some(c) = self.panes.get_mut(host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid)) {
+                        c.invalidate_remote_git(&inv_path);
+                    }
+                } else {
+                    self.git_worker.invalidate(&inv_path);
                 }
-                if let Some(path) = p.request {
-                    self.git_worker.request_workgroup(path, base.clone(), search.clone(), timeout);
+            }
+            if let (Some(inst), Some(git)) = (self.workgroups.get(&id), self.workgroups.get(&id).and_then(|i| i.git.as_ref())) {
+                let inputs = self.workgroup_poll_inputs(inst, git, now);
+                if let Some(delay) = WorkgroupGitPollPolicy::next_delay(&inputs) {
+                    due = [due, Some(now + delay)].into_iter().flatten().min();
                 }
             }
             self.fire_deferred(&id);
@@ -173,23 +352,16 @@ impl App {
     /// A worker answer: the instance whose directory and base made `key` takes it, its selectors are
     /// refreshed and a launch that waited for it may fire. True when something changed.
     pub(super) fn workgroup_git_answer(&mut self, key: &str, path: &str, fetched: Fetched, launch: Option<gs::Launch>) -> bool {
+        let now = Instant::now();
         let mut changed = false;
-        let ids: Vec<String> = self.workgroups.values().filter(|i| i.git.as_ref().is_some_and(|g| g.poller.directory.as_deref() == Some(path)) && gs::cache_key(path, Self::base_of(i).as_deref(), true) == key).map(|i| i.id.clone()).collect();
+        let ids: Vec<String> = self
+            .workgroups
+            .values()
+            .filter(|i| i.git.as_ref().is_some_and(|g| g.poller.directory.as_deref() == Some(path)) && gs::cache_key(path, Self::base_of(i).as_deref(), true) == key)
+            .map(|i| i.id.clone())
+            .collect();
         for id in ids {
-            let Some(git) = self.workgroups.get_mut(&id).and_then(|i| i.git.as_mut()) else { continue };
-            let before = (git.poller.state.clone(), git.fresh);
-            if let Some(l) = launch.clone() {
-                git.launch = Some((path.to_string(), l));
-            }
-            if git.poller.did_poll(path, fetched.clone()) {
-                git.fresh = true;
-                let list: Vec<gs::FileStatus> = git.statuses().to_vec();
-                for s in git.selectors.values_mut() {
-                    s.set(&list);
-                }
-            }
-            changed |= before != (git.poller.state.clone(), git.fresh);
-            self.fire_deferred(&id);
+            changed |= self.deliver_workgroup_poll(&id, key, path, None, fetched.clone(), launch.clone(), now);
         }
         changed
     }
@@ -199,7 +371,12 @@ impl App {
     pub(super) fn fire_deferred(&mut self, instance: &str) {
         let Some(inst) = self.workgroups.get(instance) else { return };
         let Some(git) = inst.git.as_ref() else { return };
-        let ready = git.ready();
+        let base = Self::base_of(inst);
+        let (dir, remote) = self.workgroup_dir_and_worker(inst.leader);
+        let ctx = Self::workgroup_git_context(dir.as_deref(), base.as_deref(), remote.as_ref());
+        let delivered = git.poller.delivered_poll_number.unwrap_or(0);
+        let latest_ok = !git.freshness.is_superseded(delivered, &ctx);
+        let ready = git.ready() && latest_ok;
         let due: Vec<String> = git.pending.keys().filter(|c| inst.pane_of(c).or_else(|| inst.non_peers.iter().find(|(k, _)| k == *c).map(|(_, p)| *p)).is_some_and(|p| wgit::diff_should_launch(self.member_visible(p), ready))).cloned().collect();
         for config in due {
             self.launch_diff(instance, &config);
@@ -315,21 +492,36 @@ impl App {
     }
 
     /// Reload of a Diff member (`reloadDiffWithDeferralIfNeeded`): a waiting launch fires when git has
-    /// changes; a running one restarts now with changes, or queues (with the Cancel overlay) without.
+    /// changes and the latest state is fresh; stale state requests a fresh poll first (`44d968681`).
     pub(super) fn diff_reload(&mut self, pane: PaneId) {
         let Some((instance, config)) = self.member_config(pane) else { return };
-        let Some(git) = self.workgroups.get(&instance).and_then(|i| i.git.as_ref()) else { return };
+        let now = Instant::now();
+        let Some(inst) = self.workgroups.get(&instance) else { return };
+        let Some(git) = inst.git.as_ref() else { return };
+        let (dir, remote) = self.workgroup_dir_and_worker(inst.leader);
+        let base = Self::base_of(inst);
+        let ctx = Self::workgroup_git_context(dir.as_deref(), base.as_deref(), remote.as_ref());
+        let delivered = git.poller.delivered_poll_number.unwrap_or(0);
+        let has_state = git.poller.state.is_some();
+        let is_fresh = git.freshness.is_fresh(delivered, has_state, &ctx, now);
         let (ready, waiting) = (git.ready(), git.pending.contains_key(&config));
         if waiting {
-            if ready {
+            if ready && is_fresh {
                 self.launch_diff(&instance, &config);
+            } else if !is_fresh {
+                self.request_fresh_workgroup_git(&instance, false);
             }
             return;
         }
-        if ready {
+        if ready && is_fresh {
             self.launch_diff(&instance, &config);
-        } else if let Some(git) = self.workgroups.get_mut(&instance).and_then(|i| i.git.as_mut()) {
-            git.pending.insert(config, Pending { queued: true });
+        } else {
+            if let Some(git) = self.workgroups.get_mut(&instance).and_then(|i| i.git.as_mut()) {
+                git.pending.insert(config, Pending { queued: true });
+            }
+            if !is_fresh {
+                self.request_fresh_workgroup_git(&instance, false);
+            }
             self.redraw();
         }
     }
@@ -350,18 +542,8 @@ impl App {
         let saved: Vec<String> = self.globals.get(wgit::RECENTS_KEY).and_then(|v| v.as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())).unwrap_or_default();
         let list = wgit::recents(&saved, &base, wgit::MAX_RECENTS);
         self.globals.set(wgit::RECENTS_KEY, toml::Value::Array(list.into_iter().map(toml::Value::String).collect()));
-        let now = Instant::now();
-        let gate = PollGate { visible: true, last_newline: Some(now), last_activity: None };
-        let (search, timeout) = (self.git_search_path(), self.git_timeout());
-        let request_base = self.workgroups.get(instance).and_then(Self::base_of);
+        self.request_fresh_workgroup_git(instance, false);
         let owners: Vec<(String, bool)> = {
-            let Some(inst) = self.workgroups.get_mut(instance) else { return };
-            let Some(git) = inst.git.as_mut() else { return };
-            git.fresh = false;
-            let polls = git.poller.bump(&gate, now);
-            if let Some(path) = polls.request {
-                self.git_worker.request_workgroup(path, request_base.clone(), search.clone(), timeout);
-            }
             let Some(inst) = self.workgroups.get(instance) else { return };
             inst.git.as_ref().map(|g| g.selectors.keys().map(|k| (k.clone(), inst.workgroup.session(k).is_some_and(|c| c.mode == Mode::Diff))).collect()).unwrap_or_default()
         };

@@ -1384,7 +1384,7 @@ pub const CACHE_TTL: Duration = Duration::from_secs(1);
 
 /// iTerm2's poll worker (`GPW:94-201`), basic key only: a state per path for 1 s, and the
 /// requests waiting on the one git run in flight per path.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct WorkerCache {
     /// The state and when it was made.
     cache: HashMap<String, (GitState, Instant)>,
@@ -1505,7 +1505,19 @@ pub struct GitPoller {
     /// The rate limiter's window end, and the invalidation waiting for it.
     limiter_until: Option<Instant>,
     limiter_block: Option<String>,
+    /// Monotonically increasing count of polls started (`44d968681`).
+    pub started_poll_count: u64,
+    /// Poll number of the latest delivered response (`44d968681`).
+    pub delivered_poll_number: Option<u64>,
+    /// Number of delivered responses (`44d968681`).
+    pub delivery_count: u64,
+    /// Active single-flight poll: `(started_at, poll_number)`.
+    pub poll_in_flight: Option<(Instant, u64)>,
+    /// Whether an invalidation/fresh request arrived while a poll was in flight.
+    pub poll_again_when_done: bool,
 }
+
+const IN_FLIGHT_POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// What the poller asks for.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1543,7 +1555,58 @@ impl GitPoller {
             next_fire: now + interval,
             limiter_until: None,
             limiter_block: None,
+            started_poll_count: 0,
+            delivered_poll_number: None,
+            delivery_count: 0,
+            poll_in_flight: None,
+            poll_again_when_done: false,
         }
+    }
+
+    /// True while a single-flight poll started within the last 30 s has not yet returned.
+    pub fn has_poll_in_flight(&self, now: Instant) -> bool {
+        self.poll_in_flight.is_some_and(|(started, _)| now.saturating_duration_since(started) < IN_FLIGHT_POLL_TIMEOUT)
+    }
+
+    /// Drops tracking for any in-flight poll (e.g. when the workgroup's directory changed).
+    pub fn forget_in_flight_poll(&mut self) {
+        self.poll_in_flight = None;
+        self.poll_again_when_done = false;
+    }
+
+    /// Marks that another poll should run once the in-flight one returns.
+    pub fn note_poll_needed_when_done(&mut self) {
+        self.poll_again_when_done = true;
+    }
+
+    /// Allocates and records a new single-flight poll number.
+    pub fn begin_in_flight_poll(&mut self, now: Instant) -> u64 {
+        self.started_poll_count += 1;
+        let num = self.started_poll_count;
+        self.poll_in_flight = Some((now, num));
+        self.poll_again_when_done = false;
+        num
+    }
+
+    /// Delivers a numbered poll response for `path`. Returns `(changed_or_matched, repoll_needed)`.
+    pub fn did_poll_numbered(&mut self, path: &str, poll_number: u64, fetched: Fetched) -> (bool, bool) {
+        let was_active = self.poll_in_flight.is_some_and(|(_, n)| n == poll_number);
+        if was_active {
+            self.poll_in_flight = None;
+        }
+        if self.directory.as_deref() != Some(path) {
+            return (false, false);
+        }
+        let repoll = was_active && self.poll_again_when_done;
+        self.poll_again_when_done = false;
+        if !fetched.timed_out {
+            self.has_fetched = true;
+        }
+        self.timed_out = fetched.timed_out;
+        self.state = fetched.state;
+        self.delivered_poll_number = Some(poll_number);
+        self.delivery_count += 1;
+        (true, repoll)
     }
 
     /// The knob changed: only the cadence; the running timer keeps its interval until the
@@ -1580,6 +1643,7 @@ impl GitPoller {
         self.directory = dir;
         self.has_fetched = false;
         self.timed_out = false;
+        self.forget_in_flight_poll();
         Polls { request: self.poll(gate, now), invalidate }
     }
 
@@ -1609,6 +1673,8 @@ impl GitPoller {
     /// An answer for `path` (`GP:112-139`). One for another directory than the current one
     /// is dropped (false); otherwise true, and the component redraws.
     pub fn did_poll(&mut self, path: &str, fetched: Fetched) -> bool {
+        self.poll_in_flight = None;
+        self.poll_again_when_done = false;
         if self.directory.as_deref() != Some(path) {
             return false;
         }
@@ -1617,6 +1683,7 @@ impl GitPoller {
         }
         self.timed_out = fetched.timed_out;
         self.state = fetched.state;
+        self.delivery_count += 1;
         true
     }
 
@@ -1718,6 +1785,323 @@ pub fn looks_like_git(command: &str) -> bool {
     let Some((first, _)) = command.split_once(' ') else { return false };
     let base = first.rsplit(['/', '\\']).next().unwrap_or(first).to_ascii_lowercase();
     base.strip_suffix(".exe").unwrap_or(&base) == "git"
+}
+
+/// Marker line emitted by `resources/ssh/it2_git_state.py`.
+pub const REMOTE_GIT_MARKER: &str = "it2-git-state:";
+
+/// Bundled `it2_git_state.py` script run on remote framing hosts.
+pub const REMOTE_GIT_STATE_SCRIPT: &str = include_str!("../resources/ssh/it2_git_state.py");
+
+const MAX_REMOTE_OUTPUT: usize = 4 * 1024 * 1024;
+const MAX_REMOTE_PAYLOAD_B64: usize = 2 * 1024 * 1024;
+const MAX_REMOTE_FILES: usize = 20_000;
+const MAX_REMOTE_PATH: usize = 4096;
+const MAX_REMOTE_BASE: usize = 256;
+const PYTHON_RETRY_INTERVAL: Duration = Duration::from_secs(30);
+pub const REMOTE_GIT_EXTRA_DEADLINE: Duration = Duration::from_secs(15);
+
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn valid_remote_arg(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && !s.chars().any(char::is_control)
+}
+
+/// Builds the `/bin/sh` command line that runs `it2_git_state.py` on a remote host using
+/// `python` (`iTermRemoteGitState.commandLine`). Variable inputs travel base64-encoded.
+pub fn remote_git_command_line(python: &str, path: &str, git_base: Option<&str>, include_diff_stats: bool, timeout_secs: u64) -> Result<String, &'static str> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    if !valid_remote_arg(python, MAX_REMOTE_PATH) {
+        return Err("invalid remote python path");
+    }
+    if !valid_remote_arg(path, MAX_REMOTE_PATH) {
+        return Err("invalid remote repo path");
+    }
+    let clean_base = git_base.filter(|b| !b.is_empty());
+    if let Some(base) = clean_base {
+        if base.starts_with('-') || !valid_remote_arg(base, MAX_REMOTE_BASE) {
+            return Err("invalid remote git base");
+        }
+    }
+    let mut request = serde_json::json!({
+        "path": path,
+        "stats": include_diff_stats,
+        "timeout": timeout_secs as f64,
+    });
+    if let Some(base) = clean_base {
+        request["base"] = serde_json::Value::String(base.to_string());
+    }
+    let req_json = serde_json::to_vec(&request).map_err(|_| "encode error")?;
+    let req_b64 = STANDARD.encode(req_json);
+    let script_b64 = STANDARD.encode(REMOTE_GIT_STATE_SCRIPT.as_bytes());
+    let bootstrap = format!("import base64;exec(compile(base64.b64decode('{script_b64}'),'it2_git_state.py','exec'))");
+    Ok(format!("{} -c {} {}", shell_quote(python), shell_quote(&bootstrap), shell_quote(&req_b64)))
+}
+
+/// Result of decoding `it2_git_state.py` output.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct RemoteGitDecode {
+    pub state: Option<GitState>,
+    pub timed_out: bool,
+    pub well_formed: bool,
+}
+
+fn decode_remote_change(name: &str) -> Change {
+    match name {
+        "modified" => Change::Modified,
+        "added" => Change::Added,
+        "deleted" => Change::Deleted,
+        "renamed" => Change::Renamed,
+        "typechange" => Change::TypeChange,
+        "untracked" => Change::Untracked,
+        "conflicted" => Change::Conflicted,
+        _ => Change::None,
+    }
+}
+
+fn decode_remote_repo_state(name: &str) -> RepoState {
+    match name {
+        "merge" => RepoState::Merge,
+        "revert" => RepoState::Revert,
+        "cherrypick" => RepoState::Cherrypick,
+        "bisect" => RepoState::Bisect,
+        "rebase" => RepoState::Rebase,
+        "apply" => RepoState::Apply,
+        _ => RepoState::None,
+    }
+}
+
+fn extract_remote_json(output: &str) -> Option<serde_json::Map<String, serde_json::Value>> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let tail = if output.len() > MAX_REMOTE_OUTPUT {
+        let mut start = output.len() - MAX_REMOTE_OUTPUT;
+        while !output.is_char_boundary(start) {
+            start += 1;
+        }
+        &output[start..]
+    } else {
+        output
+    };
+    let line = tail.lines().rev().find(|l| l.contains(REMOTE_GIT_MARKER))?;
+    let (_, after) = line.split_once(REMOTE_GIT_MARKER)?;
+    let encoded = after.trim();
+    if encoded.is_empty() || encoded.len() > MAX_REMOTE_PAYLOAD_B64 {
+        return None;
+    }
+    let decoded = STANDARD.decode(encoded.as_bytes()).ok()?;
+    serde_json::from_slice::<serde_json::Value>(&decoded).ok()?.as_object().cloned()
+}
+
+/// Decodes `it2_git_state.py` output arriving over a remote pty (`iTermRemoteGitState.state`).
+pub fn parse_remote_git_state(output: &str) -> RemoteGitDecode {
+    let Some(obj) = extract_remote_json(output) else {
+        return RemoteGitDecode::default();
+    };
+    if obj.get("timeout").and_then(|v| v.as_bool()) == Some(true) {
+        return RemoteGitDecode { state: None, timed_out: true, well_formed: true };
+    }
+    if obj.contains_key("error") {
+        return RemoteGitDecode { state: None, timed_out: false, well_formed: false };
+    }
+    let Some(branch_raw) = obj.get("branch").and_then(|v| v.as_str()) else {
+        // `{"repo": false}` is well-formed non-repository output.
+        return RemoteGitDecode { state: None, timed_out: false, well_formed: true };
+    };
+    let clean = |s: &str, cap: usize| crate::inert_files::display_text(s, cap, false);
+    let mut state = GitState {
+        branch: clean(branch_raw, 256),
+        ahead: clean(obj.get("ahead").and_then(|v| v.as_str()).unwrap_or(""), 32),
+        behind: clean(obj.get("behind").and_then(|v| v.as_str()).unwrap_or(""), 32),
+        dirty: obj.get("dirty").and_then(|v| v.as_bool()).unwrap_or(false),
+        adds: obj.get("adds").and_then(|v| v.as_i64()).unwrap_or(0),
+        deletes: obj.get("deletes").and_then(|v| v.as_i64()).unwrap_or(0),
+        repo_state: decode_remote_repo_state(obj.get("repoState").and_then(|v| v.as_str()).unwrap_or("")),
+        ..Default::default()
+    };
+    if let Some(stats) = obj.get("stats").and_then(|v| v.as_object()) {
+        state.files_added = stats.get("filesAdded").and_then(|v| v.as_i64()).unwrap_or(0);
+        state.files_modified = stats.get("filesModified").and_then(|v| v.as_i64()).unwrap_or(0);
+        state.files_deleted = stats.get("filesDeleted").and_then(|v| v.as_i64()).unwrap_or(0);
+        state.lines_inserted = stats.get("linesInserted").and_then(|v| v.as_i64()).unwrap_or(0);
+        state.lines_deleted = stats.get("linesDeleted").and_then(|v| v.as_i64()).unwrap_or(0);
+    }
+    if let Some(files) = obj.get("files").and_then(|v| v.as_array()) {
+        let mut parsed = Vec::with_capacity(files.len().min(MAX_REMOTE_FILES));
+        for entry in files.iter().take(MAX_REMOTE_FILES) {
+            let Some(arr) = entry.as_array() else { continue };
+            if arr.len() != 3 {
+                continue;
+            }
+            let (Some(p), Some(idx), Some(wd)) = (arr[0].as_str(), arr[1].as_str(), arr[2].as_str()) else { continue };
+            let path = clean(p, MAX_REMOTE_PATH);
+            if path.is_empty() {
+                continue;
+            }
+            parsed.push(FileStatus { path, index: decode_remote_change(idx), workdir: decode_remote_change(wd) });
+        }
+        state.file_statuses = Some(parsed);
+    }
+    RemoteGitDecode { state: Some(state), timed_out: false, well_formed: true }
+}
+
+/// Request queued inside `RemoteGitWorker` (status bar or workgroup).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteGitRequest {
+    pub path: String,
+    pub base: Option<String>,
+    pub include_diff_stats: bool,
+    pub timeout_secs: u64,
+}
+
+/// Command the conductor must execute for `RemoteGitWorker`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteGitRunCmd {
+    pub key: String,
+    pub generation: u64,
+    pub command_line: String,
+    pub deadline: Duration,
+}
+
+/// What `RemoteGitWorker::request` returns synchronously.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteGitAction {
+    Cached(Fetched),
+    Joined,
+    LookupPython,
+    Run(RemoteGitRunCmd),
+    Invalid,
+}
+
+#[derive(Clone, Debug)]
+struct RemotePending {
+    req: RemoteGitRequest,
+    generation: u64,
+}
+
+/// Per-conductor remote git worker (`iTermRemoteGitPollWorker`): 1 s TTL cache, single-flight
+/// coalescing by `(path, base, include_diff_stats)`, generation-gated invalidation, and
+/// cached remote Python interpreter path (`sys.executable`) with 30 s retry on failure.
+#[derive(Clone, Debug, Default)]
+pub struct RemoteGitWorker {
+    cache: WorkerCache,
+    pending: HashMap<String, RemotePending>,
+    generation: u64,
+    python: Option<String>,
+    python_failed_at: Option<Instant>,
+    looking_up_python: bool,
+    waiting_for_python: Vec<(String, RemoteGitRequest)>,
+}
+
+impl RemoteGitWorker {
+    /// Looks up the cached state or begins/joins a remote poll (`requestPath`).
+    pub fn request(&mut self, req: RemoteGitRequest, now: Instant) -> RemoteGitAction {
+        let key = cache_key(&req.path, req.base.as_deref(), req.include_diff_stats);
+        match self.cache.lookup(&key, now) {
+            Lookup::Cached(state) => RemoteGitAction::Cached(Fetched { state, timed_out: false }),
+            Lookup::Joined if self.pending.contains_key(&key) => RemoteGitAction::Joined,
+            Lookup::Joined | Lookup::Start => {
+                if let Some(py) = self.python.clone() {
+                    let Ok(command_line) = remote_git_command_line(&py, &req.path, req.base.as_deref(), req.include_diff_stats, req.timeout_secs) else {
+                        self.cache.pending.remove(&key);
+                        return RemoteGitAction::Invalid;
+                    };
+                    let generation = self.generation;
+                    let deadline = Duration::from_secs(req.timeout_secs) + REMOTE_GIT_EXTRA_DEADLINE;
+                    self.pending.insert(key.clone(), RemotePending { req, generation });
+                    RemoteGitAction::Run(RemoteGitRunCmd { key, generation, command_line, deadline })
+                } else if self.python_failed_at.is_some_and(|t| now.saturating_duration_since(t) < PYTHON_RETRY_INTERVAL) {
+                    self.cache.pending.remove(&key);
+                    RemoteGitAction::Cached(Fetched::default())
+                } else {
+                    self.waiting_for_python.push((key, req));
+                    if self.looking_up_python {
+                        RemoteGitAction::Joined
+                    } else {
+                        self.looking_up_python = true;
+                        RemoteGitAction::LookupPython
+                    }
+                }
+            }
+        }
+    }
+
+    /// Supplies `sys.executable` from `framerExecPythonStatements("return sys.executable")`.
+    pub fn finish_python_lookup(&mut self, python: Option<String>, now: Instant) -> (Vec<RemoteGitRunCmd>, Vec<String>) {
+        self.looking_up_python = false;
+        let queued = std::mem::take(&mut self.waiting_for_python);
+        let clean_py = python.map(|p| p.trim().to_string()).filter(|p| valid_remote_arg(p, MAX_REMOTE_PATH));
+        let Some(py) = clean_py else {
+            self.python_failed_at = Some(now);
+            let mut failed_paths = Vec::new();
+            for (key, req) in queued {
+                self.cache.pending.remove(&key);
+                if !failed_paths.contains(&req.path) {
+                    failed_paths.push(req.path);
+                }
+            }
+            return (Vec::new(), failed_paths);
+        };
+        self.python = Some(py.clone());
+        self.python_failed_at = None;
+        let mut runs = Vec::new();
+        let mut failed_paths = Vec::new();
+        for (key, req) in queued {
+            if self.pending.contains_key(&key) {
+                continue;
+            }
+            match remote_git_command_line(&py, &req.path, req.base.as_deref(), req.include_diff_stats, req.timeout_secs) {
+                Ok(command_line) => {
+                    let generation = self.generation;
+                    let deadline = Duration::from_secs(req.timeout_secs) + REMOTE_GIT_EXTRA_DEADLINE;
+                    self.pending.insert(key.clone(), RemotePending { req, generation });
+                    runs.push(RemoteGitRunCmd { key, generation, command_line, deadline });
+                }
+                Err(_) => {
+                    self.cache.pending.remove(&key);
+                    if !failed_paths.contains(&req.path) {
+                        failed_paths.push(req.path);
+                    }
+                }
+            }
+        }
+        (runs, failed_paths)
+    }
+
+    /// Invalidates cached entries for `path` and ensures in-flight runs won't populate cache.
+    pub fn invalidate(&mut self, path: &str) {
+        self.generation += 1;
+        self.cache.invalidate(path);
+    }
+
+    /// Finishes an in-flight remote git command (`key`, `gen`) with its pty output and exit status.
+    pub fn finish(&mut self, key: &str, generation: u64, output: &str, status: i32, now: Instant) -> Option<(String, Fetched)> {
+        let pending = self.pending.remove(key)?;
+        let decoded = parse_remote_git_state(output);
+        let fetched = if decoded.well_formed && status == 0 {
+            Fetched { state: decoded.state, timed_out: decoded.timed_out }
+        } else if decoded.timed_out {
+            Fetched { state: None, timed_out: true }
+        } else {
+            Fetched::default()
+        };
+        if generation == self.generation && pending.generation == self.generation {
+            let resolved = self.cache.finish(key, fetched, now);
+            Some((pending.req.path, resolved))
+        } else {
+            self.cache.pending.remove(key);
+            Some((pending.req.path, fetched))
+        }
+    }
+
+    /// Clears `pending` and drops queued Python waiters when the conductor disconnects/resets.
+    pub fn clear_pending(&mut self) {
+        self.pending.clear();
+        self.waiting_for_python.clear();
+        self.looking_up_python = false;
+        self.cache.pending.clear();
+    }
 }
 
 /// The timeout warning's variants (`GIT:153-160`), the long one first; U+26A0 without the
@@ -3339,5 +3723,124 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc d.rs\0";
         assert_eq!(nope.file_statuses, Some(vec![st("b.txt", Change::None, Change::Modified)]), "an unresolved base keeps the HEAD list");
         let dash = fetch_state_with(&run, &git, &dir, timeout, Some("-x"), true).state.expect("a state");
         assert_eq!(dash.file_statuses, nope.file_statuses, "an option is no base");
+    }
+
+    #[test]
+    fn remote_git_state_runs_git_there() {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        // Full decode with pty CRLF, leading MOTD noise, file statuses, and stats.
+        let payload = serde_json::json!({
+            "branch": "main",
+            "ahead": "2",
+            "behind": "",
+            "dirty": true,
+            "adds": 3,
+            "deletes": 1,
+            "repoState": "rebase",
+            "files": [
+                ["a b.txt", "modified", "none"],
+                ["c", "none", "conflicted"],
+                ["d", "renamed", "untracked"]
+            ],
+            "stats": {
+                "filesAdded": 4,
+                "filesModified": 5,
+                "filesDeleted": 6,
+                "linesInserted": 7,
+                "linesDeleted": 8
+            }
+        });
+        let raw = format!("motd\r\n{REMOTE_GIT_MARKER}{}\r\n", STANDARD.encode(payload.to_string().as_bytes()));
+        let decoded = parse_remote_git_state(&raw);
+        assert!(decoded.well_formed);
+        assert!(!decoded.timed_out);
+        let st = decoded.state.expect("decoded state");
+        assert_eq!(st.branch, "main");
+        assert_eq!((st.ahead.as_str(), st.behind.as_str()), ("2", ""));
+        assert!(st.dirty);
+        assert_eq!((st.adds, st.deletes), (3, 1));
+        assert_eq!(st.repo_state, RepoState::Rebase);
+        assert_eq!((st.files_added, st.files_modified, st.files_deleted), (4, 5, 6));
+        assert_eq!((st.lines_inserted, st.lines_deleted), (7, 8));
+        assert_eq!(
+            st.file_statuses,
+            Some(vec![
+                FileStatus { path: "a b.txt".into(), index: Change::Modified, workdir: Change::None },
+                FileStatus { path: "c".into(), index: Change::None, workdir: Change::Conflicted },
+                FileStatus { path: "d".into(), index: Change::Renamed, workdir: Change::Untracked },
+            ])
+        );
+
+        // Not-a-repo, timeout, error, and garbage inputs.
+        let not_repo = format!("{REMOTE_GIT_MARKER}{}\n", STANDARD.encode(br#"{"repo":false}"#));
+        assert_eq!(parse_remote_git_state(&not_repo), RemoteGitDecode { state: None, timed_out: false, well_formed: true });
+        let timed_out = format!("{REMOTE_GIT_MARKER}{}\n", STANDARD.encode(br#"{"timeout":true}"#));
+        assert_eq!(parse_remote_git_state(&timed_out), RemoteGitDecode { state: None, timed_out: true, well_formed: true });
+        let errored = format!("{REMOTE_GIT_MARKER}{}\n", STANDARD.encode(br#"{"error":"KeyError"}"#));
+        assert_eq!(parse_remote_git_state(&errored), RemoteGitDecode { state: None, timed_out: false, well_formed: false });
+        assert!(!parse_remote_git_state("python3: not found\r\n").well_formed);
+        assert!(!parse_remote_git_state(&format!("{REMOTE_GIT_MARKER}!!!")).well_formed);
+
+        // Command-line validation rejects control chars and leading-dash git base options.
+        assert!(remote_git_command_line("/usr/bin/python3", "/srv/repo", Some("-rf"), false, 10).is_err());
+        assert!(remote_git_command_line("/usr/bin/python3", "/srv/repo\nrm", None, false, 10).is_err());
+        let cmd = remote_git_command_line("/usr/bin/python3", "/srv/it's \"$HOME\"", Some("HEAD~1"), true, 20).expect("valid command line");
+        assert!(cmd.starts_with("'/usr/bin/python3' -c "));
+
+        // Worker coalescing, Python lookup caching, TTL cache hit, and invalidation.
+        let t0 = Instant::now();
+        let mut worker = RemoteGitWorker::default();
+        let req = RemoteGitRequest { path: "/srv/repo".into(), base: None, include_diff_stats: false, timeout_secs: 10 };
+        assert_eq!(worker.request(req.clone(), t0), RemoteGitAction::LookupPython);
+        assert_eq!(worker.request(req.clone(), t0), RemoteGitAction::Joined);
+        let (runs, failed) = worker.finish_python_lookup(Some("/usr/bin/python3\n".into()), t0);
+        assert!(failed.is_empty());
+        assert_eq!(runs.len(), 1);
+        let run = &runs[0];
+        let ans = format!("{REMOTE_GIT_MARKER}{}\r\n", STANDARD.encode(br#"{"branch":"dev","dirty":false}"#));
+        let (path, fetched) = worker.finish(&run.key, run.generation, &ans, 0, t0 + Duration::from_millis(50)).expect("reply");
+        assert_eq!(path, "/srv/repo");
+        assert_eq!(fetched.state.as_ref().map(|s| s.branch.as_str()), Some("dev"));
+        // Subsequent request within 1 s hits TTL cache without running python.
+        assert!(matches!(worker.request(req.clone(), t0 + Duration::from_millis(200)), RemoteGitAction::Cached(_)));
+        // Invalidation clears cache and triggers a fresh run.
+        worker.invalidate("/srv/repo");
+        assert!(matches!(worker.request(req, t0 + Duration::from_millis(200)), RemoteGitAction::Run(_)));
+
+        // Identity matching supports host/hostname/discovered_hostname + username filtering.
+        let id = crate::ssh_args::Identity { host: "bastion".into(), hostname: "10.0.0.5".into(), username: Some("alice".into()), port: 22 };
+        assert!(id.matches(Some("box.internal"), Some("alice"), Some("box.internal")));
+        assert!(!id.matches(Some("box.internal"), Some("bob"), Some("box.internal")));
+
+        // Run the actual bundled `it2_git_state.py` if python3 and git are available on this host.
+        if let (Some(git), Ok(py_ok)) = (
+            find_git(&std::env::var("PATH").unwrap_or_default(), &crate::localfs::is_file),
+            std::process::Command::new("python3").arg("--version").output().map(|o| o.status.success()),
+        ) && py_ok
+        {
+            let (_td, dir) = temp("remote-git-real");
+            let g = |args: &[&str]| {
+                let out = std::process::Command::new(&git).current_dir(&dir).args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]).args(args).output().expect("git");
+                assert!(out.status.success());
+            };
+            g(&["init", "-q"]);
+            fs::write(dir.join("f.txt"), "hello\n").unwrap();
+            g(&["add", "."]);
+            g(&["commit", "-q", "-m", "init"]);
+            fs::write(dir.join("f.txt"), "hello\nworld\n").unwrap();
+            fs::write(dir.join("new.txt"), "untracked\n").unwrap();
+
+            let line = remote_git_command_line("python3", &dir.display().to_string(), None, true, 15).expect("cmd");
+            // Execute via POSIX shell_words -> python3 -c '<bootstrap>' '<req>' to test cross-platform parity.
+            let parts = crate::ssh_args::shell_words(&line);
+            let out = std::process::Command::new("python3").args(&parts[1..]).output().expect("run python3");
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let dec = parse_remote_git_state(&stdout);
+            assert!(dec.well_formed, "stdout={stdout:?} stderr={:?}", String::from_utf8_lossy(&out.stderr));
+            let s = dec.state.expect("git state");
+            assert!(s.dirty);
+            assert_eq!(s.adds, 1);
+            assert_eq!((s.files_added, s.files_modified, s.lines_inserted), (1, 1, 1));
+        }
     }
 }

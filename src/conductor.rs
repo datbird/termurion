@@ -129,6 +129,9 @@ pub enum Command {
     FramerIT2Listen(String),
     FramerIT2Send { connid: String, data: Vec<u8> },
     FramerIT2Close(String),
+    FramerPane { rows: u16, cols: u16, cwd: String, command: String, environment: Vec<(String, String)> },
+    FramerPaneSize { pid: i32, rows: u16, cols: u16 },
+    FramerPanes,
 }
 
 impl Command {
@@ -151,6 +154,12 @@ impl Command {
             Command::FramerIT2Listen(path) => vec!["it2listen".to_string(), path.clone()],
             Command::FramerIT2Send { connid, data } => vec!["it2send".to_string(), connid.clone(), b64(data)],
             Command::FramerIT2Close(connid) => vec!["it2close".to_string(), connid.clone()],
+            Command::FramerPane { rows, cols, cwd, command, environment } => {
+                std::iter::once("pane".to_string())
+                    .chain([rows.to_string(), cols.to_string(), cwd.clone(), command.clone()])
+                    .chain(environment.iter().map(|(k, v)| format!("{k}={v}")))
+                    .collect()
+            }
             _ => self.string_value().split('\n').map(String::from).collect(),
         }
     }
@@ -194,6 +203,13 @@ impl Command {
             Command::FramerIT2Listen(path) => lines(&["it2listen", path]),
             Command::FramerIT2Send { connid, data } => lines(&["it2send", connid, &b64(data)]),
             Command::FramerIT2Close(connid) => lines(&["it2close", connid]),
+            Command::FramerPane { rows, cols, cwd, command, environment } => std::iter::once("pane".to_string())
+                .chain([rows.to_string(), cols.to_string(), cwd.clone(), command.clone()])
+                .chain(environment.iter().map(|(k, v)| format!("{k}={v}")))
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Command::FramerPaneSize { pid, rows, cols } => format!("panesize\n{pid}\n{rows}\n{cols}"),
+            Command::FramerPanes => "panes".into(),
         }
     }
 
@@ -234,6 +250,9 @@ impl Command {
             Command::FramerIT2Listen(path) => format!("it2listen {path}"),
             Command::FramerIT2Send { connid, data } => format!("it2send {connid} ({} bytes)", data.len()),
             Command::FramerIT2Close(connid) => format!("it2close {connid}"),
+            Command::FramerPane { rows, cols, cwd, .. } => format!("pane {rows}x{cols} in {cwd}"),
+            Command::FramerPaneSize { pid, rows, cols } => format!("panesize {pid} {rows}x{cols}"),
+            Command::FramerPanes => "panes".into(),
         }
     }
 
@@ -493,6 +512,44 @@ pub enum Effect {
     },
     /// Dismiss any pending on-screen authorization prompt for `guid` (fail-closed teardown/recovery).
     It2DismissPrompt { guid: String },
+    /// Remote git state answer for `(key, path)` from this conductor's `RemoteGitWorker`.
+    RemoteGitDone {
+        guid: String,
+        key: String,
+        path: String,
+        fetched: crate::git_state::Fetched,
+    },
+    /// Ephemeral Claude Code remote python execution answer.
+    ClaudePyDone {
+        guid: String,
+        op_id: u64,
+        ok: bool,
+        output: String,
+    },
+    /// Remote shell command answer for Claude Code (e.g. `CLAUDE_CONFIG_DIR` probe).
+    ClaudeCmdDone {
+        guid: String,
+        op_id: u64,
+        output: String,
+        status: i32,
+    },
+    /// Remote workgroup peer `pane` command started on this conductor (`PANE_CHANNEL = 3`).
+    FramerPaneStarted {
+        token: u64,
+        guid: String,
+        pid: Result<i32, String>,
+    },
+    /// Remote workgroup peer `pane` process terminated (`%terminate <pid> <rc>`).
+    FramerPaneExited {
+        guid: String,
+        pid: i32,
+        rc: i32,
+    },
+    /// Answer to `panes` command after recovery/reattach.
+    FramerPanesList {
+        guid: String,
+        pids: Vec<i32>,
+    },
 }
 
 /// What an unhook restores (Decision: the remote host and the working directory).
@@ -567,6 +624,10 @@ pub enum Handler {
     IT2Listen,
     /// Framer `runpy` writing `~/.iterm2/it2-grants/<id>`: exit status 0 persists the grant.
     It2GrantWrite(crate::it2_host_grants::IT2HostGrant),
+    /// Framer `pane` reply: lines carry the spawned remote pid (`PANE_CHANNEL = 3`).
+    FramerPaneStart { token: u64, lines: Vec<String> },
+    /// Framer `panes` reply: space-separated pids of running panes.
+    FramerPanes(Vec<String>),
 }
 
 /// The most a pipeline holds before it stops taking commands (`CD:2986-3010`).
@@ -907,6 +968,10 @@ pub struct Conductor {
     pub(crate) waiting_to_resync: bool,
     /// The code of the next `reset2` (None: a fresh one), so a test can know it.
     pub(crate) reset_code: Option<String>,
+    /// Per-conductor remote git poll worker (`RemoteGitState`).
+    pub(crate) remote_git: crate::git_state::RemoteGitWorker,
+    /// Active remote `pane` processes (`PANE_CHANNEL = 3`) started on this conductor.
+    pub(crate) framer_panes: BTreeSet<i32>,
     /// Every background job completion, for the tests.
     #[cfg(test)]
     pub(crate) completed: Vec<(Purpose, Vec<u8>, i32)>,
@@ -1009,6 +1074,8 @@ impl Conductor {
             current_directory: None,
             waiting_to_resync: false,
             reset_code: None,
+            remote_git: crate::git_state::RemoteGitWorker::default(),
+            framer_panes: BTreeSet::new(),
             #[cfg(test)]
             completed: Vec::new(),
             line_prefix: format!("\u{3}{prefix_uuid}"),
@@ -1450,6 +1517,7 @@ impl Conductor {
     pub fn cancel_all(&mut self) {
         let mut canceled: Vec<Context> = self.written().cloned().collect();
         canceled.extend(self.queue.drain_all());
+        self.remote_git.clear_pending();
         self.state = State::Ground;
         self.in_transition(|c| {
             for context in canceled {
@@ -1681,7 +1749,12 @@ impl Conductor {
             .filter(|c| {
                 matches!(
                     c.handler,
-                    Handler::Ephemeral(..) | Handler::File { .. } | Handler::FlowOn { .. } | Handler::FlowGrant { .. }
+                    Handler::Ephemeral(..)
+                        | Handler::File { .. }
+                        | Handler::FlowOn { .. }
+                        | Handler::FlowGrant { .. }
+                        | Handler::FramerPaneStart { .. }
+                        | Handler::FramerPanes(..)
                 )
             })
             .cloned()
@@ -1799,7 +1872,7 @@ impl Conductor {
             }
             // A reply past the limit is dropped, not a reason to fail the connection: what
             // was kept then reads as an invalid reply.
-            Handler::Ephemeral(_, lines) | Handler::FlowOn { lines, .. } => {
+            Handler::Ephemeral(_, lines) | Handler::FlowOn { lines, .. } | Handler::FramerPaneStart { lines, .. } | Handler::FramerPanes(lines) => {
                 let kept: usize = lines.iter().map(String::len).sum();
                 if lines.len() < LOGIN_LIMIT.1 && kept + line.len() <= LOGIN_LIMIT.0 {
                     lines.push(line.to_string());
@@ -1875,6 +1948,19 @@ impl Conductor {
                 if matches!(context.handler, Handler::IT2Listen) {
                     self.it2_proxy.listen_succeeded = false;
                 }
+                if let Handler::FramerPaneStart { token, .. } = &context.handler {
+                    self.effects.push(Effect::FramerPaneStarted {
+                        token: *token,
+                        guid: self.guid.clone(),
+                        pid: Err("pane launch aborted".into()),
+                    });
+                }
+                if let Handler::FramerPanes(_) = &context.handler {
+                    self.effects.push(Effect::FramerPanesList {
+                        guid: self.guid.clone(),
+                        pids: Vec::new(),
+                    });
+                }
                 return false;
             }
         };
@@ -1932,6 +2018,35 @@ impl Conductor {
                 if status == 0 {
                     self.effects.push(Effect::It2GrantMinted { guid: self.guid.clone(), grant: grant.clone() });
                 }
+            }
+            Handler::FramerPaneStart { token, lines } => {
+                let text = lines.concat();
+                let parsed = if status == 0 {
+                    text.trim().parse::<i32>().map_err(|_| format!("invalid pane pid: {text}"))
+                } else {
+                    Err(if text.trim().is_empty() { format!("pane exited with status {status}") } else { text.trim().to_string() })
+                };
+                if let Ok(pid) = parsed {
+                    self.framer_panes.insert(pid);
+                    self.flow_pane_did_start(pid);
+                    self.register_tracked_pid(pid);
+                }
+                self.effects.push(Effect::FramerPaneStarted {
+                    token: *token,
+                    guid: self.guid.clone(),
+                    pid: parsed,
+                });
+            }
+            Handler::FramerPanes(lines) => {
+                let pids = if status == 0 {
+                    lines.concat().split_whitespace().filter_map(|s| s.parse::<i32>().ok()).collect()
+                } else {
+                    Vec::new()
+                };
+                self.effects.push(Effect::FramerPanesList {
+                    guid: self.guid.clone(),
+                    pids,
+                });
             }
         }
         false
@@ -3371,7 +3486,7 @@ mod tests {
         let mut effects = Vec::new();
         for out in outs {
             match out {
-                Out::Screen(_) | Out::Side { .. } | Out::Raw(_) | Out::FlowExecuted { .. } => {}
+                Out::Screen(_) | Out::Side { .. } | Out::Pane { .. } | Out::Raw(_) | Out::FlowExecuted { .. } => {}
                 Out::Ssh(Token::Init(init), _) => {
                     let mut c = hook(&init, current.take());
                     c.start();

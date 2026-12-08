@@ -63,6 +63,10 @@ pub enum Purpose {
     Hostname,
     Ignore,
     TimeOffset { started: f64, token: Option<u64> },
+    RemoteGitPython,
+    RemoteGitState { key: String, generation: u64 },
+    ClaudePy { op_id: u64 },
+    ClaudeCmd { op_id: u64 },
 }
 
 /// A running background command (`handleBackgroundJob`): its output, channel 1 only. iTerm2
@@ -152,6 +156,24 @@ impl Conductor {
             }
             Purpose::Hostname if status == 0 && !text.is_empty() && text.trim().len() <= VALUE_MAX => {
                 self.discovered_hostname = Some(text.trim().to_string());
+            }
+            Purpose::RemoteGitState { key, generation } => {
+                if let Some((path, fetched)) = self.remote_git.finish(key, *generation, &text, status, self.now()) {
+                    self.effects.push(Effect::RemoteGitDone {
+                        guid: self.guid.clone(),
+                        key: key.clone(),
+                        path,
+                        fetched,
+                    });
+                }
+            }
+            Purpose::ClaudeCmd { op_id } => {
+                self.effects.push(Effect::ClaudeCmdDone {
+                    guid: self.guid.clone(),
+                    op_id: *op_id,
+                    output: text.into_owned(),
+                    status,
+                });
             }
             _ => {}
         }
@@ -369,6 +391,23 @@ impl Conductor {
         }
     }
 
+    /// Finds this conductor or an ancestor by its `guid`.
+    pub fn find_by_guid(&self, guid: &str) -> Option<&Conductor> {
+        if self.guid == guid {
+            return Some(self);
+        }
+        self.parent.as_deref()?.find_by_guid(guid)
+    }
+
+    /// Finds this conductor or an ancestor mutably by its `guid`.
+    pub fn find_by_guid_mut(&mut self, guid: &str) -> Option<&mut Conductor> {
+        if self.guid == guid {
+            return Some(self);
+        }
+        self.parent.as_deref_mut()?.find_by_guid_mut(guid)
+    }
+
+    /// Finds this conductor or an ancestor by its `guid`.
     /// What `getenv` learned about a remote variable.
     pub fn environment_variable(&self, name: &str) -> Option<&str> {
         self.environment_variables.get(name).map(String::as_str)
@@ -503,6 +542,14 @@ impl Conductor {
             }
         } else {
             self.flow_pane_did_end(pid);
+            self.unregister_tracked_pid(pid);
+            if self.framer_panes.remove(&pid) {
+                self.effects.push(Effect::FramerPaneExited {
+                    guid: self.guid.clone(),
+                    pid,
+                    rc,
+                });
+            }
             if let Some(job) = self.background_jobs.remove(&pid) {
                 self.job_output = self.job_output.saturating_sub(job.output.len());
                 self.complete(&job.purpose, job.output.as_bytes(), rc);
@@ -632,10 +679,58 @@ impl Conductor {
         names
     }
 
+    /// Registers every tracked pid with framer again (`reregisterTrackedPIDs`): a framer reset
+    /// drops process registrations, and the tracked set includes remote pane pids alongside the
+    /// login shell.
+    pub fn reregister_tracked_pids(&mut self, extra: Option<i32>) {
+        let mut pids: Vec<i32> = self.procs.as_mut().map(|p| p.tracked()).unwrap_or_default();
+        if let Some(pid) = extra {
+            if let Some(p) = self.procs.as_mut() {
+                p.track(pid);
+            }
+            if !pids.contains(&pid) {
+                pids.push(pid);
+            }
+        }
+        for pid in pids {
+            self.send(Command::FramerRegister(pid), Handler::FireAndForget, false);
+        }
+    }
+
+    /// Registers an additional pid (e.g. a remote tmux or framer pane pid) on this framing
+    /// conductor if not already tracked.
+    pub fn register_tracked_pid(&mut self, pid: i32) {
+        if let Some(procs) = self.processes() {
+            if procs.tracked().contains(&pid) {
+                return;
+            }
+            procs.track(pid);
+            self.send(Command::FramerRegister(pid), Handler::FireAndForget, false);
+        }
+    }
+
+    /// Unregisters a tracked pid when its remote pane ends. Only sends `deregister` if `pid`
+    /// was actually registered as tracked.
+    pub fn unregister_tracked_pid(&mut self, pid: i32) {
+        let was_tracked = self.procs.as_mut().is_some_and(|p| {
+            let had = p.tracked().contains(&pid);
+            p.untrack(pid);
+            had
+        });
+        if was_tracked && self.framing() {
+            self.send(Command::FramerDeregister(pid), Handler::FireAndForget, false);
+        }
+    }
+
+    /// The job and its ancestors on this conductor's remote for a specific tracked `pid`.
+    pub fn remote_job_for(&self, pid: i32) -> Option<(Option<crate::proctree::Job>, Vec<String>)> {
+        let provider = self.procs.as_ref().filter(|p| !p.rows().is_empty())?;
+        Some(provider.job(pid))
+    }
+
     /// The job and its ancestors on this conductor's remote, once a process list has arrived.
     pub fn remote_job(&self) -> Option<(Option<crate::proctree::Job>, Vec<String>)> {
-        let provider = self.procs.as_ref().filter(|p| !p.rows().is_empty())?;
-        Some(provider.job(self.framed_pid?))
+        self.remote_job_for(self.framed_pid?)
     }
 
     /// Once a second, for every framing conductor in the chain (parents first): make its
@@ -670,18 +765,179 @@ impl Conductor {
 
     /// The reply of an ephemeral command: the time offset's is parsed with its round trip.
     pub(crate) fn finish_ephemeral(&mut self, purpose: &Purpose, lines: &[String], status: u8) {
-        if let Purpose::TimeOffset { started, token } = purpose {
-            let latency = crate::ssh_clock::monotonic(self.now()) - started;
-            let result = crate::ssh_clock::parse_reply(status == 0, &lines.concat(), latency);
-            self.effects.push(Effect::TimeOffset { token: *token, result });
+        match purpose {
+            Purpose::TimeOffset { started, token } => {
+                let latency = crate::ssh_clock::monotonic(self.now()) - started;
+                let result = crate::ssh_clock::parse_reply(status == 0, &lines.concat(), latency);
+                self.effects.push(Effect::TimeOffset { token: *token, result });
+            }
+            Purpose::RemoteGitPython => {
+                let py = (status == 0).then(|| lines.concat());
+                let now = self.now();
+                let (runs, failed_paths) = self.remote_git.finish_python_lookup(py, now);
+                for run in runs {
+                    self.run_remote_command(&run.command_line, Purpose::RemoteGitState { key: run.key, generation: run.generation });
+                }
+                for path in failed_paths {
+                    let key = crate::git_state::cache_key(&path, None, false);
+                    self.effects.push(Effect::RemoteGitDone {
+                        guid: self.guid.clone(),
+                        key,
+                        path,
+                        fetched: crate::git_state::Fetched::default(),
+                    });
+                }
+            }
+            Purpose::ClaudePy { op_id } => {
+                self.effects.push(Effect::ClaudePyDone {
+                    guid: self.guid.clone(),
+                    op_id: *op_id,
+                    ok: status == 0,
+                    output: lines.concat(),
+                });
+            }
+            _ => {}
         }
     }
 
     /// An ephemeral command that will never be answered (an abort, a cancel): the time offset
-    /// says so, which resets the Clock and unblocks a script.
+    /// says so, which resets the Clock and unblocks a script, and any remote git / Claude op
+    /// receives its failure completion immediately.
     pub(crate) fn time_offset_lost(&mut self, handler: &Handler) {
-        if let Handler::Ephemeral(Purpose::TimeOffset { token, .. }, _) = handler {
-            self.effects.push(Effect::TimeOffset { token: *token, result: Err(LOST.to_string()) });
+        match handler {
+            Handler::Ephemeral(Purpose::TimeOffset { token, .. }, _) => {
+                self.effects.push(Effect::TimeOffset { token: *token, result: Err(LOST.to_string()) });
+            }
+            Handler::Ephemeral(Purpose::RemoteGitPython, _) => {
+                let now = self.now();
+                let (_, failed_paths) = self.remote_git.finish_python_lookup(None, now);
+                for path in failed_paths {
+                    let key = crate::git_state::cache_key(&path, None, false);
+                    self.effects.push(Effect::RemoteGitDone {
+                        guid: self.guid.clone(),
+                        key,
+                        path,
+                        fetched: crate::git_state::Fetched::default(),
+                    });
+                }
+            }
+            Handler::Ephemeral(Purpose::ClaudePy { op_id }, _) => {
+                self.effects.push(Effect::ClaudePyDone {
+                    guid: self.guid.clone(),
+                    op_id: *op_id,
+                    ok: false,
+                    output: String::new(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Requests git state for `req` on this conductor's remote host via `it2_git_state.py`.
+    /// Returns `Some(fetched)` immediately on cache hit/invalid input, or `None` when running
+    /// asynchronously (answered via `Effect::RemoteGitDone`).
+    pub fn request_remote_git(&mut self, req: crate::git_state::RemoteGitRequest) -> Option<crate::git_state::Fetched> {
+        if !self.framing() {
+            return Some(crate::git_state::Fetched::default());
+        }
+        match self.remote_git.request(req, self.now()) {
+            crate::git_state::RemoteGitAction::Cached(f) => Some(f),
+            crate::git_state::RemoteGitAction::Joined => None,
+            crate::git_state::RemoteGitAction::Invalid => Some(crate::git_state::Fetched::default()),
+            crate::git_state::RemoteGitAction::LookupPython => {
+                self.send(
+                    Command::FramerExecPythonStatements("import sys\nreturn sys.executable".to_string()),
+                    Handler::Ephemeral(Purpose::RemoteGitPython, Vec::new()),
+                    false,
+                );
+                None
+            }
+            crate::git_state::RemoteGitAction::Run(cmd) => {
+                self.run_remote_command(&cmd.command_line, Purpose::RemoteGitState { key: cmd.key, generation: cmd.generation });
+                None
+            }
+        }
+    }
+
+    /// Invalidates cached remote git state for `path`.
+    pub fn invalidate_remote_git(&mut self, path: &str) {
+        self.remote_git.invalidate(path);
+    }
+
+    /// Executes Claude Code helper python statements via `runpy` on this framing conductor.
+    pub fn run_claude_py(&mut self, op_id: u64, statements: String) {
+        if !self.framing() {
+            self.effects.push(Effect::ClaudePyDone {
+                guid: self.guid.clone(),
+                op_id,
+                ok: false,
+                output: String::new(),
+            });
+            return;
+        }
+        self.send(
+            Command::FramerExecPythonStatements(statements),
+            Handler::Ephemeral(Purpose::ClaudePy { op_id }, Vec::new()),
+            false,
+        );
+    }
+
+    /// Executes a remote shell command for Claude Code (e.g. `CLAUDE_CONFIG_DIR` lookup).
+    pub fn run_claude_cmd(&mut self, op_id: u64, command: String) {
+        if !self.framing() {
+            self.effects.push(Effect::ClaudeCmdDone {
+                guid: self.guid.clone(),
+                op_id,
+                output: String::new(),
+                status: -1,
+            });
+            return;
+        }
+        self.run_remote_command(&command, Purpose::ClaudeCmd { op_id });
+    }
+
+    /// Starts a new workgroup peer pty on this framing conductor (`PANE_CHANNEL = 3`).
+    pub fn start_framer_pane(&mut self, token: u64, rows: u16, cols: u16, cwd: String, command: String, environment: Vec<(String, String)>) {
+        if !self.framing() || self.waiting_to_resync {
+            self.effects.push(Effect::FramerPaneStarted {
+                token,
+                guid: self.guid.clone(),
+                pid: Err("conductor not ready for framer pane".into()),
+            });
+            return;
+        }
+        self.send(
+            Command::FramerPane { rows, cols, cwd, command, environment },
+            Handler::FramerPaneStart { token, lines: Vec::new() },
+            false,
+        );
+    }
+
+    /// Writes keystrokes/input to an active framer pane `pid`.
+    pub fn send_to_framer_pane(&mut self, pid: i32, data: Vec<u8>) {
+        if self.framing() && self.framer_panes.contains(&pid) {
+            self.send(Command::FramerSend { data, pid }, Handler::FireAndForget, false);
+        }
+    }
+
+    /// Resizes an active framer pane `pid`.
+    pub fn resize_framer_pane(&mut self, pid: i32, rows: u16, cols: u16) {
+        if self.framing() && self.framer_panes.contains(&pid) {
+            self.send(Command::FramerPaneSize { pid, rows, cols }, Handler::FireAndForget, false);
+        }
+    }
+
+    /// Terminates an active framer pane `pid`.
+    pub fn kill_framer_pane(&mut self, pid: i32) {
+        if self.framing() && self.framer_panes.contains(&pid) {
+            self.send(Command::FramerKill(pid), Handler::FireAndForget, false);
+        }
+    }
+
+    /// Queries currently running framer pane pids on this conductor (`panes`).
+    pub fn query_framer_panes(&mut self) {
+        if self.framing() {
+            self.send(Command::FramerPanes, Handler::FramerPanes(Vec::new()), false);
         }
     }
 
@@ -848,10 +1104,10 @@ impl Conductor {
         }
         if self.autopoll_enabled {
             self.send(Command::FramerAutopoll, Handler::FireAndForget, false);
-            if let Some(pid) = self.framed_pid {
+            if self.framed_pid.is_some() {
                 self.processes();
-                self.send(Command::FramerRegister(pid), Handler::FireAndForget, false);
             }
+            self.reregister_tracked_pids(self.framed_pid);
         }
         if let Some(retries_left) = self.flow_pending_retry.take() {
             self.start_flow_control_with_retries(retries_left);
@@ -3115,5 +3371,42 @@ mod tests {
             let out = std::process::Command::new("python3").arg("-c").arg(&py_test).output().unwrap();
             assert!(out.status.success(), "python3 framer cleanup test failed: {}", String::from_utf8_lossy(&out.stderr));
         }
+    }
+
+    #[test]
+    fn framer_pane_starts_paces_flow_and_ends() {
+        use crate::flow_control::{Flow, FramerFlowController, Parameters};
+        let mut c = framing();
+        c.framer_version = Some(2);
+        c.flow_version = 2;
+        let mut cmds = Vec::new();
+        c.flow_controller = Some(FramerFlowController::new(c.flow_clock(), false, Parameters::default(), &mut cmds));
+        c.take_effects();
+
+        // Start a remote peer pane on PANE_CHANNEL (channel 3).
+        c.start_framer_pane(7, 24, 80, "/srv/repo".into(), "claude".into(), vec![("ITERM_WORKGROUP_ID".into(), "wg-1".into())]);
+        let fx = c.take_effects();
+        assert!(matches!(fx.first(), Some(Effect::Write(_))));
+
+        reply_to(&mut c, "pane1", &["777"], 0);
+        let fx = c.take_effects();
+        assert!(fx.iter().any(|e| matches!(e, Effect::FramerPaneStarted { token: 7, pid: Ok(777), .. })), "{fx:?}");
+        assert!(c.flow_known_panes.contains(&777));
+        assert!(c.procs.as_ref().is_some_and(|p| p.tracked().contains(&777)));
+        assert!(c.flow_controller.as_ref().unwrap().snapshot(c.flow_clock()).flows.iter().any(|f| f.flow == Flow::Pane(777)));
+
+        // Record channel-3 arrival and consume it via flow_pane_did_consume cleanly.
+        let now = c.flow_clock();
+        c.flow_controller.as_mut().unwrap().frame_did_arrive(now, Flow::Pane(777), 1000, 128, false, false, None, &mut cmds);
+        c.flow_pane_did_consume(777, 128);
+        let snap = c.flow_controller.as_ref().unwrap().snapshot(c.flow_clock());
+        assert!(snap.arrived >= 128 && snap.consumed >= 128, "{snap:?}");
+
+        // Termination removes the pane from flow control, unregisters its PID, and emits Exited.
+        c.handle_terminate(777, 0, c.depth());
+        let fx = c.take_effects();
+        assert!(fx.iter().any(|e| matches!(e, Effect::FramerPaneExited { pid: 777, rc: 0, .. })), "{fx:?}");
+        assert!(!c.flow_known_panes.contains(&777));
+        assert!(!c.procs.as_ref().is_some_and(|p| p.tracked().contains(&777)));
     }
 }

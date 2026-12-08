@@ -537,6 +537,196 @@ pub fn menu_entries(list: &[Workgroup], current: Option<(&str, &str, bool)>, has
         .collect()
 }
 
+// ---- Remote Workgroup Peers (Phase 6) ----
+
+/// Rebuilds `sshargs` with its options and destination kept, replacing any trailing remote
+/// command with `replacement` as one shell-quoted word (`ParsedSSHArguments.sshargs`).
+pub fn sshargs_replacing_command(sshargs: &str, bool_args: &str, replacement: Option<&str>) -> String {
+    let args = crate::ssh_args::shell_words(sshargs);
+    let mut kept: Vec<String> = Vec::new();
+    let mut has_dest = false;
+    let mut options_allowed = true;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
+        if has_dest && !arg.starts_with('-') {
+            break;
+        }
+        if options_allowed && arg.starts_with('-') {
+            if arg == "--" {
+                options_allowed = false;
+                continue;
+            }
+            kept.push(arg.clone());
+            let letters: Vec<char> = arg.chars().skip(1).collect();
+            if !letters.is_empty() && letters.len() == 1 && !letters.iter().any(|c| bool_args.contains(*c)) {
+                if let Some(val) = args.get(i) {
+                    kept.push(val.clone());
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if !has_dest {
+            has_dest = true;
+            kept.push(arg.clone());
+        } else {
+            break;
+        }
+    }
+    if let Some(cmd) = replacement.filter(|c| !c.is_empty()) {
+        kept.push(cmd.to_string());
+    }
+    kept.iter().map(|w| crate::ssh_args::quote_posix(w)).collect::<Vec<_>>().join(" ")
+}
+
+/// Builds the POSIX script run on the final remote hop for SSH-jump peer launches (`peerShellScript`):
+/// augments `PATH` with `~/.iterm2/bin` and probes the interactive login shell's `PATH` before exec.
+pub fn peer_shell_script(command: &str) -> String {
+    let mut s = String::from(
+        "PATH=\"$HOME/.iterm2/bin:$PATH\"\n\
+         case \"${SHELL:-}\" in\n\
+         \t*/zsh|*/bash|*/ksh|*/mksh)\n\
+         \t\t_it2_p=$(\"$SHELL\" -lic 'printf %s \"$PATH\"' 2>/dev/null)\n\
+         \t\t[ -n \"$_it2_p\" ] && PATH=\"$HOME/.iterm2/bin:$_it2_p\"\n\
+         \t\t;;\n\
+         esac\n\
+         export PATH\n",
+    );
+    if command.trim().is_empty() {
+        s.push_str("exec \"${SHELL:-/bin/sh}\" -l\n");
+    } else {
+        s.push_str("exec /bin/sh -c ");
+        s.push_str(&crate::ssh_args::quote_posix(command));
+        s.push('\n');
+    }
+    s
+}
+
+/// Wraps `peer_shell_script` into `/bin/sh -c '...'` for the final SSH hop's remote command
+/// (`WorkgroupRemoteHost.peerRemoteCommand`).
+pub fn peer_remote_command(command: &str) -> String {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let encoded = STANDARD.encode(peer_shell_script(command).as_bytes());
+    let inner = format!("eval \"$(printf '%s' {encoded} | (base64 -d 2>/dev/null || base64 -D))\"");
+    format!("/bin/sh -c {}", crate::ssh_args::quote_posix(&inner))
+}
+
+/// One SSH hop replayed when launching a remote peer without an active framer pane channel.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteHop {
+    pub sshargs: String,
+    pub initial_directory: Option<String>,
+    pub boolargs: String,
+}
+
+/// Complete multi-hop SSH plan built by `WorkgroupRemoteHost::launch_plan`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteLaunchPlan {
+    pub jumps: Vec<RemoteHop>,
+    pub first_hop_arguments: String,
+}
+
+/// The SSH connection chain and remote working directory captured from a remote workgroup leader
+/// (`WorkgroupRemoteHost`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkgroupRemoteHost {
+    pub hops: Vec<RemoteHop>,
+    pub directory: Option<String>,
+}
+
+impl WorkgroupRemoteHost {
+    /// Builds a `WorkgroupRemoteHost` from a framing conductor chain (`sequence`).
+    pub fn from_conductor(c: &crate::conductor::Conductor, directory: Option<String>) -> Option<Self> {
+        let seq = c.sequence();
+        if seq.is_empty() {
+            return None;
+        }
+        let hops = seq
+            .into_iter()
+            .map(|r| RemoteHop {
+                sshargs: r.sshargs,
+                initial_directory: r.initial_directory,
+                boolargs: r.boolargs,
+            })
+            .collect();
+        Some(Self { hops, directory })
+    }
+
+    /// Replays every earlier hop as-is and puts `peer_remote_command` + `self.directory` on the last hop.
+    pub fn launch_plan(&self, remote_command: &str) -> Option<RemoteLaunchPlan> {
+        if self.hops.is_empty() {
+            return None;
+        }
+        let remote_cmd = peer_remote_command(remote_command);
+        let last = self.hops.len() - 1;
+        let mut jumps = Vec::with_capacity(self.hops.len());
+        for (i, hop) in self.hops.iter().enumerate() {
+            let sshargs = if i == last {
+                sshargs_replacing_command(&hop.sshargs, &hop.boolargs, Some(&remote_cmd))
+            } else {
+                sshargs_replacing_command(&hop.sshargs, &hop.boolargs, None)
+            };
+            let initial_directory = if i == last { self.directory.clone() } else { hop.initial_directory.clone() };
+            jumps.push(RemoteHop {
+                sshargs,
+                initial_directory,
+                boolargs: hop.boolargs.clone(),
+            });
+        }
+        let first_hop_arguments = jumps[0].sshargs.clone();
+        Some(RemoteLaunchPlan { jumps, first_hop_arguments })
+    }
+}
+
+/// Leader transport kind (`WorkgroupPeerStartingDirectory`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LeaderKind {
+    Local,
+    Ssh,
+    Tmux,
+}
+
+/// How a workgroup peer starts when its leader lives locally or on a remote SSH host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PeerLaunchRoute {
+    Local,
+    FramerPane {
+        host_pane: crate::layout::PaneId,
+        conductor_guid: String,
+        cwd: String,
+        command: String,
+    },
+    SshJumps(RemoteLaunchPlan),
+}
+
+/// Decides how a peer should start given the leader's framing conductor and SSH hop state:
+/// prefers `PANE_CHANNEL` (`FramerPane`) when framing and not awaiting resync, else `WorkgroupRemoteHost`
+/// hop replay (`SshJumps`), else local execution.
+pub fn choose_peer_route(
+    leader_framing: Option<(crate::layout::PaneId, String)>,
+    leader_remote_host: Option<&WorkgroupRemoteHost>,
+    framer_resyncing: bool,
+    remote_dir: Option<&str>,
+    command: &str,
+) -> PeerLaunchRoute {
+    if let Some((host_pane, conductor_guid)) = leader_framing
+        && !framer_resyncing
+    {
+        return PeerLaunchRoute::FramerPane {
+            host_pane,
+            conductor_guid,
+            cwd: remote_dir.filter(|d| !d.trim().is_empty()).unwrap_or("$HOME").to_string(),
+            command: command.to_string(),
+        };
+    }
+    if let Some(plan) = leader_remote_host.and_then(|rh| rh.launch_plan(command)) {
+        return PeerLaunchRoute::SshJumps(plan);
+    }
+    PeerLaunchRoute::Local
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -1023,5 +1213,43 @@ mod tests {
         let mut long = a.clone();
         long.name = "x".repeat(300);
         assert!(menu_entries(&[long], None, true, false)[0].label.chars().count() <= 129);
+    }
+
+    #[test]
+    fn remote_leader_starts_peers_on_that_host() {
+        // Argument replacement preserves SSH options & destination and replaces trailing command cleanly.
+        assert_eq!(sshargs_replacing_command("-p 2222 -i ~/.ssh/k user@host claude --resume", "", None), "'-p' '2222' '-i' '~/.ssh/k' 'user@host'");
+        assert_eq!(sshargs_replacing_command("host -t -o 'ServerAliveInterval 30' top", "t", None), "'host' '-t' '-o' 'ServerAliveInterval 30'");
+        assert_eq!(sshargs_replacing_command("host old cmd", "", Some("git diff 'main'")), format!("'host' {}", crate::ssh_args::quote_posix("git diff 'main'")));
+
+        // Multi-hop launch plan keeps earlier hops and puts peer_remote_command + leader dir on last hop.
+        let remote = WorkgroupRemoteHost {
+            hops: vec![
+                RemoteHop { sshargs: "bastion".into(), initial_directory: Some("/home/me".into()), boolargs: String::new() },
+                RemoteHop { sshargs: "-p 2200 internal claude".into(), initial_directory: None, boolargs: String::new() },
+            ],
+            directory: Some("/srv/repo".into()),
+        };
+        let plan = remote.launch_plan("git diff").expect("plan");
+        assert_eq!(plan.jumps.len(), 2);
+        assert_eq!(plan.first_hop_arguments, "'bastion'");
+        assert_eq!(plan.jumps[0].initial_directory.as_deref(), Some("/home/me"));
+        assert_eq!(plan.jumps[1].initial_directory.as_deref(), Some("/srv/repo"));
+        let parsed = crate::ssh_args::parse(&plan.jumps[1].sshargs, "", &crate::ssh_args::NoConfig);
+        assert_eq!(parsed.host, "internal");
+        assert_eq!(parsed.port, 2200);
+        let cmd_str = parsed.command_args.join(" ");
+        assert!(cmd_str.starts_with("/bin/sh -c "), "{cmd_str:?}");
+
+        // Framing leader prefers PANE_CHANNEL (`FramerPane`), falling back to SshJumps if resyncing.
+        let pane_id = 42u64;
+        assert_eq!(
+            choose_peer_route(Some((pane_id, "guid-1".into())), Some(&remote), false, Some("/srv/repo"), "git diff"),
+            PeerLaunchRoute::FramerPane { host_pane: pane_id, conductor_guid: "guid-1".into(), cwd: "/srv/repo".into(), command: "git diff".into() }
+        );
+        assert!(matches!(
+            choose_peer_route(Some((pane_id, "guid-1".into())), Some(&remote), true, Some("/srv/repo"), "git diff"),
+            PeerLaunchRoute::SshJumps(_)
+        ));
     }
 }

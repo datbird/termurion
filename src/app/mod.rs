@@ -2179,6 +2179,7 @@ pub struct App {
     claude_checks: HashMap<PaneId, claude_code_app::ClaudeCheck>,
     claude_check_due: Option<Instant>,
     claude_install_due: bool,
+    claude_remote: claude_code_app::RemoteClaudeManager,
     /// The agent conversation each session runs, and the offers to resume them (iTerm2 3b08436fa).
     agent_resume: crate::announce::ResumeOffers,
     chat_sub: Option<crate::chat_broker::SubId>,
@@ -3529,6 +3530,7 @@ pub fn run() {
         claude_checks: HashMap::new(),
         claude_check_due: None,
         claude_install_due: false,
+        claude_remote: claude_code_app::RemoteClaudeManager::default(),
         agent_resume: Default::default(),
         chat_sub: None,
         chat_shown: None,

@@ -1,7 +1,9 @@
-//! it2git (milestone 11e): iTerm2's `OtherResources/Utilities/it2git`, which describes the
+//! it2git: iTerm2's `OtherResources/Utilities/it2git`, which describes the
 //! git repository in the current folder as eleven user variables. `git_values` is pure (git
 //! through a closure); `it2git` runs the git `git_state::find_git` finds through `Io.run`,
 //! with the status bar poller's checks and guards.
+
+use std::collections::HashSet;
 
 use crate::util_cli::{Cmd, Io};
 use crate::util_osc::b64;
@@ -23,19 +25,7 @@ pub const VARS: [&str; 11] = [
 
 /// `$(...)`: trailing newlines dropped.
 fn captured(s: &str) -> String {
-    s.trim_end_matches('\n').to_string()
-}
-
-/// `$(cut -f<field> <<< "$text")`: per line, the field (tab separated), a line without a
-/// tab printed whole.
-fn cut(text: &str, field: usize) -> String {
-    let fields: Vec<&str> = text.split('\n').map(|line| if line.contains('\t') { line.split('\t').nth(field - 1).unwrap_or("") } else { line }).collect();
-    captured(&fields.join("\n"))
-}
-
-/// `wc -l`: the newlines in the output (unpadded, as GNU writes it).
-fn newlines(out: &Option<(i32, String)>) -> String {
-    out.as_ref().map_or(0, |(_, s)| s.matches('\n').count()).to_string()
+    s.trim_end_matches(['\n', '\r']).to_string()
 }
 
 /// The standard output of a git that ran and succeeded.
@@ -43,77 +33,167 @@ fn ok(out: Option<(i32, String)>) -> Option<String> {
     out.filter(|(code, _)| *code == 0).map(|(_, s)| s)
 }
 
-/// `line_counts`: the insertions and deletions `diff --numstat` lists, "-" (binary) as 0.
-fn line_counts(numstat: &str) -> (i64, i64) {
-    let (mut ins, mut del) = (0i64, 0i64);
-    // `read` skips a last line that has no newline.
-    let complete = numstat.rsplit_once('\n').map_or("", |(done, _)| done);
-    for line in complete.split('\n').filter(|_| !numstat.is_empty()) {
-        // `IFS=$'\t' read -r line` trims tabs at both ends.
-        let line = line.trim_matches('\t');
-        let (i, rest) = line.split_once('\t').unwrap_or((line, line));
-        let d = rest.split('\t').next().unwrap_or("");
-        // Bash arithmetic: "-" is set to 0, anything else not a number reads as 0.
-        ins += i.parse::<i64>().unwrap_or(0);
-        del += d.parse::<i64>().unwrap_or(0);
-    }
-    (ins, del)
+#[derive(Default)]
+struct StatusSummary {
+    branch: String,
+    dirty: &'static str,
+    push_count: String,
+    pull_count: String,
+    adds: usize,
+    deletes: usize,
+    unmerged: HashSet<String>,
 }
 
-/// `file_counts`: added, modified and deleted files from `status --porcelain`.
-fn file_counts(porcelain: &str) -> (usize, usize, usize) {
-    let (mut added, mut modified, mut deleted) = (0, 0, 0);
-    for line in captured(porcelain).split('\n').filter(|l| !l.is_empty()) {
-        let mut c = line.chars();
-        let (x, y) = (c.next(), c.next());
-        if (x, y) == (Some('?'), Some('?')) || x == Some('A') || y == Some('A') {
-            added += 1;
-        } else if x == Some('D') || y == Some('D') {
-            deleted += 1;
-        } else {
-            modified += 1;
+fn parse_branch_header(header: &str) -> (String, String, String, bool) {
+    let mut header = header;
+    let mut counts = "";
+    if let Some(stripped) = header.strip_suffix(']')
+        && let Some((head, c)) = stripped.rsplit_once(" [")
+    {
+        header = head;
+        counts = c;
+    }
+    let mut upstream = false;
+    if let Some((head, _)) = header.split_once("...") {
+        header = head;
+        upstream = true;
+    }
+    let (mut push_count, mut pull_count) = (String::new(), String::new());
+    if upstream && counts != "gone" {
+        let (mut ahead, mut behind) = ("0", "0");
+        for item in counts.split(',') {
+            let item = item.trim_start();
+            if let Some(n) = item.strip_prefix("ahead ") {
+                ahead = n;
+            } else if let Some(n) = item.strip_prefix("behind ") {
+                behind = n;
+            }
+        }
+        push_count = ahead.to_string();
+        pull_count = behind.to_string();
+    }
+    let detached = header == "HEAD (no branch)";
+    (header.to_string(), push_count, pull_count, detached)
+}
+
+fn read_status(git: &mut dyn FnMut(&[&str]) -> Option<(i32, String)>) -> StatusSummary {
+    let mut out = StatusSummary { dirty: "clean", ..Default::default() };
+    let raw = git(&["status", "--porcelain", "-b", "-z", "--untracked-files=all", "--ignore-submodules=all"]).map(|(_, s)| s).unwrap_or_default();
+    let mut count = 0usize;
+    let mut skip = false;
+    let mut detached = false;
+    for record in raw.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        if skip {
+            skip = false;
+            continue;
+        }
+        if let Some(header) = record.strip_prefix("## ") {
+            let (branch, push_count, pull_count, is_detached) = parse_branch_header(header);
+            out.branch = branch;
+            out.push_count = push_count;
+            out.pull_count = pull_count;
+            detached = is_detached;
+            continue;
+        }
+        if record.len() < 3 {
+            continue;
+        }
+        let xy = &record[..2];
+        let path = &record[3..];
+        if xy == "!!" {
+            continue;
+        }
+        count += 1;
+        if xy == "??" {
+            out.adds += 1;
+            continue;
+        }
+        if matches!(xy, "DD" | "AU" | "UD" | "UA" | "DU" | "AA" | "UU") {
+            out.unmerged.insert(path.to_string());
+            continue;
+        }
+        let b = xy.as_bytes();
+        if b[0] == b'R' || b[0] == b'C' || b[1] == b'R' || b[1] == b'C' {
+            skip = true;
+        }
+        if b[1] == b'D' || b[1] == b'R' {
+            out.deletes += 1;
         }
     }
-    (added, modified, deleted)
+    if detached {
+        out.branch = ok(git(&["rev-parse", "HEAD"])).map_or(String::new(), |s| captured(&s));
+    }
+    if count > 0 {
+        out.dirty = "dirty";
+    }
+    out
+}
+
+fn read_diff_stats(git: &mut dyn FnMut(&[&str]) -> Option<(i32, String)>, adds: usize, unmerged: &HashSet<String>) -> (usize, usize, usize, i64, i64) {
+    let (mut files_added, mut files_modified, mut files_deleted) = (adds, 0usize, 0usize);
+    let (mut lines_inserted, mut lines_deleted) = (0i64, 0i64);
+
+    let name_status = git(&["-c", "diff.relative=false", "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--no-renames", "-z", "--name-status", "HEAD", "--"])
+        .map(|(_, s)| s)
+        .unwrap_or_default();
+    let mut tokens = name_status.split('\0').filter(|s| !s.is_empty());
+    while let (Some(letter), Some(path)) = (tokens.next(), tokens.next()) {
+        if unmerged.contains(path) {
+            continue;
+        }
+        match letter {
+            "A" => files_added += 1,
+            "D" => files_deleted += 1,
+            "T" => {
+                files_added += 1;
+                files_deleted += 1;
+            }
+            "M" => files_modified += 1,
+            _ => {}
+        }
+    }
+
+    let numstat = git(&["-c", "diff.relative=false", "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--no-renames", "-z", "--numstat", "--diff-filter=M", "HEAD", "--"])
+        .map(|(_, s)| s)
+        .unwrap_or_default();
+    for record in numstat.split('\0').filter(|s| !s.is_empty()) {
+        let mut parts = record.splitn(3, '\t');
+        let (Some(ins), Some(del), Some(path)) = (parts.next(), parts.next(), parts.next()) else { continue };
+        if unmerged.contains(path) {
+            continue;
+        }
+        let ins_n = if ins == "-" { 0 } else { ins.parse::<i64>().unwrap_or(0) };
+        let del_n = if del == "-" { 0 } else { del.parse::<i64>().unwrap_or(0) };
+        lines_inserted += ins_n;
+        lines_deleted += del_n;
+    }
+
+    (files_added, files_modified, files_deleted, lines_inserted, lines_deleted)
 }
 
 /// The eleven values, in `VARS` order, from `git` (arguments to exit code and standard
 /// output; None: git could not run, which reads as bash's failed command).
 pub fn git_values(git: &mut dyn FnMut(&[&str]) -> Option<(i32, String)>) -> Vec<(&'static str, String)> {
-    if ok(git(&["rev-parse", "--git-dir"])).is_none() {
+    if ok(git(&["rev-parse", "--verify", "-q", "HEAD"])).is_none() {
         return VARS.iter().map(|v| (*v, String::new())).collect();
     }
-    let status = ["status", "--porcelain", "--ignore-submodules", "-unormal"];
-    let dirty = match ok(git(&status)) {
-        Some(out) if !captured(&out).is_empty() => "dirty",
-        _ => "clean",
-    };
-    let counts = ok(git(&["rev-list", "--left-right", "--count", "HEAD...@{u}"])).map_or("error".to_string(), |o| captured(&o));
-    let branch = match git(&["symbolic-ref", "-q", "--short", "HEAD"]) {
-        Some((0, out)) => captured(&out),
-        first => {
-            // `a || b` inside `$(...)`: both outputs captured, the second's code decides.
-            let before = first.map(|(_, s)| s).unwrap_or_default();
-            ok(git(&["rev-parse", "--short", "HEAD"])).map_or(String::new(), |out| captured(&(before + &out)))
-        }
-    };
-    let adds = newlines(&git(&["ls-files", "--others", "--exclude-standard"]));
-    let deletes = newlines(&git(&["ls-files", "--deleted", "--exclude-standard"]));
-    let numstat = git(&["diff", "--numstat", "--diff-filter=MRT", "--ignore-submodules=dirty", "HEAD"]).map(|(_, s)| s).unwrap_or_default();
-    let (ins, del) = line_counts(&numstat);
-    let (fa, fm, fd) = ok(git(&status)).map_or((0, 0, 0), |p| file_counts(&p));
+    let status = read_status(git);
+    let (files_added, files_modified, files_deleted, lines_inserted, lines_deleted) = read_diff_stats(git, status.adds, &status.unmerged);
     let values = [
-        branch,
-        dirty.to_string(),
-        cut(&counts, 1),
-        cut(&counts, 2),
-        adds,
-        deletes,
-        ins.to_string(),
-        del.to_string(),
-        fa.to_string(),
-        fm.to_string(),
-        fd.to_string(),
+        status.branch,
+        status.dirty.to_string(),
+        status.push_count,
+        status.pull_count,
+        status.adds.to_string(),
+        status.deletes.to_string(),
+        lines_inserted.to_string(),
+        lines_deleted.to_string(),
+        files_added.to_string(),
+        files_modified.to_string(),
+        files_deleted.to_string(),
     ];
     VARS.iter().copied().zip(values).collect()
 }
@@ -159,8 +239,7 @@ pub fn it2git(_args: &[String], io: &mut Io) -> i32 {
     };
     let mut git = |args: &[&str]| {
         let vet = vet.as_ref().filter(|_| allowed)?;
-        // The script sends every git's stderr to /dev/null except `ls-files`'.
-        exec(guarded_args(vet, args), args.first() != Some(&"ls-files"))
+        exec(guarded_args(vet, args), true)
     };
     let values = git_values(&mut git);
     let out: String = values.iter().map(|(n, v)| set_user_var(n, v)).collect();
@@ -176,18 +255,18 @@ mod tests {
     use crate::test_tmp::TempDir;
     use crate::util_cli::{Harness, Output};
 
-    /// A fake git answering by its arguments; `rev_list` and `git_dir` fail when false.
-    fn fake(git_dir: bool, rev_list: bool) -> impl FnMut(&[&str]) -> Option<(i32, String)> {
+    /// A fake git answering by its arguments; `has_head` fails when false.
+    fn fake(has_head: bool, upstream: bool) -> impl FnMut(&[&str]) -> Option<(i32, String)> {
         move |args: &[&str]| {
             let s = |code: i32, out: &str| Some((code, out.to_string()));
             match args.join(" ").as_str() {
-                "rev-parse --git-dir" => s(if git_dir { 0 } else { 128 }, if git_dir { ".git\n" } else { "" }),
-                "status --porcelain --ignore-submodules -unormal" => s(0, " M a\n?? b\nD  c\n"),
-                "rev-list --left-right --count HEAD...@{u}" => if rev_list { s(0, "1\t2\n") } else { s(128, "") },
-                "symbolic-ref -q --short HEAD" => s(0, "main\n"),
-                "ls-files --others --exclude-standard" => s(0, "b\n"),
-                "ls-files --deleted --exclude-standard" => s(0, ""),
-                "diff --numstat --diff-filter=MRT --ignore-submodules=dirty HEAD" => s(0, "3\t4\ta\n-\t-\tbin\n"),
+                "rev-parse --verify -q HEAD" => s(if has_head { 0 } else { 1 }, if has_head { "deadbeef\n" } else { "" }),
+                "status --porcelain -b -z --untracked-files=all --ignore-submodules=all" => {
+                    let hdr = if upstream { "## main...origin/main [ahead 1, behind 2]\0" } else { "## main\0" };
+                    s(0, &format!("{hdr} M a\0?? b\0 D c\0"))
+                }
+                "-c diff.relative=false diff --no-ext-diff --no-textconv --ignore-submodules=all --no-renames -z --name-status HEAD --" => s(0, "M\0a\0D\0c\0"),
+                "-c diff.relative=false diff --no-ext-diff --no-textconv --ignore-submodules=all --no-renames -z --numstat --diff-filter=M HEAD --" => s(0, "3\t4\ta\0-\t-\tbin\0"),
                 other => panic!("unexpected git {other}"),
             }
         }
@@ -200,29 +279,27 @@ mod tests {
 
     #[test]
     fn it2git_follows_the_script() {
-        let want = ["main", "dirty", "1", "2", "1", "0", "3", "4", "1", "1", "1"];
+        let want = ["main", "dirty", "1", "2", "1", "1", "3", "4", "1", "1", "1"];
         assert_eq!(values(&git_values(&mut fake(true, true))), want);
         let v = values(&git_values(&mut fake(true, false)));
-        assert_eq!((v[2].as_str(), v[3].as_str()), ("error", "error"));
+        assert_eq!((v[2].as_str(), v[3].as_str()), ("", ""));
         assert_eq!(values(&git_values(&mut fake(false, true))), vec![String::new(); 11]);
         assert_eq!(values(&git_values(&mut |_: &[&str]| None)), vec![String::new(); 11], "no git");
 
-        // The branch fallback, and a clean tree.
+        // Detached HEAD returns the full commit id; clean tree sets empty push/pull when no upstream.
+        let full_id = "0123456789abcdef0123456789abcdef01234567";
         let mut detached = |args: &[&str]| match args[0] {
-            "symbolic-ref" => Some((1, String::new())),
-            "rev-parse" if args[1] == "--short" => Some((0, "abc1234\n".to_string())),
-            "status" | "ls-files" | "diff" => Some((0, String::new())),
-            "rev-list" => Some((0, "0\t0\n".to_string())),
-            _ => Some((0, ".git\n".to_string())),
+            "rev-parse" if args.contains(&"--verify") => Some((0, format!("{full_id}\n"))),
+            "rev-parse" => Some((0, format!("{full_id}\n"))),
+            "status" => Some((0, "## HEAD (no branch)\0".to_string())),
+            "-c" => Some((0, String::new())),
+            _ => None,
         };
         let v = values(&git_values(&mut detached));
-        assert_eq!(v, ["abc1234", "clean", "0", "0", "0", "0", "0", "0", "0", "0", "0"].map(String::from));
+        assert_eq!(v, [full_id, "clean", "", "", "0", "0", "0", "0", "0", "0", "0"].map(String::from));
 
         assert_eq!(set_user_var("gitBranch", "main"), "\x1b]1337;SetUserVar=gitBranch=bWFpbg==\x07");
         assert_eq!(set_user_var("gitBranch", ""), "\x1b]1337;SetUserVar=gitBranch=\x07");
-        assert_eq!(cut("a", 2), "a");
-        assert_eq!(file_counts("AM x\nMD y\nR  z\n"), (1, 1, 1));
-        assert_eq!(line_counts("5\t1\tf\n2\t2\tg"), (5, 1), "a last line without a newline is skipped");
 
         // Through `it2git`: the git found on PATH runs in the working folder, never wrapped,
         // each line guarded as the poller's (a repository whose config names programs).
@@ -237,32 +314,24 @@ mod tests {
         h.env.insert("PATH".into(), dir.display().to_string());
         let answer = |code: i32, out: &str| Ok(Output { code, stdout: out.as_bytes().to_vec() });
         h.answers = [
-            answer(0, ".git\n"),
-            answer(0, " M a\n?? b\nD  c\n"),
-            answer(0, "1\t2\n"),
-            answer(0, "main\n"),
-            answer(0, "b\n"),
-            answer(0, ""),
-            answer(0, "3\t4\ta\n-\t-\tbin\n"),
-            answer(0, " M a\n?? b\nD  c\n"),
+            answer(0, "deadbeef\n"),
+            answer(0, "## main...origin/main [ahead 1, behind 2]\0 M a\0?? b\0 D c\0"),
+            answer(0, "M\0a\0D\0c\0"),
+            answer(0, "3\t4\ta\0-\t-\tbin\0"),
         ]
         .into();
         assert_eq!(h.run("it2git", &[]), 0);
         let expected: String = VARS.iter().zip(want).map(|(n, v)| set_user_var(n, v)).collect();
         assert_eq!(String::from_utf8(h.out.clone()).unwrap(), expected);
         assert!(!expected.contains('\n') && !expected.contains("tmux"));
-        assert_eq!(h.runs.len(), 8);
+        assert_eq!(h.runs.len(), 4);
         assert!(h.runs.iter().all(|c| c.program == git_exe.display().to_string() && c.cwd.as_deref() == Some(dir.as_path())));
-        assert_eq!(h.runs.iter().filter(|c| !c.quiet).count(), 2, "only ls-files keeps its stderr");
-        let script: [&[&str]; 8] = [
-            &["rev-parse", "--git-dir"],
-            &["status", "--porcelain", "--ignore-submodules", "-unormal"],
-            &["rev-list", "--left-right", "--count", "HEAD...@{u}"],
-            &["symbolic-ref", "-q", "--short", "HEAD"],
-            &["ls-files", "--others", "--exclude-standard"],
-            &["ls-files", "--deleted", "--exclude-standard"],
-            &["diff", "--numstat", "--diff-filter=MRT", "--ignore-submodules=dirty", "HEAD"],
-            &["status", "--porcelain", "--ignore-submodules", "-unormal"],
+        assert!(h.runs.iter().all(|c| c.quiet), "all git stderr goes to /dev/null");
+        let script: [&[&str]; 4] = [
+            &["rev-parse", "--verify", "-q", "HEAD"],
+            &["status", "--porcelain", "-b", "-z", "--untracked-files=all", "--ignore-submodules=all"],
+            &["-c", "diff.relative=false", "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--no-renames", "-z", "--name-status", "HEAD", "--"],
+            &["-c", "diff.relative=false", "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--no-renames", "-z", "--numstat", "--diff-filter=M", "HEAD", "--"],
         ];
         for (c, args) in h.runs.iter().zip(script) {
             assert_eq!(&c.args[..HARDENED.len()], HARDENED, "{:?}", c.args);
@@ -278,19 +347,15 @@ mod tests {
             let mut h = Harness { cwd: verbatim, ..Default::default() };
             h.env.insert("PATH".into(), dir.display().to_string());
             h.answers = [
-                answer(0, ".git\n"),
-                answer(0, " M a\n?? b\nD  c\n"),
-                answer(0, "1\t2\n"),
-                answer(0, "main\n"),
-                answer(0, "b\n"),
-                answer(0, ""),
-                answer(0, "3\t4\ta\n-\t-\tbin\n"),
-                answer(0, " M a\n?? b\nD  c\n"),
+                answer(0, "deadbeef\n"),
+                answer(0, "## main...origin/main [ahead 1, behind 2]\0 M a\0?? b\0 D c\0"),
+                answer(0, "M\0a\0D\0c\0"),
+                answer(0, "3\t4\ta\0-\t-\tbin\0"),
             ]
             .into();
             assert_eq!(h.run("it2git", &[]), 0);
             assert_eq!(String::from_utf8(h.out.clone()).unwrap(), expected);
-            assert_eq!(h.runs.len(), 8, "the verbatim folder is vetted as the plain one");
+            assert_eq!(h.runs.len(), 4, "the verbatim folder is vetted as the plain one");
             assert!(h.runs.iter().all(|c| c.cwd.as_deref() == Some(dir.as_path())), "git runs in the plain form");
         }
 
@@ -461,5 +526,39 @@ mod tests {
 
         let _ = Command::new(&git).args(["diff", "--numstat", "--diff-filter=MRT", "HEAD"]).current_dir(&dir).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
         println!("MEASURED plain git diff ran the submodule's filter: {}", dir.join("sub-ran.txt").exists());
+    }
+
+    #[test]
+    fn it2git_counts_like_local() {
+        // Untracked files inside a fresh directory are counted via `--untracked-files=all`,
+        // conflicts (`UU`) are excluded from added/modified/deleted/line counts, typechanges
+        // count as 1 added + 1 deleted, and renames skip their original path NUL record.
+        let mut fake_conflicts = |args: &[&str]| {
+            let s = |code: i32, out: &str| Some((code, out.to_string()));
+            match args.join(" ").as_str() {
+                "rev-parse --verify -q HEAD" => s(0, "head\n"),
+                "status --porcelain -b -z --untracked-files=all --ignore-submodules=all" => {
+                    s(0, "## feat...origin/feat [ahead 2]\0?? newdir/a.txt\0?? newdir/b.txt\0UU conflict.txt\0R  dest.txt\0src.txt\0 M edit.txt\0!! ignored\0")
+                }
+                "-c diff.relative=false diff --no-ext-diff --no-textconv --ignore-submodules=all --no-renames -z --name-status HEAD --" => {
+                    s(0, "M\0conflict.txt\0T\0link.txt\0M\0edit.txt\0A\0dest.txt\0D\0src.txt\0")
+                }
+                "-c diff.relative=false diff --no-ext-diff --no-textconv --ignore-submodules=all --no-renames -z --numstat --diff-filter=M HEAD --" => {
+                    s(0, "99\t99\tconflict.txt\05\t2\tedit.txt\0")
+                }
+                other => panic!("unexpected git {other}"),
+            }
+        };
+        let v = values(&git_values(&mut fake_conflicts));
+        // adds=2 (untracked), deletes=0 (R in col0, not D/R in col1), ins=5, del=2 (conflict skipped),
+        // files_added = 2 untracked + 1 T + 1 A = 4, files_modified = 1 (conflict skipped), files_deleted = 1 T + 1 D = 2.
+        assert_eq!(v, ["feat", "dirty", "2", "0", "2", "0", "5", "2", "4", "1", "2"].map(String::from));
+
+        // Unborn repo before first commit: rev-parse --verify HEAD fails -> all 11 empty.
+        let mut unborn = |args: &[&str]| match args.join(" ").as_str() {
+            "rev-parse --verify -q HEAD" => Some((128, String::new())),
+            other => panic!("unexpected git on unborn repo: {other}"),
+        };
+        assert_eq!(values(&git_values(&mut unborn)), vec![String::new(); 11]);
     }
 }

@@ -81,11 +81,66 @@ pub enum Io {
     Local(Pty),
     Hosted(crate::host_client::HostedPty),
     Tmux(TmuxIo),
+    /// A workgroup peer started on a remote framing conductor (`PANE_CHANNEL = 3`).
+    FramerPane(FramerPaneIo),
     /// A browser pane (13x Task 5): no pty and no output; the web view is the app's.
     Browser(crate::browser::BrowserIo),
     /// Test only: one chunk per read; the shell has already exited.
     #[cfg(test)]
     Chunks(std::cell::RefCell<std::collections::VecDeque<Vec<u8>>>),
+}
+
+/// A remote framer `pane`'s pty stand-in (`PANE_CHANNEL = 3`).
+pub struct FramerPaneIo {
+    pub host_pane: PaneId,
+    pub conductor_guid: String,
+    pub launch_token: u64,
+    pub remote_pid: std::cell::Cell<Option<i32>>,
+    inbox: std::cell::RefCell<Vec<u8>>,
+    outbox: std::cell::RefCell<Vec<u8>>,
+    pending_resize: std::cell::Cell<Option<(u16, u16)>>,
+    kill_requested: std::cell::Cell<bool>,
+    ended: std::cell::Cell<Option<u32>>,
+}
+
+impl FramerPaneIo {
+    pub fn new(host_pane: PaneId, conductor_guid: String, launch_token: u64) -> Self {
+        Self {
+            host_pane,
+            conductor_guid,
+            launch_token,
+            remote_pid: std::cell::Cell::new(None),
+            inbox: Default::default(),
+            outbox: Default::default(),
+            pending_resize: Default::default(),
+            kill_requested: Default::default(),
+            ended: Default::default(),
+        }
+    }
+
+    pub fn push_output(&self, bytes: &[u8]) {
+        self.inbox.borrow_mut().extend_from_slice(bytes);
+    }
+
+    pub fn take_input(&self) -> Vec<u8> {
+        std::mem::take(&mut *self.outbox.borrow_mut())
+    }
+
+    pub fn take_resize(&self) -> Option<(u16, u16)> {
+        self.pending_resize.take()
+    }
+
+    pub fn take_kill(&self) -> bool {
+        self.kill_requested.replace(false)
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.ended.get().is_some()
+    }
+
+    pub fn end(&self, code: u32) {
+        self.ended.set(Some(code));
+    }
 }
 
 /// A tmux pane's pty stand-in: `%output` waits in `inbox`, typing waits in `outbox` for the
@@ -288,6 +343,16 @@ impl Io {
                 let data = std::mem::take(&mut *t.inbox.borrow_mut());
                 if data.is_empty() { Read::Empty } else { Read::Data(data) }
             }
+            Io::FramerPane(f) => {
+                let data = std::mem::take(&mut *f.inbox.borrow_mut());
+                if !data.is_empty() {
+                    Read::Data(data)
+                } else if f.ended.get().is_some() {
+                    Read::Closed
+                } else {
+                    Read::Empty
+                }
+            }
             Io::Browser(_) => Read::Empty,
             #[cfg(test)]
             Io::Chunks(c) => c.borrow_mut().pop_front().map_or(Read::Empty, Read::Data),
@@ -302,6 +367,12 @@ impl Io {
             Io::Hosted(p) => p.write(bytes),
             Io::Tmux(t) => {
                 t.outbox.borrow_mut().extend_from_slice(bytes);
+                Ok(())
+            }
+            Io::FramerPane(f) => {
+                if !f.has_ended() {
+                    f.outbox.borrow_mut().extend_from_slice(bytes);
+                }
                 Ok(())
             }
             // Typing has nowhere to go: the page has its own keyboard.
@@ -319,6 +390,10 @@ impl Io {
             Io::Hosted(p) => p.resize(cols, rows),
             // tmux sets its panes' sizes (milestone 8c sends Termurion's).
             Io::Tmux(_) => Ok(()),
+            Io::FramerPane(f) => {
+                f.pending_resize.set(Some((rows, cols)));
+                Ok(())
+            }
             Io::Browser(_) => Ok(()),
             #[cfg(test)]
             Io::Chunks(_) => Ok(()),
@@ -331,7 +406,7 @@ impl Io {
         match self {
             Io::Local(p) => p.clear(),
             Io::Hosted(p) => p.clear(),
-            Io::Tmux(_) | Io::Browser(_) => Ok(()),
+            Io::Tmux(_) | Io::FramerPane(_) | Io::Browser(_) => Ok(()),
             #[cfg(test)]
             Io::Chunks(_) => Ok(()),
         }
@@ -344,7 +419,7 @@ impl Io {
             Io::Local(p) if paused => p.pause_after_reads(),
             Io::Local(p) => p.set_paused(false),
             Io::Hosted(p) => p.set_paused(paused),
-            Io::Tmux(_) | Io::Browser(_) => {}
+            Io::Tmux(_) | Io::FramerPane(_) | Io::Browser(_) => {}
             #[cfg(test)]
             Io::Chunks(_) => {}
         }
@@ -355,6 +430,7 @@ impl Io {
             Io::Local(p) => p.pending(),
             Io::Hosted(p) => p.pending(),
             Io::Tmux(t) => t.outbox.borrow().len(),
+            Io::FramerPane(f) => f.outbox.borrow().len(),
             Io::Browser(_) => 0,
             #[cfg(test)]
             Io::Chunks(_) => 0,
@@ -369,6 +445,7 @@ impl Io {
             // reads more input (and keeps writing %output meanwhile): the host kills it.
             Io::Hosted(p) => p.terminate(),
             Io::Tmux(_) | Io::Browser(_) => {}
+            Io::FramerPane(f) => f.kill_requested.set(true),
             #[cfg(test)]
             Io::Chunks(_) => {}
         }
@@ -379,6 +456,7 @@ impl Io {
             Io::Local(p) => p.exit_code(),
             Io::Hosted(p) => p.exit_code(),
             Io::Tmux(t) => t.ended.get(),
+            Io::FramerPane(f) => f.ended.get(),
             Io::Browser(_) => None,
             #[cfg(test)]
             Io::Chunks(_) => Some(0),
@@ -390,7 +468,7 @@ impl Io {
         match self {
             Io::Local(p) => Some(p.pid()),
             Io::Hosted(p) => Some(p.pid()),
-            Io::Tmux(_) | Io::Browser(_) => None,
+            Io::Tmux(_) | Io::FramerPane(_) | Io::Browser(_) => None,
             #[cfg(test)]
             Io::Chunks(_) => None,
         }
@@ -890,6 +968,13 @@ impl Pane {
         p
     }
 
+    /// A remote workgroup peer pane running over a conductor's `PANE_CHANNEL` (channel 3).
+    pub fn framer_pane(id: PaneId, host_pane: PaneId, conductor_guid: String, launch_token: u64, cols: u16, rows: u16) -> Pane {
+        let p = Pane::with_io(id, Io::FramerPane(FramerPaneIo::new(host_pane, conductor_guid, launch_token)), cols.max(1), rows.max(1));
+        p.screen().pty_backed = false;
+        p
+    }
+
     /// A browser pane (13x Task 5): no ConPTY and no output, its screen is never drawn.
     pub fn browser(id: PaneId, cols: u16, rows: u16, io: crate::browser::BrowserIo) -> Pane {
         let p = Pane::with_io(id, Io::Browser(io), cols.max(1), rows.max(1));
@@ -1028,6 +1113,13 @@ impl Pane {
     pub fn tmux_io(&self) -> Option<&TmuxIo> {
         match &self.pty {
             Some(Io::Tmux(t)) => Some(t),
+            _ => None,
+        }
+    }
+
+    pub fn framer_pane_io(&self) -> Option<&FramerPaneIo> {
+        match &self.pty {
+            Some(Io::FramerPane(f)) => Some(f),
             _ => None,
         }
     }
@@ -2293,6 +2385,24 @@ impl Pane {
                     Effect::It2DismissPrompt { guid } => {
                         self.ssh.it2_events.push(crate::ssh_session::It2Event::DismissPrompt { guid });
                     }
+                    Effect::RemoteGitDone { guid, key, path, fetched } => {
+                        self.ssh.remote_git_events.push(crate::ssh_session::RemoteGitEvent { guid, key, path, fetched });
+                    }
+                    Effect::ClaudePyDone { guid, op_id, ok, output } => {
+                        self.ssh.claude_events.push(crate::ssh_session::RemoteClaudeEvent::PyDone { guid, op_id, ok, output });
+                    }
+                    Effect::ClaudeCmdDone { guid, op_id, output, status } => {
+                        self.ssh.claude_events.push(crate::ssh_session::RemoteClaudeEvent::CmdDone { guid, op_id, output, status });
+                    }
+                    Effect::FramerPaneStarted { token, guid, pid } => {
+                        self.ssh.framer_pane_events.push(crate::ssh_session::FramerPaneEvent::Started { token, guid, pid });
+                    }
+                    Effect::FramerPaneExited { guid, pid, rc } => {
+                        self.ssh.framer_pane_events.push(crate::ssh_session::FramerPaneEvent::Exited { guid, pid, rc });
+                    }
+                    Effect::FramerPanesList { guid, pids } => {
+                        self.ssh.framer_pane_events.push(crate::ssh_session::FramerPaneEvent::PanesList { guid, pids });
+                    }
                     // The rest of the batch came from the failed setup (keys for its remote,
                     // its writes) and goes with it: after the pop the route is Direct, so
                     // applying it would send those bytes to whatever runs now. Only the
@@ -2313,6 +2423,24 @@ impl Pane {
                                 Effect::FileDone { id, content, status } => self.ssh_files_out.push((id, content, status)),
                                 Effect::It2Cancel { guid, connid } => self.ssh.it2_events.push(crate::ssh_session::It2Event::Cancel { guid, connid }),
                                 Effect::It2DismissPrompt { guid } => self.ssh.it2_events.push(crate::ssh_session::It2Event::DismissPrompt { guid }),
+                                Effect::RemoteGitDone { guid, key, path, fetched } => {
+                                    self.ssh.remote_git_events.push(crate::ssh_session::RemoteGitEvent { guid, key, path, fetched });
+                                }
+                                Effect::ClaudePyDone { guid, op_id, ok, output } => {
+                                    self.ssh.claude_events.push(crate::ssh_session::RemoteClaudeEvent::PyDone { guid, op_id, ok, output });
+                                }
+                                Effect::ClaudeCmdDone { guid, op_id, output, status } => {
+                                    self.ssh.claude_events.push(crate::ssh_session::RemoteClaudeEvent::CmdDone { guid, op_id, output, status });
+                                }
+                                Effect::FramerPaneStarted { token, guid, pid } => {
+                                    self.ssh.framer_pane_events.push(crate::ssh_session::FramerPaneEvent::Started { token, guid, pid });
+                                }
+                                Effect::FramerPaneExited { guid, pid, rc } => {
+                                    self.ssh.framer_pane_events.push(crate::ssh_session::FramerPaneEvent::Exited { guid, pid, rc });
+                                }
+                                Effect::FramerPanesList { guid, pids } => {
+                                    self.ssh.framer_pane_events.push(crate::ssh_session::FramerPaneEvent::PanesList { guid, pids });
+                                }
                                 _ => {}
                             }
                         }

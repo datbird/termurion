@@ -1039,6 +1039,700 @@ fn next_milestone(elapsed: std::time::Duration) -> std::time::Duration {
     [SETTLE, FALLBACK_DWELL, GIVE_UP].into_iter().find(|m| *m > elapsed).unwrap_or(GIVE_UP)
 }
 
+// ---- Remote Claude Code over SSH Integration (Phase 4c) ----
+
+/// Path of the remote `it2` wrapper relative to `$HOME` (`ClaudeCodeRemoteHooks`).
+pub const REMOTE_IT2_SUBPATH: &str = ".iterm2/bin/it2";
+/// Hook command written into remote `settings.json`.
+pub const REMOTE_HOOK_COMMAND: &str = "~/.iterm2/bin/it2 handle-agent-hook";
+/// Short confirmation-check deadline before uninstall fails fast on an unresponsive host (QA F-814).
+pub const CONFIRMATION_CHECK_DEADLINE: std::time::Duration = std::time::Duration::from_secs(3);
+/// Bounded deadline for `CLAUDE_CONFIG_DIR` shell lookup (`ClaudeCodeRemoteConfigDirResolver`).
+pub const CONFIG_DIR_RESOLVE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Returns `<home>/.iterm2/bin/it2` cleanly normalized (`wrapperPath`).
+pub fn remote_it2_path(home: &str) -> String {
+    let trimmed = home.trim_end_matches('/');
+    if trimmed.is_empty() {
+        format!("/{REMOTE_IT2_SUBPATH}")
+    } else {
+        format!("{trimmed}/{REMOTE_IT2_SUBPATH}")
+    }
+}
+
+/// Returns `<config_dir>/settings.json` on a POSIX remote host.
+pub fn remote_settings_path(config_dir: &str) -> String {
+    let trimmed = config_dir.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/settings.json".to_string()
+    } else {
+        format!("{trimmed}/settings.json")
+    }
+}
+
+/// Resolves remote `CLAUDE_CONFIG_DIR` (`None` -> `<home>/.claude`, `~` -> `<home>`, relative -> default).
+pub fn resolve_remote_config_dir(env_value: Option<&str>, home: &str) -> String {
+    let home_clean = home.trim_end_matches('/');
+    let default = if home_clean.is_empty() { "/.claude".to_string() } else { format!("{home_clean}/.claude") };
+    let Some(v) = env_value.map(str::trim).filter(|v| !v.is_empty()) else { return default };
+    if v == "~" {
+        return if home_clean.is_empty() { "/".to_string() } else { home_clean.to_string() };
+    }
+    if let Some(rest) = v.strip_prefix("~/") {
+        let sub = rest.trim_start_matches('/');
+        return if home_clean.is_empty() { format!("/{sub}") } else { format!("{home_clean}/{sub}") };
+    }
+    if v.starts_with('/') && !is_network(v) {
+        v.to_string()
+    } else {
+        default
+    }
+}
+
+/// Whether a remote hook command belongs to Termurion/iTerm2 (`isRemoteHookCommand`).
+pub fn is_remote_hook_command(command: &str, home: &str) -> bool {
+    let c = command.trim();
+    if c == REMOTE_HOOK_COMMAND || c == format!("{} handle-agent-hook", remote_it2_path(home)) || c == "$HOME/.iterm2/bin/it2 handle-agent-hook" {
+        return true;
+    }
+    hook_command::refers_to_hook(c) && (c.contains(REMOTE_IT2_SUBPATH) || c.contains("handle-agent-hook"))
+}
+
+/// Parses remote `settings.json` bytes: blank is `{}`; non-object JSON or syntax error is `Err`.
+pub fn parse_remote_settings(bytes: &[u8]) -> Result<Map<String, Value>, &'static str> {
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(bytes);
+    let text = std::str::from_utf8(bytes).map_err(|_| "invalid utf-8")?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Map::new());
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(map)) => Ok(map),
+        _ => Err("malformed settings json"),
+    }
+}
+
+/// Serializes `settings.json` object with sorted top-level keys (`serialized`).
+pub fn serialize_remote_settings(obj: &Map<String, Value>) -> Vec<u8> {
+    let val = Value::Object(obj.clone());
+    pretty(&val).into_bytes()
+}
+
+/// Merges `REMOTE_HOOK_COMMAND` across all 10 `HOOK_EVENTS` into remote `settings.json`.
+pub fn merge_remote_settings(bytes: Option<&[u8]>, home: &str) -> Result<Vec<u8>, &'static str> {
+    let mut root = match bytes {
+        Some(b) => parse_remote_settings(b)?,
+        None => Map::new(),
+    };
+    let mut hooks = match root.get("hooks") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        _ => return Err("hooks is not an object"),
+    };
+    let want = REMOTE_HOOK_COMMAND;
+    for event in HOOK_EVENTS {
+        let mut groups = match hooks.get(event) {
+            None | Some(Value::Null) => Vec::new(),
+            Some(Value::Array(a)) => a.clone(),
+            _ => return Err("event is not an array"),
+        };
+        let has_ours = groups.iter().any(|g| {
+            g.get("hooks").and_then(Value::as_array).is_some_and(|arr| {
+                arr.iter().any(|entry| entry.get("command").and_then(Value::as_str).is_some_and(|c| c == want))
+            })
+        });
+        if !has_ours {
+            // Rewrite existing sole-hook stale remote entries or append ours cleanly.
+            let mut updated = false;
+            for g in &mut groups {
+                if let Some(arr) = g.get_mut("hooks").and_then(Value::as_array_mut) {
+                    for entry in arr {
+                        if let Some(cmd) = entry.get("command").and_then(Value::as_str).map(str::to_string)
+                            && is_remote_hook_command(&cmd, home)
+                            && hook_command::runs_only_hook(&cmd)
+                            && let Some(obj) = entry.as_object_mut()
+                        {
+                            obj.insert("command".into(), Value::String(want.into()));
+                            updated = true;
+                        }
+                    }
+                }
+            }
+            if !updated {
+                groups.push(fresh_group(want));
+            }
+        }
+        hooks.insert(event.to_string(), Value::Array(groups));
+    }
+    root.insert("hooks".into(), Value::Object(hooks));
+    Ok(serialize_remote_settings(&root))
+}
+
+/// Strips remote Termurion/iTerm2 hook entries from `settings.json`, returning `Ok(None)` if
+/// nothing changed so blank/unrelated files are never rewritten (`QA F-606`).
+pub fn strip_remote_settings(bytes: &[u8], home: &str) -> Result<Option<Vec<u8>>, &'static str> {
+    let mut root = parse_remote_settings(bytes)?;
+    let original = root.clone();
+    let Some(Value::Object(mut hooks)) = root.get("hooks").cloned() else {
+        return Ok(None);
+    };
+    let mut emptied_events = Vec::new();
+    for (event, val) in &mut hooks {
+        let Some(groups) = val.as_array_mut() else { continue };
+        for g in groups.iter_mut() {
+            let Some(arr) = g.get_mut("hooks").and_then(Value::as_array_mut) else { continue };
+            arr.retain(|entry| {
+                let Some(cmd) = entry.get("command").and_then(Value::as_str) else { return true };
+                !(is_remote_hook_command(cmd, home) && hook_command::runs_only_hook(cmd))
+            });
+        }
+        groups.retain(|g| !g.get("hooks").and_then(Value::as_array).is_some_and(Vec::is_empty));
+        if groups.is_empty() {
+            emptied_events.push(event.clone());
+        }
+    }
+    for e in emptied_events {
+        hooks.remove(&e);
+    }
+    if hooks.is_empty() {
+        root.remove("hooks");
+    } else {
+        root.insert("hooks".into(), Value::Object(hooks));
+    }
+    if root == original {
+        return Ok(None);
+    }
+    Ok(Some(serialize_remote_settings(&root)))
+}
+
+/// Result of reading a file on the remote host via `RemoteClaudePython`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteHookRead {
+    Missing,
+    Contents(Vec<u8>),
+    Failed(String),
+}
+
+impl RemoteHookRead {
+    /// Decodes `RemoteClaudePython::read` stdout (`ok:<b64>`, `missing`, or `err:<msg>`).
+    pub fn from_python_output(output: &str) -> Self {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        let trimmed = output.trim();
+        if trimmed == "missing" {
+            return Self::Missing;
+        }
+        if let Some(b64_payload) = trimmed.strip_prefix("ok:") {
+            return match STANDARD.decode(b64_payload.as_bytes()) {
+                Ok(data) => Self::Contents(data),
+                Err(_) => Self::Failed("invalid base64".into()),
+            };
+        }
+        let reason = trimmed.strip_prefix("err:").unwrap_or(trimmed);
+        Self::Failed(if reason.is_empty() { "read failed".into() } else { reason.to_string() })
+    }
+}
+
+/// Whether the SSH session is this local machine reached via loopback or another host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteHostIdentity {
+    ThisMachine,
+    Elsewhere,
+    Unknown,
+    NoAnswer,
+}
+
+/// Judges a remote machine identity token (`1:<hmac>`, `1:`, `0:`, `None`) against `ours`.
+pub fn classify_remote_host(token: Option<&str>, ours: Option<&str>) -> RemoteHostIdentity {
+    let Some(token) = token else {
+        return RemoteHostIdentity::NoAnswer;
+    };
+    match crate::host_identity::locality(Some(token), ours) {
+        crate::host_identity::Locality::Local => RemoteHostIdentity::ThisMachine,
+        crate::host_identity::Locality::Remote => RemoteHostIdentity::Elsewhere,
+        crate::host_identity::Locality::Unknown => RemoteHostIdentity::Unknown,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteInstallResult {
+    Installed,
+    ThisMachine,
+    IdentityUnknown,
+    It2Missing,
+    Unreadable,
+    Malformed,
+    EditRefused,
+    WriteFailed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteHookStatus {
+    Healthy,
+    Broken,
+    NotInstalled,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RemoteUninstallResult {
+    Success,
+    HostIdentityUnknown,
+    HostNotResponding,
+    Unreadable,
+    Malformed,
+    WriteFailed,
+}
+
+/// Remote python statements executed via `framer.py` `runpy` (`ClaudeCodeRemotePython`).
+pub struct RemoteClaudePython;
+
+impl RemoteClaudePython {
+    fn py_str(s: &str) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        format!("__import__('base64').b64decode('{}').decode('utf-8')", STANDARD.encode(s.as_bytes()))
+    }
+
+    fn py_bytes(data: &[u8]) -> String {
+        use base64::{Engine, engine::general_purpose::STANDARD};
+        format!("__import__('base64').b64decode('{}')", STANDARD.encode(data))
+    }
+
+    pub fn read(path: &str) -> String {
+        let p = Self::py_str(path);
+        format!(
+            "import base64, errno\n\
+             path = {p}\n\
+             try:\n\
+             \twith open(path, 'rb') as f:\n\
+             \t\treturn 'ok:' + base64.b64encode(f.read()).decode('ascii')\n\
+             except OSError as e:\n\
+             \tif e.errno == errno.ENOENT:\n\
+             \t\treturn 'missing'\n\
+             \treturn 'err:' + type(e).__name__\n"
+        )
+    }
+
+    pub fn write(path: &str, data: &[u8]) -> String {
+        let p = Self::py_str(path);
+        let d = Self::py_bytes(data);
+        format!(
+            "import os, stat, tempfile\n\
+             path = {p}\n\
+             data = {d}\n\
+             try:\n\
+             \ttarget = os.path.realpath(path) if os.path.islink(path) else path\n\
+             \tparent = os.path.dirname(target) or '.'\n\
+             \tos.makedirs(parent, mode=0o700, exist_ok=True)\n\
+             \ttry:\n\
+             \t\tmode = stat.S_IMODE(os.stat(target).st_mode)\n\
+             \texcept OSError:\n\
+             \t\tmode = 0o600\n\
+             \tfd, tmp = tempfile.mkstemp(prefix='.claude-', dir=parent)\n\
+             \ttry:\n\
+             \t\tos.chmod(tmp, mode)\n\
+             \t\twith os.fdopen(fd, 'wb') as f:\n\
+             \t\t\tf.write(data)\n\
+             \t\tos.replace(tmp, target)\n\
+             \texcept Exception:\n\
+             \t\ttry:\n\
+             \t\t\tos.unlink(tmp)\n\
+             \t\texcept OSError:\n\
+             \t\t\tpass\n\
+             \t\traise\n\
+             \treturn 'ok'\n\
+             except Exception as e:\n\
+             \treturn 'err:' + type(e).__name__\n"
+        )
+    }
+
+    pub fn append(path: &str, data: &[u8]) -> String {
+        let p = Self::py_str(path);
+        let d = Self::py_bytes(data);
+        format!(
+            "import os\n\
+             path = {p}\n\
+             data = {d}\n\
+             try:\n\
+             \ttarget = os.path.realpath(path) if os.path.islink(path) else path\n\
+             \tparent = os.path.dirname(target) or '.'\n\
+             \tos.makedirs(parent, mode=0o700, exist_ok=True)\n\
+             \tif os.path.isfile(target):\n\
+             \t\twith open(target, 'rb') as f:\n\
+             \t\t\texisting = f.read()\n\
+             \t\tif existing.endswith(data):\n\
+             \t\t\treturn 'ok'\n\
+             \twith open(target, 'ab') as f:\n\
+             \t\tf.write(data)\n\
+             \treturn 'ok'\n\
+             except Exception as e:\n\
+             \treturn 'err:' + type(e).__name__\n"
+        )
+    }
+
+    pub fn is_executable(path: &str) -> String {
+        let p = Self::py_str(path);
+        format!(
+            "import os\n\
+             p = {p}\n\
+             return 'yes' if os.path.isfile(p) and os.access(p, os.X_OK) else 'no'\n"
+        )
+    }
+
+    /// Returns `<version>:<hmac>` identifying the remote host without leaking raw IDs
+    /// (`iTermMachineIdentity.pythonStatementsReturningToken`).
+    pub fn machine_token() -> String {
+        let key = crate::host_identity::HMAC_KEY;
+        format!(
+            "import hmac, hashlib, subprocess, sys\n\
+             key = {key:?}.encode('utf-8')\n\
+             def tok(src):\n\
+             \treturn '1:' + hmac.new(key, src.encode('utf-8'), hashlib.sha256).hexdigest()\n\
+             if sys.platform == 'darwin':\n\
+             \ttry:\n\
+             \t\tuid = subprocess.check_output(['sysctl', '-n', 'kern.bootsessionuuid'], timeout=2).decode('utf-8').strip()\n\
+             \t\treturn tok(uid) if uid else '0:'\n\
+             \texcept Exception:\n\
+             \t\treturn '0:'\n\
+             if sys.platform == 'win32':\n\
+             \ttry:\n\
+             \t\timport winreg\n\
+             \t\tk1 = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SOFTWARE\\Microsoft\\Cryptography')\n\
+             \t\tguid, _ = winreg.QueryValueEx(k1, 'MachineGuid')\n\
+             \t\tk2 = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r'SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management\\PrefetchParameters')\n\
+             \t\tboot, _ = winreg.QueryValueEx(k2, 'BootId')\n\
+             \t\treturn tok(f'{{guid}}:{{boot}}') if guid else '0:'\n\
+             \texcept Exception:\n\
+             \t\treturn '0:'\n\
+             return '1:'\n"
+        )
+    }
+}
+
+/// Command line builder and output parser for remote `CLAUDE_CONFIG_DIR` discovery.
+pub struct RemoteConfigDirResolver;
+
+impl RemoteConfigDirResolver {
+    pub fn command_line(shell: Option<&str>, sentinel: &str) -> Result<String, &'static str> {
+        if sentinel.is_empty() || sentinel.chars().any(char::is_control) {
+            return Err("invalid sentinel");
+        }
+        let sh = shell.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("/bin/sh");
+        if sh.chars().any(char::is_control) {
+            return Err("invalid shell");
+        }
+        let name = sh.rsplit('/').next().unwrap_or(sh).trim_start_matches('-').to_ascii_lowercase();
+        let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        let cmd = match name.as_str() {
+            "fish" => format!("printf '\\n%s:%s\\n' {} \"$CLAUDE_CONFIG_DIR\"", sq(sentinel)),
+            "tcsh" | "csh" => format!("if ($?CLAUDE_CONFIG_DIR) then\nprintf '\\n%s:%s\\n' {} \"$CLAUDE_CONFIG_DIR\"\nelse\nprintf '\\n%s:\\n' {}\nendif", sq(sentinel), sq(sentinel)),
+            _ => format!("printf '\\n%s:%s\\n' {} \"${{CLAUDE_CONFIG_DIR:-}}\"", sq(sentinel)),
+        };
+        let flag = if matches!(name.as_str(), "tcsh" | "csh") { "-lc" } else { "-lic" };
+        Ok(format!("{} {flag} {}", sq(sh), sq(&cmd)))
+    }
+
+    pub fn parse_directory(output: &str, sentinel: &str, home: &str) -> Option<String> {
+        let prefix = format!("{sentinel}:");
+        let raw = output.lines().rev().find_map(|l| l.trim_end_matches('\r').strip_prefix(&prefix))?;
+        Some(resolve_remote_config_dir(Some(raw), home))
+    }
+}
+
+/// Trait abstracting remote file/identity access for synchronous unit tests and mock hosts.
+pub trait RemoteClaudeFiles {
+    fn read(&mut self, path: &str) -> RemoteHookRead;
+    fn write(&mut self, path: &str, data: &[u8]) -> bool;
+    fn is_executable(&mut self, path: &str) -> bool;
+    fn machine_token(&mut self) -> Option<String>;
+}
+
+/// Pure remote Claude Code install (`install`).
+pub fn remote_install(files: &mut dyn RemoteClaudeFiles, settings_path: &str, home: &str, ours: Option<&str>) -> RemoteInstallResult {
+    match classify_remote_host(files.machine_token().as_deref(), ours) {
+        RemoteHostIdentity::ThisMachine => return RemoteInstallResult::ThisMachine,
+        RemoteHostIdentity::Unknown | RemoteHostIdentity::NoAnswer => return RemoteInstallResult::IdentityUnknown,
+        RemoteHostIdentity::Elsewhere => {}
+    }
+    if !files.is_executable(&remote_it2_path(home)) {
+        return RemoteInstallResult::It2Missing;
+    }
+    let existing = match files.read(settings_path) {
+        RemoteHookRead::Missing => None,
+        RemoteHookRead::Failed(_) => return RemoteInstallResult::Unreadable,
+        RemoteHookRead::Contents(bytes) => {
+            if parse_remote_settings(&bytes).is_err() {
+                return RemoteInstallResult::Malformed;
+            }
+            Some(bytes)
+        }
+    };
+    let Ok(merged) = merge_remote_settings(existing.as_deref(), home) else {
+        return RemoteInstallResult::EditRefused;
+    };
+    if files.write(settings_path, &merged) { RemoteInstallResult::Installed } else { RemoteInstallResult::WriteFailed }
+}
+
+/// Pure remote Claude Code status check (`status`).
+pub fn remote_status(files: &mut dyn RemoteClaudeFiles, settings_path: &str, home: &str, ours: Option<&str>) -> RemoteHookStatus {
+    match classify_remote_host(files.machine_token().as_deref(), ours) {
+        RemoteHostIdentity::ThisMachine => return RemoteHookStatus::NotInstalled,
+        RemoteHostIdentity::Unknown | RemoteHostIdentity::NoAnswer => return RemoteHookStatus::Unknown,
+        RemoteHostIdentity::Elsewhere => {}
+    }
+    let bytes = match files.read(settings_path) {
+        RemoteHookRead::Missing => return RemoteHookStatus::NotInstalled,
+        RemoteHookRead::Failed(_) => return RemoteHookStatus::Unknown,
+        RemoteHookRead::Contents(b) => b,
+    };
+    let Ok(obj) = parse_remote_settings(&bytes) else {
+        return RemoteHookStatus::Unknown;
+    };
+    let text = String::from_utf8_lossy(&serialize_remote_settings(&obj)).into_owned();
+    if strip_remote_settings(&bytes, home).ok().flatten().is_none() {
+        return RemoteHookStatus::NotInstalled;
+    }
+    let wrapper_ok = files.is_executable(&remote_it2_path(home));
+    let root = parse_object(&text);
+    let all_events = root
+        .as_ref()
+        .and_then(|r| r.get("hooks"))
+        .is_some_and(|hooks| {
+            HOOK_EVENTS.iter().all(|e| {
+                hooks.get(e).and_then(Value::as_array).is_some_and(|groups| {
+                    groups.iter().any(|g| {
+                        g.get("hooks")
+                            .and_then(Value::as_array)
+                            .is_some_and(|arr| arr.iter().any(|en| en.get("command").and_then(Value::as_str).is_some_and(|c| is_remote_hook_command(c, home))))
+                    })
+                })
+            })
+        });
+    if all_events && wrapper_ok { RemoteHookStatus::Healthy } else { RemoteHookStatus::Broken }
+}
+
+/// Pure remote Claude Code uninstall (`uninstall`).
+/// Refuses to edit this machine through a loopback (`ThisMachine` -> no writes, returns `Success`;
+/// `Unknown` -> `HostIdentityUnknown`; `NoAnswer` -> `HostNotResponding`).
+pub fn remote_uninstall(files: &mut dyn RemoteClaudeFiles, settings_path: &str, home: &str, ours: Option<&str>) -> RemoteUninstallResult {
+    match classify_remote_host(files.machine_token().as_deref(), ours) {
+        RemoteHostIdentity::ThisMachine => return RemoteUninstallResult::Success,
+        RemoteHostIdentity::Unknown => return RemoteUninstallResult::HostIdentityUnknown,
+        RemoteHostIdentity::NoAnswer => return RemoteUninstallResult::HostNotResponding,
+        RemoteHostIdentity::Elsewhere => {}
+    }
+    let bytes = match files.read(settings_path) {
+        RemoteHookRead::Missing => return RemoteUninstallResult::Success,
+        RemoteHookRead::Failed(_) => return RemoteUninstallResult::Unreadable,
+        RemoteHookRead::Contents(b) => b,
+    };
+    match strip_remote_settings(&bytes, home) {
+        Err(_) => RemoteUninstallResult::Malformed,
+        Ok(None) => RemoteUninstallResult::Success,
+        Ok(Some(edited)) => {
+            if files.write(settings_path, &edited) { RemoteUninstallResult::Success } else { RemoteUninstallResult::WriteFailed }
+        }
+    }
+}
+
+/// Non-blocking deadline-bounded uninstall state machine for `App` over a `Conductor`:
+/// starts with a machine-token check bounded by `CONFIRMATION_CHECK_DEADLINE` (3 s) so an
+/// unresponsive host fails fast with `HostNotResponding` instead of blocking the UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteUninstallPhase {
+    CheckingIdentity { deadline: std::time::Instant },
+    ResolvingConfigDir { deadline: std::time::Instant },
+    ReadingSettings { settings_path: String, deadline: std::time::Instant },
+    WritingSettings { settings_path: String, deadline: std::time::Instant },
+    Done(RemoteUninstallResult),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteUninstallStep {
+    RunPy { op_id: u64, statements: String },
+    RunCmd { op_id: u64, command: String },
+    Finished(RemoteUninstallResult),
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteUninstallMachine {
+    pub op_id: u64,
+    pub home: String,
+    pub sentinel: String,
+    pub phase: RemoteUninstallPhase,
+}
+
+impl RemoteUninstallMachine {
+    pub fn start(op_id: u64, home: String, sentinel: String, now: std::time::Instant) -> (Self, RemoteUninstallStep) {
+        let m = Self {
+            op_id,
+            home,
+            sentinel,
+            phase: RemoteUninstallPhase::CheckingIdentity { deadline: now + CONFIRMATION_CHECK_DEADLINE },
+        };
+        (m, RemoteUninstallStep::RunPy { op_id, statements: RemoteClaudePython::machine_token() })
+    }
+
+    pub fn poll_deadline(&mut self, now: std::time::Instant) -> Option<RemoteUninstallResult> {
+        let expired = match &self.phase {
+            RemoteUninstallPhase::CheckingIdentity { deadline }
+            | RemoteUninstallPhase::ResolvingConfigDir { deadline }
+            | RemoteUninstallPhase::ReadingSettings { deadline, .. }
+            | RemoteUninstallPhase::WritingSettings { deadline, .. } => now >= *deadline,
+            RemoteUninstallPhase::Done(_) => false,
+        };
+        if expired {
+            self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::HostNotResponding);
+            return Some(RemoteUninstallResult::HostNotResponding);
+        }
+        None
+    }
+
+    pub fn next_due(&self) -> Option<std::time::Instant> {
+        match &self.phase {
+            RemoteUninstallPhase::CheckingIdentity { deadline }
+            | RemoteUninstallPhase::ResolvingConfigDir { deadline }
+            | RemoteUninstallPhase::ReadingSettings { deadline, .. }
+            | RemoteUninstallPhase::WritingSettings { deadline, .. } => Some(*deadline),
+            RemoteUninstallPhase::Done(_) => None,
+        }
+    }
+
+    pub fn on_py(&mut self, ok: bool, output: &str, ours: Option<&str>, shell: Option<&str>, cached_dir: Option<&str>, now: std::time::Instant) -> RemoteUninstallStep {
+        match self.phase.clone() {
+            RemoteUninstallPhase::CheckingIdentity { .. } => {
+                let token = ok.then(|| output.trim().to_string()).filter(|s| !s.is_empty());
+                match classify_remote_host(token.as_deref(), ours) {
+                    RemoteHostIdentity::ThisMachine => {
+                        self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::Success);
+                        RemoteUninstallStep::Finished(RemoteUninstallResult::Success)
+                    }
+                    RemoteHostIdentity::Unknown => {
+                        self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::HostIdentityUnknown);
+                        RemoteUninstallStep::Finished(RemoteUninstallResult::HostIdentityUnknown)
+                    }
+                    RemoteHostIdentity::NoAnswer => {
+                        self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::HostNotResponding);
+                        RemoteUninstallStep::Finished(RemoteUninstallResult::HostNotResponding)
+                    }
+                    RemoteHostIdentity::Elsewhere => {
+                        if let Some(dir) = cached_dir {
+                            let sp = remote_settings_path(dir);
+                            self.op_id += 1;
+                            self.phase = RemoteUninstallPhase::ReadingSettings { settings_path: sp.clone(), deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+                            RemoteUninstallStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::read(&sp) }
+                        } else if let Ok(cmd) = RemoteConfigDirResolver::command_line(shell, &self.sentinel) {
+                            self.op_id += 1;
+                            self.phase = RemoteUninstallPhase::ResolvingConfigDir { deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+                            RemoteUninstallStep::RunCmd { op_id: self.op_id, command: cmd }
+                        } else {
+                            let sp = remote_settings_path(&resolve_remote_config_dir(None, &self.home));
+                            self.op_id += 1;
+                            self.phase = RemoteUninstallPhase::ReadingSettings { settings_path: sp.clone(), deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+                            RemoteUninstallStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::read(&sp) }
+                        }
+                    }
+                }
+            }
+            RemoteUninstallPhase::ReadingSettings { settings_path, .. } => {
+                if !ok {
+                    self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::HostNotResponding);
+                    return RemoteUninstallStep::Finished(RemoteUninstallResult::HostNotResponding);
+                }
+                match RemoteHookRead::from_python_output(output) {
+                    RemoteHookRead::Missing => {
+                        self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::Success);
+                        RemoteUninstallStep::Finished(RemoteUninstallResult::Success)
+                    }
+                    RemoteHookRead::Failed(_) => {
+                        self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::Unreadable);
+                        RemoteUninstallStep::Finished(RemoteUninstallResult::Unreadable)
+                    }
+                    RemoteHookRead::Contents(bytes) => match strip_remote_settings(&bytes, &self.home) {
+                        Err(_) => {
+                            self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::Malformed);
+                            RemoteUninstallStep::Finished(RemoteUninstallResult::Malformed)
+                        }
+                        Ok(None) => {
+                            self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::Success);
+                            RemoteUninstallStep::Finished(RemoteUninstallResult::Success)
+                        }
+                        Ok(Some(edited)) => {
+                            self.op_id += 1;
+                            self.phase = RemoteUninstallPhase::WritingSettings { settings_path: settings_path.clone(), deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+                            RemoteUninstallStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::write(&settings_path, &edited) }
+                        }
+                    },
+                }
+            }
+            RemoteUninstallPhase::WritingSettings { .. } => {
+                let res = if ok && output.trim() == "ok" { RemoteUninstallResult::Success } else { RemoteUninstallResult::WriteFailed };
+                self.phase = RemoteUninstallPhase::Done(res);
+                RemoteUninstallStep::Finished(res)
+            }
+            RemoteUninstallPhase::ResolvingConfigDir { .. } | RemoteUninstallPhase::Done(_) => {
+                RemoteUninstallStep::Finished(RemoteUninstallResult::HostNotResponding)
+            }
+        }
+    }
+
+    pub fn on_cmd(&mut self, status: i32, output: &str, now: std::time::Instant) -> RemoteUninstallStep {
+        if !matches!(self.phase, RemoteUninstallPhase::ResolvingConfigDir { .. }) {
+            return RemoteUninstallStep::Finished(RemoteUninstallResult::HostNotResponding);
+        }
+        let dir = if status == 0 {
+            RemoteConfigDirResolver::parse_directory(output, &self.sentinel, &self.home)
+        } else {
+            None
+        };
+        let Some(dir) = dir else {
+            self.phase = RemoteUninstallPhase::Done(RemoteUninstallResult::HostNotResponding);
+            return RemoteUninstallStep::Finished(RemoteUninstallResult::HostNotResponding);
+        };
+        let sp = remote_settings_path(&dir);
+        self.op_id += 1;
+        self.phase = RemoteUninstallPhase::ReadingSettings { settings_path: sp.clone(), deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+        RemoteUninstallStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::read(&sp) }
+    }
+}
+
+/// Minimum shell-integration script versions guaranteeing `it2` reachability (`ClaudeCodeIt2Reachability`).
+pub fn minimum_shell_version_for_it2(shell: &str) -> Option<u32> {
+    match shell.trim().rsplit('/').next().unwrap_or(shell).trim_start_matches('-').to_ascii_lowercase().as_str() {
+        "zsh" => Some(20),
+        "bash" => Some(23),
+        "fish" => Some(26),
+        "tcsh" => Some(10),
+        "xonsh" => Some(5),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum It2Reachability {
+    Reachable,
+    NeedsUpgrade { shell: String, have: Option<u32>, need: u32 },
+    UnsupportedShell(String),
+    Unknown,
+}
+
+/// Checks whether `it2` is expected to be reachable in hooks running under `shell` at `version`.
+pub fn check_it2_reachability(shell: Option<&str>, version: Option<u32>, it2_executable: bool) -> It2Reachability {
+    if !it2_executable {
+        return It2Reachability::Unknown;
+    }
+    let Some(sh) = shell.map(str::trim).filter(|s| !s.is_empty()) else {
+        return It2Reachability::Unknown;
+    };
+    let name = sh.rsplit('/').next().unwrap_or(sh).trim_start_matches('-').to_ascii_lowercase();
+    let Some(need) = minimum_shell_version_for_it2(&name) else {
+        return It2Reachability::UnsupportedShell(name);
+    };
+    match version {
+        Some(v) if v >= need => It2Reachability::Reachable,
+        have => It2Reachability::NeedsUpgrade { shell: name, have, need },
+    }
+}
+
 // ---- impl end
 
 #[cfg(test)]
@@ -1848,5 +2542,174 @@ mod tests {
         }
         assert_eq!(TtyMode::of_console_mode(0), TtyMode::Raw);
         assert_eq!(TtyMode::of_console_mode(crate::pwm_prompt::ENABLE_LINE_INPUT | crate::pwm_prompt::ENABLE_ECHO_INPUT), TtyMode::Canonical);
+    }
+
+    struct MemRemoteFiles {
+        files: std::collections::BTreeMap<String, Vec<u8>>,
+        unreadable: std::collections::BTreeSet<String>,
+        executables: std::collections::BTreeSet<String>,
+        fail_writes: bool,
+        token: Option<String>,
+        writes: Vec<String>,
+    }
+
+    impl Default for MemRemoteFiles {
+        fn default() -> Self {
+            Self {
+                files: Default::default(),
+                unreadable: Default::default(),
+                executables: ["/home/u/.iterm2/bin/it2".into()].into_iter().collect(),
+                fail_writes: false,
+                token: Some("1:".into()),
+                writes: Vec::new(),
+            }
+        }
+    }
+
+    impl super::RemoteClaudeFiles for MemRemoteFiles {
+        fn read(&mut self, path: &str) -> super::RemoteHookRead {
+            if self.unreadable.contains(path) {
+                return super::RemoteHookRead::Failed("PermissionError".into());
+            }
+            match self.files.get(path) {
+                Some(b) => super::RemoteHookRead::Contents(b.clone()),
+                None => super::RemoteHookRead::Missing,
+            }
+        }
+
+        fn write(&mut self, path: &str, data: &[u8]) -> bool {
+            self.writes.push(path.to_string());
+            if self.fail_writes {
+                return false;
+            }
+            self.files.insert(path.to_string(), data.to_vec());
+            true
+        }
+
+        fn is_executable(&mut self, path: &str) -> bool {
+            self.executables.contains(path)
+        }
+
+        fn machine_token(&mut self) -> Option<String> {
+            self.token.clone()
+        }
+    }
+
+    #[test]
+    fn claude_code_installs_on_a_remote_host() {
+        let ours = crate::host_identity::current_ours_with("local-boot", None);
+        let home = "/home/u";
+        let settings = "/home/u/.claude/settings.json";
+        let mut files = MemRemoteFiles::default();
+
+        // Missing wrapper is refused cleanly without writing.
+        files.executables.clear();
+        assert_eq!(super::remote_install(&mut files, settings, home, ours.as_deref()), super::RemoteInstallResult::It2Missing);
+        assert!(files.writes.is_empty());
+
+        // With wrapper present, installs across all 10 events cleanly and passes status check.
+        files.executables.insert(super::remote_it2_path(home));
+        assert_eq!(super::remote_install(&mut files, settings, home, ours.as_deref()), super::RemoteInstallResult::Installed);
+        assert_eq!(files.writes, [settings]);
+        assert_eq!(super::remote_status(&mut files, settings, home, ours.as_deref()), super::RemoteHookStatus::Healthy);
+        let parsed: serde_json::Value = serde_json::from_slice(&files.files[settings]).unwrap();
+        for ev in super::HOOK_EVENTS {
+            assert_eq!(parsed["hooks"][ev][0]["hooks"][0]["command"], super::REMOTE_HOOK_COMMAND, "missing {ev}");
+        }
+
+        // Malformed or unreadable settings are never overwritten.
+        files.files.insert(settings.into(), b"{ bad json".to_vec());
+        assert_eq!(super::remote_install(&mut files, settings, home, ours.as_deref()), super::RemoteInstallResult::Malformed);
+        assert_eq!(super::remote_status(&mut files, settings, home, ours.as_deref()), super::RemoteHookStatus::Unknown);
+
+        // Remote config dir resolution and it2 reachability checks.
+        let cmd = super::RemoteConfigDirResolver::command_line(Some("/bin/zsh"), "S123").unwrap();
+        assert!(cmd.contains("-lic"));
+        assert_eq!(super::RemoteConfigDirResolver::parse_directory("motd\nS123:~/cfg\n", "S123", home).as_deref(), Some("/home/u/cfg"));
+        assert_eq!(super::RemoteConfigDirResolver::parse_directory("motd\nS123:\n", "S123", home).as_deref(), Some("/home/u/.claude"));
+        assert_eq!(super::RemoteConfigDirResolver::parse_directory("motd\n", "S123", home), None);
+        assert!(matches!(super::check_it2_reachability(Some("zsh"), Some(19), true), super::It2Reachability::NeedsUpgrade { need: 20, .. }));
+        assert_eq!(super::check_it2_reachability(Some("zsh"), Some(20), true), super::It2Reachability::Reachable);
+
+        // Exercise bundled Python helpers directly when python3 is present on PATH.
+        if std::process::Command::new("python3").arg("--version").output().is_ok_and(|o| o.status.success()) {
+            let dir = scratch("remote-py");
+            let p = dir.join("nested").join("settings.json");
+            let p_str = p.to_string_lossy().into_owned();
+            let run_py = |stmts: &str| {
+                let body: String = stmts.lines().map(|l| format!("    {l}\n")).collect();
+                let script = format!("def __f__():\n{body}import sys\nsys.stdout.write(str(__f__()))\n");
+                let out = std::process::Command::new("python3").args(["-c", &script]).output().unwrap();
+                assert!(out.status.success());
+                String::from_utf8_lossy(&out.stdout).into_owned()
+            };
+            assert_eq!(run_py(&super::RemoteClaudePython::write(&p_str, b"{\"ok\":true}\n")), "ok");
+            assert_eq!(super::RemoteHookRead::from_python_output(&run_py(&super::RemoteClaudePython::read(&p_str))), super::RemoteHookRead::Contents(b"{\"ok\":true}\n".to_vec()));
+            assert_eq!(run_py(&super::RemoteClaudePython::append(&p_str, b"#tail\n")), "ok");
+            assert_eq!(run_py(&super::RemoteClaudePython::append(&p_str, b"#tail\n")), "ok");
+            assert_eq!(std::fs::read(&p).unwrap(), b"{\"ok\":true}\n#tail\n");
+            let tok = run_py(&super::RemoteClaudePython::machine_token());
+            assert!(tok.starts_with("1:") || tok.starts_with("0:"), "tok={tok:?}");
+        }
+    }
+
+    #[test]
+    fn uninstall_never_edits_this_machine_through_a_loopback() {
+        let ours = crate::host_identity::current_ours_with("local-boot", None).expect("local hmac");
+        let local_token = format!("1:{ours}");
+        let home = "/home/u";
+        let settings = "/home/u/.claude/settings.json";
+        let mut files = MemRemoteFiles::default();
+
+        // Install when elsewhere.
+        assert_eq!(super::remote_install(&mut files, settings, home, Some(&ours)), super::RemoteInstallResult::Installed);
+        let before = files.files[settings].clone();
+
+        // Loopback token matches ours: BOTH install and uninstall refuse to edit the file!
+        files.token = Some(local_token.clone());
+        assert_eq!(super::remote_install(&mut files, settings, home, Some(&ours)), super::RemoteInstallResult::ThisMachine);
+        assert_eq!(super::remote_uninstall(&mut files, settings, home, Some(&ours)), super::RemoteUninstallResult::Success);
+        assert_eq!(files.writes, [settings], "only initial install wrote");
+        assert_eq!(files.files[settings], before);
+
+        // Unknown / unjudgeable token ("0:", "99:abc", None) must also never edit!
+        for tok in [None, Some("0:".into()), Some("99:abc".into()), Some("garbage".into())] {
+            files.token = tok.clone();
+            assert_eq!(super::remote_install(&mut files, settings, home, Some(&ours)), super::RemoteInstallResult::IdentityUnknown);
+            let expected = if tok.is_none() { super::RemoteUninstallResult::HostNotResponding } else { super::RemoteUninstallResult::HostIdentityUnknown };
+            assert_eq!(super::remote_uninstall(&mut files, settings, home, Some(&ours)), expected);
+            assert_eq!(files.writes, [settings], "never wrote for {tok:?}");
+        }
+
+        // Real remote uninstall strips only our hooks and preserves user entries.
+        files.token = Some("1:".into());
+        files.files.insert(
+            settings.into(),
+            br#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"~/.iterm2/bin/it2 handle-agent-hook"},{"type":"command","command":"user-script"}]}]}}"#.to_vec(),
+        );
+        assert_eq!(super::remote_uninstall(&mut files, settings, home, Some(&ours)), super::RemoteUninstallResult::Success);
+        let after: serde_json::Value = serde_json::from_slice(&files.files[settings]).unwrap();
+        assert_eq!(after["hooks"]["Stop"][0]["hooks"].as_array().unwrap().len(), 1);
+        assert_eq!(after["hooks"]["Stop"][0]["hooks"][0]["command"], "user-script");
+    }
+
+    #[test]
+    fn an_unresponsive_host_fails_fast_on_uninstall() {
+        use std::time::{Duration, Instant};
+        assert!(super::CONFIRMATION_CHECK_DEADLINE < Duration::from_secs(5));
+        let t0 = Instant::now();
+        let (mut machine, step) = super::RemoteUninstallMachine::start(1, "/home/u".into(), "SENTINEL".into(), t0);
+        assert!(matches!(step, super::RemoteUninstallStep::RunPy { op_id: 1, .. }));
+
+        // Before the 3s deadline, the check keeps waiting; at 3s it fails fast with HostNotResponding.
+        assert_eq!(machine.poll_deadline(t0 + Duration::from_secs(2)), None);
+        assert_eq!(machine.poll_deadline(t0 + super::CONFIRMATION_CHECK_DEADLINE), Some(super::RemoteUninstallResult::HostNotResponding));
+        assert_eq!(machine.next_due(), None);
+
+        // Direct no-answer token also reports HostNotResponding immediately without touching settings.
+        let mut files = MemRemoteFiles::default();
+        files.token = None;
+        assert_eq!(super::remote_uninstall(&mut files, "/home/u/.claude/settings.json", "/home/u", Some("abc")), super::RemoteUninstallResult::HostNotResponding);
+        assert!(files.writes.is_empty());
     }
 }

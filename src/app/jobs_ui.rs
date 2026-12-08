@@ -15,12 +15,16 @@ impl App {
         let ids: Vec<PaneId> = self.panes.keys().copied().collect();
         let mut moved = Vec::new();
         for id in ids {
-            // A local tmux pane's job is read from its own process, as iTerm2 reads it from tmuxClientProcessID.
-            let Some(pid) = self.panes.get(&id).and_then(|p| p.shell_pid().or_else(|| p.tmux_local_pid())) else { continue };
-            let now = self.jobs.job(pid);
+            let remote = self.pane_remote_job(id);
+            let pid = self.panes.get(&id).and_then(|p| p.shell_pid().or_else(|| p.tmux_local_pid()));
+            if pid.is_none() && remote.is_none() {
+                continue;
+            }
+            let now = match pid {
+                Some(pid) => self.jobs.job(pid),
+                None => crate::proctree::ShellJob { job: None, ancestors: Vec::new(), root: None },
+            };
             let Some(p) = self.panes.get_mut(&id) else { continue };
-            // A framing session's job is on its remote, never ssh.exe.
-            let remote = p.remote_job();
             let mut s = p.own_mut();
             if now.root.is_some() && s.shell().job_root != now.root {
                 s.shell_mut().job_root = now.root.clone();
@@ -42,6 +46,20 @@ impl App {
         self.run_automatic_profile_switching();
         self.claude_jobs_changed();
         self.redraw();
+    }
+
+    /// The remote foreground job of `pane`: its own conductor's, or for a remote framer peer
+    /// pane, its host conductor's subtree for its `remote_pid`.
+    fn pane_remote_job(&self, pane: PaneId) -> Option<(Option<crate::proctree::Job>, Vec<String>)> {
+        let p = self.panes.get(&pane)?;
+        if let Some(r) = p.remote_job() {
+            return Some(r);
+        }
+        let fp = p.framer_pane_io()?;
+        let rpid = fp.remote_pid.get()?;
+        let host = self.panes.get(&fp.host_pane)?;
+        let c = host.conductor.as_deref()?.find_by_guid(&fp.conductor_guid)?;
+        c.remote_job_for(rpid)
     }
 
     /// The Title Function's unique id when the session's Title Components is exactly Custom

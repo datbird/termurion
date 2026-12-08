@@ -27,6 +27,30 @@ pub enum It2Event {
     },
 }
 
+/// Remote git poll answer emitted by a pane's conductor (`it2_git_state.py`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct RemoteGitEvent {
+    pub guid: String,
+    pub key: String,
+    pub path: String,
+    pub fetched: crate::git_state::Fetched,
+}
+
+/// Remote Claude Code operation answer emitted by a pane's conductor.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RemoteClaudeEvent {
+    PyDone { guid: String, op_id: u64, ok: bool, output: String },
+    CmdDone { guid: String, op_id: u64, output: String, status: i32 },
+}
+
+/// Remote workgroup peer `pane` lifecycle event (`PANE_CHANNEL = 3`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum FramerPaneEvent {
+    Started { token: u64, guid: String, pid: Result<i32, String> },
+    Exited { guid: String, pid: i32, rc: i32 },
+    PanesList { guid: String, pids: Vec<i32> },
+}
+
 /// Whether the conductor hook exists: true since 14b (it was false in 14a, when no pane
 /// entered the connecting state and no conductor was typed).
 pub const CONDUCTOR_READY: bool = true;
@@ -134,6 +158,12 @@ pub struct PaneSsh {
     pub recovery_refusals: std::sync::Arc<std::sync::Mutex<crate::flow_control::FramerRecoveryRefusals>>,
     /// Remote `it2` events emitted by `Pane::apply_ssh_effects` for the app to drain.
     pub it2_events: Vec<It2Event>,
+    /// Remote git answers emitted by this pane's conductor.
+    pub remote_git_events: Vec<RemoteGitEvent>,
+    /// Remote Claude Code op answers emitted by this pane's conductor.
+    pub claude_events: Vec<RemoteClaudeEvent>,
+    /// Remote framer `pane` lifecycle events emitted by this pane's conductor.
+    pub framer_pane_events: Vec<FramerPaneEvent>,
 }
 
 impl Default for PaneSsh {
@@ -154,6 +184,9 @@ impl Default for PaneSsh {
             let_go_dcs_ids: std::collections::VecDeque::new(),
             recovery_refusals: std::sync::Arc::new(std::sync::Mutex::new(crate::flow_control::FramerRecoveryRefusals::default())),
             it2_events: Vec::new(),
+            remote_git_events: Vec::new(),
+            claude_events: Vec::new(),
+            framer_pane_events: Vec::new(),
         }
     }
 }

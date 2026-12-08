@@ -508,6 +508,35 @@ impl App {
         (!path.trim().is_empty()).then_some(path)
     }
 
+    /// The framing conductor (and its owning pane) for `pane`'s host, if `pane` runs on a
+    /// remote SSH host whose identity matches the pane's reported `(host, user)`.
+    pub(super) fn remote_host_conductor_id(&self, pane: PaneId) -> Option<(PaneId, String)> {
+        let p = self.panes.get(&pane)?;
+        let (host, user) = {
+            let own = p.own();
+            let sh = own.shell();
+            (sh.host.clone(), sh.user.clone())
+        };
+        let host_pane = if p.conductor.as_deref().and_then(|c| c.innermost_framing()).is_some() {
+            pane
+        } else if let Some(io) = p.tmux_io() {
+            io.gateway
+        } else if let Some(fp) = p.framer_pane_io() {
+            fp.host_pane
+        } else {
+            return None;
+        };
+        let host_p = self.panes.get(&host_pane)?;
+        let c = match p.framer_pane_io() {
+            Some(fp) => host_p.conductor.as_deref()?.find_by_guid(&fp.conductor_guid)?,
+            None => host_p.conductor.as_deref()?.innermost_framing()?,
+        };
+        if !c.framing() || !c.identity().matches(host.as_deref(), user.as_deref(), c.discovered_hostname.as_deref()) {
+            return None;
+        }
+        Some((host_pane, c.guid.clone()))
+    }
+
     /// The panes whose bar is in a window: bars of each window's front tab, minimized or
     /// hidden ones too (`VC:355`: `statusBarComponentIsVisible:` is the bar's view being
     /// in a window and not hidden; a miniaturized window keeps its views).
@@ -533,12 +562,14 @@ impl App {
         let timeout = self.git_timeout();
         let mut changed = false;
         for (&id, &cadence) in &wanted {
+            let remote_conductor = self.remote_host_conductor_id(id);
             let Some(p) = self.panes.get(&id) else { continue };
             let (last_command, local, enabled) = {
                 let own = p.own();
                 let shell = own.shell();
                 let local = is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref());
-                (shell.history.last().map(|c| c.command.clone()), local, local || gs::remote_state(&shell.vars).is_some())
+                let enabled = local || remote_conductor.is_some() || gs::remote_state(&shell.vars).is_some();
+                (shell.history.last().map(|c| c.command.clone()), local, enabled)
             };
             let dir = self.git_directory(id);
             let bar_shown = on_screen.contains(&id);
@@ -576,7 +607,7 @@ impl App {
             }
             polls.push(gp.poller.tick(&gate, now));
             for polls in polls {
-                self.git_worker_polls(polls, local, &search, timeout);
+                changed |= self.git_worker_polls_for(id, polls, local, remote_conductor.as_ref(), &search, timeout);
             }
         }
         let mut menus = Vec::new();
@@ -621,32 +652,86 @@ impl App {
     }
 
     /// What a pane's git component shows now (`GSM:193-245`): this computer's state from
-    /// the poller, a remote host's from its `user.git*` variables.
+    /// the poller, a remote host's from its framing conductor (`it2_git_state.py`) or `user.git*`.
     pub(super) fn git_content(&self, pane: PaneId, _c: &Component) -> Content {
+        let remote_polled = self.remote_host_conductor_id(pane).is_some();
         let own = self.panes.get(&pane).map(|p| p.own());
         let shell = own.as_ref().map(|o| o.shell());
         let local = shell.is_none_or(|s| is_this_machine(s.host.as_deref(), s.machine_id.as_deref()));
         let gp = self.git.get(&pane);
         let enabled = gp.is_some_and(|g| g.poller.enabled);
-        let state = if local { gp.and_then(|g| g.poller.state.clone()) } else { shell.and_then(|s| gs::remote_state(&s.vars)) };
+        let state = if local {
+            gp.and_then(|g| g.poller.state.clone())
+        } else {
+            gp.and_then(|g| g.poller.state.clone()).or_else(|| shell.and_then(|s| gs::remote_state(&s.vars)))
+        };
         drop(own);
-        let show_timeout = gp.is_some_and(|g| gs::show_timeout(local, g.poller.enabled, g.poller.has_fetched, g.poller.timed_out));
+        let show_timeout = gp.is_some_and(|g| gs::show_timeout(local || remote_polled, g.poller.enabled, g.poller.has_fetched, g.poller.timed_out));
         git_content_of(state.as_ref(), gp.and_then(|g| g.status), enabled, show_timeout)
     }
 }
 
 /// The click menu and its commands (`GIT:299-626`).
 impl App {
-    /// A poller's asks: the cache to invalidate, and (on this computer) the path to poll.
-    fn git_worker_polls(&mut self, polls: Polls, local: bool, search: &str, timeout: Duration) {
+    /// Delivers a `RemoteGitDone` answer from conductor `guid` to matching status bar and workgroup pollers.
+    pub(super) fn deliver_remote_git(&mut self, guid: &str, key: &str, path: &str, fetched: Fetched) {
+        let mut changed = false;
+        let ids: Vec<PaneId> = self.git.keys().copied().collect();
+        let plain_key = gs::cache_key(path, None, false);
+        if key == plain_key {
+            for id in ids {
+                if self.remote_host_conductor_id(id).is_some_and(|(_, g)| g == guid)
+                    && let Some(gp) = self.git.get_mut(&id)
+                {
+                    let before = (gp.poller.state.clone(), gp.poller.timed_out, gp.poller.has_fetched);
+                    if gp.poller.did_poll(path, fetched.clone()) && before != (gp.poller.state.clone(), gp.poller.timed_out, gp.poller.has_fetched) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed |= self.workgroup_git_answer(key, path, fetched, None);
+        if changed {
+            self.redraw();
+            self.redraw_all();
+        }
+    }
+
+    /// A poller's asks: the cache to invalidate, and the path to poll (locally or over SSH framing).
+    fn git_worker_polls_for(&mut self, pane: PaneId, polls: Polls, local: bool, remote_conductor: Option<&(PaneId, String)>, search: &str, timeout: Duration) -> bool {
+        let mut changed = false;
         if let Some(path) = polls.invalidate {
-            self.git_worker.invalidate(&path);
+            if local {
+                self.git_worker.invalidate(&path);
+            } else if let Some((host_pane, guid)) = remote_conductor
+                && let Some(c) = self.panes.get_mut(host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid))
+            {
+                c.invalidate_remote_git(&path);
+            }
         }
-        // A remote session's directory is not on this computer: its state comes from its
-        // variables.
-        if let (Some(path), true) = (polls.request, local) {
-            self.git_worker.request(path, search.to_string(), timeout);
+        if let Some(path) = polls.request {
+            if local {
+                self.git_worker.request(path, search.to_string(), timeout);
+            } else if let Some((host_pane, guid)) = remote_conductor
+                && let Some(c) = self.panes.get_mut(host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid))
+            {
+                let req = gs::RemoteGitRequest {
+                    path: path.clone(),
+                    base: None,
+                    include_diff_stats: false,
+                    timeout_secs: timeout.as_secs().max(1),
+                };
+                if let Some(fetched) = c.request_remote_git(req)
+                    && let Some(gp) = self.git.get_mut(&pane)
+                {
+                    let before = (gp.poller.state.clone(), gp.poller.timed_out, gp.poller.has_fetched);
+                    if gp.poller.did_poll(&path, fetched) && before != (gp.poller.state.clone(), gp.poller.timed_out, gp.poller.has_fetched) {
+                        changed = true;
+                    }
+                }
+            }
         }
+        changed
     }
 
     /// The pane's session is on this computer.
@@ -654,12 +739,15 @@ impl App {
         self.own_shell(pane, |s| is_this_machine(s.host.as_deref(), s.machine_id.as_deref())).is_none_or(|local| local)
     }
 
-    /// What the component shows the state of: the poller's here, the variables' remotely.
+    /// What the component shows the state of: the poller's here, the remote conductor's or variables' remotely.
     fn git_state_of(&self, pane: PaneId) -> Option<GitState> {
         if self.git_local(pane) {
             self.git.get(&pane).and_then(|g| g.poller.state.clone())
         } else {
-            self.panes.get(&pane).and_then(|p| gs::remote_state(&p.own().shell().vars))
+            self.git
+                .get(&pane)
+                .and_then(|g| g.poller.state.clone())
+                .or_else(|| self.panes.get(&pane).and_then(|p| gs::remote_state(&p.own().shell().vars)))
         }
     }
 
@@ -668,13 +756,14 @@ impl App {
     fn git_bump(&mut self, pane: PaneId, retry: bool) {
         let now = Instant::now();
         let local = self.git_local(pane);
+        let remote_conductor = (!local).then(|| self.remote_host_conductor_id(pane)).flatten();
         let Some(p) = self.panes.get(&pane) else { return };
         let visible = self.panes_with_bar_in_a_window().contains(&pane);
         let gate = PollGate { visible, last_newline: p.last_newline, last_activity: self.activity.get(&pane).and_then(|a| a.last_output()) };
         let Some(gp) = self.git.get_mut(&pane) else { return };
         let polls = if retry { gp.poller.clear_timeout_and_retry(&gate, now) } else { gp.poller.bump(&gate, now) };
         let (search, timeout) = (self.git_search_path(), self.git_timeout());
-        self.git_worker_polls(polls, local, &search, timeout);
+        self.git_worker_polls_for(pane, polls, local, remote_conductor.as_ref(), &search, timeout);
         self.redraw_all();
     }
 

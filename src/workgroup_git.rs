@@ -10,10 +10,131 @@
 
 use crate::git_state::{Change, FileStatus};
 use crate::inert_files::display_text;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The workgroup poller's cadence (`WI:942`).
 pub const CADENCE: Duration = Duration::from_secs(2);
+/// User-input grace period during which polling runs at `CADENCE` (`WorkgroupGitPollPolicy`).
+pub const POLL_GRACE_PERIOD: Duration = Duration::from_secs(3);
+/// Fallback poll cadence while active output continues (`WorkgroupGitPollPolicy`).
+pub const POLL_FALLBACK_INTERVAL: Duration = Duration::from_secs(30);
+/// Poll cadence while a Diff member is waiting for changes (`WorkgroupGitPollPolicy`).
+pub const POLL_AWAITING_CHANGES_INTERVAL: Duration = Duration::from_secs(5);
+/// Maximum age for workgroup git state to count as fresh (`WorkgroupGitStateFreshness`).
+pub const STATE_FRESH_AGE: Duration = Duration::from_secs(3);
+
+/// Inputs to `WorkgroupGitPollPolicy::should_poll` (`44d968681`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorkgroupGitPollInputs {
+    pub has_visible_member: bool,
+    pub awaiting_changes: bool,
+    pub has_in_flight_poll: bool,
+    pub now: Instant,
+    pub last_poll: Option<Instant>,
+    pub last_user_input: Option<Instant>,
+    pub last_output: Option<Instant>,
+}
+
+/// Decides when a workgroup's git poller should run or stay silent (`WorkgroupGitPollPolicy`).
+pub struct WorkgroupGitPollPolicy;
+
+impl WorkgroupGitPollPolicy {
+    pub fn should_poll(inputs: &WorkgroupGitPollInputs) -> bool {
+        if !inputs.has_visible_member || inputs.has_in_flight_poll {
+            return false;
+        }
+        let Some(last) = inputs.last_poll else { return true };
+        if inputs.last_user_input.is_some_and(|t| t + POLL_GRACE_PERIOD > last) {
+            return true;
+        }
+        if inputs.awaiting_changes {
+            return inputs.now.saturating_duration_since(last) >= POLL_AWAITING_CHANGES_INTERVAL;
+        }
+        inputs.now.saturating_duration_since(last) >= POLL_FALLBACK_INTERVAL
+            && inputs.last_output.is_some_and(|out| out > last)
+    }
+
+    /// How long until the next poll should be considered, or `None` when idle/offscreen.
+    pub fn next_delay(inputs: &WorkgroupGitPollInputs) -> Option<Duration> {
+        if !inputs.has_visible_member || inputs.has_in_flight_poll {
+            return None;
+        }
+        let Some(last) = inputs.last_poll else { return Some(Duration::ZERO) };
+        if inputs.last_user_input.is_some_and(|t| t + POLL_GRACE_PERIOD > last) {
+            return Some(CADENCE);
+        }
+        if inputs.awaiting_changes {
+            let elapsed = inputs.now.saturating_duration_since(last);
+            return Some(POLL_AWAITING_CHANGES_INTERVAL.saturating_sub(elapsed));
+        }
+        if inputs.last_output.is_some_and(|out| out > last) {
+            let elapsed = inputs.now.saturating_duration_since(last);
+            return Some(POLL_FALLBACK_INTERVAL.saturating_sub(elapsed));
+        }
+        None
+    }
+}
+
+/// Tracks whether a workgroup's git poller state is current enough to launch a Diff session
+/// without racing stale snapshots (`WorkgroupGitStateFreshness`, `44d968681`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WorkgroupGitStateFreshness {
+    last_delivery_count: u64,
+    delivered_at: Option<Instant>,
+    delivered_context: Option<String>,
+    required: Option<(u64, String)>,
+}
+
+impl WorkgroupGitStateFreshness {
+    pub fn poller_did_update(
+        &mut self,
+        delivery_count: u64,
+        delivered_poll_number: u64,
+        timed_out: bool,
+        context: &str,
+        now: Instant,
+    ) {
+        if delivery_count != self.last_delivery_count {
+            self.last_delivery_count = delivery_count;
+            if timed_out {
+                self.delivered_at = None;
+                self.delivered_context = None;
+            } else {
+                self.delivered_at = Some(now);
+                self.delivered_context = Some(context.to_string());
+            }
+        }
+        if let Some((req_num, req_ctx)) = &self.required
+            && (req_ctx != context || delivered_poll_number >= *req_num)
+        {
+            self.required = None;
+        }
+    }
+
+    pub fn fresh_state_requested(&mut self, started_poll_count: u64, context: &str) {
+        self.required = Some((started_poll_count + 1, context.to_string()));
+    }
+
+    pub fn is_superseded(&self, delivered_poll_number: u64, context: &str) -> bool {
+        self.required
+            .as_ref()
+            .is_some_and(|(req_num, req_ctx)| req_ctx == context && delivered_poll_number < *req_num)
+    }
+
+    pub fn is_from_latest_poll(&self, delivered_poll_number: u64, has_state: bool, context: &str) -> bool {
+        if !has_state || self.delivered_at.is_none() || self.delivered_context.as_deref() != Some(context) {
+            return false;
+        }
+        !self.is_superseded(delivered_poll_number, context)
+    }
+
+    pub fn is_fresh(&self, delivered_poll_number: u64, has_state: bool, context: &str, now: Instant) -> bool {
+        if !self.is_from_latest_poll(delivered_poll_number, has_state, context) {
+            return false;
+        }
+        self.delivered_at.is_some_and(|t| now.saturating_duration_since(t) < STATE_FRESH_AGE)
+    }
+}
 /// The default base (`GBS:36`): HEAD, which asks the poller for no base at all.
 pub const DEFAULT_BASE: &str = "HEAD";
 /// The stored recents (`GBS:37`), and how many and how long they are.
@@ -435,5 +556,57 @@ mod tests {
         assert!(Refusal::Base.text().contains("base") && Refusal::File.text().contains("file"));
         let src = include_str!("workgroup_git.rs").split("#[cfg(test)]").next().unwrap();
         assert!(!src.contains("fn quote") && !src.contains("'\\\\''"), "no second quoter (B3)");
+    }
+
+    #[test]
+    fn workgroup_git_poll_policy_throttles_idle_and_offscreen() {
+        let t0 = Instant::now();
+        let make = |visible, awaiting, in_flight, now, last, input, output| WorkgroupGitPollInputs {
+            has_visible_member: visible,
+            awaiting_changes: awaiting,
+            has_in_flight_poll: in_flight,
+            now,
+            last_poll: last,
+            last_user_input: input,
+            last_output: output,
+        };
+
+        // First poll runs when visible, never when offscreen or in-flight.
+        assert!(WorkgroupGitPollPolicy::should_poll(&make(true, false, false, t0, None, None, None)));
+        assert!(!WorkgroupGitPollPolicy::should_poll(&make(false, false, false, t0, None, None, None)));
+        assert_eq!(WorkgroupGitPollPolicy::next_delay(&make(false, true, false, t0, None, None, None)), None);
+        assert!(!WorkgroupGitPollPolicy::should_poll(&make(true, false, true, t0, None, None, None)));
+
+        // Idle with no user input and no output: never wakes up every 2s.
+        let later = t0 + Duration::from_secs(120);
+        let idle = make(true, false, false, later, Some(t0), None, None);
+        assert!(!WorkgroupGitPollPolicy::should_poll(&idle));
+        assert_eq!(WorkgroupGitPollPolicy::next_delay(&idle), None);
+
+        // User input within 3s grace window polls normally.
+        let recent_input = make(true, false, false, t0 + Duration::from_secs(4), Some(t0 + Duration::from_secs(2)), Some(t0), None);
+        assert!(WorkgroupGitPollPolicy::should_poll(&recent_input));
+
+        // Awaiting changes polls every 5s, not at 4s.
+        assert!(!WorkgroupGitPollPolicy::should_poll(&make(true, true, false, t0 + Duration::from_secs(4), Some(t0), None, None)));
+        assert!(WorkgroupGitPollPolicy::should_poll(&make(true, true, false, t0 + Duration::from_secs(5), Some(t0), None, None)));
+
+        // Active output without user input waits for 30s fallback interval.
+        assert!(!WorkgroupGitPollPolicy::should_poll(&make(true, false, false, t0 + Duration::from_secs(29), Some(t0), None, Some(t0 + Duration::from_secs(1)))));
+        assert!(WorkgroupGitPollPolicy::should_poll(&make(true, false, false, t0 + Duration::from_secs(30), Some(t0), None, Some(t0 + Duration::from_secs(1)))));
+
+        // WorkgroupGitStateFreshness: superseded in-flight poll waits for next poll number, expires at 3s.
+        let mut f = WorkgroupGitStateFreshness::default();
+        f.poller_did_update(1, 1, false, "ctx1", t0);
+        assert!(f.is_fresh(1, true, "ctx1", t0 + Duration::from_secs(2)));
+        assert!(!f.is_fresh(1, true, "ctx1", t0 + Duration::from_secs(3)));
+        assert!(f.is_from_latest_poll(1, true, "ctx1"));
+
+        f.fresh_state_requested(2, "ctx1");
+        assert!(f.is_superseded(2, "ctx1"));
+        assert!(!f.is_from_latest_poll(2, true, "ctx1"));
+        f.poller_did_update(2, 3, false, "ctx1", t0 + Duration::from_secs(1));
+        assert!(!f.is_superseded(3, "ctx1"));
+        assert!(f.is_fresh(3, true, "ctx1", t0 + Duration::from_secs(2)));
     }
 }

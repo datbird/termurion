@@ -11,6 +11,7 @@ use crate::cc_onboarding_ui::{OnboardAct, OnboardingWindow};
 use crate::claude_code::{self as cc, Step};
 use crate::toolbelt::ToolId;
 use crate::warnings::Kind;
+use std::collections::HashSet;
 use std::path::Path;
 
 /// The settings.json question for the alerts.
@@ -72,6 +73,42 @@ pub(super) enum ClaudeState {
 pub(super) struct ClaudeCheck {
     pub(super) since: Instant,
     pub(super) state: ClaudeState,
+}
+
+/// In-memory per-connection facts and active remote Claude Code operations (`ClaudeCodeRemoteConnectionFacts`).
+/// Never written to disk so a connection's remote settings remain the sole source of truth.
+#[derive(Default)]
+pub(super) struct RemoteClaudeManager {
+    next_op_id: u64,
+    pub(super) config_dirs: HashMap<String, String>,
+    pub(super) hook_present: HashMap<String, bool>,
+    pub(super) it2_checked: HashSet<String>,
+    pub(super) uninstalls: Vec<ActiveRemoteUninstall>,
+}
+
+pub(super) struct ActiveRemoteUninstall {
+    pub(super) pane: PaneId,
+    pub(super) guid: String,
+    pub(super) label: String,
+    pub(super) shell: Option<String>,
+    pub(super) machine: cc::RemoteUninstallMachine,
+}
+
+impl RemoteClaudeManager {
+    pub(super) fn alloc_op(&mut self) -> u64 {
+        self.next_op_id = self.next_op_id.wrapping_add(1).max(1);
+        self.next_op_id
+    }
+
+    pub(super) fn forget_guid(&mut self, guid: &str) {
+        self.config_dirs.remove(guid);
+        self.hook_present.remove(guid);
+        self.it2_checked.remove(guid);
+    }
+
+    pub(super) fn next_due(&self) -> Option<Instant> {
+        self.uninstalls.iter().filter_map(|u| u.machine.next_due()).min()
+    }
 }
 
 /// Whether the foreground job is a `claude` whose command line says it never becomes a session here
@@ -182,6 +219,7 @@ impl App {
     pub(super) fn claude_tick(&mut self, event_loop: &ActiveEventLoop) -> Option<Instant> {
         let resume_due = self.agent_resume_tick();
         let now = Instant::now();
+        self.claude_remote_poll_deadlines(now);
         if self.claude_check_due.is_some_and(|t| now >= t) {
             self.claude_check_due = None;
             self.claude_jobs_changed();
@@ -193,7 +231,8 @@ impl App {
             self.claude_sync_steps(&mut w);
             self.cc_onboarding = Some(w);
         }
-        [self.claude_check_due, resume_due].into_iter().flatten().min()
+        let remote_due = self.claude_remote.next_due();
+        [self.claude_check_due, resume_due, remote_due].into_iter().flatten().min()
     }
 
     /// Events for the setup window. False when `window` is not it.
@@ -337,6 +376,107 @@ impl App {
                 }
             }
             Err(e) => self.ask_scripts(remove_failed_ask(&e.text(&file))),
+        }
+        self.start_remote_claude_uninstalls();
+    }
+
+    /// Starts deadline-bounded remote Claude Code hook uninstall across active SSH framing hosts
+    /// (`CONFIRMATION_CHECK_DEADLINE = 3s`, refusing loopback hosts via machine-token check).
+    fn start_remote_claude_uninstalls(&mut self) {
+        let now = Instant::now();
+        let mut seen_guids = HashSet::new();
+        let targets: Vec<(PaneId, String, String, String, Option<String>)> = self
+            .panes
+            .iter()
+            .filter_map(|(&pane, p)| {
+                let c = p.conductor.as_deref()?.innermost_framing()?;
+                let home = c.home_directory.as_deref().filter(|h| !h.is_empty())?.to_string();
+                if !seen_guids.insert(c.guid.clone()) {
+                    return None;
+                }
+                let label = c.identity().description();
+                Some((pane, c.guid.clone(), home, label, c.shell.clone()))
+            })
+            .collect();
+        for (pane, guid, home, label, shell) in targets {
+            let op_id = self.claude_remote.alloc_op();
+            let sentinel = format!("IT2CCDIR{op_id}");
+            let (machine, step) = cc::RemoteUninstallMachine::start(op_id, home, sentinel, now);
+            self.claude_remote.uninstalls.push(ActiveRemoteUninstall { pane, guid: guid.clone(), label, shell, machine });
+            self.dispatch_remote_uninstall_step(pane, &guid, step);
+        }
+    }
+
+    fn dispatch_remote_uninstall_step(&mut self, pane: PaneId, guid: &str, step: cc::RemoteUninstallStep) {
+        match step {
+            cc::RemoteUninstallStep::RunPy { op_id, statements } => {
+                if let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid)) {
+                    c.run_claude_py(op_id, statements);
+                }
+            }
+            cc::RemoteUninstallStep::RunCmd { op_id, command } => {
+                if let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid)) {
+                    c.run_claude_cmd(op_id, command);
+                }
+            }
+            cc::RemoteUninstallStep::Finished(res) => {
+                self.finish_remote_uninstall(guid, res);
+            }
+        }
+    }
+
+    fn finish_remote_uninstall(&mut self, guid: &str, res: cc::RemoteUninstallResult) {
+        let Some(pos) = self.claude_remote.uninstalls.iter().position(|u| u.guid == guid) else { return };
+        let entry = self.claude_remote.uninstalls.remove(pos);
+        if res == cc::RemoteUninstallResult::Success {
+            self.claude_remote.hook_present.insert(guid.to_string(), false);
+            return;
+        }
+        let reason = match res {
+            cc::RemoteUninstallResult::Success => return,
+            cc::RemoteUninstallResult::HostNotResponding => "the host did not respond in time",
+            cc::RemoteUninstallResult::HostIdentityUnknown => "could not confirm whether the host is this computer",
+            cc::RemoteUninstallResult::Unreadable => "could not read ~/.claude/settings.json on the remote host",
+            cc::RemoteUninstallResult::Malformed => "remote settings.json is not valid JSON",
+            cc::RemoteUninstallResult::WriteFailed => "could not write settings.json on the remote host",
+        };
+        self.banners.set("claude-remote", format!("Could not remove Claude Code hooks on {}: {reason}.", entry.label));
+        self.redraw();
+    }
+
+    fn claude_remote_poll_deadlines(&mut self, now: Instant) {
+        let expired: Vec<(String, cc::RemoteUninstallResult)> = self
+            .claude_remote
+            .uninstalls
+            .iter_mut()
+            .filter_map(|u| u.machine.poll_deadline(now).map(|res| (u.guid.clone(), res)))
+            .collect();
+        for (guid, res) in expired {
+            self.finish_remote_uninstall(&guid, res);
+        }
+    }
+
+    /// Handles `RemoteClaudeEvent` replies drained from `pane`'s SSH conductors.
+    pub(super) fn deliver_remote_claude_event(&mut self, pane: PaneId, ev: crate::ssh_session::RemoteClaudeEvent) {
+        let now = Instant::now();
+        let ours = crate::host_identity::current_ours();
+        match ev {
+            crate::ssh_session::RemoteClaudeEvent::PyDone { guid, op_id, ok, output } => {
+                let Some(idx) = self.claude_remote.uninstalls.iter().position(|u| u.pane == pane && u.guid == guid && u.machine.op_id == op_id) else {
+                    return;
+                };
+                let shell = self.claude_remote.uninstalls[idx].shell.clone();
+                let cached = self.claude_remote.config_dirs.get(&guid).cloned();
+                let step = self.claude_remote.uninstalls[idx].machine.on_py(ok, &output, ours.as_deref(), shell.as_deref(), cached.as_deref(), now);
+                self.dispatch_remote_uninstall_step(pane, &guid, step);
+            }
+            crate::ssh_session::RemoteClaudeEvent::CmdDone { guid, op_id, output, status } => {
+                let Some(idx) = self.claude_remote.uninstalls.iter().position(|u| u.pane == pane && u.guid == guid && u.machine.op_id == op_id) else {
+                    return;
+                };
+                let step = self.claude_remote.uninstalls[idx].machine.on_cmd(status, &output, now);
+                self.dispatch_remote_uninstall_step(pane, &guid, step);
+            }
         }
     }
 

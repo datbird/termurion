@@ -68,6 +68,7 @@ impl App {
         for p in self.panes.values_mut() {
             p.track_ssh_cwd();
         }
+        self.flush_framer_panes();
         !ids.is_empty()
     }
 
@@ -112,6 +113,9 @@ impl App {
                     if let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor.as_mut()) {
                         c.handle_side(&text, pid, channel, depth);
                     }
+                }
+                Out::Pane { pid, data, depth } => {
+                    self.deliver_framer_pane_output(pane, pid, &data, depth);
                 }
                 Out::Ssh(Token::Init(init), depth) => {
                     let made = self.ssh_hooked(pane, init, depth);
@@ -255,8 +259,136 @@ impl App {
         self.initial_text_after_login(pane);
         self.ssh_files_drain(pane);
         self.ssh_it2_drain(pane);
+        self.ssh_remote_git_drain(pane);
+        self.ssh_claude_drain(pane);
+        self.ssh_framer_panes_drain(pane);
         self.ssh_search_drain(pane);
         self.ssh_files_settle();
+    }
+
+    fn ssh_framer_panes_drain(&mut self, pane: PaneId) {
+        let events = self.panes.get_mut(&pane).map(|p| std::mem::take(&mut p.ssh.framer_pane_events)).unwrap_or_default();
+        for ev in events {
+            match ev {
+                crate::ssh_session::FramerPaneEvent::Started { token, guid, pid } => {
+                    let target = self
+                        .panes
+                        .iter()
+                        .find(|(_, p)| p.framer_pane_io().is_some_and(|io| io.host_pane == pane && io.conductor_guid == guid && io.launch_token == token))
+                        .map(|(&id, _)| id);
+                    if let Some(id) = target {
+                        match pid {
+                            Ok(rpid) => {
+                                if let Some(fp) = self.panes.get(&id).and_then(|p| p.framer_pane_io()) {
+                                    fp.remote_pid.set(Some(rpid));
+                                }
+                            }
+                            Err(msg) => {
+                                if let Some(p) = self.panes.get_mut(&id) {
+                                    p.own_mut().append_banner(&format!("Failed to start remote peer: {msg}"));
+                                    if let Some(fp) = p.framer_pane_io() {
+                                        fp.end(1);
+                                    }
+                                }
+                                self.redraw();
+                            }
+                        }
+                    }
+                }
+                crate::ssh_session::FramerPaneEvent::Exited { guid, pid, rc } => {
+                    for p in self.panes.values() {
+                        if let Some(fp) = p.framer_pane_io()
+                            && fp.host_pane == pane
+                            && fp.conductor_guid == guid
+                            && fp.remote_pid.get() == Some(pid)
+                        {
+                            fp.end(u32::try_from(rc).unwrap_or(1));
+                        }
+                    }
+                }
+                crate::ssh_session::FramerPaneEvent::PanesList { .. } => {}
+            }
+        }
+        self.flush_framer_panes();
+    }
+
+    /// Delivers `PANE_CHANNEL` (channel 3) bytes to the peer pane and notifies the conductor's
+    /// flow controller (`flow_pane_did_consume`) so output pacing credits are replenished.
+    fn deliver_framer_pane_output(&mut self, host_pane: PaneId, pid: i32, data: &[u8], depth: i32) {
+        let guid = {
+            let Some(p) = self.panes.get(&host_pane) else { return };
+            let mut cur = p.conductor.as_deref();
+            let mut found = None;
+            while let Some(c) = cur {
+                if c.depth() == depth {
+                    found = Some(c.guid.clone());
+                    break;
+                }
+                cur = c.parent.as_deref();
+            }
+            found
+        };
+        let Some(guid) = guid else { return };
+        let peer_id = self
+            .panes
+            .iter()
+            .find(|(_, p)| p.framer_pane_io().is_some_and(|fp| fp.host_pane == host_pane && fp.conductor_guid == guid && fp.remote_pid.get() == Some(pid)))
+            .map(|(&id, _)| id);
+        if let Some(id) = peer_id
+            && let Some(fp) = self.panes.get(&id).and_then(|p| p.framer_pane_io())
+        {
+            fp.push_output(data);
+        }
+        if let Some(c) = self.panes.get_mut(&host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(&guid)) {
+            c.flow_pane_did_consume(pid, data.len());
+        }
+    }
+
+    /// Forwards pending input, resize, and kill requests from `Io::FramerPane` peers to their host conductors.
+    fn flush_framer_panes(&mut self) {
+        let work: Vec<(PaneId, String, i32, Vec<u8>, Option<(u16, u16)>, bool)> = self
+            .panes
+            .values()
+            .filter_map(|p| {
+                let fp = p.framer_pane_io()?;
+                let rpid = fp.remote_pid.get()?;
+                let input = fp.take_input();
+                let resize = fp.take_resize();
+                let kill = fp.take_kill();
+                if input.is_empty() && resize.is_none() && !kill {
+                    return None;
+                }
+                Some((fp.host_pane, fp.conductor_guid.clone(), rpid, input, resize, kill))
+            })
+            .collect();
+        for (host_pane, guid, rpid, input, resize, kill) in work {
+            let Some(c) = self.panes.get_mut(&host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(&guid)) else {
+                continue;
+            };
+            if let Some((rows, cols)) = resize {
+                c.resize_framer_pane(rpid, rows, cols);
+            }
+            if !input.is_empty() {
+                c.send_to_framer_pane(rpid, input);
+            }
+            if kill {
+                c.kill_framer_pane(rpid);
+            }
+        }
+    }
+
+    fn ssh_claude_drain(&mut self, pane: PaneId) {
+        let events = self.panes.get_mut(&pane).map(|p| std::mem::take(&mut p.ssh.claude_events)).unwrap_or_default();
+        for ev in events {
+            self.deliver_remote_claude_event(pane, ev);
+        }
+    }
+
+    fn ssh_remote_git_drain(&mut self, pane: PaneId) {
+        let events = self.panes.get_mut(&pane).map(|p| std::mem::take(&mut p.ssh.remote_git_events)).unwrap_or_default();
+        for ev in events {
+            self.deliver_remote_git(&ev.guid, &ev.key, &ev.path, ev.fetched);
+        }
     }
 
     /// An SSH profile's Initial Text, once its conductor has logged in (`PS:25565`); the pane
@@ -288,6 +420,11 @@ impl App {
     /// its conductors, and every conductor that left the pane), then tells the hook once.
     pub(super) fn ssh_registry_drain(&mut self, pane: PaneId) {
         let changes = self.panes.get_mut(&pane).map(|p| p.take_ssh_registry()).unwrap_or_default();
+        for ch in &changes {
+            if let crate::ssh_registry::Change::Remove(guid) = ch {
+                self.claude_remote.forget_guid(guid);
+            }
+        }
         if self.ssh_registry.apply(changes) {
             self.ssh_hosts_changed();
         }
@@ -304,6 +441,14 @@ impl App {
         let guids = pane.ssh_guids();
         for guid in &guids {
             self.it2_dismiss_prompt(guid);
+            self.claude_remote.forget_guid(guid);
+        }
+        for p in self.panes.values() {
+            if let Some(fp) = p.framer_pane_io()
+                && fp.host_pane == pane.id
+            {
+                fp.end(1);
+            }
         }
         let changes = guids.into_iter().map(crate::ssh_registry::Change::Remove).collect::<Vec<_>>();
         if self.ssh_registry.apply(changes) {
@@ -378,6 +523,7 @@ impl App {
         if dirty {
             self.jobs_changed();
         }
+        self.flush_framer_panes();
         if redraw {
             self.redraw();
         }

@@ -35,6 +35,8 @@ pub enum Out {
     Side { text: String, pid: i32, channel: i32, depth: i32 },
     /// The raw bytes of a depth 0, channel -1 block, for the coprocess (`VP:405`).
     Raw(Vec<u8>),
+    /// Raw bytes emitted on `PANE_CHANNEL` (`channel == 3`) for a workgroup peer `pane` (`pid`).
+    Pane { pid: i32, data: Vec<u8>, depth: i32 },
     /// Flow-controlled main output (`bytes` decoded) finished drawing on screen at `depth`.
     FlowExecuted { depth: i32, bytes: usize },
 }
@@ -558,6 +560,10 @@ impl Hook {
             let flow_code = if channel == 3 { pid } else { 0 };
             self.charge.tree.ledger.record_arrived(self.depth, flow_code, stamp.send_ms, data.len(), stamp.flags, stamp.carrier_ms);
         }
+        if channel == 3 {
+            out.push(Out::Pane { pid, data, depth: self.depth });
+            return true;
+        }
         if !self.make_child(pid, channel) {
             return false;
         }
@@ -840,7 +846,7 @@ impl Batch {
     /// Whether `out` is dropped: a conductor token or side channel piece from a refused depth.
     pub fn drops(&self, out: &Out) -> bool {
         let depth = match out {
-            Out::Ssh(_, depth) | Out::Side { depth, .. } | Out::FlowExecuted { depth, .. } => *depth,
+            Out::Ssh(_, depth) | Out::Side { depth, .. } | Out::Pane { depth, .. } | Out::FlowExecuted { depth, .. } => *depth,
             Out::Screen(_) | Out::Raw(_) => return false,
         };
         self.refused.is_some_and(|r| depth >= r)
