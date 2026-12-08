@@ -42,20 +42,25 @@ pub fn danger(path: &str) -> String {
     format!("The file at \u{201c}{path}\u{201d} could not be quarantined or deleted! It is dangerous and should be removed.")
 }
 
+fn display_or_unnamed(name: &str) -> String {
+    let cleaned = crate::inert_files::shown_name(name);
+    if cleaned.is_empty() { crate::transfers::UNNAMED_FILE.to_string() } else { cleaned }
+}
+
 pub fn download_finished(name: &str) -> String {
-    format!("Download finished for \u{201c}{name}\u{201d}.")
+    format!("Download finished for \u{201c}{}\u{201d}.", display_or_unnamed(name))
 }
 
 pub fn download_failed(name: &str) -> String {
-    format!("Download failed for \u{201c}{name}\u{201d}.")
+    format!("Download failed for \u{201c}{}\u{201d}.", display_or_unnamed(name))
 }
 
 pub fn upload_finished(name: &str) -> String {
-    format!("Upload finished for \u{201c}{name}\u{201d}.")
+    format!("Upload finished for \u{201c}{}\u{201d}.", display_or_unnamed(name))
 }
 
 pub fn upload_failed(name: &str) -> String {
-    format!("Upload failed for \u{201c}{name}\u{201d}.")
+    format!("Upload failed for \u{201c}{}\u{201d}.", display_or_unnamed(name))
 }
 
 /// Why a remote name may not be written at all (P1): its cleaned form is a type the shell reads
@@ -157,12 +162,14 @@ pub struct Local {
     pub shown: u64,
     /// The finished download is a folder's zip (its final name gets `.zip`).
     pub zip: bool,
+    /// Optional note for the notification / Downloads menu (e.g. skipped unreadable files).
+    pub completion_note: Option<String>,
 }
 
 impl Local {
     pub fn new(place: Place, pane: PaneId, remote: &str, host: &str, user: Option<&str>) -> Local {
         let short_name = remote.trim_end_matches('/').rsplit('/').next().unwrap_or("").to_string();
-        Local { place, pane, remote: remote.to_string(), short_name, host: host.to_string(), user: user.map(str::to_string), written: 0, total: None, upload: false, shown: 0, zip: false }
+        Local { place, pane, remote: remote.to_string(), short_name, host: host.to_string(), user: user.map(str::to_string), written: 0, total: None, upload: false, shown: 0, zip: false, completion_note: None }
     }
 
     pub fn url(&self) -> String {
@@ -223,7 +230,7 @@ pub fn finish_with(temp: &Path, final_path: &Path, host_url: &str, mark: &dyn Fn
         Ok(()) => Ok(final_path.to_path_buf()),
         Err(e) => {
             let _ = localfs::remove_file(&local);
-            Err(e.to_string())
+            Err(format!("The download finished but couldn\u{2019}t be saved as \u{201c}{}\u{201d}: {e}", final_path.display()))
         }
     }
 }
@@ -349,6 +356,17 @@ pub fn mark_and_move_with(from: &Path, dest: &Path, host_url: &str, mark: &dyn F
 /// fails there after the checks). The fresh folder is removed on every path.
 /// The caller removes the zip.
 pub fn unzip(zip: &Path, dest: &Path, host_url: &str) -> Result<(), String> {
+    unzip_inner(zip, None, dest, host_url)
+}
+
+/// Unzips a remote folder archive without nesting `folder_name` inside itself (`7d735855c`):
+/// when the archive contains `<folder_name>/...`, moves its contents directly into `dest`;
+/// an empty folder archive produces an empty `dest`.
+pub fn unzip_folder(zip: &Path, folder_name: &str, dest: &Path, host_url: &str) -> Result<(), String> {
+    unzip_inner(zip, Some(folder_name), dest, host_url)
+}
+
+fn unzip_inner(zip: &Path, folder_name: Option<&str>, dest: &Path, host_url: &str) -> Result<(), String> {
     let bytes = crate::extract::read_whole(zip, ZIP_FILE_MAX)?;
     let claimed = crate::zip_check::check_total(&bytes, crate::zip_check::Limits::DEFAULT)?;
     let parent = dest.parent().ok_or_else(|| "no folder to unzip into".to_string())?;
@@ -358,7 +376,28 @@ pub fn unzip(zip: &Path, dest: &Path, host_url: &str) -> Result<(), String> {
     }
     let fresh = localfs::judge_io(parent.join(temp_name(&uuid::Uuid::new_v4().to_string().to_uppercase()))).map_err(|e| e.to_string())?;
     localfs::create_dir(&fresh).map_err(|e| e.to_string())?;
-    let result = crate::extract::zip(&bytes, fresh.path(), crate::zip_check::Limits::DEFAULT).and_then(|_| mark_and_move(fresh.path(), dest, host_url));
+    let result = crate::extract::zip(&bytes, fresh.path(), crate::zip_check::Limits::DEFAULT).and_then(|_| {
+        let source = match folder_name {
+            Some(name) if !name.is_empty() => {
+                let top = localfs::entries(&fresh).map_err(|e| e.to_string())?;
+                if top.is_empty() {
+                    let judged_dest = localfs::judge_io(dest).map_err(|e| e.to_string())?;
+                    return localfs::create_dir_all(&judged_dest).map_err(|e| e.to_string());
+                }
+                if top.len() == 1
+                    && top[0].name == std::ffi::OsStr::new(name)
+                    && let Ok(nested) = localfs::judge_io(top[0].path())
+                    && localfs::lstat(&nested).is_ok_and(|s| s.is_dir && !s.is_reparse)
+                {
+                    nested.into_path_buf()
+                } else {
+                    fresh.path().to_path_buf()
+                }
+            }
+            _ => fresh.path().to_path_buf(),
+        };
+        mark_and_move(&source, dest, host_url)
+    });
     let _ = localfs::remove_dir_all(&fresh);
     result
 }

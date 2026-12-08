@@ -66,6 +66,16 @@ pub fn windows_local_path(_reported: &str) -> Option<PathBuf> {
     None
 }
 
+/// System ssh_config directory on Unix.
+pub fn system_ssh_config_dir() -> Option<PathBuf> {
+    Some(PathBuf::from("/etc/ssh"))
+}
+
+/// System-wide ssh_config file paths on Unix.
+pub fn system_ssh_config_files() -> Vec<PathBuf> {
+    vec![PathBuf::from("/etc/ssh/ssh_config"), PathBuf::from("/etc/ssh_config")]
+}
+
 /// A reported directory: an absolute Unix path. None for anything else.
 pub fn local_path(reported: &str) -> Option<PathBuf> {
     reported.starts_with('/').then(|| PathBuf::from(reported))

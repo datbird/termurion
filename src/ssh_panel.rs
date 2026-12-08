@@ -946,7 +946,7 @@ mod tests {
         let mut p = Panel::new(vec![a()], None);
         let (g, op, _) = first(&p.start(&none, &home_a));
         let (g2, op2, _) = first(&p.answered(g, &op, &folder("/home/a", 1.0), 0));
-        p.answered(g2, &op2, "", 1);
+        p.answered(g2, &op2, "", 2);
         assert_eq!(p.error.as_deref(), Some("File not found"));
         assert!(!p.loading && p.visible().is_empty());
         let mut p = shown(&[]);

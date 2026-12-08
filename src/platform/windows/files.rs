@@ -87,6 +87,11 @@ pub fn is_owner_only(f: &File) -> bool {
         && matches!((crate::platform::windows::ipc::file_owner_sid(f), crate::platform::windows::ipc::user_sid()), (Ok(a), Ok(b)) if a == b && owner_only(&b))
 }
 
+/// Regular non-reparse file check for `ssh_config` Include targets on Windows.
+pub fn is_safe_ssh_include(f: &File) -> bool {
+    file_stat(f).is_ok_and(|s| s.is_file && !s.is_reparse)
+}
+
 /// How many names (hard links) the open file has.
 pub fn link_count(f: &File) -> io::Result<u32> {
     use std::os::windows::io::AsRawHandle;

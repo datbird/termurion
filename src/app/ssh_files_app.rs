@@ -184,6 +184,12 @@ impl App {
                     }
                 }
                 Action::Sent { job, bytes } => self.ssh_sent(job, bytes),
+                Action::Note { job, note } => {
+                    if let Some(l) = self.ssh_locals.get_mut(&job) {
+                        l.completion_note = Some(note.clone());
+                    }
+                    self.transfer_job_note(job, note);
+                }
                 Action::Unzip { job } => {
                     if let Some(why) = self.ssh_unzip(job) {
                         work.extend(self.ssh_transfers.unzipped(job, Err(why)));
@@ -221,7 +227,7 @@ impl App {
     fn ssh_write(&mut self, job: u64, bytes: &[u8]) -> Result<(), String> {
         use std::io::Write;
         let Some(l) = self.ssh_locals.get_mut(&job) else { return Ok(()) };
-        if l.total.is_none() {
+        if l.total.is_none_or(|t| l.written.saturating_add(bytes.len() as u64) > t) {
             let free = local::free_space(&Self::ssh_temp_dir(l))?;
             if !has_room(free, bytes.len() as u64) {
                 return Err(local::NOT_ENOUGH_SPACE.to_string());
@@ -271,13 +277,13 @@ impl App {
     fn ssh_unzip_start(&mut self, job: u64, dest: std::path::PathBuf) -> bool {
         let Some(l) = self.ssh_locals.get(&job) else { return false };
         let Place::Temp { temp, .. } = &l.place else { return false };
-        let (temp, url) = (temp.clone(), l.url());
+        let (temp, url, folder_name) = (temp.clone(), l.url(), l.short_name.clone());
         let (tx, rx) = std::sync::mpsc::channel();
         let wake = self.notify.clone();
         let landed = dest.clone();
         std::thread::spawn(move || {
             // Last one wins in the batch folder: an earlier item of this name never merges in.
-            let r = super::ssh_panel_app::clear_earlier(&dest).map_err(|e| e.to_string()).and_then(|()| local::unzip(&temp, &dest, &url));
+            let r = super::ssh_panel_app::clear_earlier(&dest).map_err(|e| e.to_string()).and_then(|()| local::unzip_folder(&temp, &folder_name, &dest, &url));
             let _ = crate::localfs::judge_io(&temp).and_then(|t| crate::localfs::remove_file(&t));
             let _ = tx.send(r);
             wake();
@@ -543,7 +549,8 @@ impl App {
                 self.transfer_job_ended(job, Err(why.clone()));
                 // A Download Files item reports to its batch, which notifies once it is over.
                 match &l.place {
-                    Place::Temp { batch, .. } => self.ssh_batch_item_ended(*batch, &l.short_name, Err(why)),
+                    Place::Temp { batch, .. } if stopped => self.ssh_batch_item_cancelled(*batch),
+                    Place::Temp { batch, .. } => self.ssh_batch_item_ended(*batch, &l.short_name, Err(why), None),
                     Place::Downloads { .. } if !stopped => self.ssh_notify(&local::download_failed(&l.short_name), &why),
                     Place::Downloads { .. } => {}
                 }
@@ -586,7 +593,7 @@ impl App {
                     Self::ssh_note_unremoved(why, temp);
                 }
                 self.transfer_job_ended(job, result.clone().map(Some));
-                self.ssh_batch_item_ended(*batch, &l.short_name, result);
+                self.ssh_batch_item_ended(*batch, &l.short_name, result, l.completion_note);
             }
         }
     }
@@ -600,7 +607,7 @@ impl App {
             Self::ssh_note_unremoved(why, temp);
         }
         self.transfer_job_ended(job, result.clone().map(Some));
-        self.ssh_batch_item_ended(*batch, &l.short_name, result);
+        self.ssh_batch_item_ended(*batch, &l.short_name, result, l.completion_note);
     }
 
     /// Keep Both (0) or Replace (1) answered for the finished download `job`. Keep Both
@@ -621,7 +628,9 @@ impl App {
         };
         match local::finish(temp, &dest, &l.url()) {
             Ok(path) => {
-                self.ssh_notify(&local::download_finished(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), "");
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let detail = l.completion_note.as_deref().unwrap_or("");
+                self.ssh_notify(&local::download_finished(&name), detail);
                 self.transfer_job_ended(job, Ok(Some(path)));
             }
             Err(why) => {

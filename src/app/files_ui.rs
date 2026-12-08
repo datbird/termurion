@@ -239,7 +239,7 @@ impl App {
             }
             match crate::localfs::save_file(dialog) {
                 Some(path) => d.dest = Some(path.into_path_buf()),
-                None => return self.transfer_terminal_ended(&d, None, super::transfers_ui::End::Failed(crate::transfers::CANCELED_ERROR.to_string())),
+                None => return self.transfer_terminal_ended(&d, None, super::transfers_ui::End::Cancelled),
             }
         }
         self.download_confirm(pane, d);

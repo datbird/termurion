@@ -16,6 +16,74 @@ pub fn b64(bytes: &[u8]) -> String {
 /// The text of a reply nobody could decode (Termurion's; iTerm2's description is not a sentence).
 pub const GARBAGE: &str = "Server returned garbage";
 
+/// Argument passed to framer `zip` so it reports unreadable items left out of the archive (`f637cb8e9`).
+pub const REPORT_SKIPPED: &str = "report-skipped";
+
+/// What `framer.py` returns for `zip` when asked to report skipped items (`SSHRemoteZipReply`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteZipReply {
+    pub path: String,
+    pub skipped_count: usize,
+    pub skipped_examples: Vec<String>,
+}
+
+impl RemoteZipReply {
+    /// Parses either JSON `{"path":..., "skipped":..., "examples":[...]}` or a legacy bare path.
+    pub fn parse(output: &str) -> Self {
+        #[derive(serde::Deserialize)]
+        struct JsonReply {
+            path: String,
+            skipped: i64,
+            examples: Option<Vec<String>>,
+        }
+        if output.starts_with('{')
+            && let Ok(j) = serde_json::from_str::<JsonReply>(output)
+        {
+            return Self {
+                path: j.path,
+                skipped_count: usize::try_from(j.skipped.max(0)).unwrap_or(usize::MAX),
+                skipped_examples: j.examples.unwrap_or_default(),
+            };
+        }
+        Self { path: output.to_string(), skipped_count: 0, skipped_examples: Vec::new() }
+    }
+
+    /// Human-readable sentence describing omitted unreadable items, sanitized with `shown_name`.
+    pub fn skipped_items_note(&self) -> Option<String> {
+        if self.skipped_count == 0 {
+            return None;
+        }
+        let clean = |s: &str| crate::inert_files::shown_name(s);
+        if self.skipped_count == 1
+            && let Some(first) = self.skipped_examples.first()
+        {
+            let name = clean(first);
+            if !name.is_empty() {
+                return Some(format!("\u{201c}{name}\u{201d} couldn\u{2019}t be read and was left out."));
+            }
+        }
+        if self.skipped_count == 2 && self.skipped_examples.len() >= 2 {
+            let first = clean(&self.skipped_examples[0]);
+            let second = clean(&self.skipped_examples[1]);
+            if !first.is_empty() && !second.is_empty() {
+                return Some(format!("\u{201c}{first}\u{201d} and \u{201c}{second}\u{201d} couldn\u{2019}t be read and were left out."));
+            }
+        }
+        let summary = if self.skipped_count == 1 {
+            "1 item couldn\u{2019}t be read and was left out.".to_string()
+        } else {
+            format!("{} items couldn\u{2019}t be read and were left out.", self.skipped_count)
+        };
+        if let Some(first) = self.skipped_examples.first() {
+            let name = clean(first);
+            if !name.is_empty() {
+                return Some(format!("{summary} One of them is \u{201c}{name}\u{201d}."));
+            }
+        }
+        Some(summary)
+    }
+}
+
 /// The most reply bytes a fetch holds (P8): a chunk is 4096 bytes at most, about 5.5 KiB of base64.
 pub const FETCH_REPLY_MAX: usize = 16 * 1024;
 /// The most reply bytes and lines any other file reply holds (P8): a listing or an answer
@@ -139,7 +207,7 @@ impl FileSub {
                 let bits: String = [(*r, 'r'), (*w, 'w'), (*x, 'x')].iter().map(|(on, c)| if *on { *c } else { '-' }).collect();
                 vec!["chmod-u".into(), path_line(path), bits]
             }
-            FileSub::Zip { path } => vec!["zip".into(), path_line(path)],
+            FileSub::Zip { path } => vec!["zip".into(), path_line(path), REPORT_SKIPPED.into()],
             FileSub::Search(SearchSub::Start { query, base }) => vec!["search".into(), "start".into(), path_line(query), path_line(base)],
             FileSub::Search(SearchSub::Ack { id, count }) => vec!["search".into(), "ack".into(), id.clone(), count.to_string()],
             FileSub::Search(SearchSub::Stop { id }) => vec!["search".into(), "stop".into(), id.clone()],
@@ -205,11 +273,14 @@ fn utc_text(seconds: i64) -> String {
     format!("{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} +0000", rest / 3600, rest % 3600 / 60, rest % 60)
 }
 
-/// What a failed request is (`SEX:14-27`).
+/// What a failed request is (`SEX:14-27`, `3610cd1f7`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileError {
     ConnectionClosed,
+    PermissionDenied,
     NotFound,
+    NotADirectory,
+    OperationFailed,
     Internal,
     Canceled,
     /// A reply that could not be decoded or overran its cap (`GARBAGE`).
@@ -220,23 +291,42 @@ impl FileError {
     pub fn text(self) -> &'static str {
         match self {
             FileError::ConnectionClosed => "Connection closed",
+            FileError::PermissionDenied => "You don\u{2019}t have permission to access this file on the remote host.",
             FileError::NotFound => "File not found",
+            FileError::NotADirectory => "Part of the path on the remote host is not a folder.",
+            FileError::OperationFailed => "The file operation failed on the remote host",
             FileError::Internal => "Internal error",
             FileError::Canceled => "File transfer canceled",
             FileError::Garbage => GARBAGE,
         }
     }
+
+    /// Reason shown when an SSH Integration transfer fails (`SSHEndpointException.transferFailureReason`).
+    pub fn transfer_failure_reason(self, is_download: bool) -> &'static str {
+        if self == FileError::PermissionDenied {
+            if is_download {
+                "The file couldn\u{2019}t be read because you don\u{2019}t have permission to read it on the remote host."
+            } else {
+                "The file couldn\u{2019}t be saved because you don\u{2019}t have permission to write to the destination folder on the remote host."
+            }
+        } else {
+            self.text()
+        }
+    }
 }
 
-/// `EP:11-26`: below 0 the connection closed (an abort, a cancel or the command timeout),
-/// above 0 the file was not found whatever errno the remote sent. `OVERRUN_STATUS` is Termurion's
-/// own (a reply past its cap).
+/// `EP:11-26` + `3610cd1f7`: exit codes from `file_error` in `framer.py`:
+/// 1 = EPERM/EACCES, 2 = ENOENT, 3 = ENOTDIR, other > 0 = OperationFailed,
+/// `OVERRUN_STATUS` = Garbage, < 0 = ConnectionClosed.
 pub fn check(status: i32) -> Result<(), FileError> {
     match status {
         0 => Ok(()),
         OVERRUN_STATUS => Err(FileError::Garbage),
         s if s < 0 => Err(FileError::ConnectionClosed),
-        _ => Err(FileError::NotFound),
+        1 => Err(FileError::PermissionDenied),
+        2 => Err(FileError::NotFound),
+        3 => Err(FileError::NotADirectory),
+        _ => Err(FileError::OperationFailed),
     }
 }
 
@@ -428,7 +518,7 @@ mod tests {
         assert_eq!(f.string_value(), "fetch\nL3RtcA==\n0\n4096");
         assert_eq!(FileSub::Fetch { path: p(), chunk: None, unique_id: None }.string_value(), "fetch\nL3RtcA==");
         assert_eq!(FileSub::Stat { path: p() }.string_value(), "stat\nL3RtcA==");
-        assert_eq!(FileSub::Zip { path: p() }.string_value(), "zip\nL3RtcA==");
+        assert_eq!(FileSub::Zip { path: p() }.string_value(), "zip\nL3RtcA==\nreport-skipped");
         assert_eq!(FileSub::Mkdir { path: p() }.string_value(), "mkdir\nL3RtcA==");
         assert_eq!(FileSub::Rm { path: p(), recursive: true }.string_value(), "rm\n-r\nL3RtcA==");
         assert_eq!(FileSub::Rm { path: p(), recursive: false }.string_value(), "rm\nL3RtcA==");
@@ -503,16 +593,62 @@ mod tests {
     fn file_status_follows_iterm2() {
         assert_eq!(check(0), Ok(()));
         assert_eq!(check(-1), Err(FileError::ConnectionClosed));
-        for s in [1, 2, 100, 255] {
-            assert_eq!(check(s), Err(FileError::NotFound), "{s}");
+        assert_eq!(check(1), Err(FileError::PermissionDenied));
+        assert_eq!(check(2), Err(FileError::NotFound));
+        assert_eq!(check(3), Err(FileError::NotADirectory));
+        for s in [4, 100, 255] {
+            assert_eq!(check(s), Err(FileError::OperationFailed), "{s}");
         }
         assert_eq!(FileError::ConnectionClosed.text(), "Connection closed");
+        assert_eq!(FileError::PermissionDenied.text(), "You don\u{2019}t have permission to access this file on the remote host.");
         assert_eq!(FileError::NotFound.text(), "File not found");
+        assert_eq!(FileError::NotADirectory.text(), "Part of the path on the remote host is not a folder.");
+        assert_eq!(FileError::OperationFailed.text(), "The file operation failed on the remote host");
         assert_eq!(FileError::Internal.text(), "Internal error");
         assert_eq!(FileError::Canceled.text(), "File transfer canceled");
         // A reply past its cap is garbage, not a closed connection (P8).
         assert_eq!(check(OVERRUN_STATUS), Err(FileError::Garbage));
         assert_eq!(FileError::Garbage.text(), GARBAGE);
+    }
+
+    #[test]
+    fn permission_errors_explain_download_and_upload() {
+        assert_eq!(
+            FileError::PermissionDenied.transfer_failure_reason(true),
+            "The file couldn\u{2019}t be read because you don\u{2019}t have permission to read it on the remote host."
+        );
+        assert_eq!(
+            FileError::PermissionDenied.transfer_failure_reason(false),
+            "The file couldn\u{2019}t be saved because you don\u{2019}t have permission to write to the destination folder on the remote host."
+        );
+        assert_eq!(FileError::NotFound.transfer_failure_reason(true), "File not found");
+        assert_eq!(FileError::NotADirectory.transfer_failure_reason(false), "Part of the path on the remote host is not a folder.");
+    }
+
+    #[test]
+    fn remote_zip_reply_reports_omitted_files() {
+        let bare = RemoteZipReply::parse("/home/u/.abc");
+        assert_eq!((bare.path.as_str(), bare.skipped_count, bare.skipped_items_note()), ("/home/u/.abc", 0, None));
+
+        let none = RemoteZipReply::parse(r#"{"path":"/home/u/.abc","skipped":0,"examples":[]}"#);
+        assert_eq!(none.skipped_items_note(), None);
+
+        let one = RemoteZipReply::parse(r#"{"path":"/home/u/.abc","skipped":1,"examples":["secret.txt"]}"#);
+        assert_eq!(one.skipped_items_note().as_deref(), Some("\u{201c}secret.txt\u{201d} couldn\u{2019}t be read and was left out."));
+
+        let two = RemoteZipReply::parse(r#"{"path":"/home/u/.abc","skipped":2,"examples":["a","sub/"]}"#);
+        assert_eq!(two.skipped_items_note().as_deref(), Some("\u{201c}a\u{201d} and \u{201c}sub/\u{201d} couldn\u{2019}t be read and were left out."));
+
+        let many = RemoteZipReply::parse(r#"{"path":"/home/u/.abc","skipped":5,"examples":["a","b","c"]}"#);
+        assert_eq!(many.skipped_items_note().as_deref(), Some("5 items couldn\u{2019}t be read and were left out. One of them is \u{201c}a\u{201d}."));
+
+        let no_names = RemoteZipReply::parse(r#"{"path":"/home/u/.abc","skipped":1,"examples":[]}"#);
+        assert_eq!(no_names.skipped_items_note().as_deref(), Some("1 item couldn\u{2019}t be read and was left out."));
+
+        // Hostile control / bidi characters in skipped filenames are sanitized.
+        let dirty = RemoteZipReply::parse(r#"{"path":"/home/u/.abc","skipped":1,"examples":["evil\u202etxt\n"]}"#);
+        let note = dirty.skipped_items_note().unwrap();
+        assert!(!note.contains('\u{202e}') && !note.contains('\n'), "{note:?}");
     }
 
     fn to(host: &str, user: &str) -> ScpPath {

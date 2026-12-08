@@ -70,6 +70,19 @@ pub fn is_owner_only(_f: &File) -> bool {
     false
 }
 
+/// OpenSSH `ssh_config` Include permission check: regular file, owned by root or effective UID,
+/// and not group- or world-writable (`mode & 0o022 == 0`).
+pub fn is_safe_ssh_include(f: &File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+        return false;
+    }
+    let is_reg = (st.st_mode & libc::S_IFMT) == libc::S_IFREG;
+    let my_uid = unsafe { libc::geteuid() };
+    is_reg && (st.st_uid == 0 || st.st_uid == my_uid) && (st.st_mode & 0o022) == 0
+}
+
 pub fn link_count(_f: &File) -> io::Result<u32> {
     unsupported("Counting a file's names")
 }

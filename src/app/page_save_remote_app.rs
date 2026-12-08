@@ -316,7 +316,7 @@ impl App {
     pub(super) fn ssh_save_job(&mut self, action: &Action) -> bool {
         let job = match action {
             Action::Send { .. } | Action::Fire { .. } => return false,
-            Action::Size { job, .. } | Action::Write { job, .. } | Action::Sent { job, .. } | Action::Unzip { job } | Action::Done { job, .. } => *job,
+            Action::Size { job, .. } | Action::Write { job, .. } | Action::Sent { job, .. } | Action::Note { job, .. } | Action::Unzip { job } | Action::Done { job, .. } => *job,
         };
         let Some(&pane) = self.ssh_save_jobs.get(&job) else { return false };
         if let Action::Done { result, .. } = action {

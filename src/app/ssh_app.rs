@@ -10,14 +10,21 @@ use crate::screen::Request;
 use crate::ssh_hook::Out;
 use crate::ssh_session::Hop;
 
-/// iTerm2's ssh_config search order in this user's folders (`ssh_args::config_paths`), from
-/// the environment only; a path that is relative, a network path, or reached through a link
-/// or junction to one (`scripts::ancestors_stay_local`, which reads only the links) is left
-/// out: a remote can start a hook without a token, so the load must never probe the network.
-fn ssh_config_paths() -> Vec<std::path::PathBuf> {
-    let var = |name: &str| std::env::var_os(name).map(std::path::PathBuf::from).unwrap_or_default();
-    let paths = crate::ssh_args::config_paths(&var("APPDATA"), &var("USERPROFILE"), &var("ProgramData"));
-    paths.into_iter().filter(|p| p.is_absolute() && crate::scripts::ancestors_stay_local(p, &crate::netpath::read_reparse)).collect()
+/// iTerm2's ssh_config search order (`ConfigFile` with `is_user_config` per OpenSSH/NMSSH):
+/// Termurion's own ssh_config, the user's `~/.ssh/config`, then the system's files.
+/// Relative, network, or symlink-to-network paths are filtered out before any probe.
+fn ssh_config_files() -> Vec<crate::ssh_args::ConfigFile> {
+    let mut out = Vec::new();
+    out.push(crate::ssh_args::ConfigFile { path: crate::platform::paths::config_dir().join("ssh_config"), is_user_config: true });
+    if let Some(home) = crate::platform::paths::home_dir() {
+        out.push(crate::ssh_args::ConfigFile { path: home.join(".ssh").join("config"), is_user_config: true });
+    }
+    for sys in crate::platform::paths::system_ssh_config_files() {
+        out.push(crate::ssh_args::ConfigFile { path: sys, is_user_config: false });
+    }
+    out.into_iter()
+        .filter(|c| c.path.is_absolute() && crate::scripts::ancestors_stay_local(&c.path, &crate::netpath::read_reparse))
+        .collect()
 }
 
 impl App {
@@ -215,7 +222,7 @@ impl App {
         p.ssh_hook_took_over();
         p.note_ssh_cwd();
         let env = p.own().exfiltrated(None);
-        let finder = crate::ssh_args::SshConfigs::load(&ssh_config_paths());
+        let finder = crate::ssh_args::SshConfigs::load_files(ssh_config_files(), crate::ssh_args::LocalSystem::current());
         let mut setup = setup_for_hook(&init, local, &env, &cfg.environment_variables_to_copy, directory, inject, &finder);
         setup.flow_control_available = flow_control_available;
         setup.flow_ledger = Some(flow_ledger);

@@ -102,11 +102,12 @@ pub(super) struct Batch {
     pub pending: usize,
     pub done: Vec<PathBuf>,
     pub failed: Vec<(String, String)>,
+    pub notes: Vec<(String, String)>,
 }
 
 impl Batch {
     pub fn new(items: usize) -> Batch {
-        Batch { pending: items, done: Vec::new(), failed: Vec::new() }
+        Batch { pending: items, done: Vec::new(), failed: Vec::new(), notes: Vec::new() }
     }
 
     /// An item arrived at `path`. True when it was the last one out.
@@ -119,6 +120,12 @@ impl Batch {
     /// An item failed (`name` is the remote name, `why` the reason). True when it was the last one out.
     pub fn failed(&mut self, name: &str, why: &str) -> bool {
         self.failed.push((name.to_string(), why.to_string()));
+        self.pending = self.pending.saturating_sub(1);
+        self.pending == 0
+    }
+
+    /// An item was canceled by the user (not a failure). True when it was the last one out.
+    pub fn cancelled(&mut self) -> bool {
         self.pending = self.pending.saturating_sub(1);
         self.pending == 0
     }
@@ -394,7 +401,7 @@ impl App {
             Ok(f) => f,
             Err(e) => {
                 for f in &items {
-                    self.ssh_batch_item_ended(id, &f.name(), Err(e.to_string()));
+                    self.ssh_batch_item_ended(id, &f.name(), Err(e.to_string()), None);
                 }
                 return;
             }
@@ -404,18 +411,18 @@ impl App {
             let name = f.name();
             // A host gone before its item starts.
             let Some(pane) = pane else {
-                self.ssh_batch_item_ended(id, &name, Err(model::connection_lost(&shown_name(&host_text))));
+                self.ssh_batch_item_ended(id, &name, Err(model::connection_lost(&shown_name(&host_text))), None);
                 continue;
             };
             // A name the shell reads on listing is refused before the first fetch (P1).
             if let Some(why) = local::refused_name(&name) {
-                self.ssh_batch_item_ended(id, &name, Err(why.to_string()));
+                self.ssh_batch_item_ended(id, &name, Err(why.to_string()), None);
                 continue;
             }
             let dest = batch_dest(&folder, &f);
             let temp = folder.join(local::temp_name(&uuid()));
             if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
-                self.ssh_batch_item_ended(id, &name, Err(e.to_string()));
+                self.ssh_batch_item_ended(id, &name, Err(e.to_string()), None);
                 continue;
             }
             let l = Local::new(Place::Temp { temp, dest, batch: id }, pane, &f.absolute_path, &host_text, host.username.as_deref());
@@ -426,18 +433,37 @@ impl App {
         }
     }
 
+    /// A batch item was stopped/canceled: decrement pending without notifying a failure.
+    pub(super) fn ssh_batch_item_cancelled(&mut self, batch: u64) {
+        let Some(b) = self.ssh_batches.get_mut(&batch) else { return };
+        if b.cancelled() {
+            self.ssh_batch_finish(batch);
+        }
+    }
+
     /// An item of batch `batch` ended: `Ok` with where it arrived, or why it failed. The last
-    /// one out reveals what arrived and notifies each failure.
-    pub(super) fn ssh_batch_item_ended(&mut self, batch: u64, name: &str, result: Result<PathBuf, String>) {
+    /// one out reveals what arrived and notifies each failure or omission note.
+    pub(super) fn ssh_batch_item_ended(&mut self, batch: u64, name: &str, result: Result<PathBuf, String>, note: Option<String>) {
         let Some(b) = self.ssh_batches.get_mut(&batch) else { return };
         let last = match result {
-            Ok(path) => b.arrived(path),
+            Ok(path) => {
+                if let Some(n) = note.filter(|s| !s.is_empty()) {
+                    b.notes.push((name.to_string(), n));
+                }
+                b.arrived(path)
+            }
             Err(why) => b.failed(name, &why),
         };
-        if !last {
-            return;
+        if last {
+            self.ssh_batch_finish(batch);
         }
+    }
+
+    fn ssh_batch_finish(&mut self, batch: u64) {
         let Some(b) = self.ssh_batches.remove(&batch) else { return };
+        for (name, note) in &b.notes {
+            self.ssh_notify(&local::download_finished(name), note);
+        }
         for (name, why) in &b.failed {
             self.ssh_notify(&local::download_failed(name), why);
         }
@@ -448,7 +474,9 @@ impl App {
                 done.push(p);
             }
         }
-        if let Err(e) = crate::platform::shell_open::reveal_all(&done) {
+        if !done.is_empty()
+            && let Err(e) = crate::platform::shell_open::reveal_all(&done)
+        {
             self.banners.set("action", format!("Could not show the downloaded files: {}", shown_name(&e)));
         }
     }
@@ -564,5 +592,44 @@ mod tests {
         assert!(make_batch_folder(&root, "U1").is_err());
         std::fs::write(root.join("Termurion-U2"), b"x").unwrap();
         assert!(make_batch_folder(&root, "U2").is_err());
+    }
+
+    #[test]
+    fn download_files_accepts_any_file() {
+        let id = Identity { host: "h".into(), hostname: "h".into(), username: Some("u".into()), port: 22 };
+        let mut panel = Panel::new(vec![id.clone()], Some(id.clone()));
+        let (g1, op, _) = panel.start(&|_| None, &|_| Some("/home/u".into())).into_iter().find_map(|r| match r {
+            Request::File { generation, op, .. } => Some((generation, op, ())),
+            _ => None,
+        }).unwrap();
+        let (g2, op2, _) = panel.answered(g1, &op, r#"{"absolutePath":"/home/u","kind":{"folder":{}}}"#, 0).into_iter().find_map(|r| match r {
+            Request::File { generation, op, .. } => Some((generation, op, ())),
+            _ => None,
+        }).unwrap();
+        let entries = [
+            "/home/u/archive.zip",
+            "/home/u/payload.tar.gz",
+            "/home/u/tool.exe",
+            "/home/u/firmware.bin",
+            "/home/u/Makefile",
+            "/home/u/photo.png",
+        ];
+        let json: Vec<String> = entries
+            .iter()
+            .map(|p| format!(r#"{{"absolutePath":"{p}","kind":{{"file":{{"_0":{{"size":42}}}}}}}}"#))
+            .collect();
+        panel.answered(g2, &op2, &format!("[{}]", json.join(",")), 0);
+        assert_eq!(panel.visible().len(), entries.len());
+        for p in entries {
+            panel.click(p, false, false);
+            assert!(panel.open_enabled(), "Download Files must allow selecting {p}");
+            assert_eq!(panel.chosen().iter().map(|f| f.absolute_path.as_str()).collect::<Vec<_>>(), [p]);
+        }
+        // Selecting all files of mixed/binary/archive extensions together also enables Open.
+        for (i, p) in entries.iter().enumerate() {
+            panel.click(p, i > 0, false);
+        }
+        assert!(panel.open_enabled());
+        assert_eq!(panel.chosen().len(), entries.len());
     }
 }

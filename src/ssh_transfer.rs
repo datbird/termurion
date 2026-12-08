@@ -6,8 +6,8 @@
 
 use crate::layout::PaneId;
 use crate::remote_file::{decode_fetch, RemoteFile};
-use crate::ssh_files::{check, Chunk, FileError, FileSub, GARBAGE};
-use std::collections::{HashMap, VecDeque};
+use crate::ssh_files::{check, Chunk, FileError, FileSub, RemoteZipReply, GARBAGE};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Free space a download never uses: before each write of a stream with no claimed size the
 /// drive must keep this much free after it.
@@ -18,20 +18,29 @@ pub fn has_room(free: u64, add: u64) -> bool {
     free.checked_sub(RESERVE).is_some_and(|f| f >= add)
 }
 
-/// A single-stream fetch asks this many bytes (`CFT:81-99`).
-pub const STREAM_CHUNK: u64 = 1024;
+/// A single-stream fetch asks this many bytes (`b1df11bf0`).
+pub const STREAM_CHUNK: u64 = CHUNK;
 /// A chunked fetch asks this many (`FT:130-306`).
 pub const CHUNK: u64 = 4096;
-/// Fetches a chunked download keeps in flight.
+/// Fetches a download keeps in flight.
 pub const MAX_IN_FLIGHT: usize = 8;
 /// Chunked downloads running at once (`CD:447-450`).
 pub const MAX_DOWNLOADS: usize = 2;
-/// An upload appends this many bytes per command (`FT:348-418`).
-pub const UPLOAD_CHUNK: usize = 1024;
+/// An upload appends this many bytes per command (`120de33b4`).
+pub const UPLOAD_CHUNK: usize = 16 * 1024;
 /// Names an upload tries for a free one: `f`, `f (2)` ... `f (100)` (`FT:348-418`).
 pub const NAME_TRIES: usize = 100;
+/// Total stat probes an upload may run across retries when concurrent releases occur (`690032eb8`).
+pub const MAX_NAME_ATTEMPTS: usize = NAME_TRIES * 10;
 /// `FT:348-418`.
 pub const TOO_MANY: &str = "Too many iterations to find a valid file name on remote host for upload";
+
+/// Error shown when checking whether an upload destination already exists fails (`5c3a2150d`).
+pub fn name_check_failed(path: &str, reason: &str) -> String {
+    let filename = path.trim_end_matches('/').rsplit('/').next().unwrap_or(path);
+    let shown = crate::inert_files::shown_name(filename);
+    format!("Couldn\u{2019}t check whether \u{201c}{shown}\u{201d} already exists on the remote host, so it was not uploaded: {reason}")
+}
 
 /// The hidden name a file is uploaded under before it moves into place.
 pub fn upload_temp(dest: &str, uuid: &str) -> String {
@@ -55,6 +64,7 @@ pub enum Action {
     Size { job: JobId, size: Option<u64> },
     Write { job: JobId, bytes: Vec<u8> },
     Sent { job: JobId, bytes: u64 },
+    Note { job: JobId, note: String },
     Unzip { job: JobId },
     Done { job: JobId, result: Result<Outcome, String> },
 }
@@ -87,6 +97,30 @@ struct Chunks {
     pending: VecDeque<u64>,
     arrived: HashMap<u64, Vec<u8>>,
     received: u64,
+    exhausted: bool,
+}
+
+/// Pipelined single-stream download window (`b1df11bf0`): up to `MAX_IN_FLIGHT` 4 KiB requests
+/// in flight, writing in offset order, continuing past `size` if the file grew.
+struct StreamChunks {
+    size: Option<u64>,
+    next: u64,
+    pending: VecDeque<u64>,
+    arrived: HashMap<u64, Vec<u8>>,
+    received: u64,
+    exhausted: bool,
+}
+
+impl StreamChunks {
+    fn may_request_more(&self) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        match self.size {
+            None => true,
+            Some(expected) => self.next <= expected.max(self.received),
+        }
+    }
 }
 
 /// What a step leaves its job as.
@@ -104,7 +138,7 @@ enum State {
     Zip,
     ZipStat,
     Waiting(Ready),
-    Stream { offset: u64, size: Option<u64> },
+    Stream(StreamChunks),
     Chunks(Chunks),
     Unzipping,
     /// An upload's `create` is out.
@@ -112,7 +146,7 @@ enum State {
     /// An upload's `append` of the chunk at `offset` is out.
     UpAppend { offset: usize },
     /// An upload's name probe: the stat of try `n` (0 based) is out.
-    UpProbe { n: usize },
+    UpProbe { n: usize, releases_before: u64, attempts: usize },
     /// An upload's `mv` onto `name` is out.
     UpMove { name: String },
 }
@@ -138,6 +172,8 @@ struct Job {
     holds_slot: bool,
     state: State,
     up: Option<Upload>,
+    /// Reserved remote destination path held by an upload until `mv` finishes or the job ends.
+    reserved_name: Option<String>,
 }
 
 pub struct Transfers {
@@ -149,6 +185,10 @@ pub struct Transfers {
     running: usize,
     /// Chunked jobs that have their file or folder but no slot yet, in arrival order.
     queue: VecDeque<JobId>,
+    /// Remote names currently claimed by in-flight uploads per pane (`690032eb8`).
+    upload_reserved: HashMap<PaneId, HashSet<String>>,
+    /// Release generation per pane so concurrent uploads re-check stale existence results.
+    upload_releases: HashMap<PaneId, u64>,
 }
 
 impl Default for Transfers {
@@ -159,7 +199,16 @@ impl Default for Transfers {
 
 impl Transfers {
     pub fn new() -> Transfers {
-        Transfers { jobs: HashMap::new(), tags: HashMap::new(), next_job: 1, next_tag: 1, running: 0, queue: VecDeque::new() }
+        Transfers {
+            jobs: HashMap::new(),
+            tags: HashMap::new(),
+            next_job: 1,
+            next_tag: 1,
+            running: 0,
+            queue: VecDeque::new(),
+            upload_reserved: HashMap::new(),
+            upload_releases: HashMap::new(),
+        }
     }
 
     /// Win-click: one stream, no slot (`CFT:81-99`).
@@ -185,7 +234,7 @@ impl Transfers {
     fn add(&mut self, pane: PaneId, remote: &str, host: &str, chunked: bool) -> (JobId, Vec<Action>) {
         let id = self.next_job;
         self.next_job += 1;
-        let job = Job { pane, path: remote.to_string(), host: host.to_string(), chunked, file_only: false, zip: None, fetch_path: remote.to_string(), holds_slot: false, state: State::Stat, up: None };
+        let job = Job { pane, path: remote.to_string(), host: host.to_string(), chunked, file_only: false, zip: None, fetch_path: remote.to_string(), holds_slot: false, state: State::Stat, up: None, reserved_name: None };
         let mut out = Vec::new();
         self.send(id, &job, FileSub::Stat { path: remote.to_string() }, &mut out);
         self.jobs.insert(id, job);
@@ -199,7 +248,7 @@ impl Transfers {
         let id = self.next_job;
         self.next_job += 1;
         let temp = upload_temp(dest, uuid);
-        let job = Job { pane, path: dest.to_string(), host: String::new(), chunked: true, file_only: false, zip: None, fetch_path: dest.to_string(), holds_slot: false, state: State::UpCreate, up: Some(Upload { temp: temp.clone(), data }) };
+        let job = Job { pane, path: dest.to_string(), host: String::new(), chunked: true, file_only: false, zip: None, fetch_path: dest.to_string(), holds_slot: false, state: State::UpCreate, up: Some(Upload { temp: temp.clone(), data }), reserved_name: None };
         let mut out = Vec::new();
         self.send(id, &job, FileSub::Create { path: temp, content: Vec::new() }, &mut out);
         self.jobs.insert(id, job);
@@ -285,6 +334,15 @@ impl Transfers {
             out.push(done);
             out.extend(fire);
         }
+        if let Some(name) = j.reserved_name {
+            if let Some(set) = self.upload_reserved.get_mut(&j.pane) {
+                set.remove(&name);
+                if set.is_empty() {
+                    self.upload_reserved.remove(&j.pane);
+                }
+            }
+            *self.upload_releases.entry(j.pane).or_insert(0) += 1;
+        }
         self.tags.retain(|_, v| *v != id);
         if j.holds_slot {
             self.running -= 1;
@@ -322,7 +380,7 @@ impl Transfers {
 
     fn start_chunks(&mut self, id: JobId, j: &mut Job, size: u64, out: &mut Vec<Action>) -> Flow {
         out.push(Action::Size { job: id, size: Some(size) });
-        let mut c = Chunks { size, next: 0, pending: VecDeque::new(), arrived: HashMap::new(), received: 0 };
+        let mut c = Chunks { size, next: 0, pending: VecDeque::new(), arrived: HashMap::new(), received: 0, exhausted: false };
         self.issue(id, j, &mut c, out);
         self.after_chunks(id, j, c, out)
     }
@@ -346,12 +404,15 @@ impl Transfers {
     /// Issues fetches while fewer than eight are pending and the next offset is below the
     /// claimed size. The claim only bounds the count of fetches; nothing is sized by it.
     fn issue(&mut self, id: JobId, j: &Job, c: &mut Chunks, out: &mut Vec<Action>) {
-        while c.pending.len() < MAX_IN_FLIGHT && c.next < c.size {
+        while !c.exhausted && c.pending.len() < MAX_IN_FLIGHT && c.next < c.size {
             let tag = self.next_tag;
             let sub = FileSub::Fetch { path: j.fetch_path.clone(), chunk: Some(Chunk { offset: c.next, size: CHUNK }), unique_id: Some(format!("{id}-{tag}")) };
             self.send(id, j, sub, out);
             c.pending.push_back(tag);
-            c.next = c.next.saturating_add(CHUNK);
+            match c.next.checked_add(CHUNK) {
+                Some(n) => c.next = n,
+                None => c.exhausted = true,
+            }
         }
     }
 
@@ -361,22 +422,27 @@ impl Transfers {
             return self.step_upload(id, j, status, out);
         }
         if let Err(e) = check(status) {
-            return fail(e.text());
+            let msg = if matches!(j.state, State::Zip) { e.text() } else { e.transfer_failure_reason(true) };
+            return fail(msg);
         }
         match std::mem::replace(&mut j.state, State::Stat) {
             State::Stat => self.on_stat(id, j, content, out),
             State::Zip => {
-                if content.is_empty() || content.len() > ZIP_PATH_MAX {
+                let reply = RemoteZipReply::parse(content);
+                if reply.path.is_empty() || reply.path.len() > ZIP_PATH_MAX {
                     return fail(GARBAGE);
                 }
-                j.zip = Some(content.to_string());
-                j.fetch_path = content.to_string();
+                if let Some(note) = reply.skipped_items_note() {
+                    out.push(Action::Note { job: id, note });
+                }
+                j.zip = Some(reply.path.clone());
+                j.fetch_path = reply.path.clone();
                 j.state = State::ZipStat;
-                self.send(id, j, FileSub::Stat { path: content.to_string() }, out);
+                self.send(id, j, FileSub::Stat { path: reply.path }, out);
                 Flow::Keep
             }
             State::ZipStat => self.on_zip_stat(id, j, content, out),
-            State::Stream { offset, size } => self.on_stream(id, j, offset, size, content, out),
+            State::Stream(c) => self.on_stream(id, j, c, tag, content, out),
             State::Chunks(c) => self.on_chunk(id, j, c, tag, content, out),
             // Waiting and unzipping have no request out, so no reply can reach them.
             other => {
@@ -386,25 +452,38 @@ impl Transfers {
         }
     }
 
-    /// An upload's reply (`FT:348-418`). A stat that errors counts as free (`try?`); the `mv`
-    /// reply's content is ignored (iTerm2 parses it and uses nothing from it).
+    /// An upload's reply (`FT:348-418`, `690032eb8`, `5c3a2150d`). Only a definite ENOENT
+    /// (status 2) counts as free; any other stat error fails closed before moving.
     fn step_upload(&mut self, id: JobId, j: &mut Job, status: i32, out: &mut Vec<Action>) -> Flow {
         let state = std::mem::replace(&mut j.state, State::Stat);
-        if let State::UpProbe { n } = state {
-            if status == 0 {
-                // Taken: the next name, or give up after `NAME_TRIES` stats.
-                if n + 1 >= NAME_TRIES {
-                    return fail(TOO_MANY);
+        if let State::UpProbe { n, releases_before, attempts } = state {
+            let proposed = Self::upload_name(&j.path, n);
+            match check(status) {
+                Ok(()) => {
+                    return self.probe(id, j, n + 1, attempts, out);
                 }
-                return self.probe(id, j, n + 1, out);
+                Err(FileError::NotFound) => {
+                    let cur_releases = self.upload_releases.get(&j.pane).copied().unwrap_or(0);
+                    if cur_releases != releases_before {
+                        return self.probe(id, j, n, attempts, out);
+                    }
+                    if self.upload_reserved.get(&j.pane).is_some_and(|s| s.contains(&proposed)) {
+                        return self.probe(id, j, n + 1, attempts, out);
+                    }
+                    self.upload_reserved.entry(j.pane).or_default().insert(proposed.clone());
+                    j.reserved_name = Some(proposed.clone());
+                    let temp = j.up.as_ref().map(|u| u.temp.clone()).unwrap_or_default();
+                    j.state = State::UpMove { name: proposed.clone() };
+                    self.send(id, j, FileSub::Mv { source: temp, dest: proposed }, out);
+                    return Flow::Keep;
+                }
+                Err(e) => {
+                    return fail(name_check_failed(&j.path, e.text()));
+                }
             }
-            let (temp, name) = (j.up.as_ref().map(|u| u.temp.clone()).unwrap_or_default(), Self::upload_name(&j.path, n));
-            j.state = State::UpMove { name: name.clone() };
-            self.send(id, j, FileSub::Mv { source: temp, dest: name }, out);
-            return Flow::Keep;
         }
         if let Err(e) = check(status) {
-            return fail(e.text());
+            return fail(e.transfer_failure_reason(false));
         }
         match state {
             State::UpCreate => self.upload_next(id, j, 0, out),
@@ -430,7 +509,7 @@ impl Transfers {
     fn upload_next(&mut self, id: JobId, j: &mut Job, offset: usize, out: &mut Vec<Action>) -> Flow {
         let Some(u) = j.up.as_ref() else { return fail(FileError::Internal.text()) };
         if offset >= u.data.len() {
-            return self.probe(id, j, 0, out);
+            return self.probe(id, j, 0, 0, out);
         }
         let end = (offset + UPLOAD_CHUNK).min(u.data.len());
         let sub = FileSub::Append { path: u.temp.clone(), content: u.data[offset..end].to_vec() };
@@ -444,11 +523,22 @@ impl Transfers {
         if n == 0 { dest.to_string() } else { format!("{dest} ({})", n + 1) }
     }
 
-    fn probe(&mut self, id: JobId, j: &mut Job, n: usize, out: &mut Vec<Action>) -> Flow {
-        j.state = State::UpProbe { n };
-        let path = Self::upload_name(&j.path, n);
-        self.send(id, j, FileSub::Stat { path }, out);
-        Flow::Keep
+    fn probe(&mut self, id: JobId, j: &mut Job, mut n: usize, mut attempts: usize, out: &mut Vec<Action>) -> Flow {
+        loop {
+            if n >= NAME_TRIES || attempts >= MAX_NAME_ATTEMPTS {
+                return fail(TOO_MANY);
+            }
+            attempts += 1;
+            let path = Self::upload_name(&j.path, n);
+            if self.upload_reserved.get(&j.pane).is_some_and(|s| s.contains(&path)) {
+                n += 1;
+                continue;
+            }
+            let releases_before = self.upload_releases.get(&j.pane).copied().unwrap_or(0);
+            j.state = State::UpProbe { n, releases_before, attempts };
+            self.send(id, j, FileSub::Stat { path }, out);
+            return Flow::Keep;
+        }
     }
 
     /// The first stat (`FT:11-60`, `FT:130-172`).
@@ -466,6 +556,9 @@ impl Transfers {
                 let path = j.path.clone();
                 self.send(id, j, FileSub::Zip { path }, out);
                 return Flow::Keep;
+            }
+            if !file.is_regular() {
+                return fail(not_regular(&j.path, &j.host));
             }
             return self.start_stream(id, j, file.size(), out);
         }
@@ -498,6 +591,10 @@ impl Transfers {
             Err(e) => return fail(e),
         };
         if !j.chunked {
+            if !file.is_regular() {
+                let zip = j.zip.clone().unwrap_or_default();
+                return fail(not_regular(&zip, &j.host));
+            }
             return self.start_stream(id, j, file.size(), out);
         }
         if !file.is_regular() {
@@ -512,36 +609,51 @@ impl Transfers {
 
     fn start_stream(&mut self, id: JobId, j: &mut Job, size: Option<u64>, out: &mut Vec<Action>) -> Flow {
         out.push(Action::Size { job: id, size });
-        j.state = State::Stream { offset: 0, size };
-        self.stream_fetch(id, j, 0, out);
+        let mut c = StreamChunks { size, next: 0, pending: VecDeque::new(), arrived: HashMap::new(), received: 0, exhausted: false };
+        self.issue_stream(id, j, &mut c, out);
+        j.state = State::Stream(c);
         Flow::Keep
     }
 
-    fn stream_fetch(&mut self, id: JobId, j: &Job, offset: u64, out: &mut Vec<Action>) {
-        let sub = FileSub::Fetch { path: j.fetch_path.clone(), chunk: Some(Chunk { offset, size: STREAM_CHUNK }), unique_id: None };
-        self.send(id, j, sub, out);
+    fn issue_stream(&mut self, id: JobId, j: &Job, c: &mut StreamChunks, out: &mut Vec<Action>) {
+        while c.pending.len() < MAX_IN_FLIGHT && c.may_request_more() {
+            let tag = self.next_tag;
+            let sub = FileSub::Fetch { path: j.fetch_path.clone(), chunk: Some(Chunk { offset: c.next, size: CHUNK }), unique_id: Some(format!("{id}-{tag}")) };
+            self.send(id, j, sub, out);
+            c.pending.push_back(tag);
+            match c.next.checked_add(CHUNK) {
+                Some(n) => c.next = n,
+                None => c.exhausted = true,
+            }
+        }
     }
 
-    /// Sequential 1024-byte fetches until an empty reply (`CFT:81-99`). A reply longer than
-    /// asked, or data past the size the remote claimed, is garbage (Decision: iTerm2 takes both).
-    fn on_stream(&mut self, id: JobId, j: &mut Job, offset: u64, size: Option<u64>, content: &str, out: &mut Vec<Action>) -> Flow {
+    /// Pipelined 4 KiB fetches (`b1df11bf0`): up to `MAX_IN_FLIGHT` requests in flight,
+    /// written strictly in offset order. Ends on the first empty or short reply, reading past
+    /// `size` if the remote file grew since `stat`.
+    fn on_stream(&mut self, id: JobId, j: &mut Job, mut c: StreamChunks, tag: u64, content: &str, out: &mut Vec<Action>) -> Flow {
         let bytes = match decode_fetch(content) {
             Ok(b) => b,
             Err(e) => return fail(e),
         };
-        if bytes.len() as u64 > STREAM_CHUNK {
+        if bytes.len() as u64 > CHUNK {
             return fail(GARBAGE);
         }
-        if bytes.is_empty() {
-            return Flow::End(Ok(if j.zip.is_some() { Outcome::ZipOfFolder } else { Outcome::File }));
+        c.arrived.insert(tag, bytes);
+        while let Some(&front) = c.pending.front() {
+            let Some(bytes) = c.arrived.remove(&front) else { break };
+            c.pending.pop_front();
+            let done_chunk = bytes.is_empty() || (bytes.len() as u64) < CHUNK;
+            if !bytes.is_empty() {
+                c.received = c.received.saturating_add(bytes.len() as u64);
+                out.push(Action::Write { job: id, bytes });
+            }
+            if done_chunk {
+                return Flow::End(Ok(if j.zip.is_some() { Outcome::ZipOfFolder } else { Outcome::File }));
+            }
+            self.issue_stream(id, j, &mut c, out);
         }
-        let next = offset + bytes.len() as u64;
-        if size.is_some_and(|s| next > s) {
-            return fail(GARBAGE);
-        }
-        out.push(Action::Write { job: id, bytes });
-        j.state = State::Stream { offset: next, size };
-        self.stream_fetch(id, j, next, out);
+        j.state = State::Stream(c);
         Flow::Keep
     }
 
@@ -644,7 +756,7 @@ mod tests {
         FileSub::Rm { path: path.into(), recursive: false }
     }
     fn stream_fetch(path: &str, offset: u64) -> FileSub {
-        FileSub::Fetch { path: path.into(), chunk: Some(Chunk { offset, size: 1024 }), unique_id: None }
+        FileSub::Fetch { path: path.into(), chunk: Some(Chunk { offset, size: 4096 }), unique_id: None }
     }
     /// The sends in `acts` as (tag, sub); a chunked fetch's unique id is blanked.
     fn sends(acts: &[Action]) -> Vec<(u64, FileSub)> {
@@ -677,24 +789,17 @@ mod tests {
         let (job, acts) = t.download(P, "/h/a.txt");
         assert_eq!(acts, [Action::Send { job, tag: 1, pane: P, sub: stat("/h/a.txt"), high: false }]);
         assert!(t.is_live(job));
+        // 2500 bytes fits in one 4096-byte fetch; the short reply ends it without a second round trip.
         let acts = t.reply(job, 1, &json_file("/h/a.txt", 2500), 0);
         assert_eq!(acts.len(), 2, "{acts:?}");
         assert_eq!(acts[0], Action::Size { job, size: Some(2500) });
-        assert_eq!(acts[1], Action::Send { job, tag: 2, pane: P, sub: stream_fetch("/h/a.txt", 0), high: false });
-        let acts = t.reply(job, 2, &b64n(1024, 1), 0);
-        assert_eq!(acts[0], write(job, &[1; 1024]));
-        assert_eq!(only_send(&acts[1..]), (3, stream_fetch("/h/a.txt", 1024)));
-        let acts = t.reply(job, 3, &b64n(1024, 2), 0);
-        assert_eq!(only_send(&acts[1..]), (4, stream_fetch("/h/a.txt", 2048)));
-        let acts = t.reply(job, 4, &b64n(452, 3), 0);
-        assert_eq!(acts[0], write(job, &[3; 452]));
-        assert_eq!(only_send(&acts[1..]), (5, stream_fetch("/h/a.txt", 2500)));
-        assert_eq!(t.reply(job, 5, "", 0), [done(job, Ok(Outcome::File))]);
+        assert_eq!(only_send(&acts[1..]), (2, stream_fetch("/h/a.txt", 0)));
+        assert_eq!(t.reply(job, 2, &b64n(2500, 3), 0), [write(job, &[3; 2500]), done(job, Ok(Outcome::File))]);
         assert!(!t.is_live(job));
-        assert_eq!(t.reply(job, 5, "", 0), [], "a reply for a finished job");
+        assert_eq!(t.reply(job, 2, "", 0), [], "a reply for a finished job");
         assert_eq!(t.running(), 0, "a stream never holds a slot");
 
-        // A folder: zip, stat the zip, stream it, save as a zip, remove the remote zip.
+        // A folder: zip, stat the zip, pipeline-fetch it, save as a zip, remove the remote zip.
         let (job, acts) = t.download(P, "/h/d");
         let tag = tag_of(&acts);
         let acts = t.reply(job, tag, &json_folder("/h/d"), 0);
@@ -705,10 +810,7 @@ mod tests {
         assert_eq!(acts[0], Action::Size { job, size: Some(3) });
         assert_eq!(only_send(&acts), (tag + 3, stream_fetch("/h/.tmpab", 0)));
         let acts = t.reply(job, tag + 3, &b64n(3, 9), 0);
-        assert_eq!(acts[0], write(job, &[9; 3]));
-        assert_eq!(only_send(&acts), (tag + 4, stream_fetch("/h/.tmpab", 3)));
-        let acts = t.reply(job, tag + 4, "", 0);
-        assert_eq!(acts, [done(job, Ok(Outcome::ZipOfFolder)), Action::Fire { pane: P, sub: rm("/h/.tmpab") }]);
+        assert_eq!(acts, [write(job, &[9; 3]), done(job, Ok(Outcome::ZipOfFolder)), Action::Fire { pane: P, sub: rm("/h/.tmpab") }]);
 
         // The zip's fetch fails: the remote zip is removed on failure too.
         let (job, acts) = t.download(P, "/h/d");
@@ -722,8 +824,9 @@ mod tests {
         // A reply longer than the fetch asked: garbage (Decision).
         let (job, acts) = t.download(P, "/h/a");
         let tag = tag_of(&acts);
-        let tag = tag_of(&t.reply(job, tag, &json_file("/h/a", 5000), 0)[1..]);
-        assert_eq!(t.reply(job, tag, &b64n(1025, 1), 0), [done(job, Err(GARBAGE))]);
+        let acts = t.reply(job, tag, &json_file("/h/a", 5000), 0);
+        let first_tag = sends(&acts)[0].0;
+        assert_eq!(t.reply(job, first_tag, &b64n(4097, 1), 0), [done(job, Err(GARBAGE))]);
 
         // Errors at every step.
         let (job, acts) = t.download(P, "/h/a");
@@ -906,10 +1009,13 @@ mod tests {
         assert_eq!(t.reply(job, tag, "", 2), [Action::Fire { pane: P, sub: rm("/h/.z") }, done(job, Err("File not found"))]);
         assert_eq!(t.running(), 0);
 
-        // The zip itself fails: nothing to remove.
+        // The zip itself fails (status 2 = ENOENT -> File not found; status 1 = EACCES -> Permission denied).
         let (job, acts) = t.download_chunked(P, "/h/d", "host");
         let tag = tag_of(&t.reply(job, tag_of(&acts), &json_folder("/h/d"), 0));
-        assert_eq!(t.reply(job, tag, "", 1), [done(job, Err("File not found"))]);
+        assert_eq!(t.reply(job, tag, "", 2), [done(job, Err("File not found"))]);
+        let (job, acts) = t.download_chunked(P, "/h/d", "host");
+        let tag = tag_of(&t.reply(job, tag_of(&acts), &json_folder("/h/d"), 0));
+        assert_eq!(t.reply(job, tag, "", 1), [done(job, Err("You don\u{2019}t have permission to access this file on the remote host."))]);
         assert_eq!(t.running(), 0);
     }
 
@@ -1028,28 +1134,29 @@ mod tests {
     fn upload_follows_iterm2() {
         let mut t = Transfers::new();
         let temp = "/tmp/f.uploading-U1";
-        let (job, acts) = t.upload(P, "/tmp/f", vec![b'x'; 2500], "U1");
+        // 35_000 bytes -> 16384 + 16384 + 2232 (120de33b4: 16 KiB upload chunks).
+        let (job, acts) = t.upload(P, "/tmp/f", vec![b'x'; 35_000], "U1");
         assert_eq!(upload_temp("/tmp/f", "U1"), temp);
         let (tag, sub) = only_send(&acts);
         assert_eq!(sub, FileSub::Create { path: temp.into(), content: vec![] });
         let (tag, sub) = only_send(&t.reply(job, tag, "", 0));
-        assert_eq!(sub, append(temp, 1024));
+        assert_eq!(sub, append(temp, 16_384));
         let acts = t.reply(job, tag, "", 0);
-        assert_eq!(acts[0], Action::Sent { job, bytes: 1024 });
+        assert_eq!(acts[0], Action::Sent { job, bytes: 16_384 });
         let (tag, sub) = only_send(&acts);
-        assert_eq!(sub, append(temp, 1024));
+        assert_eq!(sub, append(temp, 16_384));
         let acts = t.reply(job, tag, "", 0);
-        assert_eq!(acts[0], Action::Sent { job, bytes: 1024 });
+        assert_eq!(acts[0], Action::Sent { job, bytes: 16_384 });
         let (tag, sub) = only_send(&acts);
-        assert_eq!(sub, append(temp, 452));
+        assert_eq!(sub, append(temp, 2232));
         let acts = t.reply(job, tag, "", 0);
-        assert_eq!(acts[0], Action::Sent { job, bytes: 452 });
+        assert_eq!(acts[0], Action::Sent { job, bytes: 2232 });
         let (tag, sub) = only_send(&acts);
         assert_eq!(sub, stat("/tmp/f"));
         // Taken: the next name.
         let (tag, sub) = only_send(&t.reply(job, tag, &json_file("/tmp/f", 1), 0));
         assert_eq!(sub, stat("/tmp/f (2)"));
-        // Free (status 2): the move.
+        // Free (status 2 = ENOENT): the move.
         let (tag, sub) = only_send(&t.reply(job, tag, "", 2));
         assert_eq!(sub, mv(temp, "/tmp/f (2)"));
         // The mv reply's content is ignored, junk or the framer's stat JSON.
@@ -1058,10 +1165,10 @@ mod tests {
         let (tg, _) = only_send(&a2);
         let (tg, sub) = only_send(&again.reply(j2, tg, "", 0));
         assert_eq!(sub, stat("/tmp/f"), "an empty upload goes from create to stat");
-        let (tg, sub) = only_send(&again.reply(j2, tg, "", -1));
-        assert_eq!(sub, mv(temp, "/tmp/f"), "a stat answered -1 counts as free");
+        let (tg, sub) = only_send(&again.reply(j2, tg, "", 2));
+        assert_eq!(sub, mv(temp, "/tmp/f"), "only definite ENOENT (status 2) counts as free");
         assert_eq!(again.reply(j2, tg, "junk", 0), [done(j2, Ok(Outcome::Uploaded { remote_name: "/tmp/f".into() }))]);
-        let json = r#"{"absolutePath":"/tmp/f (2)","kind":{"file":{"_0":{"size":2500}}}}"#;
+        let json = r#"{"absolutePath":"/tmp/f (2)","kind":{"file":{"_0":{"size":35000}}}}"#;
         assert_eq!(t.reply(job, tag, json, 0), [done(job, Ok(Outcome::Uploaded { remote_name: "/tmp/f (2)".into() }))]);
         assert!(!t.is_live(job));
     }
@@ -1070,11 +1177,11 @@ mod tests {
     fn upload_failures_follow_iterm2() {
         let temp = "/tmp/f.uploading-U1";
         let failed = |job, why: &str| [Action::Fire { pane: P, sub: rm(temp) }, done(job, Err(why))];
-        // Create status 1, an append -1, a mv status 1.
+        // Create status 1 (EACCES -> upload permission denied), append -1, mv status 2 (ENOENT -> File not found).
         let mut t = Transfers::new();
         let (job, acts) = t.upload(P, "/tmp/f", vec![b'x'; 10], "U1");
         let (tag, _) = only_send(&acts);
-        assert_eq!(t.reply(job, tag, "", 1), failed(job, "File not found"));
+        assert_eq!(t.reply(job, tag, "", 1), failed(job, FileError::PermissionDenied.transfer_failure_reason(false)));
         let (job, acts) = t.upload(P, "/tmp/f", vec![b'x'; 10], "U1");
         let (tag, _) = only_send(&acts);
         let (tag, _) = only_send(&t.reply(job, tag, "", 0));
@@ -1083,7 +1190,7 @@ mod tests {
         let (tag, _) = only_send(&acts);
         let (tag, _) = only_send(&t.reply(job, tag, "", 0));
         let (tag, _) = only_send(&t.reply(job, tag, "", 2));
-        assert_eq!(t.reply(job, tag, "", 1), failed(job, "File not found"));
+        assert_eq!(t.reply(job, tag, "", 2), failed(job, "File not found"));
         // Every name taken: exactly 100 stats.
         let (job, acts) = t.upload(P, "/tmp/f", vec![], "U1");
         let (tag, _) = only_send(&acts);
@@ -1109,5 +1216,232 @@ mod tests {
         let mut t = Transfers::new();
         let (job, _) = t.upload(P, "/tmp/f", vec![b'x'; 10], "U1");
         assert_eq!(t.fail(job, "x"), [Action::Fire { pane: P, sub: rm("/tmp/f.uploading-U1") }, done(job, Err("x"))]);
+    }
+
+    #[test]
+    fn downloads_pipeline_4_kib_requests() {
+        // Both download paths (single-stream Win-click and chunked Download Files) pipeline
+        // up to MAX_IN_FLIGHT (8) requests of 4096 bytes and write in offset order.
+        let mut t = Transfers::new();
+        let size = 4096 * 10 + 123;
+        let (job, acts) = t.download(P, "/h/big.bin");
+        let acts = t.reply(job, tag_of(&acts), &json_file("/h/big.bin", size), 0);
+        let initial = sends(&acts);
+        assert_eq!(initial.len(), 8);
+        for (i, (_, sub)) in initial.iter().enumerate() {
+            assert_eq!(*sub, fetch_at("/h/big.bin", i as u64 * 4096));
+        }
+
+        // Answer second chunk before first: buffered until first arrives, then both write in order.
+        assert_eq!(t.reply(job, initial[1].0, &b64n(4096, 2), 0), []);
+        let acts = t.reply(job, initial[0].0, &b64n(4096, 1), 0);
+        assert_eq!(acts[0], write(job, &[1; 4096]));
+        assert_eq!(acts[2], write(job, &[2; 4096]));
+        let next_sends = sends(&acts);
+        assert_eq!(next_sends.len(), 2);
+        assert_eq!(next_sends[0].1, fetch_at("/h/big.bin", 8 * 4096));
+        assert_eq!(next_sends[1].1, fetch_at("/h/big.bin", 9 * 4096));
+
+        // Answer remaining chunks; chunk 10 at offset 40960 is short (123 bytes) and finishes.
+        let mut remaining_tags: Vec<(u64, u8)> = initial[2..].iter().enumerate().map(|(i, (tg, _))| (*tg, (i + 3) as u8)).collect();
+        remaining_tags.push((next_sends[0].0, 9));
+        remaining_tags.push((next_sends[1].0, 10));
+        let mut all = Vec::new();
+        for (tg, fill) in remaining_tags {
+            all.extend(t.reply(job, tg, &b64n(4096, fill), 0));
+        }
+        let final_send = sends(&all);
+        assert_eq!(final_send.len(), 1);
+        assert_eq!(final_send[0].1, fetch_at("/h/big.bin", 10 * 4096));
+        let end_acts = t.reply(job, final_send[0].0, &b64n(123, 11), 0);
+        assert_eq!(end_acts, [write(job, &[11; 123]), done(job, Ok(Outcome::File))]);
+        assert!(!t.is_live(job));
+
+        // Unknown size (file stat without size) and file that grew past stat size both read to EOF.
+        let (job, acts) = t.download(P, "/h/grow");
+        let acts = t.reply(job, tag_of(&acts), &json_file("/h/grow", 4096), 0);
+        let s = sends(&acts);
+        assert_eq!(s.len(), 2, "requests offset 0 and expected end 4096");
+        let a1 = t.reply(job, s[0].0, &b64n(4096, 1), 0);
+        assert_eq!(a1[0], write(job, &[1; 4096]));
+        let a2 = t.reply(job, s[1].0, &b64n(4096, 2), 0);
+        assert_eq!(a2[0], write(job, &[2; 4096]));
+        let more = sends(&a2);
+        assert!(!more.is_empty(), "file grew past 4096 so fetching continues");
+        let end = t.reply(job, more[0].0, &b64n(50, 3), 0);
+        assert_eq!(end, [write(job, &[3; 50]), done(job, Ok(Outcome::File))]);
+
+        // Exact multiple of 4096 ends cleanly on empty reply.
+        let (job, acts) = t.download(P, "/h/exact");
+        let acts = t.reply(job, tag_of(&acts), &json_file("/h/exact", 4096), 0);
+        let s = sends(&acts);
+        assert_eq!(s.len(), 2);
+        assert_eq!(t.reply(job, s[0].0, &b64n(4096, 5), 0)[0], write(job, &[5; 4096]));
+        assert_eq!(t.reply(job, s[1].0, "", 0), [done(job, Ok(Outcome::File))]);
+
+        // Unknown size file pipelines up to 8 requests and ends on short/empty chunk.
+        let (job, acts) = t.download(P, "/h/nosize");
+        let acts = t.reply(job, tag_of(&acts), r#"{"absolutePath":"/h/nosize","kind":{"file":{"_0":{}}}}"#, 0);
+        let s = sends(&acts);
+        assert_eq!(s.len(), 8);
+        assert_eq!(t.reply(job, s[0].0, &b64n(100, 7), 0), [write(job, &[7; 100]), done(job, Ok(Outcome::File))]);
+    }
+
+    #[test]
+    fn same_named_uploads_get_distinct_names() {
+        let mut t = Transfers::new();
+        let (j1, a1) = t.upload(P, "/remote/x.txt", vec![1], "U1");
+        let (j2, a2) = t.upload(P, "/remote/x.txt", vec![2], "U2");
+
+        // Advance both past Create + Append to their initial Stat("/remote/x.txt").
+        let (tg1, _) = only_send(&a1);
+        let (tg1, _) = only_send(&t.reply(j1, tg1, "", 0));
+        let (tg1, s1) = only_send(&t.reply(j1, tg1, "", 0));
+        assert_eq!(s1, stat("/remote/x.txt"));
+
+        let (tg2, _) = only_send(&a2);
+        let (tg2, _) = only_send(&t.reply(j2, tg2, "", 0));
+        let (tg2, s2) = only_send(&t.reply(j2, tg2, "", 0));
+        assert_eq!(s2, stat("/remote/x.txt"));
+
+        // First receives ENOENT -> reserves "/remote/x.txt" and issues Mv.
+        let (mv1, s_mv1) = only_send(&t.reply(j1, tg1, "", 2));
+        assert_eq!(s_mv1, mv("/remote/x.txt.uploading-U1", "/remote/x.txt"));
+
+        // Second receives ENOENT while first still holds "/remote/x.txt" -> advances to "/remote/x.txt (2)".
+        let (tg2, s_next2) = only_send(&t.reply(j2, tg2, "", 2));
+        assert_eq!(s_next2, stat("/remote/x.txt (2)"));
+        let (mv2, s_mv2) = only_send(&t.reply(j2, tg2, "", 2));
+        assert_eq!(s_mv2, mv("/remote/x.txt.uploading-U2", "/remote/x.txt (2)"));
+
+        // Both complete with distinct remote names.
+        assert_eq!(t.reply(j1, mv1, "", 0), [done(j1, Ok(Outcome::Uploaded { remote_name: "/remote/x.txt".into() }))]);
+        assert_eq!(t.reply(j2, mv2, "", 0), [done(j2, Ok(Outcome::Uploaded { remote_name: "/remote/x.txt (2)".into() }))]);
+
+        // Stale check retry: j4's stat is in flight while j3 claims and releases "/remote/y.txt".
+        let (j3, a3) = t.upload(P, "/remote/y.txt", vec![], "U3");
+        let (j4, a4) = t.upload(P, "/remote/y.txt", vec![], "U4");
+        let (tg3, _) = only_send(&a3);
+        let (tg3, _) = only_send(&t.reply(j3, tg3, "", 0));
+        let (tg4, _) = only_send(&a4);
+        let (tg4, _) = only_send(&t.reply(j4, tg4, "", 0));
+        let (mv3, _) = only_send(&t.reply(j3, tg3, "", 2));
+        t.reply(j3, mv3, "", 0); // releases "/remote/y.txt" and bumps upload_releases
+
+        // j4's pre-release ENOENT must re-check "/remote/y.txt" instead of overwriting!
+        let (tg4, retry_sub) = only_send(&t.reply(j4, tg4, "", 2));
+        assert_eq!(retry_sub, stat("/remote/y.txt"));
+        let (tg4, next_sub) = only_send(&t.reply(j4, tg4, &json_file("/remote/y.txt", 0), 0));
+        assert_eq!(next_sub, stat("/remote/y.txt (2)"));
+        let (mv4, sub_mv4) = only_send(&t.reply(j4, tg4, "", 2));
+        assert_eq!(sub_mv4, mv("/remote/y.txt.uploading-U4", "/remote/y.txt (2)"));
+        assert_eq!(t.reply(j4, mv4, "", 0), [done(j4, Ok(Outcome::Uploaded { remote_name: "/remote/y.txt (2)".into() }))]);
+    }
+
+    #[test]
+    fn an_upload_never_overwrites_when_the_check_fails() {
+        for (status, reason) in [
+            (-1, "Connection closed"),
+            (1, "You don\u{2019}t have permission to access this file on the remote host."),
+            (3, "Part of the path on the remote host is not a folder."),
+            (100, "The file operation failed on the remote host"),
+            (crate::ssh_files::OVERRUN_STATUS, GARBAGE),
+        ] {
+            let mut t = Transfers::new();
+            let (job, acts) = t.upload(P, "/tmp/secret.txt", vec![], "U1");
+            let (tg, _) = only_send(&acts);
+            let (tg, sub) = only_send(&t.reply(job, tg, "", 0));
+            assert_eq!(sub, stat("/tmp/secret.txt"));
+            let acts = t.reply(job, tg, "", status);
+            assert!(
+                !acts.iter().any(|a| matches!(a, Action::Send { sub: FileSub::Mv { .. }, .. })),
+                "status {status} must never move onto /tmp/secret.txt"
+            );
+            assert_eq!(
+                acts,
+                [
+                    Action::Fire { pane: P, sub: rm("/tmp/secret.txt.uploading-U1") },
+                    done(job, Err(&name_check_failed("/tmp/secret.txt", reason))),
+                ],
+                "status {status}"
+            );
+            assert!(acts.iter().any(|a| matches!(a, Action::Done { result: Err(e), .. } if e.contains("secret.txt") && e.contains(reason))));
+        }
+    }
+
+    #[test]
+    fn a_failed_download_leaves_no_hidden_file() {
+        // Engine cleanup: remote zip is removed on failure or cancellation, and late replies are ignored.
+        let mut t = Transfers::new();
+        let (job, acts) = t.download(P, "/h/d");
+        let tag = tag_of(&t.reply(job, tag_of(&acts), &json_folder("/h/d"), 0));
+        let tag = tag_of(&t.reply(job, tag, "/h/.zip1", 0));
+        let acts = t.reply(job, tag, &json_file("/h/.zip1", 8192), 0);
+        let first = sends(&acts)[0].0;
+        let acts = t.reply(job, first, "", 1);
+        assert_eq!(
+            acts,
+            [
+                done(job, Err(FileError::PermissionDenied.transfer_failure_reason(true))),
+                Action::Fire { pane: P, sub: rm("/h/.zip1") },
+            ]
+        );
+        assert_eq!(t.reply(job, first + 1, &b64n(4096, 1), 0), []);
+
+        // Local hidden temp file cleanup: finish_with removes `.Termurion.<UUID>` on quarantine or move failure.
+        let td = crate::test_tmp::TempDir::new("dl-cleanup");
+        std::fs::create_dir_all(td.path()).unwrap();
+        let temp = td.join(crate::ssh_local::temp_name("TEST1"));
+        std::fs::write(&temp, b"partial").unwrap();
+        let missing_dest = td.join("nonexistent_dir").join("final.bin");
+        let err = crate::ssh_local::finish_with(&temp, &missing_dest, "ssh://h/final.bin", &|_, _| Ok(())).unwrap_err();
+        assert!(err.contains("couldn\u{2019}t be saved as"), "{err}");
+        assert!(!temp.exists(), "temp file must be removed when move fails");
+
+        let temp2 = td.join(crate::ssh_local::temp_name("TEST2"));
+        std::fs::write(&temp2, b"partial").unwrap();
+        let ok_dest = td.join("final.bin");
+        let err2 = crate::ssh_local::finish_with(&temp2, &ok_dest, "ssh://h/final.bin", &|_, _| Err(std::io::Error::other("denied"))).unwrap_err();
+        assert_eq!(err2, crate::ssh_local::FAILED_TO_QUARANTINE);
+        assert!(!temp2.exists(), "temp file must be removed when quarantine fails");
+        assert!(!ok_dest.exists());
+    }
+
+    #[test]
+    fn a_folder_download_reports_left_out_files() {
+        let mut t = Transfers::new();
+        let (job, acts) = t.download_chunked(P, "/h/d", "host");
+        let tag = tag_of(&t.reply(job, tag_of(&acts), &json_folder("/h/d"), 0));
+        let acts = t.reply(job, tag, r#"{"path":"/h/.z","skipped":2,"examples":["secret.txt","priv/"]}"#, 0);
+        assert_eq!(acts[0], Action::Note { job, note: "\u{201c}secret.txt\u{201d} and \u{201c}priv/\u{201d} couldn\u{2019}t be read and were left out.".into() });
+        let (tag, sub) = only_send(&acts);
+        assert_eq!(sub, stat("/h/.z"));
+        let acts = t.reply(job, tag, &json_file("/h/.z", 5), 0);
+        let tag = tag_of(&acts);
+        assert_eq!(t.reply(job, tag, &b64n(5, 4), 0), [write(job, &[4; 5]), Action::Unzip { job }]);
+        assert_eq!(t.unzipped(job, Ok(())), [Action::Fire { pane: P, sub: rm("/h/.z") }, done(job, Ok(Outcome::Directory))]);
+
+        // Win-click single-stream path also reports omitted files via Action::Note.
+        let (job2, acts2) = t.download(P, "/h/d2");
+        let tag2 = tag_of(&t.reply(job2, tag_of(&acts2), &json_folder("/h/d2"), 0));
+        let acts2 = t.reply(job2, tag2, r#"{"path":"/h/.z2","skipped":1,"examples":["a\u202eb"]}"#, 0);
+        assert!(matches!(&acts2[0], Action::Note { job: j, note } if *j == job2 && !note.contains('\u{202e}') && note.contains("left out")));
+    }
+
+    #[test]
+    fn failure_notifications_name_file_and_reason() {
+        let mut t = Transfers::new();
+        let (job, acts) = t.download(P, "/h/secret.txt");
+        let acts = t.reply(job, tag_of(&acts), &json_file("/h/secret.txt", 10), 0);
+        let acts = t.reply(job, sends(&acts)[0].0, "", 1);
+        let reason = match &acts[0] {
+            Action::Done { result: Err(why), .. } => why.clone(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(reason, "The file couldn\u{2019}t be read because you don\u{2019}t have permission to read it on the remote host.");
+        assert_eq!(crate::ssh_local::download_failed("secret.txt"), "Download failed for \u{201c}secret.txt\u{201d}.");
+        assert_eq!(crate::ssh_local::download_failed(""), "Download failed for \u{201c}Unnamed file\u{201d}.");
+        assert_eq!(crate::ssh_local::upload_failed("up.bin"), "Upload failed for \u{201c}up.bin\u{201d}.");
+        assert_eq!(crate::ssh_local::upload_failed(""), "Upload failed for \u{201c}Unnamed file\u{201d}.");
     }
 }

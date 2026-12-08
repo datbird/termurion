@@ -44,3 +44,13 @@ pub fn local_path_ok(path: &str) -> bool {
     let b = path.as_bytes();
     b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/') && !crate::prompted::network_path(path)
 }
+
+/// System ssh_config directory on Windows (`%ProgramData%\ssh`).
+pub fn system_ssh_config_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("ProgramData").filter(|v| !v.is_empty()).map(|p| std::path::PathBuf::from(p).join("ssh"))
+}
+
+/// System-wide ssh_config file paths on Windows.
+pub fn system_ssh_config_files() -> Vec<std::path::PathBuf> {
+    system_ssh_config_dir().into_iter().map(|d| d.join("ssh_config")).collect()
+}

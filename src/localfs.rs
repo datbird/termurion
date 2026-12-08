@@ -14,7 +14,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-pub use crate::platform::files::{create_new_like, create_owner_only, dacl_sddl, dacl_sddl_of, final_path, free_space, is_owner_only, link_count, open_unfollowed, rename_no_replace, watch_tree};
+pub use crate::platform::files::{create_new_like, create_owner_only, dacl_sddl, dacl_sddl_of, final_path, free_space, is_owner_only, is_safe_ssh_include, link_count, open_unfollowed, rename_no_replace, watch_tree};
 
 /// A path the judge found local: every folder from the root down was read for links (each link's
 /// target judged the same way) and no step touched the network. Only `LocalPath::judge` (and its

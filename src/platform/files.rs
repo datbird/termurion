@@ -47,6 +47,12 @@ pub fn is_owner_only(f: &File) -> bool {
     imp::is_owner_only(f)
 }
 
+/// Whether an open `ssh_config` Include target has safe ownership and permissions (on Unix:
+/// owned by root or effective UID and not group/world-writable).
+pub fn is_safe_ssh_include(f: &File) -> bool {
+    imp::is_safe_ssh_include(f)
+}
+
 /// How many names (hard links) the open file has.
 pub fn link_count(f: &File) -> io::Result<u32> {
     imp::link_count(f)

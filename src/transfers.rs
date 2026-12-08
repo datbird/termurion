@@ -28,6 +28,7 @@ pub const MSG_STARTING: &str = "Starting\u{2026}";
 pub const MSG_DOWNLOADING: &str = "Downloading\u{2026}";
 pub const MSG_UPLOADING: &str = "Uploading\u{2026}";
 pub const MSG_FINISHED: &str = "Finished";
+pub const MSG_FINISHED_INCOMPLETE: &str = "Finished, with some items left out";
 pub const MSG_FAILED: &str = "Failed";
 pub const MSG_CANCELLING: &str = "Cancelling\u{2026}";
 pub const MSG_CANCELLED: &str = "Cancelled";
@@ -107,6 +108,8 @@ pub struct Transfer {
     /// `destination`: the temp file while a secure copy runs, the local path for a terminal download.
     pub destination: Option<String>,
     pub error: String,
+    /// Optional note shown on finish, e.g., unreadable files left out of a folder archive (`f637cb8e9`).
+    pub completion_note: Option<String>,
     pub changed: Instant,
 }
 
@@ -211,7 +214,13 @@ impl Transfer {
             Status::Unstarted | Status::Starting => MSG_STARTING,
             Status::Transferring if self.dir == Dir::Download => MSG_DOWNLOADING,
             Status::Transferring => MSG_UPLOADING,
-            Status::FinishedSuccessfully => MSG_FINISHED,
+            Status::FinishedSuccessfully => {
+                if self.completion_note.as_deref().is_some_and(|n| !n.is_empty()) {
+                    MSG_FINISHED_INCOMPLETE
+                } else {
+                    MSG_FINISHED
+                }
+            }
             Status::FinishedWithError => MSG_FAILED,
             Status::Cancelling => MSG_CANCELLING,
             Status::Cancelled => MSG_CANCELLED,
@@ -234,7 +243,10 @@ impl Transfer {
             Status::Unstarted => "Unstarted".to_string(),
             Status::Starting => "Starting".to_string(),
             Status::Transferring => "Transferring".to_string(),
-            Status::FinishedSuccessfully => "Finished".to_string(),
+            Status::FinishedSuccessfully => match self.completion_note.as_deref().filter(|n| !n.is_empty()) {
+                Some(note) => format!("Finished. {note}"),
+                None => "Finished".to_string(),
+            },
             Status::FinishedWithError => format!("Failed with error \u{201c}{}\u{201d}", self.error),
             Status::Cancelling => "Waiting to cancel".to_string(),
             Status::Cancelled => "Canceled by user".to_string(),
@@ -255,9 +267,15 @@ impl Transfer {
     }
 }
 
-/// A terminal download (`TerminalFile.m`): named by its local path once there is one.
+/// A terminal download (`TerminalFile.m`): named by its local path once there is one,
+/// else the suggested filename, else "Unnamed file" (`610a5b4ad`).
 pub fn terminal_download(sent_name: Option<&str>, local_path: Option<PathBuf>) -> Transfer {
-    let name = local_path.as_ref().and_then(|p| p.file_name()).map_or_else(|| UNNAMED_FILE.to_string(), |n| n.to_string_lossy().into_owned());
+    let name = local_path
+        .as_ref()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .or_else(|| sent_name.filter(|s| !s.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| UNNAMED_FILE.to_string());
     let destination = local_path.as_ref().map(|p| p.display().to_string());
     Transfer {
         id: 0,
@@ -272,6 +290,7 @@ pub fn terminal_download(sent_name: Option<&str>, local_path: Option<PathBuf>) -
         local_path,
         destination,
         error: String::new(),
+        completion_note: None,
         changed: Instant::now(),
     }
 }
@@ -292,6 +311,7 @@ pub fn secure_copy(dir: Dir, user: &str, host: &str, path: &str, source: Source)
         local_path: None,
         destination: None,
         error: String::new(),
+        completion_note: None,
         changed: Instant::now(),
     }
 }
@@ -311,6 +331,7 @@ pub fn pane_upload(label: &str, pane: PaneId, size: u64) -> Transfer {
         local_path: None,
         destination: None,
         error: String::new(),
+        completion_note: None,
         changed: Instant::now(),
     }
 }
@@ -376,6 +397,16 @@ impl Transfers {
             t.size = size;
         }
         Self::set_status(t, Status::Transferring);
+    }
+
+    /// Attaches a completion note (such as files left out of a folder archive) to a transfer.
+    pub fn set_note(&mut self, id: u64, note: String) {
+        if note.is_empty() {
+            return;
+        }
+        if let Some(t) = self.get_mut(id) {
+            t.completion_note = Some(note);
+        }
     }
 
     /// Finished without an error; `local_path` is where a download arrived.
@@ -621,5 +652,38 @@ mod tests {
         t.size = Some(200);
         t.bytes = 50;
         assert_eq!(t.title(), "b.bin - Downloading\u{2026} 25%");
+    }
+
+    #[test]
+    fn cancel_is_not_failure() {
+        let mut ts = Transfers::default();
+        // Stopping a running transfer transitions Cancelling -> Cancelled, never FinishedWithError.
+        let id = ts.start(secure_copy(Dir::Download, "u", "h", "/p/report.pdf", Source::Ssh(11)));
+        ts.progress(id, 4096, Some(8192));
+        assert!(ts.stop(id));
+        ts.fail(id, TRANSFER_CANCELLED);
+        let t = ts.get(id).unwrap();
+        assert_eq!(t.status, Status::Cancelled);
+        assert_eq!(t.message(), MSG_CANCELLED);
+        assert!(t.error.is_empty());
+        assert!(t.info().contains("Status: Canceled by user"));
+        assert!(!t.info().contains("Failed with error"));
+
+        // Canceling a terminal download save dialog names it by its suggested name and is Cancelled.
+        let term = ts.start(terminal_download(Some("dump.tar.gz"), None));
+        ts.cancelled(term);
+        let term_t = ts.get(term).unwrap();
+        assert_eq!(term_t.short_name, "dump.tar.gz");
+        assert_eq!(term_t.display_name, "dump.tar.gz");
+        assert_eq!(term_t.status, Status::Cancelled);
+        assert_eq!(term_t.message(), MSG_CANCELLED);
+
+        // Completion note shows "Finished, with some items left out" in menu and details in Get Info.
+        let folder = ts.start(secure_copy(Dir::Download, "u", "h", "/p/dir", Source::Ssh(12)));
+        ts.set_note(folder, "\u{201c}secret\u{201d} couldn\u{2019}t be read and was left out.".into());
+        ts.finish(folder, Some(PathBuf::from("/dl/dir.zip")));
+        let f_t = ts.get(folder).unwrap();
+        assert_eq!(f_t.message(), MSG_FINISHED_INCOMPLETE);
+        assert!(f_t.info().contains("Status: Finished. \u{201c}secret\u{201d} couldn\u{2019}t be read and was left out."));
     }
 }

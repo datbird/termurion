@@ -75,6 +75,16 @@ pub fn windows_local_path(reported: &str) -> Option<PathBuf> {
     imp::windows_local_path(reported)
 }
 
+/// The system ssh_config directory (`/etc/ssh` on Unix, `%ProgramData%\ssh` on Windows).
+pub fn system_ssh_config_dir() -> Option<PathBuf> {
+    imp::system_ssh_config_dir()
+}
+
+/// System-wide ssh_config file paths in precedence order.
+pub fn system_ssh_config_files() -> Vec<PathBuf> {
+    imp::system_ssh_config_files()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

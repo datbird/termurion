@@ -84,6 +84,13 @@ impl App {
         self.refresh_transfer_menus();
     }
 
+    /// Attaches a completion note (such as omitted folder items) to a secure copy transfer.
+    pub(super) fn transfer_job_note(&mut self, job: u64, note: String) {
+        let Some(id) = self.transfers.find_source(tr::Source::Ssh(job)) else { return };
+        self.transfers.set_note(id, note);
+        self.refresh_transfer_menus();
+    }
+
     /// Whether the person stopped this job: it is Cancelling, so its end is no failure.
     pub(super) fn transfer_stopping(&self, job: u64) -> bool {
         self.transfers.find_source(tr::Source::Ssh(job)).and_then(|id| self.transfers.get(id)).is_some_and(|t| t.status == tr::Status::Cancelling)
@@ -208,10 +215,24 @@ impl App {
         }
         match source {
             tr::Source::Ssh(job) => {
+                if let Some(pane) = self.ssh_locals.get(&job).map(|l| l.pane) {
+                    let prefix = format!("{job}-");
+                    self.ssh_cancel_queued(pane, &|sub| sub.fetch_id().is_some_and(|u| u.starts_with(&prefix)));
+                }
                 // The engine ends the job with this reason; `transfer_job_ended` sees Cancelling and
                 // records Cancelled.
                 let actions = self.ssh_transfers.fail(job, tr::TRANSFER_CANCELLED);
-                self.ssh_transfer_apply(actions);
+                if actions.is_empty() {
+                    if let Some(l) = self.ssh_locals.remove(&job) {
+                        let _ = crate::localfs::judge_io(l.place.temp()).and_then(|t| crate::localfs::remove_file(&t));
+                        if let crate::ssh_local::Place::Temp { batch, .. } = &l.place {
+                            self.ssh_batch_item_cancelled(*batch);
+                        }
+                    }
+                    self.transfers.cancelled(id);
+                } else {
+                    self.ssh_transfer_apply(actions);
+                }
             }
             tr::Source::Pane(pane) => self.upload_abort(pane),
             tr::Source::None => self.transfers.cancelled(id),
