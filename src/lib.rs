@@ -19,6 +19,7 @@ pub mod mouse;
 pub mod scrollbar;
 pub mod cursor_look;
 pub mod cursor_anim;
+pub mod hdr;
 pub mod ime;
 pub mod pane_order;
 pub mod mouse_frustration;

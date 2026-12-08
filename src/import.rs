@@ -21,18 +21,27 @@ pub fn family_from_postscript(name: &str) -> String {
     parts.join(" ")
 }
 
-/// Converts a Display P3 color to sRGB (both gamma encoded, 0 to 1), clipped to the sRGB gamut.
+/// Converts a Display P3 color to sRGB (both gamma encoded), clipped to the sRGB gamut for 8-bit callers.
 pub fn p3_to_srgb(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
+    let (r, g, b) = p3_to_srgb_extended(r, g, b);
+    (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0))
+}
+
+/// Converts a Display P3 color to extended sRGB: not clipped, so a color outside the sRGB gamut
+/// keeps components below 0 or above 1 (the transfer curve is mirrored for negatives).
+pub fn p3_to_srgb_extended(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
     let lin = |c: f64| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
     let enc = |c: f64| {
-        let c = c.clamp(0.0, 1.0);
-        if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
+        let a = c.abs();
+        let v = if a <= 0.0031308 { a * 12.92 } else { 1.055 * a.powf(1.0 / 2.4) - 0.055 };
+        v.copysign(c)
     };
     let (r, g, b) = (lin(r), lin(g), lin(b));
     // Linear Display P3 to linear sRGB. Each row sums to 1, so grays stay gray.
     let sr = 1.2249401 * r - 0.2249404 * g;
     let sg = -0.0420569 * r + 1.0420571 * g;
     let sb = -0.0196376 * r - 0.0786361 * g + 1.0982735 * b;
+    // Rounded so a gray stays exactly gray through the 8-bit step.
     let round = |v: f64| (v * 1e6).round() / 1e6;
     (round(enc(sr)), round(enc(sg)), round(enc(sb)))
 }
@@ -40,7 +49,11 @@ pub fn p3_to_srgb(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
 /// Converts an sRGB color to Display P3 (both gamma encoded, 0 to 1). sRGB lies inside P3, so
 /// nothing clips; the inverse of `p3_to_srgb` for those colors.
 pub fn srgb_to_p3(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
-    let lin = |c: f64| if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+    // Extended sRGB in (components may be outside 0 to 1), so the transfer mirrors for negatives.
+    let lin = |c: f64| {
+        let a = c.abs();
+        (if a <= 0.04045 { a / 12.92 } else { ((a + 0.055) / 1.055).powf(2.4) }).copysign(c)
+    };
     let enc = |c: f64| {
         let c = c.clamp(0.0, 1.0);
         if c <= 0.0031308 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 }
@@ -56,7 +69,7 @@ pub fn srgb_to_p3(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
 pub(crate) fn color_table(get: impl Fn(&str) -> Option<f64>, space: Option<&str>) -> Option<Value> {
     let (mut r, mut g, mut b) = (get("Red Component")?, get("Green Component")?, get("Blue Component")?);
     if space == Some("P3") {
-        (r, g, b) = p3_to_srgb(r, g, b);
+        (r, g, b) = p3_to_srgb_extended(r, g, b);
     }
     let mut t = toml::Table::new();
     t.insert("r".into(), Value::Float(r));
@@ -382,6 +395,14 @@ pub fn from_file(path: &Path) -> Result<Vec<Profile>, String> {
 #[cfg(test)]
 mod tests {
     use crate::test_tmp::TempDir;
+    #[test]
+    fn p3_red_is_kept_outside_srgb() {
+        let (r, g, _) = p3_to_srgb_extended(1.0, 0.0, 0.0);
+        assert!(r > 1.0 && g < 0.0, "{r} {g}");
+        let (r, g, b) = p3_to_srgb(1.0, 0.0, 0.0);
+        assert_eq!((r, g, b), (1.0, 0.0, 0.0));
+    }
+
     #[test]
     fn srgb_to_p3_follows_p3_to_srgb() {
         // sRGB red is less saturated in P3; gray stays gray; the two conversions invert each other.
