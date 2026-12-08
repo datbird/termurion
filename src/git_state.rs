@@ -614,6 +614,37 @@ pub fn pane_line(git: &Path, vet: &Vetted, tokens: &[String], resolve: &dyn Fn(&
     Ok((crate::workgroup_run::argv_line(&found, &tokens[1..])?, Vec::new()))
 }
 
+/// Hardens a remote workgroup diff command line for a POSIX SSH host using the same git
+/// allowlist (`LAUNCH_SUBCOMMANDS`), `launch_args` (`HARDENED` + `LAUNCH_ARGS` with
+/// `/dev/null` hooks path), and environment sanitization (`GIT_ENV` / `GIT_ENV_REMOVED` /
+/// `LAUNCH_ENV_REMOVED`), POSIX-quoted so `.git/config` hooks, pagers, and external diff
+/// drivers cannot execute on an untrusted remote repository.
+pub fn remote_pane_line(tokens: &[String]) -> Result<(String, Vec<String>), String> {
+    let Some(program) = tokens.first() else { return Err("The diff command is empty, so it did not start.".into()) };
+    let rest: Vec<&str> = tokens[1..].iter().map(String::as_str).collect();
+    let base = Path::new(program.rsplit('/').next().unwrap_or(program));
+    if let Some(sub) = dashed(Path::new(program)).or_else(|| dashed(base)) {
+        let args: Vec<&str> = (!sub.is_empty()).then_some(sub.as_str()).into_iter().chain(rest).collect();
+        let vet = Vetted::default();
+        let hardened = launch_args(&vet, &args)?;
+        let unset: String = GIT_ENV_REMOVED.iter().chain(LAUNCH_ENV_REMOVED).copied().collect::<Vec<_>>().join(" ");
+        let mut envs: Vec<String> = GIT_ENV.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        envs.extend(["GIT_CONFIG_NOSYSTEM=1", "GIT_PAGER=cat", "PAGER=cat"].map(String::from));
+        let mut argv = vec![crate::ssh_args::quote_posix(program)];
+        argv.extend(hardened.into_iter().map(|a| {
+            let a = if a == "core.hooksPath=NUL" { "core.hooksPath=/dev/null".to_string() } else { a };
+            crate::ssh_args::quote_posix(&a)
+        }));
+        let line = format!("unset {unset} && {} {}", envs.join(" "), argv.join(" "));
+        return Ok((line, Vec::new()));
+    }
+    if is_git(Path::new(program)) || is_git(base) {
+        return Err(ALIASED_PROGRAM.into());
+    }
+    let line = tokens.iter().map(|t| crate::ssh_args::quote_posix(t)).collect::<Vec<_>>().join(" ");
+    Ok((line, Vec::new()))
+}
+
 /// The branch, counts and entries (`GCL:590-630` with the CLI). Every git line starts
 /// with `--no-optional-locks` and the same `-c` hardening: no fsmonitor hook, no implicit
 /// bare repository (a folder of repository files git would find on its own), paths printed
@@ -3842,5 +3873,28 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc d.rs\0";
             assert_eq!(s.adds, 1);
             assert_eq!((s.files_added, s.files_modified, s.lines_inserted), (1, 1, 1));
         }
+    }
+
+    #[test]
+    fn remote_pane_line_hardens_git_and_rejects_disallowed_subcommands() {
+        let tokens = vec!["git".into(), "diff".into(), "HEAD".into(), "--".into(), "a b.rs".into()];
+        let (line, env) = remote_pane_line(&tokens).expect("hardened diff line");
+        assert!(env.is_empty());
+        assert!(line.contains("unset GIT_DIR GIT_WORK_TREE"));
+        assert!(line.contains("GIT_EXTERNAL_DIFF"));
+        assert!(line.contains("GIT_TERMINAL_PROMPT=0"));
+        assert!(line.contains("GIT_PAGER=cat"));
+        assert!(line.contains("core.fsmonitor=false"));
+        assert!(line.contains("core.hooksPath=/dev/null"));
+        assert!(line.contains("--no-ext-diff") && line.contains("--no-textconv") && line.contains("--ignore-submodules=all"));
+        assert!(line.contains("'a b.rs'"));
+
+        assert!(remote_pane_line(&["git".into(), "rebase".into()]).is_err());
+        assert!(remote_pane_line(&["git".into(), "diff".into(), "--ext-diff".into()]).is_err());
+        assert!(remote_pane_line(&["GIT~1.EXE".into(), "diff".into()]).is_err());
+        let (dashed_line, _) = remote_pane_line(&["git-diff".into(), "HEAD".into()]).expect("dashed git-diff");
+        assert!(dashed_line.contains("'diff'") && dashed_line.contains("--no-ext-diff"));
+        let (custom, _) = remote_pane_line(&["difft".into(), "a b".into()]).expect("non-git tool");
+        assert_eq!(custom, "'difft' 'a b'");
     }
 }

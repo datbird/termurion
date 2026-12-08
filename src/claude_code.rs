@@ -1258,6 +1258,7 @@ pub enum RemoteInstallResult {
     Installed,
     ThisMachine,
     IdentityUnknown,
+    HostNotResponding,
     It2Missing,
     Unreadable,
     Malformed,
@@ -1763,20 +1764,23 @@ impl RemoteHookOpMachine {
     }
 
     pub fn poll_deadline(&mut self, now: std::time::Instant) -> Option<RemoteOpStep> {
-        let expired = match &self.phase {
-            RemoteInstallPhase::CheckingIdentity { deadline }
-            | RemoteInstallPhase::CheckingWrapper { deadline }
+        let (expired, pre_identity) = match &self.phase {
+            RemoteInstallPhase::CheckingIdentity { deadline } => (now >= *deadline, true),
+            RemoteInstallPhase::CheckingWrapper { deadline }
             | RemoteInstallPhase::ResolvingConfigDir { deadline }
             | RemoteInstallPhase::ReadingSettings { deadline, .. }
-            | RemoteInstallPhase::WritingSettings { deadline, .. } => now >= *deadline,
-            RemoteInstallPhase::Done => false,
+            | RemoteInstallPhase::WritingSettings { deadline, .. } => (now >= *deadline, false),
+            RemoteInstallPhase::Done => (false, false),
         };
         if !expired {
             return None;
         }
         self.phase = RemoteInstallPhase::Done;
         Some(match self.kind {
-            RemoteOpKind::Install => RemoteOpStep::InstallDone { result: RemoteInstallResult::IdentityUnknown, config_dir: self.resolved_dir.clone() },
+            RemoteOpKind::Install => RemoteOpStep::InstallDone {
+                result: if pre_identity { RemoteInstallResult::IdentityUnknown } else { RemoteInstallResult::HostNotResponding },
+                config_dir: self.resolved_dir.clone(),
+            },
             RemoteOpKind::Status => RemoteOpStep::StatusDone { status: RemoteHookStatus::Unknown, config_dir: self.resolved_dir.clone() },
         })
     }
@@ -2982,5 +2986,22 @@ mod tests {
         files.token = None;
         assert_eq!(super::remote_uninstall(&mut files, "/home/u/.claude/settings.json", "/home/u", Some("abc")), super::RemoteUninstallResult::HostNotResponding);
         assert!(files.writes.is_empty());
+    }
+
+    #[test]
+    fn remote_hook_op_deadline_distinguishes_identity_and_post_identity_timeouts() {
+        use std::time::Instant;
+        let t0 = Instant::now();
+        let (mut m, _) = super::RemoteHookOpMachine::start(super::RemoteOpKind::Install, 10, "/home/u".into(), "S".into(), t0);
+        assert_eq!(
+            m.poll_deadline(t0 + super::CONFIRMATION_CHECK_DEADLINE),
+            Some(super::RemoteOpStep::InstallDone { result: super::RemoteInstallResult::IdentityUnknown, config_dir: None })
+        );
+        let (mut m2, _) = super::RemoteHookOpMachine::start(super::RemoteOpKind::Install, 20, "/home/u".into(), "S".into(), t0);
+        let _ = m2.on_py(true, "1:other-host-token", Some("our-host-token"), Some("/bin/bash"), None, t0);
+        assert_eq!(
+            m2.poll_deadline(t0 + super::CONFIG_DIR_RESOLVE_DEADLINE),
+            Some(super::RemoteOpStep::InstallDone { result: super::RemoteInstallResult::HostNotResponding, config_dir: None })
+        );
     }
 }

@@ -450,8 +450,7 @@ impl App {
             if !has_state {
                 return Err("Termurion has not finished checking this remote folder yet.".into());
             }
-            let line = tokens.iter().map(|t| crate::ssh_args::quote_posix(t)).collect::<Vec<_>>().join(" ");
-            return Ok((Some(line), Vec::new()));
+            return gs::remote_pane_line(&tokens).map(|(line, env)| (Some(line), env));
         }
         // The worker's verdict for this very folder: a launch never vets or searches on the UI thread.
         let launch = self.workgroups.get(instance).and_then(|i| i.git.as_ref()).and_then(|g| g.launch_for(&dir)).cloned();
@@ -1117,7 +1116,7 @@ mod tests {
     fn remote_diff_and_framing_locality_are_wired() {
         let live = THIS.split("\n#[cfg(test)]").next().unwrap();
         let diff_fn = &live[live.find("pub(super) fn diff_launch_line").unwrap()..live.find("pub(super) fn diff_selected").unwrap()];
-        assert!(diff_fn.contains("workgroup_dir_and_worker(leader)") && diff_fn.contains("quote_posix"));
+        assert!(diff_fn.contains("workgroup_dir_and_worker(leader)") && diff_fn.contains("gs::remote_pane_line(&tokens)"));
 
         let run_any = &live[live.find("pub(super) fn run_anyway_refusal").unwrap()..live.find("pub(super) fn diff_run_anyway").unwrap()];
         assert!(run_any.contains("workgroup_dir_and_worker(inst.leader)"));

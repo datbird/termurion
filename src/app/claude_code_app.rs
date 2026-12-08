@@ -419,11 +419,14 @@ impl App {
     fn start_remote_claude_installs(&mut self) {
         let now = Instant::now();
         for (pane, guid, home, label, shell, shell_version) in self.remote_framing_targets() {
+            if self.claude_remote.ops.iter().any(|o| o.guid == guid && o.machine.kind == cc::RemoteOpKind::Install) {
+                continue;
+            }
             let op_id = self.claude_remote.alloc_op();
             let sentinel = format!("IT2CCDIR{op_id}");
             let (machine, step) = cc::RemoteHookOpMachine::start(cc::RemoteOpKind::Install, op_id, home, sentinel, now);
             self.claude_remote.ops.push(ActiveRemoteOp { pane, guid: guid.clone(), label, shell, shell_version, machine });
-            self.dispatch_remote_op_step(pane, &guid, step);
+            self.dispatch_remote_op_step(pane, &guid, op_id, step);
         }
     }
 
@@ -432,6 +435,9 @@ impl App {
     fn start_remote_claude_uninstalls(&mut self) {
         let now = Instant::now();
         for (pane, guid, home, label, shell, _) in self.remote_framing_targets() {
+            if self.claude_remote.uninstalls.iter().any(|u| u.guid == guid) {
+                continue;
+            }
             let op_id = self.claude_remote.alloc_op();
             let sentinel = format!("IT2CCDIR{op_id}");
             let (machine, step) = cc::RemoteUninstallMachine::start(op_id, home, sentinel, now);
@@ -440,7 +446,7 @@ impl App {
         }
     }
 
-    fn dispatch_remote_op_step(&mut self, pane: PaneId, guid: &str, step: cc::RemoteOpStep) {
+    fn dispatch_remote_op_step(&mut self, pane: PaneId, guid: &str, active_op_id: u64, step: cc::RemoteOpStep) {
         match step {
             cc::RemoteOpStep::RunPy { op_id, statements } => {
                 if let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid)) {
@@ -453,16 +459,16 @@ impl App {
                 }
             }
             cc::RemoteOpStep::InstallDone { result, config_dir } => {
-                self.finish_remote_install(guid, result, config_dir);
+                self.finish_remote_install(guid, active_op_id, result, config_dir);
             }
             cc::RemoteOpStep::StatusDone { status, config_dir } => {
-                self.finish_remote_status(guid, status, config_dir);
+                self.finish_remote_status(guid, active_op_id, status, config_dir);
             }
         }
     }
 
-    fn finish_remote_install(&mut self, guid: &str, result: cc::RemoteInstallResult, config_dir: Option<String>) {
-        let Some(pos) = self.claude_remote.ops.iter().position(|o| o.guid == guid) else { return };
+    fn finish_remote_install(&mut self, guid: &str, op_id: u64, result: cc::RemoteInstallResult, config_dir: Option<String>) {
+        let Some(pos) = self.claude_remote.ops.iter().position(|o| o.guid == guid && o.machine.op_id == op_id) else { return };
         let entry = self.claude_remote.ops.remove(pos);
         if let Some(dir) = config_dir {
             self.claude_remote.config_dirs.insert(guid.to_string(), dir);
@@ -473,6 +479,10 @@ impl App {
                 self.warn_remote_it2_reachability(&entry);
             }
             cc::RemoteInstallResult::ThisMachine => {}
+            cc::RemoteInstallResult::HostNotResponding => {
+                self.banners.set("claude-remote", format!("Could not install Claude Code hooks on {}: the host did not respond in time.", entry.label));
+                self.redraw();
+            }
             cc::RemoteInstallResult::It2Missing => {
                 self.banners.set("claude-remote", format!("Could not install Claude Code hooks on {}: ~/.iterm2/bin/it2 was not found.", entry.label));
                 self.redraw();
@@ -500,8 +510,8 @@ impl App {
         }
     }
 
-    fn finish_remote_status(&mut self, guid: &str, status: cc::RemoteHookStatus, config_dir: Option<String>) {
-        let Some(pos) = self.claude_remote.ops.iter().position(|o| o.guid == guid) else { return };
+    fn finish_remote_status(&mut self, guid: &str, op_id: u64, status: cc::RemoteHookStatus, config_dir: Option<String>) {
+        let Some(pos) = self.claude_remote.ops.iter().position(|o| o.guid == guid && o.machine.op_id == op_id) else { return };
         let entry = self.claude_remote.ops.remove(pos);
         if let Some(dir) = config_dir {
             self.claude_remote.config_dirs.insert(guid.to_string(), dir);
@@ -590,14 +600,17 @@ impl App {
         for (guid, res) in expired {
             self.finish_remote_uninstall(&guid, res);
         }
-        let expired_ops: Vec<(PaneId, String, cc::RemoteOpStep)> = self
+        let expired_ops: Vec<(PaneId, String, u64, cc::RemoteOpStep)> = self
             .claude_remote
             .ops
             .iter_mut()
-            .filter_map(|o| o.machine.poll_deadline(now).map(|step| (o.pane, o.guid.clone(), step)))
+            .filter_map(|o| {
+                let op_id = o.machine.op_id;
+                o.machine.poll_deadline(now).map(|step| (o.pane, o.guid.clone(), op_id, step))
+            })
             .collect();
-        for (pane, guid, step) in expired_ops {
-            self.dispatch_remote_op_step(pane, &guid, step);
+        for (pane, guid, op_id, step) in expired_ops {
+            self.dispatch_remote_op_step(pane, &guid, op_id, step);
         }
     }
 
@@ -616,7 +629,8 @@ impl App {
                     let shell = self.claude_remote.ops[idx].shell.clone();
                     let cached = self.claude_remote.config_dirs.get(&guid).cloned();
                     let step = self.claude_remote.ops[idx].machine.on_py(ok, &output, ours.as_deref(), shell.as_deref(), cached.as_deref(), now);
-                    self.dispatch_remote_op_step(pane, &guid, step);
+                    let next_op_id = self.claude_remote.ops[idx].machine.op_id;
+                    self.dispatch_remote_op_step(pane, &guid, next_op_id, step);
                 }
             }
             crate::ssh_session::RemoteClaudeEvent::CmdDone { guid, op_id, output, status } => {
@@ -625,7 +639,8 @@ impl App {
                     self.dispatch_remote_uninstall_step(pane, &guid, step);
                 } else if let Some(idx) = self.claude_remote.ops.iter().position(|o| o.pane == pane && o.guid == guid && o.machine.op_id == op_id) {
                     let step = self.claude_remote.ops[idx].machine.on_cmd(status, &output, now);
-                    self.dispatch_remote_op_step(pane, &guid, step);
+                    let next_op_id = self.claude_remote.ops[idx].machine.op_id;
+                    self.dispatch_remote_op_step(pane, &guid, next_op_id, step);
                 }
             }
         }
@@ -745,7 +760,7 @@ impl App {
             let sentinel = format!("IT2CCDIR{op_id}");
             let (machine, step) = cc::RemoteHookOpMachine::start(cc::RemoteOpKind::Status, op_id, home, sentinel, now);
             self.claude_remote.ops.push(ActiveRemoteOp { pane, guid: guid.clone(), label, shell, shell_version, machine });
-            self.dispatch_remote_op_step(pane, &guid, step);
+            self.dispatch_remote_op_step(pane, &guid, op_id, step);
         }
     }
 
