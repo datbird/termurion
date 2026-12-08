@@ -1891,6 +1891,7 @@ impl Controller {
             self.uninstall(k, gw);
         }
         self.cwd_gates.clear();
+        self.panes_in_layouts.clear();
         self.windows.clear();
         self.raw.clear();
         self.window_floats.clear();
@@ -4962,5 +4963,7 @@ mod tests {
         r.ctl.note_layout_format(10, "a1b2,80x24,0,0,5", &mut r.gw);
         assert!(r.ctl.pane_is_in_known_layout(5), "pane in a learned (even hidden) window layout belongs to this client");
         assert!(!r.ctl.pane_is_in_known_layout(99), "pane of another session on the same server is not in any learned layout");
+        r.ctl.session_changed(1, "other", &mut r.gw);
+        assert!(!r.ctl.pane_is_in_known_layout(5), "session_changed clears learned layouts from the previous session");
     }
 }

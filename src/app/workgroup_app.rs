@@ -455,6 +455,23 @@ enum Place {
     Tab,
 }
 
+/// Classifies a workgroup leader pane (`WorkgroupPeerStartingDirectory.LeaderKind`).
+pub(super) fn leader_kind_of(
+    leader: Option<&Pane>,
+    framing: bool,
+    gw_local: impl FnOnce(PaneId) -> bool,
+    runs_on_remote_host: bool,
+) -> run::LeaderKind {
+    let gw = leader.and_then(|p| p.tmux_io()).map(|io| io.gateway);
+    let is_tmux_client = gw.is_some();
+    // Non-tmux SSH Integration leaders always belong to their remote host, even in `diff` or
+    // fallback branches where `runs_on_remote_host` is false; outside peers of a remote tmux
+    // server remain `TmuxOtherServer` -> `HomeDirectory`.
+    let has_remote_host = runs_on_remote_host || (!is_tmux_client && framing);
+    let tmux_server_known_to_be_local = gw.is_some_and(gw_local);
+    run::WorkgroupPeerStartingDirectory::leader_kind(has_remote_host, is_tmux_client, tmux_server_known_to_be_local)
+}
+
 impl App {
     /// The instance a session belongs to.
     pub(super) fn workgroup_of(&self, pane: PaneId) -> Option<&Instance> {
@@ -820,8 +837,9 @@ impl App {
         (self.start_object, self.start_from) = (crate::start_dir::Object::Pane, Some(leader));
         let started = if diff {
             let id = self.start_idle_pane(rect, guid.as_deref());
+            let kind = self.workgroup_leader_kind(leader, false);
             if let Some(pid) = id
-                && let Some(dir) = self.workgroup_peer_start_path(leader, false)
+                && let Some(dir) = self.workgroup_peer_start_path(leader, kind)
                 && let Some(p) = self.panes.get_mut(&pid)
             {
                 p.start_dir = Some(dir);
@@ -890,13 +908,14 @@ impl App {
     }
 
     /// Classifies `leader` for `WorkgroupPeerStartingDirectory` (`4178cc858`).
+    /// A non-tmux framing SSH Integration leader stays `SshIntegration` even when the caller
+    /// checks a `diff` or fallback branch (`runs_on_remote_host == false`), while an outside
+    /// peer of a remote tmux pane stays `TmuxOtherServer` -> `HomeDirectory`.
     pub(super) fn workgroup_leader_kind(&self, leader: PaneId, runs_on_remote_host: bool) -> run::LeaderKind {
-        let gw = self.panes.get(&leader).and_then(|p| p.tmux_io()).map(|io| io.gateway);
-        let is_tmux_client = gw.is_some();
-        let tmux_server_known_to_be_local = gw
-            .and_then(|g| self.tmux.get(&g))
-            .is_some_and(|t| t.hs.server_pid.is_some() && t.ctl.server_local);
-        run::WorkgroupPeerStartingDirectory::leader_kind(runs_on_remote_host, is_tmux_client, tmux_server_known_to_be_local)
+        let pane = self.panes.get(&leader);
+        let framing = self.pane_has_framing_conductor(leader);
+        let gw_local = |gw: PaneId| self.tmux.get(&gw).is_some_and(|t| t.hs.server_pid.is_some() && t.ctl.server_local);
+        leader_kind_of(pane, framing, gw_local, runs_on_remote_host)
     }
 
     fn workgroup_leader_local_dir(&self, leader: PaneId, kind: run::LeaderKind) -> Option<PathBuf> {
@@ -923,8 +942,7 @@ impl App {
         }
     }
 
-    fn workgroup_peer_start_path(&self, leader: PaneId, runs_on_remote_host: bool) -> Option<PathBuf> {
-        let kind = self.workgroup_leader_kind(leader, runs_on_remote_host);
+    fn workgroup_peer_start_path(&self, leader: PaneId, kind: run::LeaderKind) -> Option<PathBuf> {
         let choice = run::WorkgroupPeerStartingDirectory::for_leader(kind);
         let home = crate::profile::home();
         let probe = |d: &std::path::Path| crate::start_dir::probe_ok(d, &|p| crate::localfs::is_local_dir(p));
@@ -936,10 +954,20 @@ impl App {
         match run::WorkgroupPeerStartingDirectory::for_leader(kind) {
             run::WorkgroupPeerStartingDirectory::LeadersDirectoryOnHost => None,
             run::WorkgroupPeerStartingDirectory::HomeDirectory => Some(crate::arrangement::Folder::Home),
-            run::WorkgroupPeerStartingDirectory::LeadersCurrentDirectory => Some(match self.workgroup_peer_start_path(leader, false) {
-                Some(d) => crate::arrangement::Folder::Forced(d.to_string_lossy().into_owned()),
-                None => crate::arrangement::Folder::Home,
-            }),
+            run::WorkgroupPeerStartingDirectory::LeadersCurrentDirectory => {
+                let home = crate::profile::home();
+                let probe = |d: &std::path::Path| crate::start_dir::probe_ok(d, &|p| crate::localfs::is_local_dir(p));
+                let resolved = crate::start_dir::workgroup_peer_dir(
+                    run::WorkgroupPeerStartingDirectory::LeadersCurrentDirectory,
+                    || self.workgroup_leader_local_dir(leader, kind),
+                    &home,
+                    &probe,
+                );
+                Some(match resolved {
+                    Some(d) => crate::arrangement::Folder::Forced(d.to_string_lossy().into_owned()),
+                    None => crate::arrangement::Folder::Home,
+                })
+            }
         }
     }
 
@@ -3101,12 +3129,49 @@ mod tests {
 
     #[test]
     fn workgroup_peer_starting_directory_is_wired_by_leader_kind() {
+        use crate::workgroup_run::{LeaderKind, WorkgroupPeerStartingDirectory};
+
+        let local_shell = Pane::idle(1, 80, 24);
+        let local_tmux = Pane::tmux(2, 10, 0, 80, 24);
+        let remote_tmux = Pane::tmux(3, 20, 0, 80, 24);
+        let mut ssh_leader = Pane::idle(4, 80, 24);
+        let mut cond = crate::conductor::Conductor::new(crate::conductor::Setup::default(), None, "P");
+        cond.framed_pid = Some(100);
+        ssh_leader.conductor = Some(Box::new(cond));
+
+        let gw_local = |gw: PaneId| gw == 10;
+
+        // 1. Local shell -> LocalShell -> LeadersCurrentDirectory.
+        assert_eq!(super::leader_kind_of(Some(&local_shell), false, gw_local, false), LeaderKind::LocalShell);
+
+        // 2. Non-tmux SSH Integration leader -> SshIntegration even when runs_on_remote_host == false
+        //    (e.g. diff / fallback branch in spawn_member).
+        assert_eq!(super::leader_kind_of(Some(&ssh_leader), true, gw_local, false), LeaderKind::SshIntegration);
+        assert_eq!(super::leader_kind_of(Some(&ssh_leader), true, gw_local, true), LeaderKind::SshIntegration);
+        assert_eq!(
+            WorkgroupPeerStartingDirectory::for_leader(LeaderKind::SshIntegration),
+            WorkgroupPeerStartingDirectory::LeadersDirectoryOnHost
+        );
+
+        // 3. Local tmux server -> TmuxLocalServer -> LeadersCurrentDirectory.
+        assert_eq!(super::leader_kind_of(Some(&local_tmux), false, gw_local, false), LeaderKind::TmuxLocalServer);
+
+        // 4. Remote tmux server (including over SSH Integration) -> TmuxOtherServer for outside
+        //    peers (`runs_on_remote_host == false`) -> HomeDirectory, and SshIntegration for remote
+        //    host peers (`runs_on_remote_host == true`).
+        assert_eq!(super::leader_kind_of(Some(&remote_tmux), false, gw_local, false), LeaderKind::TmuxOtherServer);
+        assert_eq!(super::leader_kind_of(Some(&remote_tmux), true, gw_local, false), LeaderKind::TmuxOtherServer);
+        assert_eq!(
+            WorkgroupPeerStartingDirectory::for_leader(LeaderKind::TmuxOtherServer),
+            WorkgroupPeerStartingDirectory::HomeDirectory
+        );
+        assert_eq!(super::leader_kind_of(Some(&remote_tmux), true, gw_local, true), LeaderKind::SshIntegration);
+
         let src = include_str!("workgroup_app.rs").split("#[cfg(test)]").next().unwrap();
         let spawn_fn = &src[src.find("fn spawn_member(").unwrap()..src.find("pub(super) fn workgroup_leader_kind(").unwrap()];
         assert!(spawn_fn.contains("workgroup_peer_start_folder(leader, false)"));
         assert!(spawn_fn.contains("workgroup_peer_start_folder(leader, true)"));
-        assert!(spawn_fn.contains("workgroup_peer_start_path(leader, false)"));
-        assert!(src.contains("crate::arrangement::Folder::Home"));
+        assert!(spawn_fn.contains("workgroup_peer_start_path(leader, kind)"));
         let mod_rs = include_str!("mod.rs");
         assert!(mod_rs.contains("Some(crate::arrangement::Folder::Home) => (profile::home(), None)"));
     }

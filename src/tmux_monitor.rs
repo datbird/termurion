@@ -44,7 +44,7 @@ pub struct Monitor {
     /// tmux answered the subscription; `valid`: it took it.
     initialized: bool,
     valid: bool,
-    /// A poll waits for its reply. A poll that failed leaves it set (iTerm2's didFetch).
+    /// A poll waits for its reply (cleared on both success and error, `de6d8f5ce`).
     outstanding: bool,
     pub value: Option<String>,
     /// Polls on a timer (before 3.2 only): the interval and the next time.

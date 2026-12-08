@@ -368,17 +368,12 @@ impl App {
                             }
                         if ask == tmux_handshake::Ask::ServerPid {
                             // iTerm2's didLoadServerPID: a server whose process is here is local,
-                            // including over a vouched local SSH Integration connection (e.g.
-                            // it2ssh 127.0.0.1, 5e01d4fae).
+                            // including over a single-hop vouched loopback SSH Integration
+                            // connection (e.g. it2ssh 127.0.0.1, 5e01d4fae).
                             let shell = self.panes.get(&pane).and_then(|p| p.shell_pid());
-                            let local_ssh = self
-                                .panes
-                                .get(&pane)
-                                .and_then(|p| p.conductor.as_deref())
-                                .and_then(|c| c.innermost_framing())
-                                .is_some_and(|c| c.setup.local_origin);
+                            let local_ssh = pane_is_vouched_local_loopback(self.panes.get(&pane));
                             let Some(t) = self.tmux.get_mut(&pane) else { return };
-                            let local = t.hs.server_local_with(local_ssh, &tmux_handshake::process_name, &|| tmux_handshake::client_job(shell));
+                            let local = tmux_server_is_local(local_ssh, &t.hs, &tmux_handshake::process_name, &|| tmux_handshake::client_job(shell));
                             t.ctl.set_server_local(local, &mut t.gw);
                         }
                         if ask == tmux_handshake::Ask::SetTitles {
@@ -1135,6 +1130,26 @@ mod tests {
     }
 }
 
+/// Whether `pane`'s innermost framing conductor is a single-hop local-origin SSH Integration
+/// connection targeting loopback (`127.0.0.1`, `::1`, or `localhost`), never a remote host.
+pub(super) fn pane_is_vouched_local_loopback(pane: Option<&Pane>) -> bool {
+    pane.and_then(|p| p.conductor.as_deref())
+        .and_then(|c| c.innermost_framing())
+        .is_some_and(tmux_handshake::is_vouched_local_loopback)
+}
+
+/// Whether the tmux server on `hs` runs on this computer, allowing a vouched loopback SSH
+/// Integration connection while keeping non-loopback `it2ssh <remote-host>` connections gated
+/// by `client_job`.
+pub(super) fn tmux_server_is_local(
+    local_ssh: bool,
+    hs: &tmux_handshake::Handshake,
+    name_of: &dyn Fn(u32) -> Option<String>,
+    client_job: &dyn Fn() -> Option<String>,
+) -> bool {
+    hs.server_local_with(local_ssh, name_of, client_job)
+}
+
 /// Whether a tmux event can change something a menu shows (not pane bytes or printed text).
 fn event_moves_menus(e: &Event) -> bool {
     use crate::tmux_proto::Note;
@@ -1152,5 +1167,44 @@ mod menu_event_tests {
         assert!(!event_moves_menus(&Event::Note(Note::Output { pane: 1, data: vec![b'a'] })));
         assert!(event_moves_menus(&Event::Note(Note::WindowAdd(2))));
         assert!(event_moves_menus(&Event::Exit));
+    }
+
+    #[test]
+    fn remote_it2ssh_with_colliding_local_tmux_pid_stays_not_local() {
+        let mut g = crate::tmux_gateway::Gateway::new("\r");
+        let mut hs = tmux_handshake::Handshake::default();
+        hs.reply(tmux_handshake::Ask::ServerPid, Some("4242"), &mut g);
+
+        let mk_ssh_pane = |sshargs: &str, local_origin: bool| {
+            let mut p = Pane::idle(1, 80, 24);
+            let setup = crate::conductor::Setup {
+                sshargs: sshargs.into(),
+                bool_args: "46AaCf".into(),
+                parsed: crate::ssh_args::parse(sshargs, "46AaCf", &crate::ssh_args::NoConfig),
+                local_origin,
+                ..crate::conductor::Setup::default()
+            };
+            let mut c = crate::conductor::Conductor::new(setup, None, "P");
+            c.framed_pid = Some(100);
+            p.conductor = Some(Box::new(c));
+            p
+        };
+
+        let tmux_proc = |pid: u32| (pid == 4242).then(|| "tmux".to_string());
+        let ssh_job = || Some("ssh".to_string());
+
+        // Remote host started from this Termurion (local_origin == true, non-loopback target):
+        // even if local pid 4242 happens to be tmux, server_local MUST stay false on Unix.
+        let remote_pane = mk_ssh_pane("prod.example", true);
+        assert!(!pane_is_vouched_local_loopback(Some(&remote_pane)));
+        assert!(
+            !hs.server_local_on_for_test(false, pane_is_vouched_local_loopback(Some(&remote_pane)), &tmux_proc, &ssh_job),
+            "remote it2ssh must never treat a colliding local tmux PID as a local server"
+        );
+
+        // Loopback it2ssh (127.0.0.1, local_origin == true, single hop) recognizes local tmux.
+        let local_pane = mk_ssh_pane("127.0.0.1", true);
+        assert!(pane_is_vouched_local_loopback(Some(&local_pane)));
+        assert!(hs.server_local_on_for_test(false, pane_is_vouched_local_loopback(Some(&local_pane)), &tmux_proc, &ssh_job));
     }
 }

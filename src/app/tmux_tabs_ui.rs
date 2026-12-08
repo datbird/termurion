@@ -120,21 +120,13 @@ impl App {
                 }
                 // A local server's pane process: the job watcher reads its tree.
                 Action::PanePid { pane, pid } => {
-                    if pid == 0 || !self.tmux.get(&gw).is_some_and(|t| t.ctl.server_local) {
-                        continue;
-                    }
+                    let gw_local = self.tmux.get(&gw).is_some_and(|t| t.ctl.server_local);
                     let Some(id) = self.tmux.get(&gw).and_then(|t| t.panes.get(&pane)).map(|(id, _)| *id) else { continue };
-                    if !self.panes.get(&id).is_some_and(|p| p.exited.is_none() && p.tmux_io().is_some_and(|io| !io.has_ended())) {
-                        continue;
-                    }
-                    if let Some(io) = self.panes.get(&id).and_then(|p| p.tmux_io()) {
-                        io.local_pid.set(Some(pid));
-                        if let Some(old) = self.tmux_pids.insert(id, pid).filter(|old| *old != pid) {
-                            self.jobs.forget(old);
-                        }
-                        self.jobs.watch(pid);
-                    }
-                    if self.focused_id() == Some(id) && self.belt.visible && self.tool_area(crate::toolbelt::ToolId::Jobs).is_some() {
+                    if record_tmux_pane_pid(gw_local, self.panes.get(&id), id, pid, &mut self.tmux_pids, &self.jobs)
+                        && self.focused_id() == Some(id)
+                        && self.belt.visible
+                        && self.tool_area(crate::toolbelt::ToolId::Jobs).is_some()
+                    {
                         self.jobs_want(true);
                         self.tools_changed();
                         self.redraw();
@@ -1891,13 +1883,10 @@ impl App {
     /// The job watcher lets go of the process of every local tmux pane that is gone (its pid may
     /// be a stranger's next).
     pub(super) fn tmux_forget_pids(&mut self) {
-        let gone: Vec<(PaneId, u32)> = self.tmux_pids.iter().filter(|(id, pid)| self.panes.get(id).and_then(|p| p.tmux_local_pid()) != Some(**pid)).map(|(id, pid)| (*id, *pid)).collect();
-        let any = !gone.is_empty();
-        for (id, pid) in gone {
-            self.tmux_pids.remove(&id);
-            self.jobs.forget(pid);
-        }
-        if any && self.belt.visible && self.tool_area(crate::toolbelt::ToolId::Jobs).is_some() {
+        if forget_gone_tmux_pids(&self.panes, &mut self.tmux_pids, &self.jobs)
+            && self.belt.visible
+            && self.tool_area(crate::toolbelt::ToolId::Jobs).is_some()
+        {
             self.jobs_want(true);
             self.tools_changed();
         }
@@ -1911,6 +1900,52 @@ impl App {
             }
         }
     }
+}
+
+/// Registers `pid` for a live local tmux pane (`id`) in `tmux_pids` and `jobs`, forgetting any
+/// previous pid for `id` and refusing remote gateways or pid `0`.
+pub(super) fn record_tmux_pane_pid(
+    gw_local: bool,
+    pane: Option<&Pane>,
+    id: PaneId,
+    pid: u32,
+    tmux_pids: &mut HashMap<PaneId, u32>,
+    jobs: &crate::jobwatch::JobWatch,
+) -> bool {
+    if pid == 0 || !gw_local {
+        return false;
+    }
+    let Some(p) = pane.filter(|p| p.exited.is_none()) else {
+        return false;
+    };
+    let Some(io) = p.tmux_io().filter(|io| !io.has_ended()) else {
+        return false;
+    };
+    io.local_pid.set(Some(pid));
+    if let Some(old) = tmux_pids.insert(id, pid).filter(|old| *old != pid) {
+        jobs.forget(old);
+    }
+    jobs.watch(pid);
+    true
+}
+
+/// Forgets every entry in `tmux_pids` whose pane has exited, detached, or changed pid.
+pub(super) fn forget_gone_tmux_pids(
+    panes: &HashMap<PaneId, Pane>,
+    tmux_pids: &mut HashMap<PaneId, u32>,
+    jobs: &crate::jobwatch::JobWatch,
+) -> bool {
+    let gone: Vec<(PaneId, u32)> = tmux_pids
+        .iter()
+        .filter(|(id, pid)| panes.get(id).and_then(|p| p.tmux_local_pid()) != Some(**pid))
+        .map(|(id, pid)| (*id, *pid))
+        .collect();
+    let any = !gone.is_empty();
+    for (id, pid) in gone {
+        tmux_pids.remove(&id);
+        jobs.forget(pid);
+    }
+    any
 }
 
 /// "Kill tmux window, terminating its jobs, or hide it?" for tmux window `window` of gateway

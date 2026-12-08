@@ -1426,13 +1426,47 @@ impl App {
     }
 }
 
+/// Root pid shown by Toolbelt > Jobs for `pane`: local PTY shell or local tmux pane pid.
+pub(super) fn jobs_shell_of(pane: Option<&Pane>) -> Option<u32> {
+    pane.and_then(|p| p.shell_pid().or_else(|| p.tmux_local_pid()))
+}
+
+/// Updates `jobs_wanted` and `jobs_wanting` for window `w` (`shell` when visible, else `None`),
+/// leaving `jobs` untouched when unchanged (`951bb2f5c`).
+pub(super) fn sync_jobs_wanted(
+    w: WindowId,
+    shell: Option<u32>,
+    jobs_wanted: &mut HashMap<WindowId, u32>,
+    jobs_wanting: &mut HashSet<u32>,
+    jobs: &crate::jobwatch::JobWatch,
+) {
+    let changed = match shell {
+        Some(s) => jobs_wanted.insert(w, s) != Some(s),
+        None => jobs_wanted.remove(&w).is_some(),
+    };
+    if changed {
+        sync_tree_wants_map(jobs_wanted, jobs_wanting, jobs);
+    }
+}
+
+fn sync_tree_wants_map(jobs_wanted: &HashMap<WindowId, u32>, jobs_wanting: &mut HashSet<u32>, jobs: &crate::jobwatch::JobWatch) {
+    let want: HashSet<u32> = jobs_wanted.values().copied().collect();
+    for s in want.difference(jobs_wanting) {
+        jobs.set_tree_wanted(*s, true);
+    }
+    for s in jobs_wanting.difference(&want) {
+        jobs.set_tree_wanted(*s, false);
+    }
+    *jobs_wanting = want;
+}
+
 impl App {
     // ---- Jobs (`JT`, `ToolJobs.m`) ----
 
     /// The shell Jobs is rooted at: the focused session's, or its local tmux pane's process
     /// (`ToolJobs.m:101-104`, iTerm2 `5e01d4fae`).
     fn jobs_shell(&self) -> Option<u32> {
-        self.focused_id().and_then(|id| self.panes.get(&id)).and_then(|p| p.shell_pid().or_else(|| p.tmux_local_pid()))
+        jobs_shell_of(self.focused_id().and_then(|id| self.panes.get(&id)))
     }
 
     /// What Jobs shows: the watcher's last tree of the focused session's shell.
@@ -1458,24 +1492,7 @@ impl App {
     pub(super) fn jobs_want(&mut self, showing: bool) {
         let Some(w) = self.current_window() else { return };
         let shell = if showing { self.jobs_shell() } else { None };
-        let changed = match shell {
-            Some(s) => self.jobs_wanted.insert(w, s) != Some(s),
-            None => self.jobs_wanted.remove(&w).is_some(),
-        };
-        if changed {
-            self.sync_tree_wants();
-        }
-    }
-
-    fn sync_tree_wants(&mut self) {
-        let want: HashSet<u32> = self.jobs_wanted.values().copied().collect();
-        for s in want.difference(&self.jobs_wanting) {
-            self.jobs.set_tree_wanted(*s, true);
-        }
-        for s in self.jobs_wanting.difference(&want) {
-            self.jobs.set_tree_wanted(*s, false);
-        }
-        self.jobs_wanting = want;
+        sync_jobs_wanted(w, shell, &mut self.jobs_wanted, &mut self.jobs_wanting, &self.jobs);
     }
 
     /// Jobs' tick: the trees the watcher keeps follow the windows that show Jobs, a changed
@@ -1486,7 +1503,7 @@ impl App {
         let before = self.jobs_wanted.len();
         self.jobs_wanted.retain(|w, _| live.contains(w));
         if self.jobs_wanted.len() != before {
-            self.sync_tree_wants();
+            sync_tree_wants_map(&self.jobs_wanted, &mut self.jobs_wanting, &self.jobs);
         }
         // Re-check the focused pane's root pid before refreshing (`951bb2f5c`): a local tmux
         // pane can receive its pid after Toolbelt Jobs was drawn, and setting an unchanged pid

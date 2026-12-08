@@ -199,6 +199,26 @@ pub fn process_name(pid: u32) -> Option<String> {
     crate::platform::proc::process_name(pid)
 }
 
+/// Whether `c` is a single-hop local-origin SSH Integration connection targeting loopback
+/// (`127.0.0.1`, `::1`, or `localhost` from the local SSH invocation / local `ssh_config`
+/// resolution, never remote-supplied hostnames and never `-J` proxy jumps).
+pub fn is_vouched_local_loopback(c: &crate::conductor::Conductor) -> bool {
+    if c.parent.is_some() || !c.setup.local_origin {
+        return false;
+    }
+    let words = crate::ssh_args::shell_words(&c.setup.sshargs);
+    if words.iter().any(|w| w == "-J" || w.starts_with("-J")) {
+        return false;
+    }
+    let target = if !c.setup.parsed.hostname.is_empty() {
+        c.setup.parsed.hostname.as_str()
+    } else {
+        c.setup.parsed.host.as_str()
+    };
+    let host = target.trim().trim_start_matches('[').trim_end_matches(']');
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
 impl Handshake {
     /// The server is local (see `server_is_local`); `name_of` reads a local process's file name and
     /// `client_job` the name of the gateway pane's foreground job.
@@ -222,6 +242,17 @@ impl Handshake {
             return false;
         }
         windows || self.psmux || local_ssh || client_job().as_deref().is_some_and(|j| server_is_local(true, Some(1), Some(j)))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn server_local_on_for_test(
+        &self,
+        windows: bool,
+        local_ssh: bool,
+        name_of: &dyn Fn(u32) -> Option<String>,
+        client_job: &dyn Fn() -> Option<String>,
+    ) -> bool {
+        self.server_local_on(windows, local_ssh, name_of, client_job)
     }
 
     /// The kick-off, in iTerm2's order; the phony command must be first.
@@ -540,11 +571,38 @@ mod tests {
         // Unix: the pid names a local tmux and the pane's job is a local tmux client.
         assert!(h.server_local_on(false, false, &tmux, &|| Some("tmux".into())));
         assert!(!h.server_local_on(false, false, &|_| Some("bash".into()), &|| Some("tmux".into())));
-        // Over plain ssh the pane's job is ssh, even when the remote pid names a local tmux;
-        // a vouched local SSH Integration connection (it2ssh 127.0.0.1) is local.
+        // Over plain ssh or a non-loopback SSH Integration target, the pane's job is ssh even when
+        // the remote pid matches a local tmux; only a vouched single-hop loopback connection is local.
         assert!(!h.server_local_on(false, false, &tmux, &|| Some("ssh".into())), "a remote server whose pid matches a local tmux");
         assert!(h.server_local_on(false, true, &tmux, &|| Some("ssh".into())), "it2ssh 127.0.0.1 with local tmux server");
         assert!(!h.server_local_on(false, false, &tmux, &|| None), "no job known");
+
+        let mk_cond = |sshargs: &str, local_origin: bool, parent: Option<Box<crate::conductor::Conductor>>| {
+            let setup = crate::conductor::Setup {
+                sshargs: sshargs.into(),
+                bool_args: "46AaCf".into(),
+                parsed: crate::ssh_args::parse(sshargs, "46AaCf", &crate::ssh_args::NoConfig),
+                local_origin,
+                ..crate::conductor::Setup::default()
+            };
+            crate::conductor::Conductor::new(setup, parent, "P")
+        };
+        let remote_hop = mk_cond("remote.example", true, None);
+        assert!(!is_vouched_local_loopback(&remote_hop), "it2ssh <remote-host> with local_origin must NOT bypass client_job");
+        assert!(!h.server_local_on(false, is_vouched_local_loopback(&remote_hop), &tmux, &|| Some("ssh".into())));
+        let loopback_ip = mk_cond("127.0.0.1", true, None);
+        assert!(is_vouched_local_loopback(&loopback_ip));
+        assert!(h.server_local_on(false, is_vouched_local_loopback(&loopback_ip), &tmux, &|| Some("ssh".into())));
+        let loopback_name = mk_cond("localhost", true, None);
+        assert!(is_vouched_local_loopback(&loopback_name));
+        let loopback_v6 = mk_cond("::1", true, None);
+        assert!(is_vouched_local_loopback(&loopback_v6));
+        let unvouched = mk_cond("127.0.0.1", false, None);
+        assert!(!is_vouched_local_loopback(&unvouched));
+        let multi_hop = mk_cond("127.0.0.1", true, Some(Box::new(mk_cond("bastion", true, None))));
+        assert!(!is_vouched_local_loopback(&multi_hop), "multi-hop jump to 127.0.0.1 is on the bastion, not here");
+        let proxy_jump = mk_cond("-J bastion 127.0.0.1", true, None);
+        assert!(!is_vouched_local_loopback(&proxy_jump), "-J targets remote loopback");
         // Windows keeps the psmux rule: a non-psmux server is never local, the job is not asked.
         assert!(!h.server_local_on(true, false, &tmux, &|| Some("tmux".into())));
         let mut ps = Handshake::default();

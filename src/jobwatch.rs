@@ -444,6 +444,16 @@ impl JobWatch {
     pub fn error(&self) -> Option<String> {
         self.lock().error.clone()
     }
+
+    #[cfg(test)]
+    pub(crate) fn is_watching(&self, shell: u32) -> bool {
+        self.lock().roots.contains(&shell)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wants_tree(&self, shell: u32) -> bool {
+        self.lock().trees_wanted.contains(&shell)
+    }
 }
 
 /// Whether `root` or any descendant within depth 6 is a live `ssh` or `it2ssh` client.
