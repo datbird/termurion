@@ -270,10 +270,10 @@ mod tests {
         let want = [
             "Bell sound is", "Bonjour discovery is", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is",
             "Finding the process on a connection is",
-            "Finding the process on a port is", "HDR cursor is", "HDR text is", "Installing Python for scripts is",
-            "Notifications are", "Password manager is", "Printing is", "Python API scripts are",
+            "Finding the process on a port is", "HDR cursor is", "HDR text is",
+            "Notifications are", "Password manager is", "Printing is",
             "Running a command line is", "The automation API is", "The color dialog is",
-            "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "Verifying a signed script archive is", "Virtual desktops are", "X is",
+            "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "Virtual desktops are", "X is",
         ];
         fn walk(dir: &std::path::Path, out: &mut Vec<String>) {
             for e in std::fs::read_dir(dir).unwrap().flatten() {
@@ -297,9 +297,8 @@ mod tests {
             }
         }
         assert_eq!(found, want.iter().map(|s| s.to_string()).collect(), "an Unsupported text changed; check its verb");
-        // The two the old guess got wrong, word for word.
+        // Singular feature ending in "s" that the old guess got wrong, word for word.
         assert_eq!(Unsupported { feature: "Checking for updates", plural: false }.to_string(), format!("Checking for updates is not available on {OS_NAME} yet"));
-        assert_eq!(Unsupported { feature: "Installing Python for scripts", plural: false }.to_string(), format!("Installing Python for scripts is not available on {OS_NAME} yet"));
     }
 
     #[test]

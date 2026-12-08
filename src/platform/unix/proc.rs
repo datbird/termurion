@@ -210,54 +210,307 @@ pub fn debug_line(text: &str) {
     eprintln!("{}", text.trim_end_matches('\n'));
 }
 
-/// The exit code a stopped script reports on Windows (`STATUS_CONTROL_C_EXIT`).
+/// The exit code a stopped script reports (`STATUS_CONTROL_C_EXIT`, matching `script_launch::exit_text`).
 pub const KILLED_CODE: u32 = 0xC000_013A;
 
-/// A launched script's process. None starts on Unix yet, so none exists to call these on.
-pub struct ScriptProcess {
-    pub decoder: crate::script_launch::Decoder,
-    pub cookie: String,
-    never: std::convert::Infallible,
+const SCRIPT_LOST: u32 = u32::MAX;
+const SCRIPT_QUEUED_CHUNKS: usize = 16;
+const SCRIPT_CHUNK: usize = 8192;
+const KILL_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
+const KILL_POLL: std::time::Duration = std::time::Duration::from_millis(5);
+
+enum ScriptMsg {
+    Output(Vec<u8>),
+    Exit(u32),
 }
 
-impl ScriptProcess {
-    pub fn start(_program: &std::path::Path, _args: &[String], _env: &[(String, String)], _cwd: Option<&std::path::Path>, _notify: crate::platform::pty::Notify) -> Result<ScriptProcess, String> {
-        Err(Unsupported { feature: "Python API scripts", plural: true }.into())
-    }
+enum LeaderWait {
+    Running,
+    Exited(u32),
+    Lost,
+}
 
-    pub fn pid(&self) -> u32 {
-        match self.never {}
-    }
-
-    pub fn take_output(&mut self, _cap: usize) -> Vec<u8> {
-        match self.never {}
-    }
-
-    pub fn exit_code(&mut self) -> Option<u32> {
-        match self.never {}
-    }
-
-    pub fn terminate(&mut self) {
-        match self.never {}
-    }
-
-    pub fn active_processes(&self) -> u32 {
-        match self.never {}
-    }
-
-    pub(crate) fn into_job(self) -> KillJob {
-        match self.never {}
+/// Checks or waits on `pid` with `WNOWAIT` so the zombie stays unreaped and its PGID cannot be
+/// reused before `kill(-pgid, ...)`.
+fn wait_leader_nowait(pid: libc::pid_t, flags: libc::c_int) -> LeaderWait {
+    loop {
+        // SAFETY: `siginfo_t` is zero-initialized and populated by `waitid` on success.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        let r = unsafe { libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, flags) };
+        if r == 0 {
+            if info.si_signo == 0 {
+                return LeaderWait::Running;
+            }
+            let code = if info.si_code == libc::CLD_EXITED {
+                // SAFETY: `si_status()` is valid when `si_code == CLD_EXITED`.
+                unsafe { info.si_status() as u32 }
+            } else {
+                KILLED_CODE
+            };
+            return LeaderWait::Exited(code);
+        }
+        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return LeaderWait::Lost;
     }
 }
 
-/// The job a script's processes run in (Windows' Job Object). None exists on Unix.
+struct KillJobInner {
+    pgid: libc::pid_t,
+    /// Unreaped leader `Child`; kept alive until `wait_reap` / `Drop` so `pgid` stays pinned.
+    child: std::sync::Mutex<Option<std::process::Child>>,
+}
+
+/// Process group owned by a launched script or provisioning step; tears down the group on
+/// `terminate` or `Drop` and always reaps its leader process.
 pub(crate) struct KillJob {
-    never: std::convert::Infallible,
+    inner: Arc<KillJobInner>,
 }
 
 impl KillJob {
+    pub(crate) fn from_child(pgid: libc::pid_t, child: std::process::Child) -> KillJob {
+        KillJob { inner: Arc::new(KillJobInner { pgid, child: std::sync::Mutex::new(Some(child)) }) }
+    }
+
+    /// Checks whether the leader exited without reaping it (keeps PGID pinned).
+    pub(crate) fn try_wait_leader(&self) -> Option<u32> {
+        let has_child = self.inner.child.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if !has_child {
+            return Some(SCRIPT_LOST);
+        }
+        match wait_leader_nowait(self.inner.pgid, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT) {
+            LeaderWait::Running => None,
+            LeaderWait::Exited(code) => Some(code),
+            LeaderWait::Lost => Some(SCRIPT_LOST),
+        }
+    }
+
+    /// Reaps the leader process once it is done (after `terminate`).
+    pub(crate) fn wait_reap(&mut self) -> Option<std::process::ExitStatus> {
+        let child = self.inner.child.lock().unwrap_or_else(|e| e.into_inner()).take()?;
+        let mut child = child;
+        child.wait().ok()
+    }
+
+    fn leader_alive(&self) -> bool {
+        matches!(wait_leader_nowait(self.inner.pgid, libc::WEXITED | libc::WNOHANG | libc::WNOWAIT), LeaderWait::Running)
+    }
+
+    /// Ends every process in the job's process group (`SIGTERM`, brief grace, then `SIGKILL`).
+    pub(crate) fn terminate(&self) {
+        self.terminate_with(KILLED_CODE);
+    }
+
+    /// Ends every process in the job's process group (`SIGTERM`, brief grace, then `SIGKILL`).
+    pub(crate) fn terminate_with(&self, _code: u32) {
+        let has_child = self.inner.child.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if !has_child {
+            return;
+        }
+        if !self.leader_alive() && self.active_processes() == 0 {
+            return;
+        }
+        let pg = self.inner.pgid;
+        // SAFETY: `child` is still unreaped in `self.inner.child`, so `pg` cannot be reused.
+        unsafe { libc::kill(-pg, libc::SIGTERM) };
+        let deadline = std::time::Instant::now() + KILL_GRACE;
+        while std::time::Instant::now() < deadline {
+            if !self.leader_alive() && self.active_processes() == 0 {
+                return;
+            }
+            std::thread::sleep(KILL_POLL);
+        }
+        // SAFETY: `child` is still unreaped in `self.inner.child`, so `pg` cannot be reused.
+        unsafe { libc::kill(-pg, libc::SIGKILL) };
+        let post = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        while std::time::Instant::now() < post {
+            if !self.leader_alive() && self.active_processes() == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    /// How many live processes belong to this process group; `u32::MAX` if the process table
+    /// cannot be read.
     pub(crate) fn active_processes(&self) -> u32 {
-        match self.never {}
+        let has_child = self.inner.child.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if !has_child {
+            return 0;
+        }
+        let Ok(all) = rows() else { return u32::MAX };
+        let pg = self.inner.pgid;
+        let leader_done = !self.leader_alive();
+        let mut count = 0u32;
+        for r in all {
+            if leader_done && r.pid == pg as u32 {
+                continue;
+            }
+            let Ok(pid) = libc::pid_t::try_from(r.pid) else { continue };
+            // SAFETY: `getpgid` only reads process group metadata for `pid`.
+            if unsafe { libc::getpgid(pid) } == pg {
+                count = count.saturating_add(1);
+            }
+        }
+        count
+    }
+}
+
+impl Drop for KillJob {
+    fn drop(&mut self) {
+        let has_child = self.inner.child.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        if !has_child {
+            return;
+        }
+        if self.leader_alive() || self.active_processes() > 0 {
+            self.terminate();
+        }
+        let _ = self.wait_reap();
+    }
+}
+
+/// A launched script's process: stdin null, combined stdout+stderr pipe, bounded output queue,
+/// and process-group teardown via `KillJob`.
+pub struct ScriptProcess {
+    pid: u32,
+    job: KillJob,
+    rx: std::sync::mpsc::Receiver<ScriptMsg>,
+    stash: std::collections::VecDeque<Vec<u8>>,
+    exit: Option<u32>,
+    woken: Arc<AtomicBool>,
+    notify: crate::platform::pty::Notify,
+    pub decoder: crate::script_launch::Decoder,
+    pub cookie: String,
+}
+
+impl ScriptProcess {
+    pub fn start(program: &std::path::Path, args: &[String], env: &[(String, String)], cwd: Option<&std::path::Path>, notify: crate::platform::pty::Notify) -> Result<ScriptProcess, String> {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let (mut reader, writer) = std::io::pipe().map_err(|e| e.to_string())?;
+        let err_writer = writer.try_clone().map_err(|e| e.to_string())?;
+        let mut cmd = Command::new(program);
+        cmd.args(args)
+            .env_clear()
+            .envs(env.iter().map(|(k, v)| (k, v)))
+            .stdin(Stdio::null())
+            .stdout(writer)
+            .stderr(err_writer)
+            .process_group(0);
+        if let Some(dir) = cwd {
+            let dir = crate::localfs::LocalPath::judge(dir).ok_or_else(|| crate::localfs::refused().to_string())?;
+            crate::localfs::set_cwd(&mut cmd, &dir);
+        }
+        let spawned = super::pty::spawn_gated(|| cmd.spawn());
+        drop(cmd);
+        let mut child = spawned.map_err(|e| e.to_string())?;
+        let pid = child.id();
+        let pgid = match kernel_pid(pid) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+        let job = KillJob::from_child(pgid, child);
+        let (tx, rx) = std::sync::mpsc::sync_channel(SCRIPT_QUEUED_CHUNKS);
+        let woken = Arc::new(AtomicBool::new(false));
+        let (reader_woken, reader_notify) = (woken.clone(), notify.clone());
+        std::thread::spawn(move || {
+            let mut buf = vec![0u8; SCRIPT_CHUNK];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(ScriptMsg::Output(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                        if !reader_woken.swap(true, Ordering::AcqRel) {
+                            reader_notify();
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let code = match wait_leader_nowait(pgid, libc::WEXITED | libc::WNOWAIT) {
+                LeaderWait::Exited(c) => c,
+                LeaderWait::Running | LeaderWait::Lost => SCRIPT_LOST,
+            };
+            let _ = tx.send(ScriptMsg::Exit(code));
+            reader_notify();
+        });
+        Ok(ScriptProcess {
+            pid,
+            job,
+            rx,
+            stash: std::collections::VecDeque::new(),
+            exit: None,
+            woken,
+            notify,
+            decoder: Default::default(),
+            cookie: String::new(),
+        })
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn receive(&mut self) -> Option<Vec<u8>> {
+        if self.exit.is_some() {
+            return None;
+        }
+        match self.rx.try_recv() {
+            Ok(ScriptMsg::Output(b)) => Some(b),
+            Ok(ScriptMsg::Exit(code)) => {
+                self.exit = Some(code);
+                None
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.exit = Some(SCRIPT_LOST);
+                None
+            }
+        }
+    }
+
+    pub fn take_output(&mut self, cap: usize) -> Vec<u8> {
+        self.woken.store(false, Ordering::Release);
+        let mut out = Vec::new();
+        while out.len() < cap {
+            match self.stash.pop_front().or_else(|| self.receive()) {
+                Some(b) => out.extend(b),
+                None => return out,
+            }
+        }
+        (self.notify)();
+        out
+    }
+
+    pub fn exit_code(&mut self) -> Option<u32> {
+        if self.stash.is_empty()
+            && let Some(b) = self.receive()
+        {
+            self.stash.push_back(b);
+        }
+        if self.stash.is_empty() { self.exit } else { None }
+    }
+
+    pub fn terminate(&mut self) {
+        self.job.terminate_with(KILLED_CODE);
+    }
+
+    pub fn active_processes(&self) -> u32 {
+        self.job.active_processes()
+    }
+
+    pub(crate) fn into_job(self) -> KillJob {
+        self.job
     }
 }
 
@@ -522,5 +775,86 @@ mod tests {
         }
         let sh = resolve_in("sh", std::ffi::OsStr::new(""), STANDARD_BIN_DIRS).unwrap();
         assert!(sh.ends_with("/sh"), "{sh}");
+    }
+
+    fn run_script_out(p: &mut ScriptProcess, limit: Duration) -> (String, Option<u32>) {
+        let deadline = Instant::now() + limit;
+        let mut out = Vec::new();
+        loop {
+            out.extend(p.take_output(usize::MAX));
+            if let Some(code) = p.exit_code() {
+                return (String::from_utf8_lossy(&out).into_owned(), Some(code));
+            }
+            if Instant::now() > deadline {
+                return (String::from_utf8_lossy(&out).into_owned(), None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn script_process_runs_and_ends_process_group() {
+        let quiet: crate::platform::pty::Notify = Arc::new(|| {});
+        let mut p = ScriptProcess::start(std::path::Path::new("/bin/sh"), &["-c".into(), "echo out; echo err 1>&2; exit 3".into()], &[], None, quiet.clone()).unwrap();
+        assert_ne!(p.pid(), 0);
+        let (out, code) = run_script_out(&mut p, Duration::from_secs(10));
+        assert!(out.contains("out") && out.contains("err"), "{out:?}");
+        assert_eq!(code, Some(3));
+
+        // Terminate kills leader and background grandchild in the same process group.
+        let mut p = ScriptProcess::start(std::path::Path::new("/bin/sh"), &["-c".into(), "sleep 30 & sleep 30".into()], &[], None, quiet.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while p.active_processes() < 2 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(p.active_processes() >= 2, "sh and children: {}", p.active_processes());
+        p.terminate();
+        let (_, code) = run_script_out(&mut p, Duration::from_secs(5));
+        assert_eq!(code, Some(KILLED_CODE));
+        assert_eq!(crate::script_launch::exit_text(KILLED_CODE).as_deref(), Some(crate::script_launch::KILLED));
+        assert_eq!(p.active_processes(), 0);
+
+        // Piece-by-piece output with cap triggers extra wakeups.
+        let woke = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = woke.clone();
+        let mut p = ScriptProcess::start(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), "i=0; while [ $i -lt 400 ]; do printf '0123456789012345678901234567890123456789\\n'; i=$((i+1)); done".into()],
+            &[],
+            None,
+            Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut total = 0;
+        let mut pieces = 0;
+        while p.exit_code().is_none() && Instant::now() < deadline {
+            let piece = p.take_output(100);
+            assert!(piece.len() < 100 + SCRIPT_CHUNK, "{}", piece.len());
+            total += piece.len();
+            pieces += usize::from(!piece.is_empty());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(p.exit_code(), Some(0));
+        assert!(total >= 400 * 40 && pieces > 1, "{total} bytes in {pieces} pieces");
+        assert!(woke.load(Ordering::SeqCst) >= 1);
+
+        // env_clear passes only explicit env.
+        let mut p = ScriptProcess::start(
+            std::path::Path::new("/bin/sh"),
+            &["-c".into(), "printf '%s' \"$TERMURION_T\"".into()],
+            &[("TERMURION_T".into(), "yes".into())],
+            None,
+            quiet.clone(),
+        )
+        .unwrap();
+        let (out, code) = run_script_out(&mut p, Duration::from_secs(10));
+        assert_eq!((out.as_str(), code), ("yes", Some(0)));
+
+        // Hostile network cwd is refused by localfs judge.
+        let err = ScriptProcess::start(std::path::Path::new("/bin/sh"), &["-c".into(), "pwd".into()], &[], Some(std::path::Path::new("//attacker/share")), quiet).err().unwrap();
+        assert!(err.contains("network"), "{err}");
     }
 }

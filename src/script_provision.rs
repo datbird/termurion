@@ -2,8 +2,8 @@
 //! Termurion's pinned uv (its SHA-256 checked before it is unpacked), building a shared or a
 //! script's own environment aside and swapping it into place, the update check, and the gate
 //! that keeps a download from happening without a person asking. Every step goes through a
-//! `Runner`, so the order is tested without running or downloading anything; `RealRunner`
-//! (curl.exe, tar.exe, uv, python) and the `Provisioner` worker are Windows-only.
+//! Every step goes through a `Runner`, so the order is tested without running or downloading
+//! anything; `RealRunner` and the `Provisioner` worker live under `platform::provision`.
 
 use std::cmp::Ordering;
 use std::ffi::OsString;
@@ -11,13 +11,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::script_runtime::{
-    dotted, numeric_version, packages_for, pip_install_args, py_list, refused_dependencies, refused_dependency_line, resolve, setup_cfg_after_build, shared_venv, two_part, upgraded, up_to_date, uv_env, uv_exe, uv_minors, uv_pip_install_args, uv_python_list_args,
-    uv_sha256, uv_venv_args, uv_version, uv_zip_url, venv_args, venv_python, venvs_dir, Arch, Backend, Marker, DEFAULT_PYTHON, MARKER, NOT_INSTALLED, PACKAGES, SETUP_CFG, UPDATE_DOWNLOAD_FAILED, UV_VERSION, VENV_DIR,
+    dotted, numeric_version, packages_for, pip_install_args, py_list, refused_dependencies, refused_dependency_line, resolve, setup_cfg_after_build, shared_venv, two_part, upgraded, up_to_date, uv_archive_sha256, uv_archive_url, uv_download_name, uv_env, uv_exe, uv_minors, uv_pip_install_args, uv_python_list_args,
+    uv_venv_args, uv_version, venv_args, venv_python, venvs_dir, Arch, Backend, Marker, DEFAULT_PYTHON, MARKER, NOT_INSTALLED, PACKAGES, SETUP_CFG, UPDATE_DOWNLOAD_FAILED, UV_VERSION, VENV_DIR,
 };
 
 /// The text when the downloaded uv zip's SHA-256 is not the pinned one.
 pub use crate::script_runtime::CHECKSUM_MISMATCH;
-// The runner, the job and the worker live under platform (Windows runs them, Unix says Unsupported).
+// The runner, the job and the worker live under platform.
 pub use crate::platform::provision::{system_directory, Provisioner, RealRunner};
 #[allow(unused_imports)]
 pub(crate) use crate::platform::provision::KillJob;
@@ -105,9 +105,10 @@ pub fn gate(explicit: bool, needs_download: bool) -> Gate {
     }
 }
 
-/// uv.exe in an unpacked zip: at its root, else one folder down (`UV:170-190`).
+/// `uv` (or `uv.exe`) in an unpacked archive: at its root, else one folder down (`UV:170-190`).
 pub fn locate_uv(dir: &Path, r: &dyn Runner) -> Option<PathBuf> {
-    r.find_file(dir, "uv.exe").or_else(|| r.list_dirs(dir).iter().find_map(|d| r.find_file(d, "uv.exe")))
+    let exe = crate::platform::exe_name("uv.exe", "uv");
+    r.find_file(dir, exe).or_else(|| r.list_dirs(dir).iter().find_map(|d| r.find_file(d, exe)))
 }
 
 /// A target's interpreter when it is ready to run: the interpreter and the marker both exist
@@ -190,10 +191,10 @@ fn installed_uv_version(uv: &Path, uv_dir: &Path, r: &mut dyn Runner) -> String 
 /// For the update check a failed download reads as iTerm2's update download failure.
 fn install_uv(arch: Arch, uv_dir: &Path, update: bool, r: &mut dyn Runner) -> Result<PathBuf, String> {
     let bin = uv_dir.join("bin");
-    let zip = bin.join(".uv-download.zip");
+    let zip = bin.join(uv_download_name());
     let staging = bin.join(".uv-staging");
     let dest = uv_exe(uv_dir);
-    let url = uv_zip_url(arch);
+    let url = uv_archive_url(arch);
     r.log(&format!("Downloading uv {UV_VERSION} from {url}"));
     if let Err(e) = r.download(&url, &zip) {
         r.remove(&zip);
@@ -204,7 +205,7 @@ fn install_uv(arch: Arch, uv_dir: &Path, update: bool, r: &mut dyn Runner) -> Re
         return Err(e);
     }
     let digest = r.sha256(&zip);
-    if !digest.as_deref().is_ok_and(|d| d.eq_ignore_ascii_case(uv_sha256(arch))) {
+    if !digest.as_deref().is_ok_and(|d| d.eq_ignore_ascii_case(uv_archive_sha256(arch))) {
         r.remove(&zip);
         return Err(digest.err().unwrap_or_else(|| CHECKSUM_MISMATCH.to_string()));
     }
@@ -449,14 +450,18 @@ mod tests {
 
     #[test]
     fn system_tools_never_come_from_path() {
-        let system = Path::new(r"C:\Windows\System32");
-        let there = |p: &Path| p == Path::new(r"C:\Windows\System32\tar.exe");
-        assert_eq!(system_tool_in(Some(system), "tar.exe", &there), Ok(PathBuf::from(r"C:\Windows\System32\tar.exe")));
-        // Missing from System32, or System32 unknown: an error naming the tool, never the bare
+        let sys_dir = crate::platform::by_os(r"C:\Windows\System32", "/usr/bin");
+        let tar = crate::platform::exe_name("tar.exe", "tar");
+        let curl = crate::platform::exe_name("curl.exe", "curl");
+        let system = Path::new(sys_dir);
+        let expected_tar = system.join(tar);
+        let there = |p: &Path| p == expected_tar.as_path();
+        assert_eq!(system_tool_in(Some(system), tar, &there), Ok(expected_tar.clone()));
+        // Missing from System32 / system bin, or system dir unknown: an error naming the tool, never the bare
         // name (which would search PATH).
-        let missing = system_tool_in(Some(system), "curl.exe", &there).unwrap_err();
-        assert!(missing.contains("curl.exe") && missing.contains(r"C:\Windows\System32"), "{missing}");
-        assert!(system_tool_in(None, "tar.exe", &there).unwrap_err().contains("tar.exe"));
+        let missing = system_tool_in(Some(system), curl, &there).unwrap_err();
+        assert!(missing.contains(curl) && missing.contains(sys_dir), "{missing}");
+        assert!(system_tool_in(None, tar, &there).unwrap_err().contains(tar));
     }
 
     /// One thing a `FakeRunner` was asked to do (queries such as `exists` are not recorded).
@@ -486,7 +491,14 @@ mod tests {
 
     impl FakeRunner {
         fn new(files: &[&str]) -> FakeRunner {
-            FakeRunner { calls: Vec::new(), logs: Vec::new(), answers: Vec::new(), files: files.iter().map(PathBuf::from).collect(), digest: UV_SHA256_X64.to_string(), zip_holds: vec!["uv.exe", "uvx.exe"] }
+            FakeRunner {
+                calls: Vec::new(),
+                logs: Vec::new(),
+                answers: Vec::new(),
+                files: files.iter().map(PathBuf::from).collect(),
+                digest: uv_archive_sha256(Arch::X64).to_string(),
+                zip_holds: vec![crate::platform::exe_name("uv.exe", "uv"), crate::platform::exe_name("uvx.exe", "uvx")],
+            }
         }
 
         fn answer(mut self, key: &'static str, result: Result<&str, &str>) -> FakeRunner {
@@ -494,6 +506,7 @@ mod tests {
             self
         }
 
+        #[allow(dead_code)]
         fn has(&self, p: &str) -> bool {
             self.exists(Path::new(p))
         }
@@ -568,21 +581,32 @@ mod tests {
         PathBuf::from(v)
     }
 
+    fn uv_root() -> PathBuf {
+        p(crate::platform::by_os(r"C:\u", "/u"))
+    }
+
+    fn scripts_root() -> PathBuf {
+        p(crate::platform::by_os(r"C:\S", "/S"))
+    }
+
     fn uv_step(args: Vec<String>, downloads: bool) -> Step {
-        Step { program: p(r"C:\u\bin\uv.exe"), args, env: uv_env(Path::new(r"C:\u"), downloads) }
+        let u = uv_root();
+        Step { program: uv_exe(&u), args, env: uv_env(&u, downloads) }
     }
 
     /// The runs, renames, removes and writes a uv provision of shared 3.12 makes.
     fn shared_312_calls() -> Vec<Call> {
-        let build = p(r"C:\u\venvs\3.12.building");
+        let u = uv_root();
+        let venv = shared_venv(&u, "3.12");
+        let build = with_suffix(&venv, ".building");
         vec![
             Call::Run(uv_step(uv_python_list_args(), false)),
             Call::Remove(build.clone()),
             Call::Run(uv_step(uv_venv_args("3.12", &build).unwrap(), true)),
-            Call::Run(uv_step(uv_pip_install_args(&p(r"C:\u\venvs\3.12.building\Scripts\python.exe"), &s(&["iterm2", "certifi"]), false), true)),
-            Call::Rename(build, p(r"C:\u\venvs\3.12")),
+            Call::Run(uv_step(uv_pip_install_args(&venv_python(&build), &s(&["iterm2", "certifi"]), false), true)),
+            Call::Rename(build, venv.clone()),
             Call::Run(uv_step(s(&["--version"]), false)),
-            Call::Write(p(r"C:\u\venvs\3.12\python-runtime.json"), Marker { schema: 1, backend: "uv".into(), uv_version: UV_VERSION.into(), python: "3.12".into(), remapped_from: None }.json()),
+            Call::Write(venv.join(MARKER), Marker { schema: 1, backend: "uv".into(), uv_version: UV_VERSION.into(), python: "3.12".into(), remapped_from: None }.json()),
         ]
     }
 
@@ -590,229 +614,277 @@ mod tests {
 
     #[test]
     fn newest_shared_python_follows_iterm2() {
-        let u = Path::new(r"C:\u");
+        let u = uv_root();
         let ready: BTreeSet<PathBuf> = ["3.9", "3.12", "3.10", "3.13.building", "3.14"]
             .iter()
             .flat_map(|m| {
-                let venv = shared_venv(u, m);
+                let venv = shared_venv(&u, m);
                 [venv_python(&venv), venv.join(MARKER)]
             })
-            .filter(|p| !p.starts_with(shared_venv(u, "3.14")) || p.ends_with(MARKER))
+            .filter(|p| !p.starts_with(shared_venv(&u, "3.14")) || p.ends_with(MARKER))
             .collect();
         let names: Vec<String> = ["3.9", "3.12", "3.10", "3.13.building", "3.14", ".remaps", "3.12.old"].iter().map(|s| s.to_string()).collect();
         // 3.14 has a marker but no interpreter; 3.12 beats 3.10 by number, not by text.
-        assert_eq!(newest_shared_python(u, &names, &|p| ready.contains(p)), Some(venv_python(&shared_venv(u, "3.12"))));
-        assert_eq!(newest_shared_python(u, &[], &|_| true), None);
+        assert_eq!(newest_shared_python(&u, &names, &|p| ready.contains(p)), Some(venv_python(&shared_venv(&u, "3.12"))));
+        assert_eq!(newest_shared_python(&u, &[], &|_| true), None);
     }
 
     #[test]
     fn install_uv_follows_iterm2() {
+        let u = uv_root();
+        let bin = u.join("bin");
+        let uv = uv_exe(&u);
+        let exe_name = crate::platform::exe_name("uv.exe", "uv");
         let version = format!("uv {UV_VERSION} (abc 2026-09-25)");
         let mut r = FakeRunner::new(&[]).answer("python list", Ok(LIST)).answer("--version", Ok(version.as_str()));
         // The uv folder does not exist yet; the venv build makes the interpreter.
-        let out = run_job(&Job::InstallUv { arch: Arch::X64 }, Path::new(r"C:\u"), &mut r);
-        assert_eq!(out, Ok(Outcome::Installed(p(r"C:\u\bin\uv.exe"))));
-        let zip = p(r"C:\u\bin\.uv-download.zip");
-        let staging = p(r"C:\u\bin\.uv-staging");
+        let out = run_job(&Job::InstallUv { arch: Arch::X64 }, &u, &mut r);
+        assert_eq!(out, Ok(Outcome::Installed(uv.clone())));
+        let zip = bin.join(uv_download_name());
+        let staging = bin.join(".uv-staging");
         let mut want = vec![
-            Call::Download(uv_zip_url(Arch::X64), zip.clone()),
+            Call::Download(uv_archive_url(Arch::X64), zip.clone()),
             Call::Sha(zip.clone()),
             Call::Remove(staging.clone()),
             Call::Extract(zip.clone(), staging.clone()),
-            Call::Rename(staging.join("uv.exe"), p(r"C:\u\bin\uv.exe")),
+            Call::Rename(staging.join(exe_name), uv.clone()),
             Call::Remove(zip.clone()),
             Call::Remove(staging.clone()),
         ];
         want.extend(shared_312_calls());
         assert_eq!(r.calls, want);
-        assert!(r.has(r"C:\u\bin\uv.exe") && !r.has(r"C:\u\bin\.uv-download.zip") && !r.has(r"C:\u\bin\.uv-staging"));
-        assert!(r.logs.iter().any(|l| l.contains(&uv_zip_url(Arch::X64))), "{:?}", r.logs);
+        assert!(r.exists(&uv) && !r.exists(&zip) && !r.exists(&staging));
+        assert!(r.logs.iter().any(|l| l.contains(&uv_archive_url(Arch::X64))), "{:?}", r.logs);
 
-        // uv.exe one folder down in the zip is found there (`locate_uv`); a folder named
-        // uv.exe does not count.
+        // uv one folder down in the archive is found there (`locate_uv`); a folder named uv
+        // does not count.
         let mut r = FakeRunner::new(&[]).answer("python list", Ok(LIST));
-        r.zip_holds = vec![r"uv-x86_64-pc-windows-msvc\uv.exe"];
-        assert_eq!(run_job(&Job::InstallUv { arch: Arch::X64 }, Path::new(r"C:\u"), &mut r), Ok(Outcome::Installed(p(r"C:\u\bin\uv.exe"))));
-        assert!(r.calls.contains(&Call::Rename(staging.join(r"uv-x86_64-pc-windows-msvc\uv.exe"), p(r"C:\u\bin\uv.exe"))));
-        let tree = FakeRunner::new(&[r"C:\x\uv.exe\inner.txt", r"C:\x\a\b\uv.exe"]);
-        assert_eq!(locate_uv(Path::new(r"C:\x"), &tree), None);
-        let tree = FakeRunner::new(&[r"C:\x\a\uv.exe"]);
-        assert_eq!(locate_uv(Path::new(r"C:\x"), &tree), Some(p(r"C:\x\a\uv.exe")));
+        let nested: &'static str = if crate::platform::IS_WINDOWS { r"uv-x86_64-pc-windows-msvc\uv.exe" } else { "uv-x86_64-unknown-linux-gnu/uv" };
+        r.zip_holds = vec![nested];
+        assert_eq!(run_job(&Job::InstallUv { arch: Arch::X64 }, &u, &mut r), Ok(Outcome::Installed(uv.clone())));
+        assert!(r.calls.contains(&Call::Rename(staging.join(nested), uv.clone())));
+        let x = p(crate::platform::by_os(r"C:\x", "/x"));
+        let tree_bad_a = x.join(exe_name).join("inner.txt").to_string_lossy().into_owned();
+        let tree_bad_b = x.join("a").join("b").join(exe_name).to_string_lossy().into_owned();
+        let tree = FakeRunner::new(&[&tree_bad_a, &tree_bad_b]);
+        assert_eq!(locate_uv(&x, &tree), None);
+        let tree_ok = x.join("a").join(exe_name).to_string_lossy().into_owned();
+        let tree = FakeRunner::new(&[&tree_ok]);
+        assert_eq!(locate_uv(&x, &tree), Some(x.join("a").join(exe_name)));
 
-        // A zip with no uv.exe fails and leaves nothing behind.
+        // An archive with no uv fails and leaves nothing behind.
         let mut r = FakeRunner::new(&[]);
         r.zip_holds = vec!["README.md"];
-        assert!(run_job(&Job::InstallUv { arch: Arch::X64 }, Path::new(r"C:\u"), &mut r).is_err());
-        assert!(!r.has(r"C:\u\bin"));
+        assert!(run_job(&Job::InstallUv { arch: Arch::X64 }, &u, &mut r).is_err());
+        assert!(!r.exists(&bin));
 
-        // A digest mismatch: nothing is unpacked, no uv.exe, the zip removed.
+        // A digest mismatch: nothing is unpacked, no uv, the archive removed.
         let mut r = FakeRunner::new(&[]);
-        r.digest = UV_SHA256_ARM64.to_string();
-        assert_eq!(run_job(&Job::InstallUv { arch: Arch::X64 }, Path::new(r"C:\u"), &mut r), Err(CHECKSUM_MISMATCH.to_string()));
-        assert_eq!(r.calls, vec![Call::Download(uv_zip_url(Arch::X64), zip.clone()), Call::Sha(zip.clone()), Call::Remove(zip.clone())]);
-        assert!(!r.has(r"C:\u\bin\uv.exe") && !r.has(r"C:\u\bin\.uv-download.zip"));
+        r.digest = uv_archive_sha256(Arch::Arm64).to_string();
+        assert_eq!(run_job(&Job::InstallUv { arch: Arch::X64 }, &u, &mut r), Err(CHECKSUM_MISMATCH.to_string()));
+        assert_eq!(r.calls, vec![Call::Download(uv_archive_url(Arch::X64), zip.clone()), Call::Sha(zip.clone()), Call::Remove(zip.clone())]);
+        assert!(!r.exists(&uv) && !r.exists(&zip));
         assert_eq!(CHECKSUM_MISMATCH, "The downloaded uv did not match its checksum.");
         // The digest check ignores case (sha256sum files are lowercase; a runner may not be).
         let mut r = FakeRunner::new(&[]).answer("python list", Ok(LIST));
-        r.digest = UV_SHA256_X64.to_ascii_uppercase();
-        assert!(run_job(&Job::InstallUv { arch: Arch::X64 }, Path::new(r"C:\u"), &mut r).is_ok());
+        r.digest = uv_archive_sha256(Arch::X64).to_ascii_uppercase();
+        assert!(run_job(&Job::InstallUv { arch: Arch::X64 }, &u, &mut r).is_ok());
     }
 
     #[test]
     fn provision_follows_iterm2() {
-        let uv = Backend::Uv(p(r"C:\u\bin\uv.exe"));
+        let u = uv_root();
+        let s_root = scripts_root();
+        let tool = s_root.join("tool");
+        let uv = Backend::Uv(uv_exe(&u));
         let version = format!("uv {UV_VERSION} (abc 2026-09-25)");
         let mut r = FakeRunner::new(&[]).answer("python list", Ok(LIST)).answer("--version", Ok(version.as_str()));
         let job = Job::Provision { backend: uv.clone(), target: Target::Shared("3.12".into()), requested: "3.12".into(), dependencies: vec![], name: None };
         let marker = Marker { schema: 1, backend: "uv".into(), uv_version: UV_VERSION.into(), python: "3.12".into(), remapped_from: None };
-        assert_eq!(run_job(&job, Path::new(r"C:\u"), &mut r), Ok(Outcome::Provisioned { python: p(r"C:\u\venvs\3.12\Scripts\python.exe"), marker }));
+        assert_eq!(run_job(&job, &u, &mut r), Ok(Outcome::Provisioned { python: venv_python(&shared_venv(&u, "3.12")), marker }));
         assert_eq!(r.calls, shared_312_calls());
 
         // An installed Python builds a script's own environment with -m venv and -m pip.
-        let py = Backend::Python { argv: s(&[r"C:\Windows\py.exe", "-3.12"]), minor: "3.12".into() };
+        let py_prog = crate::platform::by_os(r"C:\Windows\py.exe", "/usr/bin/python3");
+        let py = if crate::platform::IS_WINDOWS {
+            Backend::Python { argv: s(&[py_prog, "-3.12"]), minor: "3.12".into() }
+        } else {
+            Backend::Python { argv: s(&[py_prog]), minor: "3.12".into() }
+        };
         let mut r = FakeRunner::new(&[]);
         let deps = s(&["requests"]);
-        let job = Job::Provision { backend: py.clone(), target: Target::Container(p(r"C:\S\tool")), requested: "3.12".into(), dependencies: deps.clone(), name: Some("tool".into()) };
+        let job = Job::Provision { backend: py.clone(), target: Target::Container(tool.clone()), requested: "3.12".into(), dependencies: deps.clone(), name: Some("tool".into()) };
         let marker = Marker { schema: 1, backend: "venv".into(), uv_version: String::new(), python: "3.12".into(), remapped_from: None };
-        assert_eq!(run_job(&job, Path::new(r"C:\u"), &mut r), Ok(Outcome::Provisioned { python: p(r"C:\S\tool\.venv\Scripts\python.exe"), marker: marker.clone() }));
-        let build = p(r"C:\S\tool\.venv.building");
+        assert_eq!(run_job(&job, &u, &mut r), Ok(Outcome::Provisioned { python: venv_python(&tool.join(VENV_DIR)), marker: marker.clone() }));
+        let build = tool.join(".venv.building");
+        let mut expected_make_args = if crate::platform::IS_WINDOWS { vec!["-3.12".to_string()] } else { Vec::new() };
+        expected_make_args.extend(venv_args(&build));
         assert_eq!(
             r.calls,
             vec![
                 Call::Remove(build.clone()),
-                Call::Run(Step { program: p(r"C:\Windows\py.exe"), args: s(&["-3.12", "-m", "venv", r"C:\S\tool\.venv.building"]), env: vec![] }),
+                Call::Run(Step { program: p(py_prog), args: expected_make_args, env: vec![] }),
                 Call::Run(Step {
-                    program: p(r"C:\S\tool\.venv.building\Scripts\python.exe"),
+                    program: venv_python(&build),
                     args: s(&["-m", "pip", "install", "--only-binary", ":all:", "requests", "iterm2", "certifi"]),
                     env: vec![]
                 }),
-                Call::Rename(build, p(r"C:\S\tool\.venv")),
-                Call::Write(p(r"C:\S\tool\python-runtime.json"), marker.json()),
-                Call::Write(p(r"C:\S\tool\setup.cfg"), crate::script_runtime::setup_cfg_text("tool", &deps, true, "3.12", 72)),
+                Call::Rename(build, tool.join(VENV_DIR)),
+                Call::Write(tool.join(MARKER), marker.json()),
+                Call::Write(tool.join(SETUP_CFG), crate::script_runtime::setup_cfg_text("tool", &deps, true, "3.12", 72)),
             ]
         );
-        // With the py launcher a different pick is built with `py -X.Y` when installed, and
+        // With the py launcher on Windows a different pick is built with `py -X.Y` when installed, and
         // setup.cfg records the version built; one not installed is resolved (3.11 to 3.12).
-        let listing = "-V:3.12 *  C:\\Py312\\python.exe\n -V:3.10  C:\\Py310\\python.exe\n";
-        for (asked, built, remapped) in [("3.10", "3.10", None), ("3.11", "3.12", Some("3.11"))] {
-            let mut r = FakeRunner::new(&[]).answer("-0p", Ok(listing));
-            let job = Job::Provision { backend: py.clone(), target: Target::Container(p(r"C:\S\tool")), requested: asked.into(), dependencies: deps.clone(), name: Some("tool".into()) };
-            let Ok(Outcome::Provisioned { marker, .. }) = run_job(&job, Path::new(r"C:\u"), &mut r) else { panic!("{:?}", r.calls) };
-            assert_eq!((marker.python.as_str(), marker.remapped_from.as_deref()), (built, remapped), "{asked}");
-            let venv = Step { program: p(r"C:\Windows\py.exe"), args: s(&[format!("-{built}").as_str(), "-m", "venv", r"C:\S\tool\.venv.building"]), env: vec![] };
-            assert!(r.calls.contains(&Call::Run(venv)), "{asked}: {:?}", r.calls);
-            assert!(r.calls.contains(&Call::Write(p(r"C:\S\tool\setup.cfg"), crate::script_runtime::setup_cfg_text("tool", &deps, true, built, 72))), "{asked}");
+        if crate::platform::IS_WINDOWS {
+            let listing = "-V:3.12 *  C:\\Py312\\python.exe\n -V:3.10  C:\\Py310\\python.exe\n";
+            for (asked, built, remapped) in [("3.10", "3.10", None), ("3.11", "3.12", Some("3.11"))] {
+                let mut r = FakeRunner::new(&[]).answer("-0p", Ok(listing));
+                let job = Job::Provision { backend: py.clone(), target: Target::Container(tool.clone()), requested: asked.into(), dependencies: deps.clone(), name: Some("tool".into()) };
+                let Ok(Outcome::Provisioned { marker, .. }) = run_job(&job, &u, &mut r) else { panic!("{:?}", r.calls) };
+                assert_eq!((marker.python.as_str(), marker.remapped_from.as_deref()), (built, remapped), "{asked}");
+                let venv = Step { program: p(r"C:\Windows\py.exe"), args: s(&[format!("-{built}").as_str(), "-m", "venv", &tool.join(".venv.building").to_string_lossy()]), env: vec![] };
+                assert!(r.calls.contains(&Call::Run(venv)), "{asked}: {:?}", r.calls);
+                assert!(r.calls.contains(&Call::Write(tool.join(SETUP_CFG), crate::script_runtime::setup_cfg_text("tool", &deps, true, built, 72))), "{asked}");
+            }
         }
         // The same pick as the backend's asks the launcher nothing.
         let mut r = FakeRunner::new(&[]);
-        let job = Job::Provision { backend: py.clone(), target: Target::Container(p(r"C:\S\tool")), requested: "3.12".into(), dependencies: vec![], name: None };
-        assert!(run_job(&job, Path::new(r"C:\u"), &mut r).is_ok());
+        let job = Job::Provision { backend: py.clone(), target: Target::Container(tool.clone()), requested: "3.12".into(), dependencies: vec![], name: None };
+        assert!(run_job(&job, &u, &mut r).is_ok());
         assert!(!r.calls.iter().any(|c| matches!(c, Call::Run(st) if st.args == s(&["-0p"]))));
         // With no name no setup.cfg is written.
         let mut r = FakeRunner::new(&[]);
-        let job = Job::Provision { backend: py.clone(), target: Target::Container(p(r"C:\S\tool")), requested: "3.12".into(), dependencies: deps.clone(), name: None };
-        assert!(run_job(&job, Path::new(r"C:\u"), &mut r).is_ok());
+        let job = Job::Provision { backend: py.clone(), target: Target::Container(tool.clone()), requested: "3.12".into(), dependencies: deps.clone(), name: None };
+        assert!(run_job(&job, &u, &mut r).is_ok());
         assert!(!r.calls.iter().any(|c| matches!(c, Call::Write(f, _) if f.ends_with("setup.cfg"))));
 
         // A pin uv cannot provide is remapped (3.7 to 3.9); the marker and a remap record say so.
         let mut r = FakeRunner::new(&[]).answer("python list", Ok(LIST)).answer("--version", Ok(version.as_str()));
         let job = Job::Provision { backend: uv.clone(), target: Target::Shared("3.7".into()), requested: "3.7".into(), dependencies: vec![], name: None };
-        let Ok(Outcome::Provisioned { python, marker }) = run_job(&job, Path::new(r"C:\u"), &mut r) else { panic!("{:?}", r.calls) };
-        assert_eq!(python, p(r"C:\u\venvs\3.9\Scripts\python.exe"));
+        let Ok(Outcome::Provisioned { python, marker }) = run_job(&job, &u, &mut r) else { panic!("{:?}", r.calls) };
+        assert_eq!(python, venv_python(&shared_venv(&u, "3.9")));
         assert_eq!((marker.python.as_str(), marker.remapped_from.as_deref()), ("3.9", Some("3.7")));
-        assert!(r.calls.contains(&Call::Run(uv_step(uv_venv_args("3.9", &p(r"C:\u\venvs\3.9.building")).unwrap(), true))));
-        assert!(r.calls.contains(&Call::Write(p(r"C:\u\venvs\.remaps\3.7"), "3.9".into())));
+        assert!(r.calls.contains(&Call::Run(uv_step(uv_venv_args("3.9", &with_suffix(&shared_venv(&u, "3.9"), ".building")).unwrap(), true))));
+        assert!(r.calls.contains(&Call::Write(venvs_dir(&u).join(REMAPS).join("3.7"), "3.9".into())));
         let mut container = FakeRunner::new(&[]).answer("python list", Ok(LIST));
-        let job = Job::Provision { backend: uv.clone(), target: Target::Container(p(r"C:\S\f")), requested: "3.7".into(), dependencies: vec![], name: None };
-        let Ok(Outcome::Provisioned { marker, .. }) = run_job(&job, Path::new(r"C:\u"), &mut container) else { panic!() };
+        let f_dir = s_root.join("f");
+        let job = Job::Provision { backend: uv.clone(), target: Target::Container(f_dir.clone()), requested: "3.7".into(), dependencies: vec![], name: None };
+        let Ok(Outcome::Provisioned { marker, .. }) = run_job(&job, &u, &mut container) else { panic!() };
         assert_eq!((marker.python.as_str(), marker.remapped_from.as_deref()), ("3.9", Some("3.7")));
-        assert!(container.calls.contains(&Call::Write(p(r"C:\S\f\python-runtime.json"), marker.json())));
+        assert!(container.calls.contains(&Call::Write(f_dir.join(MARKER), marker.json())));
 
         // A version that is not digits and dots never reaches uv.
         let mut r = FakeRunner::new(&[]).answer("python list", Ok(LIST));
         let job = Job::Provision { backend: uv.clone(), target: Target::Shared("pypy".into()), requested: "pypy".into(), dependencies: vec![], name: None };
-        assert!(run_job(&job, Path::new(r"C:\u"), &mut r).is_err());
+        assert!(run_job(&job, &u, &mut r).is_err());
         assert!(!r.calls.iter().any(|c| matches!(c, Call::Run(st) if st.args.first().is_some_and(|a| a == "venv"))));
 
         // A dependency that could download from elsewhere is left out and logged.
         let mut r = FakeRunner::new(&[]);
         let hostile = s(&["--index-url=https://h/simple", "requests"]);
-        let job = Job::Provision { backend: py.clone(), target: Target::Container(p(r"C:\S\tool")), requested: "3.12".into(), dependencies: hostile, name: None };
-        assert!(run_job(&job, Path::new(r"C:\u"), &mut r).is_ok());
+        let job = Job::Provision { backend: py.clone(), target: Target::Container(tool.clone()), requested: "3.12".into(), dependencies: hostile, name: None };
+        assert!(run_job(&job, &u, &mut r).is_ok());
         assert!(r.calls.iter().all(|c| !matches!(c, Call::Run(st) if st.args.iter().any(|a| a.contains("index-url")))));
         assert!(r.logs.iter().any(|l| l.contains("--index-url=https://h/simple")), "{:?}", r.logs);
 
         // Ready environments: interpreter and marker, and a recorded remap for a shared pin.
-        let files = [r"C:\u\venvs\3.9\Scripts\python.exe", r"C:\u\venvs\3.9\python-runtime.json", r"C:\S\t\.venv\Scripts\python.exe", r"C:\S\t\python-runtime.json", r"C:\S\half\.venv\Scripts\python.exe"];
-        let exists = |q: &Path| files.iter().any(|f| Path::new(f) == q);
-        let read = |q: &Path| (q == Path::new(r"C:\u\venvs\.remaps\3.7")).then(|| "3.9\n".to_string());
-        let uv_dir = Path::new(r"C:\u");
-        assert_eq!(ready_python(&Target::Shared("3.9".into()), uv_dir, &exists, &read), Some(p(r"C:\u\venvs\3.9\Scripts\python.exe")));
-        assert_eq!(ready_python(&Target::Shared("3.7".into()), uv_dir, &exists, &read), Some(p(r"C:\u\venvs\3.9\Scripts\python.exe")));
-        assert_eq!(ready_python(&Target::Shared("3.12".into()), uv_dir, &exists, &read), None);
-        assert_eq!(ready_python(&Target::Container(p(r"C:\S\t")), uv_dir, &exists, &read), Some(p(r"C:\S\t\.venv\Scripts\python.exe")));
-        assert_eq!(ready_python(&Target::Container(p(r"C:\S\half")), uv_dir, &exists, &read), None);
+        let t_dir = s_root.join("t");
+        let half_dir = s_root.join("half");
+        let files = [
+            venv_python(&shared_venv(&u, "3.9")),
+            shared_venv(&u, "3.9").join(MARKER),
+            venv_python(&t_dir.join(VENV_DIR)),
+            t_dir.join(MARKER),
+            venv_python(&half_dir.join(VENV_DIR)),
+        ];
+        let exists = |q: &Path| files.iter().any(|f| f == q);
+        let remap_file = venvs_dir(&u).join(REMAPS).join("3.7");
+        let read = |q: &Path| (q == remap_file).then(|| "3.9\n".to_string());
+        assert_eq!(ready_python(&Target::Shared("3.9".into()), &u, &exists, &read), Some(venv_python(&shared_venv(&u, "3.9"))));
+        assert_eq!(ready_python(&Target::Shared("3.7".into()), &u, &exists, &read), Some(venv_python(&shared_venv(&u, "3.9"))));
+        assert_eq!(ready_python(&Target::Shared("3.12".into()), &u, &exists, &read), None);
+        assert_eq!(ready_python(&Target::Container(t_dir.clone()), &u, &exists, &read), Some(venv_python(&t_dir.join(VENV_DIR))));
+        assert_eq!(ready_python(&Target::Container(half_dir), &u, &exists, &read), None);
     }
 
     #[test]
     fn failed_rebuild_keeps_the_old_venv() {
-        let py = Backend::Python { argv: s(&[r"C:\Windows\py.exe", "-3.12"]), minor: "3.12".into() };
-        let job = Job::Provision { backend: py, target: Target::Container(p(r"C:\S\tool")), requested: "3.12".into(), dependencies: vec![], name: None };
-        let old = [r"C:\S\tool\.venv\Scripts\python.exe", r"C:\S\tool\python-runtime.json"];
+        let u = uv_root();
+        let tool = scripts_root().join("tool");
+        let py_prog = crate::platform::by_os(r"C:\Windows\py.exe", "/usr/bin/python3");
+        let py = if crate::platform::IS_WINDOWS {
+            Backend::Python { argv: s(&[py_prog, "-3.12"]), minor: "3.12".into() }
+        } else {
+            Backend::Python { argv: s(&[py_prog]), minor: "3.12".into() }
+        };
+        let job = Job::Provision { backend: py, target: Target::Container(tool.clone()), requested: "3.12".into(), dependencies: vec![], name: None };
+        let venv = tool.join(VENV_DIR);
+        let build = with_suffix(&venv, ".building");
+        let aside = with_suffix(&venv, ".old");
+        let old_py = venv_python(&venv).to_string_lossy().into_owned();
+        let old_marker = tool.join(MARKER).to_string_lossy().into_owned();
+        let old = [old_py.as_str(), old_marker.as_str()];
         let mut r = FakeRunner::new(&old).answer("pip install", Err("no wheel"));
-        assert_eq!(run_job(&job, Path::new(r"C:\u"), &mut r), Err("no wheel".to_string()));
+        assert_eq!(run_job(&job, &u, &mut r), Err("no wheel".to_string()));
         assert!(!r.calls.iter().any(|c| matches!(c, Call::Rename(..) | Call::Write(..))), "{:?}", r.calls);
-        assert!(!r.calls.contains(&Call::Remove(p(r"C:\S\tool\.venv"))));
-        assert_eq!(r.calls.last(), Some(&Call::Remove(p(r"C:\S\tool\.venv.building"))));
-        assert!(r.has(r"C:\S\tool\.venv\Scripts\python.exe"));
+        assert!(!r.calls.contains(&Call::Remove(venv.clone())));
+        assert_eq!(r.calls.last(), Some(&Call::Remove(build.clone())));
+        assert!(r.exists(&venv_python(&venv)));
         // The venv step failing is the same.
         let mut r = FakeRunner::new(&old).answer("-m venv", Err("no python"));
-        assert_eq!(run_job(&job, Path::new(r"C:\u"), &mut r), Err("no python".to_string()));
-        assert!(r.has(r"C:\S\tool\.venv\Scripts\python.exe"));
+        assert_eq!(run_job(&job, &u, &mut r), Err("no python".to_string()));
+        assert!(r.exists(&venv_python(&venv)));
 
         // Success swaps through .venv.old: the old aside, the new in, the old removed.
         let mut r = FakeRunner::new(&old);
-        assert!(run_job(&job, Path::new(r"C:\u"), &mut r).is_ok());
-        let (venv, build, aside) = (p(r"C:\S\tool\.venv"), p(r"C:\S\tool\.venv.building"), p(r"C:\S\tool\.venv.old"));
+        assert!(run_job(&job, &u, &mut r).is_ok());
         let swaps: Vec<&Call> = r.calls.iter().filter(|c| matches!(c, Call::Rename(..)) || matches!(c, Call::Remove(q) if *q == aside)).collect();
         assert_eq!(swaps, vec![&Call::Remove(aside.clone()), &Call::Rename(venv.clone(), aside.clone()), &Call::Rename(build, venv), &Call::Remove(aside)]);
     }
 
     #[test]
     fn update_check_follows_iterm2() {
-        let uv_dir = Path::new(r"C:\u");
-        let installed = [
-            r"C:\u\bin\uv.exe",
-            r"C:\u\venvs\3.12\Scripts\python.exe",
-            r"C:\u\venvs\3.12\python-runtime.json",
-            r"C:\u\venvs\3.9\Scripts\python.exe",
-            r"C:\u\venvs\3.9\python-runtime.json",
-            r"C:\u\venvs\3.10.building\Scripts\python.exe",
-            r"C:\u\venvs\.remaps\3.7",
+        let uv_dir = uv_root();
+        let uv = uv_exe(&uv_dir);
+        let exe_name = crate::platform::exe_name("uv.exe", "uv");
+        let v312 = shared_venv(&uv_dir, "3.12");
+        let v39 = shared_venv(&uv_dir, "3.9");
+        let v310_b = with_suffix(&shared_venv(&uv_dir, "3.10"), ".building");
+        let remap = venvs_dir(&uv_dir).join(REMAPS).join("3.7");
+        let installed_owned = [
+            uv.to_string_lossy().into_owned(),
+            venv_python(&v312).to_string_lossy().into_owned(),
+            v312.join(MARKER).to_string_lossy().into_owned(),
+            venv_python(&v39).to_string_lossy().into_owned(),
+            v39.join(MARKER).to_string_lossy().into_owned(),
+            venv_python(&v310_b).to_string_lossy().into_owned(),
+            remap.to_string_lossy().into_owned(),
         ];
+        let installed: Vec<&str> = installed_owned.iter().map(String::as_str).collect();
         let upgrade = |minor: &str| {
-            let py = p(&format!(r"C:\u\venvs\{minor}\Scripts\python.exe"));
+            let py = venv_python(&shared_venv(&uv_dir, minor));
             Call::Run(uv_step(uv_pip_install_args(&py, &s(&["iterm2", "certifi"]), true), true))
         };
-        let zip = p(r"C:\u\bin\.uv-download.zip");
-        let staging = p(r"C:\u\bin\.uv-staging");
+        let zip = uv_dir.join("bin").join(uv_download_name());
+        let staging = uv_dir.join("bin").join(".uv-staging");
 
         // An older uv: the pinned one is installed (no shared provisioning), the remap records
         // are dropped, then every shared environment with a marker is upgraded.
         let mut r = FakeRunner::new(&installed).answer("--version", Ok("uv 0.1.0 (x)"));
-        assert_eq!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, uv_dir, &mut r), Ok(Outcome::Updated(upgraded("0.1.0", UV_VERSION))));
+        assert_eq!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, &uv_dir, &mut r), Ok(Outcome::Updated(upgraded("0.1.0", UV_VERSION))));
         assert_eq!(
             r.calls,
             vec![
                 Call::Run(uv_step(s(&["--version"]), false)),
-                Call::Download(uv_zip_url(Arch::X64), zip.clone()),
+                Call::Download(uv_archive_url(Arch::X64), zip.clone()),
                 Call::Sha(zip.clone()),
                 Call::Remove(staging.clone()),
                 Call::Extract(zip.clone(), staging.clone()),
-                Call::Rename(staging.join("uv.exe"), p(r"C:\u\bin\uv.exe")),
+                Call::Rename(staging.join(exe_name), uv.clone()),
                 Call::Remove(zip.clone()),
                 Call::Remove(staging.clone()),
-                Call::Remove(p(r"C:\u\venvs\.remaps")),
+                Call::Remove(venvs_dir(&uv_dir).join(REMAPS)),
                 upgrade("3.12"),
                 upgrade("3.9"),
             ]
@@ -821,29 +893,31 @@ mod tests {
         // The pinned uv: only the packages are upgraded.
         let current = format!("uv {UV_VERSION} (x)");
         let mut r = FakeRunner::new(&installed).answer("--version", Ok(current.as_str()));
-        assert_eq!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, uv_dir, &mut r), Ok(Outcome::Updated(up_to_date(UV_VERSION))));
+        assert_eq!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, &uv_dir, &mut r), Ok(Outcome::Updated(up_to_date(UV_VERSION))));
         assert_eq!(r.calls, vec![Call::Run(uv_step(s(&["--version"]), false)), upgrade("3.12"), upgrade("3.9")]);
 
         // A failed download still upgrades the packages, then reports the failure.
         let mut r = FakeRunner::new(&installed).answer("--version", Ok("uv 0.1.0 (x)"));
         r.digest = "0".repeat(64);
-        assert_eq!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, uv_dir, &mut r), Err(CHECKSUM_MISMATCH.to_string()));
+        assert_eq!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, &uv_dir, &mut r), Err(CHECKSUM_MISMATCH.to_string()));
         assert_eq!(r.calls.last(), Some(&upgrade("3.9")));
-        assert!(r.has(r"C:\u\venvs\.remaps\3.7"));
+        assert!(r.exists(&remap));
 
         // No uv: nothing runs.
         let mut r = FakeRunner::new(&[]);
-        assert_eq!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, uv_dir, &mut r), Err(NOT_INSTALLED.to_string()));
+        assert_eq!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, &uv_dir, &mut r), Err(NOT_INSTALLED.to_string()));
         assert!(r.calls.is_empty());
 
         // The minors a backend offers.
         let mut r = FakeRunner::new(&[]).answer("python list", Ok(LIST));
-        assert_eq!(run_job(&Job::Minors { backend: Backend::Uv(p(r"C:\u\bin\uv.exe")) }, uv_dir, &mut r), Ok(Outcome::Minors(s(&["3.9", "3.12"]))));
-        let mut r = FakeRunner::new(&[]).answer("-0p", Ok(" -V:3.12 *  C:\\Py312\\python.exe\n -V:3.10   C:\\Py310\\python.exe\n"));
-        let py = Backend::Python { argv: s(&[r"C:\Windows\py.exe", "-3.12"]), minor: "3.12".into() };
-        assert_eq!(run_job(&Job::Minors { backend: py }, uv_dir, &mut r), Ok(Outcome::Minors(s(&["3.10", "3.12"]))));
-        let plain = Backend::Python { argv: s(&[r"C:\Py311\python.exe"]), minor: "3.11".into() };
-        assert_eq!(run_job(&Job::Minors { backend: plain }, uv_dir, &mut FakeRunner::new(&[])), Ok(Outcome::Minors(s(&["3.11"]))));
+        assert_eq!(run_job(&Job::Minors { backend: Backend::Uv(uv) }, &uv_dir, &mut r), Ok(Outcome::Minors(s(&["3.9", "3.12"]))));
+        if crate::platform::IS_WINDOWS {
+            let mut r = FakeRunner::new(&[]).answer("-0p", Ok(" -V:3.12 *  C:\\Py312\\python.exe\n -V:3.10   C:\\Py310\\python.exe\n"));
+            let py = Backend::Python { argv: s(&[r"C:\Windows\py.exe", "-3.12"]), minor: "3.12".into() };
+            assert_eq!(run_job(&Job::Minors { backend: py }, &uv_dir, &mut r), Ok(Outcome::Minors(s(&["3.10", "3.12"]))));
+        }
+        let plain = Backend::Python { argv: s(&[crate::platform::by_os(r"C:\Py311\python.exe", "/usr/bin/python3.11")]), minor: "3.11".into() };
+        assert_eq!(run_job(&Job::Minors { backend: plain }, &uv_dir, &mut FakeRunner::new(&[])), Ok(Outcome::Minors(s(&["3.11"]))));
     }
 
     #[test]
@@ -898,28 +972,42 @@ mod tests {
 
     #[test]
     fn interrupted_swap_is_recovered() {
-        let py = Backend::Python { argv: s(&[r"C:\Windows\py.exe", "-3.12"]), minor: "3.12".into() };
-        let job = Job::Provision { backend: py, target: Target::Container(p(r"C:\S\tool")), requested: "3.12".into(), dependencies: vec![], name: None };
-        let (venv, aside) = (p(r"C:\S\tool\.venv"), p(r"C:\S\tool\.venv.old"));
+        let u = uv_root();
+        let tool = scripts_root().join("tool");
+        let py_prog = crate::platform::by_os(r"C:\Windows\py.exe", "/usr/bin/python3");
+        let py = if crate::platform::IS_WINDOWS {
+            Backend::Python { argv: s(&[py_prog, "-3.12"]), minor: "3.12".into() }
+        } else {
+            Backend::Python { argv: s(&[py_prog]), minor: "3.12".into() }
+        };
+        let job = Job::Provision { backend: py, target: Target::Container(tool.clone()), requested: "3.12".into(), dependencies: vec![], name: None };
+        let (venv, aside) = (tool.join(VENV_DIR), with_suffix(&tool.join(VENV_DIR), ".old"));
         // The working environment was moved aside and the new one never moved in: it is put
         // back before the build, so a failed build leaves it in place.
-        let mut r = FakeRunner::new(&[r"C:\S\tool\.venv.old\Scripts\python.exe", r"C:\S\tool\python-runtime.json"]).answer("pip install", Err("no wheel"));
-        assert!(run_job(&job, Path::new(r"C:\u"), &mut r).is_err());
+        let aside_py = venv_python(&aside).to_string_lossy().into_owned();
+        let marker_f = tool.join(MARKER).to_string_lossy().into_owned();
+        let mut r = FakeRunner::new(&[aside_py.as_str(), marker_f.as_str()]).answer("pip install", Err("no wheel"));
+        assert!(run_job(&job, &u, &mut r).is_err());
         assert_eq!(r.calls[0], Call::Rename(aside.clone(), venv.clone()));
-        assert!(r.has(r"C:\S\tool\.venv\Scripts\python.exe") && !r.has(r"C:\S\tool\.venv.old"));
+        assert!(r.exists(&venv_python(&venv)) && !r.exists(&aside));
         // A .old beside a working environment is removed.
-        let mut r = FakeRunner::new(&[r"C:\S\tool\.venv\Scripts\python.exe", r"C:\S\tool\.venv.old\Scripts\python.exe"]).answer("pip install", Err("no wheel"));
-        assert!(run_job(&job, Path::new(r"C:\u"), &mut r).is_err());
+        let venv_py = venv_python(&venv).to_string_lossy().into_owned();
+        let mut r = FakeRunner::new(&[venv_py.as_str(), aside_py.as_str()]).answer("pip install", Err("no wheel"));
+        assert!(run_job(&job, &u, &mut r).is_err());
         assert_eq!(r.calls[0], Call::Remove(aside));
-        assert!(r.has(r"C:\S\tool\.venv\Scripts\python.exe") && !r.has(r"C:\S\tool\.venv.old"));
+        assert!(r.exists(&venv_python(&venv)) && !r.exists(&with_suffix(&venv, ".old")));
 
         // The update check upgrades only `<minor>` folders, not a shared `.old` with a marker.
         let current = format!("uv {UV_VERSION} (x)");
-        let files = [r"C:\u\bin\uv.exe", r"C:\u\venvs\3.12\python-runtime.json", r"C:\u\venvs\3.12.old\python-runtime.json"];
+        let uv_p = uv_exe(&u).to_string_lossy().into_owned();
+        let m_312 = shared_venv(&u, "3.12").join(MARKER).to_string_lossy().into_owned();
+        let m_old = with_suffix(&shared_venv(&u, "3.12"), ".old").join(MARKER).to_string_lossy().into_owned();
+        let files = [uv_p.as_str(), m_312.as_str(), m_old.as_str()];
         let mut r = FakeRunner::new(&files).answer("--version", Ok(current.as_str()));
-        assert!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, Path::new(r"C:\u"), &mut r).is_ok());
+        assert!(run_job(&Job::CheckForUpdate { arch: Arch::X64 }, &u, &mut r).is_ok());
         let upgrades: Vec<&Call> = r.calls.iter().filter(|c| matches!(c, Call::Run(st) if st.args.contains(&"install".to_string()))).collect();
         assert_eq!(upgrades.len(), 1, "{:?}", r.calls);
-        assert!(matches!(upgrades[0], Call::Run(st) if st.args.iter().any(|a| a.contains(r"venvs\3.12\Scripts"))), "{upgrades:?}");
+        let expected_py = venv_python(&shared_venv(&u, "3.12")).to_string_lossy().into_owned();
+        assert!(matches!(upgrades[0], Call::Run(st) if st.args.contains(&expected_py)), "{upgrades:?}");
     }
 }

@@ -193,10 +193,10 @@ pub fn autolaunch_folder(scripts: &Path) -> PathBuf {
 }
 
 /// A folder that runs as one script: a uv environment, `.venv` with its interpreter plus the
-/// `python-runtime.json` marker (`SR:98-107`, Windows' `Scripts\python.exe`). Its main
+/// `python-runtime.json` marker (`SR:98-107`, `Scripts\python.exe` on Windows, `bin/python` on Unix). Its main
 /// `<dir>\<name>\<name>.py` is not checked here (`checkForMain:NO`, `M:522-525`).
 pub fn is_full_environment(dir: &Path, fs: &dyn Fs) -> bool {
-    fs.is_file(&dir.join(".venv").join("Scripts").join("python.exe")) && fs.is_file(&dir.join("python-runtime.json"))
+    fs.is_file(&crate::script_runtime::venv_python(&dir.join(crate::script_runtime::VENV_DIR))) && fs.is_file(&dir.join("python-runtime.json"))
 }
 
 /// One Scripts menu item: a script (a `.py` file or a full environment) or a folder of them.
@@ -499,7 +499,7 @@ mod tests {
 
     fn tree_fs(root: &Path, with_marker: bool) -> FakeFs {
         let mut fs = FakeFs::default();
-        for f in ["b.py", "A.py", ".hidden.py", "notes.txt", "x.scpt", "pack.its", r"zeta\z.py", r"Empty\readme.md", r".git\c.py", r"__pycache__\m.cpython-312.pyc", r"AutoLaunch\run.py", r"AutoLaunch\auto.its", r"Full\Full\Full.py", r"Full\setup.cfg", r"Full\.venv\Scripts\python.exe"] {
+        for f in ["b.py", "A.py", ".hidden.py", "notes.txt", "x.scpt", "pack.its", r"zeta\z.py", r"Empty\readme.md", r".git\c.py", r"__pycache__\m.cpython-312.pyc", r"AutoLaunch\run.py", r"AutoLaunch\auto.its", r"Full\Full\Full.py", r"Full\setup.cfg", crate::platform::by_os(r"Full\.venv\Scripts\python.exe", "Full/.venv/bin/python")] {
             fs.file(root, f);
         }
         if with_marker {

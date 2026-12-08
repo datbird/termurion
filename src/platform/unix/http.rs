@@ -227,6 +227,129 @@ fn fetch_text_limited(url: &str, timeout: Option<f64>, limit: usize) -> super::s
     }
 }
 
+/// Streams an HTTPS URL directly to a `localfs`-judged file with a `max_bytes` cap,
+/// following HTTPS-to-HTTPS redirects up to `MAX_REDIRECTS` (never forwarding auth headers or
+/// downgrading to plain HTTP), checking `cancel` periodically, and removing any partial file on
+/// error or cancel.
+pub fn download_https_to_file(
+    url: &str,
+    to: &std::path::Path,
+    cancel: Option<&AtomicBool>,
+    timeout: Duration,
+    max_bytes: u64,
+) -> Result<(), String> {
+    use std::io::Write;
+    let canceled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+    if canceled() {
+        return Err("Canceled".to_string());
+    }
+    let mut target = parse_url(url)?;
+    if !target.secure {
+        return Err("Only https URLs are allowed.".to_string());
+    }
+    let parent = to.parent().ok_or_else(|| format!("Invalid destination path: {}", to.display()))?;
+    let file_name = to.file_name().ok_or_else(|| format!("Invalid destination path: {}", to.display()))?;
+    let judged_parent = crate::localfs::judge_io(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+    crate::localfs::create_dir_all(&judged_parent).map_err(|e| format!("Could not create {}: {e}", parent.display()))?;
+    let dest = judged_parent.unfollowed(file_name).ok_or_else(|| crate::localfs::refused().to_string())?;
+    if let Some(judged_to) = crate::localfs::LocalPath::judge(to)
+        && crate::localfs::lstat(&judged_to).is_ok_and(|s| s.is_dir && !s.is_reparse)
+    {
+        return Err(format!("{} is a directory.", to.display()));
+    }
+    let _ = crate::localfs::remove_unfollowed(&dest);
+    let mut out = crate::localfs::open_unfollowed(&dest, |o| {
+        o.write(true).create_new(true);
+    })
+    .map_err(|e| format!("Could not create {}: {e}", to.display()))?;
+
+    let res = (|| -> Result<(), String> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut redirects = 0;
+        loop {
+            if canceled() {
+                return Err("Canceled".to_string());
+            }
+            let remaining = match deadline {
+                Some(d) => {
+                    let left = d.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Err(TIMEOUT_TEXT.to_string());
+                    }
+                    Some(left)
+                }
+                None => None,
+            };
+            let agent = build_agent(&Proxy::System, true, remaining.unwrap_or(Duration::ZERO), remaining)?;
+            let mut response = run_request(&agent, "GET", &target_url(&target), &[], &[]).map_err(|f| match f {
+                Ok(e) => ureq_error_text(&e),
+                Err(msg) => msg,
+            })?;
+            let status = u32::from(response.status().as_u16());
+            if matches!(status, 301 | 302 | 303 | 307 | 308)
+                && let Some(loc_val) = response.headers().get(ureq::http::header::LOCATION)
+            {
+                if redirects == MAX_REDIRECTS {
+                    return Err(TOO_MANY_REDIRECTS.to_string());
+                }
+                redirects += 1;
+                let loc = loc_val
+                    .to_str()
+                    .map(str::trim)
+                    .map_err(|_| redirect_refused("an address Termurion cannot read"))?;
+                target = resolve_redirect(&target, loc, true)?;
+                if !target.secure {
+                    return Err(redirect_refused("plain http"));
+                }
+                continue;
+            }
+            if !(200..=299).contains(&status) {
+                return Err(format!("Download failed with HTTP status {status}."));
+            }
+            if let Some(len) = response
+                .headers()
+                .get(ureq::http::header::CONTENT_LENGTH)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                && len > max_bytes
+            {
+                return Err(TOO_LARGE.to_string());
+            }
+            let mut reader = response.body_mut().as_reader();
+            let mut buf = vec![0u8; READ_SIZE];
+            let mut written: u64 = 0;
+            loop {
+                if canceled() {
+                    return Err("Canceled".to_string());
+                }
+                if deadline.is_some_and(|d| Instant::now() >= d) {
+                    return Err(TIMEOUT_TEXT.to_string());
+                }
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => {
+                        out.flush().map_err(|e| format!("Could not write {}: {e}", to.display()))?;
+                        return Ok(());
+                    }
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(ureq_error_text(&ureq::Error::from(e))),
+                };
+                written = written
+                    .checked_add(n as u64)
+                    .filter(|&w| w <= max_bytes)
+                    .ok_or_else(|| TOO_LARGE.to_string())?;
+                out.write_all(&buf[..n]).map_err(|e| format!("Could not write {}: {e}", to.display()))?;
+            }
+        }
+    })();
+
+    drop(out);
+    if res.is_err() {
+        let _ = crate::localfs::remove_unfollowed(&dest);
+    }
+    res
+}
+
 enum Fail {
     Text(String),
     Stopped,
@@ -1263,5 +1386,32 @@ mod tests {
         let ok_p = Proxy::HttpsOnly { host: "proxy.test".into(), port: 8080 };
         assert!(build_agent(&ok_p, true, Duration::from_secs(1), None).is_ok());
         assert!(build_agent(&Proxy::HttpsOnly { host: "::1".into(), port: 8080 }, true, Duration::from_secs(1), None).is_ok());
+    }
+
+    #[test]
+    fn download_https_enforces_scheme_redirects_and_localfs() {
+        let td = crate::test_tmp::TempDir::new("unix-http-dl");
+        let dest = td.join("out.bin");
+
+        // Refuses plain http://, file://, and network destination paths.
+        assert!(download_https_to_file("http://127.0.0.1/uv.tar.gz", &dest, None, Duration::from_secs(5), 1024).is_err());
+        assert!(download_https_to_file("file:///etc/passwd", &dest, None, Duration::from_secs(5), 1024).is_err());
+        assert!(!dest.exists());
+
+        let canceled = AtomicBool::new(true);
+        assert_eq!(
+            download_https_to_file("https://github.com/astral-sh/uv/releases/download/0.12.19/uv.tar.gz", &dest, Some(&canceled), Duration::from_secs(5), 1024).unwrap_err(),
+            "Canceled"
+        );
+        assert!(!dest.exists());
+
+        assert!(download_https_to_file("https://github.com/a", std::path::Path::new("//attacker/share/out.bin"), None, Duration::from_secs(5), 1024).is_err());
+
+        // Redirect helper allows HTTPS-to-HTTPS cross-host (GitHub Releases -> CDN) and refuses HTTP downgrade.
+        let gh = parse_url("https://github.com/astral-sh/uv/releases/download/0.12.19/uv.tar.gz").unwrap();
+        let cdn = resolve_redirect(&gh, "https://objects.githubusercontent.com/github-production-release-asset/uv.tar.gz", true).unwrap();
+        assert!(cdn.secure && cdn.host == "objects.githubusercontent.com");
+        assert!(resolve_redirect(&gh, "http://objects.githubusercontent.com/uv.tar.gz", true).is_err());
+        assert!(resolve_redirect(&gh, "file:///etc/passwd", true).is_err());
     }
 }

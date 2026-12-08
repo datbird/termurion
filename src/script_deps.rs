@@ -262,10 +262,12 @@ mod tests {
     #[test]
     fn dependency_editor_follows_iterm2() {
         // Task 1's tree as the scan gives it (folders first, then names ignoring case).
-        let root = Path::new(r"C:\S");
+        let root = Path::new(crate::platform::by_os(r"C:\S", "/S"));
+        let auto_run = root.join("AutoLaunch").join("run.py");
+        let zeta_z = root.join("zeta").join("z.py");
         let tree = vec![
-            folder(&root.join("AutoLaunch"), vec![script(&root.join(r"AutoLaunch\run.py"), false)]),
-            folder(&root.join("zeta"), vec![script(&root.join(r"zeta\z.py"), false)]),
+            folder(&root.join("AutoLaunch"), vec![script(&auto_run, false)]),
+            folder(&root.join("zeta"), vec![script(&zeta_z, false)]),
             script(&root.join("A.py"), false),
             script(&root.join("b.py"), false),
             script(&root.join("Full"), true),
@@ -273,7 +275,7 @@ mod tests {
         let choices = script_choices(&tree);
         let titles: Vec<&str> = choices.iter().map(|c| c.0.as_str()).collect();
         assert_eq!(titles, ["A.py", "AutoLaunch/run.py", "Full", "b.py", "zeta/z.py"]);
-        assert_eq!(choices[1].1, root.join(r"AutoLaunch\run.py"));
+        assert_eq!(choices[1].1, auto_run);
         let full: Vec<bool> = choices.iter().map(|c| c.2).collect();
         assert_eq!(full, [false, false, true, false, false]);
 
@@ -284,12 +286,14 @@ mod tests {
 
         assert_eq!(after_upgrade("aiohttp>=3.1", "3.14.3"), "aiohttp>=3.14.3");
         assert_eq!(after_upgrade("requests", "2.32.3"), "requests>=2.32.3");
-        assert_eq!(upgrade_folder(Path::new(r"C:\S\tool.py")), PathBuf::from(r"C:\S\tool"));
+        assert_eq!(upgrade_folder(&root.join("tool.py")), root.join("tool"));
 
         assert_eq!(uninstall_failed("x"), "Uninstall of x failed. Check the pip output for errors.");
-        assert_eq!(folder_exists(Path::new(r"C:\S\tool")), "Can\u{2019}t upgrade because C:\\S\\tool already exists");
-        assert_eq!(error_creating(Path::new(r"C:\a"), "e"), "Error creating C:\\a: e");
-        assert_eq!(error_moving(Path::new(r"C:\a"), Path::new(r"C:\b"), "e"), "Error moving C:\\a to C:\\b: e");
+        assert_eq!(folder_exists(&root.join("tool")), format!("Can\u{2019}t upgrade because {} already exists", root.join("tool").display()));
+        let pa = Path::new(crate::platform::by_os(r"C:\a", "/a"));
+        let pb = Path::new(crate::platform::by_os(r"C:\b", "/b"));
+        assert_eq!(error_creating(pa, "e"), format!("Error creating {}: e", pa.display()));
+        assert_eq!(error_moving(pa, pb, "e"), format!("Error moving {} to {}: e", pa.display(), pb.display()));
         assert_eq!(upgrade_error("e"), "Please file a bug report at https://github.com/datbird/termurion/issues. The following error occurred while upgrading a dependency: e");
         assert_eq!((ADD_HEADING, ADD_TEXT, RUN_HEADING, RUN_ID), ("Add Dependency", "What dependency would you like to add?", "Run this Command?", "DependencyEditorPip3Confirmation"));
         assert_eq!((INSTALL_CHECK_PIP, INSTALLATION_FAILED, REMOVAL_FAILED, COULD_NOT_CHANGE, ERROR), ("Check the pip output for errors.", "Installation Failed", "Removal Failed", "Could Not Change Python Version", "Error"));
@@ -300,15 +304,14 @@ mod tests {
 
     #[test]
     fn pip_commands_follow_iterm2() {
-        let venv = Path::new(r"C:\S\t\.venv");
-        // Joined with the OS separator: C:\S\t\.venv\Scripts\python.exe on Windows.
-        let python = &venv.join("Scripts").join("python.exe").to_string_lossy().to_string();
-        let uv_path = Path::new(r"C:\u").join("bin").join("uv.exe");
+        let venv = Path::new(crate::platform::by_os(r"C:\S\t\.venv", "/S/t/.venv"));
+        let python = rt::venv_python(venv).to_string_lossy().to_string();
+        let uv_path = rt::uv_exe(Path::new(crate::platform::by_os(r"C:\u", "/u")));
         let uv = Backend::Uv(uv_path.clone());
         let (program, args, env) = pip_command(&uv, venv, &s(&["install", "x"]));
         assert_eq!(program, uv_path);
-        assert_eq!(args, s(&["pip", "install", "x", "--only-binary", ":all:", "--python", python]));
-        assert_eq!(env, rt::uv_env(Path::new(r"C:\u"), true));
+        assert_eq!(args, s(&["pip", "install", "x", "--only-binary", ":all:", "--python", &python]));
+        assert_eq!(env, rt::uv_env(Path::new(crate::platform::by_os(r"C:\u", "/u")), true));
 
         let py = Backend::Python { argv: s(&["py.exe", "-3.12"]), minor: "3.12".into() };
         let (program, args, env) = pip_command(&py, venv, &s(&["install", "x"]));
@@ -369,13 +372,22 @@ mod tests {
         assert_eq!(configured_index(&py, venv, &env(&[("UV_DEFAULT_INDEX", "https://a")]), &none), None);
         // pip's configuration files: the user's, the machine's, the environment's, and
         // PIP_CONFIG_FILE's.
-        let only = |want: &'static str| move |p: &Path| p == Path::new(want);
-        let dirs = env(&[("APPDATA", r"C:\A"), ("ProgramData", r"C:\P")]);
-        for file in [r"C:\A\pip\pip.ini", r"C:\P\pip\pip.ini", r"C:\S\t\.venv\pip.ini"] {
-            assert_eq!(configured_index(&py, venv, &dirs, &only(file)).as_deref(), Some(PIP_CONFIG_INDEX), "{file}");
+        let only = |want: PathBuf| move |p: &Path| p == want.as_path();
+        let dir_a = crate::platform::by_os(r"C:\A", "/A");
+        let dir_p = crate::platform::by_os(r"C:\P", "/P");
+        let venv = Path::new(crate::platform::by_os(r"C:\S\t\.venv", "/S/t/.venv"));
+        let dirs = env(&[("APPDATA", dir_a), ("ProgramData", dir_p)]);
+        for file in [
+            Path::new(dir_a).join("pip").join("pip.ini"),
+            Path::new(dir_p).join("pip").join("pip.ini"),
+            venv.join("pip.ini"),
+        ] {
+            let label = file.display().to_string();
+            assert_eq!(configured_index(&py, venv, &dirs, &only(file)).as_deref(), Some(PIP_CONFIG_INDEX), "{label}");
         }
-        assert_eq!(configured_index(&py, venv, &env(&[("PIP_CONFIG_FILE", r"C:\c.ini")]), &only(r"C:\c.ini")).as_deref(), Some(PIP_CONFIG_INDEX));
-        assert_eq!(configured_index(&py, venv, &env(&[("PIP_CONFIG_FILE", r"C:\c.ini")]), &none), None);
+        let cfg_file = crate::platform::by_os(r"C:\c.ini", "/c.ini");
+        assert_eq!(configured_index(&py, venv, &env(&[("PIP_CONFIG_FILE", cfg_file)]), &only(PathBuf::from(cfg_file))).as_deref(), Some(PIP_CONFIG_INDEX));
+        assert_eq!(configured_index(&py, venv, &env(&[("PIP_CONFIG_FILE", cfg_file)]), &none), None);
         // PIP_CONFIG_FILE=nul (os.devnull) turns every file off.
         let mut off = dirs.clone();
         off.push(("PIP_CONFIG_FILE".into(), "nul".into()));
@@ -386,7 +398,7 @@ mod tests {
         assert_eq!(configured_index(&py, venv, &both, &|_| true).as_deref(), Some("https://p"));
         let mut extra = dirs.clone();
         extra.push(("PIP_EXTRA_INDEX_URL".into(), "https://e".into()));
-        assert_eq!(configured_index(&py, venv, &extra, &only(r"C:\A\pip\pip.ini")).as_deref(), Some("the index your pip configuration names or https://e"));
+        assert_eq!(configured_index(&py, venv, &extra, &only(Path::new(dir_a).join("pip").join("pip.ini"))).as_deref(), Some("the index your pip configuration names or https://e"));
         // A file on a network path counts, never probed.
         assert_eq!(configured_index(&py, venv, &env(&[("PIP_CONFIG_FILE", r"\\h\s\pip.ini")]), &none).as_deref(), Some(PIP_CONFIG_INDEX));
         assert_eq!(configured_index(&py, venv, &env(&[("APPDATA", r"\\h\home")]), &none).as_deref(), Some(PIP_CONFIG_INDEX));
@@ -411,7 +423,7 @@ mod tests {
         let (uv, venv) = (Path::new(r"C:\u\bin\uv.exe"), Path::new(r"C:\S\t\.venv"));
         assert_eq!(marker_backend(&marker, uv, venv), Backend::Uv(uv.to_path_buf()));
         let venv_marker = rt::Marker { backend: "venv".into(), ..marker };
-        assert_eq!(marker_backend(&venv_marker, uv, venv), Backend::Python { argv: s(&[r"C:\S\t\.venv\Scripts\python.exe"]), minor: "3.12".into() });
+        assert_eq!(marker_backend(&venv_marker, uv, venv), Backend::Python { argv: vec![rt::venv_python(venv).to_string_lossy().into_owned()], minor: "3.12".into() });
         // The name and environment version stay; the version and dependencies are the new ones.
         let text = rt::setup_cfg_text("t", &s(&["iterm2", "x"]), true, "3.10", 80);
         let out = setup_cfg_with(&text, &s(&["iterm2", "x", "y"]), "3.12").unwrap();

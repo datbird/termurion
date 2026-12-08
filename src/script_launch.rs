@@ -293,28 +293,30 @@ mod tests {
 
     #[test]
     fn classify_follows_iterm2() {
-        let s = PathBuf::from(r"C:\S");
+        let s = PathBuf::from(crate::platform::by_os(r"C:\S", "/S"));
         let mut fs = FakeFs::default();
         fs.file(&s.join("a.py"));
         // A full environment as in Task 1.
-        for rel in [r"Full\.venv\Scripts\python.exe", r"Full\python-runtime.json", r"Full\setup.cfg", r"Full\Full\Full.py"] {
-            fs.file(&s.join(rel));
-        }
-        for rel in [r"Gone\setup.cfg", r"Gone\python-runtime.json", r"Gone\Gone\Gone.py"] {
-            fs.file(&s.join(rel));
-        }
-        fs.file(&s.join(r"Folder\x.txt"));
+        fs.file(&crate::script_runtime::venv_python(&s.join("Full").join(".venv")));
+        fs.file(&s.join("Full").join("python-runtime.json"));
+        fs.file(&s.join("Full").join("setup.cfg"));
+        fs.file(&s.join("Full").join("Full").join("Full.py"));
+        fs.file(&s.join("Gone").join("setup.cfg"));
+        fs.file(&s.join("Gone").join("python-runtime.json"));
+        fs.file(&s.join("Gone").join("Gone").join("Gone.py"));
+        fs.file(&s.join("Folder").join("x.txt"));
         fs.file(&s.join("notes.txt"));
         let a = s.join("a.py");
         let first = |p: &Path| (p == a.as_path()).then(|| "#!/usr/bin/env python3.10\n".to_string());
 
         assert_eq!(classify(&a, &fs, &first), Kind::Basic { script: a.clone(), version: Some("3.10".into()) });
-        let full = Kind::Full { container: s.join("Full"), main: s.join(r"Full\Full\Full.py") };
+        let full_main = s.join("Full").join("Full").join("Full.py");
+        let full = Kind::Full { container: s.join("Full"), main: full_main.clone() };
         assert_eq!(classify(&s.join("Full"), &fs, &first), full);
-        assert_eq!(classify(&s.join(r"Full\Full\Full.py"), &fs, &first), full, "the inner main redirects");
-        assert_eq!(full_container_for_main(&s.join(r"Full\Full\Full.py"), &fs), Some(s.join("Full")));
+        assert_eq!(classify(&full_main, &fs, &first), full, "the inner main redirects");
+        assert_eq!(full_container_for_main(&full_main, &fs), Some(s.join("Full")));
         assert_eq!(classify(&s.join("Gone"), &fs, &first), Kind::NeedsRebuild { container: s.join("Gone") });
-        let gone_main = s.join(r"Gone\Gone\Gone.py");
+        let gone_main = s.join("Gone").join("Gone").join("Gone.py");
         assert_eq!(classify(&gone_main, &fs, &first), Kind::Basic { script: gone_main.clone(), version: None }, "no redirect without an environment");
         assert_eq!(full_container_for_main(&gone_main, &fs), None);
         assert_eq!(classify(&s.join("Folder"), &fs, &first), Kind::Malformed(s.join("Folder")));
@@ -325,14 +327,15 @@ mod tests {
         let basic = classify(&a, &fs, &first);
         assert_eq!(entry_name(&basic), "a");
         assert_eq!(entry_name(&full), "Full");
-        assert_eq!((full_path(&full), main_path(&full)), (s.join("Full"), s.join(r"Full\Full\Full.py")));
+        assert_eq!((full_path(&full), main_path(&full)), (s.join("Full"), full_main));
         assert_eq!((full_path(&basic), main_path(&basic)), (a.clone(), a));
     }
 
     #[test]
     fn launch_env_follows_iterm2() {
         let base = vec![("Path", "C:\\W"), ("PYTHONPATH", "x"), ("It2_Suite", "s"), ("HOME", "h")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect::<Vec<_>>();
-        let env = launch_env(base.clone(), "c00kie", "KEY", Some(Path::new(r"C:\v")), true);
+        let venv = Path::new(crate::platform::by_os(r"C:\v", "/v"));
+        let env = launch_env(base.clone(), "c00kie", "KEY", Some(venv), true);
         let get = |env: &[(String, String)], k: &str| env.iter().find(|(n, _)| n.eq_ignore_ascii_case(k)).map(|(_, v)| v.clone());
         assert_eq!(get(&env, "Path").as_deref(), Some("C:\\W"));
         assert_eq!(get(&env, "HOME").as_deref(), Some("h"));
@@ -340,16 +343,18 @@ mod tests {
         assert_eq!(get(&env, "ITERM2_KEY").as_deref(), Some("KEY"));
         assert_eq!(get(&env, "PYTHONUNBUFFERED").as_deref(), Some("1"));
         assert_eq!(get(&env, "PYTHONIOENCODING").as_deref(), Some("utf-8"));
-        assert_eq!(get(&env, "SSL_CERT_FILE").as_deref(), Some(r"C:\v\Lib\site-packages\certifi\cacert.pem"));
+        let expected_certifi = crate::script_runtime::certifi_path(venv).to_string_lossy().into_owned();
+        assert_eq!(get(&env, "SSL_CERT_FILE").as_deref(), Some(expected_certifi.as_str()));
         assert_eq!(get(&env, "PYTHONPATH"), None);
         assert_eq!(get(&env, "IT2_SUITE"), None);
         assert_eq!(env.len(), 7);
-        let env = launch_env(base, "c00kie", "KEY", Some(Path::new(r"C:\v")), false);
+        let env = launch_env(base, "c00kie", "KEY", Some(venv), false);
         assert_eq!(get(&env, "SSL_CERT_FILE"), None);
 
-        let (py, s) = (Path::new(r"C:\v\Scripts\python.exe"), Path::new(r"C:\S\a.py"));
-        assert_eq!(console_line(py, s, &["a b".into()]), format!("{} {} a b\n", py.display(), s.display()));
-        assert_eq!(console_line(py, s, &[]), format!("{} {}\n", py.display(), s.display()));
+        let py = crate::script_runtime::venv_python(venv);
+        let s = Path::new(crate::platform::by_os(r"C:\S\a.py", "/S/a.py"));
+        assert_eq!(console_line(&py, s, &["a b".into()]), format!("{} {} a b\n", py.display(), s.display()));
+        assert_eq!(console_line(&py, s, &[]), format!("{} {}\n", py.display(), s.display()));
     }
 
     #[test]

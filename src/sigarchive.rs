@@ -75,6 +75,11 @@ pub trait Verifier {
     /// Checks the chain of `certs` (leaf first) and `signature` over `digest` with the leaf's key;
     /// the leaf's common name on success.
     fn verify(&self, certs: &[Vec<u8>], digest: &[u8; 32], signature: &[u8]) -> Result<Option<String>, SigError>;
+    /// Checks the chain of `certs` (leaf first) and `signature` over `signed_bytes` (whose SHA-256
+    /// is `digest`) with the leaf's key; defaults to forwarding to `verify`.
+    fn verify_bytes(&self, certs: &[Vec<u8>], _signed_bytes: &[u8], digest: &[u8; 32], signature: &[u8]) -> Result<Option<String>, SigError> {
+        self.verify(certs, digest, signature)
+    }
     /// The common name of the DER certificate's issuer, for the confirmation (None when unknown).
     fn issuer(&self, _cert: &[u8]) -> Option<String> {
         None
@@ -262,7 +267,8 @@ pub fn digest(bytes: &[u8], signed_len: u64) -> [u8; 32] {
 pub fn verify_its(bytes: &[u8], v: &dyn Verifier) -> Result<(Parsed, Option<String>), SigError> {
     let parsed = parse(bytes)?;
     let d = digest(bytes, parsed.signed_len);
-    let name = v.verify(&parsed.certificates, &d, &parsed.signature2)?;
+    let end = usize::try_from(parsed.signed_len).unwrap_or(usize::MAX).min(bytes.len());
+    let name = v.verify_bytes(&parsed.certificates, &bytes[..end], &d, &parsed.signature2)?;
     Ok((parsed, name))
 }
 

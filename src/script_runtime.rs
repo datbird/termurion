@@ -32,7 +32,7 @@ pub fn uv_dir(appdata: &Path) -> PathBuf {
 
 /// Termurion's own uv (`UV:143-146`).
 pub fn uv_exe(uv_dir: &Path) -> PathBuf {
-    uv_dir.join("bin").join("uv.exe")
+    uv_dir.join("bin").join(crate::platform::exe_name("uv.exe", "uv"))
 }
 
 /// Where uv keeps the Pythons it downloads (`UV:152-154`).
@@ -55,14 +55,50 @@ pub fn shared_venv(uv_dir: &Path, minor: &str) -> PathBuf {
     venvs_dir(uv_dir).join(minor)
 }
 
-/// A Windows virtual environment's interpreter.
+/// A virtual environment's interpreter.
 pub fn venv_python(venv: &Path) -> PathBuf {
-    venv.join("Scripts").join("python.exe")
+    if crate::platform::IS_WINDOWS {
+        venv.join("Scripts").join("python.exe")
+    } else {
+        venv.join("bin").join("python")
+    }
 }
 
-/// The certifi roots inside a Windows virtual environment (`SSL_CERT_FILE`, `L:855-920`).
+/// The certifi roots inside a virtual environment (`SSL_CERT_FILE`, `L:855-920`).
 pub fn certifi_path(venv: &Path) -> PathBuf {
-    venv.join("Lib").join("site-packages").join("certifi").join("cacert.pem")
+    if crate::platform::IS_WINDOWS {
+        return venv.join("Lib").join("site-packages").join("certifi").join("cacert.pem");
+    }
+    let lib = venv.join("lib");
+    if let Some(judged_lib) = crate::localfs::LocalPath::judge(&lib)
+        && let Ok(entries) = crate::localfs::list_dir(&judged_lib, 256)
+    {
+        let mut best: Option<(String, PathBuf)> = None;
+        for (name, is_dir) in entries {
+            if !is_dir {
+                continue;
+            }
+            let Some(ver) = name.strip_prefix("python") else {
+                continue;
+            };
+            if ver.is_empty() || !numeric_version(ver) {
+                continue;
+            }
+            let Some(py_dir) = judged_lib.child(&name) else {
+                continue;
+            };
+            let pem = py_dir.path().join("site-packages").join("certifi").join("cacert.pem");
+            if crate::localfs::is_local_file(&pem)
+                && best.as_ref().is_none_or(|(b, _)| dotted(ver, b) == Ordering::Greater)
+            {
+                best = Some((ver.to_string(), pem));
+            }
+        }
+        if let Some((_, pem)) = best {
+            return pem;
+        }
+    }
+    lib.join(format!("python{DEFAULT_PYTHON}")).join("site-packages").join("certifi").join("cacert.pem")
 }
 
 /// The major and minor parts of a version: "3.12.4" is "3.12" (`UP:55-61`).
@@ -575,6 +611,14 @@ pub const UV_VERSION: &str = "0.12.19";
 pub const UV_SHA256_X64: &str = "6dbb02d79e419522f1c500f0adb1cddcff0cda7d59b0d66ea7f5e3b4a1b2f5f0";
 /// SHA-256 of `uv-aarch64-pc-windows-msvc.zip` in that release.
 pub const UV_SHA256_ARM64: &str = "115b54cb823bc48260670f5782001add6067ac8d98d18c8263a833704e287de9";
+/// SHA-256 of `uv-x86_64-apple-darwin.tar.gz` in that release.
+pub const UV_SHA256_MACOS_X64: &str = "cb5fa57bafe68fc0fb94b17f06bee0b0b9a7feb94ccbd110445afa0696e39273";
+/// SHA-256 of `uv-aarch64-apple-darwin.tar.gz` in that release.
+pub const UV_SHA256_MACOS_ARM64: &str = "a9a8df1eedeb192f2e47e40e2faabfb387db4b850209118786d42f89dde3e0ba";
+/// SHA-256 of `uv-x86_64-unknown-linux-gnu.tar.gz` in that release.
+pub const UV_SHA256_LINUX_X64: &str = "23bf5552d220e0842b65c862097b2ebaeba0064b74eda5e565e77fd25969d8c8";
+/// SHA-256 of `uv-aarch64-unknown-linux-gnu.tar.gz` in that release.
+pub const UV_SHA256_LINUX_ARM64: &str = "0804e9b164c64b6914182d5920c08551958a095986f10a3731056df701126436";
 /// The x64 zip's size (17,955,780 bytes) in whole megabytes as iTerm2 rounds it (`UV:1434`).
 pub const UV_MEGABYTES: u32 = 17;
 
@@ -593,6 +637,37 @@ pub fn uv_sha256(arch: Arch) -> &'static str {
         Arch::X64 => UV_SHA256_X64,
         Arch::Arm64 => UV_SHA256_ARM64,
     }
+}
+
+/// The pinned uv archive URL for the running OS and `arch`.
+pub fn uv_archive_url(arch: Arch) -> String {
+    if crate::platform::IS_WINDOWS {
+        return uv_zip_url(arch);
+    }
+    let cpu = match arch {
+        Arch::X64 => "x86_64",
+        Arch::Arm64 => "aarch64",
+    };
+    let os = if crate::platform::OS_NAME == "macOS" { "apple-darwin" } else { "unknown-linux-gnu" };
+    format!("https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-{cpu}-{os}.tar.gz")
+}
+
+/// The pinned uv archive's SHA-256 for the running OS and `arch`.
+pub fn uv_archive_sha256(arch: Arch) -> &'static str {
+    if crate::platform::IS_WINDOWS {
+        return uv_sha256(arch);
+    }
+    match (crate::platform::OS_NAME, arch) {
+        ("macOS", Arch::X64) => UV_SHA256_MACOS_X64,
+        ("macOS", Arch::Arm64) => UV_SHA256_MACOS_ARM64,
+        (_, Arch::X64) => UV_SHA256_LINUX_X64,
+        (_, Arch::Arm64) => UV_SHA256_LINUX_ARM64,
+    }
+}
+
+/// Staging archive filename used while downloading uv.
+pub fn uv_download_name() -> &'static str {
+    if crate::platform::IS_WINDOWS { ".uv-download.zip" } else { ".uv-download.tar.gz" }
 }
 
 /// The Scripts menu's runtime item (`SR:62-79`, uv on).
@@ -708,15 +783,41 @@ mod tests {
 
     #[test]
     fn layout_follows_windows() {
-        let uv = uv_dir(Path::new(r"C:\A"));
-        assert_eq!(uv, PathBuf::from(r"C:\A\Termurion\uv"));
-        assert_eq!(uv_exe(&uv), PathBuf::from(r"C:\A\Termurion\uv\bin\uv.exe"));
-        assert_eq!(python_install_dir(&uv), PathBuf::from(r"C:\A\Termurion\uv\python"));
-        assert_eq!(cache_dir(&uv), PathBuf::from(r"C:\A\Termurion\uv\cache"));
-        assert_eq!(venvs_dir(&uv), PathBuf::from(r"C:\A\Termurion\uv\venvs"));
-        assert_eq!(shared_venv(&uv, "3.12"), PathBuf::from(r"C:\A\Termurion\uv\venvs\3.12"));
-        assert_eq!(venv_python(Path::new(r"C:\v")), PathBuf::from(r"C:\v\Scripts\python.exe"));
-        assert_eq!(certifi_path(Path::new(r"C:\v")), PathBuf::from(r"C:\v\Lib\site-packages\certifi\cacert.pem"));
+        if crate::platform::IS_WINDOWS {
+            let uv = uv_dir(Path::new(r"C:\A"));
+            assert_eq!(uv, PathBuf::from(r"C:\A\Termurion\uv"));
+            assert_eq!(uv_exe(&uv), PathBuf::from(r"C:\A\Termurion\uv\bin\uv.exe"));
+            assert_eq!(python_install_dir(&uv), PathBuf::from(r"C:\A\Termurion\uv\python"));
+            assert_eq!(cache_dir(&uv), PathBuf::from(r"C:\A\Termurion\uv\cache"));
+            assert_eq!(venvs_dir(&uv), PathBuf::from(r"C:\A\Termurion\uv\venvs"));
+            assert_eq!(shared_venv(&uv, "3.12"), PathBuf::from(r"C:\A\Termurion\uv\venvs\3.12"));
+            assert_eq!(venv_python(Path::new(r"C:\v")), PathBuf::from(r"C:\v\Scripts\python.exe"));
+            assert_eq!(certifi_path(Path::new(r"C:\v")), PathBuf::from(r"C:\v\Lib\site-packages\certifi\cacert.pem"));
+        } else {
+            let base = Path::new("/tmp/a");
+            let uv = uv_dir(base);
+            let expected = base.join(crate::platform::paths::APP_FOLDER).join("uv");
+            assert_eq!(uv, expected);
+            assert_eq!(uv_exe(&uv), expected.join("bin").join("uv"));
+            assert_eq!(python_install_dir(&uv), expected.join("python"));
+            assert_eq!(cache_dir(&uv), expected.join("cache"));
+            assert_eq!(venvs_dir(&uv), expected.join("venvs"));
+            assert_eq!(shared_venv(&uv, "3.12"), expected.join("venvs").join("3.12"));
+            assert_eq!(venv_python(Path::new("/tmp/v")), PathBuf::from("/tmp/v/bin/python"));
+            assert_eq!(certifi_path(Path::new("/tmp/nonexistent-venv")), PathBuf::from(format!("/tmp/nonexistent-venv/lib/python{DEFAULT_PYTHON}/site-packages/certifi/cacert.pem")));
+
+            let _td = crate::test_tmp::TempDir::new("certifi-scan");
+            let v = _td.join("venv");
+            let p310 = v.join("lib").join("python3.10").join("site-packages").join("certifi");
+            let p312 = v.join("lib").join("python3.12").join("site-packages").join("certifi");
+            let p313_empty = v.join("lib").join("python3.13").join("site-packages").join("certifi");
+            std::fs::create_dir_all(&p310).unwrap();
+            std::fs::create_dir_all(&p312).unwrap();
+            std::fs::create_dir_all(&p313_empty).unwrap();
+            std::fs::write(p310.join("cacert.pem"), "old").unwrap();
+            std::fs::write(p312.join("cacert.pem"), "new").unwrap();
+            assert_eq!(certifi_path(&v), p312.join("cacert.pem"));
+        }
         assert_eq!((DEFAULT_PYTHON, SAFE_FALLBACK, VENV_DIR, MARKER, SETUP_CFG), ("3.12", "3.9", ".venv", "python-runtime.json", "setup.cfg"));
         assert_eq!(PACKAGES, ["iterm2", "certifi"]);
         let m = Marker { schema: 1, backend: "uv".into(), uv_version: "0.9.4".into(), python: "3.12".into(), remapped_from: None };
@@ -883,13 +984,46 @@ mod tests {
     fn uv_source_is_pinned() {
         assert_eq!(uv_zip_url(Arch::X64), format!("https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-x86_64-pc-windows-msvc.zip"));
         assert_eq!(uv_zip_url(Arch::Arm64), format!("https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-aarch64-pc-windows-msvc.zip"));
-        for sum in [UV_SHA256_X64, UV_SHA256_ARM64, uv_sha256(Arch::X64), uv_sha256(Arch::Arm64)] {
+        let all_sums = [
+            UV_SHA256_X64,
+            UV_SHA256_ARM64,
+            UV_SHA256_MACOS_X64,
+            UV_SHA256_MACOS_ARM64,
+            UV_SHA256_LINUX_X64,
+            UV_SHA256_LINUX_ARM64,
+            uv_sha256(Arch::X64),
+            uv_sha256(Arch::Arm64),
+            uv_archive_sha256(Arch::X64),
+            uv_archive_sha256(Arch::Arm64),
+        ];
+        for sum in all_sums {
             assert_eq!(sum.len(), 64);
             assert!(sum.chars().all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)), "{sum}");
         }
         assert_eq!((uv_sha256(Arch::X64), uv_sha256(Arch::Arm64)), (UV_SHA256_X64, UV_SHA256_ARM64));
-        // A digest pasted into both constants would pass the checks above.
-        assert_ne!(UV_SHA256_X64, UV_SHA256_ARM64);
+        // A digest pasted into two constants would pass the checks above.
+        let distinct: std::collections::BTreeSet<&str> = [
+            UV_SHA256_X64,
+            UV_SHA256_ARM64,
+            UV_SHA256_MACOS_X64,
+            UV_SHA256_MACOS_ARM64,
+            UV_SHA256_LINUX_X64,
+            UV_SHA256_LINUX_ARM64,
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(distinct.len(), 6);
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(uv_archive_url(Arch::X64), uv_zip_url(Arch::X64));
+            assert_eq!(uv_archive_sha256(Arch::X64), UV_SHA256_X64);
+            assert_eq!(uv_download_name(), ".uv-download.zip");
+        } else {
+            let suffix = if crate::platform::OS_NAME == "macOS" { "apple-darwin.tar.gz" } else { "unknown-linux-gnu.tar.gz" };
+            assert_eq!(uv_archive_url(Arch::X64), format!("https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-x86_64-{suffix}"));
+            assert_eq!(uv_archive_url(Arch::Arm64), format!("https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-aarch64-{suffix}"));
+            assert_ne!(uv_archive_sha256(Arch::X64), uv_archive_sha256(Arch::Arm64));
+            assert_eq!(uv_download_name(), ".uv-download.tar.gz");
+        }
         let parts: Vec<&str> = UV_VERSION.split('.').collect();
         assert_eq!(parts.len(), 3);
         assert!(parts.iter().all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit())));

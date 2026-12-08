@@ -771,11 +771,11 @@ pub(super) fn recycle(path: &Path) -> Result<(), String> {
     crate::platform::shellfs::recycle(path).map_err(String::from)
 }
 
-/// Runs tar.exe from System32 with `args` (never one from PATH).
+/// Runs system `tar` (`tar.exe` in System32 on Windows, `/usr/bin/tar` or `/bin/tar` on Unix) with `args`.
 pub(super) fn run_tar(args: Vec<String>) -> Result<(), String> {
     let mut runner = RealRunner::new(std::sync::mpsc::channel().0);
     use crate::script_provision::Runner;
-    runner.run(&crate::script_provision::Step { program: RealRunner::system_tool("tar.exe")?, args, env: Vec::new() }).map(|_| ())
+    runner.run(&crate::script_provision::Step { program: RealRunner::system_tool(crate::platform::exe_name("tar.exe", "tar"))?, args, env: Vec::new() }).map(|_| ())
 }
 
 pub(super) use sa::stage_entries;
@@ -860,10 +860,101 @@ fn export_kind(path: &Path) -> Option<bool> {
     (crate::localfs::is_local_dir(path) && crate::localfs::local_exists(&path.join(sa::SETUP_CFG)) && runtime && crate::localfs::local_exists(&path.join(&name).join(format!("{name}.py")))).then_some(true)
 }
 
+/// Writes a stored zip archive on Linux (where GNU tar has no `--format zip`) using `localfs`.
+fn write_export_zip_linux(zip: &Path, parent: &Path, name: &str) -> Result<(), String> {
+    use std::io::Write;
+    let parent_lp = crate::localfs::judge_io(parent).map_err(|e| e.to_string())?;
+    let base = parent_lp.child(name).ok_or_else(|| crate::localfs::refused().to_string())?;
+    let mut entries: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+    entries.push((format!("{name}/"), None));
+    let cfg = base.child(sa::SETUP_CFG).ok_or_else(|| crate::localfs::refused().to_string())?;
+    if crate::localfs::is_file(&cfg) {
+        let data = crate::localfs::read(&cfg).map_err(|e| e.to_string())?;
+        entries.push((format!("{name}/{}", sa::SETUP_CFG), Some(data)));
+    }
+    let inner = base.child(name).ok_or_else(|| crate::localfs::refused().to_string())?;
+    if crate::localfs::is_dir(&inner) {
+        fn collect(dir: &crate::localfs::LocalPath, prefix: &str, out: &mut Vec<(String, Option<Vec<u8>>)>) -> Result<(), String> {
+            out.push((format!("{prefix}/"), None));
+            let mut kids = crate::localfs::list_dir(dir, 4096).map_err(|e| e.to_string())?;
+            kids.sort_by(|a, b| a.0.cmp(&b.0));
+            for (k, is_dir) in kids {
+                let child = dir.child(&k).ok_or_else(|| crate::localfs::refused().to_string())?;
+                let rel = format!("{prefix}/{k}");
+                if is_dir {
+                    collect(&child, &rel, out)?;
+                } else if crate::localfs::is_file(&child) {
+                    let data = crate::localfs::read(&child).map_err(|e| e.to_string())?;
+                    out.push((rel, Some(data)));
+                }
+            }
+            Ok(())
+        }
+        collect(&inner, &format!("{name}/{name}"), &mut entries)?;
+    }
+
+    let mut out = Vec::new();
+    let mut central = Vec::new();
+    for (ename, data_opt) in &entries {
+        let is_dir = data_opt.is_none();
+        let data = data_opt.as_deref().unwrap_or(&[]);
+        let name_bytes = ename.as_bytes();
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let sum = crc.sum();
+        let flags: u16 = if ename.is_ascii() { 0 } else { 0x800 };
+        let offset = u32::try_from(out.len()).map_err(|_| "zip too large".to_string())?;
+        let dlen = u32::try_from(data.len()).map_err(|_| "entry too large".to_string())?;
+        let nlen = u16::try_from(name_bytes.len()).map_err(|_| "name too long".to_string())?;
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        out.extend([20u16, flags, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+        out.extend(sum.to_le_bytes());
+        out.extend(dlen.to_le_bytes());
+        out.extend(dlen.to_le_bytes());
+        out.extend(nlen.to_le_bytes());
+        out.extend(0u16.to_le_bytes());
+        out.extend(name_bytes);
+        out.extend(data);
+
+        let ext: u32 = if is_dir { 0o040_755u32 << 16 } else { 0o100_644u32 << 16 };
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        central.extend([0x031eu16, 20, flags, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+        central.extend(sum.to_le_bytes());
+        central.extend(dlen.to_le_bytes());
+        central.extend(dlen.to_le_bytes());
+        central.extend(nlen.to_le_bytes());
+        central.extend([0u16, 0, 0, 0].iter().flat_map(|v| v.to_le_bytes()));
+        central.extend(ext.to_le_bytes());
+        central.extend(offset.to_le_bytes());
+        central.extend(name_bytes);
+    }
+    let cd_offset = u32::try_from(out.len()).map_err(|_| "zip too large".to_string())?;
+    let cd_len = u32::try_from(central.len()).map_err(|_| "central directory too large".to_string())?;
+    let count = u16::try_from(entries.len()).map_err(|_| "too many entries".to_string())?;
+    out.extend(&central);
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    out.extend([0u16, 0, count, count].iter().flat_map(|v| v.to_le_bytes()));
+    out.extend(cd_len.to_le_bytes());
+    out.extend(cd_offset.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+
+    let zip_lp = crate::localfs::judge_io(zip).map_err(|e| e.to_string())?;
+    let mut f = crate::localfs::open_custom(&zip_lp, |o| {
+        o.write(true).create(true).truncate(true);
+    })
+    .map_err(|e| e.to_string())?;
+    f.write_all(&out).map_err(|e| e.to_string())
+}
+
 /// Writes `zip` from `<parent>\<name>`'s `setup.cfg` and inner folder (`EX:102-150`); a
 /// partial zip is removed.
 fn zip_to(zip: &Path, parent: &Path, name: &str) -> Result<(), String> {
-    run_tar(sa::export_tar_args(zip, parent, name)).map_err(|_| {
+    let res = if crate::platform::OS_NAME == "Linux" {
+        write_export_zip_linux(zip, parent, name)
+    } else {
+        run_tar(sa::export_tar_args(zip, parent, name))
+    };
+    res.map_err(|_| {
         remove_path(zip);
         sa::ZIP_FAILED.to_string()
     })
@@ -1767,22 +1858,22 @@ mod tests {
         let out = root.join("out");
         let layout = extract_archive(&zip, &out).unwrap();
         assert_eq!(layout, sa::Layout::Full { folder: out.join("tool"), name: "tool".into(), autolaunch: false });
-        assert_eq!(std::fs::read(out.join(r"tool\tool\tool.py")).unwrap(), body, "copied byte for byte");
-        let cfg = rt::SetupCfg::parse(&std::fs::read_to_string(out.join(r"tool\setup.cfg")).unwrap()).unwrap();
+        assert_eq!(std::fs::read(out.join("tool").join("tool").join("tool.py")).unwrap(), body, "copied byte for byte");
+        let cfg = rt::SetupCfg::parse(&std::fs::read_to_string(out.join("tool").join("setup.cfg")).unwrap()).unwrap();
         assert_eq!((cfg.name.as_str(), cfg.dependencies.clone(), cfg.python_version.clone()), ("tool", vec!["iterm2".to_string()], Some(rt::DEFAULT_PYTHON.to_string())));
-        assert!(!out.join(r"tool\metadata.json").exists(), "an unsigned zip holds no metadata");
+        assert!(!out.join("tool").join("metadata.json").exists(), "an unsigned zip holds no metadata");
 
         let full = scripts.join("Full");
         std::fs::create_dir_all(full.join("Full")).unwrap();
         std::fs::create_dir_all(full.join(".venv")).unwrap();
         std::fs::write(full.join("setup.cfg"), rt::setup_cfg_text("Full", &[], true, "3.12", 0)).unwrap();
         std::fs::write(full.join(rt::MARKER), "{}").unwrap();
-        std::fs::write(full.join(r"Full\Full.py"), "print(1)\n").unwrap();
+        std::fs::write(full.join("Full").join("Full.py"), "print(1)\n").unwrap();
         let zip = export_one(&full, true, &desktop).unwrap();
         assert_eq!(std::fs::read_to_string(full.join("metadata.json")).unwrap(), "{\"AutoLaunch\":true}");
         let out2 = root.join("out2");
         assert_eq!(extract_archive(&zip, &out2).unwrap(), sa::Layout::Full { folder: out2.join("Full"), name: "Full".into(), autolaunch: false });
-        assert!(!out2.join(r"Full\.venv").exists() && !out2.join(r"Full\python-runtime.json").exists(), "only setup.cfg and the inner folder");
+        assert!(!out2.join("Full").join(".venv").exists() && !out2.join("Full").join("python-runtime.json").exists(), "only setup.cfg and the inner folder");
 
         // Not a script: a plain folder, and a missing path.
         std::fs::create_dir_all(scripts.join("plain")).unwrap();
