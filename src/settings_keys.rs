@@ -4709,7 +4709,7 @@ mod tests {
                 "General",
                 Kind::String,
                 s(crate::links::AI_MANIFEST),
-                "URL to check for updates to the AI model catalog.\nThe catalog defines the built-in AI models (context window, capabilities, and the recommended model per vendor). Termurion ships its catalog with each release and never downloads a newer one, so this URL is not used.".into(),
+                "URL to check for updates to the AI model catalog.\nThe catalog defines the built-in AI models (context window, capabilities, and the recommended model per vendor). Termurion checks this HTTPS URL when you enable automatic model updates or click Update Now. Custom hosts ask for one-time consent before connecting.".into(),
             ),
             (
                 "AiChatVerboseConsoleLogging",

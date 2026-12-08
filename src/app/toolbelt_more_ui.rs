@@ -2094,7 +2094,8 @@ impl App {
     /// so far (no probe: this runs every frame while the tool shows, P2).
     pub(super) fn codecierge_gate(&self) -> (bool, bool) {
         let found = self.ai_discovery.all();
-        let Some(m) = crate::ai_model::configured(&self.globals, crate::ai_catalog::bundled(), &found) else { return (false, false) };
+        let catalog = crate::ai_catalog::catalog();
+        let Some(m) = crate::ai_model::configured(&self.globals, &catalog, &found) else { return (false, false) };
         (crate::chat_gate::gate_open(&self.globals, &crate::chat_gate::endpoint_of(&m)), crate::ai_model::has(&m, crate::ai_catalog::Feature::FunctionCalling))
     }
 
@@ -2147,7 +2148,8 @@ impl App {
             GetStarted::Stay => {}
             GetStarted::AskKey => {
                 let found = self.ai_found();
-                let vendor = crate::ai_models::effective_vendor(&self.globals, crate::ai_catalog::bundled(), &found);
+                let catalog = crate::ai_catalog::catalog();
+                let vendor = crate::ai_models::effective_vendor(&self.globals, &catalog, &found);
                 self.ask_ai_key(vendor, Some(&endpoint), super::ai_app::KeyThen::Codecierge(guid.to_string()));
             }
             GetStarted::Goal => self.codecierge_goal(guid),

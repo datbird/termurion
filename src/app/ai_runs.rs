@@ -140,22 +140,23 @@ impl App {
     /// The model a one-shot request uses, from the settings and the models found so far.
     pub(super) fn ai_model_now(&mut self) -> Option<Model> {
         let found = self.ai_found();
-        crate::ai_model::configured(&self.globals, crate::ai_catalog::bundled(), &found)
+        let catalog = crate::ai_catalog::catalog();
+        crate::ai_model::configured(&self.globals, &catalog, &found)
     }
 
     /// Whether a request to the default model has what it needs: a stored key for its vendor,
     /// or an endpoint that never takes one.
     pub(super) fn ai_has_key(&mut self) -> bool {
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
-        if let Some(m) = crate::ai_model::configured(&self.globals, catalog, &found) {
+        let catalog = crate::ai_catalog::catalog();
+        if let Some(m) = crate::ai_model::configured(&self.globals, &catalog, &found) {
             match crate::ai_policy::key_policy(&m.url, m.api, crate::ai_keys::choice_of(&m)) {
                 // The key the model names, the vendor's or its own, must be stored.
                 crate::ai_policy::KeyPolicy::VendorKey | crate::ai_policy::KeyPolicy::ModelKey => return crate::ai_keys::stored_for(&m).is_some(),
                 _ => return true,
             }
         }
-        let vendor = crate::ai_models::effective_vendor(&self.globals, catalog, &found);
+        let vendor = crate::ai_models::effective_vendor(&self.globals, &catalog, &found);
         crate::ai_keys::is_set(vendor)
     }
 

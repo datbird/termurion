@@ -604,6 +604,7 @@ pub mod terminfo;
 pub mod api_server;
 pub mod ai_settings;
 pub mod ai_catalog;
+pub mod ai_catalog_update;
 pub mod ai_complete;
 pub mod codecierge;
 pub mod ai_chat;

@@ -212,9 +212,9 @@ impl super::App {
             return CheckState::Done(verdict(Some(d), None));
         }
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
-        let economy = crate::ai_model::economy(&self.globals, catalog, &found);
-        let configured = crate::ai_model::configured(&self.globals, catalog, &found);
+        let catalog = crate::ai_catalog::catalog();
+        let economy = crate::ai_model::economy(&self.globals, &catalog, &found);
+        let configured = crate::ai_model::configured(&self.globals, &catalog, &found);
         let chosen = backend(&self.globals, economy, configured);
         if let Backend::Refused(e) = &chosen {
             // The person sees the question for that host (or why AI is off).

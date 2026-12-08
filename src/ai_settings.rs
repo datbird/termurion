@@ -33,6 +33,12 @@ pub const CUSTOM_HEADERS_ENABLED: &str = "AICustomHeadersEnabled";
 pub const CUSTOM_HEADERS: &str = "AICustomHeaders";
 pub const ZERO_DATA_RETENTION: &str = "AIZeroDataRetention";
 pub const MODEL_UPDATES: &str = "AIModelUpdatesEnabled";
+pub const CATALOG_URL: &str = "AiModelCatalogURL";
+/// Unix epoch seconds of the last successful AI model catalog check/update; never synced.
+pub const LAST_CATALOG_UPDATE: &str = "NoSyncLastAIModelCatalogUpdate";
+/// The hosts a person allowed AI model catalog fetches from; not a schema row, so import
+/// never brings it.
+pub const CATALOG_CONSENT: &str = "NoSyncAICatalogConsent";
 /// The hosts a person allowed requests to (Termurion's, ruling 1); not a schema row, so import
 /// never brings it.
 pub const CONSENT: &str = "NoSyncAIRequestConsent";
@@ -231,7 +237,7 @@ pub fn allowed(g: &Globals) -> bool {
 /// Import All) refuse, so none of them can bypass consent. The link scheme Always and Never
 /// lists (`link_scheme::stays_local`) are consent too: no file may open a scheme unasked (TWEAKS 6 review I2).
 pub fn guards_consent(key: &str) -> bool {
-    [ADMIN, ENABLE_AI, AI_COMPLETIONS, CONSENT, crate::ai_context::CONSENT_KEY, crate::quick_look_hover::ALLOWS_ALL_KEY].contains(&key)
+    [ADMIN, ENABLE_AI, AI_COMPLETIONS, CONSENT, CATALOG_CONSENT, crate::ai_context::CONSENT_KEY, crate::quick_look_hover::ALLOWS_ALL_KEY].contains(&key)
         || PERMISSIONS.iter().any(|(k, _)| *k == key)
         || crate::link_scheme::stays_local(key)
 }
@@ -320,7 +326,7 @@ mod tests {
 
     #[test]
     fn toggle_setting_never_reaches_ai_consent() {
-        for key in [ADMIN, ENABLE_AI, AI_COMPLETIONS, CONSENT, crate::ai_context::CONSENT_KEY, crate::quick_look_hover::ALLOWS_ALL_KEY] {
+        for key in [ADMIN, ENABLE_AI, AI_COMPLETIONS, CONSENT, CATALOG_CONSENT, crate::ai_context::CONSENT_KEY, crate::quick_look_hover::ALLOWS_ALL_KEY] {
             assert!(guards_consent(key), "{key}");
             assert!(!toggle_allowed(key), "{key}");
         }

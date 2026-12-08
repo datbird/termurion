@@ -42,6 +42,22 @@ pub enum AiRequest {
     BuildTester(tc::Probe),
     /// Start Fetch Models for an API with a `/models` listing into `State::lister`.
     BuildLister(ad::ListRequest),
+    /// Check for AI model catalog updates from `url`.
+    UpdateCatalog { url: String },
+}
+
+/// Inline status after an explicit catalog update check.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CatalogStatus {
+    Updated(String),
+    Error(String),
+}
+
+/// Custom catalog host awaiting explicit user approval before any network connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatalogConsentPrompt {
+    pub url: String,
+    pub host: String,
 }
 
 /// The Ollama probe sheet (`G:3055-3104`): the default in effect before Ollama was picked,
@@ -92,6 +108,12 @@ pub struct State {
     pub test_key: Option<Option<Secret>>,
     /// Fetch Models listing a server's models by `/models`; the editor's frames poll it.
     pub lister: Option<ad::ModelList>,
+    /// True while an online catalog update fetch is in flight.
+    pub catalog_updating: bool,
+    /// Result of the most recent catalog update check.
+    pub catalog_status: Option<CatalogStatus>,
+    /// Pending one-time host approval prompt for a custom `AiModelCatalogURL`.
+    pub catalog_consent_prompt: Option<CatalogConsentPrompt>,
 }
 
 impl State {
@@ -109,6 +131,7 @@ impl State {
             || (!waits_for_key && (self.tester.is_some() || self.editor.as_ref().is_some_and(|e| e.testing)))
             || self.editor.as_ref().is_some_and(|e| e.fetching.is_some())
             || self.lister.is_some()
+            || self.catalog_updating
     }
 }
 
@@ -231,7 +254,25 @@ pub const SAFETY: &str = "Use AI to check safety of commands before running them
 pub const ZDR: &str = "Enable \u{201c}zero data retention\u{201d} (send whole conversation every time)";
 pub const AUTO_UPDATE: &str = "Automatically update available AI models from live online database";
 pub const UPDATE_NOW: &str = "Update Now";
-pub const UPDATES_OFF: &str = "Termurion ships its AI model list with each release; online updates are not available.";
+pub const CATALOG_URL_LABEL: &str = "Catalog URL:";
+
+pub fn catalog_version_text(catalog: &Catalog) -> String {
+    format!("Catalog version: v{} ({} models)", catalog.version, catalog.models.len())
+}
+
+pub fn last_updated_text(g: &Globals) -> String {
+    match g.values().get(ai::LAST_CATALOG_UPDATE).and_then(|v| v.as_integer()).filter(|&t| t > 0) {
+        Some(ts) => {
+            let p = crate::stamps::local(ts as u64);
+            if p.year > 0 {
+                format!("Last updated: {} {}", crate::stamps::short_date(&p), crate::stamps::short_time(&p))
+            } else {
+                format!("Last updated: {ts}")
+            }
+        }
+        None => "Last updated: Never (using bundled catalog)".to_string(),
+    }
+}
 pub const KEYS_HEADING: &str = "Manage AI API Keys";
 pub const KEYS_TEXT: &str = "Keys are stored securely in the Windows Credential Manager.";
 pub const NO_KEY_USED: &str = "No API key is used.";
@@ -820,7 +861,8 @@ fn bool_box(ui: &mut egui::Ui, g: &mut Globals, key: &str, label: &str, on: bool
 
 /// The General sub-tab (`X:7171-7466`). True when a setting changed.
 fn general(ui: &mut egui::Ui, g: &mut Globals, st: &mut State) -> bool {
-    let catalog = ai_catalog::bundled();
+    let catalog = ai_catalog::catalog();
+    let catalog = catalog.as_ref();
     let on = enabled(g);
     let mut changed = false;
     egui::Grid::new("ai-general").num_columns(2).spacing(egui::vec2(8.0, 10.0)).show(ui, |ui| {
@@ -828,7 +870,7 @@ fn general(ui: &mut egui::Ui, g: &mut Globals, st: &mut State) -> bool {
         ui.vertical(|ui| {
             ui.label(requests_text(g, catalog, &st.found));
             ui.weak(REQUESTS_NOTE);
-            let any = matches!(g.values().get(ai::CONSENT), Some(Value::Array(a)) if !a.is_empty());
+            let any = crate::ai_gate::any_consented(g);
             if ui.add_enabled(any, egui::Button::new(FORGET_HOSTS)).clicked() {
                 ai_gate::forget_all(g);
                 changed = true;
@@ -924,10 +966,98 @@ fn general(ui: &mut egui::Ui, g: &mut Globals, st: &mut State) -> bool {
             changed |= bool_box(ui, g, ai::SAFETY_CHECK, SAFETY, on.rest);
             changed |= bool_box(ui, g, ai::ZERO_DATA_RETENTION, ZDR, true);
             ui.horizontal_wrapped(|ui| {
-                let mut updates = g.bool(ai::MODEL_UPDATES);
-                ui.add_enabled(false, egui::Checkbox::new(&mut updates, AUTO_UPDATE)).on_disabled_hover_text(UPDATES_OFF);
-                ui.add_enabled(false, egui::Button::new(UPDATE_NOW)).on_disabled_hover_text(UPDATES_OFF);
+                changed |= bool_box(ui, g, ai::MODEL_UPDATES, AUTO_UPDATE, on.rest);
+                let btn = ui
+                    .add_enabled(on.rest && !st.catalog_updating, egui::Button::new(UPDATE_NOW))
+                    .on_disabled_hover_text(if !on.enable {
+                        crate::ai_gate::ADMIN_OFF
+                    } else if !on.rest {
+                        "Turn on \u{201c}Enable generative AI features\u{201d} to check for updates."
+                    } else {
+                        "Checking for AI model catalog updates\u{2026}"
+                    });
+                if btn.clicked() {
+                    st.catalog_status = None;
+                    match crate::ai_catalog_update::manual_check(g) {
+                        Ok(crate::ai_catalog_update::ManualTarget::Fetch { url, .. }) => {
+                            st.catalog_consent_prompt = None;
+                            st.catalog_updating = true;
+                            st.pending = Some(AiRequest::UpdateCatalog { url });
+                        }
+                        Ok(crate::ai_catalog_update::ManualTarget::NeedsConsent { url, host }) => {
+                            st.catalog_consent_prompt = Some(CatalogConsentPrompt { url, host });
+                        }
+                        Err(msg) => {
+                            st.catalog_consent_prompt = None;
+                            st.catalog_status = Some(CatalogStatus::Error(msg));
+                        }
+                    }
+                }
             });
+            ui.horizontal(|ui| {
+                ui.label(CATALOG_URL_LABEL);
+                let mut url_text = g.string(ai::CATALOG_URL);
+                let resp = ui.add_enabled(
+                    on.rest && !st.catalog_updating,
+                    egui::TextEdit::singleline(&mut url_text)
+                        .desired_width(340.0)
+                        .hint_text(crate::links::AI_MANIFEST),
+                );
+                if resp.changed() {
+                    g.set(ai::CATALOG_URL, Value::String(url_text));
+                    st.catalog_consent_prompt = None;
+                    changed = true;
+                }
+                if g.string(ai::CATALOG_URL) != crate::links::AI_MANIFEST
+                    && ui.add_enabled(on.rest && !st.catalog_updating, egui::Button::new(RESET)).clicked()
+                {
+                    g.set(ai::CATALOG_URL, Value::String(crate::links::AI_MANIFEST.to_string()));
+                    st.catalog_consent_prompt = None;
+                    changed = true;
+                }
+            });
+            ui.weak(catalog_version_text(catalog));
+            ui.weak(last_updated_text(g));
+            if let Some(prompt) = st.catalog_consent_prompt.clone() {
+                let still_matches = on.rest
+                    && matches!(
+                        crate::ai_catalog_update::manual_check(g),
+                        Ok(crate::ai_catalog_update::ManualTarget::NeedsConsent { ref host, .. }) if *host == prompt.host
+                    );
+                if !still_matches {
+                    st.catalog_consent_prompt = None;
+                } else {
+                    ui.add_space(4.0);
+                    ui.label(format!("Custom catalog host {} is not yet approved. Allow Termurion to download AI model catalog updates from {}?", prompt.host, prompt.host));
+                    ui.horizontal(|ui| {
+                        if ui.button(format!("Approve host {} and update", prompt.host)).clicked() {
+                            crate::ai_gate::grant_catalog(g, &prompt.host);
+                            changed = true;
+                            st.catalog_consent_prompt = None;
+                            st.catalog_updating = true;
+                            st.pending = Some(AiRequest::UpdateCatalog { url: prompt.url });
+                        }
+                        if ui.button("Cancel").clicked() {
+                            st.catalog_consent_prompt = None;
+                        }
+                    });
+                }
+            }
+            if st.catalog_updating {
+                ui.horizontal(|ui| {
+                    ui.add(egui::Spinner::new().size(14.0));
+                    ui.weak("Updating...");
+                });
+            } else if let Some(status) = &st.catalog_status {
+                match status {
+                    CatalogStatus::Updated(msg) => {
+                        ui.label(msg);
+                    }
+                    CatalogStatus::Error(msg) => {
+                        ui.label(egui::RichText::new(msg).color(ui.visuals().warn_fg_color));
+                    }
+                }
+            }
         });
         ui.end_row();
     });
@@ -2388,7 +2518,8 @@ mod tests {
         assert_eq!(ZDR, "Enable \u{201c}zero data retention\u{201d} (send whole conversation every time)");
         assert_eq!(AUTO_UPDATE, "Automatically update available AI models from live online database");
         assert_eq!(UPDATE_NOW, "Update Now");
-        assert_eq!(UPDATES_OFF, "Termurion ships its AI model list with each release; online updates are not available.");
+        assert_eq!(CATALOG_URL_LABEL, "Catalog URL:");
+        assert_eq!(catalog_version_text(bundled()), format!("Catalog version: v{} ({} models)", bundled().version, bundled().models.len()));
         assert_eq!(KEYS_HEADING, "Manage AI API Keys");
         assert_eq!(KEYS_TEXT, "Keys are stored securely in the Windows Credential Manager.");
         assert_eq!(key_placeholder("Gemini"), "Gemini API key");
@@ -2403,6 +2534,10 @@ mod tests {
 
         let cat = bundled();
         let mut g = with_models(&[]);
+        assert_eq!(last_updated_text(&g), "Last updated: Never (using bundled catalog)");
+        g.set(ai::LAST_CATALOG_UPDATE, Value::Integer(1_700_000_000));
+        assert!(last_updated_text(&g).starts_with("Last updated: "));
+        assert!(!last_updated_text(&g).contains("Never"));
         assert_eq!(requests_text(&g, cat, &Discovered::default()), "Requests go to api.openai.com (OpenAI). Termurion asks before the first one.");
         crate::ai_gate::grant(&mut g, "api.openai.com");
         assert_eq!(requests_text(&g, cat, &Discovered::default()), "Requests go to api.openai.com (OpenAI). You allowed them.");
@@ -2512,5 +2647,66 @@ mod tests {
             form.url = url.into();
             assert_eq!(test_click(&g, &form, &none), Err((tc::FAILED_TITLE, tc::BAD_URL.to_string())), "{url}");
         }
+    }
+
+    #[test]
+    fn catalog_update_ui_tracks_consent_busy_and_renders() {
+        let mut g = with_models(&[]);
+        g.set(ADMIN, Value::Boolean(true));
+        g.set(ENABLE_AI, Value::Boolean(true));
+        g.set(ai::CATALOG_URL, Value::String("https://custom.catalog.example/ai.json".into()));
+
+        let mut st = State::default();
+        assert!(!st.busy());
+
+        // Render Settings > General > AI for a couple of frames and confirm Update Now + Catalog URL render.
+        let ctx = egui::Context::default();
+        let mut saw_update_now = false;
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                section(ui, &mut g, &mut st);
+            });
+            out.textures_delta.clear();
+            let texts: Vec<String> = out
+                .shapes
+                .iter()
+                .filter_map(|c| match &c.shape {
+                    egui::epaint::Shape::Text(t) => Some(t.galley.text().to_string()),
+                    _ => None,
+                })
+                .collect();
+            saw_update_now |= texts.iter().any(|t| t == UPDATE_NOW);
+        }
+        assert!(saw_update_now);
+
+        // Unconsented custom host shows prompt and emits NO fetch request.
+        match crate::ai_catalog_update::manual_check(&g) {
+            Ok(crate::ai_catalog_update::ManualTarget::NeedsConsent { url, host }) => {
+                st.catalog_consent_prompt = Some(CatalogConsentPrompt { url, host });
+            }
+            other => panic!("expected NeedsConsent, got {other:?}"),
+        }
+        assert!(st.pending.is_none());
+        assert!(!st.busy());
+
+        // Render with the consent prompt open, then grant consent and verify busy() tracks updating.
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            section(ui, &mut g, &mut st);
+        });
+        out.textures_delta.clear();
+        assert!(st.catalog_consent_prompt.is_some());
+
+        crate::ai_gate::grant_catalog(&mut g, "custom.catalog.example");
+        st.catalog_consent_prompt = None;
+        st.catalog_updating = true;
+        assert!(st.busy());
     }
 }

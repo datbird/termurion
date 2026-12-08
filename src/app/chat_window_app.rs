@@ -517,7 +517,8 @@ impl App {
     /// The toolbar for `chat` (`ChatToolbar`, `CVC:3240-3345`).
     pub(super) fn toolbar_data(&mut self, chat: Option<&str>) -> ToolbarData {
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
+        let catalog = crate::ai_catalog::catalog();
+        let catalog = catalog.as_ref();
         let row: Option<Chat> = chat.and_then(|id| self.chat_db.as_ref()?.chat(id).ok().flatten());
         let locked = chat.and_then(|id| self.chat_db.as_ref()?.messages(id).ok()).is_some_and(|m| tb::provider_locked(&m));
         let g = &self.globals;
@@ -588,7 +589,8 @@ impl App {
             return;
         }
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
+        let catalog = crate::ai_catalog::catalog();
+        let catalog = catalog.as_ref();
         let name = if let Some(raw) = id.strip_prefix("vendor:") {
             let Some(v) = raw.parse::<i64>().ok().and_then(Vendor::from_raw) else { return };
             crate::ai_model::recommended(v, &self.globals, catalog, &found).or_else(|| catalog.models.iter().find(|m| m.vendor == v).cloned()).map(|m| m.name)
@@ -619,8 +621,9 @@ impl App {
         let Some(name) = name else { return };
         // A new pick is a new pin: the stamp says where the chat may go if this model goes away.
         let found = self.ai_found();
+        let catalog = crate::ai_catalog::catalog();
         let before = self.chat_db.as_ref().and_then(|db| db.chat(chat).ok().flatten());
-        let stamp = crate::ai_model::stamp_for_new_pin(&name, before.as_ref().and_then(|c| c.model_name.as_deref()), before.as_ref().and_then(|c| c.model_vendor.as_deref()), &self.globals, crate::ai_catalog::bundled(), &found);
+        let stamp = crate::ai_model::stamp_for_new_pin(&name, before.as_ref().and_then(|c| c.model_name.as_deref()), before.as_ref().and_then(|c| c.model_vendor.as_deref()), &self.globals, &catalog, &found);
         self.chat_update(chat, |c| {
             c.model_name = Some(name);
             c.model_vendor = stamp;
@@ -633,7 +636,8 @@ impl App {
     fn chat_toolbar_model(&mut self) -> Option<crate::ai_catalog::Model> {
         let name = self.chat_toolbar.model_selected.clone()?;
         let found = self.ai_found();
-        crate::ai_model::named(&name, &self.globals, crate::ai_catalog::bundled(), &found)
+        let catalog = crate::ai_catalog::catalog();
+        crate::ai_model::named(&name, &self.globals, &catalog, &found)
     }
 
     /// The effort, tier, thinking and web search picks fill 12c's four per-user globals; the
@@ -1309,9 +1313,9 @@ impl App {
     /// The model the shown chat's attachments are checked against: its own, else the default.
     fn chat_input_model(&mut self, chat: &str) -> Option<crate::ai_catalog::Model> {
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
+        let catalog = crate::ai_catalog::catalog();
         let row = self.chat_db.as_ref().and_then(|db| db.chat(chat).ok().flatten());
-        crate::ai_model::for_chat(row.as_ref().and_then(|c| c.model_name.as_deref()), row.as_ref().and_then(|c| c.model_vendor.as_deref()), &self.globals, catalog, &found).ok()
+        crate::ai_model::for_chat(row.as_ref().and_then(|c| c.model_name.as_deref()), row.as_ref().and_then(|c| c.model_vendor.as_deref()), &self.globals, &catalog, &found).ok()
     }
 
     /// Send (`sendButtonClicked`, `CVC:2269-2388`): the text and the pending files of a view's input
@@ -1588,13 +1592,13 @@ impl App {
             return;
         }
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
+        let catalog = crate::ai_catalog::catalog();
         let Some(db) = self.chat_db.as_ref() else { return };
         let (Ok(Some(row)), Ok(log)) = (db.chat(chat), db.messages(chat)) else { return };
         let g = &self.globals;
         // A chat pinned to a model that is gone is never titled by the default model, which would
         // be sent the chat's content.
-        let model = crate::ai_model::for_chat(row.model_name.as_deref(), row.model_vendor.as_deref(), g, catalog, &found).ok();
+        let model = crate::ai_model::for_chat(row.model_name.as_deref(), row.model_vendor.as_deref(), g, &catalog, &found).ok();
         let Some(model) = model else { return };
         let Some((endpoint, messages)) = chat_list::title_request(g, &model, &log) else { return };
         // The proof that the gate is open right now, before anything is sent (ruling F15).

@@ -61,7 +61,8 @@ impl App {
     /// the person repeats the action after answering (Decision).
     pub(super) fn ai_check(&mut self, silent: bool) -> bool {
         let found = self.ai_found();
-        let check = ai_gate::check(&self.globals, crate::ai_catalog::bundled(), &found);
+        let catalog = crate::ai_catalog::catalog();
+        let check = ai_gate::check(&self.globals, &catalog, &found);
         self.ai_gate_answer(&check, silent)
     }
 
@@ -279,6 +280,60 @@ impl App {
         }
     }
 
+    /// Advances online AI model catalog updates: polls any in-flight download and runs a
+    /// periodic 24-hour background check only when `AIModelUpdatesEnabled` is true (and consented).
+    pub(crate) fn ai_catalog_tick(&mut self) {
+        let data_dir = crate::platform::paths::data_dir();
+        let now_unix = super::warnings_app::unix_now().max(0.0) as u64;
+        if let Some(outcome) = self.ai_catalog_updater.poll(&data_dir, now_unix) {
+            match outcome.result {
+                Ok(info) => {
+                    self.globals.set(crate::ai_settings::LAST_CATALOG_UPDATE, toml::Value::Integer(info.updated_at as i64));
+                    self.save_globals();
+                    self.chat_toolbar_dirty = true;
+                    self.chat_window_refresh();
+                    self.redraw_all();
+                    if let Some(s) = self.settings.as_mut() {
+                        s.ai.catalog_updating = false;
+                        let msg = if info.version > info.prev_version {
+                            format!("Updated catalog to version {}", info.version)
+                        } else {
+                            format!("Catalog is up to date (version {})", info.version)
+                        };
+                        s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Updated(msg));
+                        s.request_redraw();
+                    }
+                }
+                Err(err) => {
+                    if outcome.manual
+                        && let Some(s) = self.settings.as_mut()
+                    {
+                        s.ai.catalog_updating = false;
+                        s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Error(err));
+                        s.request_redraw();
+                    }
+                }
+            }
+        }
+        let options = crate::ai_transport::options_from(&self.globals);
+        let _ = self.ai_catalog_updater.maybe_start_periodic(
+            &self.globals,
+            &*self.ai_transport,
+            options,
+            self.notify.clone(),
+            now_unix,
+            std::time::Instant::now(),
+        );
+    }
+
+    /// When the next periodic catalog update check is due (None when disabled).
+    pub(super) fn ai_catalog_due(&self) -> Option<std::time::Instant> {
+        if !crate::ai_settings::allowed(&self.globals) || !self.globals.bool(crate::ai_settings::MODEL_UPDATES) {
+            return None;
+        }
+        self.ai_catalog_updater.next_due()
+    }
+
     /// When discovery next needs a tick by itself (running refreshes wake the loop).
     pub(super) fn ai_discovery_due(&self) -> Option<std::time::Instant> {
         if !crate::ai_settings::allowed(&self.globals) {
@@ -345,6 +400,16 @@ impl App {
             }
             // Ruling R12ab-2: the gate and the prompt are for the probe's own endpoint.
             AiRequest::AskKey(vendor, endpoint) => self.ask_ai_key(vendor, Some(&endpoint), KeyThen::TestConnection),
+            AiRequest::UpdateCatalog { url } => {
+                let options = crate::ai_transport::options_from(&self.globals);
+                if let Err(err) = self.ai_catalog_updater.start_fetch(&*self.ai_transport, options, self.notify.clone(), &url, true)
+                    && let Some(s) = self.settings.as_mut()
+                {
+                    s.ai.catalog_updating = false;
+                    s.ai.catalog_status = Some(crate::settings_ai::CatalogStatus::Error(err));
+                    s.request_redraw();
+                }
+            }
         }
     }
 

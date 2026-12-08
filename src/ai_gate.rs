@@ -10,7 +10,7 @@ use crate::ai_catalog::Catalog;
 use crate::ai_model::Discovered;
 use crate::ai_models::{default_endpoint, Endpoint};
 use crate::ai_policy::host_of;
-use crate::ai_settings::{ADMIN, CONSENT, ENABLE_AI};
+use crate::ai_settings::{ADMIN, CATALOG_CONSENT, CONSENT, ENABLE_AI};
 use crate::globals::Globals;
 
 /// What the gate decided.
@@ -58,12 +58,17 @@ fn normalized(host: &str) -> String {
     host.to_lowercase().trim_end_matches('.').to_string()
 }
 
-/// The allowed hosts as stored: string entries only.
-fn hosts(g: &Globals) -> Vec<String> {
-    match g.values().get(CONSENT) {
+/// The allowed hosts stored under `key`: string entries only.
+fn hosts_for(g: &Globals, key: &str) -> Vec<String> {
+    match g.values().get(key) {
         Some(Value::Array(a)) => a.iter().filter_map(|v| v.as_str().map(normalized)).collect(),
         _ => Vec::new(),
     }
+}
+
+/// The allowed hosts as stored: string entries only.
+fn hosts(g: &Globals) -> Vec<String> {
+    hosts_for(g, CONSENT)
 }
 
 /// Whether the person allowed requests to `host` (compared normalized on both sides).
@@ -72,24 +77,46 @@ pub fn consented(g: &Globals, host: &str) -> bool {
     !host.is_empty() && hosts(g).contains(&host)
 }
 
-/// Remembers that the person allowed requests to `host`, once.
-pub fn grant(g: &mut Globals, host: &str) {
+/// Whether the person allowed catalog fetches from custom `host`.
+pub fn catalog_consented(g: &Globals, host: &str) -> bool {
+    let host = normalized(host);
+    !host.is_empty() && hosts_for(g, CATALOG_CONSENT).contains(&host)
+}
+
+/// Remembers `host` under `key`, once.
+fn grant_for(g: &mut Globals, key: &str, host: &str) {
     let host = normalized(host);
     if host.is_empty() {
         return;
     }
     let mut list = Vec::new();
-    for h in hosts(g).into_iter().chain(std::iter::once(host)) {
+    for h in hosts_for(g, key).into_iter().chain(std::iter::once(host)) {
         if !list.contains(&h) {
             list.push(h);
         }
     }
-    g.set(CONSENT, Value::Array(list.into_iter().map(Value::String).collect()));
+    g.set(key, Value::Array(list.into_iter().map(Value::String).collect()));
+}
+
+/// Remembers that the person allowed requests to `host`, once.
+pub fn grant(g: &mut Globals, host: &str) {
+    grant_for(g, CONSENT, host);
+}
+
+/// Remembers that the person allowed catalog fetches from custom `host`, once.
+pub fn grant_catalog(g: &mut Globals, host: &str) {
+    grant_for(g, CATALOG_CONSENT, host);
+}
+
+/// Whether any AI provider host or custom catalog host is currently allowed.
+pub fn any_consented(g: &Globals) -> bool {
+    !hosts_for(g, CONSENT).is_empty() || !hosts_for(g, CATALOG_CONSENT).is_empty()
 }
 
 /// Settings' "Forget Allowed Hosts": every host asks again.
 pub fn forget_all(g: &mut Globals) {
     g.unset(CONSENT);
+    g.unset(CATALOG_CONSENT);
 }
 
 /// What an alert's answer does. Later plans (12c to 12f) add variants for their own alerts and
@@ -294,6 +321,17 @@ mod tests {
         grant(&mut g, "api.anthropic.com");
         grant(&mut g, "localhost");
         assert_eq!(check(&g, cat, &Discovered::default()), needs("OpenAI", "api.openai.com"), "other hosts never let the endpoint's pass");
+
+        // Catalog consent is separate from AI chat consent and cleared by forget_all.
+        let mut g = open();
+        assert!(!any_consented(&g));
+        grant_catalog(&mut g, "Models.Example.com.");
+        assert!(catalog_consented(&g, "models.example.com"));
+        assert!(!consented(&g, "models.example.com"), "catalog approval never authorizes AI chat requests");
+        assert!(any_consented(&g));
+        forget_all(&mut g);
+        assert!(!catalog_consented(&g, "models.example.com"));
+        assert!(!any_consented(&g));
     }
 
     #[test]

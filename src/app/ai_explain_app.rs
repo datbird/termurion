@@ -270,7 +270,8 @@ impl App {
             ExplainStep::NoChat => self.ask_ai(Alert { heading: ex::NO_CHAT_HEADING.to_string(), text: ex::NO_CHAT_TEXT.to_string(), buttons: vec!["OK"], silence: None, then: Then::Nothing, gate: false, close: None }),
             ExplainStep::AskKey => {
                 let found = self.ai_found();
-                let vendor = crate::ai_models::effective_vendor(&self.globals, crate::ai_catalog::bundled(), &found);
+                let catalog = crate::ai_catalog::catalog();
+                let vendor = crate::ai_models::effective_vendor(&self.globals, &catalog, &found);
                 self.ai_explain_waiting = Some((request, title));
                 self.ask_ai_key(vendor, endpoint.as_ref(), KeyThen::Explain);
             }

@@ -283,16 +283,16 @@ impl App {
     /// (`LLMMetadata.economyModel()` nil leaves the chat model).
     fn orch_watch_model(&mut self) -> Option<Model> {
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
-        crate::ai_model::economy(&self.globals, catalog, &found).or_else(|| crate::ai_model::configured(&self.globals, catalog, &found))
+        let catalog = crate::ai_catalog::catalog();
+        crate::ai_model::economy(&self.globals, &catalog, &found).or_else(|| crate::ai_model::configured(&self.globals, &catalog, &found))
     }
 
     /// Whether the gate is open for the model the chat's next turn would use.
     fn orch_chat_gate(&mut self, chat: &str) -> bool {
         let Some(row) = self.chat_row(chat) else { return false };
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
-        let model = crate::ai_model::for_chat(row.model_name.as_deref(), row.model_vendor.as_deref(), &self.globals, catalog, &found).ok();
+        let catalog = crate::ai_catalog::catalog();
+        let model = crate::ai_model::for_chat(row.model_name.as_deref(), row.model_vendor.as_deref(), &self.globals, &catalog, &found).ok();
         model.is_some_and(|m| gate_open(&self.globals, &endpoint_of(&m)))
     }
 

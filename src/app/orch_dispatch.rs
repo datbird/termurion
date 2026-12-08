@@ -952,9 +952,9 @@ impl App {
 
     fn orch_check_run(&mut self, chat: &str, proposed: &Proposed, deny: bool) -> Run {
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
-        let economy = crate::ai_model::economy(&self.globals, catalog, &found);
-        let configured = crate::ai_model::configured(&self.globals, catalog, &found);
+        let catalog = crate::ai_catalog::catalog();
+        let economy = crate::ai_model::economy(&self.globals, &catalog, &found);
+        let configured = crate::ai_model::configured(&self.globals, &catalog, &found);
         let chosen = super::ai_safety_app::backend(&self.globals, economy, configured);
         if let super::ai_safety_app::Backend::Refused(e) = &chosen {
             self.ai_check_endpoint(Some(e), false);

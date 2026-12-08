@@ -2128,6 +2128,8 @@ pub struct App {
     ai_discovery: crate::ai_discovery::Cache,
     ai_transport: Arc<dyn crate::ai_transport::Transport>,
     ai_probe: Option<crate::ai_discovery::Ticket>,
+    /// Online AI model catalog updater (app-wide, never swapped).
+    ai_catalog_updater: crate::ai_catalog_update::Updater,
     /// 12e's AI requests in flight and the next id (app-wide, never swapped; ruling R12e-1).
     ai_runs: HashMap<u64, ai_runs::Run>,
     ai_runs_next: u64,
@@ -2871,6 +2873,8 @@ pub fn run() {
     let git_worker = git_ui::GitWorker::new(Arc::new(crate::platform::gitrun::SystemGitRun), notify.clone());
     // Discovered Ollama models from the last run resolve at once while a refresh runs.
     let ai_discovery = crate::ai_discovery::Cache::load(&crate::ai_discovery::default_path());
+    // Cached AI model catalog update loads before any AI picker or chat resolves a model.
+    let _ = crate::ai_catalog::load_cached(&crate::platform::paths::data_dir());
     let ai_transport: Arc<dyn crate::ai_transport::Transport> = crate::platform::http::system();
     let open_work = open_file_ui::OpenWork::new(notify.clone());
     let pathnav = pathnav_ui::PathNav::new(notify.clone());
@@ -3519,6 +3523,7 @@ pub fn run() {
         ai_discovery,
         ai_transport,
         ai_probe: None,
+        ai_catalog_updater: crate::ai_catalog_update::Updater::default(),
         ai_runs: HashMap::new(),
         ai_runs_next: 0,
         composer_ai: HashMap::new(),
@@ -5699,6 +5704,7 @@ impl App {
                 s.title_providers = self.title_provider_items();
                 s.sleep_status = self.sleep_status.clone();
                 s.ai.found = self.ai_discovery.all();
+                s.ai.catalog_updating = self.ai_catalog_updater.is_busy();
                 match mode {
                     Mode::Settings => self.settings = Some(s),
                     Mode::Profiles => self.profiles_win = Some(s),
@@ -9582,9 +9588,10 @@ impl ApplicationHandler<UserEvent> for App {
         self.open_ai_key_window(event_loop);
         self.open_ai_reveal(event_loop);
         self.ai_discovery_tick();
+        self.ai_catalog_tick();
         self.ai_runs_tick();
         self.open_ai_engage_windows(event_loop);
-        let ai_due = self.ai_discovery_due();
+        let ai_due = [self.ai_discovery_due(), self.ai_catalog_due()].into_iter().flatten().min();
         let chat_due = self.chat_tick();
         // Orchestration's checks, mirror limits, delayed CRs and spawns (12f Task 10).
         self.orch_check_tick();

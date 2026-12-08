@@ -358,8 +358,9 @@ impl App {
     /// Once per open, bounded by the number of chats.
     fn backfill_model_vendors(&mut self) {
         let found = self.ai_found();
+        let catalog = crate::ai_catalog::catalog();
         if let Some(db) = self.chat_db.as_mut() {
-            backfill_model_vendors_in(db, &self.globals, crate::ai_catalog::bundled(), &found);
+            backfill_model_vendors_in(db, &self.globals, &catalog, &found);
         }
     }
 
@@ -394,7 +395,8 @@ impl App {
     #[allow(dead_code)] // Called by the chat window (12d).
     pub(crate) fn chat_create(&mut self, title: &str, terminal_guid: Option<&str>, browser_guid: Option<&str>, permissions: &str, initial: Vec<Message>) -> Option<String> {
         let found = self.ai_found();
-        let model = crate::ai_model::configured(&self.globals, crate::ai_catalog::bundled(), &found);
+        let catalog = crate::ai_catalog::catalog();
+        let model = crate::ai_model::configured(&self.globals, &catalog, &found);
         let model_name = model.as_ref().map(|m| m.name.clone());
         self.chat_db()?;
         let db = self.chat_db.as_mut()?;
@@ -608,7 +610,7 @@ impl App {
     pub(super) fn engine<T>(&mut self, f: impl FnOnce(&mut Ctx) -> T) -> Option<T> {
         self.chat_db()?;
         let found = self.ai_found();
-        let catalog = crate::ai_catalog::bundled();
+        let catalog = crate::ai_catalog::catalog();
         let transport = self.ai_transport.clone();
         let options = crate::ai_transport::options_from(&self.globals);
         let notify = self.notify.clone();
@@ -618,7 +620,7 @@ impl App {
         // The panes are read by `pane_of` and written by the explanation processor (it places
         // hidden notes); the two never run at once.
         let panes = std::cell::RefCell::new(&mut self.panes);
-        let model_for = |c: &Chat| crate::ai_model::for_chat(c.model_name.as_deref(), c.model_vendor.as_deref(), globals, catalog, &found);
+        let model_for = |c: &Chat| crate::ai_model::for_chat(c.model_name.as_deref(), c.model_vendor.as_deref(), globals, &catalog, &found);
         let links_off = self.chat_links_off;
         let orch_system = |_: &Chat| crate::orch::system_message(globals);
         let orch_tools = |c: &Chat, ov: &Overrides| {

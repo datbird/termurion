@@ -1,14 +1,22 @@
-//! The bundled AI model catalog: iTerm2's `ai-models.json`, decoded fail-safe as
-//! `AITerm/AIModelCatalog.swift` does, with the default, recommended and economy models. Pure;
-//! Termurion never downloads a newer catalog (ruling 6).
+//! The AI model catalog: iTerm2's `ai-models.json` bundled at build time and optionally
+//! refreshed from `AiModelCatalogURL` into `ai-models-cached.json`, decoded fail-safe as
+//! `AITerm/AIModelCatalog.swift` does, with the default, recommended and economy models.
 
 use crate::ai_settings::{Api, ManualKey, Vendor};
 use serde::Deserialize;
 use std::collections::BTreeSet;
-use std::sync::OnceLock;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// iTerm2's catalog, byte for byte.
 pub const BUNDLED_JSON: &str = include_str!("../resources/ai/ai-models.json");
+/// Maximum allowed catalog JSON size (1 MiB).
+pub const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+/// Cached catalog filename inside `platform::paths::data_dir()`.
+pub const CACHE_FILE: &str = "ai-models-cached.json";
+/// Automatic catalog update interval in seconds (24 hours).
+pub const UPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
 
 /// A model capability (`AIMetadata.Model.Feature`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -307,13 +315,56 @@ pub fn parse(json: &str) -> Option<Catalog> {
     Some(Catalog { version: dto.version, models })
 }
 
-/// Checks a candidate catalog (`CAT:165-193`) and answers its version: it decodes, has a usable
-/// entry, every economy pointer names another entry of the same vendor, and no vendor has two
-/// recommended entries. The checks use the declared strings, so unknown entries take part.
-pub fn validate(json: &str) -> Option<i64> {
-    let dto: CatalogDto = serde_json::from_str(json).ok()?;
-    if !dto.models.iter().any(|m| m.to_model().is_some()) {
-        return None;
+fn validate_model_url(model: &Model) -> Result<(), String> {
+    if model.api == Api::AppleIntelligence && model.url.is_empty() {
+        return Ok(());
+    }
+    if model.url.is_empty() || model.url.len() > 2048 || model.url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!("Model {} has an invalid URL.", model.name));
+    }
+    let Some((_, after_scheme)) = model.url.split_once("://") else {
+        return Err(format!("Model {} has an invalid URL.", model.name));
+    };
+    let authority_end = after_scheme.find(['/', '?', '#']).unwrap_or(after_scheme.len());
+    if after_scheme[..authority_end].contains('@') {
+        return Err(format!("Model {} URL must not contain userinfo.", model.name));
+    }
+    let parts = crate::ai_policy::url_parts(&model.url).ok_or_else(|| format!("Model {} has an invalid URL.", model.name))?;
+    if !parts.after_host.is_empty() {
+        let valid_port = parts
+            .after_host
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok());
+        if !valid_port {
+            return Err(format!("Model {} URL has an invalid port.", model.name));
+        }
+    }
+    if parts.scheme.eq_ignore_ascii_case("https") {
+        return Ok(());
+    }
+    if parts.scheme.eq_ignore_ascii_case("http") && matches!(parts.host.as_str(), "localhost" | "127.0.0.1" | "::1") {
+        return Ok(());
+    }
+    Err(format!("Model {} URL must use https://.", model.name))
+}
+
+/// Checks a candidate catalog strictly before accepting or caching it: enforces size, version,
+/// model fields, URL safety, economy pointers, and single-recommended-per-vendor invariants.
+pub fn validate(json: &str) -> Result<Catalog, String> {
+    if json.is_empty() {
+        return Err("Catalog JSON is empty.".to_string());
+    }
+    if json.len() > MAX_CATALOG_BYTES {
+        return Err(format!("Catalog exceeds maximum size ({MAX_CATALOG_BYTES} bytes)."));
+    }
+    let dto: CatalogDto = serde_json::from_str(json).map_err(|e| format!("Invalid catalog JSON: {e}"))?;
+    if dto.version < 1 {
+        return Err("Catalog version must be at least 1.".to_string());
+    }
+    for m in &dto.models {
+        if m.name.trim().is_empty() || m.name.len() > 256 || m.name.chars().any(char::is_control) {
+            return Err("Catalog model has an invalid name.".to_string());
+        }
     }
     let mut vendor_by_name: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
     for m in &dto.models {
@@ -322,22 +373,108 @@ pub fn validate(json: &str) -> Option<i64> {
     for m in &dto.models {
         let Some(economy) = m.economy_model.as_deref() else { continue };
         if economy == m.name || vendor_by_name.get(economy) != Some(&m.vendor.as_str()) {
-            return None;
+            return Err(format!("Model {} has an invalid economyModel pointer.", m.name));
         }
     }
     let mut recommended = std::collections::HashSet::new();
     for m in dto.models.iter().filter(|m| m.recommended == Some(true)) {
         if !recommended.insert(m.vendor.as_str()) {
-            return None;
+            return Err(format!("Multiple recommended models declared for vendor {}.", m.vendor));
         }
     }
-    Some(dto.version)
+    let models: Vec<Model> = dto.models.iter().filter_map(ModelDto::to_model).collect();
+    if models.is_empty() {
+        return Err("Catalog contains no supported models.".to_string());
+    }
+    for m in &models {
+        if m.context_window_tokens <= 0 || m.max_response_tokens <= 0 {
+            return Err(format!("Model {} has non-positive token limits.", m.name));
+        }
+        validate_model_url(m)?;
+    }
+    Ok(Catalog { version: dto.version, models })
 }
 
 /// The bundled catalog, decoded once.
 pub fn bundled() -> &'static Catalog {
     static CATALOG: OnceLock<Catalog> = OnceLock::new();
     CATALOG.get_or_init(|| parse(BUNDLED_JSON).expect("resources/ai/ai-models.json must parse; ai_catalog tests check it"))
+}
+
+fn active_store() -> &'static RwLock<Arc<Catalog>> {
+    static ACTIVE: OnceLock<RwLock<Arc<Catalog>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| RwLock::new(Arc::new(bundled().clone())))
+}
+
+/// The active AI model catalog (cached update if installed, else bundled).
+pub fn catalog() -> Arc<Catalog> {
+    active_store().read().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+fn load_cached_into(data_dir: &Path, target: &RwLock<Arc<Catalog>>) -> Option<Arc<Catalog>> {
+    let dir = crate::localfs::LocalPath::judge(data_dir)?;
+    let file = dir.unfollowed(CACHE_FILE)?;
+    let f = crate::localfs::open_unfollowed(&file, |o| {
+        o.read(true);
+    })
+    .ok()?;
+    let st = crate::localfs::file_stat(&f).ok()?;
+    if !st.is_file || st.is_reparse || st.len > MAX_CATALOG_BYTES as u64 {
+        return None;
+    }
+    let mut buf = Vec::new();
+    f.take((MAX_CATALOG_BYTES + 1) as u64).read_to_end(&mut buf).ok()?;
+    if buf.len() > MAX_CATALOG_BYTES {
+        return None;
+    }
+    let text = String::from_utf8(buf).ok()?;
+    let parsed = validate(&text).ok()?;
+    if parsed.version < bundled().version {
+        return None;
+    }
+    let arc = Arc::new(parsed);
+    *target.write().unwrap_or_else(|e| e.into_inner()) = arc.clone();
+    Some(arc)
+}
+
+/// Loads `<data_dir>/ai-models-cached.json` without following symlinks if valid and at least as
+/// new as the bundled catalog; silently keeps the bundled catalog otherwise.
+pub fn load_cached(data_dir: &Path) -> Option<Arc<Catalog>> {
+    load_cached_into(data_dir, active_store())
+}
+
+fn install_update_into(data_dir: &Path, json: &str, target: &RwLock<Arc<Catalog>>) -> Result<Arc<Catalog>, String> {
+    let parsed = validate(json)?;
+    let min_version = bundled().version;
+    if parsed.version < min_version {
+        return Err(format!("Catalog version {} is older than the bundled version ({min_version}).", parsed.version));
+    }
+    let dir = crate::localfs::judge_io(data_dir).map_err(|e| format!("{}: {e}", data_dir.display()))?;
+    crate::localfs::create_dir_all(&dir).map_err(|e| format!("Could not create {}: {e}", data_dir.display()))?;
+    let tmp_name = format!("{CACHE_FILE}.{}.tmp", uuid::Uuid::new_v4());
+    let tmp = dir.unfollowed(&tmp_name).ok_or_else(|| crate::localfs::refused().to_string())?;
+    let dest = dir.unfollowed(CACHE_FILE).ok_or_else(|| crate::localfs::refused().to_string())?;
+    let written = crate::localfs::create_owner_only(&tmp).and_then(|mut f| {
+        f.write_all(json.as_bytes())?;
+        f.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = crate::localfs::remove_unfollowed(&tmp);
+        return Err(format!("Could not write AI model catalog cache: {e}"));
+    }
+    if let Err(e) = crate::localfs::rename_unfollowed(&tmp, &dest) {
+        let _ = crate::localfs::remove_unfollowed(&tmp);
+        return Err(format!("Could not install AI model catalog cache: {e}"));
+    }
+    let arc = Arc::new(parsed);
+    *target.write().unwrap_or_else(|e| e.into_inner()) = arc.clone();
+    Ok(arc)
+}
+
+/// Validates `json`, atomically writes `<data_dir>/ai-models-cached.json`, and swaps the live
+/// catalog in memory immediately without restarting Termurion.
+pub fn install_update(data_dir: &Path, json: &str) -> Result<Arc<Catalog>, String> {
+    install_update_into(data_dir, json, active_store())
 }
 
 #[cfg(test)]
@@ -396,7 +533,7 @@ mod tests {
         // The economy variant of a Grok model keeps the host it was given.
         let proxied = Model { url: "https://us.api.x.ai/v1/chat/completions".into(), ..big.clone() };
         assert_eq!(c.economy_for(&proxied).map(|m| (m.name, m.url)), Some(("grok-4.3".to_string(), "https://us.api.x.ai/v1/chat/completions".to_string())));
-        assert!(validate(BUNDLED_JSON).is_some());
+        assert!(validate(BUNDLED_JSON).is_ok());
     }
 
     #[test]
@@ -634,29 +771,134 @@ mod tests {
 
     #[test]
     fn validate_follows_iterm2() {
-        assert_eq!(validate(BUNDLED_JSON), Some(7));
+        assert_eq!(validate(BUNDLED_JSON).map(|c| c.version), Ok(7));
         let with_economy = |economy: &str| {
             let mut a = entry("a", "anthropic");
             a["economyModel"] = json!(economy);
             catalog(vec![a, entry("b", "anthropic"), entry("g", "gemini")])
         };
-        assert_eq!(validate(&with_economy("b")), Some(7));
-        assert_eq!(validate(&with_economy("a")), None);
-        assert_eq!(validate(&with_economy("g")), None);
-        assert_eq!(validate(&with_economy("missing")), None);
+        assert_eq!(validate(&with_economy("b")).map(|c| c.version), Ok(7));
+        assert!(validate(&with_economy("a")).is_err());
+        assert!(validate(&with_economy("g")).is_err());
+        assert!(validate(&with_economy("missing")).is_err());
 
         let mut a = entry("a", "anthropic");
         a["recommended"] = json!(true);
         let mut b = entry("b", "anthropic");
         b["recommended"] = json!(true);
-        assert_eq!(validate(&catalog(vec![a.clone(), b])), None);
+        assert!(validate(&catalog(vec![a.clone(), b])).is_err());
         let mut g = entry("g", "gemini");
         g["recommended"] = json!(true);
-        assert_eq!(validate(&catalog(vec![a, g])), Some(7));
+        assert_eq!(validate(&catalog(vec![a, g])).map(|c| c.version), Ok(7));
 
-        assert_eq!(validate(&catalog(vec![entry("m", "mistral"), entry("a", "anthropic")])), Some(7));
-        assert_eq!(validate(&catalog(vec![entry("m", "mistral")])), None);
-        assert_eq!(validate("x"), None);
+        assert_eq!(validate(&catalog(vec![entry("m", "mistral"), entry("a", "anthropic")])).map(|c| c.version), Ok(7));
+        assert!(validate(&catalog(vec![entry("m", "mistral")])).is_err());
+        assert!(validate("x").is_err());
+    }
+
+    #[test]
+    fn dist_manifest_matches_bundled_and_validates() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let manifest_path = crate::localfs::judge(root.join("dist/downloads/ai/manifest.json")).expect("manifest path must judge");
+        let text = crate::localfs::read_to_string(&manifest_path).expect("dist/downloads/ai/manifest.json must exist");
+        assert_eq!(text, BUNDLED_JSON);
+        let cat = validate(&text).expect("dist/downloads/ai/manifest.json must validate");
+        assert!(cat.version >= bundled().version);
+    }
+
+    #[test]
+    fn validate_rejects_malformed_oversized_and_unsafe_catalogs() {
+        assert!(validate("").is_err());
+        assert!(validate(&" ".repeat(MAX_CATALOG_BYTES + 1)).is_err());
+
+        let bad_ver = json!({ "version": 0, "models": [entry("a", "anthropic")] }).to_string();
+        assert!(validate(&bad_ver).is_err());
+
+        for bad_name in ["", "   ", "bad\nname", &"a".repeat(257)] {
+            assert!(validate(&catalog(vec![entry(bad_name, "anthropic")])).is_err(), "{bad_name:?}");
+        }
+
+        let mut zero_ctx = entry("a", "anthropic");
+        zero_ctx["contextWindowTokens"] = json!(0);
+        assert!(validate(&catalog(vec![zero_ctx])).is_err());
+
+        let mut zero_resp = entry("a", "anthropic");
+        zero_resp["maxResponseTokens"] = json!(0);
+        assert!(validate(&catalog(vec![zero_resp])).is_err());
+
+        for bad_url in [
+            "",
+            "http://api.anthropic.com/v1/messages",
+            "file:///etc/passwd",
+            "https://user:pass@api.anthropic.com/v1/messages",
+            "https://api.anthropic.com:notaport/v1/messages",
+            "https://api.anthropic.com/v1\n/messages",
+            "http://localhost.evil.com/api/chat",
+        ] {
+            let mut m = entry("a", "anthropic");
+            m["url"] = json!(bad_url);
+            assert!(validate(&catalog(vec![m])).is_err(), "{bad_url}");
+        }
+
+        for loopback in ["http://localhost:11434/api/chat", "http://127.0.0.1:11434/api/chat", "http://[::1]:11434/api/chat"] {
+            let mut m = entry("local", "llama");
+            m["api"] = json!("llama");
+            m["url"] = json!(loopback);
+            assert!(validate(&catalog(vec![m])).is_ok(), "{loopback}");
+        }
+    }
+
+    #[test]
+    fn cached_catalog_loads_atomically_and_refuses_symlinks_and_downgrades() {
+        let td = crate::test_tmp::TempDir::new("ai-catalog-cache");
+        let store = RwLock::new(Arc::new(bundled().clone()));
+
+        assert!(load_cached_into(td.path(), &store).is_none());
+
+        let mut m = entry("v9-model", "anthropic");
+        m["recommended"] = json!(true);
+        let v9 = json!({ "version": bundled().version + 2, "models": [m] }).to_string();
+        let installed = install_update_into(td.path(), &v9, &store).expect("install v9");
+        assert_eq!(installed.version, bundled().version + 2);
+        assert!(store.read().unwrap().named("v9-model").is_some());
+
+        // Validation failure leaves existing cache and active catalog untouched.
+        assert!(install_update_into(td.path(), "{not json", &store).is_err());
+        assert_eq!(store.read().unwrap().version, bundled().version + 2);
+
+        // Downgrade below bundled version is refused and leaves cache untouched.
+        let downgrade = json!({ "version": 1, "models": [entry("old", "anthropic")] }).to_string();
+        assert!(install_update_into(td.path(), &downgrade, &store).is_err());
+        assert_eq!(store.read().unwrap().version, bundled().version + 2);
+
+        // Fresh store reloads cached v9 from disk.
+        let reloaded_store = RwLock::new(Arc::new(bundled().clone()));
+        let reloaded = load_cached_into(td.path(), &reloaded_store).expect("load cached v9");
+        assert_eq!(reloaded.version, bundled().version + 2);
+        assert!(reloaded_store.read().unwrap().named("v9-model").is_some());
+
+        // Stale cache older than bundled is ignored on load.
+        let stale_store = RwLock::new(Arc::new(bundled().clone()));
+        let dir = crate::localfs::judge(td.path()).unwrap();
+        let cache_judged = dir.child(CACHE_FILE).unwrap();
+        crate::localfs::write(&cache_judged, downgrade).unwrap();
+        assert!(load_cached_into(td.path(), &stale_store).is_none());
+        assert_eq!(stale_store.read().unwrap().version, bundled().version);
+
+        // Oversized cache file is ignored on load.
+        crate::localfs::write(&cache_judged, " ".repeat(MAX_CATALOG_BYTES + 10)).unwrap();
+        assert!(load_cached_into(td.path(), &stale_store).is_none());
+
+        // Symlinked cache file is refused on load.
+        #[cfg(unix)]
+        {
+            let target_judged = dir.child("real.json").unwrap();
+            crate::localfs::write(&target_judged, &v9).unwrap();
+            let cache_unfollowed = dir.unfollowed(CACHE_FILE).unwrap();
+            let _ = crate::localfs::remove_unfollowed(&cache_unfollowed);
+            std::os::unix::fs::symlink(target_judged.path(), cache_unfollowed.path()).unwrap();
+            assert!(load_cached_into(td.path(), &stale_store).is_none());
+        }
     }
 
     #[test]

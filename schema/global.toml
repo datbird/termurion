@@ -2725,7 +2725,7 @@ section = "General"
 label = "URL to check for updates to the AI model catalog."
 type = "string"
 default = "https://raw.githubusercontent.com/datbird/termurion/main/dist/downloads/ai/manifest.json"
-help = "URL to check for updates to the AI model catalog.\nThe catalog defines the built-in AI models (context window, capabilities, and the recommended model per vendor). Termurion ships its catalog with each release and never downloads a newer one, so this URL is not used."
+help = "URL to check for updates to the AI model catalog.\nThe catalog defines the built-in AI models (context window, capabilities, and the recommended model per vendor). Termurion checks this HTTPS URL when you enable automatic model updates or click Update Now. Custom hosts ask for one-time consent before connecting."
 
 [[setting]]
 key = "AiChatVerboseConsoleLogging"
