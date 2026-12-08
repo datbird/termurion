@@ -1540,9 +1540,6 @@ impl App {
             let Some(t) = self.tmux.get_mut(&gw) else { return false };
             t.ctl.switch_tmux_peer(&inst_id, shown_tp, target_tp, &mut t.gw);
             self.tmux_flush(gw);
-            if let Some(i) = self.workgroups.map.get_mut(instance) {
-                i.active = id.to_string();
-            }
             self.menus_dirty = true;
             self.redraw();
             return true;
@@ -1833,6 +1830,7 @@ impl App {
                 && let Some(inst) = self.workgroups.map.get_mut(&inst_state.instance_id)
                 && apply_late_tmux_adoption(t, inst, &mut self.panes, &adoption)
             {
+                self.menus_dirty = true;
                 self.relayout();
             }
         }
@@ -3023,5 +3021,16 @@ mod tests {
         let member_fn = tb.split("pub(super) fn workgroup_toolbar_member(").nth(1).unwrap().split("\n    }\n").next().unwrap();
         assert!(member_fn.contains("!p.in_view()"), "workgroup toolbar hides on filtered stand-ins");
         assert!(!member_fn.contains("tmux_io().is_none()"), "tmux workgroup members wear their toolbar when not filtered");
+    }
+
+    #[test]
+    fn tmux_peer_switch_waits_for_layout_change_before_updating_active() {
+        let src = include_str!("workgroup_app.rs").split("#[cfg(test)]").next().unwrap();
+        let act = src.split("pub(super) fn activate_peer(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        let tmux_arm = act.split("if let Some(gw) = inst.tmux_gateway").nth(1).unwrap().split("return true;").next().unwrap();
+        assert!(tmux_arm.contains("switch_tmux_peer"));
+        assert!(!tmux_arm.contains("i.active = id.to_string()"), "tmux switch must not overwrite inst.active before %layout-change confirms");
+        let late_arm = src.split("Refresh membership for already-adopted").nth(1).unwrap().split("fn adopt_tmux_workgroup_instance").next().unwrap();
+        assert!(late_arm.contains("self.menus_dirty = true;"));
     }
 }

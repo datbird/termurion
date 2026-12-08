@@ -124,7 +124,14 @@ impl App {
         // A pinned tab always asks, and a window names each of its pinned tabs
         // (`PT:2366-2369`, `PT:4739-4741`).
         let (kind, title, panes, pinned) = match what {
-            Closing::Session(id) => (Kind::Session, close_prompt::session_title(&self.session_title(id)), vec![id], Vec::new()),
+            Closing::Session(id) => {
+                let name = close_prompt::closing_session_name(&self.session_title(id), None);
+                let pinned = tab_of(id)
+                    .filter(|&i| self.tabs[i].pane_count() == 1 && self.tabs[i].pinned)
+                    .map(|i| vec![close_prompt::pinned_reason(i + 1)])
+                    .unwrap_or_default();
+                (Kind::Session, close_prompt::session_title(&name), vec![id], pinned)
+            }
             Closing::Tab(i) => {
                 let pinned = if self.tabs.get(i).is_some_and(|t| t.pinned) { vec![close_prompt::pinned_reason(i + 1)] } else { Vec::new() };
                 (Kind::Tab, close_prompt::tab_title(i + 1), self.tabs.get(i).map(|t| t.all_panes()).unwrap_or_default(), pinned)
@@ -142,7 +149,10 @@ impl App {
         };
         let running = panes.iter().filter(|id| self.panes.get(id).is_some_and(|p| p.exited.is_none() || !p.live_survivors().is_empty())).count();
         let group_note = self.workgroup_close_warning(&panes);
-        let has_reason = !self.close_reasons(&panes).is_empty() || group_note.is_some();
+        let any_tmux_member = panes.iter().any(|id| self.workgroup_of(*id).is_some_and(|i| i.tmux_gateway.is_some()));
+        let has_reason = !self.close_reasons(&panes).is_empty()
+            || group_note.is_some()
+            || close_prompt::closing_ends_tmux_workgroup(any_tmux_member, group_note.as_deref());
         if !close_rules::must_ask(kind, running, has_reason, self.globals.bool("OnlyWhenMoreTabs")) && pinned.is_empty() {
             return true;
         }

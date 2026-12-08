@@ -1242,68 +1242,70 @@ impl App {
             tmux_layout::to_layout(&node, &ids)
         };
         if let Some(layout) = resolved_layout {
-            let mut reconciled: Option<(PaneId, Tab)> = None;
-            let mut tmp = Tab::new(0, layout.clone(), 0);
-            tmp.tmux_node = Some(node.clone());
-            match kept_ids.first().copied() {
-                Some(anchor) => {
-                    let mut prev_focused = anchor;
-                    let mut next_zoomed = None;
-                    let mut had_floats = Vec::new();
-                    self.with_tab_of(anchor, |t| {
-                        prev_focused = t.focused();
-                        next_zoomed = match zoomed {
-                            Some(true) => Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or(prev_focused)),
-                            Some(false) => None,
-                            None => t.zoomed,
-                        };
-                        had_floats = t.floats.list.clone();
-                    });
-                    tmp.floats.list = had_floats;
-                    self.reconcile_tmux_floats(gw, &mut tmp, &floats, visible_floats.as_deref(), next_zoomed);
-                    let next_floats = tmp.floats.list;
-                    let next_tmux_floats = tmp.tmux_floats;
-                    let slot_focus = crate::workgroup_peers::focus_after_peer_relayout(
+            let mut reconciled: Option<Tab> = None;
+            let anchor = relayout_tab_anchor(&kept_ids, &bury, &gone);
+            let mut updated = false;
+            if let Some(anchor) = anchor {
+                let mut tmp = Tab::new(0, layout.clone(), 0);
+                tmp.tmux_node = Some(node.clone());
+                let mut prev_focused = anchor;
+                let mut next_zoomed = None;
+                let mut had_floats = Vec::new();
+                self.with_tab_of(anchor, |t| {
+                    prev_focused = t.focused();
+                    next_zoomed = match zoomed {
+                        Some(true) => Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or(prev_focused)),
+                        Some(false) => None,
+                        None => t.zoomed,
+                    };
+                    had_floats = t.floats.list.clone();
+                });
+                tmp.floats.list = had_floats;
+                self.reconcile_tmux_floats(gw, &mut tmp, &floats, visible_floats.as_deref(), next_zoomed);
+                let next_floats = tmp.floats.list;
+                let next_tmux_floats = tmp.tmux_floats;
+                let fallback = kept_ids.first().copied().unwrap_or_else(|| layout.panes()[0]);
+                let slot_focus = crate::workgroup_peers::focus_after_peer_relayout(
+                    prev_focused,
+                    &layout.panes(),
+                    &new_ids,
+                    fallback,
+                    &|a, b| self.same_peer_group(a, b),
+                );
+                self.with_tab_of(anchor, |t| {
+                    updated = true;
+                    relayout_replace_existing_tab(
+                        t,
+                        layout.clone(),
+                        node.clone(),
+                        next_tmux_floats.clone(),
+                        next_floats.clone(),
+                        next_zoomed,
                         prev_focused,
-                        &layout.panes(),
-                        &new_ids,
-                        anchor,
-                        &|a, b| self.same_peer_group(a, b),
+                        slot_focus,
                     );
-                    self.with_tab_of(anchor, |t| {
-                        t.layout = layout;
-                        t.tmux_node = Some(node.clone());
-                        t.tmux_floats = next_tmux_floats;
-                        t.floats.list = next_floats;
-                        t.zoomed = if next_zoomed == Some(prev_focused) && slot_focus != prev_focused {
-                            Some(slot_focus)
-                        } else {
-                            next_zoomed
-                        };
-                        t.set_focused(slot_focus);
-                    });
-                }
-                // Termurion shows none of this window's panes any more: it opens as a new tab.
-                None => {
-                    let focused = layout.panes()[0];
-                    let mut tab = Tab::new(self.next_tab_id, layout, focused);
-                    tab.tmux_node = Some(node.clone());
-                    if zoomed == Some(true) {
-                        tab.zoomed = Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or(focused));
-                    }
-                    let zoomed_pane = tab.zoomed;
-                    self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), zoomed_pane);
-                    reconciled = Some((focused, tab));
-                }
+                });
             }
-            if let Some((_, tab)) = reconciled {
+            // Termurion shows none of this window's panes any more: it opens as a new tab.
+            if !updated {
+                let focused = layout.panes()[0];
+                let mut tab = Tab::new(self.next_tab_id, layout, focused);
+                tab.tmux_node = Some(node.clone());
+                if zoomed == Some(true) {
+                    tab.zoomed = Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or(focused));
+                }
+                let zoomed_pane = tab.zoomed;
+                self.reconcile_tmux_floats(gw, &mut tab, &floats, visible_floats.as_deref(), zoomed_pane);
+                reconciled = Some(tab);
+            }
+            if let Some(tab) = reconciled {
                 self.next_tab_id += 1;
                 self.pending_windows.push(windows_ui::NewWindow::Tabs(vec![tab]));
             }
         }
         for id in &new_ids {
             self.note_workgroup_pane_shown(*id);
-            let is_current = self.tabs.iter().any(|t| t.focused() == *id);
+            let is_current = is_active_tab_focused(&self.tabs, self.active, *id);
             let saved = self.panes.get_mut(id).and_then(|p| p.tmux_filter_to_restore.take());
             if let Some(query) = crate::workgroup_peers::filter_to_restore_on_adopt(saved, is_current) {
                 self.restore_tmux_filter(*id, &query);
@@ -2000,6 +2002,42 @@ fn parent_member(p: &crate::tab_groups::ParentGroup) -> crate::tmux_persist::Gro
     crate::tmux_persist::GroupMember { id: p.id.clone(), name: (!p.name.is_empty()).then(|| p.name.clone()), color: Some((p.color.r, p.color.g, p.color.b)), collapsed: p.collapsed }
 }
 
+/// Picks an existing pane to locate the tab for `tmux_relayout`: a kept pane first, else a
+/// buried peer or removed pane so single-pane tab replacements update the existing tab in place.
+fn relayout_tab_anchor(kept: &[PaneId], buried: &[(u32, PaneId)], gone: &[PaneId]) -> Option<PaneId> {
+    kept.first()
+        .copied()
+        .or_else(|| buried.first().map(|&(_, id)| id))
+        .or_else(|| gone.first().copied())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn relayout_replace_existing_tab(
+    t: &mut Tab,
+    layout: Layout,
+    node: Node,
+    next_tmux_floats: Vec<crate::tmux_layout::FloatingLeaf>,
+    next_floats: Vec<crate::floating::Float>,
+    next_zoomed: Option<PaneId>,
+    prev_focused: PaneId,
+    slot_focus: PaneId,
+) {
+    t.layout = layout;
+    t.tmux_node = Some(node);
+    t.tmux_floats = next_tmux_floats;
+    t.floats.list = next_floats;
+    t.zoomed = if next_zoomed == Some(prev_focused) && slot_focus != prev_focused {
+        Some(slot_focus)
+    } else {
+        next_zoomed
+    };
+    t.set_focused(slot_focus);
+}
+
+fn is_active_tab_focused(tabs: &[Tab], active: usize, id: PaneId) -> bool {
+    tabs.get(active).is_some_and(|t| t.focused() == id)
+}
+
 #[cfg(test)]
 mod tests {
     /// Use Default Profile opens the tab New Tab would have opened without tmux, where it
@@ -2106,5 +2144,44 @@ mod tests {
         let actions = &actions[..actions.find("\n    ///").unwrap()];
         assert!(actions.contains("self.relayout_from(has_relayout.then_some(gw))"));
         assert!(!actions.contains("self.fit_bar_change()") && !actions.contains("self.tmux_report_sizes("));
+    }
+
+    #[test]
+    fn single_pane_tab_peer_switch_and_teardown_update_tab_in_place() {
+        // Peer switch in a single-pane tab: kept is empty, buried holds the swapped-out pane (10).
+        let anchor = relayout_tab_anchor(&[], &[(0, 10)], &[]).expect("buried pane anchors tab");
+        assert_eq!(anchor, 10);
+        let mut tab = Tab::new(1, Layout::new(10), 10);
+        let focus = crate::workgroup_peers::focus_after_peer_relayout(10, &[20], &[20], 20, &|a, b| (a == 10 && b == 20));
+        assert_eq!(focus, 20);
+        relayout_replace_existing_tab(&mut tab, Layout::new(20), Node::Leaf { w: 80, h: 24, x: 0, y: 0, pane: Some(20) }, Vec::new(), Vec::new(), None, 10, focus);
+        assert_eq!(tab.layout.panes(), vec![20]);
+        assert_eq!(tab.focused(), 20);
+        assert!(!tab.has_pane(10), "buried peer leaves the old single-pane tab cleanly");
+
+        // Teardown with a parked leader in a single-pane tab: gone holds the removed peer (20).
+        let teardown_anchor = relayout_tab_anchor(&[], &[], &[20]).expect("removed pane anchors tab");
+        assert_eq!(teardown_anchor, 20);
+        let teardown_focus = crate::workgroup_peers::focus_after_peer_relayout(20, &[10], &[10], 10, &|_, _| false);
+        assert_eq!(teardown_focus, 10);
+        relayout_replace_existing_tab(&mut tab, Layout::new(10), Node::Leaf { w: 80, h: 24, x: 0, y: 0, pane: Some(10) }, Vec::new(), Vec::new(), None, 20, teardown_focus);
+        assert_eq!(tab.layout.panes(), vec![10]);
+        assert_eq!(tab.focused(), 10);
+        assert!(!tab.has_pane(20), "removed pane leaves tab before close_pane so the tab stays open");
+
+        let relayout_src = include_str!("tmux_tabs_ui.rs").split("fn tmux_relayout(").nth(1).unwrap();
+        assert!(relayout_src.contains("relayout_tab_anchor(&kept_ids, &bury, &gone)"));
+        assert!(relayout_src.contains("is_active_tab_focused(&self.tabs, self.active, *id)"));
+    }
+
+    #[test]
+    fn returning_peer_restores_filter_only_in_active_pane_of_active_tab() {
+        let t0 = Tab::new(1, Layout::new(10), 10);
+        let t1 = Tab::new(2, Layout::new(20), 20);
+        let tabs = vec![t0, t1];
+        assert!(is_active_tab_focused(&tabs, 0, 10));
+        assert!(!is_active_tab_focused(&tabs, 0, 20), "background tab's focused pane is not the active tab");
+        assert_eq!(crate::workgroup_peers::filter_to_restore_on_adopt(Some("err".into()), is_active_tab_focused(&tabs, 0, 20)), None);
+        assert_eq!(crate::workgroup_peers::filter_to_restore_on_adopt(Some("err".into()), is_active_tab_focused(&tabs, 0, 10)).as_deref(), Some("err"));
     }
 }
