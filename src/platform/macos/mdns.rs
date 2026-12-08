@@ -156,21 +156,27 @@ struct ServiceRef {
     id: u64,
     sd_ref: DNSServiceRef,
     fd: RawFd,
-    _ctx: Box<OpContext>,
+    ctx: *mut OpContext,
 }
 
 // SAFETY: Only the single `"bonjour"` worker thread processes or deallocates a `ServiceRef`
-// after `Browser::start` hands the initial browse refs to it.
+// after `Browser::start` hands the initial browse refs to it. `ctx` is owned exclusively by
+// this `ServiceRef` until `Drop` deallocates `sd_ref` and then frees `ctx`.
 unsafe impl Send for ServiceRef {}
 
 impl Drop for ServiceRef {
     fn drop(&mut self) {
         if !self.sd_ref.is_null() {
             // SAFETY: `sd_ref` came from a successful `DNSService*` call and is not inside
-            // `DNSServiceProcessResult`. Deallocating before `_ctx` drops ensures no callback
-            // runs after `_ctx` is freed.
+            // `DNSServiceProcessResult`. Deallocating before freeing `ctx` ensures no callback
+            // runs after `ctx` is freed.
             unsafe { DNSServiceRefDeallocate(self.sd_ref) };
             self.sd_ref = std::ptr::null_mut();
+        }
+        if !self.ctx.is_null() {
+            // SAFETY: `ctx` came from `Box::into_raw` and `sd_ref` was already deallocated above.
+            unsafe { drop(Box::from_raw(self.ctx)) };
+            self.ctx = std::ptr::null_mut();
         }
     }
 }
@@ -209,18 +215,26 @@ unsafe fn parse_sockaddr(addr: *const libc::sockaddr) -> Option<IpAddr> {
     if addr.is_null() {
         return None;
     }
-    // SAFETY: `addr` points to a valid `sockaddr` from `DNSServiceGetAddrInfoReply`.
-    let family = unsafe { (*addr).sa_family } as libc::c_int;
+    // SAFETY: `addr` points to a valid `sockaddr` header; `addr_of!` + `read_unaligned` avoids
+    // forming aligned references or reading past a short `sa_len`.
+    let sa_len = unsafe { std::ptr::addr_of!((*addr).sa_len).read_unaligned() } as usize;
+    let family = unsafe { std::ptr::addr_of!((*addr).sa_family).read_unaligned() } as libc::c_int;
     match family {
         libc::AF_INET => {
-            // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in`.
-            let sin = unsafe { &*(addr as *const libc::sockaddr_in) };
+            if sa_len < std::mem::size_of::<libc::sockaddr_in>() {
+                return None;
+            }
+            // SAFETY: `sa_len >= size_of::<sockaddr_in>()` ensures all bytes are readable.
+            let sin = unsafe { std::ptr::read_unaligned(addr.cast::<libc::sockaddr_in>()) };
             let ip = IpAddr::V4(Ipv4Addr::from(sin.sin_addr.s_addr.to_ne_bytes()));
             (!ip.is_unspecified() && !ip.is_multicast()).then_some(ip)
         }
         libc::AF_INET6 => {
-            // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6`.
-            let sin6 = unsafe { &*(addr as *const libc::sockaddr_in6) };
+            if sa_len < std::mem::size_of::<libc::sockaddr_in6>() {
+                return None;
+            }
+            // SAFETY: `sa_len >= size_of::<sockaddr_in6>()` ensures all bytes are readable.
+            let sin6 = unsafe { std::ptr::read_unaligned(addr.cast::<libc::sockaddr_in6>()) };
             let ip = IpAddr::V6(Ipv6Addr::from(sin6.sin6_addr.s6_addr));
             (!ip.is_unspecified() && !ip.is_multicast()).then_some(ip)
         }
@@ -335,18 +349,23 @@ unsafe extern "C" fn on_addrinfo(
     }));
 }
 
-fn wrap_ref(id: u64, sd_ref: DNSServiceRef, ctx: Box<OpContext>) -> Result<ServiceRef, String> {
+fn wrap_ref(id: u64, sd_ref: DNSServiceRef, ctx: *mut OpContext) -> Result<ServiceRef, String> {
     if sd_ref.is_null() {
+        // SAFETY: `ctx` was allocated via `Box::into_raw` and `sd_ref` was not created.
+        unsafe { drop(Box::from_raw(ctx)) };
         return Err("DNSServiceRef was null".into());
     }
     // SAFETY: `sd_ref` is non-null and initialized by a successful `DNSService*` call.
     let fd = unsafe { DNSServiceRefSockFD(sd_ref) };
     if fd < 0 {
-        // SAFETY: `sd_ref` is valid and has no live wrapper yet.
-        unsafe { DNSServiceRefDeallocate(sd_ref) };
+        // SAFETY: `sd_ref` is valid and has no live wrapper yet; free `sd_ref` before `ctx`.
+        unsafe {
+            DNSServiceRefDeallocate(sd_ref);
+            drop(Box::from_raw(ctx));
+        }
         return Err("DNSServiceRefSockFD returned an invalid descriptor".into());
     }
-    Ok(ServiceRef { id, sd_ref, fd: fd as RawFd, _ctx: ctx })
+    Ok(ServiceRef { id, sd_ref, fd: fd as RawFd, ctx })
 }
 
 fn start_browse(service: &str, queue: Arc<Mutex<Vec<CbEvent>>>) -> Result<ServiceRef, String> {
@@ -354,10 +373,9 @@ fn start_browse(service: &str, queue: Arc<Mutex<Vec<CbEvent>>>) -> Result<Servic
     let c_regtype = CString::new(regtype).map_err(|e| format!("invalid service type {regtype}: {e}"))?;
     let c_domain = CString::new(format!("{domain}.")).map_err(|e| format!("invalid domain {domain}: {e}"))?;
     let id = NEXT_OP_ID.fetch_add(1, Ordering::Relaxed);
-    let ctx = Box::new(OpContext { id, queue });
-    let ctx_ptr = (&*ctx as *const OpContext) as *mut c_void;
+    let ctx = Box::into_raw(Box::new(OpContext { id, queue }));
     let mut sd_ref: DNSServiceRef = std::ptr::null_mut();
-    // SAFETY: All CStrings live for the call; `ctx` moves into `ServiceRef` and outlives `sd_ref`.
+    // SAFETY: All CStrings live for the call; `ctx` has stable heap provenance until `ServiceRef::drop` (or error cleanup below).
     let err = unsafe {
         DNSServiceBrowse(
             &mut sd_ref,
@@ -366,13 +384,16 @@ fn start_browse(service: &str, queue: Arc<Mutex<Vec<CbEvent>>>) -> Result<Servic
             c_regtype.as_ptr(),
             c_domain.as_ptr(),
             on_browse,
-            ctx_ptr,
+            ctx.cast::<c_void>(),
         )
     };
     if err != K_DNS_SERVICE_ERR_NO_ERROR {
-        if !sd_ref.is_null() {
-            // SAFETY: clean up any ref if `DNSServiceBrowse` somehow populated it on error.
-            unsafe { DNSServiceRefDeallocate(sd_ref) };
+        // SAFETY: clean up any ref before freeing `ctx`.
+        unsafe {
+            if !sd_ref.is_null() {
+                DNSServiceRefDeallocate(sd_ref);
+            }
+            drop(Box::from_raw(ctx));
         }
         return Err(format!("DNSServiceBrowse({service}) failed: {err}"));
     }
@@ -390,10 +411,9 @@ fn start_resolve(
     let c_regtype = CString::new(regtype).ok()?;
     let c_domain = CString::new(domain).ok()?;
     let id = NEXT_OP_ID.fetch_add(1, Ordering::Relaxed);
-    let ctx = Box::new(OpContext { id, queue });
-    let ctx_ptr = (&*ctx as *const OpContext) as *mut c_void;
+    let ctx = Box::into_raw(Box::new(OpContext { id, queue }));
     let mut sd_ref: DNSServiceRef = std::ptr::null_mut();
-    // SAFETY: All CStrings live for the call; `ctx` moves into `ServiceRef` and outlives `sd_ref`.
+    // SAFETY: All CStrings live for the call; `ctx` has stable heap provenance until `ServiceRef::drop` (or error cleanup below).
     let err = unsafe {
         DNSServiceResolve(
             &mut sd_ref,
@@ -403,12 +423,15 @@ fn start_resolve(
             c_regtype.as_ptr(),
             c_domain.as_ptr(),
             on_resolve,
-            ctx_ptr,
+            ctx.cast::<c_void>(),
         )
     };
     if err != K_DNS_SERVICE_ERR_NO_ERROR {
-        if !sd_ref.is_null() {
-            unsafe { DNSServiceRefDeallocate(sd_ref) };
+        unsafe {
+            if !sd_ref.is_null() {
+                DNSServiceRefDeallocate(sd_ref);
+            }
+            drop(Box::from_raw(ctx));
         }
         return None;
     }
@@ -422,10 +445,9 @@ fn start_addrinfo(
 ) -> Option<ServiceRef> {
     let c_host = CString::new(hostname).ok()?;
     let id = NEXT_OP_ID.fetch_add(1, Ordering::Relaxed);
-    let ctx = Box::new(OpContext { id, queue });
-    let ctx_ptr = (&*ctx as *const OpContext) as *mut c_void;
+    let ctx = Box::into_raw(Box::new(OpContext { id, queue }));
     let mut sd_ref: DNSServiceRef = std::ptr::null_mut();
-    // SAFETY: `c_host` lives for the call; `ctx` moves into `ServiceRef` and outlives `sd_ref`.
+    // SAFETY: `c_host` lives for the call; `ctx` has stable heap provenance until `ServiceRef::drop` (or error cleanup below).
     let err = unsafe {
         DNSServiceGetAddrInfo(
             &mut sd_ref,
@@ -434,12 +456,15 @@ fn start_addrinfo(
             K_DNS_SERVICE_PROTOCOL_IPV4 | K_DNS_SERVICE_PROTOCOL_IPV6,
             c_host.as_ptr(),
             on_addrinfo,
-            ctx_ptr,
+            ctx.cast::<c_void>(),
         )
     };
     if err != K_DNS_SERVICE_ERR_NO_ERROR {
-        if !sd_ref.is_null() {
-            unsafe { DNSServiceRefDeallocate(sd_ref) };
+        unsafe {
+            if !sd_ref.is_null() {
+                DNSServiceRefDeallocate(sd_ref);
+            }
+            drop(Box::from_raw(ctx));
         }
         return None;
     }
@@ -720,6 +745,9 @@ fn run(
         }
 
         if pfds[0].revents != 0 {
+            if (pfds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                break;
+            }
             drain_pipe(&wake_rx);
             if stop.load(Ordering::Acquire) {
                 break;
@@ -956,6 +984,60 @@ mod tests {
         assert_eq!(pick_better_ip(Some(ula), Some(ll)), Some(ula));
         assert_eq!(pick_better_ip(Some(ula), Some(v4)), Some(v4));
         assert_eq!(pick_better_ip(Some(v4), Some(ula)), Some(v4));
+    }
+
+    #[test]
+    fn parse_sockaddr_handles_unaligned_buffers_and_short_sa_len() {
+        // Place sockaddr_in at an odd byte offset so it is guaranteed unaligned.
+        let mut v4_buf = vec![0u8; 1 + std::mem::size_of::<libc::sockaddr_in>()];
+        let mut sin: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+        sin.sin_len = std::mem::size_of::<libc::sockaddr_in>() as u8;
+        sin.sin_family = libc::AF_INET as libc::sa_family_t;
+        sin.sin_addr = libc::in_addr { s_addr: u32::from_ne_bytes([10, 0, 0, 5]) };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const sin).cast::<u8>(),
+                v4_buf.as_mut_ptr().add(1),
+                std::mem::size_of::<libc::sockaddr_in>(),
+            );
+            let p = v4_buf.as_ptr().add(1).cast::<libc::sockaddr>();
+            assert_eq!(parse_sockaddr(p), Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))));
+        }
+
+        // Short sa_len on a truncated buffer must return None without reading past `sa_len`.
+        let short_v4 = [
+            (std::mem::size_of::<libc::sockaddr_in>() - 1) as u8,
+            libc::AF_INET as u8,
+        ];
+        unsafe {
+            assert_eq!(parse_sockaddr(short_v4.as_ptr().cast::<libc::sockaddr>()), None);
+        }
+
+        // Unaligned sockaddr_in6 and short sa_len check.
+        let mut v6_buf = vec![0u8; 1 + std::mem::size_of::<libc::sockaddr_in6>()];
+        let mut sin6: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        sin6.sin6_len = std::mem::size_of::<libc::sockaddr_in6>() as u8;
+        sin6.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        let expected_v6 = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 42);
+        sin6.sin6_addr = libc::in6_addr { s6_addr: expected_v6.octets() };
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const sin6).cast::<u8>(),
+                v6_buf.as_mut_ptr().add(1),
+                std::mem::size_of::<libc::sockaddr_in6>(),
+            );
+            let p = v6_buf.as_ptr().add(1).cast::<libc::sockaddr>();
+            assert_eq!(parse_sockaddr(p), Some(IpAddr::V6(expected_v6)));
+        }
+
+        let short_v6 = [
+            (std::mem::size_of::<libc::sockaddr_in6>() - 1) as u8,
+            libc::AF_INET6 as u8,
+        ];
+        unsafe {
+            assert_eq!(parse_sockaddr(short_v6.as_ptr().cast::<libc::sockaddr>()), None);
+            assert_eq!(parse_sockaddr(std::ptr::null()), None);
+        }
     }
 
     #[test]

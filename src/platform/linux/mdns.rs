@@ -52,7 +52,6 @@ pub struct Browser {
     outbox: Arc<Mutex<Outbox>>,
     stop: Arc<AtomicBool>,
     conn: Option<Connection>,
-    browser_paths: Vec<OwnedObjectPath>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -103,7 +102,6 @@ impl Browser {
         }
 
         let messages = MessageIterator::from(conn.clone());
-        let mut browser_paths = Vec::with_capacity(SERVICES.len());
         let mut browser_map = HashMap::with_capacity(SERVICES.len());
 
         for (service_idx, service) in SERVICES.iter().enumerate() {
@@ -118,10 +116,8 @@ impl Browser {
             match reply.and_then(|r| r.body().deserialize::<OwnedObjectPath>()) {
                 Ok(path) => {
                     browser_map.insert(path.as_str().to_string(), service_idx);
-                    browser_paths.push(path);
                 }
                 Err(err) => {
-                    free_browsers(&conn, &browser_paths);
                     let _ = conn.clone().close();
                     return Err(unavailable_err(err));
                 }
@@ -153,7 +149,6 @@ impl Browser {
                 }));
             })
             .map_err(|e| {
-                free_browsers(&conn, &browser_paths);
                 let _ = conn.clone().close();
                 format!("Bonjour thread: {e}")
             })?;
@@ -164,7 +159,6 @@ impl Browser {
             outbox,
             stop,
             conn: Some(conn),
-            browser_paths,
             worker: Some(worker),
         })
     }
@@ -184,25 +178,14 @@ impl Drop for Browser {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(conn) = self.conn.take() {
-            free_browsers(&conn, &self.browser_paths);
-            self.browser_paths.clear();
+            // Close the dedicated connection immediately rather than waiting on synchronous
+            // `Free` calls (which could stall Drop if avahi-daemon is hung); Avahi frees all
+            // client ServiceBrowser objects when the D-Bus connection closes.
             let _ = conn.close();
         }
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
-    }
-}
-
-fn free_browsers(conn: &Connection, paths: &[OwnedObjectPath]) {
-    for path in paths {
-        let _ = conn.call_method(
-            Some(AVAHI_BUS),
-            path.as_str(),
-            Some(AVAHI_BROWSER_IFACE),
-            "Free",
-            &(),
-        );
     }
 }
 
