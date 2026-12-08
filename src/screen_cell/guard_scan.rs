@@ -15,6 +15,11 @@ use std::path::{Path, PathBuf};
 /// The calls that lock a pane's cell.
 const LOCKS: [&str; 4] = ["screen", "state", "own", "own_mut"];
 
+/// Free functions that hand back a pane's guard (`fn f(p: &Pane) -> ScreenRef`): a call is a lock
+/// on its first argument, like `p.own()`. A test fails when a function returning a guard is
+/// missing here.
+pub(super) const PRODUCERS: [&str; 1] = ["access_screen"];
+
 /// Receivers of those calls that are other types: (file, the receiver's own name). The sanity
 /// test fails when an entry no longer matches a call.
 const NOT_PANES: [(&str, &str); 24] = [
@@ -325,6 +330,29 @@ fn raw_locks(file: &File, from: usize, to: usize) -> Vec<Lock> {
         let last = last_name(&recv).to_string();
         out.push(Lock { recv, last, call, start, end: close + 2 });
     }
+    for name in PRODUCERS {
+        for (k, _) in file.code[from..to].match_indices(&format!("{name}(")) {
+            let at = from + k;
+            let open = at + name.len();
+            // Not `x.name(`, `fn name(` or part of a longer name.
+            let before = file.code[..at].trim_end();
+            if (at > 0 && (is_ident(b[at - 1]) || b[at - 1] == b'.')) || before.ends_with("fn") {
+                continue;
+            }
+            let mut depth = 0;
+            let close = b[open..].iter().position(|c| match c {
+                b'(' | b'[' => { depth += 1; false }
+                b')' | b']' => { depth -= 1; depth == 0 }
+                _ => false,
+            });
+            let Some(close) = close.map(|c| open + c) else { continue };
+            let arg: String = file.code[open + 1..close].chars().filter(|c| !c.is_whitespace()).collect();
+            let recv = arg.trim_start_matches('&').to_string();
+            let last = last_name(&recv).to_string();
+            out.push(Lock { recv, last, call: name, start: at, end: close + 1 });
+        }
+    }
+    out.sort_by_key(|l| l.start);
     out
 }
 
@@ -880,4 +908,14 @@ mod tests {
         // fields' temporaries to the end of the statement.
         assert!(bad[2].contains(":30:") && bad[2].contains("width()"), "{bad:?}");
     }
+    /// A wrapper that returns a guard locks like the call inside it: the freeze's two shapes.
+    #[test]
+    fn a_guard_returning_function_is_a_lock() {
+        let f = named("pub(super) fn access_screen(p: &Pane) -> ScreenRef<'_> {\n    p.own()\n}\nfn x(p: &Pane) {\n    t.settle(now, &|a| access_screen(p).text(a), access_screen(p).cursor());\n    let b = access_screen(&p).cursor() - access_screen(&p).line();\n    let s = access_screen(p);\n    s.cursor();\n}\n", "src/app/y.rs");
+        let counts: Vec<usize> = f.code.split('\n').scan(0, |at, line| { let n = line_locks(&f, *at, *at + line.len()); *at += line.len() + 1; Some(n) }).collect();
+        assert_eq!(counts, [0, 1, 0, 0, 2, 2, 1, 0, 0, 0], "the definition counts one (its own .own()), the call sites as many as they take");
+        let h = held(&f);
+        assert!(h.iter().any(|h| h.how == "a let"), "a let of the wrapper holds to the block end");
+    }
+
 }

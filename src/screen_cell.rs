@@ -218,7 +218,7 @@ mod held {
     pub fn take(key: usize) {
         HELD.with(|h| {
             let mut h = h.borrow_mut();
-            assert!(!h.contains(&key), "the pane's screen is locked twice on one thread");
+            assert!(!h.contains(&key), "the pane's screen is locked twice on one thread (pane cell {key:#x}): drop the first guard before taking the second");
             h.push(key);
         });
     }
@@ -375,6 +375,28 @@ mod tests {
     fn no_guard_is_held_over_a_second_lock() {
         let bad = guard_scan::relocks();
         assert!(bad.is_empty(), "a pane's screen is locked again while its guard lives:\n{}", bad.join("\n"));
+    }
+
+    /// Every free function in `src` that returns a pane's guard is a scan producer, so a wrapper
+    /// (`access_screen`) cannot hide a lock from the scans above.
+    #[test]
+    fn every_guard_returning_function_is_a_producer() {
+        let mut bad = Vec::new();
+        for f in guard_scan::files() {
+            for (n, line) in f.code[..f.prod_end].lines().enumerate() {
+                let t = line.trim_start();
+                if !t.contains("fn ") || !(t.contains("-> ") && (t.contains("ScreenRef") || t.contains("ParseGuard"))) {
+                    continue;
+                }
+                let name: String = t.split("fn ").nth(1).unwrap().chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+                // Methods of `Pane` (`own`, `screen`, ...) are the scan's own lock calls.
+                let method = line.starts_with(' ') && f.name == "src/pane.rs";
+                if !method && !guard_scan::PRODUCERS.contains(&name.as_str()) {
+                    bad.push(format!("{}:{}: {name} returns a guard but is not in guard_scan::PRODUCERS", f.name, n + 1));
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
     }
 
     /// The lock calls in a piece of source (the frame build's own pieces: every one is a pane).

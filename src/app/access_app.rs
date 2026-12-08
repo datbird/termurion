@@ -46,6 +46,21 @@ pub(super) fn access_screen(p: &Pane) -> crate::screen_cell::ScreenRef<'_> {
     p.own()
 }
 
+/// Settles a pane's burst. The cursor is read under its own guard, gone before `settle` runs: the
+/// closure takes the pane's lock again for each line it reads, and one thread must never hold it
+/// twice (the UI thread hung on exactly that).
+pub(super) fn settle_pane(tracker: &mut access::Tracker, now: Instant, p: &Pane) -> Vec<Event> {
+    let cursor = access_screen(p).cursor_abs();
+    tracker.settle(now, &|a| access_screen(p).abs_line_text(a), cursor)
+}
+
+/// The absolute line of the grid's line 0: what a published text's absolute lines are turned into
+/// grid lines against. One guard reads both numbers.
+pub(super) fn grid_base(p: &Pane) -> i64 {
+    let s = access_screen(p);
+    s.cursor_abs() - i64::from(s.term().grid().cursor.point.line.0)
+}
+
 /// A view (Instant Replay, Filter, Zoom, a frozen screenshot) is shown in place of the pane's own
 /// screen: what a client holds is not what the view draws, so requests that act on it are refused.
 pub(super) fn view_shown(p: &Pane) -> bool {
@@ -386,7 +401,7 @@ impl App {
                         st.tracker = access::Tracker::default();
                         continue;
                     }
-                    let ev = st.tracker.settle(now, &|a| access_screen(p).abs_line_text(a), access_screen(p).cursor_abs());
+                    let ev = settle_pane(&mut st.tracker, now, p);
                     raised.push((*id, ev));
                 }
         }
@@ -414,7 +429,7 @@ impl App {
                 if start >= end.min(snap.text.text.len()) {
                     p.clear_selection();
                 } else {
-                    let base = access_screen(p).cursor_abs() - i64::from(access_screen(p).term().grid().cursor.point.line.0);
+                    let base = grid_base(p);
                     let ((r1, c1), (r2, c2)) = selection_cells(&snap.text, start, end);
                     let line = |row: usize| Line((st.first_abs + row as i64 - base).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
                     let mut sel = Selection::new(SelectionType::Simple, Point::new(line(r1), Column(c1)), Side::Left);
@@ -428,7 +443,7 @@ impl App {
                 let Some(snap) = st.snap.as_ref().filter(|s| !s.secure) else { return };
                 let row = access::cell_of(&snap.text, offset).0.min(snap.text.breaks.len().saturating_sub(1));
                 let Some(p) = self.panes.get_mut(&pane).filter(|p| !p.text_is_secure() && !view_shown(p)) else { return };
-                let base = access_screen(p).cursor_abs() - i64::from(access_screen(p).term().grid().cursor.point.line.0);
+                let base = grid_base(p);
                 let line = (st.first_abs + row as i64 - base).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                 super::find_ui::show_line(p, line);
                 self.redraw();
@@ -680,6 +695,48 @@ mod tests {
         for call in ["handoff::begin_closing()", "update_fetch::cancel_running()", "watch::stop_all()", "a11y::disconnect_all()"] {
             assert!(t.contains(call), "the teardown calls {call}");
         }
+    }
+
+    /// A pane whose cursor moved down a line, its tracker waiting to settle.
+    fn burst_pane() -> (Pane, access::Tracker, Instant) {
+        let p = Pane::recording(1, 20, 4);
+        let mut tracker = access::Tracker::default();
+        let t0 = Instant::now();
+        p.screen().feed(b"$ ");
+        tracker.refresh(t0, access_screen(&p).cursor_abs(), 3, &[(0, "$".into())]);
+        p.screen().feed(b"ls\r\nout");
+        tracker.refresh(t0, access_screen(&p).cursor_abs(), 4, &[(0, "out".into())]);
+        (p, tracker, t0)
+    }
+
+    /// The freeze: `settle` ran its closure (a second lock of the pane) while the call's own
+    /// argument still held the first, so the window thread waited on itself. The held checker
+    /// panics on that in tests; settling must finish and announce the line.
+    #[test]
+    fn settle_does_not_take_the_screen_twice() {
+        let (p, mut tracker, t0) = burst_pane();
+        let ev = settle_pane(&mut tracker, t0 + access::SETTLE, &p);
+        assert!(ev.contains(&Event::TextChanged), "{ev:?}");
+        assert!(ev.iter().any(|e| matches!(e, Event::Announce(t) if t.contains("ls"))), "{ev:?}");
+        assert!(crate::screen_cell::none_held(), "no guard outlives the settle");
+    }
+
+    /// Select and ScrollIntoView read the base line from one guard.
+    #[test]
+    fn the_base_line_takes_one_guard() {
+        let p = Pane::recording(1, 20, 4);
+        p.screen().feed(b"a\r\nb\r\nc");
+        let want = {
+            let s = access_screen(&p);
+            s.cursor_abs() - i64::from(s.term().grid().cursor.point.line.0)
+        };
+        assert_eq!(grid_base(&p), want);
+        assert!(crate::screen_cell::none_held());
+        let src = std::fs::read_to_string(format!("{}/src/app/access_app.rs", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let code = src.split("#[cfg(test)]").next().unwrap();
+        let req = code.split("fn uia_request(").nth(1).unwrap();
+        let (select, scroll) = req.split_once("Request::ScrollIntoView").unwrap();
+        assert!(select.contains("grid_base(p)") && scroll.contains("grid_base(p)"), "both requests read the base through the one helper");
     }
 
 }
