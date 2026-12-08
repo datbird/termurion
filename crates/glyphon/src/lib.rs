@@ -201,5 +201,9 @@ pub struct TextArea<'a> {
     pub default_color: Color,
     /// Additional custom glyphs to render.
     pub custom_glyphs: &'a [CustomGlyph],
+    /// Termurion patch 12: the HDR gain of the area's `GLYPH_META_HDR` glyphs on the plain text
+    /// path (the row renderer carries it per row). 1.0 draws as before; it is kept in 1/16 steps
+    /// up to 16.9.
+    pub gain: f32,
 }
 

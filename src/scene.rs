@@ -680,17 +680,12 @@ fn margin_strips(outer: Rect, inner: Rect, cell_h: f32, fill: &crate::margins::F
 /// pane's margins (the alternate screen's colors included). A strip the window's clear color
 /// already shows is not drawn.
 pub fn margin_fill(frame: &mut Frame, outer: Rect, inner: Rect, cell_h: f32, fill: &crate::margins::Fill, image_bg: Option<Rgb>) {
-    margin_fill_in(frame, outer, inner, cell_h, fill, image_bg, crate::palette::Encoding::Srgb);
-}
-
-/// `margin_fill` for a pane whose palette is in `encoding`.
-pub fn margin_fill_in(frame: &mut Frame, outer: Rect, inner: Rect, cell_h: f32, fill: &crate::margins::Fill, image_bg: Option<Rgb>, encoding: crate::palette::Encoding) {
     for (rect, color) in margin_strips(outer, inner, cell_h, fill) {
         // A pane with a background image: its veil already shows the pane's color here.
         if image_bg == Some(color) {
             continue;
         }
-        let color = pane_rgba(encoding, color, 1.0);
+        let color = rgba(color, 1.0);
         if color != frame.clear {
             frame.quads.push(Quad { rect, color });
         }
@@ -707,19 +702,6 @@ pub fn margin_fill_alpha(frame: &mut Frame, outer: Rect, inner: Rect, cell_h: f3
         }
         let a = if opaque_colors && color != pane_bg { 1.0 } else { alpha };
         frame.quads.push(Quad { rect, color: crate::transparency::premultiplied([color.r, color.g, color.b], a) });
-    }
-}
-
-/// `rgba` for a color of a pane's palette: a Display P3 palette's 8-bit values become linear
-/// sRGB (outside 0 to 1 for a color beyond the sRGB gamut), the form every quad is in.
-pub fn pane_rgba(encoding: crate::palette::Encoding, c: Rgb, a: f32) -> [f32; 4] {
-    match encoding {
-        crate::palette::Encoding::Srgb => rgba(c, a),
-        crate::palette::Encoding::DisplayP3 => {
-            let (r, g, b) = (srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b));
-            // Linear Display P3 to linear sRGB (`import::p3_to_srgb_extended`'s matrix).
-            [1.2249401 * r - 0.2249404 * g, -0.0420569 * r + 1.0420571 * g, -0.0196376 * r - 0.0786361 * g + 1.0982735 * b, a]
-        }
     }
 }
 
@@ -2174,7 +2156,7 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
         }
         if bg != palette.bg || alpha < 1.0 {
             let r = Rect { x: rect.x + start as f32 * cw, y, w: (col - start) as f32 * cw, h: ch };
-            let color = if alpha < 1.0 { crate::transparency::premultiplied([bg.r, bg.g, bg.b], alpha) } else { pane_rgba(palette.encoding, bg, 1.0) };
+            let color = if alpha < 1.0 { crate::transparency::premultiplied([bg.r, bg.g, bg.b], alpha) } else { rgba(bg, 1.0) };
             frame.quads.push(Quad { rect: r, color });
         }
     }
@@ -2183,7 +2165,7 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
         let mut r = box_rect(&look.geometry, (rect.x, frac), cell, 0, col, wide_cursor);
         r.x += look.offset.0;
         r.y += look.offset.1;
-        let color = cursor_white.map_or_else(|| pane_rgba(palette.encoding, cursor_box, look.alpha), |v| [v, v, v, look.alpha]);
+        let color = cursor_white.map_or_else(|| rgba(cursor_box, look.alpha), |v| [v, v, v, look.alpha]);
         frame.quads.push(Quad { rect: r, color });
     }
     // Text pieces. An ASCII run shares one piece. Any other character gets its own
@@ -2240,7 +2222,9 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
         let (_, spans) = piece.get_or_insert_with(|| (at, Vec::new()));
         let font = c.table.map_or(0, |t| t.0);
         // The glyphs of a cell over a light background keep their plain color.
-        let hdr = text_gain > 1.0 && crate::tab_theme::perceived(c.bg) < 0.5;
+        // The cell under an HDR cursor box is not boosted: the box is HDR white, as in iTerm2.
+        let under_cursor = cursor_white.is_some() && block_cursor && cursor.is_some_and(|(r, col)| r == row && at >= col && at <= col + usize::from(wide_cursor));
+        let hdr = text_gain > 1.0 && !under_cursor && crate::tab_theme::perceived(c.bg) < 0.5;
         let same = |s: &Span| s.color == c.fg && s.bold == c.bold && s.italic == c.italic && s.ligatures == c.level && s.mask == c.mask && s.font == font && s.hdr == hdr;
         let span = |text: String| Span { text, color: c.fg, bold: c.bold, italic: c.italic, alt_font: !ascii, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: c.bold, ligatures: c.level, mask: c.mask, font: c.table.map_or(0, |t| t.0), hdr };
         if c.joins {
@@ -2856,14 +2840,12 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         }
         build_row(&cx, row, frac).place(frame, base, rect, row, &mut hovered);
     }
-    // The pane's rows carry its HDR gain and palette encoding. Built rows are shared across
-    // frames and panes, so they are set here, and only when they differ from a plain sRGB row.
-    let row_flags = if palette.encoding == crate::palette::Encoding::DisplayP3 { glyphon::ROW_P3_ENCODED } else { 0 };
-    if text_gain != 1.0 || row_flags != 0 {
+    // The pane's rows carry its HDR gain. Built rows are shared across frames and panes, so
+    // it is set here, and only when it is not 1.
+    if text_gain != 1.0 {
         let from = frame.at(rows_mark);
         for r in &mut frame.rows[from..] {
             r.gain = text_gain;
-            r.flags = row_flags;
         }
     }
 
@@ -2962,7 +2944,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         // A sliding bar or underline is drawn at its slid place, with its shadow and outline.
         solid.x += look.offset.0;
         solid.y += look.offset.1;
-        let color = cursor_white.map_or_else(|| pane_rgba(palette.encoding, palette.cursor, look.alpha), |v| [v, v, v, look.alpha]);
+        let color = cursor_white.map_or_else(|| rgba(palette.cursor, look.alpha), |v| [v, v, v, look.alpha]);
         match shape {
             CursorShape::Beam | CursorShape::Underline => {
                 frame.overlay.push(Quad { rect: solid, color });
@@ -2989,7 +2971,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                     Rect { w: 1.0, ..r },
                     Rect { x: r.x + r.w - 1.0, w: 1.0, ..r },
                 ] {
-                    frame.overlay.push(Quad { rect: edge, color: cursor_white.map_or_else(|| pane_rgba(palette.encoding, palette.cursor, 1.0), |v| [v, v, v, 1.0]) });
+                    frame.overlay.push(Quad { rect: edge, color: cursor_white.map_or_else(|| rgba(palette.cursor, 1.0), |v| [v, v, v, 1.0]) });
                 }
             }
             _ => {}
@@ -10193,36 +10175,38 @@ mod tests {
         assert_eq!(draw(hdr_outline_white(true, 1.0)), plain);
     }
 
-    /// HDR settings on an SDR surface draw the frame they always did, to the byte of its Debug text.
+    /// A frame built with no HDR state at all (default prefs, default `FrameHdr`) is plain: no gain,
+    /// no HDR spans, nothing above 1, and it prints as it always did. The golden pane-frame
+    /// fixtures pin the same text. HDR settings on a surface without headroom add nothing to it.
     #[test]
     fn sdr_frame_is_unchanged() {
         let s = screen(b"hello \x1b[31mred\x1b[0m");
-        let plain = {
-            let mut f = Frame::default();
-            pane(&mut f, &s, RECT, CELL, true, &CursorLook::shown(true));
-            f
-        };
+        let mut plain = Frame::default();
+        pane_with(&mut plain, &s, RECT, CELL, true, &CursorLook::shown(true), &DrawPrefs::default(), None, crate::render::DEFAULT_FACE, None);
+        assert_eq!(plain.hdr, crate::hdr::FrameHdr::default());
+        assert!(!plain.rows.is_empty());
+        assert!(plain.rows.iter().all(|r| r.gain == 1.0 && r.flags == 0 && r.spans.iter().all(|s| !s.hdr)));
+        assert!(!plain.quads.iter().chain(&plain.overlay).any(|q| q.color[0] > 1.0 || q.color[1] > 1.0 || q.color[2] > 1.0));
+        let text = format!("{plain:?}");
+        assert!(!text.contains("hdr") && !text.contains("gain") && !text.contains("flags"), "an SDR frame prints as before");
         let mut with_settings = Frame::default();
         pane_hdr_in(&mut with_settings, &s, RECT, true, &hdr_prefs(Some(3.0), Some(16.0), 1.0));
         assert_eq!(with_settings, plain);
-        assert_eq!(format!("{with_settings:?}"), format!("{plain:?}"));
-        assert!(!format!("{plain:?}").contains("hdr") && !format!("{plain:?}").contains("gain"));
-        assert_eq!(plain.hdr, crate::hdr::FrameHdr::default());
     }
 
-    /// A Display P3 palette marks its rows and decodes its quads to linear sRGB.
+    /// The cell under an HDR cursor box is not boosted (the box is HDR white); its neighbors are.
     #[test]
-    fn p3_palette_marks_rows_and_decodes_quads() {
-        let mut s = screen(b"hi");
-        s.palette.encoding = crate::palette::Encoding::DisplayP3;
+    fn a_cell_under_the_hdr_cursor_is_not_boosted() {
+        let s = screen(b"ab\x1b[D");
         let mut f = Frame::default();
-        pane(&mut f, &s, RECT, CELL, true, &CursorLook::shown(true));
-        assert!(!f.rows.is_empty() && f.rows.iter().all(|r| r.flags == glyphon::ROW_P3_ENCODED && r.gain == 1.0));
-        let red = pane_rgba(crate::palette::Encoding::DisplayP3, rgb(255, 0, 0), 1.0);
-        assert!(red[0] > 1.0 && red[1] < 0.0, "{red:?}");
-        assert_eq!(pane_rgba(crate::palette::Encoding::Srgb, rgb(255, 0, 0), 1.0), rgba(rgb(255, 0, 0), 1.0));
-        let gray = pane_rgba(crate::palette::Encoding::DisplayP3, rgb(128, 128, 128), 1.0);
-        assert!((gray[0] - gray[1]).abs() < 1e-3 && (gray[1] - gray[2]).abs() < 1e-3, "a gray stays gray");
+        pane_hdr_in(&mut f, &s, RECT, true, &hdr_prefs(Some(3.0), Some(16.0), 4.0));
+        let spans: Vec<&Span> = f.rows.iter().flat_map(|r| r.spans.iter()).collect();
+        assert!(spans.iter().any(|s| s.text == "a" && s.hdr), "{spans:?}");
+        assert!(spans.iter().any(|s| s.text == "b" && !s.hdr), "{spans:?}");
+        // Without the HDR cursor the cell keeps the boost.
+        let mut g = Frame::default();
+        pane_hdr_in(&mut g, &s, RECT, true, &hdr_prefs(Some(3.0), None, 4.0));
+        assert!(g.rows.iter().flat_map(|r| r.spans.iter()).all(|s| s.hdr));
     }
 
     #[test]

@@ -129,4 +129,13 @@ through `[patch.crates-io]` in Termurion's Cargo.toml. The `examples/`, `benches
    uniform size, the table-only rewrite, the boost against its CPU twin, P3 widening and round
    trip, Web mode untouched). This note's number follows patch 10 above, which landed first.
 
+12. HDR gain on the plain text path (`lib.rs`, `text_render.rs`, `shader.wgsl`). `TextArea` has
+   `gain: f32` (1.0 draws as before) for the case where the row renderer is off and the text goes
+   through `TextRenderer`. A glyph of the area with `GLYPH_META_HDR` is a mask glyph marked
+   `GLYPH_HDR`, and the vertex carries the gain as `round((gain - 1) * 16)` in the high byte of
+   `content_type_with_srgb[1]` (the color mode is the low byte now). `shader.wgsl` boosts such a
+   glyph with the same `boost` as the row shader, before the Display P3 output step. Tests:
+   `render::tests::hdr_row_boosts_with_the_row_path_off` (application side). Metal's shader copy must read the byte the
+   same way (Task 5).
+
 To update glyphon, copy the new version here and apply these changes again.

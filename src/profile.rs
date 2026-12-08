@@ -244,21 +244,10 @@ pub fn color_value(c: Rgb) -> Value {
 }
 
 fn to_rgb(v: &Value) -> Option<Rgb> {
-    to_rgb_as(v, crate::palette::Encoding::Srgb)
-}
-
-/// A stored color as 8-bit. Stored colors are extended sRGB (out-of-gamut P3 keeps components
-/// outside 0 to 1); `DisplayP3` re-expresses them in P3 so such a color stays saturated.
-fn to_rgb_as(v: &Value, enc: crate::palette::Encoding) -> Option<Rgb> {
     let t = v.as_table()?;
     let c = |k: &str| t.get(k).and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)));
     let byte = |f: f64| (f.clamp(0.0, 1.0) * 255.0).round() as u8;
-    let (r, g, b) = (c("r")?, c("g")?, c("b")?);
-    let (r, g, b) = match enc {
-        crate::palette::Encoding::Srgb => (r, g, b),
-        crate::palette::Encoding::DisplayP3 => crate::import::srgb_to_p3(r, g, b),
-    };
-    Some(rgb(byte(r), byte(g), byte(b)))
+    Some(rgb(byte(c("r")?), byte(c("g")?), byte(c("b")?)))
 }
 
 /// The profile's tag list.
@@ -397,19 +386,14 @@ impl Profile {
 
     /// A color that may have Light and Dark variants ("<key> (Dark)").
     pub fn color_for(&self, key: &str, dark: bool) -> Rgb {
-        self.color_for_as(key, dark, crate::palette::Encoding::Srgb)
-    }
-
-    /// `color_for` in the given 8-bit encoding.
-    pub fn color_for_as(&self, key: &str, dark: bool, enc: crate::palette::Encoding) -> Rgb {
         if self.bool("Use Separate Colors for Light and Dark Mode") {
             let variant = format!("{key} ({})", if dark { "Dark" } else { "Light" });
             let stock = schema::find(key).and_then(|s| if dark { s.default_dark.as_ref() } else { s.default_light.as_ref() });
-            if let Some(c) = self.values.get(&variant).or(stock).and_then(|v| to_rgb_as(v, enc)) {
+            if let Some(c) = self.values.get(&variant).or(stock).and_then(to_rgb) {
                 return c;
             }
         }
-        self.get(key).as_ref().and_then(|v| to_rgb_as(v, enc)).unwrap_or(rgb(0, 0, 0))
+        self.color(key)
     }
 
     /// A color's alpha (the badge color keeps one), with Light and Dark variants like

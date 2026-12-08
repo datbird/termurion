@@ -119,12 +119,6 @@ pub struct PaneHdr {
     pub cursor: Option<f32>,
 }
 
-/// Whether a pane's palette is written in Display P3: the global `P3` setting, on a surface that
-/// outputs P3 or is wide (a wide surface carries colors outside sRGB on every OS).
-pub fn p3_palette(mode: SurfaceMode, p3_setting: bool, output_p3: bool) -> bool {
-    p3_setting && (output_p3 || mode != SurfaceMode::Sdr)
-}
-
 /// The headroom a surface mode offers: 1.0 for SDR.
 pub fn headroom_of(mode: SurfaceMode) -> f32 {
     match mode {
@@ -189,14 +183,9 @@ mod tests {
         assert!(!output_p3(SurfaceMode::Sdr, true, p3, false));
     }
     #[test]
-    fn palette_is_p3_only_with_the_setting_and_a_p3_or_wide_output() {
-        let wide = SurfaceMode::Wide { headroom: 4.0, sdr_scale: 1.0 };
-        assert!(p3_palette(SurfaceMode::Sdr, true, true));
-        assert!(p3_palette(wide, true, false), "a wide surface carries P3 on every OS");
-        assert!(!p3_palette(SurfaceMode::Sdr, true, false));
-        assert!(!p3_palette(wide, false, true));
+    fn headroom_of_a_mode() {
         assert_eq!(headroom_of(SurfaceMode::Sdr), 1.0);
-        assert_eq!(headroom_of(wide), 4.0);
+        assert_eq!(headroom_of(SurfaceMode::Wide { headroom: 4.0, sdr_scale: 1.0 }), 4.0);
     }
     #[test]
     fn frame_hdr_defaults_to_sdr() {

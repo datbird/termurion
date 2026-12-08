@@ -8,18 +8,8 @@ pub const fn rgb(r: u8, g: u8, b: u8) -> Rgb {
     Rgb { r, g, b }
 }
 
-/// The color space a palette's 8-bit values are in.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Encoding {
-    #[default]
-    Srgb,
-    DisplayP3,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct Palette {
-    /// What the 8-bit colors below mean. Everything but a wide-gamut output stays `Srgb`.
-    pub encoding: Encoding,
     pub ansi: [Rgb; 16],
     pub fg: Rgb,
     pub bg: Rgb,
@@ -62,12 +52,7 @@ impl Palette {
     /// The palette a profile describes. `dark` picks the Dark variants when the
     /// profile keeps separate Light and Dark colors.
     pub fn from_profile(p: &crate::profile::Profile, dark: bool) -> Palette {
-        Palette::from_profile_encoded(p, dark, Encoding::Srgb)
-    }
-
-    /// `from_profile` with each color converted into `encoding` (out-of-gamut P3 survives).
-    pub fn from_profile_encoded(p: &crate::profile::Profile, dark: bool, encoding: Encoding) -> Palette {
-        let c = |k: &str| p.color_for_as(k, dark, encoding);
+        let c = |k: &str| p.color_for(k, dark);
         let mut ansi = [rgb(0, 0, 0); 16];
         for (i, slot) in ansi.iter_mut().enumerate() {
             *slot = c(&format!("Ansi {i} Color"));
@@ -79,7 +64,6 @@ impl Palette {
             Box::new(crate::contrast::harmonized_256(base8, bg, fg))
         });
         Palette {
-            encoding,
             ansi,
             fg,
             bg,
@@ -200,49 +184,6 @@ impl Palette {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn p3_encoding_keeps_p3_red_saturated() {
-        let with = |c: (f64, f64, f64), enc| {
-            let mut t = toml::Table::new();
-            for (k, v) in [("r", c.0), ("g", c.1), ("b", c.2), ("a", 1.0)] {
-                t.insert(k.into(), toml::Value::Float(v));
-            }
-            let mut p = crate::profile::Profile::default();
-            p.set("Use Separate Colors for Light and Dark Mode", toml::Value::Boolean(false));
-            p.set("Ansi 1 Color", toml::Value::Table(t));
-            Palette::from_profile_encoded(&p, true, enc)
-        };
-        let red = crate::import::p3_to_srgb_extended(1.0, 0.0, 0.0);
-        assert_eq!(with(red, Encoding::DisplayP3).ansi[1], rgb(255, 0, 0));
-        assert_eq!(with(red, Encoding::DisplayP3).encoding, Encoding::DisplayP3);
-        assert_eq!(with(red, Encoding::Srgb).encoding, Encoding::Srgb);
-        // An orange outside sRGB: P3 keeps it exactly, sRGB clips the red channel.
-        let orange = crate::import::p3_to_srgb_extended(1.0, 0.5, 0.0);
-        assert_eq!(with(orange, Encoding::DisplayP3).ansi[1], rgb(255, 128, 0));
-        assert_ne!(with(orange, Encoding::Srgb).ansi[1], rgb(255, 128, 0));
-        assert_eq!(with(orange, Encoding::Srgb).ansi[1].r, 255);
-    }
-
-    #[test]
-    fn p3_encoding_follows_the_light_dark_variant_and_srgb_is_unchanged() {
-        let col = |c: (f64, f64, f64)| {
-            let mut t = toml::Table::new();
-            for (k, v) in [("r", c.0), ("g", c.1), ("b", c.2), ("a", 1.0)] {
-                t.insert(k.into(), toml::Value::Float(v));
-            }
-            toml::Value::Table(t)
-        };
-        let mut p = crate::profile::Profile::default();
-        p.set("Use Separate Colors for Light and Dark Mode", toml::Value::Boolean(true));
-        p.set("Ansi 1 Color (Dark)", col(crate::import::p3_to_srgb_extended(1.0, 0.5, 0.0)));
-        p.set("Ansi 1 Color (Light)", col((0.2, 0.4, 0.6)));
-        let dark = Palette::from_profile_encoded(&p, true, Encoding::DisplayP3);
-        assert_eq!(dark.ansi[1], rgb(255, 128, 0));
-        // An in-gamut sRGB color is untouched by the default encoding.
-        assert_eq!(Palette::from_profile(&p, false).ansi[1], rgb(51, 102, 153));
-        assert_eq!(Palette::from_profile_encoded(&p, false, Encoding::Srgb), Palette::from_profile(&p, false));
-    }
 
     #[test]
     fn named_red_is_itermish() {

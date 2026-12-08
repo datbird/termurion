@@ -108,7 +108,10 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
 
     // Termurion patch 11: bit 15 of the low half marks a mask glyph for the boost.
     let content_type = in_vert.content_type_with_srgb & 0x7fffu;
-    let srgb = (in_vert.content_type_with_srgb & 0xffff0000u) >> 16u;
+    let is_hdr = (in_vert.content_type_with_srgb & 0x8000u) != 0u;
+    // Termurion patch 12: the high byte is the plain text path's gain code, 1 + code / 16.
+    let srgb = (in_vert.content_type_with_srgb & 0x00ff0000u) >> 16u;
+    let gain_code = in_vert.content_type_with_srgb >> 24u;
 
     switch srgb {
         case 0u: {
@@ -137,6 +140,9 @@ fn vs_main(in_vert: VertexInput) -> VertexOutput {
         let to_p3 = (params.flags & 1u) != 0u;
         if content_type == 1u {
             var rgb = vert_output.color.rgb;
+            if is_hdr && gain_code > 0u {
+                rgb = boost(rgb, 1.0 + f32(gain_code) / 16.0, params.headroom);
+            }
             if to_p3 {
                 rgb = srgb_to_p3(rgb);
             }

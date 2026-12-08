@@ -60,11 +60,10 @@ impl App {
     /// No font, layout, status bar, trigger or binding work, and nothing of other panes.
     pub(super) fn refresh_pane_colors(&mut self, pane: PaneId, keys: Vec<&str>) {
         let dark = self.dark();
-        let encoding = self.palette_encoding();
         let report = {
             let Some(p) = self.panes.get_mut(&pane) else { return };
             let Some(profile) = self.store.get(&p.profile) else { return };
-            p.restyle_report(crate::palette::Palette::from_profile_encoded(profile, dark, encoding), crate::screen::Look::from_profile(profile))
+            p.restyle_report(crate::palette::Palette::from_profile(profile, dark), crate::screen::Look::from_profile(profile))
         };
         if !report.is_empty() {
             self.write_dark_mode_report(pane, &report);

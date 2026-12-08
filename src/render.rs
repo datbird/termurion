@@ -1977,12 +1977,12 @@ impl Renderer {
         let white = Color::rgb(255, 255, 255);
         let shaped = self.buffers.iter().zip(rows.iter().copied());
         // A row's scale is already in its buffer's metrics, so every area draws at scale 1.
-        let areas = shaped.clone().map(|((buffer, ..), r)| TextArea { buffer, left: r.x, top: r.y, scale: 1.0, bounds: clip(r), default_color: white, custom_glyphs: &[] });
+        let areas = shaped.clone().map(|((buffer, ..), r)| TextArea { buffer, left: r.x, top: r.y, scale: 1.0, bounds: clip(r), default_color: white, custom_glyphs: &[], gain: r.gain });
         let row_areas = shaped.map(|((buffer, .., serial), r)| RowArea { serial: *serial, buffer, left: r.x, top: r.y, bounds: clip(r), default_color: white, gain: r.gain, flags: r.flags });
         // Box and block glyphs: one more `TextArea` per clip rectangle, an empty buffer carrying the
         // glyphs as custom glyphs (rasterized by `boxdraw` on request, cached by id and size).
         let blank = &self.blank;
-        let glyph_areas = groups.iter().map(|(b, glyphs)| TextArea { buffer: blank, left: 0.0, top: 0.0, scale: 1.0, bounds: TextBounds { left: b[0], top: b[1], right: b[2], bottom: b[3] }, default_color: white, custom_glyphs: glyphs });
+        let glyph_areas = groups.iter().map(|(b, glyphs)| TextArea { buffer: blank, left: 0.0, top: 0.0, scale: 1.0, bounds: TextBounds { left: b[0], top: b[1], right: b[2], bottom: b[3] }, default_color: white, custom_glyphs: glyphs, gain: 1.0 });
         let custom = &self.custom;
         let rasterize = |request: RasterizeCustomGlyphRequest| {
             // Total for every interned id: the same mask each time, never `None` once it was `Some`.
@@ -2552,9 +2552,23 @@ pub(crate) mod tests {
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn hdr_row_reaches_the_boost_twin_on_a_float_target() {
+        hdr_row_check(true);
+    }
+
+    /// The same with the row path off (`RedrawOnlyChangedRows` off): the text goes through the
+    /// plain `TextArea` path, which carries the gain too.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn hdr_row_boosts_with_the_row_path_off() {
+        hdr_row_check(false);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn hdr_row_check(row_path: bool) {
         let (device, queue) = device();
         let format = wgpu::TextureFormat::Rgba16Float;
         let mut r = test_renderer(&device, &queue, format, "Cascadia Mono", 16.0);
+        r.set_row_instances(row_path);
         let (cw, ch) = r.cell;
         let (w, h) = (256u32, 64u32);
         let block = |y: f32, hdr: bool| TextRow {

@@ -450,7 +450,7 @@ mod tests {
                 scale: 1.0,
                 bounds: TextBounds { left: 0, top: 0, right: 1024, bottom: 1024 },
                 default_color: crate::Color::rgb(255, 255, 255),
-                custom_glyphs: glyphs,
+                custom_glyphs: glyphs, gain: 1.0,
             };
             let (channels, content_type) = match self.color {
                 true => (4, ContentType::Color),

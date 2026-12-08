@@ -4,7 +4,6 @@
 
 use super::*;
 use crate::hdr::{self, DisplayCaps, FrameHdr, PaneHdr, SurfaceMode};
-use crate::palette::Encoding;
 
 /// What a window's surface was made with. It lives in the window's `Gpu`, so `swap_live` moves
 /// it with the window. The backends tell it through `App::on_surface_mode` and
@@ -31,6 +30,11 @@ pub(super) fn visible_panes(tabs: &[Tab], active: usize) -> Vec<PaneId> {
     tabs.get(active).map(|t| t.layout.panes()).unwrap_or_default()
 }
 
+/// `wants_hdr` for the panes of the front tab, with each pane's profile found by `profile_of`.
+pub(super) fn wants_hdr_in<'a>(tabs: &[Tab], active: usize, dark: bool, profile_of: impl Fn(PaneId) -> Option<&'a Profile>) -> bool {
+    wants_hdr(visible_panes(tabs, active).into_iter().filter_map(profile_of), dark)
+}
+
 /// A pane's HDR settings against the surface's headroom. An SDR surface gives the default (no
 /// HDR), so nothing about an SDR frame changes.
 pub fn pane_hdr(profile: &Profile, dark: bool, headroom: f32) -> PaneHdr {
@@ -52,34 +56,19 @@ impl App {
     /// Whether this window's front tab has a pane that asks for HDR. The wide-surface decision
     /// (`hdr::pick_mode`) reads it on events only: a tab, profile, focus or screen change.
     pub(super) fn wants_hdr(&self) -> bool {
-        let dark = self.dark();
-        let profiles: Vec<&Profile> = visible_panes(&self.tabs, self.active).iter().filter_map(|id| self.panes.get(id)).filter_map(|p| self.store.get(&p.profile)).collect();
-        wants_hdr(profiles, dark)
+        wants_hdr_in(&self.tabs, self.active, self.dark(), |id| self.panes.get(&id).and_then(|p| self.store.get(&p.profile)))
     }
 
     fn surface_mode(&self) -> SurfaceMode {
         self.gpu.as_ref().map_or(SurfaceMode::Sdr, |g| g.hdr.mode)
     }
 
-    /// What the frame tells the renderers: the surface's headroom, and whether it outputs P3.
+    /// What the frame tells the renderers: the surface's headroom, and whether it outputs P3
+    /// (pure color management: every color keeps its sRGB look).
     pub(super) fn frame_hdr(&self) -> FrameHdr {
         let Some(g) = self.gpu.as_ref() else { return FrameHdr::default() };
         let output_p3 = hdr::output_p3(g.hdr.mode, self.globals.bool("P3"), g.hdr.caps, cfg!(target_os = "macos"));
         FrameHdr { headroom: hdr::headroom_of(g.hdr.mode), output_p3 }
-    }
-
-    /// The encoding of this window's pane palettes: Display P3 when the global `P3` is on and
-    /// the surface outputs P3 or is wide.
-    pub(super) fn palette_encoding(&self) -> Encoding {
-        let Some(g) = self.gpu.as_ref() else { return Encoding::Srgb };
-        let p3 = self.globals.bool("P3");
-        let out = hdr::output_p3(g.hdr.mode, p3, g.hdr.caps, cfg!(target_os = "macos"));
-        if hdr::p3_palette(g.hdr.mode, p3, out) { Encoding::DisplayP3 } else { Encoding::Srgb }
-    }
-
-    /// A pane's palette in this window's encoding.
-    pub(super) fn palette_for(&self, p: &Profile) -> crate::palette::Palette {
-        crate::palette::Palette::from_profile_encoded(p, self.dark(), self.palette_encoding())
     }
 
     /// The HDR inputs for `id`'s rows, from its profile and the surface.
@@ -92,8 +81,7 @@ impl App {
         pane_hdr(profile, self.dark(), headroom)
     }
 
-    /// The window's surface changed mode (the backend made it Wide or SDR). The palettes follow
-    /// when their encoding changes, and the kept frame is stale either way.
+    /// The window's surface changed mode (the backend made it Wide or SDR): the kept frame is stale.
     pub(super) fn on_surface_mode(&mut self, mode: SurfaceMode) {
         let Some(caps) = self.gpu.as_ref().map(|g| g.hdr.caps) else { return };
         self.set_hdr_state(mode, caps);
@@ -106,30 +94,13 @@ impl App {
     }
 
     fn set_hdr_state(&mut self, mode: SurfaceMode, caps: DisplayCaps) {
-        let before = self.palette_encoding();
         let Some(g) = self.gpu.as_mut() else { return };
         if g.hdr.mode == mode && g.hdr.caps == caps {
             return;
         }
         g.hdr.mode = mode;
         g.hdr.caps = caps;
-        if self.palette_encoding() != before {
-            self.restyle_window_panes();
-        }
-        if let Some(g) = self.gpu.as_ref() {
-            g.scene.invalidate();
-        }
-    }
-
-    /// Writes every pane this window shows its palette again, in the window's encoding.
-    fn restyle_window_panes(&mut self) {
-        let (dark, enc) = (self.dark(), self.palette_encoding());
-        let ids: Vec<PaneId> = self.tabs.iter().flat_map(|t| t.layout.panes()).collect();
-        for id in ids {
-            let Some(pane) = self.panes.get_mut(&id) else { continue };
-            let Some(p) = self.store.get(&pane.profile) else { continue };
-            pane.restyle(crate::palette::Palette::from_profile_encoded(p, dark, enc), crate::screen::Look::from_profile(p));
-        }
+        g.scene.invalidate();
     }
 }
 
@@ -156,20 +127,31 @@ mod tests {
         assert!(!wants_hdr(std::iter::empty(), true));
     }
 
+    /// The P3 and AllowHDR globals act on the frame and the tab outline, never on whether the
+    /// window goes wide: no HDR profile, no wide mode, whatever they say.
     #[test]
     fn p3_and_allow_hdr_alone_do_not_want_hdr() {
-        // P3 and AllowHDR are global settings; only a profile's HDR switches ask.
-        let p = profile(&["P3", "AllowHDR"]);
-        assert!(!wants_hdr([&p], true));
+        let plain = profile(&[]);
+        let wants = wants_hdr([&plain], true);
+        let caps = DisplayCaps { wide_format: true, headroom: Some(4.0), wide_gamut: true, sdr_white_nits: None };
+        let mode = hdr::pick_mode(wants, caps);
+        assert_eq!(mode, SurfaceMode::Sdr);
+        // P3 still reaches the output, and AllowHDR still has no headroom to brighten with.
+        assert!(hdr::output_p3(mode, true, caps, true));
+        assert_eq!(crate::tab_theme::hdr_outline_white(true, hdr::headroom_of(mode)), None);
     }
 
+    /// Only the front tab's panes ask: an HDR profile in a hidden tab does not.
     #[test]
     fn hidden_pane_profile_does_not_want_hdr() {
         use crate::layout::Layout;
         let tabs = vec![Tab::new(1, Layout::new(10), 10), Tab::new(2, Layout::new(20), 20)];
+        let (plain, hdr_text) = (profile(&[]), profile(&["HDR Text"]));
+        let of = |id: PaneId| Some(if id == 20 { &hdr_text } else { &plain });
+        assert!(!wants_hdr_in(&tabs, 0, true, of), "the HDR pane is in the hidden tab");
+        assert!(wants_hdr_in(&tabs, 1, true, of), "now it is in front");
+        assert!(!wants_hdr_in(&tabs, 5, true, of));
         assert_eq!(visible_panes(&tabs, 0), vec![10]);
-        assert_eq!(visible_panes(&tabs, 1), vec![20]);
-        assert!(visible_panes(&tabs, 5).is_empty());
     }
 
     /// A stock profile reads the variant for the system appearance.

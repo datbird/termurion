@@ -136,7 +136,7 @@ impl Rig {
             scale: 1.0,
             bounds: r.bounds,
             default_color: r.default_color,
-            custom_glyphs: &[],
+            custom_glyphs: &[], gain: 1.0,
         });
         let mut glyphs = GlyphDraws::default();
         TextRenderer::new()
@@ -511,7 +511,7 @@ fn growth_from_the_rows_keeps_custom_glyphs() {
         scale: 1.0,
         bounds: whole(),
         default_color: Color::rgb(255, 255, 255),
-        custom_glyphs: &glyphs,
+        custom_glyphs: &glyphs, gain: 1.0,
     };
     TextRenderer::new()
         .prepare_cpu(&mut rig.font_system, &mut rig.atlas, Resolution { width: W, height: H }, [area], &mut rig.swash, solid, &mut GlyphDraws::default())

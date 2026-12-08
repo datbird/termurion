@@ -624,6 +624,7 @@ fn prepare_row(
                     cache_key,
                     scale_factor: 1.0,
                     hdr,
+                    gain_code: 0,
                 },
                 GlyphBounds::UNBOUNDED,
                 |system, _| text_glyph_image(system, physical.cache_key),

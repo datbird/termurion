@@ -99,6 +99,7 @@ impl TextRenderer {
                         color,
                         cache_key,
                         hdr: false,
+                        gain_code: 0,
                     },
                     bounds,
                     |_system, rasterize_custom_glyph| -> Option<GetGlyphImageResult> {
@@ -167,7 +168,8 @@ impl TextRenderer {
                             color,
                             cache_key: GlyphonCacheKey::Text(physical_glyph.cache_key),
                             scale_factor: text_area.scale,
-                            hdr: false,
+                            hdr: glyph.metadata & crate::GLYPH_META_HDR != 0,
+                            gain_code: gain_code(text_area.gain),
                         },
                         bounds,
                         |system, _rasterize_custom_glyph| {
@@ -216,6 +218,13 @@ pub(crate) struct GlyphMetadata {
     pub(crate) cache_key: GlyphonCacheKey,
     /// Termurion patch 11: mark a mask glyph `GLYPH_HDR`.
     pub(crate) hdr: bool,
+    /// Termurion patch 12: `(gain - 1) * 16` rounded, 0 for no boost.
+    pub(crate) gain_code: u8,
+}
+
+/// The gain as the vertex carries it (the high byte of `content_type_with_srgb[1]`).
+pub(crate) fn gain_code(gain: f32) -> u8 {
+    if gain.is_finite() && gain > 1.0 { ((gain - 1.0) * 16.0).round().clamp(0.0, 255.0) as u8 } else { 0 }
 }
 
 #[derive(Clone, Copy)]
@@ -454,7 +463,9 @@ where
             match system.atlas.color_mode {
                 ColorMode::Accurate => TextColorConversion::ConvertToLinear,
                 ColorMode::Web => TextColorConversion::None,
-            } as u16,
+            } as u16
+                // Termurion patch 12: the boost for a mask glyph marked HDR.
+                | if metadata.hdr && content_type == ContentType::Mask { (metadata.gain_code as u16) << 8 } else { 0 },
         ],
         depth,
     }))

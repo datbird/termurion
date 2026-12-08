@@ -135,7 +135,7 @@ fn atlas_ops_rebuild_the_same_texels() {
             scale: 1.0,
             bounds: TextBounds::default(),
             default_color: Color::rgb(255, 255, 255),
-            custom_glyphs: &glyphs,
+            custom_glyphs: &glyphs, gain: 1.0,
         };
         renderer
             .prepare_cpu(&mut font_system, &mut atlas, Resolution { width: 1024, height: 1024 }, [area], &mut swash, rasterize, &mut out)
