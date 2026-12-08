@@ -537,16 +537,18 @@ mod tests {
 
     #[test]
     fn responses_follow_iterm2() {
-        let expected = "HTTP/1.1 101 Switching Protocols\r\n\
+        let expected = format!(
+            "HTTP/1.1 101 Switching Protocols\r\n\
                         Upgrade: websocket\r\n\
                         Connection: Upgrade\r\n\
                         Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\
                         Sec-WebSocket-Protocol: api.iterm2.com\r\n\
-                        X-iTerm2-Protocol-Version: 1.20\r\n\
-                        \r\n";
+                        X-iTerm2-Protocol-Version: {PROTOCOL_VERSION}\r\n\
+                        \r\n"
+        );
         assert_eq!(accept_response("dGhlIHNhbXBsZSBub25jZQ==", 13), expected);
         let v14 = accept_response("dGhlIHNhbXBsZSBub25jZQ==", 14);
-        assert!(v14.ends_with("X-iTerm2-Protocol-Version: 1.20\r\nSec-Websocket-Version: 13\r\n\r\n"), "{v14}");
+        assert!(v14.ends_with(&format!("X-iTerm2-Protocol-Version: {PROTOCOL_VERSION}\r\nSec-Websocket-Version: 13\r\n\r\n")), "{v14}");
         assert_eq!(status_response(400), "HTTP/1.1 400 Bad Request\r\n\r\n");
         assert_eq!(status_response(401), "HTTP/1.1 401 Unauthorized\r\n\r\n");
         assert_eq!(status_response(406), "HTTP/1.1 406 Unacceptable (upgrade Python library)\r\n\r\n");

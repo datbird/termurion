@@ -638,9 +638,7 @@ mod tests {
 
         // it2git's output, from a repository on "main" with a change.
         let mut git = |args: &[&str]| match args[0] {
-            "status" => Some((0, " M a\n".to_string())),
-            "symbolic-ref" => Some((0, "main\n".to_string())),
-            "rev-list" => Some((0, "0\t0\n".to_string())),
+            "status" => Some((0, "## main\0 M a\0".to_string())),
             _ => Some((0, String::new())),
         };
         let vars: String = crate::util_git::git_values(&mut git).iter().map(|(n, v)| crate::util_git::set_user_var(n, v)).collect();

@@ -439,9 +439,9 @@ mod tests {
         assert_eq!((c.bar, c.rest), (Some(r(0.0, 379.0, 500.0, 21.0)), r(0.0, 62.0, 500.0, 317.0)));
         let c = take_strips(chrome(r(0.0, 0.0, 500.0, 30.0), 22.0, true, None, 1.0), Some(40.0), None);
         assert!(c.rest.h >= 0.0 && c.toolbar.unwrap().h <= 7.0, "a short pane keeps a pixel: {:?}", c.rest);
-        // tmux: a tmux pane is never a workgroup member (P6), so the strip never takes a tmux size.
+        // tmux: tmux 3.2+ supports workgroups, while older tmux is refused.
         let enter = include_str!("workgroup_app.rs");
-        assert!(enter.contains("A tmux session cannot be the main session of a workgroup."), "entering refuses a tmux pane");
+        assert!(enter.contains("crate::workgroup::TMUX_TOO_OLD_TEXT"), "entering refuses old tmux");
         let f = include_str!("pane_title_ui.rs");
         let f = &f[f.find("pub(super) fn pane_chrome").unwrap()..];
         assert!(f.find("chrome(rect").unwrap() < f.find("take_strips(").unwrap(), "title bar first, then the strips");

@@ -1041,10 +1041,10 @@ mod tests {
     /// Final review Important 1 (class): every function in workgroup or code review code that turns a
     /// template's program into something to run (`resolve_on_path(` of a name, `argv_line(`) takes git
     /// through the one refusal (`refuse_git(`) or the one git rule (`pane_line(`), or goes through a function
-    /// that does (`member_line(`, `review_program(`). Only the built-in usage run resolves a fixed name.
+    /// that does (`member_line(`, `review_program(`, `plan_command_tmux_with(`). Only the built-in usage run resolves a fixed name.
     #[test]
     fn every_program_a_member_runs_is_checked_for_git() {
-        const CHECKED: [&str; 4] = ["refuse_git(", "pane_line(", "member_line(", "review_program("];
+        const CHECKED: [&str; 5] = ["refuse_git(", "pane_line(", "member_line(", "review_program(", "plan_command_tmux_with("];
         let fns = |live: &str| -> Vec<(String, String)> {
             let mut out = Vec::new();
             for (at, _) in live.match_indices("fn ") {
@@ -1080,6 +1080,9 @@ mod tests {
         let review = include_str!("../code_review.rs");
         let program = &review[review.find("pub fn review_program(").unwrap()..];
         assert!(program[..program.find("\n}\n").unwrap()].contains("refuse_git("), "review_program refuses git");
+        let wg_app = include_str!("workgroup_app.rs").split("#[cfg(test)]\nmod tests").next().unwrap();
+        let tmux_plan = &wg_app[wg_app.find("fn plan_command_tmux_with(").unwrap()..];
+        assert!(tmux_plan[..tmux_plan.find("\n}\n").unwrap()].contains("member_line("), "plan_command_tmux_with checks git via member_line");
     }
 
     /// Items 2 and 3: the UI thread never vets a repository or looks for git; both come with the poller's

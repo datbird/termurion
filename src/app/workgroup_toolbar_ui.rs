@@ -1006,7 +1006,7 @@ mod tests {
         assert!(swap.contains("if !self.enter_pane_window(from)") && swap.contains("self.tabs.iter().position(|t| t.layout.panes().contains(&from))"), "{swap}");
         let activate = &wg[wg.find("pub(super) fn activate_peer(").unwrap()..];
         assert!(activate[..activate.find("\n    }\n").unwrap()].contains("self.swap_slot("));
-        let teardown = &wg[wg.find("    fn teardown_workgroup(").unwrap()..];
+        let teardown = &wg[wg.find("fn teardown_workgroup(").unwrap()..];
         let teardown = &teardown[..teardown.find("\n    }\n").unwrap()];
         let group = &teardown[teardown.find("inst.group_before.take()").unwrap()..];
         assert!(group.contains("self.enter_pane_window(inst.leader)"), "a moved member's group is found in its own window: {group}");

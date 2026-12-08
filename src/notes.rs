@@ -711,7 +711,7 @@ mod tests {
         assert_eq!(proto.matches("\"session_note\" -> { \"text\": string, \"visible\": boolean, \"collapsed\": boolean }").count(), 2);
         let props = include_str!("api_props.rs");
         assert!(props.contains("\"session_note\" => Some(Prop::SessionNote)"));
-        assert_eq!(crate::api_proto::PROTOCOL_VERSION, "1.20");
+        assert_eq!(crate::api_proto::PROTOCOL_VERSION, "1.25");
         let api = include_str!("app/api_requests.rs");
         assert!(api.matches("Prop::SessionNote").count() >= 2, "got and set");
     }

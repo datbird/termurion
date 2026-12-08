@@ -1131,7 +1131,7 @@ mod tests {
             assert!(!p.upgrade.preauthorized);
             s.verdict(p.conn, true);
             let (mut ws, resp) = c.join().unwrap().unwrap();
-            assert_eq!(resp.headers()["x-iterm2-protocol-version"], "1.20");
+            assert_eq!(resp.headers()["x-iterm2-protocol-version"], crate::api_proto::PROTOCOL_VERSION);
             assert_eq!(resp.headers()["sec-websocket-protocol"], "api.iterm2.com");
 
             ws.send(Message::text("ignored")).unwrap();

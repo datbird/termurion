@@ -1348,7 +1348,7 @@ mod tests {
         let m = include_str!("mod.rs");
         let strip = &m[m.find("// The find bar sits in its own row above the page").unwrap()..m.find("// face; the window's chrome").unwrap()];
         assert!(strip.contains("self.dropdown_views.old_style()") && strip.contains("scene::find_bar_old(&mut frame, &bar, row"), "the browser strip draws the old bar too");
-        assert!(m.contains("self.find_old_buttons = browser_find_drawn.and_then(|d| d.2);"), "the browser bar's old buttons are clickable");
+        assert!(m.contains("self.find_old_buttons = out.browser_find_drawn.and_then(|d| d.2);"), "the browser bar's old buttons are clickable");
         let o = include_str!("browser_overlay_app.rs");
         let h = &o[o.find("fn browser_find_strip_height").unwrap()..];
         assert!(h[..h.find("\n    }\n").unwrap()].contains("find_layout(true).size.1 * self.scale()"), "the strip is as tall as the old box");

@@ -637,7 +637,7 @@ mod tests {
             ("tab_groups_ui.rs", 1),
             ("tmux_tabs_ui.rs", 1),
             ("undo_ui.rs", 2),
-            ("windows_ui.rs", 7),
+            ("windows_ui.rs", 8),
             // A workgroup entry starts from a session in a tab of an awake window.
             ("workgroup_app.rs", 1),
             ("resident_ui.rs", 0),

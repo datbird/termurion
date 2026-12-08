@@ -8408,38 +8408,39 @@ impl App {
             for &(id, rect) in &tiled {
                 draw_pane_into!(self.active, id, rect);
             }
-            let tab = &self.tabs[self.active];
             self.draw_clippings(&mut frame, cell);
             inline_hits = self.draw_inline_chats(&mut frame, cell);
-            if !skip_tiled && tab.zoomed.is_none() {
-                scene::dividers(&mut frame, &tab.layout.dividers(area, self.gap()), self.divider_color());
-            }
             self.find_bar_rect = out.browser_find_drawn.map(|d| d.0);
             self.find_mode_rect = out.browser_find_drawn.map(|d| d.1);
             self.find_old_buttons = out.browser_find_drawn.and_then(|d| d.2);
-            // A pane whose status bar shows its find (a Search or Filter Tool) has no find bar; a
-            // browser pane's was drawn above its page.
-            let bar_pane = tiled.iter().find(|(id, _)| *id == tab.focused()).copied().filter(|_| self.bar_find_host(tab.focused()).is_none() && !self.is_browser_pane(tab.focused()));
-            if let (Some((_, rect)), Some(f)) = (bar_pane, self.finds.get(&tab.focused()).filter(|f| f.open)) {
-                let count = if f.filter { "Filter".to_string() } else { f.results.label(self.globals.bool("SwapFindNextPrevious")) };
-                let mode = self.find_mode();
-                let restricted = self.panes.get_mut(&tab.focused()).is_some_and(|p| find_ui::find_restricted(p.search_region().is_some(), f.filter, p.state().live.is_some()));
-                let palette_selection = self.panes.get(&tab.focused()).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen().palette.selection);
-                let bar = scene::FindBar { query: &f.query, count: &count, mode: mode.label(), error: f.error.is_some(), notice: restricted.then_some(crate::cmdsel::NOTICE), progress: f.progress, selection: palette_selection };
-                let first_quad = frame.mark(scene::List::Quads);
-                let (mode_rect, old) = if self.dropdown_views.old_style() {
-                    let o = scene::find_bar_old(&mut frame, &bar, rect, cell, self.scale());
-                    (o.mode, Some(o))
-                } else {
-                    (scene::find_bar(&mut frame, &bar, rect, cell), None)
-                };
-                self.find_bar_rect = frame.quads.get(frame.at(first_quad)).map(|q| q.rect);
-                self.find_mode_rect = Some(mode_rect);
-                self.find_old_buttons = old;
+            if let Some(tab) = self.tabs.get(self.active) {
+                if !skip_tiled && tab.zoomed.is_none() {
+                    scene::dividers(&mut frame, &tab.layout.dividers(area, self.gap()), self.divider_color());
+                }
+                // A pane whose status bar shows its find (a Search or Filter Tool) has no find bar; a
+                // browser pane's was drawn above its page.
+                let bar_pane = tiled.iter().find(|(id, _)| *id == tab.focused()).copied().filter(|_| self.bar_find_host(tab.focused()).is_none() && !self.is_browser_pane(tab.focused()));
+                if let (Some((_, rect)), Some(f)) = (bar_pane, self.finds.get(&tab.focused()).filter(|f| f.open)) {
+                    let count = if f.filter { "Filter".to_string() } else { f.results.label(self.globals.bool("SwapFindNextPrevious")) };
+                    let mode = self.find_mode();
+                    let restricted = self.panes.get_mut(&tab.focused()).is_some_and(|p| find_ui::find_restricted(p.search_region().is_some(), f.filter, p.state().live.is_some()));
+                    let palette_selection = self.panes.get(&tab.focused()).map_or_else(|| crate::palette::Palette::default().selection, |p| p.screen().palette.selection);
+                    let bar = scene::FindBar { query: &f.query, count: &count, mode: mode.label(), error: f.error.is_some(), notice: restricted.then_some(crate::cmdsel::NOTICE), progress: f.progress, selection: palette_selection };
+                    let first_quad = frame.mark(scene::List::Quads);
+                    let (mode_rect, old) = if self.dropdown_views.old_style() {
+                        let o = scene::find_bar_old(&mut frame, &bar, rect, cell, self.scale());
+                        (o.mode, Some(o))
+                    } else {
+                        (scene::find_bar(&mut frame, &bar, rect, cell), None)
+                    };
+                    self.find_bar_rect = frame.quads.get(frame.at(first_quad)).map(|q| q.rect);
+                    self.find_mode_rect = Some(mode_rect);
+                    self.find_old_buttons = old;
+                }
+                // The paste progress view of each pane being pasted into.
+                let hits = self.paste_view_draw(&mut frame, tab);
+                self.paste_hits = hits;
             }
-            // The paste progress view of each pane being pasted into.
-            let hits = self.paste_view_draw(&mut frame, tab);
-            self.paste_hits = hits;
         }
         if let Some(r) = self.tab_bar_rect().filter(|_| flash_over) {
             scene::lay_over(&mut frame, bar_layer, r, self.tab_flash.alpha(Instant::now()), palette_bg, cell.1);

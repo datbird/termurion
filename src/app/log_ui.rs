@@ -321,7 +321,8 @@ mod tests {
         assert!(restart.find("wait_for_writers(").unwrap() < restart.find("Pane::relaunch(").unwrap(), "the old log is written out before the new one opens");
         assert!(restart.find("stop_log()").unwrap() < restart.find("wait_for_writers(").unwrap());
         // Log to File is a check item and a command that works.
-        assert!(menu.contains("| \"startStopLogging:\")"));
+        let check_line = menu.lines().find(|l| l.contains("let alert_check =")).expect("alert_check");
+        assert!(check_line.contains("\"startStopLogging:\""));
         assert!(crate::commands::DONE.contains(&"startStopLogging:"));
     }
 

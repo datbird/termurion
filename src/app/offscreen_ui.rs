@@ -184,7 +184,7 @@ mod tests {
         for before in ["self.draw_info_bar(&mut frame, id, rect, cell)", "self.draw_portholes(&mut frame, id, rect, cell)", "self.draw_coprocess_indicator(", "scene::find_bar(&mut frame", "self.draw_composer(&mut frame", "self.draw_completion(&mut frame", "mouse::Overlay::Toast", "mouse::Overlay::Banner"] {
             assert!(build.find(before).unwrap_or_else(|| panic!("{before} missing")) < band, "{before} is drawn before the band");
         }
-        assert!(band < build.find("self.overlay_drawn = overlay_drawn;").unwrap());
+        assert!(band < build.find("self.overlay_drawn = out.overlay_drawn;").unwrap());
         // Review of Task 6 (r1): the tab tooltip, the fps meter, the clippings panels and preview and
         // the inline chat panels sit over a pane too, so each one's rectangle is a hole.
         let holes = &build[build.find("let mut holes: Vec<Rect>").unwrap()..band];
