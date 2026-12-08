@@ -632,6 +632,7 @@ impl App {
             self.tmux_flush(gw);
             if let Some(p) = self.panes.get_mut(&pane) {
                 p.workgroup = Some(instance_id.clone());
+                p.force_default_end_action = true;
             }
             crate::rlog!("workgroup entered: instance {} members {}", crate::dlog::name(&instance_id), inst.members().len());
             self.workgroups.add(inst);
@@ -1250,7 +1251,7 @@ impl App {
     /// The synchronous half of a teardown (`WI:teardown`): unregister, clear every back-pointer,
     /// put the leader's name and the entry tab's group back, and queue the members to end, in spawn
     /// order. `skip` is the member whose close drove it.
-    fn teardown_workgroup(&mut self, id: &str, skip: Option<PaneId>) {
+    pub(super) fn teardown_workgroup(&mut self, id: &str, skip: Option<PaneId>) {
         let Some(mut inst) = self.workgroups.map.remove(id) else { return };
         if self.workgroups.model_edit.as_ref().is_some_and(|e| e.instance == id) {
             self.workgroups.model_edit = None;
@@ -1270,9 +1271,10 @@ impl App {
         // A peer shown in the leader's place goes back out first, so the leader is left in its pane
         // (`WI:666-790`); a leader that is itself ending is not put back, and when the closing member
         // is the shown one its slot is closing too, so the leader goes with the group.
+        // Tmux workgroups leave in-tab swap-back to tmux (`ending_leaves_peers_to_tmux`).
         let shown = inst.shown_pane().filter(|s| self.panes.contains_key(s));
         let mut leader_closes = false;
-        if self.panes.contains_key(&inst.leader) {
+        if inst.tmux_gateway.is_none() && self.panes.contains_key(&inst.leader) {
             match run::leader_fate(skip, inst.leader, shown) {
                 run::LeaderFate::SwapBack => {
                     let swapped = shown.is_some_and(|shown| self.swap_slot(shown, inst.leader));
@@ -1295,7 +1297,8 @@ impl App {
             }
         }
         if let Some(gw) = inst.tmux_gateway {
-            if !inst.tmux_ended_elsewhere {
+            let connected = self.tmux.contains_key(&gw);
+            if !inst.tmux_ended_elsewhere && connected {
                 let leader_tpane = self.panes.get(&inst.leader).and_then(|p| p.tmux_io()).map(|io| io.pane);
                 if let Some(t) = self.tmux.get_mut(&gw) {
                     t.wg_ended_here.insert(id.to_string());
@@ -1303,6 +1306,17 @@ impl App {
                     t.ctl.remove_workgroup_from_server(id, leader_tpane, &mut t.gw);
                 }
                 self.tmux_flush(gw);
+            }
+            let keep_parked_leader = connected && !inst.tmux_ended_elsewhere;
+            for p in ending {
+                let keep = crate::workgroup_peers::should_keep_peer_on_teardown(
+                    true,
+                    p == inst.leader && keep_parked_leader,
+                    self.pane_window_id(p).is_some(),
+                );
+                if Some(p) != skip && !keep && !self.workgroups.to_close.contains(&p) {
+                    self.workgroups.to_close.push(p);
+                }
             }
         } else {
             for p in ending {
@@ -1515,6 +1529,24 @@ impl App {
             return false;
         }
         let (Some(target), Some(shown)) = (inst.pane_of(id), inst.shown_pane()) else { return false };
+        if let Some(gw) = inst.tmux_gateway {
+            let (Some(shown_tp), Some(target_tp)) = (
+                self.panes.get(&shown).and_then(|p| p.tmux_io()).map(|io| io.pane),
+                self.panes.get(&target).and_then(|p| p.tmux_io()).map(|io| io.pane),
+            ) else {
+                return false;
+            };
+            let inst_id = inst.id.clone();
+            let Some(t) = self.tmux.get_mut(&gw) else { return false };
+            t.ctl.switch_tmux_peer(&inst_id, shown_tp, target_tp, &mut t.gw);
+            self.tmux_flush(gw);
+            if let Some(i) = self.workgroups.map.get_mut(instance) {
+                i.active = id.to_string();
+            }
+            self.menus_dirty = true;
+            self.redraw();
+            return true;
+        }
         if !self.panes.contains_key(&shown) || !self.swap_slot(shown, target) {
             return false;
         }
@@ -1524,6 +1556,23 @@ impl App {
         self.menus_dirty = true;
         self.redraw();
         true
+    }
+
+    pub(super) fn same_peer_group(&self, a: PaneId, b: PaneId) -> bool {
+        let (Some(ia), Some(ib)) = (self.workgroup_of(a), self.workgroup_of(b)) else {
+            return false;
+        };
+        ia.id == ib.id && ia.config_of(a).is_some() && ia.config_of(b).is_some()
+    }
+
+    pub(super) fn note_workgroup_pane_shown(&mut self, pane: PaneId) {
+        let Some(id) = self.workgroup_of(pane).map(|i| i.id.clone()) else { return };
+        if let Some(inst) = self.workgroups.map.get_mut(&id)
+            && let Some(cfg) = inst.config_of(pane).map(str::to_string)
+        {
+            inst.active = cfg;
+            self.menus_dirty = true;
+        }
     }
 
     /// Previous (-1) and Next (1) Peer for the group `pane` shows (`WPP:543-575`).
@@ -1782,8 +1831,9 @@ impl App {
             if let Some(crate::tmux_persist::WgAdoptionStep::Adopt(adoption)) = crate::tmux_persist::wg_adopt_step(inst_state, &wg)
                 && let Some(t) = self.tmux.get_mut(&gw)
                 && let Some(inst) = self.workgroups.map.get_mut(&inst_state.instance_id)
+                && apply_late_tmux_adoption(t, inst, &mut self.panes, &adoption)
             {
-                apply_late_tmux_adoption(t, inst, &mut self.panes, &adoption);
+                self.relayout();
             }
         }
     }
@@ -1852,11 +1902,13 @@ impl App {
         for p in inst.members() {
             if let Some(pane) = self.panes.get_mut(&p) {
                 pane.workgroup = Some(adoption.instance_id.clone());
+                pane.force_default_end_action = true;
             }
         }
         crate::rlog!("workgroup entered: instance {} members {}", crate::dlog::name(&adoption.instance_id), inst.members().len());
         self.workgroups.add(inst);
         self.menus_dirty = true;
+        self.relayout();
     }
 
     fn choose_tmux_workgroup(&mut self, gw: PaneId, instance: crate::tmux_persist::WgInstance, candidates: Vec<Workgroup>) {
@@ -2179,14 +2231,17 @@ fn apply_late_tmux_adoption(
     inst: &mut Instance,
     panes: &mut HashMap<PaneId, Pane>,
     adoption: &crate::tmux_persist::WgAdoption,
-) {
+) -> bool {
+    let mut linked = false;
     for (cid, tpane) in &adoption.member_pane_ids {
         if let Some(&(pid, _)) = t.panes.get(tpane) {
             if !inst.non_peers.iter().any(|(_, p)| *p == pid) {
                 inst.non_peers.push((cid.clone(), pid));
+                linked = true;
             }
             if let Some(p) = panes.get_mut(&pid) {
                 p.workgroup = Some(inst.id.clone());
+                p.force_default_end_action = true;
             }
         } else {
             t.wg_pending_adopt_panes.insert(*tpane);
@@ -2194,16 +2249,21 @@ fn apply_late_tmux_adoption(
     }
     for (cid, tpane) in &adoption.peer_pane_ids {
         if let Some(&(pid, _)) = t.panes.get(tpane) {
-            if let Some((_, slot)) = inst.peers.iter_mut().find(|(c, _)| c == cid) {
+            if let Some((_, slot)) = inst.peers.iter_mut().find(|(c, _)| c == cid)
+                && *slot != Some(pid)
+            {
                 *slot = Some(pid);
+                linked = true;
             }
             if let Some(p) = panes.get_mut(&pid) {
                 p.workgroup = Some(inst.id.clone());
+                p.force_default_end_action = true;
             }
         } else {
             t.wg_pending_adopt_panes.insert(*tpane);
         }
     }
+    linked
 }
 
 fn choose_tmux_workgroup_waits(
@@ -2838,5 +2898,130 @@ mod tests {
         assert!(!super::choose_tmux_workgroup_waits(None, &queued, 20, "inst-1"), "different gateway still asks");
         let showing = mk_ask(10, "inst-1");
         assert!(super::choose_tmux_workgroup_waits(Some(&showing), &std::collections::VecDeque::new(), 10, "inst-1"), "already showing");
+    }
+
+    #[test]
+    fn detaching_keeps_the_peer_and_leader_in_view() {
+        let tui = include_str!("tmux_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let disc = tui.split("pub(super) fn tmux_disconnected(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(disc.contains("force_default_end_action = true"));
+        assert!(disc.contains("teardown_workgroup"));
+        assert!(disc.find("self.tmux.remove(&pane)").unwrap() < disc.find("teardown_workgroup").unwrap());
+        assert!(disc.find("teardown_workgroup").unwrap() < disc.find("tmux_end_panes").unwrap());
+        assert!(disc.contains("mark_state_dirty"));
+
+        // When disconnected, in-tab panes (shown peer, non-peer split) stay in view, while parked
+        // hidden panes (even a parked leader when tmux is disconnected) close rather than leak.
+        assert!(crate::workgroup_peers::should_keep_peer_on_teardown(true, false, true));
+        assert!(!crate::workgroup_peers::should_keep_peer_on_teardown(true, false, false));
+        assert!(crate::workgroup_peers::should_keep_peer_on_teardown(true, true, false));
+    }
+
+    #[test]
+    fn a_late_leader_window_adopts_the_workgroup() {
+        let wg = crate::workgroup::Workgroup {
+            unique_identifier: "wg-def".into(),
+            name: "Late Leader".into(),
+            sessions: vec![
+                mk_session("root", None, crate::workgroup::Kind::Root),
+                mk_session("peer", Some("root"), crate::workgroup::Kind::Peer),
+                mk_session(
+                    "split",
+                    Some("root"),
+                    crate::workgroup::Kind::Split(crate::workgroup::SplitSettings {
+                        orientation: crate::workgroup::Orientation::Vertical,
+                        side: crate::workgroup::Side::TrailingOrBottom,
+                        location: 0.5,
+                    }),
+                ),
+            ],
+        };
+        let ctl = crate::tmux_controller::Controller::new(1);
+        let mut t = super::super::tmux_ui::TmuxGw::new("\r", true, "c".into(), ctl, "dcs".into());
+        // Leader tmux pane 0 is missing, peer 2 already opened parked.
+        t.panes.insert(2, (20, 102));
+        let adoption = crate::tmux_persist::WgAdoption {
+            instance_id: "inst-late".into(),
+            workgroup: wg.clone(),
+            git_base: "HEAD".into(),
+            leader_pane_id: 0,
+            member_pane_ids: [("split".into(), 1)].into_iter().collect(),
+            peer_pane_ids: [("peer".into(), 2)].into_iter().collect(),
+            active_config_id: "root".into(),
+            nested_active_config_ids: Default::default(),
+            code_review_model: None,
+        };
+        super::record_missing_adopt_panes(&mut t, &adoption);
+        assert!(t.wg_pending_adopt_panes.contains(&0));
+        assert!(t.wg_pending_adopt_panes.contains(&1));
+        assert!(!t.wg_pending_adopt_panes.contains(&2));
+
+        // Later leader pane 0 arrives: late adoption links members and pins end action.
+        t.panes.insert(0, (10, 100));
+        t.panes.insert(1, (11, 100));
+        let mut panes = HashMap::from([
+            (10, crate::pane::Pane::tmux(10, 99, 0, 80, 24)),
+            (11, crate::pane::Pane::tmux(11, 99, 1, 40, 24)),
+            (20, crate::pane::Pane::tmux(20, 99, 2, 40, 24)),
+        ]);
+        let mut inst = Instance {
+            id: "inst-late".into(),
+            workgroup: wg.clone(),
+            leader: 10,
+            peers: vec![("root".into(), Some(10)), ("peer".into(), None)],
+            active: "root".into(),
+            non_peers: Vec::new(),
+            git_base: "HEAD".into(),
+            code_review_model: String::new(),
+            provenance: String::new(),
+            leader_title: None,
+            group_before: None,
+            torn_down: false,
+            seq: 0,
+            usage: HashMap::new(),
+            approved: run::Approved::default(),
+            git: super::workgroup_git_app::GitSide::for_workgroup(&adoption.workgroup),
+            review: Default::default(),
+            browser_bindings: HashMap::new(),
+            pending_variables: HashMap::new(),
+            leader_conversation_id: None,
+            tmux_gateway: Some(99),
+            tmux_ended_elsewhere: false,
+        };
+        assert!(super::apply_late_tmux_adoption(&mut t, &mut inst, &mut panes, &adoption));
+        assert_eq!(inst.peers[1].1, Some(20));
+        assert_eq!(inst.non_peers, vec![("split".to_string(), 11)]);
+        assert!(panes[&11].force_default_end_action);
+        assert!(panes[&20].force_default_end_action);
+        let src = include_str!("workgroup_app.rs").split("#[cfg(test)]").next().unwrap();
+        let adopt_fn = src.split("fn adopt_tmux_workgroup_instance(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(adopt_fn.contains("self.relayout()"));
+    }
+
+    #[test]
+    fn ending_leaves_peers_to_tmux() {
+        let src = include_str!("workgroup_app.rs").split("#[cfg(test)]").next().unwrap();
+        let td = src.split("fn teardown_workgroup(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(td.contains("if inst.tmux_gateway.is_none()"), "tmux workgroups must not locally swap_slot on teardown");
+        assert!(td.contains("should_keep_peer_on_teardown"), "in-tab peers stay for tmux to tear down while parked ones close");
+        let act = src.split("pub(super) fn activate_peer(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(act.contains("switch_tmux_peer"), "tmux peer switch sends tmux command rather than local swap_slot");
+    }
+
+    #[test]
+    fn filter_stand_ins_fit_their_view() {
+        let mut p = crate::pane::Pane::tmux(1, 99, 5, 80, 24);
+        assert_eq!(p.own_size(), (80, 24));
+        assert!(!p.in_view());
+        p.show_view(crate::screen::Screen::new(80, 24));
+        assert!(p.in_view());
+        assert!(p.resize(80, 27), "stand-in view must resize even when tmux pins own_size at 80x24");
+        assert_eq!(p.screen().term().columns(), 80);
+        assert_eq!(p.screen().term().screen_lines(), 27);
+        assert_eq!(p.own_size(), (80, 24), "pane's own live screen keeps tmux's size");
+        let tb = include_str!("workgroup_toolbar_ui.rs").split("#[cfg(test)]").next().unwrap();
+        let member_fn = tb.split("pub(super) fn workgroup_toolbar_member(").nth(1).unwrap().split("\n    }\n").next().unwrap();
+        assert!(member_fn.contains("!p.in_view()"), "workgroup toolbar hides on filtered stand-ins");
+        assert!(!member_fn.contains("tmux_io().is_none()"), "tmux workgroup members wear their toolbar when not filtered");
     }
 }

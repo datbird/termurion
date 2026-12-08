@@ -301,6 +301,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("platform/unix/metrics.rs", 1),
     ("platform/unix/pty.rs", 3),
     ("platform/unix/shell_open.rs", 2),
+    ("tmux_controller.rs", 3),
     ("trigger_eval.rs", 1),
     ("view_source.rs", 1),
     ("webhost_win.rs", 22),

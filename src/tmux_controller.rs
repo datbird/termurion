@@ -65,7 +65,7 @@ enum Req {
     /// `display -p '#{window_id}'` just before our select: if tmux is elsewhere, its echo is expected.
     CurrentBeforeSelect { window: u32, id: u64 },
     /// Our select-pane (it selects the pane's window too).
-    Selected(u64),
+    Selected { id: u64, window: u32 },
     Origins,
     TabColors,
     /// The attach list's `@hotkeys`.
@@ -91,7 +91,9 @@ enum Req {
     WgShow,
     WgPanes,
     WgWindows,
-    WgRemovePanes { instance_id: String, leader_pane_id: Option<u32> },
+    WgRemovePanes(u64),
+    WgLeaderWindow { id: u64, retried: bool },
+    WgPaneExists(u32),
     WgMemberCreated { instance_id: String, config_id: String, tag: Option<crate::tmux_persist::WgPaneTag> },
     Ignore,
 }
@@ -214,6 +216,12 @@ pub enum Action {
     PaneBorderChanged { window: u32, pane: u32, borderless: bool },
     /// Workgroups derived from server options, panes, and parked windows (`TmuxWorkgroupState.derive`).
     WorkgroupsDerived(crate::tmux_persist::WgDerivation),
+    /// Panes of a parked workgroup window opened hidden (`OpenParked`).
+    OpenParked { window: u32, panes: Vec<PaneOpen> },
+    /// A parked workgroup window changed layout (size pinned or member replaced in place).
+    RelayoutParked { window: u32, pane_windows: Vec<(u32, u32)>, sizes: Vec<(u32, u32, u32)> },
+    /// Reply to `verify_pane_exists` for a buried workgroup pane.
+    PaneExists { pane: u32, exists: bool },
     /// A workgroup member pane was created on the tmux server (`new-window` / `split-window`).
     WorkgroupMemberPaneCreated { instance_id: String, config_id: String, pane: u32 },
 }
@@ -280,8 +288,20 @@ struct Opener {
     anonymous: bool,
     /// Unpausing: the captures replace the panes' contents.
     unpause: bool,
+    /// Opening panes inside a parked workgroup window without creating a tab.
+    parked: bool,
     /// A layout change of an open window: the panes it removes and keeps.
     update: Option<(Vec<u32>, Vec<u32>, Option<bool>, Option<(u32, u32, u32)>)>,
+}
+
+struct PendingWgRemoval {
+    session_id: u32,
+    instance_id: String,
+    leader_pane_id: Option<u32>,
+    panes_done: bool,
+    member_panes: Vec<u32>,
+    leader_window_done: bool,
+    leader_commands: Option<Vec<String>>,
 }
 
 /// Preferences the controller reads.
@@ -466,6 +486,13 @@ pub struct Controller {
     deferred_grows_splits: bool,
     /// Windows holding parked workgroup peers (`@iterm2_wg_parked`).
     parked_windows: BTreeSet<u32>,
+    /// Pane IDs currently held inside each parked workgroup window.
+    parked_window_panes: HashMap<u32, Vec<u32>>,
+    /// Live user-var updates made while a parked pane's capture was still in flight.
+    opening_buried_user_vars: HashMap<u32, BTreeMap<String, Option<String>>>,
+    /// Pending `remove_workgroup_from_server` queries awaiting completion.
+    wg_removals: HashMap<u64, PendingWgRemoval>,
+    next_wg_removal: u64,
     /// Whether `#{@iterm2_wg}` subscription has been installed for this session.
     wg_subscribed: bool,
     wg_refreshing: bool,
@@ -567,6 +594,10 @@ impl Controller {
             deferred_client_size: None,
             deferred_grows_splits: false,
             parked_windows: BTreeSet::new(),
+            parked_window_panes: HashMap::new(),
+            opening_buried_user_vars: HashMap::new(),
+            wg_removals: HashMap::new(),
+            next_wg_removal: 1,
             wg_subscribed: false,
             wg_refreshing: false,
             wg_refresh_again: false,
@@ -679,21 +710,92 @@ impl Controller {
         gw.send_list(list, false);
     }
 
-    /// Removes a workgroup from the tmux server: untags leader, unsets record, kills member panes.
+    /// Removes a workgroup from the tmux server: queries its member panes and whether its
+    /// leader is parked (retrying the leader query once on failure), then brings out any parked
+    /// leader, untags leader, unsets record, and kills member panes (iTerm2 11fdf081a).
     pub fn remove_workgroup_from_server(&mut self, instance_id: &str, leader_pane_id: Option<u32>, gw: &mut Gateway) {
         let Some((s, _)) = self.session else { return };
         if !gw.accepts() {
             return;
         }
+        let id = self.next_wg_removal;
+        self.next_wg_removal += 1;
+        self.wg_removals.insert(id, PendingWgRemoval {
+            session_id: s,
+            instance_id: instance_id.to_string(),
+            leader_pane_id,
+            panes_done: false,
+            member_panes: Vec::new(),
+            leader_window_done: leader_pane_id.is_none(),
+            leader_commands: None,
+        });
         let tolerate = Flags { tolerate: true, ..Default::default() };
-        let end_cmds = crate::tmux_persist::wg_end_instance_commands(s, instance_id, leader_pane_id);
-        let list = end_cmds.into_iter().map(|c| (c, None, tolerate)).collect();
-        gw.send_list(list, false);
-        let t = self.tag(Req::WgRemovePanes { instance_id: instance_id.to_string(), leader_pane_id });
+        let panes_tag = self.tag(Req::WgRemovePanes(id));
         gw.send(
             &format!("list-panes -s -t ${s} -F '#{{pane_id}} #{{{}}}'", crate::tmux_persist::WG_PANE_OPTION),
-            Some(t),
+            Some(panes_tag),
             tolerate,
+        );
+        if leader_pane_id.is_some() {
+            let leader_tag = self.tag(Req::WgLeaderWindow { id, retried: false });
+            gw.send(
+                &crate::tmux_persist::wg_leader_window_query(s),
+                Some(leader_tag),
+                tolerate,
+            );
+        }
+    }
+
+    fn try_finish_wg_removal(&mut self, id: u64, gw: &mut Gateway) {
+        let ready = self.wg_removals.get(&id).is_some_and(|r| r.panes_done && r.leader_window_done);
+        if !ready {
+            return;
+        }
+        let Some(r) = self.wg_removals.remove(&id) else { return };
+        if !gw.accepts() {
+            return;
+        }
+        let tolerate = Flags { tolerate: true, ..Default::default() };
+        let end_cmds = crate::tmux_persist::wg_end_instance_commands(
+            r.session_id,
+            &r.instance_id,
+            r.leader_pane_id,
+        );
+        gw.send_list(end_cmds.into_iter().map(|c| (c, None, tolerate)).collect(), false);
+        if let Some(cmds) = r.leader_commands {
+            gw.send_list(cmds.into_iter().map(|c| (c, None, tolerate)).collect(), false);
+        }
+        for pid in r.member_panes {
+            gw.send(&crate::tmux_persist::wg_kill_pane_command(pid), None, tolerate);
+        }
+    }
+
+    /// Swaps a visible workgroup pane with a parked peer in tmux and relists layouts.
+    pub fn switch_tmux_peer(
+        &mut self,
+        _instance_id: &str,
+        visible_pane_id: u32,
+        target_pane_id: u32,
+        gw: &mut Gateway,
+    ) {
+        if !self.parked_window_panes.values().any(|ps| ps.contains(&target_pane_id))
+            && self.window_of(target_pane_id).is_some()
+        {
+            return;
+        }
+        self.with_relist(
+            crate::tmux_persist::wg_swap_peer_command(visible_pane_id, target_pane_id),
+            gw,
+        );
+    }
+
+    /// Checks whether a buried workgroup pane still exists in tmux.
+    pub fn verify_pane_exists(&mut self, pane: u32, gw: &mut Gateway) {
+        let t = self.tag(Req::WgPaneExists(pane));
+        gw.send(
+            &format!("display-message -p -t %{pane} '#{{pane_id}}'"),
+            Some(t),
+            Flags { tolerate: true, ..Default::default() },
         );
     }
 
@@ -738,6 +840,15 @@ impl Controller {
     /// The window that shows `pane`.
     pub fn window_of(&self, pane: u32) -> Option<u32> {
         self.windows.iter().find(|(_, ps)| ps.contains(&pane)).map(|(w, _)| *w)
+    }
+
+    /// The parked window that currently holds `pane`, if any.
+    pub fn parked_window_of(&self, pane: u32) -> Option<u32> {
+        self.parked_window_panes.iter().find(|(_, ps)| ps.contains(&pane)).map(|(w, _)| *w)
+    }
+
+    pub fn has_open_pane(&self, pane: u32) -> bool {
+        self.window_of(pane).is_some() || self.parked_window_of(pane).is_some()
     }
 
     pub fn pane_is_in_known_layout(&self, pane: u32) -> bool {
@@ -983,7 +1094,7 @@ impl Controller {
         self.next_select += 1;
         let tolerate = Flags { tolerate: true, ..Default::default() };
         let d = self.tag(Req::CurrentBeforeSelect { window, id });
-        let s = self.tag(Req::Selected(id));
+        let s = self.tag(Req::Selected { id, window });
         gw.send_list(vec![("display -p \"#{window_id}\"".to_string(), Some(d), tolerate), (command, Some(s), tolerate)], false);
     }
 
@@ -1155,7 +1266,7 @@ impl Controller {
             self.next_opener += 1;
             let waiting = self.capture(id, window, &[p], false, false, gw);
             let w = Window { id: window, ..Default::default() };
-            self.openers.insert(id, Opener { window: w, node, floats: self.window_floats.get(&window).cloned().unwrap_or_default(), visible_floats: None, panes: vec![p], waiting, captured: HashMap::new(), initial: false, anonymous: false, unpause: true, update: None });
+            self.openers.insert(id, Opener { window: w, node, floats: self.window_floats.get(&window).cloned().unwrap_or_default(), visible_floats: None, panes: vec![p], waiting, captured: HashMap::new(), initial: false, anonymous: false, unpause: true, parked: false, update: None });
         }
     }
 
@@ -1360,6 +1471,21 @@ impl Controller {
     /// A pane's variables changed in Termurion: all of them go to `@uservars` (tmux 3.1 and
     /// later), unless tmux has them already.
     pub fn sync_user_vars(&mut self, pane: u32, vars: &BTreeMap<String, String>, gw: &mut Gateway) {
+        if let Some(live) = self.opening_buried_user_vars.get_mut(&pane) {
+            let prev = self.user_vars.get(&pane);
+            for (k, v) in vars {
+                if prev.and_then(|m| m.get(k)) != Some(v) {
+                    live.insert(k.clone(), Some(v.clone()));
+                }
+            }
+            if let Some(prev) = prev {
+                for k in prev.keys() {
+                    if !vars.contains_key(k) {
+                        live.insert(k.clone(), None);
+                    }
+                }
+            }
+        }
         // psmux 3.4.0 refuses pane options named @...; the error is tolerated.
         if self.v() < 3.1 || self.user_vars.get(&pane) == Some(vars) {
             return;
@@ -1788,6 +1914,9 @@ impl Controller {
         self.last_saved.remove("@tab_groups");
         self.last_saved.remove("@tab_group_parents");
         self.parked_windows.clear();
+        self.parked_window_panes.clear();
+        self.opening_buried_user_vars.clear();
+        self.wg_removals.clear();
         self.wg_subscribed = false;
         self.wg_refreshing = false;
         self.wg_refresh_again = false;
@@ -1858,9 +1987,12 @@ impl Controller {
                 }
             }
             // tmux sends no notification for a select that failed (the pane is gone).
-            Req::Selected(id) => {
+            Req::Selected { id, window } => {
                 if self.expecting_echo.remove(&id) && !ok {
                     self.ignore_window_changes = self.ignore_window_changes.saturating_sub(1);
+                }
+                if !ok && self.tmux_current == Some(window) {
+                    self.tmux_current = None;
                 }
             }
             Req::ClientName => {
@@ -2017,10 +2149,9 @@ impl Controller {
                 out.push(Action::NewWindowReply { tag, window });
             }
             Req::SessionWindows(session) => {
-                let rows = tmux_windows::parse_windows(text, self.v(), self.tab_bug)
-                    .into_iter()
-                    .map(|w| crate::tmux_dashboard::WindowRow { open: self.windows.contains_key(&w.id), id: w.id, name: w.name })
-                    .collect();
+                let open: BTreeSet<u32> = self.windows.keys().copied().collect();
+                let parsed = tmux_windows::parse_windows(text, self.v(), self.tab_bug);
+                let rows = crate::tmux_dashboard::dashboard_windows(&parsed, &open);
                 self.session_windows.insert(session, rows);
             }
             Req::PausePanes(panes) => {
@@ -2118,12 +2249,17 @@ impl Controller {
                     self.note_layout_format(w.id, &w.layout, gw);
                 }
                 let mut open_candidates = Vec::with_capacity(windows.len());
+                let mut parked_to_open = Vec::new();
                 for w in windows {
                     if w.parked_tag.as_deref().is_some_and(crate::tmux_persist::is_parked_window_tag) {
                         self.parked_windows.insert(w.id);
+                        parked_to_open.push(w);
                     } else {
                         open_candidates.push(w);
                     }
+                }
+                for w in parked_to_open {
+                    out.extend(self.open_parked_window(w, gw));
                 }
                 let initial = tmux_windows::initial(open_candidates, &self.hidden, &mut self.affinities, self.prefs.open_in, self.prefs.limit);
                 if let Some((t, x)) = initial.notify {
@@ -2153,7 +2289,15 @@ impl Controller {
                     self.note_current_from_display(&w);
                     if w.parked_tag.as_deref().is_some_and(crate::tmux_persist::is_parked_window_tag) {
                         self.parked_windows.insert(w.id);
+                        let wid = w.id;
+                        let layout = w.layout.clone();
+                        out.extend(self.open_parked_window(w, gw));
+                        // Stop awaiting after registering parked pane captures so dropped tokens stay
+                        // alive, then learn the layout (iTerm2 d0c4c39b6).
+                        self.dropped.stopped_awaiting(window);
+                        self.note_layout_format(wid, &layout, gw);
                         self.refresh_workgroups(gw);
+                        return Some(out);
                     } else if !self.windows.contains_key(&w.id) && !self.openers.values().any(|o| o.window.id == w.id) {
                         let anonymous = !self.intentional.remove(&w.id);
                         out.extend(self.open_window(w, false, anonymous, gw));
@@ -2233,20 +2377,63 @@ impl Controller {
                     out.push(act);
                 }
             }
-            Req::WgRemovePanes { instance_id, leader_pane_id } => {
-                if ok {
-                    let tolerate = Flags { tolerate: true, ..Default::default() };
-                    for line in text.lines().take(crate::tmux_persist::MAX_WG_LINES) {
-                        let Some((pane_s, tag_s)) = line.split_once(' ') else { continue };
-                        let Some(pid) = pane_s.trim().strip_prefix('%').and_then(|d| d.parse::<u32>().ok()) else { continue };
-                        if Some(pid) == leader_pane_id {
-                            continue;
-                        }
-                        if crate::tmux_persist::WgPaneTag::decode(tag_s.trim()).is_some_and(|t| t.instance_id == instance_id) {
-                            gw.send(&crate::tmux_persist::wg_kill_pane_command(pid), None, tolerate);
-                        }
+            Req::WgRemovePanes(id) => {
+                if let Some(r) = self.wg_removals.get_mut(&id) {
+                    if ok {
+                        r.member_panes = crate::tmux_persist::wg_member_pane_ids(
+                            text,
+                            &r.instance_id,
+                            r.leader_pane_id,
+                        );
+                    } else {
+                        crate::rlog!(
+                            "tmux workgroup {}: failed to list member panes before ending",
+                            crate::dlog::name(&r.instance_id)
+                        );
                     }
+                    r.panes_done = true;
                 }
+                self.try_finish_wg_removal(id, gw);
+            }
+            Req::WgLeaderWindow { id, retried } => {
+                let retry_query = if let Some(r) = self.wg_removals.get_mut(&id) {
+                    if ok {
+                        if let Some(lp) = r.leader_pane_id {
+                            r.leader_commands = crate::tmux_persist::wg_bring_out_parked_leader(
+                                text,
+                                lp,
+                                r.session_id,
+                            );
+                        }
+                        r.leader_window_done = true;
+                        None
+                    } else if !retried {
+                        crate::rlog!(
+                            "tmux workgroup {}: leader window query failed, retrying once",
+                            crate::dlog::name(&r.instance_id)
+                        );
+                        Some(crate::tmux_persist::wg_leader_window_query(r.session_id))
+                    } else {
+                        crate::rlog!(
+                            "tmux workgroup {}: leader window query failed after retry",
+                            crate::dlog::name(&r.instance_id)
+                        );
+                        r.leader_window_done = true;
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(cmd) = retry_query {
+                    let t = self.tag(Req::WgLeaderWindow { id, retried: true });
+                    gw.send(&cmd, Some(t), Flags { tolerate: true, ..Default::default() });
+                } else {
+                    self.try_finish_wg_removal(id, gw);
+                }
+            }
+            Req::WgPaneExists(pane) => {
+                let exists = ok && text.trim().starts_with(&format!("%{pane}"));
+                out.push(Action::PaneExists { pane, exists });
             }
             Req::WgMemberCreated { instance_id, config_id, tag } => {
                 if ok && let Some(pane) = text.trim().strip_prefix('%').and_then(|s| s.parse::<u32>().ok()) {
@@ -2308,7 +2495,50 @@ impl Controller {
         // name it in the visible layout and the zoom is kept (see `keeps_zoom`).
         let unzoom = window.zoomed() && !self.keeps_zoom(&window);
         let waiting = self.capture(id, window.id, &panes, initial, unzoom, gw);
-        self.openers.insert(id, Opener { window, node, floats, visible_floats, panes, waiting, captured: HashMap::new(), initial, anonymous, unpause: false, update: None });
+        self.openers.insert(id, Opener { window, node, floats, visible_floats, panes, waiting, captured: HashMap::new(), initial, anonymous, unpause: false, parked: false, update: None });
+        Vec::new()
+    }
+
+    fn open_parked_window(&mut self, window: Window, gw: &mut Gateway) -> Vec<Action> {
+        let Some(parsed) = tmux_layout::parse_full(&window.layout) else {
+            return Vec::new();
+        };
+        if let Some(b) = &window.border_status {
+            self.border.insert(window.id, b.clone());
+        }
+        let node = self.adjusted(window.id, parsed.root);
+        let floats = parsed.floats;
+        let all = tmux_layout::all_panes_of(&node, &floats);
+        let sizes = tmux_layout::all_sizes_of(&node, &floats);
+        let mut already_open: std::collections::HashSet<u32> = self.windows.values().flatten().copied().collect();
+        already_open.extend(self.parked_window_panes.values().flatten().copied());
+        already_open.extend(self.openers.values().flat_map(|o| o.panes.iter().copied()));
+        let to_open: Vec<u32> = all.iter().copied().filter(|p| !already_open.contains(p)).collect();
+        self.parked_window_panes.insert(window.id, all.clone());
+        if to_open.is_empty() {
+            let pane_windows = all.into_iter().map(|p| (p, window.id)).collect();
+            return vec![Action::RelayoutParked { window: window.id, pane_windows, sizes }];
+        }
+        for &p in &to_open {
+            self.opening_buried_user_vars.entry(p).or_default();
+        }
+        let id = self.next_opener;
+        self.next_opener += 1;
+        let waiting = self.capture(id, window.id, &to_open, false, false, gw);
+        self.openers.insert(id, Opener {
+            window,
+            node,
+            floats,
+            visible_floats: None,
+            panes: to_open,
+            waiting,
+            captured: HashMap::new(),
+            initial: false,
+            anonymous: false,
+            unpause: false,
+            parked: true,
+            update: None,
+        });
         Vec::new()
     }
 
@@ -2358,10 +2588,22 @@ impl Controller {
                 let state = tmux_state::parse(&c.state, p, tab_bug);
                 let mut user_vars = crate::tmux_persist::parse_user_vars(&c.user_vars);
                 // What the shell set while the pane opened is newer than what was fetched. It is
-                // saved to tmux and runs once the screen is restored.
-                let kept = self.dropped.take(p);
+                // saved to tmux and runs once the screen is restored. Live writes to a buried pane
+                // while it opens win over earlier dropped output (iTerm2 d0c4c39b6).
+                let live_vars = self.opening_buried_user_vars.remove(&p).unwrap_or_default();
+                let kept = self.dropped.take_except_user_vars(p, &live_vars);
                 let before = user_vars.clone();
                 for (name, value) in kept.user_vars {
+                    match value {
+                        Some(v) => {
+                            user_vars.insert(name, v);
+                        }
+                        None => {
+                            user_vars.remove(&name);
+                        }
+                    }
+                }
+                for (name, value) in live_vars {
                     match value {
                         Some(v) => {
                             user_vars.insert(name, v);
@@ -2387,6 +2629,10 @@ impl Controller {
         let all = tmux_layout::all_panes_of(&o.node, &o.floats);
         if o.unpause {
             return Action::Unpaused(panes);
+        }
+        if o.parked {
+            self.nodes.insert(o.window.id, o.node);
+            return Action::OpenParked { window: o.window.id, panes };
         }
         self.nodes.insert(o.window.id, o.node.clone());
         self.window_floats.insert(o.window.id, o.floats.clone());
@@ -2433,7 +2679,7 @@ impl Controller {
                 // A pane still opening has no screen yet: what only Termurion keeps is read from
                 // its output (free when nothing is opening).
                 self.dropped.dropped(pane, &data);
-                if self.window_of(pane).is_some() {
+                if self.has_open_pane(pane) {
                     if data.contains(&b'\n') {
                         self.pane_event(pane, PaneEvent::LineFeed, gw);
                     }
@@ -2442,7 +2688,7 @@ impl Controller {
             }
             Note::Output { pane, data } => {
                 self.dropped.dropped(pane, &data);
-                if self.window_of(pane).is_some() {
+                if self.has_open_pane(pane) {
                     if data.contains(&b'\n') {
                         self.pane_event(pane, PaneEvent::LineFeed, gw);
                     }
@@ -2560,6 +2806,47 @@ impl Controller {
     /// `notified`: it came as `%layout-change`, not from a list we asked for.
     fn layout_changed(&mut self, window: u32, layout: &str, zoomed: Option<bool>, visible: Option<&str>, notified: bool, gw: &mut Gateway) -> Vec<Action> {
         self.note_layout_format(window, layout, gw);
+        if self.parked_windows.contains(&window) && !self.windows.contains_key(&window) {
+            let Some(parsed) = tmux_layout::parse_full(layout) else {
+                return Vec::new();
+            };
+            let node = self.adjusted(window, parsed.root);
+            let floats = parsed.floats;
+            let now = tmux_layout::all_panes_of(&node, &floats);
+            let sizes = tmux_layout::all_sizes_of(&node, &floats);
+            let mut open_set: std::collections::HashSet<u32> = self.windows.values().flatten().copied().collect();
+            open_set.extend(self.parked_window_panes.values().flatten().copied());
+            open_set.extend(self.openers.values().flat_map(|o| o.panes.iter().copied()));
+            let to_open: Vec<u32> = now.iter().copied().filter(|p| !open_set.contains(p)).collect();
+            self.parked_window_panes.insert(window, now.clone());
+            self.nodes.insert(window, node);
+            let pane_windows = now.into_iter().map(|p| (p, window)).collect();
+            let out = vec![Action::RelayoutParked { window, pane_windows, sizes }];
+            if !to_open.is_empty() {
+                for &p in &to_open {
+                    self.opening_buried_user_vars.entry(p).or_default();
+                }
+                let id = self.next_opener;
+                self.next_opener += 1;
+                let waiting = self.capture(id, window, &to_open, false, false, gw);
+                let w = Window { id: window, layout: layout.to_string(), ..Default::default() };
+                self.openers.insert(id, Opener {
+                    window: w,
+                    node: self.nodes[&window].clone(),
+                    floats,
+                    visible_floats: None,
+                    panes: to_open,
+                    waiting,
+                    captured: HashMap::new(),
+                    initial: false,
+                    anonymous: false,
+                    unpause: false,
+                    parked: true,
+                    update: None,
+                });
+            }
+            return out;
+        }
         let Some(old) = self.windows.get(&window).cloned() else {
             return Vec::new();
         };
@@ -2609,7 +2896,7 @@ impl Controller {
         self.next_opener += 1;
         let waiting = self.capture(id, window, &added, false, false, gw);
         let w = Window { id: window, layout: layout.to_string(), ..Default::default() };
-        self.openers.insert(id, Opener { window: w, node, floats, visible_floats, panes: added, waiting, captured: HashMap::new(), initial: false, anonymous: false, unpause: false, update: Some((removed, kept, zoomed, zoom)) });
+        self.openers.insert(id, Opener { window: w, node, floats, visible_floats, panes: added, waiting, captured: HashMap::new(), initial: false, anonymous: false, unpause: false, parked: false, update: Some((removed, kept, zoomed, zoom)) });
         out
     }
 }
@@ -2628,6 +2915,7 @@ impl Controller {
         self.raw.remove(&window);
         self.window_floats.remove(&window);
         self.parked_windows.remove(&window);
+        self.parked_window_panes.remove(&window);
         self.unwatch_window(window, gw);
         if self.windows.remove(&window).is_some() {
             return vec![Action::Close(window)];
@@ -2662,6 +2950,9 @@ impl Controller {
         let gone: Vec<u64> = self.openers.iter().filter(|(_, o)| o.window.id == window).map(|(k, _)| *k).collect();
         for k in gone {
             if let Some(o) = self.openers.remove(&k) {
+                for p in &o.panes {
+                    self.opening_buried_user_vars.remove(p);
+                }
                 self.dropped.finished(&o.panes);
             }
         }
@@ -4561,5 +4852,103 @@ mod tests {
         ctl.start_workgroup_attacher(&mut gw);
         ctl.refresh_workgroups(&mut gw);
         assert_eq!(String::from_utf8_lossy(&gw.take_writes()), "");
+    }
+
+    #[test]
+    fn vars_set_before_the_peer_exists_apply() {
+        use base64::Engine as _;
+        let mut r = Rig::with_version(3.4);
+        r.lines(&["%session-changed $0 main"]);
+        r.gw.accept_notifications();
+        r.sent();
+        let parked_tag = crate::tmux_persist::WgParkedTag { instance_id: "I".into() }.encode();
+
+        // %window-add arrives for a new parked peer's window; shell emits SetUserVar before DisplayOne returns.
+        r.lines(&["%window-add @9"]);
+        let sent = r.sent();
+        assert!(sent.contains("display -p -F"), "{sent}");
+        let encoded = base64::engine::general_purpose::STANDARD.encode("new");
+        let seq = format!("\x1b]1337;SetUserVar=host_name={encoded}\x07");
+        r.ctl.note(Note::Output { pane: 5, data: seq.into_bytes() }, &mut r.gw);
+
+        let layout = "af3d,80x24,0,0,5";
+        let row = format!("main\t@9\tzsh\t80\t24\t{layout}\t\t0\t{layout}\toff\t{parked_tag}");
+        reply_where(&mut r, |q| matches!(q, Req::DisplayOne(9)), &row);
+        assert!(r.ctl.is_parked_window(9));
+        assert!(!r.ctl.windows.contains_key(&9));
+        assert!(!r.ctl.dropped.is_awaiting(9), "parked window must stop awaiting its layout");
+
+        let mut open_actions = Vec::new();
+        while let Some(tag) = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::Capture { opener: _, pane: 5, .. })).map(|(t, _)| *t) {
+            open_actions.extend(r.ctl.reply(tag, true, "", b"", &mut r.gw).unwrap_or_default());
+        }
+        assert!(open_actions.iter().any(|a| matches!(a, Action::OpenParked { window: 9, panes } if panes.len() == 1 && panes[0].user_vars.get("user.host_name").map(String::as_str) == Some("new"))));
+        let sent = r.sent();
+        assert!(sent.contains("set -p -t %5 @uservars"), "user var must sync back to tmux: {sent}");
+
+        // Live write while an opening buried peer captures wins over both @uservars and earlier dropped tokens.
+        r.lines(&["%window-add @10"]);
+        let layout2 = "af3d,80x24,0,0,6";
+        let row2 = format!("main\t@10\tzsh\t80\t24\t{layout2}\t\t0\t{layout2}\toff\t{parked_tag}");
+        reply_where(&mut r, |q| matches!(q, Req::DisplayOne(10)), &row2);
+        let stale_enc = base64::engine::general_purpose::STANDARD.encode("dropped_first");
+        r.ctl.note(Note::Output { pane: 6, data: format!("\x1b]1337;SetUserVar=host_name={stale_enc}\x07").into_bytes() }, &mut r.gw);
+        let mut live = BTreeMap::new();
+        live.insert("user.host_name".into(), "live".into());
+        r.ctl.sync_user_vars(6, &live, &mut r.gw);
+
+        let mut open2 = Vec::new();
+        while let Some((tag, part)) = r.ctl.tags.iter().find_map(|(t, q)| match q {
+            Req::Capture { pane: 6, part, .. } => Some((*t, *part)),
+            _ => None,
+        }) {
+            let reply_text = if part == Part::UserVars {
+                let mut old_vars = BTreeMap::new();
+                old_vars.insert("user.host_name".into(), "from_tmux".into());
+                crate::tmux_persist::user_vars_value(&old_vars)
+            } else {
+                String::new()
+            };
+            open2.extend(r.ctl.reply(tag, true, &reply_text, b"", &mut r.gw).unwrap_or_default());
+        }
+        let opened = open2.into_iter().find_map(|a| match a {
+            Action::OpenParked { panes, .. } => panes.into_iter().next(),
+            _ => None,
+        }).expect("OpenParked");
+        assert_eq!(opened.user_vars.get("user.host_name").map(String::as_str), Some("live"));
+        assert!(!String::from_utf8_lossy(&opened.deferred).contains("SetUserVar=host_name"), "overridden token must be stripped from deferred bytes");
+    }
+
+    #[test]
+    fn wg_removal_retries_leader_query_once_and_failed_select_clears_tmux_current() {
+        let mut r = Rig::with_version(3.4);
+        r.lines(&["%session-changed $0 main"]);
+        r.gw.accept_notifications();
+        r.sent();
+        r.ctl.tmux_current = Some(7);
+        r.ctl.windows.insert(7, vec![3]);
+        r.ctl.select_pane(3, Some("select-pane -t %3".into()), &mut r.gw);
+        let sel_tag = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::Selected { .. })).map(|(t, _)| *t).unwrap();
+        r.ctl.reply(sel_tag, false, "can't find pane: %3", b"", &mut r.gw);
+        assert_eq!(r.ctl.tmux_current, None, "failed select clears tmux_current so a later select is not suppressed");
+
+        r.ctl.remove_workgroup_from_server("wg-1", Some(10), &mut r.gw);
+        let leader_tag = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::WgLeaderWindow { retried: false, .. })).map(|(t, _)| *t).unwrap();
+        r.sent();
+        r.ctl.reply(leader_tag, false, "temporary failure", b"", &mut r.gw);
+        let sent = r.sent();
+        assert!(sent.contains("list-panes -s -t $0"), "must retry leader window query once: {sent}");
+        let retry_tag = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::WgLeaderWindow { retried: true, .. })).map(|(t, _)| *t).unwrap();
+        let parked = crate::tmux_persist::WgParkedTag { instance_id: "wg-1".into() }.encode();
+        r.ctl.reply(retry_tag, true, &format!("%10 @12 1 {parked}"), b"", &mut r.gw);
+        assert!(!r.sent().contains("set -u -t $0"), "must wait until panes query also returns before ending");
+        let panes_tag = r.ctl.tags.iter().find(|(_, q)| matches!(q, Req::WgRemovePanes(_))).map(|(t, _)| *t).unwrap();
+        let member_tag = crate::tmux_persist::WgPaneTag { instance_id: "wg-1".into(), position: 1, waiting: false }.encode();
+        r.ctl.reply(panes_tag, true, &format!("%10 {member_tag}\n%11 {member_tag}"), b"", &mut r.gw);
+        let sent = r.sent();
+        assert!(sent.contains("set -u -t $0"), "{sent}");
+        assert!(sent.contains("swap-pane -d -t %10"), "parked leader brought out on retry: {sent}");
+        assert!(sent.contains("kill-pane -t %11"), "{sent}");
+        assert!(!sent.contains("kill-pane -t %10"), "{sent}");
     }
 }

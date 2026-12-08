@@ -121,19 +121,33 @@ impl Tracker {
         }
     }
 
-    /// The pane's kept sequences, forgotten.
-    pub fn take(&mut self, pane: u32) -> Kept {
+    /// The pane's kept sequences, forgotten, skipping `SetUserVar` keys listed in `skip_vars`.
+    pub fn take_except_user_vars(
+        &mut self,
+        pane: u32,
+        skip_vars: &std::collections::BTreeMap<String, Option<String>>,
+    ) -> Kept {
         let Some(s) = self.scanners.remove(&pane) else { return Kept::default() };
         let mut out = Kept::default();
         for (_, body) in &s.kept {
+            if let Some(v) = body.strip_prefix("SetUserVar=") {
+                if let Some((key, val)) = user_var(v) {
+                    if skip_vars.contains_key(&key) {
+                        continue;
+                    }
+                    out.user_vars.push((key, val));
+                }
+            }
             out.bytes.extend_from_slice(START);
             out.bytes.extend_from_slice(body.as_bytes());
             out.bytes.extend_from_slice(b"\x1b\\");
-            if let Some(v) = body.strip_prefix("SetUserVar=") {
-                out.user_vars.extend(user_var(v));
-            }
         }
         out
+    }
+
+    /// The pane's kept sequences, forgotten.
+    pub fn take(&mut self, pane: u32) -> Kept {
+        self.take_except_user_vars(pane, &Default::default())
     }
 
     pub fn forget(&mut self, pane: u32) {

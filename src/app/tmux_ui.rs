@@ -87,6 +87,8 @@ pub(super) struct TmuxGw {
     pub(super) wg_pending_adopt_panes: std::collections::HashSet<u32>,
     /// Workgroup splits/tabs waiting on their parent member's tmux pane ID.
     pub(super) wg_pending_children: Vec<PendingTmuxMember>,
+    /// Tmux pane IDs explicitly being killed by Termurion (close/kill rather than peer swap/park).
+    pub(super) killing_panes: std::collections::HashSet<u32>,
 }
 
 /// Tags for commands typed through C, above the controller's.
@@ -99,7 +101,7 @@ impl TmuxGw {
     pub(super) fn new(newline: &str, tolerate_unrecognized: bool, client: String, ctl: crate::tmux_controller::Controller, dcs_id: String) -> TmuxGw {
         let mut gw = Gateway::new(newline);
         gw.tolerate_unrecognized = tolerate_unrecognized;
-        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false, collapsed: Default::default(), collapsed_armed: false, saved_mok: 0, wg_declined: Default::default(), wg_ended_here: Default::default(), wg_told_unmatched: false, wg_pending_adopt_panes: Default::default(), wg_pending_children: Vec::new() }
+        TmuxGw { gw, hs: Handshake::default(), next_tag: TYPED_TAGS, typed: Default::default(), hung_asked: false, client, ctl, selected: None, pause_tick: None, auto_buried: false, bury_pending: false, window_titles: HashMap::new(), window_names: HashMap::new(), tab_overrides: HashMap::new(), tab_sizes: HashMap::new(), panes: HashMap::new(), dcs_id, writes_at: None, size_stale: false, collapsed: Default::default(), collapsed_armed: false, saved_mok: 0, wg_declined: Default::default(), wg_ended_here: Default::default(), wg_told_unmatched: false, wg_pending_adopt_panes: Default::default(), wg_pending_children: Vec::new(), killing_panes: Default::default() }
     }
 
     /// A restored gateway starts again (`PS:2109-2115`): the session it was attached to, then
@@ -238,6 +240,7 @@ impl App {
         let mut t = TmuxGw::new(newline, self.globals.bool("TolerateUnrecognizedTmuxCommands"), name, ctl, dcs_id);
         t.saved_mok = saved_mok;
         self.tmux.insert(pane, t);
+        self.mark_state_dirty();
     }
 
     /// The size the attach asks tmux for: a new tmux tab's (`tmux_windows::attach_size`). A tab in
@@ -478,6 +481,24 @@ impl App {
             self.tmux_late.push((pane, late.0, late.1));
         }
         self.tmux_status.retain(|(g, _), _| *g != pane);
+        let wg_ids: Vec<String> = self
+            .workgroups
+            .values()
+            .filter(|i| i.tmux_gateway == Some(pane))
+            .map(|i| i.id.clone())
+            .collect();
+        for id in &wg_ids {
+            if let Some(inst) = self.workgroups.get(id) {
+                for pid in inst.members() {
+                    if let Some(p) = self.panes.get_mut(&pid) {
+                        p.force_default_end_action = true;
+                    }
+                }
+            }
+        }
+        for id in &wg_ids {
+            self.teardown_workgroup(id, None);
+        }
         self.tmux_end_panes(pane);
         self.tmux_forget_pids();
         if let Some(p) = self.panes.get_mut(&pane) {
@@ -485,6 +506,10 @@ impl App {
         }
         self.bars.entry(pane).or_default().retain(|b| b.id != SLOW_BAR && b.id != HUNG_BAR);
         self.tmux_drop_double_bars(pane);
+        if !wg_ids.is_empty() {
+            self.relayout();
+        }
+        self.mark_state_dirty();
         self.redraw();
     }
 

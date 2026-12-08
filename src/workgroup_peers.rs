@@ -130,6 +130,45 @@ pub fn busy(state: crate::session_state::State) -> bool {
     state == crate::session_state::State::Working
 }
 
+/// The pane to focus after tmux rebuilds a tab's layout (`sessionToActivateAfterAdoptingBuriedSessions:`):
+/// if `prev_focused` is still in the layout, focus stays on it (e.g. a split member); if a newly
+/// adopted peer from the same peer group took `prev_focused`'s slot, focus follows the slot onto
+/// that peer; otherwise focus falls back to `anchor`.
+pub fn focus_after_peer_relayout(
+    prev_focused: crate::layout::PaneId,
+    layout_panes: &[crate::layout::PaneId],
+    adopted: &[crate::layout::PaneId],
+    anchor: crate::layout::PaneId,
+    same_peer_group: &dyn Fn(crate::layout::PaneId, crate::layout::PaneId) -> bool,
+) -> crate::layout::PaneId {
+    if layout_panes.contains(&prev_focused) {
+        return prev_focused;
+    }
+    for &cand in adopted {
+        if same_peer_group(prev_focused, cand) {
+            return cand;
+        }
+    }
+    anchor
+}
+
+/// Whether a peer-group member is shown in a tab (either directly or via a filter/replay stand-in).
+pub fn is_peer_in_tab<T: PartialEq>(pane: &T, tab_panes: &[T], live_of: &dyn Fn(&T) -> Option<T>) -> bool {
+    tab_panes.iter().any(|s| s == pane || live_of(s).as_ref() == Some(pane))
+}
+
+/// Whether a peer should be left in its tab when the workgroup tears down (`keeping_peers_in_tabs`
+/// for tmux workgroups, where tmux owns the panes in view; buried/parked peers are always closed).
+pub fn should_keep_peer_on_teardown(keeping_peers_in_tabs: bool, is_leader: bool, in_tab: bool) -> bool {
+    is_leader || (keeping_peers_in_tabs && in_tab)
+}
+
+/// When a parked filtered member returns to a tab, its saved filter is restored only if it is
+/// the active pane of the active tab; otherwise the saved filter is dropped.
+pub fn filter_to_restore_on_adopt(saved_filter: Option<String>, active_in_current_tab: bool) -> Option<String> {
+    saved_filter.filter(|_| active_in_current_tab)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -262,5 +301,58 @@ mod tests {
         assert!(!menu_enabled(1));
         assert!(menu_enabled(2));
         assert!(menu_enabled(3));
+    }
+
+    /// Upstream 522847437 (F-650): switching peers in a tmux workgroup swaps the peer's pane into
+    /// the slot; focus in the slot stays on the peer that now fills it instead of moving to a
+    /// split neighbor, while focus in a split neighbor stays on the split neighbor.
+    #[test]
+    fn switching_peers_keeps_focus_in_the_slot() {
+        let (leader, split, peer, unrelated) = (10, 11, 12, 99);
+        let same_group = |a: u64, b: u64| {
+            let group = [leader, peer];
+            group.contains(&a) && group.contains(&b)
+        };
+        // Leader was focused, layout now holds [peer, split]: focus follows the slot to `peer`.
+        assert_eq!(
+            focus_after_peer_relayout(leader, &[peer, split], &[peer], split, &same_group),
+            peer,
+            "focus must follow the slot onto the newly adopted peer, not move to split"
+        );
+        // Control: split was focused, layout holds [peer, split]: focus stays on `split`.
+        assert_eq!(
+            focus_after_peer_relayout(split, &[peer, split], &[peer], split, &same_group),
+            split,
+            "focus on the split stays on the split"
+        );
+        // Unrelated pane leaves layout: falls back to `anchor`.
+        assert_eq!(
+            focus_after_peer_relayout(unrelated, &[peer, split], &[peer], split, &same_group),
+            split,
+        );
+        let tabs_ui = include_str!("app/tmux_tabs_ui.rs");
+        assert!(tabs_ui.contains("focus_after_peer_relayout("), "tmux_relayout must preserve focus in the peer slot");
+        let wg_app = include_str!("app/workgroup_app.rs");
+        assert!(wg_app.contains("switch_tmux_peer("), "activate_peer must switch tmux peers via tmux");
+    }
+
+    /// Upstream 87e3ae336 (F-654) & 33fb90776 (F-910): when a peer switch parks a filtered tmux
+    /// workgroup member (leader or peer, including when pane %0 swaps into a filtered peer's slot),
+    /// the member stays parked with its filter saved and restores it only when active in the current tab.
+    #[test]
+    fn a_parked_filtered_member_is_buried() {
+        // Restore filter only when returning as the active pane of the current tab.
+        assert_eq!(filter_to_restore_on_adopt(Some("MAINLINE4".into()), true).as_deref(), Some("MAINLINE4"));
+        assert_eq!(filter_to_restore_on_adopt(Some("MAINLINE4".into()), false), None);
+        assert_eq!(filter_to_restore_on_adopt(None, true), None);
+
+        // Stand-in showing a tmux peer (%2) is treated as the peer in the tab; pane %0 replacing
+        // it in tmux_layout_pane still resolves %0 != %2.
+        assert_eq!(crate::tmux_windows::tmux_layout_pane(false, 0, Some((true, 2))), Some(2));
+        assert_eq!(crate::tmux_windows::tmux_layout_pane(true, 0, None), Some(0));
+        assert_ne!(crate::tmux_windows::tmux_layout_pane(false, 0, Some((true, 2))), Some(0));
+
+        let tabs_ui = include_str!("app/tmux_tabs_ui.rs");
+        assert!(tabs_ui.contains("tmux_filter_to_restore"), "parked filtered member saves and restores its filter");
     }
 }

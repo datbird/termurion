@@ -1284,6 +1284,74 @@ pub fn wg_kill_pane_command(pane_id: u32) -> String {
     format!("kill-pane -t %{pane_id}")
 }
 
+pub fn wg_swap_peer_command(visible_pane_id: u32, target_pane_id: u32) -> String {
+    format!("swap-pane -d -s \"%{visible_pane_id}\" -t \"%{target_pane_id}\"")
+}
+
+pub fn wg_leader_window_query(session_id: u32) -> String {
+    format!("list-panes -s -t ${session_id} -F '#{{pane_id}} #{{window_id}} #{{window_panes}} #{{{WG_PARKED_OPTION}}}'")
+}
+
+pub fn wg_bring_out_pane_commands(
+    session_id: u32,
+    pane_id: u32,
+    window_id: u32,
+    shares_window: bool,
+) -> Vec<String> {
+    let end = format!("'${session_id}:{{end}}'");
+    if shares_window {
+        vec![format!("break-pane -d -a -s %{pane_id} -t {end}")]
+    } else {
+        vec![
+            format!("new-window -d -a -t {end} -P -F '#{{pane_id}}' {}", wg_encoded_command(WG_WAITING_SCRIPT)),
+            format!("swap-pane -d -t %{pane_id} -s {end}"),
+            format!("kill-window -t @{window_id}"),
+        ]
+    }
+}
+
+pub fn wg_bring_out_parked_leader(
+    panes_reply: &str,
+    leader_pane_id: u32,
+    session_id: u32,
+) -> Option<Vec<String>> {
+    for line in panes_reply.lines().take(MAX_WG_LINES) {
+        let mut it = line.splitn(4, ' ');
+        let Some(pane_id) = it.next().and_then(|s| parse_prefixed_u32(s, '%')) else { continue };
+        if pane_id != leader_pane_id {
+            continue;
+        }
+        let window_id = it.next().and_then(|s| parse_prefixed_u32(s, '@'))?;
+        let window_panes = it.next().and_then(|s| s.trim().parse::<u32>().ok())?;
+        let parked = it.next().map(str::trim).unwrap_or("");
+        if !is_parked_window_tag(parked) {
+            return None;
+        }
+        return Some(wg_bring_out_pane_commands(
+            session_id,
+            leader_pane_id,
+            window_id,
+            window_panes > 1,
+        ));
+    }
+    None
+}
+
+pub fn wg_member_pane_ids(panes_reply: &str, instance_id: &str, leader_pane_id: Option<u32>) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for line in panes_reply.lines().take(MAX_WG_LINES) {
+        let Some((pane_s, tag_s)) = line.split_once(' ') else { continue };
+        let Some(pid) = parse_prefixed_u32(pane_s, '%') else { continue };
+        if Some(pid) == leader_pane_id {
+            continue;
+        }
+        if WgPaneTag::decode(tag_s.trim()).is_some_and(|t| t.instance_id == instance_id) {
+            ids.push(pid);
+        }
+    }
+    ids
+}
+
 pub fn wg_tag_pane_commands(pane_id: u32, tag: &WgPaneTag) -> Vec<String> {
     let mut out = vec![format!("set -p -t %{pane_id} {WG_PANE_OPTION} {}", tag.encode())];
     if tag.position > 0 {
@@ -1625,5 +1693,22 @@ mod tests {
             format!("set -p -t %19 {WG_PANE_OPTION} {}", tag.encode()),
             "set -p -t %19 remain-on-exit on".to_string(),
         ]);
+    }
+
+    #[test]
+    fn wg_bring_out_parked_leader_handles_solo_and_shared_windows() {
+        let parked = WgParkedTag { instance_id: "wg-1".into() }.encode();
+        let solo = format!("%5 @12 1 {parked}\n%6 @13 1 ");
+        let solo_cmds = wg_bring_out_parked_leader(&solo, 5, 2).expect("parked leader commands");
+        assert!(solo_cmds[0].starts_with("new-window -d -a -t '$2:{end}'"));
+        assert_eq!(solo_cmds[1], "swap-pane -d -t %5 -s '$2:{end}'");
+        assert_eq!(solo_cmds[2], "kill-window -t @12");
+
+        let shared = format!("%5 @12 2 {parked}\n%7 @12 2 {parked}");
+        let shared_cmds = wg_bring_out_parked_leader(&shared, 5, 2).expect("shared parked leader");
+        assert_eq!(shared_cmds, vec!["break-pane -d -a -s %5 -t '$2:{end}'"]);
+
+        assert!(wg_bring_out_parked_leader("%5 @12 1 \n", 5, 2).is_none());
+        assert_eq!(wg_swap_peer_command(5, 8), "swap-pane -d -s \"%5\" -t \"%8\"");
     }
 }

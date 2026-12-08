@@ -71,7 +71,31 @@ pub fn pinned_reason(number: usize) -> String {
 }
 
 pub fn session_title(name: &str) -> String {
-    format!("Close session \u{201c}{name}\u{201d}?")
+    format!("Close session \u{201c}{}\u{201d}?", crate::inert_files::shown_name(name))
+}
+
+/// The name a close confirmation gives a session (`nameForClosingSession:`, iTerm2 `d22f0c651`):
+/// for a filter or Instant Replay stand-in, the live session's name, sanitized through `shown_name`.
+pub fn closing_session_name(own_name: &str, live_name: Option<&str>) -> String {
+    crate::inert_files::shown_name(live_name.unwrap_or(own_name))
+}
+
+/// Whether closing these sessions ends a tmux workgroup with remaining members (`closingEndsTmuxWorkgroup:`,
+/// iTerm2 `8144be2b4` / `0ab0b9be1`): tmux hides panes' jobs so profile reasons may not apply, yet
+/// closing still ends the workgroup and kills its other members' panes on the server.
+pub fn closing_ends_tmux_workgroup(any_tmux_member: bool, cascade_warning: Option<&str>) -> bool {
+    any_tmux_member && cascade_warning.is_some()
+}
+
+/// The attached tmux pane `(gateway, pane_id)` killed when closing a session or its filter/replay
+/// stand-in (`tmuxPaneSessionClosedByClosing:`, iTerm2 `963670d99`).
+pub fn tmux_pane_closed_by_closing(
+    own_tmux: Option<(u64, u32)>,
+    live_tmux: Option<(u64, u32)>,
+    attached: &dyn Fn(u64) -> bool,
+) -> Option<(u64, u32)> {
+    let (gw, pane) = live_tmux.or(own_tmux)?;
+    attached(gw).then_some((gw, pane))
 }
 
 pub fn tab_title(number: usize) -> String {
@@ -131,5 +155,48 @@ mod tests {
         let p = crate::profile::Profile::new("x");
         assert_eq!(ignore_list(&p), names(&["ssh", "telnet", "plink"]));
         assert_eq!(crate::profile::Profile::new("x").int("Prompt Before Closing 2"), NEVER);
+    }
+
+    /// Upstream 8144be2b4 (F-618), 0ab0b9be1 (F-801), d22f0c651 (F-846): closing a tmux
+    /// workgroup member (or its filtered stand-in) asks confirmation when other members would
+    /// end, and names the live member sanitized through `shown_name`.
+    #[test]
+    fn closing_a_member_asks_and_names_it() {
+        let warn = crate::workgroup_run::close_warning(&[("WG".into(), 2)]);
+        assert!(closing_ends_tmux_workgroup(true, warn.as_deref()));
+        assert!(!closing_ends_tmux_workgroup(false, warn.as_deref()), "local member follows profile rules");
+        assert!(!closing_ends_tmux_workgroup(true, None), "closing the whole workgroup needs no cascade warning");
+
+        // Names the live session behind a stand-in, and sanitizes control/bidi/long remote names.
+        assert_eq!(closing_session_name("Filter", Some("Diff")), "Diff");
+        let dirty = "member\x1b[31m\r\n\u{202e}name";
+        let sanitized = closing_session_name("Filter", Some(dirty));
+        assert!(!sanitized.chars().any(char::is_control));
+        assert!(!sanitized.contains('\u{202e}'));
+        assert_eq!(session_title(dirty), format!("Close session \u{201c}{sanitized}\u{201d}?"));
+        let long = "x".repeat(300);
+        assert!(session_title(&long).chars().count() < 230);
+
+        let close_ui = include_str!("app/close_ui.rs");
+        assert!(close_ui.contains("self.workgroup_close_warning(&panes)"));
+        assert!(close_ui.contains("close_prompt::session_title("));
+    }
+
+    /// Upstream 963670d99 (F-830): closing a filtered tmux pane (stand-in) resolves the attached
+    /// live tmux pane and kills it on the server, rather than closing only the view.
+    #[test]
+    fn closing_a_filtered_pane_kills_it() {
+        let attached = |gw: u64| gw == 10;
+        // Stand-in (own_tmux = None) showing attached tmux pane (10, 1).
+        assert_eq!(tmux_pane_closed_by_closing(None, Some((10, 1)), &attached), Some((10, 1)));
+        // Direct tmux pane (10, 1).
+        assert_eq!(tmux_pane_closed_by_closing(Some((10, 1)), None, &attached), Some((10, 1)));
+        // Detached gateway or non-tmux pane kills nothing.
+        assert_eq!(tmux_pane_closed_by_closing(None, Some((99, 1)), &attached), None);
+        assert_eq!(tmux_pane_closed_by_closing(None, None, &attached), None);
+
+        let tabs_ui = include_str!("app/tmux_tabs_ui.rs");
+        assert!(tabs_ui.contains("tmux_kill_pane("));
+        assert!(tabs_ui.contains("killing_panes"));
     }
 }

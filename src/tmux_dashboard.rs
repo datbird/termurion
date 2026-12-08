@@ -130,6 +130,16 @@ pub fn list_sessions() -> &'static str {
     "list-sessions -F \"#{session_id} #{session_name}\""
 }
 
+/// The windows of a `list-windows` reply to show in the Dashboard (`dashboardWindowsFromDocument:`).
+/// Windows holding parked workgroup peers (`@iterm2_wg_parked`) are left out.
+pub fn dashboard_windows(windows: &[crate::tmux_windows::Window], open: &std::collections::BTreeSet<u32>) -> Vec<WindowRow> {
+    windows
+        .iter()
+        .filter(|w| !w.parked_tag.as_deref().is_some_and(crate::tmux_persist::is_parked_window_tag))
+        .map(|w| WindowRow { open: open.contains(&w.id), id: w.id, name: w.name.clone() })
+        .collect()
+}
+
 /// The Dashboard's limit text (a person-facing name for TmuxDashboardLimit).
 pub const LIMIT_LABEL: &str = "Don't open windows when attaching if there are at least this many windows:";
 pub const HIDDEN_LABEL: &str = "Open dashboard when attaching if there are hidden windows";
@@ -207,5 +217,33 @@ mod tests {
         assert_eq!(filter(&rows, "ED").len(), 1);
         assert_eq!(filter(&rows, "").len(), 2);
         assert!(filter(&rows, "zz").is_empty());
+    }
+
+    /// Upstream e90afae1a (F-655): parked tmux workgroup peer windows (`@iterm2_wg_parked`) are
+    /// excluded from the tmux Dashboard window list so they cannot be opened or unlinked there.
+    #[test]
+    fn parked_windows_stay_out_of_the_dashboard() {
+        let parked_tag = crate::tmux_persist::WgParkedTag { instance_id: "I".into() }.encode();
+        assert!(crate::tmux_persist::is_parked_window_tag(&parked_tag));
+        let reply = format!(
+            "s\t@1\tplain\t80\t24\taf3d,80x24,0,0,1\t\t0\taf3d,80x24,0,0,1\toff\t\n\
+             s\t@2\tpeer\t80\t24\taf3d,80x24,0,0,2\t\t0\taf3d,80x24,0,0,2\toff\t{parked_tag}\n\
+             s\t@3\tother\t80\t24\taf3d,80x24,0,0,3\t\t0\taf3d,80x24,0,0,3\toff\t"
+        );
+        let parsed = crate::tmux_windows::parse_windows(&reply, 3.4, false);
+        assert_eq!(parsed.len(), 3);
+        let open: std::collections::BTreeSet<u32> = [1].into_iter().collect();
+        let rows = dashboard_windows(&parsed, &open);
+        assert_eq!(
+            rows,
+            vec![
+                WindowRow { id: 1, name: "plain".into(), open: true },
+                WindowRow { id: 3, name: "other".into(), open: false },
+            ]
+        );
+        // Invalid/non-parked tag values are still shown.
+        let bad = crate::tmux_windows::parse_windows("s\t@4\tnotparked\t80\t24\taf3d,80x24,0,0,4\t\t0\taf3d,80x24,0,0,4\toff\tjunk", 3.4, false);
+        assert_eq!(dashboard_windows(&bad, &open).len(), 1);
+        assert!(include_str!("tmux_controller.rs").contains("crate::tmux_dashboard::dashboard_windows("));
     }
 }

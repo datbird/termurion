@@ -658,7 +658,11 @@ impl App {
         let runs: Vec<PaneId> = self.finds.iter().filter(|(_, f)| f.run.is_some() && f.next_chunk.is_some_and(|t| now >= t)).map(|(id, _)| *id).collect();
         for id in runs {
             if let (Some(f), Some(p)) = (self.finds.get_mut(&id), self.panes.get_mut(&id)) {
+                let was_in_view = p.in_view();
                 filter_step(p, f, now);
+                if p.in_view() != was_in_view {
+                    self.relayout();
+                }
             } else if let Some(f) = self.finds.get_mut(&id) {
                 f.run = None;
                 f.progress = None;
@@ -693,8 +697,24 @@ impl App {
     fn refilter(&mut self, id: PaneId, fresh: bool) {
         let mode = self.find_mode();
         let (Some(f), Some(p)) = (self.finds.get_mut(&id), self.panes.get_mut(&id)) else { return };
+        let was_in_view = p.in_view();
         filter_start(p, f, mode, fresh, Instant::now());
+        if p.in_view() != was_in_view {
+            self.relayout();
+        }
         self.redraw();
+    }
+
+    /// Reopens a saved Find > Filter query when a buried tmux workgroup peer returns to its tab.
+    pub(super) fn restore_tmux_filter(&mut self, id: PaneId, query: &str) {
+        let Some(query) = crate::workgroup_peers::filter_to_restore_on_adopt(Some(query.to_string()), true) else {
+            return;
+        };
+        let f = self.finds.entry(id).or_default();
+        f.open = true;
+        f.filter = true;
+        f.query = query;
+        self.refilter(id, true);
     }
 
     /// The selected command changed (`updateSearchRange`): an open bar looks in the new rows. A
@@ -715,11 +735,15 @@ impl App {
         if self.shot.as_ref().is_some_and(|s| s.pane == id) || self.panes.get(&id).is_some_and(|p| p.replay.is_some()) {
             return;
         }
+        let was_in_view = self.panes.get(&id).is_some_and(|p| p.in_view());
         if let Some(p) = self.panes.get_mut(&id) {
             p.end_view();
         }
         if let Some(f) = self.finds.get_mut(&id).filter(|f| f.filter) {
             f.close();
+        }
+        if was_in_view {
+            self.relayout();
         }
         self.redraw();
     }

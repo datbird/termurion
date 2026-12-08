@@ -193,10 +193,10 @@ fn draw_combo_field(
 }
 
 impl App {
-    /// Whether the pane wears a session toolbar: a shown member of a workgroup. A tmux pane is never a
-    /// member (P6), and a hidden peer is in no layout, so none asks.
+    /// Whether the pane wears a session toolbar: a shown workgroup member whose live screen is
+    /// not currently replaced by a read-only stand-in view (such as Find > Filter).
     pub(super) fn workgroup_toolbar_member(&self, id: PaneId) -> bool {
-        self.panes.get(&id).is_some_and(|p| p.workgroup.is_some() && p.tmux_io().is_none()) && self.workgroup_of(id).is_some()
+        self.panes.get(&id).is_some_and(|p| p.workgroup.is_some() && !p.in_view()) && self.workgroup_of(id).is_some()
     }
 
     /// The items and name of `pane`'s strip. The member's own items with the Name injected (`WTB`).

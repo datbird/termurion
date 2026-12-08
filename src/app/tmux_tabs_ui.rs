@@ -26,7 +26,7 @@ impl App {
     /// Applies the controller's actions for the gateway `gw`. False when tmux mode ended.
     pub(super) fn tmux_actions(&mut self, gw: PaneId, actions: Vec<Action>, event_loop: &ActiveEventLoop) -> bool {
         // Output and status lines change no pane or tab: no relayout for them.
-        let changes = actions.iter().any(|a| !matches!(a, Action::Output(..) | Action::StatusLine { .. } | Action::NewWindowReply { .. } | Action::NewFloatingPaneReply { .. } | Action::Abandoned(..) | Action::PanePid { .. } | Action::Refused(_) | Action::WorkgroupsDerived(_) | Action::WorkgroupMemberPaneCreated { .. }));
+        let changes = actions.iter().any(|a| !matches!(a, Action::Output(..) | Action::StatusLine { .. } | Action::NewWindowReply { .. } | Action::NewFloatingPaneReply { .. } | Action::Abandoned(..) | Action::PanePid { .. } | Action::Refused(_) | Action::WorkgroupsDerived(_) | Action::WorkgroupMemberPaneCreated { .. } | Action::OpenParked { .. } | Action::RelayoutParked { .. } | Action::PaneExists { .. }));
         let has_relayout = actions.iter().any(|a| matches!(a, Action::Relayout { .. }));
         for a in actions {
             match a {
@@ -49,6 +49,39 @@ impl App {
                 }
                 Action::WorkgroupsDerived(derivation) => {
                     self.adopt_tmux_workgroups(gw, derivation);
+                }
+                Action::OpenParked { window, panes } => {
+                    for p in panes {
+                        let (id, _) = self.tmux_open_or_adopt_pane(gw, window, &p);
+                        if let Some(pane) = self.panes.get_mut(&id) {
+                            pane.tmux_buried = true;
+                        }
+                    }
+                }
+                Action::RelayoutParked { window: _, pane_windows, sizes } => {
+                    if let Some(t) = self.tmux.get_mut(&gw) {
+                        for (tpane, w) in pane_windows {
+                            if let Some(entry) = t.panes.get_mut(&tpane) {
+                                entry.1 = w;
+                            }
+                        }
+                    }
+                    for (tpane, w, h) in sizes {
+                        if let Some(id) = self.tmux.get(&gw).and_then(|t| t.panes.get(&tpane)).map(|(id, _)| *id)
+                            && let Some(pane) = self.panes.get_mut(&id)
+                        {
+                            pane.set_tmux_size(w.clamp(1, u16::MAX as u32) as u16, h.clamp(1, u16::MAX as u32) as u16);
+                        }
+                    }
+                }
+                Action::PaneExists { pane, exists } => {
+                    if !exists
+                        && let Some(id) = self.tmux.get(&gw).and_then(|t| t.panes.get(&pane)).map(|(id, _)| *id)
+                        && self.panes.get(&id).is_some_and(|p| p.tmux_buried)
+                    {
+                        self.tmux_forget(gw, &[id]);
+                        self.close_pane(id, event_loop);
+                    }
                 }
                 Action::WorkgroupMemberPaneCreated { instance_id, config_id, pane } => {
                     self.spawn_pending_tmux_children(gw, &instance_id, &config_id, pane);
@@ -914,6 +947,31 @@ impl App {
         id
     }
 
+    /// Reuses an existing buried/parked tmux pane when it enters a visible tab, else opens a new one.
+    fn tmux_open_or_adopt_pane(&mut self, gw: PaneId, window: u32, p: &PaneOpen) -> (PaneId, bool) {
+        let existing = self
+            .tmux
+            .get(&gw)
+            .and_then(|t| t.panes.get(&p.pane))
+            .map(|(id, _)| *id)
+            .filter(|id| self.panes.contains_key(id));
+        if let Some(id) = existing {
+            if let Some(pane) = self.panes.get_mut(&id) {
+                pane.tmux_buried = false;
+                pane.set_tmux_size(p.w.clamp(1, u16::MAX as u32) as u16, p.h.clamp(1, u16::MAX as u32) as u16);
+            }
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                t.panes.insert(p.pane, (id, window));
+                if t.wg_pending_adopt_panes.remove(&p.pane) {
+                    t.ctl.refresh_workgroups(&mut t.gw);
+                }
+            }
+            self.tmux_flush(gw);
+            return (id, true);
+        }
+        (self.tmux_pane(gw, window, p), false)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn tmux_open(
         &mut self,
@@ -931,7 +989,7 @@ impl App {
         let window_zoomed = window.zoomed();
         let mut ids = HashMap::new();
         for p in &panes {
-            ids.insert(p.pane, self.tmux_pane(gw, window.id, p));
+            ids.insert(p.pane, self.tmux_open_or_adopt_pane(gw, window.id, p).0);
         }
         // The window opens on the pane tmux has active, else its first.
         let first = panes.iter().find(|p| p.active).or(panes.first()).map_or(0, |p| p.pane);
@@ -1140,11 +1198,33 @@ impl App {
         event_loop: &ActiveEventLoop,
     ) {
         let termurion = |app: &App, p: u32| app.tmux.get(&gw).and_then(|t| t.panes.get(&p)).map(|(id, _)| *id).filter(|id| app.panes.contains_key(id));
-        let gone: Vec<PaneId> = removed.iter().filter_map(|p| termurion(self, *p)).collect();
+        let mut bury: Vec<(u32, PaneId)> = Vec::new();
+        let mut gone: Vec<PaneId> = Vec::new();
+        for &tpane in &removed {
+            let Some(id) = termurion(self, tpane) else { continue };
+            let killed = self.tmux.get_mut(&gw).is_some_and(|t| t.killing_panes.remove(&tpane));
+            let is_peer_member = self.workgroup_of(id).is_some_and(|i| i.tmux_gateway == Some(gw) && i.config_of(id).is_some());
+            if !killed && is_peer_member {
+                bury.push((tpane, id));
+                if let Some(p) = self.panes.get_mut(&id) {
+                    p.tmux_buried = true;
+                    if let Some(f) = self.finds.get_mut(&id).filter(|f| f.filter) {
+                        if !f.query.is_empty() {
+                            p.tmux_filter_to_restore = Some(f.query.clone());
+                        }
+                        f.close();
+                    }
+                    p.end_view();
+                }
+            } else {
+                gone.push(id);
+            }
+        }
         // The tab is found through a pane it already shows, first in layout order.
         let kept_ids: Vec<PaneId> = kept.iter().filter_map(|p| termurion(self, *p)).collect();
+        let mut new_ids: Vec<PaneId> = Vec::with_capacity(added.len());
         for p in &added {
-            self.tmux_pane(gw, window, p);
+            new_ids.push(self.tmux_open_or_adopt_pane(gw, window, p).0);
         }
         let ids: HashMap<u32, PaneId> = tmux_layout::all_panes_of(&node, &floats).into_iter().filter_map(|p| termurion(self, p).map(|id| (p, id))).collect();
         // The kept panes take tmux's new sizes. A zoomed pane keeps the window's size, not the
@@ -1167,11 +1247,13 @@ impl App {
             tmp.tmux_node = Some(node.clone());
             match kept_ids.first().copied() {
                 Some(anchor) => {
+                    let mut prev_focused = anchor;
                     let mut next_zoomed = None;
                     let mut had_floats = Vec::new();
                     self.with_tab_of(anchor, |t| {
+                        prev_focused = t.focused();
                         next_zoomed = match zoomed {
-                            Some(true) => Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or_else(|| t.focused())),
+                            Some(true) => Some(zoom.and_then(|(zp, ..)| ids.get(&zp).copied()).unwrap_or(prev_focused)),
                             Some(false) => None,
                             None => t.zoomed,
                         };
@@ -1181,15 +1263,24 @@ impl App {
                     self.reconcile_tmux_floats(gw, &mut tmp, &floats, visible_floats.as_deref(), next_zoomed);
                     let next_floats = tmp.floats.list;
                     let next_tmux_floats = tmp.tmux_floats;
+                    let slot_focus = crate::workgroup_peers::focus_after_peer_relayout(
+                        prev_focused,
+                        &layout.panes(),
+                        &new_ids,
+                        anchor,
+                        &|a, b| self.same_peer_group(a, b),
+                    );
                     self.with_tab_of(anchor, |t| {
                         t.layout = layout;
                         t.tmux_node = Some(node.clone());
                         t.tmux_floats = next_tmux_floats;
                         t.floats.list = next_floats;
-                        t.zoomed = next_zoomed;
-                        if !t.has_pane(t.focused()) {
-                            t.set_focused(anchor);
-                        }
+                        t.zoomed = if next_zoomed == Some(prev_focused) && slot_focus != prev_focused {
+                            Some(slot_focus)
+                        } else {
+                            next_zoomed
+                        };
+                        t.set_focused(slot_focus);
                     });
                 }
                 // Termurion shows none of this window's panes any more: it opens as a new tab.
@@ -1209,6 +1300,22 @@ impl App {
                 self.next_tab_id += 1;
                 self.pending_windows.push(windows_ui::NewWindow::Tabs(vec![tab]));
             }
+        }
+        for id in &new_ids {
+            self.note_workgroup_pane_shown(*id);
+            let is_current = self.tabs.iter().any(|t| t.focused() == *id);
+            let saved = self.panes.get_mut(id).and_then(|p| p.tmux_filter_to_restore.take());
+            if let Some(query) = crate::workgroup_peers::filter_to_restore_on_adopt(saved, is_current) {
+                self.restore_tmux_filter(*id, &query);
+            }
+        }
+        if !bury.is_empty() {
+            if let Some(t) = self.tmux.get_mut(&gw) {
+                for (tpane, _) in &bury {
+                    t.ctl.verify_pane_exists(*tpane, &mut t.gw);
+                }
+            }
+            self.tmux_flush(gw);
         }
         self.api_tmux_complete_floating_panes(gw, &added);
         self.tmux_forget(gw, &gone);
@@ -1467,10 +1574,18 @@ impl App {
 
     /// Close Session on a tmux pane: tmux kills it and its layout change removes it.
     pub(super) fn tmux_kill_pane(&mut self, pane: PaneId) -> bool {
-        let Some((gw, p, _)) = self.tmux_of(pane) else { return false };
+        let own_tmux = self.panes.get(&pane).and_then(|p| p.tmux_io()).map(|io| (io.gateway, io.pane));
+        let Some((gw, tpane)) = crate::close_prompt::tmux_pane_closed_by_closing(
+            own_tmux,
+            None,
+            &|g| self.tmux.contains_key(&g),
+        ) else {
+            return false;
+        };
         let Some(t) = self.tmux.get_mut(&gw) else { return false };
+        t.killing_panes.insert(tpane);
         let flags = crate::tmux_gateway::Flags { tolerate: true, laggy: true, ..Default::default() };
-        t.gw.send(&crate::tmux_edits::kill_pane(p), None, flags);
+        t.gw.send(&crate::tmux_edits::kill_pane(tpane), None, flags);
         self.tmux_flush(gw);
         true
     }

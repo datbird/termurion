@@ -113,7 +113,12 @@ impl App {
         use crate::close_rules::{self, Kind};
         let tab_of = |id: PaneId| self.tabs.iter().position(|t| t.has_pane(id));
         let what = match what {
-            Closing::Session(id) if tab_of(id).is_some_and(|i| self.tabs[i].pane_count() == 1) => Closing::Tab(tab_of(id).unwrap_or(0)),
+            Closing::Session(id)
+                if tab_of(id).is_some_and(|i| self.tabs[i].pane_count() == 1)
+                    && !self.workgroup_of(id).is_some_and(|i| i.tmux_gateway.is_some()) =>
+            {
+                Closing::Tab(tab_of(id).unwrap_or(0))
+            }
             w => w,
         };
         // A pinned tab always asks, and a window names each of its pinned tabs
