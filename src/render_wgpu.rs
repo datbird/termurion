@@ -384,6 +384,7 @@ impl WgpuDraw {
         self.text.prepare(device, queue, Some(&mut self.uploads), &list.glyphs);
         let (width, height) = list.size;
         self.viewport.update(queue, Resolution { width, height });
+        self.viewport.update_hdr(queue, list.hdr.headroom, list.hdr.output_p3);
 
         // Background images and inline images share one texture cache.
         self.images.prepare(device, queue, list.backdrop.iter().chain(&list.picture));

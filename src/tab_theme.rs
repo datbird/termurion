@@ -261,6 +261,15 @@ pub struct TabPalette {
     pub colored_outline: f32,
     /// `ColoredUnselectedTabTextProminence`.
     pub colored_text_prominence: f32,
+    /// `AllowHDR` on a wide window: the linear brightness of the selected tab outline's white
+    /// (the surface's headroom). None draws it plain white.
+    pub hdr_white: Option<f32>,
+}
+
+/// The brightness `AllowHDR` gives the selected tab's outline: the surface's headroom (capped
+/// like the cursor), only when the setting is on and the surface has headroom above 1.
+pub fn hdr_outline_white(allow_hdr: bool, headroom: f32) -> Option<f32> {
+    (allow_hdr && headroom > 1.0).then(|| headroom.min(crate::hdr::CURSOR_MAX))
 }
 
 /// What a palette depends on.
@@ -347,7 +356,7 @@ fn grey(w: f32) -> Rgb {
 }
 
 const BLACK: Rgb = rgb(0, 0, 0);
-const WHITE: Rgb = rgb(255, 255, 255);
+pub const WHITE: Rgb = rgb(255, 255, 255);
 
 /// The palette a style draws with (`PSMYosemiteTabStyle` and its Dark, Light High Contrast and
 /// Dark High Contrast subclasses). Automatic, Minimal and Compact draw as the style they
@@ -381,6 +390,7 @@ pub fn palette(style: TabStyle, i: &Inputs) -> TabPalette {
                 minimal: None,
                 colored_outline: i.colored_outline,
                 colored_text_prominence: i.colored_text_prominence,
+                hdr_white: None,
             }
         }
         _ => {
@@ -406,6 +416,7 @@ pub fn palette(style: TabStyle, i: &Inputs) -> TabPalette {
                 minimal: None,
                 colored_outline: i.colored_outline,
                 colored_text_prominence: i.colored_text_prominence,
+                hdr_white: None,
             }
         }
     };

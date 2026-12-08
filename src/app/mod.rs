@@ -157,6 +157,7 @@ mod tab_groups_ui;
 mod undo_ui;
 mod arrange_ui;
 mod restore_ui;
+mod hdr_ui;
 mod hotkey_ui;
 mod session_hotkey_ui;
 mod broadcast_ui;
@@ -443,6 +444,8 @@ struct Gpu {
     painted_at: u64,
     /// The refresh rate of the monitor the window is on (`display_hz`), None when the OS does not say.
     display_hz: Option<f64>,
+    /// What the window's surface is (SDR or wide) and what its display can do (`hdr_ui`).
+    hdr: hdr_ui::HdrWin,
     // Dropped last, after the surface.
     window: Arc<Window>,
 }
@@ -4826,6 +4829,7 @@ impl App {
         };
         let mut pal = crate::tab_theme::palette(self.tab_style(), &inputs);
         pal.attached = crate::tab_theme::attached(self.tab_style(), self.tab_position() == TabPosition::Top);
+        pal.hdr_white = crate::tab_theme::hdr_outline_white(self.globals.bool("AllowHDR"), self.frame_hdr().headroom);
         pal
     }
 
@@ -5515,7 +5519,7 @@ impl App {
     fn install_pane(&mut self, id: PaneId, mut pane: Pane, p: &Profile, relaunch: bool) {
         // Event triggers wait until the pane is whole (iTerm2 1e66fea95).
         pane.own_mut().hold_firing();
-        pane.restyle(Palette::from_profile(p, self.dark()), Look::from_profile(p));
+        pane.restyle(self.palette_for(p), Look::from_profile(p));
         pane.set_bidi_rules(crate::bidi::Rules::from_globals(&self.globals));
         pane.set_copy_options(crate::seltext::Options::from_globals(&self.globals));
         screen_follows_profile(&mut *pane.screen(), p);
@@ -5960,12 +5964,13 @@ impl App {
         self.store.merge_sessions();
         self.tools_changed();
         let dark = self.dark();
+        let encoding = self.palette_encoding();
         let bidi = crate::bidi::Rules::from_globals(&self.globals);
         let copy = crate::seltext::Options::from_globals(&self.globals);
         let mut dark_reports = Vec::new();
         for (&id, pane) in self.panes.iter_mut() {
             let p = self.store.get(&pane.profile).unwrap_or_else(|| self.store.default_profile());
-            let report = pane.restyle_report(Palette::from_profile(p, dark), Look::from_profile(p));
+            let report = pane.restyle_report(Palette::from_profile_encoded(p, dark, encoding), Look::from_profile(p));
             if !report.is_empty() {
                 dark_reports.push((id, report));
             }
@@ -8030,7 +8035,8 @@ impl App {
         let cell = self.cell();
         let draw = self.draw_prefs();
         let palette_bg = self.panes.values().next().map_or_else(|| crate::palette::Palette::default().bg, |p| p.screen().palette.bg);
-        let mut frame = Frame { clear: rgba(palette_bg, 1.0), gap_underlines: !draw.solid_underlines, ..Default::default() };
+        let hdr = self.frame_hdr();
+        let mut frame = Frame { clear: scene::pane_rgba(self.palette_encoding(), palette_bg, 1.0), gap_underlines: !draw.solid_underlines, hdr, ..Default::default() };
         // Only a window made for alpha draws see-through; its panes' alphas come from their profiles.
         let alphas = self.tabs.get(self.active).map(|t| self.pane_alphas(t)).unwrap_or_default();
         let see_through = self.see_through_with(&alphas);
@@ -8205,6 +8211,7 @@ impl App {
                 let cell = self.pane_cell(id);
                 let face = self.pane_faces.face(id).unwrap_or(crate::render::DEFAULT_FACE);
                 let mut draw = self.draw_prefs_for(face);
+                draw.hdr = self.pane_hdr_for(id);
                 let receives = self.broadcast.receives(bview, id);
                 let sends = self.broadcast.sends(bview, id);
                 if let Some(b) = backgrounds.iter().find(|b| b.pane == id) {
@@ -8267,10 +8274,10 @@ impl App {
                         if see_through {
                             scene::margin_fill_alpha(&mut frame, outer, grid, cell.1, &fill, bg, bg_alpha, opaque_colors, has_image);
                         } else {
-                            scene::margin_fill(&mut frame, outer, grid, cell.1, &fill, has_image.then_some(bg));
+                            scene::margin_fill_in(&mut frame, outer, grid, cell.1, &fill, has_image.then_some(bg), s.palette.encoding);
                         }
                         if let Some(column) = stamp.filter(|_| !has_image) {
-                            let color = if see_through { crate::transparency::premultiplied([bg.r, bg.g, bg.b], bg_alpha) } else { scene::rgba(bg, 1.0) };
+                            let color = if see_through { crate::transparency::premultiplied([bg.r, bg.g, bg.b], bg_alpha) } else { scene::pane_rgba(s.palette.encoding, bg, 1.0) };
                             if see_through || color != frame.clear {
                                 frame.quads.push(scene::Quad { rect: column, color });
                             }
@@ -10375,7 +10382,7 @@ fn init_gpu_on(window: Arc<Window>, display: &winit::event_loop::OwnedDisplayHan
         crate::host_base::log(&format!("renderer: {:?} on {} ({})", info.backend, info.name, gpu_pick::why(power_preference, &facts, &gpu_pick::Facts::of(&info))));
     });
     let win = WgpuWindow::open(window.clone(), surface, &handles, &handles, false, &first_font(), FONT_PX * window.scale_factor() as f32)?;
-    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), window })
+    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), hdr: Default::default(), window })
 }
 
 /// The first terminal window on the native Metal backend: a new device for the GPU preference.
@@ -10391,7 +10398,7 @@ fn init_metal(window: Arc<Window>, power_preference: gpu_pick::PowerPreference) 
     static LOGGED: std::sync::Once = std::sync::Once::new();
     LOGGED.call_once(|| crate::host_base::log(&format!("renderer: native Metal on {} ({})", chosen.name, gpu_pick::why(power_preference, &facts, &chosen))));
     let win = crate::metal_backend::MetalWindow::open(window.clone(), &shared, &first_font(), FONT_PX * window.scale_factor() as f32)?;
-    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), window })
+    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), hdr: Default::default(), window })
 }
 
 /// The refresh rate of the monitor `window` is on, in Hz; None when the OS does not report it.

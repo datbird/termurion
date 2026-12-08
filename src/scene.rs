@@ -21,7 +21,7 @@ pub struct Quad {
     pub color: [f32; 4],
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Span {
     pub text: String,
     pub color: Rgb,
@@ -53,6 +53,34 @@ pub struct Span {
     /// (`render::Face::table`); 0 draws in the face's own fonts. `pane_with` sets it; spans of
     /// different entries never merge, and a tabled span's text is the code points to draw.
     pub font: u16,
+    /// The span's glyphs take the row's HDR gain (`hdr::text_gain` above 1, over a dark cell
+    /// background). `pane_with` sets it; spans that differ in it never merge.
+    pub hdr: bool,
+}
+
+/// What `derive(Debug)` prints for the fields before `hdr`, then `hdr` only when set: the golden
+/// fixtures print frames, and an SDR frame prints as it always did.
+impl std::fmt::Debug for Span {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("Span");
+        d.field("text", &self.text)
+            .field("color", &self.color)
+            .field("bold", &self.bold)
+            .field("italic", &self.italic)
+            .field("alt_font", &self.alt_font)
+            .field("icon", &self.icon)
+            .field("prose", &self.prose)
+            .field("badge", &self.badge)
+            .field("toolbelt", &self.toolbelt)
+            .field("fake_bold", &self.fake_bold)
+            .field("ligatures", &self.ligatures)
+            .field("mask", &self.mask)
+            .field("font", &self.font);
+        if self.hdr {
+            d.field("hdr", &self.hdr);
+        }
+        d.finish()
+    }
 }
 
 /// A row's spans, shared: the row cache, the frame and the renderer's shape key hold one
@@ -104,7 +132,7 @@ impl FromIterator<Span> for Spans {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct TextRow {
     pub x: f32,
     pub y: f32,
@@ -115,6 +143,22 @@ pub struct TextRow {
     /// The renderer's face the row is shaped and sized with (`render::Renderer::face`): a pane's
     /// rows carry their profile's face, every other row the default one.
     pub face: u16,
+    /// The brightness multiplier of the row's HDR glyphs (`Span::hdr`); 1.0 draws as before.
+    pub gain: f32,
+    /// `glyphon::ROW_P3_ENCODED` when the row's colors are Display P3 values; 0 otherwise.
+    pub flags: u32,
+}
+
+/// `derive(Debug)`'s text, with `gain` and `flags` only when they are not the defaults.
+impl std::fmt::Debug for TextRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut d = f.debug_struct("TextRow");
+        d.field("x", &self.x).field("y", &self.y).field("spans", &self.spans).field("clip", &self.clip).field("scale", &self.scale).field("face", &self.face);
+        if self.gain != 1.0 || self.flags != 0 {
+            d.field("gain", &self.gain).field("flags", &self.flags);
+        }
+        d.finish()
+    }
 }
 
 /// A piece of an inline image: where it goes, which part of the picture (u0, v0, u1, v1),
@@ -179,6 +223,9 @@ pub struct Frame {
     pub fade: f32,
     /// What render plugins read: the focused pane's cursor and colors (else the first pane's).
     pub fx: Option<FxPane>,
+    /// What the window's surface allows: HDR headroom and Display P3 output. The default is an
+    /// SDR sRGB surface.
+    pub hdr: crate::hdr::FrameHdr,
     /// Panes whose rows are built after the parse thread is let go (`Frame::defer`).
     pub(crate) pending: frame_copy::Pending,
 }
@@ -186,9 +233,9 @@ pub struct Frame {
 /// Every field but `pending`, as `derive(Debug)` prints them (the baselines are this text).
 impl std::fmt::Debug for Frame {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Frame { clear, backgrounds, quads, images, rows, glyphs, overlay, underlines, strikes, gap_underlines, popups, scrollbars, face_heights, fade, fx, pending: _ } = self;
-        f.debug_struct("Frame")
-            .field("clear", clear)
+        let Frame { clear, backgrounds, quads, images, rows, glyphs, overlay, underlines, strikes, gap_underlines, popups, scrollbars, face_heights, fade, fx, hdr, pending: _ } = self;
+        let mut d = f.debug_struct("Frame");
+        d.field("clear", clear)
             .field("backgrounds", backgrounds)
             .field("quads", quads)
             .field("images", images)
@@ -202,8 +249,11 @@ impl std::fmt::Debug for Frame {
             .field("scrollbars", scrollbars)
             .field("face_heights", face_heights)
             .field("fade", fade)
-            .field("fx", fx)
-            .finish()
+            .field("fx", fx);
+        if *hdr != crate::hdr::FrameHdr::default() {
+            d.field("hdr", hdr);
+        }
+        d.finish()
     }
 }
 
@@ -288,6 +338,7 @@ impl Default for Frame {
             face_heights: Vec::new(),
             fade: 1.0,
             fx: None,
+            hdr: Default::default(),
             pending: Default::default(),
         }
     }
@@ -629,12 +680,17 @@ fn margin_strips(outer: Rect, inner: Rect, cell_h: f32, fill: &crate::margins::F
 /// pane's margins (the alternate screen's colors included). A strip the window's clear color
 /// already shows is not drawn.
 pub fn margin_fill(frame: &mut Frame, outer: Rect, inner: Rect, cell_h: f32, fill: &crate::margins::Fill, image_bg: Option<Rgb>) {
+    margin_fill_in(frame, outer, inner, cell_h, fill, image_bg, crate::palette::Encoding::Srgb);
+}
+
+/// `margin_fill` for a pane whose palette is in `encoding`.
+pub fn margin_fill_in(frame: &mut Frame, outer: Rect, inner: Rect, cell_h: f32, fill: &crate::margins::Fill, image_bg: Option<Rgb>, encoding: crate::palette::Encoding) {
     for (rect, color) in margin_strips(outer, inner, cell_h, fill) {
         // A pane with a background image: its veil already shows the pane's color here.
         if image_bg == Some(color) {
             continue;
         }
-        let color = rgba(color, 1.0);
+        let color = pane_rgba(encoding, color, 1.0);
         if color != frame.clear {
             frame.quads.push(Quad { rect, color });
         }
@@ -651,6 +707,19 @@ pub fn margin_fill_alpha(frame: &mut Frame, outer: Rect, inner: Rect, cell_h: f3
         }
         let a = if opaque_colors && color != pane_bg { 1.0 } else { alpha };
         frame.quads.push(Quad { rect, color: crate::transparency::premultiplied([color.r, color.g, color.b], a) });
+    }
+}
+
+/// `rgba` for a color of a pane's palette: a Display P3 palette's 8-bit values become linear
+/// sRGB (outside 0 to 1 for a color beyond the sRGB gamut), the form every quad is in.
+pub fn pane_rgba(encoding: crate::palette::Encoding, c: Rgb, a: f32) -> [f32; 4] {
+    match encoding {
+        crate::palette::Encoding::Srgb => rgba(c, a),
+        crate::palette::Encoding::DisplayP3 => {
+            let (r, g, b) = (srgb_to_linear(c.r), srgb_to_linear(c.g), srgb_to_linear(c.b));
+            // Linear Display P3 to linear sRGB (`import::p3_to_srgb_extended`'s matrix).
+            [1.2249401 * r - 0.2249404 * g, -0.0420569 * r + 1.0420571 * g, -0.0196376 * r - 0.0786361 * g + 1.0982735 * b, a]
+        }
     }
 }
 
@@ -711,11 +780,14 @@ pub struct DrawPrefs {
     pub fx_find: Option<std::sync::Arc<FxRules>>,
     /// `RedrawOnlyChangedRows`: rebuild only the rows that changed since the last frame.
     pub reuse_rows: bool,
+    /// The pane's HDR text and cursor settings against the window's headroom. Off (the default)
+    /// draws a pane exactly as an SDR window does.
+    pub hdr: crate::hdr::PaneHdr,
 }
 
 impl Default for DrawPrefs {
     fn default() -> Self {
-        DrawPrefs { underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false }
+        DrawPrefs { underline_hyperlinks: true, solid_underlines: false, metrics: crate::underline::Metrics { underline_offset: 0.0, thickness: 0.0, x_height: 0.0, baseline: 0.0 }, scale: 1.0, ligatures: STOCK_LIGATURES, alt_level: 2, masks: crate::fonts::MaskRules::STOCK, custom_boxes: true, powerline: false, powerline_extended: true, powerline_wide: true, table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: false, hdr: crate::hdr::PaneHdr::default() }
     }
 }
 
@@ -726,7 +798,7 @@ impl DrawPrefs {
     /// The prefs the live frame and a screenshot both draw with: the two Advanced switches from
     /// `globals`, the renderer's face metrics and the window's scale.
     pub fn from_globals(globals: &crate::globals::Globals, metrics: crate::underline::Metrics, scale: f32) -> DrawPrefs {
-        DrawPrefs { underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows") }
+        DrawPrefs { underline_hyperlinks: globals.bool("UnderlineHyperlinks"), solid_underlines: globals.bool("SolidUnderlines"), metrics, scale, ligatures: crate::fonts::LigatureRules { prefer_speed: globals.bool("PreferSpeedToFullLigatureSupport"), ..STOCK_LIGATURES }, alt_level: STOCK_LIGATURES.level, masks: crate::fonts::MaskRules { retina: scale >= 2.0, force_aa_on_retina: globals.bool("ForceAntialiasingOnRetina"), ..crate::fonts::MaskRules::STOCK }, custom_boxes: !globals.bool("DisableCustomBoxDrawing"), powerline: false, powerline_extended: globals.bool("SupportPowerlineExtendedSymbols"), powerline_wide: globals.bool("MakeSomePowerlineSymbolsWide"), table: None, fx_cursor: None, monospace: true, fx_rules: None, fx_find: None, reuse_rows: globals.bool("RedrawOnlyChangedRows"), hdr: crate::hdr::PaneHdr::default() }
     }
 
     /// The metrics to draw with in a cell of height `ch`: the face's, or (none measured) an
@@ -1451,7 +1523,7 @@ pub fn find_bar(frame: &mut Frame, bar: &FindBar, pane: Rect, cell: (f32, f32)) 
         bar.query.chars().skip(n.saturating_sub(FIELD - 1)).collect()
     };
     let field = format!("{shown}_");
-    let span = |text: String, color: Rgb| Span { text, color, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: String, color: Rgb| Span { text, color, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     let y = r.y + 4.0;
     let query_color = if bar.error { FIND_ERROR } else { TAB_TEXT };
     frame.rows.push(TextRow {
@@ -1461,13 +1533,15 @@ pub fn find_bar(frame: &mut Frame, bar: &FindBar, pane: Rect, cell: (f32, f32)) 
         clip: r,
         scale: 1.0,
         face: crate::render::DEFAULT_FACE,
+        gain: 1.0,
+        flags: 0,
     });
     if let Some(notice) = bar.notice {
-        frame.rows.push(TextRow { x: r.x + cw, y: y + ch, spans: vec![span(notice.to_string(), TAB_TEXT_DIM)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + cw, y: y + ch, spans: vec![span(notice.to_string(), TAB_TEXT_DIM)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     let mode_x = r.x + (1 + FIELD + 2 + bar.count.chars().count() + 2) as f32 * cw;
     let mode_rect = Rect { x: mode_x, y: r.y, w: mode.chars().count() as f32 * cw, h: r.h };
-    frame.rows.push(TextRow { x: mode_x, y, spans: vec![span(mode, TAB_TEXT_DIM)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: mode_x, y, spans: vec![span(mode, TAB_TEXT_DIM)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     mode_rect
 }
 
@@ -1497,22 +1571,22 @@ pub fn find_bar_old(frame: &mut Frame, bar: &FindBar, pane: Rect, cell: (f32, f3
     if let Some(p) = bar.progress {
         frame.quads.push(Quad { rect: Rect { x: r.x, y: r.y + r.h - 2.0, w: (r.w * p.clamp(0.0, 1.0)).max(0.0), h: 2.0 }, color: rgba(bar.selection, 1.0) });
     }
-    let span = |text: String, color: Rgb| Span { text, color, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: String, color: Rgb| Span { text, color, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     let color = if bar.error { FIND_ERROR } else { TAB_TEXT };
     let room = ((field.w - cell.0 * 2.0) / cell.0).max(1.0) as usize;
     let n = bar.query.chars().count();
     let shown: String = bar.query.chars().skip(n.saturating_sub(room.saturating_sub(1))).collect();
     let text_y = |b: Rect| b.y + ((b.h - cell.1) / 2.0).max(0.0);
-    frame.rows.push(TextRow { x: field.x + cell.0, y: text_y(field), spans: vec![span(format!("{shown}_"), color)].into(), clip: field, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: field.x + cell.0, y: text_y(field), spans: vec![span(format!("{shown}_"), color)].into(), clip: field, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     let arrows = at(l.arrows);
     let (a, b) = crate::dropdown_views::ARROW_SEGMENTS;
     let (a, b) = (a * scale, b * scale);
     let previous = Rect { x: arrows.x, y: arrows.y, w: a, h: arrows.h };
     let next = Rect { x: arrows.x + a, y: arrows.y, w: b, h: arrows.h };
-    frame.rows.push(TextRow { x: previous.x + (a - cell.0) / 2.0, y: text_y(arrows), spans: vec![span("<".into(), TAB_TEXT)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
-    frame.rows.push(TextRow { x: next.x + (b - cell.0) / 2.0, y: text_y(arrows), spans: vec![span(">".into(), TAB_TEXT)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: previous.x + (a - cell.0) / 2.0, y: text_y(arrows), spans: vec![span("<".into(), TAB_TEXT)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
+    frame.rows.push(TextRow { x: next.x + (b - cell.0) / 2.0, y: text_y(arrows), spans: vec![span(">".into(), TAB_TEXT)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     let close = at(l.close);
-    frame.rows.push(TextRow { x: close.x + (close.w - cell.0) / 2.0, y: text_y(close), spans: vec![span("x".into(), TAB_TEXT_DIM)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: close.x + (close.w - cell.0) / 2.0, y: text_y(close), spans: vec![span("x".into(), TAB_TEXT_DIM)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     OldFind { mode: Rect { x: field.x, y: field.y, w: (cell.0 * 2.0).min(field.w), h: field.h }, previous, next, close }
 }
 
@@ -1569,11 +1643,11 @@ pub fn paste_view(frame: &mut Frame, pane: Rect, cell: (f32, f32), scale: f32, o
     quad(frame, r, rgba(FIND_BAR, alpha));
     cut_rows_from(frame, r, cell.1);
     let text_color = |c: Rgb| blend(under, c, alpha);
-    let span = |text: String, color: Rgb| Span { text, color: text_color(color), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: String, color: Rgb| Span { text, color: text_color(color), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     let text_y = |b: Rect| b.y + ((b.h - cell.1) / 2.0).max(0.0);
-    let text_at = |frame: &mut Frame, b: Rect, text: &str, color: Rgb, clip: Rect| frame.rows.push(TextRow { x: b.x + ((b.w - text.chars().count() as f32 * cell.0) / 2.0).max(0.0), y: text_y(b), spans: vec![span(text.to_string(), color)].into(), clip: clip_of(clip), scale: 1.0, face: crate::render::DEFAULT_FACE });
+    let text_at = |frame: &mut Frame, b: Rect, text: &str, color: Rgb, clip: Rect| frame.rows.push(TextRow { x: b.x + ((b.w - text.chars().count() as f32 * cell.0) / 2.0).max(0.0), y: text_y(b), spans: vec![span(text.to_string(), color)].into(), clip: clip_of(clip), scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     let lab = at(l.label);
-    frame.rows.push(TextRow { x: lab.x, y: text_y(lab), spans: vec![span(label.to_string(), TAB_TEXT)].into(), clip: clip_of(lab), scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: lab.x, y: text_y(lab), spans: vec![span(label.to_string(), TAB_TEXT)].into(), clip: clip_of(lab), scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     let bar = at(l.bar);
     let mut bar_w = bar.w;
     let cancel = at(l.cancel);
@@ -1604,7 +1678,7 @@ pub fn paste_view(frame: &mut Frame, pane: Rect, cell: (f32, f32), scale: f32, o
 pub fn paste_hint(frame: &mut Frame, target: Rect, bounds: Rect, cell: (f32, f32), scale: f32, look: crate::paste_view::HintLook, under: Rgb) -> Rect {
     use crate::paste_view as pv;
     let a = look.alpha.clamp(0.0, 1.0);
-    let span = |text: String| Span { text, color: blend(under, TAB_TEXT, a), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: String| Span { text, color: blend(under, TAB_TEXT, a), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     let cols = (((pv::HINT_MAX_WIDTH - 2.0 * pv::PADDING_H) * scale) / cell.0).floor().max(8.0) as usize;
     let lines = wrap_words(pv::QUEUED_HINT, cols);
     let text_w = lines.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32 * cell.0;
@@ -1640,7 +1714,7 @@ pub fn paste_hint(frame: &mut Frame, target: Rect, bounds: Rect, cell: (f32, f32
         frame.quads.push(Quad { rect: Rect { x: tip_x - half, y: sy, w: 2.0 * half, h: sh }, color: fill });
     }
     for (i, line) in lines.into_iter().enumerate() {
-        frame.rows.push(TextRow { x: body.x + pad_h, y: body.y + pad_v + i as f32 * cell.1, spans: vec![span(line)].into(), clip: body, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: body.x + pad_h, y: body.y + pad_v + i as f32 * cell.1, spans: vec![span(line)].into(), clip: body, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     Rect { x, y, w, h }
 }
@@ -1685,7 +1759,7 @@ pub fn timestamps(frame: &mut Frame, labels: &[(usize, String)], rect: Rect, cel
     frame.settle();
     let (cw, ch) = cell;
     let (fg, bg) = colors;
-    let span = |text: &str| Span { text: text.to_string(), color: fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: &str| Span { text: text.to_string(), color: fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     // The pane's text on a row, and its underlines and strikes, stop where its label's block starts.
     let clip_text = |frame: &mut Frame, y: f32, x: f32| {
         for r in frame.rows.iter_mut().filter(|r| r.y == y && r.clip.x + r.clip.w > x) {
@@ -1716,7 +1790,7 @@ pub fn timestamps(frame: &mut Frame, labels: &[(usize, String)], rect: Rect, cel
                 }
                 continue;
             }
-            frame.rows.push(TextRow { x, y, spans: vec![span(text)].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: vec![span(text)].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         return;
     }
@@ -1727,7 +1801,7 @@ pub fn timestamps(frame: &mut Frame, labels: &[(usize, String)], rect: Rect, cel
         let bg_rect = Rect { x: right - (n + 2.0) * cw, y, w: (n + 2.0) * cw, h: ch };
         frame.quads.push(Quad { rect: bg_rect, color: rgba(bg, 0.9) });
         clip_text(frame, y, bg_rect.x);
-        frame.rows.push(TextRow { x: right - (n + 1.0) * cw, y, spans: vec![span(text)].into(), clip: rect, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: right - (n + 1.0) * cw, y, spans: vec![span(text)].into(), clip: rect, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
 }
 
@@ -1840,6 +1914,10 @@ struct RowCtx<'a> {
     orders: &'a [Option<std::sync::Arc<crate::bidi::Order>>],
     /// The looks buffer `build_row` reuses from row to row; None allocates one per row.
     scratch: Option<&'a std::cell::RefCell<Vec<CellLook>>>,
+    /// The pane's text gain (`hdr::text_gain`): above 1 marks the spans over a dark cell.
+    text_gain: f32,
+    /// The linear brightness the cursor fills with when it draws as HDR white.
+    cursor_white: Option<f32>,
 }
 
 impl RowCtx<'_> {
@@ -2068,7 +2146,7 @@ fn row_looks(cx: &RowCtx, row: usize, frac: f32, images: &mut Vec<ImageQuad>, ho
 /// top is on (the row is built as row 0 of a pane at y `frac`) and every clip is a placeholder:
 /// `RowOut::place` sets both.
 fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
-    let RowCtx { rect, look, draw, palette, cols, block_cursor, cursor, wide_cursor, cursor_box, bg_alpha, opaque_colors, face, cell, .. } = *cx;
+    let RowCtx { rect, look, draw, palette, cols, block_cursor, cursor, wide_cursor, cursor_box, bg_alpha, opaque_colors, face, cell, text_gain, cursor_white, .. } = *cx;
     let rect = Rect { y: frac, ..rect };
     let (cw, ch) = cell;
     let mut out = RowOut::default();
@@ -2096,7 +2174,7 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
         }
         if bg != palette.bg || alpha < 1.0 {
             let r = Rect { x: rect.x + start as f32 * cw, y, w: (col - start) as f32 * cw, h: ch };
-            let color = if alpha < 1.0 { crate::transparency::premultiplied([bg.r, bg.g, bg.b], alpha) } else { rgba(bg, 1.0) };
+            let color = if alpha < 1.0 { crate::transparency::premultiplied([bg.r, bg.g, bg.b], alpha) } else { pane_rgba(palette.encoding, bg, 1.0) };
             frame.quads.push(Quad { rect: r, color });
         }
     }
@@ -2105,7 +2183,8 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
         let mut r = box_rect(&look.geometry, (rect.x, frac), cell, 0, col, wide_cursor);
         r.x += look.offset.0;
         r.y += look.offset.1;
-        frame.quads.push(Quad { rect: r, color: rgba(cursor_box, look.alpha) });
+        let color = cursor_white.map_or_else(|| pane_rgba(palette.encoding, cursor_box, look.alpha), |v| [v, v, v, look.alpha]);
+        frame.quads.push(Quad { rect: r, color });
     }
     // Text pieces. An ASCII run shares one piece. Any other character gets its own
     // piece at its cell's x, because fallback fonts (CJK, emoji) are not monospace
@@ -2116,7 +2195,7 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
                 spans.pop();
             }
             if !spans.is_empty() {
-                frame.rows.push(TextRow { x: rect.x + start as f32 * cw, y, spans: spans.into(), clip: rect, scale: 1.0, face });
+                frame.rows.push(TextRow { x: rect.x + start as f32 * cw, y, spans: spans.into(), clip: rect, scale: 1.0, face, gain: 1.0, flags: 0 });
             }
         }
     };
@@ -2160,8 +2239,10 @@ fn build_row(cx: &RowCtx, row: usize, frac: f32) -> RowOut {
         }
         let (_, spans) = piece.get_or_insert_with(|| (at, Vec::new()));
         let font = c.table.map_or(0, |t| t.0);
-        let same = |s: &Span| s.color == c.fg && s.bold == c.bold && s.italic == c.italic && s.ligatures == c.level && s.mask == c.mask && s.font == font;
-        let span = |text: String| Span { text, color: c.fg, bold: c.bold, italic: c.italic, alt_font: !ascii, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: c.bold, ligatures: c.level, mask: c.mask, font: c.table.map_or(0, |t| t.0) };
+        // The glyphs of a cell over a light background keep their plain color.
+        let hdr = text_gain > 1.0 && crate::tab_theme::perceived(c.bg) < 0.5;
+        let same = |s: &Span| s.color == c.fg && s.bold == c.bold && s.italic == c.italic && s.ligatures == c.level && s.mask == c.mask && s.font == font && s.hdr == hdr;
+        let span = |text: String| Span { text, color: c.fg, bold: c.bold, italic: c.italic, alt_font: !ascii, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: c.bold, ligatures: c.level, mask: c.mask, font: c.table.map_or(0, |t| t.0), hdr };
         if c.joins {
             // An Arabic run is one piece at its visual start, in logical order (the cells
             // read right to left on screen), so the font joins the letters: each cell goes
@@ -2703,7 +2784,17 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
     let scratch = cache.as_deref_mut().map(|c| std::cell::RefCell::new(std::mem::take(c.scratch())));
     let visual_col = |row: usize, col: usize| orders.get(row).and_then(|o| o.as_ref()).and_then(|o| o.lut.get(col)).map_or(col, |&v| v as usize);
     let split_cursor = block_cursor && (look.offset != (0.0, 0.0) || cursor_ligature);
-    let cx = RowCtx { rows: src.rows, images: src.images, kitty: src.kitty, term_selection: src.term_selection, blink_allowed: src.blink_allowed, normalization: src.normalization, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: read.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, split_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders, scratch: scratch.as_ref() };
+    // HDR (iTerm2's iTermHDRText and cursor category): only over a dark pane background, and
+    // an unfocused box cursor stays the profile's outline.
+    let bg_dark = bg_brightness < 0.5;
+    let text_gain = draw.hdr.text.map_or(1.0, |want| crate::hdr::text_gain(want, true, focused, bg_dark, draw.hdr.headroom));
+    let cursor_white = draw
+        .hdr
+        .cursor
+        .filter(|_| crate::hdr::cursor_on(true, bg_dark, draw.hdr.headroom))
+        .filter(|_| crate::hdr::cursor_forces_white(matches!(shape, CursorShape::Block | CursorShape::HollowBlock), focused))
+        .map(|want| crate::hdr::cursor_linear(want, draw.hdr.headroom));
+    let cx = RowCtx { rows: src.rows, images: src.images, kitty: src.kitty, term_selection: src.term_selection, blink_allowed: src.blink_allowed, normalization: src.normalization, rect, cell, look, draw, highlights, face, palette, history, display_offset, cols, selection: read.selection.as_ref(), extra_runs: &extra_runs, block_cursor, cursor_at, cursor, wide_cursor, split_cursor, cursor_box, cursor_text, bg_brightness, bg_alpha, opaque_colors, orders, scratch: scratch.as_ref(), text_gain, cursor_white };
     // These rows are always built: the
     // cursor's, the ones beside it when Smart Cursor Color looks at its neighbors, the ones under
     // the IME popup and any in a display order.
@@ -2765,6 +2856,16 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         }
         build_row(&cx, row, frac).place(frame, base, rect, row, &mut hovered);
     }
+    // The pane's rows carry its HDR gain and palette encoding. Built rows are shared across
+    // frames and panes, so they are set here, and only when they differ from a plain sRGB row.
+    let row_flags = if palette.encoding == crate::palette::Encoding::DisplayP3 { glyphon::ROW_P3_ENCODED } else { 0 };
+    if text_gain != 1.0 || row_flags != 0 {
+        let from = frame.at(rows_mark);
+        for r in &mut frame.rows[from..] {
+            r.gain = text_gain;
+            r.flags = row_flags;
+        }
+    }
 
     if split_cursor && let Some((cursor_row, cursor_col)) = cursor {
         let mut box_r = box_rect(&look.geometry, (rect.x, rect.y), cell, cursor_row, cursor_col, wide_cursor);
@@ -2780,10 +2881,10 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         for (p, label) in h.labels {
             let row = p.row as i32 - top;
             if row >= 0 && (row as usize) < lines {
-                let span = Span { text: label.clone(), color: LABEL_TEXT, bold: true, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+                let span = Span { text: label.clone(), color: LABEL_TEXT, bold: true, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
                 // The tag sits at the leftmost of the cells it covers, where the row draws them.
                 let col = visual_start(orders.get(row as usize).and_then(|o| o.as_deref()), p.col, label.chars().count());
-                frame.rows.push(TextRow { x: rect.x + col as f32 * cw, y: rect.y + row as f32 * ch, spans: vec![span].into(), clip: rect, scale: 1.0, face });
+                frame.rows.push(TextRow { x: rect.x + col as f32 * cw, y: rect.y + row as f32 * ch, spans: vec![span].into(), clip: rect, scale: 1.0, face, gain: 1.0, flags: 0 });
             }
         }
     }
@@ -2823,8 +2924,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                 let y = rect.y + row as f32 * ch;
                 let r = Rect { x, y, w: (shown.chars().count() as f32 + 1.0) * cw, h: ch };
                 frame.quads.push(Quad { rect: r, color: rgba(NOTE_BG, 1.0) });
-                let span = Span { text: shown, color: rgb(0, 0, 0), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-                frame.rows.push(TextRow { x: x + cw * 0.5, y, spans: vec![span].into(), clip: rect, scale: 1.0, face });
+                let span = Span { text: shown, color: rgb(0, 0, 0), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+                frame.rows.push(TextRow { x: x + cw * 0.5, y, spans: vec![span].into(), clip: rect, scale: 1.0, face, gain: 1.0, flags: 0 });
             }
         }
     }
@@ -2852,8 +2953,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         let r = Rect { x: rect.x + col as f32 * cw, y: rect.y + row as f32 * ch, w: cw, h: ch };
         let bg = { let mut v = Vec::new(); row_looks(&cx, row, 0.0, &mut Vec::new(), &mut Vec::new(), &mut v); v }.get(col).map_or(palette.bg, |c| c.bg);
         let scale = (cw * 1.2 / ch.max(1.0)).min(1.0);
-        let span = Span { text: crate::pwm_prompt::KEY_GLYPH.to_string(), color: match_text(bg), bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        frame.rows.push(TextRow { x: r.x, y: r.y + (ch - ch * scale) / 2.0, spans: vec![span].into(), clip: r, scale, face });
+        let span = Span { text: crate::pwm_prompt::KEY_GLYPH.to_string(), color: match_text(bg), bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        frame.rows.push(TextRow { x: r.x, y: r.y + (ch - ch * scale) / 2.0, spans: vec![span].into(), clip: r, scale, face, gain: 1.0, flags: 0 });
     } else if let Some((row, col)) = cursor {
         let origin = (rect.x, rect.y);
         let r = box_rect(&look.geometry, origin, cell, row, col, wide_cursor);
@@ -2861,7 +2962,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
         // A sliding bar or underline is drawn at its slid place, with its shadow and outline.
         solid.x += look.offset.0;
         solid.y += look.offset.1;
-        let color = rgba(palette.cursor, look.alpha);
+        let color = cursor_white.map_or_else(|| pane_rgba(palette.encoding, palette.cursor, look.alpha), |v| [v, v, v, look.alpha]);
         match shape {
             CursorShape::Beam | CursorShape::Underline => {
                 frame.overlay.push(Quad { rect: solid, color });
@@ -2888,7 +2989,7 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
                     Rect { w: 1.0, ..r },
                     Rect { x: r.x + r.w - 1.0, w: 1.0, ..r },
                 ] {
-                    frame.overlay.push(Quad { rect: edge, color: rgba(palette.cursor, 1.0) });
+                    frame.overlay.push(Quad { rect: edge, color: cursor_white.map_or_else(|| pane_rgba(palette.encoding, palette.cursor, 1.0), |v| [v, v, v, 1.0]) });
                 }
             }
             _ => {}
@@ -2914,8 +3015,8 @@ fn build_pane(frame: &mut Frame, src: &Src, read: &PaneRead, orders: &[Option<st
             let r = Rect { x: rect.x + col as f32 * cw, y: rect.y + piece.row as f32 * ch, w: piece.cells as f32 * cw, h: ch };
             cut_out(frame, r, ch);
             frame.popups.push(Quad { rect: r, color: rgba(palette.bg, 1.0) });
-            let span = Span { text: piece.text.clone(), color: palette.fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            frame.rows.push(TextRow { x: r.x, y: r.y, spans: vec![span].into(), clip: Rect { w: rect.x + rect.w - r.x, ..r }, scale: 1.0, face });
+            let span = Span { text: piece.text.clone(), color: palette.fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            frame.rows.push(TextRow { x: r.x, y: r.y, spans: vec![span].into(), clip: Rect { w: rect.x + rect.w - r.x, ..r }, scale: 1.0, face, gain: 1.0, flags: 0 });
             let line = look.geometry.scale.max(1.0).round();
             frame.overlay.push(Quad { rect: Rect { y: r.y + ch - line, h: line, ..r }, color: rgba(palette.fg, 1.0) });
         }
@@ -3267,16 +3368,16 @@ pub fn doc_lines(frame: &mut Frame, origin: (f32, f32), lines: &[crate::porthole
         }
         if l.positioned {
             for (r, (sx, _)) in l.runs.iter().zip(&l.spans) {
-                let span = Span { text: r.text.clone(), color: r.color, bold: r.bold, italic: r.italic, alt_font: false, icon: false, prose: r.face == crate::porthole::render::Face::Prose, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-                frame.rows.push(TextRow { x: ox + l.x + sx, y, spans: vec![span].into(), clip: area, scale: l.scale, face: crate::render::DEFAULT_FACE });
+                let span = Span { text: r.text.clone(), color: r.color, bold: r.bold, italic: r.italic, alt_font: false, icon: false, prose: r.face == crate::porthole::render::Face::Prose, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+                frame.rows.push(TextRow { x: ox + l.x + sx, y, spans: vec![span].into(), clip: area, scale: l.scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
         } else {
             let spans = l
                 .runs
                 .iter()
-                .map(|r| Span { text: r.text.clone(), color: r.color, bold: r.bold, italic: r.italic, alt_font: false, icon: false, prose: r.face == crate::porthole::render::Face::Prose, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 })
+                .map(|r| Span { text: r.text.clone(), color: r.color, bold: r.bold, italic: r.italic, alt_font: false, icon: false, prose: r.face == crate::porthole::render::Face::Prose, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false })
                 .collect();
-            frame.rows.push(TextRow { x: ox + l.x, y, spans, clip: area, scale: l.scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: ox + l.x, y, spans, clip: area, scale: l.scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
 }
@@ -3301,17 +3402,17 @@ pub fn porthole(frame: &mut Frame, rect: Rect, clip: Rect, lines: &[crate::porth
     let language = Rect { x: close.x - 4.0 - lw, y: close.y, w: lw, h: s };
     let ww = 8.0 * cell.0;
     let wide = Rect { x: language.x - 2.0 - ww, y: close.y, w: ww, h: s };
-    let text = |t: String, color: Rgb, icon: bool| Span { text: t, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let text = |t: String, color: Rgb, icon: bool| Span { text: t, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     if let Some(c) = cut(close, clip) {
-        frame.rows.push(TextRow { x: close.x + (s - cell.0) / 2.0, y: close.y, spans: vec![text("\u{E711}".into(), blend(bg, fg, 0.5), true)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: close.x + (s - cell.0) / 2.0, y: close.y, spans: vec![text("\u{E711}".into(), blend(bg, fg, 0.5), true)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some(c) = cut(language, clip) {
         frame.quads.push(Quad { rect: c, color: rgba(blend(back, fg, 0.12), 1.0) });
-        frame.rows.push(TextRow { x: language.x + cell.0, y: language.y, spans: vec![text(chrome.language.to_string(), fg, false)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: language.x + cell.0, y: language.y, spans: vec![text(chrome.language.to_string(), fg, false)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some(c) = cut(wide, clip) {
         let label = if chrome.wide { "[x] Wide" } else { "[ ] Wide" };
-        frame.rows.push(TextRow { x: wide.x, y: wide.y, spans: vec![text(label.into(), fg, false)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: wide.x, y: wide.y, spans: vec![text(label.into(), fg, false)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     let inner = Rect { x: rect.x + 4.0, y: rect.y + 4.0 + s, w: rect.w - 8.0, h: rect.h - 8.0 - s };
     let Some(area) = cut(inner, clip) else { return PortholeControls { close, language, wide } };
@@ -3331,8 +3432,8 @@ pub fn badge(frame: &mut Frame, pane: Rect, l: &crate::badge::BadgeLayout, color
         for (i, (text, w)) in l.lines.iter().zip(&l.widths).enumerate() {
             let x = pane.x + l.rect.x + l.rect.w - w + dx;
             let y = pane.y + l.rect.y + i as f32 * line_h + dy;
-            let span = Span { text: text.clone(), color: c, bold: true, italic: false, alt_font: false, icon: false, prose: false, badge: true, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: pane, scale, face: crate::render::DEFAULT_FACE });
+            let span = Span { text: text.clone(), color: c, bold: true, italic: false, alt_font: false, icon: false, prose: false, badge: true, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: pane, scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
 }
@@ -3399,8 +3500,8 @@ pub fn inline_buttons(frame: &mut Frame, buttons: &[(Rect, ButtonFace, bool)], b
             }
             ButtonFace::Icon(c) => {
                 frame.quads.push(Quad { rect: *r, color: rgba(mix(0.15 * a), 1.0) });
-                let span = Span { text: c.to_string(), color: mix(a), bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-                frame.rows.push(TextRow { x: r.x + r.w / 4.0, y: r.y, spans: vec![span].into(), clip: *r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+                let span = Span { text: c.to_string(), color: mix(a), bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+                frame.rows.push(TextRow { x: r.x + r.w / 4.0, y: r.y, spans: vec![span].into(), clip: *r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
         }
     }
@@ -3852,8 +3953,8 @@ pub fn top_right_indicators(frame: &mut Frame, pane: Rect, glyphs: &[char], colo
     let mut hits = Vec::new();
     for (i, g) in glyphs.iter().enumerate() {
         let x = pane.x + pane.w - (i as f32 + 1.0) * step;
-        let span = Span { text: g.to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        frame.rows.push(TextRow { x, y: pane.y + 4.0, spans: vec![span].into(), clip: pane, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        let span = Span { text: g.to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        frame.rows.push(TextRow { x, y: pane.y + 4.0, spans: vec![span].into(), clip: pane, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         hits.push(Rect { x, y: pane.y + 4.0, w: cell.0 * 2.0, h: cell.1 });
     }
     hits
@@ -3960,7 +4061,7 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
     // The selected tab's cell, effective fill and brightness (`tabColorBrightness`, `YOS:776-797`),
     // for what is drawn over the lines.
     let mut selected_deco: Option<(usize, Rect, Rgb, f32)> = None;
-    let span = |text: String, color: Rgb, bold: bool, italic: bool, icon: bool| Span { text, color, bold, italic, alt_font: false, icon, prose: !icon, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: String, color: Rgb, bold: bool, italic: bool, icon: bool| Span { text, color, bold, italic, alt_font: false, icon, prose: !icon, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     for (k, (i, c, r)) in bar.cells.iter().enumerate() {
         let Some(tab) = tabs.get(*i) else { continue };
         let cell = px(*r);
@@ -4014,7 +4115,7 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
             let em = TAB_GLYPH_PT * scale;
             let x = box_.x + ((box_.w - em) / 2.0).floor();
             let y = box_.y + ((box_.h - line * s) / 2.0).floor();
-            frame.rows.push(TextRow { x, y, spans: vec![span(ch.to_string(), color, false, false, true)].into(), clip, scale: s, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: vec![span(ch.to_string(), color, false, false, true)].into(), clip, scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         };
         // `YS drawInteriorWithTabCell:`: the close button at its alpha, halved in a window that
         // is not key.
@@ -4086,7 +4187,7 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
         if let Some(cr) = c.counter.map(at).filter(|_| !text.counter.is_empty()) {
             let x = cr.x + ((cr.w - text.counter_width * scale) / 2.0).floor();
             let y = cr.y + ((cr.h - title_h) / 2.0).floor();
-            frame.rows.push(TextRow { x, y, spans: vec![span(text.counter.clone(), color, false, false, false)].into(), clip, scale: title_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: vec![span(text.counter.clone(), color, false, false, false)].into(), clip, scale: title_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         if let Some(rich) = bar.rich_cells.get(k).filter(|lines| !lines.is_empty()) {
             let dark_for_line = if colored.is_some() {
@@ -4145,7 +4246,7 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
         }
         let spans: Vec<Span> = text.runs.iter().map(|(r, _)| span(r.text.clone(), run_color(r), r.bold, r.italic, false)).collect();
         if !spans.is_empty() {
-            frame.rows.push(TextRow { x, y, spans: spans.into(), clip, scale: title_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: spans.into(), clip, scale: title_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         if let Some(sub) = subtitle {
             let sl = at(text.subtitle_label);
@@ -4171,9 +4272,9 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
                         span(part.clone(), col, false, false, false)
                     })
                     .collect();
-                frame.rows.push(TextRow { x, y, spans: spans.into(), clip, scale: sub_scale, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x, y, spans: spans.into(), clip, scale: sub_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             } else {
-                frame.rows.push(TextRow { x, y, spans: vec![span(sub.clone(), sub_color, false, false, false)].into(), clip, scale: sub_scale, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x, y, spans: vec![span(sub.clone(), sub_color, false, false, false)].into(), clip, scale: sub_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
         }
     }
@@ -4355,7 +4456,11 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
                 };
                 for band in bands {
                     if let Some(band) = cut(band, tabs_area) {
-                        fill_quad(frame, band, f);
+                        match pal.hdr_white.filter(|_| f.color == crate::tab_theme::WHITE && f.alpha > 0.0) {
+                            // AllowHDR on a wide window: the white goes up to the headroom.
+                            Some(w) => frame.quads.push(Quad { rect: band, color: [w, w, w, f.alpha] }),
+                            None => fill_quad(frame, band, f),
+                        }
                     }
                 }
             }
@@ -4431,7 +4536,7 @@ fn draw_bar(frame: &mut Frame, tabs: &[TabLook], active: usize, bar: &crate::tab
         let y = rect.y + ((rect.h - line * s) / 2.0).floor();
         let xs: &[f32] = if gap > 0.0 { &[x, x + gap] } else { &[x] };
         for &x in xs {
-            frame.rows.push(TextRow { x, y, spans: vec![span(ch.to_string(), color, false, false, true)].into(), clip: clip_rect(rect, area), scale: s, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: vec![span(ch.to_string(), color, false, false, true)].into(), clip: clip_rect(rect, area), scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
     if bar.vertical && bar.top_band > 0.0 {
@@ -4478,6 +4583,7 @@ fn draw_section_headings(
         ligatures: 0,
         mask: 0,
         font: 0,
+        hdr: false,
     };
     let active_cell = bar.cells.iter().find(|(i, _, _)| *i == active).map(|(_, _, r)| *r);
     let (ar, ag, ab) = crate::platform::window_style::accent_color().unwrap_or((0x00, 0x67, 0xC0));
@@ -4496,7 +4602,7 @@ fn draw_section_headings(
                     spans.push(span(detail.clone(), dim_color, false));
                 }
                 spans.push(span(h.name.clone(), name_color, true));
-                frame.rows.push(TextRow { x: text_x, y: text_y, spans: spans.into(), clip, scale: heading_scale, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x: text_x, y: text_y, spans: spans.into(), clip, scale: heading_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
             let rule_min_x = text_x + (h.text_width * scale).ceil().min(avail_w) + 8.0 * scale;
             let rule_max_x = r.x + r.w - 10.0 * scale;
@@ -4559,13 +4665,14 @@ fn draw_top_accessory_band(frame: &mut Frame, bar: &crate::tab_layout::Bar, area
         ligatures: 0,
         mask: 0,
         font: 0,
+        hdr: false,
     };
     let icon_pt = 10.0;
     let icon_s = icon_pt * font_scale;
     let icon_em = icon_pt * scale;
     let search_icon_x = field_px.x + 6.0 * scale;
     let icon_y = field_px.y + ((field_px.h - line * icon_s) / 2.0).floor();
-    frame.rows.push(TextRow { x: search_icon_x, y: icon_y, spans: vec![span("\u{E721}".into(), dim_ink, true)].into(), clip: field_px, scale: icon_s, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: search_icon_x, y: icon_y, spans: vec![span("\u{E721}".into(), dim_ink, true)].into(), clip: field_px, scale: icon_s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
 
     let text_x = search_icon_x + icon_em + 4.0 * scale;
     let right_limit = if !bar.search_query.is_empty() { clear_px.x - 2.0 * scale } else { field_px.x + field_px.w - 4.0 * scale };
@@ -4575,9 +4682,9 @@ fn draw_top_accessory_band(frame: &mut Frame, bar: &crate::tab_layout::Bar, area
     let text_clip = Rect { x: text_x, y: field_px.y + 1.0, w: (right_limit - text_x).max(0.0), h: (field_px.h - 2.0).max(0.0) };
     if text_clip.w > 0.0 && text_clip.h > 0.0 {
         if bar.search_query.is_empty() {
-            frame.rows.push(TextRow { x: text_x, y: text_y, spans: vec![span(crate::tab_bar_order::SEARCH_PLACEHOLDER.into(), placeholder_ink, false)].into(), clip: text_clip, scale: t_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: text_x, y: text_y, spans: vec![span(crate::tab_bar_order::SEARCH_PLACEHOLDER.into(), placeholder_ink, false)].into(), clip: text_clip, scale: t_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         } else {
-            frame.rows.push(TextRow { x: text_x, y: text_y, spans: vec![span(bar.search_query.clone(), ink, false)].into(), clip: text_clip, scale: t_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: text_x, y: text_y, spans: vec![span(bar.search_query.clone(), ink, false)].into(), clip: text_clip, scale: t_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         if bar.search_focused {
             let caret_x = (text_x + bar.search_text_width * scale).min((right_limit - scale.max(1.0)).max(text_x));
@@ -4587,7 +4694,7 @@ fn draw_top_accessory_band(frame: &mut Frame, bar: &crate::tab_layout::Bar, area
     if !bar.search_query.is_empty() {
         let cx = clear_px.x + ((clear_px.w - icon_em) / 2.0).floor();
         let cy = clear_px.y + ((clear_px.h - line * icon_s) / 2.0).floor();
-        frame.rows.push(TextRow { x: cx, y: cy, spans: vec![span("\u{E711}".into(), dim_ink, true)].into(), clip: clear_px, scale: icon_s, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: cx, y: cy, spans: vec![span("\u{E711}".into(), dim_ink, true)].into(), clip: clear_px, scale: icon_s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
 
     let sorted = bar.order_mode != crate::tab_bar_order::TabBarOrder::Manual;
@@ -4597,7 +4704,7 @@ fn draw_top_accessory_band(frame: &mut Frame, bar: &crate::tab_layout::Bar, area
     let ox = order_px.x + ((order_px.w - icon_em) / 2.0).floor();
     let oy = order_px.y + ((order_px.h - line * icon_s) / 2.0).floor();
     let order_color = if sorted { LIST_SELECTED } else { dim_ink };
-    frame.rows.push(TextRow { x: ox, y: oy, spans: vec![span("\u{E8CB}".into(), order_color, true)].into(), clip: order_px, scale: icon_s, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: ox, y: oy, spans: vec![span("\u{E8CB}".into(), order_color, true)].into(), clip: order_px, scale: icon_s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
 }
 
 /// The 1-pixel lines of the Minimal outline notch (`MIN:600-875`) as disjoint rectangles: along
@@ -4705,10 +4812,10 @@ pub fn caption_buttons(frame: &mut Frame, buttons: &[(crate::caption::Button, Re
             Button::Maximize => MAXIMIZE_GLYPH,
             Button::Close => CLOSE_GLYPH,
         };
-        let span = Span { text: glyph.to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+        let span = Span { text: glyph.to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
         let x = rect.x + ((rect.w - em) / 2.0).floor();
         let y = rect.y + ((rect.h - line * s) / 2.0).floor();
-        frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: *rect, scale: s, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: *rect, scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
 }
 
@@ -4717,19 +4824,19 @@ pub fn caption_menu_button(frame: &mut Frame, rect: Rect, pal: &crate::tab_theme
     let ink = crate::tab_theme::over(pal.bar, pal.text_selected);
     let s = CAPTION_GLYPH_PT * font_scale;
     let em = CAPTION_GLYPH_PT * scale;
-    let span = Span { text: crate::caption::MENU_GLYPH.to_string(), color: ink, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = Span { text: crate::caption::MENU_GLYPH.to_string(), color: ink, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     let x = rect.x + ((rect.w - em) / 2.0).floor();
     let y = rect.y + ((rect.h - line * s) / 2.0).floor();
-    frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: rect, scale: s, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: rect, scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
 }
 
 /// A caption text row in the bar's prose font, `width` pixels wide, at `x`.
 #[allow(clippy::too_many_arguments)]
 fn caption_row(frame: &mut Frame, text: &str, x: f32, rect: Rect, color: Rgb, pal: &crate::tab_theme::TabPalette, font_scale: f32, line: f32) {
     let s = pal.font_pt * font_scale;
-    let span = Span { text: text.to_string(), color, bold: false, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = Span { text: text.to_string(), color, bold: false, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     let y = rect.y + ((rect.h - line * s) / 2.0).floor();
-    frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: rect, scale: s, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: rect, scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
 }
 
 /// The window's title in the caption where no tab bar shows: centered in `rect` (left-aligned and
@@ -4872,8 +4979,8 @@ fn minimal_group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout:
                 let cp = px(*chip);
                 let x = cap_px.x + MIN_GROUP_CHIP_PAD * scale;
                 let y = cp.y + ((cp.h - name_h) / 2.0).floor();
-                let span = Span { text: t.name.clone(), color: lcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-                frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(cap_px, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE });
+                let span = Span { text: t.name.clone(), color: lcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+                frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(cap_px, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
         }
         let depth = if t.parent_id.is_some() { MIN_GROUP_STRIP_WIDTH + MIN_GROUP_STRIP_GAP } else { 0.0 };
@@ -4912,8 +5019,8 @@ fn minimal_group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout:
             let name_clip = px(Rect { x: cap.x + leading_pad, y: cap.y, w: (att_left - MIN_GROUP_BADGE_GAP - cap.x - leading_pad).max(0.0), h: cap.h });
             let x = cap_px.x + leading_pad * scale;
             let y = cp.y + ((cp.h - name_h) / 2.0).floor();
-            let span = Span { text: t.name.clone(), color: lcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(name_clip, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE });
+            let span = Span { text: t.name.clone(), color: lcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(name_clip, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         if let Some(att) = t.attention
             && att_left >= cap.x
@@ -4930,15 +5037,15 @@ fn minimal_group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout:
             let tw = count_str.chars().count() as f32 * badge_pt * 0.65;
             let bx = bpx.x + ((bpx.w - tw * scale) / 2.0).max(0.0).floor();
             let by = bpx.y + ((bpx.h - line * badge_scale) / 2.0).floor();
-            let span = Span { text: count_str, color: bcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            frame.rows.push(TextRow { x: bx, y: by, spans: vec![span].into(), clip: clip_rect(bpx, tabs_area), scale: badge_scale, face: crate::render::DEFAULT_FACE });
+            let span = Span { text: count_str, color: bcol, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            frame.rows.push(TextRow { x: bx, y: by, spans: vec![span].into(), clip: clip_rect(bpx, tabs_area), scale: badge_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         let s = GROUP_CHEVRON_PT * font_scale;
         let cx = area.x + (chevron_x + MIN_GROUP_CHEVRON_WIDTH / 2.0) * scale;
         let x = (cx - GROUP_CHEVRON_PT * scale / 2.0).floor();
         let y = cap_px.y + ((cap_px.h - line * s) / 2.0).floor();
-        let span = Span { text: MINIMAL_CHEVRON_GLYPH.to_string(), color: lcol, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(cap_px, tabs_area), scale: s, face: crate::render::DEFAULT_FACE });
+        let span = Span { text: MINIMAL_CHEVRON_GLYPH.to_string(), color: lcol, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(cap_px, tabs_area), scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         if bar.join.as_deref() == Some(id.as_str()) {
             let out = JOIN_FRAME_OUTSET * scale;
             let framed = Rect { x: cap_px.x - out, y: cap_px.y - out, w: cap_px.w + 2.0 * out, h: cap_px.h + 2.0 * out };
@@ -5024,8 +5131,8 @@ fn group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, ar
             let x = sp.x + GROUP_NAME_PAD * scale;
             let cy = band_box.unwrap_or_else(|| if bar.vertical && t.collapsed { orig_b } else { sp });
             let y = cy.y + ((cy.h - name_h) / 2.0).floor();
-            let span = Span { text: t.label.clone(), color: text, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(sp, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE });
+            let span = Span { text: t.label.clone(), color: text, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(sp, tabs_area), scale: name_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         if t.collapsed && union.is_none() {
             let cy = band_box.unwrap_or_else(|| if bar.vertical { orig_b } else { b });
@@ -5039,8 +5146,8 @@ fn group_runs(frame: &mut Frame, active: usize, bar: &crate::tab_layout::Bar, ar
             let cx = b.x + b.w - (GROUP_NAME_PAD + GROUP_CHEVRON / 2.0) * scale;
             let x = (cx - GROUP_CHEVRON_PT * scale / 2.0).floor();
             let y = cy.y + ((cy.h - line * s) / 2.0).floor();
-            let span = Span { text: GROUP_CHEVRON_GLYPH.to_string(), color: text, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(b, tabs_area), scale: s, face: crate::render::DEFAULT_FACE });
+            let span = Span { text: GROUP_CHEVRON_GLYPH.to_string(), color: text, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip: clip_rect(b, tabs_area), scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             if let Some(rich) = chip_rich {
                 let chip_clip = clip_rect(b, tabs_area);
                 draw_placed_rich_lines(
@@ -5148,10 +5255,11 @@ fn draw_placed_rich_lines(
                     ligatures: 0,
                     mask: 0,
                     font: 0,
+                    hdr: false,
                 })
                 .collect();
             if !spans.is_empty() {
-                frame.rows.push(TextRow { x, y, spans: spans.into(), clip, scale: row_scale, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x, y, spans: spans.into(), clip, scale: row_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
         }
     }
@@ -5174,8 +5282,8 @@ fn draw_chip_attention(frame: &mut Frame, att: ChipAttention, cx: f32, cy: f32, 
             let em = TAB_GLYPH_PT * scale;
             let x = (cx - em / 2.0).floor();
             let y = (cy - (line * s) / 2.0).floor();
-            let span = Span { text: tab_icon_glyph(icon).to_string(), color: glyph_color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip, scale: s, face: crate::render::DEFAULT_FACE });
+            let span = Span { text: tab_icon_glyph(icon).to_string(), color: glyph_color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip, scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
 }
@@ -5209,8 +5317,8 @@ fn tab_graphic(frame: &mut Frame, image: &TabImage, g: Rect, alpha: f32, back: R
             let s = LETTER_PT * font_scale;
             let x = circle.x + (circle.w - letter_w * scale) / 2.0;
             let y = circle.y + (circle.h - line * s) / 2.0;
-            let span = Span { text: letter.clone(), color: back, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip, scale: s, face: crate::render::DEFAULT_FACE });
+            let span = Span { text: letter.clone(), color: back, bold: true, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            frame.rows.push(TextRow { x, y, spans: vec![span].into(), clip, scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
 }
@@ -5329,15 +5437,15 @@ pub fn info_bar(frame: &mut Frame, bar: &crate::infobar::Bar, l: &crate::infobar
     cut_quads(frame, r);
     cut_glyphs(frame, r);
     frame.quads.push(Quad { rect: r, color: rgba(NOTE_BG, 1.0) });
-    let span = |text: String| Span { text, color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: String| Span { text, color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     // The text runs to the first button, or the whole first row when the buttons sit below it.
     let clip = l.text;
-    frame.rows.push(TextRow { x: r.x + cell.0, y: r.y + 4.0, spans: vec![span(bar.shown_text())].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: r.x + cell.0, y: r.y + 4.0, spans: vec![span(bar.shown_text())].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     for (i, b) in l.buttons.iter().enumerate() {
         frame.quads.push(Quad { rect: *b, color: rgba(BAR_BUTTON, 1.0) });
-        frame.rows.push(TextRow { x: b.x + cell.0, y: b.y + 2.0, spans: vec![span(bar.label(i))].into(), clip: *b, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: b.x + cell.0, y: b.y + 2.0, spans: vec![span(bar.label(i))].into(), clip: *b, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
-    frame.rows.push(TextRow { x: l.close.x + cell.0 / 2.0, y: r.y + 4.0, spans: vec![span("x".into())].into(), clip: l.close, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: l.close.x + cell.0 / 2.0, y: r.y + 4.0, spans: vec![span("x".into())].into(), clip: l.close, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     r
 }
 
@@ -5434,7 +5542,7 @@ pub fn pane_title_bar(frame: &mut Frame, bar: &TitleBar, cell: (f32, f32)) {
     }
     let text = blend(back, look.text.0, look.text.1);
     let menu = blend(back, look.menu.0, look.menu.1);
-    let span = |text: String, color: Rgb, icon: bool| Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: String, color: Rgb, icon: bool| Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     // The usable height centers the label above the line.
     let usable = if look.line.is_some() { g.line.y - g.bar.y } else { g.bar.h };
     if bar.show_label && g.label.w > 0.0 && cell.0 > 0.0 {
@@ -5458,12 +5566,12 @@ pub fn pane_title_bar(frame: &mut Frame, bar: &TitleBar, cell: (f32, f32)) {
                 spans.push(s);
             }
             if !spans.is_empty() {
-                frame.rows.push(TextRow { x: g.label.x, y, spans: spans.into(), clip: g.label, scale: 1.0, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x: g.label.x, y, spans: spans.into(), clip: g.label, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
         } else {
             let label = crate::pane_title::fit_label(bar.text, cells);
             if !label.is_empty() {
-                frame.rows.push(TextRow { x: g.label.x, y, spans: vec![span(label, text, false)].into(), clip: g.label, scale: 1.0, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x: g.label.x, y, spans: vec![span(label, text, false)].into(), clip: g.label, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
         }
     }
@@ -5472,7 +5580,7 @@ pub fn pane_title_bar(frame: &mut Frame, bar: &TitleBar, cell: (f32, f32)) {
         let s = em / cell.1.max(1.0);
         let x = r.x + ((r.w - em) / 2.0).floor();
         let y = r.y + ((r.h - cell.1 * s) / 2.0).floor();
-        frame.rows.push(TextRow { x, y, spans: vec![span(ch.to_string(), color, true)].into(), clip: r, scale: s, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y, spans: vec![span(ch.to_string(), color, true)].into(), clip: r, scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     };
     glyph('\u{E711}', g.close, text);
     glyph('\u{E712}', g.menu, menu);
@@ -5510,8 +5618,8 @@ pub fn status_bar(frame: &mut Frame, d: &StatusBarDraw, cell: (f32, f32)) {
     for t in d.texts {
         let line_h = cell.1 * t.scale;
         let y = r.y + ((r.h - line_h) / 2.0).round() + t.dy;
-        let span = Span { text: t.text.clone(), color: t.color, bold: false, italic: false, alt_font: false, icon: t.icon, prose: !t.icon, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        frame.rows.push(TextRow { x: t.x, y, spans: vec![span].into(), clip: t.clip, scale: t.scale, face: crate::render::DEFAULT_FACE });
+        let span = Span { text: t.text.clone(), color: t.color, bold: false, italic: false, alt_font: false, icon: t.icon, prose: !t.icon, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        frame.rows.push(TextRow { x: t.x, y, spans: vec![span].into(), clip: t.clip, scale: t.scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some(e) = d.edge.filter(|_| !d.bare) {
         frame.quads.push(Quad { rect: e, color: rgba(STATUS_BAR_EDGE, 1.0) });
@@ -5738,6 +5846,7 @@ pub fn draw_float_size_readout(frame: &mut Frame, rect: Rect, cols: u16, rows: u
         ligatures: 0,
         mask: 0,
         font: 0,
+        hdr: false,
     };
     frame.rows.push(TextRow {
         x: bx + pad_x,
@@ -5746,6 +5855,8 @@ pub fn draw_float_size_readout(frame: &mut Frame, rect: Rect, cols: u16, rows: u
         clip: box_rect,
         scale: 1.0,
         face: crate::render::DEFAULT_FACE,
+        gain: 1.0,
+        flags: 0,
     });
 }
 
@@ -5888,16 +5999,16 @@ pub fn completion_list(frame: &mut Frame, rows: &[String], selected: usize, foot
     // The chosen row keeps the ink readable: white under dark text, a lifted gray under light.
     let chosen = if dark { TAB_ACTIVE } else { BAR_BUTTON };
     frame.popups.push(Quad { rect: r, color: rgba(back, 1.0) });
-    let span = |text: String| Span { text, color: ink, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: String| Span { text, color: ink, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     for (i, text) in visible.iter().enumerate() {
         let ry = y + 2.0 + i as f32 * cell.1;
         if first + i == selected {
             frame.popups.push(Quad { rect: Rect { x, y: ry, w, h: cell.1 }, color: rgba(chosen, 1.0) });
         }
-        frame.rows.push(TextRow { x: x + cell.0, y: ry, spans: vec![span(text.clone())].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: x + cell.0, y: ry, spans: vec![span(text.clone())].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some(f) = footer {
-        frame.rows.push(TextRow { x: x + cell.0, y: y + 2.0 + visible.len() as f32 * cell.1, spans: vec![span(f.to_string())].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: x + cell.0, y: y + 2.0 + visible.len() as f32 * cell.1, spans: vec![span(f.to_string())].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     Some(r)
 }
@@ -5914,8 +6025,8 @@ pub fn session_picker_button(frame: &mut Frame, pane: Rect, label: &str, fg: Rgb
     cut_out(frame, r, cell.1);
     frame.popups.push(Quad { rect: r, color: rgba(blend(bg, fg, 0.18), 1.0) });
     frame_lines(&mut frame.popups, r, rgba(blend(bg, fg, 0.6), 1.0));
-    let span = Span { text: label.to_string(), color: fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-    frame.rows.push(TextRow { x: r.x + pad.min(r.w / 2.0), y: r.y + (h - cell.1) / 2.0, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    let span = Span { text: label.to_string(), color: fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+    frame.rows.push(TextRow { x: r.x + pad.min(r.w / 2.0), y: r.y + (h - cell.1) / 2.0, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     r
 }
 
@@ -5931,8 +6042,8 @@ pub fn browser_picker_button(frame: &mut Frame, bar: Rect, label: &str, fg: Rgb,
     frame.popups.push(Quad { rect: r, color: rgba(blend(bg, fg, 0.18), 1.0) });
     frame_lines(&mut frame.popups, r, rgba(blend(bg, fg, 0.6), 1.0));
     let _ = scale;
-    let span = Span { text: label.to_string(), color: fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-    frame.rows.push(TextRow { x: r.x + pad.min(r.w / 2.0), y: r.y + (r.h - cell.1) / 2.0, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    let span = Span { text: label.to_string(), color: fg, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+    frame.rows.push(TextRow { x: r.x + pad.min(r.w / 2.0), y: r.y + (r.h - cell.1) / 2.0, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     r
 }
 
@@ -5950,8 +6061,8 @@ pub fn command_buttons(frame: &mut Frame, pane_inner: Rect, cell: (f32, f32), ro
         cut_out(frame, r, cell.1);
         frame.popups.push(Quad { rect: r, color: rgba(color, 0.22) });
         frame_lines(&mut frame.popups, r, rgba(color, 0.5));
-        let span = Span { text: button.glyph().to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        let span = Span { text: button.glyph().to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         hits.push((button, r));
     }
     hits
@@ -6007,7 +6118,7 @@ pub fn offscreen_band(frame: &mut Frame, screen: &Screen, band: Rect, text_origi
         let (resolved_fg, resolved_bg) = palette.cell_of(c);
         let fg = if c.flags.contains(Flags::HIDDEN) { resolved_bg } else { resolved_fg };
         let (bold, italic) = (c.flags.contains(Flags::BOLD), c.flags.contains(Flags::ITALIC));
-        let span = |text: String| Span { text, color: fg, bold, italic, alt_font: !ascii, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: bold, ligatures: 0, mask: 0, font: 0 };
+        let span = |text: String| Span { text, color: fg, bold, italic, alt_font: !ascii, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: bold, ligatures: 0, mask: 0, font: 0, hdr: false };
         if !ascii {
             pieces.extend(piece.take());
             pieces.push((col, vec![span(text)]));
@@ -6031,7 +6142,7 @@ pub fn offscreen_band(frame: &mut Frame, screen: &Screen, band: Rect, text_origi
             continue;
         }
         for part in &parts {
-            frame.rows.push(TextRow { x: text_origin.0 + col as f32 * cell.0, y: text_origin.1, spans: spans.clone().into(), clip: *part, scale: 1.0, face });
+            frame.rows.push(TextRow { x: text_origin.0 + col as f32 * cell.0, y: text_origin.1, spans: spans.clone().into(), clip: *part, scale: 1.0, face, gain: 1.0, flags: 0 });
         }
     }
 }
@@ -6050,7 +6161,7 @@ pub fn tab_tooltip(frame: &mut Frame, text: &str, at: (f32, f32), area: Rect, ce
     frame.popups.push(Quad { rect: r, color: rgba(FIND_BAR, 1.0) });
     frame_lines(&mut frame.popups, r, rgba(DIVIDER, 1.0));
     for (i, line) in lines.iter().enumerate() {
-        frame.rows.push(TextRow { x: x + cell.0, y: y + 2.0 + i as f32 * cell.1, spans: vec![plain_span(line.to_string(), TAB_TEXT, false)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: x + cell.0, y: y + 2.0 + i as f32 * cell.1, spans: vec![plain_span(line.to_string(), TAB_TEXT, false)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     r
 }
@@ -6079,7 +6190,7 @@ const CLIP_SELECTED: Rgb = rgb(0x2f, 0x5f, 0xa8);
 const CLIP_DISABLED: Rgb = rgb(0x5a, 0x5a, 0x5a);
 
 fn clip_span(text: String, color: Rgb, bold: bool, icon: bool) -> Span {
-    Span { text, color, bold, italic: false, alt_font: false, icon, prose: !icon, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }
+    Span { text, color, bold, italic: false, alt_font: false, icon, prose: !icon, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }
 }
 
 /// The Clippings panel at the right of a session: the rows, the button strip, the status.
@@ -6103,10 +6214,10 @@ pub fn clippings_panel(frame: &mut Frame, d: &ClipDraw, cell: (f32, f32), scale:
             frame.quads.push(Quad { rect: Rect { x: r.x, y: line_y, w: r.w, h: 1.0 }, color: rgba(DIVIDER, 0.6) });
         }
         let x = r.x + 10.0 * scale;
-        frame.rows.push(TextRow { x, y: r.y + pad, spans: vec![clip_span(row.title.clone(), TAB_TEXT, true, false)].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y: r.y + pad, spans: vec![clip_span(row.title.clone(), TAB_TEXT, true, false)].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         for (k, line) in row.detail.iter().enumerate() {
             let y = r.y + pad + cell.1 + 2.0 * scale + k as f32 * cell.1;
-            frame.rows.push(TextRow { x, y, spans: vec![clip_span(line.clone(), TAB_TEXT_DIM, false, false)].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: vec![clip_span(line.clone(), TAB_TEXT_DIM, false, false)].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
     if let Some(y) = d.drop_y {
@@ -6126,11 +6237,11 @@ pub fn clippings_panel(frame: &mut Frame, d: &ClipDraw, cell: (f32, f32), scale:
         };
         frame.quads.push(Quad { rect: *r, color: rgba(TAB_ACTIVE, 1.0) });
         let color = if on { TAB_TEXT } else { CLIP_DISABLED };
-        frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(glyph.to_string(), color, false, true)].into(), clip: *r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(glyph.to_string(), color, false, true)].into(), clip: *r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some(text) = d.status {
         let r = l.status;
-        frame.rows.push(TextRow { x: r.x, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(text.to_string(), TAB_TEXT_DIM, false, false)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(text.to_string(), TAB_TEXT_DIM, false, false)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
 }
 
@@ -6157,11 +6268,11 @@ pub fn inline_chat_panel(frame: &mut Frame, d: &InlineDraw, cell: (f32, f32), sc
         if d.hover == Some(b) {
             frame.quads.push(Quad { rect: r, color: rgba(TAB_ACTIVE, 1.0) });
         }
-        frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(b.glyph().to_string(), TAB_TEXT, false, true)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(b.glyph().to_string(), TAB_TEXT, false, true)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     let text_w = d.title.chars().count() as f32 * cell.0;
     let t = l.title;
-    frame.rows.push(TextRow { x: t.x + ((t.w - text_w) / 2.0).max(0.0), y: t.y + (t.h - cell.1) / 2.0, spans: vec![clip_span(d.title.to_string(), TAB_TEXT, true, false)].into(), clip: t, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: t.x + ((t.w - text_w) / 2.0).max(0.0), y: t.y + (t.h - cell.1) / 2.0, spans: vec![clip_span(d.title.to_string(), TAB_TEXT, true, false)].into(), clip: t, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
 }
 
 /// One conversation row of the inline panel, placed in pixels already: its bubble (zero width for
@@ -6225,7 +6336,7 @@ pub fn inline_chat_body(frame: &mut Frame, d: &InlineBodyDraw, cell: (f32, f32),
         if let Some(label) = row.date {
             if let Some(c) = cut(row.text, d.area) {
                 let w = label.chars().count() as f32 * cell.0 * 0.9;
-                frame.rows.push(TextRow { x: row.text.x + ((row.text.w - w) / 2.0).max(0.0), y: row.text.y, spans: vec![clip_span(label.to_string(), TAB_TEXT_DIM, false, false)].into(), clip: c, scale: 0.85, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x: row.text.x + ((row.text.w - w) / 2.0).max(0.0), y: row.text.y, spans: vec![clip_span(label.to_string(), TAB_TEXT_DIM, false, false)].into(), clip: c, scale: 0.85, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
             continue;
         }
@@ -6250,12 +6361,12 @@ pub fn inline_chat_body(frame: &mut Frame, d: &InlineBodyDraw, cell: (f32, f32),
         for r in &row.copies {
             if let Some(c) = cut(*r, d.area) {
                 frame.quads.push(Quad { rect: c, color: rgba(blend(back, fg, 0.15), 1.0) });
-                frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(crate::chat_view::COPY_GLYPH.to_string(), fg, false, true)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(crate::chat_view::COPY_GLYPH.to_string(), fg, false, true)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
         }
         if let Some(r) = row.copied
             && let Some(c) = cut(r, d.area) {
-                frame.rows.push(TextRow { x: r.x, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(crate::chat_view::COPIED.to_string(), blend(back, fg, 0.6), false, false)].into(), clip: c, scale: 0.85, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x: r.x, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(crate::chat_view::COPIED.to_string(), blend(back, fg, 0.6), false, false)].into(), clip: c, scale: 0.85, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
         for (r, title, title_w, destructive, enabled) in &row.buttons {
             let Some(c) = cut(*r, d.area) else { continue };
@@ -6264,11 +6375,11 @@ pub fn inline_chat_body(frame: &mut Frame, d: &InlineBodyDraw, cell: (f32, f32),
             // The separator above the button, then its title centered.
             frame.quads.push(Quad { rect: Rect { h: 1.0, ..c }, color: rgba(color, 0.35 * alpha) });
             frame_lines(&mut frame.quads, c, rgba(color, 0.25 * alpha));
-            frame.rows.push(TextRow { x: r.x + ((r.w - title_w) / 2.0).max(0.0), y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span((*title).to_string(), blend(back, color, alpha), false, false)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: r.x + ((r.w - title_w) / 2.0).max(0.0), y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span((*title).to_string(), blend(back, color, alpha), false, false)].into(), clip: c, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
     if let Some((r, text)) = d.strip {
-        frame.rows.push(TextRow { x: r.x, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(text.to_string(), TAB_TEXT_DIM, false, false)].into(), clip: r, scale: 0.85, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(text.to_string(), TAB_TEXT_DIM, false, false)].into(), clip: r, scale: 0.85, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     let i = &d.input;
     frame.quads.push(Quad { rect: i.rect, color: rgba(FIELD_BG_DARK, 1.0) });
@@ -6281,18 +6392,18 @@ pub fn inline_chat_body(frame: &mut Frame, d: &InlineBodyDraw, cell: (f32, f32),
     }
     for (x, y, line) in i.lines {
         if !line.is_empty() {
-            frame.rows.push(TextRow { x: *x, y: *y, spans: vec![list_span(line.clone(), TAB_TEXT, false, 0)].into(), clip: i.clip, scale: i.text_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: *x, y: *y, spans: vec![list_span(line.clone(), TAB_TEXT, false, 0)].into(), clip: i.clip, scale: i.text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
     if let (Some(text), true) = (i.placeholder, i.lines.iter().all(|l| l.2.is_empty())) {
-        frame.rows.push(TextRow { x: i.clip.x, y: i.clip.y, spans: vec![list_span(text.to_string(), TAB_TEXT_DIM, false, 0)].into(), clip: i.clip, scale: i.text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: i.clip.x, y: i.clip.y, spans: vec![list_span(text.to_string(), TAB_TEXT_DIM, false, 0)].into(), clip: i.clip, scale: i.text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some(c) = i.caret.map(|c| clip_rect(c, i.clip)).filter(|c| c.h > 0.0) {
         frame.quads.push(Quad { rect: Rect { w: scale.max(1.0), ..c }, color: rgba(TAB_TEXT, 1.0) });
     }
     for (r, glyph, on) in [(i.attach, '\u{E710}', true), (i.send, i.send_glyph, i.send_enabled)] {
         let color = if on { TAB_TEXT } else { TAB_TEXT_DIM };
-        frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(glyph.to_string(), color, false, true)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + (r.w - cell.0) / 2.0, y: r.y + (r.h - cell.1) / 2.0, spans: vec![clip_span(glyph.to_string(), color, false, true)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
 }
 
@@ -6305,13 +6416,13 @@ pub fn clip_preview(frame: &mut Frame, area: Rect, title: &str, lines: &[String]
     frame.popups.push(Quad { rect: r, color: rgba(CLIP_BG, 1.0) });
     let x = r.x + 12.0 * scale;
     let mut y = r.y + 8.0 * scale;
-    frame.rows.push(TextRow { x, y, spans: vec![clip_span(title.to_string(), TAB_TEXT, true, false)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x, y, spans: vec![clip_span(title.to_string(), TAB_TEXT, true, false)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     y += cell.1 * 1.5;
     for line in lines {
         if y + cell.1 > r.y + r.h {
             break;
         }
-        frame.rows.push(TextRow { x, y, spans: vec![clip_span(line.clone(), TAB_TEXT, false, false)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y, spans: vec![clip_span(line.clone(), TAB_TEXT, false, false)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         y += cell.1;
     }
 }
@@ -6342,7 +6453,7 @@ pub const BELT_CLOSE_GLYPH: char = '\u{E711}';
 pub const BELT_MENU_GLYPH: char = '\u{E712}';
 
 fn belt_span(text: String, color: Rgb, icon: bool) -> Span {
-    Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: !icon, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }
+    Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: !icon, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }
 }
 
 /// The toolbelt at the right of a window: the background, the dividers between wrappers, each
@@ -6361,7 +6472,7 @@ pub fn toolbelt(frame: &mut Frame, d: &BeltDraw, cell: (f32, f32), scale: f32) {
     // Glyph width: the font's size, a line being 1.2 of it.
     let glyph_w = line_h / 1.2;
     let glyph = |frame: &mut Frame, r: Rect, c: char| {
-        frame.rows.push(TextRow { x: r.x + (r.w - glyph_w) / 2.0, y: r.y + (r.h - line_h) / 2.0, spans: vec![belt_span(c.to_string(), icon, true)].into(), clip: r, scale: d.text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + (r.w - glyph_w) / 2.0, y: r.y + (r.h - line_h) / 2.0, spans: vec![belt_span(c.to_string(), icon, true)].into(), clip: r, scale: d.text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     };
     for (i, w) in l.wrappers.iter().enumerate() {
         glyph(frame, w.close, BELT_CLOSE_GLYPH);
@@ -6372,7 +6483,7 @@ pub fn toolbelt(frame: &mut Frame, d: &BeltDraw, cell: (f32, f32), scale: f32) {
         }
         let x = r.x + ((r.w - width) / 2.0).max(0.0);
         let clip = Rect { y: w.frame.y, h: w.frame.h.min(r.y - w.frame.y + r.h.max(line_h)), ..r };
-        frame.rows.push(TextRow { x, y: r.y + (r.h - line_h) / 2.0, spans: vec![belt_span(title.to_string(), text, false)].into(), clip, scale: d.text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y: r.y + (r.h - line_h) / 2.0, spans: vec![belt_span(title.to_string(), text, false)].into(), clip, scale: d.text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     glyph(frame, l.hamburger, BELT_MENU_GLYPH);
     if let Some(r) = l.empty_label {
@@ -6383,7 +6494,7 @@ pub fn toolbelt(frame: &mut Frame, d: &BeltDraw, cell: (f32, f32), scale: f32) {
             let mut y = r.y + (r.h - h) / 2.0;
             for (line, width) in d.empty {
                 let x = r.x + ((r.w - width) / 2.0).max(0.0);
-                frame.rows.push(TextRow { x, y, spans: vec![belt_span(line.clone(), text, false)].into(), clip: r, scale: d.text_scale, face: crate::render::DEFAULT_FACE });
+                frame.rows.push(TextRow { x, y, spans: vec![belt_span(line.clone(), text, false)].into(), clip: r, scale: d.text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
                 y += line_h;
             }
         }
@@ -6494,7 +6605,7 @@ const POPUP_GLYPH: char = '\u{E70D}';
 
 fn list_span(text: String, color: Rgb, bold: bool, font: u8) -> Span {
     // font: 0 the toolbelt font, 1 the prose font, 2 the icon font.
-    Span { text, color, bold, italic: false, alt_font: false, icon: font == 2, prose: font == 1, badge: false, toolbelt: font == 0, fake_bold: false, ligatures: 0, mask: 0, font: 0 }
+    Span { text, color, bold, italic: false, alt_font: false, icon: font == 2, prose: font == 1, badge: false, toolbelt: font == 0, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }
 }
 
 /// A 1 pixel frame inside `r`.
@@ -6524,7 +6635,7 @@ pub fn tool_list(frame: &mut Frame, d: &ListDraw, cell: (f32, f32), text_scale: 
         let y = r.y + (r.h - line_h) / 2.0;
         let clip = Rect { x: r.x + 1.0, w: (r.w - 2.0).max(0.0), ..r };
         if !shown.is_empty() {
-            frame.rows.push(TextRow { x, y, spans: vec![list_span(shown.to_string(), text, false, 0)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: vec![list_span(shown.to_string(), text, false, 0)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         if focused {
             let cx = (x + width).min(r.x + r.w - 2.0);
@@ -6561,25 +6672,25 @@ pub fn tool_list(frame: &mut Frame, d: &ListDraw, cell: (f32, f32), text_scale: 
             let (slot, gap, size) = if c == STATUS_DOT { (DOT_SLOT, DOT_GAP, DOT_PT) } else { (LEAD_SLOT, LEAD_GAP, LEAD_PT) };
             let s = size * scale * 1.2 / cell.1.max(1.0);
             let gh = cell.1 * s;
-            frame.rows.push(TextRow { x: x + (slot * scale - gh / 1.2) / 2.0, y: y + (line_h - gh) / 2.0, spans: vec![list_span(c.to_string(), color, false, 2)].into(), clip, scale: s, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: x + (slot * scale - gh / 1.2) / 2.0, y: y + (line_h - gh) / 2.0, spans: vec![list_span(c.to_string(), color, false, 2)].into(), clip, scale: s, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             x += (slot + gap) * scale;
         }
         if let Some((right, w)) = &row.right {
             // The tertiary color; on the selection, white at 0.7 (`updateShortcutColor`).
             let color = if selected { blend(rgb(0xff, 0xff, 0xff), LIST_SELECTED, 0.3) } else { soft(blend(dim, bg, 0.35)) };
-            frame.rows.push(TextRow { x: (r.x + r.w - inset - w).max(x), y, spans: vec![list_span(right.clone(), color, false, 0)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: (r.x + r.w - inset - w).max(x), y, spans: vec![list_span(right.clone(), color, false, 0)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         if let Some(c) = row.disclosure {
-            frame.rows.push(TextRow { x, y, spans: vec![list_span(c.to_string(), fg2, false, 2)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: vec![list_span(c.to_string(), fg2, false, 2)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             x += glyph_w + 2.0 * scale;
         }
         if let Some((c, color)) = row.icon {
-            frame.rows.push(TextRow { x, y, spans: vec![list_span(c.to_string(), if selected { fg } else { color }, false, 2)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y, spans: vec![list_span(c.to_string(), if selected { fg } else { color }, false, 2)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             x += glyph_w + 4.0 * scale;
         }
-        frame.rows.push(TextRow { x, y, spans: vec![list_span(row.text.clone(), fg, row.bold, 0)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y, spans: vec![list_span(row.text.clone(), fg, row.bold, 0)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         if let Some(second) = &row.second {
-            frame.rows.push(TextRow { x, y: y + line_h, spans: vec![list_span(second.clone(), fg2, false, 1)].into(), clip, scale: text_scale * d.second_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x, y: y + line_h, spans: vec![list_span(second.clone(), fg2, false, 1)].into(), clip, scale: text_scale * d.second_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         let mut ly = y + line_h;
         for (k, line) in row.lines.iter().enumerate() {
@@ -6593,7 +6704,7 @@ pub fn tool_list(frame: &mut Frame, d: &ListDraw, cell: (f32, f32), text_scale: 
                 Some(_) => (x + row.lines_indent * scale, fg2),
                 None => (x + row.lines_indent * scale, fg),
             };
-            frame.rows.push(TextRow { x: lx, y: ly, spans: vec![list_span(line.clone(), color, false, 0)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: lx, y: ly, spans: vec![list_span(line.clone(), color, false, 0)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             ly += line_h;
         }
         let mut cx = x;
@@ -6601,7 +6712,7 @@ pub fn tool_list(frame: &mut Frame, d: &ListDraw, cell: (f32, f32), text_scale: 
             let chip = Rect { x: cx, y: y + line_h, w: *w, h: line_h * CHIP_SCALE };
             let shown = Rect { w: chip.w.min((clip.x + clip.w - cx).max(0.0)), ..chip };
             frame.quads.push(Quad { rect: shown, color: rgba(CHIP_BG, 1.0) });
-            frame.rows.push(TextRow { x: cx, y: chip.y, spans: vec![list_span(tag.clone(), rgb(0xff, 0xff, 0xff), false, 0)].into(), clip, scale: text_scale * CHIP_SCALE, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: cx, y: chip.y, spans: vec![list_span(tag.clone(), rgb(0xff, 0xff, 0xff), false, 0)].into(), clip, scale: text_scale * CHIP_SCALE, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             cx += w + CHIP_GAP * scale;
         }
     }
@@ -6619,7 +6730,7 @@ pub fn tool_list(frame: &mut Frame, d: &ListDraw, cell: (f32, f32), text_scale: 
         } else {
             dim
         };
-        frame.rows.push(TextRow { x: r.x + (r.w - glyph_w) / 2.0, y: r.y + (r.h - line_h) / 2.0, spans: vec![list_span(b.glyph().to_string(), color, false, 2)].into(), clip: *r, scale: text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + (r.w - glyph_w) / 2.0, y: r.y + (r.h - line_h) / 2.0, spans: vec![list_span(b.glyph().to_string(), color, false, 2)].into(), clip: *r, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
 
     if let (Some(r), Some((label, on))) = (l.popup, d.popup) {
@@ -6629,8 +6740,8 @@ pub fn tool_list(frame: &mut Frame, d: &ListDraw, cell: (f32, f32), text_scale: 
         let y = r.y + (r.h - line_h) / 2.0;
         let glyph_x = r.x + r.w - glyph_w - 6.0 * scale;
         let clip = Rect { w: (glyph_x - r.x).max(0.0), ..r };
-        frame.rows.push(TextRow { x: r.x + 6.0 * scale, y, spans: vec![list_span(label.to_string(), color, false, 1)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
-        frame.rows.push(TextRow { x: glyph_x, y, spans: vec![list_span(POPUP_GLYPH.to_string(), color, false, 2)].into(), clip: r, scale: text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + 6.0 * scale, y, spans: vec![list_span(label.to_string(), color, false, 1)].into(), clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
+        frame.rows.push(TextRow { x: glyph_x, y, spans: vec![list_span(POPUP_GLYPH.to_string(), color, false, 2)].into(), clip: r, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
 }
 
@@ -6677,7 +6788,7 @@ pub fn note_editor(frame: &mut Frame, d: &NoteDraw, cell: (f32, f32), text_scale
         frame.quads.push(Quad { rect: *r, color: rgba(if on { LIST_SELECTED } else { field_bg }, 1.0) });
         frame_lines(&mut frame.quads, *r, edge);
         let color = if on { rgb(0xff, 0xff, 0xff) } else { text };
-        frame.rows.push(TextRow { x: r.x + ((r.w - w) / 2.0).max(0.0), y: r.y + (r.h - label_h) / 2.0, spans: vec![list_span(label.to_string(), color, false, 1)].into(), clip: *r, scale: d.label_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + ((r.w - w) / 2.0).max(0.0), y: r.y + (r.h - label_h) / 2.0, spans: vec![list_span(label.to_string(), color, false, 1)].into(), clip: *r, scale: d.label_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     frame.quads.push(Quad { rect: d.frame, color: rgba(field_bg, 1.0) });
     frame_lines(&mut frame.quads, d.frame, if d.focused { rgba(LIST_SELECTED, 1.0) } else { edge });
@@ -6689,7 +6800,7 @@ pub fn note_editor(frame: &mut Frame, d: &NoteDraw, cell: (f32, f32), text_scale
     }
     for (x, y, line) in d.lines {
         if !line.is_empty() {
-            frame.rows.push(TextRow { x: *x, y: *y, spans: vec![list_span(line.clone(), text, false, 0)].into(), clip: d.clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: *x, y: *y, spans: vec![list_span(line.clone(), text, false, 0)].into(), clip: d.clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
     if let Some(c) = d.caret.map(|c| clip_rect(c, d.clip)).filter(|c| c.h > 0.0) {
@@ -6744,7 +6855,7 @@ pub const COMPOSER_HELP_GLYPH: char = '\u{E897}';
 
 
 fn plain_span(text: String, color: Rgb, bold: bool) -> Span {
-    Span { text, color, bold, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }
+    Span { text, color, bold, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }
 }
 
 /// The minimal composer over its pane (`ComposerDraw`). The panel is a popup box: the pane's
@@ -6790,7 +6901,7 @@ pub fn composer(frame: &mut Frame, d: &ComposerDraw, cell: (f32, f32)) -> Option
     for (x, y, runs) in d.lines {
         let spans: Vec<Span> = runs.iter().filter(|(t, _, _)| !t.is_empty()).map(|(t, c, b)| plain_span(t.clone(), under(*c), *b)).collect();
         if !spans.is_empty() {
-            frame.rows.push(TextRow { x: *x, y: *y, spans: spans.into(), clip: d.clip, scale: 1.0, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: *x, y: *y, spans: spans.into(), clip: d.clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
     }
     if d.separator.is_some() {
@@ -6798,21 +6909,21 @@ pub fn composer(frame: &mut Frame, d: &ComposerDraw, cell: (f32, f32)) -> Option
     }
     let icon = |frame: &mut Frame, r: Rect, glyph: char| {
         let (w, h) = (cell.0, cell.1);
-        let span = Span { text: glyph.to_string(), color: under(d.fg), bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        frame.rows.push(TextRow { x: r.x + ((r.w - w) / 2.0).max(0.0), y: r.y + ((r.h - h) / 2.0).max(0.0), spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        let span = Span { text: glyph.to_string(), color: under(d.fg), bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        frame.rows.push(TextRow { x: r.x + ((r.w - w) / 2.0).max(0.0), y: r.y + ((r.h - h) / 2.0).max(0.0), spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     };
     icon(frame, d.close, COMPOSER_CLOSE_GLYPH);
     icon(frame, d.help, COMPOSER_HELP_GLYPH);
     let small_h = cell.1 * d.small;
     if let Some(r) = d.ai {
         let w = 2.0 * cell.0 * d.small;
-        frame.rows.push(TextRow { x: r.x + ((r.w - w) / 2.0).max(0.0), y: r.y + ((r.h - small_h) / 2.0).max(0.0), spans: vec![plain_span("AI".into(), under(d.fg), false)].into(), clip: r, scale: d.small, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + ((r.w - w) / 2.0).max(0.0), y: r.y + ((r.h - small_h) / 2.0).max(0.0), spans: vec![plain_span("AI".into(), under(d.fg), false)].into(), clip: r, scale: d.small, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some((x, y, text)) = d.warning {
-        frame.rows.push(TextRow { x, y, spans: vec![plain_span(text.to_string(), under(TAB_TEXT_DIM), false)].into(), clip: inner, scale: d.small, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y, spans: vec![plain_span(text.to_string(), under(TAB_TEXT_DIM), false)].into(), clip: inner, scale: d.small, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some((x, y, tip)) = d.tip {
-        frame.rows.push(TextRow { x, y, spans: vec![plain_span(tip.to_string(), under(TAB_TEXT_DIM), false)].into(), clip: inner, scale: d.small, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y, spans: vec![plain_span(tip.to_string(), under(TAB_TEXT_DIM), false)].into(), clip: inner, scale: d.small, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     // The tooltip above the Help button, a small box of its own over the text.
     if let Some(t) = d.tooltip {
@@ -6821,7 +6932,7 @@ pub fn composer(frame: &mut Frame, d: &ComposerDraw, cell: (f32, f32)) -> Option
         cut_out(frame, r, d.line_h);
         frame.popups.push(Quad { rect: r, color: rgba(FIND_BAR, a) });
         frame_lines(&mut frame.popups, r, rgba(DIVIDER, a));
-        frame.rows.push(TextRow { x: r.x + cell.0 * d.small, y: r.y + 3.0, spans: vec![plain_span(t.to_string(), under(TAB_TEXT), false)].into(), clip: r, scale: d.small, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + cell.0 * d.small, y: r.y + 3.0, spans: vec![plain_span(t.to_string(), under(TAB_TEXT), false)].into(), clip: r, scale: d.small, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     Some(d.panel)
 }
@@ -6889,7 +7000,7 @@ pub fn composer_popup(frame: &mut Frame, d: &ComposerPopupDraw, cell: (f32, f32)
     let text_y = |ry: f32| ry + ((row_h - cell.1) / 2.0).max(0.0);
     if let Some(p) = d.placeholder {
         let ry = r.y + POPUP_SPACING * scale;
-        frame.rows.push(TextRow { x: r.x + 8.0 * scale, y: text_y(ry), spans: vec![plain_span(p.to_string(), TAB_TEXT_DIM, false)].into(), clip: inner, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + 8.0 * scale, y: text_y(ry), spans: vec![plain_span(p.to_string(), TAB_TEXT_DIM, false)].into(), clip: inner, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         return r;
     }
     let strip = if d.detail.is_some() { POPUP_DETAIL * scale } else { 0.0 };
@@ -6905,8 +7016,8 @@ pub fn composer_popup(frame: &mut Frame, d: &ComposerPopupDraw, cell: (f32, f32)
             let sel = Rect { x: r.x + 4.0 * scale, y: ry, w: r.w - 8.0 * scale, h: row_h };
             rounded_box(&mut frame.popups, sel, 4.0 * scale, rgba(LIST_SELECTED, 1.0));
         }
-        let icon = Span { text: glyph.to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        frame.rows.push(TextRow { x: r.x + 8.0 * scale, y: text_y(ry), spans: vec![icon].into(), clip: list, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        let icon = Span { text: glyph.to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        frame.rows.push(TextRow { x: r.x + 8.0 * scale, y: text_y(ry), spans: vec![icon].into(), clip: list, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         let mut spans = Vec::new();
         match bold.clone().filter(|b| b.end <= t.len() && t.is_char_boundary(b.end)) {
             Some(b) => {
@@ -6916,12 +7027,12 @@ pub fn composer_popup(frame: &mut Frame, d: &ComposerPopupDraw, cell: (f32, f32)
             None => spans.push(plain_span(t.clone(), color, false)),
         }
         spans.retain(|s| !s.text.is_empty());
-        frame.rows.push(TextRow { x: r.x + 8.0 * scale + 2.0 * cell.0, y: text_y(ry), spans: spans.into(), clip: list, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + 8.0 * scale + 2.0 * cell.0, y: text_y(ry), spans: spans.into(), clip: list, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some(detail) = d.detail {
         let sy = r.y + r.h - strip;
         frame.popups.push(Quad { rect: Rect { x: inner.x, y: sy, w: inner.w, h: 1.0 }, color: rgba(DIVIDER, 1.0) });
-        frame.rows.push(TextRow { x: r.x + 8.0 * scale, y: sy + ((strip - cell.1) / 2.0).max(0.0), spans: vec![plain_span(detail.to_string(), TAB_TEXT_DIM, false)].into(), clip: inner, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + 8.0 * scale, y: sy + ((strip - cell.1) / 2.0).max(0.0), spans: vec![plain_span(detail.to_string(), TAB_TEXT_DIM, false)].into(), clip: inner, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     r
 }
@@ -6991,7 +7102,7 @@ fn codecierge_field(frame: &mut Frame, f: &FieldDraw, cell: (f32, f32), text_sca
     note_editor(frame, &f.edit, cell, text_scale, scale);
     if let Some((x, y, t)) = f.placeholder {
         let dim = if f.edit.dark { TAB_TEXT_DIM } else { LIST_DISABLED_LIGHT };
-        frame.rows.push(TextRow { x, y, spans: vec![list_span(t.to_string(), dim, false, 0)].into(), clip: f.edit.clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y, spans: vec![list_span(t.to_string(), dim, false, 0)].into(), clip: f.edit.clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
 }
 
@@ -7000,7 +7111,7 @@ pub fn codecierge(frame: &mut Frame, d: &CodeciergeDraw, cell: (f32, f32), text_
     let (text, disabled, field_bg) = if d.dark { (TAB_TEXT, LIST_DISABLED_DARK, FIELD_BG_DARK) } else { (BELT_TEXT_LIGHT, LIST_DISABLED_LIGHT, FIELD_BG_LIGHT) };
     let line_h = cell.1 * text_scale;
     for (x, y, line) in d.lines {
-        frame.rows.push(TextRow { x: *x, y: *y, spans: vec![list_span(line.clone(), text, false, 1)].into(), clip: d.clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: *x, y: *y, spans: vec![list_span(line.clone(), text, false, 1)].into(), clip: d.clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some(g) = &d.goal {
         codecierge_field(frame, &g.field, cell, text_scale, scale);
@@ -7009,14 +7120,14 @@ pub fn codecierge(frame: &mut Frame, d: &CodeciergeDraw, cell: (f32, f32), text_
         frame_lines(&mut frame.quads, g.check, if g.check_enabled { edge } else { rgba(disabled, 1.0) });
         if g.checked {
             let span = list_span(CHECK_GLYPH.to_string(), if g.check_enabled { text } else { disabled }, false, 2);
-            frame.rows.push(TextRow { x: g.check.x + 1.0, y: g.check.y + (g.check.h - line_h) / 2.0, spans: vec![span].into(), clip: g.check, scale: text_scale, face: crate::render::DEFAULT_FACE });
+            frame.rows.push(TextRow { x: g.check.x + 1.0, y: g.check.y + (g.check.h - line_h) / 2.0, spans: vec![span].into(), clip: g.check, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         let (x, y, t) = g.check_label;
-        frame.rows.push(TextRow { x, y, spans: vec![list_span(t.to_string(), if g.check_enabled { text } else { disabled }, false, 1)].into(), clip: d.clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y, spans: vec![list_span(t.to_string(), if g.check_enabled { text } else { disabled }, false, 1)].into(), clip: d.clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     if let Some(r) = &d.run {
         let (x, y, t) = r.goal;
-        frame.rows.push(TextRow { x, y, spans: vec![list_span(t.to_string(), text, false, 1)].into(), clip: d.clip, scale: text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x, y, spans: vec![list_span(t.to_string(), text, false, 1)].into(), clip: d.clip, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         if let Some((b, phase)) = r.spinner {
             // Eight dots round a circle, one lit, turning with `phase`.
             let dot = (b.w / 6.0).max(1.5);
@@ -7052,14 +7163,14 @@ pub fn codecierge(frame: &mut Frame, d: &CodeciergeDraw, cell: (f32, f32), text_
         let s = r.send;
         let color = if r.send_enabled { text } else { disabled };
         let span = list_span(SEND_GLYPH.to_string(), color, false, 2);
-        frame.rows.push(TextRow { x: s.x + (s.w - line_h) / 2.0, y: s.y + (s.h - line_h) / 2.0, spans: vec![span].into(), clip: s, scale: text_scale, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: s.x + (s.w - line_h) / 2.0, y: s.y + (s.h - line_h) / 2.0, spans: vec![span].into(), clip: s, scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     let b = d.button;
     rounded_box(&mut frame.quads, b, 4.0 * scale, rgba(DIVIDER, if d.dark { 1.0 } else { 0.4 }));
     let inner = Rect { x: b.x + 1.0, y: b.y + 1.0, w: (b.w - 2.0).max(0.0), h: (b.h - 2.0).max(0.0) };
     rounded_box(&mut frame.quads, inner, 3.0 * scale, rgba(field_bg, 1.0));
     let color = if d.enabled { text } else { disabled };
-    frame.rows.push(TextRow { x: b.x + ((b.w - d.label_w) / 2.0).max(0.0), y: b.y + (b.h - line_h) / 2.0, spans: vec![list_span(d.label.to_string(), color, false, 1)].into(), clip: clip_rect(b, d.clip), scale: text_scale, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: b.x + ((b.w - d.label_w) / 2.0).max(0.0), y: b.y + (b.h - line_h) / 2.0, spans: vec![list_span(d.label.to_string(), color, false, 1)].into(), clip: clip_rect(b, d.clip), scale: text_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
 }
 
 /// Make Screenshot's sign at the pane's top right while the pane shows the frozen copy: a
@@ -7157,12 +7268,12 @@ pub fn bell_indicator(frame: &mut Frame, pane: Rect, dark_background: bool, alph
     rounded_box(&mut frame.popups, inner, (side / 6.0 - 1.0).max(0.0), rgba(fill, alpha));
     // The glyph fades by moving toward the fill (text has no alpha).
     let color = blend(fill, glyph, alpha);
-    let span = Span { text: BELL_GLYPH.to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = Span { text: BELL_GLYPH.to_string(), color, bold: false, italic: false, alt_font: false, icon: true, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     // Scaled so its line is 22 points tall; the icon font's glyph is its em wide (the line over
     // 1.2, as the key glyph is sized), not one cell, and it is centered by that width.
     let glyph_scale = if cell.1 > 0.0 { 22.0 * scale / cell.1 } else { 1.0 };
     let (gw, gh) = (cell.1 * glyph_scale / 1.2, cell.1 * glyph_scale);
-    frame.rows.push(TextRow { x: r.x + (side - gw) / 2.0, y: r.y + (side - gh) / 2.0, spans: vec![span].into(), clip: r, scale: glyph_scale, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: r.x + (side - gw) / 2.0, y: r.y + (side - gh) / 2.0, spans: vec![span].into(), clip: r, scale: glyph_scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
 }
 
 /// RequestAttention=fireworks: bursts of colored sparks around `center`, `t` from 0 to 1.
@@ -7201,8 +7312,8 @@ pub fn toast(frame: &mut Frame, text: &str, area: Rect, cell: (f32, f32), dark: 
     cut_rows_from(frame, r, cell.1);
     let (back, ink) = if dark { (STAMP_BG, TAB_TEXT) } else { (POPUP_LIGHT_BG, LABEL_TEXT) };
     frame.quads.push(Quad { rect: r, color: rgba(back, 1.0) });
-    let span = Span { text: text.to_string(), color: ink, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-    frame.rows.push(TextRow { x: r.x + 2.0 * cell.0, y: r.y + 6.0, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    let span = Span { text: text.to_string(), color: ink, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+    frame.rows.push(TextRow { x: r.x + 2.0 * cell.0, y: r.y + 6.0, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     r
 }
 
@@ -7234,12 +7345,12 @@ pub fn command_info(frame: &mut Frame, text: &str, link: &str, at: (f32, f32), a
     let r = Rect { x: at.0.min(area.x + area.w - w).max(area.x), y: (at.1 + cell.1).min(area.y + area.h - h).max(area.y), w, h };
     cut_out(frame, r, cell.1);
     frame.popups.push(Quad { rect: r, color: rgba(STAMP_BG, 1.0) });
-    let span = |text: &str, color: Rgb| Span { text: text.to_string(), color, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+    let span = |text: &str, color: Rgb| Span { text: text.to_string(), color, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
     for (i, l) in lines.iter().enumerate() {
-        frame.rows.push(TextRow { x: r.x + cell.0, y: r.y + 8.0 + i as f32 * cell.1, spans: vec![span(l, TAB_TEXT)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        frame.rows.push(TextRow { x: r.x + cell.0, y: r.y + 8.0 + i as f32 * cell.1, spans: vec![span(l, TAB_TEXT)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     let link_rect = Rect { x: r.x + cell.0, y: r.y + 8.0 + lines.len() as f32 * cell.1, w: link.chars().count() as f32 * cell.0, h: cell.1 };
-    frame.rows.push(TextRow { x: link_rect.x, y: link_rect.y, spans: vec![span(link, COMMAND_INFO_LINK)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    frame.rows.push(TextRow { x: link_rect.x, y: link_rect.y, spans: vec![span(link, COMMAND_INFO_LINK)].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     frame.popups.push(Quad { rect: Rect { y: link_rect.y + cell.1 - 2.0, h: 1.0, ..link_rect }, color: rgba(COMMAND_INFO_LINK, 1.0) });
     (r, link_rect)
 }
@@ -7290,13 +7401,13 @@ pub fn banner(frame: &mut Frame, text: &str, area: Rect, cell: (f32, f32)) -> Re
     cut_out(frame, r, cell.1);
     frame.quads.push(Quad { rect: r, color: rgba(BANNER, 1.0) });
     for (i, line) in lines.into_iter().enumerate() {
-        let span = Span { text: line, color: rgb(0xff, 0xff, 0xff), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        frame.rows.push(TextRow { x: r.x + cell.0, y: r.y + 4.0 + i as f32 * cell.1, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        let span = Span { text: line, color: rgb(0xff, 0xff, 0xff), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        frame.rows.push(TextRow { x: r.x + cell.0, y: r.y + 4.0 + i as f32 * cell.1, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     }
     // The close x, drawn as the info bar's.
     let close = banner_close(r, cell);
-    let x = Span { text: "x".into(), color: rgb(0xff, 0xff, 0xff), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-    frame.rows.push(TextRow { x: close.x + cell.0 / 2.0, y: r.y + 4.0, spans: vec![x].into(), clip: close, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    let x = Span { text: "x".into(), color: rgb(0xff, 0xff, 0xff), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+    frame.rows.push(TextRow { x: close.x + cell.0 / 2.0, y: r.y + 4.0, spans: vec![x].into(), clip: close, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     r
 }
 
@@ -7313,8 +7424,8 @@ pub fn fps_meter(frame: &mut Frame, text: &str, pane_inner: Rect, cell: (f32, f3
     let to_rgb = |c: [f32; 4]| rgb((c[0] * 255.0).round() as u8, (c[1] * 255.0).round() as u8, (c[2] * 255.0).round() as u8);
     cut_out(frame, r, cell.1);
     frame.popups.push(Quad { rect: r, color: rgba(to_rgb(crate::perf_stats::FPS_BG), 1.0) });
-    let span = Span { text: text.to_string(), color: to_rgb(crate::perf_stats::FPS_FG), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-    frame.rows.push(TextRow { x: r.x, y: r.y, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    let span = Span { text: text.to_string(), color: to_rgb(crate::perf_stats::FPS_FG), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+    frame.rows.push(TextRow { x: r.x, y: r.y, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     Some(r)
 }
 
@@ -7350,8 +7461,8 @@ pub fn url_preview(frame: &mut Frame, text: &str, pane: Rect, anchor: Rect, cell
     let r = url_preview_rect(shown.chars().count(), pane, anchor, cell);
     cut_out(frame, r, cell.1);
     frame.popups.push(Quad { rect: r, color: rgba(STAMP_BG, 1.0) });
-    let span = Span { text: shown, color: TAB_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-    frame.rows.push(TextRow { x: r.x + 8.0, y: r.y + 4.0, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE });
+    let span = Span { text: shown, color: TAB_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+    frame.rows.push(TextRow { x: r.x + 8.0, y: r.y + 4.0, spans: vec![span].into(), clip: r, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
     r
 }
 
@@ -7494,7 +7605,7 @@ mod broadcast_tests {
 mod tests {
     #[test]
     fn spans_print_like_a_vec() {
-        let sp = |t: &str| super::Span { text: t.into(), color: crate::palette::rgb(1, 2, 3), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+        let sp = |t: &str| super::Span { text: t.into(), color: crate::palette::rgb(1, 2, 3), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
         let v = vec![sp("ab"), sp("cd")];
         assert_eq!(format!("{:#?}", super::Spans::from(v.clone())), format!("{:#?}", v));
         assert_eq!(format!("{:?}", super::Spans::from(v.clone())), format!("{:?}", v));
@@ -7546,6 +7657,7 @@ mod tests {
             minimal: None,
             colored_outline: 0.5,
             colored_text_prominence: 0.5,
+            hdr_white: None,
         }
     }
 
@@ -8090,11 +8202,11 @@ mod tests {
         use super::*;
         let pane = Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 };
         let bar = Rect { x: 0.0, y: 0.0, w: 100.0, h: 20.0 };
-        let span = |color: Rgb| Span { text: "a".into(), color, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+        let span = |color: Rgb| Span { text: "a".into(), color, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
         let base = || {
             let mut f = Frame::default();
             f.quads.push(Quad { rect: pane, color: rgba(rgb(0, 0, 0), 1.0) });
-            f.rows.push(TextRow { x: 0.0, y: 0.0, spans: vec![span(rgb(9, 9, 9))].into(), clip: pane, scale: 1.0, face: crate::render::DEFAULT_FACE });
+            f.rows.push(TextRow { x: 0.0, y: 0.0, spans: vec![span(rgb(9, 9, 9))].into(), clip: pane, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             // The sessions' overlay: a divider through the bar, an unfocused pane's dim, a
             // beam cursor on the top row, and a link underline below the bar.
             for rect in [
@@ -8110,7 +8222,7 @@ mod tests {
         let layer = || {
             let mut l = Frame::default();
             l.quads.push(Quad { rect: bar, color: rgba(rgb(50, 50, 50), 1.0) });
-            l.rows.push(TextRow { x: 4.0, y: 2.0, spans: vec![span(rgb(200, 100, 0))].into(), clip: bar, scale: 1.0, face: crate::render::DEFAULT_FACE });
+            l.rows.push(TextRow { x: 4.0, y: 2.0, spans: vec![span(rgb(200, 100, 0))].into(), clip: bar, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
             l
         };
         let mut f = base();
@@ -8354,9 +8466,9 @@ mod tests {
         // Overlay quads draw after all text, so a popup's box must not be one: the terminal
         // text under the box is cut out instead, and the popup's own text shows.
         let mut f = Frame::default();
-        let span = Span { text: "terminal".into(), color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+        let span = Span { text: "terminal".into(), color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
         let under = Rect { x: 0.0, y: 0.0, w: 400.0, h: 16.0 };
-        f.rows.push(TextRow { x: 0.0, y: 0.0, spans: vec![span].into(), clip: under, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        f.rows.push(TextRow { x: 0.0, y: 0.0, spans: vec![span].into(), clip: under, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         let bounds = Rect { x: 0.0, y: 0.0, w: 400.0, h: 300.0 };
         completion_list(&mut f, &["one".into(), "two".into()], 0, None, (100.0, 0.0), bounds, (8.0, 16.0), false);
         assert!(f.overlay.is_empty());
@@ -8375,7 +8487,7 @@ mod tests {
         // Terminal text under the tip is cut out; the tip is a popup box, not an overlay.
         let mut f = Frame::default();
         let span = plain_span("terminal".into(), LABEL_TEXT, false);
-        f.rows.push(TextRow { x: 0.0, y: 40.0, spans: vec![span].into(), clip: Rect { x: 0.0, y: 40.0, w: 400.0, h: 16.0 }, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        f.rows.push(TextRow { x: 0.0, y: 40.0, spans: vec![span].into(), clip: Rect { x: 0.0, y: 40.0, w: 400.0, h: 16.0 }, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         tab_tooltip(&mut f, "Name: zsh\nProfile: Default\nCommand: None", (100.0, 40.0), window, cell);
         assert!(f.overlay.is_empty() && f.quads.is_empty());
         let b = f.popups[0].rect;
@@ -8411,8 +8523,8 @@ mod tests {
         let mut f = Frame::default();
         let pane = Rect { x: 0.0, y: 0.0, w: 400.0, h: 160.0 };
         for i in 0..10 {
-            let span = Span { text: format!("line {i}"), color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            f.rows.push(TextRow { x: 0.0, y: i as f32 * 16.0, spans: vec![span].into(), clip: pane, scale: 1.0, face: crate::render::DEFAULT_FACE });
+            let span = Span { text: format!("line {i}"), color: LABEL_TEXT, bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            f.rows.push(TextRow { x: 0.0, y: i as f32 * 16.0, spans: vec![span].into(), clip: pane, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         completion_list(&mut f, &["one".into(), "two".into()], 0, None, (100.0, 64.0), pane, (8.0, 16.0), false);
         let b = f.popups[0].rect;
@@ -9948,6 +10060,171 @@ mod tests {
         assert!(f.overlay.len() > none.overlay.len());
     }
 
+    fn hdr_prefs(text: Option<f32>, cursor: Option<f32>, headroom: f32) -> DrawPrefs {
+        DrawPrefs { hdr: crate::hdr::PaneHdr { headroom, text, cursor }, ..DrawPrefs::default() }
+    }
+
+    fn pane_hdr_in(f: &mut Frame, s: &Screen, rect: Rect, focused: bool, draw: &DrawPrefs) {
+        pane_with(f, s, rect, CELL, focused, &CursorLook::shown(true), draw, None, crate::render::DEFAULT_FACE, None);
+    }
+
+    /// iTerm2 boosts only the focused pane's text, and only on a surface with headroom.
+    #[test]
+    fn hdr_text_row_gain_only_in_focused_pane() {
+        let s = screen(b"hello");
+        let draw = hdr_prefs(Some(3.0), None, 4.0);
+        let (left, right) = (Rect { w: 400.0, ..RECT }, Rect { x: 400.0, w: 400.0, ..RECT });
+        let mut f = Frame::default();
+        pane_hdr_in(&mut f, &s, left, true, &draw);
+        pane_hdr_in(&mut f, &s, right, false, &draw);
+        let (focused, other): (Vec<_>, Vec<_>) = f.rows.iter().partition(|r| r.x < 400.0);
+        assert!(!focused.is_empty() && !other.is_empty());
+        assert!(focused.iter().all(|r| r.gain == 3.0 && r.spans.iter().all(|s| s.hdr)), "{focused:?}");
+        assert!(other.iter().all(|r| r.gain == 1.0 && r.spans.iter().all(|s| !s.hdr)), "{other:?}");
+        // The gain follows the display: a request above the headroom is capped by it.
+        let mut f = Frame::default();
+        pane_hdr_in(&mut f, &s, RECT, true, &hdr_prefs(Some(8.0), None, 2.0));
+        assert!(f.rows.iter().all(|r| r.gain == 2.0));
+    }
+
+    #[test]
+    fn hdr_text_gain_one_on_sdr_surface() {
+        let s = screen(b"hello");
+        let mut f = Frame::default();
+        pane_hdr_in(&mut f, &s, RECT, true, &hdr_prefs(Some(3.0), Some(16.0), 1.0));
+        assert!(!f.rows.is_empty());
+        assert!(f.rows.iter().all(|r| r.gain == 1.0 && r.flags == 0 && r.spans.iter().all(|s| !s.hdr)));
+    }
+
+    /// A cell on a light background keeps its plain color inside a dark profile.
+    #[test]
+    fn hdr_span_flag_off_over_light_cell_background() {
+        let s = screen(b"\x1b[48;2;255;255;255m\x1b[30mW\x1b[0mdark");
+        let mut f = Frame::default();
+        pane_hdr_in(&mut f, &s, RECT, true, &hdr_prefs(Some(3.0), None, 4.0));
+        let spans: Vec<&Span> = f.rows.iter().flat_map(|r| r.spans.iter()).collect();
+        let w = spans.iter().find(|s| s.text == "W").expect("the white cell is a span of its own");
+        assert!(!w.hdr);
+        assert!(spans.iter().any(|s| s.text.starts_with("dark") && s.hdr));
+        // A light profile background boosts nothing at all.
+        let mut light = screen(b"text");
+        light.palette.bg = rgb(255, 255, 255);
+        let mut g = Frame::default();
+        pane_hdr_in(&mut g, &light, RECT, true, &hdr_prefs(Some(3.0), None, 4.0));
+        assert!(g.rows.iter().all(|r| r.gain == 1.0 && r.spans.iter().all(|s| !s.hdr)));
+    }
+
+    /// A focused cursor fills at the requested brightness, bounded by the display's headroom.
+    /// Scene quads are linear, so the fill is the linear value.
+    #[test]
+    fn hdr_cursor_fills_above_one() {
+        let s = screen(b"ab");
+        let mut f = Frame::default();
+        pane_hdr_in(&mut f, &s, RECT, true, &hdr_prefs(None, Some(16.0), 4.0));
+        let want = crate::hdr::cursor_linear(16.0, 4.0);
+        assert_eq!(want, 4.0);
+        assert!(f.quads.iter().any(|q| q.color == [want, want, want, 1.0]), "the block cursor fill");
+        // An SDR surface, or the setting off, leaves the profile's color.
+        for draw in [hdr_prefs(None, Some(16.0), 1.0), hdr_prefs(Some(3.0), None, 4.0)] {
+            let mut g = Frame::default();
+            pane_hdr_in(&mut g, &s, RECT, true, &draw);
+            assert!(g.quads.iter().any(|q| q.color == rgba(s.palette.cursor, 1.0)), "{draw:?}");
+            assert!(!g.quads.iter().any(|q| q.color[0] > 1.0));
+        }
+        // Over a light background nothing goes HDR.
+        let mut light = screen(b"ab");
+        light.palette.bg = rgb(255, 255, 255);
+        let mut g = Frame::default();
+        pane_hdr_in(&mut g, &light, RECT, true, &hdr_prefs(None, Some(16.0), 4.0));
+        assert!(!g.quads.iter().any(|q| q.color[0] > 1.0));
+    }
+
+    /// Every cursor goes HDR white but an unfocused box, which is an outline in the profile's color.
+    #[test]
+    fn unfocused_box_cursor_keeps_profile_color_under_hdr() {
+        let draw = hdr_prefs(None, Some(16.0), 4.0);
+        let s = screen(b"ab");
+        let mut f = Frame::default();
+        pane_hdr_in(&mut f, &s, RECT, false, &draw);
+        let profile = rgba(s.palette.cursor, 1.0);
+        assert_eq!(f.overlay.iter().filter(|q| q.color == profile).count(), 4, "the four edges of the hollow box");
+        assert!(!f.overlay.iter().chain(&f.quads).any(|q| q.color[0] > 1.0));
+        // A beam is forced white even unfocused.
+        let beam = screen(b"\x1b[6 qab");
+        let mut g = Frame::default();
+        pane_hdr_in(&mut g, &beam, RECT, false, &draw);
+        assert!(g.overlay.iter().any(|q| q.color == [4.0, 4.0, 4.0, 1.0]), "{:?}", g.overlay);
+    }
+
+    /// AllowHDR brightens the selected tab's outline white on a wide window, and nothing else.
+    #[test]
+    fn allow_hdr_brightens_selected_tab_outline() {
+        use crate::tab_layout::{self, TabInput};
+        use crate::tab_theme::{Inputs, MinimalKnobs, TabStyle, hdr_outline_white, palette};
+        let inputs = Inputs { system_dark: false, system_high_contrast: false, focused: true, light_darkness: 0.07, dark_darkness: 0.5, high_visibility: true, session_bg: rgb(0, 0, 0), dimming: 0.0, minimal: MinimalKnobs::default(), colored_outline: 0.5, colored_text_prominence: 0.5, tabs: 2 };
+        let looks = vec![TabLook { title: "one".into(), number: 1, color: Some(rgb(255, 0, 0)), ..TabLook::default() }, TabLook { title: "two".into(), number: 2, ..TabLook::default() }];
+        let items: Vec<TabInput> = looks
+            .iter()
+            .map(|l| TabInput { title: l.title.clone(), subtitle: String::new(), icon: false, processing: false, number: l.number, pinned: false, group: None, hidden: false, graphic: false, letter: String::new() })
+            .collect();
+        let s = tab_layout::Settings::from_globals(&crate::globals::Globals::empty(std::path::Path::new("unused.toml")));
+        let six = |t: &str, _pt: f32, _bold: bool| t.chars().count() as f32 * 6.0;
+        let bar = tab_layout::build(&items, 1, 400.0, 0.0, None, &s, &six);
+        let area = Rect { x: 0.0, y: 10.0, w: 400.0, h: 24.0 };
+        let draw = |white: Option<f32>| {
+            let mut f = Frame::default();
+            let mut pal = palette(TabStyle::Light, &inputs);
+            pal.hdr_white = white;
+            tab_bar(&mut f, &looks, 1, &bar, area, 1.0, 0.1, 20.0, true, false, &pal);
+            f
+        };
+        let plain = draw(None);
+        let white = |a: f32| rgba(rgb(255, 255, 255), a);
+        assert_eq!(plain.quads.iter().filter(|q| q.color == white(0.5)).count(), 4, "today's outer ring");
+        // AllowHDR on, wide window with headroom 2: the white is 2.0, the black ring stays.
+        let wide = draw(hdr_outline_white(true, 2.0));
+        assert_eq!(wide.quads.iter().filter(|q| q.color == [2.0, 2.0, 2.0, 0.5]).count(), 4);
+        assert_eq!(wide.quads.iter().filter(|q| q.color == white(0.5)).count(), 0);
+        assert_eq!(wide.quads.len(), plain.quads.len());
+        // AllowHDR off, or an SDR surface: the frame is today's.
+        assert_eq!(hdr_outline_white(false, 2.0), None);
+        assert_eq!(hdr_outline_white(true, 1.0), None);
+        assert_eq!(draw(hdr_outline_white(false, 2.0)), plain);
+        assert_eq!(draw(hdr_outline_white(true, 1.0)), plain);
+    }
+
+    /// HDR settings on an SDR surface draw the frame they always did, to the byte of its Debug text.
+    #[test]
+    fn sdr_frame_is_unchanged() {
+        let s = screen(b"hello \x1b[31mred\x1b[0m");
+        let plain = {
+            let mut f = Frame::default();
+            pane(&mut f, &s, RECT, CELL, true, &CursorLook::shown(true));
+            f
+        };
+        let mut with_settings = Frame::default();
+        pane_hdr_in(&mut with_settings, &s, RECT, true, &hdr_prefs(Some(3.0), Some(16.0), 1.0));
+        assert_eq!(with_settings, plain);
+        assert_eq!(format!("{with_settings:?}"), format!("{plain:?}"));
+        assert!(!format!("{plain:?}").contains("hdr") && !format!("{plain:?}").contains("gain"));
+        assert_eq!(plain.hdr, crate::hdr::FrameHdr::default());
+    }
+
+    /// A Display P3 palette marks its rows and decodes its quads to linear sRGB.
+    #[test]
+    fn p3_palette_marks_rows_and_decodes_quads() {
+        let mut s = screen(b"hi");
+        s.palette.encoding = crate::palette::Encoding::DisplayP3;
+        let mut f = Frame::default();
+        pane(&mut f, &s, RECT, CELL, true, &CursorLook::shown(true));
+        assert!(!f.rows.is_empty() && f.rows.iter().all(|r| r.flags == glyphon::ROW_P3_ENCODED && r.gain == 1.0));
+        let red = pane_rgba(crate::palette::Encoding::DisplayP3, rgb(255, 0, 0), 1.0);
+        assert!(red[0] > 1.0 && red[1] < 0.0, "{red:?}");
+        assert_eq!(pane_rgba(crate::palette::Encoding::Srgb, rgb(255, 0, 0), 1.0), rgba(rgb(255, 0, 0), 1.0));
+        let gray = pane_rgba(crate::palette::Encoding::DisplayP3, rgb(128, 128, 128), 1.0);
+        assert!((gray[0] - gray[1]).abs() < 1e-3 && (gray[1] - gray[2]).abs() < 1e-3, "a gray stays gray");
+    }
+
     #[test]
     fn polygon_fill_covers_the_shape() {
         let area = |q: &[Quad]| q.iter().map(|q| q.rect.w * q.rect.h).sum::<f32>();
@@ -11324,7 +11601,7 @@ mod tests {
     fn adjacent_labels_follow_iterm2() {
         let col = Rect { x: 700.0, y: 0.0, w: 100.0, h: 200.0 };
         let labels: Vec<(usize, String)> = vec![(2, "14:02:09".into()), (3, "14:02:09".into()), (4, "14:02:10".into())];
-        let text_row = |y: f32| TextRow { x: 0.0, y, spans: Default::default(), clip: Rect { x: 0.0, y, w: 800.0, h: 20.0 }, scale: 1.0, face: crate::render::DEFAULT_FACE };
+        let text_row = |y: f32| TextRow { x: 0.0, y, spans: Default::default(), clip: Rect { x: 0.0, y, w: 800.0, h: 20.0 }, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 };
         let mut f = Frame::default();
         f.rows.push(text_row(40.0));
         timestamps(&mut f, &labels, Rect { x: 0.0, y: 0.0, w: 700.0, h: 200.0 }, CELL, Some(col), STAMP_COLORS);
@@ -11356,7 +11633,7 @@ mod tests {
     fn adjacent_labels_wider_than_the_column_extend_over_the_text() {
         let col = Rect { x: 700.0, y: 0.0, w: 40.0, h: 100.0 };
         let text = Rect { x: 0.0, y: 0.0, w: 700.0, h: 100.0 };
-        let text_row = |y: f32| TextRow { x: 0.0, y, spans: Default::default(), clip: Rect { x: 0.0, y, w: 700.0, h: 20.0 }, scale: 1.0, face: crate::render::DEFAULT_FACE };
+        let text_row = |y: f32| TextRow { x: 0.0, y, spans: Default::default(), clip: Rect { x: 0.0, y, w: 700.0, h: 20.0 }, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 };
         let mut f = Frame::default();
         f.rows.push(text_row(0.0));
         f.rows.push(text_row(20.0));
@@ -11611,8 +11888,8 @@ mod tests {
         pane_with(&mut f, &s, pane, CELL, false, &CursorLook::shown(false), &DrawPrefs::default(), None, crate::render::DEFAULT_FACE, None);
         let info = Rect { x: 0.0, y: 0.0, w: 160.0, h: 12.0 };
         let corner = Rect { x: 120.0, y: 12.0, w: 40.0, h: 20.0 };
-        let span = Span { text: "Allow?".into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        f.rows.push(TextRow { x: 4.0, y: 0.0, spans: vec![span].into(), clip: info, scale: 1.0, face: crate::render::DEFAULT_FACE });
+        let span = Span { text: "Allow?".into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        f.rows.push(TextRow { x: 4.0, y: 0.0, spans: vec![span].into(), clip: info, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
         let band = Rect { x: 0.0, y: 0.0, w: 160.0, h: 32.0 };
         offscreen_band(&mut f, &s, band, (0.0, 8.0), CELL, 0, ([0.1, 0.1, 0.1, 0.5], [0.5, 0.5, 0.5, 1.0]), crate::render::DEFAULT_FACE, &[info, corner]);
         let touches = |a: Rect, b: Rect| a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
@@ -11699,14 +11976,14 @@ mod tests {
         base.quads.push(Quad { rect: Rect { x: 0.0, y: 0.0, w: 399.0, h: 600.0 }, color: rgba(rgb(20, 20, 24), 1.0) });
         base.quads.push(Quad { rect: Rect { x: 401.0, y: 0.0, w: 399.0, h: 600.0 }, color: rgba(rgb(20, 20, 24), 1.0) });
         dividers(&mut base, &[Divider { rect: Rect { x: 399.0, y: 0.0, w: 2.0, h: 600.0 }, path: vec![], axis: crate::layout::Axis::Row, parent: tiled_area }], rgb(80, 80, 90));
-        let sp = |t: &str| super::Span { text: t.into(), color: rgb(220, 220, 220), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        base.rows.push(TextRow { x: 350.0, y: 120.0, spans: vec![sp("tiled text")].into(), clip: Rect { x: 350.0, y: 120.0, w: 120.0, h: 20.0 }, scale: 1.0, face: 0 });
+        let sp = |t: &str| super::Span { text: t.into(), color: rgb(220, 220, 220), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        base.rows.push(TextRow { x: 350.0, y: 120.0, spans: vec![sp("tiled text")].into(), clip: Rect { x: 350.0, y: 120.0, w: 120.0, h: 20.0 }, scale: 1.0, face: 0, gain: 1.0, flags: 0 });
 
         // Float covers [200..600, 100..400], straddling the divider and tiled text.
         let float_rect = Rect { x: 200.0, y: 100.0, w: 400.0, h: 300.0 };
         let mut float_layer = Frame::default();
         float_layer.quads.push(Quad { rect: float_rect, color: rgba(rgb(30, 32, 40), 1.0) });
-        float_layer.rows.push(TextRow { x: 210.0, y: 130.0, spans: vec![sp("float text")].into(), clip: float_rect, scale: 1.0, face: 0 });
+        float_layer.rows.push(TextRow { x: 210.0, y: 130.0, spans: vec![sp("float text")].into(), clip: float_rect, scale: 1.0, face: 0, gain: 1.0, flags: 0 });
         draw_float_chrome(&mut float_layer, float_rect, 1.0, rgb(100, 150, 255), 1.0, true);
 
         lay_float_over(&mut base, float_layer, float_rect, 20.0, 1.0);

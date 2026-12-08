@@ -197,12 +197,12 @@ impl App {
             return;
         }
         let s = self.scale();
-        let span = |text: String, color: crate::palette::Rgb, bold: bool| Span { text, color, bold, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+        let span = |text: String, color: crate::palette::Rgb, bold: bool| Span { text, color, bold, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
         let mix = |a: crate::palette::Rgb, b: crate::palette::Rgb, t: f32| {
             let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8;
             crate::palette::Rgb { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b) }
         };
-        let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect| TextRow { x, y, spans: spans.into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE };
+        let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect| TextRow { x, y, spans: spans.into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 };
         for (pane, panel) in panels {
             let Some(p) = self.panes.get(&pane) else { continue };
             let (bg, fg, selected) = p.screen_colors();

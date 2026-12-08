@@ -212,6 +212,7 @@ fn shape_hash(spans: &[Span], w: f32, scale: f32, face: u16, badge_bold: bool) -
     for s in spans {
         s.text.hash(&mut h);
         ((s.color.r, s.color.g, s.color.b), s.bold, s.italic, s.alt_font, s.icon, s.prose, s.badge, s.toolbelt, s.fake_bold, s.ligatures, s.mask, s.font).hash(&mut h);
+        s.hdr.hash(&mut h);
     }
     h.finish()
 }
@@ -1575,7 +1576,7 @@ impl Renderer {
                 let hit = |s: &Span| struck(s) && fonts::double_strike_shift(fonts::MaskMode::from_code(s.mask), self.scale) == shift;
                 out.push(TextRow {
                     x: row.x + shift,
-                    spans: row.spans.iter().map(|s| if hit(s) { s.clone() } else { Span { text: blank(&s.text), color: s.color, bold: false, italic: false, alt_font: s.alt_font, icon: s.icon, prose: s.prose, badge: s.badge, toolbelt: s.toolbelt, fake_bold: false, ligatures: s.ligatures, mask: s.mask, font: s.font } }).collect(),
+                    spans: row.spans.iter().map(|s| if hit(s) { s.clone() } else { Span { text: blank(&s.text), color: s.color, bold: false, italic: false, alt_font: s.alt_font, icon: s.icon, prose: s.prose, badge: s.badge, toolbelt: s.toolbelt, fake_bold: false, ligatures: s.ligatures, mask: s.mask, font: s.font, hdr: s.hdr } }).collect(),
                     ..row.clone()
                 });
             }
@@ -1802,6 +1803,8 @@ impl Renderer {
                 .color(Color::rgb(s.color.r, s.color.g, s.color.b))
                 .weight(weight)
                 .style(if slant { Style::Italic } else { Style::Normal });
+            // The glyphs the row's gain applies to (the shader boosts only these).
+            let attrs = if s.hdr { attrs.metadata(glyphon::GLYPH_META_HDR) } else { attrs };
             attrs
         }).collect();
         buffer.set_rich_text(pieces(&row.spans, &attrs, &tracking, &[]), &base, Shaping::Advanced, None);
@@ -1957,7 +1960,8 @@ impl Renderer {
         images(&mut list.picture, &frame.images);
         list.clear = frame.clear;
         list.size = (width, height);
-        list.quad_uniform = [width as f32, height as f32, 0.0, 0.0];
+        list.quad_uniform = [width as f32, height as f32, crate::draw_list::quad_flags(frame.hdr.output_p3, false), 0.0];
+        list.hdr = frame.hdr;
         list.under = verts(&self.verts[QuadBuf::Under.index()]);
         list.pops = verts(&self.verts[QuadBuf::Pops.index()]);
         list.over = verts(&self.verts[QuadBuf::Over.index()]);
@@ -1974,7 +1978,7 @@ impl Renderer {
         let shaped = self.buffers.iter().zip(rows.iter().copied());
         // A row's scale is already in its buffer's metrics, so every area draws at scale 1.
         let areas = shaped.clone().map(|((buffer, ..), r)| TextArea { buffer, left: r.x, top: r.y, scale: 1.0, bounds: clip(r), default_color: white, custom_glyphs: &[] });
-        let row_areas = shaped.map(|((buffer, .., serial), r)| RowArea { serial: *serial, buffer, left: r.x, top: r.y, bounds: clip(r), default_color: white, gain: 1.0, flags: 0 });
+        let row_areas = shaped.map(|((buffer, .., serial), r)| RowArea { serial: *serial, buffer, left: r.x, top: r.y, bounds: clip(r), default_color: white, gain: r.gain, flags: r.flags });
         // Box and block glyphs: one more `TextArea` per clip rectangle, an empty buffer carrying the
         // glyphs as custom glyphs (rasterized by `boxdraw` on request, cached by id and size).
         let blank = &self.blank;
@@ -2412,10 +2416,12 @@ pub(crate) mod tests {
                     .map(|i| TextRow {
                         x: 4.0,
                         y: i as f32 * 18.0,
-                        spans: vec![Span { text: format!("row {i} the quick brown fox jumps over the lazy dog 0123456789"), color: rgb(220, 220, 220), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }].into(),
+                        spans: vec![Span { text: format!("row {i} the quick brown fox jumps over the lazy dog 0123456789"), color: rgb(220, 220, 220), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }].into(),
                         clip: Rect { x: 0.0, y: i as f32 * 18.0, w: 1200.0, h: 18.0 },
                         scale: 1.0,
                         face: crate::render::DEFAULT_FACE,
+                        gain: 1.0,
+                        flags: 0,
                     })
                     .collect();
                 let frame = Frame { clear: rgba(rgb(10, 10, 10), 1.0), rows, ..Default::default() };
@@ -2509,10 +2515,12 @@ pub(crate) mod tests {
         let block = |x: f32, y: f32, face: u16| TextRow {
             x,
             y,
-            spans: vec![Span { text: "\u{2588}".repeat(4), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }].into(),
+            spans: vec![Span { text: "\u{2588}".repeat(4), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }].into(),
             clip: Rect { x: 0.0, y, w: w as f32, h: if face == 1 { c1.1 } else { c2.1 } },
             scale: 1.0,
             face,
+            gain: 1.0,
+            flags: 0,
         };
         let frame = Frame { clear: rgba(rgb(0, 0, 0), 1.0), rows: vec![block(0.0, 0.0, 1), block(0.0, c1.1 + 2.0, 2)], ..Default::default() };
         r.draw(&frame, &view, w, h).unwrap();
@@ -2525,6 +2533,80 @@ pub(crate) mod tests {
         assert!((one - 4.0 * c1.0).abs() < c1.0 / 2.0, "face 1 ends at {one}, its cells at {}", 4.0 * c1.0);
         assert!((two - 4.0 * c2.0).abs() < c2.0 / 2.0, "face 2 ends at {two}, its cells at {}", 4.0 * c2.0);
         assert!(two > one + 2.0, "the larger face is wider: {one} {two}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn half_to_f32(bits: u16) -> f32 {
+        let (sign, exp, frac) = ((bits >> 15) & 1, ((bits >> 10) & 0x1f) as i32, (bits & 0x3ff) as f32);
+        let v = match exp {
+            0 => frac * 2f32.powi(-24),
+            31 => f32::INFINITY,
+            _ => (1.0 + frac / 1024.0) * 2f32.powi(exp - 15),
+        };
+        if sign == 1 { -v } else { v }
+    }
+
+    /// An HDR row on a half-float target reaches the CPU twin's brightness: `hdr::boost` of white
+    /// at gain 3 and headroom 2 is 2.0, the same row without the HDR glyph bit stays 1.0, and a
+    /// frame whose headroom is 1 stays 1.0 whatever the gain.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn hdr_row_reaches_the_boost_twin_on_a_float_target() {
+        let (device, queue) = device();
+        let format = wgpu::TextureFormat::Rgba16Float;
+        let mut r = test_renderer(&device, &queue, format, "Cascadia Mono", 16.0);
+        let (cw, ch) = r.cell;
+        let (w, h) = (256u32, 64u32);
+        let block = |y: f32, hdr: bool| TextRow {
+            x: 0.0,
+            y,
+            spans: vec![Span { hdr, ..masked("\u{2588}\u{2588}\u{2588}\u{2588}", false, 0) }].into(),
+            clip: Rect { x: 0.0, y, w: w as f32, h: ch },
+            scale: 1.0,
+            face: DEFAULT_FACE,
+            gain: 3.0,
+            flags: 0,
+        };
+        let shoot_at = |r: &mut Renderer, headroom: f32| -> (f32, f32) {
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            let frame = Frame { clear: [0.0, 0.0, 0.0, 1.0], rows: vec![block(0.0, true), block(ch + 2.0, false)], hdr: crate::hdr::FrameHdr { headroom, output_p3: false }, ..Default::default() };
+            r.draw(&frame, &view, w, h).unwrap();
+            // 8 bytes a texel; rows are padded to 256 bytes for the copy.
+            let row_bytes = (w * 8).next_multiple_of(256);
+            let buf = device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (row_bytes * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
+            enc.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row_bytes), rows_per_image: Some(h) } },
+                wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            );
+            queue.submit(Some(enc.finish()));
+            buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let data = buf.slice(..).get_mapped_range().unwrap().to_vec();
+            let red_at = |x: f32, y: f32| {
+                let at = (y as u32 * row_bytes + x as u32 * 8) as usize;
+                half_to_f32(u16::from_le_bytes([data[at], data[at + 1]]))
+            };
+            (red_at(1.5 * cw, ch / 2.0), red_at(1.5 * cw, ch + 2.0 + ch / 2.0))
+        };
+        let want = crate::hdr::boost([1.0; 3], 3.0, 2.0)[0];
+        assert_eq!(want, 2.0);
+        let (boosted, plain) = shoot_at(&mut r, 2.0);
+        assert!((boosted - want).abs() < 0.02, "the HDR row is {boosted}, the twin says {want}");
+        assert!((plain - 1.0).abs() < 0.02, "the row without the glyph bit is {plain}");
+        let (sdr, _) = shoot_at(&mut r, 1.0);
+        assert!((sdr - 1.0).abs() < 0.02, "no headroom, no boost: {sdr}");
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -2651,9 +2733,9 @@ pub(crate) mod tests {
         let view = tex.create_view(&Default::default());
         // The pixels of "W" drawn in `face` as a bold and italic span as asked.
         let shot = |r: &mut Renderer, face: u16, bold: bool, italic: bool, mask: u8| -> Vec<u8> {
-            let span = Span { text: "W".into(), color: rgb(255, 255, 255), bold, italic, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: bold, ligatures: 0, mask, font: 0 };
+            let span = Span { text: "W".into(), color: rgb(255, 255, 255), bold, italic, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: bold, ligatures: 0, mask, font: 0, hdr: false };
             let cell = r.face_cell(face);
-            let row = TextRow { x: 4.0, y: 4.0, spans: vec![span].into(), clip: Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 }, scale: 1.0, face };
+            let row = TextRow { x: 4.0, y: 4.0, spans: vec![span].into(), clip: Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 }, scale: 1.0, face, gain: 1.0, flags: 0 };
             let frame = Frame { clear: rgba(rgb(0, 0, 0), 1.0), rows: vec![row], ..Default::default() };
             r.draw(&frame, &view, w, h).unwrap();
             let _ = cell;
@@ -2773,14 +2855,14 @@ pub(crate) mod tests {
         let view = tex.create_view(&Default::default());
         let face = r.face(&key("Cascadia Code", 20.0, 1.0, 1.0));
         let cw = r.face_cell(face).0;
-        let sp = |text: &str, ligatures: u8| Span { text: text.into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures, mask: 0, font: 0 };
+        let sp = |text: &str, ligatures: u8| Span { text: text.into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures, mask: 0, font: 0, hdr: false };
         let clip = Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 };
         let mut shot = |rows: Vec<TextRow>| -> Vec<u8> {
             let frame = Frame { clear: rgba(rgb(0, 0, 0), 1.0), rows, ..Default::default() };
             r.draw(&frame, &view, w, h).unwrap();
             read(&device, &queue, &tex, w, h)
         };
-        let row = |x: f32, spans: Vec<Span>| TextRow { x, y: 4.0, spans: spans.into(), clip, scale: 1.0, face };
+        let row = |x: f32, spans: Vec<Span>| TextRow { x, y: 4.0, spans: spans.into(), clip, scale: 1.0, face, gain: 1.0, flags: 0 };
         let flat = shot(vec![row(4.0, vec![sp("a->b", 0)])]);
         let joined = shot(vec![row(4.0, vec![sp("a->b", 2)])]);
         assert_ne!(flat, joined, "level 2 joins the arrow in Cascadia Code, level 0 does not");
@@ -2920,10 +3002,12 @@ pub(crate) mod tests {
             rows: vec![TextRow {
                 x: 0.0,
                 y: 0.0,
-                spans: vec![Span { text: "\u{2588}".repeat(n), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }].into(),
+                spans: vec![Span { text: "\u{2588}".repeat(n), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }].into(),
                 clip: Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 },
                 scale: 1.0,
                 face: crate::render::DEFAULT_FACE,
+                gain: 1.0,
+                flags: 0,
             }],
             glyphs: vec![],
             overlay: vec![],
@@ -2935,6 +3019,7 @@ pub(crate) mod tests {
             backgrounds: vec![],
             face_heights: vec![],
             fx: None,
+            hdr: Default::default(),
             pending: Default::default(),
         };
         r.draw(&frame, &view, w, h).unwrap();
@@ -2968,10 +3053,12 @@ pub(crate) mod tests {
             rows: vec![TextRow {
                 x: 0.0,
                 y: 0.0,
-                spans: vec![Span { text: text.into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }].into(),
+                spans: vec![Span { text: text.into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }].into(),
                 clip: Rect { x: 0.0, y: 0.0, w: 600.0, h: 32.0 },
                 scale: 1.0,
                 face: crate::render::DEFAULT_FACE,
+                gain: 1.0,
+                flags: 0,
             }],
             glyphs: vec![],
             overlay: vec![],
@@ -2983,6 +3070,7 @@ pub(crate) mod tests {
             backgrounds: vec![],
             face_heights: vec![],
             fx: None,
+            hdr: Default::default(),
             pending: Default::default(),
         };
         r.draw(&frame, &view, 600, 32).unwrap();
@@ -3060,8 +3148,8 @@ pub(crate) mod tests {
     fn interface_text_draws_at_its_measured_width() {
         let mut r = font_renderer("DejaVu Sans Mono", 16.0);
         for (text, bold) in [("Allow? New Tab", false), ("iiil WWW mmm", true)] {
-            let span = Span { text: text.into(), color: rgb(255, 255, 255), bold, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-            let row = TextRow { x: 0.0, y: 0.0, spans: vec![span].into(), clip: Rect { x: 0.0, y: 0.0, w: 600.0, h: 32.0 }, scale: 1.0, face: DEFAULT_FACE };
+            let span = Span { text: text.into(), color: rgb(255, 255, 255), bold, italic: false, alt_font: false, icon: false, prose: true, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            let row = TextRow { x: 0.0, y: 0.0, spans: vec![span].into(), clip: Rect { x: 0.0, y: 0.0, w: 600.0, h: 32.0 }, scale: 1.0, face: DEFAULT_FACE, gain: 1.0, flags: 0 };
             let frame = Frame { rows: vec![row], ..Frame::default() };
             drawn_xs(&mut r, &frame, 600, 32);
             let end = r.buffers[0].0.layout_runs().flat_map(|run| run.glyphs.iter().map(|g| g.x + g.w).collect::<Vec<_>>()).fold(0.0, f32::max);
@@ -3177,7 +3265,7 @@ pub(crate) mod tests {
 
     /// One frame row per slot, `y` rows down, in face `face`.
     fn slot_row(y: usize, spans: Vec<Span>, face: u16) -> TextRow {
-        TextRow { x: 0.0, y: y as f32 * 24.0, spans: spans.into(), clip: Rect { x: 0.0, y: y as f32 * 24.0, w: 800.0, h: 24.0 }, scale: 1.0, face }
+        TextRow { x: 0.0, y: y as f32 * 24.0, spans: spans.into(), clip: Rect { x: 0.0, y: y as f32 * 24.0, w: 800.0, h: 24.0 }, scale: 1.0, face, gain: 1.0, flags: 0 }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -3443,14 +3531,14 @@ pub(crate) mod tests {
 
     /// Every glyph of a frame row drawn in the renderer's default face: (x, font size).
     fn row_glyphs(r: &mut Renderer, spans: Vec<Span>) -> Vec<(f32, f32)> {
-        let row = TextRow { x: 0.0, y: 0.0, spans: spans.into(), clip: Rect { x: 0.0, y: 0.0, w: 600.0, h: 32.0 }, scale: 1.0, face: DEFAULT_FACE };
+        let row = TextRow { x: 0.0, y: 0.0, spans: spans.into(), clip: Rect { x: 0.0, y: 0.0, w: 600.0, h: 32.0 }, scale: 1.0, face: DEFAULT_FACE, gain: 1.0, flags: 0 };
         let frame = Frame { rows: vec![row], ..Frame::default() };
         drawn_xs(r, &frame, 600, 32);
         r.buffers[0].0.layout_runs().flat_map(|run| run.glyphs.iter().map(|g| (g.x, g.font_size)).collect::<Vec<_>>()).collect()
     }
 
     fn terminal_span(text: &str, bold: bool, italic: bool) -> Span {
-        Span { text: text.into(), color: rgb(255, 255, 255), bold, italic, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: bold, ligatures: 0, mask: 0, font: 0 }
+        Span { text: text.into(), color: rgb(255, 255, 255), bold, italic, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: bold, ligatures: 0, mask: 0, font: 0, hdr: false }
     }
 
     /// A zoom lands the font on a fractional pixel size (13 pt at 2x is 34.67 px). Every glyph of a
@@ -3548,7 +3636,7 @@ pub(crate) mod tests {
             for h in [1.0f32, 1.25] {
                 r.set_fonts(family, None, px, h, 1.0);
                 let span = Span { ligatures: 1, ..terminal_span(text, false, false) };
-                let row = TextRow { x: 0.0, y: 0.0, spans: vec![span].into(), clip: Rect { x: 0.0, y: 0.0, w: 600.0, h: 32.0 }, scale: 1.0, face: DEFAULT_FACE };
+                let row = TextRow { x: 0.0, y: 0.0, spans: vec![span].into(), clip: Rect { x: 0.0, y: 0.0, w: 600.0, h: 32.0 }, scale: 1.0, face: DEFAULT_FACE, gain: 1.0, flags: 0 };
                 drawn_xs(&mut r, &Frame { rows: vec![row], ..Frame::default() }, 600, 32);
                 let glyphs: Vec<(usize, f32)> = r.buffers[0].0.layout_runs().flat_map(|run| run.glyphs.iter().map(|g| (g.start, g.x)).collect::<Vec<_>>()).collect();
                 assert_eq!(glyphs.iter().map(|g| g.0).collect::<Vec<_>>(), vec![0, 1, 3, 4, 7, 8, 9, 10], "the two arrows are ligatures");
@@ -5850,10 +5938,12 @@ pub(crate) mod tests {
             rows: vec![TextRow {
                 x: 36.0,
                 y: 0.0,
-                spans: vec![Span { text: "\u{2588}".into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }].into(),
+                spans: vec![Span { text: "\u{2588}".into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }].into(),
                 clip: Rect { x: 32.0, y: 0.0, w: 32.0, h: 32.0 },
                 scale: 1.0,
                 face: crate::render::DEFAULT_FACE,
+                gain: 1.0,
+                flags: 0,
             }],
             glyphs: vec![],
             overlay: vec![],
@@ -5865,6 +5955,7 @@ pub(crate) mod tests {
             backgrounds: vec![],
             face_heights: vec![],
             fx: None,
+            hdr: Default::default(),
             pending: Default::default(),
         };
         r.draw(&frame, &view, w, h).unwrap();
@@ -5892,10 +5983,12 @@ pub(crate) mod tests {
             rows: vec![TextRow {
                 x: 0.0,
                 y: 0.0,
-                spans: vec![Span { text: " \u{2588} ".into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }].into(),
+                spans: vec![Span { text: " \u{2588} ".into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }].into(),
                 clip: Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 },
                 scale: 1.0,
                 face: crate::render::DEFAULT_FACE,
+                gain: 1.0,
+                flags: 0,
             }],
             underlines: vec![Quad { rect: Rect { x: 0.0, y, w: cw * 3.0, h: 1.0 }, color: red }],
             strikes: vec![Quad { rect: Rect { x: 0.0, y: y + 2.0, w: cw * 3.0, h: 1.0 }, color: red }],
@@ -5934,8 +6027,8 @@ pub(crate) mod tests {
         let y = (ch / 2.0).floor();
         let red = rgba(rgb(255, 0, 0), 1.0);
         let clip = Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 };
-        let span = |text: &str, badge: bool| Span { text: text.into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        let row = |x: f32, text: &str, badge: bool| TextRow { x, y: 0.0, spans: vec![span(text, badge)].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE };
+        let span = |text: &str, badge: bool| Span { text: text.into(), color: rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        let row = |x: f32, text: &str, badge: bool| TextRow { x, y: 0.0, spans: vec![span(text, badge)].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 };
         let frame = |rows: Vec<TextRow>| Frame {
             clear: rgba(rgb(0, 0, 0), 1.0),
             rows,
@@ -5960,7 +6053,7 @@ pub(crate) mod tests {
 
     /// A span of terminal text in `mask` mode (0 smooth, 1 aliased, 2 thin strokes).
     fn masked(text: &str, bold: bool, mask: u8) -> Span {
-        Span { text: text.into(), color: rgb(255, 255, 255), bold, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: bold, ligatures: 0, mask, font: 0 }
+        Span { text: text.into(), color: rgb(255, 255, 255), bold, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: bold, ligatures: 0, mask, font: 0, hdr: false }
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -5968,7 +6061,7 @@ pub(crate) mod tests {
     fn shoot(r: &mut Renderer, device: &wgpu::Device, queue: &wgpu::Queue, face: u16, spans: Vec<Span>, (w, h): (u32, u32)) -> Vec<u8> {
         let tex = target(device, w, h);
         let view = tex.create_view(&Default::default());
-        let row = TextRow { x: 4.0, y: 4.0, spans: spans.into(), clip: Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 }, scale: 1.0, face };
+        let row = TextRow { x: 4.0, y: 4.0, spans: spans.into(), clip: Rect { x: 0.0, y: 0.0, w: w as f32, h: h as f32 }, scale: 1.0, face, gain: 1.0, flags: 0 };
         let frame = Frame { clear: rgba(rgb(0, 0, 0), 1.0), rows: vec![row], ..Default::default() };
         r.draw(&frame, &view, w, h).unwrap();
         read(device, queue, &tex, w, h)
@@ -6051,11 +6144,13 @@ pub(crate) mod tests {
                 clip,
                 scale: 1.0,
                 face: big,
+                gain: 1.0,
+                flags: 0,
             })
             .collect();
         // The same rows `shoot` draws, moved 3456 right so their 64 by 40 crops are comparable, and
         // first in the frame: they are prepared (in use) before the ideographs make the atlas grow.
-        let mut rows: Vec<TextRow> = [(100.0, 1u8), (300.0, 2u8)].into_iter().map(|(y, mask)| TextRow { x: 3460.0, y, spans: vec![masked("W", false, mask)].into(), clip, scale: 1.0, face }).collect();
+        let mut rows: Vec<TextRow> = [(100.0, 1u8), (300.0, 2u8)].into_iter().map(|(y, mask)| TextRow { x: 3460.0, y, spans: vec![masked("W", false, mask)].into(), clip, scale: 1.0, face, gain: 1.0, flags: 0 }).collect();
         rows.extend(ideographs);
         let tex = target(&device, bw, bh);
         let view = tex.create_view(&Default::default());
@@ -6183,6 +6278,8 @@ pub(crate) mod tests {
                 clip: Rect { x: 0.0, y: 0.0, w: bw as f32, h: bh as f32 },
                 scale: 1.0,
                 face: big,
+                gain: 1.0,
+                flags: 0,
             })
             .collect();
         let tex = target(&device, bw, bh);
@@ -6203,7 +6300,7 @@ pub(crate) mod tests {
         };
         let plain = r.face(&key(&family, 20.0, 1.0, 1.0));
         assert_eq!(r.face_bold(plain), None);
-        let row = |mask: u8| TextRow { x: 10.0, y: 0.0, spans: vec![masked("W", true, mask)].into(), clip: Rect { x: 0.0, y: 0.0, w: 100.0, h: 40.0 }, scale: 1.0, face: plain };
+        let row = |mask: u8| TextRow { x: 10.0, y: 0.0, spans: vec![masked("W", true, mask)].into(), clip: Rect { x: 0.0, y: 0.0, w: 100.0, h: 40.0 }, scale: 1.0, face: plain, gain: 1.0, flags: 0 };
         let shift = |r: &Renderer, mask: u8| r.double_strikes(&[row(mask)]).iter().map(|d| d.x - 10.0).collect::<Vec<f32>>();
         assert_eq!(shift(&r, 1), vec![1.0], "aliased: one pixel");
         assert_eq!(shift(&r, 0), vec![0.0], "anti-aliased at 1x: the copy lands in place");
@@ -6259,7 +6356,7 @@ pub(crate) mod tests {
         let frame_of = |from: usize| {
             let mut f = Frame::default();
             for (slot, text) in lines[from..from + 20].iter().enumerate() {
-                f.rows.push(TextRow { x: 10.0, y: slot as f32 * 20.0, spans: vec![masked(text, false, 0)].into(), clip: Rect { x: 0.0, y: 0.0, w: 400.0, h: 400.0 }, scale: 1.0, face: DEFAULT_FACE });
+                f.rows.push(TextRow { x: 10.0, y: slot as f32 * 20.0, spans: vec![masked(text, false, 0)].into(), clip: Rect { x: 0.0, y: 0.0, w: 400.0, h: 400.0 }, scale: 1.0, face: DEFAULT_FACE, gain: 1.0, flags: 0 });
             }
             f
         };
@@ -6278,7 +6375,7 @@ pub(crate) mod tests {
         let mut r = test_renderer(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, "Cascadia Mono", 16.0);
         let mut f = Frame::default();
         for y in [0.0, 30.0] {
-            f.rows.push(TextRow { x: 10.0, y, spans: vec![masked("same", false, 0)].into(), clip: Rect { x: 0.0, y: 0.0, w: 400.0, h: 100.0 }, scale: 1.0, face: DEFAULT_FACE });
+            f.rows.push(TextRow { x: 10.0, y, spans: vec![masked("same", false, 0)].into(), clip: Rect { x: 0.0, y: 0.0, w: 400.0, h: 100.0 }, scale: 1.0, face: DEFAULT_FACE, gain: 1.0, flags: 0 });
         }
         r.draw_offscreen(&f, 200, 100).unwrap();
         r.draw_offscreen(&f, 200, 100).unwrap();
@@ -6294,7 +6391,7 @@ pub(crate) mod tests {
     fn split_levels_keeps_every_frame_row_in_its_slot() {
         let r = font_renderer("Cascadia Mono", 16.0);
         let level = |text: &str, ligatures: u8| Span { ligatures, ..masked(text, false, 0) };
-        let row = |y: f32, spans: Vec<Span>| TextRow { x: 10.0, y, spans: spans.into(), clip: Rect { x: 0.0, y: 0.0, w: 400.0, h: 100.0 }, scale: 1.0, face: DEFAULT_FACE };
+        let row = |y: f32, spans: Vec<Span>| TextRow { x: 10.0, y, spans: spans.into(), clip: Rect { x: 0.0, y: 0.0, w: 400.0, h: 100.0 }, scale: 1.0, face: DEFAULT_FACE, gain: 1.0, flags: 0 };
         let rows = vec![row(0.0, vec![level("ab", 0), level("->", 2)]), row(20.0, vec![level("cd", 0)]), row(40.0, vec![level("e", 0), level("=>", 2), level("f", 0)])];
         let out = r.split_levels(&rows);
         assert_eq!(out.len(), 6, "three rows and three extra runs");

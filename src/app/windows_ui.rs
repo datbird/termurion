@@ -1380,7 +1380,7 @@ pub(super) fn init_gpu_from(window: Arc<Window>, from: &crate::gpu_shared::GpuSh
         #[cfg(target_os = "macos")]
         crate::gpu_shared::GpuShared::Metal(m) => crate::metal_backend::MetalWindow::open(window.clone(), m, &super::first_font(), px)?,
     };
-    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), window })
+    Ok(Gpu { win, shape: None, fx: None, bar: Default::default(), layout: None, title_sent: Default::default(), scene: Default::default(), painted_at: 0, display_hz: display_hz_of(&window), hdr: Default::default(), window })
 }
 
 impl App {

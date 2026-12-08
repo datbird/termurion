@@ -101,6 +101,7 @@ impl Default for DrawList {
             glyphs: GlyphDraws::default(),
             over: 0..0,
             fade: None,
+            hdr: crate::hdr::FrameHdr::default(),
         }
     }
 }
@@ -125,6 +126,8 @@ pub struct DrawList {
     pub over: Range<u32>,
     /// The fade (0 to 1) the whole target is scaled by, drawn with the six `Cover` vertices.
     pub fade: Option<f32>,
+    /// The headroom and P3 output the text shader reads (`Viewport::update_hdr`).
+    pub hdr: crate::hdr::FrameHdr,
 }
 
 /// The flags word of `DrawList::quad_uniform` (a whole number in a float): `output_p3` reads the

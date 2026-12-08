@@ -209,12 +209,12 @@ fn same(on: &mut Renderer, off: &mut Renderer, c: &PixelCase, view_formats: bool
 
 #[cfg(not(target_os = "macos"))]
 fn span(text: &str) -> crate::scene::Span {
-    crate::scene::Span { text: text.into(), color: crate::palette::rgb(230, 230, 230), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 }
+    crate::scene::Span { text: text.into(), color: crate::palette::rgb(230, 230, 230), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn row(text: &str, x: f32, y: f32, clip: crate::layout::Rect, scale: f32) -> crate::scene::TextRow {
-    crate::scene::TextRow { x, y, spans: vec![span(text)].into(), clip, scale, face: crate::render::DEFAULT_FACE }
+    crate::scene::TextRow { x, y, spans: vec![span(text)].into(), clip, scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -446,7 +446,7 @@ fn a_badge_or_toolbelt_font_change_reshapes_the_rows() {
         s.badge = !toolbelt;
         s.toolbelt = toolbelt;
         let clip = crate::layout::Rect { x: 0.0, y: 0.0, w: 300.0, h: 40.0 };
-        let mut r = crate::scene::TextRow { x: 4.0, y: 4.0, spans: vec![s].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE };
+        let mut r = crate::scene::TextRow { x: 4.0, y: 4.0, spans: vec![s].into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 };
         r.scale = 1.0;
         let frame = text_frame(vec![r]);
         let set = |r: &mut Renderer| {

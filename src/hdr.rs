@@ -107,6 +107,32 @@ impl Default for FrameHdr {
     }
 }
 
+/// A pane's HDR settings against its window: what `scene::pane_with` needs besides the focus.
+/// The default (no headroom, nothing requested) is an SDR pane.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PaneHdr {
+    /// The window surface's headroom (1.0 or less: an SDR surface).
+    pub headroom: f32,
+    /// `HDR Text Brightness` when `HDR Text` is on.
+    pub text: Option<f32>,
+    /// `HDR Cursor Brightness` when `HDR Cursor` is on.
+    pub cursor: Option<f32>,
+}
+
+/// Whether a pane's palette is written in Display P3: the global `P3` setting, on a surface that
+/// outputs P3 or is wide (a wide surface carries colors outside sRGB on every OS).
+pub fn p3_palette(mode: SurfaceMode, p3_setting: bool, output_p3: bool) -> bool {
+    p3_setting && (output_p3 || mode != SurfaceMode::Sdr)
+}
+
+/// The headroom a surface mode offers: 1.0 for SDR.
+pub fn headroom_of(mode: SurfaceMode) -> f32 {
+    match mode {
+        SurfaceMode::Sdr => 1.0,
+        SurfaceMode::Wide { headroom, .. } => headroom.max(1.0),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +187,16 @@ mod tests {
         assert!(output_p3(SurfaceMode::Wide { headroom: 4.0, sdr_scale: 1.0 }, false, p3, true));
         assert!(!output_p3(SurfaceMode::Sdr, true, DisplayCaps { wide_gamut: false, ..p3 }, true));
         assert!(!output_p3(SurfaceMode::Sdr, true, p3, false));
+    }
+    #[test]
+    fn palette_is_p3_only_with_the_setting_and_a_p3_or_wide_output() {
+        let wide = SurfaceMode::Wide { headroom: 4.0, sdr_scale: 1.0 };
+        assert!(p3_palette(SurfaceMode::Sdr, true, true));
+        assert!(p3_palette(wide, true, false), "a wide surface carries P3 on every OS");
+        assert!(!p3_palette(SurfaceMode::Sdr, true, false));
+        assert!(!p3_palette(wide, false, true));
+        assert_eq!(headroom_of(SurfaceMode::Sdr), 1.0);
+        assert_eq!(headroom_of(wide), 4.0);
     }
     #[test]
     fn frame_hdr_defaults_to_sdr() {

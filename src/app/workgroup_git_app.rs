@@ -837,7 +837,7 @@ impl App {
             return;
         }
         let s = self.scale();
-        let span = |text: String, color: crate::palette::Rgb, bold: bool| Span { text, color, bold, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
+        let span = |text: String, color: crate::palette::Rgb, bold: bool| Span { text, color, bold, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
         let mix = |a: crate::palette::Rgb, b: crate::palette::Rgb, t: f32| {
             let m = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round().clamp(0.0, 255.0) as u8;
             crate::palette::Rgb { r: m(a.r, b.r), g: m(a.g, b.g), b: m(a.b, b.b) }
@@ -850,7 +850,7 @@ impl App {
             let g = overlay_geom(panel, cell, s, queued);
             scene::cut_out(frame, panel, cell.1);
             frame.popups.push(Quad { rect: panel, color: scene::rgba(back, 1.0) });
-            let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect| TextRow { x, y, spans: spans.into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE };
+            let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect| TextRow { x, y, spans: spans.into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 };
             let (title, body) = if queued { (wgit::RELOAD_TITLE, wgit::RELOAD_BODY) } else { (wgit::WAITING_TITLE, wgit::WAITING_BODY) };
             frame.rows.push(row(g.title.x, g.title.y, vec![span(title.to_string(), fg, true)], g.title));
             for (i, l) in wrap_words(body, g.body.w, cell.0).into_iter().enumerate() {

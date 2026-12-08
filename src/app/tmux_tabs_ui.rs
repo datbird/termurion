@@ -890,7 +890,7 @@ impl App {
         pane.own_mut().hold_firing();
         pane.wheel = crate::wheel::PaneWheel::new(self.globals.number("HorizontalScrollingSensitivity").unwrap_or(0.1));
         let profile = self.profile(Some(&guid));
-        pane.restyle(Palette::from_profile(&profile, self.dark()), Look::from_profile(&profile));
+        pane.restyle(self.palette_for(&profile), Look::from_profile(&profile));
         pane.set_bidi_rules(crate::bidi::Rules::from_globals(&self.globals));
         pane.set_copy_options(crate::seltext::Options::from_globals(&self.globals));
         let (list, prefs) = triggers_ui::triggers_of(&profile);

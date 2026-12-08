@@ -174,8 +174,8 @@ fn draw_combo_field(
     s: f32,
 ) {
     use scene::{Quad, Span, TextRow};
-    let span = |text: String, color: Rgb, icon: bool| Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-    let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect| TextRow { x, y, spans: spans.into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE };
+    let span = |text: String, color: Rgb, icon: bool| Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+    let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect| TextRow { x, y, spans: spans.into(), clip, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 };
     outline(frame, field, if edit.is_some() { fg } else { line }, s);
     let text_clip = Rect { w: (field.w - chevron.w).max(0.0), ..field };
     let ty = field.y + (field.h - ch) / 2.0;
@@ -386,8 +386,8 @@ impl App {
         }
         let s = self.scale();
         let (cw, ch) = cell;
-        let span = |text: String, color: Rgb, icon: bool| Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0 };
-        let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect, scale: f32| TextRow { x, y, spans: spans.into(), clip, scale, face: crate::render::DEFAULT_FACE };
+        let span = |text: String, color: Rgb, icon: bool| Span { text, color, bold: false, italic: false, alt_font: false, icon, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+        let row = |x: f32, y: f32, spans: Vec<Span>, clip: Rect, scale: f32| TextRow { x, y, spans: spans.into(), clip, scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 };
         for (pane, strip) in strips {
             let Some(p) = self.panes.get(&pane) else { continue };
             let (bg, fg, _) = p.screen_colors();
