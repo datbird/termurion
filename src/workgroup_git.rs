@@ -45,7 +45,7 @@ impl WorkgroupGitPollPolicy {
         }
         let Some(last) = inputs.last_poll else { return true };
         if inputs.last_user_input.is_some_and(|t| t + POLL_GRACE_PERIOD > last) {
-            return true;
+            return inputs.now.saturating_duration_since(last) >= CADENCE;
         }
         if inputs.awaiting_changes {
             return inputs.now.saturating_duration_since(last) >= POLL_AWAITING_CHANGES_INTERVAL;
@@ -61,7 +61,8 @@ impl WorkgroupGitPollPolicy {
         }
         let Some(last) = inputs.last_poll else { return Some(Duration::ZERO) };
         if inputs.last_user_input.is_some_and(|t| t + POLL_GRACE_PERIOD > last) {
-            return Some(CADENCE);
+            let elapsed = inputs.now.saturating_duration_since(last);
+            return Some(CADENCE.saturating_sub(elapsed));
         }
         if inputs.awaiting_changes {
             let elapsed = inputs.now.saturating_duration_since(last);
@@ -583,9 +584,15 @@ mod tests {
         assert!(!WorkgroupGitPollPolicy::should_poll(&idle));
         assert_eq!(WorkgroupGitPollPolicy::next_delay(&idle), None);
 
-        // User input within 3s grace window polls normally.
-        let recent_input = make(true, false, false, t0 + Duration::from_secs(4), Some(t0 + Duration::from_secs(2)), Some(t0), None);
-        assert!(WorkgroupGitPollPolicy::should_poll(&recent_input));
+        // User input within 3s grace window respects CADENCE (2s): no spin before CADENCE elapses.
+        let input_at = t0 + Duration::from_secs(1);
+        let poll_at = t0 + Duration::from_secs(2);
+        let before_cadence = make(true, false, false, poll_at + Duration::from_millis(500), Some(poll_at), Some(input_at), None);
+        assert!(!WorkgroupGitPollPolicy::should_poll(&before_cadence));
+        assert_eq!(WorkgroupGitPollPolicy::next_delay(&before_cadence), Some(Duration::from_millis(1500)));
+        let at_cadence = make(true, false, false, poll_at + CADENCE, Some(poll_at), Some(input_at), None);
+        assert!(WorkgroupGitPollPolicy::should_poll(&at_cadence));
+        assert_eq!(WorkgroupGitPollPolicy::next_delay(&at_cadence), Some(Duration::ZERO));
 
         // Awaiting changes polls every 5s, not at 4s.
         assert!(!WorkgroupGitPollPolicy::should_poll(&make(true, true, false, t0 + Duration::from_secs(4), Some(t0), None, None)));

@@ -11,6 +11,14 @@ use crate::workgroup_peers as peers;
 use crate::workgroup_run::{self as run, Mechanism, SpawnStep};
 use std::collections::BTreeMap;
 
+enum RemotePeerLaunch {
+    FramerPane(PaneId),
+    SshJumps {
+        ssh_guid: String,
+        jumps: Vec<crate::ssh_jumps::Reconnection>,
+    },
+}
+
 /// Live instances at most (a hostile host printing a trigger's text after every exit cannot fan
 /// out sessions without end, P3).
 pub(super) const MAX_INSTANCES: usize = 8;
@@ -751,8 +759,21 @@ impl App {
                 Made::Skipped => return Made::Skipped,
                 Made::Failed => return Made::Failed,
             }
-        } else if let Some(remote_id) = self.try_spawn_remote_peer(rect, guid.as_deref(), leader, instance_id, command.as_deref()) {
-            Some(remote_id)
+        } else if let Some(remote) = self.try_spawn_remote_peer(rect, guid.as_deref(), leader, instance_id, command.as_deref(), &cfg.command, approved) {
+            match remote {
+                RemotePeerLaunch::FramerPane(remote_id) => Some(remote_id),
+                RemotePeerLaunch::SshJumps { ssh_guid, jumps } => {
+                    self.start_command_override = None;
+                    self.start_jumps_override = Some(jumps);
+                    self.start_tab = Some(t);
+                    let id = self.start_pane(rect, Some(&ssh_guid));
+                    self.start_tab = None;
+                    if self.start_jumps_override.take().is_some() {
+                        self.forget_session_profile(&ssh_guid);
+                    }
+                    id
+                }
+            }
         } else {
             self.start_tab = Some(t);
             let id = self.start_pane(rect, guid.as_deref());
@@ -790,11 +811,54 @@ impl App {
         Made::Pane(id)
     }
 
-    /// When `leader` runs on a remote SSH framing conductor, starts the peer on that host over
-    /// `PANE_CHANNEL` (`framer.py` `pane`), preserving the leader's directory and workgroup env.
-    fn try_spawn_remote_peer(&mut self, rect: Rect, guid: Option<&str>, leader: PaneId, instance_id: &str, command: Option<&str>) -> Option<PaneId> {
+    fn next_framer_pane_token() -> u64 {
         static NEXT_FRAMER_PANE_TOKEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let cmd_str = command.unwrap_or("");
+        NEXT_FRAMER_PANE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Creates a `Pane::framer_pane` and sends `start_framer_pane` on the host conductor.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_framer_pane_and_start(
+        &mut self,
+        id: PaneId,
+        rect: Rect,
+        guid: Option<&str>,
+        host_pane: PaneId,
+        conductor_guid: String,
+        cwd: String,
+        command: String,
+        instance_id: &str,
+    ) -> (Pane, crate::profile::Profile) {
+        let p = self.profile(guid);
+        let cell = self.profile_cell(&p);
+        let (cols, rows) = self.grid_size_in(rect, cell, self.pane_room_for(id, &p));
+        let token = Self::next_framer_pane_token();
+        let pane = Pane::framer_pane(id, host_pane, conductor_guid.clone(), token, cols, rows);
+        let env = vec![
+            ("ITERM_WORKGROUP_ID".to_string(), instance_id.to_string()),
+            ("TERM_SESSION_ID".to_string(), format!("w0t0p{}:{}", id, conductor_guid)),
+        ];
+        if let Some(c) = self.panes.get_mut(&host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(&conductor_guid)) {
+            c.start_framer_pane(token, rows.max(1), cols.max(1), cwd, command, env);
+        }
+        (pane, p)
+    }
+
+    fn prepare_ssh_jumps_launch(&mut self, leader: PaneId, plan: &run::RemoteLaunchPlan) -> Option<(String, Vec<crate::ssh_jumps::Reconnection>)> {
+        let jumps: Vec<crate::ssh_jumps::Reconnection> = plan
+            .jumps
+            .iter()
+            .map(|h| crate::ssh_jumps::Reconnection {
+                sshargs: h.sshargs.clone(),
+                initial_directory: h.initial_directory.clone(),
+                boolargs: h.boolargs.clone(),
+            })
+            .collect();
+        let ssh_guid = self.ssh_session_copy(leader, false, &super::ssh_framer_app::duplicate_values(&plan.first_hop_arguments))?;
+        Some((ssh_guid, jumps))
+    }
+
+    fn leader_remote_route(&self, leader: PaneId, cmd_str: &str) -> Option<run::PeerLaunchRoute> {
         let (host_pane, c_guid, resyncing, dir, remote_host) = {
             let lp = self.panes.get(&leader)?;
             let c = lp.conductor.as_deref()?.innermost_framing()?;
@@ -803,25 +867,83 @@ impl App {
             (leader, c.guid.clone(), c.waiting_to_resync, dir, rh)
         };
         let route = run::choose_peer_route(Some((host_pane, c_guid)), remote_host.as_ref(), resyncing, dir.as_deref(), cmd_str);
-        let run::PeerLaunchRoute::FramerPane { host_pane, conductor_guid, cwd, command } = route else {
+        (!matches!(route, run::PeerLaunchRoute::Local)).then_some(route)
+    }
+
+    /// When `leader` runs on a remote SSH framing conductor, starts the peer on that host over
+    /// `PANE_CHANNEL` (`framer.py` `pane`) or via `PeerLaunchRoute::SshJumps` replay.
+    #[allow(clippy::too_many_arguments)]
+    fn try_spawn_remote_peer(
+        &mut self,
+        rect: Rect,
+        guid: Option<&str>,
+        leader: PaneId,
+        instance_id: &str,
+        command: Option<&str>,
+        raw_command: &str,
+        approved: &run::Approved,
+    ) -> Option<RemotePeerLaunch> {
+        if !approved.allows(raw_command) {
             return None;
-        };
-        let p = self.profile(guid);
-        let cell = self.profile_cell(&p);
-        let id = self.next_id;
-        let (cols, rows) = self.grid_size_in(rect, cell, self.pane_room_for(id, &p));
-        let token = NEXT_FRAMER_PANE_TOKEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let pane = Pane::framer_pane(id, host_pane, conductor_guid.clone(), token, cols, rows);
-        self.install_pane(id, pane, &p, false);
-        self.next_id += 1;
-        let env = vec![
-            ("ITERM_WORKGROUP_ID".to_string(), instance_id.to_string()),
-            ("TERM_SESSION_ID".to_string(), format!("w0t0p{}:{}", id, conductor_guid)),
-        ];
-        if let Some(c) = self.panes.get_mut(&host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(&conductor_guid)) {
-            c.start_framer_pane(token, rows.max(1), cols.max(1), cwd, command, env);
         }
-        Some(id)
+        let cmd_str = command.unwrap_or("");
+        match self.leader_remote_route(leader, cmd_str)? {
+            run::PeerLaunchRoute::FramerPane { host_pane, conductor_guid, cwd, command } => {
+                let id = self.next_id;
+                let (pane, profile) = self.prepare_framer_pane_and_start(id, rect, guid, host_pane, conductor_guid, cwd, command, instance_id);
+                self.install_pane(id, pane, &profile, false);
+                self.next_id += 1;
+                Some(RemotePeerLaunch::FramerPane(id))
+            }
+            run::PeerLaunchRoute::SshJumps(plan) => {
+                self.prepare_ssh_jumps_launch(leader, &plan).map(|(ssh_guid, jumps)| RemotePeerLaunch::SshJumps { ssh_guid, jumps })
+            }
+            run::PeerLaunchRoute::Local => None,
+        }
+    }
+
+    /// When restarting a workgroup member whose leader runs on a remote SSH framing conductor,
+    /// spawns the restarted session on that remote host (`FramerPane` or `SshJumps`).
+    pub(super) fn try_restart_remote_workgroup_member(
+        &mut self,
+        id: PaneId,
+        rect: Rect,
+        guid: Option<&str>,
+    ) -> Option<Result<(Pane, crate::profile::Profile), String>> {
+        let (instance_id, config) = self.member_config(id)?;
+        let (leader, raw_command, is_diff, approved) = {
+            let inst = self.workgroups.get(&instance_id)?;
+            let cfg = inst.workgroup.session(&config)?;
+            (inst.leader, cfg.command.clone(), matches!(cfg.mode, Mode::Diff | Mode::CodeReview), inst.approved.clone())
+        };
+        if !approved.allows(&raw_command) {
+            return Some(Err("That command was not in the list the workgroup was entered with.".into()));
+        }
+        if is_diff && self.start_command_override.is_none() {
+            return None;
+        }
+        let cmd_str = self.start_command_override.clone().unwrap_or_default();
+        match self.leader_remote_route(leader, &cmd_str)? {
+            run::PeerLaunchRoute::FramerPane { host_pane, conductor_guid, cwd, command } => {
+                Some(Ok(self.prepare_framer_pane_and_start(id, rect, guid, host_pane, conductor_guid, cwd, command, &instance_id)))
+            }
+            run::PeerLaunchRoute::SshJumps(plan) => {
+                let Some((ssh_guid, jumps)) = self.prepare_ssh_jumps_launch(leader, &plan) else {
+                    return Some(Err("Could not copy SSH session profile for remote restart.".into()));
+                };
+                let prev_override = self.start_command_override.take();
+                self.start_jumps_override = Some(jumps);
+                let res = self.spawn_pane(id, rect, Some(&ssh_guid), None);
+                if self.start_jumps_override.take().is_some() {
+                    self.forget_session_profile(&ssh_guid);
+                }
+                if prev_override.is_some() {
+                    self.start_command_override = prev_override;
+                }
+                Some(res)
+            }
+            run::PeerLaunchRoute::Local => None,
+        }
     }
 
     /// Starts a Diff or Code Review peer that was waiting when the window was saved, as entering starts
@@ -1890,5 +2012,16 @@ mod tests {
             let real_err = crate::platform::browser::available().unwrap_err().to_string();
             assert_eq!(real_err, why_os);
         }
+    }
+
+    #[test]
+    fn remote_peer_ssh_jumps_and_restart_are_wired() {
+        let src = include_str!("workgroup_app.rs");
+        let spawn_fn = &src[src.find("fn spawn_member(").unwrap()..src.find("fn next_framer_pane_token(").unwrap()];
+        assert!(spawn_fn.contains("RemotePeerLaunch::SshJumps") && spawn_fn.contains("start_jumps_override"));
+
+        let restart_fn = &src[src.find("pub(super) fn try_restart_remote_workgroup_member(").unwrap()..];
+        let restart_fn = &restart_fn[..restart_fn.find("\n    }").unwrap()];
+        assert!(restart_fn.contains("PeerLaunchRoute::FramerPane") && restart_fn.contains("PeerLaunchRoute::SshJumps"));
     }
 }

@@ -934,6 +934,11 @@ impl Conductor {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn insert_framer_pane_for_test(&mut self, pid: i32) {
+        self.framer_panes.insert(pid);
+    }
+
     /// Queries currently running framer pane pids on this conductor (`panes`).
     pub fn query_framer_panes(&mut self) {
         if self.framing() {

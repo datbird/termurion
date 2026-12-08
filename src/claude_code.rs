@@ -1403,6 +1403,23 @@ impl RemoteClaudePython {
              \t\treturn tok(f'{{guid}}:{{boot}}') if guid else '0:'\n\
              \texcept Exception:\n\
              \t\treturn '0:'\n\
+             if sys.platform.startswith('linux'):\n\
+             \tmid = ''\n\
+             \tfor p in ('/etc/machine-id', '/var/lib/dbus/machine-id'):\n\
+             \t\ttry:\n\
+             \t\t\tmid = open(p, 'r', encoding='utf-8').read().strip()\n\
+             \t\t\tif mid:\n\
+             \t\t\t\tbreak\n\
+             \t\texcept Exception:\n\
+             \t\t\tpass\n\
+             \tif not mid:\n\
+             \t\treturn '0:'\n\
+             \tboot = ''\n\
+             \ttry:\n\
+             \t\tboot = open('/proc/sys/kernel/random/boot_id', 'r', encoding='utf-8').read().strip()\n\
+             \texcept Exception:\n\
+             \t\tpass\n\
+             \treturn tok(f'{{mid}}:{{boot}}') if boot else tok(mid)\n\
              return '1:'\n"
         )
     }
@@ -1692,6 +1709,250 @@ impl RemoteUninstallMachine {
         self.op_id += 1;
         self.phase = RemoteUninstallPhase::ReadingSettings { settings_path: sp.clone(), deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
         RemoteUninstallStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::read(&sp) }
+    }
+}
+
+/// Non-blocking state machine for remote Claude Code hook install & status checks in `App`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteInstallPhase {
+    CheckingIdentity { deadline: std::time::Instant },
+    CheckingWrapper { deadline: std::time::Instant },
+    ResolvingConfigDir { deadline: std::time::Instant },
+    ReadingSettings { settings_path: String, deadline: std::time::Instant },
+    WritingSettings { settings_path: String, deadline: std::time::Instant },
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteOpKind {
+    Install,
+    Status,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RemoteOpStep {
+    RunPy { op_id: u64, statements: String },
+    RunCmd { op_id: u64, command: String },
+    InstallDone { result: RemoteInstallResult, config_dir: Option<String> },
+    StatusDone { status: RemoteHookStatus, config_dir: Option<String> },
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteHookOpMachine {
+    pub kind: RemoteOpKind,
+    pub op_id: u64,
+    pub home: String,
+    pub sentinel: String,
+    pub resolved_dir: Option<String>,
+    pub wrapper_ok: Option<bool>,
+    pub phase: RemoteInstallPhase,
+}
+
+impl RemoteHookOpMachine {
+    pub fn start(kind: RemoteOpKind, op_id: u64, home: String, sentinel: String, now: std::time::Instant) -> (Self, RemoteOpStep) {
+        let m = Self {
+            kind,
+            op_id,
+            home,
+            sentinel,
+            resolved_dir: None,
+            wrapper_ok: None,
+            phase: RemoteInstallPhase::CheckingIdentity { deadline: now + CONFIRMATION_CHECK_DEADLINE },
+        };
+        (m, RemoteOpStep::RunPy { op_id, statements: RemoteClaudePython::machine_token() })
+    }
+
+    pub fn poll_deadline(&mut self, now: std::time::Instant) -> Option<RemoteOpStep> {
+        let expired = match &self.phase {
+            RemoteInstallPhase::CheckingIdentity { deadline }
+            | RemoteInstallPhase::CheckingWrapper { deadline }
+            | RemoteInstallPhase::ResolvingConfigDir { deadline }
+            | RemoteInstallPhase::ReadingSettings { deadline, .. }
+            | RemoteInstallPhase::WritingSettings { deadline, .. } => now >= *deadline,
+            RemoteInstallPhase::Done => false,
+        };
+        if !expired {
+            return None;
+        }
+        self.phase = RemoteInstallPhase::Done;
+        Some(match self.kind {
+            RemoteOpKind::Install => RemoteOpStep::InstallDone { result: RemoteInstallResult::IdentityUnknown, config_dir: self.resolved_dir.clone() },
+            RemoteOpKind::Status => RemoteOpStep::StatusDone { status: RemoteHookStatus::Unknown, config_dir: self.resolved_dir.clone() },
+        })
+    }
+
+    pub fn next_due(&self) -> Option<std::time::Instant> {
+        match &self.phase {
+            RemoteInstallPhase::CheckingIdentity { deadline }
+            | RemoteInstallPhase::CheckingWrapper { deadline }
+            | RemoteInstallPhase::ResolvingConfigDir { deadline }
+            | RemoteInstallPhase::ReadingSettings { deadline, .. }
+            | RemoteInstallPhase::WritingSettings { deadline, .. } => Some(*deadline),
+            RemoteInstallPhase::Done => None,
+        }
+    }
+
+    pub fn on_py(&mut self, ok: bool, output: &str, ours: Option<&str>, shell: Option<&str>, cached_dir: Option<&str>, now: std::time::Instant) -> RemoteOpStep {
+        match self.phase.clone() {
+            RemoteInstallPhase::CheckingIdentity { .. } => {
+                let token = ok.then(|| output.trim().to_string()).filter(|s| !s.is_empty());
+                match classify_remote_host(token.as_deref(), ours) {
+                    RemoteHostIdentity::ThisMachine => {
+                        self.phase = RemoteInstallPhase::Done;
+                        match self.kind {
+                            RemoteOpKind::Install => RemoteOpStep::InstallDone { result: RemoteInstallResult::ThisMachine, config_dir: None },
+                            RemoteOpKind::Status => RemoteOpStep::StatusDone { status: RemoteHookStatus::NotInstalled, config_dir: None },
+                        }
+                    }
+                    RemoteHostIdentity::Unknown | RemoteHostIdentity::NoAnswer => {
+                        self.phase = RemoteInstallPhase::Done;
+                        match self.kind {
+                            RemoteOpKind::Install => RemoteOpStep::InstallDone { result: RemoteInstallResult::IdentityUnknown, config_dir: None },
+                            RemoteOpKind::Status => RemoteOpStep::StatusDone { status: RemoteHookStatus::Unknown, config_dir: None },
+                        }
+                    }
+                    RemoteHostIdentity::Elsewhere => {
+                        self.op_id += 1;
+                        self.phase = RemoteInstallPhase::CheckingWrapper { deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+                        RemoteOpStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::is_executable(&remote_it2_path(&self.home)) }
+                    }
+                }
+            }
+            RemoteInstallPhase::CheckingWrapper { .. } => {
+                let exec_ok = ok && output.trim() == "yes";
+                self.wrapper_ok = Some(exec_ok);
+                if self.kind == RemoteOpKind::Install && !exec_ok {
+                    self.phase = RemoteInstallPhase::Done;
+                    return RemoteOpStep::InstallDone { result: RemoteInstallResult::It2Missing, config_dir: None };
+                }
+                if let Some(dir) = cached_dir {
+                    self.resolved_dir = Some(dir.to_string());
+                    let sp = remote_settings_path(dir);
+                    self.op_id += 1;
+                    self.phase = RemoteInstallPhase::ReadingSettings { settings_path: sp.clone(), deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+                    RemoteOpStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::read(&sp) }
+                } else if let Ok(cmd) = RemoteConfigDirResolver::command_line(shell, &self.sentinel) {
+                    self.op_id += 1;
+                    self.phase = RemoteInstallPhase::ResolvingConfigDir { deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+                    RemoteOpStep::RunCmd { op_id: self.op_id, command: cmd }
+                } else {
+                    let dir = resolve_remote_config_dir(None, &self.home);
+                    self.resolved_dir = Some(dir.clone());
+                    let sp = remote_settings_path(&dir);
+                    self.op_id += 1;
+                    self.phase = RemoteInstallPhase::ReadingSettings { settings_path: sp.clone(), deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+                    RemoteOpStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::read(&sp) }
+                }
+            }
+            RemoteInstallPhase::ReadingSettings { settings_path, .. } => {
+                if !ok {
+                    self.phase = RemoteInstallPhase::Done;
+                    return match self.kind {
+                        RemoteOpKind::Install => RemoteOpStep::InstallDone { result: RemoteInstallResult::Unreadable, config_dir: self.resolved_dir.clone() },
+                        RemoteOpKind::Status => RemoteOpStep::StatusDone { status: RemoteHookStatus::Unknown, config_dir: self.resolved_dir.clone() },
+                    };
+                }
+                let read = RemoteHookRead::from_python_output(output);
+                match self.kind {
+                    RemoteOpKind::Install => {
+                        let existing = match read {
+                            RemoteHookRead::Missing => None,
+                            RemoteHookRead::Failed(_) => {
+                                self.phase = RemoteInstallPhase::Done;
+                                return RemoteOpStep::InstallDone { result: RemoteInstallResult::Unreadable, config_dir: self.resolved_dir.clone() };
+                            }
+                            RemoteHookRead::Contents(bytes) => {
+                                if parse_remote_settings(&bytes).is_err() {
+                                    self.phase = RemoteInstallPhase::Done;
+                                    return RemoteOpStep::InstallDone { result: RemoteInstallResult::Malformed, config_dir: self.resolved_dir.clone() };
+                                }
+                                Some(bytes)
+                            }
+                        };
+                        let Ok(merged) = merge_remote_settings(existing.as_deref(), &self.home) else {
+                            self.phase = RemoteInstallPhase::Done;
+                            return RemoteOpStep::InstallDone { result: RemoteInstallResult::EditRefused, config_dir: self.resolved_dir.clone() };
+                        };
+                        self.op_id += 1;
+                        self.phase = RemoteInstallPhase::WritingSettings { settings_path: settings_path.clone(), deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+                        RemoteOpStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::write(&settings_path, &merged) }
+                    }
+                    RemoteOpKind::Status => {
+                        self.phase = RemoteInstallPhase::Done;
+                        let st = match read {
+                            RemoteHookRead::Missing => RemoteHookStatus::NotInstalled,
+                            RemoteHookRead::Failed(_) => RemoteHookStatus::Unknown,
+                            RemoteHookRead::Contents(bytes) => match parse_remote_settings(&bytes) {
+                                Err(_) => RemoteHookStatus::Unknown,
+                                Ok(obj) => {
+                                    if strip_remote_settings(&bytes, &self.home).ok().flatten().is_none() {
+                                        RemoteHookStatus::NotInstalled
+                                    } else {
+                                        let text = String::from_utf8_lossy(&serialize_remote_settings(&obj)).into_owned();
+                                        let all_events = parse_object(&text).as_ref().and_then(|r| r.get("hooks")).is_some_and(|hooks| {
+                                            HOOK_EVENTS.iter().all(|e| {
+                                                hooks.get(e).and_then(Value::as_array).is_some_and(|groups| {
+                                                    groups.iter().any(|g| {
+                                                        g.get("hooks").and_then(Value::as_array).is_some_and(|arr| {
+                                                            arr.iter().any(|en| en.get("command").and_then(Value::as_str).is_some_and(|c| is_remote_hook_command(c, &self.home)))
+                                                        })
+                                                    })
+                                                })
+                                            })
+                                        });
+                                        if all_events && self.wrapper_ok.unwrap_or(false) {
+                                            RemoteHookStatus::Healthy
+                                        } else {
+                                            RemoteHookStatus::Broken
+                                        }
+                                    }
+                                }
+                            },
+                        };
+                        RemoteOpStep::StatusDone { status: st, config_dir: self.resolved_dir.clone() }
+                    }
+                }
+            }
+            RemoteInstallPhase::WritingSettings { .. } => {
+                self.phase = RemoteInstallPhase::Done;
+                let res = if ok && output.trim() == "ok" { RemoteInstallResult::Installed } else { RemoteInstallResult::WriteFailed };
+                RemoteOpStep::InstallDone { result: res, config_dir: self.resolved_dir.clone() }
+            }
+            RemoteInstallPhase::ResolvingConfigDir { .. } | RemoteInstallPhase::Done => {
+                self.phase = RemoteInstallPhase::Done;
+                match self.kind {
+                    RemoteOpKind::Install => RemoteOpStep::InstallDone { result: RemoteInstallResult::WriteFailed, config_dir: self.resolved_dir.clone() },
+                    RemoteOpKind::Status => RemoteOpStep::StatusDone { status: RemoteHookStatus::Unknown, config_dir: self.resolved_dir.clone() },
+                }
+            }
+        }
+    }
+
+    pub fn on_cmd(&mut self, status: i32, output: &str, now: std::time::Instant) -> RemoteOpStep {
+        if !matches!(self.phase, RemoteInstallPhase::ResolvingConfigDir { .. }) {
+            self.phase = RemoteInstallPhase::Done;
+            return match self.kind {
+                RemoteOpKind::Install => RemoteOpStep::InstallDone { result: RemoteInstallResult::Unreadable, config_dir: None },
+                RemoteOpKind::Status => RemoteOpStep::StatusDone { status: RemoteHookStatus::Unknown, config_dir: None },
+            };
+        }
+        let dir = if status == 0 {
+            RemoteConfigDirResolver::parse_directory(output, &self.sentinel, &self.home)
+        } else {
+            None
+        };
+        let Some(dir) = dir else {
+            self.phase = RemoteInstallPhase::Done;
+            return match self.kind {
+                RemoteOpKind::Install => RemoteOpStep::InstallDone { result: RemoteInstallResult::Unreadable, config_dir: None },
+                RemoteOpKind::Status => RemoteOpStep::StatusDone { status: RemoteHookStatus::Unknown, config_dir: None },
+            };
+        };
+        self.resolved_dir = Some(dir.clone());
+        let sp = remote_settings_path(&dir);
+        self.op_id += 1;
+        self.phase = RemoteInstallPhase::ReadingSettings { settings_path: sp.clone(), deadline: now + CONFIG_DIR_RESOLVE_DEADLINE };
+        RemoteOpStep::RunPy { op_id: self.op_id, statements: RemoteClaudePython::read(&sp) }
     }
 }
 
@@ -2650,6 +2911,16 @@ mod tests {
             assert_eq!(std::fs::read(&p).unwrap(), b"{\"ok\":true}\n#tail\n");
             let tok = run_py(&super::RemoteClaudePython::machine_token());
             assert!(tok.starts_with("1:") || tok.starts_with("0:"), "tok={tok:?}");
+            // On this local host, when no fake boot override is active and real_identity exists,
+            // RemoteClaudePython::machine_token() must classify as Locality::Local so loopback
+            // connections are refused on Windows, macOS, and Linux alike.
+            if crate::host_identity::fakes().1.is_empty() && crate::host_identity::real_identity().is_some() {
+                assert_eq!(
+                    crate::host_identity::locality(Some(&tok), crate::host_identity::current_ours().as_deref()),
+                    crate::host_identity::Locality::Local,
+                    "loopback token {tok:?} must match current_ours"
+                );
+            }
         }
     }
 

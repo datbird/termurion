@@ -508,6 +508,19 @@ impl App {
         (!path.trim().is_empty()).then_some(path)
     }
 
+    /// True when `pane` or its backing host runs an active SSH framing conductor (`c.framing()`),
+    /// so before OSC 7 arrives it is never misclassified as local.
+    pub(super) fn pane_has_framing_conductor(&self, pane: PaneId) -> bool {
+        let Some(p) = self.panes.get(&pane) else { return false };
+        if p.conductor.as_deref().and_then(|c| c.innermost_framing()).is_some() {
+            return true;
+        }
+        if let Some(fp) = p.framer_pane_io() {
+            return self.panes.get(&fp.host_pane).and_then(|hp| hp.conductor.as_deref()).and_then(|c| c.find_by_guid(&fp.conductor_guid)).is_some_and(|c| c.framing());
+        }
+        false
+    }
+
     /// The framing conductor (and its owning pane) for `pane`'s host, if `pane` runs on a
     /// remote SSH host whose identity matches the pane's reported `(host, user)`.
     pub(super) fn remote_host_conductor_id(&self, pane: PaneId) -> Option<(PaneId, String)> {
@@ -563,11 +576,12 @@ impl App {
         let mut changed = false;
         for (&id, &cadence) in &wanted {
             let remote_conductor = self.remote_host_conductor_id(id);
+            let framing = self.pane_has_framing_conductor(id);
             let Some(p) = self.panes.get(&id) else { continue };
             let (last_command, local, enabled) = {
                 let own = p.own();
                 let shell = own.shell();
-                let local = is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref());
+                let local = !framing && is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref());
                 let enabled = local || remote_conductor.is_some() || gs::remote_state(&shell.vars).is_some();
                 (shell.history.last().map(|c| c.command.clone()), local, enabled)
             };
@@ -655,9 +669,10 @@ impl App {
     /// the poller, a remote host's from its framing conductor (`it2_git_state.py`) or `user.git*`.
     pub(super) fn git_content(&self, pane: PaneId, _c: &Component) -> Content {
         let remote_polled = self.remote_host_conductor_id(pane).is_some();
+        let framing = self.pane_has_framing_conductor(pane);
         let own = self.panes.get(&pane).map(|p| p.own());
         let shell = own.as_ref().map(|o| o.shell());
-        let local = shell.is_none_or(|s| is_this_machine(s.host.as_deref(), s.machine_id.as_deref()));
+        let local = !framing && shell.is_none_or(|s| is_this_machine(s.host.as_deref(), s.machine_id.as_deref()));
         let gp = self.git.get(&pane);
         let enabled = gp.is_some_and(|g| g.poller.enabled);
         let state = if local {
@@ -736,7 +751,7 @@ impl App {
 
     /// The pane's session is on this computer.
     fn git_local(&self, pane: PaneId) -> bool {
-        self.own_shell(pane, |s| is_this_machine(s.host.as_deref(), s.machine_id.as_deref())).is_none_or(|local| local)
+        !self.pane_has_framing_conductor(pane) && self.own_shell(pane, |s| is_this_machine(s.host.as_deref(), s.machine_id.as_deref())).is_none_or(|local| local)
     }
 
     /// What the component shows the state of: the poller's here, the remote conductor's or variables' remotely.
@@ -773,6 +788,7 @@ impl App {
     /// is ignored.
     pub(super) fn show_git_menu(&mut self, pane: PaneId, at: MenuAt) {
         let local = self.git_local(pane);
+        let remote_polled = self.remote_host_conductor_id(pane).is_some();
         let state = self.git_state_of(pane);
         let dir = self.git_directory(pane);
         let panes = &self.panes;
@@ -787,7 +803,7 @@ impl App {
             self.show_git_items(pane, at, items.into_iter().map(|(id, title)| Some((id, title, true))).collect());
             return;
         }
-        if gs::show_timeout(local, gp.poller.enabled, gp.poller.has_fetched, gp.poller.timed_out) {
+        if gs::show_timeout(local || remote_polled, gp.poller.enabled, gp.poller.has_fetched, gp.poller.timed_out) {
             let current = self.git_timeout_setting();
             let proposed = gs::proposed_timeout(current);
             let text = bar_text(&gs::timeout_message(dir.as_deref(), current, proposed));

@@ -5002,7 +5002,11 @@ impl App {
         if set_here {
             self.param_profile = session_params_app::restart_profile(&self.profile(guid.as_deref()), answered.as_deref());
         }
-        let spawned = self.spawn_pane(id, rect, guid.as_deref(), Some(start_dir.as_deref().unwrap_or(std::path::Path::new(""))));
+        let spawned = if let Some(remote) = self.try_restart_remote_workgroup_member(id, rect, guid.as_deref()) {
+            remote
+        } else {
+            self.spawn_pane(id, rect, guid.as_deref(), Some(start_dir.as_deref().unwrap_or(std::path::Path::new(""))))
+        };
         if set_here {
             self.param_profile = None;
         }
@@ -6341,8 +6345,11 @@ impl App {
         if let Some(mut p) = self.panes.remove(&id) {
             // Nothing is logged after the person closed the pane (`PS:4728`); a pane kept for Undo
             // Close below logs nothing either while it is paused, and keeps its log (P15).
-            if self.undo_capture.is_none() || p.exited.is_some() || p.tmux_io().is_some() || p.dvr.read_only {
+            if self.undo_capture.is_none() || p.exited.is_some() || p.tmux_io().is_some() || p.framer_pane_io().is_some() || p.dvr.read_only {
                 p.stop_log();
+            }
+            if p.framer_pane_io().is_some() {
+                p.end_client();
             }
             // Its file requests will never be answered: they fail now, and its waiters go.
             self.ssh_files_pane_gone(id);
@@ -6351,9 +6358,9 @@ impl App {
             }
             // A close the person made keeps a running shell for Undo Close.
             match self.undo_capture.as_mut() {
-                // iTerm2 never offers Undo Close for a tmux pane, nor for a loaded
-                // recording's (a synthetic session, `PS:3931`).
-                Some(c) if p.exited.is_none() && p.tmux_io().is_none() && !p.dvr.read_only => {
+                // iTerm2 never offers Undo Close for a tmux pane, a remote framer peer, nor for a
+                // loaded recording's (a synthetic session, `PS:3931`).
+                Some(c) if p.exited.is_none() && p.tmux_io().is_none() && p.framer_pane_io().is_none() && !p.dvr.read_only => {
                     let mut p = p;
                     p.set_paused(true);
                     c.panes.push(p);

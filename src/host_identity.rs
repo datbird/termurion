@@ -125,7 +125,8 @@ pub fn real_identity() -> Option<&'static str> {
 
 #[cfg(not(windows))]
 pub fn real_identity() -> Option<&'static str> {
-    None
+    static REAL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    REAL.get_or_init(crate::platform::sysinfo::machine_identity).as_deref()
 }
 
 /// `HKLM\SOFTWARE\Microsoft\Cryptography\MachineGuid` and

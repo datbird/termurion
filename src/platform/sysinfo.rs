@@ -15,3 +15,8 @@ pub struct Machine {
 pub fn machine() -> Machine {
     imp::machine()
 }
+
+/// Platform host identity source for loopback detection (`host_identity::real_identity`).
+pub fn machine_identity() -> Option<String> {
+    imp::machine_identity()
+}

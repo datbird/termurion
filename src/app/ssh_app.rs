@@ -293,6 +293,10 @@ impl App {
                                 self.redraw();
                             }
                         }
+                    } else if let Ok(rpid) = pid
+                        && let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(&guid))
+                    {
+                        c.kill_framer_pane(rpid);
                     }
                 }
                 crate::ssh_session::FramerPaneEvent::Exited { guid, pid, rc } => {
@@ -443,6 +447,14 @@ impl App {
             self.it2_dismiss_prompt(guid);
             self.claude_remote.forget_guid(guid);
         }
+        if let Some(fp) = pane.framer_pane_io() {
+            fp.end(0);
+            if let Some(rpid) = fp.remote_pid.get()
+                && let Some(c) = self.panes.get_mut(&fp.host_pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(&fp.conductor_guid))
+            {
+                c.kill_framer_pane(rpid);
+            }
+        }
         for p in self.panes.values() {
             if let Some(fp) = p.framer_pane_io()
                 && fp.host_pane == pane.id
@@ -532,5 +544,42 @@ impl App {
         // Download Files in whichever window is live (P21: every window's bar converges).
         self.refresh_download_files_menu();
         next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framer_pane_close_kills_remote_and_skips_undo_capture() {
+        let close_src = include_str!("mod.rs");
+        let start = close_src.find("fn close_pane(").expect("close_pane");
+        let close_body = &close_src[start..start + close_src[start..].find("\n    }\n").unwrap()];
+        assert!(close_body.contains("p.framer_pane_io().is_none()"), "undo capture must exclude framer peers");
+        assert!(close_body.contains("p.framer_pane_io().is_some()"), "stop_log must treat framer peers like exited/tmux");
+
+        let dropped_src = include_str!("ssh_app.rs");
+        let drop_start = dropped_src.find("pub(super) fn ssh_pane_dropped").expect("ssh_pane_dropped");
+        let drop_body = &dropped_src[drop_start..drop_start + dropped_src[drop_start..].find("\n    }\n").unwrap()];
+        assert!(drop_body.contains("kill_framer_pane("), "dropping a framer peer must kill the remote pid");
+
+        let drain_start = dropped_src.find("fn ssh_framer_panes_drain").expect("ssh_framer_panes_drain");
+        let drain_body = &dropped_src[drain_start..drain_start + dropped_src[drain_start..].find("\n    }\n").unwrap()];
+        assert!(drain_body.contains("kill_framer_pane("), "late Started event for closed peer must kill the remote pid");
+
+        // Verify Conductor::kill_framer_pane queues Command::FramerKill(rpid) on a framing conductor.
+        let mut c = Conductor::new(crate::conductor::Setup { client_unique_id: "A".into(), ..Default::default() }, None, "P");
+        c.set_framed_pid(Some(100));
+        c.insert_framer_pane_for_test(4242);
+        c.kill_framer_pane(4242);
+        let effects = c.take_effects();
+        assert!(
+            effects.iter().any(|e| matches!(e, crate::conductor::Effect::Write(bytes) if {
+                let s = String::from_utf8_lossy(bytes);
+                s.contains("a2lsbA==") && s.contains("NDI0Mg==")
+            })),
+            "expected base64 FramerKill(4242) command, got {effects:?}"
+        );
     }
 }

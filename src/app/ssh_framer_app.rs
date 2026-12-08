@@ -25,7 +25,7 @@ pub(super) fn cant_disconnect_text(host: Option<&str>) -> String {
 
 /// The profile keys Duplicate Session sets on a session that is not an SSH profile
 /// (`PT:2790-2792`).
-fn duplicate_values(command: &str) -> Vec<(String, Option<toml::Value>)> {
+pub(super) fn duplicate_values(command: &str) -> Vec<(String, Option<toml::Value>)> {
     vec![("Custom Command".to_string(), Some("SSH".into())), ("Command".to_string(), Some(command.into()))]
 }
 
@@ -40,7 +40,7 @@ impl App {
     /// A session copy of `pane`'s profile with `values` on top, its Guid (None for a pane that is
     /// gone). `from_saved` starts from the saved profile the pane's profile came from, else
     /// from the pane's own profile (with what the session changed).
-    fn ssh_session_copy(&mut self, pane: PaneId, from_saved: bool, values: &[(String, Option<toml::Value>)]) -> Option<String> {
+    pub(super) fn ssh_session_copy(&mut self, pane: PaneId, from_saved: bool, values: &[(String, Option<toml::Value>)]) -> Option<String> {
         let guid = self.panes.get(&pane)?.profile.clone();
         let saved = self.store.shared_guid(&guid);
         let shared = self.store.profiles.iter().find(|p| p.guid() == saved).unwrap_or_else(|| self.store.default_profile()).clone();

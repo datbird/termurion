@@ -137,23 +137,23 @@ impl App {
 
     /// The directory the poller watches and whether it is local vs. backed by a remote conductor.
     fn workgroup_dir_and_worker(&self, leader: PaneId) -> (Option<String>, Option<(PaneId, String)>) {
-        let Some(local) = self.own_shell(leader, |shell| is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref())) else {
+        let framing = self.pane_has_framing_conductor(leader);
+        let Some(local) = self.own_shell(leader, |shell| !framing && is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref())) else {
             return (None, None);
         };
         if local {
             (self.git_directory(leader), None)
         } else {
             match self.remote_host_conductor_id(leader) {
-                Some(rc) => (self.git_directory(leader), Some(rc)),
+                Some(rc) => {
+                    let dir = self.git_directory(leader).or_else(|| {
+                        self.panes.get(&leader).and_then(|p| p.conductor.as_deref()).and_then(|c| c.innermost_framing()).and_then(|c| c.current_directory.clone())
+                    });
+                    (dir, Some(rc))
+                }
                 None => (None, None),
             }
         }
-    }
-
-    /// The directory the poller watches: the leader's current folder, local only.
-    fn workgroup_dir(&self, leader: PaneId) -> Option<String> {
-        let local = self.own_shell(leader, |shell| is_this_machine(shell.host.as_deref(), shell.machine_id.as_deref()))?;
-        local.then(|| self.git_directory(leader)).flatten()
     }
 
     /// Context string identifying `(dir, base, worker)` for `WorkgroupGitStateFreshness`.
@@ -437,7 +437,22 @@ impl App {
             None => wgit::all_files_argv(&template, &base),
         }
         .map_err(|r| r.text().to_string())?;
-        let dir = self.workgroup_dir(leader).ok_or("This session is not in a folder on this computer, so git will not run.")?;
+        let (dir, remote) = self.workgroup_dir_and_worker(leader);
+        let dir = dir.ok_or_else(|| {
+            if remote.is_some() {
+                "This remote session has not reported a folder yet, so git will not run.".to_string()
+            } else {
+                "This session is not in a folder on this computer, so git will not run.".to_string()
+            }
+        })?;
+        if remote.is_some() {
+            let has_state = self.workgroups.get(instance).and_then(|i| i.git.as_ref()).is_some_and(|g| g.poller.state.is_some());
+            if !has_state {
+                return Err("Termurion has not finished checking this remote folder yet.".into());
+            }
+            let line = tokens.iter().map(|t| crate::ssh_args::quote_posix(t)).collect::<Vec<_>>().join(" ");
+            return Ok((Some(line), Vec::new()));
+        }
         // The worker's verdict for this very folder: a launch never vets or searches on the UI thread.
         let launch = self.workgroups.get(instance).and_then(|i| i.git.as_ref()).and_then(|g| g.launch_for(&dir)).cloned();
         if let Some(why) = gs::launch_verdict(launch.as_ref()) {
@@ -577,7 +592,21 @@ impl App {
     pub(super) fn run_anyway_refusal(&self, pane: PaneId) -> Option<String> {
         let (instance, _) = self.member_config(pane)?;
         let inst = self.workgroups.get(&instance)?;
-        let Some(dir) = self.workgroup_dir(inst.leader) else { return Some("git will not run in this folder, so the command cannot start.".into()) };
+        let (dir, remote) = self.workgroup_dir_and_worker(inst.leader);
+        let Some(dir) = dir else {
+            return Some(if remote.is_some() {
+                "This remote session has not reported a folder yet, so the command cannot start.".into()
+            } else {
+                "git will not run in this folder, so the command cannot start.".into()
+            });
+        };
+        if remote.is_some() {
+            return if inst.git.as_ref().and_then(|g| g.poller.state.as_ref()).is_some() {
+                None
+            } else {
+                Some("Termurion has not finished checking this remote folder yet.".into())
+            };
+        }
         gs::launch_verdict(inst.git.as_ref().and_then(|g| g.launch_for(&dir)))
     }
 
@@ -1082,5 +1111,24 @@ mod tests {
         }
         assert!(b.cancel.unwrap().x + b.cancel.unwrap().w < b.run.x, "Cancel is left of Run Anyway");
         assert_eq!(wrap_words("one two three", 8.0 * 7.0, 8.0), ["one two", "three"]);
+    }
+
+    #[test]
+    fn remote_diff_and_framing_locality_are_wired() {
+        let live = THIS.split("\n#[cfg(test)]").next().unwrap();
+        let diff_fn = &live[live.find("pub(super) fn diff_launch_line").unwrap()..live.find("pub(super) fn diff_selected").unwrap()];
+        assert!(diff_fn.contains("workgroup_dir_and_worker(leader)") && diff_fn.contains("quote_posix"));
+
+        let run_any = &live[live.find("pub(super) fn run_anyway_refusal").unwrap()..live.find("pub(super) fn diff_run_anyway").unwrap()];
+        assert!(run_any.contains("workgroup_dir_and_worker(inst.leader)"));
+
+        let dir_fn = &live[live.find("fn workgroup_dir_and_worker").unwrap()..live.find("fn workgroup_git_context(").unwrap()];
+        assert!(dir_fn.contains("pane_has_framing_conductor("));
+
+        let git_ui = include_str!("git_ui.rs");
+        let show_fn = &git_ui[git_ui.find("pub(super) fn show_git_menu").unwrap()..];
+        let show_fn = &show_fn[..show_fn.find("\n    }\n").unwrap()];
+        assert!(show_fn.contains("local || remote_polled"), "show_git_menu must pass local || remote_polled to show_timeout");
+        assert!(git_ui.contains("fn pane_has_framing_conductor"), "git_ui must guard framing SSH panes before OSC 7 arrives");
     }
 }

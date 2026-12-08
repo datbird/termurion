@@ -26,3 +26,7 @@ pub fn machine() -> Machine {
         build: hklm_string(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion", "CurrentBuild").unwrap_or_default(),
     }
 }
+
+pub fn machine_identity() -> Option<String> {
+    None
+}

@@ -83,7 +83,9 @@ pub(super) struct RemoteClaudeManager {
     pub(super) config_dirs: HashMap<String, String>,
     pub(super) hook_present: HashMap<String, bool>,
     pub(super) it2_checked: HashSet<String>,
+    pub(super) health_checked: HashSet<String>,
     pub(super) uninstalls: Vec<ActiveRemoteUninstall>,
+    pub(super) ops: Vec<ActiveRemoteOp>,
 }
 
 pub(super) struct ActiveRemoteUninstall {
@@ -92,6 +94,15 @@ pub(super) struct ActiveRemoteUninstall {
     pub(super) label: String,
     pub(super) shell: Option<String>,
     pub(super) machine: cc::RemoteUninstallMachine,
+}
+
+pub(super) struct ActiveRemoteOp {
+    pub(super) pane: PaneId,
+    pub(super) guid: String,
+    pub(super) label: String,
+    pub(super) shell: Option<String>,
+    pub(super) shell_version: Option<u32>,
+    pub(super) machine: cc::RemoteHookOpMachine,
 }
 
 impl RemoteClaudeManager {
@@ -104,10 +115,13 @@ impl RemoteClaudeManager {
         self.config_dirs.remove(guid);
         self.hook_present.remove(guid);
         self.it2_checked.remove(guid);
+        self.health_checked.remove(guid);
     }
 
     pub(super) fn next_due(&self) -> Option<Instant> {
-        self.uninstalls.iter().filter_map(|u| u.machine.next_due()).min()
+        let u_due = self.uninstalls.iter().filter_map(|u| u.machine.next_due()).min();
+        let o_due = self.ops.iter().filter_map(|o| o.machine.next_due()).min();
+        [u_due, o_due].into_iter().flatten().min()
     }
 }
 
@@ -339,6 +353,7 @@ impl App {
         self.globals.set(cc::COMPLETED_KEY, toml::Value::Boolean(true));
         self.save_globals();
         self.refresh_claude_menu();
+        self.start_remote_claude_installs();
         Ok(file)
     }
 
@@ -374,19 +389,16 @@ impl App {
                     self.refresh_claude_menu();
                     self.ask_scripts(ask(cc::KEPT_HEADING, &cc::kept_text(&file, &kept), &[crate::api_auth::OK], None, Kind::Persistent, Then::Nothing));
                 }
+                self.start_remote_claude_uninstalls();
             }
             Err(e) => self.ask_scripts(remove_failed_ask(&e.text(&file))),
         }
-        self.start_remote_claude_uninstalls();
     }
 
-    /// Starts deadline-bounded remote Claude Code hook uninstall across active SSH framing hosts
-    /// (`CONFIRMATION_CHECK_DEADLINE = 3s`, refusing loopback hosts via machine-token check).
-    fn start_remote_claude_uninstalls(&mut self) {
-        let now = Instant::now();
+    /// Collects distinct active SSH framing hosts with a non-empty home directory.
+    fn remote_framing_targets(&self) -> Vec<(PaneId, String, String, String, Option<String>, Option<u32>)> {
         let mut seen_guids = HashSet::new();
-        let targets: Vec<(PaneId, String, String, String, Option<String>)> = self
-            .panes
+        self.panes
             .iter()
             .filter_map(|(&pane, p)| {
                 let c = p.conductor.as_deref()?.innermost_framing()?;
@@ -395,15 +407,139 @@ impl App {
                     return None;
                 }
                 let label = c.identity().description();
-                Some((pane, c.guid.clone(), home, label, c.shell.clone()))
+                let own = p.own();
+                let sh = own.shell();
+                let shell = c.shell.clone().or_else(|| sh.shell.clone());
+                Some((pane, c.guid.clone(), home, label, shell, sh.version))
             })
-            .collect();
-        for (pane, guid, home, label, shell) in targets {
+            .collect()
+    }
+
+    /// Starts non-blocking remote Claude Code hook installation across active SSH framing hosts.
+    fn start_remote_claude_installs(&mut self) {
+        let now = Instant::now();
+        for (pane, guid, home, label, shell, shell_version) in self.remote_framing_targets() {
+            let op_id = self.claude_remote.alloc_op();
+            let sentinel = format!("IT2CCDIR{op_id}");
+            let (machine, step) = cc::RemoteHookOpMachine::start(cc::RemoteOpKind::Install, op_id, home, sentinel, now);
+            self.claude_remote.ops.push(ActiveRemoteOp { pane, guid: guid.clone(), label, shell, shell_version, machine });
+            self.dispatch_remote_op_step(pane, &guid, step);
+        }
+    }
+
+    /// Starts deadline-bounded remote Claude Code hook uninstall across active SSH framing hosts
+    /// (`CONFIRMATION_CHECK_DEADLINE = 3s`, refusing loopback hosts via machine-token check).
+    fn start_remote_claude_uninstalls(&mut self) {
+        let now = Instant::now();
+        for (pane, guid, home, label, shell, _) in self.remote_framing_targets() {
             let op_id = self.claude_remote.alloc_op();
             let sentinel = format!("IT2CCDIR{op_id}");
             let (machine, step) = cc::RemoteUninstallMachine::start(op_id, home, sentinel, now);
             self.claude_remote.uninstalls.push(ActiveRemoteUninstall { pane, guid: guid.clone(), label, shell, machine });
             self.dispatch_remote_uninstall_step(pane, &guid, step);
+        }
+    }
+
+    fn dispatch_remote_op_step(&mut self, pane: PaneId, guid: &str, step: cc::RemoteOpStep) {
+        match step {
+            cc::RemoteOpStep::RunPy { op_id, statements } => {
+                if let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid)) {
+                    c.run_claude_py(op_id, statements);
+                }
+            }
+            cc::RemoteOpStep::RunCmd { op_id, command } => {
+                if let Some(c) = self.panes.get_mut(&pane).and_then(|p| p.conductor.as_deref_mut()).and_then(|c| c.find_by_guid_mut(guid)) {
+                    c.run_claude_cmd(op_id, command);
+                }
+            }
+            cc::RemoteOpStep::InstallDone { result, config_dir } => {
+                self.finish_remote_install(guid, result, config_dir);
+            }
+            cc::RemoteOpStep::StatusDone { status, config_dir } => {
+                self.finish_remote_status(guid, status, config_dir);
+            }
+        }
+    }
+
+    fn finish_remote_install(&mut self, guid: &str, result: cc::RemoteInstallResult, config_dir: Option<String>) {
+        let Some(pos) = self.claude_remote.ops.iter().position(|o| o.guid == guid) else { return };
+        let entry = self.claude_remote.ops.remove(pos);
+        if let Some(dir) = config_dir {
+            self.claude_remote.config_dirs.insert(guid.to_string(), dir);
+        }
+        match result {
+            cc::RemoteInstallResult::Installed => {
+                self.claude_remote.hook_present.insert(guid.to_string(), true);
+                self.warn_remote_it2_reachability(&entry);
+            }
+            cc::RemoteInstallResult::ThisMachine => {}
+            cc::RemoteInstallResult::It2Missing => {
+                self.banners.set("claude-remote", format!("Could not install Claude Code hooks on {}: ~/.iterm2/bin/it2 was not found.", entry.label));
+                self.redraw();
+            }
+            cc::RemoteInstallResult::IdentityUnknown => {
+                self.banners.set("claude-remote", format!("Could not install Claude Code hooks on {}: could not confirm whether the host is this computer.", entry.label));
+                self.redraw();
+            }
+            cc::RemoteInstallResult::Unreadable => {
+                self.banners.set("claude-remote", format!("Could not install Claude Code hooks on {}: could not read settings.json.", entry.label));
+                self.redraw();
+            }
+            cc::RemoteInstallResult::Malformed => {
+                self.banners.set("claude-remote", format!("Could not install Claude Code hooks on {}: remote settings.json is not valid JSON.", entry.label));
+                self.redraw();
+            }
+            cc::RemoteInstallResult::EditRefused => {
+                self.banners.set("claude-remote", format!("Could not install Claude Code hooks on {}: existing hooks prevented editing settings.json.", entry.label));
+                self.redraw();
+            }
+            cc::RemoteInstallResult::WriteFailed => {
+                self.banners.set("claude-remote", format!("Could not install Claude Code hooks on {}: could not write settings.json.", entry.label));
+                self.redraw();
+            }
+        }
+    }
+
+    fn finish_remote_status(&mut self, guid: &str, status: cc::RemoteHookStatus, config_dir: Option<String>) {
+        let Some(pos) = self.claude_remote.ops.iter().position(|o| o.guid == guid) else { return };
+        let entry = self.claude_remote.ops.remove(pos);
+        if let Some(dir) = config_dir {
+            self.claude_remote.config_dirs.insert(guid.to_string(), dir);
+        }
+        match status {
+            cc::RemoteHookStatus::Healthy => {
+                self.claude_remote.hook_present.insert(guid.to_string(), true);
+                self.warn_remote_it2_reachability(&entry);
+            }
+            cc::RemoteHookStatus::Broken => {
+                self.claude_remote.hook_present.insert(guid.to_string(), false);
+                if self.globals.bool(cc::COMPLETED_KEY) {
+                    self.banners.set("claude-remote", format!("Claude Code integration hooks on {} look broken and may need reinstalling.", entry.label));
+                    self.redraw();
+                }
+            }
+            cc::RemoteHookStatus::NotInstalled => {
+                self.claude_remote.hook_present.insert(guid.to_string(), false);
+            }
+            cc::RemoteHookStatus::Unknown => {}
+        }
+    }
+
+    fn warn_remote_it2_reachability(&mut self, entry: &ActiveRemoteOp) {
+        if !self.claude_remote.it2_checked.insert(entry.guid.clone()) {
+            return;
+        }
+        let it2_ok = entry.machine.wrapper_ok.unwrap_or(false);
+        match cc::check_it2_reachability(entry.shell.as_deref(), entry.shell_version, it2_ok) {
+            cc::It2Reachability::NeedsUpgrade { shell, .. } => {
+                self.banners.set("claude-remote", format!("Upgrade shell integration on {} ({shell}) so Claude Code hooks can find it2.", entry.label));
+                self.redraw();
+            }
+            cc::It2Reachability::UnsupportedShell(shell) => {
+                self.banners.set("claude-remote", format!("Shell {shell} on {} may not support automatic PATH setup for Claude Code hooks.", entry.label));
+                self.redraw();
+            }
+            cc::It2Reachability::Reachable | cc::It2Reachability::Unknown => {}
         }
     }
 
@@ -454,6 +590,15 @@ impl App {
         for (guid, res) in expired {
             self.finish_remote_uninstall(&guid, res);
         }
+        let expired_ops: Vec<(PaneId, String, cc::RemoteOpStep)> = self
+            .claude_remote
+            .ops
+            .iter_mut()
+            .filter_map(|o| o.machine.poll_deadline(now).map(|step| (o.pane, o.guid.clone(), step)))
+            .collect();
+        for (pane, guid, step) in expired_ops {
+            self.dispatch_remote_op_step(pane, &guid, step);
+        }
     }
 
     /// Handles `RemoteClaudeEvent` replies drained from `pane`'s SSH conductors.
@@ -462,20 +607,26 @@ impl App {
         let ours = crate::host_identity::current_ours();
         match ev {
             crate::ssh_session::RemoteClaudeEvent::PyDone { guid, op_id, ok, output } => {
-                let Some(idx) = self.claude_remote.uninstalls.iter().position(|u| u.pane == pane && u.guid == guid && u.machine.op_id == op_id) else {
-                    return;
-                };
-                let shell = self.claude_remote.uninstalls[idx].shell.clone();
-                let cached = self.claude_remote.config_dirs.get(&guid).cloned();
-                let step = self.claude_remote.uninstalls[idx].machine.on_py(ok, &output, ours.as_deref(), shell.as_deref(), cached.as_deref(), now);
-                self.dispatch_remote_uninstall_step(pane, &guid, step);
+                if let Some(idx) = self.claude_remote.uninstalls.iter().position(|u| u.pane == pane && u.guid == guid && u.machine.op_id == op_id) {
+                    let shell = self.claude_remote.uninstalls[idx].shell.clone();
+                    let cached = self.claude_remote.config_dirs.get(&guid).cloned();
+                    let step = self.claude_remote.uninstalls[idx].machine.on_py(ok, &output, ours.as_deref(), shell.as_deref(), cached.as_deref(), now);
+                    self.dispatch_remote_uninstall_step(pane, &guid, step);
+                } else if let Some(idx) = self.claude_remote.ops.iter().position(|o| o.pane == pane && o.guid == guid && o.machine.op_id == op_id) {
+                    let shell = self.claude_remote.ops[idx].shell.clone();
+                    let cached = self.claude_remote.config_dirs.get(&guid).cloned();
+                    let step = self.claude_remote.ops[idx].machine.on_py(ok, &output, ours.as_deref(), shell.as_deref(), cached.as_deref(), now);
+                    self.dispatch_remote_op_step(pane, &guid, step);
+                }
             }
             crate::ssh_session::RemoteClaudeEvent::CmdDone { guid, op_id, output, status } => {
-                let Some(idx) = self.claude_remote.uninstalls.iter().position(|u| u.pane == pane && u.guid == guid && u.machine.op_id == op_id) else {
-                    return;
-                };
-                let step = self.claude_remote.uninstalls[idx].machine.on_cmd(status, &output, now);
-                self.dispatch_remote_uninstall_step(pane, &guid, step);
+                if let Some(idx) = self.claude_remote.uninstalls.iter().position(|u| u.pane == pane && u.guid == guid && u.machine.op_id == op_id) {
+                    let step = self.claude_remote.uninstalls[idx].machine.on_cmd(status, &output, now);
+                    self.dispatch_remote_uninstall_step(pane, &guid, step);
+                } else if let Some(idx) = self.claude_remote.ops.iter().position(|o| o.pane == pane && o.guid == guid && o.machine.op_id == op_id) {
+                    let step = self.claude_remote.ops[idx].machine.on_cmd(status, &output, now);
+                    self.dispatch_remote_op_step(pane, &guid, step);
+                }
             }
         }
     }
@@ -526,31 +677,75 @@ impl App {
         self.claude_checks.retain(|p, _| claude.contains(p));
         if claude.is_empty() {
             self.claude_check_due = None;
+        } else {
+            let offered = self.claude_decide(&claude);
+            // The health monitor: once per launch, on the first Claude pane, while the integration
+            // is recorded as installed and no other question is up (it waits for the next change).
+            if !self.claude_health_done && self.globals.bool(cc::COMPLETED_KEY) && !self.claude_alert_busy() {
+                self.claude_health_done = true;
+                if let Ok((_, file)) = self.claude_paths() {
+                    let text = cc::read_settings(crate::localfs::judge_io(&file).and_then(|f| crate::localfs::read(&f)), &file).ok().flatten();
+                    if !cc::healthy(text.as_deref(), &cc::runnable_path) {
+                        self.ask_scripts(repair_ask(&file));
+                    }
+                }
+            }
+            // The announcement: three or more panes run an interactive Claude, and nothing says the
+            // person knows the integration.
+            let last_use = self.globals.number(crate::status_tool::LAST_USE_KEY).unwrap_or(0.0);
+            let visible = self.belt.visible && self.toolbelt_tools().contains(&ToolId::SessionStatus);
+            if offered >= cc::WATCHER_THRESHOLD && cc::watcher_enabled(self.globals.bool(cc::WATCHER_OFF_KEY), last_use, visible) && !self.claude_watcher_off {
+                let live: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.exited.is_none()).map(|(id, _)| *id).collect();
+                for pane in live {
+                    if !self.bars.get(&pane).is_some_and(|b| b.has(cc::WATCHER_BAR)) {
+                        self.ask(pane, cc::WATCHER_BAR, cc::WATCHER_TEXT, &cc::WATCHER_BUTTONS, false);
+                    }
+                }
+            }
+        }
+        self.check_remote_claude_jobs();
+    }
+
+    /// Triggers one-time remote Claude hook health + `it2` reachability checks when a remote
+    /// framing pane starts running an interactive Claude Code job.
+    fn check_remote_claude_jobs(&mut self) {
+        let mut to_check: Vec<(PaneId, String, String, String, Option<String>, Option<u32>)> = Vec::new();
+        for (&pane, p) in &self.panes {
+            if p.exited.is_some() || p.tmux_io().is_some() {
+                continue;
+            }
+            let Some(c) = p.conductor.as_deref().and_then(|c| c.innermost_framing()) else {
+                continue;
+            };
+            let Some(home) = c.home_directory.as_deref().filter(|h| !h.is_empty()) else {
+                continue;
+            };
+            let own = p.own();
+            let alt = own.alt_screen();
+            let remote_running = p.remote_job().is_some_and(|(job, ancestors)| {
+                let is_one_off = job.is_some_and(|j| crate::proctree::same_job(&j.name, "claude") && cc::classify_claude_cmdline(&j.cmdline) == cc::ClaudeInvocation::NonInteractive);
+                !is_one_off && crate::session_state::kind(&ancestors, alt) == crate::session_state::Kind::ClaudeCode
+            });
+            if !remote_running || self.claude_remote.health_checked.contains(&c.guid) || self.claude_remote.ops.iter().any(|o| o.guid == c.guid) {
+                continue;
+            }
+            let sh = own.shell();
+            let shell = c.shell.clone().or_else(|| sh.shell.clone());
+            to_check.push((pane, c.guid.clone(), home.to_string(), c.identity().description(), shell, sh.version));
+        }
+        if to_check.is_empty() {
             return;
         }
-        let offered = self.claude_decide(&claude);
-        // The health monitor: once per launch, on the first Claude pane, while the integration
-        // is recorded as installed and no other question is up (it waits for the next change).
-        if !self.claude_health_done && self.globals.bool(cc::COMPLETED_KEY) && !self.claude_alert_busy() {
-            self.claude_health_done = true;
-            if let Ok((_, file)) = self.claude_paths() {
-                let text = cc::read_settings(crate::localfs::judge_io(&file).and_then(|f| crate::localfs::read(&f)), &file).ok().flatten();
-                if !cc::healthy(text.as_deref(), &cc::runnable_path) {
-                    self.ask_scripts(repair_ask(&file));
-                }
+        let now = Instant::now();
+        for (pane, guid, home, label, shell, shell_version) in to_check {
+            if !self.claude_remote.health_checked.insert(guid.clone()) {
+                continue;
             }
-        }
-        // The announcement: three or more panes run an interactive Claude, and nothing says the
-        // person knows the integration.
-        let last_use = self.globals.number(crate::status_tool::LAST_USE_KEY).unwrap_or(0.0);
-        let visible = self.belt.visible && self.toolbelt_tools().contains(&ToolId::SessionStatus);
-        if offered >= cc::WATCHER_THRESHOLD && cc::watcher_enabled(self.globals.bool(cc::WATCHER_OFF_KEY), last_use, visible) && !self.claude_watcher_off {
-            let live: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.exited.is_none()).map(|(id, _)| *id).collect();
-            for pane in live {
-                if !self.bars.get(&pane).is_some_and(|b| b.has(cc::WATCHER_BAR)) {
-                    self.ask(pane, cc::WATCHER_BAR, cc::WATCHER_TEXT, &cc::WATCHER_BUTTONS, false);
-                }
-            }
+            let op_id = self.claude_remote.alloc_op();
+            let sentinel = format!("IT2CCDIR{op_id}");
+            let (machine, step) = cc::RemoteHookOpMachine::start(cc::RemoteOpKind::Status, op_id, home, sentinel, now);
+            self.claude_remote.ops.push(ActiveRemoteOp { pane, guid: guid.clone(), label, shell, shell_version, machine });
+            self.dispatch_remote_op_step(pane, &guid, step);
         }
     }
 
@@ -973,5 +1168,22 @@ mod tests {
         assert!(!a.spec.rememberable(0) && a.spec.rememberable(1));
         let a = failed_ask("Could not write to x: y");
         assert_eq!((a.spec.heading.as_str(), a.spec.labels.clone()), ("Failed to install hook", vec!["OK".to_string()]));
+    }
+
+    #[test]
+    fn remote_claude_install_status_and_guarded_uninstall_are_wired() {
+        let src = include_str!("claude_code_app.rs");
+        let install_start = src.find("pub(super) fn install_hook").expect("install_hook");
+        let install_body = &src[install_start..install_start + src[install_start..].find("\n    }").unwrap()];
+        assert!(install_body.contains("start_remote_claude_installs()"));
+
+        let uninst_start = src.find("pub(super) fn claude_uninstall_confirmed").expect("claude_uninstall_confirmed");
+        let uninst_body = &src[uninst_start..uninst_start + src[uninst_start..].find("\n    }").unwrap()];
+        let ok_pos = uninst_body.find("Ok(()) =>").expect("Ok arm");
+        let err_pos = uninst_body.rfind("Err(e) =>").expect("Err arm");
+        let call_pos = uninst_body.find("start_remote_claude_uninstalls()").expect("remote uninstall call");
+        assert!(call_pos > ok_pos && call_pos < err_pos, "remote uninstall must only run inside Ok(())");
+
+        assert!(src.contains("check_remote_claude_jobs") && src.contains("check_it2_reachability"));
     }
 }
