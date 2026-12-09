@@ -225,6 +225,9 @@ pub fn body(ui: &mut egui::Ui, profile: &mut Profile, dark: bool) -> bool {
 mod tests {
     use toml::Value;
 
+    /// The published caps are process-wide: tests that touch them run one at a time.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn sdr_notice_only_without_headroom() {
         use crate::hdr::DisplayCaps;
@@ -239,11 +242,9 @@ mod tests {
     /// Only the last focused window's caps reach the notice, also while no window has focus.
     #[test]
     fn active_caps_follow_the_last_focused_window() {
-        use crate::hdr::{DisplayCaps, active_caps, active_state, claim_active_caps, publish_active_caps, restore_active_state};
-        // The statics are process-wide: one test at a time, and put back afterwards.
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        use crate::hdr::{DisplayCaps, active_caps, ActiveStateGuard, claim_active_caps, publish_active_caps, release_active_caps};
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let before = active_state();
+        let _restore = ActiveStateGuard::new();
         let sdr = DisplayCaps::default();
         let hdr = DisplayCaps { wide_format: true, headroom: Some(2.5), ..sdr };
         let (a, b) = (11, 22);
@@ -260,7 +261,28 @@ mod tests {
         // Focusing a again takes its caps over.
         assert!(claim_active_caps(a, hdr));
         assert_eq!(active_caps(), hdr);
-        restore_active_state(before);
+    }
+
+    /// The owner closing hands the notice to a survivor; the last window closing clears it.
+    #[test]
+    fn closing_the_owner_hands_the_caps_on() {
+        use crate::hdr::{DisplayCaps, active_caps, ActiveStateGuard, claim_active_caps, publish_active_caps, release_active_caps};
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = ActiveStateGuard::new();
+        let sdr = DisplayCaps::default();
+        let hdr = DisplayCaps { wide_format: true, headroom: Some(3.0), ..sdr };
+        let (a, b) = (11, 22);
+        claim_active_caps(a, sdr);
+        // Settings has focus; window a (the owner) closes and b survives with an HDR display.
+        assert!(!release_active_caps(b, None), "a window that is not the owner changes nothing");
+        assert!(release_active_caps(a, Some((b, hdr))));
+        assert_eq!(active_caps(), hdr);
+        assert!(publish_active_caps(b, sdr), "b is the owner now");
+        // The last window closes: ownership clears, the next window to appear claims it.
+        assert!(!release_active_caps(b, None));
+        assert_eq!(active_caps(), sdr);
+        assert!(publish_active_caps(33, hdr), "a window that opens afterwards claims the free owner");
+        assert_eq!(active_caps(), hdr);
     }
 
     #[test]

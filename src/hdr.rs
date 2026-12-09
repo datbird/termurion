@@ -117,6 +117,18 @@ pub fn publish_active_caps(window: u64, caps: DisplayCaps) -> bool {
     ACTIVE_CAPS.swap(pack(caps), Relaxed) != pack(caps)
 }
 
+/// A window was destroyed. When it owned the published caps, ownership goes to `heir` (a surviving
+/// terminal window and its caps) or, with none left, clears. True when the published caps changed.
+pub fn release_active_caps(gone: u64, heir: Option<(u64, DisplayCaps)>) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ACTIVE_OWNER.load(Relaxed) != gone {
+        return false;
+    }
+    let (owner, caps) = heir.map_or((0, DisplayCaps::default()), |(w, c)| (w, c));
+    ACTIVE_OWNER.store(owner, Relaxed);
+    ACTIVE_CAPS.swap(pack(caps), Relaxed) != pack(caps)
+}
+
 /// The active window's display caps as last published (`wide_gamut` and white level are not kept).
 pub fn active_caps() -> DisplayCaps {
     let v = std::sync::atomic::AtomicU64::load(&ACTIVE_CAPS, std::sync::atomic::Ordering::Relaxed);
@@ -131,11 +143,24 @@ pub fn active_state() -> (u64, u64) {
     (ACTIVE_OWNER.load(Relaxed), ACTIVE_CAPS.load(Relaxed))
 }
 
+/// Puts the published state back when dropped, so a failing assert still restores it.
 #[cfg(test)]
-pub fn restore_active_state((owner, caps): (u64, u64)) {
-    use std::sync::atomic::Ordering::Relaxed;
-    ACTIVE_OWNER.store(owner, Relaxed);
-    ACTIVE_CAPS.store(caps, Relaxed);
+pub struct ActiveStateGuard((u64, u64));
+
+#[cfg(test)]
+impl ActiveStateGuard {
+    pub fn new() -> ActiveStateGuard {
+        ActiveStateGuard(active_state())
+    }
+}
+
+#[cfg(test)]
+impl Drop for ActiveStateGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        ACTIVE_OWNER.store(self.0.0, Relaxed);
+        ACTIVE_CAPS.store(self.0.1, Relaxed);
+    }
 }
 
 /// iTerm2's `wantsHDRFramebuffer`: wide only when asked for and the display really has headroom.

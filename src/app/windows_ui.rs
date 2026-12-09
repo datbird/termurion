@@ -1206,6 +1206,7 @@ impl App {
             self.perf_frames.remove(&(n + 1));
             self.perf.forget_window(n + 1);
         }
+        self.hdr_window_gone(self.window_of_key(k));
         crate::rlog!("window closed: number {}", self.registry.number(k).unwrap_or(0));
         self.access_forget_window(k);
         self.registry.close(k);
@@ -1906,6 +1907,8 @@ impl App {
                 self.slots.give(&guid, n);
             }
             self.forget_window(other);
+            // Its slot is out of the window table already, so forget_window could not find its id.
+            self.hdr_window_gone(slot.gpu.as_ref().map(|g| g.window.id()));
             let hwnd = slot.gpu.as_ref().and_then(|g| match g.window.window_handle().map(|h| h.as_raw()) {
                 Ok(RawWindowHandle::Win32(h)) => Some(h.hwnd.get()),
                 _ => None,

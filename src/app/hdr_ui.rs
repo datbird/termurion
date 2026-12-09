@@ -206,6 +206,16 @@ impl App {
         }
     }
 
+    /// A terminal window is being destroyed. If it owned the published caps, a surviving window
+    /// takes them over (and its caps are published); with none left they clear.
+    pub(super) fn hdr_window_gone(&self, gone: Option<winit::window::WindowId>) {
+        let Some(gone) = gone else { return };
+        let heir = self.gpu.iter().chain(self.windows.parked().filter_map(|(_, s)| s.gpu.as_ref())).find(|g| g.window.id() != gone).map(|g| (u64::from(g.window.id()), g.hdr.caps));
+        if hdr::release_active_caps(u64::from(gone), heir) {
+            self.redraw_settings_windows();
+        }
+    }
+
     /// The Settings notice follows the published caps: an idle Settings window draws again.
     fn redraw_settings_windows(&self) {
         for w in [self.settings.as_ref(), self.profiles_win.as_ref()].into_iter().flatten() {
