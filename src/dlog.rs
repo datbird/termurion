@@ -284,7 +284,7 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("file_serve.rs", 1),
     ("globals.rs", 1),
     // The handover and the host link: session ids, protocol numbers, byte counts, errno and `name(..)` of an error.
-    ("host_client.rs", 14),
+    ("host_client.rs", 15),
     ("jobwatch.rs", 2),
     ("pane.rs", 3),
     ("perm_queue.rs", 1),
