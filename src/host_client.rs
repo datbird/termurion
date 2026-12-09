@@ -1919,15 +1919,19 @@ pub(crate) mod tests {
         let said = Instant::now();
         let mut after = 0usize;
         // A pane slower than the writer: the tty and the budget stay full, so the read never
-        // settles.
-        while p.exit_code().is_none() {
+        // settles. The first end seen is the pane's (`Pane::pump` keeps it): a later call may say
+        // None again, when a writer starved for a moment (all read) writes on.
+        let code = loop {
+            if let Some(code) = p.exit_code() {
+                break code;
+            }
             assert!(said.elapsed() < Duration::from_secs(20), "the background writer held the end ({after} bytes read since the exit)");
             if let Read::Data(d) = p.try_read() {
                 after += d.len();
             }
             std::thread::sleep(Duration::from_millis(1));
-        }
-        assert_eq!(p.exit_code(), Some(5));
+        };
+        assert_eq!(code, 5);
         // Which rule of `host::exit_due` ended it depends on the load: the cap (the writer outran this
         // reader) or all-read (the writer was starved, or stopped when the tty hung up, so the read
         // settled). Both are right, and the cap's timing is measured from the host's own sighting of
@@ -1961,11 +1965,23 @@ pub(crate) mod tests {
         c.kill_all();
     }
 
-    /// The device and inode `fd` names now, None once it is closed.
+    /// The file `fd` names now, None once it is closed: device, inode and which pty. Every pty
+    /// master shares the ptmx inode, and the tests of this module hold many at once, so a reused
+    /// fd number or another test's master would read as the same file by inode alone: macOS gives
+    /// each master its own rdev, Linux its pty number.
     #[cfg(unix)]
-    fn file_id(fd: std::os::fd::RawFd) -> Option<(u64, u64)> {
+    fn file_id(fd: std::os::fd::RawFd) -> Option<(u64, u64, u64)> {
         let mut st: libc::stat = unsafe { std::mem::zeroed() };
-        (unsafe { libc::fstat(fd, &mut st) } == 0).then_some((st.st_dev as u64, st.st_ino as u64))
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return None;
+        }
+        let which = st.st_rdev as u64;
+        #[cfg(target_os = "linux")]
+        let which = {
+            let mut n: libc::c_uint = 0;
+            if unsafe { libc::ioctl(fd, libc::TIOCGPTN, &mut n) } == 0 { 1 << 32 | n as u64 } else { which }
+        };
+        Some((st.st_dev as u64, st.st_ino as u64, which))
     }
 
     /// The host connection dies: the app lets the pty go at once, the session reads as ended,
@@ -2089,14 +2105,14 @@ pub(crate) mod tests {
     /// How many fds of this process name the file `id` (the test host's own copies too: it
     /// runs in this process).
     #[cfg(unix)]
-    fn copies(id: (u64, u64)) -> usize {
+    fn copies(id: (u64, u64, u64)) -> usize {
         (0..4096).filter(|&fd| file_id(fd) == Some(id)).count()
     }
 
     /// Waits up to 5 s for Termurion's two copies of a handed over pty (the reader's and the
     /// writer's) to close, leaving the host's.
     #[cfg(unix)]
-    fn app_copies_close(id: (u64, u64), with_app: usize) {
+    fn app_copies_close(id: (u64, u64, u64), with_app: usize) {
         let end = Instant::now() + Duration::from_secs(5);
         while copies(id) > with_app - 2 {
             assert!(Instant::now() < end, "{} copies of the pty open, {} of them the host's", copies(id), with_app - 2);
@@ -2120,15 +2136,23 @@ pub(crate) mod tests {
     /// A quit between Direct and Handover: the held keys go through the host once, in order,
     /// the late Handover is refused, and what Termurion took plus the host's ring is every
     /// byte, so the next launch misses nothing.
+    /// The tty has one writer and no output processing: with ONLCR a macOS tty whose reader
+    /// lags writes `\r\r\n` for a newline, and two writers interleave mid-line, so the keys
+    /// `cat` reads go to a file and the output is the counting loop's bytes exactly. The loop ends
+    /// when the tty hangs up: a hang up signals only the session leader (`cat`), so a loop that
+    /// ignored its failed writes would outlive the test burning a CPU.
     #[cfg(unix)]
     #[test]
     fn a_quit_mid_handover_keeps_every_key_and_byte() {
         let (name, _host) = start_host(Duration::from_secs(1));
         let c = reconnect(&name);
-        let p = c.launch_reaped("/bin/sh -c 'stty -echo; echo ready; (i=0; while :; do i=$((i+1)); echo n$i; done) & exec cat'", None, &[], 80, 24, quiet()).unwrap();
+        let td = crate::test_tmp::TempDir::new("quit-handover");
+        let keys_file = td.path().join("keys");
+        let cmd = format!("/bin/sh -c 'stty -echo -opost; echo ready; (i=0; while :; do i=$((i+1)); echo n$i || exit; done) & exec cat > \"{}\"'", keys_file.display());
+        let p = c.launch_reaped(&cmd, None, &[], 80, 24, quiet()).unwrap();
         let (id, pid) = (p.id(), p.pid());
         let mut all = Vec::new();
-        take_until(&p, &mut all, |t| t.contains("ready"));
+        take_until(&p, &mut all, |t| t.contains("ready\n"));
         let typed: Vec<String> = (0..10).map(|i| format!("k{i}")).collect();
         c.set_direct(true);
         crate::host::tests::with_host_held(&name, || {
@@ -2156,16 +2180,25 @@ pub(crate) mod tests {
         let c = reconnect(&name);
         let (p, from, dropped) = c.attach(id, pid, at, quiet()).unwrap();
         assert_eq!((from, dropped), (at, false));
-        take_until(&p, &mut all, |t| t.contains("k9\r\n"));
+        let want: String = typed.iter().map(|k| format!("{k}\n")).collect();
+        let end = Instant::now() + Duration::from_secs(60);
+        let keys = loop {
+            let got = std::fs::read_to_string(&keys_file).unwrap_or_default();
+            if got.len() >= want.len() || Instant::now() > end {
+                break got;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
         take_into(&p, &mut all, 16 * 1024);
         c.kill_all();
+        assert_eq!(keys, want, "every key once, in order");
         let text = String::from_utf8(all).unwrap();
-        let lines: Vec<&str> = text.split("\r\n").collect();
-        let lines = &lines[..lines.len() - 1];
-        let keys: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with('k')).collect();
-        assert_eq!(keys, typed, "every key once, in order");
-        let numbers: Vec<&str> = lines.iter().copied().filter(|l| l.starts_with('n')).collect();
-        for (i, l) in numbers.iter().enumerate() {
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines[0], "ready");
+        // The last piece may be a line still being written.
+        let lines = &lines[1..lines.len() - 1];
+        assert!(lines.len() > 1000, "only {} lines", lines.len());
+        for (i, l) in lines.iter().enumerate() {
             assert_eq!(*l, format!("n{}", i + 1), "line {}", i + 1);
         }
     }
