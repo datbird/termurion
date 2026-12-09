@@ -8,6 +8,10 @@
 # where one region test can print nothing for over an hour) is a hang: it is stopped and fails.
 # The macOS step also fails when wgpu is in the macOS build (macos_build_has_no_wgpu).
 # TERMURION_RECORD_METAL=1 with --mac-only --test records the Metal tests' frame hashes (tests/fixtures/metal).
+# Disk autoheal: before each build or test step the host's free space is read (macOS over ssh, Linux
+# here); under CHECK_UNIX_MIN_FREE_GIB (default 15) the stale termurion test binaries and incremental
+# caches in target/debug are pruned first and one line says how much that freed. ENOSPC in the output
+# is reported as "<os>: disk full on <free> after prune" and fails the run; it is never an error count.
 # Usage: scripts/check-unix [--linux-only | --mac-only] [--test [FILTER]]   (flags in any order; FILTER words follow --test)
 set -uo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
@@ -24,6 +28,34 @@ while [ $# -gt 0 ]; do
     shift
 done
 bad=0
+min_free="${CHECK_UNIX_MIN_FREE_GIB:-15}"
+# Runs a shell command here, or on ssh host $1 when it is not empty.
+on_host() { local h="$1"; shift; if [ -n "$h" ]; then ssh "$h" "$@"; else bash -c "$@"; fi; }
+# Free GiB on the disk holding target dir $2 on host $1 (empty for here); empty output when unreadable.
+free_gib() {
+    on_host "$1" "d='$2'; [ -d \"\$d\" ] || d=\$(dirname \"\$d\"); df -Pk \"\$d\" | awk 'NR==2 {printf \"%d\", \$4 / 1048576}'" 2>/dev/null
+}
+# Prunes the stale termurion test binaries and incremental caches of target dir $3 on host $2 when
+# the disk has under $min_free GiB, and prints one line saying how much that freed. $1 is the os label.
+heal_disk() {
+    local os="$1" h="$2" tdir="$3" before after
+    before=$(free_gib "$h" "$tdir")
+    case "$before" in ''|*[!0-9]*) return 0 ;; esac
+    [ "$before" -ge "$min_free" ] && return 0
+    on_host "$h" "rm -f '$tdir'/debug/deps/termurion-*; rm -rf '$tdir'/debug/incremental/termurion-*" 2>/dev/null
+    after=$(free_gib "$h" "$tdir")
+    echo "$os: only $before GiB free, pruned the termurion test binaries and incremental caches, freed $((${after:-$before} - before)) GiB"
+}
+# When the output $3 shows a full disk, says so (never as a compile error count) and fails the run.
+disk_full() {
+    local os="$1" h="$2" out="$3" tdir="$4"
+    grep -qE 'No space left on device|os error 28' <<<"$out" || return 0
+    echo "$os: disk full on $(free_gib "$h" "$tdir") GiB after prune"
+    exit 1
+}
+# The ssh host ("" for Linux, here) and target dir of an os label; the Mac's is relative to its home.
+os_host() { [ "$1" = macos ] && echo "$host"; return 0; }
+os_target() { if [ "$1" = macos ]; then echo "$rdir/target"; else echo "$repo/target"; fi; }
 # Short format puts each diagnostic as path:line:col: error[..], so match those (plus bare error: lines from cargo itself, minus the summary).
 count() { grep -E '^([^ ]+:[0-9]+:[0-9]+: )?error' | grep -vc 'could not compile' || true; }
 # Runs a check command, prints "<os>: N errors". A failed run with no counted errors did not really run: exit 2.
@@ -31,6 +63,7 @@ report() {
     local os="$1"; shift
     local out rc n
     out=$("$@" 2>&1); rc=$?
+    disk_full "$os" "$(os_host "$os")" "$out" "$(os_target "$os")"
     n=$(printf '%s\n' "$out" | count)
     if [ "$rc" -ne 0 ] && [ "$n" -eq 0 ]; then
         echo "$os: check did not run"
@@ -81,6 +114,7 @@ test_report() {
         return 0
     fi
     out=$(cat "$log"); rm -f "$log"
+    disk_full "$os" "$(os_host "$os")" "$out" "$(os_target "$os")"
     while read -r line; do
         p=$((p + $(sed -n 's/.* \([0-9]*\) passed.*/\1/p' <<<"$line")))
         f=$((f + $(sed -n 's/.* \([0-9]*\) failed.*/\1/p' <<<"$line")))
@@ -97,6 +131,7 @@ test_report() {
     fi
     return 0
 }
+[ "$do_linux" = 1 ] && heal_disk linux "" "$repo/target"
 if [ "$do_linux" = 1 ] && [ "$do_test" = 1 ]; then
     [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
     # shellcheck disable=SC2086
@@ -110,6 +145,7 @@ if [ "$do_mac" = 1 ]; then
     host="${CHECK_UNIX_MAC_HOST:-funtimes}"
     # Each checkout (the main one or a worktree) has its own folder there, as scripts/xt does on Windows.
     rdir="src/$(basename "$repo")"
+    heal_disk macos "$host" "$rdir/target"
     rsync -rt --delete --exclude /target/ --exclude /.git/ --exclude /.superpowers/ ./ "$host:$rdir/" || { echo "macos: check did not run"; exit 2; }
     # macos_build_has_no_wgpu: macOS draws with Metal only, so no wgpu crate may be in its build.
     # The whole graph in one call, so a cargo failure fails the check instead of reading as "not found".
@@ -124,6 +160,7 @@ if [ "$do_mac" = 1 ]; then
     if [ "$do_test" = 1 ]; then
         # TERMURION_RECORD_METAL=1 records the Metal tests' frame hashes there and brings them back.
         record=""; [ "${TERMURION_RECORD_METAL:-}" = 1 ] && record="TERMURION_RECORD_METAL=1 "
+        heal_disk macos "$host" "$rdir/target"
         ssh "$host" "rm -rf '$rdir/target/metal-mismatch'"
         test_report macos ssh "$host" "cd '$rdir' && $record~/.cargo/bin/cargo test --lib -- $(for w in $filter; do printf "%q " "$w"; done)"
         if [ -n "$record" ]; then
