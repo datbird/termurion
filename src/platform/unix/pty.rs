@@ -248,7 +248,7 @@ fn spawn_with_env(inherited: Vec<(OsString, OsString)>, t: Transport, cmdline: &
     let edge = Arc::new(EdgeWake::default());
     let settled = Arc::new(AtomicU8::new(BUSY));
     let park = Arc::new(Park::default());
-    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: exit.clone(), settled: settled.clone(), park: park.clone(), pool: crate::pty_budget::chunks().clone() };
+    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: exit.clone(), settled: settled.clone(), park: park.clone(), pool: crate::pty_budget::chunks().clone(), room_wait: room_wait() };
     let out = read_fd.clone();
     let (rx, _reader) = start_reader(read_fd, wake_r, notify.clone(), shared);
     let output = Some(Output { rx, budget: budget.clone(), edge: edge.clone(), settled: settled.clone(), out: out.clone(), parks: true, exit: Some(exit.clone()) });
@@ -614,6 +614,25 @@ struct Shared {
     park: Arc<Park>,
     /// Where chunks come from.
     pool: Arc<ChunkPool>,
+    /// How often a reader held at a full budget asks again whether a park wants it.
+    room_wait: Duration,
+}
+
+/// The wake-up interval of a reader waiting for room (a poke from `park` ends the wait sooner).
+const ROOM_WAIT: Duration = Duration::from_millis(100);
+
+#[cfg(test)]
+thread_local! {
+    /// A test's own interval for the pty it spawns on this thread, so a poke and a timeout land far apart.
+    static TEST_ROOM_WAIT: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+fn room_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(d) = TEST_ROOM_WAIT.with(|c| c.get()) {
+        return d;
+    }
+    ROOM_WAIT
 }
 
 /// Drains the child's output on its own thread. While paused, or while `budget` is full, it
@@ -626,7 +645,7 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
     let (tx, rx) = mpsc::channel();
     let reader = std::thread::spawn(move || {
         let raw = fd.as_raw_fd();
-        let Shared { paused, budget, edge, exit, settled, park, pool } = sh;
+        let Shared { paused, budget, edge, exit, settled, park, pool, room_wait } = sh;
         let mut buf = pool.take();
         let mut g = Gather::default();
         let pfd = |fd: RawFd| libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
@@ -740,7 +759,7 @@ fn start_reader(fd: Arc<OwnedFd>, wake: OwnedFd, notify: Notify, sh: Shared) -> 
                 continue;
             }
             // Drop closes the budget, so this never outlives the pty.
-            budget.wait_for_room(Duration::from_millis(100), &want_park);
+            budget.wait_for_room(room_wait, &want_park);
             // A park that came during the wait is taken at the top, before any read.
             if want_park() {
                 continue;
@@ -1243,7 +1262,7 @@ pub fn read_direct(fd: OwnedFd, notify: Notify, paused: bool) -> Result<Direct, 
     let settled = Arc::new(AtomicU8::new(BUSY));
     let park = Arc::new(Park::default());
     let edge = Arc::new(EdgeWake::default());
-    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: Exit::new(), settled: settled.clone(), park: park.clone(), pool: crate::pty_budget::chunks().clone() };
+    let shared = Shared { paused: paused.clone(), budget: budget.clone(), edge: edge.clone(), exit: Exit::new(), settled: settled.clone(), park: park.clone(), pool: crate::pty_budget::chunks().clone(), room_wait: room_wait() };
     let (rx, reader) = start_reader(fd.clone(), wake_r, notify.clone(), shared);
     let output = Some(Output { rx, budget: budget.clone(), edge, settled: settled.clone(), out: fd.clone(), parks: false, exit: None });
     let pending = Arc::new(AtomicUsize::new(0));
@@ -2061,7 +2080,7 @@ mod tests {
         let (wake_r, wake_w) = make_pipe().unwrap();
         let budget = Budget::new();
         let park = Arc::new(Park::default());
-        let sh = Shared { paused: Arc::new(AtomicBool::new(false)), budget: budget.clone(), edge: Arc::new(EdgeWake::default()), exit: Exit::new(), settled: Arc::new(AtomicU8::new(BUSY)), park: park.clone(), pool };
+        let sh = Shared { paused: Arc::new(AtomicBool::new(false)), budget: budget.clone(), edge: Arc::new(EdgeWake::default()), exit: Exit::new(), settled: Arc::new(AtomicU8::new(BUSY)), park: park.clone(), pool, room_wait: ROOM_WAIT };
         let (rx, reader) = start_reader(Arc::new(fd), wake_r, Arc::new(|| {}), sh);
         (rx, reader, Hangup(park, wake_w), budget)
     }
@@ -2357,11 +2376,14 @@ mod tests {
         assert!(at.elapsed() < Duration::from_millis(500), "the park waited {:?}", at.elapsed());
     }
 
-    /// A flood held at a full budget waits on the budget, not the wake pipe: the park still
-    /// reaches it at once, not at the wait's next timeout (100 ms); 80 ms keeps a loaded host from failing it while a timeout still cannot pass.
+    /// A flood held at a full budget waits on the budget, not the wake pipe: the park's poke reaches
+    /// it at once. The wait's own timeout is set to 2 s here, so a missed poke (a wake only at the
+    /// timeout) shows as a park that fails or takes seconds, never as a few milliseconds.
     #[test]
     fn a_park_wakes_a_reader_at_a_full_budget() {
+        TEST_ROOM_WAIT.with(|c| c.set(Some(secs(2))));
         let p = spawn(&PtyApi, "yes", 80, 24).unwrap();
+        TEST_ROOM_WAIT.with(|c| c.set(None));
         let end = std::time::Instant::now() + secs(10);
         while p.queued() < crate::pty_budget::PTY_BUDGET {
             assert!(std::time::Instant::now() < end, "the budget never filled: {}", p.queued());
@@ -2370,8 +2392,8 @@ mod tests {
         // Deep in the wait.
         std::thread::sleep(Duration::from_millis(30));
         let at = std::time::Instant::now();
-        p.park(secs(1)).expect("the reader parks");
-        assert!(at.elapsed() < Duration::from_millis(80), "the park waited {:?}", at.elapsed());
+        p.park(secs(1)).expect("the reader parks at once, not at the wait's timeout");
+        assert!(at.elapsed() < Duration::from_millis(500), "the park waited {:?}", at.elapsed());
     }
 
     #[test]

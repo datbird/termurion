@@ -1419,6 +1419,24 @@ mod tests {
         for fd in &fds {
             assert!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } >= 0, "a received fd is not open");
         }
+        // The kernel may install every passed fd before it cuts the control data, which would leave the
+        // ones that did not fit open here, unseen. With every copy this test owns closed, each pipe's read
+        // end must see end of file; a write end still open anywhere (a leak) reads as "would block".
+        let reads: Vec<OwnedFd> = pipes
+            .into_iter()
+            .map(|(r, w)| {
+                drop(w);
+                r
+            })
+            .collect();
+        drop(fds);
+        drop((a, b));
+        for r in &reads {
+            unsafe { libc::fcntl(r.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+            let mut byte = 0u8;
+            let n = unsafe { libc::read(r.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
+            assert_eq!(n, 0, "a passed fd was left open unseen (read gave {n})");
+        }
     }
 
     #[test]
