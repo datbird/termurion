@@ -239,6 +239,8 @@ pub mod util_osc;
 pub mod util_cli;
 #[cfg(test)]
 mod test_tmp;
+#[cfg(test)]
+mod test_windows_scan;
 pub mod util_files;
 pub mod util_imgls;
 pub mod util_simple;
