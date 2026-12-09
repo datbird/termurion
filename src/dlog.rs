@@ -254,6 +254,8 @@ pub const CALL_SITES: &[(&str, usize)] = &[
     ("app/dynamic_profiles_app.rs", 1),
     // The effects' cursor rectangle, color and focus: numbers only.
     ("app/fx_ui.rs", 1),
+    // A surface mode change: fixed words and the headroom and SDR scale numbers.
+    ("app/hdr_ui.rs", 1),
     ("app/hotkey_ui.rs", 3),
     // The menu bar and menu command texts are Termurion's own fixed strings, a selector `name(..)` and window counts.
     ("app/menu.rs", 4),

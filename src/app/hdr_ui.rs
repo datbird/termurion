@@ -30,6 +30,16 @@ pub(super) fn mode_change_needs_redraw(before: SurfaceMode, after: SurfaceMode) 
     before != after
 }
 
+/// What the debug log says about a surface that changed mode: the new mode, its headroom and SDR
+/// scale, the display's gamut, and why (a pane wants HDR, none does, or the display cannot).
+pub(super) fn mode_change_line(after: SurfaceMode, wants: bool, caps: DisplayCaps) -> (&'static str, f32, f32, &'static str, &'static str) {
+    let gamut = if caps.wide_gamut { "wide" } else { "srgb" };
+    match after {
+        SurfaceMode::Wide { headroom, sdr_scale } => ("wide", headroom, sdr_scale, gamut, "wants HDR"),
+        SurfaceMode::Sdr => ("sdr", 1.0, 1.0, gamut, if wants { "caps" } else { "no pane wants HDR" }),
+    }
+}
+
 /// iTerm2's `wantsHDRFramebuffer`: some visible pane's profile has `HDR Cursor` or `HDR Text`
 /// on. `P3` and `AllowHDR` alone never ask for a wide surface.
 pub fn wants_hdr<'a>(profiles: impl IntoIterator<Item = &'a Profile>, dark: bool) -> bool {
@@ -107,6 +117,8 @@ impl App {
         if mode_change_needs_redraw(before, report.mode) {
             g.scene.invalidate();
             g.redraw();
+            let (mode, headroom, sdr_scale, gamut, reason) = mode_change_line(report.mode, wants, report.caps);
+            crate::dlog!("surface mode {} headroom {} sdr_scale {} gamut {} reason {}", mode, headroom, sdr_scale, gamut, reason);
         }
         if let Some(e) = &report.error {
             crate::host_base::log(&format!("renderer: no wide surface: {e}"));
@@ -221,6 +233,24 @@ mod tests {
         let body = &src[src.find("pub(super) fn reevaluate_hdr").unwrap()..];
         let body = &body[..body.find("\n    }\n").unwrap()];
         assert!(body.contains("mode_change_needs_redraw(before, report.mode)") && body.contains("g.redraw()"));
+    }
+
+    /// Entering and leaving Wide each log one line with the mode, headroom, SDR scale, gamut and
+    /// reason; the line is in `reevaluate_hdr`'s mode-change branch, so a frame never logs it.
+    #[test]
+    fn a_mode_change_logs_one_line_with_its_reason() {
+        let p3 = DisplayCaps { wide_format: true, headroom: Some(4.0), wide_gamut: true, sdr_white_nits: Some(160.0) };
+        assert_eq!(mode_change_line(SurfaceMode::Wide { headroom: 4.0, sdr_scale: 2.0 }, true, p3), ("wide", 4.0, 2.0, "wide", "wants HDR"));
+        assert_eq!(mode_change_line(SurfaceMode::Sdr, false, p3), ("sdr", 1.0, 1.0, "wide", "no pane wants HDR"));
+        assert_eq!(mode_change_line(SurfaceMode::Sdr, true, DisplayCaps::default()), ("sdr", 1.0, 1.0, "srgb", "caps"));
+        let src = include_str!("hdr_ui.rs");
+        let body = &src[src.find("pub(super) fn reevaluate_hdr").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        let branch = &body[body.find("if mode_change_needs_redraw(before, report.mode)").unwrap()..];
+        let branch = &branch[..branch.find("\n        }\n").unwrap()];
+        assert_eq!(branch.matches("crate::dlog!(").count(), 1, "{branch}");
+        let live = src.split("#[cfg(test)]\nmod tests").next().unwrap();
+        assert_eq!(live.matches("crate::dlog!(").count(), 1, "one line per mode change, none per frame");
     }
 
     #[test]
