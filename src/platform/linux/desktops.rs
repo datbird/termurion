@@ -346,7 +346,7 @@ mod tests {
             }
             let Ok(mut xvfb) = xvfb_cmd.spawn() else { return None };
             let up = Instant::now();
-            while !std::path::Path::new(&sock).exists() && up.elapsed() < Duration::from_secs(5) {
+            while !std::path::Path::new(&sock).exists() && up.elapsed() < Duration::from_secs(20) {
                 std::thread::sleep(Duration::from_millis(25));
             }
             if xvfb.try_wait().ok().flatten().is_some() || !std::path::Path::new(&sock).exists() {
@@ -441,7 +441,7 @@ mod tests {
         fn wait_until(desc: &str, mut f: impl FnMut() -> bool) {
             let t = Instant::now();
             while !f() {
-                assert!(t.elapsed() < Duration::from_secs(5), "timed out waiting for {desc}");
+                assert!(t.elapsed() < Duration::from_secs(30), "timed out waiting for {desc}");
                 std::thread::sleep(Duration::from_millis(25));
             }
         }

@@ -1916,10 +1916,11 @@ pub(crate) mod tests {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(p.exit_code(), Some(5));
-        // macOS revokes the tty when the session leader exits, so the writer stops and the read
-        // settles by itself there; Linux keeps the tty open for the writer, and the cap ends it.
-        #[cfg(target_os = "linux")]
-        assert!(said.elapsed() >= Duration::from_millis(200), "the end came before the cap");
+        // Which rule of `host::exit_due` ended it depends on the load: the cap (the writer outran this
+        // reader) or all-read (the writer was starved, or stopped when the tty hung up, so the read
+        // settled). Both are right, and the cap's timing is measured from the host's own sighting of
+        // the exit, which this side sees a little later, so no minimum delay can be asserted here;
+        // `host::tests` pins the cap rule itself.
         assert!(p.is_direct(), "the writer was still writing");
         c.kill_all();
     }

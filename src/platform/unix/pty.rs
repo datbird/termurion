@@ -2358,7 +2358,7 @@ mod tests {
     }
 
     /// A flood held at a full budget waits on the budget, not the wake pipe: the park still
-    /// reaches it at once, not at the wait's next timeout (100 ms).
+    /// reaches it at once, not at the wait's next timeout (100 ms); 80 ms keeps a loaded host from failing it while a timeout still cannot pass.
     #[test]
     fn a_park_wakes_a_reader_at_a_full_budget() {
         let p = spawn(&PtyApi, "yes", 80, 24).unwrap();
@@ -2371,7 +2371,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         let at = std::time::Instant::now();
         p.park(secs(1)).expect("the reader parks");
-        assert!(at.elapsed() < Duration::from_millis(20), "the park waited {:?}", at.elapsed());
+        assert!(at.elapsed() < Duration::from_millis(80), "the park waited {:?}", at.elapsed());
     }
 
     #[test]
