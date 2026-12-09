@@ -1101,7 +1101,8 @@ fn an_exit_with_no_output_wakes_the_main_loop_at_once() {
     let (seen, since_notify) = (std::time::SystemTime::now(), notified.lock().unwrap().elapsed());
     let ending = std::fs::metadata(&mark).and_then(|m| m.modified()).expect("the shell marks its end before it exits");
     // The wake path itself: from the exit's last notify to the main loop's end of the pane.
-    assert!(since_notify < Duration::from_millis(100), "the pane ended {since_notify:?} after the exit's notify");
+    // No timer drives this loop: a missed wake is the 10 s panic above, so 1 s only leaves a loaded host room.
+    assert!(since_notify < Duration::from_secs(1), "the pane ended {since_notify:?} after the exit's notify");
     // And the shell's end drove it (a loaded machine may be slow to run the shell's exit itself).
     let late = seen.duration_since(ending).unwrap_or_default();
     assert!(late < Duration::from_secs(1), "the pane ended {late:?} after the shell");

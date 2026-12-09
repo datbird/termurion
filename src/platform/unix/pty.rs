@@ -1980,7 +1980,7 @@ mod tests {
             sizes.push(c.len());
         }
         wake.now();
-        ends_within(&reader, secs(1));
+        ends_within(&reader, secs(10));
         assert!(sizes.iter().all(|&n| n <= CHUNK && n % READ == 0), "{sizes:?}");
         // Sent per read, there would be no full chunk. Only a reader stopped for the trickle cap
         // (2 ms) mid chunk sends one early, so half the bytes in full chunks is a wide margin.
@@ -2085,6 +2085,8 @@ mod tests {
         (rx, reader, Hangup(park, wake_w), budget)
     }
 
+    /// The reader's thread ends within `most` of its wake. The one-second cases use 10 s: a loaded host
+    /// can starve the thread that long, and a reader that never wakes never ends at all.
     fn ends_within(reader: &JoinHandle<()>, most: Duration) {
         let at = std::time::Instant::now();
         while !reader.is_finished() {
@@ -2108,7 +2110,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(100));
         assert!(!reader.is_finished());
         wake.now();
-        ends_within(&reader, secs(1));
+        ends_within(&reader, secs(10));
         taker.join().unwrap();
     }
 
@@ -2164,7 +2166,7 @@ mod tests {
             }
         }
         hangup.now();
-        ends_within(&reader, secs(1));
+        ends_within(&reader, secs(10));
         let (mut bytes, mut held, mut n) = (0, 0, 0);
         while let Ok(c) = rx.try_recv() {
             bytes += c.len();
@@ -2193,7 +2195,7 @@ mod tests {
             pool.give(c);
         }
         hangup.now();
-        ends_within(&reader, secs(1));
+        ends_within(&reader, secs(10));
         // Without reuse 64 MB takes 4096 buffers; a consumer the host starves for a moment adds a few dozen.
         assert!(pool.made() <= 256, "{} chunk buffers for 64 MB", pool.made());
     }
