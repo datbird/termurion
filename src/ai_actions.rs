@@ -324,7 +324,7 @@ mod tests {
 
     #[test]
     fn file_target_follows_windows() {
-        if !crate::platform::windows_only("file target follows windows") {
+        if !crate::platform::windows_only("a Windows file name: streams, DOS device names, a rooted \\name landing in the home folder") {
             return;
         }
         let home = Path::new(r"C:\Users\u");
@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn get_help_runs_system_powershell() {
-        if !crate::platform::windows_only("get help runs system powershell") {
+        if !crate::platform::windows_only("the Windows PowerShell 5.1 location under System32") {
             return;
         }
         // Final review Minor 4: by its full path, never Termurion's folder or PATH first.

@@ -1160,7 +1160,7 @@ mod tests {
     /// as `GIT:513-536`.
     #[test]
     fn single_use_windows_follow_iterm2() {
-        if !crate::platform::windows_only("single use windows follow iterm2") {
+        if !crate::platform::windows_only("the Windows single-use helper termurion-git.exe and its command line") {
             return;
         }
         let push = GitCommand::Push("main".into());

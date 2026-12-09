@@ -149,7 +149,7 @@ mod tests {
     /// A deflated zip as tar.exe writes it (bsdtar's own zip writer) extracts the same bytes.
     #[test]
     fn a_deflated_zip_extracts() {
-        if !crate::platform::windows_only("a deflated zip extracts") {
+        if !crate::platform::windows_only("it makes the zip with tar.exe, a Windows tool") {
             return;
         }
         let t = fresh("deflate");

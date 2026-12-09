@@ -2059,7 +2059,7 @@ mod file_page_tests {
 
     #[test]
     fn directory_listing_follows_iterm2() {
-        if !crate::platform::windows_only("directory listing follows iterm2") {
+        if !crate::platform::windows_only("iterm2-file: URLs name drive paths only (file_path_of refuses anything else)") {
             return;
         }
         let e = |name: &str, dir: bool, hidden: bool| Entry { name: name.into(), dir, hidden };

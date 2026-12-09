@@ -740,7 +740,7 @@ mod tests {
 
     #[test]
     fn subst_letters_are_resolved_and_judged() {
-        if !crate::platform::windows_only("subst letters are resolved and judged") {
+        if !crate::platform::windows_only("SUBST letters and the device map are Windows") {
             return;
         }
         let none = |_: &Path| None;
@@ -909,7 +909,7 @@ mod tests {
     /// link's and a junction's data reads.
     #[test]
     fn reparse_data_is_read_and_unknown_tags_are_refused() {
-        if !crate::platform::windows_only("reparse data is read and unknown tags are refused") {
+        if !crate::platform::windows_only("Windows reparse-point buffers") {
             return;
         }
         assert_eq!(reparse_kind(TAG_SYMLINK), Reparse::Link);

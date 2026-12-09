@@ -628,7 +628,7 @@ mod tests {
 
     #[test]
     fn saved_downloads_are_marked_as_from_the_internet() {
-        if !crate::platform::windows_only("saved downloads are marked as from the internet") {
+        if !crate::platform::windows_only("a Windows Zone.Identifier stream") {
             return;
         }
         let _td = TempDir::new("dl3");

@@ -1299,7 +1299,7 @@ mod tests {
 
     #[test]
     fn explorer_runs_from_the_windows_folder() {
-        if !crate::platform::windows_only("explorer runs from the windows folder") {
+        if !crate::platform::windows_only("Explorer is started from the Windows folder") {
             return;
         }
         // Final review Minor 4: by its full path, never Termurion's folder or PATH first.
@@ -2006,7 +2006,7 @@ mod tests {
 
     #[test]
     fn resolve_on_path_prefers_a_runnable_extension() {
-        if !crate::platform::windows_only("resolve on path prefers a runnable extension") {
+        if !crate::platform::windows_only("PATHEXT program resolution") {
             return;
         }
         // VS Code's bin folder holds `code` (a shell script) beside `code.cmd`.
@@ -2226,7 +2226,7 @@ mod tests {
 
     #[test]
     fn resolve_program_walks_path_and_pathext() {
-        if !crate::platform::windows_only("resolve program walks path and pathext") {
+        if !crate::platform::windows_only("PATHEXT program resolution") {
             return;
         }
         let seen = std::cell::RefCell::new(Vec::<PathBuf>::new());

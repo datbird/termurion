@@ -981,7 +981,7 @@ mod tests {
     /// argument holding cmd syntax; a file named a&calc.txt cannot reach it.
     #[test]
     fn cmd_parsed_lines_refuse_cmd_syntax() {
-        if !crate::platform::windows_only("cmd parsed lines refuse cmd syntax") {
+        if !crate::platform::windows_only("cmd.exe command syntax") {
             return;
         }
         use std::path::Path;

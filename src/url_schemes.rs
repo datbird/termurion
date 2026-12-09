@@ -897,7 +897,7 @@ mod registration_tests {
 
     #[test]
     fn registration_follows_windows_entries() {
-        if !crate::platform::windows_only("registration follows windows entries") {
+        if !crate::platform::windows_only("the Windows registry entries of a scheme") {
             return;
         }
         let entries = registry_entries(&exe(), "ssh");
@@ -939,7 +939,7 @@ mod registration_tests {
 
     #[test]
     fn unregistering_removes_only_what_termurion_wrote() {
-        if !crate::platform::windows_only("unregistering removes only what termurion wrote") {
+        if !crate::platform::windows_only("the Windows registry entries of a scheme") {
             return;
         }
         let mut r = FakeRegistry::default();
@@ -1015,7 +1015,7 @@ mod registration_tests {
     /// HKLM-only registration and a binding imported without an OK on this machine are left alone.
     #[test]
     fn a_moved_exe_is_repaired_only_for_what_the_ok_registered() {
-        if !crate::platform::windows_only("a moved exe is repaired only for what the ok registered") {
+        if !crate::platform::windows_only("the Windows registry entries of a scheme") {
             return;
         }
         let old = PathBuf::from(r"D:\Old\termurion.exe");

@@ -2107,7 +2107,7 @@ mod tests {
 
     #[test]
     fn folders_and_options_follow_windows() {
-        if !crate::platform::windows_only("folders and options follow windows") {
+        if !crate::platform::windows_only("WebView2 data folders under LocalAppData") {
             return;
         }
         let base = Path::new(r"C:\Users\u\AppData\Local");

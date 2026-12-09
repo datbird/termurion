@@ -655,7 +655,7 @@ mod tests {
     /// device, possibly one redirected to a share.
     #[test]
     fn dos_device_names_are_never_local_files() {
-        if !crate::platform::windows_only("dos device names are never local files") {
+        if !crate::platform::windows_only("DOS device names (NUL, CON) are Windows") {
             return;
         }
         let drives = Remote(&[]);

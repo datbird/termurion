@@ -320,7 +320,7 @@ mod tests {
 
     #[test]
     fn checks_follow_the_rules() {
-        if !crate::platform::windows_only("checks follow the rules") {
+        if !crate::platform::windows_only("its fake machine is a Windows one: PATHEXT, a semicolon PATH, drive folders") {
             return;
         }
         let fs = fake();
