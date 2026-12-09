@@ -12,7 +12,9 @@ use std::time::Instant;
 use winit::window::Window;
 
 use crate::gpu_shared::GpuShared;
-use crate::hdr::{self, DisplayCaps, SurfaceMode};
+#[cfg(not(target_os = "macos"))]
+use crate::hdr;
+use crate::hdr::{DisplayCaps, SurfaceMode};
 use crate::render::Renderer;
 use crate::render_fx::{Compiled, FrameRegion, RegionTerms, Uniforms};
 #[cfg(not(target_os = "macos"))]
@@ -698,13 +700,14 @@ impl WgpuWindow {
         let mut config = w.sdr;
         // Size and see-through mode may have changed while wide.
         (config.width, config.height, config.alpha_mode) = (self.config.width, self.config.height, self.config.alpha_mode);
+        // An effect set while wide needs the raw view the opening configuration did not ask for.
+        let raw = render_fx_gpu::raw_format(config.format);
+        if self.effect.is_some() && raw != config.format && render_fx_gpu::view_formats_supported(&on.adapter) && !config.view_formats.contains(&raw) {
+            config.view_formats.push(raw);
+        }
         self.config = config;
         self.configure();
         self.renderer.rebuild_gpu(&on.device, &on.queue, self.config.format);
-        // An effect set while wide needs the raw view the opening configuration did not ask for.
-        if self.effect.is_some() {
-            self.ensure_raw_view();
-        }
         if let Err(e) = self.remake_chain() {
             self.chain = None;
             crate::host_base::log(&format!("renderer: the effects were dropped leaving the wide surface: {e}"));
@@ -796,7 +799,10 @@ impl WgpuWindow {
             p.scene = Some(Self::sheet(&device, &p.layout, wgpu::TextureFormat::Rgba16Float, size, Some(&p.scale)));
         }
         if !overlay {
-            wide.overlay = None;
+            // The blend pipeline stays for the next popup; only the texture goes.
+            if let Some(o) = wide.overlay.as_mut() {
+                o.sheet = None;
+            }
             return;
         }
         let over = wide.overlay.get_or_insert_with(|| {
@@ -1503,6 +1509,10 @@ pub(crate) mod tests {
         win.render(&f, None, Some(&mut bar)).unwrap().kept.unwrap();
         let sheets = |win: &WindowGpu| wgpu_of(win).wide.as_ref().map(|x| (x.present.as_ref().is_some_and(|p| p.scene.is_some()), x.overlay.as_ref().is_some_and(|o| o.sheet.is_some())));
         assert_eq!(sheets(&win), Some((true, true)), "the scene and overlay textures exist while wide");
+        // A frame with no overlay drops the overlay's texture but keeps its blend pipeline.
+        win.render(&f, None, None).unwrap().kept.unwrap();
+        assert_eq!(wgpu_of(&win).wide.as_ref().map(|x| x.overlay.as_ref().map(|o| o.sheet.is_some())), Some(Some(false)));
+        win.render(&f, None, Some(&mut bar)).unwrap().kept.unwrap();
         wgpu_mut(&mut win).caps_override = Some(DisplayCaps { wide_format: false, ..wide_caps(4.0) });
         let report = win.reevaluate_hdr(true);
         assert_eq!(report.mode, SurfaceMode::Sdr);

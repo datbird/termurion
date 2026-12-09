@@ -122,7 +122,7 @@ through `[patch.crates-io]` in Termurion's Cargo.toml. The `examples/`, `benches
    glyph (with `GLYPH_HDR`) goes through `boost(rgb, row.gain, params.headroom)`, the twin of `hdr::boost`
    in the application; with `PARAMS_OUTPUT_P3` every glyph's final linear color, color glyphs
    included (a flat varying tells `fs_main`), goes through the linear sRGB to linear Display P3
-   matrix. The matrices are the rows of `import::p3_to_srgb` and `import::srgb_to_p3`. The plain
+   matrix. The matrix is the rows of `import::srgb_to_p3` (the row shader no longer carries the P3 to sRGB inverse, which only the removed row palette decode used). The plain
    `shader.wgsl` has no row, so it only masks the bit and does the P3 output. Metal reads the same
    WGSL, so `MetalText::set_hdr` writes the same two `Params` words. Tests: `core_tests` (the
    uniform size, the table-only rewrite, the boost against its CPU twin, P3 widening and round

@@ -22,6 +22,11 @@ impl Default for HdrWin {
     }
 }
 
+/// A surface that changed mode has new buffers or new brightness: the window needs a new frame.
+pub(super) fn mode_change_needs_redraw(before: SurfaceMode, after: SurfaceMode) -> bool {
+    before != after
+}
+
 /// iTerm2's `wantsHDRFramebuffer`: some visible pane's profile has `HDR Cursor` or `HDR Text`
 /// on. `P3` and `AllowHDR` alone never ask for a wide surface.
 pub fn wants_hdr<'a>(profiles: impl IntoIterator<Item = &'a Profile>, dark: bool) -> bool {
@@ -92,7 +97,14 @@ impl App {
         let Some(g) = self.gpu.as_mut() else { return };
         g.hdr.looked = true;
         g.hdr.monitor = g.window.current_monitor();
+        let before = g.hdr.mode;
         let report = g.win.reevaluate_hdr(wants);
+        // A new swap chain holds nothing: a window that is idle must be painted again. A move
+        // between same-DPI screens sends no other event that would.
+        if mode_change_needs_redraw(before, report.mode) {
+            g.scene.invalidate();
+            g.redraw();
+        }
         if let Some(e) = &report.error {
             crate::host_base::log(&format!("renderer: no wide surface: {e}"));
         }
@@ -105,6 +117,14 @@ impl App {
     pub(super) fn hdr_settings_changed(&mut self) {
         let wide = self.surface_mode() != SurfaceMode::Sdr;
         if self.wants_hdr() != wide {
+            self.reevaluate_hdr();
+        }
+    }
+
+    /// The window gained focus: the display is read again, unless nothing here wants HDR and the
+    /// surface is SDR (off macOS the read is two driver queries, and Alt-Tab stays free).
+    pub(super) fn hdr_focus_gained(&mut self) {
+        if cfg!(target_os = "macos") || self.wants_hdr() || self.surface_mode() != SurfaceMode::Sdr {
             self.reevaluate_hdr();
         }
     }
@@ -158,6 +178,22 @@ mod tests {
             p.set(k, toml::Value::Boolean(true));
         }
         p
+    }
+
+    /// A reevaluation that flips the surface between SDR and Wide asks for a repaint, and one that
+    /// changes nothing (or only the headroom) does not; the method asks through that rule.
+    #[test]
+    fn a_mode_change_from_reevaluation_requests_a_redraw() {
+        let wide = SurfaceMode::Wide { headroom: 4.0, sdr_scale: 1.0 };
+        assert!(mode_change_needs_redraw(SurfaceMode::Sdr, wide));
+        assert!(mode_change_needs_redraw(wide, SurfaceMode::Sdr));
+        assert!(!mode_change_needs_redraw(SurfaceMode::Sdr, SurfaceMode::Sdr));
+        assert!(mode_change_needs_redraw(wide, SurfaceMode::Wide { headroom: 2.0, sdr_scale: 3.0 }));
+        assert!(!mode_change_needs_redraw(wide, wide));
+        let src = include_str!("hdr_ui.rs");
+        let body = &src[src.find("pub(super) fn reevaluate_hdr").unwrap()..];
+        let body = &body[..body.find("\n    }\n").unwrap()];
+        assert!(body.contains("mode_change_needs_redraw(before, report.mode)") && body.contains("g.redraw()"));
     }
 
     #[test]

@@ -65,16 +65,7 @@ fn srgb_to_linear(c: f32) -> f32 {
     }
 }
 
-// Termurion patch 11: the rows of `import::p3_to_srgb` (linear Display P3 to linear sRGB) and
-// of `import::srgb_to_p3` (the inverse).
-fn p3_to_srgb(c: vec3<f32>) -> vec3<f32> {
-    return vec3<f32>(
-        1.2249401 * c.x - 0.2249404 * c.y,
-        -0.0420569 * c.x + 1.0420571 * c.y,
-        -0.0196376 * c.x - 0.0786361 * c.y + 1.0982735 * c.z,
-    );
-}
-
+// Termurion patch 11: the rows of `import::srgb_to_p3` (linear sRGB to linear Display P3).
 fn srgb_to_p3(c: vec3<f32>) -> vec3<f32> {
     return vec3<f32>(
         0.822462 * c.x + 0.177538 * c.y,

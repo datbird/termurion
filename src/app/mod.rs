@@ -10758,7 +10758,7 @@ impl App {
         self.apply_focus(step, f, id);
         // The display may have changed under a window that was in the background (HDR switched on).
         if f {
-            self.reevaluate_hdr();
+            self.hdr_focus_gained();
         }
         // The window in front hands its menu bar to the screen (macOS keeps one bar; elsewhere a no-op).
         if f && let Some(bar) = &self.menu_bar {
