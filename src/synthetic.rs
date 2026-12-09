@@ -260,8 +260,8 @@ mod tests {
             text.push_str(&format!("line {i} {}\r\n", if i % 1000 == 0 { "needle" } else { "hay" }));
         }
         s.feed(text.as_bytes());
-        // The fastest of three, so a loaded host (a parallel suite, a slow VM) does not fail a bound
-        // that a quadratic scan would miss by far more.
+        // The fastest of three against 5 s: a debug build on a slow VM takes about 0.7 s, a quadratic
+        // scan of 100,000 lines takes minutes, so the bound still tells them apart.
         let mut took = std::time::Duration::MAX;
         for _ in 0..3 {
             let t = std::time::Instant::now();
@@ -269,7 +269,7 @@ mod tests {
             took = took.min(t.elapsed());
             assert_eq!(hits.len(), 100);
         }
-        assert!(took < std::time::Duration::from_millis(500), "{took:?}");
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
     }
 
     #[test]
