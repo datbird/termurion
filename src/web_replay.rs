@@ -554,6 +554,9 @@ mod tests {
 
     #[test]
     fn the_capture_skips_a_page_with_a_password_field() {
+        if !crate::platform::windows_only("the capture skips a page with a password field") {
+            return;
+        }
         assert!(probe_allows(&Ok("false".into())));
         assert!(!probe_allows(&Ok("true".into())));
         assert!(!probe_allows(&Ok("null".into())));

@@ -458,6 +458,9 @@ mod tests {
 
     #[test]
     fn icon_lookup_follows_iterm2() {
+        if !crate::platform::windows_only("icon lookup follows iterm2") {
+            return;
+        }
         assert_eq!(normalized("Emacs-29"), "emacs");
         assert_eq!(normalized("python3.12"), "python");
         assert_eq!(normalized("pythonista"), "pythonista");

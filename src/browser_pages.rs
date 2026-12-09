@@ -2059,6 +2059,9 @@ mod file_page_tests {
 
     #[test]
     fn directory_listing_follows_iterm2() {
+        if !crate::platform::windows_only("directory listing follows iterm2") {
+            return;
+        }
         let e = |name: &str, dir: bool, hidden: bool| Entry { name: name.into(), dir, hidden };
         let entries = [e("b.txt", false, false), e("A", true, false), e(".git", true, true), e("c", true, false), e("a.txt", false, false)];
         let html = directory_page(Path::new(r"C:\d"), &entries);

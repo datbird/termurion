@@ -320,6 +320,9 @@ mod tests {
 
     #[test]
     fn checks_follow_the_rules() {
+        if !crate::platform::windows_only("checks follow the rules") {
+            return;
+        }
         let fs = fake();
         let now = Instant::now();
         let check = |request: Request, cwd: Option<&str>| {

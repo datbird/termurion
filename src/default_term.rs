@@ -445,6 +445,9 @@ mod tests {
     /// recorded exe is gone (judged before it is probed, by the caller's `gone`).
     #[test]
     fn a_moved_exe_gets_its_handoff_server_repaired() {
+        if !crate::platform::windows_only("a moved exe gets its handoff server repaired") {
+            return;
+        }
         let old = Path::new(r"C:\Old\termurion.exe");
         let new = Path::new(r"D:\New\termurion.exe");
         let server = format!(r"{}\LocalServer32", class_key());

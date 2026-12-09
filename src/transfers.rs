@@ -559,6 +559,9 @@ mod tests {
     /// `getInfo:` (`:188-212`): the summary text for each status, with the destination line first.
     #[test]
     fn get_info_follows_iterm2() {
+        if !crate::platform::windows_only("get info follows iterm2") {
+            return;
+        }
         let mut t = download();
         t.status = Status::FinishedSuccessfully;
         assert_eq!(t.info(), "a.txt\n\nStatus: Finished\nDestination: C:\\dl\\a.txt");

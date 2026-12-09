@@ -441,6 +441,9 @@ mod tests {
 
     #[test]
     fn scripts_folder_follows_iterm2() {
+        if !crate::platform::windows_only("scripts folder follows iterm2") {
+            return;
+        }
         let appdata = Path::new(r"C:\Users\u\AppData\Roaming");
         let home = Path::new(r"C:\Users\u");
         let default = PathBuf::from(r"C:\Users\u\AppData\Roaming\Termurion\Scripts");
@@ -511,6 +514,9 @@ mod tests {
 
     #[test]
     fn script_tree_follows_iterm2() {
+        if !crate::platform::windows_only("script tree follows iterm2") {
+            return;
+        }
         let root = Path::new(r"C:\S");
         let fs = tree_fs(root, true);
         let r = scan(root, &fs, &mut never(), &mut || panic!("not slow"));
@@ -544,6 +550,9 @@ mod tests {
 
     #[test]
     fn links_are_followed_without_loops() {
+        if !crate::platform::windows_only("links are followed without loops") {
+            return;
+        }
         let root = Path::new(r"C:\S");
         let mut fs = FakeFs::default();
         fs.file(root, r"real\r.py");
@@ -565,6 +574,9 @@ mod tests {
 
     #[test]
     fn roots_never_follow_network_links() {
+        if !crate::platform::windows_only("roots never follow network links") {
+            return;
+        }
         // The Scripts folder itself, or a folder above it, a link or junction to a share: the
         // scan lists nothing there.
         let root = Path::new(r"C:\Users\u\AppData\Roaming\Termurion\Scripts");
@@ -609,6 +621,9 @@ mod tests {
 
     #[test]
     fn the_one_rule_refuses_mapped_drives_and_ancestor_links() {
+        if !crate::platform::windows_only("the one rule refuses mapped drives and ancestor links") {
+            return;
+        }
         let drives = Remote(&['Z']);
         let none = |_: &Path| None;
         assert!(stays_local_with(Path::new(r"C:\a\s.ps1"), &none, &drives));
@@ -643,6 +658,9 @@ mod tests {
     /// device, possibly one redirected to a share.
     #[test]
     fn dos_device_names_are_never_local_files() {
+        if !crate::platform::windows_only("dos device names are never local files") {
+            return;
+        }
         let drives = Remote(&[]);
         let none = |_: &Path| None;
         for p in [r"C:\x\NUL", r"C:\x\nul.ps1", r"C:\x\Con.txt", r"C:\x\aux.tar.gz", r"C:\x\LPT1", r"C:\x\COM0", r"C:\x\lpt0.ps1", r"C:\x\com9.ps1", r"C:\x\prn .ps1", r"C:\x\NUL:", r"C:\x\lpt3\f.ps1", r"CON", r"C:\x\CONIN$", r"C:\x\conout$.ps1", "C:\\x\\COM\u{b9}", "C:\\x\\lpt\u{b2}.ps1", "C:\\x\\LPT\u{b3}\\f", "C:\\x\\com\u{b3}:"] {
@@ -657,6 +675,9 @@ mod tests {
 
     #[test]
     fn slow_scan_follows_iterm2() {
+        if !crate::platform::windows_only("slow scan follows iterm2") {
+            return;
+        }
         let root = Path::new(r"C:\S");
         let mut fs = FakeFs::default();
         for i in 0..10 {

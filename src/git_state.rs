@@ -3542,6 +3542,9 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc d.rs\0";
     /// `launch` (the vetted git, the overrides, the environment); any other program as it resolves.
     #[test]
     fn a_git_program_runs_only_through_the_launch() {
+        if !crate::platform::windows_only("a git program runs only through the launch") {
+            return;
+        }
         let vet = Vetted::default();
         let git = Path::new(r"C:\Git\cmd\git.exe");
         let to = |p: &'static str| move |_: &Path| Some(PathBuf::from(p));

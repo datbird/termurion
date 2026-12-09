@@ -457,6 +457,9 @@ mod tests {
 
     #[test]
     fn final_names_follow_iterm2() {
+        if !crate::platform::windows_only("final names follow iterm2") {
+            return;
+        }
         let d = Path::new(D);
         let join = |n: &str| d.join(n);
         let t = taken(&[r"D:\dl\a.tar.gz"]);

@@ -1812,6 +1812,9 @@ mod tests {
 
     #[test]
     fn staging_walk_refuses_links() {
+        if !crate::platform::windows_only("staging walk refuses links") {
+            return;
+        }
         let root = temp_dir("walk");
         let staging = root.join("s");
         std::fs::create_dir_all(staging.join(r"tool\tool")).unwrap();
@@ -1849,6 +1852,9 @@ mod tests {
 
     #[test]
     fn menu_entries_follow_iterm2() {
+        if !crate::platform::windows_only("menu entries follow iterm2") {
+            return;
+        }
         // Task 1's tree.
         let tree = vec![
             folder(r"C:\S\AutoLaunch", vec![script(r"C:\S\AutoLaunch\run.py", false)]),
@@ -1888,6 +1894,9 @@ mod tests {
 
     #[test]
     fn autolaunch_follows_iterm2() {
+        if !crate::platform::windows_only("autolaunch follows iterm2") {
+            return;
+        }
         let listing: Vec<(String, bool)> = [(".DS_Store", false), ("__pycache__", true), ("run.py", false), ("notes.txt", false), ("Tool", true)].into_iter().map(|(n, d)| (n.to_string(), d)).collect();
         let folder = Path::new(r"C:\S\AutoLaunch");
         assert_eq!(autolaunch_targets(&listing, folder, &|_| true), vec![PathBuf::from(r"C:\S\AutoLaunch\Tool"), PathBuf::from(r"C:\S\AutoLaunch\notes.txt"), PathBuf::from(r"C:\S\AutoLaunch\run.py")]);
@@ -1909,6 +1918,9 @@ mod tests {
 
     #[test]
     fn script_items_follow_iterm2() {
+        if !crate::platform::windows_only("script items follow iterm2") {
+            return;
+        }
         // `M:1559-1576`: each script item, then its Option alternate "Reveal %@" whose
         // identifier is "/Reveal/" and the path; folders nest in the menu path.
         let tree = vec![folder(r"C:\S\zeta", vec![script(r"C:\S\zeta\z.py", false)]), script(r"C:\S\Full", true)];
@@ -2008,11 +2020,14 @@ mod tests {
         names.sort();
         assert_eq!(names, [".replacing-mine", "done.py", "lost"]);
         assert_eq!(std::fs::read_to_string(root.join("done.py")).unwrap(), "new");
-        assert_eq!(std::fs::read_to_string(root.join(r"lost\x")).unwrap(), "kept");
+        assert_eq!(std::fs::read_to_string(root.join("lost").join("x")).unwrap(), "kept");
     }
 
     #[test]
     fn autolaunch_skips_network_links() {
+        if !crate::platform::windows_only("autolaunch skips network links") {
+            return;
+        }
         use std::collections::HashMap;
         // A link straight to a share, one reaching a share on its second hop, a loop, a link
         // to a local folder, and a plain file.

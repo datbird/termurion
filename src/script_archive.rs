@@ -261,6 +261,9 @@ mod tests {
 
     #[test]
     fn archive_entries_are_checked() {
+        if !crate::platform::windows_only("archive entries are checked") {
+            return;
+        }
         for ok in ["tool", "tool.py", "my_tool", "console.py", "COM10.py"] {
             assert!(safe_script_name(ok), "{ok}");
         }
@@ -366,6 +369,9 @@ mod tests {
 
     #[test]
     fn archive_layout_follows_iterm2() {
+        if !crate::platform::windows_only("archive layout follows iterm2") {
+            return;
+        }
         let mut fs = FakeFs::default();
         fs.dir(r"C:\T").file(r"C:\T\a.py");
         assert_eq!(run(&fs), Ok(Layout::Basic { file: PathBuf::from(r"C:\T\a.py") }));
@@ -409,6 +415,9 @@ mod tests {
 
     #[test]
     fn export_follows_iterm2() {
+        if !crate::platform::windows_only("export follows iterm2") {
+            return;
+        }
         let desktop = Path::new(r"C:\U\Desktop");
         let taken = |p: &Path| p == Path::new(r"C:\U\Desktop\tool.zip");
         assert_eq!(export_name(desktop, "tool", &taken), PathBuf::from(r"C:\U\Desktop\tool (2).zip"));

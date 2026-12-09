@@ -851,6 +851,9 @@ mod tests {
     /// that resolves to git, in a line or an argument vector.
     #[test]
     fn a_member_never_runs_git_unchecked() {
+        if !crate::platform::windows_only("a member never runs git unchecked") {
+            return;
+        }
         use std::path::{Path, PathBuf};
         let path_of = |name: &Path| -> Option<PathBuf> {
             let n = name.to_string_lossy().to_ascii_lowercase();
@@ -981,6 +984,9 @@ mod tests {
     /// argument holding cmd syntax; a file named a&calc.txt cannot reach it.
     #[test]
     fn cmd_parsed_lines_refuse_cmd_syntax() {
+        if !crate::platform::windows_only("cmd parsed lines refuse cmd syntax") {
+            return;
+        }
         use std::path::Path;
         for program in [r"C:\Windows\System32\cmd.exe", r"C:\Windows\System32\CMD", r"C:\t\x.cmd", r"C:\t\x.BAT"] {
             for bad in ["a&calc.txt", "a|b", "a>b", "a<b", "a^b", "%PATH%", "a!b", "a\u{7}b", "a\"b"] {

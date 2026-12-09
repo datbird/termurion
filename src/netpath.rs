@@ -661,6 +661,9 @@ mod tests {
 
     #[test]
     fn ancestor_links_are_followed_root_first_and_checked() {
+        if !crate::platform::windows_only("ancestor links are followed root first and checked") {
+            return;
+        }
         let p = Probe { drives: Arc::new(FakeDrives), ..Probe::default() };
         let map: &'static [(&str, &str)] = &[(r"c:\proj\unc", r"\\srv\s"), (r"c:\proj\mapped", r"Z:\"), (r"c:\proj\ok", r"C:\other"), (r"c:\proj\rel", "ok")];
         let seen = RefCell::new(Vec::new());
@@ -676,6 +679,9 @@ mod tests {
 
     #[test]
     fn link_reads_count_toward_the_budget() {
+        if !crate::platform::windows_only("link reads count toward the budget") {
+            return;
+        }
         let seen = RefCell::new(Vec::new());
         let rl = links(&[], &seen);
         let p = Probe::default();
@@ -734,6 +740,9 @@ mod tests {
 
     #[test]
     fn subst_letters_are_resolved_and_judged() {
+        if !crate::platform::windows_only("subst letters are resolved and judged") {
+            return;
+        }
         let none = |_: &Path| None;
         let d = Subst::new();
         assert!(judge(Path::new(r"C:\a\f"), &none, &d));
@@ -748,6 +757,9 @@ mod tests {
 
     #[test]
     fn a_link_targets_own_folders_are_walked_root_first() {
+        if !crate::platform::windows_only("a link targets own folders are walked root first") {
+            return;
+        }
         // C:\j -> D:\x\y and D:\x -> \\attacker\share: D:\x must be read before D:\x\y is.
         let seen = RefCell::new(Vec::new());
         let map: &'static [(&str, &str)] = &[(r"c:\j", r"D:\x\y"), (r"d:\x", r"\\attacker\share")];
@@ -765,6 +777,9 @@ mod tests {
     /// link there to a share must be found before anything below it is read.
     #[test]
     fn a_chain_of_relative_links_is_walked_where_windows_resolves_it() {
+        if !crate::platform::windows_only("a chain of relative links is walked where windows resolves it") {
+            return;
+        }
         let seen = RefCell::new(Vec::new());
         let map: &'static [(&str, &str)] = &[(r"c:\r\d", r"x\y"), (r"c:\r\x\y\l", r"..\z"), (r"c:\r\x\z", r"\\attacker\share")];
         let rl = links(map, &seen);
@@ -786,6 +801,9 @@ mod tests {
     /// redirected C:\r\x\f), and `C:\r\d\..\..\f` is C:\f. A link there to a share is found.
     #[test]
     fn a_parent_step_is_collapsed_before_any_link_is_read() {
+        if !crate::platform::windows_only("a parent step is collapsed before any link is read") {
+            return;
+        }
         let map: &'static [(&str, &str)] = &[(r"c:\r\d", r"x\y"), (r"c:\r\f", r"\\attacker\share"), (r"c:\f", r"\\attacker\share")];
         for (path, real, never) in [(r"C:\r\d\..\f", r"c:\r\f", r"c:\r\x\f"), (r"C:\r\d\..\..\f", r"c:\f", r"c:\r\f"), (r"C:\r\.\d\..\f", r"c:\r\f", r"c:\r\x\f")] {
             let seen = RefCell::new(Vec::new());
@@ -898,6 +916,9 @@ mod tests {
     /// link's and a junction's data reads.
     #[test]
     fn reparse_data_is_read_and_unknown_tags_are_refused() {
+        if !crate::platform::windows_only("reparse data is read and unknown tags are refused") {
+            return;
+        }
         assert_eq!(reparse_kind(TAG_SYMLINK), Reparse::Link);
         assert_eq!(reparse_kind(TAG_MOUNT_POINT), Reparse::Link);
         for t in [0x9000_001A, 0x9000_F01A, 0x8000_0013, 0x8000_001B] {

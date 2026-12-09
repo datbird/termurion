@@ -5575,6 +5575,9 @@ mod tests {
 
     #[test]
     fn the_pwsh_script_emits_prompt_marks() {
+        if !crate::platform::program_available(by_os("powershell.exe", "pwsh")) {
+            return;
+        }
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/shell_integration/termurion_shell_integration.ps1");
         // Windows PowerShell 5.1 is on every Windows machine, and is the older of the two
         // PowerShells the script supports.
@@ -5618,6 +5621,9 @@ mod tests {
 
     #[test]
     fn the_pwsh_script_keeps_the_prompt_state() {
+        if !crate::platform::program_available(by_os("powershell.exe", "pwsh")) {
+            return;
+        }
         let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("resources/shell_integration/termurion_shell_integration.ps1");
         // A prompt that shows the last status, as starship and oh-my-posh do; a failed
         // command; then the prompt drawn twice with no command between (PSReadLine's

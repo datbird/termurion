@@ -658,6 +658,9 @@ mod tests {
     /// the program part of the registered command).
     #[test]
     fn an_exe_path_with_a_percent_is_refused() {
+        if !crate::platform::windows_only("an exe path with a percent is refused") {
+            return;
+        }
         assert!(exe_ok(Path::new(r"C:\T\termurion.exe")));
         for bad in [r"C:\a%1b\termurion.exe", r"C:\%USERPROFILE%\termurion.exe", r"C:\T\tan%dem.exe"] {
             assert!(!exe_ok(Path::new(bad)), "{bad}");
@@ -897,6 +900,9 @@ mod registration_tests {
 
     #[test]
     fn registration_follows_windows_entries() {
+        if !crate::platform::windows_only("registration follows windows entries") {
+            return;
+        }
         let entries = registry_entries(&exe(), "ssh");
         let has = |k: &str, n: &str, v: &str| entries.iter().any(|(a, b, c)| (a.as_str(), b.as_str(), c.as_str()) == (k, n, v));
         assert!(has("Software\\Classes\\Termurion.ssh", "", "URL:ssh Protocol"));
@@ -936,6 +942,9 @@ mod registration_tests {
 
     #[test]
     fn unregistering_removes_only_what_termurion_wrote() {
+        if !crate::platform::windows_only("unregistering removes only what termurion wrote") {
+            return;
+        }
         let mut r = FakeRegistry::default();
         register_with(&mut r, "ssh", &exe()).unwrap();
         register_with(&mut r, "telnet", &exe()).unwrap();
@@ -1009,6 +1018,9 @@ mod registration_tests {
     /// HKLM-only registration and a binding imported without an OK on this machine are left alone.
     #[test]
     fn a_moved_exe_is_repaired_only_for_what_the_ok_registered() {
+        if !crate::platform::windows_only("a moved exe is repaired only for what the ok registered") {
+            return;
+        }
         let old = PathBuf::from(r"D:\Old\termurion.exe");
         let old_s = old.to_string_lossy().into_owned();
         let mut t = toml::Table::new();

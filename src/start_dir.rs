@@ -423,6 +423,9 @@ mod tests {
     /// refuses (a mapped drive, a junction to a share, a SUBST onto one) is never stat'ed.
     #[test]
     fn start_dirs_are_judged_before_is_dir() {
+        if !crate::platform::windows_only("start dirs are judged before is dir") {
+            return;
+        }
         let h = home();
         let asked = std::cell::RefCell::new(Vec::new());
         let is_dir = |p: &Path| {
@@ -454,6 +457,9 @@ mod tests {
 
     #[test]
     fn resolve_follows_iterm2() {
+        if !crate::platform::windows_only("resolve follows iterm2") {
+            return;
+        }
         let h = home();
         assert_eq!(resolve_t(&Mode::Custom(r"D:\w".into()), None, &h, &id, &exists), (PathBuf::from(r"D:\w"), None));
         assert_eq!(resolve_t(&Mode::Custom(r"D:\gone".into()), None, &h, &id, &exists), (h.clone(), Some(unavailable_text(r"D:\gone"))));
@@ -473,6 +479,9 @@ mod tests {
     /// the working Windows forms are `\\\(` (after a path separator) or `/` before `\(`.
     #[test]
     fn windows_paths_interpolate_through_the_real_parser() {
+        if !crate::platform::windows_only("windows paths interpolate through the real parser") {
+            return;
+        }
         let h = home();
         let lookup = |name: &str| (name == "session.name").then(|| "proj".to_string());
         let real = |t: &str| crate::interp::evaluate_lax(t, &lookup, &[], true).unwrap_or_else(|_| t.to_string());
@@ -511,6 +520,9 @@ mod tests {
 
     #[test]
     fn expanded_directory_refuses_unc() {
+        if !crate::platform::windows_only("expanded directory refuses unc") {
+            return;
+        }
         let h = home();
         let always = |_: &Path| true;
         // The variable a remote program set names a host, a device, or a control character.

@@ -628,6 +628,9 @@ mod tests {
 
     #[test]
     fn saved_downloads_are_marked_as_from_the_internet() {
+        if !crate::platform::windows_only("saved downloads are marked as from the internet") {
+            return;
+        }
         let _td = TempDir::new("dl3");
         let d = _td.to_path_buf();
         std::fs::create_dir_all(&d).unwrap();

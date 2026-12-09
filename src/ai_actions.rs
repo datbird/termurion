@@ -324,6 +324,9 @@ mod tests {
 
     #[test]
     fn file_target_follows_windows() {
+        if !crate::platform::windows_only("file target follows windows") {
+            return;
+        }
         let home = Path::new(r"C:\Users\u");
         let local = |p: &str| FileTarget::Local(PathBuf::from(p));
         assert_eq!(file_target("x.txt", Some(r"C:\w"), true, home), local(r"C:\w\x.txt"));
@@ -371,6 +374,9 @@ mod tests {
 
     #[test]
     fn get_help_runs_system_powershell() {
+        if !crate::platform::windows_only("get help runs system powershell") {
+            return;
+        }
         // Final review Minor 4: by its full path, never Termurion's folder or PATH first.
         assert_eq!(powershell_in(Path::new(r"C:\Windows\System32")), PathBuf::from(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"));
     }

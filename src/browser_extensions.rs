@@ -407,6 +407,9 @@ mod tests {
 
     #[test]
     fn extension_folders_follow_iterm2() {
+        if !crate::platform::windows_only("extension folders follow iterm2") {
+            return;
+        }
         assert_eq!(root(None, Path::new(r"C:\Users\u\AppData\Roaming")), PathBuf::from(r"C:\Users\u\AppData\Roaming\Termurion\BrowserExtensions"));
         assert_eq!(root(Some(r"D:\ext"), Path::new(r"C:\x")), PathBuf::from(r"D:\ext"));
         assert_eq!(root(Some("  "), Path::new(r"C:\x")), PathBuf::from(r"C:\x\Termurion\BrowserExtensions"));

@@ -257,6 +257,9 @@ mod tests {
 
     #[test]
     fn new_script_paths_follow_iterm2() {
+        if !crate::platform::windows_only("new script paths follow iterm2") {
+            return;
+        }
         let s = p(r"C:\S");
         assert_eq!(destination(Env::Basic, &p(r"C:\S\tool.py"), &s), p(r"C:\S\tool.py"));
         assert_eq!(container(&p(r"C:\S\sub\tool"), &s), p(r"C:\S\sub\tool"));

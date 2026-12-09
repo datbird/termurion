@@ -1299,6 +1299,9 @@ mod tests {
 
     #[test]
     fn explorer_runs_from_the_windows_folder() {
+        if !crate::platform::windows_only("explorer runs from the windows folder") {
+            return;
+        }
         // Final review Minor 4: by its full path, never Termurion's folder or PATH first.
         assert_eq!(explorer_in(Path::new(r"C:\Windows\System32")), Some(PathBuf::from(r"C:\Windows\explorer.exe")));
     }
@@ -1327,6 +1330,9 @@ mod tests {
 
     #[test]
     fn finds_a_path_with_line_and_column() {
+        if !crate::platform::windows_only("finds a path with line and column") {
+            return;
+        }
         let (_td, d) = dir("linecol", &["src/main.rs"]);
         let (b, a) = click("error at src/ma|in.rs:12:5: oops");
         assert_eq!(find_path(&b, &a, Some(&d), &Probe::default()), Some((d.join("src/main.rs"), Some(12), Some(5))));
@@ -1543,6 +1549,9 @@ mod tests {
     /// never the program, and passes the context-free list and the program's syntax rule.
     #[test]
     fn handler_variables_are_one_argument_each() {
+        if !crate::platform::windows_only("handler variables are one argument each") {
+            return;
+        }
         let v = |vals: &[&str]| vals.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (t0, t1) = (var_token(0), var_token(1));
         let url = "https://a/b";
@@ -1559,6 +1568,9 @@ mod tests {
 
     #[test]
     fn handler_forwarders_are_refused() {
+        if !crate::platform::windows_only("handler forwarders are refused") {
+            return;
+        }
         for program in [
             r"C:\Windows\System32\conhost.exe",
             r"C:\Windows\System32\forfiles.exe",
@@ -1745,6 +1757,9 @@ mod tests {
 
     #[test]
     fn ignored_paths_are_not_found() {
+        if !crate::platform::windows_only("ignored paths are not found") {
+            return;
+        }
         let (_td, d) = dir("ignored", &["x.txt"]);
         let here = d.to_string_lossy().to_string();
         assert_eq!(find_path("", "x.txt", Some(&d), &Probe::default()).map(|(p, _, _)| p), Some(d.join("x.txt")));
@@ -1867,6 +1882,9 @@ mod tests {
     /// and the existence test is not made where the link is planned (the UI thread).
     #[test]
     fn local_opens_obey_the_probe_rule_and_never_probe_when_planned() {
+        if !crate::platform::windows_only("local opens obey the probe rule and never probe when planned") {
+            return;
+        }
         let probe = crate::netpath::Probe::from_settings("D:\\slow", false, std::sync::Arc::new(crate::netpath::MappedLetters(&['Z'])));
         let asked = std::cell::Cell::new(0);
         let exists = |_: &str| {
@@ -1974,6 +1992,9 @@ mod tests {
     /// drive is dangerous whatever the base type (fail closed: revealed, never opened).
     #[test]
     fn a_stream_or_alias_form_never_hides_a_program() {
+        if !crate::platform::windows_only("a stream or alias form never hides a program") {
+            return;
+        }
         for bad in [r"C:\x\a.exe::$DATA", "a.exe:stream", "a.EXE . .", r"\\?\C:\a.exe", r"\\.\C:\a.exe", "x.LNK:$DATA", "C:a.exe", r"C:\x\a.ps1::$DATA", "a.exe:", r"C:\x\a.txt:s", r"C:\d:s\x.txt", "a.p\u{17f}1"] {
             assert!(runnable(bad), "{bad:?}");
             assert!(crate::inert_files::high_risk(bad), "{bad:?}");
@@ -1992,6 +2013,9 @@ mod tests {
 
     #[test]
     fn resolve_on_path_prefers_a_runnable_extension() {
+        if !crate::platform::windows_only("resolve on path prefers a runnable extension") {
+            return;
+        }
         // VS Code's bin folder holds `code` (a shell script) beside `code.cmd`.
         let (_td, d) = dir("resolve", &["code", "code.cmd", "tool.exe", "plain", "x.bat"]);
         let path = std::env::join_paths([&d]).unwrap();
@@ -2138,6 +2162,9 @@ mod tests {
 
     #[test]
     fn url_handler_follows_iterm2() {
+        if !crate::platform::windows_only("url handler follows iterm2") {
+            return;
+        }
         let plan = |t: &str, u: &str| handler_plan(t, u, &[], &fake_resolve);
         assert_eq!(plan(&format!("open.exe --new {URL_TOKEN}"), "https://a/?q=1%20"), spawn_of(r"C:\t\open.exe", &["--new", "https://a/?q=1%20"]));
         // No marker: the URL is appended as the last argument.
@@ -2184,6 +2211,9 @@ mod tests {
     /// Final wave minor 11: a relative name with a folder is never resolved against Termurion's own folder.
     #[test]
     fn a_relative_program_with_a_folder_is_not_resolved() {
+        if !crate::platform::windows_only("a relative program with a folder is not resolved") {
+            return;
+        }
         for name in [r"sub\p.exe", r"..\p.exe", "sub/p.exe", r".\p.exe"] {
             assert_eq!(resolve_program(name, r"C:\t", ".EXE", &|_| true), None, "{name}");
         }
@@ -2206,6 +2236,9 @@ mod tests {
 
     #[test]
     fn resolve_program_walks_path_and_pathext() {
+        if !crate::platform::windows_only("resolve program walks path and pathext") {
+            return;
+        }
         let seen = std::cell::RefCell::new(Vec::<PathBuf>::new());
         let exists = |p: &Path| {
             seen.borrow_mut().push(p.to_path_buf());
@@ -2228,6 +2261,9 @@ mod tests {
 
     #[test]
     fn batch_programs_are_known() {
+        if !crate::platform::windows_only("batch programs are known") {
+            return;
+        }
         assert!(is_batch(Path::new(r"C:\t\H.BAT")));
         assert!(is_batch(Path::new(r"C:\t\h.cmd")));
         assert!(is_batch(Path::new(r"C:\Windows\System32\cmd.exe")));

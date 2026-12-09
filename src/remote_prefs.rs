@@ -585,24 +585,25 @@ mod tests {
 
     #[test]
     fn locations_follow_iterm2() {
+        let by = crate::platform::by_os;
         assert!(is_url("https://x/y"));
         assert!(is_url("http://x"));
         assert!(!is_url("ftp://x"));
-        assert!(!is_url("C:\\s"));
+        assert!(!is_url(by("C:\\s", "/c/s")));
         assert!(is_unc(r"\\host\s"));
         assert!(is_unc("//host/s"));
-        assert!(!is_unc(r"D:\s"));
-        let home = Path::new(r"C:\Users\u");
-        assert_eq!(expanded("~\\s", home), r"C:\Users\u\s");
+        assert!(!is_unc(by(r"D:\s", "/d/s")));
+        let home = Path::new(by(r"C:\Users\u", "/home/u"));
+        assert_eq!(expanded(by("~\\s", "~/s"), home), by(r"C:\Users\u\s", "/home/u/s"));
         assert_eq!(expanded("https://h/~p", home), "https://h/~p");
         let none = |_: &Path| false;
-        assert_eq!(prefs_file(Path::new(r"D:\s"), &none), Path::new(r"D:\s\termurion-settings.toml"));
-        let mine = |p: &Path| p == Path::new(r"D:\s\mine.toml");
-        assert_eq!(prefs_file(Path::new(r"D:\s\mine.toml"), &mine), Path::new(r"D:\s\mine.toml"));
-        assert_eq!(prefs_file(Path::new(r"D:\s\mine.toml"), &none), Path::new(r"D:\s\mine.toml\termurion-settings.toml"));
+        assert_eq!(prefs_file(Path::new(by(r"D:\s", "/d/s")), &none), Path::new(by(r"D:\s\termurion-settings.toml", "/d/s/termurion-settings.toml")));
+        let mine = |p: &Path| p == Path::new(by(r"D:\s\mine.toml", "/d/s/mine.toml"));
+        assert_eq!(prefs_file(Path::new(by(r"D:\s\mine.toml", "/d/s/mine.toml")), &mine), Path::new(by(r"D:\s\mine.toml", "/d/s/mine.toml")));
+        assert_eq!(prefs_file(Path::new(by(r"D:\s\mine.toml", "/d/s/mine.toml")), &none), Path::new(by(r"D:\s\mine.toml\termurion-settings.toml", "/d/s/mine.toml/termurion-settings.toml")));
         // Only a named .toml file counts (iTerm2's .plist).
-        let txt = |p: &Path| p == Path::new(r"D:\s\mine.txt");
-        assert_eq!(prefs_file(Path::new(r"D:\s\mine.txt"), &txt), Path::new(r"D:\s\mine.txt\termurion-settings.toml"));
+        let txt = |p: &Path| p == Path::new(by(r"D:\s\mine.txt", "/d/s/mine.txt"));
+        assert_eq!(prefs_file(Path::new(by(r"D:\s\mine.txt", "/d/s/mine.txt")), &txt), Path::new(by(r"D:\s\mine.txt\termurion-settings.toml", "/d/s/mine.txt/termurion-settings.toml")));
         let always = |_: &Path| true;
         let no_link = |_: &Path| None;
         assert!(location_valid("https://h/p", home, &no_link, &none, None));
@@ -618,11 +619,11 @@ mod tests {
         assert!(!probed.get(), "a network path is never probed");
         assert!(location_valid("https://h/p", home, &no_link, &spy, None));
         assert!(!probed.get(), "a URL is never probed");
-        let d = |p: &Path| p == Path::new(r"D:\s");
-        assert!(location_valid("D:\\s", home, &no_link, &d, None));
-        assert!(!location_valid("D:\\t", home, &no_link, &d, None));
-        let h = |p: &Path| p == Path::new(r"C:\Users\u\s");
-        assert!(location_valid("~\\s", home, &no_link, &h, None));
+        let d = |p: &Path| p == Path::new(by(r"D:\s", "/d/s"));
+        assert!(location_valid(by("D:\\s", "/d/s"), home, &no_link, &d, None));
+        assert!(!location_valid(by("D:\\t", "/d/t"), home, &no_link, &d, None));
+        let h = |p: &Path| p == Path::new(by(r"C:\Users\u\s", "/home/u/s"));
+        assert!(location_valid(by("~\\s", "~/s"), home, &no_link, &h, None));
     }
 
     #[test]

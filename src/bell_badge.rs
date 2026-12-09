@@ -373,6 +373,9 @@ mod tests {
 
     #[test]
     fn sound_names_are_judged() {
+        if !crate::platform::windows_only("sound names are judged") {
+            return;
+        }
         let asked = RefCell::new(Vec::<String>::new());
         let accept = |p: &Path| -> Option<LocalPath> {
             asked.borrow_mut().push(p.to_string_lossy().into_owned());

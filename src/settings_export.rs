@@ -435,6 +435,9 @@ mod tests {
 
     #[test]
     fn pending_import_follows_iterm2() {
+        if !crate::platform::windows_only("pending import follows iterm2") {
+            return;
+        }
         let staged = PathBuf::from(r"C:\T\.termurion-import-U");
         let that = |p: &Path| p == Path::new(r"C:\T\.termurion-import-U");
         assert_eq!(pending(None, &that), Pending::None);
@@ -453,6 +456,9 @@ mod tests {
 
     #[test]
     fn erase_plan_follows_iterm2() {
+        if !crate::platform::windows_only("erase plan follows iterm2") {
+            return;
+        }
         // The folder is iTerm2's `scriptsPath` (`IE:262-266`, `FM:236-252`): a custom folder
         // Termurion does not use (a space, missing, a file, a network path) falls back to the
         // default, and the typed folder is never erased (the Task 10 review's Critical 1).

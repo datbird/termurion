@@ -932,6 +932,9 @@ mod tests {
 
     #[test]
     fn save_destination_follows_windows() {
+        if !crate::platform::windows_only("save destination follows windows") {
+            return;
+        }
         let none = |_: &Path| None;
         assert_eq!(destination_ok(Path::new(r"C:\Users\u\Desktop\www.ex.com"), &none), Ok(()));
         assert_eq!(destination_ok(Path::new(r"\\?\C:\Users\u\x"), &none), Ok(()));

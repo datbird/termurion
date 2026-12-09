@@ -316,7 +316,7 @@ mod tests {
         let before_save = &prod[..prod.find("fn save_movie").unwrap()];
         assert!(!before_save.contains("create_owner_only") && !before_save.contains("std::fs"));
         let save = &prod[prod.find("fn save_movie").unwrap()..];
-        assert!(save.contains("create_owner_only") && save.contains("LocalPath::judge") && save.contains("replay_folder"));
+        assert!(save.contains("create_owner_only") && save.contains("LocalPath::judge") && save.contains("suite::app_dir(&base).join(\"Replay\")"));
         assert!(!save.contains("temp_dir") && !save.contains("%TEMP%"), "never a predictable name in a shared folder");
         assert!(prod.contains("std::thread::spawn"), "the movie is built off the UI thread");
         // The ring is cleared by Clear Instant Replay and wired to the menu.

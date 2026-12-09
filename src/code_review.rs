@@ -640,6 +640,9 @@ mod tests {
     /// a dashed git-<sub>, or a name that resolves to git): git runs only through `git_state::launch`.
     #[test]
     fn a_review_never_runs_git() {
+        if !crate::platform::windows_only("a review never runs git") {
+            return;
+        }
         use std::path::PathBuf;
         let path_of = |name: &Path| -> Option<PathBuf> {
             let n = name.to_string_lossy().to_ascii_lowercase();

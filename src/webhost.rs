@@ -2107,6 +2107,9 @@ mod tests {
 
     #[test]
     fn folders_and_options_follow_windows() {
+        if !crate::platform::windows_only("folders and options follow windows") {
+            return;
+        }
         let base = Path::new(r"C:\Users\u\AppData\Local");
         assert_eq!(data_folder(base, Store::Default), PathBuf::from(r"C:\Users\u\AppData\Local\Termurion\WebView2\Default"));
         assert!(data_folder(base, Store::Browser).ends_with("Browser"));
@@ -2125,6 +2128,9 @@ mod tests {
     /// P4: Dev Null folders are per run and swept when their process is gone.
     #[test]
     fn dev_null_folders_are_per_run() {
+        if !crate::platform::windows_only("dev null folders are per run") {
+            return;
+        }
         let base = Path::new(r"C:\L");
         let f = dev_null_folder(base, 4242, 0xdead_beef);
         assert_eq!(f, PathBuf::from(r"C:\L\Termurion\WebView2\Tmp\DevNull-4242-deadbeef"));

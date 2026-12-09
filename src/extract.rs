@@ -124,8 +124,16 @@ mod tests {
         assert!(!t.join("bad").exists());
         // Two entries of one name (any case): the second is never written over the first.
         let twice = [tar_entry("d/a.txt", b'0', b"one", ""), tar_entry("d/A.TXT", b'0', b"two", "")].concat();
-        assert!(tgz(&gz(&twice), &t.join("twice"), Limits::DEFAULT, &none).is_err());
+        // Whether it is refused is the disk's: a case-folding disk (Windows, the Mac default) sees one
+        // name and create_new refuses the second; a case-sensitive one (Linux) holds both files.
+        std::fs::write(t.join("Case"), "").unwrap();
+        let folds = t.join("case").exists();
+        let wrote = tgz(&gz(&twice), &t.join("twice"), Limits::DEFAULT, &none);
+        assert_eq!(wrote.is_err(), folds, "{wrote:?}");
         assert_eq!(std::fs::read_to_string(t.join("twice").join("d").join("a.txt")).unwrap(), "one");
+        if !folds {
+            assert_eq!(std::fs::read_to_string(t.join("twice").join("d").join("A.TXT")).unwrap(), "two");
+        }
 
         // A zip: stored and deflated data, folders, each exactly as claimed.
         let z = make_zip(&[dir("d/"), file("d/a.txt", "abc"), file("d/s/b.txt", "b")]);
@@ -141,6 +149,9 @@ mod tests {
     /// A deflated zip as tar.exe writes it (bsdtar's own zip writer) extracts the same bytes.
     #[test]
     fn a_deflated_zip_extracts() {
+        if !crate::platform::windows_only("a deflated zip extracts") {
+            return;
+        }
         let t = fresh("deflate");
         std::fs::create_dir_all(t.join("src").join("d")).unwrap();
         std::fs::write(t.join("src").join("d").join("a.txt"), "a".repeat(5000)).unwrap();

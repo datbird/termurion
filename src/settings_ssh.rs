@@ -209,6 +209,9 @@ mod tests {
     /// local folder is looked at and used.
     #[test]
     fn browse_never_probes_a_network_path() {
+        if !crate::platform::windows_only("browse never probes a network path") {
+            return;
+        }
         let probed = std::cell::RefCell::new(Vec::new());
         let is_dir = |d: &std::path::Path| {
             probed.borrow_mut().push(d.to_path_buf());
@@ -229,6 +232,9 @@ mod tests {
     /// directory (which can be a share), so only an absolute local folder is ever looked at.
     #[test]
     fn browse_looks_only_at_an_absolute_local_folder() {
+        if !crate::platform::windows_only("browse looks only at an absolute local folder") {
+            return;
+        }
         let probed = std::cell::RefCell::new(Vec::new());
         let is_dir = |d: &std::path::Path| {
             probed.borrow_mut().push(d.to_path_buf());

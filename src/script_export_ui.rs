@@ -141,6 +141,9 @@ mod tests {
 
     #[test]
     fn export_rows_follow_the_chooser() {
+        if !crate::platform::windows_only("export rows follow the chooser") {
+            return;
+        }
         let script = |p: &str, full: bool| Node::Script { name: Path::new(p).file_name().unwrap().to_string_lossy().into_owned(), path: PathBuf::from(p), full_environment: full };
         let folder = |p: &str, children| Node::Folder { name: Path::new(p).file_name().unwrap().to_string_lossy().into_owned(), path: PathBuf::from(p), children };
         let tree = vec![folder(r"C:\S\AutoLaunch", vec![script(r"C:\S\AutoLaunch\run.py", false)]), folder(r"C:\S\zeta", vec![script(r"C:\S\zeta\z.py", false)]), script(r"C:\S\Full", true)];

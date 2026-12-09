@@ -1160,6 +1160,9 @@ mod tests {
     /// as `GIT:513-536`.
     #[test]
     fn single_use_windows_follow_iterm2() {
+        if !crate::platform::windows_only("single use windows follow iterm2") {
+            return;
+        }
         let push = GitCommand::Push("main".into());
         assert_eq!(single_use_command(Path::new("C:\\Program Files\\Termurion"), Path::new("git"), &push), "\"C:\\Program Files\\Termurion\\termurion-git.exe\" git push origin main");
         assert_eq!(

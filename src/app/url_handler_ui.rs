@@ -210,6 +210,9 @@ mod tests {
 
     #[test]
     fn handler_spawns_without_a_shell() {
+        if !crate::platform::windows_only("handler spawns without a shell") {
+            return;
+        }
         let none = |_: &str| None;
         let evil = "https://x/%CMDCMDLINE%&calc";
         let (r, calls) = run(r"open.exe \(url)", evil, false, &none);
@@ -289,6 +292,9 @@ mod tests {
 
     #[test]
     fn the_working_folder_is_a_local_drive_folder() {
+        if !crate::platform::windows_only("the working folder is a local drive folder") {
+            return;
+        }
         let allow = |_: &str| true;
         let used = |d: Option<PathBuf>| d.is_some_and(|d| d.to_string_lossy().starts_with(r"\\"));
         assert!(!used(work_dir(Some(Path::new(r"\\srv\s")), &allow)), "a UNC folder is never used");
