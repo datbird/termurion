@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{
     BOOL, CloseHandle, FALSE, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, TRUE, WAIT_OBJECT_0,
 };
-use windows_sys::Win32::Storage::FileSystem::{CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, WriteFile};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_CHAR, FILE_TYPE_DISK, FILE_TYPE_PIPE, GetFileType, OPEN_EXISTING, WriteFile,
+};
 use windows_sys::Win32::System::Console::{
-    ENABLE_VIRTUAL_TERMINAL_PROCESSING, FOCUS_EVENT, FlushConsoleInputBuffer, GetConsoleMode, GetStdHandle,
-    INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
+    ATTACH_PARENT_PROCESS, AttachConsole, ENABLE_VIRTUAL_TERMINAL_PROCESSING, FOCUS_EVENT, FlushConsoleInputBuffer, GetConsoleMode,
+    GetStdHandle, INPUT_RECORD, KEY_EVENT, ReadConsoleInputW, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetConsoleMode,
 };
 use windows_sys::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 
@@ -72,6 +74,29 @@ pub fn vt_output(handle: HANDLE) -> Option<u32> {
     remember(handle, mode);
     unsafe { SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) };
     Some(mode)
+}
+
+/// Writes a print-and-exit flag's text to whoever started Termurion, never to a window. The GUI
+/// build has no console of its own: an inherited handle (a pipe, a file, or the console of a
+/// console-subsystem build) takes it, else the starting program's console is attached. False when
+/// no caller can read it (a start from Explorer or a shortcut).
+pub fn write_to_caller(text: &str, err: bool) -> bool {
+    let h = unsafe { GetStdHandle(if err { STD_ERROR_HANDLE } else { STD_OUTPUT_HANDLE }) };
+    if !h.is_null() && h != INVALID_HANDLE_VALUE && matches!(unsafe { GetFileType(h) }, FILE_TYPE_CHAR | FILE_TYPE_PIPE | FILE_TYPE_DISK) {
+        write_handle(h, text.as_bytes());
+        return true;
+    }
+    if unsafe { AttachConsole(ATTACH_PARENT_PROCESS) } == FALSE {
+        return false;
+    }
+    let out = open_console("CONOUT$");
+    if out.is_null() {
+        return false;
+    }
+    // The caller's prompt was already printed (a console does not wait for a GUI program): start on a new line.
+    write_handle(out, format!("\r\n{}", text.replace("\r\n", "\n").replace('\n', "\r\n")).as_bytes());
+    unsafe { CloseHandle(out) };
+    true
 }
 
 pub fn vt_stdout_if_tty(stdout_tty: bool) {

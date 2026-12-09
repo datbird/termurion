@@ -7,7 +7,7 @@ use super::windows::util_console as imp;
 
 pub use imp::{
     Console, install_restore, is_executable, pathext_default, restore_all, set_child_owns_ctrl_c,
-    set_pending_st, vt_stdout_if_tty,
+    set_pending_st, vt_stdout_if_tty, write_to_caller,
 };
 
 #[cfg(test)]

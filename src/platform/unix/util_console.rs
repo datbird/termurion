@@ -24,6 +24,24 @@ static CHILD_OWNS_CTRL_C: AtomicBool = AtomicBool::new(false);
 static PENDING_ST_KIND: AtomicU8 = AtomicU8::new(0);
 static HANDLERS_INSTALLED: Once = Once::new();
 
+/// Writes a print-and-exit flag's text to whoever started Termurion, never to a window. False when
+/// no caller can read it: the descriptor is closed or `/dev/null` (a start from the desktop).
+pub fn write_to_caller(text: &str, err: bool) -> bool {
+    use std::io::Write;
+    let fd = if err { libc::STDERR_FILENO } else { libc::STDOUT_FILENO };
+    let mut st = MaybeUninit::<libc::stat>::uninit();
+    if unsafe { libc::fstat(fd, st.as_mut_ptr()) } != 0 {
+        return false;
+    }
+    let mode = unsafe { st.assume_init() }.st_mode & libc::S_IFMT;
+    // A character device that is not a terminal is /dev/null or the like: nobody reads it.
+    if mode == libc::S_IFCHR && unsafe { libc::isatty(fd) } != 1 {
+        return false;
+    }
+    let wrote = if err { std::io::stderr().lock().write_all(text.as_bytes()) } else { std::io::stdout().lock().write_all(text.as_bytes()) };
+    wrote.is_ok() && if err { std::io::stderr().flush() } else { std::io::stdout().flush() }.is_ok()
+}
+
 pub fn vt_stdout_if_tty(_stdout_tty: bool) {}
 
 pub fn set_pending_st(s: Option<&'static str>) {

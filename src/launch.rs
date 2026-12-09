@@ -35,6 +35,54 @@ pub const fn usage_for(windows: bool) -> &'static str {
 
 pub const USAGE: &str = usage_for(crate::platform::IS_WINDOWS);
 
+/// A flag that prints and ends: it opens no window and never reaches a running Termurion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrintExit {
+    Version,
+    Help,
+}
+
+pub const VERSION_FLAGS: &[&str] = &["--version", "-v"];
+pub const HELP_FLAGS: &[&str] = &["--help", "-h", "-?"];
+
+/// The print-and-exit flag on a command line, if any: one standing as an argument of its own (not
+/// the value of `--url`, `--arrangement` or `-suite`), before a `--`.
+pub fn print_exit(args: &[String]) -> Option<PrintExit> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return None;
+        }
+        if VERSION_FLAGS.contains(&a) {
+            return Some(PrintExit::Version);
+        }
+        if HELP_FLAGS.contains(&a) {
+            return Some(PrintExit::Help);
+        }
+        i += if matches!(a, "--url" | "--arrangement" | "-suite" | "--suite") { 2 } else { 1 };
+    }
+    None
+}
+
+/// What a print-and-exit flag prints.
+pub fn print_exit_text(p: PrintExit) -> String {
+    match p {
+        PrintExit::Version => format!("Termurion {}\n", env!("CARGO_PKG_VERSION")),
+        PrintExit::Help => format!(
+            "{USAGE}\n\n  PATH...              open a window in each folder, or the folder of each file\n  --url URL            open a URL (ssh:, telnet:, x-man-page: and the like)\n  --new-window [GUID]  open a window with the default profile, or the profile GUID\n  --new-tab [GUID]     open a tab with the default profile, or the profile GUID\n  --arrangement NAME   restore a saved window arrangement\n  -suite NAME          run as the isolated instance NAME\n  --version, -v        print the version and exit\n  --help, -h           print this help and exit\n"
+        ),
+    }
+}
+
+/// What `termurion-host` prints for a print-and-exit flag: Termurion starts it with no arguments.
+pub fn host_print_exit_text(p: PrintExit) -> String {
+    match p {
+        PrintExit::Version => format!("termurion-host {}\n", env!("CARGO_PKG_VERSION")),
+        PrintExit::Help => "Usage: termurion-host\n\nThe session host Termurion starts for its shells. It takes no arguments.\n".to_string(),
+    }
+}
+
 /// The whole message at most this long (P2); the 8 KiB URL cap stays inside `url_launch::url_ok`.
 pub const MAX_MESSAGE: usize = 16 * 1024;
 /// Paths one `Open` carries (P2): an Explorer selection opens the first 16.
@@ -359,6 +407,65 @@ pub fn decode_with_token(bytes: &[u8]) -> Option<(Request, Option<String>)> {
 mod tests {
     use super::*;
     use std::path::{Path, PathBuf};
+
+    fn strs(a: &[&str]) -> Vec<String> {
+        a.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// Every print-and-exit flag is found alone, after other flags and after a suite; never as the
+    /// value of `--url`, `--arrangement` or `-suite`, nor after `--`. A plain start has none.
+    #[test]
+    fn each_print_and_exit_flag_is_found() {
+        for (flags, want) in [(VERSION_FLAGS, PrintExit::Version), (HELP_FLAGS, PrintExit::Help)] {
+            for &f in flags {
+                assert_eq!(print_exit(&strs(&[f])), Some(want), "{f}");
+                assert_eq!(print_exit(&strs(&["--new-window", f])), Some(want), "{f}");
+                assert_eq!(print_exit(&strs(&["-suite", "dev", f])), Some(want), "{f}");
+                assert_eq!(print_exit(&strs(&["--suite=dev", f, "x"])), Some(want), "{f}");
+                assert_eq!(print_exit(&strs(&["--arrangement", f])), None, "{f}");
+                assert_eq!(print_exit(&strs(&["--url", f])), None, "{f}");
+                assert_eq!(print_exit(&strs(&["-suite", f])), None, "{f}");
+                assert_eq!(print_exit(&strs(&["--", f])), None, "{f}");
+            }
+        }
+        for plain in [&[][..], &["--new-tab"], &["a", "b"], &["--url", "ssh://h"], &["-Embedding"], &["--versions"], &["-vv"]] {
+            assert_eq!(print_exit(&strs(plain)), None, "{plain:?}");
+        }
+    }
+
+    #[test]
+    fn print_and_exit_texts() {
+        assert_eq!(print_exit_text(PrintExit::Version), format!("Termurion {}\n", env!("CARGO_PKG_VERSION")));
+        let help = print_exit_text(PrintExit::Help);
+        assert!(help.starts_with(USAGE), "{help}");
+        for f in ["--url", "--new-window", "--new-tab", "--arrangement", "-suite", "--version", "--help"] {
+            assert!(help.contains(f), "{f} missing from help");
+        }
+        assert_eq!(host_print_exit_text(PrintExit::Version), format!("termurion-host {}\n", env!("CARGO_PKG_VERSION")));
+        assert!(host_print_exit_text(PrintExit::Help).starts_with("Usage: termurion-host"));
+    }
+
+    /// The terminal and the session host look for a print-and-exit flag before anything else: before
+    /// the suite, the desktop entry, a hand-over to a running Termurion, the event loop or a dialog.
+    /// A refused command line goes to the caller's terminal first, a dialog only when there is none.
+    #[test]
+    fn print_and_exit_runs_before_any_window_or_hand_over() {
+        let app = include_str!("app/mod.rs");
+        let run = &app[app.find("\npub fn run() {").unwrap()..];
+        let run = &run[..run.find("\n}\n").unwrap()];
+        let at = |needle: &str| run.find(needle).unwrap_or_else(|| panic!("{needle} not in run()"));
+        let check = at("crate::launch::print_exit(&");
+        for later in ["mark_main_thread", "split_suite", "install_app_entry", "hand_to_running", "EventLoop::", "message_box(", "usage_error("] {
+            assert!(check < at(later), "print_exit must come before {later}");
+        }
+        assert!(!run.contains("return message_box(&usage)") && !run.contains("message_box(crate::launch::USAGE)"), "a usage error goes through usage_error");
+        let ue = &app[app.find("fn usage_error(").unwrap()..];
+        let ue = &ue[..ue.find("\n}\n").unwrap()];
+        assert!(ue.find("write_to_caller").unwrap() < ue.find("message_box").unwrap());
+        let host = include_str!("bin/termurion-host.rs");
+        let main = &host[host.find("fn main()").unwrap()..];
+        assert!(main.find("termurion::launch::print_exit(&").unwrap() < main.find("std::process::exit(run())").unwrap());
+    }
 
     /// A start's id travels first, so a retry of a request the server already took is known.
     #[test]

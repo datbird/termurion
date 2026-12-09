@@ -6,6 +6,12 @@ fn main() {
     termurion::dll::harden_process();
     #[cfg(windows)]
     termurion::crashdump::install();
+    // `--version` and `--help` print and end: they never start a session host.
+    let args: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some(p) = termurion::launch::print_exit(&args) {
+        termurion::platform::util_console::write_to_caller(&termurion::launch::host_print_exit_text(p), false);
+        return;
+    }
     #[cfg(windows)]
     std::process::exit(run());
     #[cfg(unix)]

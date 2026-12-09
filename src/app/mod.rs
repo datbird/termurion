@@ -2551,7 +2551,23 @@ pub(crate) fn teardown_process() {
     crate::platform::browser::cleanup_files();
 }
 
+/// A refused command line: the usage goes to the terminal that started Termurion (an ssh session
+/// never gets a dialog nobody can answer), else to a dialog. Nothing has started yet.
+fn usage_error(usage: &str) {
+    if !crate::platform::util_console::write_to_caller(&format!("{usage}\n"), true) {
+        message_box(usage);
+    }
+    std::process::exit(2);
+}
+
 pub fn run() {
+    // `--version` and `--help` print and end before anything else: no window, no running Termurion
+    // asked, no desktop entry, no suite.
+    let lossy: Vec<String> = std::env::args_os().skip(1).map(|a| a.to_string_lossy().into_owned()).collect();
+    if let Some(p) = crate::launch::print_exit(&lossy) {
+        crate::platform::util_console::write_to_caller(&crate::launch::print_exit_text(p), false);
+        return;
+    }
     crate::dlog::mark_main_thread();
     // A cookie in Termurion's own environment (Termurion started from a Termurion shell) must reach no
     // session and no child: only a cookie Termurion mints for a session is ever set.
@@ -2569,8 +2585,8 @@ pub fn run() {
             }
             rest
         }
-        Ok(Err(usage)) => return message_box(&usage),
-        Err(()) => return message_box(crate::launch::USAGE),
+        Ok(Err(usage)) => return usage_error(&usage),
+        Err(()) => return usage_error(crate::launch::USAGE),
     };
     // An AppImage run (Linux) takes its path out of the environment, still before any thread,
     // and installs its desktop entry so the dock has an icon (default instance only).
@@ -2611,7 +2627,7 @@ pub fn run() {
     let mut embedding = false;
     let request = crate::launch::parse(&rest_args, &std::env::current_dir().unwrap_or_default());
     match request {
-        Err(usage) => return message_box(&usage),
+        Err(usage) => return usage_error(&usage),
         // Handled above (its hand-over and its queue are the URL's own).
         Ok(crate::launch::Request::Url { .. }) => {}
         // COM starts `termurion.exe -Embedding` for one handoff; any local program can too. It runs
