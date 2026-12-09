@@ -5422,6 +5422,20 @@ mod tests {
     /// A shell that ignores hangup and leaves a background program on its console.
     const SURVIVOR: &str = "/bin/sh -c 'trap \"\" HUP; sleep 30 &'";
 
+    /// The survivors' names once the program has started: a background job is a copy of the shell
+    /// until it execs, and a shell that is bash names it "bash" for a moment.
+    fn survivor_names(p: &Pane) -> Vec<String> {
+        let want = by_os("ping", "sleep");
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            let names = p.live_survivors();
+            if names.iter().any(|n| n.eq_ignore_ascii_case(want)) || Instant::now() >= end {
+                return names;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Stops a survivor the test started.
     fn stop_survivor(pid: u32) {
         let _ = if crate::platform::IS_WINDOWS {
@@ -5437,7 +5451,7 @@ mod tests {
         let mut p = start(by_os("cmd.exe /c start /b ping -n 30 127.0.0.1", SURVIVOR));
         assert!(pump_until(&mut p, |p| p.exited.is_some()), "no exit");
         p.survey_survivors();
-        let names = p.live_survivors();
+        let names = survivor_names(&p);
         let pids: Vec<u32> = p.survivors.iter().map(|(pid, _)| *pid).collect();
         assert!(names.iter().any(|n| n.eq_ignore_ascii_case(by_os("ping", "sleep"))), "{names:?} {:?}", p.survivors);
         // Only what this test started is stopped.
@@ -5479,7 +5493,7 @@ mod tests {
         let mut p = start(by_os("cmd.exe /c start /b ping -n 30 127.0.0.1", SURVIVOR));
         assert!(pump_until(&mut p, |p| p.exited.is_some()), "no exit");
         assert!(!p.ended, "the end is not handled yet");
-        let names = p.live_survivors();
+        let names = survivor_names(&p);
         let pids: Vec<u32> = p.survivors.iter().map(|(pid, _)| *pid).collect();
         assert!(names.iter().any(|n| n.eq_ignore_ascii_case(by_os("ping", "sleep"))), "{names:?} {:?}", p.survivors);
         assert!(p.exit_pid().is_some());

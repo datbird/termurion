@@ -1238,7 +1238,8 @@ fn a_handover_that_fails_after_the_exit_still_ends_the_pane() {
     run(&mut panes, failed + Duration::from_secs(5));
     let took = failed.elapsed();
     assert_eq!(panes[&1].exited, Some(3), "the main loop was never woken for the end");
-    assert!(took < Duration::from_millis(100), "the pane ended {took:?} after the refusal");
+    // A missed wake shows as the full 5 s wait above; a loaded host only adds scheduling delay.
+    assert!(took < Duration::from_secs(1), "the pane ended {took:?} after the refusal");
     c.kill_all();
 }
 

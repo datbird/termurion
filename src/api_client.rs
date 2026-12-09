@@ -369,7 +369,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn unix_refusal_does_not_fall_back_to_tcp() {
-        let td = crate::test_tmp::TempDir::new("client-no-fallback");
+        let td = crate::test_tmp::TempDir::new("cnf");
         let sock = td.path().join("app").join("priv").join("api.sock");
         let missing = td.path().join("app").join("priv").join("missing.sock");
 

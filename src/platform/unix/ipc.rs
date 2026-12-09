@@ -1285,7 +1285,14 @@ pub(crate) fn test_name(what: &str) -> String {
     SWEEP.call_once(|| unsafe {
         libc::atexit(sweep);
     });
-    let name = format!("termurion-test-{what}-{}-{}", std::process::id(), N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // The socket path must fit sun_path (104 bytes on macOS, where the temp folder alone is about 50):
+    // the tag gives way, the pid and counter keep the name unique.
+    let sun_max = unsafe { std::mem::zeroed::<libc::sockaddr_un>() }.sun_path.len() - 1;
+    let fixed = format!("termurion-test--{}-{n}", std::process::id()).len();
+    let room = sun_max.saturating_sub(runtime_dir().map_or(0, |d| d.as_os_str().len() + 1) + fixed);
+    let what: String = what.chars().take(room).collect();
+    let name = format!("termurion-test-{what}-{}-{n}", std::process::id());
     TEST_NAMES.lock().unwrap_or_else(|e| e.into_inner()).push(name.clone());
     name
 }
