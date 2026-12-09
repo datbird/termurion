@@ -87,23 +87,55 @@ pub struct DisplayCaps {
     pub sdr_white_nits: Option<f32>,
 }
 
-/// The caps of the window the user is in, for the Settings notice (the Settings window has no
-/// `App`). Atomics: the notice reads it every frame and no window waits on it.
-static ACTIVE_HEADROOM_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-static ACTIVE_WIDE_FORMAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The display caps of the active terminal window, for the Settings notice (the Settings window
+/// has no `App`). "Active" means the last terminal window that was focused, so the notice keeps
+/// following that window's display while Settings itself has focus. One packed atomic, so a read
+/// never pairs a new headroom with an old `wide_format`; the notice reads it every frame and no
+/// window waits on it.
+static ACTIVE_CAPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The window (as `WindowId::into_u64`) whose caps `ACTIVE_CAPS` holds; 0 before any focus.
+static ACTIVE_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Records the active window's display caps (an unknown headroom is stored as 0).
-pub fn publish_active_caps(caps: DisplayCaps) {
+fn pack(caps: DisplayCaps) -> u64 {
+    u64::from(caps.headroom.unwrap_or(0.0).to_bits()) | (u64::from(caps.wide_format) << 32)
+}
+
+/// A window gained focus: it is the active one from now on. True when the published caps changed.
+pub fn claim_active_caps(window: u64, caps: DisplayCaps) -> bool {
     use std::sync::atomic::Ordering::Relaxed;
-    ACTIVE_HEADROOM_BITS.store(caps.headroom.unwrap_or(0.0).to_bits(), Relaxed);
-    ACTIVE_WIDE_FORMAT.store(caps.wide_format, Relaxed);
+    ACTIVE_OWNER.store(window, Relaxed);
+    ACTIVE_CAPS.swap(pack(caps), Relaxed) != pack(caps)
+}
+
+/// A window's caps changed: published only when it is the active window (or none was chosen yet,
+/// then it becomes the active one). True when the published caps changed.
+pub fn publish_active_caps(window: u64, caps: DisplayCaps) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ACTIVE_OWNER.load(Relaxed) != window && ACTIVE_OWNER.compare_exchange(0, window, Relaxed, Relaxed).is_err() {
+        return false;
+    }
+    ACTIVE_CAPS.swap(pack(caps), Relaxed) != pack(caps)
 }
 
 /// The active window's display caps as last published (`wide_gamut` and white level are not kept).
 pub fn active_caps() -> DisplayCaps {
+    let v = std::sync::atomic::AtomicU64::load(&ACTIVE_CAPS, std::sync::atomic::Ordering::Relaxed);
+    let h = f32::from_bits(v as u32);
+    DisplayCaps { wide_format: v >> 32 != 0, headroom: (h > 0.0).then_some(h), ..DisplayCaps::default() }
+}
+
+/// Test helper: the published state, to put back afterwards (the statics are process-wide).
+#[cfg(test)]
+pub fn active_state() -> (u64, u64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let h = f32::from_bits(ACTIVE_HEADROOM_BITS.load(Relaxed));
-    DisplayCaps { wide_format: ACTIVE_WIDE_FORMAT.load(Relaxed), headroom: (h > 0.0).then_some(h), ..DisplayCaps::default() }
+    (ACTIVE_OWNER.load(Relaxed), ACTIVE_CAPS.load(Relaxed))
+}
+
+#[cfg(test)]
+pub fn restore_active_state((owner, caps): (u64, u64)) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ACTIVE_OWNER.store(owner, Relaxed);
+    ACTIVE_CAPS.store(caps, Relaxed);
 }
 
 /// iTerm2's `wantsHDRFramebuffer`: wide only when asked for and the display really has headroom.

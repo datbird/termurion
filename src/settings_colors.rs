@@ -223,6 +223,8 @@ pub fn body(ui: &mut egui::Ui, profile: &mut Profile, dark: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use toml::Value;
+
     #[test]
     fn sdr_notice_only_without_headroom() {
         use crate::hdr::DisplayCaps;
@@ -234,17 +236,32 @@ mod tests {
         assert!(super::sdr_notice(DisplayCaps::default()).is_some());
     }
 
+    /// Only the last focused window's caps reach the notice, also while no window has focus.
     #[test]
-    fn active_caps_round_trip() {
-        use crate::hdr::{DisplayCaps, active_caps, publish_active_caps};
-        let c = DisplayCaps { wide_format: true, headroom: Some(2.5), ..DisplayCaps::default() };
-        publish_active_caps(c);
-        assert_eq!(active_caps(), c);
-        publish_active_caps(DisplayCaps::default());
-        assert_eq!(active_caps(), DisplayCaps::default());
+    fn active_caps_follow_the_last_focused_window() {
+        use crate::hdr::{DisplayCaps, active_caps, active_state, claim_active_caps, publish_active_caps, restore_active_state};
+        // The statics are process-wide: one test at a time, and put back afterwards.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let before = active_state();
+        let sdr = DisplayCaps::default();
+        let hdr = DisplayCaps { wide_format: true, headroom: Some(2.5), ..sdr };
+        let (a, b) = (11, 22);
+        claim_active_caps(a, sdr);
+        claim_active_caps(b, sdr);
+        // Window b was focused last. Focus is on Settings now: b's display turns HDR, a's does too.
+        assert!(!publish_active_caps(a, hdr), "an older window is ignored");
+        assert_eq!(active_caps(), sdr);
+        assert!(publish_active_caps(b, hdr));
+        assert_eq!(active_caps(), hdr);
+        assert!(!publish_active_caps(b, hdr), "an unchanged value reports no change");
+        assert!(publish_active_caps(b, sdr));
+        assert_eq!(active_caps(), sdr);
+        // Focusing a again takes its caps over.
+        assert!(claim_active_caps(a, hdr));
+        assert_eq!(active_caps(), hdr);
+        restore_active_state(before);
     }
-
-    use toml::Value;
 
     #[test]
     fn hdr_brightness_rows_follow_their_switches() {

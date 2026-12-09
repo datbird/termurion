@@ -139,8 +139,10 @@ impl App {
     /// The window gained focus: the display is read again, unless nothing here wants HDR and the
     /// surface is SDR (off macOS the read is two driver queries, and Alt-Tab stays free).
     pub(super) fn hdr_focus_gained(&mut self) {
-        if let Some(g) = self.gpu.as_ref() {
-            hdr::publish_active_caps(g.hdr.caps);
+        if let Some(g) = self.gpu.as_ref()
+            && hdr::claim_active_caps(u64::from(g.window.id()), g.hdr.caps)
+        {
+            self.redraw_settings_windows();
         }
         if cfg!(target_os = "macos") || self.wants_hdr() || self.surface_mode() != SurfaceMode::Sdr {
             self.reevaluate_hdr();
@@ -193,15 +195,22 @@ impl App {
 
     fn set_hdr_state(&mut self, mode: SurfaceMode, caps: DisplayCaps) {
         let Some(g) = self.gpu.as_mut() else { return };
-        if g.window.has_focus() {
-            hdr::publish_active_caps(caps);
+        let published = hdr::publish_active_caps(u64::from(g.window.id()), caps);
+        if g.hdr.mode != mode || g.hdr.caps != caps {
+            g.hdr.mode = mode;
+            g.hdr.caps = caps;
+            g.scene.invalidate();
         }
-        if g.hdr.mode == mode && g.hdr.caps == caps {
-            return;
+        if published {
+            self.redraw_settings_windows();
         }
-        g.hdr.mode = mode;
-        g.hdr.caps = caps;
-        g.scene.invalidate();
+    }
+
+    /// The Settings notice follows the published caps: an idle Settings window draws again.
+    fn redraw_settings_windows(&self) {
+        for w in [self.settings.as_ref(), self.profiles_win.as_ref()].into_iter().flatten() {
+            w.request_redraw();
+        }
     }
 }
 
