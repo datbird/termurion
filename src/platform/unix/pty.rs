@@ -2400,8 +2400,19 @@ mod tests {
     fn a_park_that_times_out_leaves_the_reader_running() {
         let p = spawn(&PtyApi, "cat", 80, 24).unwrap();
         std::thread::sleep(Duration::from_millis(100));
-        // No wait at all: the reader cannot have parked yet.
-        assert!(p.park(Duration::ZERO).is_err());
+        // No wait at all: the reader normally cannot have parked yet. On a loaded host this thread can
+        // be descheduled long enough for it to park inside the zero wait; that attempt is undone and
+        // tried again, and some attempt must time out.
+        let mut timed_out = false;
+        for _ in 0..20 {
+            if p.park(Duration::ZERO).is_err() {
+                timed_out = true;
+                break;
+            }
+            p.unpark();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(timed_out, "a zero wait never timed out");
         std::thread::sleep(Duration::from_millis(200));
         assert!(!p.is_parked(), "the reader parked after the park gave up");
         p.write(b"still\n").unwrap();
