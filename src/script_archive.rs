@@ -261,9 +261,6 @@ mod tests {
 
     #[test]
     fn archive_entries_are_checked() {
-        if !crate::platform::windows_only("archive entry names join folders with a backslash") {
-            return;
-        }
         for ok in ["tool", "tool.py", "my_tool", "console.py", "COM10.py"] {
             assert!(safe_script_name(ok), "{ok}");
         }
@@ -279,15 +276,15 @@ mod tests {
             if let Some((n, s)) = extra {
                 inner.push((n.to_string(), s));
             }
-            t.insert(staging.join(r"tool\tool"), inner);
+            t.insert(staging.join(crate::platform::w(r"tool\tool")), inner);
             t
         };
         let walk = |t: &BTreeMap<PathBuf, Vec<(String, Stat)>>| unsafe_entry(staging, &|d: &Path| t.get(d).cloned().unwrap_or_default());
         assert_eq!(walk(&tree(None)), None);
-        assert_eq!(walk(&tree(Some(("link", Stat::Reparse)))), Some(staging.join(r"tool\tool\link")));
-        assert_eq!(walk(&tree(Some(("hard.py", Stat::File { links: 2 })))), Some(staging.join(r"tool\tool\hard.py")));
+        assert_eq!(walk(&tree(Some(("link", Stat::Reparse)))), Some(staging.join(crate::platform::w(r"tool\tool\link"))));
+        assert_eq!(walk(&tree(Some(("hard.py", Stat::File { links: 2 })))), Some(staging.join(crate::platform::w(r"tool\tool\hard.py"))));
         // A hidden entry is checked too.
-        assert_eq!(walk(&tree(Some((".venv", Stat::Reparse)))), Some(staging.join(r"tool\tool\.venv")));
+        assert_eq!(walk(&tree(Some((".venv", Stat::Reparse)))), Some(staging.join(crate::platform::w(r"tool\tool\.venv"))));
     }
 
     #[derive(Default)]
@@ -312,7 +309,7 @@ mod tests {
         }
         fn above(&mut self, p: &Path) {
             let mut up = p.parent();
-            while let Some(d) = up.filter(|d| d.starts_with(r"C:\T")) {
+            while let Some(d) = up.filter(|d| d.starts_with(crate::platform::w(r"C:\T"))) {
                 self.dirs.insert(d.to_path_buf());
                 up = d.parent();
             }
@@ -340,12 +337,12 @@ mod tests {
     }
 
     fn run(fs: &FakeFs) -> Result<Layout, LayoutError> {
-        layout(Path::new(r"C:\T"), fs, &|p: &Path| fs.text.get(p).cloned())
+        layout(Path::new(crate::platform::w(r"C:\T")), fs, &|p: &Path| fs.text.get(p).cloned())
     }
 
     fn tool() -> FakeFs {
         let mut fs = FakeFs::default();
-        fs.dir(r"C:\T").file(r"C:\T\tool\setup.cfg").file(r"C:\T\tool\tool\tool.py");
+        fs.dir(crate::platform::w(r"C:\T")).file(crate::platform::w(r"C:\T\tool\setup.cfg")).file(crate::platform::w(r"C:\T\tool\tool\tool.py"));
         fs
     }
 
@@ -369,9 +366,6 @@ mod tests {
 
     #[test]
     fn archive_layout_follows_iterm2() {
-        if !crate::platform::windows_only("the archive layout over a fake Windows disk") {
-            return;
-        }
         let mut fs = FakeFs::default();
         fs.dir(crate::platform::w(r"C:\T")).file(crate::platform::w(r"C:\T\a.py"));
         assert_eq!(run(&fs), Ok(Layout::Basic { file: PathBuf::from(crate::platform::w(r"C:\T\a.py")) }));

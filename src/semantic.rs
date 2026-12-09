@@ -1875,26 +1875,32 @@ mod tests {
     /// and the existence test is not made where the link is planned (the UI thread).
     #[test]
     fn local_opens_obey_the_probe_rule_and_never_probe_when_planned() {
-        if !crate::platform::windows_only("mapped drive letters") {
-            return;
-        }
-        let probe = crate::netpath::Probe::from_settings(crate::platform::w("D:\\slow"), false, std::sync::Arc::new(crate::netpath::MappedLetters(&['Z'])));
+        let w = crate::platform::w;
+        // Mapped drive letters are Windows'; the ignored-folder rule is everyone's.
+        let drives: std::sync::Arc<dyn crate::netpath::Drives + Send + Sync> = if crate::platform::IS_WINDOWS { std::sync::Arc::new(crate::netpath::MappedLetters(&['Z'])) } else { std::sync::Arc::new(crate::netpath::LocalDrives) };
+        let probe = crate::netpath::Probe::from_settings(w("D:\\slow"), false, drives.clone());
         let asked = std::cell::Cell::new(0);
         let exists = |_: &str| {
             asked.set(asked.get() + 1);
             true
         };
-        for p in [crate::platform::w("Z:\\x\\a.txt"), "z:/x/a.txt", "\\\\?\\Z:\\x\\a.txt", crate::platform::w("D:\\slow\\a.txt")] {
+        let mut blocked = vec![w("D:\\slow\\a.txt")];
+        if crate::platform::IS_WINDOWS {
+            blocked.extend(["Z:\\x\\a.txt", "z:/x/a.txt", "\\\\?\\Z:\\x\\a.txt"]);
+        }
+        for p in blocked {
             assert!(matches!(open_local_result(p, None, None, false, &probe, &exists), Run::Blocked(_)), "{p}");
         }
         assert_eq!(asked.get(), 0, "nothing was probed on a mapped drive or an ignored folder");
-        let allowed = crate::netpath::Probe::from_settings(crate::platform::w("D:\\slow"), true, std::sync::Arc::new(crate::netpath::MappedLetters(&['Z'])));
-        assert_eq!(open_local_result(crate::platform::w("Z:\\x\\a.txt"), None, None, false, &allowed, &exists), Run::Open(crate::platform::w("Z:\\x\\a.txt").into()), "EnableSemanticHistoryOnNetworkMounts allows it");
-        assert_eq!(asked.get(), 1);
+        if crate::platform::IS_WINDOWS {
+            let allowed = crate::netpath::Probe::from_settings("D:\\slow", true, drives);
+            assert_eq!(open_local_result("Z:\\x\\a.txt", None, None, false, &allowed, &exists), Run::Open("Z:\\x\\a.txt".into()), "EnableSemanticHistoryOnNetworkMounts allows it");
+            assert_eq!(asked.get(), 1);
+        }
         // Planning touches no disk: a link and an openFile: give the marker and ask nothing.
-        assert!(matches!(guard_open("file:///Z:/x/a.txt", false), Run::OpenLocal { .. }));
-        assert!(matches!(open_file_run(crate::platform::w("Z:\\x\\a.txt"), None, false), Run::OpenLocal { .. }));
-        assert!(matches!(open_file_run(crate::platform::w("C:\\definitely\\missing\\a.txt"), None, false), Run::OpenLocal { .. }), "existence is the worker's question");
+        assert!(matches!(guard_open(&format!("file:///{}", w("Z:/x/a.txt").trim_start_matches('/')), false), Run::OpenLocal { .. }));
+        assert!(matches!(open_file_run(w("Z:\\x\\a.txt"), None, false), Run::OpenLocal { .. }));
+        assert!(matches!(open_file_run(w("C:\\definitely\\missing\\a.txt"), None, false), Run::OpenLocal { .. }), "existence is the worker's question");
         assert!(matches!(guard_open("file://evil/s/x", false), Run::Blocked(_)));
     }
 

@@ -454,13 +454,13 @@ mod tests {
         assert!(!custom_folder_valid(crate::platform::w(r"D:\my s"), home, &fs));
         assert!(!custom_folder_valid("", home, &fs));
         assert!(!custom_folder_valid(crate::platform::w(r"D:\missing"), home, &fs));
-        assert!(custom_folder_valid(r"~\s", home, &fs));
+        assert!(custom_folder_valid(crate::platform::w(r"~\s"), home, &fs));
         assert!(custom_folder_valid("~/s", home, &fs));
         assert_eq!(expand_tilde("~", home), home);
         assert_eq!(expand_tilde(crate::platform::w(r"D:\~s"), home), PathBuf::from(crate::platform::w(r"D:\~s")));
         // A network or device path is never probed, whichever separators spell it; the local
         // long-path forms are paths.
-        for p in [r"\\host\s", "//host/s", r"\\?\UNC\host\s", r"\\.\D:\s", r"\/host/s", r"/\host\s", r"\??\UNC\host\s", r"\\.\UNC\host\s", r"//?/UNC/host/s", r"\\?\Volume{0}\s", r"\??\"] {
+        for p in [r"\\host\s", "//host/s", r"\\?\UNC\host\s", r"\\.\D:\s", crate::platform::w(r"\/host/s"), crate::platform::w(r"/\host\s"), crate::platform::w(r"\??\UNC\host\s"), r"\\.\UNC\host\s", r"//?/UNC/host/s", r"\\?\Volume{0}\s", crate::platform::w(r"\??\")] {
             fs.dirs.insert(PathBuf::from(p));
             assert!(!custom_folder_valid(p, home, &fs), "{p}");
             assert!(is_network_path(p), "{p}");
@@ -468,9 +468,9 @@ mod tests {
         fs.dirs.insert(PathBuf::from(r"\\?\D:\s"));
         assert!(custom_folder_valid(r"\\?\D:\s", home, &fs));
         assert!(!is_network_path(r"\\?\D:\s") && !is_network_path(crate::platform::w(r"D:\s")));
-        assert!(!is_network_path(r"\??\D:\s") && !is_network_path(r"\s") && !is_network_path("s") && !is_network_path(""));
+        assert!(!is_network_path(crate::platform::w(r"\??\D:\s")) && !is_network_path(crate::platform::w(r"\s")) && !is_network_path("s") && !is_network_path(""));
         assert_eq!(scripts_folder(true, crate::platform::w(r"D:\s"), appdata, home, &fs), PathBuf::from(crate::platform::w(r"D:\s")));
-        assert_eq!(scripts_folder(true, r"~\s", appdata, home, &fs), PathBuf::from(crate::platform::w(r"C:\Users\u\s")));
+        assert_eq!(scripts_folder(true, crate::platform::w(r"~\s"), appdata, home, &fs), PathBuf::from(crate::platform::w(r"C:\Users\u\s")));
         assert_eq!(scripts_folder(false, crate::platform::w(r"D:\s"), appdata, home, &fs), default);
         assert_eq!(scripts_folder(true, crate::platform::w(r"D:\my s"), appdata, home, &fs), default);
         assert_eq!(scripts_folder(true, crate::platform::w(r"D:\missing"), appdata, home, &fs), default);
@@ -499,11 +499,11 @@ mod tests {
 
     fn tree_fs(root: &Path, with_marker: bool) -> FakeFs {
         let mut fs = FakeFs::default();
-        for f in ["b.py", "A.py", ".hidden.py", "notes.txt", "x.scpt", "pack.its", r"zeta\z.py", r"Empty\readme.md", r".git\c.py", r"__pycache__\m.cpython-312.pyc", r"AutoLaunch\run.py", r"AutoLaunch\auto.its", r"Full\Full\Full.py", r"Full\setup.cfg", crate::platform::by_os(r"Full\.venv\Scripts\python.exe", "Full/.venv/bin/python")] {
+        for f in ["b.py", "A.py", ".hidden.py", "notes.txt", "x.scpt", "pack.its", crate::platform::w(r"zeta\z.py"), crate::platform::w(r"Empty\readme.md"), crate::platform::w(r".git\c.py"), crate::platform::w(r"__pycache__\m.cpython-312.pyc"), crate::platform::w(r"AutoLaunch\run.py"), crate::platform::w(r"AutoLaunch\auto.its"), crate::platform::w(r"Full\Full\Full.py"), crate::platform::w(r"Full\setup.cfg"), crate::platform::by_os(crate::platform::w(r"Full\.venv\Scripts\python.exe"), "Full/.venv/bin/python")] {
             fs.file(root, f);
         }
         if with_marker {
-            fs.file(root, r"Full\python-runtime.json");
+            fs.file(root, crate::platform::w(r"Full\python-runtime.json"));
         }
         fs.dir(root, "Tool.app");
         fs
@@ -511,21 +511,18 @@ mod tests {
 
     #[test]
     fn script_tree_follows_iterm2() {
-        if !crate::platform::windows_only("script names join folders with a backslash") {
-            return;
-        }
         let root = Path::new(crate::platform::w(r"C:\S"));
         let fs = tree_fs(root, true);
         let r = scan(root, &fs, &mut never(), &mut || panic!("not slow"));
         let expected = vec![
-            folder(&root.join("AutoLaunch"), vec![script(&root.join(r"AutoLaunch\run.py"), false)]),
-            folder(&root.join("zeta"), vec![script(&root.join(r"zeta\z.py"), false)]),
+            folder(&root.join("AutoLaunch"), vec![script(&root.join(crate::platform::w(r"AutoLaunch\run.py")), false)]),
+            folder(&root.join("zeta"), vec![script(&root.join(crate::platform::w(r"zeta\z.py")), false)]),
             script(&root.join("A.py"), false),
             script(&root.join("b.py"), false),
             script(&root.join("Full"), true),
         ];
         assert_eq!(r.tree, expected);
-        assert_eq!(r.archives, vec![(root.join(r"AutoLaunch\auto.its"), true), (root.join("pack.its"), false)]);
+        assert_eq!(r.archives, vec![(root.join(crate::platform::w(r"AutoLaunch\auto.its")), true), (root.join("pack.its"), false)]);
         assert!(!r.stopped);
         assert_eq!(all_scripts(&r.tree), ["AutoLaunch/run.py", "zeta/z.py", "A.py", "b.py", "Full"]);
         assert_eq!(r.tree[4].name(), "Full");
@@ -533,47 +530,41 @@ mod tests {
         // Without its marker the environment is gone: its folders are scanned as folders.
         let fs = tree_fs(root, false);
         let r = scan(root, &fs, &mut never(), &mut || false);
-        let full = folder(&root.join("Full"), vec![folder(&root.join(r"Full\Full"), vec![script(&root.join(r"Full\Full\Full.py"), false)])]);
+        let full = folder(&root.join("Full"), vec![folder(&root.join(crate::platform::w(r"Full\Full")), vec![script(&root.join(crate::platform::w(r"Full\Full\Full.py")), false)])]);
         assert_eq!(r.tree[1], full);
         assert_eq!(all_scripts(&r.tree), ["AutoLaunch/run.py", "Full/Full/Full.py", "zeta/z.py", "A.py", "b.py"]);
 
         // An `.its` in a folder named AutoLaunch below the top is not the AutoLaunch folder's.
         let mut fs = FakeFs::default();
-        fs.file(root, r"sub\AutoLaunch\deep.its");
+        fs.file(root, crate::platform::w(r"sub\AutoLaunch\deep.its"));
         let r = scan(root, &fs, &mut never(), &mut || false);
-        assert_eq!(r.archives, vec![(root.join(r"sub\AutoLaunch\deep.its"), false)]);
+        assert_eq!(r.archives, vec![(root.join(crate::platform::w(r"sub\AutoLaunch\deep.its")), false)]);
         assert!(r.tree.is_empty());
     }
 
     #[test]
     fn links_are_followed_without_loops() {
-        if !crate::platform::windows_only("script names join folders with a backslash") {
-            return;
-        }
         let root = Path::new(crate::platform::w(r"C:\S"));
         let mut fs = FakeFs::default();
-        fs.file(root, r"real\r.py");
+        fs.file(root, crate::platform::w(r"real\r.py"));
         fs.dirs.insert(root.to_path_buf());
         // A link to a folder is entered as the folder is (`M:519-529`); a link back to a
         // folder being walked is not entered again.
         fs.links.insert(root.join("alias"), root.join("real"));
-        fs.links.insert(root.join(r"real\up"), root.to_path_buf());
+        fs.links.insert(root.join(crate::platform::w(r"real\up")), root.to_path_buf());
         let r = scan(root, &fs, &mut never(), &mut || false);
         assert_eq!(all_scripts(&r.tree), ["alias/r.py", "real/r.py"]);
         // Past MAX_DEPTH folders nothing more is read.
         let mut fs = FakeFs::default();
         let deep = (0..MAX_DEPTH + 2).map(|i| format!("d{i}")).collect::<Vec<_>>().join("\\");
-        fs.file(root, &format!(r"{deep}\deep.py"));
-        fs.file(root, r"d0\shallow.py");
+        fs.file(root, &crate::platform::w(&format!(r"{deep}\deep.py")));
+        fs.file(root, crate::platform::w(r"d0\shallow.py"));
         let r = scan(root, &fs, &mut never(), &mut || false);
         assert_eq!(all_scripts(&r.tree), ["d0/shallow.py"]);
     }
 
     #[test]
     fn roots_never_follow_network_links() {
-        if !crate::platform::windows_only("mapped drive and AppData rules of the Scripts root") {
-            return;
-        }
         // The Scripts folder itself, or a folder above it, a link or junction to a share: the
         // scan lists nothing there.
         let root = Path::new(crate::platform::w(r"C:\Users\u\AppData\Roaming\Termurion\Scripts"));
@@ -583,16 +574,16 @@ mod tests {
         for link in [crate::platform::w(r"C:\Users\u\AppData\Roaming\Termurion\Scripts"), crate::platform::w(r"C:\Users\u\AppData")] {
             let mut fs = FakeFs::default();
             fs.file(root, "a.py");
-            fs.links.insert(PathBuf::from(link), PathBuf::from(r"\\server\share"));
+            fs.links.insert(PathBuf::from(link), PathBuf::from(crate::platform::by_os(r"\\server\share", "//server/share")));
             assert_eq!(scan(root, &fs, &mut never(), &mut || panic!("not slow")), ScanResult::default(), "{link}");
         }
 
         // The same rule for the AutoLaunch folder: a link on it or above it that reaches a
         // network path, straight or on a later hop, or that loops.
         let links: std::collections::HashMap<PathBuf, PathBuf> = [
-            (crate::platform::w(r"C:\S1\AutoLaunch"), r"\\server\x"),
+            (crate::platform::w(r"C:\S1\AutoLaunch"), crate::platform::by_os(r"\\server\x", "//server/x")),
             (crate::platform::w(r"C:\S2"), crate::platform::w(r"C:\hop")),
-            (crate::platform::w(r"C:\hop"), r"\\?\UNC\srv\y"),
+            (crate::platform::w(r"C:\hop"), crate::platform::by_os(r"\\?\UNC\srv\y", "//srv/y")),
             (crate::platform::w(r"C:\S3"), crate::platform::w(r"C:\loop")),
             (crate::platform::w(r"C:\loop"), crate::platform::w(r"C:\S3")),
             (crate::platform::w(r"C:\S4"), crate::platform::w(r"D:\scripts")),
@@ -608,7 +599,7 @@ mod tests {
         assert!(local(crate::platform::w(r"C:\S4")));
         assert!(local(crate::platform::w(r"C:\S5")));
         assert!(!ancestors_stay_local(Path::new(r"\\server\s\AutoLaunch"), &|_| panic!("a network path is never read")));
-        assert_eq!(autolaunch_not_local(Path::new(crate::platform::w(r"C:\S1\AutoLaunch"))), "AutoLaunch skipped: C:\\S1\\AutoLaunch is reached through a link to a network path.\n");
+        assert_eq!(autolaunch_not_local(Path::new(crate::platform::w(r"C:\S1\AutoLaunch"))), format!("AutoLaunch skipped: {} is reached through a link to a network path.\n", crate::platform::w(r"C:\S1\AutoLaunch")));
     }
 
     /// Review fix: the ONE rule also refuses a mapped drive and a junction anywhere above the file
@@ -618,25 +609,31 @@ mod tests {
 
     #[test]
     fn the_one_rule_refuses_mapped_drives_and_ancestor_links() {
-        if !crate::platform::windows_only("mapped drives are a Windows drive concept") {
-            return;
-        }
-        let drives = Remote(&['Z']);
+        // Mapped drive letters are Windows'; off Windows no letter is remote.
+        let mapped = if crate::platform::IS_WINDOWS { Remote(&['Z']) } else { Remote(&[]) };
+        let drives = mapped;
         let none = |_: &Path| None;
         assert!(stays_local_with(Path::new(crate::platform::w(r"C:\a\s.ps1")), &none, &drives));
-        for p in [crate::platform::w(r"Z:\a.ps1"), crate::platform::w(r"z:\a\b.ps1"), r"\\?\Z:\a.ps1", r"\??\Z:\a.ps1"] {
-            assert!(!stays_local_with(Path::new(p), &none, &drives), "{p}");
-            assert!(!ancestors_stay_local_with(Path::new(p), &none, &drives), "{p}");
+        if crate::platform::IS_WINDOWS {
+            for p in [r"Z:\a.ps1", r"z:\a\b.ps1", r"\\?\Z:\a.ps1", r"\??\Z:\a.ps1"] {
+                assert!(!stays_local_with(Path::new(p), &none, &drives), "{p}");
+                assert!(!ancestors_stay_local_with(Path::new(p), &none, &drives), "{p}");
+            }
         }
         // A junction above the file to a share, to a mapped drive, or through a chain to one.
         let links: std::collections::HashMap<PathBuf, PathBuf> =
-            [(crate::platform::w(r"C:\j"), r"\\attacker\share"), (crate::platform::w(r"C:\m"), crate::platform::w(r"Z:\x")), (crate::platform::w(r"C:\c"), crate::platform::w(r"C:\hop")), (crate::platform::w(r"C:\hop"), r"\\?\UNC\h\s"), (crate::platform::w(r"C:\ok"), crate::platform::w(r"D:\real"))].into_iter().map(|(a, b)| (PathBuf::from(a), PathBuf::from(b))).collect();
+            [(crate::platform::w(r"C:\j"), crate::platform::by_os(r"\\attacker\share", "//attacker/share")), (crate::platform::w(r"C:\m"), crate::platform::w(r"Z:\x")), (crate::platform::w(r"C:\c"), crate::platform::w(r"C:\hop")), (crate::platform::w(r"C:\hop"), crate::platform::by_os(r"\\?\UNC\h\s", "//h/s")), (crate::platform::w(r"C:\ok"), crate::platform::w(r"D:\real"))].into_iter().map(|(a, b)| (PathBuf::from(a), PathBuf::from(b))).collect();
         let reads = std::cell::RefCell::new(Vec::new());
         let read = |p: &Path| {
             reads.borrow_mut().push(p.to_path_buf());
             links.get(p).cloned()
         };
-        for p in [crate::platform::w(r"C:\j\s.ps1"), crate::platform::w(r"C:\j\deep\er\s.ps1"), crate::platform::w(r"C:\m\s.ps1"), crate::platform::w(r"C:\c\s.ps1")] {
+        // The mapped-drive link (C:\m to Z:) is a refusal only where Z: is a mapped letter.
+        let mut through_links = vec![crate::platform::w(r"C:\j\s.ps1"), crate::platform::w(r"C:\j\deep\er\s.ps1"), crate::platform::w(r"C:\c\s.ps1")];
+        if crate::platform::IS_WINDOWS {
+            through_links.push(r"C:\m\s.ps1");
+        }
+        for p in through_links {
             reads.borrow_mut().clear();
             assert!(!stays_local_with(Path::new(p), &read, &drives), "{p}");
             assert!(!reads.borrow().iter().any(|r| r.to_string_lossy().ends_with("s.ps1")), "{p}: the file was read through the link: {:?}", reads.borrow());
@@ -644,7 +641,7 @@ mod tests {
         }
         assert!(stays_local_with(Path::new(crate::platform::w(r"C:\ok\s.ps1")), &read, &drives), "a junction to a local folder is fine");
         // A relative link target is joined to its folder before the check.
-        let rel = |p: &Path| (p == Path::new(crate::platform::w(r"C:\r"))).then(|| PathBuf::from(r"..\..\x"));
+        let rel = |p: &Path| (p == Path::new(crate::platform::w(r"C:\r"))).then(|| PathBuf::from(crate::platform::w(r"..\..\x")));
         assert!(stays_local_with(Path::new(crate::platform::w(r"C:\r\f")), &rel, &drives));
         // The wrappers used by every caller ask the real drive types, no network I/O.
         assert!(stays_local(Path::new(crate::platform::w(r"C:\Windows\notepad.exe"))));
@@ -672,14 +669,11 @@ mod tests {
 
     #[test]
     fn slow_scan_follows_iterm2() {
-        if !crate::platform::windows_only("the scan's fake Windows disk") {
-            return;
-        }
         let root = Path::new(crate::platform::w(r"C:\S"));
         let mut fs = FakeFs::default();
         for i in 0..10 {
-            fs.file(root, &format!(r"a\a{i}.py"));
-            fs.file(root, &format!(r"b\b{i}.py"));
+            fs.file(root, &crate::platform::w(&format!(r"a\a{i}.py")));
+            fs.file(root, &crate::platform::w(&format!(r"b\b{i}.py")));
         }
         fs.file(root, "top.py");
         // Each read of the clock is 3 s later than the last.
@@ -715,7 +709,7 @@ mod tests {
 
         assert_eq!(
             slow_text(Path::new(crate::platform::w(r"C:\S"))),
-            "It is taking a long time to locate all scripts under C:\\S. Avoid storing many files or using network mounts for the scripts folder.\n\nContinue?"
+            format!("It is taking a long time to locate all scripts under {}. Avoid storing many files or using network mounts for the scripts folder.\n\nContinue?", crate::platform::w(r"C:\S"))
         );
         assert_eq!((SLOW_HEADING, STOP, CONTINUE), ("Performance Issue", "Stop", "Continue"));
         assert_eq!(DISABLED_HEADING, "Scripts Disabled");

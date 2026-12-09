@@ -209,15 +209,16 @@ mod tests {
     /// local folder is looked at and used.
     #[test]
     fn browse_never_probes_a_network_path() {
-        if !crate::platform::windows_only("the OpenSSH folder and ssh.exe naming") {
-            return;
-        }
         let probed = std::cell::RefCell::new(Vec::new());
         let is_dir = |d: &std::path::Path| {
             probed.borrow_mut().push(d.to_path_buf());
             true
         };
-        for p in ["\\\\server\\share\\ssh.exe", "//server/share/ssh.exe", "\\\\?\\UNC\\server\\share\\ssh.exe", "\\\\.\\C:\\Windows\\ssh.exe", "\\??\\UNC\\server\\share\\ssh.exe", "/\\server\\share\\ssh.exe"] {
+        let mut hostile = vec!["\\\\server\\share\\ssh.exe", "//server/share/ssh.exe", "//?/UNC/server/share/ssh.exe"];
+        if crate::platform::IS_WINDOWS {
+            hostile.extend(["\\\\?\\UNC\\server\\share\\ssh.exe", "\\\\.\\C:\\Windows\\ssh.exe", "\\??\\UNC\\server\\share\\ssh.exe", "/\\server\\share\\ssh.exe"]);
+        }
+        for p in hostile {
             assert_eq!(browse_dir_with(p, &is_dir), std::path::PathBuf::from(SSH_FOLDER), "{p}");
         }
         assert_eq!(*probed.borrow(), Vec::<std::path::PathBuf>::new());
@@ -232,20 +233,27 @@ mod tests {
     /// directory (which can be a share), so only an absolute local folder is ever looked at.
     #[test]
     fn browse_looks_only_at_an_absolute_local_folder() {
-        if !crate::platform::windows_only("the OpenSSH folder and ssh.exe naming") {
-            return;
-        }
         let probed = std::cell::RefCell::new(Vec::new());
         let is_dir = |d: &std::path::Path| {
             probed.borrow_mut().push(d.to_path_buf());
             true
         };
-        for p in ["Tools\\ssh.exe", "..\\ssh.exe", ".\\bin\\ssh.exe", "\\Tools\\ssh.exe", "/Tools/ssh.exe", "C:Tools\\ssh.exe", "C:..\\ssh.exe"] {
+        let mut relative = vec!["Tools/ssh.exe", "../ssh.exe", "./bin/ssh.exe"];
+        if crate::platform::IS_WINDOWS {
+            // Rooted and drive-relative forms are only "not absolute" on Windows.
+            relative.extend(["Tools\\ssh.exe", "..\\ssh.exe", ".\\bin\\ssh.exe", "\\Tools\\ssh.exe", "/Tools/ssh.exe", "C:Tools\\ssh.exe", "C:..\\ssh.exe"]);
+        }
+        for p in relative {
             assert_eq!(browse_dir_with(p, &is_dir), std::path::PathBuf::from(SSH_FOLDER), "{p}");
         }
         assert_eq!(*probed.borrow(), Vec::<std::path::PathBuf>::new());
-        assert_eq!(browse_dir_with("C:/Tools/ssh.exe", &is_dir), std::path::PathBuf::from("C:/Tools"));
-        assert_eq!(browse_dir_with("\\\\?\\C:\\Tools\\ssh.exe", &is_dir), std::path::PathBuf::from("\\\\?\\C:\\Tools"));
-        assert_eq!(*probed.borrow(), vec![std::path::PathBuf::from("C:/Tools"), std::path::PathBuf::from("\\\\?\\C:\\Tools")]);
+        let tools = crate::platform::w("C:/Tools");
+        assert_eq!(browse_dir_with(&format!("{tools}/ssh.exe"), &is_dir), std::path::PathBuf::from(tools));
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(browse_dir_with("\\\\?\\C:\\Tools\\ssh.exe", &is_dir), std::path::PathBuf::from("\\\\?\\C:\\Tools"));
+            assert_eq!(*probed.borrow(), vec![std::path::PathBuf::from("C:/Tools"), std::path::PathBuf::from("\\\\?\\C:\\Tools")]);
+        } else {
+            assert_eq!(*probed.borrow(), vec![std::path::PathBuf::from(tools)]);
+        }
     }
 }
