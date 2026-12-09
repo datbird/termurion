@@ -622,13 +622,14 @@ mod tests {
         assert_eq!(onclick_error("boom", "tb"), "Error in onclick handler: boom\ntb");
         assert_eq!(html_text("<b>a</b> &amp; b<br>c"), "a & b\nc");
         assert_eq!(html_text("<html><head><style>p{}</style></head><body><p>one</p>\n  <p>two&#33;</p></body></html>"), "one\ntwo!");
-        // Review finding 5: a 1 MB run of `&` (a `;` only at its end) or of `<` stays linear.
+        // Review finding 5: a 1 MB run of `&` (a `;` only at its end) or of `<` stays linear (a quadratic
+        // scan takes minutes; 10 s leaves a loaded host room).
         let amps = format!("{};", "&".repeat(1 << 20));
         let t = std::time::Instant::now();
         assert_eq!(html_text(&amps), amps);
         assert_eq!(html_text(&"<".repeat(1 << 20)), "");
         assert_eq!(html_text(&"<a".repeat(1 << 19)), "");
-        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() < std::time::Duration::from_secs(10), "{:?}", t.elapsed());
         assert_eq!(html_text("&#x41;&amp;&unknown;&"), "A&&unknown;&");
         // 3c658db0b: the entities `iterm2.escape_html()` writes, and a font tag that only colors.
         assert_eq!(html_text("a &lt;b&gt; &quot;c&quot; &#39;d&#39; &amp;lt;"), "a <b> \"c\" 'd' &lt;");

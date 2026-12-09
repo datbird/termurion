@@ -861,6 +861,11 @@ mod tests {
         }
 
         #[test]
+        fn zzzz_fd0_probe() {
+            assert!(unsafe { libc::fcntl(0, libc::F_GETFL) } != -1, "fd 0 is closed");
+        }
+
+        #[test]
         fn process_runner_runs_reads_caps_and_times_out() {
             let mut runner = ProcessRunner::new();
             let out = runner.run(Request::new("/bin/sh", vec!["-c".to_string(), "exit 3".to_string()])).unwrap();
