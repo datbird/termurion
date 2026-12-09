@@ -663,8 +663,12 @@ impl Pipe {
                 let mut c = libc::CMSG_FIRSTHDR(&msg);
                 while !c.is_null() {
                     if (*c).cmsg_level == libc::SOL_SOCKET && (*c).cmsg_type == libc::SCM_RIGHTS {
-                        let bytes = (*c).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                        // A truncated message (MSG_CTRUNC) can still name more fds than the buffer holds
+                        // (macOS): only what lies inside the control bytes received is an fd, the rest
+                        // reads as zeros and would close fd 0 when dropped.
                         let data = libc::CMSG_DATA(c).cast::<RawFd>();
+                        let held = (msg.msg_control as usize + msg.msg_controllen as usize).saturating_sub(data as usize);
+                        let bytes = ((*c).cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize).min(held);
                         for i in 0..bytes / std::mem::size_of::<RawFd>() {
                             got.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
                         }
@@ -1410,6 +1414,8 @@ mod tests {
         // The ones that did fit are owned (they close with the queue), none leaks. How many fit
         // depends on the control buffer's rounding: macOS fits a fifth.
         assert!((1..=5).contains(&fds.len()), "{} fds", fds.len());
+        // Every fd named beyond the buffer used to arrive as 0, and dropping it closed this process's stdin.
+        assert!(fds.iter().all(|f| f.as_raw_fd() > 2), "a received fd is a standard stream: {:?}", fds.iter().map(|f| f.as_raw_fd()).collect::<Vec<_>>());
         for fd in &fds {
             assert!(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) } >= 0, "a received fd is not open");
         }
