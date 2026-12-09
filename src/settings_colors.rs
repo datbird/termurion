@@ -242,7 +242,7 @@ mod tests {
     /// Only the last focused window's caps reach the notice, also while no window has focus.
     #[test]
     fn active_caps_follow_the_last_focused_window() {
-        use crate::hdr::{DisplayCaps, active_caps, ActiveStateGuard, claim_active_caps, publish_active_caps, release_active_caps};
+        use crate::hdr::{DisplayCaps, active_caps, ActiveStateGuard, claim_active_caps, publish_active_caps};
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _restore = ActiveStateGuard::new();
         let sdr = DisplayCaps::default();

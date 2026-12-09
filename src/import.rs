@@ -69,7 +69,8 @@ pub fn srgb_to_p3(r: f64, g: f64, b: f64) -> (f64, f64, f64) {
 pub(crate) fn color_table(get: impl Fn(&str) -> Option<f64>, space: Option<&str>) -> Option<Value> {
     let (mut r, mut g, mut b) = (get("Red Component")?, get("Green Component")?, get("Blue Component")?);
     if space == Some("P3") {
-        (r, g, b) = p3_to_srgb_extended(r, g, b);
+        // Clipped to sRGB: nothing draws wider than sRGB, and the API and OSC 1337 refuse values outside 0..=1.
+        (r, g, b) = p3_to_srgb(r, g, b);
     }
     let mut t = toml::Table::new();
     t.insert("r".into(), Value::Float(r));
@@ -396,11 +397,29 @@ pub fn from_file(path: &Path) -> Result<Vec<Profile>, String> {
 mod tests {
     use crate::test_tmp::TempDir;
     #[test]
-    fn p3_red_is_kept_outside_srgb() {
+    fn p3_red_is_clipped_to_srgb_at_import() {
         let (r, g, _) = p3_to_srgb_extended(1.0, 0.0, 0.0);
         assert!(r > 1.0 && g < 0.0, "{r} {g}");
         let (r, g, b) = p3_to_srgb(1.0, 0.0, 0.0);
         assert_eq!((r, g, b), (1.0, 0.0, 0.0));
+        let t = color_table(|k| Some(if k == "Red Component" { 1.0 } else { 0.0 }), Some("P3")).unwrap();
+        for k in ["r", "g", "b"] {
+            let v = t.get(k).and_then(Value::as_float).unwrap();
+            assert!((0.0..=1.0).contains(&v), "{k} {v}");
+        }
+    }
+
+    /// An imported out-of-gamut P3 color read back through the API is accepted when written back.
+    #[test]
+    fn an_imported_p3_color_round_trips_through_the_api() {
+        let t = color_table(|k| Some(if k == "Red Component" { 1.0 } else { 0.0 }), Some("P3")).unwrap();
+        let json = serde_json::json!({
+            "Red Component": t.get("r").and_then(Value::as_float).unwrap(),
+            "Green Component": t.get("g").and_then(Value::as_float).unwrap(),
+            "Blue Component": t.get("b").and_then(Value::as_float).unwrap(),
+            "Alpha Component": 1.0,
+        });
+        assert!(crate::prompted::valid("Foreground Color", &json).is_some());
     }
 
     #[test]

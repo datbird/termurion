@@ -9663,6 +9663,8 @@ impl ApplicationHandler<UserEvent> for App {
             self.display_due = None;
             self.refit_all_windows();
             self.location_enforce_all();
+            // Windows HDR on/off arrives as a display change; every window reads its display again.
+            self.hdr_screens_changed();
         }
         let location_due = self.location_tick();
         let desktop_due = self.desktop_tick();
@@ -11413,6 +11415,15 @@ mod tests {
     fn fn_body<'a>(src: &'a str, name: &str, indent: &str) -> &'a str {
         let rest = src.split(name).nth(1).unwrap_or_else(|| panic!("{name}"));
         rest.split(&format!("\n{indent}}}\n")).next().unwrap()
+    }
+
+    /// A display change (Windows reports HDR on/off as one) makes every window read its display again.
+    #[test]
+    fn a_due_display_change_rereads_every_windows_hdr() {
+        let src = include_str!("mod.rs");
+        let from = src.find("if self.display_due.is_some_and(|t| Instant::now() >= t) {").expect("the display_due branch");
+        let branch = fn_body(&src[from..], "{", "        ");
+        assert!(branch.contains("self.hdr_screens_changed();"), "{branch}");
     }
 
     /// Review 3: the trigger pool's width is read after "Load settings from a custom folder or

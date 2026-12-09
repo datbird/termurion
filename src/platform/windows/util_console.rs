@@ -76,13 +76,26 @@ pub fn vt_output(handle: HANDLE) -> Option<u32> {
     Some(mode)
 }
 
+/// Whether somebody can read what is written to this standard handle. A character device only
+/// counts when it is a console: NUL is one too, and nobody reads it.
+fn handle_has_reader(h: HANDLE) -> bool {
+    if h.is_null() || h == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    match unsafe { GetFileType(h) } {
+        FILE_TYPE_CHAR => is_console_handle(h),
+        FILE_TYPE_PIPE | FILE_TYPE_DISK => true,
+        _ => false,
+    }
+}
+
 /// Writes a print-and-exit flag's text to whoever started Termurion, never to a window. The GUI
 /// build has no console of its own: an inherited handle (a pipe, a file, or the console of a
 /// console-subsystem build) takes it, else the starting program's console is attached. False when
 /// no caller can read it (a start from Explorer or a shortcut).
 pub fn write_to_caller(text: &str, err: bool) -> bool {
     let h = unsafe { GetStdHandle(if err { STD_ERROR_HANDLE } else { STD_OUTPUT_HANDLE }) };
-    if !h.is_null() && h != INVALID_HANDLE_VALUE && matches!(unsafe { GetFileType(h) }, FILE_TYPE_CHAR | FILE_TYPE_PIPE | FILE_TYPE_DISK) {
+    if handle_has_reader(h) {
         write_handle(h, text.as_bytes());
         return true;
     }
@@ -319,6 +332,18 @@ mod tests {
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    #[test]
+    fn nul_is_not_a_reader() {
+        let name: Vec<u16> = "NUL\0".encode_utf16().collect();
+        let h = unsafe { CreateFileW(name.as_ptr(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+        assert!(h != INVALID_HANDLE_VALUE);
+        assert_eq!(unsafe { GetFileType(h) }, FILE_TYPE_CHAR, "NUL is a character device");
+        assert!(!handle_has_reader(h));
+        unsafe { CloseHandle(h) };
+        assert!(!handle_has_reader(std::ptr::null_mut()));
+        assert!(!handle_has_reader(INVALID_HANDLE_VALUE));
     }
 
     fn mode_of(h: HANDLE) -> u32 {

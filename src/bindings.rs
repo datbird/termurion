@@ -327,8 +327,7 @@ pub fn color_from(value: &serde_json::Value, key: &str) -> Result<toml::Value, S
         "Blue Component" => Some(c[2]),
         _ => Some(alpha),
     };
-    // Bound colors are stored as plain clipped sRGB (not the importer's extended values), so
-    // every reader sees 0..=1.
+    // The importer clips P3 to sRGB, so every reader sees 0..=1; the rounding keeps the stored text short.
     let space = p3.then_some("P3");
     let mut table = crate::import::color_table(get, space).ok_or_else(String::new)?;
     if let Some(t) = table.as_table_mut().filter(|_| p3) {
