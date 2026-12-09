@@ -447,6 +447,9 @@ mod tests {
     /// Review Focus 1: the command line is a closed set of shapes.
     #[test]
     fn requests_follow_the_command_line() {
+        if !crate::platform::windows_only("requests follow the command line") {
+            return;
+        }
         let cwd = Path::new(r"C:\w");
         assert_eq!(parse(&[], cwd), Ok(Request::Reopen));
         assert_eq!(parse(&args(&["a.ps1"]), cwd), Ok(Request::Open { paths: vec![PathBuf::from(r"C:\w\a.ps1")] }));
@@ -484,6 +487,9 @@ mod tests {
     /// P24: `-Embedding` only alone; the Explorer drive-root quirk is repaired, any other quote refused.
     #[test]
     fn hostile_command_lines_are_refused() {
+        if !crate::platform::windows_only("hostile command lines are refused") {
+            return;
+        }
         let cwd = Path::new(r"C:\w");
         for bad in [
             &["-Embedding", "a.ps1"][..],
@@ -609,7 +615,8 @@ mod tests {
 
     #[test]
     fn parse_cli_extracts_and_validates_suite() {
-        let cwd = std::env::temp_dir();
+        let tmp = crate::test_tmp::TempDir::new("launch_suite");
+        let cwd = tmp.path().to_path_buf();
         assert_eq!(parse_cli(&args(&["-suite", "dev"]), &cwd), Ok((Some("dev".into()), Request::Reopen)));
         assert_eq!(parse_cli(&args(&["--suite", "dev"]), &cwd), Ok((Some("dev".into()), Request::Reopen)));
         assert_eq!(parse_cli(&args(&["--suite=dev"]), &cwd), Ok((Some("dev".into()), Request::Reopen)));

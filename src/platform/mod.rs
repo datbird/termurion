@@ -105,6 +105,30 @@ pub fn by_os<'a>(windows: &'a str, unix: &'a str) -> &'a str {
     if IS_WINDOWS { windows } else { unix }
 }
 
+/// The first line of a test of Windows-only behavior (drive letters, UNC, PATHEXT, the registry):
+/// true on Windows; elsewhere it says why the test does not apply and returns false, so the test
+/// returns early and the run shows the skip. The scan in `test_hygiene` accepts only this gate,
+/// `IS_WINDOWS` or `by_os` around a drive-letter path or `pwsh.exe` that reaches real code.
+#[cfg(test)]
+pub fn windows_only(what: &str) -> bool {
+    if !IS_WINDOWS {
+        eprintln!("skipped on this OS: {what} is Windows behavior");
+    }
+    IS_WINDOWS
+}
+
+/// The first line of a test that needs a program the host may not have (PowerShell on a Mac that
+/// never installed it): true when `program` starts, else it says so and returns false, so the
+/// run shows the skip instead of a pass.
+#[cfg(test)]
+pub fn program_available(program: &str) -> bool {
+    let ok = std::process::Command::new(program).args(["-NoProfile", "-NoLogo", "-Command", "exit 0"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok();
+    if !ok {
+        eprintln!("skipped: {program} is not installed on this host");
+    }
+    ok
+}
+
 /// A Windows words and the Mac words that replace them, longest first. Only phrases that cannot be
 /// read another way: "Windows" alone is also the app's windows, so it is never replaced by itself.
 const MAC_WORDS: &[(&str, &str)] = &[

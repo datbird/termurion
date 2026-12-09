@@ -205,6 +205,103 @@ fn no_raw_temp_dir_in_tests() {
     assert!(bad.is_empty(), "use test_tmp::TempDir, not temp_dir(), in tests:\n{}", bad.join("\n"));
 }
 
+/// A test that hands a drive-letter path or a Windows shell name to the real disk or a real process
+/// must be gated on the OS (`windows_only`, `IS_WINDOWS`, `by_os`) or the program (`program_available`),
+/// or be listed here (file:test:reason) as provably platform-neutral. Only a line that holds both the
+/// Windows text and the real call counts; a test that only parses such text is not the class.
+const NEUTRAL: &[&str] = &[
+    "globals.rs:badge_keys_are_bounded_at_the_write_point:the drive path is only a value text that must be refused; no file is opened with it",
+    "webhost.rs:fixed_runtime_hint_is_bounded_at_the_write:the drive path is only a setting's text kept or refused; the file it writes is a TempDir toml",
+];
+
+/// The `#[test]` functions of `text`'s test module that break the rule above, as "file:name".
+fn ungated_windows_tests(rel: &str, text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(start) = (0..lines.len()).find(|&i| lines[i].trim() == "#[cfg(test)]" && lines.get(i + 1).is_some_and(|n| n.trim_start().starts_with("mod ") || n.trim_start().starts_with("pub mod "))) else {
+        return Vec::new();
+    };
+    // "C:\\x" in a plain string, or C:\x right after r" or r#" in a raw one; comments do not count.
+    let drive = |l: &str| {
+        if l.trim_start().starts_with("//") {
+            return false;
+        }
+        let b = l.as_bytes();
+        (0..b.len().saturating_sub(3)).any(|i| {
+            let letter = b[i].is_ascii_alphabetic() && b[i + 1] == b':' && b[i + 2] == b'\\';
+            let plain = b[i + 3] == b'\\' && (i == 0 || !b[i - 1].is_ascii_alphanumeric());
+            let raw = i >= 2 && b[i - 1] == b'"' && (b[i - 2] == b'r' || b[i - 2] == b'#');
+            letter && (plain || raw)
+        })
+    };
+    let real = ["std::fs::", "localfs::", "Command::new", "create_dir", ".exists()", ".is_dir()", ".is_file()"];
+    let gates = ["windows_only(", "IS_WINDOWS", "by_os(", "program_available("];
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < lines.len() {
+        if lines[i].trim() == "#[test]" {
+            let Some(f) = (i + 1..lines.len().min(i + 6)).find(|&j| lines[j].trim_start().starts_with("fn ")) else {
+                i += 1;
+                continue;
+            };
+            let indent = &lines[f][..lines[f].len() - lines[f].trim_start().len()];
+            let end = (f..lines.len()).find(|&j| lines[j] == format!("{indent}}}")).unwrap_or(lines.len() - 1);
+            let body = lines[f..=end].join("\n");
+            let name = lines[f].trim_start().trim_start_matches("fn ").split('(').next().unwrap_or("").to_string();
+            // The Windows text and the real call on one line: the path itself reaches the system.
+            let windows_text = body.lines().any(|l| (drive(l) || l.contains("pwsh.exe") || l.contains("powershell.exe")) && real.iter().any(|r| l.contains(r)));
+            if windows_text && !gates.iter().any(|g| body.contains(g)) && !NEUTRAL.iter().any(|n| n.starts_with(&format!("{rel}:{name}:"))) {
+                out.push(format!("{rel}:{name}"));
+            }
+            i = end;
+        }
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn no_windows_path_reaches_the_real_system_ungated_in_tests() {
+    for n in NEUTRAL {
+        assert!(n.splitn(3, ':').nth(2).is_some_and(|why| !why.trim().is_empty()), "{n} needs its reason");
+    }
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let mut bad = Vec::new();
+    for f in files {
+        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+        if rel == "test_tmp.rs" || rel.ends_with("_win.rs") || rel.starts_with("platform/windows/") || rel.starts_with("bin/") {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(&f) else { continue };
+        bad.extend(ungated_windows_tests(&rel, &text));
+    }
+    assert!(bad.is_empty(), "these tests give a drive-letter path or PowerShell to the real system with no OS gate; start them with crate::platform::windows_only(..), use by_os, or list them in NEUTRAL with the reason:\n{}", bad.join("\n"));
+}
+
+/// The scan itself is proven: planted tests it must report and ones it must leave alone.
+#[test]
+fn the_windows_gate_scan_catches_planted_tests() {
+    let wrap = |body: &str| format!("#[cfg(test)]\nmod tests {{\n    #[test]\n    fn t() {{\n{body}\n    }}\n}}\n");
+    let bad = [
+        "        std::fs::create_dir_all(r\"C:\\x\").unwrap();",
+        "        let p = std::fs::read(\"D:\\\\a\\\\b\");",
+        "        Command::new(\"pwsh.exe\").status().unwrap();",
+    ];
+    for b in bad {
+        assert_eq!(ungated_windows_tests("x.rs", &wrap(b)), ["x.rs:t"], "{b}");
+    }
+    let fine = [
+        "        assert!(is_unc(r\"C:\\x\"));",
+        "        if !crate::platform::windows_only(\"x\") { return; }\n        std::fs::create_dir_all(r\"C:\\x\").unwrap();",
+        "        let p = by_os(r\"C:\\x\", \"/x\"); std::fs::read(p).ok();",
+        "        std::fs::read(\"/tmp/a:b\").ok();",
+    ];
+    for g in fine {
+        assert!(ungated_windows_tests("x.rs", &wrap(g)).is_empty(), "{g}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_reaper_refuses_the_runner_and_its_ancestors() {
