@@ -2207,14 +2207,14 @@ mod tests {
     /// Final wave minor 11: a relative name with a folder is never resolved against Termurion's own folder.
     #[test]
     fn a_relative_program_with_a_folder_is_not_resolved() {
-        if !crate::platform::windows_only("PATHEXT program resolution") {
-            return;
-        }
         for name in [r"sub\p.exe", r"..\p.exe", "sub/p.exe", r".\p.exe"] {
             assert_eq!(resolve_program(name, crate::platform::w(r"C:\t"), ".EXE", &|_| true), None, "{name}");
         }
-        assert_eq!(resolve_program("p", crate::platform::w(r"C:\t"), ".EXE", &|_| true), Some(PathBuf::from(crate::platform::w(r"C:\t\p.exe"))), "a bare name still walks PATH");
         assert_eq!(resolve_program(crate::platform::w(r"C:\x\p.exe"), "", ".EXE", &|_| true), Some(PathBuf::from(crate::platform::w(r"C:\x\p.exe"))), "an absolute path still resolves");
+        // The PATH walk joins folders with a backslash: the Windows PATHEXT resolver.
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(resolve_program("p", r"C:\t", ".EXE", &|_| true), Some(PathBuf::from(r"C:\t\p.exe")), "a bare name still walks PATH");
+        }
     }
 
     /// Final wave minor 9: a Send Text never types a control character a value brought.
