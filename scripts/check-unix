@@ -35,6 +35,11 @@ on_host() { local h="$1"; shift; if [ -n "$h" ]; then ssh "$h" "$@"; else bash -
 free_gib() {
     on_host "$1" "d='$2'; [ -d \"\$d\" ] || d=\$(dirname \"\$d\"); df -Pk \"\$d\" | awk 'NR==2 {printf \"%d\", \$4 / 1048576}'" 2>/dev/null
 }
+# Whether cargo or a test binary is using target dir $2 on host $1 right now: cargo holds
+# debug/.cargo-lock while it builds, and a running test binary is a process under debug/deps.
+target_busy() {
+    on_host "$1" "t='$2'; { if command -v flock >/dev/null 2>&1; then ! flock -n \"\$t/debug/.cargo-lock\" true 2>/dev/null; else [ -n \"\$(lsof -t \"\$t/debug/.cargo-lock\" 2>/dev/null)\" ]; fi; } || pgrep -f \"\$t/debug/deps/[t]ermurion-\" >/dev/null 2>&1" 2>/dev/null
+}
 # Prunes the stale termurion test binaries and incremental caches of target dir $3 on host $2 when
 # the disk has under $min_free GiB, and prints one line saying how much that freed. $1 is the os label.
 heal_disk() {
@@ -42,6 +47,10 @@ heal_disk() {
     before=$(free_gib "$h" "$tdir")
     case "$before" in ''|*[!0-9]*) return 0 ;; esac
     [ "$before" -ge "$min_free" ] && return 0
+    if target_busy "$h" "$tdir"; then
+        echo "$os: only $before GiB free, prune skipped: cargo or a test is using the target folder"
+        return 0
+    fi
     on_host "$h" "rm -f '$tdir'/debug/deps/termurion-*; rm -rf '$tdir'/debug/incremental/termurion-*" 2>/dev/null
     after=$(free_gib "$h" "$tdir")
     echo "$os: only $before GiB free, pruned the termurion test binaries and incremental caches, freed $((${after:-$before} - before)) GiB"
