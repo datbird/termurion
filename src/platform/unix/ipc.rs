@@ -538,6 +538,11 @@ fn peer_ids_fd(fd: RawFd) -> Result<(u32, u32), String> {
     Ok((uid, pid as u32))
 }
 
+/// The descriptors one read can take in. XNU installs every descriptor a message passes before it cuts
+/// the control data to the buffer, and the ones cut stay open unseen, so the buffer is far larger than
+/// any message of ours (one fd) needs and a cut should never happen.
+const MAX_FDS_PER_READ: usize = 16;
+
 impl Pipe {
     /// The peer's (uid, pid), as the kernel recorded them.
     fn peer_ids(&self) -> Result<(u32, u32), String> {
@@ -633,9 +638,10 @@ impl Pipe {
         self.write_all(&bytes[1..])
     }
 
-    /// Like `read`, and any fds that arrived with the bytes go on `fds`, in order.
+    /// Like `read`, and any fds that arrived with the bytes go on `fds`, in order. The buffer holds
+    /// `MAX_FDS_PER_READ`; no message of ours carries more than one, so a longer one is a peer gone wrong.
     pub fn read_with_fds(&self, buf: &mut [u8], fds: &mut VecDeque<OwnedFd>) -> Result<usize, String> {
-        let space = unsafe { libc::CMSG_SPACE((4 * std::mem::size_of::<RawFd>()) as u32) } as usize;
+        let space = unsafe { libc::CMSG_SPACE((MAX_FDS_PER_READ * std::mem::size_of::<RawFd>()) as u32) } as usize;
         let mut ctl = vec![0u64; space.div_ceil(8)];
         #[cfg(target_os = "linux")]
         let flags = libc::MSG_CMSG_CLOEXEC;
@@ -1405,7 +1411,7 @@ mod tests {
     #[test]
     fn more_fds_than_fit_name_the_truncation() {
         let (a, b) = pair();
-        let pipes: Vec<(OwnedFd, OwnedFd)> = (0..5).map(|_| os_pipe()).collect();
+        let pipes: Vec<(OwnedFd, OwnedFd)> = (0..MAX_FDS_PER_READ + 4).map(|_| os_pipe()).collect();
         let raw: Vec<RawFd> = pipes.iter().map(|(_, w)| w.as_raw_fd()).collect();
         send_fds(&a, b"x", &raw);
         let mut fds = VecDeque::new();
@@ -1413,7 +1419,7 @@ mod tests {
         assert!(e.contains("MSG_CTRUNC"), "{e}");
         // The ones that did fit are owned (they close with the queue), none leaks. How many fit
         // depends on the control buffer's rounding: macOS fits a fifth.
-        assert!((1..=5).contains(&fds.len()), "{} fds", fds.len());
+        assert!((1..=pipes.len()).contains(&fds.len()), "{} fds", fds.len());
         // Every fd named beyond the buffer used to arrive as 0, and dropping it closed this process's stdin.
         assert!(fds.iter().all(|f| f.as_raw_fd() > 2), "a received fd is a standard stream: {:?}", fds.iter().map(|f| f.as_raw_fd()).collect::<Vec<_>>());
         for fd in &fds {
@@ -1431,11 +1437,33 @@ mod tests {
             .collect();
         drop(fds);
         drop((a, b));
-        for r in &reads {
+        // Linux closes what it cuts; macOS keeps it open where this code cannot see it (hence the roomy buffer).
+        for r in reads.iter().filter(|_| cfg!(target_os = "linux")) {
             unsafe { libc::fcntl(r.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
             let mut byte = 0u8;
             let n = unsafe { libc::read(r.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
             assert_eq!(n, 0, "a passed fd was left open unseen (read gave {n})");
+        }
+    }
+
+    /// The most one read takes in arrives whole, and with every copy closed nothing is left open.
+    #[test]
+    fn a_full_read_of_fds_arrives_whole_and_leaks_none() {
+        let (a, b) = pair();
+        let pipes: Vec<(OwnedFd, OwnedFd)> = (0..MAX_FDS_PER_READ).map(|_| os_pipe()).collect();
+        let raw: Vec<RawFd> = pipes.iter().map(|(_, w)| w.as_raw_fd()).collect();
+        send_fds(&a, b"x", &raw);
+        let mut fds = VecDeque::new();
+        b.read_with_fds(&mut [0u8; 8], &mut fds).unwrap();
+        assert_eq!(fds.len(), MAX_FDS_PER_READ);
+        let reads: Vec<OwnedFd> = pipes.into_iter().map(|(r, w)| { drop(w); r }).collect();
+        drop(fds);
+        drop((a, b));
+        for r in &reads {
+            unsafe { libc::fcntl(r.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) };
+            let mut byte = 0u8;
+            let n = unsafe { libc::read(r.as_raw_fd(), (&mut byte as *mut u8).cast(), 1) };
+            assert_eq!(n, 0, "a passed fd was left open (read gave {n})");
         }
     }
 
