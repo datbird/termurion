@@ -984,6 +984,11 @@ pub(crate) mod tests {
                 loop {
                     #[cfg(unix)]
                     let n = p2.read_with_fds(&mut buf, &mut queued);
+                    // Strays are closed, not kept: the oldest goes once more than a few wait.
+                    #[cfg(unix)]
+                    while queued.len() > 32 {
+                        queued.pop_front();
+                    }
                     #[cfg(not(unix))]
                     let n = p2.read(&mut buf);
                     let Ok(n) = n else { break };
@@ -994,7 +999,8 @@ pub(crate) mod tests {
                     while let Some(Ok(m)) = d.next() {
                         #[cfg(unix)]
                         if matches!(m, Msg::Handover { .. }) {
-                            let fd = queued.pop_front().expect("a Handover without its fd");
+                            // A test peer: a Handover with no fd ends this reader (recv_fd then says so).
+                            let Some(fd) = queued.pop_front() else { break };
                             let _ = fd_tx.send(fd);
                         }
                         if tx.send(m).is_err() {

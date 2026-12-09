@@ -214,7 +214,10 @@ fn read_loop(inner: Arc<Inner>, welcome: mpsc::Sender<Result<Welcome, HostError>
         if n == 0 {
             break;
         }
-        fds.arrived(n);
+        if !fds.arrived(n) {
+            crate::rlog!("session host: too many fds waiting for a Handover; the connection is dropped");
+            break;
+        }
         d.push(&buf[..n]);
         loop {
             // Where this frame starts in the stream (a Handover's fd is matched by it).
@@ -248,6 +251,10 @@ fn read_loop(inner: Arc<Inner>, welcome: mpsc::Sender<Result<Welcome, HostError>
     inner.pipe.shutdown();
 }
 
+/// Most fds that may wait for their Handover (one per frame the host has yet to finish sending).
+#[cfg_attr(not(unix), allow(dead_code))]
+const MAX_QUEUED_FDS: usize = 32;
+
 /// The fds that came with the host's bytes, each with the stream range of the read it came
 /// in. A Handover's fd rides on its frame's first byte, but one read can also hold the tail of
 /// the frame before it, so an fd belongs to the Handover whose first byte its read holds.
@@ -262,13 +269,18 @@ struct Fds {
 }
 
 impl Fds {
-    /// A read of `n` bytes ended (its fds are in `got`).
-    fn arrived(&mut self, n: usize) {
+    /// A read of `n` bytes ended (its fds are in `got`). False when more than `MAX_QUEUED_FDS` now
+    /// wait for a Handover: no host sends that many, so the connection is dropped (the queue closes).
+    fn arrived(&mut self, n: usize) -> bool {
         #[cfg(unix)]
         for fd in self.got.drain(..) {
             self.queue.push_back((fd, self.pos, self.pos + n as u64));
         }
         self.pos += n as u64;
+        #[cfg(unix)]
+        return self.queue.len() <= MAX_QUEUED_FDS;
+        #[cfg(not(unix))]
+        true
     }
 
     /// The fd of a Handover whose frame starts at stream offset `start`.
@@ -2034,6 +2046,26 @@ pub(crate) mod tests {
         assert_ne!(std::os::fd::AsRawFd::as_raw_fd(&first), std::os::fd::AsRawFd::as_raw_fd(&second));
         f.passed(40);
         assert!(f.queue.is_empty());
+    }
+
+    /// A peer that keeps sending fds with no Handover to claim them is cut off at the cap, and
+    /// every queued fd closes with the queue, never a panic or unbounded growth.
+    #[cfg(unix)]
+    #[test]
+    fn a_peer_that_floods_fds_is_cut_off() {
+        let mut f = Fds::default();
+        let mut raws = Vec::new();
+        for _ in 0..MAX_QUEUED_FDS {
+            let fd = some_fd();
+            raws.push(file_id(std::os::fd::AsRawFd::as_raw_fd(&fd)).unwrap());
+            f.got.push_back(fd);
+        }
+        assert!(f.arrived(1), "the cap itself is fine");
+        f.got.push_back(some_fd());
+        assert!(!f.arrived(1), "one past the cap is a protocol error");
+        let before = f.queue.len();
+        drop(f);
+        assert!(before > MAX_QUEUED_FDS);
     }
 
     /// An fd that came with a frame that is no Handover closes once that frame is handled; a
