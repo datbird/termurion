@@ -228,7 +228,6 @@ fn row(serial: u64, buffer: &Buffer, left: f32, top: f32, bounds: TextBounds) ->
         bounds,
         default_color: Color::rgb(230, 200 - serial as u8 * 10, 120 + serial as u8 * 9),
         gain: 1.0,
-        flags: 0,
     }
 }
 

@@ -66,7 +66,7 @@ fn shaped(fonts: &mut FontSystem, hdr: bool) -> Buffer {
     buffer
 }
 
-fn area(buffer: &Buffer, gain: f32, flags: u32, color: Color) -> RowArea<'_> {
+fn area(buffer: &Buffer, gain: f32, color: Color) -> RowArea<'_> {
     RowArea {
         serial: 1,
         buffer,
@@ -75,7 +75,6 @@ fn area(buffer: &Buffer, gain: f32, flags: u32, color: Color) -> RowArea<'_> {
         bounds: TextBounds { left: 0, top: 0, right: 128, bottom: 128 },
         default_color: color,
         gain,
-        flags,
     }
 }
 
@@ -88,18 +87,18 @@ fn gain_change_rewrites_only_the_table() {
     let mut rows = RowRenderer::new(&atlas);
     let mut out = RowDraws::default();
     let buffer = shaped(&mut fonts, true);
-    let mut prepare = |gain: f32, flags: u32, out: &mut RowDraws| {
+    let mut prepare = |gain: f32, out: &mut RowDraws| {
         out.clear_writes();
-        rows.prepare_cpu(&mut fonts, &mut atlas, Resolution { width: 128, height: 128 }, [area(&buffer, gain, flags, Color::rgb(255, 255, 255))], &mut swash, |_| None, out).unwrap();
+        rows.prepare_cpu(&mut fonts, &mut atlas, Resolution { width: 128, height: 128 }, [area(&buffer, gain, Color::rgb(255, 255, 255))], &mut swash, |_| None, out).unwrap();
     };
-    prepare(1.0, 0, &mut out);
+    prepare(1.0, &mut out);
     assert!(out.writes.iter().any(|w| matches!(w, RowWrite::Instances { .. })), "the first frame writes the instances");
-    prepare(1.0, 0, &mut out);
+    prepare(1.0, &mut out);
     assert!(out.writes.is_empty(), "an unchanged row writes nothing: {:?}", out.writes);
-    for (gain, flags) in [(3.0, 0), (3.0, crate::ROW_P3_ENCODED), (1.0, 0)] {
-        prepare(gain, flags, &mut out);
+    for gain in [3.0, 1.0] {
+        prepare(gain, &mut out);
         let tables = out.writes.iter().filter(|w| matches!(w, RowWrite::Table { .. })).count();
-        assert_eq!((tables, out.writes.len()), (1, 1), "gain {gain} flags {flags}: {:?}", out.writes);
+        assert_eq!((tables, out.writes.len()), (1, 1), "gain {gain}: {:?}", out.writes);
     }
 }
 
@@ -113,7 +112,6 @@ mod rig {
 
     pub struct Spec {
         pub gain: f32,
-        pub flags: u32,
         pub hdr_glyph: bool,
         pub headroom: f32,
         pub output_p3: bool,
@@ -123,7 +121,7 @@ mod rig {
 
     impl Default for Spec {
         fn default() -> Self {
-            Spec { gain: 1.0, flags: 0, hdr_glyph: true, headroom: 1.0, output_p3: false, web: false, color: Color::rgb(255, 255, 255) }
+            Spec { gain: 1.0, hdr_glyph: true, headroom: 1.0, output_p3: false, web: false, color: Color::rgb(255, 255, 255) }
         }
     }
 
@@ -151,7 +149,7 @@ mod rig {
         let format = wgpu::TextureFormat::Rgba16Float;
         let mut gpu_rows = GpuRows::new(&device, &cache, format, wgpu::MultisampleState::default(), &rows);
         let mut draws = RowDraws::default();
-        rows.prepare_cpu(&mut fonts, &mut atlas, Resolution { width: W, height: W }, [area(&buffer, spec.gain, spec.flags, spec.color)], &mut SwashCache::new(), |_| None, &mut draws).unwrap();
+        rows.prepare_cpu(&mut fonts, &mut atlas, Resolution { width: W, height: W }, [area(&buffer, spec.gain, spec.color)], &mut SwashCache::new(), |_| None, &mut draws).unwrap();
         let mut ops = Vec::new();
         atlas.take_ops(&mut ops);
         gpu_atlas.apply(&device, &queue, &ops);
@@ -261,17 +259,7 @@ fn row_gain_boost_matches_cpu_twin() {
 
 #[cfg(feature = "wgpu")]
 #[test]
-fn p3_flag_widens_red() {
-    let got = rig::solid(&rig::draw(&rig::Spec { flags: crate::ROW_P3_ENCODED, color: Color::rgb(255, 0, 0), ..Default::default() }));
-    assert!(got[0] > 1.0 && got[1] < 0.0, "P3 red decoded to {got:?}");
-    near(got, [1.2249401, -0.0420569, -0.0196376], 0.01, "P3 red");
-}
-
-#[cfg(feature = "wgpu")]
-#[test]
-fn output_p3_round_trips_p3_red() {
-    let got = rig::solid(&rig::draw(&rig::Spec { flags: crate::ROW_P3_ENCODED, output_p3: true, color: Color::rgb(255, 0, 0), ..Default::default() }));
-    near(got, [1.0, 0.0, 0.0], 0.005, "P3 red out as P3");
+fn output_p3_shrinks_srgb_red() {
     // An sRGB row read as P3 shrinks: sRGB red in P3 is (0.8225, 0.0332, 0.0171).
     let got = rig::solid(&rig::draw(&rig::Spec { output_p3: true, color: Color::rgb(255, 0, 0), ..Default::default() }));
     near(got, [0.822462, 0.0331942, 0.0170827], 0.005, "sRGB red out as P3");
@@ -279,7 +267,7 @@ fn output_p3_round_trips_p3_red() {
 
 #[cfg(feature = "wgpu")]
 #[test]
-fn web_color_mode_ignores_gain_and_p3() {
-    let got = rig::solid(&rig::draw(&rig::Spec { gain: 3.0, headroom: 2.0, flags: crate::ROW_P3_ENCODED, output_p3: true, web: true, color: Color::rgb(255, 0, 0), ..Default::default() }));
+fn web_color_mode_ignores_gain_and_output_p3() {
+    let got = rig::solid(&rig::draw(&rig::Spec { gain: 3.0, headroom: 2.0, output_p3: true, web: true, color: Color::rgb(255, 0, 0), ..Default::default() }));
     near(got, [1.0, 0.0, 0.0], 0.005, "Web mode");
 }

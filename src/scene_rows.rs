@@ -305,7 +305,7 @@ mod tests {
     fn out() -> RowOut {
         RowOut {
             quads: vec![Quad { rect: rect(0.0), color: [1.0; 4] }],
-            rows: vec![TextRow { x: 1.0, y: 2.0, spans: Default::default(), clip: rect(0.0), scale: 1.0, face: 0, gain: 1.0, flags: 0 }],
+            rows: vec![TextRow { x: 1.0, y: 2.0, spans: Default::default(), clip: rect(0.0), scale: 1.0, face: 0, gain: 1.0 }],
             glyphs: vec![CellGlyph { c: '-', rect: rect(3.0), color: rgb(1, 2, 3), face: 0, clip: rect(0.0) }],
             hovered: vec![4],
             ..RowOut::default()

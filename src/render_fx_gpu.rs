@@ -77,6 +77,42 @@ fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 ";
 
 #[cfg(not(target_os = "macos"))]
+/// The first pass of a chain on a wide (`Rgba16Float`, linear scRGB) window: the frame's linear
+/// color through the extended sRGB curve, so every plugin shader reads the gamma values it reads
+/// on an 8-bit window. Alpha is left as it is.
+const EXT_ENCODE: &str = "
+@group(0) @binding(0) var src: texture_2d<f32>;
+fn enc(v: f32) -> f32 {
+    let a = abs(v);
+    var e = a * 12.92;
+    if (a > 0.0031308) { e = 1.055 * pow(a, 1.0 / 2.4) - 0.055; }
+    return select(e, -e, v < 0.0);
+}
+@fragment
+fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(p.xy), 0);
+    return vec4<f32>(enc(c.r), enc(c.g), enc(c.b), c.a);
+}
+";
+
+#[cfg(not(target_os = "macos"))]
+/// The last pass of a wide chain: the plugins' gamma result back to linear scRGB.
+const EXT_DECODE: &str = "
+@group(0) @binding(0) var src: texture_2d<f32>;
+fn dec(v: f32) -> f32 {
+    let a = abs(v);
+    var l = a / 12.92;
+    if (a > 0.04045) { l = pow((a + 0.055) / 1.055, 2.4); }
+    return select(l, -l, v < 0.0);
+}
+@fragment
+fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(p.xy), 0);
+    return vec4<f32>(dec(c.r), dec(c.g), dec(c.b), c.a);
+}
+";
+
+#[cfg(not(target_os = "macos"))]
 /// Whether the card can view a texture (and the window) in a second format. OpenGL cannot; the
 /// effects then run with `Chain::without_view_formats`.
 pub fn view_formats_supported(adapter: &wgpu::Adapter) -> bool {
@@ -234,8 +270,15 @@ impl Chain {
             ..Default::default()
         });
         let mut passes = Vec::new();
-        let last = shaders.len().saturating_sub(1);
+        // A wide window's chain holds linear values: an encode pass first and a decode pass last
+        // give the plugins the gamma values they are written for.
+        let wide = format == wgpu::TextureFormat::Rgba16Float;
+        let last = (shaders.len() + if wide { 2 } else { 0 }).saturating_sub(1);
+        if wide {
+            passes.push(Self::ext_pass(device, &pipeline_layout, &vertex, EXT_ENCODE, format, wgpu::ColorWrites::ALL));
+        }
         for (i, shader) in shaders.into_iter().enumerate() {
+            let i = i + usize::from(wide);
             let write_mask = if i == last && !keep_alpha { wgpu::ColorWrites::COLOR } else { wgpu::ColorWrites::ALL };
             let layout = uniform_layout(&shader.module);
             let size = layout.as_ref().map_or(16, |l| l.size.max(16)) as u64;
@@ -267,9 +310,31 @@ impl Chain {
             let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("render_fx uniforms"), size, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
             passes.push(Pass { pipeline, uniforms, layout });
         }
+        if wide {
+            passes.push(Self::ext_pass(device, &pipeline_layout, &vertex, EXT_DECODE, format, if keep_alpha { wgpu::ColorWrites::ALL } else { wgpu::ColorWrites::COLOR }));
+        }
         let last_packed = vec![Vec::new(); passes.len()];
         let scratch = vec![Vec::new(); passes.len()];
         Ok(Chain { passes, bind_layout, sampler, format, size: (0, 0), targets: Vec::new(), blits: None, plain: None, keep_alpha, frame_drawn: false, binds: Vec::new(), copy_binds: Vec::new(), last_packed, binds_made: 0, uniform_writes: 0, ran: false, skipped: 0, scratch, staged: false, region_terms: None, kept: None, kept_ok: false, kept_made: 0, keep_next: true, shaded_region: false, fill: None })
+    }
+
+    /// One of a wide chain's own passes (`EXT_ENCODE`, `EXT_DECODE`): it reads the texture and has no uniforms.
+    fn ext_pass(device: &wgpu::Device, layout: &wgpu::PipelineLayout, vertex: &wgpu::ShaderModule, src: &'static str, format: wgpu::TextureFormat, write_mask: wgpu::ColorWrites) -> Pass {
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("render_fx wide"), source: wgpu::ShaderSource::Wgsl(Cow::Borrowed(src)) });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("render_fx wide"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState { module: vertex, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask })] }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        // The bind group layout has a uniform slot every pass fills; this one's shader never reads it.
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor { label: Some("render_fx wide uniforms"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        Pass { pipeline, uniforms, layout: None }
     }
 
     /// For a card that cannot view a texture in a second format (`view_formats_supported` false):
@@ -821,7 +886,7 @@ fn copy_pipeline_with(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, for
 #[cfg(not(target_os = "macos"))]
 /// The result of an error scope. On native wgpu it is ready at once; a few polls cover a
 /// backend that answers late, and a scope that never answers counts as no error.
-fn ready<F: std::future::Future<Output = Option<wgpu::Error>>>(device: &wgpu::Device, f: F) -> Option<wgpu::Error> {
+pub(crate) fn ready<F: std::future::Future<Output = Option<wgpu::Error>>>(device: &wgpu::Device, f: F) -> Option<wgpu::Error> {
     use std::task::{Context, Poll, Wake, Waker};
     struct Noop;
     impl Wake for Noop {
@@ -876,5 +941,51 @@ mod upload_tests {
         assert_eq!(upload_range(&span, &next, &held), 0..next.len());
         // The first frame (nothing held) writes it all.
         assert_eq!(upload_range(&span, &next, &[]), 0..next.len());
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod wide_tests {
+    use super::*;
+    use crate::layout::Rect;
+    use crate::render::Renderer;
+    use crate::scene::{Frame, Quad, rgba};
+
+    /// A wide window's chain gives a plugin the values an 8-bit window gives it: the same plugin on
+    /// both draws the same bytes, for a plugin that copies and for one that squares (which a
+    /// linear input would show at once).
+    #[test]
+    fn wide_chain_keeps_plugin_input_in_gamma() {
+        let (device, queue) = crate::render::test_gpu::shared();
+        let (_, adapter, _, _) = crate::render::test_gpu::shared_all();
+        let views = view_formats_supported(&adapter);
+        let frame = Frame {
+            clear: rgba(crate::palette::rgb(90, 30, 160), 1.0),
+            fade: 1.0,
+            quads: vec![
+                Quad { rect: Rect { x: 8.0, y: 4.0, w: 40.0, h: 20.0 }, color: rgba(crate::palette::rgb(200, 40, 10), 1.0) },
+                Quad { rect: Rect { x: 60.0, y: 10.0, w: 50.0, h: 30.0 }, color: rgba(crate::palette::rgb(10, 180, 90), 0.5) },
+            ],
+            ..Default::default()
+        };
+        let (w, h) = (128, 48);
+        let uniforms = crate::render_fx::Uniforms { resolution: [w as f32, h as f32, 1.0], ..Default::default() };
+        let shot = |format: wgpu::TextureFormat, body: &str| {
+            let mut r = Renderer::new(&device, &queue, format, "monospace", 16.0);
+            r.set_view_formats(views);
+            let chain = Chain::new(&device, format, vec![crate::render_fx::compile_glsl(body).unwrap()], false).unwrap();
+            let mut chain = if views { chain } else { chain.without_view_formats(&device) };
+            r.draw_offscreen_fx(&frame, Some((&mut chain, &uniforms)), w, h).unwrap()
+        };
+        for (name, body) in [
+            ("copy", "void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel0, p / iResolution.xy); }"),
+            ("square", "void mainImage(out vec4 c, in vec2 p) { vec4 t = texture(iChannel0, p / iResolution.xy); c = vec4(t.rgb * t.rgb, t.a); }"),
+        ] {
+            let sdr = shot(wgpu::TextureFormat::Bgra8UnormSrgb, body);
+            let wide = shot(wgpu::TextureFormat::Rgba16Float, body);
+            assert_eq!(sdr.len(), wide.len());
+            let worst = sdr.iter().zip(&wide).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap();
+            assert!(worst <= 1, "{name}: a channel is {worst} levels off");
+        }
     }
 }

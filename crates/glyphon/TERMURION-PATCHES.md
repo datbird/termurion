@@ -110,8 +110,8 @@ through `[patch.crates-io]` in Termurion's Cargo.toml. The `examples/`, `benches
 
 11. Row gain, the HDR glyph bit and Display P3 decode and encode (`lib.rs`, `row_render.rs`,
    `viewport.rs`, `text_render.rs`, `shader.wgsl`, `row_shader.wgsl`). `RowUniform` is still 32
-   bytes: its padding is now `gain: f32, flags: u32` (`ROW_P3_ENCODED` is bit 0), set per row by
-   `RowArea::gain` and `RowArea::flags` (gain 1.0 and flags 0 draw exactly as before). They are
+   bytes: its padding is now `gain: f32` and a spare word, set per row by
+   `RowArea::gain` (gain 1.0 draws exactly as before). They are
    not part of the row's key, so a change rewrites only that row's table entry (`RowWrite::Table`),
    never its instances. `Params` is still 16 bytes: its padding is now `headroom: f32, flags: u32`
    (`PARAMS_OUTPUT_P3` is bit 0), set by `Viewport::update_hdr(queue, headroom, output_p3)` (a new
@@ -119,8 +119,7 @@ through `[patch.crates-io]` in Termurion's Cargo.toml. The `examples/`, `benches
    has `GLYPH_META_HDR` (set through `Attrs::metadata`); a mask glyph then gets `GLYPH_HDR`
    (bit 15 of `content_type_with_srgb[0]`, color glyphs never). In both shaders, only when the
    color converts to linear (`ColorMode::Accurate`; the Web mode leaves colors alone): a mask
-   glyph of a `ROW_P3_ENCODED` row goes through the linear Display P3 to linear sRGB matrix, then
-   (with `GLYPH_HDR`) through `boost(rgb, row.gain, params.headroom)`, the twin of `hdr::boost`
+   glyph (with `GLYPH_HDR`) goes through `boost(rgb, row.gain, params.headroom)`, the twin of `hdr::boost`
    in the application; with `PARAMS_OUTPUT_P3` every glyph's final linear color, color glyphs
    included (a flat varying tells `fs_main`), goes through the linear sRGB to linear Display P3
    matrix. The matrices are the rows of `import::p3_to_srgb` and `import::srgb_to_p3`. The plain

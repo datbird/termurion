@@ -36,8 +36,6 @@ pub struct RowArea<'a> {
     /// Termurion patch 11: the brightness multiplier of the row's `GLYPH_HDR` glyphs (1.0 is
     /// none). A change rewrites the row's table entry only, never its instances.
     pub gain: f32,
-    /// Termurion patch 11: `ROW_P3_ENCODED`, as the row table's flags.
-    pub flags: u32,
 }
 
 /// Termurion patch 6: the size of `RowUniform` in `row_shader.wgsl`.
@@ -115,19 +113,19 @@ impl RowDraws {
     }
 }
 
-/// `RowUniform` in `row_shader.wgsl`. Termurion patch 11: the old padding is `gain` and `flags`.
+/// `RowUniform` in `row_shader.wgsl`. Termurion patch 11: the old padding is `gain` and one spare word.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct RowUniform {
     offset: [i32; 2],
     gain: f32,
-    flags: u32,
+    _spare: u32,
     clip: [i32; 4],
 }
 
 impl Default for RowUniform {
     fn default() -> Self {
-        RowUniform { offset: [0; 2], gain: 1.0, flags: 0, clip: [0; 4] }
+        RowUniform { offset: [0; 2], gain: 1.0, _spare: 0, clip: [0; 4] }
     }
 }
 
@@ -414,7 +412,7 @@ impl RowRenderer {
             let uniform = |dy: i32| RowUniform {
                 offset: [0, dy],
                 gain,
-                flags: row.flags,
+                _spare: 0,
                 clip,
             };
             // Termurion patch 8: an entry holds one table entry per frame, so an entry already

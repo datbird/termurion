@@ -290,7 +290,7 @@ fn a_failed_prepare_loses_no_write_on_metal() {
     let window = rect(0.0, 0.0, size.0 as f32, size.1 as f32);
     let row = |text: &str, y: f32, scale: f32| {
         let span = crate::scene::Span { text: text.into(), color: crate::palette::rgb(230, 230, 230), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
-        crate::scene::TextRow { x: 4.0, y, spans: vec![span].into(), clip: window, scale, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 }
+        crate::scene::TextRow { x: 4.0, y, spans: vec![span].into(), clip: window, scale, face: crate::render::DEFAULT_FACE, gain: 1.0 }
     };
     let frame = |rows| Frame { clear: [0.0, 0.0, 0.0, 1.0], fade: 1.0, rows, ..Default::default() };
     let kept = row("a row prepared before the failure", 4.0, 1.0);

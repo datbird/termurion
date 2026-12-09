@@ -483,7 +483,7 @@ mod tests {
         f.quads.push(Quad { rect: Rect { x: at, y: 0.0, w: 3.0, h: 3.0 }, color: [1.0, 0.0, 0.0, 1.0] });
         f.overlay.push(Quad { rect: Rect { x: at, y: 1.0, w: 3.0, h: 3.0 }, color: [0.0, 1.0, 0.0, 1.0] });
         let span = Span { text: format!("chrome {at}"), color: rgb(9, 9, 9), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
-        f.rows.push(TextRow { x: at, y: 0.0, spans: vec![span].into(), clip: RECT, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0, flags: 0 });
+        f.rows.push(TextRow { x: at, y: 0.0, spans: vec![span].into(), clip: RECT, scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0 });
         f.underlines.push(Quad { rect: Rect { x: at, y: 2.0, w: 1.0, h: 1.0 }, color: [0.0, 0.0, 1.0, 1.0] });
     }
 

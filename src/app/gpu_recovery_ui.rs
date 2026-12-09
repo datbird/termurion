@@ -22,6 +22,8 @@ fn after_rebuild(g: &mut Gpu) {
     // The same window: its title is sent once more, which is harmless.
     g.title_sent = Default::default();
     g.scene = Default::default();
+    // The new surface is SDR; the next frame reads the display again.
+    g.hdr = Default::default();
     g.painted_at = 0;
     g.display_hz = super::display_hz_of(&g.window);
 }

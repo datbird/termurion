@@ -41,9 +41,9 @@ var<uniform> params: Params;
 // Termurion patch 6: one entry per row.
 struct RowUniform {
     offset: vec2<i32>,
-    // Termurion patch 11: the boost for this row's GLYPH_HDR glyphs, and bit 0 = ROW_P3_ENCODED.
+    // Termurion patch 11: the boost for this row's GLYPH_HDR glyphs, and one spare word.
     gain: f32,
-    flags: u32,
+    spare: u32,
     // min x, min y, max x, max y: the row's bounds clamped to the viewport.
     clip: vec4<i32>,
 };
@@ -162,7 +162,7 @@ fn vs_row(in_vert: VertexInput) -> VertexOutput {
     // Termurion patch 11: bit 15 of the low half marks a mask glyph for the boost.
     let content_type = in_vert.content_type_with_srgb & 0x7fffu;
     let glyph_hdr = (in_vert.content_type_with_srgb & 0x8000u) != 0u;
-    let srgb = (in_vert.content_type_with_srgb & 0xffff0000u) >> 16u;
+    let srgb = (in_vert.content_type_with_srgb & 0x00ff0000u) >> 16u;
 
     switch srgb {
         case 0u: {
@@ -184,16 +184,13 @@ fn vs_row(in_vert: VertexInput) -> VertexOutput {
         default: {}
     }
 
-    // Termurion patch 11: P3 decode, boost and P3 encode, in linear light only (the Web color
+    // Termurion patch 11: boost and P3 encode, in linear light only (the Web color
     // mode leaves colors alone). With nothing set, no color changes.
     vert_output.out_p3 = 0u;
     if srgb == 1u {
         let to_p3 = (params.flags & 1u) != 0u;
         if content_type == 1u {
             var rgb = vert_output.color.rgb;
-            if (row.flags & 1u) != 0u {
-                rgb = p3_to_srgb(rgb);
-            }
             if glyph_hdr {
                 rgb = boost(rgb, row.gain, params.headroom);
             }

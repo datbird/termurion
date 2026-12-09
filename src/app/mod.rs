@@ -3946,6 +3946,10 @@ impl App {
             prev.last_selected = Some(Instant::now());
         }
         self.active = i;
+        // Another tab's panes may ask for a wide surface, or stop asking.
+        if changed {
+            self.hdr_settings_changed();
+        }
         if !self.mru.cycling() && !self.tab_switcher_active() {
             self.mru.touch(self.tabs[i].id);
         }
@@ -5999,6 +6003,8 @@ impl App {
         self.sync_blur();
         // A pane's alpha may have changed: the border rule reads it.
         self.apply_border_everywhere();
+        // A profile edit may add or drop HDR Text or HDR Cursor.
+        self.hdr_settings_changed();
         self.redraw();
     }
 
@@ -8028,6 +8034,7 @@ impl App {
     }
 
     fn build_frame(&mut self) -> Frame {
+        self.hdr_first_look();
         let scene_build_id = self.gpu.as_ref().map_or(0, |g| g.scene.next_build());
         // Every pane's face is measured before the frame (`pane_cell` only reads).
         self.ensure_faces();
@@ -10018,6 +10025,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::Moved(_) => {
                 self.location_frame_changed();
                 self.refresh_display_hz();
+                self.hdr_screen_moved();
                 self.tmux_save_all_windows();
                 // A move may start a drag's modal loop, where `about_to_wait` stops. Count this
                 // window as painted now, so its next paint parses unless `about_to_wait` runs first.
@@ -10064,6 +10072,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::ScaleFactorChanged { mut inner_size_writer, .. } => {
                 self.refresh_display_hz();
+                self.reevaluate_hdr();
                 // winit is about to size the window for a title bar the caption subclass removes:
                 // the size it sets is corrected here, before it does (`crate::platform::caption::dpi_size`).
                 if let Some(size) = self.hwnd().and_then(crate::platform::caption::dpi_size) {
@@ -10747,6 +10756,10 @@ impl App {
             self.ql_hover_deactivated();
         }
         self.apply_focus(step, f, id);
+        // The display may have changed under a window that was in the background (HDR switched on).
+        if f {
+            self.reevaluate_hdr();
+        }
         // The window in front hands its menu bar to the screen (macOS keeps one bar; elsewhere a no-op).
         if f && let Some(bar) = &self.menu_bar {
             crate::platform::chrome::bar_focused(&bar.menu);

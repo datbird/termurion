@@ -22,6 +22,9 @@ pub(super) struct BarUi {
     ctx: egui::Context,
     #[cfg(not(target_os = "macos"))]
     renderer: Option<egui_wgpu::Renderer>,
+    /// The format `renderer` draws in; a window that goes wide draws the bar in another.
+    #[cfg(not(target_os = "macos"))]
+    renderer_format: Option<wgpu::TextureFormat>,
     #[cfg(not(target_os = "macos"))]
     dark: Option<bool>,
     /// A pop-up asked for, drawn by the next frame that gets to the surface.
@@ -45,6 +48,8 @@ impl Default for BarUi {
             ctx,
             #[cfg(not(target_os = "macos"))]
             renderer: None,
+            #[cfg(not(target_os = "macos"))]
+            renderer_format: None,
             #[cfg(not(target_os = "macos"))]
             dark: None,
             pending: None,
@@ -94,6 +99,19 @@ impl BarUi {
         self.cached_jobs.clear();
     }
 
+    /// The window's surface changed format (it went wide or came back): the renderer and the
+    /// egui context start over, so the new renderer is sent every texture again.
+    #[cfg(not(target_os = "macos"))]
+    fn remake_for_format(&mut self) {
+        self.renderer = None;
+        self.renderer_format = None;
+        self.ctx = egui::Context::default();
+        crate::egui_host::install_menu_fonts(&self.ctx);
+        self.dark = None;
+        self.pending_free.clear();
+        self.clear_cache();
+    }
+
     /// A menu scrolls under a resting pointer: the window asks for the next frame.
     pub(super) fn animating(&self) -> bool {
         self.overlay.animating()
@@ -119,6 +137,9 @@ impl BarUi {
         bar: Option<&muda::Menu>,
         bar_id: Option<u64>,
     ) -> (Option<String>, Vec<wgpu::CommandBuffer>) {
+        if self.renderer_format.is_some_and(|f| f != format) {
+            self.remake_for_format();
+        }
         let key = (!self.busy())
             .then_some(bar_id)
             .flatten()
@@ -143,6 +164,7 @@ impl BarUi {
             self.cached_key = None;
             return (chosen, Vec::new());
         };
+        self.renderer_format = Some(format);
         let renderer = self.renderer.get_or_insert_with(|| egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default()));
         let jobs = self.ctx.tessellate(std::mem::take(&mut out.shapes), out.pixels_per_point);
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [size.0, size.1], pixels_per_point: out.pixels_per_point };

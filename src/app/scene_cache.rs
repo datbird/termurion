@@ -357,7 +357,7 @@ mod tests {
         assert!(body.contains("let bar_dark = bar_draws && self.dark()"));
         // The sRGB view is made only when something reads it.
         let window = include_str!("../gpu_window.rs");
-        assert!(window.contains("(!fx_raw || bar_draws).then("));
+        assert!(window.contains("(!fx_raw || bar_in_pass).then("));
         // The acquire comes before the draw, inside the window object.
         assert!(window.find("get_current_texture()").unwrap() < window.find("self.renderer.draw_with_into(").unwrap());
         for input in ["same_scene", "shown", "bar_busy", "alpha_changed", "frame.fade"] {

@@ -11,11 +11,14 @@ use crate::hdr::{self, DisplayCaps, FrameHdr, PaneHdr, SurfaceMode};
 pub(super) struct HdrWin {
     pub(super) mode: SurfaceMode,
     pub(super) caps: DisplayCaps,
+    /// The display was read once (the first frame does it), so a moved window can tell a new screen.
+    looked: bool,
+    monitor: Option<winit::monitor::MonitorHandle>,
 }
 
 impl Default for HdrWin {
     fn default() -> HdrWin {
-        HdrWin { mode: SurfaceMode::Sdr, caps: DisplayCaps::default() }
+        HdrWin { mode: SurfaceMode::Sdr, caps: DisplayCaps::default(), looked: false, monitor: None }
     }
 }
 
@@ -79,6 +82,45 @@ impl App {
         }
         let Some(profile) = self.panes.get(&id).and_then(|p| self.store.get(&p.profile)) else { return PaneHdr::default() };
         pane_hdr(profile, self.dark(), headroom)
+    }
+
+    /// Reads what the window's display can do and puts the surface in the mode the front tab asks
+    /// for (`hdr::pick_mode`). The window makes the surface change; this tells the frame about it.
+    /// Events only: a move to another screen, a scale or focus change, a tab or setting change.
+    pub(super) fn reevaluate_hdr(&mut self) {
+        let wants = self.wants_hdr();
+        let Some(g) = self.gpu.as_mut() else { return };
+        g.hdr.looked = true;
+        g.hdr.monitor = g.window.current_monitor();
+        let report = g.win.reevaluate_hdr(wants);
+        if let Some(e) = &report.error {
+            crate::host_base::log(&format!("renderer: no wide surface: {e}"));
+        }
+        self.on_display_caps(report.caps);
+        self.on_surface_mode(report.mode);
+    }
+
+    /// A tab or setting changed: the display is read again only when the front tab's want no
+    /// longer matches the surface (a pane gained or lost HDR Text or HDR Cursor).
+    pub(super) fn hdr_settings_changed(&mut self) {
+        let wide = self.surface_mode() != SurfaceMode::Sdr;
+        if self.wants_hdr() != wide {
+            self.reevaluate_hdr();
+        }
+    }
+
+    /// The window was moved: only a move onto another screen reads the display again.
+    pub(super) fn hdr_screen_moved(&mut self) {
+        if self.gpu.as_ref().is_some_and(|g| g.hdr.monitor != g.window.current_monitor()) {
+            self.reevaluate_hdr();
+        }
+    }
+
+    /// The first frame of a window (or of one whose GPU was made again) reads its display once.
+    pub(super) fn hdr_first_look(&mut self) {
+        if self.gpu.as_ref().is_some_and(|g| !g.hdr.looked) {
+            self.reevaluate_hdr();
+        }
     }
 
     /// The window's surface changed mode (the backend made it Wide or SDR): the kept frame is stale.

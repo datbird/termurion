@@ -141,9 +141,6 @@ pub const GLYPH_HDR: u16 = 0x8000;
 /// Termurion patch 11: `LayoutGlyph::metadata` bit a caller sets (`Attrs::metadata`) to ask for
 /// `GLYPH_HDR` on the glyph's instance.
 pub const GLYPH_META_HDR: usize = 1;
-/// Termurion patch 11: `RowArea::flags` bit 0. The row's glyph colors are Display P3 encoded, so
-/// the shader decodes them to linear sRGB (outside 0 to 1 for wide colors) before the boost.
-pub const ROW_P3_ENCODED: u32 = 1;
 /// Termurion patch 11: `Params` flags bit 0. The target is read as Display P3, so every glyph's
 /// final linear color goes through the linear sRGB to linear Display P3 matrix.
 pub const PARAMS_OUTPUT_P3: u32 = 1;

@@ -12,6 +12,7 @@ use std::time::Instant;
 use winit::window::Window;
 
 use crate::gpu_shared::GpuShared;
+use crate::hdr::{self, DisplayCaps, SurfaceMode};
 use crate::render::Renderer;
 use crate::render_fx::{Compiled, FrameRegion, RegionTerms, Uniforms};
 #[cfg(not(target_os = "macos"))]
@@ -129,6 +130,76 @@ pub enum WindowGpu {
     Metal(crate::metal_backend::MetalWindow),
 }
 
+/// What re-reading a window's display found and what the surface is now (`WindowGpu::reevaluate_hdr`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HdrReport {
+    pub caps: DisplayCaps,
+    pub mode: SurfaceMode,
+    /// Why the wide surface was refused (the window stays SDR).
+    pub error: Option<String>,
+}
+
+#[cfg(not(target_os = "macos"))]
+/// Copies a texture to the surface scaled by `scale.x`: SDR white in the surface's units.
+const PRESENT: &str = "
+@group(0) @binding(0) var src: texture_2d<f32>;
+@group(0) @binding(1) var<uniform> scale: vec4<f32>;
+@fragment
+fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    let c = textureLoad(src, vec2<i32>(p.xy), 0);
+    return vec4<f32>(c.rgb * scale.x, c.a);
+}
+";
+
+#[cfg(not(target_os = "macos"))]
+/// The overlay's 8-bit sRGB texture, read as linear and premultiplied, for the blend over the frame.
+const OVERLAY_OVER: &str = "
+@group(0) @binding(0) var src: texture_2d<f32>;
+@fragment
+fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
+    return textureLoad(src, vec2<i32>(p.xy), 0);
+}
+";
+
+#[cfg(not(target_os = "macos"))]
+/// A texture, its view and the bind group a copy pass reads it with, at one size.
+struct Sheet {
+    texture: wgpu::Texture,
+    view: wgpu::TextureView,
+    bind: wgpu::BindGroup,
+    size: (u32, u32),
+}
+
+#[cfg(not(target_os = "macos"))]
+/// Windows scRGB puts SDR white at the display's SDR white level, not at 1.0: the frame is drawn
+/// into `scene` and one pass scales it into the surface.
+struct Present {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    scale: wgpu::Buffer,
+    scene: Option<Sheet>,
+}
+
+#[cfg(not(target_os = "macos"))]
+/// The in-window overlay (egui) cannot draw on a float target: it draws into an 8-bit sRGB
+/// texture of its own, and this blends that over the frame in linear space.
+struct OverlayOver {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sheet: Option<Sheet>,
+}
+
+#[cfg(not(target_os = "macos"))]
+/// The state of a window whose surface is wide (`WgpuWindow::set_surface_mode`).
+struct Wide {
+    headroom: f32,
+    sdr_scale: f32,
+    /// The surface configuration before it went wide: the way back.
+    sdr: wgpu::SurfaceConfiguration,
+    present: Option<Present>,
+    overlay: Option<OverlayOver>,
+}
+
 #[cfg(not(target_os = "macos"))]
 /// The wgpu backend of one window.
 pub struct WgpuWindow {
@@ -151,9 +222,18 @@ pub struct WgpuWindow {
     /// Draw and present times are measured (Copy Performance Stats' draw timing).
     timing: bool,
     window: Option<Arc<Window>>,
+    /// Set while the surface is wide (Rgba16Float scRGB).
+    wide: Option<Wide>,
+    /// A wide frame goes through the SDR-white scaling pass (Windows).
+    scale_present: bool,
+    /// The display's answer a wide surface was refused for: asked for again only when it changes.
+    wide_refused: Option<DisplayCaps>,
     /// A test window draws into a texture of its own in place of a surface's.
     #[cfg(test)]
     offscreen: Option<wgpu::Texture>,
+    /// What a test says the display can do.
+    #[cfg(test)]
+    caps_override: Option<DisplayCaps>,
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -222,8 +302,13 @@ impl WgpuWindow {
             acquire: Acquire::default(),
             timing: false,
             window,
+            wide: None,
+            scale_present: crate::platform::IS_WINDOWS,
+            wide_refused: None,
             #[cfg(test)]
             offscreen: None,
+            #[cfg(test)]
+            caps_override: None,
         }
     }
 
@@ -332,13 +417,22 @@ impl WgpuWindow {
     /// submit, and presents it.
     fn draw_into(&mut self, target: Target, frame: &Frame, fx: Option<FxFrame<'_>>, mut overlay: Option<OverlayDraw<'_>>) -> Result<Drawn, RenderError> {
         let wd_draw = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::RenderDraw);
-        let texture = target.texture();
         let (w, h) = (self.config.width, self.config.height);
+        let wide = self.wide.is_some();
+        if wide {
+            self.make_wide_sheets(overlay.is_some());
+        }
+        // The frame draws into the surface's texture, or on a wide window that scales into the
+        // surface, into the scene texture first.
+        let scene_tex = self.wide.as_ref().and_then(|x| x.present.as_ref()).and_then(|p| p.scene.as_ref()).map(|s| &s.texture);
+        let texture = scene_tex.unwrap_or_else(|| target.texture());
         let fx = fx.filter(|_| self.chain.is_some());
         let bar_draws = overlay.is_some();
+        // A wide window's overlay has a target of its own: it is blended over the frame afterwards.
+        let bar_in_pass = bar_draws && !wide;
         // An effect chain that writes the raw view never reads the sRGB one, unless the bar draws on it.
         let fx_raw = fx.is_some() && self.wants_raw_out();
-        let view = (!fx_raw || bar_draws).then(|| texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let view = (!fx_raw || bar_in_pass).then(|| texture.create_view(&wgpu::TextureViewDescriptor::default()));
         // The non-sRGB view a fade needs on an sRGB target; no fade, no view.
         let raw = self.config.view_formats.first().filter(|_| frame.fade < 1.0).map(|f| texture.create_view(&wgpu::TextureViewDescriptor { format: Some(*f), ..Default::default() }));
         let copy_dst = self.config.usage.contains(wgpu::TextureUsages::COPY_DST);
@@ -346,7 +440,7 @@ impl WgpuWindow {
         let on = self.on().clone();
         let mut encoder = on.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         let (bar, bar_extra) = match overlay.as_deref_mut() {
-            Some(ov) => ov.prepare(&on.device, &on.queue, &mut encoder, self.config.format, (w, h)),
+            Some(ov) => ov.prepare(&on.device, &on.queue, &mut encoder, if wide { wgpu::TextureFormat::Rgba8UnormSrgb } else { self.config.format }, (w, h)),
             None => (None, Vec::new()),
         };
         let (kept, ran_overlay) = match (fx, self.chain.as_mut()) {
@@ -365,7 +459,7 @@ impl WgpuWindow {
                         ov.render(rp, (w, h));
                     }
                 };
-                let after = (!wants_raw && bar_draws).then_some(&mut draw_bar as &mut dyn FnMut(&mut wgpu::RenderPass<'static>));
+                let after = (!wants_raw && bar_in_pass).then_some(&mut draw_bar as &mut dyn FnMut(&mut wgpu::RenderPass<'static>));
                 match self.renderer.draw_fx_into(frame, chain, fx.uniforms, &out, out_tex, w, h, fx.same_scene, fx.region, &mut encoder, after) {
                     Ok(ran) => (Ok(()), ran),
                     Err(e) => (Err(e), false),
@@ -377,7 +471,7 @@ impl WgpuWindow {
                         ov.render(rp, (w, h));
                     }
                 };
-                let after = bar_draws.then_some(&mut draw_bar as &mut dyn FnMut(&mut wgpu::RenderPass<'static>));
+                let after = bar_in_pass.then_some(&mut draw_bar as &mut dyn FnMut(&mut wgpu::RenderPass<'static>));
                 match self.renderer.draw_with_into(frame, view.as_ref().expect("made without effects"), raw.as_ref(), w, h, &mut encoder, after) {
                     Ok(ran) => (Ok(()), ran),
                     Err(e) => (Err(e), false),
@@ -386,6 +480,7 @@ impl WgpuWindow {
         };
         if kept.is_ok()
             && !ran_overlay
+            && bar_in_pass
             && let Some(ov) = overlay.as_deref()
         {
             let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -398,6 +493,35 @@ impl WgpuWindow {
             });
             let mut pass = pass.forget_lifetime();
             ov.render(&mut pass, (w, h));
+        }
+        if kept.is_ok()
+            && let Some(x) = self.wide.as_ref()
+        {
+            if let (Some(over), Some(ov)) = (x.overlay.as_ref().and_then(|o| o.sheet.as_ref().map(|s| (o, s))), overlay.as_deref()) {
+                let (o, sheet) = over;
+                // The overlay in its own texture, cleared clear, then blended over the frame.
+                {
+                    let pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("menu bar"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: &sheet.view, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT), store: wgpu::StoreOp::Store } })],
+                        depth_stencil_attachment: None,
+                        timestamp_writes: None,
+                        occlusion_query_set: None,
+                        multiview_mask: None,
+                    });
+                    let mut pass = pass.forget_lifetime();
+                    ov.render(&mut pass, (w, h));
+                }
+                let dst = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                Self::fullscreen(&mut encoder, "menu bar over", &o.pipeline, &sheet.bind, &dst, wgpu::LoadOp::Load);
+            }
+            if let Some(p) = &x.present {
+                // The scene, scaled to SDR white, into the surface.
+                if let Some(scene) = &p.scene {
+                    let dst = target.texture().create_view(&wgpu::TextureViewDescriptor::default());
+                    Self::fullscreen(&mut encoder, "present", &p.pipeline, &scene.bind, &dst, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+                }
+            }
         }
         if kept.is_ok() {
             self.renderer.submit_uploads(bar_extra.into_iter().chain(Some(encoder.finish())));
@@ -443,15 +567,7 @@ impl WgpuWindow {
         self.effect = None;
         self.capture_chain = None;
         let Some(shaders) = compiled else { return Ok(()) };
-        let format = self.config.format;
-        // The passes write the window through its non-sRGB view, so the surface must offer one.
-        // A card with no second view (OpenGL) gets copy passes instead (`without_view_formats`).
-        let views = render_fx_gpu::view_formats_supported(&self.on().adapter);
-        let raw = render_fx_gpu::raw_format(format);
-        if views && raw != format && !self.config.view_formats.contains(&raw) {
-            self.config.view_formats.push(raw);
-            self.configure();
-        }
+        self.ensure_raw_view();
         if shaders.is_empty() {
             return Ok(());
         }
@@ -460,8 +576,262 @@ impl WgpuWindow {
         Ok(())
     }
 
+    /// The passes write the window through its non-sRGB view, so the surface must offer one.
+    /// A card with no second view (OpenGL) gets copy passes instead (`without_view_formats`); a
+    /// format with no sRGB twin (the wide surface) needs none.
+    fn ensure_raw_view(&mut self) {
+        let views = render_fx_gpu::view_formats_supported(&self.on().adapter);
+        let format = self.config.format;
+        let raw = render_fx_gpu::raw_format(format);
+        if views && raw != format && !self.config.view_formats.contains(&raw) {
+            self.config.view_formats.push(raw);
+            self.configure();
+        }
+    }
+
     fn keeps_alpha(&self) -> bool {
         self.config.alpha_mode == wgpu::CompositeAlphaMode::PreMultiplied
+    }
+
+    /// What the display behind the window can do now. Asked on events (a move, a focus, a setting),
+    /// never per frame.
+    pub fn display_caps(&self) -> DisplayCaps {
+        #[cfg(test)]
+        if let Some(c) = self.caps_override {
+            return c;
+        }
+        let Some(surface) = &self.surface else { return DisplayCaps::default() };
+        let on = self.on();
+        let caps = surface.get_capabilities(&on.adapter);
+        let wide_format = caps.color_spaces(wgpu::TextureFormat::Rgba16Float).contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR);
+        let info = surface.display_hdr_info(&on.adapter);
+        // Linux has no headroom query: a wide surface there assumes a fixed one.
+        let headroom = info.tone_map_headroom().or((!crate::platform::IS_WINDOWS && wide_format).then_some(hdr::LINUX_ASSUMED_HEADROOM));
+        let wide_gamut = if crate::platform::IS_WINDOWS { info.coarse.and_then(|c| c.gamut).is_some_and(|g| g != wgpu::DisplayGamut::Srgb) } else { wide_format };
+        let sdr_white_nits = if crate::platform::IS_WINDOWS { info.luminance.and_then(|l| l.sdr_white_nits) } else { None };
+        DisplayCaps { wide_format, headroom, wide_gamut, sdr_white_nits }
+    }
+
+    /// The mode the surface is configured in now.
+    pub fn surface_mode(&self) -> SurfaceMode {
+        self.wide.as_ref().map_or(SurfaceMode::Sdr, |w| SurfaceMode::Wide { headroom: w.headroom, sdr_scale: w.sdr_scale })
+    }
+
+    /// Reads what the display can do and moves the surface to the mode `wants_hdr` asks for.
+    fn reevaluate(&mut self, wants_hdr: bool) -> HdrReport {
+        let caps = self.display_caps();
+        let mut want = hdr::pick_mode(wants_hdr, caps);
+        // A surface the card refused is not asked for again until the display says something else.
+        if self.wide_refused.is_some_and(|c| c != caps) {
+            self.wide_refused = None;
+        }
+        if want != SurfaceMode::Sdr && self.wide_refused.is_some() {
+            want = SurfaceMode::Sdr;
+        }
+        let error = self.set_surface_mode(want).err();
+        if error.is_some() {
+            self.wide_refused = Some(caps);
+        }
+        HdrReport { caps, mode: self.surface_mode(), error }
+    }
+
+    /// Configures the surface for `mode`. SDR is exactly the configuration the window opened with.
+    /// Wide is `Rgba16Float` in linear scRGB; the renderer's pipelines are made again for it, and on
+    /// Windows the frame goes through one pass that scales it to the display's SDR white. When the
+    /// card refuses it the window is SDR again and the reason comes back.
+    pub fn set_surface_mode(&mut self, mode: SurfaceMode) -> Result<(), String> {
+        match (mode, self.wide.is_some()) {
+            (SurfaceMode::Sdr, false) => Ok(()),
+            (SurfaceMode::Sdr, true) => {
+                self.leave_wide();
+                Ok(())
+            }
+            (SurfaceMode::Wide { headroom, sdr_scale }, true) => {
+                let on = self.on().clone();
+                if let Some(w) = self.wide.as_mut() {
+                    (w.headroom, w.sdr_scale) = (headroom, sdr_scale);
+                    if let Some(p) = &w.present {
+                        on.queue.write_buffer(&p.scale, 0, bytemuck::cast_slice(&[sdr_scale, 0.0, 0.0, 0.0]));
+                    }
+                }
+                Ok(())
+            }
+            (SurfaceMode::Wide { headroom, sdr_scale }, false) => self.enter_wide(headroom, sdr_scale).inspect_err(|_| self.leave_wide()),
+        }
+    }
+
+    fn enter_wide(&mut self, headroom: f32, sdr_scale: f32) -> Result<(), String> {
+        let on = self.on().clone();
+        let mut wide_config = self.config.clone();
+        wide_config.format = wgpu::TextureFormat::Rgba16Float;
+        wide_config.color_space = wgpu::SurfaceColorSpace::ExtendedSrgbLinear;
+        wide_config.view_formats = vec![];
+        if let Some(surface) = &self.surface {
+            let caps = surface.get_capabilities(&on.adapter);
+            if !caps.color_spaces(wide_config.format).contains(wgpu::SurfaceColorSpaces::EXTENDED_SRGB_LINEAR) {
+                return Err("the surface has no scRGB format".to_string());
+            }
+            if !caps.alpha_modes.contains(&wide_config.alpha_mode) {
+                wide_config.alpha_mode = crate::transparency::pick_alpha_mode(&caps.alpha_modes, false);
+            }
+            let scope = on.device.push_error_scope(wgpu::ErrorFilter::Validation);
+            {
+                let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
+                surface.configure(&on.device, &wide_config);
+            }
+            if let Some(e) = render_fx_gpu::ready(&on.device, scope.pop()) {
+                self.configure();
+                return Err(format!("the surface refused scRGB: {e}"));
+            }
+        }
+        let present = self.scale_present.then(|| self.make_present(&on.device, &on.queue, sdr_scale));
+        let sdr = std::mem::replace(&mut self.config, wide_config);
+        self.wide = Some(Wide { headroom, sdr_scale, sdr, present, overlay: None });
+        self.renderer.rebuild_gpu(&on.device, &on.queue, wgpu::TextureFormat::Rgba16Float);
+        self.remake_chain()
+    }
+
+    /// The way back to the configuration the window had before it went wide. A no-op when it is not.
+    fn leave_wide(&mut self) {
+        let Some(w) = self.wide.take() else { return };
+        let on = self.on().clone();
+        let mut config = w.sdr;
+        // Size and see-through mode may have changed while wide.
+        (config.width, config.height, config.alpha_mode) = (self.config.width, self.config.height, self.config.alpha_mode);
+        self.config = config;
+        self.configure();
+        self.renderer.rebuild_gpu(&on.device, &on.queue, self.config.format);
+        // An effect set while wide needs the raw view the opening configuration did not ask for.
+        if self.effect.is_some() {
+            self.ensure_raw_view();
+        }
+        if let Err(e) = self.remake_chain() {
+            self.chain = None;
+            crate::host_base::log(&format!("renderer: the effects were dropped leaving the wide surface: {e}"));
+        }
+    }
+
+    /// The effect chain made again for the surface's format.
+    fn remake_chain(&mut self) -> Result<(), String> {
+        self.chain = None;
+        self.capture_chain = None;
+        let Some((shaders, terms)) = self.effect.clone() else { return Ok(()) };
+        self.chain = Some(self.make_chain(shaders, terms)?);
+        Ok(())
+    }
+
+    fn make_present(&self, device: &wgpu::Device, queue: &wgpu::Queue, sdr_scale: f32) -> Present {
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("present"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline = Self::copy_pipeline(device, &layout, PRESENT, wgpu::TextureFormat::Rgba16Float, None);
+        let scale = device.create_buffer(&wgpu::BufferDescriptor { label: Some("present scale"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        queue.write_buffer(&scale, 0, bytemuck::cast_slice(&[sdr_scale, 0.0, 0.0, 0.0]));
+        Present { pipeline, layout, scale, scene: None }
+    }
+
+    /// A full-screen copy pipeline writing `format` from the one texture (and uniform) `layout` names.
+    fn copy_pipeline(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, src: &'static str, format: wgpu::TextureFormat, blend: Option<wgpu::BlendState>) -> wgpu::RenderPipeline {
+        let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("wide copy"), bind_group_layouts: &[Some(layout)], ..Default::default() });
+        let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wide copy vertex"), source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(render_fx_gpu::VERTEX)) });
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("wide copy"), source: wgpu::ShaderSource::Wgsl(std::borrow::Cow::Borrowed(src)) });
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("wide copy"),
+            layout: Some(&pl),
+            vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &module, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend, write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        })
+    }
+
+    /// A texture of the window's size with the view and bind group a copy pass reads it with.
+    fn sheet(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, format: wgpu::TextureFormat, (w, h): (u32, u32), uniform: Option<&wgpu::Buffer>) -> Sheet {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("wide sheet"),
+            size: wgpu::Extent3d { width: w.max(1), height: h.max(1), depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut entries = vec![wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) }];
+        if let Some(u) = uniform {
+            entries.push(wgpu::BindGroupEntry { binding: 1, resource: u.as_entire_binding() });
+        }
+        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("wide sheet"), layout, entries: &entries });
+        Sheet { texture, view, bind, size: (w, h) }
+    }
+
+    /// Makes the textures a wide frame needs at the window's size: the scene texture (Windows) and,
+    /// for a frame with an overlay, the overlay's texture. Both are dropped with the wide mode, and the
+    /// overlay's when no overlay draws.
+    fn make_wide_sheets(&mut self, overlay: bool) {
+        let size = (self.config.width, self.config.height);
+        let device = self.on().device.clone();
+        let Some(wide) = self.wide.as_mut() else { return };
+        if let Some(p) = wide.present.as_mut()
+            && p.scene.as_ref().map(|s| s.size) != Some(size)
+        {
+            p.scene = Some(Self::sheet(&device, &p.layout, wgpu::TextureFormat::Rgba16Float, size, Some(&p.scale)));
+        }
+        if !overlay {
+            wide.overlay = None;
+            return;
+        }
+        let over = wide.overlay.get_or_insert_with(|| {
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("menu bar over"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture { sample_type: wgpu::TextureSampleType::Float { filterable: false }, view_dimension: wgpu::TextureViewDimension::D2, multisampled: false },
+                    count: None,
+                }],
+            });
+            // Premultiplied: the overlay's color plus what it leaves of the frame.
+            let over = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::One, dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha, operation: wgpu::BlendOperation::Add };
+            let pipeline = Self::copy_pipeline(&device, &layout, OVERLAY_OVER, wgpu::TextureFormat::Rgba16Float, Some(wgpu::BlendState { color: over, alpha: over }));
+            OverlayOver { pipeline, layout, sheet: None }
+        });
+        if over.sheet.as_ref().map(|s| s.size) != Some(size) {
+            over.sheet = Some(Self::sheet(&device, &over.layout, wgpu::TextureFormat::Rgba8UnormSrgb, size, None));
+        }
+    }
+
+    /// One full-screen pass of `pipeline` over `bind` into `dst`.
+    fn fullscreen(encoder: &mut wgpu::CommandEncoder, label: &'static str, pipeline: &wgpu::RenderPipeline, bind: &wgpu::BindGroup, dst: &wgpu::TextureView, load: wgpu::LoadOp<wgpu::Color>) {
+        let mut rp = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment { view: dst, depth_slice: None, resolve_target: None, ops: wgpu::Operations { load, store: wgpu::StoreOp::Store } })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        rp.set_pipeline(pipeline);
+        rp.set_bind_group(0, bind, &[]);
+        rp.draw(0..3, 0..1);
     }
 
     fn rebuild(&mut self, shared: &GpuShared, alpha: Option<&GpuShared>) -> Result<(), String> {
@@ -483,7 +853,10 @@ impl WgpuWindow {
         let alpha_mode = if caps.alpha_modes.contains(&old.alpha_mode) { old.alpha_mode } else { crate::transparency::pick_alpha_mode(&caps.alpha_modes, false) };
         let view_formats = if target.is_some() && format.is_srgb() && render_fx_gpu::view_formats_supported(&on.adapter) { vec![format.remove_srgb_suffix()] } else { vec![] };
         let usage = wgpu::TextureUsages::RENDER_ATTACHMENT | (caps.usages & wgpu::TextureUsages::COPY_DST);
-        self.config = wgpu::SurfaceConfiguration { usage, format, alpha_mode, view_formats, ..self.config.clone() };
+        // A new surface starts SDR: the wide state goes, and the display is asked again.
+        self.wide = None;
+        self.wide_refused = None;
+        self.config = wgpu::SurfaceConfiguration { usage, format, alpha_mode, view_formats, color_space: wgpu::SurfaceColorSpace::Auto, ..self.config.clone() };
         let _wd = crate::ui_watchdog::PhaseGuard::enter(crate::ui_watchdog::Phase::SurfaceConfigure);
         surface.configure(&on.device, &self.config);
         drop(_wd);
@@ -695,6 +1068,41 @@ impl WindowGpu {
         }
     }
 
+    /// What the display behind the window can do now.
+    pub fn display_caps(&self) -> DisplayCaps {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            WindowGpu::Wgpu(w) => w.display_caps(),
+            // Task 5 of Wave F: the Metal layer's EDR numbers.
+            #[cfg(target_os = "macos")]
+            WindowGpu::Metal(_) => DisplayCaps::default(),
+        }
+    }
+
+    /// The mode the surface is in now.
+    pub fn surface_mode(&self) -> SurfaceMode {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            WindowGpu::Wgpu(w) => w.surface_mode(),
+            #[cfg(target_os = "macos")]
+            WindowGpu::Metal(_) => SurfaceMode::Sdr,
+        }
+    }
+
+    /// Reads the display again and puts the surface in the mode `wants_hdr` and the display allow.
+    /// Called on events (a move to another screen, a scale or focus change, a setting), never per
+    /// frame: a mode change reconfigures the surface. The caller invalidates what it kept when
+    /// the report differs from what it knew.
+    #[cfg_attr(target_os = "macos", allow(unused_variables))]
+    pub fn reevaluate_hdr(&mut self, wants_hdr: bool) -> HdrReport {
+        match self {
+            #[cfg(not(target_os = "macos"))]
+            WindowGpu::Wgpu(w) => w.reevaluate(wants_hdr),
+            #[cfg(target_os = "macos")]
+            WindowGpu::Metal(_) => HdrReport { caps: DisplayCaps::default(), mode: SurfaceMode::Sdr, error: None },
+        }
+    }
+
     /// Measures the draw and the present of the frames to come (`Drawn::draw`, `Drawn::present`).
     pub fn set_timing(&mut self, on: bool) {
         match self {
@@ -841,30 +1249,49 @@ pub(crate) mod tests {
     }
 
     #[cfg(not(target_os = "macos"))]
-    /// A texture's pixels as RGBA, row by row (BGRA targets swapped), as `draw_offscreen` reads them.
-    pub(crate) fn read_back(on: &GpuHandles, tex: &wgpu::Texture) -> Vec<u8> {
+    /// A texture's texels as the card stores them, row by row with no padding.
+    fn read_texels(on: &GpuHandles, tex: &wgpu::Texture) -> (Vec<u8>, usize) {
         let (w, h) = (tex.width(), tex.height());
-        let row = w * 4;
+        let bpp = if tex.format() == wgpu::TextureFormat::Rgba16Float { 8 } else { 4 };
+        let row = w as usize * bpp;
         let padded = row.div_ceil(256) * 256;
-        let buf = on.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (padded * h) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
+        let buf = on.device.create_buffer(&wgpu::BufferDescriptor { label: None, size: (padded * h as usize) as u64, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false });
         let mut enc = on.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         enc.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) } },
+            wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded as u32), rows_per_image: Some(h) } },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
         );
         on.queue.submit(Some(enc.finish()));
         buf.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
         on.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
         let data = buf.slice(..).get_mapped_range().unwrap().to_vec();
-        let bgra = matches!(tex.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
-        let mut out = Vec::with_capacity((row * h) as usize);
+        let mut out = Vec::with_capacity(row * h as usize);
         for y in 0..h as usize {
-            for p in data[y * padded as usize..y * padded as usize + row as usize].as_chunks::<4>().0 {
-                out.extend_from_slice(&if bgra { [p[2], p[1], p[0], p[3]] } else { *p });
-            }
+            out.extend_from_slice(&data[y * padded..y * padded + row]);
         }
-        out
+        (out, bpp)
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// A texture's pixels as 8-bit RGBA, row by row (BGRA targets swapped), as `draw_offscreen` reads
+    /// them; a wide target comes back as the sRGB bytes a screenshot holds.
+    pub(crate) fn read_back(on: &GpuHandles, tex: &wgpu::Texture) -> Vec<u8> {
+        let (data, bpp) = read_texels(on, tex);
+        if bpp == 8 {
+            return data.as_chunks::<8>().0.iter().flat_map(|t| crate::render::wide_texel_to_srgb8(*t)).collect();
+        }
+        let bgra = matches!(tex.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb);
+        data.as_chunks::<4>().0.iter().flat_map(|p| if bgra { [p[2], p[1], p[0], p[3]] } else { *p }).collect()
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// A wide texture's pixels as floats (linear scRGB), row by row.
+    fn read_floats(on: &GpuHandles, tex: &wgpu::Texture) -> Vec<[f32; 4]> {
+        let (data, bpp) = read_texels(on, tex);
+        assert_eq!(bpp, 8, "a half-float texture");
+        let half = |t: &[u8; 8], i: usize| crate::render::half_to_f32(u16::from_le_bytes([t[i * 2], t[i * 2 + 1]]));
+        data.as_chunks::<8>().0.iter().map(|t| [half(t, 0), half(t, 1), half(t, 2), half(t, 3)]).collect()
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -880,6 +1307,16 @@ pub(crate) mod tests {
     #[cfg(not(target_os = "macos"))]
     /// The wgpu window inside (these tests make only wgpu ones).
     fn wgpu_of(win: &WindowGpu) -> &WgpuWindow {
+        match win {
+            #[cfg(not(target_os = "macos"))]
+            WindowGpu::Wgpu(w) => w,
+            #[cfg(target_os = "macos")]
+            WindowGpu::Metal(_) => panic!("a wgpu window"),
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn wgpu_mut(win: &mut WindowGpu) -> &mut WgpuWindow {
         match win {
             #[cfg(not(target_os = "macos"))]
             WindowGpu::Wgpu(w) => w,
@@ -998,6 +1435,180 @@ pub(crate) mod tests {
         let mut win = WindowGpu::Wgpu(w);
         assert_eq!(win.render(&frame(40, 20), None, None).unwrap_err(), RenderError::Skip);
         assert!(win.last_acquire().dropped);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn wide_caps(headroom: f32) -> DisplayCaps {
+        DisplayCaps { wide_format: true, headroom: Some(headroom), wide_gamut: true, sdr_white_nits: None }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    const WIDE: SurfaceMode = SurfaceMode::Wide { headroom: 4.0, sdr_scale: 1.0 };
+
+    #[cfg(not(target_os = "macos"))]
+    fn assert_within(name: &str, got: &[u8], want: &[u8], tolerance: i32) {
+        assert_eq!(got.len(), want.len(), "{name}: size");
+        let worst = got.iter().zip(want).map(|(a, b)| (*a as i32 - *b as i32).abs()).max().unwrap_or(0);
+        assert!(worst <= tolerance, "{name}: a channel is {worst} levels off");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// Going wide and coming back leaves the configuration as the window opened with it.
+    #[test]
+    fn sdr_mode_config_is_unchanged() {
+        let on = handles();
+        let mut w = WgpuWindow::offscreen(&on, renderer(&on), FORMAT, (64, 32));
+        let before = format!("{:?}", w.config);
+        assert_eq!(w.surface_mode(), SurfaceMode::Sdr);
+        w.set_surface_mode(SurfaceMode::Sdr).unwrap();
+        assert_eq!(format!("{:?}", w.config), before, "SDR on an SDR window changes nothing");
+        w.set_surface_mode(WIDE).unwrap();
+        assert_eq!((w.config.format, w.config.color_space), (wgpu::TextureFormat::Rgba16Float, wgpu::SurfaceColorSpace::ExtendedSrgbLinear));
+        assert!(w.config.view_formats.is_empty());
+        assert_eq!(w.surface_mode(), WIDE);
+        w.set_surface_mode(SurfaceMode::Sdr).unwrap();
+        assert_eq!(format!("{:?}", w.config), before, "back to the opening configuration");
+        assert_eq!(WgpuWindow::offscreen(&on, renderer(&on), FORMAT, (8, 8)).scale_present, crate::platform::IS_WINDOWS, "only Windows scales into SDR white");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// A wide window's captures and frames hold the same sRGB bytes an SDR window's do.
+    #[test]
+    fn wide_capture_reads_back_srgb_bytes() {
+        let on = handles();
+        let (w, h) = (320, 120);
+        let f = frame(w, h);
+        let mut sdr = WindowGpu::Wgpu(WgpuWindow::offscreen(&on, renderer(&on), FORMAT, (w, h)));
+        let mut wide = WindowGpu::Wgpu(WgpuWindow::offscreen(&on, renderer(&on), FORMAT, (w, h)));
+        wgpu_mut(&mut wide).set_surface_mode(WIDE).unwrap();
+        assert_within("capture", &wide.capture(&f, None, w, h).unwrap(), &sdr.capture(&f, None, w, h).unwrap(), 1);
+        assert_within("frame", &rendered(&on, &mut wide, &f, None), &rendered(&on, &mut sdr, &f, None), 1);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// The display losing HDR puts the window back on its 8-bit format, drops what only a wide
+    /// window holds, and the next frame still draws.
+    #[test]
+    fn wide_mode_falls_back_when_display_loses_hdr() {
+        let on = handles();
+        let (w, h) = (320, 120);
+        let mut inner = WgpuWindow::offscreen(&on, renderer(&on), FORMAT, (w, h));
+        inner.scale_present = true;
+        inner.caps_override = Some(wide_caps(4.0));
+        let mut win = WindowGpu::Wgpu(inner);
+        let report = win.reevaluate_hdr(true);
+        assert_eq!(report.mode, SurfaceMode::Wide { headroom: 4.0, sdr_scale: 1.0 });
+        let f = frame(w, h);
+        let mut bar = RedHalf::default();
+        win.render(&f, None, Some(&mut bar)).unwrap().kept.unwrap();
+        let sheets = |win: &WindowGpu| wgpu_of(win).wide.as_ref().map(|x| (x.present.as_ref().is_some_and(|p| p.scene.is_some()), x.overlay.as_ref().is_some_and(|o| o.sheet.is_some())));
+        assert_eq!(sheets(&win), Some((true, true)), "the scene and overlay textures exist while wide");
+        wgpu_mut(&mut win).caps_override = Some(DisplayCaps { wide_format: false, ..wide_caps(4.0) });
+        let report = win.reevaluate_hdr(true);
+        assert_eq!(report.mode, SurfaceMode::Sdr);
+        assert_eq!(report.error, None);
+        assert_eq!(wgpu_of(&win).config.format, FORMAT);
+        assert_eq!(sheets(&win), None, "the wide textures are gone");
+        let lit = rendered(&on, &mut win, &f, None);
+        assert!(lit.iter().any(|b| *b != 0), "the frame after the fallback is not black");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// A see-through wide window fades premultiplied: half the fade, half the alpha.
+    #[test]
+    fn wide_alpha_surface_fades() {
+        let on = handles();
+        let (w, h) = (64, 32);
+        let mut inner = WgpuWindow::offscreen(&on, renderer(&on), FORMAT, (w, h));
+        inner.config.alpha_mode = wgpu::CompositeAlphaMode::PreMultiplied;
+        inner.set_surface_mode(WIDE).unwrap();
+        let mut win = WindowGpu::Wgpu(inner);
+        let f = Frame { clear: [0.8, 0.4, 0.2, 1.0], fade: 0.5, ..Default::default() };
+        win.render(&f, None, None).unwrap().kept.unwrap();
+        let px = read_floats(&on, wgpu_of(&win).offscreen_texture());
+        let mid = px[(h / 2 * w + w / 2) as usize];
+        assert!((mid[3] - 0.5).abs() < 0.01, "alpha {mid:?}");
+        assert!((mid[0] - 0.4).abs() < 0.01, "premultiplied red {mid:?}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// With the scaling pass (Windows; forced on here so every OS runs it), SDR white 1.0 reaches
+    /// the surface as the display's SDR white level.
+    #[test]
+    fn windows_present_scales_by_sdr_white() {
+        let on = handles();
+        let (w, h) = (64, 32);
+        let mut inner = WgpuWindow::offscreen(&on, renderer(&on), FORMAT, (w, h));
+        inner.scale_present = true;
+        inner.set_surface_mode(SurfaceMode::Wide { headroom: 4.0, sdr_scale: 3.0 }).unwrap();
+        let mut win = WindowGpu::Wgpu(inner);
+        let f = Frame { clear: [1.0, 1.0, 1.0, 1.0], ..Default::default() };
+        win.render(&f, None, None).unwrap().kept.unwrap();
+        let mid = read_floats(&on, wgpu_of(&win).offscreen_texture())[(h / 2 * w + w / 2) as usize];
+        assert!((mid[0] - 3.0).abs() < 0.02 && (mid[2] - 3.0).abs() < 0.02, "{mid:?}");
+        assert!((mid[3] - 1.0).abs() < 0.01, "alpha is not scaled: {mid:?}");
+        // A new SDR white level reaches the next frame without a new surface.
+        wgpu_mut(&mut win).set_surface_mode(SurfaceMode::Wide { headroom: 4.0, sdr_scale: 2.0 }).unwrap();
+        win.render(&f, None, None).unwrap().kept.unwrap();
+        let mid = read_floats(&on, wgpu_of(&win).offscreen_texture())[(h / 2 * w + w / 2) as usize];
+        assert!((mid[0] - 2.0).abs() < 0.02, "{mid:?}");
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// An overlay that draws half-covering red in an 8-bit sRGB target.
+    #[derive(Default)]
+    struct RedHalf {
+        pipeline: Option<wgpu::RenderPipeline>,
+        format: Option<wgpu::TextureFormat>,
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    impl WindowOverlay for RedHalf {
+        fn prepare(&mut self, device: &wgpu::Device, _queue: &wgpu::Queue, _encoder: &mut wgpu::CommandEncoder, format: wgpu::TextureFormat, _size: (u32, u32)) -> (Option<String>, Vec<wgpu::CommandBuffer>) {
+            self.format = Some(format);
+            let vertex = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: None, source: wgpu::ShaderSource::Wgsl(render_fx_gpu::VERTEX.into()) });
+            let fragment = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None,
+                source: wgpu::ShaderSource::Wgsl("@fragment fn fs_main() -> @location(0) vec4<f32> { return vec4<f32>(0.5, 0.0, 0.0, 0.5); }".into()),
+            });
+            self.pipeline = Some(device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: None,
+                vertex: wgpu::VertexState { module: &vertex, entry_point: Some("vs_main"), compilation_options: Default::default(), buffers: &[] },
+                fragment: Some(wgpu::FragmentState { module: &fragment, entry_point: Some("fs_main"), compilation_options: Default::default(), targets: &[Some(wgpu::ColorTargetState { format, blend: None, write_mask: wgpu::ColorWrites::ALL })] }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            }));
+            (None, Vec::new())
+        }
+
+        fn render(&self, pass: &mut wgpu::RenderPass<'static>, _size: (u32, u32)) {
+            pass.set_pipeline(self.pipeline.as_ref().unwrap());
+            pass.draw(0..3, 0..1);
+        }
+
+        fn finish(&mut self) {}
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    /// The overlay draws in an 8-bit sRGB texture and is blended premultiplied in linear space:
+    /// half-covering linear 0.5 red over linear 0.2 gray is 0.5 + 0.2 * 0.5.
+    #[test]
+    fn wide_overlay_blends_premultiplied_in_linear_space() {
+        let on = handles();
+        let (w, h) = (64, 32);
+        let mut inner = WgpuWindow::offscreen(&on, renderer(&on), FORMAT, (w, h));
+        inner.set_surface_mode(WIDE).unwrap();
+        let mut win = WindowGpu::Wgpu(inner);
+        let f = Frame { clear: [0.2, 0.2, 0.2, 1.0], ..Default::default() };
+        let mut bar = RedHalf::default();
+        win.render(&f, None, Some(&mut bar)).unwrap().kept.unwrap();
+        assert_eq!(bar.format, Some(wgpu::TextureFormat::Rgba8UnormSrgb), "the overlay is asked for an sRGB 8-bit target");
+        let mid = read_floats(&on, wgpu_of(&win).offscreen_texture())[(h / 2 * w + w / 2) as usize];
+        assert!((mid[0] - 0.6).abs() < 0.015 && (mid[1] - 0.1).abs() < 0.01 && (mid[3] - 1.0).abs() < 0.01, "{mid:?}");
     }
 
     /// The app asks the window object for frames; it never touches a surface or a texture itself.
