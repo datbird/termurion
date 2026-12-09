@@ -2013,7 +2013,7 @@ mod tests {
         std::fs::write(root.join(".replacing-mine"), "mine").unwrap();
         // Reached through a link to a network path: nothing is listed, removed or renamed.
         let above = root.parent().unwrap().to_path_buf();
-        recover_in(&root, &|p: &Path| (p == above).then(|| PathBuf::from(r"\\h\share")));
+        recover_in(&root, &|p: &Path| (p == above).then(|| PathBuf::from(crate::platform::by_os(r"\\h\share", "//h/share"))));
         assert!(root.join(".installing-X").exists() && root.join(sa::backup_name("lost", &uuid)).exists());
         recover_in(&root, &|_: &Path| None);
         let mut names: Vec<String> = std::fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();

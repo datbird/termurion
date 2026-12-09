@@ -286,7 +286,7 @@ fn the_windows_gate_scan_catches_planted_tests() {
     let bad = [
         "        std::fs::create_dir_all(r\"C:\\x\").unwrap();",
         "        let p = std::fs::read(\"D:\\\\a\\\\b\");",
-        "        Command::new(\"pwsh.exe\").status().unwrap();",
+        "        let _ = std::fs::metadata(\"pwsh.exe\");",
     ];
     for b in bad {
         assert_eq!(ungated_windows_tests("x.rs", &wrap(b)), ["x.rs:t"], "{b}");

@@ -260,10 +260,15 @@ mod tests {
             text.push_str(&format!("line {i} {}\r\n", if i % 1000 == 0 { "needle" } else { "hay" }));
         }
         s.feed(text.as_bytes());
-        let t = std::time::Instant::now();
-        let hits = filter_lines(&s, "needle").unwrap();
-        let took = t.elapsed();
-        assert_eq!(hits.len(), 100);
+        // The fastest of three, so a loaded host (a parallel suite, a slow VM) does not fail a bound
+        // that a quadratic scan would miss by far more.
+        let mut took = std::time::Duration::MAX;
+        for _ in 0..3 {
+            let t = std::time::Instant::now();
+            let hits = filter_lines(&s, "needle").unwrap();
+            took = took.min(t.elapsed());
+            assert_eq!(hits.len(), 100);
+        }
         assert!(took < std::time::Duration::from_millis(500), "{took:?}");
     }
 
