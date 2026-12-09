@@ -79,12 +79,13 @@ fn clean_output(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).chars().map(|c| if c.is_control() && !matches!(c, '\n' | '\t') { '?' } else { c }).collect()
 }
 
-/// The handler's working folder: the pane's when it is a local drive folder, else the home
-/// folder; cmd.exe refuses a UNC current folder, and one is never used.
+/// The handler's working folder: the pane's when it is a local drive folder (an absolute folder off
+/// Windows), else the home folder; cmd.exe refuses a UNC current folder, and one is never used.
 fn work_dir(pane_dir: Option<&Path>, may_probe: &dyn Fn(&str) -> bool) -> Option<PathBuf> {
     let drive = |p: &Path| {
         let s = p.to_string_lossy();
-        s.as_bytes().get(1) == Some(&b':') && s.as_bytes()[0].is_ascii_alphabetic() && !crate::scripts::is_network_path(&s)
+        let rooted = if crate::platform::IS_WINDOWS { s.as_bytes().get(1) == Some(&b':') && s.as_bytes()[0].is_ascii_alphabetic() } else { s.starts_with('/') };
+        rooted && !crate::scripts::is_network_path(&s)
     };
     let home = || std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from).filter(|h| drive(h));
     pane_dir.filter(|d| drive(d) && may_probe(&d.to_string_lossy()) && crate::localfs::is_local_dir(d)).map(Path::to_path_buf).or_else(home)
@@ -190,9 +191,9 @@ mod tests {
 
     fn resolve(n: &str) -> Option<PathBuf> {
         match n {
-            "open.exe" => Some(PathBuf::from(r"C:\t\open.exe")),
-            "h.cmd" => Some(PathBuf::from(r"C:\t\h.cmd")),
-            "cmd.exe" => Some(PathBuf::from(r"C:\Windows\System32\cmd.exe")),
+            "open.exe" => Some(PathBuf::from(crate::platform::w(r"C:\t\open.exe"))),
+            "h.cmd" => Some(PathBuf::from(crate::platform::w(r"C:\t\h.cmd"))),
+            "cmd.exe" => Some(PathBuf::from(crate::platform::w(r"C:\Windows\System32\cmd.exe"))),
             _ => None,
         }
     }
@@ -210,14 +211,11 @@ mod tests {
 
     #[test]
     fn handler_spawns_without_a_shell() {
-        if !crate::platform::windows_only("handler spawns without a shell") {
-            return;
-        }
         let none = |_: &str| None;
         let evil = "https://x/%CMDCMDLINE%&calc";
         let (r, calls) = run(r"open.exe \(url)", evil, false, &none);
         assert_eq!(r, Ok(()));
-        assert_eq!(calls, vec![(PathBuf::from(r"C:\t\open.exe"), vec![evil.to_string()])], "exactly one call, one argument");
+        assert_eq!(calls, vec![(PathBuf::from(crate::platform::w(r"C:\t\open.exe")), vec![evil.to_string()])], "exactly one call, one argument");
         assert!(calls.iter().all(|(p, _)| !p.to_string_lossy().to_ascii_lowercase().contains("cmd.exe")));
         // A batch handler refuses the URL: no call, the banner is the refusal's text.
         let (r, calls) = run(r"h.cmd \(url)", evil, false, &none);
@@ -292,12 +290,10 @@ mod tests {
 
     #[test]
     fn the_working_folder_is_a_local_drive_folder() {
-        if !crate::platform::windows_only("the working folder is a local drive folder") {
-            return;
-        }
         let allow = |_: &str| true;
-        let used = |d: Option<PathBuf>| d.is_some_and(|d| d.to_string_lossy().starts_with(r"\\"));
+        let used = |d: Option<PathBuf>| d.is_some_and(|d| d.to_string_lossy().starts_with(r"\\") || d.to_string_lossy().starts_with("//"));
         assert!(!used(work_dir(Some(Path::new(r"\\srv\s")), &allow)), "a UNC folder is never used");
+        assert!(!used(work_dir(Some(Path::new("//srv/s")), &allow)), "a slash share is never used");
         assert!(!used(work_dir(Some(Path::new(r"\\?\UNC\srv\s")), &allow)));
         let _td = TempDir::new("t");
         let temp = _td.to_path_buf();
