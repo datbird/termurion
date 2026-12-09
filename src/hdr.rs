@@ -87,6 +87,25 @@ pub struct DisplayCaps {
     pub sdr_white_nits: Option<f32>,
 }
 
+/// The caps of the window the user is in, for the Settings notice (the Settings window has no
+/// `App`). Atomics: the notice reads it every frame and no window waits on it.
+static ACTIVE_HEADROOM_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ACTIVE_WIDE_FORMAT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Records the active window's display caps (an unknown headroom is stored as 0).
+pub fn publish_active_caps(caps: DisplayCaps) {
+    use std::sync::atomic::Ordering::Relaxed;
+    ACTIVE_HEADROOM_BITS.store(caps.headroom.unwrap_or(0.0).to_bits(), Relaxed);
+    ACTIVE_WIDE_FORMAT.store(caps.wide_format, Relaxed);
+}
+
+/// The active window's display caps as last published (`wide_gamut` and white level are not kept).
+pub fn active_caps() -> DisplayCaps {
+    use std::sync::atomic::Ordering::Relaxed;
+    let h = f32::from_bits(ACTIVE_HEADROOM_BITS.load(Relaxed));
+    DisplayCaps { wide_format: ACTIVE_WIDE_FORMAT.load(Relaxed), headroom: (h > 0.0).then_some(h), ..DisplayCaps::default() }
+}
+
 /// iTerm2's `wantsHDRFramebuffer`: wide only when asked for and the display really has headroom.
 pub fn pick_mode(wants_hdr: bool, caps: DisplayCaps) -> SurfaceMode {
     match caps.headroom {

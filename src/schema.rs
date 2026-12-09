@@ -133,31 +133,14 @@ fn this_os_defaults(mut settings: Vec<Setting>) -> Vec<Setting> {
     settings
 }
 
-/// Termurion draws to an SDR surface on every OS, so the HDR rows note why they do nothing yet.
-fn hdr_sdr_note(key: &str) -> Option<String> {
-    let why = match key {
-        "HDR Cursor" | "HDR Cursor Brightness" => crate::platform::Unsupported { feature: "HDR cursor", plural: false },
-        "HDR Text" | "HDR Text Brightness" => crate::platform::Unsupported { feature: "HDR text", plural: false },
-        _ => return None,
-    };
-    Some(format!("{why}: Termurion draws to a standard dynamic range surface."))
-}
-
 pub fn profile() -> &'static [Setting] {
     static SETTINGS: OnceLock<Vec<Setting>> = OnceLock::new();
     SETTINGS.get_or_init(|| {
-        let mut settings = worded(
+        worded(
             toml::from_str::<File>(include_str!("../schema/profile.toml"))
                 .expect("schema/profile.toml must parse; the schema tests check it")
                 .setting,
-        );
-        for s in &mut settings {
-            if let Some(note) = hdr_sdr_note(&s.key) {
-                s.help.push_str("\n\n");
-                s.help.push_str(&note);
-            }
-        }
-        settings
+        )
     })
 }
 
@@ -210,6 +193,17 @@ pub fn default_fits(s: &Setting) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hdr_help_has_no_static_sdr_note() {
+        let toml: toml::Table = toml::from_str(include_str!("../schema/profile.toml")).unwrap();
+        for key in ["HDR Cursor", "HDR Text"] {
+            let want = toml["setting"].as_array().unwrap().iter().find(|t| t["key"].as_str() == Some(key)).unwrap()["help"].as_str().unwrap();
+            let got = &find(key).unwrap().help;
+            assert!(!got.contains("standard dynamic range"), "{key}: {got}");
+            assert_eq!(got.as_str(), want, "{key}");
+        }
+    }
 
     #[test]
     fn find_global_finds_every_key_and_no_other() {

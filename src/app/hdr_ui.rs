@@ -127,6 +127,9 @@ impl App {
     /// The window gained focus: the display is read again, unless nothing here wants HDR and the
     /// surface is SDR (off macOS the read is two driver queries, and Alt-Tab stays free).
     pub(super) fn hdr_focus_gained(&mut self) {
+        if let Some(g) = self.gpu.as_ref() {
+            hdr::publish_active_caps(g.hdr.caps);
+        }
         if cfg!(target_os = "macos") || self.wants_hdr() || self.surface_mode() != SurfaceMode::Sdr {
             self.reevaluate_hdr();
         }
@@ -178,6 +181,9 @@ impl App {
 
     fn set_hdr_state(&mut self, mode: SurfaceMode, caps: DisplayCaps) {
         let Some(g) = self.gpu.as_mut() else { return };
+        if g.window.has_focus() {
+            hdr::publish_active_caps(caps);
+        }
         if g.hdr.mode == mode && g.hdr.caps == caps {
             return;
         }

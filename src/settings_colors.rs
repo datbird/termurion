@@ -72,6 +72,21 @@ fn row(key: &str) -> &'static Setting {
     schema::find(key).unwrap_or_else(|| panic!("the Colors tab names {key}, which is not a profile row"))
 }
 
+/// The note under the HDR rows when the active window's display has no HDR headroom.
+pub const SDR_NOTICE: &str = "Current display is in SDR mode";
+
+/// The notice for a display, or none when it can show HDR.
+pub fn sdr_notice(caps: crate::hdr::DisplayCaps) -> Option<&'static str> {
+    let hdr = caps.wide_format && caps.headroom.is_some_and(|h| h > 1.0);
+    (!hdr).then_some(SDR_NOTICE)
+}
+
+fn notice(ui: &mut egui::Ui) {
+    if let Some(text) = sdr_notice(crate::hdr::active_caps()) {
+        ui.label(egui::RichText::new(text).small().weak());
+    }
+}
+
 /// The header of a row (the schema label of the row iTerm2 hangs it on), right-aligned in the first column.
 fn header(ui: &mut egui::Ui, text: &str) {
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -132,6 +147,7 @@ pub fn body(ui: &mut egui::Ui, profile: &mut Profile, dark: bool) -> bool {
             ui.add_space(20.0);
             g.put(ui, "HDR Text Brightness");
         });
+        g.line(ui, "", |_, ui| notice(ui));
         g.line(ui, &cursor, |g, ui| {
             g.well(ui, "Cursor Color", &background);
             g.well(ui, "Cursor Text Color", &foreground);
@@ -143,6 +159,7 @@ pub fn body(ui: &mut egui::Ui, profile: &mut Profile, dark: bool) -> bool {
             ui.add_space(20.0);
             g.put(ui, "HDR Cursor Brightness");
         });
+        g.line(ui, "", |_, ui| notice(ui));
         g.line(ui, &row("Cursor Guide Color").label.clone(), |g, ui| {
             g.put(ui, "Cursor Guide Color");
             g.put(ui, "Use Cursor Guide");
@@ -206,22 +223,28 @@ pub fn body(ui: &mut egui::Ui, profile: &mut Profile, dark: bool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use toml::Value;
+    #[test]
+    fn sdr_notice_only_without_headroom() {
+        use crate::hdr::DisplayCaps;
+        let hdr = DisplayCaps { wide_format: true, headroom: Some(4.0), ..DisplayCaps::default() };
+        assert_eq!(super::sdr_notice(hdr), None);
+        let sdr = DisplayCaps { headroom: Some(1.0), ..hdr };
+        assert_eq!(super::sdr_notice(sdr), Some("Current display is in SDR mode"));
+        assert!(super::sdr_notice(DisplayCaps { wide_format: false, ..hdr }).is_some());
+        assert!(super::sdr_notice(DisplayCaps::default()).is_some());
+    }
 
     #[test]
-    fn the_hdr_rows_say_why_they_do_nothing() {
-        let os = crate::platform::OS_NAME;
-        let cursor_note = format!("\n\nHDR cursor is not available on {os} yet: Termurion draws to a standard dynamic range surface.");
-        for key in ["HDR Cursor", "HDR Cursor Brightness"] {
-            let s = crate::schema::find(key).unwrap_or_else(|| panic!("{key} missing"));
-            assert!(s.help.ends_with(&cursor_note), "{key}: {}", s.help);
-        }
-        let text_note = format!("\n\nHDR text is not available on {os} yet: Termurion draws to a standard dynamic range surface.");
-        for key in ["HDR Text", "HDR Text Brightness"] {
-            let s = crate::schema::find(key).unwrap_or_else(|| panic!("{key} missing"));
-            assert!(s.help.ends_with(&text_note), "{key}: {}", s.help);
-        }
+    fn active_caps_round_trip() {
+        use crate::hdr::{DisplayCaps, active_caps, publish_active_caps};
+        let c = DisplayCaps { wide_format: true, headroom: Some(2.5), ..DisplayCaps::default() };
+        publish_active_caps(c);
+        assert_eq!(active_caps(), c);
+        publish_active_caps(DisplayCaps::default());
+        assert_eq!(active_caps(), DisplayCaps::default());
     }
+
+    use toml::Value;
 
     #[test]
     fn hdr_brightness_rows_follow_their_switches() {

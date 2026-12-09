@@ -320,7 +320,7 @@ mod tests {
         let want = [
             "Bell sound is", "Checking for updates is", "Copy with styles as RTF is", "Disable App Nap is",
             "Finding the process on a connection is",
-            "Finding the process on a port is", "HDR cursor is", "HDR text is",
+            "Finding the process on a port is",
             "Notifications are", "Password manager is", "Printing is",
             "Running a command line is", "The automation API is", "The color dialog is",
             "The command line utilities are", "The hotkey window on Wayland is", "The hotkey window without X11 is", "The registry is", "X is",
