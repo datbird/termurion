@@ -17,7 +17,7 @@ use objc2_quartz_core::CAMetalDrawable;
 use super::draw::{Buffer, Staging};
 use super::quads::{Attr, Blend, Layout, Shader};
 use super::shaders::{self, Entry, Kind};
-use super::surface::{Next, Surface};
+use super::surface::{InFlight, Next, Surface};
 use super::MetalShared;
 
 type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
@@ -62,8 +62,8 @@ pub struct ScreenDescriptor {
 
 /// Where a frame goes.
 pub enum Target<'a> {
-    /// A window's drawable: drawn, then presented.
-    Drawable(&'a ProtocolObject<dyn CAMetalDrawable>),
+    /// A window's drawable: drawn, then presented. The count of drawables out stays held until the frame is done.
+    Drawable(&'a ProtocolObject<dyn CAMetalDrawable>, &'a InFlight),
     /// A texture in `FORMAT`, or in the painter's own format (tests).
     Texture(&'a ProtocolObject<dyn MTLTexture>),
     /// Nowhere: only the texture changes are applied (a measuring frame, a covered window).
@@ -204,7 +204,7 @@ impl EguiPainter {
         self.staging.frame();
         self.pending.extend(deltas.set.iter().flat_map(|(id, ds)| ds.iter().map(|d| Op::Set(*id, d.clone()))));
         let out: Option<Texture> = match target {
-            Target::Drawable(d) => Some(d.texture()),
+            Target::Drawable(d, _) => Some(d.texture()),
             Target::Texture(t) => Some(t.retain()),
             Target::None => None,
         };
@@ -217,8 +217,11 @@ impl EguiPainter {
         };
         let drawn = shared.command_buffer(self.generation).and_then(|cb| {
             let encoded = self.encode(&shared.device, &cb, out.as_deref(), jobs, screen);
-            if let (Ok(()), Target::Drawable(d)) = (&encoded, &target) {
-                cb.presentDrawable(ProtocolObject::<dyn MTLDrawable>::from_ref(*d));
+            if let Target::Drawable(d, held) = &target {
+                if encoded.is_ok() {
+                    cb.presentDrawable(ProtocolObject::<dyn MTLDrawable>::from_ref(*d));
+                }
+                held.until_done(&cb);
             }
             // Committed either way: what was encoded belongs together, and the staging chunk comes back.
             cb.commit();
@@ -526,7 +529,7 @@ impl EguiCanvas {
             return Shown::Skipped;
         };
         match surface.next() {
-            Next::Drawable(d, ..) => match self.painter.paint(&self.shared, Target::Drawable(&d), jobs, deltas, screen) {
+            Next::Drawable(d, _, held) => match self.painter.paint(&self.shared, Target::Drawable(&d, &held), jobs, deltas, screen) {
                 Ok(()) => Shown::Drawn,
                 Err(_) => Shown::Skipped,
             },

@@ -1813,4 +1813,54 @@ mod wide {
         assert!(off * 10 < strong.len() * 3, "{off} channels of {} pixels are off the matrix", strong.len());
         assert_ne!(&plain, &p3, "P3 output changes the picture");
     }
+
+    /// A counted drawable stays counted until its command buffer completes, not when the frame
+    /// is encoded, on the terminal path and on the egui path alike.
+    #[test]
+    fn a_drawable_is_counted_until_its_command_buffer_completes() {
+        use super::super::surface::{Next, Surface};
+        use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLDrawable, MTLEvent, MTLSharedEvent};
+        let shared = test_device();
+        let generation = crate::gpu_pick::current_generation();
+        let root = CALayer::new();
+        // A frame behind a command buffer that waits for the event is held back by the queue.
+        let stall = |event: &objc2::runtime::ProtocolObject<dyn MTLSharedEvent>| {
+            let cb = shared.command_buffer(generation).unwrap();
+            cb.encodeWaitForEvent_value(objc2::runtime::ProtocolObject::<dyn MTLEvent>::from_ref(event), 1);
+            cb.commit();
+        };
+        let counted = |s: &Surface, n: usize, what: &str| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            assert_eq!(s.drawables_in_flight(), n, "{what}");
+        };
+        // The terminal path: `until_done` on the frame's own command buffer.
+        let surface = Surface::under(&root);
+        surface.configure_as(&shared.device, (64, 32), 1.0, MTLPixelFormat::RGBA16Float, false);
+        let event = shared.device.newSharedEvent().unwrap();
+        stall(&event);
+        let Next::Drawable(d, _, held) = surface.next() else { panic!("a drawable") };
+        let cb = shared.command_buffer(generation).unwrap();
+        cb.presentDrawable(objc2::runtime::ProtocolObject::<dyn MTLDrawable>::from_ref(&*d));
+        held.until_done(&cb);
+        cb.commit();
+        drop(held);
+        counted(&surface, 1, "still counted while the frame waits on the queue");
+        event.setSignaledValue(1);
+        eventually("the count falls once the frame is done", || surface.drawables_in_flight() == 0);
+        // The egui path: the painter carries the count into its own command buffer.
+        let surface = Surface::under(&root);
+        surface.configure_as(&shared.device, (64, 32), 1.0, super::super::egui_painter::FORMAT, true);
+        let event = shared.device.newSharedEvent().unwrap();
+        stall(&event);
+        let Next::Drawable(d, _, held) = surface.next() else { panic!("a drawable") };
+        let frames = prompt_frames();
+        let f = &frames[0];
+        let mut painter = super::super::EguiPainter::new(&shared.device).unwrap();
+        let screen = super::super::egui_painter::ScreenDescriptor { size_in_pixels: [64, 32], pixels_per_point: 1.0 };
+        painter.paint(shared, super::super::egui_painter::Target::Drawable(&d, &held), &f.jobs, &f.deltas, screen).unwrap();
+        drop(held);
+        counted(&surface, 1, "egui: still counted while the frame waits on the queue");
+        event.setSignaledValue(1);
+        eventually("egui: the count falls once the frame is done", || surface.drawables_in_flight() == 0);
+    }
 }
