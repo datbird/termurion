@@ -1812,27 +1812,33 @@ mod tests {
 
     #[test]
     fn staging_walk_refuses_links() {
-        if !crate::platform::windows_only("staging walk refuses links") {
-            return;
-        }
         let root = temp_dir("walk");
         let staging = root.join("s");
-        std::fs::create_dir_all(staging.join(r"tool\tool")).unwrap();
-        std::fs::write(staging.join(r"tool\setup.cfg"), "x").unwrap();
-        std::fs::write(staging.join(r"tool\tool\tool.py"), "x").unwrap();
+        std::fs::create_dir_all(staging.join(crate::platform::w(r"tool\tool"))).unwrap();
+        std::fs::write(staging.join(crate::platform::w(r"tool\setup.cfg")), "x").unwrap();
+        std::fs::write(staging.join(crate::platform::w(r"tool\tool\tool.py")), "x").unwrap();
         assert_eq!(sa::unsafe_entry(&staging, &stage_entries), None);
         // A junction made in staging (no rights needed), pointing outside it.
         let outside = root.join("outside");
         std::fs::create_dir_all(&outside).unwrap();
-        let junction = staging.join(r"tool\.venv");
-        let made = std::process::Command::new("cmd.exe").args(["/d", "/c", "mklink", "/J"]).arg(&junction).arg(&outside).output().unwrap();
-        assert!(made.status.success(), "{made:?}");
+        let junction = staging.join(crate::platform::w(r"tool\.venv"));
+        if crate::platform::IS_WINDOWS {
+            let made = std::process::Command::new("cmd.exe").args(["/d", "/c", "mklink", "/J"]).arg(&junction).arg(&outside).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+        } else {
+            crate::platform::util_console::test_symlink_dir(&outside, &junction).unwrap();
+        }
         assert_eq!(sa::unsafe_entry(&staging, &stage_entries), Some(junction.clone()));
-        std::fs::remove_dir(&junction).unwrap();
+        // A junction goes with remove_dir; a symlink is a file to remove.
+        if crate::platform::IS_WINDOWS {
+            std::fs::remove_dir(&junction).unwrap();
+        } else {
+            std::fs::remove_file(&junction).unwrap();
+        }
         assert!(outside.exists(), "removing the junction leaves its target");
         // A file with a second hard link.
-        std::fs::hard_link(staging.join(r"tool\tool\tool.py"), outside.join("other.py")).unwrap();
-        assert_eq!(sa::unsafe_entry(&staging, &stage_entries), Some(staging.join(r"tool\tool\tool.py")));
+        std::fs::hard_link(staging.join(crate::platform::w(r"tool\tool\tool.py")), outside.join("other.py")).unwrap();
+        assert_eq!(sa::unsafe_entry(&staging, &stage_entries), Some(staging.join(crate::platform::w(r"tool\tool\tool.py"))));
     }
 
     fn script(path: &str, full: bool) -> Node {
@@ -1852,35 +1858,32 @@ mod tests {
 
     #[test]
     fn menu_entries_follow_iterm2() {
-        if !crate::platform::windows_only("menu entries follow iterm2") {
-            return;
-        }
         // Task 1's tree.
         let tree = vec![
-            folder(r"C:\S\AutoLaunch", vec![script(r"C:\S\AutoLaunch\run.py", false)]),
-            folder(r"C:\S\zeta", vec![script(r"C:\S\zeta\z.py", false)]),
-            script(r"C:\S\A.py", false),
-            script(r"C:\S\b.py", false),
-            script(r"C:\S\Full", true),
+            folder(crate::platform::w(r"C:\S\AutoLaunch"), vec![script(crate::platform::w(r"C:\S\AutoLaunch\run.py"), false)]),
+            folder(crate::platform::w(r"C:\S\zeta"), vec![script(crate::platform::w(r"C:\S\zeta\z.py"), false)]),
+            script(crate::platform::w(r"C:\S\A.py"), false),
+            script(crate::platform::w(r"C:\S\b.py"), false),
+            script(crate::platform::w(r"C:\S\Full"), true),
         ];
         // b.py runs, and so does Full's main: a full environment's entry has the main .py as
         // its path, so its item (the container) is never checked (`M:180-185`, kept).
-        let running = |p: &Path| p == Path::new(r"C:\S\b.py") || p == Path::new(r"C:\S\Full\Full\Full.py");
+        let running = |p: &Path| p == Path::new(crate::platform::w(r"C:\S\b.py")) || p == Path::new(crate::platform::w(r"C:\S\Full\Full\Full.py"));
         let entries = menu_entries(&tree, &running);
         assert_eq!(
             entries,
             vec![
-                MenuEntry::Folder { label: "AutoLaunch".into(), children: vec![item(r"C:\S\AutoLaunch\run.py", false)] },
-                MenuEntry::Folder { label: "zeta".into(), children: vec![item(r"C:\S\zeta\z.py", false)] },
-                item(r"C:\S\A.py", false),
-                item(r"C:\S\b.py", true),
-                item(r"C:\S\Full", false),
+                MenuEntry::Folder { label: "AutoLaunch".into(), children: vec![item(crate::platform::w(r"C:\S\AutoLaunch\run.py"), false)] },
+                MenuEntry::Folder { label: "zeta".into(), children: vec![item(crate::platform::w(r"C:\S\zeta\z.py"), false)] },
+                item(crate::platform::w(r"C:\S\A.py"), false),
+                item(crate::platform::w(r"C:\S\b.py"), true),
+                item(crate::platform::w(r"C:\S\Full"), false),
             ]
         );
         let MenuEntry::Script { id, .. } = &entries[2] else { panic!() };
-        assert_eq!(id, r"script:C:\S\A.py");
+        assert_eq!(id, &format!("script:{}", crate::platform::w(r"C:\S\A.py")));
         let MenuEntry::Script { id, label, .. } = &entries[4] else { panic!() };
-        assert_eq!((id.as_str(), label.as_str()), (r"script:C:\S\Full", "Full"));
+        assert_eq!((id.as_str(), label.as_str()), (format!("script:{}", crate::platform::w(r"C:\S\Full")).as_str(), "Full"));
         assert_eq!(SCRIPT_ID, "script:");
     }
 
@@ -1894,12 +1897,9 @@ mod tests {
 
     #[test]
     fn autolaunch_follows_iterm2() {
-        if !crate::platform::windows_only("autolaunch follows iterm2") {
-            return;
-        }
         let listing: Vec<(String, bool)> = [(".DS_Store", false), ("__pycache__", true), ("run.py", false), ("notes.txt", false), ("Tool", true)].into_iter().map(|(n, d)| (n.to_string(), d)).collect();
-        let folder = Path::new(r"C:\S\AutoLaunch");
-        assert_eq!(autolaunch_targets(&listing, folder, &|_| true), vec![PathBuf::from(r"C:\S\AutoLaunch\Tool"), PathBuf::from(r"C:\S\AutoLaunch\notes.txt"), PathBuf::from(r"C:\S\AutoLaunch\run.py")]);
+        let folder = Path::new(crate::platform::w(r"C:\S\AutoLaunch"));
+        assert_eq!(autolaunch_targets(&listing, folder, &|_| true), vec![PathBuf::from(crate::platform::w(r"C:\S\AutoLaunch\Tool")), PathBuf::from(crate::platform::w(r"C:\S\AutoLaunch\notes.txt")), PathBuf::from(crate::platform::w(r"C:\S\AutoLaunch\run.py"))]);
         assert!(should_autolaunch(false, true));
         assert!(!should_autolaunch(true, true));
         assert!(!should_autolaunch(false, false));
@@ -1918,25 +1918,22 @@ mod tests {
 
     #[test]
     fn script_items_follow_iterm2() {
-        if !crate::platform::windows_only("script items follow iterm2") {
-            return;
-        }
         // `M:1559-1576`: each script item, then its Option alternate "Reveal %@" whose
         // identifier is "/Reveal/" and the path; folders nest in the menu path.
-        let tree = vec![folder(r"C:\S\zeta", vec![script(r"C:\S\zeta\z.py", false)]), script(r"C:\S\Full", true)];
+        let tree = vec![folder(crate::platform::w(r"C:\S\zeta"), vec![script(crate::platform::w(r"C:\S\zeta\z.py"), false)]), script(crate::platform::w(r"C:\S\Full"), true)];
         let items = script_items(&tree, &["Scripts".to_string()]);
         let shown: Vec<(Vec<String>, &str, &str, bool)> = items.iter().map(|(_, i)| (i.path.clone(), i.identifier.as_str(), i.selector.as_str(), i.alternate)).collect();
         let v = |parts: &[&str]| parts.iter().map(|p| p.to_string()).collect::<Vec<String>>();
         assert_eq!(
             shown,
             vec![
-                (v(&["Scripts", "zeta", "z.py"]), r"C:\S\zeta\z.py", "launchOrTerminateScript:", false),
-                (v(&["Scripts", "zeta", "Reveal z.py"]), r"/Reveal/C:\S\zeta\z.py", "revealScript:", true),
-                (v(&["Scripts", "Full"]), r"C:\S\Full", "launchOrTerminateScript:", false),
-                (v(&["Scripts", "Reveal Full"]), r"/Reveal/C:\S\Full", "revealScript:", true),
+                (v(&["Scripts", "zeta", "z.py"]), crate::platform::w(r"C:\S\zeta\z.py"), "launchOrTerminateScript:", false),
+                (v(&["Scripts", "zeta", "Reveal z.py"]), format!("/Reveal/{}", crate::platform::w(r"C:\S\zeta\z.py")).leak(), "revealScript:", true),
+                (v(&["Scripts", "Full"]), crate::platform::w(r"C:\S\Full"), "launchOrTerminateScript:", false),
+                (v(&["Scripts", "Reveal Full"]), format!("/Reveal/{}", crate::platform::w(r"C:\S\Full")).leak(), "revealScript:", true),
             ]
         );
-        assert_eq!(script_item_id(&items[1].1), r"script:/Reveal/C:\S\zeta\z.py");
+        assert_eq!(script_item_id(&items[1].1), format!("script:/Reveal/{}", crate::platform::w(r"C:\S\zeta\z.py")));
         assert_eq!(reveal_label("a.py"), "Reveal a.py");
     }
 
@@ -2025,19 +2022,16 @@ mod tests {
 
     #[test]
     fn autolaunch_skips_network_links() {
-        if !crate::platform::windows_only("autolaunch skips network links") {
-            return;
-        }
         use std::collections::HashMap;
         // A link straight to a share, one reaching a share on its second hop, a loop, a link
         // to a local folder, and a plain file.
         let links: HashMap<PathBuf, PathBuf> = [
-            (r"C:\S\AutoLaunch\share", r"\\server\x"),
-            (r"C:\S\AutoLaunch\hop", r"C:\S\AutoLaunch\hop2"),
-            (r"C:\S\AutoLaunch\hop2", r"\\?\UNC\srv\y"),
-            (r"C:\S\AutoLaunch\loop", r"C:\S\AutoLaunch\loop2"),
-            (r"C:\S\AutoLaunch\loop2", r"C:\S\AutoLaunch\loop"),
-            (r"C:\S\AutoLaunch\local", r"D:\tools"),
+            (crate::platform::w(r"C:\S\AutoLaunch\share"), crate::platform::by_os(r"\\server\x", "//server/x")),
+            (crate::platform::w(r"C:\S\AutoLaunch\hop"), crate::platform::w(r"C:\S\AutoLaunch\hop2")),
+            (crate::platform::w(r"C:\S\AutoLaunch\hop2"), crate::platform::by_os(r"\\?\UNC\srv\y", "//srv/y")),
+            (crate::platform::w(r"C:\S\AutoLaunch\loop"), crate::platform::w(r"C:\S\AutoLaunch\loop2")),
+            (crate::platform::w(r"C:\S\AutoLaunch\loop2"), crate::platform::w(r"C:\S\AutoLaunch\loop")),
+            (crate::platform::w(r"C:\S\AutoLaunch\local"), crate::platform::w(r"D:\tools")),
         ]
         .into_iter()
         .map(|(a, b)| (PathBuf::from(a), PathBuf::from(b)))
@@ -2045,8 +2039,8 @@ mod tests {
         let read_link = |p: &Path| links.get(p).cloned();
         let local = |p: &Path| crate::scripts::stays_local_with(p, &read_link, &crate::netpath::LocalDrives);
         let listing: Vec<(String, bool)> = [("share", false), ("hop", false), ("loop", false), ("local", true), ("run.py", false)].into_iter().map(|(n, d)| (n.to_string(), d)).collect();
-        let folder = Path::new(r"C:\S\AutoLaunch");
-        assert_eq!(autolaunch_targets(&listing, folder, &local), vec![PathBuf::from(r"C:\S\AutoLaunch\local"), PathBuf::from(r"C:\S\AutoLaunch\run.py")]);
+        let folder = Path::new(crate::platform::w(r"C:\S\AutoLaunch"));
+        assert_eq!(autolaunch_targets(&listing, folder, &local), vec![PathBuf::from(crate::platform::w(r"C:\S\AutoLaunch\local")), PathBuf::from(crate::platform::w(r"C:\S\AutoLaunch\run.py"))]);
         // A network path itself is refused without being touched.
         assert!(!crate::scripts::stays_local(Path::new(r"\\server\share\x.py")));
     }

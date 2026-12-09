@@ -407,12 +407,9 @@ mod tests {
 
     #[test]
     fn extension_folders_follow_iterm2() {
-        if !crate::platform::windows_only("extension folders follow iterm2") {
-            return;
-        }
-        assert_eq!(root(None, Path::new(r"C:\Users\u\AppData\Roaming")), PathBuf::from(r"C:\Users\u\AppData\Roaming\Termurion\BrowserExtensions"));
-        assert_eq!(root(Some(r"D:\ext"), Path::new(r"C:\x")), PathBuf::from(r"D:\ext"));
-        assert_eq!(root(Some("  "), Path::new(r"C:\x")), PathBuf::from(r"C:\x\Termurion\BrowserExtensions"));
+        assert_eq!(root(None, Path::new(crate::platform::w(r"C:\Users\u\AppData\Roaming"))), PathBuf::from(crate::platform::w(r"C:\Users\u\AppData\Roaming\Termurion\BrowserExtensions")));
+        assert_eq!(root(Some(crate::platform::w(r"D:\ext")), Path::new(crate::platform::w(r"C:\x"))), PathBuf::from(crate::platform::w(r"D:\ext")));
+        assert_eq!(root(Some("  "), Path::new(crate::platform::w(r"C:\x"))), PathBuf::from(crate::platform::w(r"C:\x\Termurion\BrowserExtensions")));
         assert_eq!(folders(&pairs(&[("a", true), ("b.txt", false), ("c", true)])), s(&["a", "c"]));
         let many: Vec<(String, bool)> = (0..200).map(|i| (format!("d{i}"), true)).collect();
         assert_eq!(folders(&many).len(), MAX_FOLDERS);
@@ -428,7 +425,8 @@ mod tests {
         assert!(!root_ok(Path::new(r"\\.\x")));
         assert!(!root_ok(Path::new(r"//srv/ext")));
         assert!(!root_ok(Path::new(r"ext")));
-        assert!(root_ok(Path::new(r"D:\ext")));
+        // The extensions root is a drive folder (the browser that loads them is the Windows one).
+        assert_eq!(root_ok(Path::new(crate::platform::w(r"D:\ext"))), crate::platform::IS_WINDOWS);
     }
 
     #[test]

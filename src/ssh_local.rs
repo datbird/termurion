@@ -450,24 +450,24 @@ mod tests {
     use super::*;
     use crate::zip_check::tests::{dir, file, zip, Entry};
 
-    fn taken(paths: &'static [&'static str]) -> impl Fn(&Path) -> bool {
+    fn taken(paths: &[&str]) -> impl Fn(&Path) -> bool + use<> {
+        let paths: Vec<String> = paths.iter().map(|s| s.to_string()).collect();
         move |p| paths.iter().any(|t| Path::new(t) == p)
     }
-    const D: &str = r"D:\dl";
+    fn dl() -> &'static str {
+        crate::platform::w(r"D:\dl")
+    }
 
     #[test]
     fn final_names_follow_iterm2() {
-        if !crate::platform::windows_only("final names follow iterm2") {
-            return;
-        }
-        let d = Path::new(D);
+        let d = Path::new(dl());
         let join = |n: &str| d.join(n);
-        let t = taken(&[r"D:\dl\a.tar.gz"]);
+        let t = taken(&[crate::platform::w(r"D:\dl\a.tar.gz")]);
         assert_eq!(final_destination(d, "a.tar.gz", false, &t), (join("a (1).tar.gz"), Some(join("a.tar.gz"))));
         assert_eq!(final_destination(d, "b.txt", false, &|_| false), (join("b.txt"), None));
-        let t = taken(&[r"D:\dl\proj.zip", r"D:\dl\proj (1).zip"]);
+        let t = taken(&[crate::platform::w(r"D:\dl\proj.zip"), crate::platform::w(r"D:\dl\proj (1).zip")]);
         assert_eq!(final_destination(d, "proj", true, &t), (join("proj (2).zip"), Some(join("proj.zip"))));
-        let t = taken(&[r"D:\dl\.bashrc"]);
+        let t = taken(&[crate::platform::w(r"D:\dl\.bashrc")]);
         assert_eq!(final_destination(d, ".bashrc", false, &t), (join(" (1).bashrc"), Some(join(".bashrc"))));
         for (name, want) in [("a:b?.txt", "a_b_.txt"), ("CON", "_CON"), ("CONIN$", "_CONIN$"), ("CON .txt", "_CON .txt"), ("..", "Unnamed file"), ("", "Unnamed file")] {
             let (p, q) = final_destination(d, name, false, &|_| false);
@@ -477,7 +477,7 @@ mod tests {
         // The cap on numbering: a host that says everything is taken still gets a name.
         let (p, q) = final_destination(d, "z.txt", false, &|c| c == join("z.txt"));
         assert_eq!(q, Some(join("z.txt")));
-        assert!(p.to_string_lossy().starts_with(r"D:\dl\z (") && p != join("z.txt"));
+        assert!(p.to_string_lossy().starts_with(crate::platform::w(r"D:\dl\z (")) && p != join("z.txt"));
     }
 
     #[test]

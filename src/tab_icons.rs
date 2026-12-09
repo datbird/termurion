@@ -458,9 +458,6 @@ mod tests {
 
     #[test]
     fn icon_lookup_follows_iterm2() {
-        if !crate::platform::windows_only("icon lookup follows iterm2") {
-            return;
-        }
         assert_eq!(normalized("Emacs-29"), "emacs");
         assert_eq!(normalized("python3.12"), "python");
         assert_eq!(normalized("pythonista"), "pythonista");
@@ -477,12 +474,12 @@ mod tests {
         assert!(png("emacs").is_some(), "iTerm2's first-party icon");
         assert!(png("nosuch").is_none());
         assert_eq!(tinted(&[10, 20, 30, 128], rgb(1, 2, 3)), vec![1, 2, 3, 128]);
-        assert_eq!(candidates("vim.exe", Some("C:\\bin\\vim.exe"), Some("vim.exe notes.md")), vec!["vim".to_string()]);
+        assert_eq!(candidates("vim.exe", Some(crate::platform::w("C:\\bin\\vim.exe")), Some("vim.exe notes.md")), vec!["vim".to_string()]);
         assert_eq!(candidates("python.exe", None, Some("\"C:\\Program Files\\Py\\python.exe\" x.py")), vec!["python".to_string()]);
-        assert_eq!(fallback_name("vim.exe", Some("C:\\bin\\vi.exe"), None), "vi");
+        assert_eq!(fallback_name("vim.exe", Some(crate::platform::w("C:\\bin\\vi.exe")), None), "vi");
         let chain = [vec!["nosuch".to_string()], vec!["git".to_string()]];
-        assert_eq!(resolve(&m, NONE, "C:\\i.png", &chain, Some("nosuch"), true, &all), Icon::None);
-        assert_eq!(resolve(&m, CUSTOM, "C:\\i.png", &chain, Some("nosuch"), true, &all), Icon::Custom(PathBuf::from("C:\\i.png")));
+        assert_eq!(resolve(&m, NONE, crate::platform::w("C:\\i.png"), &chain, Some("nosuch"), true, &all), Icon::None);
+        assert_eq!(resolve(&m, CUSTOM, crate::platform::w("C:\\i.png"), &chain, Some("nosuch"), true, &all), Icon::Custom(PathBuf::from(crate::platform::w("C:\\i.png"))));
         assert_eq!(resolve(&m, AUTOMATIC, "", &chain, Some("nosuch"), true, &all), Icon::Picture("git".into(), rgb(0xfc, 0x6d, 0x26)), "an ancestor's icon");
         let none = [vec!["nosuch".to_string()]];
         assert_eq!(resolve(&m, AUTOMATIC, "", &none, Some("nosuch"), true, &all), Icon::Letter("N".into(), letter_color("nosuch")));
@@ -501,21 +498,21 @@ mod tests {
         // Never a network path however spelled, nor a link or junction to one (`C:\x` to a
         // share, at the file or a folder above it); a link to a local folder is read.
         let links = |p: &Path| match p.to_str() {
-            Some(r"C:\x") => Some(PathBuf::from(r"\\server\share")),
-            Some(r"C:\ok") => Some(PathBuf::from(r"D:\icons")),
+            Some(x) if x == crate::platform::w(r"C:\x") => Some(PathBuf::from(crate::platform::by_os(r"\\server\share", "//server/share"))),
+            Some(x) if x == crate::platform::w(r"C:\ok") => Some(PathBuf::from(crate::platform::w(r"D:\icons"))),
             _ => None,
         };
-        for p in [r"\\server\share\i.png", r"\\?\UNC\server\share\i.png", r"\/server/share/i.png", r"/\server\share\i.png", r"\??\UNC\server\share\i.png", r"C:\x\i.png", r"C:\x"] {
+        for p in [r"\\server\share\i.png", r"\\?\UNC\server\share\i.png", r"\/server/share/i.png", r"/\server\share\i.png", r"\??\UNC\server\share\i.png", crate::platform::w(r"C:\x\i.png"), crate::platform::w(r"C:\x")] {
             assert!(!readable_path(Path::new(p), &links), "{p}");
         }
-        assert!(readable_path(Path::new(r"C:\i.png"), &links));
-        assert!(readable_path(Path::new(r"C:\ok\i.png"), &links));
+        assert!(readable_path(Path::new(crate::platform::w(r"C:\i.png")), &links));
+        assert!(readable_path(Path::new(crate::platform::w(r"C:\ok\i.png")), &links));
         // Never a device, with or without an extension, in any folder or namespace: opening
         // one can block (m13d ruling).
-        for p in ["COM1", "con", "NUL", "aux.png", "PRN.json", "LPT1", "lpt9.txt", "COM1:", r"C:COM1", r"C:\x\NUL.png", r"C:\icons\CON\i.png", "CONIN$", r"\\.\COM1", r"\\.\PhysicalDrive0", r"\\?\C:\COM1.png", "C:/Users/me/AppData/Roaming/Termurion/com3.png", "nul .png"] {
+        for p in ["COM1", "con", "NUL", "aux.png", "PRN.json", "LPT1", "lpt9.txt", "COM1:", r"C:COM1", crate::platform::w(r"C:\x\NUL.png"), crate::platform::w(r"C:\icons\CON\i.png"), "CONIN$", r"\\.\COM1", r"\\.\PhysicalDrive0", r"\\?\C:\COM1.png", "C:/Users/me/AppData/Roaming/Termurion/com3.png", "nul .png"] {
             assert!(!readable_path(Path::new(p), &links), "{p}");
         }
-        for p in [r"C:\icons\console.png", r"C:\icons\COM10.png", r"C:\icons\nully.png", r"C:\icons\my.con.png"] {
+        for p in [crate::platform::w(r"C:\icons\console.png"), crate::platform::w(r"C:\icons\COM10.png"), crate::platform::w(r"C:\icons\nully.png"), crate::platform::w(r"C:\icons\my.con.png")] {
             assert!(readable_path(Path::new(p), &links), "{p}");
         }
         assert!(!plain_logical(r"..\x") && !plain_logical("a/b") && plain_logical("mytool"));

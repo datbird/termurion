@@ -141,23 +141,20 @@ mod tests {
 
     #[test]
     fn export_rows_follow_the_chooser() {
-        if !crate::platform::windows_only("export rows follow the chooser") {
-            return;
-        }
         let script = |p: &str, full: bool| Node::Script { name: Path::new(p).file_name().unwrap().to_string_lossy().into_owned(), path: PathBuf::from(p), full_environment: full };
         let folder = |p: &str, children| Node::Folder { name: Path::new(p).file_name().unwrap().to_string_lossy().into_owned(), path: PathBuf::from(p), children };
-        let tree = vec![folder(r"C:\S\AutoLaunch", vec![script(r"C:\S\AutoLaunch\run.py", false)]), folder(r"C:\S\zeta", vec![script(r"C:\S\zeta\z.py", false)]), script(r"C:\S\Full", true)];
+        let tree = vec![folder(crate::platform::w(r"C:\S\AutoLaunch"), vec![script(crate::platform::w(r"C:\S\AutoLaunch\run.py"), false)]), folder(crate::platform::w(r"C:\S\zeta"), vec![script(crate::platform::w(r"C:\S\zeta\z.py"), false)]), script(crate::platform::w(r"C:\S\Full"), true)];
         let row = |depth, label: &str, p: Option<&str>| Row { depth, label: label.into(), choosable: p.map(PathBuf::from) };
         assert_eq!(
             rows(&tree),
             vec![
                 // Folders, the AutoLaunch folder too, are headings.
                 row(0, "AutoLaunch", None),
-                row(1, "run.py", Some(r"C:\S\AutoLaunch\run.py")),
+                row(1, "run.py", Some(crate::platform::w(r"C:\S\AutoLaunch\run.py"))),
                 // A plain folder is only a heading.
                 row(0, "zeta", None),
-                row(1, "z.py", Some(r"C:\S\zeta\z.py")),
-                row(0, "Full", Some(r"C:\S\Full")),
+                row(1, "z.py", Some(crate::platform::w(r"C:\S\zeta\z.py"))),
+                row(0, "Full", Some(crate::platform::w(r"C:\S\Full"))),
             ]
         );
     }

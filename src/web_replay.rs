@@ -554,17 +554,14 @@ mod tests {
 
     #[test]
     fn the_capture_skips_a_page_with_a_password_field() {
-        if !crate::platform::windows_only("the capture skips a page with a password field") {
-            return;
-        }
         assert!(probe_allows(&Ok("false".into())));
         assert!(!probe_allows(&Ok("true".into())));
         assert!(!probe_allows(&Ok("null".into())));
         assert!(!probe_allows(&Err("x".into())));
         assert!(PROBE_JS.contains("type=password"));
         assert_ne!(PROBE_TOKEN, CAPTURE_TOKEN);
-        let f = replay_folder(std::path::Path::new(r"C:\Users\a\AppData\Local"));
-        assert!(f.ends_with(r"Termurion\Replay"), "{f:?}");
+        let f = replay_folder(std::path::Path::new(crate::platform::w(r"C:\Users\a\AppData\Local")));
+        assert!(f.ends_with(&format!("{}{}Replay", crate::platform::paths::APP_FOLDER, std::path::MAIN_SEPARATOR)), "{f:?}");
     }
 
     /// Final review I1: one script in every frame marks the page sensitive while a password,

@@ -209,7 +209,7 @@ mod tests {
     /// local folder is looked at and used.
     #[test]
     fn browse_never_probes_a_network_path() {
-        if !crate::platform::windows_only("browse never probes a network path") {
+        if !crate::platform::windows_only("the OpenSSH folder and ssh.exe naming") {
             return;
         }
         let probed = std::cell::RefCell::new(Vec::new());
@@ -223,16 +223,16 @@ mod tests {
         assert_eq!(*probed.borrow(), Vec::<std::path::PathBuf>::new());
         assert_eq!(browse_dir_with("", &is_dir), std::path::PathBuf::from(SSH_FOLDER));
         assert_eq!(browse_dir_with("ssh.exe", &is_dir), std::path::PathBuf::from(SSH_FOLDER));
-        assert_eq!(browse_dir_with("C:\\Tools\\ssh.exe", &is_dir), std::path::PathBuf::from("C:\\Tools"));
-        assert_eq!(*probed.borrow(), vec![std::path::PathBuf::from("C:\\Tools")]);
-        assert_eq!(browse_dir_with("C:\\Tools\\ssh.exe", &|_| false), std::path::PathBuf::from(SSH_FOLDER));
+        assert_eq!(browse_dir_with(crate::platform::w("C:\\Tools\\ssh.exe"), &is_dir), std::path::PathBuf::from(crate::platform::w("C:\\Tools")));
+        assert_eq!(*probed.borrow(), vec![std::path::PathBuf::from(crate::platform::w("C:\\Tools"))]);
+        assert_eq!(browse_dir_with(crate::platform::w("C:\\Tools\\ssh.exe"), &|_| false), std::path::PathBuf::from(SSH_FOLDER));
     }
 
     /// A relative, rooted or drive-relative folder would be resolved against Termurion's working
     /// directory (which can be a share), so only an absolute local folder is ever looked at.
     #[test]
     fn browse_looks_only_at_an_absolute_local_folder() {
-        if !crate::platform::windows_only("browse looks only at an absolute local folder") {
+        if !crate::platform::windows_only("the OpenSSH folder and ssh.exe naming") {
             return;
         }
         let probed = std::cell::RefCell::new(Vec::new());

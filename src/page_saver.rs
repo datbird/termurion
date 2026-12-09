@@ -932,18 +932,15 @@ mod tests {
 
     #[test]
     fn save_destination_follows_windows() {
-        if !crate::platform::windows_only("save destination follows windows") {
-            return;
-        }
         let none = |_: &Path| None;
-        assert_eq!(destination_ok(Path::new(r"C:\Users\u\Desktop\www.ex.com"), &none), Ok(()));
+        assert_eq!(destination_ok(Path::new(crate::platform::w(r"C:\Users\u\Desktop\www.ex.com")), &none), Ok(()));
         assert_eq!(destination_ok(Path::new(r"\\?\C:\Users\u\x"), &none), Ok(()));
         for bad in [r"\\srv\share\x", r"\\?\UNC\srv\share\x", "//srv/share/x", r"\\.\COM1"] {
             assert_eq!(destination_ok(Path::new(bad), &none), Err(NETWORK_TEXT.to_string()), "{bad}");
         }
-        let link = |p: &Path| (p == Path::new(r"C:\Users\u\Linked")).then(|| PathBuf::from(r"\\srv\share"));
-        assert_eq!(destination_ok(Path::new(r"C:\Users\u\Linked\www.ex.com"), &link), Err(NETWORK_TEXT.to_string()));
-        assert_eq!(destination_ok(Path::new(r"C:\Users\u\Other\www.ex.com"), &link), Ok(()));
+        let link = |p: &Path| (p == Path::new(crate::platform::w(r"C:\Users\u\Linked"))).then(|| PathBuf::from(crate::platform::by_os(r"\\srv\share", "//srv/share")));
+        assert_eq!(destination_ok(Path::new(crate::platform::w(r"C:\Users\u\Linked\www.ex.com")), &link), Err(NETWORK_TEXT.to_string()));
+        assert_eq!(destination_ok(Path::new(crate::platform::w(r"C:\Users\u\Other\www.ex.com")), &link), Ok(()));
     }
 
     #[test]

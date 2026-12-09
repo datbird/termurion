@@ -505,7 +505,7 @@ mod tests {
     use super::*;
 
     fn download() -> Transfer {
-        terminal_download(Some("a.txt"), Some(PathBuf::from("C:\\dl\\a.txt")))
+        terminal_download(Some("a.txt"), Some(PathBuf::from(crate::platform::w("C:\\dl\\a.txt"))))
     }
 
     /// `FileTransferManager.m:270-318`: a download's submenu is Stop, Show in Finder, Remove from
@@ -559,18 +559,16 @@ mod tests {
     /// `getInfo:` (`:188-212`): the summary text for each status, with the destination line first.
     #[test]
     fn get_info_follows_iterm2() {
-        if !crate::platform::windows_only("get info follows iterm2") {
-            return;
-        }
         let mut t = download();
         t.status = Status::FinishedSuccessfully;
-        assert_eq!(t.info(), "a.txt\n\nStatus: Finished\nDestination: C:\\dl\\a.txt");
+        let dest = crate::platform::w("C:\\dl\\a.txt");
+        assert_eq!(t.info(), format!("a.txt\n\nStatus: Finished\nDestination: {dest}"));
         t.status = Status::FinishedWithError;
         t.error = "No data received.".into();
-        assert_eq!(t.info(), "a.txt\n\nStatus: Failed with error \u{201c}No data received.\u{201d}\nDestination: C:\\dl\\a.txt");
+        assert_eq!(t.info(), format!("a.txt\n\nStatus: Failed with error \u{201c}No data received.\u{201d}\nDestination: {dest}"));
         t.destination = None;
         t.status = Status::Cancelled;
-        assert_eq!(t.info(), "a.txt\n\nStatus: Canceled by user\nLocal path: C:\\dl\\a.txt");
+        assert_eq!(t.info(), format!("a.txt\n\nStatus: Canceled by user\nLocal path: {dest}"));
         t.status = Status::Cancelling;
         assert!(t.info().contains("Status: Waiting to cancel"));
         let up = secure_copy(Dir::Upload, "me", "host", "/tmp/a", Source::None);

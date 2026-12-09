@@ -373,16 +373,13 @@ mod tests {
 
     #[test]
     fn sound_names_are_judged() {
-        if !crate::platform::windows_only("sound names are judged") {
-            return;
-        }
         let asked = RefCell::new(Vec::<String>::new());
         let accept = |p: &Path| -> Option<LocalPath> {
             asked.borrow_mut().push(p.to_string_lossy().into_owned());
             None
         };
         let alias = |n: &str| n == "SystemAsterisk";
-        let win = Path::new("C:\\Windows");
+        let win = Path::new(crate::platform::w("C:\\Windows"));
         // The refusals: nothing reaches the judge, nothing becomes an alias.
         let long = "a".repeat(129);
         let longer = "a".repeat(300);
@@ -391,7 +388,7 @@ mod tests {
             "//evil/s/a.wav",
             "\\\\?\\UNC\\h\\s\\a.wav",
             "\\\\.\\pipe\\x",
-            "C:\\Media\\..\\..\\x.wav",
+            crate::platform::w("C:\\Media\\..\\..\\x.wav"),
             "..\\..\\x.wav",
             "sub\\x.wav",
             "a:b",
@@ -408,11 +405,13 @@ mod tests {
         assert!(matches!(resolve("SystemAsterisk", win, &alias, &accept), Some(s) if s.alias() == Some("SystemAsterisk")));
         // A bare name asks the judge for the Media folder, plain then with `.wav`; never anywhere else.
         assert!(resolve("Windows Ding", win, &alias, &accept).is_none());
-        assert_eq!(*asked.borrow(), vec!["C:\\Windows\\Media\\Windows Ding".to_string(), "C:\\Windows\\Media\\Windows Ding.wav".to_string()]);
-        // A drive path goes to the judge as typed.
-        asked.borrow_mut().clear();
-        assert!(resolve("D:\\sounds\\ok.wav", win, &alias, &accept).is_none());
-        assert_eq!(*asked.borrow(), vec!["D:\\sounds\\ok.wav".to_string()]);
+        assert_eq!(*asked.borrow(), vec![crate::platform::w("C:\\Windows\\Media\\Windows Ding").to_string(), crate::platform::w("C:\\Windows\\Media\\Windows Ding.wav").to_string()]);
+        // A drive path goes to the judge as typed (only a drive path is a file name here).
+        if crate::platform::IS_WINDOWS {
+            asked.borrow_mut().clear();
+            assert!(resolve("D:\\sounds\\ok.wav", win, &alias, &accept).is_none());
+            assert_eq!(*asked.borrow(), vec!["D:\\sounds\\ok.wav".to_string()]);
+        }
     }
 
     #[test]

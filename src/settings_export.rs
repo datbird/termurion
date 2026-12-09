@@ -435,40 +435,34 @@ mod tests {
 
     #[test]
     fn pending_import_follows_iterm2() {
-        if !crate::platform::windows_only("pending import follows iterm2") {
-            return;
-        }
-        let staged = PathBuf::from(r"C:\T\.termurion-import-U");
-        let that = |p: &Path| p == Path::new(r"C:\T\.termurion-import-U");
+        let staged = PathBuf::from(crate::platform::w(r"C:\T\.termurion-import-U"));
+        let that = |p: &Path| p == Path::new(crate::platform::w(r"C:\T\.termurion-import-U"));
         assert_eq!(pending(None, &that), Pending::None);
-        assert_eq!(pending(Some(r"C:\T\.termurion-import-U"), &that), Pending::Apply(staged.clone()));
-        assert_eq!(pending(Some(r"C:\T\.termurion-import-U"), &|_| false), Pending::Stale, "the folder is gone");
+        assert_eq!(pending(Some(crate::platform::w(r"C:\T\.termurion-import-U")), &that), Pending::Apply(staged.clone()));
+        assert_eq!(pending(Some(crate::platform::w(r"C:\T\.termurion-import-U")), &|_| false), Pending::Stale, "the folder is gone");
         assert_eq!(pending(Some(""), &that), Pending::Stale);
-        assert_eq!(staging_dir(Path::new(r"C:\T"), "U"), staged);
+        assert_eq!(staging_dir(Path::new(crate::platform::w(r"C:\T")), "U"), staged);
         // Beyond the plan: a trailing newline is ignored, and a marker naming a folder that is
         // not a staging folder, or a network path, is never applied (the folder is removed
         // afterwards).
-        assert_eq!(pending(Some("C:\\T\\.termurion-import-U\r\n"), &that), Pending::Apply(staged));
-        assert_eq!(pending(Some(r"C:\Users\u"), &|_| true), Pending::Stale);
-        assert_eq!(pending(Some(r"C:\T\.termurion-import-"), &|_| true), Pending::Stale);
+        assert_eq!(pending(Some(crate::platform::w("C:\\T\\.termurion-import-U\r\n")), &that), Pending::Apply(staged));
+        assert_eq!(pending(Some(crate::platform::w(r"C:\Users\u")), &|_| true), Pending::Stale);
+        assert_eq!(pending(Some(crate::platform::w(r"C:\T\.termurion-import-")), &|_| true), Pending::Stale);
         assert_eq!(pending(Some(r"\\h\s\.termurion-import-U"), &|_| true), Pending::Stale);
     }
 
     #[test]
     fn erase_plan_follows_iterm2() {
-        if !crate::platform::windows_only("erase plan follows iterm2") {
-            return;
-        }
         // The folder is iTerm2's `scriptsPath` (`IE:262-266`, `FM:236-252`): a custom folder
         // Termurion does not use (a space, missing, a file, a network path) falls back to the
         // default, and the typed folder is never erased (the Task 10 review's Critical 1).
-        struct Dirs(&'static [&'static str]);
+        struct Dirs(Vec<&'static str>);
         impl crate::scripts::Fs for Dirs {
             fn list(&self, _: &Path) -> Vec<(String, bool)> {
                 Vec::new()
             }
             fn is_file(&self, p: &Path) -> bool {
-                p == Path::new(r"E:\file")
+                p == Path::new(crate::platform::w(r"E:\file"))
             }
             fn is_dir(&self, p: &Path) -> bool {
                 self.0.iter().any(|d| Path::new(d) == p)
@@ -477,15 +471,15 @@ mod tests {
                 Some(dir.to_path_buf())
             }
         }
-        let fs = Dirs(&[r"E:\s", r"E:\My Files", r"C:\Users\John Smith\s"]);
-        let (appdata, home) = (Path::new(r"C:\A"), Path::new(r"C:\Users\John Smith"));
-        let d = Some(PathBuf::from(r"C:\A\Termurion\Scripts"));
+        let fs = Dirs(vec![crate::platform::w(r"E:\s"), crate::platform::w(r"E:\My Files"), crate::platform::w(r"C:\Users\John Smith\s")]);
+        let (appdata, home) = (Path::new(crate::platform::w(r"C:\A")), Path::new(crate::platform::w(r"C:\Users\John Smith")));
+        let d = Some(PathBuf::from(crate::platform::w(r"C:\A\Termurion\Scripts")));
         let erased = |on: bool, text: &str| scripts_to_erase(crate::scripts::scripts_folder(on, text, appdata, home, &fs));
         assert_eq!(erased(false, ""), d);
-        assert_eq!(erased(true, r"E:\s"), Some(PathBuf::from(r"E:\s")));
+        assert_eq!(erased(true, crate::platform::w(r"E:\s")), Some(PathBuf::from(crate::platform::w(r"E:\s"))));
         assert_eq!(erased(true, ""), d);
-        assert_eq!(erased(false, r"E:\s"), d);
-        for unused in [r"E:\My Files", r"~\s", r"E:\missing", r"E:\file", r"\\h\s", "//h/s"] {
+        assert_eq!(erased(false, crate::platform::w(r"E:\s")), d);
+        for unused in [crate::platform::w(r"E:\My Files"), r"~\s", crate::platform::w(r"E:\missing"), crate::platform::w(r"E:\file"), r"\\h\s", "//h/s"] {
             assert_eq!(erased(true, unused), d, "{unused}");
         }
         // A Scripts folder on a network path (a redirected %APPDATA%) is never erased.
@@ -493,8 +487,8 @@ mod tests {
         assert_eq!(scripts_to_erase(PathBuf::from("//h/s/Scripts")), None);
         let p = |s: &str| PathBuf::from(s);
         assert_eq!(
-            erase_list(&[p(r"A\settings.toml"), p(r"A\Scripts")], Some((Path::new(r"E:\s"), vec![p(r"E:\s\a.py")]))),
-            [p(r"A\settings.toml"), p(r"A\Scripts"), p(r"E:\s\a.py")]
+            erase_list(&[p(r"A\settings.toml"), p(r"A\Scripts")], Some((Path::new(crate::platform::w(r"E:\s")), vec![p(crate::platform::w(r"E:\s\a.py"))]))),
+            [p(r"A\settings.toml"), p(r"A\Scripts"), p(crate::platform::w(r"E:\s\a.py"))]
         );
         assert_eq!(erase_list(&[p(r"A\x")], None), [p(r"A\x")]);
         assert_eq!(dry_run_line(Path::new("A\\x")), "[Erase dry-run] would remove A\\x");

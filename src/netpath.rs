@@ -628,7 +628,8 @@ mod tests {
     use std::path::PathBuf;
 
     /// Links by path (lower case, `\`); every read is recorded.
-    fn links<'a>(map: &'static [(&'static str, &'static str)], seen: &'a RefCell<Vec<String>>) -> impl Fn(&Path) -> Option<PathBuf> + 'a {
+    fn links<'a>(map: &[(&str, &str)], seen: &'a RefCell<Vec<String>>) -> impl Fn(&Path) -> Option<PathBuf> + 'a {
+        let map: Vec<(String, String)> = map.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         move |p: &Path| {
             let key = p.to_string_lossy().to_lowercase();
             seen.borrow_mut().push(key.clone());
@@ -661,38 +662,37 @@ mod tests {
 
     #[test]
     fn ancestor_links_are_followed_root_first_and_checked() {
-        if !crate::platform::windows_only("ancestor links are followed root first and checked") {
-            return;
-        }
         let p = Probe { drives: Arc::new(FakeDrives), ..Probe::default() };
-        let map: &'static [(&str, &str)] = &[(r"c:\proj\unc", r"\\srv\s"), (r"c:\proj\mapped", r"Z:\"), (r"c:\proj\ok", r"C:\other"), (r"c:\proj\rel", "ok")];
+        let map: Vec<(&str, &str)> = vec![(crate::platform::w(r"c:\proj\unc"), crate::platform::by_os(r"\\srv\s", "//srv/s")), (crate::platform::w(r"c:\proj\mapped"), crate::platform::w(r"Z:\")), (crate::platform::w(r"c:\proj\ok"), crate::platform::w(r"C:\other")), (crate::platform::w(r"c:\proj\rel"), "ok")];
         let seen = RefCell::new(Vec::new());
-        let rl = links(map, &seen);
-        assert!(!may_probe_with(r"C:\proj\unc\x.txt", &p, &rl, &Budget::new(50)));
+        let rl = links(&map, &seen);
+        assert!(!may_probe_with(crate::platform::w(r"C:\proj\unc\x.txt"), &p, &rl, &Budget::new(50)));
         assert!(!seen.borrow().iter().any(|s| s.ends_with("x.txt")), "the leaf was read under a link: {:?}", seen.borrow());
-        assert!(!may_probe_with(r"C:\proj\mapped\sub\x.txt", &p, &rl, &Budget::new(50)));
-        assert!(may_probe_with(r"C:\proj\ok\x.txt", &p, &rl, &Budget::new(50)));
-        assert!(may_probe_with(r"C:\proj\rel\x.txt", &p, &rl, &Budget::new(50)));
+        // A mapped drive (Z:) is a Windows drive concept.
+        if crate::platform::IS_WINDOWS {
+            assert!(!may_probe_with(r"C:\proj\mapped\sub\x.txt", &p, &rl, &Budget::new(50)));
+        }
+        assert!(may_probe_with(crate::platform::w(r"C:\proj\ok\x.txt"), &p, &rl, &Budget::new(50)));
+        assert!(may_probe_with(crate::platform::w(r"C:\proj\rel\x.txt"), &p, &rl, &Budget::new(50)));
         // The leaf itself may be the link.
-        assert!(!may_probe_with(r"C:\proj\mapped", &p, &rl, &Budget::new(50)));
+        if crate::platform::IS_WINDOWS {
+            assert!(!may_probe_with(r"C:\proj\mapped", &p, &rl, &Budget::new(50)));
+        }
     }
 
     #[test]
     fn link_reads_count_toward_the_budget() {
-        if !crate::platform::windows_only("link reads count toward the budget") {
-            return;
-        }
         let seen = RefCell::new(Vec::new());
         let rl = links(&[], &seen);
         let p = Probe::default();
         let b = Budget::new(3);
-        assert!(!may_probe_with(r"C:\a\b\c\d\e.txt", &p, &rl, &b), "six folders and files, three reads");
+        assert!(!may_probe_with(crate::platform::w(r"C:\a\b\c\d\e.txt"), &p, &rl, &b), "six folders and files, three reads");
         assert_eq!(seen.borrow().len(), 3);
         // Folders already found local are not read again.
         let b = Budget::new(10);
-        assert!(may_probe_with(r"C:\a\b\x.txt", &p, &rl, &b));
+        assert!(may_probe_with(crate::platform::w(r"C:\a\b\x.txt"), &p, &rl, &b));
         let before = b.left();
-        assert!(may_probe_with(r"C:\a\b\y.txt", &p, &rl, &b));
+        assert!(may_probe_with(crate::platform::w(r"C:\a\b\y.txt"), &p, &rl, &b));
         assert_eq!(before - b.left(), 1, "only the new file is read");
     }
 
@@ -751,23 +751,20 @@ mod tests {
         assert!(!judge(Path::new(r"W:\a"), &none, &d), "a letter onto a mapped drive");
         assert!(!judge(Path::new(r"V:\a"), &none, &d), "a loop ends");
         // The target is itself judged for links: U: is C:\j, a junction to a share.
-        let read = |p: &Path| (p == Path::new(r"C:\j")).then(|| PathBuf::from(r"\\attacker\share"));
+        let read = |p: &Path| (p == Path::new(r"C:\j")).then(|| PathBuf::from(crate::platform::by_os(r"\\attacker\share", "//attacker/share")));
         assert!(!judge(Path::new(r"U:\f"), &read, &d));
     }
 
     #[test]
     fn a_link_targets_own_folders_are_walked_root_first() {
-        if !crate::platform::windows_only("a link targets own folders are walked root first") {
-            return;
-        }
         // C:\j -> D:\x\y and D:\x -> \\attacker\share: D:\x must be read before D:\x\y is.
         let seen = RefCell::new(Vec::new());
-        let map: &'static [(&str, &str)] = &[(r"c:\j", r"D:\x\y"), (r"d:\x", r"\\attacker\share")];
-        let rl = links(map, &seen);
-        assert!(!judge(Path::new(r"C:\j\f.txt"), &rl, &Subst::new()));
+        let map: Vec<(&str, &str)> = vec![(crate::platform::w(r"c:\j"), crate::platform::w(r"D:\x\y")), (crate::platform::w(r"d:\x"), crate::platform::by_os(r"\\attacker\share", "//attacker/share"))];
+        let rl = links(&map, &seen);
+        assert!(!judge(Path::new(crate::platform::w(r"C:\j\f.txt")), &rl, &Subst::new()));
         let reads = seen.borrow().clone();
-        let x = reads.iter().position(|r| r == r"d:\x").expect("the folder D: x was read");
-        assert!(reads.iter().position(|r| r == r"d:\x\y").is_none_or(|y| x < y), "root first: {reads:?}");
+        let x = reads.iter().position(|r| r == crate::platform::w(r"d:\x")).expect("the folder D: x was read");
+        assert!(reads.iter().position(|r| r == crate::platform::w(r"d:\x\y")).is_none_or(|y| x < y), "root first: {reads:?}");
         assert!(!reads.iter().any(|r| r.ends_with("f.txt")), "{reads:?}");
     }
 
@@ -777,22 +774,19 @@ mod tests {
     /// link there to a share must be found before anything below it is read.
     #[test]
     fn a_chain_of_relative_links_is_walked_where_windows_resolves_it() {
-        if !crate::platform::windows_only("a chain of relative links is walked where windows resolves it") {
-            return;
-        }
         let seen = RefCell::new(Vec::new());
-        let map: &'static [(&str, &str)] = &[(r"c:\r\d", r"x\y"), (r"c:\r\x\y\l", r"..\z"), (r"c:\r\x\z", r"\\attacker\share")];
-        let rl = links(map, &seen);
-        assert!(!judge(Path::new(r"C:\r\d\l\f"), &rl, &Subst::new()), "the chain ends on a share");
+        let map: Vec<(&str, &str)> = vec![(crate::platform::w(r"c:\r\d"), crate::platform::w(r"x\y")), (crate::platform::w(r"c:\r\x\y\l"), crate::platform::w(r"..\z")), (crate::platform::w(r"c:\r\x\z"), crate::platform::by_os(r"\\attacker\share", "//attacker/share"))];
+        let rl = links(&map, &seen);
+        assert!(!judge(Path::new(crate::platform::w(r"C:\r\d\l\f")), &rl, &Subst::new()), "the chain ends on a share");
         let reads = seen.borrow().clone();
-        assert!(reads.iter().any(|r| r == r"c:\r\x\z"), "the redirected place was read: {reads:?}");
-        assert!(!reads.iter().any(|r| r == r"c:\r\z" || r.ends_with(r"\f")), "nothing lexical or below the share link was read: {reads:?}");
+        assert!(reads.iter().any(|r| r == crate::platform::w(r"c:\r\x\z")), "the redirected place was read: {reads:?}");
+        assert!(!reads.iter().any(|r| r == crate::platform::w(r"c:\r\z") || r.ends_with(&format!("{}f", std::path::MAIN_SEPARATOR))), "nothing lexical or below the share link was read: {reads:?}");
         // A chain that stays local is accepted, and every component read is on the resolved path.
         let seen = RefCell::new(Vec::new());
-        let map: &'static [(&str, &str)] = &[(r"c:\r\d", r"x\y"), (r"c:\r\x\y\l", r"..\z")];
-        let rl = links(map, &seen);
-        assert!(judge(Path::new(r"C:\r\d\l\f"), &rl, &Subst::new()));
-        assert!(seen.borrow().iter().any(|r| r == r"c:\r\x\z\f"), "{:?}", seen.borrow());
+        let map: Vec<(&str, &str)> = vec![(crate::platform::w(r"c:\r\d"), crate::platform::w(r"x\y")), (crate::platform::w(r"c:\r\x\y\l"), crate::platform::w(r"..\z"))];
+        let rl = links(&map, &seen);
+        assert!(judge(Path::new(crate::platform::w(r"C:\r\d\l\f")), &rl, &Subst::new()));
+        assert!(seen.borrow().iter().any(|r| r == crate::platform::w(r"c:\r\x\z\f")), "{:?}", seen.borrow());
     }
 
     /// Judge round 5, item 2: Win32 collapses `.` and `..` lexically before any link is resolved
@@ -801,13 +795,10 @@ mod tests {
     /// redirected C:\r\x\f), and `C:\r\d\..\..\f` is C:\f. A link there to a share is found.
     #[test]
     fn a_parent_step_is_collapsed_before_any_link_is_read() {
-        if !crate::platform::windows_only("a parent step is collapsed before any link is read") {
-            return;
-        }
-        let map: &'static [(&str, &str)] = &[(r"c:\r\d", r"x\y"), (r"c:\r\f", r"\\attacker\share"), (r"c:\f", r"\\attacker\share")];
-        for (path, real, never) in [(r"C:\r\d\..\f", r"c:\r\f", r"c:\r\x\f"), (r"C:\r\d\..\..\f", r"c:\f", r"c:\r\f"), (r"C:\r\.\d\..\f", r"c:\r\f", r"c:\r\x\f")] {
+        let map: Vec<(&str, &str)> = vec![(crate::platform::w(r"c:\r\d"), crate::platform::w(r"x\y")), (crate::platform::w(r"c:\r\f"), crate::platform::by_os(r"\\attacker\share", "//attacker/share")), (crate::platform::w(r"c:\f"), crate::platform::by_os(r"\\attacker\share", "//attacker/share"))];
+        for (path, real, never) in [(crate::platform::w(r"C:\r\d\..\f"), crate::platform::w(r"c:\r\f"), crate::platform::w(r"c:\r\x\f")), (crate::platform::w(r"C:\r\d\..\..\f"), crate::platform::w(r"c:\f"), crate::platform::w(r"c:\r\f")), (crate::platform::w(r"C:\r\.\d\..\f"), crate::platform::w(r"c:\r\f"), crate::platform::w(r"c:\r\x\f"))] {
             let seen = RefCell::new(Vec::new());
-            let rl = links(map, &seen);
+            let rl = links(&map, &seen);
             assert!(!judge(Path::new(path), &rl, &Subst::new()), "{path} is {real}, a link to a share");
             let reads = seen.borrow().clone();
             assert!(reads.iter().any(|r| r == real), "{path}: the real place was read: {reads:?}");
@@ -815,15 +806,17 @@ mod tests {
         }
         // A link and a parent step after it: `C:\r\d\l\..\g` is C:\r\d\g, below the link's target.
         let seen = RefCell::new(Vec::new());
-        let rl = links(map, &seen);
-        assert!(judge(Path::new(r"C:\r\d\l\..\g"), &rl, &Subst::new()));
-        assert!(seen.borrow().iter().any(|r| r == r"c:\r\x\y\g"), "{:?}", seen.borrow());
-        assert!(!seen.borrow().iter().any(|r| r.ends_with(r"\l")), "the collapsed step is never read: {:?}", seen.borrow());
+        let rl = links(&map, &seen);
+        assert!(judge(Path::new(crate::platform::w(r"C:\r\d\l\..\g")), &rl, &Subst::new()));
+        assert!(seen.borrow().iter().any(|r| r == crate::platform::w(r"c:\r\x\y\g")), "{:?}", seen.borrow());
+        assert!(!seen.borrow().iter().any(|r| r.ends_with(&format!("{}l", std::path::MAIN_SEPARATOR))), "the collapsed step is never read: {:?}", seen.borrow());
         // A verbatim path is not collapsed by Win32: a parent or current step in it is refused unread.
-        for path in [r"\\?\C:\r\d\..\f", r"\\?\C:\r\.\f"] {
-            let seen = RefCell::new(Vec::new());
-            assert!(!judge(Path::new(path), &links(map, &seen), &Subst::new()), "{path}");
-            assert!(seen.borrow().is_empty(), "{path}: {:?}", seen.borrow());
+        if crate::platform::IS_WINDOWS {
+            for path in [r"\\?\C:\r\d\..\f", r"\\?\C:\r\.\f"] {
+                let seen = RefCell::new(Vec::new());
+                assert!(!judge(Path::new(path), &links(&map, &seen), &Subst::new()), "{path}");
+                assert!(seen.borrow().is_empty(), "{path}: {:?}", seen.borrow());
+            }
         }
     }
 

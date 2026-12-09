@@ -851,13 +851,10 @@ mod tests {
     /// that resolves to git, in a line or an argument vector.
     #[test]
     fn a_member_never_runs_git_unchecked() {
-        if !crate::platform::windows_only("a member never runs git unchecked") {
-            return;
-        }
         use std::path::{Path, PathBuf};
         let path_of = |name: &Path| -> Option<PathBuf> {
             let n = name.to_string_lossy().to_ascii_lowercase();
-            Some(PathBuf::from(if n == "git" || n == "mygit" { r"C:\Git\cmd\git.exe".to_string() } else { format!(r"C:\bin\{n}.exe") }))
+            Some(PathBuf::from(if n == "git" || n == "mygit" { crate::platform::w(r"C:\Git\cmd\git.exe").to_string() } else { crate::platform::w(&format!(r"C:\bin\{n}.exe")).to_string() }))
         };
         for plan in [
             command_plan("git diff \\(gitBase)", "HEAD").unwrap(),
@@ -881,7 +878,7 @@ mod tests {
         }
         assert_eq!(member_line(Plan::Line("claude --resume".into()), &path_of), Ok(Some("claude --resume".into())));
         assert_eq!(member_line(Plan::Profile, &path_of), Ok(None));
-        assert_eq!(member_line(Plan::Argv(vec!["tool".into(), "a b".into()]), &path_of), Ok(Some(r#"C:\bin\tool.exe "a b""#.into())));
+        assert_eq!(member_line(Plan::Argv(vec!["tool".into(), "a b".into()]), &path_of), Ok(Some(format!(r#"{} "a b""#, crate::platform::w(r"C:\bin\tool.exe")))));
     }
 
     /// 13y1 Task 5 item 1, minor (round 3): the digest check is against what is about to run, the saved

@@ -257,46 +257,45 @@ mod tests {
 
     #[test]
     fn new_script_paths_follow_iterm2() {
-        if !crate::platform::windows_only("new script paths follow iterm2") {
-            return;
-        }
-        let s = p(r"C:\S");
-        assert_eq!(destination(Env::Basic, &p(r"C:\S\tool.py"), &s), p(r"C:\S\tool.py"));
-        assert_eq!(container(&p(r"C:\S\sub\tool"), &s), p(r"C:\S\sub\tool"));
-        assert_eq!(destination(Env::Full, &p(r"C:\S\sub\tool"), &s), p(r"C:\S\sub\tool\tool\tool.py"));
+        let s = p(crate::platform::w(r"C:\S"));
+        assert_eq!(destination(Env::Basic, &p(crate::platform::w(r"C:\S\tool.py")), &s), p(crate::platform::w(r"C:\S\tool.py")));
+        assert_eq!(container(&p(crate::platform::w(r"C:\S\sub\tool")), &s), p(crate::platform::w(r"C:\S\sub\tool")));
+        assert_eq!(destination(Env::Full, &p(crate::platform::w(r"C:\S\sub\tool")), &s), p(crate::platform::w(r"C:\S\sub\tool\tool\tool.py")));
         // A place outside Scripts falls back to Scripts\name.
-        assert_eq!(container(&p(r"D:\x\tool"), &s), p(r"C:\S\tool"));
-        assert_eq!(destination(Env::Full, &p(r"D:\x\tool"), &s), p(r"C:\S\tool\tool\tool.py"));
-        assert!(under_scripts(&p(r"C:\S"), &s));
-        assert!(under_scripts(&p(r"C:\S\a"), &s));
-        assert!(!under_scripts(&p(r"C:\Sx"), &s));
+        assert_eq!(container(&p(crate::platform::w(r"D:\x\tool")), &s), p(crate::platform::w(r"C:\S\tool")));
+        assert_eq!(destination(Env::Full, &p(crate::platform::w(r"D:\x\tool")), &s), p(crate::platform::w(r"C:\S\tool\tool\tool.py")));
+        assert!(under_scripts(&p(crate::platform::w(r"C:\S")), &s));
+        assert!(under_scripts(&p(crate::platform::w(r"C:\S\a")), &s));
+        assert!(!under_scripts(&p(crate::platform::w(r"C:\Sx")), &s));
         // Windows paths ignore case and take either separator.
-        assert!(under_scripts(&p(r"c:\s\a"), &s));
-        assert!(under_scripts(&p("C:/S/a"), &s));
-        assert!(under_scripts(&p(r"C:\S\"), &s));
-        assert_eq!(container(&p(r"c:\s\Tool"), &s), p(r"C:\S\Tool"));
+        assert!(under_scripts(&p(crate::platform::w(r"c:\s\a")), &s));
+        assert!(under_scripts(&p(crate::platform::w("C:/S/a")), &s));
+        assert!(under_scripts(&p(crate::platform::w(r"C:\S\")), &s));
+        assert_eq!(container(&p(crate::platform::w(r"c:\s\Tool")), &s), p(crate::platform::w(r"C:\S\Tool")));
         // A Scripts folder in the local long-path form matches the dialog's plain path, and
         // the container is spelled from the Scripts folder.
-        let long = p(r"\\?\D:\S");
-        assert!(under_scripts(&p(r"D:\S\a"), &long));
-        assert!(under_scripts(&p(r"\\?\D:\S\a"), &p(r"D:\S")));
-        assert_eq!(container(&p(r"D:\S\sub\a"), &long), p(r"\\?\D:\S\sub\a"));
+        if crate::platform::IS_WINDOWS {
+            let long = p(r"\\?\D:\S");
+            assert!(under_scripts(&p(r"D:\S\a"), &long));
+            assert!(under_scripts(&p(r"\\?\D:\S\a"), &p(r"D:\S")));
+            assert_eq!(container(&p(r"D:\S\sub\a"), &long), p(r"\\?\D:\S\sub\a"));
+        }
         // `..` is resolved before comparing: out of Scripts is out, back in is in.
-        assert!(!under_scripts(&p(r"C:\S\..\x\a"), &s));
-        assert!(under_scripts(&p(r"C:\S\x\..\a"), &s));
-        assert_eq!(container(&p(r"C:\S\x\..\a"), &s), p(r"C:\S\a"));
-        assert!(!under_scripts(&p(r"C:\..\..\S\a"), &p(r"D:\S")));
+        assert!(!under_scripts(&p(crate::platform::w(r"C:\S\..\x\a")), &s));
+        assert!(under_scripts(&p(crate::platform::w(r"C:\S\x\..\a")), &s));
+        assert_eq!(container(&p(crate::platform::w(r"C:\S\x\..\a")), &s), p(crate::platform::w(r"C:\S\a")));
+        assert!(!under_scripts(&p(crate::platform::w(r"C:\..\..\S\a")), &p(crate::platform::w(r"D:\S"))));
         // A share is never the local folder of the same name.
         assert!(!under_scripts(&p(r"\\srv\S\a"), &p(r"\srv\S")));
 
         let deps = ["requests".to_string(), "--index-url=https://h/simple".to_string()];
-        let files = full_environment_files(&p(r"C:\S\tool"), "tool", &deps, "3.12", "print(1)\n", None);
+        let files = full_environment_files(&p(crate::platform::w(r"C:\S\tool")), "tool", &deps, "3.12", "print(1)\n", None);
         assert_eq!(
             files,
-            vec![(p(r"C:\S\tool\setup.cfg"), rt::setup_cfg_text("tool", &["requests".to_string()], true, "3.12", 72)), (p(r"C:\S\tool\tool\tool.py"), "print(1)\n".to_string())]
+            vec![(p(crate::platform::w(r"C:\S\tool\setup.cfg")), rt::setup_cfg_text("tool", &["requests".to_string()], true, "3.12", 72)), (p(crate::platform::w(r"C:\S\tool\tool\tool.py")), "print(1)\n".to_string())]
         );
         let old = rt::setup_cfg_text("kept", &[], true, "3.9", 3);
-        assert_eq!(full_environment_files(&p(r"C:\S\tool"), "tool", &[], "3.12", "", Some(&old))[0].1, rt::setup_cfg_text("kept", &[], true, "3.12", 3));
+        assert_eq!(full_environment_files(&p(crate::platform::w(r"C:\S\tool")), "tool", &[], "3.12", "", Some(&old))[0].1, rt::setup_cfg_text("kept", &[], true, "3.12", 3));
         // setup.cfg records the version built (the marker's), not the one picked.
         let marker = rt::Marker { schema: 1, backend: "venv".into(), uv_version: String::new(), python: "3.12".into(), remapped_from: Some("3.11".into()) };
         assert_eq!(built_python(Some(&marker.json()), "3.11"), "3.12");

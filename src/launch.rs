@@ -447,13 +447,12 @@ mod tests {
     /// Review Focus 1: the command line is a closed set of shapes.
     #[test]
     fn requests_follow_the_command_line() {
-        if !crate::platform::windows_only("requests follow the command line") {
-            return;
-        }
-        let cwd = Path::new(r"C:\w");
+        let w = crate::platform::w;
+        let cwd_text = w(r"C:\w");
+        let cwd = Path::new(&cwd_text);
         assert_eq!(parse(&[], cwd), Ok(Request::Reopen));
-        assert_eq!(parse(&args(&["a.ps1"]), cwd), Ok(Request::Open { paths: vec![PathBuf::from(r"C:\w\a.ps1")] }));
-        assert_eq!(parse(&args(&["D:\\x", "e.sh"]), cwd), Ok(Request::Open { paths: vec![PathBuf::from(r"D:\x"), PathBuf::from(r"C:\w\e.sh")] }));
+        assert_eq!(parse(&args(&["a.ps1"]), cwd), Ok(Request::Open { paths: vec![PathBuf::from(w(r"C:\w\a.ps1"))] }));
+        assert_eq!(parse(&args(&[&w(r"D:\x"), "e.sh"]), cwd), Ok(Request::Open { paths: vec![PathBuf::from(w(r"D:\x")), PathBuf::from(w(r"C:\w\e.sh"))] }));
         assert_eq!(parse(&args(&["--url", "ssh://h"]), cwd), Ok(Request::Url { url: "ssh://h".into() }));
         assert_eq!(parse(&args(&["--url"]), cwd), Err(USAGE.to_string()));
         assert_eq!(parse(&args(&["--new-window"]), cwd), Ok(Request::NewWindow { guid: None }));
@@ -487,10 +486,8 @@ mod tests {
     /// P24: `-Embedding` only alone; the Explorer drive-root quirk is repaired, any other quote refused.
     #[test]
     fn hostile_command_lines_are_refused() {
-        if !crate::platform::windows_only("hostile command lines are refused") {
-            return;
-        }
-        let cwd = Path::new(r"C:\w");
+        let cwd_text = crate::platform::w(r"C:\w");
+        let cwd = Path::new(&cwd_text);
         for bad in [
             &["-Embedding", "a.ps1"][..],
             &["a.ps1", "/Embedding"],
@@ -510,8 +507,10 @@ mod tests {
             assert_eq!(parse(&args(bad), cwd), Err(USAGE.to_string()), "{bad:?}");
         }
         // Explorer on a drive root passes `"D:\"`, which the argv parser reads as `D:"`.
-        assert_eq!(parse(&args(&["D:\""]), cwd), Ok(Request::Open { paths: vec![PathBuf::from(r"D:\")] }));
-        assert_eq!(parse(&args(&["DD:\""]), cwd), Err(USAGE.to_string()));
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(parse(&args(&["D:\""]), cwd), Ok(Request::Open { paths: vec![PathBuf::from(r"D:\")] }));
+            assert_eq!(parse(&args(&["DD:\""]), cwd), Err(USAGE.to_string()));
+        }
         let long = "a".repeat(32_768);
         assert!(parse(&args(&[&long]), cwd).is_err());
         let many: Vec<String> = (0..20).map(|i| format!("f{i}.sh")).collect();

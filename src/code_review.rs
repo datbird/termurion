@@ -640,27 +640,24 @@ mod tests {
     /// a dashed git-<sub>, or a name that resolves to git): git runs only through `git_state::launch`.
     #[test]
     fn a_review_never_runs_git() {
-        if !crate::platform::windows_only("a review never runs git") {
-            return;
-        }
         use std::path::PathBuf;
         let path_of = |name: &Path| -> Option<PathBuf> {
             let n = name.to_string_lossy().to_ascii_lowercase();
             Some(PathBuf::from(match n.as_str() {
-                "git" | "mygit" => r"C:\Git\cmd\git.exe".to_string(),
-                _ if n.contains('\\') => n.clone(),
-                _ if name.extension().is_some() => format!(r"C:\bin\{n}"),
-                _ => format!(r"C:\bin\{n}.exe"),
+                "git" | "mygit" => crate::platform::w(r"C:\Git\cmd\git.exe").to_string(),
+                _ if n.contains(['\\', '/']) => n.clone(),
+                _ if name.extension().is_some() => crate::platform::w(&format!(r"C:\bin\{n}")).to_string(),
+                _ => crate::platform::w(&format!(r"C:\bin\{n}.exe")).to_string(),
             }))
         };
         // Final findings r2 3: every name Windows reads as git.exe (trailing dots and spaces, a stream)
         // or as another item (an 8.3 short name).
-        for argv0 in ["git", "GIT.exe", r"C:\Program Files\Git\cmd\git.exe", "mygit", "Git-Log", r"C:\Program Files\Git\mingw64\libexec\git-core\git-diff.exe", "git.exe.", "git.exe..", "git.exe ", "git. .", r"C:\Git\cmd\git.exe.", "git.exe::$DATA", "GIT~1.EXE"] {
+        for argv0 in ["git", "GIT.exe", crate::platform::w(r"C:\Program Files\Git\cmd\git.exe"), "mygit", "Git-Log", crate::platform::w(r"C:\Program Files\Git\mingw64\libexec\git-core\git-diff.exe"), "git.exe.", "git.exe..", "git.exe ", "git. .", crate::platform::w(r"C:\Git\cmd\git.exe."), "git.exe::$DATA", "GIT~1.EXE"] {
             assert_eq!(review_program(argv0, &path_of), Err(crate::workgroup_run::GIT_ONLY_IN_DIFF.to_string()), "{argv0}");
         }
-        assert_eq!(review_program("claude", &path_of), Ok(PathBuf::from(r"C:\bin\claude.exe")));
-        assert_eq!(review_program("codex", &path_of), Ok(PathBuf::from(r"C:\bin\codex.exe")));
-        assert!(review_program(r"C:\t\x.cmd", &path_of).is_err(), "a batch file");
+        assert_eq!(review_program("claude", &path_of), Ok(PathBuf::from(crate::platform::w(r"C:\bin\claude.exe"))));
+        assert_eq!(review_program("codex", &path_of), Ok(PathBuf::from(crate::platform::w(r"C:\bin\codex.exe"))));
+        assert!(review_program(crate::platform::w(r"C:\t\x.cmd"), &path_of).is_err(), "a batch file");
     }
     use crate::workgroup::Mode;
     use std::path::Path;

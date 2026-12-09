@@ -1330,14 +1330,14 @@ mod tests {
 
     #[test]
     fn finds_a_path_with_line_and_column() {
-        if !crate::platform::windows_only("finds a path with line and column") {
-            return;
-        }
         let (_td, d) = dir("linecol", &["src/main.rs"]);
         let (b, a) = click("error at src/ma|in.rs:12:5: oops");
         assert_eq!(find_path(&b, &a, Some(&d), &Probe::default()), Some((d.join("src/main.rs"), Some(12), Some(5))));
-        let (b, a) = click("src\\ma|in.rs(7,3): error C2065");
-        assert_eq!(find_path(&b, &a, Some(&d), &Probe::default()), Some((d.join("src\\main.rs"), Some(7), Some(3))));
+        // A backslash is a folder separator only on Windows.
+        if crate::platform::IS_WINDOWS {
+            let (b, a) = click("src\\ma|in.rs(7,3): error C2065");
+            assert_eq!(find_path(&b, &a, Some(&d), &Probe::default()), Some((d.join("src\\main.rs"), Some(7), Some(3))));
+        }
         let (b, a) = click("src/main.r|s");
         assert_eq!(find_path(&b, &a, Some(&d), &Probe::default()), Some((d.join("src/main.rs"), None, None)));
     }
@@ -1549,16 +1549,13 @@ mod tests {
     /// never the program, and passes the context-free list and the program's syntax rule.
     #[test]
     fn handler_variables_are_one_argument_each() {
-        if !crate::platform::windows_only("handler variables are one argument each") {
-            return;
-        }
         let v = |vals: &[&str]| vals.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         let (t0, t1) = (var_token(0), var_token(1));
         let url = "https://a/b";
-        assert_eq!(handler_plan(&format!("open.exe {t0} {URL_TOKEN}"), url, &v(&["My Title  with spaces"]), &fake_resolve), spawn_of(r"C:\t\open.exe", &["My Title  with spaces", url]));
-        assert_eq!(handler_plan(&format!("open.exe --t={t0} --p={t1}"), url, &v(&["a b", "C:\\x y"]), &fake_resolve), spawn_of(r"C:\t\open.exe", &["--t=a b", "--p=C:\\x y", url]));
+        assert_eq!(handler_plan(&format!("open.exe {t0} {URL_TOKEN}"), url, &v(&["My Title  with spaces"]), &fake_resolve), spawn_of(crate::platform::w(r"C:\t\open.exe"), &["My Title  with spaces", url]));
+        assert_eq!(handler_plan(&format!("open.exe --t={t0} --p={t1}"), url, &v(&["a b", crate::platform::w("C:\\x y")]), &fake_resolve), spawn_of(crate::platform::w(r"C:\t\open.exe"), &["--t=a b", &format!("--p={}", crate::platform::w("C:\\x y")), url]));
         for program in [t0.to_string(), format!("{t0}\\open.exe"), format!("\"{t0}\"")] {
-            assert_eq!(handler_plan(&format!("{program} {URL_TOKEN}"), url, &v(&["C:\\t"]), &fake_resolve), Err(Refusal::VariableInProgram), "{program}");
+            assert_eq!(handler_plan(&format!("{program} {URL_TOKEN}"), url, &v(&[crate::platform::w("C:\\t")]), &fake_resolve), Err(Refusal::VariableInProgram), "{program}");
         }
         for bad in ["a&calc", "a\"b", "x\n", "a\\", "a\u{E000}b"] {
             assert_eq!(handler_plan(&format!("open.exe {t0}"), url, &v(&[bad]), &fake_resolve), Err(Refusal::VariableUnsafe), "{bad:?}");
@@ -1568,26 +1565,23 @@ mod tests {
 
     #[test]
     fn handler_forwarders_are_refused() {
-        if !crate::platform::windows_only("handler forwarders are refused") {
-            return;
-        }
         for program in [
-            r"C:\Windows\System32\conhost.exe",
-            r"C:\Windows\System32\forfiles.exe",
-            r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\WT.EXE",
-            r"C:\Program Files\Git\usr\bin\sh.exe",
-            r"C:\msys64\usr\bin\zsh.exe",
-            r"C:\Windows\System32\rundll32.exe",
-            r"C:\Windows\SysWOW64\regsvr32.exe",
-            r"C:\Windows\System32\msiexec.exe",
-            r"C:\Windows\System32\certutil.exe",
-            r"C:\Windows\System32\cmd.exe",
-            r"C:\tools\Cmd.com",
+            crate::platform::w(r"C:\Windows\System32\conhost.exe"),
+            crate::platform::w(r"C:\Windows\System32\forfiles.exe"),
+            crate::platform::w(r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\WT.EXE"),
+            crate::platform::w(r"C:\Program Files\Git\usr\bin\sh.exe"),
+            crate::platform::w(r"C:\msys64\usr\bin\zsh.exe"),
+            crate::platform::w(r"C:\Windows\System32\rundll32.exe"),
+            crate::platform::w(r"C:\Windows\SysWOW64\regsvr32.exe"),
+            crate::platform::w(r"C:\Windows\System32\msiexec.exe"),
+            crate::platform::w(r"C:\Windows\System32\certutil.exe"),
+            crate::platform::w(r"C:\Windows\System32\cmd.exe"),
+            crate::platform::w(r"C:\tools\Cmd.com"),
         ] {
             assert_eq!(handler_plan(&format!(r#""{program}" {URL_TOKEN}"#), "https://a/b", &[], &fake_resolve), Err(Refusal::Forwarder), "{program}");
         }
         assert_eq!(handler_plan(&format!("cmd.exe /c start \"\" {URL_TOKEN}"), "https://a/b", &[], &fake_resolve), Err(Refusal::Forwarder));
-        assert_eq!(handler_plan(&format!(r#""C:\t\shell.exe" {URL_TOKEN}"#), "https://a/b", &[], &fake_resolve), spawn_of(r"C:\t\shell.exe", &["https://a/b"]), "a stem is matched whole");
+        assert_eq!(handler_plan(&format!(r#""C:\t\shell.exe" {URL_TOKEN}"#), "https://a/b", &[], &fake_resolve), spawn_of(crate::platform::w(r"C:\t\shell.exe"), &["https://a/b"]), "a stem is matched whole");
     }
 
     #[test]
@@ -1757,9 +1751,6 @@ mod tests {
 
     #[test]
     fn ignored_paths_are_not_found() {
-        if !crate::platform::windows_only("ignored paths are not found") {
-            return;
-        }
         let (_td, d) = dir("ignored", &["x.txt"]);
         let here = d.to_string_lossy().to_string();
         assert_eq!(find_path("", "x.txt", Some(&d), &Probe::default()).map(|(p, _, _)| p), Some(d.join("x.txt")));
@@ -1767,11 +1758,13 @@ mod tests {
         let ignoring = Probe::from_settings(&here, false, Arc::new(crate::netpath::LocalDrives));
         assert_eq!(find_path("", "x.txt", Some(&d), &ignoring), None);
         assert_eq!(find_path("", &d.join("x.txt").to_string_lossy(), None, &ignoring), None);
-        // A mapped drive is not probed unless network mounts are allowed.
-        let remote = Probe { drives: Arc::new(AllRemote), ..Probe::default() };
-        assert_eq!(find_path("", "x.txt", Some(&d), &remote), None);
-        let allowed = Probe { allow_network: true, ..remote };
-        assert_eq!(find_path("", "x.txt", Some(&d), &allowed).map(|(p, _, _)| p), Some(d.join("x.txt")));
+        // A mapped drive is not probed unless network mounts are allowed (drive letters are Windows').
+        if crate::platform::IS_WINDOWS {
+            let remote = Probe { drives: Arc::new(AllRemote), ..Probe::default() };
+            assert_eq!(find_path("", "x.txt", Some(&d), &remote), None);
+            let allowed = Probe { allow_network: true, ..remote };
+            assert_eq!(find_path("", "x.txt", Some(&d), &allowed).map(|(p, _, _)| p), Some(d.join("x.txt")));
+        }
         // The click resolves through the context's probe too.
         let ctx = ClickContext { before: String::new(), after: "x.txt".into(), cwd: Some(d.clone()), probe: ignoring, ..Default::default() };
         assert!(!matches!(resolve(&ctx), Some(Target::File { .. })));
@@ -1882,26 +1875,26 @@ mod tests {
     /// and the existence test is not made where the link is planned (the UI thread).
     #[test]
     fn local_opens_obey_the_probe_rule_and_never_probe_when_planned() {
-        if !crate::platform::windows_only("local opens obey the probe rule and never probe when planned") {
+        if !crate::platform::windows_only("mapped drive letters") {
             return;
         }
-        let probe = crate::netpath::Probe::from_settings("D:\\slow", false, std::sync::Arc::new(crate::netpath::MappedLetters(&['Z'])));
+        let probe = crate::netpath::Probe::from_settings(crate::platform::w("D:\\slow"), false, std::sync::Arc::new(crate::netpath::MappedLetters(&['Z'])));
         let asked = std::cell::Cell::new(0);
         let exists = |_: &str| {
             asked.set(asked.get() + 1);
             true
         };
-        for p in ["Z:\\x\\a.txt", "z:/x/a.txt", "\\\\?\\Z:\\x\\a.txt", "D:\\slow\\a.txt"] {
+        for p in [crate::platform::w("Z:\\x\\a.txt"), "z:/x/a.txt", "\\\\?\\Z:\\x\\a.txt", crate::platform::w("D:\\slow\\a.txt")] {
             assert!(matches!(open_local_result(p, None, None, false, &probe, &exists), Run::Blocked(_)), "{p}");
         }
         assert_eq!(asked.get(), 0, "nothing was probed on a mapped drive or an ignored folder");
-        let allowed = crate::netpath::Probe::from_settings("D:\\slow", true, std::sync::Arc::new(crate::netpath::MappedLetters(&['Z'])));
-        assert_eq!(open_local_result("Z:\\x\\a.txt", None, None, false, &allowed, &exists), Run::Open("Z:\\x\\a.txt".into()), "EnableSemanticHistoryOnNetworkMounts allows it");
+        let allowed = crate::netpath::Probe::from_settings(crate::platform::w("D:\\slow"), true, std::sync::Arc::new(crate::netpath::MappedLetters(&['Z'])));
+        assert_eq!(open_local_result(crate::platform::w("Z:\\x\\a.txt"), None, None, false, &allowed, &exists), Run::Open(crate::platform::w("Z:\\x\\a.txt").into()), "EnableSemanticHistoryOnNetworkMounts allows it");
         assert_eq!(asked.get(), 1);
         // Planning touches no disk: a link and an openFile: give the marker and ask nothing.
         assert!(matches!(guard_open("file:///Z:/x/a.txt", false), Run::OpenLocal { .. }));
-        assert!(matches!(open_file_run("Z:\\x\\a.txt", None, false), Run::OpenLocal { .. }));
-        assert!(matches!(open_file_run("C:\\definitely\\missing\\a.txt", None, false), Run::OpenLocal { .. }), "existence is the worker's question");
+        assert!(matches!(open_file_run(crate::platform::w("Z:\\x\\a.txt"), None, false), Run::OpenLocal { .. }));
+        assert!(matches!(open_file_run(crate::platform::w("C:\\definitely\\missing\\a.txt"), None, false), Run::OpenLocal { .. }), "existence is the worker's question");
         assert!(matches!(guard_open("file://evil/s/x", false), Run::Blocked(_)));
     }
 
@@ -1992,14 +1985,14 @@ mod tests {
     /// drive is dangerous whatever the base type (fail closed: revealed, never opened).
     #[test]
     fn a_stream_or_alias_form_never_hides_a_program() {
-        if !crate::platform::windows_only("a stream or alias form never hides a program") {
+        if !crate::platform::windows_only("NTFS streams and app execution aliases") {
             return;
         }
-        for bad in [r"C:\x\a.exe::$DATA", "a.exe:stream", "a.EXE . .", r"\\?\C:\a.exe", r"\\.\C:\a.exe", "x.LNK:$DATA", "C:a.exe", r"C:\x\a.ps1::$DATA", "a.exe:", r"C:\x\a.txt:s", r"C:\d:s\x.txt", "a.p\u{17f}1"] {
+        for bad in [crate::platform::w(r"C:\x\a.exe::$DATA"), "a.exe:stream", "a.EXE . .", r"\\?\C:\a.exe", r"\\.\C:\a.exe", "x.LNK:$DATA", "C:a.exe", crate::platform::w(r"C:\x\a.ps1::$DATA"), "a.exe:", crate::platform::w(r"C:\x\a.txt:s"), crate::platform::w(r"C:\d:s\x.txt"), "a.p\u{17f}1"] {
             assert!(runnable(bad), "{bad:?}");
             assert!(crate::inert_files::high_risk(bad), "{bad:?}");
         }
-        for fine in [r"C:\x\a.txt", r"\\?\C:\a.txt", "C:a.txt", r"C:\x\notes.md"] {
+        for fine in [crate::platform::w(r"C:\x\a.txt"), r"\\?\C:\a.txt", "C:a.txt", crate::platform::w(r"C:\x\notes.md")] {
             assert!(!runnable(fine), "{fine:?}");
         }
         // Every open-or-reveal decision of a file link follows it.
@@ -2007,8 +2000,8 @@ mod tests {
             Run::OpenLocal { path, line, column, has_code } => open_local_result(&path, line, column, has_code, &crate::netpath::Probe::default(), &|_| true),
             other => other,
         };
-        assert_eq!(settle(guard_open("file:///C:/x/a.exe::$DATA", false)), Run::Reveal("C:\\x\\a.exe::$DATA".into()));
-        assert_eq!(settle(open_file_run("C:\\x\\a.exe:s", None, false)), Run::Reveal("C:\\x\\a.exe:s".into()));
+        assert_eq!(settle(guard_open("file:///C:/x/a.exe::$DATA", false)), Run::Reveal(crate::platform::w("C:\\x\\a.exe::$DATA").into()));
+        assert_eq!(settle(open_file_run(crate::platform::w("C:\\x\\a.exe:s"), None, false)), Run::Reveal(crate::platform::w("C:\\x\\a.exe:s").into()));
     }
 
     #[test]
@@ -2147,11 +2140,11 @@ mod tests {
 
     fn fake_resolve(n: &str) -> Option<PathBuf> {
         match n {
-            "h.cmd" => Some(PathBuf::from(r"C:\t\h.cmd")),
-            "open.exe" => Some(PathBuf::from(r"C:\t\open.exe")),
-            "cmd.exe" => Some(PathBuf::from(r"C:\Windows\System32\cmd.exe")),
-            "pwsh" => Some(PathBuf::from(r"C:\t\pwsh.exe")),
-            n if n.contains('\\') => Some(PathBuf::from(n)),
+            "h.cmd" => Some(PathBuf::from(crate::platform::w(r"C:\t\h.cmd"))),
+            "open.exe" => Some(PathBuf::from(crate::platform::w(r"C:\t\open.exe"))),
+            "cmd.exe" => Some(PathBuf::from(crate::platform::w(r"C:\Windows\System32\cmd.exe"))),
+            "pwsh" => Some(PathBuf::from(crate::platform::w(r"C:\t\pwsh.exe"))),
+            n if n.contains(['\\', '/']) => Some(PathBuf::from(crate::platform::w(n))),
             _ => None,
         }
     }
@@ -2162,22 +2155,19 @@ mod tests {
 
     #[test]
     fn url_handler_follows_iterm2() {
-        if !crate::platform::windows_only("url handler follows iterm2") {
-            return;
-        }
         let plan = |t: &str, u: &str| handler_plan(t, u, &[], &fake_resolve);
-        assert_eq!(plan(&format!("open.exe --new {URL_TOKEN}"), "https://a/?q=1%20"), spawn_of(r"C:\t\open.exe", &["--new", "https://a/?q=1%20"]));
+        assert_eq!(plan(&format!("open.exe --new {URL_TOKEN}"), "https://a/?q=1%20"), spawn_of(crate::platform::w(r"C:\t\open.exe"), &["--new", "https://a/?q=1%20"]));
         // No marker: the URL is appended as the last argument.
-        assert_eq!(plan("open.exe", "https://a/"), spawn_of(r"C:\t\open.exe", &["https://a/"]));
-        assert_eq!(plan(&format!(r#""C:\Program Files\B\b.exe" "--u={URL_TOKEN}""#), "https://a/"), spawn_of(r"C:\Program Files\B\b.exe", &["--u=https://a/"]));
+        assert_eq!(plan("open.exe", "https://a/"), spawn_of(crate::platform::w(r"C:\t\open.exe"), &["https://a/"]));
+        assert_eq!(plan(&format!(r#""C:\Program Files\B\b.exe" "--u={URL_TOKEN}""#), "https://a/"), spawn_of(crate::platform::w(r"C:\Program Files\B\b.exe"), &["--u=https://a/"]));
         // SECURITY: one argument, byte for byte; no shell.
         let evil = "https://x/%CMDCMDLINE%&calc";
-        assert_eq!(plan(&format!("open.exe {URL_TOKEN}"), evil), spawn_of(r"C:\t\open.exe", &[evil]));
+        assert_eq!(plan(&format!("open.exe {URL_TOKEN}"), evil), spawn_of(crate::platform::w(r"C:\t\open.exe"), &[evil]));
         assert_eq!(plan(&format!("h.cmd {URL_TOKEN}"), evil), Err(Refusal::BatchUnsafe));
         for u in ["https://x/a^b", "https://x/a|b", "https://x/a<b", "https://x/a>b", "https://x/a\"b"] {
             assert_eq!(plan(&format!("h.cmd {URL_TOKEN}"), u), Err(Refusal::BatchUnsafe), "{u}");
         }
-        assert_eq!(plan(&format!("h.cmd {URL_TOKEN}"), "https://a/b"), spawn_of(r"C:\t\h.cmd", &["https://a/b"]));
+        assert_eq!(plan(&format!("h.cmd {URL_TOKEN}"), "https://a/b"), spawn_of(crate::platform::w(r"C:\t\h.cmd"), &["https://a/b"]));
         assert_eq!(plan(&format!("cmd.exe /c start \"\" {URL_TOKEN}"), evil), Err(Refusal::Forwarder));
         // P13: an interpreter that re-parses its arguments gets the same refusal.
         assert_eq!(plan(&format!("pwsh -Command Start-Process {URL_TOKEN}"), "https://x/?a=1;calc"), Err(Refusal::BatchUnsafe));
@@ -2188,7 +2178,7 @@ mod tests {
         // P14: a program found nowhere is refused, never started "as written".
         assert_eq!(plan("nothere.exe", "https://a/"), Err(Refusal::Unresolved));
         // The URL can never add arguments or reach the program.
-        assert_eq!(plan(&format!("open.exe {URL_TOKEN}"), "https://a/ --evil \"x y\""), spawn_of(r"C:\t\open.exe", &["https://a/ --evil \"x y\""]));
+        assert_eq!(plan(&format!("open.exe {URL_TOKEN}"), "https://a/ --evil \"x y\""), spawn_of(crate::platform::w(r"C:\t\open.exe"), &["https://a/ --evil \"x y\""]));
         assert_eq!(Refusal::Empty.text(), "");
         assert_eq!(Refusal::UrlInProgram.text(), "Termurion did not run the URL handler command: the URL cannot name the program.");
         assert_eq!(Refusal::ControlCharacter.text(), "Termurion did not pass this URL to the URL handler command: it contains a control character.");
@@ -2211,14 +2201,14 @@ mod tests {
     /// Final wave minor 11: a relative name with a folder is never resolved against Termurion's own folder.
     #[test]
     fn a_relative_program_with_a_folder_is_not_resolved() {
-        if !crate::platform::windows_only("a relative program with a folder is not resolved") {
+        if !crate::platform::windows_only("PATHEXT program resolution") {
             return;
         }
         for name in [r"sub\p.exe", r"..\p.exe", "sub/p.exe", r".\p.exe"] {
-            assert_eq!(resolve_program(name, r"C:\t", ".EXE", &|_| true), None, "{name}");
+            assert_eq!(resolve_program(name, crate::platform::w(r"C:\t"), ".EXE", &|_| true), None, "{name}");
         }
-        assert_eq!(resolve_program("p", r"C:\t", ".EXE", &|_| true), Some(PathBuf::from(r"C:\t\p.exe")), "a bare name still walks PATH");
-        assert_eq!(resolve_program(r"C:\x\p.exe", "", ".EXE", &|_| true), Some(PathBuf::from(r"C:\x\p.exe")), "an absolute path still resolves");
+        assert_eq!(resolve_program("p", crate::platform::w(r"C:\t"), ".EXE", &|_| true), Some(PathBuf::from(crate::platform::w(r"C:\t\p.exe"))), "a bare name still walks PATH");
+        assert_eq!(resolve_program(crate::platform::w(r"C:\x\p.exe"), "", ".EXE", &|_| true), Some(PathBuf::from(crate::platform::w(r"C:\x\p.exe"))), "an absolute path still resolves");
     }
 
     /// Final wave minor 9: a Send Text never types a control character a value brought.
@@ -2261,14 +2251,11 @@ mod tests {
 
     #[test]
     fn batch_programs_are_known() {
-        if !crate::platform::windows_only("batch programs are known") {
-            return;
-        }
-        assert!(is_batch(Path::new(r"C:\t\H.BAT")));
-        assert!(is_batch(Path::new(r"C:\t\h.cmd")));
-        assert!(is_batch(Path::new(r"C:\Windows\System32\cmd.exe")));
-        assert!(is_batch(Path::new(r"C:\Windows\System32\CMD.EXE")));
-        assert!(!is_batch(Path::new(r"C:\t\open.exe")));
+        assert!(is_batch(Path::new(crate::platform::w(r"C:\t\H.BAT"))));
+        assert!(is_batch(Path::new(crate::platform::w(r"C:\t\h.cmd"))));
+        assert!(is_batch(Path::new(crate::platform::w(r"C:\Windows\System32\cmd.exe"))));
+        assert!(is_batch(Path::new(crate::platform::w(r"C:\Windows\System32\CMD.EXE"))));
+        assert!(!is_batch(Path::new(crate::platform::w(r"C:\t\open.exe"))));
     }
 
     #[test]

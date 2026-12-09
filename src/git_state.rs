@@ -3542,48 +3542,45 @@ u UU N... 100644 100644 100644 100644 aaaa bbbb cccc d.rs\0";
     /// `launch` (the vetted git, the overrides, the environment); any other program as it resolves.
     #[test]
     fn a_git_program_runs_only_through_the_launch() {
-        if !crate::platform::windows_only("a git program runs only through the launch") {
-            return;
-        }
         let vet = Vetted::default();
-        let git = Path::new(r"C:\Git\cmd\git.exe");
+        let git = Path::new(crate::platform::w(r"C:\Git\cmd\git.exe"));
         let to = |p: &'static str| move |_: &Path| Some(PathBuf::from(p));
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         for (tokens, resolved) in [
-            (words(&["git", "diff", "HEAD"]), r"C:\Git\cmd\git.exe"),
-            (words(&[r"C:\Program Files\Git\cmd\GIT.EXE", "diff"]), r"C:\Program Files\Git\cmd\GIT.EXE"),
-            (words(&["g", "diff"]), r"C:\tools\Git.exe"),
-            (words(&["gitwrap", "status"]), r"C:\Git\bin\git"),
+            (words(&["git", "diff", "HEAD"]), crate::platform::w(r"C:\Git\cmd\git.exe")),
+            (words(&[crate::platform::w(r"C:\Program Files\Git\cmd\GIT.EXE"), "diff"]), crate::platform::w(r"C:\Program Files\Git\cmd\GIT.EXE")),
+            (words(&["g", "diff"]), crate::platform::w(r"C:\tools\Git.exe")),
+            (words(&["gitwrap", "status"]), crate::platform::w(r"C:\Git\bin\git")),
         ] {
             let (line, env) = pane_line(git, &vet, &tokens, &to(resolved)).expect("a launch");
-            assert!(line.starts_with(r"C:\Git\cmd\git.exe "), "{tokens:?}: the vetted git, {line}");
+            assert!(line.starts_with(crate::platform::w(r"C:\Git\cmd\git.exe ")), "{tokens:?}: the vetted git, {line}");
             assert!(line.contains("--ignore-submodules=all") && line.contains("core.pager=cat"), "{tokens:?}: {line}");
             assert!(env.iter().any(|e| e == "-GIT_DIR") && env.iter().any(|e| e == "GIT_PAGER=cat"), "{tokens:?}: {env:?}");
         }
         // Round 4: Git for Windows' dashed form (`git-diff.exe` in libexec) is `git diff`, through the launch;
         // a dashed program that is no allowed subcommand is refused.
         for (tokens, resolved, sub) in [
-            (words(&[r"C:\Program Files\Git\mingw64\libexec\git-core\git-diff.exe", "HEAD"]), r"C:\Program Files\Git\mingw64\libexec\git-core\git-diff.exe", "diff"),
-            (words(&["GIT-LOG", "-1"]), r"C:\Git\mingw64\libexec\git-core\git-log.exe", "log"),
-            (words(&["gd", "HEAD"]), r"C:\Git\mingw64\libexec\git-core\git-difftool.exe", "difftool"),
+            (words(&[crate::platform::w(r"C:\Program Files\Git\mingw64\libexec\git-core\git-diff.exe"), "HEAD"]), crate::platform::w(r"C:\Program Files\Git\mingw64\libexec\git-core\git-diff.exe"), "diff"),
+            (words(&["GIT-LOG", "-1"]), crate::platform::w(r"C:\Git\mingw64\libexec\git-core\git-log.exe"), "log"),
+            (words(&["gd", "HEAD"]), crate::platform::w(r"C:\Git\mingw64\libexec\git-core\git-difftool.exe"), "difftool"),
         ] {
             let (line, _) = pane_line(git, &vet, &tokens, &to(resolved)).expect("a launch");
-            assert!(line.starts_with(r"C:\Git\cmd\git.exe "), "{tokens:?}: the vetted git, {line}");
+            assert!(line.starts_with(crate::platform::w(r"C:\Git\cmd\git.exe ")), "{tokens:?}: the vetted git, {line}");
             assert!(line.contains(&format!(" {sub} --ignore-submodules=all")), "{tokens:?}: {line}");
         }
-        for (tokens, resolved) in [(words(&["git-credential-manager", "get"]), r"C:\Git\mingw64\bin\git-credential-manager.exe"), (words(&["git-upload-pack", "."]), r"C:\Git\mingw64\bin\git-upload-pack.exe")] {
+        for (tokens, resolved) in [(words(&["git-credential-manager", "get"]), crate::platform::w(r"C:\Git\mingw64\bin\git-credential-manager.exe")), (words(&["git-upload-pack", "."]), crate::platform::w(r"C:\Git\mingw64\bin\git-upload-pack.exe"))] {
             assert!(pane_line(git, &vet, &tokens, &to(resolved)).is_err(), "{tokens:?}");
         }
         // Final findings r2 3: a name Windows reads as git.exe (trailing dots or spaces, a stream) is git,
         // through the launch; a name Windows reads as another item it cannot read (an 8.3 short name)
         // is refused.
-        for (tokens, resolved) in [(words(&["git.exe.", "diff"]), r"C:\Git\cmd\git.exe."), (words(&["git.exe ..", "diff"]), r"C:\Git\cmd\git.exe .."), (words(&["git.exe::$DATA", "diff"]), r"C:\Git\cmd\git.exe::$DATA"), (words(&["d", "diff"]), r"C:\Git\cmd\git.exe.")] {
+        for (tokens, resolved) in [(words(&["git.exe.", "diff"]), crate::platform::w(r"C:\Git\cmd\git.exe.")), (words(&["git.exe ..", "diff"]), crate::platform::w(r"C:\Git\cmd\git.exe ..")), (words(&["git.exe::$DATA", "diff"]), crate::platform::w(r"C:\Git\cmd\git.exe::$DATA")), (words(&["d", "diff"]), crate::platform::w(r"C:\Git\cmd\git.exe."))] {
             let (line, _) = pane_line(git, &vet, &tokens, &to(resolved)).expect("a launch");
-            assert!(line.starts_with(r"C:\Git\cmd\git.exe "), "{tokens:?}: the vetted git, {line}");
+            assert!(line.starts_with(crate::platform::w(r"C:\Git\cmd\git.exe ")), "{tokens:?}: the vetted git, {line}");
         }
-        assert_eq!(pane_line(git, &vet, &words(&["GIT~1.EXE", "diff"]), &to(r"C:\Git\cmd\GIT~1.EXE")), Err(ALIASED_PROGRAM.to_string()));
-        let (line, env) = pane_line(git, &vet, &words(&["delta", "x"]), &to(r"C:\d\delta.exe")).unwrap();
-        assert_eq!((line.as_str(), env.len()), (r"C:\d\delta.exe x", 0), "any other program as it resolves");
+        assert_eq!(pane_line(git, &vet, &words(&["GIT~1.EXE", "diff"]), &to(crate::platform::w(r"C:\Git\cmd\GIT~1.EXE"))), Err(ALIASED_PROGRAM.to_string()));
+        let (line, env) = pane_line(git, &vet, &words(&["delta", "x"]), &to(crate::platform::w(r"C:\d\delta.exe"))).unwrap();
+        assert_eq!((line.as_str(), env.len()), (crate::platform::w(r"C:\d\delta.exe x"), 0), "any other program as it resolves");
         assert!(pane_line(git, &vet, &words(&["nope"]), &|_: &Path| None).is_err());
         assert!(pane_line(git, &vet, &[], &to("x")).is_err());
     }

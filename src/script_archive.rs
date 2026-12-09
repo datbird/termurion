@@ -261,7 +261,7 @@ mod tests {
 
     #[test]
     fn archive_entries_are_checked() {
-        if !crate::platform::windows_only("archive entries are checked") {
+        if !crate::platform::windows_only("archive entry names join folders with a backslash") {
             return;
         }
         for ok in ["tool", "tool.py", "my_tool", "console.py", "COM10.py"] {
@@ -270,7 +270,7 @@ mod tests {
         for bad in ["CON", "aux.py", "Nul", "LPT1.py", "COM\u{b9}", "tool.", "tool ", "a:b", "x.py:stream", ""] {
             assert!(!safe_script_name(bad), "{bad}");
         }
-        let staging = Path::new(r"C:\S\.installing-X");
+        let staging = Path::new(crate::platform::w(r"C:\S\.installing-X"));
         let tree = |extra: Option<(&str, Stat)>| {
             let mut t: BTreeMap<PathBuf, Vec<(String, Stat)>> = BTreeMap::new();
             t.insert(staging.to_path_buf(), vec![("tool".into(), Stat::Dir)]);
@@ -369,63 +369,60 @@ mod tests {
 
     #[test]
     fn archive_layout_follows_iterm2() {
-        if !crate::platform::windows_only("archive layout follows iterm2") {
+        if !crate::platform::windows_only("the archive layout over a fake Windows disk") {
             return;
         }
         let mut fs = FakeFs::default();
-        fs.dir(r"C:\T").file(r"C:\T\a.py");
-        assert_eq!(run(&fs), Ok(Layout::Basic { file: PathBuf::from(r"C:\T\a.py") }));
+        fs.dir(crate::platform::w(r"C:\T")).file(crate::platform::w(r"C:\T\a.py"));
+        assert_eq!(run(&fs), Ok(Layout::Basic { file: PathBuf::from(crate::platform::w(r"C:\T\a.py")) }));
 
         let mut fs = tool();
-        fs.file(r"C:\T\tool\metadata.json");
-        fs.text.insert(PathBuf::from(r"C:\T\tool\metadata.json"), r#"{"AutoLaunch": true}"#.into());
-        let full = |autolaunch| Ok(Layout::Full { folder: PathBuf::from(r"C:\T\tool"), name: "tool".into(), autolaunch });
+        fs.file(crate::platform::w(r"C:\T\tool\metadata.json"));
+        fs.text.insert(PathBuf::from(crate::platform::w(r"C:\T\tool\metadata.json")), r#"{"AutoLaunch": true}"#.into());
+        let full = |autolaunch| Ok(Layout::Full { folder: PathBuf::from(crate::platform::w(r"C:\T\tool")), name: "tool".into(), autolaunch });
         assert_eq!(run(&fs), full(true));
         // A hidden item beside them is not counted.
-        fs.file(r"C:\T\.DS_Store");
+        fs.file(crate::platform::w(r"C:\T\.DS_Store"));
         assert_eq!(run(&fs), full(true));
         assert_eq!(run(&tool()), full(false), "without metadata");
 
         let mut legacy = tool();
-        legacy.file(r"C:\T\tool\setup.py");
+        legacy.file(crate::platform::w(r"C:\T\tool\setup.py"));
         assert_eq!(run(&legacy), Err(LayoutError::Legacy));
         let mut extra = tool();
-        extra.file(r"C:\T\tool\x.txt");
+        extra.file(crate::platform::w(r"C:\T\tool\x.txt"));
         assert_eq!(run(&extra), Err(LayoutError::NoValidScript));
         let mut two = tool();
-        two.file(r"C:\T\b.py");
+        two.file(crate::platform::w(r"C:\T\b.py"));
         assert_eq!(run(&two), Err(LayoutError::NoValidScript));
         let mut only_cfg = FakeFs::default();
-        only_cfg.dir(r"C:\T").file(r"C:\T\tool\setup.cfg");
+        only_cfg.dir(crate::platform::w(r"C:\T")).file(crate::platform::w(r"C:\T\tool\setup.cfg"));
         assert_eq!(run(&only_cfg), Err(LayoutError::NoValidScript));
         let mut no_main = FakeFs::default();
-        no_main.dir(r"C:\T").file(r"C:\T\tool\setup.cfg").file(r"C:\T\tool\tool\other.py");
+        no_main.dir(crate::platform::w(r"C:\T")).file(crate::platform::w(r"C:\T\tool\setup.cfg")).file(crate::platform::w(r"C:\T\tool\tool\other.py"));
         assert_eq!(run(&no_main), Err(LayoutError::NoValidScript));
         let mut txt = FakeFs::default();
-        txt.dir(r"C:\T").file(r"C:\T\a.txt");
+        txt.dir(crate::platform::w(r"C:\T")).file(crate::platform::w(r"C:\T\a.txt"));
         assert_eq!(run(&txt), Err(LayoutError::NoValidScript));
         // Two folders beside setup.cfg: the second is neither required nor optional.
         let mut folders = tool();
-        folders.dir(r"C:\T\tool\zz");
+        folders.dir(crate::platform::w(r"C:\T\tool\zz"));
         assert_eq!(run(&folders), Err(LayoutError::NoValidScript));
         let mut empty = FakeFs::default();
-        empty.dir(r"C:\T");
+        empty.dir(crate::platform::w(r"C:\T"));
         assert_eq!(run(&empty), Err(LayoutError::NoValidScript));
     }
 
     #[test]
     fn export_follows_iterm2() {
-        if !crate::platform::windows_only("export follows iterm2") {
-            return;
-        }
-        let desktop = Path::new(r"C:\U\Desktop");
-        let taken = |p: &Path| p == Path::new(r"C:\U\Desktop\tool.zip");
-        assert_eq!(export_name(desktop, "tool", &taken), PathBuf::from(r"C:\U\Desktop\tool (2).zip"));
-        let taken2 = |p: &Path| p == Path::new(r"C:\U\Desktop\tool.zip") || p == Path::new(r"C:\U\Desktop\tool (2).zip");
-        assert_eq!(export_name(desktop, "tool", &taken2), PathBuf::from(r"C:\U\Desktop\tool (3).zip"));
-        assert_eq!(export_name(desktop, "tool", &|_| false), PathBuf::from(r"C:\U\Desktop\tool.zip"));
-        let (out, parent) = (Path::new(r"C:\U\Desktop\tool.zip"), Path::new(r"C:\S"));
-        assert_eq!(export_tar_args(out, parent, "tool"), ["--format", "zip", "-c", "-f", r"C:\U\Desktop\tool.zip", "-C", r"C:\S", "tool/setup.cfg", "tool/tool"]);
+        let desktop = Path::new(crate::platform::w(r"C:\U\Desktop"));
+        let taken = |p: &Path| p == Path::new(crate::platform::w(r"C:\U\Desktop\tool.zip"));
+        assert_eq!(export_name(desktop, "tool", &taken), PathBuf::from(crate::platform::w(r"C:\U\Desktop\tool (2).zip")));
+        let taken2 = |p: &Path| p == Path::new(crate::platform::w(r"C:\U\Desktop\tool.zip")) || p == Path::new(crate::platform::w(r"C:\U\Desktop\tool (2).zip"));
+        assert_eq!(export_name(desktop, "tool", &taken2), PathBuf::from(crate::platform::w(r"C:\U\Desktop\tool (3).zip")));
+        assert_eq!(export_name(desktop, "tool", &|_| false), PathBuf::from(crate::platform::w(r"C:\U\Desktop\tool.zip")));
+        let (out, parent) = (Path::new(crate::platform::w(r"C:\U\Desktop\tool.zip")), Path::new(crate::platform::w(r"C:\S")));
+        assert_eq!(export_tar_args(out, parent, "tool"), ["--format", "zip", "-c", "-f", crate::platform::w(r"C:\U\Desktop\tool.zip"), "-C", crate::platform::w(r"C:\S"), "tool/setup.cfg", "tool/tool"]);
         assert_eq!(metadata_json(false), "{\"AutoLaunch\":false}");
         assert_eq!(metadata_json(true), "{\"AutoLaunch\":true}");
     }

@@ -2128,12 +2128,9 @@ mod tests {
     /// P4: Dev Null folders are per run and swept when their process is gone.
     #[test]
     fn dev_null_folders_are_per_run() {
-        if !crate::platform::windows_only("dev null folders are per run") {
-            return;
-        }
-        let base = Path::new(r"C:\L");
+        let base = Path::new(crate::platform::w(r"C:\L"));
         let f = dev_null_folder(base, 4242, 0xdead_beef);
-        assert_eq!(f, PathBuf::from(r"C:\L\Termurion\WebView2\Tmp\DevNull-4242-deadbeef"));
+        assert_eq!(f, PathBuf::from(crate::platform::w(r"C:\L\Termurion\WebView2\Tmp\DevNull-4242-deadbeef")));
         assert_eq!(dev_null_pid("DevNull-4242-deadbeef"), Some(4242));
         for bad in ["DevNull-x-deadbeef", "DevNull-1-dead", "DevNull--deadbeef", "Other-1-deadbeef", "DevNull-1-deadbeeg", "DevNull-1"] {
             assert_eq!(dev_null_pid(bad), None, "{bad}");

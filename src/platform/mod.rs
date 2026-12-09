@@ -105,10 +105,32 @@ pub fn by_os<'a>(windows: &'a str, unix: &'a str) -> &'a str {
     if IS_WINDOWS { windows } else { unix }
 }
 
+/// A path a test writes the Windows way, spelled as this OS spells it: unchanged on Windows; on Unix
+/// `C:\a\b` becomes `/c/a/b` and other backslashes become slashes. For the assertions of a
+/// cross-platform function that a Windows path would otherwise make fail. The app's own folder
+/// segment (`\Termurion\`) is spelled as this OS names it (`paths::APP_FOLDER`). The text is leaked (a few
+/// bytes per call, test builds only) so it can go wherever a `&str` or `Path` can.
+#[cfg(test)]
+pub fn w(win: &str) -> &'static str {
+    if IS_WINDOWS {
+        return Box::leak(win.to_string().into_boxed_str());
+    }
+    let b = win.as_bytes();
+    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let mut out = String::new();
+    if drive {
+        out.push('/');
+        out.push(b[0].to_ascii_lowercase() as char);
+    }
+    let rest = win[if drive { 2 } else { 0 }..].replace("\\Termurion\\", &format!("\\{}\\", paths::APP_FOLDER));
+    out.push_str(&rest.replace('\\', "/"));
+    Box::leak(out.into_boxed_str())
+}
+
 /// The first line of a test of Windows-only behavior (drive letters, UNC, PATHEXT, the registry):
 /// true on Windows; elsewhere it says why the test does not apply and returns false, so the test
-/// returns early and the run shows the skip. The scan in `test_hygiene` accepts only this gate,
-/// `IS_WINDOWS` or `by_os` around a drive-letter path or `pwsh.exe` that reaches real code.
+/// returns early and the run shows the skip. The scan in `test_tmp` accepts a drive-letter path or
+/// `pwsh.exe` only after this gate, inside an `if IS_WINDOWS` block or as a `by_os` / `w` argument.
 #[cfg(test)]
 pub fn windows_only(what: &str) -> bool {
     if !IS_WINDOWS {
@@ -119,9 +141,13 @@ pub fn windows_only(what: &str) -> bool {
 
 /// The first line of a test that needs a program the host may not have (PowerShell on a Mac that
 /// never installed it): true when `program` starts, else it says so and returns false, so the
-/// run shows the skip instead of a pass.
+/// run shows the skip instead of a pass. Always true on Windows, where a missing one must fail.
 #[cfg(test)]
 pub fn program_available(program: &str) -> bool {
+    // PowerShell 5.1 ships with Windows: there a missing one is a failure, not a skip.
+    if IS_WINDOWS {
+        return true;
+    }
     let ok = std::process::Command::new(program).args(["-NoProfile", "-NoLogo", "-Command", "exit 0"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().is_ok();
     if !ok {
         eprintln!("skipped: {program} is not installed on this host");

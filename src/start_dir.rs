@@ -409,7 +409,7 @@ mod tests {
     }
 
     fn home() -> PathBuf {
-        PathBuf::from(r"C:\Users\me")
+        PathBuf::from(crate::platform::w(r"C:\Users\me"))
     }
 
     /// `resolve` with the judge answering yes for every path (the tests' paths are not on this
@@ -423,9 +423,6 @@ mod tests {
     /// refuses (a mapped drive, a junction to a share, a SUBST onto one) is never stat'ed.
     #[test]
     fn start_dirs_are_judged_before_is_dir() {
-        if !crate::platform::windows_only("start dirs are judged before is dir") {
-            return;
-        }
         let h = home();
         let asked = std::cell::RefCell::new(Vec::new());
         let is_dir = |p: &Path| {
@@ -433,17 +430,17 @@ mod tests {
             true
         };
         let refuse = |_: &Path| false;
-        assert!(!probe_ok_with(Path::new(r"Z:\x"), &is_dir, &refuse));
-        assert!(probe_ok_with(Path::new(r"D:\w"), &is_dir, &|_| true));
+        assert!(!probe_ok_with(Path::new(crate::platform::w(r"Z:\x")), &is_dir, &refuse));
+        assert!(probe_ok_with(Path::new(crate::platform::w(r"D:\w")), &is_dir, &|_| true));
         assert_eq!(asked.borrow().len(), 1, "only the judged path was asked");
         asked.borrow_mut().clear();
         // Recycle, an expanded Custom value and a typed Custom path.
-        assert_eq!(resolve_with(&Mode::Recycle, Some(Path::new(r"Z:\prev")), &h, &id, &is_dir, &refuse), (h.clone(), None));
-        let expand = |_: &str| r"Z:\x".to_string();
+        assert_eq!(resolve_with(&Mode::Recycle, Some(Path::new(crate::platform::w(r"Z:\prev"))), &h, &id, &is_dir, &refuse), (h.clone(), None));
+        let expand = |_: &str| crate::platform::w(r"Z:\x").to_string();
         assert_eq!(resolve_with(&Mode::Custom(r"\(x)".into()), None, &h, &expand, &is_dir, &refuse).0, h);
         // Round 3: a typed folder the judge refuses is never handed to CreateProcess (which opens
         // it): the session starts in home and the banner says why.
-        assert_eq!(resolve_with(&Mode::Custom(r"Z:\typed".into()), None, &h, &id, &is_dir, &refuse), (h.clone(), Some(network_text(r"Z:\typed"))), "typed, refused: home with the banner, never probed");
+        assert_eq!(resolve_with(&Mode::Custom(crate::platform::w(r"Z:\typed").into()), None, &h, &id, &is_dir, &refuse), (h.clone(), Some(network_text(crate::platform::w(r"Z:\typed")))), "typed, refused: home with the banner, never probed");
         assert!(asked.borrow().is_empty(), "a refused folder is never asked about: {:?}", asked.borrow());
     }
 
@@ -452,46 +449,43 @@ mod tests {
     }
 
     fn exists(p: &Path) -> bool {
-        matches!(p.to_str(), Some(r"D:\w") | Some(r"D:\x") | Some(r"C:\Users\me\src") | Some(r"D:\prev"))
+        let w = crate::platform::w;
+        [w(r"D:\w"), w(r"D:\x"), w(r"C:\Users\me\src"), w(r"D:\prev")].iter().any(|k| p.to_str() == Some(*k))
     }
 
     #[test]
     fn resolve_follows_iterm2() {
-        if !crate::platform::windows_only("resolve follows iterm2") {
-            return;
-        }
         let h = home();
-        assert_eq!(resolve_t(&Mode::Custom(r"D:\w".into()), None, &h, &id, &exists), (PathBuf::from(r"D:\w"), None));
-        assert_eq!(resolve_t(&Mode::Custom(r"D:\gone".into()), None, &h, &id, &exists), (h.clone(), Some(unavailable_text(r"D:\gone"))));
+        assert_eq!(resolve_t(&Mode::Custom(crate::platform::w(r"D:\w").into()), None, &h, &id, &exists), (PathBuf::from(crate::platform::w(r"D:\w")), None));
+        assert_eq!(resolve_t(&Mode::Custom(crate::platform::w(r"D:\gone").into()), None, &h, &id, &exists), (h.clone(), Some(unavailable_text(crate::platform::w(r"D:\gone")))));
         assert_eq!(resolve_t(&Mode::Custom(String::new()), None, &h, &id, &exists), (h.clone(), None));
-        assert_eq!(resolve_t(&Mode::Custom(r"~\src".into()), None, &h, &id, &exists), (PathBuf::from(r"C:\Users\me\src"), None));
+        assert_eq!(resolve_t(&Mode::Custom(crate::platform::by_os(r"~\src", "~/src").into()), None, &h, &id, &exists), (PathBuf::from(crate::platform::w(r"C:\Users\me\src")), None));
         assert_eq!(resolve_t(&Mode::Home, None, &h, &id, &exists), (h.clone(), None));
-        assert_eq!(resolve_t(&Mode::Recycle, Some(Path::new(r"D:\prev")), &h, &id, &exists), (PathBuf::from(r"D:\prev"), None));
+        assert_eq!(resolve_t(&Mode::Recycle, Some(Path::new(crate::platform::w(r"D:\prev"))), &h, &id, &exists), (PathBuf::from(crate::platform::w(r"D:\prev")), None));
         assert_eq!(resolve_t(&Mode::Recycle, None, &h, &id, &exists), (h.clone(), None));
-        assert_eq!(resolve_t(&Mode::Recycle, Some(Path::new(r"D:\gone")), &h, &id, &exists), (h.clone(), None));
-        assert_eq!(unavailable_text(r"D:\w"), "The directory \u{201c}D:\\w\u{201d} is unavailable. Started in home directory instead.");
+        assert_eq!(resolve_t(&Mode::Recycle, Some(Path::new(crate::platform::w(r"D:\gone"))), &h, &id, &exists), (h.clone(), None));
+        assert_eq!(unavailable_text(crate::platform::w(r"D:\w")), format!("The directory “{}” is unavailable. Started in home directory instead.", crate::platform::w(r"D:\w")));
         // The custom text is an interpolated string.
         let expand = |t: &str| t.replace(r"\(session.name)", "x");
-        assert_eq!(resolve_t(&Mode::Custom(r"D:\\(session.name)".into()), None, &h, &expand, &exists), (PathBuf::from(r"D:\x"), None));
+        assert_eq!(resolve_t(&Mode::Custom(format!("{}\\(session.name)", crate::platform::w(r"D:\"))), None, &h, &expand, &exists), (PathBuf::from(crate::platform::w(r"D:\x")), None));
     }
 
     /// The real interpolation parser: `\\` is an escape that eats the second backslash, so
     /// the working Windows forms are `\\\(` (after a path separator) or `/` before `\(`.
     #[test]
     fn windows_paths_interpolate_through_the_real_parser() {
-        if !crate::platform::windows_only("windows paths interpolate through the real parser") {
-            return;
-        }
         let h = home();
         let lookup = |name: &str| (name == "session.name").then(|| "proj".to_string());
         let real = |t: &str| crate::interp::evaluate_lax(t, &lookup, &[], true).unwrap_or_else(|_| t.to_string());
         let exists = |_: &Path| true;
-        assert_eq!(resolve_t(&Mode::Custom(r"D:/w/\(session.name)".into()), None, &h, &real, &exists), (PathBuf::from("D:/w/proj"), None));
-        assert_eq!(resolve_t(&Mode::Custom(r"D:\w\\\(session.name)".into()), None, &h, &real, &exists), (PathBuf::from(r"D:\w\proj"), None));
+        assert_eq!(resolve_t(&Mode::Custom(format!("{}\\(session.name)", crate::platform::w("D:/w/"))), None, &h, &real, &exists), (PathBuf::from(crate::platform::w("D:/w/proj")), None));
+        if crate::platform::IS_WINDOWS {
+            assert_eq!(resolve_t(&Mode::Custom(r"D:\w\\\(session.name)".into()), None, &h, &real, &exists), (PathBuf::from(r"D:\w\proj"), None));
+        }
         // `\\(` is an escaped backslash then literal text: not expanded, so a literal that
         // does not exist.
         let missing = |_: &Path| false;
-        let (dir, warning) = resolve_t(&Mode::Custom(r"D:\w\\(session.name)".into()), None, &h, &real, &missing);
+        let (dir, warning) = resolve_t(&Mode::Custom(format!("{}\\\\(session.name)", crate::platform::w(r"D:\w"))), None, &h, &real, &missing);
         assert_eq!(dir, h);
         assert!(warning.is_some());
     }
@@ -520,13 +514,10 @@ mod tests {
 
     #[test]
     fn expanded_directory_refuses_unc() {
-        if !crate::platform::windows_only("expanded directory refuses unc") {
-            return;
-        }
         let h = home();
         let always = |_: &Path| true;
         // The variable a remote program set names a host, a device, or a control character.
-        for hostile in [r"\\evil\share", "//evil/share", r"\\?\C:\x", r"\\.\pipe\x", r"/\evil\s", "D:\\w\u{1b}[31m", "D:\\w\nx", r"\??\C:\x"] {
+        for hostile in [r"\\evil\share", "//evil/share", r"\\?\C:\x", r"\\.\pipe\x", r"/\evil\s", crate::platform::w("D:\\w\u{1b}[31m"), crate::platform::w("D:\\w\nx"), r"\??\C:\x"] {
             let expand = |_: &str| hostile.to_string();
             let (d, w) = resolve_t(&Mode::Custom(r"\(session.path)".into()), None, &h, &expand, &always);
             assert_eq!(d, h, "{hostile:?}");
@@ -534,18 +525,20 @@ mod tests {
             assert!(!w.unwrap().chars().any(char::is_control), "the banner carries no control character");
         }
         // Not a drive path or ~: relative and POSIX results are refused too.
-        for odd in ["src", "/usr/bin", "~root"] {
+        // A rooted POSIX path is only an odd one on Windows.
+        let odd_ones: &[&str] = if crate::platform::IS_WINDOWS { &["src", "/usr/bin", "~root"] } else { &["src", "~root"] };
+        for odd in odd_ones.iter().copied() {
             let expand = |_: &str| odd.to_string();
             assert_eq!(resolve_t(&Mode::Custom(r"\(x)".into()), None, &h, &expand, &always).0, h, "{odd}");
         }
         // A good local result still works, and ~ expands.
-        let expand = |_: &str| r"D:\x".to_string();
-        assert_eq!(resolve_t(&Mode::Custom(r"\(x)".into()), None, &h, &expand, &exists), (PathBuf::from(r"D:\x"), None));
-        let expand = |_: &str| r"~\src".to_string();
-        assert_eq!(resolve_t(&Mode::Custom(r"\(x)".into()), None, &h, &expand, &exists), (PathBuf::from(r"C:\Users\me\src"), None));
+        let expand = |_: &str| crate::platform::w(r"D:\x").to_string();
+        assert_eq!(resolve_t(&Mode::Custom(r"\(x)".into()), None, &h, &expand, &exists), (PathBuf::from(crate::platform::w(r"D:\x")), None));
+        let expand = |_: &str| crate::platform::by_os(r"~\src", "~/src").to_string();
+        assert_eq!(resolve_t(&Mode::Custom(r"\(x)".into()), None, &h, &expand, &exists), (PathBuf::from(crate::platform::w(r"C:\Users\me\src")), None));
         // An expanded folder that is missing falls to home with the banner.
-        let expand = |_: &str| r"D:\gone".to_string();
-        assert_eq!(resolve_t(&Mode::Custom(r"\(x)".into()), None, &h, &expand, &exists), (h.clone(), Some(unavailable_text(r"D:\gone"))));
+        let expand = |_: &str| crate::platform::w(r"D:\gone").to_string();
+        assert_eq!(resolve_t(&Mode::Custom(r"\(x)".into()), None, &h, &expand, &exists), (h.clone(), Some(unavailable_text(crate::platform::w(r"D:\gone")))));
     }
 
     #[test]

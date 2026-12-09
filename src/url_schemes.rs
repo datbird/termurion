@@ -658,11 +658,8 @@ mod tests {
     /// the program part of the registered command).
     #[test]
     fn an_exe_path_with_a_percent_is_refused() {
-        if !crate::platform::windows_only("an exe path with a percent is refused") {
-            return;
-        }
-        assert!(exe_ok(Path::new(r"C:\T\termurion.exe")));
-        for bad in [r"C:\a%1b\termurion.exe", r"C:\%USERPROFILE%\termurion.exe", r"C:\T\tan%dem.exe"] {
+        assert!(exe_ok(Path::new(crate::platform::w(r"C:\T\termurion.exe"))));
+        for bad in [crate::platform::w(r"C:\a%1b\termurion.exe"), crate::platform::w(r"C:\%USERPROFILE%\termurion.exe"), crate::platform::w(r"C:\T\tan%dem.exe")] {
             assert!(!exe_ok(Path::new(bad)), "{bad}");
         }
     }
