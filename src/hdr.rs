@@ -60,6 +60,15 @@ pub fn ext_decode(v: f32) -> f32 {
     l.copysign(v)
 }
 
+/// Linear sRGB to linear Display P3: the rows the quad, image and text shaders use at output.
+pub fn srgb_to_p3(c: [f32; 3]) -> [f32; 3] {
+    [
+        0.822462 * c[0] + 0.177538 * c[1],
+        0.0331942 * c[0] + 0.9668057 * c[1],
+        0.0170827 * c[0] + 0.0723975 * c[1] + 0.91052 * c[2],
+    ]
+}
+
 /// How the window surface is configured.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SurfaceMode {
@@ -182,6 +191,14 @@ mod tests {
         assert!(!output_p3(SurfaceMode::Sdr, true, DisplayCaps { wide_gamut: false, ..p3 }, true));
         assert!(!output_p3(SurfaceMode::Sdr, true, p3, false));
     }
+    #[test]
+    fn srgb_to_p3_keeps_white_and_pulls_red_in() {
+        let white = srgb_to_p3([1.0; 3]);
+        assert!(white.iter().all(|c| (c - 1.0).abs() < 0.001), "{white:?}");
+        let red = srgb_to_p3([1.0, 0.0, 0.0]);
+        assert!((red[0] - 0.822462).abs() < 1e-5 && red[1] > 0.0 && red[2] > 0.0, "{red:?}");
+    }
+
     #[test]
     fn headroom_of_a_mode() {
         assert_eq!(headroom_of(SurfaceMode::Sdr), 1.0);

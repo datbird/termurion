@@ -156,9 +156,24 @@ impl MetalChain {
         let vertex = super::quads::function(device, &vs_src, &vs_name)?;
         let (copy_src, copy_name) = shaders::copy_msl()?;
         let copy = super::quads::function(device, &copy_src, &copy_name)?;
-        let last = shaders.len().saturating_sub(1);
+        // A wide window's chain holds linear values: an encode pass first and a decode pass last
+        // give the plugins the gamma values they are written for (as `render_fx_gpu::Chain`).
+        let wide = format == MTLPixelFormat::RGBA16Float;
+        let last = (shaders.len() + if wide { 2 } else { 0 }).saturating_sub(1);
         let mut passes = Vec::new();
+        let ext_pass = |wgsl: &str, color_only: bool| -> Result<Pass, String> {
+            let (src, name) = shaders::ext_msl(wgsl)?;
+            let fs = super::quads::function(device, &src, &name)?;
+            let pipeline = pipeline(device, &vertex, &fs, format, color_only)?;
+            // The slot every pass fills; this shader never reads it.
+            let uniforms = super::new_buffer(device, 16, MTLResourceOptions::StorageModePrivate).ok_or("no Metal uniform buffer")?;
+            Ok(Pass { pipeline, uniforms, layout: None })
+        };
+        if wide {
+            passes.push(ext_pass(crate::render_fx_gpu::EXT_ENCODE, false)?);
+        }
         for (i, shader) in shaders.into_iter().enumerate() {
+            let i = i + usize::from(wide);
             let (src, name) = shaders::effect_to_msl(&shader)?;
             let fs = super::quads::function(device, &src, &name)?;
             let pipeline = pipeline(device, &vertex, &fs, raw_format(format), i == last && !keep_alpha)?;
@@ -166,6 +181,9 @@ impl MetalChain {
             let size = layout.as_ref().map_or(16, |l| l.size.max(16)) as usize;
             let uniforms = super::new_buffer(device, size, MTLResourceOptions::StorageModePrivate).ok_or("no Metal uniform buffer")?;
             passes.push(Pass { pipeline, uniforms, layout });
+        }
+        if wide {
+            passes.push(ext_pass(crate::render_fx_gpu::EXT_DECODE, !keep_alpha)?);
         }
         let n = passes.len();
         Ok(MetalChain {

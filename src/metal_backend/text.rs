@@ -177,9 +177,8 @@ impl MetalText {
         })
     }
 
-    /// Sets what the next frames' `Params` carry; the defaults draw as before. The Wide surface
-    /// work calls it.
-    #[allow(dead_code)]
+    /// Sets what the next frames' `Params` carry; the defaults draw as before. Each frame's list
+    /// says it.
     pub fn set_hdr(&mut self, headroom: f32, output_p3: bool) {
         self.headroom = if headroom.is_finite() { headroom.max(1.0) } else { 1.0 };
         self.output_p3 = output_p3;

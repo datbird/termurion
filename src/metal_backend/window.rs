@@ -6,16 +6,17 @@ use std::time::Instant;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLDrawable, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage};
+use objc2_metal::{MTLCommandBuffer, MTLDevice, MTLDrawable, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage};
 use winit::window::Window;
 
 use super::chain::MetalChain;
 use super::draw::{raw_format, MetalDraw};
 use super::text::TextStart;
-use super::surface::{Next, Surface, FORMAT};
+use super::surface::{Gamut, Next, Surface, FORMAT};
 use super::{MetalShared, MAX_TEXTURE_SIDE};
 use crate::gpu_shared::GpuShared;
-use crate::gpu_window::{Acquire, Drawn, FxFrame, OverlayDraw, RenderError};
+use crate::gpu_window::{Acquire, Drawn, FxFrame, HdrReport, OverlayDraw, RenderError};
+use crate::hdr::{self, DisplayCaps, SurfaceMode};
 use crate::render::Renderer;
 use crate::render_fx::{Compiled, FrameRegion, RegionTerms, Uniforms};
 use crate::render_fx_gpu::Shade;
@@ -45,15 +46,24 @@ pub struct MetalWindow {
     timing: bool,
     /// Keeps the view the layer sits in alive as long as the window draws.
     _window: Option<Arc<Window>>,
+    /// What the window draws in: `FORMAT`, or `RGBA16Float` while the surface is wide.
+    format: MTLPixelFormat,
+    /// The surface mode: SDR (an 8-bit sRGB layer) or Wide (an EDR float layer).
+    mode: SurfaceMode,
+    /// The display's answer a wide surface was refused for: asked for again only when it changes.
+    wide_refused: Option<DisplayCaps>,
+    /// A test window's display, in place of the screen's.
+    #[cfg(test)]
+    caps_override: Option<DisplayCaps>,
     /// A test window draws into a texture of its own in place of a drawable.
     #[cfg(test)]
     offscreen: Option<Texture>,
 }
 
-/// A `w` by `h` render target in the window format; `views` lets it be viewed as non-sRGB too.
-fn target(device: &ProtocolObject<dyn MTLDevice>, (w, h): (u32, u32), views: bool) -> Result<Texture, String> {
+/// A `w` by `h` render target in `format`; `views` lets it be viewed as non-sRGB too.
+fn target(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat, (w, h): (u32, u32), views: bool) -> Result<Texture, String> {
     // SAFETY: a plain 2D descriptor; callers keep the size inside the limit.
-    let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(FORMAT, w as usize, h as usize, false) };
+    let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, w as usize, h as usize, false) };
     let usage = MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead;
     desc.setUsage(if views { usage | MTLTextureUsage::PixelFormatView } else { usage });
     desc.setStorageMode(MTLStorageMode::Private);
@@ -79,10 +89,10 @@ enum Failed {
 
 /// Restarts `renderer`'s atlas, rows, spare lists and buffer shadows, and makes a draw whose
 /// textures and buffers start at their sizes.
-fn fresh_draw(device: &ProtocolObject<dyn MTLDevice>, renderer: &mut Renderer) -> Result<MetalDraw, String> {
+fn fresh_draw(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat, renderer: &mut Renderer) -> Result<MetalDraw, String> {
     renderer.restart_for_backend(MAX_TEXTURE_SIDE);
     let (atlas, rows) = renderer.glyph_state();
-    MetalDraw::new(device, FORMAT, &TextStart::of(atlas, rows))
+    MetalDraw::new(device, format, &TextStart::of(atlas, rows))
 }
 
 impl MetalWindow {
@@ -101,7 +111,7 @@ impl MetalWindow {
     }
 
     fn new(shared: &MetalShared, surface: Option<Surface>, size: (u32, u32), scale: f64, mut renderer: Renderer, window: Option<Arc<Window>>) -> Result<MetalWindow, String> {
-        let draw = fresh_draw(&shared.device, &mut renderer)?;
+        let draw = fresh_draw(&shared.device, FORMAT, &mut renderer)?;
         Ok(MetalWindow {
             shared: shared.clone(),
             surface,
@@ -117,6 +127,11 @@ impl MetalWindow {
             acquire: Acquire::default(),
             timing: false,
             _window: window,
+            format: FORMAT,
+            mode: SurfaceMode::Sdr,
+            wide_refused: None,
+            #[cfg(test)]
+            caps_override: None,
             #[cfg(test)]
             offscreen: None,
         })
@@ -126,7 +141,7 @@ impl MetalWindow {
     #[cfg(test)]
     pub fn offscreen(shared: &MetalShared, renderer: Renderer, size: (u32, u32)) -> MetalWindow {
         let mut w = MetalWindow::new(shared, None, size, 1.0, renderer, None).expect("the Metal pipelines");
-        w.offscreen = Some(target(&shared.device, size, true).expect("a texture"));
+        w.offscreen = Some(target(&shared.device, FORMAT, size, true).expect("a texture"));
         w
     }
 
@@ -150,6 +165,18 @@ impl MetalWindow {
     #[cfg(test)]
     pub(super) fn surface(&self) -> &Surface {
         self.surface.as_ref().expect("a layer")
+    }
+
+    /// Gives the test window a display of its own (tests).
+    #[cfg(test)]
+    pub fn set_caps(&mut self, caps: DisplayCaps) {
+        self.caps_override = Some(caps);
+    }
+
+    /// What the window's pipelines draw in (tests).
+    #[cfg(test)]
+    pub fn format(&self) -> MTLPixelFormat {
+        self.format
     }
 
     /// The layer (tests).
@@ -190,7 +217,7 @@ impl MetalWindow {
 
     fn configure(&self) {
         if let Some(s) = &self.surface {
-            s.configure(&self.shared.device, self.size, self.scale);
+            s.configure_as(&self.shared.device, self.size, self.scale, self.format, false);
         }
     }
 
@@ -223,7 +250,8 @@ impl MetalWindow {
             #[cfg(test)]
             if let Some(old) = self.offscreen.clone() {
                 // Made again when the size changed.
-                let t = if (old.width() as u32, old.height() as u32) == self.size { old } else { target(&self.shared.device, self.size, true).map_err(|e| self.metal_failed(e))? };
+                let same = (old.width() as u32, old.height() as u32) == self.size && old.pixelFormat() == self.format;
+                let t = if same { old } else { target(&self.shared.device, self.format, self.size, true).map_err(|e| self.metal_failed(e))? };
                 self.offscreen = Some(t.clone());
                 self.acquire = Acquire { wait: wait_start.elapsed(), dropped: false };
                 return self.draw_into(Present::Offscreen, &t, frame, fx);
@@ -231,7 +259,14 @@ impl MetalWindow {
             self.acquire = Acquire { wait: wait_start.elapsed(), dropped: true };
             return Err(RenderError::Skip);
         };
-        let next = if surface.shows_contents() { surface.next_contents(&self.shared.device, self.size) } else { Ok(surface.next()) };
+        let gamut = Gamut::of(frame.hdr.output_p3);
+        let next = if surface.shows_contents() {
+            surface.next_contents(&self.shared.device, self.size, gamut)
+        } else {
+            // A float layer follows the primaries the frame is drawn in; an 8-bit one is tagged.
+            if self.mode == SurfaceMode::Sdr { surface.tag_drawables(gamut) } else { surface.follow_gamut(gamut) }
+            Ok(surface.next())
+        };
         // A surface that cannot be made is an allocation failure like any other in the frame.
         let next = next.map_err(|e| self.metal_failed(e))?;
         self.acquire = Acquire { wait: wait_start.elapsed(), dropped: !matches!(next, Next::Drawable(..) | Next::Contents(..)) };
@@ -384,7 +419,7 @@ impl MetalWindow {
         for c in self.chain.iter_mut().chain(self.capture_chain.iter_mut()) {
             c.forget();
         }
-        self.draw = fresh_draw(&self.shared.device, &mut self.renderer)?;
+        self.draw = fresh_draw(&self.shared.device, self.format, &mut self.renderer)?;
         self.stale = None;
         Ok(())
     }
@@ -399,7 +434,7 @@ impl MetalWindow {
     #[cfg(test)]
     pub fn set_color_mode(&mut self, mode: glyphon::ColorMode) {
         self.renderer.set_color_mode(mode);
-        self.draw = fresh_draw(&self.shared.device, &mut self.renderer).expect("the Metal draw");
+        self.draw = fresh_draw(&self.shared.device, self.format, &mut self.renderer).expect("the Metal draw");
     }
 
     /// Draws `frame` into an offscreen texture of `w` by `h` and reads it back as RGBA.
@@ -417,12 +452,12 @@ impl MetalWindow {
         // With a second view, as the wgpu backend's screenshot texture has where the card allows.
         // Nothing has changed yet: a screenshot too big for the memory left is only an error, not
         // a lost device.
-        let tex = target(&self.shared.device, (w, h), true)?;
+        let tex = target(&self.shared.device, self.format, (w, h), true)?;
         let cb = self.shared.command_buffer(self.generation)?;
         let drawn = match fx {
             Some(u) => self.capture_fx(&cb, frame, u, &tex),
             None => {
-                let raw = tex.newTextureViewWithPixelFormat(raw_format(FORMAT)).ok_or("no Metal texture view")?;
+                let raw = tex.newTextureViewWithPixelFormat(raw_format(self.format)).ok_or("no Metal texture view")?;
                 self.encode(&cb, frame, &tex, Some(&raw))
             }
         };
@@ -450,7 +485,7 @@ impl MetalWindow {
 
     /// A chain as the window runs it: opaque, on the window's device.
     fn make_chain(&self, shaders: Vec<Compiled>, terms: RegionTerms) -> Result<MetalChain, String> {
-        let mut c = MetalChain::new(&self.shared.device, FORMAT, shaders, false)?;
+        let mut c = MetalChain::new(&self.shared.device, self.format, shaders, false)?;
         c.set_region_terms(terms);
         Ok(c)
     }
@@ -499,6 +534,129 @@ impl MetalWindow {
     pub fn remake_surface(&mut self) -> Result<(), String> {
         self.configure();
         self.in_step()
+    }
+
+    /// What the display behind the window can do now. Asked on events (a move, a focus, a screen
+    /// or profile change), never per frame.
+    pub fn display_caps(&self) -> DisplayCaps {
+        #[cfg(test)]
+        if let Some(c) = self.caps_override {
+            return c;
+        }
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(window) = &self._window else { return DisplayCaps::default() };
+        let Ok(RawWindowHandle::AppKit(h)) = window.window_handle().map(|h| h.as_raw()) else { return DisplayCaps::default() };
+        // SAFETY: winit's AppKit handle is a live NSView, alive as long as its window.
+        let view: &objc2::runtime::NSObject = unsafe { h.ns_view.cast().as_ref() };
+        let ns_window: Option<Retained<objc2_app_kit::NSWindow>> = unsafe { objc2::msg_send![view, window] };
+        ns_window.map_or_else(DisplayCaps::default, |w| crate::platform::macos::screens::screen_caps(&w))
+    }
+
+    /// The mode the surface is in now.
+    pub fn surface_mode(&self) -> SurfaceMode {
+        self.mode
+    }
+
+    /// Reads what the display can do and moves the surface to the mode `wants_hdr` asks for.
+    pub fn reevaluate(&mut self, wants_hdr: bool) -> HdrReport {
+        let caps = self.display_caps();
+        let mut want = hdr::pick_mode(wants_hdr, caps);
+        // A surface Metal refused is not asked for again until the display says something else.
+        if self.wide_refused.is_some_and(|c| c != caps) {
+            self.wide_refused = None;
+        }
+        if want != SurfaceMode::Sdr && self.wide_refused.is_some() {
+            want = SurfaceMode::Sdr;
+        }
+        let error = self.set_surface_mode(want).err();
+        if error.is_some() {
+            self.wide_refused = Some(caps);
+        }
+        HdrReport { caps, mode: self.surface_mode(), error }
+    }
+
+    /// Configures the surface for `mode`. SDR keeps the window's own surfaces on a plain layer
+    /// (`BGRA8Unorm_sRGB`). Wide swaps that layer for a `CAMetalLayer` that asks for EDR content,
+    /// `RGBA16Float` in the extended linear space of the screen's gamut; the pipelines and the
+    /// effect chain are made again for the format. When Metal refuses it the window is SDR again
+    /// and the reason comes back.
+    pub fn set_surface_mode(&mut self, mode: SurfaceMode) -> Result<(), String> {
+        match (mode, self.mode) {
+            (SurfaceMode::Sdr, SurfaceMode::Sdr) => Ok(()),
+            (SurfaceMode::Sdr, _) => {
+                self.leave_wide();
+                Ok(())
+            }
+            (SurfaceMode::Wide { .. }, SurfaceMode::Wide { .. }) => {
+                // The headroom changed, or the screen's gamut did: only the layer's space follows.
+                self.mode = mode;
+                if let Some(s) = &self.surface {
+                    s.follow_gamut(Gamut::of(self.display_caps().wide_gamut));
+                }
+                Ok(())
+            }
+            (SurfaceMode::Wide { .. }, SurfaceMode::Sdr) => self.enter_wide(mode).inspect_err(|_| self.leave_wide()),
+        }
+    }
+
+    fn enter_wide(&mut self, mode: SurfaceMode) -> Result<(), String> {
+        let gamut = Gamut::of(self.display_caps().wide_gamut);
+        // A layer that cannot be swapped changes nothing.
+        if let Some(s) = self.surface.as_mut() {
+            s.enter_edr(gamut)?;
+        }
+        self.restyle(MTLPixelFormat::RGBA16Float)?;
+        self.mode = mode;
+        self.configure();
+        Ok(())
+    }
+
+    /// The way back to the opening configuration. A no-op when the window is SDR.
+    fn leave_wide(&mut self) {
+        if let Some(s) = self.surface.as_mut() {
+            s.leave_edr();
+        }
+        self.mode = SurfaceMode::Sdr;
+        if let Err(e) = self.restyle(FORMAT) {
+            // The pipelines are the wide ones still: the window starts them over before its next frame.
+            self.format = FORMAT;
+            self.chain = None;
+            self.capture_chain = None;
+            self.stale = Some(e.clone());
+            crate::host_base::log(&format!("renderer: the effects were dropped leaving the wide surface: {e}"));
+        }
+        self.configure();
+    }
+
+    /// Makes the window's draw and effect chain again for `format`, text starting over on both
+    /// sides. Nothing changes when the new pipelines cannot be made.
+    fn restyle(&mut self, format: MTLPixelFormat) -> Result<(), String> {
+        let old = std::mem::replace(&mut self.format, format);
+        let chain = match self.effect.clone() {
+            Some((shaders, terms)) => match self.make_chain(shaders, terms) {
+                Ok(c) => Some(c),
+                Err(e) => {
+                    self.format = old;
+                    return Err(e);
+                }
+            },
+            None => None,
+        };
+        match fresh_draw(&self.shared.device, format, &mut self.renderer) {
+            Ok(draw) => {
+                self.draw = draw;
+                self.chain = chain;
+                self.capture_chain = None;
+                self.stale = None;
+                Ok(())
+            }
+            Err(e) => {
+                // The atlas and rows started over without a draw to match: both start over again.
+                self.format = old;
+                self.stale = Some(e.clone());
+                Err(e)
+            }
+        }
     }
 
     /// Effect frames `gap` apart follow the display (None inside: its rate); None stops that.

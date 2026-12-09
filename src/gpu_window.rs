@@ -1079,9 +1079,8 @@ impl WindowGpu {
         match self {
             #[cfg(not(target_os = "macos"))]
             WindowGpu::Wgpu(w) => w.display_caps(),
-            // Task 5 of Wave F: the Metal layer's EDR numbers.
             #[cfg(target_os = "macos")]
-            WindowGpu::Metal(_) => DisplayCaps::default(),
+            WindowGpu::Metal(w) => w.display_caps(),
         }
     }
 
@@ -1091,7 +1090,7 @@ impl WindowGpu {
             #[cfg(not(target_os = "macos"))]
             WindowGpu::Wgpu(w) => w.surface_mode(),
             #[cfg(target_os = "macos")]
-            WindowGpu::Metal(_) => SurfaceMode::Sdr,
+            WindowGpu::Metal(w) => w.surface_mode(),
         }
     }
 
@@ -1099,13 +1098,12 @@ impl WindowGpu {
     /// Called on events (a move to another screen, a scale or focus change, a setting), never per
     /// frame: a mode change reconfigures the surface. The caller invalidates what it kept when
     /// the report differs from what it knew.
-    #[cfg_attr(target_os = "macos", allow(unused_variables))]
     pub fn reevaluate_hdr(&mut self, wants_hdr: bool) -> HdrReport {
         match self {
             #[cfg(not(target_os = "macos"))]
             WindowGpu::Wgpu(w) => w.reevaluate(wants_hdr),
             #[cfg(target_os = "macos")]
-            WindowGpu::Metal(_) => HdrReport { caps: DisplayCaps::default(), mode: SurfaceMode::Sdr, error: None },
+            WindowGpu::Metal(w) => w.reevaluate(wants_hdr),
         }
     }
 

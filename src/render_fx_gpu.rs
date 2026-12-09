@@ -76,11 +76,10 @@ fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 }
 ";
 
-#[cfg(not(target_os = "macos"))]
 /// The first pass of a chain on a wide (`Rgba16Float`, linear scRGB) window: the frame's linear
 /// color through the extended sRGB curve, so every plugin shader reads the gamma values it reads
 /// on an 8-bit window. Alpha is left as it is.
-const EXT_ENCODE: &str = "
+pub(crate) const EXT_ENCODE: &str = "
 @group(0) @binding(0) var src: texture_2d<f32>;
 fn enc(v: f32) -> f32 {
     let a = abs(v);
@@ -95,9 +94,8 @@ fn fs_main(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 }
 ";
 
-#[cfg(not(target_os = "macos"))]
 /// The last pass of a wide chain: the plugins' gamma result back to linear scRGB.
-const EXT_DECODE: &str = "
+pub(crate) const EXT_DECODE: &str = "
 @group(0) @binding(0) var src: texture_2d<f32>;
 fn dec(v: f32) -> f32 {
     let a = abs(v);

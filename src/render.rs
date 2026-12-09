@@ -2056,7 +2056,6 @@ impl WidthCache {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 /// IEEE half-float bits as an f32.
 pub(crate) fn half_to_f32(bits: u16) -> f32 {
     let (e, m) = (((bits >> 10) & 0x1f) as i32, (bits & 0x3ff) as f32);
@@ -2069,7 +2068,6 @@ pub(crate) fn half_to_f32(bits: u16) -> f32 {
     if bits >> 15 == 1 { -v } else { v }
 }
 
-#[cfg(not(target_os = "macos"))]
 /// One `Rgba16Float` texel (linear scRGB, little endian) as the 8-bit sRGB bytes a screenshot holds:
 /// color through the extended sRGB curve, clamped, rounded; alpha as it is.
 pub(crate) fn wide_texel_to_srgb8(t: [u8; 8]) -> [u8; 4] {

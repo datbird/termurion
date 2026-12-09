@@ -135,12 +135,15 @@ impl MetalDraw {
         self.write_buffers(device, cb, list, up)?;
         self.images.prepare(device, list.backdrop.iter().chain(&list.picture))?;
         self.last_uniform = list.quad_uniform;
+        self.text.set_hdr(list.hdr.headroom, list.hdr.output_p3);
 
         let pass = MTLRenderPassDescriptor::new();
         // SAFETY: index 0 is the one color attachment.
         let at = unsafe { pass.colorAttachments().objectAtIndexedSubscript(0) };
         at.setTexture(Some(view));
         let [r, g, b, a] = list.clear;
+        // The clear is linear sRGB like every color; a Display P3 target takes it in P3.
+        let [r, g, b] = if list.hdr.output_p3 { crate::hdr::srgb_to_p3([r, g, b]) } else { [r, g, b] };
         at.setClearColor(MTLClearColor { red: r as f64, green: g as f64, blue: b as f64, alpha: a as f64 });
         at.setLoadAction(MTLLoadAction::Clear);
         at.setStoreAction(MTLStoreAction::Store);

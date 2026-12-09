@@ -299,6 +299,8 @@ pub enum UserEvent {
     NotificationClicked(crate::platform::notify::Click),
     /// The monitors or a work area changed.
     DisplayChanged,
+    /// A screen's color or EDR setup may have changed (macOS): the windows read their display again.
+    ScreenColorChanged,
     /// The notification area icon was clicked (true for a right click).
     Tray(bool),
     /// Explorer restarted (TaskbarCreated): the icon is added again.
@@ -2694,6 +2696,13 @@ pub fn run() {
     let displays = proxy.clone();
     crate::platform::display::on_change(Box::new(move || {
         let _ = displays.lock().map(|p| p.send_event(UserEvent::DisplayChanged));
+    }));
+    let colors = proxy.clone();
+    crate::platform::display::on_screen_color(Box::new(move || {
+        // Several notifications arrive together (one per window); one event covers them.
+        if !hdr_ui::SCREEN_COLOR_OWED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            let _ = colors.lock().map(|p| p.send_event(UserEvent::ScreenColorChanged));
+        }
     }));
     let job_wake = proxy.clone();
     let jobs = crate::platform::proc::JobWatch::start(Arc::new(move || {
@@ -9750,6 +9759,7 @@ impl ApplicationHandler<UserEvent> for App {
                 self.display_due = Some(Instant::now() + delay);
                 return;
             }
+            UserEvent::ScreenColorChanged => return self.hdr_screens_changed(),
             UserEvent::ThemeReset => return self.reapply_forced_theme(),
             UserEvent::Caption(hwnd, e) => return self.caption_event(hwnd, e, event_loop),
             UserEvent::OpenUrl(url) => return self.receive_url(url),

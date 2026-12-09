@@ -549,7 +549,7 @@ fn frames_go_to_the_layers_own_surfaces() {
     use objc2_metal::MTLCommandBuffer;
     let shared = test_device();
     let surface = Surface::contents_for_tests();
-    let take = |size| match surface.next_contents(&shared.device, size).unwrap() {
+    let take = |size| match surface.next_contents(&shared.device, size, super::surface::Gamut::Srgb).unwrap() {
         Next::Contents(i, t) => Some((i, t)),
         _ => None,
     };
@@ -604,7 +604,7 @@ fn frames_go_to_the_layers_own_surfaces() {
     surface.give_back(j);
     // The steady frame on this path makes no Rust allocation: handing out a surface, showing it.
     let cb = shared.command_buffer(generation).unwrap();
-    let (i, allocs) = crate::render_fx::counting::count(|| match surface.next_contents(&shared.device, (80, 40)) {
+    let (i, allocs) = crate::render_fx::counting::count(|| match surface.next_contents(&shared.device, (80, 40), super::surface::Gamut::Srgb) {
         Ok(Next::Contents(i, _)) => {
             surface.show(i, &cb);
             Some(i)
@@ -1412,5 +1412,301 @@ impl StagingRig {
         }
         // Completed handlers run on Metal's own thread, a moment after the wait returns.
         eventually("the finished chunks are free", || self.staging.busy() <= held);
+    }
+}
+
+// The Wide surface: an EDR float layer while HDR is in use, the plain contents layer otherwise.
+mod wide {
+    use super::*;
+    use crate::hdr::{DisplayCaps, FrameHdr, SurfaceMode};
+    use crate::metal_backend::surface::{Gamut, FORMAT};
+    use objc2::runtime::NSObjectProtocol;
+    use objc2::{ClassType, Message};
+    use objc2_metal::MTLPixelFormat;
+    use objc2_quartz_core::{CALayer, CAMetalLayer};
+
+    const WIDE: SurfaceMode = SurfaceMode::Wide { headroom: 4.0, sdr_scale: 1.0 };
+
+    fn caps(wide_gamut: bool) -> DisplayCaps {
+        DisplayCaps { wide_format: true, headroom: Some(4.0), wide_gamut, sdr_white_nits: None }
+    }
+
+    fn on_contents(size: (u32, u32)) -> MetalWindow {
+        MetalWindow::on_contents_layer(test_device(), Renderer::cpu_only(FACE, PX), size)
+    }
+
+    fn is_metal_layer(l: &CALayer) -> bool {
+        l.isKindOfClass(CAMetalLayer::class())
+    }
+
+    fn plain(clear: [f32; 4], hdr: FrameHdr) -> Frame {
+        Frame { clear, fade: 1.0, hdr, ..Default::default() }
+    }
+
+    /// The channel gap of two same-size pictures.
+    fn worst(a: &[u8], b: &[u8]) -> i32 {
+        assert_eq!(a.len(), b.len());
+        a.iter().zip(b).map(|(x, y)| (*x as i32 - *y as i32).abs()).max().unwrap_or(0)
+    }
+
+    #[test]
+    fn sdr_window_keeps_contents_layer() {
+        let mut win = on_contents((64, 32));
+        win.set_caps(caps(true));
+        assert_eq!(win.surface_mode(), SurfaceMode::Sdr);
+        assert!(win.surface().shows_contents());
+        assert!(!is_metal_layer(win.surface().shown_layer()), "a plain layer shows the surfaces");
+        assert_eq!(win.format(), FORMAT);
+        win.render(&blank(), None, None).unwrap().kept.unwrap();
+        assert_eq!(win.surface().target_texture(0).pixelFormat(), MTLPixelFormat::BGRA8Unorm_sRGB);
+        // Asking for SDR again changes nothing.
+        win.set_surface_mode(SurfaceMode::Sdr).unwrap();
+        assert!(win.surface().shows_contents());
+    }
+
+    #[test]
+    fn wide_window_uses_edr_metal_layer() {
+        for gamut in [true, false] {
+            let mut win = on_contents((64, 32));
+            win.set_caps(caps(gamut));
+            win.set_surface_mode(WIDE).unwrap();
+            assert_eq!(win.surface_mode(), WIDE);
+            let s = win.surface();
+            assert!(!s.shows_contents());
+            assert!(is_metal_layer(s.shown_layer()), "the CAMetalLayer is in the tree");
+            assert_eq!(win.layer().pixelFormat(), MTLPixelFormat::RGBA16Float);
+            assert!(s.wants_edr());
+            assert!(s.colorspace_is(if gamut { Gamut::DisplayP3 } else { Gamut::Srgb }), "wide gamut {gamut}");
+            assert_eq!(win.format(), MTLPixelFormat::RGBA16Float);
+            win.render(&plain([0.2, 0.1, 0.05, 1.0], FrameHdr { headroom: 4.0, output_p3: gamut }), None, None).unwrap().kept.unwrap();
+        }
+    }
+
+    #[test]
+    fn sdr_p3_tags_contents_surfaces() {
+        let mut on = on_contents((64, 32));
+        on.set_caps(caps(true));
+        on.render(&plain([0.2, 0.1, 0.05, 1.0], FrameHdr { headroom: 1.0, output_p3: true }), None, None).unwrap().kept.unwrap();
+        assert!(on.surface().shows_contents());
+        assert_eq!(on.format(), FORMAT);
+        assert!(on.surface().surface_is_tagged(0, Gamut::DisplayP3), "P3 on: the surface says Display P3");
+        let mut off = on_contents((64, 32));
+        off.render(&plain([0.2, 0.1, 0.05, 1.0], FrameHdr::default()), None, None).unwrap().kept.unwrap();
+        assert!(off.surface().surface_is_untagged(0), "P3 off: no tag, which is sRGB as before");
+        // A surface that carried P3 and is handed out for an sRGB frame is tagged sRGB again.
+        let surface = super::super::surface::Surface::contents_for_tests();
+        let first = |g| match surface.next_contents(&test_device().device, (32, 16), g).unwrap() {
+            super::super::surface::Next::Contents(i, _) => i,
+            _ => panic!("a surface"),
+        };
+        let i = first(Gamut::DisplayP3);
+        assert!(surface.surface_is_tagged(i, Gamut::DisplayP3));
+        surface.give_back(i);
+        assert_eq!(first(Gamut::Srgb), i);
+        assert!(surface.surface_is_tagged(i, Gamut::Srgb));
+    }
+
+    #[test]
+    fn surface_returns_to_contents_layer_on_sdr() {
+        let mut win = on_contents((64, 32));
+        win.set_caps(caps(true));
+        win.set_surface_mode(WIDE).unwrap();
+        win.render(&plain([0.5, 0.25, 0.75, 1.0], FrameHdr { headroom: 4.0, output_p3: true }), None, None).unwrap().kept.unwrap();
+        let metal = win.layer().retain();
+        assert!(metal.superlayer().is_some());
+        win.set_surface_mode(SurfaceMode::Sdr).unwrap();
+        assert_eq!(win.surface_mode(), SurfaceMode::Sdr);
+        assert!(metal.superlayer().is_none(), "the Metal layer is out of the tree");
+        assert!(win.surface().shows_contents());
+        assert!(!is_metal_layer(win.surface().shown_layer()));
+        assert_eq!(win.format(), FORMAT);
+        win.render(&plain([0.5, 0.25, 0.75, 1.0], FrameHdr::default()), None, None).unwrap().kept.unwrap();
+        let px = super::super::readback::read_rgba(&test_device().queue, &win.surface().target_texture(0), 64, 32).unwrap();
+        // Linear 0.5, 0.25, 0.75 as sRGB bytes.
+        assert!(worst(&px[0..3], &[188, 137, 225]) <= 1, "{:?}", &px[0..4]);
+    }
+
+    /// A wide window's screenshot holds the same sRGB bytes an SDR window's does.
+    #[test]
+    fn wide_capture_reads_back_srgb_bytes() {
+        let quad = |x: f32, c: [f32; 4]| Quad { rect: rect(x, 4.0, 40.0, 20.0), color: c };
+        let frame = Frame { clear: [0.1, 0.3, 0.5, 1.0], fade: 1.0, quads: vec![quad(8.0, [0.6, 0.2, 0.05, 1.0]), quad(60.0, [0.05, 0.7, 0.3, 0.5])], ..Default::default() };
+        let (w, h) = (128, 48);
+        let mut win = metal_window((w, h));
+        let sdr = win.capture(&frame, None, w, h).unwrap();
+        win.set_surface_mode(WIDE).unwrap();
+        assert_eq!(win.format(), MTLPixelFormat::RGBA16Float);
+        let wide = win.capture(&frame, None, w, h).unwrap();
+        assert_eq!(sdr.len(), (w * h * 4) as usize);
+        assert!(worst(&sdr, &wide) <= 1, "{} levels apart", worst(&sdr, &wide));
+        // The window's own frame reads back as bytes too.
+        win.render(&frame, None, None).unwrap().kept.unwrap();
+        let shown = super::super::readback::read_rgba(&test_device().queue, win.offscreen_texture(), w, h).unwrap();
+        assert!(worst(&sdr, &shown) <= 1);
+        // And back: the opening configuration.
+        win.set_surface_mode(SurfaceMode::Sdr).unwrap();
+        assert_eq!(win.format(), FORMAT);
+        assert_eq!(win.capture(&frame, None, w, h).unwrap(), sdr);
+    }
+
+    /// An HDR cursor frame reaches the headroom in the float target, unclamped.
+    #[test]
+    fn wide_cursor_reaches_headroom() {
+        let mut win = metal_window((64, 32));
+        win.set_surface_mode(WIDE).unwrap();
+        let level = crate::hdr::cursor_linear(4.0, 4.0);
+        let cursor = Quad { rect: rect(8.0, 8.0, 16.0, 16.0), color: [level, level, level, 1.0] };
+        let frame = Frame { clear: [0.0, 0.0, 0.0, 1.0], fade: 1.0, quads: vec![cursor], hdr: FrameHdr { headroom: 4.0, output_p3: false }, ..Default::default() };
+        win.render(&frame, None, None).unwrap().kept.unwrap();
+        let raw = super::super::readback::read_raw(&test_device().queue, win.offscreen_texture(), 64, 32).unwrap();
+        let at = (12 * 64 + 12) * 8;
+        let red = crate::render::half_to_f32(u16::from_le_bytes([raw[at], raw[at + 1]]));
+        assert!((red - 4.0).abs() < 0.02, "the cursor texel is {red}");
+        let outside = crate::render::half_to_f32(u16::from_le_bytes([raw[0], raw[1]]));
+        assert!(outside.abs() < 0.001, "the clear stays black: {outside}");
+    }
+
+    /// A Display P3 frame converts every pipeline's color: a quad, the clear, and the readback of
+    /// a wide window agree with an SDR window drawing the same P3 frame.
+    #[test]
+    fn p3_output_converts_quads_and_clear() {
+        let frame = |p3: bool| Frame {
+            clear: [0.0, 0.2, 0.0, 1.0],
+            fade: 1.0,
+            quads: vec![Quad { rect: rect(8.0, 8.0, 16.0, 16.0), color: [1.0, 0.0, 0.0, 1.0] }],
+            hdr: FrameHdr { headroom: 1.0, output_p3: p3 },
+            ..Default::default()
+        };
+        let shot = |f: &Frame, wide: bool| {
+            let mut win = metal_window((64, 32));
+            if wide {
+                win.set_surface_mode(WIDE).unwrap();
+            }
+            win.capture(f, None, 64, 32).unwrap()
+        };
+        let (plain, p3) = (shot(&frame(false), false), shot(&frame(true), false));
+        let px = |b: &[u8], x: usize, y: usize| b[(y * 64 + x) * 4..(y * 64 + x) * 4 + 3].to_vec();
+        assert_eq!(px(&plain, 12, 12), [255, 0, 0]);
+        // Linear 0.822462 as an sRGB byte: P3 red is less saturated in sRGB terms, so the quad is not pure red.
+        let want = (crate::hdr::ext_encode(0.822462) * 255.0).round() as i32;
+        assert!((px(&p3, 12, 12)[0] as i32 - want).abs() <= 1, "{:?} against {want}", px(&p3, 12, 12));
+        assert!(px(&p3, 12, 12)[1] > 0, "red leaks into green as a P3 primary");
+        assert_ne!(px(&p3, 0, 0), px(&plain, 0, 0), "the clear converts too");
+        assert!(worst(&shot(&frame(true), true), &p3) <= 1);
+    }
+
+    /// HDR text on the float target reaches the boost twin on both text paths: the gain rides the
+    /// row and the glyph's HDR bit through the translated shaders.
+    #[test]
+    fn wide_hdr_text_reaches_the_boost_twin() {
+        for row_path in [true, false] {
+            let mut win = metal_window((256, 64));
+            win.renderer_mut().set_row_instances(row_path);
+            win.set_surface_mode(WIDE).unwrap();
+            let (cw, ch) = win.renderer().cell;
+            let block = |y: f32, hdr: bool| {
+                let span = crate::scene::Span { text: "\u{2588}\u{2588}\u{2588}\u{2588}".into(), color: crate::palette::rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr };
+                crate::scene::TextRow { x: 0.0, y, spans: vec![span].into(), clip: rect(0.0, y, 256.0, ch), scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 3.0 }
+            };
+            let mut shoot = |headroom: f32| -> (f32, f32) {
+                let frame = Frame { clear: [0.0, 0.0, 0.0, 1.0], fade: 1.0, rows: vec![block(0.0, true), block(ch + 2.0, false)], hdr: FrameHdr { headroom, output_p3: false }, ..Default::default() };
+                win.render(&frame, None, None).unwrap().kept.unwrap();
+                let raw = super::super::readback::read_raw(&test_device().queue, win.offscreen_texture(), 256, 64).unwrap();
+                let red = |x: f32, y: f32| {
+                    let at = (y as usize * 256 + x as usize) * 8;
+                    crate::render::half_to_f32(u16::from_le_bytes([raw[at], raw[at + 1]]))
+                };
+                (red(1.5 * cw, ch / 2.0), red(1.5 * cw, ch + 2.0 + ch / 2.0))
+            };
+            let want = crate::hdr::boost([1.0; 3], 3.0, 2.0)[0];
+            let (boosted, plain) = shoot(2.0);
+            assert!((boosted - want).abs() < 0.02, "row path {row_path}: the HDR row is {boosted}, the twin says {want}");
+            assert!((plain - 1.0).abs() < 0.02, "row path {row_path}: no glyph bit, no boost: {plain}");
+            let (sdr, _) = shoot(1.0);
+            assert!((sdr - 1.0).abs() < 0.02, "row path {row_path}: no headroom, no boost: {sdr}");
+        }
+    }
+
+    /// A wide window's effect chain gives a plugin the gamma values an 8-bit window gives it.
+    #[test]
+    fn wide_chain_keeps_plugin_input_in_gamma() {
+        let frame = Frame {
+            clear: [0.1, 0.03, 0.35, 1.0],
+            fade: 1.0,
+            quads: vec![Quad { rect: rect(8.0, 4.0, 40.0, 20.0), color: [0.6, 0.05, 0.003, 1.0] }, Quad { rect: rect(60.0, 10.0, 50.0, 30.0), color: [0.003, 0.45, 0.1, 0.5] }],
+            ..Default::default()
+        };
+        let (w, h) = (128u32, 48u32);
+        let uniforms = crate::render_fx::Uniforms { resolution: [w as f32, h as f32, 1.0], ..Default::default() };
+        let shot = |wide: bool, body: &str| {
+            let mut win = metal_window((w, h));
+            if wide {
+                win.set_surface_mode(WIDE).unwrap();
+            }
+            win.set_effect(Some(vec![crate::render_fx::compile_glsl(body).unwrap()]), None).unwrap();
+            win.capture(&frame, Some(crate::gpu_window::FxFrame { uniforms: &uniforms, region: None, same_scene: false, keep_output: false }), w, h).unwrap()
+        };
+        for (name, body) in [
+            ("copy", "void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel0, p / iResolution.xy); }"),
+            ("square", "void mainImage(out vec4 c, in vec2 p) { vec4 t = texture(iChannel0, p / iResolution.xy); c = vec4(t.rgb * t.rgb, t.a); }"),
+        ] {
+            let (sdr, wide) = (shot(false, body), shot(true, body));
+            assert!(worst(&sdr, &wide) <= 1, "{name}: {} levels off", worst(&sdr, &wide));
+        }
+        // A live frame through the chain draws on the float layer too.
+        let mut win = on_contents((w, h));
+        win.set_caps(caps(true));
+        win.set_effect(Some(vec![crate::render_fx::compile_glsl("void mainImage(out vec4 c, in vec2 p) { c = texture(iChannel0, p / iResolution.xy); }").unwrap()]), None).unwrap();
+        win.set_surface_mode(WIDE).unwrap();
+        assert!(win.chain().is_some(), "the effect follows the window into wide");
+        let fx = crate::gpu_window::FxFrame { uniforms: &uniforms, region: None, same_scene: false, keep_output: false };
+        win.render(&frame, Some(fx), None).unwrap().kept.unwrap();
+    }
+
+    /// The display decides the mode: a screen that loses its headroom takes the window back to SDR,
+    /// and a surface Metal refuses is not asked for again until the display changes.
+    #[test]
+    fn wide_mode_follows_the_display() {
+        let mut win = on_contents((64, 32));
+        win.set_caps(caps(true));
+        let report = win.reevaluate(true);
+        assert_eq!((report.mode, report.error), (WIDE, None));
+        assert_eq!(win.reevaluate(false).mode, SurfaceMode::Sdr, "nothing asks for HDR");
+        assert_eq!(win.reevaluate(true).mode, WIDE);
+        win.set_caps(DisplayCaps { headroom: Some(1.0), ..caps(true) });
+        let report = win.reevaluate(true);
+        assert_eq!(report.mode, SurfaceMode::Sdr, "no headroom");
+        assert!(win.surface().shows_contents());
+        // The gamut changes under a wide window: the layer's space follows.
+        win.set_caps(caps(true));
+        win.reevaluate(true);
+        assert!(win.surface().colorspace_is(Gamut::DisplayP3));
+        win.set_caps(caps(false));
+        win.reevaluate(true);
+        assert!(win.surface().colorspace_is(Gamut::Srgb));
+    }
+
+    /// egui's linear entry point on a float target paints what the gamma one paints on 8 bits:
+    /// the flat panel color is the same sRGB byte after readback.
+    #[test]
+    fn egui_overlay_matches_on_wide() {
+        let device = &test_device().device;
+        let frames = prompt_frames();
+        let f = &frames[0];
+        let size = (f.size[0], f.size[1]);
+        let mut gamma = super::super::EguiPainter::new(device).unwrap();
+        let sdr = metal_egui(&mut gamma, f).unwrap();
+        let mut linear = super::super::EguiPainter::for_format(device, MTLPixelFormat::RGBA16Float).unwrap();
+        let target = super::super::egui_painter::offscreen_target_in(device, MTLPixelFormat::RGBA16Float, size).unwrap();
+        let wide = metal_egui_into(&mut linear, f, &target).unwrap();
+        // The panel fill is the commonest pixel of the opaque picture.
+        let mut counts = std::collections::HashMap::<[u8; 4], usize>::new();
+        for p in sdr.chunks(4) {
+            *counts.entry([p[0], p[1], p[2], p[3]]).or_default() += 1;
+        }
+        let (fill, n) = counts.into_iter().max_by_key(|(_, n)| *n).unwrap();
+        assert!(n > sdr.len() / 16, "a flat panel of {n} pixels");
+        let same = sdr.chunks(4).zip(wide.chunks(4)).filter(|(a, _)| **a == fill).filter(|(_, b)| worst(&fill[..3], &b[..3]) <= 1).count();
+        assert_eq!(same, n, "the panel's pixels differ between SDR and wide");
     }
 }

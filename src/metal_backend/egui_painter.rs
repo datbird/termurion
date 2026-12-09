@@ -64,7 +64,7 @@ pub struct ScreenDescriptor {
 pub enum Target<'a> {
     /// A window's drawable: drawn, then presented.
     Drawable(&'a ProtocolObject<dyn CAMetalDrawable>),
-    /// A texture in `FORMAT` (tests).
+    /// A texture in `FORMAT`, or in the painter's own format (tests).
     Texture(&'a ProtocolObject<dyn MTLTexture>),
     /// Nowhere: only the texture changes are applied (a measuring frame, a covered window).
     None,
@@ -166,10 +166,18 @@ fn vertex_bytes(v: &[egui::epaint::Vertex]) -> &[u8] {
 
 impl EguiPainter {
     pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Result<EguiPainter, String> {
-        let shader = Shader::new(device, include_str!("egui.wgsl"), ("vs_main", "fs_main_gamma_framebuffer"), &[&LOCALS, &PICTURE], &BUFFERS)?;
+        Self::for_format(device, FORMAT)
+    }
+
+    /// A painter for targets of `format`: the gamma entry point for an 8-bit target, and for a
+    /// half float one (a wide window's, which holds linear values) egui's linear one, which
+    /// decodes its sRGB colors at output.
+    pub fn for_format(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat) -> Result<EguiPainter, String> {
+        let fs = if format == MTLPixelFormat::RGBA16Float { "fs_main_linear_framebuffer" } else { "fs_main_gamma_framebuffer" };
+        let shader = Shader::new(device, include_str!("egui.wgsl"), ("vs_main", fs), &[&LOCALS, &PICTURE], &BUFFERS)?;
         let slots = Slots { vs_locals: shader.vertex_buffer(0, 0)?, vs_sizes: shader.sizes_slot(), fs_locals: shader.fragment_slot(0, 0)?, fs_texture: shader.fragment_slot(1, 0)?, fs_sampler: shader.fragment_slot(1, 1)? };
         Ok(EguiPainter {
-            pipeline: shader.pipeline(device, FORMAT, Blend::EGUI)?,
+            pipeline: shader.pipeline(device, format, Blend::EGUI)?,
             slots,
             vertices: private_buffer(device, VERTEX_START)?,
             vertex_cap: VERTEX_START,
@@ -549,9 +557,15 @@ impl EguiCanvas {
 
 /// A texture an egui frame can be drawn into and read back from (tests).
 #[cfg(test)]
-pub fn offscreen_target(device: &ProtocolObject<dyn MTLDevice>, (w, h): (u32, u32)) -> Result<Texture, String> {
+pub fn offscreen_target(device: &ProtocolObject<dyn MTLDevice>, size: (u32, u32)) -> Result<Texture, String> {
+    offscreen_target_in(device, FORMAT, size)
+}
+
+/// `offscreen_target` in `format` (tests).
+#[cfg(test)]
+pub fn offscreen_target_in(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat, (w, h): (u32, u32)) -> Result<Texture, String> {
     // SAFETY: a plain 2D descriptor.
-    let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(FORMAT, w as usize, h as usize, false) };
+    let desc = unsafe { MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(format, w as usize, h as usize, false) };
     desc.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
     desc.setStorageMode(MTLStorageMode::Private);
     super::new_texture(device, &desc).ok_or_else(|| format!("no Metal texture of {w} x {h}"))

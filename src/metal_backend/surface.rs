@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use objc2::rc::{Retained, Weak};
-use objc2::runtime::{AnyClass, AnyObject, NSObject, ProtocolObject};
+use objc2::runtime::{AnyClass, AnyObject, Bool, NSObject, ProtocolObject};
 use objc2::{class, define_class, msg_send, sel, AllocAnyThread, ClassType, DefinedClass, MainThreadMarker};
 use objc2_foundation::{ns_string, NSDictionary, NSRunLoop, NSRunLoopCommonModes, NSKeyValueChangeKey, NSKeyValueChangeNewKey, NSKeyValueObservingOptions, NSNumber, NSObjectNSKeyValueObserverRegistration, NSSize, NSString, NSValue};
 use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus, MTLDevice, MTLPixelFormat, MTLStorageMode, MTLTexture, MTLTextureDescriptor, MTLTextureUsage};
@@ -300,11 +300,107 @@ unsafe extern "C" {
     fn IOSurfaceIsInUse(surface: *const IoSurfaceRef) -> u8;
 }
 
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    /// `kIOSurfaceColorSpace`, the property the window server reads a surface's color from.
+    static kIOSurfaceColorSpace: *const c_void;
+    fn IOSurfaceSetValue(surface: *const IoSurfaceRef, key: *const c_void, value: *const c_void);
+}
+
 #[cfg(test)]
 #[link(name = "IOSurface", kind = "framework")]
 unsafe extern "C" {
+    fn IOSurfaceCopyValue(surface: *const IoSurfaceRef, key: *const c_void) -> *const c_void;
     fn IOSurfaceIncrementUseCount(surface: *const IoSurfaceRef);
     fn IOSurfaceDecrementUseCount(surface: *const IoSurfaceRef);
+}
+
+/// `struct CGColorSpace`, behind a `CGColorSpaceRef`.
+#[repr(C)]
+struct CgColorSpace {
+    _opaque: [u8; 0],
+}
+
+// SAFETY: the encoding `CAMetalLayer`'s `setColorspace:` declares.
+unsafe impl objc2::encode::RefEncode for CgColorSpace {
+    const ENCODING_REF: objc2::encode::Encoding = objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct("CGColorSpace", &[]));
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    static kCGColorSpaceExtendedLinearDisplayP3: *const c_void;
+    static kCGColorSpaceExtendedLinearSRGB: *const c_void;
+    static kCGColorSpaceDisplayP3: *const c_void;
+    static kCGColorSpaceSRGB: *const c_void;
+    fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut CgColorSpace;
+    fn CGColorSpaceCopyICCData(space: *const CgColorSpace) -> *const c_void;
+}
+
+#[cfg(test)]
+#[link(name = "CoreGraphics", kind = "framework")]
+unsafe extern "C" {
+    fn CGColorSpaceGetName(space: *const CgColorSpace) -> *const c_void;
+}
+
+/// The primaries a window's color is in: sRGB, or Display P3 (the same transfer curve).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gamut {
+    Srgb,
+    DisplayP3,
+}
+
+impl Gamut {
+    pub fn of(output_p3: bool) -> Gamut {
+        if output_p3 { Gamut::DisplayP3 } else { Gamut::Srgb }
+    }
+
+    /// The name of the 8-bit space (the tag on a surface and on a drawable's layer).
+    fn name(self) -> *const c_void {
+        // SAFETY: constants of CoreGraphics.
+        unsafe {
+            match self {
+                Gamut::Srgb => kCGColorSpaceSRGB,
+                Gamut::DisplayP3 => kCGColorSpaceDisplayP3,
+            }
+        }
+    }
+
+    /// The name of the extended linear space a float EDR layer is in.
+    fn linear_name(self) -> *const c_void {
+        // SAFETY: constants of CoreGraphics.
+        unsafe {
+            match self {
+                Gamut::Srgb => kCGColorSpaceExtendedLinearSRGB,
+                Gamut::DisplayP3 => kCGColorSpaceExtendedLinearDisplayP3,
+            }
+        }
+    }
+}
+
+/// A CoreFoundation object this code owns one reference of.
+struct CfOwned(NonNull<c_void>);
+
+impl Drop for CfOwned {
+    fn drop(&mut self) {
+        // SAFETY: the one reference a Create or Copy call gave.
+        unsafe { core_foundation_sys::base::CFRelease(self.0.as_ptr().cast()) };
+    }
+}
+
+/// The color space called `name`.
+fn color_space(name: *const c_void) -> Option<CfOwned> {
+    // SAFETY: a CoreGraphics call over one of its own names.
+    NonNull::new(unsafe { CGColorSpaceCreateWithName(name) }.cast()).map(CfOwned)
+}
+
+/// Marks `surface` as holding `gamut`'s colors (an ICC profile on the surface), so the window
+/// server composites it as that, not as the display's own space. Once per surface, never per frame.
+fn tag_surface(surface: &IoSurface, gamut: Gamut) {
+    let Some(space) = color_space(gamut.name()) else { return };
+    // SAFETY: a live color space; the copy is ours to release.
+    let Some(icc) = NonNull::new(unsafe { CGColorSpaceCopyICCData(space.0.as_ptr().cast()) }.cast_mut()).map(CfOwned) else { return };
+    // SAFETY: a live surface; the property takes the data (which it retains).
+    unsafe { IOSurfaceSetValue(surface.0.as_ptr(), kIOSurfaceColorSpace, icc.0.as_ptr()) };
 }
 
 /// An IOSurface, released when the last holder (the pool, a pending show) lets go.
@@ -345,6 +441,8 @@ struct Target {
     serial: Arc<AtomicU64>,
     /// The completed handler that shows it, made once so a frame makes no block.
     show: Shown,
+    /// The primaries the surface is tagged with (None: never tagged, which reads as sRGB).
+    tag: Cell<Option<Gamut>>,
 }
 
 /// How many surfaces a layer draws into at most (the drawables' count before).
@@ -353,7 +451,7 @@ const TARGETS: usize = 3;
 const BGRA: u32 = u32::from_be_bytes(*b"BGRA");
 
 impl Target {
-    fn new(device: &ProtocolObject<dyn MTLDevice>, presenter: &Arc<Presenter>, (w, h): (u32, u32)) -> Result<Target, String> {
+    fn new(device: &ProtocolObject<dyn MTLDevice>, presenter: &Arc<Presenter>, (w, h): (u32, u32), gamut: Gamut) -> Result<Target, String> {
         if super::fails_now(true) {
             return Err(format!("no surface of {w} x {h}"));
         }
@@ -398,7 +496,18 @@ impl Target {
                 pending.store(false, Ordering::Release);
             })
         };
-        Ok(Target { surface, texture, pending, serial, show })
+        let target = Target { surface, texture, pending, serial, show, tag: Cell::new(None) };
+        target.retag(gamut);
+        Ok(target)
+    }
+
+    /// Tags the surface with `gamut` when it is not already so. An untagged surface is sRGB, so
+    /// the usual case sets nothing.
+    fn retag(&self, gamut: Gamut) {
+        if self.tag.get().unwrap_or(Gamut::Srgb) != gamut {
+            tag_surface(&self.surface, gamut);
+            self.tag.set(Some(gamut));
+        }
     }
 
     /// Free to draw into: its frame is done and the layer shows a later one (or it never showed
@@ -449,29 +558,57 @@ pub struct Surface {
     shown: Retained<CALayer>,
     /// The tracking layer in the tree (all but `detached`), to stop its observers in drop.
     tracking: Option<Tracked>,
+    /// The root layer the tracking layers sit under (None: a layer in no tree, which never swaps).
+    root: Option<Weak<CALayer>>,
+    /// Made to show its own surfaces: the way back from the EDR layer.
+    own_contents: bool,
+    /// What the layer's color space says now: the extended linear space of `Some(gamut)` with EDR
+    /// on, or None for an 8-bit layer.
+    edr: Cell<Option<Gamut>>,
+    /// The primaries an 8-bit drawable layer is tagged with (the path before macOS 14).
+    drawable_tag: Cell<Gamut>,
     /// Test layers keep their root here.
     _root: Option<Retained<CALayer>>,
 }
 
 impl Surface {
-    fn with(layer: Retained<CAMetalLayer>, shown: Retained<CALayer>, tracking: Option<Tracked>, display: Option<DisplayLink>, ticks: Rc<Ticks>, root: Option<Retained<CALayer>>) -> Surface {
+    fn with(layer: Retained<CAMetalLayer>, shown: Retained<CALayer>, tracking: Option<Tracked>, display: Option<DisplayLink>, ticks: Rc<Ticks>, root: Option<&CALayer>, keep_root: Option<Retained<CALayer>>) -> Surface {
         let contents = matches!(tracking, Some(Tracked::Contents(_)));
         let presenter = Arc::new(Presenter { layer: Mutex::new(contents.then(|| shown.clone())), shown: AtomicU64::new(0) });
-        Surface { layer, shown, display, ticks, contents, owed: Cell::new(false), presenter, targets: RefCell::default(), targets_size: Cell::new((0, 0)), next_target: Cell::new(0), serial: Cell::new(0), tracking, _root: root }
+        let root = root.filter(|_| tracking.is_some()).map(Weak::new);
+        Surface {
+            layer,
+            shown,
+            display,
+            ticks,
+            contents,
+            owed: Cell::new(false),
+            presenter,
+            targets: RefCell::default(),
+            targets_size: Cell::new((0, 0)),
+            next_target: Cell::new(0),
+            serial: Cell::new(0),
+            tracking,
+            root,
+            own_contents: contents,
+            edr: Cell::new(None),
+            drawable_tag: Cell::new(Gamut::Srgb),
+            _root: keep_root,
+        }
     }
 
     /// A drawable layer tracking `root`.
     fn drawables(root: &CALayer, display: Option<DisplayLink>, ticks: Rc<Ticks>) -> Surface {
         let t = TrackingLayer::new(root);
         let shown = Retained::into_super(Retained::into_super(t.clone()));
-        Surface::with(t.clone().into_super(), shown, Some(Tracked::Metal(t)), display, ticks, None)
+        Surface::with(t.clone().into_super(), shown, Some(Tracked::Metal(t)), display, ticks, Some(root), None)
     }
 
     /// A plain layer tracking `root` that shows the own surfaces; the CAMetalLayer is in no tree.
     fn own_surfaces(root: &CALayer, display: Option<DisplayLink>, ticks: Rc<Ticks>, keep_root: Option<Retained<CALayer>>) -> Surface {
         let c = ContentsLayer::new(root);
         let shown = Retained::into_super(c.clone());
-        Surface::with(CAMetalLayer::new(), shown, Some(Tracked::Contents(c)), display, ticks, keep_root)
+        Surface::with(CAMetalLayer::new(), shown, Some(Tracked::Contents(c)), display, ticks, Some(root), keep_root)
     }
 
     /// The root layer of `ns_view`, which is made layer-backed. Main thread only.
@@ -506,7 +643,7 @@ impl Surface {
     pub fn detached() -> Surface {
         let layer = CAMetalLayer::new();
         let shown = Retained::into_super(layer.clone());
-        Surface::with(layer, shown, None, None, Rc::default(), None)
+        Surface::with(layer, shown, None, None, Rc::default(), None, None)
     }
 
     /// A tracking layer under `root`, a layer in no window (tests).
@@ -527,6 +664,54 @@ impl Surface {
     #[cfg(test)]
     pub fn shown_layer(&self) -> &CALayer {
         &self.shown
+    }
+
+    /// Surface `i`'s texture (tests).
+    #[cfg(test)]
+    pub fn target_texture(&self, i: usize) -> Retained<ProtocolObject<dyn MTLTexture>> {
+        self.targets.borrow()[i].texture.clone()
+    }
+
+    /// Whether the layer's color space is the extended linear one of `gamut` (tests).
+    #[cfg(test)]
+    pub fn colorspace_is(&self, gamut: Gamut) -> bool {
+        let space: *const CgColorSpace = unsafe { msg_send![&*self.layer, colorspace] };
+        // SAFETY: a color space the layer holds, or null.
+        !space.is_null() && unsafe { core_foundation_sys::base::CFEqual(CGColorSpaceGetName(space).cast(), gamut.linear_name().cast()) } != 0
+    }
+
+    /// Whether the layer has no color space (tests).
+    #[cfg(test)]
+    pub fn colorspace_is_none(&self) -> bool {
+        let space: *const CgColorSpace = unsafe { msg_send![&*self.layer, colorspace] };
+        space.is_null()
+    }
+
+    /// Whether the layer asks for EDR content (tests).
+    #[cfg(test)]
+    pub fn wants_edr(&self) -> bool {
+        let on: Bool = unsafe { msg_send![&*self.layer, wantsExtendedDynamicRangeContent] };
+        on.as_bool()
+    }
+
+    /// Whether surface `i` carries `gamut`'s ICC profile as its color space property (tests).
+    #[cfg(test)]
+    pub fn surface_is_tagged(&self, i: usize, gamut: Gamut) -> bool {
+        let targets = self.targets.borrow();
+        let Some(space) = color_space(gamut.name()) else { return false };
+        let Some(icc) = NonNull::new(unsafe { CGColorSpaceCopyICCData(space.0.as_ptr().cast()) }.cast_mut()).map(CfOwned) else { return false };
+        // SAFETY: a live surface; the copy is ours to release.
+        let got = NonNull::new(unsafe { IOSurfaceCopyValue(targets[i].surface.0.as_ptr(), kIOSurfaceColorSpace) }.cast_mut()).map(CfOwned);
+        got.is_some_and(|g| unsafe { core_foundation_sys::base::CFEqual(g.0.as_ptr().cast(), icc.0.as_ptr().cast()) } != 0)
+    }
+
+    /// Whether surface `i` has no color space property: untagged, which reads as sRGB (tests).
+    #[cfg(test)]
+    pub fn surface_is_untagged(&self, i: usize) -> bool {
+        let targets = self.targets.borrow();
+        // SAFETY: a live surface.
+        let got = NonNull::new(unsafe { IOSurfaceCopyValue(targets[i].surface.0.as_ptr(), kIOSurfaceColorSpace) }.cast_mut()).map(CfOwned);
+        got.is_none()
     }
 
     /// A display tick, as the link's callback gives it (tests).
@@ -602,6 +787,97 @@ impl Surface {
         }
     }
 
+    /// The layer shows drawables of an EDR float layer in `gamut` (the Wide surface): a window
+    /// that showed its own surfaces swaps its plain layer for a `CAMetalLayer` in the tree. The
+    /// caller configures the layer's format next (`configure_as`).
+    pub fn enter_edr(&mut self, gamut: Gamut) -> Result<(), String> {
+        if self.contents {
+            let root = self.root.as_ref().and_then(Weak::load).ok_or("the window's layer is gone")?;
+            let t = TrackingLayer::new(&root);
+            self.retire_tracking();
+            // A frame still on its way for the old layer must not show on a later one.
+            *self.presenter.layer.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            self.presenter.shown.store(self.serial.get(), Ordering::Release);
+            self.targets.borrow_mut().clear();
+            self.shown = Retained::into_super(Retained::into_super(t.clone()));
+            self.layer = t.clone().into_super();
+            self.tracking = Some(Tracked::Metal(t));
+            self.contents = false;
+        }
+        self.set_edr(Some(gamut));
+        Ok(())
+    }
+
+    /// The way back from `enter_edr`: an 8-bit layer again, and for a window that showed its own
+    /// surfaces, its plain layer in place of the `CAMetalLayer`.
+    pub fn leave_edr(&mut self) {
+        self.set_edr(None);
+        self.drawable_tag.set(Gamut::Srgb);
+        if self.own_contents && !self.contents {
+            let Some(root) = self.root.as_ref().and_then(Weak::load) else { return };
+            let c = ContentsLayer::new(&root);
+            self.retire_tracking();
+            let shown: Retained<CALayer> = Retained::into_super(c.clone());
+            *self.presenter.layer.lock().unwrap_or_else(|e| e.into_inner()) = Some(shown.clone());
+            self.presenter.shown.store(self.serial.get(), Ordering::Release);
+            self.shown = shown;
+            self.layer = CAMetalLayer::new();
+            self.tracking = Some(Tracked::Contents(c));
+            self.contents = true;
+        }
+    }
+
+    /// Takes the tracking layer out of the tree and stops its observers.
+    fn retire_tracking(&self) {
+        if let Some(t) = &self.tracking {
+            t.stop_observing();
+        }
+        self.shown.removeFromSuperlayer();
+    }
+
+    /// EDR on in the extended linear space of `gamut`, or off and no color space (an 8-bit layer).
+    fn set_edr(&self, gamut: Option<Gamut>) {
+        if self.edr.replace(gamut) == gamut {
+            return;
+        }
+        let space = gamut.and_then(|g| color_space(g.linear_name()));
+        let ptr = space.as_ref().map_or(std::ptr::null_mut(), |s| s.0.as_ptr().cast::<CgColorSpace>());
+        let l = &self.layer;
+        // SAFETY: `wantsExtendedDynamicRangeContent` and `colorspace` are CAMetalLayer's own
+        // (macOS 10.11 and 10.15); the color space is retained by the layer.
+        unsafe {
+            let _: () = msg_send![&**l, setWantsExtendedDynamicRangeContent: Bool::new(gamut.is_some())];
+            let _: () = msg_send![&**l, setColorspace: ptr];
+        }
+    }
+
+    /// Tags an 8-bit drawable layer (no own surfaces: macOS before 14) with the primaries its
+    /// frames carry. Only a change touches the layer.
+    pub fn tag_drawables(&self, gamut: Gamut) {
+        if self.contents || self.edr.get().is_some() || self.drawable_tag.replace(gamut) == gamut {
+            return;
+        }
+        let space = (gamut == Gamut::DisplayP3).then(|| color_space(gamut.name())).flatten();
+        let ptr = space.as_ref().map_or(std::ptr::null_mut(), |s| s.0.as_ptr().cast::<CgColorSpace>());
+        // SAFETY: as `set_edr`.
+        unsafe {
+            let _: () = msg_send![&*self.layer, setColorspace: ptr];
+        }
+    }
+
+    /// A float layer takes the primaries the frames are drawn in (the display's gamut changed
+    /// under it): only a change touches the layer.
+    pub fn follow_gamut(&self, gamut: Gamut) {
+        if self.edr.get().is_some_and(|g| g != gamut) {
+            self.set_edr(Some(gamut));
+        }
+    }
+
+    /// Whether the layer is in EDR mode in `gamut`'s extended linear space.
+    pub fn edr(&self) -> Option<Gamut> {
+        self.edr.get()
+    }
+
     /// Runs the display link for effect frames `gap` apart (None inside: the display's rate), or
     /// stops it for effects (None; it still runs for an owed frame).
     pub fn follow_display(&self, gap: Option<Option<Duration>>) {
@@ -675,11 +951,11 @@ impl Surface {
         self.contents
     }
 
-    /// A free surface of `size` to draw the next frame into, unless the window is covered; then
+    /// A free surface of `size` (tagged `gamut`) to draw the next frame into, unless the window is covered; then
     /// `show` puts it on screen once the frame's command buffer completes. Timeout: none is free
     /// (drawn into and not done, shown now, or still used by the window server); the frame is
     /// then owed and the next display tick asks for it again. Err: a surface could not be made.
-    pub fn next_contents(&self, device: &ProtocolObject<dyn MTLDevice>, size: (u32, u32)) -> Result<Next, String> {
+    pub fn next_contents(&self, device: &ProtocolObject<dyn MTLDevice>, size: (u32, u32), gamut: Gamut) -> Result<Next, String> {
         if self.occluded() {
             return Ok(Next::Occluded);
         }
@@ -694,7 +970,7 @@ impl Surface {
         let i = match (0..n).map(|k| (start + k) % n).find(|&i| targets[i].free(&self.presenter)) {
             Some(i) => i,
             None if n < TARGETS => {
-                targets.push(Target::new(device, &self.presenter, size)?);
+                targets.push(Target::new(device, &self.presenter, size, gamut)?);
                 n
             }
             None => {
@@ -703,6 +979,8 @@ impl Surface {
                 return Ok(Next::Timeout);
             }
         };
+        // A surface the window server no longer uses: tagging it now races nothing.
+        targets[i].retag(gamut);
         let serial = self.serial.get() + 1;
         self.serial.set(serial);
         targets[i].serial.store(serial, Ordering::Release);
@@ -779,7 +1057,7 @@ mod tests {
     fn a_handler_finishing_mid_check_never_frees_the_shown_surface() {
         let device = &super::super::test_device().device;
         let presenter = Presenter { layer: Mutex::new(None), shown: AtomicU64::new(2) };
-        let t = Target::new(device, &Arc::new(Presenter { layer: Mutex::new(None), shown: AtomicU64::new(0) }), (8, 8)).unwrap();
+        let t = Target::new(device, &Arc::new(Presenter { layer: Mutex::new(None), shown: AtomicU64::new(0) }), (8, 8), Gamut::Srgb).unwrap();
         // Frame 5 is drawn into it and its command buffer not done.
         t.serial.store(5, Ordering::Release);
         t.pending.store(true, Ordering::Release);

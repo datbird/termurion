@@ -208,6 +208,13 @@ pub fn copy_msl() -> Result<(String, String), String> {
     to_msl_with(&module, &info, ShaderStage::Fragment, "fs_main", stage_resources(&[&COPY_INPUT], ShaderStage::Fragment), Vec::new())
 }
 
+/// A wide chain's own pass (`render_fx_gpu::EXT_ENCODE` or `EXT_DECODE`) as MSL over the effect
+/// layout: it reads the input texture and ignores the uniform slot, as on wgpu.
+pub fn ext_msl(wgsl: &str) -> Result<(String, String), String> {
+    let (module, info) = parse_wgsl(wgsl)?;
+    to_msl_with(&module, &info, ShaderStage::Fragment, "fs_main", stage_resources(&[&EFFECT], ShaderStage::Fragment), Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -245,7 +252,7 @@ mod tests {
         let consts: Vec<&str> = crate::render_fx::SWITCHES.iter().filter_map(|(_, c, ..)| *c).collect();
         let plugins: Vec<_> = crate::render_fx::discover(None).0.into_iter().filter(|p| p.builtin()).collect();
         assert_eq!(plugins.len(), 13, "the shipped plugins");
-        for (name, msl) in [("vertex", effect_vertex_msl()), ("copy", copy_msl())] {
+        for (name, msl) in [("vertex", effect_vertex_msl()), ("copy", copy_msl()), ("encode", ext_msl(crate::render_fx_gpu::EXT_ENCODE)), ("decode", ext_msl(crate::render_fx_gpu::EXT_DECODE))] {
             let (src, _) = msl.unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(src.contains("#include <metal_stdlib>"), "{name}");
         }

@@ -21,6 +21,23 @@ pub fn on_change(f: Box<dyn Fn() + Send + Sync>) {
     imp::on_change(f)
 }
 
+/// What to call when a screen's color or EDR setup may have changed (macOS: a window moved to
+/// another screen, a color profile or a screen parameter changed). Set once; never fires elsewhere.
+pub fn on_screen_color(f: Box<dyn Fn() + Send + Sync>) {
+    #[cfg(target_os = "macos")]
+    super::macos::display_watch::on_screen_color(f);
+    #[cfg(not(target_os = "macos"))]
+    drop(f);
+}
+
+/// Starts hearing those changes (macOS, once, main thread). False elsewhere and off the main thread.
+pub fn watch_screen_color() -> bool {
+    #[cfg(target_os = "macos")]
+    return super::macos::display_watch::watch_screen_color();
+    #[cfg(not(target_os = "macos"))]
+    return false;
+}
+
 /// Starts watching a window (its handle) for display changes. False when no watch was installed.
 pub fn watch(hwnd: isize) -> bool {
     imp::watch(hwnd)

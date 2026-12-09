@@ -22,6 +22,9 @@ impl Default for HdrWin {
     }
 }
 
+/// A screen color event is on its way to the loop (the platform sends one for a burst).
+pub(super) static SCREEN_COLOR_OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// A surface that changed mode has new buffers or new brightness: the window needs a new frame.
 pub(super) fn mode_change_needs_redraw(before: SurfaceMode, after: SurfaceMode) -> bool {
     before != after
@@ -129,6 +132,22 @@ impl App {
         }
     }
 
+    /// A screen's color or EDR setup may have changed (macOS: a window changed screen, a profile
+    /// or a screen parameter changed): every window reads its display again.
+    pub(super) fn hdr_screens_changed(&mut self) {
+        SCREEN_COLOR_OWED.store(false, std::sync::atomic::Ordering::Release);
+        let back = self.current_window();
+        let ids: Vec<WindowId> = self.registry.order().into_iter().filter_map(|k| self.window_id_of_key(k)).collect();
+        for id in ids {
+            if self.enter(id) {
+                self.reevaluate_hdr();
+            }
+        }
+        if let Some(b) = back {
+            self.enter(b);
+        }
+    }
+
     /// The window was moved: only a move onto another screen reads the display again.
     pub(super) fn hdr_screen_moved(&mut self) {
         if self.gpu.as_ref().is_some_and(|g| g.hdr.monitor != g.window.current_monitor()) {
@@ -139,6 +158,8 @@ impl App {
     /// The first frame of a window (or of one whose GPU was made again) reads its display once.
     pub(super) fn hdr_first_look(&mut self) {
         if self.gpu.as_ref().is_some_and(|g| !g.hdr.looked) {
+            // macOS hears screen and profile changes from here on (a no-op elsewhere, and after the first call).
+            crate::platform::display::watch_screen_color();
             self.reevaluate_hdr();
         }
     }
