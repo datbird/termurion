@@ -207,23 +207,26 @@ fn no_raw_temp_dir_in_tests() {
 
 #[test]
 fn no_windows_path_reaches_a_path_sink_ungated_in_tests() {
-    use crate::test_windows_scan::{scan, NEUTRAL, TEXT_ONLY};
+    use crate::test_windows_scan::{scan_in, test_mod_files, NEUTRAL, TEXT_ONLY};
     for n in NEUTRAL {
         assert!(n.splitn(3, ':').nth(2).is_some_and(|why| !why.trim().is_empty()), "{n} needs its reason");
     }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     walk(&src, &mut files);
+    let texts: Vec<(String, String)> = files.iter().filter_map(|f| Some((f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/"), std::fs::read_to_string(f).ok()?))).collect();
+    // Files a `#[cfg(test)] mod x;` declares are test code from their first line.
+    let whole: std::collections::BTreeSet<String> = texts.iter().flat_map(|(rel, text)| test_mod_files(rel, text)).collect();
+    assert!(whole.contains("fast_parse_tests.rs") && whole.contains("app/menu_hold_tests.rs"), "declared test files are found: {whole:?}");
     let mut bad = Vec::new();
     let mut raw = std::collections::BTreeSet::new();
-    for f in files {
-        let rel = f.strip_prefix(&src).unwrap().to_string_lossy().replace('\\', "/");
+    for (rel, text) in &texts {
         if rel == "test_tmp.rs" || rel == "test_windows_scan.rs" || rel.ends_with("_win.rs") || rel.starts_with("platform/windows/") || rel.starts_with("bin/") {
             continue;
         }
-        let Ok(text) = std::fs::read_to_string(&f) else { continue };
-        bad.extend(scan(&rel, &text, true).into_iter().map(|(n, c)| format!("{rel}:{n} ({c} statements)")));
-        raw.extend(scan(&rel, &text, false).into_iter().map(|(n, _)| format!("{rel}:{n}")));
+        let w = whole.contains(rel);
+        bad.extend(scan_in(rel, text, w, NEUTRAL, TEXT_ONLY).into_iter().map(|(n, c)| format!("{rel}:{n} ({c} statements)")));
+        raw.extend(scan_in(rel, text, w, &[], &[]).into_iter().map(|(n, _)| format!("{rel}:{n}")));
     }
     assert!(bad.is_empty(), "these functions hand a Windows path or PowerShell to a path sink with no OS gate; wrap the text in crate::platform::w(..) or by_os(..), put the statement in an `if crate::platform::IS_WINDOWS {{ .. }}` block, start the test with `if !crate::platform::windows_only(..)`, or list it in test_windows_scan with the reason:\n{}", bad.join("\n"));
     // A listed function the scan no longer flags is a stale entry: the lists only hold what they must.
@@ -262,6 +265,9 @@ fn the_windows_gate_scan_catches_planted_tests() {
         "        if crate::platform::IS_WINDOWS {\n            let ok = 1;\n        }\n        let p = Path::new(r\"C:\\w\");",
         // (v) windows_only is not the first statement
         "        let first = 1;\n        if !crate::platform::windows_only(\"x\") { return; }\n        let p = Path::new(r\"C:\\w\");",
+        // (a) the else arm of an IS_WINDOWS block is the other OS
+        "        if crate::platform::IS_WINDOWS {\n            let ok = 1;\n        } else {\n            let p = Path::new(r\"C:\\w\");\n        }",
+        "        if IS_WINDOWS {\n            if a {\n                b();\n            }\n        } else {\n            std::fs::read(r\"D:\\x\").ok();\n        }",
     ];
     for vis in ["", "pub(crate) ", "pub(super) ", "pub "] {
         for b in bad {
@@ -271,9 +277,28 @@ fn the_windows_gate_scan_catches_planted_tests() {
     // (vi) a fixture function, and a whole external tests file
     let fixture = "#[cfg(test)]\nmod tests {\n    fn fixture() -> PathBuf {\n        PathBuf::from(r\"C:\\x\")\n    }\n}\n";
     assert_eq!(scan("x.rs", fixture, true).len(), 1, "a fixture function");
+    // (c) more attributes or comments between the cfg and the mod, and a cfg(all(test, ..)) that holds on Unix
+    for head in ["#[cfg(test)]\n#[allow(dead_code)]\n", "#[cfg(test)]\n/// Docs.\n#[path = \"t.rs\"]\n", "#[cfg(all(test, unix))]\n", "#[cfg(all(test, not(target_os = \"macos\")))]\n"] {
+        let text = format!("{head}mod tests {{\n    #[test]\n    fn t() {{\n        let p = Path::new(r\"C:\\x\");\n    }}\n}}\n");
+        assert_eq!(scan("x.rs", &text, true).len(), 1, "{head}");
+    }
+    let windows_mod = "#[cfg(all(test, wind\u{6f}ws))]\nmod tests {\n    #[test]\n    fn t() {\n        let p = Path::new(r\"C:\\x\");\n    }\n}\n";
+    assert!(scan("x.rs", windows_mod, true).is_empty(), "a Windows-only test module");
+    // (d) a function on one line, its statements counted one by one, and a gate on one line
+    for one in ["    fn t() { let p = Path::new(r\"C:\\x\"); }", "    fn t() -> PathBuf { PathBuf::from(r\"C:\\x\") }", "    fn t() { let a = 1; std::fs::read(\"D:\\\\y;z\").ok(); }"] {
+        let text = format!("#[cfg(test)]\nmod tests {{\n{one}\n    #[test]\n    fn u() {{\n        let a = 1;\n    }}\n}}\n");
+        assert_eq!(scan("x.rs", &text, true), vec![("t".to_string(), 1)], "{one}");
+    }
+    let gated_one = "#[cfg(test)]\nmod tests {\n    fn t() { if !windows_only(\"x\") { return; } let p = Path::new(r\"C:\\x\"); }\n}\n";
+    assert!(scan("x.rs", gated_one, true).is_empty(), "a one-line function that opens with the gate");
+    // A file a `#[cfg(test)] mod x;` declares is test code from its first line.
+    let decl = "pub mod a;\n#[cfg(test)]\nmod b_tests;\n#[cfg(test)]\n#[path = \"c_tests.rs\"]\nmod c;\n#[cfg(all(test, wind\u{6f}ws))]\nmod d_live;\n";
+    assert_eq!(crate::test_windows_scan::test_mod_files("lib.rs", decl), ["b_tests.rs", "b_tests/mod.rs", "c_tests.rs"]);
+    assert_eq!(crate::test_windows_scan::test_mod_files("app/ui.rs", decl), ["app/ui/b_tests.rs", "app/ui/b_tests/mod.rs", "app/c_tests.rs"]);
     let external = "fn helper() -> PathBuf {\n    PathBuf::from(r\"C:\\x\")\n}\n";
     assert_eq!(scan("app/tests.rs", external, true).len(), 1, "an external tests file");
     assert!(scan("app/other.rs", external, true).is_empty(), "code outside tests is not the scan's business");
+    assert_eq!(crate::test_windows_scan::scan_in("b_tests.rs", external, true, &[], &[]).len(), 1, "a declared test file");
     let fine = [
         "        assert!(is_unc(r\"C:\\x\"));",
         "        if !crate::platform::windows_only(\"x\") { return; }\n        std::fs::create_dir_all(r\"C:\\x\").unwrap();",
@@ -283,6 +308,7 @@ fn the_windows_gate_scan_catches_planted_tests() {
         "        if crate::platform::IS_WINDOWS {\n            let p = Path::new(r\"C:\\x\");\n        }",
         "        std::fs::read(\"/tmp/a:b\").ok();",
         "        let u = \"https://host/x\";",
+        "        if crate::platform::IS_WINDOWS {\n            let p = Path::new(r\"C:\\x\");\n        } else {\n            let p = Path::new(\"/x\");\n        }",
     ];
     for g in fine {
         assert!(scan("x.rs", &wrap("", g), true).is_empty(), "{g}");

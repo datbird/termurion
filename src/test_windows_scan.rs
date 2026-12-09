@@ -7,12 +7,18 @@
 //! `Path::new(`, `PathBuf::from(`, `.join(`, a real file or process call, a `let` that binds the text, a
 //! struct field initialised with it, or `.into()` / `.to_string()` / `String::from(` of it. The text is
 //! spelled for both OSes when it is an argument of `w(..)`, `by(..)` or `by_os(..)` (only those arguments
-//! are exempt, not the rest of the statement), when its statement sits in an `if IS_WINDOWS { .. }` block,
-//! or when the whole function opens with `if !windows_only(..)` / `if !program_available(..)` as its first
-//! statement. Statements are joined across lines, so a literal on its own line is seen with its sink.
-//! Fixture functions are scanned like tests. Known limits, by design: a path built at run time
-//! (`format!("{}:\\{}", ..)`) or read from a constant is not seen, and a literal whose sink is in another
-//! function is not followed; the Unix suites fail on those when they matter.
+//! are exempt, not the rest of the statement), when its statement sits in an `if IS_WINDOWS { .. }` block
+//! (not its `else` arm, which is the other OS), or when the whole function opens with `if !windows_only(..)`
+//! / `if !program_available(..)` as its first statement. Statements are joined
+//! across lines, so a literal on its own line is seen with its sink, and a function written on one line
+//! is split at its `;`. Fixture functions are scanned like tests. Test code is an inline module under
+//! `#[cfg(test)]` or `#[cfg(all(test, ..))]` (other attributes and comments may sit between it and the
+//! `mod`; a Windows-only cfg is skipped), and every file such a `mod x;` declares, scanned whole.
+//! Known limits, by design: a path built at run time (`format!("{}:\\{}", ..)`) or read from a constant
+//! is not seen, and a literal whose sink is in another function is not followed; the Unix suites fail on
+//! those when they matter. A forward-slash UNC path (`//srv/share`) is not Windows text: it is also how
+//! a network path is spelled on Unix, and the Unix tests hand it to the network refusals on purpose
+//! (flagging it flags 17 such tests, none of them a Windows assumption).
 
 /// Files and tests allowed on purpose, each with its reason: "file:function:reason".
 pub const NEUTRAL: &[&str] = &[
@@ -20,6 +26,7 @@ pub const NEUTRAL: &[&str] = &[
     "webhost.rs:fixed_runtime_hint_is_bounded_at_the_write:the drive path is only a setting's text kept or refused; the file it writes is a TempDir toml",
     "localfs.rs:the_guard_catches_planted_probes:the drive text sits inside planted source strings the scanner reads, never a path",
     "pathnav.rs:prompt_paths_become_marks:the drive paths are strings compared in closures and handed to a pure sniffer; no disk is read",
+    "util_cli.rs:path_folders_are_local:the Unix arm hands hostile network spellings to path_dirs on purpose; they must be refused, never opened",
 ];
 
 /// (file, function, flagged statements allowed): tests whose Windows path text only reaches pure functions
@@ -96,6 +103,7 @@ pub const TEXT_ONLY: &[(&str, &str, usize)] = &[
     ("archive.rs", "archive_folders_follow_the_log_network_rule", 3),
     ("arrangement.rs", "an_ssh_sessions_home_is_remote", 2),
     ("arrangement.rs", "embedded_profiles_lose_network_folders", 2),
+    ("arrangement.rs", "folders_follow_the_profile_rule", 2),
     ("arrangement.rs", "one_window", 1),
     ("arrangement.rs", "repairs_follow_iterm2", 3),
     ("arrangement.rs", "sessions_carry_profile_and_folder", 1),
@@ -586,14 +594,15 @@ pub fn scan(rel: &str, text: &str, use_lists: bool) -> Vec<(String, usize)> {
 
 /// `scan` against the given lists.
 pub fn scan_with(rel: &str, text: &str, neutral: &[&str], text_only: &[(&str, &str, usize)]) -> Vec<(String, usize)> {
+    scan_in(rel, text, false, neutral, text_only)
+}
+
+/// `scan_with`, where `whole` says the file is test code from its first line (a `#[cfg(test)] mod x;`
+/// declares it; see `test_mod_files`).
+pub fn scan_in(rel: &str, text: &str, whole: bool, neutral: &[&str], text_only: &[(&str, &str, usize)]) -> Vec<(String, usize)> {
     let lines: Vec<&str> = text.lines().collect();
-    let whole_file = rel.ends_with("/tests.rs") || rel == "tests.rs" || rel.contains("/tests/");
-    let is_mod = |l: &str| {
-        let l = l.trim_start();
-        let l = l.strip_prefix("pub").map_or(l, |r| r.trim_start_matches(|c: char| c != ' ').trim_start());
-        l.starts_with("mod ")
-    };
-    let start = if whole_file { Some(0) } else { (0..lines.len().saturating_sub(1)).find(|&i| lines[i].trim() == "#[cfg(test)]" && is_mod(lines[i + 1])) };
+    let whole_file = whole || rel.ends_with("/tests.rs") || rel == "tests.rs" || rel.contains("/tests/");
+    let start = if whole_file { Some(0) } else { (0..lines.len()).find(|&i| test_mod_at(&lines, i).is_some_and(|(m, _)| lines[m].trim_end().ends_with('{'))) };
     let Some(start) = start else { return Vec::new() };
     let mut out = Vec::new();
     let mut i = start;
@@ -606,50 +615,22 @@ pub fn scan_with(rel: &str, text: &str, neutral: &[&str], text_only: &[(&str, &s
         }
         let indent = &lines[i][..lines[i].len() - t.len()];
         let name = t.split("fn ").nth(1).unwrap_or("").split(['(', '<']).next().unwrap_or("").to_string();
-        // The signature may span lines; the body opens at the first line ending in `{`.
-        let Some(open) = (i..lines.len().min(i + 12)).find(|&j| lines[j].trim_end().ends_with('{')) else {
-            i += 1;
-            continue;
-        };
-        let Some(end) = (open..lines.len()).find(|&j| lines[j] == format!("{indent}}}")) else {
-            i += 1;
-            continue;
-        };
-        let body = &lines[open + 1..end];
-        let whole = gated_whole(body);
-        let mut count = 0;
-        let mut k = 0;
-        while k < body.len() {
-            let l = body[k];
-            let tl = l.trim();
-            if tl.is_empty() || tl.starts_with("//") {
-                k += 1;
+        let (body, next): (Vec<String>, usize) = if let Some(parts) = one_line_body(t) {
+            (parts, i + 1)
+        } else {
+            // The signature may span lines; the body opens at the first line ending in `{`.
+            let Some(open) = (i..lines.len().min(i + 12)).find(|&j| lines[j].trim_end().ends_with('{')) else {
+                i += 1;
                 continue;
-            }
-            // A windows-only block is skipped whole.
-            if (tl.starts_with("if crate::platform::IS_WINDOWS {") || tl.starts_with("if IS_WINDOWS {")) && !tl.contains("else") {
-                let mut depth = depth_change(l, b'{', b'}');
-                k += 1;
-                while depth > 0 && k < body.len() {
-                    depth += depth_change(body[k], b'{', b'}');
-                    k += 1;
-                }
+            };
+            let Some(end) = (open..lines.len()).find(|&j| lines[j] == format!("{indent}}}")) else {
+                i += 1;
                 continue;
-            }
-            // Join the statement across lines while a ( or [ is open.
-            let mut stmt = l.to_string();
-            let mut paren = depth_change(l, b'(', b')') + depth_change(l, b'[', b']');
-            k += 1;
-            while paren > 0 && k < body.len() {
-                stmt.push(' ');
-                stmt.push_str(body[k].trim());
-                paren += depth_change(body[k], b'(', b')') + depth_change(body[k], b'[', b']');
-                k += 1;
-            }
-            if flagged(&stmt) {
-                count += 1;
-            }
-        }
+            };
+            (lines[open + 1..end].iter().map(|l| l.to_string()).collect(), end + 1)
+        };
+        let body: Vec<&str> = body.iter().map(String::as_str).collect();
+        let (whole, count) = count_flagged(&body);
         if count > 0 && !whole {
             let allowed = if neutral.iter().any(|n| n.starts_with(&format!("{rel}:{name}:"))) {
                 usize::MAX
@@ -660,7 +641,129 @@ pub fn scan_with(rel: &str, text: &str, neutral: &[&str], text_only: &[(&str, &s
                 out.push((name, count));
             }
         }
-        i = end + 1;
+        i = next;
+    }
+    out
+}
+
+/// Whether a function body opens with a whole-test gate, and how many of its statements are flagged.
+fn count_flagged(body: &[&str]) -> (bool, usize) {
+    let whole = gated_whole(body);
+    let mut count = 0;
+    let mut k = 0;
+    while k < body.len() {
+        let l = body[k];
+        let tl = l.trim();
+        if tl.is_empty() || tl.starts_with("//") {
+            k += 1;
+            continue;
+        }
+        // A windows-only block is skipped. Its `else` arm is the other OS: the skip ends at `} else`,
+        // so that arm is scanned.
+        if (tl.starts_with("if crate::platform::IS_WINDOWS {") || tl.starts_with("if IS_WINDOWS {")) && !tl.contains("else") {
+            let mut depth = depth_change(l, b'{', b'}');
+            k += 1;
+            while depth > 0 && k < body.len() {
+                if depth == 1 && body[k].trim_start().starts_with("} else") {
+                    k += 1;
+                    break;
+                }
+                depth += depth_change(body[k], b'{', b'}');
+                k += 1;
+            }
+            continue;
+        }
+        // Join the statement across lines while a ( or [ is open.
+        let mut stmt = l.to_string();
+        let mut paren = depth_change(l, b'(', b')') + depth_change(l, b'[', b']');
+        k += 1;
+        while paren > 0 && k < body.len() {
+            stmt.push(' ');
+            stmt.push_str(body[k].trim());
+            paren += depth_change(body[k], b'(', b')') + depth_change(body[k], b'[', b']');
+            k += 1;
+        }
+        if flagged(&stmt) {
+            count += 1;
+        }
+    }
+    (whole, count)
+}
+
+/// The statements of a function written on one line (`fn t() { a; b }`), or None when its body spans lines.
+fn one_line_body(line: &str) -> Option<Vec<String>> {
+    let lits = literals(line);
+    let in_lit = |i: usize| lits.iter().any(|l| i >= l.start && i < l.end);
+    let b = line.as_bytes();
+    let open = (0..b.len()).find(|&i| b[i] == b'{' && !in_lit(i))?;
+    let close = (0..b.len()).rev().find(|&i| b[i] == b'}' && !in_lit(i))?;
+    if close <= open || depth_change(line, b'{', b'}') != 0 || !line[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let inner = &line[open + 1..close];
+    let mut parts = Vec::new();
+    let mut from = 0;
+    for (i, c) in inner.bytes().enumerate() {
+        if c == b';' && !in_lit(open + 1 + i) {
+            parts.push(inner[from..=i].trim().to_string());
+            from = i + 1;
+        }
+    }
+    parts.push(inner[from..].trim().to_string());
+    Some(parts.into_iter().filter(|p| !p.is_empty()).collect())
+}
+
+/// Whether a `cfg` attribute line can hold on Unix (a `windows`-only one cannot).
+fn unix_too(attr: &str) -> bool {
+    !attr.contains("windows") || attr.contains("not(")
+}
+
+/// The `#[cfg(test)]` (or `#[cfg(all(test, ..))]`) at line `i` that a `mod` follows after any more
+/// attributes and comments: (the mod's line, its `#[path = ".."]` if given). A Windows-only test module
+/// is not the scan's business.
+fn test_mod_at(lines: &[&str], i: usize) -> Option<(usize, Option<String>)> {
+    let t = lines[i].trim();
+    if !(t == "#[cfg(test)]" || t.starts_with("#[cfg(all(test,") && unix_too(t)) {
+        return None;
+    }
+    let mut path = None;
+    let mut j = i + 1;
+    while j < lines.len() {
+        let l = lines[j].trim();
+        if let Some(p) = l.strip_prefix("#[path = \"").and_then(|r| r.strip_suffix("\"]")) {
+            path = Some(p.to_string());
+        } else if l.starts_with("#[cfg(") && !unix_too(l) {
+            return None;
+        } else if !(l.starts_with("#[") || l.starts_with("//")) {
+            break;
+        }
+        j += 1;
+    }
+    let l = lines.get(j)?.trim_start();
+    let l = l.strip_prefix("pub").map_or(l, |r| r.trim_start_matches(|c: char| c != ' ').trim_start());
+    l.starts_with("mod ").then_some((j, path))
+}
+
+/// The files (relative to `src`, `/` separated) that `#[cfg(test)] mod x;` lines in `rel` declare: test
+/// code from their first line. Both `x.rs` and `x/mod.rs` are named; the caller keeps what exists.
+pub fn test_mod_files(rel: &str, text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let (here, file) = rel.rsplit_once('/').unwrap_or(("", rel));
+    let join = |d: &str, f: &str| if d.is_empty() { f.to_string() } else { format!("{d}/{f}") };
+    // `mod x;` looks beside lib.rs, main.rs and mod.rs, else in the folder named after the file.
+    let mod_dir = if ["lib.rs", "main.rs", "mod.rs"].contains(&file) { here.to_string() } else { join(here, file.trim_end_matches(".rs")) };
+    let mut out = Vec::new();
+    for i in 0..lines.len() {
+        let Some((m, path)) = test_mod_at(&lines, i) else { continue };
+        let Some(decl) = lines[m].trim_end().strip_suffix(';') else { continue };
+        let name = decl.rsplit(' ').next().unwrap_or("");
+        match path {
+            Some(p) => out.push(join(here, &p)),
+            None => {
+                out.push(join(&mod_dir, &format!("{name}.rs")));
+                out.push(join(&mod_dir, &format!("{name}/mod.rs")));
+            }
+        }
     }
     out
 }
