@@ -215,8 +215,10 @@ fn parse_request(args: &[String], cwd: &Path) -> Result<Request, String> {
         if arg.starts_with("--") {
             return usage();
         }
+        // Explorer's drive-root quirk (`"D:\"` reads as `D:"`) is Windows' alone; elsewhere `D:"` is just a
+        // quote in a name, which `path_ok` refuses.
         let repaired = match arg.as_bytes() {
-            [d, b':', b'"'] if d.is_ascii_alphabetic() => format!("{}:\\", *d as char),
+            [d, b':', b'"'] if crate::platform::IS_WINDOWS && d.is_ascii_alphabetic() => format!("{}:\\", *d as char),
             _ => arg.clone(),
         };
         if !path_ok(&repaired) {
@@ -509,8 +511,11 @@ mod tests {
         // Explorer on a drive root passes `"D:\"`, which the argv parser reads as `D:"`.
         if crate::platform::IS_WINDOWS {
             assert_eq!(parse(&args(&["D:\""]), cwd), Ok(Request::Open { paths: vec![PathBuf::from(r"D:\")] }));
-            assert_eq!(parse(&args(&["DD:\""]), cwd), Err(USAGE.to_string()));
+        } else {
+            // Off Windows the quirk does not exist: `D:"` is a quote in a name and is refused, never rewritten.
+            assert_eq!(parse(&args(&["D:\""]), cwd), Err(USAGE.to_string()));
         }
+        assert_eq!(parse(&args(&["DD:\""]), cwd), Err(USAGE.to_string()));
         let long = "a".repeat(32_768);
         assert!(parse(&args(&[&long]), cwd).is_err());
         let many: Vec<String> = (0..20).map(|i| format!("f{i}.sh")).collect();
