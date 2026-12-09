@@ -171,7 +171,7 @@ impl EguiPainter {
 
     /// A painter for targets of `format`: the gamma entry point for an 8-bit target, and for a
     /// half float one (a wide window's, which holds linear values) egui's linear one, which
-    /// decodes its sRGB colors at output.
+    /// decodes its sRGB colors at output. sRGB primaries only: there is no P3 step here.
     pub fn for_format(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat) -> Result<EguiPainter, String> {
         let fs = if format == MTLPixelFormat::RGBA16Float { "fs_main_linear_framebuffer" } else { "fs_main_gamma_framebuffer" };
         let shader = Shader::new(device, include_str!("egui.wgsl"), ("vs_main", fs), &[&LOCALS, &PICTURE], &BUFFERS)?;
@@ -526,7 +526,7 @@ impl EguiCanvas {
             return Shown::Skipped;
         };
         match surface.next() {
-            Next::Drawable(d, _) => match self.painter.paint(&self.shared, Target::Drawable(&d), jobs, deltas, screen) {
+            Next::Drawable(d, ..) => match self.painter.paint(&self.shared, Target::Drawable(&d), jobs, deltas, screen) {
                 Ok(()) => Shown::Drawn,
                 Err(_) => Shown::Skipped,
             },

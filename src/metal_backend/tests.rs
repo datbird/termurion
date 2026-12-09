@@ -705,7 +705,7 @@ fn a_closed_drawable_layer_goes_on_its_own_thread() {
     for _ in 0..5 {
         let surface = super::surface::Surface::under(&root);
         surface.configure(&shared.device, (64, 32), 1.0);
-        let super::surface::Next::Drawable(d, _) = surface.next() else { panic!("a drawable") };
+        let super::surface::Next::Drawable(d, ..) = surface.next() else { panic!("a drawable") };
         let cb = shared.command_buffer(crate::gpu_pick::current_generation()).unwrap();
         cb.presentDrawable(objc2::runtime::ProtocolObject::<dyn MTLDrawable>::from_ref(&*d));
         cb.commit();
@@ -1708,5 +1708,109 @@ mod wide {
         assert!(n > sdr.len() / 16, "a flat panel of {n} pixels");
         let same = sdr.chunks(4).zip(wide.chunks(4)).filter(|(a, _)| **a == fill).filter(|(_, b)| worst(&fill[..3], &b[..3]) <= 1).count();
         assert_eq!(same, n, "the panel's pixels differ between SDR and wide");
+    }
+
+    /// A layer with every drawable out gives no drawable and no wait: the frame is owed, the next
+    /// tick asks again, and it draws once a drawable is done with.
+    #[test]
+    fn a_wide_frame_with_every_drawable_out_is_owed_not_waited_for() {
+        use super::super::surface::{Next, Surface};
+        let shared = test_device();
+        let root = CALayer::new();
+        let surface = Surface::under(&root);
+        surface.configure_as(&shared.device, (64, 32), 1.0, MTLPixelFormat::RGBA16Float, false);
+        let mut held = Vec::new();
+        let started = std::time::Instant::now();
+        let timed_out = loop {
+            match surface.next() {
+                Next::Timeout => break true,
+                d @ Next::Drawable(..) => held.push(d),
+                _ => break false,
+            }
+            assert!(held.len() <= 4, "a fourth drawable was handed out");
+        };
+        assert!(timed_out, "the gate stopped it");
+        assert_eq!((held.len(), surface.drawables_in_flight()), (3, 3));
+        assert!(started.elapsed() < std::time::Duration::from_millis(900), "no wait on the window server");
+        assert!(surface.layer.allowsNextDrawableTimeout(), "the backstop is on");
+        surface.tick();
+        assert_eq!(surface.take_display_tick(), crate::gpu_window::DisplayTick { ticked: true, owed: true });
+        // A frame is done: its drawable is let go and the next tick's frame draws.
+        held.pop();
+        assert!(matches!(surface.next(), Next::Drawable(..)), "a later tick draws");
+    }
+
+    /// A refused wide surface leaves the window SDR and is not asked for again until the display
+    /// changes.
+    #[test]
+    fn a_refused_wide_surface_is_not_retried_until_the_display_changes() {
+        let mut win = on_contents((64, 32));
+        win.set_caps(caps(true));
+        win.refuse_wide(true);
+        let report = win.reevaluate(true);
+        assert_eq!(report.mode, SurfaceMode::Sdr);
+        assert!(report.error.is_some());
+        assert!(win.surface().shows_contents(), "back on the plain layer");
+        win.refuse_wide(false);
+        let again = win.reevaluate(true);
+        assert_eq!((again.mode, again.error), (SurfaceMode::Sdr, None), "the same display is not asked again");
+        win.set_caps(DisplayCaps { headroom: Some(8.0), ..caps(true) });
+        assert!(matches!(win.reevaluate(true).mode, SurfaceMode::Wide { .. }), "a changed display is");
+    }
+
+    /// The layer swap keeps the layer's place among its siblings.
+    #[test]
+    fn the_wide_layer_takes_the_plain_layers_place() {
+        let mut win = on_contents((64, 32));
+        win.set_caps(caps(true));
+        let index = |w: &MetalWindow| {
+            let l = w.surface().shown_layer();
+            let root = l.superlayer().unwrap();
+            // SAFETY: a read of the layer tree.
+            let subs = unsafe { root.sublayers() }.unwrap();
+            (subs.iter().position(|x| std::ptr::eq(&*x, l)).unwrap(), subs.len())
+        };
+        let above = CALayer::new();
+        win.surface().shown_layer().superlayer().unwrap().addSublayer(&above);
+        let before = index(&win);
+        win.set_surface_mode(WIDE).unwrap();
+        assert_eq!(index(&win), before);
+        win.set_surface_mode(SurfaceMode::Sdr).unwrap();
+        assert_eq!(index(&win), before);
+    }
+
+    /// A color glyph (emoji) converts to Display P3 like every other color: the saturated interior
+    /// pixels of the P3 frame equal the sRGB frame's through the primaries matrix.
+    #[test]
+    fn color_glyphs_convert_to_p3() {
+        let (w, h) = (96u32, 48u32);
+        let row = || {
+            let span = crate::scene::Span { text: "\u{1F34E}\u{1F7E5}".into(), color: crate::palette::rgb(255, 255, 255), bold: false, italic: false, alt_font: false, icon: false, prose: false, badge: false, toolbelt: false, fake_bold: false, ligatures: 0, mask: 0, font: 0, hdr: false };
+            crate::scene::TextRow { x: 4.0, y: 4.0, spans: vec![span].into(), clip: rect(0.0, 0.0, w as f32, h as f32), scale: 1.0, face: crate::render::DEFAULT_FACE, gain: 1.0 }
+        };
+        let shot = |p3: bool| {
+            let mut win = metal_window((w, h));
+            let r = row();
+            let frame = Frame { clear: [0.0, 0.0, 0.0, 1.0], fade: 1.0, rows: vec![r], hdr: FrameHdr { headroom: 1.0, output_p3: p3 }, ..Default::default() };
+            win.capture(&frame, None, w, h).unwrap()
+        };
+        let (plain, p3) = (shot(false), shot(true));
+        let sat = |p: &[u8]| p[..3].iter().max().unwrap() - p[..3].iter().min().unwrap();
+        let mut strong: Vec<usize> = (0..(w * h) as usize).filter(|i| sat(&plain[i * 4..i * 4 + 4]) > 120 && plain[i * 4..i * 4 + 3].iter().max().unwrap() > &150).collect();
+        assert!(strong.len() > 20, "the emoji drew {} saturated pixels", strong.len());
+        strong.truncate(400);
+        let mut off = 0;
+        for i in &strong {
+            let lin = |b: u8| crate::hdr::ext_decode(b as f32 / 255.0);
+            let want = crate::hdr::srgb_to_p3([lin(plain[i * 4]), lin(plain[i * 4 + 1]), lin(plain[i * 4 + 2])]);
+            for c in 0..3 {
+                let w8 = (crate::hdr::ext_encode(want[c]) * 255.0).round() as i32;
+                if (p3[i * 4 + c] as i32 - w8).abs() > 3 {
+                    off += 1;
+                }
+            }
+        }
+        assert!(off * 10 < strong.len() * 3, "{off} channels of {} pixels are off the matrix", strong.len());
+        assert_ne!(&plain, &p3, "P3 output changes the picture");
     }
 }

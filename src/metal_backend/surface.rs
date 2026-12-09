@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -166,9 +166,39 @@ fn flush_transactions() {
 /// The format every window draws in (wgpu's first sRGB surface format on Metal).
 pub const FORMAT: MTLPixelFormat = MTLPixelFormat::BGRA8Unorm_sRGB;
 
+/// Drawables handed out and not yet done with: counted so a window never asks for one the layer
+/// has none of (`nextDrawable` would wait, on the main thread).
+#[derive(Default)]
+struct Counted(AtomicUsize);
+
+/// One drawable in flight. Clones share it; the count drops with the last clone, which a presented
+/// frame's completed handler holds until the command buffer is done.
+#[derive(Clone)]
+pub struct InFlight(Arc<CountedGuard>);
+
+struct CountedGuard(Arc<Counted>);
+
+impl Drop for CountedGuard {
+    fn drop(&mut self) {
+        self.0 .0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl InFlight {
+    /// Keeps this drawable counted until `cb` completes.
+    pub fn until_done(&self, cb: &ProtocolObject<dyn MTLCommandBuffer>) {
+        let held = self.clone();
+        let handler = block2::RcBlock::new(move |_cb: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            let _ = &held;
+        });
+        // SAFETY: Metal copies the block and calls it once the command buffer is done.
+        unsafe { cb.addCompletedHandler(block2::RcBlock::as_ptr(&handler)) };
+    }
+}
+
 /// What asking for a drawable gave.
 pub enum Next {
-    Drawable(Retained<ProtocolObject<dyn CAMetalDrawable>>, Retained<ProtocolObject<dyn MTLTexture>>),
+    Drawable(Retained<ProtocolObject<dyn CAMetalDrawable>>, Retained<ProtocolObject<dyn MTLTexture>>, InFlight),
     /// One of the layer's own surfaces (`Surface::next_contents`): its index, for `show`, and its texture.
     Contents(usize, Retained<ProtocolObject<dyn MTLTexture>>),
     /// The window is fully covered: nothing to draw.
@@ -567,9 +597,14 @@ pub struct Surface {
     edr: Cell<Option<Gamut>>,
     /// The primaries an 8-bit drawable layer is tagged with (the path before macOS 14).
     drawable_tag: Cell<Gamut>,
+    /// Drawables out and not done with.
+    in_flight: Arc<Counted>,
     /// Test layers keep their root here.
     _root: Option<Retained<CALayer>>,
 }
+
+/// The drawables a layer has (`configure_as`).
+const DRAWABLES: usize = 3;
 
 impl Surface {
     fn with(layer: Retained<CAMetalLayer>, shown: Retained<CALayer>, tracking: Option<Tracked>, display: Option<DisplayLink>, ticks: Rc<Ticks>, root: Option<&CALayer>, keep_root: Option<Retained<CALayer>>) -> Surface {
@@ -593,6 +628,7 @@ impl Surface {
             own_contents: contents,
             edr: Cell::new(None),
             drawable_tag: Cell::new(Gamut::Srgb),
+            in_flight: Arc::default(),
             _root: keep_root,
         }
     }
@@ -664,6 +700,12 @@ impl Surface {
     #[cfg(test)]
     pub fn shown_layer(&self) -> &CALayer {
         &self.shown
+    }
+
+    /// Drawables out and not done with (tests).
+    #[cfg(test)]
+    pub fn drawables_in_flight(&self) -> usize {
+        self.in_flight.0.load(Ordering::Acquire)
     }
 
     /// Surface `i`'s texture (tests).
@@ -758,10 +800,11 @@ impl Surface {
         l.setPixelFormat(format);
         l.setFramebufferOnly(framebuffer_only);
         // wgpu-hal sets desired_maximum_frame_latency + 1 drawables: the app asks for 2, so 3.
-        l.setMaximumDrawableCount(3);
+        l.setMaximumDrawableCount(DRAWABLES);
         l.setDisplaySyncEnabled(true);
-        // As wgpu-hal: a drawable request waits for one rather than giving up after a second.
-        l.setAllowsNextDrawableTimeout(false);
+        // A drawable request gives up after a second (the frame is skipped and asked for again)
+        // rather than waiting on the window server with no limit on the main thread.
+        l.setAllowsNextDrawableTimeout(true);
         l.setOpaque(true);
         without_animation(|| {
             match l.superlayer() {
@@ -794,6 +837,9 @@ impl Surface {
         if self.contents {
             let root = self.root.as_ref().and_then(Weak::load).ok_or("the window's layer is gone")?;
             let t = TrackingLayer::new(&root);
+            // In the old layer's place in the tree, not on top of it.
+            t.removeFromSuperlayer();
+            root.insertSublayer_above(&t, Some(&self.shown));
             self.retire_tracking();
             // A frame still on its way for the old layer must not show on a later one.
             *self.presenter.layer.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -810,12 +856,14 @@ impl Surface {
 
     /// The way back from `enter_edr`: an 8-bit layer again, and for a window that showed its own
     /// surfaces, its plain layer in place of the `CAMetalLayer`.
-    pub fn leave_edr(&mut self) {
+    pub fn leave_edr(&mut self) -> Result<(), String> {
         self.set_edr(None);
         self.drawable_tag.set(Gamut::Srgb);
         if self.own_contents && !self.contents {
-            let Some(root) = self.root.as_ref().and_then(Weak::load) else { return };
+            let Some(root) = self.root.as_ref().and_then(Weak::load) else { return Err("the window's layer is gone".to_string()) };
             let c = ContentsLayer::new(&root);
+            c.removeFromSuperlayer();
+            root.insertSublayer_above(&c, Some(&self.shown));
             self.retire_tracking();
             let shown: Retained<CALayer> = Retained::into_super(c.clone());
             *self.presenter.layer.lock().unwrap_or_else(|e| e.into_inner()) = Some(shown.clone());
@@ -825,6 +873,7 @@ impl Surface {
             self.tracking = Some(Tracked::Contents(c));
             self.contents = true;
         }
+        Ok(())
     }
 
     /// Takes the tracking layer out of the tree and stops its observers.
@@ -935,13 +984,24 @@ impl Surface {
         if self.occluded() {
             return Next::Occluded;
         }
-        objc2::rc::autoreleasepool(|_| match self.layer.nextDrawable() {
+        // Every drawable is out: asking now would wait for one. The frame is owed, and the next
+        // display tick asks again.
+        if self.in_flight.0.load(Ordering::Acquire) >= DRAWABLES {
+            self.set_owed(true);
+            return Next::Timeout;
+        }
+        let next = objc2::rc::autoreleasepool(|_| match self.layer.nextDrawable() {
             Some(d) => {
                 let t = d.texture();
-                Next::Drawable(d, t)
+                self.in_flight.0.fetch_add(1, Ordering::AcqRel);
+                Next::Drawable(d, t, InFlight(Arc::new(CountedGuard(self.in_flight.clone()))))
             }
             None => Next::Timeout,
-        })
+        });
+        if matches!(next, Next::Timeout) {
+            self.set_owed(true);
+        }
+        next
     }
 
     /// Whether frames go to the layer's own surfaces (`next_contents`) rather than drawables:

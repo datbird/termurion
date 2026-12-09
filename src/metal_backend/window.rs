@@ -12,7 +12,7 @@ use winit::window::Window;
 use super::chain::MetalChain;
 use super::draw::{raw_format, MetalDraw};
 use super::text::TextStart;
-use super::surface::{Gamut, Next, Surface, FORMAT};
+use super::surface::{Gamut, InFlight, Next, Surface, FORMAT};
 use super::{MetalShared, MAX_TEXTURE_SIDE};
 use crate::gpu_shared::GpuShared;
 use crate::gpu_window::{Acquire, Drawn, FxFrame, HdrReport, OverlayDraw, RenderError};
@@ -52,6 +52,9 @@ pub struct MetalWindow {
     mode: SurfaceMode,
     /// The display's answer a wide surface was refused for: asked for again only when it changes.
     wide_refused: Option<DisplayCaps>,
+    /// Makes the next wide surface refused (tests).
+    #[cfg(test)]
+    refuse_wide: bool,
     /// A test window's display, in place of the screen's.
     #[cfg(test)]
     caps_override: Option<DisplayCaps>,
@@ -72,7 +75,7 @@ fn target(device: &ProtocolObject<dyn MTLDevice>, format: MTLPixelFormat, (w, h)
 
 /// Where a frame goes once drawn.
 enum Present {
-    Drawable(Retained<ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>>),
+    Drawable(Retained<ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>>, InFlight),
     /// The layer's surface with this index (`Surface::next_contents`).
     Contents(usize),
     /// A test window's own texture: nowhere.
@@ -131,6 +134,8 @@ impl MetalWindow {
             mode: SurfaceMode::Sdr,
             wide_refused: None,
             #[cfg(test)]
+            refuse_wide: false,
+            #[cfg(test)]
             caps_override: None,
             #[cfg(test)]
             offscreen: None,
@@ -171,6 +176,12 @@ impl MetalWindow {
     #[cfg(test)]
     pub fn set_caps(&mut self, caps: DisplayCaps) {
         self.caps_override = Some(caps);
+    }
+
+    /// Whether a wide surface is refused from now on (tests).
+    #[cfg(test)]
+    pub fn refuse_wide(&mut self, refuse: bool) {
+        self.refuse_wide = refuse;
     }
 
     /// What the window's pipelines draw in (tests).
@@ -271,7 +282,7 @@ impl MetalWindow {
         let next = next.map_err(|e| self.metal_failed(e))?;
         self.acquire = Acquire { wait: wait_start.elapsed(), dropped: !matches!(next, Next::Drawable(..) | Next::Contents(..)) };
         match next {
-            Next::Drawable(drawable, texture) => self.draw_into(Present::Drawable(drawable), &texture, frame, fx),
+            Next::Drawable(drawable, texture, held) => self.draw_into(Present::Drawable(drawable, held), &texture, frame, fx),
             Next::Contents(i, texture) => self.draw_into(Present::Contents(i), &texture, frame, fx),
             Next::Occluded | Next::Timeout => Err(RenderError::Skip),
         }
@@ -323,7 +334,11 @@ impl MetalWindow {
     /// which only gives its surface back.
     fn show(&self, present: &Present, cb: &ProtocolObject<dyn MTLCommandBuffer>, drawn: bool) {
         match present {
-            Present::Drawable(d) if drawn => cb.presentDrawable(ProtocolObject::<dyn MTLDrawable>::from_ref(&**d)),
+            Present::Drawable(d, held) if drawn => {
+                cb.presentDrawable(ProtocolObject::<dyn MTLDrawable>::from_ref(&**d));
+                // Counted until the frame is done; a frame that failed lets it go with `present`.
+                held.until_done(cb);
+            }
             Present::Contents(i) => {
                 if let Some(s) = &self.surface {
                     if drawn {
@@ -600,6 +615,10 @@ impl MetalWindow {
     }
 
     fn enter_wide(&mut self, mode: SurfaceMode) -> Result<(), String> {
+        #[cfg(test)]
+        if self.refuse_wide {
+            return Err("a refused wide surface".to_string());
+        }
         let gamut = Gamut::of(self.display_caps().wide_gamut);
         // A layer that cannot be swapped changes nothing.
         if let Some(s) = self.surface.as_mut() {
@@ -613,14 +632,18 @@ impl MetalWindow {
 
     /// The way back to the opening configuration. A no-op when the window is SDR.
     fn leave_wide(&mut self) {
-        if let Some(s) = self.surface.as_mut() {
-            s.leave_edr();
+        if let Some(Err(e)) = self.surface.as_mut().map(Surface::leave_edr) {
+            // Still on the drawable path with no layer to go back to: the window's surface is
+            // made again by the app's recovery.
+            crate::host_base::log(&format!("renderer: leaving the wide surface: {e}"));
+            self.metal_failed(e);
         }
         self.mode = SurfaceMode::Sdr;
         if let Err(e) = self.restyle(FORMAT) {
             // The pipelines are the wide ones still: the window starts them over before its next frame.
             self.format = FORMAT;
             self.chain = None;
+            self.effect = None;
             self.capture_chain = None;
             self.stale = Some(e.clone());
             crate::host_base::log(&format!("renderer: the effects were dropped leaving the wide surface: {e}"));
