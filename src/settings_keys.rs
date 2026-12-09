@@ -4854,7 +4854,9 @@ mod tests {
             let over: Vec<String> = shapes
                 .iter()
                 .filter_map(|c| match &c.shape {
-                    egui::epaint::Shape::Text(t) if t.visual_bounding_rect().right() > width => Some(format!("{:.0}: {}", t.visual_bounding_rect().right(), t.galley.text())),
+                    // A hint wider than its field (the catalog URL) is cut by the field's own clip rect, so it
+                    // never shows past the edge; only text the page itself lets out counts.
+                    egui::epaint::Shape::Text(t) if t.visual_bounding_rect().right() > width && c.clip_rect.right() >= width - 1.0 => Some(format!("{:.0}: {}", t.visual_bounding_rect().right(), t.galley.text())),
                     _ => None,
                 })
                 .collect();
