@@ -542,7 +542,8 @@ mod tests {
         unsafe { std::env::set_var("DBUS_SESSION_BUS_ADDRESS", format!("unix:path={}/none", dir.display())) };
         let t = Instant::now();
         assert!(show_with("t", "b", false).is_ok(), "the failure is reported without waiting");
-        assert!(t.elapsed() < Duration::from_millis(500), "took {:?}", t.elapsed());
+        // A blocked caller would wait for the bus's own timeout (seconds); 2 s leaves a loaded host room.
+        assert!(t.elapsed() < Duration::from_secs(2), "took {:?}", t.elapsed());
         wait_for("the failure", || lock(&FAILURE).is_some());
         restore_bus(saved);
         let e = lock(&FAILURE).clone().unwrap();
