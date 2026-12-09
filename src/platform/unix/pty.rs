@@ -2194,6 +2194,9 @@ mod tests {
             budget.take(c.len());
             pool.give(c);
         }
+        // As Drop does: nothing takes the chunks sent past 64 MB, so the reader may be waiting
+        // for room, which only a closed budget ends.
+        budget.close();
         hangup.now();
         ends_within(&reader, secs(10));
         // Without reuse 64 MB takes 4096 buffers; a consumer the host starves for a moment adds a few dozen.
