@@ -38,7 +38,7 @@ pub fn label(t: Transport) -> &'static str {
 }
 
 /// The transport SSH integration uses: the shipped ConPTY in passthrough mode (ruling 1, decided
-/// by Robert on the probe's fixtures). It carries everything byte for byte except invalid UTF-8,
+/// by the owner on the probe's fixtures). It carries everything byte for byte except invalid UTF-8,
 /// which arrives as U+FFFD (accepted); named pipes were byte-exact but leave the remote pty 0x0
 /// with no resize, so they are not used.
 pub const CHOSEN: Transport = Transport::Passthrough;

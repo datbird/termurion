@@ -1,6 +1,6 @@
 # UI parity sweep: every menu, window, Settings control and label as iTerm2 has it
 
-Robert (2026-10-14): the terminal right-click menu is missing about a dozen of iTerm2's items. It
+the owner (2026-10-14): the terminal right-click menu is missing about a dozen of iTerm2's items. It
 was hand-copied from a short summary and never checked against iTerm2's source. Three audits then
 found the same problem elsewhere. "Fix all of it", and "labels too, use iTerm2's exact wording".
 
@@ -21,7 +21,7 @@ found the same problem elsewhere. "Fix all of it", and "labels too, use iTerm2's
   typed into the test from the iTerm2 source with file:line), so a short copy cannot return.
 - Update `docs/parity/*.md` rows that said "have" while the UI had no control, and add a row for
   each surface that had none (for example "Terminal context menu", per item).
-- Rulings: `docs/superpowers/rulings/ui-sweep-<package>-rulings.txt`, with a FLAGS FOR ROBERT
+- Rulings: `docs/superpowers/rulings/ui-sweep-<package>-rulings.txt`, with a FLAGS FOR OWNER
   block at the end for every choice that differs from iTerm2 or that iTerm2 cannot answer on
   Windows.
 - Repo is public: no host names, user names or home paths in code, docs or commits. No

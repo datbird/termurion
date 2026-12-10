@@ -483,11 +483,11 @@ sets the switch default per OS.
 
 A builder read this spec before planning. Its questions and the answers:
 
-1. **Bench machines.** The builder runs every bench itself: macOS on the funtimes VM
-   (`ssh funtimes`, scripts/draw-bench, Ghostty installed there), Windows on EXTREME
+1. **Bench machines.** The builder runs every bench itself: macOS on the the macOS VM VM
+   (`ssh the macOS VM`, scripts/draw-bench, Ghostty installed there), Windows on the Windows host
    (`ssh extreme`, scripts/draw-bench-win.ps1, Windows Terminal as the reference and the ConPTY
    null consumer from `.superpowers/research/2026-11-27-flood/win-flood-profile.md`), Linux on
-   W541 (`ssh w541`, scripts/draw-bench-linux, Ghostty installed). Installing scratch builds there
+   the Linux laptop (`ssh the Linux laptop`, scripts/draw-bench-linux, Ghostty installed). Installing scratch builds there
    is allowed; the released 1.1.12 is installed on all three for the baseline. (Controller's answer.)
 2. **"Not worse" for frame rate and latency (anti-goal 2).** Controller's call: stream20 and claude
    frames/s within 5% of 1.1.12 in the same session (Linux through DRAW_BENCH_FPS, macOS through

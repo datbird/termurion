@@ -1,6 +1,6 @@
 # macOS and Linux ports: design
 
-Date: 2026-10-31. Robert's direction: "I want a linux and mac port of termurion", Mac first,
+Date: 2026-10-31. the owner's direction: "I want a linux and mac port of termurion", Mac first,
 "with the side thought that we will soon roll out a linux version as well, so that any work
 that can be avoided doubling should be done". He was away when this was written, so the parts
 marked **(call)** are my decisions for him to review.
@@ -87,7 +87,7 @@ Settings: on macOS, Termurion can read iTerm2's live plist from
    clipboard, open URL. Exit: on Linux and on the macOS VM, a window opens, runs zsh/bash, tabs
    and splits work, tmux `-CC` attaches, restore after restart works.
 3. **P2 macOS.** Menu bar, Cmd keys, hotkey window, notifications, Keychain, `.app` bundle,
-   iTerm2 plist import. Exit: Robert runs it on the Mac.
+   iTerm2 plist import. Exit: the owner runs it on the Mac.
 4. **P3 Linux.** Menu bar (egui), notifications, Secret Service, AppImage. Exit: runs on a Linux desktop or VM.
 5. **Later:** browser (`wry`), accessibility (`accesskit`), printing panels, notarization.
 

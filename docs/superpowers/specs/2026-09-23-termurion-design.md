@@ -4,11 +4,11 @@ Status: draft for review, 2026-09-23. "Termurion" is a working name.
 
 ## 1. Goal
 
-Robert uses iTerm2 on his Mac. He wants a Windows terminal that matches iTerm2 one to one:
+the owner uses iTerm2 on his Mac. He wants a Windows terminal that matches iTerm2 one to one:
 every feature he uses today, and the ones he does not use yet. He tried Ghostty and does not
 like it as much. iTerm2 stays the terminal on the Mac.
 
-Revised 2026-09-24. Robert: "I dont care if there is a mechanism to keep the settings synced.
+Revised 2026-09-24. the owner: "I dont care if there is a mechanism to keep the settings synced.
 Thats not the point. The point is being able to one-to-one match the current features and even
 others I am not using yet." Settings sync is therefore not a goal.
 
@@ -107,7 +107,7 @@ Window, tabs, and splits:
 
 Keys:
 
-- **Decided 2026-09-24 (Robert): Cmd is the Win key.** Cmd = Win, Option = Alt, Ctrl = Ctrl, Shift =
+- **Decided 2026-09-24 (the owner): Cmd is the Win key.** Cmd = Win, Option = Alt, Ctrl = Ctrl, Shift =
   Shift, so every iTerm2 shortcut has one exact Windows chord (Cmd+D is Win+D, Opt+Cmd+Left is
   Alt+Win+Left). Windows claims many Win chords for itself, so while a Termurion window has focus a
   low-level keyboard hook takes Win chords for Termurion (Win+L still locks; Windows does not allow that

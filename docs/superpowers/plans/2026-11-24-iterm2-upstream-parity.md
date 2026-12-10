@@ -351,7 +351,7 @@ Works on Windows, macOS and Linux X11. Under Wayland a client cannot read or set
 - [ ] **Step 1: Write the failing tests:** `a_moved_window_goes_back`; `a_resize_while_awake_is_learned`; `nothing_is_learned_while_dormant`; `the_window_returns_when_its_display_comes_back`; `a_maximized_window_pins_only_its_display`; `a_drag_releases_the_lock`; `a_duplicated_window_is_not_locked`; `lock_location_reports_wayland`.
 - [ ] **Step 2: Run** `scripts/check-unix --linux-only --test lock_location`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
-- [ ] **Step 4: Run** on all three OSes; controller unplugs and replugs a monitor on EXTREME and the Mac.
+- [ ] **Step 4: Run** on all three OSes; controller unplugs and replugs a monitor on the Windows host and the Mac.
 - [ ] **Step 5: Commit** `Windows: Lock Location (iTerm2 96b53e37c cfa49e72c)`.
 
 ### Task 22: Show Clippings shortcut and the Set Character Encoding action

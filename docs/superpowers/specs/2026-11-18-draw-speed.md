@@ -18,7 +18,7 @@ streaming): about 50% of a core. A 10 s `sample` put 1080 of the main thread's 4
 
 ## How it was measured
 
-`scripts/draw-bench` (committed with this spec) runs on funtimes, the macOS 26.6 VM (4 cores,
+`scripts/draw-bench` (committed with this spec) runs on the macOS VM, the macOS 26.6 VM (4 cores,
 paravirtual GPU, a 1728x1084 screen at scale 1). For each terminal it writes the same output
 straight to the terminal's tty for 20 s while the terminal is the front app, and measures over
 exactly those seconds:
@@ -277,13 +277,13 @@ underestimated damage region leaves stale pixels).
 - Every feature that draws: ligatures, Special Font Config faces, box and block glyphs, images,
   backgrounds, badges, porthole prose, popups, the fade, underline gaps, double strike,
   transparency, the Linux menu bar strip, all render plugins and FX profiles.
-- The OpenGL path (no view formats) on Linux and the W541, and Windows.
+- The OpenGL path (no view formats) on Linux and the the Linux laptop, and Windows.
 
 ## Order of work
 
 3 first (small, measured, removes the noise frames from every later measurement), then 4 (small
 pieces), then 2, then 1 (the big one, on a quieter baseline), then 5 step 1. 5 step 2 and 6 wait
-for new measurements after the rest. After each step: `scripts/draw-bench` on funtimes, the same
+for new measurements after the rest. After each step: `scripts/draw-bench` on the macOS VM, the same
 table, and one measurement on his Mac's real window (he runs `sample`; no GUI is opened there by
 an agent).
 

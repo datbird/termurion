@@ -4,7 +4,7 @@
 
 **Scope (read first):** `docs/TWEAKS.md` items 2 and 3 (verbatim requirements); the pre-flight `.superpowers/sdd/tweaks/termurion-preflight.md` (8,752 case-insensitive "tandem" hits in 789 tracked files, groups A to F, risks 1 to 12, the 10-task split this plan refines). Item 1 (dark menu bar) is a separate plan and is not part of this milestone.
 
-**Pre-start gate (Robert's, not the executor's):** a USPTO search for TERMURION in classes 9 and 42, and registration of the domains he wants (termurion.com first; .dev, .app, .io, .org optional), are Robert's to do. **No task of this plan starts until Robert confirms both in writing.** Task 0 only records that confirmation. If he rejects the name, this plan is void and nothing in the repo has changed.
+**Pre-start gate (the owner's, not the executor's):** a USPTO search for TERMURION in classes 9 and 42, and registration of the domains he wants (termurion.com first; .dev, .app, .io, .org optional), are the owner's to do. **No task of this plan starts until the owner confirms both in writing.** Task 0 only records that confirmation. If he rejects the name, this plan is void and nothing in the repo has changed.
 
 **Goal:** every place the person or Windows sees the product says Termurion (window, menu bar and its application menu, About, dialogs, notifications, tray, taskbar, Jump List, shortcuts, uninstall entry, exe names, registry, pipes, data folders, repo), an existing Tandem profile keeps working untouched (settings, history, scripts, passwords, sealed approvals and autofill, default-terminal handoff, URL schemes), and the docs, parity files, scripts and remotes agree.
 
@@ -18,13 +18,13 @@
 
 - Everything from milestones 0 to 13y2 still holds. This milestone changes names, not behaviour.
 - **DPAPI entropy stays byte-identical:** `KEY_ENTROPY = b"tandem workgroup approval key\0v1"` (`src/workgroup_restore.rs:557`) and `CARD_ENTROPY = b"tandem autofill contact card\0v1"` (`src/browser_autofill.rs:323`) are part of the seal. They are never table rows; each gets a comment "legacy name, part of the seal, do not rename", and a test pins the bytes (Task 5).
-- **Data folders:** `%APPDATA%\Tandem` and `%LOCALAPPDATA%\Tandem` are migrated once by COPY (never move) to `Termurion`, before any settings, terminfo, history, Recents, Scripts, uv or AIChatWire read; a marker file records the migration; the old folder is kept until Robert confirms (a later release or an explicit action removes it). The install folder `%LOCALAPPDATA%\Programs\Tandem` is replaced by `...\Programs\Termurion` by the installer.
+- **Data folders:** `%APPDATA%\Tandem` and `%LOCALAPPDATA%\Tandem` are migrated once by COPY (never move) to `Termurion`, before any settings, terminfo, history, Recents, Scripts, uv or AIChatWire read; a marker file records the migration; the old folder is kept until the owner confirms (a later release or an explicit action removes it). The install folder `%LOCALAPPDATA%\Programs\Tandem` is replaced by `...\Programs\Termurion` by the installer.
 - **Registry:** `Software\Tandem\*` is migrated to `Software\Termurion\*`, including the default-terminal pair `Software\Tandem\PreviousDefaultTerminal`, `Capabilities`, `URLAssociations`, `RegisteredApplications`, `Software\Classes\Applications\tandem.exe` and the `Tandem.<scheme>` ProgIds. **The CLSID GUID `{6A1E8D3C-...}` is unchanged** (`CLSID_TANDEM_TERMINAL` is renamed in code only); `LocalServer32` is rewritten to the new exe through default_term.rs's existing "moved exe" fixer.
 - **Credential Manager:** targets `Tandem/...`, `Tandem` and `Tandem-Browser` (`pwm_source.rs:15,22`, `pwm_credman.rs`) are read under both prefixes; new writes use `Termurion/...`; an old entry found is copied to the new target, and the old one is deleted only after the copy reads back equal.
 - **Host and launch pipes:** `tandem-host.exe` becomes `termurion-host.exe`, and the host pipe and launch pipes (`tandem-url-*`, `tandem-ssh-probe-*`, `tandem-ssh-secrets-*`, `tandem-bonjour-*`) change together in one task. For one release the new app also looks for an old-named host or launch pipe, and the new host answers on both names; the installer refuses to run while any Tandem process is running (already true), so no rename happens mid-session.
 - **Aliases for one release:** `.tandemexport` is imported as well as the new `.termurionexport` (export writes the new); the `TANDEM_*` environment variables (`TANDEM_UI`, `TANDEM_SCRIPT`, `TANDEM_SSH_TRANSPORT`, `TANDEM_PAGE`, `TANDEM_T`, `TANDEM_*_CHILD`, `TANDEM_RESIZE_*`, `TANDEM_WAIT_PID`) are read as aliases when the `TERMURION_*` one is unset; `.tandem-tmp` and `settings.json.tandem-backup` sweeps cover both names; the old shell-integration file name keeps working until the installer rewrites it.
 - **Menu root:** `schema/menus.toml`'s top menu keeps an internal id `iTerm2` (the path root used as a key in `src/bindings.rs`, `app/menu.rs`, `arrange_ui.rs`, `dlog_ui.rs`, `suppressed_app.rs` and the other 14 files with `iTerm2 >`); only the DISPLAYED title and the displayed items (About, Hide, Quit, Make Default Term) change, through a `title` field or a display map. Saved bindings stored as `iTerm2 > ...` load unchanged; a `Termurion > ...` path is accepted as an alias.
-- **Version:** patch bump only (the second number is Robert's call). The Windows firewall, Defender, SmartScreen, Start Menu pins and Jump List pins see a new identity; the release note says so.
+- **Version:** patch bump only (the second number is the owner's call). The Windows firewall, Defender, SmartScreen, Start Menu pins and Jump List pins see a new identity; the release note says so.
 - Do not blanket-replace in code: exact strings from the Task 1 table, dry run, diff against the backup tree. Source-scan tests (`include_str!`) and the `localfs.rs:911` manifest are edited in the same commit as the module they scan.
 - Nothing secret is printed. Do not launch the GUI except in Task 11. Tests that touch the registry, Credential Manager or DPAPI use a test-only key or target prefix and clean up in a `Drop` guard.
 
@@ -47,9 +47,9 @@
 
 **Files:** none changed in the repo; the confirmation is recorded in `.superpowers/sdd/tweaks/termurion-gate.txt` by the controller.
 
-- [ ] **Step 1:** ask Robert whether he has (a) run the USPTO TESS search for TERMURION in classes 9 (software) and 42 (SaaS/software design) and found no conflicting mark, and (b) registered the domains he wants. These are his to do; the executor does neither.
+- [ ] **Step 1:** ask the owner whether he has (a) run the USPTO TESS search for TERMURION in classes 9 (software) and 42 (SaaS/software design) and found no conflicting mark, and (b) registered the domains he wants. These are his to do; the executor does neither.
 - [ ] **Step 2:** only on his written yes, create the gate file with the date and his words, then start Task 1. Without it, stop; no later task may run.
-- Acceptance: gate file exists and quotes Robert's confirmation of both items.
+- Acceptance: gate file exists and quotes the owner's confirmation of both items.
 
 ### Task 1: String table, dry-run tool, backup
 
@@ -110,7 +110,7 @@ Table groups follow the pre-flight: A user strings, B identifiers (exe, registry
   - `old_sealed_blobs_unseal` (Windows): a blob sealed with the legacy bytes (made in the test with `CryptProtectData` and the literal, also a checked-in fixture sealed on the Windows test machine by the pre-rename build, `tests/fixtures/dpapi/legacy-approval.bin`, created in Task 5 Step 3 from `main` before Task 2 if available, else generated in-test) unseals through the new code path, for both the approval key and the autofill card.
   - `profile_migration_copies_once`: old `Tandem\` present, `Termurion\` absent: after migration both exist, contents equal, marker present, old untouched; second run does nothing; if `Termurion\` already exists with files, nothing is copied and the old folder is left (no merge, no overwrite).
   - `migration_runs_before_readers`: a source scan asserts the call precedes the first settings read in startup order.
-  - `migration_on_a_real_profile_copy`: the test takes `TERMURION_TEST_PROFILE` (a copy of Robert's real `%APPDATA%\Tandem` made by the executor on the Windows test machine with `robocopy`, never the live folder) into a temp root, migrates, and checks: file counts and a SHA-256 over every file equal, settings load through the real parser with zero warnings, `Recents\*.itermtab` listed, the Scripts folder and `uv` dir present, `pbhistory.json` parses. The test is `#[ignore]` unless the variable is set; the executor runs it with the variable set and records the output.
+  - `migration_on_a_real_profile_copy`: the test takes `TERMURION_TEST_PROFILE` (a copy of the owner's real `%APPDATA%\Tandem` made by the executor on the Windows test machine with `robocopy`, never the live folder) into a temp root, migrates, and checks: file counts and a SHA-256 over every file equal, settings load through the real parser with zero warnings, `Recents\*.itermtab` listed, the Scripts folder and `uv` dir present, `pbhistory.json` parses. The test is `#[ignore]` unless the variable is set; the executor runs it with the variable set and records the output.
   - `credman_reads_both_prefixes` (Windows, test prefix): an entry written under the old `Tandem/` target is returned by the new reader; writing stores `Termurion/`; the old entry is deleted only after the copy reads back equal; a failed copy leaves the old entry.
   - `judged_paths_manifest_lists_both`: `localfs.rs` manifest names `Termurion` and legacy `Tandem`.
 - [ ] **Step 2:** run `scripts/xt test --lib profile_migrate`, `workgroup_restore`, `browser_autofill`, `pwm_credman`; expect failures.
@@ -156,7 +156,7 @@ Table groups follow the pre-flight: A user strings, B identifiers (exe, registry
 
 **Files:** Modify `scripts/xt` (lines 7, 21, 22: remote folder `termurion`, worktrees `termurion-*`, vendor copy from `%USERPROFILE%\src\termurion`), `scripts/probe-desktop.ps1` (Repo path, `termurion-probe-*` task and dir), `scripts/record-conductor.py` (USER, prefix), `scripts/gen-tips.py`, `scripts/gen-menus.py`, `tools/protogen` (temp names), `src/update.rs` (releases URLs `datbird/termurion/releases`, 11 hits), `.superpowers/*` helper scripts that hardcode the path, the git remote on each host.
 
-Ordered steps (this task touches live machines, so each step is verified before the next and the controller runs the GitHub rename; the executor does not ask Robert to rename anything by hand):
+Ordered steps (this task touches live machines, so each step is verified before the next and the controller runs the GitHub rename; the executor does not ask the owner to rename anything by hand):
 
 - [ ] **Step 1: failing tests:** `xt_paths_say_termurion` (Python scan of `scripts/xt`: no `tandem` outside KEEP/legacy comments); `update_urls_say_termurion` (every GitHub URL in `update.rs` has `datbird/termurion`; a test that the old `datbird/tandem` URL is still listed as a fallback for the one-release redirect); `compat_keys_unchanged` (the Task 7 keep-list still passes after all tasks).
 - [ ] **Step 2:** run them; expect failures.
@@ -171,7 +171,7 @@ Ordered steps (this task touches live machines, so each step is verified before 
 
 - [ ] **Step 1: failing test** `living_docs_say_termurion` (an `include_str!` scan of README, `docs/TWEAKS.md` Done entry, `docs/parity/*`, `docs/acceptance/*` headings: no `Tandem` except inside a quoted former-name note, the milestone 14r line, or the allowlist); `spec_link_resolves` (every markdown link to `specs/2026-09-23-*` points at an existing file); `logo_file_exists`; `rulings_file_exists` (`m14r-rulings.txt` has one entry per decision below).
 - [ ] **Step 2:** run `scripts/xt test --lib docs_audit` (or the existing doc-audit filter from 13y2); expect failures.
-- [ ] **Step 3:** apply with `rename_apply.py` to the named living files only; `git mv` the logo and spec; record decisions in `m14r-rulings.txt`: history left as written; "iTerm2-style terminal" kept in About; menu root internal id; DPAPI entropy legacy; one-release aliases and when they end (the milestone after next, Robert's call); old folders kept until confirmed.
+- [ ] **Step 3:** apply with `rename_apply.py` to the named living files only; `git mv` the logo and spec; record decisions in `m14r-rulings.txt`: history left as written; "iTerm2-style terminal" kept in About; menu root internal id; DPAPI entropy legacy; one-release aliases and when they end (the milestone after next, the owner's call); old folders kept until confirmed.
 - [ ] **Step 4:** run filters and the full `--lib` (the 13y2 audit test reads these docs).
 - [ ] **Step 5:** commit `docs: Termurion rename, living docs and parity (m14r)`.
 - Acceptance: tests green; the 13y2 parity audit still passes.
@@ -180,12 +180,12 @@ Ordered steps (this task touches live machines, so each step is verified before 
 
 **Files:** Create `docs/acceptance/m14r-termurion-checklist.md` (the manual checklist below); modify `scripts/probe-desktop.ps1` only if Task 9 left it incomplete; evidence goes under `docs/probe/m14r/`.
 
-Warn Robert before driving his desktop (he is at the machine); the probe runs under the `termurion-probe-*` task and a scratch profile folder, never his live profile, except the one real-profile migration step he approves.
+Warn the owner before driving his desktop (he is at the machine); the probe runs under the `termurion-probe-*` task and a scratch profile folder, never his live profile, except the one real-profile migration step he approves.
 
 - [ ] **Step 1:** on the Windows test machine install with the new `install-windows.ps1` from the new folder. Before it, take `robocopy` copies of `%APPDATA%\Tandem` and `%LOCALAPPDATA%\Tandem` to `%USERPROFILE%\termurion-probe-backup\` (kept). Record `Get-ItemProperty` of the Uninstall, `Software\Tandem` and CLSID keys before and after.
 - [ ] **Step 2: probe run** (`scripts/probe-desktop.ps1`, screenshot per step with the repo's capture tool): first run migrates (marker present, old folder intact); the window title, menu bar and application menu read Termurion; About reads "Termurion <ver>"; a Credential Manager password saved by the old build is found; a workgroup approval and an autofill card sealed by the old build read; a pane from the old host is NOT expected (the installer refused while running) but a fresh `termurion-host.exe` session starts and survives restart; `ssh://` link opens in Termurion; default-terminal handoff works if Termurion is set as default; `Get-Process` shows only `termurion*`.
 - [ ] **Step 3: string scan:** run a case-insensitive scan of `termurion.exe`, `termurion-host.exe`, `termurion-git.exe`, `termurion-utils.exe` (PowerShell with a byte search for UTF-8 and UTF-16LE "tandem") and the installed resources; the only hits allowed are the two DPAPI entropy strings, `LEGACY_*` names, the fixture-free compat strings in the allowlist and the license notices. Record the hit list in `docs/probe/m14r/strings.txt`.
-- [ ] **Step 4: manual checklist** (Robert ticks each; screenshots attached where marked):
+- [ ] **Step 4: manual checklist** (the owner ticks each; screenshots attached where marked):
   - [ ] Taskbar: icon and hover title say Termurion; pin, unpin, re-pin works; no second duplicate group; the old pinned Tandem shortcut is gone or flagged broken (release note).
   - [ ] Jump List: right-click shows Termurion tasks and Recents (migrated `.itermtab` entries present).
   - [ ] Shortcuts: Desktop and Start Menu `Termurion.lnk` launch it; `Tandem.lnk` removed; its AppUserModelID matches the taskbar group.
@@ -196,8 +196,8 @@ Warn Robert before driving his desktop (he is at the machine); the probe runs un
   - [ ] Passwords, workgroup approvals, autofill card, browser pages and extensions still work.
   - [ ] Windows Firewall / Defender / SmartScreen prompts appear once for the new exe path and are accepted (noted in the release note).
   - [ ] `ssh`, `http` handler, default terminal still bound to Termurion.
-- [ ] **Step 5: clean up:** only after Robert ticks the checklist, the controller removes `%USERPROFILE%\src\tandem` (after confirming nothing runs from it), the old `tandem-probe-*` scheduled tasks and folders, and the stray `tandem-11e`-style worktrees; the old `%APPDATA%\Tandem` and `%LOCALAPPDATA%\Tandem` folders stay until Robert says to remove them. Update the memory notes and handoff (controller). Commit `docs: m14r desktop probe and checklist`; push.
-- Acceptance: probe evidence and string-scan list committed; checklist fully ticked by Robert or each unticked item filed in `docs/TWEAKS.md` as a new Open item.
+- [ ] **Step 5: clean up:** only after the owner ticks the checklist, the controller removes `%USERPROFILE%\src\tandem` (after confirming nothing runs from it), the old `tandem-probe-*` scheduled tasks and folders, and the stray `tandem-11e`-style worktrees; the old `%APPDATA%\Tandem` and `%LOCALAPPDATA%\Tandem` folders stay until the owner says to remove them. Update the memory notes and handoff (controller). Commit `docs: m14r desktop probe and checklist`; push.
+- Acceptance: probe evidence and string-scan list committed; checklist fully ticked by the owner or each unticked item filed in `docs/TWEAKS.md` as a new Open item.
 
 ---
 
@@ -207,7 +207,7 @@ Warn Robert before driving his desktop (he is at the machine); the probe runs un
 - About keeps "An iTerm2-style terminal for Windows." Cost: iTerm2 is named in the product description.
 - The DPAPI entropy strings stay "tandem ...". Cost: the old name survives in two byte strings no person sees.
 - Old env vars, `.tandemexport`, old host/launch pipe names and old Credential Manager targets are read for one release. Cost: dead aliases to remove later.
-- The old data folders are never deleted by the app. Cost: duplicate data on disk until Robert removes it.
+- The old data folders are never deleted by the app. Cost: duplicate data on disk until the owner removes it.
 - The menu root keeps the internal id `iTerm2`. Cost: a saved bindings file still says `iTerm2 > ...`.
 - The Windows security identity is new (path, AppUserModelID); Defender, firewall and pins are re-established once. Cost: one-time prompts.
 

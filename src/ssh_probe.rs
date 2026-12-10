@@ -505,7 +505,7 @@ mod tests {
             results.push((t, check(raw)));
         }
         assert_eq!(choose(&results), None, "ruling 1's three as the brief measured them");
-        // Ruling 1 (Robert): passthrough, accepting U+FFFD for invalid UTF-8 (pinned below) over
+        // Ruling 1 (owner): passthrough, accepting U+FFFD for invalid UTF-8 (pinned below) over
         // named pipes' 0x0 remote pty with no resize.
         assert_eq!(crate::ssh_transport::CHOSEN, Transport::Passthrough);
         assert!(results[0].1.dcs && results[0].1.side && results[0].1.order && results[0].1.ctrl_c && !results[0].1.output);

@@ -22,7 +22,7 @@ word "the" many times, words "The" and "there", and links; `frames.html`:
 <p><a href="https://example.com/a">example link</a> <a href="https://example.com/b">second link</a></p>
 ```
 
-## A. The desktop probe (the controller runs it with Robert's yes)
+## A. The desktop probe (the controller runs it with the owner's yes)
 
 Command: `scripts/probe-desktop.ps1` (default filters `webhost_win::probe::` and
 `webhost_win::tests::menu_gets_our_items`: 22 probe tests and the menu test, 23). The eleven new

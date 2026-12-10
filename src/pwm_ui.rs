@@ -852,7 +852,7 @@ const GATE_WIDTH: f32 = GATE_FIELD + 40.0;
 const GATE_START_H: f32 = 150.0;
 
 /// The gate's window. Linux: a dialog with its own frame (`dialog_frame`). Elsewhere it stays the
-/// window it was before Linux needed that (round 1 of the W541 fixes): fixed size, framed by the
+/// window it was before Linux needed that (round 1 of the Linux laptop fixes): fixed size, framed by the
 /// system, a close button only; its height fits the content like every dialog's. (The gate opens only where `GATE_IN_APP`, Linux, today.)
 fn gate_attributes() -> winit::window::WindowAttributes {
     let (w, h) = (f64::from(GATE_WIDTH), f64::from(GATE_START_H));

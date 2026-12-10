@@ -831,10 +831,10 @@ mod tests {
         let home = crate::platform::paths::home_dir().unwrap();
         let mut p = Profile::default();
         p.set("Custom Directory", toml::Value::String("Yes".into()));
-        p.set("Working Directory", toml::Value::String("/Users/robert/src".into()));
+        p.set("Working Directory", toml::Value::String("/Users/rupert/src".into()));
         let (dir, warning) = start_dir(&p);
         assert_eq!(dir, home);
-        assert!(warning.unwrap().contains("/Users/robert/src"));
+        assert!(warning.unwrap().contains("/Users/rupert/src"));
     }
 
     #[test]

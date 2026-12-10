@@ -118,4 +118,4 @@
 
 ### After the tasks (controller)
 
-- Final review on Opus, then a Mac build with `scripts/mac-bundle`, a Tart (funtimes) check with his old config: Shockwave on, a replayed Codex and opencode screen, LOOK at the screen; then the zip to his Downloads under a new name.
+- Final review on Opus, then a Mac build with `scripts/mac-bundle`, a Tart (the macOS VM) check with his old config: Shockwave on, a replayed Codex and opencode screen, LOOK at the screen; then the zip to his Downloads under a new name.

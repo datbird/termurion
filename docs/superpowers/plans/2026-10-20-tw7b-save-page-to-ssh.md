@@ -10,7 +10,7 @@
 
 **Non-goals:** saving from a page to a host Tandem has no SSH session to; resuming a half-saved upload; syncing; any new SSH library or crate (the existing owner is the only transport); saving to a UNC path.
 
-**Architecture (decisions Robert needs not re-make):**
+**Architecture (decisions the owner needs not re-make):**
 1. **Stage locally, then upload.** The saver already builds the whole tree on disk through `write_new_checked`. The remote save runs the same job into a private staging folder under `%LOCALAPPDATA%\Tandem\SaveStage\<uuid>\` (created with create-new, deleted deepest first at the end, on every outcome, and swept at startup for folders older than a day). Nothing the saver guarantees is re-implemented for the remote side; the upload is a second, separate phase that reads the finished staging tree. Cost: disk use up to 256 MiB and a short delay before the first byte leaves.
 2. **Mark of the Web is replaced by a refused-extension rule plus inert names, not a stream.** A remote filesystem has no `Zone.Identifier`. What stands in: every name the saver would neutralize locally (`inert_files::high_risk`, `NEUTRAL_SUFFIX` `.download`) is neutralized on the remote side too, `page_saver::refused_extension` names are never uploaded, the uploaded files get mode 0644 and folders 0755 (never executable), and the confirm text says plainly that the host will not mark the files as downloaded from the web. The local staging copy is still written marked and strict, so a drive that keeps no streams still fails the save as today (the staging folder is local).
 3. **Create-new on the remote.** The destination folder is created with `mkdir` (fails if it exists; the saver's "unique name" rule picks `name`, `name (2)`, ... by asking the host for the listing first). No file is overwritten: each file is uploaded to `<name>.part` and renamed with `mv -n` semantics (a rename that fails when the target exists). A refusal leaves the remote untouched except for folders this save made.
@@ -88,7 +88,7 @@
 ### Task 6: Full verification and a desktop look
 
 - [ ] **Step 1:** `scripts/xt test --tests --no-fail-fast` (known flake `find_over_a_large_buffer_is_quick` passes alone) and `scripts/xt build --release`, foreground.
-- [ ] **Step 2 (Robert's machine, with warning):** one real save of a small page and of a large one to a real host (a second Linux machine or a file server): the folder appears with the unique name, nothing `.part` is left, the page opens from the host, a cancel mid-way leaves no folder; the staging folder is gone afterwards.
+- [ ] **Step 2 (the owner's machine, with warning):** one real save of a small page and of a large one to a real host (a second Linux machine or a file server): the folder appears with the unique name, nothing `.part` is left, the page opens from the host, a cancel mid-way leaves no folder; the staging folder is gone afterwards.
 
 ## Acceptance (whole plan)
 

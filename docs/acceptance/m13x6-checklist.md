@@ -6,7 +6,7 @@ Build a release binary (`scripts/xt build --release`). Close any open Termurion 
 WebView2 Runtime installed (one run; a camera or microphone if available, otherwise mark the
 media rows not applicable). Mark each line pass or fail.
 
-Before anything else: `m13x6-rulings.txt` ends with FLAGS FOR ROBERT, the behaviors that differ
+Before anything else: `m13x6-rulings.txt` ends with FLAGS FOR OWNER, the behaviors that differ
 from iTerm2. Section A lists the probe tests (none has run: Probe: PENDING). Sections B to J are
 what no test could execute (a real prompt, a real camera, the real balloon).
 
@@ -25,7 +25,7 @@ from a button), `cam.html` (`navigator.mediaDevices.getUserMedia({video:true,aud
 button, showing the stream in a `<video autoplay>`), `audio.html` (a looping `<audio src="tone.wav" autoplay loop>`
 or a button calling `play()`), and `paste.html` (a button calling `navigator.clipboard.readText()`).
 
-## A. The desktop probe (the controller runs it with Robert's yes)
+## A. The desktop probe (the controller runs it with the owner's yes)
 
 The 15 new tests are all in `webhost_win::probe::` (none has run; the default run is 48 probe
 tests, 33 inherited and 15 new, plus `webhost_win::tests::menu_gets_our_items`):
@@ -46,7 +46,7 @@ tests, 33 inherited and 15 new, plus `webhost_win::tests::menu_gets_our_items`):
 - [ ] `a_page_cannot_unmute_itself`
 - [ ] `service_worker_notifications_are_refused` (ruling R13x6-SW: a granted origin's service worker never installs, so no persistent notification reaches WebView2's own toast)
 
-Full run (from an ssh session on the Windows test machine, with Robert's yes and no implementer building in the
+Full run (from an ssh session on the Windows test machine, with the owner's yes and no implementer building in the
 checkout; a PowerShell console window shows for the whole run; `probe: process session N` must
 show N not 0, session 0 prints SKIPPED, which is not a pass):
 

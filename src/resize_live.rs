@@ -556,7 +556,7 @@ while ($true) {
         $sb = New-Object System.Text.StringBuilder
         [void]$sb.Append("$e[r$e[2J")
         for ($r = 1; $r -lt $h; $r++) { [void]$sb.Append("$e[$r;1Hrow $r of $h, $w wide") }
-        [void]$sb.Append("$e[$h;1H$e[7m" + ("[funtimes] 0:pwsh*".PadRight($w - 1)) + "$e[0m")
+        [void]$sb.Append("$e[$h;1H$e[7m" + ("[termhost] 0:pwsh*".PadRight($w - 1)) + "$e[0m")
         [void]$sb.Append("$e[1;$($h - 1)r$e[$($h - 1);5H")
         $o.Write($sb.ToString())
     }
@@ -564,7 +564,7 @@ while ($true) {
     Start-Sleep -Milliseconds 40
 }
 $o.Write("$e[r$e[?1049l")
-$o.Write("[detached (from session funtimes)]`r`nlogout`r`nConnection closed.`r`n")
+$o.Write("[detached (from session termhost)]`r`nlogout`r`nConnection closed.`r`n")
 "#;
 
     /// The stand-in's script on disk, and the command that runs it.
@@ -724,7 +724,7 @@ $o.Write("[detached (from session funtimes)]`r`nlogout`r`nConnection closed.`r`n
         r.check("before", true);
         r.type_line("wsl.exe");
         r.settle();
-        r.type_line("tmux -L termurion_live -f /dev/null new-session -s funtimes");
+        r.type_line("tmux -L termurion_live -f /dev/null new-session -s termhost");
         r.wait_for("tmux", |r| r.in_alt());
         r.settle();
         r.type_line("seq 1 300");

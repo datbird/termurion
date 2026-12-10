@@ -4,7 +4,7 @@ Plan: Ruling: secrets live in `pwm::Secret` (zeroed on drop, redacted `Debug`) a
 
 Plan: Ruling: 1Password (`op.exe`, winget or PATH) and LastPass (`lpass`, Locate only on Windows) keep iTerm2's tag "iTerm2" and group "iTerm2", so vaults shared with iTerm2 on a Mac show the same items - cost if wrong: the tag name mentions iTerm2.
 
-Plan: Ruling: the adapter protocol is built to iTerm2's JSON, but the KeePassXC, Bitwarden and Keeper adapter executables are not ported in 10b (they are Swift programs wrapping `keepassxc-cli`, `bw`, Keeper Commander); choosing them shows "Adapter not found." and falls back - cost if wrong: those three managers do not work until the adapters are ported (a later task, flagged to Robert).
+Plan: Ruling: the adapter protocol is built to iTerm2's JSON, but the KeePassXC, Bitwarden and Keeper adapter executables are not ported in 10b (they are Swift programs wrapping `keepassxc-cli`, `bw`, Keeper Commander); choosing them shows "Adapter not found." and falls back - cost if wrong: those three managers do not work until the adapters are ported (a later task, flagged to the owner).
 
 Plan: Ruling: adapter settings that are not secret and the database path persist in the globals; master passwords and secret settings are kept in memory for the run only (iTerm2 can persist them in the keychain) - cost if wrong: KeePassXC-style adapters ask for the master password once per run.
 

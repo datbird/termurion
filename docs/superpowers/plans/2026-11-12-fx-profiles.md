@@ -248,6 +248,6 @@ The help page covers: what a profile is (how the effects read an app, not which 
 
 - [ ] **Step 1:** Opus whole-branch review of `8afb3f8d..HEAD` against the spec; fix every Important finding; re-review.
 - [ ] **Step 2:** `scripts/check-unix --test` and `scripts/win-check`: only the known failures, 0 Windows errors.
-- [ ] **Step 3:** funtimes GUI (`scripts/mac-dev-app`): replay each `tests/fixtures/agents/*.ansi` screen, confirm the effects ring the box; open FX Profiles, make a custom `λ` profile, confirm the preview and the effect; pick a profile from the pane menu; quit and relaunch, the pick holds. Look at every screenshot.
+- [ ] **Step 3:** the macOS VM GUI (`scripts/mac-dev-app`): replay each `tests/fixtures/agents/*.ansi` screen, confirm the effects ring the box; open FX Profiles, make a custom `λ` profile, confirm the preview and the effect; pick a profile from the pane menu; quit and relaunch, the pick holds. Look at every screenshot.
 - [ ] **Step 4:** Linux AppImage on Xvfb: the stacked fake Claude panes check from 1.0.5, plus one custom profile copied into the folder by hand while Termurion runs (it loads within a second).
-- [ ] **Step 5:** Release 1.1.0 the way 1.0.5 was released (Windows installer and portable, macOS zip, Linux AppImage, hashes checked after download), install on EXTREME, the work Mac and the W541, clean up.
+- [ ] **Step 5:** Release 1.1.0 the way 1.0.5 was released (Windows installer and portable, macOS zip, Linux AppImage, hashes checked after download), install on the Windows host, the work Mac and the the Linux laptop, clean up.

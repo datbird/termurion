@@ -6,7 +6,7 @@
 
 **Architecture:** Phase A cuts the App-side work on frames where only the effect moves (all OSes) and adds the 60 frames/s "Smooth" choice. Phase B splits drawing into a backend-neutral draw list built on the CPU (`DrawList`) and a backend that runs it, with today's wgpu code as the first backend and no pixel change. Phase C adds a native Metal backend on macOS that runs the same `DrawList`, compiles every shader (WGSL and plugin GLSL) through naga to MSL with the options wgpu-hal uses, and also paints the egui windows. Phase D cuts the effect copy pass on all backends. Phase E removes wgpu from macOS, then measures, documents and releases.
 
-**Tech Stack:** Rust 2024; wgpu 30.0.1 (Windows, Linux; macOS until Task 14); naga 30.0.1 direct (`wgsl-in`, `glsl-in`, `msl-out`); objc2 0.6, objc2-metal 0.3, objc2-quartz-core 0.3 (macOS); egui 0.36.2; vendored glyphon, cosmic-text, winit. Tests: `scripts/check-unix` (Linux here, macOS on funtimes), `scripts/xt test --lib -- <filter>` and `scripts/win-check` (Windows on EXTREME).
+**Tech Stack:** Rust 2024; wgpu 30.0.1 (Windows, Linux; macOS until Task 14); naga 30.0.1 direct (`wgsl-in`, `glsl-in`, `msl-out`); objc2 0.6, objc2-metal 0.3, objc2-quartz-core 0.3 (macOS); egui 0.36.2; vendored glyphon, cosmic-text, winit. Tests: `scripts/check-unix` (Linux here, macOS on the macOS VM), `scripts/xt test --lib -- <filter>` and `scripts/win-check` (Windows on the Windows host).
 
 **Spec:** `docs/superpowers/specs/2026-11-23-cheap-effects-metal-design.md` (approved 2026-11-23). Code map: `.superpowers/sdd/2026-11-23-cheap-effects-metal/render-map.md` (copy of the research map; file:line facts for every step below).
 
@@ -24,7 +24,7 @@
 - Vendored crate changes go in their `TERMURION-PATCHES.md` as the next patch number, with `// Termurion patch N:` at each site.
 - Short human comments, only where the why is not obvious. No em dashes and no emoji anywhere: code, comments, docs, commit messages. No host or user names in commits. No attribution or Co-Authored-By lines. Work on main. One commit per Commit step. Do not push, do not bump the version, do not edit `docs/FIXES.md` (the controller does all three, in Task 16).
 - Known failures that are not regressions: Linux full suite, exactly the list in `.superpowers/sdd/2026-11-18-draw-speed/linux-baseline-failures.txt`; macOS adds `pane::tests::the_pwsh_script_*`; Windows has 3 (`handoff_win::tests::handles_are_typed_before_use`, `platform::windows::pty::tests::a_close_never_happens_while_attached`, `util_query::tests::it2ul_follows_the_script`). Run the full Windows suite with `--test-threads=1`; never two `scripts/xt` at once.
-- Benchmarks: the controller runs them, on funtimes, with the bench procedure in the 2026-11-20 beat-ghostty plan's Global Constraints. A task states its expected result and does not run the bench. Leave no Termurion running on funtimes. Never open a GUI on the owner's Mac.
+- Benchmarks: the controller runs them, on the macOS VM, with the bench procedure in the 2026-11-20 beat-ghostty plan's Global Constraints. A task states its expected result and does not run the bench. Leave no Termurion running on the macOS VM. Never open a GUI on the owner's Mac.
 
 ## Review Focus
 
@@ -160,7 +160,7 @@
 - [ ] **Step 2: Run** it. Expected: FAIL.
 - [ ] **Step 3: Implement.** Move the closure body and the chain ownership behind `WindowGpu`; `Gpu.config` reads become `WindowGpu` getters.
 - [ ] **Step 4: Run** the full suites: `scripts/check-unix` (Linux and macOS), `scripts/xt test --lib -- --test-threads=1`, `scripts/win-check`, and the GL run of `render_pixel region_`. Expected: PASS apart from the baseline.
-- [ ] **Step 5: Controller check** on funtimes and EXTREME: the app starts, an effect runs, resize, a screenshot, Settings opens. `scripts/draw-bench --passes 1 termurion termurion-fx-lightning` within 3% of Task 4.
+- [ ] **Step 5: Controller check** on the macOS VM and the Windows host: the app starts, an effect runs, resize, a screenshot, Settings opens. `scripts/draw-bench --passes 1 termurion termurion-fx-lightning` within 3% of Task 4.
 - [ ] **Step 6: Commit** `GPU: one backend object per window`.
 
 ## Phase C: native Metal on macOS
@@ -216,7 +216,7 @@
 - [ ] **Step 2: Run** `scripts/check-unix --mac-only --test metal_egui egui_opens screenshot_matches`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** them. Expected: PASS.
-- [ ] **Step 5: Controller check** on funtimes through `funtimes-ui`: open Termurion, an effect runs, Settings, a prompt, the screenshot panel, resize, full screen, a move to the second display if present. Look at each screen.
+- [ ] **Step 5: Controller check** on the macOS VM through `the macOS VM-ui`: open Termurion, an effect runs, Settings, a prompt, the screenshot panel, resize, full screen, a move to the second display if present. Look at each screen.
 - [ ] **Step 6: Commit** `Metal: egui windows, screenshots and GPU capture`.
 
 ## Phase D: the copy pass
@@ -231,7 +231,7 @@
 - [ ] **Step 2: Run** `scripts/check-unix --linux-only --test one_pass_region seventeen_rects the_region_path`. Expected: FAIL.
 - [ ] **Step 3: Implement.**
 - [ ] **Step 4: Run** the region tests on Linux (lavapipe and GL), macOS (wgpu-Metal and Metal) and Windows (`scripts/xt test --lib -- region_`). Expected: PASS.
-- [ ] **Step 5: Controller bench** on funtimes and EXTREME: keep the change only if the effect idle CPU drops; otherwise revert and record the numbers.
+- [ ] **Step 5: Controller bench** on the macOS VM and the Windows host: keep the change only if the effect idle CPU drops; otherwise revert and record the numbers.
 - [ ] **Step 6: Commit** `Effects: one pass writes the window and the kept texture`.
 
 ## Phase E: macOS without wgpu; measure, document, release
@@ -240,7 +240,7 @@
 
 **Files:** `Cargo.toml` (`wgpu`, `egui-wgpu` move to `[target.'cfg(not(target_os = "macos"))'.dependencies]`), `src/gpu_window.rs`, `src/gpu_shared.rs`, `src/gpu_pick.rs`, every `#[cfg]` the build needs; tests that compare against wgpu-Metal become tests that compare against stored references.
 
-**Design:** Before removal, Task 14 Step 1 records reference images on funtimes from the native Metal path for every case the `metal_*` tests cover, as `tests/fixtures/metal/*.png.zst` with an FNV hash index; the `metal_*` tests then compare native Metal against these files.
+**Design:** Before removal, Task 14 Step 1 records reference images on the macOS VM from the native Metal path for every case the `metal_*` tests cover, as `tests/fixtures/metal/*.png.zst` with an FNV hash index; the `metal_*` tests then compare native Metal against these files.
 
 - [ ] **Step 1: Record** the references (`TERMURION_RECORD_METAL=1 scripts/check-unix --mac-only --test metal_`), commit them.
 - [ ] **Step 2: Write the failing test** `macos_build_has_no_wgpu` (macOS: `cargo tree -e normal --target aarch64-apple-darwin -i wgpu` reports no path; run as a script test in `scripts/check-unix --mac-only`).
@@ -250,7 +250,7 @@
 
 ### Task 15: Benches on all three OSes
 
-**Files:** Create `scripts/draw-bench-linux` (W541: X11 or Wayland session; configs termurion, termurion-fx-<id>, ghostty, ghostty-fx, alacritty, ptyxis; same workloads and columns as `scripts/draw-bench`), `scripts/draw-bench-win.ps1` (EXTREME: termurion, termurion-fx-<id>, Windows Terminal, WezTerm; CPU from process counters, fps from Termurion's own frame log and PresentMon where available, MB/s from the flood timing).
+**Files:** Create `scripts/draw-bench-linux` (the Linux laptop: X11 or Wayland session; configs termurion, termurion-fx-<id>, ghostty, ghostty-fx, alacritty, ptyxis; same workloads and columns as `scripts/draw-bench`), `scripts/draw-bench-win.ps1` (the Windows host: termurion, termurion-fx-<id>, Windows Terminal, WezTerm; CPU from process counters, fps from Termurion's own frame log and PresentMon where available, MB/s from the flood timing).
 
 - [ ] **Step 1: Implement** both scripts with a `--dry-run` that prints the plan of runs; `bash -n` and `pwsh -NoProfile -Command "[ScriptBlock]::Create((Get-Content -Raw scripts/draw-bench-win.ps1))"` pass.
 - [ ] **Step 2: Commit** `Benches for Linux and Windows`.
@@ -262,6 +262,6 @@
 
 **Design of PERFORMANCE.md:** No hardware names anywhere (no CPU, GPU, model, VM or host name). One section per OS. Per section, one table per workload (idle, stream20, claude, flood) with rows per terminal, with and without an effect, columns CPU %, frames/s, MB/s, memory MB. A short "How we measure" section (workloads, passes, what each column means) and a "History" table of Termurion's own numbers from 1.1.0 to 1.1.12 where measured (from `docs/FIXES.md` and `target/draw-bench`).
 
-- [ ] **Step 1: Write** the docs. `grep -nE 'M[0-9] |Apple M|Ryzen|Intel|NVIDIA|GeForce|Radeon|ThinkPad|W541|EXTREME|funtimes|Tart' docs/PERFORMANCE.md` prints nothing. The style guard passes (no em dashes, no emoji).
-- [ ] **Step 2: Release** per the owner's rule: build all three (`scripts/mac-bundle`, the Windows installer and portable zip on EXTREME, `scripts/linux-appimage`), check each on its OS by looking at the screen, tag `v1.1.12`, push, GitHub release with notes and SHA-256 sums through `gh-datbird`, install on EXTREME, the W541 and the owner's Mac.
+- [ ] **Step 1: Write** the docs. `grep -nE 'M[0-9] |Apple M|Ryzen|Intel|NVIDIA|GeForce|Radeon|ThinkPad|the Linux laptop|the Windows host|the macOS VM|Tart' docs/PERFORMANCE.md` prints nothing. The style guard passes (no em dashes, no emoji).
+- [ ] **Step 2: Release** per the owner's rule: build all three (`scripts/mac-bundle`, the Windows installer and portable zip on the Windows host, `scripts/linux-appimage`), check each on its OS by looking at the screen, tag `v1.1.12`, push, GitHub release with notes and SHA-256 sums through `gh-datbird`, install on the Windows host, the the Linux laptop and the owner's Mac.
 - [ ] **Step 3: Commit** `Version 1.1.12` (body: `FIXES 37 done in 1.1.12:` then the measured before and after effect CPU and the words `Metal on macOS`).

@@ -956,7 +956,7 @@ git push
 - Consumes: everything above.
 - Produces: `UserEvent::{Chord(Chord), Menu(String)}`; `App::run_command(item: &Item, event_loop)`.
 
-This task is glue between Windows and the tested modules. Its test is a clean build plus the tests above; Robert runs the checklist in Task 6.
+This task is glue between Windows and the tested modules. Its test is a clean build plus the tests above; the owner runs the checklist in Task 6.
 
 - [ ] **Step 1: Write the code**
 

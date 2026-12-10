@@ -335,7 +335,7 @@ mod title_tests {
     /// title again. The record lives in the window's own state, never in a table keyed by id.
     #[test]
     fn a_new_window_on_a_reused_id_still_sends_its_title() {
-        let (id, title) = (winit::window::WindowId::from(7u64), "tbird@host: ~    Alt+Shift+1");
+        let (id, title) = (winit::window::WindowId::from(7u64), "user@host: ~    Alt+Shift+1");
         let mut windows: std::collections::HashMap<winit::window::WindowId, SentTitle> = Default::default();
         assert!(windows.entry(id).or_default().changed(title));
         windows.remove(&id); // closed: its state is dropped

@@ -444,7 +444,7 @@ mod tests {
 
     const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 
-    /// Pipes investigation (after Robert's ruling to investigate): each variant of ssh.exe on
+    /// Pipes investigation (after the owner's ruling to investigate): each variant of ssh.exe on
     /// pipes, with the remote logging exactly what reaches it. Run by hand:
     /// `cargo test --lib ssh_probe_win::tests::pipes_investigation -- --ignored --nocapture`.
     #[test]
@@ -530,7 +530,7 @@ mod tests {
         drop(cleanup);
     }
 
-    // ---- Resize probe (Robert: can Termurion size the remote pty through ssh.exe's hidden console?)
+    // ---- Resize probe (owner: can Termurion size the remote pty through ssh.exe's hidden console?)
 
     /// The remote for the resize probe: reports its starting size, then for 8 s reports every
     /// SIGWINCH with the new size, then runs remote.sh (the byte-exact checks).

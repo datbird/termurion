@@ -403,7 +403,7 @@ impl ErrorBurst {
 /// The policy of every `iterm2-file:` and `iterm2-ssh:` response, whatever it holds (a file the person
 /// opened, a subresource, a listing, Termurion's own waiting and error pages, a 404): a sandbox with no
 /// token (an opaque origin with no script, popup, form or top navigation) and no script at all
-/// (R13x8-NS, Robert 2026-10-11). Probe runs d and e showed a cancelled navigation still sends its
+/// (R13x8-NS, owner 2026-10-11). Probe runs d and e showed a cancelled navigation still sends its
 /// request, and WebRTC and script-inserted DNS hints are governed by neither CSP nor the request filter,
 /// so a page that can run script can send what it read; a page with none has nothing to send. Only the
 /// page's own styles and images, media and fonts of the local schemes remain; the request filter keeps
@@ -2109,7 +2109,7 @@ mod file_page_tests {
         assert_eq!(file_page(Path::new(r"C:\a.txt"), b"\"'&"), "<pre>&quot;&#39;&amp;</pre>");
     }
 
-    /// R13x8-NS (Robert, 2026-10-11): every `iterm2-file:` and `iterm2-ssh:` answer runs no script.
+    /// R13x8-NS (owner, 2026-10-11): every `iterm2-file:` and `iterm2-ssh:` answer runs no script.
     /// A cancelled navigation still sent its request (probe runs d and e) and WebRTC and DNS hints are
     /// governed by neither CSP nor the request filter, so a served page has no script to read and send
     /// with: no script source, no inline script, no eval, a sandbox without `allow-scripts`, and no DNS

@@ -26,7 +26,7 @@ a headline, 8 paragraphs, an image, a cookie banner (`position:fixed`) and an ad
 
 (put a small `pic.png` and a `s.css` next to it).
 
-## A. The desktop probe (the controller runs it with Robert's yes)
+## A. The desktop probe (the controller runs it with the owner's yes)
 
 Command: `scripts/probe-desktop.ps1` (default filters `webhost_win::probe::` and
 `webhost_win::tests::menu_gets_our_items`: 33 probe tests and the menu test, 34). The eleven new

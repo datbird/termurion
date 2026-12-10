@@ -53,7 +53,7 @@ Set-ItemProperty -Path $uninst -Name 'InstallLocation' -Value $dest
 Set-ItemProperty -Path $uninst -Name 'Publisher' -Value 'Termurion'
 Write-Output "Installed to $dest (built $built)"
 
-# One-time cleanup of the old Tandem install (Robert approved a brand new install). Runs after the
+# One-time cleanup of the old Tandem install (the owner approved a brand new install). Runs after the
 # new exe is in place. Every removal is an exact literal path or key, guarded by a test first.
 function Remove-OldTandem {
     $local = $env:LOCALAPPDATA

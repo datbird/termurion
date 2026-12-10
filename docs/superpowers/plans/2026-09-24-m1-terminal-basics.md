@@ -12,7 +12,7 @@
 
 ## Where things run
 
-Same as milestone 0. Edit on the Linux dev machine in `~/gitrepos/tandem`. `scripts/xt <cargo args>` builds and tests on the Windows test machine. The GPU tests render offscreen, so they open no window. Robert may be using the Windows test machine. Nothing in Tasks 1 to 10 may open a window on his desktop.
+Same as milestone 0. Edit on the Linux dev machine in `~/gitrepos/tandem`. `scripts/xt <cargo args>` builds and tests on the Windows test machine. The GPU tests render offscreen, so they open no window. the owner may be using the Windows test machine. Nothing in Tasks 1 to 10 may open a window on his desktop.
 
 ## Global Constraints
 
@@ -2480,7 +2480,7 @@ git push
 - Consumes: everything above.
 - Produces: `tandem::app::run()`, and the `tandem` binary.
 
-This task is glue between winit and the tested modules. Its test is a clean release build plus the pure-logic tests it relies on. Robert runs the acceptance checklist in Task 11.
+This task is glue between winit and the tested modules. Its test is a clean release build plus the pure-logic tests it relies on. the owner runs the acceptance checklist in Task 11.
 
 - [ ] **Step 1: Write the app**
 
@@ -3278,7 +3278,7 @@ git push
 
 ---
 
-### Task 11: Acceptance on Robert's desktop
+### Task 11: Acceptance on the owner's desktop
 
 **Files:**
 - Create: `docs/acceptance/m1-checklist.md`
@@ -3301,6 +3301,6 @@ git push
 12. Scroll the history with the wheel in a plain shell. Shift+PageUp and Shift+PageDown page through it.
 13. Type `exit` in a pane. The pane closes. Closing the last pane closes the tab; the last tab closes the window.
 
-- [ ] **Step 2: Hand it to Robert**
+- [ ] **Step 2: Hand it to the owner**
 
-Ask Robert to run the checklist, because he is the user and he may be using the Windows test machine. Do not launch the window yourself. Record his results in the checklist file and commit.
+Ask the owner to run the checklist, because he is the user and he may be using the Windows test machine. Do not launch the window yourself. Record his results in the checklist file and commit.

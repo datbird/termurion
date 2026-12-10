@@ -5,7 +5,7 @@ Build a release binary (`scripts/xt build --release`). Close any open Termurion 
 `%USERPROFILE%\src\termurion\target\release\` together, then run `tandem.exe` on a machine with the
 WebView2 Runtime installed (one run). Mark each line pass or fail.
 
-Before anything else: `m13x7-rulings.txt` ends with PROBE and FLAGS FOR ROBERT, the behaviors that
+Before anything else: `m13x7-rulings.txt` ends with PROBE and FLAGS FOR OWNER, the behaviors that
 differ from iTerm2. Section A lists the probe tests (all ran 2026-10-11: run d, the full set, 64/64; see PROBE in the rulings). Sections B to J
 are what no test could execute (a real click, a real native window, a real sign-in).
 
@@ -38,7 +38,7 @@ The autofill and key-button probes press the button with a TRUSTED click (`Input
 which the page sees as `isTrusted`) after the untrusted ones: exactly one request each (R13x7-P3). The
 by-hand lines in sections B and E remain for the native windows the probe does not open.
 
-Full run (from an ssh session on the Windows test machine, with Robert's yes and no implementer building in the
+Full run (from an ssh session on the Windows test machine, with the owner's yes and no implementer building in the
 checkout; a PowerShell console window shows for the whole run; `probe: process session N` must show
 N not 0, session 0 prints SKIPPED, which is not a pass):
 

@@ -24,13 +24,13 @@ R-A19 The workgroup toolbar's git item: a right click while it shows a plain bra
 R-A20 Fold folds the command's output rows (the Fold button's `cmd_fold`); iTerm2 folds the command and its output keeping the prompt length. It is not offered when the rows hold the cursor's line (the fold would refuse).
 R-A21 Parity: a "Terminal context menu" row set in docs/parity/03; the counts sentence in docs/parity/00-roadmap.md follows it.
 
-FLAGS FOR ROBERT (decisions that differ from iTerm2 or that iTerm2 cannot answer on Windows):
+FLAGS FOR OWNER (decisions that differ from iTerm2 or that iTerm2 cannot answer on Windows):
 1. Download with scp is greyed unless the pane has SSH integration that can take the path. Termurion has no scp transfer, so a path iTerm2 would fetch with scp stays greyed here (the title still says "Download with scp from <host>"). Alternative: shell out to Windows' scp.exe.
    Accepted 2026-10-17: iTerm2 runs scp through its own libssh2 session with its own password and key prompts; scp.exe has no console here to ask on, so matching means rebuilding that sign-in dialog. The SSH integration route, which Termurion has, is the Windows answer.
 2. A color in the selection shows as a swatch icon plus its text; iTerm2 shows only a swatch view, which a Windows popup cannot host.
    Accepted 2026-10-17: a Win32 popup menu item cannot host a view, which is the Windows limit.
 3. Send Selection refuses control characters (a newline included) and very long text, where iTerm2 sends anything. A multi-line selection is not sent.
-   Accepted 2026-10-17: Windows would allow iTerm2's behavior, but this is the B5 security guard (program text from a remote host typed into a shell) that the whole Command Info writer shares, a deliberate safe-side difference, not a Windows limit. Relaxing it is a security decision for Robert, so it was left.
+   Accepted 2026-10-17: Windows would allow iTerm2's behavior, but this is the B5 security guard (program text from a remote host typed into a shell) that the whole Command Info writer shares, a deliberate safe-side difference, not a Windows limit. Relaxing it is a security decision for the owner, so it was left.
 4. Save Selection as Snippet uses the same text guard, so a multi-line selection is refused.
    Accepted 2026-10-17: the same B5 guard as flag 3, for the same reason; a snippet is typed later by whoever picks it.
 5. Relative-timestamp baselines are kept per pane while the app runs, not saved with arrangements as iTerm2 does.

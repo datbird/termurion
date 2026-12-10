@@ -1775,7 +1775,7 @@ Expected: all unit tests pass. The probe exits 0 if every shipped row passes.
 - [ ] **Step 3: Decide**
 
 - Every shipped row passes: milestone 0 is done. The shipped ConPTY carries the mouse, and milestone 1 can build on these modules.
-- Any shipped row fails: **stop.** Do not patch around it in the encoder or the probe. Report the failing rows and the screen text to Robert, and wait for his decision. A fix is a design change, and it goes into the spec first.
+- Any shipped row fails: **stop.** Do not patch around it in the encoder or the probe. Report the failing rows and the screen text to the owner, and wait for his decision. A fix is a design change, and it goes into the spec first.
 - Inbox-only failures: record them. They support the spec's choice to ship ConPTY, and they need no action.
 
 - [ ] **Step 4: Commit**

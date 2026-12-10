@@ -1,6 +1,6 @@
 # TWEAKS 10: every iTerm2 link points at the Termurion repository
 
-Robert (2026-10-13): Help and About already open the repo (684fd3da). Change every other link
+the owner (2026-10-13): Help and About already open the repo (684fd3da). Change every other link
 to iTerm2's site too. His answers: documentation links open one repo help page per topic; download
 links point at the repo now (they fail while the repo is private, accepted).
 

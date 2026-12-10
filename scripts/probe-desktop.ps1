@@ -1,7 +1,7 @@
 # probe-desktop.ps1 - runs the Task 0 isolated-world probe and the Task 1 bridge round trip in the
 # CONSOLE session of this machine, through one one-shot scheduled task, then removes every trace.
 # The probe window is created by the tests and is never shown.
-# Run this over ssh ONLY after Robert said yes. Plain ASCII on purpose.
+# Run this over ssh ONLY after the owner said yes. Plain ASCII on purpose.
 #
 # Usage (from an ssh session on the Windows test machine):
 #   powershell -NoProfile -ExecutionPolicy Bypass -File %USERPROFILE%\src\termurion\scripts\probe-desktop.ps1

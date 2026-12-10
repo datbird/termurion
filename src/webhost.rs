@@ -202,7 +202,7 @@ pub struct EnvOptions {
 /// Not covered (probe run 2026-10-11b, `integrated_auth_is_never_sent_by_itself`): a PROXY's NTLM or
 /// Negotiate 407 is still answered by the engine with the person's Windows credentials (Chromium's
 /// allowlist passes every proxy), and `--auth-schemes` is ignored by this runtime, so no browser
-/// argument removes the schemes. Recorded as a residual for Robert (R13x710-1).
+/// argument removes the schemes. Recorded as a residual for the owner (R13x710-1).
 pub const INTEGRATED_AUTH_ARG: &str = "--auth-server-allowlist=termurion-no-integrated-auth.invalid";
 
 /// `AdditionalBrowserArguments` as the environment is made: `args` (the proxy's, already checked by

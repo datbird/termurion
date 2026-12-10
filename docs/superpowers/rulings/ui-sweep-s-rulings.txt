@@ -36,7 +36,7 @@ Ruling: S-27 Duplicate Profile names the copy "Copy of <name>" (`ProfilePreferen
 Ruling: S-28 Termurion's Settings window keeps these differences from iTerm2: the Python API method names (S-11), the pointer and key tables drawn by the pages' own code, and the macOS-only items of S-7 and S-9.
 
 
-FLAGS FOR ROBERT
+FLAGS FOR OWNER
 Flag: S-F1 "(recommended for this font)" is Termurion's own rule (S-16) and the weight menu stores a PostScript name for non-regular members (S-17); an iTerm2 settings file with such a font name draws the weight now.
    Accepted 2026-10-17: Windows fonts are families with weights where macOS has faces, so a rule that picks the family's suited weight is the Windows form.
 Flag: S-F2 Standing differences kept as Termurion wordings are listed in S-11. "Log debug info to Console.app" (S-7) and the Touch Bar item list (S-9) are macOS only and not built; Page Zoom and the browser extension keys have no control (S-9).

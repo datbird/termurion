@@ -176,11 +176,11 @@ mod title_glyphs {
             assert_eq!(titlebar_pattern(Some("")), "sans-serif");
         }
 
-        /// The W541's title face: Noto Sans Bold has no U+21A3, though other fonts on a desktop
+        /// A Linux laptop's title face: Noto Sans Bold has no U+21A3, though other fonts on a desktop
         /// may (DejaVu Sans), so the face alone decides. It needs that font installed, so it runs
         /// only when asked (`cargo test --lib -- --ignored noto_sans_bold`).
         #[test]
-        #[ignore = "needs NotoSans-Bold.ttf, the W541's title face"]
+        #[ignore = "needs NotoSans-Bold.ttf, a Linux laptop's title face"]
         fn noto_sans_bold_has_no_tmux_arrow() {
             let file = run(Command::new("fc-match").arg("-f").arg("%{file}").arg("Noto Sans:Bold")).unwrap_or_default();
             assert!(file.ends_with("NotoSans-Bold.ttf"), "fontconfig gives {file:?} for Noto Sans:Bold");

@@ -18,7 +18,7 @@ window). A proxy log of the provider host is needed for row 33. Mark each line p
 | 3 | Chat Info now shows Reveal, Unlink, Put Chat and "AI can Act in Web Browser" for the browser session. | |
 | 4 | Session > Open AI Chat in a browser tab opens "Chat about <title>" already linked to that tab. | |
 | 5 | The browser menu's "Ask AI\u{2026}" (no icon, shown in the reader block of a page with text) opens a chat titled with the page, linked, with "<title>.txt" attached to the input. | |
-| 6 | Ask AI sends the whole page, not just a selection: select one word first, then Ask AI; the attachment still holds the page (FLAG FOR ROBERT). | |
+| 6 | Ask AI sends the whole page, not just a selection: select one word first, then Ask AI; the attachment still holds the page (FLAG FOR OWNER). | |
 | 7 | A chat linked to a terminal only never offers browser tools: ask it to open a page and it has no such tool. | |
 | 8 | Linking a terminal to a chat that was linked to a browser (and the reverse) replaces the old link and answers the old link's waiting calls "page changed". | |
 
@@ -59,7 +59,7 @@ window). A proxy log of the provider host is needed for row 33. Mark each line p
 | # | Check | Result |
 |---|---|---|
 | 26 | Ask for ten finds in a row in one message: no more than 4 start in a second, the rest answer rate limited or wait; none is lost silently. | |
-| 27 | A turn that asks for more than 30 browser calls: call 31 answers the per-turn limit (FLAG FOR ROBERT); the next person message starts a new count. | |
+| 27 | A turn that asks for more than 30 browser calls: call 31 answers the per-turn limit (FLAG FOR OWNER); the next person message starts a new count. | |
 | 28 | While a load or find is waiting, Unlink in Chat Info: the chat gets "page changed" at once. | |
 | 29 | While a call is waiting, close the browser tab: the chat says the browser session is no longer linked and the call answers "the browser session was closed" (kept, not page changed). | |
 | 30 | Relink to another browser tab while a call waits: the old call answers "page changed" and the new tab is used for the next call. | |
@@ -73,7 +73,7 @@ window). A proxy log of the provider host is needed for row 33. Mark each line p
 | # | Check | Result |
 |---|---|---|
 | 35 | An orchestration chat with a browser tab open: the model asks to claim the session; the bubble names the action and the site the tab shows ("read the web page on example.com", never "send keystrokes", never the page title); after Approve, `session_get_current_url`, find, read, load and web search work on it. A workgroup with a browser member: approving a terminal role (or @-picking a terminal member) does not cover the browser member, which asks on its own. | |
-| 36 | Without a claim, the mirror asks first; after Deny it does not act. The mirror acts on the session the model names, not on the parent chat's browser link (FLAG FOR ROBERT). | |
+| 36 | Without a claim, the mirror asks first; after Deny it does not act. The mirror acts on the session the model names, not on the parent chat's browser link (FLAG FOR OWNER). | |
 | 37 | A mirror result holds the same fence and the orchestration model gets the fence sentence; a mirror that waits more than 30 s answers SESSION_TIMEOUT. | |
 | 38 | A mirror naming a Dev Null tab or a power page is refused and sends no page text. | |
 
@@ -91,7 +91,7 @@ One probe test belongs to this milestone:
 
 - [ ] `webhost_win::probe::ai_browser_tools_run_on_a_page` (the pure answer functions over the real markdown script on a 127.0.0.1 page, loads through the guarded `navigate`; secret fields, a `[hidden]` element, a password-autocomplete textarea and a Termurion mark annotation absent from the page text while their unmarked twins are present; a `</page-content>` line in the page cannot close the fence; a model may not read the 127.0.0.1 page itself (final review I3); find and section answers). Changed in the final wave after the 2026-10-11 PASS: run it again.
 
-Run it from an ssh session on the Windows test machine with Robert's yes and no implementer building in the
+Run it from an ssh session on the Windows test machine with the owner's yes and no implementer building in the
 checkout; a PowerShell console window shows for the whole run; `probe: process session N` must show
 N not 0 (session 0 prints SKIPPED, which is not a pass). `-Filters` is a `string[]`, and `-File`
 passes a comma string as ONE filter, so write a wrapper `%USERPROFILE%\src\run-13xai-probe.ps1` and

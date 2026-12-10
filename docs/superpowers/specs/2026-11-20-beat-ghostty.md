@@ -10,7 +10,7 @@ Termurion uses no more CPU than Ghostty in every `scripts/draw-bench` workload, 
 the Lightning effect, and in a flood it draws at least as many frames and takes at least as many
 bytes as Ghostty. Not one rendered pixel changes, and nothing gets less stable.
 
-## Where it stands (funtimes, 1.1.10, CPU % of one core)
+## Where it stands (the macOS VM, 1.1.10, CPU % of one core)
 
 | workload | termurion | termurion + Lightning | ghostty | ghostty + Lightning (1.1.9 run) |
 |---|---|---|---|---|
@@ -25,7 +25,7 @@ main-thread split" and "Where the rest is").
 ## Targets (binding)
 
 Measured with `scripts/draw-bench --passes 2 termurion termurion-fx ghostty ghostty-fx` on
-funtimes, Ghostty measured in the same run, mean of the 2 passes:
+the macOS VM, Ghostty measured in the same run, mean of the 2 passes:
 
 1. Every `termurion` row at or below the matching `ghostty` row (idle, stream20, claude, flood CPU).
 2. Every `termurion-fx` row at or below the matching `ghostty-fx` row.

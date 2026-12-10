@@ -4,3 +4,4 @@
 /.rename-backup/
 __pycache__/
 scripts/xt.local
+scripts/mac.local

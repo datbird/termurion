@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Draw-speed benchmark: CPU and frames drawn by Termurion, Ghostty and iTerm2 on funtimes (macOS VM)
+# Draw-speed benchmark: CPU and frames drawn by Termurion, Ghostty and iTerm2 on the macOS VM
 # for the same window and the same output, with and without the Lightning effect.
 #
 # Each run writes a workload straight to the terminal's tty for SECS seconds while the terminal is
@@ -29,7 +29,8 @@
 # the last one kept and marked "noisy"); no run starts until the VM has had no build or simulator
 # for 30 s.
 #
-# Needs: ssh funtimes, the apps in /Applications there, `vw read "funtimes VM"` for sudo (dtrace).
+# Needs: ssh to the macOS host (TERMURION_MAC_HOST), the apps in /Applications there, and a command that prints that host's sudo password
+# (DRAW_BENCH_SUDO_CMD, for dtrace). Both can live in the gitignored scripts/mac.local.
 # Every terminal setting it touches is saved first, in ~/termbench-backup in the VM itself, with an
 # IN-PROGRESS marker (when the bench started), and put back on every way out (exit, error, Ctrl-C,
 # TERM, HUP). If this script is killed hard (kill -9), the marker stays in the VM and the next start
@@ -64,7 +65,9 @@
 set -uo pipefail
 # DRAW_BENCH_REPO: the checkout to read the shader from when running a copy of this script.
 repo="${DRAW_BENCH_REPO:-$(cd "$(dirname "$0")/.." && pwd)}"
-host="${DRAW_BENCH_HOST:-funtimes}"
+[ -f "$repo/scripts/mac.local" ] && . "$repo/scripts/mac.local"  # gitignored
+host="${DRAW_BENCH_HOST:-${TERMURION_MAC_HOST:-}}"
+[ -n "$host" ] || { echo "TERMURION_MAC_HOST (or DRAW_BENCH_HOST) is not set (export it or put it in scripts/mac.local)" >&2; exit 2; }
 secs=20; passes=1; sample=0; sample_idle=0; prof=0; out=""; dry=0; killex=0
 baseline="${DRAW_BENCH_BASELINE:-}"; ceiling="${DRAW_BENCH_CEILING:-}"
 configs=()
@@ -95,7 +98,7 @@ printf 'config\tworkload\tpass\twall_s\tcpu_pct\tws_pct\tfps\tmb_s\tother_pct\tf
 
 vm() { ssh -o BatchMode=yes "$host" "$@"; }
 # The sudo password goes over stdin only, never on a command line.
-vm_sudo() { vw read "funtimes VM" | ssh -o BatchMode=yes "$host" "$@"; }
+vm_sudo() { [ -n "${DRAW_BENCH_SUDO_CMD:-}" ] || { echo "DRAW_BENCH_SUDO_CMD is not set" >&2; return 2; }; bash -c "$DRAW_BENCH_SUDO_CMD" | ssh -o BatchMode=yes "$host" "$@"; }
 # The app a config opens, as a path in the VM.
 app_path() {
     case "$1" in

@@ -1,4 +1,4 @@
-//! Other apps' link schemes in terminal links (`vscode:`, `slack:`; TWEAKS 6, Robert's ruling of
+//! Other apps' link schemes in terminal links (`vscode:`, `slack:`; TWEAKS 6, the owner's ruling of
 //! 2026-10-12). iTerm2 opens any scheme; Termurion asks once per scheme: Always, Once or Never, with the
 //! name of the app Windows has registered for it (never text from the link). A fixed list of schemes
 //! is refused whatever the person chose, as is a scheme with no registered app or one whose app is a

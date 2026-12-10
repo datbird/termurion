@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Builds the ad hoc signed Termurion.app on funtimes (macOS) and copies the zip to target/mac/.
-# CHECK_UNIX_MAC_HOST overrides the ssh host (default funtimes).
+# Builds the ad hoc signed Termurion.app on the macOS host and copies the zip to target/mac/.
+# TERMURION_MAC_HOST is the macOS ssh host (environment, or scripts/mac.local). CHECK_UNIX_MAC_HOST still works.
 # Usage: scripts/mac-bundle
 set -euo pipefail
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$repo"
-host="${CHECK_UNIX_MAC_HOST:-funtimes}"
+[ -f "$repo/scripts/mac.local" ] && . "$repo/scripts/mac.local"  # gitignored: TERMURION_MAC_HOST
+host="${TERMURION_MAC_HOST:-${CHECK_UNIX_MAC_HOST:-}}"
+[ -n "$host" ] || { echo "TERMURION_MAC_HOST is not set (export it or put it in scripts/mac.local)" >&2; exit 2; }
 rsync -rt --delete --exclude /target/ --exclude /.git/ --exclude /.superpowers/ ./ "$host:src/termurion/" || { echo "mac-bundle: rsync failed"; exit 2; }
 # The remote script goes over as a file, so no command in it can eat its stdin.
 rscript=$(mktemp)

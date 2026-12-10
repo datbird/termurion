@@ -35,7 +35,7 @@ the live handshake, `-N`, the no-argument usage, and the checks listed at the en
 | 13 | Same session: `printf '\033]1337;it2ssh=a b c d\a\033]1337;SendConductor=v=4\a'` shows "Future version of it2ssh detected. Please upgrade Termurion."; `printf '\033]1337;SendConductor=v=4\a'` alone (no it2ssh first) shows nothing; typing still works. | |
 | 14 | Same session: `printf '\033]1337;it2ssh=a b c d\a\033]1337;SendConductor=v=3\a'` shows no banner, and typing still works: nothing is typed into the shell for you and no keystroke is held back. | |
 | 15 | In a WSL session in Termurion, run `~/it2ssh user@host` (iTerm2's own script): it connects and then waits, with no banner. Type a few letters: nothing is lost or typed into your local shell. Press Enter, then `~.` to end ssh; the script then waits for a line: press Enter and the WSL prompt returns, and typing works. | |
-| 16 | Open `docs/superpowers/rulings/m14a-rulings.txt`: its first line names the transport the probe measured and Robert chose, the shipped ConPTY in passthrough mode, and its cost (invalid UTF-8 inside framed output arrives as U+FFFD). | |
+| 16 | Open `docs/superpowers/rulings/m14a-rulings.txt`: its first line names the transport the probe measured and the owner chose, the shipped ConPTY in passthrough mode, and its cost (invalid UTF-8 inside framed output arrives as U+FFFD). | |
 | 17 | In the menu bar, Shell > ssh's three items (Disconnect, Download Files..., Remote host can control iTerm2) are shown disabled, and clicking them does nothing (they belong to milestone 14). | |
 
 ## Kept bugs and rulings a person can see

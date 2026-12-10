@@ -2557,6 +2557,8 @@ fn usage_error(usage: &str) {
     if !crate::platform::util_console::write_to_caller(&format!("{usage}\n"), true) {
         message_box(usage);
     }
+    // Nothing has started, so this finds nothing to undo; every exit still goes through the one teardown.
+    teardown_process();
     std::process::exit(2);
 }
 

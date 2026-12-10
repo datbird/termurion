@@ -11,7 +11,7 @@ feed; the tests cover the models, the gates and a loopback `curl.exe` only.
 Setup:
 - A public releases feed with one release newer than the build. The feed is
   `https://api.github.com/repos/datbird/termurion/releases?per_page=30`; while that repository is
-  private it answers 404 (rows 8 and 9). For the other rows make the repository public (Robert's
+  private it answers 404 (rows 8 and 9). For the other rows make the repository public (the owner's
   call) or point the pinned URL at a public repository you control for the test build; put a
   release tagged higher than the build's version (`v9.9.9`) with Markdown notes on it.
 - A fresh settings folder for the launch-count rows (rename `%APPDATA%\Tandem` away, restore it

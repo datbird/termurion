@@ -9,7 +9,7 @@ gives up nothing that matters. The owner's words: "at the heart I want this
 to be really performant", and "so reasonable that if someone wants to use
 just for fun they are not compromising in any major way performance."
 
-## Where we are (measured on funtimes, 1.1.11, 2 passes)
+## Where we are (measured on the macOS VM, 1.1.11, 2 passes)
 
 All 13 effects cost about the same. The shader is not the cost. The fixed
 work around each animation frame is the cost.
@@ -43,7 +43,7 @@ A profile shows the time goes to:
    every "Effects animation" choice gets cheaper. At the new 60 frames/s
    default, every effect row meets or beats Ghostty's effect row.
 3. Windows and Linux get the shared effect fixes and a measured gain.
-4. One matching 1.1.12 release on all 3 OSes, installed on EXTREME, W541 and
+4. One matching 1.1.12 release on all 3 OSes, installed on the Windows host, the Linux laptop and
    the owner's Mac.
 5. Docs reflect reality (see Documentation).
 
@@ -109,8 +109,8 @@ A profile shows the time goes to:
 ## Proof
 
 - Pixel tests: every effect and plain text, compared byte for byte against
-  1.1.11 output, on each OS (GL path on Linux CI, Metal on funtimes).
-- Bench: `scripts/draw-bench` on funtimes with configs termurion, all 13
+  1.1.11 output, on each OS (GL path on Linux CI, Metal on the macOS VM).
+- Bench: `scripts/draw-bench` on the macOS VM with configs termurion, all 13
   `termurion-fx-*`, ghostty, ghostty-fx and iterm2, workloads idle,
   stream20, claude and flood. The 13-effect support in the scratchpad copy
   goes into the repo script.
@@ -136,7 +136,7 @@ A profile shows the time goes to:
 
 - Comparison terminals. macOS: Ghostty and iTerm2. Windows: Windows Terminal
   and WezTerm. Linux: Ghostty, Alacritty and the desktop terminal (Ptyxis on
-  the W541).
+  the the Linux laptop).
 - PERFORMANCE.md includes the 1.1.0 to 1.1.12 history.
 - Pixel proof: the reference images come from a 1.1.11 build on the same
   OS. The target is an exact match. Where only float rounding in the MSL

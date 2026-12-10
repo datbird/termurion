@@ -18,7 +18,7 @@ annotation exists, sets `opacity:0` on every `body > *`, covers the right edge w
 transparent `div` of `z-index:2147483647`, and listens for `click` and `keydown` on `document`.
 Use a normal Browser profile, and a second one with Dev Null Mode on.
 
-## A. The desktop probe (the controller runs it with Robert's yes)
+## A. The desktop probe (the controller runs it with the owner's yes)
 
 Command (from a .ps1 or -Command: `-File` cannot pass an array, and a comma string is one filter): `& scripts/probe-desktop.ps1 -Filters @('webhost_win::probe::', 'webhost_win::tests::menu_gets_our_items', 'webhost_win::tests::document_method_is_reported')`
 (the default filters run the first two; the third is 13x5's and is not in the default list). 13x5's

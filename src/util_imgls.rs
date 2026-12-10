@@ -948,7 +948,7 @@ mod tests {
             let dir = self.stats.get(path).is_some_and(|e| e.is_dir);
             let group = if dir { "wheel" } else { "staff" };
             Owners {
-                owner: if names { "robert".into() } else { String::new() },
+                owner: if names { "rupert".into() } else { String::new() },
                 group: if names { group.into() } else { String::new() },
                 owner_id: "S-1-5-21-7-1001".into(),
                 group_id: "S-1-5-21-7-513".into(),
@@ -1292,7 +1292,7 @@ mod tests {
             (
                 0,
                 format!(
-                    "total 8\n{a} -rw-r--r-- 1 robert  staff   7 Sep 26 14:05 a.png\n{b} -rw-r--r-- 1 robert  staff   0 Sep 26 14:05 b.txt\n{b} drwxr-xr-x 3 robert  wheel  96 Sep 26 14:05 sub\n"
+                    "total 8\n{a} -rw-r--r-- 1 rupert  staff   7 Sep 26 14:05 a.png\n{b} -rw-r--r-- 1 rupert  staff   0 Sep 26 14:05 b.txt\n{b} drwxr-xr-x 3 rupert  wheel  96 Sep 26 14:05 sub\n"
                 ),
                 String::new()
             )
@@ -1306,13 +1306,13 @@ mod tests {
         assert_eq!(
             run(&fs, &["-loh"]).1,
             format!(
-                "total 8\n{a} -rw-r--r-- 1 robert    7B Sep 26 14:05 a.png\n{b} -rw-r--r-- 1 robert    0B Sep 26 14:05 b.txt\n{b} drwxr-xr-x 3 robert   96B Sep 26 14:05 sub\n"
+                "total 8\n{a} -rw-r--r-- 1 rupert    7B Sep 26 14:05 a.png\n{b} -rw-r--r-- 1 rupert    0B Sep 26 14:05 b.txt\n{b} drwxr-xr-x 3 rupert   96B Sep 26 14:05 sub\n"
             )
         );
         assert_eq!(
             run(&fs, &["-lik"]).1,
             format!(
-                "total 4\n{a} 11 -rw-r--r-- 1 robert  staff   7 Sep 26 14:05 a.png\n{b} 12 -rw-r--r-- 1 robert  staff   0 Sep 26 14:05 b.txt\n{b} 13 drwxr-xr-x 3 robert  wheel  96 Sep 26 14:05 sub\n"
+                "total 4\n{a} 11 -rw-r--r-- 1 rupert  staff   7 Sep 26 14:05 a.png\n{b} 12 -rw-r--r-- 1 rupert  staff   0 Sep 26 14:05 b.txt\n{b} 13 drwxr-xr-x 3 rupert  wheel  96 Sep 26 14:05 sub\n"
             )
         );
         // -s shows blocks and, as the script does, the link count.
@@ -1320,7 +1320,7 @@ mod tests {
         // File arguments: no total.
         assert_eq!(
             run(&fs, &["-l", "b.txt"]).1,
-            format!("{b} -rw-r--r-- 1 robert  staff  0 Sep 26 14:05 b.txt\n")
+            format!("{b} -rw-r--r-- 1 rupert  staff  0 Sep 26 14:05 b.txt\n")
         );
     }
 }

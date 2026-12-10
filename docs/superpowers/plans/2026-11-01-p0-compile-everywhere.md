@@ -16,9 +16,9 @@
 - No second copy of any logic. Mac and Linux share `platform/unix/`; `platform/macos/` and `platform/linux/` are created only when a backend really differs (not in P0).
 - No `#[cfg(windows)]` in `src/app/` or other app modules as a way to "make it compile". A cfg lives only in `src/platform/`, `src/lib.rs` (for `*_win` modules that stay Windows-only), `Cargo.toml`, and `src/bin/`.
 - Unix stubs return `platform::Unsupported`, never a silent no-op, and the UI shows it where a feature is used.
-- The embedded browser (`webhost_win.rs`) and UI Automation (`uia_win.rs`) stay Windows-only modules; their callers reach them through `platform::browser` and `platform::a11y`, which report `Unsupported` on Unix. (The spec named a cargo feature; a target cfg inside the platform layer gives the same result with no feature flag to forget. Flag to Robert.)
+- The embedded browser (`webhost_win.rs`) and UI Automation (`uia_win.rs`) stay Windows-only modules; their callers reach them through `platform::browser` and `platform::a11y`, which report `Unsupported` on Unix. (The spec named a cargo feature; a target cfg inside the platform layer gives the same result with no feature flag to forget. Flag to the owner.)
 - Windows-only extras with no Unix meaning (jump lists, taskbar progress, DLL hardening, default terminal handoff, UNC rules) go behind platform calls that are `Ok(())` no-ops on Unix with a doc comment saying why. This is the one allowed no-op class.
-- Builds: Linux checks run on sirtoolio (`~/.cargo`); macOS checks run on `ssh funtimes` (arm64, rustc 1.99.1); Windows runs through `scripts/xt`.
+- Builds: Linux checks run on the Linux dev host (`~/.cargo`); macOS checks run on `ssh the macOS VM` (arm64, rustc 1.99.1); Windows runs through `scripts/xt`.
 - Short human comments, no em dashes or emoji anywhere, no Claude attribution in commits.
 
 ## Review Focus
@@ -35,7 +35,7 @@
 
 **Files:**
 - Create: `src/platform/mod.rs`, `src/platform/windows/mod.rs`, `src/platform/unix/mod.rs`
-- Create: `scripts/check-unix` (bash: `cargo check --all-targets` locally, then rsync to funtimes and run the same there; prints `linux: N errors`, `macos: N errors`)
+- Create: `scripts/check-unix` (bash: `cargo check --all-targets` locally, then rsync to the macOS VM and run the same there; prints `linux: N errors`, `macos: N errors`)
 - Create: `scripts/cfg-audit` (bash: greps `cfg(windows)`/`cfg(not(windows))` outside the allowed paths, exits 1 on any hit, prints `file:line`)
 - Modify: `src/lib.rs` (add `pub mod platform;`), `Cargo.toml` (add `libc = "0.2"` under `[target.'cfg(unix)'.dependencies]`)
 

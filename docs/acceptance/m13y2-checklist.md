@@ -52,4 +52,4 @@ $f = @('webhost_win::probe::')
 & %USERPROFILE%\src\<checkout>\scripts\probe-desktop.ps1 -Repo %USERPROFILE%\src\<checkout> -Filters $f
 ```
 
-The script runs only on Robert's yes. A line that ends `SKIPPED` (session 0) is not a pass.
+The script runs only on the owner's yes. A line that ends `SKIPPED` (session 0) is not a pass.

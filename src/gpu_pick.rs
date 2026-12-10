@@ -215,7 +215,7 @@ pub fn describe(list: &[Facts]) -> String {
 }
 
 /// "Prefer integrated" asked for the low-power GPU, but the API in use offered none: some
-/// integrated GPUs have only an OpenGL driver that wgpu can use (a 2013 Intel Haswell next to a
+/// integrated GPUs have only an OpenGL driver that wgpu can use (a 2013 Intel laptop next to a
 /// discrete card, whose Vulkan driver is incomplete). Then OpenGL is worth a look, unless an API
 /// was forced or OpenGL is already in use. Linux only (`linux`): Windows and macOS keep their API.
 pub fn look_for_integrated_on_gl(pref: PowerPreference, chosen: &Facts, forced: bool, linux: bool) -> bool {
@@ -519,7 +519,7 @@ mod tests {
     fn prefer_integrated_looks_on_opengl_when_vulkan_has_none() {
         let f = |backend, kind| Facts { backend, name: String::new(), kind };
         let nvk = f(Backend::Vulkan, DeviceType::DiscreteGpu);
-        assert!(look_for_integrated_on_gl(PowerPreference::LowPower, &nvk, false, true), "the W541: Vulkan offered only the Quadro");
+        assert!(look_for_integrated_on_gl(PowerPreference::LowPower, &nvk, false, true), "the Linux laptop: Vulkan offered only the discrete card");
         assert!(!look_for_integrated_on_gl(PowerPreference::HighPerformance, &nvk, false, true), "the setting is off");
         assert!(!look_for_integrated_on_gl(PowerPreference::LowPower, &nvk, true, true), "TERMURION_RENDERER chose the API");
         assert!(!look_for_integrated_on_gl(PowerPreference::LowPower, &f(Backend::Vulkan, DeviceType::IntegratedGpu), false, true), "got what it asked for");

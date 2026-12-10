@@ -2,7 +2,7 @@
 4:Task 1: Ruling: processTitle is argv0's file name without ".exe", not argv0 as typed -- Windows shells pass full paths as argv0, so a title would read "C:\...\vim.exe" -- cost if wrong: the Job title shows less than iTerm2 for a program started by path.
 5:Task 1: Ruling: only processes under a pane's shell are opened (creation time, GUI flag); a process Tandem cannot open counts as created at 0 and so is never a child (stale-link rule) -- cost if wrong: an elevated child is not seen as the job.
 6:Task 1: Ruling: the Windows tests pe_subsystem_reads_the_header and a_real_tree_has_a_job were written with the code, as integration checks of the Win32 calls; the model tests were RED first.
-8:Task 2: Ruling: title parts are joined with " - " where iTerm2 uses " (em dash) " -- Tandem's text uses no em dashes (Robert's standing rule) -- cost if wrong: the separator looks different from iTerm2.
+8:Task 2: Ruling: title parts are joined with " - " where iTerm2 uses " (em dash) " -- Tandem's text uses no em dashes (the owner's standing rule) -- cost if wrong: the separator looks different from iTerm2.
 9:Task 2: Ruling: the window title is a program's own title as it is, else the session title (iTerm2's non-tmux window-title rule); tab titles use the full Title Components port -- cost if wrong: none.
 10:Task 2: Ruling: Custom (16, Title Function) and TTY (8) show nothing: a title function needs the Python API (milestone 11) and Windows sessions have no tty name -- cost if wrong: those bits are silent.
 12:Task 3: Ruling: the Job field and Job Started/Ended names match case-insensitively with ".exe" optional; iTerm2 compares exact lowercased names -- Windows names are case-insensitive and carry ".exe" -- cost if wrong: "VIM" also matches vim.

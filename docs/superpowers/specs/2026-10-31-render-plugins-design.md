@@ -1,6 +1,6 @@
 # Render plugins: design
 
-Date: 2026-10-31. Status: approved direction from Robert ("a new native feature built in for
+Date: 2026-10-31. Status: approved direction from the owner ("a new native feature built in for
 plugins to be able to add render functions ... fork the one in the reddit and bring it into the
 project so there are built in examples"). Details below marked **(call)** are my decisions,
 made while he was away; he can change them.

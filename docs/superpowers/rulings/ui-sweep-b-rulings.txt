@@ -22,7 +22,7 @@ B11: "Upload in Progress" is iTerm2's guard for Upload and Paste Path (nonTextPa
 B12: The "(Unnamed trigger)" text (also in the windows audit's trigger group) is defined once, in triggers_ui.rs (UNNAMED_TRIGGER); package W should reuse it.
 B13: Audit item 5 (profile list search menu), 6 (field Reset to...), 7, 8 belong to packages S and W; not touched.
 
-FLAGS FOR ROBERT
+FLAGS FOR OWNER
 1. A download whose sequence has no size= is now dropped with "A file transfer was aborted for exceeding its declared size." as soon as it holds more than 5 bytes. That is iTerm2's behaviour (size defaults to 0 in VT100Terminal.m, TerminalFile.m:176-196), but it could break a hand-made script that omits size. it2dl sends size. Say if you want a more lenient rule.
    Accepted 2026-10-17: this is iTerm2's own behavior.
 2. Every terminal download now asks "Where would you like to save this download?" before "Allow Terminal-Initiated Download?". Ticking "Do not show this again" on it remembers Save to Downloads or Choose..., as in iTerm2.

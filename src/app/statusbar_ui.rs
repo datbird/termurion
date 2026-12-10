@@ -1487,8 +1487,8 @@ mod tests {
 
         // User Name: the minimum is the narrower of the full name and its first character
         // plus U+2026 (`VAR:234-247`).
-        let user = Content::text(vec!["robert".into()]);
-        let u = Piece::Content(Kind::UserName).item(&component(USER_NAME_CLASS, &[]), Algorithm::Stable, &user, &widths(&[("robert", 40.0)]), Some(12.0));
+        let user = Content::text(vec!["rupert".into()]);
+        let u = Piece::Content(Kind::UserName).item(&component(USER_NAME_CLASS, &[]), Algorithm::Stable, &user, &widths(&[("rupert", 40.0)]), Some(12.0));
         assert_eq!((u.min, u.preferred), (12.0, 40.0));
 
         // The minwidth knob raises the minimum.

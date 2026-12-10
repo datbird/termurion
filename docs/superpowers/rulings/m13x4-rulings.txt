@@ -85,7 +85,7 @@ Ruling (class fix, r2 N1): inert_files::opened_name is the one normalizer; any "
 
 Residuals (not fixed, recorded): a page can hook the outerHTML getter and lie to View Source's DOM fallback, and can learn when View Source runs (as in iTerm2). A resource over 4 MiB, a lazily-loaded image never shown, a CSS url() never applied, and every cross-origin iframe resource are skipped and keep their live URL. The 8.3 short name of a neutralized file is SETUP~1.DOW (no type), but a volume policy could differ. The rfd save dialog is modal on the UI thread, as in settings_shortcuts. The Task 2-3 minors left: the NaN comment, the narrow Client-message check and the unchecked backdrop in the Remove Element probe, the synthetic leg that cannot fail. Task 7 M2 (no per-call secret check in view_source_flow_follows_iterm2) and M5 (the blunt `format!` pin). browser_page_markdown(_with) is unused until the AI browser tools plan (introduced by this branch, Task 4); it carries `#[allow(dead_code)]` with that consumer named, so the release build has no warning (final review minor 6).
 
-FLAGS FOR ROBERT (read before merging; these change main outside the browser)
+FLAGS FOR OWNER (read before merging; these change main outside the browser)
 BEHAVIOR CHANGES ON MAIN
  1. Inline downloads of a risky type are saved renamed: setup.exe becomes setup.exe.download, a script x.js becomes x.js.download (not opened, not runnable).
  2. Types in PATHEXT (for example .RB if you added it) are renamed on save the same way and revealed (never opened) on a click, by semantic history, file: links, Smart Selection openFile, porthole links and chat attachments.

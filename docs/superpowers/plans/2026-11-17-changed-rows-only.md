@@ -6,7 +6,7 @@
 
 **Architecture:** `scene::pane_with` builds each grid row through one per-row function whose output (quads, text rows, box glyphs, underlines, strikes, images, hover cells) is kept in a per-pane `RowCache`, keyed by everything that row's output depends on and stored in row-local coordinates, so a row that only moved (scrolling output) is reused at its new `y`. The renderer keeps its shaped glyphon buffers by row content instead of by slot, so a scrolled row is not shaped again. A full rebuild every 0.5 s and a setting that turns reuse off are the safety nets; tests build every frame both ways and require the two `Frame`s to be equal.
 
-**Tech Stack:** Rust 2024, alacritty_terminal (vendored in `crates/`), glyphon 0.12 (vendored in `crates/glyphon`), wgpu. Tests: `scripts/xt test --lib -- <filter>` (Windows, EXTREME), `scripts/check-unix --test <filter>` (Linux here, macOS on funtimes).
+**Tech Stack:** Rust 2024, alacritty_terminal (vendored in `crates/`), glyphon 0.12 (vendored in `crates/glyphon`), wgpu. Tests: `scripts/xt test --lib -- <filter>` (Windows, the Windows host), `scripts/check-unix --test <filter>` (Linux here, macOS on the macOS VM).
 
 **Spec:** FIXES.md item 29 (`docs/FIXES.md`) and this conversation's design: reuse on by default; an Advanced switch turns it off for suspected drawing bugs; full rebuild every 0.5 s in both modes; tests compare a reused frame with a full frame.
 
@@ -149,6 +149,6 @@ Design decision: replace "buffer N matches row N" with a map from the row's shap
 **Files:**
 - Modify: `docs/FIXES.md` (move 29 to Done with "Done in 1.1.7"), version files as in commit `52ef1443` (Cargo.toml, Cargo.lock, README.md, docs/ROADMAP.md, docs/help/README.md, docs/help/installing.md, installer/termurion.iss)
 
-- [ ] **Step 1: Measure** on the work Mac with a funtimes-built app: Claude Code streaming in front, `top` and `sample` as on 2026-11-17 (1.1.6: 27 to 37% CPU, `build_frame` 57% and `draw_with` 41% of frame time). Record both numbers in FIXES 29.
-- [ ] **Step 2: Look at the screen** on funtimes with his settings (Lightning on): typing, `ls -la` scrolling, a selection, a search, a resize, tmux borders. Any stale or missing text fails the task.
+- [ ] **Step 1: Measure** on the work Mac with a the macOS VM-built app: Claude Code streaming in front, `top` and `sample` as on 2026-11-17 (1.1.6: 27 to 37% CPU, `build_frame` 57% and `draw_with` 41% of frame time). Record both numbers in FIXES 29.
+- [ ] **Step 2: Look at the screen** on the macOS VM with his settings (Lightning on): typing, `ls -la` scrolling, a selection, a search, a resize, tmux borders. Any stale or missing text fails the task.
 - [ ] **Step 3: Commit** the docs, then `Version 1.1.7`.

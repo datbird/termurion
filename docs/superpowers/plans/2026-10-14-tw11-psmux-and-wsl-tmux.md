@@ -1,6 +1,6 @@
 # TW11: psmux and WSL tmux, tested and supported
 
-Robert (2026-10-14): recommend psmux for native (non-WSL) tmux on Windows; every tmux feature
+the owner (2026-10-14): recommend psmux for native (non-WSL) tmux on Windows; every tmux feature
 tested against native Windows sessions is tested against psmux, and the docs say so; WSL tmux
 gets its own support too.
 

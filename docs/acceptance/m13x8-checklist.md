@@ -5,7 +5,7 @@ Build a release binary (`scripts/xt build --release`). Close any open Termurion 
 `%USERPROFILE%\src\termurion\target\release\` together, then run `tandem.exe` on a machine with the
 WebView2 Runtime installed (one run). Mark each line pass or fail.
 
-Before anything else: `m13x8-rulings.txt` ends with PROBE and FLAGS FOR ROBERT, the behaviors that
+Before anything else: `m13x8-rulings.txt` ends with PROBE and FLAGS FOR OWNER, the behaviors that
 differ from iTerm2. Section A lists the probe tests (none has run yet: Probe PENDING). Sections B to N
 are what no test could execute (a real click, a real native window, a real download).
 
@@ -24,7 +24,7 @@ Test material: a folder served with `python -m http.server 8000` (`http://127.0.
 - [ ] `webhost_win::probe::an_unpacked_extension_loads`
 - [ ] `webhost_win::probe::redirect_onto_a_power_page_is_refused` (a server 302 to `iterm2-about:settings` from a Termurion page and from a web page)
 
-Full run (from an ssh session on the Windows test machine, with Robert's yes and no implementer building in the
+Full run (from an ssh session on the Windows test machine, with the owner's yes and no implementer building in the
 checkout; a PowerShell console window shows for the whole run; `probe: process session N` must show
 N not 0, session 0 prints SKIPPED, which is not a pass):
 
@@ -137,16 +137,16 @@ automatic downloads with Handled true, and extension add and enable.
 
 ## J. Extensions
 
-The settings page's Extensions section is HIDDEN (FLAGS FOR ROBERT 8): there is no control to choose an
+The settings page's Extensions section is HIDDEN (FLAGS FOR OWNER 8): there is no control to choose an
 extensions folder, so the lines below are BLOCKED until the section is shown (one flag,
-`show_extensions`) or Robert rules otherwise. Mark them blocked, not failed. Once shown:
+`show_extensions`) or the owner rules otherwise. Mark them blocked, not failed. Once shown:
 
 - [ ] Choose Folder opens a native folder picker; choosing an unpacked extension folder (or its parent) lists the extension with its name, version and description ("No description available" when none).
 - [ ] Enabling asks in a native Termurion window that lists every permission and every site and must be scrolled to its end; Cancel loads nothing; Enable loads it into the next browser tab and it acts.
 - [ ] A manifest with `optional_permissions` or `optional_host_permissions` lists them in the window under "It may ask later for:".
 - [ ] A manifest asking for `debugger` or `nativeMessaging` shows a WARNING line first in the window. In a Dev Null pane the settings page shows an empty extensions list and Reveal says it is not allowed.
 - [ ] A manifest name with `<b>` or a script tag shows as text on the page and in the window.
-- [ ] The approval window says the extension is loaded into "all browser profiles that share this browser data"; after approving in one browser profile, a tab of another browser profile has it too, its switch on the settings page is the same switch, and a Dev Null pane has neither (ROBERT FLAG 8b).
+- [ ] The approval window says the extension is loaded into "all browser profiles that share this browser data"; after approving in one browser profile, a tab of another browser profile has it too, its switch on the settings page is the same switch, and a Dev Null pane has neither (OWNER FLAG 8b).
 - [ ] Open a browser tab of a profile with no extensions folder chosen: the settings Extensions list still shows the approved ones, and deleting an approved extension's folder then opening any tab removes it.
 - [ ] Edit the extension's `manifest.json`: it asks again; edit only a script file: it does not (FLAG: only the manifest is hashed).
 - [ ] Delete the folder, open a new browser tab: the extension is gone and removed from the profile.
