@@ -112,6 +112,7 @@ pub fn resource(name: &str) -> Option<&'static str> {
         "focus-password.js" => include_str!("../resources/browser/focus-password.js"),
         "probe-password.js" => include_str!("../resources/browser/probe-password.js"),
         "write-password.js" => include_str!("../resources/browser/write-password.js"),
+        "world-hello.js" => include_str!("../resources/browser/world-hello.js"),
         "turndown.browser.umd.js" => include_str!("../resources/browser/turndown.browser.umd.js"),
         _ => return None,
     })
